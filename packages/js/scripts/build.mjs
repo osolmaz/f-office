@@ -109,6 +109,12 @@ if (hasCommand("wasm-opt")) {
   run("wasm-opt", [
     "-Oz",
     "--enable-simd",
+    "--enable-bulk-memory",
+    "--enable-nontrapping-float-to-int",
+    "--enable-sign-ext",
+    "--enable-mutable-globals",
+    "--enable-reference-types",
+    "--enable-multivalue",
     "--strip-debug",
     "--strip-producers",
     bgWasm,

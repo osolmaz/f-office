@@ -25,6 +25,7 @@ mod span_tests;
 pub use compare::Equality;
 pub use fragment::Fragment;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -541,6 +542,8 @@ impl Builder {
         }
         let mut reader = NsReader::from_reader(bytes);
         reader.config_mut().check_end_names = true;
+        self.nodes
+            .reserve((bytes.len() / 64).min(self.limits.max_nodes));
         let mut buf = Vec::new();
         loop {
             buf.clear();
@@ -631,18 +634,14 @@ impl Builder {
     }
 
     fn intern(&mut self, uri: &str) -> NamespaceId {
-        let uri = self
-            .aliases
-            .get(uri)
-            .cloned()
-            .unwrap_or_else(|| uri.to_owned());
-        let uri = uri.as_str();
+        let uri = self.aliases.get(uri).map_or(uri, String::as_str);
         if let Some(id) = self.namespace_ids.get(uri) {
             return *id;
         }
         let id = NamespaceId(u32::try_from(self.namespaces.len()).unwrap_or(u32::MAX));
-        self.namespaces.push(uri.to_owned());
-        self.namespace_ids.insert(uri.to_owned(), id);
+        let owned = uri.to_owned();
+        self.namespaces.push(owned.clone());
+        self.namespace_ids.insert(owned, id);
         id
     }
 
@@ -781,12 +780,12 @@ fn declared_encoding(declaration: &BytesDecl<'_>) -> Option<String> {
     (!utf8).then(|| name.into_owned())
 }
 
-fn resolve_reference(reference: &BytesRef<'_>) -> Result<String, Error> {
+fn resolve_reference(reference: &BytesRef<'_>) -> Result<Cow<'static, str>, Error> {
     if let Some(ch) = reference
         .resolve_char_ref()
         .map_err(|error| Error::Syntax(error.to_string()))?
     {
-        return Ok(ch.to_string());
+        return Ok(Cow::Owned(ch.to_string()));
     }
     let name: &str = reference.as_ref();
     let text = match name {
@@ -797,7 +796,7 @@ fn resolve_reference(reference: &BytesRef<'_>) -> Result<String, Error> {
         "quot" => "\"",
         other => return Err(Error::Syntax(format!("unknown entity &{other};"))),
     };
-    Ok(text.to_owned())
+    Ok(Cow::Borrowed(text))
 }
 
 #[cfg(test)]
