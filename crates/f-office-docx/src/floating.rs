@@ -929,14 +929,23 @@ fn read_picture_fill(reader: &mut PartReader, props: NodeId, floating: &mut Floa
         return;
     }
     floating.picture = Picture::from_fill(reader, fill, (floating.width, floating.height));
-    if floating.picture.is_none() {
+    let Some(picture) = floating.picture.as_mut() else {
+        return;
+    };
+    let Some(look) = floating.look.as_ref() else {
+        return;
+    };
+    if !look.geometry.is_shaped() {
         return;
     }
-    if floating
-        .look
-        .as_ref()
-        .is_some_and(|look| look.geometry.is_shaped())
-    {
+    let full_box = picture.left == Length::ZERO
+        && picture.top == Length::ZERO
+        && picture.width == floating.width
+        && picture.height == floating.height;
+    let upright = look.is_upright();
+    if look.geometry.is_closed_shape() && full_box && upright {
+        picture.geometry = look.geometry.clone();
+    } else {
         reader.drawingml_feature_not_supported(Feature::ShapedPicture);
     }
 }

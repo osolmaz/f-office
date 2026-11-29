@@ -511,6 +511,7 @@ fn round_trips_and_feathers_soft_edge_picture() {
                 width: PixelLength::ratio(2, 1).unwrap(),
                 color: [204, 0, 0],
             }),
+            clip: None,
             erode: PixelLength::ratio(6, 1).unwrap(),
             blur: PixelLength::ratio(2, 1).unwrap(),
         }),

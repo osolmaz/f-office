@@ -3,7 +3,9 @@
 //! a Euclidean disk of radius `erode`, blurs the eroded mask with a separable Gaussian of standard
 //! deviation `blur`, and scales each pixel's alpha channel by the blurred mask.
 
-use crate::shadow::{MOST_BLUR_PIXELS, MOST_STROKE_PIXELS, bilinear_axis, blur, pixels};
+use crate::shadow::{
+    MOST_BLUR_PIXELS, MOST_STROKE_PIXELS, bilinear_axis, blur, pixels, rasterize_outline,
+};
 use crate::{DrawError, MaskFormat, Rgba, SoftEdge, WHOLE};
 
 /// Squared distance sentinel larger than any possible squared pixel distance in a valid picture.
@@ -53,6 +55,10 @@ where
         soft_edge.crop,
         border,
     );
+    if let Some(clip) = &soft_edge.clip {
+        let clip_cover = rasterize_outline((columns, rows), clip)?;
+        apply_mask(&mut out, &clip_cover);
+    }
     let mask = eroded_mask(&out, (columns, rows), erode_px);
     let blurred = blur(mask, (columns, rows), sigma);
     apply_mask(&mut out, &blurred);

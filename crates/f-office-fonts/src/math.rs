@@ -92,6 +92,18 @@ pub struct MathBars {
     pub underbar_extra_descender: i32,
 }
 
+/// The constants of a font's `MATH` table that place the numerator and the denominator of a
+/// skewed fraction, in font units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MathSkewedFraction {
+    /// The horizontal space between the numerator and the denominator
+    /// (`SkewedFractionHorizontalGap`).
+    pub horizontal_gap: i32,
+    /// The vertical space between the numerator's ink and the denominator's ink
+    /// (`SkewedFractionVerticalGap`).
+    pub vertical_gap: i32,
+}
+
 /// The constants of a font's `MATH` table that choose and place an accent over its base, in
 /// font units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +260,21 @@ impl FontDb {
             underbar_vertical_gap: constants.constant(MathConstant::UnderbarVerticalGap),
             underbar_rule_thickness: constants.constant(MathConstant::UnderbarRuleThickness),
             underbar_extra_descender: constants.constant(MathConstant::UnderbarExtraDescender),
+        })
+    }
+
+    /// Returns the constants of a font's `MATH` table that place the numerator and the
+    /// denominator of a skewed fraction.
+    ///
+    /// Returns `None` for an unknown face and a font without the table or its constants.
+    /// The device tables of the values are ignored.
+    #[must_use]
+    pub fn math_skewed_fraction(&self, id: FontId) -> Option<MathSkewedFraction> {
+        let math = self.face(id)?.font()?.tables().math().ok()?;
+        let constants = math.math_constants().ok()?;
+        Some(MathSkewedFraction {
+            horizontal_gap: constants.constant(MathConstant::SkewedFractionHorizontalGap),
+            vertical_gap: constants.constant(MathConstant::SkewedFractionVerticalGap),
         })
     }
 

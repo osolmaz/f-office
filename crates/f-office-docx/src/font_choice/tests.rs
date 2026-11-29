@@ -1513,3 +1513,15 @@ fn lays_out_an_equation_with_the_math_table_of_caladea_math_cf_where_cambria_mat
         assert!(width > Length::ZERO && height > Length::ZERO, "{target:?}");
     }
 }
+
+#[test]
+fn reads_skewed_fraction_gaps_from_caladea_math_cf() {
+    let (db, _) = open_fonts();
+    let query = |family| db.query(&FamilyName::from_static(family), false, false);
+    let caladea_math = query("Caladea Math CF").expect("the build holds Caladea Math CF");
+    let gaps = db
+        .math_skewed_fraction(caladea_math)
+        .expect("Caladea Math CF has MATH skewed fraction gaps");
+    assert!(gaps.horizontal_gap > 0 && gaps.vertical_gap > 0, "{gaps:?}");
+    assert_eq!(db.math_skewed_fraction(query("Caladea CF").unwrap()), None);
+}

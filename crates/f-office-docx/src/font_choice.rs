@@ -380,6 +380,10 @@ impl Fonts for FontChoice<'_> {
         self.db.math_bars(font)
     }
 
+    fn math_skewed_fraction(&self, font: FontId) -> Option<f_office_fonts::MathSkewedFraction> {
+        self.db.math_skewed_fraction(font)
+    }
+
     fn display_variant(&self, font: FontId, glyph: u32) -> Option<u32> {
         self.db.display_variant(font, glyph)
     }

@@ -1128,10 +1128,10 @@ fn marks_a_stacked_fraction_around_its_parts() {
         read[3].props.math_script,
         Some(display.inside(MathStep::Denominator, Some(22)))
     );
-    // The denominator starts an equation of its own, and the linear fraction's parts stay in
-    // a row.
+    // The denominator starts an equation of its own, and the linear fraction draws the fraction
+    // slash (`U+2044`) between its parts.
     assert_eq!(text(&read[3..4]), "\u{1D465}\u{a0}+\u{a0}2");
-    assert_eq!(text(&read[5..]), "\u{1D44E}\u{1D44F}");
+    assert_eq!(text(&read[5..]), "?\u{1D44E}?\u{2044}?\u{1D44F}?");
 }
 
 #[test]
@@ -1609,7 +1609,7 @@ fn reads_a_limit_place_outside_the_type_as_sub_sup_with_a_warning_that_names_it(
 
 #[test]
 fn reads_a_fraction_kind_outside_the_type_as_lin_with_a_warning_that_names_it() {
-    // Text shows in a row, as a linear fraction, which is drawn as another value.
+    // Text outside `ST_FType` is read as `lin`, which is supported with no warning of its own.
     let fraction = |kind: &str| {
         let math = format!(
             r#"<m:f><m:fPr><m:type m:val="{kind}"/></m:fPr><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>"#
@@ -1617,7 +1617,7 @@ fn reads_a_fraction_kind_outside_the_type_as_lin_with_a_warning_that_names_it() 
         runs_and_warnings(&math, MathScript::default())
     };
     let ((linear, _, unsupported), (read, invalid, _)) = (fraction("lin"), fraction("slanted"));
-    assert_eq!(unsupported, [warned("type", "lin")]);
+    assert!(unsupported.is_empty(), "{unsupported:?}");
     assert_eq!(stack_marks(&read), stack_marks(&linear));
     assert_eq!(text(&read), text(&linear));
     assert_eq!(invalid, [warned("type", ReadAs::Value("lin"))]);

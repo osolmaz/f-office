@@ -172,6 +172,7 @@ fn length_of(content: &Content, counting: &Counting<'_>) -> usize {
         | Content::Accent(_)
         | Content::Matrix(_)
         | Content::MathBar(_)
+        | Content::MathSlash(_)
         | Content::Scripts(_)
         | Content::Advance(_)
         | Content::FieldLock

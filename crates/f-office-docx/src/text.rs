@@ -2229,6 +2229,83 @@ impl<'a> Shaper<'a> {
         sub_formula
     }
 
+    /// The horizontal and vertical gaps of a skewed fraction at the size of `face`, from the
+    /// font's `MATH` table (`SkewedFractionHorizontalGap` and `SkewedFractionVerticalGap`);
+    /// none for a font without them.
+    pub fn skewed_fraction_gaps(&self, face: FaceIndex) -> Option<(Length, Length)> {
+        let f = self.faces().get(face)?;
+        let gaps = self.fonts.math_skewed_fraction(f.font)?;
+        Some((
+            f.scale(i64::from(gaps.horizontal_gap)),
+            f.scale(i64::from(gaps.vertical_gap)),
+        ))
+    }
+
+    /// Sizes and places `glyph`, the fraction slash (`U+2044`) of a linear or skewed fraction,
+    /// about the math axis `axis` (above the line's baseline), where the fraction's ink reaches
+    /// `above` above `axis` and `below` below `axis`.
+    ///
+    /// Chooses the first vertical variant of the slash whose height reaches `(above + below)`
+    /// less `params::MATH_DELIMITER_SHORTFALL` (and at least one em when `skewed`), or else the
+    /// tallest variant. For a linear fraction, centers the variant's ink vertically on `axis`
+    /// and keeps the base glyph's line room when the base glyph is drawn. For a skewed fraction,
+    /// splits the variant's ink height about `axis` in the ratio of `above` to `below` and takes
+    /// the room of its ink with `leading` above it.
+    pub fn place_fraction_slash(
+        &mut self,
+        glyph: &mut Glyph,
+        axis: Length,
+        (above, below): (Length, Length),
+        skewed: bool,
+        leading: Length,
+    ) {
+        let Some(f) = self.faces().get(glyph.face).copied() else {
+            return;
+        };
+        let em = i64::from(f.metrics.units_per_em.max(1));
+        let Some(base) = self.fonts.glyph(f.font, glyph.ch) else {
+            return;
+        };
+        let span = above + below;
+        let (shortfall, shortfall_em) = crate::params::MATH_DELIMITER_SHORTFALL;
+        let least = (span - (f.size * shortfall).div_round(shortfall_em)).max(Length::ZERO);
+        let mut least_units = f_office_units::div_round(least.units() * em, f.size.units().max(1));
+        if skewed {
+            least_units = least_units.max(em);
+        }
+        let least_units = i32::try_from(least_units.max(0)).unwrap_or(i32::MAX);
+        let id = self
+            .fonts
+            .vertical_variant(f.font, base, least_units)
+            .map_or(
+                glyph.id,
+                |(variant, _)| {
+                    if variant == base { glyph.id } else { variant }
+                },
+            );
+        let Some((low, high)) = self.font_ink(f.font, id) else {
+            return;
+        };
+        let middle = (f.size * (i64::from(low) + i64::from(high))).div_round(2 * em);
+        let target_mid = if skewed && span > Length::ZERO {
+            let slash_h = (f.size * (i64::from(high) - i64::from(low))).div_round(em);
+            let shift = f_office_units::div_round_i128(
+                i128::from(slash_h.units()) * i128::from((above - below).units()),
+                2 * i128::from(span.units()),
+            );
+            axis + Length::from_units(i64::try_from(shift).unwrap_or(0))
+        } else {
+            axis
+        };
+        let mut grown = f;
+        grown.rise = self.settings.dot.snap(target_mid - middle);
+        if skewed || id != glyph.id {
+            grown.raised = grown.rise;
+            grown.math.room = MathRoom::Ink { leading };
+        }
+        self.draw_variant(glyph, (f, grown), id);
+    }
+
     /// Whether `glyph`, a character of a delimiter, draws a taller vertical variant than its
     /// character's base glyph, as [`Self::grow`] makes a grown delimiter do: its glyph is
     /// neither the base glyph nor that glyph's script glyph.

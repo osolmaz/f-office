@@ -162,6 +162,7 @@ pub(super) struct SoftEdgePlacement<'a> {
     pub(super) shown: Edges<Length>,
     pub(super) crop: Edges<i64>,
     pub(super) border: Option<(Rgb, Length)>,
+    pub(super) clip: Option<(Vec<PathCommand>, FillRule)>,
     pub(super) opacity: Opacity,
     pub(super) color: ImageColor,
     pub(super) turn: Option<Turn>,
@@ -264,6 +265,10 @@ pub(super) fn soft_edge_picture(spec: SoftEdgePlacement<'_>) -> Option<Item> {
         }),
         None => None,
     };
+    let clip = match spec.clip {
+        Some((commands, rule)) => Some(soft_edge_clip(&commands, rule, placed, (w_px, h_px))?),
+        None => None,
+    };
     let picture = Picture {
         width: w_px,
         height: h_px,
@@ -272,6 +277,7 @@ pub(super) fn soft_edge_picture(spec: SoftEdgePlacement<'_>) -> Option<Item> {
             data: spec.data.to_vec(),
             crop,
             border,
+            clip,
             erode,
             blur,
         }),
@@ -291,6 +297,35 @@ pub(super) fn soft_edge_picture(spec: SoftEdgePlacement<'_>) -> Option<Item> {
             inks: InkConversion::EmbeddedProfile,
         },
     }))
+}
+
+/// Converts a page-space clip path into an effect-picture [`Outline`] over `placed` of `size` px.
+fn soft_edge_clip(
+    commands: &[PathCommand],
+    rule: FillRule,
+    placed: Edges<Length>,
+    (w_px, h_px): (u32, u32),
+) -> Option<Outline> {
+    let place = |point: Point| {
+        let at = |value: Length, first: Length, side: Length, count: u32| {
+            PixelLength::ratio(
+                (value.units() - first.units()).checked_mul(i64::from(count))?,
+                side.units(),
+            )
+        };
+        Some(Place {
+            x: at(point.x, placed.left, placed.width(), w_px)?,
+            y: at(point.y, placed.top, placed.height(), h_px)?,
+        })
+    };
+    Some(Outline {
+        segments: segments(commands, &place)?,
+        rule: match rule {
+            FillRule::NonZero => ShadowRule::NonZero,
+            FillRule::EvenOdd => ShadowRule::EvenOdd,
+        },
+        stroke: PixelLength::ZERO,
+    })
 }
 
 /// One effect picture ([`Scene::Shadow`]) of `outlines` (each with its fill rule and stroke

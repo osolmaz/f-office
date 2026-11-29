@@ -6,9 +6,12 @@ use std::num::NonZeroU16;
 use f_office_drawingml::Feature;
 use f_office_drawingml::color::percentage;
 use f_office_drawingml::effect::{OuterShadow, picture_effects};
-use f_office_drawingml::shape::{PictureLine, picture_properties, turned_clockwise};
+use f_office_drawingml::shape::{
+    Geometry, PictureLine, picture_clip_path, picture_properties, turned_clockwise,
+};
 use f_office_paint::{
-    Clip, Image, ImageColor, ImageFormat, ImageItem, Item, Opacity, PathCommand, Point, Turn,
+    Clip, FillRule, Image, ImageColor, ImageFormat, ImageItem, Item, Opacity, PathCommand, Point,
+    Turn,
 };
 use f_office_units::scale::DRAWING_WHOLE;
 use f_office_units::{Edges, Length, div_round_i128, saturated};
@@ -59,6 +62,8 @@ pub struct Picture {
     pub shadow: Option<Box<PictureShadow>>,
     /// The picture's soft-edge effect (`a:softEdge` of `pic:spPr`) when its radius is above zero.
     pub soft_edge: Option<Box<PictureSoftEdge>>,
+    /// The outline geometry of the picture (`Geometry::Rect` by default).
+    pub geometry: Geometry,
     /// The steps of a whole in which an inline VML picture scales its image's natural size to
     /// its size once the image is attached, as the reader's VML sizes decide, or `None` when
     /// it keeps its size, as every other picture does.
@@ -241,6 +246,7 @@ impl Picture {
             line: look.line.map(Box::new),
             shadow,
             soft_edge,
+            geometry: look.geometry,
             opacity: opacity(reader, blip),
             color,
             ..Self::new(embed, frame, crop)
@@ -266,6 +272,7 @@ impl Picture {
             line: None,
             shadow: None,
             soft_edge: None,
+            geometry: Geometry::Rect,
             scale_steps: None,
             on_device_dots: false,
         }
@@ -459,6 +466,33 @@ impl Picture {
             }
         }
         Some(line)
+    }
+
+    /// Turns every point of `commands` by `self.turn` about the centre of `self.shown(x, top)`.
+    pub(crate) fn turn_commands(
+        &self,
+        x: Length,
+        top: Length,
+        commands: &mut [PathCommand],
+    ) -> Option<()> {
+        let Some(turn) = self.turn else {
+            return Some(());
+        };
+        let shown = self.shown(x, top)?;
+        let centre_x = shown.left.checked_mul(2)?.checked_add(shown.width())?;
+        let centre_y = shown.top.checked_mul(2)?.checked_add(shown.height())?;
+        for point in commands.iter_mut().flat_map(PathCommand::points_mut) {
+            *point = turned_point(*point, (centre_x, centre_y), turn)?;
+        }
+        Some(())
+    }
+
+    /// The closed vector clip path of a shaped picture (`RoundRect`, `Ellipse`, or `Custom`)
+    /// placed on the page and turned with the picture, or `None` for a rectangular picture.
+    pub(crate) fn clip_path(&self, x: Length, top: Length) -> Option<(Vec<PathCommand>, FillRule)> {
+        let (mut commands, rule) = picture_clip_path(&self.geometry, self.shown(x, top)?)?;
+        self.turn_commands(x, top, &mut commands)?;
+        Some((commands, rule))
     }
 
     /// Whether the picture's image lies on the device's dots: the picture took a scaled size

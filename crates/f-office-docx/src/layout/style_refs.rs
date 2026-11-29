@@ -197,6 +197,7 @@ fn push_text(text: &mut String, content: &Content, field_text: &impl Fn(&Content
         | Content::Accent(_)
         | Content::Matrix(_)
         | Content::MathBar(_)
+        | Content::MathSlash(_)
         | Content::Scripts(_)
         | Content::Advance(_)
         | Content::Floating(_)

@@ -6,6 +6,7 @@ use super::bars::{self, OpenBar};
 use super::matrices::{self, OpenMatrix};
 use super::radicals::{self, OpenRadical};
 use super::scripts::{self, OpenScripts};
+use super::slashes::{self, OpenSlash};
 use crate::body::{BarSide, Content};
 use crate::grid::Device;
 use crate::lines::Piece;
@@ -20,6 +21,7 @@ pub(in crate::layout) struct OpenStructures {
     radicals: Vec<OpenRadical>,
     accents: Vec<OpenAccent>,
     bars: Vec<OpenBar>,
+    slashes: Vec<OpenSlash>,
     matrices: Vec<OpenMatrix>,
     scripts: Vec<OpenScripts>,
     bar_end: Option<(usize, BarSide)>,
@@ -46,6 +48,9 @@ impl OpenStructures {
                 if let Some(end) = bars::mark(at, (&mut self.bars, pieces), *mark, props) {
                     self.bar_end = Some(end);
                 }
+            }
+            Content::MathSlash(mark) => {
+                slashes::mark(at, (&mut self.slashes, pieces), *mark, props);
             }
             Content::Matrix(mark) => matrices::mark(at, (&mut self.matrices, pieces), *mark, props),
             Content::Scripts(mark) => {

@@ -125,6 +125,8 @@ pub struct SoftEdge {
     pub crop: [i32; 4],
     /// Optional solid outside border baked around the picture before feathering.
     pub border: Option<SoftEdgeBorder>,
+    /// Optional closed clip outline in effect-picture pixels applied before erosion and blur.
+    pub clip: Option<Outline>,
     /// Euclidean disk erosion radius in effect-picture pixels.
     pub erode: PixelLength,
     /// Standard deviation of the separable Gaussian blur in effect-picture pixels.

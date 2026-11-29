@@ -71,26 +71,31 @@ fn write_shadow(shadow: &Shadow, out: &mut Vec<u8>) {
     out.extend(shadow.opacity.0.to_le_bytes());
     out.extend(count(shadow.outlines.len()));
     for outline in &shadow.outlines {
-        let rule = RULES.iter().find(|(_, rule)| *rule == outline.rule);
-        out.push(rule.map_or(0, |(kind, _)| *kind));
-        out.extend(outline.stroke.0.to_le_bytes());
-        out.extend(count(outline.segments.len()));
-        for segment in &outline.segments {
-            let (kind, places): (u8, &[Place]) = match segment {
-                Segment::MoveTo(to) => (MOVE_TO, std::slice::from_ref(to)),
-                Segment::LineTo(to) => (LINE_TO, std::slice::from_ref(to)),
-                Segment::QuadTo(control, end) => (QUAD_TO, &[*control, *end]),
-                Segment::CubicTo(first, second, end) => (CUBIC_TO, &[*first, *second, *end]),
-                Segment::Close => (CLOSE, &[]),
-            };
-            out.push(kind);
-            for place in places {
-                out.extend(place.x.0.to_le_bytes());
-                out.extend(place.y.0.to_le_bytes());
-            }
-        }
+        write_outline(outline, out);
     }
     write_mask(shadow.mask.as_ref(), out);
+}
+
+/// One outline's rule, stroke width, and segments, added to `out`.
+fn write_outline(outline: &Outline, out: &mut Vec<u8>) {
+    let rule = RULES.iter().find(|(_, rule)| *rule == outline.rule);
+    out.push(rule.map_or(0, |(kind, _)| *kind));
+    out.extend(outline.stroke.0.to_le_bytes());
+    out.extend(count(outline.segments.len()));
+    for segment in &outline.segments {
+        let (kind, places): (u8, &[Place]) = match segment {
+            Segment::MoveTo(to) => (MOVE_TO, std::slice::from_ref(to)),
+            Segment::LineTo(to) => (LINE_TO, std::slice::from_ref(to)),
+            Segment::QuadTo(control, end) => (QUAD_TO, &[*control, *end]),
+            Segment::CubicTo(first, second, end) => (CUBIC_TO, &[*first, *second, *end]),
+            Segment::Close => (CLOSE, &[]),
+        };
+        out.push(kind);
+        for place in places {
+            out.extend(place.x.0.to_le_bytes());
+            out.extend(place.y.0.to_le_bytes());
+        }
+    }
 }
 
 /// The optional picture mask of a shadow, added to `out`.
@@ -161,6 +166,13 @@ fn write_soft_edge(soft_edge: &SoftEdge, out: &mut Vec<u8>) {
             out.push(1);
             out.extend(border.width.0.to_le_bytes());
             out.extend(border.color);
+        }
+        None => out.push(0),
+    }
+    match &soft_edge.clip {
+        Some(clip) => {
+            out.push(1);
+            write_outline(clip, out);
         }
         None => out.push(0),
     }
@@ -315,11 +327,8 @@ fn read_soft_edge(input: &mut Input) -> Option<SoftEdge> {
     let [code] = input.take::<1>()?;
     let format = MASK_FORMATS.iter().find(|(kind, _)| *kind == code)?.1;
     let crop = [input.i32()?, input.i32()?, input.i32()?, input.i32()?];
-    let border = match input.take::<1>()? {
-        [0] => None,
-        [1] => Some(read_soft_edge_border(input)?),
-        _ => return None,
-    };
+    let border = read_optional_part(input, read_soft_edge_border).ok()?;
+    let clip = read_optional_part(input, read_outline).ok()?;
     let erode = PixelLength(input.i64()?);
     let blur = PixelLength(input.i64()?);
     let len = usize::try_from(input.u32()?).ok()?;
@@ -329,9 +338,22 @@ fn read_soft_edge(input: &mut Input) -> Option<SoftEdge> {
         data,
         crop,
         border,
+        clip,
         erode,
         blur,
     })
+}
+
+/// Reads a 1-byte presence tag (`0` for `None`, `1` followed by `read`) from `input`.
+fn read_optional_part<T>(
+    input: &mut Input,
+    read: fn(&mut Input) -> Option<T>,
+) -> Result<Option<T>, ()> {
+    match input.take::<1>().ok_or(())? {
+        [0] => Ok(None),
+        [1] => Ok(Some(read(input).ok_or(())?)),
+        _ => Err(()),
+    }
 }
 
 /// The bytes not read yet.

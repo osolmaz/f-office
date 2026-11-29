@@ -7,7 +7,8 @@
 use std::fmt::Write;
 
 use f_office_fonts::{
-    FamilyName, FontId, MathBars, MathCorner, MathLimits, MathRadical, OutlineError,
+    FamilyName, FontId, MathBars, MathCorner, MathLimits, MathRadical, MathSkewedFraction,
+    OutlineError,
 };
 use f_office_paint::{DisplayList, Item, Page, Painted, PathCommand};
 use f_office_units::Length;
@@ -187,6 +188,7 @@ impl Fonts for FakeMath {
     fn ink(&self, _font: FontId, glyph: u32) -> Result<Option<(i32, i32)>, OutlineError> {
         Ok(Some(match glyph {
             0x28 | 0x29 | 0x221A => (-250, 750),
+            0x2044 => (-200, 700),
             8000 => (-500, 1100),
             8001 => (-900, 1500),
             _ => (0, 700),
@@ -217,11 +219,19 @@ impl Fonts for FakeMath {
         })
     }
 
+    fn math_skewed_fraction(&self, _font: FontId) -> Option<MathSkewedFraction> {
+        Some(MathSkewedFraction {
+            horizontal_gap: 400,
+            vertical_gap: 100,
+        })
+    }
+
     fn vertical_variant(&self, _font: FontId, glyph: u32, least: i32) -> Option<(u32, bool)> {
-        if !matches!(glyph, 0x28 | 0x29 | 0x221A) {
+        if !matches!(glyph, 0x28 | 0x29 | 0x221A | 0x2044) {
             return None;
         }
-        [(glyph, 1000), (8000, 1600), (8001, 2400)]
+        let base_height = if glyph == 0x2044 { 900 } else { 1000 };
+        [(glyph, base_height), (8000, 1600), (8001, 2400)]
             .iter()
             .find(|&&(_, height)| height >= least)
             .map(|&(variant, _)| (variant, true))

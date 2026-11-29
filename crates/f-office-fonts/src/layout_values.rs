@@ -799,6 +799,15 @@ fn math_constants(db: &FontDb, id: FontId) -> Vec<(&'static str, i64)> {
             ),
         ]);
     }
+    if let Some(skewed) = db.math_skewed_fraction(id) {
+        fields.extend([
+            (
+                "skewed fraction horizontal gap",
+                number(skewed.horizontal_gap),
+            ),
+            ("skewed fraction vertical gap", number(skewed.vertical_gap)),
+        ]);
+    }
     fields.extend(math_limit_fields(db, id));
     if let Some(space) = db.space_after_script(id) {
         fields.push(("space after script", number(space)));

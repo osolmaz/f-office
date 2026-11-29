@@ -56,7 +56,8 @@ pub use crate::layout_values::{
 };
 pub use crate::ligature::Ligature;
 pub use crate::math::{
-    AssemblyPart, HorizontalConstruction, MathAccent, MathBars, MathCorner, MathLimits, MathRadical,
+    AssemblyPart, HorizontalConstruction, MathAccent, MathBars, MathCorner, MathLimits,
+    MathRadical, MathSkewedFraction,
 };
 pub use crate::metrics::{Decoration, FontMetrics, LineMetrics, Os2Metrics, ScriptMetrics};
 pub use crate::script_glyphs::ScriptLevel;

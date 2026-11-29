@@ -829,6 +829,46 @@ fn reads_picture_soft_edge_radius_and_clears_warning() {
 }
 
 #[test]
+fn reads_closed_picture_geometries_and_builds_clip_and_outside_ring() {
+    let read = |geom: &str| {
+        let props = format!(r#"<a:spPr xmlns:a="{A}">{geom}</a:spPr>"#);
+        let doc = Document::parse(props.as_bytes(), &Limits::default()).unwrap();
+        let mut warnings = Warnings::new();
+        let look = super::picture_properties(&doc, doc.root().unwrap(), &mut warnings);
+        let kinds: Vec<_> = warnings.iter().map(|(w, _)| w.kind()).collect();
+        (look.geometry, kinds)
+    };
+    let frame = Edges::placed(
+        Length::ZERO,
+        Length::ZERO,
+        Length::from_emus(1_524_000).unwrap(),
+        Length::from_emus(1_016_000).unwrap(),
+    )
+    .unwrap();
+    let width = Length::from_emus(38_100).unwrap();
+    for geom_xml in [
+        r#"<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>"#,
+        r#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>"#,
+        r#"<a:prstGeom prst="octagon"><a:avLst/></a:prstGeom>"#,
+    ] {
+        let (geom, kinds) = read(geom_xml);
+        assert_eq!(kinds, Vec::<&str>::new(), "{geom_xml}");
+        assert!(
+            super::picture_clip_path(&geom, frame).is_some(),
+            "{geom_xml}"
+        );
+        assert!(
+            super::picture_outside_ring(&geom, frame, width, rgb(204, 0, 0)).is_some(),
+            "{geom_xml}"
+        );
+    }
+    let (line, line_w) = read(r#"<a:prstGeom prst="line"><a:avLst/></a:prstGeom>"#);
+    assert_eq!(line, Geometry::Rect);
+    assert_eq!(line_w, vec!["drawingml-shaped-picture-not-supported"]);
+    assert!(super::picture_clip_path(&Geometry::Rect, frame).is_none());
+}
+
+#[test]
 fn reads_a_single_solid_line_of_a_picture_and_warns_of_the_others() {
     let solid = r#"<a:solidFill><a:srgbClr val="C00000"/></a:solidFill>"#;
     let width = |emus| Length::from_emus(emus).unwrap();

@@ -147,6 +147,7 @@ const fn holds_no_story(content: &Content) -> bool {
         | Content::Accent(_)
         | Content::Matrix(_)
         | Content::MathBar(_)
+        | Content::MathSlash(_)
         | Content::Scripts(_)
         | Content::Advance(_)
         | Content::Object { .. } => true,

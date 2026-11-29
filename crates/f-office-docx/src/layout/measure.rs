@@ -41,6 +41,7 @@ mod hyphen_points;
 mod matrices;
 mod radicals;
 mod scripts;
+mod slashes;
 mod structures;
 
 use gap_minimums::Stacked;
@@ -558,6 +559,7 @@ fn draws_text(content: &Content) -> bool {
         | Content::Accent(_)
         | Content::Matrix(_)
         | Content::MathBar(_)
+        | Content::MathSlash(_)
         | Content::Scripts(_)
         | Content::Advance(_)
         | Content::Floating(_)
@@ -1155,6 +1157,7 @@ impl Layout<'_> {
                     line: None,
                     shadow: None,
                     soft_edge: None,
+                    geometry: f_office_drawingml::shape::Geometry::Rect,
                     scale_steps: None,
                     on_device_dots: true,
                 });
@@ -1353,6 +1356,7 @@ impl Layout<'_> {
                         Content::Radical(_)
                         | Content::Accent(_)
                         | Content::MathBar(_)
+                        | Content::MathSlash(_)
                         | Content::Matrix(_)
                         | Content::Scripts(_),
                         _,
@@ -1700,6 +1704,7 @@ impl Layout<'_> {
             | Content::Accent(_)
             | Content::Matrix(_)
             | Content::MathBar(_)
+            | Content::MathSlash(_)
             | Content::Scripts(_)
             | Content::Bookmark(_)
             | Content::FieldMark

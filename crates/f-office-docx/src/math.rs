@@ -15,7 +15,7 @@ use f_office_units::Length;
 use crate::body::{
     AccentMark, BarMark, BarSide, CellJustification, Content, DEFAULT_ACCENT, GapMinimum,
     GrownMark, MatrixBase, MatrixMark, MatrixSettings, ROOT_SIGN, RadicalMark, RowSpacing, Run,
-    RunRecord, RunWrapper, ScriptMark, ScriptSide, StackMark, read_wrapped,
+    RunRecord, RunWrapper, ScriptMark, ScriptSide, SlashKind, SlashMark, StackMark, read_wrapped,
 };
 use crate::ns::{M, W};
 use crate::on_off;
@@ -115,6 +115,8 @@ fn ends_with_operand_past(runs: &[Run], skipped: fn(char) -> bool) -> bool {
             Content::Stack(mark) => Some(*mark == StackMark::End),
             // So is a matrix, and each of its cells starts an equation of its own.
             Content::Matrix(mark) => Some(*mark == MatrixMark::End),
+            // A linear or skewed fraction is an operand, and its parts start equations of their own.
+            Content::MathSlash(mark) => Some(*mark == SlashMark::End),
             Content::LineBreak => Some(false),
             _ => None,
         })
@@ -928,23 +930,31 @@ enum FractionKind {
     Bar,
     /// Stacked, without a fraction bar (`noBar`).
     NoBar,
-    /// Its parts in a row: a skewed (`skw`) or a linear (`lin`) fraction.
-    Row,
+    /// Numerator, fraction slash and denominator on one baseline (`lin`).
+    Linear,
+    /// Numerator raised and denominator lowered across a fraction slash (`skw`).
+    Skewed,
 }
 
-/// `ST_FType`, the kind of a fraction (`m:fPr/m:type`): bar and noBar stacked; a skewed and a
-/// linear fraction show their parts in a row, which is not how those kinds look. A missing
-/// value is bar; text outside the type shows in a row, as `lin`.
+/// `ST_FType`, the kind of a fraction (`m:fPr/m:type`): bar and noBar stacked, lin on one
+/// baseline with a slash, and skw with its parts raised and lowered across a slash. A missing
+/// value is bar; text outside the type is read as `lin`.
 const FRACTION_KIND: &Values<FractionKind> = &Values::new(&[
     own("bar", FractionKind::Bar),
-    another("skw", FractionKind::Row),
-    another("lin", FractionKind::Row),
+    own("skw", FractionKind::Skewed),
+    own("lin", FractionKind::Linear),
     own("noBar", FractionKind::NoBar),
 ]);
 
+/// The fraction slash (`U+2044`) drawn between the numerator and the denominator of a linear or
+/// skewed fraction.
+const FRACTION_SLASH: &str = "\u{2044}";
+
 /// A fraction (`m:f`): a stacked fraction (`m:type` `bar`, the default, or `noBar`) marks its
 /// start, the end of its numerator and its end around its parts, in runs with the fraction's
-/// properties (`m:ctrlPr`). A linear or skewed fraction still shows its parts in a row.
+/// properties (`m:ctrlPr`). A linear (`lin`) or skewed (`skw`) fraction keeps its parts at the
+/// enclosing script size and marks its start, its fraction slash (`U+2044`), its denominator and
+/// its end.
 fn fraction(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut Vec<Run>) {
     let doc = reader.doc;
     let settings = doc.child(node, M, "fPr");
@@ -960,7 +970,12 @@ fn fraction(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mu
     let bar = match kind {
         FractionKind::Bar => Some(minimum),
         FractionKind::NoBar => None,
-        FractionKind::Row => return walk(reader, node, script, runs),
+        FractionKind::Linear => {
+            return slashed_fraction(reader, (node, settings), SlashKind::Linear, script, runs);
+        }
+        FractionKind::Skewed => {
+            return slashed_fraction(reader, (node, settings), SlashKind::Skewed, script, runs);
+        }
     };
     let mark = stack_mark(reader, settings, script);
     let step = steps_in(reader, settings, script);
@@ -976,6 +991,35 @@ fn fraction(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mu
         walk(reader, denominator, step(MathStep::Denominator), runs);
     }
     runs.push(mark(StackMark::End));
+}
+
+/// A linear or skewed fraction (`m:f` whose `m:type` is `lin` or `skw`): numerator and
+/// denominator at `script` (no script-size reduction) with the fraction slash (`U+2044`) drawn
+/// in the fraction's control properties between them.
+fn slashed_fraction(
+    reader: &mut PartReader,
+    (node, settings): (NodeId, Option<NodeId>),
+    kind: SlashKind,
+    script: MathScript,
+    runs: &mut Vec<Run>,
+) {
+    let doc = reader.doc;
+    let mark = structure_mark(reader, settings, script);
+    runs.push(mark(Content::MathSlash(SlashMark::Start(kind))));
+    if let Some(numerator) = doc.child(node, M, "num") {
+        walk(reader, numerator, script, runs);
+    }
+    runs.push(mark(Content::MathSlash(SlashMark::Slash)));
+    runs.push(control_symbol(reader, settings, FRACTION_SLASH, script));
+    runs.push(mark(Content::MathSlash(SlashMark::Denominator)));
+    if let Some(denominator) = doc.child(node, M, "den") {
+        let den_script = match kind {
+            SlashKind::Skewed => script.cramped(),
+            SlashKind::Linear => script,
+        };
+        walk(reader, denominator, den_script, runs);
+    }
+    runs.push(mark(Content::MathSlash(SlashMark::End)));
 }
 
 /// The side of its base on which a bar structure draws its bar (`m:pos`).

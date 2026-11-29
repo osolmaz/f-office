@@ -10,13 +10,13 @@
 //! clips of its records.
 
 use f_office_drawingml::color::on_white;
-use f_office_drawingml::shape::outside_ring;
+use f_office_drawingml::shape::{Geometry, outside_ring, picture_clip_path, picture_outside_ring};
 use f_office_drawingml::{Feature as DrawingMlFeature, Warning as DrawingMlWarning};
 use f_office_effects::{MaskFormat, MaskSource};
 use f_office_emf::{Drawing, FontHeight, Frame, Horizontal, Text, Vertical};
 use f_office_paint::{
     Clip, Glyph as PaintGlyph, GlyphRun, Group, GroupClip, GroupPlaces, ImageFormat, Item, Opacity,
-    Rect, Rgb, Turn,
+    PathItem, Rect, Rgb, Turn,
 };
 use f_office_units::{Edges, Length};
 
@@ -62,6 +62,21 @@ impl Layout<'_> {
         } else {
             (self.picture_image(picture, x, top), false)
         };
+        let image = if !baked_line
+            && !image.is_empty()
+            && let Some((commands, fill_rule)) = picture.clip_path(x, top)
+        {
+            vec![Item::Group(Group {
+                items: image,
+                clip: Some(GroupClip {
+                    commands,
+                    fill_rule,
+                }),
+                places: GroupPlaces::Own,
+            })]
+        } else {
+            image
+        };
         match cut.zip(picture.drawn_bounds(x, top)) {
             Some((cut, bounds)) => items.extend(clipped_to(image, bounds, cut)),
             None => items.extend(image),
@@ -90,12 +105,14 @@ impl Layout<'_> {
                 .resolve(&self.shaper.theme().shapes)?;
             Some((on_white(rgb, alpha), width))
         });
+        let clip = picture_clip_path(&picture.geometry, shown);
         super::shadow::soft_edge_picture(super::shadow::SoftEdgePlacement {
             format,
             data: &image.data,
             shown,
             crop: picture.crop,
             border,
+            clip,
             opacity: picture.opacity,
             color: picture.color.clone(),
             turn: picture.turn,
@@ -124,14 +141,22 @@ impl Layout<'_> {
         let cast = decisions::picture_shadow(&self.context.quirks, || {
             let color = shadow.shadow.color(theme)?;
             if opaque_picture(picture) {
-                let covered = picture.covered(x, top)?;
-                let frame = Item::Rect(Rect {
-                    x: covered.left,
-                    y: covered.top,
-                    width: covered.width(),
-                    height: covered.height(),
-                    color: Rgb::default(),
-                });
+                let frame = if let Some((commands, fill_rule)) = picture.clip_path(x, top) {
+                    Item::Path(PathItem {
+                        commands,
+                        fill_rule,
+                        color: Rgb::default(),
+                    })
+                } else {
+                    let covered = picture.covered(x, top)?;
+                    Item::Rect(Rect {
+                        x: covered.left,
+                        y: covered.top,
+                        width: covered.width(),
+                        height: covered.height(),
+                        color: Rgb::default(),
+                    })
+                };
                 let frame: Vec<Item> = std::iter::once(frame).chain(line.cloned()).collect();
                 return super::shadow::items(
                     shadow.shadow.blur,
@@ -180,8 +205,17 @@ impl Layout<'_> {
                 .line
                 .as_ref()?
                 .resolve(&self.shaper.theme().shapes)?;
-            let ring = outside_ring(picture.covered(x, top)?, width, on_white(rgb, alpha));
-            picture.turned_line(x, top, ring)
+            let color = on_white(rgb, alpha);
+            if picture.geometry == Geometry::Rect {
+                let ring = outside_ring(picture.covered(x, top)?, width, color);
+                return picture.turned_line(x, top, ring);
+            }
+            let mut ring =
+                picture_outside_ring(&picture.geometry, picture.shown(x, top)?, width, color)?;
+            if let Item::Path(path) = &mut ring {
+                picture.turn_commands(x, top, &mut path.commands)?;
+            }
+            Some(ring)
         })
     }
 

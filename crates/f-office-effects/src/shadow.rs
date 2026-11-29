@@ -84,6 +84,25 @@ where
         .collect())
 }
 
+/// Rasterizes one closed [`crate::Outline`] to 8-sample coverage in `0.0..=1.0` over
+/// `(columns, rows)`.
+pub(crate) fn rasterize_outline(
+    (columns, rows): (usize, usize),
+    outline: &crate::Outline,
+) -> Result<Vec<f64>, DrawError> {
+    let stroke = pixels(outline.stroke.0);
+    if !(0.0..=MOST_STROKE_PIXELS).contains(&stroke) {
+        return Err(DrawError::Unfit);
+    }
+    let mut room = MOST_EDGES;
+    let segments = edges(&outline.segments, &mut room).ok_or(DrawError::Limit)?;
+    Ok(covers(
+        (columns, rows),
+        &[(segments, outline.rule, stroke / 2.0)],
+        None,
+    ))
+}
+
 /// `units` 1,024ths of a pixel in pixels.
 #[expect(
     clippy::cast_precision_loss,

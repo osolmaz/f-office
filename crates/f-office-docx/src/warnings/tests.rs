@@ -1457,13 +1457,13 @@ fn warns_of_the_outlines_colors_and_effects_that_it_does_not_draw_and_holds_no_t
     const RECT: &str = r#"<a:prstGeom prst="rect"/>"#;
     let solid = |color: &str| format!("{RECT}<a:solidFill>{color}</a:solidFill>");
     let body = [
-        // A picture in an ellipse, with a line, an unsupported tint effect and a shadow.
+        // A picture in an unsupported open line geometry, with a dashed line, tint effect, and shadow.
         drawing(
-            r#"<pic:pic><pic:blipFill><a:blip r:embed="lost"><a:tint hue="0" amt="50000"/></a:blip></pic:blipFill><pic:spPr><a:prstGeom prst="ellipse"/><a:ln><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:prstDash val="dash"/></a:ln><a:effectLst><a:outerShdw/></a:effectLst></pic:spPr></pic:pic>"#,
+            r#"<pic:pic><pic:blipFill><a:blip r:embed="lost"><a:tint hue="0" amt="50000"/></a:blip></pic:blipFill><pic:spPr><a:prstGeom prst="line"/><a:ln><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:prstDash val="dash"/></a:ln><a:effectLst><a:outerShdw/></a:effectLst></pic:spPr></pic:pic>"#,
         ),
-        // A picture fill of an ellipse, in two colors.
+        // A picture fill of an unsupported open line geometry, in two colors.
         shape_with(
-            r#"<a:prstGeom prst="ellipse"/><a:blipFill><a:blip r:embed="lost"><a:duotone/></a:blip></a:blipFill>"#,
+            r#"<a:prstGeom prst="line"/><a:blipFill><a:blip r:embed="lost"><a:duotone/></a:blip></a:blipFill>"#,
         ),
         shape_with(&solid(
             r#"<a:srgbClr val="FF0000"><a:hueOff val="60000"/></a:srgbClr>"#,

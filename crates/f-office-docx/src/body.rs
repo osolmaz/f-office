@@ -166,6 +166,9 @@ pub enum Content {
     Matrix(MatrixMark),
     /// The start or the end of a bar structure of an equation (`m:bar`).
     MathBar(BarMark),
+    /// A place in a linear or skewed fraction of an equation (`m:f` whose `m:type` is `lin` or
+    /// `skw`): its start with its kind, its slash, its denominator, or its end.
+    MathSlash(SlashMark),
     /// A place in the scripts after a base of an equation (`m:sSub`, `m:sSup` and
     /// `m:sSubSup`): the end of the base, the start or the end of a script, or the end of the
     /// scripts.
@@ -295,6 +298,31 @@ pub enum BarSide {
     /// Under the base (`bot`, the default).
     #[default]
     Bottom,
+}
+
+/// The kind of a fraction of an equation drawn with a slash (`m:f` whose `m:type` is `lin` or
+/// `skw`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlashKind {
+    /// Numerator, slash and denominator on one baseline (`lin`).
+    Linear,
+    /// Numerator raised and denominator lowered across a slash (`skw`).
+    Skewed,
+}
+
+/// A place in a linear or skewed fraction of an equation (`m:f`), as [`crate::math`] reads it:
+/// the layout sizes and places the slash, and for a skewed fraction lifts the numerator and
+/// drops the denominator, once the parts are measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlashMark {
+    /// The start of the fraction, before its numerator, with its kind.
+    Start(SlashKind),
+    /// The end of the numerator, right before the fraction slash glyph.
+    Slash,
+    /// The end of the fraction slash glyph, right before the denominator.
+    Denominator,
+    /// The end of the fraction, after its denominator.
+    End,
 }
 
 /// A place in a matrix of an equation (`m:m`), as [`crate::math`] reads it: the layout puts
@@ -1187,6 +1215,7 @@ fn is_empty_paragraph(paragraph: &Paragraph) -> bool {
             | Content::Accent(_)
             | Content::Matrix(_)
             | Content::MathBar(_)
+            | Content::MathSlash(_)
             | Content::Scripts(_)
             | Content::Floating(_)
             | Content::Object { .. }

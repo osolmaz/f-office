@@ -370,6 +370,12 @@ pub trait Fonts {
         let _ = font;
         None
     }
+    /// Returns the constants of the font's `MATH` table that place a skewed fraction's
+    /// numerator and denominator, when the font has them; else nothing.
+    fn math_skewed_fraction(&self, font: FontId) -> Option<f_office_fonts::MathSkewedFraction> {
+        let _ = font;
+        None
+    }
     /// Returns the glyph that a display draws for an n-ary operator's glyph, its first
     /// vertical variant at least as tall as the font's `MATH` table asks, when the font has
     /// one; else nothing.

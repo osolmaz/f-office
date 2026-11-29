@@ -26,12 +26,13 @@ pub use crate::preset::TextRect;
 
 /// The outline of a shape, from its preset geometry (`a:prstGeom`) or its custom paths
 /// (`a:custGeom`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Geometry {
     /// Guides and paths in the shape's box: a custom geometry, or the definition of a preset
     /// shape that F-Office does not draw in its own way.
     Custom(CustomGeometry),
     /// A rectangle.
+    #[default]
     Rect,
     /// A rectangle with rounded corners. The radius is a share of the shorter side, in
     /// 100,000ths.
@@ -55,6 +56,13 @@ impl Geometry {
             self,
             Self::RoundRect(_) | Self::Ellipse | Self::Line | Self::Custom(_)
         )
+    }
+
+    /// Whether the outline is a closed non-rectangle shape that can clip a picture
+    /// (`RoundRect`, `Ellipse`, or `Custom`).
+    #[must_use]
+    pub const fn is_closed_shape(&self) -> bool {
+        matches!(self, Self::RoundRect(_) | Self::Ellipse | Self::Custom(_))
     }
 }
 
@@ -406,6 +414,11 @@ const THINNEST: Length = Length::from_units(Length::UNITS_PER_DOT);
 const HALF_SIDE_SHARE: i64 = DRAWING_WHOLE / 2;
 
 impl ShapeLook {
+    /// Whether the shape is neither rotated nor flipped (`rot == 0`, `flipH == 0`, `flipV == 0`).
+    #[must_use]
+    pub const fn is_upright(&self) -> bool {
+        self.rotation == 0 && !self.flip[0] && !self.flip[1]
+    }
     /// Reads a shape's properties (`spPr`) and its style (`wps:style` or `p:style`), whose
     /// references (`a:fillRef`, `a:lnRef`) give the fill and the line that the properties
     /// leave out. A line width or a name of an enumeration that does not read counts as
@@ -1578,11 +1591,13 @@ fn fixed_shadow(
     })
 }
 
-/// What F-Office can draw of the properties of a picture (`pic:spPr`): the line around it, its
-/// own outer shadow, and its soft-edge radius.
+/// What F-Office can draw of the properties of a picture (`pic:spPr`): its outline geometry, the
+/// line around it, its own outer shadow, and its soft-edge radius.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PictureLook {
+    /// The outline geometry of the picture (`Geometry::Rect` by default).
+    pub geometry: Geometry,
     /// The line around the picture, where it has one that F-Office can draw.
     pub line: Option<PictureLine>,
     /// The picture's own outer shadow that a layout can draw ([`OuterShadow`]), of which the
@@ -1593,29 +1608,45 @@ pub struct PictureLook {
     pub soft_edge: Option<Length>,
 }
 
-/// Reads the properties `props` of a picture (`pic:spPr`): the line that F-Office can draw
-/// around the picture and the picture's outer shadow, where it has them. Warns in `warnings` of
-/// each feature that F-Office does not draw, which draws the picture in its box without them:
-/// an outline other than a rectangle that F-Office draws for a shape
-/// ([`Feature::ShapedPicture`]), a line with a fill that is dashed, compound or not of one
-/// color ([`Feature::PictureLine`]), a shadow that turns with a rotated or flipped picture
-/// (`a:xfrm`), and the effects and the 3-D look that [`effect::effects`] names. A custom
-/// geometry is not read, and another preset warns of its name as for a shape. A picture without
-/// a geometry is a rectangle.
+/// Reads the outline geometry of a picture (`pic:spPr`), warning on [`Feature::ShapedPicture`]
+/// only for non-closed or unreadable shaped geometries.
+fn picture_geometry(doc: &Document, props: NodeId, warnings: &mut Warnings<Warning>) -> Geometry {
+    if let Some(custom) = doc.child(props, A, "custGeom") {
+        if let Some(geom) = custom::read(doc, custom, warnings) {
+            return Geometry::Custom(geom);
+        }
+        warnings.push(Warning::FeatureNotSupported {
+            feature: Feature::ShapedPicture,
+        });
+        return Geometry::Rect;
+    }
+    let Some(preset) = doc.child(props, A, "prstGeom") else {
+        return Geometry::Rect;
+    };
+    match preset_geometry(doc, preset, warnings) {
+        geom @ (Geometry::Rect
+        | Geometry::RoundRect(_)
+        | Geometry::Ellipse
+        | Geometry::Custom(_)) => geom,
+        Geometry::Line => {
+            warnings.push(Warning::FeatureNotSupported {
+                feature: Feature::ShapedPicture,
+            });
+            Geometry::Rect
+        }
+        Geometry::Other => Geometry::Rect,
+    }
+}
+
+/// Reads the properties `props` of a picture (`pic:spPr`): its outline geometry, the line that
+/// F-Office can draw around the picture, its outer shadow, and its soft-edge radius. Warns in
+/// `warnings` of each unsupported feature, drawing the picture in its box without them.
 pub fn picture_properties(
     doc: &Document,
     props: NodeId,
     warnings: &mut Warnings<Warning>,
 ) -> PictureLook {
-    let shaped = doc.child(props, A, "custGeom").is_some()
-        || doc
-            .child(props, A, "prstGeom")
-            .is_some_and(|preset| preset_geometry(doc, preset, warnings).is_shaped());
-    if shaped {
-        warnings.push(Warning::FeatureNotSupported {
-            feature: Feature::ShapedPicture,
-        });
-    }
+    let geometry = picture_geometry(doc, props, warnings);
     // The reader of the picture warns of a rotation that does not read; any rotation but 0
     // turns the picture here.
     let turned = doc.child(props, A, "xfrm").is_some_and(|xfrm| {
@@ -1647,6 +1678,7 @@ pub fn picture_properties(
         line
     });
     PictureLook {
+        geometry,
         line,
         shadow,
         soft_edge,
@@ -1690,6 +1722,100 @@ pub fn outside_ring(frame: Edges<Length>, width: Length, color: Rgb) -> Item {
     let mut ring = rounded(grown, width.div_toward_zero(2));
     ring.extend(rounded(frame, Length::ZERO));
     path(ring, color, FillRule::EvenOdd)
+}
+
+/// Corner radius of a rounded rectangle in `frame` with adjustment share `adjust`.
+fn round_radius(frame: Edges<Length>, adjust: i64) -> Length {
+    let shorter = frame.width().min(frame.height());
+    let share = adjust.clamp(0, HALF_SIDE_SHARE);
+    (shorter * share)
+        .div_toward_zero(DRAWING_WHOLE)
+        .max(Length::ZERO)
+}
+
+/// The closed vector clip path of a shaped picture (`RoundRect`, `Ellipse`, or `Custom`) inside
+/// its un-turned box `frame`, or `None` for a rectangle or open geometry.
+#[must_use]
+pub fn picture_clip_path(
+    geometry: &Geometry,
+    frame: Edges<Length>,
+) -> Option<(Vec<PathCommand>, FillRule)> {
+    match geometry {
+        Geometry::RoundRect(adjust) => Some((
+            rounded(frame, round_radius(frame, *adjust)),
+            FillRule::EvenOdd,
+        )),
+        Geometry::Ellipse => Some((ellipse(frame), FillRule::EvenOdd)),
+        Geometry::Custom(custom) => {
+            let place = Place {
+                frame,
+                flip: [false, false],
+                quarters: 0,
+            };
+            let (filled, _) = custom::fill_and_stroke(
+                custom,
+                &place,
+                Some(Rgb::BLACK),
+                None,
+                None,
+                LineEnds::default(),
+            )
+            .ok()?;
+            let filled = filled?;
+            Some((filled.commands, filled.fill_rule))
+        }
+        Geometry::Rect | Geometry::Line | Geometry::Other => None,
+    }
+}
+
+/// The line of `width` drawn around a picture of `geometry` in `frame`: wholly outside for
+/// `Rect`, `RoundRect`, and `Ellipse`, and stroked along the custom outline for `Custom`.
+#[must_use]
+pub fn picture_outside_ring(
+    geometry: &Geometry,
+    frame: Edges<Length>,
+    width: Length,
+    color: Rgb,
+) -> Option<Item> {
+    let width = width.max(THINNEST);
+    match geometry {
+        Geometry::Rect | Geometry::Line | Geometry::Other => {
+            Some(outside_ring(frame, width, color))
+        }
+        Geometry::RoundRect(adjust) => {
+            let inner_r = round_radius(frame, *adjust);
+            let outer_r = if inner_r == Length::ZERO {
+                width.div_toward_zero(2)
+            } else {
+                inner_r + width
+            };
+            let mut ring = rounded(grow_edges(frame, width), outer_r);
+            ring.extend(rounded(frame, inner_r));
+            Some(path(ring, color, FillRule::EvenOdd))
+        }
+        Geometry::Ellipse => {
+            let mut ring = ellipse(grow_edges(frame, width));
+            ring.extend(ellipse(frame));
+            Some(path(ring, color, FillRule::EvenOdd))
+        }
+        Geometry::Custom(custom) => {
+            let place = Place {
+                frame,
+                flip: [false, false],
+                quarters: 0,
+            };
+            let (_, stroked) = custom::fill_and_stroke(
+                custom,
+                &place,
+                None,
+                Some((color, width.div_toward_zero(2))),
+                None,
+                LineEnds::default(),
+            )
+            .ok()?;
+            stroked.map(Item::Path)
+        }
+    }
 }
 
 /// The fills that a shape's area or line can have and that F-Office does not draw as a color,
