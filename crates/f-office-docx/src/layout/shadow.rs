@@ -70,9 +70,86 @@ pub(super) fn items(
         None,
         frame,
         offset,
+        Length::ZERO,
         blur,
         ShadowColor { rgb, opacity },
     )?])
+}
+
+/// The effect picture of a glow (`a:glow`) of radius `radius` in `color` around a shape whose
+/// items are `items`, which goes before the shape's items: the shape's filled paths dilated by
+/// half the radius and blurred by half the radius at zero offset.
+pub(super) fn glow_items(radius: Length, color: ShadowColor, items: &[Item]) -> Option<Vec<Item>> {
+    if radius <= Length::ZERO || color.opacity.share() <= 0 {
+        return None;
+    }
+    let outlines: Vec<Filled> = items.iter().filter_map(filled).collect();
+    if outlines.is_empty() {
+        return None;
+    }
+    let half = radius.div_round(2);
+    let zero_offset = ShadowOffset {
+        across: Length::ZERO,
+        down: Length::ZERO,
+    };
+    let frame = picture_box(bounds(&outlines)?, zero_offset, radius)?;
+    let refs: Vec<(&[PathCommand], FillRule, Length)> = outlines
+        .iter()
+        .map(|(commands, rule)| (commands.as_slice(), *rule, Length::ZERO))
+        .collect();
+    Some(vec![picture_item(
+        &refs,
+        None,
+        frame,
+        zero_offset,
+        half,
+        half,
+        color,
+    )?])
+}
+
+/// The effect picture of an outer shadow cast by a shape that also carries a glow of radius
+/// `glow_radius`: dilated by half the glow radius and blurred by the quadrature sum of half the
+/// glow radius and the shadow's blur radius.
+pub(super) fn items_with_glow(
+    blur: Length,
+    offset: ShadowOffset,
+    color: ShadowColor,
+    glow_radius: Length,
+    items: &[Item],
+) -> Option<Vec<Item>> {
+    if glow_radius <= Length::ZERO {
+        return self::items(blur, offset, color, items);
+    }
+    let outlines: Vec<Filled> = items.iter().filter_map(filled).collect();
+    if outlines.is_empty() {
+        return None;
+    }
+    let half = glow_radius.div_round(2);
+    let total_blur = combined_blur(half, blur);
+    let grow = glow_radius.checked_add(blur.max(Length::ZERO))?;
+    let frame = picture_box(bounds(&outlines)?, offset, grow)?;
+    let refs: Vec<(&[PathCommand], FillRule, Length)> = outlines
+        .iter()
+        .map(|(commands, rule)| (commands.as_slice(), *rule, Length::ZERO))
+        .collect();
+    Some(vec![picture_item(
+        &refs, None, frame, offset, half, total_blur, color,
+    )?])
+}
+
+/// Integer Euclidean norm `round(sqrt(first^2 + second^2))` for non-negative blur radii.
+pub(super) fn combined_blur(first: Length, second: Length) -> Length {
+    let a = i128::from(first.units().max(0));
+    let b = i128::from(second.units().max(0));
+    let sum = a * a + b * b;
+    let root = sum.isqrt();
+    let rounded = if sum > root * root + root {
+        root + 1
+    } else {
+        root
+    };
+    Length::from_units(i64::try_from(rounded).unwrap_or(i64::MAX))
 }
 
 /// The placement of a raster picture's alpha mask on the page before a shadow's offset.
@@ -100,6 +177,70 @@ pub(super) fn masked_picture(
     blur: Length,
     color: ShadowColor,
 ) -> Option<Item> {
+    masked_picture_effect(
+        covered,
+        line,
+        mask,
+        offset,
+        (Length::ZERO, blur, blur),
+        color,
+    )
+}
+
+/// The effect picture of a glow (`a:glow`) of `radius` in `color` cast by a raster picture's
+/// alpha mask (`mask`) together with its optional border `line`.
+pub(super) fn masked_picture_glow(
+    covered: Edges<Length>,
+    line: Option<&Item>,
+    mask: MaskPlacement,
+    radius: Length,
+    color: ShadowColor,
+) -> Option<Item> {
+    if radius <= Length::ZERO || color.opacity.share() <= 0 {
+        return None;
+    }
+    let half = radius.div_round(2);
+    masked_picture_effect(
+        covered,
+        line,
+        mask,
+        ShadowOffset {
+            across: Length::ZERO,
+            down: Length::ZERO,
+        },
+        (half, half, radius),
+        color,
+    )
+}
+
+/// The effect picture of an outer shadow cast by a raster picture that also carries a glow of
+/// `glow_radius`.
+pub(super) fn masked_picture_with_glow(
+    covered: Edges<Length>,
+    line: Option<&Item>,
+    mask: MaskPlacement,
+    offset: ShadowOffset,
+    blur: Length,
+    glow_radius: Length,
+    color: ShadowColor,
+) -> Option<Item> {
+    if glow_radius <= Length::ZERO {
+        return masked_picture(covered, line, mask, offset, blur, color);
+    }
+    let half = glow_radius.div_round(2);
+    let total_blur = combined_blur(half, blur);
+    let grow = glow_radius.checked_add(blur.max(Length::ZERO))?;
+    masked_picture_effect(covered, line, mask, offset, (half, total_blur, grow), color)
+}
+
+fn masked_picture_effect(
+    covered: Edges<Length>,
+    line: Option<&Item>,
+    mask: MaskPlacement,
+    offset: ShadowOffset,
+    (dilate, blur, grow): (Length, Length, Length),
+    color: ShadowColor,
+) -> Option<Item> {
     let line_outline = line.and_then(filled);
     let mut union = covered;
     if let Some(ref outline) = line_outline
@@ -112,12 +253,12 @@ pub(super) fn masked_picture(
             bottom: union.bottom.max(line_bounds.bottom),
         };
     }
-    let frame = picture_box(union, offset, blur)?;
+    let frame = picture_box(union, offset, grow)?;
     let refs: Vec<(&[PathCommand], FillRule, Length)> = line_outline
         .iter()
         .map(|(commands, rule)| (commands.as_slice(), *rule, Length::ZERO))
         .collect();
-    picture_item(&refs, Some(mask), frame, offset, blur, color)
+    picture_item(&refs, Some(mask), frame, offset, dilate, blur, color)
 }
 
 /// The effect picture of a shadow cast by `commands` (filled by `fill_rule` and stroked along
@@ -135,6 +276,27 @@ pub(super) fn stroked_picture(
     blur: Length,
     color: ShadowColor,
 ) -> Option<Item> {
+    stroked_effect_picture(
+        commands,
+        fill_rule,
+        stroke_width,
+        offset,
+        (Length::ZERO, blur, blur),
+        color,
+    )
+}
+
+/// The effect picture of a dilated and blurred effect (text glow or shadow of glowing text)
+/// cast by `commands` (filled by `fill_rule` and stroked by `stroke_width`), moved by `offset`,
+/// dilated by `dilate`, blurred by `blur`, grown by `grow` around the stroked bounds, in `color`.
+pub(super) fn stroked_effect_picture(
+    commands: &[PathCommand],
+    fill_rule: FillRule,
+    stroke_width: Length,
+    offset: ShadowOffset,
+    (dilate, blur, grow): (Length, Length, Length),
+    color: ShadowColor,
+) -> Option<Item> {
     let ink = exact_bounds(commands)?;
     let half = stroke_width.max(Length::ZERO).div_toward_zero(2);
     let grown = Edges {
@@ -143,12 +305,13 @@ pub(super) fn stroked_picture(
         right: ink.right + half,
         bottom: ink.bottom + half,
     };
-    let frame = picture_box(grown, offset, blur)?;
+    let frame = picture_box(grown, offset, grow)?;
     picture_item(
         &[(commands, fill_rule, stroke_width.max(Length::ZERO))],
         None,
         frame,
         offset,
+        dilate,
         blur,
         color,
     )
@@ -336,10 +499,11 @@ fn picture_item(
     mask: Option<MaskPlacement>,
     frame: Edges<Length>,
     offset: ShadowOffset,
+    dilate: Length,
     blur: Length,
     ShadowColor { rgb, opacity }: ShadowColor,
 ) -> Option<Item> {
-    let parts = blur_parts(blur);
+    let parts = blur_parts(blur.max(dilate));
     let per_inch = i128::from(SHADOW_PIXELS_PER_INCH);
     let inch = i128::from(Length::UNITS_PER_INCH) * parts;
     let pixels = |side: Length| {
@@ -358,27 +522,7 @@ fn picture_item(
         })
     };
     let inch_units = Length::UNITS_PER_INCH.checked_mul(i64::try_from(parts).ok()?)?;
-    let outlines = outlines
-        .iter()
-        .map(|&(commands, rule, stroke_width)| {
-            let stroke = if stroke_width > Length::ZERO {
-                PixelLength::ratio(
-                    stroke_width.units().checked_mul(SHADOW_PIXELS_PER_INCH)?,
-                    inch_units,
-                )?
-            } else {
-                PixelLength::ZERO
-            };
-            Some(Outline {
-                segments: segments(commands, &place)?,
-                rule: match rule {
-                    FillRule::NonZero => ShadowRule::NonZero,
-                    FillRule::EvenOdd => ShadowRule::EvenOdd,
-                },
-                stroke,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let outlines = build_outlines(outlines, inch_units, &place)?;
     let (spread, over) = SHADOW_BLUR_SPREAD;
     let sigma = PixelLength::ratio(
         blur.units()
@@ -386,6 +530,7 @@ fn picture_item(
             .checked_mul(spread)?,
         inch_units.checked_mul(over)?,
     )?;
+    let dilate_px = to_pixel_length(dilate, inch_units)?;
     let mask = match mask {
         Some(mask) => Some(place_mask(mask, &place)?),
         None => None,
@@ -397,6 +542,7 @@ fn picture_item(
             outlines,
             mask,
             blur: sigma,
+            dilate: dilate_px,
             color: [rgb.r, rgb.g, rgb.b],
             opacity: Share::ratio(opacity.share(), DRAWING_WHOLE)?,
         }),
@@ -416,6 +562,39 @@ fn picture_item(
             inks: InkConversion::EmbeddedProfile,
         },
     }))
+}
+
+/// Converts a positive page length to effect-picture pixels at `SHADOW_PIXELS_PER_INCH / parts`.
+fn to_pixel_length(length: Length, inch_units: i64) -> Option<PixelLength> {
+    if length <= Length::ZERO {
+        return Some(PixelLength::ZERO);
+    }
+    PixelLength::ratio(
+        length.units().checked_mul(SHADOW_PIXELS_PER_INCH)?,
+        inch_units,
+    )
+}
+
+/// Converts page-space outlines and stroke widths to effect-picture [`Outline`] values.
+fn build_outlines(
+    outlines: &[(&[PathCommand], FillRule, Length)],
+    inch_units: i64,
+    place: &impl Fn(Point) -> Option<Place>,
+) -> Option<Vec<Outline>> {
+    outlines
+        .iter()
+        .map(|&(commands, rule, stroke_width)| {
+            let stroke = to_pixel_length(stroke_width, inch_units)?;
+            Some(Outline {
+                segments: segments(commands, place)?,
+                rule: match rule {
+                    FillRule::NonZero => ShadowRule::NonZero,
+                    FillRule::EvenOdd => ShadowRule::EvenOdd,
+                },
+                stroke,
+            })
+        })
+        .collect()
 }
 
 /// Converts a page-space [`MaskPlacement`] into shadow-picture pixel coordinates via `place`.

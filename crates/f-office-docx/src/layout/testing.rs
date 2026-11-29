@@ -7,8 +7,8 @@
 use std::fmt::Write;
 
 use f_office_fonts::{
-    FamilyName, FontId, MathBars, MathCorner, MathLimits, MathRadical, MathSkewedFraction,
-    OutlineError,
+    FamilyName, FontId, MathBars, MathCorner, MathLimitGaps, MathLimits, MathRadical,
+    MathSkewedFraction, OutlineError,
 };
 use f_office_paint::{DisplayList, Item, Page, Painted, PathCommand};
 use f_office_units::Length;
@@ -223,6 +223,23 @@ impl Fonts for FakeMath {
         Some(MathSkewedFraction {
             horizontal_gap: 400,
             vertical_gap: 100,
+        })
+    }
+
+    fn math_limit_gaps(&self, _font: FontId) -> Option<MathLimitGaps> {
+        Some(MathLimitGaps {
+            lower_limit_gap_min: 100,
+            upper_limit_gap_min: 100,
+        })
+    }
+
+    fn math_stretch_stack(&self, _font: FontId) -> Option<f_office_fonts::MathStretchStack> {
+        Some(f_office_fonts::MathStretchStack {
+            top_shift_up: 800,
+            bottom_shift_down: 600,
+            gap_above_min: 100,
+            gap_below_min: 100,
+            min_connector_overlap: 100,
         })
     }
 

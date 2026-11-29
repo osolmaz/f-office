@@ -252,6 +252,7 @@ fn shadow(left: f64, sigma: f64) -> Picture {
             }],
             mask: None,
             blur,
+            dilate: PixelLength::ZERO,
             color: [0, 0, 0],
             opacity: Share::ratio(43, 100).unwrap(),
         }),
@@ -439,6 +440,7 @@ fn reads_and_draws_picture_mask_shadows_with_outlines_opacity_and_rotation() {
             }],
             mask: Some(mask),
             blur: PixelLength::ZERO,
+            dilate: PixelLength::ZERO,
             color: [0, 0, 0],
             opacity: Share::ratio(43, 100).unwrap(),
         }),
@@ -487,6 +489,7 @@ fn draws_opaque_picture_mask_without_image_decoder() {
                 clip: [zero, zero, half, full],
             }),
             blur: PixelLength::ZERO,
+            dilate: PixelLength::ZERO,
             color: [0, 0, 0],
             opacity: full,
         }),
@@ -544,4 +547,35 @@ fn round_trips_and_feathers_soft_edge_picture() {
         &pixels[(20 * 40 + 20) * 4..(20 * 40 + 20) * 4 + 3],
         [32, 64, 128]
     );
+}
+
+#[test]
+fn draws_dilated_shadow() {
+    let picture = Picture {
+        width: 40,
+        height: 40,
+        scene: Scene::Shadow(Shadow {
+            outlines: vec![Outline {
+                segments: rectangle(15.0, 15.0, 25.0, 25.0),
+                rule: FillRule::NonZero,
+                stroke: PixelLength::ZERO,
+            }],
+            mask: None,
+            blur: PixelLength::ZERO,
+            dilate: PixelLength::ratio(5, 1).unwrap(),
+            color: [255, 0, 0],
+            opacity: Share::ratio(1, 1).unwrap(),
+        }),
+    };
+    let encoded = picture.encode();
+    assert_eq!(bytes::read(&encoded), Some(picture));
+    let Rgba { pixels, .. } = draw(&encoded, u64::MAX).unwrap();
+    let alpha = alphas(&pixels);
+    let at = |column: usize, row: usize| alpha[row * 40 + column];
+    // Straight edge dilates 5 px outward (x=10..=29); diagonal corner rounds at radius 5
+    // (distance from (15,15) to (10,10) is sqrt(50) > 5, so (10,10) is clear while (12,12) is lit).
+    assert_eq!(at(10, 20), 255);
+    assert_eq!(at(9, 20), 0);
+    assert_eq!(at(12, 12), 255);
+    assert_eq!(at(10, 10), 0);
 }

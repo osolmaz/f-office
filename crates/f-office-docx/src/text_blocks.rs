@@ -596,6 +596,8 @@ fn paragraph_text(paragraph: &Paragraph) -> String {
             | Content::Matrix(_)
             | Content::MathBar(_)
             | Content::MathSlash(_)
+            | Content::MathLimit(_)
+            | Content::GroupChr(_)
             | Content::Scripts(_)
             | Content::Advance(_) => {}
         }

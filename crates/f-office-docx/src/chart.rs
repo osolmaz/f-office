@@ -18,8 +18,9 @@ use crate::floating::{Floating, body_insets};
 use crate::ns::{A, C, R};
 use crate::params::{
     CHART_DATA_LABEL_INSETS, CHART_EXPONENT_LIMIT, CHART_GAP_WIDTH, CHART_OVERLAP,
-    CHART_STYLE_LINE_TINT, CHART_STYLE_SHADE_FLOOR, CHART_STYLED_TITLE_SIZE, CHART_TEXT_SIZE,
-    MAX_CHART_POINTS,
+    CHART_STYLE_C14_OFFSET, CHART_STYLE_COLUMNS, CHART_STYLE_DARK_TINTS, CHART_STYLE_FLAT_ROWS,
+    CHART_STYLE_LINE_TINT, CHART_STYLE_MAX, CHART_STYLE_SHADE_FLOOR, CHART_STYLED_TITLE_SIZE,
+    CHART_TEXT_SIZE, MAX_CHART_POINTS,
 };
 use crate::props::FontRef;
 use crate::reader::settings::PlotRules;
@@ -111,6 +112,28 @@ pub struct Columns {
     pub other_labels: bool,
     /// Whether the value axis is deleted and where the category labels stand.
     pub axis_forms: AxisForms,
+    /// Secondary right value axis of a combination chart (`valAx` at `axPos="r"`), when its line
+    /// group plots on an independent right scale.
+    pub secondary_axis: Option<Box<SecondaryValueAxis>>,
+}
+
+/// Secondary right value axis of a combination chart (`c:valAx` at `axPos="r"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecondaryValueAxis {
+    /// Explicit scale (`c:min`, `c:max`, `c:majorUnit`).
+    pub scale: SetScale,
+    /// Label format of the secondary right value axis.
+    pub format: LabelFormat,
+    /// Label size in half-points.
+    pub label_size: i64,
+    /// Label fill color, or `None` for automatic black.
+    pub label_fill: Option<DrawColor>,
+    /// Axis line look (`c:spPr`).
+    pub line: ShapeLook,
+    /// Whether outside major tick marks are drawn on the secondary right value axis.
+    pub ticks: bool,
+    /// Whether secondary axis labels are hidden (`c:delete val="1"` or `c:tickLblPos val="none"`).
+    pub labels_hidden: bool,
 }
 
 /// The forms of a drawn chart's axes besides both axes shown with their labels next to them,
@@ -894,19 +917,24 @@ impl DataLabelPosition {
     }
 
     /// The pie-room position of a pie's data labels (`c:dLbls` and every non-deleted `c:dLbl`
-    /// override): preserves the shared position when all agree; when known pie positions are
-    /// mixed, returns `BestFit` (shrunk) if every position is outside-capable (`Default`,
-    /// `BestFit`, or `OutsideEnd`) and `Center` (full radius) if any position is inside (`Center`
-    /// or `InsideEnd`). Returns `Other` if any position is outside the pie positions.
+    /// override): preserves the shared position when all agree or when any `c:dLbl` is deleted
+    /// (`delete="1"`, in which case Word decides the circle shrink from `c:dLbls/c:dLblPos`
+    /// alone); otherwise, when known pie positions are mixed, returns `BestFit` (shrunk) if every
+    /// position is outside-capable (`Default`, `BestFit`, or `OutsideEnd`) and `Center` (full
+    /// radius) if any position is inside (`Center` or `InsideEnd`). Returns `Other` if any
+    /// position is outside the pie positions.
     fn for_pie(doc: &Document, labels: NodeId) -> Self {
         let series = Self::own(doc, labels);
-        let mut points = doc.child_elements(labels).filter(|&node| {
+        let has_deleted = doc
+            .child_elements(labels)
+            .any(|node| doc.is(node, C, "dLbl") && Flag::of(doc, node, "delete") == Flag::On);
+        let points = doc.child_elements(labels).filter(|&node| {
             doc.is(node, C, "dLbl")
                 && Flag::of(doc, node, "delete") != Flag::On
                 && doc.child(node, C, "dLblPos").is_some()
         });
         let positions: Vec<Self> = std::iter::once(series)
-            .chain(points.by_ref().map(|point| Self::own(doc, point)))
+            .chain(points.map(|point| Self::own(doc, point)))
             .collect();
         if positions.iter().any(|pos| {
             !matches!(
@@ -915,7 +943,7 @@ impl DataLabelPosition {
             )
         }) {
             Self::Other
-        } else if positions.iter().all(|&pos| pos == series) {
+        } else if has_deleted || positions.iter().all(|&pos| pos == series) {
             series
         } else if positions
             .iter()
@@ -928,14 +956,52 @@ impl DataLabelPosition {
     }
 }
 
+/// Whether `<c:showPercent>` is requested before format resolution.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkupPercent {
+    Hidden,
+    Shown,
+}
+
+/// Which text parts and separator a series' `<c:dLbls>` asks for before format resolution.
+struct MarkupLabelParts {
+    show_ser_name: bool,
+    show_cat_name: bool,
+    show_val: bool,
+    percent: MarkupPercent,
+    separator: Option<String>,
+    own_format: Option<FormatCode>,
+}
+
+/// Per-point `<c:dLbl>` markup before format/font resolution.
+enum MarkupPointLabel {
+    Deleted,
+    Custom(Box<MarkupPointSpec>),
+}
+
+/// Unresolved per-point `<c:dLbl>` properties.
+struct MarkupPointSpec {
+    position: DataLabelPosition,
+    size: Option<i64>,
+    font: Option<FontRef>,
+    fill: Box<Look<Option<DrawColor>>>,
+    insets: Edges<Length>,
+    format: FormatCode,
+    parts: MarkupLabelParts,
+    rich_lines: Option<Vec<String>>,
+    layout: PointLabelLayout,
+}
+
 /// What a series' data labels are, as the part writes them: before the chart text gives the
 /// size and the font that they leave open.
 enum LabelMarkup {
     /// No data labels.
     Hidden,
-    /// The values alone at a position that F-Office reads ([`SeriesLabels::Values`] where the
-    /// chart draws them there).
+    /// One or more supported label parts at a position that F-Office reads ([`SeriesLabels::Values`]
+    /// where the chart draws them there), optionally with per-point `<c:dLbl>` overrides.
     Values {
+        /// Whether points without a `<c:dLbl>` override show the series-level label.
+        show_default: bool,
         /// Where they stand.
         position: DataLabelPosition,
         /// The size that their text sets, in half-points.
@@ -946,8 +1012,12 @@ enum LabelMarkup {
         fill: Box<Look<Option<DrawColor>>>,
         /// The insets of their text box.
         insets: Edges<Length>,
-        /// Their number format code.
+        /// Their number format code (own `c:numFmt`, else cached source format).
         format: FormatCode,
+        /// Which text parts and separator to show, plus own non-source-linked format code.
+        parts: Box<MarkupLabelParts>,
+        /// Sparse per-point overrides (`(point_index, override)`).
+        point_overrides: Vec<(usize, MarkupPointLabel)>,
     },
     /// Another form ([`SeriesLabels::Other`]).
     Other,
@@ -957,26 +1027,44 @@ impl LabelMarkup {
     /// The series' labels in a drawn chart, with the size and the font that `text` gives
     /// where their own text leaves them open, the label format that `rules` give their format
     /// code, and the warnings of their fill in `warnings`. F-Office draws the labels only at
-    /// the positions `drawn_at` that its chart's rules place, and no labels in a format that
-    /// the target does not write.
+    /// the positions `drawn_at` that its chart's rules place, percentages only where
+    /// `allow_percent` holds (pies and doughnuts), and no labels in a format that the target
+    /// does not write.
     fn drawn(
         self,
-        (drawn_at, rules): (&[DataLabelPosition], PlotRules),
+        (drawn_at, allow_percent, rules): (&[DataLabelPosition], bool, PlotRules),
         text: &ChartText,
         warnings: &mut Warnings<DrawingMlWarning>,
     ) -> SeriesLabels {
         match self {
             Self::Hidden => SeriesLabels::Hidden,
-            Self::Values { position, .. } if !drawn_at.contains(&position) => SeriesLabels::Other,
+            Self::Other => SeriesLabels::Other,
             Self::Values {
+                show_default,
                 position,
                 size,
                 font,
                 fill,
                 insets,
                 format,
+                parts,
+                point_overrides,
             } => {
-                let Some(format) = format.decided(rules, LabelPlace::Data) else {
+                if show_default && !drawn_at.contains(&position) {
+                    return SeriesLabels::Other;
+                }
+                let Some((val_format, percent, parts_sep, show_ser, show_cat, show_val)) =
+                    resolve_series_parts(show_default, *parts, &format, (allow_percent, rules))
+                else {
+                    return SeriesLabels::Other;
+                };
+                let Some(resolved_points) = resolve_point_overrides(
+                    point_overrides,
+                    position,
+                    (drawn_at, allow_percent, rules),
+                    text,
+                    warnings,
+                ) else {
                     return SeriesLabels::Other;
                 };
                 let fill = *fill;
@@ -987,20 +1075,327 @@ impl LabelMarkup {
                     font: text.font(font),
                     fill: fill.value,
                     insets,
-                    format,
+                    format: val_format,
+                    parts: DataLabelParts {
+                        show_ser_name: show_ser,
+                        show_cat_name: show_cat,
+                        show_val,
+                        percent,
+                        separator: parts_sep,
+                    },
+                    show_default,
+                    point_overrides: resolved_points,
                 })
             }
-            Self::Other => SeriesLabels::Other,
         }
     }
 }
 
+/// Resolves value and percentage formats for series-level `parts` (when `active` is false, returns
+/// benign placeholders because only per-point overrides are displayed).
+fn resolve_series_parts(
+    active: bool,
+    parts: MarkupLabelParts,
+    format: &FormatCode,
+    (allow_percent, rules): (bool, PlotRules),
+) -> Option<(LabelFormat, PercentMode, Option<String>, bool, bool, bool)> {
+    if !active {
+        return Some((
+            LabelFormat::all_digits(),
+            PercentMode::Hidden,
+            parts.separator,
+            false,
+            false,
+            false,
+        ));
+    }
+    if parts.percent == MarkupPercent::Shown && !allow_percent {
+        return None;
+    }
+    let val_format = if parts.show_val {
+        format.decided(rules, LabelPlace::Data)?
+    } else {
+        LabelFormat::all_digits()
+    };
+    let percent = resolved_percent_mode(parts.percent, parts.own_format.as_ref(), rules)?;
+    Some((
+        val_format,
+        percent,
+        parts.separator,
+        parts.show_ser_name,
+        parts.show_cat_name,
+        parts.show_val,
+    ))
+}
+
+/// Resolves every parsed `<c:dLbl>` override into [`PointLabelOverride`], returning `None` if any
+/// point uses an unsupported position, format, or percentage mode.
+fn resolve_point_overrides(
+    overrides: Vec<(usize, MarkupPointLabel)>,
+    series_position: DataLabelPosition,
+    (drawn_at, allow_percent, rules): (&[DataLabelPosition], bool, PlotRules),
+    text: &ChartText,
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Option<Vec<(usize, PointLabelOverride)>> {
+    let mut out = Vec::with_capacity(overrides.len());
+    for (idx, item) in overrides {
+        match item {
+            MarkupPointLabel::Deleted => out.push((idx, PointLabelOverride::Deleted)),
+            MarkupPointLabel::Custom(spec) => {
+                let spec = *spec;
+                let effective_pos = if spec.position == DataLabelPosition::Default
+                    && !drawn_at.contains(&DataLabelPosition::Default)
+                {
+                    series_position
+                } else {
+                    spec.position
+                };
+                if !drawn_at.contains(&effective_pos) {
+                    return None;
+                }
+                let has_rich = spec.rich_lines.is_some();
+                let (val_format, percent, sep, show_ser, show_cat, show_val) =
+                    resolve_series_parts(
+                        !has_rich,
+                        spec.parts,
+                        &spec.format,
+                        (allow_percent, rules),
+                    )?;
+                let fill = *spec.fill;
+                warnings.extend(fill.warnings, std::convert::identity);
+                out.push((
+                    idx,
+                    PointLabelOverride::Custom(Box::new(PointLabelSpec {
+                        label: DataLabelText {
+                            position: effective_pos,
+                            size: text.size(spec.size),
+                            font: text.font(spec.font),
+                            fill: fill.value,
+                            insets: spec.insets,
+                            format: val_format,
+                            parts: DataLabelParts {
+                                show_ser_name: show_ser,
+                                show_cat_name: show_cat,
+                                show_val,
+                                percent,
+                                separator: sep,
+                            },
+                            show_default: true,
+                            point_overrides: Vec::new(),
+                        },
+                        rich_lines: spec.rich_lines,
+                        layout: spec.layout,
+                    })),
+                ));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Resolves how `c:showPercent` formats slice shares: `PercentMode::Hidden` when off,
+/// `PercentMode::Integer` when Word uses integer `0%` with largest-remainder rounding (omitted,
+/// source-linked, `"0%"`, or a non-percentage format), `PercentMode::Format(fmt)` for an explicit
+/// decimal percentage format such as `"0.0%"`, or `None` when an explicit percentage format is
+/// unsupported by `rules`.
+fn resolved_percent_mode(
+    percent: MarkupPercent,
+    own_format: Option<&FormatCode>,
+    rules: PlotRules,
+) -> Option<PercentMode> {
+    if percent == MarkupPercent::Hidden {
+        return Some(PercentMode::Hidden);
+    }
+    let Some(own) = own_format else {
+        return Some(PercentMode::Integer);
+    };
+    let trimmed = own.0.trim();
+    if !trimmed.contains('%') || trimmed == "0%" {
+        return Some(PercentMode::Integer);
+    }
+    own.decided(rules, LabelPlace::Data)
+        .map(PercentMode::Format)
+}
+
+/// Reads non-source-linked `<c:numFmt formatCode="..."/>` on `node`, if present.
+fn own_num_fmt(doc: &Document, node: NodeId) -> Option<FormatCode> {
+    doc.child(node, C, "numFmt")
+        .filter(|&own| {
+            !doc.attribute(own, None, "sourceLinked")
+                .is_some_and(f_office_drawingml::boolean)
+        })
+        .map(|own| {
+            FormatCode(
+                doc.attribute(own, None, "formatCode")
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+}
+
+/// On `<c:dLbl>`, an omitted `c:show*` flag defaults to ON in Word for Windows (unlike `<c:dLbls>`
+/// where omitted flags are OFF). Returns `false` only when the flag is explicitly written off.
+fn flag_default_on(doc: &Document, node: NodeId, name: &str) -> bool {
+    Flag::of(doc, node, name) != Flag::Off
+}
+
+/// Reads `<c:layout>` on a per-point `<c:dLbl>` into [`PointLabelLayout`], or `None` if an
+/// unsupported manual-layout mode is written.
+fn read_point_layout(reader: &mut PartReader, point: NodeId) -> Option<PointLabelLayout> {
+    let doc = reader.doc;
+    let Some(layout) = doc.child(point, C, "layout") else {
+        return Some(PointLabelLayout::Automatic);
+    };
+    let Some(manual) = doc.child(layout, C, "manualLayout") else {
+        return Some(PointLabelLayout::Automatic);
+    };
+    let parsed = ManualLayout::read(reader, manual);
+    let [x, y, _, _] = parsed.edges;
+    match parsed.modes {
+        [LayoutMode::Edge, LayoutMode::Edge] => Some(PointLabelLayout::Edge { x: x?, y: y? }),
+        [LayoutMode::Factor, LayoutMode::Factor] => Some(PointLabelLayout::Offset {
+            dx: x.unwrap_or(Decimal::ZERO),
+            dy: y.unwrap_or(Decimal::ZERO),
+        }),
+        _ => None,
+    }
+}
+
+/// Outcome of reading `<c:tx>` on a per-point `<c:dLbl>`.
+enum RichTextRead {
+    Absent,
+    Lines(Vec<String>),
+    Unsupported,
+}
+
+/// Reads `<c:tx>` on a per-point `<c:dLbl>`: `Absent` when missing, `Lines` for `<c:tx><c:rich>`
+/// with one line per `<a:p>`, and `Unsupported` for any other `<c:tx>` form.
+fn read_point_rich_lines(doc: &Document, point: NodeId) -> RichTextRead {
+    let Some(tx) = doc.child(point, C, "tx") else {
+        return RichTextRead::Absent;
+    };
+    let Some(rich) = doc.child(tx, C, "rich") else {
+        return RichTextRead::Unsupported;
+    };
+    let mut lines = Vec::new();
+    for para in doc.child_elements(rich).filter(|&n| doc.is(n, A, "p")) {
+        let mut line = String::new();
+        for child in doc.child_elements(para) {
+            if (doc.is(child, A, "r") || doc.is(child, A, "fld"))
+                && let Some(t) = doc.child(child, A, "t")
+            {
+                line.push_str(&doc.text_content(t));
+            }
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        RichTextRead::Unsupported
+    } else {
+        RichTextRead::Lines(lines)
+    }
+}
+
+/// Series-level `<c:dLbls>` defaults inherited by `<c:dLbl>` overrides when omitted.
+struct SeriesLabelDefaults<'a> {
+    format: &'a FormatCode,
+    separator: Option<&'a str>,
+    size: Option<i64>,
+    font: Option<&'a FontRef>,
+    insets: Edges<Length>,
+    node: NodeId,
+}
+
+/// Reads one `<c:dLbl>` child of `<c:dLbls>`, inheriting text properties and format from the
+/// series-level `dLbls` where omitted. Returns `None` if the `<c:dLbl>` uses an unsupported
+/// feature (legend key, bubble size, unknown position, unsupported layout, or non-rich `c:tx`).
+fn read_point_label(
+    reader: &mut PartReader,
+    point: NodeId,
+    series: &SeriesLabelDefaults<'_>,
+) -> Option<(usize, MarkupPointLabel)> {
+    let doc = reader.doc;
+    let idx = read_value(reader, point, "idx", |v| v.parse::<usize>().ok())?;
+    if Flag::of(doc, point, "delete").is_on() {
+        return Some((idx, MarkupPointLabel::Deleted));
+    }
+    if flag_default_on(doc, point, "showLegendKey") || flag_default_on(doc, point, "showBubbleSize")
+    {
+        return None;
+    }
+    let position = DataLabelPosition::own(doc, point);
+    if position == DataLabelPosition::Other {
+        return None;
+    }
+    let layout = read_point_layout(reader, point)?;
+    let rich_lines = match read_point_rich_lines(doc, point) {
+        RichTextRead::Absent => None,
+        RichTextRead::Lines(lines) => Some(lines),
+        RichTextRead::Unsupported => return None,
+    };
+    let show_val = flag_default_on(doc, point, "showVal");
+    let show_cat_name = flag_default_on(doc, point, "showCatName");
+    let show_ser_name = flag_default_on(doc, point, "showSerName");
+    let show_percent = flag_default_on(doc, point, "showPercent");
+    let any_part = show_val || show_cat_name || show_ser_name || show_percent;
+    if rich_lines.is_none() && !any_part {
+        return Some((idx, MarkupPointLabel::Deleted));
+    }
+    let own_format = own_num_fmt(doc, point);
+    let format = own_format.clone().unwrap_or_else(|| series.format.clone());
+    let separator = doc
+        .child(point, C, "separator")
+        .map(|sep| doc.text_content(sep))
+        .or_else(|| series.separator.map(str::to_owned))
+        .or_else(|| Some(", ".to_owned()));
+    let body = doc
+        .child(point, C, "txPr")
+        .and_then(|text| doc.child(text, A, "bodyPr"));
+    let insets = if body.is_some() {
+        body_insets(reader, body, CHART_DATA_LABEL_INSETS)
+    } else {
+        series.insets
+    };
+    let own_fill = text_fill(doc, point);
+    let fill = if own_fill.value.is_some() {
+        own_fill
+    } else {
+        text_fill(doc, series.node)
+    };
+    Some((
+        idx,
+        MarkupPointLabel::Custom(Box::new(MarkupPointSpec {
+            position,
+            size: text_size(reader, point).or(series.size),
+            font: text_font(doc, point).or_else(|| series.font.cloned()),
+            fill: Box::new(fill),
+            insets,
+            format,
+            parts: MarkupLabelParts {
+                show_ser_name,
+                show_cat_name,
+                show_val,
+                percent: if show_percent {
+                    MarkupPercent::Shown
+                } else {
+                    MarkupPercent::Hidden
+                },
+                separator,
+                own_format,
+            },
+            rich_lines,
+            layout,
+        })),
+    ))
+}
+
 /// The data labels `labels` of a series (its own `c:dLbls`, else its group's) whose cached
-/// values have the format code `source`. They show the values alone when only `c:showVal` is
-/// on, no label of one point (`c:dLbl`) follows, no legend key is shown, and F-Office reads the
-/// position ([`DataLabelPosition`]); their number format code is their `c:numFmt`'s,
-/// else `source` when it is linked to the source or missing. Labels that are deleted and show
-/// no point are hidden.
+/// values have the format code `source`. Supports any non-empty combination of `c:showSerName`,
+/// `c:showCatName`, `c:showVal`, and `c:showPercent` with optional `<c:separator>` and per-point
+/// `<c:dLbl>` overrides when no legend key or bubble size is shown and F-Office reads the
+/// position ([`DataLabelPosition`]); their number format code is their `c:numFmt`'s, else
+/// `source` when it is linked to the source or missing. Labels that are deleted and show no
+/// point are hidden.
 fn label_markup(
     reader: &mut PartReader,
     labels: Option<NodeId>,
@@ -1014,50 +1409,72 @@ fn label_markup(
         .child_elements(labels)
         .filter(|&node| doc.is(node, C, "dLbl"))
         .collect();
-    if !shows_labels(doc, labels) {
-        return if points.iter().any(|&point| shows_labels(doc, point)) {
-            LabelMarkup::Other
-        } else {
-            LabelMarkup::Hidden
-        };
+    let show_default = shows_labels(doc, labels);
+    if !show_default && !points.iter().any(|&point| shows_labels(doc, point)) {
+        return LabelMarkup::Hidden;
     }
-    let format = doc
-        .child(labels, C, "numFmt")
-        .filter(|&own| {
-            !doc.attribute(own, None, "sourceLinked")
-                .is_some_and(f_office_drawingml::boolean)
-        })
-        .map_or_else(
-            || source.clone(),
-            |own| {
-                FormatCode(
-                    doc.attribute(own, None, "formatCode")
-                        .unwrap_or_default()
-                        .to_owned(),
-                )
-            },
-        );
-    let values_only = SHOWN_LABEL_PARTS
-        .iter()
-        .all(|&name| Flag::of(doc, labels, name).is_on() == (name == "showVal"));
-    let position = DataLabelPosition::of(doc, labels);
-    if !values_only
-        || !points.is_empty()
-        || Flag::of(doc, labels, "showLegendKey").is_on()
-        || position == DataLabelPosition::Other
+    let own_format = own_num_fmt(doc, labels);
+    let format = own_format.clone().unwrap_or_else(|| source.clone());
+    let show_val = Flag::of(doc, labels, "showVal").is_on();
+    let show_cat_name = Flag::of(doc, labels, "showCatName").is_on();
+    let show_ser_name = Flag::of(doc, labels, "showSerName").is_on();
+    let show_percent = Flag::of(doc, labels, "showPercent").is_on();
+    let show_bubble = Flag::of(doc, labels, "showBubbleSize").is_on();
+    let any_part = show_val || show_cat_name || show_ser_name || show_percent;
+    let position = DataLabelPosition::own(doc, labels);
+    if show_default
+        && (!any_part
+            || show_bubble
+            || Flag::of(doc, labels, "showLegendKey").is_on()
+            || position == DataLabelPosition::Other)
     {
         return LabelMarkup::Other;
     }
+    let separator = doc
+        .child(labels, C, "separator")
+        .map(|sep| doc.text_content(sep));
     let body = doc
         .child(labels, C, "txPr")
         .and_then(|text| doc.child(text, A, "bodyPr"));
+    let size = text_size(reader, labels);
+    let font = text_font(doc, labels);
+    let insets = body_insets(reader, body, CHART_DATA_LABEL_INSETS);
+    let defaults = SeriesLabelDefaults {
+        format: &format,
+        separator: separator.as_deref(),
+        size,
+        font: font.as_ref(),
+        insets,
+        node: labels,
+    };
+    let mut point_overrides = Vec::with_capacity(points.len());
+    for point in points {
+        let Some(entry) = read_point_label(reader, point, &defaults) else {
+            return LabelMarkup::Other;
+        };
+        point_overrides.push(entry);
+    }
     LabelMarkup::Values {
+        show_default,
         position,
-        size: text_size(reader, labels),
-        font: text_font(doc, labels),
+        size,
+        font,
         fill: Box::new(text_fill(doc, labels)),
-        insets: body_insets(reader, body, CHART_DATA_LABEL_INSETS),
+        insets,
         format,
+        parts: Box::new(MarkupLabelParts {
+            show_ser_name,
+            show_cat_name,
+            show_val,
+            percent: if show_percent {
+                MarkupPercent::Shown
+            } else {
+                MarkupPercent::Hidden
+            },
+            separator,
+            own_format,
+        }),
+        point_overrides,
     }
 }
 
@@ -1257,6 +1674,114 @@ pub enum SeriesLabels {
     Other,
 }
 
+/// How a pie or doughnut data label formats its share percentage (`c:showPercent`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PercentMode {
+    /// Percentage is not displayed.
+    #[default]
+    Hidden,
+    /// Integer `0%` with largest-remainder (Hamilton) rounding so non-blank slices sum to 100%.
+    Integer,
+    /// Explicit decimal percentage format (such as `0.0%`), rounded independently per slice.
+    Format(LabelFormat),
+}
+
+impl PercentMode {
+    /// Whether the label includes a percentage part.
+    #[must_use]
+    pub const fn is_shown(&self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+}
+
+/// Which text parts and separator a series' drawn data labels display.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataLabelParts {
+    /// Whether to include the series name (`c:showSerName`).
+    pub show_ser_name: bool,
+    /// Whether to include the category name (`c:showCatName`).
+    pub show_cat_name: bool,
+    /// Whether to include the formatted point value (`c:showVal`).
+    pub show_val: bool,
+    /// Whether and how to include the point's share percentage (`c:showPercent`, pies/doughnuts).
+    pub percent: PercentMode,
+    /// Explicit `<c:separator>` text, or `None` when omitted (Word defaults to `"\n"` when
+    /// `percent` is shown, else `", "`).
+    pub separator: Option<String>,
+}
+
+impl Default for DataLabelParts {
+    fn default() -> Self {
+        Self {
+            show_ser_name: false,
+            show_cat_name: false,
+            show_val: true,
+            percent: PercentMode::Hidden,
+            separator: None,
+        }
+    }
+}
+
+impl DataLabelParts {
+    /// Whether the label shows only the formatted value (`c:showVal` alone).
+    #[must_use]
+    pub const fn is_value_only(&self) -> bool {
+        self.show_val && !self.show_ser_name && !self.show_cat_name && !self.percent.is_shown()
+    }
+
+    /// The separator placed between consecutive displayed parts.
+    #[must_use]
+    pub fn effective_separator(&self) -> &str {
+        self.separator
+            .as_deref()
+            .unwrap_or(if self.percent.is_shown() { "\n" } else { ", " })
+    }
+}
+
+/// Manual placement of one point's data label (`c:dLbl/c:layout/c:manualLayout`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointLabelLayout {
+    /// Automatic placement from the label's position.
+    #[default]
+    Automatic,
+    /// Relative shift `(dx, dy)` in fractions of the chart frame's width and height
+    /// (`xMode`/`yMode` omitted or `factor`).
+    Offset {
+        /// Horizontal shift fraction of the chart frame's width (`c:x`).
+        dx: Decimal,
+        /// Vertical shift fraction of the chart frame's height (`c:y`).
+        dy: Decimal,
+    },
+    /// Absolute top-left `(x, y)` in fractions of the chart frame's width and height
+    /// (`xMode="edge"` and `yMode="edge"`).
+    Edge {
+        /// Left edge fraction of the chart frame's width (`c:x`).
+        x: Decimal,
+        /// Top edge fraction of the chart frame's height (`c:y`).
+        y: Decimal,
+    },
+}
+
+/// Per-point override of a series' data labels (`c:dLbl` inside `c:dLbls`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PointLabelOverride {
+    /// `<c:delete val="1"/>` — hides this point's label.
+    Deleted,
+    /// Custom settings for this point.
+    Custom(Box<PointLabelSpec>),
+}
+
+/// Resolved settings for one point's `<c:dLbl>` override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointLabelSpec {
+    /// Text look, position, format, and parts for this point.
+    pub label: DataLabelText,
+    /// Optional custom rich-text paragraphs (`c:tx/c:rich`), one line per `<a:p>`.
+    pub rich_lines: Option<Vec<String>>,
+    /// Manual offset or edge placement from `c:layout/c:manualLayout`.
+    pub layout: PointLabelLayout,
+}
+
 /// What the data labels that show a series' values set of their text: their own `a:defRPr`, else
 /// the chart text's ([`ChartText`]), and the insets of their text box.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1275,6 +1800,12 @@ pub struct DataLabelText {
     /// The label format in which they write their values: their own `c:numFmt`, else that of
     /// the series' cache.
     pub format: LabelFormat,
+    /// Which text parts and separator to display.
+    pub parts: DataLabelParts,
+    /// Whether points without an entry in `point_overrides` draw the series-level label.
+    pub show_default: bool,
+    /// Sparse per-point `<c:dLbl>` overrides indexed by point index (`c:idx`).
+    pub point_overrides: Vec<(usize, PointLabelOverride)>,
 }
 
 /// A number as Word writes it in a cache (`c:v`): `digits` × 10^`exponent`.
@@ -1469,9 +2000,12 @@ struct ChartModel {
     blanks: BlankPoints,
     /// The chart area's fill and line (`c:spPr` of `c:chartSpace`).
     area: ElementLook,
-    /// Whether the part names no chart style or style 2, so that the series without properties
-    /// take the look that F-Office draws ([`names_default_style`]).
-    default_style: bool,
+    /// Normalized Office chart style (`1..=48`, with omitted style defaulting to `2` and
+    /// Office 2010 `c14:style` `101..=148` mapped by subtracting 100) plus whether the part
+    /// writes only a non-2 Office 2007 `c:style` without `c14:style` (`legacy_lines`), in which
+    /// case Word draws bare axes and gridlines in untinted `dk1` (`#000000`) rather than tinted
+    /// `CHART_STYLE_LINE_TINT` (`#868686`). `None` if malformed or conflicting.
+    style: Option<ChartStyleInfo>,
     /// The chart text: the size and font that the chart space's text sets for every element.
     text: ChartText,
 }
@@ -1951,6 +2485,8 @@ struct Lines {
     series: Vec<ChartSeries>,
     /// What each series sets of its line and its points, in the same order.
     settings: Vec<SeriesLine>,
+    /// Axis IDs (`c:axId`) referenced by this line group.
+    ax_ids: Vec<String>,
 }
 
 /// What a series of a line chart sets of its line and its points.
@@ -2182,6 +2718,8 @@ const BAR_GROUPING: &Values<BarGrouping> = &Values::new(&[
 struct Axis {
     /// Which axis it is.
     kind: AxisKind,
+    /// The axis' identifier (`c:axId`), if written.
+    id: Option<String>,
     /// The side of the plot area that it stands at (`c:axPos`), `None` when it does not read.
     place: Option<AxisPlace>,
     /// Whether it draws minor gridlines (`c:minorGridlines`).
@@ -2373,16 +2911,38 @@ struct DrawnLines {
     ticks: OutsideTicks,
 }
 
+/// Parsed chart style metadata from `<c:style>` / `<c14:style>` elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ChartStyleInfo {
+    /// Normalized style number (`1..=48`; omitted defaults to `2`).
+    pub(super) number: u32,
+    /// `true` when the part writes a non-2 Office 2007 `<c:style>` without a `<c14:style>`
+    /// override, which draws bare axes and gridlines in untinted `Dark1` (`#000000`).
+    pub(super) legacy_lines: bool,
+}
+
+/// How bare chart lines (axes and gridlines) are colored under the chart style look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StyleLineMode {
+    /// No style look applied to bare elements.
+    None,
+    /// Office 2010+ / default style look: `Dark1` tinted to `CHART_STYLE_LINE_TINT` (`#868686`).
+    Tinted,
+    /// Office 2007 non-2 `<c:style>` without `<c14:style>`: bare axes and gridlines use untinted
+    /// `Dark1` (`#000000`), while the chart area border stays tinted.
+    LegacyDarkAxes,
+}
+
 impl DrawnLines {
     /// The lines of a chart's `area`, of its `category` axis (its line and tick marks) and of
     /// its `value` axis (its gridlines, line and tick marks): each element without properties
-    /// in the style look when `style` holds, and the value axis' line and the tick marks only
+    /// in the style look when `style` is active, and the value axis' line and the tick marks only
     /// when the target draws them (`axis_lines`). Their warnings go to `warnings`.
     fn of(
         area: ElementLook,
         category: (ElementLook, Option<TickMark>),
         value: (Option<ElementLook>, ElementLook, Option<TickMark>),
-        (axis_lines, style): (bool, bool),
+        (axis_lines, style): (bool, StyleLineMode),
         warnings: &mut Warnings<DrawingMlWarning>,
     ) -> Self {
         let mut drawn = |look: ElementLook, fill: Option<DrawColor>| {
@@ -2451,16 +3011,22 @@ impl ElementLook {
 
     /// The look that the element draws: its own, or, in the style look (`style`) for an
     /// element without properties, the theme's first line style in the text color tinted to
-    /// [`CHART_STYLE_LINE_TINT`], filled with `fill` or not filled, as a shape of `geometry`.
+    /// [`CHART_STYLE_LINE_TINT`] (or untinted `Dark1` for axes/gridlines under
+    /// [`StyleLineMode::LegacyDarkAxes`]), filled with `fill` or not filled, as a shape of
+    /// `geometry`.
     fn drawn(
         self,
-        style: bool,
+        style: StyleLineMode,
         (geometry, fill): (Geometry, Option<DrawColor>),
     ) -> Look<ShapeLook> {
-        if self.written || !style {
+        if self.written || style == StyleLineMode::None {
             return self.look;
         }
-        let color = DrawColor::scheme(SchemeSlot::Dark1).tinted(CHART_STYLE_LINE_TINT);
+        let color = if fill.is_none() && style == StyleLineMode::LegacyDarkAxes {
+            DrawColor::scheme(SchemeSlot::Dark1)
+        } else {
+            DrawColor::scheme(SchemeSlot::Dark1).tinted(CHART_STYLE_LINE_TINT)
+        };
         // The first line style of the theme's format scheme.
         let look = ShapeLook::in_line_style(geometry, fill, (color, 1));
         Warned::new(look, Warnings::new())
@@ -2596,7 +3162,7 @@ impl ChartModel {
             written: area_props.is_some(),
         };
         Ok(Self {
-            default_style: names_default_style(doc, space),
+            style: read_style_info(doc, space),
             text: ChartText {
                 size: text_size(reader, space),
                 font: text_font(doc, space),
@@ -2662,6 +3228,7 @@ impl Group {
                 shows_markers,
                 series,
                 settings,
+                ax_ids: axis_ids_of(doc, node),
             }));
         }
         if doc.is(node, C, "scatterChart") {
@@ -2766,6 +3333,7 @@ impl Scatter {
                 shows_markers: true,
                 series,
                 settings,
+                ax_ids: Vec::new(),
             },
             x_values,
             x_formats,
@@ -2781,7 +3349,7 @@ impl Scatter {
     /// fill draws its markers alone.
     fn drawn(
         self,
-        default_style: bool,
+        palette: Option<StylePalette>,
         rules: PlotRules,
     ) -> Result<(ChartGroup, Vec<ChartSeries>, FormatCode), ChartReason> {
         meets([
@@ -2822,9 +3390,7 @@ impl Scatter {
             .into_iter()
             .find(|format| !format.is_general())
             .unwrap_or_else(FormatCode::general);
-        let (looks, _, series) =
-            self.lines
-                .drawn(default_style, HiddenLine::MarkersAlone, rules)?;
+        let (looks, _, series) = self.lines.drawn(palette, HiddenLine::MarkersAlone, rules)?;
         Ok((
             ChartGroup::Scatter {
                 looks,
@@ -3094,18 +3660,19 @@ impl Lines {
     /// color.
     fn drawn(
         self,
-        default_style: bool,
+        palette: Option<StylePalette>,
         hidden: HiddenLine,
         rules: PlotRules,
     ) -> Result<(Vec<LineLook>, BarStacking, Vec<ChartSeries>), ChartReason> {
-        self.drawn_with(default_style, hidden, rules, None)
+        self.drawn_with(palette, hidden, rules, None)
     }
 
     /// Resolves a line group, optionally using `(offset, total)` from a combination chart so
-    /// bare style-2 series index into `style_color` by `c:idx` across the combined series count.
+    /// bare styled series index into `style_color_for` by `c:idx` across the combined series
+    /// count.
     fn drawn_with(
         mut self,
-        default_style: bool,
+        palette: Option<StylePalette>,
         hidden: HiddenLine,
         rules: PlotRules,
         combo_colors: Option<(usize, usize)>,
@@ -3131,11 +3698,9 @@ impl Lines {
                 None => (index, count),
             };
             let (width, dash) = if line.styled {
-                if !default_style {
-                    return Err(ChartReason::ChartStyle);
-                }
-                let color =
-                    style_color(style_index, style_count).ok_or(ChartReason::StyleColors)?;
+                let palette = palette.ok_or(ChartReason::ChartStyle)?;
+                let color = style_color_for(palette, style_index, style_count)
+                    .ok_or(ChartReason::StyleColors)?;
                 series.fill = Warned::new(Some(color), Warnings::new());
                 (Some(StyleWidth::Automatic), None)
             } else if line.hidden && hidden == HiddenLine::MarkersAlone {
@@ -3169,39 +3734,129 @@ impl Lines {
     }
 }
 
-/// The color that chart style 2 gives item `index` of a group of `count` items (series or
-/// slices): `ACCENTS[index % 6]`, with lightness cycle `k = index / 6` out of
-/// `N = count / 6 + 1` taking `step = floor + 2 * (100 - floor) * (k + 1) / (N + 1)` in whole
-/// percent (`floor = CHART_STYLE_SHADE_FLOOR = 30`): shaded to `step%` below 100%, plain at 100%,
-/// and tinted to `(200 - step)%` above 100%.
-fn style_color(index: usize, count: usize) -> Option<DrawColor> {
+/// The series/slice color palette of a supported Office chart style (`1..=8`, `17..=24`,
+/// `25..=32` and their Office 2010 `c14:style` counterparts `101..=108`, `117..=124`, `125..=132`,
+/// plus omitted style = style 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StylePalette {
+    /// Column 0 (`1, 17, 25`): monochrome `dk1` cycling [`CHART_STYLE_DARK_TINTS`] across cycles
+    /// of six with the lightness ramp.
+    DarkMono,
+    /// Column 1 (`2, 18, 26`, or omitted): colorful six-accent cycle (`ACCENTS`) across cycles of
+    /// six with the lightness ramp.
+    Colorful,
+    /// Columns 2–7 (`3..=8, 19..=24, 27..=32`): single theme accent stepped linearly across all
+    /// items with the lightness ramp.
+    AccentMono(SchemeSlot),
+}
+
+impl StylePalette {
+    /// Resolves a normalized Office chart style number (`1..=48`) into its color palette when the
+    /// target supports that style. Without `draws_style_look`, only style 2 resolves (`Colorful`).
+    /// Under `draws_style_look`, flat white-background rows 0, 2, and 3 (`1..=8`, `17..=24`,
+    /// `25..=32`) resolve by column `(n - 1) % 8`.
+    pub(super) fn of(style_number: Option<u32>, draws_style_look: bool) -> Option<Self> {
+        let number = style_number?;
+        if !draws_style_look {
+            return (number == 2).then_some(Self::Colorful);
+        }
+        let zero_based = number.checked_sub(1)?;
+        if !CHART_STYLE_FLAT_ROWS.contains(&(zero_based / CHART_STYLE_COLUMNS)) {
+            return None;
+        }
+        match zero_based % CHART_STYLE_COLUMNS {
+            0 => Some(Self::DarkMono),
+            1 => Some(Self::Colorful),
+            col => ACCENTS
+                .get(usize::try_from(col - 2).ok()?)
+                .copied()
+                .map(Self::AccentMono),
+        }
+    }
+}
+
+/// Applies the linear-light shade/tint step `step` (whole percent around 100%) to `color`.
+fn apply_style_step(color: DrawColor, step: i64) -> DrawColor {
+    match step.cmp(&PERCENT) {
+        std::cmp::Ordering::Less => color.shaded(step * THOUSANDTHS),
+        std::cmp::Ordering::Equal => color,
+        std::cmp::Ordering::Greater => color.tinted((2 * PERCENT - step) * THOUSANDTHS),
+    }
+}
+
+/// Whole-percent step `floor + 2 * (100 - floor) * (index + 1) / (count + 1)` across `count`
+/// ramp slots (`floor = CHART_STYLE_SHADE_FLOOR = 30`).
+fn style_ramp_step(index: usize, count: usize) -> Option<i64> {
+    let idx = i64::try_from(index).ok()?;
+    let total = i64::try_from(count).ok()?;
+    let span = 2 * (PERCENT - CHART_STYLE_SHADE_FLOOR);
+    Some(CHART_STYLE_SHADE_FLOOR + span.checked_mul(idx + 1)? / (total + 1))
+}
+
+/// The color that `palette` gives item `index` of a group of `count` items (series or slices).
+pub(super) fn style_color_for(
+    palette: StylePalette,
+    index: usize,
+    count: usize,
+) -> Option<DrawColor> {
     if count == 0 {
         return None;
     }
     let accents = ACCENTS.len();
-    let slot = *ACCENTS.get(index % accents)?;
-    let color = DrawColor::scheme(slot);
-    let cycles = i64::try_from(count / accents + 1).ok()?;
-    let cycle = i64::try_from(index / accents).ok()?;
-    let span = 2 * (PERCENT - CHART_STYLE_SHADE_FLOOR);
-    let step = CHART_STYLE_SHADE_FLOOR + span.checked_mul(cycle + 1)? / (cycles + 1);
-    let color = match step.cmp(&PERCENT) {
-        std::cmp::Ordering::Less => color.shaded(step * THOUSANDTHS),
-        std::cmp::Ordering::Equal => color,
-        std::cmp::Ordering::Greater => color.tinted((2 * PERCENT - step) * THOUSANDTHS),
-    };
-    Some(color)
+    match palette {
+        StylePalette::Colorful => {
+            let slot = *ACCENTS.get(index % accents)?;
+            let step = style_ramp_step(index / accents, count / accents + 1)?;
+            Some(apply_style_step(DrawColor::scheme(slot), step))
+        }
+        StylePalette::DarkMono => {
+            let tint = *CHART_STYLE_DARK_TINTS.get(index % accents)?;
+            let base = DrawColor::scheme(SchemeSlot::Dark1).tinted(tint * THOUSANDTHS);
+            let step = style_ramp_step(index / accents, count / accents + 1)?;
+            Some(apply_style_step(base, step))
+        }
+        StylePalette::AccentMono(slot) => {
+            let step = style_ramp_step(index, count)?;
+            Some(apply_style_step(DrawColor::scheme(slot), step))
+        }
+    }
 }
 
-/// Whether the chart part's space `space` names no chart style or style 2 only: each `c:style`
-/// that it holds, also in an `mc:AlternateContent`, is 2, and each `c14:style` of the Office
-/// 2010 extension is 102, the extension's name of style 2. Word draws a chart of style 2 as one
-/// that names no style, so a series without properties takes the look that F-Office draws;
-/// other chart styles are unsupported.
-fn names_default_style(doc: &Document, space: NodeId) -> bool {
-    style_nodes(doc, space).all(|node| {
-        let default = if doc.is(node, C, "style") { "2" } else { "102" };
-        doc.attribute(node, None, "val") == Some(default)
+/// The color that chart style 2 gives item `index` of a group of `count` items.
+#[cfg(test)]
+fn style_color(index: usize, count: usize) -> Option<DrawColor> {
+    style_color_for(StylePalette::Colorful, index, count)
+}
+
+/// Reads the normalized Office chart style (`1..=48`) and legacy-line flag from `space`:
+/// `c:style` takes `1..=48`, Office 2010 `c14:style` takes `101..=148` (mapped to `1..=48`), and
+/// an omitted style defaults to `2`. Returns `None` if any style node is out of range or two
+/// nodes disagree.
+fn read_style_info(doc: &Document, space: NodeId) -> Option<ChartStyleInfo> {
+    let mut found: Option<u32> = None;
+    let mut has_c14 = false;
+    let mut has_plain = false;
+    for node in style_nodes(doc, space) {
+        let raw = doc.attribute(node, None, "val")?.parse::<u32>().ok()?;
+        let normalized = if doc.is(node, C, "style") {
+            has_plain = true;
+            (1..=CHART_STYLE_MAX).contains(&raw).then_some(raw)?
+        } else {
+            has_c14 = true;
+            raw.checked_sub(CHART_STYLE_C14_OFFSET)
+                .filter(|n| (1..=CHART_STYLE_MAX).contains(n))?
+        };
+        if let Some(prev) = found
+            && prev != normalized
+        {
+            return None;
+        }
+        found = Some(normalized);
+    }
+    let number = found.unwrap_or(2);
+    Some(ChartStyleInfo {
+        number,
+        legacy_lines: has_plain && !has_c14 && number != 2,
     })
 }
 
@@ -3244,6 +3899,7 @@ impl Axis {
             .unwrap_or(Orientation::MinMax);
         Self {
             kind,
+            id: value(doc, node, "axId").map(str::to_owned),
             place: val_case(reader, node, "axPos", AXIS_PLACE),
             minor_gridlines: doc.child(node, C, "minorGridlines").is_some(),
             deleted: Flag::of(doc, node, "delete").is_on(),
@@ -3366,31 +4022,35 @@ impl Part {
     /// shows a data table, which F-Office does not draw, gives [`ChartReason::DataTable`] when
     /// it meets every other condition.
     fn of(chart: ChartModel, rules: PlotRules) -> Result<Look<Self>, ChartReason> {
-        let ChartModel {
-            groups,
-            axes,
-            legend,
-            title,
-            plot_layout,
-            data_table,
-            blanks,
-            area,
-            default_style,
-            text,
-        } = chart;
         let axis_lines = rules.draws_style_look();
-        let style = axis_lines && default_style;
-        let drawn = drawn_group(groups, (default_style, style), rules)?;
-        let (mut group, drawn_series, vary_points) = (drawn.group, drawn.series, drawn.vary_points);
-        let (category_axis, value_axis, axis_text) = drawn_axes(axes, &text, (&group, rules))?;
+        let line_palette = StylePalette::of(chart.style.map(|s| s.number), axis_lines);
+        let style_palette = axis_lines.then_some(line_palette).flatten();
+        let style = match (style_palette, chart.style) {
+            (Some(_), Some(info)) if info.legacy_lines => StyleLineMode::LegacyDarkAxes,
+            (Some(_), _) => StyleLineMode::Tinted,
+            (None, _) => StyleLineMode::None,
+        };
+        let DrawnGroup {
+            mut group,
+            series: drawn_series,
+            vary_points,
+            x_format,
+            line_ax_ids,
+        } = drawn_group(chart.groups, (line_palette, style_palette), rules)?;
+        let (category_axis, value_axis, secondary_val_axis, axis_text) =
+            drawn_axes(chart.axes, &chart.text, (&group, &line_ax_ids, rules))?;
         set_scatter_x_scale(&mut group, &category_axis);
-        let label_size = axis_text.size;
-        let scaling = &value_axis.scaling;
-        let legend = drawn_legend(legend, &text)?;
-        group_limits(drawn.x_format.as_ref(), &category_axis)?;
+        let legend = drawn_legend(chart.legend, &chart.text)?;
+        group_limits(x_format.as_ref(), &category_axis)?;
         let mut warnings = Warnings::new();
-        let title = drawn_title(title, rules, &text, &mut warnings)?;
-        let plot_place = plot_place(plot_layout.as_ref());
+        let secondary_axis = build_secondary_axis(
+            secondary_val_axis,
+            (&group, &drawn_series),
+            (&chart.text, rules, axis_lines, style),
+            &mut warnings,
+        )?;
+        let title = drawn_title(chart.title, rules, &chart.text, &mut warnings)?;
+        let plot_place = plot_place(chart.plot_layout.as_ref());
         let category_crossing =
             category_crossing(&group, (category_axis.crosses, value_axis.crosses), rules);
         let value_format = value_format(&group, &value_axis, &drawn_series, rules);
@@ -3398,38 +4058,42 @@ impl Part {
         let series = drawn_series_of(
             drawn_series,
             vary_points,
-            ((&group, blanks), rules, &text),
+            ((&group, chart.blanks), rules, &chart.text, style_palette),
             &mut warnings,
         )?;
-        let other_labels = series.iter().any(|s| s.labels == SeriesLabels::Other);
-        let categories = categories_of(&series, data_table)?;
-        let (value_line, value_ticks) =
-            shown_axis_line(value_axis.deleted, value_axis.line, value_axis.tick_marks);
-        let lines = DrawnLines::of(
-            area,
-            shown_axis_line(
-                category_axis.deleted,
-                category_axis.line,
-                category_axis.tick_marks,
-            ),
-            (value_axis.gridlines, value_line, value_ticks),
+        let categories = categories_of(&series, chart.data_table)?;
+        let category_names = category_names(
+            first_categories,
+            category_axis.own_format.as_ref(),
+            categories,
+            rules,
+        );
+        let scale = SetScale {
+            min: value_axis.scaling.min,
+            max: value_axis.scaling.max,
+            major_unit: value_axis.major_unit,
+        };
+        extend_warnings(
+            &mut warnings,
+            [legend.fill.warnings, axis_text.titles.warnings],
+        );
+        let (lines, category_label_fill, value_label_fill) = drawn_lines(
+            chart.area,
+            (category_axis, value_axis),
             (axis_lines, style),
             &mut warnings,
         );
-        warnings.extend(value_axis.label_fill.warnings, std::convert::identity);
-        warnings.extend(category_axis.label_fill.warnings, std::convert::identity);
-        warnings.extend(legend.fill.warnings, std::convert::identity);
-        warnings.extend(axis_text.titles.warnings, std::convert::identity);
         let part = Self {
             area: lines.area,
             columns: Columns {
+                other_labels: series.iter().any(|s| s.labels == SeriesLabels::Other),
                 series,
                 categories,
                 group,
                 title,
                 legend: legend.place,
                 legend_box: legend.layout,
-                label_size,
+                label_size: axis_text.size,
                 legend_size: legend.size,
                 value_label_size: axis_text.value_size,
                 font: axis_text.font,
@@ -3438,31 +4102,67 @@ impl Part {
                 value_axis: lines.value_axis,
                 ticks: lines.ticks,
                 plot_place,
-                scale: SetScale {
-                    min: scaling.min,
-                    max: scaling.max,
-                    major_unit: value_axis.major_unit,
-                },
+                scale,
                 category_crossing,
                 axis_titles: axis_text.titles.value,
                 value_format,
-                category_names: category_names(
-                    first_categories,
-                    category_axis.own_format.as_ref(),
-                    categories,
-                    rules,
-                ),
-                value_label_fill: value_axis.label_fill.value,
-                category_label_fill: category_axis.label_fill.value,
+                category_names,
+                value_label_fill,
+                category_label_fill,
                 legend_font: legend.font,
                 legend_fill: legend.fill.value,
                 legend_text: legend.text,
-                other_labels,
                 axis_forms: axis_text.forms,
+                secondary_axis,
             },
         };
         Ok(Warned::new(part, warnings))
     }
+}
+
+/// Appends each warning list in `extras` onto `warnings`.
+fn extend_warnings<const N: usize>(
+    warnings: &mut Warnings<DrawingMlWarning>,
+    extras: [Warnings<DrawingMlWarning>; N],
+) {
+    for extra in extras {
+        warnings.extend(extra, std::convert::identity);
+    }
+}
+
+/// Resolves the chart area, axis, gridline, tick strokes, and axis label fills for the primary axes.
+fn drawn_lines(
+    area: ElementLook,
+    (category_axis, value_axis): (Axis, Axis),
+    (axis_lines, style): (bool, StyleLineMode),
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> (DrawnLines, Option<DrawColor>, Option<DrawColor>) {
+    extend_warnings(
+        warnings,
+        [
+            value_axis.label_fill.warnings,
+            category_axis.label_fill.warnings,
+        ],
+    );
+    let (value_line, value_ticks) =
+        shown_axis_line(value_axis.deleted, value_axis.line, value_axis.tick_marks);
+    let cat_line = shown_axis_line(
+        category_axis.deleted,
+        category_axis.line,
+        category_axis.tick_marks,
+    );
+    let lines = DrawnLines::of(
+        area,
+        cat_line,
+        (value_axis.gridlines, value_line, value_ticks),
+        (axis_lines, style),
+        warnings,
+    );
+    (
+        lines,
+        category_axis.label_fill.value,
+        value_axis.label_fill.value,
+    )
 }
 
 /// Copies the scatter x-axis explicit bounds and major unit from `axis` into `group`.
@@ -3605,6 +4305,8 @@ struct DrawnGroup {
     /// The format code of the series' cached x values of a scatter group, General only when
     /// every series' is; `None` for another group.
     x_format: Option<FormatCode>,
+    /// Axis IDs referenced by the line group of a combination chart.
+    line_ax_ids: Vec<String>,
 }
 
 /// The group of a drawn case with its series, or why `groups` are not a drawn case's: not one
@@ -3613,36 +4315,38 @@ struct DrawnGroup {
 /// [`PlotRules::draws_scatter`]) or that are not a drawn case's ([`Scatter::drawn`]).
 fn drawn_group(
     groups: Vec<Group>,
-    (default_style, style): (bool, bool),
+    (line_palette, style_palette): (Option<StylePalette>, Option<StylePalette>),
     rules: PlotRules,
 ) -> Result<DrawnGroup, ChartReason> {
     let bars = match <[Group; 1]>::try_from(groups) {
         Ok([Group::Bars(bars)]) => bars,
         Ok([Group::Lines(lines)]) => {
             let (looks, stacking, series) =
-                lines.drawn(default_style, HiddenLine::NoColor, rules)?;
+                lines.drawn(line_palette, HiddenLine::NoColor, rules)?;
             return Ok(DrawnGroup {
                 group: ChartGroup::Lines { looks, stacking },
                 series,
                 vary_points: None,
                 x_format: None,
+                line_ax_ids: Vec::new(),
             });
         }
         Ok([Group::Scatter(scatter)]) => {
             if !rules.draws_scatter() {
                 return Err(ChartReason::Scatter);
             }
-            let (group, series, x_format) = scatter.drawn(default_style, rules)?;
+            let (group, series, x_format) = scatter.drawn(line_palette, rules)?;
             return Ok(DrawnGroup {
                 group,
                 series,
                 vary_points: None,
                 x_format: Some(x_format),
+                line_ax_ids: Vec::new(),
             });
         }
         // Pies and doughnuts have their own drawn cases ([`pie::part`], [`pie::doughnut_part`]).
         Ok([Group::Pie(_) | Group::Doughnut(_)]) => return Err(ChartReason::OtherGroup),
-        Err(groups) => return drawn_combo(groups, (default_style, style), rules),
+        Err(groups) => return drawn_combo(groups, (line_palette, style_palette), rules),
     };
     if bars.direction != BarDirection::Vertical && !rules.draws_horizontal_bars() {
         return Err(ChartReason::HorizontalBars);
@@ -3670,13 +4374,14 @@ fn drawn_group(
     let mut series = bars.series;
     // In the style look, a series without a fill of its own takes the chart style's color of
     // its place (or per-category colors for a single-series bar chart whose colors vary).
-    let vary_points = if style {
+    let vary_points = if let Some(palette) = style_palette {
         match rules.bar_color_mode(bars.uniform_colors, series.len()) {
             BarColorMode::BySeries => {
                 let count = series.len();
                 for (index, one) in series.iter_mut().enumerate() {
                     if !one.fill_written {
-                        let color = style_color(index, count).ok_or(ChartReason::StyleColors)?;
+                        let color = style_color_for(palette, index, count)
+                            .ok_or(ChartReason::StyleColors)?;
                         one.fill = Warned::new(Some(color), Warnings::new());
                     }
                 }
@@ -3693,6 +4398,7 @@ fn drawn_group(
         series,
         vary_points,
         x_format: None,
+        line_ax_ids: Vec::new(),
     })
 }
 
@@ -3701,7 +4407,7 @@ fn drawn_group(
 /// other multi-group plot area or when the target does not draw combination charts.
 fn drawn_combo(
     groups: Vec<Group>,
-    (default_style, style): (bool, bool),
+    (line_palette, style_palette): (Option<StylePalette>, Option<StylePalette>),
     rules: PlotRules,
 ) -> Result<DrawnGroup, ChartReason> {
     let Ok([Group::Bars(bars), Group::Lines(lines)] | [Group::Lines(lines), Group::Bars(bars)]) =
@@ -3725,17 +4431,19 @@ fn drawn_combo(
         return Err(ChartReason::NoSeries);
     }
     let mut series = bars.series;
-    if style {
+    if let Some(palette) = style_palette {
         for (index, one) in series.iter_mut().enumerate() {
             if !one.fill_written {
                 let slot = one.index.unwrap_or(index);
-                let color = style_color(slot, total).ok_or(ChartReason::StyleColors)?;
+                let color =
+                    style_color_for(palette, slot, total).ok_or(ChartReason::StyleColors)?;
                 one.fill = Warned::new(Some(color), Warnings::new());
             }
         }
     }
+    let line_ax_ids = lines.ax_ids.clone();
     let (looks, line_stacking, line_series) = lines.drawn_with(
-        default_style,
+        line_palette,
         HiddenLine::NoColor,
         rules,
         Some((bar_count, total)),
@@ -3754,6 +4462,7 @@ fn drawn_combo(
         series,
         vary_points: None,
         x_format: None,
+        line_ax_ids,
     })
 }
 
@@ -3767,7 +4476,12 @@ fn drawn_combo(
 fn drawn_series_of(
     series: Vec<ChartSeries>,
     mut vary_points: Option<Vec<pie::PointFill>>,
-    ((group, blanks), rules, text): ((&ChartGroup, BlankPoints), PlotRules, &ChartText),
+    ((group, blanks), rules, text, palette): (
+        (&ChartGroup, BlankPoints),
+        PlotRules,
+        &ChartText,
+        Option<StylePalette>,
+    ),
     warnings: &mut Warnings<DrawingMlWarning>,
 ) -> Result<Vec<Series>, ChartReason> {
     let mut drawn = Vec::with_capacity(series.len());
@@ -3793,13 +4507,15 @@ fn drawn_series_of(
             | ChartGroup::Doughnut { .. } => false,
         };
         let drawn_at = drawn_label_positions(group, is_bar);
-        let labels = labels.drawn((drawn_at, rules), text, warnings);
+        let labels = labels.drawn((drawn_at, false, rules), text, warnings);
         let values = values.drawn((group.has_blank_points(), blanks), rules)?;
-        let fill = if !fill_written && let Some(point_fills) = vary_points.take() {
+        let fill = if !fill_written
+            && let (Some(point_fills), Some(palette)) = (vary_points.take(), palette)
+        {
             SeriesFill::Points(pie::slice_fills(
                 fill,
                 point_fills,
-                (values.len(), pie::SliceStyle::ByPoint),
+                (values.len(), pie::SliceStyle::ByPoint(palette)),
                 warnings,
             )?)
         } else {
@@ -3889,29 +4605,29 @@ struct AxisText {
 fn drawn_axes(
     axes: Vec<Axis>,
     text: &ChartText,
-    (group, rules): (&ChartGroup, PlotRules),
-) -> Result<(Axis, Axis, AxisText), ChartReason> {
-    let (mut category_axis, mut value_axis) = match group {
-        ChartGroup::Scatter { .. } => x_and_y(axes)?,
+    (group, line_ax_ids, rules): (&ChartGroup, &[String], PlotRules),
+) -> Result<(Axis, Axis, Option<Axis>, AxisText), ChartReason> {
+    let (mut category_axis, mut value_axis, secondary_axis) = match group {
+        ChartGroup::Scatter { .. } => {
+            let (x, y) = x_and_y(axes)?;
+            (x, y, None)
+        }
+        ChartGroup::Combo { .. } if axes.len() > 2 => combo_secondary_axes(axes, line_ax_ids)?,
         ChartGroup::Columns { .. }
         | ChartGroup::Bars { .. }
         | ChartGroup::Lines { .. }
-        | ChartGroup::Combo { .. } => category_and_value(axes).ok_or(ChartReason::Axes)?,
+        | ChartGroup::Combo { .. } => {
+            let (cat, val) = category_and_value(axes).ok_or(ChartReason::Axes)?;
+            (cat, val, None)
+        }
         // Pies and doughnuts have no axes and their own drawn cases.
         ChartGroup::Pie { .. } | ChartGroup::Doughnut { .. } => return Err(ChartReason::Axes),
     };
     let forms = axis_forms((&category_axis, &value_axis), group, rules)?;
-    let scaling = &value_axis.scaling;
-    meets([(
-        scaling.log_base.is_none()
-            && scaling.orientation == Orientation::MinMax
-            && value_axis.major_unit.is_none_or(Decimal::is_positive)
-            && scaling
-                .min
-                .zip(scaling.max)
-                .is_none_or(|(min, max)| min < max),
-        ChartReason::ValueScale,
-    )])?;
+    check_value_scale(&value_axis)?;
+    if let Some(sec) = &secondary_axis {
+        check_value_scale(sec)?;
+    }
     let size = text.size(category_axis.label_size);
     // A deleted value axis draws no labels, so that its text sets nothing.
     let (value_size, font) = if forms.value_deleted {
@@ -3946,7 +4662,120 @@ fn drawn_axes(
         forms,
         titles: Warned::new(titles, warnings),
     };
-    Ok((category_axis, value_axis, axis_text))
+    Ok((category_axis, value_axis, secondary_axis, axis_text))
+}
+
+/// Validates a value axis' scale bounds, orientation, and major unit.
+fn check_value_scale(axis: &Axis) -> Result<(), ChartReason> {
+    let scaling = &axis.scaling;
+    meets([(
+        scaling.log_base.is_none()
+            && scaling.orientation == Orientation::MinMax
+            && axis.major_unit.is_none_or(Decimal::is_positive)
+            && scaling
+                .min
+                .zip(scaling.max)
+                .is_none_or(|(min, max)| min < max),
+        ChartReason::ValueScale,
+    )])
+}
+
+/// Resolves the 4 axes of a combination chart with a secondary right value axis: primary
+/// `(catAx b, valAx l)` for the column group, plus secondary `(deleted catAx b/t, valAx r)`
+/// referenced by `line_ax_ids`.
+fn combo_secondary_axes(
+    axes: Vec<Axis>,
+    line_ax_ids: &[String],
+) -> Result<(Axis, Axis, Option<Axis>), ChartReason> {
+    let (mut pri_cat, mut pri_val, mut sec_cat, mut sec_val) = (None, None, None, None);
+    for axis in axes {
+        match (axis.kind, axis.place, axis.deleted) {
+            (AxisKind::Category, Some(AxisPlace::Bottom), false) if pri_cat.is_none() => {
+                pri_cat = Some(axis);
+            }
+            (AxisKind::Category, Some(AxisPlace::Bottom | AxisPlace::Top), true)
+                if sec_cat.is_none() =>
+            {
+                sec_cat = Some(axis);
+            }
+            (AxisKind::Value, Some(AxisPlace::Left), _) if pri_val.is_none() => {
+                pri_val = Some(axis);
+            }
+            (AxisKind::Value, Some(AxisPlace::Right), _) if sec_val.is_none() => {
+                sec_val = Some(axis);
+            }
+            _ => return Err(ChartReason::Axes),
+        }
+    }
+    let (Some(pri_cat), Some(pri_val), Some(_sec_cat), Some(sec_val)) =
+        (pri_cat, pri_val, sec_cat, sec_val)
+    else {
+        return Err(ChartReason::Axes);
+    };
+    let line_uses_sec = sec_val
+        .id
+        .as_ref()
+        .is_some_and(|id| line_ax_ids.iter().any(|ref_id| ref_id == id));
+    if !line_uses_sec || sec_val.minor_gridlines || sec_val.gridlines.is_some() {
+        return Err(ChartReason::Axes);
+    }
+    if sec_val.title.is_some() {
+        return Err(ChartReason::AxisTitle);
+    }
+    Ok((pri_cat, pri_val, Some(sec_val)))
+}
+
+/// Reads all `<c:axId val="..."/>` identifiers referenced by a chart group node.
+fn axis_ids_of(doc: &Document, node: NodeId) -> Vec<String> {
+    doc.child_elements(node)
+        .filter(|&n| doc.is(n, C, "axId"))
+        .filter_map(|n| doc.attribute(n, None, "val").map(str::to_owned))
+        .collect()
+}
+
+/// Builds a [`SecondaryValueAxis`] from the optional parsed secondary right `valAx`.
+fn build_secondary_axis(
+    sec: Option<Axis>,
+    (group, series): (&ChartGroup, &[ChartSeries]),
+    (text, rules, axis_lines, style): (&ChartText, PlotRules, bool, StyleLineMode),
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Result<Option<Box<SecondaryValueAxis>>, ChartReason> {
+    let Some(sec) = sec else {
+        return Ok(None);
+    };
+    let labels_hidden = sec.deleted || sec.labels == LabelPosition::None;
+    if !labels_hidden && sec.labels != LabelPosition::NextTo {
+        return Err(ChartReason::AxisNotShown);
+    }
+    let bar_count = match *group {
+        ChartGroup::Combo { bar_count, .. } => bar_count,
+        _ => 0,
+    };
+    let line_series = series.get(bar_count..).unwrap_or_default();
+    let format =
+        value_format(group, &sec, line_series, rules).ok_or(ChartReason::OtherNumberFormat)?;
+    let (sec_line, sec_ticks) = shown_axis_line(sec.deleted, sec.line, sec.tick_marks);
+    let line = if axis_lines {
+        let drawn = sec_line.drawn(style, (Geometry::Line, None));
+        warnings.extend(drawn.warnings, std::convert::identity);
+        drawn.value
+    } else {
+        ShapeLook::plain(Geometry::Line, None, None)
+    };
+    warnings.extend(sec.label_fill.warnings, std::convert::identity);
+    Ok(Some(Box::new(SecondaryValueAxis {
+        scale: SetScale {
+            min: sec.scaling.min,
+            max: sec.scaling.max,
+            major_unit: sec.major_unit,
+        },
+        format,
+        label_size: text.size(sec.label_size),
+        label_fill: sec.label_fill.value,
+        line,
+        ticks: axis_lines && sec_ticks == Some(TickMark::Outside),
+        labels_hidden,
+    })))
 }
 
 /// The line and tick marks of an axis, omitted when the axis is deleted (`c:delete val="1"`).
@@ -4631,6 +5460,7 @@ impl Columns {
             legend_text: LegendText::default(),
             other_labels: false,
             axis_forms: AxisForms::default(),
+            secondary_axis: None,
         }
     }
 }

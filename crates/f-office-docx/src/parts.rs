@@ -170,6 +170,8 @@ pub(crate) struct Reading<'a> {
     /// The document's styles, once the reading has read them, in which the readers of the
     /// later parts look up the list of a paragraph's style.
     pub(crate) styles: Option<&'a Styles>,
+    /// Whether display fractions step down in size (`m:mathPr/m:smallFrac`).
+    pub(crate) small_frac: crate::props::SmallFractions,
 }
 
 /// Reads the part `name` with `read`, or gives `T::default()` when there is no name, when the
@@ -213,6 +215,7 @@ pub(crate) fn read_with<T>(
         .with_saved_date_picture(reading.settings.saved_date_picture())
         .with_note_ids(reading.notes.as_ref())
         .with_scheme(reading.colors)
+        .with_small_frac(reading.small_frac)
         .with_styles(reading.styles);
     let value = read(&mut reader, root);
     reader.finish(reading.warnings);

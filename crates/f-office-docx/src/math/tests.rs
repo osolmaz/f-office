@@ -57,9 +57,9 @@ fn puts_a_thin_space_between_a_function_and_its_argument() {
     };
     let letter = runs(&function("<m:r><m:t>x</m:t></m:r>"));
     assert_eq!(text(&letter), "sin\u{2009}\u{1D465}");
-    // A run that starts with a parenthesis gets the space too, and a delimiter does not.
+    // A run that starts with an opening fence omits the thin space too, like a delimiter.
     let parenthesis = runs(&function("<m:r><m:t>(x)</m:t></m:r>"));
-    assert_eq!(text(&parenthesis), "sin\u{2009}(\u{1D465})");
+    assert_eq!(text(&parenthesis), "sin(\u{1D465})");
     let delimited = runs(&function("<m:d><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>"));
     assert_eq!(text(&delimited), "sin(\u{1D465})");
 }
@@ -90,9 +90,6 @@ fn warns_of_each_structure_that_it_lays_out_as_a_row_unless_it_draws_nothing_of_
     let structure = vec!["math-structure-not-supported"];
     let cases = [
         // The structures that the walk does not know, each with its content in a row.
-        (format!("<m:groupChr>{x}</m:groupChr>"), structure.clone()),
-        (format!("<m:limLow>{x}{n}</m:limLow>"), structure.clone()),
-        (format!("<m:limUpp>{x}{n}</m:limUpp>"), structure.clone()),
         (format!("<m:borderBox>{x}</m:borderBox>"), structure.clone()),
         // A border box that hides three sides, or strikes its content, draws something.
         (
@@ -118,7 +115,7 @@ fn warns_of_each_structure_that_it_lays_out_as_a_row_unless_it_draws_nothing_of_
         ),
         // A structure inside one that draws nothing of its own still warns, once for the part.
         (
-            format!("<m:box><m:groupChr>{x}</m:groupChr></m:box><m:groupChr>{x}</m:groupChr>"),
+            format!("<m:box><m:borderBox>{x}</m:borderBox></m:box><m:borderBox>{x}</m:borderBox>"),
             structure.clone(),
         ),
         // No warning: a border box that hides all four sides and strikes nothing, a box that
@@ -131,6 +128,9 @@ fn warns_of_each_structure_that_it_lays_out_as_a_row_unless_it_draws_nothing_of_
         ),
         (format!("<m:box>{x}</m:box>"), vec![]),
         (format!("<m:acc>{x}</m:acc>"), vec![]),
+        (format!("<m:groupChr>{x}</m:groupChr>"), vec![]),
+        (format!("<m:limLow>{x}{n}</m:limLow>"), vec![]),
+        (format!("<m:limUpp>{x}{n}</m:limUpp>"), vec![]),
         (format!("<m:m><m:mr>{x}{x}</m:mr></m:m>"), vec![]),
         (format!(r#"<m:bar><m:barPr><m:pos m:val="top"/></m:barPr>{x}</m:bar>"#), vec![]),
         (
@@ -1783,4 +1783,110 @@ fn ordinary_glyphs_are_no_delimiter_operator_or_space() {
     ] {
         assert!(!super::ordinary(ch), "{ch}");
     }
+}
+
+#[test]
+fn maps_bold_italic_digits() {
+    let bold_italic = runs(r#"<m:r><m:rPr><m:sty m:val="bi"/></m:rPr><m:t>a9</m:t></m:r>"#);
+    assert_eq!(text(&bold_italic), "\u{1D482}\u{1D7D7}");
+}
+
+#[test]
+fn preserves_own_non_cambria_font() {
+    let split = runs(
+        r#"<m:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Arial"/></w:rPr><m:t>x1</m:t></m:r>"#,
+    );
+    assert_eq!(
+        split[0].props.font_ascii,
+        Some(FontRef::Name("Calibri".into()))
+    );
+    assert_eq!(
+        split[0].props.font_hansi,
+        Some(FontRef::Name("Arial".into()))
+    );
+    assert_eq!(
+        (
+            split[0].props.math,
+            split[0].props.italic,
+            split[0].props.bold
+        ),
+        (Some(true), Some(true), None)
+    );
+    let plain = runs(
+        r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr><m:t>a1</m:t></m:r>"#,
+    );
+    assert_eq!(
+        plain[0].props.font_ascii,
+        Some(FontRef::Name("Calibri".into()))
+    );
+    assert_eq!(
+        plain[0].props.font_hansi,
+        Some(FontRef::Name("Cambria Math".into()))
+    );
+    assert_eq!((plain[0].props.italic, plain[0].props.bold), (None, None));
+}
+
+#[test]
+fn function_uses_control_size_skips_literal_open_fence_and_keeps_leading_sign_unary() {
+    let sized = runs(
+        r#"<m:func><m:funcPr><m:ctrlPr><w:rPr><w:sz w:val="48"/></w:rPr></m:ctrlPr></m:funcPr><m:fName><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>sin</m:t></m:r></m:fName><m:e><m:r><m:t>-x</m:t></m:r></m:e></m:func>"#,
+    );
+    assert_eq!(sized[1].props.size, Some(48));
+    assert_eq!(text(&sized), "sin\u{2009}\u{2212}\u{1D465}");
+    let paren = runs(
+        r#"<m:func><m:fName><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>sin</m:t></m:r></m:fName><m:e><m:r><m:t>(x)</m:t></m:r></m:e></m:func>"#,
+    );
+    assert_eq!(text(&paren), "sin(\u{1D465})");
+}
+
+#[test]
+fn nested_display_fractions_keep_style_unless_small_frac_is_on() {
+    let disp = MathScript::display();
+    let nested = disp
+        .inside(MathStep::Numerator, None)
+        .inside(MathStep::Numerator, None);
+    assert_eq!(nested.style(), MathStyle::Text);
+    let in_sup = disp
+        .inside(MathStep::Superscript, None)
+        .inside(MathStep::Numerator, None);
+    assert_eq!(in_sup.style(), MathStyle::Script);
+    let small = disp
+        .with_small_frac(crate::props::SmallFractions::On)
+        .inside(MathStep::Numerator, None)
+        .inside(MathStep::Numerator, None);
+    assert_eq!(small.style(), MathStyle::Script);
+    let small_sup = disp
+        .with_small_frac(crate::props::SmallFractions::On)
+        .inside(MathStep::Superscript, None)
+        .inside(MathStep::Numerator, None);
+    assert_eq!(small_sup.style(), MathStyle::ScriptScript);
+}
+
+#[test]
+fn group_chr_defaults_and_baseline_operator_spacing() {
+    use crate::body::{BarSide, GroupChrMark, GroupChrPlacement};
+    let default_runs = runs("<m:groupChr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:groupChr>");
+    assert_eq!(text(&default_runs), "?\u{1D465}?\u{23DF}?");
+    assert!(
+        default_runs.iter().any(
+            |r| r
+                .content
+                .contains(&Content::GroupChr(GroupChrMark::Start(GroupChrPlacement {
+                    position: BarSide::Bottom,
+                    vertical_align: BarSide::Top,
+                })))
+        )
+    );
+
+    let arrow = r#"<m:r><m:t>A</m:t></m:r><m:groupChr><m:groupChrPr><m:chr m:val="→"/><m:pos m:val="bot"/><m:vertJc m:val="bot"/></m:groupChrPr><m:e><m:r><m:t>f</m:t></m:r></m:e></m:groupChr><m:r><m:t>B</m:t></m:r>"#;
+    let arrow_runs = runs(arrow);
+    assert_eq!(
+        text(&arrow_runs),
+        "\u{1D434}\u{2009}?\u{1D453}?→?\u{2009}\u{1D435}"
+    );
+    let f_run = arrow_runs
+        .iter()
+        .find(|r| r.content.contains(&Content::Text("\u{1D453}".into())))
+        .unwrap();
+    assert_eq!(f_run.props.math_script.unwrap().style(), MathStyle::Script);
 }

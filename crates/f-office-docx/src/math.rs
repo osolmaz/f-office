@@ -13,9 +13,10 @@ use f_office_xml::{Document, NodeId};
 use f_office_units::Length;
 
 use crate::body::{
-    AccentMark, BarMark, BarSide, CellJustification, Content, DEFAULT_ACCENT, GapMinimum,
-    GrownMark, MatrixBase, MatrixMark, MatrixSettings, ROOT_SIGN, RadicalMark, RowSpacing, Run,
-    RunRecord, RunWrapper, ScriptMark, ScriptSide, SlashKind, SlashMark, StackMark, read_wrapped,
+    AccentMark, BarMark, BarSide, CellJustification, Content, DEFAULT_ACCENT, DEFAULT_GROUP_CHR,
+    GapMinimum, GroupChrMark, GroupChrPlacement, GrownMark, LimitMark, LimitSide, MatrixBase,
+    MatrixMark, MatrixSettings, ROOT_SIGN, RadicalMark, RowSpacing, Run, RunRecord, RunWrapper,
+    ScriptMark, ScriptSide, SlashKind, SlashMark, StackMark, read_wrapped,
 };
 use crate::ns::{M, W};
 use crate::on_off;
@@ -30,7 +31,7 @@ pub(crate) use classes::ordinary;
 use classes::{OperatorClass, operator_class};
 
 /// The font that Word draws equations in.
-const MATH_FONT: &str = "Cambria Math";
+pub(crate) const MATH_FONT: &str = "Cambria Math";
 
 /// The space that Word puts on each side of a binary operator outside script style, 4/18 em.
 /// A no-break space stands for it without a place to break the line, and the shaping gives it
@@ -66,6 +67,7 @@ pub(crate) fn read(
     runs: &mut Vec<Run>,
 ) {
     let doc = reader.doc;
+    let script = script.with_small_frac(reader.small_frac());
     if doc.is(node, M, "oMath") && goes_on {
         walk(reader, node, script, runs);
     } else if doc.is(node, M, "oMath") {
@@ -117,6 +119,12 @@ fn ends_with_operand_past(runs: &[Run], skipped: fn(char) -> bool) -> bool {
             Content::Matrix(mark) => Some(*mark == MatrixMark::End),
             // A linear or skewed fraction is an operand, and its parts start equations of their own.
             Content::MathSlash(mark) => Some(*mark == SlashMark::End),
+            // A limit structure is an operand unless its base is an operator, and its parts start
+            // equations of their own.
+            Content::MathLimit(mark) => Some(matches!(mark, LimitMark::End { operand: true })),
+            // A grouping character structure is an operand unless it draws an operator on the
+            // baseline (`pos == vertJc`).
+            Content::GroupChr(mark) => Some(matches!(mark, GroupChrMark::End { operand: true })),
             Content::LineBreak => Some(false),
             _ => None,
         })
@@ -340,6 +348,18 @@ fn walk_in(
             "rad" => radical(reader, child, script, runs),
             "acc" => accent(reader, child, script, runs),
             "bar" => bar(reader, child, script, runs),
+            "groupChr" => {
+                let is_followed = followed(doc, children.get(index + 1..).unwrap_or(&[]));
+                group_chr(reader, child, (script, is_followed), runs);
+            }
+            "limLow" => {
+                let is_followed = followed(doc, children.get(index + 1..).unwrap_or(&[]));
+                limit_structure(reader, child, LimitSide::Lower, (script, is_followed), runs);
+            }
+            "limUpp" => {
+                let is_followed = followed(doc, children.get(index + 1..).unwrap_or(&[]));
+                limit_structure(reader, child, LimitSide::Upper, (script, is_followed), runs);
+            }
             "eqArr" => equation_array(reader, child, script, runs),
             // The equations of a display go on lines of their own.
             "oMath" => {
@@ -428,9 +448,9 @@ fn laid_out_otherwise(doc: &Document, node: NodeId, name: &str) -> bool {
     }
 }
 
-/// A function application (`m:func`): the function's name (`m:fName`), a thin space, and its
-/// argument (`m:e`). An argument that starts with a delimiter (`m:d`) follows the name without
-/// the space.
+/// A function application (`m:func`): the function's name (`m:fName`), a thin space at the
+/// function's control size, and its argument (`m:e`). An argument that starts with a delimiter
+/// (`m:d`) or an opening fence character (`(`, `[`, `{`, `⟨`) follows the name without the space.
 fn function(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut Vec<Run>) {
     let doc = reader.doc;
     if let Some(name) = doc.child(node, M, "fName") {
@@ -445,11 +465,27 @@ fn function(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mu
             !doc.element(*n)
                 .is_some_and(|e| e.name.local.ends_with("Pr"))
         })
-        .is_some_and(|first| doc.is(first, M, "d"));
+        .is_some_and(|first| {
+            doc.is(first, M, "d")
+                || (doc.is(first, M, "r")
+                    && doc
+                        .child_elements(first)
+                        .filter(|t| doc.is(*t, M, "t"))
+                        .find_map(|t| doc.text_content(t).chars().next())
+                        .is_some_and(|ch| matches!(ch, '(' | '[' | '{' | '\u{27E8}')))
+        });
     if !delimited {
-        runs.push(symbol(&THIN_SPACE.to_string(), script));
+        let settings = doc.child(node, M, "funcPr");
+        runs.push(control_symbol(
+            reader,
+            settings,
+            &THIN_SPACE.to_string(),
+            script,
+        ));
     }
-    walk(reader, argument, script, runs);
+    let mut arg = Vec::new();
+    walk(reader, argument, script, &mut arg);
+    runs.extend(arg);
 }
 
 /// The value of the on/off setting `name` among the properties `props`, or `None` when it is
@@ -1048,6 +1084,222 @@ fn bar(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut Vec
     runs.push(mark(Content::MathBar(BarMark::End)));
 }
 
+/// Reads the `m:pos` (default bottom) and `m:vertJc` (default top) of a `m:groupChrPr`.
+fn group_chr_placement(reader: &mut PartReader, settings: Option<NodeId>) -> GroupChrPlacement {
+    let doc = reader.doc;
+    let position = settings
+        .and_then(|props| doc.child(props, M, "pos"))
+        .and_then(|pos| reader.enumeration_in(pos, (Some(M), "val"), BAR_SIDE))
+        .unwrap_or(BarSide::Bottom);
+    let vertical_align = settings
+        .and_then(|props| doc.child(props, M, "vertJc"))
+        .and_then(|jc| reader.enumeration_in(jc, (Some(M), "val"), BAR_SIDE))
+        .unwrap_or(BarSide::Top);
+    GroupChrPlacement {
+        position,
+        vertical_align,
+    }
+}
+
+/// A grouping character (`m:groupChr`): its base (`m:e`) and stretched character (`m:chr` in
+/// `m:groupChrPr`, defaulting to [`DEFAULT_GROUP_CHR`]), with `m:pos` (default bottom) and
+/// `m:vertJc` (default top). When `pos == vertJc`, the character stays on the baseline and `m:e`
+/// steps down one script level above or below it; when `pos == vertJc` and the character is a
+/// math operator (such as an arrow), thin spaces surround the structure outside script style.
+fn group_chr(
+    reader: &mut PartReader,
+    node: NodeId,
+    (script, is_followed): (MathScript, bool),
+    runs: &mut Vec<Run>,
+) {
+    let doc = reader.doc;
+    let settings = doc.child(node, M, "groupChrPr");
+    let character = settings
+        .and_then(|props| doc.child(props, M, "chr"))
+        .map_or_else(
+            || DEFAULT_GROUP_CHR.to_string(),
+            |chr| doc.attribute(chr, Some(M), "val").unwrap_or("").to_owned(),
+        );
+    let base = doc.child(node, M, "e");
+    if character.is_empty() {
+        if let Some(base) = base {
+            walk(reader, base, script, runs);
+        }
+        return;
+    }
+    let placement = group_chr_placement(reader, settings);
+    let chr_on_baseline = placement.position == placement.vertical_align;
+    let single_op = group_chr_operator(reader, settings).is_some();
+    let spaced = single_op && script.style() < MathStyle::Script;
+    if spaced && ends_with_operand(runs) {
+        runs.push(control_symbol(
+            reader,
+            settings,
+            &THIN_SPACE.to_string(),
+            script,
+        ));
+    }
+    let mark = structure_mark(reader, settings, script);
+    let step = steps_in(reader, settings, script);
+    runs.push(mark(Content::GroupChr(GroupChrMark::Start(placement))));
+    if let Some(base) = base {
+        let base_script = if chr_on_baseline {
+            step(MathStep::Limit {
+                lower: placement.position == BarSide::Top,
+            })
+        } else {
+            script
+        };
+        walk(reader, base, base_script, runs);
+    }
+    let mut glyph = control_symbol(reader, settings, &character, script);
+    glyph
+        .content
+        .insert(0, Content::GroupChr(GroupChrMark::Character));
+    runs.push(glyph);
+    runs.push(mark(Content::GroupChr(GroupChrMark::End {
+        operand: !single_op,
+    })));
+    if spaced && is_followed {
+        runs.push(control_symbol(
+            reader,
+            settings,
+            &THIN_SPACE.to_string(),
+            script,
+        ));
+    }
+}
+
+/// If `base` (`m:e`) holds a single math run whose shown text is one binary or relation operator,
+/// or a single `m:groupChr` whose baseline character (`pos == vertJc`) is one binary or relation
+/// operator, returns the surrounding space kind (`Operator` for a bare run, `Thin` for a
+/// baseline `m:groupChr` operator) so `m:limLow`/`m:limUpp` keeps those spaces outside the stack.
+#[derive(Clone, Copy)]
+enum LimitBaseSpace {
+    Operator(char),
+    Thin,
+}
+
+impl LimitBaseSpace {
+    fn text(self, script: MathScript, after: bool) -> String {
+        match self {
+            Self::Operator(op) if after => space_after_operator(script, op).iter().collect(),
+            Self::Operator(op) => operator_space(script, op).iter().collect(),
+            Self::Thin if script.style() < MathStyle::Script => THIN_SPACE.to_string(),
+            Self::Thin => String::new(),
+        }
+    }
+}
+
+fn single_operator_base(reader: &mut PartReader, base: NodeId) -> Option<LimitBaseSpace> {
+    let doc = reader.doc;
+    let mut children = doc
+        .child_elements(base)
+        .filter(|&n| !doc.element(n).is_some_and(|e| e.name.local.ends_with("Pr")));
+    let node = children.next()?;
+    if children.next().is_some() {
+        return None;
+    }
+    if doc.is(node, M, "r") {
+        let text: String = doc
+            .child_elements(node)
+            .filter(|&n| doc.is(n, M, "t"))
+            .map(|t| doc.text_content(t))
+            .collect();
+        let mut chars = text.chars().map(shown);
+        let ch = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        return matches!(
+            operator_class(ch),
+            Some(OperatorClass::Relation | OperatorClass::Binary)
+        )
+        .then_some(LimitBaseSpace::Operator(ch));
+    }
+    if doc.is(node, M, "groupChr") {
+        let settings = doc.child(node, M, "groupChrPr");
+        let ch = group_chr_operator(reader, settings)?;
+        let _ = ch;
+        return Some(LimitBaseSpace::Thin);
+    }
+    None
+}
+
+/// If a `m:groupChr` with properties `settings` draws a single binary or relation operator on
+/// the baseline (`pos == vertJc`), returns that operator character.
+fn group_chr_operator(reader: &mut PartReader, settings: Option<NodeId>) -> Option<char> {
+    let placement = group_chr_placement(reader, settings);
+    if placement.position != placement.vertical_align {
+        return None;
+    }
+    let doc = reader.doc;
+    let character = settings
+        .and_then(|props| doc.child(props, M, "chr"))
+        .map_or_else(
+            || DEFAULT_GROUP_CHR.to_string(),
+            |chr| doc.attribute(chr, Some(M), "val").unwrap_or("").to_owned(),
+        );
+    let mut chars = character.chars();
+    let ch = shown(chars.next()?);
+    if chars.next().is_some() {
+        return None;
+    }
+    operator_class(ch).map(|_| ch)
+}
+
+/// A lower- or upper-limit structure (`m:limLow` or `m:limUpp`): marks its start with `side`,
+/// walks its base (`m:e`) at `script`, marks the start of its limit, walks its limit (`m:lim`)
+/// one script level down (cramped when lower), and marks its end. When the base is a single
+/// relation or binary operator (or a baseline `m:groupChr` operator), emits the operator's spaces
+/// outside the stacked structure.
+fn limit_structure(
+    reader: &mut PartReader,
+    node: NodeId,
+    side: LimitSide,
+    (script, followed): (MathScript, bool),
+    runs: &mut Vec<Run>,
+) {
+    let doc = reader.doc;
+    let props_name = match side {
+        LimitSide::Lower => "limLowPr",
+        LimitSide::Upper => "limUppPr",
+    };
+    let settings = doc.child(node, M, props_name);
+    let base = doc.child(node, M, "e");
+    let base_op = base.and_then(|b| single_operator_base(reader, b));
+    if let Some(kind) = base_op
+        && ends_with_operand(runs)
+    {
+        let before = kind.text(script, false);
+        if !before.is_empty() {
+            runs.push(control_symbol(reader, settings, &before, script));
+        }
+    }
+    let mark = structure_mark(reader, settings, script);
+    let step = steps_in(reader, settings, script);
+    runs.push(mark(Content::MathLimit(LimitMark::Start(side))));
+    if let Some(base) = base {
+        walk(reader, base, script, runs);
+    }
+    runs.push(mark(Content::MathLimit(LimitMark::Limit)));
+    if let Some(lim) = doc.child(node, M, "lim") {
+        let lower = side == LimitSide::Lower;
+        walk(reader, lim, step(MathStep::Limit { lower }), runs);
+    }
+    runs.push(mark(Content::MathLimit(LimitMark::End {
+        operand: base_op.is_none(),
+    })));
+    if let Some(kind) = base_op
+        && followed
+    {
+        let after = kind.text(script, true);
+        if !after.is_empty() {
+            runs.push(control_symbol(reader, settings, &after, script));
+        }
+    }
+}
+
 /// The rows of a matrix (`m:baseJc`): which row stands on the line's baseline.
 const MATRIX_BASE: &Values<MatrixBase> = &Values::new(&[
     own("top", MatrixBase::Top),
@@ -1522,6 +1774,31 @@ fn control_symbol(
     }
 }
 
+/// Marks a math run (without `m:nor`) with [`RunProps::math`], fills any absent Latin font
+/// slot (`w:ascii`, `w:hAnsi`) with [`MATH_FONT`] so paragraph and document default fonts do not
+/// cascade into it, and carries the bold and italic of `m:sty` onto runs whose own `w:rFonts`
+/// names another font.
+fn apply_math_run_font(props: &mut RunProps, style: LetterStyle) {
+    let default = || FontRef::Name(MATH_FONT.to_owned());
+    let own_other = |slot: &Option<FontRef>| {
+        slot.as_ref().is_some_and(
+            |font| !matches!(font, FontRef::Name(name) if name.eq_ignore_ascii_case(MATH_FONT)),
+        )
+    };
+    let has_other = own_other(&props.font_ascii) || own_other(&props.font_hansi);
+    props.font_ascii.get_or_insert_with(default);
+    props.font_hansi.get_or_insert_with(default);
+    props.math = Some(true);
+    if has_other {
+        if matches!(style, LetterStyle::Bold | LetterStyle::BoldItalic) {
+            props.bold = Some(true);
+        }
+        if matches!(style, LetterStyle::Italic | LetterStyle::BoldItalic) {
+            props.italic = Some(true);
+        }
+    }
+}
+
 /// The properties that every math run but normal text takes: the math font, and the mark of
 /// text of an equation ([`RunProps::math`]), which keeps its italic from the face.
 fn math_props(script: MathScript) -> RunProps {
@@ -1586,7 +1863,7 @@ fn math_run(
         .child(node, W, "rPr")
         .map_or_default(|rpr| RunProps::read(reader, rpr));
     if !normal {
-        props.apply(&math_props(MathScript::default()));
+        apply_math_run_font(&mut props, style);
     }
     if script.depth() > 0 {
         props.math_script = Some(script.without_outermost());
@@ -1799,7 +2076,7 @@ fn letter(ch: char, style: LetterStyle) -> char {
     match (style, ch) {
         (LetterStyle::Bold, 'a'..='z') => offset('\u{1D41A}', 'a'),
         (LetterStyle::Bold, 'A'..='Z') => offset('\u{1D400}', 'A'),
-        (LetterStyle::Bold, '0'..='9') => offset('\u{1D7CE}', '0'),
+        (LetterStyle::Bold | LetterStyle::BoldItalic, '0'..='9') => offset('\u{1D7CE}', '0'),
         (LetterStyle::BoldItalic, 'a'..='z') => offset('\u{1D482}', 'a'),
         (LetterStyle::BoldItalic, 'A'..='Z') => offset('\u{1D468}', 'A'),
         // The italic h is the Planck constant, which has its own place.

@@ -13,9 +13,10 @@ use f_office_units::{Edges, Length};
 
 use super::{Layout, decisions};
 use crate::chart::{
-    AxisForms, BarStacking, CategoryCrossing, ChartGroup, Columns, Decimal, LabelPiece, LayoutBox,
-    LayoutCorner, LegendPlace, LineDash, LineLook, Marker, MarkerSymbol, PlotLayout, PlotPlace,
-    PlotRule, SeriesFill, SeriesLabels, SetScale, StyleWidth, WrittenLabel,
+    AxisForms, BarStacking, CategoryCrossing, ChartGroup, Columns, Decimal, LabelFormat,
+    LabelPiece, LayoutBox, LayoutCorner, LegendPlace, LineDash, LineLook, Marker, MarkerSymbol,
+    PlotLayout, PlotPlace, PlotRule, SecondaryValueAxis, SeriesFill, SeriesLabels, SetScale,
+    StyleWidth, WrittenLabel,
 };
 use crate::grid::{Device, Rounding};
 use crate::params::{
@@ -183,6 +184,11 @@ impl ValueAxis {
             matches!(s, Some(BarStacking::Stacked | BarStacking::PercentStacked))
         };
         let stacked_bars = is_stacked(chart.group.stacking());
+        if chart.secondary_axis.is_some() {
+            let clamp_unit = matches!(chart.group.stacking(), Some(BarStacking::PercentStacked));
+            let bar_vals = axis_bar_values(chart, stacked_bars)?;
+            return Self::over_with(bar_vals.into_iter(), chart.scale, most, clamp_unit);
+        }
         let stacked_lines = is_stacked(chart.group.line_stacking());
         if !stacked_bars && !stacked_lines {
             return Self::over(values(chart), chart.scale, most);
@@ -192,6 +198,20 @@ impl ValueAxis {
         let mut combined = axis_bar_values(chart, stacked_bars)?;
         combined.extend(axis_line_values(chart, stacked_lines)?);
         Self::over_with(combined.into_iter(), chart.scale, most, clamp_unit)
+    }
+
+    /// Computes the secondary right value axis over `chart`'s line series.
+    fn for_secondary(chart: &Columns, sec: &SecondaryValueAxis, most: i64) -> Option<Self> {
+        let stacked = matches!(
+            chart.group.line_stacking(),
+            Some(BarStacking::Stacked | BarStacking::PercentStacked)
+        );
+        let clamp_unit = matches!(
+            chart.group.line_stacking(),
+            Some(BarStacking::PercentStacked)
+        );
+        let vals = axis_line_values(chart, stacked)?;
+        Self::over_with(vals.into_iter(), sec.scale, most, clamp_unit)
     }
 
     /// The axis of [`Self::with_most`] over `values`, with what the axis sets `set`.
@@ -675,7 +695,7 @@ fn negated(value: Decimal) -> Option<Decimal> {
 
 /// `value` × `length` / `whole` for two decimals, rounded toward zero. The product of the
 /// decimals counts in `i128`, beyond the range of a length.
-fn share(length: Length, value: Decimal, whole: Decimal) -> Option<Length> {
+pub(super) fn share(length: Length, value: Decimal, whole: Decimal) -> Option<Length> {
     let low = value.exponent.min(whole.exponent);
     let numerator = i128::from(length.units())
         .checked_mul(i128::from(value.digits))?
@@ -1170,6 +1190,14 @@ pub(super) struct DrawnText {
     pub(super) data_labels: bool,
 }
 
+/// Whether the chart reserves room for secondary right value-axis labels at `plot.right`.
+enum RightLabels {
+    /// No shown secondary right value-axis labels.
+    Absent,
+    /// Secondary right value-axis labels reserving `widest_label + label_gap`.
+    Shown(Length),
+}
+
 /// Dispatch result of [`Layout::special_chart_group`].
 enum SpecialLayout {
     /// Chart group laid out by its own handler (`Pie`, `Doughnut`, or `Bars`).
@@ -1197,20 +1225,16 @@ impl Layout<'_> {
         if let SpecialLayout::Handled(result) = self.special_chart_group(chart, rule, frame) {
             return result;
         }
-        let (axis, mut plot) = match rule {
+        let (axis, secondary, mut plot) = match rule {
             // quirk: ChartPlotArea::DefaultChart (src/quirks.rs)
             PlotRule::DefaultChart => {
                 let axis = ValueAxis::from_zero(chart)?;
-                (axis, self.default_plot(chart, &axis, frame)?)
+                (axis, None, self.default_plot(chart, &axis, frame)?)
             }
             // quirk: ChartPlotArea::FontLines (src/quirks.rs)
-            PlotRule::FontLines => {
-                let axis = ValueAxis::of(chart)?;
-                let plot = self.font_line_plot(chart, &axis, frame)?;
-                self.roomed_axis(chart, (axis, plot), frame)?
-            }
+            PlotRule::FontLines => self.font_line_axes_and_plot(chart, frame)?,
         };
-        let twin = plot;
+        let legend_plot = self.legend_plot_for(chart, secondary.as_ref(), plot)?;
         let across = self.axis_across(chart, frame, &mut plot)?;
         if plot.right <= plot.left
             || plot.bottom <= plot.top
@@ -1221,7 +1245,12 @@ impl Layout<'_> {
         let up = BarDirection::Up;
         let mut items = self.gridlines(chart, (&axis, up), plot);
         let crossing = self.place(&axis, up.values(plot), axis.crossing)?;
-        let (group, data_labels) = self.group_and_axes(chart, (&axis, across), plot, crossing)?;
+        let (group, data_labels) = self.group_and_axes(
+            chart,
+            (&axis, secondary.as_ref(), across),
+            (plot, frame),
+            crossing,
+        )?;
         items.extend(group);
         items.extend(self.ticks_across(chart, across, plot, crossing));
         let all_data_labels = holds_all_data_labels(chart, data_labels.is_some());
@@ -1232,8 +1261,8 @@ impl Layout<'_> {
         let axes_and_legend = rule == PlotRule::FontLines
             && self.chart_texts(
                 chart,
-                (&axis, across, plot, crossing),
-                (twin, frame),
+                (&axis, secondary.as_ref(), across, plot, crossing),
+                (legend_plot, frame),
                 &mut items,
             );
         Some((
@@ -1313,8 +1342,8 @@ impl Layout<'_> {
     fn group_and_axes(
         &mut self,
         chart: &Columns,
-        (axis, across): (&ValueAxis, Across<'_>),
-        plot: Edges<Length>,
+        (axis, secondary, across): (&ValueAxis, Option<&ValueAxis>, Across<'_>),
+        (plot, frame): (Edges<Length>, Edges<Length>),
         crossing: Length,
     ) -> Option<(Vec<Item>, Option<Vec<Item>>)> {
         let axis_line = self.chart_rule(&chart.axis, (plot.left, plot.right), crossing);
@@ -1325,7 +1354,7 @@ impl Layout<'_> {
                 items.extend(self.bars(chart, (*gap, *overlap), up, (plot, crossing)));
                 let context = self.context;
                 let data_labels = decisions::chart_data_labels(&context.quirks, || {
-                    self.data_labels(chart, (*gap, *overlap), up, plot)
+                    self.data_labels(chart, (*gap, *overlap), up, (plot, frame))
                 });
                 items.extend(self.value_axis(chart, (axis, BarDirection::Up), plot));
                 items.extend(axis_line);
@@ -1340,7 +1369,7 @@ impl Layout<'_> {
                 self.append_lines_and_axes(chart, axis, plot, (lines, axis_line), &mut items);
                 let context = self.context;
                 let data_labels = decisions::chart_data_labels(&context.quirks, || {
-                    self.line_data_labels(chart, looks, axis, plot)
+                    self.line_data_labels(chart, looks, axis, (plot, frame))
                 });
                 Some((items, data_labels))
             }
@@ -1356,15 +1385,19 @@ impl Layout<'_> {
                 ..
             } => {
                 let up = (axis, BarDirection::Up);
+                let line_axis = secondary.unwrap_or(axis);
                 items.extend(self.bars(chart, (*gap, *overlap), up, (plot, crossing)));
                 let context = self.context;
                 let data_labels = decisions::chart_data_labels(&context.quirks, || {
-                    let mut all = self.data_labels(chart, (*gap, *overlap), up, plot)?;
-                    all.extend(self.line_data_labels(chart, looks, axis, plot)?);
+                    let mut all = self.data_labels(chart, (*gap, *overlap), up, (plot, frame))?;
+                    all.extend(self.line_data_labels(chart, looks, line_axis, (plot, frame))?);
                     Some(all)
                 });
-                let lines = self.series_lines(chart, looks, (axis, across), plot)?;
+                let lines = self.series_lines(chart, looks, (line_axis, across), plot)?;
                 self.append_lines_and_axes(chart, axis, plot, (lines, axis_line), &mut items);
+                if let (Some(sec), Some(sec_axis)) = (chart.secondary_axis.as_deref(), secondary) {
+                    items.extend(self.secondary_value_axis(chart, sec, sec_axis, plot));
+                }
                 Some((items, data_labels))
             }
         }
@@ -1467,52 +1500,105 @@ impl Layout<'_> {
     /// from `fitted`, the axis of at most [`CHART_AXIS_STEPS`] units and its plot area. On a
     /// target whose variant is `ChartAxisRoom::LabelLines`, an automatic axis takes at most as
     /// many units as [`room_units`] gives for the plot area's height and the labels' single
-    /// line; an axis of more units gives way to the axis of that many and its plot area, whose
-    /// left edge follows the new labels' widths.
+    /// Computes primary (and optional secondary right) value axes and the `FontLines` plot area,
+    /// narrowing axis unit counts when the plot height cannot hold them (`roomed_axis`).
+    fn font_line_axes_and_plot(
+        &mut self,
+        chart: &Columns,
+        frame: Edges<Length>,
+    ) -> Option<(ValueAxis, Option<ValueAxis>, Edges<Length>)> {
+        let axis = ValueAxis::of(chart)?;
+        let secondary = match chart.secondary_axis.as_deref() {
+            Some(sec) => Some(ValueAxis::for_secondary(chart, sec, CHART_AXIS_STEPS)?),
+            None => None,
+        };
+        let plot = self.font_line_plot_with(chart, (&axis, secondary.as_ref()), frame)?;
+        self.roomed_axis(chart, (axis, secondary, plot), frame)
+    }
+
+    /// Shrinks primary and secondary axis unit counts when the plot area's height does not hold
+    /// all tick labels, then recomputes the plot area for the updated label widths.
     fn roomed_axis(
         &mut self,
         chart: &Columns,
-        fitted: (ValueAxis, Edges<Length>),
+        fitted: (ValueAxis, Option<ValueAxis>, Edges<Length>),
         frame: Edges<Length>,
-    ) -> Option<(ValueAxis, Edges<Length>)> {
+    ) -> Option<(ValueAxis, Option<ValueAxis>, Edges<Length>)> {
         let context = self.context;
         decisions::chart_axis_room(&context.quirks, fitted, |fitted| {
-            let (axis, plot) = fitted;
+            let (mut axis, mut secondary, mut plot) = fitted;
+            let height = plot.bottom - plot.top;
+            let mut changed = false;
             let line = self.chart_line(chart, chart.value_label_size)?;
-            let most = room_units(plot.bottom - plot.top, line);
-            if axis.steps <= most {
-                return Some(fitted);
+            let most = room_units(height, line);
+            if axis.steps > most {
+                axis = ValueAxis::with_most(chart, most)?;
+                changed = true;
             }
-            let axis = ValueAxis::with_most(chart, most)?;
-            let plot = self.font_line_plot(chart, &axis, frame)?;
-            Some((axis, plot))
+            if let (Some(sec), Some(sec_axis)) =
+                (chart.secondary_axis.as_deref(), secondary.as_ref())
+            {
+                let sec_line = self.chart_line(chart, sec.label_size)?;
+                let sec_most = room_units(height, sec_line);
+                if sec_axis.steps > sec_most {
+                    secondary = Some(ValueAxis::for_secondary(chart, sec, sec_most)?);
+                    changed = true;
+                }
+            }
+            if changed {
+                plot = self.font_line_plot_with(chart, (&axis, secondary.as_ref()), frame)?;
+            }
+            Some((axis, secondary, plot))
         })
     }
 
-    /// The plot area from the win line and the top of the labels' font. The value labels' region is the widest label and a gap of
-    /// half a line and a part of the top. With the automatic place, the widest label starts
-    /// [`CHART_LINES_LABEL_START`] from the frame's left edge, and the plot area ends
-    /// [`CHART_PLOT_RIGHT`] left of its right edge; its top lies below the title's lines and
-    /// [`CHART_TITLE_TOP`], or [`CHART_LINES_TITLE_LABEL_TOP`] and half a line when that is
-    /// more, or without a title at [`LabelLines::untitled_edge`]; and its bottom lies
-    /// [`CHART_LINES_BOTTOM`], a band and a part of the top of the labels below, and a line of
-    /// the legend above the frame's bottom, and one line of the labels below higher for each
-    /// line beyond the first of a category label that wraps, or the room of turned labels
-    /// ([`Self::below_room`]), which also moves the left edge right for labels turned 45
-    /// degrees that reach far to the left. When the
-    /// category axis crosses above the value axis' lowest value, Word draws the category labels
-    /// next to it inside the plot area, and the bottom lies the legend's room and
-    /// [`LabelLines::untitled_edge`] above the frame's bottom, unless the category labels stand low ([`crate::chart::AxisForms::low_labels`]): then they
-    /// stand below the plot area wherever the axis crosses. A deleted value axis
-    /// ([`crate::chart::AxisForms::value_deleted`]) has no labels at the left, and the plot area
-    /// starts [`CHART_PLOT_RIGHT`] from the frame's left edge, as it ends that far from its right
-    /// edge. [`Self::with_legend`] moves the edges for the legend's place. A manual layout
-    /// in the edge mode gives the plot area's box as parts of the frame (ECMA-376 Part 1,
-    /// 21.2.2.95), as [`manual_plot`] reads it.
+    /// The anchor plot box passed to `chart_legend`: `plot`, with `right` restored past any
+    /// secondary right value-axis label room so a right legend stands to the right of the
+    /// secondary labels at its normal non-secondary anchor.
+    fn legend_plot_for(
+        &mut self,
+        chart: &Columns,
+        secondary: Option<&ValueAxis>,
+        mut plot: Edges<Length>,
+    ) -> Option<Edges<Length>> {
+        if let RightLabels::Shown(right_room) = self.right_labels_room(chart, secondary)? {
+            plot.right = plot.right + right_room + CHART_LINES_LABEL_START - CHART_PLOT_RIGHT;
+        }
+        Some(plot)
+    }
+
+    /// The width of the secondary right value axis' widest label plus its gap, or
+    /// [`RightLabels::Absent`] when `chart` has no shown secondary right value labels.
+    fn right_labels_room(
+        &mut self,
+        chart: &Columns,
+        secondary: Option<&ValueAxis>,
+    ) -> Option<RightLabels> {
+        let (Some(sec), Some(sec_axis)) = (chart.secondary_axis.as_deref(), secondary) else {
+            return Some(RightLabels::Absent);
+        };
+        if sec.labels_hidden {
+            return Some(RightLabels::Absent);
+        }
+        let sec_lines = self.lines_of(&chart_props(chart, sec.label_size))?;
+        let widest = self.widest_formatted_label(chart, sec_axis, (&sec.format, sec.label_size))?;
+        Some(RightLabels::Shown(widest + sec_lines.label_gap()?))
+    }
+
+    #[cfg(test)]
     fn font_line_plot(
         &mut self,
         chart: &Columns,
         axis: &ValueAxis,
+        frame: Edges<Length>,
+    ) -> Option<Edges<Length>> {
+        self.font_line_plot_with(chart, (axis, None), frame)
+    }
+
+    fn font_line_plot_with(
+        &mut self,
+        chart: &Columns,
+        (axis, secondary): (&ValueAxis, Option<&ValueAxis>),
         frame: Edges<Length>,
     ) -> Option<Edges<Length>> {
         let widest = if chart.axis_forms.value_deleted {
@@ -1520,12 +1606,16 @@ impl Layout<'_> {
         } else {
             Some(self.widest_label(chart, axis)?)
         };
+        let right_room = match self.right_labels_room(chart, secondary)? {
+            RightLabels::Absent => None,
+            RightLabels::Shown(room) => Some(room),
+        };
         let labels_below = !chart.axis_forms.category_hidden
             && (axis.crossing == axis.low || chart.axis_forms.low_labels);
-        self.label_plot(chart, widest, labels_below, frame)
+        self.label_plot(chart, (widest, right_room), labels_below, frame)
     }
 
-    /// The plot area of [`Self::font_line_plot`] whose labels at the left are `widest` wide at
+    /// The plot area of [`Self::font_line_axes_and_plot`] whose labels at the left are `widest` wide at
     /// most, or that has no labels at the left when `widest` is `None`, with a band of labels
     /// below it when `labels_below`. Each side's labels take their own lines
     /// ([`Self::plot_side_lines`]): the gap, the half line at the top and the untitled edges
@@ -1537,7 +1627,7 @@ impl Layout<'_> {
     fn label_plot(
         &mut self,
         chart: &Columns,
-        widest: Option<Length>,
+        (widest, right_room): (Option<Length>, Option<Length>),
         labels_below: bool,
         frame: Edges<Length>,
     ) -> Option<Edges<Length>> {
@@ -1556,7 +1646,9 @@ impl Layout<'_> {
         let left = labels.map_or(frame.left + CHART_PLOT_RIGHT, |labels| {
             frame.left + CHART_LINES_LABEL_START + labels
         }) + value_title;
-        let right = frame.right - CHART_PLOT_RIGHT;
+        let right = right_room.map_or(frame.right - CHART_PLOT_RIGHT, |room| {
+            frame.right - CHART_LINES_LABEL_START - room
+        });
         let (left, bottom_room) = if labels_below {
             self.below_room(chart, (left, right), frame, sides.below)?
         } else {
@@ -1730,8 +1822,18 @@ impl Layout<'_> {
     /// The width of the widest value label in the chart's label format, or `None` when the
     /// target does not write a label in it.
     fn widest_label(&mut self, chart: &Columns, axis: &ValueAxis) -> Option<Length> {
-        let props = chart_props(chart, chart.value_label_size);
         let format = chart.value_format.as_ref()?;
+        self.widest_formatted_label(chart, axis, (format, chart.value_label_size))
+    }
+
+    /// The width of the widest label of `axis` in `format` at `size` half-points.
+    fn widest_formatted_label(
+        &mut self,
+        chart: &Columns,
+        axis: &ValueAxis,
+        (format, size): (&LabelFormat, i64),
+    ) -> Option<Length> {
+        let props = chart_props(chart, size);
         let widths = axis
             .labels()
             .map(|value| Some(self.written_width(&props, &format.write(value)?)))
@@ -2064,6 +2166,33 @@ impl Layout<'_> {
         items
     }
 
+    /// The axis line and outside tick marks of a combination chart's secondary right value axis
+    /// along `plot.right`.
+    fn secondary_value_axis(
+        &mut self,
+        chart: &Columns,
+        sec: &SecondaryValueAxis,
+        axis: &ValueAxis,
+        plot: Edges<Length>,
+    ) -> Vec<Item> {
+        let mut items = self.chart_upright(&sec.line, (plot.top, plot.bottom), plot.right);
+        if !sec.ticks {
+            return items;
+        }
+        let Some(length) = self
+            .lines_of(&chart_props(chart, sec.label_size))
+            .map(LabelLines::top_part)
+        else {
+            return items;
+        };
+        for value in axis.labels() {
+            if let Some(y) = self.place(axis, (plot.bottom, plot.top), value) {
+                items.extend(self.chart_rule(&sec.line, (plot.right, plot.right + length), y));
+            }
+        }
+        items
+    }
+
     /// The tick marks of the axis across below the axis at `crossing`: the category axis' at
     /// the edges of the bands ([`Self::category_ticks`]), or a scatter chart's x axis' at its
     /// labels ([`Self::x_ticks`]).
@@ -2277,7 +2406,7 @@ fn manual_plot(
 }
 
 /// One, the whole of a frame's width or height in a manual layout.
-const ONE: Decimal = Decimal {
+pub(super) const ONE: Decimal = Decimal {
     digits: 1,
     exponent: 0,
 };

@@ -168,41 +168,7 @@ fn push_text(text: &mut String, content: &Content, field_text: &impl Fn(&Content
         | Content::PageRef(_)
         | Content::NumberRef(_)
         | Content::If(_) => text.push_str(&field_text(content)),
-        Content::PositionTab { .. }
-        | Content::PageBreak
-        | Content::ColumnBreak
-        | Content::CheckBox(_)
-        | Content::FieldBegin
-        | Content::FieldLock
-        | Content::DropDown(_)
-        | Content::FieldCode(_)
-        | Content::FieldSeparate
-        | Content::FieldEnd
-        | Content::Bookmark(_)
-        | Content::FieldMark
-        | Content::HyperlinkEdge
-        | Content::ControlEdge
-        | Content::RemovedEdge
-        | Content::CommentAnchor(_)
-        | Content::FootnoteReference(..)
-        | Content::FootnoteMark
-        | Content::EndnoteReference(..)
-        | Content::EndnoteMark
-        | Content::CommentMark
-        | Content::Separator
-        | Content::ContinuationSeparator
-        | Content::Stack(_)
-        | Content::Grown(_)
-        | Content::Radical(_)
-        | Content::Accent(_)
-        | Content::Matrix(_)
-        | Content::MathBar(_)
-        | Content::MathSlash(_)
-        | Content::Scripts(_)
-        | Content::Advance(_)
-        | Content::Floating(_)
-        | Content::Object { .. }
-        | Content::Drawing(_) => {}
+        _ => {}
     }
 }
 

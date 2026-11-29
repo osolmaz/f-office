@@ -20,9 +20,10 @@ use crate::layout::{Layout, decisions};
 
 /// The decimal scale (`10^9`) used for 100%-stacked bar shares so each segment endpoint keeps
 /// nine decimal places of precision and normalizes exact `1` and `-1` back to exponent 0.
-const SHARE_SCALE: i128 = (THOUSANDTHS as i128) * (THOUSANDTHS as i128) * (THOUSANDTHS as i128);
+pub(super) const SHARE_SCALE: i128 =
+    (THOUSANDTHS as i128) * (THOUSANDTHS as i128) * (THOUSANDTHS as i128);
 /// The exponent matching [`SHARE_SCALE`].
-const SHARE_EXPONENT: i32 = -(THOUSANDTHS.ilog10().cast_signed()
+pub(super) const SHARE_EXPONENT: i32 = -(THOUSANDTHS.ilog10().cast_signed()
     + THOUSANDTHS.ilog10().cast_signed()
     + THOUSANDTHS.ilog10().cast_signed());
 
@@ -330,7 +331,7 @@ impl Layout<'_> {
         items.extend(self.category_ticks(chart, (plot, right), crossing));
         let context = self.context;
         let data_labels = decisions::chart_data_labels(&context.quirks, || {
-            self.data_labels(chart, (gap, overlap), (&axis, right), plot)
+            self.data_labels(chart, (gap, overlap), (&axis, right), (plot, frame))
         });
         let all_data_labels = holds_all_data_labels(chart, data_labels.is_some());
         items.extend(data_labels.into_iter().flatten());
@@ -356,7 +357,12 @@ impl Layout<'_> {
         frame: Edges<Length>,
     ) -> Option<(Edges<Length>, Edges<Length>)> {
         let deleted = chart.axis_forms.value_deleted;
-        let twin = self.label_plot(chart, labels_at_left.then_some(widest), !deleted, frame)?;
+        let twin = self.label_plot(
+            chart,
+            (labels_at_left.then_some(widest), None),
+            !deleted,
+            frame,
+        )?;
         let mut plot = twin;
         if !deleted {
             let format = chart.value_format.as_ref()?;

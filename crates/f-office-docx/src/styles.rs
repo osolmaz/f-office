@@ -10,7 +10,7 @@ use f_office_xml::{Document, NodeId};
 
 use crate::mode::{CompatibilityMode, ModeRules};
 use crate::note_setup::{ByNoteKind, NoteSetup};
-use crate::ns::{A, W};
+use crate::ns::{A, M, W};
 use crate::numbers;
 use crate::on_off;
 use crate::params;
@@ -1098,6 +1098,8 @@ pub struct Settings {
     /// (`w:displayBackgroundShape`), and it is the shading behind automatic text where no fill
     /// lies.
     pub page_color: Option<[u8; 3]>,
+    /// Whether display fractions step down in size like inline fractions (`m:mathPr/m:smallFrac`).
+    pub(crate) small_frac: crate::props::SmallFractions,
 }
 
 /// The settings of a document's automatic hyphenation.
@@ -1320,6 +1322,7 @@ impl Default for Settings {
             template_styles: TemplateStyles::Kept,
             hyphenation: None,
             page_color: None,
+            small_frac: crate::props::SmallFractions::Off,
         }
     }
 }
@@ -1464,7 +1467,20 @@ impl Settings {
             html_auto_spacing: HtmlAutoSpacing::of(compat_on("doNotUseHTMLParagraphAutoSpacing")),
             hyphenation,
             page_color: None,
+            small_frac: small_fractions(doc, root),
         }
+    }
+}
+
+fn small_fractions(doc: &Document, root: NodeId) -> crate::props::SmallFractions {
+    if doc
+        .child(root, M, "mathPr")
+        .and_then(|pr| doc.child(pr, M, "smallFrac"))
+        .is_some_and(|node| on_off::element(doc, node, M))
+    {
+        crate::props::SmallFractions::On
+    } else {
+        crate::props::SmallFractions::Off
     }
 }
 
@@ -1472,7 +1488,7 @@ impl Settings {
 mod tests {
     use super::{Settings, Styles, TemplateStyles, Theme};
     use crate::mode::{CompatibilityMode, ModeRules};
-    use crate::ns::{A, W};
+    use crate::ns::{A, M, W};
     use crate::numbering::Format;
     use crate::params;
     use crate::props::{Alignment, EastAsianScript, FontRef, LineSpacing, ParaProps};
@@ -2225,6 +2241,30 @@ mod tests {
         assert!(read(""));
         assert!(!read("<w:doNotUseIndentAsNumberingTabStop/>"));
         assert!(read(r#"<w:doNotUseIndentAsNumberingTabStop w:val="0"/>"#));
+    }
+
+    #[test]
+    fn reads_whether_math_settings_turn_on_small_fractions() {
+        use crate::props::SmallFractions;
+        let read = |inner: &str| {
+            let doc = parse(&format!(
+                r#"<w:settings xmlns:w="{W}" xmlns:m="{M}">{inner}</w:settings>"#
+            ));
+            Settings::read(&mut PartReader::new(&doc), doc.root().unwrap()).small_frac
+        };
+        assert_eq!(read(""), SmallFractions::Off);
+        assert_eq!(
+            read(r#"<m:mathPr><m:smallFrac m:val="0"/></m:mathPr>"#),
+            SmallFractions::Off
+        );
+        assert_eq!(
+            read(r#"<m:mathPr><m:smallFrac m:val="1"/></m:mathPr>"#),
+            SmallFractions::On
+        );
+        assert_eq!(
+            read("<m:mathPr><m:smallFrac/></m:mathPr>"),
+            SmallFractions::On
+        );
     }
 
     #[test]

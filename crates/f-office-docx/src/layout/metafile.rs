@@ -47,6 +47,7 @@ impl Layout<'_> {
     ) -> Vec<Item> {
         let line = self.picture_line(picture, x, top);
         let mut items = self.picture_shadow(picture, (x, top), line.as_ref());
+        items.extend(self.picture_glow(picture, (x, top), line.as_ref()));
         let (image, baked_line) = if let Some(soft_edge) = picture.soft_edge.as_deref() {
             if let Some(feathered) = self.picture_soft_edge(picture, (x, top), soft_edge.radius) {
                 (vec![feathered], true)
@@ -137,49 +138,31 @@ impl Layout<'_> {
         let Some(shadow) = picture.shadow.as_deref() else {
             return Vec::new();
         };
+        let glow_radius = picture
+            .glow
+            .as_deref()
+            .map_or(Length::ZERO, |glow| glow.glow.radius);
         let theme = &self.shaper.theme().shapes;
         let cast = decisions::picture_shadow(&self.context.quirks, || {
             let color = shadow.shadow.color(theme)?;
             if opaque_picture(picture) {
-                let frame = if let Some((commands, fill_rule)) = picture.clip_path(x, top) {
-                    Item::Path(PathItem {
-                        commands,
-                        fill_rule,
-                        color: Rgb::default(),
-                    })
-                } else {
-                    let covered = picture.covered(x, top)?;
-                    Item::Rect(Rect {
-                        x: covered.left,
-                        y: covered.top,
-                        width: covered.width(),
-                        height: covered.height(),
-                        color: Rgb::default(),
-                    })
-                };
-                let frame: Vec<Item> = std::iter::once(frame).chain(line.cloned()).collect();
-                return super::shadow::items(
+                let frame = opaque_picture_frame(picture, (x, top), line)?;
+                return super::shadow::items_with_glow(
                     shadow.shadow.blur,
                     shadow.shadow.offset(),
                     color,
+                    glow_radius,
                     &frame,
                 );
             }
-            let source = picture_mask_source(picture)?;
-            let covered = picture.drawn_bounds(x, top)?;
-            let corners = picture.turned_whole_corners(x, top)?;
-            let placement = super::shadow::MaskPlacement {
-                source,
-                opacity: picture.opacity,
-                corners,
-                crop: picture.crop,
-            };
-            super::shadow::masked_picture(
+            let (covered, placement) = picture_mask_placement(picture, (x, top))?;
+            super::shadow::masked_picture_with_glow(
                 covered,
                 line,
                 placement,
                 shadow.shadow.offset(),
                 shadow.shadow.blur,
+                glow_radius,
                 color,
             )
             .map(|item| vec![item])
@@ -190,6 +173,41 @@ impl Layout<'_> {
                 part: shadow.part.clone(),
                 warning: DrawingMlWarning::FeatureNotSupported {
                     feature: DrawingMlFeature::Shadow,
+                },
+            });
+            Vec::new()
+        })
+    }
+
+    /// The items of a picture's own glow (`a:glow`) where the target draws picture shadows
+    /// ([`decisions::picture_shadow`]). Metafile pictures and glows that cast nothing are left
+    /// out with a warning.
+    fn picture_glow(
+        &mut self,
+        picture: &Picture,
+        (x, top): (Length, Length),
+        line: Option<&Item>,
+    ) -> Vec<Item> {
+        let Some(glow) = picture.glow.as_deref() else {
+            return Vec::new();
+        };
+        let theme = &self.shaper.theme().shapes;
+        let cast = decisions::picture_shadow(&self.context.quirks, || {
+            let color = glow.glow.color(theme)?;
+            if opaque_picture(picture) {
+                let frame = opaque_picture_frame(picture, (x, top), line)?;
+                return super::shadow::glow_items(glow.glow.radius, color, &frame);
+            }
+            let (covered, placement) = picture_mask_placement(picture, (x, top))?;
+            super::shadow::masked_picture_glow(covered, line, placement, glow.glow.radius, color)
+                .map(|item| vec![item])
+        })
+        .flatten();
+        cast.unwrap_or_else(|| {
+            self.output.warnings.push(crate::Warning::DrawingMl {
+                part: glow.part.clone(),
+                warning: DrawingMlWarning::FeatureNotSupported {
+                    feature: DrawingMlFeature::Glow,
                 },
             });
             Vec::new()
@@ -571,4 +589,47 @@ fn clipped_to(items: Vec<Item>, bounds: Edges<Length>, cut: PictureCut) -> Vec<I
             other => other,
         })
         .collect()
+}
+
+/// The opaque outline item(s) of a picture (its clip path or covered rectangle) plus its
+/// optional border line, used to cast shadows and glows.
+fn opaque_picture_frame(
+    picture: &Picture,
+    (x, top): (Length, Length),
+    line: Option<&Item>,
+) -> Option<Vec<Item>> {
+    let frame = if let Some((commands, fill_rule)) = picture.clip_path(x, top) {
+        Item::Path(PathItem {
+            commands,
+            fill_rule,
+            color: Rgb::default(),
+        })
+    } else {
+        let covered = picture.covered(x, top)?;
+        Item::Rect(Rect {
+            x: covered.left,
+            y: covered.top,
+            width: covered.width(),
+            height: covered.height(),
+            color: Rgb::default(),
+        })
+    };
+    Some(std::iter::once(frame).chain(line.cloned()).collect())
+}
+
+/// The covered bounds and alpha mask placement of a raster picture for masked shadows and glows.
+fn picture_mask_placement(
+    picture: &Picture,
+    (x, top): (Length, Length),
+) -> Option<(Edges<Length>, super::shadow::MaskPlacement)> {
+    let source = picture_mask_source(picture)?;
+    let covered = picture.drawn_bounds(x, top)?;
+    let corners = picture.turned_whole_corners(x, top)?;
+    let placement = super::shadow::MaskPlacement {
+        source,
+        opacity: picture.opacity,
+        corners,
+        crop: picture.crop,
+    };
+    Some((covered, placement))
 }

@@ -1194,6 +1194,9 @@ fn labelled_columns(first: Decimal, (top, bottom): (Length, Length)) -> Columns 
                 bottom,
             },
             format: LabelFormat::all_digits(),
+            parts: crate::chart::DataLabelParts::default(),
+            show_default: true,
+            point_overrides: Vec::new(),
         });
     }
     chart
@@ -2233,6 +2236,9 @@ fn centers_the_data_labels_of_horizontal_bars_on_their_bars_and_keeps_the_gap_be
             fill: None,
             insets,
             format: LabelFormat::all_digits(),
+            parts: crate::chart::DataLabelParts::default(),
+            show_default: true,
+            point_overrides: Vec::new(),
         });
         let (runs, all) = data_label_runs(&chart, ChartDataLabels::OuterEnd, "1");
         assert_eq!(all, Some(true));
@@ -3514,6 +3520,9 @@ fn places_bar_inside_and_line_data_labels_with_marker_clearance() {
                 bottom: Length::from_emus(19_050).unwrap(),
             },
             format: LabelFormat::all_digits(),
+            parts: crate::chart::DataLabelParts::default(),
+            show_default: true,
+            point_overrides: Vec::new(),
         })
     };
     // Clustered column inEnd < ctr < inBase vertically (increasing y downward).
@@ -3696,4 +3705,239 @@ fn stacks_lines_algebraically_treats_blanks_as_zero_and_reverses_side_legend() {
         .map(|s| s.name.as_deref().unwrap())
         .collect();
     assert_eq!(bottom_names, vec!["Alpha", "Beta", "Gamma"]);
+}
+
+#[test]
+fn lays_out_combo_secondary_right_axis_with_independent_scale_and_right_legend() {
+    use crate::chart::{BarStacking, LabelFormat, SecondaryValueAxis};
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let mut chart = Columns::plain(
+        vec![
+            Series {
+                fill: SeriesFill::Color(DrawColor::rgb(Rgb::BLACK)),
+                values: vec![Some(decimal("40")), Some(decimal("45"))],
+                name: Some("Bars".into()),
+                labels: SeriesLabels::Hidden,
+            },
+            Series {
+                fill: SeriesFill::Color(DrawColor::rgb(Rgb::BLACK)),
+                values: vec![Some(decimal("2")), Some(decimal("9"))],
+                name: Some("Rate".into()),
+                labels: SeriesLabels::Hidden,
+            },
+        ],
+        2,
+        ChartGroup::Combo {
+            gap: 150,
+            overlap: 0,
+            stacking: BarStacking::Clustered,
+            bar_count: 1,
+            looks: vec![plain_look()],
+            line_stacking: BarStacking::Clustered,
+        },
+        None,
+    );
+    chart.category_names = Some(vec!["Q1".into(), "Q2".into()]);
+    chart.legend = Some(LegendPlace::Right);
+    chart.secondary_axis = Some(Box::new(SecondaryValueAxis {
+        scale: SetScale::default(),
+        format: LabelFormat::all_digits(),
+        label_size: chart.value_label_size,
+        label_fill: None,
+        line: ShapeLook::plain(Geometry::Line, None, None),
+        ticks: false,
+        labels_hidden: false,
+    }));
+
+    // Primary axis scales only over bar series (0..50), independent of line values (2..9).
+    let primary = super::ValueAxis::of(&chart).unwrap();
+    assert_eq!(primary.high, decimal("50"));
+
+    // Right-axis labels are left-aligned at the same x and sit to the left of the right legend.
+    let (items, _) = font_line_items(&chart);
+    let runs = runs_of(&items);
+    let right_top_x = runs
+        .iter()
+        .find(|(t, x, _)| *t == "10" && *x > points(300))
+        .map(|(_, x, _)| *x)
+        .unwrap();
+    let right_bottom_x = runs
+        .iter()
+        .find(|(t, x, _)| *t == "0" && *x > points(300))
+        .map(|(_, x, _)| *x)
+        .unwrap();
+    let legend_x = runs
+        .iter()
+        .find(|(t, _, _)| *t == "Bars")
+        .map(|(_, x, _)| *x)
+        .unwrap();
+    assert_eq!(right_top_x, right_bottom_x);
+    assert!(legend_x > right_top_x);
+}
+
+#[test]
+fn formats_pie_hamilton_percents_and_two_line_default_separator() {
+    use crate::chart::{
+        DataLabelParts, DataLabelPosition, PercentMode, PieExplosion, PieLabelPlace,
+    };
+    let mut chart = drawn_text_columns();
+    chart.group = ChartGroup::Pie {
+        first_angle: 0,
+        view: None,
+        fills: vec![DrawColor::rgb(Rgb::default()); 4],
+        labels: PieLabelPlace::Center,
+        explosion: PieExplosion {
+            series: 0,
+            slices: vec![0; 4],
+        },
+    };
+    chart.legend = None;
+    chart.title = None;
+    chart.category_names = Some(vec!["A".into(), "B".into(), "C".into(), "D".into()]);
+    chart.series = vec![Series {
+        fill: SeriesFill::Color(DrawColor::rgb(Rgb::default())),
+        values: [5, 1, 2, 3].map(|v| Some(decimal(&v.to_string()))).to_vec(),
+        name: Some("Share".into()),
+        labels: SeriesLabels::Values(DataLabelText {
+            position: DataLabelPosition::Center,
+            size: 18,
+            font: FontRef::MinorLatin,
+            fill: None,
+            insets: Edges {
+                left: Length::from_emus(38_100).unwrap(),
+                top: Length::from_emus(19_050).unwrap(),
+                right: Length::from_emus(38_100).unwrap(),
+                bottom: Length::from_emus(19_050).unwrap(),
+            },
+            format: LabelFormat::all_digits(),
+            parts: DataLabelParts {
+                show_ser_name: false,
+                show_cat_name: true,
+                show_val: false,
+                percent: PercentMode::Integer,
+                separator: None,
+            },
+            show_default: true,
+            point_overrides: Vec::new(),
+        }),
+    }];
+    let (items, _) = font_line_items(&chart);
+    let runs = runs_of(&items);
+    let texts: Vec<&str> = runs.iter().map(|(t, _, _)| *t).collect();
+    // Hamilton largest-remainder rounding on [5, 1, 2, 3] / 11 gives 46%, 9%, 18%, 27%,
+    // and omitted separator with `PercentMode::Integer` splits cat and percent onto two lines.
+    for expected in ["A", "46%", "B", "9%", "C", "18%", "D", "27%"] {
+        assert!(texts.contains(&expected), "missing {expected} in {texts:?}");
+    }
+    let y_a = runs.iter().find(|(t, _, _)| *t == "A").unwrap().2;
+    let y_46 = runs.iter().find(|(t, _, _)| *t == "46%").unwrap().2;
+    assert!(y_46 > y_a);
+}
+
+#[test]
+fn applies_per_point_delete_rich_text_and_manual_layout_offsets() {
+    use crate::chart::{
+        DataLabelParts, DataLabelPosition, PercentMode, PointLabelLayout, PointLabelOverride,
+        PointLabelSpec,
+    };
+
+    let mut chart = drawn_text_columns();
+    chart.categories = 4;
+    chart.legend = None;
+    chart.title = None;
+    chart.category_names = Some(vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()]);
+    let base_text = DataLabelText {
+        position: DataLabelPosition::OutsideEnd,
+        size: 18,
+        font: FontRef::MinorLatin,
+        fill: None,
+        insets: Edges {
+            left: Length::from_emus(38_100).unwrap(),
+            top: Length::from_emus(19_050).unwrap(),
+            right: Length::from_emus(38_100).unwrap(),
+            bottom: Length::from_emus(19_050).unwrap(),
+        },
+        format: LabelFormat::all_digits(),
+        parts: DataLabelParts {
+            show_ser_name: false,
+            show_cat_name: false,
+            show_val: true,
+            percent: PercentMode::Hidden,
+            separator: None,
+        },
+        show_default: true,
+        point_overrides: Vec::new(),
+    };
+    let mut shifted_text = base_text.clone();
+    shifted_text.point_overrides.clear();
+    let mut rich_text = base_text.clone();
+    rich_text.point_overrides.clear();
+    let mut with_overrides = base_text.clone();
+    with_overrides.point_overrides = vec![
+        (
+            0,
+            PointLabelOverride::Custom(Box::new(PointLabelSpec {
+                label: shifted_text,
+                rich_lines: None,
+                layout: PointLabelLayout::Offset {
+                    dx: decimal("0.1"),
+                    dy: decimal("0"),
+                },
+            })),
+        ),
+        (1, PointLabelOverride::Deleted),
+        (
+            2,
+            PointLabelOverride::Custom(Box::new(PointLabelSpec {
+                label: rich_text,
+                rich_lines: Some(vec!["Peak".into()]),
+                layout: PointLabelLayout::Automatic,
+            })),
+        ),
+    ];
+    chart.series = vec![Series {
+        fill: SeriesFill::Color(DrawColor::rgb(Rgb::default())),
+        values: [11, 22, 33, 44]
+            .map(|v| Some(decimal(&v.to_string())))
+            .to_vec(),
+        name: Some("S".into()),
+        labels: SeriesLabels::Values(base_text),
+    }];
+    let render = |chart: &Columns| {
+        let mut out = None;
+        with_layout_on(
+            |p| {
+                p.with_variant(ChartPlotArea::FontLines)
+                    .with_variant(ChartDataLabels::OuterEnd)
+            },
+            |layout| {
+                let frame = Edges {
+                    left: Length::ZERO,
+                    top: Length::ZERO,
+                    right: points(432),
+                    bottom: points(252),
+                };
+                out = layout.columns(chart, frame).map(|(items, _)| items);
+            },
+        );
+        out.unwrap()
+    };
+    let base_items = render(&chart);
+    let base_runs = runs_of(&base_items);
+    let base_x0 = base_runs.iter().find(|(t, _, _)| *t == "11").unwrap().1;
+
+    chart.series[0].labels = SeriesLabels::Values(with_overrides);
+    let items = render(&chart);
+    let runs = runs_of(&items);
+    let texts: Vec<&str> = runs.iter().map(|(t, _, _)| *t).collect();
+    assert!(texts.contains(&"11"));
+    assert!(!texts.contains(&"22"), "point 1 should be deleted");
+    assert!(texts.contains(&"Peak"));
+    assert!(!texts.contains(&"33"), "point 2 should use rich text");
+    assert!(texts.contains(&"44"));
+    let shifted_x0 = runs.iter().find(|(t, _, _)| *t == "11").unwrap().1;
+    // Frame width is 432 pt (`6 in`), so `dx = 0.1` shifts right by 43.2 pt.
+    let expected_dx = Length::from_units(points(432).units() / 10);
+    assert!((shifted_x0 - base_x0 - expected_dx).units().abs() <= 10);
 }

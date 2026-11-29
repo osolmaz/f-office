@@ -24,6 +24,26 @@ pub struct AccentLengths {
     pub room_above: Length,
 }
 
+/// The lengths of a grouping character (`m:groupChr`) at the size of its control properties, from
+/// the `MATH` table of its math font.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StretchStackLengths {
+    /// Minimum upward shift of the base above a bottom-aligned grouping character
+    /// (`StretchStackTopShiftUp`).
+    pub top_shift_up: Length,
+    /// Minimum downward shift of the base below a top-aligned grouping character
+    /// (`StretchStackBottomShiftDown`).
+    pub bottom_shift_down: Length,
+    /// Minimum gap above a grouping character (`StretchStackGapAboveMin`).
+    pub gap_above_min: Length,
+    /// Minimum gap below a grouping character (`StretchStackGapBelowMin`).
+    pub gap_below_min: Length,
+    /// Least overlap of two parts of a glyph assembly (`MinConnectorOverlap`), in font units.
+    pub min_connector_overlap: i32,
+    /// Room of the line beyond the structure's ink (`MathLeading`).
+    pub leading: Length,
+}
+
 /// The base of an accent as measured: its width, where its accent is centered from its start,
 /// and the top of its ink above the line's baseline, if it has ink.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +73,73 @@ impl Shaper<'_> {
             flattened_height: f.scale(i64::from(accent.flattened_accent_base_height)),
             room_above: self.math_leading(props, f.font, em)?,
         })
+    }
+
+    /// The lengths of a grouping character whose properties are `props`, at its size; none for a
+    /// font without the stretch-stack constants of a `MATH` table.
+    pub fn stretch_stack_lengths(&mut self, props: &RunProps) -> Option<StretchStackLengths> {
+        let face = self.face(props, true)?;
+        let f = self.faces().get(face).copied()?;
+        let stack = self.fonts.math_stretch_stack(f.font)?;
+        let em = i64::from(f.metrics.units_per_em.max(1));
+        Some(StretchStackLengths {
+            top_shift_up: f.scale(i64::from(stack.top_shift_up)),
+            bottom_shift_down: f.scale(i64::from(stack.bottom_shift_down)),
+            gap_above_min: f.scale(i64::from(stack.gap_above_min)),
+            gap_below_min: f.scale(i64::from(stack.gap_below_min)),
+            min_connector_overlap: stack.min_connector_overlap,
+            leading: self.math_leading(props, f.font, em)?,
+        })
+    }
+
+    /// Stretches `glyph`, a grouping character (`m:groupChr`), across `target_width` using the
+    /// font's horizontal variants or glyph assembly (starting at 0 extender repeats when the
+    /// non-extender parts already reach `target_width`), giving each drawn glyph ink-based line
+    /// room with `leading`. Returns the parts with their horizontal offsets and total advance.
+    pub fn stretched_glyph(
+        &mut self,
+        glyph: &Glyph,
+        target_width: Length,
+        overlap: i32,
+        leading: Length,
+    ) -> Option<(DrawnAccent, Length)> {
+        let f = self.faces().get(glyph.face).copied()?;
+        let em = i64::from(f.metrics.units_per_em.max(1));
+        let size = f.size.units().max(1);
+        let target_units = i32::try_from((target_width.units() * em).div_euclid(size)).ok()?;
+        let construction = self.fonts.horizontal_construction(f.font, glyph.id);
+        let own = self.fonts.advance(f.font, glyph.id).unwrap_or(0);
+        let (variants, assembly) = construction.map_or_else(
+            || (vec![(glyph.id, i32::from(own))], Vec::new()),
+            |c| (c.variants, c.assembly),
+        );
+        let mut drawn = f;
+        drawn.math.room = MathRoom::Ink { leading };
+        let widest = variants.last().map_or(0, |&(_, measure)| measure);
+        if target_units > widest && !assembly.is_empty() {
+            let min_repeat = usize::from(!assembly.iter().any(|p| !p.extender));
+            let parts = assembled_from(&assembly, target_units, overlap, min_repeat);
+            let mut out = Vec::with_capacity(parts.len());
+            let mut total = Length::ZERO;
+            for (part, at) in parts {
+                let mut drawn_part = *glyph;
+                self.draw_variant(&mut drawn_part, (f, drawn), part);
+                let place = (f.size * at).div_round(em);
+                total = total.max(place + drawn_part.advance);
+                out.push((drawn_part, place));
+            }
+            return Some((out, total));
+        }
+        let pick = variants
+            .iter()
+            .rev()
+            .find(|&&(_, measure)| measure <= target_units)
+            .or(variants.first())
+            .map_or(glyph.id, |&(variant, _)| variant);
+        let mut single = *glyph;
+        self.draw_variant(&mut single, (f, drawn), pick);
+        let width = single.advance;
+        Some((vec![(single, Length::ZERO)], width))
     }
 
     /// Puts the dotless form of a letter in the place of `glyph`, a glyph of an accent's base,
@@ -167,6 +254,17 @@ fn shortest(parts: &[AssemblyPart], overlap: i32) -> Option<i32> {
 /// `overlap`, and the joints between two extenders share the rest of the length; an assembly
 /// without such joints shares it among all its joints.
 fn assembled(parts: &[AssemblyPart], width: i32, overlap: i32) -> Vec<(u32, i64)> {
+    assembled_from(parts, width, overlap, 1)
+}
+
+/// As [`assembled`], starting the extender repeat count at `min_repeat` (`0` allows omitting
+/// extenders when the non-extender parts already reach `width`).
+fn assembled_from(
+    parts: &[AssemblyPart],
+    width: i32,
+    overlap: i32,
+    min_repeat: usize,
+) -> Vec<(u32, i64)> {
     let chain = |repeat: usize| -> Vec<AssemblyPart> {
         parts
             .iter()
@@ -181,7 +279,7 @@ fn assembled(parts: &[AssemblyPart], width: i32, overlap: i32) -> Vec<(u32, i64)
             .sum::<i64>()
             - joints * i64::from(overlap)
     };
-    let mut repeat = 1;
+    let mut repeat = min_repeat;
     let mut parts_drawn = chain(repeat);
     while length(&parts_drawn) < i64::from(width) && repeat < params::MATH_ASSEMBLY_REPEATS {
         repeat += 1;

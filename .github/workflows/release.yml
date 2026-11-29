@@ -3,6 +3,12 @@ name: Release
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach assets for (e.g. v0.1.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -15,14 +21,16 @@ jobs:
     name: Validate release tag and metadata
     runs-on: ubuntu-24.04
     outputs:
+      tag: ${{ steps.check.outputs.tag }}
       version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
           fetch-depth: 0
       - id: check
         run: |
-          TAG="${{ github.event.release.tag_name }}"
+          TAG="${{ inputs.tag || github.event.release.tag_name }}"
           VERSION="${TAG#v}"
           if [ "v${VERSION}" != "${TAG}" ]; then
             echo "Release tag must start with v (got ${TAG})"
@@ -34,10 +42,13 @@ jobs:
             echo "Version mismatch: tag=${VERSION} Cargo.toml=${CARGO_VER} package.json=${NPM_VER}"
             exit 1
           fi
-          git merge-base --is-ancestor "${GITHUB_SHA}" origin/main || {
-            echo "Tagged commit ${GITHUB_SHA} is not on origin/main"
+          git fetch origin main
+          TAG_COMMIT="$(git rev-parse "${TAG}^{commit}")"
+          git merge-base --is-ancestor "${TAG_COMMIT}" origin/main || {
+            echo "Tagged commit ${TAG_COMMIT} is not on origin/main"
             exit 1
           }
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
   publish-crates:
@@ -48,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ needs.validate.outputs.tag }}
       - name: Ensure Rust toolchain from rust-toolchain.toml
         run: rustc --version && cargo --version
       - uses: Swatinem/rust-cache@v2
@@ -89,7 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ needs.validate.outputs.tag }}
       - name: Ensure wasm32 target on pinned toolchain
         run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
@@ -123,10 +134,10 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             archive: tar.gz
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             archive: tar.gz
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
@@ -141,7 +152,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ needs.validate.outputs.tag }}
       - name: Ensure release target on pinned toolchain
         run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
@@ -185,4 +196,4 @@ jobs:
         run: |
           cd artifacts
           sha256sum foffice-* > SHA256SUMS.txt
-          gh release upload "${{ github.event.release.tag_name }}" foffice-* SHA256SUMS.txt --clobber
+          gh release upload "${{ needs.validate.outputs.tag }}" foffice-* SHA256SUMS.txt --repo "${{ github.repository }}" --clobber

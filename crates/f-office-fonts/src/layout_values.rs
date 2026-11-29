@@ -808,6 +808,12 @@ fn math_constants(db: &FontDb, id: FontId) -> Vec<(&'static str, i64)> {
             ("skewed fraction vertical gap", number(skewed.vertical_gap)),
         ]);
     }
+    if let Some(gaps) = db.math_limit_gaps(id) {
+        fields.extend([
+            ("lower limit gap min", number(gaps.lower_limit_gap_min)),
+            ("upper limit gap min", number(gaps.upper_limit_gap_min)),
+        ]);
+    }
     fields.extend(math_limit_fields(db, id));
     if let Some(space) = db.space_after_script(id) {
         fields.push(("space after script", number(space)));
@@ -815,38 +821,54 @@ fn math_constants(db: &FontDb, id: FontId) -> Vec<(&'static str, i64)> {
     fields
 }
 
-/// The limit constants of a face's `MATH` table, by name.
+/// The limit and stretch-stack constants of a face's `MATH` table, by name.
 fn math_limit_fields(db: &FontDb, id: FontId) -> Vec<(&'static str, i64)> {
-    let Some(limits) = db.math_limits(id) else {
-        return Vec::new();
-    };
-    vec![
-        ("math leading", number(limits.math_leading)),
-        (
-            "display operator min height",
-            number(limits.display_operator_min_height),
-        ),
-        (
-            "upper limit baseline rise min",
-            number(limits.upper_limit_baseline_rise_min),
-        ),
-        (
-            "lower limit baseline drop min",
-            number(limits.lower_limit_baseline_drop_min),
-        ),
-        (
-            "superscript baseline drop max",
-            number(limits.superscript_baseline_drop_max),
-        ),
-        (
-            "subscript baseline drop min",
-            number(limits.subscript_baseline_drop_min),
-        ),
-        (
-            "delimited sub formula min height",
-            number(limits.delimited_sub_formula_min_height),
-        ),
-    ]
+    let mut fields = Vec::new();
+    if let Some(limits) = db.math_limits(id) {
+        fields.extend([
+            ("math leading", number(limits.math_leading)),
+            (
+                "display operator min height",
+                number(limits.display_operator_min_height),
+            ),
+            (
+                "upper limit baseline rise min",
+                number(limits.upper_limit_baseline_rise_min),
+            ),
+            (
+                "lower limit baseline drop min",
+                number(limits.lower_limit_baseline_drop_min),
+            ),
+            (
+                "superscript baseline drop max",
+                number(limits.superscript_baseline_drop_max),
+            ),
+            (
+                "subscript baseline drop min",
+                number(limits.subscript_baseline_drop_min),
+            ),
+            (
+                "delimited sub formula min height",
+                number(limits.delimited_sub_formula_min_height),
+            ),
+        ]);
+    }
+    if let Some(stack) = db.math_stretch_stack(id) {
+        fields.extend([
+            ("stretch stack top shift up", number(stack.top_shift_up)),
+            (
+                "stretch stack bottom shift down",
+                number(stack.bottom_shift_down),
+            ),
+            ("stretch stack gap above min", number(stack.gap_above_min)),
+            ("stretch stack gap below min", number(stack.gap_below_min)),
+            (
+                "stretch stack min connector overlap",
+                number(stack.min_connector_overlap),
+            ),
+        ]);
+    }
+    fields
 }
 
 /// A glyph's math kerning at each corner, at the heights 0, half an em and an em.

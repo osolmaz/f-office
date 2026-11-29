@@ -107,6 +107,8 @@ pub struct RunProps {
     pub text_fill: Option<TextFill>,
     /// The shadow of the run's text (`w14:shadow`), when it shows.
     pub shadow: Option<TextShadow>,
+    /// The glow around the run's text (`w14:glow`), when it shows.
+    pub glow: Option<TextGlow>,
     /// Whether the run has a reflection or a 3-D format (`w14:reflection` or `w14:props3d`),
     /// whatever their values. F-Office does not draw these effects.
     pub effect: Option<bool>,
@@ -313,6 +315,21 @@ pub struct TextShadow {
     pub transparency: i64,
 }
 
+/// The glow around a run's text (`w14:glow`, [MS-DOCX] 2.6.1, `CT_Glow`): its radius, its
+/// color, and its transparency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct TextGlow {
+    /// The radius of the glow (`w14:rad`).
+    pub radius: Length,
+    /// Its color, in the theme's colors for a color of the theme; `None` when the color cannot
+    /// be resolved.
+    pub color: Option<[u8; 3]>,
+    /// The transparency of the glow's color (`w14:alpha`), in 1,000ths of a percent: 0 for an
+    /// opaque color (also when `w14:alpha` is missing), up to 100,000 for wholly transparent.
+    pub transparency: i64,
+}
+
 /// The color of a text outline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutlineColor {
@@ -347,6 +364,12 @@ pub enum MathStep {
     /// The lower limit of an n-ary operator that a display draws with the larger variant of
     /// its glyph.
     LowerLimit(Limit),
+    /// The limit of a lower- or upper-limit structure (`m:limLow` or `m:limUpp`), sized one
+    /// script level down and shifted once its base and limit are measured.
+    Limit {
+        /// Whether the limit lies under the base (`m:limLow`, cramped).
+        lower: bool,
+    },
 }
 
 /// A limit of an n-ary operator that a display draws with the larger variant of its glyph:
@@ -399,13 +422,25 @@ impl MathStyle {
                 | MathStep::SuperscriptBesideSubscript
                 | MathStep::Subscript
                 | MathStep::UpperLimit(_)
-                | MathStep::LowerLimit(_),
+                | MathStep::LowerLimit(_)
+                | MathStep::Limit { .. },
                 _,
             )
             | (MathStep::Numerator | MathStep::Denominator, Self::Text) => Self::Script,
             (MathStep::Numerator | MathStep::Denominator, Self::Display) => Self::Text,
         }
     }
+}
+
+/// Whether stacked fractions inside a display equation step down in size like inline fractions
+/// (`m:mathPr/m:smallFrac`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SmallFractions {
+    /// Display fractions stay at text size at every depth (`m:smallFrac` absent or off).
+    #[default]
+    Off,
+    /// Display fractions step down in size like inline fractions (`m:smallFrac` on).
+    On,
 }
 
 /// The parts of an equation that a run lies in, from the outermost: scripts (`m:sup` and
@@ -421,6 +456,8 @@ pub struct MathScript {
     /// size, if known.
     control_sizes: [Option<i64>; crate::params::MATH_SCRIPT_DEPTH],
     display: bool,
+    /// Whether display fractions step down in size like inline fractions (`m:smallFrac`).
+    small_frac: SmallFractions,
     large: bool,
     /// The character that the run draws with the middle of its ink on the math axis, as a
     /// delimiter of `m:d` and an n-ary operator inside a line do, if it is one.
@@ -622,6 +659,31 @@ impl MathScript {
         self.display
     }
 
+    /// Sets whether display fractions step down in size (`m:smallFrac`).
+    #[must_use]
+    pub(crate) const fn with_small_frac(mut self, small_frac: SmallFractions) -> Self {
+        self.small_frac = small_frac;
+        self
+    }
+
+    /// The style one step in for this equation: in a display without `m:smallFrac`, stacked
+    /// fractions step `Display` to `Text` and keep `Text`, `Script` and `ScriptScript` at their
+    /// own size; inline or under `m:smallFrac`, every step follows [`MathStyle::inside`].
+    #[must_use]
+    pub(crate) fn step_style(self, style: MathStyle, step: MathStep) -> MathStyle {
+        if self.display
+            && self.small_frac == SmallFractions::Off
+            && matches!(step, MathStep::Numerator | MathStep::Denominator)
+        {
+            match style {
+                MathStyle::Display => MathStyle::Text,
+                other => other,
+            }
+        } else {
+            style.inside(step)
+        }
+    }
+
     /// The style of the run's part: display or text style at the outermost level, and the
     /// style that each step in gives.
     #[must_use]
@@ -631,7 +693,8 @@ impl MathScript {
         } else {
             MathStyle::Text
         };
-        self.steps().fold(outermost, MathStyle::inside)
+        self.steps()
+            .fold(outermost, |style, step| self.step_style(style, step))
     }
 
     /// The steps from the outermost.
@@ -784,6 +847,7 @@ impl RunProps {
             outline,
             text_fill,
             shadow,
+            glow,
             effect,
             ligatures,
             font_cs,
@@ -827,6 +891,7 @@ impl RunProps {
         overlay(&mut self.outline, outline.as_ref());
         overlay(&mut self.text_fill, text_fill.as_ref());
         overlay(&mut self.shadow, shadow.as_ref());
+        overlay(&mut self.glow, glow.as_ref());
         overlay(&mut self.effect, effect.as_ref());
         overlay(&mut self.ligatures, ligatures.as_ref());
         overlay(&mut self.font_cs, font_cs.as_ref());
@@ -1048,6 +1113,8 @@ impl RunProps {
             let shows = effect.shows(reader, node);
             if effect == TextEffect::Shadow {
                 self.shadow = shows.then(|| text_shadow(reader, node));
+            } else if effect == TextEffect::Glow {
+                self.glow = shows.then(|| text_glow(reader, node));
             }
             self.unsupported.set(
                 UnsupportedProperty::Effect(effect),
@@ -1356,6 +1423,28 @@ fn text_shadow(reader: &mut PartReader, node: NodeId) -> TextShadow {
     }
 }
 
+/// Reads a `w14:glow`: its radius in EMU (`w14:rad`), its resolved color, and its transparency
+/// (`w14:alpha`).
+fn text_glow(reader: &mut PartReader, node: NodeId) -> TextGlow {
+    let radius = Length::from_emus(size(reader, node, "rad")).unwrap_or(Length::ZERO);
+    let transparency = transparency(reader, node)
+        .unwrap_or(0)
+        .clamp(0, DRAWING_WHOLE);
+    let color = f_office_drawingml::color::DrawColor::read_in(
+        reader.doc,
+        node,
+        f_office_drawingml::color::ColorNames::Word2010,
+        reader.drawing_warnings(),
+    )
+    .and_then(|color| color.resolve(reader.scheme()))
+    .map(|(rgb, _)| [rgb.r, rgb.g, rgb.b]);
+    TextGlow {
+        radius,
+        color,
+        transparency,
+    }
+}
+
 /// Reads a `w14:textOutline`. A gradient (`w14:gradFill`) is not read, and a solid color that is
 /// not opaque is read as opaque ([`outline_fill_replaced`]).
 fn text_outline(reader: &mut PartReader, node: NodeId) -> Option<TextOutline> {
@@ -1522,6 +1611,12 @@ impl UnsupportedProperties {
     pub(crate) fn shadow_drawn(&mut self) {
         let shadow = UnsupportedProperty::Effect(TextEffect::Shadow);
         self.0.retain(|(set, _)| *set != shadow);
+    }
+
+    /// Leaves the glow of the run's text (`w14:glow`) out, as one that F-Office draws.
+    pub(crate) fn glow_drawn(&mut self) {
+        let glow = UnsupportedProperty::Effect(TextEffect::Glow);
+        self.0.retain(|(set, _)| *set != glow);
     }
 
     /// Overlays the properties that `other` sets on these.

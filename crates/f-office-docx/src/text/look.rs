@@ -303,29 +303,13 @@ pub(super) fn math_size_and_rise(
             .and_then(Length::from_half_points)
             .unwrap_or(full);
         let base = style.size(structure);
-        let display = style == MathStyle::Display;
-        let ((units, em), sign) = match step {
-            MathStep::Superscript if cramped => {
-                (crate::params::MATH_SUPERSCRIPT_SHIFT_UP_CRAMPED, 1)
-            }
-            MathStep::Superscript
-            | MathStep::SuperscriptBesideSubscript
-            | MathStep::UpperLimit(_) => (crate::params::MATH_SUPERSCRIPT_SHIFT_UP, 1),
-            MathStep::Subscript | MathStep::LowerLimit(_) => {
-                (crate::params::MATH_SUBSCRIPT_SHIFT_DOWN, -1)
-            }
-            MathStep::Numerator if display => (crate::params::MATH_NUMERATOR_DISPLAY_SHIFT_UP, 1),
-            MathStep::Numerator => (crate::params::MATH_NUMERATOR_SHIFT_UP, 1),
-            MathStep::Denominator if display => {
-                (crate::params::MATH_DENOMINATOR_DISPLAY_SHIFT_DOWN, -1)
-            }
-            MathStep::Denominator => (crate::params::MATH_DENOMINATOR_SHIFT_DOWN, -1),
-            // The layout raises a radical's degree once its root sign is chosen.
-            MathStep::Degree => ((0, 1), 1),
-        };
+        let ((units, em), sign) = step_shift(step, style == MathStyle::Display, cramped);
         rise += limit(step, base).unwrap_or_else(|| (base * units).div_round(em) * sign);
-        cramped |= step == MathStep::Denominator;
-        style = style.inside(step);
+        cramped |= matches!(
+            step,
+            MathStep::Denominator | MathStep::Limit { lower: true }
+        );
+        style = script.step_style(style, step);
     }
     let size = style.size(full);
     // A delimiter of `m:d` and an n-ary operator inside a line stand with the middle of their
@@ -336,6 +320,27 @@ pub(super) fn math_size_and_rise(
         .unwrap_or(Length::ZERO);
     let position = props.position.unwrap_or(Length::ZERO);
     (size, dot.snap(rise) + position, in_fraction)
+}
+
+/// The shift fraction and direction (`+1` up, `-1` down) of one `MathStep`.
+const fn step_shift(step: MathStep, display: bool, cramped: bool) -> ((i64, i64), i64) {
+    match step {
+        MathStep::Superscript if cramped => (crate::params::MATH_SUPERSCRIPT_SHIFT_UP_CRAMPED, 1),
+        MathStep::Superscript | MathStep::SuperscriptBesideSubscript | MathStep::UpperLimit(_) => {
+            (crate::params::MATH_SUPERSCRIPT_SHIFT_UP, 1)
+        }
+        MathStep::Subscript | MathStep::LowerLimit(_) => {
+            (crate::params::MATH_SUBSCRIPT_SHIFT_DOWN, -1)
+        }
+        MathStep::Numerator if display => (crate::params::MATH_NUMERATOR_DISPLAY_SHIFT_UP, 1),
+        MathStep::Numerator => (crate::params::MATH_NUMERATOR_SHIFT_UP, 1),
+        MathStep::Denominator if display => {
+            (crate::params::MATH_DENOMINATOR_DISPLAY_SHIFT_DOWN, -1)
+        }
+        MathStep::Denominator => (crate::params::MATH_DENOMINATOR_SHIFT_DOWN, -1),
+        // The layout raises a radical's degree or a limit structure's limit once measured.
+        MathStep::Degree | MathStep::Limit { .. } => ((0, 1), 1),
+    }
 }
 
 /// A height of `dots` whole dots of `dot`, rounded to the nearest half-point, halves up. With

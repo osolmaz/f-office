@@ -186,6 +186,30 @@ pub(super) fn lift_part((shaper, device): (&mut Shaper, Device), pieces: &mut [P
     move_faces((shaper, device), pieces, by, Shaper::lifted);
 }
 
+/// As [`lift_part`], with `leading` as the room above the lifted ink.
+pub(super) fn lift_part_with_leading(
+    (shaper, device): (&mut Shaper, Device),
+    pieces: &mut [Piece],
+    by: Length,
+    leading: Length,
+) {
+    let by = device.snap(by);
+    if by == Length::ZERO {
+        return;
+    }
+    let mut faces = HashMap::new();
+    for piece in pieces {
+        let face = match piece {
+            Piece::Glyph(glyph) => &mut glyph.face,
+            Piece::Bar { face, .. } | Piece::Vinculum { face, .. } | Piece::Strut(face) => face,
+            _ => continue,
+        };
+        *face = *faces
+            .entry(*face)
+            .or_insert_with(|| shaper.lifted_with_leading(*face, by, leading));
+    }
+}
+
 /// Gives each glyph, bar of a fraction or a radical and strut among `pieces` its face that
 /// `mover` moves by `by`, to the nearest dot.
 fn move_faces<'a>(

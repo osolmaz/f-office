@@ -310,14 +310,19 @@ fn warns_of_what_it_leaves_out_or_draws_in_another_way() {
             format!(r#"<v:shape style="{inline}"><v:imagedata r:id="a" grayscale="t"/></v:shape>"#),
             vec![("vml-picture-colors-not-supported", 1)],
         ),
-        // A shape of another type is not drawn, and one with its own path is a rectangle.
+        // A shape of another type or with an unsupported path command warns, while a literal
+        // line/curve path draws without warning.
         (
             format!(r##"<v:shape type="#_x0000_t5" style="{floating}"/>"##),
             vec![geometry],
         ),
         (
-            format!(r#"<v:shape path="m,l10,10e" style="{inline}"/>"#),
+            format!(r#"<v:shape path="m0,0qb10,10e" style="{inline}"/>"#),
             vec![geometry],
+        ),
+        (
+            format!(r#"<v:shape path="m,l10,10e" style="{inline}"/>"#),
+            vec![],
         ),
         // A rotation of a shape or a picture other than a whole quarter turn, in degrees or in
         // 65,536ths of a degree.
@@ -1285,4 +1290,110 @@ fn reads_no_line_of_text_from_a_shape_of_another_type() {
         PartReader::new(&doc).with_vml_sizes(VmlSizes::with_text_path(VmlTextPath::InkAligned));
     let floating = read_floating(&mut reader, doc.root().unwrap()).unwrap();
     assert_eq!(floating.text_path, None);
+}
+
+#[test]
+fn reads_floating_nested_flipped_and_inline_vml_groups() {
+    let pt = |n: i64| Length::from_points(n).unwrap();
+    let xml = concat!(
+        r#"<v:group style="position:absolute;margin-left:10pt;margin-top:20pt;width:120pt;height:60pt;flip:x" coordorigin="100,200" coordsize="240,120">"#,
+        r#"<v:rect style="position:absolute;left:100;top:200;width:80;height:60"/>"#,
+        r#"<v:line from="120,220" to="300,280"/>"#,
+        r#"<v:group style="position:absolute;left:140;top:200;width:100;height:120" coordorigin="0,0" coordsize="100,100">"#,
+        r#"<v:oval style="position:absolute;left:0pt;top:50pt;width:50pt;height:50pt"/>"#,
+        r#"</v:group>"#,
+        r#"</v:group>"#,
+    );
+    let doc = parse(xml);
+    let mut reader = PartReader::new(&doc);
+    let Some(Content::Floating(group)) = super::read(&mut reader, doc.root().unwrap()) else {
+        panic!("expected floating v:group");
+    };
+    assert_eq!(group.parts.len(), 3);
+    // Rect (100..180 -> local 0..80, flipped -> 160..240 -> 80..120 pt, w=40pt, h=30pt).
+    assert_eq!(
+        (
+            group.parts[0].0,
+            group.parts[0].1,
+            group.parts[0].2.width,
+            group.parts[0].2.height
+        ),
+        (pt(80), pt(0), pt(40), pt(30))
+    );
+    // Line (120..300 -> local 20..200, flipped -> 220..40 -> 110..20 pt, w=90pt, h=30pt).
+    assert_eq!(
+        (
+            group.parts[1].0,
+            group.parts[1].1,
+            group.parts[1].2.width,
+            group.parts[1].2.height
+        ),
+        (pt(20), pt(10), pt(90), pt(30))
+    );
+    // Nested group (140..240 -> flipped 100..200 -> 50..100 pt) with oval (0..50 flipped -> 25..50 pt).
+    assert_eq!(
+        (
+            group.parts[2].0,
+            group.parts[2].1,
+            group.parts[2].2.width,
+            group.parts[2].2.height
+        ),
+        (pt(75), pt(30), pt(25), pt(30))
+    );
+
+    // Inline v:group with omitted coordsize uses default 1000x1000.
+    let inline_xml = concat!(
+        r#"<v:group style="width:100pt;height:50pt">"#,
+        r#"<v:rect style="position:absolute;left:100;top:200;width:400;height:500"/>"#,
+        r#"</v:group>"#,
+    );
+    let doc = parse(inline_xml);
+    let mut reader = PartReader::new(&doc);
+    let Some(Content::Drawing(inline)) = super::read(&mut reader, doc.root().unwrap()) else {
+        panic!("expected inline v:group");
+    };
+    assert_eq!(inline.shape.parts.len(), 1);
+    assert_eq!(
+        (
+            inline.shape.parts[0].0,
+            inline.shape.parts[0].1,
+            inline.shape.parts[0].2.width,
+            inline.shape.parts[0].2.height
+        ),
+        (pt(10), pt(10), pt(40), pt(25))
+    );
+}
+
+#[test]
+fn reads_shapetype_formula_paths_limo_and_implicit_presets() {
+    let xml = concat!(
+        r#"<v:shapetype id="_x0000_t13" coordsize="21600,21600" adj="16200,5400" path="m@0,l@0@1,0@1,0@2@0@2@0,21600,21600,10800xe">"#,
+        r#"<v:formulas><v:f eqn="val #0"/><v:f eqn="val #1"/><v:f eqn="sum height 0 #1"/></v:formulas>"#,
+        r#"</v:shapetype>"#,
+        r##"<v:shape type="#_x0000_t13" style="position:absolute;width:120pt;height:60pt"/>"##,
+    );
+    let doc = parse(xml);
+    let mut reader = PartReader::new(&doc);
+    let Some(Content::Floating(arrow)) = super::read(&mut reader, doc.root().unwrap()) else {
+        panic!("expected floating arrow");
+    };
+    assert!(matches!(
+        arrow.look.as_ref().map(|l| &l.geometry),
+        Some(Geometry::Custom(_))
+    ));
+    assert_eq!(warning_kinds(xml), vec![]);
+
+    // Implicit #_x0000_t3 without a v:shapetype reads as an ellipse with no warning.
+    let oval_xml =
+        r##"<v:shape type="#_x0000_t3" style="position:absolute;width:60pt;height:40pt"/>"##;
+    let doc = parse(oval_xml);
+    let mut reader = PartReader::new(&doc);
+    let Some(Content::Floating(oval)) = super::read(&mut reader, doc.root().unwrap()) else {
+        panic!("expected floating oval");
+    };
+    assert_eq!(
+        oval.look.as_ref().map(|l| &l.geometry),
+        Some(&Geometry::Ellipse)
+    );
+    assert_eq!(warning_kinds(oval_xml), vec![]);
 }

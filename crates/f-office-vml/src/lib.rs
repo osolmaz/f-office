@@ -8,4 +8,5 @@
 #![deny(clippy::float_arithmetic)]
 
 pub mod css;
+pub mod path;
 pub mod shape_type;

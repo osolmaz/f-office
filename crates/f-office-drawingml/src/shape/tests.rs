@@ -829,6 +829,28 @@ fn reads_picture_soft_edge_radius_and_clears_warning() {
 }
 
 #[test]
+fn reads_shape_and_picture_glow_and_clears_warning() {
+    let read_shape = |effect: &str| {
+        let props =
+            format!(r#"<a:spPr xmlns:a="{A}">{RECT}<a:effectLst>{effect}</a:effectLst></a:spPr>"#);
+        let doc = Document::parse(props.as_bytes(), &Limits::default()).unwrap();
+        let mut warnings = Warnings::new();
+        let look = ShapeLook::read(&doc, (doc.root().ok(), None), &mut warnings);
+        let kinds: Vec<_> = warnings.iter().map(|(w, _)| w.kind()).collect();
+        (look.glow().map(|g| g.radius), kinds)
+    };
+    assert_eq!(read_shape(r#"<a:glow rad="0"/>"#), (None, vec![]));
+    assert_eq!(
+        read_shape(r#"<a:glow rad="101600"><a:srgbClr val="FF0000"/></a:glow>"#),
+        (Length::from_emus(101_600), vec![])
+    );
+    assert_eq!(
+        read_shape(r#"<a:glow rad="101600"/>"#),
+        (None, vec!["drawingml-glow-not-supported"])
+    );
+}
+
+#[test]
 fn reads_closed_picture_geometries_and_builds_clip_and_outside_ring() {
     let read = |geom: &str| {
         let props = format!(r#"<a:spPr xmlns:a="{A}">{geom}</a:spPr>"#);

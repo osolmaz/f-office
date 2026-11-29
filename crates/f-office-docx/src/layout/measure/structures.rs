@@ -3,6 +3,8 @@
 
 use super::accents::{self, OpenAccent};
 use super::bars::{self, OpenBar};
+use super::group_chrs::{self, OpenGroupChr};
+use super::limits::{self, OpenLimit};
 use super::matrices::{self, OpenMatrix};
 use super::radicals::{self, OpenRadical};
 use super::scripts::{self, OpenScripts};
@@ -22,6 +24,8 @@ pub(in crate::layout) struct OpenStructures {
     accents: Vec<OpenAccent>,
     bars: Vec<OpenBar>,
     slashes: Vec<OpenSlash>,
+    limits: Vec<OpenLimit>,
+    group_chrs: Vec<OpenGroupChr>,
     matrices: Vec<OpenMatrix>,
     scripts: Vec<OpenScripts>,
     bar_end: Option<(usize, BarSide)>,
@@ -51,6 +55,12 @@ impl OpenStructures {
             }
             Content::MathSlash(mark) => {
                 slashes::mark(at, (&mut self.slashes, pieces), *mark, props);
+            }
+            Content::MathLimit(mark) => {
+                limits::mark(at, (&mut self.limits, pieces), *mark, props);
+            }
+            Content::GroupChr(mark) => {
+                group_chrs::mark(at, (&mut self.group_chrs, pieces), *mark, props);
             }
             Content::Matrix(mark) => matrices::mark(at, (&mut self.matrices, pieces), *mark, props),
             Content::Scripts(mark) => {

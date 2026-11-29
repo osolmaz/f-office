@@ -67,6 +67,7 @@ fn count(count: usize) -> [u8; 4] {
 fn write_shadow(shadow: &Shadow, out: &mut Vec<u8>) {
     out.push(SHADOW);
     out.extend(shadow.blur.0.to_le_bytes());
+    out.extend(shadow.dilate.0.to_le_bytes());
     out.extend(shadow.color);
     out.extend(shadow.opacity.0.to_le_bytes());
     out.extend(count(shadow.outlines.len()));
@@ -225,6 +226,7 @@ fn read_pie(input: &mut Input) -> Option<Pie> {
 /// The values of a shadow from `input`.
 fn read_shadow(input: &mut Input) -> Option<Shadow> {
     let blur = PixelLength(input.i64()?);
+    let dilate = PixelLength(input.i64()?);
     let color = input.take::<3>()?;
     let opacity = Share(input.u32()?);
     let outlines = (0..input.u32()?)
@@ -238,6 +240,7 @@ fn read_shadow(input: &mut Input) -> Option<Shadow> {
         outlines,
         mask,
         blur,
+        dilate,
         color,
         opacity,
     })

@@ -1098,7 +1098,7 @@ fn gives_a_chart_in_a_header_its_part() {
     let mut stories = crate::StoryParts::new(
         &package,
         relationships,
-        (reader, &styles, &theme),
+        (reader, &styles, &theme, crate::props::SmallFractions::Off),
         &crate::body::TEST_PARAGRAPH_IDS,
     );
     let refs = crate::body::References {
@@ -1137,6 +1137,7 @@ fn gives_a_chart_in_a_footnote_its_part() {
             notes: None,
             colors: f_office_drawingml::color::SchemeColors::default(),
             styles: None,
+            small_frac: crate::props::SmallFractions::Off,
         },
     )
     .unwrap();
@@ -1768,15 +1769,25 @@ fn reads_the_data_labels_of_each_series() {
 #[test]
 fn reads_other_forms_of_data_labels_and_each_series_own() {
     let group = group_value_labels();
-    // Another place, another part of the text and a number format of their own are other forms.
+    // Another place, an unsupported part (bubble size / percent on bars), and a number format of
+    // their own are other forms.
     for other in [
         r#"<c:dLblPos val="t"/><c:showVal val="1"/>"#,
-        r#"<c:showVal val="1"/><c:showCatName val="1"/>"#,
+        r#"<c:showVal val="1"/><c:showBubbleSize val="1"/>"#,
+        r#"<c:showVal val="1"/><c:showPercent val="1"/>"#,
         r#"<c:numFmt formatCode="0%" sourceLinked="0"/><c:showVal val="1"/>"#,
     ] {
         let found = label_forms(&group.replaced(r#"<c:showVal val="1"/>"#, other));
         assert_eq!(found, (vec!["other"; 2], true), "{other}");
     }
+    // Category and series names alongside values are drawn as values.
+    assert_eq!(
+        label_forms(&group.replaced(
+            r#"<c:showVal val="1"/>"#,
+            r#"<c:showVal val="1"/><c:showCatName val="1"/>"#
+        )),
+        (vec!["values"; 2], false)
+    );
     // Clustered column inside positions (ctr, inEnd, inBase) are drawn as values.
     for pos in ["ctr", "inEnd", "inBase"] {
         let drawn = format!(r#"<c:dLblPos val="{pos}"/><c:showVal val="1"/>"#);
@@ -3058,9 +3069,14 @@ fn reads_where_the_data_labels_of_a_pie_stand() {
             (PieLabelPlace::BestFit, false, true)
         );
     }
-    // Percentages at the center keep the largest circle and are not drawn.
+    // Percentages at the center keep the largest circle and are drawn.
     assert_eq!(
         read(r#"<c:dLblPos val="ctr"/>"#, "showPercent"),
+        (PieLabelPlace::Center, true, false)
+    );
+    // Bubble size at the center keeps the largest circle and is not drawn.
+    assert_eq!(
+        read(r#"<c:dLblPos val="ctr"/>"#, "showBubbleSize"),
         (PieLabelPlace::Center, false, true)
     );
 }
@@ -3671,4 +3687,346 @@ fn reads_stacked_and_percent_stacked_lines_under_stacked_bars_quirk() {
         })
         .collect();
     assert_eq!(text, "50%");
+}
+
+#[test]
+fn reads_combo_chart_with_secondary_right_value_axis() {
+    use crate::quirks::{ChartComboCharts, ChartLabelFormats, ChartStyleLook};
+
+    let separators = crate::NumberSeparators::new('.', ',').unwrap();
+    let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_combo_charts(ChartComboCharts::SharedAxes)
+        .with_style_look(ChartStyleLook::StyleTwo)
+        .with_label_formats(ChartLabelFormats::Codes, Some(separators));
+
+    let make = |line_val_id: &str, sec_cat_del: &str| {
+        format!(
+            r#"<c:chartSpace xmlns:c="{C}" xmlns:a="{A}"><c:chart><c:autoTitleDeleted val="1"/><c:plotArea>
+            <c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>
+              <c:ser><c:idx val="0"/><c:order val="0"/>
+                <c:spPr><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></c:spPr>
+                <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strCache></c:strRef></c:cat>
+                <c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>40</c:v></c:pt><c:pt idx="1"><c:v>25</c:v></c:pt></c:numCache></c:numRef></c:val>
+              </c:ser>
+              <c:axId val="1"/><c:axId val="2"/>
+            </c:barChart>
+            <c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>
+              <c:ser><c:idx val="1"/><c:order val="1"/>
+                <c:spPr><a:ln w="28575" cap="rnd"><a:solidFill><a:srgbClr val="ED7D31"/></a:solidFill><a:round/></a:ln></c:spPr>
+                <c:marker><c:symbol val="none"/></c:marker>
+                <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strCache></c:strRef></c:cat>
+                <c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>0.2</c:v></c:pt><c:pt idx="1"><c:v>0.8</c:v></c:pt></c:numCache></c:numRef></c:val>
+              </c:ser>
+              <c:axId val="3"/><c:axId val="{line_val_id}"/>
+            </c:lineChart>
+            <c:catAx><c:axId val="1"/><c:scaling/><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx>
+            <c:valAx><c:axId val="2"/><c:scaling/><c:delete val="0"/><c:axPos val="l"/><c:numFmt formatCode="General" sourceLinked="1"/><c:crossAx val="1"/></c:valAx>
+            <c:valAx><c:axId val="4"/><c:scaling><c:min val="0"/><c:max val="1"/></c:scaling><c:delete val="0"/><c:axPos val="r"/><c:numFmt formatCode="0%" sourceLinked="0"/><c:majorTickMark val="out"/><c:crossAx val="3"/><c:crosses val="max"/></c:valAx>
+            <c:catAx><c:axId val="3"/><c:scaling/><c:delete val="{sec_cat_del}"/><c:axPos val="t"/><c:crossAx val="4"/></c:catAx>
+            </c:plotArea></c:chart></c:chartSpace>"#
+        )
+    };
+
+    let ok_xml = make("4", "1");
+    let doc = parse(&ok_xml);
+    let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+    let sec = part.columns.secondary_axis.as_deref().unwrap();
+    assert_eq!(sec.scale.min, Some(Decimal::parse("0").unwrap()));
+    assert_eq!(sec.scale.max, Some(Decimal::parse("1").unwrap()));
+    assert!(sec.ticks);
+    assert!(!sec.labels_hidden);
+
+    // Line group not referencing the secondary value axis, or non-deleted secondary category axis,
+    // is rejected with `ChartReason::Axes`.
+    for (val_id, del) in [("2", "1"), ("4", "0")] {
+        let bad = parse(&make(val_id, del));
+        assert_eq!(
+            super::read(&mut PartReader::new(&bad), bad.root().unwrap(), rules).map(|_| ()),
+            Err(ChartReason::Axes)
+        );
+    }
+}
+
+#[test]
+fn reads_data_label_parts_percent_cat_ser_and_separator() {
+    use crate::chart::PercentMode;
+    use crate::quirks::{ChartLabelFormats, ChartPies, ChartStyleLook};
+
+    let separators = crate::NumberSeparators::new('.', ',').unwrap();
+    let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_pies(ChartPies::Inscribed)
+        .with_style_look(ChartStyleLook::StyleTwo)
+        .with_label_formats(ChartLabelFormats::Codes, Some(separators));
+    let pie_xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
+      xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <c:chart><c:autoTitleDeleted val="1"/><c:plotArea><c:pieChart><c:varyColors val="1"/>
+        <c:ser><c:idx val="0"/><c:order val="0"/>
+          <c:dLbls>
+            <c:numFmt formatCode="0.0%" sourceLinked="0"/>
+            <c:dLblPos val="outEnd"/>
+            <c:showLegendKey val="0"/><c:showVal val="0"/>
+            <c:showCatName val="1"/><c:showSerName val="0"/><c:showPercent val="1"/>
+            <c:separator> - </c:separator>
+          </c:dLbls>
+          <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt></c:strCache></c:strRef></c:cat>
+          <c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:val>
+        </c:ser>
+      </c:pieChart></c:plotArea></c:chart></c:chartSpace>"#;
+    let doc = parse(pie_xml);
+    let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+    let SeriesLabels::Values(labels) = &part.columns.series[0].labels else {
+        panic!("expected SeriesLabels::Values");
+    };
+    assert!(labels.parts.show_cat_name);
+    assert!(!labels.parts.show_val);
+    assert_eq!(labels.parts.separator.as_deref(), Some(" - "));
+    assert!(matches!(labels.parts.percent, PercentMode::Format(_)));
+
+    // Plain integer `0%` uses largest-remainder integer rounding (`PercentMode::Integer`).
+    let int_xml = pie_xml.replace("0.0%", "0%");
+    let int_doc = parse(&int_xml);
+    let int_part = super::read(
+        &mut PartReader::new(&int_doc),
+        int_doc.root().unwrap(),
+        rules,
+    )
+    .unwrap();
+    let SeriesLabels::Values(int_labels) = &int_part.columns.series[0].labels else {
+        panic!("expected SeriesLabels::Values");
+    };
+    assert_eq!(int_labels.parts.percent, PercentMode::Integer);
+}
+
+fn pie_with_point_labels(dlbls: &str) -> super::Part {
+    use crate::quirks::{ChartLabelFormats, ChartPies, ChartStyleLook};
+
+    let separators = crate::NumberSeparators::new('.', ',').unwrap();
+    let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_pies(ChartPies::Inscribed)
+        .with_style_look(ChartStyleLook::StyleTwo)
+        .with_label_formats(ChartLabelFormats::Codes, Some(separators));
+    let flags = r#"<c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/>"#;
+    let xml = format!(
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <c:chart><c:autoTitleDeleted val="1"/><c:plotArea><c:pieChart><c:varyColors val="1"/>
+            <c:ser><c:idx val="0"/><c:order val="0"/>
+              <c:dLbls><c:dLblPos val="outEnd"/>{flags}{dlbls}</c:dLbls>
+              <c:cat><c:strRef><c:strCache><c:ptCount val="4"/>
+                <c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt>
+                <c:pt idx="2"><c:v>C</c:v></c:pt><c:pt idx="3"><c:v>D</c:v></c:pt>
+              </c:strCache></c:strRef></c:cat>
+              <c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="4"/>
+                <c:pt idx="0"><c:v>25</c:v></c:pt><c:pt idx="1"><c:v>35</c:v></c:pt>
+                <c:pt idx="2"><c:v>15</c:v></c:pt><c:pt idx="3"><c:v>25</c:v></c:pt>
+              </c:numCache></c:numRef></c:val>
+            </c:ser>
+          </c:pieChart></c:plotArea></c:chart></c:chartSpace>"#
+    );
+    let doc = parse(&xml);
+    super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap()
+}
+
+#[test]
+fn reads_per_point_data_label_overrides() {
+    use crate::chart::{DataLabelPosition, PointLabelLayout, PointLabelOverride};
+
+    let flags = r#"<c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/>"#;
+    let dlbls = format!(
+        concat!(
+            r#"<c:dLbl><c:idx val="0"/><c:layout><c:manualLayout><c:x val="0.06"/><c:y val="-0.05"/></c:manualLayout></c:layout>{flags}</c:dLbl>"#,
+            r#"<c:dLbl><c:idx val="1"/><c:dLblPos val="ctr"/>{flags}</c:dLbl>"#,
+            r#"<c:dLbl><c:idx val="2"/><c:delete val="1"/></c:dLbl>"#,
+            r#"<c:dLbl><c:idx val="3"/><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Top</a:t></a:r></a:p></c:rich></c:tx>{flags}</c:dLbl>"#,
+        ),
+        flags = flags,
+    );
+    let part = pie_with_point_labels(&dlbls);
+    assert!(matches!(
+        part.columns.group,
+        ChartGroup::Pie {
+            labels: PieLabelPlace::OuterEnd,
+            ..
+        }
+    ));
+    let SeriesLabels::Values(labels) = &part.columns.series[0].labels else {
+        panic!("expected SeriesLabels::Values");
+    };
+    let summary: Vec<(usize, &'static str)> = labels
+        .point_overrides
+        .iter()
+        .map(|(idx, ov)| {
+            let kind = match ov {
+                PointLabelOverride::Deleted => "deleted",
+                PointLabelOverride::Custom(spec)
+                    if matches!(spec.layout, PointLabelLayout::Offset { .. }) =>
+                {
+                    "offset"
+                }
+                PointLabelOverride::Custom(spec)
+                    if spec.label.position == DataLabelPosition::Center =>
+                {
+                    "center"
+                }
+                PointLabelOverride::Custom(spec)
+                    if spec.rich_lines.as_deref() == Some(&["Top".to_owned()]) =>
+                {
+                    "rich"
+                }
+                PointLabelOverride::Custom(_) => "other",
+            };
+            (*idx, kind)
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![(0, "offset"), (1, "center"), (2, "deleted"), (3, "rich")]
+    );
+}
+
+#[test]
+fn applies_pie_delete_shrink_rule_and_rejects_omitted_flags() {
+    let flags = r#"<c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/>"#;
+    // Without any deleted `c:dLbl`, mixing `outEnd` with `ctr` keeps the unshrunk pie (`Center`).
+    let no_del = format!(r#"<c:dLbl><c:idx val="1"/><c:dLblPos val="ctr"/>{flags}</c:dLbl>"#);
+    assert!(matches!(
+        pie_with_point_labels(&no_del).columns.group,
+        ChartGroup::Pie {
+            labels: PieLabelPlace::Center,
+            ..
+        }
+    ));
+    // Omitting `showLegendKey` inside `<c:dLbl>` defaults to on in Word and bails to `Other`.
+    let omitted = r#"<c:dLbl><c:idx val="0"/><c:showVal val="1"/></c:dLbl>"#;
+    assert!(matches!(
+        pie_with_point_labels(omitted).columns.series[0].labels,
+        SeriesLabels::Other
+    ));
+}
+
+#[test]
+fn resolves_flat_office_chart_style_palettes() {
+    use super::{StylePalette, style_color_for};
+    use f_office_drawingml::color::{DrawColor, SchemeSlot};
+
+    // Rows 0, 2, and 3 map to their column palettes; rows 1, 4, and 5 stay unsupported.
+    let expected_rows: Vec<_> = [1_u32, 17, 25]
+        .into_iter()
+        .map(|base| {
+            (
+                StylePalette::of(Some(base), true),
+                StylePalette::of(Some(base + 1), true),
+                StylePalette::of(Some(base + 2), true),
+                StylePalette::of(Some(base + 7), true),
+            )
+        })
+        .collect();
+    assert_eq!(
+        expected_rows,
+        vec![
+            (
+                Some(StylePalette::DarkMono),
+                Some(StylePalette::Colorful),
+                Some(StylePalette::AccentMono(SchemeSlot::Accent1)),
+                Some(StylePalette::AccentMono(SchemeSlot::Accent6)),
+            );
+            3
+        ]
+    );
+    assert!(
+        [9, 10, 16, 33, 34, 41, 42, 48]
+            .into_iter()
+            .all(|n| StylePalette::of(Some(n), true).is_none())
+    );
+    assert_eq!(
+        (
+            StylePalette::of(Some(2), false),
+            StylePalette::of(Some(1), false),
+            StylePalette::of(Some(26), false),
+        ),
+        (Some(StylePalette::Colorful), None, None)
+    );
+
+    // Monochrome Accent1 and Dark1 ramps match Word's measured steps.
+    assert_eq!(
+        (
+            style_color_for(StylePalette::AccentMono(SchemeSlot::Accent1), 0, 1),
+            style_color_for(StylePalette::AccentMono(SchemeSlot::Accent1), 0, 2),
+            style_color_for(StylePalette::AccentMono(SchemeSlot::Accent1), 1, 2),
+        ),
+        (
+            Some(DrawColor::scheme(SchemeSlot::Accent1)),
+            Some(DrawColor::scheme(SchemeSlot::Accent1).shaded(76_000)),
+            Some(DrawColor::scheme(SchemeSlot::Accent1).tinted(77_000)),
+        )
+    );
+    assert_eq!(
+        (
+            style_color_for(StylePalette::DarkMono, 0, 5),
+            style_color_for(StylePalette::DarkMono, 5, 6),
+            style_color_for(StylePalette::DarkMono, 7, 8),
+        ),
+        (
+            Some(DrawColor::scheme(SchemeSlot::Dark1).tinted(88_000)),
+            Some(
+                DrawColor::scheme(SchemeSlot::Dark1)
+                    .tinted(30_000)
+                    .shaded(76_000)
+            ),
+            Some(
+                DrawColor::scheme(SchemeSlot::Dark1)
+                    .tinted(55_000)
+                    .tinted(77_000)
+            ),
+        )
+    );
+}
+
+#[test]
+fn reads_chart_style_number_and_legacy_line_flag() {
+    use super::{ChartStyleInfo, StyleLineMode, read_style_info};
+
+    let read = |xml: &str| {
+        let doc = parse(xml);
+        read_style_info(&doc, doc.root().unwrap())
+    };
+    assert_eq!(
+        read(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+              <c:style val="25"/>
+            </c:chartSpace>"#,
+        ),
+        Some(ChartStyleInfo {
+            number: 25,
+            legacy_lines: true,
+        })
+    );
+    assert_eq!(
+        read(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
+              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+              xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart">
+              <mc:AlternateContent>
+                <mc:Choice Requires="c14"><c14:style val="125"/></mc:Choice>
+                <mc:Fallback><c:style val="25"/></mc:Fallback>
+              </mc:AlternateContent>
+            </c:chartSpace>"#,
+        ),
+        Some(ChartStyleInfo {
+            number: 25,
+            legacy_lines: false,
+        })
+    );
+    assert_eq!(
+        read(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+              <c:style val="2"/>
+            </c:chartSpace>"#,
+        ),
+        Some(ChartStyleInfo {
+            number: 2,
+            legacy_lines: false,
+        })
+    );
+    assert_ne!(StyleLineMode::Tinted, StyleLineMode::LegacyDarkAxes);
 }

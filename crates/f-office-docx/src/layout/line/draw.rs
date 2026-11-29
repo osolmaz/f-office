@@ -839,6 +839,7 @@ impl Layout<'_> {
         let lines = rules::run_lines(&self.device, &face, (span, &run.words), baseline);
         self.items.extend(lines.into_iter().map(Item::Rect));
         let needs_outlines = face.shadow.is_some()
+            || face.glow.is_some()
             || matches!(
                 face.text_fill,
                 DrawnTextFill::Gradient(_) | DrawnTextFill::Translucent(_)
@@ -854,10 +855,25 @@ impl Layout<'_> {
             );
             (places, size, turn)
         });
-        // A shadow that the target draws as the glyphs' paths lies under the run's text.
-        if let (Some(shadow), Some((places, size, turn))) = (face.shadow, outline_inputs.as_ref()) {
+        // Shadow lies behind glow, and both lie under the run's text.
+        if let Some((places, size, turn)) = outline_inputs.as_ref() {
             let glyphs = (self.shaper.fonts(), &face, *size, *turn);
-            self.items.extend(shadow_path::item(glyphs, shadow, places));
+            match (face.shadow, face.glow) {
+                (Some(shadow), Some(glow)) => {
+                    self.items
+                        .extend(shadow_path::shadow_with_glow(glyphs, shadow, glow, places));
+                    self.items
+                        .extend(shadow_path::glow_item(glyphs, glow, places));
+                }
+                (Some(shadow), None) => {
+                    self.items.extend(shadow_path::item(glyphs, shadow, places));
+                }
+                (None, Some(glow)) => {
+                    self.items
+                        .extend(shadow_path::glow_item(glyphs, glow, places));
+                }
+                (None, None) => {}
+            }
         }
         let (filled, emit_glyphs) =
             self.emit_special_text_fill(&face, span, baseline, outline_inputs.as_ref());

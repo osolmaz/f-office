@@ -104,6 +104,26 @@ impl OuterShadow {
     }
 }
 
+/// A glow around a shape or picture (`a:glow`, ECMA-376 Part 1, 20.1.8.32) that a layout can
+/// draw: its positive radius and its color with alpha.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Glow {
+    /// The radius of the glow (`rad`).
+    pub radius: Length,
+    /// Its color, with its alpha.
+    color: DrawColor,
+}
+
+impl Glow {
+    /// The glow's color and opacity in `theme`'s colors, or `None` when they do not give it.
+    #[must_use]
+    pub fn color(&self, theme: &ShapeTheme) -> Option<ShadowColor> {
+        self.color
+            .resolve(&theme.colors)
+            .map(|(rgb, opacity)| ShadowColor { rgb, opacity })
+    }
+}
+
 /// The effects of an effect list (`a:effectLst`, ECMA-376 Part 1, 20.1.8.26), by their element
 /// names, with the feature of each.
 const EFFECTS: [(&str, Feature); 8] = [
@@ -141,14 +161,76 @@ pub fn effects(
     shadow.map(|(_, shadow)| shadow)
 }
 
-/// The drawable outer shadow and soft-edge radius (`a:softEdge`) of a picture's properties
-/// `props` (`pic:spPr`), warning in `warnings` of every other unsupported effect or 3-D look. A
-/// soft edge with `rad="0"` clears the warning and returns `None`.
+/// Outcome of reading `a:glow` when it is handled without an unsupported-feature warning.
+enum ReadGlow {
+    /// Zero radius: draws nothing.
+    Empty,
+    /// Positive radius with a resolved color.
+    Drawn(Glow),
+}
+
+/// Reads `a:glow` (`node`): `Some(ReadGlow::Drawn(glow))` for a positive radius with a readable
+/// color, `Some(ReadGlow::Empty)` for a zero radius (draws nothing and clears the warning), or
+/// `None` when it cannot be drawn.
+fn glow_of(doc: &Document, node: NodeId, warnings: &mut Warnings<Warning>) -> Option<ReadGlow> {
+    let radius = emus_of(doc, node, "rad", warnings).unwrap_or(Length::ZERO);
+    if radius < Length::ZERO {
+        return None;
+    }
+    if radius == Length::ZERO {
+        return Some(ReadGlow::Empty);
+    }
+    let color = DrawColor::read(doc, node, warnings)?;
+    Some(ReadGlow::Drawn(Glow { radius, color }))
+}
+
+impl ReadGlow {
+    fn into_option(self) -> Option<Glow> {
+        match self {
+            Self::Empty => None,
+            Self::Drawn(glow) => Some(glow),
+        }
+    }
+}
+
+/// The drawable outer shadow and glow (`a:glow`) of a shape's properties `props`, warning in
+/// `warnings` of every other unsupported effect or 3-D look.
+pub(crate) fn shape_effects_of(
+    doc: &Document,
+    props: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> (Option<OuterShadow>, Option<Glow>) {
+    let list = doc.child(props, A, "effectLst");
+    let shadow = list
+        .and_then(|list| doc.child(list, A, "outerShdw"))
+        .and_then(|node| outer_shadow(doc, node, warnings).map(|shadow| (node, shadow)));
+    let glow = list
+        .and_then(|list| doc.child(list, A, "glow"))
+        .and_then(|node| glow_of(doc, node, warnings).map(|glow| (node, glow)));
+    let mut drawn = Vec::with_capacity(2);
+    if let Some((node, _)) = &shadow {
+        drawn.push(*node);
+    }
+    if let Some((node, _)) = &glow {
+        drawn.push(*node);
+    }
+    for feature in features(doc, props, &drawn, warnings) {
+        warnings.push(Warning::FeatureNotSupported { feature });
+    }
+    (
+        shadow.map(|(_, shadow)| shadow),
+        glow.and_then(|(_, glow)| glow.into_option()),
+    )
+}
+
+/// The drawable outer shadow, soft-edge radius (`a:softEdge`), and glow (`a:glow`) of a
+/// picture's properties `props` (`pic:spPr`), warning in `warnings` of every other unsupported
+/// effect or 3-D look. A soft edge or glow with `rad="0"` clears the warning and returns `None`.
 pub(crate) fn picture_effects_of(
     doc: &Document,
     props: NodeId,
     warnings: &mut Warnings<Warning>,
-) -> (Option<OuterShadow>, Option<Length>) {
+) -> (Option<OuterShadow>, Option<Length>, Option<Glow>) {
     let list = doc.child(props, A, "effectLst");
     let shadow = list
         .and_then(|list| doc.child(list, A, "outerShdw"))
@@ -159,18 +241,28 @@ pub(crate) fn picture_effects_of(
             let rad = emus_of(doc, node, "rad", warnings).unwrap_or(Length::ZERO);
             (rad >= Length::ZERO).then_some((node, rad))
         });
-    let mut drawn = Vec::with_capacity(2);
+    let glow = list
+        .and_then(|list| doc.child(list, A, "glow"))
+        .and_then(|node| glow_of(doc, node, warnings).map(|glow| (node, glow)));
+    let mut drawn = Vec::with_capacity(3);
     if let Some((node, _)) = &shadow {
         drawn.push(*node);
     }
     if let Some((node, _)) = &soft_edge {
         drawn.push(*node);
     }
+    if let Some((node, _)) = &glow {
+        drawn.push(*node);
+    }
     for feature in features(doc, props, &drawn, warnings) {
         warnings.push(Warning::FeatureNotSupported { feature });
     }
     let radius = soft_edge.and_then(|(_, rad)| (rad > Length::ZERO).then_some(rad));
-    (shadow.map(|(_, shadow)| shadow), radius)
+    (
+        shadow.map(|(_, shadow)| shadow),
+        radius,
+        glow.and_then(|(_, glow)| glow.into_option()),
+    )
 }
 
 /// An outer shadow defined in a theme's effect style (`a:effectStyle/a:effectLst/a:outerShdw`),

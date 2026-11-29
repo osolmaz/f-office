@@ -7,9 +7,9 @@ use f_office_paint::{Opacity, Outline, Rgb};
 use f_office_units::scale::{DRAWING_WHOLE, PERCENT};
 use f_office_units::{Length, div_round_i128, saturated};
 
-use super::face::{DrawnShadow, ShadowForm, ShadowRoom};
+use super::face::{DrawnGlow, DrawnShadow, ShadowForm, ShadowRoom};
 use crate::params::{TEXT_SHADOW_BASE_OFFSET, TEXT_SHADOW_POWER, TEXT_SHADOW_SIZE};
-use crate::props::{RunProps, TextShadow};
+use crate::props::{RunProps, TextGlow, TextShadow};
 
 /// The room in its line of the shadow `shadow` of text of the size `size`: its blur radius and
 /// its offset down, each scaled by [`share`] and rounded to the nearest unit, give the room
@@ -80,6 +80,39 @@ pub(super) fn drawn(
         down: offset.down,
         color,
         form,
+    })
+}
+
+/// The room in its line of the glow `glow` of text of the size `size`: its radius scaled by
+/// [`share`], split into its dilation half and half its blur half (`half + half / 2`), added
+/// symmetrically above the ascent and below the descent.
+pub(super) fn glow_room(glow: TextGlow, size: Length) -> ShadowRoom {
+    let radius = scaled(glow.radius, share(size));
+    let half = radius.div_round(2);
+    let room = (half + half.div_round(2)).max(Length::ZERO);
+    ShadowRoom {
+        above: room,
+        below: room,
+    }
+}
+
+/// The glow `glow` of text of the line size `size`, with `scaled_text` saying whether the run
+/// has a horizontal character scale other than 100%: its radius scaled by [`share`], color, and
+/// opacity (`100% - w14:alpha`).
+pub(super) fn drawn_glow(glow: TextGlow, scaled_text: bool, size: Length) -> Option<DrawnGlow> {
+    if scaled_text || glow.radius <= Length::ZERO {
+        return None;
+    }
+    let [r, g, b] = glow.color?;
+    let opacity = Opacity::clamped(DRAWING_WHOLE - glow.transparency);
+    if opacity.share() <= 0 {
+        return None;
+    }
+    let radius = scaled(glow.radius, share(size));
+    Some(DrawnGlow {
+        radius,
+        color: Rgb { r, g, b },
+        opacity,
     })
 }
 

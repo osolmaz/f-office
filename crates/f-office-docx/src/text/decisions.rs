@@ -5,7 +5,7 @@
 use f_office_fonts::{FamilyName, KerningSource};
 use f_office_units::Length;
 
-use super::face::DrawnShadow;
+use super::face::{DrawnGlow, DrawnShadow};
 use super::script::{InvisibleKind, invisible_kind, mirror};
 use super::{
     AUTOMATIC_HYPHEN, Edges, HintLanguage, HintedLatin, HintedSet, LINE_END_HYPHEN,
@@ -16,7 +16,7 @@ use super::{
 use crate::FaceMetrics;
 use crate::font_choice::HELVETICA;
 use crate::params::{ADVANCE_PARTS_PER_POINT, SYMBOL_AREA, SYMBOL_BULLET};
-use crate::props::{EastAsianScript, Strike, TextShadow, Underline};
+use crate::props::{EastAsianScript, Strike, TextGlow, TextShadow, Underline};
 use crate::quirks::{
     ComplexItalicFace, DeviceAdvance, DisplayFractionRoom, FixedSpaceWidths, GlyphEdgeCheck,
     GridAdvances, HelveticaLine, HintedFontSide, HintedSlot, InvisibleCharacters,
@@ -119,34 +119,49 @@ impl ShaperSettings {
 }
 
 impl ShaperSettings {
-    /// The room in its line of the shadow `shadow` of a run's text whose line size is `size`
-    /// (the full size of a superscript or a subscript): on a target whose shadows of text take
-    /// a share of their lengths by the size (`TextShadows::Scaled`), the room of those lengths,
-    /// and none elsewhere.
-    pub(super) fn shadow_room(self, shadow: TextShadow, size: Length) -> ShadowRoom {
+    /// The room in its line of the shadow `shadow` and glow `glow` of a run's text whose line
+    /// size is `size` (the full size of a superscript or a subscript): on a target whose shadows
+    /// of text take a share of their lengths by the size (`TextShadows::Scaled`), the maximum of
+    /// their rooms above and below, and none elsewhere.
+    pub(super) fn shadow_room(
+        self,
+        shadow: Option<TextShadow>,
+        glow: Option<TextGlow>,
+        size: Length,
+    ) -> ShadowRoom {
         match self.quirks.text_shadows {
             TextShadows::Unknown => ShadowRoom::default(),
             // quirk: TextShadows::Scaled (src/quirks.rs)
-            TextShadows::Scaled => super::shadow::room(shadow, size),
+            TextShadows::Scaled => {
+                let s = shadow.map_or_else(ShadowRoom::default, |s| super::shadow::room(s, size));
+                let g =
+                    glow.map_or_else(ShadowRoom::default, |g| super::shadow::glow_room(g, size));
+                ShadowRoom {
+                    above: s.above.max(g.above),
+                    below: s.below.max(g.below),
+                }
+            }
         }
     }
 
-    /// The shadow `shadow` of a run's text whose line size is `size`, with `outline` along its
-    /// glyphs, if any, and `scaled` saying whether the run has a horizontal scale other than
-    /// 100%: on a target whose shadows of text take a share of their lengths by the size
-    /// (`TextShadows::Scaled`), an untransformed shadow (as filled paths when sharp, opaque and
-    /// without an outline, or as an effect picture otherwise), and none elsewhere.
-    pub(super) fn drawn_shadow(
+    /// The shadow `shadow` and glow `glow` of a run's text whose line size is `size`, with
+    /// `outline` along its glyphs, if any, and `scaled` saying whether the run has a horizontal
+    /// scale other than 100%: on a target whose text shadows scale with size
+    /// (`TextShadows::Scaled`), the drawn shadow and glow, and none elsewhere.
+    pub(super) fn drawn_text_effects(
         self,
-        shadow: TextShadow,
+        (shadow, glow): (Option<TextShadow>, Option<TextGlow>),
         outline: Option<f_office_paint::Outline>,
         scaled: bool,
         size: Length,
-    ) -> Option<DrawnShadow> {
+    ) -> (Option<DrawnShadow>, Option<DrawnGlow>) {
         match self.quirks.text_shadows {
-            TextShadows::Unknown => None,
+            TextShadows::Unknown => (None, None),
             // quirk: TextShadows::Scaled (src/quirks.rs)
-            TextShadows::Scaled => super::shadow::drawn(shadow, outline, scaled, size),
+            TextShadows::Scaled => (
+                shadow.and_then(|s| super::shadow::drawn(s, outline, scaled, size)),
+                glow.and_then(|g| super::shadow::drawn_glow(g, scaled, size)),
+            ),
         }
     }
 

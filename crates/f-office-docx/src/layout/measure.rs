@@ -36,8 +36,10 @@ use super::{Layout, Resolved, Within};
 mod accents;
 mod bars;
 mod gap_minimums;
+mod group_chrs;
 mod grown_delimiters;
 mod hyphen_points;
+mod limits;
 mod matrices;
 mod radicals;
 mod scripts;
@@ -560,6 +562,8 @@ fn draws_text(content: &Content) -> bool {
         | Content::Matrix(_)
         | Content::MathBar(_)
         | Content::MathSlash(_)
+        | Content::MathLimit(_)
+        | Content::GroupChr(_)
         | Content::Scripts(_)
         | Content::Advance(_)
         | Content::Floating(_)
@@ -1157,6 +1161,7 @@ impl Layout<'_> {
                     line: None,
                     shadow: None,
                     soft_edge: None,
+                    glow: None,
                     geometry: f_office_drawingml::shape::Geometry::Rect,
                     scale_steps: None,
                     on_device_dots: true,
@@ -1282,10 +1287,14 @@ impl Layout<'_> {
     }
 
     /// Leaves out of the unsupported properties of `props` the text effects that the target
-    /// draws: a shadow that it draws as the paths of the glyphs.
+    /// draws: a shadow or a glow.
     fn drawn_effects(&self, props: &mut RunProps) {
-        if self.shaper.draws_shadow(props) {
+        let (shadow, glow) = self.shaper.draws_shadow_and_glow(props);
+        if shadow {
             props.unsupported.shadow_drawn();
+        }
+        if glow {
+            props.unsupported.glow_drawn();
         }
     }
 
@@ -1357,6 +1366,8 @@ impl Layout<'_> {
                         | Content::Accent(_)
                         | Content::MathBar(_)
                         | Content::MathSlash(_)
+                        | Content::MathLimit(_)
+                        | Content::GroupChr(_)
                         | Content::Matrix(_)
                         | Content::Scripts(_),
                         _,
@@ -1668,6 +1679,49 @@ impl Layout<'_> {
             ),
             Content::Drawing(drawing) => self.measure_drawing(drawing, props, pieces),
             Content::Advance(by) => pieces.push(Piece::Advance(*by)),
+            Content::FootnoteReference(_, _)
+            | Content::FootnoteMark
+            | Content::EndnoteReference(_, _)
+            | Content::EndnoteMark => self.measure_note_content(content, props, pieces),
+            Content::CheckBox(check_box) => self.measure_check_box(*check_box, props, pieces),
+            Content::CommentMark => pieces.extend(self.shaper.face(props, true).map(Piece::Strut)),
+            Content::CommentAnchor(id) => {
+                pieces.extend(self.comment_markup.index(id).map(Piece::Comment));
+            }
+            // `floating` places a floating drawing, and `measure` the marks of equations.
+            Content::Floating(_)
+            | Content::Stack(_)
+            | Content::Grown(_)
+            | Content::Radical(_)
+            | Content::Accent(_)
+            | Content::Matrix(_)
+            | Content::MathBar(_)
+            | Content::MathSlash(_)
+            | Content::MathLimit(_)
+            | Content::GroupChr(_)
+            | Content::Scripts(_)
+            | Content::Bookmark(_)
+            | Content::FieldMark
+            | Content::HyperlinkEdge
+            | Content::ControlEdge
+            | Content::RemovedEdge
+            | Content::FieldBegin
+            | Content::FieldLock
+            | Content::DropDown(_)
+            | Content::FieldCode(_)
+            | Content::FieldSeparate
+            | Content::FieldEnd => {}
+        }
+    }
+
+    /// Measures a footnote or endnote reference or mark into `pieces`.
+    fn measure_note_content(
+        &mut self,
+        content: &Content,
+        props: &RunProps,
+        pieces: &mut Vec<Piece>,
+    ) {
+        match content {
             Content::FootnoteReference(id, mark) => {
                 let number = self.note_number(*id, *mark);
                 if *mark == NoteMark::Number {
@@ -1691,32 +1745,7 @@ impl Layout<'_> {
                 let label = self.endnote_label(None);
                 self.measure_content(&Content::Text(label.to_string()), props, pieces);
             }
-            Content::CheckBox(check_box) => self.measure_check_box(*check_box, props, pieces),
-            Content::CommentMark => pieces.extend(self.shaper.face(props, true).map(Piece::Strut)),
-            Content::CommentAnchor(id) => {
-                pieces.extend(self.comment_markup.index(id).map(Piece::Comment));
-            }
-            // `floating` places a floating drawing, and `measure` the marks of equations.
-            Content::Floating(_)
-            | Content::Stack(_)
-            | Content::Grown(_)
-            | Content::Radical(_)
-            | Content::Accent(_)
-            | Content::Matrix(_)
-            | Content::MathBar(_)
-            | Content::MathSlash(_)
-            | Content::Scripts(_)
-            | Content::Bookmark(_)
-            | Content::FieldMark
-            | Content::HyperlinkEdge
-            | Content::ControlEdge
-            | Content::RemovedEdge
-            | Content::FieldBegin
-            | Content::FieldLock
-            | Content::DropDown(_)
-            | Content::FieldCode(_)
-            | Content::FieldSeparate
-            | Content::FieldEnd => {}
+            _ => {}
         }
     }
 

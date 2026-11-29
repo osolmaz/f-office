@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 
 use f_office_drawingml::Feature;
 use f_office_drawingml::color::percentage;
-use f_office_drawingml::effect::{OuterShadow, picture_effects};
+use f_office_drawingml::effect::{Glow, OuterShadow, picture_effects};
 use f_office_drawingml::shape::{
     Geometry, PictureLine, picture_clip_path, picture_properties, turned_clockwise,
 };
@@ -62,6 +62,8 @@ pub struct Picture {
     pub shadow: Option<Box<PictureShadow>>,
     /// The picture's soft-edge effect (`a:softEdge` of `pic:spPr`) when its radius is above zero.
     pub soft_edge: Option<Box<PictureSoftEdge>>,
+    /// The picture's own glow (`a:glow` of `pic:spPr`) that a layout can draw.
+    pub glow: Option<Box<PictureGlow>>,
     /// The outline geometry of the picture (`Geometry::Rect` by default).
     pub geometry: Geometry,
     /// The steps of a whole in which an inline VML picture scales its image's natural size to
@@ -91,6 +93,16 @@ pub struct PictureShadow {
 pub struct PictureSoftEdge {
     /// The soft-edge radius (`rad`), above zero.
     pub radius: Length,
+    /// The part that holds the picture.
+    pub part: Name,
+}
+
+/// The glow of a picture (`a:glow`), with the part that holds the picture, which a layout that
+/// does not draw the glow names in its warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureGlow {
+    /// The glow.
+    pub glow: Glow,
     /// The part that holds the picture.
     pub part: Name,
 }
@@ -233,6 +245,12 @@ impl Picture {
                 part: Name::new(reader.part()),
             })
         });
+        let glow = look.glow.map(|glow| {
+            Box::new(PictureGlow {
+                glow,
+                part: Name::new(reader.part()),
+            })
+        });
         let color = read_picture_color(reader, blip);
         let crop = shares(reader, doc.child(fill, A, "srcRect"));
         // The clip of a cropped picture is upright on the page, which shows a frame turned by
@@ -246,11 +264,34 @@ impl Picture {
             line: look.line.map(Box::new),
             shadow,
             soft_edge,
+            glow,
             geometry: look.geometry,
             opacity: opacity(reader, blip),
             color,
             ..Self::new(embed, frame, crop)
         })
+    }
+
+    /// Composes an outer axis-aligned orthogonal group transform `matrix` (entries in `-1..=1`)
+    /// on the left of this picture's own `turn`.
+    pub(crate) fn compose_outer_turn(&mut self, matrix: [[i32; 2]; 2]) {
+        if matrix == [[1, 0], [0, 1]] {
+            return;
+        }
+        let identity = Turn {
+            xx: Turn::SCALE,
+            yx: 0,
+            xy: 0,
+            yy: Turn::SCALE,
+        };
+        let cur = self.turn.unwrap_or(identity);
+        let next = Turn {
+            xx: matrix[0][0] * cur.xx + matrix[0][1] * cur.yx,
+            yx: matrix[1][0] * cur.xx + matrix[1][1] * cur.yx,
+            xy: matrix[0][0] * cur.xy + matrix[0][1] * cur.yy,
+            yy: matrix[1][0] * cur.xy + matrix[1][1] * cur.yy,
+        };
+        self.turn = (next != identity).then_some(next);
     }
 
     /// A picture of the image part `embed` in `frame`, the box of the picture in its drawing's
@@ -272,6 +313,7 @@ impl Picture {
             line: None,
             shadow: None,
             soft_edge: None,
+            glow: None,
             geometry: Geometry::Rect,
             scale_steps: None,
             on_device_dots: false,

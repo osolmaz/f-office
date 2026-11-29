@@ -957,23 +957,48 @@ impl Layout<'_> {
                 self.skip_out_of_range(crate::Drawing::Shape, drawing);
                 Vec::new()
             });
-        let Some(shadow) = look.shadow_in(theme) else {
-            return items;
-        };
-        let cast = decisions::shape_shadow(&self.context.quirks, || {
-            let color = shadow.color(theme)?;
-            super::shadow::items(shadow.blur, shadow.offset(), color, &items)
-        })
-        .flatten();
-        let Some(mut drawn) = cast else {
-            self.output.warnings.push(crate::Warning::DrawingMl {
-                part: drawing.part.clone(),
-                warning: DrawingMlWarning::FeatureNotSupported {
-                    feature: DrawingMlFeature::Shadow,
-                },
-            });
-            return items;
-        };
+        let mut drawn = Vec::new();
+        let glow_radius = look.glow().map_or(Length::ZERO, |glow| glow.radius);
+        if let Some(shadow) = look.shadow_in(theme) {
+            let cast = decisions::shape_shadow(&self.context.quirks, || {
+                let color = shadow.color(theme)?;
+                super::shadow::items_with_glow(
+                    shadow.blur,
+                    shadow.offset(),
+                    color,
+                    glow_radius,
+                    &items,
+                )
+            })
+            .flatten();
+            if let Some(shadow_items) = cast {
+                drawn.extend(shadow_items);
+            } else {
+                self.output.warnings.push(crate::Warning::DrawingMl {
+                    part: drawing.part.clone(),
+                    warning: DrawingMlWarning::FeatureNotSupported {
+                        feature: DrawingMlFeature::Shadow,
+                    },
+                });
+            }
+        }
+        if let Some(glow) = look.glow() {
+            let cast = decisions::shape_shadow(&self.context.quirks, || {
+                let color = glow.color(theme)?;
+                super::shadow::glow_items(glow.radius, color, &items)
+            })
+            .flatten();
+            if let Some(glow_items) = cast {
+                drawn.extend(glow_items);
+            } else {
+                self.output.warnings.push(crate::Warning::DrawingMl {
+                    part: drawing.part.clone(),
+                    warning: DrawingMlWarning::FeatureNotSupported {
+                        feature: DrawingMlFeature::Glow,
+                    },
+                });
+            }
+        }
         drawn.extend(items);
         drawn
     }

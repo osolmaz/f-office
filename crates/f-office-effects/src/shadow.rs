@@ -53,7 +53,8 @@ where
     let columns = usize::try_from(width).map_err(|_| DrawError::Limit)?;
     let rows = usize::try_from(height).map_err(|_| DrawError::Limit)?;
     let sigma = pixels(shadow.blur.0);
-    if !(0.0..=MOST_BLUR_PIXELS).contains(&sigma) {
+    let dilate = pixels(shadow.dilate.0);
+    if !(0.0..=MOST_BLUR_PIXELS).contains(&sigma) || !(0.0..=MOST_BLUR_PIXELS).contains(&dilate) {
         return Err(DrawError::Unfit);
     }
     let mut room = MOST_EDGES;
@@ -71,11 +72,13 @@ where
         .as_ref()
         .map(|mask| resolve_mask(mask, max_bytes, decode_alpha))
         .transpose()?;
-    let covers = blur(
-        covers((columns, rows), &outlines, mask.as_ref()),
-        (columns, rows),
-        sigma,
-    );
+    let raw = covers((columns, rows), &outlines, mask.as_ref());
+    let dilated = if dilate > 0.0 {
+        crate::soft_edge::dilate_mask(&raw, (columns, rows), dilate)
+    } else {
+        raw
+    };
+    let covers = blur(dilated, (columns, rows), sigma);
     let opacity = u64::from(shadow.opacity.0.min(WHOLE));
     let [red, green, blue] = shadow.color;
     Ok(covers

@@ -280,8 +280,7 @@ pub enum Feature {
     /// color that is not opaque, which is drawn opaque. One warning for each paragraph whose text shows it, for each part that sets it.
     TextOutlineFill,
     /// A structure of an equation that F-Office does not lay out as a structure: a border box
-    /// (`m:borderBox`), a box that acts as an operator or holds a break (`m:box`), a group
-    /// character (`m:groupChr`) or a lower or an upper limit (`m:limLow`, `m:limUpp`). Its content is laid out in a row, without the structure's marks and places.
+    /// (`m:borderBox`) or a box that acts as an operator or holds a break (`m:box`). Its content is laid out in a row, without the structure's marks and places.
     MathStructure,
     /// A double strike through a run's text that is on (`w:dstrike`): a target whose quirk
     /// `UnderlineForms` is `AllSingle` draws it as a single strike. One warning for each
@@ -442,17 +441,6 @@ pub enum GroupTransform {
 impl GroupTransform {
     /// Every value, in the order of their declaration.
     pub const ALL: [Self; 3] = [Self::Turn, Self::Flip, Self::TurnAndFlip];
-
-    /// What a group's own transform holds that F-Office does not draw, from whether it turns
-    /// the group and whether it flips it, or `None` when it does neither.
-    pub(crate) fn of(turned: bool, flipped: bool) -> Option<Self> {
-        match (turned, flipped) {
-            (true, false) => Some(Self::Turn),
-            (false, true) => Some(Self::Flip),
-            (true, true) => Some(Self::TurnAndFlip),
-            (false, false) => None,
-        }
-    }
 }
 
 impl Feature {

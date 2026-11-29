@@ -50,6 +50,7 @@ fn plain_face(metrics: crate::FaceMetrics, size: Length, line_height: LineHeight
         effect: false,
         shadow_room: super::ShadowRoom::default(),
         shadow: None,
+        glow: None,
         kerned: false,
         ligatures: false,
         scale: None,
@@ -1961,12 +1962,24 @@ fn parts_of_fractions_take_the_math_font_sizes_and_shifts() {
         ),
         part(1200, -800)
     );
-    // A fraction in the numerator of a display is in text style: its numerator takes script
-    // size and rises 1200/2048 of 12 pt more, 9.08 + 7.03 = 16.11 pt, so 16 pt.
+    // A fraction in the numerator of a display stays in text style at full size (12 pt) unless
+    // `m:smallFrac` is on, when it steps to script size (8.5 pt); either way its numerator rises
+    // 1200/2048 of 12 pt more, 9.08 + 7.03 = 16.11 pt, so 16 pt.
     assert_eq!(
         math_size_and_rise(
             &run(24),
             numerator.inside(MathStep::Numerator, None),
+            quarter
+        ),
+        part(1200, 1600)
+    );
+    assert_eq!(
+        math_size_and_rise(
+            &run(24),
+            display
+                .with_small_frac(crate::props::SmallFractions::On)
+                .inside(MathStep::Numerator, None)
+                .inside(MathStep::Numerator, None),
             quarter
         ),
         part(850, 1600)
@@ -2035,10 +2048,21 @@ fn superscripts_in_a_denominator_take_the_cramped_shift() {
         pt(1350)
     );
     // Deeper in the denominator the part stays cramped: a superscript in the numerator of a
-    // fraction in the denominator, at script size 8.5 pt: -8.03 + 1200/2048 of 12 pt, 7.03,
-    // + 615/2048 of 8.5 pt, 2.55 = 1.55, so 1.5.
+    // fraction in the denominator stays at 12 pt without `m:smallFrac` (-8.03 + 7.03 + 3.60 =
+    // 2.60, so 2.5 pt), and takes script size 8.5 pt with `m:smallFrac` (-8.03 + 7.03 + 2.55 =
+    // 1.55, so 1.5 pt).
     let inner = denominator.inside(MathStep::Numerator, None);
-    assert_eq!(rise(inner.inside(MathStep::Superscript, None)), pt(150));
+    let small_inner = display
+        .with_small_frac(crate::props::SmallFractions::On)
+        .inside(MathStep::Denominator, None)
+        .inside(MathStep::Numerator, None);
+    assert_eq!(
+        (
+            rise(inner.inside(MathStep::Superscript, None)),
+            rise(small_inner.inside(MathStep::Superscript, None)),
+        ),
+        (pt(250), pt(150))
+    );
     // A superscript beside a subscript keeps the shift of a superscript: -8.03 + 4.39 = -3.64,
     // so -3.75.
     let beside = denominator.inside(MathStep::SuperscriptBesideSubscript, None);
@@ -4209,6 +4233,91 @@ fn text_of_an_equation_asks_for_the_upright_face() {
     // equation with the same italic is not.
     assert!(synthetic(None));
     assert!(!synthetic(Some(true)));
+}
+
+#[test]
+fn math_run_uses_own_non_cambria_font_for_supported_alphanumerics_only() {
+    use crate::props::FontRef;
+    struct MathAndCalibri;
+    impl crate::Fonts for MathAndCalibri {
+        fn face(&self, family: &FamilyName, bold: bool, italic: bool) -> Option<crate::ChosenFace> {
+            let index = match (family.as_str(), bold, italic) {
+                ("Cambria Math", false, false) => 1,
+                ("Calibri", false, true) => 2,
+                ("Calibri", false, false) => 3,
+                _ => return None,
+            };
+            let id = f_office_fonts::FontId::from_index(index);
+            let metrics = if index == 1 {
+                crate::FaceMetrics {
+                    units_per_em: 2048,
+                    hhea_ascender: 1950,
+                    hhea_descender: -450,
+                    descent: 450,
+                    line_top: 1950,
+                    script_top: 1950,
+                    ..crate::FaceMetrics::default()
+                }
+            } else {
+                crate::FaceMetrics {
+                    units_per_em: 2048,
+                    hhea_ascender: 2100,
+                    hhea_descender: -600,
+                    descent: 600,
+                    line_top: 2100,
+                    script_top: 2100,
+                    ..crate::FaceMetrics::default()
+                }
+            };
+            Some(crate::ChosenFace {
+                font: id,
+                metrics,
+                synthetic_bold: false,
+                synthetic_italic: false,
+                stands_in: false,
+            })
+        }
+
+        fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+            if font.index() == 1 {
+                return Some(u32::from(ch));
+            }
+            // Calibri has BMP digits and '+' but not Mathematical Italic '𝑥' (U+1D465).
+            (ch.is_ascii_digit() || ch == '+').then_some(u32::from(ch))
+        }
+
+        fn advance(&self, _font: f_office_fonts::FontId, _glyph: u32) -> Option<u16> {
+            Some(1000)
+        }
+    }
+
+    let theme = crate::styles::Theme::default();
+    let table = crate::styles::FontTable::default();
+    let props = RunProps {
+        font_ascii: Some(FontRef::Name("Calibri".into())),
+        font_hansi: Some(FontRef::Name("Calibri".into())),
+        italic: Some(true),
+        math: Some(true),
+        size: Some(32),
+        ..RunProps::default()
+    };
+    let mut shaper = super::Shaper::new(
+        &MathAndCalibri,
+        &theme,
+        &table,
+        &super::ShaperSettings::base(),
+    );
+    let mut glyphs = Vec::new();
+    shaper.measure(&props, "\u{1D465}1+", &mut glyphs);
+    assert_eq!(glyphs.len(), 3);
+    // '𝑥' (missing from Calibri) -> Cambria Math; '1' (alphanumeric in Calibri) -> Calibri-Italic;
+    // '+' (operator, even though Calibri has it) -> Cambria Math.
+    assert_eq!(shaper.faces[glyphs[0].face.0].font.index(), 1);
+    assert_eq!(shaper.faces[glyphs[1].face.0].font.index(), 2);
+    assert_eq!(shaper.faces[glyphs[2].face.0].font.index(), 1);
+    // Non-Cambria math face keeps Cambria Math's line metrics.
+    assert_eq!(shaper.faces[glyphs[1].face.0].metrics.line_top, 1950);
+    assert_eq!(shaper.faces[glyphs[1].face.0].metrics.descent, 450);
 }
 
 /// [`Only`] fonts that know their family names, in which the first font has no Devanagari

@@ -13,8 +13,9 @@ use f_office_xml::NodeId;
 use super::{
     AxisTitles, ChartGroup, ChartModel, ChartReason, ChartSeries, Columns, DataLabelPosition,
     DrawingMlWarning, DrawnLines, ElementLook, FILLS, Flag, Group, LabelMarkup, Look, Part,
-    PieLabelPlace, PlotRules, Series, SeriesFill, SetScale, categories_of, category_names,
-    drawn_legend, drawn_title, plot_place, read_value, style_color,
+    PieLabelPlace, PlotRules, Series, SeriesFill, SetScale, StyleLineMode, StylePalette,
+    categories_of, category_names, drawn_legend, drawn_title, plot_place, read_value,
+    style_color_for,
 };
 use crate::ns::{A, C};
 use crate::params::{CHART_VIEW_DEFAULT_PERSPECTIVE, CHART_VIEW_LARGEST_PERSPECTIVE};
@@ -163,17 +164,17 @@ impl PieGroup {
     /// The style color that a slice without a fill takes, in a chart that takes the style look
     /// (`style_look`): none when the first series names a fill, else by the series' place when
     /// the colors of the points do not vary, and else by the slice's place.
-    fn slice_style(&self, style_look: bool) -> SliceStyle {
+    fn slice_style(&self, palette: Option<StylePalette>) -> SliceStyle {
         let named = self.series.first().is_some_and(|first| first.fill_written);
-        if !style_look || named {
-            SliceStyle::Unstyled
-        } else if self.uniform_colors {
-            SliceStyle::BySeries {
+        match palette {
+            None => SliceStyle::Unstyled,
+            Some(_) if named => SliceStyle::Unstyled,
+            Some(palette) if self.uniform_colors => SliceStyle::BySeries {
+                palette,
                 index: 0,
                 count: self.series.len(),
-            }
-        } else {
-            SliceStyle::ByPoint
+            },
+            Some(palette) => SliceStyle::ByPoint(palette),
         }
     }
 }
@@ -376,7 +377,7 @@ pub(super) fn part(chart: ChartModel, rules: PlotRules) -> Result<Look<Part>, Ch
         blanks,
         area,
         text,
-        default_style,
+        style,
         ..
     } = chart;
     let Some(Group::Pie(pie)) = groups.into_iter().next() else {
@@ -385,8 +386,12 @@ pub(super) fn part(chart: ChartModel, rules: PlotRules) -> Result<Look<Part>, Ch
     if !pie.drawn(rules) {
         return Err(ChartReason::OtherGroup);
     }
-    let style_look = rules.draws_style_look() && default_style;
-    let style = pie.slice_style(style_look);
+    let palette = rules
+        .draws_style_look()
+        .then(|| StylePalette::of(style.map(|s| s.number), true))
+        .flatten();
+    let style_look = palette.is_some();
+    let style = pie.slice_style(palette);
     let first = pie.series.into_iter().next().ok_or(ChartReason::NoSeries)?;
     let label_place = label_place(&first.labels, pie.label_position)?;
     let mut warnings = Warnings::new();
@@ -401,7 +406,7 @@ pub(super) fn part(chart: ChartModel, rules: PlotRules) -> Result<Look<Part>, Ch
     )?;
     let labels = first
         .labels
-        .drawn((&PIE_LABEL_POSITIONS, rules), &text, &mut warnings);
+        .drawn((&PIE_LABEL_POSITIONS, true, rules), &text, &mut warnings);
     let series = vec![Series {
         fill: SeriesFill::Color(fills.first().cloned().ok_or(ChartReason::NoSeries)?),
         values,
@@ -448,7 +453,7 @@ pub(super) fn doughnut_part(
         blanks,
         area,
         text,
-        default_style,
+        style,
         ..
     } = chart;
     let Some(Group::Doughnut(doughnut)) = groups.into_iter().next() else {
@@ -458,10 +463,14 @@ pub(super) fn doughnut_part(
     if doughnut.series.is_empty() {
         return Err(ChartReason::NoSeries);
     }
-    let style_look = rules.draws_style_look() && default_style;
+    let palette = rules
+        .draws_style_look()
+        .then(|| StylePalette::of(style.map(|s| s.number), true))
+        .flatten();
+    let style_look = palette.is_some();
     let mut warnings = Warnings::new();
     let (series, first_categories) =
-        doughnut_series(doughnut, (blanks, style_look, rules), &text, &mut warnings)?;
+        doughnut_series(doughnut, (blanks, palette, rules), &text, &mut warnings)?;
     radial_part(
         RadialFrame {
             legend,
@@ -484,7 +493,7 @@ type CategoryTexts = Option<super::CategoryCache>;
 /// the first series' category names alongside them.
 fn doughnut_series(
     doughnut: DoughnutGroup,
-    (blanks, style_look, rules): (super::BlankPoints, bool, PlotRules),
+    (blanks, palette, rules): (super::BlankPoints, Option<StylePalette>, PlotRules),
     text: &super::ChartText,
     warnings: &mut Warnings<DrawingMlWarning>,
 ) -> Result<(Vec<Series>, CategoryTexts), ChartReason> {
@@ -504,18 +513,17 @@ fn doughnut_series(
             return Err(ChartReason::PieLabels);
         }
         let values = ring.series.values.drawn((true, blanks), rules)?;
-        let style =
-            doughnut_slice_style(style_look, ring.series.fill_written, uniform, index, count);
+        let style = doughnut_slice_style(palette, ring.series.fill_written, uniform, index, count);
         let fills = slice_fills(
             ring.series.fill,
             ring.points.fills,
             (values.len(), style),
             warnings,
         )?;
-        let labels = ring
-            .series
-            .labels
-            .drawn((&DOUGHNUT_LABEL_POSITIONS, rules), text, warnings);
+        let labels =
+            ring.series
+                .labels
+                .drawn((&DOUGHNUT_LABEL_POSITIONS, true, rules), text, warnings);
         if index == 0 {
             first_categories = Some(ring.series.categories);
         }
@@ -531,18 +539,21 @@ fn doughnut_series(
 
 /// Style-color assignment for one ring of a doughnut group.
 const fn doughnut_slice_style(
-    style_look: bool,
+    palette: Option<StylePalette>,
     fill_written: bool,
     uniform: bool,
     index: usize,
     count: usize,
 ) -> SliceStyle {
-    if !style_look || fill_written {
-        SliceStyle::Unstyled
-    } else if uniform {
-        SliceStyle::BySeries { index, count }
-    } else {
-        SliceStyle::ByPoint
+    match palette {
+        None => SliceStyle::Unstyled,
+        Some(_) if fill_written => SliceStyle::Unstyled,
+        Some(palette) if uniform => SliceStyle::BySeries {
+            palette,
+            index,
+            count,
+        },
+        Some(palette) => SliceStyle::ByPoint(palette),
     }
 }
 
@@ -569,11 +580,16 @@ fn radial_part(
     let label_size = legend.size;
     let title = drawn_title(frame.title, rules, &frame.text, &mut warnings)?;
     let plot_place = plot_place(frame.plot_layout.as_ref());
+    let line_mode = if style_look {
+        StyleLineMode::Tinted
+    } else {
+        StyleLineMode::None
+    };
     let lines = DrawnLines::of(
         frame.area,
         (ElementLook::none(), None),
         (None, ElementLook::none(), None),
-        (false, style_look),
+        (false, line_mode),
         &mut warnings,
     );
     warnings.extend(legend.fill.warnings, std::convert::identity);
@@ -608,6 +624,7 @@ fn radial_part(
             legend_text: legend.text,
             other_labels: false,
             axis_forms: super::AxisForms::default(),
+            secondary_axis: None,
         },
     };
     Ok(Warned::new(part, warnings))
@@ -617,15 +634,19 @@ fn radial_part(
 /// fill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SliceStyle {
-    /// None: the target does not draw the style look, the chart names a chart style other than
-    /// style 2, or the series names a fill.
+    /// None: the target does not draw the style look, the chart names an unsupported chart style,
+    /// or the series names a fill.
     Unstyled,
     /// The style's color of the slice's place among the points, as the style colors the series
     /// of a column group: the colors of the points vary (`c:varyColors` on or not written).
-    ByPoint,
+    ByPoint(StylePalette),
     /// The style's color of the series' place `index` in a group of `count` series: the colors of
     /// the points do not vary.
-    BySeries { index: usize, count: usize },
+    BySeries {
+        palette: StylePalette,
+        index: usize,
+        count: usize,
+    },
 }
 
 impl SliceStyle {
@@ -635,11 +656,12 @@ impl SliceStyle {
     fn color(self, index: usize, count: usize) -> Result<DrawColor, ChartReason> {
         let color = match self {
             Self::Unstyled => return Err(ChartReason::SeriesFill),
-            Self::ByPoint => style_color(index, count),
+            Self::ByPoint(palette) => style_color_for(palette, index, count),
             Self::BySeries {
+                palette,
                 index: series,
                 count: total,
-            } => style_color(series, total),
+            } => style_color_for(palette, series, total),
         };
         color.ok_or(ChartReason::StyleColors)
     }

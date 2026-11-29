@@ -192,6 +192,9 @@ pub struct Shadow {
     /// The standard deviation of the Gaussian blur, which reaches three times as far; none for
     /// a sharp shadow.
     pub blur: PixelLength,
+    /// The Euclidean disk dilation radius applied to the rasterized cover mask before the
+    /// Gaussian blur; [`PixelLength::ZERO`] for an undilated shadow.
+    pub dilate: PixelLength,
     /// The color: red, green and blue.
     pub color: [u8; 3],
     /// The opacity where the outlines or mask cover all of a pixel's samples, at most one whole.

@@ -26,14 +26,14 @@ pub use paragraph::{
 };
 pub(crate) use place::{ANCHOR, X_ALIGN, XAlign, Y_ALIGN, YAlign};
 pub use place::{Align, Anchor};
-pub(crate) use run::UNDERLINE;
 pub use run::{
     BidiLanguageClass, CodeFormat, EastAsianScript, FontRef, Limit, MathScript, MathStep,
-    MathStyle, OutlineColor, RunProps, Strike, TextFill, TextOutline, TextShadow, Underline,
-    VerticalAlign,
+    MathStyle, OutlineColor, RunProps, Strike, TextFill, TextGlow, TextOutline, TextShadow,
+    Underline, VerticalAlign,
 };
 #[cfg(test)]
 pub use run::{BidiScript, TextEffect, UnsupportedProperty};
+pub(crate) use run::{SmallFractions, UNDERLINE};
 
 /// The value of a property with the name of the part that sets it: the part of the layer of
 /// the cascade where the reader read it, such as the main document for a paragraph's own

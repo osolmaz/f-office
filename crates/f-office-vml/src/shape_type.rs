@@ -96,28 +96,51 @@ pub fn formulas(equations: &[&str], adjust: &[i64], size: (i64, i64)) -> Option<
         for (slot, word) in arguments.iter_mut().zip(words) {
             *slot = argument(word, adjust, &values, size)?;
         }
-        let [a, b, c] = arguments.map(i128::from);
-        let value = match operation {
-            "val" => a,
-            "sum" => a + b - c,
-            "prod" if c != 0 => div_round_i128(a * b, c),
-            "mid" => div_round_i128(a + b, 2),
-            "abs" => a.abs(),
-            "min" => a.min(b),
-            "max" => a.max(b),
-            "if" => {
-                if a > 0 {
-                    b
-                } else {
-                    c
-                }
-            }
-            "sqrt" if a >= 0 => a.isqrt(),
-            _ => return None,
-        };
+        let value = eval_operation(operation, arguments.map(i128::from))?;
         values.push(i64::try_from(value).ok()?);
     }
     Some(values)
+}
+
+fn eval_operation(operation: &str, [a, b, c]: [i128; 3]) -> Option<i128> {
+    Some(match operation {
+        "val" => a,
+        "sum" => a + b - c,
+        "prod" if c != 0 => div_round_i128(a * b, c),
+        "mid" => div_round_i128(a + b, 2),
+        "abs" => a.abs(),
+        "min" => a.min(b),
+        "max" => a.max(b),
+        "if" => {
+            if a > 0 {
+                b
+            } else {
+                c
+            }
+        }
+        "sqrt" if a >= 0 => a.isqrt(),
+        "mod" => eval_mod(a, b, c)?,
+        "ellipse" if b != 0 => eval_ellipse(a, b, c)?,
+        _ => return None,
+    })
+}
+
+fn eval_mod(a: i128, b: i128, c: i128) -> Option<i128> {
+    Some(
+        a.checked_mul(a)?
+            .checked_add(b.checked_mul(b)?)?
+            .checked_add(c.checked_mul(c)?)?
+            .isqrt(),
+    )
+}
+
+fn eval_ellipse(a: i128, b: i128, c: i128) -> Option<i128> {
+    let diff = b.checked_mul(b)?.checked_sub(a.checked_mul(a)?)?;
+    if diff < 0 {
+        return None;
+    }
+    let root = diff.checked_mul(c.checked_mul(c)?)?.isqrt();
+    Some(div_round_i128(if c < 0 { -root } else { root }, b.abs()))
 }
 
 /// The value of an argument `word` of a formula.

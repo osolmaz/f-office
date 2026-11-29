@@ -104,6 +104,35 @@ pub struct MathSkewedFraction {
     pub vertical_gap: i32,
 }
 
+/// The ink gap minimums of a font's `MATH` table for lower and upper limits, in font units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MathLimitGaps {
+    /// The least distance between the base's ink bottom and the lower limit's ink top
+    /// (`LowerLimitGapMin`).
+    pub lower_limit_gap_min: i32,
+    /// The least distance between the base's ink top and the upper limit's ink bottom
+    /// (`UpperLimitGapMin`).
+    pub upper_limit_gap_min: i32,
+}
+
+/// The constants of a font's `MATH` table that place a grouping character (`m:groupChr`) and its
+/// base, in font units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MathStretchStack {
+    /// The minimum upward shift of the base above a bottom-aligned grouping character
+    /// (`StretchStackTopShiftUp`).
+    pub top_shift_up: i32,
+    /// The minimum downward shift of the base below a top-aligned grouping character
+    /// (`StretchStackBottomShiftDown`).
+    pub bottom_shift_down: i32,
+    /// The minimum vertical gap above a grouping character (`StretchStackGapAboveMin`).
+    pub gap_above_min: i32,
+    /// The minimum vertical gap below a grouping character (`StretchStackGapBelowMin`).
+    pub gap_below_min: i32,
+    /// The least overlap of two parts of a glyph assembly (`MinConnectorOverlap`).
+    pub min_connector_overlap: i32,
+}
+
 /// The constants of a font's `MATH` table that choose and place an accent over its base, in
 /// font units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +304,39 @@ impl FontDb {
         Some(MathSkewedFraction {
             horizontal_gap: constants.constant(MathConstant::SkewedFractionHorizontalGap),
             vertical_gap: constants.constant(MathConstant::SkewedFractionVerticalGap),
+        })
+    }
+
+    /// Returns the ink gap minimums of a font's `MATH` table for lower and upper limits.
+    ///
+    /// Returns `None` for an unknown face and a font without the table or its constants.
+    /// The device tables of the values are ignored.
+    #[must_use]
+    pub fn math_limit_gaps(&self, id: FontId) -> Option<MathLimitGaps> {
+        let math = self.face(id)?.font()?.tables().math().ok()?;
+        let constants = math.math_constants().ok()?;
+        Some(MathLimitGaps {
+            lower_limit_gap_min: constants.constant(MathConstant::LowerLimitGapMin),
+            upper_limit_gap_min: constants.constant(MathConstant::UpperLimitGapMin),
+        })
+    }
+
+    /// Returns the constants of a font's `MATH` table that place a grouping character and its
+    /// base.
+    ///
+    /// Returns `None` for an unknown face and a font without the table or its constants.
+    /// The device tables of the values are ignored.
+    #[must_use]
+    pub fn math_stretch_stack(&self, id: FontId) -> Option<MathStretchStack> {
+        let math = self.face(id)?.font()?.tables().math().ok()?;
+        let constants = math.math_constants().ok()?;
+        let variants = math.math_variants().ok()?;
+        Some(MathStretchStack {
+            top_shift_up: constants.constant(MathConstant::StretchStackTopShiftUp),
+            bottom_shift_down: constants.constant(MathConstant::StretchStackBottomShiftDown),
+            gap_above_min: constants.constant(MathConstant::StretchStackGapAboveMin),
+            gap_below_min: constants.constant(MathConstant::StretchStackGapBelowMin),
+            min_connector_overlap: i32::from(variants.min_connector_overlap().to_u16()),
         })
     }
 

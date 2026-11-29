@@ -116,11 +116,18 @@ impl Layout<'_> {
     pub(super) fn chart_texts(
         &mut self,
         chart: &Columns,
-        (axis, across, plot, crossing): (&ValueAxis, Across<'_>, Edges<Length>, Length),
+        (axis, secondary, across, plot, crossing): (
+            &ValueAxis,
+            Option<&ValueAxis>,
+            Across<'_>,
+            Edges<Length>,
+            Length,
+        ),
         (legend_plot, frame): (Edges<Length>, Edges<Length>),
         items: &mut Vec<Item>,
     ) -> bool {
-        let (labels, all) = self.axis_labels(chart, (axis, across), (plot, crossing, frame));
+        let (labels, all) =
+            self.axis_labels(chart, (axis, secondary, across), (plot, crossing, frame));
         items.extend(labels);
         let title = chart.title.as_ref().map_or(Some(()), |title| {
             self.chart_title(title, frame)

@@ -67,6 +67,7 @@ fn face() -> Face {
         effect: false,
         shadow_room: crate::text::ShadowRoom::default(),
         shadow: None,
+        glow: None,
         kerned: false,
         ligatures: false,
         scale: None,

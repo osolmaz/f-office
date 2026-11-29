@@ -48,6 +48,9 @@ pub struct Face {
     /// The shadow of the run's text that the target draws as the filled paths of its glyphs,
     /// if any.
     pub shadow: Option<DrawnShadow>,
+    /// The glow around the run's text (`w14:glow`) that the target draws as an effect picture
+    /// under the text, if any.
+    pub glow: Option<DrawnGlow>,
     /// Whether the run's pairs of glyphs are kerned.
     pub kerned: bool,
     /// Whether the run turns standard ligatures on in a document of a mode that joins them.
@@ -121,6 +124,18 @@ pub struct DrawnShadow {
     pub color: Rgb,
     /// Whether the target draws it as filled paths or as an effect picture.
     pub form: ShadowForm,
+}
+
+/// The glow around a run's text (`w14:glow`) that the target draws as an effect picture under
+/// the text: its scaled radius, color, and opacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DrawnGlow {
+    /// The scaled glow radius.
+    pub radius: Length,
+    /// Its color.
+    pub color: Rgb,
+    /// Its opacity (`100% - w14:alpha`).
+    pub opacity: Opacity,
 }
 
 /// Where a run lies in an equation, as far as its line and its drawing need.

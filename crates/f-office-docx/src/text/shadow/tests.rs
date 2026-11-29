@@ -168,3 +168,40 @@ fn takes_a_non_default_scale_as_scaled_run() {
     props.scale = Some(150);
     assert!(scaled_run(&props));
 }
+
+#[test]
+fn scales_text_glow_room_and_opacity() {
+    let glow = TextGlow {
+        radius: points(8),
+        color: Some([0xFF, 0x00, 0x00]),
+        transparency: 40_000,
+    };
+    // At the reference size (72 pt), scaled radius is 8 pt and room is 3/4 * 8 = 6 pt symmetrically.
+    assert_eq!(
+        glow_room(glow, TEXT_SHADOW_SIZE),
+        ShadowRoom {
+            above: points(6),
+            below: points(6),
+        }
+    );
+    assert_eq!(
+        drawn_glow(glow, false, TEXT_SHADOW_SIZE),
+        Some(DrawnGlow {
+            radius: points(8),
+            color: Rgb { r: 255, g: 0, b: 0 },
+            opacity: Opacity::clamped(60_000),
+        })
+    );
+    assert_eq!(drawn_glow(glow, true, TEXT_SHADOW_SIZE), None);
+    assert_eq!(
+        drawn_glow(
+            TextGlow {
+                transparency: DRAWING_WHOLE,
+                ..glow
+            },
+            false,
+            TEXT_SHADOW_SIZE
+        ),
+        None
+    );
+}

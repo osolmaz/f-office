@@ -384,6 +384,10 @@ impl Fonts for FontChoice<'_> {
         self.db.math_skewed_fraction(font)
     }
 
+    fn math_limit_gaps(&self, font: FontId) -> Option<f_office_fonts::MathLimitGaps> {
+        self.db.math_limit_gaps(font)
+    }
+
     fn display_variant(&self, font: FontId, glyph: u32) -> Option<u32> {
         self.db.display_variant(font, glyph)
     }
@@ -394,6 +398,10 @@ impl Fonts for FontChoice<'_> {
 
     fn math_accent(&self, font: FontId) -> Option<f_office_fonts::MathAccent> {
         self.db.math_accent(font)
+    }
+
+    fn math_stretch_stack(&self, font: FontId) -> Option<f_office_fonts::MathStretchStack> {
+        self.db.math_stretch_stack(font)
     }
 
     fn top_accent_attachment(&self, font: FontId, glyph: u32) -> Option<i32> {

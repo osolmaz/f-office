@@ -6,7 +6,7 @@ use f_office_drawingml::effect::{ShadowColor, ShadowOffset};
 use f_office_paint::{FillRule, Group, GroupPlaces, Item, PathCommand, PathItem, Point, Turn};
 use f_office_units::{Length, div_round_i128, saturated};
 
-use crate::text::{DrawnShadow, Face, ShadowForm};
+use crate::text::{DrawnGlow, DrawnShadow, Face, ShadowForm};
 use crate::{Fonts, OutlineCommand};
 
 /// One glyph of a run on the device: its ID, and its origin across and down the page.
@@ -96,6 +96,85 @@ pub(super) fn item(
             },
         ),
     }
+}
+
+/// The effect picture of a text glow (`w14:glow`) around the glyphs `places` of a run.
+pub(super) fn glow_item(
+    glyphs: (&dyn Fonts, &Face, Length, Option<Turn>),
+    glow: DrawnGlow,
+    places: &[DevicePlace],
+) -> Option<Item> {
+    if glow.radius <= Length::ZERO || glow.opacity.share() <= 0 {
+        return None;
+    }
+    let commands = glyph_outlines(glyphs, (Length::ZERO, Length::ZERO), places);
+    if commands.is_empty() {
+        return None;
+    }
+    let half = glow.radius.div_round(2);
+    let outline_width = glyphs.1.outline.map_or(Length::ZERO, |line| line.width);
+    super::super::shadow::stroked_effect_picture(
+        &commands,
+        FillRule::NonZero,
+        outline_width,
+        ShadowOffset {
+            across: Length::ZERO,
+            down: Length::ZERO,
+        },
+        (half, half, glow.radius),
+        ShadowColor {
+            rgb: glow.color,
+            opacity: glow.opacity,
+        },
+    )
+}
+
+/// The effect picture of a text shadow (`w14:shadow`) cast by a run that also carries a glow
+/// (`w14:glow`): dilated by half the glow radius and blurred by the quadrature sum of half the
+/// glow radius and the shadow's blur radius.
+pub(super) fn shadow_with_glow(
+    glyphs: (&dyn Fonts, &Face, Length, Option<Turn>),
+    shadow: DrawnShadow,
+    glow: DrawnGlow,
+    places: &[DevicePlace],
+) -> Option<Item> {
+    if glow.radius <= Length::ZERO {
+        return item(glyphs, shadow, places);
+    }
+    let commands = glyph_outlines(glyphs, (Length::ZERO, Length::ZERO), places);
+    if commands.is_empty() {
+        return None;
+    }
+    let outline_fallback = glyphs.1.outline.map_or(Length::ZERO, |line| line.width);
+    let (blur, opacity, outline_width) = match shadow.form {
+        ShadowForm::Paths => (
+            Length::ZERO,
+            f_office_paint::Opacity::FULL,
+            outline_fallback,
+        ),
+        ShadowForm::Picture {
+            blur,
+            opacity,
+            outline_width,
+        } => (blur, opacity, outline_width),
+    };
+    let half = glow.radius.div_round(2);
+    let total_blur = super::super::shadow::combined_blur(half, blur);
+    let margin = glow.radius.checked_add(blur.max(Length::ZERO))?;
+    super::super::shadow::stroked_effect_picture(
+        &commands,
+        FillRule::NonZero,
+        outline_width,
+        ShadowOffset {
+            across: shadow.across,
+            down: shadow.down,
+        },
+        (half, total_blur, margin),
+        ShadowColor {
+            rgb: shadow.color,
+            opacity,
+        },
+    )
 }
 
 /// The point `[u, v]` of a glyph's outline, in font units with y up, on the page: `size` over

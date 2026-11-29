@@ -169,6 +169,12 @@ pub enum Content {
     /// A place in a linear or skewed fraction of an equation (`m:f` whose `m:type` is `lin` or
     /// `skw`): its start with its kind, its slash, its denominator, or its end.
     MathSlash(SlashMark),
+    /// A place in a lower- or upper-limit structure of an equation (`m:limLow` or `m:limUpp`):
+    /// its start with its side, the start of its limit, or its end.
+    MathLimit(LimitMark),
+    /// A place in a grouping character structure of an equation (`m:groupChr`): its start with
+    /// its placement, the start of its grouping character, or its end.
+    GroupChr(GroupChrMark),
     /// A place in the scripts after a base of an equation (`m:sSub`, `m:sSup` and
     /// `m:sSubSup`): the end of the base, the start or the end of a script, or the end of the
     /// scripts.
@@ -323,6 +329,64 @@ pub enum SlashMark {
     Denominator,
     /// The end of the fraction, after its denominator.
     End,
+}
+
+/// The side of its base on which a limit structure of an equation (`m:limLow` or `m:limUpp`)
+/// places its limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitSide {
+    /// Under the base (`m:limLow`).
+    Lower,
+    /// Over the base (`m:limUpp`).
+    Upper,
+}
+
+/// A place in a lower- or upper-limit structure of an equation (`m:limLow` or `m:limUpp`), as
+/// [`crate::math`] reads it: the layout centers the base and the limit horizontally and shifts
+/// the limit below or above the base's ink once both are measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitMark {
+    /// The start of the limit structure, before its base, with the side of its limit.
+    Start(LimitSide),
+    /// The end of the base, right before the limit.
+    Limit,
+    /// The end of the limit structure, after its limit; `operand` is false when the base is a
+    /// binary or relation operator, so a following sign stays unary.
+    End {
+        /// Whether the structure counts as an operand for a following operator.
+        operand: bool,
+    },
+}
+
+/// The default grouping character of `m:groupChr`: the bottom curly bracket (U+23DF).
+pub const DEFAULT_GROUP_CHR: char = '\u{23DF}';
+
+/// Where a grouping character (`m:groupChr`) stands relative to its base (`m:pos`) and which of
+/// the two aligns on the equation's baseline (`m:vertJc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupChrPlacement {
+    /// Side of the base where the grouping character stands (`m:pos`, default bottom).
+    pub position: BarSide,
+    /// Vertical justification (`m:vertJc`, default top). When equal to `position`, the grouping
+    /// character stands on the baseline and the base shifts above or below it at script size;
+    /// when opposite, the base stays on the baseline and the character shifts above or below it.
+    pub vertical_align: BarSide,
+}
+
+/// A place in a grouping character structure of an equation (`m:groupChr`), as [`crate::math`]
+/// reads it: the layout stretches the character across the base's width and shifts the character
+/// or the base once both are measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupChrMark {
+    /// The start of the grouping character structure, before its base, with its placement.
+    Start(GroupChrPlacement),
+    /// The end of the base, right before the grouping character's run.
+    Character,
+    /// The end of the grouping character structure, after its grouping character's run.
+    End {
+        /// Whether the structure counts as an operand for a following operator.
+        operand: bool,
+    },
 }
 
 /// A place in a matrix of an equation (`m:m`), as [`crate::math`] reads it: the layout puts
@@ -1216,6 +1280,8 @@ fn is_empty_paragraph(paragraph: &Paragraph) -> bool {
             | Content::Matrix(_)
             | Content::MathBar(_)
             | Content::MathSlash(_)
+            | Content::MathLimit(_)
+            | Content::GroupChr(_)
             | Content::Scripts(_)
             | Content::Floating(_)
             | Content::Object { .. }

@@ -168,6 +168,39 @@ struct EdtScratch {
     out: Vec<f64>,
 }
 
+/// Computes the binary mask after exact Euclidean disk dilation of radius `dilate_px` from
+/// pixels whose cover is at least `0.5`.
+pub(crate) fn dilate_mask(
+    covers: &[f64],
+    (columns, rows): (usize, usize),
+    dilate_px: f64,
+) -> Vec<f64> {
+    if columns == 0 || rows == 0 {
+        return Vec::new();
+    }
+    let mut dist = vec![INF_DIST_SQ; columns * rows];
+    for (cell, &cover) in dist.iter_mut().zip(covers) {
+        if cover >= 0.5 {
+            *cell = 0.0;
+        }
+    }
+    let max_dim = columns.max(rows);
+    let mut scratch = EdtScratch {
+        roots: vec![0_usize; max_dim],
+        bounds: vec![0.0_f64; max_dim + 1],
+        line: vec![0.0_f64; max_dim],
+        out: vec![0.0_f64; max_dim],
+    };
+    edt_rows(&mut dist, (columns, rows), &mut scratch);
+    edt_cols(&mut dist, (columns, rows), &mut scratch);
+
+    let thresh = dilate_px * dilate_px;
+    dist.into_iter()
+        .zip(covers)
+        .map(|(d2, &cover)| if d2 <= thresh { 1.0 } else { cover })
+        .collect()
+}
+
 /// Computes the binary mask after exact Euclidean disk erosion of radius `erode_px` against both
 /// transparent pixels (`alpha == 0`) and the exterior of the `(columns, rows)` canvas.
 fn eroded_mask(rgba: &[u8], (columns, rows): (usize, usize), erode_px: f64) -> Vec<f64> {

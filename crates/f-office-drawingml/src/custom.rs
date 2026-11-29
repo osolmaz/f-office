@@ -33,6 +33,325 @@ pub struct CustomGeometry {
     paths: Vec<PathDefinition>,
 }
 
+/// One step of a literal-coordinate custom path without guide formulas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiteralStep {
+    /// Starts a new contour at `[x, y]`.
+    Move([i64; 2]),
+    /// Straight segment to `[x, y]`.
+    Line([i64; 2]),
+    /// Cubic Bézier curve through two controls to an end point.
+    Cubic([[i64; 2]; 3]),
+    /// Elliptical quadrant starting horizontally tangent from the pen to `[x, y]`.
+    QuadX([i64; 2]),
+    /// Elliptical quadrant starting vertically tangent from the pen to `[x, y]`.
+    QuadY([i64; 2]),
+    /// Bounding-box elliptical arc (`[left, top, right, bottom]`, start ray, end ray).
+    BoxArc {
+        /// Bounding box `[left, top, right, bottom]`.
+        bounds: [i64; 4],
+        /// Start ray point `[x, y]`.
+        start: [i64; 2],
+        /// End ray point `[x, y]`.
+        end: [i64; 2],
+        /// Whether the arc sweeps clockwise on the page (y-down).
+        clockwise: bool,
+        /// Whether to move to the arc's start instead of drawing a line.
+        move_to_start: bool,
+    },
+    /// Center/radii/angle ellipse arc (angles in 65,536ths of a degree, counterclockwise).
+    AngleEllipse {
+        /// Ellipse center `[cx, cy]`.
+        center: [i64; 2],
+        /// Ellipse radii `[rx, ry]`.
+        radii: [i64; 2],
+        /// Start angle in 65,536ths of a degree (0 at +x, positive counterclockwise).
+        start_fd: i64,
+        /// Sweep angle in 65,536ths of a degree (positive counterclockwise).
+        sweep_fd: i64,
+        /// Whether to move to the arc's start instead of drawing a line.
+        move_to_start: bool,
+    },
+    /// Closes the current contour.
+    Close,
+}
+
+/// One subpath of a literal-coordinate custom geometry in a box of `size`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiteralPath {
+    /// Positive `[width, height]` of the path's coordinate space.
+    pub size: [i64; 2],
+    /// Steps in the path's coordinates.
+    pub steps: Vec<LiteralStep>,
+    /// Whether this subpath is filled.
+    pub filled: bool,
+    /// Whether this subpath is stroked.
+    pub stroked: bool,
+}
+
+/// A full turn and a quarter turn in 60,000ths of a degree (DrawingML's angle unit).
+const QUARTER_TURN_ANG: i64 = f_office_units::scale::QUARTER_TURN;
+const FULL_TURN_ANG: i64 = 4 * QUARTER_TURN_ANG;
+const DEG_UNITS: i128 = (f_office_units::scale::QUARTER_TURN / 90) as i128;
+
+fn literal_operand(value: i64) -> Option<Operand> {
+    (-COORDINATE_LIMIT..=COORDINATE_LIMIT)
+        .contains(&value)
+        .then_some(Operand::Number(value))
+}
+
+/// Accumulator while lowering [`LiteralStep`]s to [`Step`]s.
+struct LiteralBuilder {
+    pen: [i64; 2],
+    start: [i64; 2],
+    has_pen: bool,
+    out: Vec<Step>,
+}
+
+impl LiteralBuilder {
+    fn new(capacity: usize) -> Self {
+        Self {
+            pen: [0, 0],
+            start: [0, 0],
+            has_pen: false,
+            out: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn push(&mut self, step: LiteralStep) -> Option<()> {
+        let op = literal_operand;
+        match step {
+            LiteralStep::Move([x, y]) => self.move_or_line([x, y], true)?,
+            LiteralStep::Line([x, y]) => self.move_or_line([x, y], false)?,
+            LiteralStep::Cubic([[x1, y1], [x2, y2], [x3, y3]]) => {
+                self.pen = [x3, y3];
+                self.has_pen = true;
+                self.out.push(Step::Cubic([
+                    [op(x1)?, op(y1)?],
+                    [op(x2)?, op(y2)?],
+                    [op(x3)?, op(y3)?],
+                ]));
+            }
+            LiteralStep::QuadX(end) => self.push_quad_arc(end, true)?,
+            LiteralStep::QuadY(end) => self.push_quad_arc(end, false)?,
+            LiteralStep::BoxArc {
+                bounds,
+                start,
+                end,
+                clockwise,
+                move_to_start,
+            } => self.push_box_arc(bounds, start, end, clockwise, move_to_start)?,
+            LiteralStep::AngleEllipse {
+                center,
+                radii,
+                start_fd,
+                sweep_fd,
+                move_to_start,
+            } => self.push_angle_ellipse(center, radii, start_fd, sweep_fd, move_to_start)?,
+            LiteralStep::Close => {
+                self.pen = self.start;
+                self.out.push(Step::Close);
+            }
+        }
+        Some(())
+    }
+
+    fn move_or_line(&mut self, point: [i64; 2], as_move: bool) -> Option<()> {
+        let ops = [literal_operand(point[0])?, literal_operand(point[1])?];
+        self.pen = point;
+        self.has_pen = true;
+        if as_move {
+            self.start = point;
+            self.out.push(Step::Move(ops));
+        } else {
+            self.out.push(Step::Line(ops));
+        }
+        Some(())
+    }
+
+    /// Emits a 90° elliptical quadrant (`qx` when `horizontal_first`, `qy` otherwise).
+    fn push_quad_arc(&mut self, to: [i64; 2], horizontal_first: bool) -> Option<()> {
+        let dx = to[0].checked_sub(self.pen[0])?;
+        let dy = to[1].checked_sub(self.pen[1])?;
+        self.pen = to;
+        if dx == 0 || dy == 0 {
+            self.out.push(Step::Line([
+                literal_operand(to[0])?,
+                literal_operand(to[1])?,
+            ]));
+            return Some(());
+        }
+        let (start_angle, sweep_angle) = quad_arc_angles(dx, dy, horizontal_first);
+        self.out.push(Step::Arc([
+            literal_operand(dx.abs())?,
+            literal_operand(dy.abs())?,
+            Operand::Number(start_angle),
+            Operand::Number(sweep_angle),
+        ]));
+        Some(())
+    }
+
+    fn push_box_arc(
+        &mut self,
+        bounds: [i64; 4],
+        start_ray: [i64; 2],
+        end_ray: [i64; 2],
+        clockwise: bool,
+        move_to_start: bool,
+    ) -> Option<()> {
+        let [left, top, right, bottom] = bounds;
+        let center2 = [
+            i128::from(left) + i128::from(right),
+            i128::from(top) + i128::from(bottom),
+        ];
+        let rx = i64::try_from((i128::from(right) - i128::from(left)).abs() / 2).ok()?;
+        let ry = i64::try_from((i128::from(bottom) - i128::from(top)).abs() / 2).ok()?;
+        if rx == 0 || ry == 0 {
+            return self.move_or_line(end_ray, move_to_start || !self.has_pen);
+        }
+        let ray_ang = |ray: [i64; 2]| -> Option<i64> {
+            let raw = fixed::angle_of(
+                2 * i128::from(ray[0]) - center2[0],
+                2 * i128::from(ray[1]) - center2[1],
+            );
+            Some(
+                i64::try_from(rounded(raw, ONE))
+                    .ok()?
+                    .rem_euclid(FULL_TURN_ANG),
+            )
+        };
+        let (start_angle, end_angle) = (ray_ang(start_ray)?, ray_ang(end_ray)?);
+        let sweep_angle = arc_swing(start_angle, end_angle, clockwise);
+        self.push_ellipse_arc(center2, [rx, ry], start_angle, sweep_angle, move_to_start)
+    }
+
+    fn push_angle_ellipse(
+        &mut self,
+        center: [i64; 2],
+        radii: [i64; 2],
+        start_fd: i64,
+        sweep_fd: i64,
+        move_to_start: bool,
+    ) -> Option<()> {
+        let [rx, ry] = [radii[0].abs(), radii[1].abs()];
+        if rx == 0 || ry == 0 {
+            return self.move_or_line(center, move_to_start || !self.has_pen);
+        }
+        // VML ae/al angles are in 65,536ths of a degree counterclockwise; DrawingML is clockwise.
+        let start_cw = -rounded(i128::from(start_fd) * DEG_UNITS, ONE);
+        let sweep_cw = -rounded(i128::from(sweep_fd) * DEG_UNITS, ONE);
+        let full = i128::from(FULL_TURN_ANG);
+        let start_angle = i64::try_from(start_cw.rem_euclid(full)).ok()?;
+        let sweep_angle = i64::try_from(sweep_cw.clamp(-full, full)).ok()?;
+        let center2 = [i128::from(center[0]) * 2, i128::from(center[1]) * 2];
+        self.push_ellipse_arc(center2, [rx, ry], start_angle, sweep_angle, move_to_start)
+    }
+
+    fn push_ellipse_arc(
+        &mut self,
+        center2: [i128; 2],
+        radii: [i64; 2],
+        start_angle: i64,
+        sweep_angle: i64,
+        move_to_start: bool,
+    ) -> Option<()> {
+        let start_pt = ellipse_point(center2, radii, start_angle)?;
+        let end_pt = ellipse_point(
+            center2,
+            radii,
+            (start_angle + sweep_angle).rem_euclid(FULL_TURN_ANG),
+        )?;
+        self.move_or_line(start_pt, move_to_start || !self.has_pen)?;
+        self.out.push(Step::Arc([
+            literal_operand(radii[0])?,
+            literal_operand(radii[1])?,
+            Operand::Number(start_angle),
+            Operand::Number(sweep_angle),
+        ]));
+        self.pen = end_pt;
+        Some(())
+    }
+}
+
+fn quad_arc_angles(dx: i64, dy: i64, horizontal_first: bool) -> (i64, i64) {
+    let same_sign = (dx > 0) == (dy > 0);
+    if horizontal_first {
+        let start = if dy > 0 {
+            3 * QUARTER_TURN_ANG
+        } else {
+            QUARTER_TURN_ANG
+        };
+        let sweep = if same_sign {
+            QUARTER_TURN_ANG
+        } else {
+            -QUARTER_TURN_ANG
+        };
+        (start, sweep)
+    } else {
+        let start = if dx > 0 { 2 * QUARTER_TURN_ANG } else { 0 };
+        let sweep = if same_sign {
+            -QUARTER_TURN_ANG
+        } else {
+            QUARTER_TURN_ANG
+        };
+        (start, sweep)
+    }
+}
+
+fn arc_swing(start: i64, end: i64, clockwise: bool) -> i64 {
+    if clockwise {
+        let delta = (end - start).rem_euclid(FULL_TURN_ANG);
+        if delta == 0 { FULL_TURN_ANG } else { delta }
+    } else {
+        let delta = (start - end).rem_euclid(FULL_TURN_ANG);
+        -if delta == 0 { FULL_TURN_ANG } else { delta }
+    }
+}
+
+/// Computes the point on an ellipse at `center2 / 2` with radii `radii` at geometric ray angle
+/// `ang_deg60` (in 60,000ths of a degree, clockwise y-down).
+fn ellipse_point(center2: [i128; 2], radii: [i64; 2], ang_deg60: i64) -> Option<[i64; 2]> {
+    let [wr, hr] = [i128::from(radii[0]) * ONE, i128::from(radii[1]) * ONE];
+    let t = parametric(i128::from(ang_deg60) * ONE, [wr, hr]);
+    let [sin, cos] = fixed::sin_cos(t);
+    let px = rounded(center2[0] * (ONE / 2) + product(wr, cos), ONE);
+    let py = rounded(center2[1] * (ONE / 2) + product(hr, sin), ONE);
+    Some([i64::try_from(px).ok()?, i64::try_from(py).ok()?])
+}
+
+impl CustomGeometry {
+    /// Builds a [`CustomGeometry`] from literal-coordinate subpaths (such as parsed VML paths).
+    /// Returns `None` when `paths` is empty, any size is not positive or exceeds
+    /// [`COORDINATE_LIMIT`], or any coordinate lies outside `-COORDINATE_LIMIT..=COORDINATE_LIMIT`.
+    #[must_use]
+    pub fn from_literal_paths(paths: Vec<LiteralPath>) -> Option<Self> {
+        if paths.is_empty() {
+            return None;
+        }
+        let mut defs = Vec::with_capacity(paths.len());
+        for path in paths {
+            let [w, h] = path.size;
+            if !(1..=COORDINATE_LIMIT).contains(&w) || !(1..=COORDINATE_LIMIT).contains(&h) {
+                return None;
+            }
+            let mut builder = LiteralBuilder::new(path.steps.len());
+            for step in path.steps {
+                builder.push(step)?;
+            }
+            defs.push(PathDefinition {
+                size: [w, h],
+                steps: builder.out,
+                filled: path.filled,
+                stroked: path.stroked,
+            });
+        }
+        Some(Self {
+            formulas: Vec::new(),
+            paths: defs,
+        })
+    }
+}
+
 /// One path of a geometry (`a:path`, ECMA-376 Part 1, 20.1.9.15), with operands for its values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PathDefinition {

@@ -1,16 +1,20 @@
 //! VML (`w:pict` and `w:object`), the older drawing markup of ECMA-376 Part 4: pictures in
-//! their text line, and floating shapes and text boxes.
+//! their text line, and floating shapes, groups, and text boxes.
+
+mod group;
 
 use std::rc::Rc;
 
 use f_office_drawingml::color::on_white;
+use f_office_drawingml::custom::{CustomGeometry, LiteralPath, LiteralStep};
 use f_office_drawingml::shape::{Geometry, ShapeLook, quarter_turns};
 use f_office_fonts::FamilyName;
 use f_office_paint::{Opacity, Rgb};
 use f_office_units::scale::QUARTER_TURN;
-use f_office_units::{Edges, Length};
+use f_office_units::{Edges, Length, div_round_i128};
 use f_office_vml::css::{self, Style};
-use f_office_vml::shape_type::{self, TextRect};
+use f_office_vml::path as vml_path;
+use f_office_vml::shape_type::{self, COORDINATES, TextRect};
 use f_office_xml::enumeration::{Values, another, own};
 use f_office_xml::{Document, NodeId};
 
@@ -39,9 +43,9 @@ use crate::warnings::{Drawing, Feature, ReadAs, Reason};
 pub(crate) fn read(reader: &mut PartReader, node: NodeId) -> Option<Content> {
     let doc = reader.doc;
     skip_unread(reader, node);
-    let mut shapes = doc
-        .child_elements(node)
-        .filter(|child| SHAPES.iter().any(|name| doc.is(*child, V, name)));
+    let mut shapes = doc.child_elements(node).filter(|child| {
+        doc.is(*child, V, "group") || SHAPES.iter().any(|name| doc.is(*child, V, name))
+    });
     let shape = shapes.next()?;
     for later in shapes {
         let drawing = if image_data(doc, later).is_some() {
@@ -59,6 +63,13 @@ pub(crate) fn read(reader: &mut PartReader, node: NodeId) -> Option<Content> {
     } else {
         VmlHolder::Picture
     };
+    if doc.is(shape, V, "group") {
+        return match reader.style_keyword(shape, &style, "position", POSITION) {
+            Some(CssPosition::Floating) => group::read_floating(reader, shape, &style)
+                .map(|floating| Content::Floating(Box::new(floating))),
+            Some(CssPosition::InLine) | None => group::read_inline(reader, shape, &style),
+        };
+    }
     match reader.style_keyword(shape, &style, "position", POSITION) {
         Some(CssPosition::Floating) => read_floating(reader, shape, &style)
             .map(|floating| Content::Floating(Box::new(floating))),
@@ -247,9 +258,12 @@ fn read_inline_shape(reader: &mut PartReader, shape: NodeId, style: &Style) -> O
     let mut floating = Floating {
         width: drawn_width,
         height: drawn_height,
-        look: Some(look(reader, shape)),
+        look: Some(look(reader, shape, (drawn_width, drawn_height))),
         ..Floating::in_part(reader.part())
     };
+    if let Some(flip) = reader.style_keyword(shape, style, "flip", FLIP) {
+        floating.look = floating.look.take().map(|look| look.flipped(flip));
+    }
     let quarters = quarter_turns_of(reader, shape, style);
     turn_drawing(&mut floating, quarters);
     text_box(reader, shape, &mut floating, quarters);
@@ -397,10 +411,9 @@ fn evaluate_text_rect(doc: &Document, shape: NodeId, kind: NodeId, rect: &str) -
 }
 
 /// The VML elements of a `w:pict` or `w:object` that F-Office does not read, each with the
-/// kind of drawing that it leaves out: a group of shapes (`v:group`), a polyline, an arc and a
-/// curve as a shape, and an image element (`v:image`) as a picture.
-const UNREAD: [(&str, Drawing); 5] = [
-    ("group", Drawing::Shape),
+/// kind of drawing that it leaves out: a polyline, an arc and a curve as a shape, and an image
+/// element (`v:image`) as a picture.
+const UNREAD: [(&str, Drawing); 4] = [
     ("polyline", Drawing::Shape),
     ("arc", Drawing::Shape),
     ("curve", Drawing::Shape),
@@ -433,6 +446,7 @@ fn drawn(
     reader: &mut PartReader,
     shape: NodeId,
     style: &Style,
+    box_size: (Length, Length),
 ) -> (Option<ShapeLook>, Option<TextPath>) {
     // quirk: VmlTextPath::InkAligned (src/quirks.rs)
     let path = if reader.vml_sizes().reads_text_paths() {
@@ -442,7 +456,7 @@ fn drawn(
     };
     match path {
         Some(path) => (None, Some(path)),
-        None => (Some(look(reader, shape)), None),
+        None => (Some(look(reader, shape, box_size)), None),
     }
 }
 
@@ -498,13 +512,14 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
         }
         Some(data) => Some((embedded_image(reader, data, VML_IMAGE)?, data)),
     };
-    let (look, text_path) = embed
-        .as_ref()
-        .map_or_else(|| drawn(reader, shape, style), |_| (None, None));
     let (width, height) = (size(style, "width"), size(style, "height"));
     let (box_width, box_height) = (
         width.unwrap_or(Length::ZERO),
         height.unwrap_or(Length::ZERO),
+    );
+    let (look, text_path) = embed.as_ref().map_or_else(
+        || drawn(reader, shape, style, (box_width, box_height)),
+        |_| (None, None),
     );
     let z_index = reader.style_value(shape, style, "z-index", css::number);
     let mut floating = Floating {
@@ -544,11 +559,7 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
         };
         reader.drawing_skipped(drawing, Reason::Unsupported);
         return None;
-    } else if is_line(doc, shape) {
-        // A straight connector mirrors itself with `flip` in its style.
-        let flip = reader
-            .style_keyword(shape, style, "flip", FLIP)
-            .unwrap_or_default();
+    } else if let Some(flip) = reader.style_keyword(shape, style, "flip", FLIP) {
         floating.look = floating.look.take().map(|look| look.flipped(flip));
     }
     let quarters = turns(reader, shape, style, &floating);
@@ -877,45 +888,98 @@ const FILL_TYPE: &Values<FillType> = &Values::new(&[
     another("frame", FillType::Solid),
 ]);
 
-/// The geometry, fill and line of a VML shape. A shape is filled with white and drawn with a
-/// black line 0.75 pt wide unless its attributes say otherwise (ECMA-376 Part 4, 14.1.2.19).
-/// A shape of another outline, and a fill of another type than solid, warn in `reader`.
-fn look(reader: &mut PartReader, shape: NodeId) -> ShapeLook {
+/// Reads the geometry of a VML shape, warning on [`Feature::VmlGeometry`] for unsupported types
+/// or unreadable custom paths.
+fn vml_geometry(
+    reader: &mut PartReader,
+    shape: NodeId,
+    kind: Option<NodeId>,
+    box_size: (Length, Length),
+) -> Geometry {
     let doc = reader.doc;
-    let attribute = |name: &str| doc.attribute(shape, None, name);
-    let on = |name: &str| on_unless_off(attribute(name));
-    let geometry = if is_line(doc, shape) {
-        Geometry::Line
-    } else if doc.is(shape, V, "rect") {
-        Geometry::Rect
-    } else if doc.is(shape, V, "oval") {
-        Geometry::Ellipse
-    } else if doc.is(shape, V, "roundrect") {
+    if is_line(doc, shape) {
+        return Geometry::Line;
+    }
+    if doc.is(shape, V, "rect") {
+        return Geometry::Rect;
+    }
+    if doc.is(shape, V, "oval") {
+        return Geometry::Ellipse;
+    }
+    if doc.is(shape, V, "roundrect") {
         // `arcsize` is the corner radius as a share of half the shorter side, 0.2 by default,
         // and when it does not read, with a warning.
         let arc = reader
             .or_missing_in(shape, (None, "arcsize"), css::fraction)
             .unwrap_or(VML_ARC_SIZE);
-        Geometry::RoundRect(arc / 2)
-    } else {
-        // A shape of the text box type (`#_x0000_t202`) or of no type is a rectangle.
-        let geometry = match attribute("type").map(|t| t.trim_start_matches('#')) {
-            None | Some("_x0000_t202" | "_x0000_t1") => Geometry::Rect,
-            Some(_) => Geometry::Other,
-        };
-        // A shape of another type is not drawn, and one with its own path is drawn as a
-        // rectangle.
-        if matches!(geometry, Geometry::Other) || attribute("path").is_some() {
-            reader.feature_not_supported(Feature::VmlGeometry);
+        return Geometry::RoundRect(arc / 2);
+    }
+    shape_type_geometry(reader, shape, kind, box_size)
+}
+
+fn shape_type_geometry(
+    reader: &mut PartReader,
+    shape: NodeId,
+    kind: Option<NodeId>,
+    box_size: (Length, Length),
+) -> Geometry {
+    let doc = reader.doc;
+    let type_id = doc
+        .attribute(shape, None, "type")
+        .map(|t| t.trim().trim_start_matches('#'));
+    // A shape's own explicit `@path` / `<v:path v="..."/>` wins over its type.
+    if vml_path_string(doc, shape).is_some() {
+        if let Some(custom) = custom_path_geometry(doc, shape, kind, box_size) {
+            return Geometry::Custom(custom);
         }
-        geometry
+        reader.feature_not_supported(Feature::VmlGeometry);
+        return Geometry::Rect;
+    }
+    // Keep plain rectangle and text-box types as `Geometry::Rect` even when a `v:shapetype`
+    // repeats the rectangle path, preserving square rectangle joins.
+    if matches!(type_id, None | Some("_x0000_t1" | "_x0000_t202")) {
+        return Geometry::Rect;
+    }
+    // A `v:textpath` shape's `v:shapetype` path defines WordArt guide rails, not a drawn outline.
+    let has_text_path = doc.child(shape, V, "textpath").is_some()
+        || kind.is_some_and(|k| doc.child(k, V, "textpath").is_some());
+    if !has_text_path && let Some(custom) = custom_path_geometry(doc, shape, kind, box_size) {
+        return Geometry::Custom(custom);
+    }
+    // Built-in preset shape type IDs when no explicit `v:shapetype` path is present.
+    let geometry = match type_id {
+        Some("_x0000_t2") => Geometry::RoundRect(VML_ARC_SIZE / 2),
+        Some("_x0000_t3") => Geometry::Ellipse,
+        _ => Geometry::Other,
     };
+    if matches!(geometry, Geometry::Other) {
+        reader.feature_not_supported(Feature::VmlGeometry);
+    }
+    geometry
+}
+
+/// The geometry, fill and line of a VML shape. A shape is filled with white and drawn with a
+/// black line 0.75 pt wide unless its attributes say otherwise (ECMA-376 Part 4, 14.1.2.19).
+/// A shape of another outline, and a fill of another type than solid, warn in `reader`.
+fn look(reader: &mut PartReader, shape: NodeId, box_size: (Length, Length)) -> ShapeLook {
+    let doc = reader.doc;
+    let kind = doc
+        .attribute(shape, None, "type")
+        .and_then(|id| reader.shape_type(id.trim().trim_start_matches('#')));
+    let nodes = [shape, kind.unwrap_or(shape)];
+    let attribute = |name: &str| doc.attribute(shape, None, name);
+    let inherited =
+        |name: &str| attribute(name).or_else(|| kind.and_then(|k| doc.attribute(k, None, name)));
+    let geometry = vml_geometry(reader, shape, kind, box_size);
+    let fill_child = doc.child(shape, V, "fill");
+    let fill_on = on_unless_off(inherited("filled"))
+        && on_unless_off(fill_child.and_then(|f| doc.attribute(f, None, "on")))
+        && on_unless_off(path_attribute(doc, nodes, "fillok"));
     // The type of a fill that is drawn: each is drawn as a solid fill of `fillcolor`, and the
     // table warns of the others.
-    let fill = on("filled").then(|| {
-        let fill_type = doc
-            .child(shape, V, "fill")
-            .and_then(|fill| reader.enumeration_in(fill, (None, "type"), FILL_TYPE));
+    let fill = fill_on.then(|| {
+        let fill_type =
+            fill_child.and_then(|fill| reader.enumeration_in(fill, (None, "type"), FILL_TYPE));
         match fill_type {
             Some(FillType::Solid) | None => reader
                 .or_missing_in(shape, (None, "fillcolor"), css::color)
@@ -927,7 +991,12 @@ fn look(reader: &mut PartReader, shape: NodeId) -> ShapeLook {
     // with a warning.
     let stroke = doc.child(shape, V, "stroke");
     let stroke_attribute = |name: &str| stroke.and_then(|s| doc.attribute(s, None, name));
-    let line = outlined(doc, shape).then(|| {
+    let is_stroked = outlined(doc, shape)
+        && on_unless_off(path_attribute(doc, nodes, "strokeok"))
+        && (attribute("stroked").is_some()
+            || stroke_attribute("on").is_some()
+            || on_unless_off(kind.and_then(|k| doc.attribute(k, None, "stroked"))));
+    let line = is_stroked.then(|| {
         let color = stroke
             .and_then(|stroke| reader.or_missing_in(stroke, (None, "color"), css::color))
             .or_else(|| reader.or_missing_in(shape, (None, "strokecolor"), css::color))
@@ -939,6 +1008,191 @@ fn look(reader: &mut PartReader, shape: NodeId) -> ShapeLook {
         (color, width)
     });
     ShapeLook::plain(geometry, fill, line)
+}
+
+/// The explicit path string of `shape` (`@path` or `<v:path v="..."/>`), if present.
+fn vml_path_string(doc: &Document, shape: NodeId) -> Option<&str> {
+    doc.attribute(shape, None, "path").or_else(|| {
+        doc.child(shape, V, "path")
+            .and_then(|node| doc.attribute(node, None, "v"))
+    })
+}
+
+/// Parses a VML shape's explicit path (`@path` or `<v:path v="..."/>`) or its `v:shapetype`'s
+/// formula-driven path into a [`CustomGeometry`], applying any `v:path limo` stretch point.
+fn custom_path_geometry(
+    doc: &Document,
+    shape: NodeId,
+    kind: Option<NodeId>,
+    box_size: (Length, Length),
+) -> Option<CustomGeometry> {
+    let nodes = [shape, kind.unwrap_or(shape)];
+    let text =
+        vml_path_string(doc, shape).or_else(|| kind.and_then(|k| vml_path_string(doc, k)))?;
+    let origin = nodes
+        .into_iter()
+        .find_map(|node| doc.attribute(node, None, "coordorigin"))
+        .map_or(Some((0, 0)), pair)?;
+    let (cw, ch) = nodes
+        .into_iter()
+        .find_map(|node| doc.attribute(node, None, "coordsize"))
+        .map_or(Some((COORDINATES, COORDINATES)), pair)?;
+    let (values, adjust) = evaluate_shape_formulas(doc, shape, kind, (cw, ch))?;
+    let parsed = vml_path::parse_with(text, origin, &values, &adjust)?;
+    let limo = path_attribute(doc, nodes, "limo").and_then(pair);
+    let stretch = LimoStretch::new((cw, ch), limo, box_size);
+    let paths = parsed
+        .into_iter()
+        .map(|sub| LiteralPath {
+            size: stretch.size,
+            steps: sub
+                .steps
+                .into_iter()
+                .map(|step| lower_vml_step(step, &stretch))
+                .collect(),
+            filled: sub.filled,
+            stroked: sub.stroked,
+        })
+        .collect();
+    CustomGeometry::from_literal_paths(paths)
+}
+
+fn evaluate_shape_formulas(
+    doc: &Document,
+    shape: NodeId,
+    kind: Option<NodeId>,
+    size: (i64, i64),
+) -> Option<(Vec<i64>, Vec<i64>)> {
+    let Some(kind) = kind else {
+        let eqs = equations(doc, [shape, shape]);
+        if eqs.is_empty() && doc.attribute(shape, None, "adj").is_none() {
+            return Some((Vec::new(), Vec::new()));
+        }
+        let adjust = adjust_values(doc, shape, shape)?;
+        let values = shape_type::formulas(&eqs, &adjust, size)?;
+        return Some((values, adjust));
+    };
+    let adjust = adjust_values(doc, shape, kind)?;
+    let eqs = equations(doc, [shape, kind]);
+    let values = shape_type::formulas(&eqs, &adjust, size)?;
+    Some((values, adjust))
+}
+
+/// Optional `v:path limo` stretch mapping from `[0..cw] x [0..ch]` to an aspect-matched space.
+struct LimoStretch {
+    size: [i64; 2],
+    orig: [i64; 2],
+    limo_x: Option<i64>,
+    limo_y: Option<i64>,
+}
+
+impl LimoStretch {
+    fn new((cw, ch): (i64, i64), limo: Option<(i64, i64)>, (w, h): (Length, Length)) -> Self {
+        let plain = Self {
+            size: [cw, ch],
+            orig: [cw, ch],
+            limo_x: None,
+            limo_y: None,
+        };
+        let Some((lx, ly)) = limo else {
+            return plain;
+        };
+        if cw <= 0 || ch <= 0 || w.units() <= 0 || h.units() <= 0 {
+            return plain;
+        }
+        let wu = i128::from(w.units());
+        let hu = i128::from(h.units());
+        match (wu * i128::from(ch)).cmp(&(hu * i128::from(cw))) {
+            std::cmp::Ordering::Greater => {
+                let Some(sw) = i64::try_from(div_round_i128(i128::from(ch) * wu, hu))
+                    .ok()
+                    .filter(|&v| v > 0)
+                else {
+                    return plain;
+                };
+                Self {
+                    size: [sw, ch],
+                    orig: [cw, ch],
+                    limo_x: Some(lx),
+                    limo_y: None,
+                }
+            }
+            std::cmp::Ordering::Less => {
+                let Some(sh) = i64::try_from(div_round_i128(i128::from(cw) * hu, wu))
+                    .ok()
+                    .filter(|&v| v > 0)
+                else {
+                    return plain;
+                };
+                Self {
+                    size: [cw, sh],
+                    orig: [cw, ch],
+                    limo_x: None,
+                    limo_y: Some(ly),
+                }
+            }
+            std::cmp::Ordering::Equal => plain,
+        }
+    }
+
+    fn point(&self, [x, y]: [i64; 2]) -> [i64; 2] {
+        let sx = match self.limo_x {
+            Some(lx) if x > lx => self.size[0].saturating_sub(self.orig[0].saturating_sub(x)),
+            _ => x,
+        };
+        let sy = match self.limo_y {
+            Some(ly) if y > ly => self.size[1].saturating_sub(self.orig[1].saturating_sub(y)),
+            _ => y,
+        };
+        [sx, sy]
+    }
+}
+
+fn lower_vml_step(step: vml_path::Step, stretch: &LimoStretch) -> LiteralStep {
+    match step {
+        vml_path::Step::Move(p) => LiteralStep::Move(stretch.point(p)),
+        vml_path::Step::Line(p) => LiteralStep::Line(stretch.point(p)),
+        vml_path::Step::Cubic([c1, c2, p]) => {
+            LiteralStep::Cubic([stretch.point(c1), stretch.point(c2), stretch.point(p)])
+        }
+        vml_path::Step::QuadX(p) => LiteralStep::QuadX(stretch.point(p)),
+        vml_path::Step::QuadY(p) => LiteralStep::QuadY(stretch.point(p)),
+        vml_path::Step::BoxArc {
+            bounds: [l, t, r, b],
+            start,
+            end,
+            clockwise,
+            move_to_start,
+        } => {
+            let [nl, nt] = stretch.point([l, t]);
+            let [nr, nb] = stretch.point([r, b]);
+            LiteralStep::BoxArc {
+                bounds: [nl, nt, nr, nb],
+                start: stretch.point(start),
+                end: stretch.point(end),
+                clockwise,
+                move_to_start,
+            }
+        }
+        vml_path::Step::AngleEllipse {
+            center: [cx, cy],
+            radii: [rx, ry],
+            start_fd,
+            sweep_fd,
+            move_to_start,
+        } => {
+            let [nl, nt] = stretch.point([cx - rx, cy - ry]);
+            let [nr, nb] = stretch.point([cx + rx, cy + ry]);
+            LiteralStep::AngleEllipse {
+                center: [i64::midpoint(nl, nr), i64::midpoint(nt, nb)],
+                radii: [(nr - nl).abs() / 2, (nb - nt).abs() / 2],
+                start_fd,
+                sweep_fd,
+                move_to_start,
+            }
+        }
+        vml_path::Step::Close => LiteralStep::Close,
+    }
 }
 
 /// Whether a VML shape has a line: its `stroked` is on, and so is the `on` of its `v:stroke`

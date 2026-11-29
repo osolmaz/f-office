@@ -14,7 +14,7 @@ use f_office_xml::{Document, NodeId};
 use crate::color::{DrawColor, SchemeColors};
 use crate::custom::{self, CustomGeometry, OutOfRange, Place};
 use crate::dash::{DashStyle, LineDash, MAX_DASHES, ReadDash, read_cap, read_dash};
-use crate::effect::OuterShadow;
+use crate::effect::{Glow, OuterShadow};
 use crate::gradient::LinearGradient;
 use crate::line_end::{LineEnds, ReadEnds, read_ends, trim_polyline};
 use crate::theme::{ShapeTheme, StyleReference};
@@ -401,6 +401,8 @@ pub struct ShapeLook {
     effect_ref: Option<(usize, Option<DrawColor>)>,
     /// Its own outer shadow that a layout can draw.
     shadow: Option<OuterShadow>,
+    /// Its own glow (`a:glow`) that a layout can draw.
+    glow: Option<Glow>,
 }
 
 /// The line width that F-Office uses when neither the shape nor its style gives one.
@@ -456,7 +458,7 @@ impl ShapeLook {
         (bg, whole): (Option<NodeId>, Option<NodeId>),
         warnings: &mut Warnings<Warning>,
     ) -> Self {
-        let shadow = whole.and_then(|w| fixed_shadow(doc, w, false, warnings));
+        let (shadow, glow) = whole.map_or_default(|w| shape_effects(doc, w, false, warnings));
         let compound = whole
             .and_then(|w| doc.child(w, A, "ln"))
             .and_then(|ln| enumeration(doc, ln, "cmpd", (COMPOUND, warnings)))
@@ -479,6 +481,7 @@ impl ShapeLook {
             styles: [None; 5],
             effect_ref: None,
             shadow,
+            glow,
         }
     }
 
@@ -511,9 +514,9 @@ impl ShapeLook {
         let area = geometry != Geometry::Line;
         let flip = [flag("flipH"), flag("flipV")];
         let flipped = flip != [false; 2];
-        let shadow = props
-            .and_then(|props| fixed_shadow(doc, props, flipped, warnings))
-            .map(|shadow| shadow.rotated_by(rotation));
+        let (raw_shadow, glow) =
+            props.map_or_default(|props| shape_effects(doc, props, flipped, warnings));
+        let shadow = raw_shadow.map(|shadow| shadow.rotated_by(rotation));
         let compound = props
             .and_then(|p| doc.child(p, A, "ln"))
             .and_then(|ln| enumeration(doc, ln, "cmpd", (COMPOUND, warnings)))
@@ -551,6 +554,7 @@ impl ShapeLook {
             styles: [fill_style, line_style, dash_style, ends_style, effect_style],
             effect_ref,
             shadow,
+            glow,
         }
     }
 
@@ -559,6 +563,13 @@ impl ShapeLook {
     #[must_use]
     pub const fn shadow(&self) -> Option<&OuterShadow> {
         self.shadow.as_ref()
+    }
+
+    /// The shape's own glow (`a:glow`) that a layout can draw ([`Glow`]), of which the reader
+    /// gave no warning: a caller that does not draw it warns of [`Feature::Glow`].
+    #[must_use]
+    pub const fn glow(&self) -> Option<&Glow> {
+        self.glow.as_ref()
     }
 
     /// The outer shadow of the shape resolved against `theme`: its own shadow ([`Self::shadow`]),
@@ -638,6 +649,7 @@ impl ShapeLook {
             styles: [None; 5],
             effect_ref: None,
             shadow: None,
+            glow: None,
         }
     }
 
@@ -663,6 +675,7 @@ impl ShapeLook {
             styles: [None; 5],
             effect_ref: None,
             shadow: None,
+            glow: None,
         }
     }
 
@@ -679,6 +692,41 @@ impl ShapeLook {
     #[must_use]
     pub fn turned(self, rotation: i64) -> Self {
         Self { rotation, ..self }
+    }
+
+    /// Composes an outer axis-aligned orthogonal group transform `matrix` (entries in `-1..=1`,
+    /// an element of D4) onto this shape's own flip and rotation.
+    #[must_use]
+    pub fn compose_outer(self, matrix: [[i32; 2]; 2]) -> Self {
+        if matrix == [[1, 0], [0, 1]] {
+            return self;
+        }
+        let det = matrix[0][0] * matrix[1][1] - matrix[0][1] * matrix[1][0];
+        let flip_h = det < 0;
+        let col0 = if flip_h {
+            [-matrix[0][0], -matrix[1][0]]
+        } else {
+            [matrix[0][0], matrix[1][0]]
+        };
+        let quarters = match col0 {
+            [1, 0] => 0,
+            [0, 1] => 1,
+            [-1, 0] => 2,
+            _ => 3,
+        };
+        let full_turn = 4 * f_office_units::scale::QUARTER_TURN;
+        let signed = if flip_h {
+            -self.rotation
+        } else {
+            self.rotation
+        };
+        let rotation =
+            (signed + quarters * f_office_units::scale::QUARTER_TURN).rem_euclid(full_turn);
+        Self {
+            flip: [self.flip[0] ^ flip_h, self.flip[1]],
+            rotation,
+            ..self
+        }
     }
 
     /// The fill color and its opacity, if the shape is filled.
@@ -1569,18 +1617,18 @@ impl PictureLine {
     }
 }
 
-/// The outer shadow of the properties `props` of a shape or a picture that a layout can draw
-/// ([`effect::effects`]), where it stays fixed on the page: a shadow that does not turn with
-/// its shape (`rotWithShape` of 0), or the shadow of a shape that is not `turned` (rotated or
-/// flipped). A shadow that turns and flips with a turned or flipped shape is not drawn, with a
-/// warning in `warnings`.
-fn fixed_shadow(
+/// The outer shadow and glow of the properties `props` of a shape that a layout can draw
+/// ([`effect::shape_effects_of`]), keeping the shadow only where it stays fixed on the page
+/// (`!rotWithShape` or not `turned`). A shadow that turns and flips with a turned or flipped
+/// shape is not drawn, with a warning in `warnings`.
+fn shape_effects(
     doc: &Document,
     props: NodeId,
     turned: bool,
     warnings: &mut Warnings<Warning>,
-) -> Option<OuterShadow> {
-    effect::effects(doc, props, warnings).filter(|shadow| {
+) -> (Option<OuterShadow>, Option<Glow>) {
+    let (raw_shadow, glow) = effect::shape_effects_of(doc, props, warnings);
+    let shadow = raw_shadow.filter(|shadow| {
         let fixed = !shadow.turns_with_shape() || !turned;
         if !fixed {
             warnings.push(Warning::FeatureNotSupported {
@@ -1588,11 +1636,12 @@ fn fixed_shadow(
             });
         }
         fixed
-    })
+    });
+    (shadow, glow)
 }
 
 /// What F-Office can draw of the properties of a picture (`pic:spPr`): its outline geometry, the
-/// line around it, its own outer shadow, and its soft-edge radius.
+/// line around it, its own outer shadow, its soft-edge radius, and its glow.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PictureLook {
@@ -1606,6 +1655,9 @@ pub struct PictureLook {
     /// The soft-edge radius (`a:softEdge/@rad`) when above zero, of which the reader does not
     /// warn: a layout that cannot draw it warns of [`Feature::SoftEdge`].
     pub soft_edge: Option<Length>,
+    /// The picture's own glow (`a:glow`) that a layout can draw ([`Glow`]), of which the reader
+    /// does not warn: a layout that cannot draw it warns of [`Feature::Glow`].
+    pub glow: Option<Glow>,
 }
 
 /// Reads the outline geometry of a picture (`pic:spPr`), warning on [`Feature::ShapedPicture`]
@@ -1657,7 +1709,7 @@ pub fn picture_properties(
                 .attribute(xfrm, None, "rot")
                 .is_some_and(|rot| rot.trim().parse::<i64>() != Ok(0))
     });
-    let (raw_shadow, soft_edge) = effect::picture_effects_of(doc, props, warnings);
+    let (raw_shadow, soft_edge, glow) = effect::picture_effects_of(doc, props, warnings);
     let shadow = raw_shadow.filter(|shadow| {
         let fixed = !shadow.turns_with_shape() || !turned;
         if !fixed {
@@ -1682,6 +1734,7 @@ pub fn picture_properties(
         line,
         shadow,
         soft_edge,
+        glow,
     }
 }
 

@@ -15,11 +15,15 @@ use f_office_paint::{
 use f_office_units::scale::{DEGREE, FULL_TURN, PERCENT, QUARTER_TURN};
 use f_office_units::{Edges, Length};
 
-use super::labels::data_label_props;
+use super::bars::{SHARE_EXPONENT, SHARE_SCALE};
+use super::labels::{
+    LabelPoint, apply_point_layout, category_name_at, data_label_props, push_label_lines,
+    resolve_point_label, written_plain_text,
+};
 use super::{DrawnText, layout_edges, path, ten_power};
 use crate::chart::{
-    Columns, Decimal, LegendPlace, PieExplosion, PieLabelPlace, PieView, PlotPlace, SeriesFill,
-    SeriesLabels, Title,
+    Columns, DataLabelPosition, Decimal, LabelFormat, LegendPlace, PercentMode, PieExplosion,
+    PieLabelPlace, PieView, PlotPlace, Series, SeriesFill, SeriesLabels, Title,
 };
 use crate::layout::Layout;
 use crate::params::{
@@ -60,12 +64,12 @@ impl Layout<'_> {
             )?;
             items.push(picture.item());
             self.pie_labels(
-                &series.labels,
-                &series.values,
-                &angles,
-                &explosion.slices,
-                |bisector, pull, _| {
-                    (place == PieLabelPlace::Center)
+                chart,
+                series,
+                (&angles, &explosion.slices, frame),
+                |bisector, pull, _, pos| {
+                    let eff = pie_place_of(pos).unwrap_or(place);
+                    (eff == PieLabelPlace::Center)
                         .then(|| picture.label_center(bisector, pull))
                         .flatten()
                 },
@@ -80,13 +84,13 @@ impl Layout<'_> {
                 &explosion.slices,
             )?);
             self.pie_labels(
-                &series.labels,
-                &series.values,
-                &angles,
-                &explosion.slices,
-                |bisector, pull, size| {
+                chart,
+                series,
+                (&angles, &explosion.slices, frame),
+                |bisector, pull, size, pos| {
+                    let eff = pie_place_of(pos).unwrap_or(place);
                     let apex = slice_center(center, radius, bisector, pull)?;
-                    box_center(place, (apex, radius), bisector, size)
+                    box_center(eff, (apex, radius), bisector, size)
                 },
             )
         };
@@ -139,11 +143,10 @@ impl Layout<'_> {
             let zeros = vec![0_u32; angles.len()];
             let r_mid = Length::from_units(r_in.units().midpoint(r_out.units()));
             let drawn = self.pie_labels(
-                &series.labels,
-                &series.values,
-                &angles,
-                &zeros,
-                |bisector, _, _| Some(circle_arc(center, r_mid, [bisector, 0])?.0),
+                chart,
+                series,
+                (&angles, &zeros, frame),
+                |bisector, _, _, _| Some(circle_arc(center, r_mid, [bisector, 0])?.0),
             );
             if let Some(drawn) = drawn {
                 items.extend(drawn);
@@ -202,39 +205,205 @@ impl Layout<'_> {
     /// drawn, or a value of 0 has a label, whose place these rules do not know.
     fn pie_labels(
         &mut self,
-        labels: &SeriesLabels,
-        values: &[Option<Decimal>],
-        angles: &[(i64, i64)],
-        explosions: &[u32],
-        box_center: impl Fn(i64, u32, (Length, Length)) -> Option<Point>,
+        chart: &Columns,
+        series: &Series,
+        (angles, explosions, frame): (&[(i64, i64)], &[u32], Edges<Length>),
+        box_center: impl Fn(i64, u32, (Length, Length), DataLabelPosition) -> Option<Point>,
     ) -> Option<Vec<Item>> {
-        let labels = match labels {
+        let series_labels = match &series.labels {
             SeriesLabels::Hidden => return Some(Vec::new()),
             SeriesLabels::Values(labels) => labels,
             SeriesLabels::Other => return None,
         };
-        let props = data_label_props(labels);
-        let lines = self.lines_of(&props)?;
-        let color = self.label_color(labels.fill.as_ref());
-        let insets = labels.insets;
-        let height = insets.top + lines.single_line + insets.bottom;
-        let mut items = Vec::with_capacity(values.len());
-        for ((value, &(start, swing)), &pull) in values.iter().zip(angles).zip(explosions) {
+        let integer_percents = slice_percents(&series.values, None);
+        let series_fmt_percents = match &series_labels.parts.percent {
+            PercentMode::Format(fmt) => slice_percents(&series.values, Some(fmt)),
+            _ => None,
+        };
+        let mut items = Vec::with_capacity(series.values.len());
+        for (idx, ((value, &(start, swing)), &pull)) in
+            series.values.iter().zip(angles).zip(explosions).enumerate()
+        {
             let Some(value) = *value else {
                 continue;
             };
             if swing == 0 {
                 return None;
             }
-            let (text, own) = self.written_text(&props, (&labels.format, value))?;
-            let room = insets.left + text.width() + insets.right;
-            let middle = box_center(start + swing / 2, pull, (room, height))?;
-            let x = middle.x - room.div_toward_zero(2) + insets.left;
-            let baseline = middle.y - height.div_toward_zero(2) + insets.top + lines.single_top;
-            items.push(text.item(x, baseline, own.unwrap_or(color))?);
+            let Some((labels, rich_lines, layout)) = resolve_point_label(series_labels, idx) else {
+                continue;
+            };
+            let cached = PrecomputedPercents {
+                integer: integer_percents.as_deref(),
+                series_fmt: series_fmt_percents.as_deref(),
+            };
+            let percent = slice_percent_at(
+                (&labels.parts.percent, &series_labels.parts.percent),
+                (&series.values, idx),
+                &cached,
+            )
+            .ok()?;
+            let props = data_label_props(labels);
+            let lines = self.lines_of(&props)?;
+            let color = self.label_color(labels.fill.as_ref());
+            let insets = labels.insets;
+            let point = LabelPoint {
+                series_name: series.name.as_deref(),
+                category_name: category_name_at(chart, idx),
+                category_index: idx,
+                value,
+                percent,
+                rich_lines,
+            };
+            let shaped = self.data_label_lines(&props, labels, &point)?;
+            let max_width = shaped.iter().map(|(t, _)| t.width()).max()?;
+            let line_count = i64::try_from(shaped.len()).ok()?;
+            let room = insets.left + max_width + insets.right;
+            let height = insets.top + lines.single_line.checked_mul(line_count)? + insets.bottom;
+            let middle = box_center(start + swing / 2, pull, (room, height), labels.position)?;
+            let auto_place = (
+                middle.x - room.div_toward_zero(2) + insets.left,
+                middle.y - height.div_toward_zero(2) + insets.top + lines.single_top,
+            );
+            let place = apply_point_layout(auto_place, layout, frame, (insets, lines))?;
+            push_label_lines(
+                &mut items,
+                shaped,
+                place,
+                (max_width, lines.single_line),
+                color,
+            )?;
         }
         Some(items)
     }
+}
+
+/// Maps a point's explicit `DataLabelPosition` onto the radial [`PieLabelPlace`].
+const fn pie_place_of(position: DataLabelPosition) -> Option<PieLabelPlace> {
+    match position {
+        DataLabelPosition::Center => Some(PieLabelPlace::Center),
+        DataLabelPosition::InsideEnd => Some(PieLabelPlace::InnerEnd),
+        DataLabelPosition::OutsideEnd => Some(PieLabelPlace::OuterEnd),
+        _ => None,
+    }
+}
+
+/// Precomputed percentage tables for one pie/doughnut series.
+struct PrecomputedPercents<'a> {
+    integer: Option<&'a [Option<String>]>,
+    series_fmt: Option<&'a [Option<String>]>,
+}
+
+/// Returns the formatted percentage string for slice `idx` under `mode`, reusing precomputed
+/// series tables where possible.
+fn slice_percent_at(
+    (mode, series_mode): (&PercentMode, &PercentMode),
+    (values, idx): (&[Option<Decimal>], usize),
+    cached: &PrecomputedPercents<'_>,
+) -> Result<Option<String>, ()> {
+    match mode {
+        PercentMode::Hidden => Ok(None),
+        PercentMode::Integer => Ok(cached.integer.ok_or(())?.get(idx).ok_or(())?.clone()),
+        PercentMode::Format(fmt) => {
+            if mode == series_mode
+                && let Some(list) = cached.series_fmt
+            {
+                return Ok(list.get(idx).ok_or(())?.clone());
+            }
+            let list = slice_percents(values, Some(fmt)).ok_or(())?;
+            Ok(list.get(idx).ok_or(())?.clone())
+        }
+    }
+}
+
+/// Formats each pie/doughnut slice's share as a percentage string. When `percent_format` is
+/// `None` (default or `"0%"`), uses exact integer percentages with largest-remainder (Hamilton)
+/// rounding so non-blank slices sum to 100%. When `percent_format` is `Some(fmt)` (such as
+/// `"0.0%"`), formats each slice's exact share independently through `fmt`.
+fn slice_percents(
+    values: &[Option<Decimal>],
+    percent_format: Option<&LabelFormat>,
+) -> Option<Vec<Option<String>>> {
+    let (scaled, total) = scaled_slice_totals(values)?;
+    match percent_format {
+        Some(fmt) => slice_formatted_percents(&scaled, total, fmt),
+        None => slice_hamilton_percents(&scaled, total),
+    }
+}
+
+/// Scales non-blank non-negative slice values to a common integer exponent and returns their sum.
+fn scaled_slice_totals(values: &[Option<Decimal>]) -> Option<(Vec<Option<i128>>, i128)> {
+    let low = values.iter().flatten().map(|value| value.exponent).min()?;
+    let scaled: Vec<Option<i128>> = values
+        .iter()
+        .map(|value| match value {
+            None => Some(None),
+            Some(value) => i128::from(value.digits)
+                .checked_mul(ten_power(value.exponent, low)?)
+                .filter(|digits| *digits >= 0)
+                .map(Some),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let total = scaled
+        .iter()
+        .flatten()
+        .try_fold(0_i128, |sum, &value| sum.checked_add(value))?;
+    (total > 0).then_some((scaled, total))
+}
+
+/// Formats each non-blank slice's exact fractional share independently using `fmt`.
+fn slice_formatted_percents(
+    scaled: &[Option<i128>],
+    total: i128,
+    fmt: &LabelFormat,
+) -> Option<Vec<Option<String>>> {
+    scaled
+        .iter()
+        .map(|&entry| {
+            let Some(value) = entry else {
+                return Some(None);
+            };
+            let rounded = (value.checked_mul(SHARE_SCALE)? + total / 2) / total;
+            let share = Decimal {
+                digits: i64::try_from(rounded).ok()?,
+                exponent: SHARE_EXPONENT,
+            };
+            Some(Some(written_plain_text(fmt, share)?.0))
+        })
+        .collect()
+}
+
+/// Formats each non-blank slice's share as an integer percentage (`"{n}%"`) using
+/// largest-remainder (Hamilton) rounding so the slices sum to 100%.
+fn slice_hamilton_percents(scaled: &[Option<i128>], total: i128) -> Option<Vec<Option<String>>> {
+    let percent_i128 = i128::from(PERCENT);
+    let mut floors: Vec<Option<i128>> = Vec::with_capacity(scaled.len());
+    let mut remainders: Vec<(usize, i128)> = Vec::new();
+    let mut sum_floors = 0_i128;
+    for (idx, &entry) in scaled.iter().enumerate() {
+        let Some(value) = entry else {
+            floors.push(None);
+            continue;
+        };
+        let numerator = value.checked_mul(percent_i128)?;
+        let floor = numerator / total;
+        sum_floors = sum_floors.checked_add(floor)?;
+        floors.push(Some(floor));
+        remainders.push((idx, numerator % total));
+    }
+    let shortfall = usize::try_from(percent_i128.checked_sub(sum_floors)?).ok()?;
+    remainders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for &(idx, _) in remainders.iter().take(shortfall) {
+        if let Some(slot) = floors.get_mut(idx).and_then(Option::as_mut) {
+            *slot += 1;
+        }
+    }
+    Some(
+        floors
+            .into_iter()
+            .map(|slot| slot.map(|pct| format!("{pct}%")))
+            .collect(),
+    )
 }
 
 /// The shrunk radius of a 2-D pie whose base radius is `base` and whose series pull-out is

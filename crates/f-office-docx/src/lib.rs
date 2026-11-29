@@ -376,6 +376,12 @@ pub trait Fonts {
         let _ = font;
         None
     }
+    /// Returns the ink gap minimums of the font's `MATH` table for lower and upper limits, when
+    /// the font has them; else nothing.
+    fn math_limit_gaps(&self, font: FontId) -> Option<f_office_fonts::MathLimitGaps> {
+        let _ = font;
+        None
+    }
     /// Returns the glyph that a display draws for an n-ary operator's glyph, its first
     /// vertical variant at least as tall as the font's `MATH` table asks, when the font has
     /// one; else nothing.
@@ -393,6 +399,12 @@ pub trait Fonts {
     /// Returns the constants of the font's `MATH` table that choose and place an accent, when
     /// the font has them; else nothing.
     fn math_accent(&self, font: FontId) -> Option<f_office_fonts::MathAccent> {
+        let _ = font;
+        None
+    }
+    /// Returns the constants of the font's `MATH` table that place a grouping character and its
+    /// base, when the font has them; else nothing.
+    fn math_stretch_stack(&self, font: FontId) -> Option<f_office_fonts::MathStretchStack> {
         let _ = font;
         None
     }
@@ -671,10 +683,12 @@ fn lay_out(
         notes: None,
         colors: f_office_drawingml::color::SchemeColors::default(),
         styles: None,
+        small_frac: crate::props::SmallFractions::Off,
     };
     let (settings, styles, theme, table, numbering) =
         read_main_parts(package, &related, (&doc, root), &mut reading)?;
     reading.styles = Some(&styles);
+    reading.small_frac = settings.small_frac;
     reader.prepare_toc_links(&mut doc, (&main, &paragraph_ids), &styles);
     let (notes, endnotes) = read_footnotes_and_endnotes(
         package,
@@ -703,7 +717,7 @@ fn lay_out(
     let mut stories = StoryParts::new(
         package,
         relationships,
-        (reader, &styles, &theme),
+        (reader, &styles, &theme, settings.small_frac),
         &paragraph_ids,
     );
     let sections = body.sections.try_map(|part| {
@@ -1327,6 +1341,7 @@ struct StoryParts<'p> {
     settings: ReaderSettings,
     styles: &'p Styles,
     theme: &'p Theme,
+    small_frac: crate::props::SmallFractions,
     /// The document's source of paragraph IDs.
     ids: &'p ParagraphIds,
     /// The stories read so far, by the name of their part.
@@ -1337,7 +1352,12 @@ impl<'p> StoryParts<'p> {
     fn new(
         package: &'p Package,
         relationships: &'p [Relationship],
-        (settings, styles, theme): (ReaderSettings, &'p Styles, &'p Theme),
+        (settings, styles, theme, small_frac): (
+            ReaderSettings,
+            &'p Styles,
+            &'p Theme,
+            crate::props::SmallFractions,
+        ),
         ids: &'p ParagraphIds,
     ) -> Self {
         Self {
@@ -1346,6 +1366,7 @@ impl<'p> StoryParts<'p> {
             settings,
             styles,
             theme,
+            small_frac,
             ids,
             read: HashMap::new(),
         }
@@ -1397,6 +1418,7 @@ impl<'p> StoryParts<'p> {
             notes: None,
             colors: self.theme.shapes.colors,
             styles: Some(self.styles),
+            small_frac: self.small_frac,
         };
         let mut story = parts::read_text(
             package,

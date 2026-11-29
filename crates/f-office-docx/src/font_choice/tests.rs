@@ -1525,3 +1525,18 @@ fn reads_skewed_fraction_gaps_from_caladea_math_cf() {
     assert!(gaps.horizontal_gap > 0 && gaps.vertical_gap > 0, "{gaps:?}");
     assert_eq!(db.math_skewed_fraction(query("Caladea CF").unwrap()), None);
 }
+
+#[test]
+fn reads_limit_gaps_from_caladea_math_cf() {
+    let (db, _) = open_fonts();
+    let query = |family| db.query(&FamilyName::from_static(family), false, false);
+    let caladea_math = query("Caladea Math CF").expect("the build holds Caladea Math CF");
+    let gaps = db
+        .math_limit_gaps(caladea_math)
+        .expect("Caladea Math CF has MATH limit gaps");
+    assert!(
+        gaps.lower_limit_gap_min > 0 && gaps.upper_limit_gap_min > 0,
+        "{gaps:?}"
+    );
+    assert_eq!(db.math_limit_gaps(query("Caladea CF").unwrap()), None);
+}

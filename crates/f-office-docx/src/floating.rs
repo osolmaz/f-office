@@ -873,9 +873,10 @@ fn is_shape_element(doc: &Document, node: NodeId, name: &str) -> bool {
 /// group's top left corner.
 fn read_group(reader: &mut PartReader, group: NodeId, floating: &mut Floating) {
     let t = xfrm(reader, group);
-    let map = Map {
-        x: Axis::new(t.child_off[0], t.ext[0], t.child_ext[0]),
-        y: Axis::new(t.child_off[1], t.ext[1], t.child_ext[1]),
+    let ortho = read_group_ortho(reader, group);
+    let Some(map) = Map::root(&t, ortho) else {
+        reader.drawing_skipped(Drawing::Shape, Reason::OutOfRange);
+        return;
     };
     group_parts(reader, group, map, &mut floating.parts);
 }
@@ -906,11 +907,7 @@ fn read_canvas(reader: &mut PartReader, canvas: NodeId, floating: &mut Floating)
         }
         floating.parts.push((Length::ZERO, Length::ZERO, backdrop));
     }
-    let identity = Map {
-        x: Axis::new(0, 1, 1),
-        y: Axis::new(0, 1, 1),
-    };
-    group_parts(reader, canvas, identity, &mut floating.parts);
+    group_parts(reader, canvas, Map::IDENTITY, &mut floating.parts);
 }
 
 /// Reads the picture fill of a shape whose properties are `props` into `floating`, which holds
@@ -952,14 +949,23 @@ fn read_picture_fill(reader: &mut PartReader, props: NodeId, floating: &mut Floa
 
 /// Reads the look of a shape (`wps:wsp`) and its text box, if it has one, into `floating`.
 fn read_shape(reader: &mut PartReader, shape: NodeId, floating: &mut Floating) {
+    read_shape_with_ortho(reader, shape, Ortho::IDENTITY, floating);
+}
+
+/// Reads a shape (`wps:wsp`), composing an outer group transform `ortho` onto its look and
+/// picture fill before computing its text box turn.
+fn read_shape_with_ortho(
+    reader: &mut PartReader,
+    shape: NodeId,
+    ortho: Ortho,
+    floating: &mut Floating,
+) {
     let doc = reader.doc;
     let props = shape_child(doc, shape, "spPr");
     let style = shape_child(doc, shape, "style");
-    floating.look = Some(ShapeLook::read(
-        doc,
-        (props, style),
-        reader.drawing_warnings(),
-    ));
+    floating.look = Some(
+        ShapeLook::read(doc, (props, style), reader.drawing_warnings()).compose_outer(ortho.0),
+    );
     floating.text_color = style
         .and_then(|s| doc.child(s, A, "fontRef"))
         .and_then(|f| DrawColor::read(doc, f, reader.drawing_warnings()))
@@ -967,6 +973,9 @@ fn read_shape(reader: &mut PartReader, shape: NodeId, floating: &mut Floating) {
         .map(|(rgb, _)| [rgb.r, rgb.g, rgb.b]);
     if let Some(props) = props {
         read_picture_fill(reader, props, floating);
+        if let Some(picture) = floating.picture.as_mut() {
+            picture.compose_outer_turn(ortho.0);
+        }
     }
     let Some(content) = shape_child(doc, shape, "txbx").and_then(|t| ns::text_box_content(doc, t))
     else {
@@ -1052,84 +1061,160 @@ pub(crate) fn body_insets(
 /// kept in its lowest terms, which gives the same places, so that the terms of nested groups do
 /// not grow when a group's child range equals its box; a place or a fraction that does not fit
 /// gives `None`.
+/// An axis-aligned orthogonal 2D transform (element of D4), with entries in `-1..=1`, mapping a
+/// local scaled offset `(dx, dy)` to `(m[0][0]*dx + m[0][1]*dy, m[1][0]*dx + m[1][1]*dy)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ortho([[i32; 2]; 2]);
+
+impl Ortho {
+    const IDENTITY: Self = Self([[1, 0], [0, 1]]);
+
+    /// Flip in local space first, then rotate clockwise by `quarters` (`0..=3`) in y-down space.
+    fn from_xfrm(quarters: i64, [flip_h, flip_v]: [bool; 2]) -> Self {
+        let rot = match quarters {
+            0 => Self([[1, 0], [0, 1]]),
+            1 => Self([[0, -1], [1, 0]]),
+            2 => Self([[-1, 0], [0, -1]]),
+            _ => Self([[0, 1], [-1, 0]]),
+        };
+        let sx = if flip_h { -1 } else { 1 };
+        let sy = if flip_v { -1 } else { 1 };
+        rot.compose(Self([[sx, 0], [0, sy]]))
+    }
+
+    const fn compose(self, inner: Self) -> Self {
+        let (a, b) = (self.0, inner.0);
+        Self([
+            [
+                a[0][0] * b[0][0] + a[0][1] * b[1][0],
+                a[0][0] * b[0][1] + a[0][1] * b[1][1],
+            ],
+            [
+                a[1][0] * b[0][0] + a[1][1] * b[1][0],
+                a[1][0] * b[0][1] + a[1][1] * b[1][1],
+            ],
+        ])
+    }
+
+    fn apply(self, [x, y]: [i128; 2]) -> [i128; 2] {
+        [
+            i128::from(self.0[0][0]) * x + i128::from(self.0[0][1]) * y,
+            i128::from(self.0[1][0]) * x + i128::from(self.0[1][1]) * y,
+        ]
+    }
+}
+
+/// Rational positive scale factor `num / den` for one axis of a group.
 #[derive(Clone, Copy, Debug)]
-struct Axis {
-    origin: i64,
-    child: i64,
+struct Scale {
     num: i128,
     den: i128,
 }
 
-impl Axis {
-    /// The axis of the outermost group, whose child range from `child` with the length
-    /// `child_len` fills `len` from 0.
-    fn new(child: i64, len: i64, child_len: i64) -> Self {
-        Self::lowest(0, child, i128::from(len), i128::from(child_len.max(1)))
-    }
+impl Scale {
+    const ONE: Self = Self { num: 1, den: 1 };
 
-    /// The axis with the fraction `num / den`, `den` above 0, in its lowest terms.
-    fn lowest(origin: i64, child: i64, num: i128, den: i128) -> Self {
+    fn new(num: i128, den: i128) -> Self {
         let (num, den) = lowest_terms(num, den);
-        Self {
-            origin,
-            child,
-            num,
-            den,
-        }
+        Self { num, den }
     }
 
-    fn length(self, value: i64) -> Option<i64> {
-        i64::try_from(i128::from(value).checked_mul(self.num)? / self.den).ok()
+    fn scale(self, value: i128) -> Option<i128> {
+        Some(value.checked_mul(self.num)? / self.den)
     }
 
-    fn at(self, value: i64) -> Option<i64> {
-        self.origin
-            .checked_add(self.length(value.checked_sub(self.child)?)?)
-    }
-
-    /// The axis of a group inside this one, whose box starts at `off` with the length `ext`
-    /// here and whose own children range from `child` with the length `child_len`.
-    fn inner(self, (off, ext): (i64, i64), (child, child_len): (i64, i64)) -> Option<Self> {
-        Some(Self::lowest(
-            self.at(off)?,
-            child,
+    fn compose(self, ext: i64, child_ext: i64) -> Option<Self> {
+        Some(Self::new(
             self.num.checked_mul(i128::from(ext))?,
-            self.den.checked_mul(i128::from(child_len.max(1)))?,
+            self.den.checked_mul(i128::from(child_ext.max(1)))?,
         ))
     }
 }
 
-/// The map from a group's child coordinates to EMUs from the outermost group's corner.
+/// The affine map from a group's child coordinates to EMUs from the outermost group's corner,
+/// including group flips and quarter-turn rotations.
 #[derive(Clone, Copy, Debug)]
 struct Map {
-    x: Axis,
-    y: Axis,
+    /// Doubled center `[2 * cx, 2 * cy]` of this group in outermost-group EMUs.
+    center_out2: [i128; 2],
+    /// Doubled center `[2 * chOff + chExt]` of the child coordinate space.
+    child_center2: [i128; 2],
+    /// Rational scale from child coordinates to local EMUs along each axis.
+    scale: [Scale; 2],
+    /// Accumulated D4 orthogonal transform from local scaled axes to outermost-group axes.
+    ortho: Ortho,
+}
+
+fn doubled_center(off: [i64; 2], ext: [i64; 2]) -> Option<[i128; 2]> {
+    Some([
+        i128::from(off[0])
+            .checked_mul(2)?
+            .checked_add(i128::from(ext[0]))?,
+        i128::from(off[1])
+            .checked_mul(2)?
+            .checked_add(i128::from(ext[1]))?,
+    ])
 }
 
 impl Map {
-    /// The corner and the size of a part with the transform `t`, from the outermost group's
-    /// corner, or `None` when one of them lies beyond the range of a length.
-    fn place(self, t: &Xfrm) -> Option<([Length; 2], [Length; 2])> {
-        let length = |emus: Option<i64>| emus.and_then(Length::from_emus);
-        Some((
-            [length(self.x.at(t.off[0]))?, length(self.y.at(t.off[1]))?],
-            [
-                length(self.x.length(t.ext[0]))?,
-                length(self.y.length(t.ext[1]))?,
+    const IDENTITY: Self = Self {
+        center_out2: [0, 0],
+        child_center2: [0, 0],
+        scale: [Scale::ONE, Scale::ONE],
+        ortho: Ortho::IDENTITY,
+    };
+
+    fn root(t: &Xfrm, ortho: Ortho) -> Option<Self> {
+        Some(Self {
+            center_out2: [i128::from(t.ext[0]), i128::from(t.ext[1])],
+            child_center2: doubled_center(t.child_off, t.child_ext)?,
+            scale: [
+                Scale::new(i128::from(t.ext[0]), i128::from(t.child_ext[0].max(1))),
+                Scale::new(i128::from(t.ext[1]), i128::from(t.child_ext[1].max(1))),
             ],
+            ortho,
+        })
+    }
+
+    fn mapped_center2(self, off: [i64; 2], ext: [i64; 2]) -> Option<[i128; 2]> {
+        let local = doubled_center(off, ext)?;
+        let across = local[0].checked_sub(self.child_center2[0])?;
+        let down = local[1].checked_sub(self.child_center2[1])?;
+        let scaled = [self.scale[0].scale(across)?, self.scale[1].scale(down)?];
+        let rotated = self.ortho.apply(scaled);
+        Some([
+            self.center_out2[0].checked_add(rotated[0])?,
+            self.center_out2[1].checked_add(rotated[1])?,
+        ])
+    }
+
+    /// The unrotated corner and size of a part with the transform `t`, centered at its mapped
+    /// position relative to the outermost group's corner, or `None` when out of range.
+    fn place(self, t: &Xfrm) -> Option<([Length; 2], [Length; 2])> {
+        let center2 = self.mapped_center2(t.off, t.ext)?;
+        let sw = self.scale[0].scale(i128::from(t.ext[0]))?;
+        let sh = self.scale[1].scale(i128::from(t.ext[1]))?;
+        let left = i64::try_from(center2[0].checked_sub(sw)? / 2).ok()?;
+        let top = i64::try_from(center2[1].checked_sub(sh)? / 2).ok()?;
+        let width = i64::try_from(sw).ok()?;
+        let height = i64::try_from(sh).ok()?;
+        Some((
+            [Length::from_emus(left)?, Length::from_emus(top)?],
+            [Length::from_emus(width)?, Length::from_emus(height)?],
         ))
     }
 
-    /// The map of a group inside this one with the transform `t`, or `None` when it does not
-    /// fit.
-    fn inner(self, t: &Xfrm) -> Option<Self> {
+    /// The map of a nested group inside this one with transform `t` and orthogonal transform
+    /// `inner_ortho`, or `None` when it does not fit.
+    fn inner(self, t: &Xfrm, inner_ortho: Ortho) -> Option<Self> {
         Some(Self {
-            x: self
-                .x
-                .inner((t.off[0], t.ext[0]), (t.child_off[0], t.child_ext[0]))?,
-            y: self
-                .y
-                .inner((t.off[1], t.ext[1]), (t.child_off[1], t.child_ext[1]))?,
+            center_out2: self.mapped_center2(t.off, t.ext)?,
+            child_center2: doubled_center(t.child_off, t.child_ext)?,
+            scale: [
+                self.scale[0].compose(t.ext[0], t.child_ext[0])?,
+                self.scale[1].compose(t.ext[1], t.child_ext[1])?,
+            ],
+            ortho: self.ortho.compose(inner_ortho),
         })
     }
 }
@@ -1185,12 +1270,12 @@ fn group_parts(
     parts: &mut Vec<(Length, Length, Floating)>,
 ) {
     let doc = reader.doc;
-    warn_of_group_transform(reader, group);
     for child in doc.child_elements(group) {
         let t = xfrm(reader, child);
         // A part whose place, size or map does not fit is left out with a warning.
         if is_shape_element(doc, child, "grpSp") || is_shape_element(doc, child, "wgp") {
-            match map.inner(&t) {
+            let inner_ortho = read_group_ortho(reader, child);
+            match map.inner(&t, inner_ortho) {
                 Some(inner) => group_parts(reader, child, inner, parts),
                 None => reader.drawing_skipped(Drawing::Shape, Reason::OutOfRange),
             }
@@ -1215,11 +1300,12 @@ fn group_parts(
             ..Floating::in_part(reader.part())
         };
         if kind == Drawing::Shape {
-            read_shape(reader, child, &mut part);
+            read_shape_with_ortho(reader, child, map.ortho, &mut part);
             parts.push((left, top, part));
         } else {
             let frame = Edges::sized(part.width, part.height);
-            if let Some(picture) = Picture::from_pic(reader, child, frame) {
+            if let Some(mut picture) = Picture::from_pic(reader, child, frame) {
+                picture.compose_outer_turn(map.ortho.0);
                 part.picture = Some(picture);
                 parts.push((left, top, part));
             }
@@ -1227,29 +1313,29 @@ fn group_parts(
     }
 }
 
-/// Keeps the warning of what the **group transform** of the drawing group `group`, the
-/// `a:xfrm` of its `wpg:grpSpPr` (ECMA-376 Part 1, 20.1.7.5), holds that F-Office does not
-/// draw: a turn other than none, at any angle (`rot`), a flip (`flipH`, `flipV`) or both. Word
-/// turns and flips the whole group about its center; F-Office draws the parts upright and
-/// unflipped, at their places before the turn. A `rot` that does not read counts as missing,
-/// with a warning.
-fn warn_of_group_transform(reader: &mut PartReader, group: NodeId) {
+/// Reads the orthogonal group transform (`flipH`, `flipV`, and whole quarter-turn `rot`) of
+/// `group`'s `wpg:grpSpPr/a:xfrm`. Warns on [`crate::Feature::GroupTransform`] when `rot` is not a
+/// whole quarter turn (drawn upright while keeping any flip). A `rot` that does not read counts
+/// as missing, with a warning.
+fn read_group_ortho(reader: &mut PartReader, group: NodeId) -> Ortho {
     let doc = reader.doc;
     let Some(xfrm) =
         shape_child(doc, group, "grpSpPr").and_then(|props| doc.child(props, A, "xfrm"))
     else {
-        return;
+        return Ortho::IDENTITY;
     };
     let rotation = reader
         .or_missing_in(xfrm, (None, "rot"), f_office_drawingml::integer)
         .unwrap_or(0);
-    let flipped = ["flipH", "flipV"].into_iter().any(|name| {
+    let flip = ["flipH", "flipV"].map(|name| {
         doc.attribute(xfrm, None, name)
             .is_some_and(f_office_drawingml::boolean)
     });
-    if let Some(transform) = GroupTransform::of(quarter_turns(rotation) != Some(0), flipped) {
-        reader.feature_not_supported(crate::Feature::GroupTransform(transform));
-    }
+    let quarters = quarter_turns(rotation).unwrap_or_else(|| {
+        reader.feature_not_supported(crate::Feature::GroupTransform(GroupTransform::Turn));
+        0
+    });
+    Ortho::from_xfrm(quarters, flip)
 }
 
 /// Keeps the warning that the child `child` of a drawing group, which [`group_parts`] does not
@@ -2131,5 +2217,52 @@ mod tests {
             None
         );
         assert_eq!(shape(r#"<a:fontRef idx="minor"/>"#), None);
+    }
+
+    #[test]
+    fn composes_group_flips_and_quarter_turns_on_children_and_nested_groups() {
+        // flipH composed with (rot=90 * flipV) cancels the two reflections to pure rot=90.
+        let flip_h = super::Ortho::from_xfrm(0, [true, false]);
+        let inner = super::Ortho::from_xfrm(1, [false, true]);
+        assert_eq!(
+            flip_h.compose(inner),
+            super::Ortho::from_xfrm(1, [false, false])
+        );
+        // A 120x60 pt group rotated 90 deg CW rotates a child rect at (6, 6, 26, 20) to center
+        // (74, -11) with unrotated box (61, -21, 26, 20) and 90 deg CW look rotation.
+        let pt = 12_700_i64;
+        let group = anchor(&format!(
+            concat!(
+                r#"<wp:anchor><wp:extent cx="{w}" cy="{h}"/><a:graphic><a:graphicData>"#,
+                r#"<wpg:wgp><wpg:grpSpPr><a:xfrm rot="5400000">"#,
+                r#"<a:off x="0" y="0"/><a:ext cx="{w}" cy="{h}"/>"#,
+                r#"<a:chOff x="0" y="0"/><a:chExt cx="{w}" cy="{h}"/>"#,
+                r#"</a:xfrm></wpg:grpSpPr>"#,
+                r#"<wps:wsp><wps:spPr><a:xfrm><a:off x="{cx}" y="{cy}"/><a:ext cx="{cw}" cy="{ch}"/></a:xfrm>"#,
+                r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr></wps:wsp>"#,
+                r#"</wpg:wgp></a:graphicData></a:graphic></wp:anchor>"#,
+            ),
+            w = 120 * pt,
+            h = 60 * pt,
+            cx = 6 * pt,
+            cy = 6 * pt,
+            cw = 26 * pt,
+            ch = 20 * pt,
+        ));
+        assert_eq!(group.parts.len(), 1);
+        let (left, top, ref part) = group.parts[0];
+        assert_eq!(
+            (left, top, part.width, part.height),
+            (
+                Length::from_points(61).unwrap(),
+                Length::from_points(-21).unwrap(),
+                Length::from_points(26).unwrap(),
+                Length::from_points(20).unwrap(),
+            )
+        );
+        assert_eq!(
+            part.look.as_ref().and_then(super::ShapeLook::quarter_turns),
+            Some(1)
+        );
     }
 }

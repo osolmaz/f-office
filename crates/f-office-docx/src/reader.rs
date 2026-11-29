@@ -156,6 +156,8 @@ pub(crate) struct PartReader<'d> {
     /// The document's styles, for a part of a document read after them; `None` for the
     /// styles part itself, the parts before it and other readers.
     styles: Option<&'d Styles>,
+    /// Whether display fractions step down in size (`m:mathPr/m:smallFrac`).
+    small_frac: crate::props::SmallFractions,
 }
 
 impl<'d> PartReader<'d> {
@@ -186,7 +188,22 @@ impl<'d> PartReader<'d> {
             scheme: SchemeColors::default(),
             shape_types: OnceCell::new(),
             styles: None,
+            small_frac: crate::props::SmallFractions::Off,
         }
+    }
+
+    /// Sets whether display fractions step down in size (`m:mathPr/m:smallFrac`).
+    pub(crate) const fn with_small_frac(
+        mut self,
+        small_frac: crate::props::SmallFractions,
+    ) -> Self {
+        self.small_frac = small_frac;
+        self
+    }
+
+    /// Whether display fractions step down in size (`m:mathPr/m:smallFrac`).
+    pub(crate) const fn small_frac(&self) -> crate::props::SmallFractions {
+        self.small_frac
     }
 
     /// The VML shape type (`v:shapetype`) of the part whose `id` is `id`, wherever in the part

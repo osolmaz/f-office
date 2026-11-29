@@ -1014,6 +1014,36 @@ pub const CHART_STYLE_MARKER_LINES: i64 = 6;
 /// - unit: percent
 /// - status: measured
 pub const CHART_STYLE_SHADE_FLOOR: i64 = 30;
+/// The six base linear-light tint percentages of `dk1` that column-0 grayscale chart styles
+/// (`1, 17, 25` and `c14:style` `101, 117, 125`) cycle across items before applying the
+/// style lightness ramp ([`CHART_STYLE_SHADE_FLOOR`]).
+///
+/// - unit: percent
+/// - status: measured
+pub const CHART_STYLE_DARK_TINTS: [i64; 6] = [88, 55, 78, 92, 70, 30];
+/// The gallery rows (`(style - 1) / CHART_STYLE_COLUMNS`) that render with flat solid fills
+/// and no bar outlines or dark background: row 0 (`1..=8`), row 2 (`17..=24`), and row 3
+/// (`25..=32`).
+///
+/// - unit: gallery row
+/// - status: measured
+pub const CHART_STYLE_FLAT_ROWS: [u32; 3] = [0, 2, 3];
+/// The number of columns per row in the Office chart style gallery (column 0 monochrome `dk1`,
+/// column 1 colorful accents, columns 2..7 monochrome accents 1..6).
+///
+/// - unit: columns
+/// - status: specified
+pub const CHART_STYLE_COLUMNS: u32 = 8;
+/// The highest ECMA-376 chart style index (`ST_Style`, `1..=48`, Part 1, 21.2.3.43).
+///
+/// - unit: style index
+/// - status: specified
+pub const CHART_STYLE_MAX: u32 = 48;
+/// The offset added to `1..=48` by Office 2010 `<c14:style>` (`101..=148`).
+///
+/// - unit: style index offset
+/// - status: specified
+pub const CHART_STYLE_C14_OFFSET: u32 = 100;
 /// How much of each channel, in linear light, the style look of chart style 2 keeps of the
 /// text color (`tx1`) for a gridline, an axis line or the chart area's outline without
 /// properties, the rest mixed with white: 75 %, before the modifiers of the theme's first line
@@ -2359,6 +2389,13 @@ pub const VML_WRAP_DISTANCE: Length = points(9);
 /// - unit: 100,000ths
 /// - status: specified
 pub const VML_ARC_SIZE: i64 = 20_000;
+
+/// The default `coordsize` of a VML group (`v:group`) across and down when `coordsize` gives
+/// none (ECMA-376 Part 4, 14.1.2.7).
+///
+/// - unit: group coordinates
+/// - status: specified
+pub const VML_GROUP_COORDINATES: i64 = 1_000;
 
 /// The width of a VML shape's line when `strokeweight` gives none: 0.75 pt (ECMA-376 Part 4,
 /// 14.1.2.19).

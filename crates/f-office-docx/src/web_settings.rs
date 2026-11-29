@@ -93,6 +93,7 @@ impl<'p> HtmlDivs<'p> {
                 notes: None,
                 colors: f_office_drawingml::color::SchemeColors::default(),
                 styles: None,
+                small_frac: crate::props::SmallFractions::Off,
             };
             parts::read(package, role, &mut reading, shaping).map(|divs| (divs, warnings))
         })

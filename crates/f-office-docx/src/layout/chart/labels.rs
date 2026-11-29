@@ -12,10 +12,12 @@ use f_office_paint::{Glyph, GlyphRun, Item, Rgb};
 use f_office_units::{Edges, Length};
 
 use super::bars::{BarSpans, stacked_line_values};
-use super::{Across, BarDirection, Clusters, LabelLines, ValueAxis, chart_props, marker_size};
+use super::{
+    Across, BarDirection, Clusters, LabelLines, ONE, ValueAxis, chart_props, marker_size, share,
+};
 use crate::chart::{
     Columns, DataLabelPosition, DataLabelText, Decimal, LabelFormat, LabelPiece, LineLook,
-    SeriesLabels,
+    PointLabelLayout, PointLabelOverride, SecondaryValueAxis, SeriesLabels,
 };
 use crate::layout::Layout;
 use crate::params::{CHART_DATA_LABEL_GAP, CHART_LINE_DATA_LABEL_MARKER_MIN};
@@ -30,7 +32,7 @@ impl Layout<'_> {
     pub(super) fn axis_labels(
         &mut self,
         chart: &Columns,
-        (axis, across): (&ValueAxis, Across<'_>),
+        (axis, secondary, across): (&ValueAxis, Option<&ValueAxis>, Across<'_>),
         (plot, crossing, frame): (Edges<Length>, Length, Edges<Length>),
     ) -> (Vec<Item>, bool) {
         let (Some(lines), Some(value_lines)) = (self.label_lines(chart), self.value_lines(chart))
@@ -38,6 +40,12 @@ impl Layout<'_> {
             return (Vec::new(), false);
         };
         let (mut items, mut all) = self.shown_value_labels(chart, axis, plot, value_lines);
+        if let (Some(sec), Some(sec_axis)) = (chart.secondary_axis.as_deref(), secondary) {
+            let (sec_items, sec_all) =
+                self.shown_secondary_value_labels(chart, sec, sec_axis, plot);
+            items.extend(sec_items);
+            all &= sec_all;
+        }
         if chart.axis_forms.category_hidden {
             return (items, all);
         }
@@ -80,6 +88,39 @@ impl Layout<'_> {
         (labels, all)
     }
 
+    /// Left-aligned labels of a combination chart's secondary right value axis, starting one label
+    /// gap right of `plot.right`.
+    fn shown_secondary_value_labels(
+        &mut self,
+        chart: &Columns,
+        sec: &SecondaryValueAxis,
+        axis: &ValueAxis,
+        plot: Edges<Length>,
+    ) -> (Vec<Item>, bool) {
+        if sec.labels_hidden {
+            return (Vec::new(), true);
+        }
+        let props = chart_props(chart, sec.label_size);
+        let Some(lines) = self.lines_of(&props) else {
+            return (Vec::new(), false);
+        };
+        let (Some(gap), Some(down)) = (lines.label_gap(), lines.value_baseline()) else {
+            return (Vec::new(), false);
+        };
+        let color = self.label_color(sec.label_fill.as_ref());
+        let x = plot.right + gap;
+        let labels: Vec<Item> = axis
+            .labels()
+            .filter_map(|value| {
+                let (shaped, own) = self.written_text(&props, (&sec.format, value))?;
+                let y = axis.along((plot.bottom, plot.top), value)?;
+                shaped.item(x, y + down, own.unwrap_or(color))
+            })
+            .collect();
+        let all = labels.len() == axis.labels().count();
+        (labels, all)
+    }
+
     /// One label for each value of the axis' labels, in the chart's label format
     /// ([`Columns::value_format`]), none when the target does not write it: it starts its width
     /// at the label size before the labels' gap before the plot area, and its baseline lies
@@ -112,6 +153,26 @@ impl Layout<'_> {
             .collect()
     }
 
+    /// Shapes one resolved data label, computes its automatic place through `auto_place`,
+    /// applies any per-point manual layout, and pushes its painted text items into `items`.
+    fn push_resolved_label(
+        &mut self,
+        items: &mut Vec<Item>,
+        (labels, point): (&DataLabelText, &LabelPoint<'_>),
+        (layout, frame): (PointLabelLayout, Edges<Length>),
+        auto_place: impl FnOnce(Length, i64, LabelLines) -> Option<(Length, Length)>,
+    ) -> Option<()> {
+        let props = data_label_props(labels);
+        let lines = self.lines_of(&props)?;
+        let color = self.label_color(labels.fill.as_ref());
+        let shaped = self.data_label_lines(&props, labels, point)?;
+        let max_width = shaped.iter().map(|(t, _)| t.width()).max()?;
+        let line_count = i64::try_from(shaped.len()).ok()?;
+        let placed = auto_place(max_width, line_count, lines)?;
+        let place = apply_point_layout(placed, layout, frame, (labels.insets, lines))?;
+        push_label_lines(items, shaped, place, (max_width, lines.single_line), color)
+    }
+
     /// The data labels of the series of a bar or column chart whose data labels show their
     /// values ([`SeriesLabels::Values`]): at the outer end of each bar for a clustered chart
     /// ([`data_label_place`]), and centered inside each bar segment for a stacked or
@@ -123,33 +184,49 @@ impl Layout<'_> {
         chart: &Columns,
         (gap, overlap): (i64, i64),
         (axis, direction): (&ValueAxis, BarDirection),
-        plot: Edges<Length>,
+        (plot, frame): (Edges<Length>, Edges<Length>),
     ) -> Option<Vec<Item>> {
         let clusters = Clusters::of(chart, (gap, overlap), direction.run(plot))?;
         let spans = BarSpans::of(chart)?;
         let half = clusters.thickness.div_toward_zero(2);
         let mut items = Vec::new();
         for (index, one) in (0_i64..).zip(chart.bar_series()) {
-            let SeriesLabels::Values(labels) = &one.labels else {
+            let SeriesLabels::Values(series_labels) = &one.labels else {
                 continue;
             };
-            let props = data_label_props(labels);
-            let lines = self.lines_of(&props)?;
-            let color = self.label_color(labels.fill.as_ref());
             for (category, value) in (0_i64..).zip(&one.values) {
                 let Some(value) = *value else {
                     continue;
                 };
+                let cat_idx = usize::try_from(category).ok()?;
+                let Some((labels, rich_lines, layout)) =
+                    resolve_point_label(series_labels, cat_idx)
+                else {
+                    continue;
+                };
                 let start = direction.at(plot, clusters.start((category, index))?);
-                let (text, own) = self.written_text(&props, (&labels.format, value))?;
-                let (x, baseline) = bar_data_label_place(
-                    (axis, direction, plot),
-                    (start, half),
-                    (&spans, index, category, value),
-                    (labels.position, text.width()),
-                    (labels.insets, lines),
+                let point = LabelPoint {
+                    series_name: one.name.as_deref(),
+                    category_name: category_name_at(chart, cat_idx),
+                    category_index: cat_idx,
+                    value,
+                    percent: None,
+                    rich_lines,
+                };
+                self.push_resolved_label(
+                    &mut items,
+                    (labels, &point),
+                    (layout, frame),
+                    |max_width, line_count, lines| {
+                        bar_data_label_place(
+                            (axis, direction, plot),
+                            (start, half),
+                            (&spans, index, category, value),
+                            (labels.position, max_width, line_count),
+                            (labels.insets, lines),
+                        )
+                    },
                 )?;
-                items.push(text.item(x, baseline, own.unwrap_or(color))?);
             }
         }
         Some(items)
@@ -164,18 +241,15 @@ impl Layout<'_> {
         chart: &Columns,
         looks: &[LineLook],
         axis: &ValueAxis,
-        plot: Edges<Length>,
+        (plot, frame): (Edges<Length>, Edges<Length>),
     ) -> Option<Vec<Item>> {
         let stacked = stacked_line_values(chart)?;
         let offset = chart.bar_series().len();
         let mut items = Vec::new();
         for (index, (one, look)) in chart.line_series().iter().zip(looks).enumerate() {
-            let SeriesLabels::Values(labels) = &one.labels else {
+            let SeriesLabels::Values(series_labels) = &one.labels else {
                 continue;
             };
-            let props = data_label_props(labels);
-            let lines = self.lines_of(&props)?;
-            let color = self.label_color(labels.fill.as_ref());
             let clearance = line_label_clearance(look, &self.shaper.theme().shapes);
             let plotted = stacked
                 .get(index)
@@ -186,20 +260,68 @@ impl Layout<'_> {
                 let (Some(value), Some(place_value)) = (*value, *place_value) else {
                     continue;
                 };
+                let cat_idx = usize::try_from(category).ok()?;
+                let Some((labels, rich_lines, layout)) =
+                    resolve_point_label(series_labels, cat_idx)
+                else {
+                    continue;
+                };
                 let (_, x) =
                     self.point_across(chart, Across::Bands, plot, (offset + index, category))?;
                 let y = axis.along((plot.bottom, plot.top), place_value)?;
-                let (text, own) = self.written_text(&props, (&labels.format, value))?;
-                let (lx, baseline) = line_data_label_place(
-                    (x, y),
-                    (labels.position, clearance),
-                    text.width(),
-                    (labels.insets, lines),
+                let point = LabelPoint {
+                    series_name: one.name.as_deref(),
+                    category_name: category_name_at(chart, cat_idx),
+                    category_index: cat_idx,
+                    value,
+                    percent: None,
+                    rich_lines,
+                };
+                self.push_resolved_label(
+                    &mut items,
+                    (labels, &point),
+                    (layout, frame),
+                    |max_width, line_count, lines| {
+                        line_data_label_place(
+                            (x, y),
+                            (labels.position, clearance),
+                            (max_width, line_count),
+                            (labels.insets, lines),
+                        )
+                    },
                 )?;
-                items.push(text.item(lx, baseline, own.unwrap_or(color))?);
             }
         }
         Some(items)
+    }
+
+    /// Shapes one point's data label into one or more lines according to `point.rich_lines` or
+    /// `labels.parts`.
+    pub(super) fn data_label_lines(
+        &mut self,
+        props: &RunProps,
+        labels: &DataLabelText,
+        point: &LabelPoint<'_>,
+    ) -> Option<Vec<(ChartText, Option<Rgb>)>> {
+        if let Some(rich) = point.rich_lines {
+            let mut shaped = Vec::with_capacity(rich.len());
+            for line in rich {
+                shaped.push((self.chart_text(props, line)?, None));
+            }
+            return (!shaped.is_empty()).then_some(shaped);
+        }
+        if labels.parts.is_value_only() {
+            return Some(vec![
+                self.written_text(props, (&labels.format, point.value))?,
+            ]);
+        }
+        let (joined, own_color) = format_label_parts(labels, point)?;
+        let mut shaped = Vec::new();
+        for raw_line in joined.split('\n') {
+            let line = raw_line.trim_end_matches('\r');
+            shaped.push((self.chart_text(props, line)?, own_color));
+        }
+        (!shaped.is_empty()).then_some(shaped)
     }
 
     /// The color of a label's text: its fill, or black for the automatic color.
@@ -320,15 +442,141 @@ fn line_label_clearance(look: &LineLook, theme: &f_office_drawingml::theme::Shap
     diameter.div_toward_zero(2) + CHART_DATA_LABEL_GAP
 }
 
+/// Context of one data point used to build multi-part or custom rich-text data label lines.
+pub(super) struct LabelPoint<'a> {
+    pub(super) series_name: Option<&'a str>,
+    pub(super) category_name: Option<&'a str>,
+    pub(super) category_index: usize,
+    pub(super) value: Decimal,
+    pub(super) percent: Option<String>,
+    pub(super) rich_lines: Option<&'a [String]>,
+}
+
+/// Resolves the effective label specification, optional rich-text lines, and manual layout for
+/// point `index`, returning `None` if this point's label is deleted or hidden.
+pub(super) fn resolve_point_label(
+    labels: &DataLabelText,
+    index: usize,
+) -> Option<(&DataLabelText, Option<&[String]>, PointLabelLayout)> {
+    if let Some((_, over)) = labels.point_overrides.iter().find(|(i, _)| *i == index) {
+        return match over {
+            PointLabelOverride::Deleted => None,
+            PointLabelOverride::Custom(spec) => {
+                Some((&spec.label, spec.rich_lines.as_deref(), spec.layout))
+            }
+        };
+    }
+    labels
+        .show_default
+        .then_some((labels, None, PointLabelLayout::Automatic))
+}
+
+/// Applies a per-point manual layout (`Offset` or `Edge`) in chart-frame fractions to the
+/// automatic `(box_x, top_baseline)` text anchor.
+pub(super) fn apply_point_layout(
+    (box_x, top_baseline): (Length, Length),
+    layout: PointLabelLayout,
+    frame: Edges<Length>,
+    (insets, lines): (Edges<Length>, LabelLines),
+) -> Option<(Length, Length)> {
+    let frame_w = frame.right - frame.left;
+    let frame_h = frame.bottom - frame.top;
+    match layout {
+        PointLabelLayout::Automatic => Some((box_x, top_baseline)),
+        PointLabelLayout::Offset { dx, dy } => Some((
+            box_x + share(frame_w, dx, ONE)?,
+            top_baseline + share(frame_h, dy, ONE)?,
+        )),
+        PointLabelLayout::Edge { x, y } => Some((
+            frame.left + share(frame_w, x, ONE)? + insets.left,
+            frame.top + share(frame_h, y, ONE)? + insets.top + lines.single_top,
+        )),
+    }
+}
+
+/// Returns the cached category name at `index`, if present.
+pub(super) fn category_name_at(chart: &Columns, index: usize) -> Option<&str> {
+    chart
+        .category_names
+        .as_deref()
+        .and_then(|names| names.get(index))
+        .map(String::as_str)
+}
+
+/// Formats `value` through `format` into a plain string (each blank as one space) and its
+/// optional section color.
+pub(super) fn written_plain_text(
+    format: &LabelFormat,
+    value: Decimal,
+) -> Option<(String, Option<Rgb>)> {
+    let written = format.write(value)?;
+    let mut text = String::new();
+    for piece in &written.pieces {
+        match piece {
+            LabelPiece::Blank(_) => text.push(' '),
+            LabelPiece::Text(part) => text.push_str(part),
+        }
+    }
+    Some((text, written.color))
+}
+
+/// Joins the enabled label parts for `point` in OOXML order (`serName`, `catName`, `val`,
+/// `percent`) using `labels.parts.effective_separator()`.
+fn format_label_parts(
+    labels: &DataLabelText,
+    point: &LabelPoint<'_>,
+) -> Option<(String, Option<Rgb>)> {
+    let parts_cfg = &labels.parts;
+    let mut pieces = Vec::new();
+    let mut own_color = None;
+    if parts_cfg.show_ser_name {
+        pieces.push(point.series_name?.to_owned());
+    }
+    if parts_cfg.show_cat_name {
+        let cat = point
+            .category_name
+            .map_or_else(|| (point.category_index + 1).to_string(), str::to_owned);
+        pieces.push(cat);
+    }
+    if parts_cfg.show_val {
+        let (val_text, color) = written_plain_text(&labels.format, point.value)?;
+        own_color = color;
+        pieces.push(val_text);
+    }
+    if parts_cfg.percent.is_shown() {
+        pieces.push(point.percent.clone()?);
+    }
+    (!pieces.is_empty()).then(|| (pieces.join(parts_cfg.effective_separator()), own_color))
+}
+
+/// Emits one glyph run per line in `shaped`, horizontally centered inside `max_width` starting at
+/// `box_x` and stepping downward by `single_line` from `top_baseline`.
+pub(super) fn push_label_lines(
+    items: &mut Vec<Item>,
+    shaped: Vec<(ChartText, Option<Rgb>)>,
+    (box_x, top_baseline): (Length, Length),
+    (max_width, single_line): (Length, Length),
+    color: Rgb,
+) -> Option<()> {
+    for (line_idx, (text, own)) in (0_i64..).zip(shaped) {
+        let x = box_x + (max_width - text.width()).div_toward_zero(2);
+        let baseline = top_baseline + single_line.checked_mul(line_idx)?;
+        items.push(text.item(x, baseline, own.unwrap_or(color))?);
+    }
+    Some(())
+}
+
 /// Places one line point's data label relative to `(x, y)` at `position` (`Default` = `Right`).
 fn line_data_label_place(
     (x, y): (Length, Length),
     (position, clearance): (DataLabelPosition, Length),
-    width: Length,
+    (width, line_count): (Length, i64),
     (insets, lines): (Edges<Length>, LabelLines),
 ) -> Option<(Length, Length)> {
+    let text_height = lines.single_line.checked_mul(line_count)?;
+    let extra_height = lines.single_line.checked_mul(line_count - 1)?;
     let x_room = insets.left + width + insets.right;
-    let y_room = insets.top + lines.single_line + insets.bottom;
+    let y_room = insets.top + text_height + insets.bottom;
     let center_x = x - x_room.div_toward_zero(2) + insets.left;
     let center_y = y - y_room.div_toward_zero(2) + insets.top + lines.single_top;
     let place = match position {
@@ -339,7 +587,7 @@ fn line_data_label_place(
         DataLabelPosition::Left => (x - clearance - insets.right - width, center_y),
         DataLabelPosition::Top => (
             center_x,
-            y - clearance - insets.top - (lines.line - lines.top),
+            y - clearance - insets.top - (lines.line - lines.top) - extra_height,
         ),
         DataLabelPosition::Bottom => (center_x, y + clearance + insets.top + lines.single_top),
         _ => return None,
@@ -353,7 +601,7 @@ fn bar_data_label_place(
     (axis, direction, plot): (&ValueAxis, BarDirection, Edges<Length>),
     bar_run: (Length, Length),
     (spans, series, category, value): (&BarSpans, i64, i64, Decimal),
-    (position, width): (DataLabelPosition, Length),
+    (position, width, line_count): (DataLabelPosition, Length, i64),
     box_look: (Edges<Length>, LabelLines),
 ) -> Option<(Length, Length)> {
     let (from, to, resolved) = match spans {
@@ -384,18 +632,30 @@ fn bar_data_label_place(
     let to_px = axis.along(span, to)?;
     let beyond = to >= from;
     let place = match resolved {
-        DataLabelPosition::OutsideEnd => {
-            data_label_place(direction, bar_run, (to_px, beyond), width, box_look)
-        }
-        DataLabelPosition::InsideEnd => {
-            data_label_place(direction, bar_run, (to_px, !beyond), width, box_look)
-        }
-        DataLabelPosition::InsideBase => {
-            data_label_place(direction, bar_run, (from_px, beyond), width, box_look)
-        }
+        DataLabelPosition::OutsideEnd => data_label_place(
+            direction,
+            bar_run,
+            (to_px, beyond),
+            (width, line_count),
+            box_look,
+        )?,
+        DataLabelPosition::InsideEnd => data_label_place(
+            direction,
+            bar_run,
+            (to_px, !beyond),
+            (width, line_count),
+            box_look,
+        )?,
+        DataLabelPosition::InsideBase => data_label_place(
+            direction,
+            bar_run,
+            (from_px, beyond),
+            (width, line_count),
+            box_look,
+        )?,
         DataLabelPosition::Center => {
             let value_mid = from_px + (to_px - from_px).div_toward_zero(2);
-            centered_data_label_place(direction, bar_run, value_mid, width, box_look)
+            centered_data_label_place(direction, bar_run, value_mid, (width, line_count), box_look)?
         }
         _ => return None,
     };
@@ -409,19 +669,19 @@ fn centered_data_label_place(
     direction: BarDirection,
     (start, half): (Length, Length),
     value_mid: Length,
-    width: Length,
+    (width, line_count): (Length, i64),
     (insets, lines): (Edges<Length>, LabelLines),
-) -> (Length, Length) {
+) -> Option<(Length, Length)> {
     let (mid_x, mid_y) = match direction {
         BarDirection::Up => (start + half, value_mid),
         BarDirection::Right => (value_mid, start - half),
     };
     let x_room = insets.left + width + insets.right;
-    let y_room = insets.top + lines.single_line + insets.bottom;
-    (
+    let y_room = insets.top + lines.single_line.checked_mul(line_count)? + insets.bottom;
+    Some((
         mid_x - x_room.div_toward_zero(2) + insets.left,
         mid_y - y_room.div_toward_zero(2) + insets.top + lines.single_top,
-    )
+    ))
 }
 
 /// Where the text of a bar's data label starts and where its baseline lies, for a bar that
@@ -444,15 +704,16 @@ fn data_label_place(
     direction: BarDirection,
     (start, half): (Length, Length),
     (end, beyond): (Length, bool),
-    width: Length,
+    (width, line_count): (Length, i64),
     (insets, lines): (Edges<Length>, LabelLines),
-) -> (Length, Length) {
-    match direction {
+) -> Option<(Length, Length)> {
+    let place = match direction {
         BarDirection::Up => {
             let room = insets.left + width + insets.right;
             let x = start + half - room.div_toward_zero(2) + insets.left;
+            let extra = lines.single_line.checked_mul(line_count - 1)?;
             let baseline = if beyond {
-                end - CHART_DATA_LABEL_GAP - insets.top - (lines.line - lines.top)
+                end - CHART_DATA_LABEL_GAP - insets.top - (lines.line - lines.top) - extra
             } else {
                 end + CHART_DATA_LABEL_GAP + insets.top + lines.single_top
             };
@@ -464,14 +725,15 @@ fn data_label_place(
             } else {
                 end - CHART_DATA_LABEL_GAP - insets.right - width
             };
-            let room = insets.top + lines.single_line + insets.bottom;
+            let room = insets.top + lines.single_line.checked_mul(line_count)? + insets.bottom;
             let middle = start - half;
             (
                 x,
                 middle - room.div_toward_zero(2) + insets.top + lines.single_top,
             )
         }
-    }
+    };
+    Some(place)
 }
 
 /// A chart text shaped in one face ([`Layout::chart_text`]).

@@ -13,7 +13,30 @@ use crate::styles::{
     EastAsianCharset, EntryScript, FontClass, FontEntry, FontTable, PunctuationKerning,
     SpaceBalance, Theme,
 };
-use crate::{ChosenFace, Fonts};
+use crate::{ChosenFace, FaceMetrics, Fonts};
+
+/// Replaces the vertical line-height fields of `dst` with those of the math font `src`, scaled
+/// to `dst.units_per_em`, so a non-Cambria alphanumeric glyph inside an equation keeps the math
+/// font's line metrics.
+fn apply_math_line_metrics(dst: &mut FaceMetrics, src: FaceMetrics) {
+    let dst_em = i64::from(dst.units_per_em.max(1));
+    let src_em = i64::from(src.units_per_em.max(1));
+    let signed = |v: i16| {
+        let scaled = f_office_units::div_round(i64::from(v) * dst_em, src_em);
+        i16::try_from(scaled).unwrap_or(v)
+    };
+    let unsigned = |v: u16| {
+        let scaled = f_office_units::div_round(i64::from(v) * dst_em, src_em);
+        u16::try_from(scaled.max(0)).unwrap_or(v)
+    };
+    dst.hhea_ascender = signed(src.hhea_ascender);
+    dst.hhea_descender = signed(src.hhea_descender);
+    dst.hhea_line_gap = signed(src.hhea_line_gap);
+    dst.descent = unsigned(src.descent);
+    dst.line_top = unsigned(src.line_top);
+    dst.script_top = unsigned(src.script_top);
+    dst.east_asian = false;
+}
 
 /// The font that text falls back to when neither its font nor the theme font is available.
 const LAST_RESORT: FamilyName = FamilyName::from_static("Times New Roman");
@@ -221,7 +244,7 @@ mod symbol_table;
 #[cfg(test)]
 mod tests;
 
-pub use accent::{AccentBase, AccentLengths};
+pub use accent::{AccentBase, AccentLengths, StretchStackLengths};
 pub use bar::BarLengths;
 use decisions::Invisible;
 pub(crate) use decisions::StandInLines;
@@ -238,9 +261,9 @@ pub(crate) fn is_selector(glyph: &Glyph) -> bool {
     )
 }
 pub use face::{
-    DrawnShadow, DrawnTextFill, Face, FaceIndex, Faces, FontSide, Glyph, LeftOutBefore, LineSizing,
-    MathFace, MathRoom, RunDirection, RunLines, ShadowForm, ShadowRoom, SpaceKind, Standing,
-    TextPlace,
+    DrawnGlow, DrawnShadow, DrawnTextFill, Face, FaceIndex, Faces, FontSide, Glyph, LeftOutBefore,
+    LineSizing, MathFace, MathRoom, RunDirection, RunLines, ShadowForm, ShadowRoom, SpaceKind,
+    Standing, TextPlace,
 };
 use look::{
     Edges, ScriptMove, ScriptScale, background, color, full_size, hold_math_spaces, kerned,
@@ -277,6 +300,9 @@ struct RunFaces {
     /// The characters that the run's East Asian hint moves into the East Asian slot, or `None`
     /// when it moves none.
     hinted: Option<HintedSet>,
+    /// The upright math font face (`Cambria Math`) for operators, delimiters, punctuation,
+    /// spaces, and alphanumeric characters that a math run's own non-Cambria font lacks.
+    math_fallback: Option<FaceIndex>,
 }
 
 /// The faces that the characters of each [`SplitClass`] take in a run that splits, each `None`
@@ -613,20 +639,16 @@ impl<'a> Shaper<'a> {
         self.kern_glyph(glyph, size.div_toward_zero(2) - glyph.advance);
     }
 
-    /// Whether the target draws the shadow of the text of a run with `props`, so that the run
-    /// shows no unsupported shadow: [`ShaperSettings::drawn_shadow`] gives one, whose size
-    /// moves it but does not decide whether it is drawn.
-    pub(crate) fn draws_shadow(&self, props: &RunProps) -> bool {
-        props.shadow.is_some_and(|shadow| {
-            (self.settings)
-                .drawn_shadow(
-                    shadow,
-                    outline(props),
-                    shadow::scaled_run(props),
-                    Length::ZERO,
-                )
-                .is_some()
-        })
+    /// Whether the target draws the shadow and/or glow of a run with `props`, so that the run
+    /// shows no unsupported warning for the drawn effects.
+    pub(crate) fn draws_shadow_and_glow(&self, props: &RunProps) -> (bool, bool) {
+        let (shadow, glow) = (self.settings).drawn_text_effects(
+            (props.shadow, props.glow),
+            outline(props),
+            shadow::scaled_run(props),
+            Length::ZERO,
+        );
+        (shadow.is_some(), glow.is_some())
     }
 
     /// Every face used so far, at the face indices that glyphs and the pieces of lines name.
@@ -729,7 +751,7 @@ impl<'a> Shaper<'a> {
         if moved.math.in_fraction {
             moved.raised += by;
         }
-        self.intern(moved)
+        self.intern(&moved)
     }
 
     /// The face `face` raised by `by`, or lowered when it is negative, as [`Self::moved`] moves
@@ -747,7 +769,26 @@ impl<'a> Shaper<'a> {
                 leading: moved.scale(i64::from(limits.math_leading)),
             };
         }
-        self.intern(moved)
+        self.intern(&moved)
+    }
+
+    /// As [`Self::lifted`], but with `leading` as the room above the lifted ink (the equation's
+    /// `MathLeading` at the enclosing size rather than the script's size).
+    pub fn lifted_with_leading(
+        &mut self,
+        face: FaceIndex,
+        by: Length,
+        leading: Length,
+    ) -> FaceIndex {
+        let Some(mut moved) = self.faces().get(face).copied() else {
+            return face;
+        };
+        moved.rise += by;
+        moved.raised += by;
+        if self.fonts.math_limits(moved.font).is_some() {
+            moved.math.room = MathRoom::Ink { leading };
+        }
+        self.intern(&moved)
     }
 
     /// The document's theme.
@@ -837,7 +878,7 @@ impl<'a> Shaper<'a> {
         let Some(&upright) = self.faces().get(face) else {
             return face;
         };
-        self.intern(Face {
+        self.intern(&Face {
             standing: Standing {
                 synthetic_italic: true,
                 ..upright.standing
@@ -911,6 +952,7 @@ impl<'a> Shaper<'a> {
             chosen.metrics.east_asian = false;
         }
         let font = chosen.font;
+        let (math_font, math_em) = self.math_metrics_for(slot, props, &mut chosen);
         let heights = |pels| self.fonts.device_heights(font, pels);
         let dot = self.settings.dot;
         let room = self.settings.single_line().east_asian_room(&chosen.metrics);
@@ -925,9 +967,8 @@ impl<'a> Shaper<'a> {
         );
         // A part of a fraction takes its line at its own size, raised or lowered with its text.
         let (size, rise, in_fraction) = if let Some(script) = props.math_script {
-            let em = i64::from(chosen.metrics.units_per_em.max(1));
-            let limit = |step, base| self.limit_shift(font, em, step, base);
-            let axis = |ch, size| self.axis_shift(font, em, ch, size);
+            let limit = |step, base| self.limit_shift(math_font, math_em, step, base);
+            let axis = |ch, size| self.axis_shift(math_font, math_em, ch, size);
             math_size_and_rise(props, script, dot, &limit, &axis)
         } else {
             let scale = self
@@ -951,6 +992,12 @@ impl<'a> Shaper<'a> {
             size
         };
         let (color, text_fill) = self.resolve_text_fill(props);
+        let (shadow, glow) = (self.settings).drawn_text_effects(
+            (props.shadow, props.glow),
+            outline(props),
+            shadow::scaled_run(props),
+            line_size,
+        );
         let face = Face {
             font: chosen.font,
             metrics: chosen.metrics,
@@ -974,28 +1021,17 @@ impl<'a> Shaper<'a> {
                     .math_script
                     .filter(|script| script.shifted_at(props.drawn_half_points()))
                     .and_then(|script| script.style().script_level()),
-                room: self.math_room(
-                    props,
-                    in_fraction,
-                    chosen.font,
-                    i64::from(chosen.metrics.units_per_em.max(1)),
-                ),
+                room: self.math_room(props, in_fraction, math_font, math_em),
                 phantom: props.phantom.unwrap_or(false),
             },
             outline: outline(props),
             text_fill,
             effect: props.effect.unwrap_or(false),
-            shadow_room: props.shadow.map_or_else(ShadowRoom::default, |shadow| {
-                self.settings.shadow_room(shadow, line_size)
-            }),
-            shadow: props.shadow.and_then(|shadow| {
-                self.settings.drawn_shadow(
-                    shadow,
-                    outline(props),
-                    shadow::scaled_run(props),
-                    line_size,
-                )
-            }),
+            shadow_room: self
+                .settings
+                .shadow_room(props.shadow, props.glow, line_size),
+            shadow,
+            glow,
             kerned: kerned(props),
             ligatures: self.settings.ligatures && props.ligatures.unwrap_or(false),
             scale: props.scale,
@@ -1005,7 +1041,51 @@ impl<'a> Shaper<'a> {
                 font: stand_in,
             },
         };
-        Some(self.intern(face))
+        Some(self.intern(&face))
+    }
+
+    /// Whether `slot` on `props` resolves to the default math font (`Cambria Math`) or has no
+    /// named family.
+    fn is_math_font_slot(&self, slot: Option<&FontRef>, props: &RunProps) -> bool {
+        self.asked_family(slot, props)
+            .map(FamilyName::new)
+            .is_none_or(|f| f.is(crate::math::MATH_FONT))
+    }
+
+    /// A copy of `props` asking for the upright regular math font (`Cambria Math`).
+    fn math_font_props(props: &RunProps) -> RunProps {
+        let font = FontRef::Name(crate::math::MATH_FONT.to_owned());
+        let mut plain = props.clone();
+        plain.font_ascii = Some(font.clone());
+        plain.font_hansi = Some(font);
+        plain.bold = Some(false);
+        plain.italic = Some(false);
+        plain
+    }
+
+    /// The `FontId` and em of the math font for `props`, replacing the vertical line-height
+    /// fields of `chosen.metrics` with the math font's when a math run draws in another font.
+    fn math_metrics_for(
+        &self,
+        slot: Option<&FontRef>,
+        props: &RunProps,
+        chosen: &mut ChosenFace,
+    ) -> (FontId, i64) {
+        if props.math == Some(true)
+            && !self.is_math_font_slot(slot, props)
+            && let Some((math_font, math_metrics)) = self.math_font_base(props)
+        {
+            apply_math_line_metrics(&mut chosen.metrics, math_metrics);
+            return (math_font, i64::from(math_metrics.units_per_em.max(1)));
+        }
+        (chosen.font, i64::from(chosen.metrics.units_per_em.max(1)))
+    }
+
+    /// The `FontId` and metrics of the upright math font for `props`, when available.
+    fn math_font_base(&self, props: &RunProps) -> Option<(FontId, FaceMetrics)> {
+        let plain = Self::math_font_props(props);
+        self.find(plain.font_ascii.as_ref(), &plain, Script::Latin)
+            .map(|(chosen, _)| (chosen.font, chosen.metrics))
     }
 
     /// The faces that a run's text takes: for ASCII and other characters, the same at the
@@ -1023,6 +1103,11 @@ impl<'a> Shaper<'a> {
         let complex = props.uses_complex_formatting() || text.chars().any(complex_script);
         let hinted = self.hinted_set(props);
         let east_asian = text.chars().any(|ch| takes_east_asian_face(ch, hinted));
+        let math_fallback = (props.math == Some(true)
+            && (!self.is_math_font_slot(font_slot(props, true), props)
+                || !self.is_math_font_slot(font_slot(props, false), props)))
+        .then(|| self.face(&Self::math_font_props(props), true))
+        .flatten();
         RunFaces {
             ascii: self.face(props, true),
             other: self.face(props, false),
@@ -1038,6 +1123,7 @@ impl<'a> Shaper<'a> {
                 .flatten(),
             split: self.split_faces(props, text),
             hinted,
+            math_fallback,
         }
     }
 
@@ -1197,7 +1283,7 @@ impl<'a> Shaper<'a> {
         if kerned(props) {
             self.kern(measured);
         }
-        self.correct_italics(measured);
+        self.correct_italics(measured, props.math == Some(true));
         self.embolden(measured);
         self.count_bold_units(measured);
         scale(measured, props.scale);
@@ -1638,14 +1724,14 @@ impl<'a> Shaper<'a> {
     /// an ordinary glyph of the slanted glyph's own font, such as a digit or `∞`; a delimiter,
     /// punctuation, an operator, a unary sign such as `¬` or a space keeps it. The first glyph
     /// of the next run is no such exception, as [`Self::correct_italic_at_join`] adds.
-    fn correct_italics(&self, glyphs: &mut [Glyph]) {
+    fn correct_italics(&self, glyphs: &mut [Glyph], math: bool) {
         let mut left: Option<usize> = None;
         for index in 0..glyphs.len() {
             let Some(right) = glyphs.get(index).copied().filter(|g| !g.part) else {
                 continue;
             };
             if let Some(left) = left.and_then(|at| glyphs.get_mut(at))
-                && !self.ordinary_in_font(left, &right)
+                && !(crate::math::ordinary(right.ch) && (math || self.same_font(left, &right)))
             {
                 self.correct_italic(left, &right);
             }
@@ -1656,19 +1742,18 @@ impl<'a> Shaper<'a> {
     /// Adds the italic correction that [`Self::correct_italics`] leaves out inside one run, when
     /// `right` is the first glyph of a run measured in one text with the run of `left`.
     pub fn correct_italic_at_join(&self, left: &mut Glyph, right: &Glyph) {
-        if self.ordinary_in_font(left, right) {
+        if crate::math::ordinary(right.ch) {
             self.correct_italic(left, right);
         }
     }
 
-    /// Whether `right` is an ordinary glyph in the font of `left`, at any size.
-    fn ordinary_in_font(&self, left: &Glyph, right: &Glyph) -> bool {
+    /// Whether `left` and `right` are drawn in the same font.
+    fn same_font(&self, left: &Glyph, right: &Glyph) -> bool {
         let faces = self.faces();
-        crate::math::ordinary(right.ch)
-            && matches!(
-                (faces.get(left.face), faces.get(right.face)),
-                (Some(l), Some(r)) if l.font == r.font
-            )
+        matches!(
+            (faces.get(left.face), faces.get(right.face)),
+            (Some(l), Some(r)) if l.font == r.font
+        )
     }
 
     /// The kerning of a pair of glyphs of `face` in font units, from the table that the target
@@ -1818,6 +1903,18 @@ impl<'a> Shaper<'a> {
             return Some(split);
         }
         let face = self.digit_face(faces, (face, slot), numeric);
+        if let Some(math_face) = faces.math_fallback
+            && matches!(
+                slot,
+                FaceSlot::Ascii | FaceSlot::Other | FaceSlot::SmallAscii | FaceSlot::SmallOther
+            )
+        {
+            return Some(if ch.is_alphanumeric() && self.has_glyph(face, ch) {
+                face
+            } else {
+                math_face
+            });
+        }
         let settings = self.settings;
         if slot == FaceSlot::EastAsian
             && let Some(substitute) = settings.block_substitute(|| {
@@ -2241,6 +2338,32 @@ impl<'a> Shaper<'a> {
         ))
     }
 
+    /// The baseline drop/rise and ink gap minimums for a lower or upper limit structure at the
+    /// size of `props`, from the font's `MATH` table: `(baseline_min, gap_min)` and the face's
+    /// baseline rise, or none for a font without `MATH` limit constants.
+    pub fn limit_lengths(
+        &mut self,
+        props: &RunProps,
+        lower: bool,
+    ) -> Option<(Length, Length, Length)> {
+        let face = self.face(props, true)?;
+        let f = self.faces().get(face).copied()?;
+        let limits = self.fonts.math_limits(f.font)?;
+        let gaps = self.fonts.math_limit_gaps(f.font);
+        let (baseline_min, gap_min) = if lower {
+            (
+                f.scale(i64::from(limits.lower_limit_baseline_drop_min)),
+                f.scale(i64::from(gaps.map_or(0, |g| g.lower_limit_gap_min))),
+            )
+        } else {
+            (
+                f.scale(i64::from(limits.upper_limit_baseline_rise_min)),
+                f.scale(i64::from(gaps.map_or(0, |g| g.upper_limit_gap_min))),
+            )
+        };
+        Some((baseline_min, gap_min, f.rise))
+    }
+
     /// Sizes and places `glyph`, the fraction slash (`U+2044`) of a linear or skewed fraction,
     /// about the math axis `axis` (above the line's baseline), where the fraction's ink reaches
     /// `above` above `axis` and `below` below `axis`.
@@ -2330,7 +2453,7 @@ impl<'a> Shaper<'a> {
         glyph.advance += advance(id) - advance(glyph.id);
         glyph.written = self.written_width(&own, id);
         glyph.id = id;
-        glyph.face = self.intern(drawn);
+        glyph.face = self.intern(&drawn);
     }
 
     /// How many glyphs [`Self::measure`] makes for `text` with `props`.
@@ -2395,12 +2518,15 @@ impl<'a> Shaper<'a> {
         props: &RunProps,
         script: Script,
     ) -> Option<(ChosenFace, bool)> {
-        let bold = props.bold.unwrap_or(false);
-        // Text of an equation asks for the upright face: its italic is the mathematical italic
-        // letters.
-        let italic = props.italic.unwrap_or(false) && props.math != Some(true);
         let written = self.asked_family(slot, props);
         let family = written.map(FamilyName::new);
+        // The math font itself asks for the upright regular face: its bold and italic are the
+        // mathematical alphanumeric letters. Another font named on a math run keeps its bold and
+        // italic face for alphanumeric characters that stay in that font.
+        let math_font = props.math == Some(true)
+            && family.as_ref().is_none_or(|f| f.is(crate::math::MATH_FONT));
+        let bold = props.bold.unwrap_or(false) && !math_font;
+        let italic = props.italic.unwrap_or(false) && !math_font;
         self.face_sources(written, family.as_ref(), script)
             .find_map(|source| {
                 let chosen = self.face_of(&source, bold, italic)?;
@@ -2592,8 +2718,8 @@ impl<'a> Shaper<'a> {
     }
 
     /// The index of `face` in `faces`, which adds it when it is new.
-    fn intern(&mut self, face: Face) -> FaceIndex {
-        if let Some(&index) = self.face_indices.get(&face) {
+    fn intern(&mut self, face: &Face) -> FaceIndex {
+        if let Some(&index) = self.face_indices.get(face) {
             return index;
         }
         if !self.own_faces.contains(&face.font)
@@ -2605,8 +2731,8 @@ impl<'a> Shaper<'a> {
             self.own_faces.insert(face.font);
         }
         let index = FaceIndex(self.faces.len());
-        self.faces.push(face);
-        self.face_indices.insert(face, index);
+        self.faces.push(*face);
+        self.face_indices.insert(*face, index);
         index
     }
 }

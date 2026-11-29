@@ -34,7 +34,7 @@ fn reads_a_header_part_once_for_the_sections_that_share_it() {
     let mut stories = StoryParts::new(
         &package,
         relationships,
-        (reader, &styles, &theme),
+        (reader, &styles, &theme, crate::props::SmallFractions::Off),
         &crate::body::TEST_PARAGRAPH_IDS,
     );
     let refs = References {
