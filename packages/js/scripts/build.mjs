@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { mkdirSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -66,16 +66,17 @@ try {
   }
 }
 
+const targetDir = process.env.CARGO_TARGET_DIR
+  ? path.resolve(repoDir, process.env.CARGO_TARGET_DIR)
+  : path.join(repoDir, "target");
 const rawWasm = path.join(
-  repoDir,
-  "target",
+  targetDir,
   "wasm32-unknown-unknown",
   profile,
   "f_office_wasm.wasm",
 );
 const fallbackWasm = path.join(
-  repoDir,
-  "target",
+  targetDir,
   "wasm32-unknown-unknown",
   "release",
   "f_office_wasm.wasm",
@@ -126,4 +127,12 @@ if (hasCommand("wasm-opt")) {
 
 console.log("Compiling TypeScript wrapper...");
 run("npx", ["tsc", "-p", path.join(pkgDir, "tsconfig.json")], { cwd: pkgDir });
+
+for (const name of ["LICENSE", "NOTICE"]) {
+  const src = path.join(repoDir, name);
+  if (existsSync(src)) {
+    copyFileSync(src, path.join(pkgDir, name));
+  }
+}
+
 console.log("Build complete.");
