@@ -1,6 +1,6 @@
 <!-- LOGO -->
 <h1 align="center">
-  <img src="assets/logo/mark.svg" alt="F-Office logo" width="90">
+  <img src="assets/logo/mark.svg" alt="F-Office logo" width="72">
   <br>F-Office
 </h1>
 <p align="center">
