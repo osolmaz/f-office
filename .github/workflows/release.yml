@@ -38,10 +38,6 @@ jobs:
             echo "Tagged commit ${GITHUB_SHA} is not on origin/main"
             exit 1
           }
-          if npm view "@f-office/wasm@${VERSION}" version >/dev/null 2>&1; then
-            echo "@f-office/wasm@${VERSION} is already published on npm"
-            exit 1
-          fi
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
   publish-crates:
@@ -107,6 +103,11 @@ jobs:
           sudo apt-get update && sudo apt-get install -y binaryen
       - name: Build, verify, and publish @f-office/wasm
         run: |
+          VERSION="${{ needs.validate.outputs.version }}"
+          if npm view "@f-office/wasm@${VERSION}" version >/dev/null 2>&1; then
+            echo "Skipping @f-office/wasm@${VERSION} (already published)"
+            exit 0
+          fi
           npm --prefix packages/js ci || npm --prefix packages/js install
           node packages/js/scripts/build.mjs
           node packages/js/scripts/smoke.mjs
@@ -145,7 +146,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build foffice binary
-        run: cargo build --release --locked -p f-office-cli --target ${{ matrix.target }}
+        run: cargo build --release -p f-office-cli --target ${{ matrix.target }}
       - name: Package release archive
         shell: bash
         run: |

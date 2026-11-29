@@ -505,6 +505,10 @@ pub struct GlyphRun {
     pub glyphs: Vec<Glyph>,
     /// The line drawn along the outline of each glyph, over its fill, if any.
     pub outline: Option<Outline>,
+    /// Whether the glyphs' interiors are filled with [`Self::color`]. `false` for unfilled text
+    /// such as hollow outlined text or gradient-filled text whose fill is painted as a path
+    /// underneath, keeping the run's outline and selectable text.
+    pub filled: bool,
     /// Whether the text has an effect that the output does not draw, such as a reflection or
     /// a 3-D format.
     pub effect: bool,
@@ -2978,6 +2982,7 @@ mod tests {
             text: "a\u{e9}".to_owned(),
             glyphs: Vec::new(),
             outline: None,
+            filled: true,
             effect: false,
             turn: None,
         };
@@ -3050,6 +3055,7 @@ mod tests {
                 color: Rgb::BLACK,
                 join: Join::Round,
             }),
+            filled: true,
             effect: false,
             turn: None,
         };
@@ -3560,6 +3566,7 @@ mod tests {
                     text_end: 1,
                 }],
                 outline: None,
+                filled: true,
                 effect: false,
                 turn: None,
             })
@@ -4363,6 +4370,7 @@ mod tests {
                 text: "a".to_owned(),
                 glyphs: vec![glyph],
                 outline: None,
+                filled: true,
                 effect: false,
                 turn: None,
             }),

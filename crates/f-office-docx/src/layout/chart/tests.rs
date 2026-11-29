@@ -3563,3 +3563,60 @@ fn places_bar_inside_and_line_data_labels_with_marker_clearance() {
     assert_eq!(top5.1, top0.1);
     assert_eq!(top0.1 - top9.1, points(2));
 }
+
+#[test]
+fn draws_scatter_legends_with_line_or_square_marker_keys_beside_twin_plot() {
+    use super::legend::Keys;
+    use crate::chart::{LineDash, Marker, MarkerSymbol};
+    use crate::params::{CHART_LINE_KEY_AREA, CHART_LINE_KEY_DASHED_AREA};
+
+    let marker_only = LineLook {
+        width: None,
+        marker: Some(Marker {
+            symbol: MarkerSymbol::Circle,
+            size: Some(points(7)),
+            fill: Some(DrawColor::rgb(Rgb::BLACK)),
+            outline: None,
+        }),
+        form: LineForm::Straight,
+        dash: None,
+    };
+    let mut dashed = plain_look();
+    dashed.dash = Some(LineDash::Dash);
+
+    let make = |looks: Vec<LineLook>, legend: LegendPlace| {
+        let mut chart = five_points(ChartGroup::Scatter {
+            looks,
+            x_values: quarter_x_values(),
+            x_scale: SetScale::default(),
+        });
+        chart.series[0].name = Some("Alpha".into());
+        chart.legend = Some(legend);
+        chart
+    };
+
+    let lined_right = make(vec![plain_look()], LegendPlace::Right);
+    let dashed_bottom = make(vec![dashed], LegendPlace::Bottom);
+    let markers_right = make(vec![marker_only], LegendPlace::Right);
+
+    assert_eq!(Keys::of(&lined_right), Keys::Lines(CHART_LINE_KEY_AREA));
+    assert_eq!(
+        Keys::of(&dashed_bottom),
+        Keys::Lines(CHART_LINE_KEY_DASHED_AREA)
+    );
+    assert_eq!(Keys::of(&markers_right), Keys::Squares);
+
+    // Right legend text stands at the same x for lined and markers-alone scatter charts because
+    // both anchor to their twin plot area (before subtracting half the last x-label) and the
+    // twin plot's right edge shifts by the difference in key side room.
+    let (lined_items, _) = font_line_items(&lined_right);
+    let (marker_items, _) = font_line_items(&markers_right);
+    let alpha_x = |items: &[Item]| {
+        runs_of(items)
+            .into_iter()
+            .find(|(text, _, _)| *text == "Alpha")
+            .map(|(_, x, _)| x)
+            .unwrap()
+    };
+    assert_eq!(alpha_x(&lined_items), alpha_x(&marker_items));
+}

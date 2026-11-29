@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use f_office_fonts::{FontDb, FontId, OutlineError, PathCommand, Point};
 use f_office_paint::{
-    self as paint, GlyphRun, GradientItem, GradientStop, Image, ImageColor, ImageFault,
-    ImageFormat, ImageItem, InkConversion, Join, Opacity, Page, PageSink, PathItem, Rect, Rgb,
+    self as paint, GlyphRun, GradientItem, GradientStop, Image, ImageFault, ImageFormat, ImageItem,
+    Join, Page, PageSink, PathItem, Rect, Rgb,
 };
 use f_office_units::Length;
 use vello_cpu::color::palette::css::WHITE;
@@ -17,6 +17,7 @@ use vello_cpu::kurbo::{self, Affine, BezPath, Shape as _};
 use vello_cpu::peniko::{Fill, ImageAlphaType, ImageQuality, ImageSampler};
 use vello_cpu::{ImageSource, RasterizerSettings, RenderContext, Resources, TargetInit};
 
+use crate::cache::{DEFAULT_IMAGE_CACHE_BYTES, ImageCache, ImageKey};
 use crate::{Pixmap, picture, rect_clip};
 
 /// Half-EMUs in one inch, unsigned.
@@ -165,6 +166,188 @@ pub struct PixelRegion {
     pub height: u32,
 }
 
+/// Reusable page and tile rasterizer that retains its internal `vello_cpu` scratch buffers,
+/// glyph outline map capacity, and a bounded LRU cache of decoded images across calls.
+///
+/// Reusing one `Rasterizer` across consecutive pages, horizontal export bands, or viewport tiles
+/// avoids reallocating raster buffers and re-decoding repeated images (such as document logos or
+/// photos spanning adjacent tiles). Call [`Rasterizer::clear_caches`] to release all scratch
+/// buffers and cached images.
+pub struct Rasterizer {
+    context: Option<RenderContext>,
+    resources: Resources,
+    outlines: HashMap<(FontId, u32), BezPath>,
+    images: ImageCache,
+}
+
+impl fmt::Debug for Rasterizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rasterizer")
+            .field(
+                "context_size",
+                &self.context.as_ref().map(|c| (c.width(), c.height())),
+            )
+            .field("images", &self.images)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Rasterizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Rasterizer {
+    /// Creates a reusable rasterizer with the default decoded-image cache budget
+    /// ([`DEFAULT_IMAGE_CACHE_BYTES`]).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_image_cache_bytes(DEFAULT_IMAGE_CACHE_BYTES)
+    }
+
+    /// Creates a reusable rasterizer whose cross-call decoded-image cache stays at or below
+    /// `max_bytes` bytes. Pass `0` to disable cross-call image caching while still reusing
+    /// raster scratch buffers.
+    #[must_use]
+    pub fn with_image_cache_bytes(max_bytes: usize) -> Self {
+        Self {
+            context: None,
+            resources: Resources::new(),
+            outlines: HashMap::new(),
+            images: ImageCache::new(max_bytes),
+        }
+    }
+
+    /// Releases all retained raster buffers, glyph outline capacity, and cached decoded images.
+    pub fn clear_caches(&mut self) {
+        self.context = None;
+        self.resources = Resources::new();
+        self.outlines.clear();
+        self.outlines.shrink_to_fit();
+        self.images.clear();
+    }
+
+    /// Draws one page at `dpi` pixels per inch, on a white background, reusing internal buffers
+    /// and the decoded-image cache.
+    ///
+    /// # Errors
+    ///
+    /// As [`render_page`].
+    pub fn render_page(
+        &mut self,
+        page: &Page,
+        fonts: &FontDb,
+        dpi: u32,
+    ) -> Result<Warned<Pixmap>, RasterError> {
+        let (width, height) = sides(page, dpi)?;
+        check_pixels(width, height)?;
+        self.render_inner(page, fonts, (width, height), (0, 0), dpi, false)
+    }
+
+    /// Draws only the rectangular pixel tile `region` of `page` at `dpi` pixels per inch, on a
+    /// white background, reusing internal buffers and the decoded-image cache.
+    ///
+    /// # Errors
+    ///
+    /// As [`render_region`].
+    pub fn render_region(
+        &mut self,
+        page: &Page,
+        fonts: &FontDb,
+        region: PixelRegion,
+        dpi: u32,
+    ) -> Result<Warned<Pixmap>, RasterError> {
+        let (width, height) = region_sides(page, region)?;
+        check_pixels(width, height)?;
+        self.render_inner(
+            page,
+            fonts,
+            (width, height),
+            (region.x, region.y),
+            dpi,
+            true,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_image_bytes(&self) -> usize {
+        self.images.used_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    fn render_inner(
+        &mut self,
+        page: &Page,
+        fonts: &FontDb,
+        (width, height): (u16, u16),
+        origin: (u32, u32),
+        dpi: u32,
+        clip_viewport: bool,
+    ) -> Result<Warned<Pixmap>, RasterError> {
+        let context = prepare_context(&mut self.context, width, height);
+        self.outlines.clear();
+        let mut painter = Painter::new(
+            context,
+            fonts,
+            dpi,
+            origin,
+            clip_viewport,
+            &mut self.outlines,
+            &mut self.images,
+        );
+        let replayed = page.replay(&mut painter);
+        let warnings = painter.warnings;
+        replayed?;
+        context.flush();
+        let mut target = vello_cpu::Pixmap::new(width, height);
+        // The default render mode is the u8 pipeline, the only one that this crate enables.
+        let settings = RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..RasterizerSettings::default()
+        };
+        context.render_with(&mut target, &mut self.resources, settings);
+        Ok(Warned::new(Pixmap::drawn(target), warnings))
+    }
+}
+
+fn prepare_context(
+    slot: &mut Option<RenderContext>,
+    width: u16,
+    height: u16,
+) -> &mut RenderContext {
+    match slot {
+        Some(context) => {
+            if (context.width(), context.height()) == (width, height) {
+                context.reset();
+            } else {
+                context.reset_and_resize(width, height);
+            }
+            context
+        }
+        None => slot.insert(RenderContext::new(width, height)),
+    }
+}
+
+fn region_sides(page: &Page, region: PixelRegion) -> Result<(u16, u16), RasterError> {
+    if page.width().units() < 0 || page.height().units() < 0 {
+        return Err(RasterError::PageSize);
+    }
+    let width = u16::try_from(region.width)
+        .ok()
+        .filter(|&w| w <= MAX_SIDE)
+        .ok_or(RasterError::PageSize)?;
+    let height = u16::try_from(region.height)
+        .ok()
+        .filter(|&h| h <= MAX_SIDE)
+        .ok_or(RasterError::PageSize)?;
+    Ok((width, height))
+}
+
 /// Draws one page at `dpi` pixels per inch, on a white background, and returns it with the
 /// warnings of the images and glyphs that it left out.
 ///
@@ -178,11 +361,7 @@ pub struct PixelRegion {
 /// [`MAX_PIXELS`] pixels, or when a glyph run names a font that `fonts` does not hold or a
 /// glyph that its font does not have.
 pub fn render_page(page: &Page, fonts: &FontDb, dpi: u32) -> Result<Warned<Pixmap>, RasterError> {
-    let (width, height) = sides(page, dpi)?;
-    check_pixels(width, height)?;
-    let mut painter = Painter::new(width, height, fonts, dpi);
-    page.replay(&mut painter)?;
-    Ok(painter.finish())
+    Rasterizer::with_image_cache_bytes(0).render_page(page, fonts, dpi)
 }
 
 /// Draws only the rectangular pixel tile `region` of `page` at `dpi` pixels per inch, on a white
@@ -203,21 +382,7 @@ pub fn render_region(
     region: PixelRegion,
     dpi: u32,
 ) -> Result<Warned<Pixmap>, RasterError> {
-    if page.width().units() < 0 || page.height().units() < 0 {
-        return Err(RasterError::PageSize);
-    }
-    let width = u16::try_from(region.width)
-        .ok()
-        .filter(|&w| w <= MAX_SIDE)
-        .ok_or(RasterError::PageSize)?;
-    let height = u16::try_from(region.height)
-        .ok()
-        .filter(|&h| h <= MAX_SIDE)
-        .ok_or(RasterError::PageSize)?;
-    check_pixels(width, height)?;
-    let mut painter = Painter::for_region(width, height, fonts, dpi, (region.x, region.y));
-    page.replay(&mut painter)?;
-    Ok(painter.finish())
+    Rasterizer::with_image_cache_bytes(0).render_region(page, fonts, region, dpi)
 }
 
 /// Returns the width and height in pixels of the image that [`render_page`] draws for `page`
@@ -260,20 +425,6 @@ fn page_pixels(length: Length, dpi: u32) -> Result<u16, RasterError> {
         .ok_or(RasterError::PageSize)
 }
 
-/// The use of an image that one scaled pixmap serves: the address and length of the shared
-/// data; the format that the image says the data has, its color conversion, its conversion of
-/// inks and its opacity, which the decode applies; and the size in pixels that the pixels are
-/// scaled down to.
-type ImageUse = (
-    usize,
-    usize,
-    ImageFormat,
-    ImageColor,
-    InkConversion,
-    Opacity,
-    (u32, u32),
-);
-
 /// The scaled pixmap of one use of an image, or why the image is left out, with the image's
 /// data, which the entry holds so that no other data takes its address while the painter
 /// lives, and so no two images share a key.
@@ -281,18 +432,17 @@ type Scaled = (Arc<[u8]>, Result<Arc<vello_cpu::Pixmap>, ImageFault>);
 
 /// Draws the items of one page.
 struct Painter<'a> {
-    context: RenderContext,
+    context: &'a mut RenderContext,
     fonts: &'a FontDb,
     dpi: f64,
     /// Top-left pixel offset of the target tile on the page (`(0.0, 0.0)` for full-page renders).
     origin: (f64, f64),
-    /// Glyph outlines in font units, by font and glyph ID.
-    outlines: HashMap<(FontId, u32), BezPath>,
-    /// The scaled pixmap of each use of an image, or why the image is left out. The context
-    /// holds the pixmap of each image paint until it draws the page, so the page holds each
-    /// pixmap once here, in place of once for each item that draws it; the decoded pixels at
-    /// full size are not kept.
-    pixmaps: HashMap<ImageUse, Scaled>,
+    /// Glyph outlines in font units, by font and glyph ID (cleared between pages).
+    outlines: &'a mut HashMap<(FontId, u32), BezPath>,
+    /// Bounded cross-page/cross-tile cache of decoded, scaled images.
+    shared_images: &'a mut ImageCache,
+    /// Per-page fallback cache for decode failures and images larger than the shared cache budget.
+    pixmaps: HashMap<ImageKey, Scaled>,
     /// The group clips that hold the item being drawn, from the outermost.
     clips: Vec<AppliedClip>,
     warnings: Warnings,
@@ -308,35 +458,34 @@ enum AppliedClip {
 }
 
 impl<'a> Painter<'a> {
-    fn new(width: u16, height: u16, fonts: &'a FontDb, dpi: u32) -> Self {
-        Self {
-            context: RenderContext::new(width, height),
-            fonts,
-            dpi: f64::from(dpi),
-            origin: (0.0, 0.0),
-            outlines: HashMap::new(),
-            pixmaps: HashMap::new(),
-            clips: Vec::new(),
-            warnings: Warnings::new(),
-        }
-    }
-
-    fn for_region(
-        width: u16,
-        height: u16,
+    fn new(
+        context: &'a mut RenderContext,
         fonts: &'a FontDb,
         dpi: u32,
         origin: (u32, u32),
+        clip_viewport: bool,
+        outlines: &'a mut HashMap<(FontId, u32), BezPath>,
+        shared_images: &'a mut ImageCache,
     ) -> Self {
-        let viewport = kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+        let clips = if clip_viewport {
+            vec![AppliedClip::Rect(kurbo::Rect::new(
+                0.0,
+                0.0,
+                f64::from(context.width()),
+                f64::from(context.height()),
+            ))]
+        } else {
+            Vec::new()
+        };
         Self {
-            context: RenderContext::new(width, height),
+            context,
             fonts,
             dpi: f64::from(dpi),
             origin: (f64::from(origin.0), f64::from(origin.1)),
-            outlines: HashMap::new(),
+            outlines,
+            shared_images,
             pixmaps: HashMap::new(),
-            clips: vec![AppliedClip::Rect(viewport)],
+            clips,
             warnings: Warnings::new(),
         }
     }
@@ -450,30 +599,49 @@ impl<'a> Painter<'a> {
 
     /// Decodes an image and scales it down to about the size of its rectangle in pixels,
     /// `bounds`, or warns that it is left out. Another use of the same image at the same size
-    /// on the page takes the same pixmap, and another use of an image that is left out warns
-    /// again, so the warnings count each use.
+    /// takes the cached pixmap, and another use of an image that is left out warns again, so the
+    /// warnings count each use.
     fn pixmap(&mut self, image: &Image, bounds: kurbo::Rect) -> Option<Arc<vello_cpu::Pixmap>> {
         let size = (whole_pixels(bounds.width()), whole_pixels(bounds.height()));
-        let key = (
-            image.data.as_ptr().addr(),
-            image.data.len(),
-            image.format,
-            image.color.clone(),
-            image.inks,
-            image.opacity,
-            size,
-        );
-        let (_, scaled) = self.pixmaps.entry(key).or_insert_with(|| {
-            let scaled = picture::decode(image)
-                .and_then(|pixels| picture::pixmap(pixels, size))
-                .map(Arc::new);
-            (Arc::clone(&image.data), scaled)
-        });
-        match scaled {
-            Ok(pixmap) => Some(Arc::clone(pixmap)),
+        let key = ImageCache::key(image, size);
+        if let Some(cached) = self.shared_images.get(&key) {
+            return Some(cached);
+        }
+        if let Some((_, local)) = self.pixmaps.get(&key) {
+            return match local {
+                Ok(pixmap) => Some(Arc::clone(pixmap)),
+                Err(fault) => {
+                    let fault = *fault;
+                    self.warnings.push(Warning::ImageSkipped {
+                        format: image.format,
+                        fault,
+                    });
+                    None
+                }
+            };
+        }
+        let decoded = picture::decode(image)
+            .and_then(|pixels| picture::pixmap(pixels, size))
+            .map(Arc::new);
+        match decoded {
+            Ok(pixmap) => {
+                if !self.shared_images.insert(
+                    key.clone(),
+                    Arc::clone(&image.data),
+                    Arc::clone(&pixmap),
+                ) {
+                    self.pixmaps
+                        .insert(key, (Arc::clone(&image.data), Ok(Arc::clone(&pixmap))));
+                }
+                Some(pixmap)
+            }
             Err(fault) => {
-                let (format, fault) = (image.format, *fault);
-                self.warnings.push(Warning::ImageSkipped { format, fault });
+                self.pixmaps
+                    .insert(key, (Arc::clone(&image.data), Err(fault)));
+                self.warnings.push(Warning::ImageSkipped {
+                    format: image.format,
+                    fault,
+                });
                 None
             }
         }
@@ -601,36 +769,38 @@ impl<'a> Painter<'a> {
         let scale = self.pixels(run.size) / f64::from(metrics.units_per_em);
         let level = self.context.render_settings().level;
         let room = self.pixels(CLIP_ROOM);
-        self.context.set_fill_rule(Fill::NonZero);
-        self.context.set_paint(color(run.color));
-        let mut held = true;
-        self.glyph_paths(
-            run,
-            (scale, GlyphPoints::OnHalfEmus),
-            |context, outline, transform| {
-                let Some(rect) = clip else {
-                    context.set_transform(transform);
-                    context.fill_path(outline);
-                    return;
-                };
-                // A glyph without an outline, such as a space, has no box to hold.
-                if outline.elements().is_empty() {
-                    return;
-                }
-                let path = transform * outline.clone();
-                let bounds = path.bounding_box();
-                if holds(rect, bounds, room) {
-                    context.set_transform(transform);
-                    context.fill_path(outline);
-                    return;
-                }
-                held = false;
-                if !rect.intersect(bounds).is_zero_area() {
-                    context.set_transform(Affine::IDENTITY);
-                    context.fill_path(&rect_clip::cut_to_rect(&path, rect, level));
-                }
-            },
-        )?;
+        let mut held = run.filled;
+        if run.filled {
+            self.context.set_fill_rule(Fill::NonZero);
+            self.context.set_paint(color(run.color));
+            self.glyph_paths(
+                run,
+                (scale, GlyphPoints::OnHalfEmus),
+                |context, outline, transform| {
+                    let Some(rect) = clip else {
+                        context.set_transform(transform);
+                        context.fill_path(outline);
+                        return;
+                    };
+                    // A glyph without an outline, such as a space, has no box to hold.
+                    if outline.elements().is_empty() {
+                        return;
+                    }
+                    let path = transform * outline.clone();
+                    let bounds = path.bounding_box();
+                    if holds(rect, bounds, room) {
+                        context.set_transform(transform);
+                        context.fill_path(outline);
+                        return;
+                    }
+                    held = false;
+                    if !rect.intersect(bounds).is_zero_area() {
+                        context.set_transform(Affine::IDENTITY);
+                        context.fill_path(&rect_clip::cut_to_rect(&path, rect, level));
+                    }
+                },
+            )?;
+        }
         let mask = clip.filter(|_| !held);
         // The line along the outlines goes over the fill of every glyph in the run. Its width
         // is in pixels, and the glyph transform scales it, so it is given in font units.
@@ -724,7 +894,7 @@ impl<'a> Painter<'a> {
             let tile_shift = Affine::translate((-self.origin.0, -self.origin.1));
             match points {
                 GlyphPoints::InFontUnits => {
-                    paint(&mut self.context, outline, tile_shift * transform);
+                    paint(self.context, outline, tile_shift * transform);
                 }
                 GlyphPoints::OnHalfEmus => {
                     // Each point of the outline on the page, at the nearest half-EMU.
@@ -737,29 +907,11 @@ impl<'a> Painter<'a> {
                         }
                         element
                     }));
-                    paint(
-                        &mut self.context,
-                        &placed,
-                        tile_shift * Affine::scale(per_unit),
-                    );
+                    paint(self.context, &placed, tile_shift * Affine::scale(per_unit));
                 }
             }
         }
         Ok(())
-    }
-
-    fn finish(mut self) -> Warned<Pixmap> {
-        self.context.flush();
-        let (width, height) = (self.context.width(), self.context.height());
-        let mut target = vello_cpu::Pixmap::new(width, height);
-        // The default render mode is the u8 pipeline, the only one that this crate enables.
-        let settings = RasterizerSettings {
-            target_init: TargetInit::Clear(WHITE),
-            ..RasterizerSettings::default()
-        };
-        self.context
-            .render_with(&mut target, &mut Resources::new(), settings);
-        Warned::new(Pixmap::drawn(target), self.warnings)
     }
 }
 
@@ -1031,14 +1183,20 @@ fn fractions(turn: paint::Turn) -> [f64; 4] {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use f_office_fonts::{FontDb, PathCommand, Point};
     use f_office_paint::{Image, ImageFault, ImageFormat, ImageItem};
     use f_office_units::Length;
+    use vello_cpu::color::palette::css::WHITE;
     use vello_cpu::kurbo::{PathEl, Point as KurboPoint};
+    use vello_cpu::{RasterizerSettings, RenderContext, Resources, TargetInit};
 
-    use super::{Painter, Warning, outline_path, page_path};
+    use super::{
+        ImageCache, Painter, PixelRegion, Pixmap, Rasterizer, Warned, Warning, Warnings,
+        outline_path, page_path, render_page, render_region,
+    };
 
     /// A use of `image` at `x` points from the page's left edge, at its top, with sides of
     /// `side` points.
@@ -1085,12 +1243,24 @@ mod tests {
             (&broken, 30, 4),
             (&broken, 40, 4),
         ];
-        let mut painter = Painter::new(50, 10, &fonts, 72);
+        let mut context = RenderContext::new(50, 10);
+        let mut outlines = HashMap::new();
+        let mut shared = ImageCache::new(0);
+        let mut painter = Painter::new(
+            &mut context,
+            &fonts,
+            72,
+            (0, 0),
+            false,
+            &mut outlines,
+            &mut shared,
+        );
         for &(image, x, side) in &uses {
             painter.draw_image(&image_use(image, x, side));
         }
         assert_eq!(painter.pixmaps.len(), 3);
-        let drawn = painter.finish();
+        let warnings = painter.warnings;
+        let drawn = render_context(&mut context, &mut Resources::new(), warnings);
         let warning = Warning::ImageSkipped {
             format: ImageFormat::Png,
             fault: ImageFault::Data,
@@ -1099,14 +1269,110 @@ mod tests {
         // Each use drawn from data of its own gives the same page and the same warnings. Each
         // copy is dropped after its use, so the next copy can get its address: the painter
         // holds the data of each entry, so the address stays the entry's own.
-        let mut alone = Painter::new(50, 10, &fonts, 72);
+        let mut alone_context = RenderContext::new(50, 10);
+        let mut alone_outlines = HashMap::new();
+        let mut alone_shared = ImageCache::new(0);
+        let mut alone = Painter::new(
+            &mut alone_context,
+            &fonts,
+            72,
+            (0, 0),
+            false,
+            &mut alone_outlines,
+            &mut alone_shared,
+        );
         for &(image, x, side) in &uses {
             alone.draw_image(&image_use(&copy_of(image), x, side));
         }
         assert_eq!(alone.pixmaps.len(), uses.len());
-        let alone = alone.finish();
+        let alone_warnings = alone.warnings;
+        let alone = render_context(&mut alone_context, &mut Resources::new(), alone_warnings);
         assert_eq!(drawn.value, alone.value);
         assert_eq!(drawn.warnings, alone.warnings);
+    }
+
+    fn render_context(
+        context: &mut RenderContext,
+        resources: &mut Resources,
+        warnings: Warnings,
+    ) -> Warned<Pixmap> {
+        context.flush();
+        let mut target = vello_cpu::Pixmap::new(context.width(), context.height());
+        let settings = RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..RasterizerSettings::default()
+        };
+        context.render_with(&mut target, resources, settings);
+        Warned::new(Pixmap::drawn(target), warnings)
+    }
+
+    fn solid_png(rgb: [u8; 3]) -> Image {
+        let pixels = image::RgbaImage::from_pixel(8, 8, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+        f_office_paint::testing::encoded(pixels, image::ImageFormat::Png).unwrap()
+    }
+
+    #[test]
+    fn rasterizer_reuses_buffers_and_evicts_cached_images_within_budget() {
+        let fonts = FontDb::new();
+        let first = solid_png([200, 40, 20]);
+        let second = solid_png([20, 40, 200]);
+        let page_one = f_office_paint::testing::page(
+            16,
+            16,
+            vec![f_office_paint::Item::Image(image_use(&first, 0, 8))],
+        );
+        let page_two = f_office_paint::testing::page(
+            24,
+            12,
+            vec![f_office_paint::Item::Image(image_use(&second, 0, 8))],
+        );
+
+        // Each 8x8 RGBA pixmap is 256 bytes: a 256-byte budget holds one image at a time.
+        let mut rasterizer = Rasterizer::with_image_cache_bytes(256);
+        let one_a = rasterizer.render_page(&page_one, &fonts, 72).unwrap();
+        assert_eq!(rasterizer.cached_image_count(), 1);
+        assert_eq!(rasterizer.cached_image_bytes(), 256);
+        assert_eq!(
+            one_a.value,
+            rasterizer.render_page(&page_one, &fonts, 72).unwrap().value
+        );
+        assert_eq!(
+            one_a.value,
+            render_page(&page_one, &fonts, 72).unwrap().value
+        );
+
+        // Rendering a different-sized page resizes the reusable context and evicts the older image.
+        let two = rasterizer.render_page(&page_two, &fonts, 72).unwrap();
+        assert_eq!(two.value, render_page(&page_two, &fonts, 72).unwrap().value);
+        assert_eq!(rasterizer.cached_image_count(), 1);
+        assert_eq!(rasterizer.cached_image_bytes(), 256);
+    }
+
+    #[test]
+    fn rasterizer_region_matches_render_region_and_clears_caches() {
+        let fonts = FontDb::new();
+        let image = solid_png([20, 40, 200]);
+        let page = f_office_paint::testing::page(
+            24,
+            12,
+            vec![f_office_paint::Item::Image(image_use(&image, 0, 8))],
+        );
+        let region = PixelRegion {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        let mut rasterizer = Rasterizer::new();
+        let tile = rasterizer.render_region(&page, &fonts, region, 72).unwrap();
+        assert_eq!(
+            tile.value,
+            render_region(&page, &fonts, region, 72).unwrap().value
+        );
+        assert_eq!(rasterizer.cached_image_count(), 1);
+        rasterizer.clear_caches();
+        assert_eq!(rasterizer.cached_image_count(), 0);
+        assert_eq!(rasterizer.cached_image_bytes(), 0);
     }
 
     #[test]

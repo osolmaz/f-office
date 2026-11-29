@@ -46,23 +46,35 @@ pub(super) enum Keys {
 }
 
 impl Keys {
-    /// The keys of the legend of `chart`: for a line chart, areas of [`CHART_LINE_KEY_AREA`],
-    /// or of [`CHART_LINE_KEY_DASHED_AREA`] when a series' line has a dash.
+    /// The keys of the legend of `chart`: for a line, combination, or lined scatter chart, areas
+    /// of [`CHART_LINE_KEY_AREA`], or of [`CHART_LINE_KEY_DASHED_AREA`] when a series' line has
+    /// a dash; for a markers-alone scatter chart (all series without lines), square-sized areas
+    /// holding each series' marker.
     pub(super) fn of(chart: &Columns) -> Self {
         match &chart.group {
-            ChartGroup::Lines { looks } | ChartGroup::Combo { looks, .. } => {
-                Self::Lines(if looks.iter().any(|look| look.dash.is_some()) {
-                    CHART_LINE_KEY_DASHED_AREA
+            ChartGroup::Lines { looks } | ChartGroup::Combo { looks, .. } => Self::line_keys(looks),
+            ChartGroup::Scatter { looks, .. } => {
+                if looks.iter().all(|look| look.width.is_none()) {
+                    Self::Squares
                 } else {
-                    CHART_LINE_KEY_AREA
-                })
+                    Self::line_keys(looks)
+                }
             }
             ChartGroup::Columns { .. }
             | ChartGroup::Bars { .. }
-            | ChartGroup::Scatter { .. }
             | ChartGroup::Pie { .. }
             | ChartGroup::Doughnut { .. } => Self::Squares,
         }
+    }
+
+    /// Line-key area width for `looks`: [`CHART_LINE_KEY_DASHED_AREA`] when any series is dashed,
+    /// else [`CHART_LINE_KEY_AREA`].
+    fn line_keys(looks: &[LineLook]) -> Self {
+        Self::Lines(if looks.iter().any(|look| look.dash.is_some()) {
+            CHART_LINE_KEY_DASHED_AREA
+        } else {
+            CHART_LINE_KEY_AREA
+        })
     }
 
     /// How far an entry's name starts after the left edge that a square key of side `side`
@@ -103,7 +115,7 @@ impl Layout<'_> {
         &mut self,
         chart: &Columns,
         (axis, across, plot, crossing): (&ValueAxis, Across<'_>, Edges<Length>, Length),
-        frame: Edges<Length>,
+        (legend_plot, frame): (Edges<Length>, Edges<Length>),
         items: &mut Vec<Item>,
     ) -> bool {
         let (labels, all) = self.axis_labels(chart, (axis, across), (plot, crossing, frame));
@@ -116,7 +128,7 @@ impl Layout<'_> {
             .axis_title_items(chart, (axis, plot), frame)
             .map(|titles| items.extend(titles));
         let legend = chart.legend.map_or(Some(()), |_| {
-            self.chart_legend(chart, plot, frame)
+            self.chart_legend(chart, legend_plot, frame)
                 .map(|legend| items.extend(legend))
         });
         all && title.is_some() && axis_titles.is_some() && legend.is_some()
@@ -252,9 +264,22 @@ impl Layout<'_> {
         let theme = &self.shaper.theme().shapes;
         let top = middle - side.div_toward_zero(2);
         match kind {
-            Keys::Squares => {
-                items.push(filled_key_item(fill, (left, top), (side, side), theme)?);
-            }
+            Keys::Squares => match &chart.group {
+                ChartGroup::Scatter { looks, .. } => {
+                    let look = looks.get(index)?;
+                    let KeyFill::Color(fill) = fill else {
+                        return None;
+                    };
+                    let center = Point {
+                        x: left + side.div_toward_zero(2),
+                        y: middle,
+                    };
+                    items.extend(self.line_key(look, fill, (side, font_size), center)?);
+                }
+                _ => {
+                    items.push(filled_key_item(fill, (left, top), (side, side), theme)?);
+                }
+            },
             Keys::Lines(area) => {
                 let center = left - side.div_toward_zero(2) + area.div_toward_zero(2);
                 match line_key_entry(&chart.group, index)? {
@@ -369,7 +394,9 @@ enum KeyEntry<'a> {
 /// Resolves the key entry at legend position `index` for a line or combination chart.
 fn line_key_entry(group: &ChartGroup, index: usize) -> Option<KeyEntry<'_>> {
     match group {
-        ChartGroup::Lines { looks } => looks.get(index).map(KeyEntry::Line),
+        ChartGroup::Lines { looks } | ChartGroup::Scatter { looks, .. } => {
+            looks.get(index).map(KeyEntry::Line)
+        }
         ChartGroup::Combo {
             bar_count, looks, ..
         } => {

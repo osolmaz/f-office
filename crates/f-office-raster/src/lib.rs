@@ -13,15 +13,17 @@
 //! Lengths become pixels as `units * dpi / (25,400 * 72)`, with the page origin at the top left
 //! corner of the top left pixel.
 
+mod cache;
 mod picture;
 mod pixmap;
 mod rect_clip;
 mod render;
 
+pub use crate::cache::DEFAULT_IMAGE_CACHE_BYTES;
 pub use crate::pixmap::{GrayPixmap, Pixmap, PixmapError, luma};
 pub use crate::render::{
-    MAX_PIXELS, PixelRegion, RasterError, Warned, Warning, Warnings, page_size, render_page,
-    render_region,
+    MAX_PIXELS, PixelRegion, RasterError, Rasterizer, Warned, Warning, Warnings, page_size,
+    render_page, render_region,
 };
 
 #[cfg(test)]

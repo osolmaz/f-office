@@ -271,3 +271,42 @@ fn needs_the_theme_colors_of_its_stops() {
         None
     );
 }
+
+#[test]
+fn reads_word2010_linear_text_gradients_and_rejects_path_shades() {
+    let w14 = crate::color::WORD_2010;
+    let parse = |inner: &str| {
+        let xml = format!(r#"<w14:gradFill xmlns:w14="{w14}">{inner}</w14:gradFill>"#);
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let mut warnings = Warnings::new();
+        let got = LinearGradient::read_word2010(&doc, doc.root().unwrap(), &mut warnings);
+        (got, warnings)
+    };
+    let linear = concat!(
+        r#"<w14:gsLst>"#,
+        r#"<w14:gs w14:pos="0"><w14:srgbClr w14:val="FF0000"/></w14:gs>"#,
+        r#"<w14:gs w14:pos="100000"><w14:srgbClr w14:val="0000FF"/></w14:gs>"#,
+        r#"</w14:gsLst><w14:lin w14:ang="5400000" w14:scaled="0"/>"#,
+    );
+    let (grad, warnings) = parse(linear);
+    assert!(warnings.is_empty());
+    let grad = grad.unwrap();
+    let item = grad
+        .fill_path(
+            vec![PathCommand::MoveTo(at(0, 0)), PathCommand::Close],
+            f_office_paint::FillRule::EvenOdd,
+            (at(10, 20), at(110, 60)),
+            &SchemeColors::default(),
+        )
+        .unwrap();
+    assert_eq!(item.fill_rule, f_office_paint::FillRule::EvenOdd);
+    assert_eq!((item.start, item.end), (at(60, 20), at(60, 60)));
+
+    let radial = concat!(
+        r#"<w14:gsLst>"#,
+        r#"<w14:gs w14:pos="0"><w14:srgbClr w14:val="FF0000"/></w14:gs>"#,
+        r#"<w14:gs w14:pos="100000"><w14:srgbClr w14:val="0000FF"/></w14:gs>"#,
+        r#"</w14:gsLst><w14:path w14:path="circle"/>"#,
+    );
+    assert_eq!(parse(radial).0, None);
+}

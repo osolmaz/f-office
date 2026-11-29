@@ -46,6 +46,7 @@ fn plain_face(metrics: crate::FaceMetrics, size: Length, line_height: LineHeight
         raised: Length::ZERO,
         math: crate::text::MathFace::default(),
         outline: None,
+        text_fill: super::DrawnTextFill::Solid,
         effect: false,
         shadow_room: super::ShadowRoom::default(),
         shadow: None,

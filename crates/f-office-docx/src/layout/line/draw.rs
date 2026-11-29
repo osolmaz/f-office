@@ -1,7 +1,10 @@
 //! Drawing a line: its glyph runs, where the PDF writer draws each glyph, and its inline
 //! pictures, drawings and leaders.
 
-use f_office_paint::{Glyph as PaintGlyph, GlyphRun, Item, Join, Outline, Rect, Turn};
+use f_office_drawingml::color::on_white;
+use f_office_paint::{
+    FillRule, Glyph as PaintGlyph, GlyphRun, Item, Join, Outline, PathItem, Point, Rect, Turn,
+};
 use f_office_units::Length;
 use f_office_units::scale::THOUSANDTHS;
 
@@ -19,7 +22,7 @@ use crate::layout::{Layout, TurnedGlyphs, Within, decisions};
 use crate::lines::{Line, Piece, Placed, Step, is_space, stretches};
 use crate::params;
 use crate::props::TabKind;
-use crate::text::{Face, FaceIndex, FontSide, LINE_END_HYPHEN, NON_BREAKING_HYPHEN};
+use crate::text::{DrawnTextFill, Face, FaceIndex, FontSide, LINE_END_HYPHEN, NON_BREAKING_HYPHEN};
 
 impl Layout<'_> {
     /// Whether the glyph at `place` starts a piece of its paragraph's text, counted from
@@ -835,8 +838,12 @@ impl Layout<'_> {
         let span = run.span().unwrap_or((Length::ZERO, Length::ZERO));
         let lines = rules::run_lines(&self.device, &face, (span, &run.words), baseline);
         self.items.extend(lines.into_iter().map(Item::Rect));
-        // A shadow that the target draws as the glyphs' paths lies under the run's text.
-        if let Some(shadow) = face.shadow {
+        let needs_outlines = face.shadow.is_some()
+            || matches!(
+                face.text_fill,
+                DrawnTextFill::Gradient(_) | DrawnTextFill::Translucent(_)
+            );
+        let outline_inputs = needs_outlines.then(|| {
             let places = run.device_places(&self.device, &face, baseline);
             let size = self.device.snap(face.size);
             let turn = (self.device).glyph_turn(
@@ -845,22 +852,99 @@ impl Layout<'_> {
                 face.scale,
                 face.standing.synthetic_italic,
             );
-            let glyphs = (self.shaper.fonts(), &face, size, turn);
-            self.items
-                .extend(shadow_path::item(glyphs, shadow, &places));
+            (places, size, turn)
+        });
+        // A shadow that the target draws as the glyphs' paths lies under the run's text.
+        if let (Some(shadow), Some((places, size, turn))) = (face.shadow, outline_inputs.as_ref()) {
+            let glyphs = (self.shaper.fonts(), &face, *size, *turn);
+            self.items.extend(shadow_path::item(glyphs, shadow, places));
         }
+        let (filled, emit_glyphs) =
+            self.emit_special_text_fill(&face, span, baseline, outline_inputs.as_ref());
         let pieces = std::mem::take(&mut run.pieces);
-        let glyphs = run.finish(&self.device, &face, baseline);
+        let glyphs = run.finish(&self.device, &face, baseline, filled);
         let places = pieces.into_iter().zip(&glyphs.glyphs);
         self.glyph_places
             .extend(places.filter_map(|(piece, glyph)| piece.map(|piece| (piece, glyph.x))));
-        match (self.east_asian_axis, self.column.within) {
-            (Some(axis), Within::TurnedFrame(_, turn, _)) => self.items.extend(
-                upright_east_asian(glyphs, (face.win_top(), axis), turn)
-                    .into_iter()
-                    .map(Item::Glyphs),
-            ),
-            _ => self.items.push(Item::Glyphs(glyphs)),
+        if emit_glyphs {
+            match (self.east_asian_axis, self.column.within) {
+                (Some(axis), Within::TurnedFrame(_, turn, _)) => self.items.extend(
+                    upright_east_asian(glyphs, (face.win_top(), axis), turn)
+                        .into_iter()
+                        .map(Item::Glyphs),
+                ),
+                _ => self.items.push(Item::Glyphs(glyphs)),
+            }
+        }
+    }
+
+    /// Emits any vector path or gradient fill required by `face.text_fill` and returns
+    /// `(filled, emit_glyphs)` for the run's `GlyphRun`.
+    fn emit_special_text_fill(
+        &mut self,
+        face: &Face,
+        span: (Length, Length),
+        baseline: Length,
+        outline_inputs: Option<&(Vec<DevicePlace>, Length, Option<Turn>)>,
+    ) -> (bool, bool) {
+        match face.text_fill {
+            DrawnTextFill::Solid => (true, true),
+            DrawnTextFill::None => {
+                let has_stroke = face.outline.is_some() || face.standing.synthetic_bold;
+                (false, has_stroke)
+            }
+            DrawnTextFill::Translucent(opacity) => {
+                if let Some((places, size, turn)) = outline_inputs {
+                    let commands = shadow_path::glyph_outlines(
+                        (self.shaper.fonts(), face, *size, *turn),
+                        (Length::ZERO, Length::ZERO),
+                        places,
+                    );
+                    if !commands.is_empty() {
+                        self.items.push(Item::Path(PathItem {
+                            commands,
+                            color: on_white(face.color, opacity),
+                            fill_rule: FillRule::NonZero,
+                        }));
+                    }
+                }
+                (false, face.outline.is_some())
+            }
+            DrawnTextFill::Gradient(index) => {
+                let drawn = outline_inputs.and_then(|(places, size, turn)| {
+                    let gradient = self.shaper.text_gradient(index)?;
+                    let commands = shadow_path::glyph_outlines(
+                        (self.shaper.fonts(), face, *size, *turn),
+                        (Length::ZERO, Length::ZERO),
+                        places,
+                    );
+                    if commands.is_empty() {
+                        return None;
+                    }
+                    let corners = (
+                        Point {
+                            x: span.0,
+                            y: baseline - face.ascent(),
+                        },
+                        Point {
+                            x: span.1,
+                            y: baseline + face.descent(),
+                        },
+                    );
+                    gradient.fill_path(
+                        commands,
+                        FillRule::EvenOdd,
+                        corners,
+                        &self.shaper.theme().shapes.colors,
+                    )
+                });
+                if let Some(item) = drawn {
+                    self.items.push(Item::Gradient(item));
+                    (false, true)
+                } else {
+                    (true, true)
+                }
+            }
         }
     }
 
@@ -1440,7 +1524,7 @@ impl RunBuilder {
             .collect()
     }
 
-    fn finish(mut self, device: &Device, face: &Face, baseline: Length) -> GlyphRun {
+    fn finish(mut self, device: &Device, face: &Face, baseline: Length, filled: bool) -> GlyphRun {
         self.settle(baseline - device.shift_dots(face.rise));
         let size = device.snap(face.size);
         // A bold that Word makes itself strokes the glyphs' outlines in the text color, with
@@ -1462,6 +1546,7 @@ impl RunBuilder {
             text: self.text,
             glyphs: self.glyphs,
             outline: face.outline.or(bold_stroke),
+            filled,
             effect: face.effect,
             // The glyphs of a scaled run, which lie at the places of the scale, take the
             // target's factor about their origins, and those of a synthetic italic face lean

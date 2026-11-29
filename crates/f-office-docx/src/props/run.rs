@@ -1,5 +1,7 @@
 //! Run properties (`w:rPr`): fonts, sizes, character formats and text effects.
 
+use f_office_drawingml::color::{ColorNames, DrawColor};
+use f_office_drawingml::gradient::LinearGradient;
 use f_office_units::Length;
 use f_office_units::scale::DRAWING_WHOLE;
 use f_office_xml::NodeId;
@@ -101,6 +103,8 @@ pub struct RunProps {
     pub scale: Option<i64>,
     /// The line along the outline of each glyph (`w14:textOutline`).
     pub outline: Option<TextOutline>,
+    /// The fill of each glyph's interior (`w14:textFill`).
+    pub text_fill: Option<TextFill>,
     /// The shadow of the run's text (`w14:shadow`), when it shows.
     pub shadow: Option<TextShadow>,
     /// Whether the run has a reflection or a 3-D format (`w14:reflection` or `w14:props3d`),
@@ -275,6 +279,17 @@ pub enum TextOutline {
         /// The line color.
         color: OutlineColor,
     },
+}
+
+/// The fill of a run's text (`w14:textFill`, [MS-DOCX] 2.6.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextFill {
+    /// No interior fill (`w14:noFill`): hollow when outlined, hidden when not.
+    None,
+    /// A solid fill (`w14:solidFill`) whose color overrides `w:color` and may carry opacity.
+    Solid(DrawColor),
+    /// An opaque linear gradient fill (`w14:gradFill`).
+    Gradient(Box<LinearGradient>),
 }
 
 /// The shadow of a run's text (`w14:shadow`, [MS-DOCX] 2.6.1, `CT_Shadow`): how far it lies
@@ -767,6 +782,7 @@ impl RunProps {
             spacing,
             scale,
             outline,
+            text_fill,
             shadow,
             effect,
             ligatures,
@@ -809,6 +825,7 @@ impl RunProps {
         overlay(&mut self.spacing, spacing.as_ref());
         overlay(&mut self.scale, scale.as_ref());
         overlay(&mut self.outline, outline.as_ref());
+        overlay(&mut self.text_fill, text_fill.as_ref());
         overlay(&mut self.shadow, shadow.as_ref());
         overlay(&mut self.effect, effect.as_ref());
         overlay(&mut self.ligatures, ligatures.as_ref());
@@ -1048,9 +1065,12 @@ impl RunProps {
                 self.outline = text_outline(reader, node).or(self.outline);
             }
             "textFill" => {
-                let shows = fill_replaced(reader, node);
-                self.unsupported
-                    .set(UnsupportedProperty::TextFill, SetIn::read(shows, reader));
+                let (fill, unsupported) = text_fill(reader, node);
+                self.unsupported.set(
+                    UnsupportedProperty::TextFill,
+                    SetIn::read(unsupported, reader),
+                );
+                self.text_fill = fill.or(self.text_fill.take());
             }
             // Every value that names standard ligatures turns them on, such as
             // `standardContextual`, and `all` does too.
@@ -1378,17 +1398,28 @@ fn outline_fill_replaced(reader: &mut PartReader, node: NodeId) -> bool {
         .is_some_and(|fill| translucent(reader, fill))
 }
 
-/// Whether F-Office draws the fill of a run's text (`w14:textFill`) as another one. It draws
-/// the text in the run's color (`w:color`), which Word writes as the color of a solid fill too,
-/// so an empty fill (`w14:noFill`), a gradient (`w14:gradFill`) and a solid fill of a color that
-/// is not opaque (a transparency, `w14:alpha`, above 0) are drawn as another fill.
-fn fill_replaced(reader: &mut PartReader, node: NodeId) -> bool {
+/// Reads a `w14:textFill` element and reports whether F-Office cannot draw it natively
+/// (`Feature::TextFill`). Supports `w14:noFill`, `w14:solidFill` (with supported modifiers),
+/// and opaque linear `w14:gradFill`.
+fn text_fill(reader: &mut PartReader, node: NodeId) -> (Option<TextFill>, bool) {
     let doc = reader.doc;
-    if doc.child(node, W14, "noFill").is_some() || doc.child(node, W14, "gradFill").is_some() {
-        return true;
+    if doc.child(node, W14, "noFill").is_some() {
+        return (Some(TextFill::None), false);
     }
-    doc.child(node, W14, "solidFill")
-        .is_some_and(|fill| translucent(reader, fill))
+    if let Some(grad) = doc.child(node, W14, "gradFill") {
+        return match LinearGradient::read_word2010(doc, grad, reader.drawing_warnings()) {
+            Some(gradient) => (Some(TextFill::Gradient(Box::new(gradient))), false),
+            None => (None, true),
+        };
+    }
+    if let Some(solid) = doc.child(node, W14, "solidFill") {
+        return match DrawColor::read_in(doc, solid, ColorNames::Word2010, reader.drawing_warnings())
+        {
+            Some(color) => (Some(TextFill::Solid(color)), false),
+            None => (None, translucent(reader, solid)),
+        };
+    }
+    (None, false)
 }
 
 /// Whether the color of a solid fill `fill` is not opaque: its transparency is above 0.

@@ -1011,9 +1011,19 @@ fn draw_run(
         .and_then(|(data, index)| outline_font::right_edge(data, index))
         .filter(|edge| *edge > 0)
         .map_or(size, |edge| f32::from(edge) / units * size);
-    surface.set_stroke(None);
-    surface.set_fill(Some(fill(run.color)));
-    draw_groups(surface, height, run, &groups, (&font, &widths, reach));
+    if run.filled {
+        surface.set_stroke(None);
+        surface.set_fill(Some(fill(run.color)));
+        draw_groups(surface, height, run, &groups, (&font, &widths, reach));
+    } else if stroke.is_none() {
+        surface.set_stroke(None);
+        surface.set_fill(Some(Fill {
+            paint: rgb::Color::new(0, 0, 0).into(),
+            opacity: NormalizedF32::ZERO,
+            rule: FillRule::NonZero,
+        }));
+        draw_groups(surface, height, run, &groups, (&font, &widths, reach));
+    }
     if let Some(stroke) = stroke {
         surface.set_fill(None);
         surface.set_stroke(Some(stroke));

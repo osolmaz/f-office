@@ -546,6 +546,7 @@ impl ChartText {
             text: shown,
             glyphs,
             outline: None,
+            filled: true,
             effect: false,
             turn: None,
         }))

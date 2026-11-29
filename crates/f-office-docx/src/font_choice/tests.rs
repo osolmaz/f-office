@@ -1270,6 +1270,7 @@ fn drawn_run(
             text_end: 2,
         }],
         outline: None,
+        filled: true,
         effect: false,
         turn: None,
     };

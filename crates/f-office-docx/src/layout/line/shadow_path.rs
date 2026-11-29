@@ -20,22 +20,13 @@ pub(super) struct DevicePlace {
     pub(super) y: Length,
 }
 
-/// The shadow `shadow` of the glyphs `places` of a run in `face`, drawn at `size` with the turn
-/// of the run's glyphs, if any, from `fonts`: for [`ShadowForm::Paths`], one filled path,
-/// nonzero, of the outline of each glyph at its place moved by the shadow's offset, in the
-/// shadow's color, which the PDF writer leaves in place ([`GroupPlaces::Own`]); for
-/// [`ShadowForm::Picture`], one effect picture of the glyphs' outlines filled and stroked by the
-/// outline's width at 200 pixels per inch. A glyph whose outline the font does not give draws
-/// nothing; `None` when no glyph draws.
-pub(super) fn item(
+/// Extracts the glyph outlines of `places` in `face` at `size` (with optional `turn`), shifted
+/// by `(dx, dy)` into page coordinates.
+pub(super) fn glyph_outlines(
     (fonts, face, size, turn): (&dyn Fonts, &Face, Length, Option<Turn>),
-    shadow: DrawnShadow,
+    (dx, dy): (Length, Length),
     places: &[DevicePlace],
-) -> Option<Item> {
-    let (dx, dy) = match shadow.form {
-        ShadowForm::Paths => (shadow.across, shadow.down),
-        ShadowForm::Picture { .. } => (Length::ZERO, Length::ZERO),
-    };
+) -> Vec<PathCommand> {
     let em = i128::from(face.metrics.units_per_em.max(1));
     let size = i128::from(size.units());
     let mut commands = Vec::new();
@@ -53,6 +44,26 @@ pub(super) fn item(
             OutlineCommand::Close => PathCommand::Close,
         }));
     }
+    commands
+}
+
+/// The shadow `shadow` of the glyphs `places` of a run in `face`, drawn at `size` with the turn
+/// of the run's glyphs, if any, from `fonts`: for [`ShadowForm::Paths`], one filled path,
+/// nonzero, of the outline of each glyph at its place moved by the shadow's offset, in the
+/// shadow's color, which the PDF writer leaves in place ([`GroupPlaces::Own`]); for
+/// [`ShadowForm::Picture`], one effect picture of the glyphs' outlines filled and stroked by the
+/// outline's width at 200 pixels per inch. A glyph whose outline the font does not give draws
+/// nothing; `None` when no glyph draws.
+pub(super) fn item(
+    glyphs: (&dyn Fonts, &Face, Length, Option<Turn>),
+    shadow: DrawnShadow,
+    places: &[DevicePlace],
+) -> Option<Item> {
+    let shift = match shadow.form {
+        ShadowForm::Paths => (shadow.across, shadow.down),
+        ShadowForm::Picture { .. } => (Length::ZERO, Length::ZERO),
+    };
+    let commands = glyph_outlines(glyphs, shift, places);
     if commands.is_empty() {
         return None;
     }

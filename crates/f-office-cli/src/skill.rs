@@ -37,7 +37,6 @@ pub(crate) fn run(args: &SkillArgs, out: &mut Out<'_>) -> Result<(), Failure> {
     let file = Written {
         path: folder.join(FILE),
         bytes: text.into_bytes(),
-        page: None,
     };
     files::write_all(std::slice::from_ref(&file), &folder, args.force)?;
     report(&file.path, out);

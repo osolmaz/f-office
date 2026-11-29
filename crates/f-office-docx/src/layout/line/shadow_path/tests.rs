@@ -63,6 +63,7 @@ fn face() -> Face {
         raised: Length::ZERO,
         math: crate::text::MathFace::default(),
         outline: None,
+        text_fill: crate::text::DrawnTextFill::Solid,
         effect: false,
         shadow_room: crate::text::ShadowRoom::default(),
         shadow: None,

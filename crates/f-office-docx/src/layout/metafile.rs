@@ -277,6 +277,7 @@ impl Layout<'_> {
             text: text.text.clone(),
             glyphs: placed,
             outline: None,
+            filled: true,
             effect: false,
             turn: text.turn,
         }))

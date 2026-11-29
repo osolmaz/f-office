@@ -29,7 +29,8 @@ pub use place::{Align, Anchor};
 pub(crate) use run::UNDERLINE;
 pub use run::{
     BidiLanguageClass, CodeFormat, EastAsianScript, FontRef, Limit, MathScript, MathStep,
-    MathStyle, OutlineColor, RunProps, Strike, TextOutline, TextShadow, Underline, VerticalAlign,
+    MathStyle, OutlineColor, RunProps, Strike, TextFill, TextOutline, TextShadow, Underline,
+    VerticalAlign,
 };
 #[cfg(test)]
 pub use run::{BidiScript, TextEffect, UnsupportedProperty};

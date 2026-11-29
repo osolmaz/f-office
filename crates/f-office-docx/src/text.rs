@@ -238,8 +238,9 @@ pub(crate) fn is_selector(glyph: &Glyph) -> bool {
     )
 }
 pub use face::{
-    DrawnShadow, Face, FaceIndex, Faces, FontSide, Glyph, LeftOutBefore, LineSizing, MathFace,
-    MathRoom, RunDirection, RunLines, ShadowForm, ShadowRoom, SpaceKind, Standing, TextPlace,
+    DrawnShadow, DrawnTextFill, Face, FaceIndex, Faces, FontSide, Glyph, LeftOutBefore, LineSizing,
+    MathFace, MathRoom, RunDirection, RunLines, ShadowForm, ShadowRoom, SpaceKind, Standing,
+    TextPlace,
 };
 use look::{
     Edges, ScriptMove, ScriptScale, background, color, full_size, hold_math_spaces, kerned,
@@ -445,6 +446,8 @@ pub struct Shaper<'a> {
     faces: Vec<Face>,
     /// The index of each face in `faces`, which only [`Self::intern`] adds to.
     face_indices: std::collections::HashMap<Face, FaceIndex>,
+    /// Interned Word 2010 linear gradient text fills referenced by [`DrawnTextFill::Gradient`].
+    text_gradients: Vec<f_office_drawingml::gradient::LinearGradient>,
     /// What the shaper drew in another way than the runs ask, for the warnings of the
     /// layout. A fork starts with none, and the layout that uses it gives them back to the
     /// shaper that it forked from ([`Self::add_notes`]). A cell, since the measures of ink
@@ -477,6 +480,7 @@ impl<'a> Shaper<'a> {
             table,
             faces: Vec::new(),
             face_indices: std::collections::HashMap::new(),
+            text_gradients: Vec::new(),
             notes: std::cell::RefCell::default(),
             written_chars: std::collections::HashMap::new(),
             own_faces: std::collections::HashSet::new(),
@@ -752,6 +756,53 @@ impl<'a> Shaper<'a> {
         self.theme
     }
 
+    /// The interned linear gradient text fill at `index`, if any.
+    pub(crate) fn text_gradient(
+        &self,
+        index: usize,
+    ) -> Option<&f_office_drawingml::gradient::LinearGradient> {
+        self.text_gradients.get(index)
+    }
+
+    /// Resolves `props.text_fill` against the document theme into `(color, text_fill)`.
+    fn resolve_text_fill(&mut self, props: &RunProps) -> (f_office_paint::Rgb, DrawnTextFill) {
+        match props.text_fill.as_ref() {
+            Some(crate::props::TextFill::None) => (color(props), DrawnTextFill::None),
+            Some(crate::props::TextFill::Solid(draw_color)) => {
+                match draw_color.resolve(&self.theme.shapes.colors) {
+                    Some((rgb, opacity)) if opacity == f_office_paint::Opacity::FULL => {
+                        (rgb, DrawnTextFill::Solid)
+                    }
+                    Some((rgb, opacity)) if opacity.share() == 0 => (rgb, DrawnTextFill::None),
+                    Some((rgb, opacity)) => (rgb, DrawnTextFill::Translucent(opacity)),
+                    None => (color(props), DrawnTextFill::Solid),
+                }
+            }
+            Some(crate::props::TextFill::Gradient(gradient)) => {
+                let id = self.intern_text_gradient(gradient);
+                (color(props), DrawnTextFill::Gradient(id))
+            }
+            None => (color(props), DrawnTextFill::Solid),
+        }
+    }
+
+    /// Interns `gradient` and returns its index in [`Self::text_gradients`].
+    fn intern_text_gradient(
+        &mut self,
+        gradient: &f_office_drawingml::gradient::LinearGradient,
+    ) -> usize {
+        if let Some(index) = self
+            .text_gradients
+            .iter()
+            .position(|existing| existing == gradient)
+        {
+            return index;
+        }
+        let index = self.text_gradients.len();
+        self.text_gradients.push(gradient.clone());
+        index
+    }
+
     /// The font services of the layout.
     pub(crate) fn fonts(&self) -> &'a dyn Fonts {
         self.fonts
@@ -899,13 +950,14 @@ impl<'a> Shaper<'a> {
         } else {
             size
         };
+        let (color, text_fill) = self.resolve_text_fill(props);
         let face = Face {
             font: chosen.font,
             metrics: chosen.metrics,
             size,
             line_size,
             single_line: self.settings.single_line(),
-            color: color(props),
+            color,
             lines: self.settings.run_lines(
                 (props.underline, props.strike),
                 props.changed.unwrap_or(false),
@@ -931,6 +983,7 @@ impl<'a> Shaper<'a> {
                 phantom: props.phantom.unwrap_or(false),
             },
             outline: outline(props),
+            text_fill,
             effect: props.effect.unwrap_or(false),
             shadow_room: props.shadow.map_or_else(ShadowRoom::default, |shadow| {
                 self.settings.shadow_room(shadow, line_size)

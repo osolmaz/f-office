@@ -118,16 +118,18 @@ fn compare(
     args: &DiffArgs,
 ) -> Result<Found, Failure> {
     let mut found = Found::default();
+    let mut rasterizer = f_office_raster::Rasterizer::new();
     let names = ImageNames {
         outdir: &args.outdir,
         stem: stem(&args.after),
         digits: old.len().max(new.len()).to_string().len(),
     };
     for &number in &changes.changed {
-        let drawer = Drawer {
+        let mut drawer = Drawer {
             fonts,
             args,
             number,
+            rasterizer: &mut rasterizer,
         };
         let index = number - 1;
         if let Some(pages) = old.get(index).zip(new.get(index)) {
@@ -160,13 +162,14 @@ struct Drawer<'a> {
     args: &'a DiffArgs,
     /// The page's number, from 1.
     number: usize,
+    rasterizer: &'a mut f_office_raster::Rasterizer,
 }
 
 impl Drawer<'_> {
     /// Adds the changed regions of the page, `old` before and `new` after, to `found`, with the
     /// image of each while `found` holds fewer than `--max-regions` images.
     fn compare(
-        &self,
+        &mut self,
         (old, new): (&Page, &Page),
         names: &ImageNames<'_>,
         found: &mut Found,
@@ -191,7 +194,6 @@ impl Drawer<'_> {
                 found.files.push(Written {
                     path: path.clone(),
                     bytes,
-                    page: Some(self.number),
                 });
                 path
             });
@@ -207,22 +209,25 @@ impl Drawer<'_> {
 
     /// `page` drawn at `scale` times `--dpi`, with its warnings added to `warnings`.
     fn draw(
-        &self,
+        &mut self,
         page: &Page,
         scale: u32,
         warnings: &mut f_office_raster::Warnings,
     ) -> Result<Pixmap, Failure> {
         let dpi = self.args.dpi.get().saturating_mul(scale);
-        let drawn = f_office_raster::render_page(page, self.fonts, dpi).map_err(|error| {
-            Failure::new(
-                ErrorKind::Render,
-                format!(
-                    "page {} cannot be drawn at {dpi} pixels per inch: {error}: choose a lower \
-                     --dpi, or report the file to F-Office",
-                    self.number
-                ),
-            )
-        })?;
+        let drawn = self
+            .rasterizer
+            .render_page(page, self.fonts, dpi)
+            .map_err(|error| {
+                Failure::new(
+                    ErrorKind::Render,
+                    format!(
+                        "page {} cannot be drawn at {dpi} pixels per inch: {error}: choose a lower \
+                         --dpi, or report the file to F-Office",
+                        self.number
+                    ),
+                )
+            })?;
         for (warning, count) in drawn.warnings.iter() {
             warnings.add(warning.clone(), count);
         }
@@ -232,7 +237,7 @@ impl Drawer<'_> {
     /// The PNG files of the region images of `areas`, from the pages `pages` drawn at
     /// [`IMAGE_SCALE`] times `--dpi`.
     fn images(
-        &self,
+        &mut self,
         (old, new): (&Page, &Page),
         areas: &[PixelBox],
         warnings: &mut f_office_raster::Warnings,

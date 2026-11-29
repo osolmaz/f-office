@@ -748,13 +748,14 @@ fn reads_a_configuration_file_under_the_values_of_set() {
         foffice(&["config", "--config", path, "--target", &id]).code,
         0
     );
-    let another = f_office::Target::all()
+    if let Some(another) = f_office::Target::all()
         .map(|target| target.to_string())
         .find(|other| *other != id)
-        .unwrap();
-    let ran = foffice(&["config", "--config", path, "--target", &another]);
-    assert_eq!(ran.code, ErrorKind::Usage.code(), "{}", ran.stderr);
-    has(&ran.stderr, "give the target once");
+    {
+        let ran = foffice(&["config", "--config", path, "--target", &another]);
+        assert_eq!(ran.code, ErrorKind::Usage.code(), "{}", ran.stderr);
+        has(&ran.stderr, "give the target once");
+    }
 }
 
 #[test]

@@ -47,6 +47,7 @@ fn run(font: FontId, size: i32, color: Rgb, glyphs: &[(u32, i32, i32)]) -> Item 
             })
             .collect(),
         outline: None,
+        filled: true,
         effect: false,
         turn: None,
     })
@@ -665,6 +666,7 @@ fn draws_a_glyph_with_each_point_of_its_outline_on_a_half_emu() {
         text: String::new(),
         glyphs: vec![glyph],
         outline: None,
+        filled: true,
         effect: false,
         turn: None,
     });

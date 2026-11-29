@@ -1175,6 +1175,7 @@ impl Layout<'_> {
                 self.roomed_axis(chart, (axis, plot), frame)?
             }
         };
+        let twin = plot;
         let across = self.axis_across(chart, frame, &mut plot)?;
         if plot.right <= plot.left
             || plot.bottom <= plot.top
@@ -1194,7 +1195,12 @@ impl Layout<'_> {
         // legend.
         // quirk: ChartPlotArea::FontLines (src/quirks.rs)
         let axes_and_legend = rule == PlotRule::FontLines
-            && self.chart_texts(chart, (&axis, across, plot, crossing), frame, &mut items);
+            && self.chart_texts(
+                chart,
+                (&axis, across, plot, crossing),
+                (twin, frame),
+                &mut items,
+            );
         Some((
             items,
             DrawnText {

@@ -1729,7 +1729,7 @@ fn warns_of_the_fills_and_effects_of_text_with_their_part_and_holds_no_text() {
         )
     };
     let body = [
-        run("<w14:textFill><w14:noFill/></w14:textFill>"),
+        run(r#"<w14:textFill><w14:gradFill><w14:path w14:path="circle"/></w14:gradFill></w14:textFill>"#),
         run(r#"<w14:textOutline w14:w="9525"><w14:gradFill/></w14:textOutline>"#),
         // A reflection that shows nothing gives no warning.
         run(r#"<w14:reflection w14:sx="0" w14:sy="0"/>"#),
@@ -1975,7 +1975,8 @@ fn warns_of_each_unsupported_run_property_with_its_feature() {
     let black = r#"<w14:srgbClr w14:val="000000"/>"#;
     // Markup of each property that shows its feature. The match has no wildcard, so a new
     // property does not compile until it is named here.
-    let markup = |property: UnsupportedProperty| match property {
+    let markup = |property: UnsupportedProperty| {
+        match property {
         UnsupportedProperty::Outline => "<w:outline/>".to_owned(),
         UnsupportedProperty::Shadow => "<w:shadow/>".to_owned(),
         UnsupportedProperty::Emboss => "<w:emboss/>".to_owned(),
@@ -2002,10 +2003,14 @@ fn warns_of_each_unsupported_run_property_with_its_feature() {
         UnsupportedProperty::Effect(TextEffect::Depth) => {
             r#"<w14:props3d w14:extrusionH="57150"/>"#.to_owned()
         }
-        UnsupportedProperty::TextFill => "<w14:textFill><w14:noFill/></w14:textFill>".to_owned(),
+        UnsupportedProperty::TextFill => {
+            r#"<w14:textFill><w14:gradFill><w14:path w14:path="circle"/></w14:gradFill></w14:textFill>"#
+                .to_owned()
+        }
         UnsupportedProperty::TextOutlineFill => {
             r#"<w14:textOutline w14:w="9525"><w14:gradFill/></w14:textOutline>"#.to_owned()
         }
+    }
     };
     for property in UnsupportedProperty::ALL {
         let body = format!(

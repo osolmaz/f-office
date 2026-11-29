@@ -10,7 +10,11 @@ use f_office::{
 };
 use f_office_fonts::{FontDb, FontError};
 use f_office_paint::Page;
-use f_office_raster::{Pixmap, RasterError, Warned};
+use f_office_raster::{Pixmap, RasterError, Rasterizer, Warned};
+
+/// Bounded decoded-image cache for one browser document (16 MiB), keeping mobile tab memory low
+/// while avoiding repeated image decodes across adjacent tiles and pages.
+const WASM_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::content::{self, FontNeed, OutlineEntry, TextRun};
 
@@ -136,6 +140,7 @@ impl Renderer {
             laid_out: opened.value,
             warnings: opened.warnings,
             fonts: Rc::clone(&self.fonts),
+            rasterizer: RefCell::new(Rasterizer::with_image_cache_bytes(WASM_IMAGE_CACHE_BYTES)),
         })
     }
 
@@ -162,6 +167,7 @@ pub struct Document {
     laid_out: f_office::Document,
     warnings: f_office::Warnings,
     fonts: Rc<RefCell<FontDb>>,
+    rasterizer: RefCell<Rasterizer>,
 }
 
 impl Document {
@@ -210,7 +216,10 @@ impl Document {
     pub fn render_page(&self, index: u32, dpi: u32) -> Result<Warned<Pixmap>, Error> {
         let page = self.page(index)?;
         let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
-        f_office_raster::render_page(page, &fonts, dpi).map_err(Error::Raster)
+        let mut rasterizer = self.rasterizer.try_borrow_mut().map_err(|_| Error::Busy)?;
+        rasterizer
+            .render_page(page, &fonts, dpi)
+            .map_err(Error::Raster)
     }
 
     /// Draws only the rectangular pixel tile `region` of page `index` at `dpi` pixels per inch
@@ -229,7 +238,10 @@ impl Document {
     ) -> Result<Warned<Pixmap>, Error> {
         let page = self.page(index)?;
         let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
-        f_office_raster::render_region(page, &fonts, region, dpi).map_err(Error::Raster)
+        let mut rasterizer = self.rasterizer.try_borrow_mut().map_err(|_| Error::Busy)?;
+        rasterizer
+            .render_region(page, &fonts, region, dpi)
+            .map_err(Error::Raster)
     }
 
     /// Writes the pages as a PDF file with the renderer's fonts subset and embedded, with the

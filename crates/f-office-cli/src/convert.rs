@@ -7,7 +7,7 @@ use crate::Environment;
 use crate::args::{Cli, ConvertArgs, OutputKind};
 use crate::document::{self, Opened};
 use crate::failure::{ErrorKind, Failure};
-use crate::files::{Written, png, stem, write_all};
+use crate::files::{ReportedFile, Written, prepare_outputs, stem, write_all, write_page_png};
 use crate::output::{Format, Out, escaped, shell_word};
 use crate::pages::{out_of_range, page_span};
 
@@ -42,7 +42,7 @@ pub(crate) fn run(
         layered,
     } = document::open(&args.file, cli, environment, out)?;
     let stem = stem(&args.file);
-    let (outdir, files) = match args.to {
+    let reported = match args.to {
         OutputKind::Pdf => {
             let pdf = document
                 .write_pdf(&fonts)
@@ -58,67 +58,71 @@ pub(crate) fn run(
                 }
                 None => (args.outdir.clone(), args.outdir.join(format!("{stem}.pdf"))),
             };
-            (
-                dir,
-                vec![Written {
-                    path,
-                    bytes: pdf.value,
-                    page: None,
-                }],
-            )
+            let files = vec![Written {
+                path: path.clone(),
+                bytes: pdf.value,
+            }];
+            write_all(&files, &dir, args.force)?;
+            vec![ReportedFile { path, page: None }]
         }
-        OutputKind::Png => (
-            args.outdir.clone(),
-            page_images(&document, &fonts, args, &stem, out)?,
-        ),
+        OutputKind::Png => write_page_images(&document, &fonts, args, &stem, out)?,
     };
-    write_all(&files, &outdir, args.force)?;
-    report(&files, document.page_count(), args, out);
+    report(&reported, document.page_count(), args, out);
     Ok(())
 }
 
-/// The PNG images of the pages of `args.pages`, or of every page.
-fn page_images(
+/// Renders and streams each requested page image directly to disk without buffering all PNG files
+/// in memory, checking existing files up front so `--force` rules remain atomic.
+fn write_page_images(
     document: &Document,
     fonts: &f_office::FontDatabase,
     args: &ConvertArgs,
     stem: &str,
     out: &mut Out<'_>,
-) -> Result<Vec<Written>, Failure> {
+) -> Result<Vec<ReportedFile>, Failure> {
     let count = document.page_count();
     let span = page_span(args.pages, count)?;
     let digits = count.to_string().len();
-    let mut files = Vec::new();
-    for number in span {
+    let targets: Vec<(usize, std::path::PathBuf)> = span
+        .map(|number| {
+            (
+                number,
+                args.outdir.join(format!("{stem}-{number:0digits$}.png")),
+            )
+        })
+        .collect();
+    let paths: Vec<std::path::PathBuf> = targets.iter().map(|(_, path)| path.clone()).collect();
+    prepare_outputs(&paths, &args.outdir, args.force)?;
+
+    let dpi = args.dpi.get();
+    let mut rasterizer = f_office_raster::Rasterizer::new();
+    let mut reported = Vec::with_capacity(targets.len());
+    for (number, path) in targets {
         let page = number
             .checked_sub(1)
             .and_then(|index| document.page(index))
             .ok_or_else(|| out_of_range(number, count))?;
-        let dpi = args.dpi.get();
-        let image = f_office_raster::render_page(page, fonts, dpi).map_err(|error| {
-            Failure::new(
-                ErrorKind::Render,
-                format!(
-                    "page {number} of {} cannot be drawn at {dpi} pixels per inch: {error}: \
-                     choose a lower --dpi, or report the file to F-Office",
-                    args.file.display()
-                ),
-            )
-        })?;
-        for (warning, times) in image.warnings.iter() {
+        let warnings = write_page_png(
+            &path,
+            page,
+            fonts,
+            dpi,
+            (&args.file, number),
+            &mut rasterizer,
+        )?;
+        for (warning, times) in warnings.iter() {
             out.warning(warning.kind(), warning, times);
         }
-        files.push(Written {
-            path: args.outdir.join(format!("{stem}-{number:0digits$}.png")),
-            bytes: png(&image.value, number)?,
+        reported.push(ReportedFile {
+            path,
             page: Some(number),
         });
     }
-    Ok(files)
+    Ok(reported)
 }
 
 /// Writes the names of the written files, with their pages, and the next command.
-fn report(files: &[Written], page_count: usize, args: &ConvertArgs, out: &mut Out<'_>) {
+fn report(files: &[ReportedFile], page_count: usize, args: &ConvertArgs, out: &mut Out<'_>) {
     match out.format {
         Format::Json => {
             let written: Vec<_> = files

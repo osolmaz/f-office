@@ -3357,11 +3357,7 @@ impl Part {
         let label_size = axis_text.size;
         let scaling = &value_axis.scaling;
         let legend = drawn_legend(legend, &text)?;
-        group_limits(
-            &group,
-            legend.place,
-            (drawn.x_format.as_ref(), &category_axis),
-        )?;
+        group_limits(drawn.x_format.as_ref(), &category_axis)?;
         let mut warnings = Warnings::new();
         let title = drawn_title(title, rules, &text, &mut warnings)?;
         let plot_place = plot_place(plot_layout.as_ref());
@@ -3543,26 +3539,10 @@ fn categories_of(series: &[Series], data_table: bool) -> Result<usize, ChartReas
     Ok(categories)
 }
 
-/// Why a drawn case of `group` whose legend stands at `legend` is not drawn: a scatter chart
-/// with a legend, or a scatter chart whose x labels, with the format of its series' cached x
+/// Why a drawn scatter chart is not drawn: its x labels, with the format of its series' cached x
 /// values `x_format` and the x axis `x_axis`, are not in General, the axis' own format or else
 /// the caches'.
-fn group_limits(
-    group: &ChartGroup,
-    legend: Option<LegendPlace>,
-    (x_format, x_axis): (Option<&FormatCode>, &Axis),
-) -> Result<(), ChartReason> {
-    if legend.is_some() {
-        match group {
-            ChartGroup::Columns { .. }
-            | ChartGroup::Bars { .. }
-            | ChartGroup::Lines { .. }
-            | ChartGroup::Pie { .. }
-            | ChartGroup::Doughnut { .. }
-            | ChartGroup::Combo { .. } => {}
-            ChartGroup::Scatter { .. } => return Err(ChartReason::ScatterLegend),
-        }
-    }
+fn group_limits(x_format: Option<&FormatCode>, x_axis: &Axis) -> Result<(), ChartReason> {
     let general =
         x_format.is_none_or(|format| x_axis.own_format.as_ref().unwrap_or(format).is_general());
     meets([(general, ChartReason::OtherNumberFormat)])

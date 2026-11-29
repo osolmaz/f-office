@@ -379,7 +379,7 @@ impl ColorNames {
 }
 
 /// The namespace of WordprocessingML 2010 ([MS-DOCX] 2.1).
-const WORD_2010: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+pub(crate) const WORD_2010: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Base {

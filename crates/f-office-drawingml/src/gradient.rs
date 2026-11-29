@@ -7,9 +7,11 @@ use f_office_units::scale::DRAWING_WHOLE;
 use f_office_warnings::Warnings;
 use f_office_xml::{Document, NodeId};
 
-use crate::color::{ColorNames, DrawColor, PlaceholderModifiers, SchemeColors, percentage};
+use crate::color::{
+    ColorNames, DrawColor, PlaceholderModifiers, SchemeColors, WORD_2010, percentage,
+};
 use crate::fixed::{ONE, rounded, sin_cos};
-use crate::{A, Warning, attribute_of, integer_of};
+use crate::{A, Warning, attribute_of, integer, integer_of};
 
 mod curve;
 #[cfg(test)]
@@ -60,6 +62,47 @@ impl LinearGradient {
     #[must_use]
     pub fn read(doc: &Document, fill: NodeId, warnings: &mut Warnings<Warning>) -> Option<Self> {
         Self::read_inner(doc, fill, false, warnings)
+    }
+
+    /// Reads a Word 2010 text gradient fill (`w14:gradFill`, [MS-DOCX] 2.6.1), where elements
+    /// and attributes carry the `w14` namespace (`w14:gsLst`, `w14:gs`, `w14:pos`, `w14:lin`,
+    /// `w14:ang`, `w14:scaled`). Returns `None` for path shades (`w14:path`), translucent stops,
+    /// unsupported modifiers, out-of-range angles or stop positions, or fewer than 2 / more than
+    /// 256 stops.
+    #[must_use]
+    pub fn read_word2010(
+        doc: &Document,
+        fill: NodeId,
+        warnings: &mut Warnings<Warning>,
+    ) -> Option<Self> {
+        let (angle, scaled) = read_word2010_head(doc, fill)?;
+        let list = doc.child(fill, WORD_2010, "gsLst")?;
+        let mut stops = Vec::new();
+        for stop in doc
+            .child_elements(list)
+            .filter(|&node| doc.is(node, WORD_2010, "gs"))
+        {
+            if stops.len() == MOST_STOPS {
+                return None;
+            }
+            let place = percentage(doc.attribute(stop, Some(WORD_2010), "pos")?)?;
+            let (color, unread) =
+                DrawColor::read_marked(doc, stop, ColorNames::Word2010, warnings)?;
+            if !(0..=DRAWING_WHOLE).contains(&place) || unread || !color.opaque() {
+                return None;
+            }
+            stops.push((place, color));
+        }
+        if stops.len() < FEWEST_STOPS {
+            return None;
+        }
+        stops.sort_by_key(|&(place, _)| place);
+        Some(Self {
+            stops,
+            angle,
+            scaled,
+            rot_with_shape: true,
+        })
     }
 
     /// Reads a shape's gradient fill (`a:gradFill`), like [`Self::read`] except that an omitted
@@ -144,6 +187,21 @@ impl LinearGradient {
     /// The axis of the gradient over `corners`.
     pub(crate) fn axis_for(&self, corners: (Point, Point)) -> Option<(Point, Point)> {
         self.axis(corners)
+    }
+
+    /// The gradient item that fills `commands` (with `fill_rule`) along the gradient's axis over
+    /// the box from `top_left` to `bottom_right`, its colors resolved by `scheme`.
+    #[must_use]
+    pub fn fill_path(
+        &self,
+        commands: Vec<PathCommand>,
+        fill_rule: FillRule,
+        corners: (Point, Point),
+        scheme: &SchemeColors,
+    ) -> Option<GradientItem> {
+        let stops = self.resolve_stops(scheme)?;
+        let axis = self.axis(corners)?;
+        Some(GradientItem::new(commands, fill_rule, axis, stops))
     }
 
     /// The gradient item that fills the box from `top_left` to `bottom_right` with the
@@ -284,6 +342,28 @@ fn sample_place(index: usize, count: usize) -> u32 {
     let end = u64::from(GradientStop::END);
     u32::try_from((2 * part * end + whole) / (2 * whole))
         .map_or(GradientStop::END, |place| place.min(GradientStop::END))
+}
+
+/// Reads the linear-shade `(angle, scaled)` header of a Word 2010 `w14:gradFill`, returning
+/// `None` for `<w14:path>` or an out-of-range angle.
+fn read_word2010_head(doc: &Document, fill: NodeId) -> Option<(i64, bool)> {
+    if doc.child(fill, WORD_2010, "path").is_some() {
+        return None;
+    }
+    let Some(shade) = doc.child(fill, WORD_2010, "lin") else {
+        return Some((0, false));
+    };
+    let angle = match doc.attribute(shade, Some(WORD_2010), "ang") {
+        Some(text) => integer(text)?,
+        None => 0,
+    };
+    if !(0..FULL_TURN).contains(&angle) {
+        return None;
+    }
+    let scaled = doc
+        .attribute(shade, Some(WORD_2010), "scaled")
+        .is_some_and(crate::boolean);
+    Some((angle, scaled))
 }
 
 /// Reads the linear-shade parameters `(angle, scaled, rot_with_shape)` of `a:gradFill`,

@@ -1,7 +1,7 @@
 //! Faces at their sizes, and the glyphs measured with them.
 
 use f_office_fonts::FontId;
-use f_office_paint::{Outline, Rgb};
+use f_office_paint::{Opacity, Outline, Rgb};
 use f_office_units::Length;
 
 use super::SingleLine;
@@ -39,6 +39,8 @@ pub struct Face {
     pub math: MathFace,
     /// The line along the outline of each glyph, if any.
     pub outline: Option<Outline>,
+    /// How each glyph's interior is filled (`w14:textFill`).
+    pub text_fill: DrawnTextFill,
     /// Whether the run has an effect that F-Office does not draw, such as a reflection.
     pub effect: bool,
     /// The room that the shadow of the run's text takes in its line.
@@ -55,6 +57,20 @@ pub struct Face {
     pub scale: Option<i64>,
     /// How the face stands in for the one that the run asks for.
     pub standing: Standing,
+}
+
+/// How a run's glyph interiors are filled (`w14:textFill`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DrawnTextFill {
+    /// Normal opaque solid fill in [`Face::color`].
+    #[default]
+    Solid,
+    /// No interior fill (`w14:noFill`): hollow when outlined, hidden when not.
+    None,
+    /// Translucent solid fill in [`Face::color`] at this opacity (`0 < opacity < FULL`).
+    Translucent(Opacity),
+    /// Linear gradient fill interned in [`super::Shaper::text_gradient`].
+    Gradient(usize),
 }
 
 /// The room that the shadow of a run's text takes in its line, past the face's own ascent and

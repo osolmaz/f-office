@@ -2035,11 +2035,20 @@ fn leaves_out_a_scatter_chart_of_a_form_that_its_rules_do_not_draw() {
     let two_points =
         r#"<c:ptCount val="2"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>3</c:v></c:pt>"#;
     let legend = format!(
-        r#"</c:plotArea><c:legend><c:legendPos val="r"/>{}</c:legend>"#,
+        r#"</c:plotArea><c:legend><c:legendPos val="b"/>{}</c:legend>"#,
         text(900)
     );
+    // A scatter chart with a legend is drawn under `ChartScatter::Drawn`.
+    let with_legend = scatter_chart().replacen("</c:plotArea>", &legend, 1);
+    assert_eq!(
+        read_scatter(&with_legend, ChartScatter::Drawn)
+            .unwrap()
+            .columns
+            .legend,
+        Some(crate::chart::LegendPlace::Bottom)
+    );
     // Each change of the scatter chart, and the reason that leaves it out.
-    let cases: [(&str, String, ChartReason); 9] = [
+    let cases: [(&str, String, ChartReason); 8] = [
         (
             r#"<c:scatterStyle val="lineMarker"/>"#,
             r#"<c:scatterStyle val="smoothMarker"/>"#.to_owned(),
@@ -2080,7 +2089,6 @@ fn leaves_out_a_scatter_chart_of_a_form_that_its_rules_do_not_draw() {
             r#"<c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt>"#.to_owned(),
             ChartReason::SeriesLengths,
         ),
-        ("</c:plotArea>", legend, ChartReason::ScatterLegend),
     ];
     for (from, to, reason) in cases {
         let chart = scatter_chart().replacen(from, &to, 1);

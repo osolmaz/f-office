@@ -89,6 +89,7 @@ fn run(fonts: &FontDb, font: FontId, text: &str, size: Length, color: Rgb, at: P
         text: text.to_owned(),
         glyphs,
         outline: None,
+        filled: true,
         effect: false,
         turn: None,
     })
@@ -910,6 +911,7 @@ fn skips_runs_without_glyphs_or_size_and_rectangles_without_area() {
         text: String::new(),
         glyphs: Vec::new(),
         outline: None,
+        filled: true,
         effect: false,
         turn: None,
     });
@@ -1456,6 +1458,7 @@ fn moves_the_glyphs_of_a_turned_or_scaled_run_back_through_the_turns_inverse() {
         text: "ab".to_owned(),
         glyphs: vec![glyph(1_000, 2_000), glyph(1_600, 2_000)],
         outline: None,
+        filled: true,
         effect: false,
         turn: None,
     };

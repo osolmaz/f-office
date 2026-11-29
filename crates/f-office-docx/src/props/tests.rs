@@ -586,13 +586,25 @@ fn warns_of_the_fills_and_effects_of_text_that_draw_something_it_does_not_draw()
             r#"<w14:props3d w14:extrusionH="0" w14:contourW="0" w14:prstMaterial="none"><w14:bevelT w14:prst="circle"/><w14:bevelB w14:w="38100" w14:h="0"/></w14:props3d>"#.into(),
             vec![],
         ),
-        // A fill that is empty, a gradient or not opaque; a solid opaque fill is `w:color`.
-        ("<w14:textFill><w14:noFill/></w14:textFill>".into(), vec![fill]),
+        // Supported text fills (noFill, opaque linear gradFill, solidFill with/without alpha) draw
+        // without warning; unsupported fills (path/radial gradFill, translucent gradient stops)
+        // still warn `text-fill-not-supported`.
+        ("<w14:textFill><w14:noFill/></w14:textFill>".into(), vec![]),
         (
             r#"<w14:textFill><w14:gradFill><w14:gsLst><w14:gs w14:pos="0"><w14:schemeClr w14:val="accent1"/></w14:gs><w14:gs w14:pos="100000"><w14:schemeClr w14:val="accent2"/></w14:gs></w14:gsLst><w14:lin w14:ang="5400000" w14:scaled="0"/></w14:gradFill></w14:textFill>"#.into(),
+            vec![],
+        ),
+        (
+            r#"<w14:textFill><w14:gradFill><w14:gsLst><w14:gs w14:pos="0"><w14:srgbClr w14:val="FF0000"/></w14:gs><w14:gs w14:pos="100000"><w14:srgbClr w14:val="0000FF"/></w14:gs></w14:gsLst><w14:path w14:path="circle"/></w14:gradFill></w14:textFill>"#.into(),
             vec![fill],
         ),
-        (format!("<w14:textFill><w14:solidFill>{half}</w14:solidFill></w14:textFill>"), vec![fill]),
+        (
+            format!(
+                r#"<w14:textFill><w14:gradFill><w14:gsLst><w14:gs w14:pos="0">{half}</w14:gs><w14:gs w14:pos="100000">{black}</w14:gs></w14:gsLst><w14:lin w14:ang="0" w14:scaled="0"/></w14:gradFill></w14:textFill>"#
+            ),
+            vec![fill],
+        ),
+        (format!("<w14:textFill><w14:solidFill>{half}</w14:solidFill></w14:textFill>"), vec![]),
         (format!("<w14:textFill><w14:solidFill>{black}</w14:solidFill></w14:textFill>"), vec![]),
         (
             r#"<w14:textFill><w14:solidFill><w14:schemeClr w14:val="accent1"><w14:lumMod w14:val="75000"/></w14:schemeClr></w14:solidFill></w14:textFill>"#.into(),
