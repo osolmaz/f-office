@@ -45,4 +45,5 @@ jobs:
           npm --prefix packages/js ci || npm --prefix packages/js install
           node packages/js/scripts/build.mjs
           node packages/js/scripts/smoke.mjs
-          npm --prefix packages/js pack --dry-run
+          (cd packages/js && npm pack --dry-run)
+          npx --yes publint packages/js

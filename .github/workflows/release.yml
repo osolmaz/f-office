@@ -113,7 +113,7 @@ jobs:
           node packages/js/scripts/build.mjs
           node packages/js/scripts/smoke.mjs
           npx --yes publint packages/js
-          npm --prefix packages/js publish --provenance --access public
+          (cd packages/js && npm publish --provenance --access public)
 
   build-binaries:
     name: Build foffice (${{ matrix.target }})
