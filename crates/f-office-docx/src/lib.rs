@@ -78,8 +78,7 @@ use f_office_xml::Document;
 
 use crate::body::{Block, Body, ParagraphIds, References, Sections, read_header_story};
 use crate::layout::{
-    BookmarkNumbers, BookmarkPages, Context, EarlierPass, HeaderStyles, LaterAnchors, Layout,
-    NoteHeights, NotePlaces, PageWraps, PartStory, Pass, SectionLayout, Stories,
+    Context, EarlierPass, HeaderStyles, Layout, PartStory, Pass, SectionLayout, Stories,
 };
 use crate::note_setup::NotePosition;
 use crate::numbering::Numbering;
@@ -682,6 +681,8 @@ fn lay_out(
     let mut body = parts::read_with(&doc, (&main, body_node), &mut reading, |part, node| {
         Body::read(part, node, (reader, settings.mode_rules))
     });
+    // Free the main XML tree before reading media, headers/footers, and running layout passes.
+    drop(doc);
     body.place_pages(&reader.template_section(), settings.gutter_at_top);
     attach_parts(
         package,
@@ -861,7 +862,7 @@ fn layout_passes(
     body: &Body,
 ) -> Pass {
     let stories = context.for_stories();
-    let mut first_pass =
+    let first_pass =
         Layout::new((&context, &stories), sections, shaper.fork()).run_with_wraps(body);
     let counts = body::refers_to_pages(&body.blocks);
     // Headers and footers with `STYLEREF` fields take the height of their page's text.
@@ -879,96 +880,62 @@ fn layout_passes(
     {
         return first_pass;
     }
-    // The fonts drawn in another way count from every pass, also from the passes that are
-    // dropped, as they counted when the forks of the shaper wrote into one shared record;
-    // counting only the pass that gives the pages, as the warnings do, would be a change of its
-    // own.
-    let mut font_notes = std::mem::take(&mut first_pass.font_notes);
+    // Move the small cross-pass state directly into `context.earlier` and drop `first_pass`
+    // (its display list and placed lines) before allocating the second pass.
     let page_count = f_office_units::count_factor(first_pass.list.pages().len());
-    // Word takes the pages of the bookmarks that `PAGEREF` fields show from a layout in which
-    // the `REF` fields still show their stored results, and prints them computed: the passes
-    // that find the pages keep the stored results, and a last pass computes them.
     let stored_refs = body::refers_to_pages_and_numbers(&body.blocks);
-    let mut next_pass =
-        |wraps: &PageWraps,
-         (bookmarks, numbers): (&BookmarkPages, &BookmarkNumbers),
-         (places, note_heights): (&NotePlaces, &NoteHeights),
-         (later, stored_number_refs): (&LaterAnchors, bool)| {
-            context.earlier = EarlierPass {
-                page_count: counts.then_some(page_count),
-                wraps: wraps.clone(),
-                bookmarks: Some(bookmarks.clone()),
-                bookmark_numbers: numbers.clone(),
-                stored_number_refs,
-                header_styles: if header_fields {
-                    first_pass.styles.clone()
-                } else {
-                    HeaderStyles::default()
-                },
-                note_places: places.clone(),
-                later_anchors: later.clone(),
-                note_heights: note_heights.clone(),
-            };
-            Layout::new((&context, &stories), sections, shaper.fork()).run_with_wraps(body)
-        };
-    // A second pass can move a bookmark to another page, as when its wraps move the text, and
-    // then a third pass shows the pages that the second pass found.
-    // It can also move a drawing to another page than the one that its wrap started, and then
-    // the next pass starts the pages with the wraps where this one found them.
-    // A footnote whose number changes can move a footnote to another page, and then the next
-    // pass numbers the footnotes by the places that this one found.
-    // A drawing that waits for the page of its anchor lets the text before it go on, and that
-    // can move the anchor of another drawing to a later page, which the next pass places there.
-    // A drawing of the body that took other footnotes than its page holds lets the next pass
-    // place it with the footnotes that this one found.
-    let mut wraps = first_pass.wraps.clone();
-    let mut bookmarks = first_pass.bookmarks.clone();
-    let mut numbers = first_pass.bookmark_numbers.clone();
-    let mut places = first_pass.note_places.clone();
-    let mut later = first_pass.later_anchors.clone();
-    let mut note_heights = first_pass.note_heights.clone();
-    let mut pass = next_pass(
-        &wraps,
-        (&bookmarks, &numbers),
-        (&places, &note_heights),
-        (&later, stored_refs),
-    );
+    let mut font_notes = first_pass.font_notes;
+    context.earlier = EarlierPass {
+        page_count: counts.then_some(page_count),
+        wraps: first_pass.wraps,
+        bookmarks: Some(first_pass.bookmarks),
+        bookmark_numbers: first_pass.bookmark_numbers,
+        stored_number_refs: stored_refs,
+        header_styles: if header_fields {
+            first_pass.styles
+        } else {
+            HeaderStyles::default()
+        },
+        note_places: first_pass.note_places,
+        later_anchors: first_pass.later_anchors,
+        note_heights: first_pass.note_heights,
+    };
+    let mut pass = Layout::new((&context, &stories), sections, shaper.fork()).run_with_wraps(body);
     for _ in 0..params::FURTHER_PASSES {
-        let moved = wraps.after(&pass.wraps);
-        let grew = later.join(&pass.later_anchors);
+        let moved = context.earlier.wraps.after(&pass.wraps);
+        let grew = context.earlier.later_anchors.join(&pass.later_anchors);
         if moved.is_none()
-            && pass.bookmarks == bookmarks
-            && pass.bookmark_numbers == numbers
-            && pass.note_places == places
+            && context.earlier.bookmarks.as_ref() == Some(&pass.bookmarks)
+            && pass.bookmark_numbers == context.earlier.bookmark_numbers
+            && pass.note_places == context.earlier.note_places
             && !grew
             && !pass.notes_missed
         {
             break;
         }
-        wraps = moved.unwrap_or(wraps);
-        bookmarks.clone_from(&pass.bookmarks);
-        numbers.clone_from(&pass.bookmark_numbers);
-        places.clone_from(&pass.note_places);
-        note_heights.clone_from(&pass.note_heights);
-        font_notes.add(std::mem::take(&mut pass.font_notes));
-        pass = next_pass(
-            &wraps,
-            (&bookmarks, &numbers),
-            (&places, &note_heights),
-            (&later, stored_refs),
-        );
+        if let Some(wraps) = moved {
+            context.earlier.wraps = wraps;
+        }
+        context.earlier.bookmarks = Some(pass.bookmarks);
+        context.earlier.bookmark_numbers = pass.bookmark_numbers;
+        context.earlier.note_places = pass.note_places;
+        context.earlier.note_heights = pass.note_heights;
+        font_notes.add(pass.font_notes);
+        drop(pass.list);
+        drop(pass.lines);
+        drop(pass.tables);
+        pass = Layout::new((&context, &stories), sections, shaper.fork()).run_with_wraps(body);
     }
     if stored_refs {
-        bookmarks.clone_from(&pass.bookmarks);
-        font_notes.add(std::mem::take(&mut pass.font_notes));
-        pass = next_pass(
-            &wraps,
-            (&bookmarks, &numbers),
-            (&places, &note_heights),
-            (&later, false),
-        );
+        context.earlier.bookmarks = Some(pass.bookmarks);
+        context.earlier.stored_number_refs = false;
+        font_notes.add(pass.font_notes);
+        drop(pass.list);
+        drop(pass.lines);
+        drop(pass.tables);
+        pass = Layout::new((&context, &stories), sections, shaper.fork()).run_with_wraps(body);
     }
-    font_notes.add(std::mem::take(&mut pass.font_notes));
+    font_notes.add(pass.font_notes);
     pass.font_notes = font_notes;
     pass
 }
@@ -1267,10 +1234,12 @@ fn related_xml(
         .ok_or_else(|| (source.to_owned(), Reason::Unlinked))?;
     let fault = |reason| (rel.target.clone(), reason);
     let bytes = package
-        .part(&rel.target)
+        .read_part(&rel.target)
+        .ok()
+        .flatten()
         .ok_or_else(|| fault(Reason::Missing))?;
     let (doc, root) =
-        parts::xml(package, (&rel.target, bytes), warnings).map_err(|_| fault(Reason::NotXml))?;
+        parts::xml(package, (&rel.target, &bytes), warnings).map_err(|_| fault(Reason::NotXml))?;
     Ok((rel.target.clone(), doc, root))
 }
 

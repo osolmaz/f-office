@@ -118,10 +118,10 @@ pub(crate) fn parse(
     name: &str,
     warnings: &mut Warnings,
 ) -> Result<Option<(Document, NodeId)>, Error> {
-    let Some(bytes) = package.part(name) else {
+    let Some(bytes) = package.read_part(name).ok().flatten() else {
         return Ok(None);
     };
-    match (xml(package, (name, bytes), warnings), role.when_bad()) {
+    match (xml(package, (name, &bytes), warnings), role.when_bad()) {
         (Ok(read), _) => Ok(Some(read)),
         (Err(error), WhenBad::Stops) => Err(Error::Xml(error)),
         (Err(_), WhenBad::Skipped) => {

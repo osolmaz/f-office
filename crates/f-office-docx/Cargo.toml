@@ -18,7 +18,7 @@ f-office-fonts = { version = "0.1.0", path = "../f-office-fonts" }
 f-office-effects = { version = "0.1.0", path = "../f-office-effects" }
 f-office-hyphenate = { version = "0.1.0", path = "../f-office-hyphenate" }
 f-office-opc = { version = "0.1.0", path = "../f-office-opc" }
-f-office-paint = { version = "0.1.0", path = "../f-office-paint" }
+f-office-paint = { version = "0.1.0", path = "../f-office-paint", features = ["decode"] }
 f-office-units = { version = "0.1.0", path = "../f-office-units" }
 f-office-vml = { version = "0.1.0", path = "../f-office-vml" }
 f-office-warnings = { version = "0.1.0", path = "../f-office-warnings" }
