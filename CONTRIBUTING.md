@@ -26,4 +26,4 @@ node packages/js/scripts/smoke.mjs
 ## Commits & licensing
 
 - Use [Conventional Commits](https://www.conventionalcommits.org/) and sign off commits with `git commit -s` (Developer Certificate of Origin).
-- Unless explicitly stated otherwise, any contribution intentionally submitted for inclusion in F-Office is dual-licensed under `MIT OR Apache-2.0`, without additional terms or conditions.
+- Unless explicitly stated otherwise, any contribution intentionally submitted for inclusion in F-Office is licensed under the Apache License, Version 2.0 (`Apache-2.0`), without additional terms or conditions.

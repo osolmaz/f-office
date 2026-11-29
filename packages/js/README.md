@@ -77,4 +77,4 @@ WebAssembly linear memory can grow but never shrink. For phones and memory-const
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+Licensed under `Apache-2.0`.

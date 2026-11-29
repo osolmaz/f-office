@@ -155,11 +155,11 @@ jobs:
           mkdir -p "${STAGE}"
           if [ "${{ matrix.archive }}" = "zip" ]; then
             cp "target/${{ matrix.target }}/release/foffice.exe" "${STAGE}/"
-            cp LICENSE-MIT LICENSE-APACHE NOTICE README.md "${STAGE}/"
+            cp LICENSE NOTICE README.md "${STAGE}/"
             (cd "${STAGE}" && 7z a "../${NAME}.zip" .)
           else
             cp "target/${{ matrix.target }}/release/foffice" "${STAGE}/"
-            cp LICENSE-MIT LICENSE-APACHE NOTICE README.md "${STAGE}/"
+            cp LICENSE NOTICE README.md "${STAGE}/"
             tar -czf "dist/${NAME}.tar.gz" -C "${STAGE}" .
           fi
       - uses: actions/upload-artifact@v4

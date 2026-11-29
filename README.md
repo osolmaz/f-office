@@ -134,7 +134,7 @@ F-Office is early work (`0.1.x`), and its public API may evolve before `1.0`.
 
 ## License
 
-Dual-licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option. See [NOTICE](NOTICE) for third-party attributions.
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for third-party attributions.
 
 ---
 

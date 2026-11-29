@@ -2,7 +2,7 @@
   "name": "@f-office/wasm",
   "version": "0.1.0",
   "description": "Render and convert DOCX documents to pixels and PDF with Microsoft Word layout in browsers and Node.js.",
-  "license": "MIT OR Apache-2.0",
+  "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,
   "repository": {
