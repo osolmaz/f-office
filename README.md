@@ -4,13 +4,9 @@
   <br>F-Office
 </h1>
 <p align="center">
-  A pixel-accurate renderer, editor, and diff engine for Office documents, written in Rust.
+  A drop-in replacement for Microsoft Word, for the agentic era.
   <br />
-  Currently supports Word (DOCX) documents. Other Office file types will follow.
-  <br />
-  Renders pages as images or PDF, natively and in the browser via WebAssembly.
-  <br />
-  <a href="#about">About</a>
+  <a href="https://f-office.org">Live demo (f-office.org)</a>
   ·
   <a href="#install-foffice-cli">CLI</a>
   ·
@@ -21,17 +17,13 @@
   <a href="#roadmap-and-status">Roadmap</a>
 </p>
 
-## About
+F-Office is a Rust layout, rendering, and editing engine for DOCX documents, built for AI agents and applications that need every page to break the way Microsoft Word breaks it.
 
-F-Office lays out, renders, edits, and compares DOCX documents with Microsoft Word's pagination. Each page is built to match the page Microsoft Word prints for the same file, starting with Word for Windows (`word-win`, the default target) and growing to other Office Open XML formats such as Excel and PowerPoint.
+In contracts, filings, and reports, pagination is part of the document. People notice where a page ends, how a table splits across pages, and which line a signature lands on, so an edit that shifts a page break can spoil a document even when every word is right. F-Office closes that loop. An agent or program can inspect paragraphs and tables by stable address, apply atomic edit lists that either land in full or leave the file untouched, see exactly which pages moved, and render full pages or cropped diffs to PNG or PDF before handing the file back.
 
-For a DOCX file, F-Office reads the package lazily and lays out text with Word's rules for fonts, lines, paragraphs, lists, tables, headers, footers, footnotes, floating shapes, charts, and sections. The result is a display list of positioned glyphs, rectangles, paths, and images that `f-office-raster` draws into pixels (full pages or viewport tiles) and `f-office-pdf` writes as a PDF with embedded font subsets.
+Microsoft Word lays out documents using Windows and Office fonts that are absent on Linux servers, containers, and browsers. The `foffice` CLI bundles metric-compatible open fonts from [Compatifont](https://github.com/osolmaz/compatifont) (OFL-1.1) so lines break at the same word on any machine, with no copy of Word and no Windows host. The same engine compiles to WebAssembly (`@f-office/wasm`) for browser and Node.js apps, using lazy ZIP reading and tiled rendering to stay within mobile memory budgets.
 
-- **CLI (`foffice`)**: Convert DOCX files to PDF or PNG page images, inspect paragraphs and tables with stable block addresses, apply atomic structured or raw XML edits, visually diff two DOCX files with cropped change regions, and generate a live agent skill (`foffice skill`).
-- **Rust library (`f-office`)**: Open DOCX packages from bytes or seekable files, lay out pages for `word-win` (preview `word-mac` and `word-web` targets are gated behind the `preview-targets` Cargo feature), extract reading-order text maps, apply verified edits, and export PDFs.
-- **Browser & Node.js library (`@f-office/wasm`)**: Render DOCX pages or viewport tiles to RGBA pixels or PDF in WebAssembly with TypeScript types, automatic resource disposal, and a recyclable Web Worker client.
-
-The F stands for Free. Any other reading is on you.
+Currently supports Word for Windows (`word-win`) DOCX files, with Excel and PowerPoint planned next. The F stands for Free. Any other reading is on you.
 
 ## Install `foffice` (CLI)
 
@@ -68,11 +60,11 @@ foffice diff report.docx report-v2.docx --outdir diff
 foffice skill --outdir .agents/skills
 ```
 
-By default, `foffice` bundles open metric-compatible fonts from the independent [Compatifont](https://github.com/osolmaz/compatifont) project (OFL-1.1) for common Office families (Arial, Arial Narrow, Times New Roman, Calibri, Cambria, Cambria Math, Aptos, Aptos Display, Courier New, Georgia, Segoe UI, Comic Sans MS, and the Office symbol fonts) when those fonts are not installed on your system.
+By default, `foffice` bundles open metric-compatible fonts from [Compatifont](https://github.com/osolmaz/compatifont) (OFL-1.1) covering Arial, Arial Narrow, Times New Roman, Calibri, Cambria, Cambria Math, Aptos, Aptos Display, Courier New, Georgia, Segoe UI, Comic Sans MS, and the Office symbol fonts when those fonts are not installed on your system.
 
 ## Use from Rust
 
-The library itself does not ship fonts — pass your own font files or open metric-compatible fonts from [Compatifont](https://github.com/osolmaz/compatifont).
+The library itself does not ship fonts. Pass your own font files or open metric-compatible fonts from [Compatifont](https://github.com/osolmaz/compatifont).
 
 Add `f-office` to your `Cargo.toml`:
 
