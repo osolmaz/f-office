@@ -7,12 +7,12 @@
 use f_office_drawingml::effect::OuterShadow;
 use f_office_drawingml::effect::{ShadowColor, ShadowOffset};
 use f_office_effects::{
-    FillRule as ShadowRule, MaskSource, Outline, Picture, PictureMask, PixelLength, Place, Scene,
-    Segment, Shadow, Share,
+    FillRule as ShadowRule, MaskFormat, MaskSource, Outline, Picture, PictureMask, PixelLength,
+    Place, Scene, Segment, Shadow, Share, SoftEdge, SoftEdgeBorder,
 };
 use f_office_paint::{
     FillRule, Image, ImageColor, ImageFormat, ImageItem, InkConversion, Item, Opacity, PathCommand,
-    PathItem, Point, Rect,
+    PathItem, Point, Rect, Rgb, Turn,
 };
 use f_office_units::scale::DRAWING_WHOLE;
 use f_office_units::{Edges, Length, div_round, div_round_i128};
@@ -152,6 +152,145 @@ pub(super) fn stroked_picture(
         blur,
         color,
     )
+}
+
+/// Inputs to [`soft_edge_picture`]: source raster bytes, picture frame, crop, optional outside
+/// border `(color, width)`, color effects, opacity, turn, and soft-edge radius.
+pub(super) struct SoftEdgePlacement<'a> {
+    pub(super) format: MaskFormat,
+    pub(super) data: &'a [u8],
+    pub(super) shown: Edges<Length>,
+    pub(super) crop: Edges<i64>,
+    pub(super) border: Option<(Rgb, Length)>,
+    pub(super) opacity: Opacity,
+    pub(super) color: ImageColor,
+    pub(super) turn: Option<Turn>,
+    pub(super) radius: Length,
+}
+
+/// Converts `(w_len, h_len)` into `200 ppi` pixel dimensions when within [`f_office_paint::MAX_DECODED_BYTES`].
+fn soft_edge_pixels(w_len: Length, h_len: Length) -> Option<(u32, u32)> {
+    if w_len <= Length::ZERO || h_len <= Length::ZERO {
+        return None;
+    }
+    let ppi = i128::from(SHADOW_PIXELS_PER_INCH);
+    let inch = i128::from(Length::UNITS_PER_INCH);
+    let ceil_px = |side: Length| {
+        let count = ((i128::from(side.units()) * ppi + inch - 1) / inch).max(1);
+        u32::try_from(count).ok()
+    };
+    let (w_px, h_px) = (ceil_px(w_len)?, ceil_px(h_len)?);
+    let bytes_per_pixel = u64::from(u32::BITS / u8::BITS);
+    let bytes = u64::from(w_px)
+        .checked_mul(u64::from(h_px))?
+        .checked_mul(bytes_per_pixel)?;
+    (bytes <= f_office_paint::MAX_DECODED_BYTES).then_some((w_px, h_px))
+}
+
+/// Pixel dimensions `(w_px, h_px)` and centered page box for a soft-edged picture expanded by `bw`
+/// on each side at [`SHADOW_PIXELS_PER_INCH`].
+fn soft_edge_frame(shown: Edges<Length>, bw: Length) -> Option<((u32, u32), Edges<Length>)> {
+    let expanded = Edges {
+        left: shown.left.checked_sub(bw)?,
+        top: shown.top.checked_sub(bw)?,
+        right: shown.right.checked_add(bw)?,
+        bottom: shown.bottom.checked_add(bw)?,
+    };
+    let (w_len, h_len) = (expanded.width(), expanded.height());
+    let (w_px, h_px) = soft_edge_pixels(w_len, h_len)?;
+    let ppi = i128::from(SHADOW_PIXELS_PER_INCH);
+    let inch = i128::from(Length::UNITS_PER_INCH);
+    let px_to_len = |px: u32| {
+        let units = div_round_i128(i128::from(px) * inch, ppi);
+        i64::try_from(units).ok().map(Length::from_units)
+    };
+    let (draw_w, draw_h) = (px_to_len(w_px)?, px_to_len(h_px)?);
+    let draw_left = expanded.left.checked_sub((draw_w - w_len).div_round(2))?;
+    let draw_top = expanded.top.checked_sub((draw_h - h_len).div_round(2))?;
+    let placed = Edges::placed(draw_left, draw_top, draw_w, draw_h)?;
+    Some(((w_px, h_px), placed))
+}
+
+/// Validates and converts `crop` to signed 32-bit shares when a positive visible slice remains.
+fn soft_edge_crop(crop: Edges<i64>) -> Option<[i32; 4]> {
+    if DRAWING_WHOLE - crop.left - crop.right <= 0 || DRAWING_WHOLE - crop.top - crop.bottom <= 0 {
+        return None;
+    }
+    Some([
+        i32::try_from(crop.left).ok()?,
+        i32::try_from(crop.top).ok()?,
+        i32::try_from(crop.right).ok()?,
+        i32::try_from(crop.bottom).ok()?,
+    ])
+}
+
+/// Computes `(erode, blur)` pixel lengths for a soft edge of `radius` at [`SHADOW_PIXELS_PER_INCH`].
+fn soft_edge_radii(radius: Length) -> Option<(PixelLength, PixelLength)> {
+    let ppi = i128::from(SHADOW_PIXELS_PER_INCH);
+    let inch = i128::from(Length::UNITS_PER_INCH);
+    let parts = blur_parts(radius);
+    let erode_whole = (i128::from(radius.units()) * ppi / (inch * parts)) * parts;
+    let erode = PixelLength::ratio(i64::try_from(erode_whole).ok()?, 1)?;
+    let (spread, over) = SHADOW_BLUR_SPREAD;
+    let blur = PixelLength::ratio(
+        radius
+            .units()
+            .checked_mul(SHADOW_PIXELS_PER_INCH)?
+            .checked_mul(spread)?,
+        Length::UNITS_PER_INCH.checked_mul(over)?,
+    )?;
+    Some((erode, blur))
+}
+
+/// One effect picture ([`Scene::SoftEdge`]) for a raster picture with `a:softEdge`, sampled at
+/// [`SHADOW_PIXELS_PER_INCH`] over the picture's shown box expanded by any solid outside border.
+pub(super) fn soft_edge_picture(spec: SoftEdgePlacement<'_>) -> Option<Item> {
+    if spec.radius <= Length::ZERO {
+        return None;
+    }
+    let crop = soft_edge_crop(spec.crop)?;
+    let bw = spec
+        .border
+        .map_or(Length::ZERO, |(_, w)| w.max(Length::ZERO));
+    let ((w_px, h_px), placed) = soft_edge_frame(spec.shown, bw)?;
+    let (erode, blur) = soft_edge_radii(spec.radius)?;
+    let border = match spec.border {
+        Some((rgb, _)) => Some(SoftEdgeBorder {
+            width: PixelLength::ratio(
+                bw.units().checked_mul(SHADOW_PIXELS_PER_INCH)?,
+                Length::UNITS_PER_INCH,
+            )?,
+            color: [rgb.r, rgb.g, rgb.b],
+        }),
+        None => None,
+    };
+    let picture = Picture {
+        width: w_px,
+        height: h_px,
+        scene: Scene::SoftEdge(SoftEdge {
+            format: spec.format,
+            data: spec.data.to_vec(),
+            crop,
+            border,
+            erode,
+            blur,
+        }),
+    };
+    Some(Item::Image(ImageItem {
+        x: placed.left,
+        y: placed.top,
+        width: placed.width(),
+        height: placed.height(),
+        clip: None,
+        turn: spec.turn,
+        image: Image {
+            format: ImageFormat::EffectPicture,
+            data: picture.encode().into(),
+            opacity: spec.opacity,
+            color: spec.color,
+            inks: InkConversion::EmbeddedProfile,
+        },
+    }))
 }
 
 /// One effect picture ([`Scene::Shadow`]) of `outlines` (each with its fill rule and stroke

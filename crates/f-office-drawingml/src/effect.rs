@@ -132,10 +132,45 @@ pub fn effects(
         .child(props, A, "effectLst")
         .and_then(|list| doc.child(list, A, "outerShdw"))
         .and_then(|node| outer_shadow(doc, node, warnings).map(|shadow| (node, shadow)));
-    for feature in features(doc, props, shadow.as_ref().map(|(node, _)| *node), warnings) {
+    let drawn = shadow
+        .as_ref()
+        .map_or(&[][..], |(node, _)| std::slice::from_ref(node));
+    for feature in features(doc, props, drawn, warnings) {
         warnings.push(Warning::FeatureNotSupported { feature });
     }
     shadow.map(|(_, shadow)| shadow)
+}
+
+/// The drawable outer shadow and soft-edge radius (`a:softEdge`) of a picture's properties
+/// `props` (`pic:spPr`), warning in `warnings` of every other unsupported effect or 3-D look. A
+/// soft edge with `rad="0"` clears the warning and returns `None`.
+pub(crate) fn picture_effects_of(
+    doc: &Document,
+    props: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> (Option<OuterShadow>, Option<Length>) {
+    let list = doc.child(props, A, "effectLst");
+    let shadow = list
+        .and_then(|list| doc.child(list, A, "outerShdw"))
+        .and_then(|node| outer_shadow(doc, node, warnings).map(|shadow| (node, shadow)));
+    let soft_edge = list
+        .and_then(|list| doc.child(list, A, "softEdge"))
+        .and_then(|node| {
+            let rad = emus_of(doc, node, "rad", warnings).unwrap_or(Length::ZERO);
+            (rad >= Length::ZERO).then_some((node, rad))
+        });
+    let mut drawn = Vec::with_capacity(2);
+    if let Some((node, _)) = &shadow {
+        drawn.push(*node);
+    }
+    if let Some((node, _)) = &soft_edge {
+        drawn.push(*node);
+    }
+    for feature in features(doc, props, &drawn, warnings) {
+        warnings.push(Warning::FeatureNotSupported { feature });
+    }
+    let radius = soft_edge.and_then(|(_, rad)| (rad > Length::ZERO).then_some(rad));
+    (shadow.map(|(_, shadow)| shadow), radius)
 }
 
 /// An outer shadow defined in a theme's effect style (`a:effectStyle/a:effectLst/a:outerShdw`),
@@ -250,18 +285,20 @@ pub(crate) fn effect_style(
                 },
             ))
         });
-    let left_out =
-        !features(doc, style, drawn.as_ref().map(|(node, _)| *node), warnings).is_empty();
+    let drawn_slice = drawn
+        .as_ref()
+        .map_or(&[][..], |(node, _)| std::slice::from_ref(node));
+    let left_out = !features(doc, style, drawn_slice, warnings).is_empty();
     (drawn.map(|(_, shadow)| shadow), left_out)
 }
 
 /// The features of the effects and the 3-D look of the properties `props`, each once, as
-/// [`effects`] warns of them, without the effect `drawn` that a layout draws, with the
+/// [`effects`] warns of them, without the effects `drawn` that a layout draws, with the
 /// warnings of the values of the 3-D look in `warnings`.
 fn features(
     doc: &Document,
     props: NodeId,
-    drawn: Option<NodeId>,
+    drawn: &[NodeId],
     warnings: &mut Warnings<Warning>,
 ) -> Vec<Feature> {
     let mut features = Vec::new();
@@ -269,7 +306,7 @@ fn features(
         .child(props, A, "effectLst")
         .into_iter()
         .flat_map(|list| doc.child_elements(list))
-        .filter(|effect| Some(*effect) != drawn)
+        .filter(|effect| !drawn.contains(effect))
         .filter_map(|effect| {
             EFFECTS
                 .iter()

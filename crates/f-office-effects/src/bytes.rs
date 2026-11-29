@@ -5,7 +5,7 @@
 
 use crate::{
     Angle, FillRule, MaskFormat, MaskSource, Outline, Picture, PictureMask, Pie, PixelLength,
-    Place, Scene, Segment, Shadow, Share, Slice,
+    Place, Scene, Segment, Shadow, Share, Slice, SoftEdge, SoftEdgeBorder,
 };
 
 /// The first bytes of a picture.
@@ -16,6 +16,9 @@ const PIE: u8 = 1;
 
 /// The kind of a shadow's scene.
 const SHADOW: u8 = 2;
+
+/// The kind of a soft-edge picture's scene.
+const SOFT_EDGE: u8 = 3;
 
 /// The kinds of a shadow outline's rules.
 const RULES: [(u8, FillRule); 2] = [(0, FillRule::NonZero), (1, FillRule::EvenOdd)];
@@ -50,6 +53,7 @@ pub(crate) fn write(picture: &Picture) -> Vec<u8> {
     match &picture.scene {
         Scene::Pie(pie) => write_pie(pie, &mut out),
         Scene::Shadow(shadow) => write_shadow(shadow, &mut out),
+        Scene::SoftEdge(soft_edge) => write_soft_edge(soft_edge, &mut out),
     }
     out
 }
@@ -141,6 +145,31 @@ fn write_pie(pie: &Pie, out: &mut Vec<u8>) {
     }
 }
 
+/// The kind and the values of `soft_edge`, added to `out`.
+fn write_soft_edge(soft_edge: &SoftEdge, out: &mut Vec<u8>) {
+    out.push(SOFT_EDGE);
+    let code = MASK_FORMATS
+        .iter()
+        .find(|(_, kind)| *kind == soft_edge.format)
+        .map_or(1, |(code, _)| *code);
+    out.push(code);
+    for side in soft_edge.crop {
+        out.extend(side.to_le_bytes());
+    }
+    match soft_edge.border {
+        Some(border) => {
+            out.push(1);
+            out.extend(border.width.0.to_le_bytes());
+            out.extend(border.color);
+        }
+        None => out.push(0),
+    }
+    out.extend(soft_edge.erode.0.to_le_bytes());
+    out.extend(soft_edge.blur.0.to_le_bytes());
+    out.extend(count(soft_edge.data.len()));
+    out.extend(&soft_edge.data);
+}
+
 /// The picture of `data`, or `None` when the bytes are not one.
 pub(crate) fn read(data: &[u8]) -> Option<Picture> {
     let mut input = Input(data.strip_prefix(MARK)?);
@@ -148,6 +177,7 @@ pub(crate) fn read(data: &[u8]) -> Option<Picture> {
     let scene = match input.take::<1>()? {
         [PIE] => Scene::Pie(read_pie(&mut input)?),
         [SHADOW] => Scene::Shadow(read_shadow(&mut input)?),
+        [SOFT_EDGE] => Scene::SoftEdge(read_soft_edge(&mut input)?),
         _ => return None,
     };
     input.0.is_empty().then_some(Picture {
@@ -272,6 +302,38 @@ fn read_place(input: &mut Input) -> Option<Place> {
     })
 }
 
+/// The outside border of a soft-edged picture from `input` when its leading tag was `1`.
+fn read_soft_edge_border(input: &mut Input) -> Option<SoftEdgeBorder> {
+    Some(SoftEdgeBorder {
+        width: PixelLength(input.i64()?),
+        color: input.take::<3>()?,
+    })
+}
+
+/// The values of a soft-edged picture from `input`.
+fn read_soft_edge(input: &mut Input) -> Option<SoftEdge> {
+    let [code] = input.take::<1>()?;
+    let format = MASK_FORMATS.iter().find(|(kind, _)| *kind == code)?.1;
+    let crop = [input.i32()?, input.i32()?, input.i32()?, input.i32()?];
+    let border = match input.take::<1>()? {
+        [0] => None,
+        [1] => Some(read_soft_edge_border(input)?),
+        _ => return None,
+    };
+    let erode = PixelLength(input.i64()?);
+    let blur = PixelLength(input.i64()?);
+    let len = usize::try_from(input.u32()?).ok()?;
+    let data = input.slice(len)?.to_vec();
+    Some(SoftEdge {
+        format,
+        data,
+        crop,
+        border,
+        erode,
+        blur,
+    })
+}
+
 /// The bytes not read yet.
 struct Input<'a>(&'a [u8]);
 
@@ -284,6 +346,10 @@ impl<'a> Input<'a> {
 
     fn u32(&mut self) -> Option<u32> {
         self.take().map(u32::from_le_bytes)
+    }
+
+    fn i32(&mut self) -> Option<i32> {
+        self.take().map(i32::from_le_bytes)
     }
 
     fn i64(&mut self) -> Option<i64> {

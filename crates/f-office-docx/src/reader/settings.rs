@@ -914,7 +914,7 @@ impl PlotRules {
         self,
         (gap, overlap, stacking): (i64, i64, BarStacking),
         bar_count: usize,
-        looks: Vec<LineLook>,
+        (looks, line_stacking): (Vec<LineLook>, BarStacking),
     ) -> Result<ChartGroup, ChartReason> {
         match self.combo_charts {
             ChartComboCharts::Unknown => Err(ChartReason::NotOneGroup),
@@ -925,6 +925,7 @@ impl PlotRules {
                 stacking,
                 bar_count,
                 looks,
+                line_stacking,
             }),
         }
     }

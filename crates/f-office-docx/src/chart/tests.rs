@@ -184,7 +184,8 @@ fn reads_a_line_chart_with_its_lines_width_and_the_colors_of_its_lines() {
     assert_eq!(
         columns.group,
         ChartGroup::Lines {
-            looks: vec![plain.clone(), plain]
+            looks: vec![plain.clone(), plain],
+            stacking: super::BarStacking::Clustered,
         }
     );
     assert_eq!(columns.series.len(), 2);
@@ -201,7 +202,7 @@ fn line_looks(xml: &str) -> Result<Vec<LineLook>, ChartReason> {
         doc.root().unwrap(),
     )?;
     match found.columns.group {
-        ChartGroup::Lines { looks } => Ok(looks),
+        ChartGroup::Lines { looks, .. } => Ok(looks),
         ChartGroup::Columns { .. }
         | ChartGroup::Bars { .. }
         | ChartGroup::Scatter { .. }
@@ -2144,7 +2145,7 @@ fn line_forms(
             .with_smooth_lines(smooth),
     )?;
     match part.columns.group {
-        ChartGroup::Lines { looks } | ChartGroup::Scatter { looks, .. } => {
+        ChartGroup::Lines { looks, .. } | ChartGroup::Scatter { looks, .. } => {
             Ok(looks.iter().map(|look| look.form).collect())
         }
         ChartGroup::Columns { .. }
@@ -2174,7 +2175,7 @@ fn line_strokes(
             .with_line_strokes(strokes),
     )?;
     match part.columns.group {
-        ChartGroup::Lines { looks } => {
+        ChartGroup::Lines { looks, .. } => {
             Ok(looks.iter().map(|look| (look.width, look.dash)).collect())
         }
         ChartGroup::Columns { .. }
@@ -2246,7 +2247,7 @@ fn line_markers(
             .with_marker_looks(looks),
     )?;
     match part.columns.group {
-        ChartGroup::Lines { looks } => Ok(looks
+        ChartGroup::Lines { looks, .. } => Ok(looks
             .iter()
             .map(|look| {
                 look.marker.as_ref().map(|marker: &Marker| {
@@ -3605,4 +3606,69 @@ fn reads_explicit_axis_crossings_under_set_rule() {
     assert_eq!(read("", r#"<c:crossesAt val="-2"/>"#, Set), Some(AutoZero));
     assert_eq!(read("", val2, Set), None);
     assert_eq!(read(r#"<c:crosses val="max"/>"#, "", Set), None);
+}
+
+#[test]
+fn reads_stacked_and_percent_stacked_lines_under_stacked_bars_quirk() {
+    use super::BarStacking;
+    use crate::quirks::ChartStackedBars::{Stacked, Unknown};
+
+    let xml = |grouping: &str| {
+        format!(
+            r#"<c:chartSpace xmlns:c="{C}" xmlns:a="{A}"><c:chart><c:autoTitleDeleted val="1"/><c:plotArea>
+            <c:lineChart><c:grouping val="{grouping}"/><c:varyColors val="0"/>
+              <c:ser><c:idx val="0"/><c:order val="0"/>
+                <c:spPr><a:ln w="28575" cap="rnd"><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill><a:round/></a:ln></c:spPr>
+                <c:marker><c:symbol val="none"/></c:marker>
+                <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt></c:strCache></c:strRef></c:cat>
+                <c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>2</c:v></c:pt><c:pt idx="1"><c:v>4</c:v></c:pt></c:numCache></c:numRef></c:val>
+              </c:ser>
+              <c:axId val="1"/><c:axId val="2"/>
+            </c:lineChart>
+            <c:catAx><c:axId val="1"/><c:scaling/><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx>
+            <c:valAx><c:axId val="2"/><c:scaling/><c:delete val="0"/><c:axPos val="l"/><c:numFmt formatCode="General" sourceLinked="1"/><c:crossAx val="1"/></c:valAx>
+            </c:plotArea></c:chart></c:chartSpace>"#
+        )
+    };
+    let separators = crate::NumberSeparators::new('.', ',').unwrap();
+    let read_line = |grouping: &str, quirk: crate::quirks::ChartStackedBars| {
+        let doc = parse(&xml(grouping));
+        let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_stacked_bars(quirk)
+            .with_label_formats(crate::quirks::ChartLabelFormats::Codes, Some(separators));
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+    };
+
+    assert_eq!(
+        read_line("stacked", Unknown).map(|_| ()),
+        Err(ChartReason::StackedLines)
+    );
+    assert_eq!(
+        read_line("percentStacked", Unknown).map(|_| ()),
+        Err(ChartReason::StackedLines)
+    );
+
+    let stacked = read_line("stacked", Stacked).unwrap();
+    assert_eq!(
+        stacked.columns.group.line_stacking(),
+        Some(BarStacking::Stacked)
+    );
+
+    // A 100%-stacked line chart with General sourceLinked axis defaults to `0%` value formatting.
+    let percent = read_line("percentStacked", Stacked).unwrap();
+    assert_eq!(
+        percent.columns.group.line_stacking(),
+        Some(BarStacking::PercentStacked)
+    );
+    let fmt = percent.columns.value_format.as_ref().unwrap();
+    let written = fmt.write(Decimal::parse("0.5").unwrap()).unwrap();
+    let text: String = written
+        .pieces
+        .iter()
+        .filter_map(|p| match p {
+            super::LabelPiece::Text(t) => Some(t.as_str()),
+            super::LabelPiece::Blank(_) => None,
+        })
+        .collect();
+    assert_eq!(text, "50%");
 }

@@ -255,12 +255,16 @@ pub enum ChartGroup {
         /// Whether the series' bars stand side by side, stacked, or 100%-stacked.
         stacking: BarStacking,
     },
-    /// Lines (`c:lineChart` with the standard grouping): each series one line through its
-    /// values in its line's color ([`Series::fill`]), with round caps and round joins, in the
-    /// form of its look ([`LineForm`]), and markers at its points when its look has them.
+    /// Lines (`c:lineChart` with `standard`, `stacked`, or `percentStacked` grouping): each series
+    /// one line through its values in its line's color ([`Series::fill`]), with round caps and
+    /// round joins, in the form of its look ([`LineForm`]), and markers at its points when its
+    /// look has them.
     Lines {
         /// The look of each series, in the order of the series.
         looks: Vec<LineLook>,
+        /// How the line series stack (`Clustered` for standard unstacked, `Stacked`, or
+        /// `PercentStacked`).
+        stacking: BarStacking,
     },
     /// Scatter points of lines and markers (`c:scatterChart` with
     /// `c:scatterStyle val="lineMarker"`, or `smoothMarker` on a target that draws smooth lines):
@@ -317,6 +321,9 @@ pub enum ChartGroup {
         bar_count: usize,
         /// The line look of each trailing line series (`Columns::series[bar_count..]`).
         looks: Vec<LineLook>,
+        /// How the line group stacks its trailing line series (`Clustered` for standard or
+        /// `Stacked`).
+        line_stacking: BarStacking,
     },
 }
 
@@ -344,6 +351,20 @@ impl ChartGroup {
             | Self::Bars { stacking, .. }
             | Self::Combo { stacking, .. } => Some(stacking),
             Self::Lines { .. }
+            | Self::Scatter { .. }
+            | Self::Pie { .. }
+            | Self::Doughnut { .. } => None,
+        }
+    }
+
+    /// How a line or combination group stacks its line series (`Clustered` for standard unstacked,
+    /// `Stacked`, or `PercentStacked`), or `None` for another chart group.
+    pub(crate) const fn line_stacking(&self) -> Option<BarStacking> {
+        match *self {
+            Self::Lines { stacking, .. } => Some(stacking),
+            Self::Combo { line_stacking, .. } => Some(line_stacking),
+            Self::Columns { .. }
+            | Self::Bars { .. }
             | Self::Scatter { .. }
             | Self::Pie { .. }
             | Self::Doughnut { .. } => None,
@@ -1917,9 +1938,9 @@ enum HiddenLine {
 
 /// A line chart (`c:lineChart`, ECMA-376 Part 1, 21.2.2.97).
 struct Lines {
-    /// Whether each series stands on its own values (`c:grouping val="standard"`, the default),
-    /// not stacked.
-    standard: bool,
+    /// How the series stack (`c:grouping`: `"standard"` or omitted -> `Clustered`, `"stacked"` ->
+    /// `Stacked`, `"percentStacked"` -> `PercentStacked`, unknown -> `None`).
+    grouping: Option<BarStacking>,
     /// Whether the group adds drop lines, high-low lines or up-down bars (`c:dropLines`,
     /// `c:hiLowLines`, `c:upDownBars`).
     extras: bool,
@@ -2614,10 +2635,15 @@ impl Group {
             .collect();
         let group_labels = doc.child(node, C, "dLbls");
         if doc.is(node, C, "lineChart") {
-            let standard = doc
+            let grouping = match doc
                 .child(node, C, "grouping")
                 .and_then(|grouping| doc.attribute(grouping, None, "val"))
-                .is_none_or(|val| val == "standard");
+            {
+                None | Some("standard") => Some(BarStacking::Clustered),
+                Some("stacked") => Some(BarStacking::Stacked),
+                Some("percentStacked") => Some(BarStacking::PercentStacked),
+                Some(_) => None,
+            };
             let extras = ["dropLines", "hiLowLines", "upDownBars"]
                 .iter()
                 .any(|name| doc.child(node, C, name).is_some());
@@ -2631,7 +2657,7 @@ impl Group {
                 .map(|ser| ChartSeries::read(reader, (ser, group_labels), line_of, "val"))
                 .collect();
             return Ok(Self::Lines(Lines {
-                standard,
+                grouping,
                 extras,
                 shows_markers,
                 series,
@@ -2735,7 +2761,7 @@ impl Scatter {
             uniform_colors: Flag::of(reader.doc, node, "varyColors") == Flag::Off,
             extras,
             lines: Lines {
-                standard: true,
+                grouping: Some(BarStacking::Clustered),
                 extras: false,
                 shows_markers: true,
                 series,
@@ -2796,9 +2822,9 @@ impl Scatter {
             .into_iter()
             .find(|format| !format.is_general())
             .unwrap_or_else(FormatCode::general);
-        let (looks, series) = self
-            .lines
-            .drawn(default_style, HiddenLine::MarkersAlone, rules)?;
+        let (looks, _, series) =
+            self.lines
+                .drawn(default_style, HiddenLine::MarkersAlone, rules)?;
         Ok((
             ChartGroup::Scatter {
                 looks,
@@ -3071,7 +3097,7 @@ impl Lines {
         default_style: bool,
         hidden: HiddenLine,
         rules: PlotRules,
-    ) -> Result<(Vec<LineLook>, Vec<ChartSeries>), ChartReason> {
+    ) -> Result<(Vec<LineLook>, BarStacking, Vec<ChartSeries>), ChartReason> {
         self.drawn_with(default_style, hidden, rules, None)
     }
 
@@ -3083,10 +3109,14 @@ impl Lines {
         hidden: HiddenLine,
         rules: PlotRules,
         combo_colors: Option<(usize, usize)>,
-    ) -> Result<(Vec<LineLook>, Vec<ChartSeries>), ChartReason> {
+    ) -> Result<(Vec<LineLook>, BarStacking, Vec<ChartSeries>), ChartReason> {
+        if self.series.is_empty() {
+            return Err(ChartReason::NoSeries);
+        }
+        let stacking = rules
+            .bar_stacking(self.grouping)
+            .map_err(|_| ChartReason::StackedLines)?;
         meets([
-            (!self.series.is_empty(), ChartReason::NoSeries),
-            (self.standard, ChartReason::StackedLines),
             (!self.extras, ChartReason::LineExtras),
             (
                 rules.draws_smooth_lines() || !self.settings.iter().any(|line| line.smooth),
@@ -3135,7 +3165,7 @@ impl Lines {
                 dash,
             });
         }
-        Ok((looks, self.series))
+        Ok((looks, stacking, self.series))
     }
 }
 
@@ -3363,7 +3393,7 @@ impl Part {
         let plot_place = plot_place(plot_layout.as_ref());
         let category_crossing =
             category_crossing(&group, (category_axis.crosses, value_axis.crosses), rules);
-        let value_format = value_format(&value_axis, &drawn_series, rules);
+        let value_format = value_format(&group, &value_axis, &drawn_series, rules);
         let first_categories = first_categories(&group, &drawn_series);
         let series = drawn_series_of(
             drawn_series,
@@ -3589,9 +3619,10 @@ fn drawn_group(
     let bars = match <[Group; 1]>::try_from(groups) {
         Ok([Group::Bars(bars)]) => bars,
         Ok([Group::Lines(lines)]) => {
-            let (looks, series) = lines.drawn(default_style, HiddenLine::NoColor, rules)?;
+            let (looks, stacking, series) =
+                lines.drawn(default_style, HiddenLine::NoColor, rules)?;
             return Ok(DrawnGroup {
-                group: ChartGroup::Lines { looks },
+                group: ChartGroup::Lines { looks, stacking },
                 series,
                 vary_points: None,
                 x_format: None,
@@ -3703,13 +3734,20 @@ fn drawn_combo(
             }
         }
     }
-    let (looks, line_series) = lines.drawn_with(
+    let (looks, line_stacking, line_series) = lines.drawn_with(
         default_style,
         HiddenLine::NoColor,
         rules,
         Some((bar_count, total)),
     )?;
-    let group = rules.combo_group((bars.gap, bars.overlap, stacking), bar_count, looks)?;
+    if line_stacking == BarStacking::PercentStacked {
+        return Err(ChartReason::StackedLines);
+    }
+    let group = rules.combo_group(
+        (bars.gap, bars.overlap, stacking),
+        bar_count,
+        (looks, line_stacking),
+    )?;
     series.extend(line_series);
     Ok(DrawnGroup {
         group,
@@ -4083,14 +4121,32 @@ fn point_number(value: &str) -> Option<usize> {
 /// The label format of the value labels of a chart whose value axis is `axis` and whose series
 /// are `series` under `rules`: the axis' own, else the first series' cache format (or General
 /// without series), or `None` when the target does not write the format.
-fn value_format(axis: &Axis, series: &[ChartSeries], rules: PlotRules) -> Option<LabelFormat> {
+fn value_format(
+    group: &ChartGroup,
+    axis: &Axis,
+    series: &[ChartSeries],
+    rules: PlotRules,
+) -> Option<LabelFormat> {
     let place = LabelPlace::ValueAxis;
     if let Some(own) = &axis.own_format {
         return own.decided(rules, place);
     }
+    let percent_default = matches!(group.line_stacking(), Some(BarStacking::PercentStacked));
     series.first().map_or_else(
-        || FormatCode::general().decided(rules, place),
-        |first| first.format.decided(rules, place),
+        || {
+            if percent_default {
+                FormatCode("0%".to_owned()).decided(rules, place)
+            } else {
+                FormatCode::general().decided(rules, place)
+            }
+        },
+        |first| {
+            if percent_default && first.format.is_general() {
+                FormatCode("0%".to_owned()).decided(rules, place)
+            } else {
+                first.format.decided(rules, place)
+            }
+        },
     )
 }
 

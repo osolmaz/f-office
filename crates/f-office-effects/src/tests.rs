@@ -497,3 +497,50 @@ fn draws_opaque_picture_mask_without_image_decoder() {
     // u runs down from y=10..30 and is clipped to [0, 0.5) => y=10..20 is 128, y=20..30 is 0.
     assert_eq!([at(20, 15), at(20, 25), at(5, 15)], [128, 0, 0]);
 }
+
+#[test]
+fn round_trips_and_feathers_soft_edge_picture() {
+    let picture = Picture {
+        width: 40,
+        height: 40,
+        scene: Scene::SoftEdge(SoftEdge {
+            format: MaskFormat::Png,
+            data: vec![7, 8, 9],
+            crop: [0, 0, 0, 0],
+            border: Some(SoftEdgeBorder {
+                width: PixelLength::ratio(2, 1).unwrap(),
+                color: [204, 0, 0],
+            }),
+            erode: PixelLength::ratio(6, 1).unwrap(),
+            blur: PixelLength::ratio(2, 1).unwrap(),
+        }),
+    };
+    let encoded = picture.encode();
+    assert_eq!(bytes::read(&encoded), Some(picture));
+    assert_eq!(draw(&encoded, u64::MAX), Err(DrawError::Unfit));
+    let Rgba { pixels, .. } = draw_with_rgba(&encoded, u64::MAX, |format, data, _| {
+        assert_eq!(format, MaskFormat::Png);
+        assert_eq!(data, &[7, 8, 9]);
+        Ok(Rgba {
+            width: 4,
+            height: 4,
+            pixels: [32, 64, 128, 255].repeat(16),
+        })
+    })
+    .unwrap();
+    let alpha = alphas(&pixels);
+    let at = |column: usize, row: usize| alpha[row * 40 + column];
+    // Outer edge is feathered near 0, transition midpoint near 6 px is ~128, center is 255.
+    assert!(at(0, 20) < 10, "edge={}", at(0, 20));
+    assert!((100..=160).contains(&at(6, 20)), "mid={}", at(6, 20));
+    assert_eq!(at(20, 20), 255);
+    // Border pixel keeps border RGB; interior keeps source RGB.
+    assert_eq!(
+        &pixels[(20 * 40 + 1) * 4..(20 * 40 + 1) * 4 + 3],
+        [204, 0, 0]
+    );
+    assert_eq!(
+        &pixels[(20 * 40 + 20) * 4..(20 * 40 + 20) * 4 + 3],
+        [32, 64, 128]
+    );
+}

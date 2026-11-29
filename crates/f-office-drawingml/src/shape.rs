@@ -1578,8 +1578,8 @@ fn fixed_shadow(
     })
 }
 
-/// What F-Office can draw of the properties of a picture (`pic:spPr`): the line around it and
-/// its own outer shadow.
+/// What F-Office can draw of the properties of a picture (`pic:spPr`): the line around it, its
+/// own outer shadow, and its soft-edge radius.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PictureLook {
@@ -1588,6 +1588,9 @@ pub struct PictureLook {
     /// The picture's own outer shadow that a layout can draw ([`OuterShadow`]), of which the
     /// reader does not warn: a layout that does not draw it warns of [`Feature::Shadow`].
     pub shadow: Option<OuterShadow>,
+    /// The soft-edge radius (`a:softEdge/@rad`) when above zero, of which the reader does not
+    /// warn: a layout that cannot draw it warns of [`Feature::SoftEdge`].
+    pub soft_edge: Option<Length>,
 }
 
 /// Reads the properties `props` of a picture (`pic:spPr`): the line that F-Office can draw
@@ -1623,7 +1626,16 @@ pub fn picture_properties(
                 .attribute(xfrm, None, "rot")
                 .is_some_and(|rot| rot.trim().parse::<i64>() != Ok(0))
     });
-    let shadow = fixed_shadow(doc, props, turned, warnings);
+    let (raw_shadow, soft_edge) = effect::picture_effects_of(doc, props, warnings);
+    let shadow = raw_shadow.filter(|shadow| {
+        let fixed = !shadow.turns_with_shape() || !turned;
+        if !fixed {
+            warnings.push(Warning::FeatureNotSupported {
+                feature: Feature::Shadow,
+            });
+        }
+        fixed
+    });
     let line = doc.child(props, A, "ln").and_then(|ln| {
         let line = picture_line(doc, ln, warnings);
         let filled = color_holder(doc, ln).is_some() || other_fill(doc, ln).is_some();
@@ -1634,7 +1646,11 @@ pub fn picture_properties(
         }
         line
     });
-    PictureLook { line, shadow }
+    PictureLook {
+        line,
+        shadow,
+        soft_edge,
+    }
 }
 
 /// The line `ln` of a picture when it is single, solid and of one color (`a:solidFill`).

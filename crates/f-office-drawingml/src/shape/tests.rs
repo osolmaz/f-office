@@ -811,6 +811,24 @@ fn keeps_a_picture_s_shadow_unless_it_turns_with_the_turned_picture() {
 }
 
 #[test]
+fn reads_picture_soft_edge_radius_and_clears_warning() {
+    let read = |effect: &str| {
+        let props =
+            format!(r#"<a:spPr xmlns:a="{A}">{RECT}<a:effectLst>{effect}</a:effectLst></a:spPr>"#);
+        let doc = Document::parse(props.as_bytes(), &Limits::default()).unwrap();
+        let mut warnings = Warnings::new();
+        let look = super::picture_properties(&doc, doc.root().unwrap(), &mut warnings);
+        let kinds: Vec<_> = warnings.iter().map(|(w, _)| w.kind()).collect();
+        (look.soft_edge, kinds)
+    };
+    assert_eq!(read(r#"<a:softEdge rad="0"/>"#), (None, vec![]));
+    assert_eq!(
+        read(r#"<a:softEdge rad="63500"/>"#),
+        (Length::from_emus(63_500), vec![])
+    );
+}
+
+#[test]
 fn reads_a_single_solid_line_of_a_picture_and_warns_of_the_others() {
     let solid = r#"<a:solidFill><a:srgbClr val="C00000"/></a:solidFill>"#;
     let width = |emus| Length::from_emus(emus).unwrap();

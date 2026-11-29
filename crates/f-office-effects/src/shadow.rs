@@ -23,10 +23,10 @@ const CURVE_EDGE_PIXELS: f64 = 2.0;
 const BLUR_REACH: f64 = 3.0;
 
 /// The widest standard deviation of a blur, in pixels.
-const MOST_BLUR_PIXELS: f64 = 4_096.0;
+pub(crate) const MOST_BLUR_PIXELS: f64 = 4_096.0;
 
 /// The widest stroke along an outline, in pixels.
-const MOST_STROKE_PIXELS: f64 = 4_096.0;
+pub(crate) const MOST_STROKE_PIXELS: f64 = 4_096.0;
 
 /// The steps from no cover to full cover in which a blurred cover becomes an alpha.
 const COVER_STEPS: u64 = 1 << 16;
@@ -89,7 +89,7 @@ where
     clippy::cast_precision_loss,
     reason = "a place in a picture is far below 2^52 1,024ths of a pixel"
 )]
-fn pixels(units: i64) -> f64 {
+pub(crate) fn pixels(units: i64) -> f64 {
     units as f64 / SUBPIXELS as f64
 }
 
@@ -425,7 +425,7 @@ impl ResolvedMask {
     clippy::cast_precision_loss,
     reason = "clamped to 0..len - 1 before casting to usize"
 )]
-fn bilinear_axis(pos: f64, len: usize) -> (usize, usize, f64) {
+pub(crate) fn bilinear_axis(pos: f64, len: usize) -> (usize, usize, f64) {
     let last = len.saturating_sub(1);
     if pos <= 0.0 || last == 0 {
         return (0, 0, 0.0);
@@ -538,7 +538,7 @@ fn segment_distance_sq((px, py): Point, ((x0, y0), (x1, y1)): Edge) -> f64 {
     clippy::cast_sign_loss,
     reason = "sigma is at most MOST_BLUR_PIXELS, so the reach is far below 2^32"
 )]
-fn blur(covers: Vec<f64>, (columns, rows): (usize, usize), sigma: f64) -> Vec<f64> {
+pub(crate) fn blur(covers: Vec<f64>, (columns, rows): (usize, usize), sigma: f64) -> Vec<f64> {
     if sigma <= 0.0 {
         return covers;
     }

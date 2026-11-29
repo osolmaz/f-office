@@ -40,4 +40,5 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = true
+# Keep target_features intact for wasm-bindgen; wasm-opt strips debug/producers afterward.
+strip = false

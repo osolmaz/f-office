@@ -11,7 +11,7 @@ use f_office_fonts::FontId;
 use f_office_paint::{Glyph, GlyphRun, Item, Rgb};
 use f_office_units::{Edges, Length};
 
-use super::bars::BarSpans;
+use super::bars::{BarSpans, stacked_line_values};
 use super::{Across, BarDirection, Clusters, LabelLines, ValueAxis, chart_props, marker_size};
 use crate::chart::{
     Columns, DataLabelPosition, DataLabelText, Decimal, LabelFormat, LabelPiece, LineLook,
@@ -166,6 +166,7 @@ impl Layout<'_> {
         axis: &ValueAxis,
         plot: Edges<Length>,
     ) -> Option<Vec<Item>> {
+        let stacked = stacked_line_values(chart)?;
         let offset = chart.bar_series().len();
         let mut items = Vec::new();
         for (index, (one, look)) in chart.line_series().iter().zip(looks).enumerate() {
@@ -176,13 +177,18 @@ impl Layout<'_> {
             let lines = self.lines_of(&props)?;
             let color = self.label_color(labels.fill.as_ref());
             let clearance = line_label_clearance(look, &self.shaper.theme().shapes);
-            for (category, value) in (0_i64..).zip(&one.values) {
-                let Some(value) = *value else {
+            let plotted = stacked
+                .get(index)
+                .map_or(one.values.as_slice(), Vec::as_slice);
+            for (category, (value, place_value)) in
+                (0_i64..).zip(one.values.iter().zip(plotted.iter()))
+            {
+                let (Some(value), Some(place_value)) = (*value, *place_value) else {
                     continue;
                 };
                 let (_, x) =
                     self.point_across(chart, Across::Bands, plot, (offset + index, category))?;
-                let y = axis.along((plot.bottom, plot.top), value)?;
+                let y = axis.along((plot.bottom, plot.top), place_value)?;
                 let (text, own) = self.written_text(&props, (&labels.format, value))?;
                 let (lx, baseline) = line_data_label_place(
                     (x, y),

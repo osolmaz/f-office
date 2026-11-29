@@ -164,35 +164,34 @@ impl ValueAxis {
     }
 
     /// The value axis of `chart` whose automatic major unit takes at most `most` units: for
-    /// stacked and 100%-stacked bars, over their cumulative category totals (with automatic ends
-    /// capped at `[-1, 1]` for 100%-stacked charts); for other charts, over their series values.
+    /// stacked and 100%-stacked bars or lines, over their cumulative category totals (with
+    /// automatic ends capped at `[-1, 1]` for 100%-stacked charts); for other charts, over their
+    /// series values.
     pub(super) fn for_chart(chart: &Columns, most: i64) -> Option<Self> {
-        let mut axis = match chart.group.stacking() {
-            Some(BarStacking::Stacked) => {
-                let segments = bars::stacked_segments(chart)?;
-                let line_values = chart
-                    .line_series()
-                    .iter()
-                    .flat_map(|series| series.values.iter().copied().flatten());
-                Self::over_with(
-                    segments.outer_ends().chain(line_values),
-                    chart.scale,
-                    most,
-                    false,
-                )?
-            }
-            Some(BarStacking::PercentStacked) => {
-                let segments = bars::stacked_segments(chart)?;
-                Self::over_with(segments.outer_ends(), chart.scale, most, true)?
-            }
-            _ => Self::over(values(chart), chart.scale, most)?,
-        };
+        let mut axis = Self::unadjusted_for_chart(chart, most)?;
         match chart.category_crossing {
             Some(CategoryCrossing::AutoZero) | None => {}
             Some(CategoryCrossing::Min) => axis.crossing = axis.low,
             Some(CategoryCrossing::At(value)) => axis.crossing = value.clamp(axis.low, axis.high),
         }
         Some(axis)
+    }
+
+    /// Computes the value axis bounds of `chart` before applying `chart.category_crossing`.
+    fn unadjusted_for_chart(chart: &Columns, most: i64) -> Option<Self> {
+        let is_stacked = |s: Option<BarStacking>| {
+            matches!(s, Some(BarStacking::Stacked | BarStacking::PercentStacked))
+        };
+        let stacked_bars = is_stacked(chart.group.stacking());
+        let stacked_lines = is_stacked(chart.group.line_stacking());
+        if !stacked_bars && !stacked_lines {
+            return Self::over(values(chart), chart.scale, most);
+        }
+        let clamp_unit = [chart.group.stacking(), chart.group.line_stacking()]
+            .contains(&Some(BarStacking::PercentStacked));
+        let mut combined = axis_bar_values(chart, stacked_bars)?;
+        combined.extend(axis_line_values(chart, stacked_lines)?);
+        Self::over_with(combined.into_iter(), chart.scale, most, clamp_unit)
     }
 
     /// The axis of [`Self::with_most`] over `values`, with what the axis sets `set`.
@@ -594,6 +593,42 @@ fn values(chart: &Columns) -> impl Iterator<Item = Decimal> + Clone + '_ {
         .series
         .iter()
         .flat_map(|s| s.values.iter().copied().flatten())
+}
+
+/// The value-axis inputs from `chart`'s bar series: stacked outer ends when `stacked` is set,
+/// else raw non-blank bar values.
+fn axis_bar_values(chart: &Columns, stacked: bool) -> Option<Vec<Decimal>> {
+    if stacked {
+        return Some(bars::stacked_segments(chart)?.outer_ends().collect());
+    }
+    Some(
+        chart
+            .bar_series()
+            .iter()
+            .flat_map(|s| s.values.iter().copied().flatten())
+            .collect(),
+    )
+}
+
+/// The value-axis inputs from `chart`'s line series: cumulative stacked values when `stacked` is
+/// set, else raw non-blank line values.
+fn axis_line_values(chart: &Columns, stacked: bool) -> Option<Vec<Decimal>> {
+    if stacked {
+        return Some(
+            bars::stacked_line_values(chart)?
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect(),
+        );
+    }
+    Some(
+        chart
+            .line_series()
+            .iter()
+            .flat_map(|s| s.values.iter().copied().flatten())
+            .collect(),
+    )
 }
 
 /// `a` + `b`, with as many of its highest digits as a decimal holds ([`within_digits`]).
@@ -1300,7 +1335,7 @@ impl Layout<'_> {
             ChartGroup::Bars { .. } | ChartGroup::Pie { .. } | ChartGroup::Doughnut { .. } => {
                 Some((Vec::new(), None))
             }
-            ChartGroup::Lines { looks } => {
+            ChartGroup::Lines { looks, .. } => {
                 let lines = self.series_lines(chart, looks, (axis, across), plot)?;
                 self.append_lines_and_axes(chart, axis, plot, (lines, axis_line), &mut items);
                 let context = self.context;
@@ -1847,6 +1882,7 @@ impl Layout<'_> {
             }
             Across::Values(..) => Some(self.lines_clip(plot)),
         };
+        let stacked = bars::stacked_line_values(chart)?;
         let offset = chart.bar_series().len();
         let mut items = Vec::new();
         for (index, (one, look)) in chart.line_series().iter().zip(looks).enumerate() {
@@ -1863,11 +1899,14 @@ impl Layout<'_> {
             if width == Some(None) {
                 continue;
             }
+            let values = stacked
+                .get(index)
+                .map_or(one.values.as_slice(), Vec::as_slice);
             let Some(points) = self.series_points(
                 chart,
                 (axis, across),
                 plot,
-                (offset + index, clip.is_some()),
+                (offset + index, values, clip.is_some()),
             ) else {
                 continue;
             };
@@ -1908,9 +1947,8 @@ impl Layout<'_> {
         chart: &Columns,
         (axis, across): (&ValueAxis, Across<'_>),
         plot: Edges<Length>,
-        (index, unclamped): (usize, bool),
+        (index, values, unclamped): (usize, &[Option<Decimal>], bool),
     ) -> Option<Vec<Option<(Point, Point)>>> {
-        let values = &chart.series.get(index)?.values;
         (0_i64..)
             .zip(values)
             .map(|(point, value)| {

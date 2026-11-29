@@ -38,7 +38,8 @@ jobs:
       - name: Install wasm-bindgen-cli and binaryen
         run: |
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
-          sudo apt-get update && sudo apt-get install -y binaryen
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar -xz -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/binaryen-version_133/bin" >> "${GITHUB_PATH}"
       - name: Build and smoke-test @f-office/wasm
         run: |
           npm --prefix packages/js ci || npm --prefix packages/js install

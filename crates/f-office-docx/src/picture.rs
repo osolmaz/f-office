@@ -57,6 +57,8 @@ pub struct Picture {
     pub line: Option<Box<PictureLine>>,
     /// The picture's own outer shadow (`a:outerShdw` of `pic:spPr`) that a layout can draw.
     pub shadow: Option<Box<PictureShadow>>,
+    /// The picture's soft-edge effect (`a:softEdge` of `pic:spPr`) when its radius is above zero.
+    pub soft_edge: Option<Box<PictureSoftEdge>>,
     /// The steps of a whole in which an inline VML picture scales its image's natural size to
     /// its size once the image is attached, as the reader's VML sizes decide, or `None` when
     /// it keeps its size, as every other picture does.
@@ -74,6 +76,16 @@ pub struct Picture {
 pub struct PictureShadow {
     /// The shadow.
     pub shadow: OuterShadow,
+    /// The part that holds the picture.
+    pub part: Name,
+}
+
+/// The soft edge of a picture (`a:softEdge`), with the part that holds the picture, which a
+/// layout that cannot draw it names in its warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureSoftEdge {
+    /// The soft-edge radius (`rad`), above zero.
+    pub radius: Length,
     /// The part that holds the picture.
     pub part: Name,
 }
@@ -210,6 +222,12 @@ impl Picture {
                 part: Name::new(reader.part()),
             })
         });
+        let soft_edge = look.soft_edge.map(|radius| {
+            Box::new(PictureSoftEdge {
+                radius,
+                part: Name::new(reader.part()),
+            })
+        });
         let color = read_picture_color(reader, blip);
         let crop = shares(reader, doc.child(fill, A, "srcRect"));
         // The clip of a cropped picture is upright on the page, which shows a frame turned by
@@ -222,6 +240,7 @@ impl Picture {
             turn,
             line: look.line.map(Box::new),
             shadow,
+            soft_edge,
             opacity: opacity(reader, blip),
             color,
             ..Self::new(embed, frame, crop)
@@ -246,6 +265,7 @@ impl Picture {
             drops: false,
             line: None,
             shadow: None,
+            soft_edge: None,
             scale_steps: None,
             on_device_dots: false,
         }

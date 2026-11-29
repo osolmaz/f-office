@@ -6,7 +6,7 @@
 
 use std::io::Cursor;
 
-use f_office_effects::{AlphaChannel, DrawError, MaskFormat};
+use f_office_effects::{DrawError, MaskFormat, Rgba};
 use image::{DynamicImage, ImageDecoder, ImageError, ImageReader, Limits, RgbaImage};
 
 use crate::{Image, ImageFault, ImageFormat, InkConversion, MAX_DECODED_BYTES};
@@ -97,7 +97,7 @@ fn decode_inks(
 
 /// The RGBA pixels of the effect picture `data`, when they need at most `max_bytes`.
 fn effect_picture(data: &[u8], max_bytes: u64) -> Result<DynamicImage, ImageFault> {
-    let picture = f_office_effects::draw_with(data, max_bytes, |format, bytes, limit| {
+    let picture = f_office_effects::draw_with_rgba(data, max_bytes, |format, bytes, limit| {
         let img_format = match format {
             MaskFormat::Png => ImageFormat::Png,
             MaskFormat::Jpeg => ImageFormat::Jpeg,
@@ -112,11 +112,10 @@ fn effect_picture(data: &[u8], max_bytes: u64) -> Result<DynamicImage, ImageFaul
             })?
             .into_rgba8();
         let (width, height) = rgba.dimensions();
-        let alphas = rgba.pixels().map(|pixel| pixel.0[3]).collect();
-        Ok(AlphaChannel {
+        Ok(Rgba {
             width,
             height,
-            alphas,
+            pixels: rgba.into_raw(),
         })
     })
     .map_err(|error| match error {

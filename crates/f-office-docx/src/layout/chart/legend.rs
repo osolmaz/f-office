@@ -17,7 +17,7 @@ use f_office_paint::{Item, Point, Rect};
 use f_office_units::scale::THOUSANDTHS;
 use f_office_units::{Edges, Length};
 
-use super::bars::legend_order;
+use super::bars::{legend_order, reverses_line_legend};
 use super::labels::ChartText;
 use super::{
     Across, LabelLines, ValueAxis, layout_edges, legend_props, line_commands, line_width,
@@ -52,7 +52,9 @@ impl Keys {
     /// holding each series' marker.
     pub(super) fn of(chart: &Columns) -> Self {
         match &chart.group {
-            ChartGroup::Lines { looks } | ChartGroup::Combo { looks, .. } => Self::line_keys(looks),
+            ChartGroup::Lines { looks, .. } | ChartGroup::Combo { looks, .. } => {
+                Self::line_keys(looks)
+            }
             ChartGroup::Scatter { looks, .. } => {
                 if looks.iter().all(|look| look.width.is_none()) {
                     Self::Squares
@@ -282,7 +284,7 @@ impl Layout<'_> {
             },
             Keys::Lines(area) => {
                 let center = left - side.div_toward_zero(2) + area.div_toward_zero(2);
-                match line_key_entry(&chart.group, index)? {
+                match line_key_entry(chart, index)? {
                     KeyEntry::Line(look) => {
                         let KeyFill::Color(fill) = fill else {
                             return None;
@@ -391,12 +393,18 @@ enum KeyEntry<'a> {
     WideBar,
 }
 
-/// Resolves the key entry at legend position `index` for a line or combination chart.
-fn line_key_entry(group: &ChartGroup, index: usize) -> Option<KeyEntry<'_>> {
-    match group {
-        ChartGroup::Lines { looks } | ChartGroup::Scatter { looks, .. } => {
-            looks.get(index).map(KeyEntry::Line)
+/// Resolves the key entry at legend position `index` for a line, scatter, or combination chart.
+fn line_key_entry(chart: &Columns, index: usize) -> Option<KeyEntry<'_>> {
+    match &chart.group {
+        ChartGroup::Lines { looks, .. } => {
+            let slot = if reverses_line_legend(chart) {
+                looks.len().checked_sub(1 + index)?
+            } else {
+                index
+            };
+            looks.get(slot).map(KeyEntry::Line)
         }
+        ChartGroup::Scatter { looks, .. } => looks.get(index).map(KeyEntry::Line),
         ChartGroup::Combo {
             bar_count, looks, ..
         } => {

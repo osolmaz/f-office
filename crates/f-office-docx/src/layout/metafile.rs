@@ -47,13 +47,60 @@ impl Layout<'_> {
     ) -> Vec<Item> {
         let line = self.picture_line(picture, x, top);
         let mut items = self.picture_shadow(picture, (x, top), line.as_ref());
-        let image = self.picture_image(picture, x, top);
+        let (image, baked_line) = if let Some(soft_edge) = picture.soft_edge.as_deref() {
+            if let Some(feathered) = self.picture_soft_edge(picture, (x, top), soft_edge.radius) {
+                (vec![feathered], true)
+            } else {
+                self.output.warnings.push(crate::Warning::DrawingMl {
+                    part: soft_edge.part.clone(),
+                    warning: DrawingMlWarning::FeatureNotSupported {
+                        feature: DrawingMlFeature::SoftEdge,
+                    },
+                });
+                (self.picture_image(picture, x, top), false)
+            }
+        } else {
+            (self.picture_image(picture, x, top), false)
+        };
         match cut.zip(picture.drawn_bounds(x, top)) {
             Some((cut, bounds)) => items.extend(clipped_to(image, bounds, cut)),
             None => items.extend(image),
         }
-        items.extend(line);
+        if !baked_line {
+            items.extend(line);
+        }
         items
+    }
+
+    /// The effect-picture item of a raster picture with `a:softEdge`, baking any picture border
+    /// into the feathered image. Returns `None` for metafiles or pictures outside effect limits.
+    fn picture_soft_edge(
+        &self,
+        picture: &Picture,
+        (x, top): (Length, Length),
+        radius: Length,
+    ) -> Option<Item> {
+        let image = picture.image.as_ref()?;
+        let format = mask_format(image.format)?;
+        let shown = picture.shown(x, top)?;
+        let border = decisions::picture_line(&self.context.quirks, || {
+            let (rgb, alpha, width) = picture
+                .line
+                .as_ref()?
+                .resolve(&self.shaper.theme().shapes)?;
+            Some((on_white(rgb, alpha), width))
+        });
+        super::shadow::soft_edge_picture(super::shadow::SoftEdgePlacement {
+            format,
+            data: &image.data,
+            shown,
+            crop: picture.crop,
+            border,
+            opacity: picture.opacity,
+            color: picture.color.clone(),
+            turn: picture.turn,
+            radius,
+        })
     }
 
     /// The items of a picture's own outer shadow where the target draws it
@@ -364,22 +411,27 @@ fn opaque_image_file(image: &f_office_paint::Image) -> bool {
     }
 }
 
+/// Maps a raster [`ImageFormat`] to its [`MaskFormat`], or `None` for metafiles and other formats.
+fn mask_format(format: ImageFormat) -> Option<MaskFormat> {
+    match format {
+        ImageFormat::Png => Some(MaskFormat::Png),
+        ImageFormat::Jpeg => Some(MaskFormat::Jpeg),
+        ImageFormat::Gif => Some(MaskFormat::Gif),
+        ImageFormat::Bmp => Some(MaskFormat::Bmp),
+        ImageFormat::Tiff => Some(MaskFormat::Tiff),
+        ImageFormat::Emf | ImageFormat::Wmf | ImageFormat::EffectPicture | ImageFormat::Unknown => {
+            None
+        }
+    }
+}
+
 /// The shadow mask source of a raster `picture`, or `None` for a metafile or unsupported format.
 fn picture_mask_source(picture: &Picture) -> Option<MaskSource> {
     let image = picture.image.as_ref()?;
     if opaque_image_file(image) {
         return Some(MaskSource::Opaque);
     }
-    let format = match image.format {
-        ImageFormat::Png => MaskFormat::Png,
-        ImageFormat::Jpeg => MaskFormat::Jpeg,
-        ImageFormat::Gif => MaskFormat::Gif,
-        ImageFormat::Bmp => MaskFormat::Bmp,
-        ImageFormat::Tiff => MaskFormat::Tiff,
-        ImageFormat::Emf | ImageFormat::Wmf | ImageFormat::EffectPicture | ImageFormat::Unknown => {
-            return None;
-        }
-    };
+    let format = mask_format(image.format)?;
     Some(MaskSource::Image {
         format,
         data: image.data.to_vec(),

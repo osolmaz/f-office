@@ -11,6 +11,7 @@ mod bytes;
 mod pie;
 mod samples;
 mod shadow;
+mod soft_edge;
 mod trig;
 
 /// The units of an angle in one degree.
@@ -97,6 +98,37 @@ pub enum Scene {
     Pie(Pie),
     /// The shadow of a shape.
     Shadow(Shadow),
+    /// A raster picture feathered around its edges (`a:softEdge`).
+    SoftEdge(SoftEdge),
+}
+
+/// A solid outside border baked around a soft-edged picture before feathering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoftEdgeBorder {
+    /// The width of the border on each side, in effect-picture pixels.
+    pub width: PixelLength,
+    /// The border color: red, green, and blue.
+    pub color: [u8; 3],
+}
+
+/// A raster picture feathered around its edges (`a:softEdge`): resampled with its crop and
+/// optional solid outside border onto the effect-picture grid, eroded by a Euclidean disk of
+/// radius `erode`, blurred by a Gaussian of standard deviation `blur`, and multiplied onto the
+/// picture's alpha channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoftEdge {
+    /// The encoded source image format.
+    pub format: MaskFormat,
+    /// The encoded source image bytes.
+    pub data: Vec<u8>,
+    /// The crop `[left, top, right, bottom]` in thousandths of a percent (`100_000` is 100%).
+    pub crop: [i32; 4],
+    /// Optional solid outside border baked around the picture before feathering.
+    pub border: Option<SoftEdgeBorder>,
+    /// Euclidean disk erosion radius in effect-picture pixels.
+    pub erode: PixelLength,
+    /// Standard deviation of the separable Gaussian blur in effect-picture pixels.
+    pub blur: PixelLength,
 }
 
 /// A 3-D pie of radius 1 standing on its bottom face, seen in perspective from above at the
@@ -301,7 +333,7 @@ impl Picture {
             Scene::Pie(pie) => {
                 pie::top_point((self.width, self.height), pie, angle, reach, explosion)
             }
-            Scene::Shadow(_) => None,
+            Scene::Shadow(_) | Scene::SoftEdge(_) => None,
         }
     }
 }
@@ -360,12 +392,76 @@ pub fn draw(data: &[u8], max_bytes: u64) -> Result<Rgba, DrawError> {
 ///
 /// # Errors
 ///
-/// As [`draw`], plus any [`DrawError`] returned by `decode_alpha`.
+/// As [`draw`], plus any [`DrawError`] returned by `decode_alpha`, and [`DrawError::Unfit`] for
+/// a [`Scene::SoftEdge`] picture (use [`draw_with_rgba`] for those).
 pub fn draw_with<F>(data: &[u8], max_bytes: u64, decode_alpha: F) -> Result<Rgba, DrawError>
 where
     F: FnOnce(MaskFormat, &[u8], u64) -> Result<AlphaChannel, DrawError>,
 {
     let picture = bytes::read(data).ok_or(DrawError::Unreadable)?;
+    let (width, height, remaining) = checked_size(&picture, max_bytes)?;
+    let pixels = match &picture.scene {
+        Scene::Pie(pie) => {
+            let triangles = pie::triangles((width, height), pie).ok_or(DrawError::Unfit)?;
+            samples::draw((width, height), &triangles)
+        }
+        Scene::Shadow(shadow) => shadow::draw((width, height), shadow, remaining, decode_alpha)?,
+        Scene::SoftEdge(_) => return Err(DrawError::Unfit),
+    };
+    Ok(Rgba {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Like [`draw`], calling `decode_rgba` to decode an encoded raster image for a shadow's picture
+/// mask or a [`Scene::SoftEdge`] picture, passing the remaining byte budget.
+///
+/// # Errors
+///
+/// As [`draw`], plus any [`DrawError`] returned by `decode_rgba`.
+pub fn draw_with_rgba<F>(data: &[u8], max_bytes: u64, decode_rgba: F) -> Result<Rgba, DrawError>
+where
+    F: FnOnce(MaskFormat, &[u8], u64) -> Result<Rgba, DrawError>,
+{
+    let picture = bytes::read(data).ok_or(DrawError::Unreadable)?;
+    let (width, height, remaining) = checked_size(&picture, max_bytes)?;
+    let pixels = match &picture.scene {
+        Scene::Pie(pie) => {
+            let triangles = pie::triangles((width, height), pie).ok_or(DrawError::Unfit)?;
+            samples::draw((width, height), &triangles)
+        }
+        Scene::Shadow(shadow) => {
+            shadow::draw((width, height), shadow, remaining, |fmt, b, lim| {
+                let rgba = decode_rgba(fmt, b, lim)?;
+                let alphas = rgba
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|pixel| pixel[3])
+                    .collect();
+                Ok(AlphaChannel {
+                    width: rgba.width,
+                    height: rgba.height,
+                    alphas,
+                })
+            })?
+        }
+        Scene::SoftEdge(soft_edge) => {
+            soft_edge::draw((width, height), soft_edge, remaining, decode_rgba)?
+        }
+    };
+    Ok(Rgba {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Validates a picture's dimensions against `max_bytes` and returns `(width, height, remaining)`.
+fn checked_size(picture: &Picture, max_bytes: u64) -> Result<(u32, u32, u64), DrawError> {
     let (width, height) = (picture.width, picture.height);
     let pixels = u64::from(width) * u64::from(height);
     if pixels == 0 {
@@ -375,19 +471,7 @@ where
     if output_bytes > max_bytes {
         return Err(DrawError::Limit);
     }
-    let remaining = max_bytes.saturating_sub(output_bytes);
-    let pixels = match &picture.scene {
-        Scene::Pie(pie) => {
-            let triangles = pie::triangles((width, height), pie).ok_or(DrawError::Unfit)?;
-            samples::draw((width, height), &triangles)
-        }
-        Scene::Shadow(shadow) => shadow::draw((width, height), shadow, remaining, decode_alpha)?,
-    };
-    Ok(Rgba {
-        width,
-        height,
-        pixels,
-    })
+    Ok((width, height, max_bytes.saturating_sub(output_bytes)))
 }
 
 #[cfg(test)]

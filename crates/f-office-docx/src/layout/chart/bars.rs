@@ -15,7 +15,7 @@ use super::{
     BarDirection, DrawnText, LabelLines, ValueAxis, ZERO, chart_props, holds_all_data_labels, sum,
     ten_power,
 };
-use crate::chart::{BarStacking, ChartGroup, Columns, Decimal, PlotPlace, Series};
+use crate::chart::{BarStacking, ChartGroup, Columns, Decimal, LegendPlace, PlotPlace, Series};
 use crate::layout::{Layout, decisions};
 
 /// The decimal scale (`10^9`) used for 100%-stacked bar shares so each segment endpoint keeps
@@ -130,25 +130,29 @@ fn percent_segments(chart: &Columns) -> Option<BarSegments> {
     Some(segments)
 }
 
-/// Computes one category's cumulative share segments into `segments`.
-fn fill_percent_category(
-    chart: &Columns,
-    category: usize,
-    segments: &mut BarSegments,
-) -> Option<()> {
-    let bars = chart.bar_series();
-    let min_exp = bars
+/// Scaled non-blank values of one category for a 100%-stacked chart.
+enum ScaledCategory {
+    /// Every series is blank at this category.
+    Empty,
+    /// Scaled signed integer values (at a common exponent) and the sum of their absolute values.
+    Values(Vec<Option<i128>>, i128),
+}
+
+/// Scales one category's non-blank series values to a common exponent and returns the scaled
+/// values alongside the sum of their absolute magnitudes, or `None` on overflow.
+fn scale_percent_category(series: &[Series], category: usize) -> Option<ScaledCategory> {
+    let min_exp = series
         .iter()
         .filter_map(|s| s.values.get(category).copied().flatten())
         .map(|v| v.exponent)
         .min();
     let Some(min_exp) = min_exp else {
-        return Some(());
+        return Some(ScaledCategory::Empty);
     };
-    let mut scaled = Vec::with_capacity(bars.len());
+    let mut scaled = Vec::with_capacity(series.len());
     let mut total = 0_i128;
-    for series in bars {
-        let Some(value) = series.values.get(category).copied().flatten() else {
+    for one in series {
+        let Some(value) = one.values.get(category).copied().flatten() else {
             scaled.push(None);
             continue;
         };
@@ -156,6 +160,20 @@ fn fill_percent_category(
         total = total.checked_add(v.checked_abs()?)?;
         scaled.push(Some(v));
     }
+    Some(ScaledCategory::Values(scaled, total))
+}
+
+/// Computes one category's cumulative share segments into `segments`.
+fn fill_percent_category(
+    chart: &Columns,
+    category: usize,
+    segments: &mut BarSegments,
+) -> Option<()> {
+    let ScaledCategory::Values(scaled, total) =
+        scale_percent_category(chart.bar_series(), category)?
+    else {
+        return Some(());
+    };
     let (mut pos, mut neg) = (0_i128, 0_i128);
     for (series_idx, value) in scaled.into_iter().enumerate() {
         let Some(v) = value else {
@@ -175,6 +193,69 @@ fn fill_percent_category(
         *acc = next;
     }
     Some(())
+}
+
+/// Cumulative plotted values for a stacked or 100%-stacked line group (`ChartGroup::Lines` or
+/// the line group of `ChartGroup::Combo`), indexed `[line_series][category]`. Unlike stacked
+/// bars, stacked lines accumulate algebraically across series in series order, treating blank
+/// points in any non-empty category as zero. Returns an empty `Vec` when the line group is
+/// unstacked, or `None` when decimal arithmetic overflows.
+pub(super) fn stacked_line_values(chart: &Columns) -> Option<Vec<Vec<Option<Decimal>>>> {
+    match chart.group.line_stacking() {
+        Some(BarStacking::Stacked) => sum_line_values(chart.line_series(), chart.categories),
+        Some(BarStacking::PercentStacked) => {
+            percent_line_values(chart.line_series(), chart.categories)
+        }
+        _ => Some(Vec::new()),
+    }
+}
+
+/// Algebraic cumulative sums for a `stacked` line group.
+fn sum_line_values(lines: &[Series], categories: usize) -> Option<Vec<Vec<Option<Decimal>>>> {
+    let mut out = vec![vec![None; categories]; lines.len()];
+    for category in 0..categories {
+        if lines
+            .iter()
+            .all(|s| s.values.get(category).copied().flatten().is_none())
+        {
+            continue;
+        }
+        let mut acc = ZERO;
+        for (series, row) in lines.iter().zip(&mut out) {
+            if let Some(value) = series.values.get(category).copied().flatten() {
+                acc = sum(acc, value)?;
+            }
+            if let Some(slot) = row.get_mut(category) {
+                *slot = Some(acc);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Algebraic cumulative shares for a `percentStacked` line group.
+fn percent_line_values(lines: &[Series], categories: usize) -> Option<Vec<Vec<Option<Decimal>>>> {
+    let mut out = vec![vec![None; categories]; lines.len()];
+    for category in 0..categories {
+        let ScaledCategory::Values(scaled, total) = scale_percent_category(lines, category)? else {
+            continue;
+        };
+        let mut acc = 0_i128;
+        for (value, row) in scaled.into_iter().zip(&mut out) {
+            if let Some(v) = value {
+                acc = acc.checked_add(v)?;
+            }
+            let plotted = if total == 0 {
+                ZERO
+            } else {
+                share_decimal(acc, total)?
+            };
+            if let Some(slot) = row.get_mut(category) {
+                *slot = Some(plotted);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// `acc / total` as a normalized [`Decimal`] rounded half away from zero to nine decimal places.
@@ -403,10 +484,26 @@ impl Layout<'_> {
     }
 }
 
+/// Whether a stacked or 100%-stacked line chart reverses its legend entries to match the top-down
+/// stacking order in a vertical side legend (`LegendPlace::Left` or `Right`).
+pub(super) const fn reverses_line_legend(chart: &Columns) -> bool {
+    matches!(
+        chart.group,
+        ChartGroup::Lines {
+            stacking: BarStacking::Stacked | BarStacking::PercentStacked,
+            ..
+        }
+    ) && matches!(chart.legend, Some(LegendPlace::Left | LegendPlace::Right))
+}
+
 /// The series in the order of the legend's entries: the reverse order for a chart of clustered
-/// horizontal bars, whose first series stands lowest in each band, and their forward order for
-/// stacked horizontal bars and every other chart.
+/// horizontal bars (whose first series stands lowest in each band) and for a stacked line chart
+/// with a side legend (whose last series stands highest), and their forward order for every other
+/// chart.
 pub(super) fn legend_order(chart: &Columns) -> Vec<&Series> {
+    if reverses_line_legend(chart) {
+        return chart.series.iter().rev().collect();
+    }
     match chart.group {
         // quirk: ChartHorizontalBars::Turned (src/quirks.rs)
         ChartGroup::Bars {

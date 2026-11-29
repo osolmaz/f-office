@@ -715,6 +715,7 @@ fn draws_a_line_charts_legend_with_line_keys_in_areas_of_24_points() {
         let chart = Columns {
             group: ChartGroup::Lines {
                 looks: vec![plain_look(); 2],
+                stacking: crate::chart::BarStacking::Clustered,
             },
             ..twin.clone()
         };
@@ -758,7 +759,10 @@ fn gives_dashed_line_keys_a_wider_area_and_caps_a_keys_marker_below_the_legends_
     let lines_of = |looks: Vec<LineLook>| Columns {
         title: None,
         legend: Some(LegendPlace::Bottom),
-        group: ChartGroup::Lines { looks },
+        group: ChartGroup::Lines {
+            looks,
+            stacking: crate::chart::BarStacking::Clustered,
+        },
         ..named_columns()
     };
     let dashed = LineLook {
@@ -1632,6 +1636,7 @@ fn ends_a_scatter_charts_plot_area_half_its_last_x_label_left_of_its_twins() {
 fn draws_a_scatter_chart_with_its_line_chart_twins_value_labels_and_its_x_labels() {
     let twin = five_points(ChartGroup::Lines {
         looks: vec![plain_look()],
+        stacking: crate::chart::BarStacking::Clustered,
     });
     let scatter = five_points(ChartGroup::Scatter {
         looks: vec![plain_look()],
@@ -1719,6 +1724,7 @@ fn draws_each_scatter_line_alone_in_a_clip_and_a_line_charts_without_one() {
     assert_eq!(groups_of(&scatter), vec![(true, 1)]);
     let twin = five_points(ChartGroup::Lines {
         looks: vec![plain_look()],
+        stacking: crate::chart::BarStacking::Clustered,
     });
     assert_eq!(groups_of(&twin), Vec::new());
 }
@@ -1765,6 +1771,7 @@ fn paints_the_axis_line_across_before_the_series_lines_where_the_target_does() {
     });
     let twin = five_points(ChartGroup::Lines {
         looks: vec![plain_look()],
+        stacking: crate::chart::BarStacking::Clustered,
     });
     for chart in [&scatter, &twin] {
         let (axis, line) = axis_and_first_line(chart, ChartAxisOrder::BeforeLines);
@@ -1818,6 +1825,7 @@ fn draws_a_smooth_series_in_curves_and_a_straight_one_in_pieces() {
                 form,
                 ..plain_look()
             }],
+            stacking: crate::chart::BarStacking::Clustered,
         });
         let mut out = None;
         with_layout_on(
@@ -1887,6 +1895,7 @@ fn draws_a_dashed_series_line_as_its_dashes_and_leaves_out_a_chart_of_too_many()
                 dash,
                 ..plain_look()
             }],
+            stacking: crate::chart::BarStacking::Clustered,
         });
         let mut out = None;
         with_layout_on(
@@ -1936,6 +1945,7 @@ fn clips_a_line_charts_lines_where_the_target_does() {
     let groups = |clip: ChartLineClip| {
         let chart = five_points(ChartGroup::Lines {
             looks: vec![plain_look()],
+            stacking: crate::chart::BarStacking::Clustered,
         });
         let mut out = None;
         with_layout_on(
@@ -3180,6 +3190,7 @@ fn skips_blank_points_in_lines_and_pies() {
             }),
             ..plain_look()
         }],
+        stacking: crate::chart::BarStacking::Clustered,
     });
     // [3, 5, None, 8, None] -> one 2-point line run + 3 markers.
     lines_chart.series[0].values[2] = None;
@@ -3303,6 +3314,7 @@ fn scales_stacked_combo_across_both_groups_and_draws_wide_bar_legend_keys() {
             form: LineForm::Straight,
             marker: None,
         }],
+        line_stacking: BarStacking::Clustered,
     });
     // Stacked bar sums are 4+3=7 and 2+1=3; line reaches 8, driving the axis past 7 to 9.
     combo.series[0].values = vec![Some(decimal("4")), Some(decimal("2"))];
@@ -3541,7 +3553,10 @@ fn places_bar_inside_and_line_data_labels_with_marker_clearance() {
                 labels: make_labels(pos),
             }],
             2,
-            ChartGroup::Lines { looks: vec![look] },
+            ChartGroup::Lines {
+                looks: vec![look],
+                stacking: crate::chart::BarStacking::Clustered,
+            },
             None,
         );
         chart.category_names = Some(vec!["A".into(), "B".into()]);
@@ -3619,4 +3634,66 @@ fn draws_scatter_legends_with_line_or_square_marker_keys_beside_twin_plot() {
             .unwrap()
     };
     assert_eq!(alpha_x(&lined_items), alpha_x(&marker_items));
+}
+
+#[test]
+fn stacks_lines_algebraically_treats_blanks_as_zero_and_reverses_side_legend() {
+    use super::bars::{legend_order, stacked_line_values};
+    use crate::chart::BarStacking;
+
+    let mut chart = Columns::plain(
+        vec![
+            Series {
+                fill: SeriesFill::Color(DrawColor::rgb(Rgb::BLACK)),
+                values: vec![Some(decimal("4")), Some(decimal("3"))],
+                name: Some("Alpha".into()),
+                labels: SeriesLabels::Hidden,
+            },
+            Series {
+                fill: SeriesFill::Color(DrawColor::rgb(Rgb::BLACK)),
+                values: vec![None, Some(decimal("-4.5"))],
+                name: Some("Beta".into()),
+                labels: SeriesLabels::Hidden,
+            },
+            Series {
+                fill: SeriesFill::Color(DrawColor::rgb(Rgb::BLACK)),
+                values: vec![Some(decimal("2")), Some(decimal("2"))],
+                name: Some("Gamma".into()),
+                labels: SeriesLabels::Hidden,
+            },
+        ],
+        2,
+        ChartGroup::Lines {
+            looks: vec![plain_look(); 3],
+            stacking: BarStacking::Stacked,
+        },
+        None,
+    );
+    chart.legend = Some(LegendPlace::Right);
+    chart.category_names = Some(vec!["Q1".into(), "Q2".into()]);
+
+    // Algebraic cumulative sums: Q1 blank in Beta plots at Alpha's running total (4); Q2 dips
+    // algebraically to -1.5 then returns to 0.5.
+    let stacked = stacked_line_values(&chart).unwrap();
+    assert_eq!(stacked[0], vec![Some(decimal("4")), Some(decimal("3"))]);
+    assert_eq!(stacked[1], vec![Some(decimal("4")), Some(decimal("-1.5"))]);
+    assert_eq!(stacked[2], vec![Some(decimal("6")), Some(decimal("0.5"))]);
+
+    let axis = super::ValueAxis::of(&chart).unwrap();
+    assert_eq!(axis.low, decimal("-2"));
+    assert_eq!(axis.high, decimal("7"));
+
+    // Right legend reverses stacked line series top-to-bottom; bottom legend stays forward.
+    let right_names: Vec<_> = legend_order(&chart)
+        .into_iter()
+        .map(|s| s.name.as_deref().unwrap())
+        .collect();
+    assert_eq!(right_names, vec!["Gamma", "Beta", "Alpha"]);
+
+    chart.legend = Some(LegendPlace::Bottom);
+    let bottom_names: Vec<_> = legend_order(&chart)
+        .into_iter()
+        .map(|s| s.name.as_deref().unwrap())
+        .collect();
+    assert_eq!(bottom_names, vec!["Alpha", "Beta", "Gamma"]);
 }

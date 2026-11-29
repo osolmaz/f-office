@@ -1154,6 +1154,7 @@ impl Layout<'_> {
                     drops: false,
                     line: None,
                     shadow: None,
+                    soft_edge: None,
                     scale_steps: None,
                     on_device_dots: true,
                 });
