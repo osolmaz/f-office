@@ -1,0 +1,858 @@
+use crate::codes;
+use f_office_paint::{FillRule, ImageFormat, Item, PathCommand, Point, Rgb, Turn};
+use f_office_units::Length;
+
+use crate::{
+    Drawing, FontHeight, Frame, Horizontal, RecordType, Text, TextAlign, Vertical, Warning,
+};
+
+/// What an EMF file draws, without its warnings, for the tests that do not read them.
+fn play(file: &[u8], frame: Frame) -> Option<Vec<Drawing>> {
+    crate::play(file, frame).map(|played| played.value)
+}
+
+/// What a WMF file draws, without its warnings, for the tests that do not read them.
+fn play_wmf(file: &[u8], frame: Frame) -> Option<Vec<Drawing>> {
+    crate::play_wmf(file, frame).map(|played| played.value)
+}
+
+/// One record of the type with the fields after its type and size.
+pub(crate) fn record(kind: u32, fields: &[u8]) -> Vec<u8> {
+    let size = u32::try_from(8 + fields.len()).unwrap();
+    assert_eq!(size % 4, 0);
+    let mut out = Vec::new();
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(fields);
+    out
+}
+
+pub(crate) fn le(values: &[i32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// A header whose frame is 10 by 10 mm on a device of 10 pixels per millimeter, so that the
+/// frame is 100 by 100 device pixels.
+pub(crate) fn header() -> Vec<u8> {
+    let mut fields = le(&[0, 0, 99, 99, 0, 0, 1000, 1000]);
+    fields.extend_from_slice(&0x464D_4520_u32.to_le_bytes());
+    fields.extend(le(&[0x10000, 0, 0]));
+    fields.extend_from_slice(&[0; 4]);
+    fields.extend(le(&[0, 0, 0, 100, 100, 10, 10]));
+    record(1, &fields)
+}
+
+/// A file of the header, the records and the end-of-file record.
+pub(crate) fn file(records: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = header();
+    for r in records {
+        out.extend_from_slice(r);
+    }
+    out.extend(record(14, &le(&[0, 0, 0])));
+    out
+}
+
+/// A frame of 100 by 200 pt at (10 pt, 20 pt), so that a device pixel is 1 pt across and 2 pt
+/// down.
+pub(crate) fn frame() -> Frame {
+    Frame {
+        x: pt(10),
+        y: pt(20),
+        width: pt(100),
+        height: pt(200),
+    }
+}
+
+fn pt(points: i64) -> Length {
+    Length::from_points(points).unwrap()
+}
+
+fn at(x: i64, y: i64) -> Point {
+    Point { x: pt(x), y: pt(y) }
+}
+
+#[test]
+fn gives_the_size_of_the_header_frame() {
+    // The header's frame is 1,000 hundredths of a millimeter each way: 10 mm.
+    let ten_mm = Length::from_units(Length::UNITS_PER_INCH * 100 / 254);
+    assert_eq!(crate::frame_size(&file(&[])), Some((ten_mm, ten_mm)));
+    assert_eq!(crate::frame_size(b"not a metafile"), None);
+}
+
+#[test]
+fn draws_nothing_with_the_pen_and_the_brush_under_the_mix_mode_that_draws_nothing() {
+    let rectangle = record(43, &le(&[0, 0, 50, 50]));
+    // EMR_SETROP2 with R2_NOP, the rectangle, then R2_COPYPEN and the rectangle again.
+    let records = [
+        record(20, &le(&[11])),
+        rectangle.clone(),
+        record(20, &le(&[13])),
+        rectangle,
+    ];
+    let played = crate::play(&file(&records), frame()).unwrap();
+    assert!(played.warnings.is_empty(), "{:?}", played.warnings);
+    // Only the second rectangle: its fill and its outline.
+    let [Drawing::Item(Item::Path(_)), Drawing::Item(Item::Path(_))] = played.value.as_slice()
+    else {
+        panic!("{:?}", played.value);
+    };
+}
+
+#[test]
+fn fills_and_strokes_a_rectangle_in_the_frame() {
+    let drawings = play(&file(&[record(43, &le(&[0, 0, 50, 50]))]), frame()).unwrap();
+    // The default brush is white and the default pen black and one device pixel wide.
+    let [
+        Drawing::Item(Item::Path(fill)),
+        Drawing::Item(Item::Path(line)),
+    ] = drawings.as_slice()
+    else {
+        panic!("{drawings:?}");
+    };
+    assert_eq!(
+        fill.color,
+        Rgb {
+            r: 255,
+            g: 255,
+            b: 255
+        }
+    );
+    assert_eq!(
+        &fill.commands[..3],
+        [
+            PathCommand::MoveTo(at(10, 20)),
+            PathCommand::LineTo(at(60, 20)),
+            PathCommand::LineTo(at(60, 120)),
+        ]
+    );
+    assert_eq!(
+        (line.color, line.fill_rule),
+        (Rgb { r: 0, g: 0, b: 0 }, FillRule::NonZero)
+    );
+    // Four pieces of one closed outline each.
+    let closes = line
+        .commands
+        .iter()
+        .filter(|c| **c == PathCommand::Close)
+        .count();
+    assert_eq!(closes, 4);
+}
+
+#[test]
+fn selects_brushes_and_pens_and_maps_a_window_to_a_viewport() {
+    // A red brush, a null pen, and a window of 10 logical units on a viewport of 100 pixels.
+    let records = [
+        record(39, &le(&[1, 0, 0x0000_00FF, 0])),
+        record(37, &le(&[1])),
+        record(37, &1_u32.wrapping_shl(31).wrapping_add(8).to_le_bytes()),
+        record(17, &le(&[8])),
+        record(9, &le(&[10, 10])),
+        record(11, &le(&[100, 100])),
+        record(
+            86,
+            &[
+                le(&[0, 0, 10, 10, 3]),
+                [0, 0, 0, 0, 5, 0, 5, 0, 0, 0, 5, 0].to_vec(),
+            ]
+            .concat(),
+        ),
+    ];
+    let drawings = play(&file(&records), frame()).unwrap();
+    let [Drawing::Item(Item::Path(fill))] = drawings.as_slice() else {
+        panic!("{drawings:?}");
+    };
+    assert_eq!(fill.color, Rgb { r: 255, g: 0, b: 0 });
+    // Logical (5, 5) is device (50, 50), which is 50 pt across and 100 pt down in the frame.
+    assert_eq!(
+        fill.commands.get(1),
+        Some(&PathCommand::LineTo(at(60, 120)))
+    );
+}
+
+/// The fields of an `EMR_EXTCREATEFONTINDIRECTW` for object 2: a font of the face, height and
+/// weight.
+pub(crate) fn font(face: &str, height: i32, weight: i32) -> Vec<u8> {
+    let mut fields = le(&[2, height, 0, 0, 0, weight]);
+    fields.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+    let mut name: Vec<u16> = face.encode_utf16().collect();
+    name.resize(32, 0);
+    fields.extend(name.iter().flat_map(|unit| unit.to_le_bytes()));
+    fields
+}
+
+#[test]
+fn gives_the_text_of_a_text_record_with_its_font() {
+    let text: Vec<u16> = "Hi".encode_utf16().collect();
+    // Bounds, graphics mode and scales, then the reference point, the count, the offset of the
+    // string, the options, the rectangle and the offset of the advances.
+    let mut fields = le(&[0, 0, 0, 0, 1, 0, 0]);
+    fields.extend(le(&[20, 30, 2, 76, 0, 0, 0, 0, 0, 80]));
+    fields.extend(text.iter().flat_map(|unit| unit.to_le_bytes()));
+    fields.extend(le(&[6, 7]));
+    let records = [
+        record(82, &font("Arial", -12, 700)),
+        record(37, &le(&[2])),
+        record(24, &le(&[0x0000_FF00])),
+        record(22, &le(&[0x18])),
+        record(84, &fields),
+    ];
+    let drawings = play(&file(&records), frame()).unwrap();
+    let units = |points: i64| pt(points).units();
+    assert_eq!(
+        drawings,
+        [Drawing::Text(Text {
+            text: "Hi".to_owned(),
+            face: "Arial".to_owned(),
+            height: FontHeight::Em(units(24)),
+            logical_height: 12,
+            weight: 700,
+            italic: true,
+            underline: false,
+            charset: 0,
+            pitch_and_family: 0,
+            color: Rgb { r: 0, g: 255, b: 0 },
+            x: units(30),
+            y: units(80),
+            align: TextAlign {
+                horizontal: Horizontal::Left,
+                vertical: Vertical::Baseline,
+            },
+            // The frame stretches the picture twice as far down as across: the line is laid
+            // out at the scale down the page, and the turn halves it across.
+            advances: Some(vec![units(12), units(14)]),
+            turn: Some(Turn {
+                xx: Turn::SCALE / 2,
+                yx: 0,
+                xy: 0,
+                yy: Turn::SCALE,
+            }),
+        })]
+    );
+}
+
+#[test]
+fn gives_the_character_set_and_pitch_and_family_of_the_font_as_written() {
+    let text: Vec<u16> = "Hi".encode_utf16().collect();
+    let mut fields = le(&[0, 0, 0, 0, 1, 0, 0]);
+    fields.extend(le(&[20, 30, 2, 76, 0, 0, 0, 0, 0, 0]));
+    fields.extend(text.iter().flat_map(|unit| unit.to_le_bytes()));
+    let mut font_fields = font("Arial", -12, 400);
+    // `lfCharSet` (OEM) and `lfPitchAndFamily` (variable pitch, roman): after the object index
+    // and the five 32-bit `LOGFONTW` fields come italic, underline, strikeout, then these at
+    // the fourth and eighth byte.
+    font_fields[27] = 255;
+    font_fields[31] = 0x12;
+    let records = [
+        record(82, &font_fields),
+        record(37, &le(&[2])),
+        record(84, &fields),
+    ];
+    let drawings = play(&file(&records), frame()).unwrap();
+    let [Drawing::Text(text)] = drawings.as_slice() else {
+        panic!("one line of text: {drawings:?}");
+    };
+    assert_eq!((text.charset, text.pitch_and_family), (255, 0x12));
+}
+
+#[test]
+fn turns_the_text_of_a_font_with_an_escapement() {
+    let text: Vec<u16> = "Hi".encode_utf16().collect();
+    let mut fields = le(&[0, 0, 0, 0, 1, 0, 0]);
+    fields.extend(le(&[20, 30, 2, 76, 0, 0, 0, 0, 0, 80]));
+    fields.extend(text.iter().flat_map(|unit| unit.to_le_bytes()));
+    fields.extend(le(&[6, 7]));
+    // An escapement and an orientation of 900: the baseline runs up the page.
+    let mut turned = font("Arial", -12, 400);
+    turned.splice(12..20, le(&[900, 900]));
+    let records = [
+        record(82, &turned),
+        record(37, &le(&[2])),
+        record(84, &fields),
+    ];
+    let drawings = play(&file(&records), frame()).unwrap();
+    let [Drawing::Text(text)] = drawings.as_slice() else {
+        panic!("{drawings:?}");
+    };
+    // A step along the baseline goes up, and a step down a glyph goes right. The frame
+    // stretches the picture twice as far down as across, and the line is laid out at the
+    // stretch across, that of the em's height, so that a step up goes twice as far.
+    assert_eq!(
+        text.turn,
+        Some(Turn {
+            xx: 0,
+            yx: -2 * Turn::SCALE,
+            xy: Turn::SCALE,
+            yy: 0,
+        })
+    );
+}
+
+#[test]
+fn turns_advanced_text_with_the_world_transform() {
+    let text: Vec<u16> = "Hi".encode_utf16().collect();
+    // The graphics mode GM_ADVANCED.
+    let mut fields = le(&[0, 0, 0, 0, 2, 0, 0]);
+    fields.extend(le(&[20, 30, 2, 76, 0, 0, 0, 0, 0, 80]));
+    fields.extend(text.iter().flat_map(|unit| unit.to_le_bytes()));
+    fields.extend(le(&[6, 7]));
+    // A world transform that turns a step along x into a step up.
+    let world: Vec<u8> = [0.0_f32, -1.0, 1.0, 0.0, 0.0, 0.0]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let records = [
+        record(35, &world),
+        record(82, &font("Arial", -12, 400)),
+        record(37, &le(&[2])),
+        record(84, &fields),
+    ];
+    let warned = super::emf::play(&file(&records), frame()).unwrap();
+    assert!(warned.warnings.is_empty(), "{:?}", warned.warnings);
+    let [Drawing::Text(text)] = warned.value.as_slice() else {
+        panic!("{:?}", warned.value);
+    };
+    // The line runs up the page, where the frame stretches it twice as far, and a step down
+    // a glyph goes right; the em's height across the baseline is 1 pt a logical unit.
+    let units = |points: i64| pt(points).units();
+    assert_eq!(
+        (text.height, text.advances.clone(), text.turn),
+        (
+            FontHeight::Em(units(12)),
+            Some(vec![units(6), units(7)]),
+            Some(Turn {
+                xx: 0,
+                yx: -2 * Turn::SCALE,
+                xy: Turn::SCALE,
+                yy: 0,
+            })
+        )
+    );
+}
+
+#[test]
+fn draws_a_bitmap_as_a_bmp_image() {
+    // A BITMAPINFOHEADER of 1 by 1 pixel at 24 bits, and one row of 4 bytes.
+    let info = [le(&[40, 1, 1]), vec![1, 0, 24, 0], le(&[0, 4, 0, 0, 0, 0])].concat();
+    // Bounds, then destination, source and the offsets and sizes of the header and the bits,
+    // the usage, the raster operation SRCCOPY and the destination size.
+    let mut fields = le(&[0, 0, 0, 0, 10, 10, 0, 0, 1, 1, 80, 40, 120, 4, 0]);
+    fields.extend_from_slice(&0x00CC_0020_u32.to_le_bytes());
+    fields.extend(le(&[20, 20]));
+    fields.extend(&info);
+    fields.extend_from_slice(&[0, 0, 255, 0]);
+    let drawings = play(&file(&[record(81, &fields)]), frame()).unwrap();
+    let [Drawing::Item(Item::Image(image))] = drawings.as_slice() else {
+        panic!("{drawings:?}");
+    };
+    assert_eq!(image.image.format, ImageFormat::Bmp);
+    assert_eq!(
+        (image.x, image.y, image.width, image.height),
+        (pt(20), pt(40), pt(20), pt(40))
+    );
+    assert_eq!(image.clip, None);
+}
+
+/// A bitmap whose rows do not fit in 32 bits is a skipped record: a height of `i32::MIN` has no
+/// size, and a bottom-up bitmap has no top row for a source row of `i32::MIN`.
+#[test]
+fn a_bitmap_whose_rows_do_not_fit_is_a_skipped_record() {
+    let stretched = |height: i32, source_row: i32| {
+        let info = [
+            le(&[40, 1, height]),
+            vec![1, 0, 24, 0],
+            le(&[0, 4, 0, 0, 0, 0]),
+        ]
+        .concat();
+        let mut fields = le(&[0, 0, 0, 0, 10, 10, 0, source_row, 1, 1, 80, 40, 120, 4, 0]);
+        fields.extend_from_slice(&0x00CC_0020_u32.to_le_bytes());
+        fields.extend(le(&[20, 20]));
+        fields.extend(&info);
+        fields.extend_from_slice(&[0, 0, 255, 0]);
+        crate::play(&file(&[record(81, &fields)]), frame()).unwrap()
+    };
+    for (height, source_row) in [(i32::MIN, 0), (1, i32::MIN)] {
+        let played = stretched(height, source_row);
+        assert_eq!(played.value, [], "height {height}, source row {source_row}");
+        let warned: Vec<(Warning, u32)> = played
+            .warnings
+            .iter()
+            .map(|(warning, count)| (warning.clone(), count))
+            .collect();
+        assert_eq!(
+            warned,
+            [(
+                Warning::RecordSkipped {
+                    record: RecordType::Emf(codes::EMR_STRETCHDIBITS)
+                },
+                1
+            )]
+        );
+    }
+    assert_eq!(stretched(1, 0).value.len(), 1);
+}
+
+/// What an `EMR_STRETCHDIBITS` of the header `info`, the bits `bits` and the color usage
+/// `usage` draws, from its source `[0, 0, width, height]` to a box of 20 by 20 at (10, 10).
+fn stretched_dib(
+    info: &[u8],
+    bits: &[u8],
+    usage: i32,
+    (width, height): (i32, i32),
+) -> (Vec<Drawing>, Vec<(Warning, u32)>) {
+    let info_len = i32::try_from(info.len()).unwrap();
+    let bits_at = 80 + info_len;
+    let bits_len = i32::try_from(bits.len()).unwrap();
+    let mut fields = le(&[
+        0, 0, 0, 0, 10, 10, 0, 0, width, height, 80, info_len, bits_at, bits_len, usage,
+    ]);
+    fields.extend_from_slice(&0x00CC_0020_u32.to_le_bytes());
+    fields.extend(le(&[20, 20]));
+    fields.extend_from_slice(info);
+    fields.extend_from_slice(bits);
+    fields.resize(fields.len().next_multiple_of(4), 0);
+    let played = crate::play(&file(&[record(81, &fields)]), frame()).unwrap();
+    let warned = played
+        .warnings
+        .iter()
+        .map(|(warning, count)| (warning.clone(), count))
+        .collect();
+    (played.value, warned)
+}
+
+/// A bitmap with a core header of 12 bytes reads its 16-bit sizes, so its whole source fills
+/// the box without a clip.
+#[test]
+fn draws_a_bitmap_of_a_core_header_from_its_16_bit_sizes() {
+    let mut core = 12_u32.to_le_bytes().to_vec();
+    for field in [2_u16, 1, 1, 24] {
+        core.extend(field.to_le_bytes());
+    }
+    let (drawings, warnings) = stretched_dib(&core, &[0; 8], 0, (2, 1));
+    let [Drawing::Item(Item::Image(image))] = drawings.as_slice() else {
+        panic!("{drawings:?}");
+    };
+    assert_eq!(image.clip, None);
+    assert_eq!((image.width, image.height), (pt(20), pt(40)));
+    assert_eq!(warnings, []);
+}
+
+/// A color table of indices into the logical palette, which the player does not keep, is a
+/// skipped record; a bitmap without a color table draws whatever its usage.
+#[test]
+fn skips_a_bitmap_whose_color_table_holds_palette_indices() {
+    // A header of 1 by 1 pixel at `bits` bits whose color table has `used` colors.
+    let header = |bits: u8, used: i32| {
+        [
+            le(&[40, 1, 1]),
+            vec![1, 0, bits, 0],
+            le(&[0, 4, 0, 0, used, 0]),
+        ]
+        .concat()
+    };
+    let paletted = [header(8, 1), vec![0; 4]].concat();
+    let (drawings, warnings) = stretched_dib(&paletted, &[0; 4], 1, (1, 1));
+    assert_eq!(drawings, []);
+    assert_eq!(
+        warnings,
+        [(
+            Warning::RecordSkipped {
+                record: RecordType::Emf(codes::EMR_STRETCHDIBITS)
+            },
+            1
+        )]
+    );
+    assert_eq!(stretched_dib(&paletted, &[0; 4], 0, (1, 1)).0.len(), 1);
+    assert_eq!(stretched_dib(&header(24, 0), &[0; 4], 1, (1, 1)).0.len(), 1);
+}
+
+/// The points of the first outline of a path item, or of the first item that is a path.
+fn first_points(drawings: &[Drawing]) -> Vec<Point> {
+    drawings
+        .iter()
+        .find_map(|drawing| match drawing {
+            Drawing::Item(Item::Path(path)) => Some(path),
+            _ => None,
+        })
+        .map_or_default(|path| {
+            path.commands
+                .iter()
+                .map_while(|command| match command {
+                    PathCommand::MoveTo(p) | PathCommand::LineTo(p) => Some(*p),
+                    _ => None,
+                })
+                .collect()
+        })
+}
+
+#[test]
+fn fills_a_path_of_lines_and_curves_and_strokes_it() {
+    let records = [
+        record(59, &[]),
+        record(27, &le(&[0, 0])),
+        record(54, &le(&[10, 0])),
+        record(
+            88,
+            &[
+                le(&[0, 0, 0, 0, 3]),
+                [10, 0, 10, 0, 10, 0, 10, 0, 10, 0, 10, 0].to_vec(),
+            ]
+            .concat(),
+        ),
+        record(61, &[]),
+        record(60, &[]),
+        record(63, &le(&[0, 0, 0, 0])),
+    ];
+    let drawings = play(&file(&records), frame()).unwrap();
+    // The fill and then the stroke, of one figure.
+    assert_eq!(drawings.len(), 2);
+    assert_eq!(
+        first_points(&drawings).get(..2),
+        Some(&[at(10, 20), at(20, 20)][..])
+    );
+    // A path that a record leaves without a use draws nothing.
+    let unused = [record(59, &[]), record(54, &le(&[10, 0])), record(60, &[])];
+    assert_eq!(play(&file(&unused), frame()).unwrap(), []);
+}
+
+#[test]
+fn keeps_and_restores_the_state_with_its_world_transform() {
+    // A world transform that doubles everything, kept by SaveDC and given up by RestoreDC.
+    let double: Vec<u8> = [2.0_f32, 0.0, 0.0, 2.0, 0.0, 0.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut modify = double.clone();
+    modify.extend(le(&[4]));
+    let records = [
+        record(33, &[]),
+        record(36, &modify),
+        record(43, &le(&[0, 0, 10, 10])),
+        record(34, &le(&[-1])),
+        record(43, &le(&[0, 0, 10, 10])),
+    ];
+    let drawings = play(&file(&records), frame()).unwrap();
+    let corners: Vec<Point> = drawings
+        .iter()
+        .filter_map(|drawing| match drawing {
+            Drawing::Item(Item::Path(path)) if path.fill_rule == FillRule::EvenOdd => {
+                path.commands.get(2).and_then(|c| match c {
+                    PathCommand::LineTo(p) => Some(*p),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(corners, [at(30, 60), at(20, 40)]);
+}
+
+#[test]
+fn counts_a_fixed_map_mode_up_the_page_in_its_units() {
+    // MM_LOMETRIC: a tenth of a millimeter is one device pixel here, and y counts up.
+    let records = [record(17, &le(&[2])), record(43, &le(&[0, 0, 10, -10]))];
+    let drawings = play(&file(&records), frame()).unwrap();
+    // Logical (10, -10) is 10 pixels across and down: 10 pt across and 20 pt down.
+    assert_eq!(first_points(&drawings).get(2), Some(&at(20, 40)));
+}
+
+#[test]
+fn fills_a_rectangle_with_the_brush_or_white_or_black_without_a_bitmap() {
+    let blit = |operation: u32| {
+        let mut fields = le(&[0, 0, 0, 0, 0, 0, 10, 10]);
+        fields.extend_from_slice(&operation.to_le_bytes());
+        fields.extend(le(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        record(76, &fields)
+    };
+    let colors: Vec<Rgb> = [0x00F0_0021, 0x00FF_0062, 0x0000_0042, 0x00CC_0020]
+        .into_iter()
+        .flat_map(|operation| play(&file(&[blit(operation)]), frame()).unwrap())
+        .filter_map(|drawing| match drawing {
+            Drawing::Item(Item::Path(path)) => Some(path.color),
+            _ => None,
+        })
+        .collect();
+    let (white, black) = (
+        Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        },
+        Rgb { r: 0, g: 0, b: 0 },
+    );
+    // The default brush is white, and a copy without a bitmap draws nothing.
+    assert_eq!(colors, [white, white, black]);
+}
+
+#[test]
+fn needs_an_emf_header() {
+    assert!(play(b"not a metafile", frame()).is_none());
+    assert!(play(&record(14, &le(&[0, 0, 0])), frame()).is_none());
+    // A record with a broken size ends the file.
+    let mut broken = header();
+    broken.extend(record(43, &le(&[0, 0, 50, 50])));
+    broken.extend_from_slice(&[43, 0, 0, 0, 7, 0, 0, 0]);
+    assert_eq!(play(&broken, frame()).unwrap().len(), 2);
+}
+
+/// The record type of a WMF function, given as one of the crate's codes.
+pub(crate) fn wmf_type(function: u32) -> RecordType {
+    RecordType::Wmf(u16::try_from(function).unwrap())
+}
+
+/// A WMF record of the function with its 16-bit parameters.
+pub(crate) fn wmf_record(function: u16, params: &[i16]) -> Vec<u8> {
+    let words = u32::try_from(3 + params.len()).unwrap();
+    let mut out = words.to_le_bytes().to_vec();
+    out.extend_from_slice(&function.to_le_bytes());
+    out.extend(params.iter().flat_map(|p| p.to_le_bytes()));
+    out
+}
+
+/// A WMF file with a placeable header whose bounding box is 0 to 100 on both axes, the
+/// records and the end-of-file record.
+pub(crate) fn wmf(records: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = 0x9AC6_CDD7_u32.to_le_bytes().to_vec();
+    out.extend(
+        [0_i16, 0, 0, 100, 100, 1440, 0, 0, 0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes()),
+    );
+    out.extend(
+        [1_u16, 9, 0x300, 0, 0, 1, 0, 0, 0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes()),
+    );
+    for r in records {
+        out.extend_from_slice(r);
+    }
+    out.extend(wmf_record(0, &[]));
+    out
+}
+
+/// A `META_CREATEFONTINDIRECT` of a face and height, regular, in the ANSI character set.
+fn wmf_font(face: &str, height: i16) -> Vec<u8> {
+    wmf_font_in(face.as_bytes(), height, 0)
+}
+
+/// A `META_CREATEFONTINDIRECT` of a face name's bytes and a height, regular, in the character
+/// set `charset`.
+pub(crate) fn wmf_font_in(face: &[u8], height: i16, charset: u8) -> Vec<u8> {
+    let mut params = vec![
+        height,
+        0,
+        0,
+        0,
+        400,
+        0,
+        i16::from_le_bytes([0, charset]),
+        0,
+        0,
+    ];
+    let mut name = face.to_vec();
+    name.resize(32, 0);
+    params.extend(
+        name.chunks(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
+    );
+    wmf_record(0x02FB, &params)
+}
+
+#[test]
+fn plays_a_wmf_file_into_its_frame() {
+    // A blue brush, a rectangle from (0, 0) to (50, 50) given as bottom, right, top, left,
+    // and the text "A€" with advances.
+    // Blue is the COLORREF 0x00FF0000: a low word of 0 and a high word of 0xFF.
+    let records = [
+        wmf_record(0x02FC, &[0, 0, 0x00FF, 0]),
+        wmf_record(0x012D, &[0]),
+        wmf_record(0x041B, &[50, 50, 0, 0]),
+        wmf_font("Arial", -10),
+        wmf_record(0x012D, &[1]),
+        wmf_record(
+            0x0A32,
+            &[60, 20, 2, 0, i16::from_le_bytes([b'A', 0x80]), 4, 5],
+        ),
+    ];
+    let drawings = play_wmf(&wmf(&records), frame()).unwrap();
+    // The bounding box fills the frame of 100 by 200 pt: 1 pt across and 2 pt down.
+    assert_eq!(first_points(&drawings).get(2), Some(&at(60, 120)));
+    let fill = drawings.iter().find_map(|d| match d {
+        Drawing::Item(Item::Path(path)) => Some(path.color),
+        _ => None,
+    });
+    assert_eq!(fill, Some(Rgb { r: 0, g: 0, b: 255 }));
+    let text = drawings.iter().find_map(|d| match d {
+        Drawing::Text(text) => Some(text),
+        Drawing::Item(_) | Drawing::Clipped(_) => None,
+    });
+    let text = text.unwrap();
+    assert_eq!((text.text.as_str(), text.face.as_str()), ("A€", "Arial"));
+    assert_eq!((text.x, text.y), (pt(30).units(), pt(140).units()));
+    assert_eq!(text.height, FontHeight::Em(pt(20).units()));
+    assert_eq!(text.advances, Some(vec![pt(4).units(), pt(5).units()]));
+}
+
+/// The text of each drawing, in order.
+fn texts(drawings: &[Drawing]) -> Vec<(&str, &str)> {
+    drawings
+        .iter()
+        .filter_map(|drawing| match drawing {
+            Drawing::Text(text) => Some((text.text.as_str(), text.face.as_str())),
+            Drawing::Item(_) | Drawing::Clipped(_) => None,
+        })
+        .collect()
+}
+
+/// A `META_TEXTOUT` of 8-bit text at (10, 10).
+pub(crate) fn wmf_text_out(text: &[u8]) -> Vec<u8> {
+    let mut bytes = text.to_vec();
+    if bytes.len() % 2 == 1 {
+        bytes.push(0);
+    }
+    let mut params = vec![i16::try_from(text.len()).unwrap()];
+    params.extend(
+        bytes
+            .chunks(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
+    );
+    params.extend([10, 10]);
+    wmf_record(0x0521, &params)
+}
+
+/// WMF text reads in the code page of its font's character set (MS-WMF 2.3.3.5), and the face
+/// name as Latin-1 (MS-WMF 2.2.1.2): the same bytes give Greek, Cyrillic and Western letters.
+#[test]
+fn decodes_wmf_text_in_the_code_page_of_its_font() {
+    let records = [
+        wmf_font_in(b"Arial", -10, 0xA1),
+        wmf_record(0x012D, &[0]),
+        wmf_text_out(&[0xC1, 0xE2]),
+        wmf_font_in(b"Arial", -10, 0xCC),
+        wmf_record(0x012D, &[1]),
+        wmf_text_out(&[0xC1, 0xE2]),
+        wmf_font_in(&[b'A', 0x80], -10, 0),
+        wmf_record(0x012D, &[2]),
+        wmf_text_out(&[0xC1, 0xE2]),
+    ];
+    let drawings = play_wmf(&wmf(&records), frame()).unwrap();
+    assert_eq!(
+        texts(&drawings),
+        [
+            ("\u{0391}\u{03B2}", "Arial"),
+            ("\u{0411}\u{0432}", "Arial"),
+            ("\u{00C1}\u{00E2}", "A\u{80}"),
+        ]
+    );
+}
+
+#[test]
+fn needs_a_wmf_header() {
+    assert!(play_wmf(b"not a metafile at all", frame()).is_none());
+    // Without a placeable header, the window of the file fills the frame.
+    let mut bare: Vec<u8> = [1_u16, 9, 0x300, 0, 0, 1, 0, 0, 0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    bare.extend(wmf_record(0x020C, &[10, 10]));
+    bare.extend(wmf_record(0x041B, &[5, 5, 0, 0]));
+    bare.extend(wmf_record(0, &[]));
+    let drawings = play_wmf(&bare, frame()).unwrap();
+    assert_eq!(first_points(&drawings).get(2), Some(&at(60, 120)));
+}
+
+/// The colors of the paths of the drawings, in order.
+fn path_colors(drawings: &[Drawing]) -> Vec<Rgb> {
+    drawings
+        .iter()
+        .filter_map(|drawing| match drawing {
+            Drawing::Item(Item::Path(path)) => Some(path.color),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn counts_a_save_past_the_limit_without_its_state() {
+    use crate::player::MAX_SAVED_STATES;
+    // An EMR_CREATEBRUSHINDIRECT of a COLORREF at a place, and its EMR_SELECTOBJECT.
+    let brush = |place: i32, color: i32| {
+        [
+            record(39, &le(&[place, 0, color, 0])),
+            record(37, &le(&[place])),
+        ]
+    };
+    let (save, restore) = (record(33, &[]), record(34, &le(&[-1])));
+    let rectangle = record(43, &le(&[0, 0, 10, 10]));
+    // The stock NULL_PEN, so that each rectangle gives one path, its fill.
+    let mut records = vec![record(37, &(0x8000_0000_u32 | 8).to_le_bytes())];
+    records.extend(brush(1, 0x0000_00FF));
+    records.extend((0..MAX_SAVED_STATES).map(|_| save.clone()));
+    records.extend(brush(2, 0x0000_FF00));
+    records.push(save);
+    records.extend(brush(3, 0x00FF_0000));
+    records.extend([restore.clone(), rectangle.clone(), restore, rectangle]);
+    let drawings = play(&file(&records), frame()).unwrap();
+    // The save past the limit keeps no state, so its restore keeps the blue brush, and the
+    // next restore goes back to the last save that kept its state, with the red brush.
+    let (red, blue) = (Rgb { r: 255, g: 0, b: 0 }, Rgb { r: 0, g: 0, b: 255 });
+    assert_eq!(path_colors(&drawings), [blue, red]);
+}
+
+#[test]
+fn puts_a_wmf_object_at_the_lowest_free_place() {
+    // A META_CREATEBRUSHINDIRECT whose COLORREF has the red and blue of the two values.
+    let brush = |red: i16| wmf_record(0x02FC, &[0, red, 0, 0]);
+    let select = |place: i16| wmf_record(0x012D, &[place]);
+    let delete = |place: i16| wmf_record(0x01F0, &[place]);
+    let rectangle = wmf_record(0x041B, &[50, 50, 0, 0]);
+    // A null pen at place 0, and brushes at places 1, 2 and 3.
+    let mut records = vec![wmf_record(0x02FA, &[5, 0, 0, 0, 0]), select(0)];
+    records.extend([brush(1), brush(2), brush(3), delete(2), delete(1)]);
+    // Places 1 and 2 are free again, and 4 is the first place that no object took.
+    records.extend([brush(4), brush(5), brush(6)]);
+    for place in [1, 2, 4, 3] {
+        records.extend([select(place), rectangle.clone()]);
+    }
+    let drawings = play_wmf(&wmf(&records), frame()).unwrap();
+    let reds: Vec<u8> = path_colors(&drawings).iter().map(|c| c.r).collect();
+    assert_eq!(reds, [4, 5, 6, 3]);
+}
+
+/// MS-WMF names a saved state by its number with a positive count of `META_RESTOREDC`: the
+/// first save is 1, and restoring it drops it and the saves after it. A count of a save that
+/// was not made restores nothing.
+#[test]
+fn restores_the_wmf_save_that_a_positive_count_names() {
+    let brush = |red: i16| wmf_record(0x02FC, &[0, red, 0, 0]);
+    let select = |place: i16| wmf_record(0x012D, &[place]);
+    let save = wmf_record(0x001E, &[]);
+    let restore = |count: i16| wmf_record(0x0127, &[count]);
+    let rectangle = wmf_record(0x041B, &[50, 50, 0, 0]);
+    // A null pen at place 0, and brushes whose red is 1, 2 and 3 at places 1, 2 and 3.
+    let mut records = vec![wmf_record(0x02FA, &[5, 0, 0, 0, 0]), select(0)];
+    records.extend([brush(1), brush(2), brush(3)]);
+    // Saves 1, 2 and 3 keep the brushes 1, 2 and 3.
+    for place in 1..=3 {
+        records.extend([select(place), save.clone()]);
+    }
+    // Save 1 comes back, where going back one save would give brush 3; then save 2 is gone.
+    records.extend([restore(1), rectangle.clone(), restore(2), rectangle]);
+    let drawings = play_wmf(&wmf(&records), frame()).unwrap();
+    let reds: Vec<u8> = path_colors(&drawings).iter().map(|c| c.r).collect();
+    assert_eq!(reds, [1, 1]);
+}
+
+#[test]
+fn creates_objects_on_a_full_wmf_object_table_without_a_scan_for_each() {
+    // META_CREATEPALETTE records of 3 words: 65,536 fill every place of the object table, and
+    // the 100,000 after them find no place.
+    let palette = wmf_record(0x00F7, &[]);
+    let records: Vec<Vec<u8>> = (0..65_536 + 100_000).map(|_| palette.clone()).collect();
+    let file = wmf(&records);
+    crate::player::PLACE_STEPS.with(|steps| steps.set(0));
+    assert!(play_wmf(&file, frame()).is_some());
+    // Each create record looks at one place. A scan of the table for each would look at about
+    // 65,536² / 2 places to fill it.
+    let steps = crate::player::PLACE_STEPS.with(std::cell::Cell::get);
+    assert!(steps <= records.len(), "{steps} steps");
+}

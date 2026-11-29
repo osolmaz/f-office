@@ -1,0 +1,2713 @@
+//! Paragraphs: their flow with spacing and borders, and the rules that move lines to the next
+//! page, which keep a paragraph whole, with the next one, or without a lone first or last line.
+
+use std::num::NonZeroU32;
+
+use f_office_paint::{Item, Rect, Rgb};
+use f_office_units::Length;
+use f_office_units::scale::LINE;
+
+use crate::body::{Content, Paragraph};
+use crate::grid::LineRounding;
+use crate::lines::{Frame, Line, LineEnd, Piece, break_lines};
+use crate::props::{
+    Border, Borders, Color, FrameMark, HtmlAutoSpacing, LineSpacing, ListRef, ParaProps,
+};
+use crate::quirks::Quirks;
+use crate::text::FaceIndex;
+
+use super::floating::{AnchorPages, holds_later};
+use super::frames::frame_lead;
+use super::line::height::SpaceBefore;
+use super::line::{LinePlace, needed_room};
+use super::measure::RunFeatures;
+use super::page_items::FillsEntry;
+use super::{Layout, Resolved, Rest, StoryKind, floating};
+
+use crate::params::BORDER_REACH;
+use crate::params::WIDOW_LINES;
+
+/// For each line of a paragraph, the piece that a drawing beside it leaves.
+type Narrowed = Vec<Option<floating::NarrowedPiece>>;
+
+/// What the next paragraph needs to know about the one before it.
+#[derive(Clone, Debug)]
+pub(super) struct Previous {
+    style: Option<String>,
+    contextual: bool,
+    pub(super) after: Length,
+    /// Whether the space after is automatic spacing.
+    pub(super) after_auto: bool,
+    /// The list (`w:numId`) of a list paragraph.
+    list: Option<NonZeroU32>,
+    /// How the document reads automatic spacing, for this paragraph's target.
+    reading: HtmlAutoSpacing,
+    /// Whether the paragraph is kept with the next one (`w:keepNext`).
+    pub(super) kept: bool,
+    /// What the next paragraph's own space before does at the top of a new page: it stays
+    /// after a continuous section end.
+    next_space: NewPageSpace,
+}
+
+/// What the own space before of a paragraph does when its first line starts the next page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum NewPageSpace {
+    /// It goes, as at the top of a page after any natural break.
+    #[default]
+    Goes,
+    /// It stays above the line, as after a continuous section end.
+    Stays,
+}
+
+/// The rooms of a paragraph's top and bottom border that the boxes of its first and its last
+/// line hold as space, under `BorderSpace::Held`, and the room that its last line needs below
+/// its text at the foot of a page, under `FootBorderRoom::Fits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeldBorders {
+    /// The top border's width and space, which the first line's box holds as space before,
+    /// until that line is placed.
+    pub(super) top: Length,
+    /// The bottom border's space and width, which the last line's box holds as space after.
+    pub(super) bottom: Length,
+    /// The bottom border's space and width, which must fit below the last line's text at the
+    /// foot of a page ([`super::decisions::foot_border_room`]).
+    pub(super) foot: Length,
+}
+
+impl HeldBorders {
+    /// No border room in a box.
+    pub(super) const NONE: Self = Self {
+        top: Length::ZERO,
+        bottom: Length::ZERO,
+        foot: Length::ZERO,
+    };
+}
+
+impl Previous {
+    pub(super) fn of(props: &ParaProps) -> Self {
+        let flags = props.flags();
+        Self {
+            style: props.style.clone(),
+            contextual: flags.contextual_spacing,
+            after: props.space_after(),
+            after_auto: flags.after_auto,
+            list: list_of(props),
+            reading: props.html_auto_spacing.unwrap_or_default(),
+            kept: flags.keep_next,
+            next_space: if flags.continuous_end {
+                NewPageSpace::Stays
+            } else {
+                NewPageSpace::Goes
+            },
+        }
+    }
+
+    /// Whether contextual spacing removes this paragraph's space after before a paragraph of
+    /// the style `style`.
+    pub(super) fn drops_after_before(&self, style: Option<&str>) -> bool {
+        drops_contextual_spacing(self.contextual, self.style.as_deref(), style)
+    }
+
+    /// Whether this paragraph's space after stays at the end of a table cell: a written space
+    /// after, an automatic one where the reading keeps every automatic space, and, where the
+    /// target's `quirks` keep it ([`super::decisions::kept_list_space`]), the automatic space
+    /// after of a list paragraph.
+    pub(in crate::layout) fn keeps_after_at_cell_end(&self, quirks: &Quirks) -> bool {
+        !self.after_auto
+            || !self.reading.drops_automatic_spacing()
+            || super::decisions::kept_list_space(quirks, self.list.as_ref()).is_some()
+    }
+}
+
+/// The space between two paragraphs: the space after of the paragraph before and the space
+/// before of the next one that count, and the reading that joins them.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Gap {
+    /// The space after of the paragraph before that counts.
+    pub(super) after: Length,
+    /// The space before of the next paragraph that counts.
+    pub(super) before: Length,
+    /// How the document reads automatic spacing, which says how the two join.
+    reading: HtmlAutoSpacing,
+}
+
+impl Gap {
+    /// The whole space between the two paragraphs.
+    pub(super) fn total(self) -> Length {
+        self.reading.space_between(self.after, self.before)
+    }
+
+    /// The part of the whole space beyond the space after, which the next paragraph's own space
+    /// before gives.
+    pub(super) fn own(self) -> Length {
+        self.total() - self.after
+    }
+}
+
+/// Whether contextual spacing removes a paragraph's space on the side of a neighbour: the
+/// paragraph has contextual spacing (`contextual`), and its style `own` is the neighbour's style
+/// `other`. Its space after drops before such a paragraph, and its space before after one; the
+/// edge of a table cell counts as a paragraph of the default paragraph style.
+fn drops_contextual_spacing(contextual: bool, own: Option<&str>, other: Option<&str>) -> bool {
+    contextual && own == other
+}
+
+/// Whether a run shows nothing: no text, tab, break, object or drawing. With `blank`, text of
+/// only spaces counts as nothing too.
+fn is_empty_run(run: &crate::body::Run, blank: bool) -> bool {
+    run.content.iter().all(|content| match content {
+        Content::Text(text) => text.chars().all(|c| blank && c == ' '),
+        Content::FieldBegin
+        | Content::FieldLock
+        | Content::DropDown(_)
+        | Content::FieldCode(_)
+        | Content::FieldSeparate
+        | Content::FieldEnd
+        | Content::FieldMark
+        | Content::HyperlinkEdge
+        | Content::ControlEdge
+        | Content::RemovedEdge
+        | Content::Bookmark(_) => true,
+        _ => false,
+    })
+}
+
+impl Layout<'_> {
+    /// Records the page number text of a paragraph's bookmarks, on the page of its first
+    /// line, with the chapter number when page numbers there start with one.
+    fn note_bookmarks(&mut self, paragraph: &Paragraph, resolved: &Resolved) {
+        let number = self.page_number(self.output.pages.len());
+        let text = self.chapter_prefix().unwrap_or_default() + &self.section.page_number(number);
+        for content in paragraph.runs.iter().flat_map(|run| &run.content) {
+            if let Content::Bookmark(name) = content {
+                self.output.found_bookmarks.record(name, || text.clone());
+                if let Some(label) = &resolved.label {
+                    self.output
+                        .found_numbers
+                        .record(name, || label.reference.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether the paragraph mark of a paragraph is hidden (`w:vanish`), from its paragraph
+    /// style, the mark's character style or the mark's own properties.
+    fn mark_hidden(&self, resolved: &Resolved) -> bool {
+        // F-Office hides the last empty paragraph of a cell or of the document in the same way.
+        // quirk: HiddenLastMark::HidesEmptyParagraph (src/quirks.rs)
+        self.mark_props(&resolved.run, &resolved.props)
+            .hidden
+            .unwrap_or(false)
+    }
+
+    /// Whether a paragraph shows nothing: its mark is hidden, and every run is empty or
+    /// hidden, from the paragraph's style, the run's character style or its own properties.
+    pub(super) fn shows_nothing(&self, paragraph: &Paragraph, resolved: &Resolved) -> bool {
+        // A continuous section end shows nothing, with a list label or a paragraph border too.
+        // quirk: ContinuousSectionEnd::KeepsSpacesWithoutLine (src/quirks.rs)
+        (self.mark_hidden(resolved) || resolved.props.flags().continuous_end)
+            && self.runs_show_nothing(paragraph, resolved, false)
+    }
+
+    /// Whether every run of a paragraph is empty or hidden, from the paragraph's style, the
+    /// run's character style or its own properties. With `blank`, runs of only spaces count
+    /// as empty too.
+    fn runs_show_nothing(&self, paragraph: &Paragraph, resolved: &Resolved, blank: bool) -> bool {
+        paragraph.runs.iter().all(|run| {
+            let mut props = resolved.run.clone();
+            if let Some(style) = &run.style {
+                props.apply(&self.styles.character(style));
+            }
+            props.apply(&run.props);
+            props.hidden.unwrap_or(false) || is_empty_run(run, blank)
+        })
+    }
+
+    /// Whether the paragraph at `index` takes no room: an empty paragraph whose paragraph
+    /// mark is hidden, but for the last paragraph of a table cell, whose mark ends the cell,
+    /// and a paragraph that joins the one before it without a line. `rest` holds the blocks
+    /// after the paragraphs.
+    fn takes_no_room(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        resolved: &[Resolved],
+        index: usize,
+        rest: Rest<'_>,
+    ) -> bool {
+        let cell_end =
+            self.column.cell.is_some() && rest.table().is_none() && index + 1 == paragraphs.len();
+        let hidden = !cell_end
+            && paragraphs
+                .get(index)
+                .zip(resolved.get(index))
+                .is_some_and(|(paragraph, r)| self.shows_nothing(paragraph, r));
+        hidden || self.join_without_line(paragraphs, resolved, index)
+    }
+
+    /// Gives the paragraph that shows something after a run of paragraphs that show nothing and
+    /// whose marks are hidden the border lines of the run's first paragraph, in place of its
+    /// own, when it has a border or a fill of its own and the target and the mode join them
+    /// so ([`super::decisions::joins_hidden_mark_borders`]). The run's paragraphs then have no
+    /// borders, so that the joined paragraph starts its own group of borders. Its fill stays
+    /// its own.
+    fn join_hidden_mark_borders(&self, paragraphs: &[&Paragraph], resolved: &mut [Resolved]) {
+        if !super::decisions::joins_hidden_mark_borders(
+            &self.context.quirks,
+            self.settings.mode_rules,
+        ) {
+            return;
+        }
+        let hidden: Vec<bool> = paragraphs
+            .iter()
+            .zip(resolved.iter())
+            .map(|(paragraph, r)| self.shows_nothing(paragraph, r))
+            .collect();
+        let mut run_start = None;
+        for (index, &shows_nothing) in hidden.iter().enumerate() {
+            if shows_nothing {
+                run_start.get_or_insert(index);
+                continue;
+            }
+            let Some(first) = run_start.take() else {
+                continue;
+            };
+            if !resolved.get(index).is_some_and(|r| decorated(&r.props)) {
+                continue;
+            }
+            let lines = resolved.get(first).and_then(|r| r.props.borders());
+            for paragraph in resolved.get_mut(first..index).into_iter().flatten() {
+                paragraph.props.drop_borders();
+            }
+            if let Some(joined) = resolved.get_mut(index) {
+                joined.props.borders = lines.map(Box::new);
+            }
+        }
+    }
+
+    /// Joins the paragraph at `index` to the paragraph before it, when that one shows
+    /// something and its mark is hidden, and this one shows nothing but spaces and its mark,
+    /// has no list label and ends no section. The join adds no line, and the joined paragraph
+    /// ends with this paragraph's mark, so that its space after follows. Gives whether it
+    /// joined them.
+    fn join_without_line(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        resolved: &[Resolved],
+        index: usize,
+    ) -> bool {
+        let at = |i: usize| paragraphs.get(i).copied().zip(resolved.get(i));
+        let (Some((before, before_resolved)), Some((paragraph, props))) =
+            (index.checked_sub(1).and_then(at), at(index))
+        else {
+            return false;
+        };
+        let joins = self.mark_hidden(before_resolved)
+            && !self.runs_show_nothing(before, before_resolved, false)
+            && list_of(&props.props).is_none()
+            && !props.props.flags().section_end
+            && self.runs_show_nothing(paragraph, props, true);
+        if joins && self.previous.is_some() {
+            self.previous = Some(Previous::of(&props.props));
+        }
+        joins
+    }
+}
+
+/// The color of a shaded paragraph's fill. A white fill is a fill like any other: it covers
+/// the drawings behind the text under it.
+fn paragraph_fill(props: &ParaProps) -> Option<Rgb> {
+    props.shading.and_then(Color::rgb)
+}
+
+/// Whether a paragraph has a border line of its own on some side, or a fill.
+fn decorated(props: &ParaProps) -> bool {
+    let lined = props.borders().is_some_and(|b| {
+        [b.top, b.bottom, b.left, b.right]
+            .iter()
+            .flatten()
+            .any(|line| !line.is_none())
+    });
+    lined || paragraph_fill(props).is_some()
+}
+
+/// Whether a line starts after a clearing line break.
+fn clears(line: &Line) -> bool {
+    line.placed.first().is_some_and(|p| p.piece == Piece::Clear)
+}
+
+/// The line spacing of a paragraph with the properties `props`: single spacing when it sets
+/// none.
+fn line_spacing(props: &ParaProps) -> LineSpacing {
+    props.line.unwrap_or(LineSpacing::Auto(LINE))
+}
+
+/// The side of a paragraph's text on which a border line lies from the rounded text edge
+/// ([`Layout::text_edge_room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextEdgeSide {
+    /// Above the first line, below a top border.
+    Top,
+    /// Below the last line, above a bottom border, with the part of the line below its text
+    /// that the room takes: what multiple spacing above single spacing adds to the line under
+    /// `MultipleBottomBorder::FromTextEdge`, and 0 elsewhere.
+    Bottom(Length),
+}
+
+/// The list instance of a list paragraph, none when its list reference removes its list.
+fn list_of(props: &ParaProps) -> Option<NonZeroU32> {
+    props.numbering.and_then(ListRef::id)
+}
+
+/// The borders of the neighboring paragraphs. Paragraphs with equal borders form a group that
+/// shares one top line and one bottom line.
+#[derive(Clone, Copy)]
+struct Group {
+    previous: Option<Borders>,
+    next: Option<Borders>,
+}
+
+impl Group {
+    /// Where the side lines of a paragraph start: at its top line, which is at `now`, when it
+    /// starts its group, and else at its `start`, so that they run through the space between
+    /// the paragraphs of the group.
+    fn sides_top(&self, props: &ParaProps, (start, now): (Length, Length)) -> Length {
+        if self.previous == props.borders() {
+            start
+        } else {
+            now
+        }
+    }
+
+    /// The line between this paragraph and the one before it that a paragraph with `props`
+    /// draws: the side between the paragraphs of its borders, when it does not start its group.
+    /// A target that does not draw that side has dropped it from the borders.
+    fn between(&self, props: &ParaProps) -> Option<Border> {
+        let borders = props.borders();
+        borders
+            .and_then(|b| b.between)
+            .filter(|_| self.previous == borders)
+    }
+
+    /// The top and the bottom border line that a paragraph with `props` draws: its top line
+    /// when it starts its group, and its bottom line when it ends it.
+    fn lines(&self, props: &ParaProps) -> (Option<Border>, Option<Border>) {
+        let borders = props.borders();
+        let top = borders
+            .and_then(|b| b.top)
+            .filter(|_| self.previous != borders);
+        let bottom = borders
+            .and_then(|b| b.bottom)
+            .filter(|_| self.next != borders);
+        (top, bottom)
+    }
+}
+
+/// Whether a paragraph starts a page with `w:pageBreakBefore`, so that a chain of kept blocks
+/// before it ends there.
+pub(super) fn starts_page(r: &Resolved) -> bool {
+    r.props.flags().page_break_before
+}
+
+/// Whether a paragraph is kept with the next one (`w:keepNext`).
+fn kept(r: &Resolved) -> bool {
+    r.props.flags().keep_next
+}
+
+/// Whether the kept paragraph `r` of `lines` lines may split at the page's foot: without
+/// `w:keepLines`, with at least two lines, and under widow control with enough lines to leave
+/// two on each page. It splits there when its lines run past the foot, and from Word 2013 on
+/// also when they all fit (`KEPT_SPLIT_MODE`).
+fn splits_kept(r: &Resolved, lines: usize) -> bool {
+    let flags = r.props.flags();
+    let least = if flags.widow_control {
+        2 * WIDOW_LINES
+    } else {
+        2
+    };
+    flags.keep_next && !flags.keep_lines && !flags.section_end && lines >= least
+}
+
+/// The lines of a kept paragraph that splits that go to the next page with the paragraph after
+/// it: its last line, and the line before it under widow control.
+fn kept_tail_lines(r: &Resolved) -> usize {
+    if r.props.flags().widow_control {
+        WIDOW_LINES
+    } else {
+        1
+    }
+}
+
+/// The number of its `lines` lines that a paragraph needs on the page of the chain of kept
+/// paragraphs before it. The paragraph after the chain needs the lines that orphan control
+/// keeps together. A paragraph of three lines cannot split under widow control, and one with
+/// `w:keepLines` cannot split at all. The empty paragraph that ends a section before a new
+/// page stays on its page anyway, so the chain needs no room for it. A kept paragraph that
+/// `splits` needs only the lines of a paragraph that is not kept.
+fn needed_lines(r: &Resolved, lines: usize, splits: bool) -> usize {
+    let flags = r.props.flags();
+    let whole = (flags.keep_next && !splits) || flags.keep_lines;
+    if flags.section_end {
+        0
+    } else if whole {
+        lines
+    } else if flags.widow_control {
+        // A paragraph too short to leave enough lines on both pages moves as a whole.
+        if lines < 2 * WIDOW_LINES {
+            lines
+        } else {
+            WIDOW_LINES
+        }
+    } else {
+        1
+    }
+}
+
+/// The widow break of a paragraph that is being placed.
+#[derive(Clone, Copy)]
+struct WidowBreak {
+    /// The line before which widow control or `w:keepLines` breaks the page, if any.
+    line: Option<usize>,
+    /// The part of a split cell where the forecast found the break. Widow control finds its
+    /// break for the part where the paragraph starts, from a forecast that does not see wraps;
+    /// when a line goes on to the next part before the break, the break no longer applies.
+    cell_part: Option<usize>,
+    /// The column of the page that holds the paragraph's last placed line, and the first of
+    /// the paragraph's lines there.
+    column: ((usize, usize), usize),
+    /// Whether the break was forecast again after a drawing broke the lines again
+    /// ([`Layout::wrap_and_forecast`]). Such a break applies once its line has met the drawings
+    /// of its place: a line that goes below a drawing breaks again at the whole width there,
+    /// and the forecast from it can find that the paragraph fits.
+    after_wraps: bool,
+}
+
+impl WidowBreak {
+    /// Notes that the line `index` stands in the column `here`, which a new column or page
+    /// starts with it.
+    fn placed(&mut self, here: (usize, usize), index: usize) {
+        if here != self.column.0 {
+            self.column = (here, index);
+        }
+    }
+
+    /// Whether the page breaks before the line `index`, in the part `part` of a split cell,
+    /// at the check before the line meets the drawings of its place or, with `after_wraps`,
+    /// at the check after it.
+    fn breaks_before(&self, index: usize, part: Option<usize>, after_wraps: bool) -> bool {
+        self.line == Some(index) && self.cell_part == part && self.after_wraps == after_wraps
+    }
+}
+
+/// The line of a paragraph that is about to be placed, with its start and width from the
+/// column edge when no drawing narrows it, and the part of that start that it keeps past the
+/// wrap edge of a drawing on its left ([`kept_past_wrap_edge`]).
+#[derive(Clone, Copy)]
+struct Wrap {
+    index: usize,
+    normal: (Length, Length),
+    kept: Length,
+}
+
+impl Wrap {
+    /// Line `index` of a paragraph in its frame `frame`, on a page whose column is `width`
+    /// wide: `first` says whether it is the paragraph's first line, and `bidi` whether the
+    /// paragraph runs from right to left.
+    fn of(frame: &Frame, (index, first): (usize, bool), width: Length, bidi: bool) -> Self {
+        let normal = frame.on_page(first, width, bidi);
+        let kept = kept_past_wrap_edge(frame, first, bidi, normal.0);
+        Self {
+            index,
+            normal,
+            kept,
+        }
+    }
+}
+
+impl Layout<'_> {
+    /// Lays out paragraphs from the one of `first`, and `rest` holds the blocks after them.
+    /// The paragraphs before `first` are laid out already, and the layout stands at the mark
+    /// of `first`.
+    pub(super) fn flow(&mut self, paragraphs: &[&Paragraph], rest: Rest<'_>, first: usize) {
+        // The chunk of a table has no paragraphs, and the paragraphs after the table find
+        // that table's last row.
+        if paragraphs.is_empty() {
+            return;
+        }
+        // The numbering and the keep chain before the paragraphs, which a layout that starts
+        // again at the mark of one of them takes, as this one does.
+        let run_start = self
+            .keeps_page_marks()
+            .then(|| (self.numbering.clone(), self.table_chain));
+        let mut resolved: Vec<Resolved> = paragraphs.iter().map(|p| self.resolve(p)).collect();
+        self.join_hidden_mark_borders(paragraphs, &mut resolved);
+        let after_kept_row = std::mem::take(&mut self.table_chain) == super::TableChain::GoesOn;
+        // A continuous section end is in no group of borders: the paragraph before it ends its
+        // group and draws its bottom line.
+        let borders = |i: Option<usize>| {
+            i.and_then(|i| resolved.get(i))
+                .filter(|r| !r.props.flags().continuous_end)
+                .and_then(|r| r.props.borders())
+        };
+        // The end of a run of framed paragraphs that has been laid out.
+        let mut framed_until = 0;
+        // Whether a frame went to the next page and took the paragraph after it there.
+        let mut with_frame = false;
+        for (index, (paragraph, resolved_paragraph)) in
+            paragraphs.iter().zip(&resolved).enumerate().skip(first)
+        {
+            if index < framed_until {
+                continue;
+            }
+            // A paragraph that a frame took to the next page starts there with the frame.
+            self.note_paragraph_start(index, run_start.as_ref().filter(|_| !with_frame));
+            let group = Group {
+                previous: borders(index.checked_sub(1)),
+                next: borders(Some(index + 1)),
+            };
+            if self.takes_no_room(paragraphs, &resolved, index, rest) {
+                continue;
+            }
+            if let Some((end, moved)) = self.frame_at(paragraphs, &resolved, index, rest) {
+                framed_until = end;
+                with_frame = moved;
+                continue;
+            }
+            self.page_start(
+                paragraph,
+                resolved_paragraph,
+                std::mem::take(&mut with_frame),
+            );
+            // A paragraph after a kept paragraph, or the first one after a table whose last
+            // row is kept, goes on that chain of kept blocks.
+            let chained = index
+                .checked_sub(1)
+                .and_then(|before| resolved.get(before))
+                .map_or(after_kept_row, kept);
+            if self.column.cell.is_none()
+                && self.keep_breaks(paragraphs, &resolved, (index, chained), rest)
+            {
+                // A paragraph that starts the next column or page this way has no space above
+                // it, but after a continuous section end it keeps the rest of its space before
+                // beyond the end's space after, which `space_before` adds, as when it has no
+                // room.
+                self.next_column();
+                self.previous = None;
+                let stays = self
+                    .section_previous
+                    .as_ref()
+                    .is_some_and(|p| p.next_space == NewPageSpace::Stays);
+                if !stays {
+                    self.advance_space(-resolved_paragraph.props.space_before());
+                }
+            }
+            let previous = Previous::of(&resolved_paragraph.props);
+            self.following_after = resolved.get(index + 1).map(|next| {
+                if drops_after(&previous, &next.props) {
+                    Length::ZERO
+                } else {
+                    previous.after
+                }
+            });
+            self.kept_tail = self.kept_tail(paragraphs, &resolved, index, rest);
+            self.before_frame_band((paragraphs, &resolved), index, |layout| {
+                layout.paragraph(paragraph, resolved_paragraph, &group);
+            });
+            self.following_after = None;
+            self.kept_tail = None;
+            let last = index + 1 == paragraphs.len();
+            self.end_header_or_footer(paragraph, resolved_paragraph, (last, rest));
+        }
+    }
+
+    /// Ends a header or a footer at its last paragraph, `paragraph`, laid out just now: the
+    /// last of its run of paragraphs when `last`, with no block in `rest` after it. When it
+    /// shows something and its mark is hidden, no paragraph comes after it to join, and on a
+    /// target that drops its space after the story ends at its last line, as when it joins an
+    /// empty paragraph without space after.
+    fn end_header_or_footer(
+        &mut self,
+        paragraph: &Paragraph,
+        resolved: &Resolved,
+        (last, rest): (bool, Rest<'_>),
+    ) {
+        let header_or_footer = matches!(
+            self.story.as_ref().map(|story| &story.kind),
+            Some(StoryKind::Header { .. } | StoryKind::Footer { .. })
+        );
+        if last
+            && rest.is_end()
+            && header_or_footer
+            && self.column.cell.is_none()
+            && self.mark_hidden(resolved)
+            && !self.runs_show_nothing(paragraph, resolved, false)
+            && let Some(previous) =
+                super::decisions::dropped_end_space(&self.context.quirks, self.previous.as_mut())
+                    .flatten()
+        {
+            previous.after = Length::ZERO;
+            previous.after_auto = false;
+        }
+    }
+
+    /// Whether a paragraph that is kept with the next one must start a new page, because
+    /// the chain of kept blocks that it starts and the first lines of the paragraph after
+    /// them, or the start of the table after them, do not fit on this page. Only the first
+    /// block of a chain tests it: with `chained`, the paragraph goes on a chain that the
+    /// blocks before it started, and it goes where they leave it. So a chain that does not
+    /// fit even at the top of a page fills the page and breaks at its foot.
+    fn keep_breaks(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        resolved: &[Resolved],
+        (index, chained): (usize, bool),
+        rest: Rest<'_>,
+    ) -> bool {
+        if chained || self.page_has_no_line() || !resolved.get(index).is_some_and(kept) {
+            return false;
+        }
+        self.chain_breaks(paragraphs, resolved, index, rest)
+    }
+
+    /// The last lines of the paragraph at `index` that go to the next page with the paragraph
+    /// after it: a kept paragraph that splits leaves them there when the blocks after it do not
+    /// fit below its last line. Whether its own lines fit, widow control decides.
+    fn kept_tail(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        resolved: &[Resolved],
+        index: usize,
+        rest: Rest<'_>,
+    ) -> Option<usize> {
+        let (paragraph, r) = paragraphs.get(index).zip(resolved.get(index))?;
+        let mode_splits = self.settings.mode_rules.splits_kept_paragraphs();
+        if self.column.cell.is_some() || !mode_splits || !kept(r) {
+            return None;
+        }
+        let lines = self.prepare(paragraph, r).0.len();
+        if !splits_kept(r, lines) {
+            return None;
+        }
+        self.chain_breaks_from(paragraphs, resolved, (index, true), rest)
+            .then(|| kept_tail_lines(r))
+    }
+
+    /// Whether the paragraph at `index`, the chain of kept paragraphs that it starts, and the
+    /// first lines of the paragraph after them or the start of the table after them, do not
+    /// fit on this page. A paragraph with `w:pageBreakBefore` starts a page anyway, so the
+    /// chain ends before it and needs no room for it.
+    ///
+    /// A paragraph in a frame takes no room in the flow, so it takes none in the chain. A frame
+    /// that hangs on the text must fit on the page as a whole. From Word 2013 on, a drop cap
+    /// is no link of the chain, which goes on to the paragraph after it. At every other frame
+    /// the chain ends, whether or not the frame's paragraph is kept with the next one.
+    pub(super) fn chain_breaks(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        resolved: &[Resolved],
+        index: usize,
+        rest: Rest<'_>,
+    ) -> bool {
+        self.chain_breaks_from(paragraphs, resolved, (index, false), rest)
+    }
+
+    /// As [`Self::chain_breaks`], where the paragraph at `index` needs all its lines when
+    /// `whole_first` is set, so that a kept paragraph that splits does not end the chain there.
+    fn chain_breaks_from(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        resolved: &[Resolved],
+        (index, whole_first): (usize, bool),
+        rest: Rest<'_>,
+    ) -> bool {
+        let bottom = self.body_end();
+        let mut y = self.y;
+        let mut previous = self.previous.clone();
+        // The chain's first paragraph has the space above it that `space_before` gives it:
+        // after a continuous section end, only the part of its space before beyond the end's
+        // space after.
+        let mut section = self
+            .section_previous
+            .clone()
+            .filter(|p| p.next_space == NewPageSpace::Stays);
+        let mut at = index;
+        while let Some((paragraph, r)) = paragraphs.get(at).zip(resolved.get(at)) {
+            if at > index && starts_page(r) {
+                return false;
+            }
+            if let Some((frame, end)) = self.frame_run(resolved, at) {
+                let run = paragraphs.get(at..end).unwrap_or_default();
+                let run_resolved = resolved.get(at..end).unwrap_or_default();
+                let reach = self.frame_reach(run, run_resolved, frame);
+                let top = y + frame_lead(previous.as_ref());
+                if reach.is_some_and(|reach| top + reach > bottom) {
+                    return true;
+                }
+                if !self.goes_with_text(frame) {
+                    return false;
+                }
+                at = end;
+                continue;
+            }
+            let (gap, own) = if let Some(end) = section.take() {
+                let rest = gap_parts(Some(&end), &r.props).own();
+                (rest, rest)
+            } else {
+                let parts = gap_parts(previous.as_ref(), &r.props);
+                (parts.total(), parts.own())
+            };
+            y += gap;
+            let link = (r, resolved.get(at + 1));
+            let whole = whole_first && at == index;
+            let Some((end, ends)) = self.link_end(paragraph, link, (y, own), (bottom, whole))
+            else {
+                return true;
+            };
+            // A page break in a kept paragraph ends the chain at the break, as a paragraph
+            // with `w:pageBreakBefore` ends it before that paragraph, and a kept paragraph
+            // that splits ends it after its first lines.
+            if !kept(r) || ends {
+                return false;
+            }
+            y = end;
+            previous = Some(Previous::of(&r.props));
+            at += 1;
+        }
+        // A chain that runs into a table stays with the table's first row, and goes on through
+        // the table's kept rows.
+        let Some((table, after)) = rest.table() else {
+            return false;
+        };
+        let top = y + previous.map_or(Length::ZERO, |p| p.after);
+        self.table_chain_breaks(table, (top, bottom), after)
+    }
+
+    /// Where the lines end that the paragraph `paragraph` needs on this page as a link of a
+    /// chain of kept paragraphs, when its first line starts at `y`, and whether a page break
+    /// ends them, or `None` when they run past `bottom`. `next` is the paragraph after it,
+    /// which can remove its space after. `space_before` is the part of the paragraph's space
+    /// before that the space after of the paragraph before it does not give.
+    ///
+    /// A line that a drawing of the page leaves no room beside goes below the drawing, with
+    /// that space before for the paragraph's first line, as in the layout. What follows a page
+    /// break starts the next page, so the paragraph needs no room for it. A kept paragraph that
+    /// splits needs only its first lines, and the chain ends with them, unless `whole` asks for
+    /// all its lines. The flag that it gives is whether the chain ends there.
+    fn link_end(
+        &mut self,
+        paragraph: &Paragraph,
+        (r, next): (&Resolved, Option<&Resolved>),
+        (mut y, mut space_before): (Length, Length),
+        (bottom, whole): (Length, bool),
+    ) -> Option<(Length, bool)> {
+        let (lines, mark, _) = self.prepare(paragraph, r);
+        let may_split = !whole && splits_kept(r, lines.len());
+        let frame = self.frame(r);
+        let dropped = next.is_some_and(|next| drops_after(&Previous::of(&r.props), &next.props));
+        let own = if dropped {
+            Length::ZERO
+        } else {
+            r.props.space_after()
+        };
+        let first = needed_lines(r, lines.len(), true);
+        let needed = if whole {
+            lines.len()
+        } else {
+            needed_lines(r, lines.len(), false)
+        };
+        let page_break = lines
+            .iter()
+            .take(needed)
+            .position(|line| line.end == LineEnd::PageBreak);
+        let needed = page_break.map_or(needed, |at| at + 1);
+        let first_line = Line::first_index(&lines, frame.breaking.leading_breaks);
+        for (n, line) in lines.iter().enumerate().take(needed) {
+            let size = self.line_box_of(line, (mark, n + 1 == lines.len()), &r.props);
+            let bidi = r.props.flags().bidi;
+            let (start, width) = frame.on_page(n == first_line, self.column.width, bidi);
+            let kept = kept_past_wrap_edge(&frame, n == first_line, bidi, start);
+            if let Some(floating::Beside::Below(below) | floating::Beside::Step(below)) = self
+                .beside(
+                    (y, self.wrap_band(&size), size.step()),
+                    (start, width),
+                    kept,
+                )
+            {
+                y = below + space_before;
+            }
+            let after = if n + 1 == lines.len() {
+                own
+            } else {
+                Length::ZERO
+            };
+            if y + needed_room(&size, after, self.body_notes()) > bottom {
+                // In every mode, a kept paragraph whose lines run past the foot splits there
+                // when its first lines fit.
+                return (may_split && n >= first).then_some((y, true));
+            }
+            y += size.height;
+            space_before = Length::ZERO;
+        }
+        // From Word 2013 on, a kept paragraph that may split splits also when all its lines
+        // fit, and its first lines end the chain.
+        let splits = may_split && self.settings.mode_rules.splits_kept_paragraphs();
+        Some((y, page_break.is_some() || splits))
+    }
+
+    /// The frame of the paragraph at `index` and the end of the run of paragraphs that share
+    /// it, when the frame has a place of its own. A frame that lies where its text would lie,
+    /// at the start of the text column, is laid out in the flow, so that a run of such frames
+    /// stacks. Neighbor paragraphs with equal frame properties share one frame.
+    pub(super) fn frame_run(
+        &self,
+        resolved: &[Resolved],
+        index: usize,
+    ) -> Option<(crate::props::FramePr, usize)> {
+        let frame = *resolved.get(index)?.props.frame.as_deref()?;
+        if !self.holds_frames() || frame.mark == FrameMark::Plain || frame.in_place() {
+            return None;
+        }
+        let shared = resolved
+            .get(index..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|r| r.props.frame.as_deref() == Some(&frame))
+            .count();
+        Some((frame, index + shared))
+    }
+
+    /// Lays out the frame of the paragraph at `index`, when it has a frame with a place of its
+    /// own, and gives the end of the run of paragraphs in that frame, and whether the frame
+    /// started the next page. A frame that has no room on this page, or whose text has none,
+    /// starts the next page, and its text follows it there.
+    fn frame_at(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        resolved: &[Resolved],
+        index: usize,
+        rest: Rest<'_>,
+    ) -> Option<(usize, bool)> {
+        let (frame, end) = self.frame_run(resolved, index)?;
+        let run = paragraphs.get(index..end).unwrap_or_default();
+        let run_resolved = resolved.get(index..end).unwrap_or_default();
+        let moved = self.frame_leaves_page(paragraphs, resolved, (index, end), rest);
+        if moved {
+            self.next_column();
+            self.previous = None;
+            self.frame_places.clear();
+        }
+        let place = self.held_frame_place(index);
+        self.frame_paragraphs((run, run_resolved), frame, place);
+        Some((end, moved))
+    }
+
+    /// The place that the paragraph before held for the frame of the paragraph at `index`.
+    fn held_frame_place(&self, index: usize) -> Option<Length> {
+        self.frame_places
+            .iter()
+            .find(|&&(at, _)| at == index)
+            .map(|&(_, place)| place)
+    }
+
+    /// Starts a page for a paragraph that asks for one. A paragraph with `w:pageBreakBefore`
+    /// starts a page, as after a page break. So does a paragraph that the wrap of its own
+    /// drawing moved off the page before. `with_frame` says that a frame took the paragraph to
+    /// the next page: it starts that page without space above it, as a paragraph does that is
+    /// kept with the next one.
+    fn page_start(&mut self, paragraph: &Paragraph, resolved: &Resolved, with_frame: bool) {
+        let break_before =
+            resolved.props.flags().page_break_before || self.held_for_wrap(paragraph);
+        let space_before = resolved.props.space_before();
+        if break_before && self.column.cell.is_none() && !self.page_has_no_line() {
+            self.new_page();
+            if self.settings.mode_rules.drops_space_after_page_break() {
+                // From Word 2013 on, the paragraph has no space above it there.
+                self.previous = None;
+                self.advance_space(-space_before);
+            } else if resolved.props.flags().page_break_before
+                && super::decisions::space_above_after(&self.context.quirks, space_before).is_some()
+            {
+                // Before it, a paragraph with a page break before it keeps the part of its
+                // space before that is larger than the space after of the paragraph before
+                // the break, which stays on the page before, as at the top of a section that
+                // starts a new page.
+                self.section_previous = self.previous.take();
+            } else {
+                self.previous = None;
+            }
+        }
+        if with_frame {
+            self.advance_space(-space_before);
+        }
+    }
+
+    /// Whether a frame goes with the paragraph after it: a drop cap, from Word 2013 on.
+    fn goes_with_text(&self, frame: crate::props::FramePr) -> bool {
+        frame.drop_cap && self.settings.mode_rules.moves_drop_cap_with_text()
+    }
+
+    /// Whether the frame of the paragraphs from `start` to `end` starts the next page: a frame
+    /// of the body that hangs on the text and does not fit on this page as a whole, and from
+    /// Word 2013 on also a drop cap whose text, the paragraph after it, has no room on this
+    /// page for the lines that it needs there.
+    fn frame_leaves_page(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        resolved: &[Resolved],
+        (start, end): (usize, usize),
+        rest: Rest<'_>,
+    ) -> bool {
+        if self.column.cell.is_some() || self.story.is_some() || self.page_has_no_line() {
+            return false;
+        }
+        let Some(&frame) = resolved.get(start).and_then(|r| r.props.frame.as_deref()) else {
+            return false;
+        };
+        let run = paragraphs.get(start..end).unwrap_or_default();
+        let run_resolved = resolved.get(start..end).unwrap_or_default();
+        let Some(reach) = self.frame_reach(run, run_resolved, frame) else {
+            return false;
+        };
+        let place = self
+            .held_frame_place(start)
+            .unwrap_or_else(|| self.frame_text_place());
+        if place + reach > self.body_end() {
+            return true;
+        }
+        self.goes_with_text(frame)
+            && end < paragraphs.len()
+            && self.chain_breaks(paragraphs, resolved, end, rest)
+    }
+
+    /// Starts the next column or page for a paragraph whose first line, of `lines`, has no
+    /// room on this one below a top border that takes `room`. A paragraph with drawings
+    /// (`anchors`) takes its drawings with it, and a paragraph with a top border takes the
+    /// border with it: the border stands above the line on the new page and not at the foot
+    /// of the old one. An empty line that stays and a page break that leads the paragraph
+    /// stay on their page, as they do without a border.
+    fn first_leaves_page(
+        &mut self,
+        lines: &[Line],
+        props: &ParaProps,
+        mark: Option<FaceIndex>,
+        (anchors, room): (bool, Length),
+    ) {
+        let Some(line) = lines.first() else { return };
+        let last = lines.len() == 1;
+        let stays = self.empty_lines() == super::EmptyLines::Stay && line.placed.is_empty();
+        let held = stays || line.starts_with_page_break(0, last);
+        if !anchors && (room == Length::ZERO || held) {
+            return;
+        }
+        self.y += room;
+        let leaves = self.leaves_page(line, props, (mark, 0, last));
+        self.y -= room;
+        if leaves {
+            self.own_space_before = self.leave_column(self.own_space_before);
+        }
+    }
+
+    /// Places the space before of a paragraph that starts here, sets its own space before and
+    /// what that space does at the top of a new page, and gives the place where it starts.
+    fn paragraph_top(&mut self, props: &ParaProps) -> Length {
+        let start = self.y;
+        // After a continuous section end, the space after of the paragraph before it is
+        // placed already, and the rest of this paragraph's space before stays above it at the
+        // top of the next page too.
+        let new_page_space = self
+            .section_previous
+            .as_ref()
+            .map_or(NewPageSpace::Goes, |p| p.next_space);
+        let after = match new_page_space {
+            NewPageSpace::Goes => gap_parts(self.previous.as_ref(), props).after,
+            NewPageSpace::Stays => Length::ZERO,
+        };
+        let alone_break = self.alone_break.take().filter(|_| self.after_break);
+        self.space_before(props);
+        // The paragraph starts below the space after the paragraph before it, so that its own
+        // space before lies inside it.
+        self.start_space_before((self.y - start - after).max(Length::ZERO));
+        // After a page break in a paragraph without text, which keeps its space after on the
+        // page before, the part of this paragraph's own space before that is larger than that
+        // space after is a space that the new page dropped.
+        if let Some(alone) = alone_break.filter(|_| self.column.cell.is_none()) {
+            self.first_space_before = gap_parts(Some(&alone), props).own();
+        }
+        self.new_page_space = new_page_space;
+        start
+    }
+
+    /// Sets the own space before of the paragraph being laid out, `before`, and the space that
+    /// its first line is below, as the paragraph starts and, with 0, once that line is placed.
+    fn start_space_before(&mut self, before: Length) {
+        self.own_space_before = before;
+        self.first_space_before = before;
+    }
+
+    /// Places a line of a paragraph. A column break that starts a paragraph which goes on
+    /// after the break takes the paragraph's own space before to the next column, above the
+    /// text there, and the column that it ends gets none of it. `carries` says whether the
+    /// paragraph can do so: with the anchor of a floating drawing before the break, the
+    /// space stays above the break's line. Before compatibility mode 15, a line of the body
+    /// that holds only a column break takes no room.
+    fn line_at_break(
+        &mut self,
+        line: &Line,
+        props: &ParaProps,
+        (mark, carries): (Option<FaceIndex>, bool),
+        place: LinePlace,
+    ) {
+        let only_break = line.end == LineEnd::ColumnBreak
+            && line
+                .placed
+                .iter()
+                .all(|placed| matches!(placed.piece, Piece::Strut(_)));
+        let leads = only_break && place.index == 0 && !place.last;
+        let no_room = only_break
+            && self.column.cell.is_none()
+            && !self.settings.mode_rules.column_break_line_has_height();
+        // A line without room has no space above it either, so before mode 15 the space
+        // before of a paragraph with an anchor before the break stands in no column.
+        let before = if leads && (carries || no_room) {
+            self.own_space_before
+        } else {
+            Length::ZERO
+        };
+        let page = self.output.pages.len();
+        self.y -= before;
+        if no_room {
+            self.next_column();
+        } else {
+            let spaced = self.written_end_spaces(line, props);
+            self.line(
+                &self.with_kashidas(&spaced, props, place),
+                props,
+                mark,
+                place,
+            );
+        }
+        if carries && self.output.pages.len() == page {
+            self.y += before;
+        }
+    }
+
+    fn paragraph(&mut self, paragraph: &Paragraph, resolved: &Resolved, group: &Group) {
+        let props = resolved.props.clone();
+        // A table cell's lines follow the line grid only when the document sets
+        // `w:adjustLineHeightInTable`.
+        let cell_grid =
+            self.table_number == 0 || self.settings.cell_grid == crate::styles::CellGrid::Follows;
+        self.grid_pitch = self
+            .section
+            .line_pitch
+            .filter(|_| props.flags().snap_to_grid && cell_grid);
+        let (lines, mark_face, features) = self.prepare(paragraph, resolved);
+        // A drawing placed down from its paragraph whose anchor stands on a later page than
+        // the paragraph's first line counts from the top of the paragraph's part on that page.
+        // A pass places such a drawing from the paragraph's top, finds the page of its anchor
+        // and records the drawing when that page is a later one; the next pass lets the
+        // drawings that an earlier pass recorded wait for the lines of their anchors.
+        if !self.may_anchor_later(paragraph, &lines) {
+            self.paragraph_lines(
+                paragraph,
+                (resolved, group),
+                (lines, mark_face, features),
+                &[],
+            );
+            return;
+        }
+        let later = self.context.earlier.later_anchors.of(paragraph.id);
+        let lines = (lines, mark_face, features);
+        let pages = self.paragraph_lines(paragraph, (resolved, group), lines, &later);
+        for drawing in pages.later() {
+            self.output.found_later.push((paragraph.id, drawing));
+        }
+    }
+
+    /// Lays out a paragraph from its prepared `lines`, with the face of its mark and the
+    /// features that its runs show, after [`Self::paragraph`] set its grid. The drawings of
+    /// `later`, placed down from the paragraph, wait for the lines of their anchors and count
+    /// from the top of the paragraph's part on their page, and the paragraph does not take
+    /// them with it when its first line goes to the next page. Gives the pages of the
+    /// paragraph's lines that hold the anchor marks of drawings placed down from it.
+    fn paragraph_lines(
+        &mut self,
+        paragraph: &Paragraph,
+        (resolved, group): (&Resolved, &Group),
+        (lines, mark_face, features): (Vec<Line>, Option<FaceIndex>, RunFeatures),
+        later: &[usize],
+    ) -> AnchorPages {
+        let props = resolved.props.clone();
+        let mut frame = self.frame(resolved);
+        let mut column_width = self.column.width;
+        let start = self.paragraph_top(&props);
+        let anchors = anchors_drawings(paragraph, later);
+        let mut pages = AnchorPages::default();
+        let (top, bottom, between) = self.border_lines(group, &props, (&lines, mark_face, anchors));
+        // A shaded paragraph keeps a fills entry before its items for its fill, which comes
+        // after them.
+        let fills = self.open_paragraph_fill(&props);
+        let mut fill_from = (fills, self.output.pages.len(), self.y);
+        // The paragraph's drawings count from its top, above its top border.
+        let drawings_top = self.y - self.own_space_before;
+        let mut waiting = self.floating(paragraph, (drawings_top, &lines), later);
+        let mut sides_from = (
+            self.output.pages.len(),
+            group.sides_top(&props, (start, self.y)),
+        );
+        if let Some(border) = between {
+            self.between_line(&props, border);
+        }
+        let (line_top, fill_top) = top.map_or((None, None), |border| {
+            self.top_border((&lines, mark_face), &props, border)
+        });
+        sides_from.1 = line_top.unwrap_or(sides_from.1);
+        fill_from.2 = fill_top.unwrap_or(fill_from.2);
+        let mut widows = self.widow_start(&lines, &props, mark_face);
+        self.text_part = ((self.output.pages.len(), self.column_index), 0);
+        let mut lines = lines;
+        // The start and width of the lines that a drawing beside them narrows.
+        let mut narrow: Narrowed = vec![None; lines.len()];
+        let mut index = 0;
+        // Whether the line goes on the baseline of the one before, in a further free piece.
+        let mut continues = false;
+        // Whether the line before stood beside a drop cap in the text.
+        let mut beside_drop_cap = false;
+        while index < lines.len() {
+            if widows.breaks_before(index, self.filled_part(), false) {
+                self.break_before_line();
+            }
+            let stays = self.empty_lines() == super::EmptyLines::Stay
+                && lines.get(index).is_some_and(|l| l.placed.is_empty());
+            // A page break that starts a paragraph which goes on after the break needs no
+            // room: it stays on a page that is full.
+            let leading_break = lines
+                .get(index)
+                .is_some_and(|l| l.starts_with_page_break(index, index + 1 == lines.len()));
+            // A line that goes to the next page meets the wraps of that page there, those of
+            // its header and footer among them. A paragraph that anchors drawings has placed
+            // them on this page, so its lines keep their room here; but a line that holds the
+            // anchor of a drawing that waits for its page goes before the drawing is placed.
+            if !stays
+                && !leading_break
+                && let Some(line) = lines.get(index)
+                && (!anchors || holds_later(line, later))
+                && self.leaves_page(line, &props, (mark_face, index, index + 1 == lines.len()))
+            {
+                self.own_space_before = self.leave_column(self.own_space_before);
+            }
+            // The lines that go on in a column of another width break for that width.
+            let rest = (&mut lines, &mut narrow, index);
+            self.column_frame((&mut column_width, &mut frame), rest, resolved);
+            // The paragraph's first line, which may come after leading page breaks.
+            let first = index == Line::first_index(&lines, frame.breaking.leading_breaks);
+            let bidi = props.flags().bidi;
+            let now = Wrap::of(&frame, (index, first), self.column.width, bidi);
+            // A drawing that waits for the line of its anchor is placed before the line meets
+            // the wraps, as a drawing placed from the paragraph is placed before its lines.
+            self.floating_on_line(paragraph, (&lines, index), &mut waiting);
+            if self.wrap_and_forecast(
+                (&mut lines, &mut narrow),
+                (now, &frame),
+                (&props, mark_face),
+                (&mut widows, stays || continues),
+            ) {
+                continue;
+            }
+            let Some(line) = lines.get(index) else {
+                break;
+            };
+            let piece = narrow.get(index).copied().flatten();
+            beside_drop_cap = self.lines_under_drop_cap(line, piece.is_some(), beside_drop_cap);
+            let line_of = (index, lines.len(), paragraph.id);
+            let place = line_place(&frame, (piece, now.normal), (line_of, first), bidi);
+            self.note_styled(paragraph, resolved.label.as_ref());
+            let (top, page) = (self.y, self.output.pages.len());
+            let carries = !anchors || !anchors_before_column_break(paragraph);
+            let placed = self.output.placed.len();
+            self.line_at_break(line, &props, (mark_face, carries), place);
+            if let Some(placed) = self.output.placed.get(placed) {
+                pages.note(paragraph, line, placed.page);
+            }
+            widows.placed((self.output.pages.len(), self.column_index), index);
+            self.start_space_before(Length::ZERO);
+            self.held_borders.top = Length::ZERO;
+            continues = self.go_on_beside(&mut lines, &mut narrow, index, &frame, (top, page));
+            if index == 0 {
+                self.note_bookmarks(paragraph, resolved);
+            }
+            index += 1;
+        }
+        self.warn_of_paragraph_features(&lines, &props, features);
+        // The last line's box as the page placed it, with the room of the bottom border that it
+        // holds.
+        let last = lines
+            .last()
+            .map(|line| self.line_box_of(line, (mark_face, true), &props));
+        self.held_borders = HeldBorders::NONE;
+        let fill_to = bottom.and_then(|border| self.bottom_border(&props, border, last));
+        self.last_bar = None;
+        self.side_lines(sides_from, &props);
+        self.fill_paragraph(fill_from, fill_to, &props);
+        // After a page break at its end, the paragraph's space after stays on its page.
+        let broken =
+            lines.last().is_some_and(Line::breaks_page_or_column) && self.column.cell.is_none();
+        self.previous = (!broken).then(|| Previous::of(&props));
+        self.alone_break = (broken && breaks_page_alone(&lines)).then(|| Previous::of(&props));
+        pages
+    }
+
+    /// Gives the warnings of the paragraph's features that F-Office lays out in another way,
+    /// once for the paragraph each, from its laid out `lines`, its properties and the features
+    /// that its runs that draw text show, `runs`: once for each feature and part.
+    fn warn_of_paragraph_features(&mut self, lines: &[Line], props: &ParaProps, runs: RunFeatures) {
+        self.warn_of_text_alignment(lines, props);
+        self.warn_of_hanging_punctuation(lines, props);
+        self.warn_of_text_direction(props);
+        self.warn_of_paragraph_settings(props);
+        for (feature, part) in runs {
+            self.warn_of_feature(feature, part.as_str());
+        }
+    }
+
+    /// Warns once for the paragraph of each of its settings that F-Office does not apply, where
+    /// the setting would change the page:
+    /// mirrored indents whose left and
+    /// right indents differ (`w:mirrorIndents`), a right indent that moves to the section's grid
+    /// of characters in a paragraph on the grid (`w:adjustRightInd`, on by default), lines that
+    /// take part in the tight wrap of their text box (`w:textboxTightWrap`), and an HTML div
+    /// with margins or borders (`w:divId`), which Word adds to the paragraph. Each warning names
+    /// the part that sets the setting
+    /// ([`Layout::setting_part`]).
+    fn warn_of_paragraph_settings(&mut self, props: &ParaProps) {
+        let flags = props.flags();
+        let indent = |side: Option<Length>| side.unwrap_or(Length::ZERO);
+        let in_text_box = self
+            .story
+            .as_ref()
+            .is_some_and(|story| matches!(story.kind, super::StoryKind::TextBox { .. }));
+        let shapes = props
+            .div
+            .as_ref()
+            .filter(|div| self.context.html_divs.shapes(div.value));
+        let features = [
+            (
+                flags.mirror_indents && indent(props.indent_left) != indent(props.indent_right),
+                crate::Feature::MirrorIndents,
+                props.mirror_indents.as_ref().map(|set| set.part.as_str()),
+            ),
+            (
+                flags.adjust_right_indent
+                    && flags.snap_to_grid
+                    && self.section.char_pitch.is_some(),
+                crate::Feature::GridRightIndent,
+                props
+                    .adjust_right_indent
+                    .as_ref()
+                    .map(|set| set.part.as_str()),
+            ),
+            (
+                flags.tight_wrap && in_text_box,
+                crate::Feature::TextBoxTightWrap,
+                props.tight_wrap.as_ref().map(|set| set.part.as_str()),
+            ),
+            (
+                shapes.is_some(),
+                crate::Feature::HtmlDiv,
+                shapes.map(|set| set.part.as_str()),
+            ),
+        ];
+        for (_, feature, part) in features.into_iter().filter(|(acts, ..)| *acts) {
+            let part = self.setting_part(part);
+            self.warn_of_feature(feature, part);
+        }
+    }
+
+    /// Warns once for the paragraph when its text alignment lies off the baseline and one of
+    /// its `lines` holds pieces of two heights ([`Layout::holds_two_heights`]) that F-Office
+    /// sets on one baseline, where the text alignment sets the smaller run of such lines higher:
+    /// every such line but a centered line
+    /// whose pieces' middles F-Office puts on one line ([`Layout::centered_line`]). The warning
+    /// names the part that sets the text alignment.
+    fn warn_of_text_alignment(&mut self, lines: &[Line], props: &ParaProps) {
+        let Some(set) = props
+            .text_alignment
+            .as_ref()
+            .filter(|set| set.value.off_baseline())
+        else {
+            return;
+        };
+        // A centered line whose pieces' middles lie on one line is drawn as Word draws it.
+        // quirk: CenteredLine::MiddlesShared (src/quirks.rs)
+        if lines
+            .iter()
+            .any(|line| self.holds_two_heights(line) && self.centered_line(line, props).is_none())
+        {
+            self.warn_of_feature(crate::Feature::TextAlignment, set.part.as_str());
+        }
+    }
+
+    /// Warns once for the paragraph when a line ends before a word that Word keeps on it by
+    /// letting the word's last mark stand past the end of the line, as `w:overflowPunct` asks
+    /// by default: F-Office hangs no mark and moves the word.
+    /// The warning names the part that
+    /// sets `w:overflowPunct`, or the main document's where no layer sets it.
+    fn warn_of_hanging_punctuation(&mut self, lines: &[Line], props: &ParaProps) {
+        if lines.iter().any(|line| line.would_hang) {
+            let part =
+                self.setting_part(props.overflow_punct.as_ref().map(|set| set.part.as_str()));
+            self.warn_of_feature(crate::Feature::HangingPunctuation, part);
+        }
+    }
+
+    /// Warns once for the paragraph when it stands in a frame and its text direction turns the
+    /// text: Word uses a paragraph's text direction only in a frame ([MS-OI29500] 2.1.63), and
+    /// F-Office lays the paragraph out upright. Outside frames, the text stays upright, as
+    /// F-Office lays it out. The warning names the part
+    /// that sets the text direction.
+    fn warn_of_text_direction(&mut self, props: &ParaProps) {
+        let framed = props
+            .frame
+            .as_deref()
+            .is_some_and(|frame| frame.mark == crate::props::FrameMark::Frame);
+        let Some(set) = props.text_direction.as_ref().filter(|set| set.value) else {
+            return;
+        };
+        if framed {
+            self.warn_of_feature(crate::Feature::ParagraphTextDirection, set.part.as_str());
+        }
+    }
+
+    /// When the column has another width than `width`, the width of the column for which
+    /// the lines from `index` on were broken: takes the paragraph's frame in this column and
+    /// breaks those lines again for it.
+    fn column_frame(
+        &self,
+        (width, frame): (&mut Length, &mut Frame),
+        (lines, narrow, index): (&mut Vec<Line>, &mut Narrowed, usize),
+        resolved: &Resolved,
+    ) {
+        if std::mem::replace(width, self.column.width) != self.column.width {
+            *frame = self.frame(resolved);
+            break_again(lines, narrow, index, frame);
+        }
+    }
+
+    /// The room that a line of the box `size` with the space `after` below it needs to stay
+    /// where it is: in a cell of a row that splits, its whole height and that space; in the
+    /// body, what the footnotes of the page ask for.
+    fn line_room(&self, size: &super::line::height::LineBox, after: Length) -> Length {
+        if self.column.cell.is_some() {
+            size.height + after
+        } else {
+            needed_room(size, after, self.body_notes())
+        }
+    }
+
+    /// The line of a paragraph before which widow control or `w:keepLines` breaks the page,
+    /// or, in a cell of a row that splits, moves the rest of the cell to the next page. In a
+    /// cell, widow control applies from Word 2013 on.
+    fn forced_break(
+        &mut self,
+        lines: &[Line],
+        props: &ParaProps,
+        mark: Option<FaceIndex>,
+    ) -> Option<usize> {
+        if self.column.cell.is_none() {
+            return self.widow_break(lines, props, mark, None);
+        }
+        self.carry_limit()
+            .filter(|_| self.settings.mode_rules.controls_widows_in_cells())
+            .and_then(|limit| self.widow_break(lines, props, mark, Some(limit)))
+    }
+
+    /// Starts the next column or page before a line, or, in a cell, moves the rest of the
+    /// cell to the next page.
+    fn break_before_line(&mut self) {
+        if self.column.cell.is_some() {
+            self.carry_rest();
+        } else if !self.page_has_no_line() {
+            self.next_column();
+        }
+    }
+
+    /// Goes on with the line at `index`, placed from `top` on `page`, in the next free piece
+    /// beside drawings on its baseline, when that piece holds the line that follows: breaks the
+    /// rest of the paragraph for it, and keeps the lowest bottom of the line's parts for the
+    /// line after them. Gives whether the line goes on.
+    fn go_on_beside(
+        &mut self,
+        lines: &mut Vec<Line>,
+        narrow: &mut Narrowed,
+        index: usize,
+        frame: &Frame,
+        (top, page): (Length, usize),
+    ) -> bool {
+        if !self.same_baseline.is_empty() && page == self.output.pages.len() {
+            let piece = self.same_baseline.remove(0);
+            let rest = Line::pieces(lines.get(index + 1..).unwrap_or_default());
+            let next = break_part(&rest, frame, (piece.start, piece.width), false);
+            if next.first().is_some_and(|line| holds(line, piece.width)) {
+                let bottom = self.line_floor.map_or(self.y, |floor| floor.max(self.y));
+                lines.truncate(index + 1);
+                narrow.truncate(index + 1);
+                narrow.push(Some(piece));
+                narrow.extend(std::iter::repeat_n(None, next.len().saturating_sub(1)));
+                lines.extend(next);
+                self.move_to(top);
+                self.line_floor = Some(bottom);
+                return true;
+            }
+        }
+        self.same_baseline.clear();
+        if let Some(bottom) = self.line_floor.take()
+            && bottom > self.y
+        {
+            self.move_to(bottom);
+        }
+        false
+    }
+
+    /// Breaks the lines of a paragraph from `now.index` on again when a drawing that text
+    /// flows beside narrows the line there, or when the line has passed the drawing.
+    fn wrap_beside(
+        &mut self,
+        lines: &mut Vec<Line>,
+        narrow: &mut Narrowed,
+        now: Wrap,
+        frame: &Frame,
+        (props, mark): (&ParaProps, Option<FaceIndex>),
+    ) {
+        let Some(line) = lines.get(now.index) else {
+            return;
+        };
+        self.same_baseline.clear();
+        if clears(line) {
+            self.clear_floats();
+        }
+        let last = now.index + 1 == lines.len();
+        let size = self.line_box_of(line, (mark, last), props);
+        let at = (self.y, self.wrap_band(&size), size.step());
+        let (start, width) = now.normal;
+        let (mut wanted, below) = match self.beside(at, (start, width), now.kept) {
+            Some(floating::Beside::Line(piece, below, more)) => {
+                // The further pieces of the line follow on the same baseline.
+                self.same_baseline = more;
+                (Some(piece), below)
+            }
+            Some(floating::Beside::Below(bottom)) => {
+                let space = std::mem::take(&mut self.own_space_before);
+                self.move_to(bottom + space);
+                (None, bottom)
+            }
+            // Where its steps beside a polygon's outline end, the line meets the wraps again.
+            Some(floating::Beside::Step(end)) => {
+                let space = std::mem::take(&mut self.own_space_before);
+                self.move_to(end + space);
+                self.wrap_beside(lines, narrow, now, frame, (props, mark));
+                return;
+            }
+            None => (None, self.y),
+        };
+        // A line without text chooses its free piece: a line of inline objects takes the first
+        // one from the left that holds them, as a line of text does, and another line, such as
+        // an empty paragraph's or one of tabs, keeps to the widest one.
+        let no_text = !holds_glyph_besides_ascii_space(line);
+        let objects = no_text && holds_object(line);
+        let objects_width = line.width();
+        if no_text && !self.same_baseline.is_empty() {
+            let pieces: Vec<_> = wanted
+                .into_iter()
+                .chain(self.same_baseline.drain(..))
+                .collect();
+            wanted = if objects {
+                pieces
+                    .iter()
+                    .copied()
+                    .find(|piece| objects_width <= piece.width)
+                    .or_else(|| pieces.first().copied())
+            } else {
+                pieces.into_iter().max_by_key(|piece| piece.width)
+            };
+        }
+        if narrow.get(now.index).copied().flatten() == wanted {
+            return;
+        }
+        let pieces = Line::pieces(lines.get(now.index..).unwrap_or_default());
+        let rest = break_part(
+            &pieces,
+            frame,
+            wanted.map_or(now.normal, |piece| (piece.start, piece.width)),
+            wanted.is_some(),
+        );
+        // A piece that cannot hold one whole word stays empty, and the line goes on in the
+        // next free piece on its baseline.
+        if let Some(piece) = wanted
+            && !self.same_baseline.is_empty()
+            && rest.first().is_some_and(|line| !holds(line, piece.width))
+        {
+            let next = self.same_baseline.remove(0);
+            let more = std::mem::take(&mut self.same_baseline);
+            narrow.truncate(now.index);
+            lines.truncate(now.index + 1);
+            let rest = break_part(&pieces, frame, (next.start, next.width), true);
+            self.same_baseline = more;
+            lines.truncate(now.index);
+            narrow.extend(std::iter::repeat_n(Some(next), rest.len()));
+            lines.extend(rest);
+            return;
+        }
+        // A line beside a drawing that cannot hold one whole word, or a line of inline pictures
+        // that no free piece holds, goes below the drawing.
+        if let Some(piece) = wanted
+            && below > self.y
+            && rest.first().is_some_and(|line| {
+                line.end == LineEnd::Split || (objects && !holds(line, piece.width))
+            })
+        {
+            self.move_to(below);
+            lines.truncate(now.index + 1);
+            narrow.truncate(now.index);
+            lines.splice(now.index.., break_part(&pieces, frame, now.normal, false));
+            self.wrap_beside(lines, narrow, now, frame, (props, mark));
+            return;
+        }
+        lines.truncate(now.index);
+        narrow.truncate(now.index);
+        narrow.extend(std::iter::repeat_n(wanted, rest.len()));
+        lines.extend(rest);
+    }
+
+    /// The first line of a paragraph that has no room on the page where the paragraph starts,
+    /// if the lines before it hold no page or column break. In the body, each line needs its
+    /// room above the footnotes of the page, those of the lines before it and its own among
+    /// them, as when the line is placed; the caller takes the recorded footnotes away again.
+    fn first_break(
+        &mut self,
+        lines: &[Line],
+        props: &ParaProps,
+        mark: Option<FaceIndex>,
+        limit: Option<Length>,
+    ) -> Option<usize> {
+        let mut y = self.y;
+        for (index, line) in lines.iter().enumerate() {
+            let last = index + 1 == lines.len();
+            let size = self.line_box_of(line, (mark, last), props);
+            let after = self.kept_after(props, last);
+            let first = index == 0 && self.page_has_no_line();
+            let over = if let Some(limit) = limit {
+                y + self.line_room(&size, after) > limit
+            } else {
+                self.forecast_over(line, (y, &size, after), first)
+            };
+            if over && !first {
+                return Some(index);
+            }
+            if line.breaks_page_or_column() {
+                return None;
+            }
+            y += size.height;
+        }
+        None
+    }
+
+    /// Whether a line of the body at `y`, with the box `size` and the space `after`, has no
+    /// room above the footnotes of the page, in a forecast: it records the line's footnotes.
+    /// A line whose footnote goes on to the next page has room, and the lines after it have
+    /// none. `first` is the first line of a page, which stays in any case.
+    fn forecast_over(
+        &mut self,
+        line: &Line,
+        (y, size, after): (Length, &super::line::height::LineBox, Length),
+        first: bool,
+    ) -> bool {
+        let (numbers, room) = self.new_notes(line);
+        if self.body_has_ended() {
+            return true;
+        }
+        let over = self.lacks_room_at(y, size, after, room);
+        let part = if over && !first {
+            self.split_part(&numbers, (y, size, after), Length::ZERO)
+        } else {
+            None
+        };
+        let Some((room, part)) = part else {
+            self.add_notes(numbers, room);
+            return over;
+        };
+        self.add_notes(numbers, room);
+        self.keep_part(part);
+        false
+    }
+
+    /// The line before which a page break must come so that neither the first nor the last
+    /// line of the paragraph stands alone on a page, or so that a paragraph with
+    /// `w:keepLines` stays whole. `None` means that the lines can break where they fill the
+    /// page. `limit` is where the rest of a cell must end; without it the lines are the
+    /// body's, which end above the footnotes of the page.
+    fn widow_break(
+        &mut self,
+        lines: &[Line],
+        props: &ParaProps,
+        mark: Option<FaceIndex>,
+        limit: Option<Length>,
+    ) -> Option<usize> {
+        let flags = props.flags();
+        let (widows, whole) = (flags.widow_control, flags.keep_lines);
+        let tail = self.kept_tail.take();
+        if !(widows || whole || tail.is_some()) || lines.len() < 2 {
+            return None;
+        }
+        // The forecast records the footnotes of the lines, and the page gets its footnotes
+        // back as they were before it.
+        let notes = self.page_notes.clone();
+        let first_break = self.first_break(lines, props, mark, limit);
+        let splits = self.forecast_splits(&notes);
+        self.page_notes = notes;
+        // A kept paragraph whose lines all fit leaves its last lines to the paragraph after it.
+        if first_break.is_none() {
+            return tail.map(|moved| lines.len().saturating_sub(moved));
+        }
+        if !(widows || whole) {
+            return None;
+        }
+        // A line whose footnote goes on to the next page ends the body of its page. Widow
+        // control moves that break down: the lines that it binds to the line stay.
+        if splits && !whole {
+            if let Some(first) = first_break {
+                self.reserve_bound_lines(lines, (props, mark), first);
+            }
+            return None;
+        }
+        let first_break = first_break.filter(|index| *index > 0)?;
+        let count = lines.len();
+        if whole || first_break == 1 {
+            Some(0)
+        } else if first_break + 1 == count {
+            // Moving one more line down must not leave the first line alone.
+            let moved = count.saturating_sub(WIDOW_LINES);
+            Some(if moved < WIDOW_LINES { 0 } else { moved })
+        } else {
+            None
+        }
+    }
+
+    /// The widow break that a paragraph of the lines `lines` starts with: the forecast of its
+    /// start ([`Self::forced_break`]), in the column where it starts.
+    fn widow_start(
+        &mut self,
+        lines: &[Line],
+        props: &ParaProps,
+        mark: Option<FaceIndex>,
+    ) -> WidowBreak {
+        WidowBreak {
+            line: self.forced_break(lines, props, mark),
+            cell_part: self.filled_part(),
+            column: ((self.output.pages.len(), self.column_index), 0),
+            after_wraps: false,
+        }
+    }
+
+    /// Breaks the lines of a paragraph from `now.index` on again beside the drawings of the page
+    /// ([`Self::wrap_beside`]), unless the line `keeps` its place: an empty line that stays, or
+    /// a line that goes on on the baseline of the one before. A line that a drawing or a frame
+    /// of the page before narrowed has its whole width again on a page without them. Where the
+    /// target counts the lines as the drawings break them and they broke again in the body,
+    /// widow control forecasts its break again from that line ([`Self::widow_break_from`]),
+    /// and the break replaces the one of the paragraph's start, whose line numbers belong to
+    /// the lines before; it applies to its line once the line has met the drawings of its
+    /// place. Gives whether the line goes to the next page, with the last line, before it is
+    /// placed.
+    fn wrap_and_forecast(
+        &mut self,
+        (lines, narrow): (&mut Vec<Line>, &mut Narrowed),
+        (now, frame): (Wrap, &Frame),
+        (props, mark): (&ParaProps, Option<FaceIndex>),
+        (widows, keeps): (&mut WidowBreak, bool),
+    ) -> bool {
+        let was = (lines.len(), narrow.get(now.index).copied().flatten());
+        if keeps {
+            return false;
+        }
+        if was.1.is_some() || !self.squares.is_empty() {
+            self.wrap_beside(lines, narrow, now, frame, (props, mark));
+            let broken = (lines.len(), narrow.get(now.index).copied().flatten()) != was;
+            if broken
+                && self.column.cell.is_none()
+                && self.story.is_none()
+                && super::decisions::widows_as_wrapped(&self.context.quirks)
+            {
+                self.forecast_after_wraps(lines, now.index, (props, mark), widows);
+            }
+        }
+        if !widows.breaks_before(now.index, self.filled_part(), true) {
+            return false;
+        }
+        self.break_before_line();
+        widows.line = None;
+        true
+    }
+
+    /// Forecasts the widow break of [`Self::wrap_and_forecast`] again from the line `from`,
+    /// which a drawing has just broken again, with the lines as they now break.
+    fn forecast_after_wraps(
+        &mut self,
+        lines: &[Line],
+        from: usize,
+        (props, mark): (&ParaProps, Option<FaceIndex>),
+        widows: &mut WidowBreak,
+    ) {
+        let here = (self.output.pages.len(), self.column_index);
+        let part_start = if here == widows.column.0 {
+            widows.column.1
+        } else {
+            from
+        };
+        widows.line = self.widow_break_from(lines, (from, part_start), props, mark);
+        widows.cell_part = self.filled_part();
+        widows.after_wraps = true;
+    }
+
+    /// The line before which widow control breaks the page, forecast again from the line
+    /// `from` at the current place, after a drawing beside the lines has broken them again
+    /// there; the lines from `part_start` on stand on the current page. Only the paragraph's
+    /// last line counts: when it alone would go to the next page, the line before it goes too,
+    /// if that leaves two lines on the page where the paragraph starts, or one on a later page.
+    /// `None` means that the lines break where they fill the page.
+    fn widow_break_from(
+        &mut self,
+        lines: &[Line],
+        (from, part_start): (usize, usize),
+        props: &ParaProps,
+        mark: Option<FaceIndex>,
+    ) -> Option<usize> {
+        let flags = props.flags();
+        if !flags.widow_control || flags.keep_lines {
+            return None;
+        }
+        // The forecast records the footnotes of the lines, and the page gets its footnotes
+        // back as they were before it.
+        let notes = self.page_notes.clone();
+        let first_break = self.first_break(lines.get(from..)?, props, mark, None);
+        let splits = self.forecast_splits(&notes);
+        self.page_notes = notes;
+        let at = from + first_break.filter(|_| !splits)?;
+        let least = if part_start == 0 { WIDOW_LINES } else { 1 };
+        let moved = at.checked_sub(1)?;
+        let alone = at + 1 == lines.len();
+        (alone && moved >= from && moved.saturating_sub(part_start) >= least).then_some(moved)
+    }
+
+    /// Draws the top border of a paragraph whose first lines are `lines` and adds its width
+    /// and space to the paragraph. A target can place the line of a paragraph of single or
+    /// at-least spacing from the rounded text edge below it, in every story
+    /// ([`Layout::top_line_from_text_edge`]). Otherwise, above a first line whose at-least
+    /// minimum sets its height, the line stands on the text's single line
+    /// ([`Layout::on_ascent_shift`]), and above any other first line of the body and its tables,
+    /// a target can place the line from the content start below it
+    /// ([`Layout::top_line_from_content_start`]). Headers, footers and the other stories keep
+    /// the nearest dot. In the body above a first line without extra room, it returns the
+    /// line's top where a target places the line from the text edge or the content start: the
+    /// side lines of a box start there. It also returns the line's bottom as drawn where the
+    /// paragraph's fill starts there ([`Layout::fill_edge`]).
+    fn top_border(
+        &mut self,
+        (lines, mark_face): (&[Line], Option<FaceIndex>),
+        props: &ParaProps,
+        border: Border,
+    ) -> (Option<Length>, Option<Length>) {
+        let first = lines
+            .first()
+            .map(|line| self.line_box_of(line, (mark_face, lines.len() == 1), props));
+        let least = first.filter(|size| size.least_extra() > Length::ZERO);
+        if let Some(size) = self.device.text_edge_line(line_spacing(props), first) {
+            let (top, inner) = self.top_line_from_text_edge(&size, props, border);
+            let sides = (least.is_none() && self.story.is_none()).then_some(top);
+            return (sides, self.fill_edge(inner));
+        }
+        if super::decisions::multiple_top_from_text_edge(&self.context.quirks, line_spacing(props))
+        {
+            let (top, inner) = self.multiple_top_line(props, border);
+            return (self.story.is_none().then_some(top), self.fill_edge(inner));
+        }
+        if least.is_none()
+            && self.story.is_none()
+            && let Some((top, inner)) = self.top_line_from_content_start(props, border)
+        {
+            return (Some(top), self.fill_edge(inner));
+        }
+        let shift = least.map_or(Length::ZERO, |size| self.on_ascent_shift(&size, border));
+        self.y += shift;
+        let inner = self.border_line(props, border, true);
+        self.y -= shift;
+        (None, self.fill_edge(inner))
+    }
+
+    /// How far below the place before a top border its line lies, above a first line of the box
+    /// `size` with extra room from an at-least minimum, where the line does not lie from the
+    /// rounded text edge: it stands on the text's single line, the line's baseline as the page
+    /// places it less the line's ascent and the border's width and space rounded to the device
+    /// together.
+    fn on_ascent_shift(&self, size: &super::line::height::LineBox, border: Border) -> Length {
+        let rule = border.width + border.space;
+        let space = SpaceBefore::of(self.first_space_before, self.own_space_before);
+        let at = (self.y + rule, space);
+        let (ties, box_top) = (self.ties(), self.box_top(at));
+        let base = super::line::height::placed_baseline(
+            &self.device,
+            at,
+            size,
+            (ties, box_top),
+            (self.y_rest, None),
+        );
+        base - self.device.snap(size.ascent + rule) - self.y
+    }
+
+    /// Draws a paragraph's bottom border line, lengthens the last bar of a list to it, and
+    /// returns the line's top as drawn where the paragraph's fill ends there. A target can place
+    /// the line of a paragraph of single or at-least spacing whose last line has the box `last`
+    /// from the rounded text edge above it ([`Layout::bottom_line_from_text_edge`]), with the
+    /// space after that follows the paragraph where the target joins it
+    /// ([`super::decisions::bottom_border_space_after_joined`]), and the
+    /// line of a paragraph of multiple spacing above single spacing whose last line's baseline
+    /// that spacing places from the rounded text edge with the part that the spacing adds below
+    /// the text and the space after that follows the paragraph
+    /// ([`super::decisions::multiple_bottom_from_text_edge`]).
+    fn bottom_border(
+        &mut self,
+        props: &ParaProps,
+        border: Border,
+        last: Option<super::line::height::LineBox>,
+    ) -> Option<Length> {
+        let above = self.y;
+        let spacing = line_spacing(props);
+        let multiple = last.filter(|size| {
+            size.multiple
+                && super::decisions::multiple_bottom_from_text_edge(&self.context.quirks, spacing)
+        });
+        let inner = if let Some(size) = self.device.text_edge_line(spacing, last) {
+            let joined = super::decisions::bottom_border_space_after_joined(&self.context.quirks);
+            let after = if joined {
+                self.kept_after(props, true)
+            } else {
+                Length::ZERO
+            };
+            self.bottom_line_from_text_edge(&size, props, border, (Length::ZERO, after))
+        } else if let Some(size) = multiple {
+            // The space after that follows the line joins the border's width and space.
+            let after = self.kept_after(props, true);
+            self.bottom_line_from_text_edge(&size, props, border, (size.multiple_extra(), after))
+        } else {
+            self.border_line(props, border, false)
+        };
+        self.lengthen_last_bar(self.y - above);
+        self.fill_edge(inner)
+    }
+
+    /// The whole dots between a paragraph's rounded outer edge and its rounded text edge, next
+    /// to a line of the box `line_box` on the side `side`, with the border's width and space
+    /// `rule`. Below a top border: `rule` with the line's extra room from an at-least minimum
+    /// above the text, rounded to the nearest dot, but no more than the line's height with
+    /// `rule`, rounded to the nearest dot, less the line's ascent and descent, each rounded to
+    /// the nearest dot. Above a bottom border, with the part `below` of the line below its text
+    /// that the side names: `rule` with `below`, rounded to the nearest dot, less `below`
+    /// rounded to the nearest dot, but no more than the line's height with `rule`, rounded to
+    /// the nearest dot, less its extra room, `below`, its ascent and its descent, each rounded
+    /// to the nearest dot.
+    fn text_edge_room(
+        &self,
+        line_box: &super::line::height::LineBox,
+        rule: Length,
+        side: TextEdgeSide,
+    ) -> Length {
+        let device = self.device;
+        let extra = line_box.least_extra();
+        let glyphs = device.snap(line_box.ascent) + device.snap(line_box.descent);
+        let (outer, line) = match side {
+            TextEdgeSide::Top => (
+                device.snap(rule + extra),
+                device.snap(rule + line_box.height) - glyphs,
+            ),
+            TextEdgeSide::Bottom(below) => (
+                device.snap(rule + below) - device.snap(below),
+                device.snap(rule + line_box.height)
+                    - device.snap(extra)
+                    - device.snap(below)
+                    - glyphs,
+            ),
+        };
+        outer.min(line)
+    }
+
+    /// Draws a paragraph's top border line from the rounded text edge below it, under
+    /// `BorderTextEdge::Rounded`, above a first line of the box `size`: the place before the
+    /// border rounded to the nearest dot, plus the whole dots of [`Self::text_edge_room`], less
+    /// the border's space and each of its lines and gaps rounded down to whole dots, a line or a
+    /// gap at least one dot. It adds the border's width and space to the paragraph and returns
+    /// the top and the bottom of the line as drawn.
+    fn top_line_from_text_edge(
+        &mut self,
+        size: &super::line::height::LineBox,
+        props: &ParaProps,
+        border: Border,
+    ) -> (Length, Length) {
+        let rule = border.width + border.space;
+        let edge = self.device.snap(self.y) + self.text_edge_room(size, rule, TextEdgeSide::Top);
+        self.top_line_above(edge, props, border)
+    }
+
+    /// Draws a paragraph's top border line of multiple spacing from the rounded text edge,
+    /// under `MultipleTopBorder::FromTextEdge`: the place before the border rounded to the
+    /// nearest dot, plus the border's width and space rounded to the nearest dot, less the
+    /// border's space and each of its lines and gaps rounded down to whole dots, a line or a gap
+    /// at least one dot. It adds the border's width and space to the paragraph and returns the
+    /// top and the bottom of the line as drawn.
+    fn multiple_top_line(&mut self, props: &ParaProps, border: Border) -> (Length, Length) {
+        let edge = self.device.snap(self.y) + self.device.snap(border.width + border.space);
+        self.top_line_above(edge, props, border)
+    }
+
+    /// Draws a paragraph's top border line above the text edge `edge`: the border's space and
+    /// each of its lines and gaps rounded down to whole dots, a line or a gap at least one dot,
+    /// stack up from it. It adds the border's width and space to the paragraph and returns the
+    /// top and the bottom of the line as drawn.
+    fn top_line_above(
+        &mut self,
+        edge: Length,
+        props: &ParaProps,
+        border: Border,
+    ) -> (Length, Length) {
+        let rule = border.width + border.space;
+        let edges = self.border_edges(props);
+        let parts = self.drawn_parts(border);
+        let room = parts.iter().copied().sum::<Length>() + self.device.floor(border.space);
+        let top = edge - room;
+        let bottom = self.stacked_lines(&parts, edges, top, &border.line_colors());
+        self.y += rule;
+        (top, bottom)
+    }
+
+    /// Draws a paragraph's bottom border line from the rounded text edge above it, under
+    /// `BorderTextEdge::Rounded` or `MultipleBottomBorder::FromTextEdge`, below a last line of
+    /// the box `size` whose part `below` lies below its text, with the space `after` that
+    /// follows the paragraph joining the border's space and width (0 where it does not join
+    /// them): the place below the border's space and width and `after` rounded to the nearest
+    /// dot, less the whole dots of [`Self::text_edge_room`] of the three, plus the border's
+    /// space rounded down to whole dots, from where its lines and gaps stack down, each rounded
+    /// down to whole dots, a line or a gap at least one dot. It adds the border's space and
+    /// width to the paragraph and returns the line's top as drawn.
+    fn bottom_line_from_text_edge(
+        &mut self,
+        size: &super::line::height::LineBox,
+        props: &ParaProps,
+        border: Border,
+        (below, after): (Length, Length),
+    ) -> Length {
+        let rule = border.space + border.width;
+        let room = self.text_edge_room(size, rule + after, TextEdgeSide::Bottom(below));
+        let edge = self.device.snap(self.y + rule + after) - room;
+        let top = edge + self.device.floor(border.space);
+        let edges = self.border_edges(props);
+        let parts = self.drawn_parts(border);
+        self.stacked_lines(&parts, edges, top, &border.line_colors());
+        self.y += rule;
+        top
+    }
+
+    /// Draws a paragraph's top border line from the start of its content below it, under
+    /// `TopBorderPlace::FromContentStart`: the place after the border's width and space,
+    /// rounded up to a dot, less the border's space and each of its lines and gaps rounded down
+    /// to whole dots, a line or a gap at least one dot
+    /// ([`crate::grid::Device::content_start_top`]). It adds the border's width and space to
+    /// the paragraph and returns the top and the bottom of the line as drawn, and `None` on a
+    /// target that places the line otherwise.
+    fn top_line_from_content_start(
+        &mut self,
+        props: &ParaProps,
+        border: Border,
+    ) -> Option<(Length, Length)> {
+        let parts = self.drawn_parts(border);
+        let top = self.device.content_start_top(self.y, border, &parts)?;
+        let edges = self.border_edges(props);
+        let bottom = self.stacked_lines(&parts, edges, top, &border.line_colors());
+        self.y += border.width + border.space;
+        Some((top, bottom))
+    }
+
+    /// The lines and gaps of `border` as drawn when they are stacked: each rounded down to whole
+    /// dots, a line or a gap at least one dot. The lines of a border whose lines touch have no
+    /// gaps between them ([`Border::touches`]).
+    fn drawn_parts(&self, border: Border) -> Vec<Length> {
+        let touches = border.touches();
+        border
+            .parts
+            .sizes()
+            .iter()
+            .enumerate()
+            .map(|(index, size)| {
+                if touches && index % 2 == 1 {
+                    Length::ZERO
+                } else {
+                    self.border_thickness(*size)
+                }
+            })
+            .collect()
+    }
+
+    /// The thickness of a paragraph border's line as drawn: rounded down to whole device dots,
+    /// and at least one.
+    fn border_thickness(&self, thickness: Length) -> Length {
+        self.device.line_thickness(thickness, LineRounding::Down)
+    }
+
+    /// Draws the lines of `parts`, a line, a gap, a line and so on, stacked down from `top`
+    /// between the ends `left` and `right`, each line in its color of `colors`, and returns the
+    /// place below the last part.
+    fn stacked_lines(
+        &mut self,
+        parts: &[Length],
+        (left, right): (Length, Length),
+        top: Length,
+        colors: &[Rgb],
+    ) -> Length {
+        let mut y = top;
+        for (index, size) in parts.iter().enumerate() {
+            if index % 2 == 0 {
+                self.items.push(Item::Rect(Rect {
+                    x: left,
+                    y,
+                    width: right - left,
+                    height: *size,
+                    color: colors.get(index / 2).copied().unwrap_or(Rgb::BLACK),
+                }));
+            }
+            y += *size;
+        }
+        y
+    }
+
+    /// The rooms of a paragraph's top border, `top` (its width and space), and of its bottom
+    /// border, `bottom`, that the boxes of its first and its last line hold as space before and
+    /// after: both under `BorderSpace::Held` outside table cells, and none otherwise
+    /// ([`crate::grid::Device::held_border_room`]); and the room that the last line needs for the
+    /// bottom border at the foot of a page outside table cells
+    /// ([`super::decisions::foot_border_room`]).
+    fn held_borders_of(&self, (top, border): (Length, Option<Border>)) -> HeldBorders {
+        let in_cell = self.column.cell.is_some();
+        let (top, bottom) = self.device.held_border_room(in_cell, (top, border));
+        // A table's rows, not its paragraphs' lines, find the page in a cell.
+        let foot = if in_cell {
+            Length::ZERO
+        } else {
+            super::decisions::foot_border_room(&self.context.quirks, border)
+        };
+        HeldBorders { top, bottom, foot }
+    }
+
+    /// The top, bottom and between lines that a paragraph with `props` of the group `group`
+    /// draws ([`Group::lines`], [`Group::between`]). It holds the rooms of its top and bottom
+    /// lines in its line boxes ([`Self::held_borders_of`]), and takes its first line of `lines`
+    /// to the next page when it does not fit with the room of its top or between line
+    /// ([`Self::first_leaves_page`]).
+    fn border_lines(
+        &mut self,
+        group: &Group,
+        props: &ParaProps,
+        (lines, mark_face, anchors): (&[Line], Option<FaceIndex>, bool),
+    ) -> (Option<Border>, Option<Border>, Option<Border>) {
+        let (top, bottom) = group.lines(props);
+        let between = group.between(props);
+        let room = top.map_or(Length::ZERO, |b| b.width + b.space);
+        self.held_borders = self.held_borders_of((room, bottom));
+        self.clear_reserve();
+        let between_room = between.map_or(Length::ZERO, |b| b.width + b.space + b.space);
+        self.first_leaves_page(lines, props, mark_face, (anchors, room + between_room));
+        (top, bottom, between)
+    }
+
+    /// Draws the line between a paragraph and the one before it in their group, `border`, and
+    /// adds its space, its width and its space again to the paragraph above its first line. The
+    /// line lies its space below the space after of the paragraph before, and the paragraph's own
+    /// space before lies below the line's second space. At the top of a column the line lies at
+    /// the column's top, without the space above it.
+    fn between_line(&mut self, props: &ParaProps, border: Border) {
+        let above = self.y - self.own_space_before;
+        let space = if above <= self.column_top {
+            Length::ZERO
+        } else {
+            border.space
+        };
+        let end = self.y + space + border.width + border.space;
+        self.y = above + space;
+        self.border_line(props, border, true);
+        self.y = end;
+    }
+
+    /// Draws a paragraph border line and adds its space and width to the paragraph. Above the
+    /// text the line comes first, and below the text the space comes first. It returns the
+    /// line's edge on the text's side as drawn: the bottom of its lowest part above the text,
+    /// and the top of its highest part below it.
+    fn border_line(&mut self, props: &ParaProps, border: Border, above: bool) -> Length {
+        let edges = self.border_edges(props);
+        if !above {
+            self.y += border.space;
+        }
+        let stacked = if above {
+            None
+        } else {
+            self.device
+                .stacked_bottom_top(self.y, border.parts.sizes().len())
+        };
+        let edge = if let Some(top) = stacked {
+            let parts = self.drawn_parts(border);
+            self.stacked_lines(&parts, edges, top, &border.line_colors());
+            top
+        } else {
+            self.nearest_lines(border, edges, above)
+        };
+        self.y += border.width;
+        if above {
+            self.y += border.space;
+        }
+        edge
+    }
+
+    /// Draws the lines of `border` from the place `self.y`, each at its own offset rounded to the
+    /// nearest dot, between the ends `left` and `right`, and returns the line's edge on the text's
+    /// side as drawn, as [`Self::border_line`] does. The lines of a border whose lines touch
+    /// stack from the nearest dot of `self.y` ([`Border::touching_lines`]).
+    fn nearest_lines(
+        &mut self,
+        border: Border,
+        (left, right): (Length, Length),
+        above: bool,
+    ) -> Length {
+        let lines: Vec<(Length, Length)> = if border.touches() {
+            let top = self.device.snap(self.y);
+            border
+                .touching_lines(|thickness| self.border_thickness(thickness))
+                .into_iter()
+                .map(|(offset, height)| (top + offset, height))
+                .collect()
+        } else {
+            border
+                .lines()
+                .into_iter()
+                .map(|(offset, thickness)| {
+                    (
+                        self.device.snap(self.y + offset),
+                        self.border_thickness(thickness),
+                    )
+                })
+                .collect()
+        };
+        let mut inner = None;
+        for ((y, height), color) in lines.into_iter().zip(border.line_colors()) {
+            self.items.push(Item::Rect(Rect {
+                x: left,
+                y,
+                width: right - left,
+                height,
+                color,
+            }));
+            let edge = if above { y + height } else { y };
+            inner = Some(inner.map_or(edge, |inner: Length| {
+                if above {
+                    inner.max(edge)
+                } else {
+                    inner.min(edge)
+                }
+            }));
+        }
+        inner.unwrap_or(self.y)
+    }
+
+    /// The left and right ends of a paragraph's text, at its indents: the column's edges moved
+    /// in by the side indents, and out on the side where a hanging first line starts. They are
+    /// not on the device grid.
+    fn indented_ends(&self, props: &ParaProps) -> (Length, Length) {
+        let (left, width) = (self.column.left, self.column.width);
+        // A hanging first line moves the start of the line out to it, which is the right side
+        // of a right-to-left paragraph, whose indents swap sides.
+        let first = props.indent_first.unwrap_or(Length::ZERO).min(Length::ZERO);
+        let (left_side, right_side, first_right) = props.side_indents();
+        let (first_left, first_right) = if first_right {
+            (Length::ZERO, first)
+        } else {
+            (first, Length::ZERO)
+        };
+        (
+            left + left_side + first_left,
+            left + width - right_side - first_right,
+        )
+    }
+
+    /// The dot of the end `x` of a right-to-left paragraph in the body, where a right-to-left
+    /// line of the paragraph would start there: such a line takes its place on the device
+    /// grid from the column's right edge, as `right_edge_shift` gives it, so the end lies the
+    /// dot of that edge less the end's distance from it, rounded as a line's start. On a
+    /// target whose glyphs take the edge steps, the line's glyphs lie
+    /// `params::RIGHT_TO_LEFT_LINE_DOTS` further right, and so does the end.
+    fn right_to_left_end(&self, x: Length) -> Length {
+        let right = self.column.left + self.column.width;
+        let shift = match self.device.advances() {
+            crate::grid::Advances::RightEdge { .. } => {
+                self.device.dots(crate::params::RIGHT_TO_LEFT_LINE_DOTS)
+            }
+            crate::grid::Advances::PdfSteps => Length::ZERO,
+        };
+        let start = self.device.line_start(right - x);
+        self.device.snap(right) - self.device.snap(start) + shift
+    }
+
+    /// The left and right ends of a paragraph's top and bottom lines, which are also the inner
+    /// edges of its side lines. They reach past both indents, with their ends on the device
+    /// grid, and a side line lies its space further out, rounded down to whole device dots.
+    fn border_edges(&self, props: &ParaProps) -> (Length, Length) {
+        let c = &self.column;
+        let reach = self.device.floor(BORDER_REACH);
+        // In the body, each end lands on the dot where a line of the paragraph would start
+        // there: the dot of the column's edge, and past it the indented offset, rounded as a
+        // line's start; in a right-to-left paragraph, from the column's right edge. A table
+        // cell keeps the nearest dot of the end itself.
+        let dot = self.column_dot();
+        let right_to_left = props.flags().bidi;
+        let edge = |x: Length| {
+            if c.cell.is_some() {
+                self.device.snap(x)
+            } else if right_to_left {
+                self.right_to_left_end(x)
+            } else {
+                dot + self.device.snap(self.device.line_start(x - c.left))
+            }
+        };
+        let space =
+            |side: Option<Border>| side.map_or(Length::ZERO, |b| self.device.floor(b.space));
+        let borders = props.borders().unwrap_or_default();
+        let (left, right) = self.indented_ends(props);
+        (
+            edge(left) - reach - space(borders.left),
+            edge(right) + reach + space(borders.right),
+        )
+    }
+
+    /// Draws the side lines of a paragraph's border from `top` down to the paragraph's end,
+    /// outside the ends of its top and bottom lines. On a paragraph that runs onto another
+    /// page, they start at the top of the last page's column, as the shading does.
+    fn side_lines(&mut self, (page, top): (usize, Length), props: &ParaProps) {
+        let Some(borders) = props.borders() else {
+            return;
+        };
+        let top = if self.output.pages.len() == page {
+            top
+        } else {
+            self.column_top
+        };
+        let (left, right) = self.border_edges(props);
+        let sides = [(borders.left, left, -1), (borders.right, right, 1)];
+        for (border, inner, outward) in sides {
+            let Some(border) = border else { continue };
+            // Each line's left edge, from the inner edge of the side, and its width. The left
+            // line's offsets count from its inner edge, on the right; the lines of a border
+            // whose lines touch stack out from it.
+            let lines: Vec<(Length, Length)> = if border.touches() {
+                let lines = border.touching_lines(|thickness| self.border_thickness(thickness));
+                let width: Length = lines.iter().map(|(_, width)| *width).sum();
+                lines
+                    .into_iter()
+                    .map(|(offset, line)| {
+                        let x = if outward < 0 {
+                            inner - width + offset
+                        } else {
+                            inner + offset
+                        };
+                        (x, line)
+                    })
+                    .collect()
+            } else if outward < 0 {
+                border
+                    .lines_from_end()
+                    .into_iter()
+                    .map(|(offset, thickness)| {
+                        let width = self.border_thickness(thickness);
+                        (inner - offset - width, width)
+                    })
+                    .collect()
+            } else {
+                border
+                    .lines()
+                    .into_iter()
+                    .map(|(offset, thickness)| (inner + offset, self.border_thickness(thickness)))
+                    .collect()
+            };
+            for ((x, width), color) in lines.into_iter().zip(border.line_colors()) {
+                let y = self.device.snap(top);
+                self.items.push(Item::Rect(Rect {
+                    x,
+                    y,
+                    width,
+                    height: self.device.snap(self.y) - y,
+                    color,
+                }));
+            }
+        }
+    }
+
+    /// Where a shaded paragraph's fill stops next to its own top or bottom line, whose edge on
+    /// the text's side as drawn is `inner` ([`crate::grid::Device::fill_edge`]): the paragraph
+    /// lies in the body when it is in no story and no table cell.
+    fn fill_edge(&self, inner: Length) -> Option<Length> {
+        self.device
+            .fill_edge(inner, self.story.is_none() && self.column.cell.is_none())
+    }
+
+    /// Opens the fills entry of a shaded paragraph, before its items. In a table cell, a
+    /// drawings entry comes before it, which takes the drawings behind the text that the
+    /// paragraph anchors, so that its fill lies above them.
+    fn open_paragraph_fill(&mut self, props: &ParaProps) -> Option<FillsEntry> {
+        let shaded = paragraph_fill(props).is_some();
+        self.drawings_under_fill =
+            (shaded && self.column.cell.is_some()).then(|| self.items.open_drawings());
+        shaded.then(|| self.items.open_fills())
+    }
+
+    /// Fills the area of a paragraph with its shading, under its text: across to the ends of
+    /// its top and bottom border lines, whether it has them or not, and down from below its
+    /// space before to the end of its last line. A side with a border fills out to it, over
+    /// the border's space. In a table cell, the fill keeps to the indents on a side without a
+    /// border. The part of a paragraph on an earlier page stays unfilled.
+    ///
+    /// The fill goes from `top` into the paragraph's fills entry `entry` on the page `page`,
+    /// down to `bottom` when it is given and to the paragraph's end otherwise. When the
+    /// paragraph ends on a later page, or in a later part of a cell of a row that splits, the
+    /// fill of its last part goes into the page's own fills, before all the page's items, from
+    /// the top of that page or part. In a table cell, the fill lies above the drawings behind
+    /// the text that the paragraph anchors, which its drawings entry holds.
+    fn fill_paragraph(
+        &mut self,
+        (entry, page, top): (Option<FillsEntry>, usize, Length),
+        bottom: Option<Length>,
+        props: &ParaProps,
+    ) {
+        self.drawings_under_fill = None;
+        let Some(color) = paragraph_fill(props) else {
+            return;
+        };
+        let part_top = entry
+            .filter(|entry| !self.items.holds_fills(*entry))
+            .and_then(|_| self.part_top());
+        let (entry, top) = match part_top {
+            _ if self.output.pages.len() != page => (None, self.column_top),
+            Some(part_top) => (None, part_top),
+            None => (entry, top),
+        };
+        // In the body, the fill reaches as far as the top and bottom lines, whether the
+        // paragraph has them or not. In a table cell, it fills between the indents, and out to
+        // a side's border.
+        let (left, right) = match (self.column.cell.is_some(), props.borders()) {
+            (false, _) => self.border_edges(props),
+            (true, None) => self.indented_ends(props),
+            (true, Some(borders)) => {
+                let (left, right) = self.indented_ends(props);
+                let (border_left, border_right) = self.border_edges(props);
+                (
+                    if borders.left.is_some() {
+                        border_left
+                    } else {
+                        left
+                    },
+                    if borders.right.is_some() {
+                        border_right
+                    } else {
+                        right
+                    },
+                )
+            }
+        };
+        // The fill's top and bottom lie on the nearest dots, as the border lines do, so that a
+        // fill right below a line starts at the line's lower edge.
+        let (top, bottom) = (
+            self.device.snap(top),
+            self.device.snap(bottom.unwrap_or(self.y)),
+        );
+        let fill = Item::Rect(Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+            color,
+        });
+        // The fill of an empty paragraph on the page that a page break began keeps a section
+        // from starting on that page no more than its line number does.
+        let only_empty = self.page_from_break == Some(self.output.pages.len())
+            && self.items.count() == self.break_numbers.0;
+        match entry {
+            Some(entry) => self.items.put_fills(entry, vec![fill]),
+            None => self.items.put_page_fill(fill),
+        }
+        if only_empty {
+            self.break_numbers.0 = self.items.count();
+        }
+    }
+
+    fn space_before(&mut self, props: &ParaProps) {
+        // Automatic space before is left out above the first paragraph of the document, even
+        // when that paragraph is empty.
+        let first = !std::mem::replace(&mut self.started, true);
+        let pending = std::mem::take(&mut self.section_top) == super::columns::SectionTop::Pending;
+        let above_columns = pending && self.column.cell.is_none();
+        let top = first && self.output.pages.is_empty() && self.column.cell.is_none();
+        let section_previous = self.section_previous.take();
+        let flags = props.flags();
+        // The fixed reading of automatic spacing keeps it there, and at the top of a cell.
+        let dropped = flags.before_auto
+            && props
+                .html_auto_spacing
+                .unwrap_or_default()
+                .drops_automatic_spacing();
+        if top && dropped {
+            return;
+        }
+        // So is it above the first paragraph of a table cell.
+        let cell_top = self.column.cell.is_some() && self.previous.is_none();
+        if cell_top && dropped {
+            return;
+        }
+        // The edges of a cell count as paragraphs of the default paragraph style for contextual
+        // spacing: a paragraph of that style with contextual spacing has no space before at the
+        // top of a cell.
+        if cell_top
+            && drops_contextual_spacing(
+                flags.contextual_spacing,
+                props.style.as_deref(),
+                self.styles.default_paragraph_style(),
+            )
+        {
+            return;
+        }
+        // A paragraph that starts a page after a page break has no space above it.
+        if std::mem::take(&mut self.after_break) {
+            return;
+        }
+        // At the top of a section that starts a new page, the space between the paragraphs
+        // loses the space after, which stays on the page before. So it does below balanced
+        // columns, whose section holds the space after of its last paragraph.
+        if let Some(previous) = section_previous {
+            let own = gap_parts(Some(&previous), props).own();
+            if above_columns {
+                self.column_top = self.y;
+            }
+            self.advance_space(own);
+            return;
+        }
+        // Above the columns of a section that balances them, the space after of the paragraph
+        // before the section lies above all columns, which start level below it. The rest of
+        // this paragraph's space before belongs to the first column.
+        if above_columns {
+            let parts = gap_parts(self.previous.as_ref(), props);
+            self.advance_space(parts.after);
+            self.column_top = self.y;
+            self.advance_space(parts.own());
+            return;
+        }
+        // The space between the paragraphs, a length of whole twips, adds its twips rest.
+        // quirk: TwipLengthUnit::Nearest4096ths (src/quirks.rs)
+        self.advance_space(gap(self.previous.as_ref(), props));
+    }
+}
+
+/// Whether a paragraph anchors a floating drawing other than those of `later`, which wait for
+/// the page of their anchor: their indexes in the order of the paragraph's drawings.
+fn anchors_drawings(paragraph: &Paragraph, later: &[usize]) -> bool {
+    let content = paragraph.runs.iter().flat_map(|run| &run.content);
+    let drawings = content.filter(|content| matches!(content, Content::Floating(_)));
+    drawings
+        .enumerate()
+        .any(|(index, _)| !later.contains(&index))
+}
+
+/// The place of line `index` of a paragraph of `count` lines with the ID `paragraph`, which
+/// lies in the piece `narrowed` that the wraps of its page leave, or else at `normal`, the
+/// start and width in its column that the paragraph's frame `frame` gives: a wrap on the line's
+/// left moves its start to the piece's wrap edge, and the line keeps part of its start past
+/// it. The first line's own indent counts on a left-to-right line that starts at its indent;
+/// `first` says whether the line is the paragraph's first.
+fn line_place(
+    frame: &Frame,
+    (narrowed, normal): (Option<floating::NarrowedPiece>, (Length, Length)),
+    ((index, count, paragraph), first): ((usize, usize, crate::body::ParagraphId), bool),
+    bidi: bool,
+) -> LinePlace {
+    let (start, width) = narrowed.map_or(normal, |piece| (piece.start, piece.width));
+    let edge = narrowed.and_then(|piece| piece.edge);
+    let own = if first && start == normal.0 && !bidi {
+        frame.first_start - frame.start
+    } else {
+        Length::ZERO
+    };
+    LinePlace {
+        start,
+        own,
+        edge,
+        width,
+        index,
+        last: index + 1 == count,
+        paragraph,
+    }
+}
+
+/// The part of a line's start `normal` from the column edge that the line keeps past the wrap
+/// edge of a drawing on its left, which moves its start there ([`floating::StartPastWrap`]). A
+/// left-to-right line keeps neither its left indent nor a hanging indent: the paragraph's first
+/// line keeps its first-line indent, and a later line starts at the wrap edge. A right-to-left
+/// line keeps its whole start, the indent on the side where it ends. `first` says whether the
+/// line is the paragraph's first.
+fn kept_past_wrap_edge(frame: &Frame, first: bool, bidi: bool, normal: Length) -> Length {
+    if bidi {
+        normal
+    } else if first {
+        (frame.first_start - frame.start).max(Length::ZERO)
+    } else {
+        Length::ZERO
+    }
+}
+
+/// Whether a paragraph anchors a floating drawing before its first column break.
+fn anchors_before_column_break(paragraph: &Paragraph) -> bool {
+    paragraph
+        .runs
+        .iter()
+        .flat_map(|run| &run.content)
+        .take_while(|content| !matches!(content, Content::ColumnBreak))
+        .any(|content| matches!(content, Content::Floating(_)))
+}
+
+/// Breaks the lines of a paragraph from `index` on again for `frame`, the paragraph's frame
+/// in a column of another width. A line after the paragraph's first one has no first-line
+/// indent; the lines up to the first one, after leading page breaks, break as the paragraph.
+fn break_again(lines: &mut Vec<Line>, narrow: &mut Narrowed, index: usize, frame: &Frame) {
+    let pieces = Line::pieces(lines.get(index..).unwrap_or_default());
+    let rest = if index <= Line::first_index(lines, frame.breaking.leading_breaks) {
+        break_lines(&pieces, frame)
+    } else {
+        break_part(&pieces, frame, (frame.start, frame.width), false)
+    };
+    lines.truncate(index);
+    narrow.truncate(index);
+    narrow.extend(std::iter::repeat_n(None, rest.len()));
+    lines.extend(rest);
+}
+
+/// Breaks the rest of a paragraph into lines that start at `start` with `width` from the
+/// column edge: only its first line, or all of its lines when they flow beside a drawing.
+fn break_part(
+    pieces: &[Piece],
+    frame: &Frame,
+    (start, width): (Length, Length),
+    all: bool,
+) -> Vec<Line> {
+    let mut part = frame.clone();
+    part.first_start = start;
+    part.first_width = width;
+    if all {
+        part.start = part.first_start;
+        part.width = part.first_width;
+    }
+    break_lines(pieces, &part)
+}
+
+/// The space between the previous paragraph and this one: the larger of the space after and
+/// the space before, or their sum in the fixed reading of automatic spacing, without either
+/// of them between paragraphs of one style with contextual spacing.
+pub(super) fn gap(previous: Option<&Previous>, props: &ParaProps) -> Length {
+    gap_parts(previous, props).total()
+}
+
+/// Whether a paragraph of the properties `props` removes the space after of the `previous`
+/// one: contextual spacing between paragraphs of one style, or automatic spacing between
+/// paragraphs of the same list where the reading drops it.
+fn drops_after(previous: &Previous, props: &ParaProps) -> bool {
+    let same_list = previous.list.is_some() && previous.list == list_of(props);
+    let dropped = previous.after_auto && previous.reading.drops_automatic_spacing();
+    previous.drops_after_before(props.style.as_deref()) || (same_list && dropped)
+}
+
+/// Whether the paragraph of `lines` holds a page break and no text: one line, which the page
+/// break ends and which has no width.
+fn breaks_page_alone(lines: &[Line]) -> bool {
+    matches!(lines, [line] if line.end == LineEnd::PageBreak && line.width() == Length::ZERO)
+}
+
+/// The space after the previous paragraph and the space before this one that count for the
+/// space between them.
+pub(super) fn gap_parts(previous: Option<&Previous>, props: &ParaProps) -> Gap {
+    // Between two paragraphs of the same list, automatic spacing gives no space where the
+    // reading drops it.
+    let same_list = previous.is_some_and(|p| p.list.is_some() && p.list == list_of(props));
+    let flags = props.flags();
+    let reading = props.html_auto_spacing.unwrap_or_default();
+    let before = if same_list && flags.before_auto && reading.drops_automatic_spacing() {
+        Length::ZERO
+    } else {
+        props.space_before()
+    };
+    let contextual = flags.contextual_spacing;
+    match previous {
+        Some(previous) => {
+            let after = if drops_after(previous, props) {
+                Length::ZERO
+            } else {
+                previous.after
+            };
+            // When contextual spacing removes only the space after of the paragraph before,
+            // the part of this paragraph's space before beyond that space after stays.
+            let own = props.style.as_deref();
+            let before = if drops_contextual_spacing(contextual, own, previous.style.as_deref()) {
+                Length::ZERO
+            } else if previous.drops_after_before(props.style.as_deref()) {
+                (before - previous.after).max(Length::ZERO)
+            } else {
+                before
+            };
+            Gap {
+                after,
+                before,
+                reading,
+            }
+        }
+        None => Gap {
+            after: Length::ZERO,
+            before,
+            reading,
+        },
+    }
+}
+
+/// Whether a line holds a glyph other than the ASCII space U+0020: every other space counts,
+/// such as a no-break space (U+00A0), an ideographic space (U+3000) or an em space (U+2003).
+/// A line without one chooses its free piece beside a drawing by its own rule
+/// (`Layout::wrap_beside`).
+///
+/// It differs from `line::height::holds_glyph_besides_white_space`, which the line's height
+/// asks, on a line of only white space with a space other than U+0020, such as a no-break,
+/// ideographic or em space.
+pub(super) fn holds_glyph_besides_ascii_space(line: &Line) -> bool {
+    line.placed
+        .iter()
+        .any(|placed| matches!(&placed.piece, Piece::Glyph(glyph) if glyph.ch != ' '))
+}
+
+/// Whether a line holds an inline object, such as a picture or a shape.
+fn holds_object(line: &Line) -> bool {
+    line.placed
+        .iter()
+        .any(|placed| matches!(placed.piece, Piece::Object { .. }))
+}
+
+/// Whether a free piece of `width` beside a drawing holds the first line broken for it: a line
+/// that splits no word and no object, and whose content fits the piece.
+fn holds(line: &Line, width: Length) -> bool {
+    line.end != LineEnd::Split && line.width() <= width
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,1639 @@
+# The target profile of Word for Windows, as its PDF export shows it. It lists only what
+# differs from the base profile, Word for Mac.
+#
+# Only the profile module of f-office-docx reads this file.
+id = "word-win"
+inherits = "word-mac"
+version = 1
+product = "Word for Windows, Microsoft 365 Apps"
+builds = "16.0.20527.20150"
+renderer = "Windows 11 25H2, PDF export"
+
+# The font environment, in place of the inherited one: the families that the target lacks, its
+# full font listing, and the faces that the layout takes as the target's own.
+[fonts]
+environment = "fonts/word-win.toml"
+
+# The defaults of the configuration.
+[configuration]
+# Default time zone offset in minutes east of UTC (+08:00).
+zone_minutes = 480
+# Default decimal and group separators for chart number formatting.
+number_separators = ".,"
+
+# The printer that Word lays out for has 600 dots per inch, and the layout device takes its
+# grid: glyphs step by whole dots of 0.12 pt, and text is drawn at the font size rounded to the
+# dot, so that 11 pt is drawn at 11.04 pt.
+[configuration.printer]
+dots_per_inch = 600
+
+[quirks.BodyFieldResults]
+value = "ComputesFieldsAndReferences"
+
+# In a header or footer, Word for Windows computes the fields as Word for Mac does, and the
+# paragraph number of a `STYLEREF` field with `\n` too: 0 for a paragraph without a list number,
+# else the pattern of its level without trailing periods.
+[quirks.HeaderFieldResults]
+value = "ComputesFieldsAndNumbers"
+
+# The PDF writer rounds the page size to 1/600 inch, a half step up, so that an A4 page is
+# 595.32 by 841.92 pt.
+[writer.page_steps_per_inch]
+value = 600
+
+# The writer writes each place across and down the page in whole steps of 1/3000 inch (0.024
+# pt) as if the page were c steps wider and taller, c from the page's paper form
+# (`quirks.PageOffsetSizes`): a dot k of 1/600 inch becomes 5 k + round(round(16 k c / D) / 16)
+# steps, D the page's width or height in dots, the product rounded in sixteenths of a step
+# before the division. So it moves a
+# text object's start, a glyph's baseline and a filled rectangle's edges.
+[writer.offset]
+value = "page_steps"
+
+# Letter's factor: with the quirk `PageOffsetSizes::PaperForms`, only a Letter page down and
+# Letter across, across, take it.
+[writer.offset_page_steps_hundred_thousandths]
+value = 473073
+
+# The writer rounds the product of the page form in sixteenths of a step before it divides by
+# 16: on whole dots, a bias of 1/32 of a step.
+[writer.offset_page_parts_per_step]
+value = 16
+
+[writer.offset_page_steps_per_inch]
+value = 3000
+
+# The writer writes a glyph's baseline, and a rectangle's bottom edge, as distances from the
+# page's bottom edge subtracted in single precision and printed with five significant digits,
+# a half rounded up: a baseline 85.224 pt below the top of a Letter page is written 706.78 pt
+# above its foot.
+[writer.digits]
+value = 5
+
+# The writer prints those numbers, and every number of a filled rectangle, with at least two
+# decimals: from 1,000 pt, where five significant digits leave one, a baseline 1,007.88 pt above
+# the page's foot is written 1007.88 pt. Pictures keep their five significant digits.
+[writer.least_decimals]
+value = 2
+
+# The writer holds each edge of a filled rectangle as the single-precision product of its whole
+# steps of 1/3000 inch and the step of 0.024 pt in single precision, and writes the rectangle's
+# width and height as the differences of its edges from the page's left and top edges,
+# subtracted in single precision: a rule between 508.752 and 509.232 pt below the page's top is
+# 0.47998 pt high.
+[writer.rectangle_steps_per_inch]
+value = 3000
+
+# The writer writes an upright image's matrix as the numbers of a rectangle, its bottom edge
+# from the page's bottom subtracted in single precision, each with five significant digits,
+# a half rounded up, as "36 0 0 48 45 677.75 cm" for a picture whose bottom lies 677.7481 pt
+# above the page's foot. The offsets of the writer's steps do not move images.
+[writer.picture_digits]
+value = 5
+
+# The writer writes every JPEG picture again as a baseline JPEG file with the tables of T.81
+# Annex K at quality 75 and its chroma halved across and down (4:2:0), whatever the quality of
+# the document's file.
+[writer.jpeg_quality]
+value = 75
+
+# The writer writes an opaque PNG picture without a palette as a quality-75 JPEG file when that
+# file is smaller than 0.38 of the picture's color under Flate, and keeps it lossless otherwise.
+# Pictures with an alpha channel stay lossless.
+[writer.jpeg_share]
+value = 380
+
+# A picture that the JPEG share takes stays a JPEG file only when its color under Flate is at
+# least 0.55 of its raw color, or when the estimate from its 16 strips of 8 rows (the sum of the
+# strips under Flate, each on its own, times the height over 128) reaches both 0.524 of its color
+# under Flate and 21,034 bytes; else it stays lossless.
+[writer.jpeg_sample_share]
+value = 524
+
+[writer.jpeg_sample_floor]
+value = 21034
+
+[writer.jpeg_whole_share]
+value = 550
+
+# The writer resamples each direction of a JPEG or PNG picture whose pixels lie at 275 per
+# inch of its drawn size or closer to the most pixels below 200 per inch, 200 times the drawn
+# size in twips over 1,440 rounded up, less one;
+# the other direction keeps its pixels. Its filter comes close to Word's.
+[writer.picture_limit_ppi]
+value = 275
+
+[writer.picture_ppi]
+value = 200
+
+# The writer keeps a PNG picture of a palette with no tRNS chunk to limits of its own: a
+# palette of 1 bit, gray or color, below 750 ppi, a palette of 4 bits with a color entry below
+# 562 ppi, and one of 8 bits with a color entry below 395 ppi. It resamples a denser direction
+# of a 1-bit palette to the most pixels below 600 per inch, each the file's pixel under its
+# centre, and of a 4-bit or 8-bit palette as any other picture. A palette with a tRNS chunk,
+# of 2 bits, or of more bits with only gray entries takes the limit of any other picture.
+[writer.palette_one_bit_limit_ppi]
+value = 750
+
+[writer.palette_one_bit_ppi]
+value = 600
+
+[writer.palette_four_bits_limit_ppi]
+value = 562
+
+[writer.palette_eight_bits_limit_ppi]
+value = 395
+
+# The writer writes a cropped picture as the pixels of its visible part only, from its left
+# and top edges and as many as its size, each rounded to the nearest whole pixel, a half up,
+# drawn at the visible part's place and size with no clip. A part that the linear
+# interpolation resamples is resampled as a picture of its own. A part that the mean of the
+# area resamples comes from the whole file at the part's scale (the written count over the
+# part's count): the whole file goes to its count times that scale, rounded, by the mean of
+# the area, and each written pixel is taken by the linear interpolation at the part's first
+# pixel times the scale, plus its index.
+[writer.picture_crop]
+value = "visible_part_at_scale"
+
+# The writer resamples the color of a picture with an alpha weighted by that alpha: it writes
+# the color premultiplied by the alpha with a soft mask marked `/Matte [0 0 0]`, which a reader
+# divides by the alpha again, so the page shows the mean of the colors weighted by their alpha
+# and a clear pixel's color adds nothing. F-Office writes that divided color itself.
+[writer.alpha_mix]
+value = "weighted"
+
+# The writer's filter resamples a picture by the linear interpolation when neither side of its
+# file is larger than 419 pixels, and by the mean of the covered area when one side has 420 or
+# more, whatever its count of pixels and the ratio.
+[writer.linear_limit_of]
+value = "side"
+
+[writer.linear_limit]
+value = 419
+
+# A tab leader steps by the advance of its character rounded to the nearest 1/600 inch,
+# 0.12 pt.
+[layout.leader_steps_per_inch]
+value = 600
+
+# A bold that Word for Windows makes itself is stroked along its outlines in the text color,
+# with a line a 35th of the drawn size wide, as in Word for the web.
+[layout.bold_stroke_parts]
+value = 35
+
+# An italic run drawn in an upright face, whose family has no italic face or whose complex
+# script characters take the upright face, leans: a step up the glyph goes a third of the
+# step to the right.
+[layout.italic_slant_parts]
+value = 3
+
+# Word for Windows' export prints a document as it reads with every tracked change accepted, and
+# without its comments: no markup area, no deleted text, no marks and no change bars.
+[quirks.Markup]
+value = "PrintsNoMarkup"
+
+# A font's single line is the taller of its hhea line and its win line, or its typographic line
+# when it sets USE_TYPO_METRICS, as in Word for the web; a font made for East Asian text takes
+# its win line where its hhea line without the gap is taller (STFangsong, STKaiti, STSong).
+[quirks.LineHeight]
+value = "TakesTallerLineEastAsianWin"
+
+# A bold that Word for Windows makes itself keeps the regular face's widths, as in Word for the
+# web, but the edge check and the segment rule of its glyph steps count one font unit of the face
+# more for each glyph, and the edge check moves such a glyph right when it ends one dot less than
+# the limit short of its exact edge.
+[quirks.SyntheticBoldWidth]
+value = "CountsAFontUnit"
+
+# Word for Windows writes a character of a symbol font as Word for the web does: the Unicode
+# character of its table for the font and the code, and otherwise the private use character.
+[quirks.SymbolText]
+value = "TableOrSymbol"
+
+# Word for Windows writes the bracket of the file for a bracket of a run with w:rtl, which it
+# draws mirrored, as Word for the web does.
+[quirks.MirroredBracketText]
+value = "AsInFile"
+
+# Word for Windows writes the letters of the document for a shaped Arabic glyph, both letters
+# for a lam-alef ligature, and no presentation form.
+[quirks.ShapedGlyphText]
+value = "ClusterLetters"
+
+# Word for Windows draws Helvetica with Arial and lays it out with Arial's line.
+[quirks.HelveticaLine]
+value = "TakesFaceLine"
+
+# Word for Windows leaves out an object that lies wholly outside the page. Of a text box that
+# reaches into the page, it leaves out the lines from the page's bottom on, and all the text when
+# the box's text area ends above the page.
+[quirks.OffPageObjects]
+value = "LeftOut"
+
+# Word for Windows gives a document whose body has no section properties at all the A4 page of
+# its own default template on the Windows machine.
+[quirks.PageWithoutSection]
+value = "A4"
+
+# Each glyph of a line goes one step after the glyph before: the distance between the two
+# plus 0.005 pt, rounded to the nearest dot. The glyph moves a dot when its right edge would
+# end more than 0.18 pt (1.5 dots) past its exact right edge, or 0.18 pt or more short of it.
+# Both are in half-EMUs (25,400 to the point). The edge check counts the exact places from the
+# line's first glyph at the device's dots per point kept in steps of 1/1024 and rounded up,
+# 8,534/1,024, so that they grow by 12,801/12,800.
+[quirks.GridAdvances]
+value = "RightEdgeSteps"
+
+[layout.glyph_step_bias_half_emus]
+value = 127
+
+[layout.glyph_edge_limit_half_emus]
+value = 4572
+
+[layout.glyph_point_steps]
+value = 1024
+
+# The glyph whose exact right edge first ends more than 1024 dots (122.88 pt) after the line's
+# first glyph goes to the nearest dot of its exact place, and the steps start again from there.
+[layout.glyph_segment_length_half_emus]
+value = 3121152
+
+# Each step is the glyph's device width plus each extra that the line gives it, rounded to
+# whole dots on its own: the step from a glyph to the next counts at the drawn size of the glyph
+# before, such as a superscript's; the writer writes a spaced glyph's own width and the spacing
+# steps on its own, rounded with a half dot away from zero; a justified space's share and its
+# spacing round each on its own; a kerned run of a face that stands in for a missing name steps
+# by each glyph's own device width plus the kerning on its own, in every mode; and a line number
+# ends on the dot of its column's left edge less the distance to its nearest dot, its digits
+# stepping by their device widths with no edge check.
+[quirks.DeviceAdvance]
+value = "ExtrasOnTheirOwn"
+
+[quirks.ComputedFieldFormat]
+value = "CodeRun"
+
+# A computed page number or page count draws no underline, strikethrough or highlight.
+[quirks.ComputedFieldDecorations]
+value = "Dropped"
+
+# A list that the numbering part does not define is an instance of the built-in list.
+[quirks.BuiltInList]
+value = "ForUndefined"
+
+# Each segment ends 1024 dots after the exact place of its own first glyph, the glyph that
+# started the steps again.
+[quirks.GlyphSegments]
+value = "FromRestart"
+
+# The edge check counts each glyph's exact advance, the font's advance at the size, and
+# compares the edge with the limit exactly, with no tie.
+[quirks.GlyphEdgeCheck]
+value = "Exact"
+
+# The last visible glyph of a filled justified line that stretched spaces come right before moves
+# left by whole dots until it lies no more than the edge check's limit right of its exact place.
+[quirks.SpacedLastGlyph]
+value = "EdgeLimit"
+
+# A filled justified line whose spaces stretch gives each stretched space a share in proportion to
+# its width up to half of that width, and the rest of the free space in equal parts, from
+# compatibility mode 15; before it, each stretched space takes the same share.
+[quirks.StretchedSpaceShare]
+value = "WidthFirst"
+
+# Before compatibility mode 15, a justified line stretches and shrinks a no-break space as a
+# plain space where the styles part has no run defaults, or their East Asian font is one made for
+# East Asian text.
+[quirks.NoBreakSpaceShare]
+value = "EastAsianDefaults"
+
+# The PDF writer starts a text object where the font side of the glyphs changes inside one
+# face: between the class of the East Asian font and the other characters without the East
+# Asian hint, and between ASCII and the East Asian side with it.
+[quirks.FontSideChange]
+value = "StartsObject"
+
+# The PDF writer starts a text object at the first glyph after a zero width non-joiner in
+# reading order: in Persian text, each object of the writer that F-Office's objects lack lies
+# at one.
+[quirks.FormatCharacterObjects]
+value = "StartsObject"
+
+# The PDF writer counts the glyphs of a text object of right-to-left text in reading order, from
+# the right end of the text and from each run or text piece, and starts the next object, left
+# of the full one, after the most glyphs.
+[quirks.RightToLeftObjectCount]
+value = "ReadingOrder"
+
+# A non-breaking hyphen is drawn as a hyphen-minus at the same place: its glyph and width, as
+# a text object of its own, with another one starting at the glyph after it.
+[quirks.NonBreakingHyphen]
+value = "AsHyphenMinus"
+
+# The complex script characters of an italic run take the upright face of the same family and
+# weight when the italic face holds letters of a complex script but not those of the run's
+# bidi language, Arabic when none is named, and the upright face holds them.
+[quirks.ComplexItalicFace]
+value = "UprightForLanguage"
+
+# The complex script text of a run whose complex script font is missing takes a font by the
+# font's font table entry: its class and the complex script that it names.
+[quirks.MissingComplexFont]
+value = "ByFontTable"
+
+# A character that the face of its slot lacks takes the face of the target's table, by its
+# block and the face's family or PANOSE class; a character of the East Asian slot of a face
+# without an East Asian code page, other than Times New Roman, takes MS Mincho.
+[quirks.SubstituteFaces]
+value = "ByBlock"
+
+# A document's automatic hyphenation hyphenates the words of English, French and Spanish runs,
+# of every region, and keeps the words of every other language whole.
+[quirks.AutomaticHyphenation]
+value = "EnglishFrenchSpanish"
+
+# In a run with the East Asian hint, the characters of Latin-1, the Latin letters outside it
+# and Greek Extended take the font side of ECMA-376's table of the East Asian hint, by the
+# run's East Asian language and the character set of its East Asian font, where the face of
+# that side has a glyph for them.
+[quirks.HintedFontSide]
+value = "ByLanguage"
+
+# In a run with the East Asian hint, the spacing modifier letters, Greek, Cyrillic, General
+# Punctuation but its spaces and format characters, and the superscripts to the dingbats take
+# the East Asian face, unless that face is Times New Roman.
+[quirks.HintedSlot]
+value = "Symbols"
+
+# An East Asian theme font whose typeface the theme leaves empty takes the theme's font of the
+# script of the settings' East Asian language, whatever the run's, and MS Mincho with none.
+[quirks.ThemeEastAsian]
+value = "SettingsLanguage"
+
+# The baseline of a single line whose height, or the height of its box with the space before,
+# rounds down sits the exact descent, rounded, above the rounded height on the first line of a
+# paragraph that sets space before, and takes the centered form on every other line.
+[quirks.SingleBaseline]
+value = "RoundedDescentBelowSpace"
+
+# The baseline of an exact line whose box, with the space before on the first line, rounds
+# down takes the forms of a single line below the box's rounded top (SingleBaseline), with the
+# baseline four fifths down the line.
+[quirks.ExactBaseline]
+value = "BoxForms"
+
+# The baseline of a line of automatic spacing below single spacing, off the dot grid below the
+# line's top: where the line's height lies less than half a dot past a whole dot, the top
+# rounds and the baseline sits its exact offset less half that part, rounded, below it;
+# otherwise the bottom rounds and the part below the baseline, rounded, sits above it.
+[quirks.LowMultipleBaseline]
+value = "HeightFraction"
+
+# The bottom of a line of exact spacing that ends its paragraph outside table cells, with the
+# paragraph's space after following it, lies at its exact top and its exact height each rounded
+# on their own; the baseline sits the rounded part below it above that bottom.
+[quirks.ExactSpacedBottom]
+value = "PartsRounded"
+
+# On a line of multiple spacing above single spacing, the part of the spacing above single
+# spacing goes below the text, each rounded on its own, and the baseline sits the rounded
+# descent above the text's bottom, no higher than the rounded ascent below the line's top, as
+# in Word for the web. A first line's box holds its paragraph's space before, and the box of a
+# last line holds the space after that follows it, below the extra, at single spacing too.
+[quirks.MultipleBaseline]
+value = "DescentAboveExtra"
+
+# In that box, the first line's space before and its ascent round each on their own in the
+# ascent part, as below the space before of a first line whose box does not hold it.
+[quirks.SpaceBeforeAscent]
+value = "RoundedApart"
+
+# At the top of a page that a natural break starts because a paragraph's first line did not
+# fit, the line's box holds the space before that the break dropped, above the page's top.
+[quirks.DroppedSpaceBox]
+value = "HeldAbove"
+
+# A superscript's top meets the top of its line at the full size, and a subscript's bottom
+# meets the line's bottom, each edge on the device's dots and then on half-points, as in Word
+# for the web.
+[quirks.ScriptPlacement]
+value = "AlignsLineEdges"
+
+# A superscript or subscript takes the font's own OS/2 size of that kind of script, to the
+# nearest half-point; a font whose superscript size or offset lies outside the values seen to
+# keep their sizes takes 0.6 of the run's size.
+[quirks.ScriptSize]
+value = "FaceValues"
+
+# A table line is its width rounded down to whole dots, at least one. A vertical line is
+# centered on its grid line, from the column edge rounded to the nearest dot (a half down) and
+# with the table's half border rounded up to whole twips, and the center is rounded to the
+# nearest dot; the last row's bottom line is centered half its width below the row.
+[quirks.TableLines]
+value = "RoundsCenters"
+
+# A table border of two or three lines with gaps as wide as its lines (double, triple) is
+# placed as one line as wide as all its parts, each part as wide as its line on the device,
+# and its lines lie in it one after the other: each gap is as wide as the lines.
+[quirks.CompoundTableLines]
+value = "WholeBorder"
+
+# A centered table's vertical lines, from mode 15, are drawn from the outer edge of its left
+# border rounded to the nearest dot. A table whose edge lies on exactly half a dot keeps its
+# exact lines.
+[quirks.CenteredTableLines]
+value = "FromOuterEdge"
+
+# A centered table keeps its outer edge, from mode 15, in fixed-point points: the column's edge
+# plus half of the column's width less the grid's width less the left border, the half taken
+# toward zero. Its lines and the text edges of its cells take their dots from there.
+[quirks.CenteredTablePlace]
+value = "FixedPointHalf"
+
+# A centered table's vertical lines before mode 15 are drawn from the text column's left edge
+# rounded to the nearest dot, with the half twip of an odd free width dropped and each center
+# rounded to the nearest dot, an exact half away from the edge's dot.
+[quirks.CenteredTableLinesBefore15]
+value = "FromColumnEdge"
+
+# The left edge of the page's text column on exactly half a dot takes, for the lines of a
+# left-aligned table and of a centered table before mode 15 in that column, the dot of the edge
+# in fixed-point points, a half up. A floating or nested table keeps the dot below.
+[quirks.TableEdgeHalves]
+value = "FixedPoint"
+
+# The text of a centered table's cells before mode 15 starts from the table's place with the
+# half twip of an odd free width dropped toward the left, and then rounds to the device as in
+# any cell. In mode 15 the text keeps the exact place.
+[quirks.CenteredTableTextBefore15]
+value = "WholeTwip"
+
+# The text of a left-aligned or centered table's cells from mode 15 starts from grid lines
+# that lie half the left border, rounded up to whole twips, right of the outer edge, as the
+# table's lines do.
+[quirks.EdgeTableText]
+value = "WholeTwipBorder"
+
+# A line of a turned cell's text is a 32nd of its largest font size taller than an upright
+# one, half above its text and half below, before the line spacing rule applies.
+[quirks.TurnedLineRoom]
+value = "SizeShare"
+
+# The line of a btLr cell aligned to the top lies on a whole dot across the page, one rounding of
+# the cell's side and the line's place in the cell, whatever the row's place down the page.
+# Other turned cells keep FrameDots.
+[quirks.TurnedAcrossDots]
+value = "PageDots"
+
+# An inline picture of a turned cell's text stays upright on the page: on its line it takes its
+# height along and its width across, and for btLr it lies at the mirror place of its room along
+# the cell.
+[quirks.TurnedPicture]
+value = "Upright"
+
+# Each piece of a table's dotted or dashed line is drawn as its dashes from its left or top
+# end, and a line across starts its dashes again in each cell, also where no line down divides
+# it.
+[quirks.BorderDashes]
+value = "DashesCellPieces"
+
+# A side of a 3-D border style on a page or a paragraph is three bands of three shades of its
+# color, in an order fixed on the page, nested at the page border's corners.
+[quirks.ThreeDBorders]
+value = "Bands"
+
+# A side of a large gap border style is a 1.5 pt and a 0.75 pt line, or two 0.75 pt lines around
+# a 1.5 pt line, with gaps of its width between them, in every kind of border.
+[quirks.LargeGapBorders]
+value = "Parts"
+
+# A page border's side of an art style is drawn with Word's own pictures of the style, which the
+# caller gives beside the fonts: corner squares of the size in whole dots, and between them as
+# many pictures as fit at one dot longer than the square, the dots left over going one each to
+# the last pictures.
+[quirks.ArtPageBorders]
+value = "Pictures"
+
+# A page border's line is rounded down to whole dots.
+[quirks.PageBorderLines]
+value = "Down"
+
+# A glyph of a kerned run in a document of compatibility mode 15 or above and in a GPOS-kerned
+# face has no device width: it steps by its exact distance to the next glyph at the nearest dot,
+# without the bias; in a legacy-kern face there by its advance rounded and the bias. In an
+# earlier mode without the OpenType features setting it steps by its device width and the bias,
+# as in a run without kerning, plus the pair's kerning in whole dots on its own.
+[quirks.KernedDeviceWidths]
+value = "Nearest"
+
+# A run whose standard ligatures are on, in a mode that joins them, steps as a kerned run of a
+# face under its own name, whether it kerns or not and whether its face stands in or not.
+[quirks.LigatureSteps]
+value = "AsKernedRun"
+
+# A pair of a kerned run takes the value of the face's `kern` table alone in a document of a
+# compatibility mode before 15, and of the face's kerning source from mode 15 on.
+[quirks.KerningTableRead]
+value = "KernTableBeforeMode"
+
+# The writer uses the bi-level advance at 1000 pixels per em, including LTSH.
+[quirks.WrittenWidths]
+value = "HintedAdvanceAt1000"
+
+# A line's start past its column's edge that ends exactly half a dot past a whole dot takes the
+# dot of the fixed-point arithmetic: to the nearest 1/65536 pt, then to the nearest dot. A start
+# left of the edge takes the mirror of the dot of its size, each half away from zero. The text
+# after a tab to a left stop takes the dot of its stop past the column's edge so.
+[quirks.LineStartHalves]
+value = "FixedPoint"
+
+# The start of a paragraph's first line with an indent of its own takes the left indent and that
+# indent each in fixed-point points on its own, and their sum to its dot.
+[quirks.FirstLineIndentHalves]
+value = "Parts"
+
+# Each column of a section of equal columns takes the share of the width after the spaces between
+# the columns rounded down to a whole number of twips, which moves a later column's edge.
+[quirks.ColumnWidths]
+value = "WholeTwips"
+
+# The columns of a right-to-left section lie from the right margin, each at the mirror of its
+# left-to-right place, so the first column is the rightmost.
+[quirks.RightToLeftSectionColumns]
+value = "FromRight"
+
+# A later column's left edge that lies exactly half a dot past a whole dot takes, before mode 15,
+# the dot of its parts: the left margin and each earlier column's width with its space, each to
+# the nearest 1/65536 pt, and their sum to the nearest dot. From mode 15, the dot of the whole
+# edge.
+[quirks.ColumnEdgeHalves]
+value = "ColumnParts"
+
+# Between two columns of a section with `w:sep` that both hold a line of the page, a black line
+# 0.72 pt wide centered on the dot nearest the space's middle, from the columns' top to the
+# bottom of their lowest line; an empty paragraph that ends the section does not count.
+[quirks.ColumnSeparator]
+value = "SpaceMiddle"
+
+# From compatibility mode 15, the paragraph after a run of paragraphs that show nothing with hidden
+# marks draws the run's first paragraph's border lines in place of its own when it has a border or
+# a fill; before mode 15, or before a paragraph without either, the run's borders go.
+[quirks.HiddenMarkBorders]
+value = "ByMode"
+
+# A line that a drawing on its left moves to the wrap edge takes the dot of the wrap edge as one
+# length from the page's left edge, and its indent past it.
+[quirks.WrapEdgeDot]
+value = "WrapEdge"
+
+# The first glyph of a footnote's reference mark goes to the dot nearest to its exact place, as
+# the edge check counts that place; the glyphs after it step from it.
+[quirks.NoteMarkPlace]
+value = "NearestExact"
+
+# After a footnote's own mark at the start of its text, the steps start again at the mark's
+# device end: the next glyph takes its step from the mark's last glyph without the edge check's
+# move and starts a new segment, and the edge check counts from there.
+[quirks.NoteStartSteps]
+value = "SteppedAfterMark"
+
+# The rounded top of a line of single spacing whose height rounds down, when it is a whole
+# number of twips and lies exactly half a dot past a whole dot, takes the dot of the same
+# fixed-point arithmetic: a top margin
+# of 1,134 twips (472.5 dots) goes to dot 472.
+[quirks.TopHalves]
+value = "FixedPoint"
+
+# The length of a run's shift goes to the dot of its glyphs a half away from the baseline, so a
+# lowering half a dot past a whole dot goes to the dot below it.
+[quirks.ShiftDots]
+value = "HalfAwayFromBaseline"
+
+# Multiple spacing scales the rise of a list label alone on its line with the rest of the line.
+[quirks.LabelAloneRise]
+value = "Scaled"
+
+# The height of a line of automatic spacing at or above single spacing whose faces are of 2,048
+# units per em in whole 1/4096 pt, the exact single line times the spacing rounded a half up,
+# and the tops added exactly, also from one table row to the next.
+[quirks.LineHeightUnit]
+value = "Whole4096ths"
+
+# Every length of whole twips down the page, such as the top margin, the space between two
+# paragraphs and the height of an exact line or of an at-least line whose minimum sets it, as the
+# nearest whole 1/4096 pt, a half up: a length of n twips is n × 204.8 of them. The part that
+# each length gains or loses goes down the page with the tops, while every length above them
+# is whole twips or the height of a line in whole 1/4096 pt.
+[quirks.TwipLengthUnit]
+value = "Nearest4096ths"
+
+# Whether the box of an exact line rounds down is decided on its lengths as the twip length
+# unit enters them: a box on half a dot whose entered length lies below the half rounds down.
+# Below space before, a box that rounds down takes its shorter dot, and the baseline sits the
+# part below the baseline of ExactFifthHalves above it.
+[quirks.ExactBoxLength]
+value = "Entered"
+
+# The part of an exact line below its baseline on half a dot takes the dot of a fifth of the
+# entered height in whole parts, rounded down: the shorter dot below the half, else the longer,
+# where the bottom decides and in a box that rounds down below space before.
+[quirks.ExactFifthHalves]
+value = "Entered"
+
+# The exact bottom of a footer line whose baseline rounds from it, when it is a whole number of
+# twips and lies exactly half a dot past a whole dot, takes the dot of the same fixed-point
+# arithmetic: a footer that ends 15,114 twips (755.7 pt, 6,297.5 dots) below the page's top
+# goes to dot 6,297, one that ends 15,102 twips (755.1 pt) to dot 6,293.
+[quirks.FooterHalves]
+value = "FixedPoint"
+
+# A rounded place of a header line (a top, a bottom), when it is a whole number of twips and
+# lies exactly half a dot past a whole dot, takes the dot of the same fixed-point arithmetic, as
+# a body line's top: a top 426 twips (21.3 pt, 177.5 dots) below the page's top goes to dot 178,
+# one 1,134 twips (56.7 pt) below it to dot 472.
+[quirks.HeaderHalves]
+value = "FixedPoint"
+
+# An aligned line's ends lie on the dots of its free space: a centered or a right-aligned line
+# starts on a dot, its glyphs lie as from a start on a dot, and it moves right by the free whole
+# dots up to its written end, or by half of them; the last visible glyph of a filled justified
+# line moves one dot when the place of its trailing space lies more than one dot from the dot of
+# the line's right edge.
+[quirks.AlignedEnds]
+value = "OnDots"
+
+# A start-aligned line of a right-to-left paragraph that does not end the paragraph starts as a
+# right-aligned line does, on a dot moved by the free whole dots, and its glyphs then lie
+# RIGHT_TO_LEFT_LINE_DOTS further right.
+[quirks.RightToLeftLineEdge]
+value = "FromColumnRight"
+
+[quirks.RightToLeftJustifiedLine]
+value = "EndsAtEdge"
+
+# The device steps each glyph of right-to-left text to the next one in reading order by its
+# advance rounded to the nearest dot, without its device width and the bias, and draws it at its
+# device width from the right end of its place.
+[quirks.RightToLeftSteps]
+value = "Nearest"
+
+# The device draws a glyph of right-to-left text that the font's layout tables place off its
+# step at its placement in whole dots, counted at the device's em: a mark's without its own
+# advance rounded toward zero, less that advance rounded, another glyph's to the nearest dot.
+[quirks.RightToLeftPlacements]
+value = "Rounded"
+
+# The device draws a glyph that the font's layout tables place up or down at its placement in
+# whole dots at the device's em, rounded toward zero, and the writer writes each glyph of a text
+# object of right-to-left text as an object of its own when one of its glyphs lies one dot or
+# more off the baseline.
+[quirks.VerticalPlacements]
+value = "WholeDots"
+
+# A stretch of right-to-left text that starts its line's steps counts the exact places of its
+# glyphs, in reading order, from a dot: each glyph's exact distance from the stretch's right end
+# goes to whole dots where the steps start again.
+[quirks.RightToLeftCount]
+value = "RightEnd"
+
+# A centered line that ends its right-to-left paragraph lies on dots as a centered line does,
+# from the other side: its right end on the dot of its space's right edge, moved left by half
+# the free whole dots. Its other lines keep their exact places.
+[quirks.RightToLeftCenteredLine]
+value = "OnDots"
+
+# The spaces at the end of a line of a left-to-right paragraph that belong to runs with w:rtl
+# keep their runs' right-to-left level on a line that also holds text of a run without w:rtl:
+# they lie at the left of the run's last word on the line and count as its written text, which a
+# justified line stretches. On a line of runs with w:rtl only, they lie at the line's end.
+[quirks.RightToLeftEndSpace]
+value = "RunLevelBesideLeftToRight"
+
+[quirks.RightToLeftLineStart]
+value = "WholeDots"
+
+# The right edge of the space of a centered or a right-aligned line of the page's column is the
+# dot of the column's left edge plus the column's width less the right indent, each of the two
+# in fixed-point points on its own: the left indent does not enter it.
+[quirks.AlignedLineEdge]
+value = "FromColumnEdge"
+
+# Each outlined inline VML rectangle, oval and rounded rectangle takes the room of its outline
+# in 96 dpi steps, across and down, with or without an anchor lock and text on its line.
+[quirks.VmlObjectSize]
+value = "TakesStrokeRoom"
+
+# A single line on a line grid takes its ascent and descent each in whole dots, and lies that
+# rounded ascent plus half of what its steps add below their top.
+[quirks.GridSingleLine]
+value = "PartsRounded"
+
+# The part above the baseline of an object of a run that is not raised (its height, less the
+# lowering of a lowered run) counts against the ascent of the line's text.
+[quirks.ObjectAscent]
+value = "Ascent"
+
+# An underlined object alone on its line and taller than its font line keeps the object run's
+# font descent below the baseline for its underline.
+[quirks.UnderlinedObjectRoom]
+value = "FontDescent"
+
+# Multiple spacing above single spacing scales the part above single spacing on an object-alone
+# line by the object run's own single line, not the paragraph mark's.
+[quirks.ObjectLineMultiple]
+value = "ObjectRun"
+
+# Multiple spacing scales the single line without the shifts of raised and lowered runs, and
+# their room comes once.
+[quirks.RaisedRunSpacing]
+value = "Once"
+
+# Multiple spacing scales the largest single line of one face of a line, and the rest of the box
+# of its largest ascent and descent comes once.
+[quirks.FaceRoomSpacing]
+value = "Once"
+
+# The complex script face of a paragraph mark with w:rtl or w:cs sizes the line of an empty
+# paragraph.
+[quirks.MarkFace]
+value = "ComplexFormatting"
+
+[quirks.BlockedLines]
+value = "LineSteps"
+
+# The band of a drawing's wrap takes the drawing's height cut toward zero to whole twips.
+[quirks.BandHeight]
+value = "WholeTwips"
+
+# A floating table placed from the page or the margin lies one twip above its offset.
+[quirks.FloatingTableTop]
+value = "TwipHigher"
+
+# A floating table placed at an offset across lies one twip left of its offset.
+[quirks.FloatingTableLeft]
+value = "TwipLeft"
+
+# A frame placed at an offset across lies one twip left of its offset.
+[quirks.FrameLeft]
+value = "TwipLeft"
+
+# A DrawingML text box keeps its text half its outline inside its left edge, that half cut
+# to whole twips.
+[quirks.BoxOutlineLeft]
+value = "WholeTwipsHalf"
+
+# A DrawingML text box starts its text from its top rounded to the nearest whole twip, below
+# its top inset and half its outline cut to whole twips.
+[quirks.BoxTextTop]
+value = "NearestTwipTop"
+
+# The last line of a DrawingML text box outside drawing groups whose text starts at its top, and
+# whose lines are all of single spacing without space before or after, sits below its rounded top
+# by the larger of its rounded ascent and its bottom less its rounded descent, its bottom counted
+# up from the box's inner bottom, with the box's height in whole twips, through the rounded room
+# below it.
+[quirks.BoxLastLine]
+value = "RoomBelow"
+
+# A line of a SmartArt shape's text below single spacing keeps its text's full descent below its
+# baseline and loses all of its height above it.
+[quirks.SmartArtLowSpacing]
+value = "FullDescent"
+
+# A VML text box with an outline keeps its text inside the outline: half its width rounded up
+# to whole twips inside the left and top edges, the rest inside the right and bottom edges.
+[quirks.VmlBoxOutline]
+value = "InsideRoundedHalf"
+
+# A frame without a width that holds one line is about half a twip wider than its line.
+[quirks.FrameFittedWidth]
+value = "HalfTwipWider"
+
+[quirks.CellTextRoom]
+value = "CombinedBorderMinimum"
+
+# A left or right cell margin that nothing sets is 10 twips, and the cell is placed as one whose
+# margins are set.
+[quirks.UnsetCellMargins]
+value = "DefaultSides"
+
+[quirks.RowBelowHeaders]
+value = "LastHeader"
+
+[quirks.RowLineRoom]
+value = "CellsAbove"
+
+# A cell that goes on with the merged cell above it takes the room of the heavier of its own
+# top line and the bottom line of the cell above, as a cell that merges nothing does, although
+# no line is drawn there.
+[quirks.MergedTopRoom]
+value = "UndrawnLine"
+
+# A merged cell takes its first cell's fill over all its rows, and the shadings of the cells
+# that go on with it draw nothing.
+[quirks.MergedCellFill]
+value = "FirstCell"
+
+# A row's first cell takes the table's outer left border and its last cell the outer right
+# border, wherever the row starts or ends in the grid, including after `w:gridBefore` and before
+# `w:gridAfter`.
+[quirks.RowEndBorders]
+value = "RowEnds"
+
+# A merged cell with its content centered or at the bottom, which a page break splits, aligns
+# its content in its part on the page.
+[quirks.SplitMergeAlign]
+value = "PagePart"
+
+# The lines that a merged cell carries to the next page move to the top of its part there by
+# whole dots, so that each of them keeps a dot of the page; the rows keep the exact move.
+[quirks.CarriedMergeMove]
+value = "ToDot"
+
+# A row of a table in the cell of a row that splits moves whole to the cell's part on the next
+# page when its minimum height does not fit in the part on the page, as a row of the body does.
+[quirks.NestedRowMinimum]
+value = "MovesWhole"
+
+# A floating table of the body breaks at the body's end as a table in the flow does; its rest
+# starts at the top of the next page's body, and the paragraphs after it go on on its last
+# page, from the top of the body, around its part there.
+[quirks.FloatingTableBreaks]
+value = "AcrossPages"
+
+# The last paragraph of a header or a footer that shows something drops its space after when
+# its mark is hidden, as when it joins an empty paragraph without space after.
+[quirks.HiddenHeaderFooterEnd]
+value = "DropsSpaceAfter"
+
+# A row of exact height is that height plus the largest bottom margin of its cells; the top
+# margins lie inside it.
+[quirks.ExactRowMargin]
+value = "AddsBottomMargin"
+
+# Widow control in a cell applies in every part of a split row, as in the part on its first
+# page.
+[quirks.LaterPartWidows]
+value = "Applied"
+
+# Each part of a row that splits fills its filled cells, as a whole row does.
+[quirks.SplitRowFills]
+value = "EachPart"
+
+# A merged cell whose content is centered or at the bottom lays its content out from its exact
+# aligned top once it ends, as a cell of one row does: each line takes its own dot.
+[quirks.MergedCellLines]
+value = "FromAlignedTop"
+
+# A w:framePr of a paragraph in a table cell, other than a drop cap, makes no frame: the
+# paragraph stays in the cell's flow.
+[quirks.CellFrames]
+value = "InFlow"
+
+# A part of a display's fraction in a math font takes the room of its ink, with MathLeading at
+# the equation's size above it.
+[quirks.DisplayFractionRoom]
+value = "Ink"
+
+# A delimiter that grows around a tall content draws the first MATH variant that reaches the
+# content less a shortfall, centered on the axis, and its line takes the room of its ink.
+[quirks.GrownDelimiters]
+value = "Variant"
+
+# A superscript or subscript of an inline equation takes the room of its font's lines and of its
+# ink as drawn, with MathLeading at the equation's size above it.
+[quirks.ScriptRoom]
+value = "Ink"
+
+# Before mode 15, an explicit indent fixes the first cell's text start, also in a table with
+# cell spacing.
+[quirks.TableIndent]
+value = "SpacedTextStart"
+
+# From mode 15, a right-to-left table at its leading edge lies in from its place of mode 14 by half
+# the first cell's line at the leading edge plus half the last cell's line that the file calls
+# left. A floating table placed at an offset lies left of its place of mode 14 by half the last
+# cell's line alone.
+[quirks.RightToLeftEdge]
+value = "LeadingAndInside"
+
+# The writer scales each page to a paper form. A page of one of the five sizes of
+# `params::PAGE_4961_7016_STEPS` and the others, in that size's orientation, takes that size's
+# steps across and down. A Letter page takes the steps across of
+# `params::PAGE_5100_6600_ACROSS_STEPS` and Letter's factor,
+# `writer.offset_page_steps_hundred_thousandths`, down; Letter across
+# takes Letter's factor across; down, in a landscape section, the steps across of
+# `params::PAGE_5100_6600_ACROSS_STEPS`, and in any other section the page entry of its paper
+# form. Every other page takes the page entries of the paper
+# form that the class rule gives it (`params::PAPER_FORM_CLASS_RULE`).
+[quirks.PageOffsetSizes]
+value = "PaperForms"
+
+# The writer rounds the product of a place's whole dot and the page entry, 16 (5 + c / D), to
+# the nearest binary32 number before it rounds the product to sixteenths of a step, so that a
+# product near a rounding boundary takes the side of its binary32 number: on a Letter page the
+# offset across changes to 4 steps at the dot 3,743, not at 3,744.
+[quirks.PageOffsetProduct]
+value = "Binary32"
+
+# The edge check and the restarts of the segments count a glyph's character spacing as the
+# nearest whole number of units of 1/3,576 pt.
+[quirks.CharacterSpacingCount]
+value = "NearestUnit"
+
+# A glyph that starts a segment goes to the exact place that the edge check counts: with what
+# rounding took from the advances of the segment before it and the counted shares of its
+# stretched spaces.
+[quirks.RestartCount]
+value = "EdgeCheckPlaces"
+
+# In the first count of the steps, the edge check counts the shares of the free space that the
+# exact advances leave, in 4,096ths of a point, rounded as the compatibility mode says.
+[quirks.EdgeShares]
+value = "ExactFree"
+
+# The writer decides every step and its number by its two sums in single precision, of the
+# widths and of the device steps through inches and points, which start again after each write
+# and at each text object. It gives the dead-zone ties and the halves too. The drawn size goes
+# through inches and points from its dots as a step does.
+[quirks.WriterAdjustments]
+value = "TwoSums"
+
+# The writer gives a text object its first step's excess as its character spacing, to a
+# thousandth of a point, when each of its first 7 steps lies less than 0.01 pt from it, as Word
+# for the web's writer does.
+[quirks.WriterSpacing]
+value = "FirstStep"
+
+# The writer draws a text object's glyphs with its character spacing as it prints it: the
+# first step's excess with three significant digits and at least two decimals, as it prints a
+# baseline with five; it decides each adjustment with the spacing to a thousandth of a point.
+[quirks.WrittenSpacing]
+value = "PrintedDigits"
+
+# The glyphs of a run with a character scale are drawn with the factor N/A of the face's average
+# width in whole dots.
+[quirks.ScaledGlyphs]
+value = "AverageWidthDots"
+
+# The glyphs of a run with a character scale lie on the dots of their running sum at the run's
+# nominal size, rounded down, from the run's first glyph.
+[quirks.ScaledSteps]
+value = "NominalSum"
+
+# Before Word 2013 mode, a paragraph with a page break before it keeps only the part of its
+# space before that is larger than the space after of the paragraph before the break, as at the
+# top of a section that starts a new page.
+[quirks.PageBreakBeforeSpace]
+value = "AboveSpaceAfter"
+
+# The empty paragraph that ends a section of one column before a continuous section, after a
+# paragraph of its section, shows nothing but keeps its part in the spacing, and after a table
+# keeps its line in mode 15.
+[quirks.ContinuousSectionEnd]
+value = "KeepsSpacesWithoutLine"
+
+# A paragraph's top or bottom border of none with a space keeps the space and draws no line: a
+# bottom border of none with 10 pt puts 10 pt below its group.
+[quirks.NoneBorders]
+value = "KeepSpace"
+
+# The width of a paragraph's, a table's or a cell's border line, w:sz, is cut to whole twips
+# before its lines are taken from it and rounded down to dots: a line of 3 eighths draws 2 dots,
+# and a table border takes the cut width in the rows.
+[quirks.BorderWidthUnit]
+value = "WholeTwips"
+
+# The empty paragraph that ends a section before a new page draws no line of its border, whether
+# it fits on its page or not.
+[quirks.SectionEndBorders]
+value = "Dropped"
+
+# A missing font that nothing stands for gives way to Cambria when the font table has no entry for
+# it or its entry's font class is roman, and to Calibri otherwise, with or without a theme.
+[quirks.MissingFontFallback]
+value = "ByFontTable"
+
+# A missing name of a family that the target has with the suffix of a character set, such as
+# Times New Roman CYR, takes that family; with an entry of the suffix's character set, the characters
+# outside code page 1252 take Calibri, Arial or Cambria Math.
+[quirks.SuffixedFontNames]
+value = "DrawBase"
+
+# A clustered column chart is drawn with each legend place or none, a title or none, a manual
+# layout and a set scale; its plot area comes from the lines and the ascent of its labels' font.
+[quirks.ChartPlotArea]
+value = "FontLines"
+
+# The automatic scale of a chart's value axis takes at most as many major units as its labels'
+# single lines that fit the plot area's height less 10 pt, at least one and at most ten.
+[quirks.ChartAxisRoom]
+value = "LabelLines"
+
+# A drawn clustered column chart draws the data labels that show its series' values at the
+# outer end of the bars: each centered on its bar, in its text box that stands on the bar's end.
+[quirks.ChartDataLabels]
+value = "OuterEnd"
+
+# A chart without a title of its own whose automatic title is not deleted shows none when it has
+# more than one series, one series without a name, or no element that says so; one named series
+# that the chart says is not deleted shows its name.
+[quirks.ChartAutomaticTitle]
+value = "OnlySeriesName"
+
+# A chart of style 2 draws its elements without properties in the style's look: bars in the
+# accents of their place, gridlines, axis lines and the chart area's outline in the theme's first
+# line style in the text color tinted to 75 %, the chart area filled with the background color,
+# and tick marks outside an axis a third of the labels' win ascent long.
+[quirks.ChartStyleLook]
+value = "StyleTwo"
+
+# A chart's own title draws each paragraph, or the cached text of its reference, as one line
+# centered on the frame, the first baseline 7.50 pt, a single line and less the win descent
+# below the frame's top, and each further line a single line lower. The size, bold and face
+# come from the first run, the paragraph's default, the title's own text properties or the
+# chart's text; a title that writes none of them is bold at 10 pt.
+[quirks.ChartTitleText]
+value = "Drawn"
+
+# A chart's own title without text shows the cached name of the chart's only series when it is
+# named, or else "Chart Title", the placeholder of Word's English interface.
+[quirks.ChartTitlePlaceholder]
+value = "English"
+
+# A scatter group of straight lines and markers draws as the line chart of its y values, with
+# its x values on a value axis across the bottom: the automatic scale over the x values, with at
+# most as many units as the frame's width less 22 pt holds at 7.5 advances of the labels' zero,
+# the plot area ending half the last x label left of the line chart's, each x label centered on
+# its value, and each point at its x value's share across.
+[quirks.ChartScatter]
+value = "Drawn"
+
+# A clustered group of horizontal bars is drawn as its column chart twin turned, with its value
+# axis across the bottom as a scatter chart's x axis, its categories from the bottom up and its
+# legend in the reverse order of the series.
+[quirks.ChartHorizontalBars]
+value = "Turned"
+
+# A pie is the largest circle centered in the plot area of a chart without axis labels, cut into
+# its first series' points clockwise from its first slice angle, each as wide as its share.
+[quirks.ChartPies]
+value = "Inscribed"
+
+# The plot area of a 3-D pie is one picture of pixels: the pie in perspective at the view's
+# tilt, a quarter of its radius thick, as large as it fits the picture.
+[quirks.ChartPies3D]
+value = "Picture"
+
+# A shape's outer shadow of its size, blurred or below opaque, is one picture of pixels before
+# the shape, at 200 pixels per inch or a whole part of it; an opaque sharp one is the shape's
+# paths moved.
+[quirks.ShapeShadows]
+value = "Picture"
+
+# A picture's outer shadow of its size is the shadow of its frame, its box and its line,
+# drawn as a shape's shadow.
+[quirks.PictureShadows]
+value = "Frame"
+
+# A picture fits its drawn size's aspect (`pic:spPr/a:xfrm/a:ext`) inside its frame (`wp:extent`)
+# cut to whole twips from the frame's top left corner; its line, shadow and rotation follow that
+# fitted box.
+[quirks.PictureAspect]
+value = "DrawnExtent"
+
+# The shadow of a run's text takes (size / 72 pt)^0.7 of its blur radius and distance, and
+# grows its line's ascent by the scaled blur less the scaled offset down and its descent by the
+# scaled blur plus that offset.
+[quirks.TextShadows]
+value = "Scaled"
+
+# A picture is drawn rotated by its angle about the centre of its box, the frame turned by the
+# nearest whole quarter turn: from 45° to below 135° after a half turn, the frame with its width
+# and height swapped. The box with the effect extent is the room on the line and the wrap box.
+[quirks.PictureTurns]
+value = "SwappedBox"
+
+# An inline picture that reaches past its line shows nothing above or below its line's box, with
+# the line's space before and after, outside a text box or a frame.
+[quirks.InlinePictureClip]
+value = "LineBox"
+
+# A chart of lines or of scatter points paints the line of its axis across the bottom before
+# its series' lines and markers, so that a line at the axis' lowest value covers it.
+[quirks.ChartAxisOrder]
+value = "BeforeLines"
+
+# A smoothed series of a line chart or a scatter chart is drawn by cubic Bézier curves through
+# its points, with tangents of a sixth of the neighbors' difference, a third at the ends.
+[quirks.ChartSmoothLines]
+value = "Curves"
+
+# A series line that leaves out its cap, its join or its width takes the chart style's: round
+# caps, round joins and the style's width. A preset dash is drawn in widths of the line, each
+# dash one width shorter and each gap one width longer, with round caps.
+[quirks.ChartLineStrokes]
+value = "StyleRound"
+
+# A marker part that the markup leaves out is the chart style's: the style's symbol of the
+# series, the series' color for a fill or an outline, the theme's first line style for an
+# outline's width. An outline of a:noFill is not painted.
+[quirks.ChartMarkerLooks]
+value = "StyleParts"
+
+# A deleted value axis draws no labels, no line and no tick marks, and gridlines only where
+# they are written; the plot area keeps its scale, top and bottom and takes the labels' room:
+# columns and lines start it 11 pt inside the frame, horizontal bars end it there at the right
+# and lose the band of labels below it.
+[quirks.ChartDeletedAxis]
+value = "PlotRoom"
+
+# Category labels at the value axis' lowest value stand below the plot area wherever the
+# category axis crosses.
+[quirks.ChartLowLabels]
+value = "BelowPlot"
+
+# An axis title of one line at the automatic place takes its win line and 9 pt from its side of
+# the plot area: the value axis' title reads upward near the frame's left edge, and the
+# category axis' title stands upright near its bottom.
+[quirks.ChartAxisTitles]
+value = "BesidePlot"
+
+# A blank value of a chart of columns, horizontal bars, lines or a pie is drawn as the chart's
+# c:dispBlanksAs says: a gap, where the other bars, slices and points keep their places, or the
+# value zero, also without the element; a category without a text has an empty label.
+[quirks.ChartBlankPoints]
+value = "AsDisplayed"
+
+# Stacked and 100%-stacked bar and column charts stack positive values away from zero and
+# negative values on the negative side using c:gapWidth and c:overlap; 100%-stacked charts
+# divide by each category's sum of magnitudes and cap the automatic axis at 100% and -100%;
+# horizontal stacked bars keep the forward series order in the legend; and default or ctr
+# value data labels are centered in each bar segment.
+[quirks.ChartStackedBars]
+value = "Stacked"
+
+# Pulled-out slices of 2-D and 3-D pies are drawn: per-point c:explosion overrides series-level
+# c:explosion (including 0); 2-D pies shrink radius by the series explosion alone and shift each
+# slice and its data label by r * (e_i / 100) along its bisector; 3-D pies scale slice radius and
+# thickness by 1 / (1 + e_max / 100) about their midplane and shift each slice by r * (e_i / 100).
+[quirks.ChartPieExplosion]
+value = "PulledOut"
+
+# Multi-series bar and column charts ignore omitted/on c:varyColors and take style colors by
+# series; single-series bare bar and column charts with omitted/on c:varyColors vary each bar
+# by point fill or category style color and list categories in forward order in the legend.
+[quirks.ChartBarVaryColors]
+value = "Varied"
+
+# Doughnut charts (c:doughnutChart) inscribe their outer circle in the plot box (or manual layout
+# box), shrink the automatic outer radius when data labels are shown, cut a hole of c:holeSize
+# percent (0 when omitted), split the band into equal concentric rings (series 0 innermost), and
+# center data labels at each ring's midpoint along the slice bisector.
+[quirks.ChartDoughnuts]
+value = "Annulus"
+
+# Shared-axis column + line combination charts draw columns then lines over one shared value axis,
+# index bare style-2 colors by c:idx across the combined series count, and draw wide bar legend
+# keys (CHART_LINE_KEY_STROKE wide) beside line keys in group order.
+[quirks.ChartComboCharts]
+value = "SharedAxes"
+
+# Explicit axis crossings: catAx crosses/crossesAt places the category axis and bar baseline along
+# the value axis (clamped to [low, high]); valAx autoZero/min/crossesAt<=1 keeps valAx at start.
+[quirks.ChartAxisCrossings]
+value = "Set"
+
+# A chart label writes its value as its number format code says, rounded half away from zero
+# after 15 significant digits, with the machine's separators whatever the chart's language;
+# General writes at most 11 characters.
+[quirks.ChartLabelFormats]
+value = "Codes"
+
+# A line chart's series lines show only inside the clip of a scatter chart's lines.
+[quirks.ChartLineClip]
+value = "PlotArea"
+
+# An inline DrawingML drawing takes its height on its line, its extent's height and its effect
+# extent above and below it, cut to whole twips, toward zero: a header picture of 940.4079 twips
+# takes 940 twips.
+[quirks.InlineRoom]
+value = "WholeTwips"
+
+# The text of a text box shows only inside the inner edges of its outline across and its
+# text area down.
+[quirks.TextBoxClip]
+value = "InsideOutline"
+
+# The text of a text box takes one column across the box's text area, whatever the columns
+# of the section that holds its anchor.
+[quirks.TextBoxColumns]
+value = "OneColumn"
+
+# A drawing placed down from its line counts from the top of the line that holds its anchor,
+# and from the paragraph's top on the first line.
+[quirks.FromLine]
+value = "LineTop"
+
+# Word for Windows cuts what a table cell draws at one rectangle on the inner edges of the
+# cell's lines.
+[quirks.CellClip]
+value = "InsideLines"
+
+# Word for Windows keeps a floating drawing that wraps text inside its table cell, between the
+# inner edges of the cell's side lines and not above its text top, and puts one aligned down
+# from the margins in a cell at the cell's text top.
+[quirks.CellDrawingBounds]
+value = "InsideCell"
+
+# Word for Windows fills a table cell between its side lines on whole dots: each edge lies half
+# the width of the cell's own border, in whole twips rounded down, inside the place from which
+# the line there is centered, and at that place on a side without a border of its own.
+[quirks.CellFillSides]
+value = "InsideLines"
+
+# Word for Windows puts a table cell's fill top and bottom on whole dots: each is the place of
+# the exact fill moved to the nearest dot, so that it lies on the drawn edge of the line beside
+# it or a whole number of dots from it.
+[quirks.CellFillRows]
+value = "WholeDots"
+
+# Word for Windows paints the band of a filled cell's top margin from the drawn lower edge of
+# the cell's top line down to the nearest dot of the line's top plus its width plus the margin,
+# also for a margin of 0, where the band is the dot that the line's width loses.
+[quirks.CellTopBand]
+value = "FromLineEdge"
+
+# The text of a cell of a table with cell spacing starts after the whole left line of the
+# cell's own box and ends before its whole right line, inside the cell margins.
+[quirks.SpacedCellText]
+value = "InsideLines"
+
+# A column of a table of fixed layout with cell spacing, also of zero, whose cell gives a width
+# in twips is that width plus twice the spacing, and once more at the table's first and last
+# column.
+[quirks.SpacedColumns]
+value = "CellWidths"
+
+# Each page's part of a table with cell spacing has the table's outline as a table of its own:
+# the table's top line at a page's top with the boxes one spacing below it, the table's bottom
+# line one spacing below the last boxes at a page's foot, and a row that splits keeps its
+# boxes' bottom lines and the spacing below its part on each page.
+[quirks.SpacedTableBreaks]
+value = "AroundPagePart"
+
+# The columns of a table of automatic layout whose saved grid disagrees with its cells take the
+# cells' widths in twips when each cell's widest word, with the paragraph indents and the cell
+# margins, fits the columns that it spans, no cell holds a table, and the widths fit the room from the table's start to the text column's
+# right edge, less half the last cell's right line from mode 15, and with its right margin before.
+[quirks.AutofitGrid]
+value = "FittingCells"
+
+# Word for Windows gives the side lines of a table style's region to the region's cells as one
+# block: a cell takes the region's line of a side only where the cell across it is outside the
+# region, and else the region's line between rows or columns. Word draws no
+# line between the cells of a header row whose region sets left and right lines.
+[quirks.StyleRegionBorders]
+value = "Blocks"
+
+# A paragraph of automatic spacing at or above single spacing outside table cells holds its top
+# border's width and space in its first line's box as space before, and its bottom border's
+# space and width in its last line's box as space after.
+[quirks.BorderSpace]
+value = "Held"
+
+# A paragraph's top border line in the body that the rounded text edge does not place, above a
+# first line of exact or multiple spacing, lies from the start of the content below it: that place rounded up to a dot, less the
+# border's space and each of its lines and gaps rounded down to whole dots.
+[quirks.TopBorderPlace]
+value = "FromContentStart"
+
+# The top and bottom border lines of a paragraph of single or at-least spacing lie from the
+# rounded text edge, in every story: the paragraph's outer edge rounded to the nearest dot, and
+# the text edge whole dots inside it, never less than the line's ascent and descent, each
+# rounded to the nearest dot, need.
+[quirks.BorderTextEdge]
+value = "Rounded"
+
+# The top border line of a paragraph of automatic multiple spacing lies from the rounded text
+# edge, with the first term of the room of BorderTextEdge alone.
+[quirks.MultipleTopBorder]
+value = "FromTextEdge"
+
+# The bottom border line of a paragraph of automatic multiple spacing above single spacing lies
+# from the rounded text edge of BorderTextEdge, with the part that the spacing adds below the
+# text in both terms of its room.
+[quirks.MultipleBottomBorder]
+value = "FromTextEdge"
+
+# The space after that follows a paragraph of single or at-least spacing joins its border's space
+# and width in the place of its bottom line from the rounded text edge.
+[quirks.BottomBorderSpaceAfter]
+value = "Joined"
+
+# A paragraph takes each side of its border from the nearest level that names it: its own
+# w:pBdr, its style or a style that one is based on; a side of nil or none hides the sides below.
+[quirks.BorderSides]
+value = "EachSide"
+
+# Between each two paragraphs of a group with equal borders that have a w:between side, its line
+# lies one space below the upper paragraph and one space above the lower one, and the step
+# between their lines grows by the line's width and twice its space, on top of the group's
+# spacing; the line runs between the ends of a top or bottom line.
+[quirks.BetweenBorders]
+value = "Drawn"
+
+# The further lines of a paragraph's bottom border of a style with more than one line lie stacked
+# from its first line's top, each line and each gap rounded down to whole dots, at least one dot.
+[quirks.BottomBorderParts]
+value = "Stacked"
+
+# A shaded body paragraph's fill, outside table cells, stops at the inner edges of its own top
+# and bottom lines as drawn, and fills the borders' spaces.
+[quirks.FillAtLines]
+value = "Inside"
+
+# The box of a line in a table cell holds the space after that follows it, as outside cells.
+[quirks.CellSpaceAfter]
+value = "Held"
+
+# The box of a line of at-least spacing holds the space after that follows it, as the box of a
+# line of automatic spacing does: with the minimum's extra above the text where the minimum sets
+# the line's height, and as a line of single spacing where the minimum is at most its single line.
+[quirks.AtLeastSpaceAfter]
+value = "Held"
+
+# On a centered line of automatic single spacing, the middles of the pieces' win lines lie on one
+# line, the highest win top stays at the line's highest win top, and the line ends at the lowest
+# win bottom of its text.
+[quirks.CenteredLine]
+value = "MiddlesShared"
+
+# A centered line of multiple spacing above single spacing of one face puts the middle of its win
+# line where its box's parts round, and its baseline half its pixel line below that middle.
+[quirks.CenteredMultiple]
+value = "MiddleRounded"
+
+[quirks.SoftBreakLine]
+value = "OptionFollowed"
+
+# Where the compatibility option asks for it, automatic paragraph spacing is 5 pt above and
+# 10 pt below.
+[quirks.FixedAutoSpacing]
+value = "OptionFollowed"
+
+[quirks.CellEndListSpace]
+value = "Kept"
+
+# The side of a check box's square is its cell less three strokes and one device dot.
+[quirks.CheckBoxSide]
+value = "ThreeStrokesAndDot"
+
+# A paragraph's list level reads as its value modulo 256 through a table: 0 to 8 that level,
+# 9 to 12 no number, 13 and 14 level 8, 15 level 0 and 16 to 255 level 8.
+[quirks.ListLevelReading]
+value = "ByOctet"
+
+# Of two normal notes of one number in a part, the first one stays.
+[quirks.RepeatedNoteId]
+value = "FirstStays"
+
+# The written separator that the settings list keeps the space after its last paragraph above
+# the footnotes; the separator that Word draws itself keeps none.
+[quirks.SeparatorSpaceAfter]
+value = "Kept"
+
+[quirks.RestartSide]
+value = "PreviousNumber"
+
+# A line meets a tight or through wrap's polygon by its outline on the line's band.
+[quirks.PolygonWrap]
+value = "Outline"
+
+# A step that brings a blocked line's top exactly to the wrap's bottom still meets the wrap.
+[quirks.StepEnd]
+value = "PastBottom"
+
+# A line of automatic multiple spacing above single meets the outline of a tight or through wrap
+# over its single line from its top, without the extra below its text.
+[quirks.LineWrapBand]
+value = "SingleLine"
+
+# The footnote separator that Word draws itself has no space before or after and single lines,
+# whatever Normal and the document defaults give; it takes their indent and run size.
+[quirks.OwnSeparatorSpacing]
+value = "Plain"
+
+# Widow control counts a paragraph's lines as the drawings beside it break them: when only the
+# last line would go to the next page, the line before it goes too, once.
+[quirks.WidowForecast]
+value = "AsWrapped"
+
+# The columns of a section that starts on an earlier page and ends at a continuous section
+# break are balanced on its last page, by the rule of a section on one page.
+[quirks.LastPageBalance]
+value = "LastPage"
+
+# A paragraph that goes on at the top of a column whose top is the top of the page has no
+# space before there, as at the top of a page; below other text of the page it keeps it.
+[quirks.ColumnTopSpace]
+value = "GoesAtPageTop"
+
+# At the top of a page, a table whose rows all go leaves the paragraph after it no space before
+# in a document of a mode below 15, as a page break does; from mode 15 the table is not there for
+# that paragraph.
+[quirks.DeletedTableTop]
+value = "ByMode"
+
+# The last line of a paragraph with a bottom border stays at a page's foot only when its text and
+# the border's space and width fit above the end of the body.
+[quirks.FootBorderRoom]
+value = "Fits"
+
+# The inks of every JPEG picture of four components, CMYK or YCCK, with or without a
+# profile, convert through the ink table; the profile and its header's intent change nothing.
+[quirks.FourComponentInks]
+value = "ThroughInkTable"
+
+# Text after a tab to a right, center or decimal stop, wherever the stop lies, keeps its place
+# when it ends inside its limit, and otherwise moves left to end at the limit, never left of the
+# tab; it stays on the line. The limit is the end of the text area for a stop between the line's
+# end and the area's end, beside a right indent, and the line's end otherwise.
+[quirks.AlignedTabOverrun]
+value = "EndsAtAreaEnd"
+
+# A footnote reference's mark is text of its word: no line breaks between it and a closing
+# parenthesis after it.
+[quirks.NoteReferenceBreak]
+value = "AsText"
+
+# A page or column break in a table cell does nothing: the text on its two sides stays on one
+# line, and a paragraph that holds only breaks keeps one empty line.
+[quirks.CellBreak]
+value = "Ignored"
+
+# A STYLEREF field in a header or footer shows a no-break space of the text that it takes from
+# the page as a plain space, where a line may break.
+[quirks.StyleRefNoBreakSpace]
+value = "Plain"
+
+# A STYLEREF field in a header or footer leaves out the spaces at the end of the paragraph that
+# it shows.
+[quirks.StyleRefTrailingSpaces]
+value = "Dropped"
+
+# The glyph places of a centered or right-aligned line count from its exact start at its indent,
+# so that the text after a tab lands on the dot of the stop's exact place before the line moves.
+[quirks.AlignedLineSegments]
+value = "FromExactStart"
+
+# A centered or right-aligned line that ends with a tab that no glyph follows, such as the tab
+# after the label of an empty list paragraph, ends at the dot where a glyph after the tab would
+# lie, and moves as other such lines.
+[quirks.AlignedTabEnd]
+value = "StopDot"
+
+# A tab to a custom left stop past the line's end starts the next line when its line holds
+# something, and ends at the line's end.
+[quirks.LeftStopPastEnd]
+value = "ToLineEnd"
+
+# A paragraph that starts with a page break and holds text after it starts its first line after
+# the break: there it takes the first-line indent or the hanging start, and the list label.
+[quirks.LeadingPageBreak]
+value = "AfterBreak"
+
+# Word for Windows lays out an en space with the advance of the font's en dash and an em space
+# with that of its em dash, in the layout and in the device's steps.
+[quirks.FixedSpaceWidths]
+value = "DashWidths"
+
+# With the compatibility option `w:wpJustification` and a mode that does not shrink the spaces
+# of justified lines, a justified line takes a word while it runs past its width by at most
+# 3.75% of its natural width, and narrows its characters to fit.
+[quirks.WordPerfectJustification]
+value = "ShrinksLine"
+
+# Below compatibility mode 15, a justified line of a paragraph aligned `lowKashida` lengthens one
+# joint of each of its last words that can take a kashida, as many as the tatweels' advances on
+# the device fit into the line's room on the device.
+[quirks.KashidaJustification]
+value = "LastWords"
+
+# From compatibility mode 15, a justified line of a paragraph aligned `lowKashida` lengthens each
+# joint after a seen, sheen, sad or dad, all by one width up to three widths of a space, then the
+# joints before an alef or a heh that ends a joined group, each by three times what a space widens.
+[quirks.SeenKashidas]
+value = "SeenAndFinalJoints"
+
+# A named bookmark's start between two runs with the same properties leaves them one measured
+# text.
+[quirks.BookmarkText]
+value = "Joins"
+
+# A field takes its marks, its code and its result in the text buffers, a HYPERLINK field one
+# character more, and a hyperlink what the HYPERLINK field that Word makes of it takes.
+[quirks.FieldBuffer]
+value = "MarksAndCode"
+
+# A comment's reference takes a mark of one character in the text buffers, as a footnote's
+# reference does; the marks of its range take nothing.
+[quirks.CommentBuffer]
+value = "ReferenceMark"
+
+# A revision ID of zero (w:rsidR or w:rsidRPr of 00000000) is no ID: a run with it beside a run
+# without that ID continues the text object.
+[quirks.ZeroRevision]
+value = "NoId"
+
+# The first drawn glyph after deleted text that the target accepts starts a text object.
+[quirks.RemovedTextObjects]
+value = "StartsObject"
+
+# A content control's edges start text objects: its content's first drawn glyph and the first
+# drawn glyph after it.
+[quirks.ControlObjects]
+value = "StartsObject"
+
+# The insertions of one author are one revision when their dates lie in the same minute.
+[quirks.InsertionRevision]
+value = "AuthorAndMinute"
+
+# Each kind of underline and the double line through the text in its own form; the waves single.
+[quirks.UnderlineForms]
+value = "ByKind"
+
+# A picture's single solid line wholly outside its box, its outer corners round.
+[quirks.PictureLinePlace]
+value = "Outside"
+
+# The baseline of a top-aligned line of metafile text below its top by the face's pixel ascent at
+# the font's size in whole logical units.
+[quirks.MetafileTopAscent]
+value = "LogicalPixels"
+
+# Labels, page numbers and note numbers in each number format's own signs, such as East
+# Asian numerals, with the format's limits and cycles.
+[quirks.NumberForms]
+value = "Signs"
+
+# A paragraph whose `w:pStyle` names a character, table or numbering style, or an ID that the
+# styles part does not define, takes the default paragraph style.
+[quirks.ParagraphStyleReference]
+value = "ParagraphStyle"
+
+# An inline VML shape without a picture, a line or a horizontal rule, with or without an anchor
+# lock, is drawn at its CSS size in the nearest twip and takes as its room the larger of that and its size in the nearest whole
+# pixel of 96 dots an inch, across and down.
+[quirks.InlineVmlSize]
+value = "PixelRoom"
+
+# An upright, uncropped inline VML picture of a PNG, JPEG or EMF image, outside an embedded
+# object, is drawn at, and takes as its room, its image's natural size times a scale in whole
+# thousandths of its CSS size in the nearest twip, across and down; a picture of another image,
+# and the preview of an embedded object, keep their CSS size.
+[quirks.VmlPictureRoom]
+value = "NaturalScale"
+
+# An upright, uncropped preview of an embedded object whose object gives its original size
+# (w:dxaOrig, w:dyaOrig) is drawn at, and takes as its room, that size times a scale in whole
+# thousandths of its CSS size in the nearest twip, across and down; a preview without one keeps
+# its CSS size.
+[quirks.VmlPreviewRoom]
+value = "OriginalScale"
+
+# A floating VML shape of the type 136 with a text path, a watermark, draws its string as one
+# filled path for each letter, stretched across its box with the em as tall as the box and
+# turned about its center; an alignment aligns the box that holds the turned letters and the
+# shape's box turned by the nearest quarter turn.
+[quirks.VmlTextPath]
+value = "InkAligned"
+
+# A floating drawing of a header or a footer that counts from the margins counts from the area
+# of the page's body: below a header and above a footer that reach past the margins, and above
+# the page's footnotes.
+[quirks.StoryMarginArea]
+value = "BodyArea"
+
+# A page of a section with vertical alignment that holds footnotes keeps its body at the top
+# margin; the section's other pages are aligned.
+[quirks.AlignmentWithNotes]
+value = "TopWithNotes"
+
+# A `SAVEDATE` or `PRINTDATE` field without a date picture shows the date and time of the save
+# or print, such as `11/25/2026 9:18:00 PM`, in whole minutes.
+[quirks.SavedDateWithoutPicture]
+value = "DateAndTime"
+
+# A DOCPROPERTY field that shows a custom date property, stored in UTC, shows its date in the
+# time zone of the machine at midnight, and without a date picture as d/M/yyyy.
+[quirks.PropertyDateZone]
+value = "LocalDate"
+
+# The format characters U+200B to U+200F, U+202A to U+202E and U+FEFF take no room, draw nothing
+# and do not size their line. The word joiner and the invisible operators, U+2060 to U+2064,
+# take their font's glyph with its advance, and size the line. A variation selector joins the
+# character before it in its paragraph, with no room and no ink while its run sizes the line,
+# and as the paragraph's first character it draws its font's missing glyph.
+[quirks.InvisibleCharacters]
+value = "OperatorsDrawnSelectorsJoined"

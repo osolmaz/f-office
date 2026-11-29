@@ -1,0 +1,2491 @@
+//! Fonts for runs, and measuring text into glyphs.
+
+use std::borrow::Cow;
+
+use f_office_fonts::{
+    FamilyName, FontId, OutlineError, ShapeFailure, ShapeRequest, ShapedGlyph, ShapedScript,
+};
+use f_office_units::Length;
+
+use crate::character_class::{CharacterClass, in_code_page_1252};
+use crate::props::{BidiLanguageClass, EastAsianScript, FontRef, RunProps};
+use crate::styles::{
+    EastAsianCharset, EntryScript, FontClass, FontEntry, FontTable, PunctuationKerning,
+    SpaceBalance, Theme,
+};
+use crate::{ChosenFace, Fonts};
+
+/// The font that text falls back to when neither its font nor the theme font is available.
+const LAST_RESORT: FamilyName = FamilyName::from_static("Times New Roman");
+
+/// The font that Word draws instead of a missing font in a document with a theme, whatever
+/// the theme's minor font is.
+const MISSING_WITH_THEME: FamilyName = FamilyName::from_static("Calibri");
+
+/// The font that Word draws instead of a missing font in a document without a theme.
+const MISSING_WITHOUT_THEME: FamilyName = FamilyName::from_static("Cambria");
+
+/// The font that Word draws complex script text with, such as Arabic and Hebrew, when the
+/// run's complex script font is missing, where the target draws it with Arial.
+const MISSING_COMPLEX: FamilyName = FamilyName::from_static("Arial");
+
+/// The font that Word draws complex script text with when the run's complex script font is
+/// missing and has no font table entry that counts, or one of the class `roman` that names no
+/// Arabic script, where the target decides by the entry.
+const MISSING_COMPLEX_SERIF: FamilyName = FamilyName::from_static("Times New Roman");
+
+/// The font that Word draws complex script text with when the run's complex script font is
+/// missing and its font table entry of the class `roman` names the Arabic script, where the
+/// target decides by the entry.
+const MISSING_COMPLEX_ARABIC_SERIF: FamilyName = FamilyName::from_static("Sakkal Majalla");
+
+/// The font that Word draws complex script text with when the run's complex script font is
+/// missing and its font table entry of another class than `roman` names no complex script,
+/// where the target decides by the entry.
+const MISSING_COMPLEX_UNNAMED: FamilyName = FamilyName::from_static("Calibri");
+
+/// The font that Word draws East Asian text with when the run's East Asian font is missing,
+/// and the font of the character set GB 2312.
+const MISSING_EAST_ASIAN: FamilyName = FamilyName::from_static("Microsoft YaHei");
+
+/// The font of an East Asian theme font that the theme leaves without a typeface, in a document
+/// whose settings name no East Asian language, where the target takes the settings' script.
+const UNNAMED_THEME_EAST_ASIAN: &str = "MS Mincho";
+
+/// The script by which a shaper resolves an East Asian theme font with an empty typeface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeScript {
+    /// The theme's font of this script; no family for `None`.
+    Of(Option<EastAsianScript>),
+    /// [`UNNAMED_THEME_EAST_ASIAN`].
+    Unnamed,
+}
+
+/// A class of the characters that leave the face of a run that splits by the character set of
+/// its suffixed font name: the characters of the class that code page 1252
+/// lacks take the class's font.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitClass {
+    /// Letters, which take Calibri.
+    Letter,
+    /// General Punctuation, which takes Arial.
+    Punctuation,
+    /// Letterlike Symbols, such as the numero sign, which take Cambria Math.
+    Symbol,
+}
+
+impl SplitClass {
+    /// The class of a character that leaves a split run's face, or `None` for a character
+    /// that keeps it: one of code page 1252, or of no class.
+    fn of(ch: char) -> Option<Self> {
+        if in_code_page_1252(ch) {
+            return None;
+        }
+        [Self::Letter, Self::Punctuation, Self::Symbol]
+            .into_iter()
+            .find(|class| class.characters().contains(ch))
+    }
+
+    /// The characters of the class.
+    const fn characters(self) -> CharacterClass {
+        match self {
+            Self::Letter => CharacterClass::SplitLetter,
+            Self::Punctuation => CharacterClass::SplitPunctuation,
+            Self::Symbol => CharacterClass::SplitSymbol,
+        }
+    }
+
+    /// The font that the class's characters take.
+    const fn family(self) -> FamilyName {
+        match self {
+            Self::Letter => FamilyName::from_static("Calibri"),
+            Self::Punctuation => FamilyName::from_static("Arial"),
+            Self::Symbol => FamilyName::from_static("Cambria Math"),
+        }
+    }
+}
+
+/// The name under which a missing font with a Big5 entry gives the font of GB 2312 in place of
+/// the font of Big5.
+const BIG5_YAHEI_NAME: FamilyName = FamilyName::from_static("標楷體");
+
+/// The font that Word draws both the East Asian and the Latin text of a missing font with
+/// when the font's entry in the font table names an East Asian character set.
+fn charset_stand_in(name: &FamilyName, charset: EastAsianCharset) -> FamilyName {
+    match charset {
+        EastAsianCharset::Big5 if *name == BIG5_YAHEI_NAME => MISSING_EAST_ASIAN,
+        EastAsianCharset::Big5 => FamilyName::from_static("Microsoft JhengHei"),
+        EastAsianCharset::Gb2312 => MISSING_EAST_ASIAN,
+        EastAsianCharset::ShiftJis => FamilyName::from_static("Yu Gothic"),
+        EastAsianCharset::Hangul => FamilyName::from_static("Malgun Gothic"),
+    }
+}
+
+/// The script of the text that a face is chosen for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Script {
+    /// Latin and other text that takes the run's ASCII or other font.
+    Latin,
+    /// Complex script text, such as Arabic and Hebrew, and the text of a right-to-left run.
+    Complex,
+    /// East Asian text.
+    EastAsian,
+}
+
+/// The Arabic tatweel, the joining stroke that a kashida draws.
+pub(crate) const TATWEEL: char = '\u{0640}';
+
+/// The fonts that Word tries, in order, for an East Asian character that the run's
+/// East Asian font has no glyph for.
+const EAST_ASIAN_GLYPH_FALLBACK: [&str; 3] = ["MS Mincho", "Microsoft JhengHei", "Yu Gothic"];
+
+/// The character that stands for `w:noBreakHyphen`, which looks like a hyphen-minus but never
+/// breaks. It is a private-use character, because Word's PDFs give the element the text of a
+/// hyphen-minus, while a U+2011 in the text of a run keeps its own text.
+pub const NON_BREAKING_HYPHEN: char = '\u{E011}';
+
+/// The character that stands for `w:softHyphen`: a place where a word may break, which shows a
+/// hyphen only when a line ends there. It is a private-use character, because Word draws a
+/// U+00AD in the text of a run as an ordinary character.
+pub const SOFT_HYPHEN: char = '\u{E0AD}';
+
+/// The character that stands for an automatic hyphenation point of a word: a place where the
+/// layout may end a line with a hyphen under the document's automatic hyphenation, which shows
+/// a hyphen only when a line ends there. It is a private-use character, and no text holds it.
+pub const AUTOMATIC_HYPHEN: char = '\u{E0AE}';
+
+/// The character of the hyphen that a line shows where it ends at an automatic hyphenation
+/// point. It draws and reads as a hyphen-minus, but the PDF writer keeps it in the text object
+/// of the letters before it, where it draws a typed hyphen-minus as a text object of its own.
+pub const LINE_END_HYPHEN: char = '\u{E02D}';
+
+/// The glyphs of a run that come right after a format character (U+200B to U+200F, U+202A
+/// to U+202E, U+FEFF), which draws nothing and which the shaper leaves out: their indices in
+/// the glyphs that the shaper pushes. The zero width non-joiner among them stops the joining
+/// of the letters on its two sides first.
+#[derive(Default)]
+struct FormatCharacters(Vec<usize>);
+
+impl FormatCharacters {
+    /// Notes the character `ch` of the run's text, which the shaper looks at while the next
+    /// glyph that it pushes has the index `at`: a format character marks that glyph.
+    fn note(&mut self, ch: Option<char>, at: usize) {
+        if matches!(
+            ch.and_then(script::invisible_kind),
+            Some(script::InvisibleKind::Format)
+        ) {
+            self.0.push(at);
+        }
+    }
+
+    /// Notes the characters `letters`, none of which the shaper draws, while the next glyph
+    /// that it pushes has the index `at`.
+    fn note_all(&mut self, letters: &[char], at: usize) {
+        for &ch in letters {
+            self.note(Some(ch), at);
+        }
+    }
+
+    /// Marks each noted glyph of `out` (`Glyph::left_out_before`).
+    fn mark(self, out: &mut [Glyph]) {
+        for at in self.0 {
+            if let Some(glyph) = out.get_mut(at) {
+                glyph.left_out_before = LeftOutBefore::FormatCharacter;
+            }
+        }
+    }
+}
+
+/// The character that stands for the space after a binary operator or a relation at the top
+/// level of an equation in a line: a place where the line may break. It is a private-use
+/// character, and no text holds it; it shapes as a no-break space of an operator space
+/// ([`SpaceKind::Operator`]).
+pub const OPERATOR_BREAK_SPACE: char = '\u{E0A0}';
+
+/// The letters by which a face counts as holding the letters of a script: alef of the Hebrew
+/// and of the Arabic script.
+const HEBREW_ALEF: char = '\u{5D0}';
+const ARABIC_ALEF: char = '\u{627}';
+
+mod accent;
+mod bar;
+mod decisions;
+mod face;
+mod look;
+mod radical;
+mod script;
+mod script_place;
+mod shadow;
+mod substitute;
+mod symbol_table;
+#[cfg(test)]
+mod tests;
+
+pub use accent::{AccentBase, AccentLengths};
+pub use bar::BarLengths;
+use decisions::Invisible;
+pub(crate) use decisions::StandInLines;
+pub use decisions::{ShaperSettings, SingleLine};
+
+/// Whether `glyph` is a variation selector's, which the shaper writes only for one that opens
+/// its run where the target joins a selector to the character before it: the face's missing
+/// glyph, which the layout makes a mark without width when a character comes before it in
+/// its paragraph.
+pub(crate) fn is_selector(glyph: &Glyph) -> bool {
+    matches!(
+        script::invisible_kind(glyph.ch),
+        Some(script::InvisibleKind::Selector)
+    )
+}
+pub use face::{
+    DrawnShadow, Face, FaceIndex, Faces, FontSide, Glyph, LeftOutBefore, LineSizing, MathFace,
+    MathRoom, RunDirection, RunLines, ShadowForm, ShadowRoom, SpaceKind, Standing, TextPlace,
+};
+use look::{
+    Edges, ScriptMove, ScriptScale, background, color, full_size, hold_math_spaces, kerned,
+    math_ink_below, math_size_and_rise, outline, scale, size_and_rise, spread, superscript_cap,
+};
+pub use radical::RadicalLengths;
+use script::{
+    FaceSlot, HintLanguage, HintedLatin, HintedSet, SymbolFont, complex_script, face_slot,
+    font_side, mirrored, numeric_at, symbol_stand_in, takes_east_asian_face, upper,
+};
+
+/// The faces that a run's text takes, each `None` when the run has no face for it, as
+/// [`Shaper::faces_of`] finds them.
+#[derive(Clone, Copy, Debug)]
+struct RunFaces {
+    /// The face of ASCII characters.
+    ascii: Option<FaceIndex>,
+    /// The face of other characters.
+    other: Option<FaceIndex>,
+    /// The face of ASCII characters at the size of small capitals.
+    small_ascii: Option<FaceIndex>,
+    /// The face of other characters at the size of small capitals.
+    small_other: Option<FaceIndex>,
+    /// The complex script face.
+    complex: Option<FaceIndex>,
+    /// The East Asian face.
+    east_asian: Option<FaceIndex>,
+    /// The face of the digits of a run with `w:rtl`: the ASCII font with the complex script
+    /// size, bold and italic.
+    rtl_digits: Option<FaceIndex>,
+    /// The faces of the characters that leave the run's face when it splits by the character
+    /// set of its suffixed font name, or `None` when it does not split.
+    split: Option<SplitFaces>,
+    /// The characters that the run's East Asian hint moves into the East Asian slot, or `None`
+    /// when it moves none.
+    hinted: Option<HintedSet>,
+}
+
+/// The faces that the characters of each [`SplitClass`] take in a run that splits, each `None`
+/// when the run's text holds no such character or the caller has no face for it, as
+/// [`Shaper::split_faces`] finds them.
+#[derive(Clone, Copy, Debug)]
+struct SplitFaces {
+    /// The face of letters.
+    letter: Option<FaceIndex>,
+    /// The face of General Punctuation.
+    punctuation: Option<FaceIndex>,
+    /// The face of Letterlike Symbols.
+    symbol: Option<FaceIndex>,
+}
+
+impl SplitFaces {
+    /// The face of a character that leaves the run's face, or `None` for one that keeps it.
+    fn face(self, ch: char) -> Option<FaceIndex> {
+        match SplitClass::of(ch)? {
+            SplitClass::Letter => self.letter,
+            SplitClass::Punctuation => self.punctuation,
+            SplitClass::Symbol => self.symbol,
+        }
+    }
+}
+
+impl RunFaces {
+    /// The face of a slot.
+    const fn get(&self, slot: FaceSlot) -> Option<FaceIndex> {
+        match slot {
+            FaceSlot::Ascii => self.ascii,
+            FaceSlot::Other => self.other,
+            FaceSlot::SmallAscii => self.small_ascii,
+            FaceSlot::SmallOther => self.small_other,
+            FaceSlot::Complex => self.complex,
+            FaceSlot::EastAsian => self.east_asian,
+        }
+    }
+}
+
+/// A place that a face of a run's text may come from, as [`Shaper::face_sources`] lists them.
+/// A source borrows the family that the run asks for and the font table's alternate name, so
+/// that a face lookup copies no name that the run or the table already holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FaceSource<'a> {
+    /// The family that the run asks for.
+    Own(Cow<'a, FamilyName>),
+    /// A name that stands for the family that the run asks for: the font table's alternate
+    /// name, the first font of a name that lists fonts, or the family of a suffixed font name
+    /// ([`Fonts::substitute`]).
+    ///
+    /// [`Fonts::substitute`]: crate::Fonts::substitute
+    StandIn(Cow<'a, FamilyName>),
+    /// The target's observed substitute of the missing family that the run asks for
+    /// ([`Fonts::family_substitute`]).
+    ///
+    /// [`Fonts::family_substitute`]: crate::Fonts::family_substitute
+    FamilySubstitute(Cow<'a, FamilyName>),
+    /// A family that Word draws in place of a missing one.
+    Fallback(Cow<'a, FamilyName>),
+}
+
+impl FaceSource<'_> {
+    /// The family that the source names.
+    fn family(&self) -> &FamilyName {
+        match self {
+            Self::Own(family)
+            | Self::StandIn(family)
+            | Self::FamilySubstitute(family)
+            | Self::Fallback(family) => family,
+        }
+    }
+}
+
+/// The font slot of a run's ASCII characters, or of its other characters: each falls back to
+/// the other when the run leaves it out.
+fn font_slot(props: &RunProps, ascii: bool) -> Option<&FontRef> {
+    if ascii {
+        props.font_ascii.as_ref().or(props.font_hansi.as_ref())
+    } else {
+        props.font_hansi.as_ref().or(props.font_ascii.as_ref())
+    }
+}
+
+/// A stretch of characters of one shaped script in a run's text, by character index.
+struct Stretch {
+    range: std::ops::Range<usize>,
+    script: ShapedScript,
+}
+
+/// The stretches of a text whose characters have a shaped script: each is as long as the
+/// characters of one script go on without another character between them.
+fn shaped_stretches(chars: &[char]) -> Vec<Stretch> {
+    let mut stretches: Vec<Stretch> = Vec::new();
+    for (index, &ch) in chars.iter().enumerate() {
+        let Some(script) = ShapedScript::of(ch) else {
+            continue;
+        };
+        match stretches.last_mut() {
+            Some(last) if last.range.end == index && last.script == script => {
+                last.range.end = index + 1;
+            }
+            _ => stretches.push(Stretch {
+                range: index..index + 1,
+                script,
+            }),
+        }
+    }
+    stretches
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The looks at a stretch of a shaped script on this thread: one each time that
+    /// [`Shaper::measure`] asks whether a stretch starts at a character. A test bounds the
+    /// work of a long text by this count, and not by a time.
+    static STRETCH_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a look at a stretch (`STRETCH_LOOKS`). Only a test build keeps the count.
+fn count_stretch_look() {
+    #[cfg(test)]
+    STRETCH_LOOKS.with(|looks| looks.set(looks.get() + 1));
+}
+
+/// The fonts that a shaper drew in another way than the runs ask, for the warnings of a
+/// layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FontNotes {
+    /// Each family that a run asks for, with the font of the face that draws it in its place.
+    pub substituted: std::collections::BTreeSet<(String, FontId)>,
+    /// Each font whose text of a shaped script the caller could not shape, with the cause. Its
+    /// characters have the glyphs of the font's character map.
+    pub unshaped: std::collections::BTreeSet<(FontId, ShapeFailure)>,
+    /// Each font with a glyph whose ink the layout asked for and the caller could not measure,
+    /// with the cause. The layout places that glyph as one without ink.
+    pub ink_not_measured: std::collections::BTreeSet<(FontId, OutlineError)>,
+    /// Each family whose text the layout left out because the caller has no face for it, nor
+    /// for a family that Word draws in its place: the family that the text asks for, `None`
+    /// for text that names no font, with the families tried, in order.
+    pub not_drawn: std::collections::BTreeSet<(Option<String>, Vec<String>)>,
+    /// Each family that the layout looked for a face of and found none, nor of a family that
+    /// Word draws in its place: the family of a paragraph mark, a tab or a line break, which
+    /// then takes no face, or a family of a glyph fallback, which a character that its run's
+    /// font lacks then does not take. The family asked for, `None` where the run names no font,
+    /// with the families tried, in order.
+    pub faceless: std::collections::BTreeSet<(Option<String>, Vec<String>)>,
+}
+
+impl FontNotes {
+    /// Adds the notes of `other`; a note that both hold stays one.
+    pub fn add(&mut self, other: Self) {
+        self.substituted.extend(other.substituted);
+        self.unshaped.extend(other.unshaped);
+        self.ink_not_measured.extend(other.ink_not_measured);
+        self.not_drawn.extend(other.not_drawn);
+        self.faceless.extend(other.faceless);
+    }
+}
+
+/// Chooses faces for runs and measures their text.
+pub struct Shaper<'a> {
+    fonts: &'a dyn Fonts,
+    theme: &'a Theme,
+    table: &'a FontTable,
+    /// Every face used so far, which only [`Self::intern`] adds to.
+    faces: Vec<Face>,
+    /// The index of each face in `faces`, which only [`Self::intern`] adds to.
+    face_indices: std::collections::HashMap<Face, FaceIndex>,
+    /// What the shaper drew in another way than the runs ask, for the warnings of the
+    /// layout. A fork starts with none, and the layout that uses it gives them back to the
+    /// shaper that it forked from ([`Self::add_notes`]). A cell, since the measures of ink
+    /// that note a failure are asked through a shared shaper ([`Self::font_ink`]).
+    notes: std::cell::RefCell<FontNotes>,
+    /// For a glyph of a font, the lowest code point of the Arabic blocks that the font maps
+    /// to it, if any ([`Self::written_char`]).
+    written_chars: std::collections::HashMap<(FontId, u32), Option<char>>,
+    /// The fonts used so far that are the target's own faces: their device widths come from
+    /// their instructions.
+    own_faces: std::collections::HashSet<FontId>,
+    /// What the shaper applies to every run.
+    settings: ShaperSettings,
+    /// Whether the text that the shaper measures is a list label ([`Self::measure_label`]).
+    label: bool,
+}
+
+impl<'a> Shaper<'a> {
+    /// Makes a shaper that applies `settings` to every run.
+    #[must_use]
+    pub fn new(
+        fonts: &'a dyn Fonts,
+        theme: &'a Theme,
+        table: &'a FontTable,
+        settings: &ShaperSettings,
+    ) -> Self {
+        Self {
+            fonts,
+            theme,
+            table,
+            faces: Vec::new(),
+            face_indices: std::collections::HashMap::new(),
+            notes: std::cell::RefCell::default(),
+            written_chars: std::collections::HashMap::new(),
+            own_faces: std::collections::HashSet::new(),
+            settings: *settings,
+            label: false,
+        }
+    }
+
+    /// The largest height above the baseline and the largest depth below it, in pixels and with
+    /// the signs that the font stores, that the `VDMX` table of the font of the face `face`
+    /// gives at `pels` pixels per em, when it has a group for square pixels that lists `pels`.
+    pub(crate) fn pixel_heights(&self, face: FaceIndex, pels: u16) -> Option<(i16, i16)> {
+        let face = self.faces().get(face)?;
+        self.fonts.device_heights(face.font, pels)
+    }
+
+    /// The height above the baseline and the depth below it, both positive and in whole
+    /// pixels, of the face `face` at `pels` pixels per em: its `VDMX` heights there
+    /// ([`Self::pixel_heights`]), or else its win top and descent at that size, each rounded to
+    /// the nearest pixel. `None` for an unknown face.
+    pub(crate) fn whole_pixel_heights(&self, face: FaceIndex, pels: u16) -> Option<(i64, i64)> {
+        let metrics = self.faces().get(face)?.metrics;
+        let em = i64::from(metrics.units_per_em.max(1));
+        let rounded = |font_units: u16| {
+            f_office_units::div_round(i64::from(font_units) * i64::from(pels), em)
+        };
+        Some(self.pixel_heights(face, pels).map_or_else(
+            || (rounded(metrics.script_top), rounded(metrics.descent)),
+            |(y_max, y_min)| (i64::from(y_max), -i64::from(y_min)),
+        ))
+    }
+
+    /// The target's device width of the glyph `glyph` of the face `face` at `per_em` device
+    /// dots per em, in dots, with the glyph's advance at the size `size` in half-EMUs: for the
+    /// target's own face, the width that the face's instructions give in the interpreter's
+    /// device-width mode. Nothing for another face, so
+    /// that it steps by the advance rounded, and nothing in a kerned run that steps without
+    /// device widths.
+    pub(crate) fn device_width(
+        &self,
+        face: FaceIndex,
+        glyph: u32,
+        (size, per_em): (i64, i64),
+    ) -> Option<(i64, i64)> {
+        let face = self.faces().get(face)?;
+        self.settings
+            .kerned_device_width(self.kerned_run(face), Some(()))?;
+        if !self.own_faces.contains(&face.font) {
+            return None;
+        }
+        let ppem = u16::try_from(per_em).ok()?;
+        let width = i64::from(self.fonts.device_width(face.font, glyph, ppem)?);
+        let units = i64::from(self.fonts.advance(face.font, glyph)?);
+        let em = i64::from(face.metrics.units_per_em.max(1));
+        Some((width, f_office_units::div_round(units * size, em)))
+    }
+
+    /// The advance that a glyph's font gives it at its face's size, in half-EMUs, which the
+    /// shaper takes away from a mark: nothing for a glyph whose font gives none.
+    pub(crate) fn own_advance(&self, glyph: &Glyph) -> Option<Length> {
+        let face = self.faces().get(glyph.face)?;
+        let units = i64::from(self.fonts.advance(face.font, glyph.id)?);
+        let em = i64::from(face.metrics.units_per_em.max(1));
+        let scaled = f_office_units::div_round(units * face.size.units(), em);
+        Some(Length::from_units(scaled))
+    }
+
+    /// What rounding takes from a glyph's own advance at its face's size, as a numerator over a
+    /// denominator in half-EMUs: the exact advance that the edge check counts (the font's
+    /// advance in font units at the size, as [`ShaperSettings::counted_advance`] counts it)
+    /// less the advance rounded to whole half-EMUs that the glyph keeps. Nothing for a later
+    /// part of a ligature, which has no advance, or for a glyph whose font gives none.
+    /// Kerning, character spacing and a synthetic bold add to the kept advance in whole
+    /// half-EMUs and take nothing here.
+    pub(crate) fn advance_rounding(&self, glyph: &Glyph) -> Option<(i64, i64)> {
+        let face = self.faces().get(glyph.face).filter(|_| !glyph.part)?;
+        let units = i64::from(self.fonts.advance(face.font, self.width_glyph(glyph))?);
+        let em = i64::from(face.metrics.units_per_em.max(1));
+        let scaled = units * face.size.units();
+        let kept = f_office_units::div_round(scaled, em);
+        let (exact, per) = self.settings.counted_advance((scaled, em));
+        Some((exact - per * kept, per))
+    }
+
+    /// The pair kerning in the advance of `glyph` that the device steps in whole dots on its
+    /// own, as character spacing, in a kerned run that steps so
+    /// (`KernedDeviceWidths::OwnWithKerningOnItsOwn` after `KernedDeviceWidths::in_run`); zero
+    /// elsewhere.
+    pub(crate) fn kerning_on_its_own(&self, glyph: &Glyph) -> Length {
+        let kerned = self
+            .faces()
+            .get(glyph.face)
+            .and_then(|face| self.kerned_run(face));
+        self.settings.kerning_on_its_own(kerned, glyph.kerning)
+    }
+
+    /// Whether the device steps the glyphs of the face `face` by their exact distances
+    /// rounded without the bias: the glyphs of a kerned run that so steps
+    /// (`KernedDeviceWidths::Nearest` after `KernedDeviceWidths::in_run`).
+    pub(crate) fn steps_without_bias(&self, face: FaceIndex) -> bool {
+        let kerned = self
+            .faces()
+            .get(face)
+            .and_then(|face| self.kerned_run(face));
+        self.settings.steps_without_bias(kerned)
+    }
+
+    /// The kerning source of the face `face` of a run that steps as a kerned run and whether it
+    /// steps as a face that stands in for the run's font, which decide how its glyphs step
+    /// ([`ShaperSettings::kerned_device_width`]). Nothing for a run that steps as one without
+    /// kerning ([`ShaperSettings::kerned_steps_of`]).
+    fn kerned_run(&self, face: &Face) -> Option<(f_office_fonts::KerningSource, bool)> {
+        self.settings
+            .kerned_steps_of(face.kerned, face.ligatures, face.standing.font)
+            .map(|stands_in| (self.fonts.kerning_source(face.font), stands_in))
+    }
+
+    /// Whether the spaces next to East Asian text advance half an em.
+    #[must_use]
+    pub fn balances_spaces(&self) -> bool {
+        self.settings.space_balance == SpaceBalance::HalfEm
+    }
+
+    /// Gives a space next to East Asian text half an em of its face as its advance. The space
+    /// keeps its own width for the PDF writer, as a kerned glyph does.
+    pub fn balance_space(&self, glyph: &mut Glyph) {
+        let Some(size) = self.faces().get(glyph.face).map(|face| face.size) else {
+            return;
+        };
+        self.kern_glyph(glyph, size.div_toward_zero(2) - glyph.advance);
+    }
+
+    /// Whether the target draws the shadow of the text of a run with `props`, so that the run
+    /// shows no unsupported shadow: [`ShaperSettings::drawn_shadow`] gives one, whose size
+    /// moves it but does not decide whether it is drawn.
+    pub(crate) fn draws_shadow(&self, props: &RunProps) -> bool {
+        props.shadow.is_some_and(|shadow| {
+            (self.settings)
+                .drawn_shadow(
+                    shadow,
+                    outline(props),
+                    shadow::scaled_run(props),
+                    Length::ZERO,
+                )
+                .is_some()
+        })
+    }
+
+    /// Every face used so far, at the face indices that glyphs and the pieces of lines name.
+    #[must_use]
+    pub fn faces(&self) -> Faces<'_> {
+        Faces(&self.faces)
+    }
+
+    /// Makes another shaper with the same fonts and settings, no faces and no notes yet.
+    #[must_use]
+    pub fn fork(&self) -> Self {
+        Self::new(self.fonts, self.theme, self.table, &self.settings)
+    }
+
+    /// Takes the fonts that this shaper drew in another way than the runs ask, for the warnings
+    /// of the layout, and leaves it none.
+    pub fn take_notes(&mut self) -> FontNotes {
+        std::mem::take(self.notes.get_mut())
+    }
+
+    /// Adds the notes of a fork of this shaper, as when the layout of a story ends.
+    pub fn add_notes(&mut self, notes: FontNotes) {
+        self.notes.get_mut().add(notes);
+    }
+
+    /// The width in whole thousandths of an em that the target's PDF writer writes for a glyph
+    /// of a face, where it differs from the text object's rounding of the glyph's own advance
+    /// ([`crate::grid::TextObject::push_at`]). With `HintedAdvanceAt1000` the writer counts the
+    /// width from the glyph's advance in font units: the bi-level advance at 1000 pixels per
+    /// em, one pixel to the thousandth, or for a face that F-Office cannot hint the advance
+    /// times 1000 over the units per em, a half rounded up. The text object rounds the advance
+    /// kept at the size in whole half-EMUs, which can take the half of a width that ends in
+    /// exactly half a thousandth, such as an odd advance in an em of 2,000 units, so the glyph takes the writer's width where it differs from that rounding or
+    /// from the plain rounding in font units. `None` leaves the text object's rounding of the
+    /// glyph's placed advance, which holds what a synthetic bold, a character scale or East
+    /// Asian spacing adds to it: with `RoundsAdvance`, where the writer's width is that
+    /// rounding, and for a glyph that the font gives no advance.
+    fn written_width(&self, face: &Face, glyph: u32) -> Option<u16> {
+        self.settings.written_width(|| {
+            let thousandths = f_office_units::scale::THOUSANDTHS;
+            let units = i64::from(self.fonts.advance(face.font, glyph)?);
+            let em = i64::from(face.metrics.units_per_em.max(1));
+            let linear = f_office_units::div_round(units * thousandths, em);
+            let ppem = u16::try_from(thousandths).ok()?;
+            let width = self
+                .fonts
+                .bi_level_advance(face.font, glyph, ppem)
+                .map_or(linear, i64::from);
+            let size = face.size.units();
+            let kept = (size > 0)
+                .then(|| f_office_units::div_round(face.scale(units).units() * thousandths, size));
+            Some((linear, width, kept))
+        })
+    }
+
+    /// The advance of a glyph of a font in font units.
+    #[must_use]
+    pub fn font_advance(&self, font: FontId, glyph: u32) -> Option<u16> {
+        self.fonts.advance(font, glyph)
+    }
+
+    /// The lowest and the highest point of a glyph's ink, at the size of its face and from
+    /// the face's baseline, up positive; none for a glyph without ink or without an outline.
+    #[must_use]
+    pub fn ink(&self, glyph: &Glyph) -> Option<(Length, Length)> {
+        let face = self.faces().get(glyph.face)?;
+        let (low, high) = self.font_ink(face.font, glyph.id)?;
+        let em = i64::from(face.metrics.units_per_em.max(1));
+        let at_size = |units: i32| {
+            Length::from_units(f_office_units::div_round(
+                i64::from(units) * face.size.units(),
+                em,
+            ))
+        };
+        Some((at_size(low), at_size(high)))
+    }
+
+    /// The lowest and the highest point of the ink of the glyph `glyph` of the font `font`, in
+    /// font units from the baseline, up positive; none for a glyph without ink. Ink that the
+    /// caller cannot measure counts as none, and the shaper notes the font and the cause for
+    /// the layout's warning.
+    fn font_ink(&self, font: FontId, glyph: u32) -> Option<(i32, i32)> {
+        self.fonts.ink(font, glyph).unwrap_or_else(|cause| {
+            self.notes
+                .borrow_mut()
+                .ink_not_measured
+                .insert((font, cause));
+            None
+        })
+    }
+
+    /// The face `face` with its baseline raised by `by`, or lowered when `by` is negative, as
+    /// a part of a fraction moves away from its bar: a face that takes its line raised or
+    /// lowered with its text moves its line as well.
+    pub fn moved(&mut self, face: FaceIndex, by: Length) -> FaceIndex {
+        let Some(mut moved) = self.faces().get(face).copied() else {
+            return face;
+        };
+        moved.rise += by;
+        if moved.math.in_fraction {
+            moved.raised += by;
+        }
+        self.intern(moved)
+    }
+
+    /// The face `face` raised by `by`, or lowered when it is negative, as [`Self::moved`] moves
+    /// it, as a row of a matrix moves: in a font with a `MATH` table the line gives it the room
+    /// of its ink as drawn, with the font's `MathLeading` at the face's size above it, and not
+    /// the room of its font's lines; in another font the room of its lines moves with it.
+    pub fn lifted(&mut self, face: FaceIndex, by: Length) -> FaceIndex {
+        let Some(mut moved) = self.faces().get(face).copied() else {
+            return face;
+        };
+        moved.rise += by;
+        moved.raised += by;
+        if let Some(limits) = self.fonts.math_limits(moved.font) {
+            moved.math.room = MathRoom::Ink {
+                leading: moved.scale(i64::from(limits.math_leading)),
+            };
+        }
+        self.intern(moved)
+    }
+
+    /// The document's theme.
+    #[must_use]
+    pub fn theme(&self) -> &'a Theme {
+        self.theme
+    }
+
+    /// The font services of the layout.
+    pub(crate) fn fonts(&self) -> &'a dyn Fonts {
+        self.fonts
+    }
+
+    /// Returns the face for ASCII or for other Latin characters of a run.
+    pub fn face(&mut self, props: &RunProps, ascii: bool) -> Option<FaceIndex> {
+        self.face_at(props, ascii, false, Script::Latin)
+    }
+
+    /// Returns the face for the complex script characters of a run: its complex script font,
+    /// size, bold and italic, as every character of a run with complex formatting takes them.
+    /// Where the target's quirk says so, an italic run takes the upright face of its weight
+    /// instead ([`Self::upright_for_language`]).
+    pub fn complex_face(&mut self, props: &RunProps) -> Option<FaceIndex> {
+        let complex = props.complex_script();
+        let face = self.face_at(&complex, true, false, Script::Complex)?;
+        let settings = self.settings;
+        if complex.italic == Some(true)
+            && complex.math != Some(true)
+            && let Some(upright) =
+                settings.complex_upright(|| self.upright_for_language(&complex, face))
+        {
+            return Some(self.slanted(upright));
+        }
+        Some(face)
+    }
+
+    /// The face `face` as an upright face that stands in for an italic one, which the target
+    /// slants as it slants the face of a family without an italic face.
+    fn slanted(&mut self, face: FaceIndex) -> FaceIndex {
+        let Some(&upright) = self.faces().get(face) else {
+            return face;
+        };
+        self.intern(Face {
+            standing: Standing {
+                synthetic_italic: true,
+                ..upright.standing
+            },
+            ..upright
+        })
+    }
+
+    /// The upright face of the same family and weight as `italic`, the italic complex script
+    /// face of a run whose complex script properties are `complex`: when `italic` holds
+    /// letters of a complex script but not the alef of the script of the run's bidi language
+    /// (Arabic when the run and the document defaults name none), and the upright face holds
+    /// it. Otherwise `None`, and the run keeps its italic face.
+    fn upright_for_language(&mut self, complex: &RunProps, italic: FaceIndex) -> Option<FaceIndex> {
+        let letter = if complex.hebrew_language() {
+            HEBREW_ALEF
+        } else {
+            ARABIC_ALEF
+        };
+        let complex_letters =
+            self.has_glyph(italic, HEBREW_ALEF) || self.has_glyph(italic, ARABIC_ALEF);
+        if !complex_letters || self.has_glyph(italic, letter) {
+            return None;
+        }
+        let upright = RunProps {
+            italic: Some(false),
+            ..complex.clone()
+        };
+        let face = self.face_at(&upright, true, false, Script::Complex)?;
+        let family = |shaper: &Self, face: FaceIndex| {
+            let font = shaper.faces().get(face)?.font;
+            shaper.fonts.family_name(font)
+        };
+        (self.has_glyph(face, letter) && family(self, face) == family(self, italic)).then_some(face)
+    }
+
+    /// Notes the face that [`Self::find`] chose for a run when it is a face of another family
+    /// than the run asks for: one that stands in for the family, or one that the caller draws
+    /// the family with. Text that asks for no family gives no note.
+    fn note_substituted(
+        &mut self,
+        slot: Option<&FontRef>,
+        props: &RunProps,
+        (chosen, stand_in): (&ChosenFace, bool),
+    ) {
+        if (stand_in || chosen.stands_in)
+            && let Some(family) = self.asked_family(slot, props)
+        {
+            let family = family.to_owned();
+            self.notes
+                .get_mut()
+                .substituted
+                .insert((family, chosen.font));
+        }
+    }
+
+    /// Returns a face of a run for text of `script`, at 4/5 of its size for small capitals.
+    fn face_at(
+        &mut self,
+        props: &RunProps,
+        ascii: bool,
+        small: bool,
+        script: Script,
+    ) -> Option<FaceIndex> {
+        let slot = font_slot(props, ascii);
+        let (mut chosen, stand_in) = self.find_noted(slot, props, script)?;
+        self.note_substituted(slot, props, (&chosen, stand_in));
+        // A font made for East Asian text gives the lines of its East Asian and Latin text
+        // more room, and not those of its complex script text.
+        if script == Script::Complex {
+            chosen.metrics.east_asian = false;
+        }
+        let font = chosen.font;
+        let heights = |pels| self.fonts.device_heights(font, pels);
+        let dot = self.settings.dot;
+        let room = self.settings.single_line().east_asian_room(&chosen.metrics);
+        let how = self.settings.script_move(
+            || superscript_cap(props, &chosen.metrics),
+            || Edges {
+                metrics: &chosen.metrics,
+                dot,
+                heights: &heights,
+                room,
+            },
+        );
+        // A part of a fraction takes its line at its own size, raised or lowered with its text.
+        let (size, rise, in_fraction) = if let Some(script) = props.math_script {
+            let em = i64::from(chosen.metrics.units_per_em.max(1));
+            let limit = |step, base| self.limit_shift(font, em, step, base);
+            let axis = |ch, size| self.axis_shift(font, em, ch, size);
+            math_size_and_rise(props, script, dot, &limit, &axis)
+        } else {
+            let scale = self
+                .settings
+                .script_scale(|| ScriptScale::of_face(&chosen.metrics, props.vertical));
+            let (size, rise) = size_and_rise(props, how, scale);
+            (size, rise, false)
+        };
+        let (line_size, raised) = if in_fraction {
+            (size, rise)
+        } else {
+            (full_size(props), props.position.unwrap_or(Length::ZERO))
+        };
+        let size = if small {
+            // 4/5 of the size, to the nearest whole half-point.
+            let (part, whole) = crate::params::SMALL_CAPS_SCALE;
+            let step = whole * Length::UNITS_PER_HALF_POINT;
+            let halves = (size.units() * part + step / 2) / step;
+            Length::from_units(halves * Length::UNITS_PER_HALF_POINT)
+        } else {
+            size
+        };
+        let face = Face {
+            font: chosen.font,
+            metrics: chosen.metrics,
+            size,
+            line_size,
+            single_line: self.settings.single_line(),
+            color: color(props),
+            lines: self.settings.run_lines(
+                (props.underline, props.strike),
+                props.changed.unwrap_or(false),
+            ),
+            background: background(props),
+            rise,
+            raised,
+            math: MathFace {
+                in_fraction,
+                large: props
+                    .math_script
+                    .is_some_and(crate::props::MathScript::is_large),
+                script_level: props
+                    .math_script
+                    .filter(|script| script.shifted_at(props.drawn_half_points()))
+                    .and_then(|script| script.style().script_level()),
+                room: self.math_room(
+                    props,
+                    in_fraction,
+                    chosen.font,
+                    i64::from(chosen.metrics.units_per_em.max(1)),
+                ),
+                phantom: props.phantom.unwrap_or(false),
+            },
+            outline: outline(props),
+            effect: props.effect.unwrap_or(false),
+            shadow_room: props.shadow.map_or_else(ShadowRoom::default, |shadow| {
+                self.settings.shadow_room(shadow, line_size)
+            }),
+            shadow: props.shadow.and_then(|shadow| {
+                self.settings.drawn_shadow(
+                    shadow,
+                    outline(props),
+                    shadow::scaled_run(props),
+                    line_size,
+                )
+            }),
+            kerned: kerned(props),
+            ligatures: self.settings.ligatures && props.ligatures.unwrap_or(false),
+            scale: props.scale,
+            standing: Standing {
+                synthetic_bold: chosen.synthetic_bold,
+                synthetic_italic: chosen.synthetic_italic,
+                font: stand_in,
+            },
+        };
+        Some(self.intern(face))
+    }
+
+    /// The faces that a run's text takes: for ASCII and other characters, the same at the
+    /// size of small capitals, for complex script characters, for East Asian characters, and
+    /// for the digits of a run with `w:rtl`. Complex script characters, and every character
+    /// of a right-to-left or complex script run, take the complex script font, size, bold and
+    /// italic; the digits of a run with `w:rtl` take the ASCII font with the complex script
+    /// size, bold and italic, unless the run's bidi language is Hebrew.
+    fn faces_of(&mut self, props: &RunProps, text: &str, small_caps: bool) -> RunFaces {
+        let small = |shaper: &mut Self, ascii| {
+            small_caps
+                .then(|| shaper.face_at(props, ascii, true, Script::Latin))
+                .flatten()
+        };
+        let complex = props.uses_complex_formatting() || text.chars().any(complex_script);
+        let hinted = self.hinted_set(props);
+        let east_asian = text.chars().any(|ch| takes_east_asian_face(ch, hinted));
+        RunFaces {
+            ascii: self.face(props, true),
+            other: self.face(props, false),
+            small_ascii: small(self, true),
+            small_other: small(self, false),
+            complex: complex.then(|| self.complex_face(props)).flatten(),
+            east_asian: east_asian
+                .then(|| self.face_at(&props.east_asian(), true, false, Script::EastAsian))
+                .flatten(),
+            rtl_digits: props
+                .has_digit_face()
+                .then(|| self.face(&props.complex_digits(), true))
+                .flatten(),
+            split: self.split_faces(props, text),
+            hinted,
+        }
+    }
+
+    /// The faces of the characters of a run's text that leave its face when the run splits by
+    /// the character set of its suffixed font name, or `None` when it does
+    /// not split. A run splits on a target where the family of a suffixed font name stands for
+    /// it, when its font for characters outside ASCII is such a name that the caller lacks,
+    /// whose font table entry names the suffix's character set and no alternate, and whose
+    /// family the caller has. Each class's font comes in the run's style.
+    fn split_faces(&mut self, props: &RunProps, text: &str) -> Option<SplitFaces> {
+        if !text.chars().any(|ch| SplitClass::of(ch).is_some()) {
+            return None;
+        }
+        let written = self.asked_family(font_slot(props, false), props)?;
+        let (base, set) = self.settings.suffixed_base(written)?;
+        let name = FamilyName::new(written);
+        let splits = self.table.suffix_charset(&name) == Some(set)
+            && self.table.alternate(&name).is_none()
+            && self.fonts.face(&name, false, false).is_none()
+            && self
+                .fonts
+                .substitute(&FamilyName::new(base), false, false)
+                .is_some();
+        if !splits {
+            return None;
+        }
+        let mut face = |class: SplitClass| {
+            if !text.chars().any(|ch| SplitClass::of(ch) == Some(class)) {
+                return None;
+            }
+            let named = Some(FontRef::Name(class.family().as_str().to_owned()));
+            let other = RunProps {
+                font_ascii: named.clone(),
+                font_hansi: named,
+                ..props.clone()
+            };
+            self.face_at(&other, false, false, Script::Latin)
+        };
+        Some(SplitFaces {
+            letter: face(SplitClass::Letter),
+            punctuation: face(SplitClass::Punctuation),
+            symbol: face(SplitClass::Symbol),
+        })
+    }
+
+    /// Measures the text of a list label into glyphs, as [`Self::measure`] does with the
+    /// substitute faces of labels.
+    pub fn measure_label(&mut self, props: &RunProps, text: &str, out: &mut Vec<Glyph>) {
+        self.label = true;
+        self.measure(props, text, out);
+        self.label = false;
+    }
+
+    /// Measures text into glyphs. Hidden text has no glyphs.
+    pub fn measure(&mut self, props: &RunProps, text: &str, out: &mut Vec<Glyph>) {
+        if props.hidden.unwrap_or(false) {
+            return;
+        }
+        let caps = props.caps.unwrap_or(false);
+        let small_caps = !caps && props.small_caps.unwrap_or(false);
+        let faces = self.faces_of(props, text, small_caps);
+        let all_complex = props.uses_complex_formatting();
+        let right_to_left = props.rtl.unwrap_or(false);
+        let text = mirrored(text, right_to_left);
+        let text = text.as_ref();
+        let start = out.len();
+        let symbol_font = self.symbol_font(props);
+        let chars: Vec<char> = text.chars().collect();
+        // A stretch of characters of a shaped script takes its glyphs from the font's layout
+        // tables; every other character takes the glyph of the font's character map. The
+        // stretches are in the order of the text and do not overlap, so one walk over them
+        // finds the stretch that starts at each character and the end of the one that holds
+        // it: each character looks at one stretch only.
+        let stretches = shaped_stretches(&chars);
+        let mut ahead = stretches.iter().peekable();
+        let mut shaped_end = 0;
+        let mut format_characters = FormatCharacters::default();
+        for (index, &original) in chars.iter().enumerate() {
+            let starts = ahead.next_if(|stretch| {
+                count_stretch_look();
+                stretch.range.start == index
+            });
+            if let Some(stretch) = starts {
+                self.measure_stretch(
+                    &chars,
+                    stretch,
+                    &faces,
+                    props,
+                    (out, &mut format_characters),
+                );
+                shaped_end = stretch.range.end;
+            }
+            if index < shaped_end
+                || self.push_invisible(
+                    &faces,
+                    original,
+                    props,
+                    start,
+                    (out, &mut format_characters),
+                )
+            {
+                continue;
+            }
+            let numeric = numeric_at(&chars, index);
+            // Lower-case letters and spaces are small; capitals, digits and punctuation keep
+            // the full size.
+            let small = small_caps && (original.is_lowercase() || original.is_whitespace());
+            for ch in upper(original, caps || small) {
+                let face = self.char_face(&faces, (ch, small, all_complex, numeric), props);
+                if let Some(mut glyph) = face.and_then(|f| self.glyph(f, ch)) {
+                    glyph.sizing = self.line_sizing(&faces, (ch, small, all_complex), glyph.face);
+                    glyph.ch = self.settings.symbol_text(ch, symbol_font, glyph.id);
+                    if right_to_left {
+                        glyph.ch = self.settings.bracket_text(glyph.ch);
+                    }
+                    out.push(glyph);
+                }
+            }
+        }
+        format_characters.mark(out);
+        self.finish_run(props, out.get_mut(start..).unwrap_or_default());
+    }
+
+    /// Applies the run's direction, optional ligatures and spacing to its measured glyphs.
+    fn finish_run(&self, props: &RunProps, measured: &mut [Glyph]) {
+        // A page number that Word computes has the direction that the reader of fields gives
+        // it, in place of that of its own run.
+        // Such a number keeps its UAX 9 classes with every bidi language.
+        let direction = match props.field_rtl {
+            Some(rtl) => RunDirection::of(rtl, Some(BidiLanguageClass::Unicode)),
+            None => RunDirection::of(props.rtl.unwrap_or(false), props.bidi_class),
+        };
+        let all_complex = props.uses_complex_formatting();
+        let hint = self.hinted_latin(props);
+        // The font of the run's East Asian face, found when a character first asks for it.
+        let mut east_asian: Option<Option<FontId>> = None;
+        for glyph in measured.iter_mut() {
+            glyph.direction = direction;
+            let (ch, face) = (glyph.ch, glyph.face);
+            let has_glyph = |side| match side {
+                FontSide::EastAsian => east_asian
+                    .get_or_insert_with(|| self.east_asian_font(props))
+                    .is_some_and(|font| self.fonts.glyph(font, ch).is_some()),
+                FontSide::Other | FontSide::Open => self.has_glyph(face, ch),
+            };
+            glyph.side = font_side(ch, all_complex, hint, has_glyph);
+        }
+        if props.math == Some(true) {
+            hold_math_spaces(measured);
+            self.size_operator_spaces(measured);
+        }
+        // Character spacing keeps the letters apart.
+        let spaced = props.spacing.is_some_and(|s| s != Length::ZERO);
+        if self.settings.ligatures && props.ligatures.unwrap_or(false) && !spaced {
+            self.join_ligatures(measured);
+        }
+        if kerned(props) {
+            self.kern(measured);
+        }
+        self.correct_italics(measured);
+        self.embolden(measured);
+        self.count_bold_units(measured);
+        scale(measured, props.scale);
+        // On a target that keeps the spacing apart, the PDF writer writes a spaced glyph's own
+        // width and puts the spacing into the adjustment after it, as it does with kerning, and
+        // the glyph carries its spacing for the device's steps.
+        if self.settings.spacing_on_its_own(spaced) == Some(true) {
+            for glyph in measured.iter_mut() {
+                self.keep_own_width(glyph);
+            }
+        }
+        spread(measured, props.spacing, &self.settings);
+    }
+
+    /// Measures a stretch of characters of a shaped script: the glyphs that the font's layout
+    /// tables give for it, in the order of the text, in the face of its first character. A
+    /// space, a digit and a punctuation mark are outside every stretch and take the glyph of
+    /// the font's character map, so a letter does not join over them and no ligature holds
+    /// them. When the caller cannot shape the text, each character takes the glyph of the
+    /// character map, and the shaper keeps the cause.
+    fn measure_stretch(
+        &mut self,
+        chars: &[char],
+        stretch: &Stretch,
+        faces: &RunFaces,
+        props: &RunProps,
+        (out, format_characters): (&mut Vec<Glyph>, &mut FormatCharacters),
+    ) {
+        let letters = chars.get(stretch.range.clone()).unwrap_or_default();
+        let settings = self.settings;
+        let math = props.math == Some(true);
+        let Some(&lead) = letters.iter().find(|&&ch| !settings.leaves_out(ch, math)) else {
+            format_characters.note_all(letters, out.len());
+            return;
+        };
+        let slot = face_slot(lead, false, (props.uses_complex_formatting(), faces.hinted));
+        let Some(face) = faces.get(slot) else {
+            self.note_not_drawn(props, slot);
+            return;
+        };
+        let face = settings
+            .block_substitute(|| {
+                (!self.has_glyph(face, lead))
+                    .then(|| self.block_substitute(face, slot, props, lead))
+                    .flatten()
+            })
+            .unwrap_or(face);
+        let Some(font) = self.faces().get(face).map(|f| f.font) else {
+            return;
+        };
+        let text: String = letters.iter().collect();
+        let request = ShapeRequest {
+            text: &text,
+            script: stretch.script,
+            direction: stretch.script.direction(),
+            language: None,
+        };
+        match self.fonts.shape(font, &request) {
+            Ok(glyphs) => self.push_shaped(face, (&text, &glyphs), math, (out, format_characters)),
+            Err(cause) => {
+                self.notes.get_mut().unshaped.insert((font, cause));
+                for &ch in letters {
+                    format_characters.note(Some(ch), out.len());
+                    if !settings.leaves_out(ch, math) {
+                        out.extend(self.glyph(face, ch));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The lowest code point of the Arabic blocks that the font maps to the glyph `id`, or
+    /// nothing when the font maps none to it: the character that a target with
+    /// `ShapedGlyphText::LowestMappedCharacter` writes for the glyph.
+    fn written_char(&mut self, face: FaceIndex, id: u32) -> Option<char> {
+        let font = self.faces().get(face)?.font;
+        if let Some(&ch) = self.written_chars.get(&(font, id)) {
+            return ch;
+        }
+        let blocks = [
+            '\u{0600}'..='\u{06FF}',
+            '\u{FB50}'..='\u{FDFF}',
+            '\u{FE70}'..='\u{FEFF}',
+        ];
+        let ch = blocks
+            .into_iter()
+            .flatten()
+            .find(|&c| self.fonts.glyph(font, c) == Some(id));
+        self.written_chars.insert((font, id), ch);
+        ch
+    }
+
+    /// Adds the glyphs of a shaped text. The glyphs of one group of characters take the
+    /// group's characters in their order. Where the target writes the lowest character that
+    /// the font maps to a glyph, each glyph writes that character ([`Self::written_char`])
+    /// when there is one; else it writes its own character of the group. A character that has
+    /// no glyph of its own, such as the alef of a lam-alef ligature, becomes a part of the
+    /// glyph before it, unless that glyph is the only one of the group and writes a character
+    /// that the font maps to it: the font's character for the ligature then stands for the
+    /// whole group. A character that
+    /// the shaper does not draw as any other, in text of an equation when `math` holds, adds
+    /// no glyph. `format_characters` gets the index in `out` of the glyph that comes after each
+    /// format character.
+    fn push_shaped(
+        &mut self,
+        face: FaceIndex,
+        (text, glyphs): (&str, &[ShapedGlyph]),
+        math: bool,
+        (out, format_characters): (&mut Vec<Glyph>, &mut FormatCharacters),
+    ) {
+        let settings = self.settings;
+        let mut at = 0;
+        while let Some(first) = glyphs.get(at) {
+            let rest = glyphs.get(at..).unwrap_or_default();
+            let len = rest
+                .iter()
+                .take_while(|g| g.cluster == first.cluster)
+                .count();
+            let end = rest.get(len).map_or(text.len(), |g| g.cluster);
+            let group: Vec<char> = text
+                .get(first.cluster..end)
+                .unwrap_or_default()
+                .chars()
+                .collect();
+            let mut whole = false;
+            for (index, shaped) in rest.iter().take(len).enumerate() {
+                let ch = group.get(index).or(group.last()).copied();
+                format_characters.note(ch, out.len());
+                let Some(ch) = ch.filter(|&ch| !settings.leaves_out(ch, math)) else {
+                    continue;
+                };
+                let written = if settings.writes_lowest_mapped_character() {
+                    self.written_char(face, shaped.glyph)
+                } else {
+                    None
+                };
+                whole = len == 1 && written.is_some();
+                out.extend(self.shaped_glyph(face, written.unwrap_or(ch), shaped));
+            }
+            let parts = if whole { group.len() } else { len };
+            for &ch in group.iter().skip(parts) {
+                format_characters.note(Some(ch), out.len());
+                if settings.leaves_out(ch, math) {
+                    continue;
+                }
+                if let Some(mut part) = self.glyph(face, ch) {
+                    part.part = true;
+                    part.advance = Length::ZERO;
+                    out.push(part);
+                }
+            }
+            at += len.max(1);
+        }
+    }
+
+    /// One glyph of a shaped text for the character `ch`. An advance other than the glyph's
+    /// own is a change after the glyph's own width, as kerning is.
+    fn shaped_glyph(&self, face: FaceIndex, ch: char, shaped: &ShapedGlyph) -> Option<Glyph> {
+        let f = self.faces().get(face)?;
+        let units = self.advance_units(f.font, ch, shaped.glyph);
+        let own = f.scale(i64::from(units));
+        let mut glyph = Glyph {
+            face,
+            ch,
+            id: shaped.glyph,
+            advance: own,
+            offset: (
+                f.scale(i64::from(shaped.offset.0)),
+                f.scale(i64::from(shaped.offset.1)),
+            ),
+            spacing: Length::ZERO,
+            kerning: Length::ZERO,
+            counted: Length::ZERO,
+            written: self.written_width(f, shaped.glyph),
+            part: false,
+            label: false,
+            space: SpaceKind::Free,
+            starts_run: false,
+            left_out_before: LeftOutBefore::Nothing,
+            direction: RunDirection::LeftToRight,
+            side: FontSide::Open,
+            place: TextPlace::default(),
+            sizing: LineSizing::ByFace,
+        };
+        let glyph_units = self.fonts.advance(f.font, shaped.glyph).unwrap_or(0);
+        let advance =
+            f.scale(i64::from(shaped.advance) + i64::from(units) - i64::from(glyph_units));
+        self.kern_glyph(&mut glyph, advance - own);
+        Some(glyph)
+    }
+
+    /// The glyph of `font` whose widths the glyph `id` that draws `ch` takes, in the layout and
+    /// in the device's steps: the glyph itself, or for a space that the target lays out with the
+    /// advance of another character (`ShaperSettings::width_of`), that character's glyph, where
+    /// the font has it.
+    fn width_glyph_of(&self, font: f_office_fonts::FontId, ch: char, id: u32) -> u32 {
+        self.settings
+            .width_of(ch)
+            .and_then(|other| self.fonts.glyph(font, other))
+            .filter(|&other| self.fonts.advance(font, other).is_some())
+            .unwrap_or(id)
+    }
+
+    /// The glyph whose widths the glyph `glyph` takes ([`Self::width_glyph_of`]): its own id
+    /// for a face that the shaper does not know.
+    pub(crate) fn width_glyph(&self, glyph: &Glyph) -> u32 {
+        self.faces().get(glyph.face).map_or(glyph.id, |face| {
+            self.width_glyph_of(face.font, glyph.ch, glyph.id)
+        })
+    }
+
+    /// The advance in font units of the glyph `id` of `font` that draws `ch`, as wide as the
+    /// glyph whose widths it takes ([`Self::width_glyph_of`]).
+    fn advance_units(&self, font: f_office_fonts::FontId, ch: char, id: u32) -> u16 {
+        self.fonts
+            .advance(font, self.width_glyph_of(font, ch, id))
+            .unwrap_or(0)
+    }
+
+    /// Replaces the standard ligatures in each stretch of glyphs of one face. The ligature takes
+    /// the place of its first glyph, and the other glyphs become parts of it.
+    fn join_ligatures(&self, glyphs: &mut [Glyph]) {
+        let mut start = 0;
+        while let Some(face) = glyphs.get(start).map(|g| g.face) {
+            let rest = glyphs.get_mut(start..).unwrap_or_default();
+            let len = rest.iter().take_while(|g| g.face == face).count();
+            if let (Some(stretch), Some(f)) = (rest.get_mut(..len), self.faces().get(face)) {
+                let ids: Vec<u32> = stretch.iter().map(|g| g.id).collect();
+                for ligature in self.fonts.ligatures(f.font, &ids) {
+                    let end = ligature.start + ligature.len;
+                    let Some(joined) = stretch.get_mut(ligature.start..end) else {
+                        continue;
+                    };
+                    let advance = self.fonts.advance(f.font, ligature.glyph).unwrap_or(0);
+                    // The writer writes the ligature's own width, not its first letter's.
+                    let written = self.written_width(f, ligature.glyph);
+                    for (index, glyph) in joined.iter_mut().enumerate() {
+                        if index == 0 {
+                            glyph.id = ligature.glyph;
+                            glyph.advance = f.scale(i64::from(advance));
+                            glyph.written = written;
+                        } else {
+                            glyph.part = true;
+                            glyph.advance = Length::ZERO;
+                        }
+                    }
+                }
+            }
+            start += len;
+        }
+    }
+
+    /// Widens each glyph of a synthetic bold face, except spaces and the later parts of a
+    /// ligature, by a fiftieth of the font size, when the target's variant widens it.
+    fn embolden(&self, glyphs: &mut [Glyph]) {
+        for glyph in glyphs.iter_mut().filter(|g| !g.part && g.ch != ' ') {
+            if let Some(widening) = self
+                .faces()
+                .get(glyph.face)
+                .filter(|f| f.standing.synthetic_bold)
+                .and_then(|face| self.settings.bold_widening(face.size))
+            {
+                glyph.advance += widening;
+            }
+        }
+    }
+
+    /// Gives the spaces that stand around the operators of a math run their widths in shares
+    /// of their face's em, rounded to half-EMUs: the space of a binary operator its share, and
+    /// the hair space that a relation's space adds the rest of the relation's share, in place
+    /// of the advances of the font's characters that stand for them.
+    fn size_operator_spaces(&self, glyphs: &mut [Glyph]) {
+        for glyph in glyphs.iter_mut() {
+            let (part, whole) = match glyph.ch {
+                crate::math::OPERATOR_SPACE => crate::params::MATH_OPERATOR_SPACE,
+                crate::math::HAIR_SPACE => crate::params::MATH_RELATION_SPACE_EXTRA,
+                _ => continue,
+            };
+            if let Some(face) = self.faces().get(glyph.face) {
+                glyph.advance =
+                    Length::from_units(f_office_units::div_round(face.size.units() * part, whole));
+            }
+        }
+    }
+
+    /// Gives each glyph of a synthetic bold face what line breaking counts beside its advance,
+    /// rounded to half-EMUs: what the edge check counts ([`Self::bold_counted_extra`]).
+    fn count_bold_units(&self, glyphs: &mut [Glyph]) {
+        for glyph in glyphs.iter_mut() {
+            if let Some((size, per)) = self.bold_counted_extra(glyph) {
+                glyph.counted = Length::from_units((2 * size + per) / (2 * per));
+            }
+        }
+    }
+
+    /// What the edge check and the segment rule count beside the advance of `glyph`, a
+    /// numerator over a denominator in half-EMUs: one font unit of the face, the font size over
+    /// its units per em, for a glyph of a synthetic bold face under the variant
+    /// `CountsAFontUnit`, a space too, except a later part of a ligature, and nothing otherwise.
+    pub(crate) fn bold_counted_extra(&self, glyph: &Glyph) -> Option<(i64, i64)> {
+        self.faces()
+            .get(glyph.face)
+            .filter(|f| !glyph.part && f.standing.synthetic_bold)
+            .and_then(|face| {
+                self.settings.bold_counted_unit(
+                    face.size.units(),
+                    i64::from(face.metrics.units_per_em.max(1)),
+                )
+            })
+    }
+
+    /// Whether a run's characters come from a symbol font that the table of symbol text has
+    /// codes for, Symbol or Wingdings.
+    #[must_use]
+    pub fn names_symbol_font(&self, props: &RunProps) -> bool {
+        self.symbol_font(props).is_some()
+    }
+
+    /// The symbol font that a run's characters come from, if they come from one that the table
+    /// of symbol text has codes for.
+    fn symbol_font(&self, props: &RunProps) -> Option<SymbolFont> {
+        props
+            .font_hansi
+            .as_ref()
+            .or(props.font_ascii.as_ref())
+            .and_then(|f| self.theme.family(f))
+            .and_then(SymbolFont::of)
+            .filter(|&font| symbol_table::has_codes(font))
+    }
+
+    /// Adds the pair kerning of each glyph and the next one in the same face to the first
+    /// glyph's advance. The parts of a ligature are skipped, so the ligature kerns with the
+    /// glyph after it.
+    fn kern(&self, glyphs: &mut [Glyph]) {
+        let mut left: Option<usize> = None;
+        for index in 0..glyphs.len() {
+            let Some(right) = glyphs.get(index).copied().filter(|g| !g.part) else {
+                continue;
+            };
+            if let Some(left) = left.and_then(|at| glyphs.get_mut(at)) {
+                let adjust = self.pair_kerning(left, &right);
+                self.kern_pair(left, adjust);
+            }
+            left = Some(index);
+        }
+    }
+
+    /// Adds `adjust` of pair kerning to a glyph's advance, and keeps it apart in the glyph's
+    /// kerning.
+    fn kern_pair(&self, glyph: &mut Glyph, adjust: Length) {
+        self.kern_glyph(glyph, adjust);
+        glyph.kerning += adjust;
+    }
+
+    /// Adds `adjust` of kerning to a glyph's advance. A kerned glyph keeps its own width for
+    /// the PDF writer: the writer writes the font's width of the glyph and puts the kerning
+    /// into the adjustment after it, so a glyph without a written width of the target's gets
+    /// its own advance, rounded to whole thousandths of an em, as its written width.
+    fn kern_glyph(&self, glyph: &mut Glyph, adjust: Length) {
+        if adjust == Length::ZERO {
+            return;
+        }
+        self.keep_own_width(glyph);
+        glyph.advance += adjust;
+    }
+
+    /// Gives a glyph without a written width of the target's its own advance, rounded to whole
+    /// thousandths of an em, as its written width, before kerning or character spacing changes
+    /// the advance: the PDF writer writes the font's width of the glyph and puts the change
+    /// into the adjustment after it.
+    fn keep_own_width(&self, glyph: &mut Glyph) {
+        if glyph.written.is_some() {
+            return;
+        }
+        let size = self.faces().get(glyph.face).map_or(0, |f| f.size.units());
+        if size > 0 {
+            let thousandths = f_office_units::scale::THOUSANDTHS;
+            let width = f_office_units::div_round(glyph.advance.units() * thousandths, size);
+            glyph.written = u16::try_from(width).ok();
+        }
+    }
+
+    /// The tatweel glyph (U+0640) of the face `face`, with the advance `advance` where one is
+    /// given, as a kashida draws it: an advance other than the glyph's own is a change after its
+    /// width, as kerning is. `None` when the face's font has no tatweel.
+    pub(crate) fn tatweel(&self, face: FaceIndex, advance: Option<Length>) -> Option<Glyph> {
+        let f = self.faces().get(face)?;
+        self.fonts.glyph(f.font, TATWEEL).filter(|&id| id != 0)?;
+        let mut glyph = self.glyph(face, TATWEEL)?;
+        if let Some(advance) = advance {
+            let own = glyph.advance;
+            self.kern_glyph(&mut glyph, advance - own);
+        }
+        Some(glyph)
+    }
+
+    /// Kerns the last glyph of one run with the first glyph of the next run, when both runs
+    /// are kerned and draw the same font at the same size.
+    pub fn kern_across(&self, left: &mut Glyph, right: &Glyph) {
+        let (Some(l), Some(r)) = (self.faces().get(left.face), self.faces().get(right.face)) else {
+            return;
+        };
+        if l.kerned && r.kerned && l.font == r.font && l.size == r.size && !right.part {
+            let units = self.kerning_units(l, self.kerning_id(l, left), self.kerning_id(r, right));
+            let adjust = l.scale(i64::from(units)) - self.punctuation_kerning(l, left, right);
+            self.kern_pair(left, adjust);
+        }
+    }
+
+    /// Adds the italic correction of a slanted glyph, from the `MATH` table of its font, when an
+    /// upright glyph follows it: one of the same font and size to which the table gives none, or
+    /// one of another font, such as the text after an equation. Two slanted glyphs keep their
+    /// advances, and so does a glyph before one of its own font at another size, a script's.
+    pub fn correct_italic(&self, left: &mut Glyph, right: &Glyph) {
+        let (Some(l), Some(r)) = (self.faces().get(left.face), self.faces().get(right.face)) else {
+            return;
+        };
+        if (l.font == r.font && l.size != r.size) || right.part {
+            return;
+        }
+        let Some(correction) = self.glyph_italic_correction(left) else {
+            return;
+        };
+        if self.fonts.italic_correction(r.font, right.id).is_none() {
+            self.kern_glyph(left, correction);
+        }
+    }
+
+    /// The italic correction of `glyph` at its size, from the `MATH` table of its font; none for
+    /// a glyph that the table does not list.
+    pub fn glyph_italic_correction(&self, glyph: &Glyph) -> Option<Length> {
+        let face = self.faces().get(glyph.face)?;
+        let units = self.fonts.italic_correction(face.font, glyph.id)?;
+        Some(face.scale(i64::from(units)))
+    }
+
+    /// The italic corrections inside one run's glyphs, by [`Self::correct_italic`], except before
+    /// an ordinary glyph of the slanted glyph's own font, such as a digit or `∞`; a delimiter,
+    /// punctuation, an operator, a unary sign such as `¬` or a space keeps it. The first glyph
+    /// of the next run is no such exception, as [`Self::correct_italic_at_join`] adds.
+    fn correct_italics(&self, glyphs: &mut [Glyph]) {
+        let mut left: Option<usize> = None;
+        for index in 0..glyphs.len() {
+            let Some(right) = glyphs.get(index).copied().filter(|g| !g.part) else {
+                continue;
+            };
+            if let Some(left) = left.and_then(|at| glyphs.get_mut(at))
+                && !self.ordinary_in_font(left, &right)
+            {
+                self.correct_italic(left, &right);
+            }
+            left = Some(index);
+        }
+    }
+
+    /// Adds the italic correction that [`Self::correct_italics`] leaves out inside one run, when
+    /// `right` is the first glyph of a run measured in one text with the run of `left`.
+    pub fn correct_italic_at_join(&self, left: &mut Glyph, right: &Glyph) {
+        if self.ordinary_in_font(left, right) {
+            self.correct_italic(left, right);
+        }
+    }
+
+    /// Whether `right` is an ordinary glyph in the font of `left`, at any size.
+    fn ordinary_in_font(&self, left: &Glyph, right: &Glyph) -> bool {
+        let faces = self.faces();
+        crate::math::ordinary(right.ch)
+            && matches!(
+                (faces.get(left.face), faces.get(right.face)),
+                (Some(l), Some(r)) if l.font == r.font
+            )
+    }
+
+    /// The kerning of a pair of glyphs of `face` in font units, from the table that the target
+    /// reads in the document's mode and compatibility settings.
+    fn kerning_units(&self, face: &Face, left: u32, right: u32) -> i32 {
+        let table = self.settings.kerning_table();
+        self.fonts.kerning(face.font, left, right, table)
+    }
+
+    /// The glyph of `face` whose kerning pairs `glyph` takes: the glyph itself, but for a
+    /// non-breaking hyphen that the target draws as a hyphen-minus, which keeps the pairs of the
+    /// glyph that it is drawn with under `NonBreakingHyphen::OwnGlyph`: the face's glyph for
+    /// U+2011, or else its hyphen-minus.
+    fn kerning_id(&self, face: &Face, glyph: &Glyph) -> u32 {
+        self.settings
+            .kerning_chars(glyph.ch)
+            .map_or(glyph.id, |chars| {
+                chars
+                    .iter()
+                    .find_map(|ch| self.fonts.glyph(face.font, *ch))
+                    .unwrap_or(glyph.id)
+            })
+    }
+
+    /// The kerning between two glyphs, or 0 when they are in different faces.
+    fn pair_kerning(&self, left: &Glyph, right: &Glyph) -> Length {
+        self.faces()
+            .get(left.face)
+            .filter(|_| left.face == right.face)
+            // The layout tables kerned the glyphs of a shaped script already.
+            .filter(|_| ShapedScript::of(left.ch).is_none() && ShapedScript::of(right.ch).is_none())
+            .map_or(Length::ZERO, |face| {
+                let units = self.kerning_units(
+                    face,
+                    self.kerning_id(face, left),
+                    self.kerning_id(face, right),
+                );
+                face.scale(i64::from(units)) - self.punctuation_kerning(face, left, right)
+            })
+    }
+
+    /// The half em of `face` that a kerned run takes from a pair of East Asian punctuation
+    /// marks, or 0.
+    fn punctuation_kerning(&self, face: &Face, left: &Glyph, right: &Glyph) -> Length {
+        let on = self.settings.punctuation_kerning == PunctuationKerning::On;
+        if on && crate::lines::kerned_pair(left.ch, right.ch) {
+            face.size.div_toward_zero(2)
+        } else {
+            Length::ZERO
+        }
+    }
+
+    /// The side that a run's East Asian hint gives the characters of Latin-1, the Latin letters
+    /// outside it and Greek Extended, or `None` for a run without the hint.
+    fn hinted_latin(&self, props: &RunProps) -> Option<HintedLatin> {
+        if !props.east_asian_hint.unwrap_or(false) {
+            return None;
+        }
+        Some(self.settings.hinted_latin(|| {
+            let charset = self
+                .asked_family(props.font_east_asia.as_deref(), props)
+                .and_then(|family| self.table.east_asian_charset(&FamilyName::new(family)));
+            HintLanguage::of(props.east_asian_script, charset)
+        }))
+    }
+
+    /// The characters that a run's East Asian hint moves into the East Asian slot, by the
+    /// target's set and whether the run's East Asian face is Times New Roman, or `None` for a run
+    /// without the hint.
+    fn hinted_set(&self, props: &RunProps) -> Option<HintedSet> {
+        if !props.east_asian_hint.unwrap_or(false) {
+            return None;
+        }
+        self.settings.hinted_set(|| {
+            self.east_asian_font(props).is_some_and(|font| {
+                let family = self.fonts.layout_family(font).unwrap_or_default();
+                FamilyName::new(&family).is("Times New Roman")
+            })
+        })
+    }
+
+    /// The font of the face that a run's East Asian font gives its text, without noting a
+    /// substitution: the face that the run's East Asian characters take.
+    fn east_asian_font(&self, props: &RunProps) -> Option<FontId> {
+        let east_asian = props.east_asian();
+        self.find(font_slot(&east_asian, true), &east_asian, Script::EastAsian)
+            .map(|(chosen, _)| chosen.font)
+    }
+
+    /// Adds what the shaper draws for `ch` when it does not draw it as any other character,
+    /// and gives whether it does not: a character that it leaves out adds nothing, and a
+    /// variation selector joins the character before it, so that one inside its run adds
+    /// nothing and one that opens its run, whose glyphs start at `start` of `out`, adds its
+    /// face's missing glyph. `format_characters` notes a format character that it leaves out.
+    fn push_invisible(
+        &mut self,
+        faces: &RunFaces,
+        ch: char,
+        props: &RunProps,
+        start: usize,
+        (out, format_characters): (&mut Vec<Glyph>, &mut FormatCharacters),
+    ) -> bool {
+        match self.settings.invisible(ch, props.math == Some(true)) {
+            Invisible::Drawn => false,
+            Invisible::Left => {
+                format_characters.note(Some(ch), out.len());
+                true
+            }
+            Invisible::Joined => {
+                if out.len() == start {
+                    out.extend(self.selector_glyph(faces, ch, props));
+                }
+                true
+            }
+        }
+    }
+
+    /// The glyph of a variation selector that opens its run: the missing glyph of the face of
+    /// its slot, without a substitute face, with that glyph's advance.
+    fn selector_glyph(&mut self, faces: &RunFaces, ch: char, props: &RunProps) -> Option<Glyph> {
+        let slot = face_slot(ch, false, (props.uses_complex_formatting(), faces.hinted));
+        let Some(face) = faces.get(slot) else {
+            self.note_not_drawn(props, slot);
+            return None;
+        };
+        self.glyph(face, ch)
+    }
+
+    /// Measures one character in a face.
+    #[must_use]
+    /// The face of a character from the faces of its run, with the substitute face for a
+    /// character that the face of its slot has no glyph for.
+    fn char_face(
+        &mut self,
+        faces: &RunFaces,
+        (ch, small, all_complex, numeric): (char, bool, bool, bool),
+        props: &RunProps,
+    ) -> Option<FaceIndex> {
+        let slot = face_slot(ch, small, (all_complex, faces.hinted));
+        let Some(face) = faces.get(slot) else {
+            self.note_not_drawn(props, slot);
+            return None;
+        };
+        if slot == FaceSlot::Other
+            && let Some(split) = faces.split.and_then(|split| split.face(ch))
+        {
+            return Some(split);
+        }
+        let face = self.digit_face(faces, (face, slot), numeric);
+        let settings = self.settings;
+        if slot == FaceSlot::EastAsian
+            && let Some(substitute) = settings.block_substitute(|| {
+                (!self.keeps_east_asian(face))
+                    .then(|| {
+                        self.substitute_face(&substitute::EAST_ASIAN_SUBSTITUTE, slot, props, ch)
+                    })
+                    .flatten()
+            })
+        {
+            return Some(substitute);
+        }
+        if self.has_glyph(face, ch) {
+            return Some(face);
+        }
+        if let Some(substitute) =
+            settings.block_substitute(|| self.block_substitute(face, slot, props, ch))
+        {
+            return Some(substitute);
+        }
+        if slot == FaceSlot::EastAsian {
+            return self.east_asian_fallback(props, ch).or(Some(face));
+        }
+        Some(face)
+    }
+
+    /// Whether the glyph of `ch` that the face `drawn` draws sizes its line: an en or em space
+    /// that the face of its slot lacks, drawn by another, a substitute face, sizes none.
+    fn line_sizing(
+        &self,
+        faces: &RunFaces,
+        (ch, small, all_complex): (char, bool, bool),
+        drawn: FaceIndex,
+    ) -> LineSizing {
+        if !matches!(ch, '\u{2002}' | '\u{2003}') {
+            return LineSizing::ByFace;
+        }
+        let substituted = faces
+            .get(face_slot(ch, small, (all_complex, faces.hinted)))
+            .is_some_and(|own| own != drawn && !self.has_glyph(own, ch));
+        if substituted {
+            LineSizing::Nothing
+        } else {
+            LineSizing::ByFace
+        }
+    }
+
+    /// Whether the face of the East Asian slot keeps a character that MS Mincho has, by the
+    /// family whose layout its font has and the classification of its font
+    /// ([`substitute::keeps_east_asian`]).
+    fn keeps_east_asian(&self, face: FaceIndex) -> bool {
+        let Some(font) = self.faces().get(face).map(|f| f.font) else {
+            return true;
+        };
+        let family = self.fonts.layout_family(font).unwrap_or_default();
+        substitute::keeps_east_asian(&family, self.fonts.classification(font))
+    }
+
+    /// The substitute face of `ch` that the table of substitute faces gives for `face`, which
+    /// lacks it, or in a list label the label's substitute: the first of the table's faces for
+    /// `ch` (its row, or its group's steps) that has it.
+    fn block_substitute(
+        &mut self,
+        face: FaceIndex,
+        slot: FaceSlot,
+        props: &RunProps,
+        ch: char,
+    ) -> Option<FaceIndex> {
+        if props.form_text == Some(true) && substitute::kept_in_form_text(ch) {
+            return None;
+        }
+        let font = self.faces().get(face)?.font;
+        let family = self.fonts.layout_family(font).unwrap_or_default();
+        let latin = match slot {
+            FaceSlot::Complex => false,
+            FaceSlot::EastAsian => !CharacterClass::EastAsianFont.contains(ch),
+            _ => true,
+        };
+        let substitutes = match self
+            .label
+            .then(|| substitute::label_substitute(ch))
+            .flatten()
+        {
+            Some(label) => vec![label],
+            None => substitute::substitutes((&family, self.fonts.classification(font)), ch, latin),
+        };
+        substitutes
+            .iter()
+            .find_map(|substitute| self.substitute_face(substitute, slot, props, ch))
+    }
+
+    /// The face of the family `family` for `ch` of `slot`, with the run's properties of that
+    /// slot, when the caller has the family and it has a glyph for `ch`.
+    fn substitute_face(
+        &mut self,
+        family: &FamilyName,
+        slot: FaceSlot,
+        props: &RunProps,
+        ch: char,
+    ) -> Option<FaceIndex> {
+        let (base, script) = match slot {
+            FaceSlot::Complex => (props.complex_script(), Script::Complex),
+            FaceSlot::EastAsian => (props.east_asian(), Script::Latin),
+            _ => (props.clone(), Script::Latin),
+        };
+        let (bold, italic) = (base.bold.unwrap_or(false), base.italic.unwrap_or(false));
+        let chosen = self.fallback_family_face(family, bold, italic)?;
+        self.fonts.glyph(chosen.font, ch)?;
+        let named = Some(FontRef::Name(family.as_str().to_owned()));
+        let other = RunProps {
+            font_ascii: named.clone(),
+            font_hansi: named,
+            font_cs: None,
+            ..base
+        };
+        let small = matches!(slot, FaceSlot::SmallAscii | FaceSlot::SmallOther);
+        self.face_at(&other, true, small, script)
+    }
+
+    /// The face of a character that takes `face` from `slot`. In a run with `w:rtl`, a digit,
+    /// and a full stop, comma or colon between two digits (`numeric`), takes the run's ASCII
+    /// font with the complex script size, bold and italic, unless that face stands in for a
+    /// font that is missing. In a run with `w:cs` alone they keep the complex script face.
+    fn digit_face(
+        &self,
+        faces: &RunFaces,
+        (face, slot): (FaceIndex, FaceSlot),
+        numeric: bool,
+    ) -> FaceIndex {
+        if slot != FaceSlot::Complex || !numeric {
+            return face;
+        }
+        faces
+            .rtl_digits
+            .filter(|&ascii| self.faces().get(ascii).is_some_and(|f| !f.standing.font))
+            .unwrap_or(face)
+    }
+
+    /// Whether the font of a face has a glyph for a character.
+    fn has_glyph(&self, face: FaceIndex, ch: char) -> bool {
+        self.faces()
+            .get(face)
+            .is_some_and(|f| self.fonts.glyph(f.font, ch).is_some())
+    }
+
+    /// The caller's face of a family that a glyph fallback looks in, in the style asked for,
+    /// or none. A family that the caller lacks is noted as one without a face.
+    fn fallback_family_face(
+        &self,
+        family: &FamilyName,
+        bold: bool,
+        italic: bool,
+    ) -> Option<ChosenFace> {
+        let chosen = self.fonts.face(family, bold, italic);
+        if chosen.is_none() {
+            let name = family.as_str().to_owned();
+            let faceless = (Some(name.clone()), vec![name]);
+            self.notes.borrow_mut().faceless.insert(faceless);
+        }
+        chosen
+    }
+
+    /// The face for an East Asian character that the run's East Asian font has no glyph for:
+    /// the first font of Word's list that the caller has and that has the glyph.
+    fn east_asian_fallback(&mut self, props: &RunProps, ch: char) -> Option<FaceIndex> {
+        let (bold, italic) = (props.bold.unwrap_or(false), props.italic.unwrap_or(false));
+        let family = EAST_ASIAN_GLYPH_FALLBACK.into_iter().find(|family| {
+            self.fallback_family_face(&FamilyName::from_static(family), bold, italic)
+                .is_some_and(|chosen| self.fonts.glyph(chosen.font, ch).is_some())
+        })?;
+        let named = Some(FontRef::Name(family.to_owned()));
+        let other = RunProps {
+            font_ascii: named.clone(),
+            font_hansi: named,
+            ..props.east_asian()
+        };
+        self.face_at(&other, true, false, Script::Latin)
+    }
+
+    pub fn glyph(&self, face: FaceIndex, ch: char) -> Option<Glyph> {
+        let f = self.faces().get(face)?;
+        // A soft hyphen shows the hyphen-minus when a line ends there.
+        // A non-breaking hyphen shows the font's U+2011, or else its hyphen-minus, or the
+        // hyphen-minus itself, as the target's quirk says.
+        let shown = self.settings.shown_char(ch);
+        let id = self
+            .fonts
+            .glyph(f.font, shown)
+            .or_else(|| symbol_stand_in(ch).and_then(|c| self.fonts.glyph(f.font, c)))
+            .or_else(|| {
+                (shown == '\u{2011}')
+                    .then(|| self.fonts.glyph(f.font, '-'))
+                    .flatten()
+            })
+            .unwrap_or(0);
+        // A display draws an n-ary operator with the larger variant of its glyph.
+        let id = if f.math.large {
+            self.fonts.display_variant(f.font, id).unwrap_or(id)
+        } else {
+            id
+        };
+        // A script and a script of a script draw the font's script glyphs.
+        let id = f
+            .math
+            .script_level
+            .and_then(|level| self.fonts.script_glyph(f.font, id, level))
+            .unwrap_or(id);
+        let advance = f.scale(i64::from(self.advance_units(f.font, ch, id)));
+        let written = self.written_width(f, id);
+        Some(Glyph {
+            face,
+            ch,
+            id,
+            advance,
+            offset: (Length::ZERO, Length::ZERO),
+            spacing: Length::ZERO,
+            kerning: Length::ZERO,
+            counted: Length::ZERO,
+            written,
+            part: false,
+            label: false,
+            space: SpaceKind::Free,
+            starts_run: false,
+            left_out_before: LeftOutBefore::Nothing,
+            direction: RunDirection::LeftToRight,
+            side: FontSide::Open,
+            place: TextPlace::default(),
+            sizing: LineSizing::ByFace,
+        })
+    }
+
+    /// The italic correction of the glyph that a display draws for the n-ary operator
+    /// `operator` in the face `face`, the larger variant of its glyph or else the glyph, at the
+    /// face's size: how far the lower limit beside the operator starts left of the upper one.
+    /// Nothing when the face's font has no `MATH` table that lists the glyph.
+    pub fn italic_correction(&self, face: FaceIndex, operator: char) -> Length {
+        let Some(f) = self.faces().get(face) else {
+            return Length::ZERO;
+        };
+        let correction = self.fonts.glyph(f.font, operator).and_then(|glyph| {
+            let glyph = self.fonts.display_variant(f.font, glyph).unwrap_or(glyph);
+            self.fonts.italic_correction(f.font, glyph)
+        });
+        correction.map_or(Length::ZERO, |units| f.scale(i64::from(units)))
+    }
+
+    /// How far the limits of an integral inside a line stand from its ink, in the face `face` of
+    /// the operator, at the face's size: the upper limit's baseline at most the math font's
+    /// `SuperscriptBaselineDropMax` below the top of the ink, and the lower limit's at least its
+    /// `SubscriptBaselineDropMin` below the bottom. Nothing when the face's font has no `MATH`
+    /// table.
+    pub fn limit_drops(&self, face: FaceIndex) -> Option<(Length, Length)> {
+        let f = self.faces().get(face)?;
+        let limits = self.fonts.math_limits(f.font)?;
+        Some((
+            f.scale(i64::from(limits.superscript_baseline_drop_max)),
+            f.scale(i64::from(limits.subscript_baseline_drop_min)),
+        ))
+    }
+
+    /// The shift of a limit of an n-ary operator that a display draws with the larger variant of
+    /// its glyph (`step`), whose base has the size `base`, up positive, from the ink of that
+    /// variant at the size of the base. A limit over the operator rises from the top of the ink by
+    /// the math font's `UpperLimitBaselineRiseMin`, and one under it drops from the bottom by
+    /// `LowerLimitBaselineDropMin`. A limit beside the operator rises to the top of the ink less
+    /// `SuperscriptBaselineDropMax`, or drops to the bottom less `SubscriptBaselineDropMin`.
+    /// Nothing for another step, or when the font of the limit, `font` with `em` units per em,
+    /// lacks the operator or its `MATH` table.
+    fn limit_shift(
+        &self,
+        font: FontId,
+        em: i64,
+        step: crate::props::MathStep,
+        base: Length,
+    ) -> Option<Length> {
+        use crate::props::MathStep;
+        let (limit, upper) = match step {
+            MathStep::UpperLimit(limit) => (limit, true),
+            MathStep::LowerLimit(limit) => (limit, false),
+            _ => return None,
+        };
+        let limits = self.fonts.math_limits(font)?;
+        let glyph = self.fonts.glyph(font, limit.operator)?;
+        let glyph = self.fonts.display_variant(font, glyph).unwrap_or(glyph);
+        let (low, high) = self.font_ink(font, glyph)?;
+        let (edge, gap) = match (upper, limit.beside) {
+            (true, false) => (high, limits.upper_limit_baseline_rise_min),
+            (false, false) => (low, -limits.lower_limit_baseline_drop_min),
+            (true, true) => (high, -limits.superscript_baseline_drop_max),
+            (false, true) => (low, -limits.subscript_baseline_drop_min),
+        };
+        let units = i64::from(edge) + i64::from(gap);
+        Some((base * units).div_round(em))
+    }
+
+    /// The shift of the glyph of `ch` in the font `font`, with `em` units per em, at the size
+    /// `size`, up positive, that puts the middle of its ink on the math axis: the axis height
+    /// ([`crate::params::MATH_AXIS_HEIGHT`]) less the middle of the ink. Nothing when the font
+    /// lacks the character or the glyph has no ink.
+    fn axis_shift(&self, font: FontId, em: i64, ch: char, size: Length) -> Option<Length> {
+        let glyph = self.fonts.glyph(font, ch)?;
+        let (low, high) = self.font_ink(font, glyph)?;
+        let (axis, axis_em) = crate::params::MATH_AXIS_HEIGHT;
+        let middle = (size * (i64::from(low) + i64::from(high))).div_round(2 * em);
+        Some((size * axis).div_round(axis_em) - middle)
+    }
+
+    /// How the line gives a run its room: a display's n-ary operator drawn with the larger
+    /// variant of its glyph, a run in a limit over or under it, a part of a fraction
+    /// (`in_fraction`) of an inline equation, and on a target whose quirk variant is
+    /// `DisplayFractionRoom::Ink` a part of a fraction of a display, the room of their ink with
+    /// the `MathLeading` of the math font `font`, with `em` units per em, at the size of the
+    /// equation above it, when the font has a `MATH` table; a part of a fraction of an inline
+    /// equation in a font without one, the room of its ink below the line; and on a target
+    /// whose quirk variant is `ScriptRoom::Ink` a superscript or a subscript outside a
+    /// fraction, of an inline equation or a display, the room of its font's lines and of its
+    /// ink with the same `MathLeading` above it, in a font with a `MATH` table.
+    fn math_room(&self, props: &RunProps, in_fraction: bool, font: FontId, em: i64) -> MathRoom {
+        let operator = props
+            .math_script
+            .is_some_and(|s| s.is_display() && (s.is_large() || s.in_limit()));
+        let part = math_ink_below(props, in_fraction);
+        let script = props
+            .math_script
+            .is_some_and(crate::props::MathScript::in_script);
+        self.settings
+            .math_room((operator, part, in_fraction, script), || {
+                self.math_leading(props, font, em)
+            })
+    }
+
+    /// The `MathLeading` of the math font `font`, with `em` units per em, at the size of the
+    /// equation of a run with `props`; none for a font without a `MATH` table.
+    fn math_leading(&self, props: &RunProps, font: FontId, em: i64) -> Option<Length> {
+        self.fonts
+            .math_limits(font)
+            .map(|limits| (full_size(props) * i64::from(limits.math_leading)).div_round(em))
+    }
+
+    /// The `MathLeading` of the math font of a run with `props` at the size of its equation;
+    /// none for a font without a `MATH` table.
+    pub fn equation_leading(&mut self, props: &RunProps) -> Option<Length> {
+        let face = self.face(props, true)?;
+        let f = self.faces().get(face)?;
+        let (font, em) = (f.font, i64::from(f.metrics.units_per_em.max(1)));
+        self.math_leading(props, font, em)
+    }
+
+    /// Whether the content of a delimiter whose character draws `glyph` counts as a subformula:
+    /// whether its `need` reaches the font's `DelimitedSubFormulaMinHeight` at the glyph's size.
+    pub fn counts_as_sub_formula(&self, glyph: &Glyph, need: Length) -> bool {
+        self.faces().get(glyph.face).is_some_and(|f| {
+            let em = i64::from(f.metrics.units_per_em.max(1));
+            self.fonts.math_limits(f.font).is_some_and(|limits| {
+                need >= (f.size * i64::from(limits.delimited_sub_formula_min_height)).div_round(em)
+            })
+        })
+    }
+
+    /// Draws `glyph`, a character of a delimiter that grows around content whose ink needs
+    /// `need` about the math axis (twice the larger of its ink above and below the axis): the
+    /// first vertical variant of the character's glyph in the font's `MATH` table whose height
+    /// reaches the larger of `need` times `params::MATH_DELIMITER_SHARE` and `need` less
+    /// `params::MATH_DELIMITER_SHORTFALL` at the glyph's size, or else the tallest one, with the
+    /// middle of its ink on the axis, to the nearest dot, and the room of its ink as drawn, with
+    /// `leading` above it. A glyph whose font has no vertical variants of it stays as it is.
+    /// Where the chosen variant is the base glyph, a script keeps its script glyph.
+    ///
+    /// A delimiter nested in the content whose need is `nested` makes the variant reach
+    /// `params::MATH_NESTED_DELIMITER_GROWTH` times the height that `nested` alone asks, when
+    /// that is taller.
+    ///
+    /// Returns whether the content counts as a subformula ([`Shaper::counts_as_sub_formula`]).
+    pub fn grow(
+        &mut self,
+        glyph: &mut Glyph,
+        (need, nested): (Length, Length),
+        leading: Length,
+    ) -> bool {
+        let sub_formula = self.counts_as_sub_formula(glyph, need);
+        let Some(f) = self.faces().get(glyph.face).copied() else {
+            return false;
+        };
+        let em = i64::from(f.metrics.units_per_em.max(1));
+        let Some(base) = self.fonts.glyph(f.font, glyph.ch) else {
+            return sub_formula;
+        };
+        let (growth, growth_of) = crate::params::MATH_NESTED_DELIMITER_GROWTH;
+        let least = least_height(f.size, need)
+            .max((least_height(f.size, nested) * growth).div_round(growth_of));
+        let least = f_office_units::div_round(least.units() * em, f.size.units().max(1));
+        let least = i32::try_from(least.max(0)).unwrap_or(i32::MAX);
+        let Some((variant, _)) = self.fonts.vertical_variant(f.font, base, least) else {
+            return sub_formula;
+        };
+        let id = if variant == base { glyph.id } else { variant };
+        let Some((low, high)) = self.font_ink(f.font, id) else {
+            return sub_formula;
+        };
+        let (axis, axis_em) = crate::params::MATH_AXIS_HEIGHT;
+        let middle = (f.size * (i64::from(low) + i64::from(high))).div_round(2 * em);
+        // The glyph stands in whole dots, as a delimiter of base glyphs does.
+        let by = (f.size * axis).div_round(axis_em) - middle;
+        let mut grown = f;
+        grown.rise = self.settings.dot.snap(f.rise + by);
+        grown.raised = grown.rise;
+        grown.math.room = MathRoom::Ink { leading };
+        self.draw_variant(glyph, (f, grown), id);
+        sub_formula
+    }
+
+    /// Whether `glyph`, a character of a delimiter, draws a taller vertical variant than its
+    /// character's base glyph, as [`Self::grow`] makes a grown delimiter do: its glyph is
+    /// neither the base glyph nor that glyph's script glyph.
+    pub fn draws_grown_glyph(&self, glyph: &Glyph) -> bool {
+        let Some(f) = self.faces().get(glyph.face) else {
+            return false;
+        };
+        let Some(base) = self.fonts.glyph(f.font, glyph.ch) else {
+            return false;
+        };
+        let script = f
+            .math
+            .script_level
+            .and_then(|level| self.fonts.script_glyph(f.font, base, level));
+        glyph.id != base && Some(glyph.id) != script
+    }
+
+    /// Draws `glyph`, of the face `own`, as the glyph `id` of the same font in the face `drawn`:
+    /// its advance changes by the difference of the two glyphs' advances at the size of `own`.
+    fn draw_variant(&mut self, glyph: &mut Glyph, (own, drawn): (Face, Face), id: u32) {
+        let advance = |id| own.scale(i64::from(self.fonts.advance(own.font, id).unwrap_or(0)));
+        glyph.advance += advance(id) - advance(glyph.id);
+        glyph.written = self.written_width(&own, id);
+        glyph.id = id;
+        glyph.face = self.intern(drawn);
+    }
+
+    /// How many glyphs [`Self::measure`] makes for `text` with `props`.
+    pub fn count(&mut self, props: &RunProps, text: &str) -> usize {
+        let mut glyphs = Vec::new();
+        self.measure(props, text, &mut glyphs);
+        glyphs.len()
+    }
+
+    /// Whether the East Asian font of the document defaults `defaults` is a font made for East
+    /// Asian text. A theme font counts, also one that the theme leaves without a face; a font
+    /// name counts when its own face, or the face that stands for it, covers an East Asian code
+    /// page, or when the caller has neither and the font table's entry names an East Asian
+    /// character set. No font, a Latin face and a name that no font has do not count.
+    pub(crate) fn names_east_asian_default(&self, defaults: &RunProps) -> bool {
+        let Some(slot) = defaults.font_east_asia.as_deref() else {
+            return false;
+        };
+        let Some(written) = self.theme_family(slot, defaults.east_asian_script) else {
+            return !matches!(slot, FontRef::Name(_));
+        };
+        let family = FamilyName::new(written);
+        self.face_sources(Some(written), Some(&family), Script::EastAsian)
+            .filter(|source| matches!(source, FaceSource::Own(_) | FaceSource::StandIn(_)))
+            .find_map(|source| self.face_of(&source, false, false))
+            .map_or_else(
+                || self.table.east_asian_charset(&family).is_some(),
+                |chosen| chosen.metrics.east_asian,
+            )
+    }
+
+    /// The family that a run's font slot asks for, with a theme font resolved.
+    fn asked_family<'s>(&'s self, slot: Option<&'s FontRef>, props: &RunProps) -> Option<&'s str> {
+        slot.and_then(|s| self.theme_family(s, props.east_asian_script))
+    }
+
+    /// The family that a font reference stands for, for text whose East Asian language has the
+    /// script `run`, with an East Asian theme font of an empty typeface resolved by
+    /// [`ShaperSettings::theme_script`].
+    fn theme_family<'s>(
+        &'s self,
+        font: &'s FontRef,
+        run: Option<EastAsianScript>,
+    ) -> Option<&'s str> {
+        match self.settings.theme_script(run) {
+            ThemeScript::Of(script) => self.theme.family_for(font, script),
+            ThemeScript::Unnamed => self.theme.family_for(font, None).or_else(|| {
+                matches!(font, FontRef::MinorEastAsia | FontRef::MajorEastAsia)
+                    .then_some(UNNAMED_THEME_EAST_ASIAN)
+            }),
+        }
+    }
+
+    /// The face of a run's text of `script`, from the first of its [face sources] that the
+    /// caller has, and whether it stands in for the family that the run asks for: every face
+    /// other than the family's own does.
+    ///
+    /// [face sources]: Self::face_sources
+    fn find(
+        &self,
+        slot: Option<&FontRef>,
+        props: &RunProps,
+        script: Script,
+    ) -> Option<(ChosenFace, bool)> {
+        let bold = props.bold.unwrap_or(false);
+        // Text of an equation asks for the upright face: its italic is the mathematical italic
+        // letters.
+        let italic = props.italic.unwrap_or(false) && props.math != Some(true);
+        let written = self.asked_family(slot, props);
+        let family = written.map(FamilyName::new);
+        self.face_sources(written, family.as_ref(), script)
+            .find_map(|source| {
+                let chosen = self.face_of(&source, bold, italic)?;
+                Some((chosen, !matches!(source, FaceSource::Own(_))))
+            })
+    }
+
+    /// The face that [`Self::find`] finds, or none, which notes the family as one without a
+    /// face.
+    fn find_noted(
+        &mut self,
+        slot: Option<&FontRef>,
+        props: &RunProps,
+        script: Script,
+    ) -> Option<(ChosenFace, bool)> {
+        let found = self.find(slot, props, script);
+        if found.is_none() {
+            let faceless = self.asked_and_tried(slot, props, script);
+            self.notes.get_mut().faceless.insert(faceless);
+        }
+        found
+    }
+
+    /// The caller's face of one face source, in the style asked for or else regular; a
+    /// family's substitute comes in the style asked for only.
+    fn face_of(&self, source: &FaceSource, bold: bool, italic: bool) -> Option<ChosenFace> {
+        match source {
+            FaceSource::Own(name) | FaceSource::Fallback(name) => self
+                .fonts
+                .face(name, bold, italic)
+                .or_else(|| self.fonts.face(name, false, false)),
+            FaceSource::StandIn(name) => self
+                .fonts
+                .substitute(name, bold, italic)
+                .or_else(|| self.fonts.substitute(name, false, false)),
+            FaceSource::FamilySubstitute(name) => self.fonts.family_substitute(name, bold, italic),
+        }
+    }
+
+    /// The places that a face of a run's text of `script` may come from, in the order that
+    /// Word tries them: the family that the run asks for, the names that stand for it, the
+    /// fallback of the script, the target's substitute of the family, the family of a
+    /// suffixed font name, the fallback of a missing font, and Word's own default. `written`
+    /// is the family as the run asks for it ([`Self::asked_family`]), and `family` its name.
+    fn face_sources<'s>(
+        &'s self,
+        written: Option<&'s str>,
+        family: Option<&'s FamilyName>,
+        script: Script,
+    ) -> impl Iterator<Item = FaceSource<'s>> + 's {
+        // Text that names no font at all keeps Times New Roman, even with a theme. A font that
+        // is missing gives way to Calibri in a document with a theme, and to Cambria without;
+        // or, where the target decides by the font table, to Cambria when the table has no
+        // entry for it or its entry's font class is roman, and to Calibri otherwise. When even
+        // that font is missing, Word's own default keeps the text visible.
+        let fallback = family.map_or(LAST_RESORT, |family| {
+            let themed = self.theme.latin.minor.is_some();
+            self.settings
+                .missing_font_fallback(themed, || self.table.entry(family))
+        });
+        // The font table's alternate name and the first font of a list stand for the name.
+        let alternate = family.and_then(|f| self.table.alternate(f));
+        // A name that lists fonts with commas stands for its first font.
+        let first = written
+            .and_then(|f| f.split_once(','))
+            .map(|(head, _)| FamilyName::new(head.trim()));
+        // A missing font whose font table entry names an East Asian character set gives way
+        // to that set's font for East Asian and Latin text, and any other missing East Asian
+        // font to Microsoft YaHei for East Asian text.
+        // A named complex script font that is missing gives way to Arial for complex script
+        // text, or, where the target decides by the font table, to a font by its entry; text
+        // that names no font keeps Word's default.
+        let complex = |family: &FamilyName| {
+            self.settings
+                .missing_complex_font(|| self.missing_complex_by_table(family))
+        };
+        let charset = family.and_then(|family| {
+            let set = self.table.east_asian_charset(family)?;
+            Some(charset_stand_in(family, set))
+        });
+        let of_script = match script {
+            Script::EastAsian => [charset, Some(MISSING_EAST_ASIAN)],
+            Script::Complex => [family.map(complex), None],
+            Script::Latin => [charset, None],
+        };
+        // Where the target draws a suffixed font name, such as Times New Roman CYR, with the
+        // family before the suffix, that family stands for it.
+        let base = written
+            .and_then(|written| self.settings.suffixed_base(written))
+            .map(|(base, _)| FamilyName::new(base));
+        let own = family.map(|f| FaceSource::Own(Cow::Borrowed(f)));
+        // The target's substitute of a family comes before the fallback of complex script
+        // text, which it overrides whatever the font table says, and after the fallbacks of
+        // the other scripts.
+        let substitute = family.map(|f| FaceSource::FamilySubstitute(Cow::Borrowed(f)));
+        let (substitute_first, substitute_last) = match script {
+            Script::Complex => (substitute, None),
+            Script::EastAsian | Script::Latin => (None, substitute),
+        };
+        own.into_iter()
+            .chain(alternate.map(|f| FaceSource::StandIn(Cow::Borrowed(f))))
+            .chain(first.map(|f| FaceSource::StandIn(Cow::Owned(f))))
+            .chain(substitute_first)
+            .chain(
+                of_script
+                    .into_iter()
+                    .flatten()
+                    .map(|f| FaceSource::Fallback(Cow::Owned(f))),
+            )
+            .chain(substitute_last)
+            .chain(base.map(|f| FaceSource::StandIn(Cow::Owned(f))))
+            .chain([
+                FaceSource::Fallback(Cow::Owned(fallback)),
+                FaceSource::Fallback(Cow::Owned(LAST_RESORT)),
+            ])
+    }
+
+    /// The font of the complex script text of the missing font `family` where the target
+    /// decides by its font table entry. Word reads the entry only of a name that a face name
+    /// of the font interface of Windows holds; a longer name counts as one without an entry.
+    fn missing_complex_by_table(&self, family: &FamilyName) -> FamilyName {
+        let read = family.as_str().encode_utf16().count() <= crate::params::LONGEST_READ_FONT_NAME;
+        let entry = if read {
+            self.table.entry(family)
+        } else {
+            FontEntry::Absent
+        };
+        let script = self.table.complex_script(family);
+        match (entry, script) {
+            (FontEntry::Class(FontClass::Roman), Some(EntryScript::Arabic)) => {
+                MISSING_COMPLEX_ARABIC_SERIF
+            }
+            (FontEntry::Absent | FontEntry::Class(FontClass::Roman), _) => MISSING_COMPLEX_SERIF,
+            (FontEntry::NoClass | FontEntry::Class(_), Some(_)) => MISSING_COMPLEX,
+            (FontEntry::NoClass | FontEntry::Class(_), None) => MISSING_COMPLEX_UNNAMED,
+        }
+    }
+
+    /// Notes that the characters of `slot` in a run with `props` are left out: the caller has
+    /// no face for them from any of their face sources.
+    fn note_not_drawn(&mut self, props: &RunProps, slot: FaceSlot) {
+        let other;
+        let (props, ascii, script) = match slot {
+            FaceSlot::Ascii | FaceSlot::SmallAscii => (props, true, Script::Latin),
+            FaceSlot::Other | FaceSlot::SmallOther => (props, false, Script::Latin),
+            FaceSlot::Complex => {
+                other = props.complex_script();
+                (&other, true, Script::Complex)
+            }
+            FaceSlot::EastAsian => {
+                other = props.east_asian();
+                (&other, true, Script::EastAsian)
+            }
+        };
+        let not_drawn = self.asked_and_tried(font_slot(props, ascii), props, script);
+        self.notes.get_mut().not_drawn.insert(not_drawn);
+    }
+
+    /// The family that the font slot `slot` of a run with `props` asks for, `None` when the run
+    /// names no font, with the families that the layout tries for it in `script`, each once,
+    /// in order.
+    fn asked_and_tried(
+        &self,
+        slot: Option<&FontRef>,
+        props: &RunProps,
+        script: Script,
+    ) -> (Option<String>, Vec<String>) {
+        let written = self.asked_family(slot, props);
+        let family = written.map(FamilyName::new);
+        let mut tried: Vec<FamilyName> = Vec::new();
+        for source in self.face_sources(written, family.as_ref(), script) {
+            if !tried.contains(source.family()) {
+                tried.push(source.family().clone());
+            }
+        }
+        let asked = written.map(str::to_owned);
+        (asked, tried.iter().map(|f| f.as_str().to_owned()).collect())
+    }
+
+    /// The face of a line of text whose characters all take one face, such as a line of
+    /// metafile text: the ASCII face of `props`. When there is none, the text is noted as not
+    /// drawn.
+    pub fn line_face(&mut self, props: &RunProps) -> Option<FaceIndex> {
+        let face = self.face(props, true);
+        if face.is_none() {
+            self.note_not_drawn(props, FaceSlot::Ascii);
+        }
+        face
+    }
+
+    /// The index of `face` in `faces`, which adds it when it is new.
+    fn intern(&mut self, face: Face) -> FaceIndex {
+        if let Some(&index) = self.face_indices.get(&face) {
+            return index;
+        }
+        if !self.own_faces.contains(&face.font)
+            && self
+                .settings
+                .device_width_face(|| self.fonts.target_face(face.font))
+                .is_some()
+        {
+            self.own_faces.insert(face.font);
+        }
+        let index = FaceIndex(self.faces.len());
+        self.faces.push(face);
+        self.face_indices.insert(face, index);
+        index
+    }
+}
+
+/// The least height that a variant of a growing delimiter at `size` must reach around content
+/// whose ink needs `need`: the larger of `need` times `params::MATH_DELIMITER_SHARE` and `need`
+/// less `params::MATH_DELIMITER_SHORTFALL`.
+fn least_height(size: Length, need: Length) -> Length {
+    let (shortfall, shortfall_em) = crate::params::MATH_DELIMITER_SHORTFALL;
+    let (share, share_of) = crate::params::MATH_DELIMITER_SHARE;
+    (need - (size * shortfall).div_round(shortfall_em)).max((need * share).div_round(share_of))
+}

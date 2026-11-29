@@ -1,0 +1,495 @@
+//! The decoder of WMF records (MS-WMF): each record becomes one [`Command`] for the player,
+//! read once from its fields.
+//!
+//! A Windows Metafile has the same objects and drawings as an EMF file, in 16-bit records:
+//! each record gives its size in 16-bit words and a function number, and many give their
+//! points with y before x. A WMF file has no frame of its own. The player's device is the
+//! picture's box at 96 pixels per inch, and the viewport fills that box from its corner until
+//! a record changes it, so that in the mode that the player starts with, `MM_ANISOTROPIC`, the
+//! window (`SetWindowOrg` and `SetWindowExt`, or the bounding box of the placeable header
+//! before the file) fills the picture's box. The records of the map mode, the window and the
+//! viewport change that mapping as MS-WMF says. An object takes the lowest free place in the
+//! object table, which the records select and delete by that place.
+
+use f_office_units::Length;
+
+use crate::character_set::{self, CharacterSet};
+use crate::codes;
+use crate::command::{
+    Bitmap, Command, Decoded, Draw, Font, GraphicsMode, Object, ObjectChange, Restore, Scale,
+    Shape, TextClip, TextLine, TextUnits, brush, fill_mode, honour, kept, map_mode, mix_mode, pen,
+    sourceless, text_align, text_background, window_extent,
+};
+use crate::geometry::{Part, Point, Rectangle, Size};
+use crate::map::{Header, MapMode, Mapping, units_f64};
+use crate::player::Player;
+use crate::read::{Record, color};
+use crate::{Drawing, Frame, RecordType, Warned, Warnings, dib};
+
+/// The record types of MS-WMF 2.3 that draw or cut the drawing: the bitmap, drawing and
+/// clipping records. An escape other than a comment counts too ([`draws`]). A record of one of
+/// these types that the decoder does not read is a skipped record.
+const DRAWS: &[u32] = &[
+    // Bitmap records.
+    codes::META_BITBLT,
+    codes::META_DIBBITBLT,
+    codes::META_STRETCHBLT,
+    codes::META_DIBSTRETCHBLT,
+    codes::META_SETDIBTODEV,
+    codes::META_STRETCHDIB,
+    // Drawing records.
+    codes::META_ARC,
+    codes::META_CHORD,
+    codes::META_ELLIPSE,
+    codes::META_EXTFLOODFILL,
+    codes::META_EXTTEXTOUT,
+    codes::META_FILLREGION,
+    codes::META_FLOODFILL,
+    codes::META_FRAMEREGION,
+    codes::META_INVERTREGION,
+    codes::META_LINETO,
+    codes::META_PAINTREGION,
+    codes::META_PATBLT,
+    codes::META_PIE,
+    codes::META_POLYLINE,
+    codes::META_POLYGON,
+    codes::META_POLYPOLYGON,
+    codes::META_RECTANGLE,
+    codes::META_ROUNDRECT,
+    codes::META_SETPIXEL,
+    codes::META_TEXTOUT,
+    // Clipping records.
+    codes::META_EXCLUDECLIPRECT,
+    codes::META_INTERSECTCLIPRECT,
+    codes::META_OFFSETCLIPRGN,
+    codes::META_SELECTCLIPREGION,
+];
+
+/// Whether a record of a type that the decoder does not read would draw or cut the drawing.
+fn draws(record: &Record<'_>) -> bool {
+    match record.kind() {
+        codes::META_ESCAPE => record.u16(6) != Some(codes::MFCOMMENT),
+        kind => DRAWS.contains(&kind),
+    }
+}
+
+/// The device pixels per inch of a WMF picture.
+const PIXELS_PER_INCH: i64 = 96;
+
+/// One device pixel of a WMF picture.
+const PIXEL: Length = Length::from_units(Length::UNITS_PER_INCH / PIXELS_PER_INCH);
+
+/// The millimeters of an inch.
+const MM_PER_INCH: f64 = 25.4;
+
+/// Plays a WMF file, with or without a placeable header, into `frame` and returns what it
+/// draws, in order, with the warnings of what it left out. A file without a WMF header gives
+/// `None`. Which records are left out depends on the file only, not on the frame.
+#[must_use]
+pub fn play_wmf(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
+    // The file read as one record, for the fields of its headers.
+    let whole = Record {
+        record_type: RecordType::Wmf(0),
+        bytes: file,
+    };
+    let placeable = whole.u32(0)? == codes::META_PLACEABLE_KEY;
+    let start = if placeable { 22 } else { 0 };
+    // META_HEADER: a file in memory (1) or on disk (2), with a header of 9 words.
+    if !matches!(whole.u16(start)?, 1 | 2) || whole.u16(start + 2)? != 9 {
+        return None;
+    }
+    let pixel = units_f64(PIXEL);
+    let (width, height) = (
+        units_f64(frame.width) / pixel,
+        units_f64(frame.height) / pixel,
+    );
+    // The map modes of fixed sizes count in millimeters of the device.
+    let per_mm = units_f64(Length::from_units(Length::UNITS_PER_INCH)) / MM_PER_INCH / pixel;
+    let header = Header {
+        frame: Rectangle {
+            left: 0.0,
+            top: 0.0,
+            right: width,
+            bottom: height,
+        },
+        pixels_per_mm: (per_mm, per_mm),
+    };
+    // With `MM_ANISOTROPIC`, the window fills the viewport, which is the picture's box.
+    let picture = Size { width, height };
+    let mut mapping = Mapping {
+        mode: MapMode::Anisotropic,
+        viewport_extent: picture,
+        window_extent: picture,
+        ..Mapping::default()
+    };
+    if placeable {
+        (mapping.window_origin, mapping.window_extent) = bounding_box(&whole)?;
+    }
+    let mut player = Player::new(header, frame, mapping);
+    let mut ended = false;
+    for record in records(file.get(start + 18..)?) {
+        ended = record.kind() == codes::META_EOF;
+        let decoded = decode(&record, player.warnings());
+        player.play(record.record_type, decoded);
+    }
+    Some(player.finish(ended))
+}
+
+/// The origin and the size of the bounding box of a placeable header.
+fn bounding_box(header: &Record<'_>) -> Option<(Point, Size)> {
+    let side = |at| header.i16(at).map(f64::from);
+    let (left, top, right, bottom) = (side(6)?, side(8)?, side(10)?, side(12)?);
+    Some((Point::new(left, top), Size::new(right - left, bottom - top)))
+}
+
+/// The records of a WMF file after its header, up to and with `META_EOF`.
+fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
+    let mut offset = 0usize;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        // The rest of the file read as one record, for the size and the function of the next.
+        let head = Record {
+            record_type: RecordType::Wmf(0),
+            bytes: file.get(offset..)?,
+        };
+        let words = usize::try_from(head.u32(0)?).ok()?;
+        let function = head.u16(4)?;
+        if words < 3 {
+            return None;
+        }
+        let bytes = file.get(offset..offset.checked_add(words.checked_mul(2)?)?)?;
+        offset += words * 2;
+        done = u32::from(function) == codes::META_EOF;
+        Some(Record {
+            record_type: RecordType::Wmf(function),
+            bytes,
+        })
+    })
+}
+
+/// A box that a record gives as bottom, right, top and left.
+fn box_at(record: &Record<'_>, offset: usize) -> Option<Rectangle> {
+    let side = |at| record.i16(offset + at).map(f64::from);
+    Some(Rectangle {
+        left: side(6)?,
+        top: side(4)?,
+        right: side(2)?,
+        bottom: side(0)?,
+    })
+}
+
+/// What a WMF record asks of the player, with the warnings of its fields; `None` when it
+/// does not read.
+pub(crate) fn decode<'a>(record: &Record<'a>, warnings: &mut Warnings) -> Option<Decoded<'a>> {
+    let word = |at| record.u16(at).map(u32::from);
+    let command = match record.kind() {
+        // The mapping (MS-WMF 2.3.5), each point as y and then x.
+        codes::META_SETMAPMODE => word(6).map(|mode| map_mode(warnings, record.record_type, mode)),
+        codes::META_SETWINDOWORG => yx(record, 6).map(Command::WindowOrigin),
+        codes::META_SETWINDOWEXT => {
+            extent(record, 6).map(|extent| window_extent(warnings, record.record_type, extent))
+        }
+        codes::META_SETVIEWPORTORG => yx(record, 6).map(Command::ViewportOrigin),
+        codes::META_SETVIEWPORTEXT => extent(record, 6).map(Command::ViewportExtent),
+        codes::META_OFFSETWINDOWORG => yx(record, 6).map(Command::MoveWindowOrigin),
+        codes::META_OFFSETVIEWPORTORG => yx(record, 6).map(Command::MoveViewportOrigin),
+        codes::META_SCALEWINDOWEXT => scale(record).map(Command::ScaleWindowExtent),
+        codes::META_SCALEVIEWPORTEXT => scale(record).map(Command::ScaleViewportExtent),
+        // The colors, the modes, the position and the saved states.
+        codes::META_SETPOLYFILLMODE => {
+            word(6).map(|mode| fill_mode(warnings, record.record_type, mode))
+        }
+        codes::META_SETROP2 => word(6).map(|mode| mix_mode(warnings, record.record_type, mode)),
+        codes::META_SETTEXTALIGN => {
+            word(6).map(|flags| text_align(warnings, record.record_type, flags))
+        }
+        codes::META_SETTEXTCOLOR => record.u32(6).map(|value| Command::TextColor(color(value))),
+        codes::META_SETBKCOLOR => record
+            .u32(6)
+            .map(|value| Command::BackgroundColor(color(value))),
+        codes::META_MOVETO => yx(record, 6).map(Command::MoveTo),
+        codes::META_SAVEDC => Some(Command::Save),
+        codes::META_RESTOREDC => record.i16(6).and_then(Restore::wmf).map(Command::Restore),
+        // Modes that the player does not keep: it draws no background behind text, adds no
+        // space after each character, draws left to right and adds no space to the break
+        // characters, whose count comes before their extra space.
+        codes::META_SETBKMODE => return word(6).map(|mode| kept(mode == codes::TRANSPARENT)),
+        codes::META_SETTEXTCHAREXTRA => return record.i16(6).map(|extra| kept(extra == 0)),
+        codes::META_SETLAYOUT => {
+            return word(6).map(|layout| kept(layout & codes::LAYOUT_RTL == 0));
+        }
+        codes::META_SETTEXTJUSTIFICATION => return record.i16(8).map(|extra| kept(extra == 0)),
+        // The objects, each at the lowest free place of the object table.
+        codes::META_CREATEPENINDIRECT => create_pen(record, warnings),
+        codes::META_CREATEBRUSHINDIRECT => create_brush(record, warnings),
+        codes::META_CREATEFONTINDIRECT => create_font(record, warnings),
+        codes::META_CREATEPALETTE | codes::META_CREATEREGION => Some(lowest_free(Object::Other)),
+        codes::META_CREATEPATTERNBRUSH | codes::META_DIBCREATEPATTERNBRUSH => {
+            Some(Command::Object(ObjectChange::PatternInFreePlace))
+        }
+        codes::META_SELECTOBJECT => word(6).map(ObjectChange::Select).map(Command::Object),
+        codes::META_DELETEOBJECT => record
+            .u16(6)
+            .map(ObjectChange::DeleteAndFree)
+            .map(Command::Object),
+        // Lines, polygons, rectangles and ellipses.
+        codes::META_LINETO => yx(record, 6).map(|to| Command::Shape(Shape::LineTo(vec![to]))),
+        codes::META_POLYGON => points(record).map(|points| figure(points, true)),
+        codes::META_POLYLINE => points(record).map(|points| figure(points, false)),
+        codes::META_POLYPOLYGON => polygons(record),
+        codes::META_RECTANGLE | codes::META_ROUNDRECT => rectangle(record),
+        codes::META_ELLIPSE => box_at(record, 6).map(Shape::Ellipse).map(Command::Shape),
+        // Bitmaps and text.
+        codes::META_STRETCHDIB => {
+            word(10).and_then(|usage| bitmap(record, 28, [26, 24, 22, 20], [18, 16, 14, 12], usage))
+        }
+        codes::META_DIBSTRETCHBLT => {
+            let rgb = codes::DIB_RGB_COLORS;
+            bitmap(record, 26, [24, 22, 20, 18], [16, 14, 12, 10], rgb)
+        }
+        // The source has the destination's width and height.
+        codes::META_DIBBITBLT => {
+            let rgb = codes::DIB_RGB_COLORS;
+            bitmap(record, 22, [20, 18, 16, 14], [12, 10, 16, 14], rgb)
+        }
+        codes::META_PATBLT => pattern_blit(record),
+        codes::META_TEXTOUT => text_out(record),
+        codes::META_EXTTEXTOUT => ext_text_out(record),
+        _ if draws(record) => return Some(Decoded::Skipped),
+        _ => return Some(Decoded::Ignored),
+    };
+    command.map(Decoded::Command)
+}
+
+/// A point that a record gives with y first, as `META_MOVETO` does.
+fn yx(record: &Record<'_>, offset: usize) -> Option<Point> {
+    let (y, x) = (record.i16(offset)?, record.i16(offset + 2)?);
+    Some(Point::new(f64::from(x), f64::from(y)))
+}
+
+/// An extent that a record gives with its height first, as `META_SETWINDOWEXT` does.
+fn extent(record: &Record<'_>, offset: usize) -> Option<Size> {
+    yx(record, offset).map(|Point { x, y }| Size::new(x, y))
+}
+
+/// The scale of `META_SCALEWINDOWEXT` and `META_SCALEVIEWPORTEXT`: the height by the first
+/// fraction and the width by the second, each given as its denominator and then its numerator.
+/// A denominator of 0 gives `None`.
+fn scale(record: &Record<'_>) -> Option<Scale> {
+    let fraction = |at| {
+        let denominator = record.i16(at)?;
+        let numerator = record.i16(at + 2)?;
+        (denominator != 0).then(|| f64::from(numerator) / f64::from(denominator))
+    };
+    Some(Scale {
+        width: fraction(10)?,
+        height: fraction(6)?,
+    })
+}
+
+/// `META_CREATEPENINDIRECT`: style, width and color.
+fn create_pen(record: &Record<'_>, warnings: &mut Warnings) -> Option<Command<'static>> {
+    let (style, width) = (u32::from(record.u16(6)?), f64::from(record.i16(8)?));
+    let object = Object::Pen(pen(
+        warnings,
+        record.record_type,
+        style,
+        width,
+        record.u32(12),
+    ));
+    Some(lowest_free(object))
+}
+
+/// `META_CREATEBRUSHINDIRECT`: style and color.
+fn create_brush(record: &Record<'_>, warnings: &mut Warnings) -> Option<Command<'static>> {
+    let style = u32::from(record.u16(6)?);
+    let object = Object::Brush(brush(warnings, record.record_type, style, record.u32(8)));
+    Some(lowest_free(object))
+}
+
+/// `META_CREATEFONTINDIRECT`. The width, the strike-out and a character set that MS-WMF does
+/// not name warn.
+fn create_font(record: &Record<'_>, warnings: &mut Warnings) -> Option<Command<'static>> {
+    let honoured =
+        record.i16(8)? == 0 && record.u8(18)? == 0 && CharacterSet::names(record.u8(19)?);
+    honour(warnings, record.record_type, honoured);
+    let font = font(record)?;
+    Some(lowest_free(Object::Font(font)))
+}
+
+/// The creation of `object` at the lowest free place of the object table.
+fn lowest_free(object: Object) -> Command<'static> {
+    Command::Object(ObjectChange::CreateInFreePlace(object))
+}
+
+/// The points of `META_POLYGON` and `META_POLYLINE`: their count, then each as x and y.
+fn points(record: &Record<'_>) -> Option<Vec<Point>> {
+    record.points_at(8, usize::from(record.u16(6)?), true)
+}
+
+/// One figure through `points`, closed for a polygon.
+fn figure(points: Vec<Point>, closed: bool) -> Command<'static> {
+    Command::Shape(Shape::Figures {
+        figures: vec![points],
+        closed,
+    })
+}
+
+/// `META_POLYPOLYGON`: the number of polygons, the points of each, and the points; the
+/// polygons before one that does not read, with the record cut there.
+fn polygons(record: &Record<'_>) -> Option<Command<'static>> {
+    let polygons = usize::from(record.u16(6)?);
+    let counts: Vec<usize> = (0..polygons)
+        .map(|index| record.u16(8 + 2 * index).map(usize::from))
+        .collect::<Option<_>>()?;
+    let mut offset = 8 + 2 * polygons;
+    let mut read = Vec::new();
+    let mut cut = false;
+    for count in counts {
+        let Some(points) = record.points_at(offset, count, true) else {
+            cut = true;
+            break;
+        };
+        offset += 4 * count;
+        read.push(points);
+    }
+    let polygons = read;
+    Some(Command::Shape(Shape::Polygons { polygons, cut }))
+}
+
+/// `META_RECTANGLE`: the box; `META_ROUNDRECT`: the height and the width of the corners, then
+/// the box. Corners of another size than 0 ask for rounded corners.
+fn rectangle(record: &Record<'_>) -> Option<Command<'static>> {
+    let round = record.kind() == codes::META_ROUNDRECT;
+    let corners = box_at(record, if round { 10 } else { 6 })?;
+    let square = record.i16(6) == Some(0) && record.i16(8) == Some(0);
+    let rounded = round && !square;
+    Some(Command::Shape(Shape::Rectangle { corners, rounded }))
+}
+
+/// A bitmap record: the offset of its DIB, the offsets of the destination's x, y, width and
+/// height and of the source's, and the color usage of its color table; `None` for another
+/// raster operation than a copy and those that combine the source with what lies under it.
+fn bitmap<'a>(
+    record: &Record<'a>,
+    at: usize,
+    [x, y, width, height]: [usize; 4],
+    [sx, sy, sw, sh]: [usize; 4],
+    usage: u32,
+) -> Option<Command<'a>> {
+    let draw = Draw::of(record.u32(6)?)?;
+    let field = |offset| record.i16(offset).map(i32::from);
+    let length = |offset| field(offset).map(f64::from);
+    let corner = Point::new(length(x)?, length(y)?);
+    let size = Size::new(length(width)?, length(height)?);
+    let shown = Part {
+        x: field(sx)?,
+        y: field(sy)?,
+        width: field(sw)?,
+        height: field(sh)?,
+    };
+    let (info, bits) = dib::split(record.bytes.get(at..)?)?;
+    Some(Command::Bitmap {
+        corners: Rectangle::at(corner, size),
+        bitmap: Bitmap { info, bits, usage },
+        source: Some(shown),
+        draw,
+    })
+}
+
+/// `META_PATBLT`: the raster operation, then the height, the width, y and x of the box, which
+/// the operation fills with the brush or combines without a source.
+fn pattern_blit(record: &Record<'_>) -> Option<Command<'static>> {
+    let corners = Rectangle::at(yx(record, 14)?, extent(record, 10)?);
+    sourceless(record.u32(6)?, corners)
+}
+
+/// `META_TEXTOUT`: the count, the text, and then the point.
+fn text_out<'a>(record: &Record<'a>) -> Option<Command<'a>> {
+    let count = usize::from(record.u16(6)?);
+    let bytes = record.bytes.get(8..8 + count)?;
+    let reference = yx(record, 8 + count + count % 2)?;
+    Some(Command::Text(TextLine {
+        text: TextUnits::Narrow(bytes),
+        reference,
+        advances: None,
+        clip: TextClip::Whole,
+        background: None,
+        mode: GraphicsMode::Compatible,
+    }))
+}
+
+/// `META_EXTTEXTOUT`: the point, the count, the options, a rectangle when the options ask for
+/// one, the text, and the advances when the record has room for them. The player draws the
+/// text without the clip of its rectangle, and with `ETO_OPAQUE` the background color fills the
+/// rectangle first.
+fn ext_text_out<'a>(record: &Record<'a>) -> Option<Command<'a>> {
+    let reference = yx(record, 6)?;
+    let count = usize::from(record.u16(10)?);
+    // These two options come with a rectangle.
+    let options = u32::from(record.u16(12)?);
+    let boxed = codes::ETO_OPAQUE | codes::ETO_CLIPPED;
+    let start = if options & boxed == 0 { 14 } else { 22 };
+    // The rectangle is a `Rect`: left, top, right and bottom.
+    let side = |at| record.i16(at).map(f64::from);
+    let background = match (side(14), side(16), side(18), side(20)) {
+        (Some(left), Some(top), Some(right), Some(bottom)) if start == 22 => {
+            let rectangle = Rectangle {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            text_background(options, rectangle)
+        }
+        _ => None,
+    };
+    let bytes = record.bytes.get(start..start + count)?;
+    let after = start + count + count % 2;
+    let advances: Option<Vec<f64>> = (0..count)
+        .map(|index| record.i16(after + 2 * index).map(f64::from))
+        .collect();
+    let clip = if options & codes::ETO_CLIPPED == 0 {
+        TextClip::Whole
+    } else {
+        TextClip::NotDrawn
+    };
+    Some(Command::Text(TextLine {
+        text: TextUnits::Narrow(bytes),
+        reference,
+        advances,
+        clip,
+        background,
+        mode: GraphicsMode::Compatible,
+    }))
+}
+
+/// `META_CREATEFONTINDIRECT`: a `LOGFONT` with an 8-bit face name, which MS-WMF 2.2.1.2 gives
+/// as Latin-1.
+fn font(record: &Record<'_>) -> Option<Font> {
+    let face: Vec<u8> = record
+        .bytes
+        .get(24..)?
+        .iter()
+        .take(32)
+        .take_while(|byte| **byte != 0)
+        .copied()
+        .collect();
+    Some(Font {
+        face: character_set::latin1(&face),
+        height: i32::from(record.i16(6)?),
+        escapement: i32::from(record.i16(10)?),
+        weight: i32::from(record.i16(14)?),
+        italic: record.u8(16)? != 0,
+        underline: record.u8(17)? != 0,
+        charset: CharacterSet::of(record.u8(19)?),
+        charset_value: record.u8(19)?,
+        pitch_and_family: record.u8(23)?,
+    })
+}
+
+#[cfg(test)]
+mod tests;

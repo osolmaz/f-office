@@ -1,0 +1,187 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate release tag and metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: check
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          VERSION="${TAG#v}"
+          if [ "v${VERSION}" != "${TAG}" ]; then
+            echo "Release tag must start with v (got ${TAG})"
+            exit 1
+          fi
+          CARGO_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          NPM_VER=$(node -p 'require("./packages/js/package.json").version')
+          if [ "${CARGO_VER}" != "${VERSION}" ] || [ "${NPM_VER}" != "${VERSION}" ]; then
+            echo "Version mismatch: tag=${VERSION} Cargo.toml=${CARGO_VER} package.json=${NPM_VER}"
+            exit 1
+          fi
+          git merge-base --is-ancestor "${GITHUB_SHA}" origin/main || {
+            echo "Tagged commit ${GITHUB_SHA} is not on origin/main"
+            exit 1
+          }
+          if npm view "@f-office/wasm@${VERSION}" version >/dev/null 2>&1; then
+            echo "@f-office/wasm@${VERSION} is already published on npm"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+  publish-crates:
+    name: Publish crates to crates.io
+    needs: validate
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - name: Publish workspace crates in topological order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          VERSION="${{ needs.validate.outputs.version }}"
+          LAYERS=(
+            "f-office-effects f-office-hyphenate f-office-jpeg f-office-truetype f-office-units f-office-warnings f-office-xml"
+            "f-office-fonts f-office-opc"
+            "f-office-paint"
+            "f-office-drawingml f-office-emf f-office-pdf f-office-raster f-office-vml"
+            "f-office-docx"
+            "f-office"
+            "f-office-cli f-office-wasm"
+          )
+          for layer in "${LAYERS[@]}"; do
+            for crate in ${layer}; do
+              if cargo info "${crate}@${VERSION}" >/dev/null 2>&1; then
+                echo "Skipping ${crate}@${VERSION} (already published)"
+                continue
+              fi
+              cargo publish -p "${crate}"
+            done
+            sleep 25
+          done
+
+  publish-npm:
+    name: Build and publish @f-office/wasm to npm
+    needs: validate
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Install wasm-bindgen-cli and binaryen
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          sudo apt-get update && sudo apt-get install -y binaryen
+      - name: Build, verify, and publish @f-office/wasm
+        run: |
+          npm --prefix packages/js ci || npm --prefix packages/js install
+          node packages/js/scripts/build.mjs
+          node packages/js/scripts/smoke.mjs
+          npx --yes publint packages/js
+          npm --prefix packages/js publish --provenance --access public
+
+  build-binaries:
+    name: Build foffice (${{ matrix.target }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build foffice binary
+        run: cargo build --release --locked -p f-office-cli --target ${{ matrix.target }}
+      - name: Package release archive
+        shell: bash
+        run: |
+          VERSION="${{ needs.validate.outputs.version }}"
+          NAME="foffice-v${VERSION}-${{ matrix.target }}"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            cp "target/${{ matrix.target }}/release/foffice.exe" "${STAGE}/"
+            cp LICENSE-MIT LICENSE-APACHE NOTICE README.md "${STAGE}/"
+            (cd "${STAGE}" && 7z a "../${NAME}.zip" .)
+          else
+            cp "target/${{ matrix.target }}/release/foffice" "${STAGE}/"
+            cp LICENSE-MIT LICENSE-APACHE NOTICE README.md "${STAGE}/"
+            tar -czf "dist/${NAME}.tar.gz" -C "${STAGE}" .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: foffice-${{ matrix.target }}
+          path: dist/foffice-*.*
+
+  upload-release-assets:
+    name: Upload CLI archives and checksums
+    needs: [validate, build-binaries]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd artifacts
+          sha256sum foffice-* > SHA256SUMS.txt
+          gh release upload "${{ github.event.release.tag_name }}" foffice-* SHA256SUMS.txt --clobber

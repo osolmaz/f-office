@@ -1,0 +1,499 @@
+use super::*;
+
+/// A pie of four slices in a picture of 1140 × 640 pixels, seen at a tilt of 30 degrees with
+/// an angle of view of 15 degrees.
+fn picture() -> Picture {
+    let colors = [
+        [68, 114, 196],
+        [237, 125, 49],
+        [165, 165, 165],
+        [255, 192, 0],
+    ];
+    let swings = [210, 82, 36, 32].map(|degrees| degrees * DEGREE);
+    let mut start = -90 * DEGREE;
+    let slices = swings
+        .iter()
+        .zip(colors)
+        .map(|(&swing, color)| {
+            let slice = Slice {
+                start: Angle(start),
+                swing: Angle(swing),
+                color,
+                explosion: 0,
+            };
+            start += swing;
+            slice
+        })
+        .collect();
+    Picture {
+        width: 1140,
+        height: 640,
+        scene: Scene::Pie(Pie {
+            tilt: Angle(30 * DEGREE),
+            angle_of_view: Angle(15 * DEGREE),
+            thickness: Share::ratio(24, 100).unwrap(),
+            margin: Share::ratio(139, 10_000).unwrap(),
+            slices,
+        }),
+    }
+}
+
+/// The alpha of each pixel of `pixels`, row by row.
+fn alphas(pixels: &[u8]) -> Vec<u8> {
+    pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[_, _, _, alpha]| *alpha)
+        .collect()
+}
+
+#[test]
+fn reads_the_bytes_that_it_writes() {
+    let mut picture = picture();
+    if let Scene::Pie(pie) = &mut picture.scene
+        && let Some(first) = pie.slices.first_mut()
+    {
+        first.explosion = 25;
+    }
+    assert_eq!(bytes::read(&picture.encode()), Some(picture));
+}
+
+#[test]
+fn pulls_out_3d_pie_slices_and_shifts_slice_top_points() {
+    let mut exploded = picture();
+    if let Scene::Pie(pie) = &mut exploded.scene {
+        for slice in &mut pie.slices {
+            slice.explosion = 25;
+        }
+    }
+    let half = Share::ratio(1, 2).unwrap();
+    let plain = picture().top_point(Angle(0), half).unwrap();
+    let shifted = exploded.slice_top_point(Angle(0), half, 25).unwrap();
+    let unpulled = exploded.slice_top_point(Angle(0), half, 0).unwrap();
+    // At 25% explosion, the pulled slice's midpoint sits at (0.5 + 0.25) / 1.25 = 0.60 of the
+    // outer radius, further right than the unexploded 0.50 and the unpulled 0.40.
+    assert!(shifted.across.hundred_thousandths() > plain.across.hundred_thousandths());
+    assert!(plain.across.hundred_thousandths() > unpulled.across.hundred_thousandths());
+    let Rgba { pixels, .. } = draw(&exploded.encode(), u64::MAX).unwrap();
+    assert!(alphas(&pixels).contains(&255));
+}
+
+#[test]
+fn refuses_bytes_that_are_not_a_picture() {
+    let mut data = picture().encode();
+    assert_eq!(bytes::read(&data[..data.len() - 1]), None);
+    data.push(0);
+    assert_eq!(bytes::read(&data), None);
+    assert_eq!(draw(b"FEFP0", u64::MAX), Err(DrawError::Unreadable));
+    let mut unknown_scene = picture().encode();
+    if let Some(kind) = unknown_scene.get_mut(13) {
+        *kind = 0;
+    }
+    assert_eq!(bytes::read(&unknown_scene), None);
+}
+
+#[test]
+fn refuses_a_picture_above_the_limit() {
+    let data = picture().encode();
+    assert_eq!(draw(&data, 1140 * 640 * 4 - 1), Err(DrawError::Limit));
+    assert!(draw(&data, 1140 * 640 * 4).is_ok());
+}
+
+#[test]
+fn takes_shares_rounded_down_and_refuses_shares_of_nothing() {
+    assert_eq!(Share::ratio(1, 3), Some(Share(33_333)));
+    assert_eq!(Share::ratio(1, 0), None);
+    assert_eq!(Share::ratio(-1, 2), None);
+    assert_eq!(Share::ratio(i64::MAX, 1), None);
+}
+
+#[test]
+fn places_points_of_the_top_face_in_perspective() {
+    let picture = picture();
+    let half = Share::ratio(1, 2).unwrap();
+    let at = |degrees: i64| {
+        let point = picture.top_point(Angle(degrees * DEGREE), half).unwrap();
+        (
+            point.across.hundred_thousandths(),
+            point.down.hundred_thousandths(),
+        )
+    };
+    // The shares of the camera's projection, worked out apart from this crate.
+    for (degrees, (across, down)) in [
+        (0, (72_890, 33_051)),
+        (90, (50_000, 53_790)),
+        (180, (27_110, 33_051)),
+        (300, (60_592, 17_975)),
+    ] {
+        let (x, y) = at(degrees);
+        assert!(
+            x.abs_diff(across) <= 2 && y.abs_diff(down) <= 2,
+            "{degrees}: {x} {y}"
+        );
+    }
+    let center = picture
+        .top_point(Angle(0), Share::ratio(0, 1).unwrap())
+        .unwrap();
+    assert_eq!(center.across.hundred_thousandths(), 50_000);
+    let empty = Picture {
+        width: 0,
+        ..picture
+    };
+    assert_eq!(empty.top_point(Angle(0), half), None);
+}
+
+#[test]
+fn refuses_a_picture_without_pixels() {
+    let mut picture = picture();
+    picture.width = 0;
+    assert_eq!(draw(&picture.encode(), u64::MAX), Err(DrawError::Unfit));
+}
+
+#[test]
+fn computes_sines_and_cosines_as_the_platform_within_a_tiny_error() {
+    for degrees in -720..=720 {
+        let (sin, cos) = trig::sin_cos(degrees * DEGREE / 4);
+        let radians = f64::from(i32::try_from(degrees).unwrap()).to_radians() / 4.0;
+        assert!((sin - radians.sin()).abs() < 1e-15, "{degrees}");
+        assert!((cos - radians.cos()).abs() < 1e-15, "{degrees}");
+    }
+}
+
+#[test]
+fn draws_the_pie_inside_the_picture_less_its_margin() {
+    let Rgba {
+        width,
+        height,
+        pixels,
+    } = draw(&picture().encode(), u64::MAX).unwrap();
+    assert_eq!((width, height), (1140, 640));
+    let alpha = alphas(&pixels);
+    let rows: Vec<usize> = (0..640)
+        .filter(|&row| alpha[row * 1140..(row + 1) * 1140].iter().any(|&a| a > 0))
+        .collect();
+    let columns: Vec<usize> = (0..1140)
+        .filter(|&column| (0..640).any(|row| alpha[row * 1140 + column] > 0))
+        .collect();
+    let height_shown = rows.last().unwrap() - rows.first().unwrap() + 1;
+    assert!((619..=624).contains(&height_shown), "{height_shown}");
+    assert!(columns.len() < 1100, "{}", columns.len());
+}
+
+#[test]
+fn gives_edge_pixels_one_of_nine_alphas_and_the_top_its_lit_color() {
+    let pixels = draw(&picture().encode(), u64::MAX).unwrap().pixels;
+    let alpha = alphas(&pixels);
+    assert!(alpha.iter().all(|a| samples_alpha().contains(a)));
+    assert!(alpha.contains(&127) && alpha.contains(&0) && alpha.contains(&255));
+    let middle = (200 * 1140 + 700) * 4;
+    // The light gives the top of 68, 114, 196 a little less than its color.
+    assert_eq!(&pixels[middle..middle + 4], &[67, 112, 193, 255]);
+}
+
+fn samples_alpha() -> [u8; 9] {
+    [0, 32, 64, 96, 127, 159, 191, 223, 255]
+}
+
+#[test]
+fn lights_the_wall_more_on_the_left_than_on_the_right() {
+    let pixels = draw(&picture().encode(), u64::MAX).unwrap().pixels;
+    // The pixel of each column two rows above the figure's lower edge.
+    let wall = |column: usize| {
+        let bottom = (0..640)
+            .rev()
+            .find(|row| pixels[(row * 1140 + column) * 4 + 3] == 255)
+            .unwrap();
+        let at = ((bottom - 2) * 1140 + column) * 4;
+        pixels[at..at + 4].to_vec()
+    };
+    assert_eq!(wall(570), [37, 62, 107, 255]);
+    // From the middle to the right, the wall keeps its color without light alone.
+    assert_eq!(wall(1000), [26, 44, 76, 255]);
+}
+
+/// The place of `x` and `y` pixels, in 1,024ths, from the picture's top left corner.
+fn place(x: f64, y: f64) -> Place {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the test's places are small"
+    )]
+    let units = |pixels: f64| PixelLength((pixels * 1024.0).round() as i64);
+    Place {
+        x: units(x),
+        y: units(y),
+    }
+}
+
+/// A rectangle's contour from `left` and `top` to `right` and `bottom`, in pixels.
+fn rectangle(left: f64, top: f64, right: f64, bottom: f64) -> Vec<Segment> {
+    vec![
+        Segment::MoveTo(place(left, top)),
+        Segment::LineTo(place(right, top)),
+        Segment::LineTo(place(right, bottom)),
+        Segment::LineTo(place(left, bottom)),
+        Segment::Close,
+    ]
+}
+
+/// The shadow of a rectangle of 60 × 20 pixels in a picture of 100 × 60, at 43% of black,
+/// blurred by a standard deviation of `sigma` pixels.
+fn shadow(left: f64, sigma: f64) -> Picture {
+    #[expect(clippy::cast_possible_truncation, reason = "the test's blur is small")]
+    let blur = PixelLength((sigma * 1024.0).round() as i64);
+    Picture {
+        width: 100,
+        height: 60,
+        scene: Scene::Shadow(Shadow {
+            outlines: vec![Outline {
+                segments: rectangle(left, 20.0, left + 60.0, 40.0),
+                rule: FillRule::NonZero,
+                stroke: PixelLength::ZERO,
+            }],
+            mask: None,
+            blur,
+            color: [0, 0, 0],
+            opacity: Share::ratio(43, 100).unwrap(),
+        }),
+    }
+}
+
+#[test]
+fn draws_a_quadratic_curve_as_its_cubic_curve() {
+    // The controls of the cubic curve lie two thirds of the way from the ends to the
+    // quadratic curve's control.
+    let quarter = |curve: Segment| {
+        let mut picture = shadow(20.0, 1.0);
+        if let Scene::Shadow(shadow) = &mut picture.scene {
+            shadow.outlines = vec![Outline {
+                segments: vec![Segment::MoveTo(place(20.0, 10.0)), curve, Segment::Close],
+                rule: FillRule::NonZero,
+                stroke: PixelLength::ZERO,
+            }];
+        }
+        draw(&picture.encode(), u64::MAX).unwrap().pixels
+    };
+    let quadratic = quarter(Segment::QuadTo(place(80.0, 10.0), place(80.0, 49.0)));
+    let cubic = quarter(Segment::CubicTo(
+        place(60.0, 10.0),
+        place(80.0, 23.0),
+        place(80.0, 49.0),
+    ));
+    assert_eq!(quadratic, cubic);
+    assert!(alphas(&quadratic).iter().any(|&alpha| alpha > 0));
+}
+
+#[test]
+fn reads_the_bytes_of_a_shadow_that_it_writes() {
+    let mut picture = shadow(20.0, 2.0);
+    if let Scene::Shadow(shadow) = &mut picture.scene {
+        shadow.outlines.push(Outline {
+            segments: vec![
+                Segment::MoveTo(place(1.0, 2.0)),
+                Segment::CubicTo(place(3.0, 4.0), place(5.0, 6.0), place(7.0, 8.0)),
+                Segment::QuadTo(place(9.0, 10.0), place(11.0, 12.0)),
+                Segment::Close,
+            ],
+            rule: FillRule::EvenOdd,
+            stroke: PixelLength::ratio(3, 2).unwrap(),
+        });
+    }
+    let data = picture.encode();
+    assert_eq!(bytes::read(&data), Some(picture));
+    assert_eq!(bytes::read(&data[..data.len() - 1]), None);
+}
+
+#[test]
+fn covers_a_sharp_shadow_by_the_samples_of_each_pixel() {
+    let Rgba { pixels, .. } = draw(&shadow(20.5, 0.0).encode(), u64::MAX).unwrap();
+    let alpha = alphas(&pixels);
+    let at = |column: usize, row: usize| alpha[row * 100 + column];
+    // 255 times 43% is 109.65; the left edge halves the samples of column 20.
+    assert_eq!(at(50, 30), 110);
+    assert_eq!(at(20, 30), 55);
+    assert_eq!(at(19, 30), 0);
+    assert_eq!(at(50, 19), 0);
+    assert!(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|[r, g, b, _]| [r, g, b] == [&0, &0, &0])
+    );
+}
+
+#[test]
+fn blurs_a_shadow_by_a_gaussian_that_halves_the_cover_at_its_edge() {
+    let alpha = alphas(&draw(&shadow(20.0, 2.0).encode(), u64::MAX).unwrap().pixels);
+    let at = |column: usize, row: usize| i32::from(alpha[row * 100 + column]);
+    assert_eq!(at(50, 30), 110);
+    // At the middles of the columns either side of the left edge, half a pixel away, a
+    // Gaussian of 2 pixels covers 0.599 and 0.401 of 110.
+    assert!((at(20, 30) - 66).abs() <= 1, "{}", at(20, 30));
+    assert!((at(19, 30) - 44).abs() <= 1, "{}", at(19, 30));
+    // Three standard deviations out, the blur reaches no further.
+    assert_eq!(at(13, 30), 0);
+    assert_eq!(at(50, 13), 0);
+    // The blur is the same on each side.
+    assert_eq!(at(20, 30), at(79, 30));
+    assert_eq!(at(50, 20), at(50, 39));
+}
+
+#[test]
+fn casts_a_shadow_from_every_outline_by_its_rule() {
+    let mut picture = shadow(20.0, 0.0);
+    if let Scene::Shadow(shadow) = &mut picture.scene {
+        // A ring around the rectangle and the rectangle inside it: the rule leaves the ring's
+        // hole uncovered, and the rectangle covers it.
+        let mut ring = rectangle(10.0, 10.0, 90.0, 50.0);
+        ring.extend(rectangle(15.0, 15.0, 85.0, 45.0));
+        shadow.outlines.push(Outline {
+            segments: ring,
+            rule: FillRule::EvenOdd,
+            stroke: PixelLength::ZERO,
+        });
+    }
+    let alpha = alphas(&draw(&picture.encode(), u64::MAX).unwrap().pixels);
+    let at = |column: usize, row: usize| alpha[row * 100 + column];
+    assert_eq!(at(12, 30), 110);
+    assert_eq!(at(17, 30), 0);
+    assert_eq!(at(50, 30), 110);
+    assert_eq!(at(5, 30), 0);
+}
+
+#[test]
+fn gives_no_top_point_in_a_shadow() {
+    let half = Share::ratio(1, 2).unwrap();
+    assert_eq!(shadow(20.0, 2.0).top_point(Angle(0), half), None);
+}
+
+#[test]
+fn refuses_a_shadow_whose_blur_is_too_wide() {
+    let picture = shadow(20.0, 5_000.0);
+    assert_eq!(draw(&picture.encode(), u64::MAX), Err(DrawError::Unfit));
+    let picture = shadow(20.0, -1.0);
+    assert_eq!(draw(&picture.encode(), u64::MAX), Err(DrawError::Unfit));
+}
+
+#[test]
+fn expands_a_stroked_outline_by_half_the_stroke_width_with_round_corners() {
+    let mut picture = shadow(20.0, 0.0);
+    if let Scene::Shadow(shadow) = &mut picture.scene {
+        shadow.opacity = Share::ratio(1, 1).unwrap();
+        // A 4-pixel stroke expands the 20..80 by 20..40 rectangle by 2 pixels on each side.
+        shadow.outlines[0].stroke = PixelLength::ratio(4, 1).unwrap();
+    }
+    let alpha = alphas(&draw(&picture.encode(), u64::MAX).unwrap().pixels);
+    let at = |column: usize, row: usize| alpha[row * 100 + column];
+    // Inside the expanded band along the left edge (columns 18 and 19) is fully covered, and
+    // column 17 lies outside.
+    assert_eq!(at(19, 30), 255);
+    assert_eq!(at(18, 30), 255);
+    assert_eq!(at(17, 30), 0);
+    // At the top-left corner (20, 20), pixel (18, 18) has center (18.5, 18.5), distance sqrt(4.5)
+    // = 2.12 px > 2 px, so a round join leaves its corner samples uncovered (less than full).
+    assert!(at(18, 18) < 255);
+    assert!(at(18, 18) > 0);
+}
+
+#[test]
+fn refuses_a_shadow_outline_whose_stroke_is_unfit() {
+    let mut negative = shadow(20.0, 0.0);
+    if let Scene::Shadow(shadow) = &mut negative.scene {
+        shadow.outlines[0].stroke = PixelLength::ratio(-1, 1).unwrap();
+    }
+    assert_eq!(draw(&negative.encode(), u64::MAX), Err(DrawError::Unfit));
+    let mut huge = shadow(20.0, 0.0);
+    if let Scene::Shadow(shadow) = &mut huge.scene {
+        shadow.outlines[0].stroke = PixelLength::ratio(5_000, 1).unwrap();
+    }
+    assert_eq!(draw(&huge.encode(), u64::MAX), Err(DrawError::Unfit));
+}
+
+#[test]
+fn reads_and_draws_picture_mask_shadows_with_outlines_opacity_and_rotation() {
+    let full = Share::ratio(1, 1).unwrap();
+    let half = Share::ratio(1, 2).unwrap();
+    let zero = Share::ratio(0, 1).unwrap();
+    let mut ring = rectangle(10.0, 10.0, 90.0, 50.0);
+    ring.extend(rectangle(15.0, 15.0, 85.0, 45.0));
+    let mask = PictureMask {
+        source: MaskSource::Image {
+            format: MaskFormat::Png,
+            data: vec![1, 2, 3, 4],
+        },
+        opacity: half,
+        origin: place(20.0, 20.0),
+        across: place(80.0, 20.0),
+        down: place(20.0, 40.0),
+        clip: [zero, zero, full, full],
+    };
+    let picture = Picture {
+        width: 100,
+        height: 60,
+        scene: Scene::Shadow(Shadow {
+            outlines: vec![Outline {
+                segments: ring,
+                rule: FillRule::EvenOdd,
+                stroke: PixelLength::ZERO,
+            }],
+            mask: Some(mask),
+            blur: PixelLength::ZERO,
+            color: [0, 0, 0],
+            opacity: Share::ratio(43, 100).unwrap(),
+        }),
+    };
+    let encoded = picture.encode();
+    assert_eq!(bytes::read(&encoded), Some(picture));
+    assert_eq!(draw(&encoded, u64::MAX), Err(DrawError::Unfit));
+    // Two columns in the source mask: left half clear (0), right half opaque (255).
+    let Rgba { pixels, .. } = draw_with(&encoded, u64::MAX, |format, data, _| {
+        assert_eq!(format, MaskFormat::Png);
+        assert_eq!(data, &[1, 2, 3, 4]);
+        Ok(AlphaChannel {
+            width: 2,
+            height: 1,
+            alphas: vec![0, 255],
+        })
+    })
+    .unwrap();
+    let alpha = alphas(&pixels);
+    let at = |column: usize, row: usize| alpha[row * 100 + column];
+    // Border ring has full cover (110), clear gap is 0, clear left half is 0, opaque right half
+    // scaled by 50% picture opacity is 55.
+    assert_eq!(
+        [at(12, 30), at(17, 30), at(25, 30), at(75, 30)],
+        [110, 0, 0, 55]
+    );
+}
+
+#[test]
+fn draws_opaque_picture_mask_without_image_decoder() {
+    let full = Share::ratio(1, 1).unwrap();
+    let half = Share::ratio(1, 2).unwrap();
+    let zero = Share::ratio(0, 1).unwrap();
+    let picture = Picture {
+        width: 40,
+        height: 40,
+        scene: Scene::Shadow(Shadow {
+            outlines: Vec::new(),
+            mask: Some(PictureMask {
+                source: MaskSource::Opaque,
+                opacity: half,
+                // Rotated 90° CW: origin (30, 10), across (30, 30), down (10, 10).
+                origin: place(30.0, 10.0),
+                across: place(30.0, 30.0),
+                down: place(10.0, 10.0),
+                clip: [zero, zero, half, full],
+            }),
+            blur: PixelLength::ZERO,
+            color: [0, 0, 0],
+            opacity: full,
+        }),
+    };
+    let Rgba { pixels, .. } = draw(&picture.encode(), u64::MAX).unwrap();
+    let alpha = alphas(&pixels);
+    let at = |column: usize, row: usize| alpha[row * 40 + column];
+    // u runs down from y=10..30 and is clipped to [0, 0.5) => y=10..20 is 128, y=20..30 is 0.
+    assert_eq!([at(20, 15), at(20, 25), at(5, 15)], [128, 0, 0]);
+}

@@ -1,0 +1,1630 @@
+//! Run properties (`w:rPr`): fonts, sizes, character formats and text effects.
+
+use f_office_units::Length;
+use f_office_units::scale::DRAWING_WHOLE;
+use f_office_xml::NodeId;
+use f_office_xml::enumeration::{Case, Values, another, own};
+
+use super::border::{BORDER_LINE, LineStyle};
+use super::color::{HIGHLIGHT, parse_color, read_text_color};
+use super::{Color, SetIn, overlay, read_shading};
+use crate::ns::{W, W14};
+use crate::on_off::{self, off_also_for_none};
+use crate::reader::PartReader;
+use crate::warnings::Feature;
+
+/// A font named directly or through the theme.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontRef {
+    /// A font family name.
+    Name(String),
+    /// The theme's minor (body) Latin font.
+    MinorLatin,
+    /// The theme's major (heading) Latin font.
+    MajorLatin,
+    /// The theme's minor (body) complex script font.
+    MinorBidi,
+    /// The theme's major (heading) complex script font.
+    MajorBidi,
+    /// The theme's minor (body) East Asian font.
+    MinorEastAsia,
+    /// The theme's major (heading) East Asian font.
+    MajorEastAsia,
+}
+
+impl FontRef {
+    /// The font that the typeface of a DrawingML run names (`a:latin typeface`): the theme's
+    /// minor or major Latin font for the references `+mn-lt` and `+mj-lt`, else the family of
+    /// that name.
+    pub(crate) fn of_typeface(face: &str) -> Self {
+        match face {
+            "+mn-lt" => Self::MinorLatin,
+            "+mj-lt" => Self::MajorLatin,
+            name => Self::Name(name.to_owned()),
+        }
+    }
+}
+
+/// Run properties. `None` means "not set here", so that the cascade can fill it in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunProps {
+    /// The font for ASCII characters.
+    pub font_ascii: Option<FontRef>,
+    /// The font for other Latin characters.
+    pub font_hansi: Option<FontRef>,
+    /// Bold.
+    pub bold: Option<bool>,
+    /// Italic.
+    pub italic: Option<bool>,
+    /// Font size in half-points.
+    pub size: Option<i64>,
+    /// Text color.
+    pub color: Option<Color>,
+    /// The underline (`w:u`): its kind, or [`Underline::None`].
+    pub underline: Option<Underline>,
+    /// The line through the text: a single one (`w:strike`), a double one (`w:dstrike`), or
+    /// none.
+    pub strike: Option<Strike>,
+    /// Whether the run belongs to a tracked change, which marks its lines in the margin: it
+    /// lies in `w:ins` or `w:del`, or its `w:rPr` holds `w:rPrChange`.
+    pub changed: Option<bool>,
+    /// The fill behind the text (`w:shd`).
+    pub shading: Option<Color>,
+    /// The highlight behind the text (`w:highlight`), which covers the shading.
+    pub highlight: Option<Color>,
+    /// Show all letters as capitals.
+    pub caps: Option<bool>,
+    /// Show lower-case letters as smaller capitals.
+    pub small_caps: Option<bool>,
+    /// Superscript or subscript.
+    pub vertical: Option<VerticalAlign>,
+    /// The scripts of an equation that the run of the equation is in, which set its size and
+    /// rise in place of `vertical`.
+    pub math_script: Option<MathScript>,
+    /// Whether the run is text of an equation: a math run other than normal text (`m:nor`), or
+    /// a character that a structure of an equation draws itself. Such text asks for the upright
+    /// face whatever its italic: the italic of math is the mathematical italic letters.
+    pub math: Option<bool>,
+    /// How far the text is raised (positive) or lowered (negative) from the baseline
+    /// (`w:position`, in half-points).
+    pub position: Option<Length>,
+    /// Hidden text, which is not drawn.
+    pub hidden: Option<bool>,
+    /// The text of a phantom of an equation that is not shown: it takes its room in the line
+    /// and draws nothing.
+    pub phantom: Option<bool>,
+    /// The smallest font size in half-points that is kerned (`w:kern`); 0 turns kerning off.
+    pub kern: Option<i64>,
+    /// Extra space after each character, negative to condense (`w:spacing` in `w:rPr`).
+    pub spacing: Option<Length>,
+    /// The width of the characters in percent of their normal width (`w:w`).
+    pub scale: Option<i64>,
+    /// The line along the outline of each glyph (`w14:textOutline`).
+    pub outline: Option<TextOutline>,
+    /// The shadow of the run's text (`w14:shadow`), when it shows.
+    pub shadow: Option<TextShadow>,
+    /// Whether the run has a reflection or a 3-D format (`w14:reflection` or `w14:props3d`),
+    /// whatever their values. F-Office does not draw these effects.
+    pub effect: Option<bool>,
+    /// Whether standard ligatures are on (`w14:ligatures`).
+    pub ligatures: Option<bool>,
+    /// The font for complex script characters, such as Arabic and Hebrew (`w:rFonts w:cs`).
+    pub font_cs: Option<Box<FontRef>>,
+    /// The font size of complex script characters in half-points (`w:szCs`).
+    pub size_cs: Option<i64>,
+    /// Bold for complex script characters (`w:bCs`).
+    pub bold_cs: Option<bool>,
+    /// Italic for complex script characters (`w:iCs`).
+    pub italic_cs: Option<bool>,
+    /// Whether every character of the run takes complex script properties (`w:cs`).
+    pub complex: Option<bool>,
+    /// The run direction (`w:rtl`), which also selects complex script formatting.
+    pub rtl: Option<bool>,
+    /// For a run that shows a page number or page count that Word computes: the direction of
+    /// the number, in place of `rtl`. It is that of the run of the field's code, and right
+    /// to left in a header or footer. No markup sets it; the reader of fields does.
+    pub field_rtl: Option<bool>,
+    /// Whether the run lies in the shown result of a text form field (`FORMTEXT`). No markup
+    /// sets it; the reader of fields does.
+    pub form_text: Option<bool>,
+    /// The font for East Asian characters, such as Chinese, Japanese and Korean
+    /// (`w:rFonts w:eastAsia`).
+    pub font_east_asia: Option<Box<FontRef>>,
+    /// Whether the punctuation that Latin and East Asian fonts share, such as quotes and
+    /// dashes, takes the East Asian font (`w:rFonts w:hint="eastAsia"`).
+    pub east_asian_hint: Option<bool>,
+    /// The script of the language of East Asian text (`w:lang w:eastAsia`), which picks the
+    /// theme's font for that script.
+    pub east_asian_script: Option<EastAsianScript>,
+    /// The language of the run's Latin text (`w:lang w:val`). Runs of different languages are
+    /// different text objects in Word's PDFs.
+    pub lang: Option<Box<str>>,
+    /// The script of the language of the run's complex script text (`w:lang w:bidi`), which
+    /// decides the face of the digits of a run with `w:rtl`.
+    pub bidi_script: Option<BidiScript>,
+    /// The class of the run's bidi language (`w:lang w:bidi`), which decides the order of a
+    /// number in a sequence of runs with `w:rtl`.
+    pub bidi_class: Option<BidiLanguageClass>,
+    /// The properties that show a feature that F-Office does not draw, which the layout warns
+    /// of where the run draws text.
+    pub unsupported: UnsupportedProperties,
+}
+
+/// The class of a bidi language (`w:lang w:bidi`) for the order of a number in a sequence
+/// of runs with `w:rtl`: the classes that the measured languages fall into.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BidiLanguageClass {
+    /// An Arabic language other than that of Morocco, and a run without a bidi language: a
+    /// number with no letter before it is an Arabic number, and a slash joins no numbers.
+    #[default]
+    Arabic,
+    /// Another language of a right-to-left script that is not the Hebrew script, such as
+    /// Persian (`fa-IR`) and Urdu (`ur-PK`), and the Arabic of Morocco (`ar-MA`): a slash
+    /// joins no numbers.
+    OtherRightToLeft,
+    /// Every other language, such as Hebrew (`he-IL`) and English (`en-US`): the order of
+    /// UAX 9.
+    Unicode,
+}
+
+impl BidiLanguageClass {
+    /// The class of a language tag such as `ar-SA`. An unrecognized tag falls back to the
+    /// non-Arabic right-to-left class.
+    #[must_use]
+    pub fn of(lang: &str) -> Self {
+        let lang = lang.to_ascii_lowercase();
+        match lang.split('-').next().unwrap_or_default() {
+            "ar" if lang == "ar-ma" => Self::OtherRightToLeft,
+            "ar" => Self::Arabic,
+            "fa" | "prs" | "ur" | "ps" | "ug" | "sd" | "ku" | "syr" | "dv" => {
+                Self::OtherRightToLeft
+            }
+            _ => Self::Unicode,
+        }
+    }
+
+    /// Whether a number with no letter before it in its sequence of runs with `w:rtl` is
+    /// an Arabic number, as a number after an Arabic letter.
+    #[must_use]
+    pub fn starts_with_arabic_number(self) -> bool {
+        self == Self::Arabic
+    }
+
+    /// Whether a slash is a neutral character, which joins no two groups of digits.
+    #[must_use]
+    pub fn has_neutral_slash(self) -> bool {
+        self != Self::Unicode
+    }
+}
+
+/// The script of a bidi language (`w:lang w:bidi`), as far as a measured rule tells the
+/// scripts apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BidiScript {
+    /// Hebrew (`he`).
+    Hebrew,
+    /// Every other language, such as Arabic (`ar-SA`) and Persian (`fa-IR`).
+    Other,
+}
+
+impl BidiScript {
+    /// The script of a language tag such as `he-IL`.
+    #[must_use]
+    pub fn of(lang: &str) -> Self {
+        let primary = lang.split('-').next().unwrap_or_default();
+        if primary.eq_ignore_ascii_case("he") {
+            Self::Hebrew
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The theme script of an East Asian language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EastAsianScript {
+    /// Japanese (`Jpan`).
+    Japanese,
+    /// Simplified Chinese (`Hans`).
+    Simplified,
+    /// Traditional Chinese, of Taiwan, Hong Kong and Macao (`Hant`).
+    Traditional,
+    /// Korean (`Hang`).
+    Korean,
+}
+
+impl EastAsianScript {
+    /// The script of a language tag such as `ja-JP`, if it is East Asian.
+    #[must_use]
+    pub fn of(lang: &str) -> Option<Self> {
+        let lang = lang.to_ascii_lowercase();
+        if lang.starts_with("ja") {
+            Some(Self::Japanese)
+        } else if lang.starts_with("ko") {
+            Some(Self::Korean)
+        } else if matches!(lang.as_str(), "zh-tw" | "zh-hk" | "zh-mo") {
+            Some(Self::Traditional)
+        } else if lang.starts_with("zh") {
+            Some(Self::Simplified)
+        } else {
+            None
+        }
+    }
+
+    /// The name of the script in the theme's `a:font` elements.
+    #[must_use]
+    pub fn theme_name(self) -> &'static str {
+        match self {
+            Self::Japanese => "Jpan",
+            Self::Simplified => "Hans",
+            Self::Traditional => "Hant",
+            Self::Korean => "Hang",
+        }
+    }
+}
+
+/// The `w14:textOutline` of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextOutline {
+    /// No line (`w14:noFill`), which removes an inherited one.
+    None,
+    /// A solid line (`w14:solidFill`).
+    Solid {
+        /// The line width.
+        width: Length,
+        /// The line color.
+        color: OutlineColor,
+    },
+}
+
+/// The shadow of a run's text (`w14:shadow`, [MS-DOCX] 2.6.1, `CT_Shadow`): how far it lies
+/// from the glyphs and in which direction, how far it blurs, and its color.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct TextShadow {
+    /// The radius of its blur (`w14:blurRad`), 0 for a sharp shadow.
+    pub blur: Length,
+    /// How far it lies from the glyphs (`w14:dist`).
+    pub distance: Length,
+    /// The direction in which it lies, in 60,000ths of a degree clockwise from the right
+    /// (`w14:dir`).
+    pub direction: i64,
+    /// Its color, in the theme's colors for a color of the theme, when the shadow is neither
+    /// scaled nor skewed (`sx` and `sy` of 100%, `kx` and `ky` of 0); `None` for a scaled or
+    /// skewed shadow, or a color that the theme or F-Office's reading of colors does not give.
+    pub color: Option<[u8; 3]>,
+    /// The transparency of the shadow's color (`w14:alpha`), in 1,000ths of a percent: 0 for an
+    /// opaque color (also when `w14:alpha` is missing), up to 100,000 for wholly transparent.
+    pub transparency: i64,
+}
+
+/// The color of a text outline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutlineColor {
+    /// Red, green and blue (`w14:srgbClr`).
+    Rgb([u8; 3]),
+    /// A color of the theme (`w14:schemeClr`).
+    Scheme,
+}
+
+/// One step into a part of an equation that Word sets apart from its base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathStep {
+    /// A superscript (`m:sup`), also the upper limit of an n-ary operator.
+    Superscript,
+    /// A superscript beside a subscript: of a sub-superscript (`m:sSubSup`) or of a
+    /// pre-sub-superscript (`m:sPre`), or the upper limit of an n-ary operator whose lower limit
+    /// shows. The `MATH` table keeps a gap between the two scripts, so the superscript does not
+    /// take the cramped shift alone.
+    SuperscriptBesideSubscript,
+    /// A subscript (`m:sub`), also the lower limit of an n-ary operator.
+    Subscript,
+    /// The numerator of a stacked fraction (`m:num`).
+    Numerator,
+    /// The denominator of a stacked fraction (`m:den`).
+    Denominator,
+    /// The degree of a radical (`m:deg`), in script-script style at any depth, which the
+    /// layout raises once the root sign is chosen.
+    Degree,
+    /// The upper limit of an n-ary operator that a display draws with the larger variant of
+    /// its glyph.
+    UpperLimit(Limit),
+    /// The lower limit of an n-ary operator that a display draws with the larger variant of
+    /// its glyph.
+    LowerLimit(Limit),
+}
+
+/// A limit of an n-ary operator that a display draws with the larger variant of its glyph:
+/// the operator's character, and whether the limit stands beside the operator (`m:limLoc`
+/// `subSup`) rather than over or under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limit {
+    /// The operator's character.
+    pub operator: char,
+    /// Whether the limit stands beside the operator.
+    pub beside: bool,
+}
+
+/// The style of a part of an equation, which sets its size and the space around its
+/// operators: display and text style at the equation's size, script style and script-script
+/// style smaller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MathStyle {
+    /// The outermost level of a display (`m:oMathPara`).
+    Display,
+    /// The outermost level of an equation in a line, and the parts of a display's fraction.
+    Text,
+    /// A script or a limit, and the parts of a fraction in text style.
+    Script,
+    /// A script or a fraction's part inside a part in script style.
+    ScriptScript,
+}
+
+impl MathStyle {
+    /// The level of the script glyphs of a part in this style: a script in script style and a
+    /// script of a script in script-script style. Display and text style keep the base glyphs.
+    /// The level follows the style that gives the part its size.
+    #[must_use]
+    pub fn script_level(self) -> Option<f_office_fonts::ScriptLevel> {
+        match self {
+            Self::Display | Self::Text => None,
+            Self::Script => Some(f_office_fonts::ScriptLevel::Script),
+            Self::ScriptScript => Some(f_office_fonts::ScriptLevel::ScriptOfScript),
+        }
+    }
+
+    /// The style one step in: a script takes script style, or script-script style inside a
+    /// script, and the parts of a fraction the style after the fraction's own.
+    #[must_use]
+    pub fn inside(self, step: MathStep) -> Self {
+        match (step, self) {
+            (MathStep::Degree, _) | (_, Self::Script | Self::ScriptScript) => Self::ScriptScript,
+            (
+                MathStep::Superscript
+                | MathStep::SuperscriptBesideSubscript
+                | MathStep::Subscript
+                | MathStep::UpperLimit(_)
+                | MathStep::LowerLimit(_),
+                _,
+            )
+            | (MathStep::Numerator | MathStep::Denominator, Self::Text) => Self::Script,
+            (MathStep::Numerator | MathStep::Denominator, Self::Display) => Self::Text,
+        }
+    }
+}
+
+/// The parts of an equation that a run lies in, from the outermost: scripts (`m:sup` and
+/// `m:sub`, also as the limits of `m:nary`) and the parts of stacked fractions, each with the
+/// size of its structure's control properties when they give one, and whether the equation is
+/// a display (`m:oMathPara`). Steps beyond [`crate::params::MATH_SCRIPT_DEPTH`] count as the
+/// last one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MathScript {
+    steps: [Option<MathStep>; crate::params::MATH_SCRIPT_DEPTH],
+    /// For each step, the size in half-points that shifts its part: the size that the control
+    /// properties (`m:ctrlPr`) of the equation's outermost structure give, or the paragraph's
+    /// size, if known.
+    control_sizes: [Option<i64>; crate::params::MATH_SCRIPT_DEPTH],
+    display: bool,
+    large: bool,
+    /// The character that the run draws with the middle of its ink on the math axis, as a
+    /// delimiter of `m:d` and an n-ary operator inside a line do, if it is one.
+    on_axis: Option<char>,
+    /// Whether the run lies in a cramped part that no step gives, such as the element of a
+    /// radical, at any depth.
+    cramped: bool,
+    /// Whether the run lies in a structure of the equation, such as a fraction or a delimiter,
+    /// with the size that the control properties of the outermost such structure give.
+    outermost: OutermostStructure,
+}
+
+/// Whether a part of an equation lies in a structure, and the size in half-points that the
+/// control properties (`m:ctrlPr`) of the outermost structure that holds it give, if any.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OutermostStructure {
+    /// The part lies in no structure.
+    #[default]
+    Outside,
+    /// The part lies in a structure.
+    Inside { control_size: Option<i64> },
+}
+
+impl MathScript {
+    /// The outermost level of a display of equations.
+    #[must_use]
+    pub fn display() -> Self {
+        Self {
+            display: true,
+            ..Self::default()
+        }
+    }
+
+    /// The same part, for an n-ary operator that a display draws with the larger variant of
+    /// its glyph.
+    #[must_use]
+    pub fn large(self) -> Self {
+        Self {
+            large: true,
+            ..self
+        }
+    }
+
+    /// Whether the run is an n-ary operator drawn with the larger variant of its glyph.
+    #[must_use]
+    pub fn is_large(self) -> bool {
+        self.large
+    }
+
+    /// The same part, for a run that draws `ch` with the middle of its glyph's ink on the math
+    /// axis, as a delimiter of `m:d` and an n-ary operator inside a line do.
+    #[must_use]
+    pub fn on_axis(self, ch: char) -> Self {
+        Self {
+            on_axis: Some(ch),
+            ..self
+        }
+    }
+
+    /// The character that the run draws with the middle of its ink on the math axis, if any.
+    #[must_use]
+    pub fn axis_character(self) -> Option<char> {
+        self.on_axis
+    }
+
+    /// The same part, cramped: a superscript inside it, at any depth, rises by the cramped
+    /// shift, as one in a fraction's denominator does. The element of a radical is cramped.
+    #[must_use]
+    pub fn cramped(self) -> Self {
+        Self {
+            cramped: true,
+            ..self
+        }
+    }
+
+    /// Whether the part is cramped by [`Self::cramped`].
+    #[must_use]
+    pub fn is_cramped(self) -> bool {
+        self.cramped
+    }
+    /// The same part, inside a structure of the equation whose control properties
+    /// (`m:ctrlPr`) give the size `control_size` in half-points, if any. The first structure
+    /// that a run enters is the outermost structure of the equation that holds it, and its
+    /// size stays with every structure further in.
+    #[must_use]
+    pub fn in_structure(self, control_size: Option<i64>) -> Self {
+        if self.outermost != OutermostStructure::Outside {
+            return self;
+        }
+        Self {
+            outermost: OutermostStructure::Inside { control_size },
+            ..self
+        }
+    }
+
+    /// The same part without the outermost structure's size, which only the reading of the
+    /// equation uses: what a run's properties keep, so that runs in one part stay equal.
+    #[must_use]
+    pub fn without_outermost(self) -> Self {
+        Self {
+            outermost: OutermostStructure::Outside,
+            ..self
+        }
+    }
+
+    /// Whether the part lies in no structure of its equation: at the equation's top level.
+    #[must_use]
+    pub fn in_no_structure(self) -> bool {
+        self.outermost == OutermostStructure::Outside
+    }
+
+    /// The size in half-points that the control properties of the outermost structure of the
+    /// equation that holds the run give, if any: the size of the fences of a delimiter.
+    #[must_use]
+    pub fn outermost_size(self) -> Option<i64> {
+        match self.outermost {
+            OutermostStructure::Outside => None,
+            OutermostStructure::Inside { control_size } => control_size,
+        }
+    }
+
+    /// Whether the run lies in a limit of an n-ary operator that a display draws with the
+    /// larger variant of its glyph, at any depth.
+    #[must_use]
+    pub fn in_limit(self) -> bool {
+        self.steps()
+            .any(|step| matches!(step, MathStep::UpperLimit(_) | MathStep::LowerLimit(_)))
+    }
+
+    /// Whether the run lies in a superscript or a subscript (`m:sup`, `m:sub`), at any depth.
+    #[must_use]
+    pub fn in_script(self) -> bool {
+        self.steps().any(|step| {
+            matches!(
+                step,
+                MathStep::Superscript | MathStep::SuperscriptBesideSubscript | MathStep::Subscript
+            )
+        })
+    }
+
+    /// The part one step further in, of a structure whose control properties (`m:ctrlPr`)
+    /// give the size `control_size` in half-points, if any. Inside an outermost structure, the
+    /// step takes that structure's size instead, which shifts every part of the equation that
+    /// it holds, or none when that structure gives no size.
+    #[must_use]
+    pub fn inside(self, step: MathStep, control_size: Option<i64>) -> Self {
+        let size = match self.outermost {
+            OutermostStructure::Outside => control_size,
+            OutermostStructure::Inside {
+                control_size: outermost,
+            } => outermost,
+        };
+        let mut inner = self;
+        let free = inner
+            .steps
+            .iter_mut()
+            .zip(inner.control_sizes.iter_mut())
+            .find(|(s, _)| s.is_none());
+        if let Some((free_step, free_size)) = free {
+            *free_step = Some(step);
+            *free_size = size;
+        }
+        inner
+    }
+
+    /// Whether every step whose size is known shifts its part by `half_points`, the size of the
+    /// run's own text. A part that another size shifts keeps its base glyphs.
+    #[must_use]
+    pub fn shifted_at(self, half_points: i64) -> bool {
+        self.control_sizes
+            .iter()
+            .flatten()
+            .all(|size| *size == half_points)
+    }
+
+    /// The same part, with the paragraph's size `half_points` for each step whose structure
+    /// gives no size: the size that shifts the parts of an equation whose outermost structure
+    /// has no control properties.
+    #[must_use]
+    pub fn at_paragraph_size(self, half_points: i64) -> Self {
+        let mut sized = self;
+        for (step, size) in sized.steps.iter().zip(sized.control_sizes.iter_mut()) {
+            if step.is_some() && size.is_none() {
+                *size = Some(half_points);
+            }
+        }
+        sized
+    }
+
+    /// How many steps deep the run is: 0 outside every script and fraction.
+    #[must_use]
+    pub fn depth(self) -> usize {
+        self.steps.iter().flatten().count()
+    }
+
+    /// Whether the equation is a display (`m:oMathPara`).
+    #[must_use]
+    pub fn is_display(self) -> bool {
+        self.display
+    }
+
+    /// The style of the run's part: display or text style at the outermost level, and the
+    /// style that each step in gives.
+    #[must_use]
+    pub fn style(self) -> MathStyle {
+        let outermost = if self.display {
+            MathStyle::Display
+        } else {
+            MathStyle::Text
+        };
+        self.steps().fold(outermost, MathStyle::inside)
+    }
+
+    /// The steps from the outermost.
+    pub fn steps(self) -> impl Iterator<Item = MathStep> {
+        self.steps.into_iter().flatten()
+    }
+
+    /// The steps from the outermost, each with the size in half-points that the control
+    /// properties of its structure give, if any.
+    pub fn steps_with_control_sizes(self) -> impl Iterator<Item = (MathStep, Option<i64>)> {
+        self.steps
+            .into_iter()
+            .zip(self.control_sizes)
+            .filter_map(|(step, size)| step.map(|step| (step, size)))
+    }
+}
+
+/// The `w:vertAlign` of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerticalAlign {
+    /// On the baseline.
+    Baseline,
+    /// Smaller and raised.
+    Superscript,
+    /// Smaller and lowered.
+    Subscript,
+}
+
+/// The properties that a page number or page count that Word computes, and the box of a check
+/// box form field, take from the first run of the field's code, where the target says so: the
+/// faces, the sizes, bold and italic, and for a page number or page count the color, as that run
+/// sets them directly, each `None` where it sets none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodeFormat {
+    font_ascii: Option<FontRef>,
+    font_hansi: Option<FontRef>,
+    font_cs: Option<Box<FontRef>>,
+    size: Option<i64>,
+    size_cs: Option<i64>,
+    bold: Option<bool>,
+    bold_cs: Option<bool>,
+    italic: Option<bool>,
+    italic_cs: Option<bool>,
+    color: CodeColor,
+}
+
+/// The color that a value takes from the first run of its field's code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CodeColor {
+    /// The color of the run that shows the value.
+    #[default]
+    Own,
+    /// The code run's direct color, or none where it sets none.
+    Code(Option<Color>),
+}
+
+impl CodeFormat {
+    /// The format that the direct properties `props` of a code run give.
+    #[must_use]
+    pub fn of(props: &RunProps) -> Self {
+        Self {
+            font_ascii: props.font_ascii.clone(),
+            font_hansi: props.font_hansi.clone(),
+            font_cs: props.font_cs.clone(),
+            size: props.size,
+            size_cs: props.size_cs,
+            bold: props.bold,
+            bold_cs: props.bold_cs,
+            italic: props.italic,
+            italic_cs: props.italic_cs,
+            color: CodeColor::Code(props.color),
+        }
+    }
+
+    /// This format without the code run's color: the value keeps the color of its own run, as
+    /// the box of a check box does.
+    #[must_use]
+    pub fn with_own_color(self) -> Self {
+        Self {
+            color: CodeColor::Own,
+            ..self
+        }
+    }
+
+    /// The direct properties `props` of the run that shows the value, with these in place of
+    /// its own, also where these are not set.
+    #[must_use]
+    pub fn over(&self, props: &RunProps) -> RunProps {
+        RunProps {
+            font_ascii: self.font_ascii.clone(),
+            font_hansi: self.font_hansi.clone(),
+            font_cs: self.font_cs.clone(),
+            size: self.size,
+            size_cs: self.size_cs,
+            bold: self.bold,
+            bold_cs: self.bold_cs,
+            italic: self.italic,
+            italic_cs: self.italic_cs,
+            color: match self.color {
+                CodeColor::Own => props.color,
+                CodeColor::Code(color) => color,
+            },
+            ..props.clone()
+        }
+    }
+}
+
+impl RunProps {
+    /// The font size in half-points at which the run draws: its size, or Word's default size
+    /// ([`crate::params::DEFAULT_FONT_SIZE`]) when it has none, or one of 0 or below.
+    #[must_use]
+    pub fn drawn_half_points(&self) -> i64 {
+        self.size
+            .filter(|size| *size > 0)
+            .unwrap_or(crate::params::DEFAULT_FONT_SIZE)
+    }
+
+    /// Whether all characters take complex script formatting, independently of direction.
+    #[must_use]
+    pub fn uses_complex_formatting(&self) -> bool {
+        self.complex.unwrap_or(false) || self.rtl.unwrap_or(false)
+    }
+
+    /// Overlays `other` on `self`: every property set in `other` wins. It names each field of
+    /// `other`, so that a new field does not compile until it is overlaid here.
+    pub fn apply(&mut self, other: &Self) {
+        let Self {
+            font_ascii,
+            font_hansi,
+            bold,
+            italic,
+            size,
+            color,
+            underline,
+            strike,
+            changed,
+            shading,
+            highlight,
+            caps,
+            small_caps,
+            vertical,
+            math_script,
+            math,
+            position,
+            hidden,
+            phantom,
+            kern,
+            spacing,
+            scale,
+            outline,
+            shadow,
+            effect,
+            ligatures,
+            font_cs,
+            size_cs,
+            bold_cs,
+            italic_cs,
+            complex,
+            rtl,
+            field_rtl,
+            form_text,
+            font_east_asia,
+            east_asian_hint,
+            east_asian_script,
+            lang,
+            bidi_script,
+            bidi_class,
+            unsupported,
+        } = other;
+        overlay(&mut self.font_ascii, font_ascii.as_ref());
+        overlay(&mut self.font_hansi, font_hansi.as_ref());
+        overlay(&mut self.bold, bold.as_ref());
+        overlay(&mut self.italic, italic.as_ref());
+        overlay(&mut self.size, size.as_ref());
+        overlay(&mut self.color, color.as_ref());
+        overlay(&mut self.underline, underline.as_ref());
+        overlay(&mut self.strike, strike.as_ref());
+        overlay(&mut self.changed, changed.as_ref());
+        overlay(&mut self.shading, shading.as_ref());
+        overlay(&mut self.highlight, highlight.as_ref());
+        overlay(&mut self.caps, caps.as_ref());
+        overlay(&mut self.small_caps, small_caps.as_ref());
+        overlay(&mut self.vertical, vertical.as_ref());
+        overlay(&mut self.math_script, math_script.as_ref());
+        overlay(&mut self.math, math.as_ref());
+        overlay(&mut self.position, position.as_ref());
+        overlay(&mut self.hidden, hidden.as_ref());
+        overlay(&mut self.phantom, phantom.as_ref());
+        overlay(&mut self.kern, kern.as_ref());
+        overlay(&mut self.spacing, spacing.as_ref());
+        overlay(&mut self.scale, scale.as_ref());
+        overlay(&mut self.outline, outline.as_ref());
+        overlay(&mut self.shadow, shadow.as_ref());
+        overlay(&mut self.effect, effect.as_ref());
+        overlay(&mut self.ligatures, ligatures.as_ref());
+        overlay(&mut self.font_cs, font_cs.as_ref());
+        overlay(&mut self.size_cs, size_cs.as_ref());
+        overlay(&mut self.bold_cs, bold_cs.as_ref());
+        overlay(&mut self.italic_cs, italic_cs.as_ref());
+        overlay(&mut self.complex, complex.as_ref());
+        overlay(&mut self.rtl, rtl.as_ref());
+        overlay(&mut self.field_rtl, field_rtl.as_ref());
+        overlay(&mut self.form_text, form_text.as_ref());
+        overlay(&mut self.font_east_asia, font_east_asia.as_ref());
+        overlay(&mut self.east_asian_hint, east_asian_hint.as_ref());
+        overlay(&mut self.east_asian_script, east_asian_script.as_ref());
+        overlay(&mut self.lang, lang.as_ref());
+        overlay(&mut self.bidi_script, bidi_script.as_ref());
+        overlay(&mut self.bidi_class, bidi_class.as_ref());
+        self.unsupported.apply(unsupported);
+    }
+
+    /// The properties for East Asian characters: the East Asian font in place of the others.
+    /// Without one, the others stay.
+    #[must_use]
+    pub fn east_asian(&self) -> Self {
+        let font = self
+            .font_east_asia
+            .as_deref()
+            .cloned()
+            .or_else(|| self.font_hansi.clone())
+            .or_else(|| self.font_ascii.clone());
+        Self {
+            font_ascii: font.clone(),
+            font_hansi: font,
+            ..self.clone()
+        }
+    }
+
+    /// The size of text with complex script formatting. A run whose text all takes complex
+    /// script formatting (`w:rtl` or `w:cs`) has its complex script size, or the default size
+    /// when no level gives one; the complex script characters of another run have their
+    /// complex script size, or else the run's size.
+    fn complex_size(&self) -> Option<i64> {
+        if self.uses_complex_formatting() {
+            self.size_cs
+        } else {
+            self.size_cs.or(self.size)
+        }
+    }
+
+    /// The properties for complex script characters: the complex script font, size, bold and
+    /// italic in place of the others. Without a complex script font, the run's font stays, and
+    /// the size is [`Self::complex_size`].
+    #[must_use]
+    pub fn complex_script(&self) -> Self {
+        let font = self
+            .font_cs
+            .as_deref()
+            .cloned()
+            .or_else(|| self.font_ascii.clone());
+        Self {
+            font_ascii: font.clone(),
+            font_hansi: font,
+            size: self.complex_size(),
+            bold: self.bold_cs,
+            italic: self.italic_cs,
+            ..self.clone()
+        }
+    }
+
+    /// Whether the text of a run with the properties `other` is measured as one text with
+    /// the text of a run with these, so that their letters join: the properties are the
+    /// same, but for the class of the bidi language and the unsupported properties, which change
+    /// no glyph that F-Office draws, for the mark of text of an equation when neither asks
+    /// for italic, as the mark changes only the face of italic text, and for a missing hint
+    /// against the default hint, which every face choice reads alike.
+    #[must_use]
+    pub fn joins(&self, other: &Self) -> bool {
+        let italic = |props: &Self| props.italic == Some(true) || props.italic_cs == Some(true);
+        let math = if italic(self) || italic(other) {
+            other.math
+        } else {
+            self.math
+        };
+        let hint = |props: &Self| props.east_asian_hint.unwrap_or(false);
+        let east_asian_hint = if hint(self) == hint(other) {
+            self.east_asian_hint
+        } else {
+            other.east_asian_hint
+        };
+        if self.bidi_class == other.bidi_class
+            && self.unsupported == other.unsupported
+            && other.math == math
+            && other.east_asian_hint == east_asian_hint
+        {
+            return self == other;
+        }
+        let measured_alike = Self {
+            bidi_class: self.bidi_class,
+            unsupported: self.unsupported.clone(),
+            math,
+            east_asian_hint,
+            ..other.clone()
+        };
+        *self == measured_alike
+    }
+
+    /// Whether the run's bidi language, its own or the document defaults', is Hebrew. A run
+    /// that names none is not.
+    #[must_use]
+    pub fn hebrew_language(&self) -> bool {
+        self.bidi_script == Some(BidiScript::Hebrew)
+    }
+
+    /// Whether the digits of the run have a face of their own: in a run with `w:rtl` whose
+    /// bidi language is not Hebrew. With a Hebrew bidi language they take the complex
+    /// script font, as the run's other characters.
+    #[must_use]
+    pub fn has_digit_face(&self) -> bool {
+        self.rtl.unwrap_or(false) && self.bidi_script != Some(BidiScript::Hebrew)
+    }
+
+    /// The properties for the digits of a run with `w:rtl`: the run's own fonts with the
+    /// size of [`Self::complex_size`] and the complex script bold and italic.
+    #[must_use]
+    pub fn complex_digits(&self) -> Self {
+        Self {
+            size: self.complex_size(),
+            bold: self.bold_cs,
+            italic: self.italic_cs,
+            ..self.clone()
+        }
+    }
+
+    /// Reads a `w:rPr` element.
+    pub(crate) fn read(reader: &mut PartReader, rpr: NodeId) -> Self {
+        let mut props = Self::default();
+        for child in reader.doc.child_elements(rpr) {
+            props.read_child(reader, child);
+        }
+        props
+    }
+
+    fn read_child(&mut self, reader: &mut PartReader, child: NodeId) {
+        let doc = reader.doc;
+        let Some(element) = doc.element(child) else {
+            return;
+        };
+        let local = element.name.local.as_str();
+        if doc.is(child, W, local)
+            && let Some((property, shows)) = unsupported_property(reader, child, local)
+        {
+            self.unsupported.set(property, SetIn::read(shows, reader));
+        }
+        match local {
+            "rFonts" => self.read_fonts(reader, child),
+            "b" => self.bold = Some(off_also_for_none(doc, child)),
+            "i" => self.italic = Some(off_also_for_none(doc, child)),
+            "bCs" => self.bold_cs = Some(off_also_for_none(doc, child)),
+            "iCs" => self.italic_cs = Some(off_also_for_none(doc, child)),
+            "szCs" => self.size_cs = reader.font_size(child, "val"),
+            "rtl" => self.rtl = Some(off_also_for_none(doc, child)),
+            "cs" => self.complex = Some(off_also_for_none(doc, child)),
+            "lang" => {
+                if let Some(lang) = doc.attribute(child, Some(W), "eastAsia") {
+                    self.east_asian_script = EastAsianScript::of(lang);
+                }
+                if let Some(lang) = doc.attribute(child, Some(W), "val") {
+                    self.lang = Some(lang.into());
+                }
+                if let Some(lang) = doc.attribute(child, Some(W), "bidi") {
+                    self.bidi_script = Some(BidiScript::of(lang));
+                    self.bidi_class = Some(BidiLanguageClass::of(lang));
+                }
+            }
+            "caps" => self.caps = Some(off_also_for_none(doc, child)),
+            "smallCaps" => self.small_caps = Some(off_also_for_none(doc, child)),
+            "sz" => self.size = reader.font_size(child, "val"),
+            "color" => self.color = read_text_color(reader, child),
+            "u" => self.underline = reader.enumeration(child, "val", UNDERLINE),
+            "strike" => {
+                self.strike = Some(Strike::of(Strike::Single, off_also_for_none(doc, child)));
+            }
+            "dstrike" => {
+                self.strike = Strike::with_double(self.strike, off_also_for_none(doc, child));
+            }
+            // A tracked change of the formatting, and in a paragraph mark's properties an
+            // inserted mark, mark the line in the margin.
+            "rPrChange" | "ins" | "moveTo" => self.changed = Some(true),
+            "shd" => self.shading = read_shading(reader, child),
+            "highlight" => {
+                self.highlight = reader
+                    .enumeration(child, "val", HIGHLIGHT)
+                    .map(|rgb| rgb.map_or(Color::Auto, Color::Rgb));
+            }
+            "vertAlign" => self.vertical = reader.enumeration(child, "val", RUN_V_ALIGN),
+            "position" => {
+                self.position = reader
+                    .half_points(child, "val")
+                    .and_then(Length::from_half_points);
+            }
+            "vanish" => self.hidden = Some(off_also_for_none(doc, child)),
+            "kern" => self.kern = reader.half_points(child, "val"),
+            "spacing" => self.spacing = reader.twips(child, "val"),
+            // ECMA-376 Part 1, 17.3.2.43: a percentage from 1 to 600.
+            "w" => self.scale = reader.text_scale(child, "val"),
+            local if doc.is(child, W14, local) => self.read_word_2010(reader, child, local),
+            _ => {}
+        }
+    }
+
+    /// Reads a run property of Word 2010 (`w14`, [MS-DOCX] 2.6.1): the outline and the fill
+    /// of the text, its effects and its ligatures. F-Office draws no fill and no effect of
+    /// them, and keeps each as an unsupported property, which shows its feature where F-Office
+    /// draws it as another or leaves it out.
+    fn read_word_2010(&mut self, reader: &mut PartReader, node: NodeId, local: &str) {
+        if let Some(effect) = TextEffect::named(local) {
+            if effect.draws_paths() {
+                self.effect = Some(true);
+            }
+            let shows = effect.shows(reader, node);
+            if effect == TextEffect::Shadow {
+                self.shadow = shows.then(|| text_shadow(reader, node));
+            }
+            self.unsupported.set(
+                UnsupportedProperty::Effect(effect),
+                SetIn::read(shows, reader),
+            );
+            return;
+        }
+        match local {
+            "textOutline" => {
+                let shows = outline_fill_replaced(reader, node);
+                self.unsupported.set(
+                    UnsupportedProperty::TextOutlineFill,
+                    SetIn::read(shows, reader),
+                );
+                self.outline = text_outline(reader, node).or(self.outline);
+            }
+            "textFill" => {
+                let shows = fill_replaced(reader, node);
+                self.unsupported
+                    .set(UnsupportedProperty::TextFill, SetIn::read(shows, reader));
+            }
+            // Every value that names standard ligatures turns them on, such as
+            // `standardContextual`, and `all` does too.
+            "ligatures" => {
+                self.ligatures = reader
+                    .doc
+                    .attribute(node, Some(W14), "val")
+                    .map(|v| v.starts_with("standard") || v == "all");
+            }
+            _ => {}
+        }
+    }
+
+    fn read_fonts(&mut self, reader: &mut PartReader, node: NodeId) {
+        if let Some(font) = font_ref(reader, node, "ascii") {
+            self.font_ascii = Some(font);
+        }
+        if let Some(font) = font_ref(reader, node, "hAnsi") {
+            self.font_hansi = Some(font);
+        }
+        if let Some(font) = font_ref(reader, node, "cs") {
+            self.font_cs = Some(Box::new(font));
+        }
+        if let Some(font) = font_ref(reader, node, "eastAsia") {
+            self.font_east_asia = Some(Box::new(font));
+        }
+        if let Some(hint) = reader.enumeration(node, "hint", HINT) {
+            self.east_asian_hint = Some(hint);
+        }
+    }
+}
+
+/// `ST_Theme`, a font of the theme that a run's `w:rFonts` names for a slot: the complex script
+/// fonts, the East Asian fonts and the Latin fonts, which `majorAscii` and `majorHAnsi` name
+/// alike. Text outside the type counts as missing, so the slot takes the font that it names,
+/// where F-Office read it as the minor Latin font, or the major one for text that starts with
+/// `major`, before.
+pub(super) static THEME_FONT: Values<FontRef> = Values::new(&THEME_FONTS);
+
+/// The names of [`THEME_FONT`], a static of their own since a [`FontRef`] can hold a name.
+static THEME_FONTS: [Case<FontRef>; 8] = [
+    own("majorAscii", FontRef::MajorLatin),
+    own("majorHAnsi", FontRef::MajorLatin),
+    own("minorAscii", FontRef::MinorLatin),
+    own("minorHAnsi", FontRef::MinorLatin),
+    own("majorBidi", FontRef::MajorBidi),
+    own("minorBidi", FontRef::MinorBidi),
+    own("majorEastAsia", FontRef::MajorEastAsia),
+    own("minorEastAsia", FontRef::MinorEastAsia),
+];
+
+/// `ST_Hint` of a run's `w:rFonts`: whether the characters that the East Asian and the other
+/// fonts share take the East Asian font. A complex script hint, `cs`, is drawn as the default
+/// one. Text outside the type counts as missing, so the run takes its style's hint, where
+/// F-Office read it as the default hint before.
+pub(super) const HINT: &Values<bool> = &Values::new(&[
+    own("default", false),
+    own("eastAsia", true),
+    another("cs", false),
+]);
+
+/// The font of the slot `slot` of the `w:rFonts` element `node`: the theme's font that the
+/// slot's theme attribute names, else the font that the slot names.
+fn font_ref(reader: &mut PartReader, node: NodeId, slot: &str) -> Option<FontRef> {
+    let theme_attribute = if slot == "cs" {
+        "cstheme".to_owned()
+    } else {
+        format!("{slot}Theme")
+    };
+    reader
+        .enumeration(node, &theme_attribute, &THEME_FONT)
+        .or_else(|| {
+            reader
+                .doc
+                .attribute(node, Some(W), slot)
+                .map(|name| FontRef::Name(name.to_owned()))
+        })
+}
+
+/// A kind of underline (`ST_Underline`, ECMA-376 Part 1, 17.18.99). A target whose quirk
+/// `UnderlineForms` is `ByKind` draws each kind in its own form; the others draw every kind
+/// but `None` as a single underline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Underline {
+    /// No underline.
+    #[default]
+    None,
+    /// A single line, which `w:u` without `w:val` also means in a link of a table of contents.
+    Single,
+    /// A single line under the words and none under the spaces.
+    Words,
+    /// Two lines.
+    Double,
+    /// One thick line.
+    Thick,
+    /// A row of dots.
+    Dotted,
+    /// A row of thick dots.
+    DottedHeavy,
+    /// A row of dashes.
+    Dash,
+    /// A row of thick dashes.
+    DashedHeavy,
+    /// A row of long dashes.
+    DashLong,
+    /// A row of thick long dashes.
+    DashLongHeavy,
+    /// Dashes and dots in turn.
+    DotDash,
+    /// Thick dashes and dots in turn.
+    DashDotHeavy,
+    /// A dash and two dots in turn.
+    DotDotDash,
+    /// A thick dash and two thick dots in turn.
+    DashDotDotHeavy,
+    /// A wave.
+    Wave,
+    /// A thick wave.
+    WavyHeavy,
+    /// Two waves.
+    WavyDouble,
+}
+
+/// `ST_Underline` of a run's `w:u`. Text outside the type counts as missing, so the run takes
+/// its style's underline, where F-Office drew it as a single underline before. The kinds other
+/// than `single` and `none` read as drawn as another value, because only a target whose quirk
+/// `UnderlineForms` is `ByKind` draws them in their own form, and the waves on none.
+pub(crate) const UNDERLINE: &Values<Underline> = &Values::new(&[
+    own("single", Underline::Single),
+    own("none", Underline::None),
+    another("words", Underline::Words),
+    another("double", Underline::Double),
+    another("thick", Underline::Thick),
+    another("dotted", Underline::Dotted),
+    another("dottedHeavy", Underline::DottedHeavy),
+    another("dash", Underline::Dash),
+    another("dashedHeavy", Underline::DashedHeavy),
+    another("dashLong", Underline::DashLong),
+    another("dashLongHeavy", Underline::DashLongHeavy),
+    another("dotDash", Underline::DotDash),
+    another("dashDotHeavy", Underline::DashDotHeavy),
+    another("dotDotDash", Underline::DotDotDash),
+    another("dashDotDotHeavy", Underline::DashDotDotHeavy),
+    another("wave", Underline::Wave),
+    another("wavyHeavy", Underline::WavyHeavy),
+    another("wavyDouble", Underline::WavyDouble),
+]);
+
+/// The line through a run's text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Strike {
+    /// No line.
+    #[default]
+    None,
+    /// One line (`w:strike`).
+    Single,
+    /// Two lines (`w:dstrike`), which a target whose quirk `UnderlineForms` is `ByKind` draws
+    /// as two lines and the others as one.
+    Double,
+}
+
+impl Strike {
+    /// `kind` when the property is on, else no line.
+    const fn of(kind: Self, on: bool) -> Self {
+        if on { kind } else { Self::None }
+    }
+
+    /// The line through a run's text read so far, `read`, after a double strike that is `on`
+    /// or off: on, two lines; off, it takes back only a double strike of the same run, so that
+    /// it leaves a single strike, of the run or of its styles, as it is.
+    fn with_double(read: Option<Self>, on: bool) -> Option<Self> {
+        match read {
+            _ if on => Some(Self::Double),
+            Some(Self::Double) => Some(Self::None),
+            other => other,
+        }
+    }
+
+    /// Whether the run has a line through its text.
+    #[must_use]
+    pub const fn is_on(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// `ST_VerticalAlignRun` of a run's `w:vertAlign`. Text outside the type counts as missing, so
+/// the run takes its style's position, where F-Office read it as the baseline before.
+pub(super) const RUN_V_ALIGN: &Values<VerticalAlign> = &Values::new(&[
+    own("baseline", VerticalAlign::Baseline),
+    own("superscript", VerticalAlign::Superscript),
+    own("subscript", VerticalAlign::Subscript),
+]);
+
+/// The marks of `ST_Em` that a run's emphasis mark (`w:em`) draws: every value but `none`.
+const EMPHASIS_MARKS: [&str; 4] = ["dot", "comma", "circle", "underDot"];
+
+/// The unsupported property of the run property `node`, a WordprocessingML element of the name
+/// `local`, if it is one, and whether it shows its feature: an outline, a shadow, an emboss or
+/// an imprint that is on (ECMA-376 Part 1, 17.3.2.23, 17.3.2.31, 17.3.2.13, 17.3.2.18), a
+/// double strike that is on (17.3.2.9), a border of a line style other than none (17.3.2.4), a
+/// width to fit the text into above 0 (17.3.2.14), an emphasis mark (17.3.2.12), and two lines
+/// in one or text turned in its line (17.3.2.10).
+fn unsupported_property(
+    reader: &mut PartReader,
+    node: NodeId,
+    local: &str,
+) -> Option<(UnsupportedProperty, bool)> {
+    let doc = reader.doc;
+    let on = || off_also_for_none(doc, node);
+    let value = || doc.attribute(node, Some(W), "val");
+    let unsupported = match local {
+        "outline" => (UnsupportedProperty::Outline, on()),
+        "shadow" => (UnsupportedProperty::Shadow, on()),
+        "emboss" => (UnsupportedProperty::Emboss, on()),
+        "imprint" => (UnsupportedProperty::Imprint, on()),
+        "dstrike" => (UnsupportedProperty::DoubleStrike, on()),
+        "bdr" => (
+            UnsupportedProperty::Border,
+            value()
+                .and_then(|name| BORDER_LINE.find(name))
+                .is_some_and(|(style, ..)| *style != LineStyle::None),
+        ),
+        "fitText" => (
+            UnsupportedProperty::FitText,
+            reader
+                .twips(node, "val")
+                .is_some_and(|width| width > Length::ZERO),
+        ),
+        "em" => (
+            UnsupportedProperty::Emphasis,
+            value().is_some_and(|mark| EMPHASIS_MARKS.contains(&mark)),
+        ),
+        "eastAsianLayout" => (
+            UnsupportedProperty::EastAsianLayout,
+            ["combine", "vert"].into_iter().any(|name| {
+                doc.attribute(node, Some(W), name).and_then(on_off::read) == Some(true)
+            }),
+        ),
+        _ => return None,
+    };
+    Some(unsupported)
+}
+
+/// Reads a `w14:shadow`: its lengths, each 0 when it is missing or does not read, and the color
+/// of [`TextShadow::color`].
+fn text_shadow(reader: &mut PartReader, node: NodeId) -> TextShadow {
+    // `ST_PositiveFixedAngle`: a whole number from 0 to below a whole turn.
+    let direction = reader
+        .or_missing_in(node, (Some(W14), "dir"), |value| {
+            f_office_drawingml::integer(value)
+                .filter(|angle| (0..f_office_units::scale::FULL_TURN).contains(angle))
+        })
+        .unwrap_or(0);
+    let length = |reader: &mut PartReader, name| {
+        Length::from_emus(size(reader, node, name)).unwrap_or(Length::ZERO)
+    };
+    let doc = reader.doc;
+    let untransformed = percent(reader, node, "sx") == DRAWING_WHOLE
+        && percent(reader, node, "sy") == DRAWING_WHOLE
+        && percent(reader, node, "kx") == 0
+        && percent(reader, node, "ky") == 0;
+    let transparency = transparency(reader, node)
+        .unwrap_or(0)
+        .clamp(0, DRAWING_WHOLE);
+    let color = untransformed
+        .then(|| {
+            f_office_drawingml::color::DrawColor::read_in(
+                doc,
+                node,
+                f_office_drawingml::color::ColorNames::Word2010,
+                reader.drawing_warnings(),
+            )
+            .and_then(|color| color.resolve(reader.scheme()))
+            .map(|(rgb, _)| [rgb.r, rgb.g, rgb.b])
+        })
+        .flatten();
+    TextShadow {
+        blur: length(reader, "blurRad"),
+        distance: length(reader, "dist"),
+        direction,
+        color,
+        transparency,
+    }
+}
+
+/// Reads a `w14:textOutline`. A gradient (`w14:gradFill`) is not read, and a solid color that is
+/// not opaque is read as opaque ([`outline_fill_replaced`]).
+fn text_outline(reader: &mut PartReader, node: NodeId) -> Option<TextOutline> {
+    let doc = reader.doc;
+    if doc.child(node, W14, "noFill").is_some() {
+        return Some(TextOutline::None);
+    }
+    if doc.child(node, W14, "gradFill").is_some() {
+        return None;
+    }
+    let fill = doc.child(node, W14, "solidFill")?;
+    let color = if let Some(rgb) = doc.child(fill, W14, "srgbClr") {
+        match doc.attribute(rgb, Some(W14), "val").map(parse_color)? {
+            Color::Rgb(rgb) => OutlineColor::Rgb(rgb),
+            Color::Auto => return None,
+        }
+    } else {
+        doc.child(fill, W14, "schemeClr")?;
+        OutlineColor::Scheme
+    };
+    // The width is an `ST_LineWidth` in EMU, read as DrawingML reads it.
+    let width = reader
+        .or_missing_in(node, (Some(W14), "w"), f_office_drawingml::emu_length)
+        .unwrap_or(Length::ZERO);
+    Some(TextOutline::Solid { width, color })
+}
+
+/// Whether F-Office draws the fill of the line along a run's glyphs (`w14:textOutline`) as
+/// another one: it does not draw a gradient (`w14:gradFill`), and it draws a solid fill of a
+/// color that is not opaque as opaque. An empty fill (`w14:noFill`) draws no line, as Word does.
+fn outline_fill_replaced(reader: &mut PartReader, node: NodeId) -> bool {
+    let doc = reader.doc;
+    if doc.child(node, W14, "noFill").is_some() {
+        return false;
+    }
+    if doc.child(node, W14, "gradFill").is_some() {
+        return true;
+    }
+    doc.child(node, W14, "solidFill")
+        .is_some_and(|fill| translucent(reader, fill))
+}
+
+/// Whether F-Office draws the fill of a run's text (`w14:textFill`) as another one. It draws
+/// the text in the run's color (`w:color`), which Word writes as the color of a solid fill too,
+/// so an empty fill (`w14:noFill`), a gradient (`w14:gradFill`) and a solid fill of a color that
+/// is not opaque (a transparency, `w14:alpha`, above 0) are drawn as another fill.
+fn fill_replaced(reader: &mut PartReader, node: NodeId) -> bool {
+    let doc = reader.doc;
+    if doc.child(node, W14, "noFill").is_some() || doc.child(node, W14, "gradFill").is_some() {
+        return true;
+    }
+    doc.child(node, W14, "solidFill")
+        .is_some_and(|fill| translucent(reader, fill))
+}
+
+/// Whether the color of a solid fill `fill` is not opaque: its transparency is above 0.
+fn translucent(reader: &mut PartReader, fill: NodeId) -> bool {
+    transparency(reader, fill).is_some_and(|transparency| transparency > 0)
+}
+
+/// A run property that shows a feature that F-Office does not draw, when its value draws
+/// something (**Unsupported run property**). The run keeps it with the part that sets it
+/// ([`UnsupportedProperties`]), and the layout warns of its feature
+/// ([`UnsupportedProperty::feature`]) once for each paragraph whose text shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnsupportedProperty {
+    /// An outline of the glyphs (`w:outline`).
+    Outline,
+    /// A shadow of the glyphs (`w:shadow`).
+    Shadow,
+    /// An emboss (`w:emboss`).
+    Emboss,
+    /// An imprint (`w:imprint`).
+    Imprint,
+    /// A double strike (`w:dstrike`), which F-Office draws as a single strike on a target
+    /// whose quirk `UnderlineForms` is `AllSingle`.
+    DoubleStrike,
+    /// A border around the text (`w:bdr`).
+    Border,
+    /// A width that the text is fitted into (`w:fitText`).
+    FitText,
+    /// An emphasis mark (`w:em`).
+    Emphasis,
+    /// Two lines in one or text turned in its line (`w:eastAsianLayout`).
+    EastAsianLayout,
+    /// A text effect of Word 2010.
+    Effect(TextEffect),
+    /// A fill of the text (`w14:textFill`), which F-Office draws in the run's color.
+    TextFill,
+    /// A fill of the line along the outline of the glyphs (`w14:textOutline`).
+    TextOutlineFill,
+}
+
+impl UnsupportedProperty {
+    /// Every unsupported property, which the tests read each of.
+    #[cfg(test)]
+    pub const ALL: [Self; 16] = [
+        Self::Outline,
+        Self::Shadow,
+        Self::Emboss,
+        Self::Imprint,
+        Self::DoubleStrike,
+        Self::Border,
+        Self::FitText,
+        Self::Emphasis,
+        Self::EastAsianLayout,
+        Self::Effect(TextEffect::Glow),
+        Self::Effect(TextEffect::Shadow),
+        Self::Effect(TextEffect::Reflection),
+        Self::Effect(TextEffect::Scene),
+        Self::Effect(TextEffect::Depth),
+        Self::TextFill,
+        Self::TextOutlineFill,
+    ];
+
+    /// The feature that the property shows.
+    #[must_use]
+    pub const fn feature(self) -> Feature {
+        match self {
+            Self::Outline | Self::Shadow | Self::Emboss | Self::Imprint | Self::Effect(_) => {
+                Feature::TextEffect
+            }
+            Self::DoubleStrike => Feature::DoubleStrike,
+            Self::Border => Feature::TextBorder,
+            Self::FitText => Feature::FitText,
+            Self::Emphasis | Self::EastAsianLayout => Feature::EastAsianLayout,
+            Self::TextFill => Feature::TextFill,
+            Self::TextOutlineFill => Feature::TextOutlineFill,
+        }
+    }
+}
+
+/// The unsupported properties that the layers of a run's cascade set, each with whether it shows
+/// its feature and the part that sets it, in the order of [`UnsupportedProperty`]. A layer that
+/// sets a property replaces the value of the layers below it, also to turn it off.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnsupportedProperties(Vec<(UnsupportedProperty, SetIn<bool>)>);
+
+impl UnsupportedProperties {
+    /// Sets `property` to `shows`, in the place of a value that a layer below set.
+    pub(crate) fn set(&mut self, property: UnsupportedProperty, shows: SetIn<bool>) {
+        match self.0.binary_search_by_key(&property, |(set, _)| *set) {
+            Ok(at) => {
+                if let Some((_, value)) = self.0.get_mut(at) {
+                    *value = shows;
+                }
+            }
+            Err(at) => self.0.insert(at, (property, shows)),
+        }
+    }
+
+    /// Leaves the shadow of the run's text (`w14:shadow`) out, as one that F-Office draws.
+    pub(crate) fn shadow_drawn(&mut self) {
+        let shadow = UnsupportedProperty::Effect(TextEffect::Shadow);
+        self.0.retain(|(set, _)| *set != shadow);
+    }
+
+    /// Overlays the properties that `other` sets on these.
+    fn apply(&mut self, other: &Self) {
+        for (property, shows) in &other.0 {
+            self.set(*property, shows.clone());
+        }
+    }
+
+    /// The features that the properties show, each with the name of the part that sets the
+    /// property, in the order of [`UnsupportedProperty`].
+    pub fn shown(&self) -> impl Iterator<Item = (Feature, &std::rc::Rc<f_office_warnings::Name>)> {
+        self.0
+            .iter()
+            .filter(|(_, shows)| shows.value)
+            .map(|(property, shows)| (property.feature(), &shows.part))
+    }
+}
+
+/// A text effect of Word 2010 in a run's properties ([MS-DOCX] 2.6.1), which F-Office does not
+/// draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TextEffect {
+    /// A glow around the glyphs (`w14:glow`).
+    Glow,
+    /// A shadow (`w14:shadow`).
+    Shadow,
+    /// A reflection (`w14:reflection`).
+    Reflection,
+    /// The camera and the light of a 3-D look (`w14:scene3d`).
+    Scene,
+    /// The bevels, the extrusion and the contour of a 3-D look (`w14:props3d`).
+    Depth,
+}
+
+impl TextEffect {
+    /// The effect that the element `local` of the `w14` namespace gives, if any.
+    fn named(local: &str) -> Option<Self> {
+        Some(match local {
+            "glow" => Self::Glow,
+            "shadow" => Self::Shadow,
+            "reflection" => Self::Reflection,
+            "scene3d" => Self::Scene,
+            "props3d" => Self::Depth,
+            _ => return None,
+        })
+    }
+
+    /// Whether Word draws the text of a run with the effect as filled paths, whatever its
+    /// values.
+    fn draws_paths(self) -> bool {
+        matches!(self, Self::Reflection | Self::Depth)
+    }
+
+    /// Whether the effect, with the values of `node`, draws something that can be seen. Each
+    /// size, percentage and angle of these types is 0 when it is missing ([MS-DOCX] 2.5:
+    /// `CT_Glow`, `CT_Shadow`, `CT_Reflection`, `CT_Bevel`, `CT_Props3D`), so these draw
+    /// nothing: a glow of no radius, a shadow or a reflection scaled to 0 on one axis, a
+    /// reflection of no opacity at its start and its end, a glow or a shadow of a color whose
+    /// transparency is whole, and a 3-D look without a bevel of some width and height, an extrusion or
+    /// a contour.
+    ///
+    /// A scene counts when its camera has a preset other than the flat view from the front
+    /// (`orthographicFront`). The camera of text has a preset and nothing else ([MS-DOCX]
+    /// 2.6.3.2, `CT_Camera`), so this check reads no turn, unlike the check of a shape's 3-D
+    /// look, whose DrawingML camera can turn (`a:rot`). [MS-DOCX] Appendix B, note 51, says
+    /// that Word 2010 and later write `orthographicFront` and ignore the preset when they read
+    /// it, so this warning is conservative: an extra warning is safer than silently skipping an
+    /// effect.
+    fn shows(self, reader: &mut PartReader, node: NodeId) -> bool {
+        let doc = reader.doc;
+        let seen = |reader: &mut PartReader| {
+            transparency(reader, node).is_none_or(|transparency| transparency < DRAWING_WHOLE)
+        };
+        match self {
+            Self::Glow => size(reader, node, "rad") > 0 && seen(reader),
+            Self::Shadow => scaled(reader, node) && seen(reader),
+            Self::Reflection => {
+                scaled(reader, node)
+                    && (percent(reader, node, "stA") > 0 || percent(reader, node, "endA") > 0)
+            }
+            Self::Scene => doc.child(node, W14, "camera").is_some_and(|camera| {
+                doc.attribute(camera, Some(W14), "prst") != Some("orthographicFront")
+            }),
+            Self::Depth => {
+                let bevel = ["bevelT", "bevelB"]
+                    .into_iter()
+                    .filter_map(|name| doc.child(node, W14, name))
+                    .any(|bevel| size(reader, bevel, "w") > 0 && size(reader, bevel, "h") > 0);
+                bevel || size(reader, node, "extrusionH") > 0 || size(reader, node, "contourW") > 0
+            }
+        }
+    }
+}
+
+/// The size in EMU of the attribute `name` of a text effect's element `node`
+/// (`ST_PositiveCoordinate`), 0 when it is missing or does not read.
+fn size(reader: &mut PartReader, node: NodeId, name: &str) -> i64 {
+    reader
+        .or_missing_in(node, (Some(W14), name), f_office_drawingml::emus)
+        .unwrap_or(0)
+}
+
+/// The percentage in 1,000ths of a percent of the attribute `name` of a text effect's element
+/// `node` (`ST_Percentage`, `ST_PositiveFixedPercentage`), 0 when it is missing or does not
+/// read.
+fn percent(reader: &mut PartReader, node: NodeId, name: &str) -> i64 {
+    reader
+        .or_missing_in(
+            node,
+            (Some(W14), name),
+            f_office_drawingml::color::percentage,
+        )
+        .unwrap_or(0)
+}
+
+/// Whether a shadow or a reflection keeps a size on both axes: a scale (`sx`, `sy`) of 0 shrinks
+/// it to nothing, and a negative scale flips it.
+fn scaled(reader: &mut PartReader, node: NodeId) -> bool {
+    percent(reader, node, "sx") != 0 && percent(reader, node, "sy") != 0
+}
+
+/// The transparency of the color of a fill or an effect `node`, in 1,000ths of a percent: the
+/// value of its color's `w14:alpha`, which Word writes as the share of the color that lets the
+/// page show through, unlike DrawingML's `a:alpha`; `None` for a color without one, which is
+/// opaque.
+fn transparency(reader: &mut PartReader, node: NodeId) -> Option<i64> {
+    let doc = reader.doc;
+    let alpha = doc
+        .child_elements(node)
+        .find_map(|color| doc.child(color, W14, "alpha"))?;
+    reader.or_missing_in(
+        alpha,
+        (Some(W14), "val"),
+        f_office_drawingml::color::percentage,
+    )
+}

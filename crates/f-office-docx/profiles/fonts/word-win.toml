@@ -1,0 +1,7740 @@
+# The font environment of the target word-win: what the layout knows of its fonts. The
+# `face` tables are the faces that the layout takes as the target's own, by family and
+# style, with their versions and the kerning source that it takes for a face whose own
+# tables do not give the target's. The
+# `lacking` tables list the families that the target lacks, each with the family that Word
+# uses in its place where it is known, the `available` table the names of its full font
+# listing, the `metafile_faces` tables the faces that the target's font mapper gives a
+# metafile font of a missing face, by its character set and then by family and pitch
+# (`lfPitchAndFamily` 0x00 to 0x52), the `mapper_names` table the names outside the full
+# listing that the mapper knows, the `line` tables the lines that Word gives families that
+# another family's face draws, in thousandths of an em, and the `face_names` tables the
+# full and PostScript names of faces, with the face's style for a full name. The `symbol_font`
+# tables hold Word's target symbol-font metrics: the advance of each code in font units
+# and the sizes in device dots per em at which a code's device width is one dot wider or
+# narrower than the plain device width of its advance.
+# Only the profile module of f-office-docx reads this file.
+
+[face."Agency FB"."Bold"]
+version = "Version 1.01"
+
+[face."Agency FB"."Regular"]
+version = "Version 1.01"
+
+[face."Algerian"."Regular"]
+version = "Version 1.57"
+
+[face."Amatic SC"."Bold"]
+version = "Version 2.505"
+
+[face."Amatic SC"."Regular"]
+version = "Version 2.505"
+
+[face."Angsana New"."Regular"]
+version = "Version 5.05;O365"
+
+[face."AngsanaUPC"."Bold"]
+version = "Version 5.05;O365"
+
+[face."AngsanaUPC"."Regular"]
+version = "Version 5.05;O365"
+
+[face."Aptos"."Bold"]
+version = "Version 2.01;O365"
+
+[face."Aptos"."Bold Italic"]
+version = "Version 2.01;O365"
+
+[face."Aptos"."Display"]
+version = "Version 2.01;O365"
+
+[face."Aptos"."Display Bold"]
+version = "Version 2.01;O365"
+
+[face."Aptos"."Display Italic"]
+version = "Version 2.01;O365"
+
+[face."Aptos"."Italic"]
+version = "Version 2.01;O365"
+
+[face."Aptos"."Regular"]
+version = "Version 2.01;O365"
+
+[face."Aptos Narrow"."Bold"]
+version = "Version 2.01;O365"
+
+[face."Aptos Narrow"."Regular"]
+version = "Version 2.01;O365"
+
+[face."Arabic Typesetting"."Regular"]
+version = "Version 6.84;O365"
+
+[face."Arial"."Black"]
+version = "Version 5.23"
+
+[face."Arial"."Bold"]
+version = "Version 7.06"
+
+[face."Arial"."Bold Italic"]
+version = "Version 7.06"
+
+[face."Arial"."Italic"]
+version = "Version 7.06"
+
+[face."Arial"."Narrow"]
+version = "Version 2.40"
+
+[face."Arial"."Narrow Bold"]
+version = "Version 2.40"
+
+[face."Arial"."Narrow Bold Italic"]
+version = "Version 2.40"
+
+[face."Arial"."Narrow Italic"]
+version = "Version 2.40"
+
+[face."Arial"."Regular"]
+version = "Version 7.06"
+
+[face."Arial Rounded MT Bold"."Regular"]
+version = "Version 1.51"
+
+[face."Avenir Next LT Pro"."Bold"]
+version = "Version 3.04;O365"
+
+[face."Avenir Next LT Pro"."Regular"]
+version = "Version 3.04;O365"
+
+[face."Barlow"."Bold"]
+version = "Version 1.408"
+
+[face."Barlow"."Bold Italic"]
+version = "Version 1.408"
+
+[face."Barlow"."Italic"]
+version = "Version 1.408"
+
+[face."Barlow"."Regular"]
+version = "Version 1.408"
+
+[face."Baskerville Old Face"."Regular"]
+version = "Version 1.51"
+
+[face."Batang"."Regular"]
+version = "Version 5.03;O365"
+
+[face."Bauhaus 93"."Regular"]
+version = "Version 1.53"
+
+[face."Bebas Neue"."Regular"]
+version = "Version 2.000"
+
+[face."Bell MT"."Regular"]
+version = "Version 1.51"
+
+[face."Berlin Sans FB"."Bold"]
+version = "Version 1.00"
+
+[face."Bernard MT Condensed"."Regular"]
+version = "Version 1.51"
+
+[face."Bodoni MT"."Black"]
+version = "Version 2.10"
+
+[face."Bodoni MT"."Bold"]
+version = "Version 2.10"
+
+[face."Bodoni MT"."Italic"]
+version = "Version 2.10"
+
+[face."Bodoni MT"."Regular"]
+version = "Version 2.10"
+
+[face."Book Antiqua"."Bold"]
+version = "Version 2.35"
+
+[face."Book Antiqua"."Bold Italic"]
+version = "Version 2.35"
+
+[face."Book Antiqua"."Italic"]
+version = "Version 2.35"
+
+[face."Book Antiqua"."Regular"]
+version = "Version 2.35"
+
+[face."Bookman Old Style"."Bold"]
+version = "Version 2.35"
+
+[face."Bookman Old Style"."Bold Italic"]
+version = "Version 2.35"
+
+[face."Bookman Old Style"."Italic"]
+version = "Version 2.36"
+
+[face."Bookman Old Style"."Regular"]
+version = "Version 2.35"
+
+[face."Bradley Hand ITC"."Regular"]
+version = "Version 1.05"
+
+[face."Britannic Bold"."Regular"]
+version = "Version 1.51"
+
+[face."Browallia New"."Bold"]
+version = "Version 5.05;O365"
+
+[face."Browallia New"."Bold Italic"]
+version = "Version 5.05;O365"
+
+[face."Browallia New"."Italic"]
+version = "Version 5.05;O365"
+
+[face."Browallia New"."Regular"]
+version = "Version 5.05;O365"
+
+[face."Brush Script MT"."Italic"]
+version = "Version 1.52"
+
+[face."Calibri"."Bold"]
+version = "Version 6.27"
+
+[face."Calibri"."Bold Italic"]
+version = "Version 6.27"
+
+[face."Calibri"."Italic"]
+version = "Version 6.27"
+
+[face."Calibri"."Light"]
+version = "Version 6.27"
+
+[face."Calibri"."Light Italic"]
+version = "Version 6.27"
+
+[face."Calibri"."Regular"]
+version = "Version 6.27"
+
+[face."Californian FB"."Bold"]
+version = "Version 1.00"
+
+[face."Californian FB"."Regular"]
+version = "Version 1.00"
+
+[face."Calisto MT"."Bold"]
+version = "Version 1.62"
+
+[face."Calisto MT"."Italic"]
+version = "Version 1.62"
+
+[face."Calisto MT"."Regular"]
+version = "Version 1.62"
+
+[face."Cambria"."Bold"]
+version = "Version 6.98"
+
+[face."Cambria"."Bold Italic"]
+version = "Version 6.98"
+
+[face."Cambria"."Italic"]
+version = "Version 6.98"
+
+[face."Cambria"."Regular"]
+version = "Version 6.99"
+
+[face."Cambria Math"."Regular"]
+version = "Version 6.99"
+
+[face."Candara"."Bold"]
+version = "Version 5.64"
+
+[face."Candara"."Bold Italic"]
+version = "Version 5.64"
+
+[face."Candara"."Italic"]
+version = "Version 5.64"
+
+[face."Candara"."Regular"]
+version = "Version 5.64"
+
+[face."Cavolini"."Bold"]
+version = "Version 1.21;O365"
+
+[face."Century"."Regular"]
+version = "Version 1.20"
+
+[face."Century Gothic"."Bold"]
+version = "Version 2.35"
+
+[face."Century Gothic"."Bold Italic"]
+version = "Version 2.35"
+
+[face."Century Gothic"."Italic"]
+version = "Version 2.35"
+
+[face."Century Gothic"."Regular"]
+version = "Version 2.35"
+
+[face."Century Schoolbook"."Bold"]
+version = "Version 2.35"
+
+[face."Century Schoolbook"."Regular"]
+version = "Version 2.35"
+
+[face."Colonna MT"."Regular"]
+version = "Version 1.51"
+
+[face."Comic Sans MS"."Bold"]
+version = "Version 5.15"
+
+[face."Comic Sans MS"."Bold Italic"]
+version = "Version 5.15"
+
+[face."Comic Sans MS"."Italic"]
+version = "Version 5.15"
+
+[face."Comic Sans MS"."Regular"]
+version = "Version 5.15"
+
+[face."Consolas"."Bold"]
+version = "Version 7.01"
+
+[face."Consolas"."Bold Italic"]
+version = "Version 7.01"
+
+[face."Consolas"."Italic"]
+version = "Version 7.01"
+
+[face."Consolas"."Regular"]
+version = "Version 7.01"
+
+[face."Constantia"."Regular"]
+version = "Version 5.93"
+
+[face."Cooper Black"."Regular"]
+version = "Version 1.51"
+
+[face."Copperplate Gothic Bold"."Regular"]
+version = "Version 1.51"
+
+[face."Copperplate Gothic Light"."Regular"]
+version = "Version 1.51"
+
+[face."Corbel"."Bold"]
+version = "Version 6.01"
+
+[face."Corbel"."Italic"]
+version = "Version 6.01"
+
+[face."Corbel"."Regular"]
+version = "Version 6.01"
+
+[face."Courier New"."Bold"]
+version = "Version 6.95"
+
+[face."Courier New"."Italic"]
+version = "Version 6.95"
+
+[face."Courier New"."Regular"]
+version = "Version 6.95"
+
+[face."DM Sans"."Bold"]
+version = "Version 1.200; ttfautohint (v1.8.3)"
+
+[face."DM Sans"."Italic"]
+version = "Version 1.200; ttfautohint (v1.8.3)"
+
+[face."DM Sans"."Regular"]
+version = "Version 1.200; ttfautohint (v1.8.3)"
+
+[face."David"."Bold"]
+version = "Version 6.01;O365"
+
+[face."David"."Regular"]
+version = "Version 6.01;O365"
+
+[face."DengXian"."Bold"]
+version = "Version 1.21;O365"
+
+[face."DengXian"."Regular"]
+version = "Version 1.21;O365"
+
+[face."DokChampa"."Regular"]
+version = "Version 5.06;O365"
+
+[face."Dotum"."Regular"]
+version = "Version 5.04;O365"
+
+[face."Dubai"."Bold"]
+version = "Version 1.10"
+
+[face."Dubai"."Regular"]
+version = "Version 1.10"
+
+[face."Ebrima"."Bold"]
+version = "Version 5.19"
+
+[face."Ebrima"."Regular"]
+version = "Version 5.19"
+
+[face."Edwardian Script ITC"."Regular"]
+version = "Version 1.05"
+
+[face."Eras Demi ITC"."Regular"]
+version = "Version 1.01"
+
+[face."Eras Medium ITC"."Regular"]
+version = "Version 1.01"
+
+[face."FangSong"."Regular"]
+version = "Version 5.02;O365"
+
+[face."Footlight MT Light"."Regular"]
+version = "Version 1.51"
+
+[face."Franklin Gothic Book"."Regular"]
+version = "Version 2.01"
+
+[face."Franklin Gothic Heavy"."Regular"]
+version = "Version 2.00"
+
+[face."Franklin Gothic Medium"."Regular"]
+version = "Version 5.02"
+
+[face."Franklin Gothic Medium Cond"."Regular"]
+version = "Version 2.00"
+
+[face."French Script MT"."Regular"]
+version = "Version 1.02"
+
+[face."Gabriola"."Regular"]
+version = "Version 5.93"
+
+[face."Garamond"."Bold"]
+version = "Version 2.40"
+
+[face."Garamond"."Italic"]
+version = "Version 2.40"
+
+[face."Garamond"."Regular"]
+version = "Version 2.40"
+
+[face."Georgia"."Bold"]
+version = "Version 5.59"
+
+[face."Georgia"."Bold Italic"]
+version = "Version 5.59"
+
+[face."Georgia"."Italic"]
+version = "Version 5.59"
+
+[face."Georgia"."Regular"]
+version = "Version 5.59"
+
+[face."Gill Sans MT"."Bold"]
+version = "Version 1.65"
+
+[face."Gill Sans MT"."Bold Italic"]
+version = "Version 1.65"
+
+[face."Gill Sans MT"."Italic"]
+version = "Version 1.65"
+
+[face."Gill Sans MT"."Regular"]
+version = "Version 1.65"
+
+[face."Gill Sans MT Condensed"."Regular"]
+version = "Version 1.65"
+
+[face."Gill Sans Nova"."Bold"]
+version = "Version 1.03;O365"
+
+[face."HGMaruGothicMPRO"."Regular"]
+version = "Version 6.20;O365"
+
+[face."HGPMinchoE"."Regular"]
+version = "Version 6.20;O365"
+
+[face."Harlow Solid Italic"."Italic"]
+version = "Version 1.66"
+
+[face."Helvetica"."Bold"]
+version = "Version 7.06"
+
+[face."Helvetica"."Italic"]
+version = "Version 7.06"
+
+[face."Helvetica"."Regular"]
+version = "Version 7.06"
+
+[face."Impact"."Regular"]
+version = "Version 5.11"
+
+[face."Inconsolata"."Regular"]
+version = "Version 3.001; ttfautohint (v1.8.2.53-6de2)"
+
+[face."Informal Roman"."Regular"]
+version = "Version 1.05"
+
+[face."Ink Free"."Regular"]
+version = "Version 2.00"
+
+[face."Jokerman"."Regular"]
+version = "Version 1.05"
+
+[face."Juice ITC"."Regular"]
+version = "Version 1.05"
+
+[face."KaiTi"."Regular"]
+version = "Version 5.02;O365"
+
+[face."Khmer UI"."Bold"]
+version = "Version 5.05;O365"
+
+[face."Kokila"."Bold"]
+version = "Version 6.91;O365"
+
+[face."Kokila"."Italic"]
+version = "Version 6.91;O365"
+
+[face."Kokila"."Regular"]
+version = "Version 6.91;O365"
+
+[face."Kristen ITC"."Regular"]
+version = "Version 1.05"
+
+[face."Lato"."Bold"]
+version = "Version 2.015; 2015-08-06; http://www.latofonts.com/"
+
+[face."Lato"."Bold Italic"]
+version = "Version 2.015; 2015-08-06; http://www.latofonts.com/"
+
+[face."Lato"."Italic"]
+version = "Version 2.015; 2015-08-06; http://www.latofonts.com/"
+
+[face."Lato"."Regular"]
+version = "Version 2.015; 2015-08-06; http://www.latofonts.com/"
+
+[face."Leelawadee UI"."Regular"]
+version = "Version 6.00"
+
+[face."LiSu"."Regular"]
+version = "Version 3.01"
+
+[face."Libre Baskerville"."Bold"]
+version = "Version 1.000; ttfautohint (v0.93) -l 8 -r 50 -G 200 -x 14 -w \"G\""
+
+[face."Libre Baskerville"."Regular"]
+version = "Version 1.000; ttfautohint (v0.93) -l 8 -r 50 -G 200 -x 14 -w \"G\""
+
+[face."Lobster"."Regular"]
+version = "Version 2.100"
+
+[face."Lora"."Bold Italic"]
+version = "Version 3.000; ttfautohint (v1.8.3)"
+
+[face."Lora"."Italic"]
+version = "Version 3.000; ttfautohint (v1.8.3)"
+
+[face."Lucida Bright"."Demibold"]
+version = "Version 1.67"
+
+[face."Lucida Bright"."Regular"]
+version = "Version 1.67"
+
+[face."Lucida Calligraphy"."Italic"]
+version = "Version 1.67"
+
+[face."Lucida Console"."Regular"]
+version = "Version 5.01"
+
+[face."Lucida Fax"."Demibold"]
+version = "Version 1.67"
+
+[face."Lucida Handwriting"."Italic"]
+version = "Version 1.67"
+
+[face."Lucida Sans"."Demibold Roman"]
+version = "Version 1.67"
+
+[face."Lucida Sans"."Regular"]
+version = "Version 1.67"
+
+[face."Lucida Sans Typewriter"."Bold"]
+version = "Version 1.67"
+
+[face."Lucida Sans Unicode"."Regular"]
+version = "Version 5.01"
+
+[face."MS Gothic"."Regular"]
+version = "Version 5.32"
+
+[face."MS Mincho"."Regular"]
+version = "Version 5.32;O365"
+
+[face."MS PGothic"."Regular"]
+version = "Version 5.32"
+
+[face."MS PMincho"."Regular"]
+version = "Version 5.32;O365"
+
+[face."MT Extra"."Regular"]
+version = "Version 3.01;O365"
+
+[face."Malgun Gothic"."Bold"]
+version = "Version 6.69"
+
+[face."Malgun Gothic"."Regular"]
+version = "Version 6.69"
+
+[face."Mangal"."Bold"]
+version = "Version 6.91;O365"
+
+[face."Mangal"."Regular"]
+version = "Version 6.91;O365"
+
+[face."Marlett"."Regular"]
+version = "Version 5.01"
+
+[face."Meiryo"."Bold"]
+version = "Version 6.50;O365"
+
+[face."Meiryo"."Regular"]
+version = "Version 6.50;O365"
+
+[face."Microsoft JhengHei"."Bold"]
+version = "Version 6.15"
+
+[face."Microsoft JhengHei"."Regular"]
+version = "Version 6.15"
+
+[face."Microsoft Sans Serif"."Regular"]
+version = "Version 7.04"
+
+[face."Microsoft YaHei"."Bold"]
+version = "Version 6.31"
+
+[face."Microsoft YaHei"."Regular"]
+version = "Version 6.31"
+
+[face."MingLiU"."Regular"]
+version = "Version 7.10;O365"
+
+[face."MingLiU-ExtB"."Regular"]
+version = "Version 7.10"
+
+[face."Monotype Corsiva"."Regular"]
+version = "Version 2.35"
+
+[face."Montserrat"."Bold"]
+version = "Version 7.200"
+
+[face."Montserrat"."Italic"]
+version = "Version 7.200"
+
+[face."Montserrat"."Regular"]
+version = "Version 7.200"
+
+[face."Narkisim"."Regular"]
+version = "Version 6.01;O365"
+
+[face."Nirmala UI"."Regular"]
+version = "Version 1.46"
+
+[face."Noto Sans"."Bold"]
+version = "Version 1.04"
+
+[face."Noto Sans"."Regular"]
+version = "Version 1.04"
+
+[face."Old English Text MT"."Regular"]
+version = "Version 1.55"
+
+[face."Open Sans"."Bold"]
+version = "Version 1.10"
+
+[face."Open Sans"."Bold Italic"]
+version = "Version 1.10"
+
+[face."Open Sans"."Italic"]
+version = "Version 1.10"
+
+[face."Open Sans"."Regular"]
+version = "Version 1.10"
+
+[face."PMingLiU"."Regular"]
+version = "Version 7.10;O365"
+
+[face."Palatino Linotype"."Bold"]
+version = "Version 5.03"
+
+[face."Palatino Linotype"."Bold Italic"]
+version = "Version 5.03"
+
+[face."Palatino Linotype"."Italic"]
+version = "Version 5.03"
+
+[face."Palatino Linotype"."Regular"]
+version = "Version 5.03"
+
+[face."Papyrus"."Regular"]
+version = "Version 1.11"
+
+[face."Perpetua"."Bold"]
+version = "Version 1.76"
+
+[face."Perpetua"."Regular"]
+version = "Version 1.76"
+
+[face."Poor Richard"."Regular"]
+version = "Version 1.05"
+
+[face."Poppins"."Bold"]
+version = "4.004"
+
+[face."Poppins"."Bold Italic"]
+version = "4.004"
+
+[face."Poppins"."Italic"]
+version = "4.004"
+
+[face."Poppins"."Regular"]
+version = "4.004"
+
+[face."Quattrocento Sans"."Bold"]
+version = "Version 2.000"
+
+[face."Quattrocento Sans"."Regular"]
+version = "Version 2.000"
+
+[face."Roboto"."Bold"]
+version = "Version 3.004; 2020"
+
+[face."Roboto"."Italic"]
+version = "Version 3.004; 2020"
+
+[face."Roboto"."Regular"]
+version = "Version 3.004; 2020"
+
+[face."Roboto Condensed"."Bold"]
+version = "Version 3.004; 2020"
+
+[face."Roboto Condensed"."Regular"]
+version = "Version 3.004; 2020"
+
+[face."Roboto Light"."Regular"]
+version = "Version 3.004; 2020"
+
+[face."Roboto Slab"."Bold"]
+version = "Version 2.001"
+
+[face."Roboto Slab"."Regular"]
+version = "Version 2.001"
+
+[face."Rockwell"."Regular"]
+version = "Version 1.65"
+
+[face."STFangsong"."Regular"]
+version = "Version 1.02"
+
+[face."STZhongsong"."Regular"]
+version = "Version 1.02"
+
+[face."Sakkal Majalla"."Bold"]
+version = "Version 6.85;O365"
+
+[face."Sakkal Majalla"."Regular"]
+version = "Version 6.85;O365"
+
+[face."Script MT Bold"."Regular"]
+version = "Version 1.02"
+
+[face."Segoe Print"."Regular"]
+version = "Version 5.04"
+
+[face."Segoe UI"."Black"]
+version = "Version 5.71"
+
+[face."Segoe UI"."Black Italic"]
+version = "Version 5.71"
+
+[face."Segoe UI"."Bold"]
+version = "Version 5.71"
+
+[face."Segoe UI"."Bold Italic"]
+version = "Version 5.71"
+
+[face."Segoe UI"."Italic"]
+version = "Version 5.71"
+
+[face."Segoe UI"."Light"]
+version = "Version 5.71"
+
+[face."Segoe UI"."Light Italic"]
+version = "Version 5.71"
+
+[face."Segoe UI"."Regular"]
+version = "Version 5.71"
+
+[face."Segoe UI"."Semibold"]
+version = "Version 5.71"
+
+[face."Segoe UI"."Semibold Italic"]
+version = "Version 5.71"
+
+[face."Segoe UI Emoji"."Regular"]
+version = "Version 1.70"
+
+[face."Segoe UI Historic"."Regular"]
+version = "Version 1.09"
+
+[face."Segoe UI Symbol"."Regular"]
+version = "Version 6.24"
+
+[face."SimHei"."Regular"]
+version = "Version 5.04;O365"
+
+[face."SimSun"."Regular"]
+version = "Version 5.24"
+
+[face."Simplified Arabic"."Bold"]
+version = "Version 6.96;O365"
+
+[face."Simplified Arabic"."Regular"]
+version = "Version 6.97;O365"
+
+[face."Source Sans Pro"."Bold"]
+version = "Version 2.021;PS 2.000;hotconv 1.0.86;makeotf.lib2.5.63406"
+
+[face."Source Sans Pro"."Regular"]
+version = "Version 2.021;PS 2.000;hotconv 1.0.86;makeotf.lib2.5.63406"
+
+[face."Sylfaen"."Regular"]
+version = "Version 5.08"
+
+[face."TH SarabunPSK"."Bold"]
+version = "Version 1.21;O365"
+
+[face."TH SarabunPSK"."Bold Italic"]
+version = "Version 1.21;O365"
+
+[face."TH SarabunPSK"."Italic"]
+version = "Version 1.21;O365"
+
+[face."TH SarabunPSK"."Regular"]
+version = "Version 1.21;O365"
+
+[face."Tahoma"."Bold"]
+version = "Version 7.05"
+
+[face."Tahoma"."Regular"]
+version = "Version 7.05"
+
+[face."Times"."Bold"]
+version = "Version 7.12"
+
+[face."Times"."BoldItalic"]
+version = "Version 7.12"
+
+[face."Times"."Italic"]
+version = "Version 7.12"
+
+[face."Times"."Regular"]
+version = "Version 7.12"
+
+[face."Times New Roman"."Bold"]
+version = "Version 7.12"
+
+[face."Times New Roman"."Bold Italic"]
+version = "Version 7.12"
+
+[face."Times New Roman"."Italic"]
+version = "Version 7.12"
+
+[face."Times New Roman"."Regular"]
+version = "Version 7.12"
+
+[face."Times New Roman CYR"."Bold"]
+version = "Version 7.12"
+
+[face."Times New Roman CYR"."Regular"]
+version = "Version 7.12"
+
+[face."Traditional Arabic"."Bold"]
+version = "Version 6.84;O365"
+
+[face."Traditional Arabic"."Regular"]
+version = "Version 6.84;O365"
+
+[face."Trebuchet MS"."Bold"]
+version = "Version 5.15"
+
+[face."Trebuchet MS"."Bold Italic"]
+version = "Version 5.15"
+
+[face."Trebuchet MS"."Italic"]
+version = "Version 5.15"
+
+[face."Trebuchet MS"."Regular"]
+version = "Version 5.15"
+
+[face."Tw Cen MT"."Bold"]
+version = "Version 1.02"
+
+[face."Tw Cen MT"."Italic"]
+version = "Version 1.02"
+
+[face."Tw Cen MT"."Regular"]
+version = "Version 1.02"
+
+[face."Ubuntu"."Bold"]
+version = "0.83"
+
+[face."Ubuntu"."Italic"]
+version = "0.83"
+
+[face."Ubuntu"."Regular"]
+version = "0.83"
+
+[face."Univers"."Bold"]
+version = "Version 3.00;FS"
+
+[face."Univers"."Regular"]
+version = "Version 3.00;FS"
+
+[face."Varela Round"."Regular"]
+version = "Version 3.000"
+
+[face."Verdana"."Bold"]
+version = "Version 5.33"
+
+[face."Verdana"."Bold Italic"]
+version = "Version 5.33"
+
+[face."Verdana"."Italic"]
+version = "Version 5.33"
+
+[face."Verdana"."Regular"]
+version = "Version 5.33"
+
+[face."Webdings"."Regular"]
+version = "Version 5.01"
+
+[face."Wide Latin"."Regular"]
+version = "Version 1.51"
+
+[face."Wingdings 2"."Regular"]
+version = "Version 1.55"
+
+[face."Wingdings 3"."Regular"]
+version = "Version 1.55"
+
+[face."YouYuan"."Regular"]
+version = "Version 3.01"
+
+[face."Yu Gothic"."Bold"]
+version = "Version 1.95"
+
+[face."Yu Gothic"."Light"]
+version = "Version 1.95"
+
+[face."Yu Gothic"."Regular"]
+version = "Version 1.95"
+
+[face."Yu Mincho"."Regular"]
+version = "Version 1.92;O365"
+
+[lacking."Adobe Arabic"]
+word_uses = "Times New Roman"
+
+[lacking."Adobe Hebrew"]
+word_uses = "Times New Roman"
+
+[lacking."Andalus"]
+word_uses = "Arial"
+
+[lacking."Arabic Transparent"]
+word_uses = "Arial"
+
+[lacking."Arial Hebrew"]
+word_uses = "Arial"
+
+[lacking."Arial Unicode MS"]
+
+[lacking."Avenir Next"]
+
+[lacking."B Nazanin"]
+
+[lacking."B Titr"]
+
+[lacking."B Zar"]
+
+[lacking."DFKai-SB"]
+
+[lacking."Didot"]
+
+[lacking."Helvetica Neue"]
+
+[lacking."KaiTi"]
+
+[lacking."Liberation Sans"]
+word_uses = "Arial"
+
+[lacking."Liberation Serif"]
+word_uses = "Times New Roman"
+
+[lacking."Lucida Grande"]
+
+[lacking."Myriad Pro Light"]
+word_uses = "Segoe UI Light"
+
+[lacking."Palatino"]
+
+[lacking."Traditional Arabic"]
+
+[available]
+"Agency FB" = true
+"Agency FB Bold" = true
+"Agency FB Fet" = true
+"Agency FB Fett" = true
+"Agency FB Félkövér" = true
+"Agency FB Gras" = true
+"Agency FB Grassetto" = true
+"Agency FB Halvfet" = true
+"Agency FB Kalın" = true
+"Agency FB Krepko" = true
+"Agency FB Lihavoitu" = true
+"Agency FB Lodia" = true
+"Agency FB Negreta" = true
+"Agency FB Negrita" = true
+"Agency FB Negrito" = true
+"Agency FB Pogrubiony" = true
+"Agency FB Tučné" = true
+"Agency FB Vet" = true
+"Agency FB fed" = true
+"Agency FB Έντονα" = true
+"Agency FB Полужирный" = true
+"AgencyFB-Bold" = true
+"AgencyFB-Reg" = true
+"Algerian" = true
+"Amatic SC" = true
+"Amatic SC Bold" = true
+"Amatic SC Regular" = true
+"AmaticSC-Bold" = true
+"AmaticSC-Regular" = true
+"Angsana New" = true
+"AngsanaNew" = true
+"AngsanaUPC" = true
+"AngsanaUPC Bold" = true
+"AngsanaUPC Fet" = true
+"AngsanaUPC Fett" = true
+"AngsanaUPC Félkövér" = true
+"AngsanaUPC Gras" = true
+"AngsanaUPC Grassetto" = true
+"AngsanaUPC Halvfet" = true
+"AngsanaUPC Kalın" = true
+"AngsanaUPC Krepko" = true
+"AngsanaUPC Lihavoitu" = true
+"AngsanaUPC Lodia" = true
+"AngsanaUPC Negreta" = true
+"AngsanaUPC Negrita" = true
+"AngsanaUPC Negrito" = true
+"AngsanaUPC Pogrubiony" = true
+"AngsanaUPC Tučné" = true
+"AngsanaUPC Vet" = true
+"AngsanaUPC fed" = true
+"AngsanaUPC Έντονα" = true
+"AngsanaUPC Полужирный" = true
+"AngsanaUPC-Bold" = true
+"Aptos" = true
+"Aptos Bold" = true
+"Aptos Bold Italic" = true
+"Aptos Display" = true
+"Aptos Display Bold" = true
+"Aptos Display Italic" = true
+"Aptos Italic" = true
+"Aptos Narrow" = true
+"Aptos Narrow Bold" = true
+"Aptos SemiBold" = true
+"Aptos-Bold" = true
+"Aptos-BoldItalic" = true
+"Aptos-Italic" = true
+"Aptos-Narrow" = true
+"Aptos-Narrow-Bold" = true
+"Aptos-SemiBold" = true
+"AptosDisplay" = true
+"AptosDisplay-Bold" = true
+"AptosDisplay-Italic" = true
+"Arabic Typesetting" = true
+"ArabicTypesetting" = true
+"Arial" = true
+"Arial Black" = true
+"Arial Black Arrunta" = true
+"Arial Black Navadno" = true
+"Arial Black Normaali" = true
+"Arial Black Normal" = true
+"Arial Black Normale" = true
+"Arial Black Normalny" = true
+"Arial Black Normál" = true
+"Arial Black Normálne" = true
+"Arial Black Standaard" = true
+"Arial Black Standard" = true
+"Arial Black obyčejné" = true
+"Arial Black Κανονικά" = true
+"Arial Black Обычный" = true
+"Arial Bold" = true
+"Arial Bold Italic" = true
+"Arial Corsivo" = true
+"Arial Cursief" = true
+"Arial Cursiva" = true
+"Arial Dőlt" = true
+"Arial Etzana" = true
+"Arial Fet" = true
+"Arial Fet Kursiv" = true
+"Arial Fett" = true
+"Arial Fett Kursiv" = true
+"Arial Félkövér" = true
+"Arial Félkövér dőlt" = true
+"Arial Gras" = true
+"Arial Gras Italique" = true
+"Arial Grassetto" = true
+"Arial Grassetto Corsivo" = true
+"Arial Halvfet" = true
+"Arial Halvfet Kursiv" = true
+"Arial Italic" = true
+"Arial Italique" = true
+"Arial Itálico" = true
+"Arial Kalın" = true
+"Arial Kalın İtalik" = true
+"Arial Krepko" = true
+"Arial Krepko poševno" = true
+"Arial Kursiv" = true
+"Arial Kursivoitu" = true
+"Arial Kursywa" = true
+"Arial Kurzíva" = true
+"Arial Lihavoitu" = true
+"Arial Lihavoitu Kursivoi" = true
+"Arial Lodi etzana" = true
+"Arial Lodia" = true
+"Arial Narrow" = true
+"Arial Narrow Bold" = true
+"Arial Narrow Bold Italic" = true
+"Arial Narrow Corsivo" = true
+"Arial Narrow Cursief" = true
+"Arial Narrow Cursiva" = true
+"Arial Narrow Dőlt" = true
+"Arial Narrow Etzana" = true
+"Arial Narrow Fet" = true
+"Arial Narrow Fet Kursiv" = true
+"Arial Narrow Fett" = true
+"Arial Narrow Fett Kursiv" = true
+"Arial Narrow Félkövér" = true
+"Arial Narrow Félkövér dőlt" = true
+"Arial Narrow Gras" = true
+"Arial Narrow Gras Italique" = true
+"Arial Narrow Grassetto" = true
+"Arial Narrow Grassetto Corsivo" = true
+"Arial Narrow Halvfet" = true
+"Arial Narrow Halvfet Kursiv" = true
+"Arial Narrow Italic" = true
+"Arial Narrow Italique" = true
+"Arial Narrow Itálico" = true
+"Arial Narrow Kalın" = true
+"Arial Narrow Kalın İtalik" = true
+"Arial Narrow Krepko" = true
+"Arial Narrow Krepko poševno" = true
+"Arial Narrow Kursiv" = true
+"Arial Narrow Kursivoitu" = true
+"Arial Narrow Kursywa" = true
+"Arial Narrow Kurzíva" = true
+"Arial Narrow Lihavoitu" = true
+"Arial Narrow Lihavoitu Kursivoi" = true
+"Arial Narrow Lodi etzana" = true
+"Arial Narrow Lodia" = true
+"Arial Narrow Negreta" = true
+"Arial Narrow Negreta cursiva" = true
+"Arial Narrow Negrita" = true
+"Arial Narrow Negrita Cursiva" = true
+"Arial Narrow Negrito" = true
+"Arial Narrow Negrito Itálico" = true
+"Arial Narrow Pogrubiona kursywa" = true
+"Arial Narrow Pogrubiony" = true
+"Arial Narrow Poševno" = true
+"Arial Narrow Tučná kurzíva" = true
+"Arial Narrow Tučné" = true
+"Arial Narrow Vet" = true
+"Arial Narrow Vet Cursief" = true
+"Arial Narrow fed" = true
+"Arial Narrow fed kursiv" = true
+"Arial Narrow tučné kurzíva" = true
+"Arial Narrow İtalik" = true
+"Arial Narrow Έντονα" = true
+"Arial Narrow Έντονα Πλάγια" = true
+"Arial Narrow Πλάγια" = true
+"Arial Narrow Курсив" = true
+"Arial Narrow Полужирный" = true
+"Arial Narrow Полужирный Курсив" = true
+"Arial Negreta" = true
+"Arial Negreta cursiva" = true
+"Arial Negrita" = true
+"Arial Negrita Cursiva" = true
+"Arial Negrito" = true
+"Arial Negrito Itálico" = true
+"Arial Nova" = true
+"Arial Nova Light" = true
+"Arial Pogrubiona kursywa" = true
+"Arial Pogrubiony" = true
+"Arial Poševno" = true
+"Arial Rounded MT Bold" = true
+"Arial Tučná kurzíva" = true
+"Arial Tučné" = true
+"Arial Vet" = true
+"Arial Vet Cursief" = true
+"Arial fed" = true
+"Arial fed kursiv" = true
+"Arial nghiêng" = true
+"Arial nghiêng đậm" = true
+"Arial tučné kurzíva" = true
+"Arial đậm" = true
+"Arial İtalik" = true
+"Arial Έντονα" = true
+"Arial Έντονα Πλάγια" = true
+"Arial Πλάγια" = true
+"Arial Курсив" = true
+"Arial Полужирный" = true
+"Arial Полужирный Курсив" = true
+"Arial-Black" = true
+"Arial-BoldItalicMT" = true
+"Arial-BoldMT" = true
+"Arial-ItalicMT" = true
+"ArialMT" = true
+"ArialNarrow" = true
+"ArialNarrow-Bold" = true
+"ArialNarrow-BoldItalic" = true
+"ArialNarrow-Italic" = true
+"ArialNova-Light" = true
+"ArialRoundedMTBold" = true
+"Avenir Next LT Pro" = true
+"Avenir Next LT Pro Bold" = true
+"AvenirNextLTPro" = true
+"AvenirNextLTPro-Bold" = true
+"Bahnschrift" = true
+"Barlow" = true
+"Barlow Bold" = true
+"Barlow Bold Italic" = true
+"Barlow Italic" = true
+"Barlow Regular" = true
+"Barlow-Bold" = true
+"Barlow-BoldItalic" = true
+"Barlow-Italic" = true
+"Barlow-Regular" = true
+"BaskOldFace" = true
+"Baskerville Old Face" = true
+"Batang" = true
+"Bauhaus 93" = true
+"Bauhaus93" = true
+"Bebas Neue" = true
+"Bebas Neue Regular" = true
+"BebasNeue-Regular" = true
+"Bell MT" = true
+"Bell MT Bold" = true
+"Bell MT Corsivo" = true
+"Bell MT Cursief" = true
+"Bell MT Cursiva" = true
+"Bell MT Dőlt" = true
+"Bell MT Etzana" = true
+"Bell MT Fet" = true
+"Bell MT Fett" = true
+"Bell MT Félkövér" = true
+"Bell MT Gras" = true
+"Bell MT Grassetto" = true
+"Bell MT Halvfet" = true
+"Bell MT Italic" = true
+"Bell MT Italique" = true
+"Bell MT Itálico" = true
+"Bell MT Kalın" = true
+"Bell MT Krepko" = true
+"Bell MT Kursiv" = true
+"Bell MT Kursivoitu" = true
+"Bell MT Kursywa" = true
+"Bell MT Kurzíva" = true
+"Bell MT Lihavoitu" = true
+"Bell MT Lodia" = true
+"Bell MT Negreta" = true
+"Bell MT Negrita" = true
+"Bell MT Negrito" = true
+"Bell MT Pogrubiony" = true
+"Bell MT Poševno" = true
+"Bell MT Tučné" = true
+"Bell MT Vet" = true
+"Bell MT fed" = true
+"Bell MT İtalik" = true
+"Bell MT Έντονα" = true
+"Bell MT Πλάγια" = true
+"Bell MT Курсив" = true
+"Bell MT Полужирный" = true
+"BellMT" = true
+"BellMTBold" = true
+"BellMTItalic" = true
+"Berlin Sans FB" = true
+"Berlin Sans FB Bold" = true
+"Berlin Sans FB Demi" = true
+"Berlin Sans FB Demi Bold" = true
+"Berlin Sans FB Demi Fet" = true
+"Berlin Sans FB Demi Fett" = true
+"Berlin Sans FB Demi Félkövér" = true
+"Berlin Sans FB Demi Gras" = true
+"Berlin Sans FB Demi Grassetto" = true
+"Berlin Sans FB Demi Halvfet" = true
+"Berlin Sans FB Demi Kalın" = true
+"Berlin Sans FB Demi Krepko" = true
+"Berlin Sans FB Demi Lihavoitu" = true
+"Berlin Sans FB Demi Lodia" = true
+"Berlin Sans FB Demi Negreta" = true
+"Berlin Sans FB Demi Negrita" = true
+"Berlin Sans FB Demi Negrito" = true
+"Berlin Sans FB Demi Pogrubiony" = true
+"Berlin Sans FB Demi Tučné" = true
+"Berlin Sans FB Demi Vet" = true
+"Berlin Sans FB Demi fed" = true
+"Berlin Sans FB Demi Έντονα" = true
+"Berlin Sans FB Demi Полужирный" = true
+"Berlin Sans FB Fet" = true
+"Berlin Sans FB Fett" = true
+"Berlin Sans FB Félkövér" = true
+"Berlin Sans FB Gras" = true
+"Berlin Sans FB Grassetto" = true
+"Berlin Sans FB Halvfet" = true
+"Berlin Sans FB Kalın" = true
+"Berlin Sans FB Krepko" = true
+"Berlin Sans FB Lihavoitu" = true
+"Berlin Sans FB Lodia" = true
+"Berlin Sans FB Negreta" = true
+"Berlin Sans FB Negrita" = true
+"Berlin Sans FB Negrito" = true
+"Berlin Sans FB Pogrubiony" = true
+"Berlin Sans FB Tučné" = true
+"Berlin Sans FB Vet" = true
+"Berlin Sans FB fed" = true
+"Berlin Sans FB Έντονα" = true
+"Berlin Sans FB Полужирный" = true
+"BerlinSansFB-Bold" = true
+"BerlinSansFB-Reg" = true
+"BerlinSansFBDemi-Bold" = true
+"Bernard MT Condensed" = true
+"BernardMT-Condensed" = true
+"Blackadder ITC" = true
+"BlackadderITC-Regular" = true
+"Bodoni MT" = true
+"Bodoni MT Black" = true
+"Bodoni MT Black Corsivo" = true
+"Bodoni MT Black Cursief" = true
+"Bodoni MT Black Cursiva" = true
+"Bodoni MT Black Dőlt" = true
+"Bodoni MT Black Etzana" = true
+"Bodoni MT Black Italic" = true
+"Bodoni MT Black Italique" = true
+"Bodoni MT Black Itálico" = true
+"Bodoni MT Black Kursiv" = true
+"Bodoni MT Black Kursivoitu" = true
+"Bodoni MT Black Kursywa" = true
+"Bodoni MT Black Kurzíva" = true
+"Bodoni MT Black Poševno" = true
+"Bodoni MT Black İtalik" = true
+"Bodoni MT Black Πλάγια" = true
+"Bodoni MT Black Курсив" = true
+"Bodoni MT Bold" = true
+"Bodoni MT Bold Italic" = true
+"Bodoni MT Condensed" = true
+"Bodoni MT Condensed Bold" = true
+"Bodoni MT Condensed Bold Italic" = true
+"Bodoni MT Condensed Corsivo" = true
+"Bodoni MT Condensed Cursief" = true
+"Bodoni MT Condensed Cursiva" = true
+"Bodoni MT Condensed Dőlt" = true
+"Bodoni MT Condensed Etzana" = true
+"Bodoni MT Condensed Fet" = true
+"Bodoni MT Condensed Fet Kursiv" = true
+"Bodoni MT Condensed Fett" = true
+"Bodoni MT Condensed Fett Kursiv" = true
+"Bodoni MT Condensed Félkövér" = true
+"Bodoni MT Condensed Félkövér dőlt" = true
+"Bodoni MT Condensed Gras" = true
+"Bodoni MT Condensed Gras Italique" = true
+"Bodoni MT Condensed Grassetto" = true
+"Bodoni MT Condensed Grassetto Corsivo" = true
+"Bodoni MT Condensed Halvfet" = true
+"Bodoni MT Condensed Halvfet Kursiv" = true
+"Bodoni MT Condensed Italic" = true
+"Bodoni MT Condensed Italique" = true
+"Bodoni MT Condensed Itálico" = true
+"Bodoni MT Condensed Kalın" = true
+"Bodoni MT Condensed Kalın İtalik" = true
+"Bodoni MT Condensed Krepko" = true
+"Bodoni MT Condensed Krepko poševno" = true
+"Bodoni MT Condensed Kursiv" = true
+"Bodoni MT Condensed Kursivoitu" = true
+"Bodoni MT Condensed Kursywa" = true
+"Bodoni MT Condensed Kurzíva" = true
+"Bodoni MT Condensed Lihavoitu" = true
+"Bodoni MT Condensed Lihavoitu Kursivoi" = true
+"Bodoni MT Condensed Lodi etzana" = true
+"Bodoni MT Condensed Lodia" = true
+"Bodoni MT Condensed Negreta" = true
+"Bodoni MT Condensed Negreta cursiva" = true
+"Bodoni MT Condensed Negrita" = true
+"Bodoni MT Condensed Negrita Cursiva" = true
+"Bodoni MT Condensed Negrito" = true
+"Bodoni MT Condensed Negrito Itálico" = true
+"Bodoni MT Condensed Pogrubiona kursywa" = true
+"Bodoni MT Condensed Pogrubiony" = true
+"Bodoni MT Condensed Poševno" = true
+"Bodoni MT Condensed Tučná kurzíva" = true
+"Bodoni MT Condensed Tučné" = true
+"Bodoni MT Condensed Vet" = true
+"Bodoni MT Condensed Vet Cursief" = true
+"Bodoni MT Condensed fed" = true
+"Bodoni MT Condensed fed kursiv" = true
+"Bodoni MT Condensed tučné kurzíva" = true
+"Bodoni MT Condensed İtalik" = true
+"Bodoni MT Condensed Έντονα" = true
+"Bodoni MT Condensed Έντονα Πλάγια" = true
+"Bodoni MT Condensed Πλάγια" = true
+"Bodoni MT Condensed Курсив" = true
+"Bodoni MT Condensed Полужирный" = true
+"Bodoni MT Condensed Полужирный Курсив" = true
+"Bodoni MT Corsivo" = true
+"Bodoni MT Cursief" = true
+"Bodoni MT Cursiva" = true
+"Bodoni MT Dőlt" = true
+"Bodoni MT Etzana" = true
+"Bodoni MT Fet" = true
+"Bodoni MT Fet Kursiv" = true
+"Bodoni MT Fett" = true
+"Bodoni MT Fett Kursiv" = true
+"Bodoni MT Félkövér" = true
+"Bodoni MT Félkövér dőlt" = true
+"Bodoni MT Gras" = true
+"Bodoni MT Gras Italique" = true
+"Bodoni MT Grassetto" = true
+"Bodoni MT Grassetto Corsivo" = true
+"Bodoni MT Halvfet" = true
+"Bodoni MT Halvfet Kursiv" = true
+"Bodoni MT Italic" = true
+"Bodoni MT Italique" = true
+"Bodoni MT Itálico" = true
+"Bodoni MT Kalın" = true
+"Bodoni MT Kalın İtalik" = true
+"Bodoni MT Krepko" = true
+"Bodoni MT Krepko poševno" = true
+"Bodoni MT Kursiv" = true
+"Bodoni MT Kursivoitu" = true
+"Bodoni MT Kursywa" = true
+"Bodoni MT Kurzíva" = true
+"Bodoni MT Lihavoitu" = true
+"Bodoni MT Lihavoitu Kursivoi" = true
+"Bodoni MT Lodi etzana" = true
+"Bodoni MT Lodia" = true
+"Bodoni MT Negreta" = true
+"Bodoni MT Negreta cursiva" = true
+"Bodoni MT Negrita" = true
+"Bodoni MT Negrita Cursiva" = true
+"Bodoni MT Negrito" = true
+"Bodoni MT Negrito Itálico" = true
+"Bodoni MT Pogrubiona kursywa" = true
+"Bodoni MT Pogrubiony" = true
+"Bodoni MT Poster Compressed" = true
+"Bodoni MT Poševno" = true
+"Bodoni MT Tučná kurzíva" = true
+"Bodoni MT Tučné" = true
+"Bodoni MT Vet" = true
+"Bodoni MT Vet Cursief" = true
+"Bodoni MT fed" = true
+"Bodoni MT fed kursiv" = true
+"Bodoni MT tučné kurzíva" = true
+"Bodoni MT İtalik" = true
+"Bodoni MT Έντονα" = true
+"Bodoni MT Έντονα Πλάγια" = true
+"Bodoni MT Πλάγια" = true
+"Bodoni MT Курсив" = true
+"Bodoni MT Полужирный" = true
+"Bodoni MT Полужирный Курсив" = true
+"BodoniMT" = true
+"BodoniMT-Bold" = true
+"BodoniMT-BoldItalic" = true
+"BodoniMT-Italic" = true
+"BodoniMTBlack" = true
+"BodoniMTBlack-Italic" = true
+"BodoniMTCondensed" = true
+"BodoniMTCondensed-Bold" = true
+"BodoniMTCondensed-BoldItalic" = true
+"BodoniMTCondensed-Italic" = true
+"BodoniMTPosterCompressed" = true
+"Book Antiqua" = true
+"Book Antiqua Bold" = true
+"Book Antiqua Bold Italic" = true
+"Book Antiqua Corsivo" = true
+"Book Antiqua Cursief" = true
+"Book Antiqua Cursiva" = true
+"Book Antiqua Dőlt" = true
+"Book Antiqua Etzana" = true
+"Book Antiqua Fet" = true
+"Book Antiqua Fet Kursiv" = true
+"Book Antiqua Fett" = true
+"Book Antiqua Fett Kursiv" = true
+"Book Antiqua Félkövér" = true
+"Book Antiqua Félkövér dőlt" = true
+"Book Antiqua Gras" = true
+"Book Antiqua Gras Italique" = true
+"Book Antiqua Grassetto" = true
+"Book Antiqua Grassetto Corsivo" = true
+"Book Antiqua Halvfet" = true
+"Book Antiqua Halvfet Kursiv" = true
+"Book Antiqua Italic" = true
+"Book Antiqua Italique" = true
+"Book Antiqua Itálico" = true
+"Book Antiqua Kalın" = true
+"Book Antiqua Kalın İtalik" = true
+"Book Antiqua Krepko" = true
+"Book Antiqua Krepko poševno" = true
+"Book Antiqua Kursiv" = true
+"Book Antiqua Kursivoitu" = true
+"Book Antiqua Kursywa" = true
+"Book Antiqua Kurzíva" = true
+"Book Antiqua Lihavoitu" = true
+"Book Antiqua Lihavoitu Kursivoi" = true
+"Book Antiqua Lodi etzana" = true
+"Book Antiqua Lodia" = true
+"Book Antiqua Negreta" = true
+"Book Antiqua Negreta cursiva" = true
+"Book Antiqua Negrita" = true
+"Book Antiqua Negrita Cursiva" = true
+"Book Antiqua Negrito" = true
+"Book Antiqua Negrito Itálico" = true
+"Book Antiqua Pogrubiona kursywa" = true
+"Book Antiqua Pogrubiony" = true
+"Book Antiqua Poševno" = true
+"Book Antiqua Tučná kurzíva" = true
+"Book Antiqua Tučné" = true
+"Book Antiqua Vet" = true
+"Book Antiqua Vet Cursief" = true
+"Book Antiqua fed" = true
+"Book Antiqua fed kursiv" = true
+"Book Antiqua tučné kurzíva" = true
+"Book Antiqua İtalik" = true
+"Book Antiqua Έντονα" = true
+"Book Antiqua Έντονα Πλάγια" = true
+"Book Antiqua Πλάγια" = true
+"Book Antiqua Курсив" = true
+"Book Antiqua Полужирный" = true
+"Book Antiqua Полужирный Курсив" = true
+"BookAntiqua" = true
+"BookAntiqua-Bold" = true
+"BookAntiqua-BoldItalic" = true
+"BookAntiqua-Italic" = true
+"Bookman Old Style" = true
+"Bookman Old Style Bold" = true
+"Bookman Old Style Bold Italic" = true
+"Bookman Old Style Corsivo" = true
+"Bookman Old Style Cursief" = true
+"Bookman Old Style Cursiva" = true
+"Bookman Old Style Dőlt" = true
+"Bookman Old Style Etzana" = true
+"Bookman Old Style Fet" = true
+"Bookman Old Style Fet Kursiv" = true
+"Bookman Old Style Fett" = true
+"Bookman Old Style Fett Kursiv" = true
+"Bookman Old Style Félkövér" = true
+"Bookman Old Style Félkövér dőlt" = true
+"Bookman Old Style Gras" = true
+"Bookman Old Style Gras Italique" = true
+"Bookman Old Style Grassetto" = true
+"Bookman Old Style Grassetto Corsivo" = true
+"Bookman Old Style Halvfet" = true
+"Bookman Old Style Halvfet Kursiv" = true
+"Bookman Old Style Italic" = true
+"Bookman Old Style Italique" = true
+"Bookman Old Style Itálico" = true
+"Bookman Old Style Kalın" = true
+"Bookman Old Style Kalın İtalik" = true
+"Bookman Old Style Krepko" = true
+"Bookman Old Style Krepko poševno" = true
+"Bookman Old Style Kursiv" = true
+"Bookman Old Style Kursivoitu" = true
+"Bookman Old Style Kursywa" = true
+"Bookman Old Style Kurzíva" = true
+"Bookman Old Style Lihavoitu" = true
+"Bookman Old Style Lihavoitu Kursivoi" = true
+"Bookman Old Style Lodi etzana" = true
+"Bookman Old Style Lodia" = true
+"Bookman Old Style Negreta" = true
+"Bookman Old Style Negreta cursiva" = true
+"Bookman Old Style Negrita" = true
+"Bookman Old Style Negrita Cursiva" = true
+"Bookman Old Style Negrito" = true
+"Bookman Old Style Negrito Itálico" = true
+"Bookman Old Style Pogrubiona kursywa" = true
+"Bookman Old Style Pogrubiony" = true
+"Bookman Old Style Poševno" = true
+"Bookman Old Style Tučná kurzíva" = true
+"Bookman Old Style Tučné" = true
+"Bookman Old Style Vet" = true
+"Bookman Old Style Vet Cursief" = true
+"Bookman Old Style fed" = true
+"Bookman Old Style fed kursiv" = true
+"Bookman Old Style tučné kurzíva" = true
+"Bookman Old Style İtalik" = true
+"Bookman Old Style Έντονα" = true
+"Bookman Old Style Έντονα Πλάγια" = true
+"Bookman Old Style Πλάγια" = true
+"Bookman Old Style Курсив" = true
+"Bookman Old Style Полужирный" = true
+"Bookman Old Style Полужирный Курсив" = true
+"BookmanOldStyle" = true
+"BookmanOldStyle-Bold" = true
+"BookmanOldStyle-BoldItalic" = true
+"BookmanOldStyle-Italic" = true
+"Bookshelf Symbol 7" = true
+"BookshelfSymbolSeven" = true
+"Bradley Hand ITC" = true
+"BradleyHandITC" = true
+"Britannic Bold" = true
+"BritannicBold" = true
+"Broadway" = true
+"Browallia New" = true
+"Browallia New Bold" = true
+"Browallia New Bold Italic" = true
+"Browallia New Corsivo" = true
+"Browallia New Cursief" = true
+"Browallia New Cursiva" = true
+"Browallia New Dőlt" = true
+"Browallia New Etzana" = true
+"Browallia New Fet" = true
+"Browallia New Fet Kursiv" = true
+"Browallia New Fett" = true
+"Browallia New Fett Kursiv" = true
+"Browallia New Félkövér" = true
+"Browallia New Félkövér dőlt" = true
+"Browallia New Gras" = true
+"Browallia New Gras Italique" = true
+"Browallia New Grassetto" = true
+"Browallia New Grassetto Corsivo" = true
+"Browallia New Halvfet" = true
+"Browallia New Halvfet Kursiv" = true
+"Browallia New Italic" = true
+"Browallia New Italique" = true
+"Browallia New Itálico" = true
+"Browallia New Kalın" = true
+"Browallia New Kalın İtalik" = true
+"Browallia New Krepko" = true
+"Browallia New Krepko poševno" = true
+"Browallia New Kursiv" = true
+"Browallia New Kursivoitu" = true
+"Browallia New Kursywa" = true
+"Browallia New Kurzíva" = true
+"Browallia New Lihavoitu" = true
+"Browallia New Lihavoitu Kursivoi" = true
+"Browallia New Lodi etzana" = true
+"Browallia New Lodia" = true
+"Browallia New Negreta" = true
+"Browallia New Negreta cursiva" = true
+"Browallia New Negrita" = true
+"Browallia New Negrita Cursiva" = true
+"Browallia New Negrito" = true
+"Browallia New Negrito Itálico" = true
+"Browallia New Pogrubiona kursywa" = true
+"Browallia New Pogrubiony" = true
+"Browallia New Poševno" = true
+"Browallia New Tučná kurzíva" = true
+"Browallia New Tučné" = true
+"Browallia New Vet" = true
+"Browallia New Vet Cursief" = true
+"Browallia New fed" = true
+"Browallia New fed kursiv" = true
+"Browallia New tučné kurzíva" = true
+"Browallia New İtalik" = true
+"Browallia New Έντονα" = true
+"Browallia New Έντονα Πλάγια" = true
+"Browallia New Πλάγια" = true
+"Browallia New Курсив" = true
+"Browallia New Полужирный" = true
+"Browallia New Полужирный Курсив" = true
+"BrowalliaNew" = true
+"BrowalliaNew-Bold" = true
+"BrowalliaNew-BoldItalic" = true
+"BrowalliaNew-Italic" = true
+"Brush Script MT" = true
+"Brush Script MT Corsivo" = true
+"Brush Script MT Cursief" = true
+"Brush Script MT Cursiva" = true
+"Brush Script MT Dőlt" = true
+"Brush Script MT Etzana" = true
+"Brush Script MT Italic" = true
+"Brush Script MT Italique" = true
+"Brush Script MT Itálico" = true
+"Brush Script MT Kursiv" = true
+"Brush Script MT Kursivoitu" = true
+"Brush Script MT Kursywa" = true
+"Brush Script MT Kurzíva" = true
+"Brush Script MT Poševno" = true
+"Brush Script MT İtalik" = true
+"Brush Script MT Πλάγια" = true
+"Brush Script MT Курсив" = true
+"BrushScriptMT" = true
+"Caiyun" = true
+"Calibri" = true
+"Calibri Bold" = true
+"Calibri Bold Italic" = true
+"Calibri Italic" = true
+"Calibri Light" = true
+"Calibri Light Italic" = true
+"Calibri-Bold" = true
+"Calibri-BoldItalic" = true
+"Calibri-Italic" = true
+"Calibri-Light" = true
+"Calibri-LightItalic" = true
+"Californian FB" = true
+"Californian FB Bold" = true
+"Californian FB Corsivo" = true
+"Californian FB Cursief" = true
+"Californian FB Cursiva" = true
+"Californian FB Dőlt" = true
+"Californian FB Etzana" = true
+"Californian FB Fet" = true
+"Californian FB Fett" = true
+"Californian FB Félkövér" = true
+"Californian FB Gras" = true
+"Californian FB Grassetto" = true
+"Californian FB Halvfet" = true
+"Californian FB Italic" = true
+"Californian FB Italique" = true
+"Californian FB Itálico" = true
+"Californian FB Kalın" = true
+"Californian FB Krepko" = true
+"Californian FB Kursiv" = true
+"Californian FB Kursivoitu" = true
+"Californian FB Kursywa" = true
+"Californian FB Kurzíva" = true
+"Californian FB Lihavoitu" = true
+"Californian FB Lodia" = true
+"Californian FB Negreta" = true
+"Californian FB Negrita" = true
+"Californian FB Negrito" = true
+"Californian FB Pogrubiony" = true
+"Californian FB Poševno" = true
+"Californian FB Tučné" = true
+"Californian FB Vet" = true
+"Californian FB fed" = true
+"Californian FB İtalik" = true
+"Californian FB Έντονα" = true
+"Californian FB Πλάγια" = true
+"Californian FB Курсив" = true
+"Californian FB Полужирный" = true
+"CalifornianFB-Bold" = true
+"CalifornianFB-Italic" = true
+"CalifornianFB-Reg" = true
+"CalisMTBol" = true
+"Calisto MT" = true
+"Calisto MT Bold" = true
+"Calisto MT Bold Italic" = true
+"Calisto MT Corsivo" = true
+"Calisto MT Cursief" = true
+"Calisto MT Cursiva" = true
+"Calisto MT Dőlt" = true
+"Calisto MT Etzana" = true
+"Calisto MT Fet" = true
+"Calisto MT Fet Kursiv" = true
+"Calisto MT Fett" = true
+"Calisto MT Fett Kursiv" = true
+"Calisto MT Félkövér" = true
+"Calisto MT Félkövér dőlt" = true
+"Calisto MT Gras" = true
+"Calisto MT Gras Italique" = true
+"Calisto MT Grassetto" = true
+"Calisto MT Grassetto Corsivo" = true
+"Calisto MT Halvfet" = true
+"Calisto MT Halvfet Kursiv" = true
+"Calisto MT Italic" = true
+"Calisto MT Italique" = true
+"Calisto MT Itálico" = true
+"Calisto MT Kalın" = true
+"Calisto MT Kalın İtalik" = true
+"Calisto MT Krepko" = true
+"Calisto MT Krepko poševno" = true
+"Calisto MT Kursiv" = true
+"Calisto MT Kursivoitu" = true
+"Calisto MT Kursywa" = true
+"Calisto MT Kurzíva" = true
+"Calisto MT Lihavoitu" = true
+"Calisto MT Lihavoitu Kursivoi" = true
+"Calisto MT Lodi etzana" = true
+"Calisto MT Lodia" = true
+"Calisto MT Negreta" = true
+"Calisto MT Negreta cursiva" = true
+"Calisto MT Negrita" = true
+"Calisto MT Negrita Cursiva" = true
+"Calisto MT Negrito" = true
+"Calisto MT Negrito Itálico" = true
+"Calisto MT Pogrubiona kursywa" = true
+"Calisto MT Pogrubiony" = true
+"Calisto MT Poševno" = true
+"Calisto MT Tučná kurzíva" = true
+"Calisto MT Tučné" = true
+"Calisto MT Vet" = true
+"Calisto MT Vet Cursief" = true
+"Calisto MT fed" = true
+"Calisto MT fed kursiv" = true
+"Calisto MT tučné kurzíva" = true
+"Calisto MT İtalik" = true
+"Calisto MT Έντονα" = true
+"Calisto MT Έντονα Πλάγια" = true
+"Calisto MT Πλάγια" = true
+"Calisto MT Курсив" = true
+"Calisto MT Полужирный" = true
+"Calisto MT Полужирный Курсив" = true
+"CalistoMT" = true
+"CalistoMT-BoldItalic" = true
+"CalistoMT-Italic" = true
+"Cambria" = true
+"Cambria Bold" = true
+"Cambria Bold Italic" = true
+"Cambria Italic" = true
+"Cambria Math" = true
+"Cambria-Bold" = true
+"Cambria-BoldItalic" = true
+"Cambria-Italic" = true
+"CambriaMath" = true
+"Candara" = true
+"Candara Bold" = true
+"Candara Bold Italic" = true
+"Candara Italic" = true
+"Candara Light" = true
+"Candara Light Italic" = true
+"Candara-Bold" = true
+"Candara-BoldItalic" = true
+"Candara-Italic" = true
+"Candara-Light" = true
+"Candara-LightItalic" = true
+"Castellar" = true
+"Cavolini" = true
+"Cavolini Bold" = true
+"Cavolini-Bold" = true
+"Centaur" = true
+"Century" = true
+"Century Gothic" = true
+"Century Gothic Bold" = true
+"Century Gothic Bold Italic" = true
+"Century Gothic Corsivo" = true
+"Century Gothic Cursief" = true
+"Century Gothic Cursiva" = true
+"Century Gothic Dőlt" = true
+"Century Gothic Etzana" = true
+"Century Gothic Fet" = true
+"Century Gothic Fet Kursiv" = true
+"Century Gothic Fett" = true
+"Century Gothic Fett Kursiv" = true
+"Century Gothic Félkövér" = true
+"Century Gothic Félkövér dőlt" = true
+"Century Gothic Gras" = true
+"Century Gothic Gras Italique" = true
+"Century Gothic Grassetto" = true
+"Century Gothic Grassetto Corsivo" = true
+"Century Gothic Halvfet" = true
+"Century Gothic Halvfet Kursiv" = true
+"Century Gothic Italic" = true
+"Century Gothic Italique" = true
+"Century Gothic Itálico" = true
+"Century Gothic Kalın" = true
+"Century Gothic Kalın İtalik" = true
+"Century Gothic Krepko" = true
+"Century Gothic Krepko poševno" = true
+"Century Gothic Kursiv" = true
+"Century Gothic Kursivoitu" = true
+"Century Gothic Kursywa" = true
+"Century Gothic Kurzíva" = true
+"Century Gothic Lihavoitu" = true
+"Century Gothic Lihavoitu Kursivoi" = true
+"Century Gothic Lodi etzana" = true
+"Century Gothic Lodia" = true
+"Century Gothic Negreta" = true
+"Century Gothic Negreta cursiva" = true
+"Century Gothic Negrita" = true
+"Century Gothic Negrita Cursiva" = true
+"Century Gothic Negrito" = true
+"Century Gothic Negrito Itálico" = true
+"Century Gothic Pogrubiona kursywa" = true
+"Century Gothic Pogrubiony" = true
+"Century Gothic Poševno" = true
+"Century Gothic Tučná kurzíva" = true
+"Century Gothic Tučné" = true
+"Century Gothic Vet" = true
+"Century Gothic Vet Cursief" = true
+"Century Gothic fed" = true
+"Century Gothic fed kursiv" = true
+"Century Gothic tučné kurzíva" = true
+"Century Gothic İtalik" = true
+"Century Gothic Έντονα" = true
+"Century Gothic Έντονα Πλάγια" = true
+"Century Gothic Πλάγια" = true
+"Century Gothic Курсив" = true
+"Century Gothic Полужирный" = true
+"Century Gothic Полужирный Курсив" = true
+"Century Schoolbook" = true
+"Century Schoolbook Bold" = true
+"Century Schoolbook Bold Italic" = true
+"Century Schoolbook Corsivo" = true
+"Century Schoolbook Cursief" = true
+"Century Schoolbook Cursiva" = true
+"Century Schoolbook Dőlt" = true
+"Century Schoolbook Etzana" = true
+"Century Schoolbook Fet" = true
+"Century Schoolbook Fet Kursiv" = true
+"Century Schoolbook Fett" = true
+"Century Schoolbook Fett Kursiv" = true
+"Century Schoolbook Félkövér" = true
+"Century Schoolbook Félkövér dőlt" = true
+"Century Schoolbook Gras" = true
+"Century Schoolbook Gras Italique" = true
+"Century Schoolbook Grassetto" = true
+"Century Schoolbook Grassetto Corsivo" = true
+"Century Schoolbook Halvfet" = true
+"Century Schoolbook Halvfet Kursiv" = true
+"Century Schoolbook Italic" = true
+"Century Schoolbook Italique" = true
+"Century Schoolbook Itálico" = true
+"Century Schoolbook Kalın" = true
+"Century Schoolbook Kalın İtalik" = true
+"Century Schoolbook Krepko" = true
+"Century Schoolbook Krepko poševno" = true
+"Century Schoolbook Kursiv" = true
+"Century Schoolbook Kursivoitu" = true
+"Century Schoolbook Kursywa" = true
+"Century Schoolbook Kurzíva" = true
+"Century Schoolbook Lihavoitu" = true
+"Century Schoolbook Lihavoitu Kursivoi" = true
+"Century Schoolbook Lodi etzana" = true
+"Century Schoolbook Lodia" = true
+"Century Schoolbook Negreta" = true
+"Century Schoolbook Negreta cursiva" = true
+"Century Schoolbook Negrita" = true
+"Century Schoolbook Negrita Cursiva" = true
+"Century Schoolbook Negrito" = true
+"Century Schoolbook Negrito Itálico" = true
+"Century Schoolbook Pogrubiona kursywa" = true
+"Century Schoolbook Pogrubiony" = true
+"Century Schoolbook Poševno" = true
+"Century Schoolbook Tučná kurzíva" = true
+"Century Schoolbook Tučné" = true
+"Century Schoolbook Vet" = true
+"Century Schoolbook Vet Cursief" = true
+"Century Schoolbook fed" = true
+"Century Schoolbook fed kursiv" = true
+"Century Schoolbook tučné kurzíva" = true
+"Century Schoolbook İtalik" = true
+"Century Schoolbook Έντονα" = true
+"Century Schoolbook Έντονα Πλάγια" = true
+"Century Schoolbook Πλάγια" = true
+"Century Schoolbook Курсив" = true
+"Century Schoolbook Полужирный" = true
+"Century Schoolbook Полужирный Курсив" = true
+"CenturyGothic" = true
+"CenturyGothic-Bold" = true
+"CenturyGothic-BoldItalic" = true
+"CenturyGothic-Italic" = true
+"CenturySchoolbook" = true
+"CenturySchoolbook-Bold" = true
+"CenturySchoolbook-BoldItalic" = true
+"CenturySchoolbook-Italic" = true
+"Chiller" = true
+"Chiller-Regular" = true
+"Colonna MT" = true
+"ColonnaMT" = true
+"Comic Sans MS" = true
+"Comic Sans MS Bold" = true
+"Comic Sans MS Bold Italic" = true
+"Comic Sans MS Corsivo" = true
+"Comic Sans MS Cursief" = true
+"Comic Sans MS Cursiva" = true
+"Comic Sans MS Dőlt" = true
+"Comic Sans MS Etzana" = true
+"Comic Sans MS Fet" = true
+"Comic Sans MS Fet Kursiv" = true
+"Comic Sans MS Fett" = true
+"Comic Sans MS Fett Kursiv" = true
+"Comic Sans MS Félkövér" = true
+"Comic Sans MS Félkövér dőlt" = true
+"Comic Sans MS Gras" = true
+"Comic Sans MS Gras Italique" = true
+"Comic Sans MS Grassetto" = true
+"Comic Sans MS Grassetto Corsivo" = true
+"Comic Sans MS Halvfet" = true
+"Comic Sans MS Halvfet Kursiv" = true
+"Comic Sans MS Italic" = true
+"Comic Sans MS Italique" = true
+"Comic Sans MS Itálico" = true
+"Comic Sans MS Kalın" = true
+"Comic Sans MS Kalın İtalik" = true
+"Comic Sans MS Krepko" = true
+"Comic Sans MS Krepko poševno" = true
+"Comic Sans MS Kursiv" = true
+"Comic Sans MS Kursivoitu" = true
+"Comic Sans MS Kursywa" = true
+"Comic Sans MS Kurzíva" = true
+"Comic Sans MS Lihavoitu" = true
+"Comic Sans MS Lihavoitu Kursivoi" = true
+"Comic Sans MS Lodi etzana" = true
+"Comic Sans MS Lodia" = true
+"Comic Sans MS Negreta" = true
+"Comic Sans MS Negreta cursiva" = true
+"Comic Sans MS Negrita" = true
+"Comic Sans MS Negrita Cursiva" = true
+"Comic Sans MS Negrito" = true
+"Comic Sans MS Negrito Itálico" = true
+"Comic Sans MS Pogrubiona kursywa" = true
+"Comic Sans MS Pogrubiony" = true
+"Comic Sans MS Poševno" = true
+"Comic Sans MS Tučná kurzíva" = true
+"Comic Sans MS Tučné" = true
+"Comic Sans MS Vet" = true
+"Comic Sans MS Vet Cursief" = true
+"Comic Sans MS fed" = true
+"Comic Sans MS fed kursiv" = true
+"Comic Sans MS nghiêng" = true
+"Comic Sans MS nghiêng đậm" = true
+"Comic Sans MS tučné kurzíva" = true
+"Comic Sans MS İtalik" = true
+"Comic Sans MS Έντονα" = true
+"Comic Sans MS Έντονα Πλάγια" = true
+"Comic Sans MS Πλάγια" = true
+"Comic Sans MS Курсив" = true
+"Comic Sans MS Полужирный" = true
+"Comic Sans MS Полужирный Курсив" = true
+"ComicSansMS" = true
+"ComicSansMS-Bold" = true
+"ComicSansMS-BoldItalic" = true
+"ComicSansMS-Italic" = true
+"Consolas" = true
+"Consolas Bold" = true
+"Consolas Bold Italic" = true
+"Consolas Italic" = true
+"Consolas-Bold" = true
+"Consolas-BoldItalic" = true
+"Consolas-Italic" = true
+"Constantia" = true
+"Constantia Bold" = true
+"Constantia Bold Italic" = true
+"Constantia Italic" = true
+"Constantia-Bold" = true
+"Constantia-BoldItalic" = true
+"Constantia-Italic" = true
+"Cooper Black" = true
+"CooperBlack" = true
+"Copperplate Gothic Bold" = true
+"Copperplate Gothic Light" = true
+"CopperplateGothic-Bold" = true
+"CopperplateGothic-Light" = true
+"Corbel" = true
+"Corbel Bold" = true
+"Corbel Bold Italic" = true
+"Corbel Italic" = true
+"Corbel Light" = true
+"Corbel Light Italic" = true
+"Corbel-Bold" = true
+"Corbel-BoldItalic" = true
+"Corbel-Italic" = true
+"Corbel-Light" = true
+"Corbel-LightItalic" = true
+"CorbelLight" = true
+"CorbelLight-Italic" = true
+"Courier New" = true
+"Courier New Bold" = true
+"Courier New Bold Italic" = true
+"Courier New Corsivo" = true
+"Courier New Cursief" = true
+"Courier New Cursiva" = true
+"Courier New Dőlt" = true
+"Courier New Etzana" = true
+"Courier New Fet" = true
+"Courier New Fet Kursiv" = true
+"Courier New Fett" = true
+"Courier New Fett Kursiv" = true
+"Courier New Félkövér" = true
+"Courier New Félkövér dőlt" = true
+"Courier New Gras" = true
+"Courier New Gras Italique" = true
+"Courier New Grassetto" = true
+"Courier New Grassetto Corsivo" = true
+"Courier New Halvfet" = true
+"Courier New Halvfet Kursiv" = true
+"Courier New Italic" = true
+"Courier New Italique" = true
+"Courier New Itálico" = true
+"Courier New Kalın" = true
+"Courier New Kalın İtalik" = true
+"Courier New Krepko" = true
+"Courier New Krepko poševno" = true
+"Courier New Kursiv" = true
+"Courier New Kursivoitu" = true
+"Courier New Kursywa" = true
+"Courier New Kurzíva" = true
+"Courier New Lihavoitu" = true
+"Courier New Lihavoitu Kursivoi" = true
+"Courier New Lodi etzana" = true
+"Courier New Lodia" = true
+"Courier New Negreta" = true
+"Courier New Negreta cursiva" = true
+"Courier New Negrita" = true
+"Courier New Negrita Cursiva" = true
+"Courier New Negrito" = true
+"Courier New Negrito Itálico" = true
+"Courier New Pogrubiona kursywa" = true
+"Courier New Pogrubiony" = true
+"Courier New Poševno" = true
+"Courier New Tučná kurzíva" = true
+"Courier New Tučné" = true
+"Courier New Vet" = true
+"Courier New Vet Cursief" = true
+"Courier New fed" = true
+"Courier New fed kursiv" = true
+"Courier New nghiêng" = true
+"Courier New tučné kurzíva" = true
+"Courier New đậm" = true
+"Courier New đậm nghiêng" = true
+"Courier New İtalik" = true
+"Courier New Έντονα" = true
+"Courier New Έντονα Πλάγια" = true
+"Courier New Πλάγια" = true
+"Courier New Курсив" = true
+"Courier New Полужирный" = true
+"Courier New Полужирный Курсив" = true
+"CourierNewPS-BoldItalicMT" = true
+"CourierNewPS-BoldMT" = true
+"CourierNewPS-ItalicMT" = true
+"CourierNewPSMT" = true
+"Curlz MT" = true
+"CurlzMT" = true
+"DM Sans" = true
+"DM Sans Bold" = true
+"DM Sans Italic" = true
+"DM Sans Medium" = true
+"DM Sans Regular" = true
+"DMSans-Bold" = true
+"DMSans-Italic" = true
+"DMSans-Medium" = true
+"DMSans-Regular" = true
+"David" = true
+"David Bold" = true
+"David Fet" = true
+"David Fett" = true
+"David Félkövér" = true
+"David Gras" = true
+"David Grassetto" = true
+"David Halvfet" = true
+"David Kalın" = true
+"David Krepko" = true
+"David Lihavoitu" = true
+"David Lodia" = true
+"David Negreta" = true
+"David Negrita" = true
+"David Negrito" = true
+"David Pogrubiony" = true
+"David Tučné" = true
+"David Vet" = true
+"David fed" = true
+"David Έντονα" = true
+"David Полужирный" = true
+"David-Bold" = true
+"DengXian" = true
+"DengXian Bold" = true
+"DengXian Regular" = true
+"DengXian-Bold" = true
+"Didact Gothic" = true
+"Didact Gothic Regular" = true
+"DidactGothic-Regular" = true
+"DokChampa" = true
+"Dotum" = true
+"Dubai" = true
+"Dubai Bold" = true
+"Dubai Light" = true
+"Dubai Medium" = true
+"Dubai Regular" = true
+"Dubai-Bold" = true
+"Dubai-Light" = true
+"Dubai-Medium" = true
+"Dubai-Regular" = true
+"Ebrima" = true
+"Ebrima Bold" = true
+"Ebrima Fet" = true
+"Ebrima Fett" = true
+"Ebrima Félkövér" = true
+"Ebrima Gras" = true
+"Ebrima Grassetto" = true
+"Ebrima Halvfet" = true
+"Ebrima Kalın" = true
+"Ebrima Krepko" = true
+"Ebrima Lihavoitu" = true
+"Ebrima Lodia" = true
+"Ebrima Negreta" = true
+"Ebrima Negrita" = true
+"Ebrima Negrito" = true
+"Ebrima Pogrubiony" = true
+"Ebrima Tučné" = true
+"Ebrima Vet" = true
+"Ebrima fed" = true
+"Ebrima Έντονα" = true
+"Ebrima Полужирный" = true
+"Ebrima-Bold" = true
+"Edwardian Script ITC" = true
+"EdwardianScriptITC" = true
+"Elephant" = true
+"Elephant Corsivo" = true
+"Elephant Cursief" = true
+"Elephant Cursiva" = true
+"Elephant Dőlt" = true
+"Elephant Etzana" = true
+"Elephant Italic" = true
+"Elephant Italique" = true
+"Elephant Itálico" = true
+"Elephant Kursiv" = true
+"Elephant Kursivoitu" = true
+"Elephant Kursywa" = true
+"Elephant Kurzíva" = true
+"Elephant Poševno" = true
+"Elephant İtalik" = true
+"Elephant Πλάγια" = true
+"Elephant Курсив" = true
+"Elephant-Italic" = true
+"Elephant-Regular" = true
+"Engravers MT" = true
+"EngraversMT" = true
+"Eras Bold ITC" = true
+"Eras Demi ITC" = true
+"Eras Light ITC" = true
+"Eras Medium ITC" = true
+"ErasITC-Bold" = true
+"ErasITC-Demi" = true
+"ErasITC-Light" = true
+"ErasITC-Medium" = true
+"FZSTK--GBK1-0" = true
+"FZShuTi" = true
+"FZYTK--GBK1-0" = true
+"FZYaoTi" = true
+"FangSong" = true
+"Fave Script" = true
+"Fave Script Bold Pro" = true
+"Fave-ScriptBoldPro" = true
+"Felix Titling" = true
+"FelixTitlingMT" = true
+"Fira Sans" = true
+"Fira Sans Bold" = true
+"Fira Sans Regular" = true
+"FiraSans-Bold" = true
+"FiraSans-Regular" = true
+"Footlight MT Light" = true
+"FootlightMTLight" = true
+"Forte" = true
+"ForteMT" = true
+"Franklin Gothic Book" = true
+"Franklin Gothic Book Corsivo" = true
+"Franklin Gothic Book Cursief" = true
+"Franklin Gothic Book Cursiva" = true
+"Franklin Gothic Book Dőlt" = true
+"Franklin Gothic Book Etzana" = true
+"Franklin Gothic Book Italic" = true
+"Franklin Gothic Book Italique" = true
+"Franklin Gothic Book Itálico" = true
+"Franklin Gothic Book Kursiv" = true
+"Franklin Gothic Book Kursivoitu" = true
+"Franklin Gothic Book Kursywa" = true
+"Franklin Gothic Book Kurzíva" = true
+"Franklin Gothic Book Poševno" = true
+"Franklin Gothic Book İtalik" = true
+"Franklin Gothic Book Πλάγια" = true
+"Franklin Gothic Book Курсив" = true
+"Franklin Gothic Demi" = true
+"Franklin Gothic Demi Cond" = true
+"Franklin Gothic Demi Corsivo" = true
+"Franklin Gothic Demi Cursief" = true
+"Franklin Gothic Demi Cursiva" = true
+"Franklin Gothic Demi Dőlt" = true
+"Franklin Gothic Demi Etzana" = true
+"Franklin Gothic Demi Italic" = true
+"Franklin Gothic Demi Italique" = true
+"Franklin Gothic Demi Itálico" = true
+"Franklin Gothic Demi Kursiv" = true
+"Franklin Gothic Demi Kursivoitu" = true
+"Franklin Gothic Demi Kursywa" = true
+"Franklin Gothic Demi Kurzíva" = true
+"Franklin Gothic Demi Poševno" = true
+"Franklin Gothic Demi İtalik" = true
+"Franklin Gothic Demi Πλάγια" = true
+"Franklin Gothic Demi Курсив" = true
+"Franklin Gothic Heavy" = true
+"Franklin Gothic Heavy Corsivo" = true
+"Franklin Gothic Heavy Cursief" = true
+"Franklin Gothic Heavy Cursiva" = true
+"Franklin Gothic Heavy Dőlt" = true
+"Franklin Gothic Heavy Etzana" = true
+"Franklin Gothic Heavy Italic" = true
+"Franklin Gothic Heavy Italique" = true
+"Franklin Gothic Heavy Itálico" = true
+"Franklin Gothic Heavy Kursiv" = true
+"Franklin Gothic Heavy Kursivoitu" = true
+"Franklin Gothic Heavy Kursywa" = true
+"Franklin Gothic Heavy Kurzíva" = true
+"Franklin Gothic Heavy Poševno" = true
+"Franklin Gothic Heavy İtalik" = true
+"Franklin Gothic Heavy Πλάγια" = true
+"Franklin Gothic Heavy Курсив" = true
+"Franklin Gothic Medium" = true
+"Franklin Gothic Medium Cond" = true
+"Franklin Gothic Medium Corsivo" = true
+"Franklin Gothic Medium Cursief" = true
+"Franklin Gothic Medium Cursiva" = true
+"Franklin Gothic Medium Dőlt" = true
+"Franklin Gothic Medium Etzana" = true
+"Franklin Gothic Medium Italic" = true
+"Franklin Gothic Medium Italique" = true
+"Franklin Gothic Medium Itálico" = true
+"Franklin Gothic Medium Kursiv" = true
+"Franklin Gothic Medium Kursivoitu" = true
+"Franklin Gothic Medium Kursywa" = true
+"Franklin Gothic Medium Kurzíva" = true
+"Franklin Gothic Medium Poševno" = true
+"Franklin Gothic Medium İtalik" = true
+"Franklin Gothic Medium Πλάγια" = true
+"Franklin Gothic Medium Курсив" = true
+"FranklinGothic-Book" = true
+"FranklinGothic-BookItalic" = true
+"FranklinGothic-Demi" = true
+"FranklinGothic-DemiCond" = true
+"FranklinGothic-DemiItalic" = true
+"FranklinGothic-Heavy" = true
+"FranklinGothic-HeavyItalic" = true
+"FranklinGothic-Medium" = true
+"FranklinGothic-MediumCond" = true
+"FranklinGothic-MediumItalic" = true
+"Freestyle Script" = true
+"FreestyleScript-Regular" = true
+"French Script MT" = true
+"FrenchScriptMT" = true
+"Gabriola" = true
+"Gadugi" = true
+"Gadugi Bold" = true
+"Gadugi Fet" = true
+"Gadugi Fett" = true
+"Gadugi Félkövér" = true
+"Gadugi Gras" = true
+"Gadugi Grassetto" = true
+"Gadugi Halvfet" = true
+"Gadugi Kalın" = true
+"Gadugi Krepko" = true
+"Gadugi Lihavoitu" = true
+"Gadugi Lodia" = true
+"Gadugi Negreta" = true
+"Gadugi Negrita" = true
+"Gadugi Negrito" = true
+"Gadugi Pogrubiony" = true
+"Gadugi Tučné" = true
+"Gadugi Vet" = true
+"Gadugi fed" = true
+"Gadugi Έντονα" = true
+"Gadugi Полужирный" = true
+"Gadugi-Bold" = true
+"Garamond" = true
+"Garamond Bold" = true
+"Garamond Corsivo" = true
+"Garamond Cursief" = true
+"Garamond Cursiva" = true
+"Garamond Dőlt" = true
+"Garamond Etzana" = true
+"Garamond Fet" = true
+"Garamond Fett" = true
+"Garamond Félkövér" = true
+"Garamond Gras" = true
+"Garamond Grassetto" = true
+"Garamond Halvfet" = true
+"Garamond Italic" = true
+"Garamond Italique" = true
+"Garamond Itálico" = true
+"Garamond Kalın" = true
+"Garamond Krepko" = true
+"Garamond Kursiv" = true
+"Garamond Kursivoitu" = true
+"Garamond Kursywa" = true
+"Garamond Kurzíva" = true
+"Garamond Lihavoitu" = true
+"Garamond Lodia" = true
+"Garamond Negreta" = true
+"Garamond Negrita" = true
+"Garamond Negrito" = true
+"Garamond Pogrubiony" = true
+"Garamond Poševno" = true
+"Garamond Tučné" = true
+"Garamond Vet" = true
+"Garamond fed" = true
+"Garamond İtalik" = true
+"Garamond Έντονα" = true
+"Garamond Πλάγια" = true
+"Garamond Курсив" = true
+"Garamond Полужирный" = true
+"Garamond-Bold" = true
+"Garamond-Italic" = true
+"Georgia" = true
+"Georgia Bold" = true
+"Georgia Bold Italic" = true
+"Georgia Corsivo" = true
+"Georgia Cursief" = true
+"Georgia Cursiva" = true
+"Georgia Dőlt" = true
+"Georgia Etzana" = true
+"Georgia Fet" = true
+"Georgia Fet Kursiv" = true
+"Georgia Fett" = true
+"Georgia Fett Kursiv" = true
+"Georgia Félkövér" = true
+"Georgia Félkövér dőlt" = true
+"Georgia Gras" = true
+"Georgia Gras Italique" = true
+"Georgia Grassetto" = true
+"Georgia Grassetto Corsivo" = true
+"Georgia Halvfet" = true
+"Georgia Halvfet Kursiv" = true
+"Georgia Italic" = true
+"Georgia Italique" = true
+"Georgia Itálico" = true
+"Georgia Kalın" = true
+"Georgia Kalın İtalik" = true
+"Georgia Krepko" = true
+"Georgia Krepko poševno" = true
+"Georgia Kursiv" = true
+"Georgia Kursivoitu" = true
+"Georgia Kursywa" = true
+"Georgia Kurzíva" = true
+"Georgia Lihavoitu" = true
+"Georgia Lihavoitu Kursivoi" = true
+"Georgia Lodi etzana" = true
+"Georgia Lodia" = true
+"Georgia Negreta" = true
+"Georgia Negreta cursiva" = true
+"Georgia Negrita" = true
+"Georgia Negrita Cursiva" = true
+"Georgia Negrito" = true
+"Georgia Negrito Itálico" = true
+"Georgia Pogrubiona kursywa" = true
+"Georgia Pogrubiony" = true
+"Georgia Poševno" = true
+"Georgia Pro" = true
+"Georgia Pro Black" = true
+"Georgia Tučná kurzíva" = true
+"Georgia Tučné" = true
+"Georgia Vet" = true
+"Georgia Vet Cursief" = true
+"Georgia fed" = true
+"Georgia fed kursiv" = true
+"Georgia tučné kurzíva" = true
+"Georgia İtalik" = true
+"Georgia Έντονα" = true
+"Georgia Έντονα Πλάγια" = true
+"Georgia Πλάγια" = true
+"Georgia Курсив" = true
+"Georgia Полужирный" = true
+"Georgia Полужирный Курсив" = true
+"Georgia-Bold" = true
+"Georgia-BoldItalic" = true
+"Georgia-Italic" = true
+"GeorgiaPro-Black" = true
+"Gigi" = true
+"Gigi-Regular" = true
+"Gill Sans MT" = true
+"Gill Sans MT Bold" = true
+"Gill Sans MT Bold Italic" = true
+"Gill Sans MT Condensed" = true
+"Gill Sans MT Corsivo" = true
+"Gill Sans MT Cursief" = true
+"Gill Sans MT Cursiva" = true
+"Gill Sans MT Dőlt" = true
+"Gill Sans MT Etzana" = true
+"Gill Sans MT Ext Condensed Bold" = true
+"Gill Sans MT Fet" = true
+"Gill Sans MT Fet Kursiv" = true
+"Gill Sans MT Fett" = true
+"Gill Sans MT Fett Kursiv" = true
+"Gill Sans MT Félkövér" = true
+"Gill Sans MT Félkövér dőlt" = true
+"Gill Sans MT Gras" = true
+"Gill Sans MT Gras Italique" = true
+"Gill Sans MT Grassetto" = true
+"Gill Sans MT Grassetto Corsivo" = true
+"Gill Sans MT Halvfet" = true
+"Gill Sans MT Halvfet Kursiv" = true
+"Gill Sans MT Italic" = true
+"Gill Sans MT Italique" = true
+"Gill Sans MT Itálico" = true
+"Gill Sans MT Kalın" = true
+"Gill Sans MT Kalın İtalik" = true
+"Gill Sans MT Krepko" = true
+"Gill Sans MT Krepko poševno" = true
+"Gill Sans MT Kursiv" = true
+"Gill Sans MT Kursivoitu" = true
+"Gill Sans MT Kursywa" = true
+"Gill Sans MT Kurzíva" = true
+"Gill Sans MT Lihavoitu" = true
+"Gill Sans MT Lihavoitu Kursivoi" = true
+"Gill Sans MT Lodi etzana" = true
+"Gill Sans MT Lodia" = true
+"Gill Sans MT Negreta" = true
+"Gill Sans MT Negreta cursiva" = true
+"Gill Sans MT Negrita" = true
+"Gill Sans MT Negrita Cursiva" = true
+"Gill Sans MT Negrito" = true
+"Gill Sans MT Negrito Itálico" = true
+"Gill Sans MT Pogrubiona kursywa" = true
+"Gill Sans MT Pogrubiony" = true
+"Gill Sans MT Poševno" = true
+"Gill Sans MT Tučná kurzíva" = true
+"Gill Sans MT Tučné" = true
+"Gill Sans MT Vet" = true
+"Gill Sans MT Vet Cursief" = true
+"Gill Sans MT fed" = true
+"Gill Sans MT fed kursiv" = true
+"Gill Sans MT tučné kurzíva" = true
+"Gill Sans MT İtalik" = true
+"Gill Sans MT Έντονα" = true
+"Gill Sans MT Έντονα Πλάγια" = true
+"Gill Sans MT Πλάγια" = true
+"Gill Sans MT Курсив" = true
+"Gill Sans MT Полужирный" = true
+"Gill Sans MT Полужирный Курсив" = true
+"Gill Sans Nova" = true
+"Gill Sans Nova Bold" = true
+"Gill Sans Ultra Bold" = true
+"Gill Sans Ultra Bold Condensed" = true
+"GillSans-UltraBold" = true
+"GillSans-UltraBoldCondensed" = true
+"GillSansMT" = true
+"GillSansMT-Bold" = true
+"GillSansMT-BoldItalic" = true
+"GillSansMT-Condensed" = true
+"GillSansMT-ExtraCondensedBold" = true
+"GillSansMT-Italic" = true
+"GillSansNova-Bold" = true
+"Gloucester MT Extra Condensed" = true
+"GloucesterMT-ExtraCondensed" = true
+"Goudy Old Style" = true
+"Goudy Old Style Bold" = true
+"Goudy Old Style Corsivo" = true
+"Goudy Old Style Cursief" = true
+"Goudy Old Style Cursiva" = true
+"Goudy Old Style Dőlt" = true
+"Goudy Old Style Etzana" = true
+"Goudy Old Style Fet" = true
+"Goudy Old Style Fett" = true
+"Goudy Old Style Félkövér" = true
+"Goudy Old Style Gras" = true
+"Goudy Old Style Grassetto" = true
+"Goudy Old Style Halvfet" = true
+"Goudy Old Style Italic" = true
+"Goudy Old Style Italique" = true
+"Goudy Old Style Itálico" = true
+"Goudy Old Style Kalın" = true
+"Goudy Old Style Krepko" = true
+"Goudy Old Style Kursiv" = true
+"Goudy Old Style Kursivoitu" = true
+"Goudy Old Style Kursywa" = true
+"Goudy Old Style Kurzíva" = true
+"Goudy Old Style Lihavoitu" = true
+"Goudy Old Style Lodia" = true
+"Goudy Old Style Negreta" = true
+"Goudy Old Style Negrita" = true
+"Goudy Old Style Negrito" = true
+"Goudy Old Style Pogrubiony" = true
+"Goudy Old Style Poševno" = true
+"Goudy Old Style Tučné" = true
+"Goudy Old Style Vet" = true
+"Goudy Old Style fed" = true
+"Goudy Old Style İtalik" = true
+"Goudy Old Style Έντονα" = true
+"Goudy Old Style Πλάγια" = true
+"Goudy Old Style Курсив" = true
+"Goudy Old Style Полужирный" = true
+"Goudy Stout" = true
+"GoudyOldStyleT-Bold" = true
+"GoudyOldStyleT-Italic" = true
+"GoudyOldStyleT-Regular" = true
+"GoudyStout" = true
+"Gulim" = true
+"GulimChe" = true
+"HGMaruGothicMPRO" = true
+"HGPMinchoE" = true
+"HGPSoeiKakugothicUB" = true
+"HGP創英角ｺﾞｼｯｸUB" = true
+"HGP明朝E" = true
+"HG丸ｺﾞｼｯｸM-PRO" = true
+"Haettenschweiler" = true
+"Harlow Solid Italic" = true
+"HarlowSolid" = true
+"Harrington" = true
+"High Tower Text" = true
+"High Tower Text Corsivo" = true
+"High Tower Text Cursief" = true
+"High Tower Text Cursiva" = true
+"High Tower Text Dőlt" = true
+"High Tower Text Etzana" = true
+"High Tower Text Italic" = true
+"High Tower Text Italique" = true
+"High Tower Text Itálico" = true
+"High Tower Text Kursiv" = true
+"High Tower Text Kursivoitu" = true
+"High Tower Text Kursywa" = true
+"High Tower Text Kurzíva" = true
+"High Tower Text Poševno" = true
+"High Tower Text İtalik" = true
+"High Tower Text Πλάγια" = true
+"High Tower Text Курсив" = true
+"HighTowerText-Italic" = true
+"HighTowerText-Reg" = true
+"Impact" = true
+"Imprint MT Shadow" = true
+"ImprintMT-Shadow" = true
+"Inconsolata" = true
+"Inconsolata Regular" = true
+"Inconsolata-Regular" = true
+"Informal Roman" = true
+"InformalRoman-Regular" = true
+"Ink Free" = true
+"InkFree" = true
+"Javanese Text" = true
+"JavaneseText" = true
+"Jokerman" = true
+"Jokerman-Regular" = true
+"Juice ITC" = true
+"JuiceITC-Regular" = true
+"KaiTi" = true
+"Kalinga" = true
+"Kalinga Bold" = true
+"Kalinga Fet" = true
+"Kalinga Fett" = true
+"Kalinga Félkövér" = true
+"Kalinga Gras" = true
+"Kalinga Grassetto" = true
+"Kalinga Halvfet" = true
+"Kalinga Kalın" = true
+"Kalinga Krepko" = true
+"Kalinga Lihavoitu" = true
+"Kalinga Lodia" = true
+"Kalinga Negreta" = true
+"Kalinga Negrita" = true
+"Kalinga Negrito" = true
+"Kalinga Pogrubiony" = true
+"Kalinga Tučné" = true
+"Kalinga Vet" = true
+"Kalinga fed" = true
+"Kalinga Έντονα" = true
+"Kalinga Полужирный" = true
+"Kalinga-Bold" = true
+"Khmer UI" = true
+"Khmer UI Bold" = true
+"Khmer UI Fet" = true
+"Khmer UI Fett" = true
+"Khmer UI Félkövér" = true
+"Khmer UI Gras" = true
+"Khmer UI Grassetto" = true
+"Khmer UI Halvfet" = true
+"Khmer UI Kalın" = true
+"Khmer UI Krepko" = true
+"Khmer UI Lihavoitu" = true
+"Khmer UI Lodia" = true
+"Khmer UI Negreta" = true
+"Khmer UI Negrita" = true
+"Khmer UI Negrito" = true
+"Khmer UI Pogrubiony" = true
+"Khmer UI Tučné" = true
+"Khmer UI Vet" = true
+"Khmer UI fed" = true
+"Khmer UI Έντονα" = true
+"Khmer UI Полужирный" = true
+"KhmerUI" = true
+"KhmerUI-Bold" = true
+"Kokila" = true
+"Kokila Bold" = true
+"Kokila Corsivo" = true
+"Kokila Cursief" = true
+"Kokila Cursiva" = true
+"Kokila Dőlt" = true
+"Kokila Etzana" = true
+"Kokila Fet" = true
+"Kokila Fett" = true
+"Kokila Félkövér" = true
+"Kokila Gras" = true
+"Kokila Grassetto" = true
+"Kokila Halvfet" = true
+"Kokila Italic" = true
+"Kokila Italique" = true
+"Kokila Itálico" = true
+"Kokila Kalın" = true
+"Kokila Krepko" = true
+"Kokila Kursiv" = true
+"Kokila Kursivoitu" = true
+"Kokila Kursywa" = true
+"Kokila Kurzíva" = true
+"Kokila Lihavoitu" = true
+"Kokila Lodia" = true
+"Kokila Negreta" = true
+"Kokila Negrita" = true
+"Kokila Negrito" = true
+"Kokila Pogrubiony" = true
+"Kokila Poševno" = true
+"Kokila Tučné" = true
+"Kokila Vet" = true
+"Kokila fed" = true
+"Kokila İtalik" = true
+"Kokila Έντονα" = true
+"Kokila Πλάγια" = true
+"Kokila Курсив" = true
+"Kokila Полужирный" = true
+"Kokila-Bold" = true
+"Kokila-Italic" = true
+"Kristen ITC" = true
+"KristenITC-Regular" = true
+"Kunstler Script" = true
+"KunstlerScript" = true
+"LatinWide" = true
+"Lato" = true
+"Lato Bold" = true
+"Lato Bold Italic" = true
+"Lato Italic" = true
+"Lato Regular" = true
+"Lato SemiBold" = true
+"Lato-Bold" = true
+"Lato-BoldItalic" = true
+"Lato-Italic" = true
+"Lato-Regular" = true
+"Lato-SemiBold" = true
+"Leelawadee" = true
+"Leelawadee Bold" = true
+"Leelawadee Fet" = true
+"Leelawadee Fett" = true
+"Leelawadee Félkövér" = true
+"Leelawadee Gras" = true
+"Leelawadee Grassetto" = true
+"Leelawadee Halvfet" = true
+"Leelawadee Kalın" = true
+"Leelawadee Krepko" = true
+"Leelawadee Lihavoitu" = true
+"Leelawadee Lodia" = true
+"Leelawadee Negreta" = true
+"Leelawadee Negrita" = true
+"Leelawadee Negrito" = true
+"Leelawadee Pogrubiony" = true
+"Leelawadee Tučné" = true
+"Leelawadee UI" = true
+"Leelawadee UI Bold" = true
+"Leelawadee UI Fet" = true
+"Leelawadee UI Fett" = true
+"Leelawadee UI Félkövér" = true
+"Leelawadee UI Gras" = true
+"Leelawadee UI Grassetto" = true
+"Leelawadee UI Halvfet" = true
+"Leelawadee UI Kalın" = true
+"Leelawadee UI Krepko" = true
+"Leelawadee UI Lihavoitu" = true
+"Leelawadee UI Lodia" = true
+"Leelawadee UI Negreta" = true
+"Leelawadee UI Negrita" = true
+"Leelawadee UI Negrito" = true
+"Leelawadee UI Pogrubiony" = true
+"Leelawadee UI Semilight" = true
+"Leelawadee UI Semilight Arrunta" = true
+"Leelawadee UI Semilight Navadno" = true
+"Leelawadee UI Semilight Normaali" = true
+"Leelawadee UI Semilight Normal" = true
+"Leelawadee UI Semilight Normale" = true
+"Leelawadee UI Semilight Normalny" = true
+"Leelawadee UI Semilight Normál" = true
+"Leelawadee UI Semilight Normálne" = true
+"Leelawadee UI Semilight Standaard" = true
+"Leelawadee UI Semilight Standard" = true
+"Leelawadee UI Semilight obyčejné" = true
+"Leelawadee UI Semilight Κανονικά" = true
+"Leelawadee UI Semilight Обычный" = true
+"Leelawadee UI Tučné" = true
+"Leelawadee UI Vet" = true
+"Leelawadee UI fed" = true
+"Leelawadee UI Έντονα" = true
+"Leelawadee UI Полужирный" = true
+"Leelawadee Vet" = true
+"Leelawadee fed" = true
+"Leelawadee Έντονα" = true
+"Leelawadee Полужирный" = true
+"Leelawadee-Bold" = true
+"LeelawadeeUI" = true
+"LeelawadeeUI-Bold" = true
+"LeelawadeeUI-Semilight" = true
+"LiSu" = true
+"Libre Baskerville" = true
+"Libre Baskerville Bold" = true
+"LibreBaskerville-Bold" = true
+"LibreBaskerville-Regular" = true
+"Lobster" = true
+"Lobster Regular" = true
+"Lobster-Regular" = true
+"Lora" = true
+"Lora Bold Italic" = true
+"Lora Italic" = true
+"Lora-BoldItalic" = true
+"Lora-Italic" = true
+"Lucida Bright" = true
+"Lucida Bright Demibold" = true
+"Lucida Bright Demibold Italic" = true
+"Lucida Bright Italic" = true
+"Lucida Calligraphy" = true
+"Lucida Calligraphy Italic" = true
+"Lucida Console" = true
+"Lucida Fax" = true
+"Lucida Fax Corsivo" = true
+"Lucida Fax Cursief" = true
+"Lucida Fax Cursiva" = true
+"Lucida Fax Demi-gras" = true
+"Lucida Fax Demi-gras Italique" = true
+"Lucida Fax Demi-grassetto" = true
+"Lucida Fax Demi-grassetto Corsivo" = true
+"Lucida Fax Demibold" = true
+"Lucida Fax Demibold Italic" = true
+"Lucida Fax Halbfett" = true
+"Lucida Fax Halbfett Kursiv" = true
+"Lucida Fax Halfvet" = true
+"Lucida Fax Halfvet Cursief" = true
+"Lucida Fax Italic" = true
+"Lucida Fax Italique" = true
+"Lucida Fax Itálico" = true
+"Lucida Fax Kursiv" = true
+"Lucida Fax Kursivoitu" = true
+"Lucida Fax Puolilihavoitu" = true
+"Lucida Fax Puolilihavoitu Kursivoitu" = true
+"Lucida Fax Regular" = true
+"Lucida Fax Seminegrita" = true
+"Lucida Fax Seminegrita Cursiva" = true
+"Lucida Fax Seminegrito" = true
+"Lucida Fax Seminegrito Itálico" = true
+"Lucida Fax Trekvartsfet" = true
+"Lucida Fax Trekvartsfet Kursiv" = true
+"Lucida Fax halvfed" = true
+"Lucida Fax halvfed kursiv" = true
+"Lucida Handwriting" = true
+"Lucida Handwriting Corsivo" = true
+"Lucida Handwriting Cursief" = true
+"Lucida Handwriting Cursiva" = true
+"Lucida Handwriting Italic" = true
+"Lucida Handwriting Italique" = true
+"Lucida Handwriting Itálico" = true
+"Lucida Handwriting Kursiv" = true
+"Lucida Handwriting Kursivoitu" = true
+"Lucida Sans" = true
+"Lucida Sans Corsivo" = true
+"Lucida Sans Cursief" = true
+"Lucida Sans Cursiva" = true
+"Lucida Sans Demi-gras" = true
+"Lucida Sans Demi-gras Italique" = true
+"Lucida Sans Demi-grassetto" = true
+"Lucida Sans Demi-grassetto Corsivo" = true
+"Lucida Sans Demibold Italic" = true
+"Lucida Sans Demibold Roman" = true
+"Lucida Sans Halbfett" = true
+"Lucida Sans Halbfett Kursiv" = true
+"Lucida Sans Halfvet" = true
+"Lucida Sans Halfvet Cursief" = true
+"Lucida Sans Italic" = true
+"Lucida Sans Italique" = true
+"Lucida Sans Itálico" = true
+"Lucida Sans Kursiv" = true
+"Lucida Sans Kursivoitu" = true
+"Lucida Sans Puolilihavoitu" = true
+"Lucida Sans Puolilihavoitu Kursivoitu" = true
+"Lucida Sans Regular" = true
+"Lucida Sans Seminegrita" = true
+"Lucida Sans Seminegrita Cursiva" = true
+"Lucida Sans Seminegrito" = true
+"Lucida Sans Seminegrito Itálico" = true
+"Lucida Sans Trekvartsfet" = true
+"Lucida Sans Trekvartsfet Kursiv" = true
+"Lucida Sans Typewriter" = true
+"Lucida Sans Typewriter Bold" = true
+"Lucida Sans Typewriter Bold Oblique" = true
+"Lucida Sans Typewriter Fet" = true
+"Lucida Sans Typewriter Fet Lutande" = true
+"Lucida Sans Typewriter Fett" = true
+"Lucida Sans Typewriter Fett Schräg" = true
+"Lucida Sans Typewriter Gras" = true
+"Lucida Sans Typewriter Gras Oblique" = true
+"Lucida Sans Typewriter Grassetto" = true
+"Lucida Sans Typewriter Grassetto Oblique" = true
+"Lucida Sans Typewriter Halvfet" = true
+"Lucida Sans Typewriter Halvfet Lutande" = true
+"Lucida Sans Typewriter Inclinada" = true
+"Lucida Sans Typewriter Inclinado" = true
+"Lucida Sans Typewriter Kallistettu" = true
+"Lucida Sans Typewriter Lihavoitu" = true
+"Lucida Sans Typewriter Lihavoitu Kallistettu" = true
+"Lucida Sans Typewriter Lutande" = true
+"Lucida Sans Typewriter Negrita" = true
+"Lucida Sans Typewriter Negrita Inclinada" = true
+"Lucida Sans Typewriter Negrito" = true
+"Lucida Sans Typewriter Negrito Inclinado" = true
+"Lucida Sans Typewriter Oblique" = true
+"Lucida Sans Typewriter Regular" = true
+"Lucida Sans Typewriter Schräg" = true
+"Lucida Sans Typewriter Schuin" = true
+"Lucida Sans Typewriter Vet" = true
+"Lucida Sans Typewriter Vet Schuin" = true
+"Lucida Sans Typewriter fed" = true
+"Lucida Sans Typewriter fed oblik" = true
+"Lucida Sans Typewriter oblik" = true
+"Lucida Sans Unicode" = true
+"Lucida Sans halvfed" = true
+"Lucida Sans halvfed kursiv" = true
+"LucidaBright" = true
+"LucidaBright-Demi" = true
+"LucidaBright-DemiItalic" = true
+"LucidaBright-Italic" = true
+"LucidaCalligraphy-Italic" = true
+"LucidaConsole" = true
+"LucidaFax" = true
+"LucidaFax-Demi" = true
+"LucidaFax-DemiItalic" = true
+"LucidaFax-Italic" = true
+"LucidaHandwriting-Italic" = true
+"LucidaSans" = true
+"LucidaSans-Demi" = true
+"LucidaSans-DemiItalic" = true
+"LucidaSans-Italic" = true
+"LucidaSans-Typewriter" = true
+"LucidaSans-TypewriterBold" = true
+"LucidaSans-TypewriterBoldOblique" = true
+"LucidaSans-TypewriterOblique" = true
+"LucidaSansUnicode" = true
+"MS Gothic" = true
+"MS Mincho" = true
+"MS Outlook" = true
+"MS PGothic" = true
+"MS PMincho" = true
+"MS Reference Sans Serif" = true
+"MS Reference Specialty" = true
+"MS UI Gothic" = true
+"MS-Gothic" = true
+"MS-Mincho" = true
+"MS-PGothic" = true
+"MS-PMincho" = true
+"MS-UIGothic" = true
+"MSOutlook" = true
+"MSReferenceSansSerif" = true
+"MSReferenceSpecialty" = true
+"MT Extra" = true
+"MT-Extra" = true
+"MV Boli" = true
+"MVBoli" = true
+"Magneto" = true
+"Magneto Bold" = true
+"Magneto Fet" = true
+"Magneto Fett" = true
+"Magneto Félkövér" = true
+"Magneto Gras" = true
+"Magneto Grassetto" = true
+"Magneto Halvfet" = true
+"Magneto Kalın" = true
+"Magneto Krepko" = true
+"Magneto Lihavoitu" = true
+"Magneto Lodia" = true
+"Magneto Negreta" = true
+"Magneto Negrita" = true
+"Magneto Negrito" = true
+"Magneto Pogrubiony" = true
+"Magneto Tučné" = true
+"Magneto Vet" = true
+"Magneto fed" = true
+"Magneto Έντονα" = true
+"Magneto Полужирный" = true
+"Magneto-Bold" = true
+"Maiandra GD" = true
+"MaiandraGD-Regular" = true
+"Malgun Gothic" = true
+"Malgun Gothic Bold" = true
+"Malgun Gothic Semilight" = true
+"MalgunGothic" = true
+"MalgunGothic-Semilight" = true
+"MalgunGothicBold" = true
+"Mangal" = true
+"Mangal Bold" = true
+"Mangal Fet" = true
+"Mangal Fett" = true
+"Mangal Félkövér" = true
+"Mangal Gras" = true
+"Mangal Grassetto" = true
+"Mangal Halvfet" = true
+"Mangal Kalın" = true
+"Mangal Krepko" = true
+"Mangal Lihavoitu" = true
+"Mangal Lodia" = true
+"Mangal Negreta" = true
+"Mangal Negrita" = true
+"Mangal Negrito" = true
+"Mangal Pogrubiony" = true
+"Mangal Tučné" = true
+"Mangal Vet" = true
+"Mangal fed" = true
+"Mangal Έντονα" = true
+"Mangal Полужирный" = true
+"Mangal-Bold" = true
+"Marlett" = true
+"Matura MT Script Capitals" = true
+"MaturaMTScriptCapitals" = true
+"Meiryo" = true
+"Meiryo Bold" = true
+"Meiryo Fet" = true
+"Meiryo Fett" = true
+"Meiryo Félkövér" = true
+"Meiryo Gras" = true
+"Meiryo Grassetto" = true
+"Meiryo Halvfet" = true
+"Meiryo Kalın" = true
+"Meiryo Krepko" = true
+"Meiryo Lihavoitu" = true
+"Meiryo Lodia" = true
+"Meiryo Negreta" = true
+"Meiryo Negrita" = true
+"Meiryo Negrito" = true
+"Meiryo Pogrubiony" = true
+"Meiryo Tučné" = true
+"Meiryo Vet" = true
+"Meiryo fed" = true
+"Meiryo Έντονα" = true
+"Meiryo Полужирный" = true
+"Meiryo-Bold" = true
+"Microsoft Himalaya" = true
+"Microsoft JhengHei" = true
+"Microsoft JhengHei Bold" = true
+"Microsoft JhengHei Fet" = true
+"Microsoft JhengHei Fett" = true
+"Microsoft JhengHei Félkövér" = true
+"Microsoft JhengHei Gras" = true
+"Microsoft JhengHei Grassetto" = true
+"Microsoft JhengHei Halvfet" = true
+"Microsoft JhengHei Kalın" = true
+"Microsoft JhengHei Krepko" = true
+"Microsoft JhengHei Light" = true
+"Microsoft JhengHei Lihavoitu" = true
+"Microsoft JhengHei Lodia" = true
+"Microsoft JhengHei Negreta" = true
+"Microsoft JhengHei Negrita" = true
+"Microsoft JhengHei Negrito" = true
+"Microsoft JhengHei Pogrubiony" = true
+"Microsoft JhengHei Tučné" = true
+"Microsoft JhengHei UI" = true
+"Microsoft JhengHei UI Bold" = true
+"Microsoft JhengHei UI Fet" = true
+"Microsoft JhengHei UI Fett" = true
+"Microsoft JhengHei UI Félkövér" = true
+"Microsoft JhengHei UI Gras" = true
+"Microsoft JhengHei UI Grassetto" = true
+"Microsoft JhengHei UI Halvfet" = true
+"Microsoft JhengHei UI Kalın" = true
+"Microsoft JhengHei UI Krepko" = true
+"Microsoft JhengHei UI Light" = true
+"Microsoft JhengHei UI Lihavoitu" = true
+"Microsoft JhengHei UI Lodia" = true
+"Microsoft JhengHei UI Negreta" = true
+"Microsoft JhengHei UI Negrita" = true
+"Microsoft JhengHei UI Negrito" = true
+"Microsoft JhengHei UI Pogrubiony" = true
+"Microsoft JhengHei UI Tučné" = true
+"Microsoft JhengHei UI Vet" = true
+"Microsoft JhengHei UI fed" = true
+"Microsoft JhengHei UI Έντονα" = true
+"Microsoft JhengHei UI Полужирный" = true
+"Microsoft JhengHei Vet" = true
+"Microsoft JhengHei fed" = true
+"Microsoft JhengHei Έντονα" = true
+"Microsoft JhengHei Полужирный" = true
+"Microsoft New Tai Lue" = true
+"Microsoft New Tai Lue Bold" = true
+"Microsoft PhagsPa" = true
+"Microsoft PhagsPa Bold" = true
+"Microsoft Sans Serif" = true
+"Microsoft Tai Le" = true
+"Microsoft Tai Le Bold" = true
+"Microsoft Uighur" = true
+"Microsoft Uighur Bold" = true
+"Microsoft Uighur Fet" = true
+"Microsoft Uighur Fett" = true
+"Microsoft Uighur Félkövér" = true
+"Microsoft Uighur Gras" = true
+"Microsoft Uighur Grassetto" = true
+"Microsoft Uighur Halvfet" = true
+"Microsoft Uighur Kalın" = true
+"Microsoft Uighur Krepko" = true
+"Microsoft Uighur Lihavoitu" = true
+"Microsoft Uighur Lodia" = true
+"Microsoft Uighur Negreta" = true
+"Microsoft Uighur Negrita" = true
+"Microsoft Uighur Negrito" = true
+"Microsoft Uighur Pogrubiony" = true
+"Microsoft Uighur Tučné" = true
+"Microsoft Uighur Vet" = true
+"Microsoft Uighur fed" = true
+"Microsoft Uighur Έντονα" = true
+"Microsoft Uighur Полужирный" = true
+"Microsoft YaHei" = true
+"Microsoft YaHei Bold" = true
+"Microsoft YaHei Fet" = true
+"Microsoft YaHei Fett" = true
+"Microsoft YaHei Félkövér" = true
+"Microsoft YaHei Gras" = true
+"Microsoft YaHei Grassetto" = true
+"Microsoft YaHei Halvfet" = true
+"Microsoft YaHei Kalın" = true
+"Microsoft YaHei Krepko" = true
+"Microsoft YaHei Light" = true
+"Microsoft YaHei Lihavoitu" = true
+"Microsoft YaHei Lodia" = true
+"Microsoft YaHei Negreta" = true
+"Microsoft YaHei Negrita" = true
+"Microsoft YaHei Negrito" = true
+"Microsoft YaHei Pogrubiony" = true
+"Microsoft YaHei Tučné" = true
+"Microsoft YaHei UI" = true
+"Microsoft YaHei UI Bold" = true
+"Microsoft YaHei UI Fet" = true
+"Microsoft YaHei UI Fett" = true
+"Microsoft YaHei UI Félkövér" = true
+"Microsoft YaHei UI Gras" = true
+"Microsoft YaHei UI Grassetto" = true
+"Microsoft YaHei UI Halvfet" = true
+"Microsoft YaHei UI Kalın" = true
+"Microsoft YaHei UI Krepko" = true
+"Microsoft YaHei UI Light" = true
+"Microsoft YaHei UI Lihavoitu" = true
+"Microsoft YaHei UI Lodia" = true
+"Microsoft YaHei UI Negreta" = true
+"Microsoft YaHei UI Negrita" = true
+"Microsoft YaHei UI Negrito" = true
+"Microsoft YaHei UI Pogrubiony" = true
+"Microsoft YaHei UI Tučné" = true
+"Microsoft YaHei UI Vet" = true
+"Microsoft YaHei UI fed" = true
+"Microsoft YaHei UI Έντονα" = true
+"Microsoft YaHei UI Полужирный" = true
+"Microsoft YaHei Vet" = true
+"Microsoft YaHei fed" = true
+"Microsoft YaHei Έντονα" = true
+"Microsoft YaHei Полужирный" = true
+"Microsoft Yi Baiti" = true
+"Microsoft-Yi-Baiti" = true
+"MicrosoftJhengHeiBold" = true
+"MicrosoftJhengHeiLight" = true
+"MicrosoftJhengHeiRegular" = true
+"MicrosoftJhengHeiUIBold" = true
+"MicrosoftJhengHeiUILight" = true
+"MicrosoftJhengHeiUIRegular" = true
+"MicrosoftNewTaiLue" = true
+"MicrosoftNewTaiLue-Bold" = true
+"MicrosoftPhagsPa" = true
+"MicrosoftPhagsPa-Bold" = true
+"MicrosoftSansSerif" = true
+"MicrosoftTaiLe" = true
+"MicrosoftTaiLe-Bold" = true
+"MicrosoftUighur" = true
+"MicrosoftUighur-Bold" = true
+"MicrosoftYaHei" = true
+"MicrosoftYaHei-Bold" = true
+"MicrosoftYaHeiLight" = true
+"MicrosoftYaHeiRegular" = true
+"MicrosoftYaHeiUI" = true
+"MicrosoftYaHeiUI-Bold" = true
+"MicrosoftYaHeiUILight" = true
+"MicrosoftYaHeiUIRegular" = true
+"Ming-Lt-HKSCS-ExtB" = true
+"Ming-Lt-MSCS-ExtB" = true
+"MingLiU" = true
+"MingLiU-ExtB" = true
+"MingLiU_HKSCS-ExtB" = true
+"MingLiU_MSCS-ExtB" = true
+"Mistral" = true
+"Modern Love" = true
+"Modern Love Caps" = true
+"Modern No. 20" = true
+"Modern-Regular" = true
+"ModernLove-Caps" = true
+"ModernLove-Regular" = true
+"Mongolian Baiti" = true
+"MongolianBaiti" = true
+"Monotype Corsiva" = true
+"MonotypeCorsiva" = true
+"Montserrat" = true
+"Montserrat Bold" = true
+"Montserrat Italic" = true
+"Montserrat Regular" = true
+"Montserrat-Bold" = true
+"Montserrat-Italic" = true
+"Montserrat-Regular" = true
+"Myanmar Text" = true
+"Myanmar Text Bold" = true
+"Myanmar Text Fet" = true
+"Myanmar Text Fett" = true
+"Myanmar Text Félkövér" = true
+"Myanmar Text Gras" = true
+"Myanmar Text Grassetto" = true
+"Myanmar Text Halvfet" = true
+"Myanmar Text Kalın" = true
+"Myanmar Text Krepko" = true
+"Myanmar Text Lihavoitu" = true
+"Myanmar Text Lodia" = true
+"Myanmar Text Negreta" = true
+"Myanmar Text Negrita" = true
+"Myanmar Text Negrito" = true
+"Myanmar Text Pogrubiony" = true
+"Myanmar Text Tučné" = true
+"Myanmar Text Vet" = true
+"Myanmar Text fed" = true
+"Myanmar Text Έντονα" = true
+"Myanmar Text Полужирный" = true
+"MyanmarText" = true
+"MyanmarText-Bold" = true
+"NSimSun" = true
+"Narkisim" = true
+"News Gothic MT" = true
+"NewsGothicMT-Regular" = true
+"Niagara Engraved" = true
+"Niagara Solid" = true
+"NiagaraEngraved-Reg" = true
+"NiagaraSolid-Reg" = true
+"Nirmala Text" = true
+"Nirmala Text Bold" = true
+"Nirmala Text Fet" = true
+"Nirmala Text Fett" = true
+"Nirmala Text Félkövér" = true
+"Nirmala Text Gras" = true
+"Nirmala Text Grassetto" = true
+"Nirmala Text Halvfet" = true
+"Nirmala Text Kalın" = true
+"Nirmala Text Krepko" = true
+"Nirmala Text Lihavoitu" = true
+"Nirmala Text Lodia" = true
+"Nirmala Text Negreta" = true
+"Nirmala Text Negrita" = true
+"Nirmala Text Negrito" = true
+"Nirmala Text Pogrubiony" = true
+"Nirmala Text Semilight" = true
+"Nirmala Text Tučné" = true
+"Nirmala Text Vet" = true
+"Nirmala Text fed" = true
+"Nirmala Text Έντονα" = true
+"Nirmala Text Полужирный" = true
+"Nirmala UI" = true
+"Nirmala UI Bold" = true
+"Nirmala UI Fet" = true
+"Nirmala UI Fett" = true
+"Nirmala UI Félkövér" = true
+"Nirmala UI Gras" = true
+"Nirmala UI Grassetto" = true
+"Nirmala UI Halvfet" = true
+"Nirmala UI Kalın" = true
+"Nirmala UI Krepko" = true
+"Nirmala UI Lihavoitu" = true
+"Nirmala UI Lodia" = true
+"Nirmala UI Negreta" = true
+"Nirmala UI Negrita" = true
+"Nirmala UI Negrito" = true
+"Nirmala UI Pogrubiony" = true
+"Nirmala UI Semilight" = true
+"Nirmala UI Tučné" = true
+"Nirmala UI Vet" = true
+"Nirmala UI fed" = true
+"Nirmala UI Έντονα" = true
+"Nirmala UI Полужирный" = true
+"NirmalaText" = true
+"NirmalaText-Bold" = true
+"NirmalaText-Semilight" = true
+"NirmalaUI" = true
+"NirmalaUI-Bold" = true
+"NirmalaUI-Semilight" = true
+"Noto Sans" = true
+"Noto Sans Bold" = true
+"NotoSans" = true
+"NotoSans-Bold" = true
+"OCR A Extended" = true
+"OCRAExtended" = true
+"Old English Text MT" = true
+"OldEnglishTextMT" = true
+"Onyx" = true
+"Open Sans" = true
+"Open Sans Bold" = true
+"Open Sans Bold Italic" = true
+"Open Sans ExtraBold" = true
+"Open Sans Italic" = true
+"Open Sans Light" = true
+"Open Sans Light Italic" = true
+"Open Sans Regular" = true
+"Open Sans SemiBold" = true
+"OpenSans-Bold" = true
+"OpenSans-BoldItalic" = true
+"OpenSans-ExtraBold" = true
+"OpenSans-Italic" = true
+"OpenSans-Light" = true
+"OpenSans-LightItalic" = true
+"OpenSans-Regular" = true
+"OpenSans-SemiBold" = true
+"Oswald" = true
+"Oswald Regular" = true
+"Oswald-Regular" = true
+"PMingLiU" = true
+"PMingLiU-ExtB" = true
+"PT Sans" = true
+"PT Sans Bold" = true
+"PT Sans Narrow" = true
+"PT Sans Narrow Bold" = true
+"PTSans-Bold" = true
+"PTSans-Narrow" = true
+"PTSans-NarrowBold" = true
+"Palace Script MT" = true
+"PalaceScriptMT" = true
+"Palatino Linotype" = true
+"Palatino Linotype Bold" = true
+"Palatino Linotype Bold Italic" = true
+"Palatino Linotype Corsivo" = true
+"Palatino Linotype Cursief" = true
+"Palatino Linotype Cursiva" = true
+"Palatino Linotype Dőlt" = true
+"Palatino Linotype Etzana" = true
+"Palatino Linotype Fet" = true
+"Palatino Linotype Fet Kursiv" = true
+"Palatino Linotype Fett" = true
+"Palatino Linotype Fett Kursiv" = true
+"Palatino Linotype Félkövér" = true
+"Palatino Linotype Félkövér dőlt" = true
+"Palatino Linotype Gras" = true
+"Palatino Linotype Gras Italique" = true
+"Palatino Linotype Grassetto" = true
+"Palatino Linotype Grassetto Corsivo" = true
+"Palatino Linotype Halvfet" = true
+"Palatino Linotype Halvfet Kursiv" = true
+"Palatino Linotype Italic" = true
+"Palatino Linotype Italique" = true
+"Palatino Linotype Itálico" = true
+"Palatino Linotype Kalın" = true
+"Palatino Linotype Kalın İtalik" = true
+"Palatino Linotype Krepko" = true
+"Palatino Linotype Krepko poševno" = true
+"Palatino Linotype Kursiv" = true
+"Palatino Linotype Kursivoitu" = true
+"Palatino Linotype Kursywa" = true
+"Palatino Linotype Kurzíva" = true
+"Palatino Linotype Lihavoitu" = true
+"Palatino Linotype Lihavoitu Kursivoi" = true
+"Palatino Linotype Lodi etzana" = true
+"Palatino Linotype Lodia" = true
+"Palatino Linotype Negreta" = true
+"Palatino Linotype Negreta cursiva" = true
+"Palatino Linotype Negrita" = true
+"Palatino Linotype Negrita Cursiva" = true
+"Palatino Linotype Negrito" = true
+"Palatino Linotype Negrito Itálico" = true
+"Palatino Linotype Pogrubiona kursywa" = true
+"Palatino Linotype Pogrubiony" = true
+"Palatino Linotype Poševno" = true
+"Palatino Linotype Tučná kurzíva" = true
+"Palatino Linotype Tučné" = true
+"Palatino Linotype Vet" = true
+"Palatino Linotype Vet Cursief" = true
+"Palatino Linotype fed" = true
+"Palatino Linotype fed kursiv" = true
+"Palatino Linotype nghiêng" = true
+"Palatino Linotype nghiêng đậm" = true
+"Palatino Linotype tučné kurzíva" = true
+"Palatino Linotype đậm" = true
+"Palatino Linotype İtalik" = true
+"Palatino Linotype Έντονα" = true
+"Palatino Linotype Έντονα Πλάγια" = true
+"Palatino Linotype Πλάγια" = true
+"Palatino Linotype Курсив" = true
+"Palatino Linotype Полужирный" = true
+"Palatino Linotype Полужирный Курсив" = true
+"PalatinoLinotype-Bold" = true
+"PalatinoLinotype-BoldItalic" = true
+"PalatinoLinotype-Italic" = true
+"PalatinoLinotype-Roman" = true
+"Papyrus" = true
+"Papyrus-Regular" = true
+"Parchment" = true
+"Parchment-Regular" = true
+"Perpetua" = true
+"Perpetua Bold" = true
+"Perpetua Bold Italic" = true
+"Perpetua Corsivo" = true
+"Perpetua Cursief" = true
+"Perpetua Cursiva" = true
+"Perpetua Dőlt" = true
+"Perpetua Etzana" = true
+"Perpetua Fet" = true
+"Perpetua Fet Kursiv" = true
+"Perpetua Fett" = true
+"Perpetua Fett Kursiv" = true
+"Perpetua Félkövér" = true
+"Perpetua Félkövér dőlt" = true
+"Perpetua Gras" = true
+"Perpetua Gras Italique" = true
+"Perpetua Grassetto" = true
+"Perpetua Grassetto Corsivo" = true
+"Perpetua Halvfet" = true
+"Perpetua Halvfet Kursiv" = true
+"Perpetua Italic" = true
+"Perpetua Italique" = true
+"Perpetua Itálico" = true
+"Perpetua Kalın" = true
+"Perpetua Kalın İtalik" = true
+"Perpetua Krepko" = true
+"Perpetua Krepko poševno" = true
+"Perpetua Kursiv" = true
+"Perpetua Kursivoitu" = true
+"Perpetua Kursywa" = true
+"Perpetua Kurzíva" = true
+"Perpetua Lihavoitu" = true
+"Perpetua Lihavoitu Kursivoi" = true
+"Perpetua Lodi etzana" = true
+"Perpetua Lodia" = true
+"Perpetua Negreta" = true
+"Perpetua Negreta cursiva" = true
+"Perpetua Negrita" = true
+"Perpetua Negrita Cursiva" = true
+"Perpetua Negrito" = true
+"Perpetua Negrito Itálico" = true
+"Perpetua Pogrubiona kursywa" = true
+"Perpetua Pogrubiony" = true
+"Perpetua Poševno" = true
+"Perpetua Titling MT" = true
+"Perpetua Titling MT Bold" = true
+"Perpetua Titling MT Chiarissimo" = true
+"Perpetua Titling MT Fet" = true
+"Perpetua Titling MT Fett" = true
+"Perpetua Titling MT Fina" = true
+"Perpetua Titling MT Félkövér" = true
+"Perpetua Titling MT Gras" = true
+"Perpetua Titling MT Grassetto" = true
+"Perpetua Titling MT Halvfet" = true
+"Perpetua Titling MT Kalın" = true
+"Perpetua Titling MT Krepko" = true
+"Perpetua Titling MT Light" = true
+"Perpetua Titling MT Lihavoitu" = true
+"Perpetua Titling MT Lodia" = true
+"Perpetua Titling MT Mager" = true
+"Perpetua Titling MT Maigre" = true
+"Perpetua Titling MT Negreta" = true
+"Perpetua Titling MT Negrita" = true
+"Perpetua Titling MT Negrito" = true
+"Perpetua Titling MT Pogrubiony" = true
+"Perpetua Titling MT Tučné" = true
+"Perpetua Titling MT Vet" = true
+"Perpetua Titling MT fed" = true
+"Perpetua Titling MT Έντονα" = true
+"Perpetua Titling MT Полужирный" = true
+"Perpetua Tučná kurzíva" = true
+"Perpetua Tučné" = true
+"Perpetua Vet" = true
+"Perpetua Vet Cursief" = true
+"Perpetua fed" = true
+"Perpetua fed kursiv" = true
+"Perpetua tučné kurzíva" = true
+"Perpetua İtalik" = true
+"Perpetua Έντονα" = true
+"Perpetua Έντονα Πλάγια" = true
+"Perpetua Πλάγια" = true
+"Perpetua Курсив" = true
+"Perpetua Полужирный" = true
+"Perpetua Полужирный Курсив" = true
+"Perpetua-Bold" = true
+"Perpetua-BoldItalic" = true
+"Perpetua-Italic" = true
+"PerpetuaTitlingMT-Bold" = true
+"PerpetuaTitlingMT-Light" = true
+"Playbill" = true
+"Poor Richard" = true
+"PoorRichard-Regular" = true
+"Poppins" = true
+"Poppins Bold" = true
+"Poppins Bold Italic" = true
+"Poppins Italic" = true
+"Poppins Regular" = true
+"Poppins-Bold" = true
+"Poppins-BoldItalic" = true
+"Poppins-Italic" = true
+"Poppins-Regular" = true
+"Pristina" = true
+"Pristina-Regular" = true
+"Quattrocento Sans" = true
+"Quattrocento Sans Bold" = true
+"QuattrocentoSans" = true
+"QuattrocentoSans-Bold" = true
+"Rage Italic" = true
+"RageItalic" = true
+"Ravie" = true
+"Roboto" = true
+"Roboto Black" = true
+"Roboto Bold" = true
+"Roboto Bold Italic" = true
+"Roboto Condensed" = true
+"Roboto Condensed Bold" = true
+"Roboto Italic" = true
+"Roboto Light" = true
+"Roboto Medium" = true
+"Roboto Slab" = true
+"Roboto Slab Bold" = true
+"Roboto Slab Regular" = true
+"Roboto-Black" = true
+"Roboto-Bold" = true
+"Roboto-BoldItalic" = true
+"Roboto-Italic" = true
+"Roboto-Light" = true
+"Roboto-Medium" = true
+"Roboto-Regular" = true
+"RobotoCondensed-Bold" = true
+"RobotoCondensed-Regular" = true
+"RobotoSlab-Bold" = true
+"RobotoSlab-Regular" = true
+"Rockwell" = true
+"Rockwell Bold" = true
+"Rockwell Bold Italic" = true
+"Rockwell Condensed" = true
+"Rockwell Condensed Bold" = true
+"Rockwell Condensed Fet" = true
+"Rockwell Condensed Fett" = true
+"Rockwell Condensed Félkövér" = true
+"Rockwell Condensed Gras" = true
+"Rockwell Condensed Grassetto" = true
+"Rockwell Condensed Halvfet" = true
+"Rockwell Condensed Kalın" = true
+"Rockwell Condensed Krepko" = true
+"Rockwell Condensed Lihavoitu" = true
+"Rockwell Condensed Lodia" = true
+"Rockwell Condensed Negreta" = true
+"Rockwell Condensed Negrita" = true
+"Rockwell Condensed Negrito" = true
+"Rockwell Condensed Pogrubiony" = true
+"Rockwell Condensed Tučné" = true
+"Rockwell Condensed Vet" = true
+"Rockwell Condensed fed" = true
+"Rockwell Condensed Έντονα" = true
+"Rockwell Condensed Полужирный" = true
+"Rockwell Corsivo" = true
+"Rockwell Cursief" = true
+"Rockwell Cursiva" = true
+"Rockwell Dőlt" = true
+"Rockwell Etzana" = true
+"Rockwell Extra Bold" = true
+"Rockwell Fet" = true
+"Rockwell Fet Kursiv" = true
+"Rockwell Fett" = true
+"Rockwell Fett Kursiv" = true
+"Rockwell Félkövér" = true
+"Rockwell Félkövér dőlt" = true
+"Rockwell Gras" = true
+"Rockwell Gras Italique" = true
+"Rockwell Grassetto" = true
+"Rockwell Grassetto Corsivo" = true
+"Rockwell Halvfet" = true
+"Rockwell Halvfet Kursiv" = true
+"Rockwell Italic" = true
+"Rockwell Italique" = true
+"Rockwell Itálico" = true
+"Rockwell Kalın" = true
+"Rockwell Kalın İtalik" = true
+"Rockwell Krepko" = true
+"Rockwell Krepko poševno" = true
+"Rockwell Kursiv" = true
+"Rockwell Kursivoitu" = true
+"Rockwell Kursywa" = true
+"Rockwell Kurzíva" = true
+"Rockwell Lihavoitu" = true
+"Rockwell Lihavoitu Kursivoi" = true
+"Rockwell Lodi etzana" = true
+"Rockwell Lodia" = true
+"Rockwell Negreta" = true
+"Rockwell Negreta cursiva" = true
+"Rockwell Negrita" = true
+"Rockwell Negrita Cursiva" = true
+"Rockwell Negrito" = true
+"Rockwell Negrito Itálico" = true
+"Rockwell Pogrubiona kursywa" = true
+"Rockwell Pogrubiony" = true
+"Rockwell Poševno" = true
+"Rockwell Tučná kurzíva" = true
+"Rockwell Tučné" = true
+"Rockwell Vet" = true
+"Rockwell Vet Cursief" = true
+"Rockwell fed" = true
+"Rockwell fed kursiv" = true
+"Rockwell tučné kurzíva" = true
+"Rockwell İtalik" = true
+"Rockwell Έντονα" = true
+"Rockwell Έντονα Πλάγια" = true
+"Rockwell Πλάγια" = true
+"Rockwell Курсив" = true
+"Rockwell Полужирный" = true
+"Rockwell Полужирный Курсив" = true
+"Rockwell-Bold" = true
+"Rockwell-BoldItalic" = true
+"Rockwell-Condensed" = true
+"Rockwell-CondensedBold" = true
+"Rockwell-ExtraBold" = true
+"Rockwell-Italic" = true
+"STCaiyun" = true
+"STFangsong" = true
+"STHupo" = true
+"STKaiti" = true
+"STLiti" = true
+"STSong" = true
+"STXihei" = true
+"STXingkai" = true
+"STXinwei" = true
+"STZhongsong" = true
+"Sakkal Majalla" = true
+"Sakkal Majalla Bold" = true
+"Sakkal Majalla Fet" = true
+"Sakkal Majalla Fett" = true
+"Sakkal Majalla Félkövér" = true
+"Sakkal Majalla Gras" = true
+"Sakkal Majalla Grassetto" = true
+"Sakkal Majalla Halvfet" = true
+"Sakkal Majalla Kalın" = true
+"Sakkal Majalla Krepko" = true
+"Sakkal Majalla Lihavoitu" = true
+"Sakkal Majalla Lodia" = true
+"Sakkal Majalla Negreta" = true
+"Sakkal Majalla Negrita" = true
+"Sakkal Majalla Negrito" = true
+"Sakkal Majalla Pogrubiony" = true
+"Sakkal Majalla Tučné" = true
+"Sakkal Majalla Vet" = true
+"Sakkal Majalla fed" = true
+"Sakkal Majalla Έντονα" = true
+"Sakkal Majalla Полужирный" = true
+"SakkalMajalla" = true
+"SakkalMajalla-Bold" = true
+"Sans Serif Collection" = true
+"SansSerifCollection" = true
+"Script MT Bold" = true
+"ScriptMTBold" = true
+"Segoe Fluent Icons" = true
+"Segoe MDL2 Assets" = true
+"Segoe Print" = true
+"Segoe Print Bold" = true
+"Segoe Script" = true
+"Segoe Script Bold" = true
+"Segoe Script Fet" = true
+"Segoe Script Fett" = true
+"Segoe Script Félkövér" = true
+"Segoe Script Gras" = true
+"Segoe Script Grassetto" = true
+"Segoe Script Halvfet" = true
+"Segoe Script Kalın" = true
+"Segoe Script Krepko" = true
+"Segoe Script Lihavoitu" = true
+"Segoe Script Lodia" = true
+"Segoe Script Negreta" = true
+"Segoe Script Negrita" = true
+"Segoe Script Negrito" = true
+"Segoe Script Pogrubiony" = true
+"Segoe Script Tučné" = true
+"Segoe Script Vet" = true
+"Segoe Script fed" = true
+"Segoe Script Έντονα" = true
+"Segoe Script Полужирный" = true
+"Segoe UI" = true
+"Segoe UI Black" = true
+"Segoe UI Black Italic" = true
+"Segoe UI Bold" = true
+"Segoe UI Bold Italic" = true
+"Segoe UI Corsivo" = true
+"Segoe UI Cursief" = true
+"Segoe UI Cursiva" = true
+"Segoe UI Dőlt" = true
+"Segoe UI Emoji" = true
+"Segoe UI Etzana" = true
+"Segoe UI Fed" = true
+"Segoe UI Fed Kursiv" = true
+"Segoe UI Fet" = true
+"Segoe UI Fet Kursiv" = true
+"Segoe UI Fett" = true
+"Segoe UI Fett Kursiv" = true
+"Segoe UI Félkövér" = true
+"Segoe UI Félkövér Dőlt" = true
+"Segoe UI Gras" = true
+"Segoe UI Gras Italique" = true
+"Segoe UI Grassetto" = true
+"Segoe UI Grassetto Corsivo" = true
+"Segoe UI Halvfet" = true
+"Segoe UI Halvfet Kursiv" = true
+"Segoe UI Historic" = true
+"Segoe UI Italic" = true
+"Segoe UI Italique" = true
+"Segoe UI Itálico" = true
+"Segoe UI Kalın" = true
+"Segoe UI Kalın İtalik" = true
+"Segoe UI Krepko" = true
+"Segoe UI Krepko Poševno" = true
+"Segoe UI Kursiv" = true
+"Segoe UI Kursivoitu" = true
+"Segoe UI Kursywa" = true
+"Segoe UI Kurzíva" = true
+"Segoe UI Light" = true
+"Segoe UI Light Italic" = true
+"Segoe UI Lihavoitu" = true
+"Segoe UI Lihavoitu Kursivoi" = true
+"Segoe UI Lodi Etzana" = true
+"Segoe UI Lodia" = true
+"Segoe UI Negreta" = true
+"Segoe UI Negreta Cursiva" = true
+"Segoe UI Negrita" = true
+"Segoe UI Negrita Cursiva" = true
+"Segoe UI Negrito" = true
+"Segoe UI Negrito Itálico" = true
+"Segoe UI Nghiêng" = true
+"Segoe UI Nghiêng Đậm" = true
+"Segoe UI Pogrubiona Kursywa" = true
+"Segoe UI Pogrubiony" = true
+"Segoe UI Poševno" = true
+"Segoe UI Semibold" = true
+"Segoe UI Semibold Italic" = true
+"Segoe UI Semilight" = true
+"Segoe UI Semilight Italic" = true
+"Segoe UI Symbol" = true
+"Segoe UI Tučná Kurzíva" = true
+"Segoe UI Tučné" = true
+"Segoe UI Tučné Kurzíva" = true
+"Segoe UI Variable" = true
+"Segoe UI Vet" = true
+"Segoe UI Vet Cursief" = true
+"Segoe UI Đậm" = true
+"Segoe UI İtalik" = true
+"Segoe UI Έντονα" = true
+"Segoe UI Έντονα Πλάγια" = true
+"Segoe UI Πλάγια" = true
+"Segoe UI Курсив" = true
+"Segoe UI Полужирный" = true
+"Segoe UI Полужирный Курсив" = true
+"SegoeFluentIcons" = true
+"SegoeMDL2Assets" = true
+"SegoePrint" = true
+"SegoePrint-Bold" = true
+"SegoeScript" = true
+"SegoeScript-Bold" = true
+"SegoeUI" = true
+"SegoeUI-Bold" = true
+"SegoeUI-BoldItalic" = true
+"SegoeUI-Italic" = true
+"SegoeUI-Light" = true
+"SegoeUI-LightItalic" = true
+"SegoeUI-Semibold" = true
+"SegoeUI-SemiboldItalic" = true
+"SegoeUI-Semilight" = true
+"SegoeUI-SemilightItalic" = true
+"SegoeUIBlack" = true
+"SegoeUIBlack-Italic" = true
+"SegoeUIEmoji" = true
+"SegoeUIHistoric" = true
+"SegoeUISymbol" = true
+"SegoeUIVariable" = true
+"Showcard Gothic" = true
+"ShowcardGothic-Reg" = true
+"SimHei" = true
+"SimSun" = true
+"SimSun-ExtB" = true
+"SimSun-ExtG" = true
+"Simplified Arabic" = true
+"Simplified Arabic Bold" = true
+"Simplified Arabic Fet" = true
+"Simplified Arabic Fett" = true
+"Simplified Arabic Félkövér" = true
+"Simplified Arabic Gras" = true
+"Simplified Arabic Grassetto" = true
+"Simplified Arabic Halvfet" = true
+"Simplified Arabic Kalın" = true
+"Simplified Arabic Krepko" = true
+"Simplified Arabic Lihavoitu" = true
+"Simplified Arabic Lodia" = true
+"Simplified Arabic Negreta" = true
+"Simplified Arabic Negrita" = true
+"Simplified Arabic Negrito" = true
+"Simplified Arabic Pogrubiony" = true
+"Simplified Arabic Tučné" = true
+"Simplified Arabic Vet" = true
+"Simplified Arabic fed" = true
+"Simplified Arabic Έντονα" = true
+"Simplified Arabic Полужирный" = true
+"SimplifiedArabic" = true
+"SimplifiedArabic-Bold" = true
+"Sitka" = true
+"Sitka Text" = true
+"Sitka Text Italic" = true
+"SitkaText" = true
+"SitkaTextItalic" = true
+"Snap ITC" = true
+"SnapITC-Regular" = true
+"Source Sans Pro" = true
+"Source Sans Pro Bold" = true
+"Source Sans Pro Regular" = true
+"SourceSansPro-Bold" = true
+"SourceSansPro-Regular" = true
+"Stencil" = true
+"Sylfaen" = true
+"Symbol" = true
+"SymbolMT" = true
+"TH SarabunPSK" = true
+"TH SarabunPSK Bold" = true
+"TH SarabunPSK Bold Italic" = true
+"TH SarabunPSK Italic" = true
+"THSarabunPSK" = true
+"THSarabunPSK-Bold" = true
+"THSarabunPSK-BoldItalic" = true
+"THSarabunPSK-Italic" = true
+"Tahoma" = true
+"Tahoma Bold" = true
+"Tahoma Fet" = true
+"Tahoma Fett" = true
+"Tahoma Félkövér" = true
+"Tahoma Gras" = true
+"Tahoma Grassetto" = true
+"Tahoma Halvfet" = true
+"Tahoma Kalın" = true
+"Tahoma Krepko" = true
+"Tahoma Lihavoitu" = true
+"Tahoma Lodia" = true
+"Tahoma Negreta" = true
+"Tahoma Negrita" = true
+"Tahoma Negrito" = true
+"Tahoma Pogrubiony" = true
+"Tahoma Tučné" = true
+"Tahoma Vet" = true
+"Tahoma fed" = true
+"Tahoma đậm" = true
+"Tahoma Έντονα" = true
+"Tahoma Полужирный" = true
+"Tahoma-Bold" = true
+"Tempus Sans ITC" = true
+"TempusSansITC" = true
+"Times New Roman" = true
+"Times New Roman Bold" = true
+"Times New Roman Bold Italic" = true
+"Times New Roman Corsivo" = true
+"Times New Roman Cursief" = true
+"Times New Roman Cursiva" = true
+"Times New Roman Dőlt" = true
+"Times New Roman Etzana" = true
+"Times New Roman Fet" = true
+"Times New Roman Fet Kursiv" = true
+"Times New Roman Fett" = true
+"Times New Roman Fett Kursiv" = true
+"Times New Roman Félkövér" = true
+"Times New Roman Félkövér dőlt" = true
+"Times New Roman Gras" = true
+"Times New Roman Gras Italique" = true
+"Times New Roman Grassetto" = true
+"Times New Roman Grassetto Corsivo" = true
+"Times New Roman Halvfet" = true
+"Times New Roman Halvfet Kursiv" = true
+"Times New Roman Italic" = true
+"Times New Roman Italique" = true
+"Times New Roman Itálico" = true
+"Times New Roman Kalın" = true
+"Times New Roman Kalın İtalik" = true
+"Times New Roman Krepko" = true
+"Times New Roman Krepko poševno" = true
+"Times New Roman Kursiv" = true
+"Times New Roman Kursivoitu" = true
+"Times New Roman Kurzíva" = true
+"Times New Roman Lihavoitu" = true
+"Times New Roman Lihavoitu Kursivoi" = true
+"Times New Roman Lodi etzana" = true
+"Times New Roman Lodia" = true
+"Times New Roman Negreta" = true
+"Times New Roman Negreta cursiva" = true
+"Times New Roman Negrita" = true
+"Times New Roman Negrita Cursiva" = true
+"Times New Roman Negrito" = true
+"Times New Roman Negrito Itálico" = true
+"Times New Roman Pogrubiona" = true
+"Times New Roman Pogrubiona kursywa" = true
+"Times New Roman Poševno" = true
+"Times New Roman Tučná kurzíva" = true
+"Times New Roman Tučné" = true
+"Times New Roman Vet" = true
+"Times New Roman Vet Cursief" = true
+"Times New Roman fed" = true
+"Times New Roman fed kursiv" = true
+"Times New Roman kursywa" = true
+"Times New Roman nghiêng" = true
+"Times New Roman nghiêng đậm" = true
+"Times New Roman tučné kurzíva" = true
+"Times New Roman đậm" = true
+"Times New Roman İtalik" = true
+"Times New Roman Έντονα" = true
+"Times New Roman Έντονα Πλάγια" = true
+"Times New Roman Πλάγια" = true
+"Times New Roman Курсив" = true
+"Times New Roman Полужирный" = true
+"Times New Roman Полужирный Курсив" = true
+"TimesNewRomanPS-BoldItalicMT" = true
+"TimesNewRomanPS-BoldMT" = true
+"TimesNewRomanPS-ItalicMT" = true
+"TimesNewRomanPSMT" = true
+"Traditional Arabic" = true
+"Traditional Arabic Bold" = true
+"Traditional Arabic Fet" = true
+"Traditional Arabic Fett" = true
+"Traditional Arabic Félkövér" = true
+"Traditional Arabic Gras" = true
+"Traditional Arabic Grassetto" = true
+"Traditional Arabic Halvfet" = true
+"Traditional Arabic Kalın" = true
+"Traditional Arabic Krepko" = true
+"Traditional Arabic Lihavoitu" = true
+"Traditional Arabic Lodia" = true
+"Traditional Arabic Negreta" = true
+"Traditional Arabic Negrita" = true
+"Traditional Arabic Negrito" = true
+"Traditional Arabic Pogrubiony" = true
+"Traditional Arabic Tučné" = true
+"Traditional Arabic Vet" = true
+"Traditional Arabic fed" = true
+"Traditional Arabic Έντονα" = true
+"Traditional Arabic Полужирный" = true
+"TraditionalArabic" = true
+"TraditionalArabic-Bold" = true
+"Trebuchet MS" = true
+"Trebuchet MS Bold" = true
+"Trebuchet MS Bold Italic" = true
+"Trebuchet MS Corsivo" = true
+"Trebuchet MS Cursief" = true
+"Trebuchet MS Cursiva" = true
+"Trebuchet MS Dőlt" = true
+"Trebuchet MS Etzana" = true
+"Trebuchet MS Fet" = true
+"Trebuchet MS Fet Kursiv" = true
+"Trebuchet MS Fett" = true
+"Trebuchet MS Fett Kursiv" = true
+"Trebuchet MS Félkövér" = true
+"Trebuchet MS Félkövér dőlt" = true
+"Trebuchet MS Gras" = true
+"Trebuchet MS Gras Italique" = true
+"Trebuchet MS Grassetto" = true
+"Trebuchet MS Grassetto Corsivo" = true
+"Trebuchet MS Halvfet" = true
+"Trebuchet MS Halvfet Kursiv" = true
+"Trebuchet MS Italic" = true
+"Trebuchet MS Italique" = true
+"Trebuchet MS Itálico" = true
+"Trebuchet MS Kalın" = true
+"Trebuchet MS Kalın İtalik" = true
+"Trebuchet MS Krepko" = true
+"Trebuchet MS Krepko poševno" = true
+"Trebuchet MS Kursiv" = true
+"Trebuchet MS Kursivoitu" = true
+"Trebuchet MS Kursywa" = true
+"Trebuchet MS Kurzíva" = true
+"Trebuchet MS Lihavoitu" = true
+"Trebuchet MS Lihavoitu Kursivoi" = true
+"Trebuchet MS Lodi etzana" = true
+"Trebuchet MS Lodia" = true
+"Trebuchet MS Negreta" = true
+"Trebuchet MS Negreta cursiva" = true
+"Trebuchet MS Negrita" = true
+"Trebuchet MS Negrita Cursiva" = true
+"Trebuchet MS Negrito" = true
+"Trebuchet MS Negrito Itálico" = true
+"Trebuchet MS Pogrubiona kursywa" = true
+"Trebuchet MS Pogrubiony" = true
+"Trebuchet MS Poševno" = true
+"Trebuchet MS Tučná kurzíva" = true
+"Trebuchet MS Tučné" = true
+"Trebuchet MS Vet" = true
+"Trebuchet MS Vet Cursief" = true
+"Trebuchet MS fed" = true
+"Trebuchet MS fed kursiv" = true
+"Trebuchet MS tučné kurzíva" = true
+"Trebuchet MS İtalik" = true
+"Trebuchet MS Έντονα" = true
+"Trebuchet MS Έντονα Πλάγια" = true
+"Trebuchet MS Πλάγια" = true
+"Trebuchet MS Курсив" = true
+"Trebuchet MS Полужирный" = true
+"Trebuchet MS Полужирный Курсив" = true
+"Trebuchet-BoldItalic" = true
+"TrebuchetMS" = true
+"TrebuchetMS-Bold" = true
+"TrebuchetMS-Italic" = true
+"Tw Cen MT" = true
+"Tw Cen MT Bold" = true
+"Tw Cen MT Bold Italic" = true
+"Tw Cen MT Condensed" = true
+"Tw Cen MT Condensed Bold" = true
+"Tw Cen MT Condensed Extra Bold" = true
+"Tw Cen MT Condensed Fet" = true
+"Tw Cen MT Condensed Fett" = true
+"Tw Cen MT Condensed Félkövér" = true
+"Tw Cen MT Condensed Gras" = true
+"Tw Cen MT Condensed Grassetto" = true
+"Tw Cen MT Condensed Halvfet" = true
+"Tw Cen MT Condensed Kalın" = true
+"Tw Cen MT Condensed Krepko" = true
+"Tw Cen MT Condensed Lihavoitu" = true
+"Tw Cen MT Condensed Lodia" = true
+"Tw Cen MT Condensed Negreta" = true
+"Tw Cen MT Condensed Negrita" = true
+"Tw Cen MT Condensed Negrito" = true
+"Tw Cen MT Condensed Pogrubiony" = true
+"Tw Cen MT Condensed Tučné" = true
+"Tw Cen MT Condensed Vet" = true
+"Tw Cen MT Condensed fed" = true
+"Tw Cen MT Condensed Έντονα" = true
+"Tw Cen MT Condensed Полужирный" = true
+"Tw Cen MT Corsivo" = true
+"Tw Cen MT Cursief" = true
+"Tw Cen MT Cursiva" = true
+"Tw Cen MT Dőlt" = true
+"Tw Cen MT Etzana" = true
+"Tw Cen MT Fet" = true
+"Tw Cen MT Fet Kursiv" = true
+"Tw Cen MT Fett" = true
+"Tw Cen MT Fett Kursiv" = true
+"Tw Cen MT Félkövér" = true
+"Tw Cen MT Félkövér dőlt" = true
+"Tw Cen MT Gras" = true
+"Tw Cen MT Gras Italique" = true
+"Tw Cen MT Grassetto" = true
+"Tw Cen MT Grassetto Corsivo" = true
+"Tw Cen MT Halvfet" = true
+"Tw Cen MT Halvfet Kursiv" = true
+"Tw Cen MT Italic" = true
+"Tw Cen MT Italique" = true
+"Tw Cen MT Itálico" = true
+"Tw Cen MT Kalın" = true
+"Tw Cen MT Kalın İtalik" = true
+"Tw Cen MT Krepko" = true
+"Tw Cen MT Krepko poševno" = true
+"Tw Cen MT Kursiv" = true
+"Tw Cen MT Kursivoitu" = true
+"Tw Cen MT Kursywa" = true
+"Tw Cen MT Kurzíva" = true
+"Tw Cen MT Lihavoitu" = true
+"Tw Cen MT Lihavoitu Kursivoi" = true
+"Tw Cen MT Lodi etzana" = true
+"Tw Cen MT Lodia" = true
+"Tw Cen MT Negreta" = true
+"Tw Cen MT Negreta cursiva" = true
+"Tw Cen MT Negrita" = true
+"Tw Cen MT Negrita Cursiva" = true
+"Tw Cen MT Negrito" = true
+"Tw Cen MT Negrito Itálico" = true
+"Tw Cen MT Pogrubiona kursywa" = true
+"Tw Cen MT Pogrubiony" = true
+"Tw Cen MT Poševno" = true
+"Tw Cen MT Tučné" = true
+"Tw Cen MT Tučné kurzíva" = true
+"Tw Cen MT Vet" = true
+"Tw Cen MT Vet Cursief" = true
+"Tw Cen MT fed" = true
+"Tw Cen MT fed kursiv" = true
+"Tw Cen MT İtalik" = true
+"Tw Cen MT Έντονα" = true
+"Tw Cen MT Έντονα Πλάγια" = true
+"Tw Cen MT Πλάγια" = true
+"Tw Cen MT Курсив" = true
+"Tw Cen MT Полужирный" = true
+"Tw Cen MT Полужирный Курсив" = true
+"TwCenMT-Bold" = true
+"TwCenMT-BoldItalic" = true
+"TwCenMT-Condensed" = true
+"TwCenMT-CondensedBold" = true
+"TwCenMT-CondensedExtraBold" = true
+"TwCenMT-Italic" = true
+"TwCenMT-Regular" = true
+"UD Digi Kyokasho N-R" = true
+"UD Digi Kyokasho NK-R" = true
+"UD Digi Kyokasho NP-R" = true
+"UD デジタル 教科書体 N-R" = true
+"UD デジタル 教科書体 NK-R" = true
+"UD デジタル 教科書体 NP-R" = true
+"UDDigiKyokashoN-R" = true
+"UDDigiKyokashoNK-R" = true
+"UDDigiKyokashoNP-R" = true
+"Ubuntu" = true
+"Ubuntu Bold" = true
+"Ubuntu Italic" = true
+"Ubuntu Light" = true
+"Ubuntu Light Italic" = true
+"Ubuntu Regular" = true
+"Ubuntu-Bold" = true
+"Ubuntu-Italic" = true
+"Ubuntu-Light" = true
+"Ubuntu-LightItalic" = true
+"Ubuntu-Regular" = true
+"Univers" = true
+"Univers Bold" = true
+"Univers-Bold" = true
+"Varela Round" = true
+"Varela Round Regular" = true
+"VarelaRound-Regular" = true
+"Verdana" = true
+"Verdana Bold" = true
+"Verdana Bold Italic" = true
+"Verdana Corsivo" = true
+"Verdana Cursief" = true
+"Verdana Cursiva" = true
+"Verdana Dőlt" = true
+"Verdana Etzana" = true
+"Verdana Fet" = true
+"Verdana Fet Kursiv" = true
+"Verdana Fett" = true
+"Verdana Fett Kursiv" = true
+"Verdana Félkövér" = true
+"Verdana Félkövér dőlt" = true
+"Verdana Gras" = true
+"Verdana Gras Italique" = true
+"Verdana Grassetto" = true
+"Verdana Grassetto Corsivo" = true
+"Verdana Halvfet" = true
+"Verdana Halvfet Kursiv" = true
+"Verdana Italic" = true
+"Verdana Italique" = true
+"Verdana Itálico" = true
+"Verdana Kalın" = true
+"Verdana Kalın İtalik" = true
+"Verdana Krepko" = true
+"Verdana Krepko poševno" = true
+"Verdana Kursiv" = true
+"Verdana Kursivoitu" = true
+"Verdana Kursywa" = true
+"Verdana Kurzíva" = true
+"Verdana Lihavoitu" = true
+"Verdana Lihavoitu Kursivoi" = true
+"Verdana Lodi etzana" = true
+"Verdana Lodia" = true
+"Verdana Negreta" = true
+"Verdana Negreta cursiva" = true
+"Verdana Negrita" = true
+"Verdana Negrita Cursiva" = true
+"Verdana Negrito" = true
+"Verdana Negrito Itálico" = true
+"Verdana Pogrubiona kursywa" = true
+"Verdana Pogrubiony" = true
+"Verdana Poševno" = true
+"Verdana Tučná kurzíva" = true
+"Verdana Tučné" = true
+"Verdana Vet" = true
+"Verdana Vet Cursief" = true
+"Verdana fed" = true
+"Verdana fed kursiv" = true
+"Verdana tučné kurzíva" = true
+"Verdana İtalik" = true
+"Verdana Έντονα" = true
+"Verdana Έντονα Πλάγια" = true
+"Verdana Πλάγια" = true
+"Verdana Курсив" = true
+"Verdana Полужирный" = true
+"Verdana Полужирный Курсив" = true
+"Verdana-Bold" = true
+"Verdana-BoldItalic" = true
+"Verdana-Italic" = true
+"Viner Hand ITC" = true
+"VinerHandITC" = true
+"Vivaldi" = true
+"Vivaldi Corsivo" = true
+"Vivaldi Cursief" = true
+"Vivaldi Cursiva" = true
+"Vivaldi Dőlt" = true
+"Vivaldi Etzana" = true
+"Vivaldi Italic" = true
+"Vivaldi Italique" = true
+"Vivaldi Itálico" = true
+"Vivaldi Kursiv" = true
+"Vivaldi Kursivoitu" = true
+"Vivaldi Kursywa" = true
+"Vivaldi Kurzíva" = true
+"Vivaldi Poševno" = true
+"Vivaldi İtalik" = true
+"Vivaldi Πλάγια" = true
+"Vivaldi Курсив" = true
+"Vivaldii" = true
+"Vladimir Script" = true
+"VladimirScript" = true
+"Webdings" = true
+"Wide Latin" = true
+"Wingdings" = true
+"Wingdings 2" = true
+"Wingdings 3" = true
+"Wingdings-Regular" = true
+"Wingdings2" = true
+"Wingdings3" = true
+"Work Sans" = true
+"Work Sans Bold" = true
+"Work Sans Regular" = true
+"WorkSans-Bold" = true
+"WorkSans-Regular" = true
+"YouYuan" = true
+"Yu Gothic" = true
+"Yu Gothic Bold" = true
+"Yu Gothic Light" = true
+"Yu Gothic Medium" = true
+"Yu Gothic Regular" = true
+"Yu Gothic UI" = true
+"Yu Gothic UI Bold" = true
+"Yu Gothic UI Light" = true
+"Yu Gothic UI Regular" = true
+"Yu Gothic UI Semibold" = true
+"Yu Gothic UI Semilight" = true
+"Yu Mincho" = true
+"Yu Mincho Regular" = true
+"YuGothic-Bold" = true
+"YuGothic-Light" = true
+"YuGothic-Medium" = true
+"YuGothic-Regular" = true
+"YuGothicUI-Bold" = true
+"YuGothicUI-Light" = true
+"YuGothicUI-Regular" = true
+"YuGothicUI-Semibold" = true
+"YuGothicUI-Semilight" = true
+"YuMincho-Regular" = true
+"メイリオ" = true
+"メイリオ ボールド" = true
+"仿宋" = true
+"华文中宋" = true
+"华文仿宋" = true
+"华文宋体" = true
+"华文彩云" = true
+"华文新魏" = true
+"华文楷体" = true
+"华文琥珀" = true
+"华文细黑" = true
+"华文行楷" = true
+"华文隶书" = true
+"宋体" = true
+"幼圆" = true
+"微軟正黑體" = true
+"微軟正黑體 Bold" = true
+"微軟正黑體 Light" = true
+"微软雅黑" = true
+"微软雅黑 Bold" = true
+"微软雅黑 Light" = true
+"新宋体" = true
+"新細明體" = true
+"新細明體-ExtB" = true
+"方正姚体" = true
+"方正舒体" = true
+"楷体" = true
+"游ゴシック" = true
+"游ゴシック Bold" = true
+"游ゴシック Light" = true
+"游ゴシック Medium" = true
+"游ゴシック Regular" = true
+"游明朝" = true
+"游明朝 Regular" = true
+"等线" = true
+"等线 Bold" = true
+"細明體" = true
+"細明體-ExtB" = true
+"細明體_HKSCS-ExtB" = true
+"細明體_MSCS-ExtB" = true
+"隶书" = true
+"黑体" = true
+"굴림" = true
+"굴림체" = true
+"돋움" = true
+"맑은 고딕" = true
+"맑은 고딕 Bold" = true
+"맑은 고딕 Semilight" = true
+"바탕" = true
+"ＭＳ ゴシック" = true
+"ＭＳ 明朝" = true
+"ＭＳ Ｐゴシック" = true
+"ＭＳ Ｐ明朝" = true
+"ＳＴＦａｎｇｓｏｎｇ" = true
+"ＳＴＨｕｐｏ" = true
+"ＳＴＫａｉｔｉ" = true
+"ＳＴＬｉｔｉ" = true
+"ＳＴＳｏｎｇ" = true
+"ＳＴＸｉｈｅｉ" = true
+"ＳＴＸｉｎｇｋａｉ" = true
+"ＳＴＸｉｎｗｅｉ" = true
+"ＳＴＺｈｏｎｇｓｏｎｇ" = true
+
+[metafile_faces."0"]
+faces = [
+    "Arial",
+    "Courier New",
+    "Arial",
+    "Times New Roman",
+    "Consolas",
+    "Times New Roman",
+    "Arial",
+    "Courier New",
+    "Arial",
+    "Courier New",
+    "Courier New",
+    "Arial",
+    "Arial",
+    "Courier New",
+    "Arial",
+    "Arial",
+    "Courier New",
+    "Arial",
+]
+
+[metafile_faces."1"]
+faces = [
+    "Arial",
+    "Courier New",
+    "Arial",
+    "Times New Roman",
+    "Consolas",
+    "Times New Roman",
+    "Arial",
+    "Courier New",
+    "Arial",
+    "Courier New",
+    "Courier New",
+    "Arial",
+    "Arial",
+    "Courier New",
+    "Arial",
+    "Arial",
+    "Courier New",
+    "Arial",
+]
+
+[metafile_faces."128"]
+faces = [
+    "MS PGothic",
+    "MS Gothic",
+    "MS PGothic",
+    "MingLiU-ExtB",
+    "MS Gothic",
+    "MingLiU-ExtB",
+    "MS PGothic",
+    "MS Gothic",
+    "MS PGothic",
+    "MS Gothic",
+    "MS Gothic",
+    "MS PGothic",
+    "MS PGothic",
+    "MS Gothic",
+    "MS PGothic",
+    "MS PGothic",
+    "MS Gothic",
+    "MS PGothic",
+]
+
+[metafile_faces."129"]
+faces = [
+    "Ebrima",
+    "MS Gothic",
+    "Ebrima",
+    "MingLiU-ExtB",
+    "MS Gothic",
+    "MingLiU-ExtB",
+    "Gadugi",
+    "MS Gothic",
+    "Gadugi",
+    "MS Gothic",
+    "MS Gothic",
+    "MS Gothic",
+    "Ebrima",
+    "MS Gothic",
+    "Ebrima",
+    "Ebrima",
+    "MS Gothic",
+    "Ebrima",
+]
+
+[metafile_faces."134"]
+faces = [
+    "SimSun",
+    "NSimSun",
+    "SimSun",
+    "MingLiU-ExtB",
+    "MS Gothic",
+    "MingLiU-ExtB",
+    "SimSun",
+    "NSimSun",
+    "SimSun",
+    "NSimSun",
+    "NSimSun",
+    "SimSun",
+    "SimSun",
+    "NSimSun",
+    "SimSun",
+    "SimSun",
+    "NSimSun",
+    "SimSun",
+]
+
+[metafile_faces."136"]
+faces = [
+    "Ebrima",
+    "MS Gothic",
+    "Ebrima",
+    "MingLiU-ExtB",
+    "MS Gothic",
+    "MingLiU-ExtB",
+    "Gadugi",
+    "MS Gothic",
+    "Gadugi",
+    "MS Gothic",
+    "MS Gothic",
+    "MS Gothic",
+    "Ebrima",
+    "MS Gothic",
+    "Ebrima",
+    "Ebrima",
+    "MS Gothic",
+    "Ebrima",
+]
+
+[metafile_faces."161"]
+faces = [
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Times New Roman",
+    "Consolas",
+    "Times New Roman",
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+    "Segoe Script",
+    "Consolas",
+    "Segoe Script",
+    "Gabriola",
+    "Consolas",
+    "Gabriola",
+]
+
+[metafile_faces."162"]
+faces = [
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Times New Roman",
+    "Consolas",
+    "Times New Roman",
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+    "Segoe Script",
+    "Consolas",
+    "Segoe Script",
+    "Gabriola",
+    "Consolas",
+    "Gabriola",
+]
+
+[metafile_faces."177"]
+faces = [
+    "Arial",
+    "Courier New",
+    "Arial",
+    "Times New Roman",
+    "Courier New",
+    "Times New Roman",
+    "Arial",
+    "Courier New",
+    "Arial",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+    "Ebrima",
+    "Courier New",
+    "Ebrima",
+    "Ebrima",
+    "Courier New",
+    "Ebrima",
+]
+
+[metafile_faces."178"]
+faces = [
+    "Arial",
+    "Courier New",
+    "Arial",
+    "Times New Roman",
+    "Courier New",
+    "Times New Roman",
+    "Arial",
+    "Courier New",
+    "Arial",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+    "Ebrima",
+    "Courier New",
+    "Ebrima",
+    "Ebrima",
+    "Courier New",
+    "Ebrima",
+]
+
+[metafile_faces."186"]
+faces = [
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Times New Roman",
+    "Consolas",
+    "Times New Roman",
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+    "Segoe Script",
+    "Consolas",
+    "Segoe Script",
+    "Gabriola",
+    "Consolas",
+    "Gabriola",
+]
+
+[metafile_faces."2"]
+faces = [
+    "Wingdings",
+    "Symbol",
+    "Wingdings",
+    "Symbol",
+    "Symbol",
+    "Symbol",
+    "Wingdings",
+    "Wingdings",
+    "Wingdings",
+    "Wingdings",
+    "Wingdings",
+    "Wingdings",
+    "Wingdings",
+    "Wingdings",
+    "Wingdings",
+    "Wingdings",
+    "Wingdings",
+    "Wingdings",
+]
+
+[metafile_faces."204"]
+faces = [
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Times New Roman",
+    "Consolas",
+    "Times New Roman",
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+    "Segoe Script",
+    "Consolas",
+    "Segoe Script",
+    "Gabriola",
+    "Consolas",
+    "Gabriola",
+]
+
+[metafile_faces."222"]
+faces = [
+    "Leelawadee UI",
+    "SimSun-ExtB",
+    "Leelawadee UI",
+    "MingLiU-ExtB",
+    "SimSun-ExtB",
+    "MingLiU-ExtB",
+    "Leelawadee UI",
+    "SimSun-ExtB",
+    "Leelawadee UI",
+    "SimSun-ExtB",
+    "SimSun-ExtB",
+    "SimSun-ExtB",
+    "Segoe UI Variable Small",
+    "SimSun-ExtB",
+    "Segoe UI Variable Small",
+    "Segoe UI Variable Small",
+    "SimSun-ExtB",
+    "Segoe UI Variable Small",
+]
+
+[metafile_faces."238"]
+faces = [
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Times New Roman",
+    "Consolas",
+    "Times New Roman",
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+    "Segoe Script",
+    "Consolas",
+    "Segoe Script",
+    "Gabriola",
+    "Consolas",
+    "Gabriola",
+]
+
+[metafile_faces."255"]
+faces = [
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Times New Roman",
+    "Consolas",
+    "Times New Roman",
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+    "Mistral",
+    "Consolas",
+    "Mistral",
+    "Ebrima",
+    "Consolas",
+    "Ebrima",
+]
+
+[metafile_faces."77"]
+faces = [
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Times New Roman",
+    "Consolas",
+    "Times New Roman",
+    "Arial",
+    "Consolas",
+    "Arial",
+    "Courier New",
+    "Courier New",
+    "Courier New",
+    "Segoe Script",
+    "Consolas",
+    "Segoe Script",
+    "Gabriola",
+    "Consolas",
+    "Gabriola",
+]
+
+[mapper_names]
+"8514oem" = true
+"Arabic Transparent" = true
+"Arabic Transparent Bold" = true
+"Arial Baltic" = true
+"Arial CE" = true
+"Arial CYR" = true
+"Arial Greek" = true
+"Arial TUR" = true
+"Bahnschrift Condensed" = true
+"Bahnschrift Light" = true
+"Bahnschrift Light Condensed" = true
+"Bahnschrift Light SemiCondensed" = true
+"Bahnschrift SemiBold" = true
+"Bahnschrift SemiBold Condensed" = true
+"Bahnschrift SemiBold SemiConden" = true
+"Bahnschrift SemiCondensed" = true
+"Bahnschrift SemiLight" = true
+"Bahnschrift SemiLight Condensed" = true
+"Bahnschrift SemiLight SemiConde" = true
+"Cascadia Code" = true
+"Cascadia Code ExtraLight" = true
+"Cascadia Code Light" = true
+"Cascadia Code SemiBold" = true
+"Cascadia Code SemiLight" = true
+"Cascadia Mono" = true
+"Cascadia Mono ExtraLight" = true
+"Cascadia Mono Light" = true
+"Cascadia Mono SemiBold" = true
+"Cascadia Mono SemiLight" = true
+"Courier" = true
+"Courier New Baltic" = true
+"Courier New CE" = true
+"Courier New CYR" = true
+"Courier New Greek" = true
+"Courier New TUR" = true
+"Fixedsys" = true
+"Helv" = true
+"Helvetica" = true
+"MS Sans Serif" = true
+"MS Serif" = true
+"MS Shell Dlg" = true
+"MS Shell Dlg 2" = true
+"Modern" = true
+"Roman" = true
+"Script" = true
+"Segoe UI Variable Display" = true
+"Segoe UI Variable Display Light" = true
+"Segoe UI Variable Display Semib" = true
+"Segoe UI Variable Display Semil" = true
+"Segoe UI Variable Small" = true
+"Segoe UI Variable Small Light" = true
+"Segoe UI Variable Small Semibol" = true
+"Segoe UI Variable Small Semilig" = true
+"Segoe UI Variable Text" = true
+"Segoe UI Variable Text Light" = true
+"Segoe UI Variable Text Semibold" = true
+"Segoe UI Variable Text Semiligh" = true
+"Sitka Banner" = true
+"Sitka Banner Semibold" = true
+"Sitka Display" = true
+"Sitka Display Semibold" = true
+"Sitka Heading" = true
+"Sitka Heading Semibold" = true
+"Sitka Small" = true
+"Sitka Small Semibold" = true
+"Sitka Subheading" = true
+"Sitka Subheading Semibold" = true
+"Sitka Text Semibold" = true
+"Small Fonts" = true
+"System" = true
+"Tahoma Armenian" = true
+"Terminal" = true
+"Times" = true
+"Times New Roman Baltic" = true
+"Times New Roman CE" = true
+"Times New Roman CYR" = true
+"Times New Roman Greek" = true
+"Times New Roman TUR" = true
+"Tms Rmn" = true
+
+[line."Cambria"]
+ascent = 960
+descent = 212
+
+[line."Helvetica"]
+ascent = 970
+descent = 230
+over_own_file = true
+
+[line."Symbol"]
+ascent = 1005
+descent = 215
+
+[line."Wingdings"]
+ascent = 850
+descent = 210
+
+[face_names."Arial Bold"]
+family = "Arial"
+style = "Bold"
+
+[face_names."Arial Bold Italic"]
+family = "Arial"
+style = "Bold Italic"
+
+[face_names."Arial Italic"]
+family = "Arial"
+style = "Italic"
+
+[face_names."Arial-BoldItalicMT"]
+family = "Arial"
+
+[face_names."Arial-BoldMT"]
+family = "Arial"
+
+[face_names."Arial-ItalicMT"]
+family = "Arial"
+
+[face_names."ArialMT"]
+family = "Arial"
+
+[face_names."Times New Roman Bold"]
+family = "Times New Roman"
+style = "Bold"
+
+[face_names."Times New Roman Bold Italic"]
+family = "Times New Roman"
+style = "Bold Italic"
+
+[face_names."Times New Roman Italic"]
+family = "Times New Roman"
+style = "Italic"
+
+[face_names."TimesNewRomanPS-BoldItalicMT"]
+family = "Times New Roman"
+
+[face_names."TimesNewRomanPS-BoldMT"]
+family = "Times New Roman"
+
+[face_names."TimesNewRomanPS-ItalicMT"]
+family = "Times New Roman"
+
+[face_names."TimesNewRomanPSMT"]
+family = "Times New Roman"
+
+[symbol_font."Symbol"]
+postscript_name = "SymbolMT"
+version = "Version 5.01"
+units_per_em = 2048
+measured_sizes = 800
+heights = [
+    [8, 8, -2],
+    [9, 9, -2],
+    [10, 10, -2],
+    [11, 11, -2],
+    [12, 12, -3],
+    [13, 13, -3],
+    [14, 14, -3],
+    [15, 15, -4],
+    [16, 16, -4],
+    [17, 17, -4],
+    [18, 18, -4],
+    [19, 19, -4],
+    [20, 20, -4],
+    [21, 22, -5],
+    [22, 22, -5],
+    [23, 23, -5],
+    [24, 24, -6],
+    [25, 25, -6],
+    [26, 26, -6],
+    [27, 27, -7],
+    [28, 28, -7],
+    [29, 30, -6],
+    [30, 30, -7],
+    [31, 31, -7],
+    [32, 32, -7],
+    [33, 33, -7],
+    [34, 34, -7],
+    [35, 35, -8],
+    [36, 36, -8],
+    [37, 38, -8],
+    [38, 38, -8],
+    [39, 39, -9],
+    [40, 40, -9],
+    [41, 41, -9],
+    [42, 42, -9],
+    [43, 43, -10],
+    [44, 44, -10],
+    [45, 46, -10],
+    [46, 47, -10],
+    [47, 47, -10],
+    [48, 48, -11],
+    [49, 49, -11],
+    [50, 50, -11],
+    [51, 51, -12],
+    [52, 52, -11],
+    [53, 54, -12],
+    [54, 55, -12],
+    [55, 55, -12],
+    [56, 56, -12],
+    [57, 57, -13],
+    [58, 58, -13],
+    [59, 59, -13],
+    [60, 60, -14],
+    [61, 62, -14],
+    [62, 63, -14],
+    [63, 64, -15],
+    [64, 64, -14],
+    [65, 65, -14],
+    [66, 66, -14],
+    [67, 67, -15],
+    [68, 68, -15],
+    [69, 70, -15],
+    [70, 71, -16],
+    [71, 72, -16],
+    [72, 72, -16],
+    [73, 73, -16],
+    [74, 74, -16],
+    [75, 75, -16],
+    [76, 76, -16],
+    [77, 78, -17],
+    [78, 79, -17],
+    [79, 80, -17],
+    [80, 81, -18],
+    [81, 81, -18],
+    [82, 82, -18],
+    [83, 83, -18],
+    [84, 84, -18],
+    [85, 86, -19],
+    [86, 87, -19],
+    [87, 88, -19],
+    [88, 89, -19],
+    [89, 89, -19],
+    [90, 90, -20],
+    [91, 91, -20],
+    [92, 92, -20],
+    [93, 94, -20],
+    [94, 95, -21],
+    [95, 96, -21],
+    [96, 97, -21],
+    [97, 97, -22],
+    [98, 98, -21],
+    [99, 99, -21],
+    [100, 100, -22],
+    [101, 102, -22],
+    [102, 103, -22],
+    [103, 104, -23],
+    [104, 105, -23],
+    [105, 106, -23],
+    [106, 106, -24],
+    [107, 107, -24],
+    [108, 108, -24],
+    [109, 110, -25],
+    [110, 111, -24],
+    [111, 112, -24],
+    [112, 113, -25],
+    [113, 114, -25],
+    [114, 114, -25],
+    [115, 115, -25],
+    [116, 116, -25],
+    [117, 118, -26],
+    [118, 119, -26],
+    [119, 120, -26],
+    [120, 121, -26],
+    [121, 122, -26],
+    [122, 123, -27],
+    [123, 123, -27],
+    [124, 124, -27],
+    [125, 126, -27],
+    [126, 127, -27],
+    [127, 128, -28],
+    [128, 129, -28],
+    [129, 130, -28],
+    [130, 131, -29],
+    [131, 131, -29],
+    [132, 132, -29],
+    [133, 134, -29],
+    [134, 135, -29],
+    [135, 136, -29],
+    [136, 137, -30],
+    [137, 138, -30],
+    [138, 139, -30],
+    [139, 139, -31],
+    [140, 140, -31],
+    [141, 141, -31],
+    [142, 143, -32],
+    [143, 144, -32],
+    [144, 145, -31],
+    [145, 146, -32],
+    [146, 147, -32],
+    [147, 148, -32],
+    [148, 148, -33],
+    [149, 149, -33],
+    [150, 151, -33],
+    [151, 152, -34],
+    [152, 153, -34],
+    [153, 154, -34],
+    [154, 155, -34],
+    [155, 156, -35],
+    [156, 156, -34],
+    [157, 157, -35],
+    [158, 159, -34],
+    [159, 160, -35],
+    [160, 161, -35],
+    [161, 162, -35],
+    [162, 163, -36],
+    [163, 164, -36],
+    [164, 165, -36],
+    [165, 165, -36],
+    [166, 167, -36],
+    [167, 168, -36],
+    [168, 169, -36],
+    [169, 170, -37],
+    [170, 171, -37],
+    [171, 172, -38],
+    [172, 173, -37],
+    [173, 173, -38],
+    [174, 175, -38],
+    [175, 176, -38],
+    [176, 177, -39],
+    [177, 178, -39],
+    [178, 179, -39],
+    [179, 180, -39],
+    [180, 181, -40],
+    [181, 182, -40],
+    [182, 183, -40],
+    [183, 184, -40],
+    [184, 185, -40],
+    [185, 186, -41],
+    [186, 187, -41],
+    [187, 188, -41],
+    [188, 189, -42],
+    [189, 190, -42],
+    [190, 191, -41],
+    [191, 192, -42],
+    [192, 193, -42],
+    [193, 194, -42],
+    [194, 195, -43],
+    [195, 196, -43],
+    [196, 197, -43],
+    [197, 198, -44],
+    [198, 199, -44],
+    [199, 200, -43],
+    [200, 201, -44],
+    [201, 202, -44],
+    [202, 203, -44],
+    [203, 204, -44],
+    [204, 205, -44],
+    [205, 206, -44],
+    [206, 208, -45],
+    [207, 208, -45],
+    [208, 209, -45],
+    [209, 210, -46],
+    [210, 211, -46],
+    [211, 212, -46],
+    [212, 213, -47],
+    [213, 214, -46],
+    [214, 216, -46],
+    [215, 216, -47],
+    [216, 217, -47],
+    [217, 218, -47],
+    [218, 219, -48],
+    [219, 220, -48],
+    [220, 221, -48],
+    [221, 222, -49],
+    [222, 224, -49],
+    [223, 225, -49],
+    [224, 225, -50],
+    [225, 226, -49],
+    [226, 227, -49],
+    [227, 228, -50],
+    [228, 229, -50],
+    [229, 230, -50],
+    [230, 232, -51],
+    [231, 233, -51],
+    [232, 233, -51],
+    [233, 234, -52],
+    [234, 235, -52],
+    [235, 236, -52],
+    [236, 237, -52],
+    [237, 238, -52],
+    [238, 240, -52],
+    [239, 241, -53],
+    [240, 242, -52],
+    [241, 242, -52],
+    [242, 243, -53],
+    [243, 244, -53],
+    [244, 245, -54],
+    [245, 246, -53],
+    [246, 248, -54],
+    [247, 249, -54],
+    [248, 250, -54],
+    [249, 250, -55],
+    [250, 251, -54],
+    [251, 252, -54],
+    [252, 253, -55],
+    [253, 254, -56],
+    [254, 256, -56],
+    [255, 257, -56],
+]
+
+[symbol_font."Symbol".metrics]
+hhea = [2059, -450, 0]
+typo = [1420, -442, 307]
+win = [2059, 450]
+use_typo_metrics = false
+average_width = 1229
+strikeout = [530, 102]
+underline = [-223, 100]
+subscript = [1434, 1331, 0, 293]
+superscript = [1434, 1331, 0, 928]
+east_asian = false
+panose = [5, 5, 1, 2, 1, 7, 6, 2, 5, 7]
+
+[symbol_font."Symbol".advance]
+F020 = 512
+F021 = 682
+F022 = 1460
+F023 = 1024
+F024 = 1124
+F025 = 1706
+F026 = 1593
+F027 = 899
+F028 = 682
+F029 = 682
+F02A = 1024
+F02B = 1124
+F02C = 512
+F02D = 1124
+F02E = 512
+F02F = 569
+F030 = 1024
+F031 = 1024
+F032 = 1024
+F033 = 1024
+F034 = 1024
+F035 = 1024
+F036 = 1024
+F037 = 1024
+F038 = 1024
+F039 = 1024
+F03A = 569
+F03B = 569
+F03C = 1124
+F03D = 1124
+F03E = 1124
+F03F = 909
+F040 = 1124
+F041 = 1479
+F042 = 1366
+F043 = 1479
+F044 = 1253
+F045 = 1251
+F046 = 1563
+F047 = 1235
+F048 = 1479
+F049 = 682
+F04A = 1292
+F04B = 1479
+F04C = 1405
+F04D = 1821
+F04E = 1479
+F04F = 1479
+F050 = 1573
+F051 = 1518
+F052 = 1139
+F053 = 1212
+F054 = 1251
+F055 = 1413
+F056 = 899
+F057 = 1573
+F058 = 1321
+F059 = 1628
+F05A = 1251
+F05B = 682
+F05C = 1767
+F05D = 682
+F05E = 1348
+F05F = 1024
+F060 = 1024
+F061 = 1292
+F062 = 1124
+F063 = 1124
+F064 = 1012
+F065 = 899
+F066 = 1067
+F067 = 842
+F068 = 1235
+F069 = 674
+F06A = 1235
+F06B = 1124
+F06C = 1124
+F06D = 1180
+F06E = 1067
+F06F = 1124
+F070 = 1124
+F071 = 1067
+F072 = 1124
+F073 = 1235
+F074 = 899
+F075 = 1180
+F076 = 1460
+F077 = 1405
+F078 = 1010
+F079 = 1405
+F07A = 1012
+F07B = 983
+F07C = 410
+F07D = 983
+F07E = 1124
+F0A1 = 1270
+F0A2 = 506
+F0A3 = 1124
+F0A4 = 342
+F0A5 = 1460
+F0A6 = 1024
+F0A7 = 1542
+F0A8 = 1542
+F0A9 = 1542
+F0AA = 1542
+F0AB = 2134
+F0AC = 2021
+F0AD = 1235
+F0AE = 2021
+F0AF = 1235
+F0B0 = 819
+F0B1 = 1124
+F0B2 = 842
+F0B3 = 1124
+F0B4 = 1124
+F0B5 = 1460
+F0B6 = 1012
+F0B7 = 942
+F0B8 = 1124
+F0B9 = 1124
+F0BA = 1124
+F0BB = 1124
+F0BC = 2048
+F0BD = 1235
+F0BE = 2048
+F0BF = 1348
+F0C0 = 1686
+F0C1 = 1405
+F0C2 = 1628
+F0C3 = 2021
+F0C4 = 1573
+F0C5 = 1573
+F0C6 = 1686
+F0C7 = 1573
+F0C8 = 1573
+F0C9 = 1460
+F0CA = 1460
+F0CB = 1460
+F0CC = 1460
+F0CD = 1460
+F0CE = 1460
+F0CF = 1460
+F0D0 = 1573
+F0D1 = 1460
+F0D2 = 1618
+F0D3 = 1618
+F0D4 = 1823
+F0D5 = 1686
+F0D6 = 1124
+F0D7 = 512
+F0D8 = 1460
+F0D9 = 1235
+F0DA = 1235
+F0DB = 2134
+F0DC = 2021
+F0DD = 1235
+F0DE = 2021
+F0DF = 1235
+F0E0 = 1012
+F0E1 = 674
+F0E2 = 1618
+F0E3 = 1618
+F0E4 = 1610
+F0E5 = 1460
+F0E6 = 786
+F0E7 = 786
+F0E8 = 786
+F0E9 = 786
+F0EA = 786
+F0EB = 786
+F0EC = 1012
+F0ED = 1012
+F0EE = 1012
+F0EF = 1012
+F0F1 = 674
+F0F2 = 561
+F0F3 = 1405
+F0F4 = 1405
+F0F5 = 1405
+F0F6 = 786
+F0F7 = 786
+F0F8 = 786
+F0F9 = 786
+F0FA = 786
+F0FB = 786
+F0FC = 1012
+F0FD = 1012
+F0FE = 1012
+missing = 1229
+
+[symbol_font."Symbol".wider]
+F021 = [
+    115, 130, 136, 145, 160, 163, 638, 641, 647, 653, 656, 659, 662, 668, 671, 677, 686, 689, 692,
+    704, 719, 725, 740, 755, 761, 770, 776,
+]
+F022 = [51, 58, 65, 72, 79, 82, 183, 190, 197, 406, 493, 695, 702, 709]
+F024 = [50, 81, 265, 777]
+F025 = [40, 46, 52, 58, 64, 70, 76, 82, 88, 94, 100, 159, 225, 656, 680, 710]
+F026 = [
+    7, 16, 25, 30, 34, 39, 43, 44, 48, 52, 61, 70, 79, 84, 88, 97, 106, 133, 151, 178, 196, 268,
+    277,
+]
+F027 = [10, 12, 304, 525, 648]
+F028 = [635, 638, 641, 644]
+F02B = [511]
+F02C = [17, 21, 25, 29, 41, 45]
+F02D = [511]
+F02F = [16, 19, 23, 160, 268, 286]
+F03A = [70, 88, 95, 124, 160, 178, 232, 250, 286, 491, 563, 671, 761]
+F03B = [52, 88, 124, 142, 160, 178, 203, 214, 239, 250, 286, 401, 437, 563, 599, 761, 779, 797]
+F03C = [296, 347]
+F03D = [511]
+F03F = [1, 366, 749]
+F040 = [8, 17, 19, 511]
+F041 = [38, 49, 56, 67, 74, 85, 89, 92, 100, 103, 114, 128, 139, 146, 150, 200, 272, 747]
+F042 = [353, 368, 380, 383]
+F043 = [20, 38, 49, 56]
+F044 = [156, 648]
+F045 = [577, 780]
+F046 = [
+    15, 20, 22, 24, 25, 28, 29, 32, 49, 50, 53, 83, 91, 108, 129, 138, 159, 163, 167, 197, 205, 222,
+    239, 243, 277, 281, 311, 319, 353, 357, 391, 395, 433, 467, 471, 505, 509, 543, 581, 657, 678,
+    695, 771, 792,
+]
+F047 = [145, 281, 412, 548, 679]
+F048 = [
+    20, 31, 42, 56, 67, 78, 92, 96, 103, 110, 121, 146, 157, 193, 200, 211, 229, 236, 247, 272, 301,
+    326, 337, 391, 409, 481, 499, 542, 553, 571, 632, 643, 686, 697, 729, 747, 765, 776, 783, 787,
+]
+F049 = [16, 647, 662, 677]
+F04A = [313, 332, 397, 481]
+F04B = [729, 747]
+F04C = [91, 126]
+F04D = [7, 14, 16, 23, 25, 42, 43, 50, 59, 78, 87, 96, 366, 456]
+F04E = [
+    13, 20, 24, 28, 31, 32, 35, 38, 39, 42, 43, 46, 49, 50, 56, 103, 110, 146, 193, 200, 254, 308,
+    344, 416, 470, 506, 686, 722, 729, 747, 776,
+]
+F04F = [92, 729, 783]
+F050 = [
+    7, 11, 16, 20, 24, 25, 29, 33, 37, 42, 67, 136, 149, 162, 205, 231, 274, 382, 412, 425, 481,
+    537, 606, 632, 662, 675, 688, 731, 744, 770,
+]
+F051 = [
+    64, 91, 95, 122, 126, 149, 153, 176, 238, 261, 319, 346, 404, 435, 489, 520, 574, 605, 632, 717,
+    748,
+]
+F052 = [26, 33, 373]
+F053 = [141, 310, 653]
+F054 = [
+    76, 89, 94, 107, 112, 125, 130, 138, 143, 148, 153, 171, 179, 189, 207, 220, 225, 243, 261, 279,
+    315, 333, 356, 374, 387, 405, 423, 428, 446, 459, 482, 500, 518, 549, 559, 577, 595, 603, 613,
+    631, 639, 649, 662, 667, 680, 703, 721, 739, 762, 780, 793, 798,
+]
+F055 = [105, 134, 163, 205, 234, 505, 521, 534, 563, 592, 605, 621, 721, 750]
+F056 = [
+    26, 42, 44, 58, 83, 99, 124, 140, 165, 181, 222, 288, 329, 345, 468, 484, 525, 566, 575, 607,
+    632, 648, 755,
+]
+F057 = [7, 11, 16, 20, 21, 24, 25, 67, 80, 343, 507, 606, 662]
+F058 = [13, 30]
+F059 = [23, 28, 32, 33, 37, 38, 47]
+F05A = [4, 762]
+F05B = [40, 638, 656, 659, 674, 686, 722, 734, 755]
+F05C = [106, 281, 485, 536]
+F05D = [
+    34, 37, 40, 638, 647, 650, 653, 659, 665, 668, 671, 674, 677, 680, 683, 704, 710, 716, 722, 725,
+    728, 755, 761, 767, 776,
+]
+F05E = [
+    8, 25, 28, 31, 34, 37, 40, 43, 46, 66, 69, 72, 75, 78, 81, 87, 145, 192, 224, 262, 265, 268,
+    303, 306, 341, 379, 382, 420, 458, 464, 578, 584, 657, 704, 736, 774, 777, 780,
+]
+F061 = [7, 53, 56, 64, 99, 137, 286, 324, 565, 649, 798]
+F062 = [19, 296]
+F063 = [296, 378]
+F064 = [23, 94, 96, 183, 434, 519, 521, 606, 608, 695]
+F065 = [10, 26, 35, 42, 51, 53, 83, 99, 566]
+F066 = [
+    45, 66, 68, 93, 112, 114, 116, 141, 164, 187, 212, 260, 281, 283, 331, 354, 448, 450, 498, 521,
+    565, 569, 592, 617, 688, 782,
+]
+F067 = [23, 40, 400, 670, 687]
+F068 = [19, 150, 218, 281, 349, 480, 548, 611, 679]
+F069 = [208, 603, 758]
+F06A = [543]
+F06B = [81]
+F06C = [
+    19, 28, 33, 35, 37, 39, 48, 50, 57, 59, 70, 81, 90, 101, 214, 296, 336, 347, 429, 480, 511, 613,
+    726,
+]
+F06D = [6, 268, 426, 780]
+F06E = [16, 18, 20, 402]
+F06F = [81, 132, 378, 593, 644]
+F070 = [70, 81, 132, 214, 316, 593, 644, 726]
+F071 = [93, 260, 569, 736]
+F072 = [50, 214, 234, 296, 316, 398, 480, 562, 644, 664, 675, 726, 746]
+F073 = [19, 218, 344, 349, 548, 679]
+F074 = [26, 28, 35, 37, 42, 58, 124, 140, 386, 607]
+F075 = [58, 65, 84, 91, 157, 452, 669]
+F076 = [
+    9, 10, 13, 16, 17, 20, 23, 24, 27, 30, 183, 298, 305, 319, 326, 392, 406, 420, 493, 594, 695,
+]
+F077 = [
+    21, 91, 107, 123, 126, 139, 161, 177, 190, 193, 212, 228, 247, 257, 260, 263, 279, 292, 298,
+    311, 314, 333, 349, 365, 419, 432, 448, 454, 470, 486, 505, 521, 537, 540, 556, 569, 572, 588,
+    591, 607, 623, 639, 655, 677, 693, 712, 763, 779, 798,
+]
+F078 = [7, 9, 19, 33, 35, 37, 80, 374, 378, 518, 520]
+F079 = [
+    21, 34, 37, 40, 53, 56, 69, 72, 75, 85, 88, 91, 104, 107, 158, 212, 247, 626, 642, 677, 744,
+    763, 779, 798,
+]
+F07A = [
+    7, 9, 11, 13, 15, 17, 19, 21, 23, 29, 33, 35, 37, 39, 41, 43, 94, 264, 266, 353, 434, 519, 527,
+    776, 778,
+]
+F07B = [
+    7, 28, 30, 78, 102, 103, 105, 107, 109, 111, 113, 115, 117, 119, 123, 125, 128, 130, 132, 134,
+    136, 138, 140, 142, 144, 146, 148, 153, 155, 157, 159, 161, 163, 165, 167, 169, 171, 173, 175,
+    178, 180, 182, 184, 186, 188, 190, 192, 194, 196, 198, 200, 203, 205, 207, 209, 211, 213, 215,
+    217, 219, 221, 223, 225, 228, 230, 232, 234, 236, 238, 240, 242, 244, 246, 248, 250, 252, 253,
+    255, 257, 259, 261, 263, 265, 267, 269, 271, 273, 275, 278, 280, 282, 284, 286, 288, 290, 292,
+    294, 296, 298, 300, 302, 303, 305, 307, 309, 311, 313, 315, 317, 319, 321, 323, 325, 327, 328,
+    330, 332, 334, 336, 338, 340, 342, 344, 346, 348, 350, 352, 353, 355, 357, 359, 361, 363, 365,
+    367, 369, 371, 373, 375, 378, 380, 382, 384, 386, 388, 390, 392, 394, 396, 398, 400, 402, 403,
+    404, 405, 407, 409, 411, 413, 415, 417, 419, 421, 423, 425, 427, 428, 430, 432, 434, 436, 438,
+    440, 442, 444, 446, 448, 450, 452, 453, 455, 457, 459, 461, 463, 465, 467, 469, 471, 473, 475,
+    477, 478, 480, 482, 484, 486, 488, 490, 492, 494, 496, 498, 503, 504, 505, 507, 509, 511, 513,
+    515, 517, 519, 521, 523, 525, 527, 528, 530, 532, 534, 536, 538, 540, 542, 544, 546, 548, 550,
+    553, 555, 557, 559, 561, 563, 565, 567, 569, 571, 573, 575, 577, 578, 580, 582, 584, 586, 588,
+    590, 592, 594, 596, 598, 600, 602, 603, 604, 605, 607, 609, 611, 613, 615, 617, 619, 621, 623,
+    625, 628, 629, 630, 632, 634, 636, 638, 640, 642, 644, 646, 648, 650, 652, 653, 654, 655, 657,
+    659, 661, 663, 665, 667, 669, 671, 673, 675, 678, 680, 682, 684, 686, 688, 690, 692, 694, 696,
+    698, 700, 703, 705, 707, 709, 711, 713, 715, 717, 719, 721, 723, 725, 728, 730, 732, 734, 736,
+    738, 740, 742, 744, 746, 748, 750, 752, 753, 755, 757, 759, 761, 763, 765, 767, 769, 771, 773,
+    775, 777, 778, 780, 782, 784, 786, 788, 790, 792, 794, 796, 798, 800,
+]
+F07C = [7, 31, 32, 42, 47, 52, 57, 62, 72, 82, 87, 92, 262, 287]
+F07D = [7, 11, 17, 53, 78, 103, 178, 203, 205, 253, 303, 328, 403, 428, 430, 478, 528, 653, 678]
+F07E = [132, 265, 593, 644, 777]
+F0A1 = [28, 41, 49, 57, 62, 91, 220, 249, 328, 436, 470, 499, 549, 599, 628, 649, 678, 728]
+F0A2 = [14, 18, 22, 26, 30, 99, 188, 277, 443, 532, 698, 787, 791]
+F0A3 = [296, 347]
+F0A4 = [26, 38, 44, 50, 374, 380, 386]
+F0A5 = [291]
+F0A7 = [
+    15, 19, 31, 35, 39, 40, 43, 44, 47, 48, 55, 67, 71, 148, 233, 241, 399, 411, 492, 662, 743, 747,
+]
+F0A8 = [
+    23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63, 67, 71, 140, 148, 156, 217, 225, 233, 237, 241, 314,
+    322, 399, 407, 476, 484, 492, 496, 553, 569, 573, 577, 581, 650, 666, 735, 751,
+]
+F0A9 = [
+    19, 23, 27, 31, 39, 51, 55, 59, 63, 67, 71, 229, 233, 241, 318, 326, 403, 407, 411, 484, 488,
+    492, 496, 569, 577, 658, 662, 743,
+]
+F0AA = [35, 39, 43, 47, 51, 55, 59, 63, 67, 71, 156, 237, 492, 747]
+F0AB = [10, 33, 34, 130, 249, 368, 511, 630]
+F0AC = [194, 421, 573, 648, 800]
+F0AD = [19, 480]
+F0B1 = [511]
+F0B2 = [91, 113, 130, 164, 181, 203, 220, 378, 490, 507, 575, 580, 597, 648, 670, 704, 721]
+F0B4 = [
+    19, 81, 101, 121, 132, 152, 163, 183, 265, 296, 378, 429, 449, 593, 613, 633, 644, 664, 675,
+    695, 777,
+]
+F0B5 = [37, 44, 89, 96, 183, 493, 695]
+F0B6 = [31, 35, 43, 94, 104, 106, 181, 606, 693]
+F0B7 = [1, 101, 351, 588, 688]
+F0B8 = [511]
+F0B9 = [
+    8, 17, 19, 28, 37, 39, 48, 50, 59, 70, 81, 163, 254, 265, 296, 429, 500, 511, 551, 562, 593,
+    675, 695, 766, 777,
+]
+F0BA = [81, 163, 429, 511, 593, 675]
+F0BB = [132, 265, 593, 644, 777]
+F0BD = [150, 480]
+F0BF = [183, 379, 695]
+F0C0 = [252, 467, 682]
+F0C1 = [21, 37, 40, 142, 247, 298, 642, 728]
+F0C2 = [8, 13, 18, 23, 28, 32, 37, 38, 47, 81, 193, 310, 344, 422, 505, 705]
+F0C3 = [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 117, 119, 345, 424, 649]
+F0C4 = [132, 149, 162, 175, 274, 287, 300, 343, 468, 481, 662, 731, 744, 800]
+F0C5 = [11, 67, 80, 136]
+F0C6 = [9, 15, 26, 37, 43, 49, 54, 60, 269, 450, 467, 682]
+F0C7 = [136, 149, 274, 731]
+F0C9 = [82, 493, 500, 594]
+F0CA = [183, 190, 197, 493, 695, 702, 709]
+F0CB = [82, 392, 594]
+F0CD = [9, 23, 30, 37, 44]
+F0CE = [291, 392]
+F0CF = [183, 392, 601, 695]
+F0D0 = [274, 399, 675, 800]
+F0D1 = [183, 392, 399, 695]
+F0D2 = [17, 55, 155, 236, 317, 436, 517, 717]
+F0D3 = [17, 55, 98, 436, 598]
+F0D4 = [
+    15, 16, 17, 18, 24, 25, 26, 33, 34, 35, 36, 42, 43, 69, 78, 87, 96, 160, 169, 187, 233, 269,
+    333, 351, 360, 415, 424, 442, 451, 506, 524,
+]
+F0D5 = [269, 286, 450, 467]
+F0D6 = [132, 163, 347, 644, 675]
+F0D8 = [82, 183, 399, 493, 594, 695]
+F0D9 = [
+    9, 14, 42, 52, 55, 57, 60, 62, 65, 67, 72, 77, 80, 82, 85, 105, 120, 125, 130, 135, 140, 145,
+    150, 213, 218, 266, 281, 344, 349, 407, 412, 480, 533, 548, 606, 611, 674, 679, 737, 800,
+]
+F0DA = [
+    9, 14, 42, 52, 57, 62, 65, 67, 72, 82, 140, 145, 193, 213, 218, 266, 271, 281, 344, 407, 412,
+    480, 533, 548, 611, 679, 732, 737, 800,
+]
+F0DB = [10, 33, 34, 130, 249, 368, 511, 630]
+F0DC = [269, 345, 572, 648, 724]
+F0DD = [19, 480]
+F0E0 = [9, 179, 266, 691, 778]
+F0E1 = [7, 10, 13, 50, 56, 59, 129, 208, 369, 612, 685, 758]
+F0E2 = [17, 55, 98, 436, 598]
+F0E3 = [17, 55, 98, 436, 598]
+F0E4 = [
+    8, 120, 129, 130, 134, 139, 143, 148, 157, 158, 167, 171, 176, 181, 185, 199, 213, 218, 227,
+    241, 316, 330, 344, 349, 358, 363, 368, 372, 377, 386, 391, 400, 405, 414, 419, 433, 447, 461,
+    475, 489, 517, 531, 545, 550, 559, 573, 578, 587, 611, 620, 676, 690, 695, 704, 709, 718, 732,
+    737, 742, 746, 751, 765, 770, 779,
+]
+F0E5 = [89, 110, 117, 124, 131, 145, 291, 392, 601]
+F0EC = [7, 351, 436, 519]
+F0ED = [264, 434, 776]
+F0EF = [13, 17, 351, 519, 527]
+F0F1 = [
+    7, 10, 13, 50, 56, 59, 129, 135, 208, 287, 290, 296, 369, 381, 445, 448, 454, 527, 606, 612,
+    679, 685, 691, 758, 761, 767,
+]
+F0F3 = [161, 454, 626, 798]
+F0F4 = [161, 454, 626, 798]
+F0F6 = [95, 749]
+F0F7 = [95, 379, 478, 749]
+F0F8 = [95, 749]
+F0FA = [95, 478, 749]
+
+[symbol_font."Symbol".narrower]
+F021 = [8, 11, 599, 614, 629]
+F022 = [47, 169, 378, 385, 681]
+F023 = [
+    15, 19, 21, 25, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40, 41, 43, 45, 47, 49, 51, 53, 57,
+    59, 63, 65, 69, 71, 73, 77, 79, 93, 99, 105, 153, 155, 159, 165, 167, 171, 175, 177, 185, 191,
+    193, 199, 201, 205, 207, 213, 221, 225, 227, 231, 233, 247, 255, 261, 269, 277, 281, 283, 287,
+    293, 295, 299, 303, 305, 313, 319, 321, 327, 329, 333, 335, 341, 349, 353, 355, 359, 361, 375,
+    383, 389, 397, 405, 409, 411, 415, 421, 423, 427, 431, 433, 441, 447, 449, 455, 457, 461, 463,
+    469, 477, 481, 483, 487, 489, 503, 511, 517, 525, 533, 537, 539, 543, 549, 551, 555, 559, 561,
+    569, 575, 577, 583, 585, 589, 591, 597, 605, 609, 611, 615, 617, 631, 639, 645, 653, 661, 665,
+    667, 671, 677, 679, 683, 687, 689, 697, 703, 705, 711, 713, 717, 719, 725, 733, 737, 739, 743,
+    745, 759, 767, 773, 781, 789, 793, 795, 799,
+]
+F024 = [
+    30, 112, 143, 174, 245, 307, 358, 389, 440, 451, 460, 491, 522, 542, 573, 584, 624, 655, 686,
+    757,
+]
+F025 = [111, 356, 374, 452, 464, 518, 530, 542, 554, 560, 572, 578, 584, 596, 608, 620, 626, 632]
+F026 = [
+    304, 331, 340, 349, 358, 367, 376, 385, 394, 421, 430, 439, 466, 475, 484, 493, 502, 511, 520,
+    529, 556, 565, 574, 601, 610, 619, 637, 646, 655, 664, 691, 736, 745, 763, 781, 790,
+]
+F027 = [17, 33, 74, 197, 279, 361, 402, 500, 623, 705, 787]
+F028 = [551, 554, 557, 560, 563, 566, 569, 572, 575, 578, 581]
+F02A = [
+    27, 31, 33, 37, 39, 41, 43, 45, 47, 49, 51, 55, 61, 63, 65, 69, 73, 77, 83, 85, 87, 91, 95, 101,
+    103, 105, 107, 109, 111, 115, 129, 137, 151, 153, 155, 159, 161, 163, 169, 171, 173, 177, 185,
+    187, 191, 207, 213, 225, 235, 253, 257, 259, 265, 275, 297, 301, 305, 313, 319, 335, 341, 353,
+    363, 381, 385, 387, 393, 403, 425, 429, 433, 441, 447, 463, 469, 481, 491, 509, 513, 515, 521,
+    531, 553, 557, 561, 569, 575, 591, 597, 609, 619, 637, 641, 643, 649, 659, 681, 685, 689, 697,
+    703, 719, 725, 737, 747, 765, 769, 771, 777, 787,
+]
+F02B = [92, 112, 327, 358, 409, 604, 624]
+F02D = [92, 112, 327, 358, 409, 604, 624]
+F02F = [304, 322, 340, 358, 448, 466, 484, 574, 592, 700, 718]
+F03A = [45, 376, 394, 466]
+F03B = [9, 13, 20, 24, 27, 31, 38, 394, 574, 772]
+F03C = [61, 112, 225, 276, 327, 573, 624, 737, 788]
+F03D = [92, 112, 327, 358, 409, 604, 624]
+F03F = [
+    8, 89, 98, 107, 116, 123, 125, 134, 143, 150, 152, 159, 168, 267, 294, 321, 339, 418, 472, 508,
+    517, 659, 668, 677, 713,
+]
+F040 = [61, 92, 112, 327, 358, 409, 604, 624]
+F041 = [
+    23, 207, 243, 279, 304, 315, 351, 387, 405, 423, 459, 477, 495, 520, 531, 567, 592, 603, 621,
+    628, 639, 675, 693, 700, 711, 736,
+]
+F042 = [392, 401, 404, 407, 416, 419, 431, 434, 446, 461, 503]
+F043 = [153, 189, 351, 387, 423, 459, 495, 549, 585, 621, 657, 693]
+F044 = [125, 277, 362, 429, 514, 666, 702, 751]
+F045 = [135, 248, 284, 320, 487, 523, 726]
+F046 = [61, 116, 302, 416, 530, 644]
+F047 = [24, 155, 286, 291, 422, 485, 558, 616, 747]
+F048 = [9, 12, 15, 18, 27, 45, 495]
+F049 = [26, 521, 536, 551, 566, 578, 581, 593, 596, 608, 611, 623, 626, 629]
+F04A = [
+    12, 15, 80, 107, 145, 153, 191, 210, 229, 237, 275, 294, 302, 321, 359, 378, 443, 508, 527, 573,
+    592, 619, 657, 665, 703, 722, 741, 749, 787,
+]
+F04B = [45, 99, 261, 351, 423, 441, 513, 531, 603, 621, 675, 693, 711]
+F04C = [
+    24, 27, 30, 110, 129, 180, 196, 215, 231, 266, 282, 301, 317, 336, 352, 355, 368, 387, 403, 438,
+    489, 524, 559, 575, 610, 661, 680, 699, 782,
+]
+F04D = [
+    122, 131, 149, 176, 194, 212, 230, 266, 275, 474, 483, 492, 501, 510, 528, 537, 546, 555, 564,
+    582, 600, 618, 627, 645,
+]
+F04E = [189, 351, 387, 441, 477, 495, 531, 585, 621, 639, 675]
+F04F = [171, 225, 351, 405, 459, 477, 513, 531, 585, 639, 657, 693, 711]
+F050 = [19, 45, 71, 261, 317, 511, 774]
+F051 = [25, 29, 203, 400, 744]
+F052 = [35, 44, 53, 62, 71, 231, 258, 409, 436, 587, 605, 614, 783]
+F053 = [16, 33, 65, 87, 136, 163, 234, 479, 577, 648, 675, 746]
+F054 = [9, 14, 32, 37, 39, 42, 45, 47, 50]
+F055 = [8, 11, 50, 63, 66, 292, 579, 608]
+F056 = [17, 90, 147, 197, 238, 361, 377, 434, 541, 664]
+F057 = [
+    110, 192, 248, 261, 291, 330, 373, 403, 429, 455, 472, 511, 524, 554, 567, 593, 666, 718, 774,
+    787,
+]
+F058 = [24, 55, 86, 117, 148, 162, 193, 224, 255, 286, 317, 348, 379, 455, 486, 517, 548, 579, 610]
+F059 = [
+    56, 61, 66, 90, 100, 105, 124, 129, 134, 139, 144, 178, 183, 251, 261, 334, 339, 412, 417, 495,
+    500, 534, 568, 578, 617, 656, 690, 695, 763, 773,
+]
+F05A = [45, 50, 63, 68, 73, 81, 86, 91, 99, 135, 230, 338, 451, 469, 672, 690]
+F05B = [
+    353, 401, 422, 449, 458, 461, 491, 497, 500, 509, 527, 533, 536, 539, 545, 548, 557, 566, 572,
+    575, 584, 587, 593, 596, 599, 602, 605, 608, 614, 620, 623, 632,
+]
+F05C = [33, 84, 113, 208, 259, 288, 412, 463, 638, 667, 689, 718]
+F05D = [497, 542, 554, 587, 590, 599, 611]
+F05E = [139, 297, 300, 651]
+F060 = [7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29]
+F061 = [42, 153, 191, 210, 237, 275, 340, 359, 424, 489, 573, 581, 592, 665, 703, 722, 749, 787]
+F062 = [10, 30, 61, 194, 245, 327, 358, 522, 542, 706, 757]
+F063 = [10, 30, 32, 34, 61, 92, 112, 460, 491, 522, 542, 573, 624]
+F064 = [
+    1, 3, 36, 92, 171, 173, 175, 177, 260, 262, 347, 424, 507, 511, 513, 596, 598, 600, 602, 604,
+    683, 685, 687, 689, 772, 774,
+]
+F065 = [
+    33, 106, 115, 197, 213, 238, 295, 311, 320, 393, 402, 418, 443, 500, 516, 541, 598, 623, 655,
+    705, 721, 746, 762, 787,
+]
+F066 = [22, 24, 26, 28, 30, 32, 34, 118, 120, 262]
+F067 = [62, 79, 96, 186, 439, 456, 473, 563, 743, 760]
+F068 = [24, 87, 92, 155, 223, 286, 354, 417, 422, 485, 553, 616, 621, 684, 747, 752]
+F069 = [35, 38, 41, 44, 47, 96, 123, 205, 278, 360, 442, 515, 597, 600, 755]
+F06A = [
+    34, 87, 92, 155, 160, 228, 233, 286, 296, 354, 359, 422, 427, 437, 485, 490, 553, 563, 616, 631,
+    689, 747, 752, 757,
+]
+F06B = [10, 21, 30, 41, 143, 194, 245, 338, 358, 409, 440, 460, 491, 542, 553, 604, 655, 706, 757]
+F06C = [
+    10, 123, 143, 145, 154, 165, 194, 236, 245, 276, 287, 327, 358, 369, 409, 460, 491, 542, 573,
+    624, 666, 677, 706, 748, 757, 788, 799,
+]
+F06D = [
+    13, 20, 27, 39, 41, 46, 48, 50, 53, 72, 79, 86, 93, 98, 100, 105, 112, 114, 131, 138, 145, 178,
+    190, 249, 282, 308, 315, 341, 348, 374, 400, 407, 433, 459, 466, 525, 551, 558, 584, 610, 624,
+    702, 761, 794,
+]
+F06E = [
+    47, 70, 95, 189, 216, 237, 308, 333, 356, 381, 404, 427, 475, 500, 523, 548, 571, 642, 665, 715,
+    784,
+]
+F06F = [194, 245, 409, 440, 460, 491, 706, 757]
+F070 = [
+    10, 21, 30, 41, 112, 143, 174, 185, 194, 205, 236, 287, 327, 338, 369, 389, 420, 471, 553, 573,
+    604, 624, 655, 686, 697, 706, 717, 748, 799,
+]
+F071 = [22, 166, 189, 308, 333, 356, 475, 642, 665, 784]
+F072 = [30, 61, 92, 112, 154, 460, 542, 624]
+F073 = [29, 87, 92, 97, 155, 160, 286, 291, 417, 485, 490, 616, 621, 747]
+F074 = [
+    8, 106, 115, 156, 213, 238, 320, 336, 352, 361, 443, 459, 475, 541, 557, 582, 623, 664, 680,
+    746, 787,
+]
+F075 = [
+    105, 131, 190, 223, 230, 249, 282, 322, 341, 374, 433, 459, 466, 492, 558, 584, 591, 610, 617,
+    643, 702, 735, 742, 761, 794,
+]
+F076 = [
+    43, 47, 54, 61, 68, 71, 75, 78, 85, 92, 99, 106, 113, 127, 134, 141, 148, 155, 169, 176, 277,
+    364, 371, 378, 458, 580, 667, 681, 688, 789,
+]
+F077 = [11, 14, 17, 24, 26, 27, 29, 30, 33, 36, 43, 46, 49, 59, 78, 266, 610]
+F078 = [
+    5, 145, 147, 149, 151, 216, 220, 224, 287, 289, 291, 293, 295, 443, 585, 587, 589, 652, 656,
+    660, 664, 729, 731, 733, 735, 737,
+]
+F079 = [
+    129, 196, 282, 301, 352, 368, 374, 387, 403, 422, 476, 489, 508, 524, 543, 559, 575, 747, 782,
+]
+F07A = [5, 169, 177, 254, 262, 343, 347, 426, 430, 507, 515, 517, 598, 600, 604, 681, 689, 766, 774]
+F07B = [41, 43, 45, 76]
+F07C = [
+    317, 322, 332, 337, 342, 347, 352, 357, 362, 367, 377, 382, 392, 402, 407, 417, 422, 432, 442,
+    447, 457, 467, 482, 487, 502, 507, 517, 527, 542, 567, 652,
+]
+F07D = [24, 176, 201, 426, 676]
+F07E = [10, 12, 30, 61, 112, 245, 358, 491, 542, 624, 757]
+F0A1 = [4, 9, 14, 17, 104, 125, 154, 233, 562, 570, 670, 749, 770, 799]
+F0A2 = [43, 265, 269, 439, 520, 524, 694, 779]
+F0A3 = [61, 112, 225, 276, 327, 573, 624, 737, 788]
+F0A5 = [169, 176, 364, 371, 378, 385, 681, 688]
+F0A6 = [
+    25, 39, 43, 47, 51, 55, 59, 63, 67, 73, 77, 81, 85, 87, 89, 91, 93, 95, 97, 99, 101, 103, 107,
+    111, 215, 343, 471, 599, 723, 727,
+]
+F0A7 = [
+    164, 245, 249, 257, 330, 342, 362, 415, 419, 423, 500, 508, 589, 593, 613, 670, 674, 686, 759,
+    767,
+]
+F0A8 = [334, 670]
+F0A9 = [83, 95, 160, 164, 180, 253, 508, 593]
+F0AA = [
+    10, 14, 160, 164, 172, 249, 253, 261, 330, 334, 342, 354, 415, 423, 435, 508, 585, 589, 670,
+    678, 690, 755, 759, 767,
+]
+F0AB = [59, 83, 154, 273, 345, 392, 416, 535, 654, 678, 726, 797]
+F0AC = [40, 115, 192, 267, 344, 419, 420, 494, 571, 646, 798, 799]
+F0AD = [24, 87, 155, 291, 354, 422, 485, 616, 689, 752]
+F0B0 = [69, 74, 79, 84, 99, 104, 114, 119, 124, 129, 149, 604, 609, 654, 674]
+F0B1 = [92, 112, 327, 358, 409, 604, 624]
+F0B2 = [28, 33, 38, 43, 45, 50, 62, 293, 332, 473]
+F0B4 = [43, 460, 491, 542]
+F0B5 = [176, 263, 284, 378, 465, 486, 573, 688, 775, 796]
+F0B6 = [
+    3, 5, 175, 250, 258, 262, 337, 341, 345, 347, 418, 426, 430, 432, 505, 509, 513, 517, 600, 604,
+    687, 762, 770, 774,
+]
+F0B7 = [23, 25, 34, 36, 38, 75, 88, 138, 288, 375, 388, 475, 488, 625, 725]
+F0B8 = [92, 112, 327, 358, 409, 604, 624]
+F0B9 = [143, 154, 409, 655]
+F0BA = [30, 112, 194, 460, 542, 624, 706]
+F0BB = [10, 12, 30, 61, 112, 245, 358, 491, 542, 624, 757]
+F0BD = [223, 228, 286, 291, 553, 558, 616, 621, 684]
+F0BF = [63, 95, 98, 142, 218, 221, 338, 417, 534, 654, 730, 733]
+F0C0 = [3, 20, 48, 59, 65, 76, 167, 218, 235, 331, 382, 433, 546, 597, 648, 761]
+F0C1 = [
+    59, 78, 81, 84, 132, 145, 196, 199, 231, 282, 285, 317, 336, 368, 371, 403, 489, 508, 559, 645,
+    699, 731, 747, 766,
+]
+F0C2 = [
+    105, 139, 144, 183, 217, 251, 261, 295, 300, 329, 378, 412, 446, 490, 500, 578, 612, 617, 651,
+    656, 695, 729, 763, 773,
+]
+F0C3 = [
+    115, 190, 266, 268, 340, 342, 344, 416, 418, 419, 420, 493, 569, 571, 645, 647, 719, 722, 791,
+    794, 796, 797, 798, 799,
+]
+F0C4 = [41, 45, 54, 58, 62, 71, 75, 84, 97, 123, 140, 373, 386, 524, 593]
+F0C5 = [330, 386, 455, 511, 524, 580, 593, 636, 649, 705, 718, 787]
+F0C6 = [
+    3, 116, 167, 184, 201, 235, 263, 308, 331, 365, 382, 399, 416, 427, 433, 478, 495, 580, 597,
+    631, 648, 676, 727, 778, 795,
+]
+F0C7 = [41, 45, 54, 58, 71, 75, 88, 192, 330, 511, 524, 636, 649, 774, 787]
+F0C8 = [41, 45, 54, 58, 71, 88]
+F0C9 = [277, 284, 378, 385, 472, 479, 789, 796]
+F0CA = [12, 19, 61, 68, 75, 155, 162, 169, 284, 371, 378, 385, 587, 667, 674, 681, 796]
+F0CB = [68, 75, 270, 378, 385, 472, 580, 587, 782]
+F0CD = [61, 68, 75]
+F0CE = [12, 19, 26, 61, 68, 75, 263, 284, 378, 385, 479, 580, 775, 796]
+F0CF = [12, 19, 26, 61, 68, 75, 169, 263, 284, 378, 385, 472, 587, 681, 775, 796]
+F0D0 = [41, 45, 54, 58, 71, 88, 192, 261, 317, 386, 442, 511, 593, 718, 787]
+F0D1 = [68, 75, 155, 284, 371, 378, 385, 580, 587, 667, 796]
+F0D2 = [74, 174, 374, 455, 536, 574, 655, 736, 774]
+F0D3 = [
+    74, 169, 174, 250, 274, 293, 355, 369, 374, 388, 393, 412, 455, 474, 493, 531, 536, 574, 593,
+    612, 636, 655, 712, 736, 755, 774,
+]
+F0D4 = [132, 196, 214, 241, 305, 487, 551, 560, 660, 733, 751, 769]
+F0D5 = [14, 20, 25, 31, 36, 42, 48, 201, 218, 235, 399, 416, 433, 580, 597, 761, 778]
+F0D6 = [30, 112, 194, 327, 409, 522, 624, 706]
+F0D7 = [
+    166, 198, 206, 214, 222, 230, 242, 250, 258, 286, 290, 294, 298, 326, 334, 342, 350, 358, 370,
+    378, 386, 414, 418, 422, 426, 454, 462, 470, 478, 486, 498, 506, 514, 542, 546, 550, 554, 582,
+    590, 598, 606, 614, 626, 634, 642, 670, 674, 678, 682, 710, 718, 726, 734, 742, 754, 762, 770,
+    798,
+]
+F0D8 = [68, 75, 169, 284, 385, 486, 580, 587, 681, 796]
+F0DA = [155, 354]
+F0DB = [59, 83, 154, 273, 345, 392, 416, 535, 654, 678, 726, 797]
+F0DC = [38, 39, 191, 267, 268, 344, 420, 496, 570, 646, 647, 723, 799]
+F0DD = [24, 87, 155, 291, 354, 422, 485, 616, 689, 752]
+F0DE = [38, 39]
+F0E0 = [76, 78, 80, 82, 84, 86, 88, 90, 92, 173, 175, 260, 262, 347, 598, 685, 687, 772, 774]
+F0E1 = [
+    44, 108, 120, 123, 126, 196, 199, 205, 269, 281, 284, 357, 360, 430, 442, 515, 518, 521, 588,
+    591, 597, 676, 749, 752, 755,
+]
+F0E2 = [
+    74, 169, 174, 250, 274, 293, 355, 369, 374, 388, 393, 412, 455, 474, 493, 531, 536, 574, 593,
+    612, 636, 655, 712, 736, 755, 774,
+]
+F0E3 = [
+    74, 169, 174, 250, 274, 293, 355, 369, 374, 388, 393, 412, 455, 474, 493, 531, 536, 574, 593,
+    612, 636, 655, 712, 736, 755, 774,
+]
+F0E4 = [
+    21, 30, 34, 35, 39, 44, 48, 49, 53, 58, 63, 67, 72, 76, 77, 81, 82, 86, 91, 96, 105, 110, 283,
+]
+F0E5 = [
+    19, 26, 33, 54, 162, 169, 176, 228, 242, 263, 277, 308, 343, 364, 371, 378, 385, 573, 580, 646,
+    674, 681, 688, 740, 754, 775, 789,
+]
+F0EC = [5, 90, 258, 347, 432, 517, 602, 770]
+F0ED = [92, 175, 262, 345, 432, 604, 687, 774]
+F0EF = [
+    5, 48, 80, 82, 88, 90, 92, 155, 163, 165, 177, 254, 258, 262, 347, 418, 432, 517, 592, 766, 770,
+    774,
+]
+F0F1 = [44, 126, 357, 597]
+F0F2 = [9, 13, 20, 31, 82, 93]
+F0F3 = [24, 59, 180, 196, 231, 352, 368, 489, 524, 661]
+F0F4 = [24, 59, 180, 196, 231, 352, 368, 489, 524, 661]
+F0F6 = [69, 155, 254, 340, 353, 439, 538, 624, 723]
+F0F7 = [82, 181, 254, 280, 353, 452, 465, 525, 624, 736]
+F0F8 = [69, 155, 254, 340, 353, 439, 538, 624, 723]
+F0FA = [69, 168, 181, 280, 439, 452, 551, 650, 710]
+
+[symbol_font."Webdings"]
+postscript_name = "Webdings"
+version = "Version 5.01"
+units_per_em = 2048
+measured_sizes = 800
+heights = [
+    [8, 11, -5],
+    [9, 11, -4],
+    [10, 12, -4],
+    [11, 13, -4],
+    [12, 13, -6],
+    [13, 13, -5],
+    [14, 15, -5],
+    [15, 15, -5],
+    [16, 15, -4],
+    [17, 16, -6],
+    [18, 16, -5],
+    [19, 18, -6],
+    [20, 19, -5],
+    [21, 19, -5],
+    [22, 20, -6],
+    [23, 20, -6],
+    [24, 20, -6],
+    [25, 22, -6],
+    [26, 22, -7],
+    [27, 23, -7],
+    [28, 24, -7],
+    [29, 24, -6],
+    [30, 25, -6],
+    [31, 26, -8],
+    [32, 26, -7],
+    [33, 27, -7],
+    [34, 27, -7],
+    [35, 29, -7],
+    [36, 30, -8],
+    [37, 31, -8],
+    [38, 32, -8],
+    [39, 32, -8],
+    [40, 33, -9],
+    [41, 35, -10],
+    [42, 35, -10],
+    [43, 36, -9],
+    [44, 36, -9],
+    [45, 36, -10],
+    [46, 38, -10],
+    [47, 38, -10],
+    [48, 39, -10],
+    [49, 40, -10],
+    [50, 40, -11],
+    [51, 41, -11],
+    [52, 42, -11],
+    [53, 43, -11],
+    [54, 43, -11],
+    [55, 45, -11],
+    [56, 45, -12],
+    [57, 46, -12],
+    [58, 47, -12],
+    [59, 47, -12],
+    [60, 49, -12],
+    [61, 50, -12],
+    [62, 50, -13],
+    [63, 51, -13],
+    [64, 52, -13],
+    [65, 52, -13],
+    [66, 54, -14],
+    [67, 54, -14],
+    [68, 55, -14],
+    [69, 56, -14],
+    [70, 56, -14],
+    [71, 57, -15],
+    [72, 58, -14],
+    [73, 58, -15],
+    [74, 59, -15],
+    [75, 60, -15],
+    [76, 61, -15],
+    [77, 62, -15],
+    [78, 63, -16],
+    [79, 63, -16],
+    [80, 64, -16],
+    [81, 65, -16],
+    [82, 66, -16],
+    [83, 66, -17],
+    [84, 67, -17],
+    [85, 68, -17],
+    [86, 69, -17],
+    [87, 70, -17],
+    [88, 70, -18],
+    [89, 71, -18],
+    [90, 72, -18],
+    [91, 73, -18],
+    [92, 74, -19],
+    [93, 74, -19],
+    [94, 75, -19],
+    [95, 76, -19],
+    [96, 77, -20],
+    [97, 78, -19],
+    [98, 78, -20],
+    [99, 79, -20],
+    [100, 81, -20],
+    [101, 81, -20],
+    [102, 83, -20],
+    [103, 83, -21],
+    [104, 83, -21],
+    [105, 86, -21],
+    [106, 86, -21],
+    [107, 86, -21],
+    [108, 87, -22],
+    [109, 87, -22],
+    [110, 90, -22],
+    [111, 90, -22],
+    [112, 90, -22],
+    [113, 91, -23],
+    [114, 91, -23],
+    [115, 92, -23],
+    [116, 93, -23],
+    [117, 94, -23],
+    [118, 94, -24],
+    [119, 95, -24],
+    [120, 96, -24],
+    [121, 98, -24],
+    [122, 98, -25],
+    [123, 99, -25],
+    [124, 99, -25],
+    [125, 100, -25],
+    [126, 101, -25],
+    [127, 102, -25],
+    [128, 103, -26],
+    [129, 103, -26],
+    [130, 104, -26],
+    [131, 105, -26],
+    [132, 106, -26],
+    [133, 106, -27],
+    [134, 108, -27],
+    [135, 109, -27],
+    [136, 110, -27],
+    [137, 110, -27],
+    [138, 110, -28],
+    [139, 112, -28],
+    [140, 112, -28],
+    [141, 113, -28],
+    [142, 114, -28],
+    [143, 114, -29],
+    [144, 115, -29],
+    [145, 116, -29],
+    [146, 117, -29],
+    [147, 118, -29],
+    [148, 118, -30],
+    [149, 120, -30],
+    [150, 120, -30],
+    [151, 121, -30],
+    [152, 122, -30],
+    [153, 122, -31],
+    [154, 124, -31],
+    [155, 124, -31],
+    [156, 125, -31],
+    [157, 126, -31],
+    [158, 126, -32],
+    [159, 127, -32],
+    [160, 128, -32],
+    [161, 129, -32],
+    [162, 130, -32],
+    [163, 130, -33],
+    [164, 131, -33],
+    [165, 133, -33],
+    [166, 133, -33],
+    [167, 134, -33],
+    [168, 134, -34],
+    [169, 135, -34],
+    [170, 136, -34],
+    [171, 137, -34],
+    [172, 138, -34],
+    [173, 138, -35],
+    [174, 139, -35],
+    [175, 142, -35],
+    [176, 142, -35],
+    [177, 142, -35],
+    [178, 144, -36],
+    [179, 144, -36],
+    [180, 145, -36],
+    [181, 145, -36],
+    [182, 146, -36],
+    [183, 148, -37],
+    [184, 148, -37],
+    [185, 149, -37],
+    [186, 149, -37],
+    [187, 150, -37],
+    [188, 152, -38],
+    [189, 152, -38],
+    [190, 152, -38],
+    [191, 153, -38],
+    [192, 154, -38],
+    [193, 155, -39],
+    [194, 155, -39],
+    [195, 156, -39],
+    [196, 157, -39],
+    [197, 158, -39],
+    [198, 159, -40],
+    [199, 159, -40],
+    [200, 160, -40],
+    [201, 161, -40],
+    [202, 162, -40],
+    [203, 164, -41],
+    [204, 164, -41],
+    [205, 164, -41],
+    [206, 165, -41],
+    [207, 166, -42],
+    [208, 167, -42],
+    [209, 168, -42],
+    [210, 168, -42],
+    [211, 169, -42],
+    [212, 170, -42],
+    [213, 171, -43],
+    [214, 171, -43],
+    [215, 172, -43],
+    [216, 173, -43],
+    [217, 174, -43],
+    [218, 174, -44],
+    [219, 175, -44],
+    [220, 176, -44],
+    [221, 177, -44],
+    [222, 178, -44],
+    [223, 178, -45],
+    [224, 179, -45],
+    [225, 180, -45],
+    [226, 181, -45],
+    [227, 182, -45],
+    [228, 182, -46],
+    [229, 183, -46],
+    [230, 184, -46],
+    [231, 185, -46],
+    [232, 188, -46],
+    [233, 188, -47],
+    [234, 189, -47],
+    [235, 189, -47],
+    [236, 189, -47],
+    [237, 191, -47],
+    [238, 191, -48],
+    [239, 191, -48],
+    [240, 192, -48],
+    [241, 193, -48],
+    [242, 194, -48],
+    [243, 194, -49],
+    [244, 195, -49],
+    [245, 197, -49],
+    [246, 197, -49],
+    [247, 199, -49],
+    [248, 199, -50],
+    [249, 199, -50],
+    [250, 200, -50],
+    [251, 201, -50],
+    [252, 202, -50],
+    [253, 202, -51],
+    [254, 203, -52],
+    [255, 204, -52],
+]
+
+[symbol_font."Webdings".metrics]
+hhea = [1638, -410, 0]
+typo = [1638, -410, 0]
+win = [1638, 410]
+use_typo_metrics = false
+average_width = 1989
+strikeout = [530, 100]
+underline = [-273, 100]
+subscript = [1230, 1230, 0, 790]
+superscript = [1230, 1230, 0, 790]
+east_asian = false
+panose = [5, 3, 1, 2, 1, 5, 9, 6, 7, 3]
+
+[symbol_font."Webdings".advance]
+F020 = 1024
+F021 = 2048
+F022 = 2048
+F023 = 2048
+F024 = 2048
+F025 = 2028
+F026 = 2048
+F027 = 2048
+F028 = 2048
+F029 = 2048
+F02A = 2048
+F02B = 2048
+F02C = 2048
+F02D = 2048
+F02E = 2048
+F02F = 2048
+F030 = 2048
+F031 = 2048
+F032 = 2048
+F033 = 2048
+F034 = 2048
+F035 = 2048
+F036 = 2048
+F037 = 2048
+F038 = 2048
+F039 = 2048
+F03A = 2048
+F03B = 2048
+F03C = 2048
+F03D = 2048
+F03E = 2048
+F03F = 2048
+F040 = 2048
+F041 = 2048
+F042 = 2048
+F043 = 2048
+F044 = 2048
+F045 = 2048
+F046 = 2048
+F047 = 2048
+F048 = 2048
+F049 = 2048
+F04A = 2048
+F04B = 2048
+F04C = 2048
+F04D = 2048
+F04E = 2048
+F04F = 2048
+F050 = 2048
+F051 = 2048
+F052 = 2048
+F053 = 2048
+F054 = 2048
+F055 = 2048
+F056 = 2048
+F057 = 1100
+F058 = 1100
+F059 = 2048
+F05A = 2048
+F05B = 2048
+F05C = 2048
+F05D = 2048
+F05E = 2048
+F05F = 2048
+F060 = 2048
+F061 = 2048
+F062 = 2048
+F063 = 2048
+F064 = 2048
+F065 = 2048
+F066 = 2048
+F067 = 2048
+F068 = 2048
+F069 = 2048
+F06A = 2048
+F06B = 2048
+F06C = 2048
+F06D = 1144
+F06E = 2048
+F06F = 2048
+F070 = 2048
+F071 = 2048
+F072 = 2048
+F073 = 2048
+F074 = 2048
+F075 = 2048
+F076 = 2048
+F077 = 2048
+F078 = 2048
+F079 = 2048
+F07A = 2048
+F07B = 2048
+F07C = 2048
+F07D = 2048
+F07E = 2048
+F080 = 2048
+F081 = 2048
+F082 = 2048
+F083 = 2048
+F084 = 2048
+F085 = 2048
+F086 = 2048
+F087 = 2048
+F088 = 2048
+F089 = 2048
+F08A = 2048
+F08B = 2048
+F08C = 2048
+F08D = 2500
+F08E = 2048
+F08F = 2048
+F090 = 2048
+F091 = 2048
+F092 = 2048
+F093 = 2048
+F094 = 2048
+F095 = 2048
+F096 = 2048
+F097 = 2048
+F098 = 2048
+F099 = 2048
+F09A = 2048
+F09B = 2048
+F09C = 2048
+F09D = 2048
+F09E = 2048
+F09F = 2048
+F0A0 = 2048
+F0A1 = 2048
+F0A2 = 2048
+F0A3 = 2048
+F0A4 = 2048
+F0A5 = 2048
+F0A6 = 2048
+F0A7 = 2048
+F0A8 = 2048
+F0A9 = 2048
+F0AA = 2048
+F0AB = 2048
+F0AC = 2048
+F0AD = 2048
+F0AE = 2048
+F0AF = 2048
+F0B0 = 2048
+F0B1 = 2048
+F0B2 = 2048
+F0B3 = 2048
+F0B4 = 2048
+F0B5 = 2048
+F0B6 = 2048
+F0B7 = 2048
+F0B8 = 2048
+F0B9 = 2048
+F0BA = 2048
+F0BB = 2048
+F0BC = 1377
+F0BD = 1377
+F0BE = 2048
+F0BF = 1726
+F0C0 = 1058
+F0C1 = 2048
+F0C2 = 2048
+F0C3 = 2048
+F0C4 = 2048
+F0C5 = 877
+F0C6 = 1240
+F0C7 = 2048
+F0C8 = 2048
+F0C9 = 2048
+F0CA = 2048
+F0CB = 1357
+F0CC = 2048
+F0CD = 2048
+F0CE = 2048
+F0CF = 2048
+F0D0 = 2048
+F0D1 = 2048
+F0D2 = 2048
+F0D3 = 2048
+F0D4 = 2048
+F0D5 = 2048
+F0D6 = 2048
+F0D7 = 2048
+F0D8 = 2048
+F0D9 = 2048
+F0DA = 2048
+F0DB = 2048
+F0DC = 2048
+F0DD = 2048
+F0DE = 2048
+F0DF = 2048
+F0E0 = 2048
+F0E1 = 2048
+F0E2 = 2048
+F0E3 = 2048
+F0E4 = 2048
+F0E5 = 2048
+F0E6 = 2048
+F0E7 = 2048
+F0E8 = 2048
+F0E9 = 2048
+F0EA = 2048
+F0EB = 2048
+F0EC = 2048
+F0ED = 2048
+F0EE = 2048
+F0EF = 2048
+F0F0 = 2048
+F0F1 = 2048
+F0F2 = 2048
+F0F3 = 2048
+F0F4 = 2048
+F0F5 = 2048
+F0F6 = 2048
+F0F7 = 2048
+F0F8 = 2048
+F0F9 = 2048
+F0FA = 2048
+F0FB = 2645
+F0FC = 2048
+F0FD = 2048
+F0FE = 2048
+F0FF = 2048
+missing = 1024
+
+[symbol_font."Wingdings"]
+postscript_name = "Wingdings-Regular"
+version = "Version 5.01"
+units_per_em = 2048
+measured_sizes = 800
+heights = [
+    [8, 7, -2],
+    [9, 8, -2],
+    [10, 9, -3],
+    [11, 10, -2],
+    [12, 11, -3],
+    [13, 12, -3],
+    [14, 12, -3],
+    [15, 13, -3],
+    [16, 14, -3],
+    [17, 15, -4],
+    [18, 16, -4],
+    [19, 17, -4],
+    [20, 18, -4],
+    [21, 19, -4],
+    [22, 20, -5],
+    [23, 21, -5],
+    [24, 21, -5],
+    [25, 22, -5],
+    [26, 23, -5],
+    [27, 24, -6],
+    [28, 25, -6],
+    [29, 26, -6],
+    [30, 27, -6],
+    [31, 28, -7],
+    [32, 29, -7],
+    [33, 29, -7],
+    [34, 30, -7],
+    [35, 31, -7],
+    [36, 32, -8],
+    [37, 33, -8],
+    [38, 34, -8],
+    [39, 35, -8],
+    [40, 36, -8],
+    [41, 37, -9],
+    [42, 37, -9],
+    [43, 38, -9],
+    [44, 39, -9],
+    [45, 40, -9],
+    [46, 41, -10],
+    [47, 42, -10],
+    [48, 43, -10],
+    [49, 44, -10],
+    [50, 45, -11],
+    [51, 45, -11],
+    [52, 46, -11],
+    [53, 47, -11],
+    [54, 48, -11],
+    [55, 49, -12],
+    [56, 50, -12],
+    [57, 51, -12],
+    [58, 52, -12],
+    [59, 53, -12],
+    [60, 54, -13],
+    [61, 54, -13],
+    [62, 55, -13],
+    [63, 56, -13],
+    [64, 57, -14],
+    [65, 58, -14],
+    [66, 59, -14],
+    [67, 60, -14],
+    [68, 61, -14],
+    [69, 62, -15],
+    [70, 62, -15],
+    [71, 63, -15],
+    [72, 64, -15],
+    [73, 65, -15],
+    [74, 66, -16],
+    [75, 67, -16],
+    [76, 68, -16],
+    [77, 70, -16],
+    [78, 70, -16],
+    [79, 70, -17],
+    [80, 71, -17],
+    [81, 72, -17],
+    [82, 73, -17],
+    [83, 74, -18],
+    [84, 75, -18],
+    [85, 76, -18],
+    [86, 77, -18],
+    [87, 78, -18],
+    [88, 78, -19],
+    [89, 79, -19],
+    [90, 80, -19],
+    [91, 81, -19],
+    [92, 82, -19],
+    [93, 83, -20],
+    [94, 84, -20],
+    [95, 85, -20],
+    [96, 86, -20],
+    [97, 86, -20],
+    [98, 87, -21],
+    [99, 88, -21],
+    [100, 89, -21],
+    [101, 90, -21],
+    [102, 91, -22],
+    [103, 92, -22],
+    [104, 93, -22],
+    [105, 94, -22],
+    [106, 95, -22],
+    [107, 95, -23],
+    [108, 96, -23],
+    [109, 97, -23],
+    [110, 98, -23],
+    [111, 99, -23],
+    [112, 100, -24],
+    [113, 101, -24],
+    [114, 102, -24],
+    [115, 103, -24],
+    [116, 103, -24],
+    [117, 104, -25],
+    [118, 105, -25],
+    [119, 106, -25],
+    [120, 107, -25],
+    [121, 108, -26],
+    [122, 109, -26],
+    [123, 110, -26],
+    [124, 111, -26],
+    [125, 111, -26],
+    [126, 112, -27],
+    [127, 113, -27],
+    [128, 114, -27],
+    [129, 115, -27],
+    [130, 116, -27],
+    [131, 117, -28],
+    [132, 118, -28],
+    [133, 119, -28],
+    [134, 119, -28],
+    [135, 120, -28],
+    [136, 121, -29],
+    [137, 122, -29],
+    [138, 123, -29],
+    [139, 124, -29],
+    [140, 125, -30],
+    [141, 126, -30],
+    [142, 127, -30],
+    [143, 128, -30],
+    [144, 128, -30],
+    [145, 129, -31],
+    [146, 130, -31],
+    [147, 131, -31],
+    [148, 133, -31],
+    [149, 133, -31],
+    [150, 134, -32],
+    [151, 135, -32],
+    [152, 136, -32],
+    [153, 136, -32],
+    [154, 137, -32],
+    [155, 138, -33],
+    [156, 139, -33],
+    [157, 140, -33],
+    [158, 141, -33],
+    [159, 142, -34],
+    [160, 143, -34],
+    [161, 144, -34],
+    [162, 144, -34],
+    [163, 145, -34],
+    [164, 146, -35],
+    [165, 147, -35],
+    [166, 148, -35],
+    [167, 149, -35],
+    [168, 150, -35],
+    [169, 151, -36],
+    [170, 152, -36],
+    [171, 152, -36],
+    [172, 153, -36],
+    [173, 156, -36],
+    [174, 156, -37],
+    [175, 157, -37],
+    [176, 158, -37],
+    [177, 159, -37],
+    [178, 160, -38],
+    [179, 161, -38],
+    [180, 162, -38],
+    [181, 163, -38],
+    [182, 164, -38],
+    [183, 165, -39],
+    [184, 165, -39],
+    [185, 166, -39],
+    [186, 167, -39],
+    [187, 168, -39],
+    [188, 169, -40],
+    [189, 170, -40],
+    [190, 171, -40],
+    [191, 172, -40],
+    [192, 173, -41],
+    [193, 174, -41],
+    [194, 174, -41],
+    [195, 175, -41],
+    [196, 176, -41],
+    [197, 177, -42],
+    [198, 178, -42],
+    [199, 179, -42],
+    [200, 180, -42],
+    [201, 181, -42],
+    [202, 182, -43],
+    [203, 182, -43],
+    [204, 183, -43],
+    [205, 184, -43],
+    [206, 185, -43],
+    [207, 186, -44],
+    [208, 187, -44],
+    [209, 188, -44],
+    [210, 189, -44],
+    [211, 190, -45],
+    [212, 191, -45],
+    [213, 191, -45],
+    [214, 192, -45],
+    [215, 193, -45],
+    [216, 194, -46],
+    [217, 195, -46],
+    [218, 196, -46],
+    [219, 198, -46],
+    [220, 198, -46],
+    [221, 199, -47],
+    [222, 200, -47],
+    [223, 200, -47],
+    [224, 201, -47],
+    [225, 202, -47],
+    [226, 203, -48],
+    [227, 204, -48],
+    [228, 205, -48],
+    [229, 206, -48],
+    [230, 207, -49],
+    [231, 208, -49],
+    [232, 209, -49],
+    [233, 209, -49],
+    [234, 210, -49],
+    [235, 211, -50],
+    [236, 212, -50],
+    [237, 213, -50],
+    [238, 214, -50],
+    [239, 215, -50],
+    [240, 216, -51],
+    [241, 217, -51],
+    [242, 218, -51],
+    [243, 218, -51],
+    [244, 219, -51],
+    [245, 220, -52],
+    [246, 221, -52],
+    [247, 222, -52],
+    [248, 223, -52],
+    [249, 224, -53],
+    [250, 225, -53],
+    [251, 226, -53],
+    [252, 227, -53],
+    [253, 227, -53],
+    [254, 228, -54],
+    [255, 229, -54],
+]
+
+[symbol_font."Wingdings".metrics]
+hhea = [1841, -432, 0]
+typo = [1579, 420, 49]
+win = [1841, 432]
+use_typo_metrics = false
+average_width = 1822
+strikeout = [800, 100]
+underline = [-200, 100]
+subscript = [1230, 1230, 0, 790]
+superscript = [1230, 1230, 0, 790]
+east_asian = false
+panose = [5, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+[symbol_font."Wingdings".advance]
+F020 = 2048
+F021 = 2110
+F022 = 2344
+F023 = 2665
+F024 = 2752
+F025 = 1830
+F026 = 2492
+F027 = 938
+F028 = 2220
+F029 = 1826
+F02A = 2319
+F02B = 2319
+F02C = 2399
+F02D = 2399
+F02E = 2951
+F02F = 2956
+F030 = 2245
+F031 = 2751
+F032 = 1431
+F033 = 1431
+F034 = 1826
+F035 = 1135
+F036 = 1233
+F037 = 2196
+F038 = 1941
+F039 = 2208
+F03A = 1924
+F03B = 1825
+F03C = 1826
+F03D = 1826
+F03E = 1825
+F03F = 1863
+F040 = 1863
+F041 = 1203
+F042 = 1624
+F043 = 1381
+F044 = 1381
+F045 = 1929
+F046 = 1929
+F047 = 1124
+F048 = 1124
+F049 = 1826
+F04A = 1727
+F04B = 1727
+F04C = 1727
+F04D = 2275
+F04E = 1352
+F04F = 1739
+F050 = 2230
+F051 = 1819
+F052 = 1803
+F053 = 1332
+F054 = 1665
+F055 = 1529
+F056 = 1529
+F057 = 1480
+F058 = 1420
+F059 = 1627
+F05A = 1813
+F05B = 1826
+F05C = 1834
+F05D = 1825
+F05E = 2368
+F05F = 2159
+F060 = 1974
+F061 = 2233
+F062 = 1927
+F063 = 1911
+F064 = 1937
+F065 = 2099
+F066 = 1902
+F067 = 2245
+F068 = 2181
+F069 = 1597
+F06A = 2150
+F06B = 2603
+F06C = 1529
+F06D = 1951
+F06E = 1529
+F06F = 1825
+F070 = 1825
+F071 = 1825
+F072 = 1825
+F073 = 937
+F074 = 1529
+F075 = 2020
+F076 = 1825
+F077 = 1183
+F078 = 2171
+F079 = 2171
+F07A = 1825
+F07B = 1826
+F07C = 1826
+F07D = 1086
+F07E = 1086
+F080 = 1826
+F081 = 1826
+F082 = 1826
+F083 = 1826
+F084 = 1826
+F085 = 1826
+F086 = 1826
+F087 = 1826
+F088 = 1826
+F089 = 1826
+F08A = 1826
+F08B = 1826
+F08C = 1826
+F08D = 1826
+F08E = 1826
+F08F = 1826
+F090 = 1826
+F091 = 1826
+F092 = 1826
+F093 = 1826
+F094 = 1826
+F095 = 1826
+F096 = 2048
+F097 = 2048
+F098 = 2048
+F099 = 2048
+F09A = 2048
+F09B = 2048
+F09C = 2048
+F09D = 2048
+F09E = 641
+F09F = 937
+F0A0 = 641
+F0A1 = 1825
+F0A2 = 1825
+F0A3 = 1825
+F0A4 = 1825
+F0A5 = 1825
+F0A6 = 1951
+F0A7 = 937
+F0A8 = 1825
+F0A9 = 1825
+F0AA = 1825
+F0AB = 1825
+F0AC = 1825
+F0AD = 1825
+F0AE = 1825
+F0AF = 1825
+F0B0 = 1825
+F0B1 = 1825
+F0B2 = 1825
+F0B3 = 1825
+F0B4 = 1825
+F0B5 = 1825
+F0B6 = 1825
+F0B7 = 1825
+F0B8 = 1825
+F0B9 = 1825
+F0BA = 1825
+F0BB = 1825
+F0BC = 1825
+F0BD = 1825
+F0BE = 1825
+F0BF = 1825
+F0C0 = 1825
+F0C1 = 1825
+F0C2 = 1825
+F0C3 = 1825
+F0C4 = 1825
+F0C5 = 1825
+F0C6 = 1825
+F0C7 = 2146
+F0C8 = 2146
+F0C9 = 2146
+F0CA = 2146
+F0CB = 2048
+F0CC = 2048
+F0CD = 2048
+F0CE = 2048
+F0CF = 2048
+F0D0 = 2048
+F0D1 = 2048
+F0D2 = 2048
+F0D3 = 2048
+F0D4 = 2048
+F0D5 = 2566
+F0D6 = 2566
+F0D7 = 1627
+F0D8 = 1627
+F0D9 = 1825
+F0DA = 1825
+F0DB = 1825
+F0DC = 1825
+F0DD = 1825
+F0DE = 1825
+F0DF = 2006
+F0E0 = 2006
+F0E1 = 1825
+F0E2 = 1825
+F0E3 = 1589
+F0E4 = 1589
+F0E5 = 1589
+F0E6 = 1589
+F0E7 = 2186
+F0E8 = 2186
+F0E9 = 1825
+F0EA = 1825
+F0EB = 1787
+F0EC = 1787
+F0ED = 1787
+F0EE = 1787
+F0EF = 1825
+F0F0 = 1825
+F0F1 = 1660
+F0F2 = 1660
+F0F3 = 2171
+F0F4 = 1660
+F0F5 = 1601
+F0F6 = 1601
+F0F7 = 1601
+F0F8 = 1601
+F0F9 = 987
+F0FA = 789
+F0FB = 1301
+F0FC = 1609
+F0FD = 1826
+F0FE = 1826
+F0FF = 2119
+missing = 1024
+
+[symbol_font."Wingdings 2"]
+postscript_name = "Wingdings2"
+version = "Version 1.55"
+units_per_em = 2048
+measured_sizes = 800
+heights = [
+    [8, 7, -2],
+    [9, 8, -2],
+    [10, 9, -2],
+    [11, 9, -2],
+    [12, 11, -3],
+    [13, 11, -3],
+    [14, 12, -3],
+    [15, 13, -3],
+    [16, 14, -3],
+    [17, 14, -4],
+    [18, 15, -4],
+    [19, 16, -4],
+    [20, 17, -4],
+    [21, 18, -4],
+    [22, 19, -5],
+    [23, 19, -5],
+    [24, 20, -5],
+    [25, 21, -5],
+    [26, 22, -5],
+    [27, 23, -6],
+    [28, 24, -6],
+    [29, 24, -6],
+    [30, 25, -6],
+    [31, 26, -7],
+    [32, 27, -7],
+    [33, 28, -7],
+    [34, 29, -7],
+    [35, 30, -7],
+    [36, 30, -8],
+    [37, 31, -8],
+    [38, 32, -8],
+    [39, 33, -8],
+    [40, 34, -8],
+    [41, 35, -9],
+    [42, 35, -9],
+    [43, 36, -9],
+    [44, 37, -9],
+    [45, 38, -9],
+    [46, 39, -10],
+    [47, 40, -10],
+    [48, 40, -10],
+    [49, 41, -10],
+    [50, 42, -11],
+    [51, 43, -11],
+    [52, 44, -11],
+    [53, 45, -11],
+    [54, 46, -11],
+    [55, 46, -12],
+    [56, 47, -12],
+    [57, 48, -12],
+    [58, 49, -12],
+    [59, 50, -12],
+    [60, 51, -13],
+    [61, 51, -13],
+    [62, 52, -13],
+    [63, 53, -13],
+    [64, 54, -14],
+    [65, 55, -14],
+    [66, 56, -14],
+    [67, 56, -14],
+    [68, 57, -14],
+    [69, 58, -15],
+    [70, 59, -15],
+    [71, 60, -15],
+    [72, 61, -15],
+    [73, 62, -15],
+    [74, 62, -16],
+    [75, 63, -16],
+    [76, 64, -16],
+    [77, 65, -16],
+    [78, 66, -16],
+    [79, 67, -17],
+    [80, 67, -17],
+    [81, 68, -17],
+    [82, 69, -17],
+    [83, 70, -18],
+    [84, 71, -18],
+    [85, 72, -18],
+    [86, 73, -18],
+    [87, 73, -18],
+    [88, 74, -19],
+    [89, 75, -19],
+    [90, 76, -19],
+    [91, 77, -19],
+    [92, 78, -19],
+    [93, 78, -20],
+    [94, 79, -20],
+    [95, 80, -20],
+    [96, 81, -20],
+    [97, 82, -20],
+    [98, 83, -21],
+    [99, 83, -21],
+    [100, 84, -21],
+    [101, 85, -21],
+    [102, 86, -22],
+    [103, 87, -22],
+    [104, 88, -22],
+    [105, 89, -22],
+    [106, 89, -22],
+    [107, 90, -23],
+    [108, 91, -23],
+    [109, 92, -23],
+    [110, 93, -23],
+    [111, 94, -23],
+    [112, 94, -24],
+    [113, 95, -24],
+    [114, 96, -24],
+    [115, 97, -24],
+    [116, 98, -24],
+    [117, 99, -25],
+    [118, 99, -25],
+    [119, 100, -25],
+    [120, 101, -25],
+    [121, 102, -26],
+    [122, 103, -26],
+    [123, 104, -26],
+    [124, 105, -26],
+    [125, 105, -26],
+    [126, 106, -27],
+    [127, 107, -27],
+    [128, 108, -27],
+    [129, 109, -27],
+    [130, 110, -27],
+    [131, 110, -28],
+    [132, 111, -28],
+    [133, 112, -28],
+    [134, 113, -28],
+    [135, 114, -28],
+    [136, 115, -29],
+    [137, 116, -29],
+    [138, 116, -29],
+    [139, 117, -29],
+    [140, 118, -30],
+    [141, 119, -30],
+    [142, 120, -30],
+    [143, 121, -30],
+    [144, 121, -30],
+    [145, 122, -31],
+    [146, 123, -31],
+    [147, 124, -31],
+    [148, 125, -31],
+    [149, 126, -31],
+    [150, 126, -32],
+    [151, 127, -32],
+    [152, 128, -32],
+    [153, 129, -32],
+    [154, 130, -32],
+    [155, 131, -33],
+    [156, 132, -33],
+    [157, 132, -33],
+    [158, 133, -33],
+    [159, 134, -34],
+    [160, 135, -34],
+    [161, 136, -34],
+    [162, 137, -34],
+    [163, 137, -34],
+    [164, 138, -35],
+    [165, 139, -35],
+    [166, 140, -35],
+    [167, 141, -35],
+    [168, 142, -35],
+    [169, 143, -36],
+    [170, 143, -36],
+    [171, 144, -36],
+    [172, 145, -36],
+    [173, 146, -36],
+    [174, 147, -37],
+    [175, 148, -37],
+    [176, 148, -37],
+    [177, 149, -37],
+    [178, 150, -38],
+    [179, 151, -38],
+    [180, 152, -38],
+    [181, 153, -38],
+    [182, 153, -38],
+    [183, 154, -39],
+    [184, 155, -39],
+    [185, 156, -39],
+    [186, 157, -39],
+    [187, 158, -39],
+    [188, 159, -40],
+    [189, 159, -40],
+    [190, 160, -40],
+    [191, 161, -40],
+    [192, 162, -41],
+    [193, 163, -41],
+    [194, 164, -41],
+    [195, 164, -41],
+    [196, 165, -41],
+    [197, 166, -42],
+    [198, 167, -42],
+    [199, 168, -42],
+    [200, 169, -42],
+    [201, 169, -42],
+    [202, 170, -43],
+    [203, 171, -43],
+    [204, 172, -43],
+    [205, 173, -43],
+    [206, 174, -43],
+    [207, 175, -44],
+    [208, 175, -44],
+    [209, 176, -44],
+    [210, 177, -44],
+    [211, 178, -45],
+    [212, 179, -45],
+    [213, 180, -45],
+    [214, 180, -45],
+    [215, 181, -45],
+    [216, 182, -46],
+    [217, 183, -46],
+    [218, 184, -46],
+    [219, 185, -46],
+    [220, 186, -46],
+    [221, 186, -47],
+    [222, 187, -47],
+    [223, 188, -47],
+    [224, 189, -47],
+    [225, 190, -47],
+    [226, 191, -48],
+    [227, 191, -48],
+    [228, 192, -48],
+    [229, 193, -48],
+    [230, 194, -49],
+    [231, 195, -49],
+    [232, 196, -49],
+    [233, 196, -49],
+    [234, 197, -49],
+    [235, 198, -50],
+    [236, 199, -50],
+    [237, 200, -50],
+    [238, 201, -50],
+    [239, 202, -50],
+    [240, 202, -51],
+    [241, 203, -51],
+    [242, 204, -51],
+    [243, 205, -51],
+    [244, 206, -51],
+    [245, 207, -52],
+    [246, 207, -52],
+    [247, 208, -52],
+    [248, 209, -52],
+    [249, 210, -53],
+    [250, 211, -53],
+    [251, 212, -53],
+    [252, 212, -53],
+    [253, 213, -53],
+    [254, 214, -54],
+    [255, 215, -54],
+]
+
+[symbol_font."Wingdings 2".metrics]
+hhea = [1727, -432, 0]
+typo = [1579, 420, 49]
+win = [1727, 432]
+use_typo_metrics = false
+average_width = 1700
+strikeout = [800, 100]
+underline = [-200, 100]
+subscript = [1230, 1230, 0, 790]
+superscript = [1230, 1230, 0, 790]
+east_asian = false
+panose = [5, 2, 1, 2, 1, 5, 7, 7, 7, 7]
+
+[symbol_font."Wingdings 2".advance]
+F020 = 2048
+F021 = 2110
+F022 = 2090
+F023 = 2073
+F024 = 2086
+F025 = 2344
+F026 = 2045
+F027 = 2220
+F028 = 989
+F029 = 1431
+F02A = 1431
+F02B = 1826
+F02C = 1431
+F02D = 1431
+F02E = 1826
+F02F = 1431
+F030 = 1431
+F031 = 1826
+F032 = 1431
+F033 = 1431
+F034 = 2320
+F035 = 2246
+F036 = 1826
+F037 = 1826
+F038 = 1826
+F039 = 2320
+F03A = 2170
+F03B = 2170
+F03C = 1381
+F03D = 1381
+F03E = 1938
+F03F = 1938
+F040 = 1938
+F041 = 1938
+F042 = 1928
+F043 = 1928
+F044 = 1928
+F045 = 1928
+F046 = 1047
+F047 = 1047
+F048 = 1047
+F049 = 1047
+F04A = 1178
+F04B = 1178
+F04C = 1178
+F04D = 1178
+F04E = 1826
+F04F = 1321
+F050 = 1568
+F051 = 1826
+F052 = 1826
+F053 = 1826
+F054 = 1826
+F055 = 1825
+F056 = 1825
+F057 = 1826
+F058 = 1826
+F059 = 2226
+F05A = 1727
+F05B = 1548
+F05C = 1579
+F05D = 984
+F05E = 1035
+F05F = 864
+F060 = 1018
+F061 = 2048
+F062 = 2048
+F063 = 2048
+F064 = 2048
+F065 = 2048
+F066 = 2048
+F067 = 2048
+F068 = 2048
+F069 = 1826
+F06A = 1826
+F06B = 1826
+F06C = 1826
+F06D = 1826
+F06E = 1826
+F06F = 1826
+F070 = 1826
+F071 = 1826
+F072 = 1826
+F073 = 1826
+F074 = 1826
+F075 = 1826
+F076 = 1826
+F077 = 1826
+F078 = 1826
+F079 = 1826
+F07A = 1826
+F07B = 1826
+F07C = 1826
+F07D = 1826
+F07E = 1826
+F080 = 1899
+F081 = 1899
+F082 = 1453
+F083 = 1453
+F084 = 1673
+F085 = 1332
+F086 = 1431
+F087 = 1825
+F088 = 1825
+F089 = 1825
+F08A = 1825
+F08B = 1825
+F08C = 1825
+F08D = 1825
+F08E = 1825
+F08F = 1825
+F090 = 1825
+F091 = 1825
+F092 = 1825
+F093 = 2048
+F094 = 2048
+F095 = 542
+F096 = 740
+F097 = 1135
+F098 = 1825
+F099 = 1825
+F09A = 1825
+F09B = 1825
+F09C = 1825
+F09D = 1825
+F09E = 1825
+F09F = 542
+F0A0 = 740
+F0A1 = 1135
+F0A2 = 1825
+F0A3 = 1825
+F0A4 = 1825
+F0A5 = 1825
+F0A6 = 1825
+F0A7 = 1825
+F0A8 = 1825
+F0A9 = 1825
+F0AA = 1825
+F0AB = 624
+F0AC = 764
+F0AD = 903
+F0AE = 1461
+F0AF = 2020
+F0B0 = 2020
+F0B1 = 2020
+F0B2 = 2020
+F0B3 = 2020
+F0B4 = 542
+F0B5 = 641
+F0B6 = 740
+F0B7 = 1135
+F0B8 = 1529
+F0B9 = 1529
+F0BA = 1085
+F0BB = 1085
+F0BC = 1825
+F0BD = 1825
+F0BE = 1825
+F0BF = 1825
+F0C0 = 1825
+F0C1 = 1825
+F0C2 = 1825
+F0C3 = 1825
+F0C4 = 1825
+F0C5 = 1825
+F0C6 = 1825
+F0C7 = 1825
+F0C8 = 1825
+F0C9 = 1825
+F0CA = 1825
+F0CB = 1825
+F0CC = 1825
+F0CD = 1825
+F0CE = 1825
+F0CF = 1825
+F0D0 = 1825
+F0D1 = 1825
+F0D2 = 1825
+F0D3 = 1825
+F0D4 = 1825
+F0D5 = 1825
+F0D6 = 1825
+F0D7 = 1825
+F0D8 = 1825
+F0D9 = 1825
+F0DA = 1825
+F0DB = 1825
+F0DC = 1825
+F0DD = 1825
+F0DE = 1825
+F0DF = 1825
+F0E0 = 1825
+F0E1 = 1825
+F0E2 = 1825
+F0E3 = 1825
+F0E4 = 1825
+F0E5 = 1825
+F0E6 = 1825
+F0E7 = 1825
+F0E8 = 1825
+F0E9 = 1825
+F0EA = 1825
+F0EB = 1825
+F0EC = 1825
+F0ED = 1825
+F0EE = 1825
+F0EF = 1825
+F0F0 = 1825
+F0F1 = 1825
+F0F2 = 1825
+F0F3 = 1825
+F0F4 = 1825
+F0F5 = 1825
+F0F6 = 1825
+F0F7 = 1825
+F0F8 = 1496
+F0F9 = 1825
+missing = 1024
+
+[symbol_font."Wingdings 3"]
+postscript_name = "Wingdings3"
+version = "Version 1.55"
+units_per_em = 2048
+measured_sizes = 800
+heights = [
+    [8, 8, -2],
+    [9, 8, -3],
+    [10, 9, -2],
+    [11, 10, -2],
+    [12, 11, -2],
+    [13, 12, -3],
+    [14, 13, -3],
+    [15, 14, -3],
+    [16, 14, -3],
+    [17, 15, -3],
+    [18, 17, -4],
+    [19, 18, -5],
+    [20, 19, -5],
+    [21, 20, -5],
+    [22, 21, -5],
+    [23, 22, -5],
+    [24, 23, -5],
+    [25, 24, -6],
+    [26, 24, -6],
+    [27, 24, -6],
+    [28, 25, -5],
+    [29, 26, -5],
+    [30, 28, -7],
+    [31, 29, -7],
+    [32, 30, -7],
+    [33, 31, -8],
+    [34, 32, -7],
+    [35, 33, -7],
+    [36, 33, -8],
+    [37, 34, -8],
+    [38, 35, -8],
+    [39, 36, -8],
+    [40, 37, -8],
+    [41, 38, -9],
+    [42, 40, -10],
+    [43, 41, -10],
+    [44, 41, -10],
+    [45, 42, -10],
+    [46, 42, -9],
+    [47, 43, -10],
+    [48, 44, -10],
+    [49, 45, -10],
+    [50, 46, -10],
+    [51, 47, -11],
+    [52, 48, -11],
+    [53, 49, -11],
+    [54, 51, -12],
+    [55, 52, -12],
+    [56, 52, -12],
+    [57, 53, -13],
+    [58, 54, -13],
+    [59, 55, -13],
+    [60, 56, -13],
+    [61, 57, -13],
+    [62, 57, -13],
+    [63, 58, -13],
+    [64, 59, -14],
+    [65, 60, -13],
+    [66, 61, -14],
+    [67, 62, -14],
+    [68, 63, -15],
+    [69, 64, -15],
+    [70, 65, -15],
+    [71, 66, -15],
+    [72, 67, -15],
+    [73, 68, -15],
+    [74, 69, -16],
+    [75, 70, -16],
+    [76, 70, -16],
+    [77, 72, -17],
+    [78, 73, -17],
+    [79, 73, -17],
+    [80, 74, -17],
+    [81, 75, -18],
+    [82, 76, -18],
+    [83, 77, -17],
+    [84, 78, -17],
+    [85, 79, -18],
+    [86, 79, -18],
+    [87, 80, -18],
+    [88, 81, -18],
+    [89, 83, -19],
+    [90, 84, -20],
+    [91, 85, -20],
+    [92, 86, -20],
+    [93, 87, -20],
+    [94, 88, -20],
+    [95, 89, -20],
+    [96, 89, -21],
+    [97, 89, -21],
+    [98, 90, -21],
+    [99, 91, -21],
+    [100, 92, -21],
+    [101, 94, -22],
+    [102, 95, -22],
+    [103, 96, -22],
+    [104, 97, -22],
+    [105, 98, -22],
+    [106, 98, -23],
+    [107, 99, -23],
+    [108, 100, -23],
+    [109, 101, -23],
+    [110, 102, -23],
+    [111, 103, -23],
+    [112, 104, -24],
+    [113, 106, -25],
+    [114, 106, -25],
+    [115, 107, -25],
+    [116, 107, -25],
+    [117, 108, -25],
+    [118, 109, -25],
+    [119, 110, -26],
+    [120, 111, -25],
+    [121, 112, -25],
+    [122, 113, -25],
+    [123, 114, -26],
+    [124, 115, -26],
+    [125, 117, -27],
+    [126, 117, -27],
+    [127, 118, -27],
+    [128, 119, -27],
+    [129, 120, -28],
+    [130, 121, -28],
+    [131, 122, -28],
+    [132, 122, -28],
+    [133, 123, -28],
+    [134, 124, -28],
+    [135, 125, -28],
+    [136, 125, -29],
+    [137, 127, -30],
+    [138, 128, -30],
+    [139, 129, -30],
+    [140, 130, -30],
+    [141, 131, -30],
+    [142, 132, -30],
+    [143, 133, -30],
+    [144, 134, -31],
+    [145, 135, -31],
+    [146, 135, -31],
+    [147, 136, -31],
+    [148, 138, -32],
+    [149, 138, -32],
+    [150, 139, -32],
+    [151, 140, -32],
+    [152, 141, -32],
+    [153, 142, -33],
+    [154, 143, -33],
+    [155, 144, -33],
+    [156, 144, -33],
+    [157, 145, -33],
+    [158, 146, -33],
+    [159, 147, -33],
+    [160, 149, -34],
+    [161, 150, -35],
+    [162, 151, -35],
+    [163, 152, -35],
+    [164, 153, -35],
+    [165, 154, -35],
+    [166, 154, -35],
+    [167, 154, -35],
+    [168, 155, -36],
+    [169, 156, -36],
+    [170, 157, -36],
+    [171, 158, -36],
+    [172, 160, -37],
+    [173, 161, -37],
+    [174, 162, -37],
+    [175, 163, -38],
+    [176, 163, -37],
+    [177, 164, -37],
+    [178, 165, -38],
+    [179, 166, -38],
+    [180, 167, -38],
+    [181, 168, -38],
+    [182, 169, -38],
+    [183, 170, -39],
+    [184, 171, -39],
+    [185, 172, -40],
+    [186, 172, -40],
+    [187, 173, -40],
+    [188, 174, -40],
+    [189, 175, -40],
+    [190, 176, -40],
+    [191, 177, -41],
+    [192, 178, -41],
+    [193, 179, -41],
+    [194, 180, -41],
+    [195, 181, -41],
+    [196, 182, -42],
+    [197, 183, -42],
+    [198, 184, -42],
+    [199, 185, -43],
+    [200, 186, -43],
+    [201, 187, -43],
+    [202, 187, -43],
+    [203, 188, -43],
+    [204, 189, -43],
+    [205, 190, -43],
+    [206, 190, -43],
+    [207, 191, -43],
+    [208, 193, -45],
+    [209, 194, -45],
+    [210, 195, -45],
+    [211, 196, -45],
+    [212, 197, -45],
+    [213, 198, -45],
+    [214, 199, -45],
+    [215, 200, -45],
+    [216, 200, -46],
+    [217, 201, -46],
+    [218, 202, -46],
+    [219, 203, -47],
+    [220, 204, -47],
+    [221, 205, -47],
+    [222, 206, -47],
+    [223, 207, -48],
+    [224, 208, -47],
+    [225, 209, -48],
+    [226, 209, -48],
+    [227, 210, -48],
+    [228, 211, -48],
+    [229, 212, -48],
+    [230, 213, -49],
+    [231, 215, -49],
+    [232, 216, -50],
+    [233, 217, -50],
+    [234, 218, -50],
+    [235, 219, -50],
+    [236, 220, -50],
+    [237, 219, -50],
+    [238, 220, -50],
+    [239, 221, -50],
+    [240, 222, -51],
+    [241, 223, -51],
+    [242, 224, -51],
+    [243, 226, -52],
+    [244, 227, -52],
+    [245, 228, -52],
+    [246, 229, -52],
+    [247, 229, -53],
+    [248, 230, -53],
+    [249, 231, -53],
+    [250, 232, -53],
+    [251, 233, -53],
+    [252, 234, -53],
+    [253, 235, -53],
+    [254, 235, -54],
+    [255, 237, -54],
+]
+
+[symbol_font."Wingdings 3".metrics]
+hhea = [1900, -432, 0]
+typo = [1579, 420, 49]
+win = [1900, 432]
+use_typo_metrics = false
+average_width = 1584
+strikeout = [800, 100]
+underline = [-200, 100]
+subscript = [1230, 1230, 0, 790]
+superscript = [1230, 1230, 0, 790]
+east_asian = false
+panose = [5, 4, 1, 2, 1, 8, 7, 7, 7, 7]
+
+[symbol_font."Wingdings 3".advance]
+F020 = 2048
+F021 = 1825
+F022 = 1825
+F023 = 1135
+F024 = 1135
+F025 = 1444
+F026 = 1444
+F027 = 1444
+F028 = 1444
+F029 = 1825
+F02A = 1825
+F02B = 1135
+F02C = 1135
+F02D = 1677
+F02E = 1677
+F02F = 1135
+F030 = 1135
+F031 = 1135
+F032 = 1135
+F033 = 1135
+F034 = 1135
+F035 = 1135
+F036 = 1135
+F037 = 1135
+F038 = 1135
+F039 = 1135
+F03A = 1825
+F03B = 1825
+F03C = 1455
+F03D = 1455
+F03E = 1455
+F03F = 1455
+F040 = 2010
+F041 = 2010
+F042 = 1825
+F043 = 1825
+F044 = 1825
+F045 = 1825
+F046 = 1825
+F047 = 1825
+F048 = 1825
+F049 = 1825
+F04A = 1825
+F04B = 1825
+F04C = 1825
+F04D = 1825
+F04E = 1825
+F04F = 1825
+F050 = 1825
+F051 = 1825
+F052 = 1825
+F053 = 2220
+F054 = 1825
+F055 = 1751
+F056 = 1114
+F057 = 1115
+F058 = 1660
+F059 = 1660
+F05A = 1930
+F05B = 1930
+F05C = 1930
+F05D = 1930
+F05E = 1924
+F05F = 1924
+F060 = 1924
+F061 = 1924
+F062 = 1930
+F063 = 1930
+F064 = 1931
+F065 = 1931
+F066 = 1825
+F067 = 1825
+F068 = 1232
+F069 = 1232
+F06A = 1444
+F06B = 1444
+F06C = 1444
+F06D = 1444
+F06E = 1825
+F06F = 1232
+F070 = 2005
+F071 = 2005
+F072 = 2005
+F073 = 2005
+F074 = 1801
+F075 = 1801
+F076 = 1801
+F077 = 1801
+F078 = 1801
+F079 = 1801
+F07A = 1801
+F07B = 1801
+F07C = 1085
+F07D = 1085
+F07E = 1825
+F080 = 1825
+F081 = 1825
+F082 = 1825
+F083 = 1825
+F084 = 1825
+F085 = 1627
+F086 = 1627
+F087 = 1825
+F088 = 1825
+F089 = 1825
+F08A = 1825
+F08B = 789
+F08C = 789
+F08D = 1825
+F08E = 1825
+F08F = 987
+F090 = 987
+F091 = 1825
+F092 = 1825
+F093 = 1184
+F094 = 1184
+F095 = 1825
+F096 = 1825
+F097 = 1579
+F098 = 1579
+F099 = 1825
+F09A = 1825
+F09B = 888
+F09C = 888
+F09D = 1825
+F09E = 1825
+F09F = 1381
+F0A0 = 1381
+F0A1 = 1825
+F0A2 = 1825
+F0A3 = 1875
+F0A4 = 1875
+F0A5 = 1825
+F0A6 = 1825
+F0A7 = 1825
+F0A8 = 1825
+F0A9 = 1825
+F0AA = 1825
+F0AB = 1825
+F0AC = 789
+F0AD = 592
+F0AE = 493
+F0AF = 394
+F0B0 = 1825
+F0B1 = 1825
+F0B2 = 1825
+F0B3 = 1825
+F0B4 = 1825
+F0B5 = 1085
+F0B6 = 1085
+F0B7 = 1381
+F0B8 = 1381
+F0B9 = 1628
+F0BA = 1628
+F0BB = 1184
+F0BC = 1184
+F0BD = 900
+F0BE = 900
+F0BF = 1825
+F0C0 = 1825
+F0C1 = 1019
+F0C2 = 1019
+F0C3 = 1825
+F0C4 = 1825
+F0C5 = 1825
+F0C6 = 1825
+F0C7 = 1825
+F0C8 = 1825
+F0C9 = 1825
+F0CA = 1825
+F0CB = 1825
+F0CC = 1825
+F0CD = 1291
+F0CE = 1291
+F0CF = 1291
+F0D0 = 1291
+F0D1 = 1961
+F0D2 = 1961
+F0D3 = 1825
+F0D4 = 1825
+F0D5 = 1540
+F0D6 = 1540
+F0D7 = 1540
+F0D8 = 1540
+F0D9 = 2096
+F0DA = 2096
+F0DB = 1825
+F0DC = 1825
+F0DD = 1688
+F0DE = 1688
+F0DF = 1688
+F0E0 = 1688
+F0E1 = 2277
+F0E2 = 2277
+F0E3 = 1825
+F0E4 = 1825
+F0E5 = 1885
+F0E6 = 1885
+F0E7 = 1885
+F0E8 = 1885
+F0E9 = 543
+F0EA = 543
+F0EB = 1234
+F0EC = 1234
+F0ED = 766
+F0EE = 766
+F0EF = 1234
+F0F0 = 1234
+missing = 1024

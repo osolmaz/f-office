@@ -1,0 +1,298 @@
+//! The bytes of a picture: a mark, the picture's size, the kind of its scene and the scene's
+//! values, every number little-endian. A pie's values are its thickness and margin, its tilt
+//! and angle of view, and each slice. A shadow's values are its blur, its color and its
+//! opacity, and each outline: its rule and its pieces, each a kind and its places.
+
+use crate::{
+    Angle, FillRule, MaskFormat, MaskSource, Outline, Picture, PictureMask, Pie, PixelLength,
+    Place, Scene, Segment, Shadow, Share, Slice,
+};
+
+/// The first bytes of a picture.
+const MARK: &[u8; 5] = b"FEFP1";
+
+/// The kind of a pie's scene.
+const PIE: u8 = 1;
+
+/// The kind of a shadow's scene.
+const SHADOW: u8 = 2;
+
+/// The kinds of a shadow outline's rules.
+const RULES: [(u8, FillRule); 2] = [(0, FillRule::NonZero), (1, FillRule::EvenOdd)];
+
+/// The kinds of a shadow's optional picture mask.
+const MASK_NONE: u8 = 0;
+const MASK_OPAQUE: u8 = 1;
+const MASK_IMAGE: u8 = 2;
+
+/// The kinds of a picture mask's raster file format.
+const MASK_FORMATS: [(u8, MaskFormat); 5] = [
+    (1, MaskFormat::Png),
+    (2, MaskFormat::Jpeg),
+    (3, MaskFormat::Gif),
+    (4, MaskFormat::Bmp),
+    (5, MaskFormat::Tiff),
+];
+
+/// The kinds of the pieces of an outline.
+const MOVE_TO: u8 = 1;
+const LINE_TO: u8 = 2;
+const CUBIC_TO: u8 = 3;
+const CLOSE: u8 = 4;
+const QUAD_TO: u8 = 5;
+
+/// The bytes of `picture`.
+pub(crate) fn write(picture: &Picture) -> Vec<u8> {
+    let mut out = MARK.to_vec();
+    for value in [picture.width, picture.height] {
+        out.extend(value.to_le_bytes());
+    }
+    match &picture.scene {
+        Scene::Pie(pie) => write_pie(pie, &mut out),
+        Scene::Shadow(shadow) => write_shadow(shadow, &mut out),
+    }
+    out
+}
+
+/// The count `count` as 4 bytes, the largest count where it does not fit.
+fn count(count: usize) -> [u8; 4] {
+    u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes()
+}
+
+/// The kind and the values of `shadow`, added to `out`.
+fn write_shadow(shadow: &Shadow, out: &mut Vec<u8>) {
+    out.push(SHADOW);
+    out.extend(shadow.blur.0.to_le_bytes());
+    out.extend(shadow.color);
+    out.extend(shadow.opacity.0.to_le_bytes());
+    out.extend(count(shadow.outlines.len()));
+    for outline in &shadow.outlines {
+        let rule = RULES.iter().find(|(_, rule)| *rule == outline.rule);
+        out.push(rule.map_or(0, |(kind, _)| *kind));
+        out.extend(outline.stroke.0.to_le_bytes());
+        out.extend(count(outline.segments.len()));
+        for segment in &outline.segments {
+            let (kind, places): (u8, &[Place]) = match segment {
+                Segment::MoveTo(to) => (MOVE_TO, std::slice::from_ref(to)),
+                Segment::LineTo(to) => (LINE_TO, std::slice::from_ref(to)),
+                Segment::QuadTo(control, end) => (QUAD_TO, &[*control, *end]),
+                Segment::CubicTo(first, second, end) => (CUBIC_TO, &[*first, *second, *end]),
+                Segment::Close => (CLOSE, &[]),
+            };
+            out.push(kind);
+            for place in places {
+                out.extend(place.x.0.to_le_bytes());
+                out.extend(place.y.0.to_le_bytes());
+            }
+        }
+    }
+    write_mask(shadow.mask.as_ref(), out);
+}
+
+/// The optional picture mask of a shadow, added to `out`.
+fn write_mask(mask: Option<&PictureMask>, out: &mut Vec<u8>) {
+    let Some(mask) = mask else {
+        out.push(MASK_NONE);
+        return;
+    };
+    let tag = match &mask.source {
+        MaskSource::Opaque => MASK_OPAQUE,
+        MaskSource::Image { .. } => MASK_IMAGE,
+    };
+    out.push(tag);
+    out.extend(mask.opacity.0.to_le_bytes());
+    for place in [mask.origin, mask.across, mask.down] {
+        out.extend(place.x.0.to_le_bytes());
+        out.extend(place.y.0.to_le_bytes());
+    }
+    for share in mask.clip {
+        out.extend(share.0.to_le_bytes());
+    }
+    if let MaskSource::Image { format, data } = &mask.source {
+        let code = MASK_FORMATS
+            .iter()
+            .find(|(_, kind)| kind == format)
+            .map_or(1, |(code, _)| *code);
+        out.push(code);
+        out.extend(count(data.len()));
+        out.extend(data);
+    }
+}
+
+/// The kind and the values of `pie`, added to `out`.
+fn write_pie(pie: &Pie, out: &mut Vec<u8>) {
+    out.push(PIE);
+    for value in [pie.thickness.0, pie.margin.0] {
+        out.extend(value.to_le_bytes());
+    }
+    for value in [pie.tilt.0, pie.angle_of_view.0] {
+        out.extend(value.to_le_bytes());
+    }
+    out.extend(
+        u32::try_from(pie.slices.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    for slice in &pie.slices {
+        out.extend(slice.start.0.to_le_bytes());
+        out.extend(slice.swing.0.to_le_bytes());
+        out.extend(slice.color);
+        out.extend(slice.explosion.to_le_bytes());
+    }
+}
+
+/// The picture of `data`, or `None` when the bytes are not one.
+pub(crate) fn read(data: &[u8]) -> Option<Picture> {
+    let mut input = Input(data.strip_prefix(MARK)?);
+    let [width, height] = [(); 2].map(|()| input.u32());
+    let scene = match input.take::<1>()? {
+        [PIE] => Scene::Pie(read_pie(&mut input)?),
+        [SHADOW] => Scene::Shadow(read_shadow(&mut input)?),
+        _ => return None,
+    };
+    input.0.is_empty().then_some(Picture {
+        width: width?,
+        height: height?,
+        scene,
+    })
+}
+
+/// The values of a pie from `input`.
+fn read_pie(input: &mut Input) -> Option<Pie> {
+    let [thickness, margin] = [(); 2].map(|()| input.u32());
+    let [tilt, angle_of_view] = [(); 2].map(|()| input.i64());
+    let count = input.u32()?;
+    let mut slices = Vec::new();
+    for _ in 0..count {
+        slices.push(Slice {
+            start: Angle(input.i64()?),
+            swing: Angle(input.i64()?),
+            color: input.take::<3>()?,
+            explosion: input.u32()?,
+        });
+    }
+    Some(Pie {
+        tilt: Angle(tilt?),
+        angle_of_view: Angle(angle_of_view?),
+        thickness: Share(thickness?),
+        margin: Share(margin?),
+        slices,
+    })
+}
+
+/// The values of a shadow from `input`.
+fn read_shadow(input: &mut Input) -> Option<Shadow> {
+    let blur = PixelLength(input.i64()?);
+    let color = input.take::<3>()?;
+    let opacity = Share(input.u32()?);
+    let outlines = (0..input.u32()?)
+        .map(|_| read_outline(input))
+        .collect::<Option<Vec<_>>>()?;
+    let mask = match input.take::<1>()? {
+        [MASK_NONE] => None,
+        [tag] => Some(read_mask(input, tag)?),
+    };
+    Some(Shadow {
+        outlines,
+        mask,
+        blur,
+        color,
+        opacity,
+    })
+}
+
+/// A picture mask from `input` whose leading tag `tag` was already read.
+fn read_mask(input: &mut Input, tag: u8) -> Option<PictureMask> {
+    let opacity = Share(input.u32()?);
+    let origin = read_place(input)?;
+    let across = read_place(input)?;
+    let down = read_place(input)?;
+    let clip = [
+        Share(input.u32()?),
+        Share(input.u32()?),
+        Share(input.u32()?),
+        Share(input.u32()?),
+    ];
+    let source = match tag {
+        MASK_OPAQUE => MaskSource::Opaque,
+        MASK_IMAGE => read_mask_image(input)?,
+        _ => return None,
+    };
+    Some(PictureMask {
+        source,
+        opacity,
+        origin,
+        across,
+        down,
+        clip,
+    })
+}
+
+/// The format and encoded bytes of a [`MaskSource::Image`] from `input`.
+fn read_mask_image(input: &mut Input) -> Option<MaskSource> {
+    let [code] = input.take::<1>()?;
+    let format = MASK_FORMATS.iter().find(|(kind, _)| *kind == code)?.1;
+    let len = usize::try_from(input.u32()?).ok()?;
+    let data = input.slice(len)?.to_vec();
+    Some(MaskSource::Image { format, data })
+}
+
+/// An outline from `input`: its rule, its stroke width, then its pieces.
+fn read_outline(input: &mut Input) -> Option<Outline> {
+    let [kind] = input.take::<1>()?;
+    let rule = RULES.iter().find(|(code, _)| *code == kind)?.1;
+    let stroke = PixelLength(input.i64()?);
+    let segments = (0..input.u32()?)
+        .map(|_| read_segment(input))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Outline {
+        segments,
+        rule,
+        stroke,
+    })
+}
+
+/// A piece of a contour from `input`: its kind, then its places.
+fn read_segment(input: &mut Input) -> Option<Segment> {
+    Some(match input.take::<1>()? {
+        [MOVE_TO] => Segment::MoveTo(read_place(input)?),
+        [LINE_TO] => Segment::LineTo(read_place(input)?),
+        [QUAD_TO] => Segment::QuadTo(read_place(input)?, read_place(input)?),
+        [CUBIC_TO] => Segment::CubicTo(read_place(input)?, read_place(input)?, read_place(input)?),
+        [CLOSE] => Segment::Close,
+        _ => return None,
+    })
+}
+
+/// A place from `input`.
+fn read_place(input: &mut Input) -> Option<Place> {
+    Some(Place {
+        x: PixelLength(input.i64()?),
+        y: PixelLength(input.i64()?),
+    })
+}
+
+/// The bytes not read yet.
+struct Input<'a>(&'a [u8]);
+
+impl<'a> Input<'a> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk::<N>()?;
+        self.0 = rest;
+        Some(*head)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.take().map(u32::from_le_bytes)
+    }
+
+    fn i64(&mut self) -> Option<i64> {
+        self.take().map(i64::from_le_bytes)
+    }
+
+    fn slice(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(len)?;
+        self.0 = rest;
+        Some(head)
+    }
+}

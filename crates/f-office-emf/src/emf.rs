@@ -1,0 +1,611 @@
+//! The decoder of EMF records (MS-EMF): each record becomes one [`Command`] for the player,
+//! read once from its fields.
+//!
+//! The decoder warns of the values of a record's fields that the player reads or keeps in
+//! another way than the record asks, such as a fill mode outside the two or a pen of a dashed
+//! style; the player warns of what it draws in another way in its state, such as a bitmap under
+//! a turned transform.
+
+use f_office_units::Length;
+
+use crate::character_set::CharacterSet;
+use crate::codes;
+use crate::command::{
+    ClipChange, Combine, Command, Decoded, Draw, Font, GraphicsMode, Object, ObjectChange, Pen,
+    Raster, Restore, Shape, TextClip, TextLine, TextUnits, WorldChange, brush, fill_mode, honour,
+    kept, map_mode, mix_mode, pen, plain_brush, plain_pen, sourceless, text_align, text_background,
+    window_extent,
+};
+use crate::geometry::{Part, Point, Rectangle};
+use crate::map::{Affine, Header, Mapping};
+use crate::player::Player;
+use crate::read::{Record, color, records};
+use crate::{Drawing, Frame, Warned, Warning, Warnings};
+
+/// The record types of MS-EMF 2.3 that draw, cut the drawing or build a path: the bitmap,
+/// clipping, drawing, escape, OpenGL and path bracket records, with `EMR_INVERTRGN`, which
+/// paints, and the pattern brushes, whose fills would take another brush. A record of one of
+/// these types that the decoder does not read is a skipped record; one of another type, such
+/// as a comment, a palette or a mode that the player does not need, is not.
+const DRAWS: &[u32] = &[
+    // Bitmap records.
+    codes::EMR_BITBLT,
+    codes::EMR_STRETCHBLT,
+    codes::EMR_MASKBLT,
+    codes::EMR_PLGBLT,
+    codes::EMR_SETDIBITSTODEVICE,
+    codes::EMR_STRETCHDIBITS,
+    codes::EMR_ALPHABLEND,
+    codes::EMR_TRANSPARENTBLT,
+    // Clipping records.
+    codes::EMR_OFFSETCLIPRGN,
+    codes::EMR_SETMETARGN,
+    codes::EMR_EXCLUDECLIPRECT,
+    codes::EMR_INTERSECTCLIPRECT,
+    codes::EMR_SELECTCLIPPATH,
+    codes::EMR_EXTSELECTCLIPRGN,
+    // Drawing records.
+    codes::EMR_POLYBEZIER,
+    codes::EMR_POLYGON,
+    codes::EMR_POLYLINE,
+    codes::EMR_POLYBEZIERTO,
+    codes::EMR_POLYLINETO,
+    codes::EMR_POLYPOLYLINE,
+    codes::EMR_POLYPOLYGON,
+    codes::EMR_SETPIXELV,
+    codes::EMR_ANGLEARC,
+    codes::EMR_ELLIPSE,
+    codes::EMR_RECTANGLE,
+    codes::EMR_ROUNDRECT,
+    codes::EMR_ARC,
+    codes::EMR_CHORD,
+    codes::EMR_PIE,
+    codes::EMR_EXTFLOODFILL,
+    codes::EMR_LINETO,
+    codes::EMR_ARCTO,
+    codes::EMR_POLYDRAW,
+    codes::EMR_FILLPATH,
+    codes::EMR_STROKEANDFILLPATH,
+    codes::EMR_STROKEPATH,
+    codes::EMR_FILLRGN,
+    codes::EMR_FRAMERGN,
+    codes::EMR_PAINTRGN,
+    codes::EMR_EXTTEXTOUTA,
+    codes::EMR_EXTTEXTOUTW,
+    codes::EMR_POLYBEZIER16,
+    codes::EMR_POLYGON16,
+    codes::EMR_POLYLINE16,
+    codes::EMR_POLYBEZIERTO16,
+    codes::EMR_POLYLINETO16,
+    codes::EMR_POLYPOLYLINE16,
+    codes::EMR_POLYPOLYGON16,
+    codes::EMR_POLYDRAW16,
+    codes::EMR_POLYTEXTOUTA,
+    codes::EMR_POLYTEXTOUTW,
+    codes::EMR_SMALLTEXTOUT,
+    codes::EMR_GRADIENTFILL,
+    // Escape records.
+    codes::EMR_DRAWESCAPE,
+    codes::EMR_EXTESCAPE,
+    codes::EMR_NAMEDESCAPE,
+    // OpenGL records.
+    codes::EMR_GLSRECORD,
+    codes::EMR_GLSBOUNDEDRECORD,
+    // Path bracket records.
+    codes::EMR_BEGINPATH,
+    codes::EMR_ENDPATH,
+    codes::EMR_CLOSEFIGURE,
+    codes::EMR_FLATTENPATH,
+    codes::EMR_WIDENPATH,
+    codes::EMR_ABORTPATH,
+    // A record that paints, and the pattern brushes.
+    codes::EMR_INVERTRGN,
+    codes::EMR_CREATEMONOBRUSH,
+    codes::EMR_CREATEDIBPATTERNBRUSHPT,
+];
+
+/// The offset of the region data of `EMR_EXTSELECTCLIPRGN` (`RgnData`, MS-EMF 2.2.24), after
+/// the record's type, size, data size and mode.
+const REGION_DATA: usize = 16;
+/// The size of the header of the region data (`RegionDataHeader`, MS-EMF 2.2.25), before its
+/// rectangles; a smaller data size is a record without a region.
+const REGION_HEADER: usize = 32;
+/// The size of one rectangle of a region (`RectL`).
+const RECTANGLE: usize = 16;
+
+/// Plays an EMF file into `frame` and returns what it draws, in order, with the warnings of
+/// what it left out. A file without an EMF header gives `None`. Which records are left out
+/// depends on the file only, not on the frame.
+#[must_use]
+pub fn play(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
+    let mut list = records(file);
+    let first = list.next()?;
+    let header = header(&first)?;
+    let mut player = Player::new(header, frame, Mapping::default());
+    // A device without a size in millimeters counts one pixel to a millimeter.
+    let millimeters = first.size(80)?;
+    let honoured = millimeters.width > 0.0 && millimeters.height > 0.0;
+    honour(player.warnings(), first.record_type, honoured);
+    let mut ended = false;
+    for record in list {
+        ended = record.kind() == codes::EMR_EOF;
+        let decoded = decode(&record, player.warnings());
+        player.play(record.record_type, decoded);
+    }
+    Some(player.finish(ended))
+}
+
+/// The display list units of a hundredth of a millimeter, the unit of an EMF header's frame.
+const UNITS_PER_HUNDREDTH_MM: i64 = Length::UNITS_PER_INCH / 2540;
+
+/// The size of the frame of an EMF file's header (`rclFrame`, MS-EMF 2.2.9), across and down:
+/// the size that the file gives itself, from hundredths of a millimeter. A file without an EMF
+/// header, or whose frame has no size, gives `None`.
+#[must_use]
+pub fn frame_size(file: &[u8]) -> Option<(Length, Length)> {
+    let first = records(file).next()?;
+    if first.kind() != codes::EMR_HEADER || first.u32(40)? != codes::ENHMETA_SIGNATURE {
+        return None;
+    }
+    let side = |from: usize, to: usize| -> Option<Length> {
+        let hundredths = i64::from(first.i32(to)?) - i64::from(first.i32(from)?);
+        (hundredths > 0).then(|| Length::from_units(hundredths * UNITS_PER_HUNDREDTH_MM))
+    };
+    // The frame's left, top, right and bottom follow the bounds, from byte 24.
+    Some((side(24, 32)?, side(28, 36)?))
+}
+
+/// The device and frame of the header record.
+fn header(record: &Record<'_>) -> Option<Header> {
+    if record.kind() != codes::EMR_HEADER || record.u32(40)? != codes::ENHMETA_SIGNATURE {
+        return None;
+    }
+    let frame = record.rect(24)?;
+    let (device, millimeters) = (record.size(72)?, record.size(80)?);
+    let per_mm = |pixels: f64, mm: f64| if mm > 0.0 { pixels / mm } else { 1.0 };
+    let pixels_per_mm = (
+        per_mm(device.width, millimeters.width),
+        per_mm(device.height, millimeters.height),
+    );
+    // The frame counts hundredths of a millimeter.
+    let in_mm = |hundredths: f64| hundredths / 100.0;
+    Some(Header {
+        frame: Rectangle {
+            left: in_mm(frame.left) * pixels_per_mm.0,
+            top: in_mm(frame.top) * pixels_per_mm.1,
+            right: in_mm(frame.right) * pixels_per_mm.0,
+            bottom: in_mm(frame.bottom) * pixels_per_mm.1,
+        },
+        pixels_per_mm,
+    })
+}
+
+/// What an EMF record asks of the player, with the warnings of its fields; `None` when it
+/// does not read.
+pub(crate) fn decode<'a>(record: &Record<'a>, warnings: &mut Warnings) -> Option<Decoded<'a>> {
+    let kind = record.kind();
+    let short = short_points(kind);
+    let figures = |closed| move |figures| Command::Shape(Shape::Figures { figures, closed });
+    let command = match kind {
+        // The mapping.
+        codes::EMR_SETWINDOWEXTEX => record
+            .size(8)
+            .map(|extent| window_extent(warnings, record.record_type, extent)),
+        codes::EMR_SETWINDOWORGEX => record.point(8).map(Command::WindowOrigin),
+        codes::EMR_SETVIEWPORTEXTEX => record.size(8).map(Command::ViewportExtent),
+        codes::EMR_SETVIEWPORTORGEX => record.point(8).map(Command::ViewportOrigin),
+        codes::EMR_SETMAPMODE => record
+            .u32(8)
+            .map(|mode| map_mode(warnings, record.record_type, mode)),
+        codes::EMR_SETWORLDTRANSFORM => xform(record, 8).map(Command::World),
+        codes::EMR_MODIFYWORLDTRANSFORM => modify_world(record),
+        // The colors, the modes and the saved states.
+        codes::EMR_SETPOLYFILLMODE => record
+            .u32(8)
+            .map(|mode| fill_mode(warnings, record.record_type, mode)),
+        codes::EMR_SETROP2 => record
+            .u32(8)
+            .map(|mode| mix_mode(warnings, record.record_type, mode)),
+        codes::EMR_SETTEXTALIGN => record
+            .u32(8)
+            .map(|flags| text_align(warnings, record.record_type, flags)),
+        codes::EMR_SETTEXTCOLOR => record.u32(8).map(|value| Command::TextColor(color(value))),
+        codes::EMR_SETBKCOLOR => record
+            .u32(8)
+            .map(|value| Command::BackgroundColor(color(value))),
+        codes::EMR_MOVETOEX => record.point(8).map(Command::MoveTo),
+        codes::EMR_SAVEDC => Some(Command::Save),
+        codes::EMR_RESTOREDC => record.i32(8).and_then(Restore::emf).map(Command::Restore),
+        // Modes that the player does not keep: it draws no background behind text, keeps an
+        // extent as it is, draws left to right and adds no space to the break characters.
+        codes::EMR_SETBKMODE => return record.u32(8).map(|mode| kept(mode == codes::TRANSPARENT)),
+        codes::EMR_SCALEVIEWPORTEXTEX | codes::EMR_SCALEWINDOWEXTEX => {
+            return scales_by_one(record).map(kept);
+        }
+        codes::EMR_SETLAYOUT => {
+            return record
+                .u32(8)
+                .map(|layout| kept(layout & codes::LAYOUT_RTL == 0));
+        }
+        codes::EMR_SETTEXTJUSTIFICATION => return record.i32(8).map(|extra| kept(extra == 0)),
+        // The objects.
+        codes::EMR_SELECTOBJECT => record.u32(8).map(ObjectChange::Select).map(Command::Object),
+        codes::EMR_EXTCREATEFONTINDIRECTW => create_font(record, warnings),
+        codes::EMR_DELETEOBJECT => record.u32(8).map(ObjectChange::Delete).map(Command::Object),
+        codes::EMR_CREATEPEN => create_pen(record, warnings),
+        codes::EMR_EXTCREATEPEN => create_ext_pen(record, warnings),
+        codes::EMR_CREATEBRUSHINDIRECT => create_brush(record, warnings),
+        // Lines, polygons and the shapes of rectangles and ellipses.
+        codes::EMR_LINETO => record
+            .point(8)
+            .map(|to| Command::Shape(Shape::LineTo(vec![to]))),
+        codes::EMR_POLYLINETO | codes::EMR_POLYLINETO16 => {
+            record.points(short).map(Shape::LineTo).map(Command::Shape)
+        }
+        codes::EMR_POLYBEZIERTO | codes::EMR_POLYBEZIERTO16 => record
+            .points(short)
+            .map(Shape::BezierTo)
+            .map(Command::Shape),
+        codes::EMR_POLYLINE | codes::EMR_POLYLINE16 => record
+            .points(short)
+            .map(|points| figures(false)(vec![points])),
+        codes::EMR_POLYGON | codes::EMR_POLYGON16 => record
+            .points(short)
+            .map(|points| figures(true)(vec![points])),
+        codes::EMR_POLYPOLYLINE | codes::EMR_POLYPOLYLINE16 => {
+            poly_figures(record, short).map(figures(false))
+        }
+        codes::EMR_POLYPOLYGON | codes::EMR_POLYPOLYGON16 => {
+            poly_figures(record, short).map(figures(true))
+        }
+        codes::EMR_RECTANGLE | codes::EMR_ROUNDRECT => rectangle(record),
+        codes::EMR_ELLIPSE => record.rect(8).map(Shape::Ellipse).map(Command::Shape),
+        // Paths. The end of a path changes nothing until its use.
+        codes::EMR_BEGINPATH => Some(Command::BeginPath),
+        codes::EMR_CLOSEFIGURE => Some(Command::CloseFigure),
+        codes::EMR_FILLPATH | codes::EMR_STROKEANDFILLPATH | codes::EMR_STROKEPATH => {
+            Some(Command::DrawPath {
+                fill: kind != codes::EMR_STROKEPATH,
+                stroke: kind != codes::EMR_FILLPATH,
+            })
+        }
+        codes::EMR_ENDPATH => return Some(Decoded::Ignored),
+        codes::EMR_ABORTPATH => Some(Command::AbortPath),
+        // The clip.
+        codes::EMR_INTERSECTCLIPRECT => record
+            .rect(8)
+            .map(|rectangle| Command::Clip(ClipChange::Intersect(rectangle))),
+        codes::EMR_SELECTCLIPPATH => record
+            .u32(8)
+            .map(|mode| Command::Clip(ClipChange::Path(Combine::of(mode)))),
+        codes::EMR_EXTSELECTCLIPRGN => clip_region(record),
+        codes::EMR_SETMETARGN => Some(Command::Clip(ClipChange::Meta)),
+        // Bitmaps, raster fills and text.
+        codes::EMR_BITBLT | codes::EMR_STRETCHBLT => blit(record),
+        codes::EMR_STRETCHDIBITS => stretch_dib(record),
+        codes::EMR_ALPHABLEND => alpha_blend(record),
+        codes::EMR_EXTTEXTOUTW => text(record, warnings),
+        _ if DRAWS.contains(&kind) => return Some(Decoded::Skipped),
+        _ => return Some(Decoded::Ignored),
+    };
+    command.map(Decoded::Command)
+}
+
+/// Whether a record of the type `kind` gives its points with 16-bit coordinates.
+fn short_points(kind: u32) -> bool {
+    matches!(
+        kind,
+        codes::EMR_POLYLINETO16
+            | codes::EMR_POLYBEZIERTO16
+            | codes::EMR_POLYLINE16
+            | codes::EMR_POLYGON16
+            | codes::EMR_POLYPOLYLINE16
+            | codes::EMR_POLYPOLYGON16
+    )
+}
+
+/// `EMR_RECTANGLE` and `EMR_ROUNDRECT`: a rounded rectangle asks for rounded corners when the
+/// size of its corners is not 0 or is missing.
+fn rectangle(record: &Record<'_>) -> Option<Command<'static>> {
+    let corners = record.rect(8)?;
+    let square = record
+        .size(24)
+        .is_none_or(|corner| corner.width == 0.0 && corner.height == 0.0);
+    Some(Command::Shape(Shape::Rectangle {
+        corners,
+        rounded: record.kind() == codes::EMR_ROUNDRECT && !square,
+    }))
+}
+
+/// `EMR_MODIFYWORLDTRANSFORM`: its transform and how it changes the world transform; `None`
+/// for another mode.
+fn modify_world(record: &Record<'_>) -> Option<Command<'static>> {
+    let change = xform(record, 8)?;
+    let how = match record.u32(32)? {
+        codes::MWT_IDENTITY => WorldChange::Identity,
+        codes::MWT_LEFTMULTIPLY => WorldChange::LeftMultiply,
+        codes::MWT_RIGHTMULTIPLY => WorldChange::RightMultiply,
+        codes::MWT_SET => WorldChange::Set,
+        _ => return None,
+    };
+    Some(Command::ModifyWorld(change, how))
+}
+
+/// Whether a scale of an extent scales x by one and then y by one: each fraction gives its
+/// numerator and then its denominator.
+fn scales_by_one(record: &Record<'_>) -> Option<bool> {
+    let one = |at| Some(record.i32(at)? == record.i32(at + 4)?);
+    Some(one(8)? && one(16)?)
+}
+
+/// `EMR_EXTCREATEFONTINDIRECTW`. The width, the strike-out and a character set that MS-WMF
+/// does not name warn.
+fn create_font(record: &Record<'_>, warnings: &mut Warnings) -> Option<Command<'static>> {
+    let honoured =
+        record.i32(16)? == 0 && record.u8(34)? == 0 && CharacterSet::names(record.u8(35)?);
+    honour(warnings, record.record_type, honoured);
+    let face: Vec<u16> = (0..32)
+        .filter_map(|index| {
+            let at = 40 + 2 * index;
+            let bytes = record.bytes.get(at..at + 2)?;
+            Some(u16::from_le_bytes(bytes.try_into().ok()?))
+        })
+        .take_while(|unit| *unit != 0)
+        .collect();
+    let font = Font {
+        face: String::from_utf16_lossy(&face),
+        height: record.i32(12)?,
+        escapement: record.i32(20)?,
+        weight: record.i32(28)?,
+        italic: record.u8(32)? != 0,
+        underline: record.u8(33)? != 0,
+        charset: CharacterSet::of(record.u8(35)?),
+        charset_value: record.u8(35)?,
+        pitch_and_family: record.u8(39)?,
+    };
+    created(record, Object::Font(font))
+}
+
+/// `EMR_CREATEPEN`: style, width and color.
+fn create_pen(record: &Record<'_>, warnings: &mut Warnings) -> Option<Command<'static>> {
+    let (style, width) = (record.u32(12)?, f64::from(record.i32(16)?));
+    let object = Object::Pen(pen(
+        warnings,
+        record.record_type,
+        style,
+        width,
+        record.u32(24),
+    ));
+    created(record, object)
+}
+
+/// `EMR_EXTCREATEPEN`: a geometric pen has a width in logical units, and a cosmetic one is one
+/// device pixel wide. A style or a brush style that the player does not draw, and a record too
+/// short for its color, warn.
+fn create_ext_pen(record: &Record<'_>, warnings: &mut Warnings) -> Option<Command<'static>> {
+    let plain = plain_pen(record.u32(28)?) && plain_brush(record.u32(36)?);
+    let style = record.u32(28)?;
+    let width = record.u32(32)?;
+    let geometric = style & codes::PS_GEOMETRIC != 0;
+    // A pen with a brush of the null style draws nothing either.
+    let drawn = style & codes::PS_STYLE_MASK != codes::PS_NULL && record.u32(36)? != codes::BS_NULL;
+    let pen = Pen {
+        color: drawn.then(|| color(record.u32(40).unwrap_or(0))),
+        width: (geometric && width > 0).then(|| f64::from(width)),
+    };
+    honour(
+        warnings,
+        record.record_type,
+        plain && record.u32(40).is_some(),
+    );
+    created(record, Object::Pen(pen))
+}
+
+/// `EMR_CREATEBRUSHINDIRECT`: style and color.
+fn create_brush(record: &Record<'_>, warnings: &mut Warnings) -> Option<Command<'static>> {
+    let style = record.u32(12)?;
+    let object = Object::Brush(brush(warnings, record.record_type, style, record.u32(16)));
+    created(record, object)
+}
+
+/// The creation of `object` at the index that an object record names.
+fn created(record: &Record<'_>, object: Object) -> Option<Command<'static>> {
+    Some(Command::Object(ObjectChange::Create(
+        record.u32(8)?,
+        object,
+    )))
+}
+
+/// `EMR_POLYPOLYGON16` and its kin: a count of figures, the number of points of each, and the
+/// points of each figure.
+fn poly_figures(record: &Record<'_>, short: bool) -> Option<Vec<Vec<Point>>> {
+    let figures = usize::try_from(record.u32(24)?).ok()?;
+    let counts: Vec<usize> = (0..figures)
+        .map(|index| usize::try_from(record.u32(32 + 4 * index)?).ok())
+        .collect::<Option<_>>()?;
+    let total = counts.iter().sum();
+    let points = record.points_at(32 + 4 * figures, total, short)?;
+    let mut rest = points.as_slice();
+    let mut shapes = Vec::new();
+    for count in counts {
+        let (these, after) = rest.split_at_checked(count)?;
+        rest = after;
+        shapes.push(these.to_vec());
+    }
+    Some(shapes)
+}
+
+/// `EMR_EXTSELECTCLIPRGN`: a region that replaces the clip region or cuts it, or without a
+/// region the default clip region; `None` when one of the region's rectangles does not read,
+/// or when the region counts more rectangles than its data holds.
+fn clip_region(record: &Record<'_>) -> Option<Command<'static>> {
+    let size = usize::try_from(record.u32(8)?).ok()?;
+    let combine = Combine::of(record.u32(12)?);
+    if size < REGION_HEADER {
+        return Some(Command::Clip(ClipChange::Region {
+            combine,
+            region: None,
+        }));
+    }
+    let count = usize::try_from(record.u32(REGION_DATA + 8)?).ok()?;
+    if count > size.checked_sub(REGION_HEADER)? / RECTANGLE {
+        return None;
+    }
+    let region = (0..count)
+        .map(|index| record.rect(REGION_DATA + REGION_HEADER + RECTANGLE * index))
+        .collect::<Option<_>>()?;
+    Some(Command::Clip(ClipChange::Region {
+        combine,
+        region: Some(region),
+    }))
+}
+
+/// `EMR_BITBLT` and `EMR_STRETCHBLT`: a bitmap, or without one a fill of the rectangle with the
+/// brush, white or black, or a raster operation without a source; `None` for another raster
+/// operation.
+fn blit<'a>(record: &Record<'a>) -> Option<Command<'a>> {
+    let corners = Rectangle::at(record.point(24)?, record.size(32)?);
+    let operation = record.u32(40)?;
+    let info_size = record.u32(88)?;
+    if info_size == 0 {
+        return sourceless(operation, corners);
+    }
+    Some(Command::Bitmap {
+        corners,
+        bitmap: record.dib([84, 88, 92, 96, 80])?,
+        source: None,
+        draw: Draw::of(operation)?,
+    })
+}
+
+/// `EMR_STRETCHDIBITS`: a part of a bitmap stretched to a rectangle, or a raster operation
+/// without a source in it; `None` for another raster operation.
+fn stretch_dib<'a>(record: &Record<'a>) -> Option<Command<'a>> {
+    let operation = record.u32(68)?;
+    let corner = record.point(24)?;
+    let size = record.size(72)?;
+    if record.u32(52)? == 0 {
+        return Raster::boxed(operation, Rectangle::at(corner, size));
+    }
+    let source = Part {
+        x: record.i32(32)?,
+        y: record.i32(36)?,
+        width: record.i32(40)?,
+        height: record.i32(44)?,
+    };
+    let bitmap = record.dib([48, 52, 56, 60, 64])?;
+    Some(Command::Bitmap {
+        corners: Rectangle::at(corner, size),
+        bitmap,
+        source: Some(source),
+        draw: Draw::of(operation)?,
+    })
+}
+
+/// `EMR_ALPHABLEND`: a part of a bitmap stretched to a rectangle over what lies under it, at
+/// the alpha of each of its pixels; `None` for another operation than `AC_SRC_OVER`. The
+/// constant alpha and the alpha format of its `BLENDFUNCTION` change nothing: Word draws the
+/// bitmap at the alpha in its pixels under each of them.
+fn alpha_blend<'a>(record: &Record<'a>) -> Option<Command<'a>> {
+    if record.u8(40)? != codes::AC_SRC_OVER {
+        return None;
+    }
+    let source = Part {
+        x: record.i32(44)?,
+        y: record.i32(48)?,
+        width: record.i32(100)?,
+        height: record.i32(104)?,
+    };
+    Some(Command::Bitmap {
+        corners: Rectangle::at(record.point(24)?, record.size(32)?),
+        bitmap: record.dib([84, 88, 92, 96, 80])?,
+        source: Some(source),
+        draw: Draw::Alpha,
+    })
+}
+
+/// `EMR_EXTTEXTOUTW`. Text in glyph indices is left out. With `ETO_CLIPPED`, the text shows
+/// only inside the record's rectangle, and with `ETO_OPAQUE` the background color fills the
+/// rectangle first. Advances that move a character down or up, which the player does not draw,
+/// warn.
+fn text(record: &Record<'_>, warnings: &mut Warnings) -> Option<Command<'static>> {
+    let options = record.u32(52)?;
+    if options & codes::ETO_GLYPH_INDEX != 0 {
+        return None;
+    }
+    let rectangle = record.rect(56);
+    let background = rectangle.and_then(|rectangle| text_background(options, rectangle));
+    let count = record.u32(44)?;
+    let string = record.slice(record.u32(48)?, count.checked_mul(2)?)?;
+    let units16: Vec<u16> = string
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    let text = String::from_utf16_lossy(&units16);
+    let advances = advances(record, count, options);
+    if moves_down(record, count, options) {
+        let (record, option) = (record.record_type, codes::ETO_PDY);
+        warnings.push(Warning::OptionNotHonoured { record, option });
+    }
+    let clip = match rectangle.filter(|_| options & codes::ETO_CLIPPED != 0) {
+        Some(rectangle) => TextClip::Inside(rectangle),
+        None => TextClip::Whole,
+    };
+    Some(Command::Text(TextLine {
+        text: TextUnits::Wide(text),
+        reference: record.point(36)?,
+        advances,
+        clip,
+        background,
+        mode: graphics_mode(record),
+    }))
+}
+
+/// The graphics mode of a text record, from its `iGraphicsMode`.
+fn graphics_mode(record: &Record<'_>) -> GraphicsMode {
+    if record.u32(24) == Some(codes::GM_ADVANCED) {
+        GraphicsMode::Advanced
+    } else {
+        GraphicsMode::Compatible
+    }
+}
+
+/// Whether a text record with `ETO_PDY` moves a character down or up: the player keeps only
+/// the advance across of each pair.
+fn moves_down(record: &Record<'_>, count: u32, options: u32) -> bool {
+    let offset = record.u32(72).unwrap_or(0);
+    if options & codes::ETO_PDY == 0 || offset == 0 {
+        return false;
+    }
+    let (Ok(start), Ok(count)) = (usize::try_from(offset), usize::try_from(count)) else {
+        return false;
+    };
+    (0..count).any(|index| record.i32(start + index * 8 + 4).is_some_and(|dy| dy != 0))
+}
+
+/// The advances of a text record in logical units, when it gives them.
+fn advances(record: &Record<'_>, count: u32, options: u32) -> Option<Vec<f64>> {
+    let offset = record.u32(72)?;
+    if offset == 0 {
+        return None;
+    }
+    let step = if options & codes::ETO_PDY == 0 { 4 } else { 8 };
+    let start = usize::try_from(offset).ok()?;
+    (0..usize::try_from(count).ok()?)
+        .map(|index| record.i32(start + index * step).map(f64::from))
+        .collect()
+}
+
+/// The `XFORM` at an offset; `None` for a value that is not finite.
+fn xform(record: &Record<'_>, offset: usize) -> Option<Affine> {
+    let mut values = [0.0; 6];
+    for (index, value) in values.iter_mut().enumerate() {
+        *value = f64::from(record.f32(offset + 4 * index)?);
+    }
+    values
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(Affine(values))
+}

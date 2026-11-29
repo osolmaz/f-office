@@ -1,0 +1,537 @@
+//! The effects of DrawingML (ECMA-376 Part 1, 20.1.8 and 20.1.5): the effects of a shape or a
+//! picture (`a:effectLst`, `a:effectDag`), its 3-D look (`a:scene3d`, `a:sp3d`), and the color
+//! effects of a picture (the children of `a:blip`). The readers give an outer shadow that a
+//! layout can draw ([`OuterShadow`]), and warn of each other effect with a [`Feature`] and draw
+//! the shape or the picture without it.
+
+use f_office_paint::{ColorEffect, Opacity, Rgb};
+use f_office_units::Length;
+use f_office_warnings::Warnings;
+use f_office_xml::{Document, NodeId};
+
+use crate::color::{DrawColor, PlaceholderModifiers, SchemeColors, percentage};
+use crate::fixed;
+use crate::theme::ShapeTheme;
+use crate::{A, Feature, Warning, attribute_of, emus_of, integer_of};
+
+/// The units of a whole in a shadow's scale (`sx`, `sy`, `ST_Percentage`): 100,000.
+const WHOLE_SCALE: i64 = 100_000;
+
+/// An outer shadow of a shape (`a:outerShdw`, ECMA-376 Part 1, 20.1.8.49) that a layout can
+/// draw: of the shape's own size and not skewed (`sx` and `sy` of 100%, `kx` and `ky` of 0), so
+/// that its alignment (`algn`) moves nothing. It casts the shape moved by its distance in its
+/// direction, blurred by its radius, in its color.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OuterShadow {
+    /// The radius of its blur (`blurRad`), 0 for a sharp shadow.
+    pub blur: Length,
+    /// How far it lies from the shape (`dist`).
+    pub distance: Length,
+    /// The direction in which it lies, in 60,000ths of a degree clockwise from the right
+    /// (`dir`).
+    pub direction: i64,
+    /// Whether it turns and flips with its shape (`rotWithShape`, true by default).
+    turns_with_shape: bool,
+    /// Its color, with its alpha.
+    color: DrawColor,
+}
+
+/// How far an outer shadow lies right of and below its shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowOffset {
+    /// How far right of the shape it lies, below 0 when it lies left of it.
+    pub across: Length,
+    /// How far below the shape it lies, below 0 when it lies above it.
+    pub down: Length,
+}
+
+impl ShadowOffset {
+    /// The offset of a shadow that lies `distance` away in the direction `direction`, in
+    /// 60,000ths of a degree clockwise from the right (`ST_PositiveFixedAngle`): the distance
+    /// times the direction's cosine across and its sine down, each rounded to the nearest unit,
+    /// a half away from 0.
+    #[must_use]
+    pub fn of(distance: Length, direction: i64) -> Self {
+        let [sin, cos] = fixed::sin_cos(i128::from(direction) * fixed::ONE);
+        let along = |share: i128| {
+            let units = fixed::rounded(i128::from(distance.units()) * share, fixed::UNIT);
+            Length::from_units(i64::try_from(units).unwrap_or(0))
+        };
+        Self {
+            across: along(cos),
+            down: along(sin),
+        }
+    }
+}
+
+/// The color of an outer shadow and how opaque it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowColor {
+    /// Its color.
+    pub rgb: Rgb,
+    /// How opaque it is, from its alpha.
+    pub opacity: Opacity,
+}
+
+impl OuterShadow {
+    /// The shadow's color and opacity in `theme`'s colors, or `None` when they do not give
+    /// it.
+    #[must_use]
+    pub fn color(&self, theme: &ShapeTheme) -> Option<ShadowColor> {
+        let (rgb, opacity) = self.color.resolve(&theme.colors)?;
+        Some(ShadowColor { rgb, opacity })
+    }
+
+    /// How far the shadow lies right of and below its shape: its distance in its direction
+    /// ([`ShadowOffset::of`]).
+    #[must_use]
+    pub fn offset(&self) -> ShadowOffset {
+        ShadowOffset::of(self.distance, self.direction)
+    }
+
+    /// Whether the shadow turns and flips with its shape (`rotWithShape`).
+    pub(crate) const fn turns_with_shape(&self) -> bool {
+        self.turns_with_shape
+    }
+
+    /// Returns this shadow with its offset direction rotated clockwise by `rotation` (in
+    /// 60,000ths of a degree) when `rotWithShape` is enabled.
+    pub(crate) fn rotated_by(mut self, rotation: i64) -> Self {
+        if self.turns_with_shape && rotation != 0 {
+            self.direction = (self.direction + rotation).rem_euclid(21_600_000);
+        }
+        self
+    }
+}
+
+/// The effects of an effect list (`a:effectLst`, ECMA-376 Part 1, 20.1.8.26), by their element
+/// names, with the feature of each.
+const EFFECTS: [(&str, Feature); 8] = [
+    ("blur", Feature::OtherEffect),
+    ("fillOverlay", Feature::OtherEffect),
+    ("glow", Feature::Glow),
+    ("innerShdw", Feature::Shadow),
+    ("outerShdw", Feature::Shadow),
+    ("prstShdw", Feature::Shadow),
+    ("reflection", Feature::Reflection),
+    ("softEdge", Feature::SoftEdge),
+];
+
+/// The outer shadow of the effect list of the properties `props` of a shape or a picture
+/// (`spPr`) that a layout can draw ([`OuterShadow`]), the first in the list, of which it does
+/// not warn; and warns in `warnings` of each other feature of the effects and the 3-D look,
+/// once for each feature: another effect of its effect list, a graph of effects with an effect
+/// in it, and a 3-D look (`three_d`). An empty effect list gives no warning. A caller that does
+/// not draw the outer shadow warns of [`Feature::Shadow`] itself.
+pub fn effects(
+    doc: &Document,
+    props: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> Option<OuterShadow> {
+    let shadow = doc
+        .child(props, A, "effectLst")
+        .and_then(|list| doc.child(list, A, "outerShdw"))
+        .and_then(|node| outer_shadow(doc, node, warnings).map(|shadow| (node, shadow)));
+    for feature in features(doc, props, shadow.as_ref().map(|(node, _)| *node), warnings) {
+        warnings.push(Warning::FeatureNotSupported { feature });
+    }
+    shadow.map(|(_, shadow)| shadow)
+}
+
+/// An outer shadow defined in a theme's effect style (`a:effectStyle/a:effectLst/a:outerShdw`),
+/// whose color is either a concrete [`DrawColor`] or the placeholder color (`phClr`) with its
+/// [`PlaceholderModifiers`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ThemeShadow {
+    blur: Length,
+    distance: Length,
+    direction: i64,
+    turns_with_shape: bool,
+    color: ThemeShadowColor,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThemeShadowColor {
+    Fixed(DrawColor),
+    Placeholder(PlaceholderModifiers),
+}
+
+impl ThemeShadow {
+    /// Resolves this theme shadow for a shape whose `a:effectRef` holds `reference_color`.
+    pub(crate) fn resolve(&self, reference_color: Option<&DrawColor>) -> Option<OuterShadow> {
+        let color = match &self.color {
+            ThemeShadowColor::Fixed(color) => color.clone(),
+            ThemeShadowColor::Placeholder(modifiers) => {
+                reference_color?.clone().in_place_of(*modifiers)
+            }
+        };
+        Some(OuterShadow {
+            blur: self.blur,
+            distance: self.distance,
+            direction: self.direction,
+            turns_with_shape: self.turns_with_shape,
+            color,
+        })
+    }
+}
+
+/// The geometry of an outer shadow (`blur`, `distance`, `direction`, `turns_with_shape`) when
+/// a layout can draw it (unscaled, unskewed, non-negative direction/blur/distance).
+fn outer_shadow_geometry(
+    doc: &Document,
+    node: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> Option<(Length, Length, i64, bool)> {
+    let mut value =
+        |name: &str, default: i64| integer_of(doc, node, name, warnings).unwrap_or(default);
+    let plain = value("sx", WHOLE_SCALE) == WHOLE_SCALE
+        && value("sy", WHOLE_SCALE) == WHOLE_SCALE
+        && value("kx", 0) == 0
+        && value("ky", 0) == 0;
+    let direction = value("dir", 0);
+    if !plain || direction < 0 {
+        return None;
+    }
+    let blur = emus_of(doc, node, "blurRad", warnings).unwrap_or(Length::ZERO);
+    let distance = emus_of(doc, node, "dist", warnings).unwrap_or(Length::ZERO);
+    if blur < Length::ZERO || distance < Length::ZERO {
+        return None;
+    }
+    let turns_with_shape = doc
+        .attribute(node, None, "rotWithShape")
+        .is_none_or(crate::boolean);
+    Some((blur, distance, direction, turns_with_shape))
+}
+
+/// The outer shadow of `node` (`a:outerShdw`), or `None` when a layout cannot draw it: when it
+/// is scaled or skewed, or gives no color. A length or an angle that does not read counts as
+/// missing, with a warning in `warnings`, and a missing one as the schema's default: no blur,
+/// no distance, the direction 0 and no scale or skew.
+fn outer_shadow(
+    doc: &Document,
+    node: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> Option<OuterShadow> {
+    let (blur, distance, direction, turns_with_shape) = outer_shadow_geometry(doc, node, warnings)?;
+    Some(OuterShadow {
+        blur,
+        distance,
+        direction,
+        turns_with_shape,
+        color: DrawColor::read(doc, node, warnings)?,
+    })
+}
+
+/// Reads an effect style (`a:effectStyle`) of a theme: its drawable outer shadow (supporting
+/// both concrete colors and `phClr` with placeholder modifiers), and whether the style holds
+/// any other effect or 3-D look that F-Office does not draw.
+pub(crate) fn effect_style(
+    doc: &Document,
+    style: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> (Option<ThemeShadow>, bool) {
+    let drawn = doc
+        .child(style, A, "effectLst")
+        .and_then(|list| doc.child(list, A, "outerShdw"))
+        .and_then(|node| {
+            let (blur, distance, direction, turns_with_shape) =
+                outer_shadow_geometry(doc, node, warnings)?;
+            let color = PlaceholderModifiers::read_child(doc, node, warnings)
+                .map(ThemeShadowColor::Placeholder)
+                .or_else(|| DrawColor::read(doc, node, warnings).map(ThemeShadowColor::Fixed))?;
+            Some((
+                node,
+                ThemeShadow {
+                    blur,
+                    distance,
+                    direction,
+                    turns_with_shape,
+                    color,
+                },
+            ))
+        });
+    let left_out =
+        !features(doc, style, drawn.as_ref().map(|(node, _)| *node), warnings).is_empty();
+    (drawn.map(|(_, shadow)| shadow), left_out)
+}
+
+/// The features of the effects and the 3-D look of the properties `props`, each once, as
+/// [`effects`] warns of them, without the effect `drawn` that a layout draws, with the
+/// warnings of the values of the 3-D look in `warnings`.
+fn features(
+    doc: &Document,
+    props: NodeId,
+    drawn: Option<NodeId>,
+    warnings: &mut Warnings<Warning>,
+) -> Vec<Feature> {
+    let mut features = Vec::new();
+    let listed = doc
+        .child(props, A, "effectLst")
+        .into_iter()
+        .flat_map(|list| doc.child_elements(list))
+        .filter(|effect| Some(*effect) != drawn)
+        .filter_map(|effect| {
+            EFFECTS
+                .iter()
+                .find(|(name, _)| doc.is(effect, A, name))
+                .map(|&(_, feature)| feature)
+        });
+    let graph = doc
+        .child(props, A, "effectDag")
+        .filter(|graph| doc.child_elements(*graph).next().is_some())
+        .map(|_| Feature::OtherEffect);
+    let look = three_d(doc, props, warnings).then_some(Feature::ThreeD);
+    for feature in listed.chain(graph).chain(look) {
+        if !features.contains(&feature) {
+            features.push(feature);
+        }
+    }
+    features
+}
+
+/// Whether the properties `props` give a 3-D look (ECMA-376 Part 1, 20.1.5): a camera
+/// (`a:scene3d/a:camera`) other than the flat view from the front (`orthographicFront`) or
+/// turned by its `a:rot`, or a shape with a bevel (`a:bevelT`, `a:bevelB`) of some size, an
+/// extrusion (`extrusionH`) or a contour (`contourW`) other than zero (`a:sp3d`). A light rig alone
+/// changes nothing on a flat shape, and a missing size of a bevel is the schema's default,
+/// 76,200 EMU. A size or an angle that is given and does not read counts as zero, with a
+/// warning in `warnings`. The 3-D look gives only the warning of [`Feature::ThreeD`], as
+/// F-Office draws none.
+fn three_d(doc: &Document, props: NodeId, warnings: &mut Warnings<Warning>) -> bool {
+    let mut value = |node: NodeId, name: &str| {
+        attribute_of(
+            doc,
+            node,
+            name,
+            |text| text.trim().parse::<i64>().ok(),
+            warnings,
+        )
+    };
+    let turned = doc
+        .child(props, A, "scene3d")
+        .and_then(|scene| doc.child(scene, A, "camera"))
+        .is_some_and(|camera| {
+            doc.attribute(camera, None, "prst") != Some("orthographicFront")
+                || doc.child(camera, A, "rot").is_some_and(|rot| {
+                    ["lat", "lon", "rev"]
+                        .iter()
+                        .any(|n| value(rot, n).is_some_and(|angle| angle != 0))
+                })
+        });
+    let shaped = doc.child(props, A, "sp3d").is_some_and(|shape| {
+        let bevel = ["bevelT", "bevelB"]
+            .iter()
+            .filter_map(|name| doc.child(shape, A, name))
+            .any(|bevel| {
+                ["w", "h"].iter().any(|n| {
+                    doc.attribute(bevel, None, n).is_none()
+                        || value(bevel, n).is_some_and(|size| size != 0)
+                })
+            });
+        bevel
+            || ["extrusionH", "contourW"]
+                .iter()
+                .any(|n| value(shape, n).is_some_and(|size| size != 0))
+    });
+    turned || shaped
+}
+
+/// A color effect of a picture (`a:blip` child, ECMA-376 Part 1, 20.1.8) that F-Office applies
+/// to decoded pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PictureColorEffect {
+    /// Grayscale (`a:grayscl`).
+    Grayscale,
+    /// Brightness and contrast (`a:lum`), in thousandths of a percent (`-100_000..=100_000`).
+    Luminance {
+        /// Brightness shift in thousandths of a percent.
+        bright: i32,
+        /// Contrast adjustment in thousandths of a percent.
+        contrast: i32,
+    },
+    /// Bi-level black-and-white threshold (`a:biLevel`), in thousandths of a percent
+    /// (`0..=100_000`).
+    BiLevel {
+        /// Threshold in thousandths of a percent.
+        threshold: i32,
+    },
+    /// Duotone linear ramp from `dark` to `light` by luminance (`a:duotone`).
+    Duotone {
+        /// Color mapped to black.
+        dark: DrawColor,
+        /// Color mapped to white.
+        light: DrawColor,
+    },
+    /// Color replacement (`a:clrChange`).
+    ColorChange {
+        /// Source color to match.
+        from: DrawColor,
+        /// Replacement color (with optional alpha).
+        to: DrawColor,
+        /// Whether replacement updates alpha and uses the alpha-enabled matching tolerance.
+        use_alpha: bool,
+    },
+}
+
+impl PictureColorEffect {
+    /// Resolves this picture color effect against `scheme`, returning `None` when a referenced
+    /// theme color is absent from `scheme`.
+    #[must_use]
+    pub fn resolve(&self, scheme: &SchemeColors) -> Option<ColorEffect> {
+        match self {
+            Self::Grayscale => Some(ColorEffect::Gray709),
+            Self::Luminance { bright, contrast } => Some(ColorEffect::Luminance {
+                bright: *bright,
+                contrast: *contrast,
+            }),
+            Self::BiLevel { threshold } => Some(ColorEffect::BiLevel {
+                threshold: *threshold,
+            }),
+            Self::Duotone { dark, light } => Some(ColorEffect::Duotone {
+                dark: dark.resolve(scheme)?.0,
+                light: light.resolve(scheme)?.0,
+            }),
+            Self::ColorChange {
+                from,
+                to,
+                use_alpha,
+            } => {
+                let (from, _) = from.resolve(scheme)?;
+                let (to, opacity) = to.resolve(scheme)?;
+                let alpha = (opacity.share() * 255 + 50_000) / 100_000;
+                let to_alpha = u8::try_from(alpha.clamp(0, 255)).unwrap_or(u8::MAX);
+                Some(ColorEffect::ColorChange {
+                    from,
+                    to,
+                    to_alpha,
+                    use_alpha: *use_alpha,
+                })
+            }
+        }
+    }
+}
+
+/// Reads the supported color effects of a picture's image (`a:blip`) in written element order
+/// (`a:grayscl`, `a:lum`, `a:biLevel`, `a:duotone`, `a:clrChange`), and warns once in `warnings`
+/// of [`Feature::PictureEffect`] when `blip` holds any other DrawingML color effect (or a
+/// malformed supported one). Transparency (`a:alphaModFix`), extensions (`a:extLst`), and a zero
+/// `a:lum` neither push a color effect nor warn.
+pub fn picture_effects(
+    doc: &Document,
+    blip: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> Vec<PictureColorEffect> {
+    let mut effects = Vec::new();
+    let mut unsupported = false;
+    for child in doc.child_elements(blip) {
+        let Some(element) = doc.element(child) else {
+            continue;
+        };
+        let name = element.name.local.as_str();
+        if !doc.is(child, A, name) {
+            continue;
+        }
+        match read_picture_effect(doc, child, name, warnings) {
+            ReadPictureEffect::Ignore => {}
+            ReadPictureEffect::Supported(effect) => effects.push(effect),
+            ReadPictureEffect::Unsupported => unsupported = true,
+        }
+    }
+    if unsupported {
+        warnings.push(Warning::FeatureNotSupported {
+            feature: Feature::PictureEffect,
+        });
+    }
+    effects
+}
+
+enum ReadPictureEffect {
+    Ignore,
+    Supported(PictureColorEffect),
+    Unsupported,
+}
+
+/// Reads one DrawingML child element of `a:blip`.
+fn read_picture_effect(
+    doc: &Document,
+    node: NodeId,
+    name: &str,
+    warnings: &mut Warnings<Warning>,
+) -> ReadPictureEffect {
+    match name {
+        "alphaModFix" | "extLst" => ReadPictureEffect::Ignore,
+        "grayscl" => ReadPictureEffect::Supported(PictureColorEffect::Grayscale),
+        "lum" => read_lum(doc, node),
+        "biLevel" => read_bilevel(doc, node),
+        "duotone" => read_duotone(doc, node, warnings),
+        "clrChange" => read_clr_change(doc, node, warnings),
+        _ => ReadPictureEffect::Unsupported,
+    }
+}
+
+/// Reads `a:lum` (`bright`, `contrast`).
+fn read_lum(doc: &Document, node: NodeId) -> ReadPictureEffect {
+    let parse = |attr: &str| match doc.attribute(node, None, attr) {
+        None => Some(0_i64),
+        Some(value) => percentage(value),
+    };
+    let (Some(bright), Some(contrast)) = (parse("bright"), parse("contrast")) else {
+        return ReadPictureEffect::Unsupported;
+    };
+    if bright == 0 && contrast == 0 {
+        return ReadPictureEffect::Ignore;
+    }
+    let clamp = |v: i64| i32::try_from(v.clamp(-100_000, 100_000)).unwrap_or(0);
+    ReadPictureEffect::Supported(PictureColorEffect::Luminance {
+        bright: clamp(bright),
+        contrast: clamp(contrast),
+    })
+}
+
+/// Reads `a:biLevel` (`thresh`).
+fn read_bilevel(doc: &Document, node: NodeId) -> ReadPictureEffect {
+    let Some(thresh) = doc.attribute(node, None, "thresh").and_then(percentage) else {
+        return ReadPictureEffect::Unsupported;
+    };
+    let threshold = i32::try_from(thresh.clamp(0, 100_000)).unwrap_or(0);
+    ReadPictureEffect::Supported(PictureColorEffect::BiLevel { threshold })
+}
+
+/// Reads `a:duotone` (two direct color children).
+fn read_duotone(
+    doc: &Document,
+    node: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> ReadPictureEffect {
+    let mut colors = DrawColor::read_all(doc, node, warnings).into_iter();
+    let (Some(dark), Some(light), None) = (colors.next(), colors.next(), colors.next()) else {
+        return ReadPictureEffect::Unsupported;
+    };
+    ReadPictureEffect::Supported(PictureColorEffect::Duotone { dark, light })
+}
+
+/// Reads `a:clrChange` (`a:clrFrom`, `a:clrTo`, optional `useA` defaulting to `true`).
+fn read_clr_change(
+    doc: &Document,
+    node: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> ReadPictureEffect {
+    let from = doc
+        .child(node, A, "clrFrom")
+        .and_then(|c| DrawColor::read(doc, c, warnings));
+    let to = doc
+        .child(node, A, "clrTo")
+        .and_then(|c| DrawColor::read(doc, c, warnings));
+    let (Some(from), Some(to)) = (from, to) else {
+        return ReadPictureEffect::Unsupported;
+    };
+    let use_alpha = doc.attribute(node, None, "useA").is_none_or(crate::boolean);
+    ReadPictureEffect::Supported(PictureColorEffect::ColorChange {
+        from,
+        to,
+        use_alpha,
+    })
+}
+
+#[cfg(test)]
+mod tests;

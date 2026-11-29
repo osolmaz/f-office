@@ -1,0 +1,1786 @@
+use super::{
+    BAR_SIDE, DISPLAY_JUSTIFICATION, FRACTION_KIND, LETTER_STYLE, LIMIT_LOCATION,
+    display_alignment, holds_only_equations, is_display, read,
+};
+use crate::body::{
+    BarMark, BarSide, CellJustification, Content, GapMinimum, GrownMark, MatrixBase, MatrixMark,
+    MatrixSettings, RadicalMark, RowSpacing, Run, ScriptMark, ScriptSide, StackMark,
+};
+use crate::enumerations::assert_names;
+use crate::ns::{M, W};
+use crate::props::{Alignment, FontRef, Limit, MathScript, MathStep, MathStyle};
+use crate::reader::PartReader;
+use crate::warnings::ReadAs;
+use f_office_units::Length;
+use f_office_xml::{Document, Limits};
+
+/// The runs of an equation without the marks of [`ScriptMark`], which only place the scripts.
+fn runs(math: &str) -> Vec<Run> {
+    let mut runs = marked_runs(math);
+    runs.retain(|r| !matches!(r.content.first(), Some(Content::Scripts(_))));
+    runs
+}
+
+fn marked_runs(math: &str) -> Vec<Run> {
+    let xml = format!(r#"<m:oMath xmlns:m="{M}" xmlns:w="{W}">{math}</m:oMath>"#);
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let mut runs = Vec::new();
+    read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        (MathScript::default(), false),
+        &mut runs,
+    );
+    runs
+}
+
+fn text(runs: &[Run]) -> String {
+    runs.iter()
+        .flat_map(|r| r.content.iter())
+        .map(|c| match c {
+            Content::Text(t) => t.clone(),
+            Content::LineBreak => "/".into(),
+            // The marks of a grown delimiter draw nothing themselves.
+            Content::Grown(_) => String::new(),
+            _ => "?".into(),
+        })
+        .collect()
+}
+
+#[test]
+fn puts_a_thin_space_between_a_function_and_its_argument() {
+    let plain = r#"<m:rPr><m:sty m:val="p"/></m:rPr>"#;
+    let function = |argument: &str| {
+        format!(
+            "<m:func><m:fName><m:r>{plain}<m:t>sin</m:t></m:r></m:fName><m:e>{argument}</m:e></m:func>"
+        )
+    };
+    let letter = runs(&function("<m:r><m:t>x</m:t></m:r>"));
+    assert_eq!(text(&letter), "sin\u{2009}\u{1D465}");
+    // A run that starts with a parenthesis gets the space too, and a delimiter does not.
+    let parenthesis = runs(&function("<m:r><m:t>(x)</m:t></m:r>"));
+    assert_eq!(text(&parenthesis), "sin\u{2009}(\u{1D465})");
+    let delimited = runs(&function("<m:d><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>"));
+    assert_eq!(text(&delimited), "sin(\u{1D465})");
+}
+
+/// The kinds of the warnings of reading the equation `math`, and its text.
+fn math_warnings(math: &str) -> (Vec<&'static str>, String) {
+    let xml = format!(r#"<m:oMath xmlns:m="{M}" xmlns:w="{W}">{math}</m:oMath>"#);
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let mut reader = PartReader::new(&doc);
+    let mut runs = Vec::new();
+    read(
+        &mut reader,
+        doc.root().unwrap(),
+        (MathScript::default(), false),
+        &mut runs,
+    );
+    let mut warnings = crate::Warnings::new();
+    reader.finish(&mut warnings);
+    let kinds = warnings.iter().map(|(warning, _)| warning.kind()).collect();
+    (kinds, text(&runs))
+}
+
+#[test]
+fn warns_of_each_structure_that_it_lays_out_as_a_row_unless_it_draws_nothing_of_its_own() {
+    let x = "<m:e><m:r><m:t>x</m:t></m:r></m:e>";
+    let n = "<m:lim><m:r><m:t>n</m:t></m:r></m:lim>";
+    let hidden = r#"<m:hideTop/><m:hideBot m:val="on"/><m:hideLeft m:val="1"/><m:hideRight/>"#;
+    let structure = vec!["math-structure-not-supported"];
+    let cases = [
+        // The structures that the walk does not know, each with its content in a row.
+        (format!("<m:groupChr>{x}</m:groupChr>"), structure.clone()),
+        (format!("<m:limLow>{x}{n}</m:limLow>"), structure.clone()),
+        (format!("<m:limUpp>{x}{n}</m:limUpp>"), structure.clone()),
+        (format!("<m:borderBox>{x}</m:borderBox>"), structure.clone()),
+        // A border box that hides three sides, or strikes its content, draws something.
+        (
+            format!(
+                "<m:borderBox><m:borderBoxPr><m:hideTop/><m:hideBot/><m:hideLeft/></m:borderBoxPr>{x}</m:borderBox>"
+            ),
+            structure.clone(),
+        ),
+        (
+            format!(
+                "<m:borderBox><m:borderBoxPr>{hidden}<m:strikeH/></m:borderBoxPr>{x}</m:borderBox>"
+            ),
+            structure.clone(),
+        ),
+        // A box that acts as an operator or holds a break.
+        (
+            format!(r#"<m:box><m:boxPr><m:opEmu m:val="on"/></m:boxPr>{x}</m:box>"#),
+            structure.clone(),
+        ),
+        (
+            format!("<m:box><m:boxPr><m:brk/></m:boxPr>{x}</m:box>"),
+            structure.clone(),
+        ),
+        // A structure inside one that draws nothing of its own still warns, once for the part.
+        (
+            format!("<m:box><m:groupChr>{x}</m:groupChr></m:box><m:groupChr>{x}</m:groupChr>"),
+            structure.clone(),
+        ),
+        // No warning: a border box that hides all four sides and strikes nothing, a box that
+        // only groups, and the structures that the walk lays out.
+        (
+            format!(
+                r#"<m:borderBox><m:borderBoxPr>{hidden}<m:strikeV m:val="off"/></m:borderBoxPr>{x}</m:borderBox>"#
+            ),
+            vec![],
+        ),
+        (format!("<m:box>{x}</m:box>"), vec![]),
+        (format!("<m:acc>{x}</m:acc>"), vec![]),
+        (format!("<m:m><m:mr>{x}{x}</m:mr></m:m>"), vec![]),
+        (format!(r#"<m:bar><m:barPr><m:pos m:val="top"/></m:barPr>{x}</m:bar>"#), vec![]),
+        (
+            format!(r#"<m:rad><m:radPr><m:degHide m:val="on"/></m:radPr><m:deg/>{x}</m:rad>"#),
+            vec![],
+        ),
+        (
+            format!(r#"<m:box><m:boxPr><m:opEmu m:val="off"/><m:noBreak/></m:boxPr>{x}</m:box>"#),
+            vec![],
+        ),
+        (
+            "<m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f>"
+                .into(),
+            vec![],
+        ),
+        (
+            format!("<m:sSup>{x}<m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup><m:d>{x}</m:d>"),
+            vec![],
+        ),
+    ];
+    for (math, want) in cases {
+        let (kinds, text) = math_warnings(&math);
+        assert_eq!(kinds, want, "{math}");
+        assert!(
+            text.contains('\u{1D465}') || text.contains('1'),
+            "{math}: {text}"
+        );
+    }
+}
+
+#[test]
+fn marks_the_text_of_a_phantom_that_is_not_shown() {
+    let phantom = |settings: &str| {
+        let read = runs(&format!(
+            "<m:phant><m:phantPr>{settings}</m:phantPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:phant>"
+        ));
+        (read[0].props.phantom, read[0].props.hidden)
+    };
+    assert_eq!(phantom(""), (None, None));
+    assert_eq!(phantom(r#"<m:show m:val="on"/>"#), (None, None));
+    assert_eq!(phantom(r#"<m:show m:val="0"/>"#), (Some(true), None));
+    // Not shown and with zero width, the text is hidden: it takes no room either.
+    assert_eq!(
+        phantom(r#"<m:show m:val="off"/><m:zeroWid/>"#),
+        (None, Some(true))
+    );
+}
+
+#[test]
+fn writes_letters_in_math_italic_and_spaces_operators() {
+    // A relation takes a no-break space and a hair space on each side, a binary operator a
+    // no-break space.
+    let read = runs("<m:r><m:t>r=a*h-2</m:t></m:r>");
+    assert_eq!(
+        text(&read),
+        "\u{1D45F}\u{a0}\u{200A}=\u{200A}\u{E0A0}\u{1D44E}\u{a0}\u{2217}\u{E0A0}\u{210E}\u{a0}\u{2212}\u{E0A0}2"
+    );
+    assert_eq!(
+        read[0].props.font_ascii,
+        Some(FontRef::Name("Cambria Math".into()))
+    );
+}
+
+#[test]
+fn writes_greek_letters_in_the_style_of_their_run() {
+    let styled = |sty: &str| {
+        let props = if sty.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#)
+        };
+        text(&runs(&format!("<m:r>{props}<m:t>ΑΩ∇αως∂ϵϖ</m:t></m:r>")))
+    };
+    let at = |start: u32| -> String {
+        [0, 24, 25, 26, 50, 43, 51, 52, 57]
+            .map(|place| char::from_u32(start + place).unwrap())
+            .iter()
+            .collect()
+    };
+    assert_eq!(styled(""), at(0x1D6E2));
+    assert_eq!(styled("i"), at(0x1D6E2));
+    assert_eq!(styled("b"), at(0x1D6A8));
+    assert_eq!(styled("bi"), at(0x1D71C));
+    assert_eq!(styled("p"), "ΑΩ∇αως∂ϵϖ");
+}
+
+#[test]
+fn shows_an_apostrophe_of_a_math_run_as_a_prime() {
+    // Each apostrophe is one prime, also in a row and in a script; the right single quotation
+    // mark stays, and so does the apostrophe of normal text.
+    let read = runs("<m:r><m:t>f''\u{2019}</m:t></m:r>");
+    assert_eq!(text(&read), "\u{1D453}\u{2032}\u{2032}\u{2019}");
+    let read = runs(
+        "<m:sSup><m:e><m:r><m:t>f</m:t></m:r></m:e><m:sup><m:r><m:t>'</m:t></m:r></m:sup></m:sSup>",
+    );
+    assert!(text(&read).ends_with('\u{2032}'));
+    let read = runs("<m:r><m:rPr><m:nor/></m:rPr><m:t>f'</m:t></m:r>");
+    assert_eq!(text(&read), "f'");
+}
+
+#[test]
+fn spaces_an_operator_at_a_run_start_after_an_operand() {
+    // The second "+" starts its run, after the operand "b" of the run before: it stands
+    // between two operands. A "-" at the start of the equation is unary.
+    let read = runs("<m:r><m:t>-a+</m:t></m:r><m:r><m:t>b</m:t></m:r><m:r><m:t>+c</m:t></m:r>");
+    assert_eq!(
+        text(&read),
+        "\u{2212}\u{1D44E}\u{a0}+\u{E0A0}\u{1D44F}\u{a0}+\u{E0A0}\u{1D450}"
+    );
+    // After an opening delimiter, an operator is unary too.
+    let read = runs("<m:d><m:e><m:r><m:t>-x</m:t></m:r></m:e></m:d>");
+    assert_eq!(text(&read), "(\u{2212}\u{1D465})");
+    // After a relation and its space, at the end of the run before, an operator is unary.
+    let read = runs("<m:r><m:t>a=</m:t></m:r><m:r><m:t>-b</m:t></m:r>");
+    assert_eq!(
+        text(&read),
+        "\u{1D44E}\u{a0}\u{200A}=\u{200A}\u{E0A0}\u{2212}\u{1D44F}"
+    );
+}
+
+#[test]
+fn keeps_an_operator_unary_after_an_operator_or_an_opening_delimiter_of_its_run() {
+    // A sign right after a relation in the same run, and a minus right after an opening
+    // parenthesis of the run, get no space; the relation and the minus after "c" do.
+    let read = runs("<m:r><m:t>x=\u{00B1}7</m:t></m:r>");
+    assert_eq!(
+        text(&read),
+        "\u{1D465}\u{a0}\u{200A}=\u{200A}\u{E0A0}\u{00B1}7"
+    );
+    let read = runs("<m:r><m:t>f(-x)-c</m:t></m:r>");
+    assert_eq!(
+        text(&read),
+        "\u{1D453}(\u{2212}\u{1D465})\u{a0}\u{2212}\u{E0A0}\u{1D450}"
+    );
+}
+
+#[test]
+fn spaces_an_operator_by_its_math_class() {
+    // A binary operator and a relation outside ASCII get their spaces between two operands; a
+    // tilde, which is no operator, gets none.
+    let read = runs("<m:r><m:t>a\u{2297}b\u{2208}c~d</m:t></m:r>");
+    assert_eq!(
+        text(&read),
+        "\u{1D44E}\u{a0}\u{2297}\u{E0A0}\u{1D44F}\u{a0}\u{200A}\u{2208}\u{200A}\u{E0A0}\u{1D450}~\u{1D451}"
+    );
+    // A slash and an invisible operator get no operator's space, and a math ellipsis between
+    // two operands a thin space on each side.
+    let read = runs("<m:r><m:t>a/b\u{22EF}c\u{2062}d</m:t></m:r>");
+    assert_eq!(
+        text(&read),
+        "\u{1D44E}/\u{1D44F}\u{2009}\u{22EF}\u{2009}\u{1D450}\u{2062}\u{1D451}"
+    );
+}
+
+#[test]
+fn keeps_the_space_after_a_leading_operator_and_none_inside_a_pair() {
+    // At the start, a binary operator and a relation keep their space after them, where the
+    // line may break after a relation but not after a binary operator; a sign keeps none.
+    let read = runs("<m:r><m:t>\u{2265}b</m:t></m:r>");
+    assert_eq!(text(&read), "\u{2265}\u{200A}\u{E0A0}\u{1D44F}");
+    let read = runs("<m:r><m:t>+b</m:t></m:r>");
+    assert_eq!(text(&read), "+\u{1D44F}");
+    // With nothing after it in its part, it keeps none; a later run of the part counts.
+    let read = runs("<m:r><m:t>\u{2265}</m:t></m:r>");
+    assert_eq!(text(&read), "\u{2265}");
+    let read = runs("<m:r><m:t>\u{00D7}</m:t></m:r><m:r><m:t>b</m:t></m:r>");
+    assert_eq!(text(&read), "\u{00D7}\u{a0}\u{1D44F}");
+    // In a pair, the first keeps its space before and the second its space after; a sign before
+    // a relation gets none.
+    let read = runs("<m:r><m:t>a=\u{00D7}b</m:t></m:r>");
+    assert_eq!(
+        text(&read),
+        "\u{1D44E}\u{a0}\u{200A}=\u{00D7}\u{a0}\u{1D44F}"
+    );
+    let read = runs("<m:r><m:t>a+=b</m:t></m:r>");
+    assert_eq!(text(&read), "\u{1D44E}+=\u{200A}\u{E0A0}\u{1D44F}");
+    // A sign before a binary operator keeps its space before it.
+    let read = runs("<m:r><m:t>a+\u{00D7}b</m:t></m:r>");
+    assert_eq!(text(&read), "\u{1D44E}\u{a0}+\u{00D7}\u{a0}\u{1D44F}");
+}
+
+#[test]
+fn breaks_after_a_leading_operator_but_the_multiplication_sign() {
+    let read = runs("<m:r><m:t>\u{22C5}b</m:t></m:r>");
+    assert_eq!(text(&read), "\u{22C5}\u{E0A0}\u{1D44F}");
+    let read = runs("<m:r><m:t>\u{00F7}b</m:t></m:r>");
+    assert_eq!(text(&read), "\u{00F7}\u{E0A0}\u{1D44F}");
+    let read = runs("<m:r><m:t>\u{00D7}b</m:t></m:r>");
+    assert_eq!(text(&read), "\u{00D7}\u{a0}\u{1D44F}");
+}
+
+#[test]
+fn spaces_the_vertical_ellipses_as_relations_and_the_others_with_thin_spaces() {
+    let read = runs("<m:r><m:t>a\u{22EE}b</m:t></m:r>");
+    assert_eq!(
+        text(&read),
+        "\u{1D44E}\u{a0}\u{200A}\u{22EE}\u{200A}\u{E0A0}\u{1D44F}"
+    );
+    // At the start the ellipsis keeps its thin space after it, after a comma only the comma's,
+    // and next to a relation none.
+    let read = runs("<m:r><m:t>\u{2026}b</m:t></m:r>");
+    assert_eq!(text(&read), "\u{2026}\u{2009}\u{1D44F}");
+    let read = runs("<m:r><m:t>a,\u{2026},b</m:t></m:r>");
+    assert_eq!(
+        text(&read),
+        "\u{1D44E},\u{2009}\u{2026}\u{2009},\u{2009}\u{1D44F}"
+    );
+    let read = runs("<m:r><m:t>a=\u{22EF}=b</m:t></m:r>");
+    let relation = "\u{a0}\u{200A}=\u{200A}\u{E0A0}";
+    assert_eq!(
+        text(&read),
+        format!("\u{1D44E}{relation}\u{22EF}{relation}\u{1D44F}")
+    );
+}
+
+#[test]
+fn lets_what_stands_before_a_bar_decide_the_operator_after_it() {
+    // The bar after "y" closes an operand, so the relation after it is binary, in its run and
+    // at the start of the next run; the bar after the relation opens one, so the minus after it
+    // is unary.
+    let relation = "\u{a0}\u{200A}\u{2264}\u{200A}\u{E0A0}";
+    let read = runs("<m:r><m:t>|y|\u{2264}1</m:t></m:r>");
+    assert_eq!(text(&read), format!("|\u{1D466}|{relation}1"));
+    let read = runs("<m:r><m:t>|y|</m:t></m:r><m:r><m:t>\u{2264}1</m:t></m:r>");
+    assert_eq!(text(&read), format!("|\u{1D466}|{relation}1"));
+    let read = runs("<m:r><m:t>a\u{2264}|-b|</m:t></m:r>");
+    assert_eq!(
+        text(&read),
+        format!("\u{1D44E}{relation}|\u{2212}\u{1D44F}|")
+    );
+}
+
+/// The text of each run of `runs` that holds text.
+fn texts(runs: &[Run]) -> Vec<String> {
+    runs.iter()
+        .filter(|r| matches!(r.content.first(), Some(Content::Text(_))))
+        .map(|r| text(std::slice::from_ref(r)))
+        .collect()
+}
+
+#[test]
+fn puts_no_space_around_the_operators_of_scripts_limits_and_fractions_in_a_line() {
+    // x with the subscript i=1, plus the fraction a+b over c, plus a sum from k=0.
+    let read = runs(
+        r#"<m:sSub><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i=1</m:t></m:r></m:sub></m:sSub><m:r><m:t>+</m:t></m:r><m:f><m:num><m:r><m:t>a+b</m:t></m:r></m:num><m:den><m:r><m:t>c</m:t></m:r></m:den></m:f><m:r><m:t>+</m:t></m:r><m:nary><m:naryPr><m:chr m:val="&#8721;"/><m:supHide m:val="1"/></m:naryPr><m:sub><m:r><m:t>k=0</m:t></m:r></m:sub><m:sup/><m:e><m:r><m:t>k</m:t></m:r></m:e></m:nary>"#,
+    );
+    let shown = texts(&read);
+    for script in ["\u{1D456}=1", "\u{1D44E}+\u{1D44F}", "\u{1D458}=0"] {
+        assert!(shown.iter().any(|t| t == script), "{script} in {shown:?}");
+    }
+    // The operators between the structures stand at the outermost level, where a line may
+    // break after them.
+    assert_eq!(shown.iter().filter(|t| *t == "\u{a0}+\u{E0A0}").count(), 2);
+}
+
+#[test]
+fn lets_a_line_break_only_after_an_operator_of_the_top_level_of_an_equation_in_a_line() {
+    let sum = "\u{1D44E}\u{a0}+{after}\u{1D44F}";
+    let top = text(&runs("<m:r><m:t>a+b</m:t></m:r>"));
+    assert_eq!(top, sum.replace("{after}", "\u{E0A0}"));
+    let delimited = text(&runs("<m:d><m:e><m:r><m:t>a+b</m:t></m:r></m:e></m:d>"));
+    assert!(
+        delimited.contains(&sum.replace("{after}", "\u{a0}")),
+        "{delimited:?}"
+    );
+    let xml = format!(
+        r#"<m:oMathPara xmlns:m="{M}" xmlns:w="{W}"><m:oMath><m:r><m:t>a+b</m:t></m:r></m:oMath></m:oMathPara>"#
+    );
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let mut display = Vec::new();
+    read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        (MathScript::display(), false),
+        &mut display,
+    );
+    assert_eq!(text(&display), sum.replace("{after}", "\u{a0}"));
+}
+
+#[test]
+fn spaces_the_operators_of_a_display_and_its_fractions_only() {
+    // In a display, a=b over c, with the superscript i-1 on the c.
+    let xml = format!(
+        r#"<m:oMathPara xmlns:m="{M}" xmlns:w="{W}"><m:oMath><m:f><m:num><m:r><m:t>a=b</m:t></m:r></m:num><m:den><m:sSup><m:e><m:r><m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>i-1</m:t></m:r></m:sup></m:sSup></m:den></m:f></m:oMath></m:oMathPara>"#
+    );
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let mut read = Vec::new();
+    super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        (MathScript::display(), false),
+        &mut read,
+    );
+    let shown = texts(&read);
+    assert!(
+        shown
+            .iter()
+            .any(|t| t == "\u{1D44E}\u{a0}\u{200A}=\u{a0}\u{200A}\u{1D44F}")
+    );
+    // A script of a display's fraction takes script style.
+    assert!(shown.iter().any(|t| t == "\u{1D456}\u{2212}1"));
+}
+
+#[test]
+fn puts_a_thin_space_after_a_punctuation_mark_outside_scripts() {
+    let cases = [
+        ("a,b", "\u{1D44E},\u{2009}\u{1D44F}"),
+        ("a;1:b", "\u{1D44E};\u{2009}1:\u{2009}\u{1D44F}"),
+        ("1,a", "1,\u{2009}\u{1D44E}"),
+        (
+            "a.b?1!b",
+            "\u{1D44E}.\u{2009}\u{1D44F}?\u{2009}1!\u{2009}\u{1D44F}",
+        ),
+        // A comma or a period between two digits is a decimal mark.
+        ("1,5+2.5", "1,5\u{a0}+\u{E0A0}2.5"),
+        // The interrobang takes none.
+        ("a\u{203D}b", "\u{1D44E}\u{203D}\u{1D44F}"),
+        // Nothing at the end of a run or before a typed space.
+        ("a,", "\u{1D44E},"),
+        ("a, b", "\u{1D44E}, \u{1D44F}"),
+    ];
+    for (typed, shown) in cases {
+        assert_eq!(
+            text(&runs(&format!("<m:r><m:t>{typed}</m:t></m:r>"))),
+            shown
+        );
+    }
+    // A superscript takes script style, and no space after its comma.
+    let script = runs(
+        "<m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>a,b</m:t></m:r></m:sup></m:sSup>",
+    );
+    assert!(texts(&script).iter().any(|t| t == "\u{1D44E},\u{1D44F}"));
+}
+
+#[test]
+fn puts_the_thin_space_after_a_mark_that_ends_a_run_before_an_operand() {
+    let r = |t: &str| format!(r#"<m:r><m:t xml:space="preserve">{t}</m:t></m:r>"#);
+    let root = "<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e><m:r><m:t>2</m:t></m:r></m:e></m:rad>";
+    let cases = [
+        // Before a radical and before a run of a letter, as before a letter of its own run.
+        (format!("{}{root}", r("3,")), "3,\u{2009}"),
+        (format!("{}{}", r("a;"), r("b")), "\u{1D44E};\u{2009}"),
+        // After a period, a question mark and an ellipsis too.
+        (format!("{}{}", r("a."), r("b")), "\u{1D44E}.\u{2009}"),
+        (format!("{}{}", r("a?"), r("b")), "\u{1D44E}?\u{2009}"),
+        (
+            format!("{}{}", r("a\u{2026}"), r("b")),
+            "\u{1D44E}\u{2009}\u{2026}\u{2009}",
+        ),
+        // A decimal mark across two runs, a typed space and an operator take none.
+        (format!("{}{}", r("1,"), r("2")), "1,"),
+        (format!("{}{}", r("1."), r("2")), "1."),
+        (format!("{}{}", r("a,"), r(" b")), "\u{1D44E},"),
+        (format!("{}{}", r("a,"), r("+b")), "\u{1D44E},"),
+    ];
+    for (xml, first) in cases {
+        assert_eq!(texts(&runs(&xml)).first().map(String::as_str), Some(first));
+    }
+}
+
+/// An integral without limits over `x`.
+const INTEGRAL: &str = "<m:nary><m:naryPr><m:subHide m:val=\"1\"/><m:supHide m:val=\"1\"/></m:naryPr><m:sub/><m:sup/><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary>";
+
+/// The text of the equation `before` followed by [`INTEGRAL`].
+fn before_integral(before: &str) -> String {
+    text(&runs(&format!("{before}{INTEGRAL}")))
+}
+
+#[test]
+fn puts_a_thin_space_before_an_n_ary_operator_after_an_operand() {
+    // After a letter, a digit or the element of another operator, a thin space comes first.
+    assert_eq!(
+        before_integral("<m:r><m:t>a</m:t></m:r>"),
+        "\u{1D44E}\u{2009}\u{222B}\u{2009}\u{1D465}"
+    );
+    assert_eq!(
+        before_integral("<m:r><m:t>2</m:t></m:r>"),
+        "2\u{2009}\u{222B}\u{2009}\u{1D465}"
+    );
+    assert_eq!(
+        before_integral(INTEGRAL),
+        "\u{222B}\u{2009}\u{1D465}\u{2009}\u{222B}\u{2009}\u{1D465}"
+    );
+    // At the start, after an operator and inside an opening delimiter, none does.
+    assert_eq!(before_integral(""), "\u{222B}\u{2009}\u{1D465}");
+    assert_eq!(
+        before_integral("<m:r><m:t>a=</m:t></m:r>"),
+        "\u{1D44E}\u{a0}\u{200A}=\u{200A}\u{E0A0}\u{222B}\u{2009}\u{1D465}"
+    );
+}
+
+#[test]
+fn puts_no_thin_space_before_an_n_ary_operator_in_a_delimiter_an_element_or_a_script() {
+    let delimited = runs(&format!("<m:d><m:e>{INTEGRAL}</m:e></m:d>"));
+    assert_eq!(text(&delimited), "(\u{222B}\u{2009}\u{1D465})");
+    // An operator in the element of another follows that element's thin space only, and one
+    // in a superscript takes script style and no space.
+    let nested = format!(
+        "<m:nary><m:naryPr><m:subHide m:val=\"1\"/><m:supHide m:val=\"1\"/></m:naryPr><m:sub/><m:sup/><m:e>{INTEGRAL}</m:e></m:nary>"
+    );
+    assert_eq!(
+        text(&runs(&nested)),
+        "\u{222B}\u{2009}\u{222B}\u{2009}\u{1D465}"
+    );
+    let script = format!(
+        "<m:sSup><m:e><m:r><m:t>y</m:t></m:r></m:e><m:sup><m:r><m:t>a</m:t></m:r>{INTEGRAL}</m:sup></m:sSup>"
+    );
+    assert_eq!(
+        text(&runs(&script)),
+        "\u{1D466}\u{1D44E}\u{222B}\u{2009}\u{1D465}"
+    );
+}
+
+#[test]
+fn sizes_an_inline_n_ary_operator_and_its_spaces_by_its_control_properties() {
+    let read = runs(
+        r#"<m:r><m:t>a</m:t></m:r><m:nary><m:naryPr><m:chr m:val="&#8721;"/><m:ctrlPr><w:rPr><w:sz w:val="24"/></w:rPr></m:ctrlPr></m:naryPr><m:sub><m:r><m:t>i</m:t></m:r></m:sub><m:sup><m:r><m:t>n</m:t></m:r></m:sup><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary>"#,
+    );
+    let sized: Vec<_> = read
+        .iter()
+        .filter_map(|r| match r.content.first() {
+            Some(Content::Text(t)) if t == "\u{2211}" || t == "\u{2009}" => {
+                Some((t.as_str(), r.props.size))
+            }
+            _ => None,
+        })
+        .collect();
+    let twelve = Some(24);
+    assert_eq!(
+        sized,
+        [
+            ("\u{2009}", twelve),
+            ("\u{2211}", twelve),
+            ("\u{2009}", twelve)
+        ]
+    );
+    // Without control properties they take the size of the paragraph, as before.
+    let bare = runs(
+        r#"<m:nary><m:naryPr><m:chr m:val="&#8721;"/></m:naryPr><m:sub/><m:sup/><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary>"#,
+    );
+    assert_eq!(bare[0].props.size, None);
+}
+
+#[test]
+fn tells_the_style_of_each_part() {
+    let display = MathScript::display();
+    let text = MathScript::default();
+    assert_eq!(display.style(), MathStyle::Display);
+    assert_eq!(text.style(), MathStyle::Text);
+    assert_eq!(
+        display.inside(MathStep::Numerator, None).style(),
+        MathStyle::Text
+    );
+    assert_eq!(
+        text.inside(MathStep::Numerator, None).style(),
+        MathStyle::Script
+    );
+    let limit = MathStep::LowerLimit(Limit {
+        operator: '∑',
+        beside: false,
+    });
+    assert_eq!(display.inside(limit, None).style(), MathStyle::Script);
+    assert_eq!(
+        display
+            .inside(MathStep::Numerator, None)
+            .inside(MathStep::Superscript, None)
+            .inside(MathStep::Subscript, None)
+            .style(),
+        MathStyle::ScriptScript
+    );
+}
+
+#[test]
+fn keeps_plain_and_normal_text() {
+    let plain = runs(r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>sin</m:t></m:r>"#);
+    assert_eq!(text(&plain), "sin");
+    let bold = runs(r#"<m:r><m:rPr><m:sty m:val="b"/></m:rPr><m:t>v1</m:t></m:r>"#);
+    assert_eq!(text(&bold), "\u{1D42F}\u{1D7CF}");
+    let normal = runs("<m:r><m:rPr><m:nor/></m:rPr><m:t>if</m:t></m:r>");
+    assert_eq!(text(&normal), "if");
+    assert_eq!(normal[0].props.font_ascii, None);
+}
+
+#[test]
+fn writes_scripts_delimiters_and_operators() {
+    let read = runs(
+        r#"<m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup><m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/></m:dPr><m:e><m:r><m:t>a</m:t></m:r></m:e><m:e><m:r><m:t>b</m:t></m:r></m:e></m:d><m:nary><m:naryPr><m:chr m:val="&#8721;"/><m:supHide m:val="1"/></m:naryPr><m:sub><m:r><m:t>i</m:t></m:r></m:sub><m:sup><m:r><m:t>n</m:t></m:r></m:sup><m:e><m:r><m:t>k</m:t></m:r></m:e></m:nary>"#,
+    );
+    assert_eq!(
+        text(&read),
+        "\u{1D465}2[\u{1D44E}|\u{1D44F}]\u{2009}\u{2211}\u{1D456}\u{2009}\u{1D458}"
+    );
+    let superscript = MathScript::default().inside(MathStep::Superscript, None);
+    assert_eq!(read[1].props.math_script, Some(superscript));
+    assert_eq!(read[1].props.vertical, None);
+    let sub = read
+        .iter()
+        .find(|r| text(std::slice::from_ref(r)) == "\u{1D456}")
+        .unwrap();
+    assert_eq!(
+        sub.props.math_script,
+        Some(MathScript::default().inside(MathStep::Subscript, None))
+    );
+    assert_eq!(read[0].props.math_script, None);
+}
+
+#[test]
+fn gives_the_fences_inside_fractions_the_control_size_of_the_outermost_fraction() {
+    // A fraction at 16 pt whose numerator is a fraction at 14 pt whose numerator is parentheses
+    // at 18 pt around x at 12 pt; then a fraction at 16 pt over parentheses without a size.
+    let ctrl = |size: u32| format!(r#"<m:ctrlPr><w:rPr><w:sz w:val="{size}"/></w:rPr></m:ctrlPr>"#);
+    let x = r#"<m:r><w:rPr><w:sz w:val="24"/></w:rPr><m:t>x</m:t></m:r>"#;
+    let fences = |props: &str| format!("<m:d><m:dPr>{props}</m:dPr><m:e>{x}</m:e></m:d>");
+    let fraction = |size: u32, num: &str| {
+        format!(
+            "<m:f><m:fPr>{}</m:fPr><m:num>{num}</m:num><m:den>{x}</m:den></m:f>",
+            ctrl(size)
+        )
+    };
+    let nested = runs(&fraction(32, &fraction(28, &fences(&ctrl(36)))));
+    let unsized_fences = runs(&fraction(32, &fences("")));
+    let size_of = |read: &[Run], ch: char| {
+        read.iter()
+            .find(|run| run.props.math_script.and_then(MathScript::axis_character) == Some(ch))
+            .map(|run| run.props.size)
+    };
+    for read in [&nested, &unsized_fences] {
+        assert_eq!(size_of(read, '('), Some(Some(32)));
+        assert_eq!(size_of(read, ')'), Some(Some(32)));
+    }
+}
+
+#[test]
+fn draws_the_characters_of_a_delimiter_at_the_size_of_the_outermost_structure() {
+    // Brackets around a and b, whose control properties are 14 pt, in a superscript whose
+    // structure's control properties are 12 pt; the runs of a and b are 10 pt.
+    let read = runs(
+        r#"<m:sSup><m:sSupPr><m:ctrlPr><w:rPr><w:sz w:val="24"/></w:rPr></m:ctrlPr></m:sSupPr><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/><m:ctrlPr><w:rPr><w:sz w:val="28"/></w:rPr></m:ctrlPr></m:dPr><m:e><m:r><w:rPr><w:sz w:val="20"/></w:rPr><m:t>a</m:t></m:r></m:e><m:e><m:r><w:rPr><w:sz w:val="20"/></w:rPr><m:t>b</m:t></m:r></m:e></m:d></m:sup></m:sSup>"#,
+    );
+    assert_eq!(text(&read), "\u{1D465}[\u{1D44E}|\u{1D44F}]");
+    let superscript = MathScript::default().inside(MathStep::Superscript, Some(24));
+    let drawn: Vec<_> = read
+        .iter()
+        .map(|run| (run.props.size, run.props.math_script))
+        .collect();
+    assert_eq!(
+        drawn[1..],
+        [
+            (Some(24), Some(superscript.on_axis('['))),
+            (Some(20), Some(superscript)),
+            (Some(24), Some(superscript.on_axis('|'))),
+            (Some(20), Some(superscript)),
+            (Some(24), Some(superscript.on_axis(']'))),
+        ]
+    );
+    // A delimiter that is the outermost structure takes its own control size.
+    let own = runs(
+        r#"<m:d><m:dPr><m:ctrlPr><w:rPr><w:sz w:val="28"/></w:rPr></m:ctrlPr></m:dPr><m:e><m:r><w:rPr><w:sz w:val="20"/></w:rPr><m:t>a</m:t></m:r></m:e></m:d>"#,
+    );
+    let sizes: Vec<_> = own.iter().map(|run| run.props.size).collect();
+    assert_eq!(sizes, [Some(28), Some(20), Some(28)]);
+    // Without control properties a delimiter keeps the size of the paragraph, and an empty
+    // character marks no run.
+    let plain =
+        runs(r#"<m:d><m:dPr><m:begChr m:val=""/></m:dPr><m:e><m:r><m:t>a</m:t></m:r></m:e></m:d>"#);
+    let marks: Vec<_> = plain
+        .iter()
+        .map(|run| (run.props.size, run.props.math_script))
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            (None, None),
+            (None, None),
+            (None, Some(MathScript::default().on_axis(')'))),
+        ]
+    );
+}
+
+#[test]
+fn grows_the_delimiters_around_a_fraction_at_their_control_size() {
+    // Parentheses around x over y, whose control properties are 14 pt: Word grows them into a
+    // glyph variant at their control size, so they get no axis mark, and the marks of a grown
+    // delimiter stand around them and before each character, for the layout to choose their
+    // glyphs. With `m:grow` off, they take the axis mark too.
+    let around = |grow: &str| {
+        runs(&format!(
+            r#"<m:d><m:dPr>{grow}<m:ctrlPr><w:rPr><w:sz w:val="28"/></w:rPr></m:ctrlPr></m:dPr><m:e><m:f><m:num><m:r><m:t>x</m:t></m:r></m:num><m:den><m:r><m:t>y</m:t></m:r></m:den></m:f></m:e></m:d>"#
+        ))
+    };
+    let grown = around("");
+    let marks: Vec<GrownMark> = grown
+        .iter()
+        .flat_map(|run| run.content.iter())
+        .filter_map(|content| match content {
+            Content::Grown(mark) => Some(*mark),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            GrownMark::Start,
+            GrownMark::Character('('),
+            GrownMark::Character(')'),
+            GrownMark::End,
+        ]
+    );
+    let fences = [&grown[1], &grown[grown.len() - 2]];
+    assert_eq!(
+        fences.map(|r| (r.props.size, r.props.math_script)),
+        [(Some(28), None); 2]
+    );
+    let ends = |read: &[Run]| {
+        [read.first(), read.last()].map(|run| run.map(|r| (r.props.size, r.props.math_script)))
+    };
+    let fixed = MathScript::default();
+    assert_eq!(
+        ends(&around(r#"<m:grow m:val="0"/>"#)),
+        [
+            Some((Some(28), Some(fixed.on_axis('(')))),
+            Some((Some(28), Some(fixed.on_axis(')')))),
+        ]
+    );
+    // Parentheses around a superscript grow as well; around a run they keep the axis mark.
+    let script = runs(
+        r"<m:d><m:e><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:e></m:d>",
+    );
+    assert!(matches!(
+        script[0].content.first(),
+        Some(Content::Grown(GrownMark::Start))
+    ));
+    let letter = runs(r"<m:d><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>");
+    assert_eq!(letter[0].props.math_script, Some(fixed.on_axis('(')));
+}
+
+#[test]
+fn grows_delimiters_around_delimiters_that_share_a_character() {
+    // Parentheses around parentheses around x: the outer ones grow and mark the inner ones,
+    // which keep their base glyphs, as nested. Brackets around them keep their base glyphs, and
+    // brackets around a bracket and a parenthesis grow.
+    let grown_marks = |math: &str| -> Vec<GrownMark> {
+        runs(math)
+            .iter()
+            .flat_map(|run| run.content.iter())
+            .filter_map(|content| match content {
+                Content::Grown(mark) => Some(*mark),
+                _ => None,
+            })
+            .collect()
+    };
+    let inner = "<m:d><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>";
+    assert_eq!(
+        grown_marks(&format!("<m:d><m:e>{inner}</m:e></m:d>")),
+        [
+            GrownMark::Start,
+            GrownMark::Character('('),
+            GrownMark::NestedStart,
+            GrownMark::NestedEnd,
+            GrownMark::Character(')'),
+            GrownMark::End,
+        ]
+    );
+    let brackets = format!(
+        r#"<m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/></m:dPr><m:e>{inner}</m:e></m:d>"#
+    );
+    assert_eq!(grown_marks(&brackets), []);
+    let mixed = r#"<m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/></m:dPr><m:e><m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val=")"/></m:dPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d></m:e></m:d>"#;
+    assert!(grown_marks(mixed).contains(&GrownMark::NestedStart));
+    // Parentheses between two letters inside parentheses stand at no edge of their content.
+    let middle =
+        format!("<m:d><m:e><m:r><m:t>a</m:t></m:r>{inner}<m:r><m:t>b</m:t></m:r></m:e></m:d>");
+    assert_eq!(grown_marks(&middle), []);
+    // A bracket and a parenthesis at the start share only the closing character, which stands
+    // away from the outer parentheses' closing one.
+    let away = r#"<m:d><m:e><m:d><m:dPr><m:begChr m:val="["/></m:dPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d><m:r><m:t>+1</m:t></m:r></m:e></m:d>"#;
+    assert_eq!(grown_marks(away), []);
+}
+
+#[test]
+fn gives_each_script_the_size_of_its_outermost_structures_control_properties() {
+    // x with a superscript whose control properties are 14 pt, inside a pre-sub-superscript
+    // whose control properties are 8 pt, and a subscript with no control properties. The
+    // superscript inside shifts by the outermost structure's 8 pt.
+    let control = |half_points| {
+        format!(r#"<m:ctrlPr><w:rPr><w:sz w:val="{half_points}"/></w:rPr></m:ctrlPr>"#)
+    };
+    let read = runs(&format!(
+        "<m:sPre><m:sPrePr>{}</m:sPrePr><m:sub><m:r><m:t>a</m:t></m:r></m:sub><m:sup><m:sSup><m:sSupPr>{}</m:sSupPr><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:sup><m:e><m:r><m:t>y</m:t></m:r></m:e></m:sPre><m:sSub><m:e><m:r><m:t>z</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub>",
+        control(16),
+        control(28)
+    ));
+    let steps = |n: usize| {
+        read[n]
+            .props
+            .math_script
+            .map(|s| s.steps_with_control_sizes().collect::<Vec<_>>())
+    };
+    assert_eq!(
+        text(&read),
+        "\u{1D44E}\u{1D465}2\u{1D466}\u{1D467}\u{1D456}"
+    );
+    // The superscript of the pre-sub-superscript stands beside its subscript.
+    let beside = MathStep::SuperscriptBesideSubscript;
+    assert_eq!(steps(0), Some(vec![(MathStep::Subscript, Some(16))]));
+    assert_eq!(steps(1), Some(vec![(beside, Some(16))]));
+    assert_eq!(
+        steps(2),
+        Some(vec![(beside, Some(16)), (MathStep::Superscript, Some(16))])
+    );
+    // The bases stay where they are.
+    assert_eq!(steps(3), None);
+    assert_eq!(steps(4), None);
+    assert_eq!(steps(5), Some(vec![(MathStep::Subscript, None)]));
+}
+
+#[test]
+fn shifts_a_fraction_in_an_array_without_control_properties_by_the_paragraphs_size() {
+    // x over y, with control properties at 12 pt, in an equation array without them.
+    let read = runs(
+        r#"<m:eqArr><m:e><m:f><m:fPr><m:ctrlPr><w:rPr><w:sz w:val="24"/></w:rPr></m:ctrlPr></m:fPr><m:num><m:r><m:t>x</m:t></m:r></m:num><m:den><m:r><m:t>y</m:t></m:r></m:den></m:f></m:e></m:eqArr>"#,
+    );
+    let numerator = read
+        .iter()
+        .find(|run| text(std::slice::from_ref(*run)) == "\u{1D465}")
+        .and_then(|run| run.props.math_script)
+        .unwrap();
+    assert_eq!(
+        numerator.steps_with_control_sizes().collect::<Vec<_>>(),
+        [(MathStep::Numerator, None)]
+    );
+    let at_ten = numerator.at_paragraph_size(20);
+    assert_eq!(
+        at_ten.steps_with_control_sizes().collect::<Vec<_>>(),
+        [(MathStep::Numerator, Some(20))]
+    );
+    // Runs of 12 pt keep their base glyphs, and runs of 10 pt take their script glyphs.
+    assert!(!at_ten.shifted_at(24));
+    assert!(at_ten.shifted_at(20));
+}
+
+#[test]
+fn counts_the_scripts_that_a_run_is_in() {
+    // x to the power of e with the subscript i: the i is a subscript inside a superscript.
+    let read = runs(
+        r"<m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:sSub><m:e><m:r><m:t>e</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub></m:sup></m:sSup>",
+    );
+    let script = read[2].props.math_script.unwrap();
+    assert_eq!(script.depth(), 2);
+    assert_eq!(
+        script.steps().collect::<Vec<_>>(),
+        [MathStep::Superscript, MathStep::Subscript]
+    );
+    // Steps beyond the deepest that F-Office tells apart count as the last one.
+    let deep = (0..crate::params::MATH_SCRIPT_DEPTH + 2)
+        .fold(MathScript::default(), |script, _| {
+            script.inside(MathStep::Denominator, None)
+        });
+    assert_eq!(deep.depth(), crate::params::MATH_SCRIPT_DEPTH);
+    assert!(deep.steps().all(|step| step == MathStep::Denominator));
+}
+
+fn matrix_marks(read: &[Run]) -> Vec<MatrixMark> {
+    read.iter()
+        .flat_map(|r| r.content.iter())
+        .filter_map(|c| match c {
+            Content::Matrix(mark) => Some(*mark),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn marks_a_bar_around_its_base_on_the_side_that_it_names_and_below_by_default() {
+    let x = "<m:e><m:r><m:t>x</m:t></m:r></m:e>";
+    let read = runs(&format!(
+        r#"<m:bar><m:barPr><m:pos m:val="top"/></m:barPr>{x}</m:bar><m:bar>{x}</m:bar>"#
+    ));
+    let marks: Vec<BarMark> = read
+        .iter()
+        .flat_map(|r| r.content.iter())
+        .filter_map(|c| match c {
+            Content::MathBar(mark) => Some(*mark),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            BarMark::Start(BarSide::Top),
+            BarMark::End,
+            BarMark::Start(BarSide::Bottom),
+            BarMark::End,
+        ]
+    );
+    assert_eq!(text(&read).matches('\u{1D465}').count(), 2);
+}
+
+#[test]
+fn leaves_the_scripts_that_end_a_bars_base_unfollowed_for_the_bars_end() {
+    let sub =
+        "<m:sSub><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub>";
+    let followed = |math: &str| -> Vec<bool> {
+        marked_runs(math)
+            .iter()
+            .flat_map(|r| r.content.iter())
+            .filter_map(|c| match c {
+                Content::Scripts(ScriptMark::Base { followed, .. }) => Some(*followed),
+                _ => None,
+            })
+            .collect()
+    };
+    let plus = "<m:r><m:t>+y</m:t></m:r>";
+    // The bar's end gives the italic correction of its base's last glyph, so the scripts that
+    // end its base are not followed by the text after the bar.
+    assert_eq!(
+        followed(&format!("<m:bar><m:e>{sub}</m:e></m:bar>{plus}")),
+        [false]
+    );
+    // Scripts inside the base that more of the base follows keep their reading.
+    assert_eq!(
+        followed(&format!("<m:bar><m:e>{sub}{plus}</m:e></m:bar>{plus}")),
+        [true]
+    );
+}
+
+#[test]
+fn marks_the_cells_and_rows_of_a_matrix_with_its_settings() {
+    let x = "<m:e><m:r><m:t>x</m:t></m:r></m:e>";
+    // Two rows of three cells: the first column flush left, the next two flush right, the
+    // last row on the baseline, rows exactly 360 twips apart and columns at least 720 wide.
+    let settings = r#"<m:mPr><m:baseJc m:val="bot"/><m:rSpRule m:val="3"/><m:rSp m:val="360"/><m:cSp m:val="720"/><m:mcs><m:mc><m:mcPr><m:mcJc m:val="left"/></m:mcPr></m:mc><m:mc><m:mcPr><m:count m:val="2"/><m:mcJc m:val="right"/></m:mcPr></m:mc></m:mcs></m:mPr>"#;
+    let read = runs(&format!(
+        "<m:m>{settings}<m:mr>{x}{x}{x}</m:mr><m:mr>{x}{x}{x}</m:mr></m:m>"
+    ));
+    let (left, right) = (CellJustification::Left, CellJustification::Right);
+    assert_eq!(
+        matrix_marks(&read),
+        [
+            MatrixMark::Start(MatrixSettings {
+                base: MatrixBase::Bottom,
+                rows: RowSpacing::Exactly(Length::from_twips(360).unwrap()),
+                column_width: Length::from_twips(720).unwrap(),
+            }),
+            MatrixMark::Cell(left),
+            MatrixMark::Cell(right),
+            MatrixMark::Cell(right),
+            MatrixMark::Row,
+            MatrixMark::Cell(left),
+            MatrixMark::Cell(right),
+            MatrixMark::Cell(right),
+            MatrixMark::End,
+        ]
+    );
+    assert_eq!(text(&read).matches('\u{1D465}').count(), 6);
+}
+
+#[test]
+fn reads_the_default_settings_and_the_row_spacing_rules_of_a_matrix() {
+    let x = "<m:e><m:r><m:t>x</m:t></m:r></m:e>";
+    let rows = |rule: &str| {
+        let settings = format!(r#"<m:mPr><m:rSpRule m:val="{rule}"/><m:rSp m:val="3"/></m:mPr>"#);
+        match matrix_marks(&runs(&format!("<m:m>{settings}<m:mr>{x}</m:mr></m:m>"))).first() {
+            Some(MatrixMark::Start(settings)) => settings.rows,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(rows("0"), RowSpacing::Single);
+    assert_eq!(rows("1"), RowSpacing::OneAndAHalf);
+    assert_eq!(rows("2"), RowSpacing::Double);
+    assert_eq!(rows("4"), RowSpacing::HalfLines(3));
+    assert_eq!(rows("9"), RowSpacing::Single);
+    let plain = matrix_marks(&runs(&format!("<m:m><m:mr>{x}</m:mr></m:m>")));
+    assert_eq!(
+        plain.first(),
+        Some(&MatrixMark::Start(MatrixSettings {
+            base: MatrixBase::Center,
+            rows: RowSpacing::Single,
+            column_width: Length::ZERO,
+        }))
+    );
+}
+
+fn radical_marks(read: &[Run]) -> Vec<RadicalMark> {
+    read.iter()
+        .flat_map(|r| r.content.iter())
+        .filter_map(|c| match c {
+            Content::Radical(mark) => Some(*mark),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn marks_a_radical_around_its_degree_sign_and_element() {
+    // The cube root of x squared, with control properties of 14 pt.
+    let x2 = "<m:e><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:e>";
+    let settings = r#"<m:radPr><m:ctrlPr><w:rPr><w:sz w:val="28"/></w:rPr></m:ctrlPr></m:radPr>"#;
+    let read = runs(&format!(
+        "<m:rad>{settings}<m:deg><m:r><m:t>3</m:t></m:r></m:deg>{x2}</m:rad>"
+    ));
+    assert_eq!(
+        radical_marks(&read),
+        [
+            RadicalMark::Start { degree: true },
+            RadicalMark::Sign,
+            RadicalMark::Element,
+            RadicalMark::End,
+        ]
+    );
+    // The degree is in script-script style.
+    let degree = read
+        .iter()
+        .find(|r| text(std::slice::from_ref(r)) == "3")
+        .unwrap();
+    let style = degree.props.math_script.unwrap();
+    assert_eq!(style.steps().collect::<Vec<_>>(), [MathStep::Degree]);
+    assert_eq!(style.style(), MathStyle::ScriptScript);
+    // The sign follows its mark in one run, at the size of the control properties.
+    let sign = read
+        .iter()
+        .find(|r| r.content.first() == Some(&Content::Radical(RadicalMark::Sign)))
+        .unwrap();
+    assert_eq!(sign.content.get(1), Some(&Content::Text("\u{221A}".into())));
+    assert_eq!(sign.props.size, Some(28));
+    // The element is cramped: so is its superscript.
+    let two = read
+        .iter()
+        .rfind(|r| text(std::slice::from_ref(r)) == "2")
+        .unwrap();
+    assert!(two.props.math_script.unwrap().is_cramped());
+    assert!(!style.is_cramped());
+}
+
+#[test]
+fn leaves_out_a_hidden_or_empty_degree() {
+    let x = "<m:e><m:r><m:t>x</m:t></m:r></m:e>";
+    let three = "<m:deg><m:r><m:t>3</m:t></m:r></m:deg>";
+    for math in [
+        format!(r#"<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr>{three}{x}</m:rad>"#),
+        format!("<m:rad><m:deg/>{x}</m:rad>"),
+        format!("<m:rad><m:deg><m:ctrlPr/></m:deg>{x}</m:rad>"),
+    ] {
+        let read = runs(&math);
+        assert_eq!(
+            radical_marks(&read).first(),
+            Some(&RadicalMark::Start { degree: false }),
+            "{math}"
+        );
+        assert!(!text(&read).contains('3'), "{math}");
+    }
+}
+
+#[test]
+fn marks_a_stacked_fraction_around_its_parts() {
+    // 1 over x + 2 in a display, then a linear fraction a/b.
+    let xml = format!(
+        r#"<m:oMathPara xmlns:m="{M}" xmlns:w="{W}"><m:oMath><m:f><m:fPr><m:ctrlPr><w:rPr><w:sz w:val="22"/></w:rPr></m:ctrlPr></m:fPr><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>x+2</m:t></m:r></m:den></m:f><m:f><m:fPr><m:type m:val="lin"/></m:fPr><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath></m:oMathPara>"#
+    );
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let mut read = Vec::new();
+    super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        (MathScript::display(), false),
+        &mut read,
+    );
+    let marks: Vec<_> = read
+        .iter()
+        .filter_map(|r| match r.content.first() {
+            Some(Content::Stack(mark)) => Some((*mark, r.props.size)),
+            _ => None,
+        })
+        .collect();
+    // The fraction of a display keeps the display's gap minimum.
+    let start = StackMark::Start {
+        bar: Some(GapMinimum::Display),
+        centered: true,
+    };
+    assert_eq!(
+        marks,
+        [
+            (start, Some(22)),
+            (StackMark::Middle, Some(22)),
+            (StackMark::End, Some(22)),
+        ]
+    );
+    // The parts keep the size of the fraction's control properties for their shifts.
+    let display = MathScript::display();
+    assert_eq!(
+        read[1].props.math_script,
+        Some(display.inside(MathStep::Numerator, Some(22)))
+    );
+    assert_eq!(
+        read[3].props.math_script,
+        Some(display.inside(MathStep::Denominator, Some(22)))
+    );
+    // The denominator starts an equation of its own, and the linear fraction's parts stay in
+    // a row.
+    assert_eq!(text(&read[3..4]), "\u{1D465}\u{a0}+\u{a0}2");
+    assert_eq!(text(&read[5..]), "\u{1D44E}\u{1D44F}");
+}
+
+#[test]
+fn marks_the_base_and_each_script_of_a_structure_of_scripts() {
+    // x with the subscript i, then x with the subscript i and the superscript 2: only the
+    // second stacks its scripts, and only the first has more of the equation after it.
+    let read = marked_runs(
+        "<m:sSub><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub><m:sSubSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSubSup>",
+    );
+    let marks: Vec<_> = read
+        .iter()
+        .filter_map(|r| match r.content.first() {
+            Some(Content::Scripts(mark)) => Some(*mark),
+            _ => None,
+        })
+        .collect();
+    let (start, end, after) = (ScriptMark::Start, ScriptMark::End, ScriptMark::After);
+    assert_eq!(
+        marks,
+        [
+            ScriptMark::Base {
+                stacked: false,
+                followed: true,
+                boxed: false,
+            },
+            start(ScriptSide::Sub),
+            end,
+            after,
+            ScriptMark::Base {
+                stacked: true,
+                followed: false,
+                boxed: false,
+            },
+            start(ScriptSide::Sub),
+            end,
+            start(ScriptSide::Sup),
+            end,
+            after,
+        ]
+    );
+}
+
+#[test]
+fn marks_a_base_that_holds_a_radical_or_ends_in_delimiters_as_a_box() {
+    // x squared, (x) squared, then the square root of x squared: the letter is no box, the
+    // delimiters are one when they grow, and the root is one.
+    let squared = |base: &str| {
+        format!("<m:sSup><m:e>{base}</m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>")
+    };
+    let read = marked_runs(&format!(
+        "{}{}{}{}{}",
+        squared("<m:r><m:t>x</m:t></m:r>"),
+        squared("<m:d><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>"),
+        squared(
+            "<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e><m:r><m:t>x</m:t></m:r></m:e></m:rad>"
+        ),
+        squared(
+            "<m:bar><m:barPr><m:pos m:val=\"top\"/></m:barPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:bar>"
+        ),
+        squared("<m:bar><m:e><m:r><m:t>x</m:t></m:r></m:e></m:bar>"),
+    ));
+    let marks: Vec<_> = read
+        .iter()
+        .filter_map(|r| match r.content.first() {
+            Some(Content::Scripts(
+                mark @ (ScriptMark::BoxStart { .. } | ScriptMark::Base { .. }),
+            )) => Some(*mark),
+            _ => None,
+        })
+        .collect();
+    let base = |boxed: bool, followed: bool| ScriptMark::Base {
+        stacked: false,
+        followed,
+        boxed,
+    };
+    let start = |delimited| ScriptMark::BoxStart { delimited };
+    assert_eq!(
+        marks,
+        [
+            base(false, true),
+            start(true),
+            base(true, true),
+            start(false),
+            base(true, true),
+            // An overbar is a box, and an underbar, the default, is none.
+            start(false),
+            base(true, true),
+            base(false, false),
+        ]
+    );
+}
+
+#[test]
+fn stacks_the_scripts_of_a_sub_superscript() {
+    // x with the subscript i and the superscript 2, then + y.
+    let read = runs(
+        "<m:sSubSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSubSup><m:r><m:t>+y</m:t></m:r>",
+    );
+    let marks: Vec<_> = read
+        .iter()
+        .map(|r| match r.content.first() {
+            Some(Content::Stack(mark)) => Some(*mark),
+            _ => None,
+        })
+        .collect();
+    let start = StackMark::Start {
+        bar: None,
+        centered: false,
+    };
+    assert_eq!(
+        marks,
+        [
+            None,
+            Some(start),
+            None,
+            Some(StackMark::Middle),
+            None,
+            Some(StackMark::End),
+            None
+        ]
+    );
+    assert_eq!(
+        read[2].props.math_script,
+        Some(MathScript::default().inside(MathStep::Subscript, None))
+    );
+    assert_eq!(
+        read[4].props.math_script,
+        Some(MathScript::default().inside(MathStep::SuperscriptBesideSubscript, None))
+    );
+    // The structure is an operand, so the + after it is a binary operator with its spaces.
+    assert_eq!(text(&read[6..]), "\u{a0}+\u{E0A0}\u{1D466}");
+}
+
+#[test]
+fn stacks_the_limits_of_an_n_ary_operator() {
+    let marks = |nary: &str| -> Vec<_> {
+        runs(nary)
+            .iter()
+            .map(|r| match r.content.first() {
+                Some(Content::Stack(mark)) => Some(*mark),
+                _ => None,
+            })
+            .collect()
+    };
+    let start = StackMark::Start {
+        bar: None,
+        centered: false,
+    };
+    // The sum of k from i to n: the operator, the stacked limits, a thin space and the element.
+    let sum = r#"<m:nary><m:naryPr><m:chr m:val="&#8721;"/>{hide}</m:naryPr><m:sub><m:r><m:t>i</m:t></m:r></m:sub><m:sup><m:r><m:t>n</m:t></m:r></m:sup><m:e>{element}</m:e></m:nary>"#
+        .replace("{element}", "<m:r><m:t>k</m:t></m:r>");
+    assert_eq!(
+        marks(&sum.replace("{hide}", "")),
+        [
+            None,
+            Some(start),
+            None,
+            Some(StackMark::Middle),
+            None,
+            Some(StackMark::End),
+            None,
+            None
+        ]
+    );
+    let read = runs(&sum.replace("{hide}", ""));
+    assert_eq!(text(&read[6..]), "\u{2009}\u{1D458}");
+    // With one limit hidden, the other stays a script after the operator.
+    let hidden = runs(&sum.replace("{hide}", r#"<m:supHide m:val="on"/>"#));
+    assert_eq!(text(&hidden), "\u{2211}\u{1D456}\u{2009}\u{1D458}");
+    assert_eq!(
+        marks(&sum.replace("{hide}", r#"<m:supHide m:val="off"/>"#)).len(),
+        8
+    );
+    // An element that starts with a delimiter gets the space too, and an empty one none.
+    let delimited = r"<m:nary><m:naryPr><m:subHide/><m:supHide/></m:naryPr><m:sub/><m:sup/><m:e><m:d><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d></m:e></m:nary>";
+    assert_eq!(text(&runs(delimited)), "\u{222B}\u{2009}(\u{1D465})");
+    let empty = "<m:nary><m:sub/><m:sup/><m:e/></m:nary>";
+    assert!(!text(&runs(empty)).contains('\u{2009}'));
+}
+
+/// The runs of `math` at the outermost level of a display.
+fn display_runs(math: &str) -> Vec<Run> {
+    let xml = format!(r#"<m:oMath xmlns:m="{M}" xmlns:w="{W}">{math}</m:oMath>"#);
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let mut runs = Vec::new();
+    read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        (MathScript::display(), false),
+        &mut runs,
+    );
+    runs
+}
+
+/// The stack mark of each run, and nothing for the other runs.
+fn stack_marks(runs: &[Run]) -> Vec<Option<StackMark>> {
+    runs.iter()
+        .map(|r| match r.content.first() {
+            Some(Content::Stack(mark)) => Some(*mark),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The n-ary operator `chr` from i to n of k, with `settings` beside its 12 pt control
+/// properties.
+fn nary(chr: &str, settings: &str) -> String {
+    format!(
+        r#"<m:nary><m:naryPr><m:chr m:val="{chr}"/>{settings}<m:ctrlPr><w:rPr><w:sz w:val="24"/></w:rPr></m:ctrlPr></m:naryPr><m:sub><m:r><m:t>i</m:t></m:r></m:sub><m:sup><m:r><m:t>n</m:t></m:r></m:sup><m:e><m:r><m:t>k</m:t></m:r></m:e></m:nary>"#
+    )
+}
+
+/// Whether no run is an operator drawn large or lies in a limit over or under one.
+fn stacks_nothing(runs: &[Run]) -> bool {
+    runs.iter().all(|r| {
+        !r.props
+            .math_script
+            .is_some_and(|s| s.is_large() || s.in_limit())
+    })
+}
+
+#[test]
+fn stacks_the_limits_of_a_display_sum_over_and_under_it() {
+    let centered = StackMark::Start {
+        bar: None,
+        centered: true,
+    };
+    let stacked = [
+        Some(centered),
+        Some(centered),
+        None,
+        Some(StackMark::Middle),
+        None,
+        Some(StackMark::End),
+        Some(StackMark::Middle),
+        None,
+        Some(StackMark::End),
+        None,
+        None,
+    ];
+    let display = MathScript::display();
+    // A sum with `undOvr`, and one without `m:limLoc`: the upper limit over the operator, both
+    // over the lower limit, the operator large at the size of its control properties.
+    for location in [r#"<m:limLoc m:val="undOvr"/>"#, ""] {
+        let read = display_runs(&nary("&#8721;", location));
+        assert_eq!(stack_marks(&read), stacked);
+        assert_eq!(
+            text(&read),
+            "??\u{1D45B}?\u{2211}??\u{1D456}?\u{2009}\u{1D458}"
+        );
+        let scripts: Vec<_> = read.iter().map(|r| r.props.math_script).collect();
+        let limit = Limit {
+            operator: '\u{2211}',
+            beside: false,
+        };
+        let upper = display.inside(MathStep::UpperLimit(limit), Some(24));
+        let lower = display.inside(MathStep::LowerLimit(limit), Some(24));
+        assert_eq!(
+            [scripts[2], scripts[4], scripts[7]],
+            [Some(upper), Some(display.large()), Some(lower)]
+        );
+        assert_eq!(read[4].props.size, Some(24));
+    }
+}
+
+#[test]
+fn puts_the_limits_of_a_display_integral_beside_its_larger_glyph() {
+    // An integral without `m:limLoc`, and a sum with `subSup`: the operator large, then its
+    // lower and upper limits stacked beside it.
+    let display = MathScript::display();
+    for (chr, operator, location) in [
+        ("&#8747;", '\u{222B}', ""),
+        ("&#8721;", '\u{2211}', r#"<m:limLoc m:val="subSup"/>"#),
+    ] {
+        let read = display_runs(&nary(chr, location));
+        let beside = [
+            None,
+            Some(StackMark::StartBeside(operator)),
+            None,
+            Some(StackMark::Middle),
+            None,
+            Some(StackMark::End),
+            None,
+            None,
+        ];
+        assert_eq!(stack_marks(&read), beside);
+        let limit = Limit {
+            operator,
+            beside: true,
+        };
+        let scripts: Vec<_> = read.iter().map(|r| r.props.math_script).collect();
+        let lower = display.inside(MathStep::LowerLimit(limit), Some(24));
+        let upper = display.inside(MathStep::UpperLimit(limit), Some(24));
+        assert_eq!(
+            [scripts[0], scripts[2], scripts[4]],
+            [Some(display.large()), Some(lower), Some(upper)]
+        );
+        assert_eq!(read[0].props.size, Some(24));
+    }
+}
+
+#[test]
+fn keeps_the_limits_of_an_inner_operator_beside_its_glyph() {
+    // Inside a fraction, a sum is not the display's own, and keeps its limits beside it.
+    let fraction = format!(
+        "<m:f><m:num>{}</m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f>",
+        nary("&#8721;", "")
+    );
+    assert!(stacks_nothing(&display_runs(&fraction)));
+}
+
+#[test]
+fn draws_a_display_sum_without_limits_large() {
+    let bare = nary("&#8721;", r#"<m:subHide m:val="1"/><m:supHide m:val="1"/>"#);
+    let read = display_runs(&bare);
+    assert_eq!(text(&read), "\u{2211}\u{2009}\u{1D458}");
+    assert_eq!(
+        read[0].props.math_script,
+        Some(MathScript::display().large())
+    );
+    assert_eq!(read[0].props.size, Some(24));
+}
+
+#[test]
+fn stacks_the_rows_of_an_equation_array_as_a_matrix_of_one_centered_column() {
+    let read = runs(
+        r#"<m:eqArr><m:eqArrPr><m:baseJc m:val="top"/><m:rSpRule m:val="2"/></m:eqArrPr><m:e><m:r><m:t>x</m:t></m:r></m:e><m:e><m:r><m:t>y</m:t></m:r></m:e></m:eqArr>"#,
+    );
+    let center = CellJustification::Center;
+    assert_eq!(
+        matrix_marks(&read),
+        [
+            MatrixMark::Start(MatrixSettings {
+                base: MatrixBase::Top,
+                rows: RowSpacing::Double,
+                column_width: Length::ZERO,
+            }),
+            MatrixMark::Cell(center),
+            MatrixMark::Row,
+            MatrixMark::Cell(center),
+            MatrixMark::End,
+        ]
+    );
+    assert_eq!(text(&read), "??\u{1D465}??\u{1D466}?");
+}
+
+#[test]
+fn finds_a_display_of_equations() {
+    let xml =
+        format!(r#"<w:p xmlns:m="{M}" xmlns:w="{W}"><m:oMathPara><m:oMath/></m:oMathPara></w:p>"#);
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    assert!(is_display(&doc, doc.root().unwrap()));
+}
+
+#[test]
+fn places_a_display_by_its_justification_whatever_the_paragraph_alignment() {
+    let alignment = |props: &str| {
+        let xml = format!(
+            r#"<w:p xmlns:m="{M}" xmlns:w="{W}"><w:pPr><w:jc w:val="right"/></w:pPr><m:oMathPara>{props}<m:oMath/></m:oMathPara></w:p>"#
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        display_alignment(&mut PartReader::new(&doc), doc.root().unwrap())
+    };
+    let jc = |val: &str| format!(r#"<m:oMathParaPr><m:jc m:val="{val}"/></m:oMathParaPr>"#);
+    assert_eq!(alignment(&jc("left")), Alignment::Start);
+    assert_eq!(alignment(&jc("right")), Alignment::End);
+    for centered in [
+        jc("center"),
+        jc("centerGroup"),
+        "<m:oMathParaPr/>".into(),
+        String::new(),
+    ] {
+        assert_eq!(alignment(&centered), Alignment::Center);
+    }
+}
+
+#[test]
+fn finds_a_paragraph_of_equations_alone() {
+    let display = |content: &str| {
+        let xml = format!(r#"<w:p xmlns:m="{M}" xmlns:w="{W}">{content}</w:p>"#);
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        holds_only_equations(&doc, doc.root().unwrap())
+    };
+    let math = "<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>";
+    let run = |inner: &str| format!("<w:r><w:rPr><w:sz w:val=\"24\"/></w:rPr>{inner}</w:r>");
+    let bookmark = r#"<w:bookmarkStart w:id="0" w:name="b"/>"#;
+    let alone = [
+        format!("<w:pPr><w:jc w:val=\"right\"/></w:pPr>{math}"),
+        format!("{math}{math}"),
+        format!("{math}{}", run("")),
+        format!("{bookmark}{math}<w:bookmarkEnd w:id=\"0\"/>"),
+    ];
+    assert!(alone.iter().all(|content| display(content)));
+    let inline = [
+        format!("{}{math}", run("<w:t xml:space=\"preserve\"> </w:t>")),
+        format!("{}{math}", run("<w:tab/>")),
+        format!("{math}{}", run("<w:t>a</w:t>")),
+        format!("<w:hyperlink>{math}</w:hyperlink>"),
+        run(""),
+    ];
+    assert!(!inline.iter().any(|content| display(content)));
+}
+
+#[test]
+fn reads_each_omml_enumeration_through_a_table_of_its_schema_names() {
+    assert_names(DISPLAY_JUSTIFICATION, "left right center centerGroup");
+    assert_names(LIMIT_LOCATION, "undOvr subSup");
+    assert_names(FRACTION_KIND, "bar skw lin noBar");
+    assert_names(LETTER_STYLE, "p b i bi");
+    assert_names(BAR_SIDE, "top bot");
+}
+
+/// A warning of a value: the element, the attribute `m:val`, and the reading or the value.
+type Warned<T> = (String, Option<String>, T, u32);
+
+/// The runs of `math` in `script`, with the warnings of its values that do not read and of
+/// those that F-Office draws as another value.
+fn runs_and_warnings(
+    math: &str,
+    script: MathScript,
+) -> (Vec<Run>, Vec<Warned<ReadAs>>, Vec<Warned<&'static str>>) {
+    let xml = format!(r#"<m:oMath xmlns:m="{M}" xmlns:w="{W}">{math}</m:oMath>"#);
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let mut reader = PartReader::new(&doc);
+    let mut runs = Vec::new();
+    read(&mut reader, doc.root().unwrap(), (script, false), &mut runs);
+    (runs, reader.invalid_values(), reader.unsupported_values())
+}
+
+fn warned<T>(element: &str, value: T) -> Warned<T> {
+    (element.to_owned(), Some("val".to_owned()), value, 1)
+}
+
+#[test]
+fn warns_of_a_centered_group_and_of_a_justification_outside_the_type_both_centered() {
+    let display = |jc: &str| {
+        let xml = format!(
+            r#"<w:p xmlns:m="{M}" xmlns:w="{W}"><m:oMathPara><m:oMathParaPr><m:jc m:val="{jc}"/></m:oMathParaPr><m:oMath/></m:oMathPara></w:p>"#
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let mut reader = PartReader::new(&doc);
+        let alignment = display_alignment(&mut reader, doc.root().unwrap());
+        (
+            alignment,
+            reader.invalid_values(),
+            reader.unsupported_values(),
+        )
+    };
+    let (alignment, invalid, unsupported) = display("centerGroup");
+    assert_eq!(alignment, Alignment::Center);
+    assert_eq!(
+        (invalid, unsupported),
+        (vec![], vec![warned("jc", "centerGroup")])
+    );
+    let (alignment, invalid, unsupported) = display("middle");
+    assert_eq!(alignment, Alignment::Center);
+    assert_eq!(
+        (invalid, unsupported),
+        (vec![warned("jc", ReadAs::Missing)], vec![])
+    );
+}
+
+#[test]
+fn reads_a_limit_place_outside_the_type_as_sub_sup_with_a_warning_that_names_it() {
+    // The limits of a display's sum: text reads as subSup, beside the operator.
+    let limits = |location: &str| {
+        let settings = format!(r#"<m:limLoc m:val="{location}"/>"#);
+        runs_and_warnings(&nary("&#8721;", &settings), MathScript::display())
+    };
+    let ((beside, ..), (read, invalid, _)) = (limits("subSup"), limits("under"));
+    assert_eq!(stack_marks(&read), stack_marks(&beside));
+    assert_eq!(text(&read), text(&beside));
+    assert_eq!(invalid, [warned("limLoc", ReadAs::Value("subSup"))]);
+}
+
+#[test]
+fn reads_a_fraction_kind_outside_the_type_as_lin_with_a_warning_that_names_it() {
+    // Text shows in a row, as a linear fraction, which is drawn as another value.
+    let fraction = |kind: &str| {
+        let math = format!(
+            r#"<m:f><m:fPr><m:type m:val="{kind}"/></m:fPr><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>"#
+        );
+        runs_and_warnings(&math, MathScript::default())
+    };
+    let ((linear, _, unsupported), (read, invalid, _)) = (fraction("lin"), fraction("slanted"));
+    assert_eq!(unsupported, [warned("type", "lin")]);
+    assert_eq!(stack_marks(&read), stack_marks(&linear));
+    assert_eq!(text(&read), text(&linear));
+    assert_eq!(invalid, [warned("type", ReadAs::Value("lin"))]);
+}
+
+#[test]
+fn reads_a_letter_style_outside_the_type_as_plain_with_a_warning_that_names_it() {
+    // Text is plain, where a run without a style is italic.
+    let run = |style: &str| {
+        let math = format!(r#"<m:r><m:rPr><m:sty m:val="{style}"/></m:rPr><m:t>x</m:t></m:r>"#);
+        runs_and_warnings(&math, MathScript::default())
+    };
+    let (read, invalid, _) = run("roman");
+    assert_eq!(text(&read), "x");
+    assert_eq!(text(&run("p").0), "x");
+    assert_eq!(invalid, [warned("sty", ReadAs::Value("p"))]);
+}
+
+#[test]
+fn reads_the_runs_of_tracked_changes_in_an_equation_and_marks_them_as_the_body_does() {
+    let math = r#"<w:ins w:author="A"><m:r><m:t>x</m:t></m:r></w:ins><m:r><m:t>+</m:t></m:r><w:del w:author="B"><m:r><m:t>y</m:t></m:r></w:del><w:moveTo w:author="A"><m:r><m:t>z</m:t></m:r></w:moveTo>"#;
+    let runs = runs(math);
+    // The plus is a binary operator between two operands, with its spaces.
+    assert_eq!(text(&runs), "\u{1D465}\u{a0}+\u{E0A0}\u{1D466}\u{1D467}");
+    // Each run's mark: changed, struck through and underlined.
+    let marks: Vec<_> = runs
+        .iter()
+        .map(|run| (run.props.changed, run.props.strike, run.props.underline))
+        .collect();
+    let added = (Some(true), None, Some(crate::props::Underline::Single));
+    let removed = (Some(true), Some(crate::props::Strike::Single), None);
+    assert_eq!(marks, [added, (None, None, None), removed, added]);
+}
+
+#[test]
+fn reads_the_math_of_links_smart_tags_custom_xml_and_content_controls_in_an_equation() {
+    let x = "<m:r><m:t>x</m:t></m:r>";
+    for math in [
+        format!("<w:hyperlink>{x}</w:hyperlink>"),
+        format!("<w:smartTag>{x}</w:smartTag>"),
+        format!("<w:customXml>{x}</w:customXml>"),
+        format!("<w:sdt><w:sdtPr/><w:sdtContent>{x}</w:sdtContent></w:sdt>"),
+        format!(
+            r#"<w:bookmarkStart w:id="0" w:name="a"/><w:proofErr/>{x}<w:bookmarkEnd w:id="0"/>"#
+        ),
+    ] {
+        assert_eq!(
+            math_warnings(&math),
+            (Vec::new(), "\u{1D465}".to_owned()),
+            "{math}"
+        );
+    }
+    // Another element that holds something is left out with a warning.
+    let left_out = format!("<w:r><w:t>a</w:t></w:r>{x}");
+    assert_eq!(
+        math_warnings(&left_out),
+        (vec!["math-element-not-supported"], "\u{1D465}".to_owned())
+    );
+}
+
+#[test]
+fn marks_every_math_run_and_structure_symbol_as_text_of_an_equation() {
+    let italic = runs(r"<m:r><w:rPr><w:i/><w:iCs/></w:rPr><m:t>x+2</m:t></m:r>");
+    let plain =
+        runs(r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><w:rPr><w:i/></w:rPr><m:t>x</m:t></m:r>"#);
+    let operator = runs(
+        r#"<m:nary><m:naryPr><m:chr m:val="&#8721;"/><m:ctrlPr><w:rPr><w:i/></w:rPr></m:ctrlPr></m:naryPr><m:sub/><m:sup/><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary>"#,
+    );
+    for run in italic.iter().chain(&plain).chain(&operator) {
+        assert_eq!(run.props.math, Some(true));
+    }
+    // The italic stays as the run gives it, so that runs join as their properties say.
+    assert_eq!(italic[0].props.italic, Some(true));
+    assert_eq!(runs(r"<m:r><m:t>x</m:t></m:r>")[0].props.italic, None);
+    assert_eq!(text(&italic), "\u{1D465}\u{a0}+\u{E0A0}2");
+    // Normal text (`m:nor`) is not: it is drawn as the text of a paragraph.
+    let normal = runs(r"<m:r><m:rPr><m:nor/></m:rPr><w:rPr><w:i/></w:rPr><m:t>x</m:t></m:r>");
+    assert_eq!(normal[0].props.math, None);
+}
+
+#[test]
+fn puts_thin_spaces_for_the_layout_beside_a_grown_delimiter_next_to_operands() {
+    // Each thin space comes before its mark, which lets the layout keep its width only when the
+    // delimiter's content counts as a subformula; it stands between the delimiter and an
+    // operand only.
+    let fraction =
+        r"<m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>";
+    let marks = |before: &str, after: &str| -> Vec<(GrownMark, Option<i64>)> {
+        let run = |text: &str| {
+            if text.is_empty() {
+                String::new()
+            } else {
+                format!("<m:r><m:t>{text}</m:t></m:r>")
+            }
+        };
+        runs(&format!(
+            r#"{}<m:d><m:dPr><m:ctrlPr><w:rPr><w:sz w:val="28"/></w:rPr></m:ctrlPr></m:dPr><m:e>{fraction}</m:e></m:d>{}"#,
+            run(before),
+            run(after)
+        ))
+        .iter()
+        .flat_map(|run| run.content.iter().map(move |c| (c, run.props.size)))
+        .filter_map(|(content, size)| match content {
+            Content::Grown(mark @ (GrownMark::SpaceBefore | GrownMark::SpaceAfter)) => {
+                Some((*mark, size))
+            }
+            _ => None,
+        })
+        .collect()
+    };
+    assert_eq!(
+        marks("x", "y"),
+        [
+            (GrownMark::SpaceBefore, Some(28)),
+            (GrownMark::SpaceAfter, Some(28))
+        ]
+    );
+    assert_eq!(marks("x+", "+y"), []);
+    assert_eq!(marks("", ""), []);
+    assert_eq!(marks("2", ")"), [(GrownMark::SpaceBefore, Some(28))]);
+}
+
+#[test]
+fn reads_past_literal_spaces_for_the_thin_spaces_beside_a_grown_delimiter() {
+    // The character beyond the literal spaces beside the delimiter decides each thin space,
+    // across runs of spaces only.
+    let fraction =
+        r"<m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>";
+    let marks = |before: &[&str], after: &[&str]| -> Vec<GrownMark> {
+        let runs_of = |texts: &[&str]| -> String {
+            texts
+                .iter()
+                .flat_map(|text| [r#"<m:r><m:t xml:space="preserve">"#, text, "</m:t></m:r>"])
+                .collect()
+        };
+        runs(&format!(
+            "{}<m:d><m:e>{fraction}</m:e></m:d>{}",
+            runs_of(before),
+            runs_of(after)
+        ))
+        .iter()
+        .flat_map(|run| run.content.iter())
+        .filter_map(|content| match content {
+            Content::Grown(mark @ (GrownMark::SpaceBefore | GrownMark::SpaceAfter)) => Some(*mark),
+            _ => None,
+        })
+        .collect()
+    };
+    let both = [GrownMark::SpaceBefore, GrownMark::SpaceAfter];
+    assert_eq!(marks(&["x "], &[" y"]), both);
+    assert_eq!(marks(&["x", " "], &[" ", "y"]), both);
+    assert_eq!(marks(&["x= "], &[" +y"]), []);
+    assert_eq!(marks(&["x "], &[" "]), [GrownMark::SpaceBefore]);
+}
+
+#[test]
+fn ordinary_glyphs_are_no_delimiter_operator_or_space() {
+    for ch in ['2', '∞', '%', '$', 'ℝ', 'ℵ', '‽'] {
+        assert!(super::ordinary(ch), "{ch}");
+    }
+    for ch in [
+        '(', ']', '|', ',', '?', '!', '‼', '¬', '∀', '+', '=', '/', '\u{2061}', '\u{00A0}',
+    ] {
+        assert!(!super::ordinary(ch), "{ch}");
+    }
+}

@@ -1,0 +1,49 @@
+//! The triangles of a 3-D pie in its picture, and the points of its top face there.
+
+mod camera;
+mod mesh;
+
+use crate::samples::Triangle;
+use crate::{Angle, PicturePoint, Pie, Share, WHOLE, trig};
+
+/// The triangles of `pie` in a picture of `size`, or `None` when the pie fits it from no
+/// distance.
+pub(crate) fn triangles(size: (u32, u32), pie: &Pie) -> Option<Vec<Triangle>> {
+    let camera = camera::Camera::fitted(size, pie)?;
+    Some(mesh::triangles(pie, &camera))
+}
+
+/// Where the point of a slice's top face at `reach` of its radius from its own apex (which is
+/// pulled out by `explosion` percent of its radius), in the direction `angle`, lands in a
+/// picture of `size`. `None` when the pie fits the picture from no distance or the point lands
+/// outside it.
+pub(crate) fn top_point(
+    size: (u32, u32),
+    pie: &Pie,
+    angle: Angle,
+    reach: Share,
+    explosion: u32,
+) -> Option<PicturePoint> {
+    let camera = camera::Camera::fitted(size, pie)?;
+    let (sin, cos) = trig::sin_cos(angle.0);
+    let radius = (f64::from(reach.0) / f64::from(WHOLE) + f64::from(explosion) / 100.0)
+        * camera.slice_radius;
+    let point = camera.project((radius * cos, -radius * sin, camera.z_top));
+    Some(PicturePoint {
+        across: share_of(point.x, size.0)?,
+        down: share_of(point.y, size.1)?,
+    })
+}
+
+/// `at` as a share of `whole`, rounded to the nearest, or `None` outside 0 to the whole.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the share is checked to lie between 0 and the whole before the cast"
+)]
+fn share_of(at: f64, whole: u32) -> Option<Share> {
+    let units = (at / f64::from(whole) * f64::from(WHOLE)).round();
+    (0.0..=f64::from(WHOLE))
+        .contains(&units)
+        .then_some(Share(units as u32))
+}

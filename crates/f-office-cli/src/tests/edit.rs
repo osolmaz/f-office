@@ -1,0 +1,333 @@
+//! Tests of `foffice edit` and of `foffice read --part`, on the generated document of two pages.
+
+use std::path::Path;
+
+use serde_json::json;
+
+use f_office_docx::testing::{self, WordParts as _};
+
+use super::{ErrorKind, foffice, has, paragraph, text, two_pages, write_docx};
+
+/// The content types of a test document, which a comment and an image change.
+const CONTENT_TYPES: &str = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+
+/// The second page's paragraph of [`two_pages`], the third paragraph of the body.
+fn second_page() -> String {
+    paragraph("<w:pageBreakBefore/>", "Second page")
+}
+
+/// Writes the edit list of one raw edit of the main document into `folder`.
+fn write_list(folder: &Path, at: &str, expect: &str, xml: &str) -> std::path::PathBuf {
+    let list =
+        json!([{"op": "xml", "part": "word/document.xml", "at": at, "expect": expect, "xml": xml}]);
+    let path = folder.join("edits.json");
+    std::fs::write(&path, list.to_string()).unwrap();
+    path
+}
+
+#[test]
+fn edits_a_paragraph_and_prints_the_page_that_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_docx(dir.path(), "doc.docx", &two_pages());
+    let new = paragraph("<w:pageBreakBefore/>", "Changed page");
+    let list = write_list(dir.path(), "w:body/w:p[3]", &second_page(), &new);
+    let edited = dir.path().join("edited.docx");
+    let ran = foffice(&["edit", text(&file), text(&list), "--out", text(&edited)]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    has(&ran.stdout, "wrote ");
+    has(&ran.stdout, "pages: 2 before, 2 after");
+    has(&ran.stdout, "changed pages: 2");
+    has(
+        &ran.stderr,
+        &format!(
+            "next: foffice diff {} {} --pages 2",
+            text(&file),
+            text(&edited)
+        ),
+    );
+    let read = foffice(&[
+        "read",
+        text(&edited),
+        "--part",
+        "word/document.xml",
+        "--at",
+        "w:body/w:p[3]",
+    ]);
+    assert_eq!(read.stdout.trim_end(), new);
+}
+
+#[test]
+fn points_to_the_page_images_when_the_edited_file_replaces_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_docx(dir.path(), "doc.docx", &two_pages());
+    let new = paragraph("<w:pageBreakBefore/>", "Changed page");
+    let list = write_list(dir.path(), "w:body/w:p[3]", &second_page(), &new);
+    let ran = foffice(&[
+        "edit",
+        text(&file),
+        text(&list),
+        "--out",
+        text(&file),
+        "--force",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    has(&ran.stdout, "changed pages: 2");
+    has(
+        &ran.stderr,
+        &format!("next: foffice convert {} --to png --pages 2", text(&file)),
+    );
+}
+
+#[test]
+fn lists_an_added_page_as_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_docx(dir.path(), "doc.docx", &two_pages());
+    let added = format!(
+        "{}{}",
+        second_page(),
+        paragraph("<w:pageBreakBefore/>", "Third page")
+    );
+    let list = write_list(dir.path(), "w:body/w:p[3]", &second_page(), &added);
+    let edited = dir.path().join("edited.docx");
+    let ran = foffice(&[
+        "edit",
+        text(&file),
+        text(&list),
+        "--out",
+        text(&edited),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let report: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(
+        (
+            &report["pages_before"],
+            &report["pages_after"],
+            &report["added"],
+            &report["removed"]
+        ),
+        (&json!(2), &json!(3), &json!([3]), &json!([]))
+    );
+    assert_eq!(report["written"], json!(true));
+}
+
+#[test]
+fn writes_nothing_on_a_dry_run_or_over_a_file_without_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_docx(dir.path(), "doc.docx", &two_pages());
+    let list = write_list(dir.path(), "w:body/w:p[3]", &second_page(), "");
+    let edited = dir.path().join("edited.docx");
+    let dry = foffice(&["edit", text(&file), text(&list), "--dry-run"]);
+    assert_eq!(dry.code, 0, "{}", dry.stderr);
+    has(&dry.stdout, "dry run: 1 edits made, nothing written");
+    has(&dry.stdout, "removed pages: 2");
+    has(&dry.stderr, "next: foffice edit ");
+    assert!(!edited.exists());
+    std::fs::write(&edited, b"kept").unwrap();
+    let refused = foffice(&["edit", text(&file), text(&list), "--out", text(&edited)]);
+    assert_eq!(refused.code, ErrorKind::OutputExists.code());
+    has(&refused.stderr, "pass --force");
+    assert_eq!(std::fs::read(&edited).unwrap(), b"kept");
+    let forced = foffice(&[
+        "edit",
+        text(&file),
+        text(&list),
+        "--out",
+        text(&edited),
+        "--force",
+    ]);
+    assert_eq!(forced.code, 0, "{}", forced.stderr);
+    assert_ne!(std::fs::read(&edited).unwrap(), b"kept");
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left.len(), 3, "{left:?}");
+}
+
+#[test]
+fn names_the_fault_of_an_edit_and_of_a_list_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_docx(dir.path(), "doc.docx", &two_pages());
+    let edited = dir.path().join("edited.docx");
+    let list = write_list(dir.path(), "w:body/w:p[3]", &paragraph("", "Other"), "");
+    let differs = foffice(&["edit", text(&file), text(&list), "--out", text(&edited)]);
+    assert_eq!(differs.code, ErrorKind::EditNotMade.code());
+    has(&differs.stderr, "error[edit-not-made]: ");
+    has(
+        &differs.stderr,
+        "edit 0 of the list (from 0): the element differs from the expect value",
+    );
+    let list = write_list(dir.path(), "w:body/w:p", &second_page(), "");
+    let ambiguous = foffice(&["edit", text(&file), text(&list), "--out", text(&edited)]);
+    assert_eq!(ambiguous.code, ErrorKind::AddressNotFound.code());
+    has(&ambiguous.stderr, "step 2 of the path matches 3 elements");
+    std::fs::write(&list, r#"[{"op": "xml"}]"#).unwrap();
+    let bad = foffice(&["edit", text(&file), text(&list), "--out", text(&edited)]);
+    assert_eq!(bad.code, ErrorKind::EditList.code());
+    has(&bad.stderr, "needs the text field");
+    assert!(!edited.exists());
+}
+
+#[test]
+fn writes_nothing_when_the_edited_file_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_docx(dir.path(), "doc.docx", &two_pages());
+    let at = "Relationship[@Id='main']";
+    let read = foffice(&[
+        "read",
+        text(&file),
+        "--part",
+        "_rels/.rels",
+        "--at",
+        at,
+        "--format",
+        "quiet",
+    ]);
+    assert_eq!(read.code, 0, "{}", read.stderr);
+    let expect = read.stdout.trim_end();
+    let moved = expect.replace("word/document.xml", "word/missing.xml");
+    let list =
+        json!([{"op": "xml", "part": "_rels/.rels", "at": at, "expect": expect, "xml": moved}]);
+    let path = dir.path().join("edits.json");
+    std::fs::write(&path, list.to_string()).unwrap();
+    let edited = dir.path().join("edited.docx");
+    let ran = foffice(&["edit", text(&file), text(&path), "--out", text(&edited)]);
+    assert_eq!(ran.code, ErrorKind::EditNotMade.code(), "{}", ran.stderr);
+    has(&ran.stderr, "the edited file does not open in F-Office");
+    assert!(!edited.exists());
+}
+
+#[test]
+fn refuses_a_path_that_does_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_docx(dir.path(), "doc.docx", &two_pages());
+    let ran = foffice(&[
+        "read",
+        text(&file),
+        "--part",
+        "word/document.xml",
+        "--at",
+        "/w:body",
+    ]);
+    assert_eq!(ran.code, ErrorKind::Usage.code());
+    has(&ran.stderr, "--at /w:body: the path starts with '/'");
+}
+
+#[test]
+fn makes_named_edits_and_names_the_fault_of_one_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_docx(dir.path(), "doc.docx", &two_pages());
+    let list = dir.path().join("named.json");
+    let edits = json!([
+        {"op": "replace", "at": "p3", "find": "Second", "with": "Next"},
+        {"op": "insert-after", "at": "p1", "text": "Intro"},
+        {"op": "replace", "at": "t1/r1/c1/p1", "find": "cell", "with": "box"}
+    ]);
+    std::fs::write(&list, edits.to_string()).unwrap();
+    let edited = dir.path().join("edited.docx");
+    let ran = foffice(&["edit", text(&file), text(&list), "--out", text(&edited)]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    has(&ran.stdout, "pages: 2 before, 2 after");
+    let read = foffice(&["read", text(&edited)]);
+    assert_eq!(read.code, 0, "{}", read.stderr);
+    for new in ["Intro", "Next page", "In a box"] {
+        has(&read.stdout, new);
+    }
+    let missing = dir.path().join("missing.json");
+    let edits = json!([{"op": "replace", "at": "p3", "find": "Third", "with": "x"}]);
+    std::fs::write(&missing, edits.to_string()).unwrap();
+    let out = dir.path().join("not-written.docx");
+    let refused = foffice(&["edit", text(&file), text(&missing), "--out", text(&out)]);
+    assert_eq!(
+        refused.code,
+        ErrorKind::EditNotMade.code(),
+        "{}",
+        refused.stderr
+    );
+    has(&refused.stderr, "nothing was written");
+    assert!(!out.exists());
+    let nowhere = json!([{"op": "delete", "at": "p9"}]);
+    std::fs::write(&missing, nowhere.to_string()).unwrap();
+    let unknown = foffice(&["edit", text(&file), text(&missing), "--dry-run"]);
+    assert_eq!(
+        unknown.code,
+        ErrorKind::AddressNotFound.code(),
+        "{}",
+        unknown.stderr
+    );
+}
+
+#[test]
+fn comments_by_the_author_of_the_command_and_inserts_an_image_by_its_first_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = testing::docx(&two_pages())
+        .plain_styles()
+        .part("[Content_Types].xml", CONTENT_TYPES)
+        .zip()
+        .unwrap();
+    let file = dir.path().join("doc.docx");
+    std::fs::write(&file, bytes).unwrap();
+    // A PNG file's header of 96 by 48 pixels without pixel data, with CRCs of zeros: enough for
+    // the edit, which reads the header only.
+    let mut png =
+        b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x60\0\0\0\x30\x08\x02\0\0\0\0\0\0\0".to_vec();
+    png.extend_from_slice(b"\0\0\0\0IEND\0\0\0\0");
+    let image = dir.path().join("chart.data");
+    std::fs::write(&image, &png).unwrap();
+    let list = dir.path().join("edits.json");
+    let edits = json!([
+        {"op": "comment", "at": "p3", "find": "Second", "text": "Why?"},
+        {"op": "insert-image-after", "at": "p1", "image": text(&image), "alt": "A chart"}
+    ]);
+    std::fs::write(&list, edits.to_string()).unwrap();
+    let anonymous = foffice(&["edit", text(&file), text(&list), "--dry-run"]);
+    assert_eq!(
+        anonymous.code,
+        ErrorKind::EditList.code(),
+        "{}",
+        anonymous.stderr
+    );
+    has(
+        &anonymous.stderr,
+        "a comment needs an author: supply a default author or an \"author\" field in the edit",
+    );
+    let edited = dir.path().join("edited.docx");
+    let ran = foffice(&[
+        "edit",
+        text(&file),
+        text(&list),
+        "--author",
+        "Ann",
+        "--out",
+        text(&edited),
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let read = foffice(&["read", text(&edited), "--at", "p2"]);
+    has(&read.stdout, "{PICTURE}");
+    let comment = foffice(&[
+        "read",
+        text(&edited),
+        "--part",
+        "word/comments.xml",
+        "--at",
+        "w:comment",
+    ]);
+    assert_eq!(comment.code, 0, "{}", comment.stderr);
+    has(&comment.stdout, r#"w:author="Ann""#);
+    std::fs::write(&image, b"GIF89a....").unwrap();
+    let gif = foffice(&[
+        "edit",
+        text(&file),
+        text(&list),
+        "--author",
+        "Ann",
+        "--dry-run",
+    ]);
+    assert_eq!(gif.code, ErrorKind::EditList.code(), "{}", gif.stderr);
+    has(
+        &gif.stderr,
+        "the image file is a GIF file by its first bytes",
+    );
+}

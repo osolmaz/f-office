@@ -1,0 +1,13 @@
+[package]
+name = "f-office-effects"
+description = "Effect pictures for F-Office: the parts of a page that Word draws as one picture of pixels, such as the plot area of a 3-D chart."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

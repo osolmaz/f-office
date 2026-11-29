@@ -1,0 +1,25 @@
+[package]
+name = "f-office-raster"
+description = "Draws a display list as pixels."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+image = { version = "0.25.10", default-features = false }
+f-office-fonts = { version = "0.1.0", path = "../f-office-fonts" }
+f-office-paint = { version = "0.1.0", path = "../f-office-paint", features = ["decode"] }
+f-office-units = { version = "0.1.0", path = "../f-office-units" }
+f-office-warnings = { version = "0.1.0", path = "../f-office-warnings" }
+vello_common = { version = "0.3.0", default-features = false, features = ["std"] }
+vello_cpu = { version = "0.3.0", default-features = false, features = ["std", "u8_pipeline"] }
+
+[dev-dependencies]
+f-office-paint = { path = "../f-office-paint", features = ["testing"] }

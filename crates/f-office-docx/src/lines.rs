@@ -1,0 +1,3066 @@
+//! Breaking a paragraph into lines.
+
+use f_office_units::scale::THOUSANDTHS;
+use f_office_units::{Length, count_factor};
+
+use crate::character_class::CharacterClass;
+use crate::kinsoku::{Kinsoku, breaks_between};
+
+use crate::props::{TabKind, TabStop};
+use crate::tabs::Tabs;
+use crate::text::{AUTOMATIC_HYPHEN, FaceIndex, Glyph, LINE_END_HYPHEN, SOFT_HYPHEN, SpaceKind};
+
+pub(crate) mod joints;
+
+use joints::JointCounts;
+
+/// The no-break space, U+00A0, which joins the words on both of its sides.
+const NO_BREAK_SPACE: char = '\u{a0}';
+
+/// One unit of paragraph content after measuring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Piece {
+    /// A glyph.
+    Glyph(Glyph),
+    /// A tab, with the face of its run.
+    Tab(Option<FaceIndex>),
+    /// A positional tab, with the face of its run and the stop that it goes to.
+    PositionTab(Option<FaceIndex>, TabStop),
+    /// A line break inside the paragraph, with the face of its run.
+    LineBreak(Option<FaceIndex>),
+    /// A page break.
+    PageBreak,
+    /// A column break.
+    ColumnBreak,
+    /// A mark without width for the footnote with this number, whose reference is on the line.
+    Note(NoteNumber),
+    /// A mark without width right after a footnote's own mark (`w:footnoteRef`) in the
+    /// footnote's text.
+    NoteMarkEnd,
+    /// A mark without width for the anchor of the comment with this index, whose balloon goes
+    /// beside the line.
+    Comment(CommentIndex),
+    /// A mark without width for the anchor of the paragraph's floating drawing with this index,
+    /// in the order of the paragraph's content, which is placed down from the line that holds
+    /// the mark. [`break_lines`] takes the marks out before it breaks the other pieces, so that
+    /// they change no line, and gives each to its line's [`Line::anchors`].
+    Anchor(usize),
+    /// A mark without width that draws nothing and sizes its line with this face, such as the
+    /// reference mark in a comment's text.
+    Strut(FaceIndex),
+    /// A mark without width at the start of a line after a clearing line break: the line
+    /// goes below the floating objects.
+    Clear,
+    /// The rule of a note separator (`w:separator`), drawn at the strikeout position of the
+    /// run's face.
+    Rule {
+        /// The face of its run.
+        face: FaceIndex,
+        /// Its length.
+        width: Length,
+    },
+    /// The square of a check box form field, as wide as the single line of its run's face.
+    CheckBox {
+        /// The face of its run, at the size of the box.
+        face: FaceIndex,
+        /// Its advance: the single line height of the face.
+        width: Length,
+    },
+    /// A move of the pieces after it by a length, back when negative, which draws nothing and
+    /// keeps the line from breaking there: the places of the parts of a stacked fraction.
+    Shift(Length),
+    /// The move of an `ADVANCE` field: as [`Piece::Shift`], a move of the pieces after it,
+    /// back when negative, which draws nothing. It belongs to the word before it, and the
+    /// word ends after it, so the line can break after it but not before it.
+    Advance(Length),
+    /// The bar of a stacked fraction, which takes no room and runs from its place over its
+    /// width, at the axis of its face's size.
+    Bar {
+        /// The face of the fraction's run.
+        face: FaceIndex,
+        /// Its length: the width of the wider part.
+        width: Length,
+    },
+    /// A bar over or under an expression of an equation: the bar of a radical over its element,
+    /// or the bar of a bar structure over or under its base. It has no advance and runs from
+    /// its place over its width, with its top `top` above the baseline of its face and
+    /// `thickness` thick, and its line has room for it and for `beyond` above and below it.
+    Vinculum {
+        /// The face of the root sign as drawn, or of the bar structure's marks.
+        face: FaceIndex,
+        /// Its length: the width of the element or the base.
+        width: Length,
+        /// The height of its top above the baseline of its face, on a dot.
+        top: Length,
+        /// Its thickness.
+        thickness: Length,
+        /// The room of its line above its top and below its bottom.
+        beyond: (Length, Length),
+        /// The white space above its top that the box of its structure holds: a radical's
+        /// `RadicalExtraAscender`, an overbar's `OverbarExtraAscender`; none for an underbar.
+        clear: Length,
+    },
+    /// An inline object that sits on the baseline, raised or lowered with its run.
+    Object {
+        /// Its advance.
+        width: Length,
+        /// Its height, which stands above its bottom.
+        height: Length,
+        /// How far its run raises its bottom above the baseline (`w:position`), or lowers it
+        /// below the baseline when negative.
+        raised: Length,
+        /// The index of its picture in the layout's pictures, if it shows one.
+        picture: Option<usize>,
+        /// The index of its shape in the layout's inline drawings, if it shows one.
+        drawing: Option<DrawingIndex>,
+        /// Whether its run draws an underline, which stands below the object and needs room
+        /// below the baseline when the object is alone on its line and taller than its font
+        /// line (`UnderlinedObjectRoom`).
+        underlined: bool,
+        /// Its run's own single line (ascent plus descent at the run's font and size). On a
+        /// multiple-spaced line that holds the object alone and taller than its font line, Word
+        /// scales the part of the spacing above single spacing by this line, not the paragraph
+        /// mark's, which otherwise sizes the line (`ObjectLineMultiple`). Zero where the run has
+        /// no face, as for a label's legacy spacer.
+        run_line: Length,
+    },
+}
+
+/// The index of an inline drawing among the drawings of a layout's pass output, which the
+/// layout makes when it measures the drawing, and reads when it sizes and draws its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawingIndex(usize);
+
+impl DrawingIndex {
+    /// The drawing at `index` in the pass output's list.
+    pub(crate) const fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    /// Its place in the pass output's list.
+    pub(crate) const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// The index of a comment among the comments in the order of their first references, which
+/// the layout makes at a comment's first reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CommentIndex(usize);
+
+impl CommentIndex {
+    /// The comment at `index` in the order of references.
+    pub(crate) const fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    /// Its place in the order of references.
+    pub(crate) const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// The number of a footnote: the place of its ID in the order of the first references of the
+/// footnotes, from 0, which a footnote's reference piece names. Its reference and its mark show
+/// its label, which the section's numbering of footnotes gives it at its first reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NoteNumber(usize);
+
+impl NoteNumber {
+    /// The number of the footnote whose ID has the place `index`, from 0, in the order of the
+    /// first references.
+    pub(crate) const fn of_index(index: usize) -> Self {
+        Self(index)
+    }
+
+    /// The place of the footnote's ID in the order of the first references, from 0.
+    pub(crate) const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// A piece placed on a line, at an offset from the line start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    /// The piece.
+    pub piece: Piece,
+    /// Its offset from the line start.
+    pub x: Length,
+    /// Its advance.
+    pub advance: Length,
+    /// For a tab, the character that fills its space.
+    pub leader: Option<char>,
+    /// For a tab, the kind of the stop that it goes to.
+    pub tab: Option<TabKind>,
+}
+
+/// How a line ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineEnd {
+    /// Where the next word does not fit, or at the end of the paragraph.
+    #[default]
+    Wrap,
+    /// Inside a word that does not fit on a line of its own.
+    Split,
+    /// At a line break (`w:br`), with the face of its run.
+    Break(Option<FaceIndex>),
+    /// At a page break, which follows the line.
+    PageBreak,
+    /// At a column break, which follows the line.
+    ColumnBreak,
+}
+
+/// A line of a paragraph.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Line {
+    /// The pieces in order.
+    pub placed: Vec<Placed>,
+    /// How the line ends.
+    pub end: LineEnd,
+    /// The decision that kept the line's last word on it.
+    pub kept: Option<Fit>,
+    /// For a line that ends before a word that does not fit, the decision that moved it to
+    /// the next line.
+    pub wrapped: Option<Fit>,
+    /// Whether the word that did not fit ends with a punctuation mark that Word lets stand
+    /// past the end of this line, and fits without it: Word keeps the word on this line and
+    /// hangs the mark, where F-Office, which hangs no mark, moves the word.
+    pub would_hang: bool,
+    /// The anchor marks on the line ([`Piece::Anchor`]), in their order, beside its placed
+    /// pieces, which they do not change.
+    pub anchors: Vec<LineAnchor>,
+    /// The hyphen that the line shows at its end where a word breaks, which the text does not
+    /// hold: its last glyph.
+    pub hyphen: Option<EndHyphen>,
+    /// How many of the spaces at the line's end, from the first, count as its written text:
+    /// those that keep the right-to-left level of their runs in a left-to-right paragraph.
+    /// Layout sets it when it places the line; 0 for every other line.
+    pub written_end_spaces: usize,
+}
+
+/// A hyphen that a line shows at its end where a word breaks, which the text does not hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndHyphen {
+    /// At an automatic hyphenation point.
+    Automatic,
+    /// At a soft hyphen, which shows nothing inside a line.
+    Soft,
+}
+
+/// An anchor mark on a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineAnchor {
+    /// How many of the line's placed pieces come before the mark.
+    pub at: usize,
+    /// The index of the mark's drawing, in the order of the paragraph's content.
+    pub drawing: usize,
+}
+
+/// What lies on a line before one of its drawn glyphs, in the order of drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Step {
+    /// Nothing, or only spaces or an inline object: the glyph starts the line.
+    Start,
+    /// Nothing, and the glyph is the first of a list label.
+    Label,
+    /// A list label: the glyph is the first of the text after it.
+    AfterLabel,
+    /// A tab to a left stop, also a default stop or a positional tab that aligns at the left,
+    /// also when the tab starts the line.
+    Tab,
+    /// A tab to a center, right or decimal stop, an aligned tab: the text after it centers on
+    /// the stop, ends at it or puts its decimal separator at it.
+    AlignedTab,
+    /// Spaces that stretch or shrink on a justified line.
+    Stretched,
+    /// Spaces at their own width.
+    Space,
+    /// An inline object.
+    Object,
+    /// A tab before it, whose leader the glyph is a character of: it sits on the leader's grid.
+    Leader,
+    /// Only the glyph before it.
+    Glyph,
+}
+
+/// The numbers of one decision whether a word fits on its line, from the start of the line, by
+/// which a caller can replay the decision with another rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fit {
+    /// The width of the line.
+    pub width: Length,
+    /// Where the word ends on the line, without the spaces after it.
+    pub end: Length,
+    /// The width of the word, without the spaces after it.
+    pub word: Length,
+    /// The width of the spaces on the line before the word, in all.
+    pub spaces: Length,
+    /// The width of the spaces right before the word.
+    pub space: Length,
+    /// How many spaces the line holds before the word, in all.
+    pub space_count: usize,
+    /// How many of them lie right before the word.
+    pub last_space_count: usize,
+    /// How far past its width a tab stop past the end lets the line run.
+    pub room: Length,
+    /// How far past its width the line may run for the word: the room, and on a justified
+    /// line the shrinking of its spaces.
+    pub over: Length,
+    /// Whether the spaces of the line may shrink.
+    pub shrinks: bool,
+}
+
+impl Line {
+    /// The pieces of `lines` in order, with the breaks that ended them, so that they can be
+    /// broken into lines again.
+    #[must_use]
+    pub fn pieces(lines: &[Self]) -> Vec<Piece> {
+        let mut pieces = Vec::new();
+        for line in lines {
+            let mut marks = line.anchors.iter().peekable();
+            for (index, placed) in line.placed.iter().enumerate() {
+                while let Some(mark) = marks.next_if(|mark| mark.at <= index) {
+                    pieces.push(Piece::Anchor(mark.drawing));
+                }
+                pieces.push(placed.piece);
+            }
+            pieces.extend(marks.map(|mark| Piece::Anchor(mark.drawing)));
+            match line.end {
+                LineEnd::PageBreak => pieces.push(Piece::PageBreak),
+                LineEnd::ColumnBreak => pieces.push(Piece::ColumnBreak),
+                LineEnd::Break(face) => pieces.push(Piece::LineBreak(face)),
+                LineEnd::Wrap | LineEnd::Split => {}
+            }
+        }
+        pieces
+    }
+
+    /// Whether the line is the first of several of its paragraph and holds only a page break,
+    /// so that the paragraph starts with a page break and goes on after it.
+    #[must_use]
+    pub fn starts_with_page_break(&self, index: usize, last: bool) -> bool {
+        index == 0 && !last && self.holds_only_page_break()
+    }
+
+    /// Whether the line holds nothing and ends at a page break.
+    #[must_use]
+    pub fn holds_only_page_break(&self) -> bool {
+        self.placed.is_empty() && self.end == LineEnd::PageBreak
+    }
+
+    /// The index of the first line of a paragraph broken into `lines`: 0, or, when the
+    /// paragraph holds more than page breaks, the count of the leading page breaks that
+    /// `breaks` puts before its first line: the first of them or all of them.
+    #[must_use]
+    pub fn first_index(lines: &[Self], breaks: LeadingBreaks) -> usize {
+        let leading = lines
+            .iter()
+            .take_while(|line| line.holds_only_page_break())
+            .count();
+        if leading == lines.len() {
+            return 0;
+        }
+        breaks.before_first_line(leading)
+    }
+
+    /// Whether a page or column break follows the line.
+    #[must_use]
+    pub const fn breaks_page_or_column(&self) -> bool {
+        matches!(self.end, LineEnd::PageBreak | LineEnd::ColumnBreak)
+    }
+}
+
+impl Line {
+    /// The width up to the end of the last glyph that is not a trailing space.
+    #[must_use]
+    pub fn width(&self) -> Length {
+        self.end_of(self.written())
+    }
+
+    /// The width that the fit test needs for the line: its width ([`Self::width`]) with what the
+    /// test counts beside the advances of its written pieces ([`counted`]).
+    #[must_use]
+    pub fn fit_width(&self) -> Length {
+        let written = self.placed.get(..self.written()).unwrap_or_default();
+        self.width() + written.iter().map(|p| counted(&p.piece)).sum()
+    }
+
+    /// The number of pieces before the line's trailing spaces: the pieces of its written
+    /// text.
+    #[must_use]
+    pub fn written(&self) -> usize {
+        self.last_visible().map_or(0, |last| last + 1)
+    }
+
+    /// Where the first `pieces` pieces of the line end, from the line's start.
+    #[must_use]
+    pub fn end_of(&self, pieces: usize) -> Length {
+        pieces
+            .checked_sub(1)
+            .and_then(|last| self.placed.get(last))
+            .map_or(Length::ZERO, |p| p.x + p.advance)
+    }
+
+    /// Whether the line holds text of a run without `w:rtl`: a glyph of such a run that is
+    /// not a space.
+    #[must_use]
+    pub fn holds_left_to_right_text(&self) -> bool {
+        self.placed
+            .iter()
+            .any(|p| !is_space(&p.piece) && run_rtl(&p.piece) == Some(false))
+    }
+
+    /// The index of the last piece that is not a trailing space, of text or of an operator
+    /// where an equation breaks, or of the last space at the line's end that counts as its
+    /// written text ([`Self::written_end_spaces`]).
+    #[must_use]
+    pub fn last_visible(&self) -> Option<usize> {
+        let last = self
+            .placed
+            .iter()
+            .rposition(|p| !is_space(&p.piece) && !is_operator_space(&p.piece))?;
+        let spaces = self.placed.len() - 1 - last;
+        Some(last + self.written_end_spaces.min(spaces))
+    }
+
+    /// The index of the first piece whose spaces a justified line may stretch: the first piece
+    /// that is not a space, so that spaces at the start of the line keep their width.
+    #[must_use]
+    pub fn first_stretched(&self) -> usize {
+        let after_tab = self
+            .placed
+            .iter()
+            .rposition(|p| matches!(p.piece, Piece::Tab(_) | Piece::PositionTab(..)))
+            .map_or(0, |i| i + 1);
+        let rest = self.placed.get(after_tab..).unwrap_or(&[]);
+        after_tab
+            + rest
+                .iter()
+                .position(|p| !is_space(&p.piece))
+                .unwrap_or(rest.len())
+    }
+}
+
+/// Where the line breaker has met Thai text on the line that it fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThaiText {
+    /// Neither on the line nor in the word that it tests.
+    None,
+    /// In the word that the line tests only.
+    InWord,
+    /// On the line.
+    OnLine,
+}
+
+/// Whether `piece` is a glyph of the Thai block.
+fn is_thai(piece: &Piece) -> bool {
+    matches!(piece, Piece::Glyph(glyph) if CharacterClass::Thai.contains(glyph.ch))
+}
+
+/// The widths and tab settings that line breaking needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// The width of the first line.
+    pub first_width: Length,
+    /// The width of the other lines.
+    pub width: Length,
+    /// The width of the text area of the column or cell, from the column edge: where the
+    /// lines would end without a right indent.
+    pub area_width: Length,
+    /// The distance from the column edge to the start of the first line.
+    pub first_start: Length,
+    /// The distance from the column edge to the start of the other lines.
+    pub start: Length,
+    /// The tab stops.
+    pub tabs: Tabs,
+    /// How much each space on a justified line may shrink so that one more word fits.
+    pub shrink: Shrink,
+    /// Whether a line that holds a Thai character, with the word that it tests, keeps its
+    /// spaces from shrinking ([`Frame::shrink`]).
+    pub thai_keeps_spaces: bool,
+    /// Which spaces at the end of a word count in the word's fit ([`Breaker::fitted_end_spaces`]).
+    pub end_space_fit: EndSpaceFit,
+    /// The characters that may not start or end a line of East Asian text, or `None` for text
+    /// without an East Asian language, which breaks only where Latin text does.
+    pub kinsoku: Option<Kinsoku>,
+    /// Whether a joined space run, a run of white space that holds a no-break space, keeps the
+    /// words on both of its sides on one line, as from compatibility mode
+    /// [`JOINED_SPACE_MODE`](crate::params::JOINED_SPACE_MODE).
+    pub joined_spaces: bool,
+    /// What the target's line breaking does with tabs and footnote references.
+    pub breaking: LineBreaking,
+    /// Whether the limit of [`LineBreaking::ends_aligned_text`] also holds for a stop at or past
+    /// the line's end; where it does not, the text after such a stop keeps its place at the stop and the
+    /// line runs on to where it ends.
+    pub limits_past_end: bool,
+    /// How far the blank halves of the punctuation on a justified line of East Asian text may
+    /// shrink so that more text fits, or `None` where punctuation keeps its width.
+    pub punctuation: Option<Compression>,
+    /// How a line may end at an automatic hyphenation point ([`AUTOMATIC_HYPHEN`]), or `None`
+    /// where the paragraph's words have none.
+    pub hyphenation: Option<Hyphenation>,
+}
+
+/// Which spaces at the end of a word count in the word's fit on a line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EndSpaceFit {
+    /// None: a word fits without the spaces at its end, which hang past the line's width.
+    #[default]
+    WithoutSpaces,
+    /// On a line that already holds text of a run without `w:rtl`, the right-to-left spaces at
+    /// the word's end, from the first: the spaces of runs with `w:rtl`, and, on a line that
+    /// already holds a left-to-right letter, after a word that ends with a right-to-left letter
+    /// before a word that starts with one, the spaces between them, whether or not their runs
+    /// have `w:rtl`. The spaces of runs with `w:rtl` keep their runs' right-to-left level when
+    /// the line ends after them, and the line holds them as written text. A justified line
+    /// counts all of them as its spaces ([`Breaker::shrink_over`]).
+    WithRightToLeftSpaces,
+}
+
+impl EndSpaceFit {
+    /// Whether the fit counts the spaces between right-to-left letters on `line`: where it
+    /// counts right-to-left spaces, on a line that already holds a left-to-right letter.
+    fn between_letters(self, line: &Line) -> bool {
+        self == Self::WithRightToLeftSpaces
+            && line
+                .placed
+                .iter()
+                .filter_map(|p| run_glyph(&p.piece))
+                .any(|glyph| left_to_right(glyph.ch))
+    }
+}
+
+/// The spaces at the end of a word that count in its fit ([`EndSpaceFit`]): their width, how
+/// many there are, and how far they may shrink in all.
+#[derive(Clone, Copy, Debug, Default)]
+struct EndSpaces {
+    width: Length,
+    count: usize,
+    shrink: Length,
+    /// Whether the word starts with a right-to-left letter.
+    starts_right_to_left: bool,
+}
+
+/// How a paragraph's lines may end at the automatic hyphenation points of its words. A word
+/// that does not fit breaks at its last point whose part, with the hyphen, fits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hyphenation {
+    /// The hyphenation zone where it holds: a word is hyphenated only when the room that the
+    /// line leaves for it is wider than the zone. `None` where the zone does not hold.
+    pub zone: Option<Length>,
+    /// The most lines in a row that may end at an automatic point, or `None` for no limit.
+    pub limit: Option<std::num::NonZeroUsize>,
+}
+
+/// What the target's line breaking does with the text after a tab, with a footnote reference's
+/// mark and with a paragraph's leading page breaks, which a frame carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineBreaking {
+    /// Whether the text after a tab to a right, center or decimal stop that would end past its
+    /// limit ends there instead; otherwise it runs past.
+    pub ends_aligned_text: bool,
+    /// Whether a footnote reference's mark is text of its word, so that a line breaks after it
+    /// only where its last glyph and the next piece allow a break.
+    pub note_reference_in_word: bool,
+    /// Whether a tab whose next stop is a custom left stop past the line's end goes to the
+    /// line's end; otherwise it goes to its stop.
+    pub left_stops_to_line_end: bool,
+    /// Which of a paragraph's leading page breaks come before its first line, which takes the
+    /// first line's start and width; the lines before it take those of the other lines.
+    pub leading_breaks: LeadingBreaks,
+}
+
+/// Which of the page breaks that start a paragraph come before its first line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeadingBreaks {
+    /// None: the first line is the first break's line.
+    #[default]
+    None,
+    /// The first: the line after it is the first line, also when it holds the next break.
+    First,
+    /// All: the first line is the first line that does not hold only a page break.
+    All,
+}
+
+impl LeadingBreaks {
+    /// How many of a paragraph's `leading` page breaks come before its first line.
+    #[must_use]
+    pub fn before_first_line(self, leading: usize) -> usize {
+        match self {
+            Self::None => 0,
+            Self::First => leading.min(1),
+            Self::All => leading,
+        }
+    }
+}
+
+impl Frame {
+    /// The start and the width of the first line or of another line in a column `column`
+    /// wide, from the column's left edge. The frame's starts lie at the side where the lines
+    /// start, which is the right side of a right-to-left paragraph, so there they mirror across
+    /// the column, and the indents swap sides on the page.
+    #[must_use]
+    pub fn on_page(&self, first: bool, column: Length, right_to_left: bool) -> (Length, Length) {
+        let (start, width) = if first {
+            (self.first_start, self.first_width)
+        } else {
+            (self.start, self.width)
+        };
+        if right_to_left {
+            (column - start - width, width)
+        } else {
+            (start, width)
+        }
+    }
+}
+
+/// How a justified line with compressed punctuation chooses between shrinking the blank halves
+/// of its punctuation marks so that the next word fits and stretching its gaps without the
+/// word: it shrinks when the shrink per blank half is at most `ratio` times the stretch per gap
+/// of the line without the word. A closing mark at the end of the word counts like any other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Compression {
+    /// How many times the stretch per gap each blank half may shrink: a whole multiple.
+    pub ratio: i64,
+}
+
+/// The blank halves of the punctuation marks of some pieces: how many, and the advance of the
+/// widest mark. The blank half of a closing mark is its right half, that of an opening mark its
+/// left half.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Halves {
+    /// How many blank halves there are.
+    pub count: usize,
+    /// The advance of the widest of their marks.
+    pub em: Length,
+}
+
+impl Halves {
+    /// The blank halves among `pieces`.
+    fn of(pieces: &[Piece]) -> Self {
+        pieces
+            .iter()
+            .fold(Self::default(), |halves, piece| match piece {
+                Piece::Glyph(g) if closing_mark(g.ch) || opening_mark(g.ch) => Self {
+                    count: halves.count + 1,
+                    em: halves.em.max(g.advance),
+                },
+                _ => halves,
+            })
+    }
+
+    /// These blank halves and `other`.
+    fn and(self, other: Self) -> Self {
+        Self {
+            count: self.count + other.count,
+            em: self.em.max(other.em),
+        }
+    }
+}
+
+impl Compression {
+    /// How far a line may run past its width for the next word, when the line with the word has
+    /// the blank halves `halves`, a closing mark at its end among them, and the line without it
+    /// leaves `room` to stretch over `gaps` gaps. No half shrinks by more than its own width.
+    #[must_use]
+    pub fn over(self, halves: Halves, (room, gaps): (Length, i64)) -> Length {
+        if halves.count == 0 || gaps <= 0 || room <= Length::ZERO {
+            return Length::ZERO;
+        }
+        let count = count_factor(halves.count);
+        (room * (self.ratio * count))
+            .div_toward_zero(gaps)
+            .min((halves.em * count).div_toward_zero(2))
+    }
+}
+
+/// How many gaps each letter joint of a justified line counts as beside its spaces, in the
+/// stretch per gap that the line would need without one more word: a line whose letter joints
+/// take kashidas spreads that stretch over its joints too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JointGaps {
+    /// The gaps of a letter joint after a seen, sheen, sad or dad.
+    pub seen: i64,
+    /// The gaps of each other letter joint.
+    pub other: i64,
+}
+
+impl JointGaps {
+    /// The gaps that the letter joints `joints` count as.
+    #[must_use]
+    pub fn of(self, joints: JointCounts) -> i64 {
+        self.seen * count_factor(joints.seen) + self.other * count_factor(joints.other)
+    }
+}
+
+/// The limits on shrinking the spaces of a justified line: each space by a share of its width,
+/// and, to take one more word, each by a share of the stretch per gap that the line would need
+/// without that word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shrink {
+    /// The share of the space width, in thousandths.
+    pub permille: i64,
+    /// The most that each space of the line may shrink to take one more word, as a share of
+    /// the stretch per gap that the line would need without that word, in thousandths. 0 sets
+    /// no such limit.
+    pub stretch_permille: i64,
+    /// How far the line may run past its width to take a word, as a share of its natural width
+    /// up to the word's end: a part and a whole. A whole of 0 sets no such limit.
+    pub natural: (i64, i64),
+    /// The gaps that the line's letter joints count as in the stretch per gap without the word;
+    /// zero where the joints count as none.
+    pub joints: JointGaps,
+}
+
+impl Shrink {
+    /// How far a line whose natural width up to a word's end is `end` may run past its width
+    /// to take the word, or `None` where the line has no limit of a share of its natural width.
+    /// The line takes the word while its width is at least the rest of the natural width, to
+    /// the nearest twip.
+    #[must_use]
+    pub fn of_natural(self, end: Length) -> Option<Length> {
+        let (part, whole) = self.natural;
+        (whole > 0).then(|| {
+            end - (end * (whole - part))
+                .div_round(whole)
+                .nearest_whole(Length::UNITS_PER_TWIP)
+        })
+    }
+
+    /// How much a space of this advance may shrink.
+    #[must_use]
+    pub fn of(self, advance: Length) -> Length {
+        (advance * self.permille).div_toward_zero(THOUSANDTHS)
+    }
+
+    /// How far a line may run over the column to take a word of `word` after spaces of
+    /// `space`, when its spaces may shrink by `spaces` in all, and it holds `count` spaces
+    /// before the word, `last` of them right before it, and the letter joints `joints`.
+    ///
+    /// When the line runs over by `over`, each of its `count` spaces shrinks by
+    /// `over / count`. Without the word, the line leaves `space + word - over` to stretch over
+    /// its `count - last` gaps and the gaps that its joints count as ([`JointGaps`]), `j`. The
+    /// word fits when the shrink is at most the share `stretch_permille` of that stretch:
+    /// `over * (count - last + j) * 1000 <= stretch_permille * count * (space + word - over)`.
+    #[must_use]
+    pub fn over(
+        self,
+        spaces: Length,
+        (space, word): (Length, Length),
+        (count, last): (usize, usize),
+        joints: JointCounts,
+    ) -> Length {
+        if self.stretch_permille == 0 || count == 0 {
+            return spaces;
+        }
+        let (count, last) = (count_factor(count), count_factor(last));
+        let gaps = count - last + self.joints.of(joints);
+        let share = self.stretch_permille * count;
+        spaces.min(((space + word) * share).div_toward_zero(THOUSANDTHS * gaps + share))
+    }
+}
+
+/// Breaks pieces into lines. A paragraph always has at least one line. The anchor marks of the
+/// pieces ([`Piece::Anchor`]) take no part in the breaks: each goes to the line that holds the
+/// piece after it, or to the last line.
+#[must_use]
+pub fn break_lines(pieces: &[Piece], frame: &Frame) -> Vec<Line> {
+    if !pieces.iter().any(|piece| matches!(piece, Piece::Anchor(_))) {
+        return break_pieces(pieces, frame);
+    }
+    let mut marks = Vec::new();
+    let mut rest = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        match piece {
+            Piece::Anchor(drawing) => marks.push((rest.len(), *drawing)),
+            other => rest.push(*other),
+        }
+    }
+    let mut lines = break_pieces(&rest, frame);
+    give_marks(&mut lines, &rest, &marks);
+    lines
+}
+
+/// Gives each anchor mark of `marks`, the index in `pieces` of the piece that it stands before
+/// and the index of its drawing, to the line of `lines`, broken from `pieces`, that holds that
+/// piece. A line holds its placed pieces, the soft hyphens that it drops between them and the
+/// break that ends it; a mark after every piece goes to the last line.
+fn give_marks(lines: &mut [Line], pieces: &[Piece], marks: &[(usize, usize)]) {
+    let mut next = 0;
+    // For each line, the index in `pieces` of each placed piece and the index after its end.
+    let mut spans: Vec<(Vec<usize>, usize)> = Vec::with_capacity(lines.len());
+    for line in lines.iter() {
+        let mut find = |found: &dyn Fn(&Piece) -> bool| {
+            while pieces.get(next).is_some_and(|piece| !found(piece)) {
+                next += 1;
+            }
+            next += 1;
+            next - 1
+        };
+        let placed = line
+            .placed
+            .iter()
+            .map(|placed| find(&|piece| same_piece(piece, &placed.piece)))
+            .collect();
+        if line.end != LineEnd::Wrap && line.end != LineEnd::Split {
+            find(&|piece| {
+                matches!(
+                    piece,
+                    Piece::LineBreak(_) | Piece::PageBreak | Piece::ColumnBreak
+                )
+            });
+        }
+        spans.push((placed, next));
+    }
+    for &(before, drawing) in marks {
+        let index = spans
+            .iter()
+            .position(|(_, end)| *end > before)
+            .unwrap_or(spans.len().saturating_sub(1));
+        let at = spans.get(index).map_or(0, |(placed, _)| {
+            placed.iter().filter(|&&at| at < before).count()
+        });
+        if let Some(line) = lines.get_mut(index) {
+            line.anchors.push(LineAnchor { at, drawing });
+        }
+    }
+}
+
+/// Whether a placed piece is the piece `piece` of the pieces that were broken: a soft hyphen
+/// or an automatic hyphenation point at the end of a wrapped line shows as a hyphen-minus.
+fn same_piece(piece: &Piece, placed: &Piece) -> bool {
+    match (piece, placed) {
+        (Piece::Glyph(glyph), Piece::Glyph(shown)) if is_hyphen_point(glyph.ch) => {
+            Glyph {
+                ch: shown.ch,
+                ..*glyph
+            } == *shown
+        }
+        _ => piece == placed,
+    }
+}
+
+/// Breaks pieces without anchor marks into lines.
+fn break_pieces(pieces: &[Piece], frame: &Frame) -> Vec<Line> {
+    let mut breaker = Breaker {
+        frame,
+        thai: ThaiText::None,
+        lines: Vec::new(),
+        line: Line::default(),
+        x: Length::ZERO,
+        shrink: Length::ZERO,
+        spaces: Length::ZERO,
+        space_count: 0,
+        stretching: false,
+        counted: Length::ZERO,
+        room: Length::ZERO,
+        blank: Halves::default(),
+        hyphen_lines: 0,
+        ends_at_point: false,
+    };
+    let mut i = 0;
+    while i < pieces.len() {
+        i = breaker.step(pieces, i);
+    }
+    // A paragraph that ends with a page break has no empty line after it. After a column
+    // break at its end, the paragraph has an empty line at the top of the next column.
+    let after_page_break = breaker
+        .lines
+        .last()
+        .is_some_and(|line| line.end == LineEnd::PageBreak);
+    if !(after_page_break && breaker.line.placed.is_empty()) {
+        settle_soft_hyphens(&mut breaker.line, false);
+        breaker.lines.push(breaker.line);
+    }
+    breaker.lines
+}
+
+struct Breaker<'a> {
+    frame: &'a Frame,
+    /// Whether the line, or the word that it tests, holds a Thai character.
+    thai: ThaiText,
+    lines: Vec<Line>,
+    line: Line,
+    x: Length,
+    /// How far the spaces placed on the line may shrink in all.
+    shrink: Length,
+    /// The width of the spaces placed on the line that a justified line stretches: those after
+    /// its last tab and after the first piece that follows it and is not a space.
+    spaces: Length,
+    /// How many such spaces are placed on the line.
+    space_count: usize,
+    /// Whether a piece that is not a space lies on the line after its last tab, or after its
+    /// start, so that the spaces placed next stretch.
+    stretching: bool,
+    /// What the fit test counts beside the advances of the pieces placed on the line since its
+    /// last tab or its start ([`counted`]).
+    counted: Length,
+    /// How far an aligned tab stop past the line end lets the line run on.
+    room: Length,
+    /// The blank halves of the punctuation marks placed on the line.
+    blank: Halves,
+    /// How many lines in a row before this one end at an automatic hyphenation point.
+    hyphen_lines: usize,
+    /// Whether the line ends at an automatic hyphenation point.
+    ends_at_point: bool,
+}
+
+impl Breaker<'_> {
+    fn step(&mut self, pieces: &[Piece], i: usize) -> usize {
+        match pieces.get(i) {
+            Some(Piece::LineBreak(face)) => {
+                self.finish(LineEnd::Break(*face));
+                i + 1
+            }
+            Some(Piece::PageBreak) => {
+                self.finish(LineEnd::PageBreak);
+                i + 1
+            }
+            Some(Piece::ColumnBreak) => {
+                self.finish(LineEnd::ColumnBreak);
+                i + 1
+            }
+            Some(piece @ (Piece::Tab(_) | Piece::PositionTab(..))) => {
+                if matches!(piece, Piece::Tab(_)) && self.stop_past_end() {
+                    self.finish(LineEnd::Wrap);
+                }
+                self.place_tab(*piece, pieces.get(i + 1..).unwrap_or(&[]));
+                i + 1
+            }
+            Some(
+                piece @ (Piece::Note(_)
+                | Piece::NoteMarkEnd
+                | Piece::Comment(_)
+                | Piece::Strut(_)
+                | Piece::Clear),
+            ) => {
+                self.push(*piece, Length::ZERO);
+                i + 1
+            }
+            Some(
+                Piece::Glyph(_)
+                | Piece::Shift(_)
+                | Piece::Advance(_)
+                | Piece::Bar { .. }
+                | Piece::Vinculum { .. }
+                | Piece::Object { .. }
+                | Piece::Rule { .. }
+                | Piece::CheckBox { .. },
+            ) => self.place_word(pieces, i),
+            // `break_lines` has taken the anchor marks out.
+            Some(Piece::Anchor(_)) | None => i + 1,
+        }
+    }
+
+    fn finish(&mut self, end: LineEnd) {
+        let mut line = std::mem::take(&mut self.line);
+        settle_soft_hyphens(&mut line, false);
+        line.end = end;
+        self.lines.push(line);
+        self.x = Length::ZERO;
+        self.thai = ThaiText::None;
+        self.shrink = Length::ZERO;
+        self.spaces = Length::ZERO;
+        self.space_count = 0;
+        self.stretching = false;
+        self.counted = Length::ZERO;
+        self.room = Length::ZERO;
+        self.blank = Halves::default();
+        self.hyphen_lines = if std::mem::take(&mut self.ends_at_point) {
+            self.hyphen_lines + 1
+        } else {
+            0
+        };
+    }
+
+    fn width(&self) -> Length {
+        if self.on_first_line() {
+            self.frame.first_width
+        } else {
+            self.frame.width
+        }
+    }
+
+    fn start(&self) -> Length {
+        if self.on_first_line() {
+            self.frame.first_start
+        } else {
+            self.frame.start
+        }
+    }
+
+    /// Whether the line that the breaker fills is the paragraph's first: the first line of all,
+    /// or, where the frame starts the first line after leading page breaks
+    /// ([`LineBreaking::leading_breaks`]), the line after the first of them or after all of
+    /// them.
+    fn on_first_line(&self) -> bool {
+        let before = self
+            .frame
+            .breaking
+            .leading_breaks
+            .before_first_line(self.lines.len());
+        self.lines.len() == before && self.lines.iter().all(Line::holds_only_page_break)
+    }
+
+    /// Whether a tab here would move from inside the line to a stop past its end, on a line
+    /// that holds something: a default stop, or a custom left stop, not the hanging indent,
+    /// where the frame's [`LineBreaking::left_stops_to_line_end`] says so. Such a tab starts the next line, and so does a tab after
+    /// spaces that have run past the end. A line that already runs past its end, after a custom
+    /// stop there, keeps its tabs.
+    fn stop_past_end(&self) -> bool {
+        let absolute = self.start() + self.x;
+        let end = self.start() + self.width();
+        let (stop, default) = self.frame.tabs.next_stop(absolute);
+        let past = if absolute <= end {
+            stop.position > end
+        } else {
+            self.room == Length::ZERO
+        };
+        let moves = default || self.left_stop_to_line_end(stop);
+        moves && !self.line.placed.is_empty() && past
+    }
+
+    /// The stop that a tab goes to: `stop`, or, for a tab to a custom left stop past the line's
+    /// end that the frame's [`LineBreaking::left_stops_to_line_end`] sends to the line's end, a stop of the same kind
+    /// and leader at the line's end.
+    fn stop_or_line_end(&self, piece: &Piece, stop: TabStop, end: Length) -> TabStop {
+        if matches!(piece, Piece::Tab(_)) && stop.position > end && self.left_stop_to_line_end(stop)
+        {
+            TabStop {
+                position: end,
+                ..stop
+            }
+        } else {
+            stop
+        }
+    }
+
+    /// Whether `stop` is a custom left stop, not the hanging indent, that the frame's
+    /// [`LineBreaking::left_stops_to_line_end`] sends to the line's end when it lies past it.
+    fn left_stop_to_line_end(&self, stop: TabStop) -> bool {
+        // quirk: LeftStopPastEnd (src/quirks.rs)
+        stop.kind == TabKind::Left
+            && self.frame.tabs.is_custom(stop)
+            && self.frame.breaking.left_stops_to_line_end
+    }
+
+    fn place_tab(&mut self, piece: Piece, after: &[Piece]) {
+        let absolute = self.start() + self.x;
+        // A positional tab goes to its own stop, whatever the tab stops of the paragraph.
+        let stop = match piece {
+            Piece::PositionTab(_, stop) => stop,
+            _ => self.frame.tabs.next(absolute),
+        };
+        let end = self.start() + self.width();
+        let stop = self.stop_or_line_end(&piece, stop, end);
+        let gap = stop.position - absolute;
+        // The line may run on up to a stop that lies past its end, which lets the text after a
+        // right, center or decimal stop line up there.
+        self.room = self.room.max(stop.position - end);
+        let at_stop = match stop.kind {
+            TabKind::Right => gap - following_width(after, None),
+            TabKind::Center => gap - following_width(after, None).div_toward_zero(2),
+            TabKind::Decimal => gap - following_width(after, Some('.')),
+            TabKind::Left => gap,
+        };
+        // quirk: AlignedTabOverrun (src/quirks.rs)
+        let advance = match stop.kind {
+            TabKind::Right | TabKind::Center | TabKind::Decimal
+                if self.frame.breaking.ends_aligned_text =>
+            {
+                // Text that would end past its limit from its stop, wherever the stop lies,
+                // ends there instead, but never starts left of the tab. The limit is the end
+                // of the text area for a stop past the line's end and inside the area, which
+                // a right indent leaves between the two, and the line's end otherwise; the
+                // line runs on to where the text ends, and never past the limit.
+                let width = following_width(after, None);
+                if stop.position >= end && !self.frame.limits_past_end {
+                    let advance = at_stop.max(Length::ZERO);
+                    self.room = self.room.max(absolute + advance + width - end);
+                    advance
+                } else {
+                    let limit = if stop.position > end && stop.position <= self.frame.area_width {
+                        self.frame.area_width
+                    } else {
+                        end
+                    };
+                    let advance = at_stop.min(limit - absolute - width).max(Length::ZERO);
+                    self.room = self.room.max((absolute + advance + width).min(limit) - end);
+                    advance
+                }
+            }
+            _ => at_stop,
+        };
+        self.push(piece, advance.max(Length::ZERO));
+        if let Some(placed) = self.line.placed.last_mut() {
+            placed.leader = stop.leader;
+            placed.tab = Some(stop.kind);
+        }
+    }
+
+    fn place_word(&mut self, pieces: &[Piece], i: usize) -> usize {
+        let end = word_end(pieces, i, self.frame);
+        let word = pieces.get(i..end).unwrap_or(&[]);
+        let (_, visible) = widths(word);
+        let ends = self.fitted_end_spaces(word, pieces.get(end));
+        let visible = visible + ends.width;
+        if self.thai != ThaiText::OnLine {
+            self.thai = if word.iter().any(is_thai) {
+                ThaiText::InWord
+            } else {
+                ThaiText::None
+            };
+        }
+        let fit = self.fit_ending(visible, self.punctuation_over(word), ends);
+        // Spaces that follow a word stay on its line, even one that runs past its width
+        // because its spaces shrink, so that no wrapped line starts with them.
+        let room = self
+            .shrink
+            .max(self.frame.shrink.of_natural(self.x).unwrap_or(Length::ZERO));
+        let spaces = word.iter().all(is_space) && self.x <= self.width() + room;
+        if fit.end > fit.width + fit.over
+            && !spaces
+            && let Some(point) = self.hyphen_point(word)
+        {
+            return i + self.place_to_point(word, point, fit);
+        }
+        if fit.end > fit.width + fit.over && !self.line.placed.is_empty() && !spaces {
+            // Tabs right before a word that does not fit go to the next line with it.
+            let tabs = self.take_trailing_tabs();
+            settle_soft_hyphens(&mut self.line, tabs.is_empty());
+            self.line.wrapped = Some(fit);
+            // A word after tabs that go to the next line with it is left out: the line's end
+            // is no longer the word's start.
+            self.line.would_hang = tabs.is_empty() && self.would_hang(word);
+            self.finish(LineEnd::Wrap);
+            for tab in tabs {
+                self.place_tab(tab, pieces.get(i..).unwrap_or(&[]));
+            }
+        }
+        if self.x + visible > self.width() && self.line.placed.is_empty() {
+            return i + self.place_split(word);
+        }
+        self.line.kept = Some(self.fit(visible));
+        for piece in word {
+            self.push(*piece, advance(piece));
+        }
+        end
+    }
+
+    /// The spaces at the end of `word` that count in its fit ([`Frame::end_space_fit`]).
+    fn fitted_end_spaces(&self, word: &[Piece], next: Option<&Piece>) -> EndSpaces {
+        if self.frame.end_space_fit == EndSpaceFit::WithoutSpaces
+            || !self.line.holds_left_to_right_text()
+        {
+            return EndSpaces::default();
+        }
+        let Some(last) = word.iter().rposition(|piece| !is_space(piece)) else {
+            return EndSpaces::default();
+        };
+        let letter = |piece: Option<&Piece>| {
+            piece
+                .and_then(run_glyph)
+                .is_some_and(|glyph| right_to_left(glyph.ch))
+        };
+        let between = self.frame.end_space_fit.between_letters(&self.line)
+            && letter(word.get(last))
+            && letter(next);
+        let start = EndSpaces {
+            starts_right_to_left: letter(word.first()),
+            ..EndSpaces::default()
+        };
+        word.iter()
+            .skip(last + 1)
+            .take_while(|piece| is_space(piece) && (between || run_rtl(piece) == Some(true)))
+            .fold(start, |ends, piece| EndSpaces {
+                width: ends.width + advance(piece) + counted(piece),
+                count: ends.count + 1,
+                shrink: ends.shrink + self.frame.shrink.of(advance(piece)),
+                ..ends
+            })
+    }
+
+    /// The index in `word`, which does not fit, of its last automatic hyphenation point whose
+    /// part, with the hyphen, fits on the line, where the line may end at a point: after fewer
+    /// lines in a row that end at a point than the limit, and where the zone holds, when the
+    /// room that the line leaves for the word is wider than the zone.
+    fn hyphen_point(&self, word: &[Piece]) -> Option<usize> {
+        let rules = self.frame.hyphenation?;
+        if rules
+            .limit
+            .is_some_and(|limit| self.hyphen_lines >= limit.get())
+        {
+            return None;
+        }
+        if rules.zone.is_some_and(|zone| self.width() - self.x <= zone) {
+            return None;
+        }
+        (0..word.len()).rev().find(|&k| {
+            let Some(part) = word.get(..=k).filter(
+                |part| matches!(part.last(), Some(Piece::Glyph(g)) if g.ch == AUTOMATIC_HYPHEN),
+            ) else {
+                return false;
+            };
+            let (_, visible) = widths(part);
+            let fit = self.fit_with(visible, self.punctuation_over(part));
+            fit.end <= fit.width + fit.over
+        })
+    }
+
+    /// Places the part of `word` up to its automatic hyphenation point at `point`, which shows
+    /// a hyphen, and ends the line there. Returns the count of pieces placed. `wrapped` is the
+    /// decision that the whole word did not fit.
+    fn place_to_point(&mut self, word: &[Piece], point: usize, wrapped: Fit) -> usize {
+        let part = word.get(..=point).unwrap_or(&[]);
+        let (_, visible) = widths(part);
+        self.line.kept = Some(self.fit_with(visible, self.punctuation_over(part)));
+        for piece in part {
+            self.push(*piece, advance(piece));
+        }
+        settle_soft_hyphens(&mut self.line, true);
+        self.line.wrapped = Some(wrapped);
+        self.ends_at_point = true;
+        self.finish(LineEnd::Wrap);
+        part.len()
+    }
+
+    /// Whether a word that does not fit ends with a mark that Word lets stand past the end of
+    /// the line, and fits without it, its own punctuation's shrink included.
+    fn would_hang(&self, word: &[Piece]) -> bool {
+        let Some(kinsoku) = self.frame.kinsoku else {
+            return false;
+        };
+        let Some(last) = word.iter().rposition(|piece| !is_space(piece)) else {
+            return false;
+        };
+        let (Some(Piece::Glyph(mark)), Some(rest)) = (word.get(last), word.get(..last)) else {
+            return false;
+        };
+        if !kinsoku.hangs(mark.ch) {
+            return false;
+        }
+        let (_, visible) = widths(rest);
+        let fit = self.fit_with(visible, self.punctuation_over(rest));
+        fit.end <= fit.width + fit.over
+    }
+
+    /// The numbers of the decision whether a word of visible width `word` fits after the
+    /// pieces placed so far.
+    fn fit(&self, word: Length) -> Fit {
+        self.fit_with(word, Length::ZERO)
+    }
+
+    /// How far the line may run past its width for `word` because its punctuation, `word`'s
+    /// own included, shrinks.
+    fn punctuation_over(&self, word: &[Piece]) -> Length {
+        let Some(compression) = self.frame.punctuation else {
+            return Length::ZERO;
+        };
+        compression.over(self.blank.and(Halves::of(word)), self.stretch())
+    }
+
+    /// The room that the line leaves when it ends here, and the gaps that it stretches over:
+    /// its spaces, or between its glyphs when it has none.
+    fn stretch(&self) -> (Length, i64) {
+        let placed = &self.line.placed;
+        let count = |pick: fn(&Piece) -> bool| {
+            i64::try_from(placed.iter().filter(|p| pick(&p.piece)).count()).unwrap_or(0)
+        };
+        let spaces = count(is_space);
+        let gaps = if spaces > 0 {
+            spaces
+        } else {
+            count(|p| matches!(p, Piece::Glyph(_))) - 1
+        };
+        (self.width() - self.x, gaps)
+    }
+
+    /// [`Breaker::fit`] for a word whose line may run `punctuation` past its width because
+    /// its punctuation shrinks.
+    fn fit_with(&self, word: Length, punctuation: Length) -> Fit {
+        self.fit_ending(word, punctuation, EndSpaces::default())
+    }
+
+    /// [`Breaker::fit_with`] for a word whose fit counts the spaces `ends` at its end.
+    fn fit_ending(&self, word: Length, punctuation: Length, ends: EndSpaces) -> Fit {
+        // A word holds no space before its end, so only the spaces placed so far may shrink,
+        // and the spaces right before it only when they stretch. The space of an operator
+        // right before a term of an equation hangs where the line would end without the term,
+        // so it counts in the room that the line leaves then, but as no space of the line.
+        let last: Vec<&Placed> = self
+            .line
+            .placed
+            .iter()
+            .rev()
+            .take_while(|p| self.stretching && (is_space(&p.piece) || is_operator_space(&p.piece)))
+            .collect();
+        let space: Length = last.iter().map(|p| p.advance).sum();
+        let last_space_count = last.iter().filter(|p| is_space(&p.piece)).count();
+        let end = self.x + self.counted + word;
+        let kept = self.frame.thai_keeps_spaces && self.thai != ThaiText::None;
+        let over = if kept {
+            Length::ZERO
+        } else {
+            self.frame
+                .shrink
+                .of_natural(end)
+                .unwrap_or_else(|| self.shrink_over(&last, (space, word), last_space_count, ends))
+        };
+        Fit {
+            width: self.width(),
+            end,
+            word,
+            spaces: self.spaces,
+            space,
+            space_count: self.space_count,
+            last_space_count,
+            room: self.room,
+            over: over + self.room + punctuation,
+            shrinks: !kept && (self.frame.shrink.permille > 0 || self.frame.shrink.natural.1 > 0),
+        }
+    }
+
+    /// How far the line may run past its width because its spaces shrink ([`Shrink::over`]),
+    /// for `word` after the spaces `last`, `last_count` of them spaces of width `space`, with
+    /// the spaces `ends` at its end that count in its fit. Where the line counts right-to-left
+    /// spaces beside text of a run without `w:rtl` ([`EndSpaceFit::WithRightToLeftSpaces`]),
+    /// they are spaces of the line: those at the word's end shrink as its other spaces, and
+    /// those right before the word, of runs with `w:rtl` or between right-to-left letters, stay
+    /// written text of the line without the word, so that they leave it no room and are among
+    /// its gaps.
+    fn shrink_over(
+        &self,
+        last: &[&Placed],
+        (space, word): (Length, Length),
+        last_count: usize,
+        ends: EndSpaces,
+    ) -> Length {
+        let rtl_before = last.iter().all(|p| run_rtl(&p.piece) == Some(true));
+        let letters_before = self.frame.end_space_fit.between_letters(&self.line)
+            && ends.starts_right_to_left
+            && self
+                .line
+                .placed
+                .iter()
+                .rev()
+                .find(|p| !is_space(&p.piece))
+                .and_then(|p| run_glyph(&p.piece))
+                .is_some_and(|glyph| right_to_left(glyph.ch));
+        let kept_before = self.frame.end_space_fit != EndSpaceFit::WithoutSpaces
+            && (rtl_before || letters_before)
+            && !last.is_empty()
+            && self.line.holds_left_to_right_text();
+        let (space, hanging) = if kept_before {
+            (Length::ZERO, 0)
+        } else {
+            (space, last_count)
+        };
+        let joints = if self.frame.shrink.joints == JointGaps::default() {
+            JointCounts::default()
+        } else {
+            joints::joint_counts(&self.line.placed)
+        };
+        self.frame.shrink.over(
+            self.shrink + ends.shrink,
+            (space, word),
+            (self.space_count + ends.count, hanging + ends.count),
+            joints,
+        )
+    }
+
+    /// Removes the tabs at the end of the line, unless the line holds nothing else.
+    fn take_trailing_tabs(&mut self) -> Vec<Piece> {
+        let placed = &self.line.placed;
+        let count = placed
+            .iter()
+            .rev()
+            .take_while(|p| matches!(p.piece, Piece::Tab(_) | Piece::PositionTab(..)))
+            .count();
+        if count == placed.len() {
+            return Vec::new();
+        }
+        let tabs = self.line.placed.split_off(placed.len() - count);
+        if let Some(first) = tabs.first() {
+            self.x = first.x;
+        }
+        tabs.into_iter().map(|p| p.piece).collect()
+    }
+
+    /// Places as many glyphs of an overlong word as fit, and at least one. The line ends when
+    /// the rest of the word goes to the next line. A word that is placed whole, such as one
+    /// inline picture wider than the line, keeps the line open, so that a paragraph that ends
+    /// there gets no empty line after it.
+    fn place_split(&mut self, word: &[Piece]) -> usize {
+        let mut placed = 0;
+        for piece in word {
+            let a = advance(piece);
+            if placed > 0 && self.x + self.counted + a + counted(piece) > self.width() {
+                break;
+            }
+            self.push(*piece, a);
+            placed += 1;
+        }
+        if placed < word.len() {
+            self.finish(LineEnd::Split);
+        }
+        placed
+    }
+
+    fn push(&mut self, piece: Piece, advance: Length) {
+        self.line.placed.push(Placed {
+            piece,
+            x: self.x,
+            advance,
+            leader: None,
+            tab: None,
+        });
+        self.x += advance;
+        if is_thai(&piece) {
+            self.thai = ThaiText::OnLine;
+        }
+        // Only the spaces that a justified line stretches may shrink: a tab starts the count
+        // again, and spaces count from the first piece after it that is not a space.
+        if matches!(piece, Piece::Tab(_) | Piece::PositionTab(..)) {
+            self.shrink = Length::ZERO;
+            self.spaces = Length::ZERO;
+            self.space_count = 0;
+            self.stretching = false;
+            self.counted = Length::ZERO;
+        } else if !is_space(&piece) {
+            self.stretching = true;
+        } else if self.stretching {
+            self.shrink += self.frame.shrink.of(advance);
+            self.spaces += advance;
+            self.space_count += 1;
+        }
+        self.counted += counted(&piece);
+        self.blank = self.blank.and(Halves::of(&[piece]));
+    }
+}
+
+/// The end of the word that starts at `i`: its other glyphs, then the spaces after it. A word
+/// also ends after a hyphen-minus, U+2010 HYPHEN, an en dash or an em dash, and after the space
+/// of an operator where an equation may break ([`SpaceKind::Operator`]), when no more of that
+/// space follows.
+fn word_end(pieces: &[Piece], i: usize, frame: &Frame) -> usize {
+    let mut j = i;
+    loop {
+        match pieces.get(j) {
+            Some(Piece::Glyph(g)) if g.ch != ' ' || g.space == SpaceKind::Equation => {
+                j += 1;
+                if (g.space == SpaceKind::Operator && !pieces.get(j).is_some_and(is_operator_space))
+                    || ends_word_after(g.ch, pieces.get(j), frame.kinsoku)
+                {
+                    return j;
+                }
+            }
+            // The parts of a stacked fraction stay on one line, and a note's own mark with the
+            // text after it.
+            Some(
+                Piece::Shift(_) | Piece::Bar { .. } | Piece::Vinculum { .. } | Piece::NoteMarkEnd,
+            ) => j += 1,
+            Some(Piece::Advance(_)) => return j + 1,
+            // A footnote reference's mark is text of its word, where the quirk says so: the
+            // word goes on after it unless its last glyph and the next piece allow a break.
+            // quirk: NoteReferenceBreak (src/quirks.rs)
+            Some(Piece::Note(_)) if frame.breaking.note_reference_in_word => {
+                j += 1;
+                let before = j.checked_sub(2).and_then(|k| pieces.get(k));
+                if let Some(Piece::Glyph(g)) = before
+                    && ends_word_after(g.ch, pieces.get(j), frame.kinsoku)
+                {
+                    return j;
+                }
+            }
+            // A joined space run keeps the word after it on the line of this one.
+            Some(_) if frame.joined_spaces && joins(pieces, (i, j)) => j = spaces_end(pieces, j),
+            _ => break,
+        }
+    }
+    spaces_end(pieces, j).max(i + 1)
+}
+
+/// The width of the widest word of `pieces` without its trailing spaces, with the words that
+/// the line breaks of `frame` find: the narrowest line that holds each word whole.
+#[must_use]
+pub(crate) fn widest_word(pieces: &[Piece], frame: &Frame) -> Length {
+    let mut widest = Length::ZERO;
+    let mut start = 0;
+    while start < pieces.len() {
+        let end = word_end(pieces, start, frame);
+        widest = widest.max(widths(pieces.get(start..end).unwrap_or_default()).1);
+        start = end;
+    }
+    widest
+}
+
+/// The end of the spaces that start at `j`.
+fn spaces_end(pieces: &[Piece], mut j: usize) -> usize {
+    while matches!(pieces.get(j), Some(p) if is_space(p)) {
+        j += 1;
+    }
+    j
+}
+
+/// Whether the spaces at `j`, of the word that starts at `i`, belong to a joined space run:
+/// the glyph of the word before them or the first glyph after them is a no-break space.
+fn joins(pieces: &[Piece], (i, j): (usize, usize)) -> bool {
+    let no_break =
+        |piece: Option<&Piece>| matches!(piece, Some(Piece::Glyph(g)) if g.ch == NO_BREAK_SPACE);
+    let before = j > i && no_break(j.checked_sub(1).and_then(|k| pieces.get(k)));
+    pieces.get(j).is_some_and(is_space) && (before || no_break(pieces.get(spaces_end(pieces, j))))
+}
+
+/// Whether a word ends after a character: after a hyphen or a dash, or where East Asian text
+/// may break before the next piece.
+fn ends_word_after(ch: char, next: Option<&Piece>, kinsoku: Option<Kinsoku>) -> bool {
+    if matches!(ch, '-' | '\u{2010}' | '\u{2013}' | '\u{2014}' | SOFT_HYPHEN) {
+        return true;
+    }
+    matches!(next, Some(Piece::Glyph(next)) if next.ch != ' ' && breaks_between(ch, next.ch, kinsoku))
+}
+
+/// Whether a character is a place where a word may break with a hyphen that shows only at the
+/// end of a line: a soft hyphen or an automatic hyphenation point.
+const fn is_hyphen_point(ch: char) -> bool {
+    matches!(ch, SOFT_HYPHEN | AUTOMATIC_HYPHEN)
+}
+
+/// The full width and the width without trailing spaces, each with what the fit test counts
+/// beside the advances ([`counted`]). The space of an operator where an equation may break
+/// trails as a space does. A word that ends with a soft hyphen or an automatic
+/// hyphenation point needs the hyphen's width as well, for the line may end there.
+fn widths(word: &[Piece]) -> (Length, Length) {
+    let total: Length = word.iter().map(|p| advance(p) + counted(p)).sum();
+    let trailing: Length = word
+        .iter()
+        .rev()
+        .take_while(|p| is_space(p) || is_operator_space(p))
+        .map(|p| advance(p) + counted(p))
+        .sum();
+    let hyphen = match word.last() {
+        Some(Piece::Glyph(g)) if is_hyphen_point(g.ch) => g.advance,
+        _ => Length::ZERO,
+    };
+    (total, total - trailing + hyphen)
+}
+
+/// Shows a soft hyphen at the end of a line as a hyphen-minus with its width, and an automatic
+/// hyphenation point there as [`LINE_END_HYPHEN`], and records which the line shows; and drops
+/// those inside the line, which show nothing.
+fn settle_soft_hyphens(line: &mut Line, wrapped: bool) {
+    if wrapped
+        && let Some(last) = line.placed.last_mut()
+        && let Piece::Glyph(g) = &mut last.piece
+        && is_hyphen_point(g.ch)
+    {
+        let hyphen = if g.ch == AUTOMATIC_HYPHEN {
+            g.ch = LINE_END_HYPHEN;
+            EndHyphen::Automatic
+        } else {
+            g.ch = '-';
+            EndHyphen::Soft
+        };
+        last.advance = g.advance;
+        line.hyphen = Some(hyphen);
+    }
+    line.placed
+        .retain(|p| !matches!(p.piece, Piece::Glyph(g) if is_hyphen_point(g.ch)));
+}
+
+/// The width of the text and inline objects after a tab, up to the next tab or break and without
+/// trailing spaces, with what the fit test counts beside the advances ([`counted`]). With a
+/// decimal character, the width stops before its first occurrence.
+pub(crate) fn following_width(after: &[Piece], decimal: Option<char>) -> Length {
+    let mut total = Length::ZERO;
+    let mut visible = Length::ZERO;
+    for piece in after {
+        match piece {
+            Piece::Glyph(glyph) => {
+                if Some(glyph.ch) == decimal {
+                    return total;
+                }
+                total += glyph.advance + glyph.counted;
+                if glyph.ch != ' ' {
+                    visible = total;
+                }
+            }
+            Piece::Object { width, .. } => {
+                total += *width;
+                visible = total;
+            }
+            _ => break,
+        }
+    }
+    if decimal.is_some() { total } else { visible }
+}
+
+/// What the fit test counts beside the advance of `piece`: a glyph's [`Glyph::counted`], and
+/// nothing for a hyphenation point or another piece.
+const fn counted(piece: &Piece) -> Length {
+    match piece {
+        Piece::Glyph(g) if !is_hyphen_point(g.ch) => g.counted,
+        _ => Length::ZERO,
+    }
+}
+
+pub(crate) const fn advance(piece: &Piece) -> Length {
+    match piece {
+        Piece::Glyph(g) if is_hyphen_point(g.ch) => Length::ZERO,
+        Piece::Glyph(g) => g.advance,
+        Piece::Shift(length) | Piece::Advance(length) => *length,
+        Piece::Object { width, .. } | Piece::Rule { width, .. } | Piece::CheckBox { width, .. } => {
+            *width
+        }
+        Piece::Bar { .. }
+        | Piece::Vinculum { .. }
+        | Piece::Tab(_)
+        | Piece::PositionTab(..)
+        | Piece::LineBreak(_)
+        | Piece::PageBreak
+        | Piece::ColumnBreak
+        | Piece::Note(_)
+        | Piece::NoteMarkEnd
+        | Piece::Comment(_)
+        | Piece::Anchor(_)
+        | Piece::Strut(_)
+        | Piece::Clear => Length::ZERO,
+    }
+}
+
+/// Whether a character is a full-width punctuation mark whose right half is blank, such as a
+/// closing bracket or an ideographic comma.
+#[must_use]
+pub fn closing_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3001}'
+            | '\u{3002}'
+            | '\u{FF0C}'
+            | '\u{FF0E}'
+            | '\u{FF1A}'
+            | '\u{FF1B}'
+            | '\u{FF01}'
+            | '\u{300D}'
+            | '\u{300F}'
+            | '\u{FF09}'
+            | '\u{3011}'
+            | '\u{3015}'
+            | '\u{3009}'
+            | '\u{300B}'
+            | '\u{FF5D}'
+            | '\u{FF3D}'
+    )
+}
+
+/// Whether a character is a full-width punctuation mark that Traditional Chinese places in the
+/// middle of its em, with a blank quarter on each side: the comma, the enumeration comma, the
+/// full stop, the semicolon and the colon. Other scripts place them at the left of the em.
+#[must_use]
+pub const fn centered_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{FF0C}' | '\u{3001}' | '\u{3002}' | '\u{FF1B}' | '\u{FF1A}'
+    )
+}
+
+/// Whether a character is a full-width punctuation mark whose left half is blank, such as an
+/// opening bracket.
+#[must_use]
+pub fn opening_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{300C}'
+            | '\u{300E}'
+            | '\u{FF08}'
+            | '\u{3010}'
+            | '\u{3014}'
+            | '\u{3008}'
+            | '\u{300A}'
+            | '\u{FF5B}'
+            | '\u{FF3B}'
+    )
+}
+
+/// Whether a kerned run closes up the pair of punctuation marks `left` and `right` by half an
+/// em: `left` has a blank right half in every font, or `right` is an opening mark, and both are
+/// marks. The colon, the semicolon and the exclamation mark stand in the middle of the em in
+/// some fonts, so they close up only before an opening mark.
+#[must_use]
+pub fn kerned_pair(left: char, right: char) -> bool {
+    let middle = |ch: char| {
+        matches!(
+            ch,
+            '\u{30FB}' | '\u{FF1F}' | '\u{FF01}' | '\u{FF1A}' | '\u{FF1B}'
+        )
+    };
+    let mark = |ch: char| closing_mark(ch) || opening_mark(ch) || middle(ch);
+    let blank_right = closing_mark(left) && !middle(left);
+    mark(left) && mark(right) && (blank_right || opening_mark(right))
+}
+
+/// Whether a piece is a space glyph that a line may break at and stretch: not an equation
+/// space ([`SpaceKind::Equation`]).
+#[must_use]
+pub fn is_space(piece: &Piece) -> bool {
+    matches!(piece, Piece::Glyph(g) if g.ch == ' ' && g.space == SpaceKind::Free)
+}
+
+/// Whether a piece is a space that a justified line stretches or shrinks: a space of
+/// [`is_space`], or a no-break space that takes a plain space's share ([`SpaceKind::NoBreak`]).
+#[must_use]
+pub fn stretches(piece: &Piece) -> bool {
+    is_space(piece) || matches!(piece, Piece::Glyph(g) if g.space == SpaceKind::NoBreak)
+}
+
+/// Whether a piece is the space of an operator where an equation may break
+/// ([`SpaceKind::Operator`]).
+fn is_operator_space(piece: &Piece) -> bool {
+    matches!(piece, Piece::Glyph(g) if g.space == SpaceKind::Operator)
+}
+
+/// The glyph of a piece that is text of a run; none for a list label, which is not a run of
+/// the text and keeps its UAX 9 classes, and for a piece that is no glyph.
+pub(crate) const fn run_glyph(piece: &Piece) -> Option<&Glyph> {
+    match piece {
+        Piece::Glyph(glyph) if !glyph.label => Some(glyph),
+        _ => None,
+    }
+}
+
+/// Whether a piece is text of a run with `w:rtl`; none for a piece that is no text of a run.
+pub(crate) fn run_rtl(piece: &Piece) -> Option<bool> {
+    run_glyph(piece).map(|glyph| glyph.direction.class().is_some())
+}
+
+/// Whether a character is written from right to left, such as Hebrew or Arabic.
+pub(crate) fn right_to_left(ch: char) -> bool {
+    matches!(
+        unicode_bidi::bidi_class(ch),
+        unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
+    )
+}
+
+/// Whether a character is a left-to-right letter, such as a Latin one.
+fn left_to_right(ch: char) -> bool {
+    unicode_bidi::bidi_class(ch) == unicode_bidi::BidiClass::L
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EndHyphen, EndSpaceFit, Frame, Hyphenation, JointCounts, JointGaps, LeadingBreaks, Line,
+        LineBreaking, LineEnd, NoteNumber, Piece, Shrink, break_lines, following_width, is_space,
+    };
+    use crate::props::{TabKind, TabStop};
+    use crate::quirks::{AlignedTabOverrun, LeftStopPastEnd, NoteReferenceBreak};
+    use crate::tabs::Tabs;
+    use crate::text::AUTOMATIC_HYPHEN;
+    use crate::text::{FaceIndex, Glyph, SpaceKind};
+    use f_office_units::Length;
+
+    #[test]
+    fn keeps_a_footnote_s_place_from_zero() {
+        assert_eq!(NoteNumber::of_index(4).index(), 4);
+    }
+
+    fn glyphs(text: &str) -> Vec<Piece> {
+        text.chars()
+            .map(|ch| Piece::Glyph(Glyph::plain(FaceIndex::nth(0), ch)))
+            .collect()
+    }
+
+    /// The pieces of `text`, of 10 units each, whose glyphs from the `first` on belong to a
+    /// run with `w:rtl`.
+    fn marked_from(text: &str, first: usize) -> Vec<Piece> {
+        let mut pieces = glyphs(text);
+        for piece in pieces.iter_mut().skip(first) {
+            if let Piece::Glyph(glyph) = piece {
+                glyph.direction = crate::text::RunDirection::of(true, None);
+            }
+        }
+        pieces
+    }
+
+    #[test]
+    fn fits_a_word_with_its_rtl_end_spaces_beside_left_to_right_text() {
+        // "ab" in a run without `w:rtl`, then Hebrew words in a run with `w:rtl`. The third
+        // word ends at 80 units and its space at 90: it fits a line of 85 only without it.
+        let mixed = marked_from("ab \u{5d0}\u{5d1} \u{5d2}\u{5d3} \u{5d4}\u{5d5}", 3);
+        let fitted = |width| Frame {
+            end_space_fit: EndSpaceFit::WithRightToLeftSpaces,
+            ..frame(width)
+        };
+        assert_eq!(
+            texts(&break_lines(&mixed, &frame(85))),
+            ["ab \u{5d0}\u{5d1} \u{5d2}\u{5d3} ", "\u{5d4}\u{5d5}"]
+        );
+        assert_eq!(
+            texts(&break_lines(&mixed, &fitted(85))),
+            ["ab \u{5d0}\u{5d1} ", "\u{5d2}\u{5d3} \u{5d4}\u{5d5}"]
+        );
+        // The spaces between right-to-left letters count in the same way in runs without
+        // `w:rtl`; a space before a Latin word does not.
+        let plain = glyphs("ab \u{5d0}\u{5d1} \u{5d2}\u{5d3} \u{5d4}\u{5d5}");
+        assert_eq!(
+            texts(&break_lines(&plain, &fitted(85))),
+            ["ab \u{5d0}\u{5d1} ", "\u{5d2}\u{5d3} \u{5d4}\u{5d5}"]
+        );
+        let latin_after = glyphs("ab \u{5d0}\u{5d1} \u{5d2}\u{5d3} cd");
+        assert_eq!(
+            texts(&break_lines(&latin_after, &fitted(85))),
+            ["ab \u{5d0}\u{5d1} \u{5d2}\u{5d3} ", "cd"]
+        );
+        // A line of right-to-left text only fits its words without their spaces.
+        let pure = marked_from("\u{5d0}\u{5d1} \u{5d2}\u{5d3} \u{5d4}\u{5d5}", 0);
+        assert_eq!(
+            texts(&break_lines(&pure, &fitted(55))),
+            texts(&break_lines(&pure, &frame(55)))
+        );
+        // So does one without `w:rtl`, which holds no left-to-right letter: the second word ends
+        // at 50 and the space after it at 60.
+        let plain_only = glyphs("\u{5d0}\u{5d1} \u{5d2}\u{5d3} \u{5d4}\u{5d5}");
+        assert_eq!(
+            texts(&break_lines(&plain_only, &fitted(55))),
+            ["\u{5d0}\u{5d1} \u{5d2}\u{5d3} ", "\u{5d4}\u{5d5}"]
+        );
+    }
+
+    #[test]
+    fn counts_kept_rtl_spaces_as_spaces_of_a_justified_line() {
+        // Four Latin words, then Hebrew words in a run with `w:rtl`, each piece 10 units; each
+        // space may shrink by 2. The third Hebrew word ends at 180 with its space.
+        let mixed = marked_from(
+            "ab cd ef gh \u{5d0}\u{5d1} \u{5d2}\u{5d3} \u{5d4}\u{5d5}",
+            12,
+        );
+        let justified = |width| Frame {
+            shrink: Shrink {
+                permille: 250,
+                stretch_permille: 500,
+                natural: (0, 0),
+                joints: JointGaps::default(),
+            },
+            end_space_fit: EndSpaceFit::WithRightToLeftSpaces,
+            ..frame(width)
+        };
+        let fitted = [
+            "ab cd ef gh \u{5d0}\u{5d1} \u{5d2}\u{5d3} ",
+            "\u{5d4}\u{5d5}",
+        ];
+        let wrapped = [
+            "ab cd ef gh \u{5d0}\u{5d1} ",
+            "\u{5d2}\u{5d3} \u{5d4}\u{5d5}",
+        ];
+        // Its end space shrinks too: 6 spaces may shrink by 11 units, as half the stretch per
+        // gap allows; without it, the 5 spaces before the word only by 10.
+        assert_eq!(texts(&break_lines(&mixed, &justified(169))), fitted);
+        // The space before the word is a gap of the line without it, and leaves it no room: by
+        // the stretch, the spaces may not shrink by 12, as they could if it hung.
+        assert_eq!(texts(&break_lines(&mixed, &justified(168))), wrapped);
+        // The same holds for the spaces between right-to-left letters in runs without `w:rtl`.
+        let plain = glyphs("ab cd ef gh \u{5d0}\u{5d1} \u{5d2}\u{5d3} \u{5d4}\u{5d5}");
+        assert_eq!(texts(&break_lines(&plain, &justified(169))), fitted);
+        assert_eq!(texts(&break_lines(&plain, &justified(168))), wrapped);
+        // On a line of right-to-left text only without `w:rtl`, which holds no left-to-right
+        // letter, the spaces between its letters count in neither part.
+        let only = glyphs(
+            "\u{5e9}\u{5ea} \u{5e7}\u{5e8} \u{5e6}\u{5e4} \u{5e2}\u{5e1} \u{5d0}\u{5d1} \u{5d2}\u{5d3} \u{5d4}\u{5d5}",
+        );
+        for width in 160..180 {
+            let hanging = Frame {
+                end_space_fit: EndSpaceFit::WithoutSpaces,
+                ..justified(width)
+            };
+            assert_eq!(
+                texts(&break_lines(&only, &justified(width))),
+                texts(&break_lines(&only, &hanging)),
+                "{width}"
+            );
+        }
+    }
+
+    fn frame(width: i64) -> Frame {
+        Frame {
+            first_width: Length::from_units(width),
+            width: Length::from_units(width),
+            area_width: Length::from_units(width),
+            first_start: Length::ZERO,
+            start: Length::ZERO,
+            tabs: Tabs::new([], Length::from_units(25), None),
+            shrink: Shrink::default(),
+            thai_keeps_spaces: false,
+            end_space_fit: EndSpaceFit::WithoutSpaces,
+            kinsoku: None,
+            joined_spaces: false,
+            breaking: LineBreaking::default(),
+            limits_past_end: true,
+            punctuation: None,
+            hyphenation: None,
+        }
+    }
+
+    fn texts(lines: &[Line]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.placed
+                    .iter()
+                    .map(|p| match p.piece {
+                        Piece::Glyph(g) => g.ch,
+                        _ => '|',
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anchor_marks_change_no_line_and_go_to_the_line_of_the_piece_after_them() {
+        let text = glyphs("ab cd ef");
+        // Marks before "a", inside "cd", before "ef" and after the last piece.
+        let mut marked = text.clone();
+        for (at, drawing) in [(8, 3), (6, 2), (4, 1), (0, 0)] {
+            marked.insert(at, Piece::Anchor(drawing));
+        }
+        for width in [25, 45, 55, 100] {
+            assert_eq!(
+                texts(&break_lines(&marked, &frame(width))),
+                texts(&break_lines(&text, &frame(width))),
+                "{width}"
+            );
+        }
+        let anchors = |lines: &[Line]| -> Vec<Vec<(usize, usize)>> {
+            lines
+                .iter()
+                .map(|line| line.anchors.iter().map(|a| (a.at, a.drawing)).collect())
+                .collect()
+        };
+        let lines = break_lines(&marked, &frame(55));
+        assert_eq!(texts(&lines), ["ab cd ", "ef"]);
+        assert_eq!(
+            anchors(&lines),
+            [vec![(0, 0), (4, 1)], vec![(0, 2), (2, 3)]]
+        );
+        // Lines broken again from their pieces keep their marks in their places.
+        let again = break_lines(&Line::pieces(&lines), &frame(100));
+        assert_eq!(anchors(&again), [vec![(0, 0), (4, 1), (6, 2), (8, 3)]]);
+    }
+
+    #[test]
+    fn a_footnote_reference_as_text_keeps_the_closing_parenthesis_after_it_on_its_line() {
+        let with = |note_reference_break| Frame {
+            breaking: LineBreaking {
+                note_reference_in_word: note_reference_break == NoteReferenceBreak::AsText,
+                ..LineBreaking::default()
+            },
+            ..frame(65)
+        };
+        let mut pieces = glyphs("ab (c1");
+        pieces.push(Piece::Note(NoteNumber::of_index(0)));
+        pieces.extend(glyphs(") d"));
+        assert_eq!(
+            texts(&break_lines(&pieces, &with(NoteReferenceBreak::After))),
+            ["ab (c1|", ") d"]
+        );
+        assert_eq!(
+            texts(&break_lines(&pieces, &with(NoteReferenceBreak::AsText))),
+            ["ab ", "(c1|) d"]
+        );
+        // A space after the mark still ends the word.
+        let mut spaced = glyphs("ab c1");
+        spaced.push(Piece::Note(NoteNumber::of_index(0)));
+        spaced.extend(glyphs(" de"));
+        assert_eq!(
+            texts(&break_lines(&spaced, &with(NoteReferenceBreak::AsText))),
+            ["ab c1| ", "de"]
+        );
+    }
+
+    #[test]
+    fn a_joined_space_run_keeps_the_words_on_both_of_its_sides_on_one_line() {
+        let with = |joined_spaces| Frame {
+            joined_spaces,
+            ..frame(70)
+        };
+        // A no-break space then a space, a space then a no-break space, and both around one;
+        // then plain spaces and a no-break space alone, which no mode changes.
+        for (text, apart, together) in [
+            (
+                "aa bb\u{a0} cc",
+                ["aa bb\u{a0} ", "cc"],
+                ["aa ", "bb\u{a0} cc"],
+            ),
+            (
+                "aa bb \u{a0}cc",
+                ["aa bb ", "\u{a0}cc"],
+                ["aa ", "bb \u{a0}cc"],
+            ),
+            (
+                "aa b \u{a0} cc",
+                ["aa b \u{a0} ", "cc"],
+                ["aa ", "b \u{a0} cc"],
+            ),
+            ("aa bb  cc", ["aa bb  ", "cc"], ["aa bb  ", "cc"]),
+            (
+                "aa bb\u{a0}cc",
+                ["aa ", "bb\u{a0}cc"],
+                ["aa ", "bb\u{a0}cc"],
+            ),
+        ] {
+            assert_eq!(texts(&break_lines(&glyphs(text), &with(false))), apart);
+            assert_eq!(texts(&break_lines(&glyphs(text), &with(true))), together);
+        }
+    }
+
+    #[test]
+    fn breaks_east_asian_text_between_characters_with_kinsoku() {
+        use crate::kinsoku::Kinsoku;
+        use crate::props::EastAsianScript;
+        let with = |kinsoku: Option<Kinsoku>| Frame {
+            kinsoku,
+            ..frame(40)
+        };
+        let text = glyphs("ab 日本語、文字");
+        // Without an East Asian language, the run of East Asian characters is one word, which
+        // goes to the next line whole and splits there.
+        let latin = break_lines(&text, &with(None));
+        assert_eq!(texts(&latin), vec!["ab ", "日本語、", "文字"]);
+        // With one, a line breaks between characters.
+        let japanese = Some(Kinsoku::of(EastAsianScript::Japanese));
+        let lines = break_lines(&text, &with(japanese));
+        assert_eq!(texts(&lines), vec!["ab 日", "本語、文", "字"]);
+        // "、" may not start a line, so "文" goes to the next line with it. With kinsoku off,
+        // "、" starts the line.
+        let mark = glyphs("日本語文、字");
+        let kept = break_lines(&mark, &with(japanese));
+        assert_eq!(texts(&kept), vec!["日本語", "文、字"]);
+        let free = break_lines(&mark, &with(Some(Kinsoku::FREE)));
+        assert_eq!(texts(&free), vec!["日本語文", "、字"]);
+    }
+
+    #[test]
+    fn marks_a_line_before_a_word_that_fits_without_its_hanging_mark() {
+        use crate::kinsoku::Kinsoku;
+        use crate::props::EastAsianScript;
+        let simplified = Kinsoku::of(EastAsianScript::Simplified);
+        let with = |kinsoku: Kinsoku| Frame {
+            kinsoku: Some(kinsoku),
+            ..frame(40)
+        };
+        let hangs = |text: &str, kinsoku: Kinsoku| {
+            let lines = break_lines(&glyphs(text), &with(kinsoku));
+            (
+                texts(&lines),
+                lines.iter().map(|l| l.would_hang).collect::<Vec<_>>(),
+            )
+        };
+        // Four glyphs of 10 units fill the line, and "，" may not start the next: "四" goes
+        // with it, where Word keeps "四" and hangs the mark. A Latin word in parentheses keeps
+        // its closing parenthesis, which Word hangs too.
+        let lines = |a: &[&str]| a.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            hangs("一二三四，五", simplified),
+            (lines(&["一二三", "四，五"]), vec![true, false])
+        );
+        assert_eq!(
+            hangs("一(ab)", simplified),
+            (lines(&["一", "(ab)"]), vec![true, false])
+        );
+        // No hang: with `w:overflowPunct` off; before a mark that cannot start a line but is
+        // not of the list, "…"; where the character before the mark does not fit either; and
+        // with kinsoku off, where the mark starts the next line.
+        let no = |text: &str, kinsoku: Kinsoku| {
+            let (_, hung) = hangs(text, kinsoku);
+            assert!(hung.iter().all(|hang| !hang), "{text}");
+        };
+        no("一二三四，五", simplified.without_hanging());
+        no("一二三四…五", simplified);
+        no("一二三四五，", simplified);
+        no("一二三四，五", Kinsoku::FREE);
+    }
+
+    #[test]
+    fn breaks_after_spaces_and_hyphens() {
+        let lines = break_lines(&glyphs("aa bb-cc dd"), &frame(60));
+        assert_eq!(texts(&lines), vec!["aa bb-", "cc dd"]);
+        let narrow = break_lines(&glyphs("aa bb-cc dd"), &frame(50));
+        assert_eq!(texts(&narrow), vec!["aa ", "bb-cc ", "dd"]);
+        assert_eq!(lines[0].width(), Length::from_units(60));
+        assert_eq!(lines[1].last_visible(), Some(4));
+    }
+
+    #[test]
+    fn breaks_an_equation_after_the_space_of_an_operator_which_hangs() {
+        let pieces: Vec<Piece> = glyphs("a+\u{a0}b+\u{a0}cd")
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Glyph(mut g) if g.ch == '\u{a0}' => {
+                    g.space = SpaceKind::Operator;
+                    Piece::Glyph(g)
+                }
+                other => other,
+            })
+            .collect();
+        let lines = break_lines(&pieces, &frame(50));
+        assert_eq!(texts(&lines), vec!["a+\u{a0}b+\u{a0}", "cd"]);
+        assert_eq!(lines[0].last_visible(), Some(4));
+        assert!(!is_space(&pieces[2]));
+    }
+
+    #[test]
+    fn a_justified_line_counts_the_operator_space_before_a_term_in_its_room() {
+        let pieces: Vec<Piece> = glyphs("a b c d+\u{a0}e+\u{a0}f")
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Glyph(mut g) if g.ch == '\u{a0}' => {
+                    g.space = SpaceKind::Operator;
+                    Piece::Glyph(g)
+                }
+                other => other,
+            })
+            .collect();
+        let mut f = frame(101);
+        f.shrink = Shrink {
+            permille: 500,
+            stretch_permille: 500,
+            natural: (0, 0),
+            joints: JointGaps::default(),
+        };
+        // "a b c d+ e+" is 110 wide, 9 over a frame of 101. Without "e+", the line would leave
+        // the 20 of the term and the 10 of the operator space before it to stretch over its 3
+        // gaps, so it may run over by 30 * 1500 / (3000 + 1500) = 10.
+        assert_eq!(
+            texts(&break_lines(&pieces, &f)),
+            vec!["a b c d+\u{a0}e+\u{a0}", "f"]
+        );
+        f.width = Length::from_units(99);
+        f.first_width = f.width;
+        assert_eq!(
+            texts(&break_lines(&pieces, &f)),
+            vec!["a b c d+\u{a0}", "e+\u{a0}f"]
+        );
+    }
+
+    #[test]
+    fn hangs_the_whole_space_after_a_relation() {
+        let pieces: Vec<Piece> = glyphs("a=\u{200a}\u{a0}b=\u{200a}\u{a0}cd")
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Glyph(mut g) if matches!(g.ch, '\u{200a}' | '\u{a0}') => {
+                    g.space = SpaceKind::Operator;
+                    Piece::Glyph(g)
+                }
+                other => other,
+            })
+            .collect();
+        let lines = break_lines(&pieces, &frame(60));
+        assert_eq!(
+            texts(&lines),
+            vec!["a=\u{200a}\u{a0}b=\u{200a}\u{a0}", "cd"]
+        );
+        assert_eq!(lines[0].last_visible(), Some(5));
+    }
+
+    #[test]
+    fn keeps_the_numbers_of_its_decisions() {
+        let lines = break_lines(&glyphs("aa bb cc"), &frame(50));
+        assert_eq!(texts(&lines), vec!["aa bb ", "cc"]);
+        // "bb" fit after "aa " and one space, and "cc" would have ended at 80 after two.
+        let u = Length::from_units;
+        let kept = lines[0].kept.unwrap();
+        assert_eq!(
+            (kept.end, kept.word, kept.spaces, kept.space),
+            (u(50), u(20), u(10), u(10))
+        );
+        let wrapped = lines[0].wrapped.unwrap();
+        assert_eq!(
+            (wrapped.width, wrapped.end, wrapped.spaces),
+            (u(50), u(80), u(20))
+        );
+        assert_eq!((wrapped.over, wrapped.shrinks), (Length::ZERO, false));
+        // The last line ends its paragraph, not before a word.
+        assert_eq!(lines[1].kept.unwrap().end, u(20));
+        assert_eq!(lines[1].wrapped, None);
+    }
+
+    #[test]
+    fn shows_a_soft_hyphen_only_where_a_line_ends() {
+        // Each glyph is 10 units wide. "bbcc" fits with "aa " in 70 units, so its soft hyphen
+        // shows nothing and takes no width.
+        let text = "aa bb\u{E0AD}cc dd";
+        let wide = break_lines(&glyphs(text), &frame(70));
+        assert_eq!(texts(&wide), vec!["aa bbcc ", "dd"]);
+        assert_eq!(wide[0].placed[5].x, Length::from_units(50));
+        // In 60 units the line ends at the soft hyphen, which shows a hyphen-minus.
+        let narrow = break_lines(&glyphs(text), &frame(60));
+        assert_eq!(texts(&narrow), vec!["aa bb-", "cc dd"]);
+        assert_eq!(narrow[0].width(), Length::from_units(60));
+        // The hyphen needs room as well: in 50 units "bb-" goes to the next line, where
+        // "bbcc" fits whole.
+        let tight = break_lines(&glyphs(text), &frame(50));
+        assert_eq!(texts(&tight), vec!["aa ", "bbcc ", "dd"]);
+        // A soft hyphen at the end of the paragraph shows nothing.
+        let end = break_lines(&glyphs("aa\u{E0AD}"), &frame(60));
+        assert_eq!(texts(&end), vec!["aa"]);
+        // A U+00AD in the text is an ordinary character.
+        let literal = break_lines(&glyphs("aa bb\u{AD}cc dd"), &frame(70));
+        assert_eq!(texts(&literal), vec!["aa ", "bb\u{AD}cc ", "dd"]);
+    }
+
+    #[test]
+    fn marks_the_line_that_ends_at_a_soft_hyphen() {
+        // Each glyph is 10 units wide, as in the test above.
+        let hyphens = |text: &str, width| {
+            let lines = break_lines(&glyphs(text), &frame(width));
+            lines.iter().map(|line| line.hyphen).collect::<Vec<_>>()
+        };
+        assert_eq!(hyphens("aa bb\u{E0AD}cc dd", 70), [None, None]);
+        assert_eq!(
+            hyphens("aa bb\u{E0AD}cc dd", 60),
+            [Some(EndHyphen::Soft), None]
+        );
+        assert_eq!(hyphens("aa\u{E0AD}", 60), [None]);
+    }
+
+    #[test]
+    fn breaks_after_the_move_of_an_advance_field_but_not_before_it() {
+        // Each glyph is 10 units wide. The move of 30 belongs to "aa", and "bb" after it
+        // starts a word: "aa" and the move take 50, and "bb" goes to the next line.
+        let moved = |before: &str, after: &str| {
+            let mut pieces = glyphs(before);
+            pieces.push(Piece::Advance(Length::from_units(30)));
+            pieces.extend(glyphs(after));
+            pieces
+        };
+        let lines = break_lines(&moved("aa", "bb cc"), &frame(60));
+        assert_eq!(texts(&lines), vec!["aa|", "bb cc"]);
+        // In 50 units "aa" and its move (`|`) leave the line of "a " together.
+        let lines = break_lines(&moved("a aa", "bb"), &frame(50));
+        assert_eq!(texts(&lines), vec!["a ", "aa|", "bb"]);
+    }
+
+    /// The pieces of `text`, with an automatic hyphenation point at each `=`.
+    fn with_points(text: &str) -> Vec<Piece> {
+        glyphs(&text.replace('=', &AUTOMATIC_HYPHEN.to_string()))
+    }
+
+    /// The texts of `lines`, with the hyphen of an automatic point at a line end as `-`.
+    fn hyphenated_texts(lines: &[Line]) -> Vec<String> {
+        texts(lines)
+            .into_iter()
+            .map(|text| text.replace(super::LINE_END_HYPHEN, "-"))
+            .collect()
+    }
+
+    #[test]
+    fn ends_a_line_at_the_last_automatic_point_that_fits() {
+        // Each glyph advances 10; the hyphen takes room only at the end of a line, so on a line
+        // of 120 `hyphen-` fits after `aaaa ` and `hyphena-` does not.
+        let hyphenated = |rules| Frame {
+            hyphenation: Some(rules),
+            ..frame(120)
+        };
+        let pieces = with_points("aaaa hy=phen=ation");
+        let lines = break_lines(&pieces, &hyphenated(Hyphenation::default()));
+        assert_eq!(hyphenated_texts(&lines), ["aaaa hyphen-", "ation"]);
+        assert_eq!(lines[0].hyphen, Some(EndHyphen::Automatic));
+        // Without hyphenation the word goes down whole, and no point shows.
+        assert_eq!(
+            hyphenated_texts(&break_lines(&pieces, &frame(120))),
+            ["aaaa ", "hyphenation"]
+        );
+        // A zone as wide as the room of 70 keeps the word whole; a narrower one does not.
+        let zone = |units| Hyphenation {
+            zone: Some(Length::from_units(units)),
+            limit: None,
+        };
+        assert_eq!(
+            hyphenated_texts(&break_lines(&pieces, &hyphenated(zone(70)))),
+            ["aaaa ", "hyphenation"]
+        );
+        assert_eq!(
+            hyphenated_texts(&break_lines(&pieces, &hyphenated(zone(69)))),
+            ["aaaa hyphen-", "ation"]
+        );
+    }
+
+    #[test]
+    fn ends_no_more_lines_in_a_row_at_a_point_than_the_limit() {
+        let pieces = with_points("aaaa=aaaa=aaaa=aaaa=aaaa=aaaa");
+        let limited = |limit| Frame {
+            hyphenation: Some(Hyphenation {
+                zone: None,
+                limit: std::num::NonZeroUsize::new(limit),
+            }),
+            ..frame(60)
+        };
+        assert_eq!(
+            hyphenated_texts(&break_lines(&pieces, &limited(0))),
+            ["aaaa-", "aaaa-", "aaaa-", "aaaa-", "aaaa-", "aaaa"]
+        );
+        // The third line may not end at a point, so the word is split there as a word that fits
+        // no line is, and the count starts again.
+        assert_eq!(
+            hyphenated_texts(&break_lines(&pieces, &limited(2))),
+            ["aaaa-", "aaaa-", "aaaaaa", "aa-", "aaaa-", "aaaa"]
+        );
+    }
+
+    #[test]
+    fn breaks_after_en_and_em_dashes() {
+        let en = break_lines(&glyphs("aa bb\u{2013}cc dd"), &frame(60));
+        assert_eq!(texts(&en), vec!["aa bb\u{2013}", "cc dd"]);
+        let em = break_lines(&glyphs("aa bb\u{2014}cc dd"), &frame(60));
+        assert_eq!(texts(&em), vec!["aa bb\u{2014}", "cc dd"]);
+    }
+
+    #[test]
+    fn breaks_after_a_unicode_hyphen() {
+        let lines = break_lines(&glyphs("aa bb\u{2010}cc dd"), &frame(60));
+        assert_eq!(texts(&lines), vec!["aa bb\u{2010}", "cc dd"]);
+    }
+
+    #[test]
+    fn thai_text_keeps_the_spaces_of_its_line() {
+        let mut f = frame(72);
+        f.shrink = Shrink {
+            permille: 400,
+            stretch_permille: 0,
+            natural: (0, 0),
+            joints: JointGaps::default(),
+        };
+        f.thai_keeps_spaces = true;
+        // As in the test below, "aa bb cc" fits only because its spaces shrink. A Thai word on
+        // the line, or as the word that it tests, keeps them; a line of Latin words shrinks.
+        assert_eq!(
+            texts(&break_lines(&glyphs("aa bb cc"), &f)),
+            vec!["aa bb cc"]
+        );
+        assert_eq!(
+            texts(&break_lines(&glyphs("aa bb กข"), &f)),
+            vec!["aa bb ", "กข"]
+        );
+        assert_eq!(
+            texts(&break_lines(&glyphs("กข bb cc"), &f)),
+            vec!["กข bb ", "cc"]
+        );
+        f.thai_keeps_spaces = false;
+        assert_eq!(
+            texts(&break_lines(&glyphs("กข bb cc"), &f)),
+            vec!["กข bb cc"]
+        );
+    }
+
+    #[test]
+    fn justified_lines_may_shrink_their_spaces() {
+        let mut f = frame(50);
+        f.shrink = Shrink {
+            permille: 400,
+            stretch_permille: 0,
+            natural: (0, 0),
+            joints: JointGaps::default(),
+        };
+        // "aa bb cc" is 80 wide with two inner spaces of 10; each may shrink by 40% of it, 4,
+        // so the line may be 8 wider than the frame.
+        assert_eq!(
+            texts(&break_lines(&glyphs("aa bb c"), &f)),
+            vec!["aa bb ", "c"]
+        );
+        f.width = Length::from_units(72);
+        f.first_width = f.width;
+        assert_eq!(
+            texts(&break_lines(&glyphs("aa bb cc"), &f)),
+            vec!["aa bb cc"]
+        );
+        let u = Length::from_units;
+        assert_eq!(f.shrink.of(u(10)), u(4));
+        assert_eq!(
+            Shrink {
+                permille: 100,
+                stretch_permille: 0,
+                natural: (0, 0),
+                joints: JointGaps::default(),
+            }
+            .of(u(10)),
+            u(1)
+        );
+    }
+
+    #[test]
+    fn a_share_of_the_natural_width_limits_the_overrun_to_the_nearest_twip() {
+        let twips = |t| Length::from_twips(t).unwrap();
+        let shrink = Shrink {
+            natural: (3, 80),
+            ..Shrink::default()
+        };
+        // A natural width of 8,000 twips needs a width of 7,700; one of 8,001 needs 7,700.96,
+        // 7,701 to the nearest twip.
+        assert_eq!(shrink.of_natural(twips(8_000)), Some(twips(300)));
+        assert_eq!(shrink.of_natural(twips(8_001)), Some(twips(300)));
+        assert_eq!(shrink.of_natural(twips(8_010)), Some(twips(300)));
+        assert_eq!(shrink.of_natural(twips(8_020)), Some(twips(301)));
+        assert_eq!(Shrink::default().of_natural(twips(8_000)), None);
+    }
+
+    #[test]
+    fn keeps_the_spaces_after_a_word_that_shrinks_its_line() {
+        let mut f = frame(72);
+        f.shrink = Shrink {
+            permille: 400,
+            stretch_permille: 0,
+            natural: (0, 0),
+            joints: JointGaps::default(),
+        };
+        // "aa bb c-" is 80 wide and fits by shrinking its two spaces. The space after the dash
+        // stays on the line instead of starting the next one.
+        let dashed = break_lines(&glyphs("aa bb c\u{2013} dd"), &f);
+        assert_eq!(texts(&dashed), vec!["aa bb c\u{2013} ", "dd"]);
+    }
+
+    #[test]
+    fn a_justified_line_takes_a_word_only_when_its_spaces_shrink_by_at_most_half_the_stretch() {
+        let mut f = frame(82);
+        f.shrink = Shrink {
+            permille: 500,
+            stretch_permille: 500,
+            natural: (0, 0),
+            joints: JointGaps::default(),
+        };
+        // "a b c d e" is 90 wide with 4 spaces before "e", 8 over a frame of 82, and the spaces
+        // could take 20. Without "e", the line would stretch 20 over its 3 gaps. With it, each
+        // of the 4 spaces shrinks by 8 / 4 = 2, which is not more than half of 20 / 3. The line
+        // may run over by 4 * 20 / (3 * 2 + 4) = 8, so that E(3k - 2) <= k(g + s).
+        assert_eq!(
+            texts(&break_lines(&glyphs("a b c d e"), &f)),
+            vec!["a b c d e"]
+        );
+        f.width = Length::from_units(81);
+        f.first_width = f.width;
+        assert_eq!(
+            texts(&break_lines(&glyphs("a b c d e"), &f)),
+            vec!["a b c d ", "e"]
+        );
+        // Without the share, the spaces alone take the 9.
+        f.shrink.stretch_permille = 0;
+        assert_eq!(
+            texts(&break_lines(&glyphs("a b c d e"), &f)),
+            vec!["a b c d e"]
+        );
+        f.shrink.stretch_permille = 500;
+        let u = Length::from_units;
+        assert_eq!(
+            f.shrink
+                .over(u(20), (u(10), u(10)), (4, 1), JointCounts::default()),
+            u(8)
+        );
+        // The limit of each space still holds.
+        assert_eq!(
+            f.shrink
+                .over(u(5), (u(10), u(10)), (4, 1), JointCounts::default()),
+            u(5)
+        );
+        // A line with no gap without the word: only the limit of each space holds.
+        assert_eq!(
+            f.shrink
+                .over(u(5), (u(10), u(10)), (1, 1), JointCounts::default()),
+            u(5)
+        );
+        assert_eq!(
+            Shrink::default().over(u(10), (u(10), u(20)), (2, 1), JointCounts::default()),
+            u(10)
+        );
+    }
+
+    #[test]
+    fn a_justified_line_takes_a_word_less_often_when_its_letter_joints_count_as_gaps() {
+        let mut shrink = Shrink {
+            permille: 500,
+            stretch_permille: 500,
+            natural: (0, 0),
+            joints: JointGaps { seen: 9, other: 3 },
+        };
+        let u = Length::from_units;
+        // As in the test above, the line holds 4 spaces before the word, one of them right
+        // before it. Letter joints that count as gaps spread the stretch without the word over
+        // more gaps, so the line may run over less: with one other joint of 3 gaps, by
+        // 4 * 20 / (2 * (3 + 3) + 4) = 5, and with one joint after a seen of 9 gaps instead, by
+        // 4 * 14 / (2 * (3 + 9) + 4) = 2.
+        let other = JointCounts { seen: 0, other: 1 };
+        assert_eq!(shrink.over(u(20), (u(10), u(10)), (4, 1), other), u(5));
+        let seen = JointCounts { seen: 1, other: 0 };
+        assert_eq!(shrink.over(u(20), (u(7), u(7)), (4, 1), seen), u(2));
+        // Joints of no weight leave the limit of the spaces alone.
+        shrink.joints = JointGaps::default();
+        assert_eq!(shrink.over(u(20), (u(10), u(10)), (4, 1), other), u(8));
+    }
+
+    #[test]
+    fn trailing_spaces_do_not_force_a_break() {
+        let lines = break_lines(&glyphs("aaaa    b"), &frame(40));
+        assert_eq!(texts(&lines), vec!["aaaa    ", "b"]);
+        assert_eq!(lines[0].width(), Length::from_units(40));
+    }
+
+    #[test]
+    fn places_an_object_as_a_word_of_its_own() {
+        let object = Piece::Object {
+            width: Length::from_units(50),
+            height: Length::from_units(200),
+            raised: Length::ZERO,
+            picture: None,
+            drawing: None,
+            underlined: false,
+            run_line: Length::ZERO,
+        };
+        let mut pieces = glyphs("ab ");
+        pieces.push(object);
+        pieces.extend(glyphs(" cd"));
+        let lines = break_lines(&pieces, &frame(100));
+        assert_eq!(texts(&lines), vec!["ab | ", "cd"]);
+        assert_eq!(lines[0].placed[3].advance, Length::from_units(50));
+        assert_eq!(lines[0].width(), Length::from_units(80));
+        let narrow = break_lines(&pieces, &frame(70));
+        assert_eq!(texts(&narrow), vec!["ab ", "| ", "cd"]);
+    }
+
+    #[test]
+    fn measures_an_object_after_a_tab_as_text_with_its_width() {
+        let object = Piece::Object {
+            width: Length::from_units(50),
+            height: Length::from_units(200),
+            raised: Length::ZERO,
+            picture: None,
+            drawing: None,
+            underlined: false,
+            run_line: Length::ZERO,
+        };
+        let mut after = vec![object];
+        after.extend(glyphs("ab  "));
+        assert_eq!(following_width(&after, None), Length::from_units(70));
+        let mut spaced = vec![object];
+        spaced.extend(glyphs("   "));
+        assert_eq!(following_width(&spaced, None), Length::from_units(50));
+    }
+
+    #[test]
+    fn splits_a_word_that_is_too_long() {
+        let lines = break_lines(&glyphs("abcdefg"), &frame(30));
+        assert_eq!(texts(&lines), vec!["abc", "def", "g"]);
+        // The lines that end inside the word say so.
+        let ends: Vec<LineEnd> = lines.iter().map(|l| l.end).collect();
+        assert_eq!(ends, vec![LineEnd::Split, LineEnd::Split, LineEnd::Wrap]);
+        assert_eq!(
+            break_lines(&glyphs("ab cd"), &frame(30))[0].end,
+            LineEnd::Wrap
+        );
+    }
+
+    #[test]
+    fn honors_breaks_and_tabs() {
+        let mut pieces = glyphs("a");
+        pieces.push(Piece::Tab(None));
+        pieces.extend(glyphs("b"));
+        pieces.push(Piece::LineBreak(Some(FaceIndex::nth(3))));
+        pieces.extend(glyphs("c"));
+        pieces.push(Piece::PageBreak);
+        let lines = break_lines(&pieces, &frame(100));
+        assert_eq!(texts(&lines), vec!["a|b", "c"]);
+        assert_eq!(lines[0].placed[1].advance, Length::from_units(15));
+        assert_eq!(lines[0].placed[2].x, Length::from_units(25));
+        assert_eq!(lines[1].end, LineEnd::PageBreak);
+        assert_eq!(lines[0].end, LineEnd::Break(Some(FaceIndex::nth(3))));
+        pieces.extend(glyphs("d"));
+        assert_eq!(
+            texts(&break_lines(&pieces, &frame(100))),
+            vec!["a|b", "c", "d"]
+        );
+        assert_eq!(break_lines(&[], &frame(100)).len(), 1);
+    }
+
+    /// A frame whose first line is 50 units wide and the others 100, which puts `leading`
+    /// page breaks before the first line: two words of 40 units with a space between them fit
+    /// on another line but not on the first.
+    fn narrow_first(leading: LeadingBreaks) -> Frame {
+        let mut f = frame(100);
+        f.first_width = Length::from_units(50);
+        f.breaking.leading_breaks = leading;
+        f
+    }
+
+    #[test]
+    fn starts_the_first_line_after_leading_page_breaks_where_the_frame_says_so() {
+        let (none, first, all) = (
+            LeadingBreaks::None,
+            LeadingBreaks::First,
+            LeadingBreaks::All,
+        );
+        // (page breaks, leading breaks) and (lines, index of the first line). After the first
+        // break only, the second break's line is the narrow first line, and the text takes the
+        // other lines' width.
+        let cases = [
+            ((1, none), (2, 0)),
+            ((1, first), (3, 1)),
+            ((1, all), (3, 1)),
+            ((2, none), (3, 0)),
+            ((2, first), (3, 1)),
+            ((3, first), (4, 1)),
+            ((2, all), (4, 2)),
+            ((0, all), (2, 0)),
+            ((0, first), (2, 0)),
+        ];
+        for ((breaks, leading), expected) in cases {
+            let mut pieces = vec![Piece::PageBreak; breaks];
+            pieces.extend(glyphs("aaaa bbbb"));
+            let lines = break_lines(&pieces, &narrow_first(leading));
+            let found = (lines.len(), Line::first_index(&lines, leading));
+            assert_eq!(found, expected, "{breaks} breaks, {leading:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_the_first_line_at_the_start_after_text_or_without_text() {
+        // A page break after text ends a line of the paragraph's first; the text after it
+        // takes the other lines' width.
+        let mut pieces = glyphs("c");
+        pieces.push(Piece::PageBreak);
+        pieces.extend(glyphs("aaaa bbbb"));
+        let lines = break_lines(&pieces, &narrow_first(LeadingBreaks::All));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(Line::first_index(&lines, LeadingBreaks::All), 0);
+        // A paragraph of page breaks alone keeps its first line at the start.
+        let only = [Piece::PageBreak, Piece::PageBreak];
+        for leading in [LeadingBreaks::First, LeadingBreaks::All] {
+            let lines = break_lines(&only, &narrow_first(leading));
+            assert_eq!(Line::first_index(&lines, leading), 0);
+        }
+    }
+
+    #[test]
+    fn keeps_an_empty_line_after_a_column_break_that_ends_the_pieces() {
+        let mut pieces = glyphs("a");
+        pieces.push(Piece::ColumnBreak);
+        let lines = break_lines(&pieces, &frame(100));
+        assert_eq!(texts(&lines), vec!["a", ""]);
+        assert_eq!(lines[0].end, LineEnd::ColumnBreak);
+        // A page break at the end leaves no empty line.
+        let mut pieces = glyphs("a");
+        pieces.push(Piece::PageBreak);
+        assert_eq!(break_lines(&pieces, &frame(100)).len(), 1);
+    }
+
+    #[test]
+    fn gives_back_the_pieces_of_lines_with_their_breaks() {
+        let mut pieces = glyphs("aaa bbb");
+        pieces.push(Piece::LineBreak(Some(FaceIndex::nth(1))));
+        pieces.extend(glyphs("ccc"));
+        pieces.push(Piece::PageBreak);
+        pieces.extend(glyphs("ddd"));
+        let lines = break_lines(&pieces, &frame(100));
+        assert_eq!(lines[0].end, LineEnd::Break(Some(FaceIndex::nth(1))));
+        assert_eq!(lines[1].end, LineEnd::PageBreak);
+        let again = Line::pieces(&lines);
+        assert_eq!(again, pieces);
+        // Broken again in a narrower frame, the explicit breaks stay.
+        let narrow = break_lines(&again, &frame(40));
+        assert_eq!(texts(&narrow), vec!["aaa ", "bbb", "ccc", "ddd"]);
+        assert_eq!(narrow[1].end, LineEnd::Break(Some(FaceIndex::nth(1))));
+        assert_eq!(narrow[2].end, LineEnd::PageBreak);
+    }
+
+    #[test]
+    fn stretches_only_spaces_after_the_last_tab_and_the_first_glyph() {
+        let line = |pieces: &[Piece]| break_lines(pieces, &frame(1000)).remove(0);
+        assert_eq!(line(&glyphs("  a b")).first_stretched(), 2);
+        assert_eq!(line(&glyphs("a b")).first_stretched(), 0);
+        let mut pieces = glyphs("a b");
+        pieces.push(Piece::Tab(None));
+        pieces.extend(glyphs(" c d"));
+        // "a b", the tab and the space after it keep their widths.
+        assert_eq!(line(&pieces).first_stretched(), 5);
+    }
+
+    #[test]
+    fn moves_a_tab_down_with_the_word_after_it() {
+        let mut pieces = glyphs("aaaa");
+        pieces.push(Piece::Tab(None));
+        pieces.extend(glyphs("bbbbbb"));
+        let lines = break_lines(&pieces, &frame(100));
+        assert_eq!(texts(&lines), vec!["aaaa", "|bbbbbb"]);
+        assert_eq!(lines[1].placed[0].advance, Length::from_units(25));
+        assert_eq!(lines[1].placed[1].x, Length::from_units(25));
+        // A tab alone on its line stays there.
+        let mut alone = vec![Piece::Tab(None)];
+        alone.extend(glyphs(&"c".repeat(12)));
+        let lines = break_lines(&alone, &frame(100));
+        assert_eq!(texts(&lines)[0], "|");
+    }
+
+    #[test]
+    fn starts_a_new_line_with_a_tab_whose_default_stop_lies_past_the_end() {
+        // Default stops every 25 units in a line of 60: after "aa" the tabs go to 25 and 50,
+        // and the third one, whose stop at 75 lies past the end, starts the next line. The
+        // space after it follows it there.
+        let mut pieces = glyphs("aa");
+        pieces.extend([Piece::Tab(None); 3]);
+        pieces.extend(glyphs(" bb"));
+        let lines = break_lines(&pieces, &frame(60));
+        assert_eq!(texts(&lines), vec!["aa||", "| bb"]);
+        assert_eq!(lines[1].placed[2].x, Length::from_units(35));
+        // A stop at the end itself still holds the tab.
+        let mut pieces = glyphs("a");
+        pieces.extend([Piece::Tab(None); 2]);
+        let lines = break_lines(&pieces, &frame(50));
+        assert_eq!(texts(&lines), vec!["a||"]);
+        // Spaces may run past the end, but a tab after them starts the next line.
+        let mut pieces = glyphs("aaaa      ");
+        pieces.push(Piece::Tab(None));
+        let lines = break_lines(&pieces, &frame(60));
+        assert_eq!(texts(&lines), vec!["aaaa      ", "|"]);
+    }
+
+    #[test]
+    fn aligns_text_at_right_center_and_decimal_stops() {
+        let stop = |position, kind| TabStop {
+            position: Length::from_units(position),
+            kind,
+            leader: Some('.'),
+        };
+        let mut f = frame(500);
+        let mut run = |kind, text: &str| {
+            f.tabs = Tabs::new([stop(200, kind)], Length::from_units(25), None);
+            let mut pieces = glyphs("a");
+            pieces.push(Piece::Tab(None));
+            pieces.extend(glyphs(text));
+            let lines = break_lines(&pieces, &f);
+            (
+                lines[0].placed[1].advance.units(),
+                lines[0].placed[1].leader,
+            )
+        };
+        assert_eq!(run(TabKind::Right, "bcd "), (160, Some('.')));
+        assert_eq!(run(TabKind::Center, "bcd"), (175, Some('.')));
+        assert_eq!(run(TabKind::Decimal, "12.5"), (170, Some('.')));
+        assert_eq!(run(TabKind::Decimal, "125"), (160, Some('.')));
+        assert_eq!(run(TabKind::Right, &"x".repeat(30)), (0, Some('.')));
+    }
+
+    #[test]
+    fn ends_text_after_a_center_or_decimal_stop_at_the_line_end_where_the_quirk_says() {
+        let (past, ends) = (
+            AlignedTabOverrun::RunsPast,
+            AlignedTabOverrun::EndsAtAreaEnd,
+        );
+        // Centered on the stop, the text would end at 105, past the line's end at 100.
+        assert!(aligned_tab(TabKind::Center, 80, "bcdef", past, 0).0 > 1);
+        assert_eq!(
+            aligned_tab(TabKind::Center, 80, "bcdef", ends, 0),
+            (1, Some(40))
+        );
+        // With its point at the stop, the text would end at 120.
+        assert!(aligned_tab(TabKind::Decimal, 80, "12.345", past, 0).0 > 1);
+        assert_eq!(
+            aligned_tab(TabKind::Decimal, 80, "12.345", ends, 0),
+            (1, Some(30))
+        );
+        // Text that ends inside the line keeps its place at the stop.
+        assert_eq!(
+            aligned_tab(TabKind::Center, 80, "bc", ends, 0),
+            (1, Some(60))
+        );
+    }
+
+    #[test]
+    fn ends_text_after_a_stop_past_the_line_end_at_the_line_end_where_the_quirk_says() {
+        let ends = AlignedTabOverrun::EndsAtAreaEnd;
+        assert_eq!(
+            aligned_tab(TabKind::Center, 120, "bc", ends, 0),
+            (1, Some(70))
+        );
+        assert_eq!(
+            aligned_tab(TabKind::Right, 120, "bc", ends, 0),
+            (1, Some(70))
+        );
+    }
+
+    #[test]
+    fn takes_the_text_area_end_as_the_limit_of_a_stop_beside_a_right_indent() {
+        let ends = AlignedTabOverrun::EndsAtAreaEnd;
+        // Beside a right indent of 20, the limit after a stop before the line's end at 80 is
+        // that end; after a stop between it and the text area's end at 100, it is the area's
+        // end; and after a stop past the area, it is the line's end again.
+        assert_eq!(
+            aligned_tab(TabKind::Center, 70, "bcd", ends, 20),
+            (1, Some(40))
+        );
+        assert_eq!(
+            aligned_tab(TabKind::Center, 90, "bcd", ends, 20),
+            (1, Some(60))
+        );
+        assert_eq!(
+            aligned_tab(TabKind::Center, 90, "bcdefgh", ends, 20),
+            (1, Some(20))
+        );
+        assert_eq!(
+            aligned_tab(TabKind::Center, 120, "bc", ends, 20),
+            (1, Some(50))
+        );
+        // Text wider than the area after the tab's start goes to the next line with the tab.
+        assert!(aligned_tab(TabKind::Center, 90, "bcdefghijk", ends, 20).0 > 1);
+    }
+
+    #[test]
+    fn keeps_text_after_a_stop_past_the_line_end_at_the_stop_where_the_mode_says() {
+        let older = (AlignedTabOverrun::EndsAtAreaEnd, false);
+        // A center stop past the line's end keeps its text centered on the stop, on the line.
+        assert_eq!(
+            aligned_tab_in(TabKind::Center, 120, "bcde", older, 0),
+            (1, Some(90))
+        );
+        // So does a stop exactly at the line's end, and a right stop past it.
+        assert_eq!(
+            aligned_tab_in(TabKind::Center, 100, "bcdefg", older, 0),
+            (1, Some(60))
+        );
+        assert_eq!(
+            aligned_tab_in(TabKind::Right, 130, "bc", older, 0),
+            (1, Some(100))
+        );
+        // A stop before the line's end still ends its text at the line's end.
+        assert_eq!(
+            aligned_tab_in(TabKind::Center, 80, "bcdef", older, 0),
+            (1, Some(40))
+        );
+    }
+
+    /// The number of lines of a line of 100 less `indent` in a text area of 100 that holds `a`,
+    /// a tab to one stop of `kind` at `position` and `text`, and the tab's advance.
+    fn aligned_tab(
+        kind: TabKind,
+        position: i64,
+        text: &str,
+        overrun: AlignedTabOverrun,
+        indent: i64,
+    ) -> (usize, Option<i64>) {
+        aligned_tab_in(kind, position, text, (overrun, true), indent)
+    }
+
+    /// As [`aligned_tab`], with the frame's `limits_past_end` beside the quirk.
+    fn aligned_tab_in(
+        kind: TabKind,
+        position: i64,
+        text: &str,
+        (overrun, limits_past_end): (AlignedTabOverrun, bool),
+        indent: i64,
+    ) -> (usize, Option<i64>) {
+        let mut f = frame(100 - indent);
+        f.area_width = Length::from_units(100);
+        f.breaking.ends_aligned_text = overrun == AlignedTabOverrun::EndsAtAreaEnd;
+        f.limits_past_end = limits_past_end;
+        let stop = TabStop {
+            position: Length::from_units(position),
+            kind,
+            leader: None,
+        };
+        f.tabs = Tabs::new([stop], Length::from_units(25), None);
+        let mut pieces = glyphs("a");
+        pieces.push(Piece::Tab(None));
+        pieces.extend(glyphs(text));
+        let lines = break_lines(&pieces, &f);
+        let tab = lines
+            .first()
+            .and_then(|line| line.placed.get(1))
+            .map(|placed| placed.advance.units());
+        (lines.len(), tab)
+    }
+
+    #[test]
+    fn runs_on_to_a_right_stop_past_the_line_end() {
+        let stop = |kind| TabStop {
+            position: Length::from_units(120),
+            kind,
+            leader: None,
+        };
+        let line = |kind, after: &str| {
+            // The text starts 10 after the column edge, so the line ends at 110.
+            let mut f = frame(100);
+            f.first_start = Length::from_units(10);
+            f.tabs = Tabs::new([stop(kind)], Length::from_units(25), None);
+            let mut pieces = glyphs("aaaa");
+            pieces.push(Piece::Tab(None));
+            pieces.extend(glyphs(after));
+            texts(&break_lines(&pieces, &f))
+        };
+        assert_eq!(line(TabKind::Right, "bb"), ["aaaa|bb"]);
+        // The room ends at the stop.
+        assert_eq!(
+            line(TabKind::Right, "bb cccccccc"),
+            ["aaaa|bb ", "cccccccc"]
+        );
+        // Text after a left stop starts at the stop, so it cannot fit before it.
+        assert_ne!(line(TabKind::Left, "bb"), ["aaaa|bb"]);
+    }
+
+    #[test]
+    fn empty_paragraph_has_one_line() {
+        let lines = break_lines(&[], &frame(100));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].width(), Length::ZERO);
+        assert!(!is_space(&Piece::LineBreak(None)));
+    }
+
+    #[test]
+    fn an_object_wider_than_the_line_ends_its_paragraph_on_that_line() {
+        let wide = Piece::Object {
+            width: Length::from_units(150),
+            height: Length::from_units(50),
+            raised: Length::ZERO,
+            picture: None,
+            drawing: None,
+            underlined: false,
+            run_line: Length::ZERO,
+        };
+        assert_eq!(texts(&break_lines(&[wide], &frame(100))), ["|"]);
+        // Text after it goes to the next line, and an overlong word still breaks inside.
+        let mut pieces = vec![wide];
+        pieces.extend(glyphs("aa"));
+        assert_eq!(texts(&break_lines(&pieces, &frame(100))), ["|", "aa"]);
+        assert_eq!(
+            texts(&break_lines(&glyphs("abcdefghijkl"), &frame(100))),
+            ["abcdefghij", "kl"]
+        );
+    }
+
+    #[test]
+    fn punctuation_shrinks_up_to_r_times_the_stretch_per_gap_of_the_shorter_line() {
+        let compression = super::Compression { ratio: 32 };
+        let u = Length::from_units;
+        let halves = |count| super::Halves {
+            count,
+            em: u(1_000),
+        };
+        // A line of 21 characters with 10 blank halves that ends with an ideograph: at 0.940 em
+        // the shorter line leaves 0.060 em over 19 gaps, and the line may run 1.010 em past;
+        // at 0.945 em only 0.926 em.
+        assert_eq!(compression.over(halves(10), (u(60), 19)), u(1_010));
+        assert_eq!(compression.over(halves(10), (u(55), 19)), u(926));
+        // With a closing mark at the end, its blank half counts as an eleventh: 0.1 em of room
+        // gives 1.852 em.
+        assert_eq!(compression.over(halves(11), (u(100), 19)), u(1_852));
+        // A half shrinks by its own width at most.
+        assert_eq!(compression.over(halves(1), (u(900), 2)), u(500));
+        assert_eq!(compression.over(halves(10), (u(60), 0)), Length::ZERO);
+    }
+
+    #[test]
+    fn a_justified_line_takes_one_more_character_when_its_halves_may_shrink() {
+        let pieces = glyphs("永、永、永、永永永");
+        let frame = |width, compressing: bool| Frame {
+            kinsoku: Some(crate::kinsoku::Kinsoku::FREE),
+            punctuation: compressing.then_some(super::Compression { ratio: 32 }),
+            ..frame(width)
+        };
+        // The eighth character needs 9, and the three blank halves may give up their 15,
+        // because the shorter line would stretch its 6 gaps by 1 in all. With no room, the
+        // line takes nothing.
+        assert_eq!(
+            texts(&break_lines(&pieces, &frame(71, true))),
+            ["永、永、永、永永", "永"]
+        );
+        assert_eq!(
+            texts(&break_lines(&pieces, &frame(70, true))),
+            ["永、永、永、永", "永永"]
+        );
+        assert_eq!(
+            texts(&break_lines(&pieces, &frame(71, false))),
+            ["永、永、永、永", "永永"]
+        );
+    }
+
+    #[test]
+    fn closes_up_pairs_after_a_blank_right_half_or_before_an_opening_mark() {
+        let kerned = |pair: &str| {
+            let mut chars = pair.chars();
+            let (left, right) = (chars.next().unwrap(), chars.next().unwrap());
+            super::kerned_pair(left, right)
+        };
+        for pair in [
+            "。」", "，（", "」「", "）。", "。。", "、、", "：「", "・（", "（（",
+        ] {
+            assert!(kerned(pair), "{pair}");
+        }
+        for pair in ["！？", "：：", "・・", "测（", "）测", "」a"] {
+            assert!(!kerned(pair), "{pair}");
+        }
+    }
+
+    #[test]
+    fn a_tab_to_a_left_stop_past_the_line_end_starts_the_next_line_and_ends_at_its_end() {
+        // A line 100 wide, a left stop at 120, and "a", a tab and "b", each glyph 10 wide.
+        let stop = TabStop {
+            position: Length::from_units(120),
+            kind: TabKind::Left,
+            leader: None,
+        };
+        let lay_out = |rule| {
+            let mut f = frame(100);
+            f.tabs = Tabs::new([stop], Length::from_units(25), None);
+            f.breaking.left_stops_to_line_end = rule == LeftStopPastEnd::ToLineEnd;
+            let mut pieces = glyphs("a");
+            pieces.push(Piece::Tab(None));
+            pieces.extend(glyphs("b"));
+            let lines = break_lines(&pieces, &f);
+            let tab = lines
+                .iter()
+                .flat_map(|line| &line.placed)
+                .find(|placed| matches!(placed.piece, Piece::Tab(_)))
+                .map(|placed| (placed.x.units(), placed.advance.units()));
+            (texts(&lines), tab)
+        };
+        // To the stop: the tab goes to the next line with "b", and the line runs on to the
+        // stop past its end.
+        let (texts_to_stop, tab_to_stop) = lay_out(LeftStopPastEnd::ToStop);
+        assert_eq!(texts_to_stop, ["a", "|b"]);
+        assert_eq!(tab_to_stop, Some((0, 120)));
+        // To the line's end: the tab starts the next line, fills it, and "b" follows below.
+        let (texts_to_end, tab_to_end) = lay_out(LeftStopPastEnd::ToLineEnd);
+        assert_eq!(texts_to_end, ["a", "|", "b"]);
+        assert_eq!(tab_to_end, Some((0, 100)));
+    }
+
+    #[test]
+    fn a_tab_to_a_left_stop_inside_the_line_keeps_its_place_on_both_variants() {
+        let stop = TabStop {
+            position: Length::from_units(80),
+            kind: TabKind::Left,
+            leader: None,
+        };
+        for rule in [LeftStopPastEnd::ToStop, LeftStopPastEnd::ToLineEnd] {
+            let mut f = frame(100);
+            f.tabs = Tabs::new([stop], Length::from_units(25), None);
+            f.breaking.left_stops_to_line_end = rule == LeftStopPastEnd::ToLineEnd;
+            let mut pieces = glyphs("a");
+            pieces.push(Piece::Tab(None));
+            pieces.extend(glyphs("b"));
+            assert_eq!(texts(&break_lines(&pieces, &f)), ["a|b"], "{rule:?}");
+        }
+    }
+
+    #[test]
+    fn a_tab_to_a_hanging_indent_past_the_line_end_runs_on_on_both_variants() {
+        // A line 100 wide whose hanging indent, at 120, is the next stop of the tab after "a".
+        let lay_out = |rule| {
+            let mut f = frame(100);
+            f.tabs = Tabs::new([], Length::from_units(25), Some(Length::from_units(120)));
+            f.breaking.left_stops_to_line_end = rule == LeftStopPastEnd::ToLineEnd;
+            let mut pieces = glyphs("a");
+            pieces.push(Piece::Tab(None));
+            pieces.extend(glyphs("b"));
+            texts(&break_lines(&pieces, &f))
+        };
+        assert_eq!(
+            lay_out(LeftStopPastEnd::ToLineEnd),
+            lay_out(LeftStopPastEnd::ToStop)
+        );
+    }
+}

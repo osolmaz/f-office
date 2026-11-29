@@ -1,0 +1,97 @@
+/**
+ * Built-in Microsoft Word rendering targets.
+ *
+ * `"word-win"` (Microsoft Word for Windows) is the default and only stable target in v0.1.
+ * Preview targets (`"word-mac"`, `"word-web"`) require building `f-office-wasm` with
+ * `--features preview-targets`.
+ */
+export type TargetId = "word-win" | (string & {});
+
+/** Resource limit preset when opening a DOCX file. */
+export type LimitProfile = "default" | "mobile";
+
+/** Options when opening a DOCX file. */
+export interface OpenOptions {
+  /** Word target whose layout to reproduce. Defaults to `"word-win"`. */
+  target?: TargetId;
+  /**
+   * Local clock timestamp (`YYYY-MM-DDTHH:MM:SSZ`) for `DATE` and `TIME` fields.
+   * When omitted, fields show the cached result stored in the DOCX file.
+   */
+  now?: string;
+  /**
+   * Resource limits preset (`"default"` or `"mobile"`). Use `"mobile"` on phones and
+   * memory-constrained browser tabs to fail gracefully before exhausting tab memory.
+   */
+  limits?: LimitProfile;
+}
+
+/** A rectangular pixel tile on a rasterized page, in whole pixels at the requested DPI. */
+export interface PixelRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** A font family requested by a document and the ordered fallback families tried for it. */
+export interface FontNeed {
+  /** Requested family name, or `null` when the text names no family. */
+  family: string | null;
+  /** Families tried by the target, in priority order. */
+  tried: string[];
+}
+
+/** A heading entry in the document outline. */
+export interface OutlineEntry {
+  /** Heading depth from 0 (top level) to 8. */
+  level: number;
+  /** Single-line heading text. */
+  text: string;
+  /** Zero-based page index where the heading starts. */
+  page: number;
+  /** Stable body paragraph address (for example `"p12"`). */
+  address: string;
+}
+
+/** Dimensions of a page in typographic points (1/72 inch). */
+export interface PageSizePoints {
+  width: number;
+  height: number;
+}
+
+/** An upright text run on a page, in points from the top-left corner. */
+export interface TextRun {
+  text: string;
+  size: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  baseline: number;
+  glyphLefts: Float64Array;
+  glyphWidths: Float64Array;
+  glyphEnds: Uint32Array;
+}
+
+/** Async callback that fetches font file bytes (`.ttf`, `.otf`, `.ttc`, `.otc`) for a family. */
+export type FontFetcher = (
+  family: string,
+) => Promise<Uint8Array[] | Uint8Array | null | undefined>;
+
+/** Optional source override passed to `init()`. */
+export type WasmInitSource =
+  | URL
+  | string
+  | Request
+  | Response
+  | BufferSource
+  | WebAssembly.Module;
+
+/** Plain RGBA page image returned by the Web Worker client. */
+export interface RenderedPageData {
+  width: number;
+  height: number;
+  pixels: Uint8ClampedArray;
+  warnings: string[];
+}

@@ -1,0 +1,287 @@
+//! Tests of the WMF player's mapping: the map modes, the window and the viewport, their moves and
+//! scales, and their save and restore. The frame of the tests is 100 by 200 pt at (10, 20), a
+//! device of 133⅓ by 266⅔ pixels of 0.75 pt, and the placeable header's bounding box, the
+//! window, is 0 to 100 on both axes.
+
+use crate::codes;
+use f_office_paint::{Item, PathCommand, Point, Rgb};
+use f_office_units::Length;
+
+use crate::Drawing;
+use crate::Warning;
+use crate::tests::{frame, wmf, wmf_record, wmf_type};
+
+/// A point in points.
+fn at(x: i64, y: i64) -> Point {
+    let pt = |points| Length::from_points(points).unwrap();
+    Point { x: pt(x), y: pt(y) }
+}
+
+/// The first corner and the corner across from it of each rectangle's fill (the default brush
+/// is white), in order.
+fn fills(file: &[u8]) -> Vec<(Point, Point)> {
+    let white = Rgb {
+        r: 255,
+        g: 255,
+        b: 255,
+    };
+    fills_in(file, white)
+}
+
+/// The first corner and the corner across from it of each fill in `color`, in order.
+fn fills_in(file: &[u8], color: Rgb) -> Vec<(Point, Point)> {
+    crate::play_wmf(file, frame())
+        .unwrap()
+        .value
+        .iter()
+        .filter_map(|drawing| match drawing {
+            Drawing::Item(Item::Path(path)) if path.color == color => {
+                match (path.commands.first(), path.commands.get(2)) {
+                    (Some(PathCommand::MoveTo(first)), Some(PathCommand::LineTo(across))) => {
+                        Some((*first, *across))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `META_RECTANGLE` from (left, top) to (right, bottom), which the record gives as bottom,
+/// right, top and left.
+fn rectangle(left: i16, top: i16, right: i16, bottom: i16) -> Vec<u8> {
+    wmf_record(0x041B, &[bottom, right, top, left])
+}
+
+/// A scale of the viewport draws the window smaller from the viewport's origin, and the restore
+/// of the save before it brings the whole box back; a scale of the window draws it smaller too.
+#[test]
+fn scales_the_viewport_and_the_window_until_the_restore() {
+    let file = wmf(&[
+        wmf_record(0x001E, &[]),
+        // The viewport by 1/2 down and by 1/4 across: y's denominator and numerator, then x's.
+        wmf_record(0x0412, &[2, 1, 4, 1]),
+        rectangle(0, 0, 100, 100),
+        wmf_record(0x0127, &[-1]),
+        rectangle(0, 0, 100, 100),
+        // The window by 2 across, so that it draws half as wide.
+        wmf_record(0x0410, &[1, 1, 1, 2]),
+        rectangle(0, 0, 100, 100),
+    ]);
+    assert_eq!(
+        fills(&file),
+        [
+            (at(10, 20), at(35, 120)),
+            (at(10, 20), at(110, 220)),
+            (at(10, 20), at(60, 220)),
+        ]
+    );
+}
+
+/// In `MM_TEXT` a logical unit is a device pixel of 0.75 pt, down the page, from the window's
+/// origin, whatever the window's extent.
+#[test]
+fn draws_the_text_mode_in_device_pixels() {
+    let file = wmf(&[
+        wmf_record(0x0103, &[1]),
+        // A window origin 4 to the left, as y and then x.
+        wmf_record(0x020B, &[0, -4]),
+        rectangle(0, 0, 4, 8),
+    ]);
+    assert_eq!(fills(&file), [(at(13, 20), at(16, 26))]);
+}
+
+/// The polygons of one `META_POLYPOLYGON` are one fill and one stroke, so that an inner square
+/// leaves a hole in the outer one under the fill rule.
+#[test]
+fn fills_the_polygons_of_a_polypolygon_in_one_fill() {
+    // Two polygons of 4 points: a square from 0 to 80, and one from 20 to 60 the other way.
+    let file = wmf(&[wmf_record(
+        0x0538,
+        &[
+            2, 4, 4, 0, 0, 80, 0, 80, 80, 0, 80, 20, 20, 20, 60, 60, 60, 60, 20,
+        ],
+    )]);
+    let played = crate::play_wmf(&file, frame()).unwrap().value;
+    // The fill and the stroke, the fill of two figures.
+    let [
+        Drawing::Item(Item::Path(one_fill)),
+        Drawing::Item(Item::Path(_)),
+    ] = played.as_slice()
+    else {
+        panic!("{played:?}");
+    };
+    let figures = one_fill
+        .commands
+        .iter()
+        .filter(|command| matches!(command, PathCommand::MoveTo(_)))
+        .count();
+    assert_eq!(figures, 2);
+}
+
+/// In `MM_LOMETRIC` a logical unit is a tenth of a millimeter of the device of 96 pixels per
+/// inch, up the page, so 254 units are 72 pt; the viewport's origin moves it in device pixels.
+#[test]
+fn draws_a_metric_mode_in_millimeters_of_the_device_up_the_page() {
+    let file = wmf(&[
+        wmf_record(0x0103, &[2]),
+        // A viewport origin of 4 pixels across and 8 down, as y and then x.
+        wmf_record(0x020D, &[8, 4]),
+        rectangle(0, 0, 254, -254),
+    ]);
+    assert_eq!(fills(&file), [(at(13, 26), at(85, 98))]);
+}
+
+/// A viewport extent in device pixels takes the place of the picture's box, and the moves of
+/// the window's and the viewport's origins add to them.
+#[test]
+fn moves_the_origins_and_sets_the_viewport_extent() {
+    let file = wmf(&[
+        // A viewport of 40 by 80 pixels, as y and then x.
+        wmf_record(0x020E, &[80, 40]),
+        // The viewport's origin by 4 pixels across and 8 down, and the window's by 10 across.
+        wmf_record(0x0211, &[8, 4]),
+        wmf_record(0x020F, &[0, 10]),
+        rectangle(10, 0, 60, 50),
+    ]);
+    assert_eq!(fills(&file), [(at(13, 26), at(28, 56))]);
+}
+
+/// The 16-bit words of `bytes`, which have an even length.
+fn words(bytes: &[u8]) -> Vec<i16> {
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    assert_eq!(rest, b"");
+    pairs.iter().map(|pair| i16::from_le_bytes(*pair)).collect()
+}
+
+/// A DIB of 4 by 4 pixels at 24 bits, bottom up, with a header of 40 bytes, as 16-bit words.
+fn dib_4_by_4() -> Vec<i16> {
+    let mut header: Vec<u8> = [40_i32, 4, 4]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    header.extend([1, 0, 24, 0]);
+    header.extend([0_i32, 48, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+    header.extend([0; 48]);
+    words(&header)
+}
+
+/// The raster operation SRCCOPY, low word first.
+const SRCCOPY: [i16; 2] = [0x0020, 0x00CC];
+
+/// `META_DIBBITBLT` copies its part from the source's offset: the part of 2 by 1 pixels from
+/// column 1 and row 2 shows through a clip of the destination, and the image lies one pixel
+/// left of the clip and one row above it, since a bottom-up bitmap's row 2 of 4 from the top
+/// is the part's top row 1.
+#[test]
+fn copies_a_bitmap_from_the_source_offset_of_its_record() {
+    // The raster operation, the source's y and x, the height and width, the destination's y
+    // and x, and the DIB.
+    let mut params = SRCCOPY.to_vec();
+    params.extend([2, 1, 1, 2, 20, 10]);
+    params.extend(dib_4_by_4());
+    let drawn = crate::play_wmf(&wmf(&[wmf_record(0x0940, &params)]), frame()).unwrap();
+    let [Drawing::Item(Item::Image(image))] = drawn.value.as_slice() else {
+        panic!("{:?}", drawn.value);
+    };
+    let clip = image.clip.unwrap();
+    let units = Length::units;
+    assert_eq!(units(clip.x) - units(image.x), units(clip.width) / 2);
+    assert_eq!(units(clip.y) - units(image.y), units(clip.height));
+    assert_eq!(
+        (image.width, image.height),
+        (clip.width * 2, clip.height * 4)
+    );
+}
+
+/// The raster operation PATCOPY, low word first.
+const PATCOPY: [i16; 2] = [0x0021, 0x00F0];
+
+/// `META_PATBLT` with `PATCOPY` fills its box, given as height, width, y and x, with the brush;
+/// with an operation that reads a source, which it has not, it is a skipped record.
+#[test]
+fn fills_the_box_of_a_pattern_blit_with_the_brush() {
+    let file = |operation: [i16; 2]| {
+        let mut params = operation.to_vec();
+        params.extend([60, 50, 20, 10]);
+        wmf(&[wmf_record(0x061D, &params)])
+    };
+    // The window of 100 by 100 fills the frame of 100 by 200 pt at (10, 20).
+    assert_eq!(fills(&file(PATCOPY)), [(at(20, 60), at(70, 180))]);
+    let filled = crate::play_wmf(&file(PATCOPY), frame()).unwrap();
+    assert_eq!(filled.warnings.iter().count(), 0);
+    let skipped = crate::play_wmf(&file(SRCCOPY), frame()).unwrap();
+    assert_eq!(skipped.value, []);
+    let warned: Vec<Warning> = skipped
+        .warnings
+        .iter()
+        .map(|(warning, _)| warning.clone())
+        .collect();
+    assert_eq!(
+        warned,
+        [Warning::RecordSkipped {
+            record: wmf_type(codes::META_PATBLT)
+        }]
+    );
+}
+
+/// `META_EXTTEXTOUT` with `ETO_OPAQUE` fills its rectangle, given as left, top, right and
+/// bottom, with the background color of `META_SETBKCOLOR`, also when it has no characters.
+#[test]
+fn fills_the_rectangle_of_an_opaque_text_with_the_background_color() {
+    let red = Rgb { r: 255, g: 0, b: 0 };
+    let file = wmf(&[
+        // The color as a `ColorRef`, red in its low byte.
+        wmf_record(0x0201, &[0x00FF, 0]),
+        // The point as y and x, no characters, `ETO_OPAQUE` and the rectangle.
+        wmf_record(0x0A32, &[0, 0, 0, 2, 10, 20, 60, 80]),
+    ]);
+    assert_eq!(fills_in(&file, red), [(at(20, 60), at(70, 180))]);
+    assert_eq!(
+        crate::play_wmf(&file, frame())
+            .unwrap()
+            .warnings
+            .iter()
+            .count(),
+        0
+    );
+}
+
+/// `META_STRETCHDIB` with a color table of palette indices, which the player does not keep, is
+/// a skipped record.
+#[test]
+fn skips_a_stretched_bitmap_whose_colors_are_palette_indices() {
+    let stretched = |usage: i16| {
+        // The raster operation, the color usage, the source's height, width, y and x, the
+        // destination's height, width, y and x, and the DIB of 8 bits with one color.
+        let mut params = SRCCOPY.to_vec();
+        params.extend([usage, 1, 1, 0, 0, 10, 10, 20, 10]);
+        let mut header: Vec<u8> = [40_i32, 1, 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        header.extend([1, 0, 8, 0]);
+        header.extend([0_i32, 4, 0, 0, 1, 0].iter().flat_map(|v| v.to_le_bytes()));
+        header.extend([0; 8]);
+        params.extend(words(&header));
+        crate::play_wmf(&wmf(&[wmf_record(0x0F43, &params)]), frame()).unwrap()
+    };
+    let skipped = stretched(1);
+    assert_eq!(skipped.value, []);
+    let warned: Vec<(Warning, u32)> = skipped
+        .warnings
+        .iter()
+        .map(|(warning, count)| (warning.clone(), count))
+        .collect();
+    assert_eq!(
+        warned,
+        [(
+            Warning::RecordSkipped {
+                record: wmf_type(codes::META_STRETCHDIB)
+            },
+            1
+        )]
+    );
+    assert_eq!(stretched(0).value.len(), 1);
+}

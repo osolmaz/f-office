@@ -1,0 +1,1168 @@
+//! Drawing one page.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::fmt;
+use std::sync::Arc;
+
+use f_office_fonts::{FontDb, FontId, OutlineError, PathCommand, Point};
+use f_office_paint::{
+    self as paint, GlyphRun, GradientItem, GradientStop, Image, ImageColor, ImageFault,
+    ImageFormat, ImageItem, InkConversion, Join, Opacity, Page, PageSink, PathItem, Rect, Rgb,
+};
+use f_office_units::Length;
+use vello_cpu::color::palette::css::WHITE;
+use vello_cpu::color::{AlphaColor, Srgb};
+use vello_cpu::kurbo::{self, Affine, BezPath, Shape as _};
+use vello_cpu::peniko::{Fill, ImageAlphaType, ImageQuality, ImageSampler};
+use vello_cpu::{ImageSource, RasterizerSettings, RenderContext, Resources, TargetInit};
+
+use crate::{Pixmap, picture, rect_clip};
+
+/// Half-EMUs in one inch, unsigned.
+const UNITS_PER_INCH: u64 = Length::UNITS_PER_INCH.unsigned_abs();
+
+/// The longest miter of a miter join, as a ratio of the miter's length to the line width:
+/// PDF's default miter limit.
+const MITER_LIMIT: f64 = 10.0;
+
+/// How far an item may reach past the overlap of rectangle clips and still be drawn whole: 25
+/// half-EMUs, about 0.001 pt. Cutting such an item would change only how its curves are
+/// flattened, and a reader of a PDF, whose numbers carry rounding, can make the same choice.
+const CLIP_ROOM: Length = Length::from_units(25);
+
+/// The longest side of a page in pixels.
+///
+/// `vello_cpu` takes sides up to `u16::MAX`, but version 0.3.0 panics on a side of 65,472
+/// pixels while it draws one of 65,408. This limit leaves a wide margin below that edge.
+const MAX_SIDE: u16 = 32_768;
+
+/// The most pixels that one page image may have: 2^26, which is 256 MiB of RGBA.
+///
+/// The image and the rasterizer's own buffers take their memory at once, and a failed
+/// allocation stops the process instead of returning an error. The page size comes from the
+/// file, so [`render_page`] refuses a larger image before it allocates one. The limit still
+/// allows a Letter or A4 page at 600 dpi.
+pub const MAX_PIXELS: u64 = 1 << 26;
+
+/// Why a page could not be drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RasterError {
+    /// The page has a negative size, or a side longer than 32,768 pixels at this resolution.
+    PageSize,
+    /// The page image would have more than [`MAX_PIXELS`] pixels at this resolution.
+    TooManyPixels {
+        /// Width in pixels.
+        width: u32,
+        /// Height in pixels.
+        height: u32,
+    },
+    /// A glyph run names a font that the font database does not hold.
+    UnknownFont(FontId),
+    /// A glyph run names a glyph that its font does not have, as the PDF output's error of
+    /// the same name.
+    UnknownGlyph {
+        /// The font of the run.
+        font: FontId,
+        /// The glyph ID.
+        glyph: u32,
+    },
+}
+
+impl fmt::Display for RasterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PageSize => f.write_str("the page size cannot be drawn"),
+            Self::TooManyPixels { width, height } => write!(
+                f,
+                "the page image would be {width} by {height} pixels, which is more than \
+                 {MAX_PIXELS} pixels"
+            ),
+            Self::UnknownFont(id) => write!(f, "the font database has no font {}", id.index()),
+            Self::UnknownGlyph { font, glyph } => {
+                write!(f, "font {} has no glyph {glyph}", font.index())
+            }
+        }
+    }
+}
+
+impl std::error::Error for RasterError {}
+
+/// What the raster left out of a page, and went on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Warning {
+    /// An image that would show on the page and is left out: its format, and why.
+    ImageSkipped {
+        /// The image's format.
+        format: ImageFormat,
+        /// Why the page image leaves it out.
+        fault: ImageFault,
+    },
+    /// A glyph that its font has but gives no outline of, left out of the page image: its
+    /// font, the glyph ID and why. It comes once for each font and glyph of a page.
+    GlyphSkipped {
+        /// The font of the run.
+        font: FontId,
+        /// The glyph ID.
+        glyph: u32,
+        /// Why the font gives no outline: it has no table of outlines, or the glyph's outline
+        /// does not read.
+        cause: OutlineError,
+    },
+}
+
+impl Warning {
+    /// The warning's kind, a short name that stays the same across versions, for a caller
+    /// that counts warnings.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::ImageSkipped { .. } => "raster-image-skipped",
+            Self::GlyphSkipped { .. } => "raster-glyph-skipped",
+        }
+    }
+}
+
+impl fmt::Display for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ImageSkipped { format, fault } => {
+                write!(
+                    f,
+                    "an image in {format} format is left out of the page image: {fault}"
+                )
+            }
+            Self::GlyphSkipped { font, glyph, cause } => write!(
+                f,
+                "glyph {glyph} of font {} is left out of the page image: {cause}",
+                font.index()
+            ),
+        }
+    }
+}
+
+/// The warnings of a drawn page.
+pub type Warnings = f_office_warnings::Warnings<Warning>;
+
+/// A drawn page with its warnings.
+pub type Warned<T> = f_office_warnings::Warned<T, Warning>;
+
+/// A rectangular viewport tile on a rasterized page, in whole pixels at the requested DPI.
+///
+/// Used with [`render_region`] to draw only the visible portion of a page (for example, on mobile
+/// displays or high-zoom viewers) with constant memory proportional to `width * height` rather
+/// than the full page size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelRegion {
+    /// Horizontal offset from the page's left edge, in pixels.
+    pub x: u32,
+    /// Vertical offset from the page's top edge, in pixels.
+    pub y: u32,
+    /// Tile width, in pixels.
+    pub width: u32,
+    /// Tile height, in pixels.
+    pub height: u32,
+}
+
+/// Draws one page at `dpi` pixels per inch, on a white background, and returns it with the
+/// warnings of the images and glyphs that it left out.
+///
+/// Each side of the image has the page's length in pixels, rounded down. Items paint in order.
+/// Glyphs are filled from their unhinted outlines, and rectangles and paths are filled with the
+/// same anti-aliasing.
+///
+/// # Errors
+///
+/// Returns an error when the page size cannot be drawn, when the image would have more than
+/// [`MAX_PIXELS`] pixels, or when a glyph run names a font that `fonts` does not hold or a
+/// glyph that its font does not have.
+pub fn render_page(page: &Page, fonts: &FontDb, dpi: u32) -> Result<Warned<Pixmap>, RasterError> {
+    let (width, height) = sides(page, dpi)?;
+    check_pixels(width, height)?;
+    let mut painter = Painter::new(width, height, fonts, dpi);
+    page.replay(&mut painter)?;
+    Ok(painter.finish())
+}
+
+/// Draws only the rectangular pixel tile `region` of `page` at `dpi` pixels per inch, on a white
+/// background, and returns it with the warnings of the images and glyphs that touch the tile.
+///
+/// Pixels inside the returned tile match the corresponding pixels of [`render_page`], while
+/// off-tile images are never decoded and memory scales with `region.width * region.height`
+/// rather than the full page area.
+///
+/// # Errors
+///
+/// Returns an error when the tile dimensions exceed `32,768` pixels on a side or [`MAX_PIXELS`]
+/// pixels in area, when `dpi` is zero or the page size is invalid, or when a glyph run names a
+/// missing font or glyph.
+pub fn render_region(
+    page: &Page,
+    fonts: &FontDb,
+    region: PixelRegion,
+    dpi: u32,
+) -> Result<Warned<Pixmap>, RasterError> {
+    if page.width().units() < 0 || page.height().units() < 0 {
+        return Err(RasterError::PageSize);
+    }
+    let width = u16::try_from(region.width)
+        .ok()
+        .filter(|&w| w <= MAX_SIDE)
+        .ok_or(RasterError::PageSize)?;
+    let height = u16::try_from(region.height)
+        .ok()
+        .filter(|&h| h <= MAX_SIDE)
+        .ok_or(RasterError::PageSize)?;
+    check_pixels(width, height)?;
+    let mut painter = Painter::for_region(width, height, fonts, dpi, (region.x, region.y));
+    page.replay(&mut painter)?;
+    Ok(painter.finish())
+}
+
+/// Returns the width and height in pixels of the image that [`render_page`] draws for `page`
+/// at `dpi` pixels per inch, without drawing it. A size of more than [`MAX_PIXELS`] pixels is
+/// given too, though [`render_page`] refuses to draw it.
+///
+/// # Errors
+///
+/// Returns an error when the page size cannot be drawn.
+pub fn page_size(page: &Page, dpi: u32) -> Result<(u32, u32), RasterError> {
+    let (width, height) = sides(page, dpi)?;
+    Ok((width.into(), height.into()))
+}
+
+fn sides(page: &Page, dpi: u32) -> Result<(u16, u16), RasterError> {
+    Ok((
+        page_pixels(page.width(), dpi)?,
+        page_pixels(page.height(), dpi)?,
+    ))
+}
+
+/// Refuses an image of more than [`MAX_PIXELS`] pixels.
+pub(crate) fn check_pixels(width: u16, height: u16) -> Result<(), RasterError> {
+    let (width, height) = (u32::from(width), u32::from(height));
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(RasterError::TooManyPixels { width, height });
+    }
+    Ok(())
+}
+
+/// Returns a page length in whole pixels, rounded down, as PDF rasterizers such as hayro do.
+fn page_pixels(length: Length, dpi: u32) -> Result<u16, RasterError> {
+    let units = u64::try_from(length.units()).map_err(|_| RasterError::PageSize)?;
+    let scaled = units
+        .checked_mul(u64::from(dpi))
+        .ok_or(RasterError::PageSize)?;
+    u16::try_from(scaled / UNITS_PER_INCH)
+        .ok()
+        .filter(|&pixels| pixels <= MAX_SIDE)
+        .ok_or(RasterError::PageSize)
+}
+
+/// The use of an image that one scaled pixmap serves: the address and length of the shared
+/// data; the format that the image says the data has, its color conversion, its conversion of
+/// inks and its opacity, which the decode applies; and the size in pixels that the pixels are
+/// scaled down to.
+type ImageUse = (
+    usize,
+    usize,
+    ImageFormat,
+    ImageColor,
+    InkConversion,
+    Opacity,
+    (u32, u32),
+);
+
+/// The scaled pixmap of one use of an image, or why the image is left out, with the image's
+/// data, which the entry holds so that no other data takes its address while the painter
+/// lives, and so no two images share a key.
+type Scaled = (Arc<[u8]>, Result<Arc<vello_cpu::Pixmap>, ImageFault>);
+
+/// Draws the items of one page.
+struct Painter<'a> {
+    context: RenderContext,
+    fonts: &'a FontDb,
+    dpi: f64,
+    /// Top-left pixel offset of the target tile on the page (`(0.0, 0.0)` for full-page renders).
+    origin: (f64, f64),
+    /// Glyph outlines in font units, by font and glyph ID.
+    outlines: HashMap<(FontId, u32), BezPath>,
+    /// The scaled pixmap of each use of an image, or why the image is left out. The context
+    /// holds the pixmap of each image paint until it draws the page, so the page holds each
+    /// pixmap once here, in place of once for each item that draws it; the decoded pixels at
+    /// full size are not kept.
+    pixmaps: HashMap<ImageUse, Scaled>,
+    /// The group clips that hold the item being drawn, from the outermost.
+    clips: Vec<AppliedClip>,
+    warnings: Warnings,
+}
+
+/// How a group clip is applied while its items are drawn.
+enum AppliedClip {
+    /// An axis-aligned rectangle in pixels, by which each item is cut, so that a pixel at its
+    /// edge gets the coverage of the overlap ([`rect_clip`]).
+    Rect(kurbo::Rect),
+    /// Any other outline, pushed on the context as a mask.
+    Mask,
+}
+
+impl<'a> Painter<'a> {
+    fn new(width: u16, height: u16, fonts: &'a FontDb, dpi: u32) -> Self {
+        Self {
+            context: RenderContext::new(width, height),
+            fonts,
+            dpi: f64::from(dpi),
+            origin: (0.0, 0.0),
+            outlines: HashMap::new(),
+            pixmaps: HashMap::new(),
+            clips: Vec::new(),
+            warnings: Warnings::new(),
+        }
+    }
+
+    fn for_region(
+        width: u16,
+        height: u16,
+        fonts: &'a FontDb,
+        dpi: u32,
+        origin: (u32, u32),
+    ) -> Self {
+        let viewport = kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+        Self {
+            context: RenderContext::new(width, height),
+            fonts,
+            dpi: f64::from(dpi),
+            origin: (f64::from(origin.0), f64::from(origin.1)),
+            outlines: HashMap::new(),
+            pixmaps: HashMap::new(),
+            clips: vec![AppliedClip::Rect(viewport)],
+            warnings: Warnings::new(),
+        }
+    }
+
+    /// The overlap of the rectangle clips that hold the item being drawn, or `None` when none
+    /// holds it.
+    fn rect_clip(&self) -> Option<kurbo::Rect> {
+        self.clips
+            .iter()
+            .filter_map(|clip| match clip {
+                AppliedClip::Rect(rect) => Some(*rect),
+                AppliedClip::Mask => None,
+            })
+            .reduce(|overlap, rect| overlap.intersect(rect))
+    }
+
+    /// Converts a length to pixels, as `units * dpi / (25,400 * 72)`.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "page coordinates stay far below 2^53 half-EMUs, so the conversion is exact"
+    )]
+    fn pixels(&self, length: Length) -> f64 {
+        length.units() as f64 * self.dpi / UNITS_PER_INCH as f64
+    }
+
+    /// Draws an image scaled to its rectangle, inside its clip. The image is first scaled down
+    /// to about the size that it covers in pixels, and then sampled with bilinear filtering.
+    /// An image without area, or whose clip leaves no area, shows nothing and is left out; one
+    /// that does not decode is left out with a warning.
+    fn draw_image(&mut self, item: &ImageItem) {
+        if item.width.units() <= 0 || item.height.units() <= 0 {
+            return;
+        }
+        let bounds = self.pixel_rect(item.x, item.y, item.width, item.height);
+        if let Some(turn) = item.turn {
+            self.draw_turned_image(item, bounds, turned_about(turn, bounds.center()));
+            return;
+        }
+        let area = item.clip.map_or(bounds, |clip| {
+            bounds.intersect(self.pixel_rect(clip.x, clip.y, clip.width, clip.height))
+        });
+        let area = self.rect_clip().map_or(area, |rect| area.intersect(rect));
+        // Nothing shows, so the image need not be decoded.
+        if area.is_zero_area() {
+            return;
+        }
+        if !self.set_image_paint(&item.image, bounds, None) {
+            return;
+        }
+        self.context.fill_rect(&area);
+        self.context.reset_paint_transform();
+    }
+
+    /// Draws an image whose upright rectangle in pixels is `bounds`, turned by `turn`, inside
+    /// its clip and the rectangle clips that hold it: the turned rectangle is filled with the
+    /// image under the same turn, with the overlap of the clips as a mask.
+    fn draw_turned_image(&mut self, item: &ImageItem, bounds: kurbo::Rect, turn: Affine) {
+        let own = item
+            .clip
+            .map(|clip| self.pixel_rect(clip.x, clip.y, clip.width, clip.height));
+        let clip = match (own, self.rect_clip()) {
+            (Some(own), Some(rect)) => Some(own.intersect(rect)),
+            (own, rect) => own.or(rect),
+        };
+        let shape = turn.transform_rect_bbox(bounds);
+        if clip
+            .map_or(shape, |clip| shape.intersect(clip))
+            .is_zero_area()
+        {
+            return;
+        }
+        if !self.set_image_paint(&item.image, bounds, Some(turn)) {
+            return;
+        }
+        self.context.set_fill_rule(Fill::NonZero);
+        if let Some(clip) = clip {
+            self.context.push_clip_path(&clip.to_path(PATH_TOLERANCE));
+        }
+        self.context
+            .fill_path(&(turn * bounds.to_path(PATH_TOLERANCE)));
+        if clip.is_some() {
+            self.context.pop_clip();
+        }
+        self.context.reset_paint_transform();
+    }
+
+    /// Makes `image` the paint, decoded and scaled down to about the size of its upright
+    /// rectangle in pixels, `bounds`, and placed on it, under `turn` when it has one. Gives
+    /// false, with the warning of [`Self::pixmap`], when the image is left out.
+    fn set_image_paint(
+        &mut self,
+        image: &Image,
+        bounds: kurbo::Rect,
+        turn: Option<Affine>,
+    ) -> bool {
+        let Some(pixmap) = self.pixmap(image, bounds) else {
+            return false;
+        };
+        let scale_x = bounds.width() / f64::from(pixmap.width());
+        let scale_y = bounds.height() / f64::from(pixmap.height());
+        let place = Affine::new([scale_x, 0.0, 0.0, scale_y, bounds.x0, bounds.y0]);
+        self.context.set_transform(Affine::IDENTITY);
+        self.context
+            .set_paint_transform(turn.map_or(place, |turn| turn * place));
+        self.context.set_paint(vello_cpu::Image {
+            image: ImageSource::Pixmap(pixmap),
+            sampler: ImageSampler::default(),
+        });
+        true
+    }
+
+    /// Decodes an image and scales it down to about the size of its rectangle in pixels,
+    /// `bounds`, or warns that it is left out. Another use of the same image at the same size
+    /// on the page takes the same pixmap, and another use of an image that is left out warns
+    /// again, so the warnings count each use.
+    fn pixmap(&mut self, image: &Image, bounds: kurbo::Rect) -> Option<Arc<vello_cpu::Pixmap>> {
+        let size = (whole_pixels(bounds.width()), whole_pixels(bounds.height()));
+        let key = (
+            image.data.as_ptr().addr(),
+            image.data.len(),
+            image.format,
+            image.color.clone(),
+            image.inks,
+            image.opacity,
+            size,
+        );
+        let (_, scaled) = self.pixmaps.entry(key).or_insert_with(|| {
+            let scaled = picture::decode(image)
+                .and_then(|pixels| picture::pixmap(pixels, size))
+                .map(Arc::new);
+            (Arc::clone(&image.data), scaled)
+        });
+        match scaled {
+            Ok(pixmap) => Some(Arc::clone(pixmap)),
+            Err(fault) => {
+                let (format, fault) = (image.format, *fault);
+                self.warnings.push(Warning::ImageSkipped { format, fault });
+                None
+            }
+        }
+    }
+
+    /// The rectangle in target-tile pixels with its sides in increasing order.
+    fn pixel_rect(&self, x: Length, y: Length, width: Length, height: Length) -> kurbo::Rect {
+        let (x, y) = (
+            self.pixels(x) - self.origin.0,
+            self.pixels(y) - self.origin.1,
+        );
+        kurbo::Rect::new(x, y, x + self.pixels(width), y + self.pixels(height)).abs()
+    }
+
+    /// Fills a path whose points are converted to pixels, so that the rasterizer flattens its
+    /// curves at the pixel scale, as it does for glyphs. Inside rectangle clips, the path is
+    /// first cut by their overlap, unless the overlap [`holds`] it. A path that
+    /// [`paint::path_shows`] does not pass paints nothing, as in a PDF that the writer makes.
+    fn fill_path(&mut self, item: &PathItem) {
+        if !paint::path_shows(&item.commands) {
+            return;
+        }
+        let path = page_path(&item.commands, self.origin, |length| self.pixels(length));
+        let path = match self.rect_clip() {
+            Some(rect) if !holds(rect, path.bounding_box(), self.pixels(CLIP_ROOM)) => {
+                rect_clip::cut_to_rect(&path, rect, self.context.render_settings().level)
+            }
+            _ => path,
+        };
+        self.context.set_transform(Affine::IDENTITY);
+        self.context.set_fill_rule(fill_rule(item.fill_rule));
+        self.context.set_paint(color(item.color));
+        self.context.fill_path(&path);
+    }
+
+    /// Fills a path with an axial gradient, cut as a filled path is ([`Self::fill_path`]). The
+    /// color of each pixel that the path's box covers on the page is the gradient's color at
+    /// the pixel's centre ([`gradient_pixels`]), and the path is filled with those pixels as an
+    /// image placed on them, so that a pixel inside the path takes its own color and a pixel on
+    /// the path's edge its color with the coverage of the edge.
+    fn fill_gradient(&mut self, item: &GradientItem) {
+        if !paint::path_shows(&item.commands) {
+            return;
+        }
+        let path = page_path(&item.commands, self.origin, |length| self.pixels(length));
+        let path = match self.rect_clip() {
+            Some(rect) if !holds(rect, path.bounding_box(), self.pixels(CLIP_ROOM)) => {
+                rect_clip::cut_to_rect(&path, rect, self.context.render_settings().level)
+            }
+            _ => path,
+        };
+        let page = kurbo::Rect::new(
+            0.0,
+            0.0,
+            f64::from(self.context.width()),
+            f64::from(self.context.height()),
+        );
+        let covered = path.bounding_box().intersect(page);
+        if covered.is_zero_area() {
+            return;
+        }
+        let covered = covered.expand();
+        let axis = (
+            kurbo::Point::new(
+                self.pixels(item.start.x) - self.origin.0,
+                self.pixels(item.start.y) - self.origin.1,
+            ),
+            kurbo::Point::new(
+                self.pixels(item.end.x) - self.origin.0,
+                self.pixels(item.end.y) - self.origin.1,
+            ),
+        );
+        let Some(pixmap) = gradient_pixels(item, axis, covered) else {
+            return;
+        };
+        self.context.set_transform(Affine::IDENTITY);
+        self.context
+            .set_paint_transform(Affine::translate((covered.x0, covered.y0)));
+        self.context.set_paint(vello_cpu::Image {
+            image: ImageSource::Pixmap(Arc::new(pixmap)),
+            sampler: ImageSampler {
+                quality: ImageQuality::Low,
+                ..ImageSampler::default()
+            },
+        });
+        self.context.set_fill_rule(fill_rule(item.fill_rule));
+        self.context.fill_path(&path);
+        self.context.reset_paint_transform();
+    }
+
+    /// Fills a rectangle inside the rectangle clips that hold it. A rectangle that
+    /// [`paint::fill_shows`] does not pass paints nothing, as in a PDF that the writer makes.
+    fn fill_rect(&mut self, rect: &Rect) {
+        if !paint::fill_shows(rect.width, rect.height) {
+            return;
+        }
+        let area = self.pixel_rect(rect.x, rect.y, rect.width, rect.height);
+        let area = self.rect_clip().map_or(area, |clip| area.intersect(clip));
+        if area.is_zero_area() {
+            return;
+        }
+        self.context.set_transform(Affine::IDENTITY);
+        self.context.set_paint(color(rect.color));
+        self.context.fill_rect(&area);
+    }
+
+    /// Fills the glyphs of a run, and strokes their outlines when the run has a line along
+    /// them. Inside rectangle clips, whose overlap is `clip`, the outline of a glyph that the
+    /// overlap does not [`hold`](holds) is cut by it before the scan, as a filled path is, so
+    /// that a pixel on the clip's edge gets the coverage of the overlap; a glyph wholly outside
+    /// it is left out. The line along the outlines is not cut: when the overlap does not hold
+    /// every glyph, it is the line's mask, and else the line is drawn whole, as the glyphs are.
+    fn fill_glyphs(
+        &mut self,
+        run: &GlyphRun,
+        clip: Option<kurbo::Rect>,
+    ) -> Result<(), RasterError> {
+        if run.size == Length::ZERO {
+            return Ok(());
+        }
+        let metrics = self
+            .fonts
+            .metrics(run.font)
+            .ok_or(RasterError::UnknownFont(run.font))?;
+        let scale = self.pixels(run.size) / f64::from(metrics.units_per_em);
+        let level = self.context.render_settings().level;
+        let room = self.pixels(CLIP_ROOM);
+        self.context.set_fill_rule(Fill::NonZero);
+        self.context.set_paint(color(run.color));
+        let mut held = true;
+        self.glyph_paths(
+            run,
+            (scale, GlyphPoints::OnHalfEmus),
+            |context, outline, transform| {
+                let Some(rect) = clip else {
+                    context.set_transform(transform);
+                    context.fill_path(outline);
+                    return;
+                };
+                // A glyph without an outline, such as a space, has no box to hold.
+                if outline.elements().is_empty() {
+                    return;
+                }
+                let path = transform * outline.clone();
+                let bounds = path.bounding_box();
+                if holds(rect, bounds, room) {
+                    context.set_transform(transform);
+                    context.fill_path(outline);
+                    return;
+                }
+                held = false;
+                if !rect.intersect(bounds).is_zero_area() {
+                    context.set_transform(Affine::IDENTITY);
+                    context.fill_path(&rect_clip::cut_to_rect(&path, rect, level));
+                }
+            },
+        )?;
+        let mask = clip.filter(|_| !held);
+        // The line along the outlines goes over the fill of every glyph in the run. Its width
+        // is in pixels, and the glyph transform scales it, so it is given in font units.
+        if let Some(line) = run.outline.filter(|line| line.width > Length::ZERO) {
+            let width = self.pixels(line.width) / scale;
+            let stroke = match line.join {
+                Join::Round => kurbo::Stroke::new(width).with_join(kurbo::Join::Round),
+                Join::Miter => kurbo::Stroke::new(width)
+                    .with_join(kurbo::Join::Miter)
+                    .with_miter_limit(MITER_LIMIT),
+            };
+            if let Some(rect) = mask {
+                self.context.set_transform(Affine::IDENTITY);
+                self.context.push_clip_path(&rect.to_path(PATH_TOLERANCE));
+            }
+            self.context.set_stroke(stroke);
+            self.context.set_paint(color(line.color));
+            let stroked = self.glyph_paths(
+                run,
+                (scale, GlyphPoints::InFontUnits),
+                |context, outline, transform| {
+                    context.set_transform(transform);
+                    context.stroke_path(outline);
+                },
+            );
+            if mask.is_some() {
+                self.context.pop_clip();
+            }
+            stroked?;
+        }
+        Ok(())
+    }
+
+    /// Calls `paint` with the outline of each glyph of a run, in font units, and the transform
+    /// that puts it on the page in pixels. A glyph whose font gives no outline of it, because the font has no table of
+    /// outlines or the glyph's outline does not read, is left out with a warning, once for each
+    /// font and glyph, as an image that does not decode is: the rest of the page is drawn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RasterError::UnknownGlyph`] for a glyph that the run's font does not have, as
+    /// the PDF output does, so that both outputs give one answer for one display list.
+    fn glyph_paths(
+        &mut self,
+        run: &GlyphRun,
+        (scale, points): (f64, GlyphPoints),
+        mut paint: impl FnMut(&mut RenderContext, &BezPath, Affine),
+    ) -> Result<(), RasterError> {
+        let per_unit = self.pixels(Length::from_units(1));
+        let mut placed = BezPath::new();
+        for glyph in &run.glyphs {
+            let origin = (self.pixels(glyph.x), self.pixels(glyph.y));
+            let fonts = self.fonts;
+            let outline = match self.outlines.entry((run.font, glyph.id)) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => {
+                    let commands = match fonts.outline(run.font, glyph.id) {
+                        Ok(commands) => commands,
+                        Err(OutlineError::UnknownFont) => {
+                            return Err(RasterError::UnknownFont(run.font));
+                        }
+                        Err(OutlineError::UnknownGlyph) => {
+                            return Err(RasterError::UnknownGlyph {
+                                font: run.font,
+                                glyph: glyph.id,
+                            });
+                        }
+                        Err(cause) => {
+                            self.warnings.push(Warning::GlyphSkipped {
+                                font: run.font,
+                                glyph: glyph.id,
+                                cause,
+                            });
+                            Vec::new()
+                        }
+                    };
+                    new.insert(outline_path(&commands))
+                }
+            };
+            // Font units grow upwards and pixels grow downwards, so y flips. A turned run
+            // turns each glyph about its origin.
+            let [xx, yx, xy, yy] = turn_of(run);
+            let transform = Affine::new([
+                xx * scale,
+                yx * scale,
+                -xy * scale,
+                -yy * scale,
+                origin.0,
+                origin.1,
+            ]);
+            let tile_shift = Affine::translate((-self.origin.0, -self.origin.1));
+            match points {
+                GlyphPoints::InFontUnits => {
+                    paint(&mut self.context, outline, tile_shift * transform);
+                }
+                GlyphPoints::OnHalfEmus => {
+                    // Each point of the outline on the page, at the nearest half-EMU.
+                    let to_units = Affine::scale(1.0 / per_unit) * transform;
+                    placed.truncate(0);
+                    placed.extend(outline.elements().iter().map(|element| {
+                        let mut element = to_units * *element;
+                        for point in element_points(&mut element) {
+                            *point = kurbo::Point::new(point.x.round(), point.y.round());
+                        }
+                        element
+                    }));
+                    paint(
+                        &mut self.context,
+                        &placed,
+                        tile_shift * Affine::scale(per_unit),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Warned<Pixmap> {
+        self.context.flush();
+        let (width, height) = (self.context.width(), self.context.height());
+        let mut target = vello_cpu::Pixmap::new(width, height);
+        // The default render mode is the u8 pipeline, the only one that this crate enables.
+        let settings = RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..RasterizerSettings::default()
+        };
+        self.context
+            .render_with(&mut target, &mut Resources::new(), settings);
+        Warned::new(Pixmap::drawn(target), self.warnings)
+    }
+}
+
+/// The painter draws a page's items as [`Page::replay`] gives them: a glyph run whose font the
+/// database lacks, or that names a glyph that its font does not have, stops the page, and an
+/// image that does not decode or a glyph whose outline the font cannot give is left out with a
+/// warning.
+impl PageSink for Painter<'_> {
+    type Error = RasterError;
+
+    /// Inside rectangle clips, glyph outlines are cut by their overlap, as filled paths are.
+    fn glyphs(&mut self, run: &GlyphRun) -> Result<(), RasterError> {
+        let clip = self.rect_clip();
+        self.fill_glyphs(run, clip)
+    }
+
+    fn rect(&mut self, rect: &Rect) -> Result<(), RasterError> {
+        self.fill_rect(rect);
+        Ok(())
+    }
+
+    fn path(&mut self, path: &PathItem) -> Result<(), RasterError> {
+        self.fill_path(path);
+        Ok(())
+    }
+
+    fn gradient(&mut self, gradient: &GradientItem) -> Result<(), RasterError> {
+        self.fill_gradient(gradient);
+        Ok(())
+    }
+
+    fn image(&mut self, image: &ImageItem) -> Result<(), RasterError> {
+        self.draw_image(image);
+        Ok(())
+    }
+
+    /// A clip that is an axis-aligned rectangle in pixels cuts the items that it holds; any
+    /// other clip is a mask.
+    fn clip_start(&mut self, clip: &paint::GroupClip) -> Result<(), RasterError> {
+        let path = page_path(&clip.commands, self.origin, |length| self.pixels(length));
+        if let Some(rect) = rect_clip::axis_rect(&path) {
+            self.clips.push(AppliedClip::Rect(rect));
+            return Ok(());
+        }
+        // The context maps the clip by its transform, which a glyph run leaves at its last
+        // glyph's; the path is in pixels already.
+        self.context.set_transform(Affine::IDENTITY);
+        self.context.set_fill_rule(fill_rule(clip.fill_rule));
+        self.context.push_clip_path(&path);
+        self.clips.push(AppliedClip::Mask);
+        Ok(())
+    }
+
+    fn clip_end(&mut self) -> Result<(), RasterError> {
+        if let Some(AppliedClip::Mask) = self.clips.pop() {
+            self.context.pop_clip();
+        }
+        Ok(())
+    }
+}
+
+/// The tolerance in pixels of a path made from a shape. Rectangles, the only shapes made here,
+/// are straight lines and come out exact.
+const PATH_TOLERANCE: f64 = 0.1;
+
+/// The map in pixels that turns a point about `centre` by `turn`.
+fn turned_about(turn: paint::Turn, centre: kurbo::Point) -> Affine {
+    let [xx, yx, xy, yy] = fractions(turn);
+    Affine::translate(centre.to_vec2())
+        * Affine::new([xx, yx, xy, yy, 0.0, 0.0])
+        * Affine::translate(-centre.to_vec2())
+}
+
+/// The number of whole pixels that a length in pixels covers at least partly, at least 1 and at
+/// most `u32::MAX`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is rounded up and clamped inside u32"
+)]
+fn whole_pixels(length: f64) -> u32 {
+    length.ceil().clamp(1.0, f64::from(u32::MAX)) as u32
+}
+
+/// The opaque pixels of `gradient` in the whole pixels of `covered`, a rectangle on the page in
+/// pixels whose sides lie on whole pixels: each takes the gradient's color at the place on the
+/// axis, which runs from `axis.0` to `axis.1` in pixels, of the projection of the pixel's
+/// centre, measured in millionths of the axis and rounded to the nearest one. An axis without
+/// length gives each pixel the color at the axis's start. `None` when `covered` has more pixels
+/// than an image of one side may have.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the sides lie on whole pixels inside the page, and the place is clamped"
+)]
+fn gradient_pixels(
+    gradient: &GradientItem,
+    axis: (kurbo::Point, kurbo::Point),
+    covered: kurbo::Rect,
+) -> Option<vello_cpu::Pixmap> {
+    let width = u16::try_from(covered.width() as i64).ok()?;
+    let height = u16::try_from(covered.height() as i64).ok()?;
+    let along = axis.1 - axis.0;
+    let length_squared = along.hypot2();
+    let end = f64::from(GradientStop::END);
+    let mut data = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
+    for row in 0..height {
+        for column in 0..width {
+            let centre = kurbo::Point::new(
+                covered.x0 + f64::from(column) + 0.5,
+                covered.y0 + f64::from(row) + 0.5,
+            );
+            let fraction = if length_squared > 0.0 {
+                (centre - axis.0).dot(along) / length_squared
+            } else {
+                0.0
+            };
+            // Places far beyond the ends take the ends' colors, so the clamp changes nothing.
+            let place = (fraction * end).round().clamp(-end, 2.0 * end) as i64;
+            let color = gradient.color_at(place);
+            data.extend_from_slice(&[color.r, color.g, color.b, u8::MAX]);
+        }
+    }
+    let metadata = vello_cpu::PixelMetadata::new(ImageAlphaType::AlphaPremultiplied, false);
+    Some(vello_cpu::Pixmap::from_parts(data, width, height, metadata))
+}
+
+fn color(rgb: Rgb) -> AlphaColor<Srgb> {
+    AlphaColor::from_rgb8(rgb.r, rgb.g, rgb.b)
+}
+
+/// Whether the overlap of rectangle clips `rect` holds the box `bounds`, both in pixels, to
+/// within `room` pixels: an item that reaches less far past the overlap is drawn whole.
+fn holds(rect: kurbo::Rect, bounds: kurbo::Rect, room: f64) -> bool {
+    rect.inflate(room, room).contains_rect(bounds)
+}
+
+/// How [`Painter::glyph_paths`] gives a glyph's outline: in font units with the transform
+/// that puts it on the page, or on the page with each point at the nearest half-EMU, as a
+/// reader of a PDF puts the points of a glyph that it reads into a display list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlyphPoints {
+    /// In font units, for a line along the outline, whose width the transform scales.
+    InFontUnits,
+    /// On the page, each point at the nearest half-EMU, for the fill.
+    OnHalfEmus,
+}
+
+/// The points of a path element: its end point and its control points.
+fn element_points(element: &mut kurbo::PathEl) -> impl Iterator<Item = &mut kurbo::Point> {
+    let points = match element {
+        kurbo::PathEl::MoveTo(a) | kurbo::PathEl::LineTo(a) => [Some(a), None, None],
+        kurbo::PathEl::QuadTo(a, b) => [Some(a), Some(b), None],
+        kurbo::PathEl::CurveTo(a, b, c) => [Some(a), Some(b), Some(c)],
+        kurbo::PathEl::ClosePath => [None, None, None],
+    };
+    points.into_iter().flatten()
+}
+
+/// Converts outline commands to a path, keeping their units.
+fn outline_path(commands: &[PathCommand]) -> BezPath {
+    let mut path = BezPath::new();
+    for command in commands {
+        match *command {
+            PathCommand::MoveTo(p) => path.move_to(point(p)),
+            PathCommand::LineTo(p) => path.line_to(point(p)),
+            PathCommand::QuadTo(c, p) => path.quad_to(point(c), point(p)),
+            PathCommand::CubicTo(c0, c1, p) => path.curve_to(point(c0), point(c1), point(p)),
+            PathCommand::Close => path.close_path(),
+        }
+    }
+    path
+}
+
+fn point(p: Point) -> kurbo::Point {
+    kurbo::Point::new(f64::from(p.x), f64::from(p.y))
+}
+
+/// Converts the commands of a display list path to a path in pixels, as the commands that the
+/// PDF writer writes ([`paint::fill_commands`]). A cubic curve that is a raised quadratic curve,
+/// within the whole units to which `fill_commands` rounds its control points, is drawn as that
+/// quadratic curve ([`raised_quadratic`]): the raster flattens a cubic curve in other steps than
+/// a quadratic one, so a quadratic curve of the display list and its cubic curve in a PDF are
+/// then drawn alike, and as a quadratic curve, as the glyph outlines of a font are.
+fn page_path(
+    commands: &[paint::PathCommand],
+    origin: (f64, f64),
+    pixels: impl Fn(Length) -> f64,
+) -> BezPath {
+    use paint::PathCommand::{Close, CubicTo, LineTo, MoveTo, QuadTo};
+    let at = |p: paint::Point| kurbo::Point::new(pixels(p.x) - origin.0, pixels(p.y) - origin.1);
+    let mut path = BezPath::new();
+    let (mut current, mut start) = (None, None);
+    for command in &paint::fill_commands(commands) {
+        match *command {
+            MoveTo(p) => {
+                path.move_to(at(p));
+                (current, start) = (Some(p), Some(p));
+            }
+            LineTo(p) => {
+                path.line_to(at(p));
+                current = Some(p);
+            }
+            QuadTo(c, p) => {
+                path.quad_to(at(c), at(p));
+                current = Some(p);
+            }
+            CubicTo(c0, c1, p) => {
+                match current.and_then(|from| raised_quadratic(from, c0, c1, p)) {
+                    Some((x, y)) => {
+                        let quarter =
+                            |sum: i64, shift: f64| pixels(Length::from_units(sum)) / 4.0 - shift;
+                        path.quad_to(
+                            kurbo::Point::new(quarter(x, origin.0), quarter(y, origin.1)),
+                            at(p),
+                        );
+                    }
+                    None => path.curve_to(at(c0), at(c1), at(p)),
+                }
+                current = Some(p);
+            }
+            Close => {
+                path.close_path();
+                current = start;
+            }
+        }
+    }
+    path
+}
+
+/// For the cubic curve from `from` over `c0` and `c1` to `to`: four times the control point of
+/// the quadratic curve that it raises, in units across and down, when it raises one within the
+/// rounding of [`paint::fill_commands`]. A quadratic curve with the control point `q` raises to
+/// the control points `from + 2/3 (q - from)` and `to + 2/3 (q - to)`, so that `3 c0 - from` and
+/// `3 c1 - to` each give `2 q`; rounded to whole units, they lie at most 3 units apart.
+fn raised_quadratic(
+    from: paint::Point,
+    c0: paint::Point,
+    c1: paint::Point,
+    to: paint::Point,
+) -> Option<(i64, i64)> {
+    let twice = |end: Length, control: Length| 3 * control.units() - end.units();
+    let near = |a: i64, b: i64| (a - b).abs() <= RAISED_ROUNDING;
+    let (x0, x1) = (twice(from.x, c0.x), twice(to.x, c1.x));
+    let (y0, y1) = (twice(from.y, c0.y), twice(to.y, c1.y));
+    (near(x0, x1) && near(y0, y1)).then_some((x0 + x1, y0 + y1))
+}
+
+/// How far apart, in units, the two estimates of twice a raised quadratic curve's control point
+/// may lie: three times the two roundings of half a unit each.
+const RAISED_ROUNDING: i64 = 3;
+
+fn fill_rule(rule: paint::FillRule) -> Fill {
+    match rule {
+        paint::FillRule::NonZero => Fill::NonZero,
+        paint::FillRule::EvenOdd => Fill::EvenOdd,
+    }
+}
+
+/// The entries of a glyph run's turn as fractions, or those of an upright run.
+fn turn_of(run: &GlyphRun) -> [f64; 4] {
+    run.turn.map_or([1.0, 0.0, 0.0, 1.0], fractions)
+}
+
+/// The entries of a turn as fractions: xx, yx, xy and yy.
+fn fractions(turn: paint::Turn) -> [f64; 4] {
+    [turn.xx, turn.yx, turn.xy, turn.yy]
+        .map(|entry| f64::from(entry) / f64::from(paint::Turn::SCALE))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use f_office_fonts::{FontDb, PathCommand, Point};
+    use f_office_paint::{Image, ImageFault, ImageFormat, ImageItem};
+    use f_office_units::Length;
+    use vello_cpu::kurbo::{PathEl, Point as KurboPoint};
+
+    use super::{Painter, Warning, outline_path, page_path};
+
+    /// A use of `image` at `x` points from the page's left edge, at its top, with sides of
+    /// `side` points.
+    fn image_use(image: &Image, x: i64, side: i64) -> ImageItem {
+        let pt = |points| Length::from_points(points).unwrap();
+        ImageItem {
+            x: pt(x),
+            y: Length::ZERO,
+            width: pt(side),
+            height: pt(side),
+            clip: None,
+            turn: None,
+            image: image.clone(),
+        }
+    }
+
+    /// `image` with the same bytes in data of its own.
+    fn copy_of(image: &Image) -> Image {
+        Image {
+            data: Arc::from(&image.data[..]),
+            ..image.clone()
+        }
+    }
+
+    #[test]
+    fn keeps_one_pixmap_for_each_use_of_an_image_and_warns_of_each_use_left_out() {
+        let fonts = FontDb::new();
+        let pixels = image::RgbaImage::from_fn(8, 8, |x, y| {
+            image::Rgba([
+                10,
+                u8::try_from(x * 30).unwrap(),
+                u8::try_from(y * 30).unwrap(),
+                255,
+            ])
+        });
+        let png = f_office_paint::testing::encoded(pixels, image::ImageFormat::Png).unwrap();
+        let broken = Image::new(b"\x89PNG\r\n\x1a\n".to_vec());
+        // At 72 pixels to the inch, a point is a pixel: two uses of the picture at 4 pixels,
+        // one at 6 pixels and two uses of the image that does not decode.
+        let uses = [
+            (&png, 0, 4),
+            (&png, 10, 4),
+            (&png, 20, 6),
+            (&broken, 30, 4),
+            (&broken, 40, 4),
+        ];
+        let mut painter = Painter::new(50, 10, &fonts, 72);
+        for &(image, x, side) in &uses {
+            painter.draw_image(&image_use(image, x, side));
+        }
+        assert_eq!(painter.pixmaps.len(), 3);
+        let drawn = painter.finish();
+        let warning = Warning::ImageSkipped {
+            format: ImageFormat::Png,
+            fault: ImageFault::Data,
+        };
+        assert_eq!(drawn.warnings.iter().collect::<Vec<_>>(), [(&warning, 2)]);
+        // Each use drawn from data of its own gives the same page and the same warnings. Each
+        // copy is dropped after its use, so the next copy can get its address: the painter
+        // holds the data of each entry, so the address stays the entry's own.
+        let mut alone = Painter::new(50, 10, &fonts, 72);
+        for &(image, x, side) in &uses {
+            alone.draw_image(&image_use(&copy_of(image), x, side));
+        }
+        assert_eq!(alone.pixmaps.len(), uses.len());
+        let alone = alone.finish();
+        assert_eq!(drawn.value, alone.value);
+        assert_eq!(drawn.warnings, alone.warnings);
+    }
+
+    #[test]
+    fn draws_a_quadratic_curve_and_its_cubic_curve_as_one_quadratic_curve() {
+        let p = |x: i64, y: i64| f_office_paint::Point {
+            x: Length::from_units(x),
+            y: Length::from_units(y),
+        };
+        let pixels = |length: Length| f64::from(i32::try_from(length.units()).unwrap()) / 100.0;
+        let quadratic = [
+            f_office_paint::PathCommand::MoveTo(p(1_000, 2_000)),
+            f_office_paint::PathCommand::QuadTo(p(4_001, 7_003), p(9_002, 2_005)),
+        ];
+        let raised = f_office_paint::fill_commands(&quadratic);
+        assert!(matches!(
+            raised[1],
+            f_office_paint::PathCommand::CubicTo(..)
+        ));
+        let drawn = page_path(&quadratic, (0.0, 0.0), pixels);
+        assert_eq!(drawn, page_path(&raised, (0.0, 0.0), pixels));
+        let [PathEl::MoveTo(_), PathEl::QuadTo(control, end)] = drawn.elements() else {
+            panic!("{drawn:?}");
+        };
+        assert!((control.x - 40.01).abs() < 0.01 && (control.y - 70.03).abs() < 0.01);
+        assert_eq!(*end, KurboPoint::new(90.02, 20.05));
+        // A cubic curve that raises no quadratic curve stays a cubic curve.
+        let cubic = [
+            f_office_paint::PathCommand::MoveTo(p(0, 0)),
+            f_office_paint::PathCommand::CubicTo(p(0, 3_000), p(3_000, 3_000), p(3_000, 0)),
+        ];
+        assert!(matches!(
+            page_path(&cubic, (0.0, 0.0), pixels).elements(),
+            [PathEl::MoveTo(_), PathEl::CurveTo(..)]
+        ));
+    }
+
+    #[test]
+    fn converts_every_outline_command() {
+        let p = |x, y| Point { x, y };
+        let k = |x, y| KurboPoint::new(x, y);
+        let path = outline_path(&[
+            PathCommand::MoveTo(p(1.0, 2.0)),
+            PathCommand::LineTo(p(3.0, 4.0)),
+            PathCommand::QuadTo(p(5.0, 6.0), p(7.0, 8.0)),
+            PathCommand::CubicTo(p(9.0, 10.0), p(11.0, 12.0), p(13.0, 14.5)),
+            PathCommand::Close,
+        ]);
+        assert_eq!(
+            path.elements(),
+            [
+                PathEl::MoveTo(k(1.0, 2.0)),
+                PathEl::LineTo(k(3.0, 4.0)),
+                PathEl::QuadTo(k(5.0, 6.0), k(7.0, 8.0)),
+                PathEl::CurveTo(k(9.0, 10.0), k(11.0, 12.0), k(13.0, 14.5)),
+                PathEl::ClosePath,
+            ]
+        );
+    }
+}

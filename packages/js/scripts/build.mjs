@@ -1,0 +1,129 @@
+#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import { mkdirSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+const pkgDir = path.resolve(scriptsDir, "..");
+const repoDir = path.resolve(pkgDir, "..", "..");
+const distWasmDir = path.join(pkgDir, "dist", "wasm");
+
+function run(cmd, args, opts = {}) {
+  execFileSync(cmd, args, { stdio: "inherit", cwd: repoDir, ...opts });
+}
+
+function hasCommand(cmd) {
+  try {
+    execFileSync(cmd, ["--version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+mkdirSync(distWasmDir, { recursive: true });
+
+// Use wasm-release when defined in Cargo.toml, otherwise fall back to release.
+const useWasmRelease = process.env.F_OFFICE_WASM_PROFILE !== "release";
+const profile = useWasmRelease ? "wasm-release" : "release";
+const rustflags = [process.env.RUSTFLAGS, "-C target-feature=+simd128"]
+  .filter(Boolean)
+  .join(" ");
+
+console.log(`Building f-office-wasm (profile=${profile})...`);
+try {
+  run(
+    "cargo",
+    [
+      "build",
+      "--profile",
+      profile,
+      "--target",
+      "wasm32-unknown-unknown",
+      "-p",
+      "f-office-wasm",
+    ],
+    { env: { ...process.env, RUSTFLAGS: rustflags } },
+  );
+} catch (err) {
+  if (profile === "wasm-release") {
+    console.warn("Falling back to --release profile (wasm-release not defined in workspace Cargo.toml).");
+    run(
+      "cargo",
+      [
+        "build",
+        "--release",
+        "--target",
+        "wasm32-unknown-unknown",
+        "-p",
+        "f-office-wasm",
+      ],
+      { env: { ...process.env, RUSTFLAGS: rustflags } },
+    );
+  } else {
+    throw err;
+  }
+}
+
+const rawWasm = path.join(
+  repoDir,
+  "target",
+  "wasm32-unknown-unknown",
+  profile,
+  "f_office_wasm.wasm",
+);
+const fallbackWasm = path.join(
+  repoDir,
+  "target",
+  "wasm32-unknown-unknown",
+  "release",
+  "f_office_wasm.wasm",
+);
+const builtWasm = (() => {
+  try {
+    statSync(rawWasm);
+    return rawWasm;
+  } catch {
+    return fallbackWasm;
+  }
+})();
+
+console.log("Running wasm-bindgen...");
+run("wasm-bindgen", [
+  "--target",
+  "web",
+  "--out-dir",
+  distWasmDir,
+  "--out-name",
+  "f_office_wasm",
+  builtWasm,
+]);
+
+const bgWasm = path.join(distWasmDir, "f_office_wasm_bg.wasm");
+const beforeBytes = statSync(bgWasm).size;
+
+if (hasCommand("wasm-opt")) {
+  console.log("Optimizing WASM with wasm-opt -Oz...");
+  run("wasm-opt", [
+    "-Oz",
+    "--enable-simd",
+    "--strip-debug",
+    "--strip-producers",
+    bgWasm,
+    "-o",
+    bgWasm,
+  ]);
+  const afterBytes = statSync(bgWasm).size;
+  console.log(
+    `WASM size: ${(beforeBytes / 1048576).toFixed(2)} MiB -> ${(afterBytes / 1048576).toFixed(2)} MiB`,
+  );
+} else {
+  console.warn(
+    `wasm-opt not found; leaving unoptimized WASM (${(beforeBytes / 1048576).toFixed(2)} MiB).`,
+  );
+}
+
+console.log("Compiling TypeScript wrapper...");
+run("npx", ["tsc", "-p", path.join(pkgDir, "tsconfig.json")], { cwd: pkgDir });
+console.log("Build complete.");

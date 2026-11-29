@@ -1,0 +1,394 @@
+//! Effect pictures. Word draws some parts of a page as one picture of pixels instead of paths,
+//! such as the plot area of a 3-D chart or the blurred shadow of a shape. A [`Picture`] holds
+//! what such a picture shows: its size in pixels and its [`Scene`]. The layout writes a picture into bytes
+//! ([`Picture::encode`]), which a display list carries as an image, and the outputs draw the
+//! bytes into pixels ([`draw`]). Each pixel takes 8 samples, and an edge pixel's alpha says how
+//! many of them the scene covers. The arithmetic uses only additions, multiplications and
+//! divisions of `f64` values, each rounded on its own, so the pixels are the same on every
+//! machine.
+
+mod bytes;
+mod pie;
+mod samples;
+mod shadow;
+mod trig;
+
+/// The units of an angle in one degree.
+pub(crate) const DEGREE: i64 = 60_000;
+
+/// The units of a share in one whole.
+pub(crate) const WHOLE: u32 = 100_000;
+
+/// The units of a [`PixelLength`] in one pixel.
+pub(crate) const SUBPIXELS: i64 = 1_024;
+
+/// An angle, a whole number of 60,000ths of a degree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Angle(i64);
+
+impl Angle {
+    /// The angle of `units` 60,000ths of a degree.
+    #[must_use]
+    pub const fn from_sixty_thousandths(units: i64) -> Self {
+        Self(units)
+    }
+}
+
+/// A share of a whole, such as a thickness or a margin: a whole number of 100,000ths, rounded
+/// down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Share(u32);
+
+impl Share {
+    /// The share `part` of `whole`, rounded down to a 100,000th, or `None` when `whole` is not
+    /// above 0, `part` is below 0 or the share is too large.
+    #[must_use]
+    pub fn ratio(part: i64, whole: i64) -> Option<Self> {
+        if whole <= 0 || part < 0 {
+            return None;
+        }
+        let units = i64::from(WHOLE).checked_mul(part)?.checked_div(whole)?;
+        u32::try_from(units).ok().map(Self)
+    }
+
+    /// The share in 100,000ths of the whole.
+    #[must_use]
+    pub const fn hundred_thousandths(self) -> u32 {
+        self.0
+    }
+}
+
+/// A length or a distance in a picture: a whole number of 1,024ths of a pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PixelLength(i64);
+
+impl PixelLength {
+    /// Zero pixels.
+    pub const ZERO: Self = Self(0);
+
+    /// The length of `part` over `whole` pixels, rounded to the nearest 1,024th, a half up, or
+    /// `None` when `whole` is not above 0 or the length is too large.
+    #[must_use]
+    pub fn ratio(part: i64, whole: i64) -> Option<Self> {
+        if whole <= 0 {
+            return None;
+        }
+        let (part, whole) = (i128::from(part), i128::from(whole));
+        let units = (part * i128::from(SUBPIXELS) * 2 + whole).div_euclid(whole * 2);
+        i64::try_from(units).ok().map(Self)
+    }
+}
+
+/// An effect picture: its size and what it shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    /// The picture's width in pixels.
+    pub width: u32,
+    /// The picture's height in pixels.
+    pub height: u32,
+    /// What the picture shows.
+    pub scene: Scene,
+}
+
+/// What an effect picture shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scene {
+    /// A 3-D pie.
+    Pie(Pie),
+    /// The shadow of a shape.
+    Shadow(Shadow),
+}
+
+/// A 3-D pie of radius 1 standing on its bottom face, seen in perspective from above at the
+/// tilt by a camera aimed at the bottom face's center, which lands at the picture's middle. The
+/// angle of view runs down the picture, and the camera stands as near as lets the whole pie fit
+/// inside the picture less the margin on each side. Each slice shows its top in its color and
+/// its outer wall and its cut faces in darker tones of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pie {
+    /// How far the view looks down onto the pie from its side: none shows the pie's side
+    /// alone, a quarter turn its top alone.
+    pub tilt: Angle,
+    /// The angle of view down the picture.
+    pub angle_of_view: Angle,
+    /// The pie's thickness as a share of its radius.
+    pub thickness: Share,
+    /// The room that the pie leaves at each side of the picture, as a share of the picture's
+    /// width or height.
+    pub margin: Share,
+    /// The slices.
+    pub slices: Vec<Slice>,
+}
+
+/// Where a point of a picture's scene lands in the picture: its shares of the picture's width
+/// and height, from the picture's top left corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PicturePoint {
+    /// The share of the picture's width from its left edge.
+    pub across: Share,
+    /// The share of the picture's height from its top edge.
+    pub down: Share,
+}
+
+/// One slice of a pie: where it starts, how wide it is and its color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slice {
+    /// Where the slice starts, clockwise from the pie's right, seen from above.
+    pub start: Angle,
+    /// How wide the slice is, clockwise.
+    pub swing: Angle,
+    /// The color of its top: red, green and blue.
+    pub color: [u8; 3],
+    /// How far the slice is pulled out along its bisector, as a percentage of its radius
+    /// (`c:explosion`); `0` for an unexploded slice.
+    pub explosion: u32,
+}
+
+/// The shadow of a shape or a picture: the places that any of its outlines or its picture mask
+/// covers, blurred by a Gaussian and painted in one color. Each pixel takes 8 samples, and a
+/// pixel's alpha before the blur is the mean cover across its samples. Every pixel has the color,
+/// and its alpha is the opacity times the blurred cover, rounded to the nearest level, a half up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shadow {
+    /// The outlines of the shape in the picture, such as its fill and its line.
+    pub outlines: Vec<Outline>,
+    /// An optional raster picture whose alpha channel casts a shadow alongside the outlines.
+    pub mask: Option<PictureMask>,
+    /// The standard deviation of the Gaussian blur, which reaches three times as far; none for
+    /// a sharp shadow.
+    pub blur: PixelLength,
+    /// The color: red, green and blue.
+    pub color: [u8; 3],
+    /// The opacity where the outlines or mask cover all of a pixel's samples, at most one whole.
+    pub opacity: Share,
+}
+
+/// The format of a raster file carried by a [`PictureMask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskFormat {
+    /// A PNG file.
+    Png,
+    /// A JPEG file.
+    Jpeg,
+    /// A GIF file.
+    Gif,
+    /// A BMP file.
+    Bmp,
+    /// A TIFF file.
+    Tiff,
+}
+
+/// Where the alpha of a [`PictureMask`] comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MaskSource {
+    /// Every pixel inside the picture's bounds is opaque before the picture's opacity multiplier.
+    Opaque,
+    /// The alpha channel of an encoded raster file, decoded when the effect picture draws.
+    Image {
+        /// The file's format.
+        format: MaskFormat,
+        /// The encoded file bytes.
+        data: Vec<u8>,
+    },
+}
+
+/// A raster picture whose alpha channel casts a shadow: its source, its own opacity multiplier,
+/// the affine frame of the whole uncropped picture in the shadow picture's pixels (`origin` is
+/// the top-left corner, `across` is the top-right corner, `down` is the bottom-left corner), and
+/// the visible crop bounds `[left, top, right, bottom]` as shares of the whole picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureMask {
+    /// Whether the picture is opaque inside its bounds or carries an encoded raster file.
+    pub source: MaskSource,
+    /// The picture's own opacity multiplier, at most one whole.
+    pub opacity: Share,
+    /// Where the whole picture's top-left corner `(0, 0)` lands in the shadow picture.
+    pub origin: Place,
+    /// Where the whole picture's top-right corner `(1, 0)` lands in the shadow picture.
+    pub across: Place,
+    /// Where the whole picture's bottom-left corner `(0, 1)` lands in the shadow picture.
+    pub down: Place,
+    /// The visible slice `[left, top, right, bottom]` in shares of the whole picture, each in
+    /// `0..=100_000`.
+    pub clip: [Share; 4],
+}
+
+/// The decoded 8-bit alpha channel of a raster picture, row by row from the top.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlphaChannel {
+    /// The width in pixels.
+    pub width: u32,
+    /// The height in pixels.
+    pub height: u32,
+    /// One alpha byte per pixel (`width * height` bytes).
+    pub alphas: Vec<u8>,
+}
+
+/// The contours of one filled part of a shape, such as its fill or the ring of its line, and
+/// the rule that decides which places they enclose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outline {
+    /// The contours, piece by piece. Each contour is closed, also without [`Segment::Close`].
+    pub segments: Vec<Segment>,
+    /// The rule that decides which places the contours enclose.
+    pub rule: FillRule,
+    /// The width of a round-join stroke along the contours that joins the fill; [`PixelLength::ZERO`]
+    /// for a filled outline alone.
+    pub stroke: PixelLength,
+}
+
+/// The rule that decides which places the contours of an [`Outline`] enclose, as PDF and SVG
+/// define them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillRule {
+    /// The places around which the contours wind a number of times other than zero.
+    NonZero,
+    /// The places that an odd number of contours surround.
+    EvenOdd,
+}
+
+/// One piece of a contour. A line or a curve starts where the piece before it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Segment {
+    /// Starts a new contour at a place.
+    MoveTo(Place),
+    /// A straight line to a place.
+    LineTo(Place),
+    /// A quadratic Bézier curve through a control place to an end place.
+    QuadTo(Place, Place),
+    /// A cubic Bézier curve through two control places to an end place.
+    CubicTo(Place, Place, Place),
+    /// A straight line back to the start of the contour, which ends it.
+    Close,
+}
+
+/// A place in a picture, from its top left corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// The distance from the left edge.
+    pub x: PixelLength,
+    /// The distance from the top edge.
+    pub y: PixelLength,
+}
+
+impl Picture {
+    /// The bytes of the picture, which [`draw`] reads.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        bytes::write(self)
+    }
+
+    /// Where the point of a pie's top face at `reach` of its radius from its center, in the
+    /// direction `angle` clockwise from the pie's right seen from above, lands in the picture.
+    /// `None` for a scene that is not a pie, a pie that fits the picture from no view, or a
+    /// point outside the picture.
+    #[must_use]
+    pub fn top_point(&self, angle: Angle, reach: Share) -> Option<PicturePoint> {
+        self.slice_top_point(angle, reach, 0)
+    }
+
+    /// Like [`Self::top_point`], for a slice pulled out by `explosion` percent of its radius along
+    /// `angle`.
+    #[must_use]
+    pub fn slice_top_point(
+        &self,
+        angle: Angle,
+        reach: Share,
+        explosion: u32,
+    ) -> Option<PicturePoint> {
+        match &self.scene {
+            Scene::Pie(pie) => {
+                pie::top_point((self.width, self.height), pie, angle, reach, explosion)
+            }
+            Scene::Shadow(_) => None,
+        }
+    }
+}
+
+/// The pixels of a drawn picture: straight RGBA with 8 bits a channel, row by row from the
+/// top.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rgba {
+    /// The width in pixels.
+    pub width: u32,
+    /// The height in pixels.
+    pub height: u32,
+    /// The pixels, 4 bytes each.
+    pub pixels: Vec<u8>,
+}
+
+/// Why a picture does not draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawError {
+    /// The bytes are not those of a picture.
+    Unreadable,
+    /// The picture's pixels need more bytes than the limit, or its shape more pieces.
+    Limit,
+    /// The picture has no pixels, its scene fits it from no view, or its blur is too wide.
+    Unfit,
+}
+
+impl std::fmt::Display for DrawError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unreadable => "the bytes are not those of an effect picture",
+            Self::Limit => "the picture's pixels need more bytes than the limit",
+            Self::Unfit => "the picture has no pixels, or its scene does not fit it",
+        })
+    }
+}
+
+impl std::error::Error for DrawError {}
+
+/// Draws the picture of `data`, the bytes of [`Picture::encode`], into its pixels, when they
+/// need at most `max_bytes`.
+///
+/// # Errors
+///
+/// [`DrawError::Unreadable`] for bytes that are not a picture, [`DrawError::Limit`] for a
+/// picture whose pixels need more than `max_bytes` or a shadow whose outlines make more than
+/// 65,536 straight pieces, and [`DrawError::Unfit`] for a picture without pixels, whose scene
+/// does not fit it, a shadow whose blur is wider than 4,096 pixels, or a shadow whose picture
+/// mask requires an image decoder (use [`draw_with`] for those).
+pub fn draw(data: &[u8], max_bytes: u64) -> Result<Rgba, DrawError> {
+    draw_with(data, max_bytes, |_, _, _| Err(DrawError::Unfit))
+}
+
+/// Like [`draw`], calling `decode_alpha` to decode the alpha channel of a shadow's encoded
+/// picture mask (`MaskSource::Image`), passing the remaining byte budget.
+///
+/// # Errors
+///
+/// As [`draw`], plus any [`DrawError`] returned by `decode_alpha`.
+pub fn draw_with<F>(data: &[u8], max_bytes: u64, decode_alpha: F) -> Result<Rgba, DrawError>
+where
+    F: FnOnce(MaskFormat, &[u8], u64) -> Result<AlphaChannel, DrawError>,
+{
+    let picture = bytes::read(data).ok_or(DrawError::Unreadable)?;
+    let (width, height) = (picture.width, picture.height);
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 {
+        return Err(DrawError::Unfit);
+    }
+    let output_bytes = pixels.saturating_mul(samples::RGBA);
+    if output_bytes > max_bytes {
+        return Err(DrawError::Limit);
+    }
+    let remaining = max_bytes.saturating_sub(output_bytes);
+    let pixels = match &picture.scene {
+        Scene::Pie(pie) => {
+            let triangles = pie::triangles((width, height), pie).ok_or(DrawError::Unfit)?;
+            samples::draw((width, height), &triangles)
+        }
+        Scene::Shadow(shadow) => shadow::draw((width, height), shadow, remaining, decode_alpha)?,
+    };
+    Ok(Rgba {
+        width,
+        height,
+        pixels,
+    })
+}
+
+#[cfg(test)]
+mod tests;

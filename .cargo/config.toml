@@ -1,0 +1,6 @@
+# WebAssembly builds enable SIMD128 (supported by Chrome 91+, Firefox 89+, Safari 16.4+, Node 16+).
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
+
+[env]
+F_OFFICE_UNIT_TEST_FONTS = { value = "tests/fonts", relative = true }

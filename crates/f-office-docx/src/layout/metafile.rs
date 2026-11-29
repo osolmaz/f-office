@@ -1,0 +1,487 @@
+//! Pictures in the EMF and WMF formats, drawn from their records.
+//!
+//! `f-office-emf` plays the records of an EMF or WMF picture into the picture's box. Its lines,
+//! shapes and bitmaps are display list items, and its text comes back with a face name and a
+//! size, which the shaper turns into glyphs here. A face that the target has draws its own
+//! text. The text of a face that the target lacks takes the face that the target's font mapper
+//! gives the font's character set and pitch and family, when the target's font environment
+//! knows it, and otherwise the faces that Word's own text would find for that name. What an
+//! EMF picture draws shows only inside the box of the picture, inside its crop, and inside the
+//! clips of its records.
+
+use f_office_drawingml::color::on_white;
+use f_office_drawingml::shape::outside_ring;
+use f_office_drawingml::{Feature as DrawingMlFeature, Warning as DrawingMlWarning};
+use f_office_effects::{MaskFormat, MaskSource};
+use f_office_emf::{Drawing, FontHeight, Frame, Horizontal, Text, Vertical};
+use f_office_paint::{
+    Clip, Glyph as PaintGlyph, GlyphRun, Group, GroupClip, GroupPlaces, ImageFormat, Item, Opacity,
+    Rect, Rgb, Turn,
+};
+use f_office_units::{Edges, Length};
+
+use super::{Layout, decisions};
+use crate::FamilyName;
+use crate::picture::Picture;
+use crate::props::{FontRef, RunProps};
+use crate::text::FaceIndex;
+
+use crate::params::METAFILE_BOLD_WEIGHT as BOLD_WEIGHT;
+
+impl Layout<'_> {
+    /// The items of a picture when the drawing's box has its top left corner at `x` and
+    /// `top`: its outer shadow ([`Self::picture_shadow`]), the picture's own items
+    /// ([`Self::picture_image`]), then its line.
+    pub(super) fn picture_items(&mut self, picture: &Picture, x: Length, top: Length) -> Vec<Item> {
+        self.picture_items_in(picture, x, top, None)
+    }
+
+    /// The items of a picture as [`Self::picture_items`] gives them, with its own items cut to
+    /// `cut` where it has one and the picture reaches past it ([`clipped_to`]).
+    pub(super) fn picture_items_in(
+        &mut self,
+        picture: &Picture,
+        x: Length,
+        top: Length,
+        cut: Option<PictureCut>,
+    ) -> Vec<Item> {
+        let line = self.picture_line(picture, x, top);
+        let mut items = self.picture_shadow(picture, (x, top), line.as_ref());
+        let image = self.picture_image(picture, x, top);
+        match cut.zip(picture.drawn_bounds(x, top)) {
+            Some((cut, bounds)) => items.extend(clipped_to(image, bounds, cut)),
+            None => items.extend(image),
+        }
+        items.extend(line);
+        items
+    }
+
+    /// The items of a picture's own outer shadow where the target draws it
+    /// ([`decisions::picture_shadow`]): an opaque, uncropped, upright-or-quarter-turned picture
+    /// ([`opaque_picture`]) casts its whole covered box filled together with its `line`, as a
+    /// shape's ([`super::shadow::items`]). Any other raster picture (PNG with alpha, GIF, BMP,
+    /// TIFF, `a:alphaModFix`, negative crop, or non-quarter turn) casts its alpha channel masked
+    /// by its crop and scaled by its opacity, composited beneath its `line`
+    /// ([`super::shadow::masked_picture`]). Metafile pictures and shadows that cast nothing are
+    /// left out with a warning.
+    fn picture_shadow(
+        &mut self,
+        picture: &Picture,
+        (x, top): (Length, Length),
+        line: Option<&Item>,
+    ) -> Vec<Item> {
+        let Some(shadow) = picture.shadow.as_deref() else {
+            return Vec::new();
+        };
+        let theme = &self.shaper.theme().shapes;
+        let cast = decisions::picture_shadow(&self.context.quirks, || {
+            let color = shadow.shadow.color(theme)?;
+            if opaque_picture(picture) {
+                let covered = picture.covered(x, top)?;
+                let frame = Item::Rect(Rect {
+                    x: covered.left,
+                    y: covered.top,
+                    width: covered.width(),
+                    height: covered.height(),
+                    color: Rgb::default(),
+                });
+                let frame: Vec<Item> = std::iter::once(frame).chain(line.cloned()).collect();
+                return super::shadow::items(
+                    shadow.shadow.blur,
+                    shadow.shadow.offset(),
+                    color,
+                    &frame,
+                );
+            }
+            let source = picture_mask_source(picture)?;
+            let covered = picture.drawn_bounds(x, top)?;
+            let corners = picture.turned_whole_corners(x, top)?;
+            let placement = super::shadow::MaskPlacement {
+                source,
+                opacity: picture.opacity,
+                corners,
+                crop: picture.crop,
+            };
+            super::shadow::masked_picture(
+                covered,
+                line,
+                placement,
+                shadow.shadow.offset(),
+                shadow.shadow.blur,
+                color,
+            )
+            .map(|item| vec![item])
+        })
+        .flatten();
+        cast.unwrap_or_else(|| {
+            self.output.warnings.push(crate::Warning::DrawingMl {
+                part: shadow.part.clone(),
+                warning: DrawingMlWarning::FeatureNotSupported {
+                    feature: DrawingMlFeature::Shadow,
+                },
+            });
+            Vec::new()
+        })
+    }
+
+    /// The line around a picture where the target draws it, turned with the picture
+    /// ([`Picture::turned_line`]). Like a shape's line, a white line is drawn as any other
+    /// color, and a color that lets the page show through is mixed with white.
+    fn picture_line(&self, picture: &Picture, x: Length, top: Length) -> Option<Item> {
+        decisions::picture_line(&self.context.quirks, || {
+            let (rgb, alpha, width) = picture
+                .line
+                .as_ref()?
+                .resolve(&self.shaper.theme().shapes)?;
+            let ring = outside_ring(picture.covered(x, top)?, width, on_white(rgb, alpha));
+            picture.turned_line(x, top, ring)
+        })
+    }
+
+    /// The drawing of an EMF or WMF picture, in one group, or the image item of any other
+    /// picture, when the drawing's box has its top left corner at `x` and `top`. A target's
+    /// PDF writer draws a metafile in its own space, where the writer's stretch and digits do
+    /// not reach. The group of an EMF picture shows nothing outside the box that the picture
+    /// shows, inside its crop; a WMF picture's group cuts nothing.
+    fn picture_image(&mut self, picture: &Picture, x: Length, top: Length) -> Vec<Item> {
+        let metafile = picture
+            .image
+            .as_ref()
+            .filter(|image| matches!(image.format, ImageFormat::Emf | ImageFormat::Wmf));
+        let drawings = metafile
+            .zip(picture.whole(x, top))
+            .and_then(|(image, whole)| {
+                let frame = Frame {
+                    x: whole.left,
+                    y: whole.top,
+                    width: whole.width(),
+                    height: whole.height(),
+                };
+                // The reader keeps the warnings of each picture's records once
+                // (`warnings::of_metafile`), so each placement drops its own.
+                let played = if image.format == ImageFormat::Wmf {
+                    f_office_emf::play_wmf(&image.data, frame)
+                } else {
+                    f_office_emf::play(&image.data, frame)
+                };
+                played.map(|played| played.value)
+            });
+        let Some(drawings) = drawings else {
+            return picture.item(x, top).into_iter().collect();
+        };
+        let clip = metafile
+            .filter(|image| image.format == ImageFormat::Emf)
+            .and_then(|_| picture.shown(x, top))
+            .map(|shown| GroupClip::rect(shown.left, shown.top, shown.width(), shown.height()));
+        vec![Item::Group(Group {
+            items: self.metafile_items(drawings),
+            clip,
+            places: GroupPlaces::Own,
+        })]
+    }
+
+    /// The items of a metafile's drawings, a clip of its records as a group with that clip.
+    fn metafile_items(&mut self, drawings: Vec<Drawing>) -> Vec<Item> {
+        drawings
+            .into_iter()
+            .filter_map(|drawing| match drawing {
+                Drawing::Item(item) => Some(item),
+                Drawing::Text(text) => self.metafile_text(&text),
+                Drawing::Clipped(clipped) => Some(Item::Group(Group {
+                    items: self.metafile_items(clipped.drawings),
+                    clip: Some(clipped.clip),
+                    places: GroupPlaces::Own,
+                })),
+            })
+            .collect()
+    }
+
+    /// The glyph run of a line of metafile text, or `None` when no face has its glyphs.
+    fn metafile_text(&mut self, text: &Text) -> Option<Item> {
+        let bold = text.weight >= BOLD_WEIGHT;
+        let family = self.metafile_family(text, bold);
+        let props = RunProps {
+            font_ascii: Some(FontRef::Name(family.clone())),
+            font_hansi: Some(FontRef::Name(family)),
+            bold: Some(bold),
+            italic: Some(text.italic),
+            size: Some(1),
+            ..RunProps::default()
+        };
+        let face = self.shaper.line_face(&props)?;
+        let found = *self.shaper.faces().get(face)?;
+        let metrics = found.metrics;
+        let per_em = i64::from(metrics.units_per_em.max(1));
+        let (ascent, descent) = (i64::from(metrics.hhea_ascender), i64::from(metrics.descent));
+        let em = match text.height {
+            FontHeight::Em(em) => em,
+            FontHeight::Cell(cell) => {
+                f_office_units::div_round(cell * per_em, (ascent + descent).max(1))
+            }
+        };
+        let scaled = |font_units: i64| f_office_units::div_round(font_units * em, per_em);
+        let baseline = match text.align.vertical {
+            Vertical::Baseline => text.y,
+            Vertical::Top => {
+                text.y
+                    + decisions::metafile_top_ascent(
+                        &self.context.quirks,
+                        || scaled(ascent),
+                        || self.logical_pixel_ascent(text, face),
+                    )
+            }
+            Vertical::Bottom => text.y - scaled(descent),
+        };
+        let chars: Vec<(usize, char)> = text.text.char_indices().collect();
+        let glyphs: Vec<(u32, i64)> = chars
+            .iter()
+            .enumerate()
+            .map(|(index, (_, ch))| {
+                let id = self.shaper.glyph(face, *ch).map_or(0, |g| g.id);
+                let own = self
+                    .shaper
+                    .font_advance(found.font, id)
+                    .map_or(0, |advance| scaled(i64::from(advance)));
+                let advance = text
+                    .advances
+                    .as_ref()
+                    .and_then(|list| list.get(index).copied())
+                    .unwrap_or(own);
+                (id, advance)
+            })
+            .collect();
+        let total: i64 = glyphs.iter().map(|(_, advance)| advance).sum();
+        let start = match text.align.horizontal {
+            Horizontal::Left => text.x,
+            Horizontal::Center => text.x - total / 2,
+            Horizontal::Right => text.x - total,
+        };
+        let mut x = start;
+        let mut placed = Vec::new();
+        for ((id, advance), (index, ch)) in glyphs.iter().zip(&chars) {
+            let end = index + ch.len_utf8();
+            let (x_turned, y_turned) = turned(text.turn, (text.x, text.y), (x, baseline));
+            placed.push(PaintGlyph {
+                id: *id,
+                x: Length::from_units(x_turned),
+                y: Length::from_units(y_turned),
+                text_start: u32::try_from(*index).ok()?,
+                text_end: u32::try_from(end).ok()?,
+            });
+            x += advance;
+        }
+        Some(Item::Glyphs(GlyphRun {
+            font: found.font,
+            size: Length::from_units(em),
+            color: text.color,
+            text: text.text.clone(),
+            glyphs: placed,
+            outline: None,
+            effect: false,
+            turn: text.turn,
+        }))
+    }
+
+    /// The pixel ascent of the face `face` at the size of a line's font in whole logical units,
+    /// times the size of a logical unit at the scale of the line; `None` for a font of a cell
+    /// height or of a size beyond the pixel sizes of a font.
+    fn logical_pixel_ascent(&self, text: &Text, face: FaceIndex) -> Option<i64> {
+        let FontHeight::Em(em) = text.height else {
+            return None;
+        };
+        let pels = u16::try_from(text.logical_height).ok()?;
+        let (ascent, _) = self.shaper.whole_pixel_heights(face, pels)?;
+        Some(f_office_units::div_round(
+            ascent * em,
+            i64::from(pels.max(1)),
+        ))
+    }
+
+    /// The family that draws a line of metafile text: the font's own face when the target has
+    /// it, else the face that the target's font mapper gives the font's character set and
+    /// pitch and family, when the target's font environment knows it, else the font's own
+    /// name, for the faces that a run's text would take. The characters that the face lacks
+    /// draw as its missing glyph.
+    fn metafile_family(&self, text: &Text, bold: bool) -> String {
+        let fonts = self.shaper.fonts();
+        let own = FamilyName::new(text.face.as_str());
+        if fonts.face(&own, bold, text.italic).is_some() {
+            return text.face.clone();
+        }
+        fonts
+            .metafile_face(&own, text.charset, text.pitch_and_family)
+            .map_or_else(|| text.face.clone(), |mapped| mapped.as_str().to_owned())
+    }
+}
+
+/// The point `(x, y)` of a level line, turned by `turn` about the line's reference point
+/// `origin`.
+fn turned(turn: Option<Turn>, origin: (i64, i64), (x, y): (i64, i64)) -> (i64, i64) {
+    let Some(turn) = turn else {
+        return (x, y);
+    };
+    let (along, down) = (x - origin.0, y - origin.1);
+    let step = |across: i32, downward: i32| {
+        f_office_units::div_round(
+            along * i64::from(across) + down * i64::from(downward),
+            i64::from(Turn::SCALE),
+        )
+    };
+    (
+        origin.0 + step(turn.xx, turn.xy),
+        origin.1 + step(turn.yx, turn.yy),
+    )
+}
+
+#[cfg(test)]
+mod tests;
+
+/// Whether `picture` covers its whole upright-or-quarter-turned box: its file is a JPEG file or
+/// a PNG file that cannot make a pixel clear, it keeps the file's alpha, its crop adds no space
+/// around the file, and its turn is at most whole quarter turns.
+fn opaque_picture(picture: &Picture) -> bool {
+    let Some(image) = picture.image.as_ref() else {
+        return false;
+    };
+    let crop = picture.crop;
+    opaque_image_file(image)
+        && picture.opacity == Opacity::FULL
+        && [crop.left, crop.top, crop.right, crop.bottom]
+            .iter()
+            .all(|share| *share >= 0)
+        && picture.turn.is_none_or(|turn| turn.xx == 0 || turn.xy == 0)
+}
+
+/// Whether `image` is a raster file that cannot contain any transparent pixel.
+fn opaque_image_file(image: &f_office_paint::Image) -> bool {
+    match image.format {
+        ImageFormat::Jpeg => true,
+        ImageFormat::Png => {
+            f_office_paint::image_header::png_can_be_clear(&image.data) == Some(false)
+        }
+        _ => false,
+    }
+}
+
+/// The shadow mask source of a raster `picture`, or `None` for a metafile or unsupported format.
+fn picture_mask_source(picture: &Picture) -> Option<MaskSource> {
+    let image = picture.image.as_ref()?;
+    if opaque_image_file(image) {
+        return Some(MaskSource::Opaque);
+    }
+    let format = match image.format {
+        ImageFormat::Png => MaskFormat::Png,
+        ImageFormat::Jpeg => MaskFormat::Jpeg,
+        ImageFormat::Gif => MaskFormat::Gif,
+        ImageFormat::Bmp => MaskFormat::Bmp,
+        ImageFormat::Tiff => MaskFormat::Tiff,
+        ImageFormat::Emf | ImageFormat::Wmf | ImageFormat::EffectPicture | ImageFormat::Unknown => {
+            return None;
+        }
+    };
+    Some(MaskSource::Image {
+        format,
+        data: image.data.to_vec(),
+    })
+}
+
+/// What an inline picture shows nothing outside of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PictureCut {
+    /// The box of the picture's line, from the top of its space before to the bottom of its
+    /// space after, as a top and a bottom down the page; it leaves the picture whole across.
+    Line(Length, Length),
+    /// The text area of the text box or the frame that holds the picture's line, on all four
+    /// sides.
+    Box(Edges<Length>),
+}
+
+impl PictureCut {
+    /// The top and the bottom of the cut down the page.
+    const fn down(self) -> (Length, Length) {
+        match self {
+            Self::Line(top, bottom) => (top, bottom),
+            Self::Box(edges) => (edges.top, edges.bottom),
+        }
+    }
+
+    /// The part of the edges `from` and `to` across that the cut leaves: all of them for a
+    /// line's box.
+    fn across(self, from: Length, to: Length) -> (Length, Length) {
+        match self {
+            Self::Line(..) => (from, to),
+            Self::Box(edges) => (from.max(edges.left), to.min(edges.right)),
+        }
+    }
+
+    /// The cut for a picture whose top moves by `top` and whose bottom moves by `bottom` onto
+    /// the device's dots: a line's box moves with the picture, so that it cuts the picture on
+    /// the dots where it cuts it at its exact place; a box stays where it is.
+    pub(super) fn moved(self, (top, bottom): (Length, Length)) -> Self {
+        match self {
+            Self::Line(above, below) => Self::Line(above + top, below + bottom),
+            Self::Box(_) => self,
+        }
+    }
+}
+
+/// The items `items` of a picture whose drawing covers `bounds`, cut to `cut` where the drawing
+/// reaches past it. An upright image item goes into a group of the page's items under a clip of
+/// what the cut leaves of the bounds, which the writer writes as the page's: the whole image with
+/// its own clip, as Word writes a cut picture's file whole under a clip path of that part. A
+/// turned image item, which the writer always writes whole, takes the cut as its own clip, or the
+/// part of its own clip inside the cut. A metafile's group goes into a group of its own under the
+/// cut. A band down the page keeps the bounds, or the image's own clip, across. Items of a picture
+/// inside the cut stay as they are.
+fn clipped_to(items: Vec<Item>, bounds: Edges<Length>, cut: PictureCut) -> Vec<Item> {
+    let (top, bottom) = cut.down();
+    let (left, right) = cut.across(bounds.left, bounds.right);
+    let inside = bounds.top >= top && bounds.bottom <= bottom;
+    if inside && (left, right) == (bounds.left, bounds.right) {
+        return items;
+    }
+    let rect = |left: Length, top: Length, right: Length, bottom: Length| {
+        GroupClip::rect(
+            left,
+            top,
+            (right - left).max(Length::ZERO),
+            (bottom - top).max(Length::ZERO),
+        )
+    };
+    items
+        .into_iter()
+        .map(|item| match item {
+            Item::Image(image) if image.turn.is_none() => {
+                let shown = rect(left, top.max(bounds.top), right, bottom.min(bounds.bottom));
+                Item::Group(Group::of_page(vec![Item::Image(image)], shown))
+            }
+            Item::Image(mut image) => {
+                let (clip_left, clip_right, clip_top, clip_bottom) = match image.clip {
+                    Some(clip) => {
+                        let (clip_left, clip_right) = cut.across(clip.x, clip.x + clip.width);
+                        (
+                            clip_left,
+                            clip_right,
+                            clip.y.max(top),
+                            (clip.y + clip.height).min(bottom),
+                        )
+                    }
+                    None => (left, right, top, bottom),
+                };
+                image.clip = Some(Clip {
+                    x: clip_left,
+                    y: clip_top,
+                    width: (clip_right - clip_left).max(Length::ZERO),
+                    height: (clip_bottom - clip_top).max(Length::ZERO),
+                });
+                Item::Image(image)
+            }
+            Item::Group(_) => Item::Group(Group {
+                items: vec![item],
+                clip: Some(rect(left, top, right, bottom)),
+                places: GroupPlaces::Own,
+            }),
+            other => other,
+        })
+        .collect()
+}

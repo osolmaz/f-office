@@ -1,0 +1,411 @@
+import wasmInit, {
+  initSync,
+  Document as RawDocument,
+  PageImage as RawPageImage,
+  Renderer as RawRenderer,
+  type FontNeed as RawFontNeed,
+  type OutlineEntry as RawOutlineEntry,
+  type TextRun as RawTextRun,
+} from "./wasm/f_office_wasm.js";
+import type {
+  FontFetcher,
+  FontNeed,
+  LimitProfile,
+  OpenOptions,
+  OutlineEntry,
+  PageSizePoints,
+  PixelRegion,
+  TargetId,
+  TextRun,
+  WasmInitSource,
+} from "./types.js";
+
+export type {
+  FontFetcher,
+  FontNeed,
+  LimitProfile,
+  OpenOptions,
+  OutlineEntry,
+  PageSizePoints,
+  PixelRegion,
+  RenderedPageData,
+  TargetId,
+  TextRun,
+  WasmInitSource,
+} from "./types.js";
+
+const DEFAULT_TARGET: TargetId = "word-win";
+
+let initPromise: Promise<void> | null = null;
+let wasmMemory: WebAssembly.Memory | null = null;
+
+function isNodeRuntime(): boolean {
+  return (
+    typeof process !== "undefined" &&
+    typeof process.versions === "object" &&
+    typeof process.versions.node === "string"
+  );
+}
+
+/**
+ * Returns the current byte length of the WebAssembly linear memory buffer, or `0` before
+ * `init()` completes. Useful for monitoring peak memory on mobile browsers.
+ */
+export function wasmMemoryBytes(): number {
+  return wasmMemory ? wasmMemory.buffer.byteLength : 0;
+}
+
+/**
+ * Initializes the F-Office WebAssembly module. Safe to call multiple times;
+ * subsequent calls resolve immediately once initialized.
+ */
+export function init(source?: WasmInitSource): Promise<void> {
+  if (initPromise !== null && source === undefined) {
+    return initPromise;
+  }
+  const pending = (async () => {
+    if (source !== undefined) {
+      const output = await wasmInit({ module_or_path: source });
+      wasmMemory = output.memory;
+      return;
+    }
+    const wasmUrl = new URL("./wasm/f_office_wasm_bg.wasm", import.meta.url);
+    if (isNodeRuntime()) {
+      const { readFile } = await import("node:fs/promises");
+      const bytes = await readFile(wasmUrl);
+      const output = initSync({ module: bytes });
+      wasmMemory = output.memory;
+      return;
+    }
+    const output = await wasmInit({ module_or_path: wasmUrl });
+    wasmMemory = output.memory;
+  })();
+  if (source === undefined) {
+    initPromise = pending;
+  }
+  return pending;
+}
+
+function unwrapFontNeeds(raw: RawFontNeed[]): FontNeed[] {
+  const out: FontNeed[] = [];
+  for (const item of raw) {
+    try {
+      out.push({
+        family: item.family ?? null,
+        tried: item.tried,
+      });
+    } finally {
+      item.free();
+    }
+  }
+  return out;
+}
+
+function unwrapOutline(raw: RawOutlineEntry[]): OutlineEntry[] {
+  const out: OutlineEntry[] = [];
+  for (const item of raw) {
+    try {
+      out.push({
+        level: item.level,
+        text: item.text,
+        page: item.page,
+        address: item.address,
+      });
+    } finally {
+      item.free();
+    }
+  }
+  return out;
+}
+
+function unwrapTextRuns(raw: RawTextRun[]): TextRun[] {
+  const out: TextRun[] = [];
+  for (const item of raw) {
+    try {
+      out.push({
+        text: item.text,
+        size: item.size,
+        left: item.left,
+        top: item.top,
+        width: item.width,
+        height: item.height,
+        baseline: item.baseline,
+        glyphLefts: item.glyphLefts,
+        glyphWidths: item.glyphWidths,
+        glyphEnds: item.glyphEnds,
+      });
+    } finally {
+      item.free();
+    }
+  }
+  return out;
+}
+
+/** A rendered page image (RGBA bytes, dimensions, and drawing warnings). */
+export class PageImage implements Disposable {
+  readonly #raw: RawPageImage;
+  #cachedPixels: Uint8ClampedArray | null = null;
+
+  constructor(raw: RawPageImage) {
+    this.#raw = raw;
+  }
+
+  /** Width in pixels. */
+  get width(): number {
+    return this.#raw.width;
+  }
+
+  /** Height in pixels. */
+  get height(): number {
+    return this.#raw.height;
+  }
+
+  /** Distinct warnings produced while drawing this page. */
+  warnings(): string[] {
+    return this.#raw.warnings();
+  }
+
+  /**
+   * RGBA pixels copied out of WebAssembly memory, cached on first read so repeated
+   * accesses do not copy the buffer again.
+   */
+  get pixels(): Uint8ClampedArray {
+    let cached = this.#cachedPixels;
+    if (cached === null) {
+      cached = this.#raw.pixels;
+      this.#cachedPixels = cached;
+    }
+    return cached;
+  }
+
+  /** Builds a browser `ImageData` backed by this page's RGBA pixels. */
+  toImageData(): ImageData {
+    const data = new Uint8ClampedArray(this.pixels);
+    return new ImageData(data, this.width, this.height);
+  }
+
+  /** Releases WebAssembly memory held by this page image. */
+  free(): void {
+    this.#raw.free();
+  }
+
+  [Symbol.dispose](): void {
+    this.free();
+  }
+}
+
+/** A laid-out DOCX document. Page indices are zero-based. */
+export class Document implements Disposable {
+  readonly #raw: RawDocument;
+
+  constructor(raw: RawDocument) {
+    this.#raw = raw;
+  }
+
+  /** Distinct layout warnings (such as substituted fonts or missing pictures). */
+  warnings(): string[] {
+    return this.#raw.warnings();
+  }
+
+  /**
+   * Fonts looked up during layout that were missing from the renderer, including
+   * glyph-fallback families discovered after primary fonts were loaded.
+   */
+  fontNeeds(): FontNeed[] {
+    return unwrapFontNeeds(this.#raw.fontNeeds());
+  }
+
+  /** Number of laid-out pages. */
+  pageCount(): number {
+    return this.#raw.pageCount();
+  }
+
+  /** Width in pixels of page `index` when rendered at `dpi`. */
+  pageWidth(index: number, dpi: number): number {
+    return this.#raw.pageWidth(index, dpi);
+  }
+
+  /** Height in pixels of page `index` when rendered at `dpi`. */
+  pageHeight(index: number, dpi: number): number {
+    return this.#raw.pageHeight(index, dpi);
+  }
+
+  /** Width and height in points of every page in order. */
+  pageSizes(): PageSizePoints[] {
+    const flat = this.#raw.pageSizes();
+    const out: PageSizePoints[] = [];
+    for (let i = 0; i + 1 < flat.length; i += 2) {
+      out.push({ width: flat[i]!, height: flat[i + 1]! });
+    }
+    return out;
+  }
+
+  /** Upright text runs of page `index` in painting order. */
+  textRuns(index: number): TextRun[] {
+    return unwrapTextRuns(this.#raw.textRuns(index));
+  }
+
+  /** Document headings in reading order. */
+  outline(): OutlineEntry[] {
+    return unwrapOutline(this.#raw.outline());
+  }
+
+  /** Renders page `index` at `dpi` pixels per inch on a white background. */
+  renderPage(index: number, dpi: number): PageImage {
+    return new PageImage(this.#raw.renderPage(index, dpi));
+  }
+
+  /**
+   * Renders only the rectangular pixel tile `region` of page `index` at `dpi` pixels per inch.
+   * Ideal for mobile viewports and high-zoom viewing with constant memory.
+   */
+  renderRegion(index: number, region: PixelRegion, dpi: number): PageImage {
+    return new PageImage(
+      this.#raw.renderRegion(
+        index,
+        region.x,
+        region.y,
+        region.width,
+        region.height,
+        dpi,
+      ),
+    );
+  }
+
+  /** Writes all pages to a PDF file with fonts subset and embedded. */
+  writePdf(): Uint8Array {
+    return this.#raw.writePdf();
+  }
+
+  /** Releases WebAssembly memory held by this document. */
+  free(): void {
+    this.#raw.free();
+  }
+
+  [Symbol.dispose](): void {
+    this.free();
+  }
+}
+
+/** Holds loaded fonts and opens DOCX documents into laid-out pages. */
+export class Renderer implements Disposable {
+  readonly #raw: RawRenderer;
+
+  constructor() {
+    this.#raw = new RawRenderer();
+  }
+
+  /** Returns the supported Word target IDs. */
+  static targets(): TargetId[] {
+    return RawRenderer.targets() as TargetId[];
+  }
+
+  /**
+   * Lists fonts requested by a DOCX file before any font is added.
+   * Defaults to `"word-win"`.
+   */
+  static fontsNeeded(
+    docx: Uint8Array,
+    target: TargetId = DEFAULT_TARGET,
+  ): FontNeed[] {
+    return unwrapFontNeeds(RawRenderer.fontsNeeded(docx, target));
+  }
+
+  /** Adds all faces from an OpenType font or collection (`.ttf`, `.otf`, `.ttc`, `.otc`). */
+  addFont(data: Uint8Array): number {
+    return this.#raw.addFont(data);
+  }
+
+  /** Adds art page border pictures. */
+  addArtPictures(data: Uint8Array): number {
+    return this.#raw.addArtPictures(data);
+  }
+
+  /** Lays out a DOCX file with the fonts currently added to this renderer. */
+  openDocx(docx: Uint8Array, options?: OpenOptions): Document {
+    const target = options?.target ?? DEFAULT_TARGET;
+    const now = options?.now;
+    const raw =
+      options?.limits === "mobile"
+        ? this.#raw.openDocxMobile(docx, target, now)
+        : this.#raw.openDocx(docx, target, now);
+    return new Document(raw);
+  }
+
+  /** Releases WebAssembly memory held by this renderer. */
+  free(): void {
+    this.#raw.free();
+  }
+
+  [Symbol.dispose](): void {
+    this.free();
+  }
+}
+
+/**
+ * Discovers the fonts requested by `docx` (including glyph-fallback families),
+ * fetches each missing family once via `fetchFont`, and registers them on `renderer`.
+ */
+export async function loadFontsFor(
+  renderer: Renderer,
+  docx: Uint8Array,
+  fetchFont: FontFetcher,
+  options?: OpenOptions,
+): Promise<string[]> {
+  const target = options?.target ?? DEFAULT_TARGET;
+  const attempted = new Set<string>();
+  const added: string[] = [];
+
+  const fetchNeeds = async (needs: FontNeed[]): Promise<number> => {
+    let addedHere = 0;
+    for (const need of needs) {
+      for (const family of need.tried) {
+        const key = family.toLowerCase();
+        if (attempted.has(key)) {
+          continue;
+        }
+        attempted.add(key);
+        const result = await fetchFont(family);
+        if (!result) {
+          continue;
+        }
+        const files = Array.isArray(result) ? result : [result];
+        let loaded = false;
+        for (const bytes of files) {
+          if (bytes.byteLength > 0) {
+            renderer.addFont(bytes);
+            loaded = true;
+          }
+        }
+        if (loaded) {
+          added.push(family);
+          addedHere += 1;
+          break;
+        }
+      }
+    }
+    return addedHere;
+  };
+
+  await fetchNeeds(Renderer.fontsNeeded(docx, target));
+
+  // Second pass catches fallback fonts requested for glyphs absent from the primary fonts.
+  for (let pass = 0; pass < 3; pass += 1) {
+    const doc = renderer.openDocx(docx, options);
+    let remaining: FontNeed[];
+    try {
+      remaining = doc.fontNeeds();
+    } finally {
+      doc.free();
+    }
+    if (remaining.length === 0) {
+      break;
+    }
+    const newlyAdded = await fetchNeeds(remaining);
+    if (newlyAdded === 0) {
+      break;
+    }
+  }
+
+  return added;
+}

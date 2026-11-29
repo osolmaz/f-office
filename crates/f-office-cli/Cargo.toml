@@ -1,0 +1,49 @@
+[package]
+name = "f-office-cli"
+description = "The foffice command: converts, reads, edits, and diffs DOCX files with Microsoft Word layout, and generates its agent skill."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "foffice"
+path = "src/main.rs"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/foffice-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "foffice{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[lints]
+workspace = true
+
+[features]
+default = ["open-fonts"]
+# Preview non-Windows targets (`word-mac`, `word-web`); off by default.
+preview-targets = ["f-office/preview-targets"]
+# The open fonts, compiled in, which draw Arial, Arial Narrow, Times New Roman, Calibri, Cambria,
+# Cambria Math, Aptos, Aptos Display, Courier New, Georgia, Segoe UI, Comic Sans MS and the symbol
+# fonts where the font folders lack them.
+open-fonts = ["f-office-fonts/arimo-cf", "f-office-fonts/tinos-cf", "f-office-fonts/celeborn-cf", "f-office-fonts/caladea-cf", "f-office-fonts/intos-cf", "f-office-fonts/intos-display-cf", "f-office-fonts/curunir-cf", "f-office-fonts/gelasio-cf", "f-office-fonts/arimo-narrow-cf", "f-office-fonts/caladea-math-cf", "f-office-fonts/sindar-cf", "f-office-fonts/comic-relief-cf", "f-office-fonts/noto-symbols-cf"]
+
+[dependencies]
+# No color: the help and the errors are plain text for every reader.
+clap = { version = "4.6.7", default-features = false, features = ["derive", "error-context", "help", "std", "string", "suggestions", "usage"] }
+f-office = { version = "0.1.0", path = "../f-office", features = ["json"] }
+f-office-fonts = { version = "0.1.0", path = "../f-office-fonts" }
+f-office-raster = { version = "0.1.0", path = "../f-office-raster" }
+png = "0.18.1"
+serde_json = "1.0.154"
+# The configuration files and the values of --set are TOML.
+toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+f-office-docx = { path = "../f-office-docx", features = ["testing"] }
+tempfile = "3.27.0"

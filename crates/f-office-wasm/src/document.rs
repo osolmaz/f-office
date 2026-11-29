@@ -1,0 +1,380 @@
+//! The plain Rust API that the JavaScript bindings wrap.
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::Rc;
+
+use f_office::{
+    Address, ArtPictures, ArtPicturesError, Configuration, ConfigurationError, DateTime, Options,
+    StoryParagraph, Target, TextLine, TextStory,
+};
+use f_office_fonts::{FontDb, FontError};
+use f_office_paint::Page;
+use f_office_raster::{Pixmap, RasterError, Warned};
+
+use crate::content::{self, FontNeed, OutlineEntry, TextRun};
+
+/// Why a call failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The font data could not be added.
+    Font(FontError),
+    /// The art pictures could not be added.
+    Art(ArtPicturesError),
+    /// No target has the ID that the caller gave.
+    Target(ConfigurationError),
+    /// The DOCX file could not be opened.
+    Docx(f_office::Error),
+    /// The document has no page at this index.
+    NoPage {
+        /// The index that the caller asked for, counted from 0.
+        index: u32,
+        /// The number of pages in the document.
+        count: u32,
+    },
+    /// The page could not be drawn, or its image would have more than
+    /// [`f_office_raster::MAX_PIXELS`] pixels.
+    Raster(RasterError),
+    /// The pages could not be written as PDF.
+    Pdf(f_office::Error),
+    /// The date and time that the caller gave is not written as `YYYY-MM-DDTHH:MM:SSZ`.
+    Time(String),
+    /// Another call is using the fonts. JavaScript calls never overlap, so this happens only
+    /// when Rust code holds a document's fonts while it calls the renderer.
+    Busy,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Font(_) => f.write_str("cannot add the font"),
+            Self::Art(_) => f.write_str("cannot add the art pictures"),
+            Self::Target(_) => f.write_str("cannot lay out for the target"),
+            Self::Docx(_) => f.write_str("cannot open the DOCX file"),
+            Self::NoPage { index, count } => write!(
+                f,
+                "page index {index} is out of range, because the page count is {count}"
+            ),
+            Self::Raster(_) => f.write_str("cannot draw the page"),
+            Self::Pdf(_) => f.write_str("cannot write the PDF"),
+            Self::Time(text) => write!(f, "cannot read the date and time {text:?}"),
+            Self::Busy => f.write_str("the fonts are in use by another call"),
+        }
+    }
+}
+
+/// The error writes only its own text and gives its cause through `source`, as the errors of
+/// `f-office` do; the bindings write the whole chain (`f_office::error_chain`).
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Font(error) => Some(error),
+            Self::Art(error) => Some(error),
+            Self::Target(error) => Some(error),
+            Self::Docx(error) | Self::Pdf(error) => Some(error),
+            Self::Raster(error) => Some(error),
+            Self::NoPage { .. } | Self::Time(_) | Self::Busy => None,
+        }
+    }
+}
+
+/// Fonts, shared with the documents that were opened with them.
+#[derive(Debug, Default)]
+pub struct Renderer {
+    fonts: Rc<RefCell<FontDb>>,
+    /// The pictures of the art page borders, which the caller adds beside the fonts.
+    art: ArtPictures,
+}
+
+impl Renderer {
+    /// Makes a renderer without fonts.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds every face in an OpenType font or font collection, and returns the number of faces
+    /// that it added.
+    ///
+    /// A document is laid out with the fonts that the renderer has when the document opens, so
+    /// add the fonts first. A document that is already open keeps its layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the data is not a font that the font database can load.
+    pub fn add_font(&mut self, data: &[u8]) -> Result<u32, Error> {
+        let mut fonts = self.fonts.try_borrow_mut().map_err(|_| Error::Busy)?;
+        let ids = fonts.add_font(data).map_err(Error::Font)?;
+        Ok(count(ids.len()))
+    }
+
+    /// Adds the pictures of the art page borders in a file of their form
+    /// ([`ArtPictures::add`]), and returns how many it added. A page border's side of an art
+    /// style whose picture the renderer lacks is not drawn, with a warning. As for the fonts, a
+    /// document that is already open keeps its layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the data does not read as art pictures.
+    pub fn add_art_pictures(&mut self, data: &[u8]) -> Result<u32, Error> {
+        let added = self.art.add(data).map_err(Error::Art)?;
+        Ok(count(added))
+    }
+
+    /// Lays out a DOCX file into pages for the target of `options`, with the fonts and the art
+    /// pictures that the renderer has now, and keeps the warnings of what the layout left out or
+    /// drew in another way.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the data is not a DOCX file that F-Office can read.
+    pub fn open_docx(&self, docx: &[u8], options: &Options) -> Result<Document, Error> {
+        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
+        let opened = f_office::Document::open_with_art(docx, &fonts, &self.art, options)
+            .map_err(Error::Docx)?;
+        Ok(Document {
+            laid_out: opened.value,
+            warnings: opened.warnings,
+            fonts: Rc::clone(&self.fonts),
+        })
+    }
+
+    /// Returns the fonts that a DOCX file asks for under the target of `options`, for its text
+    /// and for the pieces without text that set the heights of its lines, such as paragraph
+    /// marks, each once, with the families that the target tries for each. It lays the file
+    /// out once without any font, so that all of them ask, and needs no fonts of the renderer:
+    /// a caller fetches the fonts, adds them, and then opens the document.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the data is not a DOCX file that F-Office can read.
+    pub fn fonts_needed(docx: &[u8], options: &Options) -> Result<Vec<FontNeed>, Error> {
+        let opened =
+            f_office::Document::open(docx, &FontDb::default(), options).map_err(Error::Docx)?;
+        Ok(content::font_needs(&opened.warnings))
+    }
+}
+
+/// A document laid out into pages, which draw one at a time: F-Office's document with the
+/// warnings of its layout and the renderer's fonts.
+#[derive(Debug)]
+pub struct Document {
+    laid_out: f_office::Document,
+    warnings: f_office::Warnings,
+    fonts: Rc<RefCell<FontDb>>,
+}
+
+impl Document {
+    /// Returns the warnings of the layout: what it left out of the file, or drew in another
+    /// way than the file asks.
+    #[must_use]
+    pub fn warnings(&self) -> &f_office::Warnings {
+        &self.warnings
+    }
+
+    /// Returns the fonts that the layout looked for and the renderer lacks, each once, with the
+    /// families that the target tries for each, as [`Renderer::fonts_needed`] gives them. With
+    /// the renderer's fonts the layout looks for more of them than without any font, such as
+    /// the fonts in which it looks for a character that a run's font lacks: a caller that adds
+    /// the fonts of these needs and opens the document again lays it out as with all its fonts
+    /// once the needs give no font that it has not added.
+    #[must_use]
+    pub fn font_needs(&self) -> Vec<FontNeed> {
+        content::font_needs(&self.warnings)
+    }
+
+    /// Returns the number of pages.
+    #[must_use]
+    pub fn page_count(&self) -> u32 {
+        count(self.laid_out.page_count())
+    }
+
+    /// Returns the width and height in pixels of the image that [`Document::render_page`]
+    /// draws for page `index` at `dpi` pixels per inch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document has no page at `index`, or when the page cannot be
+    /// drawn at this resolution.
+    pub fn page_size(&self, index: u32, dpi: u32) -> Result<(u32, u32), Error> {
+        f_office_raster::page_size(self.page(index)?, dpi).map_err(Error::Raster)
+    }
+
+    /// Draws page `index` at `dpi` pixels per inch as RGBA pixels on a white background, with
+    /// the warnings of the images that the drawing left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document has no page at `index`, or when the page cannot be
+    /// drawn at this resolution or would have more than [`f_office_raster::MAX_PIXELS`] pixels.
+    pub fn render_page(&self, index: u32, dpi: u32) -> Result<Warned<Pixmap>, Error> {
+        let page = self.page(index)?;
+        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
+        f_office_raster::render_page(page, &fonts, dpi).map_err(Error::Raster)
+    }
+
+    /// Draws only the rectangular pixel tile `region` of page `index` at `dpi` pixels per inch
+    /// on a white background, keeping memory proportional to the tile size rather than the full
+    /// page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document has no page at `index`, or when the tile cannot be
+    /// drawn at this resolution.
+    pub fn render_region(
+        &self,
+        index: u32,
+        region: f_office_raster::PixelRegion,
+        dpi: u32,
+    ) -> Result<Warned<Pixmap>, Error> {
+        let page = self.page(index)?;
+        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
+        f_office_raster::render_region(page, &fonts, region, dpi).map_err(Error::Raster)
+    }
+
+    /// Writes the pages as a PDF file with the renderer's fonts subset and embedded, with the
+    /// warnings of the PDF writer ([`f_office::Document::write_pdf`]): each page one PDF page of
+    /// the same size, with every glyph at its laid out position.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pages cannot be written as PDF.
+    pub fn write_pdf(&self) -> Result<f_office::Warned<Vec<u8>>, Error> {
+        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
+        self.laid_out.write_pdf(&fonts).map_err(Error::Pdf)
+    }
+
+    /// Returns the width and the height in points of every page, in order.
+    #[must_use]
+    pub fn page_points(&self) -> Vec<(f64, f64)> {
+        self.laid_out
+            .pages()
+            .iter()
+            .map(content::page_points)
+            .collect()
+    }
+
+    /// Returns the text runs of page `index` in painting order, for a text layer: each upright
+    /// run with its box and its glyphs. A turned run is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document has no page at `index`.
+    pub fn text_runs(&self, index: u32) -> Result<Vec<TextRun>, Error> {
+        let page = self.page(index)?;
+        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
+        Ok(content::text_runs(page, &fonts))
+    }
+
+    /// Returns the headings of the body in the order of the document, each with its level, its
+    /// text and its first page: the paragraphs that the body's table of contents lists, at the
+    /// level that it gives them, or, when it lists none, the paragraphs whose own properties or
+    /// styles give them an outline level.
+    #[must_use]
+    pub fn outline(&self) -> Vec<OutlineEntry> {
+        content::outline(self.laid_out.text_blocks())
+    }
+
+    /// Returns the first page, counted from 0, of the body paragraph at `address`: of its own
+    /// text block, or else of the body's block that holds it, such as its table, or the
+    /// paragraph that anchors its text box. None for a paragraph outside the body, or one
+    /// whose block is on no page.
+    #[must_use]
+    pub fn paragraph_page(&self, address: &Address) -> Option<u32> {
+        content::paragraph_page(self.laid_out.text_blocks(), address)
+    }
+
+    /// Returns the text map of page `index`: its lines in reading order, each with its story,
+    /// its paragraph, its range of the paragraph's text, its line box and its clusters
+    /// ([`f_office::Document::text_map`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document has no page at `index`.
+    pub fn text_map(&self, index: u32) -> Result<Vec<TextLine>, Error> {
+        let (at, _) = self.page_at(index)?;
+        Ok(self.laid_out.text_map(at))
+    }
+
+    /// Returns the text maps of the pages `indices`, each as [`Self::text_map`] gives it, from
+    /// one read of each story on them ([`f_office::Document::text_maps`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document has no page at one of `indices`.
+    pub fn text_maps(&self, indices: &[u32]) -> Result<Vec<Vec<TextLine>>, Error> {
+        let pages = indices
+            .iter()
+            .map(|&index| self.page_at(index).map(|(at, _)| at))
+            .collect::<Result<Vec<usize>, Error>>()?;
+        Ok(self.laid_out.text_maps(&pages))
+    }
+
+    /// Returns the text of `story` by paragraph ([`f_office::Document::story_text`]).
+    #[must_use]
+    pub fn story_text(&self, story: TextStory) -> Vec<StoryParagraph> {
+        self.laid_out.story_text(story)
+    }
+
+    /// Returns the display list of page `index`, which [`Document::render_page`] draws, for a
+    /// caller that reads the places of its items, such as the origins of its glyphs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document has no page at `index`.
+    pub fn page(&self, index: u32) -> Result<&Page, Error> {
+        self.page_at(index).map(|(_, page)| page)
+    }
+
+    /// The page at `index`, with the index as the document counts its pages.
+    fn page_at(&self, index: u32) -> Result<(usize, &Page), Error> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|at| self.laid_out.page(at).map(|page| (at, page)))
+            .ok_or(Error::NoPage {
+                index,
+                count: self.page_count(),
+            })
+    }
+}
+
+/// The options of a document that JavaScript opens: the target whose ID `target` gives,
+/// or the base target without one, as [`Options::default`] has it, and
+/// the defaults of the other options. The ID is read here once, where it enters from
+/// JavaScript.
+///
+/// # Errors
+///
+/// Returns an error when no target has the ID.
+pub fn options(target: Option<&str>) -> Result<Options, Error> {
+    let mut options = Options::default();
+    if let Some(id) = target {
+        options.configuration = Configuration::of(id.parse::<Target>().map_err(Error::Target)?);
+    }
+    Ok(options)
+}
+
+/// The options of [`options`] for `target`, with the local date and time that `DATE` and `TIME`
+/// fields show: `now`, written as `YYYY-MM-DDTHH:MM:SSZ` with the digits of the local clock,
+/// such as the time when Word printed the page that a comparison reads. Without it, the fields
+/// show the results stored in the file.
+///
+/// # Errors
+///
+/// Returns an error when no target has the ID or `now` is not written in that form.
+pub fn options_at(target: Option<&str>, now: Option<&str>) -> Result<Options, Error> {
+    let mut options = options(target)?;
+    if let Some(text) = now {
+        let time = DateTime::parse_utc(text).ok_or_else(|| Error::Time(text.to_owned()))?;
+        options.now = Some(time);
+    }
+    Ok(options)
+}
+
+/// Converts a count for JavaScript, which reads it as an unsigned 32-bit number.
+fn count(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests;

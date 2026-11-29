@@ -1,0 +1,50 @@
+[package]
+name = "f-office-fonts"
+description = "Font database, metrics and outlines."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The open fonts of Compatifont and their addition to a font database (`open_fonts`), with the
+# TOML reader of their descriptions; each family with its font files behind its own feature,
+# off by default since each adds megabytes to a program.
+open-fonts = ["dep:compatifont-fonts", "compatifont/toml"]
+arimo-cf = ["open-fonts", "compatifont-fonts/arimo-cf"]
+tinos-cf = ["open-fonts", "compatifont-fonts/tinos-cf"]
+celeborn-cf = ["open-fonts", "compatifont-fonts/celeborn-cf"]
+caladea-cf = ["open-fonts", "compatifont-fonts/caladea-cf"]
+intos-cf = ["open-fonts", "compatifont-fonts/intos-cf"]
+intos-display-cf = ["open-fonts", "compatifont-fonts/intos-display-cf"]
+curunir-cf = ["open-fonts", "compatifont-fonts/curunir-cf"]
+gelasio-cf = ["open-fonts", "compatifont-fonts/gelasio-cf"]
+arimo-narrow-cf = ["open-fonts", "compatifont-fonts/arimo-narrow-cf"]
+caladea-math-cf = ["open-fonts", "compatifont-fonts/caladea-math-cf"]
+sindar-cf = ["open-fonts", "compatifont-fonts/sindar-cf"]
+comic-relief-cf = ["open-fonts", "compatifont-fonts/comic-relief-cf"]
+noto-symbols-cf = ["open-fonts", "compatifont-fonts/noto-symbols-cf"]
+
+[dependencies]
+# The Compatifont format: which fonts can replace which, and in which ways. Pinned to a commit of
+# the owner's repository; the TOML reader stays out, so that a WebAssembly build has none.
+compatifont = { git = "https://github.com/osolmaz/compatifont", rev = "5b7239d2cadb57df6190e1e9b74e440cfdc044b0", default-features = false }
+# The open fonts of Compatifont, from the same commit as the format.
+compatifont-fonts = { git = "https://github.com/osolmaz/compatifont", rev = "5b7239d2cadb57df6190e1e9b74e440cfdc044b0", optional = true }
+f-office-truetype = { version = "0.1.0", path = "../f-office-truetype" }
+# Pinned: 0.15.0 reads fonts with read-fonts 0.46, the version that skrifa 0.49 uses, so the
+# workspace holds one font reader and the shaper takes the face that the database holds. Raise
+# it only together with skrifa, after a check that both name the same read-fonts version.
+harfrust = { version = "=0.15.0", default-features = false, features = ["std"] }
+skrifa = { version = "0.49.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# Builds the small fonts of the layout values tests, whose glyph order, kerning and ligatures
+# the tests choose. The version is the one that the lock file already holds.
+write-fonts = { version = "=0.48.1", features = ["read"] }

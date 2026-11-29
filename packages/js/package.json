@@ -1,0 +1,51 @@
+{
+  "name": "@f-office/wasm",
+  "version": "0.1.0",
+  "description": "Render and convert DOCX documents to pixels and PDF with Microsoft Word layout in browsers and Node.js.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/osolmaz/f-office.git",
+    "directory": "packages/js"
+  },
+  "homepage": "https://f-office.org",
+  "bugs": "https://github.com/osolmaz/f-office/issues",
+  "keywords": [
+    "docx",
+    "word",
+    "pdf",
+    "render",
+    "wasm",
+    "webassembly",
+    "office"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "default": "./dist/worker.js"
+    },
+    "./wasm": "./dist/wasm/f_office_wasm_bg.wasm"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/smoke.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}
