@@ -141,6 +141,12 @@ pub enum Piece {
         /// when its single line exceeds the text's. `None` where the run has no face, as for a
         /// label's legacy spacer or picture bullet.
         run_face: Option<FaceIndex>,
+        /// Whether the object attaches to the word before it with no break opportunity before
+        /// the object, while still allowing a break after it: true for single inline VML vector
+        /// shapes (`w:pict` without `v:imagedata`, `v:group`, or `o:hr="t"`) and false for inline
+        /// pictures, OLE objects, VML groups, horizontal rules, DrawingML (`wp:inline`) shapes,
+        /// and list label spacers.
+        joins_before: bool,
     },
 }
 
@@ -1484,7 +1490,14 @@ fn word_end(pieces: &[Piece], i: usize, frame: &Frame) -> usize {
                 | Piece::Diagonal { .. }
                 | Piece::NoteMarkEnd,
             ) => j += 1,
-            Some(Piece::Advance(_)) => return j + 1,
+            // A single inline VML vector shape attaches to the word before it and allows a break
+            // after it.
+            Some(
+                Piece::Object {
+                    joins_before: true, ..
+                }
+                | Piece::Advance(_),
+            ) => return j + 1,
             // A footnote reference's mark is text of its word, where the quirk says so: the
             // word goes on after it unless its last glyph and the next piece allow a break.
             // quirk: NoteReferenceBreak (src/quirks.rs)
@@ -1708,21 +1721,59 @@ pub fn opening_mark(ch: char) -> bool {
     )
 }
 
-/// Whether a kerned run closes up the pair of punctuation marks `left` and `right` by half an
-/// em: `left` has a blank right half in every font, or `right` is an opening mark, and both are
-/// marks. The colon, the semicolon and the exclamation mark stand in the middle of the em in
-/// some fonts, so they close up only before an opening mark.
+/// Whether a kerned run closes up the pair of East Asian punctuation marks `left` and `right`
+/// by half an em under the run's East Asian `script` (`w:lang w:eastAsia`): `left` has a blank
+/// right half or `right` is an opening bracket, and both are marks for that script.
+///
+/// - Opening and closing brackets always qualify, even when `script` is `None`.
+/// - Stops (`，`, `。`, `、`, `．`) have a blank right half in Simplified Chinese and Japanese,
+///   stand in the middle in Traditional Chinese, and do not close up without an East Asian
+///   script.
+/// - Colon and semicolon (`：`, `；`) have a blank right half in Simplified Chinese and stand in
+///   the middle in Japanese and Traditional Chinese.
+/// - Exclamation (`！`) has a blank right half in Simplified Chinese only.
+/// - Middle dot (`・`) stands in the middle in Japanese only.
+/// - Question mark (`？`) never closes up.
 #[must_use]
-pub fn kerned_pair(left: char, right: char) -> bool {
-    let middle = |ch: char| {
-        matches!(
+pub fn kerned_pair(left: char, right: char, script: Option<crate::props::EastAsianScript>) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Opening,
+        Closing,
+        Middle,
+    }
+    let kind = |ch: char| -> Option<Kind> {
+        use crate::props::EastAsianScript::{Japanese, Simplified, Traditional};
+        if opening_mark(ch) {
+            return Some(Kind::Opening);
+        }
+        if matches!(
             ch,
-            '\u{30FB}' | '\u{FF1F}' | '\u{FF01}' | '\u{FF1A}' | '\u{FF1B}'
-        )
+            '\u{300D}'
+                | '\u{300F}'
+                | '\u{FF09}'
+                | '\u{3011}'
+                | '\u{3015}'
+                | '\u{3009}'
+                | '\u{300B}'
+                | '\u{FF5D}'
+                | '\u{FF3D}'
+        ) {
+            return Some(Kind::Closing);
+        }
+        match (ch, script) {
+            ('\u{3001}' | '\u{3002}' | '\u{FF0C}' | '\u{FF0E}', Some(Simplified | Japanese))
+            | ('\u{FF01}' | '\u{FF1A}' | '\u{FF1B}', Some(Simplified)) => Some(Kind::Closing),
+            ('\u{3001}' | '\u{3002}' | '\u{FF0C}' | '\u{FF0E}', Some(Traditional))
+            | ('\u{FF1A}' | '\u{FF1B}', Some(Japanese | Traditional))
+            | ('\u{30FB}', Some(Japanese)) => Some(Kind::Middle),
+            _ => None,
+        }
     };
-    let mark = |ch: char| closing_mark(ch) || opening_mark(ch) || middle(ch);
-    let blank_right = closing_mark(left) && !middle(left);
-    mark(left) && mark(right) && (blank_right || opening_mark(right))
+    matches!(
+        (kind(left), kind(right)),
+        (Some(Kind::Closing), Some(_)) | (Some(_), Some(Kind::Opening))
+    )
 }
 
 /// Whether a piece is a space glyph that a line may break at and stretch: not an equation
@@ -2538,6 +2589,7 @@ mod tests {
             drawing: None,
             underlined: false,
             run_face: None,
+            joins_before: false,
         };
         let mut pieces = glyphs("ab ");
         pieces.push(object);
@@ -2551,6 +2603,55 @@ mod tests {
     }
 
     #[test]
+    fn attaches_a_joining_object_to_its_preceding_word_only() {
+        let obj = |width: i64, joins_before: bool| Piece::Object {
+            width: Length::from_units(width),
+            height: Length::from_units(100),
+            raised: Length::ZERO,
+            picture: None,
+            drawing: None,
+            underlined: false,
+            run_face: None,
+            joins_before,
+        };
+        let mut pieces = glyphs("ab cd");
+        pieces.push(obj(60, true));
+        assert_eq!(texts(&break_lines(&pieces, &frame(85))), vec!["ab ", "cd|"]);
+        let mut non_joining = glyphs("ab cd");
+        non_joining.push(obj(60, false));
+        assert_eq!(
+            texts(&break_lines(&non_joining, &frame(85))),
+            vec!["ab cd", "|"]
+        );
+        let mut after_text = glyphs("ab ");
+        after_text.push(obj(50, true));
+        after_text.extend(glyphs("ef"));
+        assert_eq!(
+            texts(&break_lines(&after_text, &frame(85))),
+            vec!["ab |", "ef"]
+        );
+        let mut two_objs = glyphs("ab ");
+        two_objs.push(obj(50, true));
+        two_objs.push(obj(50, true));
+        assert_eq!(
+            texts(&break_lines(&two_objs, &frame(85))),
+            vec!["ab |", "|"]
+        );
+        let mut hyphen = glyphs("ab cd-");
+        hyphen.push(obj(60, true));
+        assert_eq!(
+            texts(&break_lines(&hyphen, &frame(85))),
+            vec!["ab cd-", "|"]
+        );
+        let mut overlong = glyphs("ab cd");
+        overlong.push(obj(75, true));
+        assert_eq!(
+            texts(&break_lines(&overlong, &frame(85))),
+            vec!["ab ", "cd", "|"]
+        );
+    }
+
+    #[test]
     fn measures_an_object_after_a_tab_as_text_with_its_width() {
         let object = Piece::Object {
             width: Length::from_units(50),
@@ -2560,6 +2661,7 @@ mod tests {
             drawing: None,
             underlined: false,
             run_face: None,
+            joins_before: false,
         };
         let mut after = vec![object];
         after.extend(glyphs("ab  "));
@@ -2945,6 +3047,7 @@ mod tests {
             drawing: None,
             underlined: false,
             run_face: None,
+            joins_before: false,
         };
         assert_eq!(texts(&break_lines(&[wide], &frame(100))), ["|"]);
         // Text after it goes to the next line, and an overlong word still breaks inside.
@@ -3005,19 +3108,39 @@ mod tests {
 
     #[test]
     fn closes_up_pairs_after_a_blank_right_half_or_before_an_opening_mark() {
-        let kerned = |pair: &str| {
-            let mut chars = pair.chars();
-            let (left, right) = (chars.next().unwrap(), chars.next().unwrap());
-            super::kerned_pair(left, right)
+        use crate::props::EastAsianScript::{Japanese, Simplified, Traditional};
+        let check = |script, yes: &[&str], no: &[&str]| {
+            let kerned = |pair: &str| {
+                let mut chars = pair.chars();
+                super::kerned_pair(chars.next().unwrap(), chars.next().unwrap(), script)
+            };
+            assert!(yes.iter().all(|pair| kerned(pair)));
+            assert!(no.iter().all(|pair| !kerned(pair)));
         };
-        for pair in [
-            "。」", "，（", "」「", "）。", "。。", "、、", "：「", "・（", "（（",
-        ] {
-            assert!(kerned(pair), "{pair}");
-        }
-        for pair in ["！？", "：：", "・・", "测（", "）测", "」a"] {
-            assert!(!kerned(pair), "{pair}");
-        }
+        check(
+            Some(Japanese),
+            &[
+                "。」", "，（", "」「", "）。", "。。", "、、", "：「", "・（", "（（", "）・",
+            ],
+            &[
+                "！，", "！（", "）！", "！？", "？（", "）？", "：：", "・・",
+            ],
+        );
+        check(
+            Some(Simplified),
+            &[
+                "！，", "！（", "！！", "）！", "：，", "：：", "；；", "，，",
+            ],
+            &[
+                "！？", "？（", "）？", "・（", "）・", "测（", "）测", "」a",
+            ],
+        );
+        check(
+            Some(Traditional),
+            &["），", "。「", "：（", "）：", "、（"],
+            &["，，", "，。", "。、", "！，", "！（", "・（", "？（"],
+        );
+        check(None, &["）【", "】）"], &["），", "。「"]);
     }
 
     #[test]

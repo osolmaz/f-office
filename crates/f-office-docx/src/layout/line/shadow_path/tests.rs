@@ -71,6 +71,7 @@ fn face() -> Face {
         reflection: None,
         relief: None,
         kerned: false,
+        east_asian_script: None,
         ligatures: false,
         scale: None,
         standing: crate::text::Standing::default(),

@@ -275,11 +275,21 @@ pub type BookmarkPages = std::collections::HashMap<String, String>;
 /// The number context of each bookmark's paragraph.
 pub type BookmarkNumbers = std::collections::HashMap<String, NumberContext>;
 
+/// A band that a `wrapTopAndBottom` floating drawing or `notBeside` frame keeps free of text,
+/// with its vertical extent (`top` to `bottom`) and horizontal extent (`left` to `right`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Band {
+    top: Length,
+    bottom: Length,
+    left: Length,
+    right: Length,
+}
+
 /// The wraps of floating drawings that are placed from a page or its margins, with the index
 /// of the page that each one lies on.
 #[derive(Clone, Debug, Default)]
 pub struct PageWraps {
-    bands: Vec<(usize, (Length, Length))>,
+    bands: Vec<(usize, Band)>,
     squares: Vec<(usize, floating::Square)>,
     /// The pages that the anchor paragraphs of the drawings of the bands and the squares do
     /// not come before.
@@ -1225,9 +1235,9 @@ pub struct Layout<'a> {
     style_page: Option<(std::rc::Rc<style_refs::StyledPages>, usize)>,
     /// The paragraph being measured, for relative number references.
     number_context: Option<NumberContext>,
-    /// The bands of the page being filled that floating drawings keep free of text, as top
-    /// and bottom.
-    bands: Vec<(Length, Length)>,
+    /// The bands of the page being filled that floating drawings keep free of text, with their
+    /// vertical and horizontal extents.
+    bands: Vec<Band>,
     /// The measured texts whose words may take automatic hyphenation points, while a paragraph
     /// that the document's automatic hyphenation applies to is measured; else `None`.
     hyphen_runs: Option<Vec<measure::HyphenRun>>,

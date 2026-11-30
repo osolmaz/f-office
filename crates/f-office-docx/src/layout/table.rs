@@ -564,9 +564,22 @@ impl Layout<'_> {
         }
         let outer = self.column.clone();
         let least = self.least_widths_for(table, &style);
-        let shape = Shape::new(table, style, &outer, &self.shape_context(), &least);
+        let mut table_column = outer.clone();
+        let mut shape = Shape::new(
+            table,
+            style.clone(),
+            &table_column,
+            &self.shape_context(),
+            &least,
+        );
+        if outer.cell.is_none()
+            && self.page.is_none()
+            && self.clear_table_wraps(&shape, &outer, &mut table_column)
+        {
+            shape = Shape::new(table, style, &table_column, &self.shape_context(), &least);
+        }
         let around = Around {
-            column: &outer,
+            column: &table_column,
             kept_before,
             rest,
         };
@@ -589,6 +602,93 @@ impl Layout<'_> {
         } else {
             super::TableChain::Ends
         };
+    }
+
+    /// Moves a body inline table below overlapping `wrapTopAndBottom` bands or wrapped floating
+    /// boxes (`self.squares`) that intrude into `outer` and leave no clear horizontal band wide
+    /// enough for the table, or narrows `table_column` to the clear band beside intruding wraps
+    /// when the table fits there. Wraps wholly outside `outer` (such as margin or other-column
+    /// drawings) do not move the table. Returns `true` when `table_column` changed and the
+    /// table's [`Shape`] must be rebuilt.
+    fn clear_table_wraps(
+        &mut self,
+        shape: &Shape,
+        outer: &Column,
+        table_column: &mut Column,
+    ) -> bool {
+        if self.bands.is_empty() && self.squares.is_empty() {
+            return false;
+        }
+        let Some((&grid_start, &grid_end)) = shape.grid.lines.first().zip(shape.grid.lines.last())
+        else {
+            return false;
+        };
+        let table_width = grid_end - grid_start;
+        let (col_left, col_right) = (outer.left, outer.left + outer.width);
+        let start_y = self.y;
+        let limit = self.bands.len() + self.squares.len() + 1;
+        for _ in 0..limit {
+            if let Some(below) = self.intruding_band_below(col_left, col_right) {
+                if !self.advance_below_wrap(below, start_y) {
+                    return false;
+                }
+                continue;
+            }
+            let band = (self.y, self.y + Length::from_units(1));
+            let intruding: Vec<_> = self
+                .squares
+                .iter()
+                .filter(|sq| sq.top <= self.y && self.y < sq.bottom)
+                .filter_map(|sq| {
+                    let (left, right) = sq.across(band)?;
+                    (right > col_left && left < col_right).then_some((sq, left, right))
+                })
+                .collect();
+            if intruding.is_empty() {
+                return false;
+            }
+            let gaps = clear_horizontal_gaps(col_left, col_right, &intruding);
+            let next_below = intruding
+                .iter()
+                .map(|&(sq, _, _)| sq.bottom)
+                .filter(|&b| b > self.y)
+                .min();
+            if let Some((gl, gr)) = gaps.iter().copied().find(|&(a, b)| b - a >= table_width) {
+                table_column.left = gl;
+                table_column.width = gr - gl;
+                return true;
+            }
+            let Some(below) = next_below else {
+                return false;
+            };
+            if !self.advance_below_wrap(below, start_y) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Moves `self.y` to `below`, unless the table is the first thing on the page and moving
+    /// below the wrap would push it past the body's bottom (such as a full-page header wrap),
+    /// in which case `self.y` returns to `start_y` and `false` is returned.
+    fn advance_below_wrap(&mut self, below: Length, start_y: Length) -> bool {
+        if self.page_has_no_line() && below >= self.body_end() {
+            self.move_to(start_y);
+            return false;
+        }
+        self.move_to(below);
+        true
+    }
+
+    /// The lowest bottom of any `wrapTopAndBottom` or `notBeside` band that covers `self.y` and
+    /// intrudes horizontally into `[col_left, col_right]`.
+    fn intruding_band_below(&self, col_left: Length, col_right: Length) -> Option<Length> {
+        self.bands
+            .iter()
+            .filter(|b| b.top <= self.y && self.y < b.bottom)
+            .filter(|b| b.right > col_left && b.left < col_right)
+            .map(|b| b.bottom)
+            .max()
     }
 
     /// The table without its hidden rows that show nothing, or `None` when it has none: rows
@@ -796,6 +896,62 @@ fn least_row_height(border: Length, cells: &[(Length, Sides<Length>)], height: L
         .max()
         .unwrap_or(Length::ZERO);
     border + content.max(height + margins)
+}
+
+/// The clear horizontal bands within `[col_left, col_right]` left uncovered by `intruding` wrap
+/// squares (each with its `(left, right)` span at the table's `y`), honoring each square's
+/// [`crate::floating::WrapSides`].
+fn clear_horizontal_gaps(
+    col_left: Length,
+    col_right: Length,
+    intruding: &[(&super::floating::Square, Length, Length)],
+) -> Vec<(Length, Length)> {
+    let mut gaps = vec![(col_left, col_right)];
+    for &(sq, left, right) in intruding {
+        let (fl, fr) = forbidden_span(col_left, col_right, sq.sides, left, right);
+        gaps = subtract_span(&gaps, fl, fr);
+    }
+    gaps
+}
+
+/// The horizontal interval within `[col_left, col_right]` blocked by a wrap spanning `[left, right]`.
+fn forbidden_span(
+    col_left: Length,
+    col_right: Length,
+    sides: Option<crate::floating::WrapSides>,
+    left: Length,
+    right: Length,
+) -> (Length, Length) {
+    match sides {
+        Some(crate::floating::WrapSides::Left) => (left, col_right),
+        Some(crate::floating::WrapSides::Right) => (col_left, right),
+        Some(crate::floating::WrapSides::Largest) => {
+            if left - col_left >= col_right - right {
+                (left, col_right)
+            } else {
+                (col_left, right)
+            }
+        }
+        Some(crate::floating::WrapSides::Both) | None => (left, right),
+    }
+}
+
+/// Removes `[fl, fr]` from each interval in `gaps`, keeping non-empty remainders in order.
+fn subtract_span(gaps: &[(Length, Length)], fl: Length, fr: Length) -> Vec<(Length, Length)> {
+    let mut next = Vec::with_capacity(gaps.len() + 1);
+    for &(a, b) in gaps {
+        if fr <= a || fl >= b {
+            next.push((a, b));
+        } else {
+            if a < fl {
+                next.push((a, fl));
+            }
+            if fr < b {
+                next.push((fr, b));
+            }
+        }
+    }
+    next
 }
 
 #[cfg(test)]

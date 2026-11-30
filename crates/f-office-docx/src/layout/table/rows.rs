@@ -101,7 +101,7 @@ struct CellState {
     sides: Option<(Length, Length)>,
     place: Option<crate::layout::CellPlace>,
     squares: Vec<Square>,
-    bands: Vec<(Length, Length)>,
+    bands: Vec<crate::layout::Band>,
     carried: bool,
 }
 
@@ -859,8 +859,8 @@ impl Layout<'_> {
             self.output.pages.len(),
         );
         // The text of a cell keeps out of the floating tables and the wraps of the drawings of
-        // that cell only, and below the bands that the flow holding it keeps.
-        let bands = self.bands.clone();
+        // that cell only, and below the bands that intrude into the cell horizontally.
+        let bands = self.cell_bands(slot);
         let outer = self.swap_cell_state(CellState {
             floor: Some(CellFloor::Clear),
             top: Some(top + slot.margins.top),
@@ -939,6 +939,15 @@ impl Layout<'_> {
         };
         self.table_twips.carried = outer_carried;
         bottom
+    }
+
+    /// The outer `wrapTopAndBottom` / `notBeside` bands that overlap `slot` horizontally.
+    fn cell_bands(&self, slot: &Slot) -> Vec<crate::layout::Band> {
+        self.bands
+            .iter()
+            .copied()
+            .filter(|b| b.right > slot.left && b.left < slot.right)
+            .collect()
     }
 
     /// Puts `state` in the place of the state that a table cell starts afresh, and gives the

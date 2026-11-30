@@ -1,4 +1,11 @@
-import type { OpenOptions, OutlineEntry, PageSizePoints } from "@f-office/core";
+import type {
+  OpenOptions,
+  OutlineEntry,
+  PageRect,
+  PageSizePoints,
+  SearchMatch,
+  SearchOptions,
+} from "@f-office/core";
 import {
   createRecyclableWorkerRenderer,
   type WorkerDocumentInfo,
@@ -9,6 +16,11 @@ import {
   openWithOnDemandFonts,
   resolveDefaultFontFetcher,
 } from "./fonts.js";
+import {
+  computeScrollTarget,
+  groupHighlightsByPage,
+  mountHighlightsLayer,
+} from "./highlights.js";
 import {
   computeCurrentPage,
   computeFitZoom,
@@ -24,7 +36,9 @@ import { mountTextLayer } from "./text-layer.js";
 import type {
   DocsOptions,
   DocsSource,
+  HighlightItem,
   LoadedDocumentInfo,
+  ScrollToOptions,
   ZoomSetting,
 } from "./types.js";
 
@@ -45,6 +59,7 @@ interface MountedTile {
 interface PageSlot {
   readonly root: HTMLDivElement;
   readonly tilesLayer: HTMLDivElement;
+  readonly highlightsLayer: HTMLDivElement;
   readonly textLayer: HTMLDivElement | null;
   textLoadedForZoom: number | null;
 }
@@ -83,6 +98,8 @@ export class FOfficeDocs {
   #activeDocId: number | null = null;
   #pageSizes: PageSizePoints[] = [];
   #outline: OutlineEntry[] = [];
+  #highlights: HighlightItem[] = [];
+  #highlightsByPage = new Map<number, HighlightItem[]>();
   #zoomSetting: ZoomSetting;
   #effectiveZoom: number;
   #layout: DocumentLayout;
@@ -244,6 +261,14 @@ export class FOfficeDocs {
 
   /** Scrolls smoothly or immediately to the zero-based `page` index. */
   goToPage(page: number, behavior: ScrollBehavior = "auto"): void {
+    this.scrollTo(page, undefined, { behavior, block: "start" });
+  }
+
+  /**
+   * Scrolls to `page`, optionally focusing a specific point-space rectangle `rect` (such as a
+   * `SearchMatch.rects[0]` or annotation box).
+   */
+  scrollTo(page: number, rect?: PageRect, options?: ScrollToOptions): void {
     const clamped = Math.max(
       0,
       Math.min(this.#layout.pages.length - 1, Math.floor(page)),
@@ -252,10 +277,65 @@ export class FOfficeDocs {
     if (!box) {
       return;
     }
-    this.#scroller.scrollTo({
-      top: Math.max(0, box.top - this.#padding),
-      behavior,
-    });
+    const vw = this.#scroller.clientWidth || this.#container.clientWidth || 800;
+    const vh = this.#scroller.clientHeight || this.#container.clientHeight || 600;
+    const target = computeScrollTarget(
+      box,
+      rect,
+      {
+        scrollTop: this.#scroller.scrollTop,
+        scrollLeft: this.#scroller.scrollLeft,
+        width: vw,
+        height: vh,
+      },
+      this.#padding,
+      options?.block ?? "center",
+    );
+    const scrollOpts: ScrollToOptions & { top: number; left?: number } = {
+      top: target.top,
+      behavior: options?.behavior ?? "auto",
+    };
+    if (target.left !== undefined) {
+      scrollOpts.left = target.left;
+    }
+    this.#scroller.scrollTo(scrollOpts);
+  }
+
+  /**
+   * Searches the entire open document in the Web Worker over the compact text map without
+   * rasterizing offscreen pages.
+   */
+  async search(query: string, options?: SearchOptions): Promise<SearchMatch[]> {
+    if (this.#activeDocId === null) {
+      return [];
+    }
+    const worker = await this.#ensureClient();
+    return worker.search(this.#activeDocId, query, options);
+  }
+
+  /**
+   * Sets the active highlight overlay items. Mounted visible pages update immediately; offscreen
+   * pages render their highlights lazily as they enter the viewport.
+   */
+  setHighlights(items: readonly HighlightItem[]): void {
+    this.#highlights = [...items];
+    this.#highlightsByPage = groupHighlightsByPage(this.#highlights);
+    this.#refreshMountedHighlights();
+  }
+
+  /**
+   * Removes all highlights, or only highlights matching `kind` when specified (for example
+   * `clearHighlights("search")` preserves `"note"` / `"comment"` highlights).
+   */
+  clearHighlights(kind?: string): void {
+    if (kind === undefined) {
+      this.#highlights = [];
+      this.#highlightsByPage.clear();
+    } else {
+      this.#highlights = this.#highlights.filter((item) => (item.kind ?? "search") !== kind);
+      this.#highlightsByPage = groupHighlightsByPage(this.#highlights);
+    }
+    this.#refreshMountedHighlights();
   }
 
   /** Returns the zero-based index of the currently centered/top visible page. */
@@ -385,6 +465,14 @@ export class FOfficeDocs {
       tilesLayer.style.inset = "0";
       root.appendChild(tilesLayer);
 
+      const highlightsLayer = this.#doc.createElement("div");
+      highlightsLayer.dataset.layer = "highlights";
+      highlightsLayer.style.position = "absolute";
+      highlightsLayer.style.inset = "0";
+      highlightsLayer.style.pointerEvents = "none";
+      highlightsLayer.style.overflow = "hidden";
+      root.appendChild(highlightsLayer);
+
       let textLayer: HTMLDivElement | null = null;
       if (this.#enableTextLayer) {
         textLayer = this.#doc.createElement("div");
@@ -395,14 +483,32 @@ export class FOfficeDocs {
       }
 
       this.#stage.appendChild(root);
-      slot = { root, tilesLayer, textLayer, textLoadedForZoom: null };
+      slot = { root, tilesLayer, highlightsLayer, textLayer, textLoadedForZoom: null };
       this.#pageSlots.set(box.index, slot);
+      mountHighlightsLayer(
+        slot.highlightsLayer,
+        this.#highlightsByPage.get(box.index) ?? [],
+        box,
+      );
     }
     slot.root.style.left = `${box.left}px`;
     slot.root.style.top = `${box.top}px`;
     slot.root.style.width = `${box.width}px`;
     slot.root.style.height = `${box.height}px`;
     return slot;
+  }
+
+  #refreshMountedHighlights(): void {
+    for (const [pageIdx, slot] of this.#pageSlots) {
+      const box = this.#layout.pages[pageIdx];
+      if (box) {
+        mountHighlightsLayer(
+          slot.highlightsLayer,
+          this.#highlightsByPage.get(pageIdx) ?? [],
+          box,
+        );
+      }
+    }
   }
 
   async #renderTile(
@@ -603,6 +709,8 @@ export class FOfficeDocs {
     this.#clearSlotsAndTiles();
     this.#pageSizes = [];
     this.#outline = [];
+    this.#highlights = [];
+    this.#highlightsByPage.clear();
     this.#currentPage = 0;
     this.#layout = {
       pages: [],

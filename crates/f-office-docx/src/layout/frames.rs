@@ -306,7 +306,12 @@ impl Layout<'_> {
                 narrowest,
                 start_past: StartPastWrap::Whole,
             }),
-            FrameWrap::NotBeside => self.bands.push((top - v_space, bottom + v_space)),
+            FrameWrap::NotBeside => self.bands.push(super::Band {
+                top: top - v_space,
+                bottom: bottom + v_space,
+                left: left - h_space,
+                right: left + width + h_space,
+            }),
             FrameWrap::None => {}
         }
     }
@@ -413,7 +418,7 @@ impl Layout<'_> {
                 resolved.get(start..end).unwrap_or_default(),
             );
             let band = self.band_before(run, frame, place);
-            let reaches = band.filter(|band| band.0 < self.y);
+            let reaches = band.filter(|band| band.top < self.y);
             if reaches.is_some() || !follows {
                 places.push((start, place));
             }
@@ -428,7 +433,7 @@ impl Layout<'_> {
                         lay(self);
                         let Some(at) = waiting
                             .iter()
-                            .position(|band: &(Length, Length)| band.0 < self.y)
+                            .position(|band: &super::Band| band.top < self.y)
                         else {
                             break;
                         };
@@ -452,7 +457,7 @@ impl Layout<'_> {
         (paragraphs, resolved): (&[&Paragraph], &[Resolved]),
         frame: FramePr,
         place: Length,
-    ) -> Option<(Length, Length)> {
+    ) -> Option<super::Band> {
         let keeps_below = frame.wrap == FrameWrap::NotBeside
             && frame.spacing.1 > Length::ZERO
             && frame.y_align.is_none()
@@ -460,13 +465,13 @@ impl Layout<'_> {
         if !keeps_below {
             return None;
         }
-        let (section, story, ..) = self.framed(paragraphs, resolved, frame);
+        let (section, story, (left, _), width) = self.framed(paragraphs, resolved, frame);
         let inner = self.frame_story(None);
         let height = self.layout_without_warnings(|layout| {
             layout.story_in(&section, &story, Length::ZERO, inner).1
         });
         let top = place + frame.y.unwrap_or(Length::ZERO);
-        let v_space = frame.spacing.1;
+        let (h_space, v_space) = frame.spacing;
         let reach = top - v_space;
         // Before the mode, the last line counts with the space after below it, which the frame
         // starts below: a band from the middle of that line takes that line alone.
@@ -478,7 +483,12 @@ impl Layout<'_> {
             .filter(|_| place > reach)
             .map(|line| line.top + line.height.div_toward_zero(2));
         let band_top = last_line_middle.map_or(reach, |middle| reach.min(middle));
-        Some((band_top, frame_bottom(frame, top, top + height) + v_space))
+        Some(super::Band {
+            top: band_top,
+            bottom: frame_bottom(frame, top, top + height) + v_space,
+            left: left - h_space,
+            right: left + width + h_space,
+        })
     }
 
     /// What a frame's place down is measured from. Without `w:vAnchor`, a frame of the body

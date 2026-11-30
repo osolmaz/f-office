@@ -4,7 +4,9 @@
   "description": "Headless F-Office document engine for browsers and Node.js: lay out, render, and export DOCX documents with Microsoft Word pagination.",
   "license": "Apache-2.0",
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/worker.js"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/osolmaz/f-office.git",
@@ -27,7 +29,9 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
+      "browser": "./dist/browser.js",
+      "node": "./dist/node.js",
+      "default": "./dist/browser.js"
     },
     "./worker": {
       "types": "./dist/worker.d.ts",

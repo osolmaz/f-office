@@ -53,6 +53,7 @@ await client.addFont(fontBytes);
 const doc = await client.openDocx(docxBytes, { target: "word-win" });
 const page = await client.renderPage(doc.id, 0, 96 * devicePixelRatio);
 ctx.putImageData(new ImageData(page.pixels, page.width, page.height), 0, 0);
+const matches = await client.search(doc.id, "F-Office", { caseSensitive: false });
 const pdf = await client.writePdf(doc.id);
 await client.closeDocx(doc.id);
 ```
@@ -65,6 +66,20 @@ WebAssembly linear memory can grow but never shrink. For phones and memory-const
 - Render only visible viewport tiles with `doc.renderRegion(pageIndex, { x, y, width, height }, dpi)` instead of full high-DPI pages.
 - Use `createRecyclableWorkerRenderer(() => new Worker(...), { recycleAboveBytes: 128 * 1024 * 1024 })` from `@f-office/core/worker` so WASM linear memory is transparently returned to the OS when documents are closed.
 
+## Content Security Policy (CSP)
+
+When serving apps that run `@f-office/core` under a strict Content Security Policy:
+
+```text
+script-src 'self' 'wasm-unsafe-eval';
+worker-src 'self' blob:;
+connect-src 'self' https://cdn.compatifont.com;
+```
+
+- `'wasm-unsafe-eval'` allows WebAssembly compilation without enabling JavaScript `'unsafe-eval'`.
+- `worker-src` is needed when loading `@f-office/core/worker` as a module worker.
+- `connect-src` should include your font/WASM host (or `'self'` when self-hosted).
+
 ## Bundler notes
 
 - **Vite**: add `@f-office/core` to `optimizeDeps.exclude` in `vite.config.ts` so Vite preserves the `.wasm` asset URL:
@@ -75,7 +90,7 @@ WebAssembly linear memory can grow but never shrink. For phones and memory-const
   ```
 - **Targets**: `"word-win"` (Microsoft Word for Windows) is the default and only stable target.
 - **Browser requirements**: WebAssembly SIMD128 (Chrome 91+, Firefox 89+, Safari 16.4+, Node.js 20+).
-- **Fonts**: Browsers have no system font folder. Pair `@f-office/core` with the independent [Compatifont](https://github.com/osolmaz/compatifont) open fonts (`@compatifont/fonts`) or your own font files.
+- **Fonts & WOFF2**: Browsers have no system font folder. Pair `@f-office/core` with the independent [Compatifont](https://github.com/osolmaz/compatifont) open fonts (`@compatifont/fonts`) or your own font files. `renderer.addFont()` accepts `.ttf`, `.otf`, `.ttc`, `.otc`, and pure-Rust decoded `.woff2`. Full-table WOFF2 preserves exact Word layout metrics; web-subsetted WOFF2 files may omit glyphs or OpenType tables required for identical line breaks.
 
 ## License
 

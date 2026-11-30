@@ -251,10 +251,11 @@ fn takes_back_at_a_rewind_to_a_mark_the_fields_that_a_trial_took_or_found() {
         let mark = layout.mark();
         layout.section_previous = None;
         layout.table_chain = crate::layout::TableChain::Ends;
-        layout.output.found.bands.push((
-            0,
-            (f_office_units::Length::ZERO, f_office_units::Length::ZERO),
-        ));
+        layout
+            .output
+            .found
+            .bands
+            .push((0, crate::layout::Band::default()));
         layout
             .output
             .found_bookmarks

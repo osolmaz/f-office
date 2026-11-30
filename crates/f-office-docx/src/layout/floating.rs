@@ -256,7 +256,12 @@ impl Layout<'_> {
         match drawing.wrap {
             Some(Wrap::TopAndBottom { above, below }) => keep_wrap(
                 page,
-                (y - above, y + band + below),
+                super::Band {
+                    top: y - above,
+                    bottom: y + band + below,
+                    left: x,
+                    right: x + size.width,
+                },
                 &mut self.bands,
                 &mut self.output.found.bands,
                 &earlier.bands,
@@ -1493,7 +1498,7 @@ impl Square {
     /// The left and right edges that a line from `top` to `bottom` keeps out of: the bounds
     /// with the wrap distances, or the outline's on the line's band. `None` where the line
     /// does not meet the outline.
-    fn across(&self, band: (Length, Length)) -> Option<(Length, Length)> {
+    pub(super) fn across(&self, band: (Length, Length)) -> Option<(Length, Length)> {
         match &self.outline {
             Some(outline) => outline.across(band),
             None => Some((self.left, self.right)),

@@ -54,6 +54,7 @@ fn plain_face(metrics: crate::FaceMetrics, size: Length, line_height: LineHeight
         reflection: None,
         relief: None,
         kerned: false,
+        east_asian_script: None,
         ligatures: false,
         scale: None,
         standing: super::Standing::default(),

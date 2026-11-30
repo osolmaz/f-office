@@ -6,7 +6,7 @@ import {
   type OpfsSyncAccessHandle,
   Renderer,
   wasmMemoryBytes,
-} from "./index.js";
+} from "./browser.js";
 import type {
   FontNeed,
   OpenOptions,
@@ -14,6 +14,8 @@ import type {
   PageSizePoints,
   PixelRegion,
   RenderedPageData,
+  SearchMatch,
+  SearchOptions,
   TargetId,
   TextRun,
   WasmInitSource,
@@ -42,6 +44,7 @@ type WorkerPayload =
   | { op: "writePdf"; docId: number }
   | { op: "writePdfBlob"; docId: number }
   | { op: "textRuns"; docId: number; page: number }
+  | { op: "search"; docId: number; query: string; options?: SearchOptions }
   | { op: "memoryBytes" }
   | { op: "dispose" };
 
@@ -88,6 +91,12 @@ export interface WorkerRendererClient {
   /** Streams PDF chunks out of WASM directly into a `Blob` without a contiguous WASM buffer. */
   writePdfBlob(docId: number): Promise<Blob>;
   textRuns(docId: number, page: number): Promise<TextRun[]>;
+  /** Searches all stories of the document over the compact text map without rendering pages. */
+  search(
+    docId: number,
+    query: string,
+    options?: SearchOptions,
+  ): Promise<SearchMatch[]>;
   memoryBytes(): Promise<number>;
   closeDocx(docId: number): Promise<void>;
   dispose(): Promise<void>;
@@ -195,6 +204,12 @@ export function createWorkerRenderer(worker: Worker): WorkerRendererClient {
     writePdf: (docId) => call<Uint8Array>({ op: "writePdf", docId }),
     writePdfBlob: (docId) => call<Blob>({ op: "writePdfBlob", docId }),
     textRuns: (docId, page) => call<TextRun[]>({ op: "textRuns", docId, page }),
+    search: (docId, query, options) =>
+      call<SearchMatch[]>(
+        options === undefined
+          ? { op: "search", docId, query }
+          : { op: "search", docId, query, options },
+      ),
     memoryBytes: () => call<number>({ op: "memoryBytes" }),
     closeDocx: (docId) => call<void>({ op: "closeDocx", docId }),
     dispose: () => call<void>({ op: "dispose" }),
@@ -267,6 +282,7 @@ export function createRecyclableWorkerRenderer(
     writePdf: (docId) => inner.writePdf(docId),
     writePdfBlob: (docId) => inner.writePdfBlob(docId),
     textRuns: (docId, page) => inner.textRuns(docId, page),
+    search: (docId, query, searchOpts) => inner.search(docId, query, searchOpts),
     memoryBytes: () => inner.memoryBytes(),
     closeDocx: async (docId) => {
       openDocs.delete(docId);
@@ -452,6 +468,9 @@ if (
         }
         case "textRuns":
           value = requireDoc(req.docId).textRuns(req.page);
+          break;
+        case "search":
+          value = requireDoc(req.docId).search(req.query, req.options);
           break;
         case "closeDocx": {
           const entry = docs.get(req.docId);

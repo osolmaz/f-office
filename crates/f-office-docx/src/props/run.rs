@@ -240,7 +240,7 @@ impl BidiScript {
 }
 
 /// The theme script of an East Asian language.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EastAsianScript {
     /// Japanese (`Jpan`).
     Japanese,

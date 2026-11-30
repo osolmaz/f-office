@@ -6,7 +6,7 @@ use f_office_units::Length;
 
 use super::SingleLine;
 use crate::FaceMetrics;
-use crate::props::{BidiLanguageClass, Strike, Underline};
+use crate::props::{BidiLanguageClass, EastAsianScript, Strike, Underline};
 use f_office_units::div_round;
 
 /// One font face at one size with the run settings that painting needs.
@@ -58,6 +58,9 @@ pub struct Face {
     pub relief: Option<TextRelief>,
     /// Whether the run's pairs of glyphs are kerned.
     pub kerned: bool,
+    /// The East Asian script of the run's language (`w:lang w:eastAsia`, or the document's
+    /// `w:themeFontLang`), used for East Asian punctuation kerning (`lines::kerned_pair`).
+    pub east_asian_script: Option<EastAsianScript>,
     /// Whether the run turns standard ligatures on in a document of a mode that joins them.
     pub ligatures: bool,
     /// The run's character scale in percent (`w:w`), if any, with which some targets draw its

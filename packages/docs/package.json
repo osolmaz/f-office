@@ -4,7 +4,9 @@
   "description": "Drop-in F-Office Docs browser component (<f-office-docs>) with tiled viewport scrolling, zoom, worker recycling, and on-demand font loading built on @f-office/core.",
   "license": "Apache-2.0",
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/element.js"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/osolmaz/f-office.git",

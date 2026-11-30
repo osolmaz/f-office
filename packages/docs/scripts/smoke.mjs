@@ -18,7 +18,7 @@ if (!existsSync(coreLink)) {
 }
 
 const docsMod = await import(path.join(pkgDir, "dist", "index.js"));
-const coreMod = await import(path.join(repoDir, "packages", "core", "dist", "index.js"));
+const coreMod = await import(path.join(repoDir, "packages", "core", "dist", "node.js"));
 
 const {
   FOfficeDocs,
@@ -31,6 +31,10 @@ const {
   computeVisiblePages,
   computeCurrentPage,
   computeVisibleTiles,
+  computeScrollTarget,
+  groupHighlightsByPage,
+  resolveHighlightColor,
+  mountHighlightsLayer,
   LruTileCache,
   FontCache,
   openWithOnDemandFonts,
@@ -212,6 +216,7 @@ function makeLocalClient() {
       return new Blob(chunks, { type: "application/pdf" });
     },
     async textRuns(id, p) { return docs.get(id).textRuns(p); },
+    async search(id, query, opts) { return docs.get(id).search(query, opts); },
     async memoryBytes() { return coreMod.wasmMemoryBytes(); },
     async closeDocx(id) { docs.get(id)?.free(); docs.delete(id); },
     async dispose() {
@@ -247,6 +252,58 @@ try {
   );
   assert.equal(tileImg.width, 128);
   assert.equal(tileImg.height, 128);
+
+  // Verify worker-backed whole-document search, scrollTo target math, and lazy highlights grouping.
+  const searchHits = await client.search(info.id, "viewer");
+  assert.equal(searchHits.length, 1);
+  assert.equal(searchHits[0].page, 0);
+  assert.ok(searchHits[0].snippet.includes("Hello Viewer"));
+  assert.equal(searchHits[0].rects.length, 1);
+
+  const grouped = groupHighlightsByPage([
+    { id: "hit-0", page: 0, rects: searchHits[0].rects, kind: "active" },
+    { id: "note-1", page: 5, rects: [{ left: 72, top: 72, width: 100, height: 14 }], kind: "note" },
+    { id: "empty", page: 2, rects: [] },
+  ]);
+  assert.equal(grouped.size, 2);
+  assert.equal(grouped.get(0)?.length, 1);
+  assert.equal(grouped.get(5)?.length, 1);
+  assert.equal(grouped.has(2), false);
+  assert.ok(resolveHighlightColor({ page: 0, rects: [], kind: "active" }).includes("249"));
+  assert.equal(
+    resolveHighlightColor({ page: 0, rects: [], color: "rgba(1,2,3,0.5)" }),
+    "rgba(1,2,3,0.5)",
+  );
+
+  const target = computeScrollTarget(
+    layout.pages[50],
+    { left: 72, top: 144, width: 80, height: 16 },
+    { scrollTop: 0, scrollLeft: 0, width: 1000, height: 800 },
+    16,
+    "center",
+  );
+  assert.ok(target.top > layout.pages[50].top - 400 && target.top < layout.pages[50].top + 400);
+
+  // Verify mountHighlightsLayer renders scaled highlight divs into a minimal mock DOM layer.
+  const children = [];
+  const mockLayer = {
+    ownerDocument: {
+      createElement(tag) {
+        return { tag, dataset: {}, style: {} };
+      },
+    },
+    replaceChildren() {
+      children.length = 0;
+    },
+    appendChild(el) {
+      children.push(el);
+    },
+  };
+  mountHighlightsLayer(mockLayer, grouped.get(0), layout.pages[0]);
+  assert.equal(children.length, 1);
+  assert.equal(children[0].dataset.highlightKind, "active");
+  assert.equal(children[0].dataset.highlightId, "hit-0");
+  assert.equal(children[0].style.pointerEvents, "none");
 
   const pdfBlob = await client.writePdfBlob(info.id);
   const pdfHead = new TextDecoder().decode(

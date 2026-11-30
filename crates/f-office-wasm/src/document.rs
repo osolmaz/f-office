@@ -19,6 +19,7 @@ use f_office_raster::{Pixmap, RasterError, Rasterizer, Warned};
 const WASM_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::content::{self, FontNeed, OutlineEntry, TextRun};
+use crate::search::{self, SearchMatch, SearchOptions};
 
 /// Why a call failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,6 +379,13 @@ impl Document {
     #[must_use]
     pub fn story_text(&self, story: TextStory) -> Vec<StoryParagraph> {
         self.laid_out.story_text(story)
+    }
+
+    /// Searches all laid-out stories of the document for `query` using the compact text map,
+    /// without rasterizing any page.
+    #[must_use]
+    pub fn search(&self, query: &str, options: SearchOptions) -> Vec<SearchMatch> {
+        search::search_document(&self.laid_out, query, options)
     }
 
     /// Returns the display list of page `index`, which [`Document::render_page`] draws, for a

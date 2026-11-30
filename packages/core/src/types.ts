@@ -74,7 +74,52 @@ export interface TextRun {
   glyphEnds: Uint32Array;
 }
 
-/** Async callback that fetches font file bytes (`.ttf`, `.otf`, `.ttc`, `.otc`) for a family. */
+/** An axis-aligned rectangle on a page in typographic points (1/72 inch) from top-left. */
+export interface PageRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** Options for whole-document text search over the compact text map. */
+export interface SearchOptions {
+  /** Match exact character case when `true`. Defaults to `false`. */
+  caseSensitive?: boolean;
+  /** Require word boundaries around each match when `true`. Defaults to `false`. */
+  wholeWord?: boolean;
+  /** Optional cap on the number of returned matches. */
+  maxResults?: number;
+}
+
+/** Logical UTF-16 character range of a search match within its paragraph. */
+export interface SearchRange {
+  /** Zero-based paragraph index within the matched story. */
+  paragraph: number;
+  /** Start offset in UTF-16 code units within the paragraph text. */
+  start: number;
+  /** Exclusive end offset in UTF-16 code units within the paragraph text. */
+  end: number;
+  /** Stable paragraph address when present (for example `"p12"`). */
+  address?: string;
+}
+
+/** One search match returned by `Document.search()` / `WorkerRendererClient.search()`. */
+export interface SearchMatch {
+  /** Zero-based page index where the match starts. */
+  page: number;
+  /** Highlight rectangles on `page` in typographic points (1/72 inch). */
+  rects: PageRect[];
+  /** Paragraph index, UTF-16 offsets, and optional stable address. */
+  range: SearchRange;
+  /** Short surrounding context excerpt from the matched paragraph. */
+  snippet: string;
+}
+
+/**
+ * Async callback that fetches font file bytes (`.ttf`, `.otf`, `.ttc`, `.otc`, or full-table
+ * `.woff2`) for a family.
+ */
 export type FontFetcher = (
   family: string,
 ) => Promise<Uint8Array[] | Uint8Array | null | undefined>;

@@ -3,10 +3,37 @@ import type {
   LimitProfile,
   OpenOptions,
   OutlineEntry,
+  PageRect,
   PageSizePoints,
+  SearchMatch,
+  SearchOptions,
   TargetId,
   WasmInitSource,
 } from "@f-office/core";
+
+export type { PageRect, SearchMatch, SearchOptions };
+
+/** A highlight overlay item rendered lazily on its target page. */
+export interface HighlightItem {
+  /** Optional caller-defined identifier (for example match index or note ID). */
+  id?: string;
+  /** Zero-based page index where the highlight is rendered. */
+  page: number;
+  /** Highlight rectangles in typographic points (1/72 inch) from the page's top-left corner. */
+  rects: readonly PageRect[];
+  /** Semantic category (`"search"`, `"active"`, `"note"`, `"comment"`, `"selection"`, or custom). */
+  kind?: string;
+  /** Optional CSS background color override. */
+  color?: string;
+}
+
+/** Placement and animation options for `FOfficeDocs.scrollTo()`. */
+export interface ScrollToOptions {
+  /** Scroll animation behavior (`"auto"` | `"smooth"` | `"instant"`). Defaults to `"auto"`. */
+  behavior?: ScrollBehavior;
+  /** Vertical placement within the viewport (`"center"` | `"nearest"` | `"start"`). Defaults to `"center"`. */
+  block?: "center" | "nearest" | "start";
+}
 
 /** Input accepted by `FOfficeDocs.open()`. */
 export type DocsSource =

@@ -173,9 +173,9 @@ pub(super) struct SplitCell {
     keeps: bool,
     /// Whether lines of the cell go on on the next page, also lines that draw nothing.
     pub(super) continues: bool,
-    /// For a cell that stays whole on this page and is not merged with the cell below: its
-    /// items and the bottom of its content.
-    pub(super) whole: Option<(Range<usize>, Length)>,
+    /// For a cell that is not merged with the cell below: its item range and bottom on this page,
+    /// used to apply vertical alignment (`w:vAlign`) within the row's part on this page.
+    pub(super) page_part: Option<(Range<usize>, Length)>,
     /// The parts of the cell for the pages after the next one, when the cell needs more than
     /// two pages, each with its own bottom.
     pub(super) later: Vec<Part>,
@@ -229,10 +229,10 @@ impl Layout<'_> {
             return false;
         }
         let end = cells.iter().map(|cell| cell.end).max().unwrap_or(top);
-        // A cell that stays whole on this page takes its vertical alignment in the part of the
-        // row on this page.
+        // Each cell that is not merged below takes its vertical alignment in the part of the row
+        // on this page, whether it finishes on this page or continues onto the next.
         for (slot, cell) in slots.iter().zip(&cells) {
-            if let Some((range, bottom)) = cell.whole.clone() {
+            if let Some((range, bottom)) = cell.page_part.clone() {
                 let shift = align(slot.align(), end - bottom);
                 self.shift(range, self.device.snap(shift));
             }
@@ -547,21 +547,24 @@ impl Layout<'_> {
             // A line that draws nothing, such as that of an empty paragraph, counts as a line
             // on both sides of the split: it keeps the cell on this page, and it carries the
             // cell on to the next page.
-            Some(stop) => SplitCell {
-                end: stop.y + slot.margins.bottom,
-                next_end: next_part.bottom,
-                keeps: fragment.kept > 0 || stop.items.saturating_sub(fragment.drawn) > drawn,
-                continues: true,
-                whole: None,
-                later: parts.collect(),
-                carried_from: next_part.records.start,
-            },
+            Some(stop) => {
+                let end = stop.y + slot.margins.bottom;
+                SplitCell {
+                    end,
+                    next_end: next_part.bottom,
+                    keeps: fragment.kept > 0 || stop.items.saturating_sub(fragment.drawn) > drawn,
+                    continues: true,
+                    page_part: (!slot.merged_below).then_some((first..self.items.len(), end)),
+                    later: parts.collect(),
+                    carried_from: next_part.records.start,
+                }
+            }
             None => SplitCell {
                 end: bottom,
                 next_end: next + slot.margins.top + slot.margins.bottom,
                 keeps: true,
                 continues: false,
-                whole: (!slot.merged_below).then_some((first..self.items.len(), bottom)),
+                page_part: (!slot.merged_below).then_some((first..self.items.len(), bottom)),
                 later: Vec::new(),
                 carried_from: 0,
             },
@@ -805,7 +808,7 @@ fn region_part(slot: &Slot, open: &Open, next: Length, carried: &mut Vec<Item>) 
             next_end: next + slot.margins.top + slot.margins.bottom,
             keeps: true,
             continues: false,
-            whole: None,
+            page_part: None,
             later: Vec::new(),
             carried_from: 0,
         };
@@ -819,7 +822,7 @@ fn region_part(slot: &Slot, open: &Open, next: Length, carried: &mut Vec<Item>) 
         next_end: part.bottom + dy,
         keeps: true,
         continues: true,
-        whole: None,
+        page_part: None,
         later: Vec::new(),
         carried_from: 0,
     }

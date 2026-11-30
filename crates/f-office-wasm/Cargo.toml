@@ -16,8 +16,11 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [features]
+default = ["woff2"]
 # Preview non-Windows targets (`word-mac`, `word-web`); off by default.
 preview-targets = ["f-office/preview-targets"]
+# Pure-Rust WOFF2 decompression in `Renderer::add_font`.
+woff2 = ["f-office-fonts/woff2"]
 
 [dependencies]
 f-office = { version = "0.2.0", path = "../f-office" }

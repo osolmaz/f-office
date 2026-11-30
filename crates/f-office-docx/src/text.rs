@@ -1033,6 +1033,7 @@ impl<'a> Shaper<'a> {
             reflection: None,
             relief: None,
             kerned: kerned(props),
+            east_asian_script: props.east_asian_script.or(self.settings.east_asian_script),
             ligatures: self.settings.ligatures && props.ligatures.unwrap_or(false),
             scale: props.scale,
             standing: Standing {
@@ -1664,9 +1665,9 @@ impl<'a> Shaper<'a> {
             .filter(|&font| symbol_table::has_codes(font))
     }
 
-    /// Adds the pair kerning of each glyph and the next one in the same face to the first
-    /// glyph's advance. The parts of a ligature are skipped, so the ligature kerns with the
-    /// glyph after it.
+    /// Adds the pair kerning and East Asian punctuation kerning of each glyph and the next one
+    /// to the first glyph's advance. The parts of a ligature are skipped, so the ligature kerns
+    /// with the glyph after it.
     fn kern(&self, glyphs: &mut [Glyph]) {
         let mut left: Option<usize> = None;
         for index in 0..glyphs.len() {
@@ -1676,6 +1677,8 @@ impl<'a> Shaper<'a> {
             if let Some(left) = left.and_then(|at| glyphs.get_mut(at)) {
                 let adjust = self.pair_kerning(left, &right);
                 self.kern_pair(left, adjust);
+                let punct = self.punctuation_kerning(left, &right);
+                self.kern_punctuation(left, punct);
             }
             left = Some(index);
         }
@@ -1686,6 +1689,22 @@ impl<'a> Shaper<'a> {
     fn kern_pair(&self, glyph: &mut Glyph, adjust: Length) {
         self.kern_glyph(glyph, adjust);
         glyph.kerning += adjust;
+    }
+
+    /// Subtracts `punct` of East Asian punctuation kerning from a glyph's advance; under
+    /// `DeviceAdvance::ExtrasOnTheirOwn` keeps it in `glyph.auto_space` so the device steps it
+    /// in whole dots on its own in every compatibility mode, else keeps it in `glyph.kerning`.
+    fn kern_punctuation(&self, glyph: &mut Glyph, punct: Length) {
+        if punct == Length::ZERO {
+            return;
+        }
+        let adjust = -punct;
+        self.kern_glyph(glyph, adjust);
+        if let Some(extra) = self.settings.spacing_on_its_own(adjust) {
+            glyph.auto_space += extra;
+        } else {
+            glyph.kerning += adjust;
+        }
     }
 
     /// Adds `adjust` of kerning to a glyph's advance. A kerned glyph keeps its own width for
@@ -1731,15 +1750,20 @@ impl<'a> Shaper<'a> {
     }
 
     /// Kerns the last glyph of one run with the first glyph of the next run, when both runs
-    /// are kerned and draw the same font at the same size.
+    /// are kerned and at the same size (font pair kerning only when both draw the same font;
+    /// East Asian punctuation kerning also across fallback faces of the same size).
     pub fn kern_across(&self, left: &mut Glyph, right: &Glyph) {
         let (Some(l), Some(r)) = (self.faces().get(left.face), self.faces().get(right.face)) else {
             return;
         };
-        if l.kerned && r.kerned && l.font == r.font && l.size == r.size && !right.part {
-            let units = self.kerning_units(l, self.kerning_id(l, left), self.kerning_id(r, right));
-            let adjust = l.scale(i64::from(units)) - self.punctuation_kerning(l, left, right);
-            self.kern_pair(left, adjust);
+        if l.kerned && r.kerned && l.size == r.size && !right.part {
+            if l.font == r.font {
+                let units =
+                    self.kerning_units(l, self.kerning_id(l, left), self.kerning_id(r, right));
+                self.kern_pair(left, l.scale(i64::from(units)));
+            }
+            let punct = self.punctuation_kerning(left, right);
+            self.kern_punctuation(left, punct);
         }
     }
 
@@ -1828,7 +1852,7 @@ impl<'a> Shaper<'a> {
             })
     }
 
-    /// The kerning between two glyphs, or 0 when they are in different faces.
+    /// The font-table pair kerning between two glyphs, or 0 when they are in different faces.
     fn pair_kerning(&self, left: &Glyph, right: &Glyph) -> Length {
         self.faces()
             .get(left.face)
@@ -1841,16 +1865,21 @@ impl<'a> Shaper<'a> {
                     self.kerning_id(face, left),
                     self.kerning_id(face, right),
                 );
-                face.scale(i64::from(units)) - self.punctuation_kerning(face, left, right)
+                face.scale(i64::from(units))
             })
     }
 
-    /// The half em of `face` that a kerned run takes from a pair of East Asian punctuation
-    /// marks, or 0.
-    fn punctuation_kerning(&self, face: &Face, left: &Glyph, right: &Glyph) -> Length {
-        let on = self.settings.punctuation_kerning == PunctuationKerning::On;
-        if on && crate::lines::kerned_pair(left.ch, right.ch) {
-            face.size.div_toward_zero(2)
+    /// The half em that a kerned run takes from a pair of East Asian punctuation marks at the
+    /// same size, or 0.
+    fn punctuation_kerning(&self, left: &Glyph, right: &Glyph) -> Length {
+        if self.settings.punctuation_kerning != PunctuationKerning::On {
+            return Length::ZERO;
+        }
+        let (Some(l), Some(r)) = (self.faces().get(left.face), self.faces().get(right.face)) else {
+            return Length::ZERO;
+        };
+        if l.size == r.size && crate::lines::kerned_pair(left.ch, right.ch, l.east_asian_script) {
+            l.size.div_toward_zero(2)
         } else {
             Length::ZERO
         }

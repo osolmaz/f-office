@@ -26,6 +26,50 @@ use crate::text::{
     DrawnTextFill, Face, FaceIndex, FontSide, LINE_END_HYPHEN, NON_BREAKING_HYPHEN, TextRelief,
 };
 
+/// The visual order of a line's pieces as [`crate::layout::bidi::visual`] produced it, along
+/// with the logical (reading-order) bounds that decide which spaces a justified line stretches.
+#[derive(Clone, Copy)]
+pub(super) struct VisualOrder<'a> {
+    /// For each piece in visual order, whether it lies at a right-to-left bidi level (empty
+    /// when every piece is left to right).
+    pub(super) rtl: &'a [bool],
+    /// How many pieces at the start of the visual line hold its written text.
+    pub(super) written: usize,
+    /// For each visual piece, its index in the logical (reading-order) line; empty when visual
+    /// order equals logical order.
+    pub(super) logical: &'a [usize],
+    /// `(first_stretched, last_visible)` of the logical (reading-order) line, before bidi
+    /// reordering.
+    pub(super) stretched_bounds: (usize, Option<usize>),
+}
+
+impl VisualOrder<'_> {
+    /// Visual order for a purely left-to-right line whose visual and logical orders match.
+    pub(super) fn ltr(line: &Line) -> Self {
+        Self {
+            rtl: &[],
+            written: line.written(),
+            logical: &[],
+            stretched_bounds: (line.first_stretched(), line.last_visible()),
+        }
+    }
+
+    fn logical_index(self, visual_index: usize) -> usize {
+        self.logical
+            .get(visual_index)
+            .copied()
+            .unwrap_or(visual_index)
+    }
+
+    fn is_stretched(self, piece: &Piece, visual_index: usize) -> bool {
+        stretched_space(
+            piece,
+            self.logical_index(visual_index),
+            self.stretched_bounds,
+        )
+    }
+}
+
 impl Layout<'_> {
     /// Whether the glyph at `place` starts a piece of its paragraph's text, counted from
     /// `from`, and with it a new text object. In the body lines of a section with line
@@ -53,19 +97,21 @@ impl Layout<'_> {
         line: &Line,
         origin: Origin,
     ) -> (DrawnSteps, Option<Length>) {
+        let stretched_bounds = (line.first_stretched(), line.last_visible());
         let visual = crate::layout::bidi::visual(line, origin.right_to_left.is_some());
-        let (mut drawn, end) = self.emit(
-            &visual.line,
-            (&visual.right_to_left, visual.written),
-            origin,
-        );
+        let order = VisualOrder {
+            rtl: &visual.right_to_left,
+            written: visual.written,
+            logical: &visual.order,
+            stretched_bounds,
+        };
+        let (mut drawn, end) = self.emit(&visual.line, order, origin);
         drawn.order = visual.order;
         (drawn, end)
     }
 
-    /// Draws the pieces of a line in visual order from `origin`, where `order` says for each
-    /// piece whether it lies in right-to-left text (empty when none does), and how many pieces
-    /// at the line's start hold its written text ([`crate::layout::bidi::Visual::written`]).
+    /// Draws the pieces of a line in visual order from `origin`, where `order` gives each
+    /// piece's bidi direction, the written piece count, and the logical stretched-space bounds.
     /// Returns what lies before each glyph that it draws and the glyph's character spacing,
     /// with the place where the device's steps end the line's written text (`None` on a
     /// target that keeps the PDF writer's steps). The glyph places count in `Length` up to the
@@ -74,7 +120,7 @@ impl Layout<'_> {
     pub(super) fn emit(
         &mut self,
         line: &Line,
-        order: (&[bool], usize),
+        order: VisualOrder<'_>,
         origin: Origin,
     ) -> (DrawnSteps, Option<Length>) {
         let tabs = self.tab_texts(line, order, origin);
@@ -87,21 +133,21 @@ impl Layout<'_> {
     pub(super) fn emit_with(
         &mut self,
         line: &Line,
-        (rtl, written): (&[bool], usize),
+        order: VisualOrder<'_>,
         origin: Origin,
         tabs: TabTexts,
     ) -> (DrawnSteps, Option<Length>, TabTexts) {
+        let (rtl, written) = (order.rtl, order.written);
         self.east_asian_axis = self.east_asian_axis(line);
         // A run's fill and lines span the glyphs before the spaces at the line's visual end.
         let spanned = line.written();
-        let first = line.first_stretched();
         let mut run: Option<RunBuilder> = None;
         let mut drawn: Option<Drawn> = None;
         let mut objects = grid::TextObjects::default();
-        let mut edge_steps = EdgeGlyphs::of_line(&self.device, (&origin, line), tabs);
+        let mut edge_steps = EdgeGlyphs::of_line(&self.device, (&origin, line, order), tabs);
         let (mut steps, mut parts) = (Steps::default(), LigatureParts::default());
-        let departures = self.width_departures(line, origin.space_extra);
-        let exact = exact_places(line, origin, &departures);
+        let departures = self.width_departures(line, order, origin.space_extra);
+        let exact = exact_places(line, order, origin, &departures);
         let trailing = self.trailing_space(line, (&exact, rtl), &origin);
         let stretches = self.right_to_left_stretches(line, &exact, rtl, origin.mark);
         let marks = self.object_marks(line, (rtl, &stretches), &origin, &edge_steps);
@@ -112,7 +158,10 @@ impl Layout<'_> {
         // a piece of the text.
         let mut before: Option<(bool, bool)> = None;
         for (index, (placed, &(x, stretch))) in line.placed.iter().zip(&exact).enumerate() {
-            steps.piece(placed, origin.space_extra != Length::ZERO && index >= first);
+            steps.piece(
+                placed,
+                origin.space_extra != Length::ZERO && order.is_stretched(&placed.piece, index),
+            );
             self.tab(
                 (placed, x),
                 origin.baseline,
@@ -332,11 +381,11 @@ impl Layout<'_> {
     /// spaces ([`width_departures`]), where the target shares the free space by the spaces'
     /// widths first and the mode rules let it: nothing elsewhere, where each space takes the
     /// same share.
-    fn width_departures(&self, line: &Line, each: Length) -> Vec<Length> {
+    fn width_departures(&self, line: &Line, order: VisualOrder<'_>, each: Length) -> Vec<Length> {
         if !self.settings.mode_rules.shares_stretched_spaces_by_quirk() {
             return Vec::new();
         }
-        decisions::width_first_share(&self.context.quirks, || width_departures(line, each))
+        decisions::width_first_share(&self.context.quirks, || width_departures(line, order, each))
             .unwrap_or_default()
     }
 
@@ -390,31 +439,61 @@ impl Layout<'_> {
             .map_or(Length::ZERO, |face| face.size)
     }
 
-    /// The pieces of `line` at which the PDF writer starts a text object because the object
-    /// before them in reading order holds the most glyphs, in each of its `stretches` of
-    /// right-to-left text ([`Device::right_to_left_full_starts`]), where `from` is the text
-    /// place at which the line's text starts.
-    fn right_to_left_full_starts(
+    /// The pieces of `line` whose text-object boundaries come from reading-order counting in
+    /// each of its `stretches` of right-to-left text ([`Device::right_to_left_object_starts`]),
+    /// where `from` is the text place at which the line's text starts.
+    fn right_to_left_object_marks(
         &self,
         line: &Line,
         stretches: &[Stretch],
         from: u32,
-    ) -> Vec<bool> {
-        let mut marks = vec![false; line.placed.len()];
+    ) -> RtlObjectMarks {
+        let mut marks = RtlObjectMarks::of(line.placed.len());
         for stretch in stretches {
-            let starts: Vec<bool> = stretch
+            let drawn: Vec<Option<crate::text::Glyph>> = stretch
                 .glyphs
                 .iter()
                 .map(|g| {
                     line.placed
                         .get(g.piece)
                         .and_then(|placed| self.drawn_glyph(placed.piece))
-                        .is_some_and(|glyph| self.starts_text(&glyph, from))
                 })
                 .collect();
-            let full = self.device.right_to_left_full_starts(&starts);
-            for (g, _) in stretch.glyphs.iter().zip(full).filter(|(_, full)| *full) {
-                if let Some(mark) = marks.get_mut(g.piece) {
+            let glyphs: Vec<(char, FontSide, bool)> = drawn
+                .iter()
+                .enumerate()
+                .map(|(at, glyph)| {
+                    let Some(glyph) = glyph else {
+                        return ('\0', FontSide::Open, false);
+                    };
+                    let face_change = drawn
+                        .get(at + 1)
+                        .and_then(|next| next.as_ref())
+                        .is_some_and(|next| next.face != glyph.face);
+                    (
+                        self.device.writer_char(glyph.ch),
+                        self.device.writer_side(glyph.side),
+                        face_change || self.starts_text(glyph, from),
+                    )
+                })
+                .collect();
+            let starts = self.device.right_to_left_object_starts(&glyphs);
+            if !starts.reading_order {
+                continue;
+            }
+            for ((g, full), after_spaces) in stretch
+                .glyphs
+                .iter()
+                .zip(starts.full)
+                .zip(starts.after_spaces)
+            {
+                if let Some(mark) = marks.reading_order.get_mut(g.piece) {
+                    *mark = true;
+                }
+                if full && let Some(mark) = marks.full.get_mut(g.piece) {
+                    *mark = true;
+                }
+                if after_spaces && let Some(mark) = marks.after_spaces.get_mut(g.piece) {
                     *mark = true;
                 }
             }
@@ -423,8 +502,8 @@ impl Layout<'_> {
     }
 
     /// Where the PDF writer starts text objects on `line` beside the starts that its drawing
-    /// finds glyph by glyph: after a full object in reading order
-    /// ([`Self::right_to_left_full_starts`]), and at each glyph of an object of right-to-left
+    /// finds glyph by glyph: after a full object or leading spaces in reading order
+    /// ([`Self::right_to_left_object_marks`]), and at each glyph of an object of right-to-left
     /// text with a glyph one dot or more off the baseline ([`Device::object_per_glyph`],
     /// [`off_baseline_marks`]). `rtl` says for each piece whether it lies in right-to-left text,
     /// `stretches` are the line's stretches of such text, and `edge_steps` says whether the line
@@ -436,7 +515,7 @@ impl Layout<'_> {
         origin: &Origin,
         edge_steps: &EdgeGlyphs,
     ) -> ObjectMarks {
-        let full = self.right_to_left_full_starts(line, stretches, origin.text_from);
+        let rtl_marks = self.right_to_left_object_marks(line, stretches, origin.text_from);
         let steps = edge_steps.numbers.is_some();
         let pieces: Vec<ObjectPiece> = (line.placed.iter().enumerate())
             .map(|(index, placed)| {
@@ -472,8 +551,11 @@ impl Layout<'_> {
                 }
             })
             .collect();
-        let off_baseline = off_baseline_marks(&pieces, &full);
-        ObjectMarks { full, off_baseline }
+        let off_baseline = off_baseline_marks(&pieces, &rtl_marks);
+        ObjectMarks {
+            rtl: rtl_marks,
+            off_baseline,
+        }
     }
 
     /// The stretches of right-to-left text on a line, where `rtl` says for each piece whether
@@ -1722,8 +1804,12 @@ fn written_end(
 /// The exact place of each piece of a line drawn from `origin`, and what a justified line adds
 /// to it when it is a space that the line stretches or shrinks: the equal share of its spaces
 /// with the piece's departure from it in `departures`.
-fn exact_places(line: &Line, origin: Origin, departures: &[Length]) -> Vec<(Length, Length)> {
-    let bounds = (line.first_stretched(), line.last_visible());
+fn exact_places(
+    line: &Line,
+    order: VisualOrder<'_>,
+    origin: Origin,
+    departures: &[Length],
+) -> Vec<(Length, Length)> {
     let mut extra = Length::ZERO;
     line.placed
         .iter()
@@ -1734,10 +1820,10 @@ fn exact_places(line: &Line, origin: Origin, departures: &[Length]) -> Vec<(Leng
             let x = origin.x + placed.x + extra;
             // A space that a justified line stretches or shrinks takes the edge of its
             // justified width in the device's steps, and so does a piece that the line narrows.
-            let mut stretch = origin
-                .narrowing
-                .map_or(Length::ZERO, |narrowing| narrowing.at(index));
-            if stretched_space(&placed.piece, index, bounds) {
+            let mut stretch = origin.narrowing.map_or(Length::ZERO, |narrowing| {
+                narrowing.at(order.logical_index(index))
+            });
+            if order.is_stretched(&placed.piece, index) {
                 stretch += origin.space_extra + departures.get(index).copied().unwrap_or_default();
             }
             extra += stretch;
@@ -1754,16 +1840,15 @@ fn exact_places(line: &Line, origin: Origin, departures: &[Length]) -> Vec<(Leng
 /// spaces in proportion to their widths, and the rest in equal parts; so a space of width w
 /// takes p × (n × w − W) / (n × W) beyond `each`. The sum of these up to each space rounds to
 /// whole half-EMUs, so that they sum to 0 over the line.
-fn width_departures(line: &Line, each: Length) -> Vec<Length> {
+fn width_departures(line: &Line, order: VisualOrder<'_>, each: Length) -> Vec<Length> {
     if each == Length::ZERO {
         return Vec::new();
     }
-    let bounds = (line.first_stretched(), line.last_visible());
     let widths: Vec<(usize, i128)> = line
         .placed
         .iter()
         .enumerate()
-        .filter(|&(index, placed)| stretched_space(&placed.piece, index, bounds))
+        .filter(|&(index, placed)| order.is_stretched(&placed.piece, index))
         .map(|(index, placed)| (index, i128::from(placed.advance.units())))
         .collect();
     let count = i128::try_from(widths.len()).unwrap_or(0);
@@ -1799,17 +1884,20 @@ fn stretched_space(piece: &Piece, index: usize, (first, visible): (usize, Option
 /// What the edge check of right-edge steps counts beside the share of each stretched space of
 /// `line` (`CountedShares::excess`), by piece: nothing for another piece, and nothing at all on
 /// a line whose check counts the shares that it spreads.
-fn counted_share_excesses(line: &Line, origin: &Origin) -> Vec<Option<(i128, i128)>> {
+fn counted_share_excesses(
+    line: &Line,
+    order: VisualOrder<'_>,
+    origin: &Origin,
+) -> Vec<Option<(i128, i128)>> {
     let Some(shares) = origin.counted_shares else {
         return Vec::new();
     };
-    let bounds = (line.first_stretched(), line.last_visible());
     let mut k = 0;
     line.placed
         .iter()
         .enumerate()
         .map(|(index, placed)| {
-            stretched_space(&placed.piece, index, bounds).then(|| {
+            order.is_stretched(&placed.piece, index).then(|| {
                 k += 1;
                 shares.excess(k)
             })
@@ -2020,11 +2108,15 @@ struct EdgeGlyphs {
 impl EdgeGlyphs {
     /// The state for the line `line` drawn from `origin`, with the text after its tabs to right
     /// and center stops `tabs`.
-    fn of_line(device: &Device, (origin, line): (&Origin, &Line), tabs: TabTexts) -> Self {
+    fn of_line(
+        device: &Device,
+        (origin, line, order): (&Origin, &Line, VisualOrder<'_>),
+        tabs: TabTexts,
+    ) -> Self {
         let mut edge_steps = Self::new(device).right_to_left(origin.right_to_left);
         edge_steps.tabs = tabs;
         edge_steps.note_marks = note_mark_starts(line);
-        edge_steps.share_excesses = counted_share_excesses(line, origin);
+        edge_steps.share_excesses = counted_share_excesses(line, order, origin);
         edge_steps.edge.hands_on_start(origin.starts_at_indent);
         if origin.steps_alone {
             // A limit and a segment as long as the longest length of a file: no glyph of the
@@ -2375,11 +2467,45 @@ impl EdgeGlyphs {
     }
 }
 
+/// Line-wide marks from reading-order counting of right-to-left stretches
+/// (`Layout::right_to_left_object_marks`), one entry per piece of the line.
+struct RtlObjectMarks {
+    /// Pieces inside a right-to-left stretch counted in reading order.
+    reading_order: Vec<bool>,
+    /// Pieces where a visual object starts after a full reading-order object.
+    full: Vec<bool>,
+    /// Pieces where a visual object starts at the leftmost space of a reading-order leading
+    /// space-only object.
+    after_spaces: Vec<bool>,
+}
+
+impl RtlObjectMarks {
+    fn of(len: usize) -> Self {
+        Self {
+            reading_order: vec![false; len],
+            full: vec![false; len],
+            after_spaces: vec![false; len],
+        }
+    }
+
+    fn tell(&self, index: usize, objects: &mut grid::TextObjects) {
+        if self.reading_order.get(index) == Some(&true) {
+            objects.reading_order_spaces();
+        }
+        if self.full.get(index) == Some(&true) {
+            objects.fill();
+        }
+        if self.after_spaces.get(index) == Some(&true) {
+            objects.after_spaces();
+        }
+    }
+}
+
 /// Where the PDF writer starts text objects on a line beside the starts that the line's drawing
 /// finds glyph by glyph (`Layout::object_marks`), one mark for each piece of the line.
 struct ObjectMarks {
-    /// The glyphs after a full object in reading order.
-    full: Vec<bool>,
+    /// Reading-order object starts for stretches of right-to-left text.
+    rtl: RtlObjectMarks,
     /// The glyphs of the objects that the writer writes glyph by glyph.
     off_baseline: Vec<bool>,
 }
@@ -2392,14 +2518,12 @@ impl ObjectMarks {
     }
 
     /// Tells the trace's object tracker (`trace`) and the line's object tracker (`drawn`) what
-    /// the marks say of piece `index`: both learn when the object before it is full
-    /// ([`grid::TextObjects::fill`]), and `trace` records each glyph of an off-baseline
+    /// the marks say of piece `index`: both learn the reading-order object starts
+    /// ([`RtlObjectMarks::tell`]), and `trace` records each glyph of an off-baseline
     /// right-to-left object as its own `TD` start ([`grid::TextObjects::alone_off_baseline`]).
     fn tell(&self, index: usize, trace: &mut grid::TextObjects, drawn: &mut grid::TextObjects) {
-        if self.full.get(index) == Some(&true) {
-            trace.fill();
-            drawn.fill();
-        }
+        self.rtl.tell(index, trace);
+        self.rtl.tell(index, drawn);
         if self.is_off_baseline(index) {
             trace.alone_off_baseline();
         }
@@ -2442,10 +2566,10 @@ struct ObjectGlyph {
 /// For each of a line's `pieces`, whether it lies in a text object that the writer writes
 /// glyph by glyph because one of its glyphs is `off`: the objects that the writer starts
 /// otherwise, as the line's drawing starts them ([`grid::TextObjects::starts`]), where
-/// `full_starts` marks the glyphs after a full object. A glyph starts a run of the document or
-/// of the line at the line's start, after a tab, at another face, and where
-/// [`visual_start`] says so.
-fn off_baseline_marks(pieces: &[ObjectPiece], full_starts: &[bool]) -> Vec<bool> {
+/// `rtl_marks` supplies reading-order full-object and leading-space starts. A glyph starts a
+/// run of the document or of the line at the line's start, after a tab, at another face, and
+/// where [`visual_start`] says so.
+fn off_baseline_marks(pieces: &[ObjectPiece], rtl_marks: &RtlObjectMarks) -> Vec<bool> {
     let mut marks = vec![false; pieces.len()];
     let mut objects = grid::TextObjects::default();
     let mut object: Vec<usize> = Vec::new();
@@ -2475,9 +2599,7 @@ fn off_baseline_marks(pieces: &[ObjectPiece], full_starts: &[bool]) -> Vec<bool>
         }
         let starts = face.is_none() || visual_start(glyph.text_start, glyph.right_to_left, before);
         before = Some((glyph.right_to_left, glyph.text_start));
-        if full_starts.get(index) == Some(&true) {
-            objects.fill();
-        }
+        rtl_marks.tell(index, &mut objects);
         if objects.starts(glyph.ch, glyph.side, starts) {
             mark_object(&mut marks, &mut object, std::mem::take(&mut off));
         }
@@ -2567,7 +2689,11 @@ mod tests {
     ) -> Vec<i64> {
         let quirks = crate::profile::Profile::base().with_variant(share).quirks();
         let found = crate::layout::decisions::width_first_share(&quirks, || {
-            super::width_departures(line, Length::from_units(each))
+            super::width_departures(
+                line,
+                super::VisualOrder::ltr(line),
+                Length::from_units(each),
+            )
         })
         .unwrap_or_default();
         (0..line.placed.len())
@@ -2988,39 +3114,43 @@ mod tests {
     /// the writer joins in one object go glyph by glyph together.
     #[test]
     fn writes_glyph_by_glyph_only_the_objects_that_hold_a_glyph_off_the_baseline() {
-        use super::{ObjectGlyph, ObjectPiece, off_baseline_marks};
+        use super::{ObjectGlyph, ObjectPiece, RtlObjectMarks, off_baseline_marks};
         // A glyph in right-to-left text, off the baseline or not, starting a run or not.
-        let glyph = |off, text_start| {
+        let glyph = |ch, off, text_start| {
             ObjectPiece::Glyph(ObjectGlyph {
                 face: FaceIndex::nth(0),
-                ch: '\u{0628}',
+                ch,
                 side: crate::text::FontSide::Open,
                 right_to_left: true,
                 text_start,
                 off,
             })
         };
+        let ba = |off, text_start| glyph('\u{0628}', off, text_start);
         // In right-to-left text the glyph after the one that starts a run, the run's first glyph
         // in reading order, which lies at its right end, starts an object: here the fourth
         // glyph, so that the first three pieces are one object and the last two another.
         let line = [
-            glyph(false, false),
-            glyph(true, false),
-            glyph(false, true),
-            glyph(false, false),
-            glyph(false, false),
+            ba(false, false),
+            ba(true, false),
+            ba(false, true),
+            ba(false, false),
+            ba(false, false),
         ];
         assert_eq!(
-            off_baseline_marks(&line, &[false; 5]),
+            off_baseline_marks(&line, &RtlObjectMarks::of(5)),
             [true, true, true, false, false]
         );
         // Without the start of a run, the five glyphs are one object.
-        let joined = [line[0], line[1], glyph(false, false), line[3], line[4]];
-        assert_eq!(off_baseline_marks(&joined, &[false; 5]), [true; 5]);
+        let joined = [line[0], line[1], ba(false, false), line[3], line[4]];
+        assert_eq!(
+            off_baseline_marks(&joined, &RtlObjectMarks::of(5)),
+            [true; 5]
+        );
         // A gap ends the object, and the glyphs after it stay whole.
         let gap = [line[0], line[1], ObjectPiece::Gap, line[3], line[4]];
         assert_eq!(
-            off_baseline_marks(&gap, &[false; 5]),
+            off_baseline_marks(&gap, &RtlObjectMarks::of(5)),
             [true, true, false, false, false]
         );
         // A later part of a ligature in right-to-left text joins the glyph before it and starts
@@ -3034,12 +3164,34 @@ mod tests {
         };
         let joined_part = [line[0], line[1], part, line[2], line[3], line[4]];
         assert_eq!(
-            off_baseline_marks(&joined_part, &[false; 6]),
+            off_baseline_marks(&joined_part, &RtlObjectMarks::of(6)),
             [true, true, false, true, false, false]
         );
         // Without a glyph off the baseline nothing goes glyph by glyph.
         let plain = [line[0], line[0], line[2], line[3], line[4]];
-        assert_eq!(off_baseline_marks(&plain, &[false; 5]), [false; 5]);
+        assert_eq!(
+            off_baseline_marks(&plain, &RtlObjectMarks::of(5)),
+            [false; 5]
+        );
+
+        // Under reading-order space marks, a reading-order trailing space (visual left) joins
+        // the off-baseline TD object, while a reading-order leading space (visual right) forms
+        // its own TJ object and is NOT marked off-baseline.
+        let trailing_and_leading = [
+            glyph(' ', false, false),
+            ba(true, false),
+            ba(false, false),
+            glyph(' ', false, true),
+        ];
+        let rtl_marks = RtlObjectMarks {
+            reading_order: vec![true; 4],
+            full: vec![false; 4],
+            after_spaces: vec![false, false, false, true],
+        };
+        assert_eq!(
+            off_baseline_marks(&trailing_and_leading, &rtl_marks),
+            [true, true, true, false]
+        );
     }
 
     #[test]
@@ -3064,6 +3216,83 @@ mod tests {
             .map(|glyph| (glyph.x.units(), glyph.y.units()))
             .collect();
         assert_eq!(drawn, [(1004, 5000), (1068, 4970)]);
+    }
+
+    #[test]
+    fn stretches_logical_post_tab_spaces_on_bidi_reordered_rtl_lines() {
+        use super::{Origin, VisualOrder, exact_places};
+        use crate::lines::Line;
+        use crate::props::TabKind;
+        let glyph = |ch| Placed {
+            piece: Piece::Glyph(crate::text::Glyph::plain(FaceIndex::nth(0), ch)),
+            x: Length::ZERO,
+            advance: Length::from_units(100),
+            leader: None,
+            tab: None,
+        };
+        let tab = Placed {
+            piece: Piece::Tab(None),
+            x: Length::ZERO,
+            advance: Length::from_units(200),
+            leader: None,
+            tab: Some(TabKind::Left),
+        };
+        // Logical order: `[label_a, ' ', label_b, TAB, ' ', w1, ' ', w2]`
+        //   indices:          0     1       2       3    4    5   6    7
+        // Logical `first_stretched = 5` (after TAB and leading space), `last_visible = Some(7)`.
+        // Only logical index 6 (the space between w1 and w2) should stretch.
+        // Visual order (RTL): `[w2(7), ' '(6), w1(5), ' '(4), TAB(3), label_b(2), ' '(1), label_a(0)]`
+        let visual_line = Line {
+            placed: vec![
+                glyph('\u{05D1}'),
+                glyph(' '),
+                glyph('\u{05D0}'),
+                glyph(' '),
+                tab,
+                glyph('\u{05D2}'),
+                glyph(' '),
+                glyph('\u{05D3}'),
+            ],
+            ..Line::default()
+        };
+        let logical = [7, 6, 5, 4, 3, 2, 1, 0];
+        let order = VisualOrder {
+            rtl: &[true; 8],
+            written: 8,
+            logical: &logical,
+            stretched_bounds: (5, Some(7)),
+        };
+        let origin = Origin {
+            x: Length::ZERO,
+            edge: Length::ZERO,
+            start: Length::ZERO,
+            own: Length::ZERO,
+            baseline: Length::ZERO,
+            unrounded_baseline: Length::ZERO,
+            grid_shift: Length::ZERO,
+            space_extra: Length::from_units(50),
+            space_rest: Length::ZERO,
+            counted_shares: None,
+            mark_shrink: Length::ZERO,
+            mark_sides: crate::layout::line::MarkSides::BlankHalf,
+            gap_extra: Length::ZERO,
+            narrowing: None,
+            drop: Length::ZERO,
+            anchor_bottom: None,
+            text_from: 0,
+            mark: false,
+            right_to_left: Some(Length::ZERO),
+            starts_at_indent: false,
+            segment_rest: Length::ZERO,
+            steps_alone: false,
+        };
+        let stretches: Vec<i64> = exact_places(&visual_line, order, origin, &[])
+            .into_iter()
+            .map(|(_, stretch)| stretch.units())
+            .collect();
+        // Only visual index 1 (logical index 6) stretches by 50; the leading space after the
+        // tab (visual 3 / logical 4) and the space inside the label (visual 6 / logical 1) do not.
+        assert_eq!(stretches, [0, 50, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]

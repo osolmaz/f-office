@@ -15,13 +15,15 @@
 mod bindings;
 mod content;
 mod document;
+mod search;
 mod source;
 
 pub use crate::bindings::{
-    JsDocument, JsFontNeed, JsOutlineEntry, JsRenderer, JsTextRun, PageImage,
+    JsDocument, JsFontNeed, JsOutlineEntry, JsRenderer, JsSearchMatch, JsTextRun, PageImage,
 };
 pub use crate::content::{FontNeed, OutlineEntry, RunGlyph, TextRun};
 pub use crate::document::{Document, Error, Renderer, options, options_at};
+pub use crate::search::{PageRect, SearchMatch, SearchOptions, SearchRange};
 /// Random-access byte source trait for opening DOCX archives without copying them into memory.
 pub use f_office::RandomAccessRead;
 /// The text map's types, which [`Document::text_map`] and [`Document::story_text`] give.

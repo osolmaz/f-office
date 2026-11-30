@@ -27,6 +27,20 @@ const docs = new FOfficeDocs(document.getElementById("doc-host")!, {
 // Zero-copy File/Blob (File.slice()), Uint8Array, ArrayBuffer, or { opfsPath }
 await docs.open(file);
 
+// Whole-document search over the compact TextMap + lazy highlight overlay
+const matches = await docs.search("agreement", { wholeWord: true });
+docs.setHighlights(
+  matches.map((m, i) => ({
+    id: `hit-${i}`,
+    page: m.page,
+    rects: m.rects,
+    kind: i === 0 ? "active" : "search",
+  })),
+);
+if (matches[0]) {
+  docs.scrollTo(matches[0].page, matches[0].rects[0], { behavior: "smooth" });
+}
+
 // Stream directly to a PDF Blob without holding a full WASM buffer
 const pdfBlob = await docs.exportPdf();
 
@@ -60,6 +74,20 @@ export default {
   optimizeDeps: { exclude: ["@f-office/core"] },
 };
 ```
+
+## Content Security Policy (CSP)
+
+When serving `<f-office-docs>` under a strict Content Security Policy:
+
+```text
+script-src 'self' 'wasm-unsafe-eval';
+worker-src 'self' blob:;
+connect-src 'self' https://cdn.compatifont.com;
+```
+
+- `'wasm-unsafe-eval'` allows WebAssembly compilation without JavaScript `'unsafe-eval'`.
+- `worker-src` allows spawning the `@f-office/core/worker` module worker.
+- `connect-src` should allow your font host (`https://cdn.compatifont.com` or `'self'` if self-hosted via `npx @compatifont/fonts sync`).
 
 ## License
 

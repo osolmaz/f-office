@@ -132,13 +132,18 @@ impl FontDb {
     /// Adds every face in an OpenType font or font collection, and returns their IDs in the
     /// order of the faces in the data.
     ///
+    /// When built with the `woff2` feature, WOFF2 containers (`wOF2`) are transparently
+    /// decompressed to OpenType before indexing. Full-table WOFF2 files preserve exact layout
+    /// metrics, while web-subsetted WOFF2 files may omit glyphs or OpenType tables needed for
+    /// exact Word line breaks.
+    ///
     /// This is the only way to load fonts in a WASM build. When one face fails to load, no
     /// face is added.
     ///
     /// # Errors
     ///
-    /// Returns an error when the data is not an OpenType font or collection, or when a face
-    /// lacks the `head`, `hhea` or `hmtx` table.
+    /// Returns an error when the data is not an OpenType font or collection (or a valid WOFF2
+    /// font when `woff2` is enabled), or when a face lacks the `head`, `hhea` or `hmtx` table.
     pub fn add_font(&mut self, data: impl Into<Arc<[u8]>>) -> Result<Vec<FontId>, FontError> {
         let data: Arc<[u8]> = data.into();
         self.add_bytes(data.into(), FaceOrigin::Caller)
@@ -158,6 +163,13 @@ impl FontDb {
     }
 
     fn add_bytes(&mut self, data: FontBytes, origin: FaceOrigin) -> Result<Vec<FontId>, FontError> {
+        #[cfg(feature = "woff2")]
+        let data = if data.starts_with(b"wOF2") {
+            let decoded = wuff::decompress_woff2(&data).map_err(|_| FontError::NotAFont)?;
+            FontBytes::from(Arc::<[u8]>::from(decoded))
+        } else {
+            data
+        };
         let Some(Format::Sfnt(count)) = Format::new(&data) else {
             return Err(FontError::NotAFont);
         };

@@ -1166,3 +1166,155 @@ fn gives_the_device_width_of_the_faces_instructions() {
     assert_eq!(fonts.device_width(id, 70_000, 44), None);
     assert_eq!(fonts.device_width(FontId::from_index(5), 1, 44), None);
 }
+
+#[cfg(feature = "woff2")]
+mod woff2_tests {
+    use super::{CARLITO, FontDb, FontError, read_u16, read_u32};
+
+    fn push_base128(out: &mut Vec<u8>, mut value: u32) {
+        let mut buf = [0u8; 5];
+        let mut len = 0;
+        loop {
+            buf[len] = (value & 0x7f) as u8;
+            value >>= 7;
+            len += 1;
+            if value == 0 {
+                break;
+            }
+        }
+        for i in (0..len).rev() {
+            let byte = buf[i] | if i > 0 { 0x80 } else { 0 };
+            out.push(byte);
+        }
+    }
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        acc: u64,
+        bits: u32,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                acc: 0,
+                bits: 0,
+            }
+        }
+
+        fn push(&mut self, value: u64, count: u32) {
+            self.acc |= (value & ((1u64 << count) - 1)) << self.bits;
+            self.bits += count;
+            while self.bits >= 8 {
+                self.bytes.push((self.acc & 0xff) as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+
+        fn align_byte(&mut self) {
+            if self.bits > 0 {
+                self.bytes.push((self.acc & 0xff) as u8);
+                self.acc = 0;
+                self.bits = 0;
+            }
+        }
+    }
+
+    /// Wraps raw bytes in an RFC 7932 Brotli stream of uncompressed metablocks.
+    fn brotli_uncompressed(data: &[u8]) -> Vec<u8> {
+        let mut bits = BitWriter::new();
+        bits.push(0, 1); // WBITS = 16
+        for chunk in data.chunks(65_536) {
+            let mlen_minus_1 = u64::try_from(chunk.len() - 1).unwrap();
+            bits.push(0, 1); // ISLAST = 0
+            bits.push(0, 2); // MNIBBLES = 4 nibbles (16 bits)
+            bits.push(mlen_minus_1, 16);
+            bits.push(1, 1); // ISUNCOMPRESSED = 1
+            bits.align_byte();
+            bits.bytes.extend_from_slice(chunk);
+        }
+        bits.push(1, 1); // ISLAST = 1
+        bits.push(1, 1); // ISLASTEMPTY = 1
+        bits.align_byte();
+        bits.bytes
+    }
+
+    /// Encodes a single-face SFNT font into a valid WOFF2 container with untransformed tables.
+    fn wrap_sfnt_as_woff2(sfnt: &[u8]) -> Vec<u8> {
+        let num_tables = read_u16(sfnt, 4);
+        let mut directory = Vec::new();
+        let mut raw_stream = Vec::new();
+        let mut sfnt_size = 12u32 + 16u32 * u32::from(num_tables);
+
+        for i in 0..usize::from(num_tables) {
+            let rec = 12 + i * 16;
+            let tag = &sfnt[rec..rec + 4];
+            let offset = read_u32(sfnt, rec + 8) as usize;
+            let length = read_u32(sfnt, rec + 12);
+            let is_glyf_or_loca = tag == b"glyf" || tag == b"loca";
+            let flags = if is_glyf_or_loca { 0xc0 | 63 } else { 63 };
+            directory.push(flags);
+            directory.extend_from_slice(tag);
+            push_base128(&mut directory, length);
+            raw_stream.extend_from_slice(&sfnt[offset..offset + length as usize]);
+            sfnt_size += (length + 3) & !3;
+        }
+
+        let compressed = brotli_uncompressed(&raw_stream);
+        let total_len = (48 + directory.len() + compressed.len() + 3) & !3;
+
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(b"wOF2");
+        out.extend_from_slice(&sfnt[0..4]);
+        out.extend_from_slice(&u32::try_from(total_len).unwrap().to_be_bytes());
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&sfnt_size.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(compressed.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(&[0u8; 24]); // major/minor, meta*, priv*
+        out.extend_from_slice(&directory);
+        out.extend_from_slice(&compressed);
+        while out.len() < total_len {
+            out.push(0);
+        }
+        out
+    }
+
+    #[test]
+    fn loads_woff2_with_identical_metrics_and_advances() {
+        let woff2 = wrap_sfnt_as_woff2(CARLITO);
+        assert!(woff2.starts_with(b"wOF2"));
+
+        let mut raw_db = FontDb::new();
+        let raw_ids = raw_db.add_font(CARLITO).unwrap();
+
+        let mut woff2_db = FontDb::new();
+        let woff2_ids = woff2_db.add_font(woff2).unwrap();
+
+        assert_eq!(woff2_ids.len(), raw_ids.len());
+        assert_eq!(woff2_db.info(woff2_ids[0]), raw_db.info(raw_ids[0]));
+        assert_eq!(woff2_db.metrics(woff2_ids[0]), raw_db.metrics(raw_ids[0]));
+        for ch in ['A', 'g', 'W', '0'] {
+            let g_raw = raw_db.glyph_id(raw_ids[0], ch).unwrap();
+            let g_woff2 = woff2_db.glyph_id(woff2_ids[0], ch).unwrap();
+            assert_eq!(g_woff2, g_raw, "glyph_id mismatch for {ch}");
+            assert_eq!(
+                woff2_db.advance(woff2_ids[0], g_woff2),
+                raw_db.advance(raw_ids[0], g_raw),
+                "advance mismatch for {ch}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_woff2_as_not_a_font() {
+        let mut db = FontDb::new();
+        assert_eq!(
+            db.add_font(b"wOF2corrupt".as_slice()),
+            Err(FontError::NotAFont)
+        );
+        assert!(db.is_empty());
+    }
+}

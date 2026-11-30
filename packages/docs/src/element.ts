@@ -1,6 +1,21 @@
-import type { FontFetcher, LimitProfile, OpenOptions, TargetId } from "@f-office/core";
+import type {
+  FontFetcher,
+  LimitProfile,
+  OpenOptions,
+  PageRect,
+  SearchMatch,
+  SearchOptions,
+  TargetId,
+} from "@f-office/core";
 import { FOfficeDocs } from "./docs.js";
-import type { DocsOptions, DocsSource, LoadedDocumentInfo, ZoomSetting } from "./types.js";
+import type {
+  DocsOptions,
+  DocsSource,
+  HighlightItem,
+  LoadedDocumentInfo,
+  ScrollToOptions,
+  ZoomSetting,
+} from "./types.js";
 
 /** Default custom element tag name registered by `defineFOfficeDocsElement()`. */
 export const DOCS_TAG_NAME = "f-office-docs";
@@ -124,6 +139,26 @@ export class FOfficeDocsElement extends BaseElement {
   /** Navigates to the zero-based `page` index. */
   goToPage(page: number, behavior?: ScrollBehavior): void {
     this.#ensureDocs().goToPage(page, behavior);
+  }
+
+  /** Scrolls to `page`, optionally focusing a point-space `rect`. */
+  scrollToPageRect(page: number, rect?: PageRect, options?: ScrollToOptions): void {
+    this.#ensureDocs().scrollTo(page, rect, options);
+  }
+
+  /** Searches the open document over the compact text map in the worker. */
+  search(query: string, options?: SearchOptions): Promise<SearchMatch[]> {
+    return this.#ensureDocs().search(query, options);
+  }
+
+  /** Sets lazy per-page highlights (search hits, notes, comments, selections). */
+  setHighlights(items: readonly HighlightItem[]): void {
+    this.#ensureDocs().setHighlights(items);
+  }
+
+  /** Clears all highlights, or only those matching `kind`. */
+  clearHighlights(kind?: string): void {
+    this.#ensureDocs().clearHighlights(kind);
   }
 
   /** Streams the open document to a PDF `Blob`. */

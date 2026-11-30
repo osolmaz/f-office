@@ -108,7 +108,7 @@ impl Layout<'_> {
         // section from starting on it.
         let only_numbers =
             self.page_from_break == Some(page) && self.items.count() == self.break_numbers.0;
-        let _ = self.emit(&line, (&[], line.written()), origin);
+        let _ = self.emit(&line, super::draw::VisualOrder::ltr(&line), origin);
         if only_numbers {
             self.break_numbers.0 = self.items.count();
         }

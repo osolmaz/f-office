@@ -96,9 +96,18 @@ impl Layout<'_> {
 
     /// Starts a section on a new page, or on this page for a continuous section.
     fn start_section(&mut self, index: usize, start: SectionStart) {
+        let from_break = self.page_from_break == Some(self.output.pages.len());
         if start == SectionStart::Continuous {
             // The section before ends on this page with its columns.
             self.paint_column_separators();
+            if from_break && self.page_has_no_line() {
+                // Nothing of the previous section has taken a line on the page that its page
+                // break began, so the continuous section adopts this page directly.
+                self.adopt(index);
+                self.move_to_body_top(self.output.pages.len());
+                self.column_top = self.y;
+                return;
+            }
             // The margins and the columns change at once, the page size and the headers on
             // the next page.
             if let Some(next) = self.sections.get(index).map(|s| s.section) {
@@ -112,7 +121,6 @@ impl Layout<'_> {
         // A section after a page break starts on the page that the break began, when nothing
         // but empty paragraphs has come onto it. Their line numbers and fills go with them,
         // and the count of numbered lines goes on from the break.
-        let from_break = self.page_from_break == Some(self.output.pages.len());
         if from_break && self.items.count() == self.break_numbers.0 {
             self.items.cut(0);
             self.output.line_count = self.break_numbers.1;
@@ -364,5 +372,51 @@ mod tests {
                 Parity::Odd
             ]
         );
+    }
+
+    #[test]
+    fn continuous_section_adopts_empty_page_started_by_page_break() {
+        let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+        let run = |extra_empty: bool| {
+            let empty = if extra_empty { "<w:p/>" } else { "" };
+            let xml = format!(
+                r#"<w:body xmlns:w="{W}">{p1}<w:p><w:r><w:br w:type="page"/></w:r></w:p>{empty}<w:p><w:pPr><w:sectPr>{page}</w:sectPr></w:pPr></w:p>{p2}<w:sectPr><w:type w:val="continuous"/>{page}</w:sectPr></w:body>"#,
+                p1 = p("A"),
+                p2 = p("B"),
+            );
+            let doc = parse(&xml);
+            let quirks = crate::profile::Profile::base().quirks();
+            let settings = Settings::default();
+            let body = Body::read(
+                &mut PartReader::new(&doc),
+                doc.root().unwrap(),
+                (
+                    crate::reader::settings::ReaderSettings::of(&quirks),
+                    settings.mode_rules,
+                ),
+            );
+            let styles = Styles::default();
+            let sections = sections_of(&body, &Stories::default());
+            let context = Context {
+                quirks,
+                ..base_context(&styles, &settings)
+            };
+            let stories = context.for_stories();
+            let (theme, fonts) = (Theme::default(), FontTable::default());
+            let mut layout = Layout::new(
+                (&context, &stories),
+                &sections,
+                Shaper::new(&Fake, &theme, &fonts, &ShaperSettings::base()),
+            );
+            layout.sections_flow(&body.blocks);
+            layout.page_info(1)
+        };
+        // No line of section 1 on page 2 -> continuous section 2 adopts page 2 immediately.
+        let adopted = run(false);
+        assert_eq!(adopted.section.0, 1);
+        assert!(adopted.first);
+        // An extra empty paragraph on page 2 keeps section 1 on page 2.
+        let kept = run(true);
+        assert_eq!(kept.section.0, 0);
     }
 }

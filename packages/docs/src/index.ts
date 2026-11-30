@@ -11,6 +11,12 @@ export {
   resolveDefaultFontFetcher,
 } from "./fonts.js";
 export {
+  computeScrollTarget,
+  groupHighlightsByPage,
+  mountHighlightsLayer,
+  resolveHighlightColor,
+} from "./highlights.js";
+export {
   computeCurrentPage,
   computeFitZoom,
   computePageLayout,
@@ -26,6 +32,11 @@ export { mountTextLayer } from "./text-layer.js";
 export type {
   DocsOptions,
   DocsSource,
+  HighlightItem,
   LoadedDocumentInfo,
+  PageRect,
+  ScrollToOptions,
+  SearchMatch,
+  SearchOptions,
   ZoomSetting,
 } from "./types.js";

@@ -377,39 +377,64 @@ impl Device {
         }
     }
 
-    /// The glyphs of a stretch of right-to-left text at which the PDF writer starts a text
-    /// object because the object before it holds the most glyphs that the writer puts in one
-    /// ([`params::TEXT_OBJECT_GLYPHS`]), where `starts` gives for each glyph of the stretch,
-    /// from the left, whether it starts a run or a text piece. Under
-    /// `RightToLeftObjectCount::ReadingOrder` the writer counts the glyphs in reading order,
-    /// from the stretch's right end and again from each glyph that starts a run or a piece; the
-    /// glyph after the most glyphs in reading order starts the next object, which lies left of
-    /// the full one, so that on the line, from the left, the glyph right of it starts an
-    /// object. Under `RightToLeftObjectCount::FromTheLeft` none: the count of the line's
-    /// glyphs from its left end decides ([`TextObjects::starts`]).
+    /// The text-object starts inside a stretch of right-to-left text counted in reading order,
+    /// where `glyphs` gives `(ch, side, run_start)` for each glyph of the stretch from the
+    /// left: the character and font side that the writer counts and whether it starts a run,
+    /// a text piece, or another face in reading order.
+    ///
+    /// Under `RightToLeftObjectCount::ReadingOrder` the writer counts objects in reading order
+    /// from the stretch's right end ([`TextObjects`]):
+    /// - when an object reaches [`params::TEXT_OBJECT_GLYPHS`], the glyph after it in reading
+    ///   order starts the next object on its left, so on the line drawn from the left the glyph
+    ///   right of it starts an object (`full`);
+    /// - when a space-only object starts in reading order and a non-space follows it, that
+    ///   space-only object sits right of the non-space on the line, so drawn from the left the
+    ///   leftmost space of that space-only object starts an object (`after_spaces`), while
+    ///   reading-order trailing spaces stay inside the object of the glyphs before them.
+    ///
+    /// Under `RightToLeftObjectCount::FromTheLeft` none: `reading_order` is `false` and the
+    /// count of the line's glyphs from its left end decides ([`TextObjects::starts`]).
     #[must_use]
-    pub fn right_to_left_full_starts(self, starts: &[bool]) -> Vec<bool> {
-        let mut marks = vec![false; starts.len()];
+    pub fn right_to_left_object_starts(
+        self,
+        glyphs: &[(char, FontSide, bool)],
+    ) -> RightToLeftObjectStarts {
+        let len = glyphs.len();
+        let mut full = vec![false; len];
+        let mut after_spaces = vec![false; len];
         // quirk: RightToLeftObjectCount (src/quirks.rs)
         if self.quirks.right_to_left_object_count
             == crate::quirks::RightToLeftObjectCount::FromTheLeft
         {
-            return marks;
+            return RightToLeftObjectStarts {
+                reading_order: false,
+                full,
+                after_spaces,
+            };
         }
-        let mut count = 0;
-        for (at, &run) in starts.iter().enumerate().rev() {
-            if count == 0 || run {
-                count = 1;
-            } else if count >= params::TEXT_OBJECT_GLYPHS {
-                if let Some(mark) = marks.get_mut(at + 1) {
-                    *mark = true;
+        let mut objects = TextObjects::default();
+        objects.restart();
+        for (at, &(ch, side, run)) in glyphs.iter().enumerate().rev() {
+            objects.starts(ch, side, run);
+            match objects.reason() {
+                Some(ObjectStart::Full) => {
+                    if let Some(mark) = full.get_mut(at + 1) {
+                        *mark = true;
+                    }
                 }
-                count = 1;
-            } else {
-                count += 1;
+                Some(ObjectStart::AfterSpaces) => {
+                    if let Some(mark) = after_spaces.get_mut(at + 1) {
+                        *mark = true;
+                    }
+                }
+                _ => {}
             }
         }
-        marks
+        RightToLeftObjectStarts {
+            reading_order: true,
+            full,
+            after_spaces,
+        }
     }
 
     /// The character that the PDF writer counts for its text objects in place of `ch`: a
@@ -1683,6 +1708,21 @@ impl TwoSums {
     }
 }
 
+/// The text-object starts that reading-order counting finds inside a stretch of right-to-left
+/// text ([`Device::right_to_left_object_starts`]), in visual left-to-right order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RightToLeftObjectStarts {
+    /// Whether the target counts objects in reading order for this stretch: when true, the
+    /// visual pass suppresses its own `AfterSpaces` split and takes [`Self::after_spaces`].
+    pub reading_order: bool,
+    /// Glyphs where a new visual object starts because the reading-order object before it
+    /// holds the most glyphs ([`params::TEXT_OBJECT_GLYPHS`]).
+    pub full: Vec<bool>,
+    /// Glyphs where a new visual object starts because in reading order the object right of
+    /// it holds only leading spaces ([`ObjectStart::AfterSpaces`]).
+    pub after_spaces: Vec<bool>,
+}
+
 /// Where the PDF writer starts a text object, from whose first glyph [`TextObject`] draws
 /// again: at each run of the document, at a dash or a no-break space and at the glyph after
 /// it, after the spaces that start an object, after [`params::TEXT_OBJECT_GLYPHS`] glyphs,
@@ -1690,13 +1730,18 @@ impl TwoSums {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextObjects {
     /// Why the next glyph starts an object whatever it is: a piece of the line that is not a
-    /// glyph came before ([`ObjectStart::Fresh`]), or the writer writes each glyph of its object
-    /// alone ([`ObjectStart::Alone`], [`Self::alone_off_baseline`]); `None` when neither holds.
+    /// glyph came before ([`ObjectStart::Fresh`]), reading-order leading spaces start an
+    /// object here ([`ObjectStart::AfterSpaces`]), or the writer writes each glyph of its
+    /// object alone ([`ObjectStart::Alone`], [`Self::alone_off_baseline`]); `None` when none
+    /// holds.
     forced: Option<ObjectStart>,
     /// Whether the glyph before is a text object of its own.
     after_alone: bool,
     /// Whether the object so far holds only spaces.
     spaces: bool,
+    /// Whether the next glyph lies in a right-to-left stretch whose leading-space splits come
+    /// from reading order ([`Self::reading_order_spaces`]).
+    reading_order_spaces: bool,
     /// How many glyphs the object holds so far, or the most that it can hold when the object
     /// before the next glyph in reading order is full ([`Self::fill`]).
     glyphs: usize,
@@ -1745,9 +1790,23 @@ impl TextObjects {
     }
 
     /// Makes the next glyph start a text object because the object before it in reading order
-    /// holds the most glyphs that the writer puts in one ([`Device::right_to_left_full_starts`]).
+    /// holds the most glyphs that the writer puts in one ([`Device::right_to_left_object_starts`]).
     pub fn fill(&mut self) {
         self.glyphs = self.glyphs.max(params::TEXT_OBJECT_GLYPHS);
+    }
+
+    /// Tells the tracker that the next glyph lies in a right-to-left stretch whose leading
+    /// space splits are decided in reading order ([`Device::right_to_left_object_starts`]):
+    /// visual left-to-right `AfterSpaces` is suppressed for this glyph so reading-order
+    /// trailing spaces stay inside their object.
+    pub fn reading_order_spaces(&mut self) {
+        self.reading_order_spaces = true;
+    }
+
+    /// Makes the next glyph start a text object because in reading order the object right of
+    /// it holds only leading spaces ([`Device::right_to_left_object_starts`]).
+    pub fn after_spaces(&mut self) {
+        self.forced.get_or_insert(ObjectStart::AfterSpaces);
     }
 
     /// Makes the next glyph start a text object because the writer writes each glyph of the
@@ -1772,13 +1831,18 @@ impl TextObjects {
         if !space {
             self.side = side;
         }
+        let after_spaces = if self.reading_order_spaces {
+            self.forced == Some(ObjectStart::AfterSpaces)
+        } else {
+            self.spaces && !space
+        };
         let reasons = [
             (run, ObjectStart::Run),
             (self.forced == Some(ObjectStart::Fresh), ObjectStart::Fresh),
             (full, ObjectStart::Full),
             (alone, ObjectStart::Alone),
             (self.after_alone, ObjectStart::AfterAlone),
-            (self.spaces && !space, ObjectStart::AfterSpaces),
+            (after_spaces, ObjectStart::AfterSpaces),
             (other_side, ObjectStart::FontSide),
             (self.forced == Some(ObjectStart::Alone), ObjectStart::Alone),
         ];
@@ -1789,6 +1853,7 @@ impl TextObjects {
         self.spaces = space && (starts || self.spaces);
         self.after_alone = alone;
         self.forced = None;
+        self.reading_order_spaces = false;
         self.glyphs = if starts { 1 } else { self.glyphs + 1 };
         starts
     }
@@ -3398,7 +3463,11 @@ mod tests {
             let device = crate::profile::Profile::base()
                 .with_variant(variant)
                 .device();
-            device.right_to_left_full_starts(starts)
+            let glyphs: Vec<_> = starts
+                .iter()
+                .map(|&run| ('\u{0628}', super::FontSide::Open, run))
+                .collect();
+            device.right_to_left_object_starts(&glyphs).full
         };
         let marked = |marks: Vec<bool>| -> Vec<usize> {
             marks
@@ -3435,6 +3504,71 @@ mod tests {
             marked(full(RightToLeftObjectCount::ReadingOrder, &[false; 125])),
             Vec::<usize>::new()
         );
+    }
+
+    /// Under `RightToLeftObjectCount::ReadingOrder`, reading-order trailing spaces (at the
+    /// visual left of an RTL run) stay inside their object while reading-order leading spaces
+    /// (at the visual right of a run, line start, or hyphen) form their own space-only object;
+    /// under `FromTheLeft`, `reading_order` is false and visual counting decides.
+    #[test]
+    fn splits_right_to_left_leading_spaces_and_keeps_trailing_spaces_in_reading_order() {
+        use crate::quirks::RightToLeftObjectCount;
+        let device = |variant| {
+            crate::profile::Profile::base()
+                .with_variant(variant)
+                .device()
+        };
+        // Visual order for reading-order `"أب - جد"` (one run: `أ` starts the run on the right):
+        //   0: د, 1: ج, 2: ' ' (leading after `-`), 3: '-', 4: ' ' (trailing before `-`), 5: ب, 6: أ
+        let hyphen_line = [
+            ('\u{062F}', super::FontSide::Open, false),
+            ('\u{062C}', super::FontSide::Open, false),
+            (' ', super::FontSide::Open, false),
+            ('-', super::FontSide::Open, false),
+            (' ', super::FontSide::Open, false),
+            ('\u{0628}', super::FontSide::Open, false),
+            ('\u{0623}', super::FontSide::Open, true),
+        ];
+        let reading =
+            device(RightToLeftObjectCount::ReadingOrder).right_to_left_object_starts(&hyphen_line);
+        assert!(reading.reading_order);
+        assert_eq!(
+            reading.after_spaces,
+            [false, false, true, false, false, false, false]
+        );
+        let visual =
+            device(RightToLeftObjectCount::FromTheLeft).right_to_left_object_starts(&hyphen_line);
+        assert!(!visual.reading_order);
+        assert_eq!(visual.after_spaces, [false; 7]);
+
+        // Visual order for reading-order `"  أب"` (two leading spaces at line start):
+        //   0: ب, 1: أ, 2: ' ', 3: ' ' (run start)
+        let two_leading = [
+            ('\u{0628}', super::FontSide::Open, false),
+            ('\u{0623}', super::FontSide::Open, false),
+            (' ', super::FontSide::Open, false),
+            (' ', super::FontSide::Open, true),
+        ];
+        let marks =
+            device(RightToLeftObjectCount::ReadingOrder).right_to_left_object_starts(&two_leading);
+        assert_eq!(marks.after_spaces, [false, false, true, false]);
+
+        // Visual pass with those marks keeps trailing space inside `{4, 5, 6}` and isolates `{2}`.
+        let mut objects = super::TextObjects::default();
+        let starts: Vec<bool> = hyphen_line
+            .iter()
+            .enumerate()
+            .map(|(i, &(ch, side, _))| {
+                if reading.reading_order {
+                    objects.reading_order_spaces();
+                }
+                if reading.after_spaces[i] {
+                    objects.after_spaces();
+                }
+                objects.starts(ch, side, i == 0)
+            })
+            .collect();
+        assert_eq!(starts, [true, false, true, true, true, false, false]);
     }
 
     /// Under `NonBreakingHyphen::AsHyphenMinus` the writer counts a non-breaking hyphen as a

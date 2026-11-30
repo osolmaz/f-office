@@ -1182,6 +1182,7 @@ impl Layout<'_> {
                     drawing: None,
                     underlined: false,
                     run_face: None,
+                    joins_before: false,
                 });
                 width
             } else {
@@ -1223,6 +1224,7 @@ impl Layout<'_> {
                 drawing: None,
                 underlined: false,
                 run_face: None,
+                joins_before: false,
             }),
         }
     }
@@ -1617,6 +1619,7 @@ impl Layout<'_> {
             drawing: None,
             underlined,
             run_face,
+            joins_before: false,
         });
     }
 
@@ -1643,6 +1646,7 @@ impl Layout<'_> {
             drawing: Some(index),
             underlined,
             run_face,
+            joins_before: drawing.drops && drawing.shape.parts.is_empty(),
         });
     }
 

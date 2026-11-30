@@ -574,6 +574,47 @@ fn aligns_a_whole_cell_in_the_part_of_a_split_row_on_the_first_page() {
 }
 
 #[test]
+fn aligns_a_split_cell_in_the_part_of_a_split_row_on_the_first_page_only() {
+    // Column 1 has four 200-twip lines on page 0 (800 twips, ending at 14240; 960 twips fit
+    // before the 14400 foot) and six on page 1 (1200 twips). Column 0 has a 200-twip line ('a')
+    // on page 0 and an 800-twip line ('b') that does not fit in the remaining 760 twips, so
+    // column 0 also splits across the page break with 600 twips free on page 0 and 400 twips
+    // free on page 1.
+    let tall_line = r#"<w:p><w:pPr><w:spacing w:line="800" w:lineRule="exact"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p>"#;
+    let aligned = format!(
+        r#"<w:tcPr><w:vAlign w:val="bottom"/></w:tcPr>{}{tall_line}"#,
+        p("a")
+    );
+    let long = p("y").repeat(10);
+    let rows: &[(&str, &[&str])] = &[("", &[&aligned, &long])];
+    let list = lay_out(
+        &(filler(60) + &table("", &[2000, 2000], rows)),
+        NORMAL,
+        None,
+    );
+    // Page 0 part of the split cell aligns to the bottom of page 0's row part (14040 twips).
+    let a = find(&list, 'a');
+    assert_eq!((a.0, a.2), (0, base(14040)));
+    // Page 1 continuation stays top-aligned at the top of page 1 (not shifted to the bottom of
+    // page 1's 1200-twip row part).
+    let b = find(&list, 'b');
+    let top_aligned = {
+        let top = format!(
+            r#"<w:tcPr><w:vAlign w:val="top"/></w:tcPr>{}{tall_line}"#,
+            p("a")
+        );
+        let top_rows: &[(&str, &[&str])] = &[("", &[&top, &long])];
+        let top_list = lay_out(
+            &(filler(60) + &table("", &[2000, 2000], top_rows)),
+            NORMAL,
+            None,
+        );
+        find(&top_list, 'b')
+    };
+    assert_eq!(b, top_aligned);
+}
+
+#[test]
 fn moves_a_row_whose_lines_all_fit_but_whose_height_does_not() {
     let rows: &[(&str, &[&str])] = &[(r#"<w:trHeight w:val="600"/>"#, &[&p("a")])];
     let list = lay_out(&(filler(62) + &table("", &[2000], rows)), NORMAL, None);

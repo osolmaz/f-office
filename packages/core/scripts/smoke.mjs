@@ -3,14 +3,25 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { deflateRawSync } from "node:zlib";
+import { brotliCompressSync, deflateRawSync } from "node:zlib";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(scriptsDir, "..");
 const repoDir = path.resolve(pkgDir, "..", "..");
 
+const browserSource = readFileSync(path.join(pkgDir, "dist", "browser.js"), "utf8");
+const workerSource = readFileSync(path.join(pkgDir, "dist", "worker.js"), "utf8");
+assert.ok(
+  !browserSource.includes("node:fs"),
+  "browser entrypoint must not reference node:fs",
+);
+assert.ok(
+  !workerSource.includes("node:fs"),
+  "worker entrypoint must not reference node:fs",
+);
+
 const { init, Renderer, createMemorySource, wasmMemoryBytes } = await import(
-  path.join(pkgDir, "dist", "index.js")
+  path.join(pkgDir, "dist", "node.js")
 );
 
 function crc32(buf) {
@@ -127,6 +138,19 @@ try {
     assert.ok(streamedChunks.length >= 1, "expected at least one PDF chunk");
     const streamedPdf = Buffer.concat(streamedChunks);
     assert.deepEqual(streamedPdf, Buffer.from(pdf));
+
+    // Verify whole-document search over compact TextMap without rendering offscreen pages.
+    const hits = doc.search("f-office");
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].page, 0);
+    assert.equal(hits[0].range.start, 6);
+    assert.equal(hits[0].range.end, 14);
+    assert.ok(hits[0].snippet.includes("Hello F-Office"));
+    assert.equal(hits[0].rects.length, 1);
+    assert.ok(hits[0].rects[0].width > 0 && hits[0].rects[0].height > 0);
+    assert.equal(doc.search("f-office", { caseSensitive: true }).length, 0);
+    assert.equal(doc.search("Hello", { wholeWord: true }).length, 1);
+    assert.equal(doc.search("Hell", { wholeWord: true }).length, 0);
   } finally {
     doc.free();
   }
@@ -161,6 +185,68 @@ try {
   }
 } finally {
   renderer.free();
+}
+
+// Verify pure-Rust WOFF2 decoding in WASM Renderer.addFont().
+function encodeBase128(value) {
+  const out = [];
+  let v = value >>> 0;
+  do {
+    out.unshift(v & 0x7f);
+    v >>>= 7;
+  } while (v !== 0);
+  for (let i = 0; i < out.length - 1; i += 1) {
+    out[i] |= 0x80;
+  }
+  return Buffer.from(out);
+}
+
+function wrapSfntAsWoff2(sfnt) {
+  const numTables = sfnt.readUInt16BE(4);
+  const dirParts = [];
+  const rawParts = [];
+  let sfntSize = 12 + numTables * 16;
+  for (let i = 0; i < numTables; i += 1) {
+    const rec = 12 + i * 16;
+    const tag = sfnt.subarray(rec, rec + 4);
+    const offset = sfnt.readUInt32BE(rec + 8);
+    const length = sfnt.readUInt32BE(rec + 12);
+    const tagStr = tag.toString("ascii");
+    const flags = tagStr === "glyf" || tagStr === "loca" ? 0xc0 | 63 : 63;
+    dirParts.push(Buffer.from([flags]), tag, encodeBase128(length));
+    rawParts.push(sfnt.subarray(offset, offset + length));
+    sfntSize += (length + 3) & ~3;
+  }
+  const directory = Buffer.concat(dirParts);
+  const compressed = brotliCompressSync(Buffer.concat(rawParts));
+  const totalLen = (48 + directory.length + compressed.length + 3) & ~3;
+  const header = Buffer.alloc(48);
+  header.write("wOF2", 0, "ascii");
+  sfnt.copy(header, 4, 0, 4);
+  header.writeUInt32BE(totalLen, 8);
+  header.writeUInt16BE(numTables, 12);
+  header.writeUInt32BE(sfntSize, 16);
+  header.writeUInt32BE(compressed.length, 20);
+  const pad = Buffer.alloc(totalLen - (48 + directory.length + compressed.length));
+  return new Uint8Array(Buffer.concat([header, directory, compressed, pad]));
+}
+
+const woff2Renderer = new Renderer();
+try {
+  const carlitoBuf = readFileSync(path.join(repoDir, "tests", "fonts", "Carlito-Regular.ttf"));
+  const woff2Bytes = wrapSfntAsWoff2(carlitoBuf);
+  assert.equal(woff2Renderer.addFont(woff2Bytes), 1);
+  const woff2Doc = woff2Renderer.openDocx(sampleDocx, { target: "word-win" });
+  try {
+    assert.equal(woff2Doc.pageCount(), 1);
+    const woff2Pdf = woff2Doc.writePdf();
+    assert.equal(Buffer.from(woff2Pdf.subarray(0, 5)).toString("ascii"), "%PDF-");
+    assert.equal(woff2Doc.search("f-office").length, 1);
+  } finally {
+    woff2Doc.free();
+  }
+} finally {
+  woff2Renderer.free();
 }
 
 console.log(`@f-office/core Node smoke test passed (wasmMemoryBytes=${wasmMemoryBytes()}).`);

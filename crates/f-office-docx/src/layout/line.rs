@@ -131,8 +131,8 @@ struct Origin {
 /// are taken from the top down: after a band that the line ends above, no later band holds it.
 /// The bands themselves keep the order in which they were found, as a pass takes them back by
 /// their count, so a sorted copy gives the order.
-fn top_below_bands(bands: &[(Length, Length)], y: Length, height: Length) -> Option<Length> {
-    let holds = |y: Length, &(top, below): &(Length, Length)| y < below && y + height > top;
+fn top_below_bands(bands: &[super::Band], y: Length, height: Length) -> Option<Length> {
+    let holds = |y: Length, band: &super::Band| y < band.bottom && y + height > band.top;
     if !bands.iter().any(|band| holds(y, band)) {
         return None;
     }
@@ -141,7 +141,7 @@ fn top_below_bands(bands: &[(Length, Length)], y: Length, height: Length) -> Opt
     Some(
         from_top
             .iter()
-            .fold(y, |y, band| if holds(y, band) { band.1 } else { y }),
+            .fold(y, |y, band| if holds(y, band) { band.bottom } else { y }),
     )
 }
 

@@ -193,7 +193,7 @@ impl Layout<'_> {
     pub(super) fn tab_texts(
         &mut self,
         line: &Line,
-        order: (&[bool], usize),
+        order: super::draw::VisualOrder<'_>,
         origin: Origin,
     ) -> TabTexts {
         let boxed = line.placed.iter().any(|placed| {

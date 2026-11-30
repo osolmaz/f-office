@@ -381,8 +381,8 @@ pub enum FormatCharacterObjects {
 }
 quirk!(FormatCharacterObjects: Joins, StartsObject);
 
-/// The order in which the PDF writer counts the glyphs of right-to-left text toward the most
-/// glyphs that it puts in one text object (`grid::TextObjects`).
+/// The order in which the PDF writer counts the glyphs and leading spaces of right-to-left
+/// text when starting text objects (`grid::TextObjects`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RightToLeftObjectCount {
     /// From the line's left end, as the glyphs of left-to-right text. This keeps F-Office's
@@ -392,9 +392,11 @@ pub enum RightToLeftObjectCount {
     /// - status: derived
     FromTheLeft,
     /// In reading order, from the right end of each stretch of right-to-left text and from
-    /// each glyph that starts a run or a text piece. The object that the writer starts after
-    /// the most glyphs holds the glyphs that come next in reading order, left of the full one
-    /// on the line.
+    /// each glyph that starts a run, a text piece, or another face. The object that the
+    /// writer starts after the most glyphs holds the glyphs that come next in reading order,
+    /// left of the full one on the line; reading-order leading spaces form their own
+    /// space-only object on the right of the following letters, while reading-order trailing
+    /// spaces stay inside the object of the glyphs before them.
     ///
     /// - class: undocumented
     /// - status: derived

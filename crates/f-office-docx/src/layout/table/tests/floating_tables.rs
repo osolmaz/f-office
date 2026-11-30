@@ -196,3 +196,129 @@ fn keeps_the_space_after_the_paragraph_before_a_table_with_room_beside_it() {
     let without = lay_out(&(spaced_a() + &p("b")), NORMAL, None);
     assert_eq!(find(&with_table, 'b').2, find(&without, 'b').2);
 }
+
+#[test]
+fn inline_table_clears_or_wraps_beside_floating_drawings() {
+    use crate::ns::{A, WP, WPS};
+    let anchor = |x_emu: i64, w_emu: i64, h_emu: i64, dist_b_emu: i64, wrap: &str| {
+        format!(
+            r#"<w:p><w:r><w:drawing><wp:anchor xmlns:wp="{WP}" distT="0" distB="{dist_b_emu}" distL="114300" distR="114300" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:posOffset>{x_emu}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="{w_emu}" cy="{h_emu}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{wrap}<wp:docPr id="1" name="B"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r><w:r><w:t>a</w:t></w:r></w:p>"#
+        )
+    };
+    let sq = r#"<wp:wrapSquare wrapText="bothSides"/>"#;
+    let none = "<wp:wrapNone/>";
+    let wide_tbl = table("", &[9360], &[("", &[&p("t")])]);
+    let narrow_tbl = table("", &[4000], &[("", &[&p("t")])]);
+
+    // 1. Wide inline table overlapping a 40 pt wrapSquare box moves down below the box (+ distB).
+    let base_none = lay_out(
+        &(anchor(0, 1_524_000, 508_000, 0, none) + &wide_tbl),
+        NORMAL,
+        None,
+    );
+    let below_sq = lay_out(
+        &(anchor(0, 1_524_000, 508_000, 0, sq) + &wide_tbl),
+        NORMAL,
+        None,
+    );
+    let below_sq_db = lay_out(
+        &(anchor(0, 1_524_000, 508_000, 127_000, sq) + &wide_tbl),
+        NORMAL,
+        None,
+    );
+    let t_none = find(&base_none, 't');
+    let t_sq = find(&below_sq, 't');
+    let t_sq_db = find(&below_sq_db, 't');
+    // 40 pt box vs 10 pt anchor line pushes table down 30 pt (~125 dots); +10 pt distB adds ~42 dots.
+    assert_eq!(t_sq.1, t_none.1);
+    assert!(
+        (t_sq.2 - t_none.2 - 125).abs() <= 1,
+        "{t_sq:?} vs {t_none:?}"
+    );
+    assert!(
+        (t_sq_db.2 - t_sq.2 - 42).abs() <= 1,
+        "{t_sq_db:?} vs {t_sq:?}"
+    );
+
+    // 2. Narrow inline table (200 pt) on the left does NOT move for a right-side wrapSquare box.
+    let right_sq = lay_out(
+        &(anchor(4_318_000, 1_524_000, 508_000, 0, sq) + &narrow_tbl),
+        NORMAL,
+        None,
+    );
+    let narrow_none = lay_out(
+        &(anchor(0, 1_524_000, 508_000, 0, none) + &narrow_tbl),
+        NORMAL,
+        None,
+    );
+    assert_eq!(find(&right_sq, 't'), find(&narrow_none, 't'));
+
+    // 3. Narrow inline table (200 pt) overlapping a left-side 120 pt wrapSquare box shifts right
+    //    beside the box (same y, x shifted by 120 + 9 = 129 pt).
+    let beside = lay_out(
+        &(anchor(0, 1_524_000, 508_000, 0, sq) + &narrow_tbl),
+        NORMAL,
+        None,
+    );
+    let t_beside = find(&beside, 't');
+    let t_narrow = find(&narrow_none, 't');
+    assert_eq!(t_beside.2, t_narrow.2);
+    assert!(t_beside.1 > t_narrow.1, "{t_beside:?} vs {t_narrow:?}");
+
+    // 4. A wrap wholly in the left margin does not push a table with negative tblInd down.
+    let neg_ind = table(
+        r#"<w:tblInd w:w="-120" w:type="dxa"/>"#,
+        &[9360],
+        &[("", &[&p("t")])],
+    );
+    let margin_sq = lay_out(
+        &(anchor(-635_000, 495_300, 508_000, 0, sq) + &neg_ind),
+        NORMAL,
+        None,
+    );
+    let margin_none = lay_out(
+        &(anchor(-635_000, 495_300, 508_000, 0, none) + &neg_ind),
+        NORMAL,
+        None,
+    );
+    assert_eq!(find(&margin_sq, 't'), find(&margin_none, 't'));
+}
+
+#[test]
+fn inline_table_clears_right_wraps_and_polygon_bounds() {
+    use crate::ns::{A, WP, WPS};
+    let anchor = |x_emu: i64, w_emu: i64, h_emu: i64, wrap: &str| {
+        format!(
+            r#"<w:p><w:r><w:drawing><wp:anchor xmlns:wp="{WP}" distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:posOffset>{x_emu}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="{w_emu}" cy="{h_emu}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{wrap}<wp:docPr id="1" name="B"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r><w:r><w:t>a</w:t></w:r></w:p>"#
+        )
+    };
+    let sq = r#"<wp:wrapSquare wrapText="bothSides"/>"#;
+    let none = "<wp:wrapNone/>";
+    let wide_tbl = table("", &[9360], &[("", &[&p("t")])]);
+
+    // Right-aligned narrow table beside a right-side wrap stays at the same y inside [col_left, sq.left].
+    let right_tbl = table(r#"<w:jc w:val="right"/>"#, &[4000], &[("", &[&p("t")])]);
+    let rgt_sq = lay_out(
+        &(anchor(4_318_000, 1_524_000, 508_000, sq) + &right_tbl),
+        NORMAL,
+        None,
+    );
+    let rgt_none = lay_out(
+        &(anchor(0, 1_524_000, 508_000, none) + &right_tbl),
+        NORMAL,
+        None,
+    );
+    let t_rgt_sq = find(&rgt_sq, 't');
+    let t_rgt_none = find(&rgt_none, 't');
+    assert_eq!(t_rgt_sq.2, t_rgt_none.2);
+    assert!(t_rgt_sq.1 < t_rgt_none.1, "{t_rgt_sq:?} vs {t_rgt_none:?}");
+
+    // A wrapTight half-height polygon (0..30 pt inside a 120 pt box) does not push a table
+    // starting below the polygon's bottom down to the box's bottom.
+    let half_poly = r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="5400"/><wp:lineTo x="21600" y="5400"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapTight>"#;
+    let body_poly = anchor(0, 1_524_000, 1_524_000, half_poly) + &p("b") + &p("c") + &wide_tbl;
+    let body_ctrl = anchor(0, 1_524_000, 1_524_000, none) + &p("b") + &p("c") + &wide_tbl;
+    let t_poly = find(&lay_out(&body_poly, NORMAL, None), 't');
+    let t_ctrl = find(&lay_out(&body_ctrl, NORMAL, None), 't');
+    assert_eq!(t_poly.2, t_ctrl.2);
+}

@@ -13,7 +13,9 @@ use js_sys::{Function, Uint8ClampedArray};
 use wasm_bindgen::prelude::*;
 
 use crate::source::{ChunkCallbackWriter, JsRandomAccessSource};
-use crate::{Document, Error, FontNeed, OutlineEntry, Renderer, TextRun};
+use crate::{
+    Document, Error, FontNeed, OutlineEntry, Renderer, SearchMatch, SearchOptions, TextRun,
+};
 
 /// The JavaScript error of an error: its whole chain, since JavaScript sees only the message.
 fn js(error: &Error) -> JsError {
@@ -34,8 +36,10 @@ impl JsRenderer {
         Self::default()
     }
 
-    /// Adds every face in an OpenType font or font collection (`.ttf`, `.otf`, `.ttc` or
-    /// `.otc`), and returns the number of faces that it added. A document that is already open
+    /// Adds every face in an OpenType font or font collection (`.ttf`, `.otf`, `.ttc`, `.otc`)
+    /// or WOFF2 webfont (`.woff2` when built with the `woff2` feature), and returns the number
+    /// of faces that it added. Full-table WOFF2 preserves exact layout metrics, while
+    /// web-subsetted WOFF2 may omit glyphs or OpenType tables. A document that is already open
     /// keeps its layout.
     ///
     /// # Errors
@@ -282,6 +286,28 @@ impl JsDocument {
     #[must_use]
     pub fn outline(&self) -> Vec<JsOutlineEntry> {
         self.0.outline().into_iter().map(JsOutlineEntry).collect()
+    }
+
+    /// Searches all laid-out stories of the document for `query` over the compact text map
+    /// without rasterizing offscreen pages.
+    #[must_use]
+    pub fn search(
+        &self,
+        query: &str,
+        case_sensitive: Option<bool>,
+        whole_word: Option<bool>,
+        max_results: Option<u32>,
+    ) -> Vec<JsSearchMatch> {
+        let options = SearchOptions {
+            case_sensitive: case_sensitive.unwrap_or(false),
+            whole_word: whole_word.unwrap_or(false),
+            max_results,
+        };
+        self.0
+            .search(query, options)
+            .into_iter()
+            .map(JsSearchMatch)
+            .collect()
     }
 
     /// Draws one page at `dpi` pixels per inch on a white background. A CSS pixel is 1/96 inch,
@@ -562,6 +588,67 @@ impl JsOutlineEntry {
     }
 }
 
+/// One search match returned by `Document.search`.
+#[wasm_bindgen(js_name = SearchMatch)]
+#[derive(Debug)]
+pub struct JsSearchMatch(SearchMatch);
+
+#[wasm_bindgen(js_class = SearchMatch)]
+impl JsSearchMatch {
+    /// Zero-based page index where the match starts.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn page(&self) -> u32 {
+        self.0.page
+    }
+
+    /// Flat array of highlight rectangles in points on `page`: `[left, top, width, height, ...]`.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn rects(&self) -> Vec<f64> {
+        self.0
+            .rects
+            .iter()
+            .flat_map(|r| [r.left, r.top, r.width, r.height])
+            .collect()
+    }
+
+    /// Zero-based paragraph index in the matched story.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn paragraph(&self) -> u32 {
+        self.0.range.paragraph
+    }
+
+    /// Start offset in UTF-16 code units within the matched paragraph.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn start(&self) -> u32 {
+        self.0.range.start
+    }
+
+    /// Exclusive end offset in UTF-16 code units within the matched paragraph.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn end(&self) -> u32 {
+        self.0.range.end
+    }
+
+    /// Stable paragraph address when present (for example `"p12"`).
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn address(&self) -> Option<String> {
+        self.0.range.address.clone()
+    }
+
+    /// Surrounding context excerpt from the matched paragraph.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn snippet(&self) -> String {
+        self.0.snippet.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use f_office::Target;
@@ -652,6 +739,39 @@ mod tests {
         assert_eq!(mobile.page_count(), 2);
         let tile = mobile.render_region(0, 10, 10, 40, 40, 96).unwrap();
         assert_eq!((tile.width(), tile.height()), (40, 40));
+    }
+
+    /// Whole-document search finds text across pages over the text map without rendering pages.
+    #[test]
+    fn searches_across_pages() {
+        let mut renderer = JsRenderer::new();
+        renderer.add_font(CARLITO).unwrap();
+        let document = renderer.open_docx(&docx(TWO_PAGES), None, None).unwrap();
+
+        let hits = document.search("two", None, None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page(), 1);
+        assert_eq!(hits[0].start(), 4);
+        assert_eq!(hits[0].end(), 7);
+        assert_eq!(hits[0].snippet(), "One Two");
+        let rects = hits[0].rects();
+        assert_eq!(rects.len(), 4);
+        assert!(rects[2] > 0.0 && rects[3] > 0.0);
+    }
+
+    /// Search respects case sensitivity, whole-word boundaries, and result limits.
+    #[test]
+    fn search_respects_options() {
+        let mut renderer = JsRenderer::new();
+        renderer.add_font(CARLITO).unwrap();
+        let document = renderer.open_docx(&docx(TWO_PAGES), None, None).unwrap();
+
+        assert!(document.search("two", Some(true), None, None).is_empty());
+        assert_eq!(document.search("Two", Some(true), None, None).len(), 1);
+        assert!(document.search("Tw", None, Some(true), None).is_empty());
+        assert_eq!(document.search("Two", None, Some(true), None).len(), 1);
+        assert_eq!(document.search("o", None, None, Some(1)).len(), 1);
+        assert_eq!(document.search("o", None, None, None).len(), 2);
     }
 
     /// A document opens for the target whose ID JavaScript gives, as the Rust API opens it with

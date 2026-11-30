@@ -150,7 +150,7 @@ impl Layout<'_> {
     fn first_part(&mut self, slots: &[Slot], cells: &[SplitCell], top: Length) -> Length {
         let end = cells.iter().map(|cell| cell.end).max().unwrap_or(top);
         for (slot, cell) in slots.iter().zip(cells) {
-            if let Some((range, bottom)) = cell.whole.clone() {
+            if let Some((range, bottom)) = cell.page_part.clone() {
                 let shift = align(slot.align(), end - bottom);
                 self.shift(range, self.device.snap(shift));
             }

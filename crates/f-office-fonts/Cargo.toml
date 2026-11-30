@@ -13,6 +13,10 @@ publish.workspace = true
 workspace = true
 
 [features]
+# Pure-Rust WOFF2 decompression (Brotli + glyf/loca reconstruction) in `FontDb::add_font` and
+# `FontDb::add_static`. Full-table WOFF2 preserves layout metrics; web-subsetted WOFF2 may omit
+# glyphs or OpenType tables needed for exact Word layout.
+woff2 = ["dep:wuff"]
 # The open fonts of Compatifont and their addition to a font database (`open_fonts`), with the
 # TOML reader of their descriptions; each family with its font files behind its own feature,
 # off by default since each adds megabytes to a program.
@@ -43,6 +47,8 @@ f-office-truetype = { version = "0.2.0", path = "../f-office-truetype" }
 # it only together with skrifa, after a check that both name the same read-fonts version.
 harfrust = { version = "=0.15.0", default-features = false, features = ["std"] }
 skrifa = { version = "0.49.0", default-features = false, features = ["std"] }
+# Pure-Rust WOFF2 decoder behind the optional `woff2` feature (Brotli only; no C++ dependency).
+wuff = { version = "0.2.10", default-features = false, features = ["brotli"], optional = true }
 
 [dev-dependencies]
 # Builds the small fonts of the layout values tests, whose glyph order, kerning and ligatures
