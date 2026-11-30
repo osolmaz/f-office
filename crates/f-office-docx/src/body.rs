@@ -175,6 +175,9 @@ pub enum Content {
     /// A place in a grouping character structure of an equation (`m:groupChr`): its start with
     /// its placement, the start of its grouping character, or its end.
     GroupChr(GroupChrMark),
+    /// A place in a math box (`m:box`) or border box (`m:borderBox`) of an equation: the start
+    /// or end of a border box, or the end of an operator-emulating box (`m:opEmu`).
+    MathBox(MathBoxMark),
     /// A place in the scripts after a base of an equation (`m:sSub`, `m:sSup` and
     /// `m:sSubSup`): the end of the base, the start or the end of a script, or the end of the
     /// scripts.
@@ -387,6 +390,59 @@ pub enum GroupChrMark {
         /// Whether the structure counts as an operand for a following operator.
         operand: bool,
     },
+}
+
+/// Which sides and strikes a border box (`m:borderBox`) draws, stored as a bit mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BorderBoxFlags(u8);
+
+impl BorderBoxFlags {
+    /// Top border rule.
+    pub const TOP: u8 = 1;
+    /// Bottom border rule.
+    pub const BOTTOM: u8 = Self::TOP << 1;
+    /// Left border rule.
+    pub const LEFT: u8 = Self::BOTTOM << 1;
+    /// Right border rule.
+    pub const RIGHT: u8 = Self::LEFT << 1;
+    /// Horizontal strike through the box's vertical center.
+    pub const STRIKE_H: u8 = Self::RIGHT << 1;
+    /// Vertical strike through the box's horizontal center.
+    pub const STRIKE_V: u8 = Self::STRIKE_H << 1;
+    /// Diagonal strike from bottom-left to top-right.
+    pub const STRIKE_BLTR: u8 = Self::STRIKE_V << 1;
+    /// Diagonal strike from top-left to bottom-right.
+    pub const STRIKE_TLBR: u8 = Self::STRIKE_BLTR << 1;
+
+    /// No sides and no strikes.
+    pub const EMPTY: Self = Self(0);
+
+    /// Returns a copy with `flag` set.
+    #[must_use]
+    pub const fn with(self, flag: u8) -> Self {
+        Self(self.0 | flag)
+    }
+
+    /// Whether no border side and no strike is drawn.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether the bit `flag` is set.
+    #[must_use]
+    pub const fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+}
+
+/// A place in a border box (`m:borderBox`) of an equation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathBoxMark {
+    /// The start of a border box, before its content, with the sides and strikes it draws.
+    BorderStart(BorderBoxFlags),
+    /// The end of a border box, after its content.
+    BorderEnd,
 }
 
 /// A place in a matrix of an equation (`m:m`), as [`crate::math`] reads it: the layout puts
@@ -1282,6 +1338,7 @@ fn is_empty_paragraph(paragraph: &Paragraph) -> bool {
             | Content::MathSlash(_)
             | Content::MathLimit(_)
             | Content::GroupChr(_)
+            | Content::MathBox(_)
             | Content::Scripts(_)
             | Content::Floating(_)
             | Content::Object { .. }

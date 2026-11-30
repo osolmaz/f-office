@@ -504,28 +504,28 @@ fn says_whether_a_drawn_chart_holds_all_of_its_text() {
 }
 
 #[test]
-fn draws_a_legend_at_the_bottom_the_top_and_the_right_in_the_labels_font() {
+fn draws_a_legend_at_the_bottom_the_top_the_right_and_the_left_in_its_own_font() {
     let place = |legend| Columns {
         legend: Some(legend),
         ..drawn_text_columns()
     };
-    for (legend, all) in [
-        (LegendPlace::Bottom, true),
-        (LegendPlace::Top, true),
-        (LegendPlace::Right, true),
-        (LegendPlace::Left, false),
+    for legend in [
+        LegendPlace::Bottom,
+        LegendPlace::Top,
+        LegendPlace::Right,
+        LegendPlace::Left,
     ] {
         assert_eq!(
             all_text(&place(legend), ChartPlotArea::FontLines),
-            Some(all),
+            Some(true),
             "{legend:?}"
         );
     }
     let other_font = Columns {
-        legend_font: FontRef::Name("Other".to_owned()),
+        legend_font: FontRef::Name("Georgia".to_owned()),
         ..place(LegendPlace::Right)
     };
-    assert_eq!(all_text(&other_font, ChartPlotArea::FontLines), Some(false));
+    assert_eq!(all_text(&other_font, ChartPlotArea::FontLines), Some(true));
 }
 
 #[test]
@@ -627,13 +627,19 @@ fn draws_the_keys_and_names_of_a_legend_at_the_right_on_font_lines() {
         .map(|&(_, x, y)| (x, y))
         .collect();
     assert_eq!(drawn, starts);
-    // A legend at the left draws no key and no name.
+    // A legend at the left draws its keys at `frame.left + 8.25 pt + side / 2` with the same
+    // vertical row step and centering as a legend at the right.
     let left = Columns {
         legend: Some(LegendPlace::Left),
         ..named_columns()
     };
-    let (items, _) = font_line_items(&left);
-    assert_eq!(keys_of(&items, side), []);
+    let (left_items, _) = font_line_items(&left);
+    let left_keys = keys_of(&left_items, side);
+    assert_eq!(left_keys.len(), 2);
+    assert_eq!(left_keys[0].0, hundredths(825) + side.div_toward_zero(2));
+    assert_eq!(left_keys[0].0, left_keys[1].0);
+    assert_eq!(left_keys[0].1, keys[0].1);
+    assert_eq!(left_keys[1].1, keys[1].1);
 }
 
 /// The widths of the names "A" and "Longer" in the legend's face, and the keys, of a chart
@@ -898,9 +904,13 @@ fn caps_a_nearly_full_legend_row_and_leaves_out_a_row_past_the_cap() {
     let drawn = [widths[0] + side + gap, widths[1] + side + gap];
     let space = (cap + lines.of_line(250).unwrap() - drawn[0] - drawn[1]).div_toward_zero(3);
     assert_eq!(keys[1].0 - keys[0].0, drawn[0] + space);
-    // One letter more puts the names and sides past the cap: Word puts the row on two lines,
-    // which these rules do not draw.
-    assert_eq!(keys_of(&font_line_items(&named(last + 1)).0, side), []);
+    // One letter more puts the names and sides past the cap: Word wraps the legend into a
+    // two-row uniform grid stepping vertically by `row_step`.
+    let wrapped = keys_of(&font_line_items(&named(last + 1)).0, side);
+    assert_eq!(wrapped.len(), 2);
+    assert_eq!(wrapped[0].0, wrapped[1].0);
+    let step = points(6) + lines.of_line(990).unwrap();
+    assert_eq!(wrapped[1].1 - wrapped[0].1, step);
 }
 
 /// The widths of `names` in the legend's face of `chart`, the sums of their advances.
@@ -2689,6 +2699,36 @@ fn shifts_a_3d_pie_label_center_outward_when_its_slice_is_pulled_out() {
 }
 
 #[test]
+fn places_3d_pie_labels_at_inner_end_and_outer_end() {
+    use crate::chart::{PieLabelPlace, PieView};
+    let plot = Edges {
+        left: points(100),
+        top: points(100),
+        right: points(500),
+        bottom: points(300),
+    };
+    let view = PieView {
+        tilt: 30,
+        field_of_view: 15,
+    };
+    let angles = [(-5_400_000, 21_600_000)];
+    let colors = [Rgb { r: 0, g: 0, b: 0 }];
+    let picture = super::pie::PiePicture::of(plot, view, &angles, &colors, &[0]).unwrap();
+    let size = (points(18), points(10));
+    let at = |place, degrees: i64| picture.label_box_center(place, degrees * 60_000, 0, size);
+    let center_right = at(PieLabelPlace::Center, 0).unwrap();
+    let inner_right = at(PieLabelPlace::InnerEnd, 0).unwrap();
+    let outer_right = at(PieLabelPlace::OuterEnd, 0).unwrap();
+    assert!(inner_right.x > center_right.x && outer_right.x > inner_right.x);
+    let inner_front = at(PieLabelPlace::InnerEnd, 90).unwrap();
+    let outer_front = at(PieLabelPlace::OuterEnd, 90).unwrap();
+    let inner_back = at(PieLabelPlace::InnerEnd, 270).unwrap();
+    let outer_back = at(PieLabelPlace::OuterEnd, 270).unwrap();
+    assert!(outer_front.y > inner_front.y && outer_back.y < inner_back.y);
+    assert_eq!(at(PieLabelPlace::BestFit, 0), None);
+}
+
+#[test]
 fn lists_categories_in_forward_order_for_varied_single_series_bar_legend() {
     use crate::chart::{ChartGroup, SeriesFill};
     use f_office_drawingml::color::{DrawColor, SchemeSlot};
@@ -3940,4 +3980,89 @@ fn applies_per_point_delete_rich_text_and_manual_layout_offsets() {
     // Frame width is 432 pt (`6 in`), so `dx = 0.1` shifts right by 43.2 pt.
     let expected_dx = Length::from_units(points(432).units() / 10);
     assert!((shifted_x0 - base_x0 - expected_dx).units().abs() <= 10);
+}
+
+#[test]
+fn lays_out_and_paints_chart_data_table_borders_keys_and_cells() {
+    use crate::chart::{DataTable, DataTableBorders};
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let make_chart = |outline, horz, vert, keys| {
+        let mut chart = named_columns();
+        chart.legend = None;
+        chart.title = None;
+        chart.category_names = Some(vec!["Q1".into(), "Q2".into()]);
+        chart.series[0].name = Some("Alpha".into());
+        chart.series[1].name = Some("Beta".into());
+        chart.data_table = Some(Box::new(DataTable {
+            borders: DataTableBorders {
+                horz,
+                vert,
+                outline,
+            },
+            keys,
+            border: ShapeLook::plain(
+                Geometry::Line,
+                None,
+                Some((
+                    Rgb {
+                        r: 0x86,
+                        g: 0x86,
+                        b: 0x86,
+                    },
+                    points(1),
+                )),
+            ),
+            text_size: 18,
+            text_font: crate::props::FontRef::MinorLatin,
+            text_fill: None,
+            bold: false,
+            italic: false,
+        }));
+        chart
+    };
+    let render = |chart: &Columns| {
+        let mut out = None;
+        with_layout_on(
+            |p| p.with_variant(ChartPlotArea::FontLines),
+            |layout| {
+                let frame = Edges {
+                    left: Length::ZERO,
+                    top: Length::ZERO,
+                    right: points(432),
+                    bottom: points(252),
+                };
+                out = layout.columns(chart, frame);
+            },
+        );
+        out.unwrap()
+    };
+    let border_count = |items: &[Item]| {
+        items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    Item::Rect(rect) if rect.color == Rgb { r: 0x86, g: 0x86, b: 0x86 }
+                )
+            })
+            .count()
+    };
+
+    let (all_items, drawn) = render(&make_chart(true, true, true, true));
+    let texts: Vec<&str> = runs_of(&all_items).into_iter().map(|(t, _, _)| t).collect();
+    let (outline_only, _) = render(&make_chart(true, false, false, true));
+    let (interior_only, _) = render(&make_chart(false, true, true, false));
+    assert_eq!(
+        (
+            drawn.axes_and_legend,
+            border_count(&all_items),
+            border_count(&outline_only),
+            border_count(&interior_only),
+            ["Q1", "Q2", "Alpha", "Beta"]
+                .iter()
+                .all(|label| texts.contains(label)),
+        ),
+        (true, 8, 6, 2, true)
+    );
 }

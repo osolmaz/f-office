@@ -261,9 +261,9 @@ pub(crate) fn is_selector(glyph: &Glyph) -> bool {
     )
 }
 pub use face::{
-    DrawnGlow, DrawnShadow, DrawnTextFill, Face, FaceIndex, Faces, FontSide, Glyph, LeftOutBefore,
-    LineSizing, MathFace, MathRoom, RunDirection, RunLines, ShadowForm, ShadowRoom, SpaceKind,
-    Standing, TextPlace,
+    DrawnGlow, DrawnReflection, DrawnShadow, DrawnTextFill, Face, FaceIndex, Faces, FontSide,
+    Glyph, LeftOutBefore, LineSizing, MathFace, MathRoom, RunDirection, RunLines, ShadowForm,
+    ShadowRoom, SpaceKind, Standing, TextPlace, TextRelief,
 };
 use look::{
     Edges, ScriptMove, ScriptScale, background, color, full_size, hold_math_spaces, kerned,
@@ -274,6 +274,7 @@ use script::{
     FaceSlot, HintLanguage, HintedLatin, HintedSet, SymbolFont, complex_script, face_slot,
     font_side, mirrored, numeric_at, symbol_stand_in, takes_east_asian_face, upper,
 };
+pub(crate) use shadow::legacy_offset;
 
 /// The faces that a run's text takes, each `None` when the run has no face for it, as
 /// [`Shaper::faces_of`] finds them.
@@ -639,16 +640,22 @@ impl<'a> Shaper<'a> {
         self.kern_glyph(glyph, size.div_toward_zero(2) - glyph.advance);
     }
 
-    /// Whether the target draws the shadow and/or glow of a run with `props`, so that the run
-    /// shows no unsupported warning for the drawn effects.
-    pub(crate) fn draws_shadow_and_glow(&self, props: &RunProps) -> (bool, bool) {
-        let (shadow, glow) = (self.settings).drawn_text_effects(
-            (props.shadow, props.glow),
+    /// Whether the target draws the `w14:shadow`, `w14:glow`, `w14:reflection`, and legacy
+    /// WordprocessingML text effects (`w:shadow`, `w:outline`, `w:emboss`, `w:imprint`) of a run
+    /// with `props`, so that the run shows no unsupported warning for the drawn effects.
+    pub(crate) fn draws_text_effects(&self, props: &RunProps) -> (bool, bool, bool, bool) {
+        let effects = self.settings.drawn_text_effects(
+            props,
             outline(props),
-            shadow::scaled_run(props),
             Length::ZERO,
+            (Length::ZERO, Length::ZERO, Length::ZERO),
         );
-        (shadow.is_some(), glow.is_some())
+        (
+            effects.w14_shadow,
+            effects.glow.is_some(),
+            effects.reflection.is_some(),
+            effects.legacy,
+        )
     }
 
     /// Every face used so far, at the face indices that glyphs and the pieces of lines name.
@@ -991,20 +998,13 @@ impl<'a> Shaper<'a> {
         } else {
             size
         };
-        let (color, text_fill) = self.resolve_text_fill(props);
-        let (shadow, glow) = (self.settings).drawn_text_effects(
-            (props.shadow, props.glow),
-            outline(props),
-            shadow::scaled_run(props),
-            line_size,
-        );
-        let face = Face {
+        let mut face = Face {
             font: chosen.font,
             metrics: chosen.metrics,
             size,
             line_size,
             single_line: self.settings.single_line(),
-            color,
+            color: f_office_paint::Rgb::BLACK,
             lines: self.settings.run_lines(
                 (props.underline, props.strike),
                 props.changed.unwrap_or(false),
@@ -1024,14 +1024,14 @@ impl<'a> Shaper<'a> {
                 room: self.math_room(props, in_fraction, math_font, math_em),
                 phantom: props.phantom.unwrap_or(false),
             },
-            outline: outline(props),
-            text_fill,
+            outline: None,
+            text_fill: DrawnTextFill::Solid,
             effect: props.effect.unwrap_or(false),
-            shadow_room: self
-                .settings
-                .shadow_room(props.shadow, props.glow, line_size),
-            shadow,
-            glow,
+            shadow_room: ShadowRoom::default(),
+            shadow: None,
+            glow: None,
+            reflection: None,
+            relief: None,
             kerned: kerned(props),
             ligatures: self.settings.ligatures && props.ligatures.unwrap_or(false),
             scale: props.scale,
@@ -1041,7 +1041,48 @@ impl<'a> Shaper<'a> {
                 font: stand_in,
             },
         };
+        self.apply_face_effects(&mut face, props);
         Some(self.intern(&face))
+    }
+
+    /// Resolves and writes color, text fill, outline, shadow room, and drawn text effects onto
+    /// `face`.
+    fn apply_face_effects(&mut self, face: &mut Face, props: &RunProps) {
+        let line_metrics = (face.ascent(), face.descent(), face.line_size);
+        let (color, mut text_fill) = self.resolve_text_fill(props);
+        let mut drawn_outline = outline(props);
+        let effects =
+            self.settings
+                .drawn_text_effects(props, drawn_outline, face.size, line_metrics);
+        if effects.legacy_outline {
+            drawn_outline = Some(f_office_paint::Outline {
+                width: crate::params::LEGACY_TEXT_OUTLINE_WIDTH,
+                color,
+                join: f_office_paint::Join::Round,
+            });
+            if props.text_fill.is_none() {
+                text_fill = if effects.shadow.is_some() {
+                    DrawnTextFill::White
+                } else {
+                    DrawnTextFill::None
+                };
+            }
+        }
+        face.color = color;
+        face.text_fill = text_fill;
+        face.outline = drawn_outline;
+        face.shadow_room = self.settings.shadow_room(
+            (
+                props.shadow,
+                props.glow,
+                props.reflection.as_deref().copied(),
+            ),
+            line_metrics,
+        );
+        face.shadow = effects.shadow;
+        face.glow = effects.glow;
+        face.reflection = effects.reflection;
+        face.relief = effects.relief;
     }
 
     /// Whether `slot` on `props` resolves to the default math font (`Cambria Math`) or has no

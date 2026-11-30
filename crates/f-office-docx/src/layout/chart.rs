@@ -21,14 +21,15 @@ use crate::chart::{
 use crate::grid::{Device, Rounding};
 use crate::params::{
     CHART_AXIS_HEADROOM, CHART_AXIS_LABEL_ROOM, CHART_AXIS_STEP_LIMIT, CHART_AXIS_STEPS,
-    CHART_AXIS_UNITS, CHART_BOTTOM, CHART_BOTTOM_PER_SIZE, CHART_LINES_BAND_ASCENT_PARTS,
-    CHART_LINES_BOTTOM, CHART_LINES_CATEGORY_TOP_PARTS, CHART_LINES_LABEL_GAP_LINE,
-    CHART_LINES_LABEL_START, CHART_LINES_LEGEND_PAD, CHART_LINES_LEGEND_ROOM,
-    CHART_LINES_OUTER_GAP, CHART_LINES_TITLE_LABEL_TOP, CHART_LINES_UNTITLED_LABEL_TOP,
-    CHART_LINES_UNTITLED_TOP, CHART_LINES_VALUE_BASELINE_DESCENTS,
-    CHART_LINES_VALUE_BASELINE_PARTS, CHART_PLOT_RIGHT, CHART_STYLE_LINE_STYLES,
-    CHART_STYLE_MARKER_BASE, CHART_STYLE_MARKER_LINES, CHART_TITLE_LABEL_TOP, CHART_TITLE_TOP,
-    CHART_TURNED_LABEL_LEFT, CHART_VALUE_LABEL_GAP, CHART_VALUE_LABEL_LEFT, MAX_CHART_LINE_DASHES,
+    CHART_AXIS_UNITS, CHART_BOTTOM, CHART_BOTTOM_PER_SIZE, CHART_DATA_TABLE_BOTTOM,
+    CHART_DATA_TABLE_LEFT, CHART_LINES_BAND_ASCENT_PARTS, CHART_LINES_BOTTOM,
+    CHART_LINES_CATEGORY_TOP_PARTS, CHART_LINES_LABEL_GAP_LINE, CHART_LINES_LABEL_START,
+    CHART_LINES_LEGEND_PAD, CHART_LINES_LEGEND_ROOM, CHART_LINES_OUTER_GAP,
+    CHART_LINES_TITLE_LABEL_TOP, CHART_LINES_UNTITLED_LABEL_TOP, CHART_LINES_UNTITLED_TOP,
+    CHART_LINES_VALUE_BASELINE_DESCENTS, CHART_LINES_VALUE_BASELINE_PARTS, CHART_PLOT_RIGHT,
+    CHART_STYLE_LINE_STYLES, CHART_STYLE_MARKER_BASE, CHART_STYLE_MARKER_LINES,
+    CHART_TITLE_LABEL_TOP, CHART_TITLE_TOP, CHART_TURNED_LABEL_LEFT, CHART_VALUE_LABEL_GAP,
+    CHART_VALUE_LABEL_LEFT, MAX_CHART_LINE_DASHES,
 };
 use crate::props::RunProps;
 
@@ -1277,7 +1278,8 @@ impl Layout<'_> {
     /// Whether `chart`'s `nextTo` category labels would flip above the plot top because the category
     /// axis crosses at the value axis' highest value.
     fn flips_top_labels(chart: &Columns, axis: &ValueAxis) -> bool {
-        axis.crossing == axis.high
+        chart.data_table.is_none()
+            && axis.crossing == axis.high
             && !chart.axis_forms.low_labels
             && !matches!(chart.group, ChartGroup::Scatter { .. })
     }
@@ -1649,18 +1651,39 @@ impl Layout<'_> {
         let right = right_room.map_or(frame.right - CHART_PLOT_RIGHT, |room| {
             frame.right - CHART_LINES_LABEL_START - room
         });
-        let (left, bottom_room) = if labels_below {
-            self.below_room(chart, (left, right), frame, sides.below)?
-        } else {
-            (left, lines.legend_room()? + sides.left.untitled_edge())
-        };
+        let (left, bottom_room) =
+            self.plot_below_room(chart, (left, right), (lines, sides), labels_below, frame)?;
         let plot = Edges {
             left,
             top: frame.top + title_room,
             right,
             bottom: frame.bottom - bottom_room - category_title,
         };
-        self.with_legend(chart, lines, plot)
+        self.with_legend(chart, lines, plot, frame)
+    }
+
+    /// Computes `(plot_left, bottom_room)` below the plot area for a data table, category labels,
+    /// or bare bottom edge.
+    fn plot_below_room(
+        &mut self,
+        chart: &Columns,
+        (left, right): (Length, Length),
+        (lines, sides): (LabelLines, SideLines),
+        labels_below: bool,
+        frame: Edges<Length>,
+    ) -> Option<(Length, Length)> {
+        if let Some(table) = chart.data_table.as_deref() {
+            let metrics = self.data_table_metrics(chart, table)?;
+            return Some((
+                left.max(frame.left + CHART_DATA_TABLE_LEFT + metrics.stub_width),
+                lines.legend_room()? + metrics.total_height + CHART_DATA_TABLE_BOTTOM,
+            ));
+        }
+        if labels_below {
+            self.below_room(chart, (left, right), frame, sides.below)
+        } else {
+            Some((left, lines.legend_room()? + sides.left.untitled_edge()))
+        }
     }
 
     /// The plot area's left edge and its distance from the frame's bottom with category labels
@@ -1730,14 +1753,17 @@ impl Layout<'_> {
         chart: &Columns,
         lines: LabelLines,
         mut plot: Edges<Length>,
+        frame: Edges<Length>,
     ) -> Option<Edges<Length>> {
-        plot.bottom -= self.legend_bottom(chart, lines)?;
+        plot.bottom -= self.legend_bottom(chart, lines, frame)?;
         let legend = match chart.legend {
             Some(_) => self.legend_lines(chart)?,
             None => lines,
         };
         match chart.legend {
-            Some(LegendPlace::Top) => plot.top += legend.legend_room()?,
+            Some(LegendPlace::Top) => {
+                plot.top += self.horizontal_legend_room(chart, legend, frame)?;
+            }
             Some(LegendPlace::Left) => plot.left += self.side_legend(chart, legend)?,
             Some(LegendPlace::Right) => plot.right -= self.side_legend(chart, legend)?,
             Some(LegendPlace::Bottom) | None => {}
@@ -1749,13 +1775,47 @@ impl Layout<'_> {
     /// that [`Self::label_plot`] gives it, whose legend's room is that of the labels' lines
     /// `lines`: a legend at the bottom's own room less that room, or less that room for a
     /// legend at another place or no legend.
-    fn legend_bottom(&mut self, chart: &Columns, lines: LabelLines) -> Option<Length> {
+    fn legend_bottom(
+        &mut self,
+        chart: &Columns,
+        lines: LabelLines,
+        frame: Edges<Length>,
+    ) -> Option<Length> {
         let room = lines.legend_room()?;
         if chart.legend == Some(LegendPlace::Bottom) {
-            Some(self.legend_lines(chart)?.legend_room()? - room)
+            let legend = self.legend_lines(chart)?;
+            Some(self.horizontal_legend_room(chart, legend, frame)? - room)
         } else {
             Some(Length::ZERO - room)
         }
+    }
+
+    /// The vertical room taken from the plot area by a bottom or top legend in `frame`: one
+    /// [`LabelLines::legend_room`] when all entries fit on one row (or under a manual legend box),
+    /// or `legend_room + (rows - 1) * row_step - CHART_LEGEND_MULTI_ROW_TRIM` when automatic
+    /// wrapping puts the entries onto `rows >= 2` rows.
+    fn horizontal_legend_room(
+        &mut self,
+        chart: &Columns,
+        lines: LabelLines,
+        frame: Edges<Length>,
+    ) -> Option<Length> {
+        let single = lines.legend_room()?;
+        if chart.legend_box != crate::chart::LegendBox::Automatic
+            || chart.legend_text.own_entries
+            || !matches!(chart.legend, Some(LegendPlace::Bottom | LegendPlace::Top))
+        {
+            return Some(single);
+        }
+        let Some(rows) = self.horizontal_legend_row_count(chart, lines, frame) else {
+            return Some(single);
+        };
+        if rows <= 1 {
+            return Some(single);
+        }
+        let step = legend::row_step(lines)?;
+        let extra = step.checked_mul(i64::try_from(rows - 1).ok()?)?;
+        Some(single + extra - crate::params::CHART_LEGEND_MULTI_ROW_TRIM)
     }
 
     /// The width that a legend at the left or the right takes from the plot area: its widest
@@ -1802,6 +1862,10 @@ impl Layout<'_> {
         plot: Edges<Length>,
         frame: Edges<Length>,
     ) -> Option<Length> {
+        if let Some(table) = chart.data_table.as_deref() {
+            let metrics = self.data_table_metrics(chart, table)?;
+            return Some(metrics.total_height + CHART_DATA_TABLE_BOTTOM);
+        }
         let lines = self.label_lines(chart)?;
         let sides = self.plot_side_lines(chart, lines)?;
         let labels_below = match chart.group {
@@ -2219,7 +2283,7 @@ impl Layout<'_> {
         (plot, direction): (Edges<Length>, BarDirection),
         crossing: Length,
     ) -> Vec<Item> {
-        if !chart.ticks.category {
+        if !chart.ticks.category || chart.data_table.is_some() {
             return Vec::new();
         }
         let Some(length) = self.label_lines(chart).map(LabelLines::top_part) else {
@@ -2438,6 +2502,8 @@ fn layout_corner(frame: Edges<Length>, corner: LayoutCorner) -> Option<(Length, 
 /// italic as the legend's text properties say ([`crate::chart::LegendText`]).
 fn legend_props(chart: &Columns) -> RunProps {
     RunProps {
+        font_ascii: Some(chart.legend_font.clone()),
+        font_hansi: Some(chart.legend_font.clone()),
         bold: chart.legend_text.bold.then_some(true),
         italic: chart.legend_text.italic.then_some(true),
         ..chart_props(chart, chart.legend_size)
@@ -2456,6 +2522,7 @@ fn chart_props(chart: &Columns, size: i64) -> RunProps {
 
 mod bars;
 mod categories;
+mod data_table;
 mod labels;
 mod legend;
 mod pie;

@@ -35,11 +35,10 @@ use crate::warnings::{Drawing, Feature, ReadAs, Reason};
 /// drawing when the CSS `position` of its style is `absolute` ([`read_floating`]), and else in
 /// its text line, as a picture ([`read_inline`]) or as a shape without one
 /// ([`read_inline_shape`]). The reader reads `position` once, through its table, so that a
-/// keyword that does not read warns once. A group of shapes (`v:group`), a polyline, an arc, a
-/// curve and an image element (`v:image`) are left out, each with a warning ([`UNREAD`]), and a
-/// shape inside a group is not read. A shape after the first is left out with a warning too. A
-/// `w:object` with an `o:OLEObject` holds the preview of an embedded object
-/// ([`VmlHolder::EmbeddedObject`]), with the object's original size ([`original_size`]).
+/// keyword that does not read warns once. An image element (`v:image`) is left out with a warning
+/// ([`UNREAD`]). A shape after the first is left out with a warning too. A `w:object` with an
+/// `o:OLEObject` holds the preview of an embedded object ([`VmlHolder::EmbeddedObject`]), with
+/// the object's original size ([`original_size`]).
 pub(crate) fn read(reader: &mut PartReader, node: NodeId) -> Option<Content> {
     let doc = reader.doc;
     skip_unread(reader, node);
@@ -213,7 +212,16 @@ fn size(style: &Style, name: &str) -> Option<Length> {
 }
 
 /// The VML shapes that F-Office reads as floating drawings.
-const SHAPES: [&str; 5] = ["shape", "rect", "roundrect", "oval", "line"];
+const SHAPES: [&str; 8] = [
+    "shape",
+    "rect",
+    "roundrect",
+    "oval",
+    "line",
+    "polyline",
+    "arc",
+    "curve",
+];
 
 /// The shape type of a straight connector (`o:spt="32"`), which draws a line across its box.
 const STRAIGHT_CONNECTOR: &str = "_x0000_t32";
@@ -410,15 +418,9 @@ fn evaluate_text_rect(doc: &Document, shape: NodeId, kind: NodeId, rect: &str) -
     Some(TextRect { edges, size, limo })
 }
 
-/// The VML elements of a `w:pict` or `w:object` that F-Office does not read, each with the
-/// kind of drawing that it leaves out: a polyline, an arc and a curve as a shape, and an image
-/// element (`v:image`) as a picture.
-const UNREAD: [(&str, Drawing); 4] = [
-    ("polyline", Drawing::Shape),
-    ("arc", Drawing::Shape),
-    ("curve", Drawing::Shape),
-    ("image", Drawing::Picture),
-];
+/// The VML elements of a `w:pict` or `w:object` that F-Office does not read: an image element
+/// (`v:image`) as a picture.
+const UNREAD: [(&str, Drawing); 1] = [("image", Drawing::Picture)];
 
 /// Keeps the warning that each element of [`UNREAD`] of a `w:pict` or `w:object` `node` is
 /// left out ([`Reason::Unsupported`]).
@@ -517,10 +519,12 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
         width.unwrap_or(Length::ZERO),
         height.unwrap_or(Length::ZERO),
     );
-    let (look, text_path) = embed.as_ref().map_or_else(
-        || drawn(reader, shape, style, (box_width, box_height)),
-        |_| (None, None),
-    );
+    let point_shape = doc.is(shape, V, "polyline") || doc.is(shape, V, "curve");
+    let (look, text_path) = if embed.is_some() || point_shape {
+        (None, None)
+    } else {
+        drawn(reader, shape, style, (box_width, box_height))
+    };
     let z_index = reader.style_value(shape, style, "z-index", css::number);
     let mut floating = Floating {
         h: across(reader, shape, style),
@@ -534,39 +538,69 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
         text_path,
         ..Floating::in_part(reader.part())
     };
-    // A line (`v:line`) runs between its `from` and `to` points, measured from the place that
-    // `mso-position-*-relative` names, and its box is the box of the two points.
-    if doc.is(shape, V, "line") {
-        let point = |name| {
-            let text = doc.attribute(shape, None, name).unwrap_or("0,0");
-            let (x, y) = text.split_once(',').unwrap_or((text, "0"));
-            Some((css::length(x.trim())?, css::length(y.trim())?))
-        };
-        let ((x0, y0), (x1, y1)) = (point("from")?, point("to")?);
-        floating.h.offset = x0.min(x1);
-        floating.v.offset = y0.min(y1);
-        // The CSS reader keeps each point within `Length::FILE_LIMIT`, so the sizes fit.
-        floating.width = x0.max(x1) - x0.min(x1);
-        floating.height = y0.max(y1) - y0.min(y1);
-        let flip = [x1 < x0, y1 < y0];
-        floating.look = floating.look.take().map(|look| look.flipped(flip));
-    } else if width.is_none() || height.is_none() {
-        // A shape or picture without a CSS width or height, other than a line, is left out.
-        let drawing = if floating.picture.is_some() {
-            Drawing::Picture
-        } else {
-            Drawing::Shape
-        };
-        reader.drawing_skipped(drawing, Reason::Unsupported);
+    if !apply_floating_geometry(reader, shape, style, (width, height), &mut floating) {
         return None;
-    } else if let Some(flip) = reader.style_keyword(shape, style, "flip", FLIP) {
-        floating.look = floating.look.take().map(|look| look.flipped(flip));
     }
     let quarters = turns(reader, shape, style, &floating);
     turn_drawing(&mut floating, quarters);
     floating.wrap = wrap(reader, shape, style);
     text_box(reader, shape, &mut floating, quarters);
     Some(floating)
+}
+
+/// Applies bounding box and geometry overrides for `v:line`, `v:polyline`, `v:curve`, or CSS flip
+/// onto `floating`, returning `false` when the shape cannot be placed.
+fn apply_floating_geometry(
+    reader: &mut PartReader,
+    shape: NodeId,
+    style: &Style,
+    (width, height): (Option<Length>, Option<Length>),
+    floating: &mut Floating,
+) -> bool {
+    let doc = reader.doc;
+    if doc.is(shape, V, "line") {
+        let Some(((x0, y0), (x1, y1))) =
+            css_point(doc, shape, "from").zip(css_point(doc, shape, "to"))
+        else {
+            return false;
+        };
+        floating.h.offset = x0.min(x1);
+        floating.v.offset = y0.min(y1);
+        floating.width = x0.max(x1) - x0.min(x1);
+        floating.height = y0.max(y1) - y0.min(y1);
+        let flip = [x1 < x0, y1 < y0];
+        floating.look = floating.look.take().map(|look| look.flipped(flip));
+        return true;
+    }
+    if doc.is(shape, V, "polyline") || doc.is(shape, V, "curve") {
+        let Some(placed) = floating_point_shape(doc, shape) else {
+            reader.drawing_skipped(Drawing::Shape, Reason::Unsupported);
+            return false;
+        };
+        floating.h.offset += placed.left;
+        floating.v.offset += placed.top;
+        floating.width = placed.width;
+        floating.height = placed.height;
+        let flip = reader
+            .style_keyword(shape, style, "flip", FLIP)
+            .unwrap_or([false; 2]);
+        floating.look =
+            Some(look_with_geometry(reader, shape, None, placed.geometry).flipped(flip));
+        return true;
+    }
+    if width.is_none() || height.is_none() {
+        let drawing = if floating.picture.is_some() {
+            Drawing::Picture
+        } else {
+            Drawing::Shape
+        };
+        reader.drawing_skipped(drawing, Reason::Unsupported);
+        return false;
+    }
+    if let Some(flip) = reader.style_keyword(shape, style, "flip", FLIP) {
+        floating.look = floating.look.take().map(|look| look.flipped(flip));
+    }
+    true
 }
 
 /// The values of `flip` in the style of a straight connector, whether it is mirrored across and
@@ -914,7 +948,172 @@ fn vml_geometry(
             .unwrap_or(VML_ARC_SIZE);
         return Geometry::RoundRect(arc / 2);
     }
+    if doc.is(shape, V, "arc") {
+        if let Some(custom) = arc_geometry(doc, shape) {
+            return Geometry::Custom(custom);
+        }
+        reader.feature_not_supported(Feature::VmlGeometry);
+        return Geometry::Rect;
+    }
     shape_type_geometry(reader, shape, kind, box_size)
+}
+
+/// Builds a [`CustomGeometry`] for a VML `v:arc` from its `startangle` and `endangle` attributes.
+fn arc_geometry(doc: &Document, shape: NodeId) -> Option<CustomGeometry> {
+    let (start_fd, sweep_fd) = shape_type::arc_sweep(
+        doc.attribute(shape, None, "startangle"),
+        doc.attribute(shape, None, "endangle"),
+    )?;
+    let half = COORDINATES / 2;
+    let steps = vec![LiteralStep::AngleEllipse {
+        center: [half, half],
+        radii: [half, half],
+        start_fd,
+        sweep_fd,
+        move_to_start: true,
+    }];
+    CustomGeometry::from_literal_paths(vec![LiteralPath {
+        size: [COORDINATES, COORDINATES],
+        steps,
+        filled: true,
+        stroked: true,
+    }])
+}
+
+/// Parses a VML CSS coordinate pair attribute `name` (default `"0,0"`).
+fn css_point(doc: &Document, shape: NodeId, name: &str) -> Option<(Length, Length)> {
+    let text = doc.attribute(shape, None, name).unwrap_or("0,0");
+    let (x, y) = text.split_once(',').unwrap_or((text, "0"));
+    Some((css::length(x.trim())?, css::length(y.trim())?))
+}
+
+/// A point-defined VML geometry (`v:polyline` or `v:curve`) with its bounding box.
+pub(super) struct PlacedGeometry {
+    pub(super) left: Length,
+    pub(super) top: Length,
+    pub(super) width: Length,
+    pub(super) height: Length,
+    pub(super) geometry: Geometry,
+}
+
+/// Normalized bounding box and coordinates in `0..=COORDINATES`.
+struct NormalizedPoints {
+    left: Length,
+    top: Length,
+    width: Length,
+    height: Length,
+    points: Vec<[i64; 2]>,
+}
+
+/// Parses a floating `v:polyline` or `v:curve` in CSS length units into its bounding box and
+/// normalized [`Geometry`].
+fn floating_point_shape(doc: &Document, shape: NodeId) -> Option<PlacedGeometry> {
+    if doc.is(shape, V, "polyline") {
+        let raw = doc.attribute(shape, None, "points")?;
+        let mut tokens = raw
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|t| !t.is_empty());
+        let mut pts = Vec::new();
+        while let Some(x) = tokens.next() {
+            let y = tokens.next()?;
+            pts.push((css::length(x)?, css::length(y)?));
+        }
+        return polyline_geometry(&pts);
+    }
+    let from = css_point(doc, shape, "from")?;
+    let to = css_point(doc, shape, "to")?;
+    let c1 = doc
+        .attribute(shape, None, "control1")
+        .map_or(Some(from), |_| css_point(doc, shape, "control1"))?;
+    let c2 = doc
+        .attribute(shape, None, "control2")
+        .map_or(Some(to), |_| css_point(doc, shape, "control2"))?;
+    curve_geometry([from, c1, c2, to])
+}
+
+/// Normalizes a slice of page-space points into `0..=COORDINATES`.
+fn normalize_points(pts: &[(Length, Length)]) -> Option<NormalizedPoints> {
+    let &(first_x, first_y) = pts.first()?;
+    let (mut min_x, mut max_x) = (first_x, first_x);
+    let (mut min_y, mut max_y) = (first_y, first_y);
+    for &(x, y) in pts.iter().skip(1) {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    let scale_coord = |value: Length, min: Length, span: Length| -> Option<i64> {
+        if span.units() <= 0 {
+            return Some(0);
+        }
+        let scaled = div_round_i128(
+            i128::from((value - min).units()) * i128::from(COORDINATES),
+            i128::from(span.units()),
+        );
+        i64::try_from(scaled).ok()
+    };
+    let points = pts
+        .iter()
+        .map(|&(x, y)| {
+            Some([
+                scale_coord(x, min_x, width)?,
+                scale_coord(y, min_y, height)?,
+            ])
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(NormalizedPoints {
+        left: min_x,
+        top: min_y,
+        width,
+        height,
+        points,
+    })
+}
+
+/// Builds the bounding box and open [`Geometry`] for a VML `v:polyline` from page-space points.
+pub(super) fn polyline_geometry(pts: &[(Length, Length)]) -> Option<PlacedGeometry> {
+    let norm = normalize_points(pts)?;
+    let (&first, rest) = norm.points.split_first()?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut steps = Vec::with_capacity(norm.points.len());
+    steps.push(LiteralStep::Move(first));
+    steps.extend(rest.iter().copied().map(LiteralStep::Line));
+    let custom = CustomGeometry::from_literal_paths(vec![LiteralPath {
+        size: [COORDINATES, COORDINATES],
+        steps,
+        filled: true,
+        stroked: true,
+    }])?;
+    Some(PlacedGeometry {
+        left: norm.left,
+        top: norm.top,
+        width: norm.width,
+        height: norm.height,
+        geometry: Geometry::Custom(custom),
+    })
+}
+
+/// Builds the bounding box and open [`Geometry`] for a VML `v:curve` from `[from, c1, c2, to]`.
+pub(super) fn curve_geometry(pts: [(Length, Length); 4]) -> Option<PlacedGeometry> {
+    let norm = normalize_points(&pts)?;
+    let [from, c1, c2, to] = <[_; 4]>::try_from(norm.points).ok()?;
+    let custom = CustomGeometry::from_literal_paths(vec![LiteralPath {
+        size: [COORDINATES, COORDINATES],
+        steps: vec![LiteralStep::Move(from), LiteralStep::Cubic([c1, c2, to])],
+        filled: true,
+        stroked: true,
+    }])?;
+    Some(PlacedGeometry {
+        left: norm.left,
+        top: norm.top,
+        width: norm.width,
+        height: norm.height,
+        geometry: Geometry::Custom(custom),
+    })
 }
 
 fn shape_type_geometry(
@@ -966,11 +1165,23 @@ fn look(reader: &mut PartReader, shape: NodeId, box_size: (Length, Length)) -> S
     let kind = doc
         .attribute(shape, None, "type")
         .and_then(|id| reader.shape_type(id.trim().trim_start_matches('#')));
+    let geometry = vml_geometry(reader, shape, kind, box_size);
+    look_with_geometry(reader, shape, kind, geometry)
+}
+
+/// Builds the [`ShapeLook`] of `shape` (inheriting from `kind` if any) using a precomputed
+/// [`Geometry`].
+pub(super) fn look_with_geometry(
+    reader: &mut PartReader,
+    shape: NodeId,
+    kind: Option<NodeId>,
+    geometry: Geometry,
+) -> ShapeLook {
+    let doc = reader.doc;
     let nodes = [shape, kind.unwrap_or(shape)];
     let attribute = |name: &str| doc.attribute(shape, None, name);
     let inherited =
         |name: &str| attribute(name).or_else(|| kind.and_then(|k| doc.attribute(k, None, name)));
-    let geometry = vml_geometry(reader, shape, kind, box_size);
     let fill_child = doc.child(shape, V, "fill");
     let fill_on = on_unless_off(inherited("filled"))
         && on_unless_off(fill_child.and_then(|f| doc.attribute(f, None, "on")))

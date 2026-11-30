@@ -370,6 +370,18 @@ fn warns_of_what_it_leaves_out_or_draws_in_another_way() {
             vec![],
         ),
         (
+            r#"<v:polyline points="0,0 40pt,30pt 80pt,0" style="position:absolute;margin-left:10pt;margin-top:10pt"/>"#.to_owned(),
+            vec![],
+        ),
+        (
+            r#"<v:curve from="0,40pt" control1="20pt,0" control2="60pt,0" to="80pt,40pt" style="position:absolute;margin-left:10pt;margin-top:10pt"/>"#.to_owned(),
+            vec![],
+        ),
+        (
+            format!(r#"<v:arc startangle="0" endangle="180" style="{floating}"/>"#),
+            vec![],
+        ),
+        (
             format!(r#"<v:rect filled="f" style="{floating}"><v:fill type="gradient"/></v:rect>"#),
             vec![],
         ),

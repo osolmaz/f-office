@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// The most straight edges that the outlines of a shadow may make.
-const MOST_EDGES: usize = 1 << 16;
+pub(crate) const MOST_EDGES: usize = 1 << 16;
 
 /// The most straight edges into which one curve is cut.
 const MOST_CURVE_EDGES: u32 = 64;
@@ -38,7 +38,7 @@ const TERMS: u32 = 20;
 type Point = (f64, f64);
 
 /// A straight edge of an outline, from its first point to its second.
-type Edge = (Point, Point);
+pub(crate) type Edge = (Point, Point);
 
 /// The RGBA pixels of `shadow` in a picture of `size`.
 pub(crate) fn draw<F>(
@@ -87,23 +87,31 @@ where
         .collect())
 }
 
+/// Rasterizes `outlines` to 8-sample coverage in `0.0..=1.0` over `(columns, rows)`.
+pub(crate) fn rasterize_outlines(
+    (columns, rows): (usize, usize),
+    outlines: &[crate::Outline],
+) -> Result<Vec<f64>, DrawError> {
+    let mut room = MOST_EDGES;
+    let mut prepared = Vec::with_capacity(outlines.len());
+    for outline in outlines {
+        let stroke = pixels(outline.stroke.0);
+        if !(0.0..=MOST_STROKE_PIXELS).contains(&stroke) {
+            return Err(DrawError::Unfit);
+        }
+        let segments = edges(&outline.segments, &mut room).ok_or(DrawError::Limit)?;
+        prepared.push((segments, outline.rule, stroke / 2.0));
+    }
+    Ok(covers((columns, rows), &prepared, None))
+}
+
 /// Rasterizes one closed [`crate::Outline`] to 8-sample coverage in `0.0..=1.0` over
 /// `(columns, rows)`.
 pub(crate) fn rasterize_outline(
-    (columns, rows): (usize, usize),
+    size: (usize, usize),
     outline: &crate::Outline,
 ) -> Result<Vec<f64>, DrawError> {
-    let stroke = pixels(outline.stroke.0);
-    if !(0.0..=MOST_STROKE_PIXELS).contains(&stroke) {
-        return Err(DrawError::Unfit);
-    }
-    let mut room = MOST_EDGES;
-    let segments = edges(&outline.segments, &mut room).ok_or(DrawError::Limit)?;
-    Ok(covers(
-        (columns, rows),
-        &[(segments, outline.rule, stroke / 2.0)],
-        None,
-    ))
+    rasterize_outlines(size, std::slice::from_ref(outline))
 }
 
 /// `units` 1,024ths of a pixel in pixels.
@@ -122,7 +130,7 @@ fn point(place: Place) -> Point {
 
 /// The straight edges of the contours of `segments`, each contour closed, with `room` the
 /// edges that may still be made; `None` when they need more.
-fn edges(segments: &[Segment], room: &mut usize) -> Option<Vec<Edge>> {
+pub(crate) fn edges(segments: &[Segment], room: &mut usize) -> Option<Vec<Edge>> {
     let mut contours = Contours {
         edges: Vec::new(),
         room,
@@ -647,7 +655,7 @@ fn exp_negative(t: f64) -> f64 {
     clippy::cast_precision_loss,
     reason = "the cover is clamped to 0 to 1, so the steps are at most COVER_STEPS"
 )]
-fn alpha(cover: f64, opacity: u64) -> u8 {
+pub(crate) fn alpha(cover: f64, opacity: u64) -> u8 {
     let steps = (cover.clamp(0.0, 1.0) * COVER_STEPS as f64).round() as u64;
     let whole = u64::from(WHOLE) * COVER_STEPS;
     u8::try_from((255 * opacity * steps + whole / 2) / whole).unwrap_or(u8::MAX)

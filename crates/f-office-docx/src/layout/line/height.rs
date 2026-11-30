@@ -1978,9 +1978,10 @@ fn above_single(rule: LineSpacing, single: Length) -> Length {
 }
 
 /// Whether a piece is a space, also one that an equation holds, or a tab, which sizes its line
-/// only when the line holds nothing else.
+/// only when the line holds nothing else. Continuation glyphs of math assemblies carry `' '` for
+/// text extraction but draw ink and are not blank.
 pub(super) fn is_blank(placed: &Placed) -> bool {
-    matches!(placed.piece, Piece::Glyph(g) if g.ch == ' ')
+    matches!(placed.piece, Piece::Glyph(g) if g.ch == ' ' && g.space != crate::text::SpaceKind::Assembly)
         || matches!(placed.piece, Piece::Tab(_) | Piece::PositionTab(..))
 }
 

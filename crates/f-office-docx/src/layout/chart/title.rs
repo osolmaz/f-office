@@ -172,7 +172,8 @@ impl Layout<'_> {
             let baseline = match chart.plot_place {
                 PlotPlace::Automatic => {
                     let legend = if chart.legend == Some(LegendPlace::Bottom) {
-                        self.legend_lines(chart)?.legend_room()?
+                        let leg_lines = self.legend_lines(chart)?;
+                        self.horizontal_legend_room(chart, leg_lines, frame)?
                     } else {
                         Length::ZERO
                     };

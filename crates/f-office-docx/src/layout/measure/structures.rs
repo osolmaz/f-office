@@ -3,6 +3,7 @@
 
 use super::accents::{self, OpenAccent};
 use super::bars::{self, OpenBar};
+use super::border_boxes::{self, OpenBorderBox};
 use super::group_chrs::{self, OpenGroupChr};
 use super::limits::{self, OpenLimit};
 use super::matrices::{self, OpenMatrix};
@@ -26,6 +27,7 @@ pub(in crate::layout) struct OpenStructures {
     slashes: Vec<OpenSlash>,
     limits: Vec<OpenLimit>,
     group_chrs: Vec<OpenGroupChr>,
+    border_boxes: Vec<OpenBorderBox>,
     matrices: Vec<OpenMatrix>,
     scripts: Vec<OpenScripts>,
     bar_end: Option<(usize, BarSide)>,
@@ -61,6 +63,9 @@ impl OpenStructures {
             }
             Content::GroupChr(mark) => {
                 group_chrs::mark(at, (&mut self.group_chrs, pieces), *mark, props);
+            }
+            Content::MathBox(mark) => {
+                border_boxes::mark(at, (&mut self.border_boxes, pieces), *mark, props);
             }
             Content::Matrix(mark) => matrices::mark(at, (&mut self.matrices, pieces), *mark, props),
             Content::Scripts(mark) => {

@@ -12,8 +12,9 @@ use f_office_vml::css::{self, Style};
 use f_office_xml::{Document, NodeId};
 
 use super::{
-    DOWN, FLIP, SHAPES, UNREAD, across, changes_colors, drawn, image_data, look, pair, picture,
-    position, quarter_turns_of, size, text_box, turn_drawing, turns, wrap,
+    DOWN, FLIP, SHAPES, UNREAD, across, changes_colors, curve_geometry, drawn, image_data, look,
+    look_with_geometry, pair, picture, polyline_geometry, position, quarter_turns_of, size,
+    text_box, turn_drawing, turns, wrap,
 };
 use crate::body::{Content, InlineDrawing};
 use crate::floating::Floating;
@@ -353,9 +354,75 @@ fn read_child(
     let style = Style::new(doc.attribute(child, None, "style").unwrap_or(""));
     if doc.is(child, V, "line") {
         read_line_child(reader, child, &style, map)
+    } else if doc.is(child, V, "polyline") {
+        read_polyline_child(reader, child, &style, map)
+    } else if doc.is(child, V, "curve") {
+        read_curve_child(reader, child, &style, map)
     } else {
         read_box_child(reader, child, &style, map)
     }
+}
+
+fn read_polyline_child(
+    reader: &mut PartReader,
+    child: NodeId,
+    style: &Style,
+    map: GroupMap,
+) -> Option<(Length, Length, Floating)> {
+    let doc = reader.doc;
+    let raw = doc.attribute(child, None, "points")?;
+    let mut tokens = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|t| !t.is_empty());
+    let mut pts = Vec::new();
+    while let Some(x) = tokens.next() {
+        let y = tokens.next()?;
+        let [px, py] = map.point(coord_thousandths(x)?, coord_thousandths(y)?)?;
+        pts.push((px, py));
+    }
+    let placed = polyline_geometry(&pts)?;
+    let mut part = Floating {
+        width: placed.width,
+        height: placed.height,
+        look: Some(look_with_geometry(reader, child, None, placed.geometry)),
+        ..Floating::in_part(reader.part())
+    };
+    let quarters = quarter_turns_of(reader, child, style);
+    turn_drawing(&mut part, quarters);
+    text_box(reader, child, &mut part, quarters);
+    Some((placed.left, placed.top, part))
+}
+
+fn read_curve_child(
+    reader: &mut PartReader,
+    child: NodeId,
+    style: &Style,
+    map: GroupMap,
+) -> Option<(Length, Length, Floating)> {
+    let doc = reader.doc;
+    let mapped = |name: &str, fallback: (i64, i64)| -> Option<((i64, i64), (Length, Length))> {
+        let pair_val = match doc.attribute(child, None, name) {
+            Some(text) => coord_pair(text)?,
+            None => fallback,
+        };
+        let [px, py] = map.point(pair_val.0, pair_val.1)?;
+        Some((pair_val, (px, py)))
+    };
+    let (from_raw, from) = mapped("from", (0, 0))?;
+    let (to_raw, to) = mapped("to", (0, 0))?;
+    let (_, c1) = mapped("control1", from_raw)?;
+    let (_, c2) = mapped("control2", to_raw)?;
+    let placed = curve_geometry([from, c1, c2, to])?;
+    let mut part = Floating {
+        width: placed.width,
+        height: placed.height,
+        look: Some(look_with_geometry(reader, child, None, placed.geometry)),
+        ..Floating::in_part(reader.part())
+    };
+    let quarters = quarter_turns_of(reader, child, style);
+    turn_drawing(&mut part, quarters);
+    text_box(reader, child, &mut part, quarters);
+    Some((placed.left, placed.top, part))
 }
 
 fn read_line_child(

@@ -28,8 +28,8 @@ pub(crate) use place::{ANCHOR, X_ALIGN, XAlign, Y_ALIGN, YAlign};
 pub use place::{Align, Anchor};
 pub use run::{
     BidiLanguageClass, CodeFormat, EastAsianScript, FontRef, Limit, MathScript, MathStep,
-    MathStyle, OutlineColor, RunProps, Strike, TextFill, TextGlow, TextOutline, TextShadow,
-    Underline, VerticalAlign,
+    MathStyle, OutlineColor, RunProps, Strike, TextFill, TextGlow, TextOutline, TextReflection,
+    TextShadow, Underline, VerticalAlign,
 };
 #[cfg(test)]
 pub use run::{BidiScript, TextEffect, UnsupportedProperty};

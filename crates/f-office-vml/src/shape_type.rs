@@ -2,6 +2,8 @@
 //! formulas (`v:f eqn`, 14.1.2.5) and the text rectangle of its path (`v:path textboxrect`,
 //! 14.1.2.14), which a format crate lays the text of a shape of the type in.
 
+use f_office_units::measure::decimal_thousandths;
+use f_office_units::scale::THOUSANDTHS;
 use f_office_units::{Edges, Length, div_round_i128};
 
 /// The size of a shape type's coordinates on each axis when its `coordsize` does not say
@@ -102,7 +104,22 @@ pub fn formulas(equations: &[&str], adjust: &[i64], size: (i64, i64)) -> Option<
     Some(values)
 }
 
-fn eval_operation(operation: &str, [a, b, c]: [i128; 3]) -> Option<i128> {
+/// One degree in VML fixed-point angle units (`fd` = 1/65,536 degree).
+const FD_PER_DEGREE: i128 = 65_536;
+
+/// A quarter turn (90 degrees) in VML `fd` units.
+const FD_QUARTER: i128 = 90 * FD_PER_DEGREE;
+
+/// Fixed-point unit `2^50` for integer trigonometric evaluations in VML formulas.
+const TRIG_UNIT: i128 = 1 << 50;
+
+/// Fixed-point π, π/2, π/4, and tan(π/8) in units of `2^-50`.
+const TRIG_PI: i128 = 3_537_118_876_014_220;
+const TRIG_HALF_PI: i128 = 1_768_559_438_007_110;
+const TRIG_QUARTER_PI: i128 = 884_279_719_003_555;
+const TRIG_TAN_PI_8: i128 = 466_363_011_288_819;
+
+fn eval_operation(operation: &str, args @ [a, b, c]: [i128; 3]) -> Option<i128> {
     Some(match operation {
         "val" => a,
         "sum" => a + b - c,
@@ -121,8 +138,113 @@ fn eval_operation(operation: &str, [a, b, c]: [i128; 3]) -> Option<i128> {
         "sqrt" if a >= 0 => a.isqrt(),
         "mod" => eval_mod(a, b, c)?,
         "ellipse" if b != 0 => eval_ellipse(a, b, c)?,
+        _ => return eval_trig_operation(operation, args),
+    })
+}
+
+fn eval_trig_operation(operation: &str, [a, b, c]: [i128; 3]) -> Option<i128> {
+    Some(match operation {
+        "sumangle" => a
+            .checked_add(b.checked_mul(FD_PER_DEGREE)?)?
+            .checked_sub(c.checked_mul(FD_PER_DEGREE)?)?,
+        "sin" => div_round_i128(a.checked_mul(sin_cos_fd(b).0)?, TRIG_UNIT),
+        "cos" => div_round_i128(a.checked_mul(sin_cos_fd(b).1)?, TRIG_UNIT),
+        "tan" => {
+            let (s, cs) = sin_cos_fd(b);
+            if cs == 0 {
+                return None;
+            }
+            div_round_i128(a.checked_mul(s)?, cs)
+        }
+        "atan2" => eval_atan2_fd(a, b)?,
+        "sinatan2" => eval_trig_atan2(a, c, b, c)?,
+        "cosatan2" => eval_trig_atan2(a, b, b, c)?,
         _ => return None,
     })
+}
+
+/// Pure-integer `(sin, cos)` of `angle_fd` (in 1/65,536ths of a degree) in units of `2^-50`,
+/// using a 10-term Taylor series on `[0, π/2]`.
+fn sin_cos_fd(angle_fd: i128) -> (i128, i128) {
+    let quarter = angle_fd.div_euclid(FD_QUARTER);
+    let rest = angle_fd.rem_euclid(FD_QUARTER);
+    let x = div_round_i128(rest * TRIG_HALF_PI, FD_QUARTER);
+    let sq = div_round_i128(x * x, TRIG_UNIT);
+    let (mut sin, mut cos) = (x, TRIG_UNIT);
+    let (mut sin_t, mut cos_t) = (x, TRIG_UNIT);
+    for n in 1_i128..=10 {
+        let step = 2 * n;
+        sin_t = -div_round_i128(div_round_i128(sin_t * sq, TRIG_UNIT), step * (step + 1));
+        cos_t = -div_round_i128(div_round_i128(cos_t * sq, TRIG_UNIT), (step - 1) * step);
+        sin += sin_t;
+        cos += cos_t;
+    }
+    match quarter.rem_euclid(4) {
+        0 => (sin, cos),
+        1 => (cos, -sin),
+        2 => (-sin, -cos),
+        _ => (-cos, sin),
+    }
+}
+
+/// Pure-integer `atan(t)` for `0 <= t <= TRIG_UNIT` (units of `2^-50`) using reduction at
+/// `tan(π/8)` and a 14-term alternating power series.
+fn atan_fixed(t: i128) -> i128 {
+    let (reduced, offset) = if t > TRIG_TAN_PI_8 {
+        (
+            div_round_i128((t - TRIG_UNIT) * TRIG_UNIT, t + TRIG_UNIT),
+            TRIG_QUARTER_PI,
+        )
+    } else {
+        (t, 0)
+    };
+    let sq = div_round_i128(reduced * reduced, TRIG_UNIT);
+    let mut sum = reduced;
+    let mut power = reduced;
+    for n in 1_i128..=14 {
+        power = -div_round_i128(power * sq, TRIG_UNIT);
+        sum += div_round_i128(power, 2 * n + 1);
+    }
+    offset + sum
+}
+
+/// Evaluates VML `atan2 x y` (ECMA-376 Part 4, 14.1.2.5: first arg is `x`, second is `y`) in
+/// fixed-point `fd` (`1/65,536` degree) units using pure `i128` arithmetic.
+fn eval_atan2_fd(x: i128, y: i128) -> Option<i128> {
+    if x == 0 && y == 0 {
+        return Some(0);
+    }
+    let (ax, ay) = (x.abs(), y.abs());
+    let first_quad = if ax >= ay {
+        atan_fixed(div_round_i128(ay.checked_mul(TRIG_UNIT)?, ax))
+    } else {
+        TRIG_HALF_PI - atan_fixed(div_round_i128(ax.checked_mul(TRIG_UNIT)?, ay))
+    };
+    let rad = match (x >= 0, y >= 0) {
+        (true, true) => first_quad,
+        (false, true) => TRIG_PI - first_quad,
+        (false, false) => first_quad - TRIG_PI,
+        (true, false) => -first_quad,
+    };
+    Some(div_round_i128(rad.checked_mul(2 * FD_QUARTER)?, TRIG_PI))
+}
+
+/// Evaluates `round(a * num / sqrt(x^2 + y^2))` for `sinatan2` and `cosatan2` in pure `i128`.
+fn eval_trig_atan2(a: i128, num: i128, x: i128, y: i128) -> Option<i128> {
+    const HYPO_SCALE: i128 = 1 << 20;
+    if x == 0 && y == 0 {
+        return None;
+    }
+    let sum_sq = x
+        .checked_mul(x)?
+        .checked_add(y.checked_mul(y)?)?
+        .checked_mul(HYPO_SCALE * HYPO_SCALE)?;
+    let hypot_scaled = sum_sq.isqrt();
+    if hypot_scaled == 0 {
+        return None;
+    }
+    let numerator = a.checked_mul(num)?.checked_mul(HYPO_SCALE)?;
+    Some(div_round_i128(numerator, hypot_scaled))
 }
 
 fn eval_mod(a: i128, b: i128, c: i128) -> Option<i128> {
@@ -205,6 +327,36 @@ pub fn text_rect(
     Some(edges)
 }
 
+/// Computes `(start_fd, sweep_fd)` in VML `ae` fixed-point angle units (`1/65,536` degree,
+/// `0` at `+x`, positive counter-clockwise) for a VML `v:arc` given optional `startangle`
+/// (default `0°`, 12 o'clock) and `endangle` (default `90°`, 3 o'clock) strings.
+/// Returns `None` when the sweep is zero or an angle cannot be parsed.
+#[must_use]
+pub fn arc_sweep(start_angle: Option<&str>, end_angle: Option<&str>) -> Option<(i64, i64)> {
+    const DEFAULT_END_THOUSANDTHS: i64 = 90 * THOUSANDTHS;
+    let start_th = match start_angle {
+        Some(text) => decimal_thousandths(text.trim())?,
+        None => 0,
+    };
+    let end_th = match end_angle {
+        Some(text) => decimal_thousandths(text.trim())?,
+        None => DEFAULT_END_THOUSANDTHS,
+    };
+    let sweep_th = end_th.checked_sub(start_th)?;
+    if sweep_th == 0 {
+        return None;
+    }
+    let start_fd = div_round_i128(
+        i128::from(DEFAULT_END_THOUSANDTHS.checked_sub(start_th)?) * FD_PER_DEGREE,
+        i128::from(THOUSANDTHS),
+    );
+    let sweep_fd = div_round_i128(
+        -i128::from(sweep_th) * FD_PER_DEGREE,
+        i128::from(THOUSANDTHS),
+    );
+    Some((i64::try_from(start_fd).ok()?, i64::try_from(sweep_fd).ok()?))
+}
+
 /// A list of whole numbers split by `,`, such as `adj` or `limo`; a missing entry is `None`.
 /// `None` when an entry does not read.
 #[must_use]
@@ -243,7 +395,36 @@ mod tests {
             formulas(&["if #0 5 7", "if #1 5 7"], &[1, -1], SIZE),
             Some(vec![5, 7])
         );
-        assert_eq!(formulas(&["sin #0 #1"], &[1, 1], SIZE), None);
+        assert_eq!(formulas(&["unknown #0 #1"], &[1, 1], SIZE), None);
+        // Trig formulas: 30 deg = 30 * 65536 = 1_966_080 fd, atan2(3000, 4000) -> cos=3/5, sin=4/5.
+        assert_eq!(
+            formulas(
+                &[
+                    "sumangle #0 90 0",
+                    "sin 10800 #0",
+                    "cos 10800 #0",
+                    "tan 10000 #1",
+                    "cosatan2 10000 3000 4000",
+                    "sinatan2 10000 3000 4000",
+                    "atan2 4000 3000",
+                    "cos 10000 @6",
+                    "sin 10000 @6",
+                ],
+                &[30 * 65_536, 45 * 65_536],
+                SIZE
+            ),
+            Some(vec![
+                120 * 65_536,
+                5_400,
+                9_353,
+                10_000,
+                6_000,
+                8_000,
+                2_416_306,
+                8_000,
+                6_000,
+            ])
+        );
     }
 
     #[test]

@@ -446,6 +446,12 @@ pub const CHART_PLOT_RIGHT: Length = points(11);
 /// - status: measured
 pub const CHART_PIE_OUTSIDE_LABEL_SHARE: (i64, i64) = (7, 8);
 
+/// The default tilt (`c:rotX`) of a 3-D chart when `c:view3D` is omitted (ECMA-376 Part 1,
+/// 21.2.2.157): 15 degrees.
+///
+/// - unit: degrees
+/// - status: specified
+pub const CHART_VIEW_DEFAULT_TILT: i64 = 15;
 /// The default perspective of a chart's 3-D view (`c:perspective`, ECMA-376 Part 1,
 /// 21.2.2.141), whose value is twice its field of view in degrees.
 ///
@@ -488,6 +494,12 @@ pub const CHART_PIE_3D_MARGIN: (i64, i64) = (139, 10_000);
 /// - status: measured
 pub const SHADOW_PIXELS_PER_INCH: i64 = 200;
 
+/// The widest pixel side of a shape's gradient effect picture, keeping full-page gradients bounded.
+///
+/// - unit: pixels
+/// - status: limit
+pub const GRADIENT_MAX_SIDE: i128 = 1_200;
+
 /// The most pixels of its picture that the blur radius of a shape's outer shadow spans.
 ///
 /// - unit: pixels
@@ -522,6 +534,48 @@ pub const TEXT_SHADOW_POWER: (u32, u32) = (7, 10);
 /// - unit: half-EMUs
 /// - status: measured
 pub const TEXT_SHADOW_BASE_OFFSET: Length = Length::from_units(1_219);
+
+/// The divisor of a run's font size that sets the offset of legacy WordprocessingML text shadow,
+/// emboss, and imprint effects (`w:shadow`, `w:emboss`, `w:imprint`), rounded to the nearest
+/// [`SHADOW_BOX_STEP`] (0.12 pt).
+///
+/// - unit: divisor
+/// - status: measured
+pub const LEGACY_TEXT_SHADOW_DIVISOR: i64 = 24;
+
+/// The stroke width of a legacy WordprocessingML text outline (`w:outline`), 0.14 pt.
+///
+/// - unit: half-EMUs
+/// - status: measured
+pub const LEGACY_TEXT_OUTLINE_WIDTH: Length = point_parts(7, 50);
+
+/// The gray channel level (out of 255) of a legacy WordprocessingML text shadow (`w:shadow`),
+/// `#C0C0C0`.
+///
+/// - unit: channel level
+/// - status: measured
+pub const LEGACY_TEXT_SHADOW_GRAY: u8 = 192;
+
+/// The gray channel level (out of 255) of the light layer of legacy WordprocessingML emboss and
+/// imprint effects (`w:emboss`, `w:imprint`), `#999999`.
+///
+/// - unit: channel level
+/// - status: measured
+pub const LEGACY_TEXT_RELIEF_GRAY: u8 = 153;
+
+/// Reference distance of a Word 2010 text reflection (`w14:reflection`), 7.60 pt: the reflection's
+/// mirror pivot lies `dist * descent / REFLECTION_DIST_SCALE` below the baseline.
+///
+/// - unit: half-EMUs (7.60 pt)
+/// - status: measured
+pub const REFLECTION_DIST_SCALE: Length = point_parts(38, 5);
+
+/// Minimum ending opacity in 100,000ths (`1%`) above which a Word 2010 text reflection
+/// (`w14:reflection`) keeps full ascent room below the baseline instead of stopping at `endPos`.
+///
+/// - unit: 100,000ths
+/// - status: measured
+pub const REFLECTION_END_ALPHA_FLOOR: i64 = 1_000;
 
 /// The step of the page to which the edges of the box of a shadow's picture round: each edge of
 /// the shape's outline moved by the shadow's offset rounds to the nearest step, and the box
@@ -860,6 +914,19 @@ pub const CHART_LINE_KEY_MARKER_SHARE: i64 = 600;
 /// - unit: hundredths of a point
 /// - status: measured
 pub const CHART_LEGEND_SIDE_START: Length = point_parts(1_325, PERCENT);
+/// The distance from the chart frame's left edge to a legend at the left, less half a key's
+/// side: 8.25 pt to the keys' left edges.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_LEGEND_LEFT_START: Length = point_parts(825, PERCENT);
+/// How much less pad a multi-row (`>= 2` rows) horizontal legend takes compared to single-row
+/// [`CHART_LINES_LEGEND_PAD`] plus `(rows - 1)` row steps, and how much closer to the frame's
+/// bottom edge its last row sits: 1.50 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_LEGEND_MULTI_ROW_TRIM: Length = point_parts(150, PERCENT);
 /// The part in points of the step from one row of a legend at a side to the next, beside
 /// [`CHART_LINES_LEGEND_ROOM`] of the line: 6.00 pt.
 ///
@@ -936,6 +1003,48 @@ pub const CHART_LEGEND_ROW_LEAD: Length = point_parts(115, PERCENT);
 /// - unit: thousandths of the frame's width
 /// - status: measured
 pub const CHART_LEGEND_ROW_CAP: i64 = 900;
+/// Distance from the bottom of a chart's frame (or above a bottom legend's room) to the bottom
+/// border of a chart data table (`c:dTable`): 5.00 pt.
+///
+/// - unit: points
+/// - status: measured
+pub const CHART_DATA_TABLE_BOTTOM: Length = points(5);
+/// Distance from the left edge of a chart's frame to the left border of a chart data table's
+/// series-name stub (`c:dTable`): 17.00 pt.
+///
+/// - unit: points
+/// - status: measured
+pub const CHART_DATA_TABLE_LEFT: Length = points(17);
+/// Vertical padding added to the table font's win line height to form each series row height of
+/// a chart data table (`c:dTable`): 3.37 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_DATA_TABLE_ROW_PAD: Length = point_parts(337, PERCENT);
+/// Left inset from the data table's stub border to the start of a legend key area when
+/// `c:showKeys` is on: 0.75 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_DATA_TABLE_KEY_OFFSET: Length = point_parts(75, PERCENT);
+/// Left inset from the data table's stub border to the series name when `c:showKeys` is off:
+/// 1.89 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_DATA_TABLE_NO_KEY_LEFT: Length = point_parts(189, PERCENT);
+/// Right padding from the widest series name in a data table's stub to the plot area's left
+/// edge: 2.62 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_DATA_TABLE_STUB_RIGHT: Length = point_parts(262, PERCENT);
+/// Upward shift of a data table series row's key middle and text baseline anchor above the
+/// row's vertical midpoint: 0.25 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_DATA_TABLE_MID_SHIFT: Length = point_parts(25, PERCENT);
 /// How many times the width of the theme's first line style a line chart's series line is when
 /// the chart's style gives it: 3, in eight themes.
 ///

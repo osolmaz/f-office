@@ -6,9 +6,12 @@
 #[cfg(doc)]
 use f_office_drawingml::effect::OuterShadow;
 use f_office_drawingml::effect::{ShadowColor, ShadowOffset};
+use f_office_drawingml::gradient::{ResolvedEffectGradient, ResolvedEffectGradientKind};
 use f_office_effects::{
-    FillRule as ShadowRule, MaskFormat, MaskSource, Outline, Picture, PictureMask, PixelLength,
-    Place, Scene, Segment, Shadow, Share, SoftEdge, SoftEdgeBorder,
+    FillRule as ShadowRule, Gradient as EffectGradient, GradientKind as EffectGradientKind,
+    GradientStop as EffectGradientStop, MaskFormat, MaskSource, Outline, Picture, PictureMask,
+    PixelLength, Place, Reflection as EffectReflection, Scene, Segment, Shadow, Share, SoftEdge,
+    SoftEdgeBorder,
 };
 use f_office_paint::{
     FillRule, Image, ImageColor, ImageFormat, ImageItem, InkConversion, Item, Opacity, PathCommand,
@@ -18,7 +21,7 @@ use f_office_units::scale::DRAWING_WHOLE;
 use f_office_units::{Edges, Length, div_round, div_round_i128};
 
 use crate::params::{
-    SHADOW_BLUR_PIXELS, SHADOW_BLUR_SPREAD, SHADOW_BOX_ROOM, SHADOW_BOX_STEP,
+    GRADIENT_MAX_SIDE, SHADOW_BLUR_PIXELS, SHADOW_BLUR_SPREAD, SHADOW_BOX_ROOM, SHADOW_BOX_STEP,
     SHADOW_PIXELS_PER_INCH,
 };
 
@@ -106,6 +109,128 @@ pub(super) fn glow_items(radius: Length, color: ShadowColor, items: &[Item]) -> 
         half,
         color,
     )?])
+}
+
+/// Renders a path or translucent shape gradient fill as an effect picture ([`Scene::Gradient`])
+/// masked to `fill`'s closed path.
+pub(super) fn effect_gradient_item(
+    gradient: &ResolvedEffectGradient,
+    fill: &PathItem,
+) -> Option<Item> {
+    let frame = bounds(&[(fill.commands.clone(), fill.fill_rule)])?;
+    let (width, height) = gradient_picture_size(frame)?;
+    let place = |pt: Point| {
+        Some(Place {
+            x: axis_pixel(pt.x, frame.left, frame.width(), width)?,
+            y: axis_pixel(pt.y, frame.top, frame.height(), height)?,
+        })
+    };
+    let outline = Outline {
+        segments: segments(&fill.commands, &place)?,
+        rule: match fill.fill_rule {
+            FillRule::NonZero => ShadowRule::NonZero,
+            FillRule::EvenOdd => ShadowRule::EvenOdd,
+        },
+        stroke: PixelLength::ZERO,
+    };
+    let kind = gradient_picture_kind(gradient.kind, frame, (width, height), &place)?;
+    let stops = gradient
+        .stops
+        .iter()
+        .map(|&(place, rgba)| EffectGradientStop { place, rgba })
+        .collect();
+    let picture = Picture {
+        width,
+        height,
+        scene: Scene::Gradient(EffectGradient {
+            outline,
+            kind,
+            stops,
+        }),
+    };
+    Some(Item::Image(ImageItem {
+        x: frame.left,
+        y: frame.top,
+        width: frame.width(),
+        height: frame.height(),
+        clip: None,
+        turn: None,
+        image: Image {
+            format: ImageFormat::EffectPicture,
+            data: picture.encode().into(),
+            opacity: Opacity::FULL,
+            color: ImageColor::Original,
+            inks: InkConversion::EmbeddedProfile,
+        },
+    }))
+}
+
+/// Computes bounded pixel dimensions `(width, height)` for a gradient picture covering `frame`.
+fn gradient_picture_size(frame: Edges<Length>) -> Option<(u32, u32)> {
+    if frame.width() <= Length::ZERO || frame.height() <= Length::ZERO {
+        return None;
+    }
+    let per_inch = i128::from(SHADOW_PIXELS_PER_INCH);
+    let unit_inch = i128::from(Length::UNITS_PER_INCH);
+    let raw_w = div_round_i128(i128::from(frame.width().units()) * per_inch, unit_inch).max(1);
+    let raw_h = div_round_i128(i128::from(frame.height().units()) * per_inch, unit_inch).max(1);
+    let parts = ((raw_w.max(raw_h) + GRADIENT_MAX_SIDE - 1) / GRADIENT_MAX_SIDE).max(1);
+    let inch = unit_inch * parts;
+    let width =
+        u32::try_from(div_round_i128(i128::from(frame.width().units()) * per_inch, inch).max(1))
+            .ok()?;
+    let height =
+        u32::try_from(div_round_i128(i128::from(frame.height().units()) * per_inch, inch).max(1))
+            .ok()?;
+    Some((width, height))
+}
+
+/// Maps one page coordinate `coord` relative to `[origin, origin + span]` onto `count` pixels.
+fn axis_pixel(coord: Length, origin: Length, span: Length, count: u32) -> Option<PixelLength> {
+    let delta = coord.units().checked_sub(origin.units())?;
+    PixelLength::ratio(delta.checked_mul(i64::from(count))?, span.units())
+}
+
+/// Maps a page-space [`ResolvedEffectGradientKind`] into effect-picture pixel coordinates.
+fn gradient_picture_kind(
+    kind: ResolvedEffectGradientKind,
+    frame: Edges<Length>,
+    (width, height): (u32, u32),
+    place: &impl Fn(Point) -> Option<Place>,
+) -> Option<EffectGradientKind> {
+    Some(match kind {
+        ResolvedEffectGradientKind::Linear { start, end } => EffectGradientKind::Linear {
+            start: place(start)?,
+            end: place(end)?,
+        },
+        ResolvedEffectGradientKind::Radial { center, rx, ry } => EffectGradientKind::Radial {
+            center: place(center)?,
+            rx: axis_pixel(rx, Length::ZERO, frame.width(), width)?,
+            ry: axis_pixel(ry, Length::ZERO, frame.height(), height)?,
+        },
+        ResolvedEffectGradientKind::Rect { center, bounds } => {
+            let [top_left, bottom_right] = [
+                place(Point {
+                    x: bounds.left,
+                    y: bounds.top,
+                })?,
+                place(Point {
+                    x: bounds.right,
+                    y: bounds.bottom,
+                })?,
+            ];
+            EffectGradientKind::Rect {
+                center: place(center)?,
+                left: top_left.x,
+                top: top_left.y,
+                right: bottom_right.x,
+                bottom: bottom_right.y,
+            }
+        }
+        ResolvedEffectGradientKind::Shape { center } => EffectGradientKind::Shape {
+            center: place(center)?,
+        },
+    })
 }
 
 /// The effect picture of an outer shadow cast by a shape that also carries a glow of radius
@@ -317,6 +442,142 @@ pub(super) fn stroked_effect_picture(
     )
 }
 
+/// Computes the snapped page frame of a reflection effect picture from its visible clipped bounds.
+fn reflection_frame(
+    commands: &[PathCommand],
+    stroke_width: Length,
+    (clip_y, fade_end_y): (Length, Length),
+    end_opacity: Opacity,
+    blur: Length,
+) -> Option<Edges<Length>> {
+    let ink = exact_bounds(commands)?;
+    let half = stroke_width.max(Length::ZERO).div_toward_zero(2);
+    let top = (ink.top - half).max(clip_y);
+    let bottom = if end_opacity.share() <= 0 {
+        (ink.bottom + half).min(fade_end_y)
+    } else {
+        ink.bottom + half
+    };
+    if top >= bottom {
+        return None;
+    }
+    let visible = Edges {
+        left: ink.left - half,
+        top,
+        right: ink.right + half,
+        bottom,
+    };
+    let zero_offset = ShadowOffset {
+        across: Length::ZERO,
+        down: Length::ZERO,
+    };
+    picture_box(visible, zero_offset, blur)
+}
+
+/// The effect picture ([`Scene::Reflection`]) of mirrored glyph outlines `commands` (filled by
+/// `fill_rule` and stroked along contours by `stroke_width`), clipped above `clip_y`, faded
+/// linearly from `start_opacity` at `fade_start_y` to `end_opacity` at `fade_end_y`, blurred by
+/// `blur`, in `color`.
+pub(super) fn reflection_picture(
+    commands: &[PathCommand],
+    fill_rule: FillRule,
+    stroke_width: Length,
+    (clip_y, fade_start_y, fade_end_y): (Length, Length, Length),
+    (start_opacity, end_opacity): (Opacity, Opacity),
+    blur: Length,
+    color: Rgb,
+) -> Option<Item> {
+    let frame = reflection_frame(
+        commands,
+        stroke_width,
+        (clip_y, fade_end_y),
+        end_opacity,
+        blur,
+    )?;
+    let parts = blur_parts(blur);
+    let size = (
+        effect_pixels(frame.width(), parts)?,
+        effect_pixels(frame.height(), parts)?,
+    );
+    let at_y = |y: Length| {
+        let from_top = y.units() - frame.top.units();
+        PixelLength::ratio(
+            from_top.checked_mul(i64::from(size.1))?,
+            frame.height().units(),
+        )
+    };
+    let place = |point: Point| {
+        let from_left = point.x.units() - frame.left.units();
+        Some(Place {
+            x: PixelLength::ratio(
+                from_left.checked_mul(i64::from(size.0))?,
+                frame.width().units(),
+            )?,
+            y: at_y(point.y)?,
+        })
+    };
+    let inch_units = Length::UNITS_PER_INCH.checked_mul(i64::try_from(parts).ok()?)?;
+    let outlines = build_outlines(
+        &[(commands, fill_rule, stroke_width.max(Length::ZERO))],
+        inch_units,
+        &place,
+    )?;
+    let sigma = blur_sigma(blur, inch_units)?;
+    let picture = Picture {
+        width: size.0,
+        height: size.1,
+        scene: Scene::Reflection(EffectReflection {
+            outlines,
+            blur: sigma,
+            clip_y: at_y(clip_y)?,
+            fade_start_y: at_y(fade_start_y)?,
+            fade_end_y: at_y(fade_end_y)?,
+            start_opacity: Share::ratio(start_opacity.share(), DRAWING_WHOLE)?,
+            end_opacity: Share::ratio(end_opacity.share(), DRAWING_WHOLE)?,
+            color: [color.r, color.g, color.b],
+        }),
+    };
+    Some(effect_image_item(frame, &picture))
+}
+
+/// Pixel count along one side of an effect picture at `SHADOW_PIXELS_PER_INCH / parts`, at least 1.
+fn effect_pixels(side: Length, parts: i128) -> Option<u32> {
+    let per_inch = i128::from(SHADOW_PIXELS_PER_INCH);
+    let inch = i128::from(Length::UNITS_PER_INCH) * parts;
+    let count = div_round_i128(i128::from(side.units()) * per_inch, inch).max(1);
+    u32::try_from(count).ok()
+}
+
+/// Gaussian blur standard deviation in effect-picture pixels (`blur * SHADOW_BLUR_SPREAD`).
+fn blur_sigma(blur: Length, inch_units: i64) -> Option<PixelLength> {
+    let (spread, over) = SHADOW_BLUR_SPREAD;
+    PixelLength::ratio(
+        blur.units()
+            .checked_mul(SHADOW_PIXELS_PER_INCH)?
+            .checked_mul(spread)?,
+        inch_units.checked_mul(over)?,
+    )
+}
+
+/// Wraps an encoded effect [`Picture`] in an [`Item::Image`] spanning `frame`.
+fn effect_image_item(frame: Edges<Length>, picture: &Picture) -> Item {
+    Item::Image(ImageItem {
+        x: frame.left,
+        y: frame.top,
+        width: frame.width(),
+        height: frame.height(),
+        clip: None,
+        turn: None,
+        image: Image {
+            format: ImageFormat::EffectPicture,
+            data: picture.encode().into(),
+            opacity: Opacity::FULL,
+            color: ImageColor::Original,
+            inks: InkConversion::EmbeddedProfile,
+        },
+    })
+}
+
 /// Inputs to [`soft_edge_picture`]: source raster bytes, picture frame, crop, optional outside
 /// border `(color, width)`, color effects, opacity, turn, and soft-edge radius.
 pub(super) struct SoftEdgePlacement<'a> {
@@ -504,13 +765,10 @@ fn picture_item(
     ShadowColor { rgb, opacity }: ShadowColor,
 ) -> Option<Item> {
     let parts = blur_parts(blur.max(dilate));
-    let per_inch = i128::from(SHADOW_PIXELS_PER_INCH);
-    let inch = i128::from(Length::UNITS_PER_INCH) * parts;
-    let pixels = |side: Length| {
-        let count = div_round_i128(i128::from(side.units()) * per_inch, inch).max(1);
-        u32::try_from(count).ok()
-    };
-    let size = (pixels(frame.width())?, pixels(frame.height())?);
+    let size = (
+        effect_pixels(frame.width(), parts)?,
+        effect_pixels(frame.height(), parts)?,
+    );
     let place = |point: Point| {
         let at = |value: Length, moved: Length, first: Length, side: Length, count: u32| {
             let from_first = value.units() + moved.units() - first.units();
@@ -523,13 +781,7 @@ fn picture_item(
     };
     let inch_units = Length::UNITS_PER_INCH.checked_mul(i64::try_from(parts).ok()?)?;
     let outlines = build_outlines(outlines, inch_units, &place)?;
-    let (spread, over) = SHADOW_BLUR_SPREAD;
-    let sigma = PixelLength::ratio(
-        blur.units()
-            .checked_mul(SHADOW_PIXELS_PER_INCH)?
-            .checked_mul(spread)?,
-        inch_units.checked_mul(over)?,
-    )?;
+    let sigma = blur_sigma(blur, inch_units)?;
     let dilate_px = to_pixel_length(dilate, inch_units)?;
     let mask = match mask {
         Some(mask) => Some(place_mask(mask, &place)?),
@@ -547,21 +799,7 @@ fn picture_item(
             opacity: Share::ratio(opacity.share(), DRAWING_WHOLE)?,
         }),
     };
-    Some(Item::Image(ImageItem {
-        x: frame.left,
-        y: frame.top,
-        width: frame.width(),
-        height: frame.height(),
-        clip: None,
-        turn: None,
-        image: Image {
-            format: ImageFormat::EffectPicture,
-            data: picture.encode().into(),
-            opacity: Opacity::FULL,
-            color: ImageColor::Original,
-            inks: InkConversion::EmbeddedProfile,
-        },
-    }))
+    Some(effect_image_item(frame, &picture))
 }
 
 /// Converts a positive page length to effect-picture pixels at `SHADOW_PIXELS_PER_INCH / parts`.

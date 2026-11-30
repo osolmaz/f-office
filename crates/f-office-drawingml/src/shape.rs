@@ -15,7 +15,10 @@ use crate::color::{DrawColor, SchemeColors};
 use crate::custom::{self, CustomGeometry, OutOfRange, Place};
 use crate::dash::{DashStyle, LineDash, MAX_DASHES, ReadDash, read_cap, read_dash};
 use crate::effect::{Glow, OuterShadow};
-use crate::gradient::LinearGradient;
+use crate::gradient::{
+    EffectGradientKind, PathGradientKind, ResolvedEffectGradient, ResolvedEffectGradientKind,
+    ShapeFillGradient, linear_axis,
+};
 use crate::line_end::{LineEnds, ReadEnds, read_ends, trim_polyline};
 use crate::theme::{ShapeTheme, StyleReference};
 use crate::{
@@ -384,8 +387,8 @@ pub struct ShapeLook {
     /// The explicitly selected compound line; absent or unrecognized values are single.
     pub compound: CompoundLine,
     fill: Option<DrawColor>,
-    /// The shape's own drawable linear gradient fill (`a:gradFill`), if any.
-    fill_gradient: Option<LinearGradient>,
+    /// The shape's own drawable gradient fill (`a:gradFill`), if any.
+    fill_gradient: Option<ShapeFillGradient>,
     line: Option<Stroke>,
     /// The width of a line that the shape gives without a fill (`a:ln` with `a:noFill`).
     blank_line: Option<Length>,
@@ -846,9 +849,9 @@ impl ShapeLook {
         self.items_with_style(Some(theme), frame, fill, line, parts, (dash.as_ref(), ends))
     }
 
-    /// The shape's own drawable linear gradient fill, or the linear gradient of its theme
-    /// `a:fillRef` style when resolved against `theme`.
-    fn resolve_gradient(&self, theme: Option<&ShapeTheme>) -> Option<LinearGradient> {
+    /// The shape's own drawable gradient fill, or the gradient of its theme `a:fillRef` style
+    /// when resolved against `theme`.
+    fn resolve_gradient(&self, theme: Option<&ShapeTheme>) -> Option<ShapeFillGradient> {
         if self.geometry == Geometry::Line {
             return None;
         }
@@ -861,26 +864,192 @@ impl ShapeLook {
         None
     }
 
-    /// Computes the `(start, end)` gradient axis in final page coordinates for `gradient` on a
-    /// shape with unrotated box `frame`, quarter-turned box `shown`, flips `self.flip`, and
-    /// rotation `self.rotation`.
-    fn gradient_axis(
+    /// Resolves a path (`circle`, `rect`, `shape`) or translucent linear gradient fill on this
+    /// shape for `frame` against `theme`, returning `None` when the shape has no effect-picture
+    /// gradient fill (including opaque linear gradients, which [`Self::items_with_theme`] paints
+    /// directly as vector `Item::Gradient`).
+    ///
+    /// # Errors
+    ///
+    /// [`OutOfRange`] when transforming a focus or axis coordinate overflows `Length`.
+    pub fn resolve_effect_gradient(
         &self,
-        gradient: &LinearGradient,
+        theme: &ShapeTheme,
+        frame: Edges<Length>,
+    ) -> Result<Option<ResolvedEffectGradient>, OutOfRange> {
+        let Some(ShapeFillGradient::Effect(grad)) = self.resolve_gradient(Some(theme)) else {
+            return Ok(None);
+        };
+        let Some(stops) = grad.resolve_stops(&theme.colors) else {
+            return Ok(None);
+        };
+        let exact_quarters = quarter_turns(self.rotation);
+        let shown = shown_box(frame, exact_quarters.unwrap_or(0));
+        let kind = match grad.kind() {
+            EffectGradientKind::Linear { angle, scaled } => {
+                let Some((start, end)) = self.linear_axis_in_page(
+                    (angle, scaled, grad.rot_with_shape()),
+                    frame,
+                    shown,
+                    exact_quarters,
+                )?
+                else {
+                    return Ok(None);
+                };
+                ResolvedEffectGradientKind::Linear { start, end }
+            }
+            EffectGradientKind::Path {
+                kind: PathGradientKind::Circle,
+                ..
+            } => {
+                let center = box_center(shown);
+                let radius = hypot_length(
+                    frame.width().div_toward_zero(2),
+                    frame.height().div_toward_zero(2),
+                );
+                ResolvedEffectGradientKind::Radial {
+                    center,
+                    rx: radius,
+                    ry: radius,
+                }
+            }
+            EffectGradientKind::Path {
+                kind: PathGradientKind::Shape,
+                ..
+            } if self.geometry == Geometry::Ellipse && exact_quarters.is_some() => {
+                ResolvedEffectGradientKind::Radial {
+                    center: box_center(shown),
+                    rx: shown.width().div_toward_zero(2),
+                    ry: shown.height().div_toward_zero(2),
+                }
+            }
+            EffectGradientKind::Path {
+                kind: PathGradientKind::Rect,
+                focus,
+            } => {
+                let center = self.focus_point_in_page(
+                    focus,
+                    grad.rot_with_shape(),
+                    frame,
+                    shown,
+                    exact_quarters,
+                )?;
+                if exact_quarters.is_some() {
+                    ResolvedEffectGradientKind::Rect {
+                        center,
+                        bounds: shown,
+                    }
+                } else {
+                    ResolvedEffectGradientKind::Shape { center }
+                }
+            }
+            EffectGradientKind::Path {
+                kind: PathGradientKind::Shape,
+                focus,
+            } => {
+                let center = self.focus_point_in_page(
+                    focus,
+                    grad.rot_with_shape(),
+                    frame,
+                    shown,
+                    exact_quarters,
+                )?;
+                if self.geometry == Geometry::Rect && exact_quarters.is_some() {
+                    ResolvedEffectGradientKind::Rect {
+                        center,
+                        bounds: shown,
+                    }
+                } else {
+                    ResolvedEffectGradientKind::Shape { center }
+                }
+            }
+        };
+        Ok(Some(ResolvedEffectGradient { kind, stops }))
+    }
+
+    /// Transforms a normalized `a:fillToRect` focus `(cx, cy)` in `0..=100_000` into final page
+    /// coordinates, honoring `rot_with_shape`, flips, and rotation.
+    fn focus_point_in_page(
+        &self,
+        (fx, fy): (i64, i64),
+        rot_with_shape: bool,
+        frame: Edges<Length>,
+        shown: Edges<Length>,
+        exact_quarters: Option<i64>,
+    ) -> Result<Point, OutOfRange> {
+        let place_in = |box_: Edges<Length>, (cx, cy): (i64, i64)| {
+            let x = box_.left
+                + Length::from_units(
+                    i64::try_from(div_round_i128(
+                        i128::from(box_.width().units()) * i128::from(cx),
+                        i128::from(DRAWING_WHOLE),
+                    ))
+                    .unwrap_or(0),
+                );
+            let y = box_.top
+                + Length::from_units(
+                    i64::try_from(div_round_i128(
+                        i128::from(box_.height().units()) * i128::from(cy),
+                        i128::from(DRAWING_WHOLE),
+                    ))
+                    .unwrap_or(0),
+                );
+            point(x, y)
+        };
+        if !rot_with_shape {
+            let bounds = if exact_quarters.is_some() {
+                shown
+            } else {
+                let (low, high) = rotated_frame_bounds(frame, self.rotation)?;
+                Edges {
+                    left: low.x,
+                    top: low.y,
+                    right: high.x,
+                    bottom: high.y,
+                }
+            };
+            return Ok(place_in(bounds, (fx, fy)));
+        }
+        let fx = if self.flip[0] { DRAWING_WHOLE - fx } else { fx };
+        let fy = if self.flip[1] { DRAWING_WHOLE - fy } else { fy };
+        let pt = place_in(frame, (fx, fy));
+        match exact_quarters {
+            Some(0) => Ok(pt),
+            Some(quarters) => {
+                let center = (
+                    frame.left + frame.width().div_toward_zero(2),
+                    frame.top + frame.height().div_toward_zero(2),
+                );
+                let (tx, ty) = custom::turned((pt.x, pt.y), center, quarters);
+                Ok(point(tx, ty))
+            }
+            None => {
+                let center2 = frame_center_doubled(frame)?;
+                rotate_point_about(pt, center2, self.rotation)
+            }
+        }
+    }
+
+    /// Computes the `(start, end)` gradient axis in final page coordinates for a linear shade
+    /// `(angle, scaled, rot_with_shape)` on a shape with unrotated box `frame`, quarter-turned
+    /// box `shown`, flips `self.flip`, and rotation `self.rotation`.
+    fn linear_axis_in_page(
+        &self,
+        (angle, scaled, rot_with_shape): (i64, bool, bool),
         frame: Edges<Length>,
         shown: Edges<Length>,
         exact_quarters: Option<i64>,
     ) -> Result<Option<(Point, Point)>, OutOfRange> {
         let box_corners =
             |box_: Edges<Length>| (point(box_.left, box_.top), point(box_.right, box_.bottom));
-        if !gradient.rot_with_shape() {
+        if !rot_with_shape {
             let bounds = match exact_quarters {
                 Some(_) => box_corners(shown),
                 None => rotated_frame_bounds(frame, self.rotation)?,
             };
-            return Ok(gradient.axis_for(bounds));
+            return Ok(linear_axis(angle, scaled, bounds));
         }
-        let Some((start, end)) = gradient.axis_for(box_corners(frame)) else {
+        let Some((start, end)) = linear_axis(angle, scaled, box_corners(frame)) else {
             return Ok(None);
         };
         let flip_pt = |pt: Point| Point {
@@ -959,7 +1128,7 @@ impl ShapeLook {
         shown: Edges<Length>,
         exact_quarters: Option<i64>,
     ) -> Result<Option<ResolvedGradient>, OutOfRange> {
-        let Some(grad) = self.resolve_gradient(theme) else {
+        let Some(ShapeFillGradient::Linear(grad)) = self.resolve_gradient(theme) else {
             return Ok(None);
         };
         let colors = theme.map_or_else(SchemeColors::default, |t| t.colors);
@@ -967,7 +1136,7 @@ impl ShapeLook {
             return Ok(None);
         };
         Ok(self
-            .gradient_axis(&grad, frame, shown, exact_quarters)?
+            .linear_axis_in_page(grad.linear_params(), frame, shown, exact_quarters)?
             .map(|axis| ResolvedGradient { axis, stops }))
     }
 
@@ -986,24 +1155,11 @@ impl ShapeLook {
         }
         let exact_quarters = quarter_turns(self.rotation);
         let quarters = exact_quarters.unwrap_or(0);
-        let (x, y, width, height) = (frame.left, frame.top, frame.width(), frame.height());
-        let center = (x + width.div_toward_zero(2), y + height.div_toward_zero(2));
-        // A quarter turn swaps the sides of a box around its center.
-        let (w, h) = if quarters % 2 == 1 {
-            (height, width)
-        } else {
-            (width, height)
-        };
-        let (left, top) = (
-            center.0 - w.div_toward_zero(2),
-            center.1 - h.div_toward_zero(2),
+        let center = (
+            frame.left + frame.width().div_toward_zero(2),
+            frame.top + frame.height().div_toward_zero(2),
         );
-        let shown = Edges {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
-        };
+        let shown = shown_box(frame, quarters);
         let gradient = self.resolved_gradient(theme, frame, shown, exact_quarters)?;
         let fill_color = if gradient.is_some() {
             Some(Rgb::BLACK)
@@ -1523,6 +1679,40 @@ pub fn turned_clockwise(point: [i64; 2], center: [i64; 2], rotation: i64) -> Opt
     Some([i64::try_from(x).ok()?, i64::try_from(y).ok()?])
 }
 
+/// The box of `frame` turned by `quarters` quarter turns around its center.
+fn shown_box(frame: Edges<Length>, quarters: i64) -> Edges<Length> {
+    let (width, height) = (frame.width(), frame.height());
+    let cx = frame.left + width.div_toward_zero(2);
+    let cy = frame.top + height.div_toward_zero(2);
+    let (w, h) = if quarters % 2 == 1 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let (left, top) = (cx - w.div_toward_zero(2), cy - h.div_toward_zero(2));
+    Edges {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+/// Center point of `edges`.
+fn box_center(edges: Edges<Length>) -> Point {
+    point(
+        edges.left + edges.width().div_toward_zero(2),
+        edges.top + edges.height().div_toward_zero(2),
+    )
+}
+
+/// Pure-integer Euclidean length `sqrt(a^2 + b^2)`.
+fn hypot_length(a: Length, b: Length) -> Length {
+    let (a, b) = (i128::from(a.units()), i128::from(b.units()));
+    let sum = a.saturating_mul(a).saturating_add(b.saturating_mul(b));
+    Length::from_units(i64::try_from(sum.isqrt()).unwrap_or(i64::MAX))
+}
+
 /// Doubled center coordinates `[2 * cx, 2 * cy]` of `frame` so odd dimensions keep exact centers.
 fn frame_center_doubled(frame: Edges<Length>) -> Result<[i64; 2], OutOfRange> {
     let cx2 = frame
@@ -1899,7 +2089,7 @@ fn fill(
     warnings: &mut Warnings<Warning>,
 ) -> (
     Option<DrawColor>,
-    Option<LinearGradient>,
+    Option<ShapeFillGradient>,
     Option<StyleReference>,
 ) {
     if let Some(props) = props {
@@ -1913,7 +2103,7 @@ fn fill(
             if area {
                 let mut grad_warnings = Warnings::new();
                 if let Some(gradient) =
-                    LinearGradient::read_shape(doc, grad_node, &mut grad_warnings)
+                    ShapeFillGradient::read_shape(doc, grad_node, &mut grad_warnings)
                 {
                     warnings.extend(grad_warnings, std::convert::identity);
                     return (gradient.first_color(), Some(gradient), None);

@@ -6,7 +6,7 @@ use f_office_drawingml::effect::{ShadowColor, ShadowOffset};
 use f_office_paint::{FillRule, Group, GroupPlaces, Item, PathCommand, PathItem, Point, Turn};
 use f_office_units::{Length, div_round_i128, saturated};
 
-use crate::text::{DrawnGlow, DrawnShadow, Face, ShadowForm};
+use crate::text::{DrawnGlow, DrawnReflection, DrawnShadow, Face, ShadowForm};
 use crate::{Fonts, OutlineCommand};
 
 /// One glyph of a run on the device: its ID, and its origin across and down the page.
@@ -127,6 +127,57 @@ pub(super) fn glow_item(
             opacity: glow.opacity,
         },
     )
+}
+
+/// The effect picture of a text reflection (`w14:reflection`) under the glyphs `places` of a run
+/// on `baseline`: vertically mirrors the glyphs across `baseline + reflection.pivot`, clips above
+/// the mirror line, fades linearly from `fade_start` to `fade_end`, and blurs by `blur`.
+pub(super) fn reflection_item(
+    glyphs: (&dyn Fonts, &Face, Length, Option<Turn>),
+    reflection: DrawnReflection,
+    baseline: Length,
+    places: &[DevicePlace],
+) -> Option<Item> {
+    let mut commands = glyph_outlines(glyphs, (Length::ZERO, Length::ZERO), places);
+    if commands.is_empty() {
+        return None;
+    }
+    let clip_y = baseline + reflection.pivot;
+    mirror_commands_y(&mut commands, clip_y);
+    super::super::shadow::reflection_picture(
+        &commands,
+        FillRule::NonZero,
+        reflection.outline_width,
+        (
+            clip_y,
+            baseline + reflection.fade_start,
+            baseline + reflection.fade_end,
+        ),
+        (reflection.start_opacity, reflection.end_opacity),
+        reflection.blur,
+        glyphs.1.color,
+    )
+}
+
+/// Mirrors every point of `commands` vertically across `y = pivot_y`.
+fn mirror_commands_y(commands: &mut [PathCommand], pivot_y: Length) {
+    let two_pivot = pivot_y * 2;
+    let flip = |p: &mut Point| p.y = two_pivot - p.y;
+    for cmd in commands {
+        match cmd {
+            PathCommand::MoveTo(p) | PathCommand::LineTo(p) => flip(p),
+            PathCommand::QuadTo(c, p) => {
+                flip(c);
+                flip(p);
+            }
+            PathCommand::CubicTo(c, d, p) => {
+                flip(c);
+                flip(d);
+                flip(p);
+            }
+            PathCommand::Close => {}
+        }
+    }
 }
 
 /// The effect picture of a text shadow (`w14:shadow`) cast by a run that also carries a glow

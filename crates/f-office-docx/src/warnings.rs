@@ -279,8 +279,9 @@ pub enum Feature {
     /// solid opaque one: a gradient (`w14:gradFill`), which is not drawn, or a solid fill of a
     /// color that is not opaque, which is drawn opaque. One warning for each paragraph whose text shows it, for each part that sets it.
     TextOutlineFill,
-    /// A structure of an equation that F-Office does not lay out as a structure: a border box
-    /// (`m:borderBox`) or a box that acts as an operator or holds a break (`m:box`). Its content is laid out in a row, without the structure's marks and places.
+    /// A structure of an equation that F-Office does not lay out as a structure: a box that acts
+    /// as an operator or holds a break (`m:box` with `m:opEmu` or `m:brk`). Its content is laid
+    /// out in a row, without the structure's marks and places.
     MathStructure,
     /// A double strike through a run's text that is on (`w:dstrike`): a target whose quirk
     /// `UnderlineForms` is `AllSingle` draws it as a single strike. One warning for each

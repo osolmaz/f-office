@@ -4,8 +4,9 @@
 //! opacity, and each outline: its rule and its pieces, each a kind and its places.
 
 use crate::{
-    Angle, FillRule, MaskFormat, MaskSource, Outline, Picture, PictureMask, Pie, PixelLength,
-    Place, Scene, Segment, Shadow, Share, Slice, SoftEdge, SoftEdgeBorder,
+    Angle, FillRule, Gradient, GradientKind, GradientStop, MaskFormat, MaskSource, Outline,
+    Picture, PictureMask, Pie, PixelLength, Place, Reflection, Scene, Segment, Shadow, Share,
+    Slice, SoftEdge, SoftEdgeBorder,
 };
 
 /// The first bytes of a picture.
@@ -19,6 +20,21 @@ const SHADOW: u8 = 2;
 
 /// The kind of a soft-edge picture's scene.
 const SOFT_EDGE: u8 = 3;
+
+/// The kind of a gradient fill's scene.
+const GRADIENT: u8 = 4;
+
+/// The kind of a reflection's scene.
+const REFLECTION: u8 = 5;
+
+/// Gradient kind tags.
+const GRADIENT_LINEAR: u8 = 1;
+const GRADIENT_RADIAL: u8 = 2;
+const GRADIENT_RECT: u8 = 3;
+const GRADIENT_SHAPE: u8 = 4;
+
+/// Maximum serialized stops in a gradient scene.
+const MAX_GRADIENT_STOPS: u32 = 4_096;
 
 /// The kinds of a shadow outline's rules.
 const RULES: [(u8, FillRule); 2] = [(0, FillRule::NonZero), (1, FillRule::EvenOdd)];
@@ -54,6 +70,8 @@ pub(crate) fn write(picture: &Picture) -> Vec<u8> {
         Scene::Pie(pie) => write_pie(pie, &mut out),
         Scene::Shadow(shadow) => write_shadow(shadow, &mut out),
         Scene::SoftEdge(soft_edge) => write_soft_edge(soft_edge, &mut out),
+        Scene::Gradient(gradient) => write_gradient(gradient, &mut out),
+        Scene::Reflection(reflection) => write_reflection(reflection, &mut out),
     }
     out
 }
@@ -183,6 +201,68 @@ fn write_soft_edge(soft_edge: &SoftEdge, out: &mut Vec<u8>) {
     out.extend(&soft_edge.data);
 }
 
+/// The kind and the values of `gradient`, added to `out`.
+fn write_gradient(gradient: &Gradient, out: &mut Vec<u8>) {
+    out.push(GRADIENT);
+    write_outline(&gradient.outline, out);
+    match gradient.kind {
+        GradientKind::Linear { start, end } => {
+            out.push(GRADIENT_LINEAR);
+            for place in [start, end] {
+                out.extend(place.x.0.to_le_bytes());
+                out.extend(place.y.0.to_le_bytes());
+            }
+        }
+        GradientKind::Radial { center, rx, ry } => {
+            out.push(GRADIENT_RADIAL);
+            out.extend(center.x.0.to_le_bytes());
+            out.extend(center.y.0.to_le_bytes());
+            out.extend(rx.0.to_le_bytes());
+            out.extend(ry.0.to_le_bytes());
+        }
+        GradientKind::Rect {
+            center,
+            left,
+            top,
+            right,
+            bottom,
+        } => {
+            out.push(GRADIENT_RECT);
+            out.extend(center.x.0.to_le_bytes());
+            out.extend(center.y.0.to_le_bytes());
+            for side in [left, top, right, bottom] {
+                out.extend(side.0.to_le_bytes());
+            }
+        }
+        GradientKind::Shape { center } => {
+            out.push(GRADIENT_SHAPE);
+            out.extend(center.x.0.to_le_bytes());
+            out.extend(center.y.0.to_le_bytes());
+        }
+    }
+    out.extend(count(gradient.stops.len()));
+    for stop in &gradient.stops {
+        out.extend(stop.place.to_le_bytes());
+        out.extend(stop.rgba);
+    }
+}
+
+/// The kind and the values of `reflection`, added to `out`.
+fn write_reflection(reflection: &Reflection, out: &mut Vec<u8>) {
+    out.push(REFLECTION);
+    out.extend(reflection.blur.0.to_le_bytes());
+    out.extend(reflection.clip_y.0.to_le_bytes());
+    out.extend(reflection.fade_start_y.0.to_le_bytes());
+    out.extend(reflection.fade_end_y.0.to_le_bytes());
+    out.extend(reflection.start_opacity.0.to_le_bytes());
+    out.extend(reflection.end_opacity.0.to_le_bytes());
+    out.extend(reflection.color);
+    out.extend(count(reflection.outlines.len()));
+    for outline in &reflection.outlines {
+        write_outline(outline, out);
+    }
+}
+
 /// The picture of `data`, or `None` when the bytes are not one.
 pub(crate) fn read(data: &[u8]) -> Option<Picture> {
     let mut input = Input(data.strip_prefix(MARK)?);
@@ -191,6 +271,8 @@ pub(crate) fn read(data: &[u8]) -> Option<Picture> {
         [PIE] => Scene::Pie(read_pie(&mut input)?),
         [SHADOW] => Scene::Shadow(read_shadow(&mut input)?),
         [SOFT_EDGE] => Scene::SoftEdge(read_soft_edge(&mut input)?),
+        [GRADIENT] => Scene::Gradient(read_gradient(&mut input)?),
+        [REFLECTION] => Scene::Reflection(read_reflection(&mut input)?),
         _ => return None,
     };
     input.0.is_empty().then_some(Picture {
@@ -220,6 +302,30 @@ fn read_pie(input: &mut Input) -> Option<Pie> {
         thickness: Share(thickness?),
         margin: Share(margin?),
         slices,
+    })
+}
+
+/// The values of a reflection from `input`.
+fn read_reflection(input: &mut Input) -> Option<Reflection> {
+    let blur = PixelLength(input.i64()?);
+    let clip_y = PixelLength(input.i64()?);
+    let fade_start_y = PixelLength(input.i64()?);
+    let fade_end_y = PixelLength(input.i64()?);
+    let start_opacity = Share(input.u32()?);
+    let end_opacity = Share(input.u32()?);
+    let color = input.take::<3>()?;
+    let outlines = (0..input.u32()?)
+        .map(|_| read_outline(input))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Reflection {
+        outlines,
+        blur,
+        clip_y,
+        fade_start_y,
+        fade_end_y,
+        start_opacity,
+        end_opacity,
+        color,
     })
 }
 
@@ -344,6 +450,55 @@ fn read_soft_edge(input: &mut Input) -> Option<SoftEdge> {
         clip,
         erode,
         blur,
+    })
+}
+
+/// The values of a gradient fill picture from `input`.
+fn read_gradient(input: &mut Input) -> Option<Gradient> {
+    let outline = read_outline(input)?;
+    let kind = read_gradient_kind(input)?;
+    let stop_count = input.u32()?;
+    if stop_count > MAX_GRADIENT_STOPS {
+        return None;
+    }
+    let stops = (0..stop_count)
+        .map(|_| {
+            Some(GradientStop {
+                place: input.u32()?,
+                rgba: input.take::<4>()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Gradient {
+        outline,
+        kind,
+        stops,
+    })
+}
+
+/// The spatial mapping kind of a gradient fill picture from `input`.
+fn read_gradient_kind(input: &mut Input) -> Option<GradientKind> {
+    Some(match input.take::<1>()? {
+        [GRADIENT_LINEAR] => GradientKind::Linear {
+            start: read_place(input)?,
+            end: read_place(input)?,
+        },
+        [GRADIENT_RADIAL] => GradientKind::Radial {
+            center: read_place(input)?,
+            rx: PixelLength(input.i64()?),
+            ry: PixelLength(input.i64()?),
+        },
+        [GRADIENT_RECT] => GradientKind::Rect {
+            center: read_place(input)?,
+            left: PixelLength(input.i64()?),
+            top: PixelLength(input.i64()?),
+            right: PixelLength(input.i64()?),
+            bottom: PixelLength(input.i64()?),
+        },
+        [GRADIENT_SHAPE] => GradientKind::Shape {
+            center: read_place(input)?,
+        },
+        _ => return None,
     })
 }
 

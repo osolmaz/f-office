@@ -1348,7 +1348,7 @@ fn warns_of_each_whole_drawing_that_it_does_not_draw_with_its_part_and_holds_no_
         frame(r#"<dgm:relIds r:dm="data"/>"#),
     );
     let floating_image = r#"<v:shape style="position:absolute;width:10pt;height:10pt"><v:imagedata o:href="picture.png"/></v:shape>"#;
-    let vml_arc = r#"<v:arc style="position:absolute;width:10pt;height:10pt"/>"#;
+    let second_vml_shape = r#"<v:rect style="position:absolute;width:10pt;height:10pt"/><v:rect style="position:absolute;width:10pt;height:10pt"/>"#;
     let body = [
         // A floating chart, of either markup, and a group's chart, SmartArt graphic
         // and ink, the second time in alternate content.
@@ -1365,11 +1365,11 @@ fn warns_of_each_whole_drawing_that_it_does_not_draw_with_its_part_and_holds_no_
         shape_with(r#"<a:prstGeom prst="rect"/><a:blipFill><a:blip r:link="file"/></a:blipFill>"#),
         pict(r#"<v:shape style="width:10pt;height:10pt"><v:imagedata o:href="picture.png"/></v:shape>"#),
         pict(floating_image),
-        // An unsupported VML arc.
-        pict(vml_arc),
+        // A second shape in a VML picture.
+        pict(second_vml_shape),
     ]
     .concat();
-    let (_, warnings) = laid_out(&body, &pict(vml_arc));
+    let (_, warnings) = laid_out(&body, &pict(second_vml_shape));
     let want = vec![
         // A floating chart whose part the package lacks, as an inline one, and a chart of
         // Office 2016 floating and inline, and a group's chart.
@@ -1760,9 +1760,10 @@ fn warns_of_the_structures_of_equations_with_their_part_and_holds_no_text() {
         equation(&format!(
             r#"<m:box><m:boxPr><m:opEmu m:val="on"/></m:boxPr>{content}</m:box>"#
         )),
-        // A box that only groups its content, a radical, an accent, a bar, a grouping character
-        // and limits give no warning.
+        // A box that only groups its content, a border box, a radical, an accent, a bar,
+        // a grouping character, and limits give no warning.
         equation(&format!("<m:box>{content}</m:box>")),
+        equation(&format!("<m:borderBox>{content}</m:borderBox>")),
         equation(&format!("<m:rad>{content}</m:rad>")),
         equation(&format!("<m:acc>{content}</m:acc>")),
         equation(&format!("<m:bar>{content}</m:bar>")),
@@ -1771,7 +1772,9 @@ fn warns_of_the_structures_of_equations_with_their_part_and_holds_no_text() {
         equation(&format!("<m:limUpp>{content}<m:lim/></m:limUpp>")),
     ]
     .concat();
-    let header = equation(&format!("<m:borderBox>{content}</m:borderBox>"));
+    let header = equation(&format!(
+        "<m:box><m:boxPr><m:brk/></m:boxPr>{content}</m:box>"
+    ));
     let (_, warnings) = laid_out(&body, &header);
     let feature = |part: &str| Warning::FeatureNotSupported {
         part: Name::new(part),

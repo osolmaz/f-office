@@ -104,8 +104,9 @@ impl Layout<'_> {
         if matches!(form, CategoryForm::Upright(_)) {
             return Some(form);
         }
-        let room =
-            self.below_base(chart)? + form.room(lines)? + self.legend_bottom(chart, lines)?;
+        let room = self.below_base(chart)?
+            + form.room(lines)?
+            + self.legend_bottom(chart, lines, frame)?;
         let (part, whole) = CHART_TURNED_LABEL_CUT_SHARE;
         let limit = (frame.bottom - frame.top).checked_mul(part)?;
         (room.checked_mul(whole)? <= limit).then_some(form)

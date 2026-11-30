@@ -28,11 +28,11 @@ use crate::layout::Layout;
 use crate::params::{
     CHART_LEGEND_AREA_TITLE, CHART_LEGEND_BOX_COLUMN_KEY, CHART_LEGEND_BOX_ENTRY,
     CHART_LEGEND_BOX_ROW_KEY, CHART_LEGEND_ENTRY_FACTOR, CHART_LEGEND_ENTRY_SIDES,
-    CHART_LEGEND_KEY, CHART_LEGEND_NAME_INSET, CHART_LEGEND_ROW_CAP, CHART_LEGEND_ROW_INSET,
-    CHART_LEGEND_ROW_LEAD, CHART_LEGEND_ROW_LINES, CHART_LEGEND_ROW_PAD, CHART_LEGEND_SIDE_START,
-    CHART_LINE_KEY_AREA, CHART_LINE_KEY_DASHED_AREA, CHART_LINE_KEY_MARKER_SHARE,
-    CHART_LINE_KEY_STROKE, CHART_LINES_LEGEND_ROOM, CHART_LINES_SIDE_LEGEND,
-    CHART_STYLE_LINE_STYLES,
+    CHART_LEGEND_KEY, CHART_LEGEND_LEFT_START, CHART_LEGEND_MULTI_ROW_TRIM,
+    CHART_LEGEND_NAME_INSET, CHART_LEGEND_ROW_CAP, CHART_LEGEND_ROW_INSET, CHART_LEGEND_ROW_LEAD,
+    CHART_LEGEND_ROW_LINES, CHART_LEGEND_ROW_PAD, CHART_LEGEND_SIDE_START, CHART_LINE_KEY_AREA,
+    CHART_LINE_KEY_DASHED_AREA, CHART_LINE_KEY_MARKER_SHARE, CHART_LINE_KEY_STROKE,
+    CHART_LINES_LEGEND_ROOM, CHART_LINES_SIDE_LEGEND, CHART_STYLE_LINE_STYLES,
 };
 
 /// The kind of the keys of a chart's legend, which decides the area of each entry's key.
@@ -82,7 +82,7 @@ impl Keys {
     /// How far an entry's name starts after the left edge that a square key of side `side`
     /// has in the entry: the square and the gap after it ([`name_gap`]), or, for a line key,
     /// its area less half the side and [`CHART_LEGEND_NAME_INSET`].
-    fn lead(self, side: Length) -> Length {
+    pub(super) fn lead(self, side: Length) -> Length {
         match self {
             Self::Squares => side + name_gap(side),
             Self::Lines(area) => area - side.div_toward_zero(2) - CHART_LEGEND_NAME_INSET,
@@ -136,11 +136,15 @@ impl Layout<'_> {
         let axis_titles = self
             .axis_title_items(chart, (axis, plot), frame)
             .map(|titles| items.extend(titles));
+        let data_table = chart.data_table.as_deref().map_or(Some(()), |table| {
+            self.paint_data_table(chart, table, plot, frame)
+                .map(|drawn| items.extend(drawn))
+        });
         let legend = chart.legend.map_or(Some(()), |_| {
             self.chart_legend(chart, legend_plot, frame)
                 .map(|legend| items.extend(legend))
         });
-        all && title.is_some() && axis_titles.is_some() && legend.is_some()
+        all && title.is_some() && axis_titles.is_some() && data_table.is_some() && legend.is_some()
     }
 
     /// The keys and names of the chart's legend, or `None` when these rules do not draw it: a
@@ -161,7 +165,7 @@ impl Layout<'_> {
         plot: Edges<Length>,
         frame: Edges<Length>,
     ) -> Option<Vec<Item>> {
-        if chart.legend_font != chart.font || chart.legend_text.own_entries {
+        if chart.legend_text.own_entries {
             return None;
         }
         let place = chart.legend?;
@@ -184,10 +188,27 @@ impl Layout<'_> {
         self.legend_items(chart, names, &keys, (kind, side, lines))
     }
 
+    /// Number of rows that an automatic bottom or top legend occupies in `frame` (`1` when all
+    /// entries fit within `CHART_LEGEND_ROW_CAP`, or `>= 2` when wrapped into a uniform grid).
+    pub(super) fn horizontal_legend_row_count(
+        &mut self,
+        chart: &Columns,
+        lines: LabelLines,
+        frame: Edges<Length>,
+    ) -> Option<usize> {
+        let names = self.legend_names(chart)?;
+        let side = lines.of_line(CHART_LEGEND_KEY)?;
+        let kind = Keys::of(chart);
+        Some(match horizontal_grid(&names, (kind, side), frame)? {
+            HorizontalLayout::SingleRow => 1,
+            HorizontalLayout::Grid(grid) => grid.rows,
+        })
+    }
+
     /// The left edge and the middle of each key of a legend at `place` without a manual layout,
-    /// whose names are `names`: at the right beside the plot area ([`side_keys`]), and at the
-    /// bottom or the top in one row ([`row_keys`]) at the frame's bottom or the top of the
-    /// legend's area ([`Self::legend_area_top`]). `None` at the left.
+    /// whose names are `names`: at the right beside the plot area or at the left beside the frame
+    /// ([`side_keys`]), and at the bottom or the top in one or more rows ([`horizontal_keys`]) at
+    /// the frame's bottom or the top of the legend's area ([`Self::legend_area_top`]).
     fn automatic_keys(
         &mut self,
         chart: &Columns,
@@ -196,15 +217,22 @@ impl Layout<'_> {
         (plot, frame): (Edges<Length>, Edges<Length>),
     ) -> Option<Vec<(Length, Length)>> {
         let area_top = self.legend_area_top(chart, frame)?;
-        let row_middle = CHART_LEGEND_ROW_INSET + lines.line.div_toward_zero(2);
         let keys = (kind, side, lines);
         match place {
-            LegendPlace::Right => {
-                side_keys(names.len(), (side, lines), (area_top, frame.bottom), plot)
-            }
-            LegendPlace::Bottom => row_keys(names, keys, frame, frame.bottom - row_middle),
-            LegendPlace::Top => row_keys(names, keys, frame, area_top + row_middle),
-            LegendPlace::Left => None,
+            LegendPlace::Right => side_keys(
+                names.len(),
+                (side, lines),
+                (area_top, frame.bottom),
+                plot.right + CHART_LEGEND_SIDE_START + side.div_toward_zero(2),
+            ),
+            LegendPlace::Left => side_keys(
+                names.len(),
+                (side, lines),
+                (area_top, frame.bottom),
+                frame.left + CHART_LEGEND_LEFT_START + side.div_toward_zero(2),
+            ),
+            LegendPlace::Bottom => horizontal_keys(names, keys, (frame, area_top), true),
+            LegendPlace::Top => horizontal_keys(names, keys, (frame, area_top), false),
         }
     }
 
@@ -262,7 +290,7 @@ impl Layout<'_> {
     }
 
     /// Appends the swatch or line key for legend entry `index` at `(left, middle)`.
-    fn push_legend_key(
+    pub(super) fn push_legend_key(
         &self,
         chart: &Columns,
         (index, fill): (usize, KeyFill<'_>),
@@ -482,7 +510,7 @@ pub(super) enum KeyFill<'a> {
 
 impl<'a> KeyFill<'a> {
     /// The legend key paint for a series fill, or `None` when per-point fills have none.
-    fn of(fill: &'a SeriesFill) -> Option<Self> {
+    pub(super) fn of(fill: &'a SeriesFill) -> Option<Self> {
         match fill {
             SeriesFill::Color(color) => Some(Self::Color(color)),
             SeriesFill::Gradient(gradient) => Some(Self::Gradient(gradient)),
@@ -535,16 +563,15 @@ pub(super) fn legend_entries(chart: &Columns) -> Vec<(Option<&str>, KeyFill<'_>)
         .collect()
 }
 
-/// The left edge and the middle of each key of a legend at the right with `rows` entries in the
-/// area from `top` to `bottom`: the keys start [`CHART_LEGEND_SIDE_START`] and half a key's side
-/// right of the plot area, the rows step by [`CHART_LEGEND_ROW_PAD`] and
-/// [`CHART_LINES_LEGEND_ROOM`] of the line, and their middle is the area's middle. `None` when
-/// the rows are taller than the area.
+/// The left edge and the middle of each key of a vertical side legend (left or right) with `rows`
+/// entries anchored horizontally at `left` in the area from `top` to `bottom`: rows step by
+/// [`CHART_LEGEND_ROW_PAD`] and [`CHART_LINES_LEGEND_ROOM`] of the line, and their middle is the
+/// area's middle. `None` when the rows are taller than the area.
 fn side_keys(
     rows: usize,
     (side, lines): (Length, LabelLines),
     (top, bottom): (Length, Length),
-    plot: Edges<Length>,
+    left: Length,
 ) -> Option<Vec<(Length, Length)>> {
     let step = row_step(lines)?;
     let rows = i64::try_from(rows).ok()?;
@@ -554,15 +581,14 @@ fn side_keys(
         return None;
     }
     let first = top + (height - span).div_toward_zero(2);
-    let left = plot.right + CHART_LEGEND_SIDE_START + side.div_toward_zero(2);
     (0..rows)
         .map(|row| Some((left, first + step.checked_mul(row)?)))
         .collect()
 }
 
-/// The step from one row of a legend at the right to the next: [`CHART_LEGEND_ROW_PAD`] and
-/// [`CHART_LINES_LEGEND_ROOM`] of the line.
-fn row_step(lines: LabelLines) -> Option<Length> {
+/// The step from one row of a legend at a side (or in a wrapped bottom/top grid) to the next:
+/// [`CHART_LEGEND_ROW_PAD`] and [`CHART_LINES_LEGEND_ROOM`] of the line.
+pub(super) fn row_step(lines: LabelLines) -> Option<Length> {
     Some(CHART_LEGEND_ROW_PAD + lines.of_line(CHART_LINES_LEGEND_ROOM)?)
 }
 
@@ -662,6 +688,134 @@ fn boxed_column(
 /// The gap from a key of `side` to its name: half the side less [`CHART_LEGEND_NAME_INSET`].
 fn name_gap(side: Length) -> Length {
     side.div_toward_zero(2) - CHART_LEGEND_NAME_INSET
+}
+
+/// Uniform multi-row grid dimensions for a wrapped bottom or top horizontal legend.
+#[derive(Clone, Copy)]
+struct MultiRowGrid {
+    /// Total rows (`>= 2`).
+    rows: usize,
+    /// Columns per row (`>= 1`).
+    cols: usize,
+    /// Uniform column pitch (`widest + kind.row_room(side)`).
+    col_width: Length,
+    /// Widest entry name width.
+    widest: Length,
+}
+
+/// Whether an automatic bottom or top legend stays on one row or wraps into a uniform grid.
+#[derive(Clone, Copy)]
+enum HorizontalLayout {
+    /// All entries fit within `CHART_LEGEND_ROW_CAP` on one row.
+    SingleRow,
+    /// Entries exceed `CHART_LEGEND_ROW_CAP` and wrap into a uniform grid.
+    Grid(MultiRowGrid),
+}
+
+/// Decides whether the horizontal entries fit on one row or wrap into a [`MultiRowGrid`].
+fn horizontal_grid(
+    names: &[ChartText],
+    (kind, side): (Keys, Length),
+    frame: Edges<Length>,
+) -> Option<HorizontalLayout> {
+    if names.is_empty() {
+        return None;
+    }
+    let room = frame.right - frame.left;
+    let cap = room
+        .checked_mul(CHART_LEGEND_ROW_CAP)?
+        .div_toward_zero(THOUSANDTHS);
+    let key_room = kind.row_room(side)?;
+    let mut names_and_sides = Length::ZERO;
+    let mut widest = Length::ZERO;
+    for name in names {
+        let width = name.width();
+        widest = widest.max(width);
+        names_and_sides += width + key_room;
+    }
+    if names_and_sides <= cap {
+        return Some(HorizontalLayout::SingleRow);
+    }
+    let col_width = widest + key_room;
+    if col_width <= Length::ZERO {
+        return None;
+    }
+    let cols = usize::try_from(cap.units().checked_div(col_width.units())?)
+        .ok()?
+        .max(1);
+    Some(HorizontalLayout::Grid(MultiRowGrid {
+        rows: names.len().div_ceil(cols),
+        cols,
+        col_width,
+        widest,
+    }))
+}
+
+/// Places a bottom (`bottom = true`) or top (`bottom = false`) horizontal legend on one row
+/// ([`row_keys`]) or, when its entries exceed `CHART_LEGEND_ROW_CAP`, in a centered uniform grid
+/// ([`multi_row_keys`]).
+fn horizontal_keys(
+    names: &[ChartText],
+    keys: (Keys, Length, LabelLines),
+    (frame, area_top): (Edges<Length>, Length),
+    bottom: bool,
+) -> Option<Vec<(Length, Length)>> {
+    let (kind, side, lines) = keys;
+    match horizontal_grid(names, (kind, side), frame)? {
+        HorizontalLayout::Grid(grid) => {
+            multi_row_keys(names.len(), grid, keys, (frame, area_top), bottom)
+        }
+        HorizontalLayout::SingleRow => {
+            let row_middle = CHART_LEGEND_ROW_INSET + lines.line.div_toward_zero(2);
+            let middle = if bottom {
+                frame.bottom - row_middle
+            } else {
+                area_top + row_middle
+            };
+            row_keys(names, keys, frame, middle)
+        }
+    }
+}
+
+/// Uniform-column multi-row grid for a wrapped bottom or top legend: `grid.cols` columns of width
+/// `grid.col_width` centered using the same lead and extent formula as [`row_keys`], stepping
+/// vertically by [`row_step`].
+fn multi_row_keys(
+    count: usize,
+    grid: MultiRowGrid,
+    (kind, side, lines): (Keys, Length, LabelLines),
+    (frame, area_top): (Edges<Length>, Length),
+    bottom: bool,
+) -> Option<Vec<(Length, Length)>> {
+    let room = frame.right - frame.left;
+    let extent = grid
+        .col_width
+        .checked_mul(i64::try_from(grid.cols).ok()? - 1)?
+        + kind.lead(side)
+        + grid.widest;
+    let lead = side.div_toward_zero(2) + CHART_LEGEND_ROW_LEAD;
+    let step = row_step(lines)?;
+    let half_line = lines.line.div_toward_zero(2);
+    let span = step.checked_mul(i64::try_from(grid.rows).ok()? - 1)?;
+    let first_mid = if bottom {
+        frame.bottom - (CHART_LEGEND_ROW_INSET - CHART_LEGEND_MULTI_ROW_TRIM + half_line) - span
+    } else {
+        area_top + CHART_LEGEND_ROW_INSET + half_line
+    };
+    if extent + lead > room || first_mid < area_top || first_mid + span > frame.bottom {
+        return None;
+    }
+    let left0 = frame.left + (room - extent - lead).div_toward_zero(2) + lead;
+    (0..count)
+        .map(|idx| {
+            let row = i64::try_from(idx / grid.cols).ok()?;
+            let col = i64::try_from(idx % grid.cols).ok()?;
+            Some((
+                left0 + grid.col_width.checked_mul(col)?,
+                first_mid + step.checked_mul(row)?,
+            ))
+        })
+        .collect()
 }
 
 /// The left edge and the middle of each key of a legend row whose names are `names` and whose

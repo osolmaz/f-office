@@ -100,6 +100,23 @@ pub enum Piece {
         /// `RadicalExtraAscender`, an overbar's `OverbarExtraAscender`; none for an underbar.
         clear: Length,
     },
+    /// A diagonal strike across a border box (`m:borderBox`): zero advance, connecting the box's
+    /// corners from `x` to `x + width` between `bottom` and `top` above the face's baseline.
+    Diagonal {
+        /// The face of the border box's marks.
+        face: FaceIndex,
+        /// The horizontal span of the strike.
+        width: Length,
+        /// The lower edge above the face's baseline.
+        bottom: Length,
+        /// The upper edge above the face's baseline.
+        top: Length,
+        /// The stroke thickness.
+        thickness: Length,
+        /// Whether the strike rises from bottom-left to top-right (`strikeBLTR`); false for
+        /// top-left to bottom-right (`strikeTLBR`).
+        rising: bool,
+    },
     /// An inline object that sits on the baseline, raised or lowered with its run.
     Object {
         /// Its advance.
@@ -943,6 +960,7 @@ impl Breaker<'_> {
                 | Piece::Advance(_)
                 | Piece::Bar { .. }
                 | Piece::Vinculum { .. }
+                | Piece::Diagonal { .. }
                 | Piece::Object { .. }
                 | Piece::Rule { .. }
                 | Piece::CheckBox { .. },
@@ -1446,7 +1464,9 @@ fn word_end(pieces: &[Piece], i: usize, frame: &Frame) -> usize {
     let mut j = i;
     loop {
         match pieces.get(j) {
-            Some(Piece::Glyph(g)) if g.ch != ' ' || g.space == SpaceKind::Equation => {
+            Some(Piece::Glyph(g))
+                if g.ch != ' ' || matches!(g.space, SpaceKind::Equation | SpaceKind::Assembly) =>
+            {
                 j += 1;
                 if (g.space == SpaceKind::Operator && !pieces.get(j).is_some_and(is_operator_space))
                     || ends_word_after(g.ch, pieces.get(j), frame.kinsoku)
@@ -1457,7 +1477,11 @@ fn word_end(pieces: &[Piece], i: usize, frame: &Frame) -> usize {
             // The parts of a stacked fraction stay on one line, and a note's own mark with the
             // text after it.
             Some(
-                Piece::Shift(_) | Piece::Bar { .. } | Piece::Vinculum { .. } | Piece::NoteMarkEnd,
+                Piece::Shift(_)
+                | Piece::Bar { .. }
+                | Piece::Vinculum { .. }
+                | Piece::Diagonal { .. }
+                | Piece::NoteMarkEnd,
             ) => j += 1,
             Some(Piece::Advance(_)) => return j + 1,
             // A footnote reference's mark is text of its word, where the quirk says so: the
@@ -1614,6 +1638,7 @@ pub(crate) const fn advance(piece: &Piece) -> Length {
         }
         Piece::Bar { .. }
         | Piece::Vinculum { .. }
+        | Piece::Diagonal { .. }
         | Piece::Tab(_)
         | Piece::PositionTab(..)
         | Piece::LineBreak(_)

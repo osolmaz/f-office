@@ -22,7 +22,9 @@ use crate::layout::{Layout, TurnedGlyphs, Within, decisions};
 use crate::lines::{Line, Piece, Placed, Step, is_space, stretches};
 use crate::params;
 use crate::props::TabKind;
-use crate::text::{DrawnTextFill, Face, FaceIndex, FontSide, LINE_END_HYPHEN, NON_BREAKING_HYPHEN};
+use crate::text::{
+    DrawnTextFill, Face, FaceIndex, FontSide, LINE_END_HYPHEN, NON_BREAKING_HYPHEN, TextRelief,
+};
 
 impl Layout<'_> {
     /// Whether the glyph at `place` starts a piece of its paragraph's text, counted from
@@ -840,9 +842,11 @@ impl Layout<'_> {
         self.items.extend(lines.into_iter().map(Item::Rect));
         let needs_outlines = face.shadow.is_some()
             || face.glow.is_some()
+            || face.reflection.is_some()
+            || face.relief.is_some()
             || matches!(
                 face.text_fill,
-                DrawnTextFill::Gradient(_) | DrawnTextFill::Translucent(_)
+                DrawnTextFill::White | DrawnTextFill::Gradient(_) | DrawnTextFill::Translucent(_)
             );
         let outline_inputs = needs_outlines.then(|| {
             let places = run.device_places(&self.device, &face, baseline);
@@ -855,33 +859,18 @@ impl Layout<'_> {
             );
             (places, size, turn)
         });
-        // Shadow lies behind glow, and both lie under the run's text.
+        // Reflection, shadow, glow, and legacy relief lie under the run's text.
         if let Some((places, size, turn)) = outline_inputs.as_ref() {
-            let glyphs = (self.shaper.fonts(), &face, *size, *turn);
-            match (face.shadow, face.glow) {
-                (Some(shadow), Some(glow)) => {
-                    self.items
-                        .extend(shadow_path::shadow_with_glow(glyphs, shadow, glow, places));
-                    self.items
-                        .extend(shadow_path::glow_item(glyphs, glow, places));
-                }
-                (Some(shadow), None) => {
-                    self.items.extend(shadow_path::item(glyphs, shadow, places));
-                }
-                (None, Some(glow)) => {
-                    self.items
-                        .extend(shadow_path::glow_item(glyphs, glow, places));
-                }
-                (None, None) => {}
-            }
+            self.emit_run_effects(&face, (*size, *turn), baseline, places);
         }
         let (filled, emit_glyphs) =
             self.emit_special_text_fill(&face, span, baseline, outline_inputs.as_ref());
         let pieces = std::mem::take(&mut run.pieces);
-        let glyphs = run.finish(&self.device, &face, baseline, filled);
+        let mut glyphs = run.finish(&self.device, &face, baseline, filled);
         let places = pieces.into_iter().zip(&glyphs.glyphs);
         self.glyph_places
             .extend(places.filter_map(|(piece, glyph)| piece.map(|piece| (piece, glyph.x))));
+        apply_relief_shift(&mut glyphs, &face);
         if emit_glyphs {
             match (self.east_asian_axis, self.column.within) {
                 (Some(axis), Within::TurnedFrame(_, turn, _)) => self.items.extend(
@@ -890,6 +879,79 @@ impl Layout<'_> {
                         .map(Item::Glyphs),
                 ),
                 _ => self.items.push(Item::Glyphs(glyphs)),
+            }
+        }
+    }
+
+    /// Emits reflection, shadow, glow, and legacy relief passes that lie behind a run's main text.
+    fn emit_run_effects(
+        &mut self,
+        face: &Face,
+        (size, turn): (Length, Option<Turn>),
+        baseline: Length,
+        places: &[DevicePlace],
+    ) {
+        let glyphs = (self.shaper.fonts(), face, size, turn);
+        if let Some(reflection) = face.reflection {
+            let y = baseline - self.device.shift_dots(face.rise);
+            self.items
+                .extend(shadow_path::reflection_item(glyphs, reflection, y, places));
+        }
+        match (face.shadow, face.glow) {
+            (Some(shadow), Some(glow)) => {
+                self.items
+                    .extend(shadow_path::shadow_with_glow(glyphs, shadow, glow, places));
+                self.items
+                    .extend(shadow_path::glow_item(glyphs, glow, places));
+            }
+            (Some(shadow), None) => {
+                self.items.extend(shadow_path::item(glyphs, shadow, places));
+            }
+            (None, Some(glow)) => {
+                self.items
+                    .extend(shadow_path::glow_item(glyphs, glow, places));
+            }
+            (None, None) => {}
+        }
+        if let Some(relief) = face.relief {
+            self.emit_text_relief(glyphs, relief, places);
+        }
+    }
+
+    /// Emits the two offset filled glyph-outline passes behind embossed (`w:emboss`) or
+    /// imprinted (`w:imprint`) text.
+    fn emit_text_relief(
+        &mut self,
+        glyphs: (&dyn crate::Fonts, &Face, Length, Option<Turn>),
+        relief: TextRelief,
+        places: &[DevicePlace],
+    ) {
+        let offset = crate::text::legacy_offset(glyphs.1.size);
+        let two = offset * 2;
+        let gray = params::LEGACY_TEXT_RELIEF_GRAY;
+        let relief_gray = f_office_paint::Rgb {
+            r: gray,
+            g: gray,
+            b: gray,
+        };
+        let passes = match relief {
+            TextRelief::Emboss => [
+                ((Length::ZERO, Length::ZERO), relief_gray),
+                ((-two, -two), f_office_paint::Rgb::BLACK),
+            ],
+            TextRelief::Imprint => [
+                ((two, two), f_office_paint::Rgb::BLACK),
+                ((Length::ZERO, Length::ZERO), relief_gray),
+            ],
+        };
+        for (shift, color) in passes {
+            let commands = shadow_path::glyph_outlines(glyphs, shift, places);
+            if !commands.is_empty() {
+                self.items.push(Item::Path(PathItem {
+                    commands,
+                    color,
+                    fill_rule: FillRule::NonZero,
+                }));
             }
         }
     }
@@ -908,6 +970,23 @@ impl Layout<'_> {
             DrawnTextFill::None => {
                 let has_stroke = face.outline.is_some() || face.standing.synthetic_bold;
                 (false, has_stroke)
+            }
+            DrawnTextFill::White => {
+                if let Some((places, size, turn)) = outline_inputs {
+                    let commands = shadow_path::glyph_outlines(
+                        (self.shaper.fonts(), face, *size, *turn),
+                        (Length::ZERO, Length::ZERO),
+                        places,
+                    );
+                    if !commands.is_empty() {
+                        self.items.push(Item::Path(PathItem {
+                            commands,
+                            color: f_office_paint::Rgb::WHITE,
+                            fill_rule: FillRule::NonZero,
+                        }));
+                    }
+                }
+                (false, face.outline.is_some())
             }
             DrawnTextFill::Translucent(opacity) => {
                 if let Some((places, size, turn)) = outline_inputs {
@@ -980,6 +1059,22 @@ impl Layout<'_> {
             (top.max(face.win_top()), bottom.max(descent))
         });
         Some((top - bottom).div_toward_zero(2))
+    }
+}
+
+/// Shifts a run's main glyphs by `(-d, -d)` for `w:emboss` or `(+d, +d)` for `w:imprint`.
+fn apply_relief_shift(glyphs: &mut GlyphRun, face: &Face) {
+    let Some(relief) = face.relief else {
+        return;
+    };
+    let offset = crate::text::legacy_offset(face.size);
+    let delta = match relief {
+        TextRelief::Emboss => -offset,
+        TextRelief::Imprint => offset,
+    };
+    for glyph in &mut glyphs.glyphs {
+        glyph.x += delta;
+        glyph.y += delta;
     }
 }
 

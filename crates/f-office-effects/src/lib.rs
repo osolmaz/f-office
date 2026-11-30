@@ -8,7 +8,9 @@
 //! machine.
 
 mod bytes;
+mod gradient;
 mod pie;
+mod reflection;
 mod samples;
 mod shadow;
 mod soft_edge;
@@ -100,6 +102,98 @@ pub enum Scene {
     Shadow(Shadow),
     /// A raster picture feathered around its edges (`a:softEdge`).
     SoftEdge(SoftEdge),
+    /// A shape gradient fill (path gradient or translucent linear gradient).
+    Gradient(Gradient),
+    /// A vertically reflected shape or text run with linear opacity fade and optional blur.
+    Reflection(Reflection),
+}
+
+/// A vertically reflected shape or text run drawn as an effect picture: rasterizes `outlines`
+/// with 8-sample antialiasing, clips coverage above `clip_y`, multiplies by a linear vertical
+/// fade from `start_opacity` at `fade_start_y` to `end_opacity` at `fade_end_y`, blurs by a
+/// Gaussian of standard deviation `blur`, and paints in `color`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reflection {
+    /// The reflected outlines in effect-picture pixels.
+    pub outlines: Vec<Outline>,
+    /// The standard deviation of the Gaussian blur in effect-picture pixels.
+    pub blur: PixelLength,
+    /// The vertical clip edge in effect-picture pixels: coverage above `clip_y` is zeroed
+    /// before blurring.
+    pub clip_y: PixelLength,
+    /// Start of the vertical opacity fade in effect-picture pixels.
+    pub fade_start_y: PixelLength,
+    /// End of the vertical opacity fade in effect-picture pixels.
+    pub fade_end_y: PixelLength,
+    /// Opacity at and above `fade_start_y` (below `clip_y`), at most one whole.
+    pub start_opacity: Share,
+    /// Opacity at and below `fade_end_y`, at most one whole.
+    pub end_opacity: Share,
+    /// The color: red, green, and blue.
+    pub color: [u8; 3],
+}
+
+/// The spatial mapping of a [`Gradient`] effect picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GradientKind {
+    /// Linear gradient from `start` to `end` in effect-picture pixels.
+    Linear {
+        /// Start of the gradient axis (`0%`).
+        start: Place,
+        /// End of the gradient axis (`100%`).
+        end: Place,
+    },
+    /// Radial (circle or ellipse) gradient centered at `center` with semi-axes `rx` and `ry` in
+    /// effect-picture pixels.
+    Radial {
+        /// Focus center (`0%`).
+        center: Place,
+        /// Horizontal semi-axis radius (`100%`).
+        rx: PixelLength,
+        /// Vertical semi-axis radius (`100%`).
+        ry: PixelLength,
+    },
+    /// Rectangular Chebyshev gradient centered at `center` across `[left, top, right, bottom]` in
+    /// effect-picture pixels.
+    Rect {
+        /// Focus center (`0%`).
+        center: Place,
+        /// Left edge of the gradient box (`100%`).
+        left: PixelLength,
+        /// Top edge of the gradient box (`100%`).
+        top: PixelLength,
+        /// Right edge of the gradient box (`100%`).
+        right: PixelLength,
+        /// Bottom edge of the gradient box (`100%`).
+        bottom: PixelLength,
+    },
+    /// Shape-contour ray-to-boundary gradient centered at `center` toward the boundary of the
+    /// shape's fill outline.
+    Shape {
+        /// Focus center (`0%`).
+        center: Place,
+    },
+}
+
+/// One RGBA color stop of a [`Gradient`] effect picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GradientStop {
+    /// Position along the gradient axis in millionths (`0..=1_000_000`).
+    pub place: u32,
+    /// Straight RGBA color: red, green, blue, and alpha (`0..=255`).
+    pub rgba: [u8; 4],
+}
+
+/// A gradient fill drawn as an effect picture: fills `outline` with 8-sample antialiased edges
+/// using the gradient mapping `kind` and sorted RGBA `stops`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gradient {
+    /// Closed fill outline in effect-picture pixels.
+    pub outline: Outline,
+    /// Spatial gradient mapping.
+    pub kind: GradientKind,
+    /// Sorted gradient stops (`place` in `0..=1_000_000`).
+    pub stops: Vec<GradientStop>,
 }
 
 /// A solid outside border baked around a soft-edged picture before feathering.
@@ -338,7 +432,21 @@ impl Picture {
             Scene::Pie(pie) => {
                 pie::top_point((self.width, self.height), pie, angle, reach, explosion)
             }
-            Scene::Shadow(_) | Scene::SoftEdge(_) => None,
+            Scene::Shadow(_) | Scene::SoftEdge(_) | Scene::Gradient(_) | Scene::Reflection(_) => {
+                None
+            }
+        }
+    }
+
+    /// Where the outer silhouette rim of a slice pulled out by `explosion` percent of its radius
+    /// along `angle` lands in the picture (bottom rim on the front half, top rim on the back half).
+    #[must_use]
+    pub fn slice_rim_point(&self, angle: Angle, explosion: u32) -> Option<PicturePoint> {
+        match &self.scene {
+            Scene::Pie(pie) => pie::rim_point((self.width, self.height), pie, angle, explosion),
+            Scene::Shadow(_) | Scene::SoftEdge(_) | Scene::Gradient(_) | Scene::Reflection(_) => {
+                None
+            }
         }
     }
 }
@@ -412,6 +520,8 @@ where
         }
         Scene::Shadow(shadow) => shadow::draw((width, height), shadow, remaining, decode_alpha)?,
         Scene::SoftEdge(_) => return Err(DrawError::Unfit),
+        Scene::Gradient(gradient) => gradient::draw((width, height), gradient)?,
+        Scene::Reflection(reflection) => reflection::draw((width, height), reflection)?,
     };
     Ok(Rgba {
         width,
@@ -457,6 +567,8 @@ where
         Scene::SoftEdge(soft_edge) => {
             soft_edge::draw((width, height), soft_edge, remaining, decode_rgba)?
         }
+        Scene::Gradient(gradient) => gradient::draw((width, height), gradient)?,
+        Scene::Reflection(reflection) => reflection::draw((width, height), reflection)?,
     };
     Ok(Rgba {
         width,

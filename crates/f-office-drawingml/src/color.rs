@@ -459,14 +459,6 @@ impl PlaceholderModifiers {
         }
         Some(Self(found))
     }
-
-    /// Whether none of the placeholder's alpha modifiers (`a:alpha`) is below a whole.
-    pub(crate) fn opaque(&self) -> bool {
-        self.0.iter().flatten().all(|modifier| match *modifier {
-            Modifier::Alpha(value) => Opacity::clamped(value) == Opacity::FULL,
-            _ => true,
-        })
-    }
 }
 
 impl DrawColor {

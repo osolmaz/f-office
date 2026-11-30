@@ -264,6 +264,7 @@ fn piece_char(piece: &Piece) -> Option<char> {
         | Piece::Shift(_)
         | Piece::Advance(_)
         | Piece::Bar { .. }
-        | Piece::Vinculum { .. } => None,
+        | Piece::Vinculum { .. }
+        | Piece::Diagonal { .. } => None,
     }
 }

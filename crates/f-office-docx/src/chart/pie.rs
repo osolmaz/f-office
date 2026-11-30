@@ -18,7 +18,9 @@ use super::{
     style_color_for,
 };
 use crate::ns::{A, C};
-use crate::params::{CHART_VIEW_DEFAULT_PERSPECTIVE, CHART_VIEW_LARGEST_PERSPECTIVE};
+use crate::params::{
+    CHART_VIEW_DEFAULT_PERSPECTIVE, CHART_VIEW_DEFAULT_TILT, CHART_VIEW_LARGEST_PERSPECTIVE,
+};
 use crate::reader::PartReader;
 
 /// A pie group (`c:pieChart` or `c:pie3DChart`) as the part writes it.
@@ -60,20 +62,34 @@ pub(crate) struct PieView {
 const LARGEST_TILT: i64 = QUARTER_TURN / DEGREE;
 
 impl PieView {
-    /// Reads the view `node` of a 3-D pie, or the defaults without one, with its turn
-    /// (`c:rotY`), 0 when it does not read.
+    /// Reads the view `node` of a 3-D pie, or ECMA-376 defaults (`rotX = 15`, `perspective = 30`)
+    /// when `c:view3D` is omitted, with its turn (`c:rotY`), 0 when it does not read. When
+    /// `c:view3D` is present with `c:rAngAx` on, Word ignores `c:perspective="0"` and uses the
+    /// default perspective.
     fn read(reader: &mut PartReader, node: Option<NodeId>) -> (Self, i64) {
+        let Some(view) = node else {
+            return (
+                Self {
+                    tilt: CHART_VIEW_DEFAULT_TILT,
+                    field_of_view: CHART_VIEW_DEFAULT_PERSPECTIVE / 2,
+                },
+                0,
+            );
+        };
+        let right_angles = Flag::of(reader.doc, view, "rAngAx").is_on();
         let mut value = |name: &str, largest: i64| {
-            node.and_then(|view| {
-                read_value(reader, view, name, |v| {
-                    v.parse::<i64>().ok().filter(|a| (0..=largest).contains(a))
-                })
+            read_value(reader, view, name, |v| {
+                v.parse::<i64>().ok().filter(|a| (0..=largest).contains(a))
             })
         };
         let tilt = value("rotX", LARGEST_TILT).unwrap_or(0);
         let turn = value("rotY", LARGEST_ANGLE).unwrap_or(0);
-        let perspective = value("perspective", CHART_VIEW_LARGEST_PERSPECTIVE)
-            .unwrap_or(CHART_VIEW_DEFAULT_PERSPECTIVE);
+        let perspective = if right_angles {
+            CHART_VIEW_DEFAULT_PERSPECTIVE
+        } else {
+            value("perspective", CHART_VIEW_LARGEST_PERSPECTIVE)
+                .unwrap_or(CHART_VIEW_DEFAULT_PERSPECTIVE)
+        };
         let field_of_view = perspective / 2;
         (
             Self {
@@ -157,7 +173,7 @@ impl PieGroup {
     fn drawn(&self, rules: PlotRules) -> bool {
         match self.view {
             None => rules.draws_pies(),
-            Some(view) => rules.draws_pies_3d() && view.tilt > 0 && view.field_of_view > 0,
+            Some(view) => rules.draws_pies_3d() && view.tilt > 0,
         }
     }
 
@@ -425,7 +441,7 @@ pub(super) fn part(chart: ChartModel, rules: PlotRules) -> Result<Look<Part>, Ch
             legend,
             title,
             plot_layout,
-            data_table,
+            data_table: data_table.is_some(),
             area,
             text,
         },
@@ -476,7 +492,7 @@ pub(super) fn doughnut_part(
             legend,
             title,
             plot_layout,
-            data_table,
+            data_table: data_table.is_some(),
             area,
             text,
         },
@@ -625,6 +641,7 @@ fn radial_part(
             other_labels: false,
             axis_forms: super::AxisForms::default(),
             secondary_axis: None,
+            data_table: None,
         },
     };
     Ok(Warned::new(part, warnings))

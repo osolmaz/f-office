@@ -201,7 +201,10 @@ pub(super) fn lift_part_with_leading(
     for piece in pieces {
         let face = match piece {
             Piece::Glyph(glyph) => &mut glyph.face,
-            Piece::Bar { face, .. } | Piece::Vinculum { face, .. } | Piece::Strut(face) => face,
+            Piece::Bar { face, .. }
+            | Piece::Vinculum { face, .. }
+            | Piece::Diagonal { face, .. }
+            | Piece::Strut(face) => face,
             _ => continue,
         };
         *face = *faces
@@ -226,7 +229,10 @@ fn move_faces<'a>(
     for piece in pieces {
         let face = match piece {
             Piece::Glyph(glyph) => &mut glyph.face,
-            Piece::Bar { face, .. } | Piece::Vinculum { face, .. } | Piece::Strut(face) => face,
+            Piece::Bar { face, .. }
+            | Piece::Vinculum { face, .. }
+            | Piece::Diagonal { face, .. }
+            | Piece::Strut(face) => face,
             _ => continue,
         };
         *face = *faces

@@ -2,8 +2,8 @@
 //! F-Office paints as gradient items.
 
 use f_office_paint::{FillRule, GradientItem, GradientStop, PathCommand, Point, Rgb};
-use f_office_units::Length;
 use f_office_units::scale::DRAWING_WHOLE;
+use f_office_units::{Edges, Length, div_round_i128};
 use f_office_warnings::Warnings;
 use f_office_xml::{Document, NodeId};
 
@@ -61,7 +61,14 @@ impl LinearGradient {
     /// than 256 stops. A missing angle is 0, and a missing `scaled` is false.
     #[must_use]
     pub fn read(doc: &Document, fill: NodeId, warnings: &mut Warnings<Warning>) -> Option<Self> {
-        Self::read_inner(doc, fill, false, warnings)
+        let (angle, scaled, rot_with_shape) = read_linear_head(doc, fill, false, warnings)?;
+        let stops = read_stops(doc, fill, true, warnings)?;
+        Some(Self {
+            stops,
+            angle,
+            scaled,
+            rot_with_shape,
+        })
     }
 
     /// Reads a Word 2010 text gradient fill (`w14:gradFill`, [MS-DOCX] 2.6.1), where elements
@@ -105,63 +112,9 @@ impl LinearGradient {
         })
     }
 
-    /// Reads a shape's gradient fill (`a:gradFill`), like [`Self::read`] except that an omitted
-    /// shade element (neither `a:lin` nor `a:path`) reads as a horizontal unscaled linear
-    /// gradient (`ang="0"`, `scaled="0"`).
-    pub(crate) fn read_shape(
-        doc: &Document,
-        fill: NodeId,
-        warnings: &mut Warnings<Warning>,
-    ) -> Option<Self> {
-        Self::read_inner(doc, fill, true, warnings)
-    }
-
-    fn read_inner(
-        doc: &Document,
-        fill: NodeId,
-        allow_omitted_lin: bool,
-        warnings: &mut Warnings<Warning>,
-    ) -> Option<Self> {
-        let (angle, scaled, rot_with_shape) =
-            read_linear_head(doc, fill, allow_omitted_lin, warnings)?;
-        let list = doc.child(fill, A, "gsLst")?;
-        let mut stops = Vec::new();
-        for stop in doc
-            .child_elements(list)
-            .filter(|&node| doc.is(node, A, "gs"))
-        {
-            if stops.len() == MOST_STOPS {
-                return None;
-            }
-            let place = attribute_of(doc, stop, "pos", percentage, warnings)?;
-            let (color, unread) =
-                DrawColor::read_marked(doc, stop, ColorNames::DrawingMl, warnings)?;
-            if !(0..=DRAWING_WHOLE).contains(&place) || unread || !color.opaque() {
-                return None;
-            }
-            stops.push((place, color));
-        }
-        if stops.len() < FEWEST_STOPS {
-            return None;
-        }
-        stops.sort_by_key(|&(place, _)| place);
-        Some(Self {
-            stops,
-            angle,
-            scaled,
-            rot_with_shape,
-        })
-    }
-
-    /// The color of the first stop (lowest position), used as a fallback solid fill when a
-    /// caller asks for a single color.
-    pub(crate) fn first_color(&self) -> Option<DrawColor> {
-        self.stops.first().map(|(_, color)| color.clone())
-    }
-
-    /// Whether the gradient rotates and flips with its shape (`rotWithShape`).
-    pub(crate) const fn rot_with_shape(&self) -> bool {
-        self.rot_with_shape
+    /// The `(angle, scaled, rot_with_shape)` parameters of this linear gradient.
+    pub(crate) const fn linear_params(&self) -> (i64, bool, bool) {
+        (self.angle, self.scaled, self.rot_with_shape)
     }
 
     /// Resolves the gradient's stops against `scheme`, expanding a two-color gradient along
@@ -182,11 +135,6 @@ impl LinearGradient {
                 })
                 .collect(),
         }
-    }
-
-    /// The axis of the gradient over `corners`.
-    pub(crate) fn axis_for(&self, corners: (Point, Point)) -> Option<(Point, Point)> {
-        self.axis(corners)
     }
 
     /// The gradient item that fills `commands` (with `fill_rule`) along the gradient's axis over
@@ -242,51 +190,230 @@ impl LinearGradient {
     /// box, which has the direction (cos ÷ width, sin ÷ height). `None` for a scaled gradient
     /// over a box with no width and no height, which has no direction, and for a box too large
     /// for the arithmetic.
-    fn axis(&self, (top_left, bottom_right): (Point, Point)) -> Option<(Point, Point)> {
-        let width = i128::from((bottom_right.x - top_left.x).units());
-        let height = i128::from((bottom_right.y - top_left.y).units());
-        let [sin, cos] = sin_cos(i128::from(self.angle) * ONE);
-        let (across, down) = if self.scaled {
-            (cos * height, sin * width)
-        } else {
-            (cos, sin)
-        };
-        // Only the direction counts: the larger component moves below 2^31.
-        let shift = (128
-            - across
-                .unsigned_abs()
-                .max(down.unsigned_abs())
-                .leading_zeros())
-        .saturating_sub(DIRECTION_BITS);
-        let (across, down) = (across >> shift, down >> shift);
-        let square = across * across + down * down;
-        if square == 0 {
-            return None;
-        }
-        // The axis' length times the direction's length: times the direction, over the
-        // direction's square, it is the axis from its middle to its end in doubled units.
-        let reach = across
-            .abs()
-            .checked_mul(width.abs())?
-            .checked_add(down.abs().checked_mul(height.abs())?)?;
-        // The ends in doubled units from the doubled middle, so that an axis along an edge ends
-        // on the box's edges.
-        let offset = |component: i128| Some(rounded(component.checked_mul(reach)?, square));
-        let (along, onto) = (offset(across)?, offset(down)?);
-        let doubled =
-            |low: Length, high: Length| i128::from(low.units()) + i128::from(high.units());
-        let (x, y) = (
-            doubled(top_left.x, bottom_right.x),
-            doubled(top_left.y, bottom_right.y),
-        );
-        let point = |x: i128, y: i128| {
-            Some(Point {
-                x: Length::from_units(i64::try_from(rounded(x, 2)).ok()?),
-                y: Length::from_units(i64::try_from(rounded(y, 2)).ok()?),
-            })
-        };
-        Some((point(x - along, y - onto)?, point(x + along, y + onto)?))
+    fn axis(&self, corners: (Point, Point)) -> Option<(Point, Point)> {
+        linear_axis(self.angle, self.scaled, corners)
     }
+}
+
+/// Computes the gradient axis for direction `(angle, scaled)` across `corners`.
+pub(crate) fn linear_axis(
+    angle: i64,
+    scaled: bool,
+    (top_left, bottom_right): (Point, Point),
+) -> Option<(Point, Point)> {
+    let width = i128::from((bottom_right.x - top_left.x).units());
+    let height = i128::from((bottom_right.y - top_left.y).units());
+    let [sin, cos] = sin_cos(i128::from(angle) * ONE);
+    let (across, down) = if scaled {
+        (cos * height, sin * width)
+    } else {
+        (cos, sin)
+    };
+    // Only the direction counts: the larger component moves below 2^31.
+    let shift = (128
+        - across
+            .unsigned_abs()
+            .max(down.unsigned_abs())
+            .leading_zeros())
+    .saturating_sub(DIRECTION_BITS);
+    let (across, down) = (across >> shift, down >> shift);
+    let square = across * across + down * down;
+    if square == 0 {
+        return None;
+    }
+    // The axis' length times the direction's length: times the direction, over the
+    // direction's square, it is the axis from its middle to its end in doubled units.
+    let reach = across
+        .abs()
+        .checked_mul(width.abs())?
+        .checked_add(down.abs().checked_mul(height.abs())?)?;
+    // The ends in doubled units from the doubled middle, so that an axis along an edge ends
+    // on the box's edges.
+    let offset = |component: i128| Some(rounded(component.checked_mul(reach)?, square));
+    let (along, onto) = (offset(across)?, offset(down)?);
+    let doubled = |low: Length, high: Length| i128::from(low.units()) + i128::from(high.units());
+    let (x, y) = (
+        doubled(top_left.x, bottom_right.x),
+        doubled(top_left.y, bottom_right.y),
+    );
+    let point = |x: i128, y: i128| {
+        Some(Point {
+            x: Length::from_units(i64::try_from(rounded(x, 2)).ok()?),
+            y: Length::from_units(i64::try_from(rounded(y, 2)).ok()?),
+        })
+    };
+    Some((point(x - along, y - onto)?, point(x + along, y + onto)?))
+}
+
+/// The path geometry of a DrawingML `<a:path path="...">` gradient fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathGradientKind {
+    /// Radial circle centered in the shape box (`path="circle"`).
+    Circle,
+    /// Rectangular Chebyshev gradient centered at `a:fillToRect` (`path="rect"`).
+    Rect,
+    /// Contour gradient following the shape's geometry (`path="shape"`).
+    Shape,
+}
+
+/// The shade geometry of a shape gradient fill drawn as an effect picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EffectGradientKind {
+    /// Linear shade (`a:lin`) with translucent stops.
+    Linear { angle: i64, scaled: bool },
+    /// Path shade (`a:path`) with its focus center `(cx, cy)` in `0..=100_000`.
+    Path {
+        kind: PathGradientKind,
+        focus: (i64, i64),
+    },
+}
+
+/// A shape gradient fill that renders as an effect picture: either a path gradient
+/// (`circle`, `rect`, or `shape`) or a linear gradient with translucent stops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EffectGradient {
+    stops: Vec<(i64, DrawColor)>,
+    kind: EffectGradientKind,
+    rot_with_shape: bool,
+}
+
+impl EffectGradient {
+    /// The shade geometry of this gradient.
+    pub(crate) const fn kind(&self) -> EffectGradientKind {
+        self.kind
+    }
+
+    /// Whether the gradient rotates and flips with its shape (`rotWithShape`).
+    pub(crate) const fn rot_with_shape(&self) -> bool {
+        self.rot_with_shape
+    }
+
+    /// Resolves the gradient's stops into `(place_millionths, [r, g, b, a])` entries against
+    /// `scheme`. Opaque two-color path gradients expand along Word's gamma-2.2 smooth curve
+    /// directly across `0..=1_000_000`; multi-stop and translucent gradients interpolate
+    /// linearly in RGBA.
+    pub(crate) fn resolve_stops(&self, scheme: &SchemeColors) -> Option<Vec<(u32, [u8; 4])>> {
+        let mut resolved = Vec::with_capacity(self.stops.len());
+        let mut all_opaque = true;
+        for (place, color) in &self.stops {
+            let (rgb, opacity) = color.resolve(scheme)?;
+            let alpha = u8::try_from(div_round_i128(
+                i128::from(opacity.share()) * 255,
+                i128::from(DRAWING_WHOLE),
+            ))
+            .ok()?;
+            if alpha < u8::MAX {
+                all_opaque = false;
+            }
+            resolved.push((*place, rgb, alpha));
+        }
+        if all_opaque && matches!(self.kind, EffectGradientKind::Path { .. }) {
+            let rgb_stops: Vec<(i64, Rgb)> = resolved
+                .iter()
+                .map(|&(place, rgb, _)| (place, rgb))
+                .collect();
+            if let Some(colors) = two_colors(&rgb_stops) {
+                return Some(curve_direct_stops(&colors));
+            }
+        }
+        resolved
+            .iter()
+            .map(|&(place, rgb, alpha)| {
+                let place = u32::try_from(place * 10).ok()?;
+                Some((place, [rgb.r, rgb.g, rgb.b, alpha]))
+            })
+            .collect()
+    }
+}
+
+/// A drawable shape gradient fill: opaque linear gradients paint as vector `GradientItem`s,
+/// while path gradients and translucent linear gradients paint as effect pictures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ShapeFillGradient {
+    Linear(LinearGradient),
+    Effect(EffectGradient),
+}
+
+impl ShapeFillGradient {
+    /// Reads any drawable shape `a:gradFill`: opaque linear (`Linear`), translucent linear
+    /// (`Effect`), or path (`circle`, `rect`, `shape` -> `Effect`).
+    pub(crate) fn read_shape(
+        doc: &Document,
+        fill: NodeId,
+        warnings: &mut Warnings<Warning>,
+    ) -> Option<Self> {
+        let (kind, rot_with_shape) = read_shape_head(doc, fill, warnings)?;
+        let stops = read_stops(doc, fill, false, warnings)?;
+        match kind {
+            EffectGradientKind::Linear { angle, scaled }
+                if stops.iter().all(|(_, color)| color.opaque()) =>
+            {
+                Some(Self::Linear(LinearGradient {
+                    stops,
+                    angle,
+                    scaled,
+                    rot_with_shape,
+                }))
+            }
+            kind => Some(Self::Effect(EffectGradient {
+                stops,
+                kind,
+                rot_with_shape,
+            })),
+        }
+    }
+
+    /// The color of the first stop (lowest position).
+    pub(crate) fn first_color(&self) -> Option<DrawColor> {
+        let stops = match self {
+            Self::Linear(grad) => &grad.stops,
+            Self::Effect(grad) => &grad.stops,
+        };
+        stops.first().map(|(_, color)| color.clone())
+    }
+}
+
+/// The resolved spatial mapping of an effect-picture shape gradient in page coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedEffectGradientKind {
+    /// Linear gradient axis from `start` to `end`.
+    Linear {
+        /// Axis start (`0%`).
+        start: Point,
+        /// Axis end (`100%`).
+        end: Point,
+    },
+    /// Radial circle or ellipse centered at `center` with semi-axes `rx` and `ry`.
+    Radial {
+        /// Focus center (`0%`).
+        center: Point,
+        /// Horizontal semi-axis radius (`100%`).
+        rx: Length,
+        /// Vertical semi-axis radius (`100%`).
+        ry: Length,
+    },
+    /// Rectangular Chebyshev gradient centered at `center` across `bounds`.
+    Rect {
+        /// Focus center (`0%`).
+        center: Point,
+        /// Gradient outer box (`100%`).
+        bounds: Edges<Length>,
+    },
+    /// Shape-contour ray-to-boundary gradient centered at `center`.
+    Shape {
+        /// Focus center (`0%`).
+        center: Point,
+    },
+}
+
+/// A resolved path or translucent gradient fill for a placed shape, ready for layout to render
+/// as an effect picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedEffectGradient {
+    /// Spatial gradient mapping in page coordinates.
+    pub kind: ResolvedEffectGradientKind,
+    /// Sorted RGBA stops `(place_millionths, [r, g, b, a])`.
+    pub stops: Vec<(u32, [u8; 4])>,
 }
 
 /// The colors of a gradient of two colors at the starts of its pieces and at its end, when
@@ -331,6 +458,35 @@ fn curve_stops(colors: &[Rgb]) -> Vec<GradientStop> {
     stops
 }
 
+/// Samples `colors` (from [`two_colors`]) directly across `0..=1_000_000` (without linear's
+/// mirrored-tile offset), matching Word's 256-entry Type 0 radial/path curve table.
+fn curve_direct_stops(colors: &[Rgb]) -> Vec<(u32, [u8; 4])> {
+    let count = curve::PIECE_STEPS * colors.len().saturating_sub(1) + 1;
+    let last = u64::try_from(count.saturating_sub(1)).unwrap_or(1).max(1);
+    let end = u64::from(GradientStop::END);
+    let mut stops = Vec::with_capacity(count);
+    for (piece, pair) in colors.windows(2).enumerate() {
+        let [from, to] =
+            [pair.first(), pair.last()].map(|color| color.copied().unwrap_or(Rgb::BLACK));
+        let first = usize::from(piece > 0);
+        for step in first..=curve::PIECE_STEPS {
+            let idx = u64::try_from(piece * curve::PIECE_STEPS + step).unwrap_or(last);
+            let place = u32::try_from((idx * end * 2 + last) / (last * 2))
+                .map_or(GradientStop::END, |p| p.min(GradientStop::END));
+            stops.push((
+                place,
+                [
+                    curve::channel(from.r, to.r, step),
+                    curve::channel(from.g, to.g, step),
+                    curve::channel(from.b, to.b, step),
+                    u8::MAX,
+                ],
+            ));
+        }
+    }
+    stops
+}
+
 /// The place, in millionths of the axis, of the sample `index` of the `count` of a tile that
 /// is the second of two over twice the axis, the first mirrored: (2 index + 1) / (2 count - 1)
 /// of the axis, rounded to the nearest, so that the last sample lies at the axis' end.
@@ -342,6 +498,36 @@ fn sample_place(index: usize, count: usize) -> u32 {
     let end = u64::from(GradientStop::END);
     u32::try_from((2 * part * end + whole) / (2 * whole))
         .map_or(GradientStop::END, |place| place.min(GradientStop::END))
+}
+
+/// Reads and sorts the `a:gs` stops inside `a:gsLst` of `fill`.
+fn read_stops(
+    doc: &Document,
+    fill: NodeId,
+    require_opaque: bool,
+    warnings: &mut Warnings<Warning>,
+) -> Option<Vec<(i64, DrawColor)>> {
+    let list = doc.child(fill, A, "gsLst")?;
+    let mut stops = Vec::new();
+    for stop in doc
+        .child_elements(list)
+        .filter(|&node| doc.is(node, A, "gs"))
+    {
+        if stops.len() == MOST_STOPS {
+            return None;
+        }
+        let place = attribute_of(doc, stop, "pos", percentage, warnings)?;
+        let (color, unread) = DrawColor::read_marked(doc, stop, ColorNames::DrawingMl, warnings)?;
+        if !(0..=DRAWING_WHOLE).contains(&place) || unread || (require_opaque && !color.opaque()) {
+            return None;
+        }
+        stops.push((place, color));
+    }
+    if stops.len() < FEWEST_STOPS {
+        return None;
+    }
+    stops.sort_by_key(|&(place, _)| place);
+    Some(stops)
 }
 
 /// Reads the linear-shade `(angle, scaled)` header of a Word 2010 `w14:gradFill`, returning
@@ -398,31 +584,70 @@ fn read_linear_head(
     Some((angle, scaled, rot_with_shape))
 }
 
+/// Reads a shape `a:gradFill`'s shade kind (`a:path` or `a:lin` / omitted) and `rotWithShape`.
+fn read_shape_head(
+    doc: &Document,
+    fill: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> Option<(EffectGradientKind, bool)> {
+    if !whole_tile(doc, fill) {
+        return None;
+    }
+    let rot_with_shape = doc
+        .attribute(fill, None, "rotWithShape")
+        .is_none_or(crate::boolean);
+    if let Some(path) = doc.child(fill, A, "path") {
+        let kind = match doc.attribute(path, None, "path") {
+            Some("circle") => PathGradientKind::Circle,
+            Some("rect") => PathGradientKind::Rect,
+            Some("shape") => PathGradientKind::Shape,
+            _ => return None,
+        };
+        let focus = read_fill_to_rect(doc, path, warnings);
+        return Some((EffectGradientKind::Path { kind, focus }, rot_with_shape));
+    }
+    let (angle, scaled, _) = read_linear_head(doc, fill, true, warnings)?;
+    Some((EffectGradientKind::Linear { angle, scaled }, rot_with_shape))
+}
+
+/// Reads the focus center `(cx, cy)` in `0..=100_000` from `<a:fillToRect>` inside `<a:path>`,
+/// defaulting to `(50_000, 50_000)` when `<a:fillToRect>` is omitted.
+fn read_fill_to_rect(doc: &Document, path: NodeId, warnings: &mut Warnings<Warning>) -> (i64, i64) {
+    let half = DRAWING_WHOLE / 2;
+    let Some(rect) = doc.child(path, A, "fillToRect") else {
+        return (half, half);
+    };
+    let mut side = |name: &str| attribute_of(doc, rect, name, percentage, warnings).unwrap_or(0);
+    let (l, t, r, b) = (side("l"), side("t"), side("r"), side("b"));
+    let cx = i64::midpoint(l, DRAWING_WHOLE - r).clamp(0, DRAWING_WHOLE);
+    let cy = i64::midpoint(t, DRAWING_WHOLE - b).clamp(0, DRAWING_WHOLE);
+    (cx, cy)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ThemeStopColor {
     Fixed(DrawColor),
     Placeholder(PlaceholderModifiers),
 }
 
-/// A linear gradient fill defined in a theme's format scheme (`a:fillStyleLst` or
-/// `a:bgFillStyleLst`), whose stops may use either concrete colors or the placeholder color
-/// (`phClr`) with [`PlaceholderModifiers`].
+/// A gradient fill defined in a theme's format scheme (`a:fillStyleLst` or `a:bgFillStyleLst`),
+/// whose stops may use either concrete colors or the placeholder color (`phClr`) with
+/// [`PlaceholderModifiers`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ThemeGradient {
     stops: Vec<(i64, ThemeStopColor)>,
-    angle: i64,
-    scaled: bool,
+    kind: EffectGradientKind,
     rot_with_shape: bool,
 }
 
 impl ThemeGradient {
-    /// Reads a drawable linear gradient fill element (`a:gradFill`) of a theme's format scheme.
+    /// Reads a drawable gradient fill element (`a:gradFill`) of a theme's format scheme.
     pub(crate) fn read(doc: &Document, fill: NodeId) -> Option<Self> {
         if !doc.is(fill, A, "gradFill") {
             return None;
         }
         let mut warnings = Warnings::new();
-        let (angle, scaled, rot_with_shape) = read_linear_head(doc, fill, true, &mut warnings)?;
+        let (kind, rot_with_shape) = read_shape_head(doc, fill, &mut warnings)?;
         let list = doc.child(fill, A, "gsLst")?;
         let mut stops = Vec::new();
         for stop in doc
@@ -439,14 +664,11 @@ impl ThemeGradient {
             let color = if let Some(modifiers) =
                 PlaceholderModifiers::read_child(doc, stop, &mut warnings)
             {
-                if !modifiers.opaque() {
-                    return None;
-                }
                 ThemeStopColor::Placeholder(modifiers)
             } else {
                 let (color, unread) =
                     DrawColor::read_marked(doc, stop, ColorNames::DrawingMl, &mut warnings)?;
-                if unread || !color.opaque() {
+                if unread {
                     return None;
                 }
                 ThemeStopColor::Fixed(color)
@@ -459,34 +681,40 @@ impl ThemeGradient {
         stops.sort_by_key(|&(place, _)| place);
         Some(Self {
             stops,
-            angle,
-            scaled,
+            kind,
             rot_with_shape,
         })
     }
 
     /// Resolves this theme gradient for a shape whose `a:fillRef` holds `reference_color`.
-    pub(crate) fn resolve(&self, reference_color: Option<&DrawColor>) -> Option<LinearGradient> {
+    pub(crate) fn resolve(&self, reference_color: Option<&DrawColor>) -> Option<ShapeFillGradient> {
         let mut stops = Vec::with_capacity(self.stops.len());
         for (place, stop) in &self.stops {
             let color = match stop {
                 ThemeStopColor::Fixed(color) => color.clone(),
                 ThemeStopColor::Placeholder(modifiers) => {
-                    let color = reference_color?.clone().in_place_of(*modifiers);
-                    if !color.opaque() {
-                        return None;
-                    }
-                    color
+                    reference_color?.clone().in_place_of(*modifiers)
                 }
             };
             stops.push((*place, color));
         }
-        Some(LinearGradient {
-            stops,
-            angle: self.angle,
-            scaled: self.scaled,
-            rot_with_shape: self.rot_with_shape,
-        })
+        match self.kind {
+            EffectGradientKind::Linear { angle, scaled }
+                if stops.iter().all(|(_, color)| color.opaque()) =>
+            {
+                Some(ShapeFillGradient::Linear(LinearGradient {
+                    stops,
+                    angle,
+                    scaled,
+                    rot_with_shape: self.rot_with_shape,
+                }))
+            }
+            kind => Some(ShapeFillGradient::Effect(EffectGradient {
+                stops,
+                kind,
+                rot_with_shape: self.rot_with_shape,
+            })),
+        }
     }
 }
 

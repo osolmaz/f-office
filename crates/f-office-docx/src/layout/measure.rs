@@ -35,6 +35,7 @@ use super::{Layout, Resolved, Within};
 
 mod accents;
 mod bars;
+mod border_boxes;
 mod gap_minimums;
 mod group_chrs;
 mod grown_delimiters;
@@ -304,7 +305,11 @@ fn set_classes(pieces: &mut [Piece], classes: &[(usize, Option<BidiLanguageClass
 fn utf16_length(piece: &Piece) -> u32 {
     match piece {
         Piece::Glyph(glyph) => u32::try_from(glyph.ch.len_utf16()).unwrap_or(1),
-        Piece::Shift(_) | Piece::Advance(_) | Piece::Bar { .. } | Piece::Vinculum { .. } => 0,
+        Piece::Shift(_)
+        | Piece::Advance(_)
+        | Piece::Bar { .. }
+        | Piece::Vinculum { .. }
+        | Piece::Diagonal { .. } => 0,
         _ => 1,
     }
 }
@@ -564,6 +569,7 @@ fn draws_text(content: &Content) -> bool {
         | Content::MathSlash(_)
         | Content::MathLimit(_)
         | Content::GroupChr(_)
+        | Content::MathBox(_)
         | Content::Scripts(_)
         | Content::Advance(_)
         | Content::Floating(_)
@@ -1287,14 +1293,21 @@ impl Layout<'_> {
     }
 
     /// Leaves out of the unsupported properties of `props` the text effects that the target
-    /// draws: a shadow or a glow.
+    /// draws: `w14:shadow`, `w14:glow`, `w14:reflection`, and legacy WordprocessingML text effects
+    /// (`w:shadow`, `w:outline`, `w:emboss`, `w:imprint`).
     fn drawn_effects(&self, props: &mut RunProps) {
-        let (shadow, glow) = self.shaper.draws_shadow_and_glow(props);
+        let (shadow, glow, reflection, legacy) = self.shaper.draws_text_effects(props);
         if shadow {
             props.unsupported.shadow_drawn();
         }
         if glow {
             props.unsupported.glow_drawn();
+        }
+        if reflection {
+            props.unsupported.reflection_drawn();
+        }
+        if legacy {
+            props.unsupported.legacy_effects_drawn();
         }
     }
 
@@ -1368,6 +1381,7 @@ impl Layout<'_> {
                         | Content::MathSlash(_)
                         | Content::MathLimit(_)
                         | Content::GroupChr(_)
+                        | Content::MathBox(_)
                         | Content::Matrix(_)
                         | Content::Scripts(_),
                         _,
@@ -1699,6 +1713,7 @@ impl Layout<'_> {
             | Content::MathSlash(_)
             | Content::MathLimit(_)
             | Content::GroupChr(_)
+            | Content::MathBox(_)
             | Content::Scripts(_)
             | Content::Bookmark(_)
             | Content::FieldMark

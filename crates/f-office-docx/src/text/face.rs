@@ -51,6 +51,11 @@ pub struct Face {
     /// The glow around the run's text (`w14:glow`) that the target draws as an effect picture
     /// under the text, if any.
     pub glow: Option<DrawnGlow>,
+    /// The reflection under the run's text (`w14:reflection`) that the target draws as an effect
+    /// picture under the text, if any.
+    pub reflection: Option<DrawnReflection>,
+    /// Legacy WordprocessingML embossed or imprinted text relief (`w:emboss` or `w:imprint`).
+    pub relief: Option<TextRelief>,
     /// Whether the run's pairs of glyphs are kerned.
     pub kerned: bool,
     /// Whether the run turns standard ligatures on in a document of a mode that joins them.
@@ -68,8 +73,10 @@ pub enum DrawnTextFill {
     /// Normal opaque solid fill in [`Face::color`].
     #[default]
     Solid,
-    /// No interior fill (`w14:noFill`): hollow when outlined, hidden when not.
+    /// No interior fill (`w14:noFill` or hollow `w:outline`): hollow when outlined, hidden when not.
     None,
+    /// Opaque white interior fill (`#FFFFFF`) masking a shadow behind `w:outline` + `w:shadow`.
+    White,
     /// Translucent solid fill in [`Face::color`] at this opacity (`0 < opacity < FULL`).
     Translucent(Opacity),
     /// Linear gradient fill interned in [`super::Shaper::text_gradient`].
@@ -126,6 +133,15 @@ pub struct DrawnShadow {
     pub form: ShadowForm,
 }
 
+/// Legacy WordprocessingML embossed or imprinted relief (`w:emboss`, `w:imprint`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextRelief {
+    /// Raised relief (`w:emboss`): `#999999` at `(0, 0)`, `#000000` at `(-2d, -2d)`, main at `(-d, -d)`.
+    Emboss,
+    /// Engraved relief (`w:imprint`): `#000000` at `(+2d, +2d)`, `#999999` at `(0, 0)`, main at `(+d, +d)`.
+    Imprint,
+}
+
 /// The glow around a run's text (`w14:glow`) that the target draws as an effect picture under
 /// the text: its scaled radius, color, and opacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -136,6 +152,25 @@ pub struct DrawnGlow {
     pub color: Rgb,
     /// Its opacity (`100% - w14:alpha`).
     pub opacity: Opacity,
+}
+
+/// The reflection under a run's text (`w14:reflection`) drawn as an effect picture under the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DrawnReflection {
+    /// Mirror pivot below the run's baseline (`dist * descent / REFLECTION_DIST_SCALE`).
+    pub pivot: Length,
+    /// Scaled blur radius (`blurRad * line_size / TEXT_SHADOW_SIZE`).
+    pub blur: Length,
+    /// Start of the opacity fade below the run's baseline.
+    pub fade_start: Length,
+    /// End of the opacity fade below the run's baseline.
+    pub fade_end: Length,
+    /// Starting opacity at `fade_start`.
+    pub start_opacity: Opacity,
+    /// Ending opacity at `fade_end`.
+    pub end_opacity: Opacity,
+    /// Width of the run's outline stroke (`w14:textOutline`), zero when none.
+    pub outline_width: Length,
 }
 
 /// Where a run lies in an equation, as far as its line and its drawing need.
@@ -454,6 +489,11 @@ pub enum SpaceKind {
     /// A no-break space that a justified line stretches or shrinks as a free space, where the
     /// target gives it a plain space's share: a line does not break at it.
     NoBreak,
+    /// A continuation glyph of a math glyph assembly (such as a stretched accent or grouping
+    /// character) whose text is a space (`U+0020`) so PDF text extraction does not repeat the
+    /// character: a line does not break at it, a justified line does not stretch it, and its ink
+    /// still sizes the line.
+    Assembly,
 }
 
 /// What the shaper left out of a run's text right before a glyph's character, in reading

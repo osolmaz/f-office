@@ -115,6 +115,41 @@ pub struct Columns {
     /// Secondary right value axis of a combination chart (`valAx` at `axPos="r"`), when its line
     /// group plots on an independent right scale.
     pub secondary_axis: Option<Box<SecondaryValueAxis>>,
+    /// Data table (`c:dTable`) drawn beneath the plot area on a target that draws the style look.
+    pub data_table: Option<Box<DataTable>>,
+}
+
+/// Which border grid lines a chart data table (`c:dTable`) draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DataTableBorders {
+    /// Whether interior horizontal gridlines between series rows are drawn (`c:showHorzBorder`).
+    pub horz: bool,
+    /// Whether interior vertical gridlines between category columns are drawn (`c:showVertBorder`).
+    pub vert: bool,
+    /// Whether the outer frame and header/stub dividers are drawn (`c:showOutline`).
+    pub outline: bool,
+}
+
+/// A chart's data table (`c:dTable`, ECMA-376 Part 1, 21.2.2.54) drawn directly beneath the plot
+/// area of a column, line, or combination chart on a target that draws the style look.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataTable {
+    /// Which border grid lines (`c:showHorzBorder`, `c:showVertBorder`, `c:showOutline`) are drawn.
+    pub borders: DataTableBorders,
+    /// Whether each series row shows its legend key swatch before the series name (`c:showKeys`).
+    pub keys: bool,
+    /// Border line look (`c:spPr`, defaulting to the chart style's line look).
+    pub border: ShapeLook,
+    /// Text size in half-points (`c:txPr`, defaulting to the chart text size).
+    pub text_size: i64,
+    /// Text font (`c:txPr`, defaulting to the chart text font).
+    pub text_font: FontRef,
+    /// Text fill color (`c:txPr`), or `None` for automatic black.
+    pub text_fill: Option<DrawColor>,
+    /// Whether table text is bold (`b` of `c:txPr`'s `a:defRPr`).
+    pub bold: bool,
+    /// Whether table text is italic (`i` of `c:txPr`'s `a:defRPr`).
+    pub italic: bool,
 }
 
 /// Secondary right value axis of a combination chart (`c:valAx` at `axPos="r"`).
@@ -704,6 +739,7 @@ impl Columns {
                     .all(|v| !v.digits.is_negative()),
                 ChartReason::NegativeValue,
             ),
+            (self.data_table.is_none(), ChartReason::DataTable),
         ])
         .map(|()| PlotRule::DefaultChart)
     }
@@ -1994,8 +2030,8 @@ struct ChartModel {
     title: TitleState,
     /// The manual layout of the plot area (`c:manualLayout` of its `c:layout`).
     plot_layout: Option<ManualLayout>,
-    /// Whether the plot area shows a data table (`c:dTable`).
-    data_table: bool,
+    /// Data table (`c:dTable`), when present in the plot area.
+    data_table: Option<DataTableMarkup>,
     /// How the chart shows the blank points of its series.
     blanks: BlankPoints,
     /// The chart area's fill and line (`c:spPr` of `c:chartSpace`).
@@ -3033,6 +3069,66 @@ impl ElementLook {
     }
 }
 
+/// A data table (`c:dTable`) as read from the chart part before resolving against chart text and
+/// chart style defaults.
+struct DataTableMarkup {
+    borders: DataTableBorders,
+    keys: bool,
+    border: ElementLook,
+    size: Option<i64>,
+    font: Option<FontRef>,
+    fill: Look<Option<DrawColor>>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+}
+
+impl DataTableMarkup {
+    /// Reads `<c:dTable>` flags, border look (`c:spPr`), and text properties (`c:txPr`).
+    fn read(reader: &mut PartReader, node: NodeId) -> Self {
+        let doc = reader.doc;
+        let run = default_run(doc, node);
+        let run_bool = |name| {
+            run.and_then(|r| doc.attribute(r, None, name))
+                .map(f_office_drawingml::boolean)
+        };
+        Self {
+            borders: DataTableBorders {
+                horz: Flag::of(doc, node, "showHorzBorder").is_on(),
+                vert: Flag::of(doc, node, "showVertBorder").is_on(),
+                outline: Flag::of(doc, node, "showOutline").is_on(),
+            },
+            keys: Flag::of(doc, node, "showKeys").is_on(),
+            border: line_look(doc, node),
+            size: text_size(reader, node),
+            font: text_font(doc, node),
+            fill: text_fill(doc, node),
+            bold: run_bool("b"),
+            italic: run_bool("i"),
+        }
+    }
+
+    /// Resolves `self` against chart text defaults and `style`, appending any look/fill warnings.
+    fn resolve(
+        self,
+        text: &ChartText,
+        style: StyleLineMode,
+        warnings: &mut Warnings<DrawingMlWarning>,
+    ) -> DataTable {
+        let border = self.border.drawn(style, (Geometry::Line, None));
+        extend_warnings(warnings, [border.warnings, self.fill.warnings]);
+        DataTable {
+            borders: self.borders,
+            keys: self.keys,
+            border: border.value,
+            text_size: text.size(self.size),
+            text_font: text.font(self.font),
+            text_fill: self.fill.value,
+            bold: self.bold.unwrap_or_else(|| text.bold.unwrap_or(false)),
+            italic: self.italic.unwrap_or(false),
+        }
+    }
+}
+
 /// The legend of a chart (`c:legend`).
 struct Legend {
     /// Where it stands (`c:legendPos`).
@@ -3179,7 +3275,9 @@ impl ChartModel {
                 .child(plot, C, "layout")
                 .and_then(|layout| doc.child(layout, C, "manualLayout"))
                 .map(|manual| ManualLayout::read(reader, manual)),
-            data_table: doc.child(plot, C, "dTable").is_some(),
+            data_table: doc
+                .child(plot, C, "dTable")
+                .map(|table| DataTableMarkup::read(reader, table)),
             blanks: BlankPoints::read(doc, chart),
             area,
         })
@@ -4022,14 +4120,8 @@ impl Part {
     /// shows a data table, which F-Office does not draw, gives [`ChartReason::DataTable`] when
     /// it meets every other condition.
     fn of(chart: ChartModel, rules: PlotRules) -> Result<Look<Self>, ChartReason> {
-        let axis_lines = rules.draws_style_look();
-        let line_palette = StylePalette::of(chart.style.map(|s| s.number), axis_lines);
-        let style_palette = axis_lines.then_some(line_palette).flatten();
-        let style = match (style_palette, chart.style) {
-            (Some(_), Some(info)) if info.legacy_lines => StyleLineMode::LegacyDarkAxes,
-            (Some(_), _) => StyleLineMode::Tinted,
-            (None, _) => StyleLineMode::None,
-        };
+        let (axis_lines, line_palette, style_palette, style) =
+            chart_style_modes(chart.style, rules);
         let DrawnGroup {
             mut group,
             series: drawn_series,
@@ -4061,22 +4153,27 @@ impl Part {
             ((&group, chart.blanks), rules, &chart.text, style_palette),
             &mut warnings,
         )?;
-        let categories = categories_of(&series, chart.data_table)?;
+        let (categories, data_table) = resolve_categories_and_data_table(
+            &series,
+            chart.data_table,
+            (axis_lines, plot_place, &group, &chart.text, style),
+            &mut warnings,
+        )?;
         let category_names = category_names(
             first_categories,
             category_axis.own_format.as_ref(),
             categories,
             rules,
         );
+        extend_warnings(
+            &mut warnings,
+            [legend.fill.warnings, axis_text.titles.warnings],
+        );
         let scale = SetScale {
             min: value_axis.scaling.min,
             max: value_axis.scaling.max,
             major_unit: value_axis.major_unit,
         };
-        extend_warnings(
-            &mut warnings,
-            [legend.fill.warnings, axis_text.titles.warnings],
-        );
         let (lines, category_label_fill, value_label_fill) = drawn_lines(
             chart.area,
             (category_axis, value_axis),
@@ -4114,10 +4211,56 @@ impl Part {
                 legend_text: legend.text,
                 axis_forms: axis_text.forms,
                 secondary_axis,
+                data_table,
             },
         };
         Ok(Warned::new(part, warnings))
     }
+}
+
+/// Resolves style-look flags, palettes, and line mode for `style` under `rules`.
+fn chart_style_modes(
+    style: Option<ChartStyleInfo>,
+    rules: PlotRules,
+) -> (
+    bool,
+    Option<StylePalette>,
+    Option<StylePalette>,
+    StyleLineMode,
+) {
+    let axis_lines = rules.draws_style_look();
+    let line_palette = StylePalette::of(style.map(|s| s.number), axis_lines);
+    let style_palette = axis_lines.then_some(line_palette).flatten();
+    let mode = match (style_palette, style) {
+        (Some(_), Some(info)) if info.legacy_lines => StyleLineMode::LegacyDarkAxes,
+        (Some(_), _) => StyleLineMode::Tinted,
+        (None, _) => StyleLineMode::None,
+    };
+    (axis_lines, line_palette, style_palette, mode)
+}
+
+/// Validates category count and resolves `data_table` when supported on the target and chart group.
+fn resolve_categories_and_data_table(
+    series: &[Series],
+    data_table: Option<DataTableMarkup>,
+    (axis_lines, plot_place, group, text, style): (
+        bool,
+        PlotPlace,
+        &ChartGroup,
+        &ChartText,
+        StyleLineMode,
+    ),
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Result<(usize, Option<Box<DataTable>>), ChartReason> {
+    let supported = axis_lines
+        && plot_place == PlotPlace::Automatic
+        && matches!(
+            group,
+            ChartGroup::Columns { .. } | ChartGroup::Lines { .. } | ChartGroup::Combo { .. }
+        );
+    let categories = categories_of(series, data_table.is_some() && !supported)?;
+    let resolved = data_table.map(|table| Box::new(table.resolve(text, style, warnings)));
+    Ok((categories, resolved))
 }
 
 /// Appends each warning list in `extras` onto `warnings`.
@@ -5461,6 +5604,7 @@ impl Columns {
             other_labels: false,
             axis_forms: AxisForms::default(),
             secondary_axis: None,
+            data_table: None,
         }
     }
 }

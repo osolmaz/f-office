@@ -56,6 +56,9 @@ jobs:
     needs: validate
     runs-on: ubuntu-24.04
     environment: release
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,9 +67,12 @@ jobs:
         run: rustc --version && cargo --version
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+      - name: Authenticate with crates.io (OIDC)
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@v1
       - name: Publish workspace crates in topological order
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: |
           VERSION="${{ needs.validate.outputs.version }}"
           LAYERS=(
@@ -106,8 +112,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
+          node-version: 24
       - name: Install wasm-bindgen-cli and binaryen
         run: |
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
@@ -177,7 +182,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: foffice-${{ matrix.target }}
-          path: dist/foffice-*.*
+          path: |
+            dist/foffice-*.tar.gz
+            dist/foffice-*.zip
 
   upload-release-assets:
     name: Upload CLI archives and checksums
@@ -195,5 +202,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd artifacts
-          sha256sum foffice-* > SHA256SUMS.txt
-          gh release upload "${{ needs.validate.outputs.tag }}" foffice-* SHA256SUMS.txt --repo "${{ github.repository }}" --clobber
+          LC_ALL=C sha256sum foffice-*.tar.gz foffice-*.zip > SHA256SUMS.txt
+          gh release upload "${{ needs.validate.outputs.tag }}" foffice-*.tar.gz foffice-*.zip SHA256SUMS.txt --repo "${{ github.repository }}" --clobber

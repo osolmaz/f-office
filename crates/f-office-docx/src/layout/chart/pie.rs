@@ -12,7 +12,7 @@ use f_office_paint::Rgb;
 use f_office_paint::{
     Image, ImageColor, ImageFormat, ImageItem, InkConversion, Item, Opacity, PathCommand, Point,
 };
-use f_office_units::scale::{DEGREE, FULL_TURN, PERCENT, QUARTER_TURN};
+use f_office_units::scale::{DEGREE, FULL_TURN, PERCENT, QUARTER_TURN, THOUSANDTHS};
 use f_office_units::{Edges, Length};
 
 use super::bars::{SHARE_EXPONENT, SHARE_SCALE};
@@ -67,11 +67,9 @@ impl Layout<'_> {
                 chart,
                 series,
                 (&angles, &explosion.slices, frame),
-                |bisector, pull, _, pos| {
+                |bisector, pull, size, pos| {
                     let eff = pie_place_of(pos).unwrap_or(place);
-                    (eff == PieLabelPlace::Center)
-                        .then(|| picture.label_center(bisector, pull))
-                        .flatten()
+                    picture.label_box_center(eff, bisector, pull, size)
                 },
             )
         } else {
@@ -588,16 +586,9 @@ impl PiePicture {
         })
     }
 
-    /// The center of the text box of a data label at the center of the slice whose bisector
-    /// lies at `bisector` (in 60,000ths of a degree clockwise from the right) and whose pull-out
-    /// is `explosion` percent: the point of the slice's top face at half the slice radius on the
-    /// bisector, where the picture shows it. `None` when the pie does not fit the picture.
-    pub(super) fn label_center(&self, bisector: i64, explosion: u32) -> Option<Point> {
-        let point = self.picture.slice_top_point(
-            Angle::from_sixty_thousandths(bisector),
-            Share::ratio(1, 2)?,
-            explosion,
-        )?;
+    /// Maps a [`f_office_effects::PicturePoint`] in picture shares into page coordinates inside
+    /// `self.plot`.
+    fn plot_point(&self, point: f_office_effects::PicturePoint) -> Option<Point> {
         let whole = i64::from(Share::ratio(1, 1)?.hundred_thousandths());
         let at = |start: Length, side: Length, share: Share| {
             Some(
@@ -612,6 +603,58 @@ impl PiePicture {
             x: at(plot.left, plot.right - plot.left, point.across)?,
             y: at(plot.top, plot.bottom - plot.top, point.down)?,
         })
+    }
+
+    /// Projected point on a slice's top face at `reach` of its radius along `bisector`.
+    fn top_point_at(&self, bisector: i64, reach: Share, explosion: u32) -> Option<Point> {
+        let point = self.picture.slice_top_point(
+            Angle::from_sixty_thousandths(bisector),
+            reach,
+            explosion,
+        )?;
+        self.plot_point(point)
+    }
+
+    /// The center of the text box of a data label at the center of the slice whose bisector
+    /// lies at `bisector` (in 60,000ths of a degree clockwise from the right) and whose pull-out
+    /// is `explosion` percent: the point of the slice's top face at half the slice radius on the
+    /// bisector, where the picture shows it. `None` when the pie does not fit the picture.
+    pub(super) fn label_center(&self, bisector: i64, explosion: u32) -> Option<Point> {
+        self.top_point_at(bisector, Share::ratio(1, 2)?, explosion)
+    }
+
+    /// The center of the text box of `size` for a 3-D pie data label at `place`:
+    /// - `Center`: half-radius on the slice's top face ([`Self::label_center`]).
+    /// - `InnerEnd`: inside the slice's top-face rim along the projected bisector ray by
+    ///   [`CHART_PIE_INNER_END_GAP`] plus half the box's reach along that ray.
+    /// - `OuterEnd`: outside the slice's outer silhouette rim (bottom rim on the front half, top
+    ///   rim on the back half) using the 2-D `outer_end` offsets along the projected bisector ray.
+    /// - `BestFit`: `None`, whose place these rules do not know.
+    pub(super) fn label_box_center(
+        &self,
+        place: PieLabelPlace,
+        bisector: i64,
+        explosion: u32,
+        size: (Length, Length),
+    ) -> Option<Point> {
+        match place {
+            PieLabelPlace::Center => self.label_center(bisector, explosion),
+            PieLabelPlace::InnerEnd => {
+                let center = self.top_point_at(bisector, Share::ratio(0, 1)?, explosion)?;
+                let rim = self.top_point_at(bisector, Share::ratio(1, 1)?, explosion)?;
+                inner_end_along(center, rim, size)
+            }
+            PieLabelPlace::OuterEnd => {
+                let center = self.top_point_at(bisector, Share::ratio(0, 1)?, explosion)?;
+                let top_rim = self.top_point_at(bisector, Share::ratio(1, 1)?, explosion)?;
+                let sil = self.plot_point(
+                    self.picture
+                        .slice_rim_point(Angle::from_sixty_thousandths(bisector), explosion)?,
+                )?;
+                outer_end_along(sil, (top_rim.x - center.x, top_rim.y - center.y), size)
+            }
+            PieLabelPlace::BestFit => None,
+        }
     }
 }
 
@@ -691,6 +734,29 @@ fn inner_end(
     Some(circle_arc(center, radius - gap - reach, [bisector, 0])?.0)
 }
 
+/// Inner-end label box center along a projected 3-D pie bisector ray from `center` to `rim`.
+fn inner_end_along(center: Point, rim: Point, (width, height): (Length, Length)) -> Option<Point> {
+    let scale = i128::from(THOUSANDTHS) * i128::from(THOUSANDTHS);
+    let (across, down) = (rim.x - center.x, rim.y - center.y);
+    let reach = [(width, across), (height, down)]
+        .into_iter()
+        .filter(|(_, part)| *part != Length::ZERO)
+        .map(|(side, part)| i128::from(side.units()) * scale / (i128::from(part.units().abs()) * 2))
+        .min()?;
+    let (gap, whole) = CHART_PIE_INNER_END_GAP;
+    let gap = i128::from(gap) * scale / i128::from(whole);
+    let keep = (scale - gap - reach).max(0);
+    let step = |delta: Length| {
+        i64::try_from(i128::from(delta.units()) * keep / scale)
+            .ok()
+            .map(Length::from_units)
+    };
+    Some(Point {
+        x: center.x + step(across)?,
+        y: center.y + step(down)?,
+    })
+}
+
 /// The center of a label's text box of `(width, height)` at the outer end of its slice. Its
 /// point lies [`CHART_PIE_OUTER_END_ACROSS`] of the bisector's end's offset across beyond that
 /// end, and [`CHART_PIE_OUTER_END_DOWN`] of its offset down. Within 45 degrees of the
@@ -702,14 +768,26 @@ fn inner_end(
 fn outer_end(
     (center, radius): (Point, Length),
     bisector: i64,
-    (width, height): (Length, Length),
+    size: (Length, Length),
 ) -> Option<Point> {
     let (end, across, down) = bisector_end(center, radius, bisector)?;
+    outer_end_along(end, (across, down), size)
+}
+
+/// Outer-end label box center beyond `end` along the bisector vector `(across, down)`.
+fn outer_end_along(
+    end: Point,
+    (across, down): (Length, Length),
+    (width, height): (Length, Length),
+) -> Option<Point> {
     let ((out, whole), (below, of)) = (CHART_PIE_OUTER_END_ACROSS, CHART_PIE_OUTER_END_DOWN);
     let (wide, by) = CHART_PIE_OUTER_END_WIDTH;
     let half_width = width.checked_mul(wide)?.div_round(by * 2);
     let half_height = height.div_toward_zero(2);
     let (ax, ay) = (across.units().abs(), down.units().abs());
+    if ax == 0 && ay == 0 {
+        return None;
+    }
     let (shift_x, shift_y) = if ax >= ay {
         (half_width, half_height.checked_mul(ay)?.div_round(ax))
     } else {
@@ -815,8 +893,10 @@ impl Layout<'_> {
         };
         let lines = self.legend_lines(chart)?;
         match place {
-            LegendPlace::Bottom => plot.bottom -= lines.legend_room()?,
-            LegendPlace::Top => plot.top += lines.legend_room()?,
+            LegendPlace::Bottom => {
+                plot.bottom -= self.horizontal_legend_room(chart, lines, frame)?;
+            }
+            LegendPlace::Top => plot.top += self.horizontal_legend_room(chart, lines, frame)?,
             LegendPlace::Left => plot.left += self.side_legend(chart, lines)?,
             LegendPlace::Right => plot.right -= self.side_legend(chart, lines)?,
         }

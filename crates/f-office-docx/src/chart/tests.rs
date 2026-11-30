@@ -2757,14 +2757,58 @@ fn reads_a_3d_pie_with_its_view() {
         panic!("not a pie");
     };
     assert_eq!(view.map(|view| view.field_of_view), Some(15));
-    // Not on a target that draws no 3-D pie, nor from the side.
+    // Not on a target that draws no 3-D pie, nor from the side (present view3D without rotX).
     assert_eq!(
         read(&xml, ChartPies3D::Unknown).err(),
         Some(ChartReason::OtherGroup)
     );
     assert_eq!(
-        read(&pie_3d_chart(""), ChartPies3D::Picture).err(),
+        read(&pie_3d_chart("<c:view3D/>"), ChartPies3D::Picture).err(),
         Some(ChartReason::OtherGroup)
+    );
+}
+
+#[test]
+fn reads_orthographic_and_omitted_view3d_on_3d_pies() {
+    use crate::quirks::ChartPies3D;
+
+    let read_view = |view_xml: &str| {
+        let xml = pie_chart("")
+            .replace("c:pieChart>", "c:pie3DChart>")
+            .replace("<c:plotArea>", &format!("{view_xml}<c:plotArea>"));
+        let doc = parse(&xml);
+        let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_pies_3d(ChartPies3D::Picture);
+        let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+        match part.columns.group {
+            ChartGroup::Pie { view, .. } => view,
+            _ => None,
+        }
+    };
+    assert_eq!(
+        (
+            read_view(""),
+            read_view(
+                r#"<c:view3D><c:rotX val="30"/><c:rAngAx val="0"/><c:perspective val="0"/></c:view3D>"#,
+            ),
+            read_view(
+                r#"<c:view3D><c:rotX val="30"/><c:rAngAx val="1"/><c:perspective val="0"/></c:view3D>"#,
+            ),
+        ),
+        (
+            Some(super::PieView {
+                tilt: 15,
+                field_of_view: 15,
+            }),
+            Some(super::PieView {
+                tilt: 30,
+                field_of_view: 0,
+            }),
+            Some(super::PieView {
+                tilt: 30,
+                field_of_view: 15,
+            }),
+        )
     );
 }
 
@@ -4029,4 +4073,71 @@ fn reads_chart_style_number_and_legacy_line_flag() {
         })
     );
     assert_ne!(StyleLineMode::Tinted, StyleLineMode::LegacyDarkAxes);
+}
+
+#[test]
+fn reads_chart_data_table_on_style_look_and_rejects_unsupported_groups() {
+    use crate::quirks::ChartStyleLook;
+    use crate::reader::settings::PlotRules;
+
+    let style_rules =
+        PlotRules::with_area(ChartPlotArea::FontLines).with_style_look(ChartStyleLook::StyleTwo);
+    let table_xml = r#"<c:dTable>
+      <c:showHorzBorder val="1"/>
+      <c:showVertBorder val="0"/>
+      <c:showOutline val="1"/>
+      <c:showKeys val="1"/>
+      <c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1100" b="1" i="1"><a:latin typeface="Georgia"/></a:defRPr></a:pPr></a:p></c:txPr>
+    </c:dTable></c:plotArea>"#;
+    let xml = default_chart("b", TITLE).replaced("</c:plotArea>", table_xml);
+    let doc = parse(&xml);
+    let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), style_rules).unwrap();
+    let table = part
+        .columns
+        .data_table
+        .as_deref()
+        .expect("data table parsed");
+    assert_eq!(
+        (
+            table.borders,
+            table.keys,
+            table.text_size,
+            &table.text_font,
+            table.bold,
+            table.italic,
+        ),
+        (
+            super::DataTableBorders {
+                horz: true,
+                vert: false,
+                outline: true,
+            },
+            true,
+            22,
+            &crate::props::FontRef::Name("Georgia".into()),
+            true,
+            true,
+        )
+    );
+    assert_eq!(
+        (
+            part.columns.default_chart_rule(),
+            part.columns.font_lines_rule(),
+        ),
+        (Err(ChartReason::DataTable), Ok(PlotRule::FontLines))
+    );
+
+    // Horizontal bars with a data table still report `ChartReason::DataTable`.
+    let horiz_xml = xml.replaced(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
+    let horiz_doc = parse(&horiz_xml);
+    let horiz_rules = style_rules.with_horizontal_bars(crate::quirks::ChartHorizontalBars::Turned);
+    assert_eq!(
+        super::read(
+            &mut PartReader::new(&horiz_doc),
+            horiz_doc.root().unwrap(),
+            horiz_rules
+        )
+        .err(),
+        Some(ChartReason::DataTable)
+    );
 }

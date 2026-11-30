@@ -382,6 +382,7 @@ fn gives_the_whole_quarter_turns_of_its_own_rotation() {
 const SOLID: &str = r#"<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>"#;
 const GRADIENT: &str = r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="00FF00"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst></a:gradFill>"#;
 const PATH_GRADIENT: &str = r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="00FF00"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:path path="circle"/></a:gradFill>"#;
+const FLIPPED_GRADIENT: &str = r#"<a:gradFill flip="xy"><a:gsLst><a:gs pos="0"><a:srgbClr val="00FF00"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst></a:gradFill>"#;
 const PATTERN: &str = r#"<a:pattFill prst="pct5"><a:fgClr><a:srgbClr val="000000"/></a:fgClr><a:bgClr><a:srgbClr val="FFFFFF"/></a:bgClr></a:pattFill>"#;
 const GROUP: &str = "<a:grpFill/>";
 const PICTURE: &str = "<a:blipFill><a:blip/></a:blipFill>";
@@ -393,12 +394,13 @@ fn warns_of_each_fill_of_an_area_that_it_does_not_draw() {
         let (look, theme, warnings) = shape_warned(&format!("{geometry}{element}"), STYLE);
         (look.fill(&theme).map(|(rgb, _)| rgb), warnings)
     };
-    let cases: [FillCase<'_>; 6] = [
-        // A linear gradient (including an omitted shade element) draws without warning.
+    let cases: [FillCase<'_>; 7] = [
+        // A linear or path gradient draws without warning.
         (GRADIENT, Some(rgb(0, 255, 0)), &[]),
-        // A path gradient falls back to its first stop with a warning.
+        (PATH_GRADIENT, Some(rgb(0, 255, 0)), &[]),
+        // A flipped gradient falls back to its first stop with a warning.
         (
-            PATH_GRADIENT,
+            FLIPPED_GRADIENT,
             Some(rgb(0, 255, 0)),
             &[("drawingml-gradient-fill-not-supported", 1)],
         ),
@@ -421,7 +423,7 @@ fn warns_of_each_fill_of_an_area_that_it_does_not_draw() {
     }
     // A line has no area to fill, so its fill is no feature that F-Office leaves out.
     let line = r#"<a:prstGeom prst="line"/>"#;
-    for element in [PATH_GRADIENT, PATTERN, GROUP] {
+    for element in [FLIPPED_GRADIENT, PATTERN, GROUP] {
         assert_eq!(fill(line, element), (None, vec![]), "{element}");
     }
 }
@@ -1269,5 +1271,97 @@ fn draws_compound_outlines_on_closed_preset_shapes() {
     assert_eq!(
         check_subpaths(r#"<a:prstGeom prst="ellipse"/>"#, "thickThin", &[3, 1, 1]).0,
         4
+    );
+}
+
+#[test]
+fn resolves_path_effect_gradients() {
+    use crate::gradient::ResolvedEffectGradientKind;
+    use f_office_paint::Point;
+
+    let pt = |points: i64| Length::from_emus(points * 12_700).unwrap();
+    let frame = Edges::placed(pt(60), pt(60), pt(120), pt(70)).unwrap();
+
+    let (look, theme, warnings) = shape_warned(&format!("{RECT}{PATH_GRADIENT}"), "");
+    assert_eq!(warnings, vec![]);
+    let resolved = look
+        .resolve_effect_gradient(&theme, frame)
+        .unwrap()
+        .unwrap();
+    let ResolvedEffectGradientKind::Radial { center, rx, ry } = resolved.kind else {
+        panic!("expected Radial, got {:?}", resolved.kind);
+    };
+    assert_eq!(
+        center,
+        Point {
+            x: pt(120),
+            y: pt(95)
+        }
+    );
+    assert_eq!(rx, ry);
+    assert_eq!(resolved.stops.len(), 256);
+
+    let rect_grad = r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="50000"><a:srgbClr val="00FF00"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:path path="rect"><a:fillToRect l="20000" t="30000" r="80000" b="70000"/></a:path></a:gradFill>"#;
+    let (look, theme, warnings) = shape_warned(&format!("{RECT}{rect_grad}"), "");
+    assert_eq!(warnings, vec![]);
+    let resolved = look
+        .resolve_effect_gradient(&theme, frame)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolved.kind,
+        ResolvedEffectGradientKind::Rect {
+            center: Point {
+                x: pt(84),
+                y: pt(81)
+            },
+            bounds: frame,
+        }
+    );
+    assert_eq!(resolved.stops.len(), 3);
+}
+
+#[test]
+fn resolves_shape_and_translucent_effect_gradients() {
+    use crate::gradient::ResolvedEffectGradientKind;
+    use f_office_paint::Point;
+
+    let pt = |points: i64| Length::from_emus(points * 12_700).unwrap();
+    let frame = Edges::placed(pt(60), pt(60), pt(120), pt(70)).unwrap();
+
+    let shape_grad = r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="50000"><a:srgbClr val="00FF00"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:path path="shape"/></a:gradFill>"#;
+    let (look, theme, warnings) =
+        shape_warned(&format!(r#"<a:prstGeom prst="ellipse"/>{shape_grad}"#), "");
+    assert_eq!(warnings, vec![]);
+    let resolved = look
+        .resolve_effect_gradient(&theme, frame)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolved.kind,
+        ResolvedEffectGradientKind::Radial {
+            center: Point {
+                x: pt(120),
+                y: pt(95)
+            },
+            rx: pt(60),
+            ry: pt(35),
+        }
+    );
+
+    let alpha_lin = r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"><a:alpha val="100000"/></a:srgbClr></a:gs><a:gs pos="100000"><a:srgbClr val="FF0000"><a:alpha val="0"/></a:srgbClr></a:gs></a:gsLst><a:lin ang="0" scaled="0"/></a:gradFill>"#;
+    let (look, theme, warnings) = shape_warned(&format!("{RECT}{alpha_lin}"), "");
+    assert_eq!(warnings, vec![]);
+    let resolved = look
+        .resolve_effect_gradient(&theme, frame)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        resolved.kind,
+        ResolvedEffectGradientKind::Linear { .. }
+    ));
+    assert_eq!(
+        resolved.stops,
+        vec![(0, [255, 0, 0, 255]), (1_000_000, [255, 0, 0, 0])]
     );
 }

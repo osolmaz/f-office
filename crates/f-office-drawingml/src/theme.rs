@@ -9,7 +9,7 @@ use f_office_xml::{Document, NodeId};
 use crate::color::{DrawColor, PlaceholderModifiers, SchemeColors};
 use crate::dash::{LineDash, ReadDash, read_cap, read_dash};
 use crate::effect::{OuterShadow, ThemeShadow};
-use crate::gradient::{LinearGradient, ThemeGradient};
+use crate::gradient::{ShapeFillGradient, ThemeGradient};
 use crate::line_end::{LineEnds, ReadEnds, read_ends};
 use crate::{A, Feature, Warning, effect, emus_of};
 
@@ -238,13 +238,13 @@ impl ShapeTheme {
         self.fill_gradient_slot(index).is_some()
     }
 
-    /// Resolves the drawable linear gradient fill named by `a:fillRef` `index`, substituting
-    /// `color` for `phClr` when the style uses the placeholder color.
+    /// Resolves the drawable gradient fill named by `a:fillRef` `index`, substituting `color`
+    /// for `phClr` when the style uses the placeholder color.
     pub(crate) fn fill_gradient(
         &self,
         index: usize,
         color: Option<&DrawColor>,
-    ) -> Option<LinearGradient> {
+    ) -> Option<ShapeFillGradient> {
         self.fill_gradient_slot(index)?.resolve(color)
     }
 

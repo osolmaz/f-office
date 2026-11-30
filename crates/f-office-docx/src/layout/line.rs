@@ -735,6 +735,7 @@ fn face_of(piece: &Piece) -> Option<FaceIndex> {
         | Piece::Advance(_)
         | Piece::Bar { .. }
         | Piece::Vinculum { .. }
+        | Piece::Diagonal { .. }
         | Piece::Object { .. }
         | Piece::Note(_)
         | Piece::NoteMarkEnd

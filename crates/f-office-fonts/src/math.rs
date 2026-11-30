@@ -152,6 +152,10 @@ pub struct MathAccent {
 pub struct AssemblyPart {
     /// The part's glyph.
     pub glyph: u32,
+    /// The maximum overlap length at the start of the part (`startConnectorLength`).
+    pub start_connector_length: i32,
+    /// The maximum overlap length at the end of the part (`endConnectorLength`).
+    pub end_connector_length: i32,
     /// The length of the part along the assembly (`fullAdvance`).
     pub full_advance: i32,
     /// Whether the part can be left out or repeated.
@@ -243,6 +247,8 @@ impl FontDb {
                     .iter()
                     .map(|part| AssemblyPart {
                         glyph: part.glyph_id().to_u32(),
+                        start_connector_length: i32::from(part.start_connector_length().to_u16()),
+                        end_connector_length: i32::from(part.end_connector_length().to_u16()),
                         full_advance: i32::from(part.full_advance().to_u16()),
                         extender: part.part_flags().bits() & 1 != 0,
                     })

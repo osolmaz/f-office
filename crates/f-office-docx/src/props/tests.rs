@@ -1626,22 +1626,27 @@ fn joins_the_text_of_runs_whose_bidi_languages_have_different_classes() {
 
 #[test]
 fn joins_the_text_of_runs_that_differ_only_in_what_it_does_not_draw() {
-    // A run outlined in its own part and one that is not draw the same glyphs: their texts
+    // A run with an undrawn emphasis mark and one without draw the same glyphs: their texts
     // join, whatever the class of their bidi languages.
     let read = |xml: &str| {
         let doc = parse(xml);
         RunProps::read(&mut PartReader::new(&doc), doc.root().unwrap())
     };
     let plain = read("<w:b/>");
-    let outlined = read("<w:b/><w:outline/>");
+    let marked = read(r#"<w:b/><w:em w:val="dot"/>"#);
     let persian = RunProps {
         bidi_class: Some(super::BidiLanguageClass::OtherRightToLeft),
-        ..outlined.clone()
+        ..marked.clone()
     };
-    assert_ne!(plain, outlined);
-    assert!(plain.joins(&outlined) && outlined.joins(&plain));
+    assert_ne!(plain, marked);
+    assert!(plain.joins(&marked) && marked.joins(&plain));
     assert!(plain.joins(&persian) && persian.joins(&plain));
-    assert!(!read("<w:outline/>").joins(&outlined));
+    assert!(!read(r#"<w:em w:val="dot"/>"#).joins(&marked));
+    // Legacy text effects that are drawn do not join with plain runs.
+    for effect in ["<w:outline/>", "<w:shadow/>", "<w:emboss/>", "<w:imprint/>"] {
+        let with_effect = read(&format!("<w:b/>{effect}"));
+        assert!(!plain.joins(&with_effect));
+    }
 }
 
 #[test]

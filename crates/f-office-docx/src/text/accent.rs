@@ -5,7 +5,7 @@
 use f_office_fonts::AssemblyPart;
 use f_office_units::Length;
 
-use super::{Glyph, MathRoom, Shaper};
+use super::{Glyph, MathRoom, Shaper, SpaceKind};
 use crate::params;
 use crate::props::RunProps;
 
@@ -121,8 +121,12 @@ impl Shaper<'_> {
             let parts = assembled_from(&assembly, target_units, overlap, min_repeat);
             let mut out = Vec::with_capacity(parts.len());
             let mut total = Length::ZERO;
-            for (part, at) in parts {
+            for (index, (part, at)) in parts.into_iter().enumerate() {
                 let mut drawn_part = *glyph;
+                if index > 0 {
+                    drawn_part.ch = ' ';
+                    drawn_part.space = SpaceKind::Assembly;
+                }
                 self.draw_variant(&mut drawn_part, (f, drawn), part);
                 let place = (f.size * at).div_round(em);
                 total = total.max(place + drawn_part.advance);
@@ -212,8 +216,13 @@ impl Shaper<'_> {
             return Some(
                 assembled(&assembly, width, minimum)
                     .into_iter()
-                    .map(|(part, at)| {
+                    .enumerate()
+                    .map(|(index, (part, at))| {
                         let mut drawn_part = *glyph;
+                        if index > 0 {
+                            drawn_part.ch = ' ';
+                            drawn_part.space = SpaceKind::Assembly;
+                        }
                         self.draw_variant(&mut drawn_part, (f, drawn), part);
                         (drawn_part, (f.size * at).div_round(em))
                     })
@@ -241,11 +250,26 @@ impl Shaper<'_> {
     }
 }
 
-/// The length of the shortest form of a glyph assembly, each part once with joints of
-/// `overlap`; none for no assembly.
+/// The length of the shortest form of a glyph assembly, each part once overlapping by up to
+/// `min(left.end_connector_length, right.start_connector_length)` (at least `overlap`); none for
+/// no assembly.
 fn shortest(parts: &[AssemblyPart], overlap: i32) -> Option<i32> {
-    let joints = i32::try_from(parts.len().checked_sub(1)?).ok()?;
-    Some(parts.iter().map(|part| part.full_advance).sum::<i32>() - joints * overlap)
+    if parts.is_empty() {
+        return None;
+    }
+    let total: i32 = parts.iter().map(|part| part.full_advance).sum();
+    let max_overlap: i32 = parts
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [left, right] => Some(
+                left.end_connector_length
+                    .min(right.start_connector_length)
+                    .max(overlap),
+            ),
+            _ => None,
+        })
+        .sum();
+    Some(total - max_overlap)
 }
 
 /// The parts of a glyph assembly `width` font units long, each with its origin's distance from
@@ -329,11 +353,15 @@ mod tests {
 
     const EXTENDER: AssemblyPart = AssemblyPart {
         glyph: 1,
+        start_connector_length: 580,
+        end_connector_length: 580,
         full_advance: 601,
         extender: true,
     };
     const HEAD: AssemblyPart = AssemblyPart {
         glyph: 2,
+        start_connector_length: 400,
+        end_connector_length: 0,
         full_advance: 755,
         extender: false,
     };
@@ -351,8 +379,8 @@ mod tests {
     }
 
     #[test]
-    fn the_shortest_assembly_takes_each_part_once() {
-        assert_eq!(shortest(&[EXTENDER, HEAD], 200), Some(1156));
+    fn the_shortest_assembly_uses_connector_overlaps() {
+        assert_eq!(shortest(&[EXTENDER, HEAD], 200), Some(956));
         assert_eq!(shortest(&[], 200), None);
     }
 }

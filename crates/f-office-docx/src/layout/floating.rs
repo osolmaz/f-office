@@ -951,7 +951,9 @@ impl Layout<'_> {
             CompoundLine::ThinThick => &[1, 1, thick],
             CompoundLine::Triple => &[1, 1, 2, 1, 1],
         };
-        let items = look
+        let effect_gradient = look.resolve_effect_gradient(theme, frame).ok().flatten();
+        let fill = fill.or_else(|| effect_gradient.as_ref().map(|_| f_office_paint::Rgb::BLACK));
+        let mut items = look
             .items_with_theme(theme, frame, fill, line, parts)
             .unwrap_or_else(|OutOfRange| {
                 self.skip_out_of_range(crate::Drawing::Shape, drawing);
@@ -998,6 +1000,12 @@ impl Layout<'_> {
                     },
                 });
             }
+        }
+        if let (Some(gradient), Some(first)) = (effect_gradient.as_ref(), items.first_mut())
+            && let Item::Path(fill_path) = first
+            && let Some(picture) = super::shadow::effect_gradient_item(gradient, fill_path)
+        {
+            *first = picture;
         }
         drawn.extend(items);
         drawn

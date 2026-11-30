@@ -89,22 +89,7 @@ fn warns_of_each_structure_that_it_lays_out_as_a_row_unless_it_draws_nothing_of_
     let hidden = r#"<m:hideTop/><m:hideBot m:val="on"/><m:hideLeft m:val="1"/><m:hideRight/>"#;
     let structure = vec!["math-structure-not-supported"];
     let cases = [
-        // The structures that the walk does not know, each with its content in a row.
-        (format!("<m:borderBox>{x}</m:borderBox>"), structure.clone()),
-        // A border box that hides three sides, or strikes its content, draws something.
-        (
-            format!(
-                "<m:borderBox><m:borderBoxPr><m:hideTop/><m:hideBot/><m:hideLeft/></m:borderBoxPr>{x}</m:borderBox>"
-            ),
-            structure.clone(),
-        ),
-        (
-            format!(
-                "<m:borderBox><m:borderBoxPr>{hidden}<m:strikeH/></m:borderBoxPr>{x}</m:borderBox>"
-            ),
-            structure.clone(),
-        ),
-        // A box that acts as an operator or holds a break.
+        // A box that acts as an operator or holds a break warns once for the part.
         (
             format!(r#"<m:box><m:boxPr><m:opEmu m:val="on"/></m:boxPr>{x}</m:box>"#),
             structure.clone(),
@@ -113,13 +98,26 @@ fn warns_of_each_structure_that_it_lays_out_as_a_row_unless_it_draws_nothing_of_
             format!("<m:box><m:boxPr><m:brk/></m:boxPr>{x}</m:box>"),
             structure.clone(),
         ),
-        // A structure inside one that draws nothing of its own still warns, once for the part.
         (
-            format!("<m:box><m:borderBox>{x}</m:borderBox></m:box><m:borderBox>{x}</m:borderBox>"),
-            structure.clone(),
+            format!(
+                "<m:box><m:e><m:box><m:boxPr><m:brk/></m:boxPr>{x}</m:box></m:e></m:box><m:box><m:boxPr><m:brk/></m:boxPr>{x}</m:box>"
+            ),
+            structure,
         ),
-        // No warning: a border box that hides all four sides and strikes nothing, a box that
-        // only groups, and the structures that the walk lays out.
+        // No warning: border boxes, plain boxes, and all other structures that the walk lays out.
+        (format!("<m:borderBox>{x}</m:borderBox>"), vec![]),
+        (
+            format!(
+                "<m:borderBox><m:borderBoxPr><m:hideTop/><m:hideBot/><m:hideLeft/></m:borderBoxPr>{x}</m:borderBox>"
+            ),
+            vec![],
+        ),
+        (
+            format!(
+                "<m:borderBox><m:borderBoxPr>{hidden}<m:strikeH/></m:borderBoxPr>{x}</m:borderBox>"
+            ),
+            vec![],
+        ),
         (
             format!(
                 r#"<m:borderBox><m:borderBoxPr>{hidden}<m:strikeV m:val="off"/></m:borderBoxPr>{x}</m:borderBox>"#
@@ -1131,7 +1129,7 @@ fn marks_a_stacked_fraction_around_its_parts() {
     // The denominator starts an equation of its own, and the linear fraction draws the fraction
     // slash (`U+2044`) between its parts.
     assert_eq!(text(&read[3..4]), "\u{1D465}\u{a0}+\u{a0}2");
-    assert_eq!(text(&read[5..]), "?\u{1D44E}?\u{2044}?\u{1D44F}?");
+    assert_eq!(text(&read[5..]), "\u{2009}?\u{1D44E}?\u{2044}?\u{1D44F}?");
 }
 
 #[test]
@@ -1889,4 +1887,92 @@ fn group_chr_defaults_and_baseline_operator_spacing() {
         .find(|r| r.content.contains(&Content::Text("\u{1D453}".into())))
         .unwrap();
     assert_eq!(f_run.props.math_script.unwrap().style(), MathStyle::Script);
+}
+
+#[test]
+fn border_box_flags_and_operand_context() {
+    use crate::body::{BorderBoxFlags, MathBoxMark};
+    let border = r#"<m:r><m:t>a+</m:t></m:r><m:borderBox><m:borderBoxPr><m:hideTop m:val="1"/><m:strikeBLTR m:val="1"/></m:borderBoxPr><m:e><m:r><m:t>-x</m:t></m:r></m:e></m:borderBox><m:r><m:t>+b</m:t></m:r>"#;
+    let border_runs = runs(border);
+    let expected = BorderBoxFlags::EMPTY
+        .with(BorderBoxFlags::BOTTOM)
+        .with(BorderBoxFlags::LEFT)
+        .with(BorderBoxFlags::RIGHT)
+        .with(BorderBoxFlags::STRIKE_BLTR);
+    assert!(border_runs.iter().any(|r| {
+        r.content
+            .contains(&Content::MathBox(MathBoxMark::BorderStart(expected)))
+    }));
+    // Leading minus inside borderBox is unary; plus after borderBox is binary.
+    assert_eq!(
+        text(&border_runs),
+        "\u{1D44E}\u{a0}+\u{e0a0}?\u{2212}\u{1D465}?\u{a0}+\u{e0a0}\u{1D44F}"
+    );
+}
+
+#[test]
+fn puts_thin_spaces_around_fractions_next_to_adjacent_terms() {
+    let frac =
+        "<m:f><m:num><m:r><m:t>b</m:t></m:r></m:num><m:den><m:r><m:t>c</m:t></m:r></m:den></m:f>";
+    let cases = [
+        // Adjacent operands (with or without literal spaces) get a thin space on each side.
+        (
+            format!("<m:r><m:t>a</m:t></m:r>{frac}<m:r><m:t>d</m:t></m:r>"),
+            "\u{1D44E}\u{2009}?\u{1D44F}?\u{1D450}?\u{2009}\u{1D451}",
+        ),
+        (
+            format!("<m:r><m:t>a </m:t></m:r>{frac}<m:r><m:t> d</m:t></m:r>"),
+            "\u{1D44E} \u{2009}?\u{1D44F}?\u{1D450}?\u{2009} \u{1D451}",
+        ),
+        // Binary/relation operators suppress the extra thin space; a unary leading sign keeps it.
+        (
+            format!("<m:r><m:t>a+</m:t></m:r>{frac}<m:r><m:t>+d</m:t></m:r>"),
+            "\u{1D44E}\u{a0}+\u{e0a0}?\u{1D44F}?\u{1D450}?\u{a0}+\u{e0a0}\u{1D451}",
+        ),
+        (
+            format!("<m:r><m:t>-</m:t></m:r>{frac}"),
+            "\u{2212}\u{2009}?\u{1D44F}?\u{1D450}?",
+        ),
+        // Delimiters omit thin spaces inside their fences; punctuation keeps one on each side.
+        (
+            format!("<m:d><m:e>{frac}</m:e></m:d>"),
+            "(?\u{1D44F}?\u{1D450}?)",
+        ),
+        (
+            format!("<m:r><m:t>a,</m:t></m:r>{frac}<m:r><m:t>,d</m:t></m:r>"),
+            "\u{1D44E},\u{2009}?\u{1D44F}?\u{1D450}?\u{2009},\u{2009}\u{1D451}",
+        ),
+        // Trailing end-of-part punctuation takes no thin space; literal bars take thin spaces;
+        // plain m:box isolates the fraction from surrounding operands.
+        (
+            format!("{frac}<m:r><m:t>,</m:t></m:r>"),
+            "?\u{1D44F}?\u{1D450}?,",
+        ),
+        (
+            format!("<m:r><m:t>|</m:t></m:r>{frac}<m:r><m:t>|</m:t></m:r>"),
+            "|\u{2009}?\u{1D44F}?\u{1D450}?\u{2009}|",
+        ),
+        (
+            format!(
+                "<m:r><m:t>a</m:t></m:r><m:box><m:e>{frac}</m:e></m:box><m:r><m:t>d</m:t></m:r>"
+            ),
+            "\u{1D44E}?\u{1D44F}?\u{1D450}?\u{1D451}",
+        ),
+        // Scripted fractions carry the trailing thin space after the script; Script style has none.
+        (
+            format!(
+                "<m:r><m:t>a</m:t></m:r><m:sSup><m:e>{frac}</m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup><m:r><m:t>d</m:t></m:r>"
+            ),
+            "\u{1D44E}\u{2009}?\u{1D44F}?\u{1D450}?2\u{2009}\u{1D451}",
+        ),
+        (
+            format!(
+                "<m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>a</m:t></m:r>{frac}<m:r><m:t>d</m:t></m:r></m:sup></m:sSup>"
+            ),
+            "\u{1D465}\u{1D44E}?\u{1D44F}?\u{1D450}?\u{1D451}",
+        ),
+    ];
+    for (math, want) in cases {
+        assert_eq!(text(&runs(&math)), want, "{math}");
+    }
 }

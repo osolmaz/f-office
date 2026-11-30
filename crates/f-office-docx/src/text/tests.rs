@@ -51,6 +51,8 @@ fn plain_face(metrics: crate::FaceMetrics, size: Length, line_height: LineHeight
         shadow_room: super::ShadowRoom::default(),
         shadow: None,
         glow: None,
+        reflection: None,
+        relief: None,
         kerned: false,
         ligatures: false,
         scale: None,
@@ -4599,4 +4601,197 @@ fn resolves_an_east_asian_theme_font_without_typeface_by_the_language_of_the_var
         family(ThemeEastAsian::SettingsLanguage, None).as_deref(),
         Some("MS Mincho")
     );
+}
+
+#[test]
+fn legacy_text_offset_rounds_to_shadow_box_steps() {
+    let pt = |n, d| Length::from_units(f_office_units::div_round(n * Length::UNITS_PER_POINT, d));
+    assert_eq!(
+        super::legacy_offset(Length::from_points(12).unwrap()),
+        pt(48, 100)
+    );
+    assert_eq!(
+        super::legacy_offset(Length::from_points(24).unwrap()),
+        pt(96, 100)
+    );
+    assert_eq!(
+        super::legacy_offset(Length::from_points(48).unwrap()),
+        pt(204, 100)
+    );
+    assert_eq!(super::legacy_offset(Length::ZERO), pt(12, 100));
+}
+
+fn measure_legacy_face(
+    variant: crate::quirks::TextShadows,
+    props: &RunProps,
+) -> (super::Face, (bool, bool, bool, bool)) {
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let settings = super::ShaperSettings::base_with(|p| p.with_variant(variant));
+    let mut shaper = super::Shaper::new(&Joining, &theme, &table, &settings);
+    let mut glyphs = Vec::new();
+    shaper.measure(props, "A", &mut glyphs);
+    let face = *shaper.faces().get(glyphs[0].face).unwrap();
+    let drawn = shaper.draws_text_effects(props);
+    (face, drawn)
+}
+
+#[test]
+fn draws_legacy_shadow_when_text_shadows_scale() {
+    use crate::props::Color;
+    use crate::quirks::TextShadows;
+    let base_props = RunProps {
+        size: Some(48),
+        color: Some(Color::Rgb([0xC0, 0x00, 0x00])),
+        ..RunProps::default()
+    };
+    let (base_face, base_drawn) = measure_legacy_face(
+        TextShadows::Unknown,
+        &RunProps {
+            legacy_shadow: Some(true),
+            legacy_outline: Some(true),
+            ..base_props.clone()
+        },
+    );
+    assert_eq!(
+        (
+            base_face.shadow,
+            base_face.outline,
+            base_face.text_fill,
+            base_drawn.3
+        ),
+        (None, None, super::DrawnTextFill::Solid, false)
+    );
+
+    let (shadow_face, shadow_drawn) = measure_legacy_face(
+        TextShadows::Scaled,
+        &RunProps {
+            legacy_shadow: Some(true),
+            ..base_props
+        },
+    );
+    let offset = super::legacy_offset(Length::from_points(24).unwrap());
+    assert_eq!(
+        shadow_face.shadow,
+        Some(super::DrawnShadow {
+            across: offset,
+            down: offset,
+            color: Rgb {
+                r: 192,
+                g: 192,
+                b: 192,
+            },
+            form: super::ShadowForm::Paths,
+        })
+    );
+    assert!(shadow_drawn.3);
+}
+
+#[test]
+fn draws_legacy_outline_when_text_shadows_scale() {
+    use crate::props::Color;
+    use crate::quirks::TextShadows;
+    let base_props = RunProps {
+        size: Some(48),
+        color: Some(Color::Rgb([0xC0, 0x00, 0x00])),
+        ..RunProps::default()
+    };
+    let (outline_face, _) = measure_legacy_face(
+        TextShadows::Scaled,
+        &RunProps {
+            legacy_outline: Some(true),
+            ..base_props.clone()
+        },
+    );
+    assert_eq!(
+        (outline_face.outline, outline_face.text_fill),
+        (
+            Some(f_office_paint::Outline {
+                width: crate::params::LEGACY_TEXT_OUTLINE_WIDTH,
+                color: Rgb {
+                    r: 0xC0,
+                    g: 0x00,
+                    b: 0x00,
+                },
+                join: f_office_paint::Join::Round,
+            }),
+            super::DrawnTextFill::None,
+        )
+    );
+
+    let (both_face, _) = measure_legacy_face(
+        TextShadows::Scaled,
+        &RunProps {
+            legacy_outline: Some(true),
+            legacy_shadow: Some(true),
+            ..base_props
+        },
+    );
+    assert_eq!(both_face.text_fill, super::DrawnTextFill::White);
+}
+
+#[test]
+fn draws_legacy_emboss_and_imprint_when_text_shadows_scale() {
+    use crate::quirks::TextShadows;
+    let base_props = RunProps {
+        size: Some(48),
+        ..RunProps::default()
+    };
+
+    // w:emboss and w:imprint set TextRelief and suppress legacy shadow/outline.
+    let (emboss_face, _) = measure_legacy_face(
+        TextShadows::Scaled,
+        &RunProps {
+            emboss: Some(true),
+            legacy_shadow: Some(true),
+            legacy_outline: Some(true),
+            ..base_props.clone()
+        },
+    );
+    assert_eq!(emboss_face.relief, Some(super::TextRelief::Emboss));
+    assert_eq!(emboss_face.shadow, None);
+    assert_eq!(emboss_face.outline, None);
+
+    let (imprint_face, _) = measure_legacy_face(
+        TextShadows::Scaled,
+        &RunProps {
+            imprint: Some(true),
+            ..base_props
+        },
+    );
+    assert_eq!(imprint_face.relief, Some(super::TextRelief::Imprint));
+}
+
+#[test]
+fn draws_text_reflection_and_expands_descent_when_text_shadows_scale() {
+    use crate::props::TextReflection;
+    use crate::quirks::TextShadows;
+    let refl = TextReflection {
+        blur: Length::from_points(4).unwrap(),
+        distance: Length::from_points(4).unwrap(),
+        start_alpha: 50_000,
+        start_pos: 0,
+        end_alpha: 0,
+        end_pos: 50_000,
+        downward: true,
+    };
+    let props = RunProps {
+        size: Some(56),
+        reflection: Some(Box::new(refl)),
+        ..RunProps::default()
+    };
+    let (base_face, base_drawn) = measure_legacy_face(TextShadows::Unknown, &props);
+    assert_eq!(
+        (base_face.reflection, base_face.shadow_room, base_drawn.2),
+        (None, super::ShadowRoom::default(), false)
+    );
+
+    let (scaled_face, scaled_drawn) = measure_legacy_face(TextShadows::Scaled, &props);
+    let drawn = scaled_face.reflection.expect("reflection drawn");
+    assert!(scaled_drawn.2);
+    assert!(drawn.pivot > Length::ZERO && drawn.blur > Length::ZERO);
+    assert_eq!(scaled_face.shadow_room.above, Length::ZERO);
+    assert!(scaled_face.shadow_room.below > Length::ZERO);
 }

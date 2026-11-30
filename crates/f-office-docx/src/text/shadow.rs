@@ -7,9 +7,40 @@ use f_office_paint::{Opacity, Outline, Rgb};
 use f_office_units::scale::{DRAWING_WHOLE, PERCENT};
 use f_office_units::{Length, div_round_i128, saturated};
 
-use super::face::{DrawnGlow, DrawnShadow, ShadowForm, ShadowRoom};
-use crate::params::{TEXT_SHADOW_BASE_OFFSET, TEXT_SHADOW_POWER, TEXT_SHADOW_SIZE};
-use crate::props::{RunProps, TextGlow, TextShadow};
+use super::face::{DrawnGlow, DrawnReflection, DrawnShadow, ShadowForm, ShadowRoom};
+use crate::params::{
+    LEGACY_TEXT_SHADOW_DIVISOR, LEGACY_TEXT_SHADOW_GRAY, REFLECTION_DIST_SCALE,
+    REFLECTION_END_ALPHA_FLOOR, SHADOW_BOX_STEP, TEXT_SHADOW_BASE_OFFSET, TEXT_SHADOW_POWER,
+    TEXT_SHADOW_SIZE,
+};
+use crate::props::{RunProps, TextGlow, TextReflection, TextShadow};
+
+/// The offset `d` of legacy WordprocessingML text shadow, emboss, and imprint effects at font
+/// size `size`: `size / 24` rounded to the nearest [`SHADOW_BOX_STEP`] (0.12 pt), at least one
+/// step.
+pub(crate) fn legacy_offset(size: Length) -> Length {
+    let step = SHADOW_BOX_STEP.units();
+    let divisor = i128::from(LEGACY_TEXT_SHADOW_DIVISOR) * i128::from(step);
+    let steps = div_round_i128(i128::from(size.units()), divisor).max(1);
+    Length::from_units(saturated(steps * i128::from(step)))
+}
+
+/// The drawn shadow for a legacy WordprocessingML `w:shadow` at font size `size`: `#C0C0C0`
+/// filled glyph paths shifted down-right by [`legacy_offset`].
+pub(super) fn legacy_shadow(size: Length) -> DrawnShadow {
+    let offset = legacy_offset(size);
+    let gray = LEGACY_TEXT_SHADOW_GRAY;
+    DrawnShadow {
+        across: offset,
+        down: offset,
+        color: Rgb {
+            r: gray,
+            g: gray,
+            b: gray,
+        },
+        form: ShadowForm::Paths,
+    }
+}
 
 /// The room in its line of the shadow `shadow` of text of the size `size`: its blur radius and
 /// its offset down, each scaled by [`share`] and rounded to the nearest unit, give the room
@@ -113,6 +144,103 @@ pub(super) fn drawn_glow(glow: TextGlow, scaled_text: bool, size: Length) -> Opt
         radius,
         color: Rgb { r, g, b },
         opacity,
+    })
+}
+
+/// Mirror pivot distance below the baseline for a text reflection: `distance * descent /
+/// REFLECTION_DIST_SCALE`.
+fn reflection_pivot(distance: Length, descent: Length) -> Length {
+    if distance <= Length::ZERO || descent <= Length::ZERO {
+        return Length::ZERO;
+    }
+    let scaled = div_round_i128(
+        i128::from(distance.units()) * i128::from(descent.units()),
+        i128::from(REFLECTION_DIST_SCALE.units()),
+    );
+    Length::from_units(saturated(scaled))
+}
+
+/// Scaled blur radius for a text reflection: `blur * line_size / TEXT_SHADOW_SIZE`.
+fn reflection_blur(blur: Length, size: Length) -> Length {
+    if blur <= Length::ZERO || size <= Length::ZERO {
+        return Length::ZERO;
+    }
+    let scaled = div_round_i128(
+        i128::from(blur.units()) * i128::from(size.units()),
+        i128::from(TEXT_SHADOW_SIZE.units()),
+    );
+    Length::from_units(saturated(scaled))
+}
+
+/// The room in its line of the reflection `reflection` of text with line `ascent`, `descent`, and
+/// `size`: adds nothing above the ascent, and expands descent to `eff_end * ascent + 2 * pivot +
+/// blur_scaled`.
+pub(super) fn reflection_room(
+    reflection: TextReflection,
+    (ascent, descent, size): (Length, Length, Length),
+) -> ShadowRoom {
+    if !reflection.downward {
+        return ShadowRoom::default();
+    }
+    let pivot = reflection_pivot(reflection.distance, descent);
+    let blur = reflection_blur(reflection.blur, size);
+    let eff_end = if reflection.end_alpha >= REFLECTION_END_ALPHA_FLOOR {
+        DRAWING_WHOLE
+    } else {
+        reflection.end_pos
+    };
+    let ascent_part = Length::from_units(saturated(div_round_i128(
+        i128::from(ascent.units()) * i128::from(eff_end),
+        i128::from(DRAWING_WHOLE),
+    )));
+    let total_below = ascent_part + pivot * 2 + blur;
+    ShadowRoom {
+        above: Length::ZERO,
+        below: (total_below - descent).max(Length::ZERO),
+    }
+}
+
+/// The drawn reflection (`w14:reflection`) for a run with `outline`, horizontal-scale flag
+/// `scaled_text`, and line `(ascent, descent, size)`.
+pub(super) fn drawn_reflection(
+    reflection: TextReflection,
+    outline: Option<Outline>,
+    scaled_text: bool,
+    (ascent, descent, size): (Length, Length, Length),
+) -> Option<DrawnReflection> {
+    if scaled_text || !reflection.downward {
+        return None;
+    }
+    let start_opacity = Opacity::clamped(reflection.start_alpha);
+    let end_raw = if reflection.end_alpha < REFLECTION_END_ALPHA_FLOOR {
+        0
+    } else {
+        reflection.end_alpha
+    };
+    let end_opacity = Opacity::clamped(end_raw);
+    if start_opacity.share() <= 0 && end_opacity.share() <= 0 {
+        return None;
+    }
+    let pivot = reflection_pivot(reflection.distance, descent);
+    let blur = reflection_blur(reflection.blur, size);
+    let full_span = (ascent + pivot).max(Length::ZERO);
+    let at_pos = |pos: i64| {
+        pivot
+            + Length::from_units(saturated(div_round_i128(
+                i128::from(full_span.units()) * i128::from(pos),
+                i128::from(DRAWING_WHOLE),
+            )))
+    };
+    let fade_start = at_pos(reflection.start_pos);
+    let fade_end = at_pos(reflection.end_pos).max(fade_start);
+    Some(DrawnReflection {
+        pivot,
+        blur,
+        fade_start,
+        fade_end,
+        start_opacity,
+        end_opacity,
+        outline_width: outline.map_or(Length::ZERO, |line| line.width),
     })
 }
 

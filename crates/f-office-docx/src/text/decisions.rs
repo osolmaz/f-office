@@ -5,7 +5,7 @@
 use f_office_fonts::{FamilyName, KerningSource};
 use f_office_units::Length;
 
-use super::face::{DrawnGlow, DrawnShadow};
+use super::face::{DrawnGlow, DrawnReflection, DrawnShadow, TextRelief};
 use super::script::{InvisibleKind, invisible_kind, mirror};
 use super::{
     AUTOMATIC_HYPHEN, Edges, HintLanguage, HintedLatin, HintedSet, LINE_END_HYPHEN,
@@ -16,7 +16,9 @@ use super::{
 use crate::FaceMetrics;
 use crate::font_choice::HELVETICA;
 use crate::params::{ADVANCE_PARTS_PER_POINT, SYMBOL_AREA, SYMBOL_BULLET};
-use crate::props::{EastAsianScript, Strike, TextGlow, TextShadow, Underline};
+use crate::props::{
+    EastAsianScript, RunProps, Strike, TextGlow, TextReflection, TextShadow, Underline,
+};
 use crate::quirks::{
     ComplexItalicFace, DeviceAdvance, DisplayFractionRoom, FixedSpaceWidths, GlyphEdgeCheck,
     GridAdvances, HelveticaLine, HintedFontSide, HintedSlot, InvisibleCharacters,
@@ -43,6 +45,26 @@ pub(crate) enum Invisible {
     /// layout makes a mark without width that sizes the line when a character comes before
     /// it in the paragraph.
     Joined,
+}
+
+/// The drawn text effects of a run resolved for the current target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DrawnEffects {
+    /// Drawn shadow (`w14:shadow`, or else legacy `w:shadow`).
+    pub(super) shadow: Option<DrawnShadow>,
+    /// Drawn glow (`w14:glow`).
+    pub(super) glow: Option<DrawnGlow>,
+    /// Drawn reflection (`w14:reflection`).
+    pub(super) reflection: Option<DrawnReflection>,
+    /// Drawn legacy relief (`w:emboss` or `w:imprint`).
+    pub(super) relief: Option<TextRelief>,
+    /// Whether legacy `w:outline` is active (without `w14:textOutline` or legacy relief).
+    pub(super) legacy_outline: bool,
+    /// Whether `w14:shadow` is drawn.
+    pub(super) w14_shadow: bool,
+    /// Whether legacy WordprocessingML effects (`w:shadow`, `w:outline`, `w:emboss`, `w:imprint`)
+    /// are drawn on this target.
+    pub(super) legacy: bool,
 }
 
 /// What a shaper and its forks apply to every run: the document's settings and the target's
@@ -119,15 +141,14 @@ impl ShaperSettings {
 }
 
 impl ShaperSettings {
-    /// The room in its line of the shadow `shadow` and glow `glow` of a run's text whose line
-    /// size is `size` (the full size of a superscript or a subscript): on a target whose shadows
-    /// of text take a share of their lengths by the size (`TextShadows::Scaled`), the maximum of
-    /// their rooms above and below, and none elsewhere.
+    /// The room in its line of the shadow, glow, and reflection of a run's text with line
+    /// `(ascent, descent, size)` (the full size of a superscript or a subscript): on a target
+    /// whose shadows of text take a share of their lengths by the size (`TextShadows::Scaled`),
+    /// the maximum of their rooms above and below, and none elsewhere.
     pub(super) fn shadow_room(
         self,
-        shadow: Option<TextShadow>,
-        glow: Option<TextGlow>,
-        size: Length,
+        (shadow, glow, reflection): (Option<TextShadow>, Option<TextGlow>, Option<TextReflection>),
+        (ascent, descent, size): (Length, Length, Length),
     ) -> ShadowRoom {
         match self.quirks.text_shadows {
             TextShadows::Unknown => ShadowRoom::default(),
@@ -136,32 +157,70 @@ impl ShaperSettings {
                 let s = shadow.map_or_else(ShadowRoom::default, |s| super::shadow::room(s, size));
                 let g =
                     glow.map_or_else(ShadowRoom::default, |g| super::shadow::glow_room(g, size));
+                let r = reflection.map_or_else(ShadowRoom::default, |r| {
+                    super::shadow::reflection_room(r, (ascent, descent, size))
+                });
                 ShadowRoom {
-                    above: s.above.max(g.above),
-                    below: s.below.max(g.below),
+                    above: s.above.max(g.above).max(r.above),
+                    below: s.below.max(g.below).max(r.below),
                 }
             }
         }
     }
 
-    /// The shadow `shadow` and glow `glow` of a run's text whose line size is `size`, with
-    /// `outline` along its glyphs, if any, and `scaled` saying whether the run has a horizontal
-    /// scale other than 100%: on a target whose text shadows scale with size
-    /// (`TextShadows::Scaled`), the drawn shadow and glow, and none elsewhere.
+    /// The drawn text effects of a run with `props` at drawn size `size` and line metrics
+    /// `(ascent, descent, line_size)`, with `outline` along its glyphs, if any: on a target whose
+    /// text shadows scale with size (`TextShadows::Scaled`), resolves `w14:shadow`, `w14:glow`,
+    /// `w14:reflection`, and legacy WordprocessingML text effects (`w:shadow`, `w:outline`,
+    /// `w:emboss`, `w:imprint`), and none elsewhere.
     pub(super) fn drawn_text_effects(
         self,
-        (shadow, glow): (Option<TextShadow>, Option<TextGlow>),
+        props: &RunProps,
         outline: Option<f_office_paint::Outline>,
-        scaled: bool,
         size: Length,
-    ) -> (Option<DrawnShadow>, Option<DrawnGlow>) {
+        metrics: (Length, Length, Length),
+    ) -> DrawnEffects {
         match self.quirks.text_shadows {
-            TextShadows::Unknown => (None, None),
+            TextShadows::Unknown => DrawnEffects::default(),
             // quirk: TextShadows::Scaled (src/quirks.rs)
-            TextShadows::Scaled => (
-                shadow.and_then(|s| super::shadow::drawn(s, outline, scaled, size)),
-                glow.and_then(|g| super::shadow::drawn_glow(g, scaled, size)),
-            ),
+            TextShadows::Scaled => {
+                let line_size = metrics.2;
+                let scaled = super::shadow::scaled_run(props);
+                let w14_shadow = props
+                    .shadow
+                    .and_then(|s| super::shadow::drawn(s, outline, scaled, line_size));
+                let glow = props
+                    .glow
+                    .and_then(|g| super::shadow::drawn_glow(g, scaled, line_size));
+                let reflection = props
+                    .reflection
+                    .as_deref()
+                    .copied()
+                    .and_then(|r| super::shadow::drawn_reflection(r, outline, scaled, metrics));
+                let relief = if props.emboss.unwrap_or(false) {
+                    Some(TextRelief::Emboss)
+                } else if props.imprint.unwrap_or(false) {
+                    Some(TextRelief::Imprint)
+                } else {
+                    None
+                };
+                let legacy_shadow = w14_shadow.is_none()
+                    && relief.is_none()
+                    && props.legacy_shadow.unwrap_or(false);
+                let legacy_outline =
+                    outline.is_none() && relief.is_none() && props.legacy_outline.unwrap_or(false);
+                let shadow = w14_shadow
+                    .or_else(|| legacy_shadow.then(|| super::shadow::legacy_shadow(size)));
+                DrawnEffects {
+                    shadow,
+                    glow,
+                    reflection,
+                    relief,
+                    legacy_outline,
+                    w14_shadow: w14_shadow.is_some(),
+                    legacy: true,
+                }
+            }
         }
     }
 

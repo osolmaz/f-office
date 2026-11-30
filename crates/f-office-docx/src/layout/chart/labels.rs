@@ -46,7 +46,7 @@ impl Layout<'_> {
             items.extend(sec_items);
             all &= sec_all;
         }
-        if chart.axis_forms.category_hidden {
+        if chart.axis_forms.category_hidden || chart.data_table.is_some() {
             return (items, all);
         }
         if let Across::Values(x_axis, _) = across {

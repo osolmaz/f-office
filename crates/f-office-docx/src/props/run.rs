@@ -109,6 +109,16 @@ pub struct RunProps {
     pub shadow: Option<TextShadow>,
     /// The glow around the run's text (`w14:glow`), when it shows.
     pub glow: Option<TextGlow>,
+    /// The reflection under the run's text (`w14:reflection`), when it shows.
+    pub reflection: Option<Box<TextReflection>>,
+    /// Legacy WordprocessingML text shadow (`w:shadow`).
+    pub legacy_shadow: Option<bool>,
+    /// Legacy WordprocessingML hollow text outline (`w:outline`).
+    pub legacy_outline: Option<bool>,
+    /// Legacy WordprocessingML embossed text relief (`w:emboss`).
+    pub emboss: Option<bool>,
+    /// Legacy WordprocessingML engraved/imprinted text relief (`w:imprint`).
+    pub imprint: Option<bool>,
     /// Whether the run has a reflection or a 3-D format (`w14:reflection` or `w14:props3d`),
     /// whatever their values. F-Office does not draw these effects.
     pub effect: Option<bool>,
@@ -328,6 +338,27 @@ pub struct TextGlow {
     /// The transparency of the glow's color (`w14:alpha`), in 1,000ths of a percent: 0 for an
     /// opaque color (also when `w14:alpha` is missing), up to 100,000 for wholly transparent.
     pub transparency: i64,
+}
+
+/// The reflection under a run's text (`w14:reflection`, [MS-DOCX] 2.5.3.26, `CT_Reflection`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct TextReflection {
+    /// Blur radius (`w14:blurRad`), 0 when missing.
+    pub blur: Length,
+    /// Distance (`w14:dist`), 0 when missing.
+    pub distance: Length,
+    /// Starting opacity in 1,000ths of a percent (`w14:stA`, 0..=100,000).
+    pub start_alpha: i64,
+    /// Starting fade position in 1,000ths of a percent (`w14:stPos`, 0..=100,000).
+    pub start_pos: i64,
+    /// Ending opacity in 1,000ths of a percent (`w14:endA`, 0..=100,000).
+    pub end_alpha: i64,
+    /// Ending fade position in 1,000ths of a percent (`w14:endPos`, 0..=100,000).
+    pub end_pos: i64,
+    /// Whether this is an unskewed downward reflection (`dir = 90°`, `sx = 100%`, `sy = -100%`,
+    /// `kx = ky = 0`).
+    pub downward: bool,
 }
 
 /// The color of a text outline.
@@ -848,6 +879,11 @@ impl RunProps {
             text_fill,
             shadow,
             glow,
+            reflection,
+            legacy_shadow,
+            legacy_outline,
+            emboss,
+            imprint,
             effect,
             ligatures,
             font_cs,
@@ -892,6 +928,11 @@ impl RunProps {
         overlay(&mut self.text_fill, text_fill.as_ref());
         overlay(&mut self.shadow, shadow.as_ref());
         overlay(&mut self.glow, glow.as_ref());
+        overlay(&mut self.reflection, reflection.as_ref());
+        overlay(&mut self.legacy_shadow, legacy_shadow.as_ref());
+        overlay(&mut self.legacy_outline, legacy_outline.as_ref());
+        overlay(&mut self.emboss, emboss.as_ref());
+        overlay(&mut self.imprint, imprint.as_ref());
         overlay(&mut self.effect, effect.as_ref());
         overlay(&mut self.ligatures, ligatures.as_ref());
         overlay(&mut self.font_cs, font_cs.as_ref());
@@ -1097,6 +1138,20 @@ impl RunProps {
             // ECMA-376 Part 1, 17.3.2.43: a percentage from 1 to 600.
             "w" => self.scale = reader.text_scale(child, "val"),
             local if doc.is(child, W14, local) => self.read_word_2010(reader, child, local),
+            local if doc.is(child, W, local) => self.read_legacy_effect(reader, child, local),
+            _ => {}
+        }
+    }
+
+    /// Records a legacy WordprocessingML text effect toggle (`w:shadow`, `w:outline`, `w:emboss`,
+    /// `w:imprint`).
+    fn read_legacy_effect(&mut self, reader: &PartReader, child: NodeId, local: &str) {
+        let on = || Some(off_also_for_none(reader.doc, child));
+        match local {
+            "shadow" => self.legacy_shadow = on(),
+            "outline" => self.legacy_outline = on(),
+            "emboss" => self.emboss = on(),
+            "imprint" => self.imprint = on(),
             _ => {}
         }
     }
@@ -1115,6 +1170,8 @@ impl RunProps {
                 self.shadow = shows.then(|| text_shadow(reader, node));
             } else if effect == TextEffect::Glow {
                 self.glow = shows.then(|| text_glow(reader, node));
+            } else if effect == TextEffect::Reflection {
+                self.reflection = shows.then(|| Box::new(text_reflection(reader, node)));
             }
             self.unsupported.set(
                 UnsupportedProperty::Effect(effect),
@@ -1381,6 +1438,11 @@ fn unsupported_property(
     Some(unsupported)
 }
 
+/// Reads a `w14:*` EMU length attribute of `node`, 0 when missing or unreadable.
+fn emu_length_attr(reader: &mut PartReader, node: NodeId, name: &str) -> Length {
+    Length::from_emus(size(reader, node, name)).unwrap_or(Length::ZERO)
+}
+
 /// Reads a `w14:shadow`: its lengths, each 0 when it is missing or does not read, and the color
 /// of [`TextShadow::color`].
 fn text_shadow(reader: &mut PartReader, node: NodeId) -> TextShadow {
@@ -1391,9 +1453,6 @@ fn text_shadow(reader: &mut PartReader, node: NodeId) -> TextShadow {
                 .filter(|angle| (0..f_office_units::scale::FULL_TURN).contains(angle))
         })
         .unwrap_or(0);
-    let length = |reader: &mut PartReader, name| {
-        Length::from_emus(size(reader, node, name)).unwrap_or(Length::ZERO)
-    };
     let doc = reader.doc;
     let untransformed = percent(reader, node, "sx") == DRAWING_WHOLE
         && percent(reader, node, "sy") == DRAWING_WHOLE
@@ -1415,8 +1474,8 @@ fn text_shadow(reader: &mut PartReader, node: NodeId) -> TextShadow {
         })
         .flatten();
     TextShadow {
-        blur: length(reader, "blurRad"),
-        distance: length(reader, "dist"),
+        blur: emu_length_attr(reader, node, "blurRad"),
+        distance: emu_length_attr(reader, node, "dist"),
         direction,
         color,
         transparency,
@@ -1442,6 +1501,32 @@ fn text_glow(reader: &mut PartReader, node: NodeId) -> TextGlow {
         radius,
         color,
         transparency,
+    }
+}
+
+/// Reads a `w14:reflection`: its blur radius, distance, opacity ramp (`stA`, `stPos`, `endA`,
+/// `endPos`), and whether it is a standard unskewed downward reflection (`dir = 90°`, `sx = 100%`,
+/// `sy = -100%`, `kx = ky = 0`).
+fn text_reflection(reader: &mut PartReader, node: NodeId) -> TextReflection {
+    let direction = reader
+        .or_missing_in(node, (Some(W14), "dir"), |value| {
+            f_office_drawingml::integer(value)
+                .filter(|angle| (0..f_office_units::scale::FULL_TURN).contains(angle))
+        })
+        .unwrap_or(f_office_units::scale::QUARTER_TURN);
+    let downward = direction == f_office_units::scale::QUARTER_TURN
+        && percent(reader, node, "sx") == DRAWING_WHOLE
+        && percent(reader, node, "sy") == -DRAWING_WHOLE
+        && percent(reader, node, "kx") == 0
+        && percent(reader, node, "ky") == 0;
+    TextReflection {
+        blur: emu_length_attr(reader, node, "blurRad"),
+        distance: emu_length_attr(reader, node, "dist"),
+        start_alpha: percent(reader, node, "stA").clamp(0, DRAWING_WHOLE),
+        start_pos: percent(reader, node, "stPos").clamp(0, DRAWING_WHOLE),
+        end_alpha: percent(reader, node, "endA").clamp(0, DRAWING_WHOLE),
+        end_pos: percent(reader, node, "endPos").clamp(0, DRAWING_WHOLE),
+        downward,
     }
 }
 
@@ -1617,6 +1702,26 @@ impl UnsupportedProperties {
     pub(crate) fn glow_drawn(&mut self) {
         let glow = UnsupportedProperty::Effect(TextEffect::Glow);
         self.0.retain(|(set, _)| *set != glow);
+    }
+
+    /// Leaves the reflection of the run's text (`w14:reflection`) out, as one that F-Office draws.
+    pub(crate) fn reflection_drawn(&mut self) {
+        let reflection = UnsupportedProperty::Effect(TextEffect::Reflection);
+        self.0.retain(|(set, _)| *set != reflection);
+    }
+
+    /// Leaves drawn legacy WordprocessingML text effects (`w:shadow`, `w:outline`, `w:emboss`,
+    /// `w:imprint`) out of the unsupported properties list.
+    pub(crate) fn legacy_effects_drawn(&mut self) {
+        self.0.retain(|(set, _)| {
+            !matches!(
+                set,
+                UnsupportedProperty::Outline
+                    | UnsupportedProperty::Shadow
+                    | UnsupportedProperty::Emboss
+                    | UnsupportedProperty::Imprint
+            )
+        });
     }
 
     /// Overlays the properties that `other` sets on these.

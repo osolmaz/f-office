@@ -1,7 +1,7 @@
 //! The lines that a line draws of its own: a note separator's rule, the bars of fractions and
 //! radicals, a check box, and a tab's fill, underline and line through.
 
-use f_office_paint::{Item, Rect};
+use f_office_paint::{FillRule, Item, PathCommand, PathItem, Point, Rect};
 use f_office_units::Length;
 
 use crate::grid::{Device, LineRounding, Rounding};
@@ -26,6 +26,14 @@ impl Layout<'_> {
                 thickness,
                 ..
             } => self.vinculum(face, (x, width), (top, thickness), baseline),
+            Piece::Diagonal {
+                face,
+                width,
+                bottom,
+                top,
+                thickness,
+                rising,
+            } => self.diagonal(face, (x, width), (bottom, top, thickness, rising), baseline),
             Piece::CheckBox { face, .. } => self.check_box(face, x, baseline),
             _ => {}
         }
@@ -78,6 +86,57 @@ impl Layout<'_> {
             width,
             height: self.device.line_thickness(thickness, LineRounding::Nearest),
             color: face.color,
+        }));
+    }
+
+    /// Draws a diagonal strike across a border box (`strikeBLTR` or `strikeTLBR`) as a filled
+    /// stroke of `thickness` between opposite corners of the box.
+    fn diagonal(
+        &mut self,
+        face: FaceIndex,
+        (x, width): (Length, Length),
+        (bottom, top, thickness, rising): (Length, Length, Length, bool),
+        baseline: Length,
+    ) {
+        let Some(face) = self.shaper.faces().get(face).copied() else {
+            return;
+        };
+        let own = baseline - self.device.shift_dots(face.rise);
+        let thick = self.device.line_thickness(thickness, LineRounding::Nearest);
+        let (y0, y1) = if rising {
+            (own - bottom, own - top)
+        } else {
+            (own - top, own - bottom)
+        };
+        let (x0, x1) = (x, x + width);
+        let dx = i128::from((x1 - x0).units());
+        let dy = i128::from((y1 - y0).units());
+        let len = i128::try_from((dx * dx + dy * dy).unsigned_abs().isqrt()).unwrap_or(0);
+        if len <= 0 {
+            return;
+        }
+        let half = i128::from(thick.div_toward_zero(2).units());
+        let scale = |v: i128| {
+            let num = v * half;
+            let rounded = if num >= 0 {
+                (num + len / 2) / len
+            } else {
+                (num - len / 2) / len
+            };
+            Length::from_units(i64::try_from(rounded).unwrap_or(0))
+        };
+        let (nx, ny) = (scale(-dy), scale(dx));
+        let pt = |px, py| Point { x: px, y: py };
+        self.items.push(Item::Path(PathItem {
+            commands: vec![
+                PathCommand::MoveTo(pt(x0 + nx, y0 + ny)),
+                PathCommand::LineTo(pt(x1 + nx, y1 + ny)),
+                PathCommand::LineTo(pt(x1 - nx, y1 - ny)),
+                PathCommand::LineTo(pt(x0 - nx, y0 - ny)),
+                PathCommand::Close,
+            ],
+            color: face.color,
+            fill_rule: FillRule::NonZero,
         }));
     }
 

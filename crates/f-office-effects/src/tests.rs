@@ -144,6 +144,45 @@ fn places_points_of_the_top_face_in_perspective() {
 }
 
 #[test]
+fn places_outer_rim_on_bottom_in_front_and_top_in_back() {
+    let picture = picture();
+    let full = Share::ratio(1, 1).unwrap();
+    let front_top = picture.top_point(Angle(90 * DEGREE), full).unwrap();
+    let front_rim = picture.slice_rim_point(Angle(90 * DEGREE), 0).unwrap();
+    assert_eq!(front_rim.across, front_top.across);
+    assert!(front_rim.down.hundred_thousandths() > front_top.down.hundred_thousandths());
+    let back_top = picture.top_point(Angle(270 * DEGREE), full).unwrap();
+    let back_rim = picture.slice_rim_point(Angle(270 * DEGREE), 0).unwrap();
+    assert_eq!(back_rim, back_top);
+}
+
+#[test]
+fn draws_orthographic_3d_pie_and_projects_top_points_symmetrically() {
+    let mut ortho = picture();
+    if let Scene::Pie(pie) = &mut ortho.scene {
+        pie.angle_of_view = Angle(0);
+    }
+    let rendered = draw(&ortho.encode(), 1140 * 640 * 4).expect("orthographic pie renders");
+    assert_eq!(rendered.pixels.len(), 1140 * 640 * 4);
+    assert!(
+        rendered
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] == 255)
+    );
+    let half = Share::ratio(1, 2).unwrap();
+    let right = ortho.top_point(Angle(0), half).unwrap();
+    let left = ortho.top_point(Angle(180 * DEGREE), half).unwrap();
+    assert_eq!(right.down, left.down);
+    assert!(
+        (right.across.hundred_thousandths() + left.across.hundred_thousandths()).abs_diff(100_000)
+            <= 2
+    );
+}
+
+#[test]
 fn refuses_a_picture_without_pixels() {
     let mut picture = picture();
     picture.width = 0;
@@ -578,4 +617,76 @@ fn draws_dilated_shadow() {
     assert_eq!(at(9, 20), 0);
     assert_eq!(at(12, 12), 255);
     assert_eq!(at(10, 10), 0);
+}
+
+#[test]
+fn gradient_scene_round_trips_and_draws_all_kinds() {
+    use crate::{Gradient, GradientKind, GradientStop};
+
+    let px = |v: i64| PixelLength::ratio(v, 1).unwrap();
+    let pt = |x: i64, y: i64| Place { x: px(x), y: px(y) };
+    let rect_outline = Outline {
+        segments: vec![
+            Segment::MoveTo(pt(0, 0)),
+            Segment::LineTo(pt(20, 0)),
+            Segment::LineTo(pt(20, 20)),
+            Segment::LineTo(pt(0, 20)),
+            Segment::Close,
+        ],
+        rule: FillRule::NonZero,
+        stroke: PixelLength::ZERO,
+    };
+    let stops = vec![
+        GradientStop {
+            place: 0,
+            rgba: [255, 0, 0, 255],
+        },
+        GradientStop {
+            place: 1_000_000,
+            rgba: [0, 0, 255, 0],
+        },
+    ];
+    let render = |kind: GradientKind| -> Vec<u8> {
+        let picture = Picture {
+            width: 20,
+            height: 20,
+            scene: Scene::Gradient(Gradient {
+                outline: rect_outline.clone(),
+                kind,
+                stops: stops.clone(),
+            }),
+        };
+        let encoded = picture.encode();
+        assert_eq!(bytes::read(&encoded), Some(picture));
+        let Rgba { pixels, .. } = draw(&encoded, u64::MAX).unwrap();
+        assert_eq!(pixels.len(), 20 * 20 * 4);
+        pixels
+    };
+    let center_idx = (10 * 20 + 10) * 4;
+    let linear = render(GradientKind::Linear {
+        start: pt(0, 10),
+        end: pt(20, 10),
+    });
+    assert!((115..=140).contains(&linear[center_idx]));
+    assert!((115..=140).contains(&linear[center_idx + 3]));
+
+    for kind in [
+        GradientKind::Radial {
+            center: pt(10, 10),
+            rx: px(10),
+            ry: px(10),
+        },
+        GradientKind::Rect {
+            center: pt(10, 10),
+            left: px(0),
+            top: px(0),
+            right: px(20),
+            bottom: px(20),
+        },
+        GradientKind::Shape { center: pt(10, 10) },
+    ] {
+        let pixels = render(kind);
+        assert!(pixels[center_idx] > 230 && pixels[center_idx + 3] > 230);
+        assert!(pixels[2] > 220 && pixels[3] < 40);
+    }
 }
