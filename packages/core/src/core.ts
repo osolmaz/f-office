@@ -1,12 +1,16 @@
 import wasmInit, {
   Document as RawDocument,
+  Drawing,
   PageImage as RawPageImage,
   Renderer as RawRenderer,
+  Session,
   type FontNeed as RawFontNeed,
   type OutlineEntry as RawOutlineEntry,
   type SearchMatch as RawSearchMatch,
   type TextRun as RawTextRun,
 } from "./wasm/f_office_wasm.js";
+
+export { Drawing, Session };
 import type {
   ByteSource,
   FontFetcher,

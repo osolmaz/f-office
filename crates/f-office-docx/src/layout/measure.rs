@@ -12,7 +12,7 @@ use crate::body::{
     StackMark,
 };
 use crate::character_class::CharacterClass;
-use crate::kinsoku::Kinsoku;
+use crate::kinsoku::{CharBreak, Kinsoku};
 use crate::lines::{Frame, JointGaps, LeadingBreaks, Line, Piece, Shrink, advance, break_lines};
 use crate::mode::ModeRules;
 use crate::note_setup::NoteLabel;
@@ -22,8 +22,8 @@ use crate::params::{AUTO_TEXT_DARK_LUMA, LUMA_WEIGHTS};
 use crate::picture::{Picture, bullet_natural_size};
 use crate::properties::Property;
 use crate::props::{
-    Alignment, BidiLanguageClass, Color, HtmlAutoSpacing, ListLevel, ListRef, MarkChange,
-    ParaProps, RunProps, TabKind, TabStop, Underline, WHITE,
+    Alignment, BidiLanguageClass, Color, EastAsianScript, HtmlAutoSpacing, ListLevel, ListRef,
+    MarkChange, ParaProps, RunProps, TabKind, TabStop, Underline, WHITE,
 };
 use crate::styles::Justification;
 use crate::tabs::Tabs;
@@ -178,6 +178,13 @@ fn name_joined_runs(pieces: &mut [Piece], firsts: &[(usize, u32)]) {
                 glyph.place.run = Some(run);
             }
         }
+    }
+}
+
+/// Records a run index whose `w:rPr/w:snapToGrid` turns off the section's character grid.
+fn record_off_grid(off_grid: &mut Vec<u32>, index: u32, props: &RunProps) {
+    if props.snap_to_grid == Some(false) {
+        off_grid.push(index);
     }
 }
 
@@ -642,17 +649,20 @@ impl Layout<'_> {
                 );
             }
             props.apply(&paragraph.props);
-        } else if list.is_none() {
-            // A paragraph that removes its style's list with `w:numId="0"` loses the left and
-            // first-line indents of its styles too, and keeps only its own.
-            let removed = paragraph.props.numbering == Some(ListRef::Removed)
-                && style_props.numbering.and_then(ListRef::id).is_some();
-            if removed {
-                props = style_props;
-                props.indent_left = None;
-                props.indent_first = None;
-                props.apply(&paragraph.props);
-            }
+        }
+        // A conditional table style region (`w:tblStylePr`) overrides direct default alignment
+        // (`left` / `start`) when the paragraph's own style chain sets no `w:jc`.
+        if let Some(region_align) = self
+            .column
+            .cell
+            .as_deref()
+            .and_then(|cell| cell.region_alignment)
+            && paragraph.props.alignment == Some(Alignment::Start)
+            && !self
+                .styles
+                .paragraph_style_sets_alignment(paragraph.props.style.as_deref())
+        {
+            props.alignment = Some(region_align);
         }
         decisions::take_border_sides(&self.context.quirks, &mut props);
         self.device.read_paragraph_borders(&mut props);
@@ -839,7 +849,14 @@ impl Layout<'_> {
     ) -> (Vec<Line>, Option<FaceIndex>, RunFeatures) {
         let (pieces, mark_face, features) = self.paragraph_pieces(paragraph, resolved);
         let frame = self.frame(resolved);
-        (break_lines(&pieces, &frame), mark_face, features)
+        let mut lines = break_lines(&pieces, &frame);
+        if resolved.props.flags().continuous_break_end
+            && self.column.cell.is_none()
+            && self.story.is_none()
+        {
+            super::paragraph::drop_trailing_empty_break_line(&mut lines);
+        }
+        (lines, mark_face, features)
     }
 
     /// The width that a paragraph needs at the least: its widest word, with its left indent
@@ -918,7 +935,6 @@ impl Layout<'_> {
         let runs = std::mem::replace(&mut self.hyphen_runs, outer);
         self.number_context = previous;
         self.auto_space(&mut pieces, resolved);
-        self.char_grid(&mut pieces, &resolved.props);
         self.stretching_no_break_spaces(pieces.get_mut(offset..).unwrap_or_default());
         if let (Some(rules), Some(runs)) = (rules, runs) {
             pieces = hyphen_points::with_points(pieces, offset, &runs, rules);
@@ -1002,17 +1018,17 @@ impl Layout<'_> {
         }
     }
 
-    /// Adds the pitch of the section's character grid to each glyph of a paragraph that snaps
-    /// to the grid: the whole pitch to a full-width character, and half of it to any other.
-    fn char_grid(&self, pieces: &mut [Piece], props: &ParaProps) {
+    /// Adds the pitch of the section's character grid to each glyph whose run snaps to the grid
+    /// (`w:rPr/w:snapToGrid`, on by default; runs listed in `off_grid` turned it off): the whole
+    /// pitch to a full-width character, and half of it to any other.
+    fn char_grid(&self, pieces: &mut [Piece], off_grid: &[u32]) {
         let Some(pitch) = self.section.char_pitch else {
             return;
         };
-        if !props.flags().snap_to_grid {
-            return;
-        }
         for piece in pieces {
-            if let Piece::Glyph(glyph) = piece {
+            if let Piece::Glyph(glyph) = piece
+                && !glyph.place.run.is_some_and(|run| off_grid.contains(&run))
+            {
                 glyph.advance += if CharacterClass::FullWidthCell.contains(glyph.ch) {
                     pitch
                 } else {
@@ -1059,12 +1075,14 @@ impl Layout<'_> {
             start: left,
             tabs: {
                 let indent = (first < Length::ZERO).then_some(left);
-                let tabs = Tabs::new(props.tab_stops(), self.settings.default_tab_stop, indent);
+                let mut tabs = Tabs::new(props.tab_stops(), self.settings.default_tab_stop, indent);
                 if indent_last {
-                    tabs.with_indent_after_custom_stops()
-                } else {
-                    tabs
+                    tabs = tabs.with_indent_after_custom_stops();
                 }
+                if self.settings.mode_rules.truncates_negative_default_tabs() {
+                    tabs = tabs.with_truncated_negative_default_tabs();
+                }
+                tabs
             },
             // A justified line whose joints after a seen take kashidas takes one more word by
             // shrinking its spaces as another justified line does, but the stretch per gap that
@@ -1088,25 +1106,7 @@ impl Layout<'_> {
             },
             thai_keeps_spaces: props.alignment == Some(Alignment::ThaiDistribute),
             end_space_fit: decisions::end_space_fit(&self.context.quirks, props.flags().bidi),
-            // East Asian line breaking applies to text with an East Asian language, the
-            // paragraph's or the document's, with the kinsoku sets of that language unless
-            // the paragraph turns kinsoku off. Its marks that hang only let the layout warn,
-            // and none hangs where the paragraph turns `w:overflowPunct` off.
-            kinsoku: match (
-                resolved.run.east_asian_script,
-                self.settings.east_asian_script,
-            ) {
-                (Some(script), _) if props.flags().kinsoku => {
-                    let sets = Kinsoku::of(script);
-                    Some(if props.flags().overflow_punct {
-                        sets
-                    } else {
-                        sets.without_hanging()
-                    })
-                }
-                (Some(_), _) | (None, Some(_)) => Some(Kinsoku::FREE),
-                (None, None) => None,
-            },
+            kinsoku: self.paragraph_kinsoku(props, resolved.run.east_asian_script),
             joined_spaces: self.settings.mode_rules.joins_space_runs(),
             breaking: decisions::line_breaking(&self.context.quirks, self.settings.mode_rules),
             limits_past_end: self.settings.mode_rules.limits_text_past_the_line_end(),
@@ -1114,6 +1114,8 @@ impl Layout<'_> {
                 && self.settings.punctuation == crate::styles::Punctuation::Compressed)
                 .then_some(crate::lines::Compression {
                     ratio: params::PUNCTUATION_SHRINK_RATIO,
+                    middle_dot: self.east_asian_punctuation_script()
+                        == Some(EastAsianScript::Japanese),
                 }),
             // The zone holds only in the older compatibility modes.
             hyphenation: self
@@ -1127,6 +1129,43 @@ impl Layout<'_> {
                         .then_some(hyphenation.zone),
                     limit: hyphenation.limit,
                 }),
+        }
+    }
+
+    /// Line-breaking and kinsoku rules for a paragraph, from its East Asian language, the
+    /// document's East Asian language, `w:kinsoku`, `w:overflowPunct`, `w:wordWrap`, and
+    /// compatibility mode.
+    fn paragraph_kinsoku(
+        &self,
+        props: &ParaProps,
+        run_script: Option<EastAsianScript>,
+    ) -> Option<Kinsoku> {
+        let flags = props.flags();
+        let break_words =
+            !flags.word_wrap && self.settings.mode_rules.breaks_words_when_word_wrap_off();
+        let sets = |script: EastAsianScript| {
+            let base = if flags.kinsoku {
+                Kinsoku::of(script)
+            } else {
+                Kinsoku::FREE
+            };
+            if flags.overflow_punct {
+                base
+            } else {
+                base.without_hanging()
+            }
+        };
+        let non_korean_mode = if break_words {
+            CharBreak::Any
+        } else {
+            CharBreak::CjkNonHangul
+        };
+        match (run_script, self.settings.east_asian_script) {
+            (Some(EastAsianScript::Korean), _) => break_words
+                .then(|| sets(EastAsianScript::Korean).with_char_break(CharBreak::FullWidth)),
+            (Some(script), _) => Some(sets(script).with_char_break(non_korean_mode)),
+            (None, Some(_)) => Some(Kinsoku::FREE.with_char_break(non_korean_mode)),
+            (None, None) => break_words.then(|| Kinsoku::FREE.with_char_break(CharBreak::Any)),
         }
     }
 
@@ -1226,6 +1265,9 @@ impl Layout<'_> {
                 run_face: None,
                 joins_before: false,
             }),
+        }
+        if props.snap_to_grid.unwrap_or(true) {
+            self.char_grid(pieces, &[]);
         }
     }
 
@@ -1334,9 +1376,11 @@ impl Layout<'_> {
         // The pieces before this index have the index of their run.
         let mut named = 0;
         let mut index = 0;
+        let mut off_grid = Vec::new();
         for (place, run) in paragraph.runs.iter().enumerate() {
             index = u32::try_from(place).unwrap_or(u32::MAX);
             let mut props = self.run_props(run, base_run);
+            record_off_grid(&mut off_grid, index, &props);
             automatic_color(&mut props, (behind, self.story_text_color()));
             self.drawn_effects(&mut props);
             features.add(&props, || run.content.iter().any(draws_text));
@@ -1420,6 +1464,7 @@ impl Layout<'_> {
         self.measure_pending(pending, &mut pieces);
         name_runs(&mut pieces, named, index);
         self.balance_spaces(&mut pieces);
+        self.char_grid(&mut pieces, &off_grid);
         place_in_paragraph(&mut pieces);
         pieces
     }
@@ -1916,10 +1961,11 @@ impl Layout<'_> {
             props.bold = Some(!props.bold.unwrap_or(false));
             props.bold_cs = Some(!props.bold_cs.unwrap_or(false));
         } else {
-            if let Some(style) = &run.style {
+            let (style, direct) = decisions::run_format(&self.context.quirks, run);
+            if let Some(style) = style {
                 props.apply(&self.styles.character(style));
             }
-            props.apply(&decisions::direct_props(&self.context.quirks, run));
+            props.apply(&direct);
         }
         props.math_script = props
             .math_script
@@ -2485,5 +2531,60 @@ mod tests {
         pending.join("g", &buffer, false);
         assert_eq!(pending.buffer_starts, [0, 4]);
         assert_eq!(pending.starts, [4]);
+    }
+
+    #[test]
+    fn run_snap_to_grid_controls_character_pitch_independently_of_paragraph_snap() {
+        let xml = format!(
+            concat!(
+                r#"<w:hdr xmlns:w="{W}"><w:p><w:pPr><w:snapToGrid w:val="0"/></w:pPr>"#,
+                r#"<w:r><w:t>a</w:t></w:r>"#,
+                r#"<w:r><w:rPr><w:snapToGrid w:val="0"/></w:rPr><w:t>a</w:t></w:r>"#,
+                r#"<w:r><w:rPr><w:snapToGrid w:val="1"/></w:rPr><w:t>a</w:t></w:r>"#,
+                r#"</w:p></w:hdr>"#,
+            ),
+            W = W
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let blocks = read_story(&mut PartReader::new(&doc), doc.root().unwrap());
+        let Some(Block::Paragraph(paragraph)) = blocks.first() else {
+            panic!("no paragraph");
+        };
+        let (styles, settings) = (Styles::default(), Settings::default());
+        let (theme, table) = (Theme::default(), FontTable::default());
+        let context = base_context(&styles, &settings);
+        let shaper = ShaperSettings::of(&settings, &context.quirks, context.device.dot_size());
+        let stories = context.for_stories();
+        let pitch = f_office_units::Length::from_points(2).unwrap();
+        let section = Section {
+            char_pitch: Some(pitch),
+            ..Section::default()
+        };
+        let sections = Sections::one(SectionLayout::plain(&section, blocks.len()));
+        let mut layout = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&Fake, &theme, &table, &shaper),
+        );
+        let pieces = layout.measure(
+            paragraph,
+            &RunProps::default(),
+            None,
+            &mut super::RunFeatures::default(),
+        );
+        let advances: Vec<f_office_units::Length> = pieces
+            .iter()
+            .filter_map(|piece| match piece {
+                Piece::Glyph(glyph) => Some(glyph.advance),
+                _ => None,
+            })
+            .collect();
+        // Run 0 (default) and run 2 (w:val="1") take half the character pitch even with
+        // w:pPr/w:snapToGrid=0; run 1 (w:rPr/w:snapToGrid=0) keeps its unpitched advance.
+        let [a0, a1, a2] = advances.as_slice() else {
+            panic!("expected 3 glyphs, got {}", advances.len());
+        };
+        assert_eq!(a0, a2);
+        assert_eq!(*a0 - *a1, pitch.div_toward_zero(2));
     }
 }

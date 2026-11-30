@@ -147,7 +147,8 @@ pub(super) struct RowMark {
     section_previous: Option<super::Previous>,
     table_chain: super::TableChain,
     markup_mark: super::markup::MarkupMark,
-    found: (usize, usize),
+    found: (usize, usize, usize),
+    body_floatings: usize,
     found_later: usize,
     bookmarks: usize,
     bookmark_numbers: usize,
@@ -696,10 +697,17 @@ impl Layout<'_> {
             number_context: _,
             hyphen_runs: _,
             table_number: _,
+            table_prev_style: _,
             cell_place: _,
             cell_top: _,
             cell_sides: _,
+            cell_prev_style: _,
+            cell_floatings: _,
+            cell_upward_earlier: _,
+            cell_upward_found: _,
+            story_earlier_wraps: _,
             cell_carried: _,
+            body_floatings: _,
             balance: _,
             endnote: _,
             // Changed in place while they are set: the fragment of a cell of a split row counts
@@ -863,6 +871,7 @@ impl Layout<'_> {
             table_chain: self.table_chain,
             markup_mark: self.comment_markup.mark(),
             found: self.output.found.counts(),
+            body_floatings: self.body_floatings,
             found_later: self.output.found_later.len(),
             bookmarks: self.output.found_bookmarks.count(),
             bookmark_numbers: self.output.found_numbers.count(),
@@ -887,6 +896,7 @@ impl Layout<'_> {
             table_chain,
             markup_mark,
             found,
+            body_floatings,
             found_later,
             bookmarks,
             bookmark_numbers,
@@ -906,6 +916,7 @@ impl Layout<'_> {
         self.table_chain = *table_chain;
         self.comment_markup.rewind(markup_mark);
         self.output.found.take_back(*found);
+        self.body_floatings = *body_floatings;
         self.output.found_later.truncate(*found_later);
         self.output.found_bookmarks.take_back(*bookmarks);
         self.output.found_numbers.take_back(*bookmark_numbers);

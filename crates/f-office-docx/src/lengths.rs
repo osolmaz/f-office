@@ -5,9 +5,9 @@
 //! that does not read means. A [`PartReader`] reads them, with a warning for a value that does
 //! not read.
 
+use f_office_units::Length;
 use f_office_units::measure::{decimal_thousandths, universal_measure};
 use f_office_units::scale::{HALF_POINTS_PER_POINT, THOUSANDTHS, TWIPS_PER_INCH, TWIPS_PER_POINT};
-use f_office_units::{Length, checked_div_round};
 use f_office_xml::NodeId;
 
 use crate::params::{MAX_FONT_SIZE, MAX_LINE_MULTIPLE};
@@ -83,16 +83,16 @@ pub(crate) fn twips(value: &str) -> Option<Length> {
 }
 
 /// Reads a line spacing (`w:line`, ECMA-376 Part 1, 17.3.1.33), in 240ths of a line for the
-/// rule `auto` and in twips otherwise: a whole number, a number with a fraction rounded to a
-/// whole number, such as the `331.2` that some files write, or a universal measure such as the
-/// `12.95pt` of a Strict document, in whole twips.
+/// rule `auto` and in twips otherwise: a whole number, a number with its fraction dropped toward
+/// zero, as Word reads it (such as `275.9999942779541` -> `275` and `360.9` -> `360`), or a
+/// universal measure such as the `12.95pt` of a Strict document, in whole twips.
 pub(crate) fn line(value: &str) -> Option<i64> {
     let trimmed = value.trim();
     if let Ok(whole) = trimmed.parse::<i64>() {
         return Some(whole);
     }
     decimal_thousandths(trimmed)
-        .and_then(|milli| checked_div_round(milli, THOUSANDTHS))
+        .map(|milli| milli / THOUSANDTHS)
         .or_else(|| Some(twips(trimmed)?.units() / Length::UNITS_PER_TWIP))
 }
 

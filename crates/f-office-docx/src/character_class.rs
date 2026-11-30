@@ -195,6 +195,19 @@ impl CharacterClass {
     }
 }
 
+/// Whether `ch` is a Hangul syllable or jamo (Jamo, Compatibility Jamo, Jamo Extended-A,
+/// Syllables, or Jamo Extended-B), which wraps at word boundaries when `w:wordWrap` is on.
+pub(crate) const fn is_hangul(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{A960}'..='\u{A97F}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{D7B0}'..='\u{D7FF}'
+    )
+}
+
 /// The characters above U+00FF that Windows code page 1252 has, in its bytes 0x80 to 0x9F, as
 /// the Unicode Consortium's mapping of the code page (`CP1252.TXT`) gives them.
 const CODE_PAGE_1252_ABOVE_LATIN_1: [char; 27] = [

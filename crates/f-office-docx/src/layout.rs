@@ -285,12 +285,34 @@ pub(super) struct Band {
     right: Length,
 }
 
+/// The wrap box or band of a paragraph- or line-anchored drawing whose wrap reaches above its
+/// anchor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UpwardShape {
+    Band(Band),
+    Square(floating::Square),
+}
+
+/// A paragraph- or line-anchored wrapped drawing whose wrap top reached above its anchor on an
+/// earlier pass: its page, its floating-drawing ordinal, its pinned vertical position `y`, and
+/// its wrap shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UpwardWrap {
+    page: usize,
+    ordinal: usize,
+    y: Length,
+    wrap: UpwardShape,
+}
+
 /// The wraps of floating drawings that are placed from a page or its margins, with the index
-/// of the page that each one lies on.
+/// of the page that each one lies on, plus paragraph- or line-anchored wraps that reach above
+/// their anchor.
 #[derive(Clone, Debug, Default)]
 pub struct PageWraps {
     bands: Vec<(usize, Band)>,
     squares: Vec<(usize, floating::Square)>,
+    /// Paragraph- or line-anchored wrapped drawings whose wrap reaches above their anchor.
+    upward: Vec<UpwardWrap>,
     /// The pages that the anchor paragraphs of the drawings of the bands and the squares do
     /// not come before.
     held: HeldPages,
@@ -307,21 +329,23 @@ struct HeldPages {
 }
 
 impl PageWraps {
-    /// The numbers of the bands and the squares found so far, which a mark keeps: a pass
-    /// only adds to them (`keep_wrap`).
-    fn counts(&self) -> (usize, usize) {
-        (self.bands.len(), self.squares.len())
+    /// The numbers of the bands, squares and upward wraps found so far, which a mark keeps: a
+    /// pass only adds to them (`keep_wrap` and upward-wrap recording).
+    fn counts(&self) -> (usize, usize, usize) {
+        (self.bands.len(), self.squares.len(), self.upward.len())
     }
 
-    /// Takes back the bands and the squares found after `counts`.
-    fn take_back(&mut self, (bands, squares): (usize, usize)) {
+    /// Takes back the bands, squares and upward wraps found after `counts`.
+    fn take_back(&mut self, (bands, squares, upward): (usize, usize, usize)) {
         self.bands.truncate(bands);
         self.squares.truncate(squares);
+        self.upward.truncate(upward);
     }
 
-    /// Whether no drawing placed from a page or its margins has a wrap.
+    /// Whether no drawing placed from a page or its margins, or reaching above its anchor, has a
+    /// wrap.
     pub fn is_empty(&self) -> bool {
-        self.bands.is_empty() && self.squares.is_empty()
+        self.bands.is_empty() && self.squares.is_empty() && self.upward.is_empty()
     }
 
     /// The wraps for the pass after one that started its pages with these wraps and found
@@ -334,16 +358,22 @@ impl PageWraps {
         let pages: Vec<usize> = found.pages().collect();
         let same_drawings =
             self.bands.len() == found.bands.len() && self.squares.len() == found.squares.len();
-        if !same_drawings || given == pages {
+        let early_moved = same_drawings && given != pages;
+        let upward_moved = self.upward != found.upward;
+        if !early_moved && !upward_moved {
             return None;
         }
         let mut next = found.clone();
-        let (bands, squares) = pages.split_at(self.bands.len());
-        let (given_bands, given_squares) = given.split_at(self.bands.len());
-        next.held = HeldPages {
-            bands: holds(&self.held.bands, given_bands, bands),
-            squares: holds(&self.held.squares, given_squares, squares),
-        };
+        if early_moved {
+            let (bands, squares) = pages.split_at(self.bands.len());
+            let (given_bands, given_squares) = given.split_at(self.bands.len());
+            next.held = HeldPages {
+                bands: holds(&self.held.bands, given_bands, bands),
+                squares: holds(&self.held.squares, given_squares, squares),
+            };
+        } else {
+            next.held = self.held.clone();
+        }
         Some(next)
     }
 
@@ -753,6 +783,26 @@ impl PlacedLine {
         match &mut self.text.turn {
             Some(turn) => turn.to.1 += dy,
             None => self.top += dy,
+        }
+    }
+
+    /// Moves the line `dx` right across the page: its column edges and clusters, or for a turned
+    /// line the place of its frame on the page.
+    pub(crate) fn move_right(&mut self, dx: Length) {
+        if dx == Length::ZERO {
+            return;
+        }
+        self.edge += dx;
+        self.column_left += dx;
+        self.column_origin += dx;
+        if let Some(turn) = &mut self.text.turn {
+            turn.to.0 += dx;
+        } else {
+            self.text.left += dx;
+            for cluster in &mut self.text.clusters {
+                cluster.left += dx;
+                cluster.right += dx;
+            }
         }
     }
 
@@ -1298,6 +1348,27 @@ pub struct Layout<'a> {
     /// a drawing anchored in it that wraps text lies on a target that keeps it inside the cell;
     /// `None` outside a cell.
     cell_sides: Option<(Length, Length)>,
+    /// While a table cell is laid out, the effective paragraph style ID of the paragraph
+    /// immediately before the cell in document stream order (the previous cell's last paragraph,
+    /// the previous row's end-of-row mark as the default style, or the paragraph before the table
+    /// for the first cell of its first row); `None` outside a cell.
+    cell_prev_style: Option<String>,
+    /// While a table is laid out, the effective paragraph style ID of the paragraph immediately
+    /// before the table (or the enclosing cell's predecessor style for a nested table at cell
+    /// top); `None` when none preceded it.
+    table_prev_style: Option<String>,
+    /// Number of wrapped paragraph- or line-anchored body floating drawings placed so far in this
+    /// pass, used to match upward-reaching wraps across passes.
+    body_floatings: usize,
+    /// Number of wrapped paragraph- or line-anchored floating drawings placed so far in the
+    /// current table cell.
+    cell_floatings: usize,
+    /// Upward-reaching wraps found on pass 1 of the current table cell, active on pass 2.
+    cell_upward_earlier: Vec<UpwardWrap>,
+    /// Upward-reaching wraps found during pass 1 of the current table cell.
+    cell_upward_found: Vec<UpwardWrap>,
+    /// Wraps found on pass 1 of a mode-15+ header or footer story, active on pass 2.
+    story_earlier_wraps: Option<Box<PageWraps>>,
     /// Whether a paragraph has been laid out, so that the next one is not the first of the
     /// document.
     started: bool,
@@ -1447,6 +1518,19 @@ struct Column {
     cell: Option<Rc<TableStyle>>,
 }
 
+impl Column {
+    /// A top-level page column starting at `left` with width `width`.
+    const fn page(left: Length, width: Length) -> Self {
+        Self {
+            left,
+            width,
+            within: Within::Page,
+            origin: left,
+            cell: None,
+        }
+    }
+}
+
 impl<'a> Layout<'a> {
     /// Makes the layout of a body with the sections `sections`, which reads `context` and
     /// makes its stories with `stories`. It starts in the first section.
@@ -1525,13 +1609,7 @@ impl<'a> Layout<'a> {
             line_floor: None,
             behind: Vec::new(),
             front: Vec::new(),
-            column: Column {
-                left,
-                width,
-                within: Within::Page,
-                origin: left,
-                cell: None,
-            },
+            column: Column::page(left, width),
             columns,
             column_index: 0,
             column_top: top,
@@ -1545,6 +1623,13 @@ impl<'a> Layout<'a> {
             cell_floor: None,
             cell_top: None,
             cell_sides: None,
+            cell_prev_style: None,
+            table_prev_style: None,
+            body_floatings: 0,
+            cell_floatings: 0,
+            cell_upward_earlier: Vec::new(),
+            cell_upward_found: Vec::new(),
+            story_earlier_wraps: None,
             started: false,
             after_break: false,
             alone_break: None,
@@ -1584,7 +1669,7 @@ impl<'a> Layout<'a> {
     pub fn run_with_wraps(mut self, body: &Body) -> Pass {
         self.body_part = std::rc::Rc::clone(&body.part);
         self.output.styled = Some(style_refs::Record::default());
-        if self.settings.side_margins == SideMargins::Mirrored {
+        if self.settings.side_margins != SideMargins::Section {
             // The first page takes the side margins of its side.
             let section = self.section_of(SectionIndex::FIRST);
             self.take_side_margins(&section);

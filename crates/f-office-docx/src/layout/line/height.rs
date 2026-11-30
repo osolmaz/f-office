@@ -454,7 +454,14 @@ impl Layout<'_> {
             text_height,
             baseline,
             text_bottom: reaching_below(
-                text_end(ascent, descent, rule, excess, baseline),
+                text_end(
+                    ascent,
+                    descent,
+                    rule,
+                    excess,
+                    baseline,
+                    self.object_alone_no_descent(line, rule),
+                ),
                 baseline,
                 (depth, Length::ZERO),
             ) + self.foot_border_room(mark.1),
@@ -1262,24 +1269,40 @@ impl Layout<'_> {
             .unwrap_or(Length::ZERO)
             .max(Length::ZERO)
     }
+    /// Whether a line's tall inline object stands alone without text or an underline that keeps
+    /// the font's descent below the baseline.
+    fn object_alone_no_descent(&self, line: &Line, rule: LineSpacing) -> bool {
+        let underlined = decisions::underlined_object_room(&self.context.quirks)
+            && self.tallest_object_underlined(line, rule);
+        !holds_glyph_besides_white_space(line) && !underlined
+    }
 }
 
 /// How far below the top of a line its text reaches, which must fit above the bottom margin.
 /// The extra space that multiple line spacing adds below the text may run into the margin.
 /// With automatic spacing, the text part is the single line, wherever the rounding puts the
-/// baseline in it. A line of exact height needs its whole height, whatever its font. Otherwise
-/// the text ends a descent below the baseline.
+/// baseline in it. A line of exact height needs its whole height, whatever its font. On a line
+/// sized by a tall inline object alone without text or an underline (`object_alone`), the
+/// object's bottom at `baseline` ends the line without font descent. Otherwise the text ends a
+/// descent below the baseline.
 pub(in crate::layout) fn text_end(
     ascent: Length,
     descent: Length,
     rule: LineSpacing,
     excess: Length,
     baseline: Length,
+    object_alone: bool,
 ) -> Length {
     match rule {
         LineSpacing::Auto(_) if excess == Length::ZERO => ascent + descent,
+        LineSpacing::Auto(_) if excess > Length::ZERO && object_alone => baseline,
         LineSpacing::AtLeast(h) if excess <= Length::ZERO && h <= ascent + descent => {
             ascent + descent
+        }
+        LineSpacing::AtLeast(h)
+            if excess > Length::ZERO && object_alone && h < ascent + descent + excess =>
+        {
+            baseline
         }
         LineSpacing::Exact(h) => h,
         _ => baseline + descent,

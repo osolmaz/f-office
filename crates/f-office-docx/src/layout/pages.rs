@@ -76,6 +76,7 @@ impl PartialEq for StoryInputs {
 fn margin_story(section: &Section) -> Section {
     Section {
         line_pitch: None,
+        char_pitch: None,
         columns: crate::body::Columns::default(),
         ..*section
     }
@@ -327,7 +328,7 @@ impl<'a> Layout<'a> {
 
     /// Lays out a separator of the footnotes from 0 with the story inputs `inputs`, as
     /// [`Self::story_from`] does.
-    pub(super) fn separator_from(&self, inputs: StoryInputs, separator: Separator) -> Layout<'a> {
+    pub(super) fn separator_from(&self, inputs: &StoryInputs, separator: Separator) -> Layout<'a> {
         let blocks = separator.blocks(&self.context.notes);
         self.story_from(inputs, blocks, (Length::ZERO, 0), note_separator(separator))
     }
@@ -586,7 +587,7 @@ impl<'a> Layout<'a> {
     ) -> Layout<'a> {
         let inputs = self.story_inputs(section);
         let key = story.kind.key();
-        let mut layout = self.story_from(inputs, blocks, (top, rest), story);
+        let mut layout = self.story_from(&inputs, blocks, (top, rest), story);
         if let Some(key) = key {
             let warnings = std::mem::take(&mut layout.output.warnings);
             self.output.join_story_warnings(key, warnings);
@@ -613,16 +614,68 @@ impl<'a> Layout<'a> {
         }
     }
 
+    /// Measures the total height of the endnote separator blocks (including the trailing space
+    /// after their last paragraph) on an endless page from 0, dropping the first paragraph's
+    /// space before when `drop_before` is set.
+    pub(super) fn measure_endnote_separator(&self, blocks: &[Block], drop_before: bool) -> Length {
+        let mut section = self.section;
+        section.line_numbers = None;
+        section.right_to_left = false;
+        section.top = Length::ZERO;
+        section.height = ENDLESS_STORY_HEIGHT;
+        section.bottom = Length::ZERO;
+        let mut layout = Layout::story(
+            (self.stories, self.stories),
+            &section,
+            blocks.len(),
+            self.shaper.fork(),
+            self.numbering
+                .with_counters(self.numbering.counters().clone()),
+        );
+        layout.output = PassOutput::for_story();
+        layout.after_break = drop_before;
+        layout.blocks(blocks);
+        let after = layout
+            .previous
+            .as_ref()
+            .map_or(Length::ZERO, |previous| previous.after);
+        layout.y + after
+    }
+
     /// Lays out blocks from `top`, with the height rest `rest` on the cursor, as a story of the
     /// kind and with the numbers of `story`, from the story inputs `inputs`: of this layout it
     /// reads only them, the context of its stories, the list definitions and the fonts. The
-    /// warnings and the font notes stay in the story's layout.
+    /// warnings and the font notes stay in the story's layout. For a multi-block header or footer
+    /// in compatibility mode 15+, runs a second pass when pass 1 finds upward-reaching or
+    /// page/margin-relative floating wraps so earlier paragraphs of the story wrap around them.
     fn story_from(
         &self,
-        inputs: StoryInputs,
+        inputs: &StoryInputs,
         blocks: &[Block],
         (top, rest): (Length, i64),
         story: Story,
+    ) -> Layout<'a> {
+        let mut layout = self.run_story_pass(inputs, blocks, (top, rest), story.clone(), None);
+        if blocks.len() > 1
+            && layout.is_header_or_footer_story()
+            && layout.uses_modern_floating_layout()
+            && !layout.output.found.is_empty()
+        {
+            let found = std::mem::take(&mut layout.output.found);
+            return self.run_story_pass(inputs, blocks, (top, rest), story, Some(found));
+        }
+        layout
+    }
+
+    /// Runs one layout pass of a story with `inputs`, pre-loading `earlier` wraps when running
+    /// the second pass of a mode-15+ header or footer.
+    fn run_story_pass(
+        &self,
+        inputs: &StoryInputs,
+        blocks: &[Block],
+        (top, rest): (Length, i64),
+        story: Story,
+        earlier: Option<super::PageWraps>,
     ) -> Layout<'a> {
         let StoryInputs {
             mut section,
@@ -630,7 +683,7 @@ impl<'a> Layout<'a> {
             notes,
             counters,
             style_page,
-        } = inputs;
+        } = inputs.clone();
         // Only body lines have line numbers.
         section.line_numbers = None;
         // The rule for a table in a right-to-left section is the body's.
@@ -665,6 +718,19 @@ impl<'a> Layout<'a> {
         layout.page = Some(page);
         layout.story_notes = notes;
         layout.style_page = style_page;
+        if let Some(earlier) = earlier {
+            layout
+                .squares
+                .extend(earlier.squares.iter().map(|(_, s)| s.clone()));
+            layout.bands.extend(earlier.bands.iter().map(|(_, b)| *b));
+            for upward in &earlier.upward {
+                match &upward.wrap {
+                    super::UpwardShape::Band(b) => layout.bands.push(*b),
+                    super::UpwardShape::Square(s) => layout.squares.push(s.clone()),
+                }
+            }
+            layout.story_earlier_wraps = Some(Box::new(earlier));
+        }
         layout.blocks(blocks);
         layout
     }
@@ -717,6 +783,19 @@ impl<'a> Layout<'a> {
                 .filter(|(page, _)| *page == index)
                 .map(|(_, b)| *b),
         );
+        for upward in self
+            .context
+            .earlier
+            .wraps
+            .upward
+            .iter()
+            .filter(|u| u.page == index)
+        {
+            match &upward.wrap {
+                super::UpwardShape::Band(b) => bands.push(*b),
+                super::UpwardShape::Square(s) => squares.push(s.clone()),
+            }
+        }
         self.squares = squares;
         self.bands = bands;
     }
@@ -799,7 +878,7 @@ impl<'a> Layout<'a> {
             self.adopt(index);
             // A continuous section started on the page before, so this page is not its first.
             self.section_title_page = None;
-        } else if self.settings.side_margins == crate::styles::SideMargins::Mirrored {
+        } else if self.settings.side_margins != crate::styles::SideMargins::Section {
             // The new page takes the side margins of its side.
             let section = self.section_of(self.section_index);
             self.take_side_margins(&section);

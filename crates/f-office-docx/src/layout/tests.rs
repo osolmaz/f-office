@@ -219,16 +219,19 @@ fn a_list_label_keeps_its_size_under_a_mark_with_rtl() {
 #[test]
 fn the_list_label_of_a_right_to_left_paragraph_takes_the_complex_script_size() {
     use super::testing::{find, lay_out_with_numbering, marked};
-    let level = |id: u32, half_points: u32| {
+    let abstract_num = |id: u32, half_points: u32| {
         format!(
-            r#"<w:abstractNum w:abstractNumId="{id}"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1-"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr><w:rPr><w:sz w:val="20"/><w:szCs w:val="{half_points}"/></w:rPr></w:lvl></w:abstractNum><w:num w:numId="{id}"><w:abstractNumId w:val="{id}"/></w:num>"#
+            r#"<w:abstractNum w:abstractNumId="{id}"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1-"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr><w:rPr><w:sz w:val="20"/><w:szCs w:val="{half_points}"/></w:rPr></w:lvl></w:abstractNum>"#
         )
     };
+    let num = |id: u32| format!(r#"<w:num w:numId="{id}"><w:abstractNumId w:val="{id}"/></w:num>"#);
     let numbering = format!(
-        r#"<w:numbering xmlns:w="{}">{}{}</w:numbering>"#,
+        r#"<w:numbering xmlns:w="{}">{}{}{}{}</w:numbering>"#,
         crate::ns::W,
-        level(1, 40),
-        level(2, 20)
+        abstract_num(1, 40),
+        abstract_num(2, 20),
+        num(1),
+        num(2),
     );
     let baseline = |list: u32, direction: &str| {
         let item = marked(
@@ -1638,25 +1641,69 @@ fn text_ends() {
     let none = Length::ZERO;
     // With automatic spacing the text is the single line, wherever the baseline is.
     assert_eq!(
-        text_end(u(80), u(20), LineSpacing::Auto(276), none, u(81)),
+        text_end(u(80), u(20), LineSpacing::Auto(276), none, u(81), false),
         u(100)
     );
-    // Under a taller object the text ends a descent below the baseline.
+    // Under a taller object with text, the text ends a descent below the baseline.
     assert_eq!(
-        text_end(u(80), u(20), LineSpacing::Auto(240), u(200), u(300)),
+        text_end(u(80), u(20), LineSpacing::Auto(240), u(200), u(300), false),
         u(320)
     );
     // A line of exact height needs its whole height: also when the font reaches below the
     // line, and also when its text ends above the line's bottom.
     let exact = LineSpacing::Exact(u(60));
-    assert_eq!(text_end(u(80), u(20), exact, none, u(40)), u(60));
-    assert_eq!(text_end(u(40), u(30), exact, none, u(48)), u(60));
-    assert_eq!(text_end(u(40), u(8), exact, none, u(48)), u(60));
+    assert_eq!(text_end(u(80), u(20), exact, none, u(40), false), u(60));
+    assert_eq!(text_end(u(40), u(30), exact, none, u(48), false), u(60));
+    assert_eq!(text_end(u(40), u(8), exact, none, u(48), false), u(60));
     // A minimum below the single line leaves a single line, and one above it puts the extra
     // space above the text.
     let at_least = |h: i64| LineSpacing::AtLeast(u(h));
-    assert_eq!(text_end(u(80), u(20), at_least(60), none, u(81)), u(100));
-    assert_eq!(text_end(u(80), u(20), at_least(130), none, u(110)), u(130));
+    assert_eq!(
+        text_end(u(80), u(20), at_least(60), none, u(81), false),
+        u(100)
+    );
+    assert_eq!(
+        text_end(u(80), u(20), at_least(130), none, u(110), false),
+        u(130)
+    );
+}
+
+#[test]
+fn text_ends_for_object_alone() {
+    let u = Length::from_units;
+    // A tall inline object standing alone without text or underline ends at the baseline without
+    // font descent, under both automatic spacing and a smaller at-least minimum; a minimum
+    // larger than the object keeps its full minimum height.
+    assert_eq!(
+        text_end(u(80), u(20), LineSpacing::Auto(240), u(200), u(300), true),
+        u(300)
+    );
+    assert_eq!(
+        text_end(u(80), u(20), LineSpacing::Auto(360), u(200), u(300), true),
+        u(300)
+    );
+    assert_eq!(
+        text_end(
+            u(80),
+            u(20),
+            LineSpacing::AtLeast(u(150)),
+            u(200),
+            u(300),
+            true
+        ),
+        u(300)
+    );
+    assert_eq!(
+        text_end(
+            u(80),
+            u(20),
+            LineSpacing::AtLeast(u(350)),
+            u(200),
+            u(330),
+            true
+        ),
+        u(350)
+    );
 }
 
 #[test]
@@ -2120,18 +2167,55 @@ fn inner_blank_halves_give_up_the_overrun_and_a_last_closing_mark_keeps_its_half
     let u = Length::from_units;
     // Two inner halves, after the first two marks; the last mark ends the line.
     assert_eq!(
-        compressed_marks(&line("永、永、永、"), u(-20)),
+        compressed_marks(&line("永、永、永、"), u(-20), MarkSides::BlankHalf),
         Some(u(-10))
     );
     // The shares round toward the larger shrink, so that the line fits.
     assert_eq!(
-        compressed_marks(&line("永、永、永、"), u(-21)),
+        compressed_marks(&line("永、永、永、"), u(-21), MarkSides::BlankHalf),
         Some(u(-11))
     );
     // An opening mark's blank half lies before it.
-    assert_eq!(compressed_marks(&line("永「永、永"), u(-20)), Some(u(-10)));
-    assert_eq!(compressed_marks(&line("永、永、永、"), u(5)), None);
-    assert_eq!(compressed_marks(&line("永永永"), u(-20)), None);
+    assert_eq!(
+        compressed_marks(&line("永「永、永"), u(-20), MarkSides::BlankHalf),
+        Some(u(-10))
+    );
+    assert_eq!(
+        compressed_marks(&line("永、永、永、"), u(5), MarkSides::BlankHalf),
+        None
+    );
+    assert_eq!(
+        compressed_marks(&line("永永永"), u(-20), MarkSides::BlankHalf),
+        None
+    );
+}
+
+#[test]
+fn japanese_middle_dot_counts_and_splits_shrink_only_for_japanese() {
+    let u = Length::from_units;
+    let jp_dot = line_of("所属・役職");
+    assert_eq!(
+        compressed_marks(&jp_dot, u(-20), MarkSides::Japanese),
+        Some(u(-20))
+    );
+    assert_eq!(
+        compressed_marks(&jp_dot, u(-20), MarkSides::BlankHalf),
+        None
+    );
+    assert_eq!(compressed_marks(&jp_dot, u(-20), MarkSides::Centered), None);
+    assert_eq!(
+        (0..jp_dot.placed.len())
+            .map(|index| inner_mark_shrink_before(&jp_dot, index, u(-10), MarkSides::Japanese))
+            .collect::<Vec<_>>(),
+        [u(0), u(0), u(-5), u(-5), u(0)]
+    );
+    let jp_comma = line_of("所属、役職");
+    assert_eq!(
+        (0..jp_comma.placed.len())
+            .map(|index| inner_mark_shrink_before(&jp_comma, index, u(-10), MarkSides::Japanese))
+            .collect::<Vec<_>>(),
+        [u(0), u(0), u(0), u(-10), u(0)]
+    );
 }
 
 #[test]
@@ -2485,4 +2569,70 @@ fn wrapped_floating_overflowing_body_bottom_pushes_anchor_paragraph_to_next_page
     assert_eq!(find(&unwrapped, 'A').0, 0);
     let old_mode = lay_out(&(filler + &anchor(0, sq)), NORMAL, Some(14));
     assert_eq!(find(&old_mode, 'A').0, 0);
+}
+
+#[test]
+fn hanging_indent_first_line_beside_left_drawing_keeps_first_start_before_mode_15() {
+    use super::testing::{NORMAL, find, lay_out};
+    use crate::ns::{A, WP, WPS};
+    // 1-inch square wrap at left edge of column (914400 EMU = 72 pt, distR = 0).
+    let body = format!(
+        concat!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr>"#,
+            r#"<w:r><w:drawing><wp:anchor xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">"#,
+            r#"<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>"#,
+            r#"<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>"#,
+            r#"<wp:extent cx="914400" cy="914400"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#,
+            r#"<wp:wrapSquare wrapText="bothSides"/><wp:docPr id="1" name="B"/>"#,
+            r#"<a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>"#,
+            r#"</wp:anchor></w:drawing></w:r><w:r><w:t>A</w:t></w:r></w:p>"#,
+            // left=720 (36 pt), hanging=240 (12 pt) -> first_start = 480 twips (24 pt = 100 dots at 300 dpi).
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/><w:ind w:left="720" w:hanging="240"/></w:pPr><w:r><w:t>H</w:t><w:tab/><w:t>T</w:t></w:r></w:p>"#,
+        ),
+        WP = WP,
+        A = A,
+        WPS = WPS,
+    );
+    let m15 = lay_out(&body, NORMAL, Some(15));
+    let m14 = lay_out(&body, NORMAL, Some(14));
+    let units = |twips: i64| Length::from_twips(twips).unwrap().units();
+    // Mode 14 shifts the hanging-indent first line right by first_start (480 twips)
+    // and shifts its hanging tab stop to wrap_edge + left (720 twips past wrap_edge).
+    assert_eq!(find(&m14, 'H').1 - find(&m15, 'H').1, units(480));
+    assert_eq!(find(&m14, 'T').1 - find(&m15, 'H').1, units(720));
+}
+
+#[test]
+fn keep_lines_paragraph_before_mode_15_shifts_to_wrap_top_when_line_overlaps_it() {
+    use super::testing::{NORMAL, find, lay_out};
+    use crate::ns::{A, WP, WPS};
+    // Anchor line is 240 twips (12 pt); box starts 18 pt (228600 EMU) below anchor top, i.e.,
+    // 6 pt below the second paragraph's natural top (12 pt).
+    let make = |keep: &str| {
+        format!(
+            concat!(
+                r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr>"#,
+                r#"<w:r><w:drawing><wp:anchor xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">"#,
+                r#"<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>"#,
+                r#"<wp:positionV relativeFrom="paragraph"><wp:posOffset>228600</wp:posOffset></wp:positionV>"#,
+                r#"<wp:extent cx="914400" cy="914400"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#,
+                r#"<wp:wrapSquare wrapText="bothSides"/><wp:docPr id="1" name="B"/>"#,
+                r#"<a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>"#,
+                r#"</wp:anchor></w:drawing></w:r><w:r><w:t>A</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr>{keep}<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#,
+            ),
+            WP = WP,
+            A = A,
+            WPS = WPS,
+            keep = keep,
+        )
+    };
+    let dots = |twips: i64| twips * 300 / 1440;
+    let m14_keep = lay_out(&make("<w:keepLines/>"), NORMAL, Some(14));
+    let m14_plain = lay_out(&make(""), NORMAL, Some(14));
+    let m15_keep = lay_out(&make("<w:keepLines/>"), NORMAL, Some(15));
+    // Mode 14 with keepLines moves B down by 6 pt (120 twips = 25 dots at 300 dpi) to the wrap top.
+    assert_eq!(find(&m14_keep, 'B').2 - find(&m14_plain, 'B').2, dots(120));
+    // Mode 15 with keepLines does not move B.
+    assert_eq!(find(&m15_keep, 'B').2, find(&m14_plain, 'B').2);
 }

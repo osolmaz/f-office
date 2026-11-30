@@ -1,0 +1,67 @@
+import {
+  fixedValue,
+  type CommandId,
+  type FontMode,
+} from "@f-office/docs/chrome";
+import type { Theme } from "./theme.js";
+
+/** Dialogs opened from the menu bar. */
+export type DialogKind = "shortcuts" | "about" | "advanced";
+
+/** Currently visible dialog: a menu dialog, or a file-open error message. */
+export type ShownDialog = DialogKind | { readonly problem: string };
+
+/** Document and UI chrome state exposed by {@link useDocs}. */
+export type ChromeState = {
+  readonly name: string | null;
+  readonly note: string | null;
+  readonly selected: boolean;
+  readonly outline: boolean;
+  readonly zoom: string;
+  readonly zoomSteps: readonly number[];
+  readonly page: number;
+  readonly pageCount: number;
+  readonly theme: Theme;
+  readonly fonts: FontMode;
+  /** Whether the browser supports reading locally installed fonts. */
+  readonly installedFonts: boolean;
+};
+
+/** Actions exposed by {@link useDocs} for menus, toolbars, and custom headers. */
+export type ChromeCalls = {
+  /** Runs a command from the shared command table. */
+  readonly run: (id: CommandId) => void;
+  readonly setOutline: (open: boolean) => void;
+  readonly setZoom: (value: string) => void;
+  readonly setTheme: (theme: Theme) => void;
+  /** Switches between open fonts and locally installed fonts. */
+  readonly setFonts: (mode: FontMode) => void;
+  /** Returns keyboard focus to the document pages. */
+  readonly focusPages: () => void;
+};
+
+/** Option in the zoom select and zoom menu. */
+export type ZoomOption = { readonly value: string; readonly label: string };
+
+function percent(factor: number): string {
+  return `${String(Math.round(factor * 100))}%`;
+}
+
+/** Zoom menu options: fit modes, discrete steps, and any intermediate pinch zoom factor. */
+export function zoomOptions(
+  steps: readonly number[],
+  value: string,
+): ZoomOption[] {
+  const options = [
+    { value: "fit-width", label: "Fit width" },
+    { value: "fit-page", label: "Fit page" },
+    ...steps.map((step) => ({ value: fixedValue(step), label: percent(step) })),
+  ];
+  if (value.startsWith("fixed:") && !options.some((o) => o.value === value)) {
+    options.push({
+      value,
+      label: percent(Number(value.slice("fixed:".length))),
+    });
+  }
+  return options;
+}

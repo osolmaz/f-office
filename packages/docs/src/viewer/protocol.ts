@@ -1,0 +1,267 @@
+import { z } from "zod";
+
+/** A box in CSS pixels of the scroll area. */
+export const rectSchema = z.object({
+  left: z.number(),
+  top: z.number(),
+  width: z.number(),
+  height: z.number(),
+});
+export type Rect = z.infer<typeof rectSchema>;
+
+/** A page point at the viewport's top left corner: the page counted from 0, and the point in
+ * points from the page's top left corner. */
+export const placeSchema = z.object({
+  page: z.number().int(),
+  x: z.number(),
+  y: z.number(),
+});
+export type Place = z.infer<typeof placeSchema>;
+
+/** The zoom kinds of the viewer core. */
+export const zoomKindSchema = z.enum(["fixed", "fit-width", "fit-page"]);
+export type ZoomKind = z.infer<typeof zoomKindSchema>;
+
+/** What the reader sees of the open document: the zoom kind, the zoom factor, and the place,
+ * which stay right at another viewport's size. */
+export const viewSchema = z.object({
+  zoom: zoomKindSchema,
+  factor: z.number(),
+  place: placeSchema.nullable(),
+});
+export type View = z.infer<typeof viewSchema>;
+
+/** One placed highlight box emitted by `f-office-docs` for a page near the viewport. */
+export const shownHighlightSchema = rectSchema.extend({
+  id: z.string().nullable(),
+  kind: z.string(),
+  color: z.string().nullable(),
+});
+export type ShownHighlight = z.infer<typeof shownHighlightSchema>;
+
+/** Caller-supplied highlight item in typographic points (1/72 in) from page top-left. */
+export type HighlightItem = {
+  readonly id?: string;
+  readonly page: number;
+  readonly rects: readonly Rect[];
+  readonly kind?: string;
+  readonly color?: string;
+};
+
+/** Vertical alignment when scrolling a page or rectangle into the viewport. */
+export type ScrollBlock = "start" | "center" | "nearest";
+
+/** What the viewer shows now, as the viewer core's frame gives it. */
+export const frameSchema = z.object({
+  area: z.tuple([z.number(), z.number()]),
+  scroll: z.tuple([z.number(), z.number()]),
+  zoom: z.number(),
+  currentPage: z.number().int(),
+  /** The index in the outline of the heading at the viewport's top, or null above the first. */
+  currentHeading: z.number().int().nullable(),
+  pageCount: z.number().int(),
+  pages: z.array(
+    rectSchema.extend({
+      index: z.number().int(),
+      drawn: z.number().int().nullable(),
+    }),
+  ),
+  draw: z.array(z.object({ page: z.number().int(), dpi: z.number().int() })),
+  drop: z.array(z.number().int()),
+  selection: z.array(rectSchema),
+  selectionEnds: z.tuple([rectSchema.nullable(), rectSchema.nullable()]),
+  matches: z.array(z.array(rectSchema)),
+  currentMatch: z.number().int().nullable(),
+  highlights: z.array(shownHighlightSchema).default([]),
+  place: placeSchema.nullable(),
+  needsDictionaries: z.boolean(),
+});
+export type Frame = z.infer<typeof frameSchema>;
+
+/** A font that a document's text asks for, and the families that the target tries for it. */
+export const fontNeedSchema = z.object({
+  family: z.string().nullable(),
+  tried: z.array(z.string()),
+});
+export type FontNeed = z.infer<typeof fontNeedSchema>;
+
+export const fontNeedsSchema = z.array(fontNeedSchema);
+
+/** A heading of the outline. */
+export const outlineEntrySchema = z.object({
+  level: z.number().int(),
+  text: z.string(),
+  page: z.number().int(),
+});
+export type OutlineEntry = z.infer<typeof outlineEntrySchema>;
+
+/** A paragraph of a page's reading text: its text and its outline level, from 0 for the top
+ * level, or null for a paragraph that is no heading. */
+export const readingParagraphSchema = z.object({
+  text: z.string(),
+  level: z.number().int().nullable(),
+});
+export type ReadingParagraph = z.infer<typeof readingParagraphSchema>;
+
+export const readingTextSchema = z.array(readingParagraphSchema);
+
+/** Where a hyperlink goes: an address outside the document, or a bookmark of it. */
+export const linkTargetSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("external"), address: z.string() }),
+  z.object({ kind: z.literal("bookmark"), name: z.string() }),
+]);
+export type LinkTarget = z.infer<typeof linkTargetSchema>;
+
+/** A hyperlink of the text, with where it goes and its tooltip, or null away from a link. */
+export const linkSchema = z
+  .object({ target: linkTargetSchema, tooltip: z.string().nullable() })
+  .nullable();
+export type Link = NonNullable<z.infer<typeof linkSchema>>;
+
+/** A hyperlink of a page: where it goes, its tooltip, the text that shows it, and the boxes of
+ * that text on the page, as shares of the page's width and height. */
+export const pageLinkSchema = z.object({
+  target: linkTargetSchema,
+  tooltip: z.string().nullable(),
+  text: z.string(),
+  boxes: z.array(rectSchema),
+});
+export type PageLink = z.infer<typeof pageLinkSchema>;
+
+export const pageLinksSchema = z.array(pageLinkSchema);
+
+/** What a right-click on a page asks a context menu for: the point of the window in CSS
+ * pixels, the hyperlink under it, and whether text is selected. */
+export type MenuRequest = {
+  x: number;
+  y: number;
+  link: Link | null;
+  selected: boolean;
+};
+
+/** What the engine says of a document that it opened. */
+export const openedSchema = z.object({
+  pageCount: z.number().int(),
+  outline: z.array(outlineEntrySchema),
+  zoomSteps: z.array(z.number()),
+  /** The smallest zoom, below the first step, which a fitted zoom and a pinch reach. */
+  smallestZoom: z.number(),
+});
+export type Opened = z.infer<typeof openedSchema>;
+
+/** A point of the viewport in CSS pixels, around which a zoom keeps the document still. */
+export type Anchor = readonly [number, number];
+
+/** Where a press landed: on a drawn page, in the gap around the pages, or on a scroll bar. */
+export type HitKind =
+  "page" | "gap" | "scroll-bar" | "start-handle" | "end-handle";
+
+/** The kind of pointer of a press. */
+export type PointerKind = "mouse" | "pen" | "touch";
+
+/** A raw event of the pointer, for the core's input state, each time in milliseconds. */
+export type PointerInput =
+  | {
+      kind: "down";
+      at: Anchor;
+      primary: boolean;
+      pointer: PointerKind;
+      shift: boolean;
+      time: number;
+      hit: HitKind;
+    }
+  | { kind: "move"; at: Anchor; time: number }
+  | { kind: "up"; at: Anchor; time: number }
+  | { kind: "cancel" }
+  | { kind: "blur" };
+
+/** What a pointer event did: whether the selection or the scroll changed, and whether it
+ * ended a press of the viewer. */
+export const handledSchema = z.object({
+  changed: z.boolean(),
+  ended: z.boolean(),
+});
+
+/** A message from the element to the worker. */
+export type ToWorker =
+  | {
+      kind: "init";
+      module: string;
+      wasm: string | null;
+      dictionaries: string;
+    }
+  | { kind: "needs"; docx: ArrayBuffer | Blob; target: string | null }
+  | { kind: "open"; fonts: ArrayBuffer[] }
+  | { kind: "close" }
+  | { kind: "resize"; width: number; height: number; ratio: number }
+  | { kind: "scroll"; left: number; top: number }
+  | { kind: "page"; index: number }
+  | { kind: "heading"; index: number }
+  | ({ kind: "place" } & Place)
+  | {
+      kind: "zoom";
+      zoom: ZoomKind;
+      factor: number;
+      anchor: Anchor | null;
+    }
+  | { kind: "step"; inward: boolean; anchor: Anchor | null }
+  | { kind: "gesture"; factor: number; anchor: Anchor | null }
+  | { kind: "gesture-end" }
+  | { kind: "pointer"; input: PointerInput }
+  | { kind: "select-all" }
+  | { kind: "clear-selection" }
+  | { kind: "hover"; at: Anchor }
+  | { kind: "bookmark"; name: string }
+  | { kind: "find"; query: string }
+  | { kind: "find-step"; forward: boolean }
+  | { kind: "read"; page: number }
+  | { kind: "pdf" }
+  | { kind: "print-copies"; pages: number; limit?: number }
+  | { kind: "highlights"; items: readonly HighlightItem[] }
+  | { kind: "clear-highlights"; highlightKind?: string }
+  | {
+      kind: "scroll-rect";
+      page: number;
+      rect?: Rect;
+      block?: ScrollBlock;
+    };
+
+/** A message from the worker to the element. */
+export type FromWorker =
+  | { kind: "ready" }
+  | { kind: "needs"; needs: FontNeed[] }
+  | ({ kind: "opened"; fontsSkipped: number; memoryBytes?: number } & Opened)
+  | { kind: "closed"; memoryBytes: number }
+  | { kind: "frame"; frame: Frame }
+  | { kind: "selected"; text: string }
+  | { kind: "over-text"; over: boolean; link: Link | null }
+  | {
+      kind: "reading";
+      page: number;
+      paragraphs: ReadingParagraph[];
+      links: PageLink[];
+    }
+  | { kind: "pdf"; bytes: ArrayBuffer }
+  | {
+      kind: "print-copy";
+      page: number;
+      dpi: number;
+      width: number;
+      height: number;
+      blob: Blob;
+    }
+  | {
+      kind: "drawing";
+      page: number;
+      dpi: number;
+      width: number;
+      height: number;
+      pixels?: ArrayBuffer;
+      bitmap?: ImageBitmap;
+    }
+  | { kind: "error"; message: string };
+
+/** The message of an error, whatever was thrown. */
+export function reason(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

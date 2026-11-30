@@ -715,11 +715,15 @@ pub(in crate::layout) fn outline_stroke_room<T>(quirks: &Quirks, shape: T) -> Op
     }
 }
 
-/// The run's direct properties for layout ([`Run::direct_props`]): a computed field's value and
-/// a check box take the format of the field's code run where the target says so
-/// (`ComputedFieldFormat::CodeRun`), and a page number or page count drops its underline,
-/// strikethrough and highlight where it says so (`ComputedFieldDecorations::Dropped`).
-pub(in crate::layout) fn direct_props<'r>(quirks: &Quirks, run: &'r Run) -> Cow<'r, RunProps> {
+/// The run's character style and direct properties for layout ([`Run::character_style`],
+/// [`Run::direct_props`]): a computed field's value and a check box take the format of the
+/// field's code run where the target says so (`ComputedFieldFormat::CodeRun`), and a page number
+/// or page count drops its underline, strikethrough and highlight where it says so
+/// (`ComputedFieldDecorations::Dropped`).
+pub(in crate::layout) fn run_format<'r>(
+    quirks: &Quirks,
+    run: &'r Run,
+) -> (Option<&'r str>, Cow<'r, RunProps>) {
     // quirk: ComputedFieldFormat::CodeRun (src/quirks.rs)
     let code_format = match quirks.computed_field_format {
         ComputedFieldFormat::ResultRun => false,
@@ -730,7 +734,10 @@ pub(in crate::layout) fn direct_props<'r>(quirks: &Quirks, run: &'r Run) -> Cow<
         ComputedFieldDecorations::Drawn => true,
         ComputedFieldDecorations::Dropped => false,
     };
-    run.direct_props(code_format, page_decorations)
+    (
+        run.character_style(code_format),
+        run.direct_props(code_format, page_decorations),
+    )
 }
 
 /// What the shape of a table takes from the target: how its first cell sets its grid, how wide

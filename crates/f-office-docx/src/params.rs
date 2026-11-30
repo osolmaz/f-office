@@ -78,6 +78,14 @@ pub const LIGATURE_MODE: CompatibilityMode = CompatibilityMode::Mode14;
 /// - status: measured
 pub const JOINED_SPACE_MODE: CompatibilityMode = CompatibilityMode::Mode14;
 
+/// The compatibility mode of Word 2010, from which `w:wordWrap` set off breaks inside words.
+/// Before it, and in a document that names no mode, words stay whole at spaces even when
+/// `w:wordWrap` is off.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const WORD_WRAP_MODE: CompatibilityMode = CompatibilityMode::Mode14;
+
 /// The compatibility mode of Word 2013, from which the text after a tab to a right, center or
 /// decimal stop at or past the line's end ends at most at its limit where the target's quirk
 /// `AlignedTabOverrun` says so. Before it, and in a document that names no mode, such text keeps
@@ -96,6 +104,16 @@ pub const ALIGNED_TAB_PAST_END_MODE: CompatibilityMode = CompatibilityMode::Mode
 /// - unit: compatibility mode
 /// - status: measured
 pub const LEFT_STOP_PAST_END_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
+/// The compatibility mode of Word 2013, from which default tab stops at negative horizontal
+/// offsets (`from < 0`, e.g. under a negative left or first-line indent) compute `(from / step) *
+/// step` truncated toward zero without adding one step, so exact negative multiples yield zero
+/// advance. Before it, and in a document that names no mode, default stops use Euclidean floor
+/// division plus one step so every default tab advances strictly past `from`.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const NEGATIVE_DEFAULT_TAB_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 
 /// The compatibility mode of Word 2013, from which a paragraph that starts with page breaks
 /// and holds more after them starts its first line after the first of the breaks, where the

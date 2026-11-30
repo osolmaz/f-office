@@ -1817,7 +1817,7 @@ fn reads_the_anchors_and_the_alignments_of_a_frame() {
     );
     let inside = reader.enumeration(node, "x", X_ALIGN);
     assert_eq!(inside, Some(XAlign::Inside));
-    assert_eq!(inside.map(XAlign::align), Some(Align::Start));
+    assert_eq!(inside.map(XAlign::align), Some(Align::Inside));
     assert_eq!(reader.enumeration(node, "y", Y_ALIGN), Some(YAlign::Inline));
     assert_eq!(
         reader.enumeration(node, "z", Y_ALIGN),
@@ -1828,7 +1828,7 @@ fn reads_the_anchors_and_the_alignments_of_a_frame() {
         .iter()
         .map(|(_, _, value, _)| *value)
         .collect();
-    assert_eq!(unsupported, ["inside", "outside"]);
+    assert_eq!(unsupported, ["outside"]);
     assert_eq!(reader.invalid_values().len(), 1);
 }
 

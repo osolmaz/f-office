@@ -2419,6 +2419,127 @@ fn gives_a_page_number_the_color_of_its_size_and_no_decorations_where_the_target
     assert_eq!(shown(" PAGE ", kept.0, kept.1), (Some(gray), true));
 }
 
+#[test]
+fn gives_a_styleref_field_the_code_run_format_without_merge_format() {
+    let props_of = |code: &str, code_rpr: &str, res_rpr: &str| {
+        let xml = format!(
+            concat!(
+                r#"<w:p><w:r>{code_rpr}<w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r>{code_rpr}<w:instrText xml:space="preserve">{code}</w:instrText></w:r>"#,
+                r#"<w:r>{code_rpr}<w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r>{res_rpr}<w:t>old</w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+            code_rpr = code_rpr,
+            res_rpr = res_rpr,
+            code = code,
+        );
+        let body = body(&xml);
+        let Block::Paragraph(p) = &body.blocks[0] else {
+            panic!("not a paragraph");
+        };
+        let run = p
+            .runs
+            .iter()
+            .find(|r| r.content.iter().any(|c| matches!(c, Content::StyleRef(_))))
+            .unwrap();
+        let props = run.direct_props(true, false);
+        (props.bold, props.size)
+    };
+    let bold12 = r#"<w:rPr><w:b/><w:sz w:val="24"/></w:rPr>"#;
+    let bold = "<w:rPr><w:b/></w:rPr>";
+    assert_eq!(
+        (
+            props_of(r" STYLEREF RefOne \* CHARFORMAT ", "", bold),
+            props_of(" STYLEREF RefOne ", "", bold),
+            props_of(r" STYLEREF RefOne \* MERGEFORMAT ", "", bold),
+            props_of(r" STYLEREF RefOne \* CHARFORMAT ", bold12, ""),
+            props_of(" STYLEREF RefOne ", bold12, ""),
+            props_of(r" STYLEREF RefOne \* MERGEFORMAT ", bold12, ""),
+        ),
+        (
+            (None, None),
+            (None, None),
+            (Some(true), None),
+            (Some(true), Some(24)),
+            (Some(true), Some(24)),
+            (None, None),
+        )
+    );
+}
+
+#[test]
+fn style_ref_edge_cases_split_code_lock_and_character_style() {
+    let read_run = |xml: &str| {
+        let story = body(&format!("<w:p>{xml}</w:p>"));
+        let Block::Paragraph(para) = &story.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        para.runs
+            .iter()
+            .find(|r| {
+                r.content
+                    .iter()
+                    .any(|c| matches!(c, Content::StyleRef(_) | Content::Text(_)))
+            })
+            .cloned()
+            .expect("result run")
+    };
+
+    // Split instruction runs: leading whitespace run is plain, keyword run is bold 12 pt.
+    let split = read_run(concat!(
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText xml:space="preserve"> </w:instrText></w:r>"#,
+        r#"<w:r><w:rPr><w:b/><w:sz w:val="24"/></w:rPr><w:instrText>STYLEREF RefOne</w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:t>X</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+    ));
+    let split_props = split.direct_props(true, false);
+    assert_eq!((split_props.bold, split_props.size), (Some(true), Some(24)));
+
+    // Locked STYLEREF keeps its stored text and stored result formatting.
+    let locked = read_run(concat!(
+        r#"<w:r><w:fldChar w:fldCharType="begin" w:fldLock="1"/></w:r>"#,
+        r#"<w:r><w:instrText> STYLEREF RefOne </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:rPr><w:b/><w:sz w:val="24"/></w:rPr><w:t>X</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+    ));
+    assert!(
+        locked
+            .content
+            .iter()
+            .any(|c| matches!(c, Content::Text(t) if t == "X"))
+    );
+    let locked_props = locked.direct_props(true, false);
+    assert_eq!(
+        (locked_props.bold, locked_props.size),
+        (Some(true), Some(24))
+    );
+
+    // Code run character style replaces the showing run's character style (including clearing it).
+    let code_style = read_run(concat!(
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:rPr><w:rStyle w:val="Bold12"/></w:rPr><w:instrText> STYLEREF RefOne </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:t>X</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+    ));
+    assert_eq!(code_style.character_style(true), Some("Bold12"));
+    assert_eq!(code_style.character_style(false), None);
+
+    let res_style = read_run(concat!(
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText> STYLEREF RefOne </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:rPr><w:rStyle w:val="Bold12"/></w:rPr><w:t>X</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+    ));
+    assert_eq!(res_style.character_style(true), None);
+    assert_eq!(res_style.character_style(false), Some("Bold12"));
+}
+
 /// Of two normal notes of one number, the reader keeps the later one or the first one, as the
 /// target's quirk says, with one warning that names the number.
 #[test]

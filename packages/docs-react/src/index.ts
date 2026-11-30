@@ -1,0 +1,66 @@
+import "./styles.css";
+
+export { DocsApp, type DocsAppProps } from "./docs-app.js";
+export { DocsCanvas } from "./docs-canvas.js";
+export {
+  DocsProvider,
+  useDocs,
+  type DocsContextValue,
+  type DocsProviderProps,
+} from "./docs-provider.js";
+export { DocsDialogs, DocsWordmark } from "./dialogs.js";
+export { FOfficeDocs, type FOfficeDocsProps } from "./f-office-docs.js";
+export {
+  DocsHeader,
+  DocsMark,
+  DocsOpenButton,
+  DocsOutlineButton,
+  DocsPageControls,
+  DocsThemeButton,
+  DocsTitle,
+} from "./header.js";
+export { DocsMenuBar } from "./menus.js";
+export { DocsStart } from "./start.js";
+export {
+  zoomOptions,
+  type ChromeCalls,
+  type ChromeState,
+  type DialogKind,
+  type ShownDialog,
+  type ZoomOption,
+} from "./chrome.js";
+export {
+  browserSlots,
+  databaseSlots,
+  folderSlots,
+  KEEP_LIMIT,
+  KEEP_NOTES,
+  Keeper,
+  openDatabase,
+  VIEW_DELAY,
+  type Folder,
+  type KeepResult,
+  type Kept,
+  type Slot,
+  type Slots,
+} from "./keep.js";
+export {
+  applyTheme,
+  DEFAULT_THEME_STORAGE_KEY,
+  loadTheme,
+  nextTheme,
+  saveTheme,
+  THEME_NAMES,
+  THEMES,
+  type StorageLike,
+  type Theme,
+} from "./theme.js";
+export {
+  askedFile,
+  dropFileParameter,
+  fetchAskedFile,
+  FILE_PARAMETER,
+  fileName,
+  type AskedFile,
+  type FetchedFile,
+} from "./url-file.js";

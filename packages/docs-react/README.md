@@ -1,0 +1,84 @@
+# `@f-office/docs-react`
+
+React 19 components and composable Google Docs-style UI for F-Office Docs, backed by `@f-office/docs` and `@f-office/core`.
+
+## Install
+
+```sh
+npm install @f-office/docs-react @f-office/docs @f-office/core react react-dom
+```
+
+## Full UI (`<DocsApp />`)
+
+```tsx
+import { DocsApp } from "@f-office/docs-react";
+import "@f-office/docs-react/styles.css";
+
+export function Page() {
+  return (
+    <div style={{ height: "100dvh" }}>
+      <DocsApp syncDocumentTitle />
+    </div>
+  );
+}
+```
+
+## Custom header & navigation (`<DocsProvider>`)
+
+Compose your own header (brand links, Next.js / React Router `<Link>`, site navigation) using `<DocsProvider>` and the exported header primitives:
+
+```tsx
+import {
+  DocsCanvas,
+  DocsDialogs,
+  DocsMark,
+  DocsOpenButton,
+  DocsOutlineButton,
+  DocsPageControls,
+  DocsProvider,
+  DocsThemeButton,
+  DocsTitle,
+} from "@f-office/docs-react";
+import "@f-office/docs-react/styles.css";
+
+export function DocsRoute() {
+  return (
+    <div style={{ height: "100dvh" }}>
+      <DocsProvider syncDocumentTitle>
+        <header className="flex h-16 shrink-0 items-center gap-3 px-4">
+          <a href="/" aria-label="Home">
+            <DocsMark />
+          </a>
+          <DocsOutlineButton />
+          <DocsTitle />
+          <DocsPageControls />
+          <DocsThemeButton />
+          <DocsOpenButton />
+        </header>
+        <DocsCanvas />
+        <DocsDialogs />
+      </DocsProvider>
+    </div>
+  );
+}
+```
+
+## Headless React 19 wrapper (`<FOfficeDocs />`)
+
+For zero UI chrome (no header, menus, dialogs, or stylesheet required):
+
+```tsx
+import { FOfficeDocs } from "@f-office/docs-react";
+
+export function EmbeddedDoc({ file }: { file: File }) {
+  return (
+    <div style={{ height: "80vh" }}>
+      <FOfficeDocs source={file} zoom="fit-width" />
+    </div>
+  );
+}
+```
+
+## License
+
+Licensed under `Apache-2.0`.

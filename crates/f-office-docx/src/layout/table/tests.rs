@@ -791,8 +791,10 @@ fn aligns_tables_between_the_margins() {
     let list = lay_out(&(center + &end), NORMAL, None);
     let (_, x, _) = find(&list, 'a');
     assert_eq!(x_du(x), du(1440 + 3680 + 108));
+    // Before mode 15, a right-aligned table extends its trailing cell margin past the right column
+    // edge so the last cell's text lines up with the column margin.
     let (_, x, _) = find(&list, 'b');
-    assert_eq!(x_du(x), du(1440 + 7360 + 108));
+    assert_eq!(x_du(x), du(1440 + 7360 + 108 + 108));
 }
 
 #[test]
@@ -1009,6 +1011,53 @@ fn formats_the_first_and_last_rows_columns_and_corners() {
 }
 
 #[test]
+fn region_alignment_overrides_direct_start_without_style_jc() {
+    let styles = format!(
+        r#"{NORMAL}
+        <w:style w:type="paragraph" w:styleId="ParaLeft"><w:pPr><w:jc w:val="left"/></w:pPr></w:style>
+        <w:style w:type="paragraph" w:styleId="ParaCenter"><w:pPr><w:jc w:val="center"/></w:pPr></w:style>
+        <w:style w:type="table" w:styleId="FirstColRight"><w:basedOn w:val="TableNormal"/>
+          <w:tblStylePr w:type="firstCol"><w:pPr><w:jc w:val="right"/></w:pPr></w:tblStylePr></w:style>
+        <w:style w:type="table" w:styleId="WholeRight"><w:basedOn w:val="TableNormal"/>
+          <w:pPr><w:jc w:val="right"/></w:pPr></w:style>"#
+    );
+    let cell_x = |tbl_style: &str, ppr: &str| {
+        let look = format!(r#"<w:tblStyle w:val="{tbl_style}"/><w:tblLook w:firstColumn="1"/>"#);
+        let cell = format!("<w:p><w:pPr>{ppr}</w:pPr><w:r><w:t>a</w:t></w:r></w:p>");
+        let body = table(&look, &[3000, 1000], &[("", &[&cell, &p("b")])]);
+        find(&lay_out(&body, &styles, None), 'a').1
+    };
+    let right = cell_x("FirstColRight", "");
+    let left = cell_x("WholeRight", r#"<w:jc w:val="left"/>"#);
+    let center = cell_x("FirstColRight", r#"<w:jc w:val="center"/>"#);
+    assert!(left < center && center < right, "{left} {center} {right}");
+    // Direct `left` / `start` yields to conditional `firstCol` alignment when the style sets no
+    // `w:jc`, but wins over whole-table `w:jc`, paragraph-style `w:jc`, and non-default direct
+    // alignments.
+    for (tbl_style, ppr, want) in [
+        ("FirstColRight", r#"<w:jc w:val="left"/>"#, right),
+        ("FirstColRight", r#"<w:jc w:val="start"/>"#, right),
+        ("FirstColRight", r#"<w:pStyle w:val="ParaLeft"/>"#, left),
+        ("FirstColRight", r#"<w:pStyle w:val="ParaCenter"/>"#, center),
+        (
+            "FirstColRight",
+            r#"<w:pStyle w:val="ParaCenter"/><w:jc w:val="left"/>"#,
+            left,
+        ),
+        ("WholeRight", "", right),
+        ("WholeRight", r#"<w:jc w:val="left"/>"#, left),
+    ] {
+        assert_eq!(cell_x(tbl_style, ppr), want, "{tbl_style} {ppr}");
+    }
+    // Under `w:bidi`, direct `jc="left"` (logical start) yields to `firstCol`'s `jc="right"`
+    // (logical end = physical left).
+    assert_eq!(
+        cell_x("FirstColRight", r#"<w:bidi/><w:jc w:val="left"/>"#),
+        cell_x("FirstColRight", r#"<w:bidi/><w:jc w:val="right"/>"#),
+    );
+}
+
+#[test]
 fn leaves_out_the_hidden_end_of_cell_mark() {
     // A cell of "a" and an empty paragraph: with `w:hideMark`, the paragraph after the table
     // lies where it lies after a cell of "a" alone; without it, a line lower.
@@ -1155,6 +1204,74 @@ fn leaves_out_the_space_at_a_cells_edges_of_a_contextual_default_paragraph() {
         places(spaced)
     );
     assert_ne!(places(spaced), places(""));
+}
+
+#[test]
+fn compares_cell_edge_contextual_spacing_against_backing_stream_neighbors() {
+    let styles = format!("{NORMAL}{WITH_OTHER}");
+    let para = |style: Option<&str>, props: &str, text: &str| {
+        let style_xml = style.map_or_else(String::new, |s| format!(r#"<w:pStyle w:val="{s}"/>"#));
+        format!("<w:p><w:pPr>{style_xml}{props}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
+    };
+    let row_step = |c1: &str, c2: &str| {
+        let body = table(
+            "",
+            &[2000, 2000],
+            &[("", &[c1, c2]), ("", &[&p("r"), &p("s")])],
+        );
+        let list = lay_out(&body, &styles, None);
+        at(&list, 'r').1 - at(&list, 'a').1
+    };
+    let after = r#"<w:spacing w:after="240"/><w:contextualSpacing/>"#;
+    let zero_after = r#"<w:spacing w:after="0"/>"#;
+    let before = r#"<w:spacing w:before="240"/><w:contextualSpacing/>"#;
+    // Non-last cell drops space after when the next cell starts with the same style, and keeps it
+    // before a different style (even for Normal).
+    let dropped_after = row_step(
+        &para(Some("Other"), after, "a"),
+        &para(Some("Other"), zero_after, "b"),
+    );
+    let kept_after = row_step(
+        &para(Some("Other"), after, "a"),
+        &para(None, zero_after, "b"),
+    );
+    assert_eq!(kept_after - dropped_after, du(240));
+    let normal_before_other = row_step(
+        &para(None, after, "a"),
+        &para(Some("Other"), zero_after, "b"),
+    );
+    assert_eq!(normal_before_other, kept_after);
+    // Non-first cell drops space before when the previous cell ends with the same style, and keeps
+    // it after a different style (even for Normal).
+    let sibling_gap = |c1: &str, c2: &str| {
+        let body = table("", &[2000, 2000], &[("", &[c1, c2])]);
+        let list = lay_out(&body, &styles, None);
+        at(&list, 'b').1 - at(&list, 'a').1
+    };
+    assert_eq!(
+        sibling_gap(
+            &para(Some("Other"), "", "a"),
+            &para(Some("Other"), before, "b")
+        ),
+        0
+    );
+    assert_eq!(
+        sibling_gap(&para(None, "", "a"), &para(Some("Other"), before, "b")),
+        du(240)
+    );
+    assert_eq!(
+        sibling_gap(&para(Some("Other"), "", "a"), &para(None, before, "b")),
+        du(240)
+    );
+    // Row 0 cell 0 compares space before against the paragraph immediately preceding the table.
+    let top_gap = |r1c1: &str| {
+        let body = para(Some("Other"), "", "x")
+            + &table("", &[2000, 2000], &[("", &[r1c1, &para(None, "", "b")])]);
+        let list = lay_out(&body, &styles, None);
+        at(&list, 'a').1 - at(&list, 'b').1
+    };
+    assert_eq!(top_gap(&para(Some("Other"), before, "a")), 0);
+    assert_eq!(top_gap(&para(None, before, "a")), du(240));
 }
 
 #[test]
@@ -1763,7 +1880,7 @@ fn starts_the_text_from_the_half_border_on_whole_twips_from_mode_15() {
         p.with_variant(crate::quirks::EdgeTableText::WholeTwipBorder)
     });
     let dot = 3048;
-    let border = r#"<w:tblBorders><w:left w:val="single" w:sz="6"/></w:tblBorders>"#;
+    let border = r#"<w:tblBorders><w:left w:val="single" w:sz="6"/><w:right w:val="single" w:sz="6"/></w:tblBorders>"#;
     let start = |place: &str, mode: u32| {
         let props = format!("{place}{border}");
         let body = table(&props, &[5000], &[("", &[&p("a")])]);
@@ -1797,7 +1914,7 @@ fn keeps_the_exact_place_for_a_cell_margin_less_than_half_the_left_line() {
             .with_variant(crate::quirks::CellTextRoom::CombinedBorderMinimum)
     });
     let props = concat!(
-        r#"<w:jc w:val="center"/><w:tblBorders><w:left w:val="single" w:sz="6"/></w:tblBorders>"#,
+        r#"<w:jc w:val="center"/><w:tblBorders><w:left w:val="single" w:sz="6"/><w:right w:val="single" w:sz="6"/></w:tblBorders>"#,
         r#"<w:tblCellMar><w:left w:w="0" w:type="dxa"/></w:tblCellMar>"#
     );
     let body = table(props, &[5000], &[("", &[&p("a")])]);
@@ -2447,6 +2564,78 @@ fn cell_floor_reaches_the_lowest_bottom_of_its_drawings() {
 }
 
 #[test]
+fn wrap_none_in_centered_cell_aligns_without_growing_row_height() {
+    let drawing = |pos_pt: i64, h_pt: i64, wrap: &str| {
+        let pos = pos_pt * 12_700;
+        let cy = h_pt * 12_700;
+        format!(
+            r#"<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>{pos}</wp:posOffset></wp:positionV><wp:extent cx="635000" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{wrap}<wp:docPr id="1" name="s"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="635000" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"#
+        )
+    };
+    let cell = |va: &str, d: &str| {
+        format!(r#"<w:tcPr><w:vAlign w:val="{va}"/></w:tcPr><w:p>{d}<w:r><w:t>a</w:t></w:r></w:p>"#)
+    };
+    // Auto-height centered row: 100 pt wrapNone does not grow row height, while 100 pt wrapSquare
+    // does.
+    let auto_none = table(
+        "",
+        &[2000],
+        &[
+            ("", &[&cell("center", &drawing(0, 100, "<wp:wrapNone/>"))]),
+            ("", &[&p("b")]),
+        ],
+    );
+    let auto_plain = table(
+        "",
+        &[2000],
+        &[("", &[&cell("center", "")]), ("", &[&p("b")])],
+    );
+    let auto_sq = table(
+        "",
+        &[2000],
+        &[
+            (
+                "",
+                &[&cell(
+                    "center",
+                    &drawing(0, 100, r#"<wp:wrapSquare wrapText="bothSides"/>"#),
+                )],
+            ),
+            ("", &[&p("b")]),
+        ],
+    );
+    let none_list = lay_out(&auto_none, NORMAL, Some(15));
+    let plain_list = lay_out(&auto_plain, NORMAL, Some(15));
+    let sq_list = lay_out(&auto_sq, NORMAL, Some(15));
+    assert_eq!(at(&none_list, 'b').1, at(&plain_list, 'b').1);
+    assert!(at(&sq_list, 'b').1 > at(&none_list, 'b').1 + du(1500));
+    // Minimum-height 120 pt centered row: 60 pt wrapNone at +20 pt (bottom 80 pt < 120 pt) shifts
+    // "a" down by (120 - 80)/2 = 20 pt, less than the (120 - 10)/2 = 55 pt of text alone.
+    let min_tr = r#"<w:trHeight w:val="2400" w:hRule="atLeast"/>"#;
+    let min_none = table(
+        "",
+        &[2000],
+        &[
+            (
+                min_tr,
+                &[&cell("center", &drawing(20, 60, "<wp:wrapNone/>"))],
+            ),
+            ("", &[&p("b")]),
+        ],
+    );
+    let min_plain = table(
+        "",
+        &[2000],
+        &[(min_tr, &[&cell("center", "")]), ("", &[&p("b")])],
+    );
+    let min_none_list = lay_out(&min_none, NORMAL, Some(15));
+    let min_plain_list = lay_out(&min_plain, NORMAL, Some(15));
+    assert_eq!(at(&min_none_list, 'b').1, at(&min_plain_list, 'b').1);
+    assert_eq!(at(&min_none_list, 'a').1 - base(1440), du(400));
+    assert!(at(&min_plain_list, 'a').1 > at(&min_none_list, 'a').1 + du(500));
+}
+
+#[test]
 fn puts_the_row_end_s_rest_at_the_bottom_of_a_cell_aligned_to_the_bottom() {
     // A row of at least 318 twips at the top margin of 1,440 twips ends 1,758 twips from the
     // page's top, exactly on half a dot of 600 dots per inch (732.5 dots), and its height
@@ -2764,4 +2953,173 @@ fn keeps_the_text_around_a_break_in_a_cell_on_one_line_on_a_target_that_ignores_
         assert_eq!(x.0, y.0, "{kind}");
         assert!(y.1 > x.1, "{kind}");
     }
+}
+
+#[test]
+fn shifts_aligned_inline_and_floating_tables_by_border_in_mode_15_and_margin_before() {
+    let dot = 3048;
+    let target = crate::layout::testing::target_at(600, |p| {
+        p.with_variant(crate::quirks::RightToLeftEdge::LeadingAndInside)
+    });
+    let pad = r#"<w:tblCellMar><w:left w:w="200" w:type="dxa"/><w:right w:w="200" w:type="dxa"/></w:tblCellMar>"#;
+    let x_of = |props: &str, mode: u32| {
+        let body = table(props, &[2000, 2000], &[("", &[&p("a"), &p("b")])]);
+        find(
+            &pass_with(
+                &body,
+                (NORMAL, Some(mode)),
+                None,
+                Numbering::default(),
+                target,
+            )
+            .list,
+            'a',
+        )
+        .1
+    };
+    let l12 = format!(r#"{pad}<w:tblBorders><w:left w:val="single" w:sz="96"/></w:tblBorders>"#);
+    let r12 = format!(r#"{pad}<w:tblBorders><w:right w:val="single" w:sz="96"/></w:tblBorders>"#);
+    let i12 = format!(r#"{pad}<w:tblBorders><w:insideV w:val="single" w:sz="96"/></w:tblBorders>"#);
+
+    let ic = r#"<w:jc w:val="center"/>"#;
+    let ir = r#"<w:jc w:val="right"/>"#;
+    let fl = r#"<w:tblpPr w:horzAnchor="margin" w:tblpXSpec="left" w:vertAnchor="margin" w:tblpY="200"/>"#;
+    let fc = r#"<w:tblpPr w:horzAnchor="margin" w:tblpXSpec="center" w:vertAnchor="margin" w:tblpY="200"/>"#;
+    let fr = r#"<w:tblpPr w:horzAnchor="margin" w:tblpXSpec="right" w:vertAnchor="margin" w:tblpY="200"/>"#;
+    let rtl = "<w:bidiVisual/>";
+    let rtl_cases = [
+        format!("{rtl}{ic}"),
+        format!("{rtl}{fl}"),
+        format!("{rtl}{fc}"),
+        format!("{rtl}{fr}"),
+    ];
+    let mode_15_cases: [(&str, [i64; 3]); 9] = [
+        (ic, [25, -25, 0]),
+        (ir, [0, -50, 0]),
+        (fl, [50, 0, 0]),
+        (fc, [25, -25, 0]),
+        (fr, [0, -50, 0]),
+        (&rtl_cases[0], [-25, 0, -25]),
+        (&rtl_cases[1], [0, 0, -50]),
+        (&rtl_cases[2], [-25, 0, -50]),
+        (&rtl_cases[3], [-50, 0, -50]),
+    ];
+    for (prefix, [dl, dr, di]) in mode_15_cases {
+        let base = x_of(&format!("{prefix}{pad}"), 15);
+        assert_eq!(x_of(&format!("{prefix}{l12}"), 15) - base, dl * dot);
+        assert_eq!(x_of(&format!("{prefix}{r12}"), 15) - base, dr * dot);
+        assert_eq!(x_of(&format!("{prefix}{i12}"), 15) - base, di * dot);
+    }
+
+    let m0 = r#"<w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar>"#;
+    let m108 = r#"<w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar>"#;
+    for (prefix, delta) in [(ir, 90), (fl, 0), (rtl_cases[3].as_str(), 90)] {
+        assert_eq!(
+            x_of(&format!("{prefix}{m108}"), 14) - x_of(&format!("{prefix}{m0}"), 14),
+            delta * dot
+        );
+    }
+}
+
+#[test]
+fn split_row_first_part_enforces_at_least_minimum_height_for_vertical_alignment() {
+    // On a 6,000-twip page with 720-twip top/bottom margins (4,560-twip body) and a 3,720-twip
+    // exact spacer, 840 twips remain on page 1. A row with trHeight="720" (36 pt atLeast)
+    // splits across pages 1 and 2 when cell 2's 720-twip second paragraph overflows page 1; cell 1
+    // (vAlign="center") centers inside the 720-twip minimum height rather than cell 2's shorter
+    // 240-twip page-1 paragraph alone.
+    let spacer = r#"<w:p><w:pPr><w:spacing w:after="0" w:line="3720" w:lineRule="exact"/></w:pPr><w:r><w:t>S</w:t></w:r></w:p>"#;
+    let c1 = r#"<w:tcPr><w:tcW w:w="2000" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#;
+    let c2 = concat!(
+        r#"<w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>"#,
+        r#"<w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:spacing w:after="0" w:line="720" w:lineRule="exact"/></w:pPr><w:r><w:t>C</w:t></w:r></w:p>"#,
+    );
+    let section = r#"<w:sectPr><w:pgSz w:w="12240" w:h="6000"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr>"#;
+    let y_of = |row_props: &str| {
+        let body = format!(
+            "{spacer}{}{section}",
+            table("", &[2000, 2000], &[(row_props, &[c1, c2])])
+        );
+        let list = lay_out(&body, NORMAL, None);
+        assert_eq!(list.pages().len(), 2);
+        assert_eq!(find(&list, 'A').0, 0);
+        assert_eq!(find(&list, 'C').0, 1);
+        find(&list, 'A').2
+    };
+    let auto_y = y_of("");
+    let min_y = y_of(r#"<w:trHeight w:val="720"/>"#);
+    // Minimum 720 twips vs 240-twip page-1 content adds 480 twips free room -> +240 twips (+12 pt = +50 dots at 300 dpi) for center alignment.
+    assert_eq!(min_y - auto_y, 50);
+}
+
+#[test]
+fn realigns_inline_table_across_mirrored_pages_and_columns() {
+    // 2-column section: page 12240, margins 1440, space 720 -> col 1 left=1440, col 2 left=6480
+    // (+5040 twips). A table with 4 tall rows overflows column 1 into column 2, shifting row 4
+    // right by 5040 twips.
+    let tall = r#"<w:trHeight w:val="4000" w:hRule="atLeast"/>"#;
+    let body_cols = format!(
+        r#"{}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="2" w:space="720"/></w:sectPr>"#,
+        table(
+            "",
+            &[3600],
+            &[
+                (tall, &[&p("A")]),
+                (tall, &[&p("B")]),
+                (tall, &[&p("C")]),
+                (tall, &[&p("D")]),
+            ]
+        )
+    );
+    let list_cols = lay_out(&body_cols, NORMAL, Some(15));
+    let (pa, xa, _) = find(&list_cols, 'A');
+    let (pd, xd, _) = find(&list_cols, 'D');
+    assert_eq!((pa, pd), (0, 0));
+    assert_eq!((xd - xa) / Length::UNITS_PER_TWIP, 5040);
+
+    // Mirrored margins: left=720, right=1440 (diff +720 twips on even page 2). Both a whole-row
+    // break and a split-row break shift page 2's cells right by 720 twips.
+    let settings = Settings {
+        side_margins: crate::styles::SideMargins::Mirrored,
+        ..Settings::default()
+    };
+    let paras = |ch: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:after="0" w:line="4000" w:lineRule="exact"/></w:pPr><w:r><w:t>{ch}</w:t></w:r></w:p>"#
+        )
+    };
+    let cell = format!("{}{}{}{}", paras("W"), paras("X"), paras("Y"), paras("Z"));
+    let body_mirror = format!(
+        r#"{}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="720"/></w:sectPr>"#,
+        table("", &[3600], &[("", &[cell.as_str()])])
+    );
+    let doc = crate::layout::testing::parse(&format!(
+        r#"<w:body xmlns:w="{}">{body_mirror}</w:body>"#,
+        crate::ns::W
+    ));
+    let body = crate::body::Body::read(
+        &mut crate::reader::PartReader::new(&doc),
+        doc.root().unwrap(),
+        (
+            crate::reader::settings::ReaderSettings::base(),
+            settings.mode_rules,
+        ),
+    );
+    let styles = Styles::default();
+    let (theme, fonts) = (Theme::default(), FontTable::default());
+    let context = base_context(&styles, &settings);
+    let stories = context.for_stories();
+    let sections = crate::layout::testing::sections_of(&body, &crate::layout::Stories::default());
+    let list_mirror = Layout::new(
+        (&context, &stories),
+        &sections,
+        Shaper::new(&Fake, &theme, &fonts, &ShaperSettings::base()),
+    )
+    .run_with_wraps(&body)
+    .list;
+    let (pw, xw, _) = find(&list_mirror, 'W');
+    let (pz, xz, _) = find(&list_mirror, 'Z');
+    assert_eq!((pw, pz), (0, 1));
+    assert_eq!((xz - xw) / Length::UNITS_PER_TWIP, 720);
 }

@@ -453,19 +453,14 @@ impl ListDefinitions {
         self.abstracts.insert(id.to_owned(), levels);
     }
 
-    fn read_instance(&mut self, reader: &mut PartReader, node: NodeId) {
+    fn read_instance(reader: &mut PartReader, node: NodeId) -> Option<(NonZeroU32, Instance)> {
         let doc = reader.doc;
         // An instance with the ID 0 numbers no paragraph, since that ID only removes a list
         // (ECMA-376 17.9.18, `ListRef`).
-        let Some(id) = reader
+        let id = reader
             .number::<u32>(node, "numId", numbers::NOT_NEGATIVE)
-            .and_then(NonZeroU32::new)
-        else {
-            return;
-        };
-        let Some(abstract_id) = child_val(doc, node, "abstractNumId") else {
-            return;
-        };
+            .and_then(NonZeroU32::new)?;
+        let abstract_id = child_val(doc, node, "abstractNumId")?;
         let mut instance = Instance {
             abstract_id: abstract_id.to_owned(),
             ..Instance::default()
@@ -476,7 +471,24 @@ impl ListDefinitions {
         {
             read_override(reader, item, &mut instance);
         }
-        self.instances.insert(id, instance);
+        Some((id, instance))
+    }
+
+    /// Resolves `slot_by_id` against `slots` after parsing `word/numbering.xml`.
+    ///
+    /// Word maps each `w:num`'s `numId` to its 0-based slot in the current instance table, and
+    /// clears that table without clearing the `numId -> slot` map if a later `w:abstractNum`
+    /// appears after `w:num`. When no `w:num` follows a trailing `w:abstractNum`, the cleared
+    /// table disables the built-in fallback for the part as well.
+    fn resolve_slots(&mut self, slots: &[Instance], slot_by_id: &HashMap<NonZeroU32, usize>) {
+        for (&id, &slot) in slot_by_id {
+            if let Some(instance) = slots.get(slot) {
+                self.instances.insert(id, instance.clone());
+            }
+        }
+        if slots.is_empty() && !slot_by_id.is_empty() {
+            self.abstracts.remove(BUILT_IN);
+        }
     }
 }
 
@@ -562,8 +574,11 @@ impl Numbering {
         // names, which the abstract list with that `w:styleLink` defines.
         let mut uses_style = HashMap::new();
         let mut defines_style = HashMap::new();
+        let mut slots = Vec::new();
+        let mut slot_by_id = HashMap::new();
         for node in doc.child_elements(root) {
             if doc.is(node, W, "abstractNum") {
+                slots.clear();
                 let id = doc.attribute(node, Some(W), "abstractNumId").unwrap_or("");
                 if let Some(style) = child_val(doc, node, "numStyleLink") {
                     uses_style.insert(id.to_owned(), style.to_owned());
@@ -572,10 +587,15 @@ impl Numbering {
                     defines_style.insert(style.to_owned(), id.to_owned());
                 }
                 definitions.read_abstract(reader, node);
-            } else if doc.is(node, W, "num") {
-                definitions.read_instance(reader, node);
+            } else if doc.is(node, W, "num")
+                && let Some((id, instance)) = ListDefinitions::read_instance(reader, node)
+            {
+                let slot = slots.len();
+                slots.push(instance);
+                slot_by_id.insert(id, slot);
             }
         }
+        definitions.resolve_slots(&slots, &slot_by_id);
         for instance in definitions.instances.values_mut() {
             let defining = uses_style
                 .get(&instance.abstract_id)
@@ -1672,6 +1692,47 @@ mod tests {
         let labels: Vec<String> = (0..2).map(|_| label(&mut n, 1, 0).unwrap().text).collect();
         let last = format!("{}.", i64::MAX);
         assert_eq!(labels, [last.clone(), last]);
+    }
+
+    #[test]
+    fn interleaved_abstract_num_clears_slots_while_keeping_num_id_slot_map() {
+        // Two w:num entries before a late w:abstractNum keep slots 0 and 1, which are then
+        // filled by the two w:num entries that follow the late w:abstractNum.
+        let xml = concat!(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/></w:lvl></w:abstractNum>"#,
+            r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>"#,
+            r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#,
+            r#"<w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>"#,
+            r#"<w:abstractNum w:abstractNumId="2"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="upperLetter"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>"#,
+            r#"<w:abstractNum w:abstractNumId="3"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="lowerRoman"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>"#,
+            r#"<w:num w:numId="3"><w:abstractNumId w:val="2"/></w:num>"#,
+            r#"<w:num w:numId="4"><w:abstractNumId w:val="3"/></w:num>"#,
+            "</w:numbering>",
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let mut n = read_part(&doc);
+        assert_eq!(label(&mut n, 1, 0).unwrap().text, "A.");
+        assert_eq!(label(&mut n, 2, 0).unwrap().text, "i.");
+        assert_eq!(label(&mut n, 3, 0).unwrap().text, "B.");
+        assert_eq!(label(&mut n, 4, 0).unwrap().text, "ii.");
+
+        // A trailing w:abstractNum with no w:num after it clears the slot table and disables
+        // the built-in fallback.
+        let tail_xml = concat!(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/></w:lvl></w:abstractNum>"#,
+            r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#,
+            r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="upperLetter"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>"#,
+            "</w:numbering>",
+        );
+        let tail_doc = Document::parse(tail_xml.as_bytes(), &Limits::default()).unwrap();
+        let mut tail_n = Numbering::read(
+            &mut PartReader::new(&tail_doc),
+            tail_doc.root().unwrap(),
+            ReaderSettings::with_built_in_list(crate::quirks::BuiltInList::ForUndefined),
+        );
+        assert!(label(&mut tail_n, 1, 0).is_none());
     }
 
     #[test]

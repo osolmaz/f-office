@@ -634,3 +634,32 @@ fn keeps_the_fill_of_a_bottom_side_without_a_line_where_the_target_stacks_the_li
     assert_eq!(nearest.len(), 1);
     assert_eq!(lay(BottomBorderParts::Stacked), nearest);
 }
+
+#[test]
+fn border_groups_split_when_outer_indents_differ_and_merge_when_they_match() {
+    let bdr = r#"<w:pBdr><w:top w:val="single" w:sz="12" w:space="2"/><w:bottom w:val="single" w:sz="12" w:space="2"/></w:pBdr>"#;
+    let second_y = |ind1: &str, ind2: &str| {
+        let body = format!(
+            "<w:p><w:pPr>{bdr}{ind1}</w:pPr><w:r><w:t>a</w:t></w:r></w:p><w:p><w:pPr>{bdr}{ind2}</w:pPr><w:r><w:t>b</w:t></w:r></w:p>"
+        );
+        let list = lay_out(&body, NORMAL, None);
+        at(&list, 'b').1
+    };
+    let merged = second_y("", "");
+    // Positive firstLine indent and matching outer edge (left=360 vs left=720 hanging=360) merge.
+    assert_eq!(second_y("", r#"<w:ind w:firstLine="360"/>"#), merged);
+    assert_eq!(
+        second_y(
+            r#"<w:ind w:left="360"/>"#,
+            r#"<w:ind w:left="720" w:hanging="360"/>"#
+        ),
+        merged
+    );
+    // Differing outer left or right edges split the group, adding bottom + top border rooms.
+    let split_left = second_y("", r#"<w:ind w:left="720"/>"#);
+    let split_right = second_y("", r#"<w:ind w:right="720"/>"#);
+    let split_hanging = second_y("", r#"<w:ind w:left="720" w:hanging="360"/>"#);
+    assert!(split_left > merged);
+    assert_eq!(split_right, split_left);
+    assert_eq!(split_hanging, split_left);
+}

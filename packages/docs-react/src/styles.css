@@ -1,0 +1,137 @@
+@import "tailwindcss";
+@source "./";
+
+@theme inline {
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+}
+
+:root {
+  color-scheme: light dark;
+  --radius: 0.75rem;
+  --background: light-dark(#f7f8fc, #141416);
+  --foreground: light-dark(#1d1d1f, #ecebe8);
+  --card: light-dark(#ffffff, #232327);
+  --card-foreground: var(--foreground);
+  --popover: light-dark(#ffffff, #232327);
+  --popover-foreground: var(--foreground);
+  --primary: light-dark(#4137c8, #d697ff);
+  --primary-foreground: light-dark(#ffffff, #1f0b3a);
+  --secondary: light-dark(#eceef5, #2a2a2f);
+  --secondary-foreground: var(--foreground);
+  --muted: light-dark(#eceef5, #2a2a2f);
+  --muted-foreground: light-dark(#5a5d68, #b3b2ab);
+  --accent: light-dark(rgb(29 29 31 / 0.07), rgb(236 235 232 / 0.09));
+  --accent-foreground: var(--foreground);
+  --border: light-dark(#dcdfe8, #36363c);
+  --input: light-dark(#dcdfe8, #36363c);
+  --ring: light-dark(#4137c8, #d697ff);
+  --drop: light-dark(#f3f1fe, #221c33);
+}
+
+:root[data-theme="light"],
+[data-f-office-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"],
+[data-f-office-theme="dark"] {
+  color-scheme: dark;
+}
+
+.f-office-logo-dark {
+  display: none;
+}
+
+:root[data-theme="dark"] .f-office-logo-light,
+[data-f-office-theme="dark"] .f-office-logo-light {
+  display: none;
+}
+
+:root[data-theme="dark"] .f-office-logo-dark,
+[data-f-office-theme="dark"] .f-office-logo-dark {
+  display: block;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"])
+    [data-f-office-theme="system"]
+    .f-office-logo-light,
+  :root:not([data-theme="light"]):not([data-theme="dark"])
+    .f-office-logo-light {
+    display: none;
+  }
+
+  :root:not([data-theme="light"])
+    [data-f-office-theme="system"]
+    .f-office-logo-dark,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .f-office-logo-dark {
+    display: block;
+  }
+}
+
+@layer base {
+  .f-office-docs-root * {
+    @apply border-border outline-ring/50;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .f-office-docs-root *,
+  .f-office-docs-root *::before,
+  .f-office-docs-root *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* At phone width the header holds the outline button, so the element's own stays hidden. */
+@media (max-width: 639px) {
+  f-office-docs::part(outline-open) {
+    display: none;
+  }
+}
+
+/* Browser Print outputs only the document's print sheets without menus, header, or dialogs. */
+@media print {
+  @page {
+    margin: 0;
+  }
+
+  body > :not(#root),
+  .f-office-docs-root > :not(main),
+  .f-office-docs-root main > :not(.f-office-docs-holder) {
+    display: none !important;
+  }
+
+  .f-office-docs-root,
+  .f-office-docs-holder {
+    display: block;
+    height: auto;
+  }
+
+  body,
+  .f-office-docs-root {
+    background: #fff;
+  }
+}

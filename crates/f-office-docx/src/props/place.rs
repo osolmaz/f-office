@@ -38,24 +38,27 @@ pub(crate) enum XAlign {
 }
 
 impl XAlign {
-    /// The alignment in the area: `inside` at the left and `outside` at the right, on every
-    /// page.
+    /// The alignment in the area, preserving `inside` and `outside` so layout flips them on
+    /// even-numbered pages.
     pub(crate) const fn align(self) -> Align {
         match self {
-            Self::Left | Self::Inside => Align::Start,
+            Self::Left => Align::Start,
             Self::Center => Align::Center,
-            Self::Right | Self::Outside => Align::End,
+            Self::Right => Align::End,
+            Self::Inside => Align::Inside,
+            Self::Outside => Align::Outside,
         }
     }
 }
 
-/// `ST_XAlign`: `inside` is drawn at the left and `outside` at the right, on every page.
+/// `ST_XAlign`: `inside` aligns to the left on odd pages and right on even pages; `outside`
+/// aligns to the right on odd pages and left on even pages.
 pub(crate) const X_ALIGN: &Values<XAlign> = &Values::new(&[
     own("left", XAlign::Left),
     own("center", XAlign::Center),
     own("right", XAlign::Right),
-    another("inside", XAlign::Inside),
-    another("outside", XAlign::Outside),
+    own("inside", XAlign::Inside),
+    own("outside", XAlign::Outside),
 ]);
 
 /// A vertical place of `ST_YAlign`: where the object's own text would lie, or an alignment in
@@ -98,4 +101,20 @@ pub enum Align {
     Center,
     /// At the end: right or bottom.
     End,
+    /// On the inside horizontal edge of facing pages: left on odd pages, right on even pages.
+    Inside,
+    /// On the outside horizontal edge of facing pages: right on odd pages, left on even pages.
+    Outside,
+}
+
+impl Align {
+    /// Resolves `Inside` and `Outside` to `Start` or `End` for a page whose parity is `even`.
+    #[must_use]
+    pub(crate) const fn on_page(self, even: bool) -> Self {
+        match (self, even) {
+            (Self::Inside, false) | (Self::Outside, true) => Self::Start,
+            (Self::Inside, true) | (Self::Outside, false) => Self::End,
+            _ => self,
+        }
+    }
 }

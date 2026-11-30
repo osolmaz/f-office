@@ -259,6 +259,8 @@ pub(crate) struct ParaFlags {
     pub(crate) snap_to_grid: bool,
     /// `w:kinsoku`, on by default.
     pub(crate) kinsoku: bool,
+    /// `w:wordWrap`, on by default.
+    pub(crate) word_wrap: bool,
     /// `w:overflowPunct`, on by default.
     pub(crate) overflow_punct: bool,
     /// `w:widowControl`, on by default.
@@ -282,6 +284,9 @@ pub(crate) struct ParaFlags {
     pub(crate) section_end: bool,
     /// Whether the paragraph is a continuous section end, off by default.
     pub(crate) continuous_end: bool,
+    /// Whether the paragraph ends a single-column section before a continuous section in a mode
+    /// that drops a trailing empty line after a line break and its space after, off by default.
+    pub(crate) continuous_break_end: bool,
     /// `w:beforeAutospacing`, off by default.
     pub(crate) before_auto: bool,
     /// `w:afterAutospacing`, off by default.
@@ -336,6 +341,9 @@ pub struct ParaProps {
     /// Whether East Asian line breaking keeps some characters off the start and the end of a
     /// line (`w:kinsoku`), which it does by default.
     pub kinsoku: Option<bool>,
+    /// Whether Latin and Korean text wraps at word boundaries (`w:wordWrap`), which it does by
+    /// default.
+    pub word_wrap: Option<bool>,
     /// Whether a punctuation mark of East Asian text that does not fit at the end of a line
     /// may stand past it (`w:overflowPunct`, hanging punctuation), which it may by default.
     /// F-Office hangs no mark and warns where Word would hang one.
@@ -365,6 +373,10 @@ pub struct ParaProps {
     /// section of one column before a continuous section, after a paragraph of its section,
     /// which holds nothing or only bookmarks, as the quirk `ContinuousSectionEnd` reads it.
     pub continuous_end: Option<bool>,
+    /// Whether the paragraph ends a single-column section before a continuous section in a
+    /// compatibility mode that drops a trailing empty line after a line break (`w:br`, `w:cr`,
+    /// or clearing break) together with its space after.
+    pub(crate) continuous_break_end: Option<bool>,
     /// Let Word choose the space above, as for HTML.
     pub before_auto: Option<bool>,
     /// Let Word choose the space below, as for HTML.
@@ -543,6 +555,7 @@ impl ParaProps {
             bidi,
             snap_to_grid,
             kinsoku,
+            word_wrap,
             overflow_punct,
             widow_control,
             keep_next,
@@ -554,6 +567,7 @@ impl ParaProps {
             page_break_before,
             section_end,
             continuous_end,
+            continuous_break_end,
             before_auto,
             after_auto,
             html_auto_spacing,
@@ -585,37 +599,35 @@ impl ParaProps {
         overlay(&mut self.before, before.as_ref());
         overlay(&mut self.after, after.as_ref());
         overlay(&mut self.line, line.as_ref());
-        overlay(&mut self.indent_left, indent_left.as_ref());
-        overlay(&mut self.indent_right, indent_right.as_ref());
-        overlay(&mut self.indent_first, indent_first.as_ref());
-        overlay(&mut self.contextual_spacing, contextual_spacing.as_ref());
-        overlay(&mut self.snap_to_grid, snap_to_grid.as_ref());
-        overlay(&mut self.kinsoku, kinsoku.as_ref());
-        overlay(&mut self.overflow_punct, overflow_punct.as_ref());
-        overlay(&mut self.bidi, bidi.as_ref());
-        overlay(&mut self.widow_control, widow_control.as_ref());
-        overlay(&mut self.keep_next, keep_next.as_ref());
-        overlay(&mut self.auto_space_latin, auto_space_latin.as_ref());
-        overlay(&mut self.auto_space_digits, auto_space_digits.as_ref());
-        overlay(&mut self.keep_lines, keep_lines.as_ref());
-        overlay(
-            &mut self.suppress_line_numbers,
-            suppress_line_numbers.as_ref(),
+        self.apply_indents(other);
+        let _ = (indent_left, indent_right, indent_first);
+        self.apply_flag_fields(other);
+        let _ = (
+            contextual_spacing,
+            snap_to_grid,
+            kinsoku,
+            word_wrap,
+            overflow_punct,
+            bidi,
+            widow_control,
+            keep_next,
+            auto_space_latin,
+            auto_space_digits,
+            keep_lines,
+            suppress_line_numbers,
+            suppress_auto_hyphens,
+            page_break_before,
+            section_end,
+            continuous_end,
+            continuous_break_end,
+            before_auto,
+            after_auto,
+            html_auto_spacing,
+            mirror_indents,
+            adjust_right_indent,
+            suppress_overlap,
+            tight_wrap,
         );
-        overlay(
-            &mut self.suppress_auto_hyphens,
-            suppress_auto_hyphens.as_ref(),
-        );
-        overlay(&mut self.page_break_before, page_break_before.as_ref());
-        overlay(&mut self.section_end, section_end.as_ref());
-        overlay(&mut self.continuous_end, continuous_end.as_ref());
-        overlay(&mut self.before_auto, before_auto.as_ref());
-        overlay(&mut self.after_auto, after_auto.as_ref());
-        overlay(&mut self.html_auto_spacing, html_auto_spacing.as_ref());
-        overlay(&mut self.mirror_indents, mirror_indents.as_ref());
-        overlay(&mut self.adjust_right_indent, adjust_right_indent.as_ref());
-        overlay(&mut self.suppress_overlap, suppress_overlap.as_ref());
-        overlay(&mut self.tight_wrap, tight_wrap.as_ref());
         overlay(&mut self.div, div.as_ref());
         overlay(&mut self.outline_level, outline_level.as_ref());
         overlay(&mut self.borders, borders.as_ref());
@@ -628,6 +640,71 @@ impl ParaProps {
         self.mark.apply(mark);
         overlay(&mut self.mark_style, mark_style.as_ref());
         overlay(&mut self.mark_change, mark_change.as_ref());
+    }
+
+    /// Overlays the indents of `other` onto `self`. `w:numId="0"` resets inherited left and
+    /// first-line indents at any layer of the cascade, even when no ancestor names a list, while
+    /// preserving right indent and `other`'s own `w:ind` values.
+    fn apply_indents(&mut self, other: &Self) {
+        if other.numbering == Some(ListRef::Removed) {
+            self.indent_left = None;
+            self.indent_first = None;
+        }
+        overlay(&mut self.indent_left, other.indent_left.as_ref());
+        overlay(&mut self.indent_right, other.indent_right.as_ref());
+        overlay(&mut self.indent_first, other.indent_first.as_ref());
+    }
+
+    /// Overlays the on/off flag fields of `other` onto `self`.
+    fn apply_flag_fields(&mut self, other: &Self) {
+        overlay(
+            &mut self.contextual_spacing,
+            other.contextual_spacing.as_ref(),
+        );
+        overlay(&mut self.snap_to_grid, other.snap_to_grid.as_ref());
+        overlay(&mut self.kinsoku, other.kinsoku.as_ref());
+        overlay(&mut self.word_wrap, other.word_wrap.as_ref());
+        overlay(&mut self.overflow_punct, other.overflow_punct.as_ref());
+        overlay(&mut self.bidi, other.bidi.as_ref());
+        overlay(&mut self.widow_control, other.widow_control.as_ref());
+        overlay(&mut self.keep_next, other.keep_next.as_ref());
+        overlay(&mut self.auto_space_latin, other.auto_space_latin.as_ref());
+        overlay(
+            &mut self.auto_space_digits,
+            other.auto_space_digits.as_ref(),
+        );
+        overlay(&mut self.keep_lines, other.keep_lines.as_ref());
+        overlay(
+            &mut self.suppress_line_numbers,
+            other.suppress_line_numbers.as_ref(),
+        );
+        overlay(
+            &mut self.suppress_auto_hyphens,
+            other.suppress_auto_hyphens.as_ref(),
+        );
+        overlay(
+            &mut self.page_break_before,
+            other.page_break_before.as_ref(),
+        );
+        overlay(&mut self.section_end, other.section_end.as_ref());
+        overlay(&mut self.continuous_end, other.continuous_end.as_ref());
+        overlay(
+            &mut self.continuous_break_end,
+            other.continuous_break_end.as_ref(),
+        );
+        overlay(&mut self.before_auto, other.before_auto.as_ref());
+        overlay(&mut self.after_auto, other.after_auto.as_ref());
+        overlay(
+            &mut self.html_auto_spacing,
+            other.html_auto_spacing.as_ref(),
+        );
+        overlay(&mut self.mirror_indents, other.mirror_indents.as_ref());
+        overlay(
+            &mut self.adjust_right_indent,
+            other.adjust_right_indent.as_ref(),
+        );
+        overlay(&mut self.suppress_overlap, other.suppress_overlap.as_ref());
+        overlay(&mut self.tight_wrap, other.tight_wrap.as_ref());
     }
 
     /// Overlays the tab settings `tabs` on the tab settings: each setting replaces the one at
@@ -673,6 +750,7 @@ impl ParaProps {
             bidi: off(self.bidi),
             snap_to_grid: on(self.snap_to_grid),
             kinsoku: on(self.kinsoku),
+            word_wrap: on(self.word_wrap),
             overflow_punct: on(value_of(self.overflow_punct.as_ref())),
             widow_control: on(self.widow_control),
             keep_next: off(self.keep_next),
@@ -684,6 +762,7 @@ impl ParaProps {
             page_break_before: off(self.page_break_before),
             section_end: off(self.section_end),
             continuous_end: off(self.continuous_end),
+            continuous_break_end: off(self.continuous_break_end),
             before_auto: off(self.before_auto),
             after_auto: off(self.after_auto),
             mirror_indents: off(value_of(self.mirror_indents.as_ref())),
@@ -696,10 +775,16 @@ impl ParaProps {
     /// Reads a `w:pPr` element.
     pub(crate) fn read(reader: &mut PartReader, ppr: NodeId) -> Self {
         let mut props = Self::default();
-        for child in reader.doc.child_elements(ppr) {
-            props.read_child(reader, child);
-        }
+        props.read_into(reader, ppr);
         props
+    }
+
+    /// Reads the children of a `w:pPr` element into `self`, letting later siblings override
+    /// earlier ones.
+    pub(crate) fn read_into(&mut self, reader: &mut PartReader, ppr: NodeId) {
+        for child in reader.doc.child_elements(ppr) {
+            self.read_child(reader, child);
+        }
     }
 
     /// The alignment of `w:jc` and the kashidas that come with it.
@@ -750,6 +835,7 @@ impl ParaProps {
             "contextualSpacing" => self.contextual_spacing = Some(off_also_for_none(doc, child)),
             "snapToGrid" => self.snap_to_grid = Some(off_also_for_none(doc, child)),
             "kinsoku" => self.kinsoku = Some(off_also_for_none(doc, child)),
+            "wordWrap" => self.word_wrap = Some(off_also_for_none(doc, child)),
             "overflowPunct" => {
                 self.overflow_punct = Some(SetIn::read(off_also_for_none(doc, child), reader));
             }

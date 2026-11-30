@@ -1,0 +1,548 @@
+import { isAnswer, WorkerChannel, type WorkerLike } from "./channel.js";
+import { takeKey, type ElementCommands } from "./element-keys.js";
+import { moduleUrls } from "./files.js";
+import { fontFolder, type FontSource } from "./fonts.js";
+import {
+  BROWSER_CLOCK,
+  createZoomGesture,
+  listenToZoomGestures,
+  type Clock,
+  type ZoomGesture,
+} from "./gesture.js";
+import { OutlinePanel } from "./outline.js";
+import { listenToScroll, PageLayer, syncScroll } from "./pages.js";
+import { printCopyLimit } from "./print-copies.js";
+import {
+  reason,
+  type Anchor,
+  type FontNeed,
+  type Frame,
+  type FromWorker,
+  type HighlightItem,
+  type Link,
+  type MenuRequest,
+  type Opened,
+  type Rect,
+  type ScrollBlock,
+  type ToWorker,
+  type View,
+  type ZoomKind,
+} from "./protocol.js";
+import { mountShadow } from "./styles.js";
+import { isText, TextShell } from "./text.js";
+import { RECYCLE_MEMORY_BYTES } from "./transfer.js";
+import {
+  fillZoom,
+  listenToBar,
+  showZoom,
+  toolbar,
+  type Controls,
+} from "./toolbar.js";
+
+/** The events of the element, each a `CustomEvent` with its detail. `menu` can be cancelled:
+ * a listener that shows its own context menu calls `preventDefault`, and the browser's menu
+ * then stays closed. */
+export type ViewerEvents = {
+  open: { pageCount: number; zoomSteps: number[]; headings: number };
+  outlinechange: { open: boolean };
+  pagechange: { page: number };
+  viewchange: View;
+  selectionchange: { selected: boolean };
+  menu: MenuRequest;
+  error: { message: string };
+};
+
+/**
+ * `<f-office-viewer>`: a read-only viewer of DOCX files. Its engine and its state run in a
+ * Web Worker, in one WebAssembly module, and the element only draws what the worker's frames
+ * say. Its attributes are `target`, the ID of the Word whose pages it draws, `module`, the URL
+ * of the module's JavaScript glue, `wasm`, the URL of its WebAssembly file when it is not the
+ * glue's own, `dictionaries`, the URL of the word dictionaries' blob, by default next to the
+ * glue, `fonts`, the URL of a font folder, and `chrome`, `full` for the element's own bar of the
+ * file name, the page and the zoom, or `none` for a page that gives its own controls through
+ * the element's calls and events; its property `fontSource` can replace the font folder, and
+ * `outlineOpen` opens and closes the outline panel. `open(bytes, name)` opens a file, and `view` and `showView(view)` read and show
+ * again what the reader sees of it. The element keeps no document of its own. The worker
+ * fetches the dictionaries only for a document whose text needs them. A hyperlink shows its
+ * tooltip, and Ctrl+click (Cmd+click on a Mac) follows it; a right-click on a page, Shift+F10
+ * and the menu key send the event `menu`, for a context menu that calls `followLink`,
+ * `copyText` and `selectAll`, and `selectionchange` says when text becomes selected or no
+ * longer is. The keys of its commands come from the command table.
+ */
+const BaseElement: typeof HTMLElement =
+  typeof HTMLElement === "undefined"
+    ? (class {} as unknown as typeof HTMLElement)
+    : HTMLElement;
+
+export class FOfficeViewer extends BaseElement {
+  /** Makes the worker; tests give one of their own. */
+  static createWorker: () => WorkerLike = () =>
+    new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+
+  /** The clock of the zoom gestures; tests give one of their own. */
+  static clock: Clock | undefined = undefined;
+
+  /** The font source, by default the font folder of the `fonts` attribute. */
+  fontSource: FontSource | null = null;
+
+  readonly #controls: Controls = toolbar();
+  readonly #outline = new OutlinePanel((open) => {
+    this.#resize();
+    this.#emit("outlinechange", { open });
+  });
+  readonly #scroller = document.createElement("div");
+  readonly #pages: PageLayer;
+  readonly #text: TextShell;
+  readonly #channel = new WorkerChannel();
+  #ready: Promise<unknown> | null = null;
+  #opened: Opened | null = null;
+  #frame: Frame | null = null;
+  #zoomKind: ZoomKind = "fixed";
+  #shownView = "";
+  #gesture: ZoomGesture | null = null;
+  #observer: ResizeObserver | null = null;
+  #programmaticScroll = false;
+  #lastMemoryBytes = 0;
+  #printCopiesStarted = false;
+  readonly #onBeforePrint = (): void => {
+    this.preparePrintCopies();
+  };
+
+  constructor() {
+    super();
+    const { root, area, body } = mountShadow(this, this.#scroller);
+    this.#pages = new PageLayer(area);
+    this.#text = new TextShell(
+      root,
+      [this.#scroller, area],
+      this.#controls.search,
+      {
+        send: (m) => {
+          this.#send(m);
+        },
+        menu: (detail) =>
+          !this.dispatchEvent(
+            new CustomEvent("menu", { detail, cancelable: true }),
+          ),
+        select: (selected) => {
+          this.#emit("selectionchange", { selected });
+        },
+      },
+      (this.constructor as typeof FOfficeViewer).clock ?? BROWSER_CLOCK,
+    );
+    body.append(
+      this.#outline.aside,
+      this.#scroller,
+      this.#outline.toggle,
+      this.#controls.search.bar,
+      this.#controls.status,
+      this.#text.mirror,
+    );
+    body.before(this.#controls.header);
+    root.append(this.#pages.sheets.element);
+    this.#listen();
+  }
+
+  connectedCallback(): void {
+    this.#text.connect();
+    this.#connectWorker();
+    window.addEventListener("beforeprint", this.#onBeforePrint);
+    if (typeof ResizeObserver !== "undefined") {
+      this.#observer = new ResizeObserver(() => {
+        this.#resize();
+      });
+      this.#observer.observe(this.#scroller);
+    }
+  }
+
+  disconnectedCallback(): void {
+    window.removeEventListener("beforeprint", this.#onBeforePrint);
+    this.#text.disconnect();
+    this.#observer?.disconnect();
+    this.#channel.disconnect();
+  }
+
+  #connectWorker(): void {
+    const ctor = this.constructor as typeof FOfficeViewer;
+    this.#channel.connect(ctor.createWorker(), (message) => {
+      this.#receive(message);
+    });
+    this.#ready = this.#channel.ask("ready", {
+      kind: "init",
+      ...moduleUrls((name) => this.getAttribute(name), document.baseURI),
+    });
+    this.#ready.catch(() => undefined);
+  }
+
+  #recycleWorker(): void {
+    this.#channel.disconnect();
+    this.#lastMemoryBytes = 0;
+    this.#connectWorker();
+  }
+
+  /** The ID of the target whose pages the viewer draws, or the engine's base target. */
+  get target(): string | null {
+    return this.getAttribute("target");
+  }
+  set target(id: string | null) {
+    if (id === null) this.removeAttribute("target");
+    else this.setAttribute("target", id);
+  }
+  /** Whether the outline panel is open. */
+  get outlineOpen(): boolean {
+    return this.#outline.open;
+  }
+  set outlineOpen(open: boolean) {
+    this.#outline.setOpen(open);
+  }
+  /** Gives the focus to the selection, or to the pages when nothing is selected. */
+  override focus(): void {
+    this.#text.focus();
+  }
+  /** Scrolls the pages as the key `key` does, such as Space or End, with Shift as `shift` says. */
+  scrollByKey(key: string, shift: boolean): boolean {
+    return this.#text.scrollByKey(key, shift);
+  }
+  /** The page that holds the viewport's middle, counted from 0. */
+  get currentPage(): number {
+    return this.#frame?.currentPage ?? 0;
+  }
+  /** What the reader sees of the open document, or null before its first frame. */
+  get view(): View | null {
+    const f = this.#frame;
+    return f && { zoom: this.#zoomKind, factor: f.zoom, place: f.place };
+  }
+  /** Shows a view of the open document, as `view` gave it: its zoom, then its place. */
+  showView(view: View): void {
+    this.setZoom(view.zoom, view.factor);
+    if (view.place) this.#send({ kind: "place", ...view.place });
+  }
+
+  /**
+   * Opens a DOCX file from bytes or a `Blob`/`File` (sliced lazily in the worker without copying
+   * the whole archive into WASM linear memory). Resolves with the page count.
+   */
+  async open(
+    bytes: ArrayBuffer | Uint8Array | Blob,
+    name: string,
+  ): Promise<number> {
+    try {
+      if (this.#lastMemoryBytes > RECYCLE_MEMORY_BYTES) {
+        this.#recycleWorker();
+      }
+      await this.#ready;
+      this.#controls.name.textContent = name;
+      this.#controls.status.textContent = "Opening…";
+      const docx: ArrayBuffer | Blob =
+        bytes instanceof Blob
+          ? bytes
+          : bytes instanceof Uint8Array
+            ? bytes.slice().buffer
+            : bytes.slice(0);
+      const transfer: Transferable[] = docx instanceof ArrayBuffer ? [docx] : [];
+      const needs = await this.#channel.ask(
+        "needs",
+        { kind: "needs", docx, target: this.target },
+        transfer,
+      );
+      const fonts = await this.#fonts(
+        needs.kind === "needs" ? needs.needs : [],
+      );
+      const opened = await this.#channel.ask(
+        "opened",
+        { kind: "open", fonts },
+        fonts,
+      );
+      this.#controls.status.textContent = "";
+      if (opened.kind === "opened") {
+        this.#lastMemoryBytes = opened.memoryBytes ?? this.#lastMemoryBytes;
+        return opened.pageCount;
+      }
+      return 0;
+    } catch (error) {
+      this.#fail(reason(error));
+      throw error;
+    }
+  }
+
+  /** Closes the open document and recycles the worker if WASM linear memory exceeded 128 MiB. */
+  async close(): Promise<void> {
+    if (!this.#opened) return;
+    this.#opened = null;
+    this.#frame = null;
+    this.#printCopiesStarted = false;
+    this.#pages.clear(0);
+    const closed = await this.#channel.ask("closed", { kind: "close" });
+    if (closed.kind === "closed" && closed.memoryBytes > RECYCLE_MEMORY_BYTES) {
+      this.#recycleWorker();
+    }
+  }
+
+  /** Starts background PNG print-copy generation on demand (for browser `Ctrl+P`). */
+  preparePrintCopies(): void {
+    if (!this.#opened || this.#printCopiesStarted) return;
+    this.#printCopiesStarted = true;
+    this.#send({
+      kind: "print-copies",
+      pages: this.#opened.pageCount,
+      limit: printCopyLimit(this.clientWidth),
+    });
+  }
+
+  /**
+   * Writes the open document's pages as F-Office's PDF, each page one PDF page of the same size
+   * with the fonts that the viewer draws with, for printing. Resolves with the file's bytes.
+   */
+  async pdf(): Promise<ArrayBuffer> {
+    this.#controls.status.textContent = "Preparing the pages…";
+    try {
+      const answer = await this.#channel.ask("pdf", { kind: "pdf" });
+      this.#controls.status.textContent = "";
+      return answer.kind === "pdf" ? answer.bytes : new ArrayBuffer(0);
+    } catch (error) {
+      this.#fail(reason(error));
+      throw error;
+    }
+  }
+
+  /** Scrolls to a page, counted from 0. */
+  goToPage(index: number): void {
+    this.#send({ kind: "page", index });
+  }
+
+  /** Scrolls to `page`, optionally focusing a point-space `rect` using `block` placement. */
+  scrollToPageRect(
+    page: number,
+    rect?: Rect,
+    block: ScrollBlock = "center",
+  ): void {
+    this.#send(
+      rect
+        ? { kind: "scroll-rect", page, rect, block }
+        : { kind: "scroll-rect", page, block },
+    );
+  }
+
+  /** Sets lazy per-page highlight overlays rendered by `f-office-docs`. */
+  setHighlights(items: readonly HighlightItem[]): void {
+    this.#send({ kind: "highlights", items });
+  }
+
+  /** Clears all custom highlights, or only those matching `kind`. */
+  clearHighlights(kind?: string): void {
+    this.#send(
+      kind
+        ? { kind: "clear-highlights", highlightKind: kind }
+        : { kind: "clear-highlights" },
+    );
+  }
+
+  /** Follows a hyperlink that a `menu` event gave: to its bookmark, with the focus on the
+   * pages, or to its web or mail address in a new tab. */
+  followLink(link: Link): void {
+    this.#text.followLink(link);
+  }
+
+  /** Writes `text`, or the selected text when it is null, to the clipboard. */
+  copyText(text: string | null): void {
+    this.#text.copyText(text);
+  }
+
+  /** Selects the whole story of the last press. */
+  selectAll(): void {
+    this.#text.selectAll();
+  }
+
+  /** Opens the search bar with the focus in its field. */
+  find(): void {
+    this.#text.openSearch();
+  }
+
+  /** Sets the zoom, around the anchor or the viewport's middle. */
+  setZoom(zoom: ZoomKind, factor = 1, anchor: Anchor | null = null): void {
+    this.#gesture?.stop();
+    this.#zoomKind = zoom;
+    this.#send({ kind: "zoom", zoom, factor, anchor });
+  }
+
+  /** Zooms one step in or out, around the anchor or the viewport's middle. */
+  zoomStep(inward: boolean, anchor: Anchor | null = null): void {
+    this.#gesture?.stop();
+    this.#zoomKind = "fixed";
+    this.#send({ kind: "step", inward, anchor });
+  }
+
+  #fonts(needs: readonly FontNeed[]): Promise<ArrayBuffer[]> {
+    const source =
+      this.fontSource ??
+      fontFolder(
+        new URL(this.getAttribute("fonts") ?? "fonts/", document.baseURI),
+      );
+    return source(needs);
+  }
+
+  #send(message: ToWorker): void {
+    if (!this.#opened) return;
+    if (!PASSIVE_MESSAGES.has(message.kind)) this.#programmaticScroll = true;
+    this.#channel.post(message);
+  }
+
+  #receive(message: FromWorker): void {
+    if (isText(message)) {
+      this.#text.receive(message);
+      return;
+    }
+    if (isAnswer(message)) {
+      if (message.kind === "opened") {
+        this.#open(message);
+      }
+      this.#channel.answer(message);
+      return;
+    }
+    switch (message.kind) {
+      case "frame":
+        this.#show(message.frame);
+        return;
+      case "drawing":
+        this.#pages.draw(message);
+        return;
+      case "print-copy":
+        this.#pages.sheets.take(message);
+        return;
+      case "error":
+        this.#error(message.message);
+    }
+  }
+
+  #open(opened: Opened): void {
+    this.#opened = opened;
+    this.#frame = null;
+    this.#zoomKind = "fixed";
+    this.#shownView = "";
+    this.#gesture?.stop();
+    this.#gesture = createZoomGesture(
+      opened,
+      this.#scroller,
+      (s, o) => {
+        this.#pages.stretch(s, o);
+      },
+      (factor, anchor) => {
+        this.#zoomKind = "fixed";
+        this.#send({ kind: "gesture", factor, anchor });
+      },
+      () => {
+        this.#send({ kind: "gesture-end" });
+      },
+      FOfficeViewer.clock,
+    );
+    this.#pages.clear(opened.pageCount);
+    this.#printCopiesStarted = false;
+    if (this.getAttribute("print-copies") === "eager") {
+      this.preparePrintCopies();
+    }
+    this.#text.reset();
+    fillZoom(this.#controls.zoom, opened.zoomSteps);
+    this.#controls.count.textContent = String(opened.pageCount);
+    this.#controls.page.max = String(opened.pageCount);
+    const outlined = this.#outline.open;
+    this.#outline.fill(opened.outline, this.clientWidth, (index) => {
+      this.#send({ kind: "heading", index });
+    });
+    if (this.#outline.open === outlined) {
+      // A change of the outline resized the pages already.
+      this.#resize();
+    }
+    this.#emit("open", {
+      pageCount: opened.pageCount,
+      zoomSteps: opened.zoomSteps,
+      headings: opened.outline.length,
+    });
+  }
+
+  #show(frame: Frame): void {
+    const page = frame.currentPage;
+    const prev = this.#frame;
+    const moved = prev?.currentPage !== page;
+    if (prev?.currentHeading !== frame.currentHeading) {
+      this.#outline.mark(frame.currentHeading);
+    }
+    this.#frame = frame;
+    this.#pages.show(frame);
+    this.#text.shown(frame);
+    const applied = this.#programmaticScroll || prev?.zoom !== frame.zoom;
+    this.#programmaticScroll = false;
+    syncScroll(this.#scroller, frame.scroll, applied);
+    this.#gesture?.shown(frame.zoom);
+    showZoom(this.#controls.zoom, this.#zoomKind, frame.zoom);
+    if (moved) {
+      this.#controls.page.value = String(page + 1);
+      this.#emit("pagechange", { page });
+    }
+    this.#viewChanged();
+  }
+
+  #viewChanged(): void {
+    const view = this.view;
+    const shown = JSON.stringify(view);
+    if (view && shown !== this.#shownView) {
+      this.#shownView = shown;
+      this.#emit("viewchange", view);
+    }
+  }
+
+  #resize(): void {
+    const ratio = window.devicePixelRatio || 1;
+    const { clientWidth: width, clientHeight: height } = this.#scroller;
+    this.#send({ kind: "resize", width, height, ratio });
+  }
+
+  #error(message: string): void {
+    if (!this.#channel.reject(message)) this.#fail(message);
+  }
+
+  #fail(message: string): void {
+    this.#controls.status.textContent = message;
+    this.#emit("error", { message });
+  }
+
+  #emit<K extends keyof ViewerEvents>(kind: K, detail: ViewerEvents[K]): void {
+    this.dispatchEvent(new CustomEvent(kind, { detail }));
+  }
+
+  #listen(): void {
+    const schedule = (run: () => void) => {
+      (FOfficeViewer.clock ?? BROWSER_CLOCK).frame(run);
+    };
+    listenToScroll(this.#scroller, schedule, (left, top) => {
+      this.#send({ kind: "scroll", left, top });
+    });
+    listenToBar(this.#controls, this);
+    this.addEventListener("keydown", (event) => {
+      this.#key(event);
+    });
+    listenToZoomGestures(this.#scroller, () => this.#gesture);
+  }
+
+  #key(event: KeyboardEvent): void {
+    const commands: ElementCommands = {
+      zoomStep: (inward) => {
+        this.zoomStep(inward);
+      },
+      actualSize: () => {
+        this.setZoom("fixed", 1);
+      },
+      pageMenu: () => this.#text.menuAtCaret(),
+    };
+    if (this.#text.key(event) || takeKey(event, commands))
+      event.preventDefault();
+  }
+}
+
+const PASSIVE_MESSAGES = new Set<ToWorker["kind"]>(["scroll", "hover", "read"]);
+
+/** Defines `<f-office-viewer>` once. */
+export function defineViewer(): void {
+  if (typeof customElements !== "undefined" && !customElements.get("f-office-viewer")) {
+    customElements.define("f-office-viewer", FOfficeViewer);
+  }
+}

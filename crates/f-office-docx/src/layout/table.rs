@@ -87,6 +87,10 @@ impl MergeAbove {
 #[derive(Clone)]
 struct Slot<'t> {
     cell: &'t Cell,
+    /// The previous cell of the same row in logical document stream order, if any.
+    prev_cell: Option<&'t Cell>,
+    /// The next cell of the same row in logical document stream order, if any.
+    next_cell: Option<&'t Cell>,
     /// What the table style gives the paragraphs of the cell.
     style: TableStyle,
     /// The shading that the cell's fill draws (see `TableGrid::fill_shading`).
@@ -542,7 +546,8 @@ impl Layout<'_> {
         let kept_before = self.previous.as_ref().is_some_and(|previous| previous.kept);
         // The space after the paragraph before the table stays above it, unless contextual
         // spacing removes it before the first paragraph of the first cell.
-        if let Some(previous) = self.previous.take() {
+        let prev_before_table = self.previous.take();
+        if let Some(previous) = &prev_before_table {
             let first = table
                 .rows
                 .first()
@@ -562,6 +567,9 @@ impl Layout<'_> {
                 self.advance_space(previous.after);
             }
         }
+        let table_prev =
+            prev_before_table.map_or_else(|| self.cell_prev_style.clone(), |p| p.style);
+        let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
         let outer = self.column.clone();
         let least = self.least_widths_for(table, &style);
         let mut table_column = outer.clone();
@@ -589,8 +597,17 @@ impl Layout<'_> {
         } else {
             Paging::Whole
         };
-        self.rows(&shape, (paging, paginate.then_some(around)));
+        let start_area = (self.output.pages.len(), self.column_index);
+        self.rows(&mut shape, (paging, paginate.then_some(around)));
+        self.table_prev_style = outer_table_prev;
         self.column = outer;
+        if (self.output.pages.len(), self.column_index) != start_area
+            && let Some(&(left, width)) = self.columns.get(self.column_index)
+        {
+            self.column.left = left;
+            self.column.origin = left;
+            self.column.width = width;
+        }
         self.previous = None;
         let kept_last = table
             .rows
@@ -776,7 +793,7 @@ impl Layout<'_> {
     /// Lays out the rows of a table from the current position down, breaking across pages as
     /// `paging` says. `around` holds the blocks around a table in the flow of the body, whose
     /// rows can be kept with the next row.
-    fn rows(&mut self, shape: &Shape, (paging, around): (Paging, Option<Around<'_>>)) {
+    fn rows(&mut self, shape: &mut Shape, (paging, around): (Paging, Option<Around<'_>>)) {
         let paginate = paging != Paging::Whole;
         self.warn_of_table_features(&shape.grid);
         // The table takes the next number of its story, which the line records of its cells
@@ -816,6 +833,27 @@ impl Layout<'_> {
         self.table_number = outer;
     }
 
+    /// Realigns an inline body table's shape to the current column after moving to a new column
+    /// or mirrored page, returning the horizontal shift of the table's left edge.
+    fn realign_table(&mut self, shape: &mut Shape) -> Length {
+        let Some(&(left, width)) = self.columns.get(self.column_index) else {
+            return Length::ZERO;
+        };
+        let column = Column {
+            left,
+            origin: left,
+            width,
+            cell: None,
+            ..self.column.clone()
+        };
+        let context = self.shape_context();
+        let dx = shape.realign_to(&column, &context);
+        if shape.follows_column() {
+            self.column.origin = left;
+        }
+        dx
+    }
+
     /// Moves items down, such as the content of a merged cell for its vertical alignment.
     pub(super) fn shift(&mut self, range: Range<usize>, dy: Length) {
         // Only the records of cell lines move with a table's items.
@@ -832,17 +870,25 @@ impl Layout<'_> {
     }
 }
 
-/// Moves `items` down by `dy`: every place of each item, in a group too.
-pub(super) fn move_items(items: &mut [Item], dy: Length) {
+/// Moves `items` by `(dx, dy)`: every place of each item, in a group too.
+pub(super) fn move_items_by(items: &mut [Item], dx: Length, dy: Length) {
+    if dx == Length::ZERO && dy == Length::ZERO {
+        return;
+    }
     for item in items {
         item.map_places(
             |p| Point {
-                x: p.x,
+                x: p.x + dx,
                 y: p.y + dy,
             },
             |v| v,
         );
     }
+}
+
+/// Moves `items` down by `dy`: every place of each item, in a group too.
+pub(super) fn move_items(items: &mut [Item], dy: Length) {
+    move_items_by(items, Length::ZERO, dy);
 }
 
 /// How far the content of a cell moves down for its vertical alignment, given the free space

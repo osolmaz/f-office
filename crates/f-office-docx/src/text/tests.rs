@@ -254,6 +254,7 @@ impl crate::Fonts for Shaping {
                     glyphs.push(shaped(901, 0, (40, 120), base));
                 }
                 '\u{06CC}' => glyphs.push(shaped(u32::from('\u{064A}'), 90, (0, 0), at)),
+                ' ' => glyphs.push(shaped(u32::from(' '), 100, (0, 0), at)),
                 _ => glyphs.push(shaped(u32::from(ch), 90, (0, 0), at)),
             }
         }
@@ -404,9 +405,9 @@ fn shaped_run_of(
 fn a_stretch_of_a_shaped_script_takes_the_glyphs_of_the_layout_tables() {
     // A beh, a lam with its alef, a space and a beh with a fatha. The letters have the
     // shaper's advance of 90 units, the ligature writes the character that the font maps
-    // to its glyph and stands for the alef too, and the mark has its offset. The space is
-    // outside the stretches: it has its own advance, and the kerning of the run does not
-    // touch a shaped glyph.
+    // to its glyph and stands for the alef too, and the mark has its offset. The space
+    // between Arabic words stays in the Arabic stretch with its own advance and character,
+    // and the kerning of the run does not touch a shaped glyph.
     let glyphs = shaped_run(&Shaping, "بلا ب\u{064E}");
     assert_eq!(
         glyphs,
@@ -417,6 +418,93 @@ fn a_stretch_of_a_shaped_script_takes_the_glyphs_of_the_layout_tables() {
             ('ب', u32::from('ب'), 18, false, (0, 0)),
             ('\u{064E}', 901, 0, false, (8, 24)),
         ]
+    );
+}
+
+#[test]
+fn arabic_space_and_punctuation_stay_in_the_arabic_stretch_when_sharing_its_face() {
+    /// Fake font whose OpenType shaper kerns `و` before ` ` or `.` by -20 units and ` ` before
+    /// `ك` by -30 units, and whose character map maps an Arabic control character onto space so
+    /// we verify `LowestMappedCharacter` never rewrites `' '` to an Arabic code point.
+    struct ArabicSpaceKern;
+    impl crate::Fonts for ArabicSpaceKern {
+        fn face(&self, family: &FamilyName, bold: bool, italic: bool) -> Option<crate::ChosenFace> {
+            Joining.face(family, bold, italic)
+        }
+        fn glyph(&self, _font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+            Some(if ch == '\u{061C}' {
+                u32::from(' ')
+            } else {
+                u32::from(ch)
+            })
+        }
+        fn advance(&self, _font: f_office_fonts::FontId, _glyph: u32) -> Option<u16> {
+            Some(100)
+        }
+        fn shape(
+            &self,
+            _font: f_office_fonts::FontId,
+            request: &f_office_fonts::ShapeRequest<'_>,
+        ) -> Result<Vec<f_office_fonts::ShapedGlyph>, f_office_fonts::ShapeFailure> {
+            let chars: Vec<(usize, char)> = request.text.char_indices().collect();
+            let mut out = Vec::with_capacity(chars.len());
+            for (i, &(at, ch)) in chars.iter().enumerate() {
+                let next = chars.get(i + 1).map(|&(_, c)| c);
+                let (adv, xoff) = match (ch, next) {
+                    ('و', Some(' ' | '.')) => (80, -20),
+                    (' ', Some('ك')) => (70, -30),
+                    _ => (100, 0),
+                };
+                out.push(f_office_fonts::ShapedGlyph {
+                    glyph: u32::from(ch),
+                    advance: adv,
+                    offset: (xoff, 0),
+                    cluster: at,
+                });
+            }
+            Ok(out)
+        }
+    }
+
+    let glyphs = shaped_run(&ArabicSpaceKern, "أو كتب");
+    assert_eq!(
+        glyphs,
+        [
+            ('أ', u32::from('أ'), 20, false, (0, 0)),
+            ('و', u32::from('و'), 16, false, (-4, 0)),
+            (' ', u32::from(' '), 14, false, (-6, 0)),
+            ('ك', u32::from('ك'), 20, false, (0, 0)),
+            ('ت', u32::from('ت'), 20, false, (0, 0)),
+            ('ب', u32::from('ب'), 20, false, (0, 0)),
+        ]
+    );
+    let punct = shaped_run(&ArabicSpaceKern, "أو.الم");
+    assert_eq!(punct[1], ('و', u32::from('و'), 16, false, (-4, 0)));
+    assert_eq!(punct[2], ('.', u32::from('.'), 20, false, (0, 0)));
+
+    // When `rtl` is unset and ASCII vs complex script use different fonts, spaces keep their
+    // own ASCII face and do not merge into the Arabic stretch.
+    let diff_fonts = Only(&["Latin", "Complex"]);
+    let props = RunProps {
+        font_ascii: Some(crate::props::FontRef::Name("Latin".into())),
+        font_hansi: Some(crate::props::FontRef::Name("Latin".into())),
+        font_cs: Some(Box::new(crate::props::FontRef::Name("Complex".into()))),
+        ..RunProps::default()
+    };
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let mut shaper =
+        super::Shaper::new(&diff_fonts, &theme, &table, &super::ShaperSettings::base());
+    let mut mixed = Vec::new();
+    shaper.measure(&props, "أو الم", &mut mixed);
+    assert_eq!(
+        mixed
+            .iter()
+            .map(|g| shaper.faces[g.face.0].font.index())
+            .collect::<Vec<_>>(),
+        [1, 1, 0, 1, 1, 1]
     );
 }
 
@@ -1593,6 +1681,32 @@ fn a_spaced_glyph_keeps_its_own_written_width_and_carries_its_spacing() {
             .iter()
             .all(|g| g.written.is_none() && g.spacing == Length::ZERO)
     );
+}
+
+#[test]
+fn clamps_condensed_character_spacing_at_zero_advance() {
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    // At 10 pt, a glyph of 100 units is 25,400 wide; condensing by 2 pt (-50,800) clamps
+    // advance to 0 and caps spacing at -25,400 so ExtrasOnTheirOwn steps 0 rather than backward.
+    let props = RunProps {
+        font_ascii: Some(crate::props::FontRef::Name("Any".into())),
+        spacing: Length::from_twips(-40),
+        ..RunProps::default()
+    };
+    let settings = super::ShaperSettings::base_with(|p| {
+        p.with_variant(crate::quirks::DeviceAdvance::ExtrasOnTheirOwn)
+    });
+    let mut shaper = super::Shaper::new(&Joining, &theme, &table, &settings);
+    let mut glyphs = Vec::new();
+    shaper.measure(&props, "a ", &mut glyphs);
+    let measured: Vec<(i64, i64)> = glyphs
+        .iter()
+        .map(|g| (g.advance.units(), g.spacing.units()))
+        .collect();
+    assert_eq!(measured, [(0, -25_400), (0, -25_400)]);
 }
 
 #[test]

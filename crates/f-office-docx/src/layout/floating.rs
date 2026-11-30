@@ -243,29 +243,107 @@ impl Layout<'_> {
         let (x, y) = self.in_cell(drawing, (x, y), size.width);
         let x = self.within_page_width(drawing, x, size, s.width);
         let y = self.below_top_margin(drawing, y, size, (vertical.text.0, paragraph));
+        let (upward, pinned) = self.upward_wrap_slot(drawing);
+        let y = pinned.as_ref().map_or(y, |p| p.y);
         self.lower_cell_floor(drawing, y + size.height, cell_top.is_some());
+        // A text box that fits its text keeps the text out of its side down to the bottom of
+        // the fitted box.
+        let height = self.drawn_height(drawing, size, (x, y));
+        self.record_floating_wrap(drawing, (x, y, size, height, paragraph), (upward, pinned));
+        self.show_floating((drawing, size), (x, y), (s.width, p.height));
+    }
+
+    /// Whether this layout is filling a header or footer story.
+    pub(super) fn is_header_or_footer_story(&self) -> bool {
+        matches!(
+            self.story.as_ref().map(|story| &story.kind),
+            Some(super::StoryKind::Header { .. } | super::StoryKind::Footer { .. })
+        )
+    }
+
+    /// Allocates the upward-wrap slot (body, mode-15+ header/footer, or table cell) for a wrapped
+    /// paragraph- or line-anchored drawing and returns any pinned pass-1 placement on the current
+    /// page, story, or cell.
+    fn upward_wrap_slot(
+        &mut self,
+        drawing: &Floating,
+    ) -> (Option<(bool, usize)>, Option<super::UpwardWrap>) {
+        if !drawing.v.from.follows_text() || drawing.wrap.is_none() {
+            return (None, None);
+        }
+        let in_body = self.column.cell.is_none() && self.story.is_none() && self.page.is_none();
+        let in_modern_hf = self.column.cell.is_none()
+            && self.is_header_or_footer_story()
+            && self.uses_modern_floating_layout();
+        if in_body || in_modern_hf {
+            let ordinal = self.body_floatings;
+            self.body_floatings += 1;
+            let page = self.output.pages.len();
+            let earlier = self
+                .story_earlier_wraps
+                .as_deref()
+                .unwrap_or(&self.context.earlier.wraps);
+            let pinned = earlier
+                .upward
+                .iter()
+                .find(|u| u.ordinal == ordinal && u.page == page)
+                .cloned();
+            return (Some((false, ordinal)), pinned);
+        }
+        if self.column.cell.is_some() {
+            let ordinal = self.cell_floatings;
+            self.cell_floatings += 1;
+            let pinned = self
+                .cell_upward_earlier
+                .iter()
+                .find(|u| u.ordinal == ordinal)
+                .cloned();
+            return (Some((true, ordinal)), pinned);
+        }
+        (None, None)
+    }
+
+    /// Records the wrap band or box of `drawing`, reusing an upward-wrap already loaded at the
+    /// start of the page/cell when `pinned` is present, and noting any paragraph- or line-anchored
+    /// wrap whose top reaches above its anchor (`paragraph`) for the next pass.
+    fn record_floating_wrap(
+        &mut self,
+        drawing: &Floating,
+        (x, y, size, height, paragraph): (Length, Length, Size, Length, Length),
+        (upward, pinned): (Option<(bool, usize)>, Option<super::UpwardWrap>),
+    ) {
+        if let Some(pinned) = pinned {
+            if matches!(upward, Some((false, _))) {
+                self.output.found.upward.push(pinned);
+            }
+            return;
+        }
         // A drawing placed from the page or its margins lies where it lies whatever the text
         // before its anchor does, so a later pass keeps that text out of its wrap too.
         let early = early_wrap(drawing) && self.column.cell.is_none();
         let page = (self.output.pages.len(), early);
-        // A text box that fits its text keeps the text out of its side down to the bottom of
-        // the fitted box.
-        let height = self.drawn_height(drawing, size, (x, y));
-        let earlier = &self.context.earlier.wraps;
-        let band = decisions::band_height(&self.context.quirks, height);
-        match drawing.wrap {
-            Some(Wrap::TopAndBottom { above, below }) => keep_wrap(
-                page,
-                super::Band {
+        let earlier = self
+            .story_earlier_wraps
+            .as_deref()
+            .unwrap_or(&self.context.earlier.wraps);
+        let band_height = decisions::band_height(&self.context.quirks, height);
+        let shape = match drawing.wrap {
+            Some(Wrap::TopAndBottom { above, below }) => {
+                let band = super::Band {
                     top: y - above,
-                    bottom: y + band + below,
+                    bottom: y + band_height + below,
                     left: x,
                     right: x + size.width,
-                },
-                &mut self.bands,
-                &mut self.output.found.bands,
-                &earlier.bands,
-            ),
+                };
+                keep_wrap(
+                    page,
+                    band,
+                    &mut self.bands,
+                    &mut self.output.found.bands,
+                    &earlier.bands,
+                );
+                Some((band.top, super::UpwardShape::Band(band)))
+            }
             Some(Wrap::Beside {
                 distances,
                 sides,
@@ -278,7 +356,7 @@ impl Layout<'_> {
                     .and_then(|polygon| decisions::stepped_lines(&self.context.quirks, polygon))
                     .is_some();
                 let polygon = polygon.unwrap_or_default();
-                let below = y + band + distances.bottom;
+                let below = y + band_height + distances.bottom;
                 // A polygon that is not a rectangle keeps the lines out of its outline on each
                 // line's band where the target follows the outline.
                 let outline = Some(&drawing.outline)
@@ -301,15 +379,49 @@ impl Layout<'_> {
                 };
                 keep_wrap(
                     page,
-                    square,
+                    square.clone(),
                     &mut self.squares,
                     &mut self.output.found.squares,
                     &earlier.squares,
                 );
+                Some((square.top, super::UpwardShape::Square(square)))
             }
-            None => {}
+            None => None,
+        };
+        if let (Some((in_cell, ordinal)), Some((wrap_top, wrap))) = (upward, shape) {
+            self.note_upward_wrap(in_cell, ordinal, (y, wrap_top, paragraph), wrap);
         }
-        self.show_floating((drawing, size), (x, y), (s.width, p.height));
+    }
+
+    /// Notes a paragraph- or line-anchored wrap that reaches above its anchor (`wrap_top <
+    /// paragraph`) when earlier content exists in the same column or table cell.
+    fn note_upward_wrap(
+        &mut self,
+        in_cell: bool,
+        ordinal: usize,
+        (y, wrap_top, paragraph): (Length, Length, Length),
+        wrap: super::UpwardShape,
+    ) {
+        if wrap_top >= paragraph {
+            return;
+        }
+        if in_cell {
+            if self.cell_top.is_some_and(|ct| paragraph > ct) {
+                self.cell_upward_found.push(super::UpwardWrap {
+                    page: 0,
+                    ordinal,
+                    y,
+                    wrap,
+                });
+            }
+        } else if paragraph > self.column_top {
+            self.output.found.upward.push(super::UpwardWrap {
+                page: self.output.pages.len(),
+                ordinal,
+                y,
+                wrap,
+            });
+        }
     }
 
     /// The size of a text box whose body does not wrap: as wide as its widest line with its
@@ -493,6 +605,12 @@ impl Layout<'_> {
         clamped - offset
     }
 
+    /// Whether this document uses the Word 2013+ (compatibility mode 15) floating-drawing layout
+    /// rules (`keeps_drawings_below_top_margin`).
+    pub(super) fn uses_modern_floating_layout(&self) -> bool {
+        self.settings.mode_rules.keeps_drawings_below_top_margin()
+    }
+
     /// Whether this layout clamps body wrapped drawings vertically between the top margin and the
     /// body bottom (`keeps_drawings_below_top_margin`, compatibility mode 15 and later).
     fn clamps_floating_vertically(&self, drawing: &Floating) -> bool {
@@ -500,7 +618,7 @@ impl Layout<'_> {
             && self.page.is_none()
             && self.column.cell.is_none()
             && drawing.v.from.follows_text()
-            && self.settings.mode_rules.keeps_drawings_below_top_margin()
+            && self.uses_modern_floating_layout()
     }
 
     /// Whether any wrapped floating drawing anchored to `paragraph` (placed from its paragraph or
@@ -586,6 +704,12 @@ impl Layout<'_> {
     /// table cell is the cell's: it takes the place of the margins. In a table cell, a drawing
     /// placed from the margins counts from the cell's text column too.
     fn across(&self, h: Position, areas: Areas) -> (Position, Areas) {
+        let h = Position {
+            align: h
+                .align
+                .map(|align| align.on_page(self.current_page_is_even())),
+            ..h
+        };
         let in_cell = self.column.cell.is_some();
         if h.from != Relative::Column && !(in_cell && h.from == Relative::Area(PageArea::Margin)) {
             return (h, areas);
@@ -1670,6 +1794,47 @@ impl Layout<'_> {
         decisions::line_wrap_band(&self.context.quirks, (size.height, size.step()))
     }
 
+    /// In compatibility modes below 15, returns the vertical position to which a body paragraph
+    /// with `w:keepLines` moves when one of its lines starts above a wrapped drawing's `top` yet
+    /// overlaps that wrap's band: `(sq.top, true)` when the first line overlaps a wrap top (so the
+    /// paragraph keeps its own space before below `sq.top`), or `(line_y, false)` when a later
+    /// line at `line_y` is the first to overlap a wrap top.
+    pub(super) fn keep_lines_wrap_target(
+        &self,
+        line_bands: &[(Length, Length)],
+    ) -> Option<(Length, bool)> {
+        if self.uses_modern_floating_layout()
+            || self.column.cell.is_some()
+            || self.story.is_some()
+            || self.squares.is_empty()
+        {
+            return None;
+        }
+        let col_left = self.column.left;
+        let col_right = col_left + self.column.width;
+        let mut y = self.y;
+        for (idx, &(height, band)) in line_bands.iter().enumerate() {
+            let bottom = y + band;
+            let hit = self
+                .squares
+                .iter()
+                .filter(|sq| {
+                    sq.start_past == StartPastWrap::FirstLineIndent
+                        && sq.right > col_left
+                        && sq.left < col_right
+                        && y < sq.top
+                        && sq.top < bottom
+                })
+                .map(|sq| sq.top)
+                .min();
+            if let Some(sq_top) = hit {
+                return Some(if idx == 0 { (sq_top, true) } else { (y, false) });
+            }
+            y += height;
+        }
+        None
+    }
+
     /// Moves the current position below every drawing that starts above it and reaches
     /// below it, after a clearing line break.
     pub(super) fn clear_floats(&mut self) {
@@ -1766,11 +1931,11 @@ fn place(
     // An aligned drawing aligns its box together with the effect extent around it, such as a
     // shadow.
     match (position.align, position.share) {
-        (Some(Align::Start), _) => start + lead,
+        (Some(Align::Start | Align::Inside), _) => start + lead,
         (Some(Align::Center), _) => {
             start + lead + (end - start - size - lead - trail).div_toward_zero(2)
         }
-        (Some(Align::End), _) => end - size - trail,
+        (Some(Align::End | Align::Outside), _) => end - size - trail,
         // The file gives the share without a bound: a share whose part of the area does not
         // fit in a length places the drawing by its offset.
         (None, Some(share)) => {

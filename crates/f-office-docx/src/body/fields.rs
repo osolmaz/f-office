@@ -573,15 +573,24 @@ impl Field {
     }
 
     /// The format that the computed `value` of the field takes from its code run: for a page
-    /// number or page count, when the code has no `\* MERGEFORMAT`. Word
+    /// number, page count, or `STYLEREF` field, when the code has no `\* MERGEFORMAT`. Word
     /// for Windows lays out and draws the value with the size, face, weight, slant and color of
-    /// the code run, and with `\* MERGEFORMAT` with those of the run of the stored result.
+    /// the code run (and for `STYLEREF`, its character style), and with `\* MERGEFORMAT` with
+    /// those of the run of the stored result.
     fn value_format(&self, value: &Content) -> Option<CodeFormat> {
-        let page_number = matches!(value, Content::PageNumber | Content::PageCount);
-        if page_number && !merges_format(&self.code) {
-            self.code_run
-                .as_ref()
-                .map(|code| CodeFormat::of(&code.props))
+        let formatted = matches!(
+            value,
+            Content::PageNumber | Content::PageCount | Content::StyleRef(_)
+        );
+        if formatted && !merges_format(&self.code) {
+            self.code_run.as_ref().map(|code| {
+                let format = CodeFormat::of(&code.props);
+                if matches!(value, Content::StyleRef(_)) {
+                    format.with_style(code.style.clone())
+                } else {
+                    format
+                }
+            })
         } else {
             None
         }
@@ -625,6 +634,9 @@ impl Field {
             if text_shown || self.locked || updates != Updates::References {
                 return None;
             }
+        }
+        if self.locked && matches!(value, Content::StyleRef(_)) {
+            return None;
         }
         let stored = || stored.get(self.index).cloned().unwrap_or_default();
         match &mut value {
@@ -744,7 +756,9 @@ impl Fields {
             let run_rtl = self.run_rtl;
             if let Some(field) = self.open.last_mut() {
                 field.code_rtl = field.code_rtl.or(run_rtl);
-                if field.code_run.is_none() {
+                if field.code_run.is_none()
+                    || (field.code.trim().is_empty() && !code.trim().is_empty())
+                {
                     field.code_run.clone_from(&self.run_code);
                 }
                 field.code.push_str(&code);

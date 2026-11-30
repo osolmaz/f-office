@@ -32,8 +32,11 @@ pub(super) fn read_paragraph(reader: &mut PartReader, node: NodeId) -> Paragraph
         runs: Vec::new(),
         source: SourceSpan::of(doc, node),
     };
-    if let Some(ppr) = doc.child(node, W, "pPr") {
-        paragraph.props = ParaProps::read(reader, ppr);
+    for ppr in doc
+        .child_elements(node)
+        .filter(|child| doc.is(*child, W, "pPr"))
+    {
+        paragraph.props.read_into(reader, ppr);
         // A paragraph's properties belong to its mark, so a tracked change of them marks the
         // paragraph's last line, as a formatting change of the mark does.
         if doc.child(ppr, W, "pPrChange").is_some() {
@@ -768,10 +771,37 @@ mod tests {
     use f_office_units::Length;
     use f_office_xml::{Document, Limits};
 
-    use super::read_inline;
+    use super::{read_inline, read_paragraph};
     use crate::body::Content;
     use crate::ns::{W, WP};
+    use crate::props::{Alignment, ListLevel, ListRef};
     use crate::reader::PartReader;
+
+    #[test]
+    fn merges_multiple_ppr_siblings_with_later_overriding_earlier() {
+        let xml = format!(
+            concat!(
+                r#"<w:p xmlns:w="{w}">"#,
+                r#"<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr><w:ind w:left="720"/></w:pPr>"#,
+                r#"<w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="2"/></w:numPr><w:jc w:val="right"/><w:spacing w:after="240"/></w:pPr>"#,
+                r#"<w:r><w:t>text</w:t></w:r></w:p>"#,
+            ),
+            w = W
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let paragraph = read_paragraph(&mut PartReader::new(&doc), doc.root().unwrap());
+        assert_eq!(
+            paragraph.props.numbering,
+            Some(ListRef::Id(std::num::NonZeroU32::new(2).unwrap()))
+        );
+        assert_eq!(paragraph.props.numbering_level, Some(ListLevel::At(1)));
+        assert_eq!(paragraph.props.indent_left, Length::from_twips(720));
+        assert_eq!(paragraph.props.alignment, Some(Alignment::End));
+        assert_eq!(
+            paragraph.props.space_after(),
+            Length::from_twips(240).unwrap()
+        );
+    }
 
     #[test]
     fn sizes_an_inline_drawing_whose_extents_add_up_beyond_the_range_of_a_length() {

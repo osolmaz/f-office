@@ -76,10 +76,13 @@ impl Layout<'_> {
             row: slot.row + 1,
             column: slot.first + 1,
         });
+        let prev_style = self.cell_prev_style(slot);
+        let outer_prev_style = std::mem::replace(&mut self.cell_prev_style, prev_style);
         // A cell that hides its end-of-cell mark leaves out an empty last paragraph.
         self.blocks(slot.cell.shown_blocks());
         self.cell_floor = outer_floor;
         self.cell_place = outer_place;
+        self.cell_prev_style = outer_prev_style;
         self.previous = None;
         let used = self.y - frame_top;
         let down = align(slot.align(), across - used);

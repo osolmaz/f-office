@@ -23,15 +23,19 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo test -p f-office-docs --features datagen
 
   wasm-and-npm:
-    name: WebAssembly and @f-office/core + @f-office/docs smoke test
+    name: WebAssembly and @f-office npm packages
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Ensure wasm32 target on pinned toolchain
         run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.20.0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -40,14 +44,15 @@ jobs:
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
           curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar -xz -C "${RUNNER_TEMP}"
           echo "${RUNNER_TEMP}/binaryen-version_133/bin" >> "${GITHUB_PATH}"
-      - name: Build and smoke-test @f-office/core and @f-office/docs
+      - name: Build, test, and verify @f-office/core, @f-office/docs, and @f-office/docs-react
         run: |
-          npm --prefix packages/core ci || npm --prefix packages/core install
+          pnpm --dir packages install
           node packages/core/scripts/build.mjs
           node packages/core/scripts/smoke.mjs
-          (cd packages/core && npm pack --dry-run)
           npx --yes publint packages/core
           node packages/docs/scripts/build.mjs
           node packages/docs/scripts/smoke.mjs
-          (cd packages/docs && npm pack --dry-run)
           npx --yes publint packages/docs
+          pnpm --dir packages/docs-react check
+          npx --yes publint packages/docs-react
+          node packages/scripts/vite-smoke.mjs

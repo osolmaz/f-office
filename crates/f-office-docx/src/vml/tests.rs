@@ -724,7 +724,7 @@ fn aligns_only_with_a_value_of_the_axis_in_any_case() {
     );
     assert_eq!(
         placed("inside", "outside"),
-        (Some(Align::Start), Some(Align::End))
+        (Some(Align::Inside), Some(Align::End))
     );
     // A value of the other axis or an unknown value leaves the offset.
     assert_eq!(placed("bottom", "right"), (None, None));

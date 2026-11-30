@@ -39,8 +39,9 @@ jobs:
           CARGO_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
           CORE_VER=$(node -p 'require("./packages/core/package.json").version')
           DOCS_VER=$(node -p 'require("./packages/docs/package.json").version')
-          if [ "${CARGO_VER}" != "${VERSION}" ] || [ "${CORE_VER}" != "${VERSION}" ] || [ "${DOCS_VER}" != "${VERSION}" ]; then
-            echo "Version mismatch: tag=${VERSION} Cargo.toml=${CARGO_VER} core=${CORE_VER} docs=${DOCS_VER}"
+          DOCS_REACT_VER=$(node -p 'require("./packages/docs-react/package.json").version')
+          if [ "${CARGO_VER}" != "${VERSION}" ] || [ "${CORE_VER}" != "${VERSION}" ] || [ "${DOCS_VER}" != "${VERSION}" ] || [ "${DOCS_REACT_VER}" != "${VERSION}" ]; then
+            echo "Version mismatch: tag=${VERSION} Cargo.toml=${CARGO_VER} core=${CORE_VER} docs=${DOCS_VER} docs-react=${DOCS_REACT_VER}"
             exit 1
           fi
           git fetch origin main
@@ -83,6 +84,7 @@ jobs:
             "f-office-drawingml f-office-emf f-office-pdf f-office-raster f-office-vml"
             "f-office-docx"
             "f-office"
+            "f-office-docs"
             "f-office-cli f-office-wasm"
           )
           for layer in "${LAYERS[@]}"; do
@@ -97,7 +99,7 @@ jobs:
           done
 
   publish-npm:
-    name: Build and publish @f-office/core and @f-office/docs to npm
+    name: Build and publish @f-office/core, @f-office/docs, and @f-office/docs-react to npm
     needs: validate
     runs-on: ubuntu-24.04
     environment: release
@@ -111,6 +113,9 @@ jobs:
       - name: Ensure wasm32 target on pinned toolchain
         run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.20.0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -119,26 +124,27 @@ jobs:
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
           curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar -xz -C "${RUNNER_TEMP}"
           echo "${RUNNER_TEMP}/binaryen-version_133/bin" >> "${GITHUB_PATH}"
-      - name: Build, verify, and publish @f-office/core and @f-office/docs
+      - name: Build, verify, and publish @f-office/core, @f-office/docs, and @f-office/docs-react
         run: |
           VERSION="${{ needs.validate.outputs.version }}"
-          npm --prefix packages/core ci || npm --prefix packages/core install
+          pnpm --dir packages install
           node packages/core/scripts/build.mjs
           node packages/core/scripts/smoke.mjs
           npx --yes publint packages/core
-          if npm view "@f-office/core@${VERSION}" version >/dev/null 2>&1; then
-            echo "Skipping @f-office/core@${VERSION} (already published)"
-          else
-            (cd packages/core && npm publish --provenance --access public)
-          fi
           node packages/docs/scripts/build.mjs
           node packages/docs/scripts/smoke.mjs
           npx --yes publint packages/docs
-          if npm view "@f-office/docs@${VERSION}" version >/dev/null 2>&1; then
-            echo "Skipping @f-office/docs@${VERSION} (already published)"
-          else
-            (cd packages/docs && npm publish --provenance --access public)
-          fi
+          pnpm --dir packages/docs-react check
+          npx --yes publint packages/docs-react
+          node packages/scripts/vite-smoke.mjs
+          for pkg in core docs docs-react; do
+            name=$(node -p "require('./packages/${pkg}/package.json').name")
+            if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+              echo "Skipping ${name}@${VERSION} (already published)"
+            else
+              (cd "packages/${pkg}" && npm publish --provenance --access public)
+            fi
+          done
 
   build-binaries:
     name: Build foffice (${{ matrix.target }})

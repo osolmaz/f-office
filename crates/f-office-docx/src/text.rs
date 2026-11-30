@@ -394,22 +394,57 @@ struct Stretch {
     script: ShapedScript,
 }
 
+/// Neutral characters (spaces and non-mirrored punctuation) that stay inside an Arabic
+/// shaped stretch when they share its face, so OpenType `GPOS`/`GSUB` lookups referencing
+/// `space` or punctuation apply across Arabic words.
+fn is_arabic_shaped_neutral(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\u{00A0}' | '.' | ':' | '!' | '/' | '،' | '؛' | '؟'
+    )
+}
+
+/// Extends the trailing stretch when it ends at `start` with the same `script`, or starts a new
+/// stretch covering `start..index + 1`.
+fn push_stretch(stretches: &mut Vec<Stretch>, start: usize, index: usize, script: ShapedScript) {
+    match stretches.last_mut() {
+        Some(last) if last.range.end == start && last.script == script => {
+            last.range.end = index + 1;
+        }
+        _ => stretches.push(Stretch {
+            range: start..index + 1,
+            script,
+        }),
+    }
+}
+
 /// The stretches of a text whose characters have a shaped script: each is as long as the
-/// characters of one script go on without another character between them.
-fn shaped_stretches(chars: &[char]) -> Vec<Stretch> {
+/// characters of one script go on without another character between them. For Arabic, neutral
+/// spaces and non-mirrored punctuation that satisfy `arabic_neutral` stay inside adjacent
+/// Arabic stretches so OpenType `GPOS`/`GSUB` lookups across word boundaries apply.
+fn shaped_stretches(chars: &[char], mut arabic_neutral: impl FnMut(char) -> bool) -> Vec<Stretch> {
     let mut stretches: Vec<Stretch> = Vec::new();
+    let mut pending_neutral: Option<usize> = None;
     for (index, &ch) in chars.iter().enumerate() {
-        let Some(script) = ShapedScript::of(ch) else {
-            continue;
-        };
-        match stretches.last_mut() {
-            Some(last) if last.range.end == index && last.script == script => {
-                last.range.end = index + 1;
+        if let Some(script) = ShapedScript::of(ch) {
+            let start = if script == ShapedScript::Arabic {
+                pending_neutral.take().unwrap_or(index)
+            } else {
+                pending_neutral = None;
+                index
+            };
+            push_stretch(&mut stretches, start, index, script);
+        } else if is_arabic_shaped_neutral(ch) && arabic_neutral(ch) {
+            match stretches.last_mut() {
+                Some(last) if last.range.end == index && last.script == ShapedScript::Arabic => {
+                    last.range.end = index + 1;
+                }
+                _ => {
+                    pending_neutral.get_or_insert(index);
+                }
             }
-            _ => stretches.push(Stretch {
-                range: index..index + 1,
-                script,
-            }),
+        } else {
+            pending_neutral = None;
         }
     }
     stretches
@@ -1239,7 +1274,20 @@ impl<'a> Shaper<'a> {
         // stretches are in the order of the text and do not overlap, so one walk over them
         // finds the stretch that starts at each character and the end of the one that holds
         // it: each character looks at one stretch only.
-        let stretches = shaped_stretches(&chars);
+        let arabic_face = self.arabic_stretch_face(
+            &chars,
+            &faces,
+            props,
+            small_caps || props.math == Some(true) || symbol_font.is_some(),
+        );
+        let stretches = shaped_stretches(&chars, |ch| {
+            let Some(face) = arabic_face else {
+                return false;
+            };
+            !self.settings.leaves_out(ch, false)
+                && self.char_face(&faces, (ch, false, all_complex, false), props) == Some(face)
+                && self.has_glyph(face, ch)
+        });
         let mut ahead = stretches.iter().peekable();
         let mut shaped_end = 0;
         let mut format_characters = FormatCharacters::default();
@@ -1348,12 +1396,38 @@ impl<'a> Shaper<'a> {
         spread(measured, props.spacing, &self.settings);
     }
 
+    /// The face that an Arabic stretch in `chars` uses, when `chars` contains at least one
+    /// drawn Arabic character and neutral spaces/punctuation may join it (`!exclude`).
+    fn arabic_stretch_face(
+        &mut self,
+        chars: &[char],
+        faces: &RunFaces,
+        props: &RunProps,
+        exclude: bool,
+    ) -> Option<FaceIndex> {
+        if exclude {
+            return None;
+        }
+        let settings = self.settings;
+        let &lead = chars.iter().find(|&&ch| {
+            ShapedScript::of(ch) == Some(ShapedScript::Arabic) && !settings.leaves_out(ch, false)
+        })?;
+        let slot = face_slot(lead, false, (props.uses_complex_formatting(), faces.hinted));
+        let face = faces.get(slot)?;
+        let face = settings
+            .block_substitute(|| {
+                (!self.has_glyph(face, lead))
+                    .then(|| self.block_substitute(face, slot, props, lead))
+                    .flatten()
+            })
+            .unwrap_or(face);
+        Some(face)
+    }
+
     /// Measures a stretch of characters of a shaped script: the glyphs that the font's layout
-    /// tables give for it, in the order of the text, in the face of its first character. A
-    /// space, a digit and a punctuation mark are outside every stretch and take the glyph of
-    /// the font's character map, so a letter does not join over them and no ligature holds
-    /// them. When the caller cannot shape the text, each character takes the glyph of the
-    /// character map, and the shaper keeps the cause.
+    /// tables give for it, in the order of the text, in the face of its first shaped character.
+    /// When the caller cannot shape the text, each character takes the glyph of the character
+    /// map, and the shaper keeps the cause.
     fn measure_stretch(
         &mut self,
         chars: &[char],
@@ -1365,7 +1439,9 @@ impl<'a> Shaper<'a> {
         let letters = chars.get(stretch.range.clone()).unwrap_or_default();
         let settings = self.settings;
         let math = props.math == Some(true);
-        let Some(&lead) = letters.iter().find(|&&ch| !settings.leaves_out(ch, math)) else {
+        let Some(&lead) = letters.iter().find(|&&ch| {
+            ShapedScript::of(ch) == Some(stretch.script) && !settings.leaves_out(ch, math)
+        }) else {
             format_characters.note_all(letters, out.len());
             return;
         };
@@ -1465,7 +1541,9 @@ impl<'a> Shaper<'a> {
                 let Some(ch) = ch.filter(|&ch| !settings.leaves_out(ch, math)) else {
                     continue;
                 };
-                let written = if settings.writes_lowest_mapped_character() {
+                let written = if settings.writes_lowest_mapped_character()
+                    && ShapedScript::of(ch).is_some()
+                {
                     self.written_char(face, shaped.glyph)
                 } else {
                     None

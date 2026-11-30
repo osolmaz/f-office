@@ -164,6 +164,9 @@ pub struct RunProps {
     /// The class of the run's bidi language (`w:lang w:bidi`), which decides the order of a
     /// number in a sequence of runs with `w:rtl`.
     pub bidi_class: Option<BidiLanguageClass>,
+    /// Whether the text of the run uses the document character grid (`w:rPr/w:snapToGrid`);
+    /// `None` means on.
+    pub snap_to_grid: Option<bool>,
     /// The properties that show a feature that F-Office does not draw, which the layout warns
     /// of where the run draws text.
     pub unsupported: UnsupportedProperties,
@@ -803,6 +806,7 @@ pub struct CodeFormat {
     italic: Option<bool>,
     italic_cs: Option<bool>,
     color: CodeColor,
+    style: CodeStyle,
 }
 
 /// The color that a value takes from the first run of its field's code.
@@ -813,6 +817,16 @@ enum CodeColor {
     Own,
     /// The code run's direct color, or none where it sets none.
     Code(Option<Color>),
+}
+
+/// The character style that a value takes from the code run of its field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum CodeStyle {
+    /// The character style of the run that shows the value.
+    #[default]
+    Own,
+    /// The code run's character style, or none where it sets none.
+    Code(Option<String>),
 }
 
 impl CodeFormat {
@@ -830,6 +844,27 @@ impl CodeFormat {
             italic: props.italic,
             italic_cs: props.italic_cs,
             color: CodeColor::Code(props.color),
+            style: CodeStyle::Own,
+        }
+    }
+
+    /// This format with the code run's character style (`w:rStyle`) in place of the showing
+    /// run's own, also where the code run sets none.
+    #[must_use]
+    pub(crate) fn with_style(self, style: Option<String>) -> Self {
+        Self {
+            style: CodeStyle::Code(style),
+            ..self
+        }
+    }
+
+    /// The character style for the run that shows the value, with the code run's style in place
+    /// of `own` where set.
+    #[must_use]
+    pub(crate) fn style_over<'a>(&'a self, own: Option<&'a str>) -> Option<&'a str> {
+        match &self.style {
+            CodeStyle::Own => own,
+            CodeStyle::Code(style) => style.as_deref(),
         }
     }
 
@@ -933,6 +968,7 @@ impl RunProps {
             lang,
             bidi_script,
             bidi_class,
+            snap_to_grid,
             unsupported,
         } = other;
         overlay(&mut self.font_ascii, font_ascii.as_ref());
@@ -982,6 +1018,7 @@ impl RunProps {
         overlay(&mut self.lang, lang.as_ref());
         overlay(&mut self.bidi_script, bidi_script.as_ref());
         overlay(&mut self.bidi_class, bidi_class.as_ref());
+        overlay(&mut self.snap_to_grid, snap_to_grid.as_ref());
         self.unsupported.apply(unsupported);
     }
 
@@ -1055,10 +1092,17 @@ impl RunProps {
         } else {
             other.east_asian_hint
         };
+        let snap = |props: &Self| props.snap_to_grid.unwrap_or(true);
+        let snap_to_grid = if snap(self) == snap(other) {
+            self.snap_to_grid
+        } else {
+            other.snap_to_grid
+        };
         if self.bidi_class == other.bidi_class
             && self.unsupported == other.unsupported
             && other.math == math
             && other.east_asian_hint == east_asian_hint
+            && other.snap_to_grid == snap_to_grid
         {
             return self == other;
         }
@@ -1067,6 +1111,7 @@ impl RunProps {
             unsupported: self.unsupported.clone(),
             math,
             east_asian_hint,
+            snap_to_grid,
             ..other.clone()
         };
         *self == measured_alike
@@ -1167,6 +1212,7 @@ impl RunProps {
                     .and_then(Length::from_half_points);
             }
             "vanish" => self.hidden = Some(off_also_for_none(doc, child)),
+            "snapToGrid" => self.snap_to_grid = Some(off_also_for_none(doc, child)),
             "kern" => self.kern = reader.half_points(child, "val"),
             "spacing" => self.spacing = reader.twips(child, "val"),
             // ECMA-376 Part 1, 17.3.2.43: a percentage from 1 to 600.

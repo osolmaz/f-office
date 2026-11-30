@@ -803,8 +803,8 @@ const ALIGN_ACROSS: &Values<Option<Align>> = &Values::new(&[
     own("left", Some(Align::Start)),
     own("center", Some(Align::Center)),
     own("right", Some(Align::End)),
-    another("inside", Some(Align::Start)),
-    another("outside", Some(Align::End)),
+    own("inside", Some(Align::Inside)),
+    own("outside", Some(Align::Outside)),
 ]);
 
 /// `mso-position-vertical`, a VML shape's alignment down, as [`ALIGN_ACROSS`] reads the one

@@ -1363,6 +1363,67 @@ fn after_a_continuous_section_end_a_kept_paragraph_keeps_the_rest_of_its_space_o
     assert_eq!(place(&body("<w:keepNext/>", 300)), place(&body("", 300)));
 }
 
+#[test]
+fn continuous_section_end_drops_trailing_break_line_and_after_before_mode_15() {
+    // quirk: ContinuousSectionEnd::KeepsSpacesWithoutLine (src/quirks.rs)
+    use crate::quirks::ContinuousSectionEnd::KeepsSpacesWithoutLine;
+    let dots = |twips: i64| twips * 50 / 240;
+    let gap = |mode: Option<u32>, tail: &str, next: &str| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:after="240" w:line="240" w:lineRule="exact"/><w:sectPr/></w:pPr><w:r><w:t>A</w:t></w:r>{tail}</w:p>{next}<w:sectPr><w:type w:val="continuous"/></w:sectPr>"#
+        );
+        let target = testing::on_base_with(|p| p.with_variant(KeepsSpacesWithoutLine));
+        let list = testing::pass_with(&body, (NORMAL, mode), None, Numbering::default(), target);
+        find(&list.list, 'B').2 - find(&list.list, 'A').2
+    };
+    let next_p = |before: u32| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:before="{before}" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#
+        )
+    };
+    let next_tbl = table(
+        "",
+        &[2000],
+        &[(
+            "",
+            &[
+                r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#,
+            ],
+        )],
+    );
+    let br = "<w:r><w:br/></w:r>";
+    let br2 = format!("{br}{br}");
+    let br_sp = format!(r#"{br}<w:r><w:t xml:space="preserve"> </w:t></w:r>"#);
+    let one_line = dots(240);
+    let p0 = next_p(0);
+    let p120 = next_p(120);
+    let p288 = next_p(288);
+    let cases = [
+        (Some(14), "", p0.as_str(), one_line + dots(240)),
+        // In mode 14, trailing `<w:br/>` drops the empty line and `after` before a paragraph or table.
+        (Some(14), br, p0.as_str(), one_line),
+        (Some(14), br, next_tbl.as_str(), one_line),
+        // The next paragraph keeps only the excess of its `before` beyond the dropped `after`.
+        (Some(14), br, p120.as_str(), one_line),
+        (Some(14), br, p288.as_str(), one_line + dots(48)),
+        // Double `<w:br/>` drops only the final empty line (idempotent).
+        (Some(14), br2.as_str(), p0.as_str(), one_line * 2),
+        // A trailing space after `<w:br/>` keeps the final line and `after`.
+        (
+            Some(14),
+            br_sp.as_str(),
+            p0.as_str(),
+            one_line * 2 + dots(240),
+        ),
+        // In mode 15, both the trailing empty line and `after` stay.
+        (Some(15), br, p0.as_str(), one_line * 2 + dots(240)),
+        (Some(15), br, next_tbl.as_str(), one_line * 2 + dots(240)),
+    ];
+    for (mode, tail, next, expected) in cases {
+        assert_eq!(gap(mode, tail, next), expected);
+    }
+}
+
 /// The counts of the warnings of picture bullets of a body of two paragraphs of a bullet list
 /// whose level asks for the picture bullet `picture`, of which the numbering part has the
 /// picture bullet 0.
@@ -1602,12 +1663,18 @@ fn a_level_that_reads_as_none_by_its_octet_shows_no_number_at_the_margin() {
 
 #[test]
 fn removing_a_style_list_drops_the_style_indents() {
-    // "Bullet" puts its paragraphs in list 2 with a hanging indent of its own, and "Plain"
-    // has the same indent and no list.
-    let styles = r#"<w:style w:type="paragraph" w:styleId="Bullet"><w:pPr><w:numPr><w:numId w:val="2"/></w:numPr><w:ind w:left="357" w:hanging="357"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Plain"><w:pPr><w:ind w:left="357" w:hanging="357"/></w:pPr></w:style>"#;
-    let x = |style: &str, ind: &str| {
+    // "Bullet" puts its paragraphs in list 2 with a hanging indent of its own, "Plain" has the
+    // same indent and no list, and "Cleared*" styles cancel numbering inside the style chain.
+    let styles = concat!(
+        r#"<w:style w:type="paragraph" w:styleId="Bullet"><w:pPr><w:numPr><w:numId w:val="2"/></w:numPr><w:ind w:left="357" w:right="500" w:hanging="357"/></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="Plain"><w:pPr><w:ind w:left="357" w:right="500" w:hanging="357"/></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="ClearedBullet"><w:basedOn w:val="Bullet"/><w:pPr><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="ClearedPlain"><w:basedOn w:val="Plain"/><w:pPr><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="ClearedWithOwn"><w:basedOn w:val="Bullet"/><w:pPr><w:numPr><w:numId w:val="0"/></w:numPr><w:ind w:left="720"/></w:pPr></w:style>"#,
+    );
+    let x = |style: &str, direct_num: &str, ind: &str| {
         let body = format!(
-            r#"<w:p><w:pPr><w:pStyle w:val="{style}"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr>{ind}</w:pPr><w:r><w:t>X</w:t></w:r></w:p>"#
+            r#"<w:p><w:pPr><w:pStyle w:val="{style}"/>{direct_num}{ind}</w:pPr><w:r><w:t>X</w:t></w:r></w:p>"#
         );
         let list = lay_out_numbered_styled(
             &body,
@@ -1618,12 +1685,26 @@ fn removing_a_style_list_drops_the_style_indents() {
         );
         find(&list, 'X').1
     };
+    let zero = r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr>"#;
     let twips = |n: i64| (1440 + n) * Length::UNITS_PER_TWIP;
-    // Without the list, only the paragraph's own indent stays.
-    assert_eq!(x("Bullet", r#"<w:ind w:left="357"/>"#), twips(357));
-    assert_eq!(x("Bullet", ""), twips(0));
-    // A style without a list keeps its hanging indent.
-    assert_eq!(x("Plain", r#"<w:ind w:left="357"/>"#), twips(0));
+    // Direct and style-level `w:numId="0"` reset inherited left and first-line indents whether or
+    // not any ancestor names a list, keeping only `w:ind` set at that layer.
+    for (style, direct_num, ind, want) in [
+        ("Bullet", zero, r#"<w:ind w:left="357"/>"#, 357),
+        ("Bullet", zero, "", 0),
+        ("Plain", zero, r#"<w:ind w:left="357"/>"#, 357),
+        ("Plain", zero, "", 0),
+        ("ClearedBullet", "", "", 0),
+        ("ClearedPlain", "", "", 0),
+        ("ClearedWithOwn", "", "", 720),
+    ] {
+        assert_eq!(x(style, direct_num, ind), twips(want), "{style}");
+    }
+    // Inherited right indent is preserved when `w:numId="0"` clears left and first-line indents.
+    assert_eq!(
+        x("ClearedPlain", "", r#"<w:jc w:val="right"/>"#),
+        x("Plain", "", r#"<w:jc w:val="right"/>"#),
+    );
 }
 
 #[test]
@@ -1874,6 +1955,72 @@ fn mirrors_the_side_margins_of_pages_with_even_numbers() {
     assert_eq!(page_lefts(SideMargins::Mirrored, 1), [1872, 2304, 1872]);
     assert_eq!(page_lefts(SideMargins::Mirrored, 2), [2304, 1872, 2304]);
     assert_eq!(page_lefts(SideMargins::Section, 2), [1872, 1872, 1872]);
+    // Portrait book-fold omits the gutter without swapping side margins.
+    assert_eq!(page_lefts(SideMargins::BookFold, 1), [1440, 1440, 1440]);
+}
+
+#[test]
+fn swaps_landscape_side_margins_and_places_gutter_on_inside_under_book_fold() {
+    let lefts = |side_margins: SideMargins| {
+        let settings = Settings {
+            side_margins,
+            ..Settings::default()
+        };
+        let next = |text: &str| {
+            format!("<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
+        };
+        let body = format!(
+            r#"{}{}{}<w:sectPr><w:pgSz w:w="8419" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="720" w:gutter="360"/></w:sectPr>"#,
+            p("a"),
+            next("b"),
+            next("c")
+        );
+        let list = lay_out_numbered(&body, "", &settings);
+        ['a', 'b', 'c']
+            .iter()
+            .enumerate()
+            .map(|(page, ch)| {
+                let (on, x, _) = find(&list, *ch);
+                assert_eq!(on, page);
+                x / Length::UNITS_PER_TWIP
+            })
+            .collect::<Vec<_>>()
+    };
+    // BookFold: inside (right + gutter = 1800) on left of odd pages, outside (720) on even.
+    assert_eq!(lefts(SideMargins::BookFold), [1800, 720, 1800]);
+    // BookFoldReverse: outside (720) on left of odd pages, inside (1800) on even.
+    assert_eq!(lefts(SideMargins::BookFoldReverse), [720, 1800, 720]);
+    // Plain landscape section: left + gutter (1080) on every page.
+    assert_eq!(lefts(SideMargins::Section), [1080, 1080, 1080]);
+}
+
+#[test]
+fn flips_inside_and_outside_horizontal_frame_alignment_on_even_pages() {
+    let frame = |align: &str, ch: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:framePr w:w="1440" w:wrap="around" w:vAnchor="text" w:hAnchor="margin" w:xAlign="{align}" w:y="1"/></w:pPr><w:r><w:t>{ch}</w:t></w:r></w:p>"#
+        )
+    };
+    let page_two = "<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>2</w:t></w:r></w:p>";
+    let body = format!(
+        "{}{}{}{}{}{}",
+        p("1"),
+        frame("outside", "A"),
+        frame("inside", "B"),
+        page_two,
+        frame("outside", "C"),
+        frame("inside", "D"),
+    );
+    // Letter page (12240 twips) with 1440-twip margins: left edge = 1440, right frame start = 9360.
+    let list = lay_out(&body, NORMAL, None);
+    let at = |ch: char| {
+        let (page, x, _) = find(&list, ch);
+        (page, x / Length::UNITS_PER_TWIP)
+    };
+    assert_eq!(at('A'), (0, 9360));
+    assert_eq!(at('B'), (0, 1440));
+    assert_eq!(at('C'), (1, 1440));
+    assert_eq!(at('D'), (1, 9360));
 }
 
 #[test]
@@ -4270,4 +4417,144 @@ fn keeps_on_the_page_a_paragraph_whose_forecast_line_breaks_again_below_the_box_
 /// Whether `a` and `b` have one length and their numbers differ by at most one each.
 fn within_one(a: &[i64], b: &[i64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1)
+}
+
+fn narrow_wrap_anchor(x_pt: i64, width_pt: i64) -> String {
+    const EMU_PER_PT: i64 = 12_700;
+    let shape = AnchoredShape {
+        across: ("column", x_pt * EMU_PER_PT),
+        down: ("paragraph", 0),
+        size: (width_pt * EMU_PER_PT, 48 * EMU_PER_PT),
+        wrap: testing::SQUARE_WRAP,
+        outline: None,
+        text: None,
+    };
+    format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr><w:r>{}</w:r></w:p>"#,
+        shape.drawing()
+    )
+}
+
+fn read_test_numbering(inner: &str) -> Numbering {
+    let xml = format!(r#"<w:numbering xmlns:w="{W}">{inner}</w:numbering>"#);
+    let doc = parse(&xml);
+    Numbering::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        crate::reader::settings::ReaderSettings::base(),
+    )
+}
+
+const LETTER_ONE_INCH_SECT: &str = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#;
+
+#[test]
+fn list_label_beside_narrow_wrap_moves_below_unless_empty() {
+    let numbering = read_test_numbering(
+        r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum>
+           <w:abstractNum w:abstractNumId="2"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="space"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum>
+           <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+           <w:num w:numId="2"><w:abstractNumId w:val="2"/></w:num>"#,
+    );
+    let anchor = narrow_wrap_anchor(0, 444);
+    for num_id in [1, 2] {
+        let body = format!(
+            r#"{anchor}<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{num_id}"/></w:numPr></w:pPr><w:r><w:t>Superlongword rest</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"#
+        );
+        let pass = testing::pass_with(
+            &body,
+            ("", Some(15)),
+            None,
+            numbering.clone(),
+            testing::on_base(),
+        );
+        let (_, lx, ly) = find(&pass.list, '1');
+        let (_, bx, by) = find(&pass.list, 'S');
+        assert_eq!(ly, by, "num_id={num_id}: label and body share one baseline");
+        assert!(lx < bx && lx < Length::from_points(120).unwrap().units());
+    }
+    let empty = format!(
+        r#"{anchor}<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr></w:p>{LETTER_ONE_INCH_SECT}"#
+    );
+    let pass = testing::pass_with(&empty, ("", Some(15)), None, numbering, testing::on_base());
+    assert!(find(&pass.list, '1').1 > Length::from_points(500).unwrap().units());
+}
+
+#[test]
+fn leading_tab_and_middle_wrap_list_label_do_not_orphan_prefix() {
+    let anchor = narrow_wrap_anchor(0, 444);
+    let tabbed = format!(
+        "{anchor}<w:p><w:r><w:tab/><w:t>Superlongword rest</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"
+    );
+    let pass = testing::pass_with(
+        &tabbed,
+        ("", Some(15)),
+        None,
+        Numbering::default(),
+        testing::on_base(),
+    );
+    let (_, sx, sy) = find(&pass.list, 'S');
+    assert!(sy * DOT > Length::from_points(120).unwrap().units());
+    assert!(
+        sx >= Length::from_points(107).unwrap().units()
+            && sx <= Length::from_points(109).unwrap().units()
+    );
+
+    let mid_numbering = read_test_numbering(
+        r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="0" w:hanging="0"/></w:pPr></w:lvl></w:abstractNum>
+           <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>"#,
+    );
+    let mid_body = format!(
+        r#"{}<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Superlongword rest</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"#,
+        narrow_wrap_anchor(24, 180)
+    );
+    let pass = testing::pass_with(
+        &mid_body,
+        ("", Some(15)),
+        None,
+        mid_numbering,
+        testing::on_base(),
+    );
+    let (_, lx, ly) = find(&pass.list, '1');
+    let (_, bx, by) = find(&pass.list, 'S');
+    assert_eq!(ly, by);
+    assert!(ly * DOT < Length::from_points(110).unwrap().units());
+    assert!(lx > Length::from_points(270).unwrap().units() && bx > lx);
+}
+
+#[test]
+fn leading_spaces_and_first_of_two_tabs_stay_beside_narrow_wrap() {
+    let anchor = narrow_wrap_anchor(0, 444);
+    let spaced = format!(
+        r#"{anchor}<w:p><w:r><w:t xml:space="preserve">   Superlongword rest</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"#
+    );
+    let pass = testing::pass_with(
+        &spaced,
+        ("", Some(15)),
+        None,
+        Numbering::default(),
+        testing::on_base(),
+    );
+    let (_, sx, sy) = find(&pass.list, 'S');
+    assert!(sy * DOT > Length::from_points(120).unwrap().units());
+    assert!(
+        sx >= Length::from_points(71).unwrap().units()
+            && sx <= Length::from_points(73).unwrap().units()
+    );
+
+    let two_tabs = format!(
+        "{anchor}<w:p><w:r><w:tab/><w:tab/><w:t>Superlongword rest</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"
+    );
+    let pass = testing::pass_with(
+        &two_tabs,
+        ("", Some(15)),
+        None,
+        Numbering::default(),
+        testing::on_base(),
+    );
+    let (_, tx, ty) = find(&pass.list, 'S');
+    assert!(ty * DOT > Length::from_points(120).unwrap().units());
+    assert!(
+        tx >= Length::from_points(107).unwrap().units()
+            && tx <= Length::from_points(109).unwrap().units()
+    );
 }

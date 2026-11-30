@@ -1,50 +1,50 @@
 # `@f-office/docs`
 
-Drop-in browser **F-Office Docs** (`F-Docs`) component (`<f-office-docs>` and `FOfficeDocs`) built on `@f-office/core`: virtualized page scrolling, HiDPI tiled rendering with a bounded LRU tile cache, zoom/fit modes, selectable text layer, automatic Web Worker memory recycling, streaming PDF export, and on-demand `@compatifont/fonts` loading.
+Drop-in browser **F-Office Docs** Web Component (`<f-office-docs>` and `FOfficeDocs`) backed by the pure-Rust `f-office-docs` session engine and the unified `@f-office/core` WebAssembly module:
 
-Defaults to `readOnly: true` while view-only so interactive editing lands additively with no breaking API changes.
+- Word-grade text selection, mobile touch handles, RTL/ligature/hyphenation hit-testing, lazy CJK/SE-Asian word-break dictionaries, hyperlinks, outline panel, accessible reading layer, and vector PDF export.
+- HiDPI DPI cap (`MAX_PAGE_SIDE = 4096`, `MAX_PAGE_PIXELS = 12M`), 64M-pixel hot page budget, zero-blank downscaled scroll-back previews, `requestAnimationFrame`-coalesced scroll updates, and on-demand mobile-friendly print copies.
+- Native-feeling 2-finger touch pinch and trackpad/Ctrl+wheel zoom.
+- On-demand verified Compatifont CDN font loading (`https://cdn.compatifont.com/v0.1.2`) by default, or custom `FontFetcher` / `@compatifont/fonts`.
+
+Defaults to `chrome="none"` and `readOnly: true` so embeds stay headless and interactive editing lands additively with no breaking API changes. For a full Google Docs–style React 19 UI (menus, toolbar, dialogs, composable provider), see [`@f-office/docs-react`](../docs-react/README.md).
 
 ## Install
 
 ```sh
-npm install @f-office/docs @f-office/core @compatifont/fonts
+npm install @f-office/docs @f-office/core
 ```
 
 ## Quickstart (TypeScript / JavaScript)
 
 ```ts
 import { FOfficeDocs } from "@f-office/docs";
-import { createFontFetcher } from "@compatifont/fonts";
 
 const docs = new FOfficeDocs(document.getElementById("doc-host")!, {
   readOnly: true,
-  fontFetcher: createFontFetcher(),
+  chrome: "none",
   zoom: "fit-width",
-  limits: "mobile",
   onPageChange: (page, total) => console.log(`Page ${page + 1} / ${total}`),
+  onZoomChange: (zoom) => console.log(`Zoom ${Math.round(zoom * 100)}%`),
 });
 
-// Zero-copy File/Blob (File.slice()), Uint8Array, ArrayBuffer, or { opfsPath }
 await docs.open(file);
 
-// Whole-document search over the compact TextMap + lazy highlight overlay
-const matches = await docs.search("agreement", { wholeWord: true });
-docs.setHighlights(
-  matches.map((m, i) => ({
-    id: `hit-${i}`,
-    page: m.page,
-    rects: m.rects,
-    kind: i === 0 ? "active" : "search",
-  })),
-);
-if (matches[0]) {
-  docs.scrollTo(matches[0].page, matches[0].rects[0], { behavior: "smooth" });
-}
+// Lazy per-page highlights + rect-targeted scroll
+docs.setHighlights([
+  {
+    id: "note-1",
+    page: 0,
+    rects: [{ left: 72, top: 72, width: 120, height: 14 }],
+    kind: "note",
+  },
+]);
+docs.scrollTo(0, { left: 72, top: 72, width: 120, height: 14 }, { block: "center" });
 
-// Stream directly to a PDF Blob without holding a full WASM buffer
+// Export vector PDF
 const pdfBlob = await docs.exportPdf();
 
-// Clean up worker, canvases, and observers when done
+// Clean up worker and DOM
 await docs.destroy();
 ```
 
@@ -59,35 +59,40 @@ defineFOfficeDocsElement();
 <f-office-docs
   src="/contracts/sample.docx"
   zoom="fit-width"
-  limits="mobile"
+  chrome="full"
   read-only="true"
   style="height: 80vh"
 ></f-office-docs>
 ```
 
-## Bundlers (Vite)
+## Headless React 19 snippet
 
-Exclude `@f-office/core` from Vite's dependency pre-bundler so the `.wasm` asset and module worker URL resolve intact:
+```tsx
+import { useEffect, useRef } from "react";
+import { FOfficeDocs, type DocsSource } from "@f-office/docs";
 
-```ts
-export default {
-  optimizeDeps: { exclude: ["@f-office/core"] },
-};
+export function DocCanvas({ source }: { source: DocsSource }) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const docs = new FOfficeDocs(host, { zoom: "fit-width" });
+    void docs.open(source);
+    return () => void docs.destroy();
+  }, [source]);
+  return <div ref={hostRef} style={{ height: "80vh" }} />;
+}
 ```
 
-## Content Security Policy (CSP)
+For the full Google Docs–style React 19 UI (menus, toolbar, dialogs, `<DocsProvider>`), install `@f-office/docs-react`.
 
-When serving `<f-office-docs>` under a strict Content Security Policy:
+## Content Security Policy (CSP)
 
 ```text
 script-src 'self' 'wasm-unsafe-eval';
 worker-src 'self' blob:;
 connect-src 'self' https://cdn.compatifont.com;
 ```
-
-- `'wasm-unsafe-eval'` allows WebAssembly compilation without JavaScript `'unsafe-eval'`.
-- `worker-src` allows spawning the `@f-office/core/worker` module worker.
-- `connect-src` should allow your font host (`https://cdn.compatifont.com` or `'self'` if self-hosted via `npx @compatifont/fonts sync`).
 
 ## License
 

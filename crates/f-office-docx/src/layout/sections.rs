@@ -2,7 +2,6 @@
 //! body.
 
 use crate::body::{Block, LineNumberRestart, Section, SectionStart};
-use crate::styles::SideMargins;
 
 use super::{Layout, PageInfo, SectionLayout};
 
@@ -246,18 +245,22 @@ impl Layout<'_> {
         self.section_layout(index).section
     }
 
-    /// Whether the page with the number `number` swaps the side margins of its section: a page
-    /// with an even number does when the settings mirror the margins.
-    const fn mirrors(&self, number: i64) -> bool {
-        matches!(self.settings.side_margins, SideMargins::Mirrored)
-            && matches!(Parity::of(number), Parity::Even)
+    /// Whether the page currently being filled (or the page of the active header/footer story)
+    /// has an even page number, used to flip `inside`/`outside` horizontal alignment.
+    pub(super) fn current_page_is_even(&self) -> bool {
+        let number = self.story_pages().map_or_else(
+            || self.page_number(self.output.pages.len()),
+            |(page, _)| page,
+        );
+        matches!(Parity::of(number), Parity::Even)
     }
 
     /// The section of the page `index`, with the side margins of its side.
     pub(super) fn page_section(&self, index: usize) -> Section {
         let info = self.page_info(index);
         let section = self.section_of(info.section);
-        let (left, right) = section.side_margins(self.mirrors(info.number));
+        let even = matches!(Parity::of(info.number), Parity::Even);
+        let (left, right) = section.side_margins(self.settings.side_margins, even);
         Section {
             right,
             left,
@@ -268,7 +271,9 @@ impl Layout<'_> {
     /// Gives the page being filled the side margins of `section` for its side.
     pub(super) fn take_side_margins(&mut self, section: &Section) {
         let number = self.page_number(self.output.pages.len());
-        (self.section.left, self.section.right) = section.side_margins(self.mirrors(number));
+        let even = matches!(Parity::of(number), Parity::Even);
+        (self.section.left, self.section.right) =
+            section.side_margins(self.settings.side_margins, even);
     }
 }
 

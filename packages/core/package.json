@@ -1,6 +1,6 @@
 {
   "name": "@f-office/core",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Headless F-Office document engine for browsers and Node.js: lay out, render, and export DOCX documents with Microsoft Word pagination.",
   "license": "Apache-2.0",
   "type": "module",
@@ -36,6 +36,10 @@
     "./worker": {
       "types": "./dist/worker.d.ts",
       "default": "./dist/worker.js"
+    },
+    "./wasm-glue": {
+      "types": "./dist/wasm/f_office_wasm.d.ts",
+      "default": "./dist/wasm/f_office_wasm.js"
     },
     "./wasm": "./dist/wasm/f_office_wasm_bg.wasm"
   },

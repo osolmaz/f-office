@@ -1,107 +1,97 @@
-import type {
-  FontFetcher,
-  LimitProfile,
-  OpenOptions,
-  PageRect,
-  SearchMatch,
-  SearchOptions,
-  TargetId,
-} from "@f-office/core";
-import { FOfficeDocs } from "./docs.js";
-import type {
-  DocsOptions,
-  DocsSource,
-  HighlightItem,
-  LoadedDocumentInfo,
-  ScrollToOptions,
-  ZoomSetting,
-} from "./types.js";
+import type { FontFetcher, PageRect } from "@f-office/core";
+import { compatifontCdnSource } from "./viewer/compatifont-cdn.js";
+import { FOfficeViewer } from "./viewer/element.js";
+import { candidates, type FontSource } from "./viewer/fonts.js";
+import type { HighlightItem as ViewerHighlightItem } from "./viewer/protocol.js";
+import type { DocsSource, HighlightItem, ScrollToOptions, ZoomSetting } from "./types.js";
 
 /** Default custom element tag name registered by `defineFOfficeDocsElement()`. */
 export const DOCS_TAG_NAME = "f-office-docs";
 
-const BaseElement: typeof HTMLElement =
-  typeof HTMLElement === "undefined"
-    ? (class {} as unknown as typeof HTMLElement)
-    : HTMLElement;
+/** Adapts a `@f-office/core` / `@compatifont/fonts` `FontFetcher` to `FOfficeViewer.fontSource`. */
+export function fontFetcherToSource(fetcher: FontFetcher): FontSource {
+  const attempted = new Set<string>();
+  return async (needs) => {
+    const buffers: ArrayBuffer[] = [];
+    for (const need of needs) {
+      for (const family of candidates(need)) {
+        const key = family.toLowerCase();
+        if (attempted.has(key)) continue;
+        attempted.add(key);
+        const result = await fetcher(family);
+        if (!result) continue;
+        const files = Array.isArray(result) ? result : [result];
+        let loaded = false;
+        for (const bytes of files) {
+          if (bytes.byteLength === 0) continue;
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          buffers.push(copy.buffer);
+          loaded = true;
+        }
+        if (loaded) break;
+      }
+    }
+    return buffers;
+  };
+}
 
 /**
- * Custom element `<f-office-docs>` wrapping `FOfficeDocs`.
+ * Custom element `<f-office-docs>` backed directly by the Rust `f-office-docs` session engine
+ * and the unified `@f-office/core` WebAssembly module.
  *
- * Observed attributes:
- * - `src`: URL of a `.docx` file to fetch and display
- * - `zoom`: numeric scale factor (e.g. `"1.25"`), `"fit-width"`, or `"fit-page"`
- * - `target`: Word rendering target (default `"word-win"`)
- * - `limits`: `"default"` or `"mobile"`
- * - `tile-size`: device-pixel tile size (default `512`)
- * - `read-only`: `"true"` (default) or `"false"`
+ * Defaults to `chrome="none"`, `module="@f-office/core"`, lazy bundled word-break dictionaries,
+ * and verified Compatifont CDN fonts (`https://cdn.compatifont.com/v0.1.2`) when no explicit font
+ * source is provided.
  */
-export class FOfficeDocsElement extends BaseElement {
+export class FOfficeDocsElement extends FOfficeViewer {
   static readonly observedAttributes = [
     "src",
     "zoom",
     "target",
-    "limits",
-    "tile-size",
+    "chrome",
     "read-only",
   ] as const;
 
-  #docs: FOfficeDocs | null = null;
   #fontFetcher: FontFetcher | undefined;
-  #workerFactory: (() => Worker) | undefined;
+  #readOnly = true;
 
-  /** Optional font fetcher override (e.g. `createFontFetcher()` from `@compatifont/fonts`). */
+  /** Optional font fetcher override (e.g. `fontFetcher()` from `@compatifont/fonts`). */
   get fontFetcher(): FontFetcher | undefined {
     return this.#fontFetcher;
   }
 
   set fontFetcher(fetcher: FontFetcher | undefined) {
     this.#fontFetcher = fetcher;
-  }
-
-  /** Optional custom Web Worker factory. */
-  get workerFactory(): (() => Worker) | undefined {
-    return this.#workerFactory;
-  }
-
-  set workerFactory(factory: (() => Worker) | undefined) {
-    this.#workerFactory = factory;
+    this.fontSource = fetcher ? fontFetcherToSource(fetcher) : compatifontCdnSource();
   }
 
   /** Whether the element is in read-only mode (`true` by default). */
   get readOnly(): boolean {
-    if (this.#docs) {
-      return this.#docs.isReadOnly();
-    }
-    return parseReadOnlyAttr(this.getAttribute("read-only"));
+    return this.#readOnly;
   }
 
   set readOnly(value: boolean) {
+    this.#readOnly = value;
     this.setAttribute("read-only", value ? "true" : "false");
-    this.#docs?.setReadOnly(value);
   }
 
-  /** Underlying `FOfficeDocs` controller, or `null` before the element connects to the DOM. */
-  get controller(): FOfficeDocs | null {
-    return this.#docs;
-  }
-
-  connectedCallback(): void {
-    if (this.style.display === "") {
-      this.style.display = "block";
+  override connectedCallback(): void {
+    if (!this.hasAttribute("chrome")) {
+      this.setAttribute("chrome", "none");
     }
-    this.#ensureDocs();
+    if (!this.hasAttribute("module")) {
+      this.setAttribute("module", "@f-office/core");
+    }
+    if (this.fontSource === null && !this.hasAttribute("fonts")) {
+      this.fontSource = this.#fontFetcher
+        ? fontFetcherToSource(this.#fontFetcher)
+        : compatifontCdnSource();
+    }
+    super.connectedCallback();
     const src = this.getAttribute("src");
     if (src) {
       void this.#loadFromUrl(src);
-    }
-  }
-
-  disconnectedCallback(): void {
-    if (this.#docs) {
-      const current = this.#docs;
-      this.#docs = null;
-      void current.destroy();
     }
   }
 
@@ -110,104 +100,60 @@ export class FOfficeDocsElement extends BaseElement {
     oldValue: string | null,
     newValue: string | null,
   ): void {
-    if (oldValue === newValue || !this.#docs) {
-      return;
-    }
+    if (oldValue === newValue) return;
     if (name === "zoom" && newValue !== null) {
-      this.#docs.setZoom(parseZoomAttr(newValue));
+      this.applyZoomSetting(parseZoomAttr(newValue));
     } else if (name === "read-only") {
-      this.#docs.setReadOnly(parseReadOnlyAttr(newValue));
-    } else if (name === "src" && newValue) {
+      this.#readOnly = newValue !== "false";
+    } else if (name === "src" && newValue && this.isConnected) {
       void this.#loadFromUrl(newValue);
     }
   }
 
-  /** Opens a DOCX document from bytes, `File`/`Blob`, or an OPFS path. */
-  async open(
-    source: DocsSource,
-    options?: OpenOptions,
-  ): Promise<LoadedDocumentInfo> {
-    const docs = this.#ensureDocs();
-    return docs.open(source, options);
+  /** Opens a DOCX document from bytes, `ArrayBuffer`, or `File`/`Blob` (zero-copy in worker). */
+  async openSource(source: DocsSource, name?: string): Promise<void> {
+    const label =
+      name ??
+      (typeof File !== "undefined" && source instanceof File
+        ? source.name
+        : "document.docx");
+    await this.open(source, label);
+    const zoomAttr = this.getAttribute("zoom");
+    if (zoomAttr) {
+      this.applyZoomSetting(parseZoomAttr(zoomAttr));
+    }
   }
 
-  /** Sets the zoom scale or fit mode. */
-  setZoom(zoom: ZoomSetting): void {
-    this.#ensureDocs().setZoom(zoom);
-  }
-
-  /** Navigates to the zero-based `page` index. */
-  goToPage(page: number, behavior?: ScrollBehavior): void {
-    this.#ensureDocs().goToPage(page, behavior);
-  }
-
-  /** Scrolls to `page`, optionally focusing a point-space `rect`. */
-  scrollToPageRect(page: number, rect?: PageRect, options?: ScrollToOptions): void {
-    this.#ensureDocs().scrollTo(page, rect, options);
-  }
-
-  /** Searches the open document over the compact text map in the worker. */
-  search(query: string, options?: SearchOptions): Promise<SearchMatch[]> {
-    return this.#ensureDocs().search(query, options);
+  /** Sets a numeric scale factor or `"fit-width"` / `"fit-page"`. */
+  applyZoomSetting(zoom: ZoomSetting): void {
+    if (zoom === "fit-width" || zoom === "fit-page") {
+      this.setZoom(zoom, 1);
+    } else {
+      this.setZoom("fixed", zoom);
+    }
   }
 
   /** Sets lazy per-page highlights (search hits, notes, comments, selections). */
-  setHighlights(items: readonly HighlightItem[]): void {
-    this.#ensureDocs().setHighlights(items);
+  setDocsHighlights(items: readonly HighlightItem[]): void {
+    const mapped: ViewerHighlightItem[] = items.map((item) => ({
+      page: item.page,
+      rects: item.rects,
+      ...(item.id !== undefined ? { id: item.id } : {}),
+      ...(item.kind !== undefined ? { kind: item.kind } : {}),
+      ...(item.color !== undefined ? { color: item.color } : {}),
+    }));
+    this.setHighlights(mapped);
   }
 
-  /** Clears all highlights, or only those matching `kind`. */
-  clearHighlights(kind?: string): void {
-    this.#ensureDocs().clearHighlights(kind);
+  /** Scrolls to `page`, optionally focusing a point-space `rect`. */
+  scrollToRect(page: number, rect?: PageRect, options?: ScrollToOptions): void {
+    this.scrollToPageRect(page, rect, options?.block ?? "center");
   }
 
-  /** Streams the open document to a PDF `Blob`. */
-  exportPdf(): Promise<Blob> {
-    return this.#ensureDocs().exportPdf();
-  }
-
-  #ensureDocs(): FOfficeDocs {
-    if (this.#docs) {
-      return this.#docs;
-    }
-    const opts: DocsOptions = {
-      readOnly: parseReadOnlyAttr(this.getAttribute("read-only")),
-      zoom: parseZoomAttr(this.getAttribute("zoom") ?? "fit-width"),
-      onPageChange: (page, pageCount) => {
-        this.dispatchEvent(
-          new CustomEvent("pagechange", { detail: { page, pageCount } }),
-        );
-      },
-      onLoad: (info) => {
-        this.dispatchEvent(new CustomEvent("load", { detail: info }));
-      },
-      onError: (error) => {
-        this.dispatchEvent(new CustomEvent("error", { detail: error }));
-      },
-    };
-    const target = this.getAttribute("target");
-    if (target) {
-      opts.target = target as TargetId;
-    }
-    const limits = this.getAttribute("limits");
-    if (limits === "default" || limits === "mobile") {
-      opts.limits = limits as LimitProfile;
-    }
-    const tileAttr = this.getAttribute("tile-size");
-    if (tileAttr) {
-      const parsed = Number.parseInt(tileAttr, 10);
-      if (Number.isFinite(parsed) && parsed >= 64) {
-        opts.tileSize = parsed;
-      }
-    }
-    if (this.#fontFetcher) {
-      opts.fontFetcher = this.#fontFetcher;
-    }
-    if (this.#workerFactory) {
-      opts.workerFactory = this.#workerFactory;
-    }
-    this.#docs = new FOfficeDocs(this, opts);
-    return this.#docs;
+  /** Exports the currently open document as a PDF `Blob`. */
+  async exportPdf(): Promise<Blob> {
+    const bytes = await this.pdf();
+    return new Blob([bytes], { type: "application/pdf" });
   }
 
   async #loadFromUrl(url: string): Promise<void> {
@@ -216,11 +162,12 @@ export class FOfficeDocsElement extends BaseElement {
       if (!response.ok) {
         throw new Error(`failed to fetch ${url}: HTTP ${response.status}`);
       }
-      const blob = await response.blob();
-      await this.open(blob);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const name = url.split("/").pop()?.split("?")[0] ?? "document.docx";
+      await this.open(bytes, name);
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.dispatchEvent(new CustomEvent("error", { detail: error }));
+      const message = err instanceof Error ? err.message : String(err);
+      this.dispatchEvent(new CustomEvent("error", { detail: { message } }));
     }
   }
 }
@@ -231,10 +178,6 @@ function parseZoomAttr(raw: string): ZoomSetting {
   }
   const num = Number.parseFloat(raw);
   return Number.isFinite(num) && num > 0 ? num : "fit-width";
-}
-
-function parseReadOnlyAttr(raw: string | null): boolean {
-  return raw !== "false";
 }
 
 /** Registers `<f-office-docs>` in `customElements` if not already defined. */

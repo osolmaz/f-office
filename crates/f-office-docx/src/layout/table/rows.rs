@@ -9,25 +9,35 @@ use super::borders::{OutlineEnd, RowTop};
 use super::merges::{Carried, Merges, Open, RegionStart, Regions};
 use super::shape::{Above, HeaderRoom, PageEdges};
 use super::{Shape, Sides, Slot, align, exact_row_margin, least_row_height, row_height, width};
+use crate::body::Block;
 use crate::layout::decisions;
 use crate::layout::floating::Square;
 use crate::layout::line::height::{REST_PARTS, twips_rest};
 use crate::layout::page_items::FillsEntry;
 use crate::layout::{CellRests, Layout, MovedTop, RowRests, TwipsRest};
 use crate::quirks::Quirks;
+use crate::styles::Styles;
 use crate::table::{HeightRule, VerticalAlign};
 
-/// The items and the bottom of the content of each cell of a row on this page, and the part
-/// of each that goes on on the next page.
-/// What [`Layout::contents`] gives for each cell of a row: its entries and its bottom, the
-/// lines that go on on the next page, the fills entry before its content for a merged region
-/// that it starts, and its rests.
-type Contents = (
-    Vec<(Range<usize>, Length)>,
-    Vec<Option<Carried>>,
-    Vec<Option<FillsEntry>>,
-    Vec<CellRests>,
-);
+/// The two bottoms of a laid-out table cell: `row` sets row height (including wrapping floating
+/// drawings, excluding `wp:wrapNone`), and `align` sets vertical alignment extent (including
+/// `wp:wrapNone` drawings in centered or bottom-aligned cells).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CellBottom {
+    pub(super) row: Length,
+    pub(super) align: Length,
+}
+
+/// What [`Layout::contents`] gives for each cell of a row: its entries and row-height bottom,
+/// its vertical-alignment bottom, the lines that go on on the next page, the fills entry before
+/// its content for a merged region that it starts, and its rests.
+struct RowContents {
+    laid: Vec<(Range<usize>, Length)>,
+    align: Vec<Length>,
+    carried: Vec<Option<Carried>>,
+    fills: Vec<Option<FillsEntry>>,
+    rests: Vec<CellRests>,
+}
 
 /// The lowest bottoms of the drawings anchored in a table cell that are placed from their
 /// paragraph, which the cell's content reaches down to.
@@ -100,6 +110,10 @@ struct CellState {
     top: Option<Length>,
     sides: Option<(Length, Length)>,
     place: Option<crate::layout::CellPlace>,
+    prev_style: Option<String>,
+    floatings: usize,
+    upward_earlier: Vec<crate::layout::UpwardWrap>,
+    upward_found: Vec<crate::layout::UpwardWrap>,
     squares: Vec<Square>,
     bands: Vec<crate::layout::Band>,
     carried: bool,
@@ -108,7 +122,13 @@ struct CellState {
 impl Layout<'_> {
     /// Lays out a row. A row that does not fit on the page moves to the next page, unless it
     /// is the first thing on the page. The header rows repeat above it there.
-    pub(super) fn row(&mut self, shape: &Shape, index: usize, paginate: bool, merges: &mut Merges) {
+    pub(super) fn row(
+        &mut self,
+        shape: &mut Shape,
+        index: usize,
+        paginate: bool,
+        merges: &mut Merges,
+    ) {
         let mark = self.row_mark();
         let top = self.y;
         let rest = self.twips_here();
@@ -304,14 +324,14 @@ impl Layout<'_> {
     fn moves(
         &self,
         slots: &[Slot],
-        (laid, cells): (&[(Range<usize>, Length)], &[CellRests]),
+        (align_bottoms, cells): (&[Length], &[CellRests]),
         (inner, row_end, end): (Length, Length, Option<RowRests>),
     ) -> Vec<(Length, Option<MovedTop>)> {
         slots
             .iter()
-            .zip(laid)
+            .zip(align_bottoms)
             .zip(cells)
-            .map(|((slot, &(_, bottom)), cell)| {
+            .map(|((slot, &bottom), cell)| {
                 let free = if slot.merged_below {
                     Length::ZERO
                 } else {
@@ -356,7 +376,7 @@ impl Layout<'_> {
     /// rows and the content that the open regions carry, so that the row starts there.
     pub(super) fn row_to_next_page(
         &mut self,
-        shape: &Shape,
+        shape: &mut Shape,
         (index, top): (usize, Length),
         merges: &mut Merges,
     ) {
@@ -391,6 +411,7 @@ impl Layout<'_> {
         self.close_page_part(shape, index, top);
         self.end_turned_regions(shape, merges, top);
         self.next_column();
+        let dx = self.device.snap(self.realign_table(shape));
         self.headers(shape, index);
         // The content that the open regions carry goes on at the top of the row's part on the
         // new page.
@@ -402,7 +423,7 @@ impl Layout<'_> {
             None => (index > 0 && self.page_has_no_line()).then_some((index, Above::Nothing)),
         };
         let base = self.y + Shape::top_part(&shape.slots_at(index, self.page_edges(index, merges)));
-        self.place_carried(merges, base);
+        self.place_carried(merges, base, dx);
     }
 
     /// In a table with cell spacing, closes the part of the table that the page's foot ends at
@@ -528,13 +549,12 @@ impl Layout<'_> {
         // A cell that moves for its vertical alignment is laid out again, which gives its
         // warnings again.
         let trial = self.output.start_trial();
-        let (mut laid, mut carried, mut region_fills, cell_ends) =
-            self.contents(&slots, inner, &[], (carry, moved_on));
+        let mut row_contents = self.contents(&slots, inner, &[], (carry, moved_on));
         let mut regions = Regions::default();
         let cells: Vec<(Length, Sides<Length>)> = slots
             .iter()
             .enumerate()
-            .zip(&laid)
+            .zip(&row_contents.laid)
             .map(|(slot, &(_, bottom))| {
                 let needed = merges.needed(slot, bottom - inner, inner, &mut regions);
                 (needed, slot.1.margins)
@@ -545,17 +565,20 @@ impl Layout<'_> {
         let end = self.row_end_rest(
             (top_rests, border),
             &cells,
-            (&laid, &cell_ends),
+            (&row_contents.laid, &row_contents.rests),
             (rule, top + height),
         );
-        let moves = self.moves(&slots, (&laid, &cell_ends), (inner, top + height, end));
+        let moves = self.moves(
+            &slots,
+            (&row_contents.align, &row_contents.rests),
+            (inner, top + height, end),
+        );
         let shifted = moves.iter().any(|(shift, _)| *shift != Length::ZERO);
         self.output.end_trial(trial, !shifted);
         if shifted {
             self.back_to_row_mark(&mark);
             row_fills = self.items.open_fills();
-            (laid, carried, region_fills, _) =
-                self.contents(&slots, inner, &moves, (carry, moved_on));
+            row_contents = self.contents(&slots, inner, &moves, (carry, moved_on));
         }
         self.turned_contents(&slots, (inner, top + height));
         self.turned_regions(shape, merges, &regions.closed, top + height);
@@ -572,25 +595,13 @@ impl Layout<'_> {
         // the cells of the split row get no fill: their fills entries are not among them.
         self.items.put_fills(row_fills, fills);
         self.fill_under_regions(under, (merges, &regions));
-        for (i, bottom) in regions.started {
-            if let (Some(slot), Some((items, _))) = (slots.get(i), laid.get(i)) {
-                merges.open.push(Open {
-                    first: slot.first,
-                    bottom,
-                    items: items.clone(),
-                    align: slot.align(),
-                    carried: carried.get_mut(i).and_then(Option::take),
-                    fills: region_fills.get(i).copied().flatten(),
-                    clip: self.region_clip(slot, (row_top, inner)),
-                    turned: (!slot.upright()).then_some((index, inner)),
-                    start: slot.upright().then_some(RegionStart {
-                        row: index,
-                        top: inner,
-                        pages: self.output.pages.len(),
-                    }),
-                });
-            }
-        }
+        self.open_started_regions(
+            (&slots, index, row_top, inner),
+            &mut row_contents,
+            regions.started,
+            merges,
+        );
+        let laid = row_contents.laid;
         self.align_closed_regions(shape, merges, &regions.closed, (top + height, moved_on));
         let lines_from = self.items.len();
         // The bottom lines below the row round a half dot by the rests at its end.
@@ -625,6 +636,36 @@ impl Layout<'_> {
         height + bottoms
     }
 
+    /// Opens each merged region that row `index` started in `merges.open`.
+    fn open_started_regions(
+        &self,
+        (slots, index, row_top, inner): (&[Slot], usize, RowTop, Length),
+        contents: &mut RowContents,
+        started: Vec<(usize, Length)>,
+        merges: &mut Merges,
+    ) {
+        for (i, bottom) in started {
+            if let (Some(slot), Some((items, _))) = (slots.get(i), contents.laid.get(i)) {
+                merges.open.push(Open {
+                    first: slot.first,
+                    bottom,
+                    align_bottom: contents.align.get(i).copied().unwrap_or(bottom),
+                    items: items.clone(),
+                    align: slot.align(),
+                    carried: contents.carried.get_mut(i).and_then(Option::take),
+                    fills: contents.fills.get(i).copied().flatten(),
+                    clip: self.region_clip(slot, (row_top, inner)),
+                    turned: (!slot.upright()).then_some((index, inner)),
+                    start: slot.upright().then_some(RegionStart {
+                        row: index,
+                        top: inner,
+                        pages: self.output.pages.len(),
+                    }),
+                });
+            }
+        }
+    }
+
     /// Draws the borders of the cells of row `index` from `top` to `bottom`. A cell with no
     /// cell below it draws its bottom border where the next row starts, because no top border
     /// of that row lies there.
@@ -657,7 +698,7 @@ impl Layout<'_> {
     ) {
         merges.aligned.clear();
         for open in closed {
-            let shift = align(open.align, bottom - open.bottom);
+            let shift = align(open.align, bottom - open.align_bottom);
             for (items, dy) in self.region_moves(shape, merges, open, (shift, moved_on)) {
                 self.shift(items.clone(), dy);
                 merges.aligned.push((items, dy));
@@ -779,13 +820,19 @@ impl Layout<'_> {
         inner: Length,
         shifts: &[(Length, Option<MovedTop>)],
         (carry, moved_on): (Option<(Length, Length)>, bool),
-    ) -> Contents {
-        let mut contents: Contents = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    ) -> RowContents {
+        let mut contents = RowContents {
+            laid: Vec::new(),
+            align: Vec::new(),
+            carried: Vec::new(),
+            fills: Vec::new(),
+            rests: Vec::new(),
+        };
         for (i, slot) in slots.iter().enumerate() {
             // A cell that a merged region may go on below keeps a fills entry before its
             // content, for the fills of the region's later cells.
             contents
-                .2
+                .fills
                 .push(slot.merged_below.then(|| self.items.open_fills()));
             let start = self.items.len();
             let (shift, moved) = shifts.get(i).copied().unwrap_or((Length::ZERO, None));
@@ -798,25 +845,31 @@ impl Layout<'_> {
             };
             self.table_twips.moved = None;
             let cell = std::mem::take(&mut self.table_twips.cell);
-            contents.3.push(CellRests {
-                end: cell.end.filter(|end| end.at == bottom),
+            contents.rests.push(CellRests {
+                end: cell.end.filter(|end| end.at == bottom.row),
                 ..cell
             });
-            contents.0.push((start..self.items.len(), bottom));
-            contents.1.push(carried);
+            contents.laid.push((start..self.items.len(), bottom.row));
+            contents.align.push(bottom.align);
+            contents.carried.push(carried);
         }
         contents
     }
 
-    /// Lays out the content of a cell below `top` and its top margin, and returns the bottom
-    /// of the content with the space after its last paragraph and its bottom margin. A cell
-    /// that continues a merged region above it shows nothing. `moved_on` says that the cell
-    /// that holds the cell's table, in a row that splits, has moved on to a later part.
-    pub(super) fn content(&mut self, slot: &Slot, top: Length, moved_on: bool) -> Length {
+    /// Lays out the content of a cell below `top` and its top margin, and returns its row-height
+    /// bottom (including wrapping floating drawings, excluding `wp:wrapNone`) and its alignment
+    /// bottom (including `wp:wrapNone` drawings in centered or bottom-aligned cells). A cell that
+    /// continues a merged region above it shows nothing. `moved_on` says that the cell that holds
+    /// the cell's table, in a row that splits, has moved on to a later part.
+    pub(super) fn content(&mut self, slot: &Slot, top: Length, moved_on: bool) -> CellBottom {
         // A turned cell's text adds nothing to the row's height; it follows once the row has
         // its height, or once the region that it starts has its height.
         if slot.merged_above() || !slot.upright() {
-            return top + slot.margins.top + slot.margins.bottom;
+            let empty = top + slot.margins.top + slot.margins.bottom;
+            return CellBottom {
+                row: empty,
+                align: empty,
+            };
         }
         let origin = self.column.origin;
         self.column = slot.column(&self.context.quirks);
@@ -860,59 +913,50 @@ impl Layout<'_> {
         );
         // The text of a cell keeps out of the floating tables and the wraps of the drawings of
         // that cell only, and below the bands that intrude into the cell horizontally.
-        let bands = self.cell_bands(slot);
-        let outer = self.swap_cell_state(CellState {
-            floor: Some(CellFloor::Clear),
-            top: Some(top + slot.margins.top),
-            sides: Some(inner_sides(slot)),
-            place: Some(crate::layout::CellPlace {
-                table: self.table_number,
-                row: slot.row + 1,
-                column: slot.first + 1,
-            }),
-            squares: Vec::new(),
-            bands,
-            // The lines of a cell go with a cell that holds it once that cell has moved on to
-            // a later part, also through the cells of tables between them.
-            carried: moved_on || self.cell_carried,
-        });
+        let outer = self.swap_cell_state(self.cell_state(slot, top, moved_on));
         // A deleted cell shows a balloon beside its first line.
         if let Some(deletion) = &slot.cell.deletion {
             self.note_deleted_cell(deletion, self.y);
         }
         // A cell that hides its end-of-cell mark leaves out an empty last paragraph.
-        self.blocks(slot.cell.shown_blocks());
+        self.cell_blocks(slot.cell.shown_blocks(), page);
         // Automatic space after the last paragraph adds nothing to the cell, but where the
         // paragraph keeps it there.
-        // Nor does the space after of a last paragraph of the default paragraph style with
-        // contextual spacing, since the cell's end counts as a paragraph of that style.
-        let default_style = self.styles.default_paragraph_style();
-        let after = self
-            .previous
-            .take()
+        // Contextual spacing compares the cell's last paragraph against the next paragraph in
+        // document stream order: the first paragraph of the next cell in the same row, or the
+        // row-end mark (the default paragraph style) after the last cell of the row.
+        let previous = self.previous.take();
+        let next_style = self.cell_next_style(slot);
+        let after = previous
             .filter(|p| p.keeps_after_at_cell_end(&self.context.quirks))
-            .filter(|p| !p.drops_after_before(default_style))
+            .filter(|p| !p.drops_after_before(next_style))
             .map_or(Length::ZERO, |p| p.after);
-        // The content reaches down to the drawings anchored in the cell that wrap text, and,
-        // in a cell aligned to the center or the bottom, to every drawing anchored in it.
+        // Drawings that wrap text extend the row height; in a cell aligned to the center or
+        // bottom, `wp:wrapNone` drawings also count in the extent used for vertical alignment
+        // without growing the row height.
         let own = self.swap_cell_state(outer);
         let every = matches!(
             slot.align(),
             Some(VerticalAlign::Center | VerticalAlign::Bottom)
         );
         let content = self.y + after;
-        let floor = own.floor.and_then(|floor| floor.reach(every));
-        let bottom = floor.map_or(content, |floor| content.max(floor)) + slot.margins.bottom;
+        let row_floor = own.floor.and_then(|floor| floor.reach(false));
+        let align_floor = own.floor.and_then(|floor| floor.reach(every));
+        let row_bottom =
+            row_floor.map_or(content, |floor| content.max(floor)) + slot.margins.bottom;
+        let align_bottom =
+            align_floor.map_or(content, |floor| content.max(floor)) + slot.margins.bottom;
         // The cell's bottom carries the rest of its last line with the space after kept there
         // and its bottom margin, where the content sets it.
-        let sets = floor.is_none_or(|floor| floor <= content);
+        let sets = row_floor.is_none_or(|floor| floor <= content);
+        let align_sets = align_floor.is_none_or(|floor| floor <= content);
         let end = self
             .twips_here()
             .filter(|_| sets)
             .zip(twips_rest(&self.device, after))
             .zip(twips_rest(&self.device, slot.margins.bottom))
             .map(|((above, after), margin)| TwipsRest {
-                at: bottom,
+                at: row_bottom,
                 rest: above + after + margin,
             });
         // A target may leave out a cell that lies wholly outside the page, such as one beyond
@@ -923,7 +967,7 @@ impl Layout<'_> {
             left: slot.left,
             top,
             right: slot.right,
-            bottom,
+            bottom: row_bottom,
         };
         let whole = self.output.pages.len() == page && self.fragment.is_none();
         if whole && !self.device.draws_object(bounds, page_size) {
@@ -935,10 +979,13 @@ impl Layout<'_> {
             top: top_rest,
             top_height,
             end_height: sets.then_some(self.y_rest),
-            bottom: sets.then(|| self.y_rest + end.map_or(0, |end| end.rest)),
+            bottom: align_sets.then(|| self.y_rest + end.map_or(0, |end| end.rest)),
         };
         self.table_twips.carried = outer_carried;
-        bottom
+        CellBottom {
+            row: row_bottom,
+            align: align_bottom,
+        }
     }
 
     /// The outer `wrapTopAndBottom` / `notBeside` bands that overlap `slot` horizontally.
@@ -950,6 +997,81 @@ impl Layout<'_> {
             .collect()
     }
 
+    /// Builds the fresh [`CellState`] for laying out `slot` at `top`.
+    fn cell_state(&self, slot: &Slot, top: Length, moved_on: bool) -> CellState {
+        CellState {
+            floor: Some(CellFloor::Clear),
+            top: Some(top + slot.margins.top),
+            sides: Some(inner_sides(slot)),
+            place: Some(crate::layout::CellPlace {
+                table: self.table_number,
+                row: slot.row + 1,
+                column: slot.first + 1,
+            }),
+            prev_style: self.cell_prev_style(slot),
+            floatings: 0,
+            upward_earlier: Vec::new(),
+            upward_found: Vec::new(),
+            squares: Vec::new(),
+            bands: self.cell_bands(slot),
+            carried: moved_on || self.cell_carried,
+        }
+    }
+
+    /// Lays out `shown` in the current table cell, running a second pass when a wrapped
+    /// paragraph- or line-anchored drawing reaches above its anchor so earlier paragraphs in the
+    /// cell wrap around it.
+    fn cell_blocks(&mut self, shown: &[Block], page: usize) {
+        let cell_mark =
+            (self.fragment.is_none() && blocks_have_floating(shown)).then(|| self.mark());
+        self.blocks(shown);
+        let Some(mark) = cell_mark else {
+            return;
+        };
+        if self.cell_upward_found.is_empty() || self.output.pages.len() != page {
+            return;
+        }
+        let upward = std::mem::take(&mut self.cell_upward_found);
+        self.rewind(&mark);
+        self.cell_floor = Some(CellFloor::Clear);
+        self.cell_floatings = 0;
+        for u in &upward {
+            match &u.wrap {
+                crate::layout::UpwardShape::Band(b) => self.bands.push(*b),
+                crate::layout::UpwardShape::Square(s) => self.squares.push(s.clone()),
+            }
+        }
+        self.cell_upward_earlier = upward;
+        self.blocks(shown);
+    }
+
+    /// The effective paragraph style ID of the paragraph immediately before `slot` in document
+    /// stream order: the previous cell's last paragraph in the same row, the paragraph before the
+    /// table for the first cell of row 0, or the previous row's end-of-row mark (the default
+    /// paragraph style) for the first cell of later rows.
+    pub(super) fn cell_prev_style(&self, slot: &Slot) -> Option<String> {
+        if let Some(prev) = slot.prev_cell {
+            return last_paragraph_style(&prev.blocks, self.styles).map(str::to_owned);
+        }
+        if slot.row == 0 {
+            self.table_prev_style
+                .clone()
+                .or_else(|| self.styles.default_paragraph_style().map(str::to_owned))
+        } else {
+            self.styles.default_paragraph_style().map(str::to_owned)
+        }
+    }
+
+    /// The effective paragraph style ID of the paragraph immediately after `slot` in document
+    /// stream order: the first paragraph of the next cell in the same row, or the row-end mark
+    /// (the default paragraph style) after the row's last cell.
+    fn cell_next_style<'s>(&'s self, slot: &Slot<'s>) -> Option<&'s str> {
+        slot.next_cell.map_or_else(
+            || self.styles.default_paragraph_style(),
+            |next| first_paragraph_style(&next.blocks, self.styles),
+        )
+    }
+
     /// Puts `state` in the place of the state that a table cell starts afresh, and gives the
     /// state that was there.
     fn swap_cell_state(&mut self, state: CellState) -> CellState {
@@ -958,6 +1080,10 @@ impl Layout<'_> {
             top: std::mem::replace(&mut self.cell_top, state.top),
             sides: std::mem::replace(&mut self.cell_sides, state.sides),
             place: std::mem::replace(&mut self.cell_place, state.place),
+            prev_style: std::mem::replace(&mut self.cell_prev_style, state.prev_style),
+            floatings: std::mem::replace(&mut self.cell_floatings, state.floatings),
+            upward_earlier: std::mem::replace(&mut self.cell_upward_earlier, state.upward_earlier),
+            upward_found: std::mem::replace(&mut self.cell_upward_found, state.upward_found),
             squares: std::mem::replace(&mut self.squares, state.squares),
             bands: std::mem::replace(&mut self.bands, state.bands),
             carried: std::mem::replace(&mut self.cell_carried, state.carried),
@@ -1052,4 +1178,45 @@ fn inner_sides(slot: &Slot) -> (Length, Length) {
         slot.left + width(slot.borders.left).div_toward_zero(2),
         slot.right - width(slot.borders.right).div_toward_zero(2),
     )
+}
+
+/// The effective paragraph style ID of the first paragraph in `blocks` in document stream order,
+/// descending into a leading nested table, or the default paragraph style when none exists.
+fn first_paragraph_style<'s>(blocks: &'s [Block], styles: &'s Styles) -> Option<&'s str> {
+    match blocks.first() {
+        Some(Block::Paragraph(p)) => styles.paragraph_style_id(p.props.style.as_deref()),
+        Some(Block::Table(t)) => t
+            .rows
+            .first()
+            .and_then(|r| r.cells.first())
+            .and_then(|c| first_paragraph_style(&c.blocks, styles))
+            .or_else(|| styles.default_paragraph_style()),
+        None => styles.default_paragraph_style(),
+    }
+}
+
+/// The effective paragraph style ID of the last paragraph in `blocks` in document stream order,
+/// or the default paragraph style when a nested table ends `blocks` (its row-end mark) or none
+/// exists.
+fn last_paragraph_style<'s>(blocks: &'s [Block], styles: &'s Styles) -> Option<&'s str> {
+    match blocks.last() {
+        Some(Block::Paragraph(p)) => styles.paragraph_style_id(p.props.style.as_deref()),
+        Some(Block::Table(_)) | None => styles.default_paragraph_style(),
+    }
+}
+
+/// Whether any paragraph directly in `blocks` anchors a wrapped floating drawing that follows
+/// text, so the cell may need a second pass if the drawing's wrap reaches above its anchor.
+fn blocks_have_floating(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::Paragraph(p) => p.runs.iter().any(|r| {
+            r.content.iter().any(|c| {
+                matches!(
+                    c,
+                    crate::body::Content::Floating(f) if f.v.from.follows_text() && f.wrap.is_some()
+                )
+            })
+        }),
+        Block::Table(_) => false,
+    })
 }

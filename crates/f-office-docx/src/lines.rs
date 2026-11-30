@@ -655,11 +655,13 @@ impl Frame {
 pub struct Compression {
     /// How many times the stretch per gap each blank half may shrink: a whole multiple.
     pub ratio: i64,
+    /// Whether the Japanese middle dot (`・`, U+30FB) also carries a blank half.
+    pub middle_dot: bool,
 }
 
 /// The blank halves of the punctuation marks of some pieces: how many, and the advance of the
 /// widest mark. The blank half of a closing mark is its right half, that of an opening mark its
-/// left half.
+/// left half, and in Japanese that of a middle dot its two blank quarters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Halves {
     /// How many blank halves there are.
@@ -670,14 +672,20 @@ pub struct Halves {
 
 impl Halves {
     /// The blank halves among `pieces`.
-    fn of(pieces: &[Piece]) -> Self {
+    fn of(pieces: &[Piece], include_middle_dot: bool) -> Self {
         pieces
             .iter()
             .fold(Self::default(), |halves, piece| match piece {
-                Piece::Glyph(g) if closing_mark(g.ch) || opening_mark(g.ch) => Self {
-                    count: halves.count + 1,
-                    em: halves.em.max(g.advance),
-                },
+                Piece::Glyph(g)
+                    if closing_mark(g.ch)
+                        || opening_mark(g.ch)
+                        || (include_middle_dot && middle_dot(g.ch)) =>
+                {
+                    Self {
+                        count: halves.count + 1,
+                        em: halves.em.max(g.advance),
+                    }
+                }
                 _ => halves,
             })
     }
@@ -1159,15 +1167,16 @@ impl Breaker<'_> {
             return i + self.place_to_point(word, point, fit);
         }
         if fit.end > fit.width + fit.over && !self.line.placed.is_empty() && !spaces {
-            // Tabs right before a word that does not fit go to the next line with it.
-            let tabs = self.take_trailing_tabs();
-            settle_soft_hyphens(&mut self.line, tabs.is_empty());
+            // The tab immediately before a word that does not fit goes to the next line with it,
+            // leaving earlier pieces (including earlier tabs) on this line.
+            let tab = self.take_trailing_tab();
+            settle_soft_hyphens(&mut self.line, tab.is_none());
             self.line.wrapped = Some(fit);
-            // A word after tabs that go to the next line with it is left out: the line's end
+            // A word after a tab that goes to the next line with it is left out: the line's end
             // is no longer the word's start.
-            self.line.would_hang = tabs.is_empty() && self.would_hang(word);
+            self.line.would_hang = tab.is_none() && self.would_hang(word);
             self.finish(LineEnd::Wrap);
-            for tab in tabs {
+            if let Some(tab) = tab {
                 self.place_tab(tab, pieces.get(i..).unwrap_or(&[]));
             }
         }
@@ -1290,7 +1299,10 @@ impl Breaker<'_> {
         let Some(compression) = self.frame.punctuation else {
             return Length::ZERO;
         };
-        compression.over(self.blank.and(Halves::of(word)), self.stretch())
+        compression.over(
+            self.blank.and(Halves::of(word, compression.middle_dot)),
+            self.stretch(),
+        )
     }
 
     /// The room that the line leaves when it ends here, and the gaps that it stretches over:
@@ -1402,22 +1414,20 @@ impl Breaker<'_> {
         )
     }
 
-    /// Removes the tabs at the end of the line, unless the line holds nothing else.
-    fn take_trailing_tabs(&mut self) -> Vec<Piece> {
-        let placed = &self.line.placed;
-        let count = placed
-            .iter()
-            .rev()
-            .take_while(|p| matches!(p.piece, Piece::Tab(_) | Piece::PositionTab(..)))
-            .count();
-        if count == placed.len() {
-            return Vec::new();
+    /// Removes the last tab at the end of the line when at least one piece stays before it.
+    fn take_trailing_tab(&mut self) -> Option<Piece> {
+        if self.line.placed.len() >= 2
+            && matches!(
+                self.line.placed.last().map(|p| &p.piece),
+                Some(Piece::Tab(_) | Piece::PositionTab(..))
+            )
+        {
+            let tab = self.line.placed.pop()?;
+            self.x = tab.x;
+            Some(tab.piece)
+        } else {
+            None
         }
-        let tabs = self.line.placed.split_off(placed.len() - count);
-        if let Some(first) = tabs.first() {
-            self.x = first.x;
-        }
-        tabs.into_iter().map(|p| p.piece).collect()
     }
 
     /// Places as many glyphs of an overlong word as fit, and at least one. The line ends when
@@ -1468,7 +1478,8 @@ impl Breaker<'_> {
             self.space_count += 1;
         }
         self.counted += counted(&piece);
-        self.blank = self.blank.and(Halves::of(&[piece]));
+        let include_middle_dot = self.frame.punctuation.is_some_and(|c| c.middle_dot);
+        self.blank = self.blank.and(Halves::of(&[piece], include_middle_dot));
     }
 }
 
@@ -1710,6 +1721,20 @@ pub const fn centered_mark(ch: char) -> bool {
         ch,
         '\u{FF0C}' | '\u{3001}' | '\u{3002}' | '\u{FF1B}' | '\u{FF1A}'
     )
+}
+
+/// Whether a character is a full-width punctuation mark that Japanese places in the middle of its
+/// em, with a blank quarter on each side: the colon, the semicolon and the middle dot.
+#[must_use]
+pub const fn japanese_centered_mark(ch: char) -> bool {
+    matches!(ch, '\u{FF1A}' | '\u{FF1B}' | '\u{30FB}')
+}
+
+/// Whether a character is the Katakana middle dot (`・`), which carries a compressible blank half
+/// (two blank quarters) in Japanese.
+#[must_use]
+pub const fn middle_dot(ch: char) -> bool {
+    ch == '\u{30FB}'
 }
 
 /// Whether a character is a full-width punctuation mark whose left half is blank, such as an
@@ -2921,6 +2946,56 @@ mod tests {
     }
 
     #[test]
+    fn wraps_only_the_last_trailing_tab_with_a_word_that_does_not_fit() {
+        let stop = |position, kind| TabStop {
+            position: Length::from_units(position),
+            kind,
+            leader: None,
+        };
+        // Line width 100, default stops every 50, center stop at 40 and right stop at 80.
+        let mut f = frame(100);
+        f.tabs = Tabs::new(
+            [stop(40, TabKind::Center), stop(80, TabKind::Right)],
+            Length::from_units(50),
+            None,
+        );
+        // Tabs-only line: Tab1(40), Tab2(80), Tab3(100=end) before "ab" -> only Tab3 wraps to
+        // line 2, centering "ab" (width 20) on 40 so "ab" starts at 30.
+        let mut pieces = vec![Piece::Tab(None), Piece::Tab(None), Piece::Tab(None)];
+        pieces.extend(glyphs("ab"));
+        let lines = break_lines(&pieces, &f);
+        assert_eq!(
+            (lines.len(), lines[0].placed.len(), lines[1].placed[1].x),
+            (2, 2, Length::from_units(30)),
+        );
+
+        // Mixed line with two left stops (80, then default 100=end): "a" + Tab1(80) + Tab2(100)
+        // before "bc" -> only Tab2 wraps, placing "bc" at 80 (not 100).
+        let mut f2 = frame(100);
+        f2.tabs = Tabs::new([stop(80, TabKind::Left)], Length::from_units(20), None);
+        let mut pieces2 = glyphs("a");
+        pieces2.push(Piece::Tab(None));
+        pieces2.push(Piece::Tab(None));
+        pieces2.extend(glyphs("bc"));
+        let lines2 = break_lines(&pieces2, &f2);
+        assert_eq!(
+            (lines2.len(), lines2[0].placed.len(), lines2[1].placed[1].x),
+            (2, 2, Length::from_units(80)),
+        );
+
+        // Single tab alone on a line stays on line 1 so line 1 is not emptied.
+        let mut f3 = frame(100);
+        f3.tabs = Tabs::new([stop(100, TabKind::Left)], Length::from_units(50), None);
+        let mut pieces3 = vec![Piece::Tab(None)];
+        pieces3.extend(glyphs("ab"));
+        let lines3 = break_lines(&pieces3, &f3);
+        assert_eq!(
+            (lines3.len(), lines3[0].placed.len(), lines3[1].placed[0].x),
+            (2, 1, Length::ZERO),
+        );
+    }
+
+    #[test]
     fn takes_the_text_area_end_as_the_limit_of_a_stop_beside_a_right_indent() {
         let ends = AlignedTabOverrun::EndsAtAreaEnd;
         // Beside a right indent of 20, the limit after a stop before the line's end at 80 is
@@ -3071,7 +3146,10 @@ mod tests {
 
     #[test]
     fn punctuation_shrinks_up_to_r_times_the_stretch_per_gap_of_the_shorter_line() {
-        let compression = super::Compression { ratio: 32 };
+        let compression = super::Compression {
+            ratio: 32,
+            middle_dot: false,
+        };
         let u = Length::from_units;
         let halves = |count| super::Halves {
             count,
@@ -3095,7 +3173,10 @@ mod tests {
         let pieces = glyphs("永、永、永、永永永");
         let frame = |width, compressing: bool| Frame {
             kinsoku: Some(crate::kinsoku::Kinsoku::FREE),
-            punctuation: compressing.then_some(super::Compression { ratio: 32 }),
+            punctuation: compressing.then_some(super::Compression {
+                ratio: 32,
+                middle_dot: false,
+            }),
             ..frame(width)
         };
         // The eighth character needs 9, and the three blank halves may give up their 15,
@@ -3112,6 +3193,24 @@ mod tests {
         assert_eq!(
             texts(&break_lines(&pieces, &frame(71, false))),
             ["永、永、永、永", "永永"]
+        );
+    }
+
+    #[test]
+    fn japanese_middle_dot_carries_a_blank_half_only_when_middle_dot_is_enabled() {
+        let pieces = glyphs("所属・役職");
+        let make = |middle_dot| Frame {
+            kinsoku: Some(crate::kinsoku::Kinsoku::FREE),
+            punctuation: Some(super::Compression {
+                ratio: 32,
+                middle_dot,
+            }),
+            ..frame(46)
+        };
+        assert_eq!(texts(&break_lines(&pieces, &make(true))), ["所属・役職"]);
+        assert_eq!(
+            texts(&break_lines(&pieces, &make(false))),
+            ["所属・役", "職"]
         );
     }
 

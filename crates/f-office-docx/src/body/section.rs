@@ -16,6 +16,7 @@ use crate::props::{
     read_line_style,
 };
 use crate::reader::PartReader;
+use crate::styles::SideMargins;
 use crate::table::turns_text;
 use crate::warnings::Feature;
 
@@ -257,18 +258,42 @@ impl Section {
     pub fn with_gutter_at_top(mut self) -> Self {
         self.left = self.left.checked_sub(self.gutter).unwrap_or(self.left);
         self.top = self.top.checked_add(self.gutter).unwrap_or(self.top);
+        self.gutter = Length::ZERO;
         self
     }
 
-    /// The left and right margins of a page of the section: swapped on a page with an even
-    /// number when the setting `w:mirrorMargins` mirrors them, so that the gutter, a part of
-    /// the left margin, stays at the inside edge of facing pages.
+    /// The left and right margins of a page of the section for `mode` and page parity `even`:
+    ///
+    /// - `Mirrored` (`w:mirrorMargins`): swaps `left` (which holds `gutter`) and `right` on even
+    ///   pages.
+    /// - `BookFold` / `BookFoldReverse` (`w:bookFoldPrinting`, `w:bookFoldRevPrinting`): on
+    ///   landscape sections, `right + gutter` sits on the inside edge (left on odd pages for
+    ///   `BookFold`, right on odd pages for `BookFoldReverse`) and `left - gutter` sits on the
+    ///   outside edge; on portrait sections, `gutter` is omitted without swapping.
     #[must_use]
-    pub const fn side_margins(&self, mirrored: bool) -> (Length, Length) {
-        if mirrored {
-            (self.right, self.left)
-        } else {
-            (self.left, self.right)
+    pub fn side_margins(&self, mode: SideMargins, even: bool) -> (Length, Length) {
+        match mode {
+            SideMargins::Section => (self.left, self.right),
+            SideMargins::Mirrored => {
+                if even {
+                    (self.right, self.left)
+                } else {
+                    (self.left, self.right)
+                }
+            }
+            SideMargins::BookFold | SideMargins::BookFoldReverse => {
+                let outside = self.left.checked_sub(self.gutter).unwrap_or(self.left);
+                if self.orientation != Orientation::Landscape {
+                    return (outside, self.right);
+                }
+                let inside = self.right.checked_add(self.gutter).unwrap_or(self.right);
+                let inside_on_left = matches!(mode, SideMargins::BookFold) ^ even;
+                if inside_on_left {
+                    (inside, outside)
+                } else {
+                    (outside, inside)
+                }
+            }
         }
     }
 }

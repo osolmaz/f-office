@@ -1,0 +1,579 @@
+use serde_json::Value;
+
+use f_office_docs::{Down, Handled, HitKind, PointerEvent, PointerKind};
+
+use super::{Error, Session, down, handled_json};
+
+const CARLITO: &[u8] = include_bytes!(concat!(
+    env!(
+        "F_OFFICE_UNIT_TEST_FONTS",
+        "set F_OFFICE_UNIT_TEST_FONTS to the folder of the test fonts, which holds Carlito-Regular.ttf"
+    ),
+    "/Carlito-Regular.ttf"
+));
+
+/// Two pages of 200 by 300 points: a heading on the first and a word on the second, in
+/// 24-point Calibri (drawn by Carlito on the default target).
+const TWO_PAGES: &str = r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="48"/></w:rPr><w:t>One</w:t></w:r></w:p><w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="48"/></w:rPr><w:br w:type="page"/><w:t>Two</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="4000" w:h="6000"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr>"#;
+
+fn docx() -> Vec<u8> {
+    f_office_docx::testing::docx(TWO_PAGES).zip().unwrap()
+}
+
+fn json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+/// A session with Carlito and the two pages open in a viewport of 800 by 600 pixels.
+fn opened() -> Session {
+    let mut session = Session::new();
+    assert_eq!(session.add_font(CARLITO).unwrap(), 1);
+    session.open(&docx(), None).unwrap();
+    session.resize(800.0, 600.0, 2.0).unwrap();
+    session
+}
+
+#[test]
+fn names_the_fonts_that_a_document_needs_as_json() {
+    let needs = json(&Session::fonts_needed(&docx(), Some("word-win")).unwrap());
+    assert_eq!(needs[0]["family"], "Calibri");
+    assert!(needs[0]["tried"].is_array());
+    assert!(matches!(
+        Session::fonts_needed(&docx(), Some("no-such-target")),
+        Err(Error::Engine(_))
+    ));
+}
+
+#[test]
+fn opens_a_document_with_its_page_count_and_outline() {
+    let mut session = Session::new();
+    session.add_font(CARLITO).unwrap();
+    let facts = json(&session.open(&docx(), None).unwrap());
+    assert_eq!(facts["pageCount"], 2);
+    assert_eq!(facts["outline"][0]["text"], "One");
+    assert_eq!(facts["outline"][0]["level"], 0);
+    assert_eq!(facts["outline"][0]["page"], 0);
+    assert_eq!(facts["zoomSteps"][4], 1.0);
+    assert_eq!(facts["smallestZoom"], 0.25);
+    assert!(session.open(b"no docx", None).is_err());
+}
+
+#[test]
+fn needs_an_open_document_for_the_viewer_calls() {
+    let mut session = Session::new();
+    assert!(matches!(session.frame(), Err(Error::NotOpen)));
+    assert!(matches!(session.draw(0, 96), Err(Error::NotOpen)));
+    assert!(matches!(session.resize(1.0, 1.0, 1.0), Err(Error::NotOpen)));
+    assert_eq!(Error::NotOpen.to_string(), "no document is open");
+}
+
+#[test]
+fn goes_to_a_headings_line_with_the_text_map_of_its_page_and_names_it_in_the_frame() {
+    let mut session = opened();
+    session.go_to_page(1).unwrap();
+    let frame = json(&session.frame().unwrap());
+    assert_eq!(frame["currentHeading"], 0);
+    session.go_to_heading(0).unwrap();
+    let frame = json(&session.frame().unwrap());
+    assert_eq!(frame["currentHeading"], 0);
+    // The heading's line stands at the top margin of its page, a gap below the viewport's top.
+    let top = frame["scroll"][1].as_f64().unwrap();
+    assert!(top > 0.0 && top < 300.0, "{top}");
+    session.go_to_heading(5).unwrap();
+    assert_eq!(json(&session.frame().unwrap())["scroll"][1], top);
+    assert!(matches!(
+        Session::new().go_to_heading(0),
+        Err(Error::NotOpen)
+    ));
+}
+
+/// Two pages of 200 by 300 points in 24-point Carlito: on the first, a link to the bookmark
+/// `There` and a link to a web page; then a paragraph whose page break puts the bookmark, after a
+/// word, on the second page.
+fn linked() -> Vec<u8> {
+    let run = |content: &str| {
+        format!(
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="48"/></w:rPr>{content}</w:r>"#
+        )
+    };
+    let body = format!(
+        r#"<w:p><w:hyperlink w:anchor="There">{}</w:hyperlink></w:p><w:p><w:hyperlink xmlns:r="{}" r:id="rIdWeb" w:tooltip="The web">{}</w:hyperlink></w:p><w:p>{}<w:bookmarkStart w:id="1" w:name="There"/>{}<w:bookmarkEnd w:id="1"/></w:p><w:sectPr><w:pgSz w:w="4000" w:h="6000"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr>"#,
+        run("<w:t>Go</w:t>"),
+        f_office_docx::testing::RELATIONSHIPS,
+        run("<w:t>Web</w:t>"),
+        run(r#"<w:br w:type="page"/><w:t xml:space="preserve">Here </w:t>"#),
+        run("<w:t>now</w:t>"),
+    );
+    f_office_docx::testing::docx(&body)
+        .external_relationship(
+            "word/document.xml",
+            "rIdWeb",
+            "hyperlink",
+            "https://example.com/",
+        )
+        .zip()
+        .unwrap()
+}
+
+/// A session with Carlito and the pages of [`linked`] open in a viewport of 800 by 300 pixels.
+fn linked_session() -> Session {
+    let mut session = Session::new();
+    session.add_font(CARLITO).unwrap();
+    session.open(&linked(), None).unwrap();
+    session.resize(800.0, 300.0, 1.0).unwrap();
+    session
+}
+
+#[test]
+fn gives_the_link_under_a_point_as_json() {
+    let mut session = linked_session();
+    let frame = json(&session.frame().unwrap());
+    let mut link_at = |point| json(&session.link_at(at(&frame, 0, point)).unwrap());
+    assert_eq!(
+        link_at((40.0, 50.0)),
+        serde_json::json!({"target": {"kind": "bookmark", "name": "There"}, "tooltip": null})
+    );
+    assert_eq!(
+        link_at((40.0, 80.0)),
+        serde_json::json!({
+            "target": {"kind": "external", "address": "https://example.com/"},
+            "tooltip": "The web"
+        })
+    );
+    assert_eq!(link_at((180.0, 50.0)), Value::Null);
+    assert!(matches!(
+        Session::new().link_at((0.0, 0.0)),
+        Err(Error::NotOpen)
+    ));
+}
+
+#[test]
+fn lists_the_links_of_a_page_with_their_boxes_as_shares_of_the_page() {
+    let mut session = linked_session();
+    let links = json(&session.page_links(0).unwrap());
+    let links = links.as_array().unwrap();
+    let texts: Vec<&str> = links
+        .iter()
+        .map(|link| link["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["Go", "Web"]);
+    assert_eq!(links[1]["target"]["address"], "https://example.com/");
+    assert_eq!(links[1]["tooltip"], "The web");
+    let first = &links[0]["boxes"][0];
+    let hundredths: Vec<f64> = ["left", "top", "width", "height"]
+        .iter()
+        .map(|key| (first[*key].as_f64().unwrap() * 100.0).round())
+        .collect();
+    // At the margins of 36 points of a page of 200 by 300 points, a line of 24-point text.
+    assert_eq!(hundredths, [18.0, 12.0, 14.0, 11.0]);
+}
+
+#[test]
+fn lists_no_links_for_a_page_without_one_or_that_does_not_exist() {
+    let mut session = linked_session();
+    assert_eq!(json(&session.page_links(1).unwrap()), serde_json::json!([]));
+    assert_eq!(json(&session.page_links(9).unwrap()), serde_json::json!([]));
+    assert!(matches!(Session::new().page_links(0), Err(Error::NotOpen)));
+}
+
+#[test]
+fn goes_to_a_bookmark_across_a_page_break() {
+    let mut session = linked_session();
+    assert!(!session.go_to_bookmark("Nowhere").unwrap());
+    assert!(session.go_to_bookmark("There").unwrap());
+    let frame = json(&session.frame().unwrap());
+    assert_eq!(frame["currentPage"], 1);
+    // The line of the bookmark stands at the top margin of the second page, a gap below the
+    // viewport's top.
+    let second = (frame["pages"].as_array().unwrap().iter())
+        .find(|page| page["index"] == 1)
+        .unwrap();
+    let line_top = second["top"].as_f64().unwrap() + 36.0 * 96.0 / 72.0;
+    let scroll = frame["scroll"][1].as_f64().unwrap();
+    assert!(
+        (line_top - scroll - f_office_docs::GAP).abs() < 1e-9,
+        "{scroll}"
+    );
+    assert!(matches!(
+        Session::new().go_to_bookmark("There"),
+        Err(Error::NotOpen)
+    ));
+}
+
+#[test]
+fn gives_the_frame_as_json() {
+    let frame = json(&opened().frame().unwrap());
+    assert_eq!(frame["pageCount"], 2);
+    assert_eq!(frame["zoom"], 1.0);
+    assert_eq!(frame["pages"][0]["index"], 0);
+    assert_eq!(frame["pages"][0]["drawn"], Value::Null);
+    assert_eq!(frame["draw"][0]["dpi"], 192);
+}
+
+#[test]
+fn shows_the_place_that_a_frame_gave() {
+    let mut session = opened();
+    session.scroll_to(0.0, 100.0).unwrap();
+    let place = json(&session.frame().unwrap())["place"].clone();
+    session.scroll_to(0.0, 0.0).unwrap();
+    let (page, x, y) = (&place["page"], &place["x"], &place["y"]);
+    let page = usize::try_from(page.as_u64().unwrap()).unwrap();
+    session
+        .show_place(page, x.as_f64().unwrap(), y.as_f64().unwrap())
+        .unwrap();
+    let frame = json(&session.frame().unwrap());
+    assert_eq!(frame["place"], place);
+    assert_eq!(frame["scroll"][1], 100.0);
+    assert!(matches!(
+        Session::new().show_place(0, 0.0, 0.0),
+        Err(Error::NotOpen)
+    ));
+}
+
+#[test]
+fn draws_what_the_frame_asks_for() {
+    let mut session = opened();
+    let frame = json(&session.frame().unwrap());
+    let page = u32::try_from(frame["draw"][0]["page"].as_u64().unwrap()).unwrap();
+    let drawing = session.draw(page, 192).unwrap();
+    assert_eq!((drawing.width, drawing.height), (533, 800));
+    assert_eq!(drawing.pixels.len(), 533 * 800 * 4);
+    let frame = json(&session.frame().unwrap());
+    let drawn = frame["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|shown| shown["index"] == page);
+    assert_eq!(drawn.map(|shown| shown["drawn"].clone()), Some(192.into()));
+}
+
+#[test]
+fn draws_a_print_copy_without_counting_it_as_a_drawing_of_the_shell() {
+    let mut session = opened();
+    let frame = json(&session.frame().unwrap());
+    let page = frame["draw"][0]["page"].clone();
+    let index = u32::try_from(page.as_u64().unwrap()).unwrap();
+    let copy = session.print_page(index, 192).unwrap();
+    assert_eq!((copy.width, copy.height), (533, 800));
+    let frame = json(&session.frame().unwrap());
+    let shown = (frame["pages"].as_array().unwrap().iter()).find(|shown| shown["index"] == page);
+    assert_eq!(shown.map(|shown| shown["drawn"].clone()), Some(Value::Null));
+    assert!(matches!(
+        Session::new().print_page(0, 96),
+        Err(Error::NotOpen)
+    ));
+}
+
+#[test]
+fn writes_the_open_document_as_a_pdf() {
+    let pdf = opened().pdf().unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert!(pdf.len() > 1_000);
+    assert!(matches!(Session::new().pdf(), Err(Error::NotOpen)));
+}
+
+#[test]
+fn asks_again_for_the_drawings_that_it_forgot() {
+    let mut session = opened();
+    let asked = json(&session.frame().unwrap())["draw"].clone();
+    assert_eq!(
+        json(&session.frame().unwrap())["draw"],
+        serde_json::json!([])
+    );
+    session.forget_requests().unwrap();
+    assert_eq!(json(&session.frame().unwrap())["draw"], asked);
+}
+
+#[test]
+fn asks_for_no_drawing_until_a_zoom_gesture_ends() {
+    let mut session = opened();
+    session.gesture_zoom(1.5, Some((10.0, 10.0))).unwrap();
+    let frame = json(&session.frame().unwrap());
+    assert_eq!(
+        (
+            frame["zoom"].as_f64(),
+            frame["draw"].as_array().map(Vec::len)
+        ),
+        (Some(1.5), Some(0))
+    );
+    session.end_gesture().unwrap();
+    assert_eq!(json(&session.frame().unwrap())["draw"][0]["dpi"], 288);
+    assert!(matches!(Session::new().end_gesture(), Err(Error::NotOpen)));
+}
+
+/// The viewport's point at `x`, `y` points of page `page` in `frame`.
+fn at(frame: &Value, page: usize, (x, y): (f64, f64)) -> (f64, f64) {
+    let shown = &frame["pages"][page];
+    let scale = frame["zoom"].as_f64().unwrap() * 96.0 / 72.0;
+    (
+        shown["left"].as_f64().unwrap() + x * scale - frame["scroll"][0].as_f64().unwrap(),
+        shown["top"].as_f64().unwrap() + y * scale - frame["scroll"][1].as_f64().unwrap(),
+    )
+}
+
+/// The number of boxes in `frame` at `key`, such as the selection's.
+fn boxes(frame: &Value, key: &str) -> Option<usize> {
+    frame[key].as_array().map(Vec::len)
+}
+
+#[test]
+fn selects_the_text_of_the_pages_that_it_shows_with_a_drag() {
+    let mut session = opened();
+    let frame = json(&session.frame().unwrap());
+    // The line of "One" lies in the margins of 36 points, in its line box from the top margin.
+    let on = at(&frame, 0, (40.0, 50.0));
+    assert!(session.over_text(on).unwrap());
+    assert!(!session.over_text(at(&frame, 0, (180.0, 50.0))).unwrap());
+    let press = |at| down(at, true, "mouse", false, 0.0, "page").unwrap();
+    session.pointer(press(at(&frame, 0, (20.0, 50.0)))).unwrap();
+    let to = |at, time| PointerEvent::Move { at, time };
+    let handled = session.pointer(to(at(&frame, 0, (190.0, 50.0)), 16.0));
+    assert_eq!(
+        handled.unwrap(),
+        Handled {
+            changed: true,
+            ended: false
+        }
+    );
+    let handled = session.pointer(to(at(&frame, 0, (195.0, 50.0)), 32.0));
+    assert_eq!(handled.unwrap(), Handled::default());
+    let up = PointerEvent::Up {
+        at: at(&frame, 0, (195.0, 50.0)),
+        time: 48.0,
+    };
+    let handled = session.pointer(up).unwrap();
+    assert_eq!(handled_json(handled), r#"{"changed":false,"ended":true}"#);
+    assert_eq!(session.selected_text().unwrap(), "One");
+    assert_eq!(
+        boxes(&json(&session.frame().unwrap()), "selection"),
+        Some(1)
+    );
+}
+
+#[test]
+fn gives_the_carets_of_the_selection_and_moves_an_end_by_its_handle() {
+    let mut session = opened();
+    let frame = json(&session.frame().unwrap());
+    let on = at(&frame, 0, (40.0, 50.0));
+    for time in [0.0, 100.0] {
+        session
+            .pointer(down(on, true, "pen", false, time, "page").unwrap())
+            .unwrap();
+        session
+            .pointer(PointerEvent::Up {
+                at: on,
+                time: time + 20.0,
+            })
+            .unwrap();
+    }
+    assert_eq!(session.selected_text().unwrap(), "One");
+    let to = |at, time| PointerEvent::Move { at, time };
+    let frame = json(&session.frame().unwrap());
+    assert_eq!(boxes(&frame, "selection"), Some(1));
+    let ends = &frame["selectionEnds"];
+    assert!(
+        ends[0]["left"].as_f64() < ends[1]["left"].as_f64(),
+        "{ends}"
+    );
+    assert_eq!(ends[0]["width"], 0.0);
+    // The handle of the end, dragged back before the line, leaves nothing selected.
+    let grab = down(
+        at(&frame, 0, (60.0, 80.0)),
+        true,
+        "touch",
+        false,
+        100.0,
+        "end-handle",
+    );
+    session.pointer(grab.unwrap()).unwrap();
+    session
+        .pointer(to(at(&frame, 0, (0.0, 80.0)), 116.0))
+        .unwrap();
+    let up = PointerEvent::Up {
+        at: at(&frame, 0, (0.0, 80.0)),
+        time: 132.0,
+    };
+    session.pointer(up).unwrap();
+    assert_eq!(session.selected_text().unwrap(), "");
+    assert_eq!(
+        json(&session.frame().unwrap())["selectionEnds"],
+        json("[null, null]")
+    );
+}
+
+#[test]
+fn selects_a_word_on_another_page_and_the_whole_body() {
+    let mut session = opened();
+    let frame = json(&session.frame().unwrap());
+    let on = at(&frame, 1, (40.0, 50.0));
+    for time in [0.0, 100.0] {
+        let press = down(on, true, "pen", false, time, "page").unwrap();
+        session.pointer(press).unwrap();
+        session
+            .pointer(PointerEvent::Up {
+                at: on,
+                time: time + 50.0,
+            })
+            .unwrap();
+    }
+    assert_eq!(session.selected_text().unwrap(), "Two");
+    session.select_all().unwrap();
+    let all = session.selected_text().unwrap();
+    assert!(all.starts_with("One\n") && all.ends_with("Two"), "{all:?}");
+    session.clear_selection().unwrap();
+    assert_eq!(session.selected_text().unwrap(), "");
+}
+
+#[test]
+fn finds_text_on_every_page_with_case_folding() {
+    let mut session = opened();
+    assert_eq!(session.find("TWO").unwrap(), 1);
+    let frame = json(&session.frame().unwrap());
+    assert_eq!(boxes(&frame, "matches"), Some(1));
+    assert_eq!(frame["currentMatch"], 0);
+    assert_eq!(frame["matches"][0].as_array().map(Vec::len), Some(1));
+    session.find_step(true).unwrap();
+    session.find_step(false).unwrap();
+    assert_eq!(json(&session.frame().unwrap())["currentMatch"], 0);
+    assert_eq!(session.find("none").unwrap(), 0);
+}
+
+#[test]
+fn reads_each_page_with_the_levels_of_its_headings() {
+    let mut session = opened();
+    let read = |session: &mut Session, page| json(&session.reading_text(page).unwrap());
+    assert_eq!(
+        read(&mut session, 0),
+        json(r#"[{"text": "One", "level": 0}]"#)
+    );
+    assert_eq!(
+        read(&mut session, 1),
+        json(r#"[{"text": "Two", "level": null}]"#)
+    );
+    assert_eq!(read(&mut session, 2), json("[]"));
+    assert!(matches!(
+        Session::new().reading_text(0),
+        Err(Error::NotOpen)
+    ));
+}
+
+#[test]
+fn needs_an_open_document_for_the_text_calls() {
+    let mut session = Session::new();
+    assert!(matches!(session.find("a"), Err(Error::NotOpen)));
+    assert!(matches!(session.select_all(), Err(Error::NotOpen)));
+    assert!(matches!(session.over_text((0.0, 0.0)), Err(Error::NotOpen)));
+}
+
+#[test]
+fn needs_no_dictionaries_for_latin_text_and_refuses_a_wrong_blob() {
+    let mut session = opened();
+    assert_eq!(json(&session.frame().unwrap())["needsDictionaries"], false);
+    let error = session.add_dictionaries(b"no data".to_vec()).unwrap_err();
+    assert!(matches!(error, Error::Dictionaries(_)));
+    assert!(error.to_string().starts_with("the word dictionaries"));
+}
+
+#[test]
+fn zooms_scrolls_and_goes_to_a_page() {
+    let mut session = opened();
+    session.zoom_step(true, None).unwrap();
+    assert_eq!(json(&session.frame().unwrap())["zoom"], 1.1);
+    session.zoom_step(false, None).unwrap();
+    session.set_zoom("fixed", 2.0, Some((0.0, 0.0))).unwrap();
+    assert_eq!(json(&session.frame().unwrap())["zoom"], 2.0);
+    session.set_zoom("fit-width", 0.0, None).unwrap();
+    session.set_zoom("fit-page", 0.0, None).unwrap();
+    let error = session.set_zoom("wide", 1.0, None).unwrap_err();
+    assert!(error.to_string().contains("\"wide\""));
+    session.set_zoom("fixed", 1.0, None).unwrap();
+    session.go_to_page(1).unwrap();
+    assert_eq!(json(&session.frame().unwrap())["currentPage"], 1);
+    session.scroll_to(0.0, 0.0).unwrap();
+    assert_eq!(json(&session.frame().unwrap())["scroll"][1], 0.0);
+}
+
+#[test]
+fn names_the_kinds_of_a_press() {
+    let touch = Down {
+        at: (1.0, 2.0),
+        primary: false,
+        pointer: PointerKind::Touch,
+        shift: true,
+        time: 3.0,
+        hit: HitKind::ScrollBar,
+    };
+    assert_eq!(
+        down((1.0, 2.0), false, "touch", true, 3.0, "scroll-bar").unwrap(),
+        PointerEvent::Down(touch)
+    );
+    for hit in ["gap", "start-handle", "end-handle"] {
+        assert!(
+            down((0.0, 0.0), true, "pen", false, 0.0, hit).is_ok(),
+            "{hit}"
+        );
+    }
+    let error = down((0.0, 0.0), true, "finger", false, 0.0, "page").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        r#""finger" is no pointer kind or hit kind: use mouse, pen or touch and page, gap, scroll-bar, start-handle or end-handle"#
+    );
+    assert!(matches!(
+        down((0.0, 0.0), true, "mouse", false, 0.0, "margin"),
+        Err(Error::Input(name)) if name == "margin"
+    ));
+}
+
+#[test]
+fn needs_an_open_document_for_the_pointer() {
+    assert!(matches!(
+        Session::new().pointer(PointerEvent::Blur),
+        Err(Error::NotOpen)
+    ));
+}
+
+struct VecSource(Vec<u8>);
+
+impl crate::RandomAccessRead for VecSource {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = usize::try_from(offset).unwrap_or(self.0.len());
+        let tail = self.0.get(start..).unwrap_or(&[]);
+        let n = tail.len().min(buf.len());
+        if let (Some(dst), Some(src)) = (buf.get_mut(..n), tail.get(..n)) {
+            dst.copy_from_slice(src);
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn opens_from_random_access_source_streams_pdf_and_uses_progressive_draft() {
+    let source: std::sync::Arc<dyn crate::RandomAccessRead> =
+        std::sync::Arc::new(VecSource(docx()));
+    let needs = json(&Session::fonts_needed_source(source.clone(), None).unwrap());
+    assert_ne!(needs.as_array().unwrap().len(), 0);
+
+    let mut session = Session::new();
+    session.set_progressive_draft(true);
+    assert_eq!(session.add_font(CARLITO).unwrap(), 1);
+    let facts = json(&session.open_source(source, None).unwrap());
+    assert_eq!(facts["pageCount"], 2);
+    session.resize(800.0, 600.0, 2.0).unwrap();
+
+    // First HiDPI frame asks for 96 DPI draft before crisp 192 DPI.
+    let draft_frame = json(&session.frame().unwrap());
+    assert_eq!(draft_frame["draw"][0]["dpi"], 96);
+    let _ = session.draw(0, 96).unwrap();
+    let sharp_frame = json(&session.frame().unwrap());
+    assert_eq!(sharp_frame["draw"][0]["dpi"], 192);
+
+    // Streaming PDF output matches buffered PDF bytes.
+    let mut streamed = Vec::new();
+    session.write_pdf_to(&mut streamed).unwrap();
+    assert!(streamed.starts_with(b"%PDF-"));
+    assert_eq!(streamed, session.pdf().unwrap());
+}

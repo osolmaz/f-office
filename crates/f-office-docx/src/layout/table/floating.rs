@@ -38,22 +38,12 @@ impl Layout<'_> {
         };
         // A nested table takes the edge rule of mode 15 in every mode, also when it floats.
         let edge_rules = rules.for_table(outer.cell.is_some());
-        let x = match place.x_align {
-            Some(Align::Start) => left,
-            Some(Align::Center) => left + (width - total).div_toward_zero(2),
-            Some(Align::End) => left + width - total,
-            None => {
-                let offset = place.x.map_or(Length::ZERO, |x| {
-                    x - decisions::floating_table_shift_left(&self.context.quirks)
-                });
-                left + offset + probe.offset_shift(edge_rules)
-            }
-        };
+        let x = self.floating_table_x(&probe, place, (left, width, total), edge_rules);
         let column = Column {
             left: outer_left + x - start,
             ..outer.clone()
         };
-        let shape = Shape::new(table, style, &column, &self.shape_context(), &least);
+        let mut shape = Shape::new(table, style, &column, &self.shape_context(), &least);
         let Edges {
             left: before,
             top: above,
@@ -62,7 +52,7 @@ impl Layout<'_> {
         } = place.distance;
         let room = (x - before - outer_left).max(outer_left + outer_width - x - total - after);
         if place.vertical == Anchor::Text && room < NARROWEST_WRAP {
-            self.table_in_flow(&shape, (column, outer), (place.y, below));
+            self.table_in_flow(&mut shape, (column, outer), (place.y, below));
             return;
         }
         // A floating table in a cell of a row that splits stays in one part of the row: its
@@ -88,11 +78,11 @@ impl Layout<'_> {
                 anchor + offset
                     - decisions::floating_table_rise(&self.context.quirks, place.vertical)
             }
-            Some(Align::Start) => anchor + offset,
+            Some(Align::Start | Align::Inside) => anchor + offset,
             Some(align) => {
                 let mark = self.mark();
                 self.move_to(Length::ZERO);
-                self.rows(&shape, (Paging::Whole, None));
+                self.rows(&mut shape, (Paging::Whole, None));
                 let height = self.y;
                 self.rewind(&mark);
                 self.column = Column {
@@ -109,7 +99,12 @@ impl Layout<'_> {
         // The text after the table keeps the space after the paragraph before it, which the
         // table's own paragraphs do not replace.
         let previous = self.previous.clone();
-        let (top, bottom) = self.placed_rows(&shape, (top, flow), outer);
+        let table_prev = previous
+            .as_ref()
+            .map_or_else(|| self.cell_prev_style.clone(), |p| p.style.clone());
+        let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
+        let (top, bottom) = self.placed_rows(&mut shape, (top, flow), outer);
+        self.table_prev_style = outer_table_prev;
         self.previous = previous;
         // In a table cell, the cell's content reaches down to the table's bottom.
         self.cell_floor = self.cell_floor.map(|floor| floor.lowered(bottom, true));
@@ -135,14 +130,18 @@ impl Layout<'_> {
     /// the body, and between the parts of a row that splits in a cell.
     fn table_in_flow(
         &mut self,
-        shape: &Shape,
+        shape: &mut Shape,
         (column, outer): (Column, Column),
         (y, below): (Length, Length),
     ) {
         self.after_break = false;
-        if let Some(previous) = self.previous.take() {
+        let prev_before_table = self.previous.take();
+        if let Some(previous) = &prev_before_table {
             self.y += previous.after;
         }
+        let table_prev =
+            prev_before_table.map_or_else(|| self.cell_prev_style.clone(), |p| p.style);
+        let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
         self.y += y;
         let paging = if outer.cell.is_none() {
             Paging::ByBottom
@@ -151,6 +150,7 @@ impl Layout<'_> {
         };
         self.column = column;
         self.rows(shape, (paging, None));
+        self.table_prev_style = outer_table_prev;
         self.y += below;
         self.column = outer;
         self.previous = None;
@@ -164,7 +164,7 @@ impl Layout<'_> {
     /// from the top of that column, around its part there.
     fn placed_rows(
         &mut self,
-        shape: &Shape,
+        shape: &mut Shape,
         (top, flow): (Length, Length),
         outer: Column,
     ) -> (Length, Length) {
@@ -196,6 +196,32 @@ impl Layout<'_> {
         }
         self.move_to(self.column_top);
         (self.column_top, bottom)
+    }
+
+    /// Horizontal visual left grid edge of a floating table placed by `place` in `(left, width)`.
+    fn floating_table_x(
+        &self,
+        probe: &TableGrid,
+        place: TablePlacement,
+        (left, width, total): (Length, Length, Length),
+        edge_rules: crate::mode::ModeRules,
+    ) -> Length {
+        if let Some(align) = place
+            .x_align
+            .map(|align| align.on_page(self.current_page_is_even()))
+        {
+            let base = match align {
+                Align::Start | Align::Inside => left,
+                Align::Center => left + (width - total).div_toward_zero(2),
+                Align::End | Align::Outside => left + width - total,
+            };
+            base + probe.align_shift(align, true, edge_rules)
+        } else {
+            let offset = place.x.map_or(Length::ZERO, |x| {
+                x - decisions::floating_table_shift_left(&self.context.quirks)
+            });
+            left + offset + probe.offset_shift(edge_rules)
+        }
     }
 }
 

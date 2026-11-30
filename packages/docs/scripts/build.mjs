@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,4 +30,30 @@ execFileSync(tscBin, ["-p", path.join(pkgDir, "tsconfig.json")], {
   stdio: "inherit",
 });
 
+const dictOut = path.join(distDir, "dictionaries.postcard");
+const prebuiltDict = process.env.F_OFFICE_DICTIONARIES_FILE;
+if (prebuiltDict && existsSync(prebuiltDict)) {
+  copyFileSync(prebuiltDict, dictOut);
+} else {
+  console.log("Building lazy ICU4X word-break dictionaries (dictionaries.postcard)...");
+  execFileSync(
+    "cargo",
+    [
+      "run",
+      "--release",
+      "-q",
+      "-p",
+      "f-office-docs",
+      "--features",
+      "datagen",
+      "--bin",
+      "f-office-docs-data",
+      "--",
+      dictOut,
+    ],
+    { cwd: repoDir, stdio: "inherit" },
+  );
+}
+const bytes = statSync(dictOut).size;
+console.log(`dictionaries.postcard: ${(bytes / 1048576).toFixed(2)} MiB`);
 console.log("Build complete.");

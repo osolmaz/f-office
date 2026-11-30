@@ -85,12 +85,14 @@ fn reads_a_whole_number_and_drops_the_fraction() {
 }
 
 #[test]
-fn reads_a_line_spacing_as_a_rounded_number_or_a_universal_measure() {
+fn reads_a_line_spacing_dropping_its_fraction_or_as_a_universal_measure() {
     let cases = [
         ("276", Some(276)),
+        ("275.9999942779541", Some(275)),
         ("331.2", Some(331)),
-        ("331.5", Some(332)),
-        (" -10.5 ", Some(-10)),
+        ("331.5", Some(331)),
+        ("360.9", Some(360)),
+        (" -10.9 ", Some(-10)),
         ("1pt", Some(20)),
         ("12.95pt", Some(259)),
         ("", None),

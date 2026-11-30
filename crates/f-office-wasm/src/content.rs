@@ -143,20 +143,7 @@ fn text_run(run: &GlyphRun, fonts: &FontDb) -> Option<TextRun> {
     })
 }
 
-/// A heading of the document's outline.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OutlineEntry {
-    /// The heading's level, from 0 for the top level to 8: the level that the body's table of
-    /// contents gives it when the outline follows that table, else its outline level.
-    pub level: u8,
-    /// The heading's text on one line: each tab and line break as a space, without the spaces
-    /// at its ends.
-    pub text: String,
-    /// The index of the page of its first line, counted from 0.
-    pub page: u32,
-    /// The address of its paragraph in the body, which the story text of the body gives too.
-    pub address: Address,
-}
+pub use f_office_docs::OutlineEntry;
 
 /// The headings of `blocks` in the order of the document, each with a line on a page and a text
 /// that is not empty: the paragraphs that the body's table of contents lists, at the level that

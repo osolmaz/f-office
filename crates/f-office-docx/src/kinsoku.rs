@@ -5,8 +5,21 @@
 //! end of a line where they do not fit (hanging punctuation, `w:overflowPunct`), which F-Office
 //! does not do; the layout only warns where Word would hang one.
 
-use crate::character_class::CharacterClass;
+use crate::character_class::{CharacterClass, is_hangul};
 use crate::props::EastAsianScript;
+
+/// Which adjacent non-space characters may break a line without a space between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CharBreak {
+    /// Where either side is a non-Hangul full-width CJK character (ideograph, kana, or CJK
+    /// punctuation). Hangul wraps as words.
+    CjkNonHangul,
+    /// Where either side is any full-width East Asian character, including Hangul (Korean with
+    /// `w:wordWrap` off).
+    FullWidth,
+    /// Between any two characters, including Latin and Hangul (non-Korean with `w:wordWrap` off).
+    Any,
+}
 
 /// The characters of one language that cannot start a line and those that cannot end one,
 /// and the marks that Word lets stand past the end of a line.
@@ -19,16 +32,18 @@ pub struct Kinsoku {
     /// `no_start`, so that F-Office takes such a mark to the next line with the character
     /// before it.
     hanging: &'static str,
+    char_break: CharBreak,
 }
 
 impl Kinsoku {
     /// No restriction: a paragraph that turns kinsoku off (`w:kinsoku w:val="0"`) may break
-    /// between any two characters when one of them is full-width.
+    /// between any two characters that its character-break mode allows.
     /// No mark makes a word go to the next line, so none hangs.
     pub const FREE: Self = Self {
         no_start: "",
         no_end: "",
         hanging: "",
+        char_break: CharBreak::CjkNonHangul,
     };
 
     /// The default sets of a script's language.
@@ -39,21 +54,25 @@ impl Kinsoku {
                 no_start: "!%),.:;>?]}¢¨°·ˇˉ―‖’”…‰′″›℃∶、。〃〉》」』】〕〗〞︶︺︾﹀﹄﹚﹜﹞！＂％＇），．：；？］｀｜｝～￠",
                 no_end: "$([{£¥·‘“〈《「『【〔〖〝﹙﹛﹝＄（．［｛￡￥",
                 hanging: "!%),.:;>?]}¢°·ˇ’”‰′″℃∶、。〃〉》」』】〕〗〞﹚﹜﹞！＂％＇），．：；？］｝￠",
+                char_break: CharBreak::CjkNonHangul,
             },
             EastAsianScript::Traditional => Self {
                 no_start: "!),.:;?]}¢·–—’”•‥…‧′╴、。〉》」』】〕〞︰︱︳︴︶︸︺︼︾﹀﹂﹄﹏﹐﹑﹒﹔﹕﹖﹗﹚﹜﹞！），．：；？］｜｝､",
                 no_end: "([{£¥‘“‵〈《「『【〔〝︵︷︹︻︽︿﹁﹃﹙﹛﹝（｛",
                 hanging: "!),.:;?]}’”′、。〉》」』】〕〞﹚﹜﹞！），．：；？］｝",
+                char_break: CharBreak::CjkNonHangul,
             },
             EastAsianScript::Japanese => Self {
                 no_start: "!%),.:;?]}¢°’”‰′″℃、。々〉》」』】〕゛゜ゝゞ・ヽヾ！％），．：；？］｝｡｣､･ﾞﾟ￠",
                 no_end: "$([\\{£¥‘“〈《「『【〔＄（［｛｢￡￥",
                 hanging: ",.’”、。」』】），．］｝｡､",
+                char_break: CharBreak::CjkNonHangul,
             },
             EastAsianScript::Korean => Self {
                 no_start: "!%),.:;?]}¢°’”′″℃〉》」』】〕！％），．：；？］｝￠",
                 no_end: "$([\\{£¥‘“〈《「『【〔＄（［｛￡￥￦",
                 hanging: "!%),.:;?]}¢°’”′″℃〉》」』】〕！％），．：；？］｝￠",
+                char_break: CharBreak::CjkNonHangul,
             },
         }
     }
@@ -67,11 +86,22 @@ impl Kinsoku {
         }
     }
 
+    /// The same sets with the character-break mode `char_break`.
+    #[must_use]
+    pub const fn with_char_break(self, char_break: CharBreak) -> Self {
+        Self { char_break, ..self }
+    }
+
     /// Whether Word lets `ch` stand past the end of a line where it does not fit.
     #[must_use]
     pub fn hangs(self, ch: char) -> bool {
         self.hanging.contains(ch)
     }
+}
+
+/// Whether `ch` is a full-width East Asian character other than Hangul.
+fn is_cjk_non_hangul(ch: char) -> bool {
+    CharacterClass::FullWidthCell.contains(ch) && !is_hangul(ch)
 }
 
 /// Whether a line may break between two characters that no space separates. Text without an
@@ -81,24 +111,59 @@ pub fn breaks_between(before: char, after: char, kinsoku: Option<Kinsoku>) -> bo
     let Some(kinsoku) = kinsoku else {
         return false;
     };
-    let full_width = |ch| CharacterClass::FullWidthCell.contains(ch);
-    (full_width(before) || full_width(after))
-        && !kinsoku.no_end.contains(before)
-        && !kinsoku.no_start.contains(after)
+    let allowed = match kinsoku.char_break {
+        CharBreak::CjkNonHangul => is_cjk_non_hangul(before) || is_cjk_non_hangul(after),
+        CharBreak::FullWidth => {
+            CharacterClass::FullWidthCell.contains(before)
+                || CharacterClass::FullWidthCell.contains(after)
+        }
+        CharBreak::Any => true,
+    };
+    allowed && !kinsoku.no_end.contains(before) && !kinsoku.no_start.contains(after)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Kinsoku, breaks_between};
+    use super::{CharBreak, Kinsoku, breaks_between};
     use crate::props::EastAsianScript;
 
     #[test]
-    fn breaks_between_east_asian_characters_but_not_inside_latin_words() {
+    fn breaks_between_east_asian_characters_but_not_inside_latin_or_hangul_words() {
         let japanese = Some(Kinsoku::of(EastAsianScript::Japanese));
-        assert!(breaks_between('日', '本', japanese));
-        assert!(breaks_between('本', 'W', japanese));
-        assert!(breaks_between('d', '日', japanese));
-        assert!(!breaks_between('W', 'o', japanese));
+        for (before, after, expected) in [
+            ('日', '本', true),
+            ('本', 'W', true),
+            ('d', '日', true),
+            ('W', 'o', false),
+            ('가', '나', false),
+            ('ㄱ', 'ㄴ', false),
+            ('가', 'A', false),
+            ('가', '日', true),
+        ] {
+            assert_eq!(breaks_between(before, after, japanese), expected);
+        }
+    }
+
+    #[test]
+    fn word_wrap_off_breaks_full_width_in_korean_and_any_char_otherwise() {
+        let korean_off =
+            Some(Kinsoku::of(EastAsianScript::Korean).with_char_break(CharBreak::FullWidth));
+        let zh_off = Some(Kinsoku::of(EastAsianScript::Simplified).with_char_break(CharBreak::Any));
+        let free_off = Some(Kinsoku::FREE.with_char_break(CharBreak::Any));
+        for (before, after, kinsoku, expected) in [
+            ('가', '나', korean_off, true),
+            ('日', '本', korean_off, true),
+            ('타', '.', korean_off, false),
+            ('a', 'b', korean_off, false),
+            ('a', 'b', zh_off, true),
+            ('가', '나', zh_off, true),
+            ('o', '.', zh_off, false),
+            ('타', '.', zh_off, false),
+            ('o', '.', free_off, true),
+            ('타', '.', free_off, true),
+        ] {
+            assert_eq!(breaks_between(before, after, kinsoku), expected);
+        }
     }
 
     #[test]

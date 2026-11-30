@@ -212,8 +212,8 @@ const ALIGN_H: &Values<Align> = &Values::new(&[
     own("left", Align::Start),
     own("center", Align::Center),
     own("right", Align::End),
-    another("inside", Align::Start),
-    another("outside", Align::End),
+    own("inside", Align::Inside),
+    own("outside", Align::Outside),
 ]);
 
 /// `ST_AlignV` of a floating drawing's alignment down (`wp:align` in `wp:positionV`): `inside`
@@ -1555,10 +1555,14 @@ mod tests {
         let (drawing, invalid, unsupported) = anchor_warned(
             r#"<wp:anchor><wp:positionH relativeFrom="page"><wp:align> outside </wp:align></wp:positionH><wp:positionV relativeFrom="page"><wp:align>middle</wp:align></wp:positionV><wp:extent cx="914400" cy="914400"/><wp:wrapSquare wrapText="both"/><a:graphic><a:graphicData><wps:wsp><wps:spPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor>"#,
         );
-        // `outside` is drawn at the right, and text outside the types counts as missing.
-        assert_eq!((drawing.h.align, drawing.v.align), (Some(Align::End), None));
+        // Horizontal `outside` is supported directly (`Align::Outside`); text outside the types
+        // counts as missing.
+        assert_eq!(
+            (drawing.h.align, drawing.v.align),
+            (Some(Align::Outside), None)
+        );
         assert_eq!(drawing.wrap, Some(square(WrapSides::Both)));
-        assert_eq!(unsupported, [("align".to_owned(), None, "outside", 1)]);
+        assert_eq!(unsupported, vec![]);
         assert_eq!(
             invalid,
             [

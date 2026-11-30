@@ -138,6 +138,12 @@ impl ModeRules {
         self.holds_from(params::JOINED_SPACE_MODE)
     }
 
+    /// Whether `w:wordWrap` turned off breaks inside words (`WORD_WRAP_MODE`).
+    #[must_use]
+    pub fn breaks_words_when_word_wrap_off(self) -> bool {
+        self.holds_from(params::WORD_WRAP_MODE)
+    }
+
     /// Whether the text after a tab to a right, center or decimal stop at or past the line's end
     /// ends at most at its limit where the target's quirk says so (`ALIGNED_TAB_PAST_END_MODE`).
     #[must_use]
@@ -150,6 +156,14 @@ impl ModeRules {
     #[must_use]
     pub fn moves_tab_to_left_stop_past_end(self) -> bool {
         self.holds_from(params::LEFT_STOP_PAST_END_MODE)
+    }
+
+    /// Whether default tab stops at negative offsets (`from < 0`) truncate `from / step` toward
+    /// zero without adding 1 (`NEGATIVE_DEFAULT_TAB_MODE`), so exact negative multiples yield zero
+    /// advance.
+    #[must_use]
+    pub(crate) fn truncates_negative_default_tabs(self) -> bool {
+        self.holds_from(params::NEGATIVE_DEFAULT_TAB_MODE)
     }
 
     /// Whether a paragraph's first line comes after the first of its leading page breaks only,
@@ -482,9 +496,11 @@ mod tests {
     fn gives_mode_14_the_rules_of_word_2010_only() {
         let rules = ModeRules::of(CompatibilityMode::Mode14);
         assert!(rules.joins_ligatures() && rules.joins_space_runs());
+        assert!(rules.breaks_words_when_word_wrap_off());
         assert!(rules.reads_numbering_indent_setting());
         assert!(!rules.aligns_table_edge() && !rules.drops_space_after_page_break());
         assert!(!ModeRules::default().joins_space_runs());
+        assert!(!ModeRules::default().breaks_words_when_word_wrap_off());
         assert_eq!(
             ModeRules::default(),
             ModeRules::of(CompatibilityMode::read(None))

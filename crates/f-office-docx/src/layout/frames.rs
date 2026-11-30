@@ -218,13 +218,16 @@ impl Layout<'_> {
             content + decisions::frame_fitted_room(&self.context.quirks)
         };
         let width = frame.width.unwrap_or(fitted);
-        let (left, shift) = match (frame.x_align, frame.x) {
+        let x_align = frame
+            .x_align
+            .map(|align| align.on_page(self.current_page_is_even()));
+        let (left, shift) = match (x_align, frame.x) {
             (Some(Align::Center), _) => (
                 area_left + (area_right - area_left - width).div_toward_zero(2),
                 Length::ZERO,
             ),
-            (Some(Align::End), _) => (area_right - width, Length::ZERO),
-            (Some(Align::Start), _) | (None, None) => (area_left, Length::ZERO),
+            (Some(Align::End | Align::Outside), _) => (area_right - width, Length::ZERO),
+            (Some(Align::Start | Align::Inside), _) | (None, None) => (area_left, Length::ZERO),
             (None, Some(x)) => {
                 let shift = decisions::frame_shift_left(&self.context.quirks);
                 (area_left + x - shift, shift)
@@ -351,9 +354,9 @@ impl Layout<'_> {
         };
         if let (Some(align), Some((top, bottom))) = (frame.y_align, area) {
             return match align {
-                Align::Start => top,
+                Align::Start | Align::Inside => top,
                 Align::Center => top + (bottom - top - height(self)).div_toward_zero(2),
-                Align::End => bottom - height(self),
+                Align::End | Align::Outside => bottom - height(self),
             };
         }
         let offset = frame.y.unwrap_or(Length::ZERO);

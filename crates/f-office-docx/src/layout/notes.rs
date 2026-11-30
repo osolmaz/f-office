@@ -497,7 +497,7 @@ impl<'a> Layout<'a> {
             let height = height.clone();
             return self.use_separator(separator, height);
         }
-        let mut layout = self.separator_from(inputs.clone(), separator);
+        let mut layout = self.separator_from(&inputs, separator);
         let height = SeparatorHeight {
             height: layout.y + layout.separator_after(),
             warnings: std::mem::take(&mut layout.output.warnings),

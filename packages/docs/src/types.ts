@@ -1,17 +1,7 @@
-import type {
-  FontFetcher,
-  LimitProfile,
-  OpenOptions,
-  OutlineEntry,
-  PageRect,
-  PageSizePoints,
-  SearchMatch,
-  SearchOptions,
-  TargetId,
-  WasmInitSource,
-} from "@f-office/core";
+import type { FontFetcher, PageRect, TargetId } from "@f-office/core";
+import type { ScrollBlock } from "./viewer/protocol.js";
 
-export type { PageRect, SearchMatch, SearchOptions };
+export type { PageRect };
 
 /** A highlight overlay item rendered lazily on its target page. */
 export interface HighlightItem {
@@ -27,87 +17,55 @@ export interface HighlightItem {
   color?: string;
 }
 
-/** Placement and animation options for `FOfficeDocs.scrollTo()`. */
+/** Placement options for `FOfficeDocs.scrollTo()`. */
 export interface ScrollToOptions {
-  /** Scroll animation behavior (`"auto"` | `"smooth"` | `"instant"`). Defaults to `"auto"`. */
-  behavior?: ScrollBehavior;
   /** Vertical placement within the viewport (`"center"` | `"nearest"` | `"start"`). Defaults to `"center"`. */
-  block?: "center" | "nearest" | "start";
+  block?: ScrollBlock;
 }
 
 /** Input accepted by `FOfficeDocs.open()`. */
-export type DocsSource =
-  | Uint8Array
-  | ArrayBuffer
-  | Blob
-  | { readonly opfsPath: string };
+export type DocsSource = Uint8Array | ArrayBuffer | Blob;
 
 /** Zoom setting: an explicit scale factor (`1.0` = 96 CSS px/in) or an automatic fit mode. */
 export type ZoomSetting = number | "fit-width" | "fit-page";
 
+/** Built-in chrome mode for `<f-office-docs>`. */
+export type DocsChrome = "none" | "full";
+
 /** Configuration options for `new FOfficeDocs()` / `createFOfficeDocs()`. */
 export interface DocsOptions {
-  /**
-   * Whether the document is opened in read-only mode.
-   * Defaults to `true`. Interactive editing is planned as an additive capability; setting
-   * `readOnly: false` is accepted today without breaking API compatibility.
-   */
+  /** Whether the document is opened in read-only mode (`true` by default). */
   readOnly?: boolean;
+  /** Chrome mode (`"none"` by default for embeds, or `"full"` for built-in bar/outline/search). */
+  chrome?: DocsChrome;
+  /** Optional URL to the `f_office_wasm.js` module glue (defaults to `"@f-office/core"`). */
+  moduleUrl?: string;
+  /** Optional WebAssembly `.wasm` URL override. */
+  wasmUrl?: string;
+  /** Optional URL to the ICU4X word dictionaries blob (`dictionaries.postcard`). */
+  dictionariesUrl?: string;
   /**
-   * Factory creating a dedicated Web Worker running `@f-office/core/worker`.
-   * Defaults to `() => new Worker(new URL("@f-office/core/worker", import.meta.url), { type: "module" })`.
-   */
-  workerFactory?: () => Worker;
-  /** Optional WebAssembly module/URL override forwarded to `@f-office/core`'s `init()`. */
-  wasmSource?: WasmInitSource;
-  /**
-   * Async font fetcher for on-demand font loading (for example `createFontFetcher()` from
-   * `@compatifont/fonts`). If omitted, `FOfficeDocs` attempts to use `@compatifont/fonts` if
-   * installed.
+   * Async font fetcher for on-demand font loading (for example `fontFetcher()` from
+   * `@compatifont/fonts`). Defaults to the verified Compatifont CDN when omitted.
    */
   fontFetcher?: FontFetcher;
   /** Default Word rendering target (defaults to `"word-win"`). */
   target?: TargetId;
-  /** Resource limits preset (`"default"` or `"mobile"`). Defaults to `"default"`. */
-  limits?: LimitProfile;
-  /** Tile width and height in device pixels. Defaults to `512`. */
-  tileSize?: number;
-  /** Maximum number of rendered tile bitmaps retained in the LRU cache. Defaults to `48`. */
-  maxCachedTiles?: number;
-  /**
-   * Recycle the Web Worker when all documents are closed and WebAssembly linear memory exceeds
-   * this threshold in bytes. Defaults to `128 * 1024 * 1024` (128 MiB).
-   */
-  recycleAboveBytes?: number;
-  /** Vertical gap between pages in CSS pixels. Defaults to `16`. */
-  pageGap?: number;
-  /** Outer padding around the page stack in CSS pixels. Defaults to `16`. */
-  padding?: number;
-  /** Extra vertical viewport margin in CSS pixels to pre-render ahead of scroll. Defaults to `320`. */
-  overscanPx?: number;
   /** Initial zoom factor or fit mode. Defaults to `"fit-width"`. */
   zoom?: ZoomSetting;
-  /** Minimum allowed zoom factor. Defaults to `0.25`. */
-  minZoom?: number;
-  /** Maximum allowed zoom factor. Defaults to `4.0`. */
-  maxZoom?: number;
-  /** Whether to mount a transparent selectable text layer over each page. Defaults to `true`. */
-  textLayer?: boolean;
-  /** Background color behind the pages. Defaults to `"#e5e7eb"`. */
-  background?: string;
   /** Invoked when the primary visible page changes during scroll or navigation. */
   onPageChange?: (page: number, pageCount: number) => void;
-  /** Invoked after a document finishes loading and laying out. */
+  /** Invoked whenever the effective zoom changes. */
+  onZoomChange?: (zoom: number, setting: ZoomSetting) => void;
+  /** Invoked after a document finishes opening. */
   onLoad?: (info: LoadedDocumentInfo) => void;
-  /** Invoked when background tile rendering or loading reports an error. */
+  /** Invoked when loading or rendering reports an error. */
   onError?: (error: Error) => void;
 }
 
 /** Summary returned when a DOCX document finishes opening in `FOfficeDocs`. */
 export interface LoadedDocumentInfo {
   pageCount: number;
-  pageSizes: PageSizePoints[];
-  outline: OutlineEntry[];
-  warnings: string[];
-  loadedFonts: string[];
+  zoomSteps: number[];
+  headings: number;
 }

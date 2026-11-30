@@ -7,7 +7,7 @@ use f_office_units::Length;
 
 use super::clips::RegionClip;
 use super::shape::Above;
-use super::{Slot, move_items};
+use super::{Slot, move_items_by};
 use crate::layout::page_items::FillsEntry;
 use crate::layout::{FirstItem, Layout, decisions};
 use crate::table::VerticalAlign;
@@ -17,8 +17,12 @@ use crate::table::VerticalAlign;
 pub(super) struct Open {
     /// The first grid column of the region.
     pub(super) first: usize,
-    /// The bottom that the region needs for the content of its first cell.
+    /// The bottom that the region needs for the content of its first cell (excluding `wp:wrapNone`
+    /// drawings, which do not grow row height).
     pub(super) bottom: Length,
+    /// The bottom of the region's content for vertical alignment (including `wp:wrapNone` drawings
+    /// in centered or bottom-aligned cells).
+    pub(super) align_bottom: Length,
     /// The places of the entries of that content on the current page.
     pub(super) items: Range<usize>,
     /// The fills entry before that content, where the fills of the region's later cells
@@ -166,9 +170,9 @@ impl Merges {
 
 impl Layout<'_> {
     /// Places on this page the lines that the open regions carry on, below `base`, the top of
-    /// the regions' part on this page, and gives each region its bottom there. A region that
-    /// carries nothing needs no room on this page.
-    pub(super) fn place_carried(&mut self, merges: &mut Merges, base: Length) {
+    /// the regions' part on this page, shifted right by `dx` when the table moved to a new column
+    /// or mirrored page, and gives each region its bottom there.
+    pub(super) fn place_carried(&mut self, merges: &mut Merges, base: Length, dx: Length) {
         for open in &mut merges.open {
             open.fills = Some(self.items.open_fills());
             let start = self.items.len();
@@ -181,21 +185,22 @@ impl Layout<'_> {
             let exact = base - carried.base;
             let dy = decisions::carried_merge_move(&self.context.quirks, &self.device, exact);
             let mut items = carried.items;
-            move_items(&mut items, dy);
+            move_items_by(&mut items, dx, dy);
             self.items.extend(items);
-            self.carried_records(carried.records, dy);
+            self.carried_records(carried.records, (dx, dy));
             open.bottom = carried.bottom + exact;
             open.items = start..self.items.len();
         }
     }
 
     /// Gives the records of `records` whose lines a region carried on their place on this
-    /// page, `dy` below the place where they were laid out.
-    pub(super) fn carried_records(&mut self, records: Range<usize>, dy: Length) {
+    /// page, `dx` right and `dy` below the place where they were laid out.
+    pub(super) fn carried_records(&mut self, records: Range<usize>, (dx, dy): (Length, Length)) {
         let page = self.output.pages.len();
         for line in self.output.placed.get_mut(records).into_iter().flatten() {
             if line.item == FirstItem::Carried {
                 line.page = page;
+                line.move_right(dx);
                 line.move_down(dy);
             }
         }

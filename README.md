@@ -117,13 +117,19 @@ ctx.putImageData(page.toImageData(), 0, 0);
 const pdfBytes = doc.writePdf();
 ```
 
-Drop-in F-Office Docs browser component (`<f-office-docs>` / `FOfficeDocs`):
+Drop-in F-Office Docs browser component (`<f-office-docs>` / `FOfficeDocs`, zero framework):
 
 ```sh
-npm install @f-office/docs @f-office/core @compatifont/fonts
+npm install @f-office/docs @f-office/core
 ```
 
-See [`packages/core/README.md`](packages/core/README.md) for Web Worker usage (`@f-office/core/worker`), zero-copy `File` / OPFS sources, tiled rendering for mobile browsers, Vite/Webpack configuration, and font loading, and [`packages/docs/README.md`](packages/docs/README.md) for `<f-office-docs>` and `FOfficeDocs`.
+React 19 Google Docs–style UI (`<DocsApp />`, `<DocsProvider>`, `<FOfficeDocs />`):
+
+```sh
+npm install @f-office/docs-react @f-office/docs @f-office/core react react-dom
+```
+
+See [`packages/core/README.md`](packages/core/README.md) for the headless WASM engine and Web Worker API, [`packages/docs/README.md`](packages/docs/README.md) for the framework-free `<f-office-docs>` Web Component, and [`packages/docs-react/README.md`](packages/docs-react/README.md) for the React 19 components and composable Docs UI.
 
 ## Roadmap and status
 

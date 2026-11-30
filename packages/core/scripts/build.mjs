@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -13,13 +13,21 @@ function run(cmd, args, opts = {}) {
   execFileSync(cmd, args, { stdio: "inherit", cwd: repoDir, ...opts });
 }
 
-function hasCommand(cmd) {
+function findWasmOpt(targetDir) {
   try {
-    execFileSync(cmd, ["--version"], { stdio: "ignore" });
-    return true;
+    execFileSync("wasm-opt", ["--version"], { stdio: "ignore" });
+    return "wasm-opt";
   } catch {
-    return false;
+    // Fall back to cached Binaryen under target/tools/binaryen-*/bin/wasm-opt.
   }
+  const toolsDir = path.join(targetDir, "tools");
+  if (!existsSync(toolsDir)) return null;
+  for (const entry of readdirSync(toolsDir)) {
+    if (!entry.startsWith("binaryen-")) continue;
+    const candidate = path.join(toolsDir, entry, "bin", "wasm-opt");
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
 }
 
 mkdirSync(distWasmDir, { recursive: true });
@@ -104,9 +112,10 @@ run("wasm-bindgen", [
 const bgWasm = path.join(distWasmDir, "f_office_wasm_bg.wasm");
 const beforeBytes = statSync(bgWasm).size;
 
-if (hasCommand("wasm-opt")) {
-  console.log("Optimizing WASM with wasm-opt -Oz...");
-  run("wasm-opt", [
+const wasmOpt = findWasmOpt(targetDir);
+if (wasmOpt) {
+  console.log(`Optimizing WASM with ${wasmOpt} -Oz...`);
+  run(wasmOpt, [
     "-Oz",
     "--enable-simd",
     "--enable-bulk-memory",

@@ -185,20 +185,25 @@ pub(super) fn line_alignment(props: &ParaProps, last: bool) -> Alignment {
 }
 
 /// The blank halves of punctuation right before the piece at `index` of `line`: that of a
-/// closing mark before it and that of an opening mark at it. The blank half of a closing mark
-/// is its right half, that of an opening mark its left half.
-fn blank_halves_before(line: &Line, index: usize) -> i64 {
-    let mark = |i: usize, pick: fn(char) -> bool| matches!(line.placed.get(i).map(|p| p.piece), Some(Piece::Glyph(g)) if pick(g.ch));
-    let closing = index > 0 && mark(index - 1, crate::lines::closing_mark);
-    i64::from(closing) + i64::from(mark(index, crate::lines::opening_mark))
+/// closing mark (or a Japanese middle dot) before it and that of an opening mark at it. The blank
+/// half of a closing mark is its right half, that of an opening mark its left half, and that of a
+/// centered mark its two blank quarters.
+fn blank_halves_before(line: &Line, index: usize, sides: MarkSides) -> i64 {
+    let glyph = |i: usize| match line.placed.get(i).map(|p| p.piece) {
+        Some(Piece::Glyph(g)) => Some(g.ch),
+        _ => None,
+    };
+    let closing = index > 0 && glyph(index - 1).is_some_and(|ch| sides.has_trailing_half(ch));
+    let opening = glyph(index).is_some_and(crate::lines::opening_mark);
+    i64::from(closing) + i64::from(opening)
 }
 
 /// [`blank_halves_before`] the piece at `index` when it lies after the first stretched piece of
 /// `line` and not after its last visible one, and else 0: the halves that shrink when the line
 /// compresses its punctuation.
-pub(super) fn inner_blank_halves_before(line: &Line, index: usize) -> i64 {
+pub(super) fn inner_blank_halves_before(line: &Line, index: usize, sides: MarkSides) -> i64 {
     if inner_piece(line, index) {
-        blank_halves_before(line, index)
+        blank_halves_before(line, index, sides)
     } else {
         0
     }
@@ -209,16 +214,37 @@ pub(super) fn inner_blank_halves_before(line: &Line, index: usize) -> i64 {
 pub(in crate::layout) enum MarkSides {
     /// Every mark gives up its share on its blank half.
     BlankHalf,
+    /// Colon, semicolon and middle dot (`：`, `；`, `・`) give up half of their share on each
+    /// side (Japanese); the other marks give it up on their blank half.
+    Japanese,
     /// A mark that stands in the middle of its em ([`crate::lines::centered_mark`]) gives up
-    /// half of its share on each side; the other marks give it up on their blank half.
+    /// half of its share on each side (Traditional Chinese); the other marks give it up on their
+    /// blank half.
     Centered,
 }
 
+impl MarkSides {
+    /// Whether `ch` splits its compression shrink equally on its left and right sides.
+    const fn splits(self, ch: char) -> bool {
+        match self {
+            Self::BlankHalf => false,
+            Self::Japanese => crate::lines::japanese_centered_mark(ch),
+            Self::Centered => crate::lines::centered_mark(ch),
+        }
+    }
+
+    /// Whether `ch` carries a compressible blank half counted after it (closing marks, plus the
+    /// middle dot in Japanese).
+    fn has_trailing_half(self, ch: char) -> bool {
+        crate::lines::closing_mark(ch) || (self == Self::Japanese && crate::lines::middle_dot(ch))
+    }
+}
+
 /// What the inner blank halves of punctuation right before the piece at `index` of `line` give
-/// up when each gives up `shrink` ([`inner_blank_halves_before`]). With `Centered` sides, a
-/// mark that stands in the middle of its em ([`crate::lines::centered_mark`]) between two inner
-/// pieces gives up half of its share before itself and the rest after itself, so that the
-/// line's total stays the same.
+/// up when each gives up `shrink` ([`inner_blank_halves_before`]). With `Japanese` or `Centered`
+/// sides, a mark that stands in the middle of its em for that script between two inner pieces
+/// gives up half of its share before itself and the rest after itself, so that the line's total
+/// stays the same.
 pub(in crate::layout) fn inner_mark_shrink_before(
     line: &Line,
     index: usize,
@@ -232,24 +258,22 @@ pub(in crate::layout) fn inner_mark_shrink_before(
         Some(Piece::Glyph(g)) => Some(g.ch),
         _ => None,
     };
-    let is = |i: usize, pick: fn(char) -> bool| glyph(i).is_some_and(pick);
     let split = |i: usize| {
-        sides == MarkSides::Centered
-            && inner_piece(line, i)
+        inner_piece(line, i)
             && inner_piece(line, i + 1)
-            && is(i, crate::lines::centered_mark)
+            && glyph(i).is_some_and(|ch| sides.splits(ch))
     };
     let before = shrink.div_toward_zero(2);
     let own = if split(index) {
         before
-    } else if is(index, crate::lines::opening_mark) {
+    } else if glyph(index).is_some_and(crate::lines::opening_mark) {
         shrink
     } else {
         Length::ZERO
     };
     let after_mark = match index.checked_sub(1) {
         Some(previous) if split(previous) => shrink - before,
-        Some(previous) if is(previous, crate::lines::closing_mark) => shrink,
+        Some(previous) if glyph(previous).is_some_and(|ch| sides.has_trailing_half(ch)) => shrink,
         _ => Length::ZERO,
     };
     own + after_mark
@@ -362,9 +386,13 @@ pub(in crate::layout) fn spread_over_gaps(line: &Line, spread: Length) -> Length
 /// and its last visible glyph give up the overrun in equal shares, rounded toward the larger
 /// shrink so that the line fits. The blank half of a closing mark at the end of the line keeps
 /// its width. `None` when the line does not run past its width or has no inner blank half.
-pub(in crate::layout) fn compressed_marks(line: &Line, free: Length) -> Option<Length> {
+pub(in crate::layout) fn compressed_marks(
+    line: &Line,
+    free: Length,
+    sides: MarkSides,
+) -> Option<Length> {
     let halves: i64 = (0..line.placed.len())
-        .map(|index| inner_blank_halves_before(line, index))
+        .map(|index| inner_blank_halves_before(line, index, sides))
         .sum();
     // The share of the overrun below zero rounds down, away from zero, in half-EMUs.
     (free < Length::ZERO && halves > 0)

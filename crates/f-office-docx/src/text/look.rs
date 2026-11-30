@@ -382,10 +382,10 @@ pub(super) fn scale(glyphs: &mut [Glyph], percent: Option<i64>) {
 /// Adds a run's character spacing to the advance of each of its glyphs, and, where the shaper's
 /// `settings` keep it apart from the glyph's own width
 /// ([`ShaperSettings::spacing_on_its_own`]), to the spacing that the glyph carries for the
-/// device's steps. A later part of a ligature takes none: the ligature's glyph takes the
-/// spacing once for all its characters. With [`FullWidthSpacing::Twice`], the document's
-/// setting, the spacing goes to each half cell, so a full-width character, which fills two,
-/// takes it twice.
+/// device's steps. Condensed spacing never reduces a glyph's advance below zero. A later part of
+/// a ligature takes none: the ligature's glyph takes the spacing once for all its characters.
+/// With [`FullWidthSpacing::Twice`], the document's setting, the spacing goes to each half cell,
+/// so a full-width character, which fills two, takes it twice.
 pub(super) fn spread(glyphs: &mut [Glyph], spacing: Option<Length>, settings: &ShaperSettings) {
     let Some(spacing) = spacing.filter(|s| *s != Length::ZERO) else {
         return;
@@ -397,8 +397,9 @@ pub(super) fn spread(glyphs: &mut [Glyph], spacing: Option<Length>, settings: &S
         } else {
             1
         };
-        glyph.advance += spacing * cells;
-        if let Some(own) = settings.spacing_on_its_own(spacing * cells) {
+        let delta = (spacing * cells).max(-glyph.advance);
+        glyph.advance += delta;
+        if let Some(own) = settings.spacing_on_its_own(delta) {
             glyph.spacing += own;
         }
     }

@@ -388,7 +388,7 @@ impl JsDocument {
 }
 
 /// Converts a non-negative finite JS integer byte length to `u64`.
-fn js_byte_length(byte_length: f64) -> Result<u64, JsError> {
+pub(crate) fn js_byte_length(byte_length: f64) -> Result<u64, JsError> {
     if !byte_length.is_finite() || byte_length < 0.0 || byte_length.fract() != 0.0 {
         return Err(JsError::new("byteLength must be a non-negative integer"));
     }

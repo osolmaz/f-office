@@ -118,6 +118,10 @@ pub(super) struct Shape<'t> {
     pub(super) grid: TableGrid<'t>,
     /// The kept slots, one cell for each row of the table.
     slots: Vec<OnceCell<Vec<Slot<'t>>>>,
+    /// `column.left` of the column this shape's grid lines currently sit in.
+    column_left: Length,
+    /// Whether the table follows `self.column` across column/page breaks (inline body table).
+    follows_column: bool,
 }
 
 /// The cells of a row with the grid columns that they cover.
@@ -200,7 +204,31 @@ impl<'t> Shape<'t> {
         Self {
             grid: TableGrid::new(table, style, column, *context, least),
             slots: table.rows.iter().map(|_| OnceCell::new()).collect(),
+            column_left: column.left,
+            follows_column: table.props.placement.is_none() && column.cell.is_none(),
         }
+    }
+
+    /// Whether this table follows the body's column across column and page breaks.
+    pub(super) const fn follows_column(&self) -> bool {
+        self.follows_column
+    }
+
+    /// Realigns an inline body table's grid lines and cached slots to `column` after moving to a
+    /// new column or mirrored page. Returns the horizontal shift of the table's left edge.
+    pub(super) fn realign_to(&mut self, column: &Column, context: &Context) -> Length {
+        if !self.follows_column || column.left == self.column_left {
+            return Length::ZERO;
+        }
+        let old_left = self.grid.left_edge();
+        let widths = self.grid.column_widths_drawn();
+        let rules = context.rules.for_table(column.cell.is_some());
+        self.grid.place_in(column, &widths, rules, *context);
+        for cell in &mut self.slots {
+            cell.take();
+        }
+        self.column_left = column.left;
+        self.grid.left_edge() - old_left
     }
 
     /// The cells of a row with their grid lines, margins and borders, between two rows of the
@@ -353,41 +381,74 @@ impl<'t> TableGrid<'t> {
         let widths = table_rules
             .fitting_cells(|| grid.fitting_cells(&widths, column, rules, least))
             .unwrap_or(widths);
+        grid.place_in(
+            column,
+            &widths,
+            rules,
+            Context {
+                rules,
+                device,
+                table_rules,
+                right_to_left,
+            },
+        );
+        grid
+    }
+
+    /// Places the grid lines and device-rounding state of `self` for `widths` inside `column`.
+    fn place_in(
+        &mut self,
+        column: &Column,
+        widths: &[Length],
+        rules: ModeRules,
+        Context {
+            device,
+            right_to_left,
+            ..
+        }: Context,
+    ) {
+        self.rounding = None;
+        self.twip_rest = Length::ZERO;
+        self.halves_away_from = None;
+        self.text_rest = Length::ZERO;
+        self.outer_place = None;
         let total: Length = widths.iter().copied().sum();
-        let start = grid.start(column, total, rules);
+        let start = self.start(column, total, rules);
         // The lines of a left-aligned table are drawn from the column edge rounded to the
         // device grid: to the nearest dot, a half as the target's quirks `TableLines` and
         // `TableEdgeHalves` say.
-        match grid.props.alignment {
+        match self.props.alignment {
             Some(TableAlignment::Start) | None => {
                 let left = column.left;
-                let rounded = device.table_line_edge(left, grid.takes_edge_halves(column));
-                grid.rounding = Some(left - rounded);
-                if !grid.right_to_left() {
-                    let shift = grid.edge_shift(rules);
-                    grid.twip_rest = shift.up_to_whole(Length::UNITS_PER_TWIP) - shift;
+                let rounded = device.table_line_edge(left, self.takes_edge_halves(column));
+                self.rounding = Some(left - rounded);
+                if !self.right_to_left() {
+                    let shift = self.edge_shift(rules);
+                    self.twip_rest = shift.up_to_whole(Length::UNITS_PER_TWIP) - shift;
                 }
-                grid.text_rest = grid.whole_twip_border_text(&device, rules);
+                self.text_rest = self.whole_twip_border_text(&device, rules);
             }
-            Some(TableAlignment::Center) => {
-                grid.outer_place = grid.fixed_outer_edge(&device, column, total, rules);
-                grid.round_outer_edge(&device, start, rules);
-                grid.round_column_edge(&device, column, start, rules);
-                grid.text_rest = grid.whole_twip_text(&device, column, start, rules)
-                    + grid.whole_twip_border_text(&device, rules);
+            Some(TableAlignment::Center) if !self.right_to_left() => {
+                if rules.aligns_table_edge() {
+                    self.outer_place = self.fixed_outer_edge(&device, column, total);
+                    self.round_outer_edge(&device, start, rules);
+                    self.text_rest = device.edge_text_gain(self.edge_shift(rules));
+                } else {
+                    self.round_column_edge(&device, column, start);
+                    self.text_rest = self.whole_twip_text(&device, column, start);
+                }
             }
-            Some(TableAlignment::End) => {}
+            Some(TableAlignment::Center | TableAlignment::End) => {}
         }
-        grid.lines = std::iter::once(start)
+        self.lines = std::iter::once(start)
             .chain(widths.iter().scan(start, |x, &width| {
                 *x += width;
                 Some(*x)
             }))
             .collect();
-        if grid.right_to_left() {
-            grid.mirror(column, rules, right_to_left);
+        if self.right_to_left() {
+            self.mirror(column, rules, right_to_left);
         }
-        grid
     }
 
     /// Mirrors the grid of a right-to-left table across the text column, so that its cells
@@ -587,17 +648,115 @@ impl<'t> TableGrid<'t> {
     }
 
     /// The x of the first grid line. In a mode before 15, the text of the first cell lines up
-    /// with the indent, so the grid line sits one cell margin further left. From mode 15, the
-    /// outer edge of the left border sits at the indent, so the grid line sits half a border
-    /// further right.
+    /// with the indent, so the grid line sits one cell margin further left, and a right-aligned
+    /// table extends its trailing cell margin past the trailing column edge. From mode 15, the
+    /// outer edge of the border sits at the alignment edge: left-aligned shifts right by half
+    /// the left border (or `leading_shift` for RTL), centered shifts by half the difference of
+    /// half outer borders (or half `leading_shift` for RTL), and LTR right-aligned shifts left
+    /// by half the right border.
     fn start(&self, column: &Column, total: Length, rules: ModeRules) -> Length {
         let (left, width) = (column.left, column.width);
         match self.props.alignment {
-            Some(TableAlignment::Center) => left + (width - total).div_toward_zero(2),
-            Some(TableAlignment::End) => left + width - total,
+            Some(TableAlignment::Center) => {
+                left + (width - total).div_toward_zero(2)
+                    + self.align_shift(crate::props::Align::Center, false, rules)
+            }
+            Some(TableAlignment::End) => {
+                left + width - total + self.align_shift(crate::props::Align::End, false, rules)
+            }
             Some(TableAlignment::Start) | None => {
                 let indent = self.props.indent.unwrap_or(Length::ZERO);
                 left + indent + self.indent_shift(rules)
+            }
+        }
+    }
+
+    /// Horizontal shift of an aligned table's first grid line (`floating = false` for inline
+    /// `Center`/`End` before RTL mirroring; `floating = true` for floating `Start`/`Center`/`End`
+    /// already resolved for page parity).
+    pub(super) fn align_shift(
+        &self,
+        align: crate::props::Align,
+        floating: bool,
+        rules: ModeRules,
+    ) -> Length {
+        let slots = self.build_slots(0, PageEdges::default());
+        let (Some(first), Some(last)) = (slots.first(), slots.last()) else {
+            return Length::ZERO;
+        };
+        if rules.aligns_table_edge() {
+            if self.right_to_left() {
+                self.rtl_edge_align_shift(align, floating, first, rules)
+            } else {
+                Self::ltr_edge_align_shift(align, first, last)
+            }
+        } else {
+            self.margin_align_shift(align, floating, first, last)
+        }
+    }
+
+    /// Border shift for an LTR aligned inline or floating table from mode 15 on.
+    fn ltr_edge_align_shift(align: crate::props::Align, first: &Slot, last: &Slot) -> Length {
+        use crate::props::Align;
+        let half_left = width(first.borders.left).div_toward_zero(2);
+        let half_right = width(last.borders.right).div_toward_zero(2);
+        match align {
+            Align::Start | Align::Inside => half_left,
+            Align::Center => (half_left - half_right).div_toward_zero(2),
+            Align::End | Align::Outside => -half_right,
+        }
+    }
+
+    /// Border shift for an RTL aligned inline or floating table from mode 15 on.
+    fn rtl_edge_align_shift(
+        &self,
+        align: crate::props::Align,
+        floating: bool,
+        first: &Slot,
+        rules: ModeRules,
+    ) -> Length {
+        use crate::props::Align;
+        if !floating {
+            return match align {
+                Align::Center => self
+                    .leading_shift(rules)
+                    .map_or(Length::ZERO, |shift| shift.div_toward_zero(2)),
+                _ => Length::ZERO,
+            };
+        }
+        let inside = self.floating_inside_shift(rules).unwrap_or(Length::ZERO);
+        let half_leading = self
+            .table_rules
+            .leading_and_inside(|| width(first.borders.right).div_toward_zero(2))
+            .unwrap_or(Length::ZERO);
+        match align {
+            Align::Start | Align::Inside => inside,
+            Align::Center => inside - half_leading.div_toward_zero(2),
+            Align::End | Align::Outside => inside - half_leading,
+        }
+    }
+
+    /// Cell-margin shift for an aligned inline or floating table before mode 15.
+    fn margin_align_shift(
+        &self,
+        align: crate::props::Align,
+        floating: bool,
+        first: &Slot,
+        last: &Slot,
+    ) -> Length {
+        use crate::props::Align;
+        if self.right_to_left() {
+            match (floating, align) {
+                (false, Align::End | Align::Outside) => last.margins.left,
+                (true, Align::Center) => first.margins.right.div_toward_zero(2),
+                (true, Align::End | Align::Outside) => first.margins.right,
+                _ => Length::ZERO,
+            }
+        } else {
+            match align {
+                Align::Start | Align::Inside => -first.margins.left,
+                Align::Center => Length::ZERO,
+                Align::End | Align::Outside => last.margins.right,
             }
         }
     }
@@ -663,9 +822,6 @@ impl<'t> TableGrid<'t> {
     /// `start`, with its fixed-point place ([`Self::outer_place`]). The half border is rounded
     /// up to whole twips, as in a left-aligned table.
     fn round_outer_edge(&mut self, device: &crate::grid::Device, start: Length, rules: ModeRules) {
-        if !rules.aligns_table_edge() || self.right_to_left() {
-            return;
-        }
         let shift = self.edge_shift(rules);
         let outer = start - shift;
         let Some(rounded) = device.outer_edge_dot(outer, self.outer_place) else {
@@ -675,24 +831,26 @@ impl<'t> TableGrid<'t> {
         self.twip_rest = shift.up_to_whole(Length::UNITS_PER_TWIP) - shift;
     }
 
-    /// The outer edge of a centered table whose outer edge sits at its place (`rules`) and whose
-    /// cells run from left to right, in fixed-point points where the device keeps one: half of
-    /// the free width of `column` less the left border, a grid `total` wide
+    /// The outer edge of a centered table whose outer edge sits at its place and whose cells
+    /// run from left to right, in fixed-point points where the device keeps one: half of the
+    /// free width of `column` less the average outer half border, a grid `total` wide
     /// ([`crate::grid::Device::centered_outer_edge`]).
     fn fixed_outer_edge(
         &self,
         device: &crate::grid::Device,
         column: &Column,
         total: Length,
-        rules: ModeRules,
     ) -> Option<crate::grid::FixedPlace> {
-        if !rules.aligns_table_edge() || self.right_to_left() {
+        let slots = self.build_slots(0, PageEdges::default());
+        let (Some(first), Some(last)) = (slots.first(), slots.last()) else {
             return None;
-        }
+        };
+        let half_left = width(first.borders.left).div_toward_zero(2);
+        let half_right = width(last.borders.right).div_toward_zero(2);
         device.centered_outer_edge(
             (column.origin, column.left),
             (column.width, total),
-            self.edge_shift(rules),
+            (half_left + half_right).div_toward_zero(2),
         )
     }
 
@@ -709,21 +867,12 @@ impl<'t> TableGrid<'t> {
                 .is_none_or(|place| place.x_align.is_none())
     }
 
-    /// A centered table before mode 15 (`rules`) whose cells run from left to right takes its
-    /// lines from the dot that [`crate::grid::Device::column_edge_dot`] gives the left edge of
-    /// the text column. Its first grid line `start` lies half the free width right of that
-    /// edge; the half twip of an odd free width is dropped toward the left, and a line's center
-    /// on exactly half a dot is rounded away from the edge's dot.
-    fn round_column_edge(
-        &mut self,
-        device: &crate::grid::Device,
-        column: &Column,
-        start: Length,
-        rules: ModeRules,
-    ) {
-        if rules.aligns_table_edge() || self.right_to_left() {
-            return;
-        }
+    /// A centered table before mode 15 whose cells run from left to right takes its lines from
+    /// the dot that [`crate::grid::Device::column_edge_dot`] gives the left edge of the text
+    /// column. Its first grid line `start` lies half the free width right of that edge; the
+    /// half twip of an odd free width is dropped toward the left, and a line's center on
+    /// exactly half a dot is rounded away from the edge's dot.
+    fn round_column_edge(&mut self, device: &crate::grid::Device, column: &Column, start: Length) {
         let left = column.left;
         let Some(rounded) = device.column_edge_dot(left, self.takes_edge_halves(column)) else {
             return;
@@ -733,21 +882,17 @@ impl<'t> TableGrid<'t> {
         self.halves_away_from = Some(rounded);
     }
 
-    /// What the text of a centered table's cells before mode 15 (`rules`), whose cells run from
-    /// left to right, loses when the table's first grid line `start` is put on a whole twip
-    /// past the left edge of the text column: the half twip of an odd free width, dropped
-    /// toward the left, as [`crate::grid::Device::centered_text_loss`] says. Any other table
-    /// loses nothing.
+    /// What the text of a centered table's cells before mode 15, whose cells run from left to
+    /// right, loses when the table's first grid line `start` is put on a whole twip past the
+    /// left edge of the text column: the half twip of an odd free width, dropped toward the
+    /// left, as [`crate::grid::Device::centered_text_loss`] says.
     fn whole_twip_text(
         &self,
         device: &crate::grid::Device,
         column: &Column,
         start: Length,
-        rules: ModeRules,
     ) -> Length {
-        if rules.aligns_table_edge() || self.right_to_left() {
-            return Length::ZERO;
-        }
+        let _ = self;
         device.centered_text_loss(half_twip_rest(start, column.left))
     }
 
@@ -794,7 +939,7 @@ impl<'t> TableGrid<'t> {
     }
 
     /// The x of the table's leftmost grid line.
-    fn left_edge(&self) -> Length {
+    pub(super) fn left_edge(&self) -> Length {
         self.lines.iter().copied().min().unwrap_or(Length::ZERO)
     }
 
@@ -886,6 +1031,8 @@ impl<'t> TableGrid<'t> {
                 let shading = self.fill_shading(row, *span, &style, merged_above);
                 Slot {
                     cell: span.cell,
+                    prev_cell: i.checked_sub(1).and_then(|j| spans.get(j)).map(|s| s.cell),
+                    next_cell: spans.get(i + 1).map(|s| s.cell),
                     style,
                     shading,
                     first: span.first,
@@ -1023,6 +1170,9 @@ impl<'t> TableGrid<'t> {
             if let Some(region) = self.style.region(region) {
                 style.para.apply(&region.para);
                 style.run.apply(&region.run);
+                if region.para.alignment.is_some() {
+                    style.region_alignment = region.para.alignment;
+                }
                 if region.shading.is_some() {
                     style.shading = region.shading;
                 }

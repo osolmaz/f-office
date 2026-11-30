@@ -15,8 +15,8 @@ use crate::numbers;
 use crate::on_off;
 use crate::params;
 use crate::props::{
-    Color, EastAsianScript, FontRef, HtmlAutoSpacing, LineSpacing, ListRef, ParaProps, RunProps,
-    UNDERLINE, Underline, read_shading,
+    Alignment, Color, EastAsianScript, FontRef, HtmlAutoSpacing, LineSpacing, ListRef, ParaProps,
+    RunProps, UNDERLINE, Underline, read_shading,
 };
 use crate::reader::PartReader;
 use crate::table::{CELL_V_ALIGN, REGION, Region, TableBorders, TableProps, VerticalAlign};
@@ -169,6 +169,8 @@ pub struct TableStyle {
     pub align: Option<VerticalAlign>,
     /// The formatting of regions, one entry for each region that the style sets.
     pub regions: Vec<(Region, RegionStyle)>,
+    /// The alignment set by a conditional region (`w:tblStylePr`) for a cell.
+    pub(crate) region_alignment: Option<Alignment>,
 }
 
 impl TableStyle {
@@ -466,7 +468,7 @@ impl Styles {
     /// The style ID whose chain a paragraph of the style ID `style` takes: that ID, or the
     /// default paragraph style when the paragraph names none, or names an ID that is no
     /// paragraph style of the part where the styles refer to paragraph styles only.
-    fn paragraph_style_id<'s>(&'s self, style: Option<&'s str>) -> Option<&'s str> {
+    pub(crate) fn paragraph_style_id<'s>(&'s self, style: Option<&'s str>) -> Option<&'s str> {
         let style = style.filter(|id| {
             !self.paragraph_kind_only
                 || self
@@ -475,6 +477,16 @@ impl Styles {
                     .is_some_and(|s| s.kind == StyleKind::Paragraph)
         });
         style.or(self.default_paragraph_style.as_deref())
+    }
+
+    /// Whether the document defaults or any style in the paragraph's own style chain sets
+    /// `w:jc`.
+    pub(crate) fn paragraph_style_sets_alignment(&self, style: Option<&str>) -> bool {
+        self.default_para.alignment.is_some()
+            || self
+                .chain(self.paragraph_style_id(style))
+                .iter()
+                .any(|s| s.para.alignment.is_some())
     }
 
     /// The list that a paragraph style gives a paragraph (`w:numPr` of the style or of a style
@@ -1178,6 +1190,34 @@ pub enum SideMargins {
     /// A mirrored page, one with an even number, swaps the left and right margins of its
     /// section (`w:mirrorMargins`).
     Mirrored,
+    /// Book-fold printing (`w:bookFoldPrinting`): on landscape sections, `w:right + w:gutter`
+    /// sits on the inside edge (left on odd pages, right on even pages) and `w:left` sits on the
+    /// outside edge; on portrait sections, `w:gutter` is omitted from `w:left`.
+    BookFold,
+    /// Reverse book-fold printing (`w:bookFoldRevPrinting`): on landscape sections,
+    /// `w:right + w:gutter` sits on the inside edge (right on odd pages, left on even pages) and
+    /// `w:left` sits on the outside edge; on portrait sections, `w:gutter` is omitted from
+    /// `w:left`.
+    BookFoldReverse,
+}
+
+impl SideMargins {
+    /// Reads side-margin settings (`w:mirrorMargins`, `w:bookFoldPrinting`, `w:bookFoldRevPrinting`).
+    fn read(doc: &Document, root: NodeId) -> Self {
+        let on = |name: &str| {
+            doc.child(root, W, name)
+                .is_some_and(|n| on_off::off_only_for_0_or_false(doc, n))
+        };
+        if on("mirrorMargins") {
+            Self::Mirrored
+        } else if on("bookFoldPrinting") {
+            Self::BookFold
+        } else if on("bookFoldRevPrinting") {
+            Self::BookFoldReverse
+        } else {
+            Self::Section
+        }
+    }
 }
 
 /// How wide a space (U+0020) next to East Asian text is.
@@ -1420,11 +1460,7 @@ impl Settings {
             notes,
             indent_is_numbering_tab_stop,
             gutter_at_top: on("gutterAtTop"),
-            side_margins: if on("mirrorMargins") {
-                SideMargins::Mirrored
-            } else {
-                SideMargins::Section
-            },
+            side_margins: SideMargins::read(doc, root),
             footnote_separators: NoteSeparators::read(doc, root),
             template_styles: if on("linkStyles") && doc.child(root, W, "attachedTemplate").is_none()
             {

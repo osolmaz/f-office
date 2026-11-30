@@ -33,7 +33,7 @@ type Narrowed = Vec<Option<floating::NarrowedPiece>>;
 /// What the next paragraph needs to know about the one before it.
 #[derive(Clone, Debug)]
 pub(super) struct Previous {
-    style: Option<String>,
+    pub(super) style: Option<String>,
     contextual: bool,
     pub(super) after: Length,
     /// Whether the space after is automatic spacing.
@@ -358,12 +358,48 @@ fn list_of(props: &ParaProps) -> Option<NonZeroU32> {
     props.numbering.and_then(ListRef::id)
 }
 
-/// The borders of the neighboring paragraphs. Paragraphs with equal borders form a group that
-/// shares one top line and one bottom line.
+/// The borders and outer horizontal indents that identify a paragraph's border group.
+/// Consecutive paragraphs with equal keys form one group that shares a top line and a bottom
+/// line; differing outer indents split the group.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BorderKey {
+    borders: Borders,
+    left: Length,
+    right: Length,
+}
+
+impl BorderKey {
+    fn of(props: &ParaProps) -> Option<Self> {
+        let borders = props.borders()?;
+        let (left, right) = outer_indents(props);
+        Some(Self {
+            borders,
+            left,
+            right,
+        })
+    }
+}
+
+/// The outer left and right indents of a paragraph's border and shading box from the column's
+/// edges: a hanging first line moves its side out by the hanging distance, while a positive
+/// first-line indent leaves the box at the paragraph's side indents.
+fn outer_indents(props: &ParaProps) -> (Length, Length) {
+    let first = props.indent_first.unwrap_or(Length::ZERO).min(Length::ZERO);
+    let (left_side, right_side, first_right) = props.side_indents();
+    let (first_left, first_right) = if first_right {
+        (Length::ZERO, first)
+    } else {
+        (first, Length::ZERO)
+    };
+    (left_side + first_left, right_side + first_right)
+}
+
+/// The border keys of the neighboring paragraphs. Paragraphs with equal borders and equal outer
+/// horizontal indents form a group that shares one top line and one bottom line.
 #[derive(Clone, Copy)]
 struct Group {
-    previous: Option<Borders>,
-    next: Option<Borders>,
+    previous: Option<BorderKey>,
+    next: Option<BorderKey>,
 }
 
 impl Group {
@@ -371,7 +407,7 @@ impl Group {
     /// starts its group, and else at its `start`, so that they run through the space between
     /// the paragraphs of the group.
     fn sides_top(&self, props: &ParaProps, (start, now): (Length, Length)) -> Length {
-        if self.previous == props.borders() {
+        if self.previous == BorderKey::of(props) {
             start
         } else {
             now
@@ -382,22 +418,21 @@ impl Group {
     /// draws: the side between the paragraphs of its borders, when it does not start its group.
     /// A target that does not draw that side has dropped it from the borders.
     fn between(&self, props: &ParaProps) -> Option<Border> {
-        let borders = props.borders();
-        borders
-            .and_then(|b| b.between)
-            .filter(|_| self.previous == borders)
+        let key = BorderKey::of(props);
+        key.and_then(|k| k.borders.between)
+            .filter(|_| self.previous == key)
     }
 
     /// The top and the bottom border line that a paragraph with `props` draws: its top line
     /// when it starts its group, and its bottom line when it ends it.
     fn lines(&self, props: &ParaProps) -> (Option<Border>, Option<Border>) {
-        let borders = props.borders();
-        let top = borders
-            .and_then(|b| b.top)
-            .filter(|_| self.previous != borders);
-        let bottom = borders
-            .and_then(|b| b.bottom)
-            .filter(|_| self.next != borders);
+        let key = BorderKey::of(props);
+        let top = key
+            .and_then(|k| k.borders.top)
+            .filter(|_| self.previous != key);
+        let bottom = key
+            .and_then(|k| k.borders.bottom)
+            .filter(|_| self.next != key);
         (top, bottom)
     }
 }
@@ -479,6 +514,9 @@ struct WidowBreak {
     /// of its place: a line that goes below a drawing breaks again at the whole width there,
     /// and the forecast from it can find that the paragraph fits.
     after_wraps: bool,
+    /// Whether a `w:keepLines` paragraph in compatibility modes below 15 has already checked
+    /// for wraps starting inside its vertical span.
+    aligned_keep_wrap: bool,
 }
 
 impl WidowBreak {
@@ -504,19 +542,28 @@ impl WidowBreak {
 #[derive(Clone, Copy)]
 struct Wrap {
     index: usize,
+    first: bool,
     normal: (Length, Length),
     kept: Length,
 }
 
 impl Wrap {
     /// Line `index` of a paragraph in its frame `frame`, on a page whose column is `width`
-    /// wide: `first` says whether it is the paragraph's first line, and `bidi` whether the
-    /// paragraph runs from right to left.
-    fn of(frame: &Frame, (index, first): (usize, bool), width: Length, bidi: bool) -> Self {
+    /// wide: `first` says whether it is the paragraph's first line, `bidi` whether the
+    /// paragraph runs from right to left, and `keeps_hanging_first_start` whether compatibility
+    /// modes below 15 keep `first_start` on a hanging-indent first line beside a left drawing.
+    fn of(
+        frame: &Frame,
+        (index, first): (usize, bool),
+        width: Length,
+        bidi: bool,
+        keeps_hanging_first_start: bool,
+    ) -> Self {
         let normal = frame.on_page(first, width, bidi);
-        let kept = kept_past_wrap_edge(frame, first, bidi, normal.0);
+        let kept = kept_past_wrap_edge(frame, first, bidi, normal.0, keeps_hanging_first_start);
         Self {
             index,
+            first,
             normal,
             kept,
         }
@@ -543,10 +590,10 @@ impl Layout<'_> {
         let after_kept_row = std::mem::take(&mut self.table_chain) == super::TableChain::GoesOn;
         // A continuous section end is in no group of borders: the paragraph before it ends its
         // group and draws its bottom line.
-        let borders = |i: Option<usize>| {
+        let border_key = |i: Option<usize>| {
             i.and_then(|i| resolved.get(i))
                 .filter(|r| !r.props.flags().continuous_end)
-                .and_then(|r| r.props.borders())
+                .and_then(|r| BorderKey::of(&r.props))
         };
         // The end of a run of framed paragraphs that has been laid out.
         let mut framed_until = 0;
@@ -561,8 +608,8 @@ impl Layout<'_> {
             // A paragraph that a frame took to the next page starts there with the frame.
             self.note_paragraph_start(index, run_start.as_ref().filter(|_| !with_frame));
             let group = Group {
-                previous: borders(index.checked_sub(1)),
-                next: borders(Some(index + 1)),
+                previous: border_key(index.checked_sub(1)),
+                next: border_key(Some(index + 1)),
             };
             if self.takes_no_room(paragraphs, &resolved, index, rest) {
                 continue;
@@ -832,7 +879,13 @@ impl Layout<'_> {
             let size = self.line_box_of(line, (mark, n + 1 == lines.len()), &r.props);
             let bidi = r.props.flags().bidi;
             let (start, width) = frame.on_page(n == first_line, self.column.width, bidi);
-            let kept = kept_past_wrap_edge(&frame, n == first_line, bidi, start);
+            let kept = kept_past_wrap_edge(
+                &frame,
+                n == first_line,
+                bidi,
+                start,
+                !self.uses_modern_floating_layout(),
+            );
             if let Some(floating::Beside::Below(below) | floating::Beside::Step(below)) = self
                 .beside(
                     (y, self.wrap_band(&size), size.step()),
@@ -916,6 +969,12 @@ impl Layout<'_> {
             .map(|&(_, place)| place)
     }
 
+    /// Whether a paragraph that starts after a page break — or the endnote separator starting
+    /// the endnotes flow — drops its space before in the document's compatibility mode.
+    pub(super) fn drops_leading_break_space(&self) -> bool {
+        self.settings.mode_rules.drops_space_after_page_break()
+    }
+
     /// Starts a page for a paragraph that asks for one. A paragraph with `w:pageBreakBefore`
     /// starts a page, as after a page break. So does a paragraph that the wrap of its own
     /// drawing moved off the page before. `with_frame` says that a frame took the paragraph to
@@ -927,7 +986,7 @@ impl Layout<'_> {
         let space_before = resolved.props.space_before();
         if break_before && self.column.cell.is_none() && !self.page_has_no_line() {
             self.new_page();
-            if self.settings.mode_rules.drops_space_after_page_break() {
+            if self.drops_leading_break_space() {
                 // From Word 2013 on, the paragraph has no space above it there.
                 self.previous = None;
                 self.advance_space(-space_before);
@@ -1145,6 +1204,7 @@ impl Layout<'_> {
         later: &[usize],
     ) -> AnchorPages {
         let props = resolved.props.clone();
+        let dropped_end = self.start_trailing_break_end(&props, &lines);
         let mut frame = self.frame(resolved);
         let mut column_width = self.column.width;
         let start = self.paragraph_top(&props);
@@ -1206,10 +1266,11 @@ impl Layout<'_> {
             // The lines that go on in a column of another width break for that width.
             let rest = (&mut lines, &mut narrow, index);
             self.column_frame((&mut column_width, &mut frame), rest, resolved);
+            trim_rebroken_end(&mut lines, &mut narrow, dropped_end);
             // The paragraph's first line, which may come after leading page breaks.
             let first = index == Line::first_index(&lines, frame.breaking.leading_breaks);
             let bidi = props.flags().bidi;
-            let now = Wrap::of(&frame, (index, first), self.column.width, bidi);
+            let now = self.wrap_for(&frame, (index, first), bidi);
             // A drawing that waits for the line of its anchor is placed before the line meets
             // the wraps, as a drawing placed from the paragraph is placed before its lines.
             self.floating_on_line(paragraph, (&lines, index), &mut waiting);
@@ -1219,8 +1280,10 @@ impl Layout<'_> {
                 (&props, mark_face),
                 (&mut widows, stays || continues),
             ) {
+                trim_rebroken_end(&mut lines, &mut narrow, dropped_end);
                 continue;
             }
+            trim_rebroken_end(&mut lines, &mut narrow, dropped_end);
             let Some(line) = lines.get(index) else {
                 break;
             };
@@ -1240,28 +1303,74 @@ impl Layout<'_> {
             self.start_space_before(Length::ZERO);
             self.held_borders.top = Length::ZERO;
             continues = self.go_on_beside(&mut lines, &mut narrow, index, &frame, (top, page));
+            trim_rebroken_end(&mut lines, &mut narrow, dropped_end);
             if index == 0 {
                 self.note_bookmarks(paragraph, resolved);
             }
             index += 1;
         }
         self.warn_of_paragraph_features(&lines, &props, features);
+        self.finish_paragraph_frame(
+            (&lines, mark_face),
+            (&props, bottom),
+            (sides_from, fill_from),
+            dropped_end,
+        );
+        pages
+    }
+
+    /// Notes when a continuous section-end paragraph dropped its trailing empty line after a
+    /// line break so that its space after requires no room at the foot of the page.
+    fn start_trailing_break_end(&mut self, props: &ParaProps, lines: &[Line]) -> bool {
+        let dropped = props.flags().continuous_break_end
+            && self.column.cell.is_none()
+            && self.story.is_none()
+            && lines
+                .last()
+                .is_some_and(|line| matches!(line.end, LineEnd::Break(_)));
+        if dropped {
+            self.following_after = Some(Length::ZERO);
+        }
+        dropped
+    }
+
+    /// Closes a paragraph's bottom border, side lines, fill and trailing spacing state.
+    fn finish_paragraph_frame(
+        &mut self,
+        (lines, mark_face): (&[Line], Option<FaceIndex>),
+        (props, bottom): (&ParaProps, Option<crate::props::Border>),
+        (sides_from, fill_from): ((usize, Length), (Option<FillsEntry>, usize, Length)),
+        dropped_end: bool,
+    ) {
         // The last line's box as the page placed it, with the room of the bottom border that it
         // holds.
         let last = lines
             .last()
-            .map(|line| self.line_box_of(line, (mark_face, true), &props));
+            .map(|line| self.line_box_of(line, (mark_face, true), props));
         self.held_borders = HeldBorders::NONE;
-        let fill_to = bottom.and_then(|border| self.bottom_border(&props, border, last));
+        let fill_to = bottom.and_then(|border| self.bottom_border(props, border, last));
         self.last_bar = None;
-        self.side_lines(sides_from, &props);
-        self.fill_paragraph(fill_from, fill_to, &props);
-        // After a page break at its end, the paragraph's space after stays on its page.
+        self.side_lines(sides_from, props);
+        self.fill_paragraph(fill_from, fill_to, props);
+        self.finish_paragraph_spacing(lines, props, dropped_end);
+    }
+
+    /// Records the spacing state that the finished paragraph leaves for the block after it.
+    /// After a page break at its end, the paragraph's space after stays on its page. After a
+    /// dropped trailing empty line on a continuous section end (before mode 15), the paragraph's
+    /// space after does not push the next block down, and the next section's first paragraph
+    /// keeps only the part of its space before beyond it.
+    fn finish_paragraph_spacing(&mut self, lines: &[Line], props: &ParaProps, dropped_end: bool) {
+        if dropped_end {
+            self.previous = None;
+            self.section_previous = Some(Previous::of(props));
+            self.alone_break = None;
+            return;
+        }
         let broken =
             lines.last().is_some_and(Line::breaks_page_or_column) && self.column.cell.is_none();
-        self.previous = (!broken).then(|| Previous::of(&props));
-        self.alone_break = (broken && breaks_page_alone(&lines)).then(|| Previous::of(&props));
-        pages
+        self.previous = (!broken).then(|| Previous::of(props));
+        self.alone_break = (broken && breaks_page_alone(lines)).then(|| Previous::of(props));
     }
 
     /// Gives the warnings of the paragraph's features that F-Office lays out in another way,
@@ -1453,7 +1562,12 @@ impl Layout<'_> {
         if !self.same_baseline.is_empty() && page == self.output.pages.len() {
             let piece = self.same_baseline.remove(0);
             let rest = Line::pieces(lines.get(index + 1..).unwrap_or_default());
-            let next = break_part(&rest, frame, (piece.start, piece.width), false);
+            let next = break_part(
+                &rest,
+                frame,
+                (piece.start, piece.width),
+                (false, Length::ZERO),
+            );
             if next.first().is_some_and(|line| holds(line, piece.width)) {
                 let bottom = self.line_floor.map_or(self.y, |floor| floor.max(self.y));
                 lines.truncate(index + 1);
@@ -1475,6 +1589,120 @@ impl Layout<'_> {
         false
     }
 
+    /// The [`Wrap`] of line `index` of a paragraph in `frame` (`first` says whether it is the
+    /// paragraph's first line, `bidi` whether it runs from right to left).
+    fn wrap_for(&self, frame: &Frame, (index, first): (usize, bool), bidi: bool) -> Wrap {
+        Wrap::of(
+            frame,
+            (index, first),
+            self.column.width,
+            bidi,
+            !self.uses_modern_floating_layout(),
+        )
+    }
+
+    /// In compatibility modes below 15, shifts a `w:keepLines` body paragraph down when one of
+    /// its lines starts above a wrapped drawing's top yet overlaps that wrap's band.
+    fn align_keep_lines_to_wrap(
+        &mut self,
+        lines: &[Line],
+        (first_index, first, keeps): (usize, bool, bool),
+        (props, mark): (&ParaProps, Option<FaceIndex>),
+        checked: &mut bool,
+    ) {
+        if !first
+            || *checked
+            || keeps
+            || !props.flags().keep_lines
+            || self.uses_modern_floating_layout()
+            || self.column.cell.is_some()
+            || self.story.is_some()
+            || self.squares.is_empty()
+        {
+            return;
+        }
+        *checked = true;
+        let bands: Vec<(Length, Length)> = lines
+            .get(first_index..)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(offset, line)| {
+                let last = first_index + offset + 1 == lines.len();
+                let size = self.line_box_of(line, (mark, last), props);
+                (size.height, self.wrap_band(&size))
+            })
+            .collect();
+        if let Some((target, keeps_before)) = self.keep_lines_wrap_target(&bands) {
+            let space = if keeps_before {
+                std::mem::take(&mut self.own_space_before)
+            } else {
+                Length::ZERO
+            };
+            self.move_to(target + space);
+        }
+    }
+
+    /// Breaks `pieces` in `frame` for `piece` (or `normal` when no drawing narrows the line),
+    /// shifting the hanging-indent tab stop past a left wrap edge in compatibility modes below 15.
+    fn break_for_piece(
+        &self,
+        pieces: &[Piece],
+        frame: &Frame,
+        piece: Option<floating::NarrowedPiece>,
+        (normal, first): ((Length, Length), bool),
+    ) -> Vec<Line> {
+        let shift = piece
+            .and_then(|p| p.edge)
+            .filter(|_| first && !self.uses_modern_floating_layout())
+            .unwrap_or(Length::ZERO);
+        let bounds = piece.map_or(normal, |p| (p.start, p.width));
+        break_part(pieces, frame, bounds, (piece.is_some(), shift))
+    }
+
+    /// Clears stacked `wrapTopAndBottom` bands and full-width or stepped `wrapSquare` wraps
+    /// iteratively until `self.y` either lands clear of every wrap or beside a `wrapSquare`
+    /// drawing with horizontal room. Keeps `self.own_space_before` above the final cleared wrap.
+    fn clear_stacked_wraps(
+        &mut self,
+        size: &super::line::height::LineBox,
+        now: Wrap,
+    ) -> (Option<floating::NarrowedPiece>, Length) {
+        let space = self.own_space_before;
+        let mut moved = false;
+        let mut last_below = self.y;
+        loop {
+            let next_bottom = if let Some(below) = self.band_below(size) {
+                Some(below)
+            } else {
+                let at = (self.y, self.wrap_band(size), size.step());
+                match self.beside(at, now.normal, now.kept) {
+                    Some(floating::Beside::Line(piece, below, more)) => {
+                        if moved {
+                            self.own_space_before = Length::ZERO;
+                        }
+                        self.same_baseline = more;
+                        return (Some(piece), below);
+                    }
+                    Some(floating::Beside::Below(bottom) | floating::Beside::Step(bottom)) => {
+                        Some(bottom)
+                    }
+                    None => None,
+                }
+            };
+            let Some(bottom) = next_bottom.filter(|&b| b + space > self.y) else {
+                break;
+            };
+            self.move_to(bottom + space);
+            moved = true;
+            last_below = bottom;
+        }
+        if moved {
+            self.own_space_before = Length::ZERO;
+        }
+        (None, last_below)
+    }
+
     /// Breaks the lines of a paragraph from `now.index` on again when a drawing that text
     /// flows beside narrows the line there, or when the line has passed the drawing.
     fn wrap_beside(
@@ -1494,28 +1722,7 @@ impl Layout<'_> {
         }
         let last = now.index + 1 == lines.len();
         let size = self.line_box_of(line, (mark, last), props);
-        let at = (self.y, self.wrap_band(&size), size.step());
-        let (start, width) = now.normal;
-        let (mut wanted, below) = match self.beside(at, (start, width), now.kept) {
-            Some(floating::Beside::Line(piece, below, more)) => {
-                // The further pieces of the line follow on the same baseline.
-                self.same_baseline = more;
-                (Some(piece), below)
-            }
-            Some(floating::Beside::Below(bottom)) => {
-                let space = std::mem::take(&mut self.own_space_before);
-                self.move_to(bottom + space);
-                (None, bottom)
-            }
-            // Where its steps beside a polygon's outline end, the line meets the wraps again.
-            Some(floating::Beside::Step(end)) => {
-                let space = std::mem::take(&mut self.own_space_before);
-                self.move_to(end + space);
-                self.wrap_beside(lines, narrow, now, frame, (props, mark));
-                return;
-            }
-            None => (None, self.y),
-        };
+        let (mut wanted, below) = self.clear_stacked_wraps(&size, now);
         // A line without text chooses its free piece: a line of inline objects takes the first
         // one from the left that holds them, as a line of text does, and another line, such as
         // an empty paragraph's or one of tabs, keeps to the widest one.
@@ -1537,27 +1744,28 @@ impl Layout<'_> {
                 pieces.into_iter().max_by_key(|piece| piece.width)
             };
         }
-        if narrow.get(now.index).copied().flatten() == wanted {
+        let tail = lines.get(now.index..).unwrap_or_default();
+        let modern = self.uses_modern_floating_layout();
+        let needs_fallback = wanted.is_some_and(|piece| {
+            (!self.same_baseline.is_empty() && rejects_piece(tail, piece.width, modern))
+                || (below > self.y && overflows_piece(tail, piece.width, modern))
+        });
+        if narrow.get(now.index).copied().flatten() == wanted && !needs_fallback {
             return;
         }
-        let pieces = Line::pieces(lines.get(now.index..).unwrap_or_default());
-        let rest = break_part(
-            &pieces,
-            frame,
-            wanted.map_or(now.normal, |piece| (piece.start, piece.width)),
-            wanted.is_some(),
-        );
+        let pieces = Line::pieces(tail);
+        let rest = self.break_for_piece(&pieces, frame, wanted, (now.normal, now.first));
         // A piece that cannot hold one whole word stays empty, and the line goes on in the
         // next free piece on its baseline.
         if let Some(piece) = wanted
             && !self.same_baseline.is_empty()
-            && rest.first().is_some_and(|line| !holds(line, piece.width))
+            && rejects_piece(&rest, piece.width, modern)
         {
             let next = self.same_baseline.remove(0);
             let more = std::mem::take(&mut self.same_baseline);
             narrow.truncate(now.index);
             lines.truncate(now.index + 1);
-            let rest = break_part(&pieces, frame, (next.start, next.width), true);
+            let rest = self.break_for_piece(&pieces, frame, Some(next), (now.normal, now.first));
             self.same_baseline = more;
             lines.truncate(now.index);
             narrow.extend(std::iter::repeat_n(Some(next), rest.len()));
@@ -1568,14 +1776,15 @@ impl Layout<'_> {
         // that no free piece holds, goes below the drawing.
         if let Some(piece) = wanted
             && below > self.y
-            && rest.first().is_some_and(|line| {
-                line.end == LineEnd::Split || (objects && !holds(line, piece.width))
-            })
+            && overflows_piece(&rest, piece.width, modern)
         {
             self.move_to(below);
             lines.truncate(now.index + 1);
             narrow.truncate(now.index);
-            lines.splice(now.index.., break_part(&pieces, frame, now.normal, false));
+            lines.splice(
+                now.index..,
+                break_part(&pieces, frame, now.normal, (false, Length::ZERO)),
+            );
             self.wrap_beside(lines, narrow, now, frame, (props, mark));
             return;
         }
@@ -1712,6 +1921,7 @@ impl Layout<'_> {
             cell_part: self.filled_part(),
             column: ((self.output.pages.len(), self.column_index), 0),
             after_wraps: false,
+            aligned_keep_wrap: false,
         }
     }
 
@@ -1736,6 +1946,12 @@ impl Layout<'_> {
         if keeps {
             return false;
         }
+        self.align_keep_lines_to_wrap(
+            lines,
+            (now.index, now.first, false),
+            (props, mark),
+            &mut widows.aligned_keep_wrap,
+        );
         if was.1.is_some() || !self.squares.is_empty() {
             self.wrap_beside(lines, narrow, now, frame, (props, mark));
             let broken = (lines.len(), narrow.get(now.index).copied().flatten()) != was;
@@ -2234,19 +2450,8 @@ impl Layout<'_> {
     /// not on the device grid.
     fn indented_ends(&self, props: &ParaProps) -> (Length, Length) {
         let (left, width) = (self.column.left, self.column.width);
-        // A hanging first line moves the start of the line out to it, which is the right side
-        // of a right-to-left paragraph, whose indents swap sides.
-        let first = props.indent_first.unwrap_or(Length::ZERO).min(Length::ZERO);
-        let (left_side, right_side, first_right) = props.side_indents();
-        let (first_left, first_right) = if first_right {
-            (Length::ZERO, first)
-        } else {
-            (first, Length::ZERO)
-        };
-        (
-            left + left_side + first_left,
-            left + width - right_side - first_right,
-        )
+        let (left_outer, right_outer) = outer_indents(props);
+        (left + left_outer, left + width - right_outer)
     }
 
     /// The dot of the end `x` of a right-to-left paragraph in the body, where a right-to-left
@@ -2480,14 +2685,17 @@ impl Layout<'_> {
         if cell_top && dropped {
             return;
         }
-        // The edges of a cell count as paragraphs of the default paragraph style for contextual
-        // spacing: a paragraph of that style with contextual spacing has no space before at the
-        // top of a cell.
+        // At the top of a table cell, contextual spacing compares against the paragraph
+        // immediately before the cell in document stream order (the previous cell's last
+        // paragraph, the paragraph before the table for row 0 cell 0, or the previous row's
+        // end-of-row mark as the default paragraph style).
         if cell_top
             && drops_contextual_spacing(
                 flags.contextual_spacing,
                 props.style.as_deref(),
-                self.styles.default_paragraph_style(),
+                self.cell_prev_style
+                    .as_deref()
+                    .or_else(|| self.styles.default_paragraph_style()),
             )
         {
             return;
@@ -2565,15 +2773,27 @@ fn line_place(
 
 /// The part of a line's start `normal` from the column edge that the line keeps past the wrap
 /// edge of a drawing on its left, which moves its start there ([`floating::StartPastWrap`]). A
-/// left-to-right line keeps neither its left indent nor a hanging indent: the paragraph's first
-/// line keeps its first-line indent, and a later line starts at the wrap edge. A right-to-left
-/// line keeps its whole start, the indent on the side where it ends. `first` says whether the
-/// line is the paragraph's first.
-fn kept_past_wrap_edge(frame: &Frame, first: bool, bidi: bool, normal: Length) -> Length {
+/// left-to-right line keeps neither its left indent nor a hanging indent from compatibility mode
+/// 15 on: the paragraph's first line keeps its first-line indent, and a later line starts at the
+/// wrap edge. Below compatibility mode 15, a hanging-indent first line keeps its `first_start`
+/// (`left - hanging`, signed) past the wrap edge. A right-to-left line keeps its whole start, the
+/// indent on the side where it ends. `first` says whether the line is the paragraph's first.
+fn kept_past_wrap_edge(
+    frame: &Frame,
+    first: bool,
+    bidi: bool,
+    normal: Length,
+    keeps_hanging_first_start: bool,
+) -> Length {
     if bidi {
         normal
     } else if first {
-        (frame.first_start - frame.start).max(Length::ZERO)
+        let own = frame.first_start - frame.start;
+        if own < Length::ZERO && keeps_hanging_first_start {
+            frame.first_start
+        } else {
+            own.max(Length::ZERO)
+        }
     } else {
         Length::ZERO
     }
@@ -2597,7 +2817,12 @@ fn break_again(lines: &mut Vec<Line>, narrow: &mut Narrowed, index: usize, frame
     let rest = if index <= Line::first_index(lines, frame.breaking.leading_breaks) {
         break_lines(&pieces, frame)
     } else {
-        break_part(&pieces, frame, (frame.start, frame.width), false)
+        break_part(
+            &pieces,
+            frame,
+            (frame.start, frame.width),
+            (false, Length::ZERO),
+        )
     };
     lines.truncate(index);
     narrow.truncate(index);
@@ -2605,17 +2830,52 @@ fn break_again(lines: &mut Vec<Line>, narrow: &mut Narrowed, index: usize, frame
     lines.extend(rest);
 }
 
+/// Drops a trailing empty line that follows a line break (`LineEnd::Break`), returning whether a
+/// line was dropped. A line holding only `Piece::Clear` (from `<w:br w:clear="..."/>`) and no
+/// floating anchors counts as empty. Checking `LineEnd::Wrap` on the last line keeps the helper
+/// idempotent when earlier empty break lines precede the final break.
+pub(super) fn drop_trailing_empty_break_line(lines: &mut Vec<Line>) -> bool {
+    let has_break = lines.len() >= 2
+        && lines
+            .get(lines.len() - 2)
+            .is_some_and(|line| matches!(line.end, LineEnd::Break(_)))
+        && lines.last().is_some_and(|line| {
+            line.end == LineEnd::Wrap
+                && line.anchors.is_empty()
+                && line
+                    .placed
+                    .iter()
+                    .all(|placed| placed.piece == Piece::Clear)
+        });
+    if has_break {
+        lines.pop();
+    }
+    has_break
+}
+
+/// Keeps a dropped trailing empty line after a line break absent after re-breaking lines for
+/// floating wraps or a column width change.
+fn trim_rebroken_end(lines: &mut Vec<Line>, narrow: &mut Narrowed, dropped_end: bool) {
+    if dropped_end && drop_trailing_empty_break_line(lines) {
+        narrow.truncate(lines.len());
+    }
+}
+
 /// Breaks the rest of a paragraph into lines that start at `start` with `width` from the
 /// column edge: only its first line, or all of its lines when they flow beside a drawing.
+/// When `hanging_shift` is non-zero, shifts the hanging-indent tab stop by that wrap edge.
 fn break_part(
     pieces: &[Piece],
     frame: &Frame,
     (start, width): (Length, Length),
-    all: bool,
+    (all, hanging_shift): (bool, Length),
 ) -> Vec<Line> {
     let mut part = frame.clone();
     part.first_start = start;
     part.first_width = width;
+    if hanging_shift != Length::ZERO {
+        part.tabs.shift_hanging(hanging_shift);
+    }
     if all {
         part.start = part.first_start;
         part.width = part.first_width;
@@ -2715,6 +2975,75 @@ fn holds_object(line: &Line) -> bool {
 /// that splits no word and no object, and whose content fits the piece.
 fn holds(line: &Line, width: Length) -> bool {
     line.end != LineEnd::Split && line.width() <= width
+}
+
+/// Whether a line holds body content beyond a list label, tabs, ASCII spaces, and zero-width
+/// marks: a non-label glyph other than U+0020, an inline object other than a label's legacy
+/// spacer, a rule, a check box, or an equation bar, vinculum, or diagonal.
+fn holds_body_content(line: &Line) -> bool {
+    line.placed.iter().any(|placed| match placed.piece {
+        Piece::Glyph(glyph) => !glyph.label && glyph.ch != ' ',
+        Piece::Object {
+            picture, drawing, ..
+        } => picture.is_some() || drawing.is_some(),
+        Piece::Rule { .. }
+        | Piece::CheckBox { .. }
+        | Piece::Bar { .. }
+        | Piece::Vinculum { .. }
+        | Piece::Diagonal { .. } => true,
+        _ => false,
+    })
+}
+
+/// Whether a line holds at least one list-label glyph.
+fn holds_label_glyph(line: &Line) -> bool {
+    line.placed
+        .iter()
+        .any(|placed| matches!(placed.piece, Piece::Glyph(glyph) if glyph.label))
+}
+
+/// Whether a line holds at least one tab or positional tab.
+fn holds_tab(line: &Line) -> bool {
+    line.placed
+        .iter()
+        .any(|placed| matches!(placed.piece, Piece::Tab(_) | Piece::PositionTab(..)))
+}
+
+/// Whether `lines` starts with a wrapped line that holds only a list label or a tab wrapped before
+/// a word that did not fit, while later lines carry the paragraph's text (modern floating layout,
+/// compatibility mode 15+). Leading ASCII spaces and a tab wrapped before a second tab stay beside
+/// the wrap.
+fn orphans_prefix(lines: &[Line], modern: bool) -> bool {
+    modern
+        && lines.len() > 1
+        && lines.first().is_some_and(|line| {
+            line.end == LineEnd::Wrap
+                && !holds_body_content(line)
+                && (holds_label_glyph(line) || (line.wrapped.is_some() && holds_tab(line)))
+        })
+}
+
+/// Whether a narrowed piece of `width` beside a drawing cannot hold the first line of `lines`,
+/// sending it to the next free piece on the same baseline.
+fn rejects_piece(lines: &[Line], width: Length, modern: bool) -> bool {
+    lines
+        .first()
+        .is_some_and(|line| !holds(line, width) || orphans_prefix(lines, modern))
+}
+
+/// Whether `lines`, broken for a narrowed piece of `width` beside a drawing, cannot stay there and
+/// must move below the drawing.
+fn overflows_piece(lines: &[Line], width: Length, modern: bool) -> bool {
+    lines
+        .first()
+        .is_some_and(|line| overflows_narrow(line, width) || orphans_prefix(lines, modern))
+}
+
+/// Whether a line broken for a narrowed piece of `width` beside a drawing cannot stay there and
+/// must move below the drawing: it splits a word, or holds only inline objects wider than `width`.
+fn overflows_narrow(line: &Line, width: Length) -> bool {
+    line.end == LineEnd::Split
+        || (!holds_glyph_besides_ascii_space(line) && holds_object(line) && !holds(line, width))
 }
 
 #[cfg(test)]

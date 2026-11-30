@@ -231,14 +231,27 @@ impl Layout<'_> {
         })
     }
 
-    /// Moves a line of `height` that would run into a band that a drawing keeps free below the
-    /// bands ([`top_below_bands`]). The first line of a paragraph keeps the paragraph's own space
+    /// The lowest bottom of any `wrapTopAndBottom` band overlapping a line of box `size` at
+    /// `self.y`, or `None` when no band overlaps it. From compatibility mode 15, the line is
+    /// tested over its [`Self::wrap_band`] (omitting multiple-spacing extra room under
+    /// `LineWrapBand::SingleLine`); earlier modes test the line's full height.
+    pub(super) fn band_below(&self, size: &height::LineBox) -> Option<Length> {
+        let height = if self.uses_modern_floating_layout() {
+            self.wrap_band(size)
+        } else {
+            size.height
+        };
+        top_below_bands(&self.bands, self.y, height)
+    }
+
+    /// Moves a line that would run into a band that a drawing keeps free below the bands
+    /// ([`Self::band_below`]). The first line of a paragraph keeps the paragraph's own space
     /// before above it there, and an empty line of a header that keeps its empty lines stays.
-    fn below_bands(&mut self, line: &Line, height: Length) {
+    fn below_bands(&mut self, line: &Line, size: &height::LineBox) {
         if self.empty_lines() == super::EmptyLines::Stay && line.placed.is_empty() {
             return;
         }
-        if let Some(below) = top_below_bands(&self.bands, self.y, height) {
+        if let Some(below) = self.band_below(size) {
             self.move_to(below);
             self.y += std::mem::take(&mut self.own_space_before);
         }
@@ -255,14 +268,24 @@ impl Layout<'_> {
         self.text_part.1
     }
 
-    /// Which sides of the document's compressed marks give up their share: the marks that
-    /// stand in the middle of their em give it up on both sides in a document whose East Asian
-    /// theme language is Traditional Chinese.
+    /// The East Asian script governing punctuation compression and mark sides: the document's
+    /// East Asian theme language, or the document default run's East Asian language when the
+    /// theme language is absent.
+    pub(super) fn east_asian_punctuation_script(&self) -> Option<EastAsianScript> {
+        self.settings
+            .east_asian_script
+            .or(self.styles.default_run().east_asian_script)
+    }
+
+    /// Which sides of the document's compressed marks give up their share: in Traditional
+    /// Chinese, `，、。；：` split equally on both sides; in Japanese, `：；・` split equally on
+    /// both sides (and `・` counts as a compressible blank half); other scripts use each mark's
+    /// blank half.
     fn mark_sides(&self) -> MarkSides {
-        if self.settings.east_asian_script == Some(EastAsianScript::Traditional) {
-            MarkSides::Centered
-        } else {
-            MarkSides::BlankHalf
+        match self.east_asian_punctuation_script() {
+            Some(EastAsianScript::Traditional) => MarkSides::Centered,
+            Some(EastAsianScript::Japanese) => MarkSides::Japanese,
+            _ => MarkSides::BlankHalf,
         }
     }
 
@@ -281,7 +304,7 @@ impl Layout<'_> {
             return (Length::ZERO, Length::ZERO);
         }
         let shrink = (self.settings.punctuation == crate::styles::Punctuation::Compressed)
-            .then(|| compressed_marks(line, place.width - line.width()))
+            .then(|| compressed_marks(line, place.width - line.width(), self.mark_sides()))
             .flatten();
         match shrink {
             Some(shrink) => (shrink, Length::ZERO),
@@ -570,7 +593,7 @@ impl Layout<'_> {
     ) {
         let rule = props.line.unwrap_or(LineSpacing::Auto(LINE));
         let size = self.line_box_of(line, (mark, place.last), props);
-        self.below_bands(line, size.height);
+        self.below_bands(line, &size);
         let (paginate, before) = self.line_page(line, props, &place, &size);
         let at = (self.y, self.held_space_before(before, &size));
         let rounding = (self.ties(), self.box_top(at));

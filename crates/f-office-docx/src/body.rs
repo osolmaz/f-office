@@ -761,6 +761,16 @@ pub struct Run {
 }
 
 impl Run {
+    /// The run's character style ID for layout: a computed field value that replaces the showing
+    /// run's style takes the code run's style where `code_format`.
+    #[must_use]
+    pub(crate) fn character_style(&self, code_format: bool) -> Option<&str> {
+        match &self.code_format {
+            Some(code) if code_format => code.style_over(self.style.as_deref()),
+            _ => self.style.as_deref(),
+        }
+    }
+
     /// The run's direct properties for layout: a page number or page count that Word computes,
     /// and the box of a check box form field, take the format of the field's code run where
     /// `code_format`, and a page number or page count drops its underline, strikethrough and
@@ -1431,25 +1441,29 @@ fn keep_section_ends(
             }
             continue;
         }
+        let keeps_spaces = settings.keeps_end_spaces(part.section.columns.count);
+        let keeps_line = keeps_spaces && mode.keeps_section_end_line_after_table();
+        if keeps_spaces && !keeps_line {
+            paragraph.props.continuous_break_end = Some(true);
+        }
         if alone {
             // quirk: ContinuousSectionEnd::OnlyBlockKeepsLine (src/quirks.rs)
             continue;
         }
-        let keeps_spaces = settings.keeps_end_spaces(part.section.columns.count);
-        mark_continuous_end(paragraph, (keeps_spaces, after_paragraph), mode);
+        mark_continuous_end(paragraph, (keeps_spaces, after_paragraph), keeps_line);
     }
 }
 
 /// Marks the empty paragraph that ends a section before a continuous section and is not the
 /// only block of its section: in a section where it `keeps_spaces`, after a paragraph, it is a
 /// continuous section end when it holds nothing or only bookmarks, and after a table it keeps
-/// its line in the modes that `mode` says; else it shows nothing when it holds nothing.
+/// its line when `keeps_line` holds; else it shows nothing when it holds nothing.
 ///
 /// quirk: `ContinuousSectionEnd::KeepsSpacesWithoutLine` (src/quirks.rs)
 fn mark_continuous_end(
     paragraph: &mut Paragraph,
     (keeps_spaces, after_paragraph): (bool, bool),
-    mode: ModeRules,
+    keeps_line: bool,
 ) {
     if keeps_spaces && after_paragraph {
         if holds_only_bookmarks(paragraph) {
@@ -1457,7 +1471,6 @@ fn mark_continuous_end(
         }
         return;
     }
-    let keeps_line = keeps_spaces && mode.keeps_section_end_line_after_table();
     if !keeps_line && holds_nothing(paragraph) {
         // It shows nothing, as an empty paragraph whose mark is hidden.
         paragraph.props.mark.hidden = Some(true);

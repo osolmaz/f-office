@@ -1,0 +1,473 @@
+//! The text of the document as the engine's text map gives it: text places in its stories, the
+//! selection's units, the hit test of a point, the highlight boxes of a text range, its copy
+//! text, and search. A place names a story, a paragraph and a byte of the paragraph's text, so a
+//! selection follows the reading order and not the order in which a page is painted.
+
+mod boxes;
+mod hit;
+mod links;
+mod reading;
+mod search;
+mod units;
+
+use f_office::{Address, Length, LineTextEnd, LineTurn, StoryParagraph, TextLine, TextStory};
+use f_office_paint::Turn;
+
+pub use crate::text::links::PageLink;
+pub use crate::text::reading::ReadingParagraph;
+pub(crate) use crate::text::search::Found;
+use crate::text::units::needs_dictionaries;
+pub use crate::text::units::{DictionaryError, Unit, Words};
+
+/// A place in the text of one story (**Story offset**): a paragraph's index in the story text
+/// and a byte offset in the paragraph's text. Offsets compare in the order of the text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StoryOffset {
+    /// The paragraph's index among the paragraphs of the story text, counted from 0.
+    pub paragraph: usize,
+    /// The byte offset in the paragraph's text.
+    pub offset: u32,
+}
+
+/// A place in the document's text (**Text place**): a story and an offset in its text, always
+/// on a grapheme cluster's boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextPlace {
+    /// The story.
+    pub story: TextStory,
+    /// The offset in the story's text.
+    pub at: StoryOffset,
+    /// At a wrap, where one line ends and the next starts at the same offset, whether the place
+    /// belongs to the end of the line before and not to the start of the next.
+    pub line_end: bool,
+}
+
+/// A stretch of one story's text from `start` to `end` (**Text range**).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextRange {
+    /// The story.
+    pub story: TextStory,
+    /// Where it starts.
+    pub start: StoryOffset,
+    /// Where it ends, at or after `start`.
+    pub end: StoryOffset,
+}
+
+impl TextRange {
+    /// The text between two places of one story, in either order; none for places of two
+    /// stories.
+    #[must_use]
+    pub fn between(a: TextPlace, b: TextPlace) -> Option<Self> {
+        (a.story == b.story).then(|| Self {
+            story: a.story,
+            start: a.at.min(b.at),
+            end: a.at.max(b.at),
+        })
+    }
+
+    /// Whether it holds no text.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+}
+
+/// A box on a page, in points from the page's top left corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageBox {
+    /// The page's index, counted from 0.
+    pub page: usize,
+    /// The left edge.
+    pub left: f64,
+    /// The top edge.
+    pub top: f64,
+    /// The width.
+    pub width: f64,
+    /// The height.
+    pub height: f64,
+}
+
+/// A text cluster of a line, its edges in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cluster {
+    start: u32,
+    end: u32,
+    left: f64,
+    right: f64,
+    /// Whether its text runs from right to left, so that its left edge is its end.
+    right_to_left: bool,
+}
+
+impl Cluster {
+    /// The offset of its text at its left edge, or at its right edge when `right` is set.
+    const fn edge(&self, right: bool) -> u32 {
+        if right == self.right_to_left {
+            self.start
+        } else {
+            self.end
+        }
+    }
+}
+
+/// How the frame of a turned line lies on the page, in points: a point of the frame lands at
+/// `to` plus its offset from `from` turned by the matrix of `xx`, `yx`, `xy` and `yy`, as the
+/// engine's line turn says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameTurn {
+    from: (f64, f64),
+    to: (f64, f64),
+    xx: f64,
+    yx: f64,
+    xy: f64,
+    yy: f64,
+}
+
+impl FrameTurn {
+    fn new(turn: &LineTurn) -> Self {
+        let entry = |value: i32| f64::from(value) / f64::from(Turn::SCALE);
+        Self {
+            from: (points(turn.from.0), points(turn.from.1)),
+            to: (points(turn.to.0), points(turn.to.1)),
+            xx: entry(turn.turn.xx),
+            yx: entry(turn.turn.yx),
+            xy: entry(turn.turn.xy),
+            yy: entry(turn.turn.yy),
+        }
+    }
+
+    /// The point of the page where the frame's point `(x, y)` lands.
+    fn page_point(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        let (u, v) = (x - self.from.0, y - self.from.1);
+        (
+            self.to.0 + self.xx * u + self.xy * v,
+            self.to.1 + self.yx * u + self.yy * v,
+        )
+    }
+
+    /// The point of the frame that lands on the page's point `(x, y)`; the point itself for a
+    /// turn that flattens the frame.
+    fn frame_point(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        let determinant = self.xx * self.yy - self.xy * self.yx;
+        if determinant.abs() < f64::EPSILON {
+            return (x, y);
+        }
+        let (dx, dy) = (x - self.to.0, y - self.to.1);
+        (
+            self.from.0 + (self.yy * dx - self.xy * dy) / determinant,
+            self.from.1 + (self.xx * dy - self.yx * dx) / determinant,
+        )
+    }
+}
+
+/// A line of a page's text map, its box in points: on the page, or for a turned line in its
+/// frame.
+#[derive(Clone, Debug, PartialEq)]
+struct Line {
+    story: TextStory,
+    paragraph: usize,
+    start: u32,
+    end: u32,
+    top: f64,
+    bottom: f64,
+    /// The left edge of its text, where a line without a cluster stands.
+    left: f64,
+    /// Its clusters in visual order, without the empty cluster of a break that ends it.
+    clusters: Vec<Cluster>,
+    ends: LineTextEnd,
+    /// For a turned line, how its frame lies on the page.
+    turn: Option<FrameTurn>,
+}
+
+impl Line {
+    fn new(line: &TextLine) -> Self {
+        let breaks = matches!(
+            line.ends,
+            LineTextEnd::LineBreak | LineTextEnd::PageBreak | LineTextEnd::ColumnBreak
+        );
+        let drawn = line.clusters.iter().filter(|cluster| {
+            !(breaks && cluster.end == line.end && cluster.left == cluster.right)
+        });
+        let mut clusters: Vec<Cluster> = drawn
+            .map(|cluster| Cluster {
+                start: cluster.start,
+                end: cluster.end,
+                left: points(cluster.left),
+                right: points(cluster.right),
+                right_to_left: false,
+            })
+            .collect();
+        mark_right_to_left(&mut clusters);
+        let top = points(line.top);
+        Self {
+            story: line.story,
+            paragraph: line.paragraph,
+            start: line.start,
+            end: line.end,
+            top,
+            bottom: top + points(line.height),
+            left: points(line.left),
+            clusters,
+            ends: line.ends,
+            turn: line.turn.as_ref().map(FrameTurn::new),
+        }
+    }
+
+    /// The point of its frame, or of the page for an upright line, that lies on the page's
+    /// point `point`.
+    fn own_point(&self, point: (f64, f64)) -> (f64, f64) {
+        self.turn.map_or(point, |turn| turn.frame_point(point))
+    }
+
+    /// The box on page `page` of the stretch of its line box from `left` to `right`: for a
+    /// turned line the smallest upright box that holds the stretch's box as its frame turns.
+    fn page_box(&self, page: usize, (left, right): (f64, f64)) -> PageBox {
+        let Some(turn) = self.turn else {
+            return PageBox {
+                page,
+                left,
+                top: self.top,
+                width: right - left,
+                height: self.bottom - self.top,
+            };
+        };
+        let corners = [
+            (left, self.top),
+            (right, self.top),
+            (left, self.bottom),
+            (right, self.bottom),
+        ]
+        .map(|corner| turn.page_point(corner));
+        let least =
+            |pick: fn(&(f64, f64)) -> f64| corners.iter().map(pick).fold(f64::MAX, f64::min);
+        let most = |pick: fn(&(f64, f64)) -> f64| corners.iter().map(pick).fold(f64::MIN, f64::max);
+        let (x0, y0) = (least(|c| c.0), least(|c| c.1));
+        PageBox {
+            page,
+            left: x0,
+            top: y0,
+            width: most(|c| c.0) - x0,
+            height: most(|c| c.1) - y0,
+        }
+    }
+
+    /// The offset where its text ends: before the break that ends it, if one does.
+    const fn text_end(&self) -> u32 {
+        match self.ends {
+            LineTextEnd::LineBreak | LineTextEnd::PageBreak | LineTextEnd::ColumnBreak => {
+                self.end.saturating_sub(1)
+            }
+            _ => self.end,
+        }
+    }
+
+    /// The left and right edge of its clusters, or its left edge twice for a line without one.
+    fn span(&self) -> (f64, f64) {
+        match (self.clusters.first(), self.clusters.last()) {
+            (Some(first), Some(last)) => (first.left, last.right),
+            _ => (self.left, self.left),
+        }
+    }
+
+    /// The place at `offset` of its paragraph.
+    fn place(&self, offset: u32) -> TextPlace {
+        TextPlace {
+            story: self.story,
+            at: StoryOffset {
+                paragraph: self.paragraph,
+                offset,
+            },
+            line_end: self.ends == LineTextEnd::Wrap && offset == self.end,
+        }
+    }
+}
+
+/// Marks the clusters, in visual order, whose text runs from right to left: those whose text
+/// comes after the text of the cluster right of them, or before the text of the one left of
+/// them.
+fn mark_right_to_left(clusters: &mut [Cluster]) {
+    let starts: Vec<u32> = clusters.iter().map(|cluster| cluster.start).collect();
+    for (index, cluster) in clusters.iter_mut().enumerate() {
+        let next = starts
+            .get(index + 1)
+            .is_some_and(|&next| next < cluster.start);
+        let before = index
+            .checked_sub(1)
+            .and_then(|at| starts.get(at))
+            .is_some_and(|&before| before > cluster.start);
+        cluster.right_to_left = next || before;
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a length on a page is far below 2^52 units"
+)]
+pub(crate) fn points(length: Length) -> f64 {
+    length.units() as f64 / Length::UNITS_PER_POINT as f64
+}
+
+/// The text that the viewer has of each page and story.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Texts {
+    /// The lines of each page's text map in reading order, none for a page that the shell has
+    /// not given.
+    pages: Vec<Option<Vec<Line>>>,
+    /// The story text of each story that the shell gave, in the order in which it gave them.
+    stories: Vec<(TextStory, Vec<StoryParagraph>)>,
+    /// The word segmenter of a double click.
+    words: Words,
+    /// Whether a story text holds a script whose words only a dictionary finds.
+    dictionary_text: bool,
+}
+
+impl Texts {
+    /// No text of `count` pages.
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            pages: vec![None; count],
+            ..Self::default()
+        }
+    }
+
+    /// Takes the word segmenter of a double click.
+    pub(crate) fn set_words(&mut self, words: Words) {
+        self.words = words;
+    }
+
+    /// Whether a story text holds a script whose words only a dictionary finds, and the word
+    /// segmenter has no dictionaries.
+    pub(crate) const fn needs_dictionaries(&self) -> bool {
+        self.dictionary_text && !self.words.has_dictionaries()
+    }
+
+    /// Takes the text map of `page`.
+    pub(crate) fn set_page(&mut self, page: usize, lines: &[TextLine]) {
+        if let Some(slot) = self.pages.get_mut(page) {
+            *slot = Some(lines.iter().map(Line::new).collect());
+        }
+    }
+
+    /// Whether the shell gave the text map of `page`.
+    pub(crate) fn has_page(&self, page: usize) -> bool {
+        self.pages.get(page).is_some_and(Option::is_some)
+    }
+
+    /// Takes the story text of `story`, in place of any that it had.
+    pub(crate) fn set_story(&mut self, story: TextStory, paragraphs: Vec<StoryParagraph>) {
+        self.dictionary_text |= paragraphs
+            .iter()
+            .any(|paragraph| needs_dictionaries(&paragraph.text));
+        match self.stories.iter_mut().find(|(known, _)| *known == story) {
+            Some((_, slot)) => *slot = paragraphs,
+            None => self.stories.push((story, paragraphs)),
+        }
+    }
+
+    /// The lines of `page`'s text map, none for a page that the shell has not given.
+    fn lines(&self, page: usize) -> &[Line] {
+        self.pages
+            .get(page)
+            .and_then(Option::as_deref)
+            .unwrap_or_default()
+    }
+
+    /// The pages whose text map the shell gave, with their lines.
+    fn given_pages(&self) -> impl Iterator<Item = (usize, &[Line])> {
+        self.pages
+            .iter()
+            .enumerate()
+            .filter_map(|(page, lines)| Some((page, lines.as_deref()?)))
+    }
+
+    fn paragraphs(&self, story: TextStory) -> &[StoryParagraph] {
+        self.stories
+            .iter()
+            .find(|(known, _)| *known == story)
+            .map_or(&[], |(_, paragraphs)| paragraphs.as_slice())
+    }
+
+    /// The top of the first line on `page` of the body paragraph at `address`, in points from
+    /// the page's top, none when the viewer lacks the page's text map or the paragraph has no
+    /// line on it that is not turned.
+    pub(crate) fn paragraph_top(&self, page: usize, address: &Address) -> Option<f64> {
+        let paragraph = (self.paragraphs(TextStory::Body).iter())
+            .position(|paragraph| paragraph.address.as_ref() == Some(address))?;
+        self.lines(page)
+            .iter()
+            .find(|line| {
+                line.story == TextStory::Body && line.paragraph == paragraph && line.turn.is_none()
+            })
+            .map(|line| line.top)
+    }
+
+    fn paragraph_text(&self, story: TextStory, paragraph: usize) -> &str {
+        self.paragraphs(story)
+            .get(paragraph)
+            .map_or("", |paragraph| paragraph.text.as_str())
+    }
+
+    /// The whole text of `story`.
+    pub(crate) fn story_range(&self, story: TextStory) -> TextRange {
+        let paragraphs = self.paragraphs(story);
+        let end = paragraphs
+            .len()
+            .checked_sub(1)
+            .map_or_else(StoryOffset::default, |last| StoryOffset {
+                paragraph: last,
+                offset: text_offset(paragraphs.get(last).map_or(0, |p| p.text.len())),
+            });
+        TextRange {
+            story,
+            start: StoryOffset::default(),
+            end,
+        }
+    }
+
+    /// The text of `range` as a copy gives it: each paragraph ends with a line break, the
+    /// paragraphs of the cells of one table row are separated by a tab, and a soft wrap adds
+    /// nothing.
+    pub(crate) fn text(&self, range: TextRange) -> String {
+        let paragraphs = self.paragraphs(range.story);
+        let mut text = String::new();
+        for index in range.start.paragraph..=range.end.paragraph {
+            let Some(paragraph) = paragraphs.get(index) else {
+                break;
+            };
+            if index > range.start.paragraph {
+                text.push(separator(
+                    index.checked_sub(1).and_then(|at| paragraphs.get(at)),
+                    paragraph,
+                ));
+            }
+            let from = if index == range.start.paragraph {
+                range.start.offset as usize
+            } else {
+                0
+            };
+            let to = if index == range.end.paragraph {
+                range.end.offset as usize
+            } else {
+                paragraph.text.len()
+            };
+            text.push_str(paragraph.text.get(from..to).unwrap_or_default());
+        }
+        text
+    }
+}
+
+/// What a copy puts between the paragraph `before` and the paragraph `after`: a tab between
+/// two cells of one table row, and else a line break.
+fn separator(before: Option<&StoryParagraph>, after: &StoryParagraph) -> char {
+    match (before.and_then(|paragraph| paragraph.cell), after.cell) {
+        (Some(a), Some(b)) if a.table == b.table && a.row == b.row && a.column != b.column => '\t',
+        _ => '\n',
+    }
+}
+
+/// A byte offset of a paragraph's text as the text map counts it.
+fn text_offset(offset: usize) -> u32 {
+    u32::try_from(offset).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

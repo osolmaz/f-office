@@ -1039,6 +1039,44 @@ fn a_line_of_multiple_spacing_meets_wraps_over_its_single_line() {
 }
 
 #[test]
+fn top_and_bottom_wrap_band_in_extra_leaves_line_above_in_mode_15_only() {
+    const DOUBLE: &str = r#"<w:pPr><w:spacing w:line="480" w:lineRule="auto"/></w:pPr>"#;
+    const EXACT_20: &str = r#"<w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr>"#;
+    let y_of = |spacing: &str, mode: u32, band: LineWrapBand| {
+        let target = on_base_with(|p| p.with_variant(band));
+        let shape = AnchoredShape {
+            across: ("column", 0),
+            down: ("paragraph", 15 * 12_700),
+            size: (100 * 12_700, 100 * 12_700),
+            wrap: "<wp:wrapTopAndBottom/>",
+            outline: None,
+            text: None,
+        };
+        let body = format!(
+            "<w:p>{spacing}<w:r>{}</w:r><w:r><w:t>x</w:t></w:r></w:p>",
+            shape.drawing()
+        );
+        let pass = pass_with(
+            &body,
+            (NORMAL, Some(mode)),
+            None,
+            Numbering::default(),
+            target,
+        );
+        find(&pass.list, 'x').2
+    };
+    let m15_single = y_of(DOUBLE, 15, LineWrapBand::SingleLine);
+    let m15_whole = y_of(DOUBLE, 15, LineWrapBand::WholeLine);
+    let m14_single = y_of(DOUBLE, 14, LineWrapBand::SingleLine);
+    assert!(m15_whole > m15_single);
+    assert_eq!(m14_single, m15_whole);
+    assert_eq!(
+        y_of(EXACT_20, 15, LineWrapBand::SingleLine),
+        y_of(EXACT_20, 15, LineWrapBand::WholeLine)
+    );
+}
+
+#[test]
 fn clamps_wrapped_body_drawings_to_page_width_and_mode_15_body_bottom() {
     let pt = |n: i64| n * 12_700;
     let place_box = |mode: Option<u32>, across: (&str, i64), down: (&str, i64), w: i64, wrap| {
@@ -1077,4 +1115,202 @@ fn clamps_wrapped_body_drawings_to_page_width_and_mode_15_body_bottom() {
     assert_eq!(x_wide_none, x15);
     assert_eq!(x_wide, 0);
     assert_eq!(x15, Length::from_points(72).unwrap().units());
+}
+
+#[test]
+fn moves_a_later_line_with_an_oversized_word_below_a_wrap() {
+    // A floating square wrap starts at 72 pt from the column edge and is 48 pt tall. Line 1
+    // ("a") fits in the 72 pt narrowed piece; line 2 starts with a 20-character word (100 pt >
+    // 72 pt) that must move below the wrap rather than splitting beside it.
+    let shape = AnchoredShape {
+        across: ("column", 72 * 12_700),
+        down: ("paragraph", 0),
+        size: (396 * 12_700, 48 * 12_700),
+        wrap: r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+        outline: None,
+        text: None,
+    };
+    let long_word = "w".repeat(20);
+    let body = format!(
+        "<w:p><w:r>{}</w:r><w:r><w:t>a {long_word}</w:t></w:r></w:p>",
+        shape.drawing()
+    );
+    let pass = pass_with(
+        &body,
+        (NORMAL, Some(15)),
+        None,
+        Numbering::default(),
+        on_base(),
+    );
+    let (_, _, a_y) = find(&pass.list, 'a');
+    let (_, _, w_y) = find(&pass.list, 'w');
+    // Line 2 moves below the 48 pt box instead of sitting one 10 pt line below line 1.
+    assert!(w_y - a_y >= du(48 * 20), "a_y={a_y} w_y={w_y}");
+}
+
+#[test]
+fn wraps_earlier_paragraphs_around_an_upward_reaching_paragraph_anchor() {
+    // A full-width 60 pt box anchored to paragraph 2 with a -8 pt paragraph-relative vertical
+    // offset reaches upward into paragraph 1 ("a"), pushing paragraph 1 below the box while
+    // keeping the box pinned at its first-pass position.
+    let wide = AnchoredShape {
+        across: ("column", 0),
+        down: ("paragraph", -8 * 12_700),
+        size: (5_943_600, 60 * 12_700),
+        wrap: SQUARE_WRAP,
+        outline: None,
+        text: None,
+    };
+    let body = format!(
+        "<w:p><w:r><w:t>a</w:t></w:r></w:p><w:p><w:r>{}</w:r><w:r><w:t>b</w:t></w:r></w:p>",
+        wide.drawing()
+    );
+    let pass = passes(&body);
+    let top_y = crate::layout::testing::base(1440);
+    let (_, _, a_y) = find(&pass.list, 'a');
+    let (_, _, b_y) = find(&pass.list, 'b');
+    assert!(a_y > top_y + du(50 * 20), "a_y={a_y}");
+    assert!(b_y > a_y, "a_y={a_y} b_y={b_y}");
+    // A narrow left 150 pt box with the same negative offset wraps paragraph 1 beside it on the
+    // right rather than pushing it below.
+    let narrow = AnchoredShape {
+        across: ("column", 0),
+        down: ("paragraph", -8 * 12_700),
+        size: (150 * 12_700, 60 * 12_700),
+        wrap: SQUARE_WRAP,
+        outline: None,
+        text: None,
+    };
+    let side_body = format!(
+        "<w:p><w:r><w:t>a</w:t></w:r></w:p><w:p><w:r>{}</w:r><w:r><w:t>b</w:t></w:r></w:p>",
+        narrow.drawing()
+    );
+    let side = passes(&side_body);
+    let (_, a_x, a_y_side) = find(&side.list, 'a');
+    assert!(a_x > Length::from_points(200).unwrap().units(), "a_x={a_x}");
+    assert_eq!(a_y_side, top_y);
+    // The same upward wrap rule holds inside a table cell (handled in one cell pass+rewind).
+    let cell_body = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="7200" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>a</w:t></w:r></w:p><w:p><w:r>{}</w:r><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        wide.drawing()
+    );
+    let cell = passes(&cell_body);
+    let (_, _, first_y) = find(&cell.list, 'a');
+    let (_, _, second_y) = find(&cell.list, 'b');
+    assert!(first_y > top_y + du(50 * 20), "first_y={first_y}");
+    assert!(second_y > first_y, "first_y={first_y} second_y={second_y}");
+}
+
+#[test]
+fn wraps_earlier_header_paragraphs_around_upward_and_page_anchors_in_mode_15() {
+    use crate::layout::testing::{NORMAL, lay_out_with_header};
+    let narrow = AnchoredShape {
+        across: ("column", 0),
+        down: ("paragraph", -18 * 12_700),
+        size: (48 * 12_700, 45 * 12_700),
+        wrap: SQUARE_WRAP,
+        outline: None,
+        text: None,
+    };
+    let header = format!(
+        "<w:p><w:r><w:t>a</w:t></w:r></w:p><w:p><w:r>{}</w:r><w:r><w:t>b</w:t></w:r></w:p>",
+        narrow.drawing()
+    );
+    let body = "<w:p><w:r><w:t>z</w:t></w:r></w:p>";
+    let m15 = lay_out_with_header(body, NORMAL, Some(15), Some(&header));
+    let m14 = lay_out_with_header(body, NORMAL, Some(14), Some(&header));
+    let margin = Length::from_points(72).unwrap().units();
+    // Mode 15 wraps the earlier header paragraph beside the 48 pt box; mode 14 leaves it at the
+    // margin.
+    assert!(find(&m15, 'a').1 > margin + Length::from_points(40).unwrap().units());
+    assert!(find(&m14, 'a').1 < margin + Length::from_points(5).unwrap().units());
+    // A page-relative wrap anchored on paragraph 2 of a mode-15 header also wraps paragraph 1.
+    let page_box = AnchoredShape {
+        across: ("page", 72 * 12_700),
+        down: ("page", 36 * 12_700),
+        size: (48 * 12_700, 45 * 12_700),
+        wrap: SQUARE_WRAP,
+        outline: None,
+        text: None,
+    };
+    let page_hdr = format!(
+        "<w:p><w:r><w:t>a</w:t></w:r></w:p><w:p><w:r>{}</w:r><w:r><w:t>b</w:t></w:r></w:p>",
+        page_box.drawing()
+    );
+    let m15_page = lay_out_with_header(body, NORMAL, Some(15), Some(&page_hdr));
+    assert!(find(&m15_page, 'a').1 > margin + Length::from_points(40).unwrap().units());
+    // A tall upward wrapTopAndBottom in a mode-15 header pushes paragraph 1 below the box and
+    // expands the header so the body moves down too.
+    let tb = AnchoredShape {
+        across: ("column", 0),
+        down: ("paragraph", -18 * 12_700),
+        size: (48 * 12_700, 54 * 12_700),
+        wrap: "<wp:wrapTopAndBottom/>",
+        outline: None,
+        text: None,
+    };
+    let tb_hdr = format!(
+        "<w:p><w:r><w:t>a</w:t></w:r></w:p><w:p><w:r>{}</w:r><w:r><w:t>b</w:t></w:r></w:p>",
+        tb.drawing()
+    );
+    let m15_tb = lay_out_with_header(body, NORMAL, Some(15), Some(&tb_hdr));
+    assert!(find(&m15_tb, 'z').2 > find(&m15, 'z').2);
+}
+
+#[test]
+fn clears_stacked_square_and_band_wraps_iteratively() {
+    let pt = 12_700;
+    let shape = |y_pt: i64, w_pt: i64, h_pt: i64, wrap: &'static str| AnchoredShape {
+        across: ("column", 0),
+        down: ("paragraph", y_pt * pt),
+        size: (w_pt * pt, h_pt * pt),
+        wrap,
+        outline: None,
+        text: None,
+    };
+    let head = "<w:p><w:r><w:t>H</w:t></w:r></w:p>";
+    // Two stacked full-width wrapSquare boxes push an intervening empty paragraph below both,
+    // placing "N" one line below the second box (157 pt below the anchor paragraph).
+    let stacked_sq = format!(
+        "{head}<w:p><w:r>{}</w:r><w:r>{}</w:r></w:p><w:p/><w:p><w:r><w:t>N</w:t></w:r></w:p>",
+        shape(15, 460, 100, SQUARE_WRAP).drawing(),
+        shape(117, 460, 40, SQUARE_WRAP).drawing(),
+    );
+    let sq_list = passes(&stacked_sq);
+    let (_, _, h_y) = find(&sq_list.list, 'H');
+    let (_, _, n_sq_y) = find(&sq_list.list, 'N');
+    // 1 line of H + 157 pt (both boxes) + 1 empty line > 165 pt below H.
+    assert!(n_sq_y > h_y + du(165 * 20), "h_y={h_y} n_sq_y={n_sq_y}");
+    // Full-width wrapTopAndBottom above full-width wrapSquare produces the same vertical place.
+    let tb_then_sq = format!(
+        "{head}<w:p><w:r>{}</w:r><w:r>{}</w:r></w:p><w:p/><w:p><w:r><w:t>N</w:t></w:r></w:p>",
+        shape(15, 460, 100, "<wp:wrapTopAndBottom/>").drawing(),
+        shape(117, 460, 40, SQUARE_WRAP).drawing(),
+    );
+    let tb_list = passes(&tb_then_sq);
+    assert_eq!(find(&tb_list.list, 'N').2, n_sq_y);
+    // Full-width wrapSquare above narrow left wrapSquare wraps "N" beside the narrow second box.
+    let sq_then_narrow = format!(
+        "{head}<w:p><w:r>{}</w:r><w:r>{}</w:r></w:p><w:p><w:r><w:t>N</w:t></w:r></w:p>",
+        shape(15, 460, 100, SQUARE_WRAP).drawing(),
+        shape(117, 180, 80, SQUARE_WRAP).drawing(),
+    );
+    let narrow_list = passes(&sq_then_narrow);
+    let (_, n_x, _) = find(&narrow_list.list, 'N');
+    let margin = Length::from_points(72).unwrap().units();
+    assert!(n_x > margin + Length::from_points(170).unwrap().units());
+    // Space before on "N" is preserved below the final cleared wrap of a stacked chain.
+    let with_before = format!(
+        "{head}<w:p><w:r>{}</w:r><w:r>{}</w:r></w:p><w:p><w:pPr><w:spacing w:before=\"240\"/></w:pPr><w:r><w:t>N</w:t></w:r></w:p>",
+        shape(15, 460, 100, SQUARE_WRAP).drawing(),
+        shape(117, 460, 40, SQUARE_WRAP).drawing(),
+    );
+    let no_before = format!(
+        "{head}<w:p><w:r>{}</w:r><w:r>{}</w:r></w:p><w:p><w:r><w:t>N</w:t></w:r></w:p>",
+        shape(15, 460, 100, SQUARE_WRAP).drawing(),
+        shape(117, 460, 40, SQUARE_WRAP).drawing(),
+    );
+    let y_with = find(&passes(&with_before).list, 'N').2;
+    let y_without = find(&passes(&no_before).list, 'N').2;
+    assert_eq!(y_with - y_without, du(240));
 }

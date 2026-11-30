@@ -11,6 +11,7 @@ pub struct Tabs {
     default: Length,
     hanging: Option<Length>,
     indent_after_custom: bool,
+    truncates_negative_default: bool,
 }
 
 impl Tabs {
@@ -27,6 +28,7 @@ impl Tabs {
             default,
             hanging,
             indent_after_custom: false,
+            truncates_negative_default: false,
         }
     }
 
@@ -74,12 +76,31 @@ impl Tabs {
         self
     }
 
+    /// Truncates `from / step` toward zero without adding 1 when `from < 0` (mode 15+), so
+    /// exact negative multiples of the default tab step yield zero advance.
+    #[must_use]
+    pub(crate) const fn with_truncated_negative_default_tabs(mut self) -> Self {
+        self.truncates_negative_default = true;
+        self
+    }
+
+    /// Shifts the hanging-indent tab stop by `delta` when a left wrap moves a hanging-indent
+    /// first line past its wrap edge in compatibility modes below 15.
+    pub(crate) fn shift_hanging(&mut self, delta: Length) {
+        if let Some(hanging) = &mut self.hanging {
+            *hanging += delta;
+        }
+    }
+
     fn default_after(&self, from: Length) -> TabStop {
-        // The count of whole default steps up to `from`, rounded down; the stop is the next one.
         let step = self.default.max(Length::from_units(1));
-        let steps = from.units().div_euclid(step.units());
+        let steps = if self.truncates_negative_default && from < Length::ZERO {
+            from.units() / step.units()
+        } else {
+            from.units().div_euclid(step.units()) + 1
+        };
         TabStop {
-            position: step * (steps + 1),
+            position: step * steps,
             kind: TabKind::Left,
             leader: None,
         }
@@ -147,5 +168,29 @@ mod tests {
         assert_eq!((stop_at.position.units(), is_default), (250, true));
         let (stop_at, is_default) = next(&tabs(&[], 400), 220);
         assert_eq!((stop_at.position.units(), is_default), (300, false));
+    }
+
+    #[test]
+    fn mode_15_truncates_negative_default_tab_steps_toward_zero() {
+        let legacy = Tabs::new([], Length::from_units(720), None);
+        let modern = legacy.clone().with_truncated_negative_default_tabs();
+        // Exact negative multiples advance by one step before mode 15 and by zero in mode 15+.
+        for (from, want_legacy, want_modern) in [
+            (-1440, -720, -1440),
+            (-1280, -720, -720),
+            (-720, 0, -720),
+            (-667, 0, 0),
+            (0, 720, 720),
+            (720, 1440, 1440),
+        ] {
+            let from = Length::from_units(from);
+            assert_eq!(
+                (
+                    legacy.next(from).position.units(),
+                    modern.next(from).position.units(),
+                ),
+                (want_legacy, want_modern),
+            );
+        }
     }
 }

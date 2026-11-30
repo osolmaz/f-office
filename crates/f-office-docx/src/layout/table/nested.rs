@@ -118,7 +118,8 @@ impl Layout<'_> {
         if !keeps_lines(&cells) {
             return false;
         }
-        let end = self.first_part(slots, &cells, top);
+        let min_end = (top + Self::minimum(shape, index)).min(limits.0);
+        let end = self.first_part(slots, &cells, (top, min_end));
         self.move_to(end);
         let mut bounds = self.order_records(records, &cells, &spans).into_iter();
         self.end_part(holder, bounds.next().unwrap_or(records));
@@ -147,8 +148,18 @@ impl Layout<'_> {
     /// Ends the part of a row that splits in the part of the cell that is being filled: a
     /// cell that stays whole takes its vertical alignment there, and the cells get their
     /// borders. Gives the bottom of the part.
-    fn first_part(&mut self, slots: &[Slot], cells: &[SplitCell], top: Length) -> Length {
-        let end = cells.iter().map(|cell| cell.end).max().unwrap_or(top);
+    fn first_part(
+        &mut self,
+        slots: &[Slot],
+        cells: &[SplitCell],
+        (top, min_end): (Length, Length),
+    ) -> Length {
+        let end = cells
+            .iter()
+            .map(|cell| cell.end)
+            .max()
+            .unwrap_or(top)
+            .max(min_end);
         for (slot, cell) in slots.iter().zip(cells) {
             if let Some((range, bottom)) = cell.page_part.clone() {
                 let shift = align(slot.align(), end - bottom);
