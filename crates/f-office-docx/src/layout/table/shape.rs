@@ -1421,12 +1421,15 @@ impl<'t> TableGrid<'t> {
     }
 
     /// The margins of a cell of a row, with the row's margins over the table's and the
-    /// cell's over them. A top or bottom side that none of them sets is 0, and a left or right
-    /// one the target's default side margin ([`TableRules::unset_side_margin`]), else 0.
+    /// cell's over them. A top or bottom side that none of them sets is 0; a left or right
+    /// side takes the target's default side margin ([`TableRules::unset_side_margin`]) only
+    /// when the table has no defined table style, else 0.
     fn own_margins(&self, row: usize, cell: &Cell) -> Sides<Length> {
         let mut margins = self.row_margins(row);
         margins.apply(&cell.margins);
-        let unset_side = self.table_rules.unset_side_margin();
+        let unset_side = (!self.style.resolved)
+            .then(|| self.table_rules.unset_side_margin())
+            .flatten();
         let length = |m: Option<Length>| m.unwrap_or(Length::ZERO);
         Sides {
             top: length(margins.top),

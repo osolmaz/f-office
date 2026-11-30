@@ -105,3 +105,34 @@ fn a_side_margin_that_nothing_sets_takes_the_default_where_the_target_gives_one(
         }
     }
 }
+
+#[test]
+fn a_defined_table_style_leaves_unset_side_margins_at_zero_under_default_sides() {
+    use crate::quirks::{TableIndent, UnsetCellMargins};
+    // With a defined table style (even bare, with no properties), unset left and right cell
+    // margins stay at 0 rather than taking the 10-twip unstyled default.
+    let styles = r#"<w:style w:type="table" w:styleId="Bare"><w:name w:val="Bare"/></w:style>"#;
+    let props = r#"<w:tblStyle w:val="Bare"/><w:tblLayout w:type="fixed"/>"#;
+    let right = r#"<w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:t>m</w:t></w:r></w:p>"#;
+    let cell = p("n") + right;
+    let body = table(props, &[4000], &[("", &[&cell])]);
+    let target = on_base_with(|p| {
+        p.with_variant(CellTextRoom::CombinedBorderMinimum)
+            .with_variant(TableIndent::ExplicitTextStart)
+            .with_variant(UnsetCellMargins::DefaultSides)
+    });
+    let pass = pass_with(
+        &body,
+        (styles, Some(15)),
+        None,
+        Numbering::default(),
+        target,
+    );
+    let left = find_all(&pass.list, 'n')[0].1;
+    let right = find_all(&pass.list, 'm')[0].1;
+    assert_eq!(x_du(left), du(1440));
+    assert_eq!(
+        right - left,
+        (4000 - 100) * f_office_units::Length::UNITS_PER_TWIP
+    );
+}

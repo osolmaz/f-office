@@ -14,6 +14,7 @@ import {
   type FOfficeDocsElement,
   type FontSource,
   type HighlightItem,
+  type OpenProgress,
   type ZoomSetting,
 } from "@f-office/docs";
 import type { MenuRequest, View, ViewerFiles } from "@f-office/docs/chrome";
@@ -31,6 +32,8 @@ export type FOfficeDocsProps = {
   target?: string | null;
   /** Built-in shadow DOM bar mode (`"none"` by default for headless embedding). */
   chrome?: DocsChrome;
+  /** Show the built-in floating outline toggle button (`false` by default when `chrome="none"`, `true` when `chrome="full"`). */
+  outlineButton?: boolean;
   /** Read-only mode (`true` by default). */
   readOnly?: boolean;
   /** Outline panel open state. */
@@ -44,6 +47,8 @@ export type FOfficeDocsProps = {
   className?: string;
   style?: CSSProperties;
   onOpen?: (detail: DocsEvents["open"]) => void;
+  onPagesChange?: (detail: DocsEvents["pageschange"]) => void;
+  onProgress?: (progress: OpenProgress) => void;
   onViewChange?: (view: View) => void;
   onPageChange?: (detail: DocsEvents["pagechange"]) => void;
   onOutlineChange?: (detail: DocsEvents["outlinechange"]) => void;
@@ -76,6 +81,7 @@ export function FOfficeDocs({
   zoom,
   target,
   chrome = "none",
+  outlineButton,
   readOnly = true,
   outlineOpen,
   fontSource,
@@ -84,6 +90,8 @@ export function FOfficeDocs({
   className,
   style,
   onOpen,
+  onPagesChange,
+  onProgress,
   onViewChange,
   onPageChange,
   onOutlineChange,
@@ -96,6 +104,12 @@ export function FOfficeDocs({
 
   const handleOpen = useEffectEvent((event: Event) => {
     onOpen?.((event as CustomEvent<DocsEvents["open"]>).detail);
+  });
+  const handlePagesChange = useEffectEvent((event: Event) => {
+    onPagesChange?.((event as CustomEvent<DocsEvents["pageschange"]>).detail);
+  });
+  const handleProgress = useEffectEvent((event: Event) => {
+    onProgress?.((event as CustomEvent<DocsEvents["progress"]>).detail);
   });
   const handleViewChange = useEffectEvent((event: Event) => {
     onViewChange?.((event as CustomEvent<DocsEvents["viewchange"]>).detail);
@@ -121,6 +135,14 @@ export function FOfficeDocs({
   const handleError = useEffectEvent((event: Event) => {
     onError?.((event as CustomEvent<DocsEvents["error"]>).detail);
   });
+  const applyPostOpen = useEffectEvent((el: FOfficeDocsElement) => {
+    if (outlineOpen !== undefined) {
+      el.outlineOpen = outlineOpen;
+    }
+    if (highlights !== undefined) {
+      el.setDocsHighlights(highlights);
+    }
+  });
 
   // React 19 callback ref with cleanup forwarding to caller's ref (zero extra state render).
   const attachRef = useCallback(
@@ -143,6 +165,8 @@ export function FOfficeDocs({
     const el = elementRef.current;
     if (!el) return;
     el.addEventListener("open", handleOpen);
+    el.addEventListener("pageschange", handlePagesChange);
+    el.addEventListener("progress", handleProgress);
     el.addEventListener("viewchange", handleViewChange);
     el.addEventListener("pagechange", handlePageChange);
     el.addEventListener("outlinechange", handleOutlineChange);
@@ -151,6 +175,8 @@ export function FOfficeDocs({
     el.addEventListener("error", handleError);
     return () => {
       el.removeEventListener("open", handleOpen);
+      el.removeEventListener("pageschange", handlePagesChange);
+      el.removeEventListener("progress", handleProgress);
       el.removeEventListener("viewchange", handleViewChange);
       el.removeEventListener("pagechange", handlePageChange);
       el.removeEventListener("outlinechange", handleOutlineChange);
@@ -186,20 +212,29 @@ export function FOfficeDocs({
 
   useEffect(() => {
     const el = elementRef.current;
-    if (!el || zoom === undefined) return;
-    el.applyZoomSetting(zoom);
-  }, [zoom]);
-
-  useEffect(() => {
-    const el = elementRef.current;
     if (!el || highlights === undefined) return;
     el.setDocsHighlights(highlights);
   }, [highlights]);
 
   useEffect(() => {
     const el = elementRef.current;
-    if (!el || !source) return;
-    void el.openSource(source, name).catch(() => undefined);
+    if (!el) return;
+    if (!source) {
+      void el.close().catch(() => undefined);
+      return;
+    }
+    let cancelled = false;
+    void el
+      .openSource(source, name)
+      .then(() => {
+        if (!cancelled) {
+          applyPostOpen(el);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [source, name]);
 
   return (
@@ -207,6 +242,10 @@ export function FOfficeDocs({
       ref={attachRef}
       chrome={chrome}
       read-only={readOnly ? "true" : "false"}
+      {...(zoom !== undefined ? { zoom: String(zoom) } : {})}
+      {...(outlineButton !== undefined
+        ? { "outline-button": outlineButton ? "true" : "false" }
+        : {})}
       {...(target ? { target } : {})}
       {...(moduleUrls?.module ? { module: moduleUrls.module } : {})}
       {...(moduleUrls?.wasm ? { wasm: moduleUrls.wasm } : {})}

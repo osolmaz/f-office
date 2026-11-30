@@ -1,6 +1,6 @@
 {
   "name": "@f-office/docs-react",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "React 19 components and composable Google Docs-style UI for F-Office Docs (<FOfficeDocs />, <DocsProvider>, <DocsApp />).",
   "license": "Apache-2.0",
   "type": "module",
@@ -42,7 +42,7 @@
     "NOTICE"
   ],
   "dependencies": {
-    "@f-office/docs": "^0.2.2",
+    "@f-office/docs": "^0.2.3",
     "clsx": "^2.1.1",
     "lucide-react": "^1.61.0",
     "radix-ui": "^1.8.1",
@@ -59,7 +59,7 @@
     "format": "prettier --check .",
     "test": "vitest run",
     "coverage": "vitest run --coverage",
-    "check": "pnpm format && pnpm lint && pnpm typecheck && pnpm test && pnpm coverage && pnpm build"
+    "check": "pnpm format && pnpm lint && pnpm typecheck && pnpm build && pnpm test && pnpm coverage"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

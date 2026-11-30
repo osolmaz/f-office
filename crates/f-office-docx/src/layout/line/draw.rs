@@ -219,7 +219,7 @@ impl Layout<'_> {
                     &self.device,
                     (x, placed.advance, size, stretch),
                     (
-                        glyph.ch,
+                        (glyph.ch, self.writer_char(&glyph)),
                         glyph.side,
                         starts,
                         glyph.written,
@@ -471,7 +471,7 @@ impl Layout<'_> {
                         .and_then(|next| next.as_ref())
                         .is_some_and(|next| next.face != glyph.face);
                     (
-                        self.device.writer_char(glyph.ch),
+                        self.writer_char(glyph),
                         self.device.writer_side(glyph.side),
                         face_change || self.starts_text(glyph, from),
                     )
@@ -529,7 +529,7 @@ impl Layout<'_> {
                         let (size, _, _) = self.face_numbers(&glyph);
                         let facts = ObjectGlyph {
                             face: glyph.face,
-                            ch: self.device.writer_char(glyph.ch),
+                            ch: self.writer_char(&glyph),
                             side: self.device.writer_side(glyph.side),
                             right_to_left,
                             text_start: self.starts_text(&glyph, origin.text_from),
@@ -611,6 +611,24 @@ impl Layout<'_> {
     /// Whether the writer starts a text object at `glyph`, where `starts` says that the glyph
     /// starts a run of the document or of the line and `glyph_run` a run of the line's glyphs;
     /// `steps` records why.
+    /// The character that `TextObjects` reads for `glyph`: in a run with an active character
+    /// border (`w:rPr/w:bdr` visible or `w:frame="1"`), Word writes each space as its own text
+    /// object, like a no-break space.
+    fn writer_char(&self, glyph: &crate::text::Glyph) -> char {
+        let ch = self.device.writer_char(glyph.ch);
+        if ch == ' '
+            && self
+                .shaper
+                .faces()
+                .get(glyph.face)
+                .is_some_and(|face| face.border == crate::text::RunBorder::Active)
+        {
+            '\u{a0}'
+        } else {
+            ch
+        }
+    }
+
     fn starts_object(
         &self,
         objects: &mut crate::grid::TextObjects,
@@ -619,7 +637,7 @@ impl Layout<'_> {
         (starts, glyph_run): (bool, bool),
     ) -> bool {
         let started = objects.starts(
-            self.device.writer_char(glyph.ch),
+            self.writer_char(glyph),
             self.device.writer_side(glyph.side),
             starts,
         );
@@ -2266,7 +2284,13 @@ impl EdgeGlyphs {
         &mut self,
         device: &Device,
         (x, advance, size, stretch): (Length, Length, Length, Length),
-        (ch, glyph_side, starts, written, spacing): (char, FontSide, bool, Option<u16>, Length),
+        ((ch, writer_ch), glyph_side, starts, written, spacing): (
+            (char, char),
+            FontSide,
+            bool,
+            Option<u16>,
+            Length,
+        ),
         (index, from_right, per_glyph): (usize, Option<Length>, bool),
         run: Option<&mut RunBuilder>,
     ) -> Option<Length> {
@@ -2297,11 +2321,10 @@ impl EdgeGlyphs {
             place + self.end_move(device, numbers, last, place - x)
         } + self.shift;
         self.tabs.glyph(place, (x, advance), ch == ' ');
-        if self.objects.starts(
-            device.writer_char(ch),
-            device.writer_side(glyph_side),
-            starts,
-        ) {
+        if self
+            .objects
+            .starts(writer_ch, device.writer_side(glyph_side), starts)
+        {
             self.finish(run);
         }
         if per_glyph {
@@ -3011,6 +3034,7 @@ mod tests {
             spacing: Length::ZERO,
             kerning: Length::ZERO,
             auto_space: Length::ZERO,
+            trailing_auto_space: Length::ZERO,
             counted: Length::ZERO,
             written: None,
             part: false,
@@ -3022,6 +3046,7 @@ mod tests {
             side: crate::text::FontSide::Open,
             place: crate::text::TextPlace::default(),
             sizing: crate::text::LineSizing::ByFace,
+            punctuation_half: crate::text::PunctuationHalf::Open,
         }
     }
 

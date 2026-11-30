@@ -205,6 +205,21 @@ impl ModeRules {
         self.holds_from(params::COMPRESSING_MODE)
     }
 
+    /// Whether a line under `compressPunctuation` trims the trailing blank right half of an
+    /// unsplit full-width closing punctuation mark at line end (before
+    /// `TRAILING_PUNCTUATION_TRIM_MODE`).
+    #[must_use]
+    pub fn trims_trailing_closing_punctuation(self) -> bool {
+        !self.holds_from(params::TRAILING_PUNCTUATION_TRIM_MODE)
+    }
+
+    /// Whether hanging punctuation (`w:overflowPunct`) applies to all paragraph alignments rather
+    /// than justified paragraphs alone (before `HANGING_PUNCTUATION_JUSTIFIED_MODE`).
+    #[must_use]
+    pub fn hangs_punctuation_on_all_alignments(self) -> bool {
+        !self.holds_from(params::HANGING_PUNCTUATION_JUSTIFIED_MODE)
+    }
+
     /// Whether the stretched spaces of a filled justified line take the shares that the quirk
     /// `StretchedSpaceShare` says (`WIDTH_SHARE_MODE`). In an earlier mode, each takes the same
     /// share.

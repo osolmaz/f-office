@@ -139,6 +139,30 @@ export type MenuRequest = {
   selected: boolean;
 };
 
+/** Stage of progressive document opening reported via `"progress"` events. */
+export type OpenProgressStage =
+  | "engine"
+  | "scan"
+  | "fonts"
+  | "layout"
+  | "render";
+
+/** Structured progress snapshot emitted while opening and incrementally paginating a document. */
+export type OpenProgress = {
+  /** Current active stage. */
+  stage: OpenProgressStage;
+  /** Completed units in `stage` (bytes for engine, files/families for fonts, blocks for layout). */
+  loaded?: number;
+  /** Total units in `stage` when known (`undefined` if indeterminate). */
+  total?: number;
+  /** Overall 0..1 progress estimate, or `null` when indeterminate. */
+  fraction: number | null;
+  /** Number of pages currently ready to display (grows during incremental pagination). */
+  pagesReady: number;
+  /** Whether full-document layout has finished (`false` while remaining pages stream). */
+  complete: boolean;
+};
+
 /** What the engine says of a document that it opened. */
 export const openedSchema = z.object({
   pageCount: z.number().int(),
@@ -146,8 +170,25 @@ export const openedSchema = z.object({
   zoomSteps: z.array(z.number()),
   /** The smallest zoom, below the first step, which a fitted zoom and a pinch reach. */
   smallestZoom: z.number(),
+  /** Whether full-document pagination finished already (false while Pages 2..N stream). */
+  complete: z.boolean().default(true),
+  blocksDone: z.number().int().optional(),
+  blocksTotal: z.number().int().optional(),
+  pass: z.number().int().optional(),
 });
 export type Opened = z.infer<typeof openedSchema>;
+
+/** Incremental layout slice result returned by `Session.stepLayout` / `Session.finishLayout`. */
+export const layoutStepSchema = z.object({
+  pageCount: z.number().int(),
+  outline: z.array(outlineEntrySchema),
+  invalidatedPages: z.array(z.number().int()),
+  complete: z.boolean(),
+  blocksDone: z.number().int(),
+  blocksTotal: z.number().int(),
+  pass: z.number().int(),
+});
+export type LayoutStep = z.infer<typeof layoutStepSchema>;
 
 /** A point of the viewport in CSS pixels, around which a zoom keeps the document still. */
 export type Anchor = readonly [number, number];
@@ -186,13 +227,19 @@ export const handledSchema = z.object({
 export type ToWorker =
   | {
       kind: "init";
+      reqId?: number;
       module: string;
       wasm: string | null;
       dictionaries: string;
     }
-  | { kind: "needs"; docx: ArrayBuffer | Blob; target: string | null }
-  | { kind: "open"; fonts: ArrayBuffer[] }
-  | { kind: "close" }
+  | {
+      kind: "needs";
+      reqId?: number;
+      docx: ArrayBuffer | Blob;
+      target: string | null;
+    }
+  | { kind: "open"; reqId?: number; fonts: ArrayBuffer[] }
+  | { kind: "close"; reqId?: number }
   | { kind: "resize"; width: number; height: number; ratio: number }
   | { kind: "scroll"; left: number; top: number }
   | { kind: "page"; index: number }
@@ -215,7 +262,7 @@ export type ToWorker =
   | { kind: "find"; query: string }
   | { kind: "find-step"; forward: boolean }
   | { kind: "read"; page: number }
-  | { kind: "pdf" }
+  | { kind: "pdf"; reqId?: number }
   | { kind: "print-copies"; pages: number; limit?: number }
   | { kind: "highlights"; items: readonly HighlightItem[] }
   | { kind: "clear-highlights"; highlightKind?: string }
@@ -228,10 +275,15 @@ export type ToWorker =
 
 /** A message from the worker to the element. */
 export type FromWorker =
-  | { kind: "ready" }
-  | { kind: "needs"; needs: FontNeed[] }
-  | ({ kind: "opened"; fontsSkipped: number; memoryBytes?: number } & Opened)
-  | { kind: "closed"; memoryBytes: number }
+  | { kind: "ready"; reqId?: number }
+  | { kind: "needs"; reqId?: number; needs: FontNeed[] }
+  | ({
+      kind: "opened";
+      reqId?: number;
+      fontsSkipped: number;
+      memoryBytes?: number;
+    } & Opened)
+  | { kind: "closed"; reqId?: number; memoryBytes: number }
   | { kind: "frame"; frame: Frame }
   | { kind: "selected"; text: string }
   | { kind: "over-text"; over: boolean; link: Link | null }
@@ -241,7 +293,7 @@ export type FromWorker =
       paragraphs: ReadingParagraph[];
       links: PageLink[];
     }
-  | { kind: "pdf"; bytes: ArrayBuffer }
+  | { kind: "pdf"; reqId?: number; bytes: ArrayBuffer }
   | {
       kind: "print-copy";
       page: number;
@@ -259,7 +311,18 @@ export type FromWorker =
       pixels?: ArrayBuffer;
       bitmap?: ImageBitmap;
     }
-  | { kind: "error"; message: string };
+  | { kind: "progress"; progress: OpenProgress }
+  | {
+      kind: "pages-updated";
+      pageCount: number;
+      outline: OutlineEntry[];
+      invalidatedPages: number[];
+      complete: boolean;
+      blocksDone: number;
+      blocksTotal: number;
+      pass: number;
+    }
+  | { kind: "error"; reqId?: number; message: string };
 
 /** The message of an error, whatever was thrown. */
 export function reason(error: unknown): string {

@@ -73,6 +73,7 @@ pub struct Session {
     renderer: Renderer,
     words: Words,
     progressive_draft: bool,
+    staged: Option<f_office::PreparedDocument>,
     open: Option<Open>,
 }
 
@@ -80,6 +81,7 @@ pub struct Session {
 struct Open {
     document: Document,
     viewer: Viewer,
+    continuation: Option<f_office::LayoutContinuation>,
 }
 
 impl Session {
@@ -174,13 +176,171 @@ impl Session {
         Ok(self.finish_open(document))
     }
 
+    /// Opens and parses `docx` once, stages it on the session for [`Session::begin_open_staged`],
+    /// and returns its font needs as JSON without running a dummy full-document layout pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no target has the ID or the file cannot be opened.
+    pub fn stage_docx(&mut self, docx: &[u8], target: Option<&str>) -> Result<String, Error> {
+        let prepared = f_office::PreparedDocument::open(docx, &options(target)?)
+            .map_err(crate::Error::Docx)?;
+        Ok(self.store_staged(prepared))
+    }
+
+    /// Opens and parses a random-access DOCX `source` once, stages it on the session for
+    /// [`Session::begin_open_staged`], and returns its font needs as JSON without running a dummy
+    /// full-document layout pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no target has the ID or the source cannot be opened.
+    pub fn stage_source(
+        &mut self,
+        source: Arc<dyn RandomAccessRead>,
+        target: Option<&str>,
+    ) -> Result<String, Error> {
+        let prepared = f_office::PreparedDocument::open_source(source, &options(target)?)
+            .map_err(crate::Error::Docx)?;
+        Ok(self.store_staged(prepared))
+    }
+
+    fn store_staged(&mut self, prepared: f_office::PreparedDocument) -> String {
+        let needs: Vec<Value> = prepared
+            .font_needs()
+            .into_iter()
+            .map(|(family, tried)| json!({ "family": family, "tried": tried }))
+            .collect();
+        self.staged = Some(prepared);
+        Value::Array(needs).to_string()
+    }
+
+    /// Begins opening the previously staged document incrementally, laying out Page 1 first and
+    /// returning initial metadata with `complete`, `blocksDone`, `blocksTotal`, and `pass`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no document is staged or opening fails.
+    pub fn begin_open_staged(&mut self) -> Result<String, Error> {
+        let prepared = self.staged.take().ok_or(Error::NotOpen)?;
+        let (document, continuation, progress) = self.renderer.begin_open_prepared(prepared)?;
+        Ok(self.finish_open_with(document, continuation, Some(&progress)))
+    }
+
+    /// Advances incremental layout by up to `max_blocks` body blocks, syncing newly completed
+    /// pages and outline updates into the viewer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no document is open or layout fails.
+    pub fn step_layout(&mut self, max_blocks: usize) -> Result<String, Error> {
+        let open = self.open.as_mut().ok_or(Error::NotOpen)?;
+        let Some(mut continuation) = open.continuation.take() else {
+            let page_count = open.document.page_count();
+            let outline: Vec<Value> = open.viewer.outline().iter().map(outline_entry).collect();
+            return Ok(json!({
+                "pageCount": page_count,
+                "outline": outline,
+                "invalidatedPages": [],
+                "complete": true,
+                "blocksDone": page_count,
+                "blocksTotal": page_count,
+                "pass": 1,
+            })
+            .to_string());
+        };
+        let progress =
+            self.renderer
+                .step_document(&mut open.document, &mut continuation, None, max_blocks)?;
+        if !progress.complete {
+            open.continuation = Some(continuation);
+        }
+        Ok(Self::sync_after_step(open, &progress))
+    }
+
+    /// Fast-forwards any remaining incremental layout slices on the open document to completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no document is open or layout fails.
+    pub fn finish_layout(&mut self) -> Result<String, Error> {
+        let open = self.open.as_mut().ok_or(Error::NotOpen)?;
+        let Some(continuation) = open.continuation.take() else {
+            let page_count = open.document.page_count();
+            let outline: Vec<Value> = open.viewer.outline().iter().map(outline_entry).collect();
+            return Ok(json!({
+                "pageCount": page_count,
+                "outline": outline,
+                "invalidatedPages": [],
+                "complete": true,
+                "blocksDone": page_count,
+                "blocksTotal": page_count,
+                "pass": 1,
+            })
+            .to_string());
+        };
+        let progress = self
+            .renderer
+            .finish_document(&mut open.document, continuation)?;
+        Ok(Self::sync_after_step(open, &progress))
+    }
+
+    fn ensure_layout_complete(&mut self) -> Result<(), Error> {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.continuation.is_some())
+        {
+            let _ = self.finish_layout()?;
+        }
+        Ok(())
+    }
+
+    fn sync_after_step(open: &mut Open, progress: &f_office::LayoutProgress) -> String {
+        let outline = open.document.outline();
+        let outline_json: Vec<Value> = outline.iter().map(outline_entry).collect();
+        open.viewer.sync_pages(
+            open.document.page_points(),
+            outline,
+            &progress.invalidated_pages,
+        );
+        for story in TextStory::RUNNING {
+            open.viewer
+                .set_story_text(story, open.document.story_text(story));
+        }
+        json!({
+            "pageCount": progress.page_count,
+            "outline": outline_json,
+            "invalidatedPages": progress.invalidated_pages,
+            "complete": progress.complete,
+            "blocksDone": progress.blocks_done,
+            "blocksTotal": progress.blocks_total,
+            "pass": progress.pass,
+        })
+        .to_string()
+    }
+
     fn finish_open(&mut self, document: Document) -> String {
+        self.finish_open_with(document, None, None)
+    }
+
+    fn finish_open_with(
+        &mut self,
+        document: Document,
+        continuation: Option<f_office::LayoutContinuation>,
+        progress: Option<&f_office::LayoutProgress>,
+    ) -> String {
         let outline = document.outline();
+        let page_count = document.page_count();
         let facts = json!({
-            "pageCount": document.page_count(),
+            "pageCount": page_count,
             "outline": outline.iter().map(outline_entry).collect::<Vec<_>>(),
             "zoomSteps": STEPS,
             "smallestZoom": SMALLEST,
+            "complete": progress.is_none_or(|p| p.complete),
+            "blocksDone": progress.map_or(page_count as usize, |p| p.blocks_done),
+            "blocksTotal": progress.map_or(page_count as usize, |p| p.blocks_total),
+            "pass": progress.map_or(1, |p| p.pass),
         });
         let mut viewer = Viewer::new(document.page_points(), outline);
         viewer.set_progressive_draft(self.progressive_draft);
@@ -188,7 +348,11 @@ impl Session {
         for story in TextStory::RUNNING {
             viewer.set_story_text(story, document.story_text(story));
         }
-        self.open = Some(Open { document, viewer });
+        self.open = Some(Open {
+            document,
+            viewer,
+            continuation,
+        });
         facts.to_string()
     }
 
@@ -218,6 +382,12 @@ impl Session {
     ///
     /// Returns an error when no document is open.
     pub fn go_to_page(&mut self, page: usize) -> Result<(), Error> {
+        let need_more = self.open.as_ref().is_some_and(|open| {
+            open.continuation.is_some() && page >= open.document.page_count() as usize
+        });
+        if need_more {
+            self.ensure_layout_complete()?;
+        }
         self.viewer()?.go_to_page(page);
         Ok(())
     }
@@ -424,6 +594,7 @@ impl Session {
     ///
     /// Returns an error when no document is open.
     pub fn find(&mut self, query: &str) -> Result<usize, Error> {
+        self.ensure_layout_complete()?;
         let open = self.open.as_mut().ok_or(Error::NotOpen)?;
         let pages = (0..open.document.page_count()).filter_map(|page| usize::try_from(page).ok());
         open.give_text(pages);

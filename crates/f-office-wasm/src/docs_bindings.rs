@@ -88,6 +88,76 @@ impl JsSession {
         self.0.add_dictionaries(blob).map_err(js)
     }
 
+    /// Opens and parses `docx` once, stages it on the session for [`JsSession::begin_open_staged`],
+    /// and returns its font needs as JSON without running a dummy layout pass.
+    ///
+    /// # Errors
+    ///
+    /// Throws when no target has the ID or the file cannot be opened.
+    #[wasm_bindgen(js_name = stageDocx)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "wasm-bindgen gives an optional JavaScript string only as an owned String"
+    )]
+    pub fn stage_docx(&mut self, docx: &[u8], target: Option<String>) -> Result<String, JsError> {
+        self.0.stage_docx(docx, target.as_deref()).map_err(js)
+    }
+
+    /// Opens and parses a random-access DOCX source once, stages it on the session for
+    /// [`JsSession::begin_open_staged`], and returns its font needs as JSON without running a
+    /// dummy layout pass.
+    ///
+    /// # Errors
+    ///
+    /// Throws when `byteLength` is invalid, no target has the ID, or the source cannot be opened.
+    #[wasm_bindgen(js_name = stageSource)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "wasm-bindgen passes JS closures and optional strings by value"
+    )]
+    pub fn stage_source(
+        &mut self,
+        byte_length: f64,
+        read_at: Function,
+        target: Option<String>,
+    ) -> Result<String, JsError> {
+        let len = js_byte_length(byte_length)?;
+        let source = Arc::new(JsRandomAccessSource::new(len, read_at));
+        self.0.stage_source(source, target.as_deref()).map_err(js)
+    }
+
+    /// Begins opening the previously staged document incrementally, laying out Page 1 first.
+    ///
+    /// # Errors
+    ///
+    /// Throws when no document is staged or opening fails.
+    #[wasm_bindgen(js_name = beginOpenStaged)]
+    pub fn begin_open_staged(&mut self) -> Result<String, JsError> {
+        self.0.begin_open_staged().map_err(js)
+    }
+
+    /// Advances incremental layout by up to `maxBlocks` body blocks and returns updated page
+    /// count, outline, invalidated pages, and completion progress as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Throws when no document is open or layout fails.
+    #[wasm_bindgen(js_name = stepLayout)]
+    pub fn step_layout(&mut self, max_blocks: u32) -> Result<String, JsError> {
+        let blocks = usize::try_from(max_blocks).unwrap_or(usize::MAX);
+        self.0.step_layout(blocks).map_err(js)
+    }
+
+    /// Fast-forwards any remaining incremental layout slices to completion.
+    ///
+    /// # Errors
+    ///
+    /// Throws when no document is open or layout fails.
+    #[wasm_bindgen(js_name = finishLayout)]
+    pub fn finish_layout(&mut self) -> Result<String, JsError> {
+        self.0.finish_layout().map_err(js)
+    }
+
     /// Opens `docx` for `target`, and returns its page count and outline as JSON
     /// ([`Session::open`]).
     ///

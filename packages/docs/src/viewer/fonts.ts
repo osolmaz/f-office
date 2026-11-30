@@ -5,7 +5,10 @@ import type { FontNeed } from "./protocol.ts";
  * Gives the font files for the fonts that a document needs: for each need, the files of the
  * first family that it has, in the order of the folder's files.
  */
-export type FontSource = (needs: readonly FontNeed[]) => Promise<ArrayBuffer[]>;
+export type FontSource = (
+  needs: readonly FontNeed[],
+  onProgress?: (loaded: number, total: number) => void,
+) => Promise<ArrayBuffer[]>;
 
 /**
  * The fonts that the viewer draws with: the open fonts of the font folder, with the folder's
@@ -102,6 +105,31 @@ function fileUrl(name: string, base: URL): URL {
 export type FontFile = { name: string; data: ArrayBuffer };
 
 /**
+ * Transfer-safe async cache of `ArrayBuffer[]` entries: deduplicates concurrent loads per key,
+ * evicts rejected loads so transient errors can retry, and returns fresh `.slice(0)` copies so
+ * transferring buffers to a Web Worker never empties the cache.
+ */
+export function createBufferCache<K>(): {
+  get: (key: K, load: () => Promise<ArrayBuffer[]>) => Promise<ArrayBuffer[]>;
+} {
+  const entries = new Map<K, Promise<ArrayBuffer[]>>();
+  return {
+    async get(key, load) {
+      let pending = entries.get(key);
+      if (!pending) {
+        pending = load().catch((error: unknown) => {
+          entries.delete(key);
+          throw error;
+        });
+        entries.set(key, pending);
+      }
+      const buffers = await pending;
+      return buffers.map((buffer) => buffer.slice(0));
+    },
+  };
+}
+
+/**
  * The font files of a folder on the page's server that holds `index.json` and the files that it
  * names, for the fonts that a document needs, as `mode` takes them. It reads the index once and
  * fetches each file once, and each call gets its own copies, since posting them to a worker
@@ -112,16 +140,12 @@ export function fontFiles(
   mode: FontMode = "open",
 ): (needs: readonly FontNeed[]) => Promise<FontFile[]> {
   let index: Promise<FontIndex> | null = null;
-  const files = new Map<string, Promise<ArrayBuffer>>();
-  const file = (name: string): Promise<ArrayBuffer> => {
-    let data = files.get(name);
-    if (!data) {
-      data = fetchOk(fileUrl(name, base)).then((response) =>
-        response.arrayBuffer(),
-      );
-      files.set(name, data);
-    }
-    return data;
+  const cache = createBufferCache<string>();
+  const file = async (name: string): Promise<ArrayBuffer> => {
+    const [buffer] = await cache.get(name, async () => [
+      await (await fetchOk(fileUrl(name, base))).arrayBuffer(),
+    ]);
+    return buffer ?? new ArrayBuffer(0);
   };
   return async (needs) => {
     index ??= fetchOk(new URL("index.json", base))
@@ -135,7 +159,7 @@ export function fontFiles(
     const data = await Promise.all(names.map(file));
     return names.map((name, i) => ({
       name,
-      data: (data[i] ?? new ArrayBuffer(0)).slice(0),
+      data: data[i] ?? new ArrayBuffer(0),
     }));
   };
 }

@@ -18,6 +18,7 @@ mod floating;
 mod font_choice;
 mod grid;
 mod image_loader;
+mod incremental;
 mod kinsoku;
 mod layout;
 mod lengths;
@@ -79,6 +80,7 @@ use f_office_paint::{DisplayList, Image, ImageFormat, InkConversion};
 use f_office_xml::Document;
 
 use crate::image_loader::PackageImageLoader;
+pub use crate::incremental::{IncrementalLayout, LayoutStep, PreparedDocx};
 
 use crate::body::{Block, Body, ParagraphIds, References, Sections, read_header_story};
 use crate::layout::{

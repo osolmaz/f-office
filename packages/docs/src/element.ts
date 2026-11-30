@@ -1,35 +1,44 @@
 import type { FontFetcher, PageRect } from "@f-office/core";
 import { compatifontCdnSource } from "./viewer/compatifont-cdn.js";
 import { FOfficeViewer } from "./viewer/element.js";
-import { candidates, type FontSource } from "./viewer/fonts.js";
+import { candidates, createBufferCache, type FontSource } from "./viewer/fonts.js";
 import type { HighlightItem as ViewerHighlightItem } from "./viewer/protocol.js";
 import type { DocsSource, HighlightItem, ScrollToOptions, ZoomSetting } from "./types.js";
 
 /** Default custom element tag name registered by `defineFOfficeDocsElement()`. */
 export const DOCS_TAG_NAME = "f-office-docs";
 
-/** Adapts a `@f-office/core` / `@compatifont/fonts` `FontFetcher` to `FOfficeViewer.fontSource`. */
+/**
+ * Adapts a `@f-office/core` / `@compatifont/fonts` `FontFetcher` to `FOfficeViewer.fontSource`,
+ * caching each resolved family so opening subsequent documents receives fresh transferable copies.
+ */
 export function fontFetcherToSource(fetcher: FontFetcher): FontSource {
-  const attempted = new Set<string>();
+  const cache = createBufferCache<string>();
   return async (needs) => {
     const buffers: ArrayBuffer[] = [];
+    const included = new Set<string>();
     for (const need of needs) {
       for (const family of candidates(need)) {
         const key = family.toLowerCase();
-        if (attempted.has(key)) continue;
-        attempted.add(key);
-        const result = await fetcher(family);
-        if (!result) continue;
-        const files = Array.isArray(result) ? result : [result];
-        let loaded = false;
-        for (const bytes of files) {
-          if (bytes.byteLength === 0) continue;
-          const copy = new Uint8Array(bytes.byteLength);
-          copy.set(bytes);
-          buffers.push(copy.buffer);
-          loaded = true;
+        if (included.has(key)) break;
+        const files = await cache.get(key, async () => {
+          const result = await fetcher(family);
+          if (!result) return [];
+          const list = Array.isArray(result) ? result : [result];
+          const copies: ArrayBuffer[] = [];
+          for (const bytes of list) {
+            if (bytes.byteLength === 0) continue;
+            const copy = new Uint8Array(bytes.byteLength);
+            copy.set(bytes);
+            copies.push(copy.buffer);
+          }
+          return copies;
+        });
+        if (files.length > 0) {
+          included.add(key);
+          buffers.push(...files);
+          break;
         }
-        if (loaded) break;
       }
     }
     return buffers;
@@ -55,6 +64,7 @@ export class FOfficeDocsElement extends FOfficeViewer {
 
   #fontFetcher: FontFetcher | undefined;
   #readOnly = true;
+  #loadAbort: AbortController | null = null;
 
   /** Optional font fetcher override (e.g. `fontFetcher()` from `@compatifont/fonts`). */
   get fontFetcher(): FontFetcher | undefined {
@@ -76,6 +86,22 @@ export class FOfficeDocsElement extends FOfficeViewer {
     this.setAttribute("read-only", value ? "true" : "false");
   }
 
+  /**
+   * Whether the built-in floating outline toggle button is shown.
+   * Defaults to `false` when `chrome="none"` and `true` when `chrome="full"`.
+   */
+  get outlineButton(): boolean {
+    const attr = this.getAttribute("outline-button");
+    if (attr !== null) {
+      return attr !== "false";
+    }
+    return this.getAttribute("chrome") !== "none";
+  }
+
+  set outlineButton(value: boolean) {
+    this.setAttribute("outline-button", value ? "true" : "false");
+  }
+
   override connectedCallback(): void {
     if (!this.hasAttribute("chrome")) {
       this.setAttribute("chrome", "none");
@@ -95,6 +121,12 @@ export class FOfficeDocsElement extends FOfficeViewer {
     }
   }
 
+  override disconnectedCallback(): void {
+    this.#loadAbort?.abort();
+    this.#loadAbort = null;
+    super.disconnectedCallback();
+  }
+
   attributeChangedCallback(
     name: string,
     oldValue: string | null,
@@ -110,6 +142,13 @@ export class FOfficeDocsElement extends FOfficeViewer {
     }
   }
 
+  protected override onOpened(): void {
+    const zoomAttr = this.getAttribute("zoom");
+    if (zoomAttr) {
+      this.applyZoomSetting(parseZoomAttr(zoomAttr));
+    }
+  }
+
   /** Opens a DOCX document from bytes, `ArrayBuffer`, or `File`/`Blob` (zero-copy in worker). */
   async openSource(source: DocsSource, name?: string): Promise<void> {
     const label =
@@ -118,10 +157,6 @@ export class FOfficeDocsElement extends FOfficeViewer {
         ? source.name
         : "document.docx");
     await this.open(source, label);
-    const zoomAttr = this.getAttribute("zoom");
-    if (zoomAttr) {
-      this.applyZoomSetting(parseZoomAttr(zoomAttr));
-    }
   }
 
   /** Sets a numeric scale factor or `"fit-width"` / `"fit-page"`. */
@@ -157,15 +192,20 @@ export class FOfficeDocsElement extends FOfficeViewer {
   }
 
   async #loadFromUrl(url: string): Promise<void> {
+    this.#loadAbort?.abort();
+    const controller = new AbortController();
+    this.#loadAbort = controller;
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, { signal: controller.signal });
       if (!response.ok) {
         throw new Error(`failed to fetch ${url}: HTTP ${response.status}`);
       }
       const bytes = new Uint8Array(await response.arrayBuffer());
+      if (controller.signal.aborted) return;
       const name = url.split("/").pop()?.split("?")[0] ?? "document.docx";
-      await this.open(bytes, name);
+      await this.openSource(bytes, name);
     } catch (err) {
+      if (controller.signal.aborted) return;
       const message = err instanceof Error ? err.message : String(err);
       this.dispatchEvent(new CustomEvent("error", { detail: { message } }));
     }

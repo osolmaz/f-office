@@ -15,6 +15,7 @@ mod endnotes;
 mod floating;
 mod frames;
 mod if_fields;
+mod incremental_state;
 mod line;
 mod line_text;
 mod markup;
@@ -36,6 +37,7 @@ mod tests;
 mod text_path;
 
 pub use floating::{LaterAnchors, NoteHeights};
+pub(crate) use incremental_state::{BodyCursor, LayoutState};
 pub(crate) use line_text::RunSpan;
 pub use line_text::{LineText, LineTextEnd, LineTurn, TextCluster};
 pub use notes::NotePlaces;
@@ -1662,11 +1664,8 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// Lays out a whole body, then the header and footer of each page. Gives the pages with
-    /// the wraps of the drawings that it placed from a page or its margins, the page number
-    /// text of its bookmarks, the styled text of its pages and its placed lines.
-    #[must_use]
-    pub fn run_with_wraps(mut self, body: &Body) -> Pass {
+    /// Prepares the layout for stepping or running through `body`.
+    pub(crate) fn begin_body(&mut self, body: &Body) {
         self.body_part = std::rc::Rc::clone(&body.part);
         self.output.styled = Some(style_refs::Record::default());
         if self.settings.side_margins != SideMargins::Section {
@@ -1679,7 +1678,12 @@ impl<'a> Layout<'a> {
         self.start_wraps();
         self.move_to_body_top(0);
         self.column_top = self.y;
-        self.sections_flow(&body.blocks);
+    }
+
+    /// Finalizes a body pass after all sections have flowed: lays out endnotes, flushes any
+    /// trailing page, stamps final headers/footers and page color, and builds [`Pass`].
+    #[must_use]
+    pub(crate) fn finish_body_pass(mut self) -> Pass {
         self.endnotes_flow();
         // A page break at the end of the document starts no page when nothing, not even an
         // empty paragraph, comes after it.
@@ -1756,6 +1760,16 @@ impl<'a> Layout<'a> {
             warnings: self.output.warnings,
             font_notes: self.shaper.take_notes(),
         }
+    }
+
+    /// Lays out a whole body, then the header and footer of each page. Gives the pages with
+    /// the wraps of the drawings that it placed from a page or its margins, the page number
+    /// text of its bookmarks, the styled text of its pages and its placed lines.
+    #[must_use]
+    pub fn run_with_wraps(mut self, body: &Body) -> Pass {
+        self.begin_body(body);
+        self.sections_flow(&body.blocks);
+        self.finish_body_pass()
     }
 
     /// Lays out paragraphs and tables in order. The paragraphs between two tables flow

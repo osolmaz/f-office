@@ -10,6 +10,8 @@ npm install @f-office/docs-react @f-office/docs @f-office/core react react-dom
 
 ## Full UI (`<DocsApp />`)
 
+`<DocsApp />` and `<DocsCanvas />` stream long documents from Page 1, show a top progress bar (`role="progressbar"`) while loading, and display the growing page count (`Page 1 of N…`) until layout finishes:
+
 ```tsx
 import { DocsApp } from "@f-office/docs-react";
 import "@f-office/docs-react/styles.css";
@@ -65,7 +67,7 @@ export function DocsRoute() {
 
 ## Headless React 19 wrapper (`<FOfficeDocs />`)
 
-For zero UI chrome (no header, menus, dialogs, or stylesheet required):
+For zero UI chrome (no header, menus, floating outline button, dialogs, or stylesheet required; pass `outlineButton` if you want the floating outline toggle), with optional `onProgress` and `onPagesChange` callbacks for progressive Page-1-first loading:
 
 ```tsx
 import { FOfficeDocs } from "@f-office/docs-react";
@@ -73,7 +75,14 @@ import { FOfficeDocs } from "@f-office/docs-react";
 export function EmbeddedDoc({ file }: { file: File }) {
   return (
     <div style={{ height: "80vh" }}>
-      <FOfficeDocs source={file} zoom="fit-width" />
+      <FOfficeDocs
+        source={file}
+        zoom="fit-width"
+        onProgress={(p) => console.log(p.stage, p.fraction, p.pagesReady)}
+        onPagesChange={({ pageCount, complete }) =>
+          console.log(`${pageCount}${complete ? "" : "…"} pages`)
+        }
+      />
     </div>
   );
 }

@@ -76,6 +76,9 @@ pub struct Section {
     /// The pitch of the document grid's lines (`w:docGrid` of the type `lines` or
     /// `linesAndChars`), which lines of automatic spacing fill in whole steps.
     pub line_pitch: Option<Length>,
+    /// The pitch of the document grid (`w:docGrid` of the type `lines`, `linesAndChars`, or
+    /// `snapToChars`), which sets the unit of one line for `w:beforeLines` and `w:afterLines`.
+    pub(crate) spacing_line_pitch: Option<Length>,
     /// The pitch that a character grid (`w:docGrid` of the type `linesAndChars`) adds to each
     /// character: `w:charSpace` in 4096ths of a point (ECMA-376 Part 1, 17.6.5), 0 when it is
     /// 0 or missing. It is `Some` for each section with a character grid, whose right indents
@@ -323,6 +326,7 @@ impl Default for Section {
             columns: Columns::default(),
             vertical: PageAlign::Top,
             line_pitch: None,
+            spacing_line_pitch: None,
             char_pitch: None,
             line_numbers: None,
         }
@@ -571,15 +575,18 @@ pub(super) enum DocGrid {
     Lines,
     /// The pitch of lines and of characters.
     LinesAndChars,
+    /// Character snapping (`snapToChars`): lines do not snap to a line grid, though
+    /// `w:beforeLines` and `w:afterLines` still scale by `w:linePitch`.
+    SnapToChars,
 }
 
-/// `ST_DocGrid`: a grid that snaps characters is drawn as no grid, and a missing type sets
+/// `ST_DocGrid`: a grid that snaps characters is drawn as no line grid, and a missing type sets
 /// nothing.
 pub(super) const DOC_GRID: &Values<DocGrid> = &Values::new(&[
     own("default", DocGrid::None),
     own("lines", DocGrid::Lines),
     own("linesAndChars", DocGrid::LinesAndChars),
-    another("snapToChars", DocGrid::None),
+    another("snapToChars", DocGrid::SnapToChars),
 ]);
 
 /// The kind of a header or a footer (`ST_HdrFtr`).
@@ -877,10 +884,12 @@ fn read_section(reader: &mut PartReader, node: NodeId) -> Section {
     let kind = grid
         .and_then(|grid| reader.enumeration(grid, "type", DOC_GRID))
         .unwrap_or(DocGrid::None);
-    section.line_pitch = grid
+    let pitch = grid
         .filter(|_| kind != DocGrid::None)
         .and_then(|grid| reader.twips(grid, "linePitch"))
         .filter(|pitch| pitch.units() > 0);
+    section.line_pitch = pitch.filter(|_| matches!(kind, DocGrid::Lines | DocGrid::LinesAndChars));
+    section.spacing_line_pitch = pitch;
     // `charSpace` is an `xsd:integer`, which has no bound; it reads into 32 bits, so that its
     // product in units fits, and a value beyond counts as missing, with a warning. A missing
     // pitch adds 0.

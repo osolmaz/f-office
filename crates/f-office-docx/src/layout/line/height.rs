@@ -382,7 +382,8 @@ impl Layout<'_> {
         // quirk: CenteredLine::MiddlesShared (src/quirks.rs)
         let (descent, whole_single) = self
             .centered_line(line, props)
-            .map_or((descent, whole_single), |centered| (centered.descent, None));
+            .and_then(|centered| centered.descent)
+            .map_or((descent, whole_single), |descent| (descent, None));
         let (ascent, rise, whole_single, lifted) =
             self.object_rise(line, rule, (ascent, descent), (rise, whole_single));
         let text = ascent + descent;

@@ -40,6 +40,8 @@ export {
   viewSchema,
   type Link,
   type MenuRequest,
+  type OpenProgress,
+  type OpenProgressStage,
   type View,
   type ZoomKind,
 } from "./viewer/protocol.js";

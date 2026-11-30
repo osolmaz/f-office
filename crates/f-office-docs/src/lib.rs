@@ -244,6 +244,21 @@ impl Viewer {
         &self.outline
     }
 
+    /// Updates page sizes, outline entries, and invalidated page indices while incremental layout
+    /// streams or finishes. Preserves scroll position and valid cached drawings/text maps.
+    pub fn sync_pages(
+        &mut self,
+        sizes: Vec<(f64, f64)>,
+        outline: Vec<OutlineEntry>,
+        invalidated: &[usize],
+    ) {
+        self.drawings.sync_pages(&sizes, invalidated);
+        self.texts.sync_pages(sizes.len(), invalidated);
+        self.sizes = sizes;
+        self.outline = outline;
+        self.clamp_scroll();
+    }
+
     /// Takes the viewport's size in CSS pixels and the device pixels in one CSS pixel. A fitted
     /// zoom fits again.
     pub fn resize(&mut self, width: f64, height: f64, device_pixel_ratio: f64) {

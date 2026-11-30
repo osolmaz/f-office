@@ -250,6 +250,10 @@ pub struct Line {
     /// past the end of this line, and fits without it: Word keeps the word on this line and
     /// hangs the mark, where F-Office, which hangs no mark, moves the word.
     pub would_hang: bool,
+    /// Whether this line keeps its final word with a trailing punctuation mark hanging past the
+    /// right margin (`w:overflowPunct`), so the line justifies its text before the hanging mark
+    /// to the right edge and ends immediately after the mark.
+    pub hung: bool,
     /// The anchor marks on the line ([`Piece::Anchor`]), in their order, beside its placed
     /// pieces, which they do not change.
     pub anchors: Vec<LineAnchor>,
@@ -532,6 +536,21 @@ pub struct Frame {
     /// How a line may end at an automatic hyphenation point ([`AUTOMATIC_HYPHEN`]), or `None`
     /// where the paragraph's words have none.
     pub hyphenation: Option<Hyphenation>,
+    /// What line breaking does when a trailing mark of [`Kinsoku::hangs`] overflows a line whose
+    /// preceding pieces fit (`w:overflowPunct`).
+    pub overflow_punct: OverflowPunct,
+}
+
+/// What line breaking does when a trailing mark of [`Kinsoku::hangs`] overflows a line whose
+/// preceding pieces fit (`w:overflowPunct`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverflowPunct {
+    /// Wrap the word and record [`Line::would_hang`] so layout can warn.
+    #[default]
+    Warn,
+    /// Keep the word on the line with its trailing mark hanging past the right margin
+    /// ([`Line::hung`]).
+    Hang,
 }
 
 /// Which spaces at the end of a word count in the word's fit on a line.
@@ -647,16 +666,50 @@ impl Frame {
     }
 }
 
-/// How a justified line with compressed punctuation chooses between shrinking the blank halves
-/// of its punctuation marks so that the next word fits and stretching its gaps without the
-/// word: it shrinks when the shrink per blank half is at most `ratio` times the stretch per gap
-/// of the line without the word. A closing mark at the end of the word counts like any other.
+/// Which trailing full-width closing punctuation marks may trim their blank right half
+/// (`0.5 em`) to fit at the end of a line under `compressPunctuation` before
+/// `TRAILING_PUNCTUATION_TRIM_MODE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrailingTrim {
+    /// No trailing closing-mark blank-half trim.
+    #[default]
+    None,
+    /// Any full-width closing mark ([`closing_mark`]) trims its trailing blank right half.
+    Closing,
+    /// Full-width closing marks except those centered in Japanese ([`japanese_centered_mark`]).
+    NonJapaneseCentered,
+    /// Full-width closing marks except those centered in Traditional Chinese ([`centered_mark`]).
+    NonTraditionalCentered,
+}
+
+impl TrailingTrim {
+    /// Whether `ch` carries an unsplit trailing blank right half that trims at line end.
+    #[must_use]
+    pub fn trims(self, ch: char) -> bool {
+        match self {
+            Self::None => false,
+            Self::Closing => closing_mark(ch),
+            Self::NonJapaneseCentered => closing_mark(ch) && !japanese_centered_mark(ch),
+            Self::NonTraditionalCentered => closing_mark(ch) && !centered_mark(ch),
+        }
+    }
+}
+
+/// How a line with compressed punctuation chooses between shrinking the blank halves of its
+/// punctuation marks so that the next word fits and stretching its gaps without the word: it
+/// shrinks when the shrink per blank half is at most `ratio` times the stretch per gap of the line
+/// without the word (`0` on non-justified lines). Before `TRAILING_PUNCTUATION_TRIM_MODE`, a
+/// trailing closing mark matched by `trailing_trim` also gives up its own blank right half
+/// directly at line end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Compression {
-    /// How many times the stretch per gap each blank half may shrink: a whole multiple.
+    /// How many times the stretch per gap each blank half may shrink on a justified line: a whole
+    /// multiple, or `0` on non-justified lines.
     pub ratio: i64,
     /// Whether the Japanese middle dot (`・`, U+30FB) also carries a blank half.
     pub middle_dot: bool,
+    /// Which trailing closing marks trim their blank right half at line end.
+    pub trailing_trim: TrailingTrim,
 }
 
 /// The blank halves of the punctuation marks of some pieces: how many, and the advance of the
@@ -677,13 +730,15 @@ impl Halves {
             .iter()
             .fold(Self::default(), |halves, piece| match piece {
                 Piece::Glyph(g)
-                    if closing_mark(g.ch)
-                        || opening_mark(g.ch)
-                        || (include_middle_dot && middle_dot(g.ch)) =>
+                    if !g.label
+                        && g.punctuation_half.is_open()
+                        && (closing_mark(g.ch)
+                            || opening_mark(g.ch)
+                            || (include_middle_dot && middle_dot(g.ch))) =>
                 {
                     Self {
                         count: halves.count + 1,
-                        em: halves.em.max(g.advance),
+                        em: halves.em.max(g.punctuation_half.full_em(g.advance)),
                     }
                 }
                 _ => halves,
@@ -911,6 +966,7 @@ fn break_pieces(pieces: &[Piece], frame: &Frame) -> Vec<Line> {
         .is_some_and(|line| line.end == LineEnd::PageBreak);
     if !(after_page_break && breaker.line.placed.is_empty()) {
         settle_soft_hyphens(&mut breaker.line, false);
+        strip_trailing_auto_space(&mut breaker.line);
         breaker.lines.push(breaker.line);
     }
     breaker.lines
@@ -997,6 +1053,7 @@ impl Breaker<'_> {
     fn finish(&mut self, end: LineEnd) {
         let mut line = std::mem::take(&mut self.line);
         settle_soft_hyphens(&mut line, false);
+        strip_trailing_auto_space(&mut line);
         line.end = end;
         self.lines.push(line);
         self.x = Length::ZERO;
@@ -1159,14 +1216,19 @@ impl Breaker<'_> {
         let room = self
             .shrink
             .max(self.frame.shrink.of_natural(self.x).unwrap_or(Length::ZERO));
-        let spaces = word.iter().all(is_space) && self.x <= self.width() + room;
-        if fit.end > fit.width + fit.over
+        let spaces = !self.line.hung && word.iter().all(is_space) && self.x <= self.width() + room;
+        let overflows = self.line.hung || fit.end > fit.width + fit.over;
+        if overflows && !spaces && self.place_hanging_word(word, visible) {
+            return end;
+        }
+        if overflows
             && !spaces
+            && !self.line.hung
             && let Some(point) = self.hyphen_point(word)
         {
             return i + self.place_to_point(word, point, fit);
         }
-        if fit.end > fit.width + fit.over && !self.line.placed.is_empty() && !spaces {
+        if overflows && !self.line.placed.is_empty() && !spaces {
             // The tab immediately before a word that does not fit goes to the next line with it,
             // leaving earlier pieces (including earlier tabs) on this line.
             let tab = self.take_trailing_tab();
@@ -1174,13 +1236,15 @@ impl Breaker<'_> {
             self.line.wrapped = Some(fit);
             // A word after a tab that goes to the next line with it is left out: the line's end
             // is no longer the word's start.
-            self.line.would_hang = tab.is_none() && self.would_hang(word);
+            self.line.would_hang = !self.line.hung && tab.is_none() && self.would_hang(word);
             self.finish(LineEnd::Wrap);
             if let Some(tab) = tab {
                 self.place_tab(tab, pieces.get(i..).unwrap_or(&[]));
             }
         }
-        if self.x + visible > self.width() && self.line.placed.is_empty() {
+        if self.x + visible > self.width() + self.trailing_trim_over(word)
+            && self.line.placed.is_empty()
+        {
             return i + self.place_split(word);
         }
         self.line.kept = Some(self.fit(visible));
@@ -1267,21 +1331,61 @@ impl Breaker<'_> {
         part.len()
     }
 
+    /// Keeps `word` on the current line with its trailing mark hanging past the right margin when
+    /// hanging punctuation is enabled (`OverflowPunct::Hang`), the line is not already hung, no
+    /// trailing tab sits right before `word`, and the pieces before the mark fit without shrinking
+    /// spaces.
+    fn place_hanging_word(&mut self, word: &[Piece], visible: Length) -> bool {
+        if self.frame.overflow_punct != OverflowPunct::Hang
+            || self.line.hung
+            || self.has_trailing_tab()
+            || !self.fits_before_hang(word)
+        {
+            return false;
+        }
+        self.line.kept = Some(self.fit(visible));
+        for piece in word {
+            self.push(*piece, advance(piece));
+        }
+        self.line.hung = true;
+        true
+    }
+
+    /// The pieces of `word` before a trailing mark matched by `Kinsoku::hangs`, or `None`.
+    fn hanging_prefix<'w>(&self, word: &'w [Piece]) -> Option<&'w [Piece]> {
+        let kinsoku = self.frame.kinsoku?;
+        let last = word.iter().rposition(|piece| !is_space(piece))?;
+        let (Some(Piece::Glyph(mark)), Some(rest)) = (word.get(last), word.get(..last)) else {
+            return None;
+        };
+        kinsoku.hangs(mark.ch).then_some(rest)
+    }
+
+    /// Whether `word` ends with a hanging punctuation mark and its preceding pieces fit within
+    /// the line's width, tab room, and punctuation compression without shrinking spaces.
+    fn fits_before_hang(&self, word: &[Piece]) -> bool {
+        let Some(rest) = self.hanging_prefix(word) else {
+            return false;
+        };
+        let (_, visible) = widths(rest);
+        self.x + self.counted + visible <= self.width() + self.room + self.punctuation_over(rest)
+    }
+
+    /// Whether a trailing tab sits at the end of the line after at least one earlier piece.
+    fn has_trailing_tab(&self) -> bool {
+        self.line.placed.len() >= 2
+            && matches!(
+                self.line.placed.last().map(|p| &p.piece),
+                Some(Piece::Tab(_) | Piece::PositionTab(..))
+            )
+    }
+
     /// Whether a word that does not fit ends with a mark that Word lets stand past the end of
     /// the line, and fits without it, its own punctuation's shrink included.
     fn would_hang(&self, word: &[Piece]) -> bool {
-        let Some(kinsoku) = self.frame.kinsoku else {
+        let Some(rest) = self.hanging_prefix(word) else {
             return false;
         };
-        let Some(last) = word.iter().rposition(|piece| !is_space(piece)) else {
-            return false;
-        };
-        let (Some(Piece::Glyph(mark)), Some(rest)) = (word.get(last), word.get(..last)) else {
-            return false;
-        };
-        if !kinsoku.hangs(mark.ch) {
-            return false;
-        }
         let (_, visible) = widths(rest);
         let fit = self.fit_with(visible, self.punctuation_over(rest));
         fit.end <= fit.width + fit.over
@@ -1293,32 +1397,63 @@ impl Breaker<'_> {
         self.fit_with(word, Length::ZERO)
     }
 
+    /// How far the line may run past its width for `word` because a trailing full-width closing
+    /// mark gives up its blank right half at line end.
+    fn trailing_trim_over(&self, word: &[Piece]) -> Length {
+        self.frame
+            .punctuation
+            .and_then(|c| trailing_closing_half(word, c.trailing_trim))
+            .map_or(Length::ZERO, |(_, half)| half)
+    }
+
     /// How far the line may run past its width for `word` because its punctuation, `word`'s
     /// own included, shrinks.
     fn punctuation_over(&self, word: &[Piece]) -> Length {
         let Some(compression) = self.frame.punctuation else {
             return Length::ZERO;
         };
-        compression.over(
-            self.blank.and(Halves::of(word, compression.middle_dot)),
+        let (rest, trimmed) = match trailing_closing_half(word, compression.trailing_trim) {
+            Some((last, half)) => (word.get(..last).unwrap_or(&[]), half),
+            None => (word, Length::ZERO),
+        };
+        let inner = compression.over(
+            self.blank.and(Halves::of(rest, compression.middle_dot)),
             self.stretch(),
-        )
+        );
+        trimmed + inner
     }
 
     /// The room that the line leaves when it ends here, and the gaps that it stretches over:
-    /// its spaces, or between its glyphs when it has none.
+    /// its spaces after the last tab, or the full-width-adjacent glyph gaps after the last tab
+    /// when it has no spaces.
     fn stretch(&self) -> (Length, i64) {
-        let placed = &self.line.placed;
-        let count = |pick: fn(&Piece) -> bool| {
-            i64::try_from(placed.iter().filter(|p| pick(&p.piece)).count()).unwrap_or(0)
-        };
-        let spaces = count(is_space);
+        let first = self.line.first_stretched();
+        let placed = self.line.placed.get(first..).unwrap_or(&[]);
+        let spaces =
+            i64::try_from(placed.iter().filter(|p| is_space(&p.piece)).count()).unwrap_or(0);
         let gaps = if spaces > 0 {
             spaces
         } else {
-            count(|p| matches!(p, Piece::Glyph(_))) - 1
+            let full_width = |p: &Placed| matches!(p.piece, Piece::Glyph(g) if CharacterClass::FullWidthCell.contains(g.ch));
+            let labeled = |p: &Placed| matches!(p.piece, Piece::Glyph(g) if g.label);
+            i64::try_from(
+                placed
+                    .windows(2)
+                    .filter(|pair| {
+                        let (Some(a), Some(b)) = (pair.first(), pair.get(1)) else {
+                            return false;
+                        };
+                        !labeled(a) && !labeled(b) && (full_width(a) || full_width(b))
+                    })
+                    .count(),
+            )
+            .unwrap_or(0)
         };
-        (self.width() - self.x, gaps)
+        let end_gap = match self.line.placed.last().map(|p| &p.piece) {
+            Some(Piece::Glyph(g)) => g.trailing_auto_space,
+            _ => Length::ZERO,
+        };
+        (self.width() - (self.x - end_gap), gaps)
     }
 
     /// [`Breaker::fit`] for a word whose line may run `punctuation` past its width because
@@ -1438,7 +1573,11 @@ impl Breaker<'_> {
         let mut placed = 0;
         for piece in word {
             let a = advance(piece);
-            if placed > 0 && self.x + self.counted + a + counted(piece) > self.width() {
+            let end_gap = match piece {
+                Piece::Glyph(g) => g.trailing_auto_space,
+                _ => Length::ZERO,
+            };
+            if placed > 0 && self.x + self.counted + a - end_gap + counted(piece) > self.width() {
                 break;
             }
             self.push(*piece, a);
@@ -1462,14 +1601,15 @@ impl Breaker<'_> {
         if is_thai(&piece) {
             self.thai = ThaiText::OnLine;
         }
-        // Only the spaces that a justified line stretches may shrink: a tab starts the count
-        // again, and spaces count from the first piece after it that is not a space.
+        // Only the spaces and punctuation that a justified line stretches may shrink: a tab starts
+        // the count again, and spaces count from the first piece after it that is not a space.
         if matches!(piece, Piece::Tab(_) | Piece::PositionTab(..)) {
             self.shrink = Length::ZERO;
             self.spaces = Length::ZERO;
             self.space_count = 0;
             self.stretching = false;
             self.counted = Length::ZERO;
+            self.blank = Halves::default();
         } else if !is_space(&piece) {
             self.stretching = true;
         } else if self.stretching {
@@ -1596,11 +1736,32 @@ fn widths(word: &[Piece]) -> (Length, Length) {
         .take_while(|p| is_space(p) || is_operator_space(p))
         .map(|p| advance(p) + counted(p))
         .sum();
+    let last_auto_space = match word.last() {
+        Some(Piece::Glyph(g)) => g.trailing_auto_space,
+        _ => Length::ZERO,
+    };
     let hyphen = match word.last() {
         Some(Piece::Glyph(g)) if is_hyphen_point(g.ch) => g.advance,
         _ => Length::ZERO,
     };
-    (total, total - trailing + hyphen)
+    (total, total - trailing - last_auto_space + hyphen)
+}
+
+/// Drops any East Asian / Latin or digit auto-space (`w:autoSpaceDE` / `w:autoSpaceDN`) from the
+/// last placed glyph of a finished line, since the following character moved to the next line.
+fn strip_trailing_auto_space(line: &mut Line) {
+    if let Some(last) = line.placed.last_mut()
+        && let Piece::Glyph(g) = &mut last.piece
+        && g.trailing_auto_space > Length::ZERO
+    {
+        let gap = g.trailing_auto_space;
+        g.advance -= gap;
+        last.advance -= gap;
+        if g.auto_space > Length::ZERO {
+            g.auto_space = (g.auto_space - gap).max(Length::ZERO);
+        }
+        g.trailing_auto_space = Length::ZERO;
+    }
 }
 
 /// Shows a soft hyphen at the end of a line as a hyphen-minus with its width, and an automatic
@@ -1687,6 +1848,26 @@ pub(crate) const fn advance(piece: &Piece) -> Length {
     }
 }
 
+/// If `word`'s last non-space piece is a full-width closing mark matched by `trim`, returns its
+/// index in `word` and its blank right half (`advance / 2`).
+fn trailing_closing_half(word: &[Piece], trim: TrailingTrim) -> Option<(usize, Length)> {
+    if trim == TrailingTrim::None {
+        return None;
+    }
+    let last = word.iter().rposition(|piece| !is_space(piece))?;
+    match word.get(last) {
+        Some(Piece::Glyph(mark)) if mark.punctuation_half.is_open() && trim.trims(mark.ch) => {
+            Some((
+                last,
+                mark.punctuation_half
+                    .full_em(mark.advance)
+                    .div_toward_zero(2),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Whether a character is a full-width punctuation mark whose right half is blank, such as a
 /// closing bracket or an ideographic comma.
 #[must_use]
@@ -1755,9 +1936,20 @@ pub fn opening_mark(ch: char) -> bool {
     )
 }
 
-/// Whether a kerned run closes up the pair of East Asian punctuation marks `left` and `right`
-/// by half an em under the run's East Asian `script` (`w:lang w:eastAsia`): `left` has a blank
-/// right half or `right` is an opening bracket, and both are marks for that script.
+/// Which mark of a kerned East Asian punctuation pair gave up its blank half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KernedMark {
+    /// The first mark had a blank right half and gave it up (`」，`, `），`, `」「`, `）（`, `，「`).
+    Left,
+    /// The second mark was an opening bracket and gave up its blank left half (`「「`, `，「` in
+    /// Traditional Chinese).
+    Right,
+}
+
+/// Which mark of the pair `(left, right)` gives up its blank half when a kerned run closes up
+/// the pair of East Asian punctuation marks by half an em under the run's East Asian `script`
+/// (`w:lang w:eastAsia`), or `None` when the pair does not kern: `left` has a blank right half or
+/// `right` is an opening bracket, and both are marks for that script.
 ///
 /// - Opening and closing brackets always qualify, even when `script` is `None`.
 /// - Stops (`，`, `。`, `、`, `．`) have a blank right half in Simplified Chinese and Japanese,
@@ -1769,7 +1961,11 @@ pub fn opening_mark(ch: char) -> bool {
 /// - Middle dot (`・`) stands in the middle in Japanese only.
 /// - Question mark (`？`) never closes up.
 #[must_use]
-pub fn kerned_pair(left: char, right: char, script: Option<crate::props::EastAsianScript>) -> bool {
+pub(crate) fn kerned_pair(
+    left: char,
+    right: char,
+    script: Option<crate::props::EastAsianScript>,
+) -> Option<KernedMark> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Kind {
         Opening,
@@ -1804,10 +2000,11 @@ pub fn kerned_pair(left: char, right: char, script: Option<crate::props::EastAsi
             _ => None,
         }
     };
-    matches!(
-        (kind(left), kind(right)),
-        (Some(Kind::Closing), Some(_)) | (Some(_), Some(Kind::Opening))
-    )
+    match (kind(left), kind(right)) {
+        (Some(Kind::Closing), Some(_)) => Some(KernedMark::Left),
+        (Some(_), Some(Kind::Opening)) => Some(KernedMark::Right),
+        _ => None,
+    }
 }
 
 /// Whether a piece is a space glyph that a line may break at and stretch: not an equation
@@ -2008,6 +2205,7 @@ mod tests {
             limits_past_end: true,
             punctuation: None,
             hyphenation: None,
+            overflow_punct: super::OverflowPunct::Warn,
         }
     }
 
@@ -3149,6 +3347,7 @@ mod tests {
         let compression = super::Compression {
             ratio: 32,
             middle_dot: false,
+            trailing_trim: super::TrailingTrim::None,
         };
         let u = Length::from_units;
         let halves = |count| super::Halves {
@@ -3176,6 +3375,7 @@ mod tests {
             punctuation: compressing.then_some(super::Compression {
                 ratio: 32,
                 middle_dot: false,
+                trailing_trim: super::TrailingTrim::None,
             }),
             ..frame(width)
         };
@@ -3204,6 +3404,7 @@ mod tests {
             punctuation: Some(super::Compression {
                 ratio: 32,
                 middle_dot,
+                trailing_trim: super::TrailingTrim::None,
             }),
             ..frame(46)
         };
@@ -3215,12 +3416,224 @@ mod tests {
     }
 
     #[test]
+    fn punctuation_compression_ignores_marks_before_tab() {
+        let u = Length::from_units;
+        let mut before_tab = glyphs("一、");
+        before_tab.push(Piece::Tab(None));
+        before_tab.extend(glyphs("甲乙丙"));
+        let compressed = Frame {
+            kinsoku: Some(crate::kinsoku::Kinsoku::FREE),
+            punctuation: Some(super::Compression {
+                ratio: 32,
+                middle_dot: false,
+                trailing_trim: super::TrailingTrim::None,
+            }),
+            tabs: crate::tabs::Tabs::new([], u(40), None),
+            ..frame(66)
+        };
+        assert_eq!(
+            texts(&break_lines(&before_tab, &compressed)),
+            ["一、|甲乙", "丙"]
+        );
+
+        // Punctuation inside a list label without a tab (`g.label == true`) also carries no
+        // compressible blank half.
+        let mut labeled = glyphs("一、甲乙丙");
+        for i in 0..2 {
+            if let Some(Piece::Glyph(g)) = labeled.get_mut(i) {
+                g.label = true;
+            }
+        }
+        assert_eq!(
+            texts(&break_lines(
+                &labeled,
+                &Frame {
+                    tabs: crate::tabs::Tabs::new([], u(40), None),
+                    ..Frame {
+                        width: u(46),
+                        first_width: u(46),
+                        ..compressed
+                    }
+                }
+            )),
+            ["一、甲乙", "丙"]
+        );
+    }
+
+    #[test]
+    fn trailing_auto_space_is_dropped_at_line_end_but_kept_inside_line() {
+        let u = Length::from_units;
+        // 3 glyphs of advance 10, with glyph[1] carrying trailing_auto_space = 3 (advance 13).
+        let mut pieces = glyphs("甲8壬");
+        if let Some(Piece::Glyph(g)) = pieces.get_mut(1) {
+            g.advance = u(13);
+            g.auto_space = u(3);
+            g.trailing_auto_space = u(3);
+        }
+        // Width 20 fits "甲8" once trailing auto-space (3) is dropped at line end, and strips
+        // the trailing gap from the placed glyph so line.width() == 20.
+        let wrapped = break_lines(&pieces, &frame(20));
+        assert_eq!(texts(&wrapped), ["甲8", "壬"]);
+        assert_eq!(wrapped[0].width(), u(20));
+        if let Some(Piece::Glyph(g)) = wrapped[0].placed.get(1).map(|p| p.piece) {
+            assert_eq!(
+                (g.advance, g.auto_space, g.trailing_auto_space),
+                (u(10), u(0), u(0))
+            );
+        }
+        // Width 33 keeps all 3 glyphs on one line and retains the 3-unit auto-space inside.
+        let single = break_lines(&pieces, &frame(33));
+        assert_eq!(texts(&single), ["甲8壬"]);
+        assert_eq!(single[0].width(), u(33));
+    }
+
+    #[test]
+    fn punctuation_compression_ignores_closed_kerned_halves() {
+        let u = Length::from_units;
+        let pair_frame = |width| Frame {
+            kinsoku: Some(crate::kinsoku::Kinsoku::FREE),
+            punctuation: Some(super::Compression {
+                ratio: 32,
+                middle_dot: false,
+                trailing_trim: super::TrailingTrim::None,
+            }),
+            ..frame(width)
+        };
+        let mut pair = glyphs("甲」，乙");
+        if let Some(Piece::Glyph(close)) = pair.get_mut(1) {
+            close.advance = u(5);
+            close.punctuation_half = crate::text::PunctuationHalf::Closed;
+        }
+        assert_eq!(texts(&break_lines(&pair, &pair_frame(30))), ["甲」，乙"]);
+        assert_eq!(
+            texts(&break_lines(&pair, &pair_frame(28))),
+            ["甲」，", "乙"]
+        );
+
+        let mut opens = glyphs("甲「「乙");
+        if let Some(Piece::Glyph(first)) = opens.get_mut(1) {
+            first.advance = u(5);
+            first.punctuation_half = crate::text::PunctuationHalf::OpenShortened(u(5));
+        }
+        if let Some(Piece::Glyph(second)) = opens.get_mut(2) {
+            second.punctuation_half = crate::text::PunctuationHalf::Closed;
+        }
+        assert_eq!(texts(&break_lines(&opens, &pair_frame(30))), ["甲「「乙"]);
+        assert_eq!(
+            texts(&break_lines(&opens, &pair_frame(28))),
+            ["甲「「", "乙"]
+        );
+    }
+
+    #[test]
+    fn trailing_closing_trim_fits_half_em_overrun_by_script() {
+        let make = |width, trailing_trim| Frame {
+            kinsoku: Some(crate::kinsoku::Kinsoku::of(
+                crate::props::EastAsianScript::Simplified,
+            )),
+            punctuation: Some(super::Compression {
+                ratio: 0,
+                middle_dot: false,
+                trailing_trim,
+            }),
+            ..frame(width)
+        };
+        // Each glyph has advance 10; 10 kanji + closing mark = 110, half-trimmed = 105.
+        let comma = glyphs("漢漢漢漢漢漢漢漢漢漢、後");
+        assert_eq!(
+            texts(&break_lines(
+                &comma,
+                &make(105, super::TrailingTrim::Closing)
+            )),
+            ["漢漢漢漢漢漢漢漢漢漢、", "後"]
+        );
+        assert_eq!(
+            texts(&break_lines(
+                &comma,
+                &make(104, super::TrailingTrim::Closing)
+            )),
+            ["漢漢漢漢漢漢漢漢漢", "漢、後"]
+        );
+        assert_eq!(
+            texts(&break_lines(&comma, &make(105, super::TrailingTrim::None))),
+            ["漢漢漢漢漢漢漢漢漢", "漢、後"]
+        );
+        // Japanese centers `；` (no trailing blank half), while Simplified Chinese trims it.
+        let semi = glyphs("漢漢漢漢漢漢漢漢漢漢；後");
+        assert_eq!(
+            texts(&break_lines(
+                &semi,
+                &make(105, super::TrailingTrim::Closing)
+            )),
+            ["漢漢漢漢漢漢漢漢漢漢；", "後"]
+        );
+        assert_eq!(
+            texts(&break_lines(
+                &semi,
+                &make(105, super::TrailingTrim::NonJapaneseCentered)
+            )),
+            ["漢漢漢漢漢漢漢漢漢", "漢；後"]
+        );
+    }
+
+    #[test]
+    fn overflow_punct_hangs_single_trailing_mark_and_ends_line() {
+        use crate::kinsoku::Kinsoku;
+        use crate::props::EastAsianScript;
+        let cn = Kinsoku::of(EastAsianScript::Simplified);
+        let ja = Kinsoku::of(EastAsianScript::Japanese);
+        let free = Kinsoku::FREE.with_hanging_of(cn);
+        for (text, kinsoku, want_texts, want_hung) in [
+            (
+                "漢漢漢漢漢漢漢漢漢漢、後",
+                cn,
+                &["漢漢漢漢漢漢漢漢漢漢、", "後"][..],
+                true,
+            ),
+            (
+                "漢漢漢漢漢漢漢漢漢漢、。後",
+                cn,
+                &["漢漢漢漢漢漢漢漢漢", "漢、。後"][..],
+                false,
+            ),
+            (
+                "漢漢漢漢漢漢漢漢漢漢、後",
+                free,
+                &["漢漢漢漢漢漢漢漢漢漢、", "後"][..],
+                true,
+            ),
+            (
+                "漢漢漢漢漢漢漢漢漢漢；後",
+                ja,
+                &["漢漢漢漢漢漢漢漢漢", "漢；後"][..],
+                false,
+            ),
+            (
+                "漢漢漢漢漢漢漢漢漢漢、",
+                cn,
+                &["漢漢漢漢漢漢漢漢漢漢、"][..],
+                true,
+            ),
+        ] {
+            let f = Frame {
+                kinsoku: Some(kinsoku),
+                overflow_punct: super::OverflowPunct::Hang,
+                ..frame(102)
+            };
+            let lines = break_lines(&glyphs(text), &f);
+            assert_eq!(texts(&lines), want_texts, "{text}");
+            assert_eq!(lines.first().is_some_and(|l| l.hung), want_hung, "{text}");
+            assert!(lines.iter().all(|l| !l.would_hang), "{text}");
+        }
+    }
+
+    #[test]
     fn closes_up_pairs_after_a_blank_right_half_or_before_an_opening_mark() {
         use crate::props::EastAsianScript::{Japanese, Simplified, Traditional};
         let check = |script, yes: &[&str], no: &[&str]| {
             let kerned = |pair: &str| {
                 let mut chars = pair.chars();
-                super::kerned_pair(chars.next().unwrap(), chars.next().unwrap(), script)
+                super::kerned_pair(chars.next().unwrap(), chars.next().unwrap(), script).is_some()
             };
             assert!(yes.iter().all(|pair| kerned(pair)));
             assert!(no.iter().all(|pair| !kerned(pair)));

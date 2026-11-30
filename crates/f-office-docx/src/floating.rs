@@ -286,6 +286,10 @@ pub struct Floating {
     pub look: Option<ShapeLook>,
     /// Whether the drawing lies behind the text (`behindDoc`) instead of in front of it.
     pub behind: bool,
+    /// Whether a drawing anchored in a table cell is laid out relative to the cell
+    /// (`layoutInCell`). Defaults to [`CellLayout::InCell`] when absent; honored in compatibility
+    /// modes before 15 and treated as always on from mode 15.
+    pub(crate) cell_layout: CellLayout,
     /// The drawing's place among the drawings of its layer, behind or in front of the text: its
     /// `relativeHeight`, or the size of a VML shape's `z-index`. A drawing with a higher one
     /// lies above, and drawings of the same one lie in the order of their anchors.
@@ -302,6 +306,27 @@ pub struct Floating {
     pub chart: Option<crate::chart::Chart>,
     /// The line of text that fills the box, such as a watermark's, instead of a shape.
     pub text_path: Option<TextPath>,
+}
+
+/// Whether a floating drawing anchored in a table cell is laid out inside the cell
+/// (`layoutInCell`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CellLayout {
+    /// Laid out relative to the cell (`layoutInCell="1"` or absent).
+    #[default]
+    InCell,
+    /// Laid out relative to the page/column outside the cell (`layoutInCell="0"`).
+    OutsideCell,
+}
+
+impl CellLayout {
+    pub(crate) const fn of(in_cell: bool) -> Self {
+        if in_cell {
+            Self::InCell
+        } else {
+            Self::OutsideCell
+        }
+    }
 }
 
 /// A line of text that a VML shape draws to fill its box (a `v:textpath` in a shape of the type
@@ -347,6 +372,7 @@ impl Floating {
             parts: Vec::new(),
             look: None,
             behind: false,
+            cell_layout: CellLayout::InCell,
             stack: 0,
             anchor: TextAnchor::default(),
             room: Room::default(),
@@ -504,6 +530,10 @@ pub(crate) fn read_anchor(reader: &mut PartReader, drawing: NodeId) -> Option<Fl
         behind: doc
             .attribute(anchor, None, "behindDoc")
             .is_some_and(f_office_drawingml::boolean),
+        cell_layout: CellLayout::of(
+            doc.attribute(anchor, None, "layoutInCell")
+                .is_none_or(f_office_drawingml::boolean),
+        ),
         stack: doc
             .attribute(anchor, None, "relativeHeight")
             .and_then(|value| value.parse().ok())

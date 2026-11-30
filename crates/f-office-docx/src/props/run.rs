@@ -167,6 +167,10 @@ pub struct RunProps {
     /// Whether the text of the run uses the document character grid (`w:rPr/w:snapToGrid`);
     /// `None` means on.
     pub snap_to_grid: Option<bool>,
+    /// Whether the run carries an active character border (`w:rPr/w:bdr` with a line style other
+    /// than `none`/`nil` or with `w:frame="1"`), under which Word for Windows writes each space
+    /// as its own PDF text object.
+    pub(crate) bordered: Option<bool>,
     /// The properties that show a feature that F-Office does not draw, which the layout warns
     /// of where the run draws text.
     pub unsupported: UnsupportedProperties,
@@ -920,7 +924,14 @@ impl RunProps {
     /// Overlays `other` on `self`: every property set in `other` wins. It names each field of
     /// `other`, so that a new field does not compile until it is overlaid here.
     pub fn apply(&mut self, other: &Self) {
-        let Self {
+        macro_rules! apply_all {
+            ($($field:ident),+ $(,)?) => {{
+                let Self { $($field,)+ unsupported } = other;
+                $(overlay(&mut self.$field, $field.as_ref());)+
+                self.unsupported.apply(unsupported);
+            }};
+        }
+        apply_all!(
             font_ascii,
             font_hansi,
             bold,
@@ -969,57 +980,8 @@ impl RunProps {
             bidi_script,
             bidi_class,
             snap_to_grid,
-            unsupported,
-        } = other;
-        overlay(&mut self.font_ascii, font_ascii.as_ref());
-        overlay(&mut self.font_hansi, font_hansi.as_ref());
-        overlay(&mut self.bold, bold.as_ref());
-        overlay(&mut self.italic, italic.as_ref());
-        overlay(&mut self.size, size.as_ref());
-        overlay(&mut self.color, color.as_ref());
-        overlay(&mut self.underline, underline.as_ref());
-        overlay(&mut self.strike, strike.as_ref());
-        overlay(&mut self.changed, changed.as_ref());
-        overlay(&mut self.shading, shading.as_ref());
-        overlay(&mut self.highlight, highlight.as_ref());
-        overlay(&mut self.caps, caps.as_ref());
-        overlay(&mut self.small_caps, small_caps.as_ref());
-        overlay(&mut self.vertical, vertical.as_ref());
-        overlay(&mut self.math_script, math_script.as_ref());
-        overlay(&mut self.math, math.as_ref());
-        overlay(&mut self.position, position.as_ref());
-        overlay(&mut self.hidden, hidden.as_ref());
-        overlay(&mut self.phantom, phantom.as_ref());
-        overlay(&mut self.kern, kern.as_ref());
-        overlay(&mut self.spacing, spacing.as_ref());
-        overlay(&mut self.scale, scale.as_ref());
-        overlay(&mut self.outline, outline.as_ref());
-        overlay(&mut self.text_fill, text_fill.as_ref());
-        overlay(&mut self.shadow, shadow.as_ref());
-        overlay(&mut self.glow, glow.as_ref());
-        overlay(&mut self.reflection, reflection.as_ref());
-        overlay(&mut self.legacy_shadow, legacy_shadow.as_ref());
-        overlay(&mut self.legacy_outline, legacy_outline.as_ref());
-        overlay(&mut self.emboss, emboss.as_ref());
-        overlay(&mut self.imprint, imprint.as_ref());
-        overlay(&mut self.effect, effect.as_ref());
-        overlay(&mut self.ligatures, ligatures.as_ref());
-        overlay(&mut self.font_cs, font_cs.as_ref());
-        overlay(&mut self.size_cs, size_cs.as_ref());
-        overlay(&mut self.bold_cs, bold_cs.as_ref());
-        overlay(&mut self.italic_cs, italic_cs.as_ref());
-        overlay(&mut self.complex, complex.as_ref());
-        overlay(&mut self.rtl, rtl.as_ref());
-        overlay(&mut self.field_rtl, field_rtl.as_ref());
-        overlay(&mut self.form_text, form_text.as_ref());
-        overlay(&mut self.font_east_asia, font_east_asia.as_ref());
-        overlay(&mut self.east_asian_hint, east_asian_hint.as_ref());
-        overlay(&mut self.east_asian_script, east_asian_script.as_ref());
-        overlay(&mut self.lang, lang.as_ref());
-        overlay(&mut self.bidi_script, bidi_script.as_ref());
-        overlay(&mut self.bidi_class, bidi_class.as_ref());
-        overlay(&mut self.snap_to_grid, snap_to_grid.as_ref());
-        self.unsupported.apply(unsupported);
+            bordered,
+        );
     }
 
     /// Overlays the resolved run properties of a style layer (`other`: table style, paragraph
@@ -1193,10 +1155,16 @@ impl RunProps {
     /// Reads a `w:rPr` element.
     pub(crate) fn read(reader: &mut PartReader, rpr: NodeId) -> Self {
         let mut props = Self::default();
-        for child in reader.doc.child_elements(rpr) {
-            props.read_child(reader, child);
-        }
+        props.read_into(reader, rpr);
         props
+    }
+
+    /// Reads the children of a `w:rPr` element onto `self`, overwriting only the properties
+    /// that this element sets.
+    pub(crate) fn read_into(&mut self, reader: &mut PartReader, rpr: NodeId) {
+        for child in reader.doc.child_elements(rpr) {
+            self.read_child(reader, child);
+        }
     }
 
     fn read_child(&mut self, reader: &mut PartReader, child: NodeId) {
@@ -1219,6 +1187,17 @@ impl RunProps {
             "szCs" => self.size_cs = reader.font_size(child, "val"),
             "rtl" => self.rtl = Some(off_also_for_none(doc, child)),
             "cs" => self.complex = Some(off_also_for_none(doc, child)),
+            "bdr" => {
+                let visible = doc
+                    .attribute(child, Some(W), "val")
+                    .and_then(|name| BORDER_LINE.find(name))
+                    .is_some_and(|(style, ..)| *style != LineStyle::None);
+                let frame = doc
+                    .attribute(child, Some(W), "frame")
+                    .and_then(on_off::read)
+                    == Some(true);
+                self.bordered = Some(visible || frame);
+            }
             "lang" => {
                 if let Some(lang) = doc.attribute(child, Some(W), "eastAsia") {
                     self.east_asian_script = EastAsianScript::of(lang);

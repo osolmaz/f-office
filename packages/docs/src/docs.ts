@@ -39,6 +39,10 @@ export class FOfficeDocs {
     element.style.width = "100%";
     element.style.height = "100%";
     element.setAttribute("chrome", options.chrome ?? "none");
+    element.setAttribute("zoom", String(this.#zoomSetting));
+    if (options.outlineButton !== undefined) {
+      element.outlineButton = options.outlineButton;
+    }
     if (options.target) element.setAttribute("target", options.target);
     if (options.moduleUrl) element.setAttribute("module", options.moduleUrl);
     if (options.wasmUrl) element.setAttribute("wasm", options.wasmUrl);
@@ -61,6 +65,23 @@ export class FOfficeDocs {
         headings: detail.headings,
       };
       options.onLoad?.(this.#lastInfo);
+    });
+    element.addEventListener("pageschange", (event) => {
+      const detail = (event as CustomEvent<ViewerEvents["pageschange"]>).detail;
+      this.#pageCount = detail.pageCount;
+      if (this.#lastInfo) {
+        this.#lastInfo = {
+          ...this.#lastInfo,
+          pageCount: detail.pageCount,
+          headings: detail.headings,
+        };
+      }
+    });
+    element.addEventListener("progress", (event) => {
+      const detail = (
+        event as unknown as CustomEvent<ViewerEvents["progress"]>
+      ).detail;
+      options.onProgress?.(detail);
     });
     element.addEventListener("pagechange", (event) => {
       const detail = (event as CustomEvent<ViewerEvents["pagechange"]>).detail;
@@ -113,8 +134,8 @@ export class FOfficeDocs {
       throw new Error("FOfficeDocs instance has been destroyed");
     }
     this.#lastInfo = null;
+    this.#element.setAttribute("zoom", String(this.#zoomSetting));
     await this.#element.openSource(source, name);
-    this.#element.applyZoomSetting(this.#zoomSetting);
     return (
       this.#lastInfo ?? {
         pageCount: this.#pageCount,
@@ -127,7 +148,12 @@ export class FOfficeDocs {
   /** Sets the zoom factor or fit mode. */
   setZoom(zoom: ZoomSetting): void {
     this.#zoomSetting = zoom;
-    this.#element.applyZoomSetting(zoom);
+    const raw = String(zoom);
+    if (this.#element.getAttribute("zoom") === raw) {
+      this.#element.applyZoomSetting(zoom);
+    } else {
+      this.#element.setAttribute("zoom", raw);
+    }
   }
 
   /** Navigates to the zero-based `page` index. */

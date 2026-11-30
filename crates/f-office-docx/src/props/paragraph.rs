@@ -3,7 +3,7 @@
 use std::num::NonZeroU32;
 
 use f_office_units::Length;
-use f_office_units::scale::LINE;
+use f_office_units::scale::{LINE, PERCENT};
 use f_office_xml::NodeId;
 use f_office_xml::enumeration::{Values, another, own};
 
@@ -323,6 +323,10 @@ pub struct ParaProps {
     pub before: Option<Length>,
     /// Space below the paragraph.
     pub after: Option<Length>,
+    /// Space above the paragraph in hundredths of a line (`w:beforeLines`).
+    pub(crate) before_lines: SpacingLines,
+    /// Space below the paragraph in hundredths of a line (`w:afterLines`).
+    pub(crate) after_lines: SpacingLines,
     /// Line spacing.
     pub line: Option<LineSpacing>,
     /// Left indent.
@@ -547,6 +551,8 @@ impl ParaProps {
             text_direction,
             before,
             after,
+            before_lines,
+            after_lines,
             line,
             indent_left,
             indent_right,
@@ -596,9 +602,8 @@ impl ParaProps {
         overlay(&mut self.kashidas, kashidas.as_ref());
         overlay(&mut self.text_alignment, text_alignment.as_ref());
         overlay(&mut self.text_direction, text_direction.as_ref());
-        overlay(&mut self.before, before.as_ref());
-        overlay(&mut self.after, after.as_ref());
-        overlay(&mut self.line, line.as_ref());
+        self.apply_spacing(other);
+        let _ = (before, after, before_lines, after_lines, line);
         self.apply_indents(other);
         let _ = (indent_left, indent_right, indent_first);
         self.apply_flag_fields(other);
@@ -640,6 +645,15 @@ impl ParaProps {
         self.mark.apply(mark);
         overlay(&mut self.mark_style, mark_style.as_ref());
         overlay(&mut self.mark_change, mark_change.as_ref());
+    }
+
+    /// Overlays paragraph and line spacing fields from `other`.
+    fn apply_spacing(&mut self, other: &Self) {
+        overlay(&mut self.before, other.before.as_ref());
+        overlay(&mut self.after, other.after.as_ref());
+        self.before_lines.overlay(other.before_lines);
+        self.after_lines.overlay(other.after_lines);
+        overlay(&mut self.line, other.line.as_ref());
     }
 
     /// Overlays the indents of `other` onto `self`. `w:numId="0"` resets inherited left and
@@ -736,6 +750,18 @@ impl ParaProps {
     pub fn space_after(&self) -> Length {
         let automatic = self.html_auto_spacing.unwrap_or_default().automatic();
         auto_or(self.flags().after_auto, self.after, automatic)
+    }
+
+    /// Resolves non-zero `w:beforeLines` and `w:afterLines` against `unit` (the section's
+    /// document-grid line pitch on a typed grid, or 12 pt otherwise), overriding `before` and
+    /// `after` on each side where the line count is positive.
+    pub(crate) fn resolve_line_spacing(&mut self, unit: Length) {
+        if let Some(lines) = self.before_lines.positive() {
+            self.before = Some(lines_to_length(unit, lines));
+        }
+        if let Some(lines) = self.after_lines.positive() {
+            self.after = Some(lines_to_length(unit, lines));
+        }
     }
 
     /// The on and off settings of the paragraph, each with its default where it is not set.
@@ -903,6 +929,7 @@ impl ParaProps {
         if let Some(after) = reader.twips(node, "after") {
             self.after = Some(after);
         }
+        self.read_spacing_lines(reader, node);
         let flag = |name| {
             doc.attribute(node, Some(W), name)
                 .map(|v| on_off::read(v) != Some(false))
@@ -925,6 +952,15 @@ impl ParaProps {
                 LineRule::AtLeast => Length::from_twips(line).map(LineSpacing::AtLeast),
                 LineRule::Auto => Some(LineSpacing::Auto(reader.bounded_line_multiple(line))),
             };
+        }
+    }
+
+    fn read_spacing_lines(&mut self, reader: &mut PartReader, node: NodeId) {
+        if let Some(before) = reader.number::<i32>(node, "beforeLines", numbers::NOT_NEGATIVE) {
+            self.before_lines = SpacingLines::of(before);
+        }
+        if let Some(after) = reader.number::<i32>(node, "afterLines", numbers::NOT_NEGATIVE) {
+            self.after_lines = SpacingLines::of(after);
         }
     }
 
@@ -1127,3 +1163,44 @@ pub(super) const LINE_RULE: &Values<LineRule> = &Values::new(&[
     own("exact", LineRule::Exact),
     own("atLeast", LineRule::AtLeast),
 ]);
+
+/// Optional `w:beforeLines` / `w:afterLines` count in hundredths of a line, stored in two bytes
+/// (`0` = absent, `n + 1` = `Some(n)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpacingLines(u16);
+
+impl SpacingLines {
+    /// Stores a non-negative line count (clamped to `u16::MAX - 1`).
+    fn of(lines: i32) -> Self {
+        let clamped = u16::try_from(lines.max(0))
+            .unwrap_or(u16::MAX)
+            .min(u16::MAX - 1);
+        Self(clamped + 1)
+    }
+
+    /// Replaces `self` when `other` is set (including explicit `0`, which clears inherited lines).
+    const fn overlay(&mut self, other: Self) {
+        if other.0 != 0 {
+            self.0 = other.0;
+        }
+    }
+
+    /// Returns the positive hundredths-of-a-line count, or `None` when absent or `0`.
+    const fn positive(self) -> Option<i32> {
+        if self.0 > 1 {
+            Some((self.0 - 1) as i32)
+        } else {
+            None
+        }
+    }
+}
+
+/// Scales `unit` (the height of one line, in twips) by `lines` hundredths of a line, truncating
+/// toward zero to whole twips.
+fn lines_to_length(unit: Length, lines: i32) -> Length {
+    let twip = i128::from(Length::UNITS_PER_TWIP);
+    let unit_twips = i128::from(unit.units().max(0)) / twip;
+    let twips = (unit_twips * i128::from(lines.max(0))) / i128::from(PERCENT);
+    let units = twips.saturating_mul(twip);
+    Length::from_units(i64::try_from(units).unwrap_or(i64::MAX))
+}

@@ -54,6 +54,7 @@ const bin = (name) => {
 
 console.log("Building @f-office/docs-react bundle and styles.css...");
 execFileSync(bin("vite"), ["build"], { cwd: pkgDir, stdio: "inherit" });
+rmSync(path.join(distDir, "styles.js"), { force: true });
 
 console.log("Emitting @f-office/docs-react TypeScript declarations...");
 execFileSync(bin("tsc"), ["-p", path.join(pkgDir, "tsconfig.build.json")], {

@@ -41,6 +41,7 @@ describe("DocsApp", () => {
     expect(screen.getAllByAltText("F-Office")).toHaveLength(2);
     expect(document.title).toBe("F-Office Docs");
     expect(viewer().getAttribute("chrome")).toBe("none");
+    expect(viewer().getAttribute("outline-button")).toBe("true");
     expect(viewer().target).toBe("word-win");
     const pick = vi
       .spyOn(picker(), "click")
@@ -106,7 +107,26 @@ describe("DocsApp", () => {
     const tell = (kind: string, detail: unknown) => {
       viewer().dispatchEvent(new CustomEvent(kind, { detail }));
     };
-    tell("open", { pageCount: 5, zoomSteps: [0.5, 1, 2], headings: 2 });
+    tell("progress", {
+      stage: "layout",
+      loaded: 10,
+      total: 40,
+      fraction: 0.25,
+      pagesReady: 1,
+      complete: false,
+    });
+    tell("open", {
+      pageCount: 1,
+      zoomSteps: [0.5, 1, 2],
+      headings: 1,
+      complete: false,
+    });
+    expect(await screen.findByText("Page 1 of 1…")).toBeDefined();
+    expect(screen.getByRole("progressbar")).toBeDefined();
+    tell("pageschange", { pageCount: 5, headings: 2, complete: true });
+    await waitFor(() => {
+      expect(screen.queryByRole("progressbar")).toBeNull();
+    });
     tell("pagechange", { page: 2 });
     tell("viewchange", { zoom: "fixed", factor: 2, place: null });
     await user.click(screen.getByRole("button", { name: "Show outline" }));

@@ -76,6 +76,7 @@ impl PartialEq for StoryInputs {
 fn margin_story(section: &Section) -> Section {
     Section {
         line_pitch: None,
+        spacing_line_pitch: None,
         char_pitch: None,
         columns: crate::body::Columns::default(),
         ..*section
@@ -875,7 +876,15 @@ impl<'a> Layout<'a> {
             items,
         ));
         if let Some(index) = self.pending.take() {
+            let saved = self.output.line_count;
             self.adopt(index);
+            if self
+                .section
+                .line_numbers
+                .is_some_and(|n| n.restart == crate::body::LineNumberRestart::NewSection)
+            {
+                self.output.line_count = saved;
+            }
             // A continuous section started on the page before, so this page is not its first.
             self.section_title_page = None;
         } else if self.settings.side_margins != crate::styles::SideMargins::Section {

@@ -914,6 +914,14 @@ fn reads_the_line_pitch_of_a_document_grid() {
     // Without a type, the grid does not apply.
     assert_eq!(pitch(r#"<w:docGrid w:linePitch="360"/>"#), None);
     assert_eq!(pitch(""), None);
+    // `snapToChars` does not snap lines to a line grid, but keeps `spacing_line_pitch` for
+    // `w:beforeLines` / `w:afterLines`.
+    let snap =
+        last_section(r#"<w:sectPr><w:docGrid w:type="snapToChars" w:linePitch="360"/></w:sectPr>"#);
+    assert_eq!(
+        (snap.line_pitch, snap.spacing_line_pitch),
+        (None, Length::from_twips(360))
+    );
 }
 
 #[test]

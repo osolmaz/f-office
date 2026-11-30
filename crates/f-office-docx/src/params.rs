@@ -153,6 +153,25 @@ pub const EDGE_ALIGNED_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 /// - status: specified
 pub const COMPRESSING_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 
+/// The lowest compatibility mode in which a line under `compressPunctuation` stops trimming the
+/// trailing blank right half (`0.5 em`) of a closing punctuation mark at line end. Before this
+/// mode (compatibility modes 14 and earlier), any line whose trailing character is an unsplit
+/// full-width closing mark fits when removing half that mark's advance brings the line within
+/// width, regardless of alignment or `w:overflowPunct`.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const TRAILING_PUNCTUATION_TRIM_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
+/// The lowest compatibility mode in which hanging punctuation (`w:overflowPunct`) applies only to
+/// justified paragraphs outside table cells. Before this mode (compatibility modes 14 and
+/// earlier), hanging punctuation applies across all paragraph alignments (`left`, `center`,
+/// `right`, `both`) outside table cells whenever `w:docDefaults` names an East Asian font.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const HANGING_PUNCTUATION_JUSTIFIED_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
 /// The lowest compatibility mode in which the edge check of right-edge steps, on a target that
 /// counts Word's shares of a justified line's free space (`EdgeShares::ExactFree`), rounds the
 /// sum of the shares up to a glyph toward zero to whole parts of [`SHARE_PARTS_PER_POINT`]. In
@@ -1771,6 +1790,13 @@ pub const AUTOMATIC_SPACING: i64 = 280;
 /// - status: specified
 pub const FIXED_AUTOMATIC_SPACING: i64 = 100;
 
+/// The height of one line for `w:beforeLines` and `w:afterLines` where the section has no
+/// typed document grid (or inside headers and footers): 12 pt (240 twips).
+///
+/// - unit: half-EMUs
+/// - status: derived
+pub const SPACING_LINE_UNIT: Length = points(12);
+
 /// A double border is three times as wide as its line, and draws its first and last third.
 ///
 /// - unit: parts of the border width
@@ -3011,6 +3037,15 @@ pub const SCRIPT_SIZE: (i64, i64) = (2, 3);
 /// - unit: share of the font size
 /// - status: measured
 pub const SCRIPT_FALLBACK_LINE_SHARE: (i64, i64) = (1, 3);
+
+/// The smallest share of the run's size, cut toward zero to whole half-points, at which a font's
+/// `ySuperscriptYOffset` (`quirks::ScriptSize::FaceValues`), to the nearest half-point, keeps the
+/// font's own script values on that line: an offset below a quarter of the line falls back to
+/// [`SCRIPT_FALLBACK_SIZE`] for both superscripts and subscripts, line by line.
+///
+/// - unit: share of the font size
+/// - status: measured
+pub const SCRIPT_FALLBACK_OFFSET_MIN: (i64, i64) = (1, 4);
 
 /// The largest superscript y size of a font, as a share of its em, at which scripts take the
 /// font's own sizes (`quirks::ScriptSize::FaceValues`): the largest size seen to keep them,

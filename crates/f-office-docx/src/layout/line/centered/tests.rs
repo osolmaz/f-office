@@ -89,12 +89,83 @@ fn leaves_other_alignments_and_spacings_on_one_baseline() {
     for body in [
         paragraph("top", SINGLE, "", &[("a", 20), ("b", 40)]),
         paragraph("baseline", SINGLE, "", &[("a", 20), ("b", 40)]),
-        paragraph("center", exact, "", &[("a", 20), ("b", 40)]),
+        paragraph("baseline", exact, "", &[("a", 20), ("b", 40)]),
         paragraph("center", multiple, "", &[("a", 20), ("b", 40)]),
     ] {
         let moved = lay_out(&body, "", CenteredLine::MiddlesShared);
         assert_eq!(find(&moved, 'a').2, find(&moved, 'b').2, "{body}");
     }
+}
+
+#[test]
+fn aligns_exact_lines_at_center_and_top_with_and_without_space_for_ul() {
+    // 20 pt exact line with 12 pt ('a', win_top 9.6 pt, descent 2.4 pt, middle 3.6 pt = 15 dots)
+    // and 20 pt ('b', win_top 16 pt, descent 4 pt, middle 6 pt = 25 dots), followed by a
+    // reference paragraph ('r').
+    let exact = r#"w:line="400" w:lineRule="exact""#;
+    let body = paragraph("center", exact, "", &[("a", 24), ("b", 40)])
+        + &paragraph("top", exact, "", &[("c", 24)])
+        + &paragraph("baseline", exact, "", &[("r", 24)]);
+    let still = lay_out(&body, "", CenteredLine::OnBaseline);
+    let moved = lay_out(&body, "", CenteredLine::MiddlesShared);
+    let shifts =
+        |list: &DisplayList| ['a', 'b', 'c', 'r'].map(|ch| find(list, ch).2 - find(&still, ch).2);
+    // Without spaceForUL: center shifts down by (win_top - descent)/2 (3.6 pt and 6 pt), top
+    // shifts down by win_top (9.6 pt), and the following line keeps its place.
+    assert_eq!(shifts(&moved), [dots(36), dots(60), dots(96), 0]);
+    // With spaceForUL: the 20 pt exact line's alignment box rises 3/5 * 20 = 12 pt above the
+    // baseline, so center moves up by 6 pt (-2.4 pt for 12 pt, 0 pt for 20 pt) and top moves up
+    // by 12 pt (-2.4 pt for 12 pt).
+    let with_ul = lay_out_with_space_for_ul(&body);
+    assert_eq!(shifts(&with_ul), [-dots(24), 0, -dots(24), 0]);
+}
+
+fn lay_out_with_space_for_ul(body: &str) -> DisplayList {
+    use crate::body::Body;
+    use crate::layout::testing::{Fake, base_context, on_base_with, parse, sections_of};
+    use crate::layout::{Context, Layout, Stories};
+    use crate::reader::PartReader;
+    use crate::styles::{FontTable, Settings, SpaceForUl, Styles, Theme};
+    use crate::text::{Shaper, ShaperSettings};
+
+    let (device, quirks) = on_base_with(|p| p.with_variant(CenteredLine::MiddlesShared));
+    let settings_xml =
+        format!(r#"<w:settings xmlns:w="{W}"><w:compat><w:spaceForUL/></w:compat></w:settings>"#);
+    let settings_doc = parse(&settings_xml);
+    let settings = Settings::read(
+        &mut PartReader::new(&settings_doc),
+        settings_doc.root().unwrap(),
+    );
+    assert_eq!(settings.space_for_ul, SpaceForUl::On);
+    let doc = parse(&format!(r#"<w:body xmlns:w="{W}">{body}</w:body>"#));
+    let body = Body::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        (
+            crate::reader::settings::ReaderSettings::of(&quirks),
+            settings.mode_rules,
+        ),
+    );
+    let styles = Styles::default();
+    let context = Context {
+        device,
+        quirks,
+        ..base_context(&styles, &settings)
+    };
+    let stories = context.for_stories();
+    let sections = sections_of(&body, &Stories::default());
+    let (theme, table, shaper) = (
+        Theme::default(),
+        FontTable::default(),
+        ShaperSettings::base(),
+    );
+    Layout::new(
+        (&context, &stories),
+        &sections,
+        Shaper::new(&Fake, &theme, &table, &shaper),
+    )
+    .run_with_wraps(&body)
+    .list
 }
 
 /// Lays out `body` where the target's centered lines of multiple spacing take the variant

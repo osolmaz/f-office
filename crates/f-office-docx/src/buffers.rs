@@ -54,7 +54,8 @@ fn mark_blocks(blocks: &mut [Block], filled: &mut usize, counting: &Counting<'_>
 }
 
 fn mark_paragraph(paragraph: &mut Paragraph, filled: &mut usize, counting: &Counting<'_>) {
-    // A buffer that a run without content starts starts a text object at the next text.
+    // A buffer that a run without content starts starts a text object at the next text, and a
+    // run longer than a buffer occupies a buffer of its own so the next text starts a new one.
     let mut carried = false;
     for run in &mut paragraph.runs {
         let text = run
@@ -74,7 +75,7 @@ fn mark_paragraph(paragraph: &mut Paragraph, filled: &mut usize, counting: &Coun
         let (open, held) = open_marks(run, counting);
         if *filled + length > TEXT_BUFFER_LENGTH + open {
             run.starts_buffer = true;
-            carried |= run.content.is_empty();
+            carried |= run.content.is_empty() || length > TEXT_BUFFER_LENGTH;
             *filled = held
                 + if length > TEXT_BUFFER_LENGTH {
                     0
@@ -708,5 +709,48 @@ mod tests {
             // F-Office's count before the rule leaves the reference out.
             assert_eq!(count_after(&case, &text_only()), Some(4), "{case}");
         }
+    }
+
+    /// A run longer than `TEXT_BUFFER_LENGTH` (513+) occupies a buffer of its own and leaves the
+    /// next buffer empty (`filled = 0`), so the next text run in the same paragraph starts a new
+    /// buffer (including across an empty run) and fills from zero.
+    #[test]
+    fn run_after_oversized_run_starts_new_buffer_from_zero() {
+        let run = |length: usize| format!("<w:r><w:t>{}</w:t></w:r>", text(length));
+        let counting = text_only();
+        // 512 control and 513 boundary both mark the following run at index 1.
+        assert_eq!(
+            read_starts(&format!("<w:p>{}{}</w:p>", run(512), run(40)), &counting),
+            vec![vec![0, 1]]
+        );
+        assert_eq!(
+            read_starts(&format!("<w:p>{}{}</w:p>", run(513), run(40)), &counting),
+            vec![vec![0, 1]]
+        );
+        // Mid-paragraph oversized run: oversized run (1) and following run (2) both start buffers.
+        assert_eq!(
+            read_starts(
+                &format!("<w:p>{}{}{}{}</w:p>", run(40), run(600), run(40), run(100)),
+                &counting
+            ),
+            vec![vec![1, 2]]
+        );
+        // Empty run between oversized run and next text carries the buffer start to index 2.
+        assert_eq!(
+            read_starts(
+                &format!("<w:p>{}<w:r/>{}</w:p>", run(600), run(40)),
+                &counting
+            ),
+            vec![vec![0, 2]]
+        );
+        // Fill probe after 600: 40 + 400 + 72 fit (512); the 73rd 1-char run (index 75) overflows.
+        let body = format!(
+            "<w:p>{}{}{}{}</w:p>",
+            run(600),
+            run(40),
+            run(400),
+            run(1).repeat(80)
+        );
+        assert_eq!(read_starts(&body, &counting), vec![vec![0, 1, 75]]);
     }
 }

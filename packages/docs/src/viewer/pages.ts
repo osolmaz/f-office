@@ -148,6 +148,14 @@ export class PageLayer {
     this.#pages.get(page)?.replaceChildren(canvas);
   }
 
+  /** Drops stale low-res previews for pages invalidated by a Pass-2 backfill without blanking
+   * the currently visible canvas until the fresh drawing arrives. */
+  invalidate(pages: readonly number[]): void {
+    for (const page of pages) {
+      this.#previews.delete(page);
+    }
+  }
+
   /** Removes every page, drawing and mark, and starts the print sheets of a document of
    * `pageCount` pages. */
   clear(pageCount: number): void {

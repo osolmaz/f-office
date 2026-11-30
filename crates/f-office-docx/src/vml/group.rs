@@ -43,6 +43,7 @@ pub(super) fn read_floating(
         width,
         height,
         behind: z_index.is_some_and(|z| z < 0),
+        cell_layout: super::cell_layout(reader.doc, group),
         stack: z_index.map_or(0, i64::unsigned_abs),
         wrap: wrap(reader, group, style),
         ..Floating::in_part(reader.part())

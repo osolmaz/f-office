@@ -280,3 +280,48 @@ fn bounds_no_box_by_the_cells_text_top_on_a_later_page_of_the_cell() {
     assert_eq!(places[0].0, 1);
     assert_eq!(places[0], places[1]);
 }
+
+#[test]
+fn places_page_relative_cell_drawings_by_mode_and_layout_in_cell() {
+    use crate::ns::{A, WP, WPS};
+    let make = |lic: u8, h_from: &str, v_from: &str, v_inner: &str| {
+        let anchor = format!(
+            r#"<w:drawing><wp:anchor xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="{lic}" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="{h_from}"><wp:posOffset>127000</wp:posOffset></wp:positionH><wp:positionV relativeFrom="{v_from}">{v_inner}</wp:positionV><wp:extent cx="635000" cy="400000"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="1" name="B"/><a:graphic xmlns:a="{A}"><a:graphicData uri="{WPS}"><wps:wsp xmlns:wps="{WPS}"><wps:cNvSpPr txBox="1"/><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>d</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>"#
+        );
+        let cell = format!("<w:p><w:r>{anchor}</w:r><w:r><w:t>b</w:t></w:r></w:p>");
+        filler(2) + &table("", &[4000, 4000], &[("", &[&p("a"), &cell])])
+    };
+    let run = |mode: Option<u32>, body: &str| {
+        let target = on_base_with(|p| p.with_variant(CellDrawingBounds::InsideCell));
+        let list = pass_with(body, ("", mode), None, Numbering::default(), target).list;
+        find(&list, 'd')
+    };
+
+    let off = "<wp:posOffset>127000</wp:posOffset>";
+    // Mode 15 ignores layoutInCell="0": both lay out 10 pt (200 twips) below CELL_TEXT_TOP.
+    let m15_on = run(Some(15), &make(1, "column", "page", off));
+    let m15_off = run(Some(15), &make(0, "column", "page", off));
+    // Mode 14 honors layoutInCell: "1" counts from CELL_TEXT_TOP, "0" from page top (200 twips).
+    let m14_on = run(Some(14), &make(1, "column", "page", off));
+    let m14_off = run(Some(14), &make(0, "column", "page", off));
+    // Mode 15 v=page align="bottom" lies at CELL_TEXT_TOP.
+    let m15_align = run(
+        Some(15),
+        &make(1, "column", "page", "<wp:align>bottom</wp:align>"),
+    );
+    // Mode 15 h=page offset counts from the second cell's left edge (not page 0).
+    let m15_hpage = run(Some(15), &make(1, "page", "page", off));
+
+    assert_eq!(
+        (m15_on.2, m15_off.2, m14_on.2, m14_off.2, m15_align.2),
+        (
+            base(CELL_TEXT_TOP + 200),
+            base(CELL_TEXT_TOP + 200),
+            base(CELL_TEXT_TOP + 200),
+            base(200),
+            base(CELL_TEXT_TOP),
+        )
+    );
+    assert!(m14_off.1 < m14_on.1);
+    assert!(m15_hpage.1 > m14_off.1);
+}

@@ -25,19 +25,20 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: false,
     assetsInlineLimit: 65536,
-    cssCodeSplit: false,
+    cssCodeSplit: true,
     lib: {
       entry: {
         index: fileURLToPath(new URL("./src/index.ts", import.meta.url)),
+        styles: fileURLToPath(new URL("./src/styles.css", import.meta.url)),
       },
       formats: ["es"],
-      cssFileName: "styles",
     },
-    rollupOptions: {
+    rolldownOptions: {
       external: (id) =>
         EXTERNAL.some((pkg) => id === pkg || id.startsWith(`${pkg}/`)),
       output: {
         entryFileNames: "[name].js",
+        assetFileNames: "[name][extname]",
       },
     },
   },

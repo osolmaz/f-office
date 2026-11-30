@@ -10,11 +10,13 @@ declare module "react" {
         FOfficeDocsElement
       > & {
         chrome?: DocsChrome;
+        zoom?: string;
         target?: string;
         module?: string;
         wasm?: string;
         dictionaries?: string;
         "read-only"?: string;
+        "outline-button"?: string;
         "print-copies"?: string;
       };
     }

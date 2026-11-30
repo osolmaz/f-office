@@ -53,7 +53,7 @@ impl Kinsoku {
             EastAsianScript::Simplified => Self {
                 no_start: "!%),.:;>?]}¢¨°·ˇˉ―‖’”…‰′″›℃∶、。〃〉》」』】〕〗〞︶︺︾﹀﹄﹚﹜﹞！＂％＇），．：；？］｀｜｝～￠",
                 no_end: "$([{£¥·‘“〈《「『【〔〖〝﹙﹛﹝＄（．［｛￡￥",
-                hanging: "!%),.:;>?]}¢°·ˇ’”‰′″℃∶、。〃〉》」』】〕〗〞﹚﹜﹞！＂％＇），．：；？］｝￠",
+                hanging: "!%),.:;>?]}¢°·ˇ’”‰′″℃∶、。〃〉》」』】〕〗〞﹚﹜﹞！＂％＇），：；？］｝￠",
                 char_break: CharBreak::CjkNonHangul,
             },
             EastAsianScript::Traditional => Self {
@@ -82,6 +82,16 @@ impl Kinsoku {
     pub const fn without_hanging(self) -> Self {
         Self {
             hanging: "",
+            ..self
+        }
+    }
+
+    /// The same sets with the hanging punctuation set of `source` (used when `w:kinsoku` is off
+    /// while `w:overflowPunct` stays on).
+    #[must_use]
+    pub const fn with_hanging_of(self, source: Self) -> Self {
+        Self {
+            hanging: source.hanging,
             ..self
         }
     }

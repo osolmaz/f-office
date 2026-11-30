@@ -28,6 +28,8 @@ export type {
   DocsSource,
   HighlightItem,
   LoadedDocumentInfo,
+  OpenProgress,
+  OpenProgressStage,
   PageRect,
   ScrollToOptions,
   ZoomSetting,

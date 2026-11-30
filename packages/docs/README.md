@@ -2,12 +2,13 @@
 
 Drop-in browser **F-Office Docs** Web Component (`<f-office-docs>` and `FOfficeDocs`) backed by the pure-Rust `f-office-docs` session engine and the unified `@f-office/core` WebAssembly module:
 
+- Progressive Page-1-first loading: parses the DOCX once, renders Page 1 immediately while laying out remaining pages in short non-blocking worker slices, and emits structured `progress` and `pageschange` updates (including automatic invalidation when multi-pass fields like `NUMPAGES` resolve).
 - Word-grade text selection, mobile touch handles, RTL/ligature/hyphenation hit-testing, lazy CJK/SE-Asian word-break dictionaries, hyperlinks, outline panel, accessible reading layer, and vector PDF export.
 - HiDPI DPI cap (`MAX_PAGE_SIDE = 4096`, `MAX_PAGE_PIXELS = 12M`), 64M-pixel hot page budget, zero-blank downscaled scroll-back previews, `requestAnimationFrame`-coalesced scroll updates, and on-demand mobile-friendly print copies.
 - Native-feeling 2-finger touch pinch and trackpad/Ctrl+wheel zoom.
 - On-demand verified Compatifont CDN font loading (`https://cdn.compatifont.com/v0.1.2`) by default, or custom `FontFetcher` / `@compatifont/fonts`.
 
-Defaults to `chrome="none"` and `readOnly: true` so embeds stay headless and interactive editing lands additively with no breaking API changes. For a full Google Docs–style React 19 UI (menus, toolbar, dialogs, composable provider), see [`@f-office/docs-react`](../docs-react/README.md).
+Defaults to `chrome="none"` (hiding both the built-in header bar and the floating outline toggle button; set `outline-button` / `outlineButton: true` to show only the floating outline toggle) and `readOnly: true` so embeds stay headless and interactive editing lands additively with no breaking API changes. For a full Google Docs–style React 19 UI (menus, toolbar, dialogs, composable provider), see [`@f-office/docs-react`](../docs-react/README.md).
 
 ## Install
 
@@ -24,6 +25,7 @@ const docs = new FOfficeDocs(document.getElementById("doc-host")!, {
   readOnly: true,
   chrome: "none",
   zoom: "fit-width",
+  onProgress: (p) => console.log(p.stage, p.fraction, `${p.pagesReady} pages ready`),
   onPageChange: (page, total) => console.log(`Page ${page + 1} / ${total}`),
   onZoomChange: (zoom) => console.log(`Zoom ${Math.round(zoom * 100)}%`),
 });
@@ -64,6 +66,14 @@ defineFOfficeDocsElement();
   style="height: 80vh"
 ></f-office-docs>
 ```
+
+### Progressive loading events
+
+`<f-office-docs>` opens as soon as Page 1 is laid out and continues streaming remaining pages in the background:
+
+- `open`: fires when Page 1 is ready (`detail: { pageCount, zoomSteps, headings, complete }`).
+- `pageschange`: fires as more pages arrive (`detail: { pageCount, headings, complete }`).
+- `progress`: fires across `engine`, `scan`, `fonts`, `layout`, and `render` stages (`detail: OpenProgress` with `stage`, `loaded`, `total`, `fraction`, `pagesReady`, and `complete`).
 
 ## Headless React 19 snippet
 

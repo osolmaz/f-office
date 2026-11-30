@@ -70,6 +70,7 @@ impl Layout<'_> {
             kept: None,
             wrapped: None,
             would_hang: false,
+            hung: false,
             anchors: Vec::new(),
             hyphen: None,
             written_end_spaces: 0,

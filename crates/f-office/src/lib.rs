@@ -8,9 +8,12 @@
 use std::fmt;
 
 pub mod edit;
+mod incremental;
 mod pictures;
 #[cfg(any(test, feature = "development"))]
 pub mod suite;
+
+pub use incremental::{LayoutContinuation, LayoutProgress, PreparedDocument};
 
 #[cfg(any(test, feature = "development"))]
 use f_office_docx::PlacedLine;

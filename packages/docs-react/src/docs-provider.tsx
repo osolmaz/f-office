@@ -25,6 +25,7 @@ import {
   type FontMode,
   type FontSource,
   type LocalFont,
+  type OpenProgress,
 } from "@f-office/docs";
 import {
   available,
@@ -52,6 +53,7 @@ import {
   type Theme,
 } from "./theme.js";
 import { cn } from "./ui/utils.js";
+import { PortalThemeContext } from "./ui/portal-theme.js";
 import * as urlFile from "./url-file.js";
 
 let defaultKeeper: Keeper | null = null;
@@ -69,6 +71,8 @@ type Shown = {
   zoomSteps: readonly number[];
   page: number;
   pageCount: number;
+  layoutComplete: boolean;
+  progress: OpenProgress | null;
 };
 
 const NOTHING_SHOWN: Shown = {
@@ -78,6 +82,8 @@ const NOTHING_SHOWN: Shown = {
   zoomSteps: [],
   page: 0,
   pageCount: 0,
+  layoutComplete: true,
+  progress: null,
 };
 
 function zoomValue(view: View): string {
@@ -202,6 +208,7 @@ export function DocsProvider({
   const keeper = keeperProp === undefined ? getDefaultKeeper() : keeperProp;
   const picker = useRef<HTMLInputElement>(null);
   const elementRef = useRef<FOfficeDocsElement | null>(null);
+  const openFileSeqRef = useRef(0);
 
   const [target, setTargetState] = useState(() =>
     readUrlParams ? urlTarget(window.location.search) : "word-win",
@@ -334,9 +341,41 @@ export function DocsProvider({
     setShown((before) => ({ ...before, zoom: zoomValue(view) }));
   });
   const onOpenEvent = useEffectEvent((event: Event) => {
-    const { pageCount, zoomSteps } = (event as CustomEvent<DocsEvents["open"]>)
-      .detail;
-    setShown((before) => ({ ...before, pageCount, zoomSteps, page: 0 }));
+    const { pageCount, zoomSteps, complete } = (
+      event as CustomEvent<DocsEvents["open"]>
+    ).detail;
+    const isComplete = complete ?? true;
+    setShown((before) => ({
+      ...before,
+      pageCount,
+      zoomSteps,
+      page: 0,
+      layoutComplete: isComplete,
+      progress: isComplete ? null : before.progress,
+    }));
+  });
+  const onPagesChange = useEffectEvent((event: Event) => {
+    const { pageCount, complete } = (
+      event as CustomEvent<DocsEvents["pageschange"]>
+    ).detail;
+    setShown((before) => ({
+      ...before,
+      pageCount,
+      layoutComplete: complete,
+      progress: complete ? null : before.progress,
+    }));
+  });
+  const onProgressEvent = useEffectEvent((event: Event) => {
+    const progress = (event as CustomEvent<DocsEvents["progress"]>).detail;
+    setShown((before) => ({
+      ...before,
+      progress: progress.complete ? null : progress,
+    }));
+  });
+  const onErrorEvent = useEffectEvent(() => {
+    setShown((before) =>
+      before.progress === null ? before : { ...before, progress: null },
+    );
   });
   const onPageChange = useEffectEvent((event: Event) => {
     const { page } = (event as CustomEvent<DocsEvents["pagechange"]>).detail;
@@ -370,6 +409,9 @@ export function DocsProvider({
     if (!el) return;
     el.addEventListener("viewchange", onViewChange);
     el.addEventListener("open", onOpenEvent);
+    el.addEventListener("pageschange", onPagesChange);
+    el.addEventListener("progress", onProgressEvent);
+    el.addEventListener("error", onErrorEvent);
     el.addEventListener("pagechange", onPageChange);
     el.addEventListener("outlinechange", onOutlineChange);
     el.addEventListener("selectionchange", onSelectionChange);
@@ -377,6 +419,9 @@ export function DocsProvider({
     return () => {
       el.removeEventListener("viewchange", onViewChange);
       el.removeEventListener("open", onOpenEvent);
+      el.removeEventListener("pageschange", onPagesChange);
+      el.removeEventListener("progress", onProgressEvent);
+      el.removeEventListener("error", onErrorEvent);
       el.removeEventListener("pagechange", onPageChange);
       el.removeEventListener("outlinechange", onOutlineChange);
       el.removeEventListener("selectionchange", onSelectionChange);
@@ -391,19 +436,27 @@ export function DocsProvider({
     }
     el.target = target;
     el.fontSource = resolvedFontSource;
-    if (file) {
-      const { view } = file;
-      void el.open(file.bytes, file.name).then(
-        () => {
-          if (view) {
-            el.showView(view);
-          } else if (el.clientWidth < NARROW) {
-            el.setZoom("fit-width");
-          }
-        },
-        () => undefined,
-      );
+    if (!file) {
+      return;
     }
+    let cancelled = false;
+    const { view } = file;
+    void el.open(file.bytes, file.name).then(
+      () => {
+        if (cancelled) {
+          return;
+        }
+        if (view) {
+          el.showView(view);
+        } else if (el.clientWidth < NARROW) {
+          el.setZoom("fit-width");
+        }
+      },
+      () => undefined,
+    );
+    return () => {
+      cancelled = true;
+    };
   }, [mountId, target, file, generation, fonts, installed, resolvedFontSource]);
 
   useEffect(() => {
@@ -416,7 +469,11 @@ export function DocsProvider({
       if (!picked) {
         return;
       }
+      const seq = ++openFileSeqRef.current;
       void picked.arrayBuffer().then((bytes) => {
+        if (seq !== openFileSeqRef.current) {
+          return;
+        }
         if (readUrlParams) {
           urlFile.dropFileParameter();
         }
@@ -603,34 +660,36 @@ export function DocsProvider({
 
   return (
     <DocsContext value={store}>
-      <div
-        data-f-office-theme={theme}
-        className={cn(
-          "f-office-docs-root flex h-full min-h-0 flex-col bg-background text-foreground",
-          className,
-        )}
-        onDragOver={(event) => {
-          event.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => {
-          setDragging(false);
-        }}
-        onDrop={drop}
-      >
-        {children}
-        <input
-          ref={picker}
-          className="hidden"
-          type="file"
-          accept=".docx"
-          aria-label="DOCX file"
-          onChange={(event) => {
-            openFile(docxFile(event.target.files));
-            event.target.value = "";
+      <PortalThemeContext value={theme}>
+        <div
+          data-f-office-theme={theme}
+          className={cn(
+            "f-office-docs-root flex h-full min-h-0 flex-col bg-background text-foreground",
+            className,
+          )}
+          onDragOver={(event) => {
+            event.preventDefault();
+            setDragging(true);
           }}
-        />
-      </div>
+          onDragLeave={() => {
+            setDragging(false);
+          }}
+          onDrop={drop}
+        >
+          {children}
+          <input
+            ref={picker}
+            className="hidden"
+            type="file"
+            accept=".docx"
+            aria-label="DOCX file"
+            onChange={(event) => {
+              openFile(docxFile(event.target.files));
+              event.target.value = "";
+            }}
+          />
+        </div>
+      </PortalThemeContext>
     </DocsContext>
   );
 }

@@ -293,22 +293,16 @@ impl Layout<'_> {
     /// compressed punctuation the halves shrink when the line runs past its width, and where
     /// the document spreads gaps the gaps share the room left on a line without spaces. Both
     /// are 0 on other lines.
-    fn punctuation_steps(
-        &self,
-        line: &Line,
-        props: &ParaProps,
-        place: LinePlace,
-        shift: &Shift,
-    ) -> (Length, Length) {
-        if !props.alignment.is_some_and(Alignment::justified) {
+    fn punctuation_steps(&self, line: &Line, props: &ParaProps, shift: &Shift) -> (Length, Length) {
+        if !line.hung && !props.alignment.is_some_and(Alignment::justified) {
             return (Length::ZERO, Length::ZERO);
         }
         let shrink = (self.settings.punctuation == crate::styles::Punctuation::Compressed)
-            .then(|| compressed_marks(line, place.width - line.width(), self.mark_sides()))
+            .then(|| compressed_marks(line, shift.spread, self.mark_sides()))
             .flatten();
         match shrink {
             Some(shrink) => (shrink, Length::ZERO),
-            None if self.settings.gap_spread == crate::styles::GapSpread::Spread => {
+            None if self.settings.gap_spread == crate::styles::GapSpread::Spread || line.hung => {
                 (Length::ZERO, spread_over_gaps(line, shift.spread))
             }
             None => (Length::ZERO, Length::ZERO),
@@ -605,7 +599,7 @@ impl Layout<'_> {
         // past it, with the halves of `Device::line_start` (`Self::column_dot`); a line at a
         // drawing's wrap edge can count from that edge's own dot (`Self::line_edge`).
         let (left, from) = self.line_edge(&place, props);
-        let (mark_shrink, gap_extra) = self.punctuation_steps(line, props, place, &shift);
+        let (mark_shrink, gap_extra) = self.punctuation_steps(line, props, &shift);
         let (shift, shares, narrowing) = self.narrowed_shift(line, props, (shift, mark_shrink));
         let counted_shares = self.counted_shares(line, &shift, (shares, mark_shrink));
         let origin = Origin {

@@ -2,6 +2,7 @@ import {
   fixedValue,
   type CommandId,
   type FontMode,
+  type OpenProgress,
 } from "@f-office/docs/chrome";
 import type { Theme } from "./theme.js";
 
@@ -21,6 +22,10 @@ export type ChromeState = {
   readonly zoomSteps: readonly number[];
   readonly page: number;
   readonly pageCount: number;
+  /** Whether full-document layout has finished (`false` while remaining pages stream). */
+  readonly layoutComplete: boolean;
+  /** Active loading/pagination progress snapshot, or `null` when idle. */
+  readonly progress: OpenProgress | null;
   readonly theme: Theme;
   readonly fonts: FontMode;
   /** Whether the browser supports reading locally installed fonts. */

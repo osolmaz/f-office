@@ -1,5 +1,3 @@
-import "./styles.css";
-
 export { DocsApp, type DocsAppProps } from "./docs-app.js";
 export { DocsCanvas } from "./docs-canvas.js";
 export {

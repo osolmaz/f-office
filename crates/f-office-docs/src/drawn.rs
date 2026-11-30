@@ -165,6 +165,33 @@ impl Drawings {
         }
     }
 
+    /// Synchronizes page count and sizes while incremental layout streams or finalizes:
+    /// preserves already-drawn pages unless their index is in `invalidated` or their size changed.
+    pub(crate) fn sync_pages(&mut self, new_sizes: &[(f64, f64)], invalidated: &[usize]) {
+        let old_len = self.pages.len();
+        let new_len = new_sizes.len();
+        if new_len > old_len {
+            self.pages.resize(new_len, PageDrawing::default());
+        } else if new_len < old_len {
+            self.pages.truncate(new_len);
+        }
+        for (idx, (&old_size, &new_size)) in self.sizes.iter().zip(new_sizes).enumerate() {
+            if old_size != new_size
+                && let Some(slot) = self.pages.get_mut(idx)
+            {
+                slot.drawn = None;
+                slot.asked = None;
+            }
+        }
+        for &idx in invalidated {
+            if let Some(slot) = self.pages.get_mut(idx) {
+                slot.drawn = None;
+                slot.asked = None;
+            }
+        }
+        self.sizes = new_sizes.to_vec();
+    }
+
     /// The pixels of the drawing of `page` that the shell holds, 0 without one.
     fn pixels(&self, page: usize) -> u64 {
         let (Some(dpi), Some(&(width, height))) = (self.drawn(page), self.sizes.get(page)) else {

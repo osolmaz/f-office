@@ -35,7 +35,8 @@ fn opened() -> Session {
 
 #[test]
 fn names_the_fonts_that_a_document_needs_as_json() {
-    let needs = json(&Session::fonts_needed(&docx(), Some("word-win")).unwrap());
+    let target = f_office::Target::all().next().unwrap().to_string();
+    let needs = json(&Session::fonts_needed(&docx(), Some(&target)).unwrap());
     assert_eq!(needs[0]["family"], "Calibri");
     assert!(needs[0]["tried"].is_array());
     assert!(matches!(
@@ -576,4 +577,149 @@ fn opens_from_random_access_source_streams_pdf_and_uses_progressive_draft() {
     session.write_pdf_to(&mut streamed).unwrap();
     assert!(streamed.starts_with(b"%PDF-"));
     assert_eq!(streamed, session.pdf().unwrap());
+}
+
+fn five_page_docx() -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut body = String::new();
+    let rpr = r#"<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr>"#;
+    for page in 1..=5 {
+        let br = if page > 1 {
+            r#"<w:br w:type="page"/>"#
+        } else {
+            ""
+        };
+        let _ = write!(
+            body,
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r>{rpr}{br}<w:t>Chapter {page}</w:t></w:r></w:p>"#
+        );
+        for line in 1..=6 {
+            let _ = write!(
+                body,
+                "<w:p><w:r>{rpr}<w:t>Paragraph {line} on page {page} of the document.</w:t></w:r></w:p>"
+            );
+        }
+    }
+    f_office_docx::testing::docx(&body).zip().unwrap()
+}
+
+fn step_until_complete(session: &mut Session, max_blocks: usize) -> (usize, u64, Vec<u64>) {
+    let mut steps = 0;
+    let mut last_count = 1u64;
+    let mut invalidated = Vec::new();
+    loop {
+        let step = json(&session.step_layout(max_blocks).unwrap());
+        let count = step["pageCount"].as_u64().unwrap();
+        assert!(count >= last_count);
+        last_count = count;
+        for page in step["invalidatedPages"].as_array().unwrap() {
+            if let Some(idx) = page.as_u64() {
+                invalidated.push(idx);
+            }
+        }
+        steps += 1;
+        assert!(steps < 100, "incremental layout did not converge");
+        if step["complete"].as_bool().unwrap() {
+            return (steps, last_count, invalidated);
+        }
+    }
+}
+
+fn open_sync_session(bytes: &[u8]) -> (Session, Value) {
+    let mut session = Session::new();
+    let _ = session.add_font(CARLITO).unwrap();
+    let facts = json(&session.open(bytes, None).unwrap());
+    (session, facts)
+}
+
+#[test]
+fn stages_and_opens_incrementally_from_page_one_matching_sync_open() {
+    let bytes = five_page_docx();
+    let source: std::sync::Arc<dyn crate::RandomAccessRead> =
+        std::sync::Arc::new(VecSource(bytes.clone()));
+    let (sync_session, sync_facts) = open_sync_session(&bytes);
+    assert_eq!(sync_facts["pageCount"], 5);
+
+    let mut inc = Session::new();
+    let needs = json(&inc.stage_source(source, None).unwrap());
+    assert_ne!(needs.as_array().unwrap().len(), 0);
+    let _ = inc.add_font(CARLITO).unwrap();
+    let first = json(&inc.begin_open_staged().unwrap());
+    assert_eq!(
+        (&first["pageCount"], &first["complete"]),
+        (&json("1"), &json("false"))
+    );
+    inc.resize(800.0, 600.0, 1.0).unwrap();
+
+    // Page 0 is already drawable and matches synchronous open pixel-for-pixel before Pages 2..5 lay out!
+    assert_eq!(
+        inc.draw(0, 96).unwrap(),
+        sync_session.print_page(0, 96).unwrap()
+    );
+
+    let (steps, final_count, _) = step_until_complete(&mut inc, 4);
+    assert!(
+        steps > 1 && final_count == 5,
+        "steps={steps}, pages={final_count}"
+    );
+    assert_eq!(
+        inc.print_page(4, 96).unwrap(),
+        sync_session.print_page(4, 96).unwrap()
+    );
+    assert_eq!(inc.pdf().unwrap(), sync_session.pdf().unwrap());
+}
+
+#[test]
+fn mid_stream_find_fast_forwards_incremental_layout() {
+    let bytes = five_page_docx();
+    let mut inc_find = Session::new();
+    let _ = inc_find.stage_docx(&bytes, None).unwrap();
+    let _ = inc_find.add_font(CARLITO).unwrap();
+    assert_eq!(
+        json(&inc_find.begin_open_staged().unwrap())["complete"],
+        false
+    );
+    assert_eq!(inc_find.find("Chapter 5").unwrap(), 1);
+}
+
+#[test]
+fn incremental_open_handles_two_pass_numpages_and_invalidates_changed_page() {
+    let rpr = r#"<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr>"#;
+    let body = format!(
+        concat!(
+            r#"<w:p><w:r>{rpr}<w:t>Total: </w:t></w:r>"#,
+            r#"<w:r>{rpr}<w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r>{rpr}<w:instrText> NUMPAGES </w:instrText></w:r>"#,
+            r#"<w:r>{rpr}<w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r>{rpr}<w:t>1</w:t></w:r>"#,
+            r#"<w:r>{rpr}<w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r>{rpr}<w:br w:type="page"/><w:t>Second page body</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r>{rpr}<w:br w:type="page"/><w:t>Third page body</w:t></w:r></w:p>"#,
+        ),
+        rpr = rpr,
+    );
+    let bytes = f_office_docx::testing::docx(&body).zip().unwrap();
+
+    let mut sync_session = Session::new();
+    let _ = sync_session.add_font(CARLITO).unwrap();
+    assert_eq!(
+        json(&sync_session.open(&bytes, None).unwrap())["pageCount"],
+        3
+    );
+    let expected_page0 = sync_session.print_page(0, 96).unwrap();
+
+    let mut inc = Session::new();
+    let _ = inc.stage_docx(&bytes, None).unwrap();
+    let _ = inc.add_font(CARLITO).unwrap();
+    let first = json(&inc.begin_open_staged().unwrap());
+    assert_eq!(first["pageCount"], 1);
+    assert_eq!(first["complete"], false);
+
+    let (_, final_count, invalidated) = step_until_complete(&mut inc, 1);
+    assert_eq!(final_count, 3);
+    assert!(
+        invalidated.contains(&0),
+        "expected page 0 to be invalidated when NUMPAGES updated 1 -> 3"
+    );
+    assert_eq!(inc.print_page(0, 96).unwrap(), expected_page0);
 }

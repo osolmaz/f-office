@@ -1569,6 +1569,64 @@ fn a_section_starts_on_the_page_of_a_break_that_holds_only_line_numbers() {
 }
 
 #[test]
+fn continuous_sections_update_line_numbers_mid_page() {
+    let p = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let texts = |body: &str, page: usize| -> Vec<String> {
+        lay_out(body, NORMAL, None).pages()[page]
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                f_office_paint::Item::Glyphs(run) => Some(run.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let cont = "<w:type w:val=\"continuous\"/>";
+    // Off -> on -> off mid-page draws numbers only for the middle section.
+    let body = format!(
+        "{}<w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>\
+         {}<w:p><w:pPr><w:sectPr>{cont}<w:lnNumType w:countBy=\"1\"/></w:sectPr></w:pPr><w:r><w:t>B</w:t></w:r></w:p>\
+         {}<w:sectPr>{cont}</w:sectPr>",
+        p("S1"),
+        p("S2"),
+        p("S3")
+    );
+    let page0 = texts(&body, 0);
+    assert!(page0.contains(&"1".to_string()) && page0.contains(&"2".to_string()));
+    assert!(!page0.contains(&"3".to_string()));
+
+    // Mid-page restart="newSection" resets immediately and continues across a page break.
+    let body = format!(
+        "<w:p><w:pPr><w:sectPr><w:lnNumType w:countBy=\"1\"/></w:sectPr></w:pPr><w:r><w:t>A</w:t></w:r></w:p>\
+         {}<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>C</w:t></w:r></w:p>\
+         <w:sectPr>{cont}<w:lnNumType w:countBy=\"1\" w:restart=\"newSection\"/></w:sectPr>",
+        p("B")
+    );
+    let list = lay_out(&body, NORMAL, None);
+    let ones: Vec<usize> = find_all(&list, '1').iter().map(|found| found.0).collect();
+    let twos: Vec<usize> = find_all(&list, '2').iter().map(|found| found.0).collect();
+    assert_eq!((ones, twos), (vec![0, 0], vec![1]));
+
+    // Mid-page restart="continuous" keeps counting; restart="newPage" keeps the page's start
+    // offset until the next page.
+    let body = format!(
+        "<w:p><w:pPr><w:sectPr><w:lnNumType w:countBy=\"1\"/></w:sectPr></w:pPr><w:r><w:t>A</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:sectPr>{cont}<w:lnNumType w:countBy=\"1\" w:restart=\"continuous\"/></w:sectPr></w:pPr><w:r><w:t>B</w:t></w:r></w:p>\
+         {}<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>D</w:t></w:r></w:p>\
+         <w:sectPr>{cont}<w:lnNumType w:countBy=\"1\" w:restart=\"newPage\" w:start=\"10\"/></w:sectPr>",
+        p("C")
+    );
+    let page0 = texts(&body, 0);
+    let page1 = texts(&body, 1);
+    assert!(
+        page0.contains(&"1".to_string())
+            && page0.contains(&"2".to_string())
+            && page0.contains(&"3".to_string())
+    );
+    assert!(page1.contains(&"11".to_string()));
+}
+
+#[test]
 fn a_section_starts_on_the_page_of_a_break_that_holds_only_an_empty_shaded_paragraph() {
     // The empty paragraph that ends the section after the page break is shaded white or gray.
     // Its fill keeps the next section off the new page no more than its line number would:

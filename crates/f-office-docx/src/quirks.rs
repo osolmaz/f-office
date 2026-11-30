@@ -944,7 +944,9 @@ pub enum ScriptSize {
     /// `params::SCRIPT_FALLBACK_SIZE` of the run's size instead, to the nearest half-point, for
     /// both kinds of script; those limits are the edges of the values seen, not exact bounds. So
     /// does a script whose own size comes to at most `params::SCRIPT_FALLBACK_LINE_SHARE` of the
-    /// run's size, line by line. Under [`ScriptPlacement::AlignsLineEdges`], a superscript that
+    /// run's size or whose superscript y offset, to the nearest half-point, lies below
+    /// `params::SCRIPT_FALLBACK_OFFSET_MIN` of the run's size (cut toward zero to whole
+    /// half-points), line by line. Under [`ScriptPlacement::AlignsLineEdges`], a superscript that
     /// takes that size meets the top of its line with no cap by the font's offset, the font's top
     /// no higher than its em; in a font made for East Asian text it rises by the size it loses.
     /// A subscript that takes that size meets the bottom of its line with no cap by its font's

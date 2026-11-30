@@ -149,21 +149,46 @@ impl Layout<'_> {
         held
     }
 
-    /// The place down of a drawing whose position down is `position`, and the cell's text top
-    /// that it counts from, or none. In a table cell, a drawing placed from the margins by an
-    /// offset counts from the cell's text top, and one aligned down from the margins lies at the
-    /// cell's text top where the target puts it there, whatever its alignment, as one aligned
-    /// to the top of the cell's text.
-    fn cell_down(&self, position: Position) -> (Position, Option<Length>) {
+    /// Whether a drawing anchored in a table cell is laid out inside its cell: always in
+    /// compatibility mode 15+ (`uses_modern_floating_layout`), and in earlier modes only when
+    /// `layoutInCell` is set.
+    fn lays_out_in_cell(&self, drawing: &Floating) -> bool {
+        self.column.cell.is_some()
+            && (drawing.cell_layout == crate::floating::CellLayout::InCell
+                || self.uses_modern_floating_layout())
+    }
+
+    /// The place down of a drawing whose position down is `drawing.v`, and the cell's text top
+    /// that it counts from, or none. In a table cell laid out inside the cell, a drawing placed
+    /// from the margins by an offset (or from any page/margin area on a target with
+    /// `CellDrawingBounds::InsideCell`) counts from the cell's text top, and one aligned down
+    /// from a page or margin area lies at the cell's text top on that target.
+    fn cell_down(&self, drawing: &Floating) -> (Position, Option<Length>) {
+        let position = drawing.v;
+        if !self.lays_out_in_cell(drawing) {
+            return (position, None);
+        }
+        let inside_cell = decisions::aligns_at_cell_top(&self.context.quirks);
+        let area = match position.from {
+            Relative::Area(PageArea::Margin) => true,
+            Relative::Area(_) => inside_cell,
+            _ => false,
+        };
+        let by_offset = area && position.align.is_none() && position.share.is_none();
         let at_cell_top = self.on_cells_first_page()
-            && aligned_from_margin(position)
-            && decisions::aligns_at_cell_top(&self.context.quirks);
-        let cell_top = self
-            .cell_top
-            .filter(|_| from_margin_by_offset(position) || at_cell_top);
+            && inside_cell
+            && matches!(position.from, Relative::Area(_))
+            && position.align.is_some();
+        let cell_top = self.cell_top.filter(|_| by_offset || at_cell_top);
         let position = if at_cell_top {
             Position {
+                from: Relative::Area(PageArea::Margin),
                 align: Some(Align::Start),
+                ..position
+            }
+        } else if cell_top.is_some() {
+            Position {
+                from: Relative::Area(PageArea::Margin),
                 ..position
             }
         } else {
@@ -172,14 +197,18 @@ impl Layout<'_> {
         (position, cell_top)
     }
 
-    /// Where a drawing `width` wide that its place puts at `(x, y)` lies: in a table cell,
-    /// inside the cell where the target keeps a drawing that wraps text there.
+    /// Where a drawing `width` wide that its place puts at `(x, y)` lies: in a table cell laid
+    /// out inside the cell, inside the cell where the target keeps a drawing that wraps text
+    /// there.
     fn in_cell(
         &self,
         drawing: &Floating,
         (x, y): (Length, Length),
         width: Length,
     ) -> (Length, Length) {
+        if !self.lays_out_in_cell(drawing) {
+            return (x, y);
+        }
         let (quirks, wraps) = (&self.context.quirks, drawing.wrap.is_some());
         let x = self.cell_sides.map_or(x, |sides| {
             decisions::cell_drawing_left(quirks, (x, width), (sides, wraps))
@@ -217,7 +246,7 @@ impl Layout<'_> {
             right,
             bottom,
         } = self.aligned_effect(drawing, size);
-        let (position, across) = self.across(drawing.h, horizontal);
+        let (position, across) = self.across(drawing, horizontal);
         let x = place(
             position,
             (size.width, left, right),
@@ -225,7 +254,7 @@ impl Layout<'_> {
             &across,
             self.column.left,
         );
-        let (place_down, cell_top) = self.cell_down(drawing.v);
+        let (place_down, cell_top) = self.cell_down(drawing);
         let down = match cell_top {
             Some(top) => Areas {
                 text: (top, vertical.text.1),
@@ -701,17 +730,39 @@ impl Layout<'_> {
 
     /// The horizontal position of a drawing and the areas that it counts from. A drawing
     /// placed from the column counts from the text column that holds its anchor, which in a
-    /// table cell is the cell's: it takes the place of the margins. In a table cell, a drawing
-    /// placed from the margins counts from the cell's text column too.
-    fn across(&self, h: Position, areas: Areas) -> (Position, Areas) {
+    /// table cell laid out inside the cell is the cell's: it takes the place of the margins. In
+    /// a table cell laid out inside the cell, a drawing placed from the margins counts from the
+    /// cell's text column too, and one placed from the page by offset counts from the cell's
+    /// left edge on targets with `CellDrawingBounds::InsideCell`.
+    fn across(&self, drawing: &Floating, areas: Areas) -> (Position, Areas) {
         let h = Position {
-            align: h
+            align: drawing
+                .h
                 .align
                 .map(|align| align.on_page(self.current_page_is_even())),
-            ..h
+            ..drawing.h
         };
-        let in_cell = self.column.cell.is_some();
-        if h.from != Relative::Column && !(in_cell && h.from == Relative::Area(PageArea::Margin)) {
+        let in_cell_layout = self.lays_out_in_cell(drawing);
+        if self.column.cell.is_some() && !in_cell_layout {
+            return (h, areas);
+        }
+        if in_cell_layout
+            && h.from == Relative::Area(PageArea::Page)
+            && h.share.is_none()
+            && decisions::aligns_at_cell_top(&self.context.quirks)
+            && let Some(sides) = self.cell_sides
+        {
+            return (
+                h,
+                Areas {
+                    page: sides,
+                    ..areas
+                },
+            );
+        }
+        if h.from != Relative::Column
+            && !(in_cell_layout && h.from == Relative::Area(PageArea::Margin))
+        {
             return (h, areas);
         }
         let column = (self.column.left, self.column.left + self.column.width);
@@ -1888,19 +1939,6 @@ impl Areas {
             PageArea::EndMargin => self.end_margin,
         }
     }
-}
-
-/// Whether a drawing is aligned from the margins, to their start, center or end.
-fn aligned_from_margin(position: Position) -> bool {
-    position.from == Relative::Area(PageArea::Margin) && position.align.is_some()
-}
-
-/// Whether a drawing is placed from the margins by an offset, without an alignment or a share
-/// of the area: in a table cell it counts from the cell's text top.
-fn from_margin_by_offset(position: Position) -> bool {
-    position.from == Relative::Area(PageArea::Margin)
-        && position.align.is_none()
-        && position.share.is_none()
 }
 
 /// Why the layout has no letters of a line of text that fills its box.

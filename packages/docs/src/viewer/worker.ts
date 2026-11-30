@@ -22,23 +22,85 @@ type SessionCtor = {
 /** The parts of the module's JavaScript glue that the worker uses. */
 type GlueModule = {
   default: (init?: {
-    module_or_path: string;
+    module_or_path: string | Response;
   }) => Promise<{ memory?: WebAssembly.Memory } | undefined>;
   Session: SessionCtor;
 };
 
 /** The parts of `@f-office/core` used when `module` is `"@f-office/core"`. */
 type CoreModule = {
-  init: (source?: string) => Promise<void>;
+  init: (source?: string | Response) => Promise<void>;
   wasmMemoryBytes?: () => number;
   Session: SessionCtor;
 };
 
+/**
+ * Fetches `wasmUrl` with a streaming byte counter that posts `"engine"` progress updates while
+ * preserving `WebAssembly.instantiateStreaming` zero-copy compilation.
+ */
+async function fetchWasmWithProgress(
+  wasmUrl: string,
+  post: (message: FromWorker) => void,
+): Promise<Response> {
+  const response = await fetch(wasmUrl);
+  if (!response.ok || !response.body || typeof TransformStream === "undefined") {
+    return response;
+  }
+  const contentLength = Number(response.headers.get("content-length") ?? 0);
+  const total = Number.isFinite(contentLength) && contentLength > 0 ? contentLength : undefined;
+  let loaded = 0;
+  let lastPost = 0;
+  const emit = (force = false) => {
+    const now = performance.now();
+    if (!force && now - lastPost < 50) return;
+    lastPost = now;
+    post({
+      kind: "progress",
+      progress: {
+        stage: "engine",
+        loaded,
+        ...(total !== undefined ? { total } : {}),
+        fraction: total !== undefined ? Math.min(1, loaded / total) : null,
+        pagesReady: 0,
+        complete: false,
+      },
+    });
+  };
+  emit(true);
+  const counter = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      loaded += chunk.byteLength;
+      emit();
+      controller.enqueue(chunk);
+    },
+    flush() {
+      emit(true);
+    },
+  });
+  return new Response(response.body.pipeThrough(counter), {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
+const postMessageToHost = (message: FromWorker, transfer: Transferable[] = []) => {
+  self.postMessage(message, { transfer });
+};
+
 const host = new Host(
   async (url, wasm) => {
+    const wasmSource =
+      wasm !== null ? await fetchWasmWithProgress(wasm, postMessageToHost) : undefined;
     if (url === "@f-office/core") {
+      if (!wasmSource) {
+        postMessageToHost({
+          kind: "progress",
+          progress: { stage: "engine", fraction: null, pagesReady: 0, complete: false },
+        });
+      }
       const core = (await import("@f-office/core")) as unknown as CoreModule;
-      await core.init(wasm ?? undefined);
+      await core.init(wasmSource);
       return {
         fontsNeeded: (docx, target) => core.Session.fontsNeeded(docx, target),
         ...(core.Session.fontsNeededSource
@@ -49,12 +111,13 @@ const host = new Host(
           : {}),
         memoryBytes: () => core.wasmMemoryBytes?.() ?? 0,
         progressiveDraft: true,
+        stagedOpen: typeof core.Session.prototype?.stageDocx === "function",
         session: () => new core.Session(),
       };
     }
     const module = (await import(/* @vite-ignore */ url)) as GlueModule;
     const output = await module.default(
-      wasm === null ? undefined : { module_or_path: wasm },
+      wasmSource === undefined ? undefined : { module_or_path: wasmSource },
     );
     const memory = output?.memory;
     return {
@@ -67,12 +130,11 @@ const host = new Host(
         : {}),
       memoryBytes: () => memory?.buffer.byteLength ?? 0,
       progressiveDraft: true,
+      stagedOpen: typeof module.Session.prototype?.stageDocx === "function",
       session: () => new module.Session(),
     };
   },
-  (message: FromWorker, transfer: Transferable[] = []) => {
-    self.postMessage(message, { transfer });
-  },
+  postMessageToHost,
   (run) => setTimeout(run, 0),
   BROWSER_FETCH,
   new CopyQueue(),

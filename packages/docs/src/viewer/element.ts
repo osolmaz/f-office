@@ -22,6 +22,8 @@ import {
   type Link,
   type MenuRequest,
   type Opened,
+  type OpenProgress,
+  type OutlineEntry,
   type Rect,
   type ScrollBlock,
   type ToWorker,
@@ -43,7 +45,14 @@ import {
  * a listener that shows its own context menu calls `preventDefault`, and the browser's menu
  * then stays closed. */
 export type ViewerEvents = {
-  open: { pageCount: number; zoomSteps: number[]; headings: number };
+  open: {
+    pageCount: number;
+    zoomSteps: number[];
+    headings: number;
+    complete?: boolean;
+  };
+  pageschange: { pageCount: number; headings: number; complete: boolean };
+  progress: OpenProgress;
   outlinechange: { open: boolean };
   pagechange: { page: number };
   viewchange: View;
@@ -104,6 +113,7 @@ export class FOfficeViewer extends BaseElement {
   #programmaticScroll = false;
   #lastMemoryBytes = 0;
   #printCopiesStarted = false;
+  #openSeq = 0;
   readonly #onBeforePrint = (): void => {
     this.preparePrintCopies();
   };
@@ -156,10 +166,24 @@ export class FOfficeViewer extends BaseElement {
   }
 
   disconnectedCallback(): void {
+    this.#openSeq += 1;
     window.removeEventListener("beforeprint", this.#onBeforePrint);
+    this.#clearDocumentState();
     this.#text.disconnect();
     this.#observer?.disconnect();
     this.#channel.disconnect();
+  }
+
+  #clearDocumentState(): void {
+    this.#opened = null;
+    this.#frame = null;
+    this.#zoomKind = "fixed";
+    this.#shownView = "";
+    this.#printCopiesStarted = false;
+    this.#gesture?.stop();
+    this.#gesture = null;
+    this.#pages.clear(0);
+    this.#text.reset();
   }
 
   #connectWorker(): void {
@@ -175,6 +199,7 @@ export class FOfficeViewer extends BaseElement {
   }
 
   #recycleWorker(): void {
+    this.#clearDocumentState();
     this.#channel.disconnect();
     this.#lastMemoryBytes = 0;
     this.#connectWorker();
@@ -226,11 +251,16 @@ export class FOfficeViewer extends BaseElement {
     bytes: ArrayBuffer | Uint8Array | Blob,
     name: string,
   ): Promise<number> {
+    const seq = ++this.#openSeq;
+    let openRequested = false;
     try {
       if (this.#lastMemoryBytes > RECYCLE_MEMORY_BYTES) {
         this.#recycleWorker();
       }
       await this.#ready;
+      if (seq !== this.#openSeq) {
+        throw new Error("a newer file was opened");
+      }
       this.#controls.name.textContent = name;
       this.#controls.status.textContent = "Opening…";
       const docx: ArrayBuffer | Blob =
@@ -245,14 +275,25 @@ export class FOfficeViewer extends BaseElement {
         { kind: "needs", docx, target: this.target },
         transfer,
       );
+      if (seq !== this.#openSeq) {
+        throw new Error("a newer file was opened");
+      }
       const fonts = await this.#fonts(
         needs.kind === "needs" ? needs.needs : [],
+        seq,
       );
+      if (seq !== this.#openSeq) {
+        throw new Error("a newer file was opened");
+      }
+      openRequested = true;
       const opened = await this.#channel.ask(
         "opened",
         { kind: "open", fonts },
         fonts,
       );
+      if (seq !== this.#openSeq) {
+        throw new Error("a newer file was opened");
+      }
       this.#controls.status.textContent = "";
       if (opened.kind === "opened") {
         this.#lastMemoryBytes = opened.memoryBytes ?? this.#lastMemoryBytes;
@@ -260,18 +301,21 @@ export class FOfficeViewer extends BaseElement {
       }
       return 0;
     } catch (error) {
-      this.#fail(reason(error));
+      if (seq === this.#openSeq) {
+        if (openRequested) {
+          this.#clearDocumentState();
+        }
+        this.#fail(reason(error));
+      }
       throw error;
     }
   }
 
   /** Closes the open document and recycles the worker if WASM linear memory exceeded 128 MiB. */
   async close(): Promise<void> {
+    this.#openSeq += 1;
     if (!this.#opened) return;
-    this.#opened = null;
-    this.#frame = null;
-    this.#printCopiesStarted = false;
-    this.#pages.clear(0);
+    this.#clearDocumentState();
     const closed = await this.#channel.ask("closed", { kind: "close" });
     if (closed.kind === "closed" && closed.memoryBytes > RECYCLE_MEMORY_BYTES) {
       this.#recycleWorker();
@@ -372,13 +416,31 @@ export class FOfficeViewer extends BaseElement {
     this.#send({ kind: "step", inward, anchor });
   }
 
-  #fonts(needs: readonly FontNeed[]): Promise<ArrayBuffer[]> {
+  #fonts(needs: readonly FontNeed[], seq: number): Promise<ArrayBuffer[]> {
     const source =
       this.fontSource ??
       fontFolder(
         new URL(this.getAttribute("fonts") ?? "fonts/", document.baseURI),
       );
-    return source(needs);
+    this.#emit("progress", {
+      stage: "fonts",
+      loaded: 0,
+      ...(needs.length > 0 ? { total: needs.length } : {}),
+      fraction: needs.length === 0 ? 1 : 0,
+      pagesReady: 0,
+      complete: false,
+    });
+    return source(needs, (loaded, total) => {
+      if (seq !== this.#openSeq) return;
+      this.#emit("progress", {
+        stage: "fonts",
+        loaded,
+        total,
+        fraction: total > 0 ? Math.min(1, loaded / total) : 1,
+        pagesReady: 0,
+        complete: false,
+      });
+    });
   }
 
   #send(message: ToWorker): void {
@@ -409,8 +471,19 @@ export class FOfficeViewer extends BaseElement {
       case "print-copy":
         this.#pages.sheets.take(message);
         return;
+      case "progress":
+        this.#emit("progress", message.progress);
+        return;
+      case "pages-updated":
+        this.#pagesUpdated(
+          message.pageCount,
+          message.outline,
+          message.invalidatedPages,
+          message.complete,
+        );
+        return;
       case "error":
-        this.#error(message.message);
+        this.#error(message.message, message.reqId);
     }
   }
 
@@ -433,7 +506,7 @@ export class FOfficeViewer extends BaseElement {
       () => {
         this.#send({ kind: "gesture-end" });
       },
-      FOfficeViewer.clock,
+      (this.constructor as typeof FOfficeViewer).clock,
     );
     this.#pages.clear(opened.pageCount);
     this.#printCopiesStarted = false;
@@ -442,7 +515,10 @@ export class FOfficeViewer extends BaseElement {
     }
     this.#text.reset();
     fillZoom(this.#controls.zoom, opened.zoomSteps);
-    this.#controls.count.textContent = String(opened.pageCount);
+    const complete = opened.complete ?? true;
+    this.#controls.count.textContent = complete
+      ? String(opened.pageCount)
+      : `${String(opened.pageCount)}…`;
     this.#controls.page.max = String(opened.pageCount);
     const outlined = this.#outline.open;
     this.#outline.fill(opened.outline, this.clientWidth, (index) => {
@@ -452,11 +528,44 @@ export class FOfficeViewer extends BaseElement {
       // A change of the outline resized the pages already.
       this.#resize();
     }
+    this.onOpened();
     this.#emit("open", {
       pageCount: opened.pageCount,
       zoomSteps: opened.zoomSteps,
       headings: opened.outline.length,
+      complete,
     });
+  }
+
+  #pagesUpdated(
+    pageCount: number,
+    outline: readonly OutlineEntry[],
+    invalidatedPages: readonly number[],
+    complete: boolean,
+  ): void {
+    if (!this.#opened) return;
+    this.#opened = { ...this.#opened, pageCount, outline: [...outline], complete };
+    this.#controls.count.textContent = complete
+      ? String(pageCount)
+      : `${String(pageCount)}…`;
+    this.#controls.page.max = String(pageCount);
+    this.#pages.sheets.resize(pageCount);
+    if (invalidatedPages.length > 0) {
+      this.#pages.invalidate(invalidatedPages);
+    }
+    this.#outline.update(outline, this.clientWidth, (index) => {
+      this.#send({ kind: "heading", index });
+    });
+    this.#emit("pageschange", {
+      pageCount,
+      headings: outline.length,
+      complete,
+    });
+  }
+
+  /** Subclass hook called right after a document opens and resizes, before `"open"` fires. */
+  protected onOpened(): void {
+    // Subclasses such as FOfficeDocsElement apply declarative defaults (e.g. `zoom`) here.
   }
 
   #show(frame: Frame): void {
@@ -496,8 +605,8 @@ export class FOfficeViewer extends BaseElement {
     this.#send({ kind: "resize", width, height, ratio });
   }
 
-  #error(message: string): void {
-    if (!this.#channel.reject(message)) this.#fail(message);
+  #error(message: string, reqId?: number): void {
+    if (!this.#channel.reject(message, reqId)) this.#fail(message);
   }
 
   #fail(message: string): void {
@@ -511,7 +620,9 @@ export class FOfficeViewer extends BaseElement {
 
   #listen(): void {
     const schedule = (run: () => void) => {
-      (FOfficeViewer.clock ?? BROWSER_CLOCK).frame(run);
+      ((this.constructor as typeof FOfficeViewer).clock ?? BROWSER_CLOCK).frame(
+        run,
+      );
     };
     listenToScroll(this.#scroller, schedule, (left, top) => {
       this.#send({ kind: "scroll", left, top });

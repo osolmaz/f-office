@@ -66,8 +66,22 @@ pub struct Face {
     /// The run's character scale in percent (`w:w`), if any, with which some targets draw its
     /// glyphs ([`crate::grid::Device::glyph_turn`]).
     pub scale: Option<i64>,
+    /// Whether the run carries an active character border (`w:rPr/w:bdr` with a visible line
+    /// style or `w:frame="1"`), so each space starts its own PDF text object.
+    pub(crate) border: RunBorder,
     /// How the face stands in for the one that the run asks for.
     pub standing: Standing,
+}
+
+/// Whether a run carries an active character border (`w:rPr/w:bdr` with a visible line style or
+/// `w:frame="1"`), under which Word writes each space as its own PDF text object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum RunBorder {
+    /// No active character border.
+    #[default]
+    None,
+    /// Active character border (visible style or `w:frame="1"`).
+    Active,
 }
 
 /// How a run's glyph interiors are filled (`w14:textFill`).
@@ -306,6 +320,13 @@ impl Face {
         self.scale(i64::from(self.metrics.script_top))
     }
 
+    /// The descent of the face's win line at its size (`usWinDescent` for a font that does not
+    /// set `USE_TYPO_METRICS`), without the East Asian single-line room.
+    #[must_use]
+    pub(crate) fn win_descent(&self) -> Length {
+        self.scale(i64::from(self.metrics.descent))
+    }
+
     /// The face's ascent and descent at the line size, as [`Self::ascent`] and
     /// [`Self::descent`] give them, in whole parts of `params::HEIGHT_PARTS_PER_POINT` of a point
     /// instead of half-EMUs, for a face of `params::WHOLE_HEIGHT_UNITS_PER_EM` units per em
@@ -449,6 +470,7 @@ impl Glyph {
             spacing: Length::ZERO,
             kerning: Length::ZERO,
             auto_space: Length::ZERO,
+            trailing_auto_space: Length::ZERO,
             counted: Length::ZERO,
             written: None,
             part: false,
@@ -460,6 +482,7 @@ impl Glyph {
             side: FontSide::Open,
             place: TextPlace::default(),
             sizing: LineSizing::ByFace,
+            punctuation_half: PunctuationHalf::Open,
         }
     }
 }
@@ -555,6 +578,9 @@ pub struct Glyph {
     ///
     /// quirk: `EastAsianAutoSpace::AverageWidthHalf` (src/quirks.rs)
     pub auto_space: Length,
+    /// The East Asian / Latin or digit auto-space (`w:autoSpaceDE` / `w:autoSpaceDN`) added to
+    /// `advance` after this glyph, which is dropped when a line ends at this glyph.
+    pub trailing_auto_space: Length,
     /// What line breaking counts beside `advance` when it tests whether the glyph fits, at the
     /// nominal size: one font unit of a synthetic bold face, the font size over its units per
     /// em, a space too, except a later part of a ligature, on a target that counts it; else
@@ -589,6 +615,38 @@ pub struct Glyph {
     pub place: TextPlace,
     /// Whether it sizes its line.
     pub sizing: LineSizing,
+    /// Whether East Asian punctuation kerning already closed up this glyph's blank half.
+    pub punctuation_half: PunctuationHalf,
+}
+
+/// State of a punctuation glyph's compressible blank half after East Asian punctuation kerning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PunctuationHalf {
+    /// The glyph keeps its full unkerned advance and any compressible blank half it carries.
+    #[default]
+    Open,
+    /// Kerning with the following opening bracket took `Length` from this glyph's advance, while
+    /// this glyph's own blank half remains open (full em is `advance + Length`).
+    OpenShortened(Length),
+    /// Punctuation kerning already removed this glyph's blank half.
+    Closed,
+}
+
+impl PunctuationHalf {
+    /// Whether this glyph still carries an unclosed blank half for punctuation compression.
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+
+    /// The glyph's full-width em before any half-em taken by kerning a following opening bracket.
+    #[must_use]
+    pub fn full_em(self, advance: Length) -> Length {
+        match self {
+            Self::OpenShortened(taken) => advance + taken,
+            Self::Open | Self::Closed => advance,
+        }
+    }
 }
 
 /// Where a glyph's character lies in its paragraph's text, in UTF-16 code units. Word cuts the

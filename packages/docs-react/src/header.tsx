@@ -79,6 +79,7 @@ export function DocsPageControls({ className }: { className?: string }) {
     >
       <span>
         Page {state.page + 1} of {state.pageCount}
+        {state.layoutComplete ? "" : "…"}
       </span>
       <select
         aria-label="Zoom"

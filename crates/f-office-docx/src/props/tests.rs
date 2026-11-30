@@ -1541,6 +1541,50 @@ fn reads_line_spacing_written_as_a_universal_measure() {
 }
 
 #[test]
+fn resolves_before_lines_and_after_lines_through_cascade() {
+    let read = |xml: &str| {
+        let doc = parse(xml);
+        ParaProps::read(&mut PartReader::new(&doc), doc.root().unwrap())
+    };
+    let pitch = Length::from_twips(360).unwrap();
+    let style = read(r#"<w:spacing w:beforeLines="100" w:afterLines="50"/>"#);
+
+    // Style `beforeLines` overrides direct `before` twips; direct `beforeLines="0"` clears it.
+    let mut keep_style = style.clone();
+    keep_style.apply(&read(r#"<w:spacing w:before="480"/>"#));
+    keep_style.resolve_line_spacing(pitch);
+
+    let mut clear_zero = style.clone();
+    clear_zero.apply(&read(r#"<w:spacing w:before="480" w:beforeLines="0"/>"#));
+    clear_zero.resolve_line_spacing(pitch);
+
+    // Autospacing takes precedence over `beforeLines`.
+    let mut auto = read(r#"<w:spacing w:beforeAutospacing="1" w:beforeLines="100"/>"#);
+    auto.resolve_line_spacing(pitch);
+
+    // Fractional hundredths truncate toward zero to whole twips (`35 * 313 / 100 = 109`).
+    let mut trunc = read(r#"<w:spacing w:beforeLines="35"/>"#);
+    trunc.resolve_line_spacing(Length::from_twips(313).unwrap());
+
+    assert_eq!(
+        (
+            keep_style.space_before(),
+            keep_style.space_after(),
+            clear_zero.space_before(),
+            auto.space_before(),
+            trunc.space_before(),
+        ),
+        (
+            Length::from_twips(360).unwrap(),
+            Length::from_twips(180).unwrap(),
+            Length::from_twips(480).unwrap(),
+            Length::from_twips(280).unwrap(),
+            Length::from_twips(109).unwrap(),
+        )
+    );
+}
+
+#[test]
 fn later_layers_win() {
     let mut base = ParaProps {
         alignment: Some(Alignment::Start),
@@ -1949,4 +1993,27 @@ fn equation_runs_join_only_within_equations_and_unless_one_asks_for_italic() {
     assert!(!italic(&normal_math).joins(&italic(&math)));
     assert!(italic(&math).joins(&italic(&math)));
     assert!(italic(&normal_math).joins(&italic(&normal_math)));
+}
+
+#[test]
+fn run_border_marks_active_for_visible_or_framed_bdr() {
+    let read = |xml: &str| {
+        let doc = Document::parse(
+            format!(r#"<w:rPr xmlns:w="{W}">{xml}</w:rPr>"#).as_bytes(),
+            &Limits::default(),
+        )
+        .unwrap();
+        let mut reader = PartReader::new(&doc);
+        RunProps::read(&mut reader, doc.root().unwrap()).bordered
+    };
+    assert_eq!(
+        [
+            read(""),
+            read(r#"<w:bdr w:val="none"/>"#),
+            read(r#"<w:bdr w:val="nil"/>"#),
+            read(r#"<w:bdr w:val="none" w:frame="1"/>"#),
+            read(r#"<w:bdr w:val="single" w:sz="4"/>"#),
+        ],
+        [None, Some(false), Some(false), Some(true), Some(true)]
+    );
 }

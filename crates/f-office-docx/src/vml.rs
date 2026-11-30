@@ -287,6 +287,19 @@ fn read_inline_shape(reader: &mut PartReader, shape: NodeId, style: &Style) -> O
     })))
 }
 
+/// Reads VML's `o:allowincell` attribute: defaults to [`crate::floating::CellLayout::InCell`]
+/// unless explicitly `"f"`, `"false"`, or `"0"`.
+pub(super) fn cell_layout(
+    doc: &f_office_xml::Document,
+    node: NodeId,
+) -> crate::floating::CellLayout {
+    let allowed = !matches!(
+        doc.attribute(node, Some(O), "allowincell"),
+        Some("f" | "F" | "false" | "FALSE" | "0")
+    );
+    crate::floating::CellLayout::of(allowed)
+}
+
 /// The values of `layout-flow` in the style of a VML text box (`v:textbox`, ECMA-376 Part 4,
 /// 19.1.2.22): `horizontal` and `horizontal-ideographic` run across the box, and `vertical` and
 /// `vertical-ideographic` turn the text, which F-Office lays out across the box with the warning
@@ -583,6 +596,7 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
         width: box_width,
         height: box_height,
         behind: z_index.is_some_and(|z| z < 0),
+        cell_layout: cell_layout(doc, shape),
         stack: z_index.map_or(0, i64::unsigned_abs),
         look,
         picture: embed.map(|(embed, data)| picture(reader, embed, data, box_width, box_height)),

@@ -677,6 +677,11 @@ impl Layout<'_> {
         {
             props.html_auto_spacing = Some(reading);
         }
+        let line_unit = self
+            .section
+            .spacing_line_pitch
+            .unwrap_or(params::SPACING_LINE_UNIT);
+        props.resolve_line_spacing(line_unit);
         let label_shift = label
             .as_ref()
             .map_or(Length::ZERO, |label| self.label_shift(label, &run, &props));
@@ -997,6 +1002,7 @@ impl Layout<'_> {
             if let (true, Some(Piece::Glyph(a))) = (spaced, pieces.get_mut(index - 1)) {
                 a.advance += space.advance;
                 a.auto_space += space.extra;
+                a.trailing_auto_space += space.advance;
             }
         }
     }
@@ -1079,6 +1085,7 @@ impl Layout<'_> {
         let right = props.indent_right.unwrap_or(Length::ZERO);
         // A label that ends or is centered at the start of the first line starts before it.
         let first = props.indent_first.unwrap_or(Length::ZERO) - resolved.label_shift;
+        let overflow_punct = self.overflow_punct(props);
         Frame {
             first_width: column - left - right - first,
             width: column - left - right,
@@ -1118,17 +1125,11 @@ impl Layout<'_> {
             },
             thai_keeps_spaces: props.alignment == Some(Alignment::ThaiDistribute),
             end_space_fit: decisions::end_space_fit(&self.context.quirks, props.flags().bidi),
-            kinsoku: self.paragraph_kinsoku(props, resolved.run.east_asian_script),
+            kinsoku: self.paragraph_kinsoku(props, resolved.run.east_asian_script, overflow_punct),
             joined_spaces: self.settings.mode_rules.joins_space_runs(),
             breaking: decisions::line_breaking(&self.context.quirks, self.settings.mode_rules),
             limits_past_end: self.settings.mode_rules.limits_text_past_the_line_end(),
-            punctuation: (props.alignment.is_some_and(Alignment::justified)
-                && self.settings.punctuation == crate::styles::Punctuation::Compressed)
-                .then_some(crate::lines::Compression {
-                    ratio: params::PUNCTUATION_SHRINK_RATIO,
-                    middle_dot: self.east_asian_punctuation_script()
-                        == Some(EastAsianScript::Japanese),
-                }),
+            punctuation: self.line_punctuation(props),
             // The zone holds only in the older compatibility modes.
             hyphenation: self
                 .word_rules(props)
@@ -1141,6 +1142,69 @@ impl Layout<'_> {
                         .then_some(hyphenation.zone),
                     limit: hyphenation.limit,
                 }),
+            overflow_punct,
+        }
+    }
+
+    /// Punctuation compression settings for a paragraph's lines: justified blank-half shrinking
+    /// under `compressPunctuation`, plus trailing closing-mark blank-half trimming in
+    /// compatibility modes before `TRAILING_PUNCTUATION_TRIM_MODE` regardless of alignment.
+    fn line_punctuation(&self, props: &ParaProps) -> Option<crate::lines::Compression> {
+        if self.settings.punctuation != crate::styles::Punctuation::Compressed {
+            return None;
+        }
+        let justified = props.alignment.is_some_and(Alignment::justified);
+        let script = self.east_asian_punctuation_script();
+        let trailing_trim = if self
+            .settings
+            .mode_rules
+            .trims_trailing_closing_punctuation()
+        {
+            match script {
+                Some(EastAsianScript::Japanese) => crate::lines::TrailingTrim::NonJapaneseCentered,
+                Some(EastAsianScript::Traditional) => {
+                    crate::lines::TrailingTrim::NonTraditionalCentered
+                }
+                _ => crate::lines::TrailingTrim::Closing,
+            }
+        } else {
+            crate::lines::TrailingTrim::None
+        };
+        if !justified && trailing_trim == crate::lines::TrailingTrim::None {
+            return None;
+        }
+        Some(crate::lines::Compression {
+            ratio: if justified {
+                params::PUNCTUATION_SHRINK_RATIO
+            } else {
+                0
+            },
+            middle_dot: script == Some(EastAsianScript::Japanese),
+            trailing_trim,
+        })
+    }
+
+    /// Whether overflowing trailing punctuation marks hang past the right margin (`w:overflowPunct`)
+    /// rather than wrapping: outside table cells, in left-to-right paragraphs with `w:overflowPunct`
+    /// on, when `w:docDefaults` names an East Asian font, and either the compatibility mode precedes
+    /// `HANGING_PUNCTUATION_JUSTIFIED_MODE` (all alignments) or the paragraph is justified.
+    fn overflow_punct(&self, props: &ParaProps) -> crate::lines::OverflowPunct {
+        let flags = props.flags();
+        let active = self.column.cell.is_none()
+            && !flags.bidi
+            && flags.overflow_punct
+            && self
+                .shaper
+                .names_east_asian_default(self.styles.default_run())
+            && (self
+                .settings
+                .mode_rules
+                .hangs_punctuation_on_all_alignments()
+                || props.alignment.is_some_and(Alignment::justified));
+        if active {
+            crate::lines::OverflowPunct::Hang
+        } else {
+            crate::lines::OverflowPunct::Warn
         }
     }
 
@@ -1151,13 +1215,17 @@ impl Layout<'_> {
         &self,
         props: &ParaProps,
         run_script: Option<EastAsianScript>,
+        overflow_punct: crate::lines::OverflowPunct,
     ) -> Option<Kinsoku> {
         let flags = props.flags();
         let break_words =
             !flags.word_wrap && self.settings.mode_rules.breaks_words_when_word_wrap_off();
         let sets = |script: EastAsianScript| {
+            let full = Kinsoku::of(script);
             let base = if flags.kinsoku {
-                Kinsoku::of(script)
+                full
+            } else if overflow_punct == crate::lines::OverflowPunct::Hang {
+                Kinsoku::FREE.with_hanging_of(full)
             } else {
                 Kinsoku::FREE
             };
@@ -1871,7 +1939,7 @@ impl Layout<'_> {
                     && pieces.iter().any(|piece| matches!(piece, Piece::Glyph(_)))
             })
             .map(|first| Piece::Strut(first.face));
-        let glyphs: Vec<_> = glyphs
+        let mut glyphs: Vec<_> = glyphs
             .into_iter()
             .skip(usize::from(joined.is_some()))
             .collect();
@@ -1879,7 +1947,7 @@ impl Layout<'_> {
             .iter_mut()
             .rev()
             .find(|piece| !matches!(piece, Piece::Glyph(g) if g.part));
-        if let (Some(Piece::Glyph(left)), Some(right)) = (before, glyphs.first()) {
+        if let (Some(Piece::Glyph(left)), Some(right)) = (before, glyphs.first_mut()) {
             self.shaper.kern_across(left, right);
             self.shaper.correct_italic(left, right);
         }

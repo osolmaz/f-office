@@ -63,6 +63,38 @@ pub(super) struct MarkupMark {
     cells: Vec<CellAnchor>,
 }
 
+/// Owned, lifetime-free comment markup state preserved across incremental layout steps.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CommentMarkupState {
+    numbers: Vec<String>,
+    places: HashMap<String, CommentIndex>,
+    anchors: Vec<Anchor>,
+    cells: Vec<CellAnchor>,
+}
+
+impl<'a> CommentMarkup<'a> {
+    /// Detaches owned comment markup tracking from its borrowed [`Comments`] table.
+    pub(super) fn into_state(self) -> CommentMarkupState {
+        CommentMarkupState {
+            numbers: self.numbers,
+            places: self.places,
+            anchors: self.anchors,
+            cells: self.cells,
+        }
+    }
+
+    /// Rehydrates comment markup tracking from detached state.
+    pub(super) fn from_state(comments: &'a Comments, state: CommentMarkupState) -> Self {
+        Self {
+            comments,
+            numbers: state.numbers,
+            places: state.places,
+            anchors: state.anchors,
+            cells: state.cells,
+        }
+    }
+}
+
 impl CommentMarkup<'_> {
     /// Notes what the record holds now.
     pub(super) fn mark(&self) -> MarkupMark {

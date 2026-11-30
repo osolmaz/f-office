@@ -59,6 +59,8 @@ header {
   background: var(--f-office-viewer-bar);
 }
 :host([chrome="none"]) header { display: none; }
+:host([chrome="none"]:not([outline-button])) .outline-open,
+:host([outline-button="false"]) .outline-open { display: none; }
 .name {
   flex: 1;
   min-width: 0;

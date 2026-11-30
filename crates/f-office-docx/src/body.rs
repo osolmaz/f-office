@@ -856,9 +856,10 @@ enum RecordValue {
 }
 
 impl RunRecord {
-    /// The record of the `w:rPr` element `rpr`.
-    pub(crate) fn read(doc: &Document, rpr: NodeId) -> Self {
-        let mut children: Vec<RecordChild> = doc
+    /// Reads the children of the `w:rPr` element `rpr` into `self`, replacing any recorded
+    /// child with the same namespace and local name.
+    pub(crate) fn read_into(&mut self, doc: &Document, rpr: NodeId) {
+        let added = doc
             .child_elements(rpr)
             .filter(|&child| !doc.is(child, W, "rPrChange"))
             .filter_map(|child| {
@@ -898,10 +899,19 @@ impl RunRecord {
                     local,
                     value,
                 })
-            })
-            .collect();
-        children.sort();
-        Self(children)
+            });
+        for child in added {
+            if let Some(existing) = self
+                .0
+                .iter_mut()
+                .find(|c| c.namespace == child.namespace && c.local == child.local)
+            {
+                existing.value = child.value;
+            } else {
+                self.0.push(child);
+            }
+        }
+        self.0.sort();
     }
 }
 

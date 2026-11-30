@@ -171,6 +171,8 @@ pub struct TableStyle {
     pub regions: Vec<(Region, RegionStyle)>,
     /// The alignment set by a conditional region (`w:tblStylePr`) for a cell.
     pub(crate) region_alignment: Option<Alignment>,
+    /// Whether this style resolved to a defined table style in `styles.xml`.
+    pub(crate) resolved: bool,
 }
 
 impl TableStyle {
@@ -352,6 +354,18 @@ impl Styles {
                 StyleKind::Character | StyleKind::Numbering => {}
             }
         }
+        let has_table_props = kind == StyleKind::Table
+            && (["tblPr", "trPr", "tcPr"].into_iter().any(|tag| {
+                doc.child(node, W, tag)
+                    .is_some_and(|child| doc.child_elements(child).next().is_some())
+            }) || doc.child(node, W, "tblStylePr").is_some());
+        let based_on = doc
+            .child(node, W, "basedOn")
+            .and_then(|b| doc.attribute(b, Some(W), "val"))
+            // A table style that carries its own table, row, cell, or region properties drops a
+            // forward `w:basedOn` link whose target has not yet appeared in `styles.xml`.
+            .filter(|base| !has_table_props || self.by_id.contains_key(*base))
+            .map(str::to_owned);
         let style = Style {
             kind,
             // `RunProps::read` reads this `w:u` again through the part's reader and keeps the
@@ -365,10 +379,7 @@ impl Styles {
                         .enumeration(u, "val", UNDERLINE)
                         .unwrap_or(Underline::Single)
                 }),
-            based_on: doc
-                .child(node, W, "basedOn")
-                .and_then(|b| doc.attribute(b, Some(W), "val"))
-                .map(str::to_owned),
+            based_on,
             para: doc
                 .child(node, W, "pPr")
                 .map_or_default(|p| ParaProps::read(reader, p)),
@@ -424,7 +435,10 @@ impl Styles {
         let id = style
             .filter(|id| self.by_id.contains_key(*id))
             .or(self.default_table_style.as_deref());
-        let mut out = TableStyle::default();
+        let mut out = TableStyle {
+            resolved: id.is_some(),
+            ..TableStyle::default()
+        };
         for style in self.chain(id) {
             out.table.apply(&style.table);
             out.para.apply(&style.para);
@@ -1120,6 +1134,25 @@ pub struct Settings {
     pub page_color: Option<[u8; 3]>,
     /// Whether display fractions step down in size like inline fractions (`m:mathPr/m:smallFrac`).
     pub(crate) small_frac: crate::props::SmallFractions,
+    /// Whether `w:compat/w:spaceForUL` is set, which shifts the alignment box of exact lines
+    /// under `w:textAlignment`.
+    pub(crate) space_for_ul: SpaceForUl,
+}
+
+/// Whether `w:compat/w:spaceForUL` is set in `word/settings.xml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SpaceForUl {
+    /// Option absent or off.
+    #[default]
+    Off,
+    /// Option set.
+    On,
+}
+
+impl SpaceForUl {
+    const fn of(set: bool) -> Self {
+        if set { Self::On } else { Self::Off }
+    }
 }
 
 /// The settings of a document's automatic hyphenation.
@@ -1371,6 +1404,7 @@ impl Default for Settings {
             hyphenation: None,
             page_color: None,
             small_frac: crate::props::SmallFractions::Off,
+            space_for_ul: SpaceForUl::Off,
         }
     }
 }
@@ -1512,6 +1546,7 @@ impl Settings {
             hyphenation,
             page_color: None,
             small_frac: small_fractions(doc, root),
+            space_for_ul: SpaceForUl::of(compat_on("spaceForUL")),
         }
     }
 }
@@ -2391,6 +2426,71 @@ mod tests {
         assert_eq!(
             (r1.bold, r2.bold, r3.bold),
             (Some(true), Some(false), Some(false))
+        );
+    }
+
+    #[test]
+    fn table_style_with_table_properties_drops_forward_based_on() {
+        let doc = parse(&format!(
+            concat!(
+                r#"<w:styles xmlns:w="{W}">"#,
+                r#"<w:style w:type="table" w:styleId="FNone"><w:basedOn w:val="Base"/></w:style>"#,
+                r#"<w:style w:type="table" w:styleId="FEmptyTblPr"><w:basedOn w:val="Base"/><w:tblPr/></w:style>"#,
+                r#"<w:style w:type="table" w:styleId="FPPr"><w:basedOn w:val="Base"/><w:pPr><w:jc w:val="left"/></w:pPr></w:style>"#,
+                r#"<w:style w:type="table" w:styleId="FRPr"><w:basedOn w:val="Base"/><w:rPr><w:b/></w:rPr></w:style>"#,
+                r#"<w:style w:type="table" w:styleId="FTblPr"><w:basedOn w:val="Base"/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/></w:tblPr></w:style>"#,
+                r#"<w:style w:type="table" w:styleId="FTrPr"><w:basedOn w:val="Base"/><w:trPr><w:cantSplit/></w:trPr></w:style>"#,
+                r#"<w:style w:type="table" w:styleId="FTcPr"><w:basedOn w:val="Base"/><w:tcPr><w:vAlign w:val="top"/></w:tcPr></w:style>"#,
+                r#"<w:style w:type="table" w:styleId="FRegion"><w:basedOn w:val="Base"/><w:tblStylePr w:type="lastRow"><w:rPr><w:i/></w:rPr></w:tblStylePr></w:style>"#,
+                r#"<w:style w:type="table" w:styleId="Base"><w:rPr><w:sz w:val="32"/></w:rPr><w:tblPr><w:tblCellMar><w:left w:w="240" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>"#,
+                r#"<w:style w:type="table" w:styleId="BTblPr"><w:basedOn w:val="Base"/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/></w:tblPr></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="PChild"><w:basedOn w:val="PBase"/><w:pPr><w:spacing w:after="0"/></w:pPr></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="PBase"><w:pPr><w:ind w:left="720"/></w:pPr></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="CChild"><w:basedOn w:val="CBase"/><w:rPr><w:b/></w:rPr></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="CBase"><w:rPr><w:sz w:val="36"/></w:rPr></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+            W = W,
+        ));
+        let styles = Styles::read(&mut PartReader::new(&doc), doc.root().unwrap());
+        let left = Length::from_twips(240);
+        let got: Vec<_> = [
+            "FNone",
+            "FEmptyTblPr",
+            "FPPr",
+            "FRPr",
+            "BTblPr",
+            "FTblPr",
+            "FTrPr",
+            "FTcPr",
+            "FRegion",
+        ]
+        .into_iter()
+        .map(|id| {
+            let t = styles.table(Some(id));
+            (t.resolved, t.table.margins.left, t.run.size)
+        })
+        .collect();
+        let want = [
+            (true, left, Some(32)),
+            (true, left, Some(32)),
+            (true, left, Some(32)),
+            (true, left, Some(32)),
+            (true, left, Some(32)),
+            (true, None, None),
+            (true, None, None),
+            (true, None, None),
+            (true, None, None),
+        ];
+        assert_eq!(got, want);
+        assert_eq!(
+            (
+                styles.table(None).resolved,
+                styles.table(Some("Missing")).resolved,
+                styles.paragraph(Some("PChild"), None).0.indent_left,
+                styles.character("CChild").size,
+            ),
+            (false, false, Length::from_twips(720), Some(36))
         );
     }
 }

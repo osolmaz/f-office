@@ -82,7 +82,7 @@ impl Layout<'_> {
     /// no effect.
     ///
     /// Where the target keeps those spaces ([`super::decisions::spaced_section_end`]).
-    fn hidden_section_end(&mut self, blocks: &[Block]) {
+    pub(super) fn hidden_section_end(&mut self, blocks: &[Block]) {
         let Some(blocks) = super::decisions::spaced_section_end(&self.context.quirks, blocks)
         else {
             return;
@@ -94,7 +94,7 @@ impl Layout<'_> {
     }
 
     /// Starts a section on a new page, or on this page for a continuous section.
-    fn start_section(&mut self, index: usize, start: SectionStart) {
+    pub(super) fn start_section(&mut self, index: usize, start: SectionStart) {
         let from_break = self.page_from_break == Some(self.output.pages.len());
         if start == SectionStart::Continuous {
             // The section before ends on this page with its columns.
@@ -107,11 +107,12 @@ impl Layout<'_> {
                 self.column_top = self.y;
                 return;
             }
-            // The margins and the columns change at once, the page size and the headers on
-            // the next page.
+            // The margins, columns, and line numbering change at once; the page size and the
+            // headers change on the next page.
             if let Some(next) = self.sections.get(index).map(|s| s.section) {
                 self.take_side_margins(&next);
                 self.section.columns = next.columns;
+                self.adopt_continuous_line_numbers(&next);
                 self.set_columns();
             }
             self.pending = Some(index);
@@ -154,6 +155,35 @@ impl Layout<'_> {
         }
         self.move_to_body_top(self.output.pages.len());
         self.column_top = self.y;
+    }
+
+    /// Updates line numbering when a continuous section begins mid-page: enables or disables line
+    /// numbers immediately, restarts the counter for `newSection` (or when turning numbering on),
+    /// and preserves the running page counter and start offset for `newPage` until the next page.
+    fn adopt_continuous_line_numbers(&mut self, next: &Section) {
+        match (self.section.line_numbers, next.line_numbers) {
+            (_, None) => {
+                self.section.line_numbers = None;
+                self.output.line_count.0 = 0;
+            }
+            (None, Some(next)) => {
+                if next.restart != LineNumberRestart::Continuous {
+                    self.output.line_count.0 = 0;
+                }
+                self.section.line_numbers = Some(next);
+            }
+            (Some(_), Some(next)) if next.restart == LineNumberRestart::NewSection => {
+                self.output.line_count.0 = 0;
+                self.section.line_numbers = Some(next);
+            }
+            (Some(prev), Some(mut next)) if next.restart == LineNumberRestart::NewPage => {
+                next.start = prev.start;
+                self.section.line_numbers = Some(next);
+            }
+            (Some(_), Some(next)) => {
+                self.section.line_numbers = Some(next);
+            }
+        }
     }
 
     /// Whether the page being filled is a right-hand page for a section that restarts its page

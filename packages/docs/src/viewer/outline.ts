@@ -23,9 +23,9 @@ function iconButton(icon: string, label: string, className: string) {
  * that goes to its first line, the heading at the top of the view as a filled pill, at once for
  * the heading that the reader chose, and a back arrow that
  * closes it to one button at the top left of the pages, the part `outline-open`, which a host
- * page may hide to show its own. It opens with a document that has
- * headings while the element is wide; below {@link NARROW} pixels it lies over the pages, opens
- * only on a press of its button, and closes when a heading is chosen.
+ * page may hide to show its own. It starts collapsed by default on every open and opens when
+ * the reader presses its button (or the host sets `outlineOpen = true`); below {@link NARROW}
+ * pixels it lies over the pages and closes when a heading is chosen.
  */
 export class OutlinePanel {
   readonly aside = document.createElement("aside");
@@ -73,9 +73,19 @@ export class OutlinePanel {
   }
 
   /** Lists the headings of a new document, each going to its first line with `go`, which takes
-   * its index in the outline, and opens the panel when it has headings and the element is
-   * `width` pixels wide or more. */
+   * its index in the outline, leaving the panel collapsed by default until opened. */
   fill(
+    outline: readonly OutlineEntry[],
+    width: number,
+    go: (index: number) => void,
+  ): void {
+    this.update(outline, width, go);
+    this.setOpen(false);
+    this.toggle.hidden = false;
+  }
+
+  /** Updates the heading list while incremental pagination streams without altering `this.open`. */
+  update(
     outline: readonly OutlineEntry[],
     width: number,
     go: (index: number) => void,
@@ -100,9 +110,6 @@ export class OutlinePanel {
     empty.className = "outline-empty";
     empty.textContent = "This document has no headings.";
     this.#nav.replaceChildren(...(entries.length > 0 ? entries : [empty]));
-    const open = entries.length > 0 && !this.#narrow;
-    this.setOpen(open);
-    this.toggle.hidden = open;
   }
 
   /** Marks the heading of index `current` in the outline, or none for null. */

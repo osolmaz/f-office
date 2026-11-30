@@ -57,6 +57,7 @@ fn plain_face(metrics: crate::FaceMetrics, size: Length, line_height: LineHeight
         east_asian_script: None,
         ligatures: false,
         scale: None,
+        border: super::face::RunBorder::None,
         standing: super::Standing::default(),
     }
 }
@@ -2334,6 +2335,51 @@ fn scripts_of_at_most_a_third_of_their_line_take_three_fifths_line_by_line() {
     // 67 half-points at 100 pt keeps, 67 at 100.5 pt falls back.
     assert_eq!(script_size_in(200, sup, &third), points(67));
     assert_eq!(script_size_in(201, sup, &third), points(121));
+}
+
+#[test]
+fn scripts_whose_superscript_offset_lies_below_a_quarter_of_their_line_fall_back_line_by_line() {
+    let points = |half_points: i64| Length::from_half_points(half_points).unwrap();
+    let (sup, sub) = (VerticalAlign::Superscript, VerticalAlign::Subscript);
+    let garamond = crate::FaceMetrics {
+        line_top: 1765,
+        script_top: 1765,
+        descent: 539,
+        ..script_face(2048, 1331, 1331, 469)
+    };
+    let perpetua = script_face(2048, 1331, 1331, 385);
+    for (face, hp, kind, expected) in [
+        (&garamond, 20, sup, 13),
+        (&garamond, 23, sup, 15),
+        (&garamond, 24, sup, 14),
+        (&garamond, 24, sub, 14),
+        (&garamond, 25, sup, 16),
+        (&garamond, 28, sup, 17),
+        (&perpetua, 18, sup, 11),
+        (&perpetua, 19, sup, 12),
+        (&perpetua, 20, sup, 12),
+    ] {
+        assert_eq!(script_size_in(hp, kind, face), points(expected));
+    }
+    // At 12 pt Garamond, fallback removes the 2.5 pt offset cap so the superscript rises 4.5 pt.
+    for (hp, expected_rise) in [(20, 5), (24, 9)] {
+        let run = RunProps {
+            size: Some(hp),
+            vertical: Some(sup),
+            ..RunProps::default()
+        };
+        let edges = Edges {
+            metrics: &garamond,
+            dot: per_inch(600),
+            heights: &|_| None,
+            room: 0,
+        };
+        let scale = ScriptScale::of_face(&garamond, Some(sup));
+        assert_eq!(
+            size_and_rise(&run, ScriptMove::LineEdges(edges), scale).1,
+            points(expected_rise)
+        );
+    }
 }
 
 #[test]

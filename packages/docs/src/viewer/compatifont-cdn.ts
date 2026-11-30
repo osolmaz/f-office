@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { candidates, type FontSource } from "./fonts.js";
+import { candidates, createBufferCache, type FontSource } from "./fonts.js";
 import type { FontNeed } from "./protocol.js";
 
 /** Default immutable Compatifont CDN release base URL used by public builds. */
@@ -98,7 +98,7 @@ export function compatifontCdnSource(
     base: string;
     lookup: Map<string, CdnFamily>;
   }> | null = null;
-  const cache = new Map<string, Promise<ArrayBuffer>>();
+  const cache = createBufferCache<string>();
 
   const loadLookup = () => {
     lookupPromise ??= fetch(`${root}/catalog.json`)
@@ -127,21 +127,18 @@ export function compatifontCdnSource(
     slug: string,
     filename: string,
     sha256: string,
-  ): Promise<ArrayBuffer> => {
+  ): Promise<ArrayBuffer[]> => {
     const key = `${slug}/${filename}`;
-    let pending = cache.get(key);
-    if (!pending) {
-      const url = `${base}/${encodeURIComponent(slug)}/files/${encodeURIComponent(filename)}`;
-      pending = fetchVerifiedTtf(url, sha256, verify).catch((err: unknown) => {
-        cache.delete(key);
-        throw err;
-      });
-      cache.set(key, pending);
-    }
-    return pending;
+    const url = `${base}/${encodeURIComponent(slug)}/files/${encodeURIComponent(filename)}`;
+    return cache.get(key, async () => [
+      await fetchVerifiedTtf(url, sha256, verify),
+    ]);
   };
 
-  return async (needs: readonly FontNeed[]): Promise<ArrayBuffer[]> => {
+  return async (
+    needs: readonly FontNeed[],
+    onProgress?: (loaded: number, total: number) => void,
+  ): Promise<ArrayBuffer[]> => {
     const { base, lookup } = await loadLookup();
     const chosen = new Map<string, CdnFamily>();
     for (const need of needs) {
@@ -153,13 +150,30 @@ export function compatifontCdnSource(
         }
       }
     }
-    const jobs: Promise<ArrayBuffer>[] = [];
+    const items: Array<{ slug: string; filename: string; sha256: string }> = [];
     for (const family of chosen.values()) {
       for (const file of family.files) {
-        jobs.push(fetchFile(base, family.slug, file.filename, file.sha256));
+        items.push({
+          slug: family.slug,
+          filename: file.filename,
+          sha256: file.sha256,
+        });
       }
     }
-    const buffers = await Promise.all(jobs);
-    return buffers.map((buf) => buf.slice(0));
+    const total = items.length;
+    let loaded = 0;
+    onProgress?.(0, total);
+    const jobs = items.map(async (item) => {
+      const buffers = await fetchFile(
+        base,
+        item.slug,
+        item.filename,
+        item.sha256,
+      );
+      loaded += 1;
+      onProgress?.(loaded, total);
+      return buffers;
+    });
+    return (await Promise.all(jobs)).flat();
   };
 }

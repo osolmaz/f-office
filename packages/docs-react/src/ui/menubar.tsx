@@ -2,12 +2,13 @@ import type { ComponentProps } from "react";
 import { CheckIcon, ChevronRightIcon, CircleIcon } from "lucide-react";
 import { Menubar as MenuPrimitive } from "radix-ui";
 import { cn } from "./utils.js";
+import { usePortalTheme } from "./portal-theme.js";
 
 const ITEM =
   "relative flex cursor-default select-none items-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50";
 
 const PANEL =
-  "z-50 min-w-48 overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg";
+  "f-office-docs-portal z-50 min-w-48 overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg";
 
 function MenubarMenu(props: ComponentProps<typeof MenuPrimitive.Menu>) {
   return <MenuPrimitive.Menu {...props} />;
@@ -56,10 +57,12 @@ function MenubarContent({
   sideOffset = 4,
   ...props
 }: ComponentProps<typeof MenuPrimitive.Content>) {
+  const theme = usePortalTheme();
   return (
     <MenuPrimitive.Portal>
       <MenuPrimitive.Content
         data-slot="menubar-content"
+        data-f-office-theme={theme}
         align={align}
         sideOffset={sideOffset}
         className={cn(PANEL, className)}
@@ -145,10 +148,12 @@ function MenubarSubContent({
   className,
   ...props
 }: ComponentProps<typeof MenuPrimitive.SubContent>) {
+  const theme = usePortalTheme();
   return (
     <MenuPrimitive.Portal>
       <MenuPrimitive.SubContent
         data-slot="menubar-sub-content"
+        data-f-office-theme={theme}
         className={cn(PANEL, "min-w-36", className)}
         {...props}
       />

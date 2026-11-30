@@ -412,7 +412,7 @@ fn read_run(reader: &mut PartReader, node: NodeId) -> Vec<Run> {
             }
             runs.push(symbol);
         } else {
-            read_run_child(reader, child, &mut run);
+            read_run_child(reader, child, &mut runs, &mut run);
         }
     }
     if !run.content.is_empty() || runs.is_empty() {
@@ -437,7 +437,29 @@ fn read_symbol(reader: &mut PartReader, node: NodeId, run: &Run) -> Option<Run> 
     Some(run.part(props, vec![Content::Text(ch.to_string())]))
 }
 
-fn read_run_child(reader: &mut PartReader, child: NodeId, run: &mut Run) {
+/// Merges a `w:rPr` element onto `run` in document order, flushing any earlier content of the
+/// run first so a later `w:rPr` applies only to content that follows it.
+fn read_run_props(reader: &mut PartReader, child: NodeId, runs: &mut Vec<Run>, run: &mut Run) {
+    let doc = reader.doc;
+    if run
+        .content
+        .iter()
+        .any(|content| !matches!(content, Content::RemovedEdge))
+    {
+        let rest = run.part(run.props.clone(), Vec::new());
+        runs.push(std::mem::replace(run, rest));
+    }
+    run.props.read_into(reader, child);
+    run.record.read_into(doc, child);
+    if let Some(style) = doc
+        .child(child, W, "rStyle")
+        .and_then(|s| doc.attribute(s, Some(W), "val"))
+    {
+        run.style = Some(style.to_owned());
+    }
+}
+
+fn read_run_child(reader: &mut PartReader, child: NodeId, runs: &mut Vec<Run>, run: &mut Run) {
     let doc = reader.doc;
     {
         let Some(element) = doc.element(child) else {
@@ -450,17 +472,10 @@ fn read_run_child(reader: &mut PartReader, child: NodeId, run: &mut Run) {
             "AlternateContent" if doc.is(child, MC, "AlternateContent") => {
                 let branch = shown_branch(reader, child);
                 for inner in branch.into_iter().flat_map(|b| doc.child_elements(b)) {
-                    read_run_child(reader, inner, run);
+                    read_run_child(reader, inner, runs, run);
                 }
             }
-            "rPr" => {
-                run.props = RunProps::read(reader, child);
-                run.record = super::RunRecord::read(doc, child);
-                run.style = doc
-                    .child(child, W, "rStyle")
-                    .and_then(|s| doc.attribute(s, Some(W), "val"))
-                    .map(str::to_owned);
-            }
+            "rPr" => read_run_props(reader, child, runs, run),
             // A line end inside the text of a run is a space.
             "t" | "delText" => push_text(
                 run,
@@ -801,6 +816,42 @@ mod tests {
             paragraph.props.space_after(),
             Length::from_twips(240).unwrap()
         );
+    }
+
+    #[test]
+    fn merges_leading_rpr_siblings_and_splits_run_on_later_rpr() {
+        let xml = format!(
+            concat!(
+                r#"<w:p xmlns:w="{w}">"#,
+                r#"<w:r><w:t>P2</w:t><w:rPr><w:sz w:val="48"/></w:rPr></w:r>"#,
+                r#"<w:r><w:rPr><w:rStyle w:val="PlainBlue"/><w:sz w:val="36"/></w:rPr>"#,
+                r#"<w:rPr><w:sz w:val="48"/></w:rPr><w:t>P5</w:t></w:r>"#,
+                r#"<w:r><w:lastRenderedPageBreak/><w:rPr><w:sz w:val="48"/></w:rPr><w:t>P8</w:t></w:r>"#,
+                r#"<w:r><w:t>A</w:t><w:rPr><w:sz w:val="48"/></w:rPr><w:t>B</w:t></w:r>"#,
+                r#"</w:p>"#,
+            ),
+            w = W
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let paragraph = read_paragraph(&mut PartReader::new(&doc), doc.root().unwrap());
+        let got: Vec<_> = paragraph
+            .runs
+            .iter()
+            .map(|r| (&r.content[..], r.style.as_deref(), r.props.size))
+            .collect();
+        let text = |s: &str| [Content::Text(s.to_owned())];
+        let expected = [
+            (text("P2"), None, None),
+            (text("P5"), Some("PlainBlue"), Some(48)),
+            (text("P8"), None, Some(48)),
+            (text("A"), None, None),
+            (text("B"), None, Some(48)),
+        ];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(c, style, size)| (&c[..], *style, *size))
+            .collect();
+        assert_eq!(got, expected);
     }
 
     #[test]

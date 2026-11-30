@@ -1,7 +1,11 @@
 import type { FontFetcher, PageRect, TargetId } from "@f-office/core";
-import type { ScrollBlock } from "./viewer/protocol.js";
+import type {
+  OpenProgress,
+  OpenProgressStage,
+  ScrollBlock,
+} from "./viewer/protocol.js";
 
-export type { PageRect };
+export type { OpenProgress, OpenProgressStage, PageRect };
 
 /** A highlight overlay item rendered lazily on its target page. */
 export interface HighlightItem {
@@ -38,6 +42,8 @@ export interface DocsOptions {
   readOnly?: boolean;
   /** Chrome mode (`"none"` by default for embeds, or `"full"` for built-in bar/outline/search). */
   chrome?: DocsChrome;
+  /** Show the built-in floating outline toggle button (`false` by default when `chrome="none"`, `true` when `chrome="full"`). */
+  outlineButton?: boolean;
   /** Optional URL to the `f_office_wasm.js` module glue (defaults to `"@f-office/core"`). */
   moduleUrl?: string;
   /** Optional WebAssembly `.wasm` URL override. */
@@ -57,8 +63,10 @@ export interface DocsOptions {
   onPageChange?: (page: number, pageCount: number) => void;
   /** Invoked whenever the effective zoom changes. */
   onZoomChange?: (zoom: number, setting: ZoomSetting) => void;
-  /** Invoked after a document finishes opening. */
+  /** Invoked after a document finishes opening (Page 1 ready; check `complete` for full layout). */
   onLoad?: (info: LoadedDocumentInfo) => void;
+  /** Invoked as document loading and incremental pagination advance through stages. */
+  onProgress?: (progress: OpenProgress) => void;
   /** Invoked when loading or rendering reports an error. */
   onError?: (error: Error) => void;
 }

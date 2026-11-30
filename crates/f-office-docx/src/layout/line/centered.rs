@@ -12,33 +12,49 @@ use crate::lines::{Line, Piece};
 use crate::props::{LineSpacing, ParaProps, TextAlignment};
 use crate::text::{Face, FaceIndex, MathFace};
 
-/// What a centered line's pieces share, from which each face's place follows
+/// What an aligned line's pieces share, from which each face's place follows
 /// ([`Self::shift`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::layout) struct CenteredMiddle {
-    /// The tallest win line of the line's pieces, a list label's included.
-    tallest: Length,
-    /// The highest win top of the line's pieces.
-    top: Length,
+pub(in crate::layout) enum CenteredMiddle {
+    /// Pieces' win lines share one middle: the baseline of `face` moves by
+    /// `(tallest + face.win_top() - face.win_descent()) / 2 - top`.
+    Middle {
+        /// The tallest win line of the line's pieces (or the exact line's alignment box height).
+        tallest: Length,
+        /// The highest win top above the line's baseline (or the exact line's alignment box top).
+        top: Length,
+    },
+    /// Pieces' win tops share one line `top` above the line's baseline: the baseline of `face`
+    /// moves by `face.win_top() - top`.
+    Top {
+        /// How far above the line's baseline the shared top line lies.
+        top: Length,
+    },
 }
 
 impl CenteredMiddle {
     /// How far below the line's baseline the baseline of a piece of `face` goes, negative
-    /// above it: the pieces' win lines have their middles on one line, and the highest win top
-    /// lies where the highest win top of the line lies on the baseline.
+    /// above it.
     pub(in crate::layout) fn shift(self, face: &Face) -> Length {
-        (self.tallest + face.win_top() - face.descent()).div_round(2) - self.top
+        match self {
+            Self::Middle { tallest, top } => {
+                (tallest + face.win_top() - face.win_descent()).div_round(2) - top
+            }
+            Self::Top { top } => face.win_top() - top,
+        }
     }
 }
 
-/// A centered line: what its pieces share, and its descent below the line's baseline.
+/// A line whose pieces shift from the line's baseline under `w:textAlignment`, and its optional
+/// descent override below the line's baseline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::layout) struct Centered {
     pub(in crate::layout) middle: CenteredMiddle,
-    /// How far the line reaches below its baseline: to the lowest win bottom of its text, which
-    /// lies half the tallest win line of its pieces and half the tallest of its text below their
-    /// middles. A list label's descent stays out of it, as on a line without the alignment.
-    pub(in crate::layout) descent: Length,
+    /// How far a single-spaced centered line reaches below its baseline: to the lowest win
+    /// bottom of its text, which lies half the tallest win line of its pieces and half the
+    /// tallest of its text below their middles. A list label's descent stays out of it, as on a
+    /// line without the alignment. `None` on exact lines, which keep their exact box.
+    pub(in crate::layout) descent: Option<Length>,
 }
 
 /// The face of a centered line of automatic multiple spacing above single spacing whose pieces
@@ -70,59 +86,101 @@ impl WinLine {
 }
 
 impl Layout<'_> {
-    /// The centered line of `line` in a paragraph of the properties `props`, where the target
-    /// shares the middles of the pieces of such a line (`CenteredLine::MiddlesShared`), the
-    /// paragraph's text alignment is `center`, its spacing automatic single spacing without a
-    /// document grid, and the line's pieces besides spaces and tabs are glyphs of at least two
-    /// win lines, each of a face not made for East Asian text, neither raised, lowered, a script
-    /// nor a part of an equation. `None` elsewhere: such a line keeps its pieces on one
-    /// baseline.
+    /// The aligned line of `line` in a paragraph of the properties `props`, where the target
+    /// shares the middles of the pieces of such a line (`CenteredLine::MiddlesShared`):
+    ///
+    /// - For exact line spacing (`LineSpacing::Exact(h)`) with `textAlignment` `center` or `top`,
+    ///   each run aligns its win middle or win top to the exact line's reference box, which sits
+    ///   at the exact baseline without `w:spaceForUL` and spans `baseline - (h - baseline)` above
+    ///   the exact baseline when `w:spaceForUL` is set.
+    /// - For automatic single spacing without a document grid and `textAlignment` `center`, a
+    ///   line whose non-blank pieces are glyphs of at least two win lines (not East Asian,
+    ///   raised, lowered, a script, or a part of an equation) shares one middle.
+    ///
+    /// `None` elsewhere: such a line keeps its pieces on one baseline.
     pub(in crate::layout) fn centered_line(
         &self,
         line: &Line,
         props: &ParaProps,
     ) -> Option<Centered> {
-        if props.text_alignment.as_ref().map(|set| set.value) != Some(TextAlignment::Center)
-            || props.line.unwrap_or(LineSpacing::Auto(LINE)) != LineSpacing::Auto(LINE)
-            || self.grid_pitch.is_some()
+        let alignment = props.text_alignment.as_ref().map(|set| set.value)?;
+        let rule = props.line.unwrap_or(LineSpacing::Auto(LINE));
+        if matches!(rule, LineSpacing::Exact(_))
+            && !matches!(alignment, TextAlignment::Center | TextAlignment::Top)
+        {
+            return None;
+        }
+        if !matches!(rule, LineSpacing::Exact(_))
+            && (alignment != TextAlignment::Center
+                || rule != LineSpacing::Auto(LINE)
+                || self.grid_pitch.is_some())
         {
             return None;
         }
         decisions::shared_middles(&self.context.quirks, || {
-            let mut lines = Vec::new();
-            for placed in line.placed.iter().filter(|p| !super::height::is_blank(p)) {
-                let Piece::Glyph(glyph) = placed.piece else {
-                    return None;
-                };
-                let face = self.shaper.faces().get(glyph.face)?;
-                if !plain(face) {
-                    return None;
-                }
-                lines.push(WinLine {
-                    top: face.win_top(),
-                    descent: face.descent(),
-                    label: glyph.label,
-                });
+            if let LineSpacing::Exact(height) = rule {
+                return self.exact_centered(alignment, height);
             }
-            let first = lines.first()?;
-            if lines
-                .iter()
-                .all(|l| l.top == first.top && l.descent == first.descent)
-            {
+            self.single_centered(line)
+        })
+    }
+
+    /// Alignment shift for an exact-height line of `height` under `center` or `top`
+    /// `w:textAlignment`.
+    fn exact_centered(&self, alignment: TextAlignment, height: Length) -> Option<Centered> {
+        let top = if self.settings.space_for_ul == crate::styles::SpaceForUl::On {
+            let (part, whole) = crate::params::EXACT_BASELINE;
+            let baseline = (height * part).div_round(whole);
+            baseline - (height - baseline)
+        } else {
+            Length::ZERO
+        };
+        let middle = match alignment {
+            TextAlignment::Center => CenteredMiddle::Middle { tallest: top, top },
+            TextAlignment::Top => CenteredMiddle::Top { top },
+            _ => return None,
+        };
+        Some(Centered {
+            middle,
+            descent: None,
+        })
+    }
+
+    /// Shared-middle alignment for a single-spaced line with two or more distinct win heights.
+    fn single_centered(&self, line: &Line) -> Option<Centered> {
+        let mut lines = Vec::new();
+        for placed in line.placed.iter().filter(|p| !super::height::is_blank(p)) {
+            let Piece::Glyph(glyph) = placed.piece else {
+                return None;
+            };
+            let face = self.shaper.faces().get(glyph.face)?;
+            if !plain(face) {
                 return None;
             }
-            let tallest = lines.iter().map(WinLine::height).max()?;
-            let text = lines
-                .iter()
-                .filter(|l| !l.label)
-                .map(WinLine::height)
-                .max()
-                .unwrap_or(tallest);
-            let top = lines.iter().map(|l| l.top).max()?;
-            Some(Centered {
-                middle: CenteredMiddle { tallest, top },
-                descent: (tallest + text).div_round(2) - top,
-            })
+            lines.push(WinLine {
+                top: face.win_top(),
+                descent: face.descent(),
+                label: glyph.label,
+            });
+        }
+        let first = lines.first()?;
+        if lines
+            .iter()
+            .all(|l| l.top == first.top && l.descent == first.descent)
+        {
+            return None;
+        }
+        let tallest = lines.iter().map(WinLine::height).max()?;
+        let text = lines
+            .iter()
+            .filter(|l| !l.label)
+            .map(WinLine::height)
+            .max()
+            .unwrap_or(tallest);
+        let top = lines.iter().map(|l| l.top).max()?;
+        Some(Centered {
+            middle: CenteredMiddle::Middle { tallest, top },
+            descent: Some((tallest + text).div_round(2) - top),
         })
     }
 }

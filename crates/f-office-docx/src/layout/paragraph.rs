@@ -570,105 +570,166 @@ impl Wrap {
     }
 }
 
+/// Resumable state for stepping through one contiguous chunk of paragraphs.
+pub(super) struct ParagraphChunkState {
+    resolved: Vec<Resolved>,
+    after_kept_row: bool,
+    framed_until: usize,
+    with_frame: bool,
+    index: usize,
+}
+
 impl Layout<'_> {
-    /// Lays out paragraphs from the one of `first`, and `rest` holds the blocks after them.
-    /// The paragraphs before `first` are laid out already, and the layout stands at the mark
-    /// of `first`.
-    pub(super) fn flow(&mut self, paragraphs: &[&Paragraph], rest: Rest<'_>, first: usize) {
-        // The chunk of a table has no paragraphs, and the paragraphs after the table find
-        // that table's last row.
-        if paragraphs.is_empty() {
-            return;
-        }
-        // The numbering and the keep chain before the paragraphs, which a layout that starts
-        // again at the mark of one of them takes, as this one does.
-        let run_start = self
-            .keeps_page_marks()
-            .then(|| (self.numbering.clone(), self.table_chain));
+    /// Prepares a contiguous paragraph chunk for incremental stepping via [`Self::flow_step`].
+    pub(super) fn begin_paragraph_chunk(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        first: usize,
+    ) -> ParagraphChunkState {
         let mut resolved: Vec<Resolved> = paragraphs.iter().map(|p| self.resolve(p)).collect();
         self.join_hidden_mark_borders(paragraphs, &mut resolved);
         let after_kept_row = std::mem::take(&mut self.table_chain) == super::TableChain::GoesOn;
-        // A continuous section end is in no group of borders: the paragraph before it ends its
-        // group and draws its bottom line.
+        ParagraphChunkState {
+            resolved,
+            after_kept_row,
+            framed_until: 0,
+            with_frame: false,
+            index: first,
+        }
+    }
+
+    /// Advances `state` through `paragraphs`, stopping early when `stop_pages` is reached or
+    /// `max_paragraphs` paragraphs have been processed. Returns `true` when the chunk is finished
+    /// and the number of paragraphs processed.
+    pub(super) fn flow_step(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        rest: Rest<'_>,
+        state: &mut ParagraphChunkState,
+        stop_pages: Option<usize>,
+        max_paragraphs: usize,
+    ) -> (bool, usize) {
+        if paragraphs.is_empty() {
+            return (true, 0);
+        }
+        let run_start = self
+            .keeps_page_marks()
+            .then(|| (self.numbering.clone(), self.table_chain));
+        let mut processed = 0usize;
+        while state.index < paragraphs.len() {
+            let index = state.index;
+            state.index += 1;
+            if index < state.framed_until {
+                continue;
+            }
+            if !self.flow_one_paragraph(paragraphs, rest, state, index, run_start.as_ref()) {
+                continue;
+            }
+            processed += 1;
+            let hit_limit = stop_pages.is_some_and(|n| self.output.pages.len() >= n)
+                || processed >= max_paragraphs;
+            if hit_limit {
+                return (state.index >= paragraphs.len(), processed);
+            }
+        }
+        (true, processed)
+    }
+
+    fn flow_one_paragraph(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        rest: Rest<'_>,
+        state: &mut ParagraphChunkState,
+        index: usize,
+        run_start: Option<&(crate::numbering::Numbering, super::TableChain)>,
+    ) -> bool {
+        let Some(&paragraph) = paragraphs.get(index) else {
+            return false;
+        };
         let border_key = |i: Option<usize>| {
-            i.and_then(|i| resolved.get(i))
+            i.and_then(|i| state.resolved.get(i))
                 .filter(|r| !r.props.flags().continuous_end)
                 .and_then(|r| BorderKey::of(&r.props))
         };
-        // The end of a run of framed paragraphs that has been laid out.
-        let mut framed_until = 0;
-        // Whether a frame went to the next page and took the paragraph after it there.
-        let mut with_frame = false;
-        for (index, (paragraph, resolved_paragraph)) in
-            paragraphs.iter().zip(&resolved).enumerate().skip(first)
-        {
-            if index < framed_until {
-                continue;
-            }
-            // A paragraph that a frame took to the next page starts there with the frame.
-            self.note_paragraph_start(index, run_start.as_ref().filter(|_| !with_frame));
-            let group = Group {
-                previous: border_key(index.checked_sub(1)),
-                next: border_key(Some(index + 1)),
-            };
-            if self.takes_no_room(paragraphs, &resolved, index, rest) {
-                continue;
-            }
-            if let Some((end, moved)) = self.frame_at(paragraphs, &resolved, index, rest) {
-                framed_until = end;
-                with_frame = moved;
-                continue;
-            }
-            self.page_start(
-                paragraph,
-                resolved_paragraph,
-                std::mem::take(&mut with_frame),
-            );
-            // A paragraph after a kept paragraph, or the first one after a table whose last
-            // row is kept, goes on that chain of kept blocks.
-            let chained = index
-                .checked_sub(1)
-                .and_then(|before| resolved.get(before))
-                .map_or(after_kept_row, kept);
-            let drawings_top =
-                self.y + gap_parts(self.previous.as_ref(), &resolved_paragraph.props).after;
-            let floating_pushes =
-                !self.page_has_no_line() && self.floating_overflows_page(paragraph, drawings_top);
-            if self.column.cell.is_none()
-                && (self.keep_breaks(paragraphs, &resolved, (index, chained), rest)
-                    || floating_pushes)
-            {
-                // A paragraph that starts the next column or page this way has no space above
-                // it, but after a continuous section end it keeps the rest of its space before
-                // beyond the end's space after, which `space_before` adds, as when it has no
-                // room.
-                self.next_column();
-                self.previous = None;
-                let stays = self
-                    .section_previous
-                    .as_ref()
-                    .is_some_and(|p| p.next_space == NewPageSpace::Stays);
-                if !stays {
-                    self.advance_space(-resolved_paragraph.props.space_before());
-                }
-            }
-            let previous = Previous::of(&resolved_paragraph.props);
-            self.following_after = resolved.get(index + 1).map(|next| {
-                if drops_after(&previous, &next.props) {
-                    Length::ZERO
-                } else {
-                    previous.after
-                }
-            });
-            self.kept_tail = self.kept_tail(paragraphs, &resolved, index, rest);
-            self.before_frame_band((paragraphs, &resolved), index, |layout| {
-                layout.paragraph(paragraph, resolved_paragraph, &group);
-            });
-            self.following_after = None;
-            self.kept_tail = None;
-            let last = index + 1 == paragraphs.len();
-            self.end_header_or_footer(paragraph, resolved_paragraph, (last, rest));
+        self.note_paragraph_start(index, run_start.filter(|_| !state.with_frame));
+        let group = Group {
+            previous: border_key(index.checked_sub(1)),
+            next: border_key(Some(index + 1)),
+        };
+        if self.takes_no_room(paragraphs, &state.resolved, index, rest) {
+            return false;
         }
+        if let Some((end, moved)) = self.frame_at(paragraphs, &state.resolved, index, rest) {
+            state.framed_until = end;
+            state.with_frame = moved;
+            return true;
+        }
+        self.place_body_paragraph(paragraphs, rest, state, index, paragraph, &group);
+        true
+    }
+
+    fn place_body_paragraph(
+        &mut self,
+        paragraphs: &[&Paragraph],
+        rest: Rest<'_>,
+        state: &mut ParagraphChunkState,
+        index: usize,
+        paragraph: &Paragraph,
+        group: &Group,
+    ) {
+        let with_frame = std::mem::take(&mut state.with_frame);
+        let Some(resolved_paragraph) = state.resolved.get(index) else {
+            return;
+        };
+        self.page_start(paragraph, resolved_paragraph, with_frame);
+        let chained = index
+            .checked_sub(1)
+            .and_then(|before| state.resolved.get(before))
+            .map_or(state.after_kept_row, kept);
+        let drawings_top =
+            self.y + gap_parts(self.previous.as_ref(), &resolved_paragraph.props).after;
+        let floating_pushes =
+            !self.page_has_no_line() && self.floating_overflows_page(paragraph, drawings_top);
+        if self.column.cell.is_none()
+            && (self.keep_breaks(paragraphs, &state.resolved, (index, chained), rest)
+                || floating_pushes)
+        {
+            self.next_column();
+            self.previous = None;
+            let stays = self
+                .section_previous
+                .as_ref()
+                .is_some_and(|p| p.next_space == NewPageSpace::Stays);
+            if !stays {
+                self.advance_space(-resolved_paragraph.props.space_before());
+            }
+        }
+        let previous = Previous::of(&resolved_paragraph.props);
+        self.following_after = state.resolved.get(index + 1).map(|next| {
+            if drops_after(&previous, &next.props) {
+                Length::ZERO
+            } else {
+                previous.after
+            }
+        });
+        self.kept_tail = self.kept_tail(paragraphs, &state.resolved, index, rest);
+        self.before_frame_band((paragraphs, &state.resolved), index, |layout| {
+            layout.paragraph(paragraph, resolved_paragraph, group);
+        });
+        self.following_after = None;
+        self.kept_tail = None;
+        let last = index + 1 == paragraphs.len();
+        self.end_header_or_footer(paragraph, resolved_paragraph, (last, rest));
+    }
+
+    /// The paragraphs before `first` are laid out already, and the layout stands at the mark
+    /// of `first`.
+    pub(super) fn flow(&mut self, paragraphs: &[&Paragraph], rest: Rest<'_>, first: usize) {
+        if paragraphs.is_empty() {
+            return;
+        }
+        let mut state = self.begin_paragraph_chunk(paragraphs, first);
+        let _ = self.flow_step(paragraphs, rest, &mut state, None, usize::MAX);
     }
 
     /// Ends a header or a footer at its last paragraph, `paragraph`, laid out just now: the
@@ -1562,12 +1623,11 @@ impl Layout<'_> {
         if !self.same_baseline.is_empty() && page == self.output.pages.len() {
             let piece = self.same_baseline.remove(0);
             let rest = Line::pieces(lines.get(index + 1..).unwrap_or_default());
-            let next = break_part(
-                &rest,
-                frame,
-                (piece.start, piece.width),
-                (false, Length::ZERO),
-            );
+            let shift = piece
+                .edge
+                .filter(|_| !self.uses_modern_floating_layout())
+                .unwrap_or(Length::ZERO);
+            let next = break_part(&rest, frame, (piece.start, piece.width), (false, shift));
             if next.first().is_some_and(|line| holds(line, piece.width)) {
                 let bottom = self.line_floor.map_or(self.y, |floor| floor.max(self.y));
                 lines.truncate(index + 1);
@@ -1644,17 +1704,17 @@ impl Layout<'_> {
     }
 
     /// Breaks `pieces` in `frame` for `piece` (or `normal` when no drawing narrows the line),
-    /// shifting the hanging-indent tab stop past a left wrap edge in compatibility modes below 15.
+    /// shifting custom and default tab stops to the left wrap edge in compatibility modes below 15.
     fn break_for_piece(
         &self,
         pieces: &[Piece],
         frame: &Frame,
         piece: Option<floating::NarrowedPiece>,
-        (normal, first): ((Length, Length), bool),
+        normal: (Length, Length),
     ) -> Vec<Line> {
         let shift = piece
             .and_then(|p| p.edge)
-            .filter(|_| first && !self.uses_modern_floating_layout())
+            .filter(|_| !self.uses_modern_floating_layout())
             .unwrap_or(Length::ZERO);
         let bounds = piece.map_or(normal, |p| (p.start, p.width));
         break_part(pieces, frame, bounds, (piece.is_some(), shift))
@@ -1754,7 +1814,7 @@ impl Layout<'_> {
             return;
         }
         let pieces = Line::pieces(tail);
-        let rest = self.break_for_piece(&pieces, frame, wanted, (now.normal, now.first));
+        let rest = self.break_for_piece(&pieces, frame, wanted, now.normal);
         // A piece that cannot hold one whole word stays empty, and the line goes on in the
         // next free piece on its baseline.
         if let Some(piece) = wanted
@@ -1765,7 +1825,7 @@ impl Layout<'_> {
             let more = std::mem::take(&mut self.same_baseline);
             narrow.truncate(now.index);
             lines.truncate(now.index + 1);
-            let rest = self.break_for_piece(&pieces, frame, Some(next), (now.normal, now.first));
+            let rest = self.break_for_piece(&pieces, frame, Some(next), now.normal);
             self.same_baseline = more;
             lines.truncate(now.index);
             narrow.extend(std::iter::repeat_n(Some(next), rest.len()));
@@ -2863,18 +2923,18 @@ fn trim_rebroken_end(lines: &mut Vec<Line>, narrow: &mut Narrowed, dropped_end: 
 
 /// Breaks the rest of a paragraph into lines that start at `start` with `width` from the
 /// column edge: only its first line, or all of its lines when they flow beside a drawing.
-/// When `hanging_shift` is non-zero, shifts the hanging-indent tab stop by that wrap edge.
+/// When `tab_origin` is non-zero, measures custom and default tab stops from that wrap edge.
 fn break_part(
     pieces: &[Piece],
     frame: &Frame,
     (start, width): (Length, Length),
-    (all, hanging_shift): (bool, Length),
+    (all, tab_origin): (bool, Length),
 ) -> Vec<Line> {
     let mut part = frame.clone();
     part.first_start = start;
     part.first_width = width;
-    if hanging_shift != Length::ZERO {
-        part.tabs.shift_hanging(hanging_shift);
+    if tab_origin != Length::ZERO {
+        part.tabs.shift_origin(tab_origin);
     }
     if all {
         part.start = part.first_start;

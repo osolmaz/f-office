@@ -45,7 +45,32 @@ pub struct HtmlDivs<'p> {
     read: OnceLock<Result<(BTreeSet<i64>, Warnings), Error>>,
 }
 
+/// Cached result of lazily reading `webSettings.xml`, preserved across incremental steps.
+pub(crate) type HtmlDivsCache = Option<Result<(BTreeSet<i64>, Warnings), Error>>;
+
 impl<'p> HtmlDivs<'p> {
+    /// Rehydrates lazy web-settings state from a previously cached read result.
+    pub(crate) fn from_cache(
+        package: &'p Package,
+        name: Option<String>,
+        (ids, settings): (&'p ParagraphIds, ReaderSettings),
+        cache: HtmlDivsCache,
+    ) -> Self {
+        let read = OnceLock::new();
+        if let Some(value) = cache {
+            let _ = read.set(value);
+        }
+        Self {
+            part: name.map(|name| (package, name, ids, settings)),
+            read,
+        }
+    }
+
+    /// Extracts the cached read result without dropping it.
+    pub(crate) fn into_cache(self) -> HtmlDivsCache {
+        self.read.into_inner()
+    }
+
     /// No div, as in a document without a web settings part: the context of the layout's
     /// tests.
     #[cfg(test)]

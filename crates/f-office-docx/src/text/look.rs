@@ -36,8 +36,10 @@ pub(super) enum ScriptScale {
     Fallback,
     /// The font's own share, `part` over `whole` of the run's size to the nearest half-point,
     /// unless that comes to at most [`crate::params::SCRIPT_FALLBACK_LINE_SHARE`] of the run's
-    /// size; then [`Self::Fallback`] (`ScriptSize::FaceValues`).
-    OwnShare { part: i64, whole: i64 },
+    /// size or the font's superscript y offset (`offset` over `whole` to the nearest half-point)
+    /// lies below [`crate::params::SCRIPT_FALLBACK_OFFSET_MIN`] of the run's size (cut toward
+    /// zero to whole half-points); then [`Self::Fallback`] (`ScriptSize::FaceValues`).
+    OwnShare { part: i64, offset: i64, whole: i64 },
 }
 
 impl ScriptScale {
@@ -63,6 +65,7 @@ impl ScriptScale {
         if kept {
             Self::OwnShare {
                 part: own,
+                offset,
                 whole: em,
             }
         } else {
@@ -73,14 +76,22 @@ impl ScriptScale {
     /// Whether a script of a run of the size `full` takes [`Self::Fallback`]'s size rather than
     /// a share that its font gives: always under [`Self::Fallback`], and under
     /// [`Self::OwnShare`] on a line where the font's share comes to at most
-    /// [`crate::params::SCRIPT_FALLBACK_LINE_SHARE`] of the run's size.
+    /// [`crate::params::SCRIPT_FALLBACK_LINE_SHARE`] of the run's size or its superscript y
+    /// offset lies below [`crate::params::SCRIPT_FALLBACK_OFFSET_MIN`] of the run's size.
     pub(super) fn falls_back(self, full: Length) -> bool {
         match self {
             Self::TwoThirds => false,
             Self::Fallback => true,
-            Self::OwnShare { part, whole } => {
+            Self::OwnShare {
+                part,
+                offset,
+                whole,
+            } => {
                 let (most, of) = crate::params::SCRIPT_FALLBACK_LINE_SHARE;
+                let (least, of_offset) = crate::params::SCRIPT_FALLBACK_OFFSET_MIN;
                 nearest_half_points(full, part, whole) * of <= full * most
+                    || nearest_half_points(full, offset, whole)
+                        < whole_half_points((full * least).div_toward_zero(of_offset))
             }
         }
     }
@@ -97,7 +108,7 @@ impl ScriptScale {
                 nearest_half_points(full, part, whole)
             }
             Self::OwnShare { .. } if self.falls_back(full) => Self::Fallback.size(full),
-            Self::OwnShare { part, whole } => nearest_half_points(full, part, whole),
+            Self::OwnShare { part, whole, .. } => nearest_half_points(full, part, whole),
         }
     }
 }

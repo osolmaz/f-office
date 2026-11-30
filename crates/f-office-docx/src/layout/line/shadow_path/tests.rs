@@ -74,6 +74,7 @@ fn face() -> Face {
         east_asian_script: None,
         ligatures: false,
         scale: None,
+        border: crate::text::RunBorder::None,
         standing: crate::text::Standing::default(),
     }
 }

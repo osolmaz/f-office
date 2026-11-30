@@ -1,10 +1,12 @@
 import {
   fontNeedsSchema,
   frameSchema,
+  layoutStepSchema,
   openedSchema,
   reason,
   type Frame,
   type FromWorker,
+  type LayoutStep,
   type ToWorker,
 } from "./protocol.js";
 import { CopyQueue } from "./print-copies.js";
@@ -26,6 +28,7 @@ export type Engine = {
   ) => string;
   memoryBytes?: () => number;
   progressiveDraft?: boolean;
+  stagedOpen?: boolean;
   session: () => Session;
 };
 
@@ -56,6 +59,8 @@ type Dictionaries =
 const NOT_LOADED = "the WebAssembly module is not loaded";
 const NO_DICTIONARIES: Dictionaries = { state: "none" };
 const NOT_OPEN = "no document is open";
+/** Body blocks processed per background layout slice (~5-10 ms on typical docs). */
+const LAYOUT_CHUNK_BLOCKS = 24;
 
 /**
  * The worker's side of the viewer: it runs the messages of the element one after the other on
@@ -78,9 +83,13 @@ export class Host {
   #queue: Promise<void> = Promise.resolve();
   #engine: Engine | null = null;
   #session: Session | null = null;
+  #stagedSession: Session | null = null;
+  #sessionId = 0;
   #docx: Uint8Array | Blob | null = null;
   #target: string | null = null;
-  #drawing = false;
+  #drawingSession: number | null = null;
+  #layoutPending = false;
+  #pageCount = 0;
   #copying = false;
   #gesturing = false;
   #copyIdleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -110,37 +119,55 @@ export class Host {
 
   /** Runs a message after the ones before it, and resolves when it ran. */
   handle(message: ToWorker): Promise<void> {
-    return this.#run(() => this.#apply(message));
+    const reqId = "reqId" in message ? message.reqId : undefined;
+    return this.#run(() => this.#apply(message, reqId), reqId);
   }
 
   /** Runs `work` after the work before it, and posts the error that it throws. */
-  #run(work: () => Promise<void> | void): Promise<void> {
+  #run(work: () => Promise<void> | void, reqId?: number): Promise<void> {
     this.#queue = this.#queue.then(async () => {
       try {
         await work();
       } catch (error: unknown) {
-        this.#post({ kind: "error", message: reason(error) });
+        this.#post({
+          kind: "error",
+          message: reason(error),
+          ...(reqId !== undefined ? { reqId } : {}),
+        });
       }
     });
     return this.#queue;
   }
 
-  async #apply(message: ToWorker): Promise<void> {
+  async #apply(message: ToWorker, reqId?: number): Promise<void> {
     if (message.kind === "init") {
       this.#dictionariesUrl = message.dictionaries;
       this.#engine = await this.#load(message.module, message.wasm);
-      this.#post({ kind: "ready" });
+      this.#post({
+        kind: "ready",
+        ...(reqId !== undefined ? { reqId } : {}),
+      });
     } else if (message.kind === "needs") {
-      await this.#needs(message.docx, message.target);
+      await this.#needs(message.docx, message.target, reqId);
     } else if (message.kind === "open") {
-      await this.#open(message.fonts);
+      await this.#open(message.fonts, reqId);
       this.#update();
     } else if (message.kind === "close") {
-      this.#close();
+      this.#close(reqId);
     } else {
+      if (!this.#session) {
+        if (message.kind === "pdf") {
+          throw new Error(NOT_OPEN);
+        }
+        return;
+      }
       const reply = this.#view(message);
       if (reply?.post) {
-        this.#post(reply.post, reply.transfer);
+        const post =
+          reqId !== undefined && reply.post.kind === "pdf"
+            ? { ...reply.post, reqId }
+            : reply.post;
+        this.#post(post, reply.transfer);
       }
       if (reply?.frame !== false) {
         this.#update();
@@ -148,34 +175,88 @@ export class Host {
     }
   }
 
-  async #needs(docx: ArrayBuffer | Blob, target: string | null): Promise<void> {
+  async #needs(
+    docx: ArrayBuffer | Blob,
+    target: string | null,
+    reqId?: number,
+  ): Promise<void> {
     if (!this.#engine) {
       throw new Error(NOT_LOADED);
     }
+    this.#post({
+      kind: "progress",
+      progress: { stage: "scan", fraction: null, pagesReady: 0, complete: false },
+    });
     this.#target = target;
-    let rawNeeds: string;
-    if (docx instanceof Blob) {
-      const reader = this.#engine.fontsNeededSource ? blobReader(docx) : null;
-      if (reader && this.#engine.fontsNeededSource) {
-        this.#docx = docx;
-        rawNeeds = this.#engine.fontsNeededSource(docx.size, reader, target);
-      } else {
-        const bytes = new Uint8Array(await docx.arrayBuffer());
-        this.#docx = bytes;
-        rawNeeds = this.#engine.fontsNeeded(bytes, target);
-      }
-    } else {
-      const bytes = new Uint8Array(docx);
-      this.#docx = bytes;
-      rawNeeds = this.#engine.fontsNeeded(bytes, target);
-    }
+    this.#stagedSession?.free?.();
+    this.#stagedSession = null;
+    const rawNeeds = await this.#stageOrScan(docx, target);
     const needs = fontNeedsSchema.parse(JSON.parse(rawNeeds));
-    this.#post({ kind: "needs", needs });
+    this.#post({
+      kind: "needs",
+      needs,
+      ...(reqId !== undefined ? { reqId } : {}),
+    });
+  }
+
+  async #stageOrScan(
+    docx: ArrayBuffer | Blob,
+    target: string | null,
+  ): Promise<string> {
+    const engine = this.#engine!;
+    if (engine.stagedOpen) {
+      const candidate = engine.session();
+      try {
+        if (docx instanceof Blob) {
+          const reader = candidate.stageSource ? blobReader(docx) : null;
+          if (reader && candidate.stageSource) {
+            this.#docx = docx;
+            const raw = candidate.stageSource(docx.size, reader, target);
+            this.#stagedSession = candidate;
+            return raw;
+          }
+          if (candidate.stageDocx) {
+            const bytes = new Uint8Array(await docx.arrayBuffer());
+            this.#docx = bytes;
+            const raw = candidate.stageDocx(bytes, target);
+            this.#stagedSession = candidate;
+            return raw;
+          }
+        } else if (candidate.stageDocx) {
+          const bytes = new Uint8Array(docx);
+          this.#docx = bytes;
+          const raw = candidate.stageDocx(bytes, target);
+          this.#stagedSession = candidate;
+          return raw;
+        }
+        candidate.free?.();
+      } catch (err) {
+        candidate.free?.();
+        throw err;
+      }
+    }
+    if (docx instanceof Blob) {
+      const reader = engine.fontsNeededSource ? blobReader(docx) : null;
+      if (reader && engine.fontsNeededSource) {
+        this.#docx = docx;
+        return engine.fontsNeededSource(docx.size, reader, target);
+      }
+      const bytes = new Uint8Array(await docx.arrayBuffer());
+      this.#docx = bytes;
+      return engine.fontsNeeded(bytes, target);
+    }
+    const bytes = new Uint8Array(docx);
+    this.#docx = bytes;
+    return engine.fontsNeeded(bytes, target);
   }
 
   #resetSession(): void {
+    this.#sessionId += 1;
     this.#session?.free?.();
     this.#session = null;
+    this.#drawingSession = null;
+    this.#layoutPending = false;
+    this.#pageCount = 0;
     this.#asked = [];
     this.#gesturing = false;
     this.#clearCopyTimer();
@@ -183,21 +264,30 @@ export class Host {
     this.#failed.clear();
   }
 
-  #close(): void {
+  #close(reqId?: number): void {
+    this.#stagedSession?.free?.();
+    this.#stagedSession = null;
     this.#resetSession();
     this.#docx = null;
     this.#post({
       kind: "closed",
       memoryBytes: this.#engine?.memoryBytes?.() ?? 0,
+      ...(reqId !== undefined ? { reqId } : {}),
     });
   }
 
-  async #open(fonts: ArrayBuffer[]): Promise<void> {
+  async #open(fonts: ArrayBuffer[], reqId?: number): Promise<void> {
     if (!this.#engine || !this.#docx) {
       throw new Error(NOT_LOADED);
     }
+    this.#post({
+      kind: "progress",
+      progress: { stage: "layout", fraction: null, pagesReady: 0, complete: false },
+    });
     this.#resetSession();
-    const session = this.#engine.session();
+    const staged = this.#stagedSession;
+    this.#stagedSession = null;
+    const session = staged ?? this.#engine.session();
     if (this.#engine.progressiveDraft) {
       session.setProgressiveDraft?.(true);
     }
@@ -212,16 +302,36 @@ export class Host {
         fontsSkipped += 1;
       }
     }
-    const rawOpened = await this.#openDocx(session, this.#docx, this.#target);
+    const rawOpened =
+      staged && session.beginOpenStaged
+        ? session.beginOpenStaged()
+        : await this.#openDocx(session, this.#docx, this.#target);
     const opened = openedSchema.parse(JSON.parse(rawOpened));
     this.#session = session;
+    this.#pageCount = opened.pageCount;
+    this.#layoutPending = !opened.complete && typeof session.stepLayout === "function";
     const memoryBytes = this.#engine.memoryBytes?.();
     this.#post({
       kind: "opened",
       fontsSkipped,
+      ...(reqId !== undefined ? { reqId } : {}),
       ...(memoryBytes !== undefined ? { memoryBytes } : {}),
       ...opened,
     });
+    this.#post({
+      kind: "progress",
+      progress: {
+        stage: opened.complete ? "render" : "layout",
+        ...(opened.blocksDone !== undefined ? { loaded: opened.blocksDone } : {}),
+        ...(opened.blocksTotal !== undefined ? { total: opened.blocksTotal } : {}),
+        fraction: layoutFraction(opened.blocksDone, opened.blocksTotal, opened.complete),
+        pagesReady: opened.pageCount,
+        complete: opened.complete,
+      },
+    });
+    if (this.#layoutPending) {
+      this.#kick();
+    }
   }
 
   async #openDocx(
@@ -241,12 +351,48 @@ export class Host {
 
   #view(message: ViewMessage): Reply {
     const session = this.#openSession();
+    if (
+      this.#layoutPending &&
+      (message.kind === "pdf" ||
+        message.kind === "print-copies" ||
+        message.kind === "find" ||
+        message.kind === "bookmark" ||
+        (message.kind === "page" && message.index >= this.#pageCount))
+    ) {
+      this.#finishLayoutNow(session);
+    }
     this.#trackCopyActivity(message);
     const call = VIEW_CALLS[message.kind] as (
       session: Session,
       message: ViewMessage,
     ) => Reply;
     return call(session, message);
+  }
+
+  #finishLayoutNow(session: Session): void {
+    if (!this.#layoutPending || !session.finishLayout) return;
+    const step = layoutStepSchema.parse(JSON.parse(session.finishLayout()));
+    this.#layoutPending = !step.complete;
+    this.#emitLayoutStep(step);
+  }
+
+  #emitLayoutStep(step: LayoutStep): void {
+    this.#pageCount = step.pageCount;
+    this.#post({
+      kind: "pages-updated",
+      ...step,
+    });
+    this.#post({
+      kind: "progress",
+      progress: {
+        stage: step.complete ? "render" : "layout",
+        loaded: step.blocksDone,
+        total: step.blocksTotal,
+        fraction: layoutFraction(step.blocksDone, step.blocksTotal, step.complete),
+        pagesReady: step.pageCount,
+        complete: step.complete,
+      },
+    });
   }
 
   #trackCopyActivity(message: ViewMessage): void {
@@ -318,24 +464,65 @@ export class Host {
     this.#kick();
   }
 
-  /** Draws the next drawing for the screen, or else the next print copy, a moment later,
-   * unless one is on its way. */
+  /**
+   * 4-lane priority scheduler:
+   * 1. Interactive messages (handled eagerly via `#queue`)
+   * 2. Visible screen draws (`wantsScreen`) — always preempt background layout
+   * 3. Incremental layout slices (`canLayout`) — advance remaining pages in ~5-10 ms slices
+   * 4. Background print copies (`canCopy`) — run only when screen draws and layout are idle
+   */
   #kick(): void {
     const wantsScreen = this.#asked.length > 0;
+    const canLayout = !wantsScreen && this.#layoutPending && !this.#gesturing;
     const canCopy =
       !wantsScreen &&
+      !canLayout &&
       !this.#copying &&
       !this.#gesturing &&
       this.#copyIdleTimer === null &&
       this.#copies.waiting;
-    if (this.#drawing || (!wantsScreen && !canCopy)) {
+    if (
+      this.#drawingSession === this.#sessionId ||
+      (!wantsScreen && !canLayout && !canCopy)
+    ) {
       return;
     }
-    this.#drawing = true;
+    const sessionId = this.#sessionId;
+    this.#drawingSession = sessionId;
     this.#later(() => {
-      this.#drawing = false;
-      this.#drawNext();
+      if (this.#drawingSession === sessionId) {
+        this.#drawingSession = null;
+      }
+      if (this.#sessionId !== sessionId) {
+        return;
+      }
+      if (this.#asked.length > 0) {
+        this.#drawNext(sessionId);
+      } else if (this.#layoutPending && !this.#gesturing) {
+        this.#stepLayout(sessionId);
+      } else {
+        this.#drawNext(sessionId);
+      }
     });
+  }
+
+  #stepLayout(sessionId: number): void {
+    const session = this.#session;
+    if (!session || this.#sessionId !== sessionId || !session.stepLayout) {
+      this.#layoutPending = false;
+      return;
+    }
+    try {
+      const step = layoutStepSchema.parse(
+        JSON.parse(session.stepLayout(LAYOUT_CHUNK_BLOCKS)),
+      );
+      this.#layoutPending = !step.complete;
+      this.#emitLayoutStep(step);
+      this.#update();
+    } catch (error: unknown) {
+      this.#layoutPending = false;
+      this.#post({ kind: "error", message: reason(error) });
+    }
   }
 
   /** Draws the next print copy outside the message queue while no screen drawing waits, so
@@ -379,10 +566,10 @@ export class Host {
     );
   }
 
-  #drawNext(): void {
+  #drawNext(sessionId: number): void {
     const session = this.#session;
     const next = this.#asked.shift();
-    if (!session) {
+    if (!session || this.#sessionId !== sessionId) {
       return;
     }
     if (!next) {
@@ -397,19 +584,30 @@ export class Host {
         this.#useImageBitmap,
       );
       if (encoded instanceof Promise) {
-        this.#drawing = true;
+        this.#drawingSession = sessionId;
         void encoded
           .then(({ message, transfer }) => {
-            if (this.#session === session) this.#post(message, transfer);
-            else message.bitmap?.close();
+            if (this.#sessionId === sessionId && this.#session === session) {
+              this.#post(message, transfer);
+            } else {
+              message.bitmap?.close();
+            }
           })
           .catch((error: unknown) => {
-            this.#failed.add(key(next));
-            this.#post({ kind: "error", message: reason(error) });
+            if (this.#sessionId === sessionId) {
+              this.#failed.add(key(next));
+              this.#post({ kind: "error", message: reason(error) });
+            }
           })
           .finally(() => {
-            this.#drawing = false;
-            if (this.#session === session) this.#update();
+            if (this.#drawingSession === sessionId) {
+              this.#drawingSession = null;
+            }
+            if (this.#sessionId === sessionId && this.#session === session) {
+              this.#update();
+            } else if (this.#session !== null) {
+              this.#kick();
+            }
           });
         return;
       }
@@ -424,4 +622,16 @@ export class Host {
 
 function key(request: Frame["draw"][number]): string {
   return `${String(request.page)}@${String(request.dpi)}`;
+}
+
+function layoutFraction(
+  done: number | undefined,
+  total: number | undefined,
+  complete: boolean,
+): number | null {
+  if (complete) return 1;
+  if (done !== undefined && total !== undefined && total > 0) {
+    return Math.min(0.99, done / total);
+  }
+  return null;
 }

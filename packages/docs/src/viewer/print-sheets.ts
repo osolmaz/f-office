@@ -40,6 +40,24 @@ export class PrintSheets {
     );
   }
 
+  /** Grows or trims the sheet slots as incremental pagination discovers more pages, keeping any
+   * already-rendered sheets intact. */
+  resize(pageCount: number): void {
+    const current = this.element.children.length;
+    if (pageCount > current) {
+      for (let page = current; page < pageCount; page += 1) {
+        const line = document.createElement("p");
+        line.className = "sheet";
+        line.textContent = missingLine(page);
+        this.element.append(line);
+      }
+    } else if (pageCount < current) {
+      while (this.element.children.length > pageCount) {
+        this.element.lastElementChild?.remove();
+      }
+    }
+  }
+
   /** Puts a page's print copy on its sheet, at the page's size in points. */
   take(copy: PrintCopy): void {
     const sheet = this.element.children.item(copy.page);

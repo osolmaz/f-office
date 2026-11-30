@@ -165,6 +165,16 @@ impl Layout<'_> {
         props: &ParaProps,
         place: LinePlace,
     ) -> (Alignment, Shift) {
+        if line.hung {
+            let width = line.end_of(line.written().saturating_sub(1));
+            return (
+                Alignment::Both,
+                Shift {
+                    offset: Length::ZERO,
+                    spread: place.width - width,
+                },
+            );
+        }
         let last = aligned_as_last(line, place.last, self.settings, &self.context.quirks);
         let free = place.width - line.width();
         let alignment = line_alignment(props, last && free >= Length::ZERO);
@@ -184,17 +194,24 @@ pub(super) fn line_alignment(props: &ParaProps, last: bool) -> Alignment {
     }
 }
 
+/// The character of the glyph at `index` of `line` when it is not part of a list label and its
+/// blank punctuation half has not already been closed up by East Asian punctuation kerning.
+fn open_glyph(line: &Line, index: usize) -> Option<char> {
+    match line.placed.get(index).map(|p| p.piece) {
+        Some(Piece::Glyph(g)) if !g.label && g.punctuation_half.is_open() => Some(g.ch),
+        _ => None,
+    }
+}
+
 /// The blank halves of punctuation right before the piece at `index` of `line`: that of a
 /// closing mark (or a Japanese middle dot) before it and that of an opening mark at it. The blank
 /// half of a closing mark is its right half, that of an opening mark its left half, and that of a
-/// centered mark its two blank quarters.
+/// centered mark its two blank quarters. Marks already closed by punctuation kerning carry no
+/// remaining blank half.
 fn blank_halves_before(line: &Line, index: usize, sides: MarkSides) -> i64 {
-    let glyph = |i: usize| match line.placed.get(i).map(|p| p.piece) {
-        Some(Piece::Glyph(g)) => Some(g.ch),
-        _ => None,
-    };
-    let closing = index > 0 && glyph(index - 1).is_some_and(|ch| sides.has_trailing_half(ch));
-    let opening = glyph(index).is_some_and(crate::lines::opening_mark);
+    let closing =
+        index > 0 && open_glyph(line, index - 1).is_some_and(|ch| sides.has_trailing_half(ch));
+    let opening = open_glyph(line, index).is_some_and(crate::lines::opening_mark);
     i64::from(closing) + i64::from(opening)
 }
 
@@ -254,26 +271,26 @@ pub(in crate::layout) fn inner_mark_shrink_before(
     if !inner_piece(line, index) {
         return Length::ZERO;
     }
-    let glyph = |i: usize| match line.placed.get(i).map(|p| p.piece) {
-        Some(Piece::Glyph(g)) => Some(g.ch),
-        _ => None,
-    };
     let split = |i: usize| {
         inner_piece(line, i)
             && inner_piece(line, i + 1)
-            && glyph(i).is_some_and(|ch| sides.splits(ch))
+            && open_glyph(line, i).is_some_and(|ch| sides.splits(ch))
     };
     let before = shrink.div_toward_zero(2);
     let own = if split(index) {
         before
-    } else if glyph(index).is_some_and(crate::lines::opening_mark) {
+    } else if open_glyph(line, index).is_some_and(crate::lines::opening_mark) {
         shrink
     } else {
         Length::ZERO
     };
     let after_mark = match index.checked_sub(1) {
         Some(previous) if split(previous) => shrink - before,
-        Some(previous) if glyph(previous).is_some_and(|ch| sides.has_trailing_half(ch)) => shrink,
+        Some(previous)
+            if open_glyph(line, previous).is_some_and(|ch| sides.has_trailing_half(ch)) =>
+        {
+            shrink
+        }
         _ => Length::ZERO,
     };
     own + after_mark
@@ -286,11 +303,26 @@ pub(super) fn inner_piece(line: &Line, index: usize) -> bool {
 }
 
 /// Whether the gap before the piece at `index` of `line` takes a share of the room of a
-/// justified line without spaces: it is an inner gap ([`inner_piece`]) and the glyph before or
-/// after it is full-width. A gap between two other pieces keeps its width.
+/// justified line without spaces: it is an inner gap ([`inner_piece`]), neither side belongs to
+/// a list label, and the glyph before or after it is full-width. A gap between two other pieces
+/// keeps its width.
 pub(in crate::layout) fn spread_gap(line: &Line, index: usize) -> bool {
-    let full_width = |i: usize| matches!(line.placed.get(i).map(|p| p.piece), Some(Piece::Glyph(g)) if CharacterClass::FullWidthCell.contains(g.ch));
-    inner_piece(line, index) && (full_width(index - 1) || full_width(index))
+    let full_width = |i: usize| {
+        matches!(
+            line.placed.get(i).map(|p| p.piece),
+            Some(Piece::Glyph(g)) if CharacterClass::FullWidthCell.contains(g.ch)
+        )
+    };
+    let labeled = |i: usize| {
+        matches!(
+            line.placed.get(i).map(|p| p.piece),
+            Some(Piece::Glyph(g)) if g.label
+        )
+    };
+    inner_piece(line, index)
+        && !labeled(index - 1)
+        && !labeled(index)
+        && (full_width(index - 1) || full_width(index))
 }
 
 /// How a justified line with the justification of `WordPerfect` that runs past its width

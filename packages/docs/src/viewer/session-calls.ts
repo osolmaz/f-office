@@ -32,6 +32,15 @@ export type Session = {
     readAt: ReadAt,
     target: string | null,
   ) => string;
+  stageDocx?: (docx: Uint8Array, target: string | null) => string;
+  stageSource?: (
+    byteLength: number,
+    readAt: ReadAt,
+    target: string | null,
+  ) => string;
+  beginOpenStaged?: () => string;
+  stepLayout?: (maxBlocks: number) => string;
+  finishLayout?: () => string;
   setProgressiveDraft?: (enabled: boolean) => void;
   resize: (width: number, height: number, ratio: number) => void;
   scrollTo: (left: number, top: number) => void;

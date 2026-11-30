@@ -347,6 +347,16 @@ impl Texts {
         }
     }
 
+    /// Resizes page text-map slots and clears cached maps for any `invalidated` pages.
+    pub(crate) fn sync_pages(&mut self, count: usize, invalidated: &[usize]) {
+        self.pages.resize(count, None);
+        for &idx in invalidated {
+            if let Some(slot) = self.pages.get_mut(idx) {
+                *slot = None;
+            }
+        }
+    }
+
     /// Whether the shell gave the text map of `page`.
     pub(crate) fn has_page(&self, page: usize) -> bool {
         self.pages.get(page).is_some_and(Option::is_some)

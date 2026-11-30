@@ -1,61 +1,69 @@
-@import "tailwindcss";
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
 @source "./";
 
 @theme inline {
   --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --color-card: var(--card);
-  --color-card-foreground: var(--card-foreground);
-  --color-popover: var(--popover);
-  --color-popover-foreground: var(--popover-foreground);
-  --color-primary: var(--primary);
-  --color-primary-foreground: var(--primary-foreground);
-  --color-secondary: var(--secondary);
-  --color-secondary-foreground: var(--secondary-foreground);
-  --color-muted: var(--muted);
-  --color-muted-foreground: var(--muted-foreground);
-  --color-accent: var(--accent);
-  --color-accent-foreground: var(--accent-foreground);
-  --color-border: var(--border);
-  --color-input: var(--input);
-  --color-ring: var(--ring);
+  --radius-sm: calc(var(--f-office-radius) - 4px);
+  --radius-md: calc(var(--f-office-radius) - 2px);
+  --radius-lg: var(--f-office-radius);
+  --radius-xl: calc(var(--f-office-radius) + 4px);
+  --color-background: var(--f-office-background);
+  --color-foreground: var(--f-office-foreground);
+  --color-card: var(--f-office-card);
+  --color-card-foreground: var(--f-office-card-foreground);
+  --color-popover: var(--f-office-popover);
+  --color-popover-foreground: var(--f-office-popover-foreground);
+  --color-primary: var(--f-office-primary);
+  --color-primary-foreground: var(--f-office-primary-foreground);
+  --color-secondary: var(--f-office-secondary);
+  --color-secondary-foreground: var(--f-office-secondary-foreground);
+  --color-muted: var(--f-office-muted);
+  --color-muted-foreground: var(--f-office-muted-foreground);
+  --color-accent: var(--f-office-accent);
+  --color-accent-foreground: var(--f-office-accent-foreground);
+  --color-border: var(--f-office-border);
+  --color-input: var(--f-office-input);
+  --color-ring: var(--f-office-ring);
 }
 
-:root {
+.f-office-docs-root,
+.f-office-docs-portal {
   color-scheme: light dark;
-  --radius: 0.75rem;
-  --background: light-dark(#f7f8fc, #141416);
-  --foreground: light-dark(#1d1d1f, #ecebe8);
-  --card: light-dark(#ffffff, #232327);
-  --card-foreground: var(--foreground);
-  --popover: light-dark(#ffffff, #232327);
-  --popover-foreground: var(--foreground);
-  --primary: light-dark(#4137c8, #d697ff);
-  --primary-foreground: light-dark(#ffffff, #1f0b3a);
-  --secondary: light-dark(#eceef5, #2a2a2f);
-  --secondary-foreground: var(--foreground);
-  --muted: light-dark(#eceef5, #2a2a2f);
-  --muted-foreground: light-dark(#5a5d68, #b3b2ab);
-  --accent: light-dark(rgb(29 29 31 / 0.07), rgb(236 235 232 / 0.09));
-  --accent-foreground: var(--foreground);
-  --border: light-dark(#dcdfe8, #36363c);
-  --input: light-dark(#dcdfe8, #36363c);
-  --ring: light-dark(#4137c8, #d697ff);
-  --drop: light-dark(#f3f1fe, #221c33);
+  font-family: var(--font-sans);
+  --f-office-radius: 0.75rem;
+  --f-office-background: light-dark(#f7f8fc, #141416);
+  --f-office-foreground: light-dark(#1d1d1f, #ecebe8);
+  --f-office-card: light-dark(#ffffff, #232327);
+  --f-office-card-foreground: var(--f-office-foreground);
+  --f-office-popover: light-dark(#ffffff, #232327);
+  --f-office-popover-foreground: var(--f-office-foreground);
+  --f-office-primary: light-dark(#4137c8, #d697ff);
+  --f-office-primary-foreground: light-dark(#ffffff, #1f0b3a);
+  --f-office-secondary: light-dark(#eceef5, #2a2a2f);
+  --f-office-secondary-foreground: var(--f-office-foreground);
+  --f-office-muted: light-dark(#eceef5, #2a2a2f);
+  --f-office-muted-foreground: light-dark(#5a5d68, #b3b2ab);
+  --f-office-accent: light-dark(rgb(29 29 31 / 0.07), rgb(236 235 232 / 0.09));
+  --f-office-accent-foreground: var(--f-office-foreground);
+  --f-office-border: light-dark(#dcdfe8, #36363c);
+  --f-office-input: light-dark(#dcdfe8, #36363c);
+  --f-office-ring: light-dark(#4137c8, #d697ff);
+  --f-office-drop: light-dark(#f3f1fe, #221c33);
 }
 
-:root[data-theme="light"],
-[data-f-office-theme="light"] {
+:root[data-theme="light"] .f-office-docs-root:not([data-f-office-theme]),
+:root[data-theme="light"] .f-office-docs-portal:not([data-f-office-theme]),
+.f-office-docs-root[data-f-office-theme="light"],
+.f-office-docs-portal[data-f-office-theme="light"] {
   color-scheme: light;
 }
 
-:root[data-theme="dark"],
-[data-f-office-theme="dark"] {
+:root[data-theme="dark"] .f-office-docs-root:not([data-f-office-theme]),
+:root[data-theme="dark"] .f-office-docs-portal:not([data-f-office-theme]),
+.f-office-docs-root[data-f-office-theme="dark"],
+.f-office-docs-portal[data-f-office-theme="dark"] {
   color-scheme: dark;
 }
 
@@ -63,43 +71,75 @@
   display: none;
 }
 
-:root[data-theme="dark"] .f-office-logo-light,
+:root[data-theme="dark"]
+  :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
+  .f-office-logo-light,
 [data-f-office-theme="dark"] .f-office-logo-light {
   display: none;
 }
 
-:root[data-theme="dark"] .f-office-logo-dark,
+:root[data-theme="dark"]
+  :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
+  .f-office-logo-dark,
 [data-f-office-theme="dark"] .f-office-logo-dark {
   display: block;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"])
-    [data-f-office-theme="system"]
-    .f-office-logo-light,
+  [data-f-office-theme="system"] .f-office-logo-light,
   :root:not([data-theme="light"]):not([data-theme="dark"])
+    :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
     .f-office-logo-light {
     display: none;
   }
 
-  :root:not([data-theme="light"])
-    [data-f-office-theme="system"]
-    .f-office-logo-dark,
-  :root:not([data-theme="light"]):not([data-theme="dark"]) .f-office-logo-dark {
+  [data-f-office-theme="system"] .f-office-logo-dark,
+  :root:not([data-theme="light"]):not([data-theme="dark"])
+    :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
+    .f-office-logo-dark {
     display: block;
   }
 }
 
 @layer base {
-  .f-office-docs-root * {
-    @apply border-border outline-ring/50;
+  .f-office-docs-root,
+  .f-office-docs-root *,
+  .f-office-docs-portal,
+  .f-office-docs-portal * {
+    box-sizing: border-box;
+    border-style: solid;
+    border-width: 0;
+    border-color: var(--f-office-border);
+    outline-color: color-mix(in oklab, var(--f-office-ring) 50%, transparent);
+  }
+
+  .f-office-docs-root :is(h1, h2, h3, p),
+  .f-office-docs-portal :is(h1, h2, h3, p) {
+    margin: 0;
+    font-weight: inherit;
+  }
+
+  .f-office-docs-root :is(button, select),
+  .f-office-docs-portal :is(button, select) {
+    font: inherit;
+    color: inherit;
+    background-color: transparent;
+    cursor: pointer;
+  }
+
+  .f-office-docs-root kbd,
+  .f-office-docs-portal kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .f-office-docs-root *,
   .f-office-docs-root *::before,
-  .f-office-docs-root *::after {
+  .f-office-docs-root *::after,
+  .f-office-docs-portal *,
+  .f-office-docs-portal *::before,
+  .f-office-docs-portal *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }
@@ -118,7 +158,8 @@
     margin: 0;
   }
 
-  body > :not(#root),
+  body:has(.f-office-docs-root)
+    > :not(:has(.f-office-docs-root)):not(.f-office-docs-root),
   .f-office-docs-root > :not(main),
   .f-office-docs-root main > :not(.f-office-docs-holder) {
     display: none !important;
@@ -130,7 +171,7 @@
     height: auto;
   }
 
-  body,
+  body:has(.f-office-docs-root),
   .f-office-docs-root {
     background: #fff;
   }

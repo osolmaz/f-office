@@ -2219,6 +2219,42 @@ fn japanese_middle_dot_counts_and_splits_shrink_only_for_japanese() {
 }
 
 #[test]
+fn closed_kerned_punctuation_marks_do_not_shrink_a_second_time() {
+    let u = Length::from_units;
+    // Traditional Chinese `」，`: `」` was closed by kerning; only `，` splits its shrink.
+    let mut tw_pair = line_of("甲」，乙");
+    if let Some(Piece::Glyph(close)) = tw_pair.placed.get_mut(1).map(|p| &mut p.piece) {
+        close.punctuation_half = crate::text::PunctuationHalf::Closed;
+    }
+    assert_eq!(
+        compressed_marks(&tw_pair, u(-20), MarkSides::Centered),
+        Some(u(-20))
+    );
+    assert_eq!(
+        (0..tw_pair.placed.len())
+            .map(|index| inner_mark_shrink_before(&tw_pair, index, u(-20), MarkSides::Centered))
+            .collect::<Vec<_>>(),
+        [u(0), u(0), u(-10), u(-10)]
+    );
+
+    // Simplified Chinese `「「`: second `「` was closed by kerning; only first `「` shrinks.
+    let mut cn_opens = line_of("甲「「乙");
+    if let Some(Piece::Glyph(second)) = cn_opens.placed.get_mut(2).map(|p| &mut p.piece) {
+        second.punctuation_half = crate::text::PunctuationHalf::Closed;
+    }
+    assert_eq!(
+        compressed_marks(&cn_opens, u(-20), MarkSides::BlankHalf),
+        Some(u(-20))
+    );
+    assert_eq!(
+        (0..cn_opens.placed.len())
+            .map(|index| inner_mark_shrink_before(&cn_opens, index, u(-20), MarkSides::BlankHalf))
+            .collect::<Vec<_>>(),
+        [u(0), u(-20), u(0), u(0)]
+    );
+}
+
+#[test]
 fn a_centered_mark_gives_up_half_its_share_on_each_side_and_the_line_total_stays() {
     let u = Length::from_units;
     let line = line_of("永，永）永，");

@@ -169,6 +169,77 @@ impl Renderer {
         })
     }
 
+    /// Begins opening a [`f_office::PreparedDocument`] incrementally, returning a drawable
+    /// [`Document`] as soon as Page 1 is ready alongside an optional continuation for remaining
+    /// pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if layout fails or the font database is busy.
+    pub fn begin_open_prepared(
+        &self,
+        prepared: f_office::PreparedDocument,
+    ) -> Result<
+        (
+            Document,
+            Option<f_office::LayoutContinuation>,
+            f_office::LayoutProgress,
+        ),
+        Error,
+    > {
+        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
+        let (opened, continuation, progress) =
+            f_office::Document::begin_open_prepared(prepared, &fonts, &self.art)
+                .map_err(Error::Docx)?;
+        let doc = Document {
+            laid_out: opened.value,
+            warnings: opened.warnings,
+            fonts: Rc::clone(&self.fonts),
+            rasterizer: RefCell::new(Rasterizer::with_image_cache_bytes(WASM_IMAGE_CACHE_BYTES)),
+        };
+        Ok((doc, continuation, progress))
+    }
+
+    /// Advances an incremental layout continuation on `document` by up to `max_blocks` body blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if layout fails or the font database is busy.
+    pub fn step_document(
+        &self,
+        document: &mut Document,
+        continuation: &mut f_office::LayoutContinuation,
+        max_new_pages: Option<usize>,
+        max_blocks: usize,
+    ) -> Result<f_office::LayoutProgress, Error> {
+        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
+        continuation
+            .step(
+                &mut document.laid_out,
+                &fonts,
+                &self.art,
+                max_new_pages,
+                max_blocks,
+            )
+            .map_err(Error::Docx)
+    }
+
+    /// Fast-forwards an incremental layout continuation to completion on `document`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if layout fails or the font database is busy.
+    pub fn finish_document(
+        &self,
+        document: &mut Document,
+        continuation: f_office::LayoutContinuation,
+    ) -> Result<f_office::LayoutProgress, Error> {
+        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
+        continuation
+            .finish(&mut document.laid_out, &fonts, &self.art)
+            .map_err(Error::Docx)
+    }
+
     /// Returns the fonts that a DOCX file asks for under the target of `options`, reading from
     /// a random-access byte source without copying the full archive into memory.
     ///

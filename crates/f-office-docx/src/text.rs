@@ -249,6 +249,7 @@ pub use bar::BarLengths;
 use decisions::Invisible;
 pub(crate) use decisions::StandInLines;
 pub use decisions::{ShaperSettings, SingleLine};
+pub(crate) use face::RunBorder;
 
 /// Whether `glyph` is a variation selector's, which the shaper writes only for one that opens
 /// its run where the target joins a selector to the character before it: the face's missing
@@ -262,8 +263,8 @@ pub(crate) fn is_selector(glyph: &Glyph) -> bool {
 }
 pub use face::{
     DrawnGlow, DrawnReflection, DrawnShadow, DrawnTextFill, Face, FaceIndex, Faces, FontSide,
-    Glyph, LeftOutBefore, LineSizing, MathFace, MathRoom, RunDirection, RunLines, ShadowForm,
-    ShadowRoom, SpaceKind, Standing, TextPlace, TextRelief,
+    Glyph, LeftOutBefore, LineSizing, MathFace, MathRoom, PunctuationHalf, RunDirection, RunLines,
+    ShadowForm, ShadowRoom, SpaceKind, Standing, TextPlace, TextRelief,
 };
 use look::{
     Edges, ScriptMove, ScriptScale, background, color, full_size, hold_math_spaces, kerned,
@@ -527,7 +528,98 @@ pub struct Shaper<'a> {
     label: bool,
 }
 
+/// Owned, lifetime-free shaper state preserved across incremental layout steps.
+pub(crate) struct ShaperState {
+    faces: Vec<Face>,
+    face_indices: std::collections::HashMap<Face, FaceIndex>,
+    text_gradients: Vec<f_office_drawingml::gradient::LinearGradient>,
+    notes: FontNotes,
+    written_chars: std::collections::HashMap<(FontId, u32), Option<char>>,
+    own_faces: std::collections::HashSet<FontId>,
+    settings: ShaperSettings,
+    label: bool,
+}
+
 impl<'a> Shaper<'a> {
+    /// Detaches the shaper's owned caches and font notes from its borrowed font/theme tables.
+    pub(crate) fn into_state(self) -> ShaperState {
+        ShaperState {
+            faces: self.faces,
+            face_indices: self.face_indices,
+            text_gradients: self.text_gradients,
+            notes: self.notes.into_inner(),
+            written_chars: self.written_chars,
+            own_faces: self.own_faces,
+            settings: self.settings,
+            label: self.label,
+        }
+    }
+
+    /// Rehydrates a shaper from previously detached [`ShaperState`].
+    #[must_use]
+    pub(crate) fn from_state(
+        fonts: &'a dyn Fonts,
+        theme: &'a Theme,
+        table: &'a FontTable,
+        state: ShaperState,
+    ) -> Self {
+        Self {
+            fonts,
+            theme,
+            table,
+            faces: state.faces,
+            face_indices: state.face_indices,
+            text_gradients: state.text_gradients,
+            notes: std::cell::RefCell::new(state.notes),
+            written_chars: state.written_chars,
+            own_faces: state.own_faces,
+            settings: state.settings,
+            label: state.label,
+        }
+    }
+
+    /// Collects the `(asked, tried)` font needs for a run with `props` and optional `text`
+    /// without shaping glyphs or laying out lines.
+    pub(crate) fn collect_run_needs(
+        &self,
+        props: &RunProps,
+        text: &str,
+        out: &mut Vec<(Option<String>, Vec<String>)>,
+    ) {
+        let mut push = |need: (Option<String>, Vec<String>)| {
+            if !out.contains(&need) {
+                out.push(need);
+            }
+        };
+        push(self.asked_and_tried(font_slot(props, true), props, Script::Latin));
+        let mut saw_other = false;
+        let mut saw_ea = false;
+        let mut saw_complex = false;
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                continue;
+            }
+            if takes_east_asian_face(ch, None) {
+                saw_ea = true;
+            } else if complex_script(ch) {
+                saw_complex = true;
+            } else {
+                saw_other = true;
+            }
+        }
+        if saw_other || props.font_hansi.is_some() {
+            push(self.asked_and_tried(font_slot(props, false), props, Script::Latin));
+        }
+        if saw_ea || props.font_east_asia.is_some() {
+            let ea = props.east_asian();
+            push(self.asked_and_tried(font_slot(&ea, true), &ea, Script::EastAsian));
+        }
+        if saw_complex || props.font_cs.is_some() || props.rtl.unwrap_or(false) {
+            let cs = props.complex_script();
+            push(self.asked_and_tried(font_slot(&cs, true), &cs, Script::Complex));
+        }
+    }
+
     /// Makes a shaper that applies `settings` to every run.
     #[must_use]
     pub fn new(
@@ -1071,6 +1163,11 @@ impl<'a> Shaper<'a> {
             east_asian_script: props.east_asian_script.or(self.settings.east_asian_script),
             ligatures: self.settings.ligatures && props.ligatures.unwrap_or(false),
             scale: props.scale,
+            border: if props.bordered.unwrap_or(false) {
+                face::RunBorder::Active
+            } else {
+                face::RunBorder::None
+            },
             standing: Standing {
                 synthetic_bold: chosen.synthetic_bold,
                 synthetic_italic: chosen.synthetic_italic,
@@ -1585,6 +1682,7 @@ impl<'a> Shaper<'a> {
             spacing: Length::ZERO,
             kerning: Length::ZERO,
             auto_space: Length::ZERO,
+            trailing_auto_space: Length::ZERO,
             counted: Length::ZERO,
             written: self.written_width(f, shaped.glyph),
             part: false,
@@ -1596,6 +1694,7 @@ impl<'a> Shaper<'a> {
             side: FontSide::Open,
             place: TextPlace::default(),
             sizing: LineSizing::ByFace,
+            punctuation_half: PunctuationHalf::Open,
         };
         let glyph_units = self.fonts.advance(f.font, shaped.glyph).unwrap_or(0);
         let advance =
@@ -1747,18 +1846,20 @@ impl<'a> Shaper<'a> {
     /// to the first glyph's advance. The parts of a ligature are skipped, so the ligature kerns
     /// with the glyph after it.
     fn kern(&self, glyphs: &mut [Glyph]) {
-        let mut left: Option<usize> = None;
+        let mut left_index: Option<usize> = None;
         for index in 0..glyphs.len() {
-            let Some(right) = glyphs.get(index).copied().filter(|g| !g.part) else {
+            if glyphs.get(index).is_none_or(|g| g.part) {
                 continue;
-            };
-            if let Some(left) = left.and_then(|at| glyphs.get_mut(at)) {
-                let adjust = self.pair_kerning(left, &right);
-                self.kern_pair(left, adjust);
-                let punct = self.punctuation_kerning(left, &right);
-                self.kern_punctuation(left, punct);
             }
-            left = Some(index);
+            if let Some(at) = left_index
+                && let Some((head, tail)) = glyphs.split_at_mut_checked(index)
+                && let (Some(left), Some(right)) = (head.get_mut(at), tail.first_mut())
+            {
+                let adjust = self.pair_kerning(left, right);
+                self.kern_pair(left, adjust);
+                self.punctuation_kerning(left, right);
+            }
+            left_index = Some(index);
         }
     }
 
@@ -1830,7 +1931,7 @@ impl<'a> Shaper<'a> {
     /// Kerns the last glyph of one run with the first glyph of the next run, when both runs
     /// are kerned and at the same size (font pair kerning only when both draw the same font;
     /// East Asian punctuation kerning also across fallback faces of the same size).
-    pub fn kern_across(&self, left: &mut Glyph, right: &Glyph) {
+    pub fn kern_across(&self, left: &mut Glyph, right: &mut Glyph) {
         let (Some(l), Some(r)) = (self.faces().get(left.face), self.faces().get(right.face)) else {
             return;
         };
@@ -1840,8 +1941,7 @@ impl<'a> Shaper<'a> {
                     self.kerning_units(l, self.kerning_id(l, left), self.kerning_id(r, right));
                 self.kern_pair(left, l.scale(i64::from(units)));
             }
-            let punct = self.punctuation_kerning(left, right);
-            self.kern_punctuation(left, punct);
+            self.punctuation_kerning(left, right);
         }
     }
 
@@ -1947,19 +2047,32 @@ impl<'a> Shaper<'a> {
             })
     }
 
-    /// The half em that a kerned run takes from a pair of East Asian punctuation marks at the
-    /// same size, or 0.
-    fn punctuation_kerning(&self, left: &Glyph, right: &Glyph) -> Length {
+    /// Applies East Asian punctuation kerning to a pair of same-size glyphs, closing the blank
+    /// half of whichever mark gave it up so justified punctuation compression does not shrink it
+    /// a second time.
+    fn punctuation_kerning(&self, left: &mut Glyph, right: &mut Glyph) {
         if self.settings.punctuation_kerning != PunctuationKerning::On {
-            return Length::ZERO;
+            return;
         }
         let (Some(l), Some(r)) = (self.faces().get(left.face), self.faces().get(right.face)) else {
-            return Length::ZERO;
+            return;
         };
-        if l.size == r.size && crate::lines::kerned_pair(left.ch, right.ch, l.east_asian_script) {
-            l.size.div_toward_zero(2)
-        } else {
-            Length::ZERO
+        if l.size != r.size {
+            return;
+        }
+        let Some(closed) = crate::lines::kerned_pair(left.ch, right.ch, l.east_asian_script) else {
+            return;
+        };
+        let half = l.size.div_toward_zero(2);
+        self.kern_punctuation(left, half);
+        match closed {
+            crate::lines::KernedMark::Left => left.punctuation_half = PunctuationHalf::Closed,
+            crate::lines::KernedMark::Right => {
+                if left.punctuation_half == PunctuationHalf::Open {
+                    left.punctuation_half = PunctuationHalf::OpenShortened(half);
+                }
+                right.punctuation_half = PunctuationHalf::Closed;
+            }
         }
     }
 
@@ -2290,6 +2403,7 @@ impl<'a> Shaper<'a> {
             spacing: Length::ZERO,
             kerning: Length::ZERO,
             auto_space: Length::ZERO,
+            trailing_auto_space: Length::ZERO,
             counted: Length::ZERO,
             written,
             part: false,
@@ -2301,6 +2415,7 @@ impl<'a> Shaper<'a> {
             side: FontSide::Open,
             place: TextPlace::default(),
             sizing: LineSizing::ByFace,
+            punctuation_half: PunctuationHalf::Open,
         })
     }
 

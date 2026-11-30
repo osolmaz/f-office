@@ -285,6 +285,7 @@ export class TextShell {
   /** Forgets the selection and the reading text and closes the search bar, for a new
    * document. */
   reset(): void {
+    const hadSelection = this.#text !== "";
     this.#reading.clear();
     this.links.reset();
     this.#text = "";
@@ -292,6 +293,9 @@ export class TextShell {
     this.mirror.value = "";
     this.#search.bar.hidden = true;
     this.#search.found.textContent = "";
+    if (hadSelection) {
+      this.#calls.select(false);
+    }
   }
 
   /** Opens the search bar with its query selected, and searches for it again. */
