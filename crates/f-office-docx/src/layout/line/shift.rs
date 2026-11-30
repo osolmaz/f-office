@@ -156,7 +156,9 @@ pub(in crate::layout) fn aligned_as_last(
 impl Layout<'_> {
     /// The alignment of `line` at `place` in a paragraph of the properties `props`, and where
     /// the line moves across its column. A line that ends in a soft line break is aligned as
-    /// the last line where [`aligned_as_last`] says so.
+    /// the last line where [`aligned_as_last`] says so. A justified last line whose free space
+    /// is negative (held on the line by shrinking its spaces) keeps its justified alignment so
+    /// right-to-left last lines shrink their spaces just as left-to-right ones do.
     pub(super) fn alignment_and_shift(
         &self,
         line: &Line,
@@ -164,11 +166,9 @@ impl Layout<'_> {
         place: LinePlace,
     ) -> (Alignment, Shift) {
         let last = aligned_as_last(line, place.last, self.settings, &self.context.quirks);
-        let alignment = line_alignment(props, last);
-        (
-            alignment,
-            shift(alignment, place.width - line.width(), last),
-        )
+        let free = place.width - line.width();
+        let alignment = line_alignment(props, last && free >= Length::ZERO);
+        (alignment, shift(alignment, free, last))
     }
 }
 
@@ -448,5 +448,27 @@ mod tests {
             rounding: SumTowardZero,
         };
         assert_eq!(shares.excess(3), excess(6, 33));
+    }
+
+    #[test]
+    fn shrinks_squeezed_last_line_of_right_to_left_justified_paragraph() {
+        use crate::props::{Alignment, ParaProps};
+        let props = ParaProps {
+            alignment: Some(Alignment::Both),
+            bidi: Some(true),
+            ..ParaProps::default()
+        };
+        let free = Length::from_units(-100);
+        // A normal short RTL justified last line aligns at the right edge without spread.
+        let loose_alignment = super::line_alignment(&props, true);
+        assert_eq!(loose_alignment, Alignment::End);
+        assert_eq!(
+            super::shift(loose_alignment, Length::from_units(100), true).spread,
+            Length::ZERO
+        );
+        // A squeezed RTL justified last line (free < 0) keeps Alignment::Both and shrinks.
+        let squeezed_alignment = super::line_alignment(&props, false);
+        assert_eq!(squeezed_alignment, Alignment::Both);
+        assert_eq!(super::shift(squeezed_alignment, free, true).spread, free);
     }
 }

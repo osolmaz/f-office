@@ -684,12 +684,10 @@ impl Layout<'_> {
                 .max()
                 .unwrap_or(Length::ZERO)
         };
-        // The last line of a paragraph holds its mark, so a last line of only spaces and tabs
-        // takes the mark's ascent and descent.
-        let after_break = matches!(line.end, LineEnd::Break(_));
-        if let Some(mark) = mark.filter(|_| only_blanks && last && !after_break) {
-            faces = vec![mark];
-            text = vec![mark];
+        // A blanks-only line takes its line break's face, or its paragraph mark on the last line.
+        if let Some(face) = blank_line_end_face(line.end, mark, last).filter(|_| only_blanks) {
+            faces = vec![face];
+            text = vec![face];
         }
         // A raised or lowered run takes its ascent and descent with it.
         let ascent = metric(&faces, Face::raised_ascent);
@@ -2078,6 +2076,16 @@ fn above_single(rule: LineSpacing, single: Length) -> Length {
 /// Whether a piece is a space, also one that an equation holds, or a tab, which sizes its line
 /// only when the line holds nothing else. Continuation glyphs of math assemblies carry `' '` for
 /// text extraction but draw ink and are not blank.
+/// The face that sizes a line holding only spaces and tabs: the manual line break's face when the
+/// line ends in `<w:br/>`, or the paragraph mark's face on the paragraph's last line.
+fn blank_line_end_face(end: LineEnd, mark: Option<FaceIndex>, last: bool) -> Option<FaceIndex> {
+    match end {
+        LineEnd::Break(face) => face,
+        _ if last => mark,
+        _ => None,
+    }
+}
+
 pub(super) fn is_blank(placed: &Placed) -> bool {
     matches!(placed.piece, Piece::Glyph(g) if g.ch == ' ' && g.space != crate::text::SpaceKind::Assembly)
         || matches!(placed.piece, Piece::Tab(_) | Piece::PositionTab(..))

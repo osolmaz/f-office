@@ -6,8 +6,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use f_office::{Length, LineTurn, TextLine, TextStory};
+use f_office::{LineTurn, TextLine, TextStory};
 use f_office_paint::Turn;
+
+use crate::content::points;
 
 /// Compact per-paragraph index of `(page, line)` entries across all stories.
 type ParagraphLines = HashMap<(TextStory, usize), Vec<(u32, TextLine)>>;
@@ -395,12 +397,4 @@ fn normalize_snippet_whitespace(input: &str) -> String {
 
 fn utf16_len(slice: &str) -> u32 {
     u32::try_from(slice.encode_utf16().count()).unwrap_or(u32::MAX)
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "page coordinates stay far below 2^53 half-EMUs, so the conversion is exact"
-)]
-fn points(length: Length) -> f64 {
-    length.units() as f64 / Length::UNITS_PER_POINT as f64
 }

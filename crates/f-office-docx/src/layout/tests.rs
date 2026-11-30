@@ -2415,3 +2415,37 @@ fn sizes_a_line_by_a_joined_variation_selector_where_the_target_joins_it() {
     };
     assert!(c_joined.2 > c_left.2, "{c_joined:?} {c_left:?}");
 }
+
+#[test]
+fn a_blanks_only_line_ending_in_a_manual_break_takes_the_breaks_face() {
+    use super::testing::{NORMAL, find, lay_out};
+    let measure = |runs: &str| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:rPr><w:sz w:val="24"/></w:rPr></w:pPr>{runs}<w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>X</w:t></w:r></w:p>"#
+        );
+        let list = lay_out(&body, NORMAL, None);
+        find(&list, 'X').2
+    };
+    // Spaces/tabs before a 9 pt break take the 9 pt break's height, whether the blanks are 24 pt
+    // or absent; a 24 pt break after a 9 pt space takes the 24 pt break's height.
+    let empty_br9 = measure(r#"<w:r><w:rPr><w:sz w:val="18"/></w:rPr><w:br/></w:r>"#);
+    let sp24_br9 = measure(
+        r#"<w:r><w:rPr><w:sz w:val="48"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:r><w:rPr><w:sz w:val="18"/></w:rPr><w:br/></w:r>"#,
+    );
+    let tab24_br9 = measure(
+        r#"<w:r><w:rPr><w:sz w:val="48"/></w:rPr><w:tab/></w:r><w:r><w:rPr><w:sz w:val="18"/></w:rPr><w:br/></w:r>"#,
+    );
+    let empty_br24 = measure(r#"<w:r><w:rPr><w:sz w:val="48"/></w:rPr><w:br/></w:r>"#);
+    let sp9_br24 = measure(
+        r#"<w:r><w:rPr><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:r><w:rPr><w:sz w:val="48"/></w:rPr><w:br/></w:r>"#,
+    );
+    // Non-breaking space (U+00A0) is non-blank text and keeps its own 24 pt height.
+    let nbsp24_br9 = measure(
+        "<w:r><w:rPr><w:sz w:val=\"48\"/></w:rPr><w:t>\u{00A0}</w:t></w:r><w:r><w:rPr><w:sz w:val=\"18\"/></w:rPr><w:br/></w:r>",
+    );
+    assert_eq!(sp24_br9, empty_br9);
+    assert_eq!(tab24_br9, empty_br9);
+    assert_eq!(sp9_br24, empty_br24);
+    assert_eq!(nbsp24_br9, empty_br24);
+    assert!(empty_br24 > empty_br9);
+}

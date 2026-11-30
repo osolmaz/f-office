@@ -1,6 +1,6 @@
 {
   "name": "@f-office/docs",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Drop-in F-Office Docs browser component (<f-office-docs>) with tiled viewport scrolling, zoom, worker recycling, and on-demand font loading built on @f-office/core.",
   "license": "Apache-2.0",
   "type": "module",
@@ -44,7 +44,7 @@
     "NOTICE"
   ],
   "dependencies": {
-    "@f-office/core": "^0.2.0"
+    "@f-office/core": "^0.2.1"
   },
   "peerDependencies": {
     "@compatifont/fonts": ">=0.1.0"

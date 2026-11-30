@@ -214,7 +214,7 @@ pub(crate) fn page_points(page: &Page) -> (f64, f64) {
     clippy::cast_precision_loss,
     reason = "page coordinates stay far below 2^53 half-EMUs, so the conversion is exact"
 )]
-fn points(length: Length) -> f64 {
+pub(crate) fn points(length: Length) -> f64 {
     length.units() as f64 / Length::UNITS_PER_POINT as f64
 }
 
