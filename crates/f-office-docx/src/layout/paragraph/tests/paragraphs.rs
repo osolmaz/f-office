@@ -1744,6 +1744,25 @@ fn a_list_label_sizes_the_ascent_of_its_line_but_not_its_descent() {
 }
 
 #[test]
+fn an_empty_list_item_takes_its_ascent_from_the_taller_of_its_label_and_mark() {
+    // A 20 pt paragraph mark with a 10 pt list label on an empty list item rises by the 20 pt
+    // mark's ascent (16 pt) rather than the smaller 10 pt label's ascent (8 pt), so its baseline
+    // lies 16 pt below the line above's bottom (18 pt below an earlier 10 pt baseline).
+    let empty = concat!(
+        r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr>"#,
+        r#"<w:rPr><w:sz w:val="40"/></w:rPr></w:pPr></w:p>"#,
+    );
+    let body = format!("{}{empty}{}", p("A"), p("B"));
+    let list = lay_out_numbered(&body, r#"<w:sz w:val="20"/>"#, &Settings::default());
+    let (a, label, b) = (find(&list, 'A').2, find(&list, '1').2, find(&list, 'B').2);
+    // A is 10 pt (2 pt descent), empty item has 20 pt mark (16 pt ascent + 4 pt descent), B has
+    // 8 pt ascent: A -> label is 18 pt, label -> B is 12 pt.
+    let near = |gap: i64, pts: i64| (gap * DOT - pts * Length::UNITS_PER_POINT).abs() <= DOT;
+    assert!(near(label - a, 18), "A->label gap: {}", label - a);
+    assert!(near(b - label, 12), "label->B gap: {}", b - label);
+}
+
+#[test]
 fn a_list_label_descent_sizes_its_line_where_the_target_counts_it() {
     use crate::quirks::ListLabelDescent;
     // The label is 20 pt and the text 10 pt: where the label's descent counts, the line goes

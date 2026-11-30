@@ -70,7 +70,7 @@ Add `f-office` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-f-office = "0.1"
+f-office = "0.2"
 ```
 
 ```rust
@@ -115,11 +115,11 @@ ctx.putImageData(page.toImageData(), 0, 0);
 const pdfBytes = doc.writePdf();
 ```
 
-See [`packages/js/README.md`](packages/js/README.md) for Web Worker usage (`@f-office/wasm/worker`), tiled rendering for mobile browsers, Vite/Webpack configuration, and font loading.
+See [`packages/js/README.md`](packages/js/README.md) for Web Worker usage (`@f-office/wasm/worker`), zero-copy `File` / OPFS sources, tiled rendering for mobile browsers, Vite/Webpack configuration, and font loading, and [`packages/viewer/README.md`](packages/viewer/README.md) for the drop-in `<f-office-viewer>` Web Component (`@f-office/viewer`).
 
 ## Roadmap and status
 
-F-Office is early work (`0.1.x`), and its public API may evolve before `1.0`.
+F-Office is early work (`0.x`), and its public API may evolve before `1.0`.
 
 |  #  | Milestone                                                                        | Status |
 | :-: | -------------------------------------------------------------------------------- | :----: |
@@ -129,7 +129,7 @@ F-Office is early work (`0.1.x`), and its public API may evolve before `1.0`.
 |  4  | Charts (column, bar, line, pie, doughnut, scatter, combo)                        |   ⚠️   |
 |  5  | Comments and tracked changes                                                     |   ⚠️   |
 |  6  | East Asian text layout                                                           |   ⚠️   |
-|  7  | Drop-in `<f-office-viewer>` Web Component (`@f-office/viewer`)                   |   ⚠️   |
+|  7  | Drop-in `<f-office-viewer>` Web Component (`@f-office/viewer`)                   |   ✅   |
 |  8  | Other Office file types (Excel, PowerPoint)                                      |   ❌   |
 
 ## License

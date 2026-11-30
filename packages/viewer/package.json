@@ -1,6 +1,6 @@
 {
   "name": "@f-office/viewer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Drop-in browser DOCX viewer component with tiled viewport scrolling, zoom, worker recycling, and on-demand font loading built on @f-office/wasm.",
   "license": "Apache-2.0",
   "type": "module",
@@ -41,7 +41,7 @@
     "NOTICE"
   ],
   "dependencies": {
-    "@f-office/wasm": "^0.1.0"
+    "@f-office/wasm": "^0.2.0"
   },
   "peerDependencies": {
     "@compatifont/fonts": ">=0.1.0"

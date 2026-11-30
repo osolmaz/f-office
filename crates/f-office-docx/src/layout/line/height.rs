@@ -675,7 +675,7 @@ impl Layout<'_> {
             _ => None,
         };
         let empty = broken.or(mark);
-        if faces.is_empty() {
+        if faces.is_empty() || (alone && self.label_only_line(&sizing)) {
             faces.extend(empty);
         }
         // A list label's descent does not size the line, unless the line holds nothing else.
@@ -762,6 +762,27 @@ impl Layout<'_> {
             face_room: self.face_room(&text, whole_text),
             size,
         }
+    }
+
+    /// Whether `sizing` holds at least one list label and no fraction part, so an empty list line
+    /// includes its paragraph mark (or line break) face when finding the tallest ascent.
+    fn label_only_line(&self, sizing: &[&Placed]) -> bool {
+        let mut has_label = false;
+        for placed in sizing {
+            if let Piece::Glyph(g) = placed.piece {
+                if g.label {
+                    has_label = true;
+                } else if self
+                    .shaper
+                    .faces()
+                    .get(g.face)
+                    .is_some_and(|f| f.math.in_fraction)
+                {
+                    return false;
+                }
+            }
+        }
+        has_label
     }
 
     /// The rise of a list label above the text's ascent and its part of the whole single line,
