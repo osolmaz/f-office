@@ -216,7 +216,7 @@ impl Layout<'_> {
         paragraph.runs.iter().all(|run| {
             let mut props = resolved.run.clone();
             if let Some(style) = &run.style {
-                props.apply(&self.styles.character(style));
+                self.styles.apply_character(&mut props, style);
             }
             props.apply(&run.props);
             props.hidden.unwrap_or(false) || is_empty_run(run, blank)
@@ -1158,7 +1158,7 @@ impl Layout<'_> {
     }
 
     fn paragraph(&mut self, paragraph: &Paragraph, resolved: &Resolved, group: &Group) {
-        let props = resolved.props.clone();
+        let mut props = resolved.props.clone();
         // A table cell's lines follow the line grid only when the document sets
         // `w:adjustLineHeightInTable`.
         let cell_grid =
@@ -1167,7 +1167,8 @@ impl Layout<'_> {
             .section
             .line_pitch
             .filter(|_| props.flags().snap_to_grid && cell_grid);
-        let (lines, mark_face, features) = self.prepare(paragraph, resolved);
+        let cell_before = self.drops_leading_break_space().then_some(&mut props);
+        let (lines, mark_face, features) = self.prepare_with(paragraph, resolved, cell_before);
         // A drawing placed down from its paragraph whose anchor stands on a later page than
         // the paragraph's first line counts from the top of the paragraph's part on that page.
         // A pass places such a drawing from the paragraph's top, finds the page of its anchor
@@ -1176,7 +1177,7 @@ impl Layout<'_> {
         if !self.may_anchor_later(paragraph, &lines) {
             self.paragraph_lines(
                 paragraph,
-                (resolved, group),
+                (resolved, props, group),
                 (lines, mark_face, features),
                 &[],
             );
@@ -1184,7 +1185,7 @@ impl Layout<'_> {
         }
         let later = self.context.earlier.later_anchors.of(paragraph.id);
         let lines = (lines, mark_face, features);
-        let pages = self.paragraph_lines(paragraph, (resolved, group), lines, &later);
+        let pages = self.paragraph_lines(paragraph, (resolved, props, group), lines, &later);
         for drawing in pages.later() {
             self.output.found_later.push((paragraph.id, drawing));
         }
@@ -1199,11 +1200,10 @@ impl Layout<'_> {
     fn paragraph_lines(
         &mut self,
         paragraph: &Paragraph,
-        (resolved, group): (&Resolved, &Group),
+        (resolved, props, group): (&Resolved, ParaProps, &Group),
         (lines, mark_face, features): (Vec<Line>, Option<FaceIndex>, RunFeatures),
         later: &[usize],
     ) -> AnchorPages {
-        let props = resolved.props.clone();
         let dropped_end = self.start_trailing_break_end(&props, &lines);
         let mut frame = self.frame(resolved);
         let mut column_width = self.column.width;

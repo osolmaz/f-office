@@ -2956,6 +2956,53 @@ fn keeps_the_text_around_a_break_in_a_cell_on_one_line_on_a_target_that_ignores_
 }
 
 #[test]
+fn drops_space_before_on_leading_cell_break_in_mode_15_only() {
+    use crate::quirks::CellBreak;
+    let delta = |mode: u32, valign: &str, c1: &str, c2: &str| {
+        let va = if valign.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<w:tcPr><w:vAlign w:val="{valign}"/></w:tcPr>"#)
+        };
+        let body = format!(
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>{va}{c1}</w:tc><w:tc>{va}{c2}</w:tc></w:tr></w:tbl>"#
+        );
+        let target = on_base_with(|p| p.with_variant(CellBreak::Ignored));
+        let list = pass_with(
+            &body,
+            (NORMAL, Some(mode)),
+            None,
+            Numbering::default(),
+            target,
+        )
+        .list;
+        find(&list, 'B').2 - find(&list, 'A').2
+    };
+    let p_ref = r#"<w:p><w:pPr><w:spacing w:before="240"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#;
+    let p_lead_pg = r#"<w:p><w:pPr><w:spacing w:before="240"/></w:pPr><w:r><w:br w:type="page"/><w:t>A</w:t></w:r></w:p>"#;
+    let p_lead_col = r#"<w:p><w:pPr><w:spacing w:before="240"/></w:pPr><w:r><w:br w:type="column"/><w:t>A</w:t></w:r></w:p>"#;
+    let p_mid_pg = r#"<w:p><w:pPr><w:spacing w:before="240"/></w:pPr><w:r><w:t>X</w:t><w:br w:type="page"/><w:t>A</w:t></w:r></w:p>"#;
+    let p2_c1 = format!(
+        r#"<w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:t>P</w:t></w:r></w:p>{p_lead_pg}"#
+    );
+    let p2_c2 = format!(
+        r#"<w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:t>Q</w:t></w:r></w:p>{p_ref}"#
+    );
+    let cases = [
+        (15, "", p_lead_pg, p_ref, du(240)),
+        (15, "center", p_lead_pg, p_ref, du(120)),
+        (15, "", p_lead_col, p_ref, du(240)),
+        (15, "", p2_c1.as_str(), p2_c2.as_str(), du(120)),
+        (15, "", p_mid_pg, p_ref, 0),
+        (14, "", p_lead_pg, p_ref, 0),
+        (12, "", p_lead_pg, p_ref, 0),
+    ];
+    for (mode, valign, c1, c2, expected) in cases {
+        assert_eq!(delta(mode, valign, c1, c2), expected);
+    }
+}
+
+#[test]
 fn shifts_aligned_inline_and_floating_tables_by_border_in_mode_15_and_margin_before() {
     let dot = 3048;
     let target = crate::layout::testing::target_at(600, |p| {

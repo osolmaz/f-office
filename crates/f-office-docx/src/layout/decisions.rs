@@ -466,13 +466,29 @@ pub(in crate::layout) fn justification(quirks: &Quirks, settings: &Settings) -> 
 }
 
 /// Takes the page and column breaks out of the pieces of a paragraph in a table cell, on a
-/// target where such a break does nothing (`CellBreak::Ignored`). Where it ends its line, the
-/// pieces stay as they are.
-pub(in crate::layout) fn cell_breaks(quirks: &Quirks, pieces: &mut Vec<Piece>) {
+/// target where such a break does nothing (`CellBreak::Ignored`), and zeroes `before` when a
+/// leading page or column break precedes the paragraph's content (at `offset`). Where it ends
+/// its line, the pieces and `before` stay as they are.
+pub(in crate::layout) fn cell_breaks(
+    quirks: &Quirks,
+    pieces: &mut Vec<Piece>,
+    offset: usize,
+    before: Option<&mut crate::props::ParaProps>,
+) {
     match quirks.cell_break {
         CellBreak::EndsLine => {}
         // quirk: CellBreak::Ignored (src/quirks.rs)
         CellBreak::Ignored => {
+            let leading = pieces
+                .get(offset..)
+                .unwrap_or_default()
+                .iter()
+                .find(|piece| !matches!(piece, Piece::Anchor(_) | Piece::Strut(_)))
+                .is_some_and(|piece| matches!(piece, Piece::PageBreak | Piece::ColumnBreak));
+            if leading && let Some(props) = before {
+                props.before = Some(Length::ZERO);
+                props.before_auto = Some(false);
+            }
             pieces.retain(|piece| !matches!(piece, Piece::PageBreak | Piece::ColumnBreak));
         }
     }

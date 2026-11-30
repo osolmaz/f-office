@@ -571,11 +571,11 @@ fn keeps_a_wrapped_drawing_from_its_paragraph_below_the_top_margin() {
 }
 
 #[test]
-fn grows_a_cell_to_hold_a_drawing_that_wraps_or_that_a_centered_cell_aligns() {
+fn grows_a_cell_to_hold_a_drawing_that_wraps_only() {
     // A one-cell table holds a line and a text box 72 pt tall at the top of the line's
-    // paragraph. "After" follows the table. The row holds the box when the box wraps text, or
-    // when the cell is centered; a top-aligned cell does not hold a box with `wp:wrapNone`. A
-    // box wrapped top and bottom keeps the line of "Cell" below it.
+    // paragraph. "After" follows the table. The row holds the box when the box wraps text
+    // (`wp:wrapSquare`), whereas `wp:wrapNone` does not grow the row even in a centered cell.
+    // A box wrapped top and bottom keeps the line of "Cell" below it.
     let after = |wrap: &str, align: &str| {
         let place = format!(
             r#"<wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="914400"/>{wrap}"#
@@ -597,11 +597,11 @@ fn grows_a_cell_to_hold_a_drawing_that_wraps_or_that_a_centered_cell_aligns() {
     let (_, line) = carlito_line();
     let free = after("<wp:wrapNone/>", "top");
     assert!(free < line + 1.0, "{free}");
-    for (wrap, align) in [("<wp:wrapSquare/>", "top"), ("<wp:wrapNone/>", "center")] {
-        // "After" starts at the box's bottom, 72 pt below the top of the line of "Cell".
-        let held = after(wrap, align);
-        assert!((held - 72.0).abs() < 0.25, "{wrap} {align} {held}");
-    }
+    let centered = after("<wp:wrapNone/>", "center");
+    assert!((centered - free).abs() < 0.01, "{centered} {free}");
+    // "After" starts at the box's bottom, 72 pt below the top of the line of "Cell".
+    let held = after("<wp:wrapSquare/>", "top");
+    assert!((held - 72.0).abs() < 0.25, "{held}");
     let below = after("<wp:wrapTopAndBottom/>", "top");
     assert!((below - free).abs() < 0.01, "{below} {free}");
 }

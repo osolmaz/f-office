@@ -511,13 +511,15 @@ impl Styles {
         let mut run = self.default_run.clone();
         if let Some(table) = table {
             para.apply(&table.para);
-            run.apply(&table.run);
+            run.apply_style_layer(&table.run, &self.default_run);
         }
         let id = self.paragraph_style_id(style);
+        let mut para_run = RunProps::default();
         for style in self.chain(id) {
             para.apply(&style.para);
-            run.apply(&style.run);
+            para_run.apply(&style.run);
         }
+        run.apply_style_layer(&para_run, &self.default_run);
         para.style = id.map(str::to_owned);
         (para, run)
     }
@@ -580,6 +582,12 @@ impl Styles {
             run.apply(&style.run);
         }
         run
+    }
+
+    /// Applies a character style chain onto `target` using ECMA-376 Part 1, 17.7.3 toggle
+    /// combination relative to the document defaults.
+    pub(crate) fn apply_character(&self, target: &mut RunProps, style: &str) {
+        target.apply_style_layer(&self.character(style), &self.default_run);
     }
 
     /// Whether the directly selected style has one of the built-in link names.
@@ -2312,6 +2320,77 @@ mod tests {
         crate::enumerations::assert_names(
             super::CHARACTER_SPACING,
             "doNotCompress compressPunctuation compressPunctuationAndJapaneseKana",
+        );
+    }
+
+    #[test]
+    fn toggle_properties_xor_across_style_layers() {
+        let doc = parse(&format!(
+            concat!(
+                r#"<w:styles xmlns:w="{W}">"#,
+                r#"<w:style w:type="paragraph" w:styleId="PNoBold"/>"#,
+                r#"<w:style w:type="paragraph" w:styleId="PBold"><w:rPr><w:b/></w:rPr></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="COn"><w:rPr><w:b/></w:rPr></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="COff"><w:rPr><w:b w:val="0"/></w:rPr></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="CChildOff"><w:basedOn w:val="COn"/><w:rPr><w:b w:val="0"/></w:rPr></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="CGrandOn"><w:basedOn w:val="COn"/><w:rPr><w:b/></w:rPr></w:style>"#,
+                r#"<w:style w:type="table" w:styleId="TBold"><w:rPr><w:b/></w:rPr></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+            W = W,
+        ));
+        let styles = Styles::read(&mut PartReader::new(&doc), doc.root().unwrap());
+        let table = styles.table(Some("TBold"));
+
+        let cases = [
+            ("PBold", false, None, true),
+            ("PBold", false, Some("COn"), false),
+            ("PBold", false, Some("COff"), true),
+            ("PBold", false, Some("CChildOff"), true),
+            ("PBold", false, Some("CGrandOn"), false),
+            ("PNoBold", false, Some("COn"), true),
+            ("PNoBold", true, None, true),
+            ("PBold", true, None, false),
+            ("PNoBold", true, Some("COn"), false),
+            ("PBold", true, Some("COn"), true),
+        ];
+        let got: Vec<bool> = cases
+            .iter()
+            .map(|&(ps, use_tbl, cs, _)| {
+                let (_, mut run) = styles.paragraph(Some(ps), use_tbl.then_some(&table));
+                if let Some(cs) = cs {
+                    styles.apply_character(&mut run, cs);
+                }
+                run.bold.unwrap_or(false)
+            })
+            .collect();
+        let want: Vec<bool> = cases.iter().map(|c| c.3).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn toggle_properties_overlay_without_xor_when_doc_defaults_enable_them() {
+        let dd_doc = parse(&format!(
+            concat!(
+                r#"<w:styles xmlns:w="{W}">"#,
+                r#"<w:docDefaults><w:rPrDefault><w:rPr><w:b/></w:rPr></w:rPrDefault></w:docDefaults>"#,
+                r#"<w:style w:type="paragraph" w:styleId="POn"><w:rPr><w:b/></w:rPr></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="POff"><w:rPr><w:b w:val="0"/></w:rPr></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="COn"><w:rPr><w:b/></w:rPr></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="COff"><w:rPr><w:b w:val="0"/></w:rPr></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+            W = W,
+        ));
+        let dd_styles = Styles::read(&mut PartReader::new(&dd_doc), dd_doc.root().unwrap());
+        let (_, mut r1) = dd_styles.paragraph(Some("POn"), None);
+        dd_styles.apply_character(&mut r1, "COn");
+        let (_, r2) = dd_styles.paragraph(Some("POff"), None);
+        let (_, mut r3) = dd_styles.paragraph(None, None);
+        dd_styles.apply_character(&mut r3, "COff");
+        assert_eq!(
+            (r1.bold, r2.bold, r3.bold),
+            (Some(true), Some(false), Some(false))
         );
     }
 }

@@ -1022,6 +1022,52 @@ impl RunProps {
         self.unsupported.apply(unsupported);
     }
 
+    /// Overlays the resolved run properties of a style layer (`other`: table style, paragraph
+    /// style, or character style) onto `self`, combining ECMA-376 Part 1, 17.7.3 toggle
+    /// properties with XOR when `defaults` does not turn the toggle on, and with normal overlay
+    /// otherwise.
+    pub(crate) fn apply_style_layer(&mut self, other: &Self, defaults: &Self) {
+        let prev = (
+            self.bold,
+            self.bold_cs,
+            self.italic,
+            self.italic_cs,
+            self.caps,
+            self.small_caps,
+            self.hidden,
+            self.legacy_shadow,
+            self.legacy_outline,
+            self.emboss,
+            self.imprint,
+        );
+        self.apply(other);
+        self.bold = combine_toggle(prev.0, other.bold, defaults.bold);
+        self.bold_cs = combine_toggle(prev.1, other.bold_cs, defaults.bold_cs);
+        self.italic = combine_toggle(prev.2, other.italic, defaults.italic);
+        self.italic_cs = combine_toggle(prev.3, other.italic_cs, defaults.italic_cs);
+        self.caps = combine_toggle(prev.4, other.caps, defaults.caps);
+        self.small_caps = combine_toggle(prev.5, other.small_caps, defaults.small_caps);
+        self.hidden = combine_toggle(prev.6, other.hidden, defaults.hidden);
+        self.legacy_shadow = combine_toggle(prev.7, other.legacy_shadow, defaults.legacy_shadow);
+        self.legacy_outline = combine_toggle(prev.8, other.legacy_outline, defaults.legacy_outline);
+        self.emboss = combine_toggle(prev.9, other.emboss, defaults.emboss);
+        self.imprint = combine_toggle(prev.10, other.imprint, defaults.imprint);
+    }
+}
+
+/// Combines one ECMA-376 Part 1, 17.7.3 toggle property across style layers: XOR when `default`
+/// does not turn the toggle on, normal overlay otherwise.
+fn combine_toggle(prev: Option<bool>, layer: Option<bool>, default: Option<bool>) -> Option<bool> {
+    if default == Some(true) {
+        layer.or(prev)
+    } else if layer == Some(true) {
+        Some(!prev.unwrap_or(false))
+    } else {
+        prev
+    }
+}
+
+impl RunProps {
     /// The properties for East Asian characters: the East Asian font in place of the others.
     /// Without one, the others stay.
     #[must_use]

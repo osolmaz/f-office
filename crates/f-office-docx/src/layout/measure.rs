@@ -724,7 +724,7 @@ impl Layout<'_> {
     pub(super) fn mark_props(&self, run: &RunProps, props: &ParaProps) -> RunProps {
         let mut mark = run.clone();
         if let Some(style) = &props.mark_style {
-            mark.apply(&self.styles.character(style));
+            self.styles.apply_character(&mut mark, style);
         }
         mark.apply(&props.mark);
         mark
@@ -847,7 +847,18 @@ impl Layout<'_> {
         paragraph: &Paragraph,
         resolved: &Resolved,
     ) -> (Vec<Line>, Option<FaceIndex>, RunFeatures) {
-        let (pieces, mark_face, features) = self.paragraph_pieces(paragraph, resolved);
+        self.prepare_with(paragraph, resolved, None)
+    }
+
+    /// As [`Self::prepare`], clearing `cell_before`'s space before when a leading page or column
+    /// break in a table cell is ignored in a mode that drops space before after a page break.
+    pub(super) fn prepare_with(
+        &mut self,
+        paragraph: &Paragraph,
+        resolved: &Resolved,
+        cell_before: Option<&mut ParaProps>,
+    ) -> (Vec<Line>, Option<FaceIndex>, RunFeatures) {
+        let (pieces, mark_face, features) = self.paragraph_pieces(paragraph, resolved, cell_before);
         let frame = self.frame(resolved);
         let mut lines = break_lines(&pieces, &frame);
         if resolved.props.flags().continuous_break_end
@@ -862,7 +873,7 @@ impl Layout<'_> {
     /// The width that a paragraph needs at the least: its widest word, with its left indent
     /// (or the first line's start, when that lies further right) and its right indent.
     pub(super) fn least_width(&mut self, paragraph: &Paragraph, resolved: &Resolved) -> Length {
-        let (pieces, ..) = self.paragraph_pieces(paragraph, resolved);
+        let (pieces, ..) = self.paragraph_pieces(paragraph, resolved, None);
         let frame = self.frame(resolved);
         let right = resolved.props.indent_right.unwrap_or(Length::ZERO);
         crate::lines::widest_word(&pieces, &frame)
@@ -873,7 +884,7 @@ impl Layout<'_> {
     /// The width of a paragraph's widest line where only its own breaks end its lines, as in a
     /// text body that does not wrap, with its indents.
     pub(super) fn unbroken_width(&mut self, paragraph: &Paragraph, resolved: &Resolved) -> Length {
-        let (pieces, ..) = self.paragraph_pieces(paragraph, resolved);
+        let (pieces, ..) = self.paragraph_pieces(paragraph, resolved, None);
         let mut frame = self.frame(resolved);
         let unbounded = Length::from_units(Length::FILE_LIMIT);
         frame.first_width += unbounded;
@@ -903,6 +914,7 @@ impl Layout<'_> {
         &mut self,
         paragraph: &Paragraph,
         resolved: &Resolved,
+        cell_before: Option<&mut ParaProps>,
     ) -> (Vec<Piece>, Option<FaceIndex>, RunFeatures) {
         let base_run = &resolved.run;
         let mark = self.mark_props(base_run, &resolved.props);
@@ -940,7 +952,7 @@ impl Layout<'_> {
             pieces = hyphen_points::with_points(pieces, offset, &runs, rules);
         }
         if self.column.cell.is_some() {
-            decisions::cell_breaks(&self.context.quirks, &mut pieces);
+            decisions::cell_breaks(&self.context.quirks, &mut pieces, offset, cell_before);
         }
         let breaking = decisions::line_breaking(&self.context.quirks, self.settings.mode_rules);
         label_after_page_breaks(&mut pieces, offset, breaking.leading_breaks);
@@ -1955,7 +1967,7 @@ impl Layout<'_> {
             // Word prints a field's error text in the whole format of the field's code run, with
             // its bold turned the other way.
             if let Some(style) = style {
-                props.apply(&self.styles.character(style));
+                self.styles.apply_character(&mut props, style);
             }
             props.apply(direct);
             props.bold = Some(!props.bold.unwrap_or(false));
@@ -1963,7 +1975,7 @@ impl Layout<'_> {
         } else {
             let (style, direct) = decisions::run_format(&self.context.quirks, run);
             if let Some(style) = style {
-                props.apply(&self.styles.character(style));
+                self.styles.apply_character(&mut props, style);
             }
             props.apply(&direct);
         }

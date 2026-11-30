@@ -46,7 +46,7 @@ impl Layout<'_> {
             return;
         }
         let (_, mut run) = self.styles.paragraph(None, None);
-        run.apply(&self.styles.character(LINE_NUMBER_STYLE));
+        self.styles.apply_character(&mut run, LINE_NUMBER_STYLE);
         let mut glyphs = Vec::new();
         self.shaper.measure(&run, &number.to_string(), &mut glyphs);
         let mut width = Length::ZERO;
