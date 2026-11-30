@@ -105,7 +105,7 @@ export interface RecyclableWorkerOptions {
   onRecycled?: (client: WorkerRendererClient) => Promise<void>;
 }
 
-/** Wraps a dedicated Web Worker running `@f-office/wasm/worker` in a typed async API. */
+/** Wraps a dedicated Web Worker running `@f-office/core/worker` in a typed async API. */
 export function createWorkerRenderer(worker: Worker): WorkerRendererClient {
   let nextId = 1;
   const pending = new Map<

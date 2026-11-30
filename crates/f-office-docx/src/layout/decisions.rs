@@ -335,18 +335,16 @@ pub(in crate::layout) fn underlined_object_room(quirks: &Quirks) -> bool {
     }
 }
 
-/// The single line that automatic multiple spacing above single spacing scales its part above
-/// single spacing by, on a line that holds an inline object alone and taller than its font line:
-/// the object run's own (`run_line`) where the quirk chooses it over the paragraph mark
-/// (`ObjectLineMultiple::ObjectRun`), and `None` to keep the mark's, which otherwise sizes the
-/// line.
-pub(in crate::layout) fn object_line_multiple(
+/// Evaluates `value` where the quirk sizes inline object lines and their multiple spacing by
+/// the objects' runs (`ObjectLineMultiple::ObjectRun`), and returns `None` where the paragraph
+/// mark sizes the line (`ObjectLineMultiple::Mark`).
+pub(in crate::layout) fn object_line_multiple<T>(
     quirks: &Quirks,
-    run_line: impl FnOnce() -> Option<Length>,
-) -> Option<Length> {
+    value: impl FnOnce() -> Option<T>,
+) -> Option<T> {
     // quirk: ObjectLineMultiple::ObjectRun (src/quirks.rs)
     matches!(quirks.object_line_multiple, ObjectLineMultiple::ObjectRun)
-        .then(run_line)
+        .then(value)
         .flatten()
 }
 
@@ -1540,6 +1538,52 @@ pub(in crate::layout) fn style_ref_text(quirks: &Quirks, text: String) -> String
         StyleRefTrailingSpaces::Kept => text,
         // quirk: StyleRefTrailingSpaces (src/quirks.rs)
         StyleRefTrailingSpaces::Dropped => text.trim_end_matches(' ').to_owned(),
+    }
+}
+
+/// The advance added by `w:autoSpaceDE` / `w:autoSpaceDN` and the portion stepped on its own in
+/// whole dots by the layout device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::layout) struct AutoSpace {
+    /// Width added to the glyph's advance.
+    pub advance: Length,
+    /// Width stepped in whole dots on its own by the layout device, or zero when summed into the
+    /// glyph's advance before rounding.
+    pub extra: Length,
+}
+
+/// The space that `w:autoSpaceDE` or `w:autoSpaceDN` adds to the first glyph of an East Asian /
+/// Latin or East Asian / digit pair for a face of `size` and `metrics` under `quirks`, where
+/// `balanced` is whether `w:balanceSingleByteDoubleByteWidth` is set.
+pub(in crate::layout) fn east_asian_auto_space(
+    quirks: &Quirks,
+    size: Length,
+    metrics: &crate::FaceMetrics,
+    balanced: bool,
+) -> AutoSpace {
+    let quarter = size.div_toward_zero(crate::params::EAST_ASIAN_SPACING_PARTS);
+    // quirk: EastAsianAutoSpace (src/quirks.rs)
+    match quirks.east_asian_auto_space {
+        crate::quirks::EastAsianAutoSpace::QuarterEm => AutoSpace {
+            advance: quarter,
+            extra: Length::ZERO,
+        },
+        crate::quirks::EastAsianAutoSpace::AverageWidthHalf => {
+            let width = if !balanced && !metrics.east_asian && metrics.average_width > 0 {
+                let em = i64::from(metrics.units_per_em.max(1));
+                let scaled = Length::from_units(f_office_units::div_round(
+                    i64::from(metrics.average_width) * size.units(),
+                    em,
+                ));
+                scaled.div_toward_zero(2)
+            } else {
+                quarter
+            };
+            AutoSpace {
+                advance: width,
+                extra: width,
+            }
+        }
     }
 }
 

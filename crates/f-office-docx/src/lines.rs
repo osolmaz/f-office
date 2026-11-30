@@ -134,12 +134,13 @@ pub enum Piece {
         /// below the baseline when the object is alone on its line and taller than its font
         /// line (`UnderlinedObjectRoom`).
         underlined: bool,
-        /// Its run's own single line (ascent plus descent at the run's font and size). On a
-        /// multiple-spaced line that holds the object alone and taller than its font line, Word
-        /// scales the part of the spacing above single spacing by this line, not the paragraph
-        /// mark's, which otherwise sizes the line (`ObjectLineMultiple`). Zero where the run has
-        /// no face, as for a label's legacy spacer.
-        run_line: Length,
+        /// Its run's own unshifted face. On a target that sizes inline object lines by the
+        /// objects' runs (`ObjectLineMultiple::ObjectRun`, compatibility mode 15 and later), this
+        /// face sets the single line of an object-alone line in place of the paragraph mark or
+        /// line break, scales multiple spacing below a tall object alone, and expands a text line
+        /// when its single line exceeds the text's. `None` where the run has no face, as for a
+        /// label's legacy spacer or picture bullet.
+        run_face: Option<FaceIndex>,
     },
 }
 
@@ -2536,7 +2537,7 @@ mod tests {
             picture: None,
             drawing: None,
             underlined: false,
-            run_line: Length::ZERO,
+            run_face: None,
         };
         let mut pieces = glyphs("ab ");
         pieces.push(object);
@@ -2558,7 +2559,7 @@ mod tests {
             picture: None,
             drawing: None,
             underlined: false,
-            run_line: Length::ZERO,
+            run_face: None,
         };
         let mut after = vec![object];
         after.extend(glyphs("ab  "));
@@ -2943,7 +2944,7 @@ mod tests {
             picture: None,
             drawing: None,
             underlined: false,
-            run_line: Length::ZERO,
+            run_face: None,
         };
         assert_eq!(texts(&break_lines(&[wide], &frame(100))), ["|"]);
         // Text after it goes to the next line, and an overlong word still breaks inside.

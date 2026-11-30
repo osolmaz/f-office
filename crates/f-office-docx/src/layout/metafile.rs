@@ -590,6 +590,8 @@ fn opaque_image_file(image: &f_office_paint::Image) -> bool {
         ImageFormat::Jpeg => true,
         ImageFormat::Png => {
             if let Some(prefix) = image.load_prefix(crate::params::IMAGE_HEADER_PREFIX_BYTES)
+                && (f_office_paint::image_header::png_header_complete(&prefix)
+                    || prefix.len() < crate::params::IMAGE_HEADER_PREFIX_BYTES)
                 && let Some(clear) = f_office_paint::image_header::png_can_be_clear(&prefix)
             {
                 return !clear;

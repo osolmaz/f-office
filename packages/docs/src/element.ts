@@ -1,9 +1,9 @@
-import type { FontFetcher, LimitProfile, OpenOptions, TargetId } from "@f-office/wasm";
-import type { DocxViewer, LoadedDocumentInfo, ViewerOptions, ViewerSource, ZoomSetting } from "./types.js";
-import { createDocxViewer } from "./viewer.js";
+import type { FontFetcher, LimitProfile, OpenOptions, TargetId } from "@f-office/core";
+import { FOfficeDocs } from "./docs.js";
+import type { DocsOptions, DocsSource, LoadedDocumentInfo, ZoomSetting } from "./types.js";
 
-/** Default custom element tag name registered by `defineViewerElement()`. */
-export const VIEWER_TAG_NAME = "f-office-viewer";
+/** Default custom element tag name registered by `defineFOfficeDocsElement()`. */
+export const DOCS_TAG_NAME = "f-office-docs";
 
 const BaseElement: typeof HTMLElement =
   typeof HTMLElement === "undefined"
@@ -11,7 +11,7 @@ const BaseElement: typeof HTMLElement =
     : HTMLElement;
 
 /**
- * Custom element `<f-office-viewer>` wrapping `createDocxViewer()`.
+ * Custom element `<f-office-docs>` wrapping `FOfficeDocs`.
  *
  * Observed attributes:
  * - `src`: URL of a `.docx` file to fetch and display
@@ -19,17 +19,19 @@ const BaseElement: typeof HTMLElement =
  * - `target`: Word rendering target (default `"word-win"`)
  * - `limits`: `"default"` or `"mobile"`
  * - `tile-size`: device-pixel tile size (default `512`)
+ * - `read-only`: `"true"` (default) or `"false"`
  */
-export class FOfficeViewerElement extends BaseElement {
+export class FOfficeDocsElement extends BaseElement {
   static readonly observedAttributes = [
     "src",
     "zoom",
     "target",
     "limits",
     "tile-size",
+    "read-only",
   ] as const;
 
-  #viewer: DocxViewer | null = null;
+  #docs: FOfficeDocs | null = null;
   #fontFetcher: FontFetcher | undefined;
   #workerFactory: (() => Worker) | undefined;
 
@@ -51,16 +53,29 @@ export class FOfficeViewerElement extends BaseElement {
     this.#workerFactory = factory;
   }
 
-  /** Underlying `DocxViewer` controller, or `null` before the element connects to the DOM. */
-  get controller(): DocxViewer | null {
-    return this.#viewer;
+  /** Whether the element is in read-only mode (`true` by default). */
+  get readOnly(): boolean {
+    if (this.#docs) {
+      return this.#docs.isReadOnly();
+    }
+    return parseReadOnlyAttr(this.getAttribute("read-only"));
+  }
+
+  set readOnly(value: boolean) {
+    this.setAttribute("read-only", value ? "true" : "false");
+    this.#docs?.setReadOnly(value);
+  }
+
+  /** Underlying `FOfficeDocs` controller, or `null` before the element connects to the DOM. */
+  get controller(): FOfficeDocs | null {
+    return this.#docs;
   }
 
   connectedCallback(): void {
     if (this.style.display === "") {
       this.style.display = "block";
     }
-    this.#ensureViewer();
+    this.#ensureDocs();
     const src = this.getAttribute("src");
     if (src) {
       void this.#loadFromUrl(src);
@@ -68,9 +83,9 @@ export class FOfficeViewerElement extends BaseElement {
   }
 
   disconnectedCallback(): void {
-    if (this.#viewer) {
-      const current = this.#viewer;
-      this.#viewer = null;
+    if (this.#docs) {
+      const current = this.#docs;
+      this.#docs = null;
       void current.destroy();
     }
   }
@@ -80,11 +95,13 @@ export class FOfficeViewerElement extends BaseElement {
     oldValue: string | null,
     newValue: string | null,
   ): void {
-    if (oldValue === newValue || !this.#viewer) {
+    if (oldValue === newValue || !this.#docs) {
       return;
     }
     if (name === "zoom" && newValue !== null) {
-      this.#viewer.setZoom(parseZoomAttr(newValue));
+      this.#docs.setZoom(parseZoomAttr(newValue));
+    } else if (name === "read-only") {
+      this.#docs.setReadOnly(parseReadOnlyAttr(newValue));
     } else if (name === "src" && newValue) {
       void this.#loadFromUrl(newValue);
     }
@@ -92,33 +109,34 @@ export class FOfficeViewerElement extends BaseElement {
 
   /** Opens a DOCX document from bytes, `File`/`Blob`, or an OPFS path. */
   async open(
-    source: ViewerSource,
+    source: DocsSource,
     options?: OpenOptions,
   ): Promise<LoadedDocumentInfo> {
-    const viewer = this.#ensureViewer();
-    return viewer.open(source, options);
+    const docs = this.#ensureDocs();
+    return docs.open(source, options);
   }
 
-  /** Sets the viewer zoom scale or fit mode. */
+  /** Sets the zoom scale or fit mode. */
   setZoom(zoom: ZoomSetting): void {
-    this.#ensureViewer().setZoom(zoom);
+    this.#ensureDocs().setZoom(zoom);
   }
 
   /** Navigates to the zero-based `page` index. */
   goToPage(page: number, behavior?: ScrollBehavior): void {
-    this.#ensureViewer().goToPage(page, behavior);
+    this.#ensureDocs().goToPage(page, behavior);
   }
 
   /** Streams the open document to a PDF `Blob`. */
   exportPdf(): Promise<Blob> {
-    return this.#ensureViewer().exportPdf();
+    return this.#ensureDocs().exportPdf();
   }
 
-  #ensureViewer(): DocxViewer {
-    if (this.#viewer) {
-      return this.#viewer;
+  #ensureDocs(): FOfficeDocs {
+    if (this.#docs) {
+      return this.#docs;
     }
-    const opts: ViewerOptions = {
+    const opts: DocsOptions = {
+      readOnly: parseReadOnlyAttr(this.getAttribute("read-only")),
       zoom: parseZoomAttr(this.getAttribute("zoom") ?? "fit-width"),
       onPageChange: (page, pageCount) => {
         this.dispatchEvent(
@@ -153,8 +171,8 @@ export class FOfficeViewerElement extends BaseElement {
     if (this.#workerFactory) {
       opts.workerFactory = this.#workerFactory;
     }
-    this.#viewer = createDocxViewer(this, opts);
-    return this.#viewer;
+    this.#docs = new FOfficeDocs(this, opts);
+    return this.#docs;
   }
 
   async #loadFromUrl(url: string): Promise<void> {
@@ -180,9 +198,13 @@ function parseZoomAttr(raw: string): ZoomSetting {
   return Number.isFinite(num) && num > 0 ? num : "fit-width";
 }
 
-/** Registers `<f-office-viewer>` in `customElements` if not already defined. */
-export function defineViewerElement(tagName = VIEWER_TAG_NAME): void {
+function parseReadOnlyAttr(raw: string | null): boolean {
+  return raw !== "false";
+}
+
+/** Registers `<f-office-docs>` in `customElements` if not already defined. */
+export function defineFOfficeDocsElement(tagName = DOCS_TAG_NAME): void {
   if (typeof customElements !== "undefined" && !customElements.get(tagName)) {
-    customElements.define(tagName, FOfficeViewerElement);
+    customElements.define(tagName, FOfficeDocsElement);
   }
 }

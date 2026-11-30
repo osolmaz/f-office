@@ -14,8 +14,8 @@
     "outDir": "dist",
     "skipLibCheck": true,
     "paths": {
-      "@f-office/wasm": ["../js/dist/index.d.ts"],
-      "@f-office/wasm/worker": ["../js/dist/worker.d.ts"]
+      "@f-office/core": ["../core/dist/index.d.ts"],
+      "@f-office/core/worker": ["../core/dist/worker.d.ts"]
     }
   },
   "include": ["src/**/*.ts"]

@@ -914,6 +914,10 @@ value = "AsCounted"
 [quirks.ScaledGlyphs]
 value = "Upright"
 
+# East Asian auto-space uses a quarter em.
+[quirks.EastAsianAutoSpace]
+value = "QuarterEm"
+
 # The glyphs of a run with a character scale step at the drawn size, as every glyph.
 [quirks.ScaledSteps]
 value = "DrawnSize"

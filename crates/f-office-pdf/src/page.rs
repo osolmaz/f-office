@@ -8,7 +8,7 @@ use f_office_paint::{
     PathItem, Rect as PaintRect, Rgb,
 };
 use f_office_units::Length;
-use pdf_writer::types::{FunctionShadingType, LineJoinStyle, TextRenderingMode};
+use pdf_writer::types::{ColorSpaceOperand, FunctionShadingType, LineJoinStyle, TextRenderingMode};
 use pdf_writer::{Chunk, Content, Filter, Finish, Name, Rect, Ref, Str};
 
 use crate::fonts::UsedFonts;
@@ -59,7 +59,7 @@ impl<W: Write> DocState<'_, '_, W> {
 struct PageResources {
     fonts: ResourceMap,
     xobjects: ResourceMap,
-    shadings: ResourceMap,
+    patterns: ResourceMap,
     gstates: ResourceMap,
 }
 
@@ -178,7 +178,7 @@ pub(crate) fn write_page<W: Write>(
 fn write_resources(mut res: pdf_writer::writers::Resources<'_>, table: &PageResources) {
     write_resource_group(&table.fonts, || res.fonts());
     write_resource_group(&table.xobjects, || res.x_objects());
-    write_resource_group(&table.shadings, || res.shadings());
+    write_resource_group(&table.patterns, || res.patterns());
     write_resource_group(&table.gstates, || res.ext_g_states());
 }
 
@@ -272,23 +272,27 @@ fn fill_rect(ctx: &mut PageCtx, rect: &PaintRect) {
     ctx.content.restore_state();
 }
 
-fn fill_path(ctx: &mut PageCtx, item: &PathItem) {
-    if !paint::path_shows(&item.commands) {
-        return;
-    }
-    let bounds = crate::path_bounds(&item.commands);
+fn path_fill_anchor(ctx: &mut PageCtx, commands: &[paint::PathCommand]) -> FillAnchor {
+    let bounds = crate::path_bounds(commands);
     if let Some((low, high)) = bounds {
         ctx.bounds
             .include_dl_rect(ctx.height, low.x, low.y, high.x - low.x, high.y - low.y);
     }
-    let anchor = bounds.map_or(
+    bounds.map_or(
         FillAnchor::middle(
             ctx.height,
             (Length::ZERO, Length::ZERO),
             (Length::ZERO, Length::ZERO),
         ),
         |(low, high)| FillAnchor::middle(ctx.height, (low.x, low.y), (high.x, high.y)),
-    );
+    )
+}
+
+fn fill_path(ctx: &mut PageCtx, item: &PathItem) {
+    if !paint::path_shows(&item.commands) {
+        return;
+    }
+    let anchor = path_fill_anchor(ctx, &item.commands);
     let filled = paint::fill_commands(&item.commands);
     if filled.is_empty() {
         return;
@@ -325,19 +329,7 @@ fn fill_gradient<W: Write>(
     let mut with_axis = item.commands.clone();
     with_axis.push(paint::PathCommand::MoveTo(item.start));
     with_axis.push(paint::PathCommand::LineTo(item.end));
-    let bounds = crate::path_bounds(&with_axis);
-    if let Some((low, high)) = bounds {
-        ctx.bounds
-            .include_dl_rect(ctx.height, low.x, low.y, high.x - low.x, high.y - low.y);
-    }
-    let anchor = bounds.map_or(
-        FillAnchor::middle(
-            ctx.height,
-            (Length::ZERO, Length::ZERO),
-            (Length::ZERO, Length::ZERO),
-        ),
-        |(low, high)| FillAnchor::middle(ctx.height, (low.x, low.y), (high.x, high.y)),
-    );
+    let anchor = path_fill_anchor(ctx, &with_axis);
     let filled = paint::fill_commands(&item.commands);
     if filled.is_empty() {
         return Ok(());
@@ -347,15 +339,24 @@ fn fill_gradient<W: Write>(
         anchor.local(item.end.x, item.end.y),
     );
     let shading_ref = emit_axial_shading([x1, y1, x2, y2], &item.stops, &mut state.pdf)?;
-    let shading_name = ctx.resources.shadings.intern("Sh", shading_ref);
+    let pattern_ref = state.pdf.alloc();
+    let mut pattern_chunk = Chunk::new();
+    pattern_chunk
+        .shading_pattern(pattern_ref)
+        .shading_ref(shading_ref)
+        .matrix(anchor.matrix());
+    state.pdf.emit(pattern_ref, &pattern_chunk)?;
+    let pattern_name = ctx.resources.patterns.intern("P", pattern_ref);
     ctx.content.save_state();
     ctx.content.transform(anchor.matrix());
+    ctx.content.set_fill_color_space(ColorSpaceOperand::Pattern);
+    ctx.content
+        .set_fill_pattern([], Name(pattern_name.as_bytes()));
     emit_path_commands(&mut ctx.content, &filled, |p| anchor.local(p.x, p.y));
     match item.fill_rule {
-        paint::FillRule::NonZero => ctx.content.clip_nonzero().end_path(),
-        paint::FillRule::EvenOdd => ctx.content.clip_even_odd().end_path(),
+        paint::FillRule::NonZero => ctx.content.fill_nonzero(),
+        paint::FillRule::EvenOdd => ctx.content.fill_even_odd(),
     };
-    ctx.content.shading(Name(shading_name.as_bytes()));
     ctx.content.restore_state();
     Ok(())
 }
@@ -573,6 +574,29 @@ fn emit_image_draw(ctx: &mut PageCtx, item: &ImageItem, name: &str, gstate: Opti
     }
 }
 
+fn emit_image_xobject(
+    content: &mut Content,
+    (name, gstate): (&str, Option<&str>),
+    anchor: Anchor,
+    placement: [f32; 6],
+    scale: (f32, f32),
+    box_matrix: [f32; 6],
+) {
+    content.save_state();
+    if let Some(gs) = gstate {
+        content.set_parameters(Name(gs.as_bytes()));
+    }
+    content.transform(anchor.matrix());
+    content.transform(placement);
+    if scale != (1.0, 1.0) {
+        content.transform([scale.0, 0.0, 0.0, scale.1, 0.0, 0.0]);
+    }
+    content.transform(box_matrix);
+    content.rect(0.0, 0.0, 1.0, 1.0).clip_nonzero().end_path();
+    content.x_object(Name(name.as_bytes()));
+    content.restore_state();
+}
+
 fn draw_upright_image(ctx: &mut PageCtx, item: &ImageItem, name: &str, gstate: Option<&str>) {
     let bottom = item.y + item.height;
     let anchor = Anchor::at(ctx.height, item.x, bottom);
@@ -582,23 +606,14 @@ fn draw_upright_image(ctx: &mut PageCtx, item: &ImageItem, name: &str, gstate: O
         return;
     }
     let (x, y) = anchor.local(item.x, bottom);
-    ctx.content.save_state();
-    if let Some(gs) = gstate {
-        ctx.content.set_parameters(Name(gs.as_bytes()));
-    }
-    ctx.content.transform(anchor.matrix());
-    ctx.content.transform([1.0, 0.0, 0.0, 1.0, x, y]);
-    if (scale_across, scale_down) != (1.0, 1.0) {
-        ctx.content
-            .transform([scale_across, 0.0, 0.0, scale_down, 0.0, 0.0]);
-    }
-    ctx.content.transform([across, 0.0, 0.0, -down, 0.0, 0.0]);
-    ctx.content
-        .rect(0.0, 0.0, 1.0, 1.0)
-        .clip_nonzero()
-        .end_path();
-    ctx.content.x_object(Name(name.as_bytes()));
-    ctx.content.restore_state();
+    emit_image_xobject(
+        &mut ctx.content,
+        (name, gstate),
+        anchor,
+        [1.0, 0.0, 0.0, 1.0, x, y],
+        (scale_across, scale_down),
+        [across, 0.0, 0.0, -down, 0.0, 0.0],
+    );
 }
 
 fn draw_turned_image(
@@ -628,24 +643,14 @@ fn draw_turned_image(
         centre(item.x - anchor.x, item.width),
         centre(item.y - anchor.y, item.height),
     );
-    ctx.content.save_state();
-    if let Some(gs) = gstate {
-        ctx.content.set_parameters(Name(gs.as_bytes()));
-    }
-    ctx.content.transform(anchor.matrix());
-    ctx.content.transform([xx, yx, xy, yy, centre_x, centre_y]);
-    if (scale_across, scale_down) != (1.0, 1.0) {
-        ctx.content
-            .transform([scale_across, 0.0, 0.0, scale_down, 0.0, 0.0]);
-    }
-    ctx.content
-        .transform([across, 0.0, 0.0, -down, -across / 2.0, down / 2.0]);
-    ctx.content
-        .rect(0.0, 0.0, 1.0, 1.0)
-        .clip_nonzero()
-        .end_path();
-    ctx.content.x_object(Name(name.as_bytes()));
-    ctx.content.restore_state();
+    emit_image_xobject(
+        &mut ctx.content,
+        (name, gstate),
+        anchor,
+        [xx, yx, xy, yy, centre_x, centre_y],
+        (scale_across, scale_down),
+        [across, 0.0, 0.0, -down, -across / 2.0, down / 2.0],
+    );
 }
 
 /// Resolved glyph data ready for streaming into a PDF text object.

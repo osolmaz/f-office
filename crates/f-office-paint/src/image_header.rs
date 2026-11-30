@@ -145,6 +145,37 @@ pub fn png_can_be_clear(data: &[u8]) -> Option<bool> {
     Some(PNG_ALPHA_TYPES.contains(&color_type) || png_chunks(data).any(|(kind, _)| kind == TRNS))
 }
 
+/// Whether `data` holds every PNG metadata chunk before the first `IDAT` or `IEND` chunk.
+///
+/// Use this before trusting [`png_header`], [`png_palette_class`], or [`png_can_be_clear`] on a
+/// truncated prefix of a lazy PNG image: if a large chunk (such as `iCCP`) pushes `pHYs`, `PLTE`,
+/// or `tRNS` past the prefix, this returns `false` so callers fall back to loading full bytes.
+#[must_use]
+pub fn png_header_complete(data: &[u8]) -> bool {
+    let mut at = 8_usize;
+    loop {
+        let Some(length) = be32(data, at).and_then(|v| usize::try_from(v).ok()) else {
+            return false;
+        };
+        let Some(kind_end) = at.checked_add(8) else {
+            return false;
+        };
+        let Some(kind) = data.get(at + 4..kind_end) else {
+            return false;
+        };
+        if PNG_DATA.contains(&kind) {
+            return true;
+        }
+        let Some(next) = kind_end.checked_add(length).and_then(|e| e.checked_add(4)) else {
+            return false;
+        };
+        if next > data.len() {
+            return false;
+        }
+        at = next;
+    }
+}
+
 /// The chunks of the PNG file `data` after its header chunk's place and before its first data
 /// chunk, each as its type and its body, until the walk reaches the data or breaks off.
 fn png_chunks(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {

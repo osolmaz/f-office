@@ -146,7 +146,7 @@ impl Layout<'_> {
             let right_to_left = edge_steps.numbers.is_some() && rtl.get(index) == Some(&true);
             let starts = run.is_none() || visual_start(text_start, right_to_left, before);
             before = Some((right_to_left, text_start));
-            marks.tell(index, [&mut objects, &mut edge_steps.objects]);
+            marks.tell(index, &mut objects, &mut edge_steps.objects);
             // The writer starts each text object at its first glyph's exact place.
             if self.starts_object(&mut objects, &mut steps, &glyph, (starts, run.is_none())) {
                 drawn = None;
@@ -176,7 +176,7 @@ impl Layout<'_> {
                         glyph.written,
                         self.steps_extra(&glyph),
                     ),
-                    (index, from_right.place(index)),
+                    (index, from_right.place(index), marks.is_off_baseline(index)),
                     run.as_mut(),
                 )
                 .unwrap_or(pdf_steps.at);
@@ -263,10 +263,11 @@ impl Layout<'_> {
     }
 
     /// What the device steps in whole dots on its own after `glyph`: the character spacing that
-    /// the glyph carries, and the pair kerning of a kerned run that steps so
-    /// ([`crate::text::Shaper::kerning_on_its_own`]).
+    /// the glyph carries, the pair kerning of a kerned run that steps so
+    /// ([`crate::text::Shaper::kerning_on_its_own`]), and any East Asian auto-space stepped on its
+    /// own (`EastAsianAutoSpace::AverageWidthHalf`).
     fn steps_extra(&self, glyph: &crate::text::Glyph) -> Length {
-        glyph.spacing + self.shaper.kerning_on_its_own(glyph)
+        glyph.spacing + self.shaper.kerning_on_its_own(glyph) + glyph.auto_space
     }
 
     /// The width of `glyphs` on the device when each lies one step after the glyph before and
@@ -2174,7 +2175,7 @@ impl EdgeGlyphs {
         device: &Device,
         (x, advance, size, stretch): (Length, Length, Length, Length),
         (ch, glyph_side, starts, written, spacing): (char, FontSide, bool, Option<u16>, Length),
-        (index, from_right): (usize, Option<Length>),
+        (index, from_right, per_glyph): (usize, Option<Length>, bool),
         run: Option<&mut RunBuilder>,
     ) -> Option<Length> {
         let last = self.last_glyph.take();
@@ -2210,6 +2211,9 @@ impl EdgeGlyphs {
             starts,
         ) {
             self.finish(run);
+        }
+        if per_glyph {
+            self.object.set_per_glyph();
         }
         self.object.push_at(place, advance, (size, drawn), written);
         Some(place)
@@ -2381,19 +2385,23 @@ struct ObjectMarks {
 }
 
 impl ObjectMarks {
-    /// Tells both counts of text objects, `objects`, what the marks say of the piece `index`:
-    /// that the object before it is full ([`grid::TextObjects::fill`]), and that it is an object
-    /// of its own ([`grid::TextObjects::alone_off_baseline`]).
-    fn tell(&self, index: usize, objects: [&mut grid::TextObjects; 2]) {
-        let full = self.full.get(index) == Some(&true);
-        let off_baseline = self.off_baseline.get(index) == Some(&true);
-        for counted in objects {
-            if full {
-                counted.fill();
-            }
-            if off_baseline {
-                counted.alone_off_baseline();
-            }
+    /// Whether piece `index` lies in an off-baseline right-to-left text object drawn with
+    /// relative `TD` moves from its single `Tm` start (`TextObject::set_per_glyph`).
+    fn is_off_baseline(&self, index: usize) -> bool {
+        self.off_baseline.get(index) == Some(&true)
+    }
+
+    /// Tells the trace's object tracker (`trace`) and the line's object tracker (`drawn`) what
+    /// the marks say of piece `index`: both learn when the object before it is full
+    /// ([`grid::TextObjects::fill`]), and `trace` records each glyph of an off-baseline
+    /// right-to-left object as its own `TD` start ([`grid::TextObjects::alone_off_baseline`]).
+    fn tell(&self, index: usize, trace: &mut grid::TextObjects, drawn: &mut grid::TextObjects) {
+        if self.full.get(index) == Some(&true) {
+            trace.fill();
+            drawn.fill();
+        }
+        if self.is_off_baseline(index) {
+            trace.alone_off_baseline();
         }
     }
 }
@@ -2456,7 +2464,10 @@ fn off_baseline_marks(pieces: &[ObjectPiece], full_starts: &[bool]) -> Vec<bool>
                 objects.restart();
                 continue;
             }
-            ObjectPiece::Part { in_rtl, .. } if in_rtl || face.is_some() => continue,
+            ObjectPiece::Part { in_rtl, glyph } if in_rtl || face.is_some() => {
+                off |= glyph.off;
+                continue;
+            }
             ObjectPiece::Glyph(glyph) | ObjectPiece::Part { glyph, .. } => glyph,
         };
         if face.is_some_and(|open| open != glyph.face) {
@@ -2864,14 +2875,8 @@ mod tests {
         );
     }
 
-    /// Each drawn glyph records the place that the device's steps start from, the spaces that
-    /// the line places between it and the drawn glyph before, and where the steps started again
-    /// among them, which a trace prints.
-    #[test]
-    fn records_the_place_of_each_drawn_glyph_and_the_spaces_before_it() {
-        use crate::layout::StepsStart;
-        use crate::lines::Step;
-        let glyph = |ch| crate::text::Glyph {
+    fn test_glyph(ch: char) -> crate::text::Glyph {
+        crate::text::Glyph {
             face: FaceIndex::nth(0),
             ch,
             id: 1,
@@ -2879,6 +2884,7 @@ mod tests {
             offset: (Length::ZERO, Length::ZERO),
             spacing: Length::ZERO,
             kerning: Length::ZERO,
+            auto_space: Length::ZERO,
             counted: Length::ZERO,
             written: None,
             part: false,
@@ -2890,10 +2896,19 @@ mod tests {
             side: crate::text::FontSide::Open,
             place: crate::text::TextPlace::default(),
             sizing: crate::text::LineSizing::ByFace,
-        };
+        }
+    }
+
+    /// Each drawn glyph records the place that the device's steps start from, the spaces that
+    /// the line places between it and the drawn glyph before, and where the steps started again
+    /// among them, which a trace prints.
+    #[test]
+    fn records_the_place_of_each_drawn_glyph_and_the_spaces_before_it() {
+        use crate::layout::StepsStart;
+        use crate::lines::Step;
         let mut steps = super::Steps::default();
         for (x, ch) in (0..).step_by(100).zip(['a', ' ', ' ', 'b', ' ', 'c']) {
-            let glyph = glyph(ch);
+            let glyph = test_glyph(ch);
             let placed = Placed {
                 piece: Piece::Glyph(glyph),
                 x: Length::ZERO,
@@ -2940,27 +2955,8 @@ mod tests {
     #[test]
     fn records_each_character_of_a_leader_and_leaves_the_glyph_after_it_its_step() {
         use crate::lines::Step;
-        let glyph = crate::text::Glyph {
-            face: FaceIndex::nth(0),
-            ch: 'a',
-            id: 1,
-            advance: Length::from_units(100),
-            offset: (Length::ZERO, Length::ZERO),
-            spacing: Length::ZERO,
-            kerning: Length::ZERO,
-            counted: Length::ZERO,
-            written: None,
-            part: false,
-            label: false,
-            space: SpaceKind::Free,
-            starts_run: false,
-            left_out_before: crate::text::LeftOutBefore::Nothing,
-            direction: crate::text::RunDirection::default(),
-            side: crate::text::FontSide::Open,
-            place: crate::text::TextPlace::default(),
-            sizing: crate::text::LineSizing::ByFace,
-        };
-        let space = crate::text::Glyph { ch: ' ', ..glyph };
+        let glyph = test_glyph('a');
+        let space = test_glyph(' ');
         let mut steps = super::Steps::default();
         steps.piece(
             &Placed {

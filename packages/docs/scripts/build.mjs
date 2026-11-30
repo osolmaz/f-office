@@ -20,11 +20,11 @@ for (const name of ["LICENSE", "NOTICE"]) {
 
 const tscCandidates = [
   path.join(pkgDir, "node_modules", ".bin", "tsc"),
-  path.join(repoDir, "packages", "js", "node_modules", ".bin", "tsc"),
+  path.join(repoDir, "packages", "core", "node_modules", ".bin", "tsc"),
 ];
 const tscBin = tscCandidates.find((p) => existsSync(p)) ?? "tsc";
 
-console.log("Compiling @f-office/viewer TypeScript...");
+console.log("Compiling @f-office/docs TypeScript...");
 execFileSync(tscBin, ["-p", path.join(pkgDir, "tsconfig.json")], {
   cwd: pkgDir,
   stdio: "inherit",

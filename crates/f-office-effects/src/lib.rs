@@ -118,7 +118,7 @@ pub struct ColoredLayer {
     pub outline: Outline,
     /// Its RGB color.
     pub color: [u8; 3],
-    /// Its opacity as a share of [`WHOLE`].
+    /// Its opacity as a share of `WHOLE`.
     pub opacity: Share,
 }
 
@@ -132,7 +132,7 @@ pub enum ReflectionContent {
         format: MaskFormat,
         /// The encoded raster image bytes.
         data: Vec<u8>,
-        /// Crop fractions `[left, top, right, bottom]` in [`WHOLE`] units.
+        /// Crop fractions `[left, top, right, bottom]` in `WHOLE` units.
         crop: [i32; 4],
         /// Optional solid border drawn around the picture box.
         border: Option<SoftEdgeBorder>,

@@ -1073,3 +1073,50 @@ fn a_ligature_of_right_to_left_text_writes_the_letters_of_its_group_in_their_ord
         );
     }
 }
+
+#[test]
+fn east_asian_auto_space_uses_average_width_half_for_non_east_asian_faces() {
+    use crate::layout::decisions::east_asian_auto_space;
+    use crate::quirks::EastAsianAutoSpace;
+    let size = Length::from_points(12).unwrap();
+    let mut metrics = crate::FaceMetrics {
+        units_per_em: 2048,
+        average_width: 821,
+        east_asian: false,
+        ..crate::FaceMetrics::default()
+    };
+    let quarter = size.div_toward_zero(4);
+    let expected_latin =
+        Length::from_units(f_office_units::div_round(821 * size.units(), 2048)).div_toward_zero(2);
+
+    let base = crate::profile::Profile::base();
+    let default_quirks = base.with_variant(EastAsianAutoSpace::QuarterEm).quirks();
+    let q = east_asian_auto_space(&default_quirks, size, &metrics, false);
+    assert_eq!((q.advance, q.extra), (quarter, Length::ZERO));
+
+    let win_quirks = base
+        .with_variant(EastAsianAutoSpace::AverageWidthHalf)
+        .quirks();
+    let latin = east_asian_auto_space(&win_quirks, size, &metrics, false);
+    assert_eq!(
+        (latin.advance, latin.extra),
+        (expected_latin, expected_latin)
+    );
+
+    // With w:balanceSingleByteDoubleByteWidth set, non-East-Asian faces also take 1/4 em.
+    let balanced = east_asian_auto_space(&win_quirks, size, &metrics, true);
+    assert_eq!((balanced.advance, balanced.extra), (quarter, quarter));
+
+    // East Asian faces (e.g. Microsoft YaHei with average_width=987) still take 1/4 em, stepped
+    // in whole dots on its own.
+    metrics.east_asian = true;
+    metrics.average_width = 987;
+    let ea = east_asian_auto_space(&win_quirks, size, &metrics, false);
+    assert_eq!((ea.advance, ea.extra), (quarter, quarter));
+
+    // Non-East-Asian face with missing average_width falls back to 1/4 em.
+    metrics.east_asian = false;
+    metrics.average_width = 0;
+    let fallback = east_asian_auto_space(&win_quirks, size, &metrics, false);
+    assert_eq!((fallback.advance, fallback.extra), (quarter, quarter));
+}

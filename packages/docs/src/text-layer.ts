@@ -1,4 +1,4 @@
-import type { TextRun } from "@f-office/wasm";
+import type { TextRun } from "@f-office/core";
 
 /**
  * Renders an invisible, selectable DOM text layer matching `runs` over a rendered page canvas.

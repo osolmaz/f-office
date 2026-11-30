@@ -31,7 +31,7 @@ pub(crate) fn line(points: &[Point], half: f64) -> Option<Vec<PathCommand>> {
 }
 
 /// The outlines of a dashed line through `points`, `half` thick on each side, using `pattern` in
-/// display list units and `cap` for dash ends; falls back to solid [`line`] when the pattern
+/// display list units and `cap` for dash ends; falls back to solid [`line()`] when the pattern
 /// exceeds [`MAX_DASHES`] or has no positive period.
 pub(crate) fn dashed_line(
     points: &[Point],

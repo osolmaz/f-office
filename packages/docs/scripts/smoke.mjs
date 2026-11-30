@@ -9,18 +9,23 @@ const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(scriptsDir, "..");
 const repoDir = path.resolve(pkgDir, "..", "..");
 
-// Link workspace @f-office/wasm into packages/viewer/node_modules for local ESM resolution.
+// Link workspace @f-office/core into packages/docs/node_modules for local ESM resolution.
 const scopeDir = path.join(pkgDir, "node_modules", "@f-office");
-const wasmLink = path.join(scopeDir, "wasm");
-if (!existsSync(wasmLink)) {
+const coreLink = path.join(scopeDir, "core");
+if (!existsSync(coreLink)) {
   mkdirSync(scopeDir, { recursive: true });
-  symlinkSync(path.join(repoDir, "packages", "js"), wasmLink, "dir");
+  symlinkSync(path.join(repoDir, "packages", "core"), coreLink, "dir");
 }
 
-const viewerMod = await import(path.join(pkgDir, "dist", "index.js"));
-const wasmMod = await import(path.join(repoDir, "packages", "js", "dist", "index.js"));
+const docsMod = await import(path.join(pkgDir, "dist", "index.js"));
+const coreMod = await import(path.join(repoDir, "packages", "core", "dist", "index.js"));
 
 const {
+  FOfficeDocs,
+  createFOfficeDocs,
+  DOCS_TAG_NAME,
+  FOfficeDocsElement,
+  defineFOfficeDocsElement,
   computePageLayout,
   computeFitZoom,
   computeVisiblePages,
@@ -29,7 +34,13 @@ const {
   LruTileCache,
   FontCache,
   openWithOnDemandFonts,
-} = viewerMod;
+} = docsMod;
+
+assert.equal(DOCS_TAG_NAME, "f-office-docs");
+assert.equal(typeof FOfficeDocs, "function");
+assert.equal(typeof createFOfficeDocs, "function");
+assert.equal(typeof FOfficeDocsElement, "function");
+assert.equal(typeof defineFOfficeDocsElement, "function");
 
 // 1. Virtualized layout, fit zoom, binary-search visible page window, and tiled regions.
 const pageSizes = Array.from({ length: 100 }, () => ({ width: 612, height: 792 }));
@@ -80,7 +91,7 @@ assert.equal(lru.size, 2);
 lru.clear();
 assert.equal(lru.size, 0);
 
-// 3. End-to-end on-demand font loading + worker replay using real @f-office/wasm.
+// 3. End-to-end on-demand font loading + worker replay using real @f-office/core.
 function crc32(buf) {
   let c = 0xffffffff;
   for (const byte of buf) {
@@ -151,20 +162,20 @@ const sampleDocx = makeZip([
   ],
 ]);
 
-await wasmMod.init();
+await coreMod.init();
 const carlitoBytes = new Uint8Array(
   readFileSync(path.join(repoDir, "tests", "fonts", "Carlito-Regular.ttf")),
 );
 
-// In-process mock of WorkerRendererClient backed by real @f-office/wasm.
+// In-process mock of WorkerRendererClient backed by real @f-office/core.
 function makeLocalClient() {
-  const renderer = new wasmMod.Renderer();
+  const renderer = new coreMod.Renderer();
   const docs = new Map();
   let nextId = 1;
   return {
     async init() {},
-    async targets() { return wasmMod.Renderer.targets(); },
-    async fontsNeeded(docx, target) { return wasmMod.Renderer.fontsNeeded(docx, target); },
+    async targets() { return coreMod.Renderer.targets(); },
+    async fontsNeeded(docx, target) { return coreMod.Renderer.fontsNeeded(docx, target); },
     async fontsNeededFile() { return []; },
     async fontsNeededOpfs() { return []; },
     async addFont(data) { return renderer.addFont(data); },
@@ -201,7 +212,7 @@ function makeLocalClient() {
       return new Blob(chunks, { type: "application/pdf" });
     },
     async textRuns(id, p) { return docs.get(id).textRuns(p); },
-    async memoryBytes() { return wasmMod.wasmMemoryBytes(); },
+    async memoryBytes() { return coreMod.wasmMemoryBytes(); },
     async closeDocx(id) { docs.get(id)?.free(); docs.delete(id); },
     async dispose() {
       for (const d of docs.values()) d.free();
@@ -257,4 +268,4 @@ try {
   await client.dispose();
 }
 
-console.log("@f-office/viewer Node smoke test passed.");
+console.log("@f-office/docs Node smoke test passed.");

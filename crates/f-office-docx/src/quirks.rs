@@ -2118,23 +2118,25 @@ pub enum UnderlinedObjectRoom {
 }
 quirk!(UnderlinedObjectRoom: None, FontDescent);
 
-/// Which single line automatic multiple spacing above single spacing scales on a line that holds
-/// an inline object alone and taller than its font line: the paragraph mark's, which sizes such a
-/// line, or the object run's own. They differ when the object's run is in another font or size
-/// than the mark, as a logo run in a styled title, and then the part of the spacing above single
-/// spacing, which comes below the object, differs and shifts the body below it.
+/// Which single line sizes an inline object's line and scales automatic multiple spacing above
+/// single spacing on a line with inline objects: the paragraph mark's (or text's alone), or the
+/// inline objects' own runs. They differ when an inline object's run is in another font or size
+/// than the paragraph mark or surrounding text — as a logo run in a styled title, a wrapped
+/// inline rule under a larger heading mark, or a short object in a larger run beside smaller text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectLineMultiple {
-    /// The paragraph mark's single line, which sizes the line. This is F-Office's layout before
-    /// the rule.
+    /// The paragraph mark's single line sizes object-alone lines and scales multiple spacing
+    /// below tall objects alone; an inline object's run does not expand a text line. This is
+    /// F-Office's layout before the rule and matches Word in compatibility modes 14 and below.
     ///
     /// - class: undocumented
     /// - status: derived
     Mark,
-    /// The object run's own single line (its face's ascent plus descent at the run's font and
-    /// size). Where the run's font matches the mark's, this is the same as the mark's line and
-    /// changes nothing. A single-spaced line, a line that holds text and a short object keep
-    /// their room.
+    /// From compatibility mode 15, the inline objects' own run faces size object-alone lines
+    /// (replacing the paragraph mark or line break), scale multiple spacing above single spacing
+    /// below tall objects alone, and expand a text line's single line when an object run's single
+    /// line exceeds the text's while keeping the text's descent below the baseline. Where the
+    /// object run matches the mark or is no taller than the text, nothing changes.
     ///
     /// - class: undocumented
     /// - status: measured
@@ -4400,6 +4402,27 @@ pub enum WrittenSpacing {
     PrintedDigits,
 }
 quirk!(WrittenSpacing: AsCounted, PrintedDigits);
+
+/// How much space `w:autoSpaceDE` and `w:autoSpaceDN` add between an East Asian character and an
+/// adjacent Latin letter or digit, and whether the layout device steps that space in whole dots on
+/// its own (`layout::measure::auto_space`, `layout::line::draw::steps_extra`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EastAsianAutoSpace {
+    /// A quarter em of the first glyph's face for every face, summed into the glyph's advance.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    QuarterEm,
+    /// A quarter em for an East Asian face or when `w:balanceSingleByteDoubleByteWidth` is set,
+    /// and half of `OS/2` `xAvgCharWidth` scaled to the font size for an unbalanced non-East-Asian
+    /// face, stepped in whole dots on its own by the layout device.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    AverageWidthHalf,
+}
+quirk!(EastAsianAutoSpace: QuarterEm, AverageWidthHalf);
 
 /// How a target draws the glyphs of a run with a character scale (`w:w`), which it lays out
 /// with advances of the scale (`text::look::scale`) on every target (`grid::Device::glyph_turn`).
@@ -6691,6 +6714,8 @@ pub struct Quirks {
     pub(crate) written_spacing: WrittenSpacing,
     /// See [`ScaledGlyphs`].
     pub(crate) scaled_glyphs: ScaledGlyphs,
+    /// See [`EastAsianAutoSpace`].
+    pub(crate) east_asian_auto_space: EastAsianAutoSpace,
     /// See [`NoneBorders`].
     pub(crate) none_borders: NoneBorders,
     /// See [`BorderWidthUnit`].
@@ -6876,7 +6901,7 @@ pub struct Quirks {
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 271] = [
+pub const NAMES: [&str; 272] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -7057,6 +7082,7 @@ pub const NAMES: [&str; 271] = [
     WriterSpacing::NAME,
     WrittenSpacing::NAME,
     ScaledGlyphs::NAME,
+    EastAsianAutoSpace::NAME,
     NoneBorders::NAME,
     BorderWidthUnit::NAME,
     SectionEndBorders::NAME,
@@ -7373,6 +7399,7 @@ impl Quirks {
             writer_spacing: one(variant)?,
             written_spacing: one(variant)?,
             scaled_glyphs: one(variant)?,
+            east_asian_auto_space: one(variant)?,
             none_borders: one(variant)?,
             border_width_unit: one(variant)?,
             section_end_borders: one(variant)?,
@@ -7657,6 +7684,7 @@ impl Quirks {
             chosen(self.writer_spacing),
             chosen(self.written_spacing),
             chosen(self.scaled_glyphs),
+            chosen(self.east_asian_auto_space),
             chosen(self.none_borders),
             chosen(self.border_width_unit),
             chosen(self.section_end_borders),

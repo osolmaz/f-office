@@ -241,7 +241,8 @@ impl Layout<'_> {
             paragraph,
         );
         let (x, y) = self.in_cell(drawing, (x, y), size.width);
-        let y = self.below_top_margin(drawing, y, vertical.text.0);
+        let x = self.within_page_width(drawing, x, size, s.width);
+        let y = self.below_top_margin(drawing, y, size, (vertical.text.0, paragraph));
         self.lower_cell_floor(drawing, y + size.height, cell_top.is_some());
         // A drawing placed from the page or its margins lies where it lies whatever the text
         // before its anchor does, so a later pass keeps that text out of its wrap too.
@@ -460,17 +461,66 @@ impl Layout<'_> {
         (frame, area.notes)
     }
 
-    /// The top of a drawing at `y`, which from Word 2013 stops at the top margin `margin` when
-    /// the drawing lies in the body, text wraps around it and it is placed from its paragraph.
-    fn below_top_margin(&self, drawing: &Floating, y: Length, margin: Length) -> Length {
+    /// The left edge of a drawing at `x` with `size`, clamped inside `page_width` (including its
+    /// `wp:effectExtent`) when the drawing lies in the body and text wraps around it. A shape
+    /// turned by a quarter turn clamps its turned visual width rather than its unrotated extent.
+    fn within_page_width(
+        &self,
+        drawing: &Floating,
+        x: Length,
+        size: Size,
+        page_width: Length,
+    ) -> Length {
+        let wraps = drawing.wrap.is_some();
+        let body = self.page.is_none() && self.column.cell.is_none();
+        if !wraps || !body {
+            return x;
+        }
+        let Some((vis_width, _)) = visual_size(drawing, size) else {
+            return x;
+        };
+        let eff = drawing.effect;
+        let offset = (size.width - vis_width).div_toward_zero(2);
+        let vis_left = x + offset;
+        let clamped = vis_left
+            .min(page_width - vis_width - eff.right)
+            .max(eff.left);
+        clamped - offset
+    }
+
+    /// The top of a drawing at `y` with `size`, which from Word 2013 stays between the top margin
+    /// `margin` and the bottom of the body area (above any tall footer), including its
+    /// `wp:effectExtent`, when the drawing lies in the body, text wraps around it and it is placed
+    /// from its paragraph. Bottom clamping only applies when the clamped top remains at or below
+    /// `paragraph` (otherwise Word moves the anchor paragraph to the next page instead of pulling
+    /// the box above its anchor).
+    fn below_top_margin(
+        &self,
+        drawing: &Floating,
+        y: Length,
+        size: Size,
+        (margin, paragraph): (Length, Length),
+    ) -> Length {
         let wraps = drawing.wrap.is_some();
         let modern = self.settings.mode_rules.keeps_drawings_below_top_margin();
         let body = self.page.is_none() && self.column.cell.is_none();
-        if wraps && modern && body && drawing.v.from.follows_text() {
-            y.max(margin)
-        } else {
-            y
+        if !wraps || !modern || !body || !drawing.v.from.follows_text() {
+            return y;
         }
+        let eff = drawing.effect;
+        let floor = margin + eff.top;
+        let Some((_, vis_height)) = visual_size(drawing, size) else {
+            return y.max(floor);
+        };
+        let offset = (size.height - vis_height).div_toward_zero(2);
+        let vis_top = y + offset;
+        let ceiling = self.body_bottom_of(self.output.pages.len()) - vis_height - eff.bottom;
+        let bottom_clamped = if ceiling >= paragraph {
+            vis_top.min(ceiling)
+        } else {
+            vis_top
+        };
+        bottom_clamped.max(floor) - offset
     }
 
     /// The horizontal position of a drawing and the areas that it counts from. A drawing
@@ -1843,6 +1893,25 @@ const fn mirrored(rect: Edges<Length>, [across, down]: [bool; 2]) -> Edges<Lengt
         top,
         right,
         bottom,
+    }
+}
+
+/// The visual `(width, height)` of `drawing` of `size` after whole quarter turns, or `None` when
+/// the drawing is rotated by an arbitrary non-quarter angle.
+fn visual_size(drawing: &Floating, size: Size) -> Option<(Length, Length)> {
+    if drawing.text_path.as_ref().is_some_and(|t| t.rotation != 0)
+        || drawing.picture.as_ref().is_some_and(|p| p.turn.is_some())
+    {
+        return None;
+    }
+    let Some(look) = &drawing.look else {
+        return Some((size.width, size.height));
+    };
+    let quarters = look.quarter_turns()?;
+    if quarters % 2 != 0 {
+        Some((size.height, size.width))
+    } else {
+        Some((size.width, size.height))
     }
 }
 

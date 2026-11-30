@@ -163,4 +163,4 @@ try {
   renderer.free();
 }
 
-console.log(`@f-office/wasm Node smoke test passed (wasmMemoryBytes=${wasmMemoryBytes()}).`);
+console.log(`@f-office/core Node smoke test passed (wasmMemoryBytes=${wasmMemoryBytes()}).`);

@@ -1,8 +1,8 @@
-export { createDocxViewer } from "./viewer.js";
+export { createFOfficeDocs, FOfficeDocs } from "./docs.js";
 export {
-  defineViewerElement,
-  FOfficeViewerElement,
-  VIEWER_TAG_NAME,
+  defineFOfficeDocsElement,
+  DOCS_TAG_NAME,
+  FOfficeDocsElement,
 } from "./element.js";
 export {
   FontCache,
@@ -24,9 +24,8 @@ export {
 } from "./layout.js";
 export { mountTextLayer } from "./text-layer.js";
 export type {
-  DocxViewer,
+  DocsOptions,
+  DocsSource,
   LoadedDocumentInfo,
-  ViewerOptions,
-  ViewerSource,
   ZoomSetting,
 } from "./types.js";

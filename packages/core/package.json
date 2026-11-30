@@ -1,24 +1,24 @@
 {
-  "name": "@f-office/viewer",
+  "name": "@f-office/core",
   "version": "0.2.0",
-  "description": "Drop-in browser DOCX viewer component with tiled viewport scrolling, zoom, worker recycling, and on-demand font loading built on @f-office/wasm.",
+  "description": "Headless F-Office document engine for browsers and Node.js: lay out, render, and export DOCX documents with Microsoft Word pagination.",
   "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,
   "repository": {
     "type": "git",
     "url": "git+https://github.com/osolmaz/f-office.git",
-    "directory": "packages/viewer"
+    "directory": "packages/core"
   },
   "homepage": "https://f-office.org",
   "bugs": "https://github.com/osolmaz/f-office/issues",
   "keywords": [
     "docx",
-    "viewer",
     "word",
     "pdf",
-    "web-component",
+    "render",
     "wasm",
+    "webassembly",
     "office"
   ],
   "engines": {
@@ -29,10 +29,11 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./element": {
-      "types": "./dist/element.d.ts",
-      "default": "./dist/element.js"
-    }
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "default": "./dist/worker.js"
+    },
+    "./wasm": "./dist/wasm/f_office_wasm_bg.wasm"
   },
   "files": [
     "dist",
@@ -40,17 +41,6 @@
     "LICENSE",
     "NOTICE"
   ],
-  "dependencies": {
-    "@f-office/wasm": "^0.2.0"
-  },
-  "peerDependencies": {
-    "@compatifont/fonts": ">=0.1.0"
-  },
-  "peerDependenciesMeta": {
-    "@compatifont/fonts": {
-      "optional": true
-    }
-  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "node scripts/smoke.mjs",

@@ -1,24 +1,25 @@
 {
-  "name": "@f-office/wasm",
+  "name": "@f-office/docs",
   "version": "0.2.0",
-  "description": "Render and convert DOCX documents to pixels and PDF with Microsoft Word layout in browsers and Node.js.",
+  "description": "Drop-in F-Office Docs browser component (<f-office-docs>) with tiled viewport scrolling, zoom, worker recycling, and on-demand font loading built on @f-office/core.",
   "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,
   "repository": {
     "type": "git",
     "url": "git+https://github.com/osolmaz/f-office.git",
-    "directory": "packages/js"
+    "directory": "packages/docs"
   },
   "homepage": "https://f-office.org",
   "bugs": "https://github.com/osolmaz/f-office/issues",
   "keywords": [
     "docx",
+    "docs",
     "word",
+    "editor",
+    "viewer",
     "pdf",
-    "render",
-    "wasm",
-    "webassembly",
+    "web-component",
     "office"
   ],
   "engines": {
@@ -29,11 +30,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./worker": {
-      "types": "./dist/worker.d.ts",
-      "default": "./dist/worker.js"
-    },
-    "./wasm": "./dist/wasm/f_office_wasm_bg.wasm"
+    "./element": {
+      "types": "./dist/element.d.ts",
+      "default": "./dist/element.js"
+    }
   },
   "files": [
     "dist",
@@ -41,6 +41,17 @@
     "LICENSE",
     "NOTICE"
   ],
+  "dependencies": {
+    "@f-office/core": "^0.2.0"
+  },
+  "peerDependencies": {
+    "@compatifont/fonts": ">=0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@compatifont/fonts": {
+      "optional": true
+    }
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "node scripts/smoke.mjs",

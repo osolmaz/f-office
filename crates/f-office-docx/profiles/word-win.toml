@@ -976,6 +976,11 @@ value = "PrintedDigits"
 [quirks.ScaledGlyphs]
 value = "AverageWidthDots"
 
+# East Asian auto-space (w:autoSpaceDE / w:autoSpaceDN) uses half of OS/2 xAvgCharWidth for
+# non-East-Asian faces and 1/4 em for East Asian faces, stepped in whole dots on its own.
+[quirks.EastAsianAutoSpace]
+value = "AverageWidthHalf"
+
 # The glyphs of a run with a character scale lie on the dots of their running sum at the run's
 # nominal size, rounded down, from the run's first glyph.
 [quirks.ScaledSteps]

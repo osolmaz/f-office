@@ -1233,6 +1233,10 @@ pub struct TextObject {
     /// Whether the glyphs keep their places on the device from the written start, without
     /// adjustments ([`Device::device_places`]).
     device_places: bool,
+    /// Whether the current object is drawn glyph by glyph with `TD` moves from its single `Tm`
+    /// start (`VerticalPlacements::WholeDots`), keeping its glyphs' places on the device from the
+    /// first glyph's written start without re-applying the writer's page offset or adjustments.
+    per_glyph: bool,
     /// Which count the writer rounds to an adjustment, and with `TwoSums` which decides every
     /// step.
     adjustments: crate::quirks::WriterAdjustments,
@@ -1326,6 +1330,13 @@ impl TextObject {
         self.size = drawn;
     }
 
+    /// Marks the current text object as drawn glyph by glyph with relative `TD` moves from its
+    /// first glyph's written start (`VerticalPlacements::WholeDots`); reset when [`Self::draw`]
+    /// finishes the object.
+    pub(crate) fn set_per_glyph(&mut self) {
+        self.per_glyph = true;
+    }
+
     /// Whether the object holds no glyph.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -1342,10 +1353,13 @@ impl TextObject {
             .into_iter()
             .map(|(place, width)| (place.units(), width))
             .collect();
-        self.writer_places(&glyphs)
+        let drawn = self
+            .writer_places(&glyphs)
             .into_iter()
             .map(|exact| Length::from_units(div_round(exact, THOUSANDTHS)))
-            .collect()
+            .collect();
+        self.per_glyph = false;
+        drawn
     }
 
     /// Where the writer writes the start of an object whose first glyph lies at `place` across
@@ -1378,7 +1392,7 @@ impl TextObject {
                 .map(|&(place, _)| place * THOUSANDTHS)
                 .collect();
         }
-        if self.device_places {
+        if self.device_places || self.per_glyph {
             return glyphs
                 .iter()
                 .map(|&(place, _)| start + (place - first) * THOUSANDTHS)
@@ -3632,5 +3646,37 @@ mod tests {
             ),
             whole + effect
         );
+    }
+
+    #[test]
+    fn per_glyph_text_object_keeps_first_start_offset_and_resets_after_draw() {
+        let device = Device::per_inch(600).unwrap();
+        let page_width = Length::from_points(612).unwrap();
+        let offset = f_office_paint::Offset::Share {
+            share: 200,
+            bias: 0,
+            step: 610,
+        };
+        let size = Length::from_points(12).unwrap();
+        let first = device.dots(1706); // ~204.72 pt
+        let second = device.dots(3760); // ~451.20 pt (crosses writer offset steps)
+        let advance = Length::from_points(6).unwrap();
+
+        let mut obj = super::TextObject::starting(offset, page_width);
+        obj.set_per_glyph();
+        obj.push_at(first, advance, (size, size), None);
+        obj.push_at(second, advance, (size, size), None);
+        let drawn = obj.draw();
+        let start = obj.written_start_of(first);
+        assert_eq!(drawn, vec![start, start + (second - first)]);
+        // Confirm the second glyph would have received a different start offset on its own.
+        assert_ne!(obj.written_start_of(second), start + (second - first));
+
+        // A second object after draw() resets per_glyph and uses normal writer adjustments.
+        obj.push_at(first, advance, (size, size), None);
+        obj.push_at(first + device.dots(50), advance, (size, size), None);
+        let normal = obj.draw();
+        assert_eq!(normal.len(), 2);
+        assert_eq!(normal[0], start);
     }
 }

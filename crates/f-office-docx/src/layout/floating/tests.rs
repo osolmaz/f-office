@@ -1011,3 +1011,44 @@ fn a_line_of_multiple_spacing_meets_an_outline_over_its_single_line() {
         [du(1440), 0]
     );
 }
+
+#[test]
+fn clamps_wrapped_body_drawings_to_page_width_and_mode_15_body_bottom() {
+    let pt = |n: i64| n * 12_700;
+    let place_box = |mode: Option<u32>, across: (&str, i64), down: (&str, i64), w: i64, wrap| {
+        let shape = AnchoredShape {
+            across: (across.0, pt(across.1)),
+            down: (down.0, pt(down.1)),
+            size: (pt(w), pt(60)),
+            wrap,
+            outline: None,
+            text: Some(ShapeText {
+                blocks: "<w:p><w:r><w:t>B</w:t></w:r></w:p>",
+                body: r#"<wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/>"#,
+            }),
+        };
+        let body = format!(
+            "<w:p><w:r>{}</w:r><w:r><w:t>x</w:t></w:r></w:p>",
+            shape.drawing()
+        );
+        let pass = pass_with(&body, (NORMAL, mode), None, Numbering::default(), on_base());
+        let (_, x, y) = find(&pass.list, 'B');
+        (x, y)
+    };
+    let square = r#"<wp:wrapSquare wrapText="bothSides"/>"#;
+    let none = "<wp:wrapNone/>";
+    // Default page is Letter (612x792 pt) with 72 pt margins (body y = 72..720).
+    // Mode 15 wrapped paragraph-relative box overflowing bottom (72 + 650 + 60 = 782 > 720)
+    // clamps up by 62 pt compared to mode 14 and wrapNone.
+    let (x15, y15) = place_box(Some(15), ("column", 0), ("paragraph", 650), 200, square);
+    let (_, y14) = place_box(Some(14), ("column", 0), ("paragraph", 650), 200, square);
+    let (_, y_none) = place_box(Some(15), ("column", 0), ("paragraph", 650), 200, none);
+    assert_eq!(y14, y_none);
+    assert!((y14 - y15 - du(62 * 20)).abs() <= 2, "y14={y14} y15={y15}");
+    // Wrapped box wider than the page (700 > 612) clamps to x = 0 (72 pt left of column).
+    let (x_wide, _) = place_box(Some(15), ("column", 0), ("paragraph", 20), 700, square);
+    let (x_wide_none, _) = place_box(Some(15), ("column", 0), ("paragraph", 20), 700, none);
+    assert_eq!(x_wide_none, x15);
+    assert_eq!(x_wide, 0);
+    assert_eq!(x15, Length::from_points(72).unwrap().units());
+}

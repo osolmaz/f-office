@@ -27,7 +27,7 @@ use crate::props::{
 };
 use crate::styles::Justification;
 use crate::tabs::Tabs;
-use crate::text::{Face, FaceIndex, SpaceKind};
+use crate::text::{FaceIndex, SpaceKind};
 use crate::warnings::Feature;
 
 use super::decisions::{self, RevisionReading};
@@ -961,13 +961,14 @@ impl Layout<'_> {
                 }
                 _ => false,
             };
-            let size = self
-                .shaper
-                .faces()
-                .get(a.face)
-                .map_or(Length::ZERO, |f| f.size);
+            let balanced =
+                self.settings.full_width_spacing == crate::styles::FullWidthSpacing::Twice;
+            let space = self.shaper.faces().get(a.face).map_or_default(|f| {
+                decisions::east_asian_auto_space(&self.context.quirks, f.size, &f.metrics, balanced)
+            });
             if let (true, Some(Piece::Glyph(a))) = (spaced, pieces.get_mut(index - 1)) {
-                a.advance += size.div_toward_zero(params::EAST_ASIAN_SPACING_PARTS);
+                a.advance += space.advance;
+                a.auto_space += space.extra;
             }
         }
     }
@@ -1180,7 +1181,7 @@ impl Layout<'_> {
                     picture: Some(self.output.pictures.len() - 1),
                     drawing: None,
                     underlined: false,
-                    run_line: Length::ZERO,
+                    run_face: None,
                 });
                 width
             } else {
@@ -1221,7 +1222,7 @@ impl Layout<'_> {
                 picture: None,
                 drawing: None,
                 underlined: false,
-                run_line: Length::ZERO,
+                run_face: None,
             }),
         }
     }
@@ -1566,15 +1567,20 @@ impl Layout<'_> {
             .is_some_and(|face| face.lines.under != Underline::None)
     }
 
-    /// The single line of an inline object's run (`props`): its face's ascent plus descent at the
-    /// run's font and size. On a multiple-spaced line that holds the object alone and taller than
-    /// its font line, Word scales the part of the spacing above single spacing by this line, not
-    /// the paragraph mark's (`ObjectLineMultiple`). Zero where the run has no face.
-    fn object_run_line(&mut self, props: &RunProps) -> Length {
-        self.shaper
-            .face(props, true)
-            .and_then(|index| self.shaper.faces().get(index))
-            .map_or(Length::ZERO, Face::line_height)
+    /// The unshifted face of an inline object's run (`props`), used to size the line and scale
+    /// multiple spacing on targets with `ObjectLineMultiple::ObjectRun` from compatibility mode
+    /// 15. Vertical position (`w:position`) is cleared because `Piece::Object::raised` carries it
+    /// separately.
+    fn object_run_face(&mut self, props: &RunProps) -> Option<FaceIndex> {
+        if props.position.is_some() {
+            let unshifted = RunProps {
+                position: None,
+                ..props.clone()
+            };
+            self.shaper.face(&unshifted, true)
+        } else {
+            self.shaper.face(props, true)
+        }
     }
 
     /// Measures an inline object of `width` and `height` that shows `picture`, with the room
@@ -1602,7 +1608,7 @@ impl Layout<'_> {
             self.output.pictures.len() - 1
         });
         let underlined = self.object_underlined(props);
-        let run_line = self.object_run_line(props);
+        let run_face = self.object_run_face(props);
         pieces.push(Piece::Object {
             width,
             height: self.device.inline_room_height(height, extent),
@@ -1610,7 +1616,7 @@ impl Layout<'_> {
             picture,
             drawing: None,
             underlined,
-            run_line,
+            run_face,
         });
     }
 
@@ -1628,7 +1634,7 @@ impl Layout<'_> {
             .outline_room(drawing)
             .unwrap_or((drawing.width, drawing.height));
         let underlined = self.object_underlined(props);
-        let run_line = self.object_run_line(props);
+        let run_face = self.object_run_face(props);
         pieces.push(Piece::Object {
             width,
             height: self.device.inline_room_height(height, drawing.extent),
@@ -1636,7 +1642,7 @@ impl Layout<'_> {
             picture: None,
             drawing: Some(index),
             underlined,
-            run_line,
+            run_face,
         });
     }
 

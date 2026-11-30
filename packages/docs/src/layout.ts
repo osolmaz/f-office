@@ -1,4 +1,4 @@
-import type { PageSizePoints, PixelRegion } from "@f-office/wasm";
+import type { PageSizePoints, PixelRegion } from "@f-office/core";
 
 /** Standard CSS pixels per typographic point (96 CSS px/in / 72 pt/in). */
 export const CSS_PX_PER_PT = 96 / 72;

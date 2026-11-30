@@ -25,7 +25,7 @@ jobs:
       - run: cargo test --workspace
 
   wasm-and-npm:
-    name: WebAssembly and @f-office/wasm smoke test
+    name: WebAssembly and @f-office/core + @f-office/docs smoke test
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -40,14 +40,14 @@ jobs:
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
           curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar -xz -C "${RUNNER_TEMP}"
           echo "${RUNNER_TEMP}/binaryen-version_133/bin" >> "${GITHUB_PATH}"
-      - name: Build and smoke-test @f-office/wasm and @f-office/viewer
+      - name: Build and smoke-test @f-office/core and @f-office/docs
         run: |
-          npm --prefix packages/js ci || npm --prefix packages/js install
-          node packages/js/scripts/build.mjs
-          node packages/js/scripts/smoke.mjs
-          (cd packages/js && npm pack --dry-run)
-          npx --yes publint packages/js
-          node packages/viewer/scripts/build.mjs
-          node packages/viewer/scripts/smoke.mjs
-          (cd packages/viewer && npm pack --dry-run)
-          npx --yes publint packages/viewer
+          npm --prefix packages/core ci || npm --prefix packages/core install
+          node packages/core/scripts/build.mjs
+          node packages/core/scripts/smoke.mjs
+          (cd packages/core && npm pack --dry-run)
+          npx --yes publint packages/core
+          node packages/docs/scripts/build.mjs
+          node packages/docs/scripts/smoke.mjs
+          (cd packages/docs && npm pack --dry-run)
+          npx --yes publint packages/docs

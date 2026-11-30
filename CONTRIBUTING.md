@@ -16,11 +16,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-For JavaScript/TypeScript changes under `packages/js/`:
+For JavaScript/TypeScript changes under `packages/core/` or `packages/docs/`:
 
 ```sh
-node packages/js/scripts/build.mjs
-node packages/js/scripts/smoke.mjs
+node packages/core/scripts/build.mjs
+node packages/core/scripts/smoke.mjs
+node packages/docs/scripts/build.mjs
+node packages/docs/scripts/smoke.mjs
 ```
 
 ## Commits & licensing

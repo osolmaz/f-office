@@ -1,6 +1,6 @@
-import type { FontFetcher, FontNeed, OpenOptions, TargetId } from "@f-office/wasm";
-import type { WorkerDocumentInfo, WorkerRendererClient } from "@f-office/wasm/worker";
-import type { ViewerSource } from "./types.js";
+import type { FontFetcher, FontNeed, OpenOptions, TargetId } from "@f-office/core";
+import type { WorkerDocumentInfo, WorkerRendererClient } from "@f-office/core/worker";
+import type { DocsSource } from "./types.js";
 
 /**
  * In-memory cache of fetched font files so repeated document opens skip network fetches and
@@ -77,9 +77,9 @@ export async function resolveDefaultFontFetcher(
   return null;
 }
 
-/** Normalizes a `ViewerSource` so `ArrayBuffer` becomes `Uint8Array`. */
+/** Normalizes a `DocsSource` so `ArrayBuffer` becomes `Uint8Array`. */
 export function normalizeSource(
-  source: ViewerSource,
+  source: DocsSource,
 ): Uint8Array | Blob | { readonly opfsPath: string } {
   if (source instanceof ArrayBuffer) {
     return new Uint8Array(source);
@@ -101,7 +101,7 @@ async function discoverFontsNeeded(
   if ("opfsPath" in source) {
     return client.fontsNeededOpfs(source.opfsPath, target);
   }
-  throw new Error("unsupported ViewerSource");
+  throw new Error("unsupported DocsSource");
 }
 
 async function openSourceInWorker(
@@ -118,7 +118,7 @@ async function openSourceInWorker(
   if ("opfsPath" in source) {
     return client.openDocxOpfs(source.opfsPath, options);
   }
-  throw new Error("unsupported ViewerSource");
+  throw new Error("unsupported DocsSource");
 }
 
 /**
@@ -128,7 +128,7 @@ async function openSourceInWorker(
  */
 export async function openWithOnDemandFonts(
   client: WorkerRendererClient,
-  source: ViewerSource,
+  source: DocsSource,
   fontCache: FontCache,
   fetcher: FontFetcher | null,
   options?: OpenOptions,

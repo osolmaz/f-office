@@ -684,3 +684,71 @@ fn lazy_images_defer_full_load_and_rewriting_until_requested() {
         (ImageFormat::Jpeg, ImageFormat::Jpeg, 1, true, 8)
     );
 }
+
+#[test]
+fn lazy_cropped_cmyk_jpeg_keeps_clip_and_emits_warning() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use f_office_paint::{Clip, Image, ImageId, ImageLoader, ImageRef, JpegQuality, next_store_id};
+
+    // Minimal valid 4-component (CMYK) SOF2 JPEG header (100x80 pixels).
+    let cmyk_header: Arc<[u8]> = Arc::from(
+        [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC2, 0x00, 0x14, // SOF2, length 20
+            0x08, // 8-bit precision
+            0x00, 0x50, // height = 80
+            0x00, 0x64, // width = 100
+            0x04, // 4 components (CMYK)
+            1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0, // 4 components
+            0xFF, 0xD9, // EOI
+        ]
+        .as_slice(),
+    );
+    let loader = Arc::new(CountingImageLoader {
+        bytes: Arc::clone(&cmyk_header),
+        full_loads: AtomicUsize::new(0),
+        prefix_loads: AtomicUsize::new(0),
+    });
+    let handle = ImageRef::new(
+        ImageId::new(next_store_id(), 0),
+        cmyk_header.len() as u64,
+        Arc::clone(&loader) as Arc<dyn ImageLoader>,
+    );
+    let clip = Clip {
+        x: Length::from_units(10),
+        y: Length::from_units(10),
+        width: Length::from_units(50),
+        height: Length::from_units(40),
+    };
+    let lazy_item = Item::Image(ImageItem {
+        x: Length::ZERO,
+        y: Length::ZERO,
+        width: Length::from_units(100),
+        height: Length::from_units(80),
+        clip: Some(clip),
+        turn: None,
+        image: Image::from_ref(ImageFormat::Jpeg, handle),
+    });
+    let mut warnings = Warnings::new();
+    let rewritten = super::write_pictures_again(
+        DisplayList::new(vec![page(vec![lazy_item])]),
+        Rewriting {
+            quality: Some(JpegQuality::new(75).unwrap()),
+            jpeg_share: None,
+            jpeg_sample: None,
+            crop: PictureCrop::VisiblePart,
+            alpha_mix: AlphaMix::Plain,
+            resampling: &|_, _, _| None,
+        },
+        &mut warnings,
+    );
+    let Item::Image(out) = &rewritten.pages()[0].items()[0] else {
+        panic!("expected image");
+    };
+    assert_eq!(out.clip, Some(clip));
+    assert_eq!(out.width, Length::from_units(100));
+    assert_eq!(out.height, Length::from_units(80));
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(loader.full_loads.load(Ordering::SeqCst), 0);
+}

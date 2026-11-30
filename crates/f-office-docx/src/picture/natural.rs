@@ -111,7 +111,12 @@ pub(crate) fn bullet_natural_size(image: &Image) -> Option<(Length, Length)> {
 /// gives none, and an EMF image's frame. Another format, a WMF image among them, has none.
 fn natural_size(image: &Image) -> Option<(Length, Length)> {
     let header = match image.format {
-        ImageFormat::Png => parse_header(image, png_header)?,
+        ImageFormat::Png => parse_header(image, |bytes| {
+            let full = !image.data.is_lazy()
+                || f_office_paint::image_header::png_header_complete(bytes)
+                || bytes.len() < crate::params::IMAGE_HEADER_PREFIX_BYTES;
+            full.then(|| png_header(bytes)).flatten()
+        })?,
         ImageFormat::Jpeg => parse_header(image, jpeg_header)?,
         ImageFormat::Emf => {
             let bytes = image.load_bytes()?;

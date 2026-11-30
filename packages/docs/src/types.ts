@@ -6,10 +6,10 @@ import type {
   PageSizePoints,
   TargetId,
   WasmInitSource,
-} from "@f-office/wasm";
+} from "@f-office/core";
 
-/** Input accepted by `DocxViewer.open()`. */
-export type ViewerSource =
+/** Input accepted by `FOfficeDocs.open()`. */
+export type DocsSource =
   | Uint8Array
   | ArrayBuffer
   | Blob
@@ -18,18 +18,24 @@ export type ViewerSource =
 /** Zoom setting: an explicit scale factor (`1.0` = 96 CSS px/in) or an automatic fit mode. */
 export type ZoomSetting = number | "fit-width" | "fit-page";
 
-/** Configuration options for `createDocxViewer()`. */
-export interface ViewerOptions {
+/** Configuration options for `new FOfficeDocs()` / `createFOfficeDocs()`. */
+export interface DocsOptions {
   /**
-   * Factory creating a dedicated Web Worker running `@f-office/wasm/worker`.
-   * Defaults to `() => new Worker(new URL("@f-office/wasm/worker", import.meta.url), { type: "module" })`.
+   * Whether the document is opened in read-only mode.
+   * Defaults to `true`. Interactive editing is planned as an additive capability; setting
+   * `readOnly: false` is accepted today without breaking API compatibility.
+   */
+  readOnly?: boolean;
+  /**
+   * Factory creating a dedicated Web Worker running `@f-office/core/worker`.
+   * Defaults to `() => new Worker(new URL("@f-office/core/worker", import.meta.url), { type: "module" })`.
    */
   workerFactory?: () => Worker;
-  /** Optional WebAssembly module/URL override forwarded to `@f-office/wasm`'s `init()`. */
+  /** Optional WebAssembly module/URL override forwarded to `@f-office/core`'s `init()`. */
   wasmSource?: WasmInitSource;
   /**
    * Async font fetcher for on-demand font loading (for example `createFontFetcher()` from
-   * `@compatifont/fonts`). If omitted, the viewer attempts to use `@compatifont/fonts` if
+   * `@compatifont/fonts`). If omitted, `FOfficeDocs` attempts to use `@compatifont/fonts` if
    * installed.
    */
   fontFetcher?: FontFetcher;
@@ -70,36 +76,11 @@ export interface ViewerOptions {
   onError?: (error: Error) => void;
 }
 
-/** Summary returned when a DOCX document finishes opening in the viewer. */
+/** Summary returned when a DOCX document finishes opening in `FOfficeDocs`. */
 export interface LoadedDocumentInfo {
   pageCount: number;
   pageSizes: PageSizePoints[];
   outline: OutlineEntry[];
   warnings: string[];
   loadedFonts: string[];
-}
-
-/** Interactive DOCX viewer controller bound to a host `HTMLElement`. */
-export interface DocxViewer {
-  /** Opens and renders a DOCX from bytes, `File`/`Blob`, or an OPFS path. */
-  open(source: ViewerSource, options?: OpenOptions): Promise<LoadedDocumentInfo>;
-  /** Closes the currently open document (recycling the worker if above memory threshold). */
-  close(): Promise<void>;
-  /** Sets the zoom factor or fit mode (`"fit-width"` / `"fit-page"`). */
-  setZoom(zoom: ZoomSetting): void;
-  /** Returns the current effective numeric zoom scale (`1.0` = 96 DPI). */
-  getZoom(): number;
-  /** Scrolls smoothly or immediately to the zero-based `page` index. */
-  goToPage(page: number, behavior?: ScrollBehavior): void;
-  /** Returns the zero-based index of the currently centered/top visible page. */
-  getCurrentPage(): number;
-  /** Returns the number of pages in the currently open document (`0` if none). */
-  getPageCount(): number;
-  /** Returns the document's heading outline. */
-  getOutline(): OutlineEntry[];
-  /** Streams the open document to a PDF `Blob` without allocating a contiguous WASM buffer. */
-  exportPdf(): Promise<Blob>;
-  /** Releases DOM listeners, tile canvases, document handles, and the Web Worker. */
-  destroy(): Promise<void>;
-  [Symbol.asyncDispose](): Promise<void>;
 }

@@ -1,17 +1,19 @@
-# `@f-office/wasm`
+# `@f-office/core`
 
-Render and convert DOCX documents to pixels and PDF with Microsoft Word's pagination in browsers and Node.js.
+Headless F-Office document engine for browsers and Node.js: lay out, render to pixels, and export DOCX documents to PDF with Microsoft Word's pagination.
 
 ## Install
 
 ```sh
-npm install @f-office/wasm
+npm install @f-office/core
 ```
+
+For a drop-in browser F-Office Docs component (`<f-office-docs>`), install `@f-office/docs` alongside `@f-office/core`.
 
 ## Quickstart (Browser or Node.js)
 
 ```ts
-import { init, Renderer, loadFontsFor } from "@f-office/wasm";
+import { init, Renderer, loadFontsFor } from "@f-office/core";
 
 await init();
 
@@ -36,12 +38,12 @@ If your environment does not support `using` (`Symbol.dispose`), call `page.free
 
 ## Web Worker usage
 
-Keep layout and rasterization off the main browser thread using `@f-office/wasm/worker`:
+Keep layout and rasterization off the main browser thread using `@f-office/core/worker`:
 
 ```ts
-import { createWorkerRenderer } from "@f-office/wasm/worker";
+import { createWorkerRenderer } from "@f-office/core/worker";
 
-const worker = new Worker(new URL("@f-office/wasm/worker", import.meta.url), {
+const worker = new Worker(new URL("@f-office/core/worker", import.meta.url), {
   type: "module",
 });
 const client = createWorkerRenderer(worker);
@@ -61,19 +63,19 @@ WebAssembly linear memory can grow but never shrink. For phones and memory-const
 
 - Open files with `{ limits: "mobile" }` to enforce bounded part, total, and XML node limits cleanly.
 - Render only visible viewport tiles with `doc.renderRegion(pageIndex, { x, y, width, height }, dpi)` instead of full high-DPI pages.
-- Use `createRecyclableWorkerRenderer(() => new Worker(...), { recycleAboveBytes: 128 * 1024 * 1024 })` from `@f-office/wasm/worker` so WASM linear memory is transparently returned to the OS when documents are closed.
+- Use `createRecyclableWorkerRenderer(() => new Worker(...), { recycleAboveBytes: 128 * 1024 * 1024 })` from `@f-office/core/worker` so WASM linear memory is transparently returned to the OS when documents are closed.
 
 ## Bundler notes
 
-- **Vite**: add `@f-office/wasm` to `optimizeDeps.exclude` in `vite.config.ts` so Vite preserves the `.wasm` asset URL:
+- **Vite**: add `@f-office/core` to `optimizeDeps.exclude` in `vite.config.ts` so Vite preserves the `.wasm` asset URL:
   ```ts
   export default {
-    optimizeDeps: { exclude: ["@f-office/wasm"] },
+    optimizeDeps: { exclude: ["@f-office/core"] },
   };
   ```
-- **Targets**: `"word-win"` (Microsoft Word for Windows) is the default and only stable target in v0.1. Preview `"word-mac"` and `"word-web"` targets remain in the repository behind Cargo's `preview-targets` feature and are not enabled in v0.1 builds.
+- **Targets**: `"word-win"` (Microsoft Word for Windows) is the default and only stable target.
 - **Browser requirements**: WebAssembly SIMD128 (Chrome 91+, Firefox 89+, Safari 16.4+, Node.js 20+).
-- **Fonts**: Browsers have no system font folder. Pair `@f-office/wasm` with the independent [Compatifont](https://github.com/osolmaz/compatifont) open fonts or your own font files.
+- **Fonts**: Browsers have no system font folder. Pair `@f-office/core` with the independent [Compatifont](https://github.com/osolmaz/compatifont) open fonts (`@compatifont/fonts`) or your own font files.
 
 ## License
 

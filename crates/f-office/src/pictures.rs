@@ -13,7 +13,9 @@ use f_office_paint::{
 use f_office_units::div_round_i128;
 
 use crate::{Warning, Warnings};
-use f_office_paint::image_header::{jpeg_header, png_color_type, png_header, png_palette_class};
+use f_office_paint::image_header::{
+    jpeg_header, png_color_type, png_header, png_header_complete, png_palette_class,
+};
 
 mod resample;
 
@@ -86,11 +88,13 @@ impl Hash for SamePlace {
 }
 
 /// What the writer reads from the header of a picture file: the pixel size of a JPEG or PNG
-/// file, when the header gives it, the class of the palette of a PNG file
-/// ([`png_palette_class`]), and whether a PNG file has an RGB color type (2 or 6).
+/// file, when the header gives it, whether a JPEG frame header is supported by `f_office_jpeg`,
+/// the class of the palette of a PNG file ([`png_palette_class`]), and whether a PNG file has an
+/// RGB color type (2 or 6).
 #[derive(Clone, Copy)]
 struct Header {
     pixels: Option<(usize, usize)>,
+    jpeg_rewritable: bool,
     palette: Option<PaletteClass>,
     png_rgb: bool,
 }
@@ -101,16 +105,19 @@ impl Header {
         match format {
             ImageFormat::Jpeg => Self {
                 pixels: jpeg_header(data).map(|header| header.pixels),
+                jpeg_rewritable: jpeg_frame_rewritable(data),
                 palette: None,
                 png_rgb: false,
             },
             ImageFormat::Png => Self {
                 pixels: png_header(data).map(|header| header.pixels),
+                jpeg_rewritable: false,
                 palette: png_palette_class(data),
                 png_rgb: png_color_type(data).is_some_and(|kind| RGB_TYPES.contains(&kind)),
             },
             _ => Self {
                 pixels: None,
+                jpeg_rewritable: false,
                 palette: None,
                 png_rgb: false,
             },
@@ -118,23 +125,131 @@ impl Header {
     }
 
     /// Reads the header of a lazy [`ImageRef`] from a bounded leading prefix, falling back to full
-    /// bytes only if a JPEG header lies past the prefix.
+    /// bytes when a JPEG frame header or PNG pre-`IDAT` metadata lies past the prefix.
     fn of_lazy(handle: &ImageRef, format: ImageFormat) -> Self {
-        if let Some(prefix) = handle.load_prefix(64 * 1024) {
+        const PREFIX: usize = 64 * 1024;
+        if let Some(prefix) = handle.load_prefix(PREFIX) {
             let header = Self::of(&prefix, format);
-            if header.pixels.is_some() || format != ImageFormat::Jpeg {
+            let complete = match format {
+                ImageFormat::Jpeg => header.pixels.is_some(),
+                ImageFormat::Png => png_header_complete(&prefix) || prefix.len() < PREFIX,
+                _ => true,
+            };
+            if complete {
                 return header;
             }
         }
         handle.load().map_or(
             Self {
                 pixels: None,
+                jpeg_rewritable: false,
                 palette: None,
                 png_rgb: false,
             },
             |full| Self::of(&full, format),
         )
     }
+}
+
+/// Reads a big-endian `u16` at `offset` in `data`.
+fn be16(data: &[u8], offset: usize) -> Option<usize> {
+    let bytes: [u8; 2] = data.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+    Some(usize::from(u16::from_be_bytes(bytes)))
+}
+
+/// Checks from a JPEG's frame header alone whether `f_office_jpeg::decode` can decode it within
+/// [`MAX_DECODED_BYTES`] (sequential/progressive 8-bit Huffman, 1 or 3 components, valid table
+/// indices, supported subsampling, and block buffer within limit).
+fn jpeg_frame_rewritable(data: &[u8]) -> bool {
+    let Some((marker, body)) = jpeg_sof_segment(data) else {
+        return false;
+    };
+    if !matches!(marker, 0xC0..=0xC2) || body.first() != Some(&8) {
+        return false;
+    }
+    let (Some(height), Some(width), Some(&count)) = (be16(body, 1), be16(body, 3), body.get(5))
+    else {
+        return false;
+    };
+    let count = usize::from(count);
+    if width == 0 || height == 0 || !matches!(count, 1 | 3) {
+        return false;
+    }
+    let Some(fields) = body.get(6..6 + 3 * count) else {
+        return false;
+    };
+    jpeg_sampling_within_limit(fields, (width, height), count)
+}
+
+/// Validates component sampling factors and block-buffer size against [`MAX_DECODED_BYTES`].
+fn jpeg_sampling_within_limit(
+    fields: &[u8],
+    (width, height): (usize, usize),
+    count: usize,
+) -> bool {
+    let mut parts = [(0_usize, 0_usize); 3];
+    let (mut h_max, mut v_max) = (0_usize, 0_usize);
+    for (idx, &[_, sampling, table]) in fields.as_chunks::<3>().0.iter().enumerate() {
+        let (h, v) = (usize::from(sampling >> 4), usize::from(sampling & 15));
+        if h == 0 || v == 0 || table > 3 {
+            return false;
+        }
+        h_max = h_max.max(h);
+        v_max = v_max.max(v);
+        if let Some(slot) = parts.get_mut(idx) {
+            *slot = (h, v);
+        }
+    }
+    let Some(active) = parts.get(..count) else {
+        return false;
+    };
+    if active.iter().any(|&(h, v)| {
+        !h_max.is_multiple_of(h)
+            || !v_max.is_multiple_of(v)
+            || !matches!((h_max / h, v_max / v), (1 | 2, 1) | (2, 2))
+    }) {
+        return false;
+    }
+    let mcus = (width.div_ceil(8 * h_max), height.div_ceil(8 * v_max));
+    let Some(blocks) = active.iter().try_fold(0_usize, |sum, &(h, v)| {
+        sum.checked_add(mcus.0.checked_mul(h)?.checked_mul(mcus.1.checked_mul(v)?)?)
+    }) else {
+        return false;
+    };
+    blocks
+        .checked_mul(size_of::<[i32; 64]>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .is_some_and(|bytes| bytes <= MAX_DECODED_BYTES)
+}
+
+/// Advances past JPEG fill bytes (`0xFF`) and returns `(marker, after_marker)`.
+fn next_jpeg_marker(data: &[u8], mut at: usize) -> Option<(u8, usize)> {
+    while data.get(at) == Some(&0xFF) {
+        at += 1;
+    }
+    Some((*data.get(at)?, at + 1))
+}
+
+/// Returns the first SOF marker byte and its segment body (after the 2-byte length) in `data`.
+fn jpeg_sof_segment(data: &[u8]) -> Option<(u8, &[u8])> {
+    (data.get(..2) == Some(&[0xFF, 0xD8])).then_some(())?;
+    let mut at = 2_usize;
+    while let Some((marker, next)) = next_jpeg_marker(data, at) {
+        at = match marker {
+            0xD9 | 0xDA => return None,
+            0x01 | 0xD0..=0xD8 => next,
+            _ => {
+                let length = be16(data, next)?;
+                let end = next.checked_add(length)?;
+                let body = data.get(next.checked_add(2)?..end)?;
+                if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+                    return Some((marker, body));
+                }
+                end
+            }
+        };
+    }
+    None
 }
 
 /// Deferred rewrite rule for one lazy [`ImageRef`].
@@ -417,20 +532,16 @@ fn lazy_rewrite_kind(
     }
 }
 
-/// Returns `true` when header dimensions alone exceed the decoded-RGBA byte limit for rewriting.
-fn exceeds_rewrite_limit(own: Option<(usize, usize)>, format: ImageFormat) -> bool {
+/// Returns `true` when PNG header dimensions alone exceed the decoded-RGBA byte limit for
+/// rewriting.
+fn exceeds_png_rewrite_limit(own: Option<(usize, usize)>) -> bool {
     let Some((width, height)) = own else {
         return false;
     };
     let rgba_bytes = (width as u64)
         .saturating_mul(height as u64)
         .saturating_mul(4);
-    let limit = if format == ImageFormat::Png {
-        MAX_DECODED_BYTES_TO_WRITE_AGAIN
-    } else {
-        MAX_DECODED_BYTES
-    };
-    rgba_bytes > limit
+    rgba_bytes > MAX_DECODED_BYTES_TO_WRITE_AGAIN
 }
 
 /// Attaches a deferred [`LazyRewritingLoader`] handle to a lazy [`ImageItem`] using only its
@@ -453,7 +564,12 @@ fn rewrite_lazy_image(
     let Some(kind) = lazy_rewrite_kind(format, header, rewriting, part, size) else {
         return;
     };
-    if exceeds_rewrite_limit(header.pixels.filter(|_| image.turn.is_none()), format) {
+    let cannot_rewrite = match format {
+        ImageFormat::Jpeg => !header.jpeg_rewritable,
+        ImageFormat::Png => exceeds_png_rewrite_limit(header.pixels),
+        _ => false,
+    };
+    if cannot_rewrite {
         warnings.push(Warning::PictureNotWrittenAgain { format });
         return;
     }

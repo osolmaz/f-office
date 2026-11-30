@@ -3488,6 +3488,70 @@ fn an_object_not_lowered_alone_on_its_line_keeps_the_single_line_where_the_targe
 }
 
 #[test]
+fn object_run_face_sizes_short_inline_objects_in_mode_15_only() {
+    use crate::ns::{A, WP, WPS};
+    use crate::quirks::ObjectLineMultiple::{Mark, ObjectRun};
+    let rect = |cy: i64| {
+        format!(
+            r#"<w:drawing><wp:inline xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="127000" cy="{cy}"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"#
+        )
+    };
+    let layout_baselines =
+        |body: &str, variant: crate::quirks::ObjectLineMultiple, mode: Option<u32>| {
+            let target = testing::on_base_with(|p| p.with_variant(variant));
+            let pass = testing::pass_with(body, (NORMAL, mode), None, Numbering::default(), target);
+            (find(&pass.list, 'a').2, find(&pass.list, 'b').2)
+        };
+    // The fake font has single line equal to font size (ascent 80%, descent 20%).
+    // 1. Short object (4 pt = 50_800 EMU) alone in a 10 pt run under a 20 pt mark:
+    //    mode 15 ObjectRun uses 10 pt; mode 14 and Mark use 20 pt.
+    let short_alone = format!(
+        r#"{}<w:p><w:pPr><w:rPr><w:sz w:val="40"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr>{}</w:r></w:p>{}"#,
+        p("a"),
+        rect(50_800),
+        p("b")
+    );
+    let (a15, b15) = layout_baselines(&short_alone, ObjectRun, Some(15));
+    let (a14, b14) = layout_baselines(&short_alone, ObjectRun, Some(14));
+    let (amk, bmk) = layout_baselines(&short_alone, Mark, Some(15));
+    assert_eq!((a14, b14), (amk, bmk));
+    // 10 pt shorter on the 300 dpi (0.24 pt/dot) test device is ~41-42 dots.
+    assert!((b14 - b15 - 42).abs() <= 1, "{a15} {b15} vs {a14} {b14}");
+
+    // 2. Medium object (16 pt = 203_200 EMU) alone in a 10 pt run under a 20 pt mark:
+    //    mode 15 ObjectRun uses 16 pt (4 pt shorter than 20 pt mark = ~16-17 dots).
+    let med_alone = format!(
+        r#"{}<w:p><w:pPr><w:rPr><w:sz w:val="40"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr>{}</w:r></w:p>{}"#,
+        p("a"),
+        rect(203_200),
+        p("b")
+    );
+    let (_, b15_m) = layout_baselines(&med_alone, ObjectRun, Some(15));
+    let (_, b14_m) = layout_baselines(&med_alone, ObjectRun, Some(14));
+    assert!((b14_m - b15_m - 17).abs() <= 1, "{b15_m} vs {b14_m}");
+
+    // 3. Short object (4 pt) in a 20 pt run beside 10 pt text at 1.5x spacing:
+    //    mode 15 ObjectRun expands the single line to 20 pt (30 pt at 1.5x) while keeping the
+    //    10 pt text descent (baseline 18 pt below top = 10 pt lower than mode 14's 8 pt).
+    let beside_text = format!(
+        r#"<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>a</w:t></w:r><w:r><w:rPr><w:sz w:val="40"/></w:rPr>{}</w:r></w:p>{}"#,
+        rect(50_800),
+        p("b")
+    );
+    let (first_15, next_15) = layout_baselines(&beside_text, ObjectRun, Some(15));
+    let (first_14, next_14) = layout_baselines(&beside_text, ObjectRun, Some(14));
+    // Baseline moves down 10 pt (~42 dots); next line moves down 15 pt (30 - 15 = 15 pt ~ 62-63 dots).
+    assert!(
+        (first_15 - first_14 - 42).abs() <= 1,
+        "{first_15} vs {first_14}"
+    );
+    assert!(
+        (next_15 - next_14 - 63).abs() <= 1,
+        "{next_15} vs {next_14}"
+    );
+}
+
+#[test]
 fn a_shifted_run_adds_its_shift_once_in_multiple_spacing_where_the_target_counts_it_once() {
     use crate::quirks::RaisedRunSpacing::{Once, Scaled};
     // A letter of the fake font at 10 pt (8 pt above the baseline and 2 pt below it) and one in

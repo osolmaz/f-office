@@ -668,23 +668,14 @@ impl Layout<'_> {
         let mut faces = faces_of(&mut sizing.iter());
         let mut text = faces_of(&mut sizing.iter().filter(|p| !apart(p)));
         let alone = text.is_empty();
-        // A line without text takes its height from the line break that ends it, or else from
-        // the paragraph mark, below any objects.
-        let broken = match line.end {
-            LineEnd::Break(face) => face,
-            _ => None,
-        };
-        let empty = broken.or(mark);
-        if faces.is_empty() || (alone && self.label_only_line(&sizing)) {
-            faces.extend(empty);
-        }
-        // A list label's descent does not size the line, unless the line holds nothing else.
-        if text.is_empty() {
-            text.extend(empty);
-        }
-        if text.is_empty() {
-            text.clone_from(&faces);
-        }
+        let object_faces = self.object_run_faces(&sizing);
+        self.fill_empty_line_faces(
+            line,
+            &sizing,
+            (mark, alone),
+            &object_faces,
+            (&mut faces, &mut text),
+        );
         let metric = |faces: &[FaceIndex], pick: fn(&Face) -> Length| {
             faces
                 .iter()
@@ -751,7 +742,7 @@ impl Layout<'_> {
             .map(|f| f.line_size)
             .max()
             .unwrap_or(Length::ZERO);
-        LineMetrics {
+        let mut metrics = LineMetrics {
             ascent,
             descent,
             rise,
@@ -761,6 +752,94 @@ impl Layout<'_> {
             shift_room,
             face_room: self.face_room(&text, whole_text),
             size,
+        };
+        if !alone && !object_faces.is_empty() {
+            self.apply_object_run_height(&mut metrics, &object_faces);
+        }
+        metrics
+    }
+
+    /// Fills `faces` and `text` on a line without non-label text: from the inline objects' run
+    /// faces when present and active (`ObjectLineMultiple::ObjectRun`, mode 15 and later), or else
+    /// from the line break or paragraph mark.
+    fn fill_empty_line_faces(
+        &self,
+        line: &Line,
+        sizing: &[&Placed],
+        (mark, alone): (Option<FaceIndex>, bool),
+        object_faces: &[FaceIndex],
+        (faces, text): (&mut Vec<FaceIndex>, &mut Vec<FaceIndex>),
+    ) {
+        if alone && !object_faces.is_empty() {
+            faces.extend(object_faces.iter().copied());
+            text.extend(object_faces.iter().copied());
+            return;
+        }
+        let broken = match line.end {
+            LineEnd::Break(face) => face,
+            _ => None,
+        };
+        let empty = broken.or(mark);
+        if faces.is_empty() || (alone && self.label_only_line(sizing)) {
+            faces.extend(empty);
+        }
+        // A list label's descent does not size the line, unless the line holds nothing else.
+        if text.is_empty() {
+            text.extend(empty);
+        }
+        if text.is_empty() {
+            text.clone_from(faces);
+        }
+    }
+
+    /// Whether this layout sizes inline object lines and scales multiple spacing below tall
+    /// objects alone by the objects' runs (`ObjectLineMultiple::ObjectRun`, compatibility mode 15
+    /// and later).
+    fn uses_object_run_faces(&self) -> bool {
+        self.settings
+            .mode_rules
+            .scales_object_lines_by_object_runs()
+            && decisions::object_line_multiple(&self.context.quirks, || Some(())).is_some()
+    }
+
+    /// The unshifted run faces of the inline objects in `sizing`, where the target sizes inline
+    /// object lines by the objects' runs (`ObjectLineMultiple::ObjectRun`, compatibility mode 15
+    /// and later); empty otherwise.
+    fn object_run_faces(&self, sizing: &[&Placed]) -> Vec<FaceIndex> {
+        if !self.uses_object_run_faces() {
+            return Vec::new();
+        }
+        sizing
+            .iter()
+            .filter_map(|p| match p.piece {
+                Piece::Object {
+                    run_face: Some(face),
+                    ..
+                } if !self.inked(face) => Some(face),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Expands a text line's single line to the tallest inline object run's single line when that
+    /// run is taller than the text's single line, keeping the text's descent below the baseline.
+    fn apply_object_run_height(&self, metrics: &mut LineMetrics, object_faces: &[FaceIndex]) {
+        let Some(tallest) = object_faces
+            .iter()
+            .filter_map(|i| self.shaper.faces().get(*i))
+            .max_by_key(|f| f.line_height())
+        else {
+            return;
+        };
+        let single = tallest.line_height();
+        if single > metrics.ascent + metrics.descent {
+            metrics.ascent = single - metrics.descent;
+            metrics.rise = Length::ZERO;
+            metrics.whole_single = tallest.whole_line().map(|(up, down)| up + down);
+            metrics.whole_rise = 0;
+            metrics.shift_room = Length::ZERO;
+            metrics.face_room = (Length::ZERO, Some(0));
+            metrics.size = metrics.size.max(tallest.line_size);
         }
     }
 
@@ -1121,13 +1200,8 @@ impl Layout<'_> {
         // quirk: ObjectLineMultiple::ObjectRun (src/quirks.rs)
         if let LineSpacing::Auto(n) = rule
             && n > LINE
-            && let Some(run_line) = decisions::object_line_multiple(&self.context.quirks, || {
-                self.settings
-                    .mode_rules
-                    .scales_object_lines_by_object_runs()
-                    .then(|| Self::object_runs_line(line))
-                    .flatten()
-            })
+            && self.uses_object_run_faces()
+            && let Some(run_line) = self.object_runs_line(line)
         {
             height = baseline + above_single(rule, run_line);
         }
@@ -1145,11 +1219,14 @@ impl Layout<'_> {
     /// run's face's ascent plus descent at the run's font and size. On a multiple-spaced
     /// object-alone line, Word scales the part of the spacing above single spacing by it; the runs
     /// of the line's spaces do not count. `None` where no object's run has a face.
-    fn object_runs_line(line: &Line) -> Option<Length> {
+    fn object_runs_line(&self, line: &Line) -> Option<Length> {
         line.placed
             .iter()
             .filter_map(|p| match p.piece {
-                Piece::Object { run_line, .. } => Some(run_line),
+                Piece::Object {
+                    run_face: Some(face),
+                    ..
+                } => self.shaper.faces().get(face).map(Face::line_height),
                 _ => None,
             })
             .max()

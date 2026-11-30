@@ -12,7 +12,7 @@
   ·
   <a href="#use-from-rust">Rust</a>
   ·
-  <a href="#use-from-javascript--typescript-f-officewasm">WebAssembly</a>
+  <a href="#use-from-javascript--typescript-f-officecore-and-f-officedocs">JavaScript / Browser</a>
   ·
   <a href="#roadmap-and-status">Roadmap</a>
 </p>
@@ -21,9 +21,9 @@ F-Office is a Rust layout, rendering, and editing engine for DOCX documents, bui
 
 In contracts, filings, and reports, pagination is part of the document. People notice where a page ends, how a table splits across pages, and which line a signature lands on, so an edit that shifts a page break can spoil a document even when every word is right. F-Office closes that loop. An agent or program can inspect paragraphs and tables by stable address, apply atomic edit lists that either land in full or leave the file untouched, see exactly which pages moved, and render full pages or cropped diffs to PNG or PDF before handing the file back.
 
-Microsoft Word lays out documents using Windows and Office fonts that are absent on Linux servers, containers, and browsers. The `foffice` CLI bundles metric-compatible open fonts from [Compatifont](https://github.com/osolmaz/compatifont) (OFL-1.1) so lines break at the same word on any machine, with no copy of Word and no Windows host. The same engine compiles to WebAssembly (`@f-office/wasm`) for browser and Node.js apps, using lazy ZIP reading and tiled rendering to stay within mobile memory budgets.
+Microsoft Word lays out documents using Windows and Office fonts that are absent on Linux servers, containers, and browsers. The `foffice` CLI bundles metric-compatible open fonts from [Compatifont](https://github.com/osolmaz/compatifont) (OFL-1.1) so lines break at the same word on any machine, with no copy of Word and no Windows host. The same engine compiles to WebAssembly (`@f-office/core`) for browser and Node.js apps, using lazy ZIP reading and tiled rendering to stay within mobile memory budgets, alongside the drop-in **F-Office Docs** (`F-Docs`) browser component (`@f-office/docs`).
 
-Currently supports Word for Windows (`word-win`) DOCX files, with Excel and PowerPoint planned next. The F stands for Free. Any other reading is on you.
+Currently supports **F-Office Docs** (Word for Windows `word-win` DOCX files), with **F-Office Sheets** (`@f-office/sheets`, XLSX) and **F-Office Slides** (`@f-office/slides`, PPTX) planned next. The F stands for Free. Any other reading is on you.
 
 ## Install `foffice` (CLI)
 
@@ -92,14 +92,16 @@ fn convert_to_pdf(docx: &[u8], font_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std
 }
 ```
 
-## Use from JavaScript / TypeScript (`@f-office/wasm`)
+## Use from JavaScript / TypeScript (`@f-office/core` and `@f-office/docs`)
+
+Headless engine (browser and Node.js):
 
 ```sh
-npm install @f-office/wasm
+npm install @f-office/core
 ```
 
 ```ts
-import { init, Renderer, loadFontsFor } from "@f-office/wasm";
+import { init, Renderer, loadFontsFor } from "@f-office/core";
 
 await init();
 const renderer = new Renderer();
@@ -115,7 +117,13 @@ ctx.putImageData(page.toImageData(), 0, 0);
 const pdfBytes = doc.writePdf();
 ```
 
-See [`packages/js/README.md`](packages/js/README.md) for Web Worker usage (`@f-office/wasm/worker`), zero-copy `File` / OPFS sources, tiled rendering for mobile browsers, Vite/Webpack configuration, and font loading, and [`packages/viewer/README.md`](packages/viewer/README.md) for the drop-in `<f-office-viewer>` Web Component (`@f-office/viewer`).
+Drop-in F-Office Docs browser component (`<f-office-docs>` / `FOfficeDocs`):
+
+```sh
+npm install @f-office/docs @f-office/core @compatifont/fonts
+```
+
+See [`packages/core/README.md`](packages/core/README.md) for Web Worker usage (`@f-office/core/worker`), zero-copy `File` / OPFS sources, tiled rendering for mobile browsers, Vite/Webpack configuration, and font loading, and [`packages/docs/README.md`](packages/docs/README.md) for `<f-office-docs>` and `FOfficeDocs`.
 
 ## Roadmap and status
 
@@ -124,13 +132,13 @@ F-Office is early work (`0.x`), and its public API may evolve before `1.0`.
 |  #  | Milestone                                                                        | Status |
 | :-: | -------------------------------------------------------------------------------- | :----: |
 |  1  | Text, lists, tables, sections, columns, headers, footers, footnotes, and fields  |   ✅   |
-|  2  | Pixel output, PDF export, CLI (`foffice`), and WebAssembly (`@f-office/wasm`)    |   ✅   |
+|  2  | Pixel output, PDF export, CLI (`foffice`), and JS/WASM engine (`@f-office/core`) |   ✅   |
 |  3  | Floating pictures, text boxes, shapes, and text wrapping                         |   ✅   |
 |  4  | Charts (column, bar, line, pie, doughnut, scatter, combo)                        |   ⚠️   |
 |  5  | Comments and tracked changes                                                     |   ⚠️   |
 |  6  | East Asian text layout                                                           |   ⚠️   |
-|  7  | Drop-in `<f-office-viewer>` Web Component (`@f-office/viewer`)                   |   ✅   |
-|  8  | Other Office file types (Excel, PowerPoint)                                      |   ❌   |
+|  7  | Drop-in `<f-office-docs>` Web Component (`@f-office/docs`)                       |   ✅   |
+|  8  | Other suite products (F-Office Sheets / XLSX, F-Office Slides / PPTX)            |   ❌   |
 
 ## License
 

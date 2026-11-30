@@ -445,6 +445,7 @@ impl Glyph {
             offset: (Length::ZERO, Length::ZERO),
             spacing: Length::ZERO,
             kerning: Length::ZERO,
+            auto_space: Length::ZERO,
             counted: Length::ZERO,
             written: None,
             part: false,
@@ -545,6 +546,12 @@ pub struct Glyph {
     ///
     /// quirk: `KernedDeviceWidths::OwnWithKerningOnItsOwn` (src/quirks.rs)
     pub kerning: Length,
+    /// The East Asian / Latin or digit auto-space (`w:autoSpaceDE` / `w:autoSpaceDN`) that
+    /// `advance` holds, which the device steps in whole dots on its own under
+    /// `EastAsianAutoSpace::AverageWidthHalf`; else zero.
+    ///
+    /// quirk: `EastAsianAutoSpace::AverageWidthHalf` (src/quirks.rs)
+    pub auto_space: Length,
     /// What line breaking counts beside `advance` when it tests whether the glyph fits, at the
     /// nominal size: one font unit of a synthetic bold face, the font size over its units per
     /// em, a space too, except a later part of a ligature, on a target that counts it; else

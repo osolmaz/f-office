@@ -223,11 +223,11 @@ pub fn formulas(equations: &[&str], adjust: &[i64], size: (i64, i64)) -> Option<
     Some(values)
 }
 
-/// One degree in VML fixed-point angle units (`fd` = 1/65,536 degree), matching [`fixed::ONE`].
+/// One degree in VML fixed-point angle units (`fd` = 1/65,536 degree), matching `f_office_units::fixed::ONE`.
 const FD_PER_DEGREE: i128 = ONE;
 
 /// One degree in DrawingML's 60,000ths of a degree: multiplying a VML `fd` angle by `DEGREE_UNIT`
-/// converts it losslessly into [`fixed`]'s angle unit (`65,536ths of 60,000ths of a degree`).
+/// converts it losslessly into `f_office_units::fixed`'s angle unit (`65,536ths of 60,000ths of a degree`).
 const DEGREE_UNIT: i128 = DEGREE as i128;
 
 fn eval_operation(op: FormulaOp, args @ [a, b, c]: [i128; 3]) -> Option<i128> {
