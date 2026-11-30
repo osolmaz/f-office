@@ -80,9 +80,7 @@ impl Walk {
     }
 
     fn visit_element(&mut self, doc: &Document, node: NodeId, containers: &mut Vec<NodeId>) {
-        let local = doc
-            .element(node)
-            .map_or("", |element| element.name.local.as_str());
+        let local = doc.element(node).map_or("", |element| element.name.local);
         if doc.is(node, W, "t") {
             let text = doc.text_content(node);
             self.pieces.push(Piece {
@@ -164,7 +162,7 @@ impl Walk {
                     .or_else(|| piece.containers.last().copied());
                 let element = edge
                     .and_then(|node| doc.element(node))
-                    .map_or("w:hyperlink", |element| element_name(&element.name.local));
+                    .map_or("w:hyperlink", |element| element_name(element.name.local));
                 return Err(NamedFault::MatchCrossesEdge { element });
             }
         }

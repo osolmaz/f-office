@@ -239,3 +239,64 @@ fn warns_of_a_scaled_or_skewed_shadow_or_one_without_a_color() {
         assert_eq!((found, features), (None, vec![Feature::Shadow]), "{shadow}");
     }
 }
+
+fn parse_shape_reflection(props: &str) -> (Option<super::Reflection>, Vec<Feature>) {
+    let doc = Document::parse(
+        format!(r#"<a:spPr xmlns:a="{A}">{props}</a:spPr>"#).as_bytes(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let mut warnings = Warnings::new();
+    let (_, _, refl) = super::shape_effects_of(&doc, doc.root().unwrap(), &mut warnings);
+    let features = warnings
+        .iter()
+        .map(|(w, _)| match w {
+            Warning::FeatureNotSupported { feature } => *feature,
+            other => panic!("{other}"),
+        })
+        .collect();
+    (refl, features)
+}
+
+#[test]
+fn reads_supported_downward_reflection() {
+    let (refl, features) = parse_shape_reflection(
+        r#"<a:effectLst><a:reflection blurRad="12700" stA="38000" endPos="28000" dist="5000" dir="5400000" sy="-100000" algn="bl" rotWithShape="0"/></a:effectLst>"#,
+    );
+    assert_eq!(features, []);
+    let refl = refl.unwrap();
+    assert_eq!(
+        (
+            refl.blur,
+            refl.distance,
+            refl.start_alpha,
+            refl.start_pos,
+            refl.end_alpha,
+            refl.end_pos,
+        ),
+        (
+            Length::from_emus(12_700).unwrap(),
+            Length::from_emus(5_000).unwrap(),
+            38_000,
+            0,
+            0,
+            28_000,
+        )
+    );
+    let empty = parse_shape_reflection(
+        r#"<a:effectLst><a:reflection stA="0" endA="0" sy="-100000" algn="bl"/></a:effectLst>"#,
+    );
+    assert_eq!(empty, (None, vec![]));
+}
+
+#[test]
+fn warns_on_unsupported_reflection() {
+    for xml in [
+        r#"<a:reflection sy="100000" algn="bl"/>"#,
+        r#"<a:reflection sy="-100000" kx="600000" algn="bl"/>"#,
+        r#"<a:reflection sy="-100000" dist="12700" dir="0" algn="bl"/>"#,
+    ] {
+        let got = parse_shape_reflection(&format!("<a:effectLst>{xml}</a:effectLst>"));
+        assert_eq!(got, (None, vec![Feature::Reflection]), "{xml}");
+    }
+}

@@ -49,7 +49,7 @@ const NONE: [&str; 0] = [];
 
 fn names(doc: &Document, node: NodeId) -> Vec<String> {
     doc.child_elements(node)
-        .filter_map(|child| doc.element(child).map(|e| e.name.local.clone()))
+        .filter_map(|child| doc.element(child).map(|e| e.name.local.to_owned()))
         .collect()
 }
 

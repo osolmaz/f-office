@@ -592,7 +592,7 @@ fn root_and_prefix(doc: &Document, name: &str) -> Result<(NodeId, Option<String>
     let root = doc.root().map_err(|error| part_fault(name, &error))?;
     let prefix = doc
         .element(root)
-        .and_then(|element| element.name.prefix.clone());
+        .and_then(|element| element.name.prefix.map(str::to_owned));
     Ok((root, prefix))
 }
 

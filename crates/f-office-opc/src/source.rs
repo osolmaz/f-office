@@ -5,6 +5,26 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
 
+/// Random-access byte source for opening a [`crate::Package`] without copying the entire ZIP
+/// archive into memory (for example, backed by a browser `Blob`/`File.slice()` or OPFS
+/// `FileSystemSyncAccessHandle`).
+pub trait RandomAccessRead: Send + Sync {
+    /// Total byte length of the source.
+    fn len(&self) -> u64;
+
+    /// Returns `true` when the source has zero bytes.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reads bytes starting at `offset` into `buf`, returning the number of bytes read (0 at EOF).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading from the underlying storage fails.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+}
+
 /// Random-access byte source behind a [`crate::Package`].
 pub(crate) enum Backing {
     /// Shared in-memory ZIP bytes.
@@ -17,6 +37,8 @@ pub(crate) enum Backing {
         /// File length in bytes at open time.
         len: u64,
     },
+    /// Caller-provided random-access byte source (such as browser `File.slice()` or OPFS).
+    Custom(Arc<dyn RandomAccessRead>),
 }
 
 impl Backing {
@@ -26,6 +48,7 @@ impl Backing {
             Self::Memory(bytes) => bytes.len() as u64,
             #[cfg(not(target_arch = "wasm32"))]
             Self::File { len, .. } => *len,
+            Self::Custom(source) => source.len(),
         }
     }
 }
@@ -71,6 +94,11 @@ impl Read for BackingReader {
                 guard.seek(SeekFrom::Start(self.pos))?;
                 let count = guard.read(buf)?;
                 drop(guard);
+                self.pos = self.pos.saturating_add(count as u64);
+                Ok(count)
+            }
+            Backing::Custom(source) => {
+                let count = source.read_at(self.pos, buf)?;
                 self.pos = self.pos.saturating_add(count as u64);
                 Ok(count)
             }

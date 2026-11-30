@@ -110,6 +110,8 @@ pub(super) struct PointFill {
     /// Whether its properties name a fill of any kind, such as `a:solidFill`, `a:gradFill` or
     /// `a:noFill`; a slice whose point and series name none takes its chart style's color.
     written: bool,
+    /// Whether its properties explicitly set `a:noFill`.
+    no_fill: bool,
 }
 
 /// The largest first slice angle in degrees (`ST_FirstSliceAng`, ECMA-376 Part 1, 21.2.3.15):
@@ -348,10 +350,12 @@ fn point_fill(doc: &f_office_xml::Document, point: NodeId, index: usize) -> Poin
     let fill = props
         .and_then(|props| doc.child(props, A, "solidFill"))
         .and_then(|solid| DrawColor::read(doc, solid, &mut warnings));
+    let no_fill = props.is_some_and(|props| doc.child(props, A, "noFill").is_some());
     PointFill {
         index,
         fill: Warned::new(fill, warnings),
         written,
+        no_fill,
     }
 }
 
@@ -716,4 +720,66 @@ pub(super) fn slice_fills(
             }
         })
         .collect()
+}
+
+/// Whether `point_fills` carries at least one drawn solid/`noFill` override within `0..count`
+/// (or covers every point in `0..count` when `require_all` is true).
+pub(super) fn has_bar_point_override(
+    point_fills: &[PointFill],
+    count: usize,
+    require_all: bool,
+) -> bool {
+    let drawn = |p: &PointFill| p.fill.value.is_some() || p.no_fill;
+    if require_all {
+        count > 0 && (0..count).all(|i| point_fills.iter().any(|p| p.index == i && drawn(p)))
+    } else {
+        point_fills.iter().any(|p| p.index < count && drawn(p))
+    }
+}
+
+/// Resolves per-point `c:dPt` fills for a bar/column series of `count` points with base solid
+/// fill `own` (or `base_no_fill`), returning `SeriesFill::Points` for a single-series bar chart
+/// when every point has a solid color (so its legend lists categories), or
+/// `SeriesFill::BarPoints` otherwise.
+pub(super) fn resolve_bar_point_fills(
+    own: Look<Option<DrawColor>>,
+    base_no_fill: bool,
+    mut point_fills: Vec<PointFill>,
+    (count, single_series): (usize, bool),
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Result<SeriesFill, ChartReason> {
+    warnings.extend(own.warnings, std::convert::identity);
+    let base = own.value;
+    let mut resolved = Vec::with_capacity(count);
+    let fallback = |base: &Option<DrawColor>| match (base, base_no_fill) {
+        (Some(c), _) => Ok(Some(c.clone())),
+        (None, true) => Ok(None),
+        (None, false) => Err(ChartReason::SeriesFill),
+    };
+    for index in 0..count {
+        let point = point_fills
+            .iter()
+            .position(|p| p.index == index)
+            .map(|at| point_fills.swap_remove(at));
+        let color = match point {
+            Some(p) => {
+                warnings.extend(p.fill.warnings, std::convert::identity);
+                match p.fill.value {
+                    Some(c) => Some(c),
+                    None if p.no_fill => None,
+                    None => fallback(&base)?,
+                }
+            }
+            None => fallback(&base)?,
+        };
+        resolved.push(color);
+    }
+    if single_series && resolved.iter().all(Option::is_some) {
+        Ok(SeriesFill::Points(resolved.into_iter().flatten().collect()))
+    } else {
+        Ok(SeriesFill::BarPoints {
+            base,
+            points: resolved,
+        })
+    }
 }

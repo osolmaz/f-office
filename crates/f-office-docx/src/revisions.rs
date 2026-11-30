@@ -121,7 +121,7 @@ const RUN_MARKS: [&str; 18] = [
 fn run_characters(doc: &Document, node: NodeId, settings: ReaderSettings) -> usize {
     doc.child_elements(node)
         .map(|child| {
-            let local = doc.element(child).map_or("", |e| e.name.local.as_str());
+            let local = doc.element(child).map_or("", |e| e.name.local);
             match local {
                 "AlternateContent" if doc.is(child, MC, "AlternateContent") => {
                     crate::body::alternate_branch(doc, child)
@@ -225,7 +225,7 @@ fn role(doc: &Document, node: NodeId) -> Role {
     if !in_w {
         return Role::Kept;
     }
-    let local = element.name.local.as_str();
+    let local = element.name.local;
     match local {
         // A deleted run or paragraph mark, and the mark of a deleted row.
         _ if REMOVED.contains(&local) => Role::Removed,

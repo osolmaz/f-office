@@ -575,6 +575,15 @@ impl<'d> PartReader<'d> {
     /// its type, as another value of the type.
     pub(crate) fn not_supported(&mut self, node: NodeId, place: ValuePlace, value: &'static str) {
         let element = self.element_name(node);
+        self.not_supported_named(element, place, value);
+    }
+
+    pub(crate) fn not_supported_named(
+        &mut self,
+        element: Name,
+        place: ValuePlace,
+        value: &'static str,
+    ) {
         self.unsupported.push(Unsupported {
             element,
             place,
@@ -586,7 +595,7 @@ impl<'d> PartReader<'d> {
     fn element_name(&self, node: NodeId) -> Name {
         self.doc
             .element(node)
-            .map_or_default(|element| Name::new(&element.name.local))
+            .map_or_default(|element| Name::new(element.name.local))
     }
 
     /// Adds the warnings of the values that did not read to `warnings`, each with the name of

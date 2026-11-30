@@ -97,13 +97,39 @@ pub(crate) fn xml(
 }
 
 /// Warns of each namespace prefix that the part `name` uses without a declaration.
-fn undeclared_prefixes(name: &str, prefixes: &[String], warnings: &mut Warnings) {
+pub(crate) fn undeclared_prefixes(name: &str, prefixes: &[String], warnings: &mut Warnings) {
     for prefix in prefixes {
         warnings.push(Warning::UndeclaredPrefix {
             part: Name::new(name),
             prefix: Name::new(prefix),
         });
     }
+}
+
+/// Parses already-read `bytes` of a part that holds text, with tracked revisions accepted
+/// according to `settings`.
+pub(crate) fn parse_text_bytes(
+    package: &Package,
+    (role, name): (Role, &str),
+    bytes: &[u8],
+    settings: ReaderSettings,
+    warnings: &mut Warnings,
+) -> Result<Option<(Document, NodeId)>, Error> {
+    let mut read = match (xml(package, (name, bytes), warnings), role.when_bad()) {
+        (Ok(read), _) => Some(read),
+        (Err(error), WhenBad::Stops) => return Err(Error::Xml(error)),
+        (Err(_), WhenBad::Skipped) => {
+            warnings.push(Warning::PartSkipped {
+                part: Name::new(name),
+                reason: Reason::NotXml,
+            });
+            None
+        }
+    };
+    if let Some((doc, _)) = &mut read {
+        settings.accept_revisions(doc);
+    }
+    Ok(read)
 }
 
 /// The part `name` of the package, parsed, with its root element: `None` when the package has

@@ -5,12 +5,12 @@
 //! the shape or the picture without it.
 
 use f_office_paint::{ColorEffect, Opacity, Rgb};
-use f_office_units::Length;
+use f_office_units::scale::{FULL_TURN, QUARTER_TURN};
+use f_office_units::{Length, fixed};
 use f_office_warnings::Warnings;
 use f_office_xml::{Document, NodeId};
 
 use crate::color::{DrawColor, PlaceholderModifiers, SchemeColors, percentage};
-use crate::fixed;
 use crate::theme::ShapeTheme;
 use crate::{A, Feature, Warning, attribute_of, emus_of, integer_of};
 
@@ -98,7 +98,7 @@ impl OuterShadow {
     /// 60,000ths of a degree) when `rotWithShape` is enabled.
     pub(crate) fn rotated_by(mut self, rotation: i64) -> Self {
         if self.turns_with_shape && rotation != 0 {
-            self.direction = (self.direction + rotation).rem_euclid(21_600_000);
+            self.direction = (self.direction + rotation).rem_euclid(FULL_TURN);
         }
         self
     }
@@ -121,6 +121,34 @@ impl Glow {
         self.color
             .resolve(&theme.colors)
             .map(|(rgb, opacity)| ShadowColor { rgb, opacity })
+    }
+}
+
+/// A downward vertical reflection of a shape or picture (`a:reflection`, ECMA-376 Part 1,
+/// 20.1.8.50) that a layout can draw: unscaled horizontally, mirrored vertically (`sy = -100%`),
+/// unskewed, bottom-aligned, fading downward, and placed `distance` below the outer bottom edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reflection {
+    /// The radius of its blur (`blurRad`), 0 for a sharp reflection.
+    pub blur: Length,
+    /// Opacity at and above `start_pos`, in thousandths of a percent (`stA`, `0..=100_000`).
+    pub start_alpha: i64,
+    /// Start position of the vertical fade along the reflected height (`stPos`, `0..=100_000`).
+    pub start_pos: i64,
+    /// Opacity at and below `end_pos`, in thousandths of a percent (`endA`, `0..=100_000`).
+    pub end_alpha: i64,
+    /// End position of the vertical fade along the reflected height (`endPos`, `0..=100_000`).
+    pub end_pos: i64,
+    /// Gap below the shape or picture's outer bottom edge (`dist`).
+    pub distance: Length,
+    /// Whether it turns with its shape (`rotWithShape`, true by default).
+    turns_with_shape: bool,
+}
+
+impl Reflection {
+    /// Whether the reflection turns with its shape (`rotWithShape`).
+    pub(crate) const fn turns_with_shape(&self) -> bool {
+        self.turns_with_shape
     }
 }
 
@@ -193,13 +221,82 @@ impl ReadGlow {
     }
 }
 
-/// The drawable outer shadow and glow (`a:glow`) of a shape's properties `props`, warning in
-/// `warnings` of every other unsupported effect or 3-D look.
+/// Outcome of reading `a:reflection` when it is handled without an unsupported-feature warning.
+enum ReadReflection {
+    /// Zero opacity throughout: draws nothing.
+    Empty,
+    /// Drawable downward reflection.
+    Drawn(Reflection),
+}
+
+impl ReadReflection {
+    fn into_option(self) -> Option<Reflection> {
+        match self {
+            Self::Empty => None,
+            Self::Drawn(reflection) => Some(reflection),
+        }
+    }
+}
+
+/// Reads `a:reflection` (`node`): `Some(ReadReflection::Drawn(..))` for a downward vertical
+/// reflection, `Some(ReadReflection::Empty)` when fully transparent, or `None` when unsupported.
+fn reflection_of(
+    doc: &Document,
+    node: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> Option<ReadReflection> {
+    let pct = |name: &str, default: i64, warnings: &mut Warnings<Warning>| {
+        attribute_of(doc, node, name, percentage, warnings).unwrap_or(default)
+    };
+    let sx = pct("sx", WHOLE_SCALE, warnings);
+    let sy = pct("sy", WHOLE_SCALE, warnings);
+    let kx = integer_of(doc, node, "kx", warnings).unwrap_or(0);
+    let ky = integer_of(doc, node, "ky", warnings).unwrap_or(0);
+    let fade_dir = integer_of(doc, node, "fadeDir", warnings).unwrap_or(QUARTER_TURN);
+    let dir = integer_of(doc, node, "dir", warnings).unwrap_or(0);
+    let algn_ok = doc
+        .attribute(node, None, "algn")
+        .is_none_or(|a| matches!(a, "b" | "bl" | "br"));
+    let blur = emus_of(doc, node, "blurRad", warnings).unwrap_or(Length::ZERO);
+    let distance = emus_of(doc, node, "dist", warnings).unwrap_or(Length::ZERO);
+    let plain = sx == WHOLE_SCALE
+        && sy == -WHOLE_SCALE
+        && kx == 0
+        && ky == 0
+        && fade_dir == QUARTER_TURN
+        && (distance == Length::ZERO || dir == QUARTER_TURN)
+        && algn_ok;
+    if !plain || blur < Length::ZERO || distance < Length::ZERO {
+        return None;
+    }
+    let start_alpha = pct("stA", WHOLE_SCALE, warnings).clamp(0, WHOLE_SCALE);
+    let start_pos = pct("stPos", 0, warnings).clamp(0, WHOLE_SCALE);
+    let end_alpha = pct("endA", 0, warnings).clamp(0, WHOLE_SCALE);
+    let end_pos = pct("endPos", WHOLE_SCALE, warnings).clamp(0, WHOLE_SCALE);
+    if start_alpha == 0 && end_alpha == 0 {
+        return Some(ReadReflection::Empty);
+    }
+    let turns_with_shape = doc
+        .attribute(node, None, "rotWithShape")
+        .is_none_or(crate::boolean);
+    Some(ReadReflection::Drawn(Reflection {
+        blur,
+        start_alpha,
+        start_pos,
+        end_alpha,
+        end_pos,
+        distance,
+        turns_with_shape,
+    }))
+}
+
+/// The drawable outer shadow, glow (`a:glow`), and reflection (`a:reflection`) of a shape's
+/// properties `props`, warning in `warnings` of every other unsupported effect or 3-D look.
 pub(crate) fn shape_effects_of(
     doc: &Document,
     props: NodeId,
     warnings: &mut Warnings<Warning>,
-) -> (Option<OuterShadow>, Option<Glow>) {
+) -> (Option<OuterShadow>, Option<Glow>, Option<Reflection>) {
     let list = doc.child(props, A, "effectLst");
     let shadow = list
         .and_then(|list| doc.child(list, A, "outerShdw"))
@@ -207,11 +304,17 @@ pub(crate) fn shape_effects_of(
     let glow = list
         .and_then(|list| doc.child(list, A, "glow"))
         .and_then(|node| glow_of(doc, node, warnings).map(|glow| (node, glow)));
-    let mut drawn = Vec::with_capacity(2);
+    let reflection = list
+        .and_then(|list| doc.child(list, A, "reflection"))
+        .and_then(|node| reflection_of(doc, node, warnings).map(|refl| (node, refl)));
+    let mut drawn = Vec::new();
     if let Some((node, _)) = &shadow {
         drawn.push(*node);
     }
     if let Some((node, _)) = &glow {
+        drawn.push(*node);
+    }
+    if let Some((node, _)) = &reflection {
         drawn.push(*node);
     }
     for feature in features(doc, props, &drawn, warnings) {
@@ -220,17 +323,24 @@ pub(crate) fn shape_effects_of(
     (
         shadow.map(|(_, shadow)| shadow),
         glow.and_then(|(_, glow)| glow.into_option()),
+        reflection.and_then(|(_, refl)| refl.into_option()),
     )
 }
 
-/// The drawable outer shadow, soft-edge radius (`a:softEdge`), and glow (`a:glow`) of a
-/// picture's properties `props` (`pic:spPr`), warning in `warnings` of every other unsupported
-/// effect or 3-D look. A soft edge or glow with `rad="0"` clears the warning and returns `None`.
+/// The drawable outer shadow, soft-edge radius (`a:softEdge`), glow (`a:glow`), and reflection
+/// (`a:reflection`) of a picture's properties `props` (`pic:spPr`), warning in `warnings` of every
+/// other unsupported effect or 3-D look. A soft edge or glow with `rad="0"`, or a reflection with
+/// zero opacity, clears the warning and returns `None`.
 pub(crate) fn picture_effects_of(
     doc: &Document,
     props: NodeId,
     warnings: &mut Warnings<Warning>,
-) -> (Option<OuterShadow>, Option<Length>, Option<Glow>) {
+) -> (
+    Option<OuterShadow>,
+    Option<Length>,
+    Option<Glow>,
+    Option<Reflection>,
+) {
     let list = doc.child(props, A, "effectLst");
     let shadow = list
         .and_then(|list| doc.child(list, A, "outerShdw"))
@@ -244,7 +354,10 @@ pub(crate) fn picture_effects_of(
     let glow = list
         .and_then(|list| doc.child(list, A, "glow"))
         .and_then(|node| glow_of(doc, node, warnings).map(|glow| (node, glow)));
-    let mut drawn = Vec::with_capacity(3);
+    let reflection = list
+        .and_then(|list| doc.child(list, A, "reflection"))
+        .and_then(|node| reflection_of(doc, node, warnings).map(|refl| (node, refl)));
+    let mut drawn = Vec::new();
     if let Some((node, _)) = &shadow {
         drawn.push(*node);
     }
@@ -252,6 +365,9 @@ pub(crate) fn picture_effects_of(
         drawn.push(*node);
     }
     if let Some((node, _)) = &glow {
+        drawn.push(*node);
+    }
+    if let Some((node, _)) = &reflection {
         drawn.push(*node);
     }
     for feature in features(doc, props, &drawn, warnings) {
@@ -262,6 +378,7 @@ pub(crate) fn picture_effects_of(
         shadow.map(|(_, shadow)| shadow),
         radius,
         glow.and_then(|(_, glow)| glow.into_option()),
+        reflection.and_then(|(_, refl)| refl.into_option()),
     )
 }
 
@@ -556,7 +673,7 @@ pub fn picture_effects(
         let Some(element) = doc.element(child) else {
             continue;
         };
-        let name = element.name.local.as_str();
+        let name = element.name.local;
         if !doc.is(child, A, name) {
             continue;
         }

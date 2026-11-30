@@ -10,7 +10,7 @@ use f_office_drawingml::custom::{CustomGeometry, LiteralPath, LiteralStep};
 use f_office_drawingml::shape::{Geometry, ShapeLook, quarter_turns};
 use f_office_fonts::FamilyName;
 use f_office_paint::{Opacity, Rgb};
-use f_office_units::scale::QUARTER_TURN;
+use f_office_units::scale::{FULL_TURN, QUARTER_TURN};
 use f_office_units::{Edges, Length, div_round_i128};
 use f_office_vml::css::{self, Style};
 use f_office_vml::path as vml_path;
@@ -25,7 +25,7 @@ use crate::floating::{
 };
 use crate::ns::{self, O, R, V, W, W10};
 use crate::params::{VML_ARC_SIZE, VML_STROKE_WEIGHT, VML_TEXT_BOX_INSETS, VML_WRAP_DISTANCE};
-use crate::picture::{Picture, VML_IMAGE, embedded_image, scale_to_original, turn};
+use crate::picture::{Picture, VML_IMAGE, any_turn, embedded_image, scale_to_original, turn};
 use crate::props::Align;
 use crate::reader::settings::{InlineVml, InlineVmlKind, VmlHolder};
 use crate::reader::{PartReader, attribute};
@@ -274,7 +274,7 @@ fn read_inline_shape(reader: &mut PartReader, shape: NodeId, style: &Style) -> O
     }
     let quarters = quarter_turns_of(reader, shape, style);
     turn_drawing(&mut floating, quarters);
-    text_box(reader, shape, &mut floating, quarters);
+    text_box(reader, shape, &mut floating, quarters != 0);
     Some(Content::Drawing(Rc::new(InlineDrawing {
         width,
         height,
@@ -299,9 +299,9 @@ const LAYOUT_FLOW: &Values<TextFlow> = &Values::new(&[
 ]);
 
 /// Reads the text box of a shape (`v:textbox`): its insets and its content. A box whose text
-/// is turned ([`LAYOUT_FLOW`]), or whose shape is turned by `quarters` quarter turns other
-/// than none ([`quarter_turns_of`]), is laid out across the box upright, with one warning.
-fn text_box(reader: &mut PartReader, shape: NodeId, floating: &mut Floating, quarters: i64) {
+/// is turned ([`LAYOUT_FLOW`]), or whose shape is rotated (`rotated`), is laid out across the box
+/// upright, with one warning.
+fn text_box(reader: &mut PartReader, shape: NodeId, floating: &mut Floating, rotated: bool) {
     let doc = reader.doc;
     if let Some(text_box) = doc.child(shape, V, "textbox") {
         floating.insets = insets(reader, text_box);
@@ -313,7 +313,7 @@ fn text_box(reader: &mut PartReader, shape: NodeId, floating: &mut Floating, qua
             // A turned text box is laid out across its box.
             let style = Style::new(doc.attribute(text_box, None, "style").unwrap_or(""));
             let flow = reader.style_keyword(text_box, &style, "layout-flow", LAYOUT_FLOW);
-            if flow == Some(TextFlow::Turned) || quarters != 0 {
+            if flow == Some(TextFlow::Turned) || rotated {
                 reader.feature_not_supported(Feature::TurnedTextBox);
             }
         }
@@ -433,13 +433,64 @@ fn skip_unread(reader: &mut PartReader, node: NodeId) {
     }
 }
 
-/// The whole quarter turns of a floating shape `shape` ([`quarter_turns_of`]), or 0 for a line
-/// of text that fills its box, which turns by its own angle as its layout reads it.
-fn turns(reader: &mut PartReader, shape: NodeId, style: &Style, floating: &Floating) -> i64 {
+/// The clockwise CSS `rotation` of a floating VML shape, in 60,000ths of a degree in
+/// `0..FULL_TURN`, or 0 for a `v:textpath` (which reads its own rotation).
+fn floating_rotation(
+    reader: &mut PartReader,
+    shape: NodeId,
+    style: &Style,
+    floating: &Floating,
+) -> i64 {
     if floating.text_path.is_some() {
         return 0;
     }
-    quarter_turns_of(reader, shape, style)
+    rotation_of(reader, shape, style)
+}
+
+/// Reads CSS `rotation` of `shape` in 60,000ths of a degree normalized into `0..FULL_TURN`.
+fn rotation_of(reader: &mut PartReader, shape: NodeId, style: &Style) -> i64 {
+    reader
+        .style_value(shape, style, "rotation", css::angle)
+        .unwrap_or(0)
+        .rem_euclid(FULL_TURN)
+}
+
+/// Converts a VML CSS `rotation` and CSS `flip` (where Word rotates first and flips second) into
+/// DrawingML's rotation angle (which flips first and rotates second).
+fn vml_to_drawingml_rotation(rotation: i64, css_flip: [bool; 2]) -> i64 {
+    let signed = if css_flip[0] ^ css_flip[1] {
+        -rotation
+    } else {
+        rotation
+    };
+    signed.rem_euclid(FULL_TURN)
+}
+
+/// Applies arbitrary clockwise `rotation` and `flip` to a floating VML shape or picture.
+/// Warns [`Feature::VmlRotation`] and draws upright only for cropped pictures at non-quarter
+/// angles.
+fn apply_floating_rotation(
+    reader: &mut PartReader,
+    floating: &mut Floating,
+    raw_rotation: i64,
+    css_flip: [bool; 2],
+    picture_flip: [bool; 2],
+) {
+    let dml_rot = vml_to_drawingml_rotation(raw_rotation, css_flip);
+    floating.look = floating.look.take().map(|look| look.turned(dml_rot));
+    let Some(picture) = &mut floating.picture else {
+        return;
+    };
+    if let Some(quarters) = quarter_turns(dml_rot) {
+        picture.turn = turn(quarters, picture_flip);
+    } else if picture.crop == Edges::default()
+        && let Some(turned) = any_turn(dml_rot, picture_flip)
+    {
+        picture.turn = Some(turned);
+    } else {
+        reader.feature_not_supported(Feature::VmlRotation);
+        picture.turn = turn(0, picture_flip);
+    }
 }
 
 /// What a shape `shape` without a picture draws: its line of text ([`text_path`]) in place of
@@ -541,10 +592,19 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
     if !apply_floating_geometry(reader, shape, style, (width, height), &mut floating) {
         return None;
     }
-    let quarters = turns(reader, shape, style, &floating);
-    turn_drawing(&mut floating, quarters);
+    let css_flip = if doc.is(shape, V, "line") {
+        [false; 2]
+    } else if let Some(look) = &floating.look {
+        look.flips()
+    } else {
+        reader
+            .style_keyword(shape, style, "flip", FLIP)
+            .unwrap_or([false; 2])
+    };
+    let rotation = floating_rotation(reader, shape, style, &floating);
+    apply_floating_rotation(reader, &mut floating, rotation, css_flip, css_flip);
     floating.wrap = wrap(reader, shape, style);
-    text_box(reader, shape, &mut floating, quarters);
+    text_box(reader, shape, &mut floating, rotation != 0);
     Some(floating)
 }
 
@@ -804,6 +864,12 @@ fn across(reader: &mut PartReader, shape: NodeId, style: &Style) -> Position {
 /// where the two places can differ.
 pub(crate) fn warn_text_column(reader: &mut PartReader, shape: NodeId) {
     reader.not_supported(shape, style_place(ACROSS.relative.0), TEXT);
+}
+
+/// Emits the same text-column warning using an already-captured element name (used by the
+/// streaming `<w:body>` reader after the single-block XML fragment has been dropped).
+pub(crate) fn warn_text_column_named(reader: &mut PartReader, element: f_office_warnings::Name) {
+    reader.not_supported_named(element, style_place(ACROSS.relative.0), TEXT);
 }
 
 /// How the text wraps around a VML shape, as the `type` of its `w10:wrap` names it.

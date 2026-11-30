@@ -12,7 +12,9 @@ mod pictures;
 #[cfg(any(test, feature = "development"))]
 pub mod suite;
 
-use f_office_docx::{PlacedLine, TextMap};
+#[cfg(any(test, feature = "development"))]
+use f_office_docx::PlacedLine;
+use f_office_docx::TextMap;
 use f_office_fonts::FontDb;
 use f_office_opc::Package;
 
@@ -31,7 +33,7 @@ pub use f_office_docx::{
     TextBlockKind, TextCluster, TextLine, TextStory,
 };
 pub use f_office_fonts::FontDb as FontDatabase;
-pub use f_office_opc::{Limits, XmlLimits};
+pub use f_office_opc::{Limits, RandomAccessRead, XmlLimits};
 pub use f_office_paint::{DisplayList, ImageFault, ImageFormat, Page};
 pub use f_office_units::Length;
 pub use f_office_warnings::Name;
@@ -256,6 +258,7 @@ impl Options {
 #[derive(Clone, Debug)]
 pub struct Document {
     list: DisplayList,
+    #[cfg(any(test, feature = "development"))]
     lines: Vec<PlacedLine>,
     #[cfg(any(test, feature = "development"))]
     tables: Vec<f_office_docx::TableColumns>,
@@ -327,6 +330,38 @@ impl Document {
         Self::open_package((&package, fonts, art), &options.layout())
     }
 
+    /// Opens a DOCX package from a caller-provided random-access byte source (such as a browser
+    /// `File.slice()` or OPFS sync handle) without copying the whole archive into memory.
+    ///
+    /// # Errors
+    ///
+    /// As [`Document::open`].
+    pub fn open_source(
+        source: std::sync::Arc<dyn RandomAccessRead>,
+        fonts: &FontDb,
+        options: &Options,
+    ) -> Result<Warned<Self>, Error> {
+        Self::open_source_with_art(source, fonts, &ArtPictures::new(), options)
+    }
+
+    /// Opens a DOCX package from a random-access byte source as [`Document::open_source`] does,
+    /// with art page-border pictures `art`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Document::open`].
+    pub fn open_source_with_art(
+        source: std::sync::Arc<dyn RandomAccessRead>,
+        fonts: &FontDb,
+        art: &ArtPictures,
+        options: &Options,
+    ) -> Result<Warned<Self>, Error> {
+        let package =
+            f_office_docx::timing::span("open", || Package::open_source(source, &options.limits))
+                .map_err(Error::Package)?;
+        Self::open_package((&package, fonts, art), &options.layout())
+    }
+
     /// Opens a DOCX file within `limits` with its fonts and art pictures, and lays it out with
     /// the layout's own options, as [`Document::open_with_art`] does.
     fn open_with(
@@ -355,7 +390,7 @@ impl Document {
         #[cfg(not(any(test, feature = "development")))]
         let f_office_docx::LaidOut {
             mut list,
-            lines,
+            lines: _,
             text_blocks,
             text_map,
             tables: _,
@@ -393,6 +428,7 @@ impl Document {
         Ok(Warned::new(
             Self {
                 list,
+                #[cfg(any(test, feature = "development"))]
                 lines,
                 #[cfg(any(test, feature = "development"))]
                 tables,
@@ -454,7 +490,7 @@ impl Document {
     /// on the page. It is empty past the last page.
     #[must_use]
     pub fn text_map(&self, index: usize) -> Vec<TextLine> {
-        self.text_map.page(&self.lines, index)
+        self.text_map.page(index)
     }
 
     /// The text maps of the pages at `indices`, each as [`Document::text_map`] gives it, from
@@ -462,7 +498,7 @@ impl Document {
     /// reads the body once and not once for each page.
     #[must_use]
     pub fn text_maps(&self, indices: &[usize]) -> Vec<Vec<TextLine>> {
-        self.text_map.pages(&self.lines, indices)
+        self.text_map.pages(indices)
     }
 
     /// The text of `story` by paragraph (**Story text**): the texts of the paragraph's laid out
@@ -470,7 +506,7 @@ impl Document {
     /// hidden text is left out, and an automatic hyphen at a wrap is not in it.
     #[must_use]
     pub fn story_text(&self, story: TextStory) -> Vec<StoryParagraph> {
-        self.text_map.story(&self.lines, story)
+        self.text_map.story(story)
     }
 
     /// Writes the pages as a PDF file, with the fonts subset and embedded, and with the warnings
@@ -487,6 +523,24 @@ impl Document {
         let pdf = f_office_docx::timing::span("pdf", || f_office_pdf::write_pdf(&self.list, fonts))
             .map_err(Error::Pdf)?;
         Ok(Warned::new(pdf.value, pdf.warnings.map(Warning::Pdf)))
+    }
+
+    /// Streams the pages directly as a PDF 1.7 document into `writer` without buffering the
+    /// complete PDF bytes in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pages cannot be written as PDF or when writing to `writer` fails.
+    pub fn write_pdf_to<W: std::io::Write>(
+        &self,
+        fonts: &FontDb,
+        writer: &mut W,
+    ) -> Result<Warned<()>, Error> {
+        let pdf = f_office_docx::timing::span("pdf", || {
+            f_office_pdf::write_pdf_to(&self.list, fonts, writer)
+        })
+        .map_err(Error::Pdf)?;
+        Ok(Warned::new((), pdf.warnings.map(Warning::Pdf)))
     }
 }
 

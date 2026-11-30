@@ -6,10 +6,13 @@
 //! (`f_office::error_chain`). The doc comments here become the comments in
 //! the generated JavaScript and TypeScript files.
 
+use std::sync::Arc;
+
 use f_office_raster::{Pixmap, Warned};
-use js_sys::Uint8ClampedArray;
+use js_sys::{Function, Uint8ClampedArray};
 use wasm_bindgen::prelude::*;
 
+use crate::source::{ChunkCallbackWriter, JsRandomAccessSource};
 use crate::{Document, Error, FontNeed, OutlineEntry, Renderer, TextRun};
 
 /// The JavaScript error of an error: its whole chain, since JavaScript sees only the message.
@@ -125,6 +128,64 @@ impl JsRenderer {
     pub fn fonts_needed(docx: &[u8], target: Option<String>) -> Result<Vec<JsFontNeed>, JsError> {
         crate::document::options(target.as_deref())
             .and_then(|options| Renderer::fonts_needed(docx, &options))
+            .map(|needs| needs.into_iter().map(JsFontNeed).collect())
+            .map_err(|error| js(&error))
+    }
+
+    /// Lays out a DOCX file from a JavaScript random-access byte source (`readAt(offset, length)
+    /// -> Uint8Array`) without copying the archive into WebAssembly linear memory.
+    ///
+    /// # Errors
+    ///
+    /// Throws when `byteLength` is invalid, `target`/`now` is invalid, or the DOCX file cannot be
+    /// read.
+    #[wasm_bindgen(js_name = openDocxSource)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "wasm-bindgen passes JS closures and optional strings by value"
+    )]
+    pub fn open_docx_source(
+        &self,
+        byte_length: f64,
+        read_at: Function,
+        target: Option<String>,
+        now: Option<String>,
+        mobile: Option<bool>,
+    ) -> Result<JsDocument, JsError> {
+        let len = js_byte_length(byte_length)?;
+        let source = Arc::new(JsRandomAccessSource::new(len, read_at));
+        crate::document::options_at(target.as_deref(), now.as_deref())
+            .and_then(|mut options| {
+                if mobile == Some(true) {
+                    options.limits = f_office::Limits::mobile();
+                }
+                self.0.open_docx_source(source, &options)
+            })
+            .map(JsDocument)
+            .map_err(|error| js(&error))
+    }
+
+    /// Returns the fonts that a DOCX file asks for, reading lazily from a JavaScript random-access
+    /// byte source (`readAt(offset, length) -> Uint8Array`) without copying the archive into WASM
+    /// linear memory.
+    ///
+    /// # Errors
+    ///
+    /// Throws when `byteLength` is invalid, `target` is unknown, or the DOCX file cannot be read.
+    #[wasm_bindgen(js_name = fontsNeededSource)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "wasm-bindgen passes JS closures and optional strings by value"
+    )]
+    pub fn fonts_needed_source(
+        byte_length: f64,
+        read_at: Function,
+        target: Option<String>,
+    ) -> Result<Vec<JsFontNeed>, JsError> {
+        let len = js_byte_length(byte_length)?;
+        let source = Arc::new(JsRandomAccessSource::new(len, read_at));
+        crate::document::options(target.as_deref())
+            .and_then(|options| Renderer::fonts_needed_source(source, &options))
             .map(|needs| needs.into_iter().map(JsFontNeed).collect())
             .map_err(|error| js(&error))
     }
@@ -277,6 +338,40 @@ impl JsDocument {
             .map(|pdf| pdf.value)
             .map_err(|error| js(&error))
     }
+
+    /// Streams the laid-out pages as PDF 1.7 chunks into `onChunk(chunk: Uint8Array)` without
+    /// buffering the complete PDF in WebAssembly linear memory, returning distinct PDF warnings.
+    ///
+    /// # Errors
+    ///
+    /// Throws when the pages cannot be written as PDF or `onChunk` throws.
+    #[wasm_bindgen(js_name = writePdfTo)]
+    pub fn write_pdf_to(&self, on_chunk: Function) -> Result<Vec<String>, JsError> {
+        let mut writer = ChunkCallbackWriter::new(on_chunk);
+        self.0
+            .write_pdf_to(&mut writer)
+            .map(|warned| {
+                warned
+                    .warnings
+                    .iter()
+                    .map(|(warning, _)| warning.to_string())
+                    .collect()
+            })
+            .map_err(|error| js(&error))
+    }
+}
+
+/// Converts a non-negative finite JS integer byte length to `u64`.
+fn js_byte_length(byte_length: f64) -> Result<u64, JsError> {
+    if !byte_length.is_finite() || byte_length < 0.0 || byte_length.fract() != 0.0 {
+        return Err(JsError::new("byteLength must be a non-negative integer"));
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "validated finite, non-negative, integral f64"
+    )]
+    Ok(byte_length as u64)
 }
 
 /// One drawn page: RGBA pixels with their width and height, and the warnings of the drawing.

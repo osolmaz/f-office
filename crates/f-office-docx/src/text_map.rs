@@ -61,11 +61,19 @@ impl TextStory {
     /// The stories that run over the pages of the document; the others lie on one page each.
     pub const RUNNING: [Self; 3] = [Self::Body, Self::Footnotes, Self::Endnotes];
 
-    /// The story of `line`. A frame or text box of a header, a footer or a footnote reads in
-    /// that story.
-    const fn of(line: &PlacedLine) -> Self {
-        let page = line.page;
-        match (line.story, line.part) {
+    /// The story of a placed line.
+    const fn of_placed(line: &PlacedLine) -> Self {
+        Self::from_parts(line.page, line.story, line.part)
+    }
+
+    /// The story of a compact line. A frame or text box of a header, a footer or a footnote reads
+    /// in that story.
+    const fn of_compact(line: &CompactLine) -> Self {
+        Self::from_parts(line.page, line.story, line.part)
+    }
+
+    const fn from_parts(page: usize, story: LineStory, part: StoryPart) -> Self {
+        match (story, part) {
             (LineStory::Header, _) => Self::Header { page },
             (LineStory::Footer, _) => Self::Footer { page },
             (LineStory::Footnote, _) => Self::Footnotes,
@@ -188,40 +196,94 @@ pub struct TextLine {
     pub turn: Option<LineTurn>,
 }
 
-/// What the text map keeps of a laid out document besides its upright lines: the address of
-/// each paragraph of every story, the hyperlinks and bookmarks of the paragraphs that have
-/// some, and the turned lines, each with the index of the upright line before which it reads.
+/// Compact per-line entry retained by [`TextMap`]: keeps only the 9 fields required for reading,
+/// selecting, and searching text, dropping layout diagnostics (`steps`, `drawn`, `Fit`, rests).
+#[derive(Clone, Debug)]
+struct CompactLine {
+    paragraph: ParagraphId,
+    page: usize,
+    story: LineStory,
+    part: StoryPart,
+    cell: Option<CellPlace>,
+    top: Length,
+    height: Length,
+    baseline: Length,
+    text: LineText,
+}
+
+impl CompactLine {
+    fn from_ref(line: &PlacedLine) -> Self {
+        Self {
+            paragraph: line.paragraph,
+            page: line.page,
+            story: line.story,
+            part: line.part,
+            cell: line.cell,
+            top: line.top,
+            height: line.height,
+            baseline: line.baseline,
+            text: line.text.clone(),
+        }
+    }
+
+    fn from_owned(line: PlacedLine) -> Self {
+        Self {
+            paragraph: line.paragraph,
+            page: line.page,
+            story: line.story,
+            part: line.part,
+            cell: line.cell,
+            top: line.top,
+            height: line.height,
+            baseline: line.baseline,
+            text: line.text,
+        }
+    }
+}
+
+/// Self-contained compact reading-order text index of a laid-out document: holds paragraph
+/// addresses, hyperlinks/bookmarks, and compact per-line text/cluster metadata without retaining
+/// full [`PlacedLine`] layout diagnostics.
 #[derive(Clone, Debug, Default)]
 pub struct TextMap {
     addresses: HashMap<ParagraphId, Address>,
     marks: HashMap<ParagraphId, RunMarks>,
-    turned: Vec<(usize, PlacedLine)>,
+    lines: Vec<CompactLine>,
 }
 
 impl TextMap {
-    /// The text map whose paragraphs have `addresses` and the hyperlinks and bookmarks of
-    /// `marks`, with the turned lines `turned` as [`turned_apart`] gives them.
+    /// Builds a self-contained [`TextMap`] from `addresses`, `marks`, upright `lines`, and
+    /// `turned` lines (as returned by [`turned_apart`]), merged in reading order.
     pub(crate) fn new(
         (addresses, marks): (
             HashMap<ParagraphId, Address>,
             HashMap<ParagraphId, RunMarks>,
         ),
+        upright: &[PlacedLine],
         turned: Vec<(usize, PlacedLine)>,
     ) -> Self {
+        let mut turned = turned.into_iter().peekable();
+        let mut lines = Vec::with_capacity(upright.len() + turned.len());
+        for (index, line) in upright.iter().enumerate() {
+            while let Some((_, before)) = turned.next_if(|&(at, _)| at <= index) {
+                lines.push(CompactLine::from_owned(before));
+            }
+            lines.push(CompactLine::from_ref(line));
+        }
+        lines.extend(turned.map(|(_, line)| CompactLine::from_owned(line)));
         Self {
             addresses,
             marks,
-            turned,
+            lines,
         }
     }
 
-    /// The lines of `lines`, the upright lines that the map was made with, and its turned lines
-    /// on the page `page`, in reading order: the header, the body, the endnotes, the frames,
+    /// The lines on `page` in reading order: the header, the body, the endnotes, the frames,
     /// the text boxes, the footnotes and the footer, and the lines of each story in the order
-    /// of the layout, but for the cells of a table row, which read in their order.
+    /// of the layout, with table row cells reading in cell order.
     #[must_use]
-    pub fn page(&self, lines: &[PlacedLine], page: usize) -> Vec<TextLine> {
-        self.pages(lines, &[page]).pop().unwrap_or_default()
+    pub fn page(&self, page: usize) -> Vec<TextLine> {
+        self.pages(&[page]).pop().unwrap_or_default()
     }
 
     /// The lines of each page of `pages` in reading order, as [`Self::page`] gives them, from
@@ -229,23 +291,23 @@ impl TextMap {
     /// many pages, such as the body, is read once for all of them. A page that `pages` names
     /// twice has its lines at its last place only.
     #[must_use]
-    pub fn pages(&self, lines: &[PlacedLine], pages: &[usize]) -> Vec<Vec<TextLine>> {
+    pub fn pages(&self, pages: &[usize]) -> Vec<Vec<TextLine>> {
         let slots: HashMap<usize, usize> = pages
             .iter()
             .enumerate()
             .map(|(slot, &page)| (page, slot))
             .collect();
-        let lines = self.ordered(lines);
-        let mut stories: Vec<TextStory> = lines
+        let mut stories: Vec<TextStory> = self
+            .lines
             .iter()
             .filter(|line| slots.contains_key(&line.page))
-            .map(|line| TextStory::of(line))
+            .map(TextStory::of_compact)
             .collect();
         stories.sort_unstable();
         stories.dedup();
         let mut maps = vec![Vec::new(); pages.len()];
         for story in stories {
-            for (line, text_line) in self.read(&lines, story).lines {
+            for (line, text_line) in self.read(story).lines {
                 if let Some(map) = slots.get(&line.page).and_then(|&slot| maps.get_mut(slot)) {
                     map.push(text_line);
                 }
@@ -254,37 +316,25 @@ impl TextMap {
         maps
     }
 
-    /// The text of `story` in `lines`, the upright lines that the map was made with, and in its
-    /// turned lines by paragraph.
+    /// The text of `story` by paragraph.
     #[must_use]
-    pub fn story(&self, lines: &[PlacedLine], story: TextStory) -> Vec<StoryParagraph> {
-        self.read(&self.ordered(lines), story).paragraphs
+    pub fn story(&self, story: TextStory) -> Vec<StoryParagraph> {
+        self.read(story).paragraphs
     }
 
-    /// The upright lines `lines` with the turned lines among them, each before the upright line
-    /// whose index it keeps.
-    fn ordered<'a>(&'a self, lines: &'a [PlacedLine]) -> Vec<&'a PlacedLine> {
-        let mut turned = self.turned.iter().peekable();
-        let mut ordered = Vec::with_capacity(lines.len() + self.turned.len());
-        for (index, line) in lines.iter().enumerate() {
-            while let Some((_, before)) = turned.next_if(|&&(at, _)| at <= index) {
-                ordered.push(before);
-            }
-            ordered.push(line);
-        }
-        ordered.extend(turned.map(|(_, line)| line));
-        ordered
-    }
-
-    /// Reads the lines of `story` in `lines` into its paragraphs and text lines. The paragraphs
-    /// come in the order of their first lines, so the lines of a paragraph that another
-    /// paragraph's lines interrupt still join.
-    fn read<'a>(&self, lines: &[&'a PlacedLine], story: TextStory) -> Read<'a> {
+    /// Reads the lines of `story` into its paragraphs and text lines. The paragraphs come in the
+    /// order of their first lines, so the lines of a paragraph that another paragraph's lines
+    /// interrupt still join.
+    fn read(&self, story: TextStory) -> Read<'_> {
         let mut read = Read::default();
         let mut indices: HashMap<ParagraphId, usize> = HashMap::new();
         // The paragraph and the run spans of each paragraph of `read`, in its text.
         let mut spans: Vec<(ParagraphId, Vec<RunSpan>)> = Vec::new();
-        for &line in lines.iter().filter(|line| TextStory::of(line) == story) {
+        for line in self
+            .lines
+            .iter()
+            .filter(|line| TextStory::of_compact(line) == story)
+        {
             let text = &line.text;
             let paragraph = match indices.entry(line.paragraph) {
                 Entry::Occupied(entry) => *entry.get(),
@@ -332,18 +382,18 @@ impl TextMap {
     }
 }
 
-/// The paragraphs and the text lines of one story, each line with the placed line that it is
+/// The paragraphs and the text lines of one story, each line with the compact line that it is
 /// read from.
 #[derive(Default)]
 struct Read<'a> {
     paragraphs: Vec<StoryParagraph>,
-    lines: Vec<(&'a PlacedLine, TextLine)>,
+    lines: Vec<(&'a CompactLine, TextLine)>,
 }
 
 /// The text line of `line`, whose text `text` starts at `start` in the text of the paragraph
 /// `paragraph` of `story`.
 fn text_line(
-    line: &PlacedLine,
+    line: &CompactLine,
     text: &LineText,
     (story, paragraph): (TextStory, usize),
     start: u32,
@@ -408,7 +458,7 @@ fn place_run(upright: &[PlacedLine], run: Vec<PlacedLine>) -> Vec<(usize, Placed
     let of_outer = |line: &PlacedLine| {
         line.cell
             .filter(|cell| Some(cell.table) == outer)
-            .map(|cell| (cell, TextStory::of(line)))
+            .map(|cell| (cell, TextStory::of_placed(line)))
     };
     let mut frame = run.iter().find_map(of_outer);
     let mut found: Option<((CellPlace, TextStory), usize)> = None;
@@ -435,7 +485,7 @@ fn place_run(upright: &[PlacedLine], run: Vec<PlacedLine>) -> Vec<(usize, Placed
 fn before_later_cells(upright: &[PlacedLine], (cell, story): (CellPlace, TextStory)) -> usize {
     let mut before = upright.len();
     for (index, other) in upright.iter().enumerate().rev() {
-        let Some(other_cell) = other.cell.filter(|_| TextStory::of(other) == story) else {
+        let Some(other_cell) = other.cell.filter(|_| TextStory::of_placed(other) == story) else {
             continue;
         };
         if other_cell.table == cell.table && other_cell.row < cell.row {

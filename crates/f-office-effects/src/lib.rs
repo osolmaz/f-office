@@ -106,6 +106,67 @@ pub enum Scene {
     Gradient(Gradient),
     /// A vertically reflected shape or text run with linear opacity fade and optional blur.
     Reflection(Reflection),
+    /// A vertically reflected picture or multi-color shape with linear opacity fade and optional
+    /// blur.
+    SurfaceReflection(SurfaceReflection),
+}
+
+/// One colored vector layer of a [`SurfaceReflection`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColoredLayer {
+    /// The outline in picture pixels, already vertically mirrored.
+    pub outline: Outline,
+    /// Its RGB color.
+    pub color: [u8; 3],
+    /// Its opacity as a share of [`WHOLE`].
+    pub opacity: Share,
+}
+
+/// The content reflected by a [`SurfaceReflection`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReflectionContent {
+    /// A raster picture resampled vertically mirrored inside `(pad_x, pad_y, content_width,
+    /// content_height)`.
+    Picture {
+        /// The encoded format of `data`.
+        format: MaskFormat,
+        /// The encoded raster image bytes.
+        data: Vec<u8>,
+        /// Crop fractions `[left, top, right, bottom]` in [`WHOLE`] units.
+        crop: [i32; 4],
+        /// Optional solid border drawn around the picture box.
+        border: Option<SoftEdgeBorder>,
+        /// Optional clip outline in picture pixels (already vertically mirrored).
+        clip: Option<Outline>,
+        /// Horizontal offset of the reflected content box from the picture's left edge.
+        pad_x: PixelLength,
+        /// Vertical offset of the reflected content box from the picture's top edge.
+        pad_y: PixelLength,
+        /// Width of the reflected content box in picture pixels.
+        content_width: PixelLength,
+        /// Height of the reflected content box in picture pixels.
+        content_height: PixelLength,
+    },
+    /// Colored vector layers (fill and/or stroke), composited back-to-front.
+    Layers(Vec<ColoredLayer>),
+}
+
+/// A vertically reflected DrawingML picture or shape (`a:reflection`) with a linear vertical
+/// opacity fade and optional Gaussian blur.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceReflection {
+    /// The reflected content (raster picture or colored vector layers).
+    pub content: ReflectionContent,
+    /// The standard deviation of the Gaussian blur in effect-picture pixels.
+    pub blur: PixelLength,
+    /// Start of the vertical opacity fade in effect-picture pixels (`stPos`).
+    pub fade_start_y: PixelLength,
+    /// End of the vertical opacity fade in effect-picture pixels (`endPos`).
+    pub fade_end_y: PixelLength,
+    /// Opacity at and above `fade_start_y`, at most one whole.
+    pub start_opacity: Share,
+    /// Opacity at and below `fade_end_y`, at most one whole.
+    pub end_opacity: Share,
 }
 
 /// A vertically reflected shape or text run drawn as an effect picture: rasterizes `outlines`
@@ -432,9 +493,11 @@ impl Picture {
             Scene::Pie(pie) => {
                 pie::top_point((self.width, self.height), pie, angle, reach, explosion)
             }
-            Scene::Shadow(_) | Scene::SoftEdge(_) | Scene::Gradient(_) | Scene::Reflection(_) => {
-                None
-            }
+            Scene::Shadow(_)
+            | Scene::SoftEdge(_)
+            | Scene::Gradient(_)
+            | Scene::Reflection(_)
+            | Scene::SurfaceReflection(_) => None,
         }
     }
 
@@ -444,9 +507,11 @@ impl Picture {
     pub fn slice_rim_point(&self, angle: Angle, explosion: u32) -> Option<PicturePoint> {
         match &self.scene {
             Scene::Pie(pie) => pie::rim_point((self.width, self.height), pie, angle, explosion),
-            Scene::Shadow(_) | Scene::SoftEdge(_) | Scene::Gradient(_) | Scene::Reflection(_) => {
-                None
-            }
+            Scene::Shadow(_)
+            | Scene::SoftEdge(_)
+            | Scene::Gradient(_)
+            | Scene::Reflection(_)
+            | Scene::SurfaceReflection(_) => None,
         }
     }
 }
@@ -522,6 +587,11 @@ where
         Scene::SoftEdge(_) => return Err(DrawError::Unfit),
         Scene::Gradient(gradient) => gradient::draw((width, height), gradient)?,
         Scene::Reflection(reflection) => reflection::draw((width, height), reflection)?,
+        Scene::SurfaceReflection(sr) => {
+            reflection::draw_surface((width, height), sr, remaining, |_, _, _| {
+                Err(DrawError::Unfit)
+            })?
+        }
     };
     Ok(Rgba {
         width,
@@ -531,7 +601,8 @@ where
 }
 
 /// Like [`draw`], calling `decode_rgba` to decode an encoded raster image for a shadow's picture
-/// mask or a [`Scene::SoftEdge`] picture, passing the remaining byte budget.
+/// mask, a [`Scene::SoftEdge`] picture, or a [`Scene::SurfaceReflection`] picture, passing the
+/// remaining byte budget.
 ///
 /// # Errors
 ///
@@ -569,6 +640,9 @@ where
         }
         Scene::Gradient(gradient) => gradient::draw((width, height), gradient)?,
         Scene::Reflection(reflection) => reflection::draw((width, height), reflection)?,
+        Scene::SurfaceReflection(sr) => {
+            reflection::draw_surface((width, height), sr, remaining, decode_rgba)?
+        }
     };
     Ok(Rgba {
         width,

@@ -109,15 +109,15 @@ fn warns_of_emf_records_that_would_change_the_drawing_and_not_of_the_others() {
         record(20, &le(&[13])),
         record(32, &le(&[3, 3, 1, 1])),
         record(38, &le(&[4, 0, 0, 0, 0])),
-        // A curve of a type that the player does not play, twice.
-        record(85, &le(&[0, 0, 0, 0, 1, 0])),
-        record(85, &le(&[0, 0, 0, 0, 1, 0])),
-        // Modes that the player does not keep: an opaque background, an exclusive-or mix and a
-        // viewport scaled by two, and a dashed pen.
-        record(18, &le(&[2])),
+        // A record of a type that the player does not play, twice (`EMR_EXTFLOODFILL`).
+        record(53, &le(&[0, 0, 0, 0])),
+        record(53, &le(&[0, 0, 0, 0])),
+        // Modes that the player does not keep: an unknown background mode, an exclusive-or mix,
+        // RTL layout, and an alternate pen style.
+        record(18, &le(&[99])),
         record(20, &le(&[7])),
-        record(31, &le(&[2, 1, 1, 1])),
-        record(38, &le(&[5, 1, 0, 0, 0])),
+        record(115, &le(&[1])),
+        record(38, &le(&[5, 8, 0, 0, 0])),
         // A record that the player plays and that does not read, and a copy without a bitmap.
         record(22, &[]),
         blit_without_bitmap,
@@ -129,10 +129,10 @@ fn warns_of_emf_records_that_would_change_the_drawing_and_not_of_the_others() {
     assert_eq!(
         warnings(&played),
         [
-            (skipped(Emf(codes::EMR_POLYBEZIER16)), 2),
+            (skipped(Emf(codes::EMR_EXTFLOODFILL)), 2),
             (not_honoured(Emf(codes::EMR_SETBKMODE)), 1),
             (not_honoured(Emf(codes::EMR_SETROP2)), 1),
-            (not_honoured(Emf(codes::EMR_SCALEVIEWPORTEXTEX)), 1),
+            (not_honoured(Emf(codes::EMR_SETLAYOUT)), 1),
             (not_honoured(Emf(codes::EMR_CREATEPEN)), 1),
             (skipped(Emf(codes::EMR_SETTEXTALIGN)), 1),
             (skipped(Emf(codes::EMR_BITBLT)), 1),
@@ -160,21 +160,21 @@ fn warns_of_wmf_records_that_would_change_the_drawing_and_not_of_the_others() {
         wmf_record(0x0626, &[0x000F, 0]),
         wmf_record(0x0102, &[1]),
         wmf_record(0x02FA, &[0, 1, 0, 0, 0]),
-        // An arc, which the player does not play, an escape to the printer and a pattern
+        // A flood fill, which the player does not play, an escape to the printer and a pattern
         // brush.
-        wmf_record(0x0817, &[0, 0, 0, 0, 10, 10, 0, 0]),
+        wmf_record(0x0419, &[0, 0, 10, 10]),
         wmf_record(0x0626, &[0x0014, 0]),
         wmf_record(0x0142, &[5, 0]),
-        // An opaque background, a dashed pen and extra space after each character.
-        wmf_record(0x0102, &[2]),
-        wmf_record(0x02FA, &[1, 1, 0, 0, 0]),
+        // An unknown background mode, an alternate pen style and extra space after each character.
+        wmf_record(0x0102, &[99]),
+        wmf_record(0x02FA, &[8, 1, 0, 0, 0]),
         wmf_record(0x0108, &[3]),
     ];
     let played = play_wmf(&wmf(&records), frame()).unwrap();
     assert_eq!(
         warnings(&played),
         [
-            (skipped(wmf_type(codes::META_ARC)), 1),
+            (skipped(wmf_type(codes::META_FLOODFILL)), 1),
             (skipped(wmf_type(codes::META_ESCAPE)), 1),
             (skipped(wmf_type(codes::META_DIBCREATEPATTERNBRUSH)), 1),
             (not_honoured(wmf_type(codes::META_SETBKMODE)), 1),
@@ -252,7 +252,6 @@ fn warns_of_emf_records_that_it_draws_in_another_way_than_they_ask() {
     assert_eq!(
         warnings(&played),
         [
-            (drawn_otherwise(Emf(codes::EMR_ROUNDRECT)), 1),
             (drawn_otherwise(Emf(codes::EMR_RESTOREDC)), 1),
             (drawn_otherwise(Emf(codes::EMR_EXTTEXTOUTW)), 2),
             (drawn_otherwise(Emf(codes::EMR_STRETCHDIBITS)), 2),
@@ -311,13 +310,13 @@ fn warns_of_emf_values_that_it_reads_as_a_default() {
         record(19, &le(&[3])),
         record(22, &le(&[0x100])),
         record(39, &le(&[3, 0])),
-        // The width at 16, the strike-out at 34 and the character set at 35 of the record.
+        // The width at 16 and the character set at 35 of the record warn; strike-out at 34 does not.
         font_with(8, 5),
         font_with(26, 1),
         font_with(27, 3),
         font_with(27, 1),
         record(37, &le(&[9])),
-        record(37, &(0x8000_0000_u32 | 0x12).to_le_bytes()),
+        record(37, &(0x8000_0000_u32 | 0x99).to_le_bytes()),
         record(82, &font("Arial", -12, 400)),
         record(37, &le(&[2])),
         text_with(0x2000, &[6, 0, 7, 0]),
@@ -336,7 +335,7 @@ fn warns_of_emf_values_that_it_reads_as_a_default() {
             (not_honoured(Emf(codes::EMR_SETPOLYFILLMODE)), 1),
             (not_honoured(Emf(codes::EMR_SETTEXTALIGN)), 1),
             (not_honoured(Emf(codes::EMR_CREATEBRUSHINDIRECT)), 1),
-            (not_honoured(Emf(codes::EMR_EXTCREATEFONTINDIRECTW)), 3),
+            (not_honoured(Emf(codes::EMR_EXTCREATEFONTINDIRECTW)), 2),
             (skipped(Emf(codes::EMR_SELECTOBJECT)), 2),
             (pdy, 1),
         ]
@@ -388,19 +387,11 @@ fn warns_of_wmf_records_that_it_draws_in_another_way_or_reads_as_a_default() {
     assert_eq!(
         warnings(&played),
         [
-            (drawn_otherwise(wmf_type(codes::META_ROUNDRECT)), 1),
             (not_honoured(wmf_type(codes::META_SETPOLYFILLMODE)), 1),
             (not_honoured(wmf_type(codes::META_SETTEXTALIGN)), 1),
-            (not_honoured(wmf_type(codes::META_CREATEFONTINDIRECT)), 3),
+            (not_honoured(wmf_type(codes::META_CREATEFONTINDIRECT)), 2),
             (skipped(wmf_type(codes::META_SELECTOBJECT)), 1),
             (not_honoured(wmf_type(codes::META_CREATEBRUSHINDIRECT)), 1),
-            (
-                Warning::OptionNotHonoured {
-                    record: wmf_type(codes::META_EXTTEXTOUT),
-                    option: 4
-                },
-                1
-            ),
         ]
     );
 }
@@ -489,8 +480,7 @@ fn keeps_each_wmf_record_of_the_mapping_and_leaves_out_the_clips_and_a_scale_by_
         // A scale of the viewport by 2/0 down, and of the window by 3/0 across.
         wmf_record(0x0412, &[0, 2, 1, 1]),
         wmf_record(0x0410, &[1, 1, 0, 3]),
-        // A clip to a box, a box cut out of the clip, a move of the clip and a clip region.
-        wmf_record(0x0416, &[60, 80, 10, 20]),
+        // A box cut out of the clip, a move of the clip and a clip region.
         wmf_record(0x0415, &[30, 30, 20, 20]),
         wmf_record(0x0220, &[1, 1]),
         wmf_record(0x012C, &[0]),
@@ -503,7 +493,6 @@ fn keeps_each_wmf_record_of_the_mapping_and_leaves_out_the_clips_and_a_scale_by_
         [
             (skipped(wmf_type(codes::META_SCALEVIEWPORTEXT)), 1),
             (skipped(wmf_type(codes::META_SCALEWINDOWEXT)), 1),
-            (skipped(wmf_type(codes::META_INTERSECTCLIPRECT)), 1),
             (skipped(wmf_type(codes::META_EXCLUDECLIPRECT)), 1),
             (skipped(wmf_type(codes::META_OFFSETCLIPRGN)), 1),
             (skipped(wmf_type(codes::META_SELECTCLIPREGION)), 1),

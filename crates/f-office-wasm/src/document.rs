@@ -2,11 +2,13 @@
 
 use std::cell::RefCell;
 use std::fmt;
+use std::io::Write;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use f_office::{
     Address, ArtPictures, ArtPicturesError, Configuration, ConfigurationError, DateTime, Options,
-    StoryParagraph, Target, TextLine, TextStory,
+    RandomAccessRead, StoryParagraph, Target, TextLine, TextStory,
 };
 use f_office_fonts::{FontDb, FontError};
 use f_office_paint::Page;
@@ -144,6 +146,43 @@ impl Renderer {
         })
     }
 
+    /// Lays out a DOCX file into pages from a random-access byte source (such as browser
+    /// `File.slice()` or OPFS) without copying the full archive into memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source is not a readable DOCX file.
+    pub fn open_docx_source(
+        &self,
+        source: Arc<dyn RandomAccessRead>,
+        options: &Options,
+    ) -> Result<Document, Error> {
+        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
+        let opened = f_office::Document::open_source_with_art(source, &fonts, &self.art, options)
+            .map_err(Error::Docx)?;
+        Ok(Document {
+            laid_out: opened.value,
+            warnings: opened.warnings,
+            fonts: Rc::clone(&self.fonts),
+            rasterizer: RefCell::new(Rasterizer::with_image_cache_bytes(WASM_IMAGE_CACHE_BYTES)),
+        })
+    }
+
+    /// Returns the fonts that a DOCX file asks for under the target of `options`, reading from
+    /// a random-access byte source without copying the full archive into memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source is not a readable DOCX file.
+    pub fn fonts_needed_source(
+        source: Arc<dyn RandomAccessRead>,
+        options: &Options,
+    ) -> Result<Vec<FontNeed>, Error> {
+        let opened = f_office::Document::open_source(source, &FontDb::default(), options)
+            .map_err(Error::Docx)?;
+        Ok(content::font_needs(&opened.warnings))
+    }
+
     /// Returns the fonts that a DOCX file asks for under the target of `options`, for its text
     /// and for the pieces without text that set the heights of its lines, such as paragraph
     /// marks, each once, with the families that the target tries for each. It lays the file
@@ -254,6 +293,19 @@ impl Document {
     pub fn write_pdf(&self) -> Result<f_office::Warned<Vec<u8>>, Error> {
         let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
         self.laid_out.write_pdf(&fonts).map_err(Error::Pdf)
+    }
+
+    /// Streams the laid-out pages directly as PDF 1.7 into `writer` without buffering the full
+    /// PDF document in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pages cannot be written as PDF or writing to `writer` fails.
+    pub fn write_pdf_to<W: Write>(&self, writer: &mut W) -> Result<f_office::Warned<()>, Error> {
+        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
+        self.laid_out
+            .write_pdf_to(&fonts, writer)
+            .map_err(Error::Pdf)
     }
 
     /// Returns the width and the height in points of every page, in order.

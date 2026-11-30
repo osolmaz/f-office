@@ -16,7 +16,7 @@ use crate::warnings::{ChartReason, Drawing, GroupTransform, Reason};
 use f_office_drawingml::Feature;
 use f_office_drawingml::color::{DrawColor, percentage};
 use f_office_drawingml::shape::{
-    ShapeLook, TextRect as PresetTextRect, picture_fill, quarter_turns, text_rect,
+    GroupFill, ShapeLook, TextRect as PresetTextRect, picture_fill, quarter_turns, text_rect,
 };
 
 /// What a floating position is measured from (`relativeFrom`): an area of the page, as a
@@ -869,6 +869,33 @@ fn is_shape_element(doc: &Document, node: NodeId, name: &str) -> bool {
         .any(|namespace| doc.is(node, namespace, name))
 }
 
+/// Resolves the inherited [`GroupFill`] of `group` (`wpg:wgp` or `wpg:grpSp`) whose box in
+/// outermost-group coordinates is `group_box`: takes `group`'s own `wpg:grpSpPr` when it carries
+/// an explicit fill (`noFill`, `solidFill`, `gradFill`, `blipFill`, `pattFill`), otherwise
+/// inherits from `parent`.
+fn resolve_group_fill(
+    doc: &Document,
+    group: NodeId,
+    group_box: Edges<Length>,
+    parent: Option<GroupFill>,
+) -> GroupFill {
+    const EXPLICIT_FILLS: [&str; 5] = ["noFill", "solidFill", "gradFill", "blipFill", "pattFill"];
+    if let Some(props) = shape_child(doc, group, "grpSpPr")
+        && EXPLICIT_FILLS
+            .iter()
+            .any(|name| doc.child(props, A, name).is_some())
+    {
+        return GroupFill {
+            props: Some(props),
+            frame: group_box,
+        };
+    }
+    parent.unwrap_or(GroupFill {
+        props: None,
+        frame: group_box,
+    })
+}
+
 /// Reads the parts of a drawing group (`wpg:wgp`) into `floating`, at their offsets from the
 /// group's top left corner.
 fn read_group(reader: &mut PartReader, group: NodeId, floating: &mut Floating) {
@@ -878,7 +905,9 @@ fn read_group(reader: &mut PartReader, group: NodeId, floating: &mut Floating) {
         reader.drawing_skipped(Drawing::Shape, Reason::OutOfRange);
         return;
     };
-    group_parts(reader, group, map, &mut floating.parts);
+    let group_box = Edges::sized(floating.width, floating.height);
+    let group_fill = resolve_group_fill(reader.doc, group, group_box, None);
+    group_parts(reader, group, map, Some(group_fill), &mut floating.parts);
 }
 
 /// Reads a drawing canvas (`wpc:wpc`) into `floating`: its optional background fill (`wpc:bg`)
@@ -907,7 +936,7 @@ fn read_canvas(reader: &mut PartReader, canvas: NodeId, floating: &mut Floating)
         }
         floating.parts.push((Length::ZERO, Length::ZERO, backdrop));
     }
-    group_parts(reader, canvas, Map::IDENTITY, &mut floating.parts);
+    group_parts(reader, canvas, Map::IDENTITY, None, &mut floating.parts);
 }
 
 /// Reads the picture fill of a shape whose properties are `props` into `floating`, which holds
@@ -949,7 +978,7 @@ fn read_picture_fill(reader: &mut PartReader, props: NodeId, floating: &mut Floa
 
 /// Reads the look of a shape (`wps:wsp`) and its text box, if it has one, into `floating`.
 fn read_shape(reader: &mut PartReader, shape: NodeId, floating: &mut Floating) {
-    read_shape_with_ortho(reader, shape, Ortho::IDENTITY, floating);
+    read_shape_with_ortho(reader, shape, Ortho::IDENTITY, None, floating);
 }
 
 /// Reads a shape (`wps:wsp`), composing an outer group transform `ortho` onto its look and
@@ -958,14 +987,17 @@ fn read_shape_with_ortho(
     reader: &mut PartReader,
     shape: NodeId,
     ortho: Ortho,
+    group_fill: Option<GroupFill>,
     floating: &mut Floating,
 ) {
     let doc = reader.doc;
     let props = shape_child(doc, shape, "spPr");
     let style = shape_child(doc, shape, "style");
-    floating.look = Some(
-        ShapeLook::read(doc, (props, style), reader.drawing_warnings()).compose_outer(ortho.0),
-    );
+    let look = match group_fill {
+        Some(gf) => ShapeLook::read_in_group(doc, (props, style), gf, reader.drawing_warnings()),
+        None => ShapeLook::read(doc, (props, style), reader.drawing_warnings()),
+    };
+    floating.look = Some(look.compose_outer(ortho.0));
     floating.text_color = style
         .and_then(|s| doc.child(s, A, "fontRef"))
         .and_then(|f| DrawColor::read(doc, f, reader.drawing_warnings()))
@@ -1267,6 +1299,7 @@ fn group_parts(
     reader: &mut PartReader,
     group: NodeId,
     map: Map,
+    inherited_fill: Option<GroupFill>,
     parts: &mut Vec<(Length, Length, Floating)>,
 ) {
     let doc = reader.doc;
@@ -1275,8 +1308,13 @@ fn group_parts(
         // A part whose place, size or map does not fit is left out with a warning.
         if is_shape_element(doc, child, "grpSp") || is_shape_element(doc, child, "wgp") {
             let inner_ortho = read_group_ortho(reader, child);
+            let inner_box = map
+                .place(&t)
+                .and_then(|([l, tp], [w, h])| Edges::placed(l, tp, w, h))
+                .unwrap_or_default();
+            let inner_fill = resolve_group_fill(doc, child, inner_box, inherited_fill);
             match map.inner(&t, inner_ortho) {
-                Some(inner) => group_parts(reader, child, inner, parts),
+                Some(inner) => group_parts(reader, child, inner, Some(inner_fill), parts),
                 None => reader.drawing_skipped(Drawing::Shape, Reason::OutOfRange),
             }
             continue;
@@ -1300,7 +1338,16 @@ fn group_parts(
             ..Floating::in_part(reader.part())
         };
         if kind == Drawing::Shape {
-            read_shape_with_ortho(reader, child, map.ortho, &mut part);
+            let child_fill = inherited_fill.map(|gf| GroupFill {
+                props: gf.props,
+                frame: Edges {
+                    left: gf.frame.left - left,
+                    top: gf.frame.top - top,
+                    right: gf.frame.right - left,
+                    bottom: gf.frame.bottom - top,
+                },
+            });
+            read_shape_with_ortho(reader, child, map.ortho, child_fill, &mut part);
             parts.push((left, top, part));
         } else {
             let frame = Edges::sized(part.width, part.height);
@@ -2263,6 +2310,57 @@ mod tests {
         assert_eq!(
             part.look.as_ref().and_then(super::ShapeLook::quarter_turns),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn inherits_group_fill_across_nested_groups_and_preserves_own_fills() {
+        let pt = 12_700_i64;
+        let group = anchor(&format!(
+            concat!(
+                r#"<wp:anchor><wp:extent cx="{w}" cy="{h}"/><a:graphic><a:graphicData>"#,
+                r#"<wpg:wgp><wpg:grpSpPr><a:xfrm>"#,
+                r#"<a:off x="0" y="0"/><a:ext cx="{w}" cy="{h}"/>"#,
+                r#"<a:chOff x="0" y="0"/><a:chExt cx="{w}" cy="{h}"/>"#,
+                r#"</a:xfrm><a:solidFill><a:srgbClr val="22AA55"/></a:solidFill></wpg:grpSpPr>"#,
+                r#"<wpg:grpSp><wpg:grpSpPr><a:xfrm>"#,
+                r#"<a:off x="0" y="0"/><a:ext cx="{w}" cy="{h}"/>"#,
+                r#"<a:chOff x="0" y="0"/><a:chExt cx="{w}" cy="{h}"/>"#,
+                r#"</a:xfrm></wpg:grpSpPr>"#,
+                r#"<wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cw}" cy="{ch}"/></a:xfrm>"#,
+                r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:grpFill/></wps:spPr></wps:wsp>"#,
+                r#"<wps:wsp><wps:spPr><a:xfrm><a:off x="{cw}" y="0"/><a:ext cx="{cw}" cy="{ch}"/></a:xfrm>"#,
+                r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="CC3333"/></a:solidFill></wps:spPr></wps:wsp>"#,
+                r#"</wpg:grpSp></wpg:wgp></a:graphicData></a:graphic></wp:anchor>"#,
+            ),
+            w = 200 * pt,
+            h = 50 * pt,
+            cw = 80 * pt,
+            ch = 50 * pt,
+        ));
+        assert_eq!(group.parts.len(), 2);
+        let theme = f_office_drawingml::theme::ShapeTheme::default();
+        assert_eq!(
+            group.parts[0].2.look.as_ref().and_then(|l| l.fill(&theme)),
+            Some((
+                f_office_paint::Rgb {
+                    r: 0x22,
+                    g: 0xAA,
+                    b: 0x55
+                },
+                f_office_paint::Opacity::FULL
+            ))
+        );
+        assert_eq!(
+            group.parts[1].2.look.as_ref().and_then(|l| l.fill(&theme)),
+            Some((
+                f_office_paint::Rgb {
+                    r: 0xCC,
+                    g: 0x33,
+                    b: 0x33
+                },
+                f_office_paint::Opacity::FULL
+            ))
         );
     }
 }

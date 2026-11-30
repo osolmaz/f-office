@@ -1095,8 +1095,10 @@ fn gives_a_chart_in_a_header_its_part() {
         crate::styles::Styles::default(),
         crate::styles::Theme::default(),
     );
+    let image_loader = crate::image_loader::PackageImageLoader::new(&package);
     let mut stories = crate::StoryParts::new(
         &package,
+        &image_loader,
         relationships,
         (reader, &styles, &theme, crate::props::SmallFractions::Off),
         &crate::body::TEST_PARAGRAPH_IDS,
@@ -1126,8 +1128,10 @@ fn gives_a_chart_in_a_footnote_its_part() {
         crate::styles::Styles::default(),
         crate::styles::Theme::default(),
     );
+    let image_loader = crate::image_loader::PackageImageLoader::new(&package);
     let notes = crate::read_notes(
         &package,
+        &image_loader,
         Some("word/footnotes.xml".to_owned()),
         (&styles, &theme),
         &mut crate::parts::Reading {
@@ -4140,4 +4144,100 @@ fn reads_chart_data_table_on_style_look_and_rejects_unsupported_groups() {
         .err(),
         Some(ChartReason::DataTable)
     );
+}
+
+#[test]
+fn reads_bar_point_fills_nofill_bars_and_hidden_line_series_in_style_look() {
+    use crate::quirks::ChartStyleLook;
+    use crate::reader::settings::PlotRules;
+    use f_office_drawingml::color::DrawColor;
+    use f_office_paint::Rgb;
+    let rules =
+        PlotRules::with_area(ChartPlotArea::FontLines).with_style_look(ChartStyleLook::StyleTwo);
+    let read = |xml: &str| {
+        let doc = parse(xml);
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+    };
+
+    // Multi-series bar chart with per-point dPt solid fill override on series 0 and noFill on series 1.
+    let dpt = r#"<c:dPt><c:idx val="1"/><c:spPr><a:solidFill><a:srgbClr val="ED7D31"/></a:solidFill></c:spPr></c:dPt>"#;
+    let bars = default_chart("b", "")
+        .replaced(
+            r#"<c:autoTitleDeleted val="0"/>"#,
+            r#"<c:autoTitleDeleted val="1"/>"#,
+        )
+        .replaced(
+            &format!(
+                r#"<c:legend><c:legendPos val="b"/>{}</c:legend>"#,
+                text(900)
+            ),
+            "",
+        )
+        .replacen(FIRST_FILL, &format!("{FIRST_FILL}{dpt}"), 1)
+        .replacen(
+            r#"<a:solidFill><a:schemeClr val="accent2"/></a:solidFill>"#,
+            "<a:noFill/>",
+            1,
+        );
+    let part = read(&bars).unwrap();
+    let expected = Some(DrawColor::rgb(Rgb {
+        r: 0xED,
+        g: 0x7D,
+        b: 0x31,
+    }));
+    assert!(matches!(
+        &part.columns.series[0].fill,
+        SeriesFill::BarPoints {
+            base: Some(_),
+            points
+        } if points.len() == 2 && points[1] == expected
+    ));
+    assert_eq!(part.columns.series[1].fill, SeriesFill::None);
+
+    // Line chart with a:ln/a:noFill and no markers reads as SeriesFill::None with width = None.
+    let first_ln = r#"<a:ln w="28575" cap="rnd"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill><a:round/></a:ln>"#;
+    let hidden_ln = r#"<a:ln w="28575" cap="rnd"><a:noFill/><a:round/></a:ln>"#;
+    let line = read(&line_chart().replacen(first_ln, hidden_ln, 1)).unwrap();
+    assert_eq!(line.columns.series[0].fill, SeriesFill::None);
+    let ChartGroup::Lines { looks, .. } = &line.columns.group else {
+        panic!("expected line group");
+    };
+    assert_eq!(looks[0].width, None);
+}
+
+#[test]
+fn preserves_bar_color_and_gradient_with_non_fill_dpt() {
+    use crate::quirks::ChartStyleLook;
+    use crate::reader::settings::PlotRules;
+    let rules =
+        PlotRules::with_area(ChartPlotArea::FontLines).with_style_look(ChartStyleLook::StyleTwo);
+    let read = |xml: &str| {
+        let doc = parse(xml);
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+    };
+    let empty_dpt = r#"<c:dPt><c:idx val="0"/><c:invertIfNegative val="0"/></c:dPt>"#;
+    let solid_with_empty_dpt = default_chart("b", "")
+        .replaced(
+            r#"<c:autoTitleDeleted val="0"/>"#,
+            r#"<c:autoTitleDeleted val="1"/>"#,
+        )
+        .replacen(FIRST_FILL, &format!("{FIRST_FILL}{empty_dpt}"), 1);
+    let solid_part = read(&solid_with_empty_dpt).unwrap();
+    assert!(matches!(
+        solid_part.columns.series[0].fill,
+        SeriesFill::Color(_)
+    ));
+
+    let grad = concat!(
+        r#"<c:spPr><a:gradFill><a:gsLst>"#,
+        r#"<a:gs pos="0"><a:srgbClr val="4472C4"/></a:gs>"#,
+        r#"<a:gs pos="100000"><a:srgbClr val="ED7D31"/></a:gs>"#,
+        r#"</a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill></c:spPr>"#,
+    );
+    let grad_with_empty_dpt = solid_with_empty_dpt.replacen(FIRST_FILL, grad, 1);
+    let grad_part = read(&grad_with_empty_dpt).unwrap();
+    assert!(matches!(
+        grad_part.columns.series[0].fill,
+        SeriesFill::Gradient(_)
+    ));
 }

@@ -1302,7 +1302,10 @@ fn draws_each_image_in_its_rectangle() {
     assert_eq!(first.jpeg, None);
     assert_eq!(second.pixels, (5, 2));
     // The JPEG file goes into the PDF without a change.
-    assert_eq!(second.jpeg.as_deref(), Some(&jpeg.data[..]));
+    assert_eq!(
+        second.jpeg.as_deref(),
+        Some(&jpeg.load_bytes().unwrap()[..])
+    );
     assert_near(first.bounds, [10.0, 20.0, 50.0, 50.0]);
     assert_near(second.bounds, [100.0, 50.0, 150.0, 70.0]);
 }
@@ -1408,9 +1411,10 @@ fn assert_grayscale_use(gray: &Drawn, color: &Drawn, original: &paint::Image, ex
     assert!(rgb[2] > rgb[0] + 100);
     assert_eq!(alpha, original_alpha);
     assert_eq!(gray.jpeg, None);
+    let original_bytes = original.load_bytes().unwrap();
     assert_eq!(
         color.jpeg.as_deref(),
-        (original.format == ImageFormat::Jpeg).then_some(&original.data[..])
+        (original.format == ImageFormat::Jpeg).then_some(&original_bytes[..])
     );
 }
 
@@ -1886,7 +1890,7 @@ fn leaves_out_images_that_it_cannot_embed() {
     let png = encoded(gray(4, 3), image::ImageFormat::Png).unwrap();
     let gif = paint::Image {
         format: ImageFormat::Gif,
-        ..paint::Image::new(png.data.clone())
+        ..png.clone()
     };
     let emf = paint::Image {
         format: ImageFormat::Emf,
@@ -1968,13 +1972,13 @@ fn assert_left_out(png: Vec<u8>, fault: ImageFault) {
 #[test]
 fn leaves_out_a_png_file_whose_pixels_do_not_decode() {
     let png = encoded(gray(5, 2), image::ImageFormat::Png).unwrap();
-    let idat = png
-        .data
+    let png_bytes = png.load_bytes().unwrap();
+    let idat = png_bytes
         .windows(4)
         .position(|name| name == b"IDAT")
         .unwrap();
     // The file up to the first two bytes of its compressed pixels, whose header still reads.
-    let damaged = png.data[..idat + 6].to_vec();
+    let damaged = png_bytes[..idat + 6].to_vec();
     let header =
         image::ImageReader::with_format(std::io::Cursor::new(&damaged), image::ImageFormat::Png);
     assert_eq!(header.into_dimensions().ok(), Some((5, 2)));
@@ -2064,4 +2068,40 @@ fn warns_of_each_use_of_an_image_that_it_leaves_out_and_names_its_kind() {
         metafile.to_string(),
         "an image in EMF format is left out of the PDF: the output draws no image of this format"
     );
+}
+
+#[test]
+fn streams_objects_incrementally_to_writer_matching_write_pdf() {
+    struct CountingWriter {
+        buf: Vec<u8>,
+        write_calls: usize,
+        flushes: usize,
+    }
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.write_calls += 1;
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    let (fonts, font) = carlito().unwrap();
+    let list = sample(&fonts, font);
+    let mut sink = CountingWriter {
+        buf: Vec::new(),
+        write_calls: 0,
+        flushes: 0,
+    };
+    super::write_pdf_to(&list, &fonts, &mut sink).unwrap();
+    assert!(
+        sink.write_calls >= 10,
+        "expected incremental object writes, got {}",
+        sink.write_calls
+    );
+    assert_eq!(sink.flushes, 1);
+    assert_eq!(sink.buf, write_pdf(&list, &fonts).unwrap());
 }

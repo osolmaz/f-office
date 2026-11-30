@@ -1123,7 +1123,7 @@ fn leaves_out_images_that_it_cannot_draw() {
     let png = encoded(filled(2, 2, [0, 0, 0]), image::ImageFormat::Png).unwrap();
     let emf = Image {
         format: ImageFormat::Emf,
-        ..Image::new(png.data.clone())
+        ..png.clone()
     };
     let outside = Clip {
         x: pt(50),

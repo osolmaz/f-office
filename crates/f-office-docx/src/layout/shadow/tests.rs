@@ -61,7 +61,7 @@ fn picture(items: &[Item]) -> ([i64; 4], (u32, u32), Vec<u8>) {
     };
     assert_eq!(image.image.format, ImageFormat::EffectPicture);
     let at = |length: Length| length.units() * 100 / Length::UNITS_PER_POINT;
-    let drawn = f_office_effects::draw(&image.image.data, u64::MAX).unwrap();
+    let drawn = f_office_effects::draw(&image.image.load_bytes().unwrap(), u64::MAX).unwrap();
     (
         [
             at(image.x),

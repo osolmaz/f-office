@@ -51,6 +51,7 @@ pub(crate) const EMR_EXTFLOODFILL: u32 = 53;
 pub(crate) const EMR_LINETO: u32 = 54;
 pub(crate) const EMR_ARCTO: u32 = 55;
 pub(crate) const EMR_POLYDRAW: u32 = 56;
+pub(crate) const EMR_SETARCDIRECTION: u32 = 57;
 pub(crate) const EMR_BEGINPATH: u32 = 59;
 pub(crate) const EMR_ENDPATH: u32 = 60;
 pub(crate) const EMR_CLOSEFIGURE: u32 = 61;
@@ -110,6 +111,18 @@ pub(crate) const MWT_LEFTMULTIPLY: u32 = 2;
 pub(crate) const MWT_RIGHTMULTIPLY: u32 = 3;
 pub(crate) const MWT_SET: u32 = 4;
 
+// MS-EMF 2.1.2 `ArcDirection`: the direction of elliptical arcs.
+
+pub(crate) const AD_COUNTERCLOCKWISE: u32 = 1;
+pub(crate) const AD_CLOCKWISE: u32 = 2;
+
+// MS-EMF 2.1.26 `Point`: the point types of `EMR_POLYDRAW` and `EMR_POLYDRAW16`.
+
+pub(crate) const PT_CLOSEFIGURE: u8 = 0x01;
+pub(crate) const PT_LINETO: u8 = 0x02;
+pub(crate) const PT_BEZIERTO: u8 = 0x04;
+pub(crate) const PT_MOVETO: u8 = 0x06;
+
 // MS-EMF `StockObject`: an object that `EMR_SELECTOBJECT` selects without creating it, marked
 // by the high bit.
 
@@ -124,6 +137,16 @@ pub(crate) const NULL_BRUSH: u32 = 0x8000_0005;
 pub(crate) const WHITE_PEN: u32 = 0x8000_0006;
 pub(crate) const BLACK_PEN: u32 = 0x8000_0007;
 pub(crate) const NULL_PEN: u32 = 0x8000_0008;
+pub(crate) const OEM_FIXED_FONT: u32 = 0x8000_000A;
+pub(crate) const ANSI_FIXED_FONT: u32 = 0x8000_000B;
+pub(crate) const ANSI_VAR_FONT: u32 = 0x8000_000C;
+pub(crate) const SYSTEM_FONT: u32 = 0x8000_000D;
+pub(crate) const DEVICE_DEFAULT_FONT: u32 = 0x8000_000E;
+pub(crate) const DEFAULT_PALETTE: u32 = 0x8000_000F;
+pub(crate) const SYSTEM_FIXED_FONT: u32 = 0x8000_0010;
+pub(crate) const DEFAULT_GUI_FONT: u32 = 0x8000_0011;
+pub(crate) const DC_BRUSH: u32 = 0x8000_0012;
+pub(crate) const DC_PEN: u32 = 0x8000_0013;
 
 // MS-EMF `ExtTextOutOptions`: the options of a text record.
 
@@ -149,9 +172,19 @@ pub(crate) const RGN_COPY: u32 = 5;
 // MS-EMF `PenStyle` and MS-WMF `PenStyle`: the line style in the low four bits, and the type.
 
 pub(crate) const PS_SOLID: u32 = 0;
+pub(crate) const PS_DASH: u32 = 1;
+pub(crate) const PS_DOT: u32 = 2;
+pub(crate) const PS_DASHDOT: u32 = 3;
+pub(crate) const PS_DASHDOTDOT: u32 = 4;
 pub(crate) const PS_NULL: u32 = 5;
+pub(crate) const PS_INSIDEFRAME: u32 = 6;
+pub(crate) const PS_USERSTYLE: u32 = 7;
 /// The bits of a pen style that hold its line style, `PS_SOLID` to `PS_ALTERNATE`.
 pub(crate) const PS_STYLE_MASK: u32 = 0xF;
+/// The bits of an extended pen style that hold its endcap style.
+pub(crate) const PS_ENDCAP_MASK: u32 = 0x0F00;
+pub(crate) const PS_ENDCAP_SQUARE: u32 = 0x0100;
+pub(crate) const PS_ENDCAP_FLAT: u32 = 0x0200;
 /// A pen whose width is in logical units, not one device pixel.
 pub(crate) const PS_GEOMETRIC: u32 = 0x0001_0000;
 
@@ -191,6 +224,14 @@ pub(crate) const TA_RTLREADING: u32 = 0x100;
 
 /// The background mode that fills nothing behind text.
 pub(crate) const TRANSPARENT: u32 = 1;
+/// The background mode that fills behind text with the background color.
+pub(crate) const OPAQUE: u32 = 2;
+
+// MS-EMF 2.1.14 `GradientFill`: the gradient mode of `EMR_GRADIENTFILL`.
+
+pub(crate) const GRADIENT_FILL_RECT_H: u32 = 0;
+pub(crate) const GRADIENT_FILL_RECT_V: u32 = 1;
+pub(crate) const GRADIENT_FILL_TRIANGLE: u32 = 2;
 /// The mix mode that draws the pen's color.
 pub(crate) const R2_COPYPEN: u32 = 13;
 /// The mix mode that draws nothing.
@@ -205,6 +246,8 @@ pub(crate) const SRCCOPY: u32 = 0x00CC_0020;
 pub(crate) const PATCOPY: u32 = 0x00F0_0021;
 pub(crate) const WHITENESS: u32 = 0x00FF_0062;
 pub(crate) const BLACKNESS: u32 = 0x0000_0042;
+/// `D` (MS-WMF 2.1.1.31): leaves the destination unchanged.
+pub(crate) const ROP_NOP: u32 = 0x00AA_0029;
 
 // The raster operations that combine the destination bit by bit with the source, with the brush
 // or with nothing: AND, OR and XOR with the source, NOT, XOR and AND with the brush.

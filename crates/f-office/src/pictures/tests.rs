@@ -71,7 +71,7 @@ fn files(page: &Page) -> Vec<Arc<[u8]>> {
     page.items()
         .iter()
         .filter_map(|item| match item {
-            Item::Image(image) => Some(Arc::clone(&image.image.data)),
+            Item::Image(image) => image.image.load_bytes(),
             _ => None,
         })
         .collect()
@@ -142,8 +142,9 @@ fn writes_a_picture_in_a_group_of_the_page_as_the_page_s_own() {
         panic!("the group holds the picture");
     };
     // The quality-75 luma table starts with 8, and quality 95 with 2.
+    let bytes = image.image.load_bytes().unwrap();
     assert_eq!(
-        coefficients(&image.image.data, MAX_DECODED_BYTES).unwrap()[0].table[0],
+        coefficients(&bytes, MAX_DECODED_BYTES).unwrap()[0].table[0],
         8
     );
 }
@@ -597,4 +598,89 @@ fn the_strips_of_the_sample_start_at_sixteenths_of_the_height() {
     let short = starts(40);
     assert_eq!(short[1], (2, 10));
     assert_eq!(short[15], (37, 40));
+}
+
+#[derive(Debug)]
+struct CountingImageLoader {
+    bytes: Arc<[u8]>,
+    full_loads: std::sync::atomic::AtomicUsize,
+    prefix_loads: std::sync::atomic::AtomicUsize,
+}
+
+impl f_office_paint::ImageLoader for CountingImageLoader {
+    fn load(&self, _index: u32) -> Option<Arc<[u8]>> {
+        self.full_loads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(Arc::clone(&self.bytes))
+    }
+
+    fn load_prefix(&self, _index: u32, max_bytes: usize) -> Option<Arc<[u8]>> {
+        self.prefix_loads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let len = self.bytes.len().min(max_bytes);
+        Some(Arc::from(&self.bytes[..len]))
+    }
+}
+
+#[test]
+fn lazy_images_defer_full_load_and_rewriting_until_requested() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use f_office_paint::{Image, ImageId, ImageLoader, ImageRef, next_store_id};
+
+    let fine = jpeg_file();
+    let loader = Arc::new(CountingImageLoader {
+        bytes: Arc::clone(&fine),
+        full_loads: AtomicUsize::new(0),
+        prefix_loads: AtomicUsize::new(0),
+    });
+    let handle = ImageRef::new(
+        ImageId::new(next_store_id(), 0),
+        fine.len() as u64,
+        Arc::clone(&loader) as Arc<dyn ImageLoader>,
+    );
+    let lazy_item = Item::Image(ImageItem {
+        x: Length::ZERO,
+        y: Length::ZERO,
+        width: Length::from_units(100),
+        height: Length::from_units(100),
+        clip: None,
+        turn: None,
+        image: Image::from_ref(ImageFormat::Jpeg, handle),
+    });
+    let (rewritten, warnings) = write_jpegs_again(
+        DisplayList::new(vec![page(vec![lazy_item.clone()]), page(vec![lazy_item])]),
+        75,
+    );
+    assert_eq!(
+        (
+            warnings.is_empty(),
+            loader.full_loads.load(Ordering::SeqCst),
+            loader.prefix_loads.load(Ordering::SeqCst),
+        ),
+        (true, 0, 1)
+    );
+    let [first, second] = [0, 1].map(|page_idx| match &rewritten.pages()[page_idx].items()[0] {
+        Item::Image(item) => item,
+        _ => panic!("expected image"),
+    });
+    assert_eq!(
+        (
+            first.image.data.is_lazy(),
+            first.image.cache_key() == second.image.cache_key()
+        ),
+        (true, true)
+    );
+    let (bytes1, fmt1) = first.image.load_bytes_with_format().unwrap();
+    let (bytes2, fmt2) = second.image.load_bytes_with_format().unwrap();
+    assert_eq!(
+        (
+            fmt1,
+            fmt2,
+            loader.full_loads.load(Ordering::SeqCst),
+            Arc::ptr_eq(&bytes1, &bytes2),
+            coefficients(&bytes1, MAX_DECODED_BYTES).unwrap()[0].table[0],
+        ),
+        (ImageFormat::Jpeg, ImageFormat::Jpeg, 1, true, 8)
+    );
 }

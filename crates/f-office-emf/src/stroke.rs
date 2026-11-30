@@ -5,8 +5,12 @@
 
 use crate::geometry::Point;
 use crate::map::{units, units_f64};
+use f_office_paint::stroke::StrokeCap;
 use f_office_paint::{self as paint, PathCommand, stroke};
 use f_office_units::Length;
+
+/// Upper bound on dashes per polyline to guard against broken files with tiny patterns.
+const MAX_DASHES: usize = 16_384;
 
 /// A point in display list units; `None` for a place beyond the range of a length.
 pub(crate) fn point(Point { x, y }: Point) -> Option<paint::Point> {
@@ -24,6 +28,29 @@ pub(crate) fn line(points: &[Point], half: f64) -> Option<Vec<PathCommand>> {
         &points,
         Length::from_units(units(half)?),
     ))
+}
+
+/// The outlines of a dashed line through `points`, `half` thick on each side, using `pattern` in
+/// display list units and `cap` for dash ends; falls back to solid [`line`] when the pattern
+/// exceeds [`MAX_DASHES`] or has no positive period.
+pub(crate) fn dashed_line(
+    points: &[Point],
+    half: f64,
+    pattern: &[f64],
+    cap: StrokeCap,
+) -> Option<Vec<PathCommand>> {
+    let pts: Vec<paint::Point> = points.iter().copied().map(point).collect::<Option<_>>()?;
+    let half_len = Length::from_units(units(half)?);
+    let lengths: Option<Vec<Length>> = pattern
+        .iter()
+        .map(|&v| units(v.max(0.0)).map(Length::from_units))
+        .collect();
+    if let Some(lengths) = lengths
+        && let Some(cmds) = stroke::dashes(&pts, half_len, &lengths, cap, MAX_DASHES)
+    {
+        return Some(cmds);
+    }
+    Some(stroke::line_pieces(&pts, half_len))
 }
 
 /// The points of a cubic Bézier curve after its start, with its controls on the page, in the

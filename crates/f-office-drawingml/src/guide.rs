@@ -7,7 +7,8 @@
 //! a value beyond [`fixed::LIMIT`] leaves the geometry out of range.
 
 use crate::COORDINATE_LIMIT;
-use crate::fixed::{self, ONE, product, root, rounded};
+use f_office_units::fixed::{self, ONE, product, root, rounded};
+use f_office_units::scale::QUARTER_TURN;
 
 /// An operand of a formula or of a path: a whole number, or the value of a guide by its place
 /// in the values of the geometry ([`values`]).
@@ -105,7 +106,7 @@ const BUILT_IN: [(&str, Measure, i64); 37] = [
     ("7cd8", Measure::Angle(18_900_000), 1),
     ("b", Measure::Height, 1),
     ("cd2", Measure::Angle(10_800_000), 1),
-    ("cd4", Measure::Angle(5_400_000), 1),
+    ("cd4", Measure::Angle(QUARTER_TURN), 1),
     ("cd8", Measure::Angle(2_700_000), 1),
     ("h", Measure::Height, 1),
     ("hc", Measure::Width, 2),

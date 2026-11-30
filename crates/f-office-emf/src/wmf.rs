@@ -16,9 +16,9 @@ use f_office_units::Length;
 use crate::character_set::{self, CharacterSet};
 use crate::codes;
 use crate::command::{
-    Bitmap, Command, Decoded, Draw, Font, GraphicsMode, Object, ObjectChange, Restore, Scale,
-    Shape, TextClip, TextLine, TextUnits, brush, fill_mode, honour, kept, map_mode, mix_mode, pen,
-    sourceless, text_align, text_background, window_extent,
+    ArcKind, Bitmap, BoxFill, ClipChange, Command, Decoded, Draw, Font, GraphicsMode, Object,
+    ObjectChange, Restore, Scale, Shape, TextClip, TextLine, TextUnits, bk_mode, brush, fill_mode,
+    honour, kept, map_mode, mix_mode, pen, sourceless, text_align, text_background, window_extent,
 };
 use crate::geometry::{Part, Point, Rectangle, Size};
 use crate::map::{Header, MapMode, Mapping, units_f64};
@@ -213,10 +213,10 @@ pub(crate) fn decode<'a>(record: &Record<'a>, warnings: &mut Warnings) -> Option
         codes::META_MOVETO => yx(record, 6).map(Command::MoveTo),
         codes::META_SAVEDC => Some(Command::Save),
         codes::META_RESTOREDC => record.i16(6).and_then(Restore::wmf).map(Command::Restore),
-        // Modes that the player does not keep: it draws no background behind text, adds no
-        // space after each character, draws left to right and adds no space to the break
-        // characters, whose count comes before their extra space.
-        codes::META_SETBKMODE => return word(6).map(|mode| kept(mode == codes::TRANSPARENT)),
+        codes::META_SETBKMODE => word(6).map(|mode| bk_mode(warnings, record.record_type, mode)),
+        // Modes that the player does not keep: it adds no space after each character, draws left
+        // to right and adds no space to the break characters, whose count comes before their
+        // extra space.
         codes::META_SETTEXTCHAREXTRA => return record.i16(6).map(|extra| kept(extra == 0)),
         codes::META_SETLAYOUT => {
             return word(6).map(|layout| kept(layout & codes::LAYOUT_RTL == 0));
@@ -235,13 +235,23 @@ pub(crate) fn decode<'a>(record: &Record<'a>, warnings: &mut Warnings) -> Option
             .u16(6)
             .map(ObjectChange::DeleteAndFree)
             .map(Command::Object),
-        // Lines, polygons, rectangles and ellipses.
+        // Lines, polygons, rectangles, ellipses, arcs, and clips.
         codes::META_LINETO => yx(record, 6).map(|to| Command::Shape(Shape::LineTo(vec![to]))),
         codes::META_POLYGON => points(record).map(|points| figure(points, true)),
         codes::META_POLYLINE => points(record).map(|points| figure(points, false)),
         codes::META_POLYPOLYGON => polygons(record),
         codes::META_RECTANGLE | codes::META_ROUNDRECT => rectangle(record),
         codes::META_ELLIPSE => box_at(record, 6).map(Shape::Ellipse).map(Command::Shape),
+        codes::META_ARC => arc(record, ArcKind::Open),
+        codes::META_CHORD => arc(record, ArcKind::Chord),
+        codes::META_PIE => arc(record, ArcKind::Pie),
+        codes::META_INTERSECTCLIPRECT => {
+            box_at(record, 6).map(|rectangle| Command::Clip(ClipChange::Intersect(rectangle)))
+        }
+        codes::META_SETPIXEL => Some(Command::FillBox {
+            corners: Rectangle::at(yx(record, 10)?, Size::new(1.0, 1.0)),
+            fill: BoxFill::Color(color(record.u32(6)?)),
+        }),
         // Bitmaps and text.
         codes::META_STRETCHDIB => {
             word(10).and_then(|usage| bitmap(record, 28, [26, 24, 22, 20], [18, 16, 14, 12], usage))
@@ -310,11 +320,9 @@ fn create_brush(record: &Record<'_>, warnings: &mut Warnings) -> Option<Command<
     Some(lowest_free(object))
 }
 
-/// `META_CREATEFONTINDIRECT`. The width, the strike-out and a character set that MS-WMF does
-/// not name warn.
+/// `META_CREATEFONTINDIRECT`. The width and a character set that MS-WMF does not name warn.
 fn create_font(record: &Record<'_>, warnings: &mut Warnings) -> Option<Command<'static>> {
-    let honoured =
-        record.i16(8)? == 0 && record.u8(18)? == 0 && CharacterSet::names(record.u8(19)?);
+    let honoured = record.i16(8)? == 0 && CharacterSet::names(record.u8(19)?);
     honour(warnings, record.record_type, honoured);
     let font = font(record)?;
     Some(lowest_free(Object::Font(font)))
@@ -361,13 +369,26 @@ fn polygons(record: &Record<'_>) -> Option<Command<'static>> {
 }
 
 /// `META_RECTANGLE`: the box; `META_ROUNDRECT`: the height and the width of the corners, then
-/// the box. Corners of another size than 0 ask for rounded corners.
+/// the box.
 fn rectangle(record: &Record<'_>) -> Option<Command<'static>> {
     let round = record.kind() == codes::META_ROUNDRECT;
     let corners = box_at(record, if round { 10 } else { 6 })?;
-    let square = record.i16(6) == Some(0) && record.i16(8) == Some(0);
-    let rounded = round && !square;
-    Some(Command::Shape(Shape::Rectangle { corners, rounded }))
+    let ellipse = if round {
+        Size::new(f64::from(record.i16(8)?), f64::from(record.i16(6)?))
+    } else {
+        Size::new(0.0, 0.0)
+    };
+    Some(Command::Shape(Shape::RoundRect { corners, ellipse }))
+}
+
+/// `META_ARC`, `META_CHORD`, and `META_PIE`: end point (y, x), start point (y, x), then box.
+fn arc(record: &Record<'_>, kind: ArcKind) -> Option<Command<'static>> {
+    Some(Command::Shape(Shape::Arc {
+        end: yx(record, 6)?,
+        start: yx(record, 10)?,
+        corners: box_at(record, 14)?,
+        kind,
+    }))
 }
 
 /// A bitmap record: the offset of its DIB, the offsets of the destination's x, y, width and
@@ -380,7 +401,11 @@ fn bitmap<'a>(
     [sx, sy, sw, sh]: [usize; 4],
     usage: u32,
 ) -> Option<Command<'a>> {
-    let draw = Draw::of(record.u32(6)?)?;
+    let op = record.u32(6)?;
+    if op == codes::ROP_NOP {
+        return Some(Command::NoOp);
+    }
+    let draw = Draw::of(op)?;
     let field = |offset| record.i16(offset).map(i32::from);
     let length = |offset| field(offset).map(f64::from);
     let corner = Point::new(length(x)?, length(y)?);
@@ -435,27 +460,24 @@ fn ext_text_out<'a>(record: &Record<'a>) -> Option<Command<'a>> {
     let start = if options & boxed == 0 { 14 } else { 22 };
     // The rectangle is a `Rect`: left, top, right and bottom.
     let side = |at| record.i16(at).map(f64::from);
-    let background = match (side(14), side(16), side(18), side(20)) {
-        (Some(left), Some(top), Some(right), Some(bottom)) if start == 22 => {
-            let rectangle = Rectangle {
-                left,
-                top,
-                right,
-                bottom,
-            };
-            text_background(options, rectangle)
-        }
+    let rect = match (side(14), side(16), side(18), side(20)) {
+        (Some(left), Some(top), Some(right), Some(bottom)) if start == 22 => Some(Rectangle {
+            left,
+            top,
+            right,
+            bottom,
+        }),
         _ => None,
     };
+    let background = rect.and_then(|rectangle| text_background(options, rectangle));
     let bytes = record.bytes.get(start..start + count)?;
     let after = start + count + count % 2;
     let advances: Option<Vec<f64>> = (0..count)
         .map(|index| record.i16(after + 2 * index).map(f64::from))
         .collect();
-    let clip = if options & codes::ETO_CLIPPED == 0 {
-        TextClip::Whole
-    } else {
-        TextClip::NotDrawn
+    let clip = match rect.filter(|_| options & codes::ETO_CLIPPED != 0) {
+        Some(rectangle) => TextClip::Inside(rectangle),
+        None => TextClip::Whole,
     };
     Some(Command::Text(TextLine {
         text: TextUnits::Narrow(bytes),
@@ -485,6 +507,7 @@ fn font(record: &Record<'_>) -> Option<Font> {
         weight: i32::from(record.i16(14)?),
         italic: record.u8(16)? != 0,
         underline: record.u8(17)? != 0,
+        strikeout: record.u8(18)? != 0,
         charset: CharacterSet::of(record.u8(19)?),
         charset_value: record.u8(19)?,
         pitch_and_family: record.u8(23)?,

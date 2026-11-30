@@ -12,6 +12,7 @@ use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 pub mod binary32;
 mod edges;
+pub mod fixed;
 pub mod measure;
 pub mod scale;
 

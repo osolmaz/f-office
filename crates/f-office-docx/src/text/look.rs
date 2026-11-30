@@ -278,11 +278,7 @@ pub(super) fn math_size_and_rise(
     axis: &dyn Fn(char, Length) -> Option<Length>,
 ) -> (Length, Length, bool) {
     let full = full_size(props);
-    let mut style = if script.is_display() {
-        MathStyle::Display
-    } else {
-        MathStyle::Text
-    };
+    let mut style = script.outermost_style();
     let mut rise = Length::ZERO;
     let mut in_fraction = false;
     // A fraction's denominator, and every part inside it, is cramped, and so is the element

@@ -7,7 +7,8 @@ use std::collections::BinaryHeap;
 use f_office_paint::Rgb;
 
 use super::{BLACK, MAX_OBJECTS, Player, WHITE};
-use crate::command::{Brush, Object, ObjectChange, Pen};
+use crate::character_set::CharacterSet;
+use crate::command::{Brush, Font, Object, ObjectChange, Pen};
 use crate::{RecordType, codes};
 
 /// The free places of the object table of a WMF file, so that a create record finds the lowest
@@ -106,8 +107,8 @@ impl Player {
         true
     }
 
-    /// Selects the stock object `stock`, an index with the high bit; `false` for a stock
-    /// object other than the named pens and brushes.
+    /// Selects the stock object `stock`, an index with the high bit; `false` for an unknown
+    /// stock object.
     fn select_stock(&mut self, stock: u32) -> bool {
         let gray = |level: u8| {
             Some(Rgb {
@@ -117,7 +118,7 @@ impl Player {
             })
         };
         let brush = match stock {
-            codes::WHITE_BRUSH => Some(Some(WHITE)),
+            codes::WHITE_BRUSH | codes::DC_BRUSH => Some(Some(WHITE)),
             codes::LTGRAY_BRUSH => Some(gray(0xC0)),
             codes::GRAY_BRUSH => Some(gray(0x80)),
             codes::DKGRAY_BRUSH => Some(gray(0x40)),
@@ -127,17 +128,23 @@ impl Player {
         };
         if let Some(color) = brush {
             self.dc.brush = Brush { color };
+            return true;
         }
         let pen = match stock {
             codes::WHITE_PEN => Some(Some(WHITE)),
-            codes::BLACK_PEN => Some(Some(BLACK)),
+            codes::BLACK_PEN | codes::DC_PEN => Some(Some(BLACK)),
             codes::NULL_PEN => Some(None),
             _ => None,
         };
         if let Some(color) = pen {
-            self.dc.pen = Pen { color, width: None };
+            self.dc.pen = Pen::solid(color, None);
+            return true;
         }
-        brush.is_some() || pen.is_some()
+        if let Some(font) = stock_font(stock) {
+            self.dc.font = Some(font);
+            return true;
+        }
+        stock == codes::DEFAULT_PALETTE
     }
 
     /// Puts `object` at the lowest free place of a WMF file's object table; `false`, with
@@ -157,4 +164,28 @@ impl Player {
         }
         None
     }
+}
+
+/// Standard Windows GDI stock fonts (`StockObject` `0x8000_000A`..=`0x8000_0011`).
+fn stock_font(stock: u32) -> Option<Font> {
+    let (face, height, weight, pitch_and_family) = match stock {
+        codes::SYSTEM_FONT | codes::DEVICE_DEFAULT_FONT => ("Arial", -16, 700, 0x22),
+        codes::ANSI_VAR_FONT | codes::DEFAULT_GUI_FONT => ("Arial", -12, 400, 0x22),
+        codes::OEM_FIXED_FONT | codes::ANSI_FIXED_FONT | codes::SYSTEM_FIXED_FONT => {
+            ("Courier New", -12, 400, 0x31)
+        }
+        _ => return None,
+    };
+    Some(Font {
+        face: face.to_owned(),
+        height,
+        weight,
+        italic: false,
+        underline: false,
+        strikeout: false,
+        escapement: 0,
+        charset: CharacterSet::of(codes::ANSI_CHARSET),
+        charset_value: codes::ANSI_CHARSET,
+        pitch_and_family,
+    })
 }

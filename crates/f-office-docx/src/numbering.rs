@@ -1305,7 +1305,15 @@ mod tests {
         for (ilvl, expected) in [(0, b"rId1" as &[u8]), (1, b"rId2"), (2, b"rId3")] {
             let lbl = label(&mut numbering, 1, ilvl).unwrap();
             assert!(lbl.picture);
-            assert_eq!(lbl.bullet_image.as_ref().unwrap().data.as_ref(), expected);
+            assert_eq!(
+                lbl.bullet_image
+                    .as_ref()
+                    .unwrap()
+                    .load_bytes()
+                    .unwrap()
+                    .as_ref(),
+                expected
+            );
         }
     }
 

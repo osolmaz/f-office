@@ -287,15 +287,72 @@ const STRUCTURES: [&str; 19] = [
     "sSup",
 ];
 
+/// The equation-level control size carried from the first drawing child of `m:oMath`.
+#[derive(Clone, Copy)]
+enum EquationSize {
+    /// Outside `m:oMath`, or `m:oMath` has no drawing child.
+    None,
+    /// The first drawing child's explicit `w:sz` (`None` means paragraph default).
+    Inherited(Option<i64>),
+}
+
 /// The part of the element `child`, named `name`, of a part `outer`: inside it, when it is a
-/// structure, with its control size as the outermost structure's if it is the first.
-fn entered(reader: &mut PartReader, child: NodeId, name: &str, outer: MathScript) -> MathScript {
+/// structure, with the equation's outermost size (`eq_size`, from the first drawing child of
+/// `m:oMath`) when at the top level, or the structure's own control size otherwise.
+fn entered(
+    reader: &mut PartReader,
+    (child, name, eq_size): (NodeId, &str, EquationSize),
+    outer: MathScript,
+) -> MathScript {
     let doc = reader.doc;
     if !STRUCTURES.contains(&name) {
         return outer;
     }
-    let settings = doc.child(child, M, &format!("{name}Pr"));
-    outer.in_structure(control_size(reader, settings))
+    let size = if outer.in_no_structure()
+        && let EquationSize::Inherited(size) = eq_size
+    {
+        size
+    } else {
+        let settings = doc.child(child, M, &format!("{name}Pr"));
+        control_size(reader, settings)
+    };
+    outer.in_structure(size)
+}
+
+/// The equation-level control size of `node` (`m:oMath`): the explicit size (`w:sz`) of the first
+/// drawing child of `node`—from `w:rPr` when it is a math run (`m:r`), or from
+/// `m:<name>Pr/m:ctrlPr/w:rPr` when it is a structure. Returns [`EquationSize::None`] outside
+/// `m:oMath` or when `node` has no drawing child; [`EquationSize::Inherited`] carries that first
+/// child's size (including `None` for paragraph default) to every top-level structure in the
+/// equation.
+fn equation_size(reader: &mut PartReader, node: NodeId, children: &[NodeId]) -> EquationSize {
+    let doc = reader.doc;
+    if !doc.is(node, M, "oMath") {
+        return EquationSize::None;
+    }
+    let Some(first) = children.iter().copied().find(|&child| {
+        let name = doc.element(child).map_or("", |e| e.name.local);
+        if !doc.is(child, M, name) {
+            return false;
+        }
+        if name == "r" {
+            doc.child_elements(child)
+                .any(|t| doc.is(t, M, "t") && !doc.text_content(t).is_empty())
+        } else {
+            STRUCTURES.contains(&name)
+        }
+    }) else {
+        return EquationSize::None;
+    };
+    let name = doc.element(first).map_or("", |e| e.name.local);
+    let size = if name == "r" {
+        doc.child(first, W, "rPr")
+            .and_then(|rpr| RunProps::read(reader, rpr).size)
+    } else {
+        let settings = doc.child(first, M, &format!("{name}Pr"));
+        control_size(reader, settings)
+    };
+    EquationSize::Inherited(size)
 }
 
 fn walk(reader: &mut PartReader, node: NodeId, outer: MathScript, runs: &mut Vec<Run>) {
@@ -311,9 +368,14 @@ fn walk_in(
     runs: &mut Vec<Run>,
 ) {
     let doc = reader.doc;
-    let local = |n: NodeId| doc.element(n).map_or("", |e| e.name.local.as_str());
+    let local = |n: NodeId| doc.element(n).map_or("", |e| e.name.local);
     let mut equations = 0;
     let children: Vec<NodeId> = doc.child_elements(node).collect();
+    let eq_size = if outer.in_no_structure() {
+        equation_size(reader, node, &children)
+    } else {
+        EquationSize::None
+    };
     for (index, &child) in children.iter().enumerate() {
         if !doc.is(child, M, local(child)) {
             outside_math(reader, child, outer, runs);
@@ -321,7 +383,7 @@ fn walk_in(
         }
         let name = local(child);
         space_after_punctuation(doc, (child, name), outer, runs);
-        let script = entered(reader, child, name, outer);
+        let script = entered(reader, (child, name, eq_size), outer);
         match name {
             "r" => {
                 let rest = children.get(index..).unwrap_or(&[]);
@@ -351,13 +413,22 @@ fn walk_in(
             "nary" => nary(reader, child, script, runs),
             "func" => function(reader, child, script, runs),
             "phant" => phantom(reader, child, script, runs),
-            "rad" => radical(reader, child, script, runs),
+            "rad" => {
+                let rest = children.get(index + 1..).unwrap_or(&[]);
+                radical(reader, child, (script, rest), runs);
+            }
             "acc" => accent(reader, child, script, runs),
-            "bar" => bar(reader, child, script, runs),
-            "borderBox" => border_box(reader, child, script, runs),
+            "bar" => {
+                let rest = children.get(index + 1..).unwrap_or(&[]);
+                bar(reader, child, (script, rest), runs);
+            }
+            "borderBox" => {
+                let rest = children.get(index + 1..).unwrap_or(&[]);
+                border_box(reader, child, (script, rest), runs);
+            }
             "groupChr" => {
-                let is_followed = followed(doc, children.get(index + 1..).unwrap_or(&[]));
-                group_chr(reader, child, (script, is_followed), runs);
+                let rest = children.get(index + 1..).unwrap_or(&[]);
+                group_chr(reader, child, (script, rest), runs);
             }
             "limLow" => {
                 let is_followed = followed(doc, children.get(index + 1..).unwrap_or(&[]));
@@ -399,7 +470,7 @@ fn walk_in(
 /// markup has accepted the tracked changes before.
 fn outside_math(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut Vec<Run>) {
     let doc = reader.doc;
-    let local = doc.element(node).map_or("", |e| e.name.local.as_str());
+    let local = doc.element(node).map_or("", |e| e.name.local);
     let in_w = doc.is(node, W, local);
     match RunWrapper::of(local) {
         Some(wrapper) if in_w => {
@@ -455,7 +526,12 @@ fn laid_out_otherwise(doc: &Document, node: NodeId, name: &str) -> bool {
 /// `m:hideBot`, `m:hideLeft`, `m:hideRight`) and strikes (`m:strikeH`, `m:strikeV`,
 /// `m:strikeBLTR`, `m:strikeTLBR`) around its content (`m:e`). When all sides are hidden and no
 /// strike is active, lays out the content in a fresh operand context without box marks.
-fn border_box(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut Vec<Run>) {
+fn border_box(
+    reader: &mut PartReader,
+    node: NodeId,
+    (script, rest): (MathScript, &[NodeId]),
+    runs: &mut Vec<Run>,
+) {
     let doc = reader.doc;
     let settings = doc.child(node, M, "borderBoxPr");
     let flags = border_box_flags(doc, settings);
@@ -468,12 +544,14 @@ fn border_box(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &
         }
         return;
     }
+    fraction_space_before_base(reader, (node, settings), script, runs);
     let mark = structure_mark(reader, settings, script);
     runs.push(mark(Content::MathBox(MathBoxMark::BorderStart(flags))));
     if let Some(content) = content {
         walk(reader, content, script, runs);
     }
     runs.push(mark(Content::MathBox(MathBoxMark::BorderEnd)));
+    fraction_space_after_base(reader, (node, settings), (script, rest), runs);
 }
 
 /// The visible sides and active strikes of a border box (`m:borderBoxPr`).
@@ -580,7 +658,12 @@ fn phantom(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut
 /// radical's settings (`m:ctrlPr` in `m:radPr`), the degree is in script-script style, and the
 /// element is cramped (ECMA-376 Part 1, 22.1.2: `m:rad`, `m:radPr`, `m:deg`, `m:degHide` and
 /// `m:e`; OpenType `MATH` table, `MathConstants`).
-fn radical(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut Vec<Run>) {
+fn radical(
+    reader: &mut PartReader,
+    node: NodeId,
+    (script, rest): (MathScript, &[NodeId]),
+    runs: &mut Vec<Run>,
+) {
     let doc = reader.doc;
     let settings = doc.child(node, M, "radPr");
     let degree = doc
@@ -603,6 +686,7 @@ fn radical(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut
         walk(reader, element, script.cramped(), runs);
     }
     runs.push(mark(Content::Radical(RadicalMark::End)));
+    fraction_space_after_base(reader, (node, settings), (script, rest), runs);
 }
 
 /// An accent (`m:acc`): its base (`m:e`) and the accent's character, from its properties
@@ -668,12 +752,17 @@ fn delimiter(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &m
         character("sepChr", "|"),
         character("endChr", ")"),
     );
+    let elements: Vec<NodeId> = doc
+        .child_elements(node)
+        .filter(|n| doc.is(*n, M, "e"))
+        .collect();
+    let elem_script = if elements.len() > 1 {
+        script.in_text_style()
+    } else {
+        script
+    };
     let base = !flag(doc, props, "grow").unwrap_or(true)
-        || (doc
-            .child_elements(node)
-            .filter(|n| doc.is(*n, M, "e"))
-            .all(|e| line_high(doc, e))
-            && !nests(doc, node));
+        || (elements.iter().all(|&e| line_high(doc, e)) && !nests(doc, node));
     let enclosing = (!base).then(|| fences(doc, node));
     let glyph = |reader: &mut PartReader, text: &str| {
         let mut run = control_symbol(reader, props, text, script);
@@ -682,7 +771,9 @@ fn delimiter(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &m
         run.props.size = script.outermost_size();
         if let Some(ch) = text.chars().next() {
             if base {
-                run.props.math_script = Some(script.without_outermost().on_axis(ch));
+                if !SPACED_MARKS.contains(&ch) {
+                    run.props.math_script = Some(script.without_outermost().on_axis(ch));
+                }
             } else {
                 run.content
                     .insert(0, Content::Grown(GrownMark::Character(ch)));
@@ -703,21 +794,90 @@ fn delimiter(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &m
         runs.push(text_run(Content::Grown(GrownMark::Start), script));
     }
     runs.push(glyph(reader, &open));
-    for (index, e) in doc
-        .child_elements(node)
-        .filter(|n| doc.is(*n, M, "e"))
-        .enumerate()
-    {
-        if index > 0 {
-            runs.push(glyph(reader, &separator));
+    let mut prev = None;
+    for e in elements {
+        if let Some(previous) = prev {
+            push_delimiter_separator(
+                reader,
+                (props, previous, &separator),
+                (elem_script, script),
+                &glyph,
+                runs,
+            );
         }
-        walk_in(reader, (e, enclosing), script, runs);
+        if prev.is_some() && separator.is_empty() {
+            let mut part = Vec::new();
+            walk_in(reader, (e, enclosing), elem_script, &mut part);
+            runs.extend(part);
+        } else {
+            walk_in(reader, (e, enclosing), elem_script, runs);
+        }
+        prev = Some(e);
     }
     runs.push(glyph(reader, &close));
     if !base {
         let mut end = text_run(Content::Grown(GrownMark::End), script);
         end.props.size = script.outermost_size();
         runs.push(end);
+    }
+}
+
+/// Emits an optional trailing thin space before a non-empty delimiter separator `separator` and
+/// then pushes the separator glyph run itself.
+fn push_delimiter_separator(
+    reader: &mut PartReader,
+    (props, previous, separator): (Option<NodeId>, NodeId, &str),
+    (elem_script, script): (MathScript, MathScript),
+    glyph: &impl Fn(&mut PartReader, &str) -> Run,
+    runs: &mut Vec<Run>,
+) {
+    let Some(sep_ch) = separator.chars().next() else {
+        return;
+    };
+    if elem_script.style() < MathStyle::Script
+        && !is_close_fence(sep_ch)
+        && !ends_with_thin_space(runs)
+        && element_takes_space_before_sep(reader.doc, previous, runs)
+    {
+        let mut space = control_symbol(reader, props, &THIN_SPACE.to_string(), elem_script);
+        space.props.size = script.outermost_size();
+        runs.push(space);
+    }
+    runs.push(glyph(reader, separator));
+}
+
+/// Whether the last drawing child of delimiter element `element` takes a trailing thin space
+/// before a non-closing separator: a fraction (`m:f`), an n-ary operator (`m:nary`), a grown
+/// delimiter (`m:d`), or a script structure whose base ends in a fraction.
+fn element_takes_space_before_sep(doc: &Document, element: NodeId, runs: &[Run]) -> bool {
+    let last = doc
+        .child_elements(element)
+        .filter(|&child| {
+            let name = doc.element(child).map_or("", |e| e.name.local);
+            doc.is(child, M, name)
+                && !name.ends_with("Pr")
+                && (name != "r" || first_non_space_char(doc, child).is_some())
+        })
+        .last();
+    let Some(last) = last else {
+        return false;
+    };
+    match doc.element(last).map_or("", |e| e.name.local) {
+        "f" | "nary" => true,
+        "sSup" | "sSub" | "sSubSup" | "sPre" | "bar" | "borderBox" | "groupChr" | "rad" => {
+            base_ends_with_fraction(doc, last)
+        }
+        "d" => runs
+            .iter()
+            .rev()
+            .flat_map(|run| run.content.iter().rev())
+            .find_map(|content| match content {
+                Content::Grown(GrownMark::End) => Some(true),
+                Content::Text(text) if text.is_empty() => None,
+                _ => Some(false),
+            })
+            .unwrap_or(false),
+        _ => false,
     }
 }
 
@@ -836,7 +996,7 @@ fn grown_space_after(
 /// it holds, and neither is a delimiter that [`nests`] another.
 fn line_high(doc: &Document, node: NodeId) -> bool {
     doc.child_elements(node).all(|child| {
-        let name = doc.element(child).map_or("", |e| e.name.local.as_str());
+        let name = doc.element(child).map_or("", |e| e.name.local);
         if !doc.is(child, M, name) || name == "r" || name.ends_with("Pr") {
             return true;
         }
@@ -875,7 +1035,7 @@ fn nary(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut Ve
     let limits = (limit("subHide", "sub"), limit("supHide", "sup"));
     // A display draws its own n-ary operators with the larger variants of their glyphs, and
     // stacks their limits over and under them or beside them.
-    let outermost = script.is_display() && script.depth() == 0;
+    let outermost = script.style() == MathStyle::Display;
     let bare = limits.0.is_none() && limits.1.is_none();
     if outermost && bare {
         runs.push(large_operator(reader, props, operator, script));
@@ -1203,7 +1363,7 @@ fn fraction_space_after_char(ch: char) -> bool {
 fn needs_fraction_space_after(reader: &mut PartReader, rest: &[NodeId]) -> bool {
     let doc = reader.doc;
     for (pos, &node) in rest.iter().enumerate() {
-        let name = doc.element(node).map_or("", |e| e.name.local.as_str());
+        let name = doc.element(node).map_or("", |e| e.name.local);
         if !doc.is(node, M, name) || name.ends_with("Pr") {
             continue;
         }
@@ -1261,7 +1421,7 @@ fn fraction_space_before_run_char(
 /// Whether any math element in `rest` holds a structure or a run with a non-space character.
 fn has_non_space_content(doc: &Document, rest: &[NodeId]) -> bool {
     rest.iter().any(|&node| {
-        let name = doc.element(node).map_or("", |e| e.name.local.as_str());
+        let name = doc.element(node).map_or("", |e| e.name.local);
         if !doc.is(node, M, name) || name.ends_with("Pr") {
             return false;
         }
@@ -1288,24 +1448,59 @@ fn fraction_space_before_structure(reader: &mut PartReader, node: NodeId, name: 
     }
 }
 
-/// Whether the base (`m:e`) of a script structure ends with a fraction (`m:f`), so that the
-/// whole script structure carries the fraction's trailing thin space outside script style.
-fn base_ends_with_fraction(doc: &Document, node: NodeId) -> bool {
+/// Whether the first or last drawing child of `node`'s base (`m:e`) is a fraction (`m:f`).
+fn base_edge_is_fraction(doc: &Document, node: NodeId, last: bool) -> bool {
     let Some(base) = doc.child(node, M, "e") else {
         return false;
     };
-    doc.child_elements(base)
-        .filter(|&child| {
-            let name = doc.element(child).map_or("", |e| e.name.local.as_str());
-            doc.is(child, M, name) && !name.ends_with("Pr")
-        })
-        .last()
-        .is_some_and(|last| doc.is(last, M, "f"))
+    let mut drawing = doc.child_elements(base).filter(|&child| {
+        let name = doc.element(child).map_or("", |e| e.name.local);
+        doc.is(child, M, name)
+            && !name.ends_with("Pr")
+            && (name != "r" || first_non_space_char(doc, child).is_some())
+    });
+    let edge = if last { drawing.last() } else { drawing.next() };
+    edge.is_some_and(|child| doc.is(child, M, "f"))
 }
 
-/// Appends the trailing thin space of a script structure whose base ends in a fraction, outside
-/// script style and before a sibling term that asks for it.
-fn fraction_space_after_scripts(
+/// Whether the base (`m:e`) of a structure starts with a fraction (`m:f`), so that an enclosing
+/// bar, border box, or grouping character carries the fraction's leading thin space outside
+/// script style.
+fn base_starts_with_fraction(doc: &Document, node: NodeId) -> bool {
+    base_edge_is_fraction(doc, node, false)
+}
+
+/// Whether the base (`m:e`) of a structure ends with a fraction (`m:f`), so that an enclosing
+/// script, bar, border box, grouping character, or radical carries the fraction's trailing thin
+/// space outside script style.
+fn base_ends_with_fraction(doc: &Document, node: NodeId) -> bool {
+    base_edge_is_fraction(doc, node, true)
+}
+
+/// Prepends the leading thin space of a wrapper structure whose base starts with a fraction,
+/// outside script style and after preceding content that asks for it.
+fn fraction_space_before_base(
+    reader: &mut PartReader,
+    (node, settings): (NodeId, Option<NodeId>),
+    script: MathScript,
+    runs: &mut Vec<Run>,
+) {
+    if script.style() < MathStyle::Script
+        && base_starts_with_fraction(reader.doc, node)
+        && needs_fraction_space_before(runs)
+    {
+        runs.push(control_symbol(
+            reader,
+            settings,
+            &THIN_SPACE.to_string(),
+            script,
+        ));
+    }
+}
+
+/// Appends the trailing thin space of a structure whose base ends in a fraction, outside script
+/// style and before a sibling term that asks for it.
+fn fraction_space_after_base(
     reader: &mut PartReader,
     (node, settings): (NodeId, Option<NodeId>),
     (script, rest): (MathScript, &[NodeId]),
@@ -1360,13 +1555,19 @@ const BAR_SIDE: &Values<BarSide> =
 /// A bar structure (`m:bar`): its base (`m:e`) between a start, with the side of its bar
 /// (`m:pos` in `m:barPr`, under the base when it names none), and an end, in runs with the
 /// structure's properties. The base of an overbar is cramped, as an accent's is.
-fn bar(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut Vec<Run>) {
+fn bar(
+    reader: &mut PartReader,
+    node: NodeId,
+    (script, rest): (MathScript, &[NodeId]),
+    runs: &mut Vec<Run>,
+) {
     let doc = reader.doc;
     let settings = doc.child(node, M, "barPr");
     let side = settings
         .and_then(|props| doc.child(props, M, "pos"))
         .and_then(|pos| reader.enumeration_in(pos, (Some(M), "val"), BAR_SIDE))
         .unwrap_or_default();
+    fraction_space_before_base(reader, (node, settings), script, runs);
     let mark = structure_mark(reader, settings, script);
     runs.push(mark(Content::MathBar(BarMark::Start(side))));
     if let Some(base) = doc.child(node, M, "e") {
@@ -1377,6 +1578,7 @@ fn bar(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut Vec
         walk(reader, base, base_script, runs);
     }
     runs.push(mark(Content::MathBar(BarMark::End)));
+    fraction_space_after_base(reader, (node, settings), (script, rest), runs);
 }
 
 /// Reads the `m:pos` (default bottom) and `m:vertJc` (default top) of a `m:groupChrPr`.
@@ -1396,6 +1598,34 @@ fn group_chr_placement(reader: &mut PartReader, settings: Option<NodeId>) -> Gro
     }
 }
 
+/// Emits the leading or trailing outer space of a `m:groupChr` structure: operator thin space
+/// when `spaced && has_neighbor`, or wrapper fraction thin space when `!chr_on_baseline`.
+fn group_chr_outer_space(
+    reader: &mut PartReader,
+    (node, settings): (NodeId, Option<NodeId>),
+    (script, rest): (MathScript, Option<&[NodeId]>),
+    (spaced, chr_on_baseline): (bool, bool),
+    runs: &mut Vec<Run>,
+) {
+    let operator_neighbor = match rest {
+        None => ends_with_operand(runs),
+        Some(tail) => followed(reader.doc, tail),
+    };
+    if spaced && operator_neighbor {
+        runs.push(control_symbol(
+            reader,
+            settings,
+            &THIN_SPACE.to_string(),
+            script,
+        ));
+    } else if !chr_on_baseline {
+        match rest {
+            None => fraction_space_before_base(reader, (node, settings), script, runs),
+            Some(tail) => fraction_space_after_base(reader, (node, settings), (script, tail), runs),
+        }
+    }
+}
+
 /// A grouping character (`m:groupChr`): its base (`m:e`) and stretched character (`m:chr` in
 /// `m:groupChrPr`, defaulting to [`DEFAULT_GROUP_CHR`]), with `m:pos` (default bottom) and
 /// `m:vertJc` (default top). When `pos == vertJc`, the character stays on the baseline and `m:e`
@@ -1404,7 +1634,7 @@ fn group_chr_placement(reader: &mut PartReader, settings: Option<NodeId>) -> Gro
 fn group_chr(
     reader: &mut PartReader,
     node: NodeId,
-    (script, is_followed): (MathScript, bool),
+    (script, rest): (MathScript, &[NodeId]),
     runs: &mut Vec<Run>,
 ) {
     let doc = reader.doc;
@@ -1426,14 +1656,13 @@ fn group_chr(
     let chr_on_baseline = placement.position == placement.vertical_align;
     let single_op = group_chr_operator(reader, settings).is_some();
     let spaced = single_op && script.style() < MathStyle::Script;
-    if spaced && ends_with_operand(runs) {
-        runs.push(control_symbol(
-            reader,
-            settings,
-            &THIN_SPACE.to_string(),
-            script,
-        ));
-    }
+    group_chr_outer_space(
+        reader,
+        (node, settings),
+        (script, None),
+        (spaced, chr_on_baseline),
+        runs,
+    );
     let mark = structure_mark(reader, settings, script);
     let step = steps_in(reader, settings, script);
     runs.push(mark(Content::GroupChr(GroupChrMark::Start(placement))));
@@ -1455,14 +1684,13 @@ fn group_chr(
     runs.push(mark(Content::GroupChr(GroupChrMark::End {
         operand: !single_op,
     })));
-    if spaced && is_followed {
-        runs.push(control_symbol(
-            reader,
-            settings,
-            &THIN_SPACE.to_string(),
-            script,
-        ));
-    }
+    group_chr_outer_space(
+        reader,
+        (node, settings),
+        (script, Some(rest)),
+        (spaced, chr_on_baseline),
+        runs,
+    );
 }
 
 /// If `base` (`m:e`) holds a single math run whose shown text is one binary or relation operator,
@@ -1784,7 +2012,7 @@ fn sub_superscript(
         (script, Marks::Base { boxed }, followed),
         runs,
     );
-    fraction_space_after_scripts(reader, (node, settings), (script, rest), runs);
+    fraction_space_after_base(reader, (node, settings), (script, rest), runs);
 }
 
 /// The mark that starts the base (`m:e`) of the script structure `node` when it may be a box
@@ -1796,7 +2024,7 @@ fn box_start(doc: &Document, node: NodeId) -> Option<ScriptMark> {
     let structures: Vec<(&str, NodeId)> = doc
         .child_elements(base)
         .filter_map(|child| {
-            let name = doc.element(child).map_or("", |e| e.name.local.as_str());
+            let name = doc.element(child).map_or("", |e| e.name.local);
             (doc.is(child, M, name) && !name.ends_with("Pr")).then_some((name, child))
         })
         .collect();
@@ -1901,7 +2129,7 @@ fn script_structure(
 ) {
     let doc = reader.doc;
     let followed = followed(doc, rest);
-    let local = doc.element(node).map_or("", |e| e.name.local.as_str());
+    let local = doc.element(node).map_or("", |e| e.name.local);
     let attached = matches!(local, "sSub" | "sSup");
     let settings = doc.child(node, M, &format!("{local}Pr"));
     let upper = if doc.child(node, M, "sub").is_some() {
@@ -1946,14 +2174,14 @@ fn script_structure(
         walk(reader, child, script.inside(step, size), runs);
         marks([ScriptMark::End, ScriptMark::After], runs);
     }
-    fraction_space_after_scripts(reader, (node, settings), (script, rest), runs);
+    fraction_space_after_base(reader, (node, settings), (script, rest), runs);
 }
 
 /// Whether `rest`, the elements after a structure in its argument, draw something: a math run
 /// with text or a structure of the math namespace, not a properties element.
 fn followed(doc: &Document, rest: &[NodeId]) -> bool {
     rest.iter().any(|&node| {
-        let name = doc.element(node).map_or("", |e| e.name.local.as_str());
+        let name = doc.element(node).map_or("", |e| e.name.local);
         if !doc.is(node, M, name) || name.ends_with("Pr") {
             return false;
         }
@@ -2073,10 +2301,11 @@ fn control_symbol(
     }
 }
 
-/// Marks a math run (without `m:nor`) with [`RunProps::math`], fills any absent Latin font
-/// slot (`w:ascii`, `w:hAnsi`) with [`MATH_FONT`] so paragraph and document default fonts do not
-/// cascade into it, and carries the bold and italic of `m:sty` onto runs whose own `w:rFonts`
-/// names another font.
+/// Marks a math run (without `m:nor`) with [`RunProps::math`]. When the run names neither
+/// Latin font slot (`w:ascii`, `w:hAnsi`), fills both with [`MATH_FONT`] so paragraph and
+/// document defaults do not cascade into it; when the run names at least one Latin slot, any
+/// omitted sibling slot stays `None` so it inherits from paragraph or document defaults. Also
+/// carries the bold and italic of `m:sty` onto runs that can draw in a non-math font.
 fn apply_math_run_font(props: &mut RunProps, style: LetterStyle) {
     let default = || FontRef::Name(MATH_FONT.to_owned());
     let own_other = |slot: &Option<FontRef>| {
@@ -2084,11 +2313,16 @@ fn apply_math_run_font(props: &mut RunProps, style: LetterStyle) {
             |font| !matches!(font, FontRef::Name(name) if name.eq_ignore_ascii_case(MATH_FONT)),
         )
     };
-    let has_other = own_other(&props.font_ascii) || own_other(&props.font_hansi);
-    props.font_ascii.get_or_insert_with(default);
-    props.font_hansi.get_or_insert_with(default);
+    let has_slot = props.font_ascii.is_some() || props.font_hansi.is_some();
+    if !has_slot {
+        props.font_ascii = Some(default());
+        props.font_hansi = Some(default());
+    }
+    let may_use_other = own_other(&props.font_ascii)
+        || own_other(&props.font_hansi)
+        || (has_slot && (props.font_ascii.is_none() || props.font_hansi.is_none()));
     props.math = Some(true);
-    if has_other {
+    if may_use_other {
         if matches!(style, LetterStyle::Bold | LetterStyle::BoldItalic) {
             props.bold = Some(true);
         }
@@ -2161,7 +2395,9 @@ fn math_run(
     let mut props = doc
         .child(node, W, "rPr")
         .map_or_default(|rpr| RunProps::read(reader, rpr));
-    if !normal {
+    if normal {
+        props.math = Some(false);
+    } else {
         apply_math_run_font(&mut props, style);
     }
     if script.depth() > 0 {

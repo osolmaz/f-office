@@ -21,9 +21,11 @@ pub mod enumeration;
 mod fragment;
 #[cfg(test)]
 mod span_tests;
+mod stream;
 
 pub use compare::Equality;
 pub use fragment::Fragment;
+pub use stream::{StreamedBody, scan_body_children};
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -123,52 +125,213 @@ pub struct NodeId(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NamespaceId(u32);
 
-/// An element or attribute name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Name {
+/// Byte range into [`Document::strings`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct StrSpan {
+    start: u32,
+    len: u32,
+}
+
+impl StrSpan {
+    const EMPTY: Self = Self { start: 0, len: 0 };
+
+    fn slice(self, buf: &str) -> &str {
+        let start = self.start as usize;
+        let end = start.saturating_add(self.len as usize);
+        buf.get(start..end).unwrap_or("")
+    }
+}
+
+/// Contiguous element range into an arena `Vec` (`children_pool` or `attrs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct SliceRange {
+    start: u32,
+    len: u32,
+}
+
+impl SliceRange {
+    const EMPTY: Self = Self { start: 0, len: 0 };
+
+    fn bounds(self) -> std::ops::Range<usize> {
+        let start = self.start as usize;
+        start..start.saturating_add(self.len as usize)
+    }
+}
+
+/// An element or attribute name borrowed from a [`Document`]'s string arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Name<'a> {
     /// The prefix as written in the part, if any.
-    pub prefix: Option<String>,
+    pub prefix: Option<&'a str>,
     /// The local name.
-    pub local: String,
+    pub local: &'a str,
     /// The namespace that the prefix resolves to, if any: `None` for a name without a prefix
     /// outside a default namespace, and for a prefix without a declaration
     /// ([`Document::undeclared_prefixes`]).
     pub namespace: Option<NamespaceId>,
 }
 
-/// One attribute of an element.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Attribute {
+/// One attribute of an element borrowed from a [`Document`]'s arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Attribute<'a> {
     /// The attribute name.
-    pub name: Name,
+    pub name: Name<'a>,
     /// The value, with entity references resolved.
-    pub value: String,
+    pub value: &'a str,
 }
 
-/// An element with its attributes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Element {
-    /// The element name.
-    pub name: Name,
-    /// The attributes in document order, including namespace declarations.
-    pub attributes: Vec<Attribute>,
+/// Zero-copy view of an element's attributes stored contiguously in a [`Document`]'s arena.
+#[derive(Clone, Copy, Debug)]
+pub struct Attrs<'a> {
+    strings: &'a str,
+    attrs: &'a [ArenaAttr],
 }
 
-/// What a node holds.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NodeKind {
-    /// An element.
-    Element(Element),
-    /// Character data, with entity references resolved.
-    Text(String),
-    /// A comment, a processing instruction or the XML declaration, kept as written.
-    Other(String),
+impl<'a> Attrs<'a> {
+    /// Returns the number of attributes on this element.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.attrs.len()
+    }
+
+    /// Returns `true` when this element has no attributes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.attrs.is_empty()
+    }
+
+    /// Returns an iterator over the element's attributes in document order.
+    #[must_use]
+    pub const fn iter(&self) -> AttrsIter<'a> {
+        AttrsIter {
+            strings: self.strings,
+            attrs: self.attrs,
+        }
+    }
+
+    /// Returns the attribute at `index`, or `None` if out of bounds.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<Attribute<'a>> {
+        self.attrs.get(index).map(|attr| attr.view(self.strings))
+    }
 }
 
+/// Iterator over an element's attributes in document order ([`Attrs::iter`]).
 #[derive(Clone, Debug)]
+pub struct AttrsIter<'a> {
+    strings: &'a str,
+    attrs: &'a [ArenaAttr],
+}
+
+impl<'a> Iterator for AttrsIter<'a> {
+    type Item = Attribute<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (first, rest) = self.attrs.split_first()?;
+        self.attrs = rest;
+        Some(first.view(self.strings))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.attrs.len(), Some(self.attrs.len()))
+    }
+}
+
+impl DoubleEndedIterator for AttrsIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (last, rest) = self.attrs.split_last()?;
+        self.attrs = rest;
+        Some(last.view(self.strings))
+    }
+}
+
+impl ExactSizeIterator for AttrsIter<'_> {}
+
+impl<'a> IntoIterator for Attrs<'a> {
+    type Item = Attribute<'a>;
+    type IntoIter = AttrsIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &Attrs<'a> {
+    type Item = Attribute<'a>;
+    type IntoIter = AttrsIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl PartialEq for Attrs<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for Attrs<'_> {}
+
+/// An element with its attributes, borrowed zero-copy from a [`Document`]'s arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Element<'a> {
+    /// The element name.
+    pub name: Name<'a>,
+    /// The attributes in document order, including namespace declarations.
+    pub attributes: Attrs<'a>,
+}
+
+/// What a node holds, borrowed zero-copy from a [`Document`]'s arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind<'a> {
+    /// An element.
+    Element(Element<'a>),
+    /// Character data, with entity references resolved.
+    Text(&'a str),
+    /// A comment, a processing instruction or the XML declaration, kept as written.
+    Other(&'a str),
+}
+
+/// Compact flat attribute entry stored in [`Document::attrs`].
+#[derive(Clone, Copy, Debug)]
+struct ArenaAttr {
+    prefix: Option<StrSpan>,
+    local: StrSpan,
+    namespace: Option<NamespaceId>,
+    value: StrSpan,
+}
+
+impl ArenaAttr {
+    fn view<'a>(&self, strings: &'a str) -> Attribute<'a> {
+        Attribute {
+            name: Name {
+                prefix: self.prefix.map(|span| span.slice(strings)),
+                local: self.local.slice(strings),
+                namespace: self.namespace,
+            },
+            value: self.value.slice(strings),
+        }
+    }
+}
+
+/// Compact flat node payload stored in [`Document::nodes`].
+#[derive(Clone, Copy, Debug)]
+enum ArenaKind {
+    Element {
+        prefix: Option<StrSpan>,
+        local: StrSpan,
+        namespace: Option<NamespaceId>,
+        attrs: SliceRange,
+    },
+    Text(StrSpan),
+    Other(StrSpan),
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Node {
-    kind: NodeKind,
-    children: Vec<NodeId>,
+    kind: ArenaKind,
+    children: SliceRange,
     /// The namespace declarations in scope at an element: those of the nearest element, the
     /// element itself or an ancestor, that declares a namespace. `None` for other nodes and for
     /// an element with no declaration in scope.
@@ -207,10 +370,14 @@ const UTF8_MARK: [u8; 3] = [0xEF, 0xBB, 0xBF];
 /// The namespace that the prefix `xml` is bound to by definition (Namespaces in XML 1.0, 3).
 const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 
-/// A parsed XML part.
+/// A parsed XML part stored in flat contiguous arenas (nodes, child indices, attributes, and a
+/// single UTF-8 string buffer with interned tag and attribute names).
 #[derive(Clone, Debug)]
 pub struct Document {
     nodes: Vec<Node>,
+    children_pool: Vec<NodeId>,
+    attrs: Vec<ArenaAttr>,
+    strings: String,
     top: Vec<NodeId>,
     namespaces: Vec<String>,
     scopes: Vec<Scope>,
@@ -260,13 +427,33 @@ impl Document {
 
     /// Returns what a node holds.
     #[must_use]
-    pub fn kind(&self, id: NodeId) -> Option<&NodeKind> {
-        self.node(id).map(|node| &node.kind)
+    pub fn kind(&self, id: NodeId) -> Option<NodeKind<'_>> {
+        let node = self.node(id)?;
+        Some(match node.kind {
+            ArenaKind::Element {
+                prefix,
+                local,
+                namespace,
+                attrs,
+            } => NodeKind::Element(Element {
+                name: Name {
+                    prefix: prefix.map(|span| span.slice(&self.strings)),
+                    local: local.slice(&self.strings),
+                    namespace,
+                },
+                attributes: Attrs {
+                    strings: &self.strings,
+                    attrs: self.attrs.get(attrs.bounds()).unwrap_or(&[]),
+                },
+            }),
+            ArenaKind::Text(span) => NodeKind::Text(span.slice(&self.strings)),
+            ArenaKind::Other(span) => NodeKind::Other(span.slice(&self.strings)),
+        })
     }
 
     /// Returns the element at a node, or `None` for other nodes.
     #[must_use]
-    pub fn element(&self, id: NodeId) -> Option<&Element> {
+    pub fn element(&self, id: NodeId) -> Option<Element<'_>> {
         match self.kind(id)? {
             NodeKind::Element(element) => Some(element),
             NodeKind::Text(_) | NodeKind::Other(_) => None,
@@ -276,16 +463,18 @@ impl Document {
     /// Returns the text at a node, or `None` for other nodes.
     #[must_use]
     pub fn text(&self, id: NodeId) -> Option<&str> {
-        match self.kind(id)? {
-            NodeKind::Text(text) => Some(text),
-            NodeKind::Element(_) | NodeKind::Other(_) => None,
+        match self.node(id)?.kind {
+            ArenaKind::Text(span) => Some(span.slice(&self.strings)),
+            ArenaKind::Element { .. } | ArenaKind::Other(_) => None,
         }
     }
 
     /// Returns the children of a node in document order.
     #[must_use]
     pub fn children(&self, id: NodeId) -> &[NodeId] {
-        self.node(id).map_or(&[], |node| node.children.as_slice())
+        self.node(id)
+            .and_then(|node| self.children_pool.get(node.children.bounds()))
+            .unwrap_or(&[])
     }
 
     /// Returns the child elements of a node in document order.
@@ -300,8 +489,19 @@ impl Document {
     /// document, so that an edit can drop, keep and move nodes; a node that no parent lists any
     /// more drops out of the tree. Nothing changes for a node that the document lacks.
     pub fn set_children(&mut self, id: NodeId, children: Vec<NodeId>) {
+        if self.nodes.get(id.0 as usize).is_none() {
+            return;
+        }
+        let range = if children.is_empty() {
+            SliceRange::EMPTY
+        } else {
+            let start = u32::try_from(self.children_pool.len()).unwrap_or(u32::MAX);
+            let len = u32::try_from(children.len()).unwrap_or(u32::MAX);
+            self.children_pool.extend(children);
+            SliceRange { start, len }
+        };
         if let Some(node) = self.nodes.get_mut(id.0 as usize) {
-            node.children = children;
+            node.children = range;
         }
     }
 
@@ -320,26 +520,52 @@ impl Document {
                 .unwrap_or(u32::MAX),
             )
         });
-        let Some(Node {
-            kind: NodeKind::Element(element),
-            ..
-        }) = self.nodes.get_mut(id.0 as usize)
+        let Some(ArenaKind::Element { attrs, .. }) =
+            self.nodes.get(id.0 as usize).map(|node| node.kind)
         else {
             return;
         };
-        if let Some(attribute) = element.attributes.iter_mut().find(|attribute| {
-            attribute.name.local == local && attribute.name.namespace == namespace
-        }) {
-            value.clone_into(&mut attribute.value);
-        } else {
-            element.attributes.push(Attribute {
-                name: Name {
-                    prefix: None,
-                    local: local.to_owned(),
-                    namespace,
-                },
-                value: value.to_owned(),
-            });
+        let bounds = attrs.bounds();
+        let existing_index = self.attrs.get(bounds.clone()).and_then(|slice| {
+            slice
+                .iter()
+                .position(|attr| {
+                    attr.namespace == namespace && attr.local.slice(&self.strings) == local
+                })
+                .map(|offset| bounds.start + offset)
+        });
+        let value_span = push_str_arena(&mut self.strings, value);
+        if let Some(idx) = existing_index {
+            if let Some(attr) = self.attrs.get_mut(idx) {
+                attr.value = value_span;
+            }
+            return;
+        }
+        let local_span = push_str_arena(&mut self.strings, local);
+        let new_start = u32::try_from(self.attrs.len()).unwrap_or(u32::MAX);
+        let old_len = bounds.len();
+        self.attrs.reserve(old_len + 1);
+        for idx in bounds {
+            if let Some(&copied) = self.attrs.get(idx) {
+                self.attrs.push(copied);
+            }
+        }
+        self.attrs.push(ArenaAttr {
+            prefix: None,
+            local: local_span,
+            namespace,
+            value: value_span,
+        });
+        let new_range = SliceRange {
+            start: new_start,
+            len: u32::try_from(old_len + 1).unwrap_or(u32::MAX),
+        };
+        if let Some(Node {
+            kind: ArenaKind::Element { attrs, .. },
+            ..
+        }) = self.nodes.get_mut(id.0 as usize)
+        {
+            *attrs = new_range;
         }
     }
 
@@ -455,7 +681,7 @@ impl Document {
             .attributes
             .iter()
             .find(|attribute| self.name_is(&attribute.name, namespace, local))
-            .map(|attribute| attribute.value.as_str())
+            .map(|attribute| attribute.value)
     }
 
     /// Returns all text below a node, in document order.
@@ -475,7 +701,7 @@ impl Document {
         }
     }
 
-    fn name_is(&self, name: &Name, namespace: Option<&str>, local: &str) -> bool {
+    fn name_is(&self, name: &Name<'_>, namespace: Option<&str>, local: &str) -> bool {
         let uri = name.namespace.map(|ns| self.namespace_uri(ns));
         name.local == local && uri == namespace
     }
@@ -485,9 +711,27 @@ impl Document {
     }
 }
 
+/// Appends `text` to `strings` and returns its [`StrSpan`].
+fn push_str_arena(strings: &mut String, text: &str) -> StrSpan {
+    if text.is_empty() {
+        return StrSpan::EMPTY;
+    }
+    let start = u32::try_from(strings.len()).unwrap_or(u32::MAX);
+    let len = u32::try_from(text.len()).unwrap_or(u32::MAX);
+    strings.push_str(text);
+    StrSpan { start, len }
+}
+
 struct Builder {
     limits: Limits,
     nodes: Vec<Node>,
+    children_pool: Vec<NodeId>,
+    /// Open parent child lists (one per nesting level, reused across sibling subtrees).
+    pending_children: Vec<Vec<NodeId>>,
+    attrs: Vec<ArenaAttr>,
+    strings: String,
+    /// Interned XML tag/attribute prefixes and local names stored once in `strings`.
+    interned_names: HashMap<String, StrSpan>,
     top: Vec<NodeId>,
     stack: Vec<NodeId>,
     /// The scope of each open element, in the order of `stack`.
@@ -501,6 +745,8 @@ struct Builder {
     /// The number of bytes before the bytes whose offsets the spans count: those of the
     /// container of a fragment ([`Document::parse_fragment`]), else 0.
     offset: u64,
+    /// Constant base offset added to every node span when parsing a slice of a larger part.
+    base_offset: u64,
     /// The bytes of a byte order mark of UTF-8 at the start, which the reader skips and leaves
     /// out of its positions.
     skipped: u64,
@@ -513,6 +759,11 @@ impl Builder {
         Self {
             limits,
             nodes: Vec::new(),
+            children_pool: Vec::new(),
+            pending_children: Vec::new(),
+            attrs: Vec::new(),
+            strings: String::new(),
+            interned_names: HashMap::new(),
             top: Vec::new(),
             stack: Vec::new(),
             scope_stack: Vec::new(),
@@ -526,13 +777,31 @@ impl Builder {
             undeclared_prefixes: Vec::new(),
             undeclared_seen: HashSet::new(),
             offset: 0,
+            base_offset: 0,
             skipped: 0,
             encoding: None,
         }
     }
 
+    fn intern_name(&mut self, name: &str) -> StrSpan {
+        if name.is_empty() {
+            return StrSpan::EMPTY;
+        }
+        if let Some(&span) = self.interned_names.get(name) {
+            return span;
+        }
+        let span = push_str_arena(&mut self.strings, name);
+        self.interned_names.insert(name.to_owned(), span);
+        span
+    }
+
     fn run(mut self, bytes: &[u8]) -> Result<Document, Error> {
-        u32::try_from(bytes.len()).map_err(|_| Error::TooLarge)?;
+        u32::try_from(
+            u64::try_from(bytes.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(self.base_offset),
+        )
+        .map_err(|_| Error::TooLarge)?;
         // A byte order mark of UTF-16 names the encoding before any declaration.
         if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
             self.encoding = Some("UTF-16".to_owned());
@@ -542,8 +811,11 @@ impl Builder {
         }
         let mut reader = NsReader::from_reader(bytes);
         reader.config_mut().check_end_names = true;
-        self.nodes
-            .reserve((bytes.len() / 64).min(self.limits.max_nodes));
+        let est_nodes = (bytes.len() / 64).min(self.limits.max_nodes);
+        self.nodes.reserve(est_nodes);
+        self.children_pool.reserve(est_nodes);
+        self.attrs.reserve(est_nodes);
+        self.strings.reserve(bytes.len() / 2);
         let mut buf = Vec::new();
         loop {
             buf.clear();
@@ -566,14 +838,7 @@ impl Builder {
                     self.start_element(&reader, &tag, namespace, span)?;
                 }
                 Event::End(_) => {
-                    if let Some(node) = self
-                        .stack
-                        .pop()
-                        .and_then(|id| self.nodes.get_mut(id.0 as usize))
-                    {
-                        node.span.end = span.end;
-                    }
-                    self.scope_stack.pop();
+                    self.close(span.end);
                 }
                 other => self.leaf(other, span)?,
             }
@@ -581,6 +846,9 @@ impl Builder {
         if self.stack.is_empty() {
             Ok(Document {
                 nodes: self.nodes,
+                children_pool: self.children_pool,
+                attrs: self.attrs,
+                strings: self.strings,
                 top: self.top,
                 namespaces: self.namespaces,
                 scopes: self.scopes,
@@ -592,9 +860,12 @@ impl Builder {
         }
     }
 
-    /// The offset that the reader has reached, counted from the bytes after [`Self::offset`].
+    /// The offset that the reader has reached, counted from the bytes after [`Self::offset`],
+    /// shifted by [`Self::base_offset`].
     fn position(&self, reader: &NsReader<&[u8]>) -> Result<u32, Error> {
-        let position = (reader.buffer_position() + self.skipped).saturating_sub(self.offset);
+        let position = (reader.buffer_position() + self.skipped)
+            .saturating_sub(self.offset)
+            .saturating_add(self.base_offset);
         u32::try_from(position).map_err(|_| Error::TooLarge)
     }
 
@@ -606,16 +877,21 @@ impl Builder {
             Event::DocType(_) => Err(Error::DocType),
             Event::Comment(comment) => {
                 let raw = comment.into_inner();
-                self.add(NodeKind::Other(format!("<!--{raw}-->")), span)
+                let start = u32::try_from(self.strings.len()).unwrap_or(u32::MAX);
+                self.strings.push_str("<!--");
+                self.strings.push_str(&raw);
+                self.strings.push_str("-->");
+                let len = u32::try_from(self.strings.len()).unwrap_or(u32::MAX) - start;
+                self.add(ArenaKind::Other(StrSpan { start, len }), span)
                     .map(|_| ())
             }
             Event::Decl(declaration) => {
                 if self.encoding.is_none() {
                     self.encoding = declared_encoding(&declaration);
                 }
-                self.add(NodeKind::Other(String::new()), span).map(|_| ())
+                self.add(ArenaKind::Other(StrSpan::EMPTY), span).map(|_| ())
             }
-            Event::PI(_) => self.add(NodeKind::Other(String::new()), span).map(|_| ()),
+            Event::PI(_) => self.add(ArenaKind::Other(StrSpan::EMPTY), span).map(|_| ()),
             Event::Start(_) | Event::Empty(_) | Event::End(_) | Event::Eof => Ok(()),
         }
     }
@@ -652,43 +928,76 @@ impl Builder {
         namespace: Option<NamespaceId>,
         span: Span,
     ) -> Result<NodeId, Error> {
-        let name = split_name(start.name(), namespace);
-        let mut attributes = Vec::new();
+        let (prefix, local) = self.split_name(start.name());
+        let attr_start = u32::try_from(self.attrs.len()).unwrap_or(u32::MAX);
         for attribute in start.attributes() {
             let attribute = attribute.map_err(|error| Error::Syntax(error.to_string()))?;
             let (resolved, _) = reader.resolver().resolve_attribute(attribute.key);
-            let namespace = self.resolve(&resolved);
+            let attr_ns = self.resolve(&resolved);
+            let (attr_prefix, attr_local) = self.split_name(attribute.key);
             let value = attribute
                 .normalized_value(XmlVersion::Implicit1_0)
-                .map_err(|error| Error::Syntax(error.to_string()))?
-                .into_owned();
-            attributes.push(Attribute {
-                name: split_name(attribute.key, namespace),
-                value,
+                .map_err(|error| Error::Syntax(error.to_string()))?;
+            let value_span = push_str_arena(&mut self.strings, &value);
+            self.attrs.push(ArenaAttr {
+                prefix: attr_prefix,
+                local: attr_local,
+                namespace: attr_ns,
+                value: value_span,
             });
         }
-        let scope = self.scope_of(&attributes)?;
-        let id = self.add(NodeKind::Element(Element { name, attributes }), span)?;
+        let attr_len = u32::try_from(self.attrs.len())
+            .unwrap_or(u32::MAX)
+            .saturating_sub(attr_start);
+        let attrs = SliceRange {
+            start: attr_start,
+            len: attr_len,
+        };
+        let scope = self.scope_of(attrs)?;
+        let id = self.add(
+            ArenaKind::Element {
+                prefix,
+                local,
+                namespace,
+                attrs,
+            },
+            span,
+        )?;
         if let Some(node) = self.nodes.get_mut(id.0 as usize) {
             node.scope = scope;
         }
         Ok(id)
     }
 
-    /// The scope of an element with the attributes `attributes`: a new scope when they declare
+    fn split_name(&mut self, name: QName<'_>) -> (Option<StrSpan>, StrSpan) {
+        let local = self.intern_name(name.local_name().as_ref());
+        let prefix = name
+            .prefix()
+            .map(|prefix| self.intern_name(prefix.as_ref()));
+        (prefix, local)
+    }
+
+    /// The scope of an element with the attributes `attrs`: a new scope when they declare
     /// a namespace, else the scope of the open element.
-    fn scope_of(&mut self, attributes: &[Attribute]) -> Result<Option<ScopeId>, Error> {
+    fn scope_of(&mut self, attrs: SliceRange) -> Result<Option<ScopeId>, Error> {
         let outer = self.scope_stack.last().copied().flatten();
-        let declared: Vec<(String, String)> = attributes
+        let declared: Vec<(String, String)> = self
+            .attrs
+            .get(attrs.bounds())
+            .unwrap_or(&[])
             .iter()
             .filter_map(|attribute| {
-                let name = &attribute.name;
-                let prefix = match name.prefix.as_deref() {
-                    Some("xmlns") => name.local.clone(),
-                    None if name.local == "xmlns" => String::new(),
+                let prefix_str = attribute.prefix.map(|span| span.slice(&self.strings));
+                let local_str = attribute.local.slice(&self.strings);
+                let binding_prefix = match prefix_str {
+                    Some("xmlns") => local_str.to_owned(),
+                    None if local_str == "xmlns" => String::new(),
                     _ => return None,
                 };
-                Some((prefix, attribute.value.clone()))
+                Some((
+                    binding_prefix,
+                    attribute.value.slice(&self.strings).to_owned(),
+                ))
             })
             .collect();
         if declared.is_empty() {
@@ -707,47 +1016,66 @@ impl Builder {
     /// `span`.
     fn add_text(&mut self, text: &str, span: Span) -> Result<(), Error> {
         let last = self.siblings().last().copied();
-        if let Some(Node {
-            kind: NodeKind::Text(existing),
-            span: joined,
-            ..
-        }) = last.and_then(|id| self.nodes.get_mut(id.0 as usize))
+        if let Some(last_id) = last
+            && let Some(Node {
+                kind: ArenaKind::Text(prev_span),
+                ..
+            }) = self.nodes.get(last_id.0 as usize).copied()
         {
-            existing.push_str(text);
-            joined.end = span.end;
+            let prev_end = (prev_span.start as usize).saturating_add(prev_span.len as usize);
+            let new_span = if prev_end == self.strings.len() {
+                self.strings.push_str(text);
+                StrSpan {
+                    start: prev_span.start,
+                    len: prev_span
+                        .len
+                        .saturating_add(u32::try_from(text.len()).unwrap_or(u32::MAX)),
+                }
+            } else {
+                let prev_text = prev_span.slice(&self.strings).to_owned();
+                let start = u32::try_from(self.strings.len()).unwrap_or(u32::MAX);
+                self.strings.push_str(&prev_text);
+                self.strings.push_str(text);
+                let len = u32::try_from(self.strings.len()).unwrap_or(u32::MAX) - start;
+                StrSpan { start, len }
+            };
+            if let Some(node) = self.nodes.get_mut(last_id.0 as usize) {
+                node.kind = ArenaKind::Text(new_span);
+                node.span.end = span.end;
+            }
             return Ok(());
         }
-        self.add(NodeKind::Text(text.to_owned()), span).map(|_| ())
+        let text_span = push_str_arena(&mut self.strings, text);
+        self.add(ArenaKind::Text(text_span), span).map(|_| ())
     }
 
     fn siblings(&self) -> &[NodeId] {
-        match self.stack.last() {
-            Some(parent) => self
-                .nodes
-                .get(parent.0 as usize)
-                .map_or(&[], |node| node.children.as_slice()),
-            None => &self.top,
+        let depth = self.stack.len();
+        if depth == 0 {
+            &self.top
+        } else {
+            self.pending_children
+                .get(depth - 1)
+                .map_or(&[], Vec::as_slice)
         }
     }
 
-    fn add(&mut self, kind: NodeKind, span: Span) -> Result<NodeId, Error> {
+    fn add(&mut self, kind: ArenaKind, span: Span) -> Result<NodeId, Error> {
         if self.nodes.len() >= self.limits.max_nodes {
             return Err(Error::TooManyNodes);
         }
         let id = NodeId(u32::try_from(self.nodes.len()).map_err(|_| Error::TooManyNodes)?);
         self.nodes.push(Node {
             kind,
-            children: Vec::new(),
+            children: SliceRange::EMPTY,
             scope: None,
             span,
         });
-        match self.stack.last() {
-            Some(parent) => {
-                if let Some(node) = self.nodes.get_mut(parent.0 as usize) {
-                    node.children.push(id);
-                }
-            }
-            None => self.top.push(id),
+        let depth = self.stack.len();
+        if depth == 0 {
+            self.top.push(id);
+        } else if let Some(slot) = self.pending_children.get_mut(depth - 1) {
+            slot.push(id);
         }
         Ok(id)
     }
@@ -756,20 +1084,41 @@ impl Builder {
         if self.stack.len() >= self.limits.max_depth {
             return Err(Error::TooDeep);
         }
+        let depth = self.stack.len();
+        if depth == self.pending_children.len() {
+            self.pending_children.push(Vec::new());
+        } else if let Some(slot) = self.pending_children.get_mut(depth) {
+            slot.clear();
+        }
         self.stack.push(id);
         let scope = self.nodes.get(id.0 as usize).and_then(|node| node.scope);
         self.scope_stack.push(scope);
         Ok(())
     }
-}
 
-fn split_name(name: QName<'_>, namespace: Option<NamespaceId>) -> Name {
-    let local = name.local_name().as_ref().to_owned();
-    let prefix = name.prefix().map(|prefix| prefix.as_ref().to_owned());
-    Name {
-        prefix,
-        local,
-        namespace,
+    fn close(&mut self, end: u32) {
+        let Some(parent_id) = self.stack.pop() else {
+            return;
+        };
+        let depth = self.stack.len();
+        let range = if let Some(slot) = self.pending_children.get_mut(depth) {
+            if slot.is_empty() {
+                SliceRange::EMPTY
+            } else {
+                let start = u32::try_from(self.children_pool.len()).unwrap_or(u32::MAX);
+                let len = u32::try_from(slot.len()).unwrap_or(u32::MAX);
+                self.children_pool.extend_from_slice(slot);
+                slot.clear();
+                SliceRange { start, len }
+            }
+        } else {
+            SliceRange::EMPTY
+        };
+        if let Some(node) = self.nodes.get_mut(parent_id.0 as usize) {
+            node.span.end = end;
+            node.children = range;
+        }
+        self.scope_stack.pop();
     }
 }
 
@@ -824,7 +1173,7 @@ mod tests {
         assert_eq!(doc.attribute(jc, Some(W), "val"), Some("both"));
         assert_eq!(doc.attribute(jc, None, "val"), None);
         let element = doc.element(jc).unwrap();
-        assert_eq!(element.name.prefix.as_deref(), Some("w"));
+        assert_eq!(element.name.prefix, Some("w"));
         assert_eq!(doc.namespace_uri(element.name.namespace.unwrap()), W);
     }
 
@@ -865,10 +1214,7 @@ mod tests {
         let rel = doc.child_elements(root).next().unwrap();
         assert_eq!(doc.attribute(rel, None, "Id"), Some("rId1"));
         let comment = doc.children(root)[0];
-        assert_eq!(
-            doc.kind(comment),
-            Some(&NodeKind::Other("<!-- note -->".to_owned()))
-        );
+        assert_eq!(doc.kind(comment), Some(NodeKind::Other("<!-- note -->")));
         assert!(doc.text(comment).is_none());
         assert!(doc.element(comment).is_none());
     }
@@ -911,7 +1257,7 @@ mod tests {
         let root = doc.root().unwrap();
         let [a, _, e] = [0, 1, 2].map(|i| doc.children(root)[i]);
         let element = doc.element(a).unwrap();
-        assert_eq!(element.name.prefix.as_deref(), Some("p"));
+        assert_eq!(element.name.prefix, Some("p"));
         assert_eq!(element.name.namespace, None);
         assert!(doc.is(e, W, "e"));
         let declared = parse(&format!(r#"<w:a xmlns:w="{W}" xml:space="preserve"/>"#)).unwrap();

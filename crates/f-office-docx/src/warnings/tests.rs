@@ -886,8 +886,8 @@ fn emf(records: &[(u32, &[i32])]) -> String {
 
 #[test]
 fn warns_of_the_records_of_a_metafile_picture_once_for_its_part() {
-    // A curve of a type that the player does not play, and an opaque background.
-    let file = emf(&[(85, &[0, 0, 0, 0, 1, 0]), (18, &[2])]);
+    // An invalid PolyBezier16 record and an unknown background mode.
+    let file = emf(&[(85, &[0, 0, 0, 0, 1, 0]), (18, &[99])]);
     let body = [picture("m"), picture("m")].concat();
     let bytes = package(
         &body,
@@ -1683,9 +1683,7 @@ fn warns_of_the_vml_that_it_does_not_draw_with_its_part_and_holds_no_text() {
         pict(&format!(
             r##"<v:shape type="#_x0000_t5" style="{floating}"/>"##
         )),
-        pict(&format!(
-            r#"<v:rect style="{floating};rotation:30"><v:fill type="pattern"/></v:rect>"#
-        )),
+        pict(r#"<v:rect style="width:10pt;height:10pt;rotation:30"><v:fill type="pattern"/></v:rect>"#),
         // A picture in its line that turns gray, whose image the package lacks.
         pict(
             r#"<v:shape style="width:10pt;height:10pt"><v:imagedata r:id="lost" grayscale="t"/></v:shape>"#,
@@ -1693,7 +1691,7 @@ fn warns_of_the_vml_that_it_does_not_draw_with_its_part_and_holds_no_text() {
         pict("<v:polyline/><v:image/>"),
     ]
     .concat();
-    let header = pict(&format!(r#"<v:oval style="{floating};rotation:100"/>"#));
+    let header = pict(r#"<v:oval style="width:10pt;height:10pt;rotation:100"/>"#);
     let (_, warnings) = laid_out(&body, &header);
     let feature = |part: &str, feature| Warning::FeatureNotSupported {
         part: Name::new(part),

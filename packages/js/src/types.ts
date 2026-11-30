@@ -95,3 +95,18 @@ export interface RenderedPageData {
   pixels: Uint8ClampedArray;
   warnings: string[];
 }
+
+/**
+ * Synchronous random-access byte source for opening DOCX archives without copying the full file
+ * into WebAssembly linear memory (for example, backed by `FileReaderSync` over `Blob.slice()` or
+ * an OPFS `FileSystemSyncAccessHandle` in a Web Worker).
+ */
+export interface ByteSource {
+  /** Total archive size in bytes. */
+  readonly byteLength: number;
+  /** Reads up to `length` bytes starting at `offset` (returns an empty array at EOF). */
+  readAt(offset: number, length: number): Uint8Array;
+}
+
+/** Callback invoked with each streamed chunk of PDF bytes by `Document.writePdfTo()`. */
+export type PdfChunkCallback = (chunk: Uint8Array) => void;

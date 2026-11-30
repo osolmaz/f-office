@@ -641,7 +641,8 @@ fn shown(picture: &ImageItem) -> Shown {
         .map_or([picture.width.units(), picture.height.units()], |clip| {
             [clip.width.units(), clip.height.units()]
         });
-    let pixels = png_pixels(&picture.image.data);
+    let bytes = picture.image.load_bytes().unwrap();
+    let pixels = png_pixels(&bytes);
     let (width, height) = pixels.dimensions();
     let first = pixels.get_pixel(0, 0).0;
     let last = pixels.get_pixel(width - 1, height - 1).0;

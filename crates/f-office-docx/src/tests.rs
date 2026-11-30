@@ -31,8 +31,10 @@ fn reads_a_header_part_once_for_the_sections_that_share_it() {
     let (_, _, reader, _) = quirks_and_device(&Options::default().profile().unwrap()).unwrap();
     let styles = Styles::default();
     let theme = Theme::default();
+    let image_loader = crate::image_loader::PackageImageLoader::new(&package);
     let mut stories = StoryParts::new(
         &package,
+        &image_loader,
         relationships,
         (reader, &styles, &theme, crate::props::SmallFractions::Off),
         &crate::body::TEST_PARAGRAPH_IDS,
@@ -78,8 +80,15 @@ fn a_picture_takes_the_conversion_of_inks_that_the_target_names() {
         let (quirks, _, reader, _) = quirks_and_device(&options.profile().unwrap()).unwrap();
         let mut warnings = Warnings::new();
         let inks = reader.ink_conversion();
-        let image =
-            crate::images(&package, (&main, relationships), inks, &mut warnings)("p1").unwrap();
+        let image_loader = crate::image_loader::PackageImageLoader::new(&package);
+        let image = crate::images(
+            &package,
+            &image_loader,
+            (&main, relationships),
+            inks,
+            &mut warnings,
+        )("p1")
+        .unwrap();
         let expected = match quirks.four_component_inks {
             FourComponentInks::ThroughEmbeddedProfile => InkConversion::EmbeddedProfile,
             FourComponentInks::ThroughInkTable => InkConversion::InkTable,

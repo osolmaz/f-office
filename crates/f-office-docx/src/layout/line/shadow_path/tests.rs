@@ -214,7 +214,7 @@ fn draws_an_outlined_run_shadow_as_an_effect_picture() {
         ],
         [7_236, 8_040, 8_364, 9_168]
     );
-    let drawn = f_office_effects::draw(&image.image.data, u64::MAX).unwrap();
+    let drawn = f_office_effects::draw(&image.image.load_bytes().unwrap(), u64::MAX).unwrap();
     assert_eq!((drawn.width, drawn.height), (31, 31));
     // Center pixel is fully opaque in the shadow color.
     let mid = ((15 * 31 + 15) * 4) as usize;

@@ -51,11 +51,11 @@ impl Document {
 
 /// Whether two elements have the same name and attributes under `equality`.
 fn same_element(
-    (a, left): (&Document, &Element),
-    (b, right): (&Document, &Element),
+    (a, left): (&Document, Element<'_>),
+    (b, right): (&Document, Element<'_>),
     equality: Equality,
 ) -> bool {
-    let names = |left: &Name, right: &Name| same_name((a, left), (b, right), equality);
+    let names = |left: &Name<'_>, right: &Name<'_>| same_name((a, left), (b, right), equality);
     match equality {
         Equality::AsWritten => {
             names(&left.name, &right.name)
@@ -63,7 +63,7 @@ fn same_element(
                 && left
                     .attributes
                     .iter()
-                    .zip(&right.attributes)
+                    .zip(right.attributes.iter())
                     .all(|(l, r)| names(&l.name, &r.name) && l.value == r.value)
         }
         Equality::ByNamespace => {
@@ -81,15 +81,12 @@ fn same_element(
 
 /// Whether two names are the same under `equality`.
 fn same_name(
-    (a, left): (&Document, &Name),
-    (b, right): (&Document, &Name),
+    (a, left): (&Document, &Name<'_>),
+    (b, right): (&Document, &Name<'_>),
     equality: Equality,
 ) -> bool {
-    let uri = |document: &Document, name: &Name| {
-        name.namespace
-            .map(|namespace| document.namespace_uri(namespace).to_owned())
-    };
-    let (left_uri, right_uri) = (uri(a, left), uri(b, right));
+    let left_uri = left.namespace.map(|ns| a.namespace_uri(ns));
+    let right_uri = right.namespace.map(|ns| b.namespace_uri(ns));
     let prefixes_count = equality == Equality::AsWritten || left_uri.is_none();
     left.local == right.local
         && left_uri == right_uri
@@ -97,7 +94,7 @@ fn same_name(
 }
 
 /// The attributes of `element` that declare no namespace.
-fn plain(element: &Element) -> Vec<&Attribute> {
+fn plain(element: Element<'_>) -> Vec<Attribute<'_>> {
     element
         .attributes
         .iter()
@@ -106,8 +103,8 @@ fn plain(element: &Element) -> Vec<&Attribute> {
 }
 
 /// Whether an attribute declares a namespace: `xmlns` or `xmlns:p`.
-fn declares(attribute: &Attribute) -> bool {
-    match attribute.name.prefix.as_deref() {
+fn declares(attribute: &Attribute<'_>) -> bool {
+    match attribute.name.prefix {
         Some(prefix) => prefix == "xmlns",
         None => attribute.name.local == "xmlns",
     }

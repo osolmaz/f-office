@@ -1,6 +1,7 @@
 //! What a record asks of the player: one [`Command`], which the decoder of the record's format
 //! reads once from the record's fields, with the values that the command carries.
 
+use f_office_paint::stroke::StrokeCap;
 use f_office_paint::{FillRule, Rgb};
 
 use crate::character_set::CharacterSet;
@@ -43,8 +44,11 @@ pub(crate) enum Command<'a> {
     TextColor(Rgb),
     /// The color that fills the rectangle of an opaque text record.
     BackgroundColor(Rgb),
+    /// Whether text fills its background box (`TRANSPARENT` or `OPAQUE`).
+    BackgroundMode(BkMode),
     /// The current position.
     MoveTo(Point),
+    ArcDirection(ArcDirection),
     Save,
     Restore(Restore),
     /// A record that sets a mode that the player does not keep to another value than the one
@@ -68,6 +72,13 @@ pub(crate) enum Command<'a> {
     FillBox {
         corners: Rectangle,
         fill: BoxFill,
+    },
+    /// A drawing record whose operation leaves the destination unchanged (such as `ROP_NOP`).
+    NoOp,
+    /// `EMR_GRADIENTFILL`: linear rectangle or Gouraud triangle gradient fill.
+    GradientFill {
+        vertices: Vec<GradientVertex>,
+        mesh: GradientMesh,
     },
     /// A bitmap in a box.
     Bitmap {
@@ -194,13 +205,41 @@ impl Scale {
     }
 }
 
+/// The sweep direction of elliptical arcs (`EMR_SETARCDIRECTION`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ArcDirection {
+    /// Counterclockwise (`AD_COUNTERCLOCKWISE`), the default.
+    #[default]
+    CounterClockwise,
+    /// Clockwise (`AD_CLOCKWISE`).
+    Clockwise,
+}
+
+/// Which kind of elliptical arc record asks for a shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArcKind {
+    /// Open arc (`Arc`): strokes only, leaves current position unchanged.
+    Open,
+    /// Connected arc (`ArcTo`): line from current position to arc start, updates current position.
+    To,
+    /// Closed chord (`Chord`): arc closed by straight line to start, filled and stroked.
+    Chord,
+    /// Closed pie wedge (`Pie`): arc closed through ellipse center, filled and stroked.
+    Pie,
+}
+
 /// A line or a shape: a part of the open path, or drawn with the pen, and filled with the
 /// brush when it is closed.
 pub(crate) enum Shape {
     /// Lines from the current position through the points.
     LineTo(Vec<Point>),
+    /// Bézier curves from the first point, three points for each curve, without moving the
+    /// current position (`EMR_POLYBEZIER` / `EMR_POLYBEZIER16`).
+    Bezier(Vec<Point>),
     /// Bézier curves from the current position, three points for each curve.
     BezierTo(Vec<Point>),
+    /// Mixed moves, lines, Bézier curves and closed figures (`EMR_POLYDRAW` / `EMR_POLYDRAW16`).
+    PolyDraw { points: Vec<Point>, types: Vec<u8> },
     /// Figures, each through its points: a part of the open path, or filled with the brush
     /// when closed and stroked with the pen, all in one fill and one stroke.
     Figures {
@@ -217,11 +256,25 @@ pub(crate) enum Shape {
         /// these are drawn.
         cut: bool,
     },
-    /// A rectangle, which the player draws with square corners also when it asks for rounded
-    /// ones.
-    Rectangle { corners: Rectangle, rounded: bool },
+    /// A rectangle, with square corners when `ellipse` has zero width or height, or rounded
+    /// corners whose corner ellipse has size `ellipse`.
+    RoundRect { corners: Rectangle, ellipse: Size },
     /// An ellipse in its box.
     Ellipse(Rectangle),
+    /// An elliptical arc, connected arc, chord, or pie slice.
+    Arc {
+        corners: Rectangle,
+        start: Point,
+        end: Point,
+        kind: ArcKind,
+    },
+    /// A circular arc from the current position (`EMR_ANGLEARC`), with angles in degrees.
+    AngleArc {
+        center: Point,
+        radius: f64,
+        start_deg: f64,
+        sweep_deg: f64,
+    },
 }
 
 /// A change of the object table or of the selected objects.
@@ -308,6 +361,7 @@ pub(crate) enum BoxFill {
 /// that reads no source; `None` for one that reads a source.
 pub(crate) fn sourceless<'a>(operation: u32, corners: Rectangle) -> Option<Command<'a>> {
     let fill = match operation {
+        codes::ROP_NOP => return Some(Command::NoOp),
         codes::PATCOPY => BoxFill::Brush,
         codes::WHITENESS => BoxFill::Color(WHITE),
         codes::BLACKNESS => BoxFill::Color(BLACK),
@@ -379,9 +433,6 @@ pub(crate) enum TextClip {
     Whole,
     /// Only what lies inside a rectangle in logical units (`ETO_CLIPPED`).
     Inside(Rectangle),
-    /// The whole line, though the record asks for a clip to its rectangle (`ETO_CLIPPED`),
-    /// which the player does not draw for it: the line warns.
-    NotDrawn,
 }
 
 /// A state restore (`RestoreDC`): which saved state the record goes back to.
@@ -413,12 +464,66 @@ impl Restore {
     }
 }
 
-/// A pen. A pen without a color draws nothing.
+/// Background mode (`SetBkMode`): whether text fills behind its characters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BkMode {
+    /// No background fill behind text (`TRANSPARENT`).
+    #[default]
+    Transparent,
+    /// Fills behind text with the current background color (`OPAQUE`).
+    Opaque,
+}
+
+/// One colored vertex of `EMR_GRADIENTFILL` (`TRIVERTEX`).
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GradientVertex {
+    pub(crate) point: Point,
+    pub(crate) color: Rgb,
+}
+
+/// The mesh elements of `EMR_GRADIENTFILL`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GradientMesh {
+    /// Horizontal linear gradient rectangles (`GRADIENT_FILL_RECT_H`), pairs of vertex indices.
+    RectH(Vec<(usize, usize)>),
+    /// Vertical linear gradient rectangles (`GRADIENT_FILL_RECT_V`), pairs of vertex indices.
+    RectV(Vec<(usize, usize)>),
+    /// Gouraud-shaded triangles (`GRADIENT_FILL_TRIANGLE`), triples of vertex indices.
+    Triangle(Vec<(usize, usize, usize)>),
+}
+
+/// The line dash style of a pen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum PenStyle {
+    #[default]
+    Solid,
+    Dash,
+    Dot,
+    DashDot,
+    DashDotDot,
+    UserStyle(Vec<f64>),
+}
+
+/// A pen. A pen without a color draws nothing.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Pen {
     pub(crate) color: Option<Rgb>,
     /// The width in logical units, or `None` for one device pixel.
     pub(crate) width: Option<f64>,
+    pub(crate) style: PenStyle,
+    pub(crate) cap: StrokeCap,
+}
+
+impl Pen {
+    /// A solid pen of `color` and `width` with round caps.
+    pub(crate) const fn solid(color: Option<Rgb>, width: Option<f64>) -> Self {
+        Self {
+            color,
+            width,
+            style: PenStyle::Solid,
+            cap: StrokeCap::Round,
+        }
+    }
 }
 
 /// A brush. A brush without a color fills nothing.
@@ -435,6 +540,7 @@ pub(crate) struct Font {
     pub(crate) weight: i32,
     pub(crate) italic: bool,
     pub(crate) underline: bool,
+    pub(crate) strikeout: bool,
     pub(crate) escapement: i32,
     /// The character set (`lfCharSet`), whose code page decodes the 8-bit text of WMF records.
     pub(crate) charset: CharacterSet,
@@ -490,13 +596,43 @@ impl TextAlignment {
     }
 }
 
-/// Whether a pen style draws as the player draws a pen: solid (`PS_SOLID`) or not at all
-/// (`PS_NULL`). Dashes, dots, user styles and the inside frame are not drawn.
-pub(crate) fn plain_pen(style: u32) -> bool {
-    matches!(
-        style & codes::PS_STYLE_MASK,
-        codes::PS_SOLID | codes::PS_NULL
-    )
+/// Whether a pen style draws as the player draws a pen: solid, dashed, dotted, inside-frame,
+/// or null. `PS_USERSTYLE` is honoured only when `EMR_EXTCREATEPEN` provides style entries.
+pub(crate) fn supported_pen_style(style: u32, has_user_style: bool) -> bool {
+    match style & codes::PS_STYLE_MASK {
+        codes::PS_SOLID
+        | codes::PS_DASH
+        | codes::PS_DOT
+        | codes::PS_DASHDOT
+        | codes::PS_DASHDOTDOT
+        | codes::PS_NULL
+        | codes::PS_INSIDEFRAME => true,
+        codes::PS_USERSTYLE => has_user_style,
+        _ => false,
+    }
+}
+
+/// Decodes the dash style from the low 4 bits of a GDI pen style.
+pub(crate) fn pen_style(style: u32, user_entries: Option<Vec<f64>>) -> PenStyle {
+    match style & codes::PS_STYLE_MASK {
+        codes::PS_DASH => PenStyle::Dash,
+        codes::PS_DOT => PenStyle::Dot,
+        codes::PS_DASHDOT => PenStyle::DashDot,
+        codes::PS_DASHDOTDOT => PenStyle::DashDotDot,
+        codes::PS_USERSTYLE => user_entries
+            .filter(|entries| !entries.is_empty())
+            .map_or(PenStyle::Solid, PenStyle::UserStyle),
+        _ => PenStyle::Solid,
+    }
+}
+
+/// Decodes the endcap style from `PS_ENDCAP_*` bits (defaults to round, as GDI does).
+pub(crate) const fn pen_cap(style: u32) -> StrokeCap {
+    match style & codes::PS_ENDCAP_MASK {
+        codes::PS_ENDCAP_SQUARE => StrokeCap::Square,
+        codes::PS_ENDCAP_FLAT => StrokeCap::Flat,
+        _ => StrokeCap::Round,
+    }
 }
 
 /// Whether a brush style fills as the player fills: solid (`BS_SOLID`) or not at all
@@ -506,8 +642,8 @@ pub(crate) fn plain_brush(style: u32) -> bool {
 }
 
 /// A pen of a style, a width in logical units and a color value: a width of 0 is one device
-/// pixel, and a pen of the null style draws nothing. A style that the player does not draw,
-/// such as a dash, and a record too short for its color (`None`), which draws black, warn.
+/// pixel, and a pen of the null style draws nothing. An unsupported style and a record too short
+/// for its color (`None`), which draws black, warn.
 pub(crate) fn pen(
     warnings: &mut Warnings,
     record: RecordType,
@@ -515,12 +651,29 @@ pub(crate) fn pen(
     width: f64,
     value: Option<u32>,
 ) -> Pen {
-    honour(warnings, record, plain_pen(style) && value.is_some());
+    honour(
+        warnings,
+        record,
+        supported_pen_style(style, false) && value.is_some(),
+    );
     let drawn = style & codes::PS_STYLE_MASK != codes::PS_NULL;
     Pen {
         color: drawn.then(|| read::color(value.unwrap_or(0))),
         width: (width > 0.0).then_some(width),
+        style: pen_style(style, None),
+        cap: pen_cap(style),
     }
+}
+
+/// `SetBkMode`: `TRANSPARENT` or `OPAQUE`; any other value warns and keeps transparent.
+pub(crate) fn bk_mode(warnings: &mut Warnings, record: RecordType, mode: u32) -> Command<'static> {
+    let honoured = mode == codes::TRANSPARENT || mode == codes::OPAQUE;
+    honour(warnings, record, honoured);
+    Command::BackgroundMode(if mode == codes::OPAQUE {
+        BkMode::Opaque
+    } else {
+        BkMode::Transparent
+    })
 }
 
 /// A brush of a style and a color value: a solid or hatched brush fills with its color, and a

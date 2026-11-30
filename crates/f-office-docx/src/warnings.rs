@@ -1379,9 +1379,12 @@ pub(crate) fn of_metafile(image: &Image, part: &str, warnings: &mut Warnings) {
         width: inch,
         height: inch,
     };
+    let Some(bytes) = image.load_bytes() else {
+        return;
+    };
     let played = match image.format {
-        ImageFormat::Emf => f_office_emf::play(&image.data, frame),
-        ImageFormat::Wmf => f_office_emf::play_wmf(&image.data, frame),
+        ImageFormat::Emf => f_office_emf::play(&bytes, frame),
+        ImageFormat::Wmf => f_office_emf::play_wmf(&bytes, frame),
         _ => return,
     };
     if let Some(played) = played {

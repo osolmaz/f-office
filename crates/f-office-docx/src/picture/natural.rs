@@ -64,6 +64,21 @@ fn scale_to(
     picture.on_device_dots = true;
 }
 
+/// Runs a header parser on a lazy prefix first, falling back to full image bytes only when the
+/// prefix was truncated before the header marker (for example a JPEG with large EXIF metadata).
+fn parse_header<T>(image: &Image, parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    if let Some(prefix) = image.load_prefix(crate::params::IMAGE_HEADER_PREFIX_BYTES)
+        && let Some(parsed) = parse(&prefix)
+    {
+        return Some(parsed);
+    }
+    if image.data.is_lazy() {
+        let full = image.load_bytes()?;
+        return parse(&full);
+    }
+    None
+}
+
 /// The natural size `(width, height)` of a picture bullet's `image` (in twips, at its header
 /// density or `VML_PICTURE_PIXELS_PER_INCH` = 96 dpi, or its EMF frame size), or `None` when
 /// the format is unsupported or the header does not read.
@@ -72,8 +87,8 @@ pub(crate) fn bullet_natural_size(image: &Image) -> Option<(Length, Length)> {
         return Some(size);
     }
     let (w, h) = match image.format {
-        ImageFormat::Gif => gif_pixels(&image.data)?,
-        ImageFormat::Bmp => bmp_pixels(&image.data)?,
+        ImageFormat::Gif => parse_header(image, gif_pixels)?,
+        ImageFormat::Bmp => parse_header(image, bmp_pixels)?,
         ImageFormat::Tiff => {
             let decoded = f_office_paint::decode(image).ok()?;
             (
@@ -96,10 +111,11 @@ pub(crate) fn bullet_natural_size(image: &Image) -> Option<(Length, Length)> {
 /// gives none, and an EMF image's frame. Another format, a WMF image among them, has none.
 fn natural_size(image: &Image) -> Option<(Length, Length)> {
     let header = match image.format {
-        ImageFormat::Png => png_header(&image.data)?,
-        ImageFormat::Jpeg => jpeg_header(&image.data)?,
+        ImageFormat::Png => parse_header(image, png_header)?,
+        ImageFormat::Jpeg => parse_header(image, jpeg_header)?,
         ImageFormat::Emf => {
-            let (across, down) = f_office_emf::frame_size(&image.data)?;
+            let bytes = image.load_bytes()?;
+            let (across, down) = f_office_emf::frame_size(&bytes)?;
             return Some((
                 across.nearest_whole(Length::UNITS_PER_TWIP),
                 down.nearest_whole(Length::UNITS_PER_TWIP),

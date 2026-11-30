@@ -111,7 +111,7 @@ fn collect_runs(reader: &mut PartReader, node: NodeId, equations: Equations, run
     };
     let mut after_equation = false;
     for child in doc.child_elements(node) {
-        let local = doc.element(child).map_or("", |e| e.name.local.as_str());
+        let local = doc.element(child).map_or("", |e| e.name.local);
         if let Some(wrapper) = RunWrapper::of(local) {
             collect_wrapped(reader, (child, local), wrapper, runs);
             after_equation = false;
@@ -440,7 +440,7 @@ fn read_run_child(reader: &mut PartReader, child: NodeId, run: &mut Run) {
         let Some(element) = doc.element(child) else {
             return;
         };
-        let local = element.name.local.as_str();
+        let local = element.name.local;
         match local {
             // Alternate content offers choices, such as DrawingML shapes, and a fallback for
             // older readers (ECMA-376 Part 3).

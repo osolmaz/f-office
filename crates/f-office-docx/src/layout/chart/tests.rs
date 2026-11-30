@@ -2565,7 +2565,7 @@ fn draws_a_3d_pie_as_one_picture_of_its_plot_area() {
     assert_eq!(picture.height, plot.bottom - plot.top);
     assert_eq!(picture.image.format, ImageFormat::EffectPicture);
     // 409.98 by 229.98 pt at 200 pixels per inch, rounded, and one pixel more, as on Word's page.
-    let drawn = f_office_effects::draw(&picture.image.data, u64::MAX).unwrap();
+    let drawn = f_office_effects::draw(&picture.image.load_bytes().unwrap(), u64::MAX).unwrap();
     assert_eq!((drawn.width, drawn.height), (1140, 640));
 }
 
@@ -2604,7 +2604,7 @@ fn shrinks_the_picture_of_a_3d_pie_whose_labels_may_stand_outside() {
     else {
         panic!("no picture");
     };
-    let drawn = f_office_effects::draw(&picture.image.data, u64::MAX).unwrap();
+    let drawn = f_office_effects::draw(&picture.image.load_bytes().unwrap(), u64::MAX).unwrap();
     assert_eq!((drawn.width, drawn.height), (990, 552));
 }
 
@@ -4065,4 +4065,87 @@ fn lays_out_and_paints_chart_data_table_borders_keys_and_cells() {
         ),
         (true, 8, 6, 2, true)
     );
+}
+
+#[test]
+fn places_manual_inner_data_table_and_clamps_narrow_left_margin() {
+    use crate::chart::{DataTable, DataTableBorders, PlotLayout, PlotPlace};
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let make = |x: &str| {
+        let mut chart = named_columns();
+        chart.legend = None;
+        chart.title = None;
+        chart.category_names = Some(vec!["Q1".into(), "Q2".into()]);
+        chart.series[0].name = Some("Alpha".into());
+        chart.series[1].name = Some("Beta".into());
+        chart.plot_place = PlotPlace::Manual(PlotLayout {
+            inner: true,
+            edges: LayoutBox {
+                x: decimal(x),
+                y: decimal("0.05"),
+                w: decimal("0.70"),
+                h: decimal("0.65"),
+            },
+        });
+        chart.data_table = Some(Box::new(DataTable {
+            borders: DataTableBorders {
+                horz: true,
+                vert: true,
+                outline: true,
+            },
+            keys: true,
+            border: ShapeLook::plain(
+                Geometry::Line,
+                None,
+                Some((
+                    Rgb {
+                        r: 0x86,
+                        g: 0x86,
+                        b: 0x86,
+                    },
+                    points(1),
+                )),
+            ),
+            text_size: 18,
+            text_font: crate::props::FontRef::MinorLatin,
+            text_fill: None,
+            bold: false,
+            italic: false,
+        }));
+        chart
+    };
+    let bounds = |chart: &Columns| {
+        let mut out = None;
+        with_layout_on(
+            |p| p.with_variant(ChartPlotArea::FontLines),
+            |layout| {
+                let frame = Edges {
+                    left: Length::ZERO,
+                    top: Length::ZERO,
+                    right: points(432),
+                    bottom: points(252),
+                };
+                let (items, _) = layout.columns(chart, frame).unwrap();
+                let border = Rgb {
+                    r: 0x86,
+                    g: 0x86,
+                    b: 0x86,
+                };
+                let edges = items.iter().filter_map(|item| match item {
+                    Item::Rect(r) if r.color == border => Some((r.x, r.x + r.width)),
+                    _ => None,
+                });
+                let stub_left = edges.clone().map(|(l, _)| l).min().unwrap();
+                let plot_right = edges.map(|(_, r)| r).max().unwrap();
+                out = Some((stub_left, plot_right));
+            },
+        );
+        out.unwrap()
+    };
+    let (wide_stub, wide_right) = bounds(&make("0.25"));
+    let (clamped_stub, clamped_right) = bounds(&make("0.05"));
+    assert!(wide_stub > points(50));
+    assert!((clamped_stub - points(12)).units().abs() <= points(1).units());
+    assert!(clamped_right > points(324) && wide_right > clamped_right);
 }

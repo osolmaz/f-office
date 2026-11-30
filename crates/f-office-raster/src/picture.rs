@@ -129,12 +129,12 @@ mod tests {
         // Data that is not of its format does not decode.
         let gif = Image {
             format: ImageFormat::Gif,
-            ..Image::new(encoded(pixels.clone(), Encoding::Png).unwrap().data)
+            ..encoded(pixels.clone(), Encoding::Png).unwrap()
         };
         assert_eq!(decode(&gif), Err(ImageFault::Data));
         let emf = Image {
             format: ImageFormat::Emf,
-            ..Image::new(encoded(pixels.clone(), Encoding::Png).unwrap().data)
+            ..encoded(pixels.clone(), Encoding::Png).unwrap()
         };
         assert_eq!(decode(&emf), Err(ImageFault::Format));
         let broken = Image::new(b"\x89PNG\r\n\x1a\nbroken".to_vec());
@@ -175,11 +175,12 @@ mod tests {
         // A gray picture of 512 by 512 pixels: its decoder keeps 1 byte a pixel, and the
         // picture decode 4, so a limit between the two refuses it as over the limit.
         let gray = encoded(GrayImage::new(512, 512), Encoding::Png).unwrap();
+        let gray_bytes = gray.load_bytes().unwrap();
         let rgba_bytes = 512 * 512 * 4;
-        let decoded = decode_file(&gray.data, ImageFormat::Png, rgba_bytes).unwrap();
+        let decoded = decode_file(&gray_bytes, ImageFormat::Png, rgba_bytes).unwrap();
         assert_eq!(decoded.as_bytes().len(), 512 * 512);
         assert_eq!(
-            decode_file(&gray.data, ImageFormat::Png, rgba_bytes - 1).err(),
+            decode_file(&gray_bytes, ImageFormat::Png, rgba_bytes - 1).err(),
             Some(ImageFault::Limit)
         );
         assert_eq!(
@@ -330,7 +331,7 @@ mod tests {
         });
         for encoding in [Encoding::Jpeg, Encoding::Png] {
             let file = encoded(pixels.clone(), encoding).unwrap();
-            let table = through_table(file.data.to_vec());
+            let table = through_table(file.load_bytes().unwrap().to_vec());
             assert_eq!(decode(&table).unwrap(), decode(&file).unwrap());
             assert!(!converts_inks(&table));
         }

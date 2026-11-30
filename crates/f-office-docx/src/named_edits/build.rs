@@ -176,7 +176,7 @@ pub(super) fn copy_children(
 /// it take.
 pub(super) fn prefix(doc: &Document, node: NodeId) -> Result<String, NamedFault> {
     doc.element(node)
-        .and_then(|element| element.name.prefix.clone())
+        .and_then(|element| element.name.prefix.map(str::to_owned))
         .ok_or(NamedFault::NoPrefix)
 }
 

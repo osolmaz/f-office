@@ -1015,6 +1015,12 @@ pub const CHART_DATA_TABLE_BOTTOM: Length = points(5);
 /// - unit: points
 /// - status: measured
 pub const CHART_DATA_TABLE_LEFT: Length = points(17);
+/// Minimum distance from the left edge of a chart's frame to the left border of a chart data
+/// table's series-name stub (`c:dTable`) under a manual `inner` plot area layout: 12.00 pt.
+///
+/// - unit: points
+/// - status: measured
+pub const CHART_DATA_TABLE_MANUAL_LEFT: Length = points(12);
 /// Vertical padding added to the table font's win line height to form each series row height of
 /// a chart data table (`c:dTable`): 3.37 pt.
 ///
@@ -3319,3 +3325,16 @@ pub const NOTE_SEPARATOR_WIDTH: Length = points(144);
 /// - unit: font weight
 /// - status: specified
 pub const METAFILE_BOLD_WEIGHT: i32 = 600;
+
+/// Leading bytes read from an image part to sniff its format before deferring full reads.
+///
+/// - unit: bytes
+/// - status: limit
+pub const IMAGE_FORMAT_PREFIX_BYTES: usize = 64;
+
+/// Maximum leading bytes read from a lazy image part when inspecting headers before falling back
+/// to a full read.
+///
+/// - unit: bytes
+/// - status: limit
+pub const IMAGE_HEADER_PREFIX_BYTES: usize = 64 * 1024;

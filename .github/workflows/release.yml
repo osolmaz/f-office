@@ -38,8 +38,9 @@ jobs:
           fi
           CARGO_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
           NPM_VER=$(node -p 'require("./packages/js/package.json").version')
-          if [ "${CARGO_VER}" != "${VERSION}" ] || [ "${NPM_VER}" != "${VERSION}" ]; then
-            echo "Version mismatch: tag=${VERSION} Cargo.toml=${CARGO_VER} package.json=${NPM_VER}"
+          VIEWER_VER=$(node -p 'require("./packages/viewer/package.json").version')
+          if [ "${CARGO_VER}" != "${VERSION}" ] || [ "${NPM_VER}" != "${VERSION}" ] || [ "${VIEWER_VER}" != "${VERSION}" ]; then
+            echo "Version mismatch: tag=${VERSION} Cargo.toml=${CARGO_VER} js=${NPM_VER} viewer=${VIEWER_VER}"
             exit 1
           fi
           git fetch origin main
@@ -118,18 +119,26 @@ jobs:
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
           curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar -xz -C "${RUNNER_TEMP}"
           echo "${RUNNER_TEMP}/binaryen-version_133/bin" >> "${GITHUB_PATH}"
-      - name: Build, verify, and publish @f-office/wasm
+      - name: Build, verify, and publish @f-office/wasm and @f-office/viewer
         run: |
           VERSION="${{ needs.validate.outputs.version }}"
-          if npm view "@f-office/wasm@${VERSION}" version >/dev/null 2>&1; then
-            echo "Skipping @f-office/wasm@${VERSION} (already published)"
-            exit 0
-          fi
           npm --prefix packages/js ci || npm --prefix packages/js install
           node packages/js/scripts/build.mjs
           node packages/js/scripts/smoke.mjs
           npx --yes publint packages/js
-          (cd packages/js && npm publish --provenance --access public)
+          if npm view "@f-office/wasm@${VERSION}" version >/dev/null 2>&1; then
+            echo "Skipping @f-office/wasm@${VERSION} (already published)"
+          else
+            (cd packages/js && npm publish --provenance --access public)
+          fi
+          node packages/viewer/scripts/build.mjs
+          node packages/viewer/scripts/smoke.mjs
+          npx --yes publint packages/viewer
+          if npm view "@f-office/viewer@${VERSION}" version >/dev/null 2>&1; then
+            echo "Skipping @f-office/viewer@${VERSION} (already published)"
+          else
+            (cd packages/viewer && npm publish --provenance --access public)
+          fi
 
   build-binaries:
     name: Build foffice (${{ matrix.target }})

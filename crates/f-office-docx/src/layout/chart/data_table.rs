@@ -11,7 +11,7 @@ use f_office_units::{Edges, Length};
 
 use super::LabelLines;
 use super::legend::{KeyFill, Keys};
-use crate::chart::{Columns, DataTable, LabelFormat, LegendPlace, Series};
+use crate::chart::{Columns, DataTable, LabelFormat, LegendPlace, PlotPlace, Series};
 use crate::layout::Layout;
 use crate::params::{
     CHART_DATA_TABLE_KEY_OFFSET, CHART_DATA_TABLE_LEFT, CHART_DATA_TABLE_MID_SHIFT,
@@ -106,13 +106,17 @@ impl Layout<'_> {
         frame: Edges<Length>,
     ) -> Option<Vec<Item>> {
         let metrics = self.data_table_metrics(chart, table)?;
-        let left_legend = if chart.legend == Some(LegendPlace::Left) {
-            let legend_lines = self.legend_lines(chart)?;
-            self.side_legend(chart, legend_lines)?
+        let stub_left = if chart.plot_place == PlotPlace::Automatic {
+            let left_legend = if chart.legend == Some(LegendPlace::Left) {
+                let legend_lines = self.legend_lines(chart)?;
+                self.side_legend(chart, legend_lines)?
+            } else {
+                Length::ZERO
+            };
+            (frame.left + CHART_DATA_TABLE_LEFT + left_legend).min(plot.left)
         } else {
-            Length::ZERO
+            plot.left - metrics.stub_width
         };
-        let stub_left = (frame.left + CHART_DATA_TABLE_LEFT + left_legend).min(plot.left);
         let first_row_top = plot.bottom + metrics.header_height;
         let table_bottom = plot.bottom + metrics.total_height;
         let mut items = Vec::new();

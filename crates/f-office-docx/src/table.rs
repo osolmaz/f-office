@@ -507,7 +507,7 @@ impl TableProps {
             let Some(element) = doc.element(child) else {
                 continue;
             };
-            match element.name.local.as_str() {
+            match element.name.local {
                 "tblStyle" => props.style = val(doc, child).map(str::to_owned),
                 "tblInd" => props.indent = width(reader, child),
                 "tblW" => props.width = preferred(reader, child),
@@ -605,7 +605,7 @@ impl Row {
             let Some(element) = doc.element(child) else {
                 continue;
             };
-            match element.name.local.as_str() {
+            match element.name.local {
                 "trHeight" => self.height = read_height(reader, child),
                 "cantSplit" => self.cant_split = on_off::element(doc, child, W),
                 "tblHeader" => self.header = on_off::element(doc, child, W),
@@ -790,7 +790,7 @@ impl Cell {
             let Some(element) = doc.element(child) else {
                 continue;
             };
-            match element.name.local.as_str() {
+            match element.name.local {
                 "tcW" => self.width = preferred(reader, child),
                 "gridSpan" => {
                     self.span = grid_columns(reader, child)

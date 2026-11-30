@@ -839,10 +839,25 @@ fn gives_each_script_the_size_of_its_outermost_structures_control_properties() {
         steps(2),
         Some(vec![(beside, Some(16)), (MathStep::Superscript, Some(16))])
     );
-    // The bases stay where they are.
+    // The bases stay where they are; a following top-level structure in the same equation
+    // shares the first drawing child's control size (16).
     assert_eq!(steps(3), None);
     assert_eq!(steps(4), None);
-    assert_eq!(steps(5), Some(vec![(MathStep::Subscript, None)]));
+    assert_eq!(steps(5), Some(vec![(MathStep::Subscript, Some(16))]));
+}
+
+#[test]
+fn leaves_standalone_script_without_control_size_at_paragraph_size() {
+    let alone = runs(
+        r"<m:sSub><m:e><m:r><m:t>z</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub>",
+    );
+    assert_eq!(
+        alone[1]
+            .props
+            .math_script
+            .map(|s| s.steps_with_control_sizes().collect::<Vec<_>>()),
+        Some(vec![(MathStep::Subscript, None)])
+    );
 }
 
 #[test]
@@ -1691,9 +1706,10 @@ fn marks_every_math_run_and_structure_symbol_as_text_of_an_equation() {
     assert_eq!(italic[0].props.italic, Some(true));
     assert_eq!(runs(r"<m:r><m:t>x</m:t></m:r>")[0].props.italic, None);
     assert_eq!(text(&italic), "\u{1D465}\u{a0}+\u{E0A0}2");
-    // Normal text (`m:nor`) is not: it is drawn as the text of a paragraph.
+    // Normal text (`m:nor`) draws as paragraph text while still marking itself as inside an
+    // equation (`Some(false)`) so its spaces stay unstretched and unbroken.
     let normal = runs(r"<m:r><m:rPr><m:nor/></m:rPr><w:rPr><w:i/></w:rPr><m:t>x</m:t></m:r>");
-    assert_eq!(normal[0].props.math, None);
+    assert_eq!(normal[0].props.math, Some(false));
 }
 
 #[test]
@@ -1703,10 +1719,12 @@ fn puts_thin_spaces_for_the_layout_beside_a_grown_delimiter_next_to_operands() {
     // operand only.
     let fraction =
         r"<m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>";
-    let marks = |before: &str, after: &str| -> Vec<(GrownMark, Option<i64>)> {
+    let marks = |before: &str, after: &str, run_sz: Option<i64>| -> Vec<(GrownMark, Option<i64>)> {
         let run = |text: &str| {
             if text.is_empty() {
                 String::new()
+            } else if let Some(sz) = run_sz {
+                format!(r#"<m:r><w:rPr><w:sz w:val="{sz}"/></w:rPr><m:t>{text}</m:t></m:r>"#)
             } else {
                 format!("<m:r><m:t>{text}</m:t></m:r>")
             }
@@ -1727,15 +1745,25 @@ fn puts_thin_spaces_for_the_layout_beside_a_grown_delimiter_next_to_operands() {
         .collect()
     };
     assert_eq!(
-        marks("x", "y"),
+        marks("x", "y", Some(28)),
         [
             (GrownMark::SpaceBefore, Some(28)),
             (GrownMark::SpaceAfter, Some(28))
         ]
     );
-    assert_eq!(marks("x+", "+y"), []);
-    assert_eq!(marks("", ""), []);
-    assert_eq!(marks("2", ")"), [(GrownMark::SpaceBefore, Some(28))]);
+    assert_eq!(
+        marks("x", "y", None),
+        [
+            (GrownMark::SpaceBefore, None),
+            (GrownMark::SpaceAfter, None)
+        ]
+    );
+    assert_eq!(marks("x+", "+y", Some(28)), []);
+    assert_eq!(marks("", "", Some(28)), []);
+    assert_eq!(
+        marks("2", ")", Some(28)),
+        [(GrownMark::SpaceBefore, Some(28))]
+    );
 }
 
 #[test]
@@ -1817,11 +1845,23 @@ fn preserves_own_non_cambria_font() {
         plain[0].props.font_ascii,
         Some(FontRef::Name("Calibri".into()))
     );
+    assert_eq!(plain[0].props.font_hansi, None);
+    assert_eq!((plain[0].props.italic, plain[0].props.bold), (None, None));
+}
+
+#[test]
+fn leaves_omitted_hansi_slot_inheritable_when_ascii_names_math_font() {
+    let ascii_math =
+        runs(r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math"/></w:rPr><m:t>абв</m:t></m:r>"#);
     assert_eq!(
-        plain[0].props.font_hansi,
+        ascii_math[0].props.font_ascii,
         Some(FontRef::Name("Cambria Math".into()))
     );
-    assert_eq!((plain[0].props.italic, plain[0].props.bold), (None, None));
+    assert_eq!(ascii_math[0].props.font_hansi, None);
+    assert_eq!(
+        (ascii_math[0].props.math, ascii_math[0].props.italic),
+        (Some(true), Some(true))
+    );
 }
 
 #[test]
@@ -1858,6 +1898,101 @@ fn nested_display_fractions_keep_style_unless_small_frac_is_on() {
         .inside(MathStep::Superscript, None)
         .inside(MathStep::Numerator, None);
     assert_eq!(small_sup.style(), MathStyle::ScriptScript);
+}
+
+#[test]
+fn multi_element_delimiter_steps_display_elements_to_text_style() {
+    let frac =
+        r"<m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>";
+    let single = display_runs(&format!("<m:d><m:e>{frac}</m:e></m:d>"));
+    let multi = display_runs(&format!("<m:d><m:e>{frac}</m:e><m:e>{frac}</m:e></m:d>"));
+    let bar_kind = |list: &[Run]| {
+        list.iter().find_map(|run| {
+            run.content.iter().find_map(|c| match c {
+                Content::Stack(StackMark::Start { bar, .. }) => *bar,
+                _ => None,
+            })
+        })
+    };
+    assert_eq!(bar_kind(&single), Some(GapMinimum::Display));
+    assert_eq!(bar_kind(&multi), Some(GapMinimum::Line));
+    let multi_sum = display_runs(
+        r#"<m:d><m:e><m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sub><m:r><m:t>i</m:t></m:r></m:sub><m:sup><m:r><m:t>n</m:t></m:r></m:sup><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:e><m:e><m:r><m:t>y</m:t></m:r></m:e></m:d>"#,
+    );
+    assert!(
+        !multi_sum
+            .iter()
+            .any(|run| run.props.math_script.is_some_and(MathScript::is_large))
+    );
+}
+
+#[test]
+fn delimiter_separator_spaces_fractions_and_keeps_punctuation_on_baseline() {
+    let frac =
+        r"<m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>";
+    let with_bar = runs(&format!(
+        "<m:d><m:e>{frac}</m:e><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>"
+    ));
+    assert_eq!(text(&with_bar), "(?\u{1D44E}?\u{1D44F}?\u{2009}|\u{1D465})");
+    let with_close = runs(&format!(
+        r#"<m:d><m:dPr><m:sepChr m:val=")"/></m:dPr><m:e>{frac}</m:e><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>"#
+    ));
+    assert_eq!(text(&with_close), "(?\u{1D44E}?\u{1D44F}?)\u{1D465})");
+    let empty_sep = runs(&format!(
+        r#"<m:d><m:dPr><m:sepChr m:val=""/></m:dPr><m:e>{frac}</m:e><m:e>{frac}</m:e></m:d>"#
+    ));
+    assert_eq!(
+        text(&empty_sep),
+        "(?\u{1D44E}?\u{1D44F}??\u{1D44E}?\u{1D44F}?)"
+    );
+    let comma = runs(
+        r#"<m:d><m:dPr><m:sepChr m:val=","/></m:dPr><m:e><m:r><m:t>x</m:t></m:r></m:e><m:e><m:r><m:t>y</m:t></m:r></m:e></m:d>"#,
+    );
+    let comma_run = comma
+        .iter()
+        .find(|run| text(std::slice::from_ref(*run)).starts_with(','))
+        .unwrap();
+    assert_eq!(
+        comma_run
+            .props
+            .math_script
+            .and_then(MathScript::axis_character),
+        None
+    );
+}
+
+#[test]
+fn wrappers_around_fractions_carry_outer_thin_spaces() {
+    let frac =
+        r"<m:f><m:num><m:r><m:t>b</m:t></m:r></m:num><m:den><m:r><m:t>c</m:t></m:r></m:den></m:f>";
+    let bar = runs(&format!(
+        r#"<m:r><m:t>a</m:t></m:r><m:bar><m:barPr><m:pos m:val="top"/></m:barPr><m:e>{frac}</m:e></m:bar><m:r><m:t>d</m:t></m:r>"#
+    ));
+    assert_eq!(
+        text(&bar),
+        "\u{1D44E}\u{2009}??\u{1D44F}?\u{1D450}??\u{2009}\u{1D451}"
+    );
+    let bbox = runs(&format!(
+        "<m:r><m:t>a</m:t></m:r><m:borderBox><m:e>{frac}</m:e></m:borderBox><m:r><m:t>d</m:t></m:r>"
+    ));
+    assert_eq!(
+        text(&bbox),
+        "\u{1D44E}\u{2009}??\u{1D44F}?\u{1D450}??\u{2009}\u{1D451}"
+    );
+    let gchr = runs(&format!(
+        "<m:r><m:t>a</m:t></m:r><m:groupChr><m:e>{frac}</m:e></m:groupChr><m:r><m:t>d</m:t></m:r>"
+    ));
+    assert_eq!(
+        text(&gchr),
+        "\u{1D44E}\u{2009}??\u{1D44F}?\u{1D450}??\u{23DF}?\u{2009}\u{1D451}"
+    );
+    let rad = runs(&format!(
+        "<m:r><m:t>a</m:t></m:r><m:rad><m:e>{frac}</m:e></m:rad><m:r><m:t>d</m:t></m:r>"
+    ));
+    assert_eq!(
+        text(&rad),
+        "\u{1D44E}??\u{221A}??\u{1D44F}?\u{1D450}??\u{2009}\u{1D451}"
+    );
 }
 
 #[test]
@@ -1975,4 +2110,44 @@ fn puts_thin_spaces_around_fractions_next_to_adjacent_terms() {
     for (math, want) in cases {
         assert_eq!(text(&runs(&math)), want, "{math}");
     }
+}
+
+#[test]
+fn top_level_structures_take_the_equations_first_child_size() {
+    let ssup = r"<m:sSup><m:sSupPr><m:ctrlPr><w:rPr><w:i/></w:rPr></m:ctrlPr></m:sSupPr><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>";
+    let step_size = |xml: &str| {
+        runs(xml)
+            .into_iter()
+            .find(|run| text(std::slice::from_ref(run)) == "2")
+            .and_then(|run| run.props.math_script)
+            .and_then(|script| script.steps_with_control_sizes().next())
+            .and_then(|(_, size)| size)
+    };
+    // First child run sets the equation's size, even if a later run or structure sets another size.
+    assert_eq!(
+        step_size(&format!(
+            r#"<m:r><w:rPr><w:sz w:val="20"/></w:rPr><m:t>A</m:t></m:r><m:r><w:rPr><w:sz w:val="22"/></w:rPr><m:t>B=</m:t></m:r>{ssup}"#
+        )),
+        Some(20)
+    );
+    assert_eq!(
+        step_size(
+            r#"<m:r><w:rPr><w:sz w:val="20"/></w:rPr><m:t>A=</m:t></m:r><m:sSup><m:sSupPr><m:ctrlPr><w:rPr><w:sz w:val="26"/></w:rPr></m:ctrlPr></m:sSupPr><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>"#
+        ),
+        Some(20)
+    );
+    // First child structure sets the equation's size for later structures too.
+    assert_eq!(
+        step_size(&format!(
+            r#"<m:sSub><m:sSubPr><m:ctrlPr><w:rPr><w:sz w:val="20"/></w:rPr></m:ctrlPr></m:sSubPr><m:e><m:r><m:t>a</m:t></m:r></m:e><m:sub><m:r><m:t>1</m:t></m:r></m:sub></m:sSub><m:r><w:rPr><w:sz w:val="22"/></w:rPr><m:t>+</m:t></m:r>{ssup}"#
+        )),
+        Some(20)
+    );
+    // A following run does not set the size of an earlier first child.
+    assert_eq!(
+        step_size(&format!(
+            r#"{ssup}<m:r><w:rPr><w:sz w:val="22"/></w:rPr><m:t>=C</m:t></m:r>"#
+        )),
+        None
+    );
 }

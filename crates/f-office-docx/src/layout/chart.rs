@@ -22,14 +22,14 @@ use crate::grid::{Device, Rounding};
 use crate::params::{
     CHART_AXIS_HEADROOM, CHART_AXIS_LABEL_ROOM, CHART_AXIS_STEP_LIMIT, CHART_AXIS_STEPS,
     CHART_AXIS_UNITS, CHART_BOTTOM, CHART_BOTTOM_PER_SIZE, CHART_DATA_TABLE_BOTTOM,
-    CHART_DATA_TABLE_LEFT, CHART_LINES_BAND_ASCENT_PARTS, CHART_LINES_BOTTOM,
-    CHART_LINES_CATEGORY_TOP_PARTS, CHART_LINES_LABEL_GAP_LINE, CHART_LINES_LABEL_START,
-    CHART_LINES_LEGEND_PAD, CHART_LINES_LEGEND_ROOM, CHART_LINES_OUTER_GAP,
-    CHART_LINES_TITLE_LABEL_TOP, CHART_LINES_UNTITLED_LABEL_TOP, CHART_LINES_UNTITLED_TOP,
-    CHART_LINES_VALUE_BASELINE_DESCENTS, CHART_LINES_VALUE_BASELINE_PARTS, CHART_PLOT_RIGHT,
-    CHART_STYLE_LINE_STYLES, CHART_STYLE_MARKER_BASE, CHART_STYLE_MARKER_LINES,
-    CHART_TITLE_LABEL_TOP, CHART_TITLE_TOP, CHART_TURNED_LABEL_LEFT, CHART_VALUE_LABEL_GAP,
-    CHART_VALUE_LABEL_LEFT, MAX_CHART_LINE_DASHES,
+    CHART_DATA_TABLE_LEFT, CHART_DATA_TABLE_MANUAL_LEFT, CHART_LINES_BAND_ASCENT_PARTS,
+    CHART_LINES_BOTTOM, CHART_LINES_CATEGORY_TOP_PARTS, CHART_LINES_LABEL_GAP_LINE,
+    CHART_LINES_LABEL_START, CHART_LINES_LEGEND_PAD, CHART_LINES_LEGEND_ROOM,
+    CHART_LINES_OUTER_GAP, CHART_LINES_TITLE_LABEL_TOP, CHART_LINES_UNTITLED_LABEL_TOP,
+    CHART_LINES_UNTITLED_TOP, CHART_LINES_VALUE_BASELINE_DESCENTS,
+    CHART_LINES_VALUE_BASELINE_PARTS, CHART_PLOT_RIGHT, CHART_STYLE_LINE_STYLES,
+    CHART_STYLE_MARKER_BASE, CHART_STYLE_MARKER_LINES, CHART_TITLE_LABEL_TOP, CHART_TITLE_TOP,
+    CHART_TURNED_LABEL_LEFT, CHART_VALUE_LABEL_GAP, CHART_VALUE_LABEL_LEFT, MAX_CHART_LINE_DASHES,
 };
 use crate::props::RunProps;
 
@@ -418,7 +418,11 @@ fn bar_paint<'a>(fill: &'a SeriesFill, category: i64, theme: &ShapeTheme) -> Opt
     let color = match fill {
         SeriesFill::Color(color) => color,
         SeriesFill::Gradient(gradient) => return Some(BarPaint::Gradient(gradient)),
+        SeriesFill::None => return None,
         SeriesFill::Points(colors) => colors.get(usize::try_from(category).ok()?)?,
+        SeriesFill::BarPoints { points, .. } => {
+            points.get(usize::try_from(category).ok()?)?.as_ref()?
+        }
     };
     let (rgb, alpha) = color.resolve(&theme.colors)?;
     Some(BarPaint::Color(on_white(rgb, alpha)))
@@ -1641,7 +1645,8 @@ impl Layout<'_> {
         };
         if let PlotPlace::Manual(layout) = chart.plot_place {
             let labels = labels.or_else(|| layout.inner.then_some(Length::ZERO))?;
-            return manual_plot(layout, frame, labels, sides);
+            let plot = manual_plot(layout, frame, labels, sides)?;
+            return self.clamp_manual_data_table(chart, layout.inner, plot, frame);
         }
         let title_room = self.title_room(chart, sides.left, frame)?;
         let (value_title, category_title) = self.axis_title_rooms(chart)?;
@@ -1660,6 +1665,27 @@ impl Layout<'_> {
             bottom: frame.bottom - bottom_room - category_title,
         };
         self.with_legend(chart, lines, plot, frame)
+    }
+
+    /// Shifts a manual `inner` plot box rightward (preserving its width) when a data table's stub
+    /// would otherwise cross inside `frame.left + CHART_DATA_TABLE_MANUAL_LEFT`.
+    fn clamp_manual_data_table(
+        &mut self,
+        chart: &Columns,
+        inner: bool,
+        mut plot: Edges<Length>,
+        frame: Edges<Length>,
+    ) -> Option<Edges<Length>> {
+        if inner && let Some(table) = chart.data_table.as_deref() {
+            let metrics = self.data_table_metrics(chart, table)?;
+            let min_left = frame.left + CHART_DATA_TABLE_MANUAL_LEFT + metrics.stub_width;
+            if plot.left < min_left {
+                let shift = min_left - plot.left;
+                plot.left += shift;
+                plot.right += shift;
+            }
+        }
+        Some(plot)
     }
 
     /// Computes `(plot_left, bottom_room)` below the plot area for a data table, category labels,

@@ -1288,6 +1288,17 @@ impl<'a> Shaper<'a> {
         self.finish_run(props, out.get_mut(start..).unwrap_or_default());
     }
 
+    /// Holds equation run spaces and sizes operator spaces for math runs.
+    fn finish_math_spaces(&self, math: Option<bool>, measured: &mut [Glyph]) {
+        let Some(italic_math) = math else {
+            return;
+        };
+        hold_math_spaces(measured);
+        if italic_math {
+            self.size_operator_spaces(measured);
+        }
+    }
+
     /// Applies the run's direction, optional ligatures and spacing to its measured glyphs.
     fn finish_run(&self, props: &RunProps, measured: &mut [Glyph]) {
         // A page number that Word computes has the direction that the reader of fields gives
@@ -1312,10 +1323,7 @@ impl<'a> Shaper<'a> {
             };
             glyph.side = font_side(ch, all_complex, hint, has_glyph);
         }
-        if props.math == Some(true) {
-            hold_math_spaces(measured);
-            self.size_operator_spaces(measured);
-        }
+        self.finish_math_spaces(props.math, measured);
         // Character spacing keeps the letters apart.
         let spaced = props.spacing.is_some_and(|s| s != Length::ZERO);
         if self.settings.ligatures && props.ligatures.unwrap_or(false) && !spaced {

@@ -324,11 +324,11 @@ fn warns_of_what_it_leaves_out_or_draws_in_another_way() {
             format!(r#"<v:shape path="m,l10,10e" style="{inline}"/>"#),
             vec![],
         ),
-        // A rotation of a shape or a picture other than a whole quarter turn, in degrees or in
-        // 65,536ths of a degree.
+        // A floating shape with arbitrary rotation draws without warning; an inline shape or
+        // picture with a non-quarter rotation warns.
         (
             format!(r#"<v:rect style="{floating};rotation:45"/>"#),
-            vec![rotation],
+            vec![],
         ),
         (
             format!(
@@ -779,7 +779,7 @@ fn mirrors_a_straight_connector_by_its_flip() {
 }
 
 #[test]
-fn turns_a_shape_and_a_picture_by_whole_quarter_turns_and_draws_other_angles_upright() {
+fn turns_a_shape_and_a_picture_by_whole_quarter_turns_and_arbitrary_floating_angles() {
     let floating = |kind: &str, declaration: &str, inside: &str| {
         let doc = parse(&format!(
             r#"<v:shape {kind} style="position:absolute;width:25pt;height:10pt;{declaration}">{inside}</v:shape>"#
@@ -789,29 +789,49 @@ fn turns_a_shape_and_a_picture_by_whole_quarter_turns_and_draws_other_angles_upr
     };
     let connector = |declaration: &str| floating(r##"type="#_x0000_t32""##, declaration, "").look;
     let plain = connector("");
-    let turned = |quarters: i64| {
-        plain
-            .clone()
-            .map(|look| look.turned(quarters * QUARTER_TURN))
-    };
-    for (declaration, quarters) in [
-        ("rotation:90", 1),
-        ("rotation:-90", 3),
-        ("rotation:180.0", 2),
-        ("rotation:450", 1),
-        ("rotation:5898240fd", 1),
+    let turned = |rotation: i64| plain.clone().map(|look| look.turned(rotation));
+    for (declaration, angle) in [
+        ("rotation:90", QUARTER_TURN),
+        ("rotation:-90", 3 * QUARTER_TURN),
+        ("rotation:180.0", 2 * QUARTER_TURN),
+        ("rotation:450", QUARTER_TURN),
+        ("rotation:5898240fd", QUARTER_TURN),
         ("rotation:0", 0),
-        ("rotation:45", 0),
+        ("rotation:45", QUARTER_TURN / 2),
         ("rotation:x", 0),
     ] {
-        assert_eq!(connector(declaration), turned(quarters), "{declaration}");
+        assert_eq!(connector(declaration), turned(angle), "{declaration}");
     }
-    // A picture turns about the center of its box as a DrawingML picture does.
+    // VML rotates first and flips second, so flip:x negates the DrawingML rotation.
+    assert_eq!(
+        connector("flip:x;rotation:2949120fd"),
+        plain
+            .clone()
+            .map(|look| look.flipped([true, false]).turned(7 * (QUARTER_TURN / 2)))
+    );
+    // An uncropped floating picture turns by any angle about its box center.
     let image = r#"<v:imagedata r:id="a"/>"#;
     let picture = |declaration: &str| floating("", declaration, image).picture.unwrap();
     assert_eq!(picture("").turn, None);
     assert_eq!(picture("rotation:90").turn, turn(1, [false; 2]));
-    assert!(picture("rotation:90").turn.is_some());
+    assert!(picture("rotation:35").turn.is_some());
+}
+
+#[test]
+fn rotates_floating_vml_group_children_about_group_center() {
+    let doc = parse(
+        r#"<v:group coordorigin="0,0" coordsize="1000,1000" style="position:absolute;margin-left:220pt;margin-top:200pt;width:120pt;height:80pt;rotation:90">
+            <v:rect style="position:absolute;left:0;top:0;width:500;height:300"/>
+        </v:group>"#,
+    );
+    let mut reader = PartReader::new(&doc);
+    let group = read_floating(&mut reader, doc.root().unwrap()).unwrap();
+    assert_eq!(group.parts.len(), 1);
+    let (left, top, child) = &group.parts[0];
+    // Original child (0, 0, 60pt, 24pt) has center (30pt, 12pt); rotating 90 deg CW about
+    // group center (60pt, 40pt) places its center at (88pt, 10pt) => origin (58pt, -2pt).
+    assert_eq!((*left, *top), (points(58_000), points(-2_000)));
+    assert_eq!(child.look.as_ref().unwrap().quarter_turns(), Some(1));
 }
 
 #[test]

@@ -4,9 +4,9 @@
 //! opacity, and each outline: its rule and its pieces, each a kind and its places.
 
 use crate::{
-    Angle, FillRule, Gradient, GradientKind, GradientStop, MaskFormat, MaskSource, Outline,
-    Picture, PictureMask, Pie, PixelLength, Place, Reflection, Scene, Segment, Shadow, Share,
-    Slice, SoftEdge, SoftEdgeBorder,
+    Angle, ColoredLayer, FillRule, Gradient, GradientKind, GradientStop, MaskFormat, MaskSource,
+    Outline, Picture, PictureMask, Pie, PixelLength, Place, Reflection, ReflectionContent, Scene,
+    Segment, Shadow, Share, Slice, SoftEdge, SoftEdgeBorder, SurfaceReflection,
 };
 
 /// The first bytes of a picture.
@@ -26,6 +26,12 @@ const GRADIENT: u8 = 4;
 
 /// The kind of a reflection's scene.
 const REFLECTION: u8 = 5;
+/// The kind of a surface reflection's scene.
+const SURFACE_REFLECTION: u8 = 6;
+/// The kind of a picture content inside a surface reflection.
+const CONTENT_PICTURE: u8 = 0;
+/// The kind of colored vector layers inside a surface reflection.
+const CONTENT_LAYERS: u8 = 1;
 
 /// Gradient kind tags.
 const GRADIENT_LINEAR: u8 = 1;
@@ -72,6 +78,7 @@ pub(crate) fn write(picture: &Picture) -> Vec<u8> {
         Scene::SoftEdge(soft_edge) => write_soft_edge(soft_edge, &mut out),
         Scene::Gradient(gradient) => write_gradient(gradient, &mut out),
         Scene::Reflection(reflection) => write_reflection(reflection, &mut out),
+        Scene::SurfaceReflection(sr) => write_surface_reflection(sr, &mut out),
     }
     out
 }
@@ -263,6 +270,69 @@ fn write_reflection(reflection: &Reflection, out: &mut Vec<u8>) {
     }
 }
 
+/// The kind and the values of `sr`, added to `out`.
+fn write_surface_reflection(sr: &SurfaceReflection, out: &mut Vec<u8>) {
+    out.push(SURFACE_REFLECTION);
+    out.extend(sr.blur.0.to_le_bytes());
+    out.extend(sr.fade_start_y.0.to_le_bytes());
+    out.extend(sr.fade_end_y.0.to_le_bytes());
+    out.extend(sr.start_opacity.0.to_le_bytes());
+    out.extend(sr.end_opacity.0.to_le_bytes());
+    match &sr.content {
+        ReflectionContent::Picture {
+            format,
+            data,
+            crop,
+            border,
+            clip,
+            pad_x,
+            pad_y,
+            content_width,
+            content_height,
+        } => {
+            out.push(CONTENT_PICTURE);
+            let code = MASK_FORMATS
+                .iter()
+                .find(|(_, kind)| *kind == *format)
+                .map_or(1, |(code, _)| *code);
+            out.push(code);
+            for edge in crop {
+                out.extend(edge.to_le_bytes());
+            }
+            out.extend(pad_x.0.to_le_bytes());
+            out.extend(pad_y.0.to_le_bytes());
+            out.extend(content_width.0.to_le_bytes());
+            out.extend(content_height.0.to_le_bytes());
+            match border {
+                Some(b) => {
+                    out.push(1);
+                    out.extend(b.width.0.to_le_bytes());
+                    out.extend(b.color);
+                }
+                None => out.push(0),
+            }
+            match clip {
+                Some(outline) => {
+                    out.push(1);
+                    write_outline(outline, out);
+                }
+                None => out.push(0),
+            }
+            out.extend(count(data.len()));
+            out.extend(data);
+        }
+        ReflectionContent::Layers(layers) => {
+            out.push(CONTENT_LAYERS);
+            out.extend(count(layers.len()));
+            for layer in layers {
+                out.extend(layer.color);
+                out.extend(layer.opacity.0.to_le_bytes());
+                write_outline(&layer.outline, out);
+            }
+        }
+    }
+}
+
 /// The picture of `data`, or `None` when the bytes are not one.
 pub(crate) fn read(data: &[u8]) -> Option<Picture> {
     let mut input = Input(data.strip_prefix(MARK)?);
@@ -273,6 +343,7 @@ pub(crate) fn read(data: &[u8]) -> Option<Picture> {
         [SOFT_EDGE] => Scene::SoftEdge(read_soft_edge(&mut input)?),
         [GRADIENT] => Scene::Gradient(read_gradient(&mut input)?),
         [REFLECTION] => Scene::Reflection(read_reflection(&mut input)?),
+        [SURFACE_REFLECTION] => Scene::SurfaceReflection(read_surface_reflection(&mut input)?),
         _ => return None,
     };
     input.0.is_empty().then_some(Picture {
@@ -326,6 +397,97 @@ fn read_reflection(input: &mut Input) -> Option<Reflection> {
         start_opacity,
         end_opacity,
         color,
+    })
+}
+
+/// The values of a surface reflection from `input`.
+fn read_surface_reflection(input: &mut Input) -> Option<SurfaceReflection> {
+    let blur = PixelLength(input.i64()?);
+    let fade_start_y = PixelLength(input.i64()?);
+    let fade_end_y = PixelLength(input.i64()?);
+    let start_opacity = Share(input.u32()?);
+    let end_opacity = Share(input.u32()?);
+    let content = match input.take::<1>()? {
+        [CONTENT_PICTURE] => read_reflection_picture(input)?,
+        [CONTENT_LAYERS] => {
+            let layers = (0..input.u32()?)
+                .map(|_| {
+                    let color = input.take::<3>()?;
+                    let opacity = Share(input.u32()?);
+                    let outline = read_outline(input)?;
+                    Some(ColoredLayer {
+                        outline,
+                        color,
+                        opacity,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            ReflectionContent::Layers(layers)
+        }
+        _ => return None,
+    };
+    Some(SurfaceReflection {
+        content,
+        blur,
+        fade_start_y,
+        fade_end_y,
+        start_opacity,
+        end_opacity,
+    })
+}
+
+/// Reads a 4-element `i32` crop array and 4 `PixelLength` box values from `input`.
+fn read_reflection_box(input: &mut Input) -> Option<([i32; 4], [PixelLength; 4])> {
+    let crop = [input.i32()?, input.i32()?, input.i32()?, input.i32()?];
+    let box_px = [
+        PixelLength(input.i64()?),
+        PixelLength(input.i64()?),
+        PixelLength(input.i64()?),
+        PixelLength(input.i64()?),
+    ];
+    Some((crop, box_px))
+}
+
+/// Reads an optional [`SoftEdgeBorder`] flag + payload from `input`.
+fn read_optional_border(input: &mut Input) -> Result<Option<SoftEdgeBorder>, ()> {
+    match input.take::<1>().ok_or(())? {
+        [0] => Ok(None),
+        [1] => Ok(Some(SoftEdgeBorder {
+            width: PixelLength(input.i64().ok_or(())?),
+            color: input.take::<3>().ok_or(())?,
+        })),
+        _ => Err(()),
+    }
+}
+
+/// Reads an optional [`Outline`] flag + payload from `input`.
+fn read_optional_outline(input: &mut Input) -> Result<Option<Outline>, ()> {
+    match input.take::<1>().ok_or(())? {
+        [0] => Ok(None),
+        [1] => Ok(Some(read_outline(input).ok_or(())?)),
+        _ => Err(()),
+    }
+}
+
+/// Reads the picture payload of a surface reflection from `input`.
+fn read_reflection_picture(input: &mut Input) -> Option<ReflectionContent> {
+    let [code] = input.take::<1>()?;
+    let format = MASK_FORMATS.iter().find(|(kind, _)| *kind == code)?.1;
+    let (crop, [pad_x, pad_y, content_width, content_height]) = read_reflection_box(input)?;
+    let border = read_optional_border(input).ok()?;
+    let clip = read_optional_outline(input).ok()?;
+    let len = usize::try_from(input.u32()?).ok()?;
+    let data = input.slice(len)?.to_vec();
+    Some(ReflectionContent::Picture {
+        format,
+        data,
+        crop,
+        border,
+        clip,
+        pad_x,
+        pad_y,
+        content_width,
+        content_height,
     })
 }
 

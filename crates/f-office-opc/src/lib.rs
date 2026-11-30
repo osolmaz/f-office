@@ -25,6 +25,7 @@ mod write;
 pub use error::{Error, Limit, ZipFault};
 /// The limits of each XML part, which [`Limits::xml`] holds.
 pub use f_office_xml::Limits as XmlLimits;
+pub use source::RandomAccessRead;
 pub use write::{LayoutFault, PartChange, WriteError, write_package};
 
 use source::{Backing, BackingReader};
@@ -210,6 +211,16 @@ impl Package {
         Self::open_backing(Arc::new(Backing::Memory(bytes)), limits)
     }
 
+    /// Indexes a package from a caller-provided random-access byte source (such as browser
+    /// `File.slice()` or OPFS `FileSystemSyncAccessHandle`) without copying the archive into RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the ZIP central directory is unreadable or breaks a limit.
+    pub fn open_source(source: Arc<dyn RandomAccessRead>, limits: &Limits) -> Result<Self, Error> {
+        Self::open_backing(Arc::new(Backing::Custom(source)), limits)
+    }
+
     /// Indexes a package directly from a native file on disk without loading the file into RAM.
     ///
     /// Parts are read and decompressed lazily via random-access file I/O when requested.
@@ -326,6 +337,53 @@ impl Package {
             return cached.clone().map(Some);
         }
         self.inflate_part(part).map(Some)
+    }
+
+    /// Reads and returns up to `max_bytes` leading bytes of a part on demand without inflating
+    /// the remainder of the entry or pinning bytes in the package cache. Returns `Ok(None)` when
+    /// the package holds no such part.
+    ///
+    /// Useful for sniffing image formats and parsing image headers (PNG IHDR, JPEG SOF, GIF, BMP)
+    /// without decompressing multi-megabyte media entries during layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the ZIP entry cannot be opened or read.
+    pub fn read_part_prefix(&self, name: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
+        let Some(part) = self.parts.get(&key(name)) else {
+            return Ok(None);
+        };
+        if let Some(cached) = part.data.get() {
+            return cached
+                .as_ref()
+                .map(|bytes| {
+                    Some(
+                        bytes
+                            .get(..bytes.len().min(max_bytes))
+                            .unwrap_or(bytes)
+                            .to_vec(),
+                    )
+                })
+                .map_err(Clone::clone);
+        }
+        let limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .min(self.limits.max_part_size);
+        let mut guard = self
+            .archive
+            .lock()
+            .map_err(|_| Error::Zip(ZipFault::Read))?;
+        let archive = guard.as_mut().ok_or(Error::Zip(ZipFault::Archive))?;
+        let mut file = archive
+            .by_index(part.zip_index)
+            .map_err(|_| Error::Zip(ZipFault::Entry))?;
+        let capacity = usize::try_from(part.uncompressed_size.min(limit)).unwrap_or(0);
+        let mut data = Vec::with_capacity(capacity);
+        (&mut file)
+            .take(limit)
+            .read_to_end(&mut data)
+            .map_err(|_| Error::Zip(ZipFault::Read))?;
+        Ok(Some(data))
     }
 
     /// Returns the declared uncompressed size in bytes of `name` from the ZIP central directory,

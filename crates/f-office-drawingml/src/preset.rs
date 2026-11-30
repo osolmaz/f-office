@@ -21,9 +21,9 @@ use f_office_units::{Edges, Length};
 use f_office_warnings::{Name, Warnings};
 
 use crate::custom::{CustomGeometry, FILL, PathDefinition, Step, stroked};
-use crate::fixed::{ONE, rounded};
 use crate::guide::{self, Formula, Guides, Operand};
 use crate::{Warning, case_of};
+use f_office_units::fixed::{ONE, rounded};
 
 mod definitions;
 

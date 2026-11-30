@@ -789,7 +789,7 @@ fn changes_unread(
     let Some(element) = doc.element(node) else {
         return false;
     };
-    let name = element.name.local.as_str();
+    let name = element.name.local;
     if !doc.is(node, names.elements(), name)
         || MODIFIERS.iter().any(|(read, _)| *read == name)
         || VALUELESS_MODIFIERS.iter().any(|(read, _)| *read == name)

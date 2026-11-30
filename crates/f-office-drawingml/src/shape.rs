@@ -6,7 +6,7 @@ use f_office_paint::{
     FillRule, GradientItem, GradientStop, Item, Opacity, PathCommand, PathItem, Point, Rgb,
 };
 use f_office_units::scale::{DRAWING_WHOLE, FULL_TURN, QUARTER_TURN};
-use f_office_units::{Edges, Length, div_round_i128};
+use f_office_units::{Edges, Length, div_round_i128, fixed};
 use f_office_warnings::{Name, Warnings};
 use f_office_xml::enumeration::{Values, own};
 use f_office_xml::{Document, NodeId};
@@ -14,16 +14,14 @@ use f_office_xml::{Document, NodeId};
 use crate::color::{DrawColor, SchemeColors};
 use crate::custom::{self, CustomGeometry, OutOfRange, Place};
 use crate::dash::{DashStyle, LineDash, MAX_DASHES, ReadDash, read_cap, read_dash};
-use crate::effect::{Glow, OuterShadow};
+use crate::effect::{Glow, OuterShadow, Reflection};
 use crate::gradient::{
     EffectGradientKind, PathGradientKind, ResolvedEffectGradient, ResolvedEffectGradientKind,
     ShapeFillGradient, linear_axis,
 };
 use crate::line_end::{LineEnds, ReadEnds, read_ends, trim_polyline};
 use crate::theme::{ShapeTheme, StyleReference};
-use crate::{
-    A, Feature, Warning, attribute_of, effect, emus_of, enumeration, fixed, integer_of, preset,
-};
+use crate::{A, Feature, Warning, attribute_of, effect, emus_of, enumeration, integer_of, preset};
 
 pub use crate::preset::TextRect;
 
@@ -379,6 +377,18 @@ struct Stroke {
     ends: StrokeEnds,
 }
 
+/// Inherited fill context from the nearest enclosing DrawingML group (`wpg:wgp` / `wpg:grpSp`)
+/// for resolving child `<a:grpFill/>` elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupFill {
+    /// The ancestor `wpg:grpSpPr` element carrying an explicit fill (`solidFill`, `gradFill`,
+    /// `noFill`, `blipFill`, or `pattFill`), or `None` when no ancestor group specifies a fill.
+    pub props: Option<NodeId>,
+    /// The fill-owning group's bounding box expressed relative to the child shape's top-left
+    /// corner, used as the coordinate box when inheriting an `a:gradFill`.
+    pub frame: Edges<Length>,
+}
+
 /// The geometry, fill and line of a shape, with its flips and rotation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShapeLook {
@@ -389,6 +399,9 @@ pub struct ShapeLook {
     fill: Option<DrawColor>,
     /// The shape's own drawable gradient fill (`a:gradFill`), if any.
     fill_gradient: Option<ShapeFillGradient>,
+    /// When `fill_gradient` was inherited via `a:grpFill`, the owning group's box relative to
+    /// this shape's top-left corner.
+    fill_gradient_frame: Option<Edges<Length>>,
     line: Option<Stroke>,
     /// The width of a line that the shape gives without a fill (`a:ln` with `a:noFill`).
     blank_line: Option<Length>,
@@ -406,6 +419,8 @@ pub struct ShapeLook {
     shadow: Option<OuterShadow>,
     /// Its own glow (`a:glow`) that a layout can draw.
     glow: Option<Glow>,
+    /// Its own reflection (`a:reflection`) that a layout can draw.
+    reflection: Option<Reflection>,
 }
 
 /// The line width that F-Office uses when neither the shape nor its style gives one.
@@ -437,7 +452,20 @@ impl ShapeLook {
         warnings: &mut Warnings<Warning>,
     ) -> Self {
         let geometry = props.map_or(Geometry::Other, |p| geometry(doc, p, warnings));
-        Self::read_with(doc, (props, style), geometry, warnings)
+        Self::read_with(doc, (props, style), geometry, None, warnings)
+    }
+
+    /// Reads a shape inside a DrawingML group (`wpg:wgp` / `wpg:grpSp`), resolving `<a:grpFill/>`
+    /// against `group_fill`.
+    #[must_use]
+    pub fn read_in_group(
+        doc: &Document,
+        (props, style): (Option<NodeId>, Option<NodeId>),
+        group_fill: GroupFill,
+        warnings: &mut Warnings<Warning>,
+    ) -> Self {
+        let geometry = props.map_or(Geometry::Other, |p| geometry(doc, p, warnings));
+        Self::read_with(doc, (props, style), geometry, Some(group_fill), warnings)
     }
 
     /// Reads the properties `props` of an element that draws only a line, such as a chart's
@@ -449,7 +477,7 @@ impl ShapeLook {
         props: Option<NodeId>,
         warnings: &mut Warnings<Warning>,
     ) -> Self {
-        Self::read_with(doc, (props, None), Geometry::Line, warnings)
+        Self::read_with(doc, (props, None), Geometry::Line, None, warnings)
     }
 
     /// Reads the background (`wpc:bg`) and whole-canvas formatting (`wpc:whole`) of a drawing
@@ -461,12 +489,14 @@ impl ShapeLook {
         (bg, whole): (Option<NodeId>, Option<NodeId>),
         warnings: &mut Warnings<Warning>,
     ) -> Self {
-        let (shadow, glow) = whole.map_or_default(|w| shape_effects(doc, w, false, warnings));
+        let (shadow, glow, reflection) =
+            whole.map_or_default(|w| shape_effects(doc, w, false, warnings));
         let compound = whole
             .and_then(|w| doc.child(w, A, "ln"))
             .and_then(|ln| enumeration(doc, ln, "cmpd", (COMPOUND, warnings)))
             .unwrap_or_default();
-        let (fill, fill_gradient, _) = fill(doc, (bg, None), true, warnings);
+        let (fill, fill_gradient, fill_gradient_frame, _) =
+            fill(doc, (bg, None), true, None, warnings);
         let (line, _) = line(doc, (whole, None), false, warnings);
         let blank_line = whole
             .and_then(|w| doc.child(w, A, "ln"))
@@ -476,6 +506,7 @@ impl ShapeLook {
             compound,
             fill,
             fill_gradient,
+            fill_gradient_frame,
             geometry: Geometry::Rect,
             line,
             blank_line,
@@ -485,14 +516,16 @@ impl ShapeLook {
             effect_ref: None,
             shadow,
             glow,
+            reflection,
         }
     }
 
-    /// [`Self::read`] with the shape's geometry.
+    /// [`Self::read`] with the shape's geometry and optional enclosing group fill.
     fn read_with(
         doc: &Document,
         (props, style): (Option<NodeId>, Option<NodeId>),
         geometry: Geometry,
+        group_fill: Option<GroupFill>,
         warnings: &mut Warnings<Warning>,
     ) -> Self {
         // A style reference's index (`idx`, `ST_StyleMatrixColumnIndex`) that does not read
@@ -517,7 +550,7 @@ impl ShapeLook {
         let area = geometry != Geometry::Line;
         let flip = [flag("flipH"), flag("flipV")];
         let flipped = flip != [false; 2];
-        let (raw_shadow, glow) =
+        let (raw_shadow, glow, reflection) =
             props.map_or_default(|props| shape_effects(doc, props, flipped, warnings));
         let shadow = raw_shadow.map(|shadow| shadow.rotated_by(rotation));
         let compound = props
@@ -525,7 +558,8 @@ impl ShapeLook {
             .and_then(|ln| enumeration(doc, ln, "cmpd", (COMPOUND, warnings)))
             .unwrap_or_default();
         let fill_reference = reference("fillRef", warnings);
-        let (fill, fill_gradient, fill_style) = fill(doc, (props, fill_reference), area, warnings);
+        let (fill, fill_gradient, fill_gradient_frame, fill_style) =
+            fill(doc, (props, fill_reference), area, group_fill, warnings);
         let open = matches!(geometry, Geometry::Line | Geometry::Custom(_));
         let line_reference = reference("lnRef", warnings);
         let (line, [line_style, dash_style, ends_style]) =
@@ -546,6 +580,7 @@ impl ShapeLook {
             compound,
             fill,
             fill_gradient,
+            fill_gradient_frame,
             geometry,
             line,
             blank_line: props
@@ -558,6 +593,7 @@ impl ShapeLook {
             effect_ref,
             shadow,
             glow,
+            reflection,
         }
     }
 
@@ -573,6 +609,14 @@ impl ShapeLook {
     #[must_use]
     pub const fn glow(&self) -> Option<&Glow> {
         self.glow.as_ref()
+    }
+
+    /// The shape's own reflection (`a:reflection`) that a layout can draw ([`Reflection`]), of
+    /// which the reader gave no warning: a caller that does not draw it warns of
+    /// [`Feature::Reflection`].
+    #[must_use]
+    pub const fn reflection(&self) -> Option<&Reflection> {
+        self.reflection.as_ref()
     }
 
     /// The outer shadow of the shape resolved against `theme`: its own shadow ([`Self::shadow`]),
@@ -638,6 +682,7 @@ impl ShapeLook {
             compound: CompoundLine::Single,
             fill,
             fill_gradient: None,
+            fill_gradient_frame: None,
             line: Some(Stroke {
                 color,
                 width: Width::Style(index),
@@ -653,6 +698,7 @@ impl ShapeLook {
             effect_ref: None,
             shadow: None,
             glow: None,
+            reflection: None,
         }
     }
 
@@ -664,6 +710,7 @@ impl ShapeLook {
             compound: CompoundLine::Single,
             fill: fill.map(DrawColor::rgb),
             fill_gradient: None,
+            fill_gradient_frame: None,
             line: line.map(|(rgb, width)| Stroke {
                 color: DrawColor::rgb(rgb),
                 width: Width::Exact(width),
@@ -679,6 +726,7 @@ impl ShapeLook {
             effect_ref: None,
             shadow: None,
             glow: None,
+            reflection: None,
         }
     }
 
@@ -690,11 +738,20 @@ impl ShapeLook {
     }
 
     /// The shape turned clockwise about the center of its box by `rotation`, in 60,000ths of a
-    /// degree, as a DrawingML shape's `rot` turns it: [`ShapeLook::items`] draws whole quarter
-    /// turns ([`quarter_turns`]) and nothing for another angle.
+    /// degree, as a DrawingML shape's `rot` turns it.
     #[must_use]
     pub fn turned(self, rotation: i64) -> Self {
         Self { rotation, ..self }
+    }
+
+    /// Composes an additional clockwise rotation `rotation` (in 60,000ths of a degree) after this
+    /// shape's own flip and rotation.
+    #[must_use]
+    pub fn rotated_by(self, rotation: i64) -> Self {
+        Self {
+            rotation: (self.rotation + rotation).rem_euclid(FULL_TURN),
+            ..self
+        }
     }
 
     /// Composes an outer axis-aligned orthogonal group transform `matrix` (entries in `-1..=1`,
@@ -717,14 +774,12 @@ impl ShapeLook {
             [-1, 0] => 2,
             _ => 3,
         };
-        let full_turn = 4 * f_office_units::scale::QUARTER_TURN;
         let signed = if flip_h {
             -self.rotation
         } else {
             self.rotation
         };
-        let rotation =
-            (signed + quarters * f_office_units::scale::QUARTER_TURN).rem_euclid(full_turn);
+        let rotation = (signed + quarters * QUARTER_TURN).rem_euclid(FULL_TURN);
         Self {
             flip: [self.flip[0] ^ flip_h, self.flip[1]],
             rotation,
@@ -883,13 +938,12 @@ impl ShapeLook {
         let Some(stops) = grad.resolve_stops(&theme.colors) else {
             return Ok(None);
         };
-        let exact_quarters = quarter_turns(self.rotation);
-        let shown = shown_box(frame, exact_quarters.unwrap_or(0));
+        let (grad_frame, shown, exact_quarters) = self.gradient_box(frame);
         let kind = match grad.kind() {
             EffectGradientKind::Linear { angle, scaled } => {
                 let Some((start, end)) = self.linear_axis_in_page(
                     (angle, scaled, grad.rot_with_shape()),
-                    frame,
+                    grad_frame,
                     shown,
                     exact_quarters,
                 )?
@@ -904,8 +958,8 @@ impl ShapeLook {
             } => {
                 let center = box_center(shown);
                 let radius = hypot_length(
-                    frame.width().div_toward_zero(2),
-                    frame.height().div_toward_zero(2),
+                    grad_frame.width().div_toward_zero(2),
+                    grad_frame.height().div_toward_zero(2),
                 );
                 ResolvedEffectGradientKind::Radial {
                     center,
@@ -930,7 +984,7 @@ impl ShapeLook {
                 let center = self.focus_point_in_page(
                     focus,
                     grad.rot_with_shape(),
-                    frame,
+                    grad_frame,
                     shown,
                     exact_quarters,
                 )?;
@@ -950,7 +1004,7 @@ impl ShapeLook {
                 let center = self.focus_point_in_page(
                     focus,
                     grad.rot_with_shape(),
-                    frame,
+                    grad_frame,
                     shown,
                     exact_quarters,
                 )?;
@@ -1119,14 +1173,29 @@ impl ShapeLook {
         }
     }
 
+    /// Returns `(grad_frame, shown, exact_quarters)` for evaluating this shape's gradient fill:
+    /// uses the fill-owning group's page box when the gradient was inherited via `a:grpFill`.
+    fn gradient_box(&self, frame: Edges<Length>) -> (Edges<Length>, Edges<Length>, Option<i64>) {
+        if let Some(rel) = self.fill_gradient_frame {
+            let group_box = Edges {
+                left: frame.left + rel.left,
+                top: frame.top + rel.top,
+                right: frame.left + rel.right,
+                bottom: frame.top + rel.bottom,
+            };
+            return (group_box, group_box, Some(0));
+        }
+        let exact_quarters = quarter_turns(self.rotation);
+        let shown = shown_box(frame, exact_quarters.unwrap_or(0));
+        (frame, shown, exact_quarters)
+    }
+
     /// Resolves the gradient stops and final-page axis for this shape, or `Ok(None)` when it has
     /// no drawable gradient or a stop references a missing scheme color.
     fn resolved_gradient(
         &self,
         theme: Option<&ShapeTheme>,
         frame: Edges<Length>,
-        shown: Edges<Length>,
-        exact_quarters: Option<i64>,
     ) -> Result<Option<ResolvedGradient>, OutOfRange> {
         let Some(ShapeFillGradient::Linear(grad)) = self.resolve_gradient(theme) else {
             return Ok(None);
@@ -1135,8 +1204,9 @@ impl ShapeLook {
         let Some(stops) = grad.resolve_stops(&colors) else {
             return Ok(None);
         };
+        let (grad_frame, shown, exact_quarters) = self.gradient_box(frame);
         Ok(self
-            .linear_axis_in_page(grad.linear_params(), frame, shown, exact_quarters)?
+            .linear_axis_in_page(grad.linear_params(), grad_frame, shown, exact_quarters)?
             .map(|axis| ResolvedGradient { axis, stops }))
     }
 
@@ -1160,7 +1230,7 @@ impl ShapeLook {
             frame.top + frame.height().div_toward_zero(2),
         );
         let shown = shown_box(frame, quarters);
-        let gradient = self.resolved_gradient(theme, frame, shown, exact_quarters)?;
+        let gradient = self.resolved_gradient(theme, frame)?;
         let fill_color = if gradient.is_some() {
             Some(Rgb::BLACK)
         } else {
@@ -1816,8 +1886,8 @@ fn shape_effects(
     props: NodeId,
     turned: bool,
     warnings: &mut Warnings<Warning>,
-) -> (Option<OuterShadow>, Option<Glow>) {
-    let (raw_shadow, glow) = effect::shape_effects_of(doc, props, warnings);
+) -> (Option<OuterShadow>, Option<Glow>, Option<Reflection>) {
+    let (raw_shadow, glow, raw_reflection) = effect::shape_effects_of(doc, props, warnings);
     let shadow = raw_shadow.filter(|shadow| {
         let fixed = !shadow.turns_with_shape() || !turned;
         if !fixed {
@@ -1827,11 +1897,20 @@ fn shape_effects(
         }
         fixed
     });
-    (shadow, glow)
+    let reflection = raw_reflection.filter(|reflection| {
+        let fixed = !reflection.turns_with_shape() || !turned;
+        if !fixed {
+            warnings.push(Warning::FeatureNotSupported {
+                feature: Feature::Reflection,
+            });
+        }
+        fixed
+    });
+    (shadow, glow, reflection)
 }
 
 /// What F-Office can draw of the properties of a picture (`pic:spPr`): its outline geometry, the
-/// line around it, its own outer shadow, its soft-edge radius, and its glow.
+/// line around it, its own outer shadow, its soft-edge radius, its glow, and its reflection.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PictureLook {
@@ -1848,6 +1927,10 @@ pub struct PictureLook {
     /// The picture's own glow (`a:glow`) that a layout can draw ([`Glow`]), of which the reader
     /// does not warn: a layout that cannot draw it warns of [`Feature::Glow`].
     pub glow: Option<Glow>,
+    /// The picture's own reflection (`a:reflection`) that a layout can draw ([`Reflection`]), of
+    /// which the reader does not warn: a layout that cannot draw it warns of
+    /// [`Feature::Reflection`].
+    pub reflection: Option<Reflection>,
 }
 
 /// Reads the outline geometry of a picture (`pic:spPr`), warning on [`Feature::ShapedPicture`]
@@ -1899,12 +1982,22 @@ pub fn picture_properties(
                 .attribute(xfrm, None, "rot")
                 .is_some_and(|rot| rot.trim().parse::<i64>() != Ok(0))
     });
-    let (raw_shadow, soft_edge, glow) = effect::picture_effects_of(doc, props, warnings);
+    let (raw_shadow, soft_edge, glow, raw_reflection) =
+        effect::picture_effects_of(doc, props, warnings);
     let shadow = raw_shadow.filter(|shadow| {
         let fixed = !shadow.turns_with_shape() || !turned;
         if !fixed {
             warnings.push(Warning::FeatureNotSupported {
                 feature: Feature::Shadow,
+            });
+        }
+        fixed
+    });
+    let reflection = raw_reflection.filter(|reflection| {
+        let fixed = !reflection.turns_with_shape() || !turned;
+        if !fixed {
+            warnings.push(Warning::FeatureNotSupported {
+                feature: Feature::Reflection,
             });
         }
         fixed
@@ -1925,6 +2018,7 @@ pub fn picture_properties(
         shadow,
         soft_edge,
         glow,
+        reflection,
     }
 }
 
@@ -2077,59 +2171,130 @@ fn other_fill(doc: &Document, node: NodeId) -> Option<(&'static str, Option<Feat
         .find(|(name, _)| doc.child(node, A, name).is_some())
 }
 
-/// The fill of a shape: its own (a solid color or drawable linear gradient), or else the one its
-/// style refers to, with the fill style of the theme that an `area` then takes. An unsupported
-/// gradient takes its first color with [`Feature::GradientFill`], and a picture, pattern or group
-/// fill gives none. When the fill is of an `area`, each unsupported feature but the picture fill
-/// warns in `warnings` ([`picture_fill`]).
+/// Resolved fill fields of a shape: solid/fallback color, optional gradient, optional
+/// group-relative gradient box (for `a:grpFill`), and optional theme style reference.
+type ReadFill = (
+    Option<DrawColor>,
+    Option<ShapeFillGradient>,
+    Option<Edges<Length>>,
+    Option<StyleReference>,
+);
+
+/// Reads an explicit fill element directly inside `props` (`noFill`, `solidFill`, `gradFill`,
+/// `blipFill`, `pattFill`), optionally attaching `gradient_frame` when inherited from a group.
+fn explicit_fill(
+    doc: &Document,
+    props: NodeId,
+    area: bool,
+    gradient_frame: Option<Edges<Length>>,
+    warnings: &mut Warnings<Warning>,
+) -> Option<ReadFill> {
+    if doc.child(props, A, "noFill").is_some() {
+        return Some((None, None, None, None));
+    }
+    if let Some(solid) = doc.child(props, A, "solidFill") {
+        return Some((DrawColor::read(doc, solid, warnings), None, None, None));
+    }
+    if let Some(grad_node) = doc.child(props, A, "gradFill") {
+        return Some(read_grad_fill(
+            doc,
+            grad_node,
+            area,
+            gradient_frame,
+            warnings,
+        ));
+    }
+    if doc.child(props, A, "blipFill").is_some() {
+        // Standalone `blipFill` is handled by the caller (`picture_fill`); an inherited group
+        // `blipFill` cannot be drawn at the child's box and warns `PictureFill`.
+        if area && gradient_frame.is_some() {
+            warnings.push(Warning::FeatureNotSupported {
+                feature: Feature::PictureFill,
+            });
+        }
+        return Some((None, None, None, None));
+    }
+    if doc.child(props, A, "pattFill").is_some() {
+        if area {
+            warnings.push(Warning::FeatureNotSupported {
+                feature: Feature::PatternFill,
+            });
+        }
+        return Some((None, None, None, None));
+    }
+    None
+}
+
+/// Reads an `a:gradFill` element into a [`ReadFill`].
+fn read_grad_fill(
+    doc: &Document,
+    grad_node: NodeId,
+    area: bool,
+    gradient_frame: Option<Edges<Length>>,
+    warnings: &mut Warnings<Warning>,
+) -> ReadFill {
+    if area {
+        let mut grad_warnings = Warnings::new();
+        if let Some(gradient) = ShapeFillGradient::read_shape(doc, grad_node, &mut grad_warnings) {
+            warnings.extend(grad_warnings, std::convert::identity);
+            return (gradient.first_color(), Some(gradient), gradient_frame, None);
+        }
+        warnings.push(Warning::FeatureNotSupported {
+            feature: Feature::GradientFill,
+        });
+    }
+    let stop = doc
+        .child(grad_node, A, "gsLst")
+        .and_then(|list| doc.child(list, A, "gs"))
+        .unwrap_or(grad_node);
+    (DrawColor::read(doc, stop, warnings), None, None, None)
+}
+
+/// The fill of a shape: its own (solid, drawable gradient, or inherited `a:grpFill`), or else the
+/// one its style refers to, with the fill style of the theme that an `area` then takes.
 fn fill(
     doc: &Document,
     (props, reference): (Option<NodeId>, Option<(usize, NodeId)>),
     area: bool,
+    group_fill: Option<GroupFill>,
     warnings: &mut Warnings<Warning>,
-) -> (
-    Option<DrawColor>,
-    Option<ShapeFillGradient>,
-    Option<StyleReference>,
-) {
+) -> ReadFill {
     if let Some(props) = props {
-        if doc.child(props, A, "noFill").is_some() {
-            return (None, None, None);
+        if let Some(found) = explicit_fill(doc, props, area, None, warnings) {
+            return found;
         }
-        if let Some(solid) = doc.child(props, A, "solidFill") {
-            return (DrawColor::read(doc, solid, warnings), None, None);
-        }
-        if let Some(grad_node) = doc.child(props, A, "gradFill") {
-            if area {
-                let mut grad_warnings = Warnings::new();
-                if let Some(gradient) =
-                    ShapeFillGradient::read_shape(doc, grad_node, &mut grad_warnings)
-                {
-                    warnings.extend(grad_warnings, std::convert::identity);
-                    return (gradient.first_color(), Some(gradient), None);
-                }
-                warnings.push(Warning::FeatureNotSupported {
-                    feature: Feature::GradientFill,
-                });
-            }
-            let stop = doc
-                .child(grad_node, A, "gsLst")
-                .and_then(|list| doc.child(list, A, "gs"))
-                .unwrap_or(grad_node);
-            return (DrawColor::read(doc, stop, warnings), None, None);
-        }
-        if let Some((_, feature)) = other_fill(doc, props) {
-            if let Some(feature) = feature.filter(|_| area) {
-                warnings.push(Warning::FeatureNotSupported { feature });
-            }
-            return (None, None, None);
+        if doc.child(props, A, "grpFill").is_some() {
+            return resolve_group_fill_element(doc, area, group_fill, warnings);
         }
     }
     let Some((index, node)) = reference.filter(|(index, _)| *index > 0) else {
-        return (None, None, None);
+        return (None, None, None, None);
     };
     let style = area.then_some(StyleReference::Fill(index));
-    (DrawColor::read(doc, node, warnings), None, style)
+    (DrawColor::read(doc, node, warnings), None, None, style)
+}
+
+/// Resolves `<a:grpFill/>` against the enclosing group's [`GroupFill`], or warns
+/// [`Feature::GroupFill`] when used outside a group.
+fn resolve_group_fill_element(
+    doc: &Document,
+    area: bool,
+    group_fill: Option<GroupFill>,
+    warnings: &mut Warnings<Warning>,
+) -> ReadFill {
+    let Some(group_fill) = group_fill else {
+        if area {
+            warnings.push(Warning::FeatureNotSupported {
+                feature: Feature::GroupFill,
+            });
+        }
+        return (None, None, None, None);
+    };
+    let Some(group_props) = group_fill.props else {
+        return (None, None, None, None);
+    };
+    explicit_fill(doc, group_props, area, Some(group_fill.frame), warnings)
+        .unwrap_or((None, None, None, None))
 }
 
 /// The element that holds the color of a solid fill directly inside `node`, or of the first

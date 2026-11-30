@@ -91,7 +91,7 @@ pub(in crate::layout) fn mark(
             followed,
             boxed,
         } => {
-            end_base(shaper, (open, pieces), (stacked, followed, boxed));
+            end_base(shaper, (open, pieces), (stacked, followed, boxed), props);
             if let (Some(scripts), Some(ended)) = (open.last_mut(), ended) {
                 on_bar(pieces, scripts, ended);
             }
@@ -141,30 +141,58 @@ fn after(
 /// Opens the scripts of a base whose end has come, the last of `pieces`, which are `stacked`
 /// and `followed`. A base that may be a box (`boxed`) ends the scripts that its start opened,
 /// whose box then runs to the base's end; a base that ends in delimiters is a box only when its
-/// last glyph, the closing delimiter, draws a grown glyph ([`Shaper::draws_grown_glyph`]).
+/// last glyph, the closing delimiter, draws a grown glyph ([`Shaper::draws_grown_glyph`]). A
+/// base whose last glyph stands on the structure's baseline at another size than the structure's
+/// control size (`props`) is also a box around that glyph.
 fn end_base(
-    shaper: &Shaper,
+    shaper: &mut Shaper,
     (open, pieces): (&mut Vec<OpenScripts>, &[Piece]),
     (stacked, followed, boxed): (bool, bool, bool),
+    props: &RunProps,
 ) {
     let base = ending_glyph(pieces);
     let grown = match base.and_then(|at| pieces.get(at)) {
         Some(Piece::Glyph(glyph)) => shaper.draws_grown_glyph(glyph),
         _ => false,
     };
-    match open.last_mut().filter(|_| boxed) {
-        Some(scripts) => {
-            *scripts = OpenScripts {
-                base_box: scripts
-                    .base_box
-                    .as_ref()
-                    .filter(|(_, delimited)| !delimited || grown)
-                    .map(|(r, delimited)| (r.start..pieces.len(), *delimited)),
-                ..OpenScripts::new(base, stacked, followed)
-            };
-        }
-        None => open.push(OpenScripts::new(base, stacked, followed)),
+    let sized = sized_base_box(shaper, pieces, base, props);
+    if let Some(scripts) = open.last_mut().filter(|_| boxed) {
+        *scripts = OpenScripts {
+            base_box: scripts
+                .base_box
+                .as_ref()
+                .filter(|(_, delimited)| !delimited || grown)
+                .map(|(r, delimited)| (r.start..pieces.len(), *delimited))
+                .or(sized),
+            ..OpenScripts::new(base, stacked, followed)
+        };
+    } else {
+        let mut scripts = OpenScripts::new(base, stacked, followed);
+        scripts.base_box = sized;
+        open.push(scripts);
     }
+}
+
+/// The single-glyph box of a script base's last glyph when it stands on the structure's baseline
+/// at a different size than the structure's control face (`props`).
+fn sized_base_box(
+    shaper: &mut Shaper,
+    pieces: &[Piece],
+    base: Option<usize>,
+    props: &RunProps,
+) -> Option<(Range<usize>, bool)> {
+    let at = base?;
+    let Some(Piece::Glyph(glyph)) = pieces.get(at) else {
+        return None;
+    };
+    let (glyph_rise, glyph_size) = shaper
+        .faces()
+        .get(glyph.face)
+        .map(|face| (face.rise, face.size))?;
+    let ctrl_face = shaper
+        .face(props, true)
+        .and_then(|face| shaper.faces().get(face))?;
+    (glyph_rise == ctrl_face.rise && glyph_size != ctrl_face.size).then_some((at..at + 1, false))
 }
 
 /// Ends the script whose end has come ([`end_script`]), drops the subscript of a base without a

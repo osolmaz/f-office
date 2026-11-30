@@ -1488,12 +1488,21 @@ fn a_space_typed_in_a_math_run_holds_the_line_together_and_keeps_its_glyph() {
         math: Some(true),
         ..text.clone()
     };
-    let (mut prose, mut equation) = (Vec::new(), Vec::new());
+    let normal_math = RunProps {
+        math: Some(false),
+        ..text.clone()
+    };
+    let (mut prose, mut equation, mut normal) = (Vec::new(), Vec::new(), Vec::new());
     shaper.measure(&text, "a b", &mut prose);
     shaper.measure(&math, "a b", &mut equation);
+    shaper.measure(&normal_math, "a b", &mut normal);
     let kinds: Vec<SpaceKind> = equation.iter().map(|g| g.space).collect();
     assert_eq!(
         kinds,
+        [SpaceKind::Free, SpaceKind::Equation, SpaceKind::Free]
+    );
+    assert_eq!(
+        normal.iter().map(|g| g.space).collect::<Vec<_>>(),
         [SpaceKind::Free, SpaceKind::Equation, SpaceKind::Free]
     );
     assert!(crate::lines::is_space(&crate::lines::Piece::Glyph(

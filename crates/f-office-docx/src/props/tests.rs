@@ -1928,18 +1928,25 @@ fn each_enumeration_table_holds_each_name_of_its_type() {
 }
 
 #[test]
-fn text_of_an_equation_joins_other_text_unless_one_asks_for_italic() {
+fn equation_runs_join_only_within_equations_and_unless_one_asks_for_italic() {
     let math = RunProps {
         math: Some(true),
         ..RunProps::default()
     };
+    let normal_math = RunProps {
+        math: Some(false),
+        ..RunProps::default()
+    };
     let plain = RunProps::default();
-    assert!(math.joins(&plain) && plain.joins(&math));
+    assert!(math.joins(&normal_math) && normal_math.joins(&math));
+    assert!(!math.joins(&plain) && !plain.joins(&math));
+    assert!(!normal_math.joins(&plain) && !plain.joins(&normal_math));
     let italic = |props: &RunProps| RunProps {
         italic: Some(true),
         ..props.clone()
     };
-    assert!(!italic(&math).joins(&italic(&plain)));
-    assert!(!italic(&plain).joins(&italic(&math)));
+    assert!(!italic(&math).joins(&italic(&normal_math)));
+    assert!(!italic(&normal_math).joins(&italic(&math)));
     assert!(italic(&math).joins(&italic(&math)));
+    assert!(italic(&normal_math).joins(&italic(&normal_math)));
 }

@@ -1,5 +1,8 @@
 //! `foffice convert`: a PDF file of every page, or a PNG image of each page.
 
+use std::fs::File;
+use std::io::BufWriter;
+
 use f_office::Document;
 use serde_json::json;
 
@@ -7,7 +10,7 @@ use crate::Environment;
 use crate::args::{Cli, ConvertArgs, OutputKind};
 use crate::document::{self, Opened};
 use crate::failure::{ErrorKind, Failure};
-use crate::files::{ReportedFile, Written, prepare_outputs, stem, write_all, write_page_png};
+use crate::files::{ReportedFile, prepare_outputs, stem, write_page_png};
 use crate::output::{Format, Out, escaped, shell_word};
 use crate::pages::{out_of_range, page_span};
 
@@ -44,10 +47,6 @@ pub(crate) fn run(
     let stem = stem(&args.file);
     let reported = match args.to {
         OutputKind::Pdf => {
-            let pdf = document
-                .write_pdf(&fonts)
-                .map_err(|error| Failure::of_document(&args.file, &error, &layered))?;
-            out.warnings(&pdf.warnings);
             let (dir, path) = match &args.out {
                 Some(path) => {
                     let parent = path
@@ -58,11 +57,23 @@ pub(crate) fn run(
                 }
                 None => (args.outdir.clone(), args.outdir.join(format!("{stem}.pdf"))),
             };
-            let files = vec![Written {
-                path: path.clone(),
-                bytes: pdf.value,
-            }];
-            write_all(&files, &dir, args.force)?;
+            prepare_outputs(std::slice::from_ref(&path), &dir, args.force)?;
+            let file = File::create(&path).map_err(|error| {
+                Failure::new(
+                    ErrorKind::OutputUnwritable,
+                    format!("cannot write {}: {error}", path.display()),
+                )
+            })?;
+            let mut writer = BufWriter::new(file);
+            let pdf = match document.write_pdf_to(&fonts, &mut writer) {
+                Ok(warned) => warned,
+                Err(error) => {
+                    drop(writer);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(Failure::of_document(&args.file, &error, &layered));
+                }
+            };
+            out.warnings(&pdf.warnings);
             vec![ReportedFile { path, page: None }]
         }
         OutputKind::Png => write_page_images(&document, &fonts, args, &stem, out)?,

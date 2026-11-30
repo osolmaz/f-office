@@ -83,9 +83,12 @@ pub struct RunProps {
     /// The scripts of an equation that the run of the equation is in, which set its size and
     /// rise in place of `vertical`.
     pub math_script: Option<MathScript>,
-    /// Whether the run is text of an equation: a math run other than normal text (`m:nor`), or
-    /// a character that a structure of an equation draws itself. Such text asks for the upright
-    /// face whatever its italic: the italic of math is the mathematical italic letters.
+    /// Whether the run is text of an equation: `Some(true)` for a math run other than normal text
+    /// (`m:nor`) or a character that a structure draws itself (which asks for the upright face
+    /// whatever its italic, as the italic of math is the mathematical italic letters), and
+    /// `Some(false)` for normal text (`m:nor`) inside an equation (which draws as paragraph text
+    /// while holding its spaces as equation spaces so justification does not stretch or break
+    /// them).
     pub math: Option<bool>,
     /// How far the text is raised (positive) or lowered (negative) from the baseline
     /// (`w:position`, in half-points).
@@ -474,6 +477,20 @@ pub(crate) enum SmallFractions {
     On,
 }
 
+/// Whether an equation is inline or a display (`m:oMathPara`), and whether an enclosing
+/// multi-element delimiter has stepped a display's outermost style down to [`MathStyle::Text`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EquationMode {
+    /// Inline equation (`m:oMath` outside `m:oMathPara`).
+    #[default]
+    Inline,
+    /// Display equation (`m:oMathPara`) in [`MathStyle::Display`].
+    Display,
+    /// Display equation stepped down to [`MathStyle::Text`] while keeping `m:smallFrac=off`
+    /// full-size fraction sizing.
+    DisplayText,
+}
+
 /// The parts of an equation that a run lies in, from the outermost: scripts (`m:sup` and
 /// `m:sub`, also as the limits of `m:nary`) and the parts of stacked fractions, each with the
 /// size of its structure's control properties when they give one, and whether the equation is
@@ -486,7 +503,7 @@ pub struct MathScript {
     /// properties (`m:ctrlPr`) of the equation's outermost structure give, or the paragraph's
     /// size, if known.
     control_sizes: [Option<i64>; crate::params::MATH_SCRIPT_DEPTH],
-    display: bool,
+    mode: EquationMode,
     /// Whether display fractions step down in size like inline fractions (`m:smallFrac`).
     small_frac: SmallFractions,
     large: bool,
@@ -517,7 +534,7 @@ impl MathScript {
     #[must_use]
     pub fn display() -> Self {
         Self {
-            display: true,
+            mode: EquationMode::Display,
             ..Self::default()
         }
     }
@@ -687,7 +704,27 @@ impl MathScript {
     /// Whether the equation is a display (`m:oMathPara`).
     #[must_use]
     pub fn is_display(self) -> bool {
-        self.display
+        !matches!(self.mode, EquationMode::Inline)
+    }
+
+    /// Steps the outermost style of a display equation down to [`MathStyle::Text`] (as inside
+    /// a multi-element delimiter) while keeping [`Self::is_display`] for `m:smallFrac` sizing.
+    #[must_use]
+    pub(crate) const fn in_text_style(mut self) -> Self {
+        if matches!(self.mode, EquationMode::Display) {
+            self.mode = EquationMode::DisplayText;
+        }
+        self
+    }
+
+    /// The outermost style before any step of this script.
+    #[must_use]
+    pub(crate) fn outermost_style(self) -> MathStyle {
+        if matches!(self.mode, EquationMode::Display) {
+            MathStyle::Display
+        } else {
+            MathStyle::Text
+        }
     }
 
     /// Sets whether display fractions step down in size (`m:smallFrac`).
@@ -702,7 +739,7 @@ impl MathScript {
     /// own size; inline or under `m:smallFrac`, every step follows [`MathStyle::inside`].
     #[must_use]
     pub(crate) fn step_style(self, style: MathStyle, step: MathStep) -> MathStyle {
-        if self.display
+        if self.is_display()
             && self.small_frac == SmallFractions::Off
             && matches!(step, MathStep::Numerator | MathStep::Denominator)
         {
@@ -719,13 +756,9 @@ impl MathScript {
     /// style that each step in gives.
     #[must_use]
     pub fn style(self) -> MathStyle {
-        let outermost = if self.display {
-            MathStyle::Display
-        } else {
-            MathStyle::Text
-        };
-        self.steps()
-            .fold(outermost, |style, step| self.step_style(style, step))
+        self.steps().fold(self.outermost_style(), |style, step| {
+            self.step_style(style, step)
+        })
     }
 
     /// The steps from the outermost.
@@ -1004,17 +1037,18 @@ impl RunProps {
     /// Whether the text of a run with the properties `other` is measured as one text with
     /// the text of a run with these, so that their letters join: the properties are the
     /// same, but for the class of the bidi language and the unsupported properties, which change
-    /// no glyph that F-Office draws, for the mark of text of an equation when neither asks
-    /// for italic, as the mark changes only the face of italic text, and for a missing hint
+    /// no glyph that F-Office draws, for the kind of equation text (`Some(true)` vs `Some(false)`)
+    /// when both are inside an equation and neither asks for italic, and for a missing hint
     /// against the default hint, which every face choice reads alike.
     #[must_use]
     pub fn joins(&self, other: &Self) -> bool {
         let italic = |props: &Self| props.italic == Some(true) || props.italic_cs == Some(true);
-        let math = if italic(self) || italic(other) {
-            other.math
-        } else {
-            self.math
-        };
+        let math =
+            if self.math.is_some() == other.math.is_some() && !(italic(self) || italic(other)) {
+                self.math
+            } else {
+                other.math
+            };
         let hint = |props: &Self| props.east_asian_hint.unwrap_or(false);
         let east_asian_hint = if hint(self) == hint(other) {
             self.east_asian_hint
@@ -1079,7 +1113,7 @@ impl RunProps {
         let Some(element) = doc.element(child) else {
             return;
         };
-        let local = element.name.local.as_str();
+        let local = element.name.local;
         if doc.is(child, W, local)
             && let Some((property, shows)) = unsupported_property(reader, child, local)
         {

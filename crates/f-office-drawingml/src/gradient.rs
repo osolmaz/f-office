@@ -2,7 +2,8 @@
 //! F-Office paints as gradient items.
 
 use f_office_paint::{FillRule, GradientItem, GradientStop, PathCommand, Point, Rgb};
-use f_office_units::scale::DRAWING_WHOLE;
+use f_office_units::fixed::{ONE, rounded, sin_cos};
+use f_office_units::scale::{DRAWING_WHOLE, FULL_TURN};
 use f_office_units::{Edges, Length, div_round_i128};
 use f_office_warnings::Warnings;
 use f_office_xml::{Document, NodeId};
@@ -10,7 +11,6 @@ use f_office_xml::{Document, NodeId};
 use crate::color::{
     ColorNames, DrawColor, PlaceholderModifiers, SchemeColors, WORD_2010, percentage,
 };
-use crate::fixed::{ONE, rounded, sin_cos};
 use crate::{A, Warning, attribute_of, integer, integer_of};
 
 mod curve;
@@ -23,9 +23,6 @@ const MOST_STOPS: usize = 256;
 
 /// The fewest stops of a gradient that F-Office paints.
 const FEWEST_STOPS: usize = 2;
-
-/// A full turn in 60,000ths of a degree, the bound of `ST_PositiveFixedAngle`.
-const FULL_TURN: i64 = 21_600_000;
 
 /// The largest size of a component of an axis direction in [`LinearGradient::axis`], so that
 /// its products with lengths and with itself fit in an `i128`.

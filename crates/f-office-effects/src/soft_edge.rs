@@ -125,7 +125,11 @@ fn resample_canvas(
     clippy::cast_sign_loss,
     reason = "channel values are clamped to 0..=255 before casting to u8"
 )]
-fn sample_bilinear(src: &[u8], (src_w, src_h): (usize, usize), (u, v): (f64, f64)) -> [u8; 4] {
+pub(crate) fn sample_bilinear(
+    src: &[u8],
+    (src_w, src_h): (usize, usize),
+    (u, v): (f64, f64),
+) -> [u8; 4] {
     if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
         return [0, 0, 0, 0];
     }

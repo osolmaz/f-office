@@ -15,8 +15,8 @@ use f_office_drawingml::{Feature as DrawingMlFeature, Warning as DrawingMlWarnin
 use f_office_effects::{MaskFormat, MaskSource};
 use f_office_emf::{Drawing, FontHeight, Frame, Horizontal, Text, Vertical};
 use f_office_paint::{
-    Clip, Glyph as PaintGlyph, GlyphRun, Group, GroupClip, GroupPlaces, ImageFormat, Item, Opacity,
-    PathItem, Rect, Rgb, Turn,
+    Clip, FillRule, Glyph as PaintGlyph, GlyphRun, Group, GroupClip, GroupPlaces, ImageFormat,
+    Item, Opacity, PathCommand, PathItem, Point, Rect, Rgb, Turn,
 };
 use f_office_units::{Edges, Length};
 
@@ -48,6 +48,7 @@ impl Layout<'_> {
         let line = self.picture_line(picture, x, top);
         let mut items = self.picture_shadow(picture, (x, top), line.as_ref());
         items.extend(self.picture_glow(picture, (x, top), line.as_ref()));
+        items.extend(self.picture_reflection(picture, (x, top)));
         let (image, baked_line) = if let Some(soft_edge) = picture.soft_edge.as_deref() {
             if let Some(feathered) = self.picture_soft_edge(picture, (x, top), soft_edge.radius) {
                 (vec![feathered], true)
@@ -107,9 +108,10 @@ impl Layout<'_> {
             Some((on_white(rgb, alpha), width))
         });
         let clip = picture_clip_path(&picture.geometry, shown);
+        let bytes = image.load_bytes()?;
         super::shadow::soft_edge_picture(super::shadow::SoftEdgePlacement {
             format,
-            data: &image.data,
+            data: &bytes,
             shown,
             crop: picture.crop,
             border,
@@ -214,6 +216,53 @@ impl Layout<'_> {
         })
     }
 
+    /// The effect picture of a picture's own reflection (`a:reflection`) where the target draws
+    /// picture effects ([`decisions::picture_shadow`]). Metafile, turned, or out-of-range pictures
+    /// are left out with a warning.
+    fn picture_reflection(
+        &mut self,
+        picture: &Picture,
+        (x, top): (Length, Length),
+    ) -> Option<Item> {
+        let reflection = picture.reflection.as_deref()?;
+        let cast = decisions::picture_shadow(&self.context.quirks, || {
+            let image = picture.image.as_ref()?;
+            let format = mask_format(image.format)?;
+            let shown = picture.shown(x, top)?;
+            let border = decisions::picture_line(&self.context.quirks, || {
+                let (rgb, alpha, width) = picture
+                    .line
+                    .as_ref()?
+                    .resolve(&self.shaper.theme().shapes)?;
+                Some((on_white(rgb, alpha), width))
+            });
+            let clip = picture_clip_path(&picture.geometry, shown);
+            let bytes = image.load_bytes()?;
+            super::shadow::picture_reflection_item(super::shadow::PictureReflectionPlacement {
+                format,
+                data: &bytes,
+                shown,
+                crop: picture.crop,
+                border,
+                clip,
+                opacity: picture.opacity,
+                color: picture.color.clone(),
+                turn: picture.turn,
+                reflection: reflection.reflection,
+            })
+        })
+        .flatten();
+        if cast.is_none() {
+            self.output.warnings.push(crate::Warning::DrawingMl {
+                part: reflection.part.clone(),
+                warning: DrawingMlWarning::FeatureNotSupported {
+                    feature: DrawingMlFeature::Reflection,
+                },
+            });
+        }
+        cast
+    }
+
     /// The line around a picture where the target draws it, turned with the picture
     /// ([`Picture::turned_line`]). Like a shape's line, a white line is drawn as any other
     /// color, and a color that lets the page show through is mixed with white.
@@ -258,10 +307,11 @@ impl Layout<'_> {
                 };
                 // The reader keeps the warnings of each picture's records once
                 // (`warnings::of_metafile`), so each placement drops its own.
+                let bytes = image.load_bytes()?;
                 let played = if image.format == ImageFormat::Wmf {
-                    f_office_emf::play_wmf(&image.data, frame)
+                    f_office_emf::play_wmf(&bytes, frame)
                 } else {
-                    f_office_emf::play(&image.data, frame)
+                    f_office_emf::play(&bytes, frame)
                 };
                 played.map(|played| played.value)
             });
@@ -281,22 +331,24 @@ impl Layout<'_> {
 
     /// The items of a metafile's drawings, a clip of its records as a group with that clip.
     fn metafile_items(&mut self, drawings: Vec<Drawing>) -> Vec<Item> {
-        drawings
-            .into_iter()
-            .filter_map(|drawing| match drawing {
-                Drawing::Item(item) => Some(item),
-                Drawing::Text(text) => self.metafile_text(&text),
-                Drawing::Clipped(clipped) => Some(Item::Group(Group {
+        let mut items = Vec::with_capacity(drawings.len());
+        for drawing in drawings {
+            match drawing {
+                Drawing::Item(item) => items.push(item),
+                Drawing::Text(text) => items.extend(self.metafile_text(&text)),
+                Drawing::Clipped(clipped) => items.push(Item::Group(Group {
                     items: self.metafile_items(clipped.drawings),
                     clip: Some(clipped.clip),
                     places: GroupPlaces::Own,
                 })),
-            })
-            .collect()
+            }
+        }
+        items
     }
 
-    /// The glyph run of a line of metafile text, or `None` when no face has its glyphs.
-    fn metafile_text(&mut self, text: &Text) -> Option<Item> {
+    /// The items of a line of metafile text: optional opaque background box, glyph run, and
+    /// optional strikeout line; empty when no face has its glyphs.
+    fn metafile_text(&mut self, text: &Text) -> Vec<Item> {
         let bold = text.weight >= BOLD_WEIGHT;
         let family = self.metafile_family(text, bold);
         let props = RunProps {
@@ -307,8 +359,12 @@ impl Layout<'_> {
             size: Some(1),
             ..RunProps::default()
         };
-        let face = self.shaper.line_face(&props)?;
-        let found = *self.shaper.faces().get(face)?;
+        let Some(face) = self.shaper.line_face(&props) else {
+            return Vec::new();
+        };
+        let Some(&found) = self.shaper.faces().get(face) else {
+            return Vec::new();
+        };
         let metrics = found.metrics;
         let per_em = i64::from(metrics.units_per_em.max(1));
         let (ascent, descent) = (i64::from(metrics.hhea_ascender), i64::from(metrics.descent));
@@ -331,6 +387,60 @@ impl Layout<'_> {
             }
             Vertical::Bottom => text.y - scaled(descent),
         };
+        let (start, total, placed) =
+            self.place_metafile_glyphs(text, face, found.font, baseline, |font_units| {
+                f_office_units::div_round(font_units * em, per_em)
+            });
+        let Some(placed) = placed else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let origin = (text.x, text.y);
+        if let Some(bg) = text.background
+            && total > 0
+        {
+            out.push(turned_box(
+                text.turn,
+                origin,
+                (start, baseline - scaled(ascent)),
+                (start + total, baseline + scaled(descent)),
+                bg,
+            ));
+        }
+        out.push(Item::Glyphs(GlyphRun {
+            font: found.font,
+            size: Length::from_units(em),
+            color: text.color,
+            text: text.text.clone(),
+            glyphs: placed,
+            outline: None,
+            filled: true,
+            effect: false,
+            turn: text.turn,
+        }));
+        if text.strikeout && total > 0 {
+            let top = baseline - scaled(i64::from(metrics.strikeout_position));
+            let thick = scaled(i64::from(metrics.strikeout_thickness)).max(1);
+            out.push(turned_box(
+                text.turn,
+                origin,
+                (start, top),
+                (start + total, top + thick),
+                text.color,
+            ));
+        }
+        out
+    }
+
+    /// Places the glyphs of a metafile text line, returning `(start_x, total_width, glyphs)`.
+    fn place_metafile_glyphs(
+        &mut self,
+        text: &Text,
+        face: FaceIndex,
+        font: f_office_fonts::FontId,
+        baseline: i64,
+        scaled: impl Fn(i64) -> i64,
+    ) -> (i64, i64, Option<Vec<PaintGlyph>>) {
         let chars: Vec<(usize, char)> = text.text.char_indices().collect();
         let glyphs: Vec<(u32, i64)> = chars
             .iter()
@@ -339,7 +449,7 @@ impl Layout<'_> {
                 let id = self.shaper.glyph(face, *ch).map_or(0, |g| g.id);
                 let own = self
                     .shaper
-                    .font_advance(found.font, id)
+                    .font_advance(font, id)
                     .map_or(0, |advance| scaled(i64::from(advance)));
                 let advance = text
                     .advances
@@ -356,30 +466,23 @@ impl Layout<'_> {
             Horizontal::Right => text.x - total,
         };
         let mut x = start;
-        let mut placed = Vec::new();
+        let mut placed = Vec::with_capacity(chars.len());
         for ((id, advance), (index, ch)) in glyphs.iter().zip(&chars) {
             let end = index + ch.len_utf8();
             let (x_turned, y_turned) = turned(text.turn, (text.x, text.y), (x, baseline));
+            let (Ok(text_start), Ok(text_end)) = (u32::try_from(*index), u32::try_from(end)) else {
+                return (start, total, None);
+            };
             placed.push(PaintGlyph {
                 id: *id,
                 x: Length::from_units(x_turned),
                 y: Length::from_units(y_turned),
-                text_start: u32::try_from(*index).ok()?,
-                text_end: u32::try_from(end).ok()?,
+                text_start,
+                text_end,
             });
             x += advance;
         }
-        Some(Item::Glyphs(GlyphRun {
-            font: found.font,
-            size: Length::from_units(em),
-            color: text.color,
-            text: text.text.clone(),
-            glyphs: placed,
-            outline: None,
-            filled: true,
-            effect: false,
-            turn: text.turn,
-        }))
+        (start, total, Some(placed))
     }
 
     /// The pixel ascent of the face `face` at the size of a line's font in whole logical units,
@@ -412,6 +515,35 @@ impl Layout<'_> {
             .metafile_face(&own, text.charset, text.pitch_and_family)
             .map_or_else(|| text.face.clone(), |mapped| mapped.as_str().to_owned())
     }
+}
+
+/// A filled axis-aligned or turned box in `color` with level corners `(left, top)` and
+/// `(right, bottom)` rotated about `origin` by `turn`.
+fn turned_box(
+    turn: Option<Turn>,
+    origin: (i64, i64),
+    (left, top): (i64, i64),
+    (right, bottom): (i64, i64),
+    color: Rgb,
+) -> Item {
+    let pt = |x: i64, y: i64| {
+        let (tx, ty) = turned(turn, origin, (x, y));
+        Point {
+            x: Length::from_units(tx),
+            y: Length::from_units(ty),
+        }
+    };
+    Item::Path(PathItem {
+        commands: vec![
+            PathCommand::MoveTo(pt(left, top)),
+            PathCommand::LineTo(pt(right, top)),
+            PathCommand::LineTo(pt(right, bottom)),
+            PathCommand::LineTo(pt(left, bottom)),
+            PathCommand::Close,
+        ],
+        color,
+        fill_rule: FillRule::NonZero,
+    })
 }
 
 /// The point `(x, y)` of a level line, turned by `turn` about the line's reference point
@@ -457,7 +589,14 @@ fn opaque_image_file(image: &f_office_paint::Image) -> bool {
     match image.format {
         ImageFormat::Jpeg => true,
         ImageFormat::Png => {
-            f_office_paint::image_header::png_can_be_clear(&image.data) == Some(false)
+            if let Some(prefix) = image.load_prefix(crate::params::IMAGE_HEADER_PREFIX_BYTES)
+                && let Some(clear) = f_office_paint::image_header::png_can_be_clear(&prefix)
+            {
+                return !clear;
+            }
+            image.load_bytes().is_some_and(|bytes| {
+                f_office_paint::image_header::png_can_be_clear(&bytes) == Some(false)
+            })
         }
         _ => false,
     }
@@ -484,9 +623,10 @@ fn picture_mask_source(picture: &Picture) -> Option<MaskSource> {
         return Some(MaskSource::Opaque);
     }
     let format = mask_format(image.format)?;
+    let bytes = image.load_bytes()?;
     Some(MaskSource::Image {
         format,
-        data: image.data.to_vec(),
+        data: bytes.to_vec(),
     })
 }
 

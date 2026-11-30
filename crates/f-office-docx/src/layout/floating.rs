@@ -1001,6 +1001,9 @@ impl Layout<'_> {
                 });
             }
         }
+        if let Some(reflection) = look.reflection() {
+            drawn.extend(self.shape_reflection(*reflection, &items, &drawing.part));
+        }
         if let (Some(gradient), Some(first)) = (effect_gradient.as_ref(), items.first_mut())
             && let Item::Path(fill_path) = first
             && let Some(picture) = super::shadow::effect_gradient_item(gradient, fill_path)
@@ -1009,6 +1012,28 @@ impl Layout<'_> {
         }
         drawn.extend(items);
         drawn
+    }
+
+    /// Renders a shape's own `a:reflection`, or warns with [`DrawingMlFeature::Reflection`].
+    fn shape_reflection(
+        &mut self,
+        reflection: f_office_drawingml::effect::Reflection,
+        items: &[Item],
+        part: &f_office_warnings::Name,
+    ) -> Option<Item> {
+        let cast = decisions::shape_shadow(&self.context.quirks, || {
+            super::shadow::shape_reflection_item(reflection, items)
+        })
+        .flatten();
+        if cast.is_none() {
+            self.output.warnings.push(crate::Warning::DrawingMl {
+                part: part.clone(),
+                warning: DrawingMlWarning::FeatureNotSupported {
+                    feature: DrawingMlFeature::Reflection,
+                },
+            });
+        }
+        cast
     }
 
     /// The extents around the box of `drawing`, of `size`, that an alignment of it takes: its

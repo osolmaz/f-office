@@ -51,6 +51,31 @@ impl Document {
         in_scope: &[(String, String)],
         limits: &Limits,
     ) -> Result<Fragment, Error> {
+        let fragment = Self::parse_fragment_with_aliases_at(bytes, in_scope, &[], 0, limits)?;
+        if let Some(prefix) = fragment.document.undeclared_prefixes.first() {
+            return Err(Error::UndeclaredPrefix(prefix.clone()));
+        }
+        Ok(fragment)
+    }
+
+    /// Parses `bytes` as a slice of a larger XML part starting at `base_offset`, resolving
+    /// namespace declarations `in_scope` and namespace `aliases`, while recording undeclared
+    /// prefixes on [`Document::undeclared_prefixes`] instead of failing.
+    ///
+    /// Node byte spans returned by [`Document::span`] are shifted by `base_offset` so they match
+    /// exact byte offsets in the enclosing part.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Document::parse_with_aliases`], or [`Error::Syntax`] when
+    /// `in_scope` contains an invalid prefix/URI or `bytes` closes the synthetic container.
+    pub fn parse_fragment_with_aliases_at(
+        bytes: &[u8],
+        in_scope: &[(String, String)],
+        aliases: &[(&str, &str)],
+        base_offset: u64,
+        limits: &Limits,
+    ) -> Result<Fragment, Error> {
         let mut container = format!("<{CONTAINER}");
         for (prefix, uri) in in_scope {
             if prefix != "xml" && prefix != "xmlns" {
@@ -62,17 +87,15 @@ impl Document {
         let mut wrapped = container.into_bytes();
         wrapped.extend_from_slice(bytes);
         wrapped.extend_from_slice(format!("</{CONTAINER}>").as_bytes());
-        let mut builder = Builder::new(*limits, &[]);
+        let mut builder = Builder::new(*limits, aliases);
         builder.offset = offset as u64;
+        builder.base_offset = base_offset;
         let document = builder.run(&wrapped)?;
         let [container] = document.top.as_slice() else {
             return Err(Error::Syntax(
                 "the fragment closes the element that it stands in".to_owned(),
             ));
         };
-        if let Some(prefix) = document.undeclared_prefixes.first() {
-            return Err(Error::UndeclaredPrefix(prefix.clone()));
-        }
         let nodes = document.children(*container).to_vec();
         Ok(Fragment { document, nodes })
     }

@@ -1365,3 +1365,89 @@ fn resolves_shape_and_translucent_effect_gradients() {
         vec![(0, [255, 0, 0, 255]), (1_000_000, [255, 0, 0, 0])]
     );
 }
+
+fn parse_group_fill_pair(group_fill_xml: &str) -> Document {
+    let xml = format!(
+        r#"<root xmlns:a="{A}"><a:grpSpPr>{group_fill_xml}</a:grpSpPr><a:spPr>{RECT}<a:grpFill/></a:spPr></root>"#
+    );
+    Document::parse(xml.as_bytes(), &Limits::default()).unwrap()
+}
+
+#[test]
+fn inherits_solid_and_absent_group_fill() {
+    let pt = |points: i64| Length::from_emus(points * 12_700).unwrap();
+
+    // Solid fill inherited without warning.
+    let doc = parse_group_fill_pair(r#"<a:solidFill><a:srgbClr val="3366CC"/></a:solidFill>"#);
+    let nodes = doc.children(doc.root().unwrap());
+    let mut warnings = Warnings::new();
+    let look = ShapeLook::read_in_group(
+        &doc,
+        (Some(nodes[1]), None),
+        super::GroupFill {
+            props: Some(nodes[0]),
+            frame: Edges::sized(pt(200), pt(50)),
+        },
+        &mut warnings,
+    );
+    assert!(warnings.iter().next().is_none());
+    assert_eq!(
+        look.fill(&ShapeTheme::default()),
+        Some((rgb(0x33, 0x66, 0xCC), Opacity::FULL))
+    );
+
+    // Absent group fill leaves child unfilled without warning; standalone grpFill still warns.
+    let doc = parse_group_fill_pair("");
+    let sp_props = doc.children(doc.root().unwrap())[1];
+    let mut warnings = Warnings::new();
+    let look = ShapeLook::read_in_group(
+        &doc,
+        (Some(sp_props), None),
+        super::GroupFill {
+            props: None,
+            frame: Edges::sized(pt(200), pt(50)),
+        },
+        &mut warnings,
+    );
+    assert!(warnings.iter().next().is_none());
+    assert_eq!(look.fill(&ShapeTheme::default()), None);
+
+    let mut standalone_warnings = Warnings::new();
+    let _ = ShapeLook::read(&doc, (Some(sp_props), None), &mut standalone_warnings);
+    let kinds: Vec<_> = standalone_warnings.iter().map(|(w, _)| w.kind()).collect();
+    assert_eq!(kinds, vec!["drawingml-group-fill-not-supported"]);
+}
+
+#[test]
+fn inherits_group_box_gradient_from_group_fill() {
+    let pt = |points: i64| Length::from_emus(points * 12_700).unwrap();
+    let doc = parse_group_fill_pair(
+        r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0" scaled="0"/></a:gradFill>"#,
+    );
+    let nodes = doc.children(doc.root().unwrap());
+    let mut warnings = Warnings::new();
+    let look = ShapeLook::read_in_group(
+        &doc,
+        (Some(nodes[1]), None),
+        super::GroupFill {
+            props: Some(nodes[0]),
+            frame: Edges {
+                left: -pt(120),
+                top: Length::ZERO,
+                right: pt(80),
+                bottom: pt(50),
+            },
+        },
+        &mut warnings,
+    );
+    assert!(warnings.iter().next().is_none());
+    let child_frame = Edges::placed(pt(180), pt(100), pt(80), pt(50)).unwrap();
+    let items = look
+        .items_with_theme(&ShapeTheme::default(), child_frame, None, None, &[])
+        .unwrap();
+    let Some(Item::Gradient(grad)) = items.first() else {
+        panic!("expected vector gradient item, got {items:?}");
+    };
+    assert_eq!(grad.start.x, pt(60));
+    assert_eq!(grad.end.x, pt(260));
+}

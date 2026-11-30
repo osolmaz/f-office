@@ -208,9 +208,11 @@ fn gives_the_text_of_a_text_record_with_its_font() {
             weight: 700,
             italic: true,
             underline: false,
+            strikeout: false,
             charset: 0,
             pitch_and_family: 0,
             color: Rgb { r: 0, g: 255, b: 0 },
+            background: None,
             x: units(30),
             y: units(80),
             align: TextAlign {

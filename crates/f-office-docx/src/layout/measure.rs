@@ -1168,6 +1168,7 @@ impl Layout<'_> {
                     shadow: None,
                     soft_edge: None,
                     glow: None,
+                    reflection: None,
                     geometry: f_office_drawingml::shape::Geometry::Rect,
                     scale_steps: None,
                     on_device_dots: true,

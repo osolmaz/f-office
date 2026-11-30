@@ -5,13 +5,13 @@
 
 #[cfg(doc)]
 use f_office_drawingml::effect::OuterShadow;
-use f_office_drawingml::effect::{ShadowColor, ShadowOffset};
+use f_office_drawingml::effect::{Reflection as DrawingMlReflection, ShadowColor, ShadowOffset};
 use f_office_drawingml::gradient::{ResolvedEffectGradient, ResolvedEffectGradientKind};
 use f_office_effects::{
-    FillRule as ShadowRule, Gradient as EffectGradient, GradientKind as EffectGradientKind,
-    GradientStop as EffectGradientStop, MaskFormat, MaskSource, Outline, Picture, PictureMask,
-    PixelLength, Place, Reflection as EffectReflection, Scene, Segment, Shadow, Share, SoftEdge,
-    SoftEdgeBorder,
+    ColoredLayer, FillRule as ShadowRule, Gradient as EffectGradient,
+    GradientKind as EffectGradientKind, GradientStop as EffectGradientStop, MaskFormat, MaskSource,
+    Outline, Picture, PictureMask, PixelLength, Place, Reflection as EffectReflection,
+    ReflectionContent, Scene, Segment, Shadow, Share, SoftEdge, SoftEdgeBorder, SurfaceReflection,
 };
 use f_office_paint::{
     FillRule, Image, ImageColor, ImageFormat, ImageItem, InkConversion, Item, Opacity, PathCommand,
@@ -750,6 +750,276 @@ fn soft_edge_clip(
         },
         stroke: PixelLength::ZERO,
     })
+}
+
+/// Inputs to [`picture_reflection_item`]: source raster bytes, picture frame, crop, optional
+/// outside border `(color, width)`, clip outline, color effects, opacity, turn, and reflection.
+pub(super) struct PictureReflectionPlacement<'a> {
+    pub(super) format: MaskFormat,
+    pub(super) data: &'a [u8],
+    pub(super) shown: Edges<Length>,
+    pub(super) crop: Edges<i64>,
+    pub(super) border: Option<(Rgb, Length)>,
+    pub(super) clip: Option<(Vec<PathCommand>, FillRule)>,
+    pub(super) opacity: Opacity,
+    pub(super) color: ImageColor,
+    pub(super) turn: Option<Turn>,
+    pub(super) reflection: DrawingMlReflection,
+}
+
+struct SurfaceReflectionFrame {
+    refl_box: Edges<Length>,
+    padded: Edges<Length>,
+    size: (u32, u32),
+    inch_units: i64,
+}
+
+/// Computes the reflected content box, blur-padded frame, pixel size, and inch scale for a
+/// downward reflection of an object whose outer box is `outer`.
+fn surface_reflection_frame(
+    outer: Edges<Length>,
+    reflection: DrawingMlReflection,
+) -> Option<SurfaceReflectionFrame> {
+    let (w, h) = (outer.width(), outer.height());
+    if w <= Length::ZERO || h <= Length::ZERO {
+        return None;
+    }
+    let refl_top = outer.bottom.checked_add(reflection.distance)?;
+    let refl_box = Edges::placed(outer.left, refl_top, w, h)?;
+    let pad = reflection.blur.max(Length::ZERO);
+    let padded = Edges {
+        left: refl_box.left.checked_sub(pad)?,
+        top: refl_box.top.checked_sub(pad)?,
+        right: refl_box.right.checked_add(pad)?,
+        bottom: refl_box.bottom.checked_add(pad)?,
+    };
+    let parts = blur_parts(pad);
+    let (w_px, h_px) = (
+        effect_pixels(padded.width(), parts)?,
+        effect_pixels(padded.height(), parts)?,
+    );
+    let bytes_per_pixel = u64::from(u32::BITS / u8::BITS);
+    let bytes = u64::from(w_px)
+        .checked_mul(u64::from(h_px))?
+        .checked_mul(bytes_per_pixel)?;
+    if bytes > f_office_paint::MAX_DECODED_BYTES {
+        return None;
+    }
+    let inch_units = Length::UNITS_PER_INCH.checked_mul(i64::try_from(parts).ok()?)?;
+    Some(SurfaceReflectionFrame {
+        refl_box,
+        padded,
+        size: (w_px, h_px),
+        inch_units,
+    })
+}
+
+/// Computes `(fade_start_y, fade_end_y, start_opacity, end_opacity)` in effect-picture pixels.
+fn surface_reflection_fade(
+    frame: &SurfaceReflectionFrame,
+    reflection: DrawingMlReflection,
+) -> Option<(PixelLength, PixelLength, Share, Share)> {
+    let h = frame.refl_box.height();
+    let fade_y = |pos: i64| {
+        let units = i64::try_from(div_round_i128(
+            i128::from(h.units()) * i128::from(pos),
+            i128::from(DRAWING_WHOLE),
+        ))
+        .ok()?;
+        let y = frame.refl_box.top.checked_add(Length::from_units(units))?;
+        axis_pixel(y, frame.padded.top, frame.padded.height(), frame.size.1)
+    };
+    Some((
+        fade_y(reflection.start_pos)?,
+        fade_y(reflection.end_pos)?,
+        Share::ratio(reflection.start_alpha, DRAWING_WHOLE)?,
+        Share::ratio(reflection.end_alpha, DRAWING_WHOLE)?,
+    ))
+}
+
+/// Mirrors `command` vertically across the reflection axis so `outer_bottom` maps to `refl_top`.
+fn mirror_command_y(command: PathCommand, axis_sum: Length) -> Option<PathCommand> {
+    let flip = |p: Point| {
+        Some(Point {
+            x: p.x,
+            y: axis_sum.checked_sub(p.y)?,
+        })
+    };
+    Some(match command {
+        PathCommand::MoveTo(p) => PathCommand::MoveTo(flip(p)?),
+        PathCommand::LineTo(p) => PathCommand::LineTo(flip(p)?),
+        PathCommand::QuadTo(c, p) => PathCommand::QuadTo(flip(c)?, flip(p)?),
+        PathCommand::CubicTo(a, b, p) => PathCommand::CubicTo(flip(a)?, flip(b)?, flip(p)?),
+        PathCommand::Close => PathCommand::Close,
+    })
+}
+
+/// Builds the mirrored clip [`Outline`] of a shaped picture inside `frame`.
+fn mirrored_picture_clip(
+    clip: (Vec<PathCommand>, FillRule),
+    outer_bottom: Length,
+    frame: &SurfaceReflectionFrame,
+) -> Option<Outline> {
+    let axis_sum = frame.refl_box.top.checked_add(outer_bottom)?;
+    let mirrored: Vec<PathCommand> = clip
+        .0
+        .into_iter()
+        .map(|command| mirror_command_y(command, axis_sum))
+        .collect::<Option<_>>()?;
+    soft_edge_clip(&mirrored, clip.1, frame.padded, frame.size)
+}
+
+/// Builds the [`ReflectionContent::Picture`] payload for `spec` inside `frame`.
+fn picture_reflection_content(
+    spec: &PictureReflectionPlacement<'_>,
+    outer_bottom: Length,
+    bw: Length,
+    frame: &SurfaceReflectionFrame,
+    clip: Option<(Vec<PathCommand>, FillRule)>,
+) -> Option<ReflectionContent> {
+    let crop = soft_edge_crop(spec.crop)?;
+    let border = match spec.border {
+        Some((rgb, _)) => Some(SoftEdgeBorder {
+            width: to_pixel_length(bw, frame.inch_units)?,
+            color: [rgb.r, rgb.g, rgb.b],
+        }),
+        None => None,
+    };
+    let clip = match clip {
+        Some(shape) => Some(mirrored_picture_clip(shape, outer_bottom, frame)?),
+        None => None,
+    };
+    let (w_px, h_px) = frame.size;
+    let (refl_box, padded) = (frame.refl_box, frame.padded);
+    Some(ReflectionContent::Picture {
+        format: spec.format,
+        data: spec.data.to_vec(),
+        crop,
+        border,
+        clip,
+        pad_x: axis_pixel(refl_box.left, padded.left, padded.width(), w_px)?,
+        pad_y: axis_pixel(refl_box.top, padded.top, padded.height(), h_px)?,
+        content_width: axis_pixel(refl_box.right, refl_box.left, padded.width(), w_px)?,
+        content_height: axis_pixel(refl_box.bottom, refl_box.top, padded.height(), h_px)?,
+    })
+}
+
+/// One effect picture ([`Scene::SurfaceReflection`]) for an upright raster picture with
+/// `a:reflection`, placed below the picture's outer bottom edge.
+pub(super) fn picture_reflection_item(mut spec: PictureReflectionPlacement<'_>) -> Option<Item> {
+    if spec.turn.is_some() {
+        return None;
+    }
+    let bw = spec
+        .border
+        .map_or(Length::ZERO, |(_, w)| w.max(Length::ZERO));
+    let outer = Edges {
+        left: spec.shown.left.checked_sub(bw)?,
+        top: spec.shown.top.checked_sub(bw)?,
+        right: spec.shown.right.checked_add(bw)?,
+        bottom: spec.shown.bottom.checked_add(bw)?,
+    };
+    let frame = surface_reflection_frame(outer, spec.reflection)?;
+    let (fade_start_y, fade_end_y, start_opacity, end_opacity) =
+        surface_reflection_fade(&frame, spec.reflection)?;
+    let clip = spec.clip.take();
+    let content = picture_reflection_content(&spec, outer.bottom, bw, &frame, clip)?;
+    let picture = Picture {
+        width: frame.size.0,
+        height: frame.size.1,
+        scene: Scene::SurfaceReflection(SurfaceReflection {
+            content,
+            blur: blur_sigma(spec.reflection.blur, frame.inch_units)?,
+            fade_start_y,
+            fade_end_y,
+            start_opacity,
+            end_opacity,
+        }),
+    };
+    Some(Item::Image(ImageItem {
+        x: frame.padded.left,
+        y: frame.padded.top,
+        width: frame.padded.width(),
+        height: frame.padded.height(),
+        clip: None,
+        turn: None,
+        image: Image {
+            format: ImageFormat::EffectPicture,
+            data: picture.encode().into(),
+            opacity: spec.opacity,
+            color: spec.color,
+            inks: InkConversion::EmbeddedProfile,
+        },
+    }))
+}
+
+/// Converts a solid-colored shape item (`Path` or `Rect`) into its outline and RGB color.
+fn colored_filled(item: &Item) -> Option<(Filled, Rgb)> {
+    match item {
+        Item::Path(path) => Some(((path.commands.clone(), path.fill_rule), path.color)),
+        Item::Rect(rect) => Some((filled(item)?, rect.color)),
+        Item::Gradient(_) | Item::Glyphs(_) | Item::Image(_) | Item::Group(_) => None,
+    }
+}
+
+/// One effect picture ([`Scene::SurfaceReflection`]) for a solid-colored shape with
+/// `a:reflection`, placed below the shape's outer bottom edge.
+pub(super) fn shape_reflection_item(
+    reflection: DrawingMlReflection,
+    items: &[Item],
+) -> Option<Item> {
+    if items.is_empty() {
+        return None;
+    }
+    let colored: Vec<(Filled, Rgb)> = items
+        .iter()
+        .map(colored_filled)
+        .collect::<Option<Vec<_>>>()?;
+    let outlines: Vec<Filled> = colored.iter().map(|(f, _)| f.clone()).collect();
+    let outer = bounds(&outlines)?;
+    let frame = surface_reflection_frame(outer, reflection)?;
+    let (fade_start_y, fade_end_y, start_opacity, end_opacity) =
+        surface_reflection_fade(&frame, reflection)?;
+    let axis_sum = frame.refl_box.top.checked_add(outer.bottom)?;
+    let (w_px, h_px) = frame.size;
+    let place = |pt: Point| {
+        Some(Place {
+            x: axis_pixel(pt.x, frame.padded.left, frame.padded.width(), w_px)?,
+            y: axis_pixel(pt.y, frame.padded.top, frame.padded.height(), h_px)?,
+        })
+    };
+    let mut layers = Vec::with_capacity(colored.len());
+    for ((commands, rule), color) in colored {
+        let mirrored: Vec<PathCommand> = commands
+            .into_iter()
+            .map(|c| mirror_command_y(c, axis_sum))
+            .collect::<Option<_>>()?;
+        layers.push(ColoredLayer {
+            outline: Outline {
+                segments: segments(&mirrored, &place)?,
+                rule: match rule {
+                    FillRule::NonZero => ShadowRule::NonZero,
+                    FillRule::EvenOdd => ShadowRule::EvenOdd,
+                },
+                stroke: PixelLength::ZERO,
+            },
+            color: [color.r, color.g, color.b],
+            opacity: Share::ratio(DRAWING_WHOLE, DRAWING_WHOLE)?,
+        });
+    }
+    let picture = Picture {
+        width: w_px,
+        height: h_px,
+        scene: Scene::SurfaceReflection(SurfaceReflection {
+            content: ReflectionContent::Layers(layers),
+            blur: blur_sigma(reflection.blur, frame.inch_units)?,
+            fade_start_y,
+            fade_end_y,
+            start_opacity,
+            end_opacity,
+        }),
+    };
+    Some(effect_image_item(frame.padded, &picture))
 }
 
 /// One effect picture ([`Scene::Shadow`]) of `outlines` (each with its fill rule and stroke

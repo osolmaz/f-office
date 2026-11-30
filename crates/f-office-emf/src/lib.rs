@@ -96,6 +96,8 @@ pub struct Text {
     pub italic: bool,
     /// Whether the text is underlined.
     pub underline: bool,
+    /// Whether the text is struck through (`lfStrikeOut`).
+    pub strikeout: bool,
     /// The character set of the font (`lfCharSet`), as the record writes it.
     pub charset: u8,
     /// The pitch and family of the font (`lfPitchAndFamily`): the pitch in its low two bits
@@ -103,6 +105,8 @@ pub struct Text {
     pub pitch_and_family: u8,
     /// The color of the text.
     pub color: Rgb,
+    /// The background color to fill behind the text when `SetBkMode(OPAQUE)` is active.
+    pub background: Option<Rgb>,
     /// The reference point of the text.
     pub x: i64,
     /// The reference point of the text.

@@ -39,6 +39,7 @@ mod decode;
 #[cfg(feature = "files")]
 pub mod files;
 pub mod image_header;
+mod image_store;
 mod page_sizes;
 pub mod paper_forms;
 mod sink;
@@ -47,6 +48,10 @@ pub mod stroke;
 pub mod testing;
 
 pub use color_effect::{ColorEffect, ImageColor};
+pub use image_store::{
+    DEFAULT_IMAGE_BYTES_CACHE, ImageData, ImageId, ImageKey, ImageLoader, ImageRef, LruBytesCache,
+    next_store_id,
+};
 
 #[cfg(feature = "decode")]
 pub use decode::{converts_inks, decode, decode_file, without_profile};
@@ -923,13 +928,14 @@ pub struct Clip {
     pub height: Length,
 }
 
-/// The encoded bytes of an image file with their format. A clone shares the bytes.
+/// The encoded payload of an image file with its format. A clone shares inline bytes or copies
+/// only the lightweight lazy [`ImageRef`] handle.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Image {
     /// The format of the bytes.
     pub format: ImageFormat,
-    /// The bytes of the image file.
-    pub data: Arc<[u8]>,
+    /// Inline shared bytes or a lazy [`ImageRef`] handle loaded on demand.
+    pub data: ImageData,
     /// Multiplier of the file's alpha; [`Opacity::FULL`] preserves the file's alpha.
     pub opacity: Opacity,
     /// Color conversion applied to decoded straight RGB, before alpha compositing.
@@ -985,11 +991,49 @@ impl Image {
         let data = data.into();
         Self {
             format: ImageFormat::detect(&data),
-            data,
+            data: ImageData::Inline(data),
             opacity: Opacity::FULL,
             color: ImageColor::Original,
             inks: InkConversion::EmbeddedProfile,
         }
+    }
+
+    /// Creates an image backed by a lazy [`ImageRef`] handle with detected `format`.
+    #[must_use]
+    pub const fn from_ref(format: ImageFormat, image_ref: ImageRef) -> Self {
+        Self {
+            format,
+            data: ImageData::Lazy(image_ref),
+            opacity: Opacity::FULL,
+            color: ImageColor::Original,
+            inks: InkConversion::EmbeddedProfile,
+        }
+    }
+
+    /// Loads the complete encoded bytes of this image (zero-copy `Arc::clone` for inline bytes,
+    /// lazy read for [`ImageRef`] handles).
+    #[must_use]
+    pub fn load_bytes(&self) -> Option<Arc<[u8]>> {
+        self.data.bytes()
+    }
+
+    /// Loads the complete encoded bytes together with their effective [`ImageFormat`].
+    #[must_use]
+    pub fn load_bytes_with_format(&self) -> Option<(Arc<[u8]>, ImageFormat)> {
+        self.data.bytes_with_format(self.format)
+    }
+
+    /// Loads up to `max_bytes` leading bytes for header inspection without inflating the full
+    /// image when backed by a lazy loader.
+    #[must_use]
+    pub fn load_prefix(&self, max_bytes: usize) -> Option<Arc<[u8]>> {
+        self.data.prefix(max_bytes)
+    }
+
+    /// Returns a cache key uniquely identifying this image's encoded source.
+    #[must_use]
+    pub fn cache_key(&self) -> ImageKey {
+        self.data.key()
     }
 }
 
@@ -4443,7 +4487,10 @@ mod tests {
         let image = Image::new(vec![0xFF, 0xD8, 0xFF]);
         assert_eq!(image.format, ImageFormat::Jpeg);
         let copy = image.clone();
-        assert!(Arc::ptr_eq(&image.data, &copy.data));
+        assert!(Arc::ptr_eq(
+            image.data.inline_bytes().unwrap(),
+            copy.data.inline_bytes().unwrap()
+        ));
     }
 
     #[test]

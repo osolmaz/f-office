@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 
 use f_office_drawingml::Feature;
 use f_office_drawingml::color::percentage;
-use f_office_drawingml::effect::{Glow, OuterShadow, picture_effects};
+use f_office_drawingml::effect::{Glow, OuterShadow, Reflection, picture_effects};
 use f_office_drawingml::shape::{
     Geometry, PictureLine, picture_clip_path, picture_properties, turned_clockwise,
 };
@@ -64,6 +64,8 @@ pub struct Picture {
     pub soft_edge: Option<Box<PictureSoftEdge>>,
     /// The picture's own glow (`a:glow` of `pic:spPr`) that a layout can draw.
     pub glow: Option<Box<PictureGlow>>,
+    /// The picture's own reflection (`a:reflection` of `pic:spPr`) that a layout can draw.
+    pub reflection: Option<Box<PictureReflection>>,
     /// The outline geometry of the picture (`Geometry::Rect` by default).
     pub geometry: Geometry,
     /// The steps of a whole in which an inline VML picture scales its image's natural size to
@@ -103,6 +105,16 @@ pub struct PictureSoftEdge {
 pub struct PictureGlow {
     /// The glow.
     pub glow: Glow,
+    /// The part that holds the picture.
+    pub part: Name,
+}
+
+/// The reflection of a picture (`a:reflection`), with the part that holds the picture, which a
+/// layout that does not draw the reflection names in its warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureReflection {
+    /// The reflection.
+    pub reflection: Reflection,
     /// The part that holds the picture.
     pub part: Name,
 }
@@ -251,6 +263,12 @@ impl Picture {
                 part: Name::new(reader.part()),
             })
         });
+        let reflection = look.reflection.map(|reflection| {
+            Box::new(PictureReflection {
+                reflection,
+                part: Name::new(reader.part()),
+            })
+        });
         let color = read_picture_color(reader, blip);
         let crop = shares(reader, doc.child(fill, A, "srcRect"));
         // The clip of a cropped picture is upright on the page, which shows a frame turned by
@@ -265,6 +283,7 @@ impl Picture {
             shadow,
             soft_edge,
             glow,
+            reflection,
             geometry: look.geometry,
             opacity: opacity(reader, blip),
             color,
@@ -294,6 +313,43 @@ impl Picture {
         self.turn = (next != identity).then_some(next);
     }
 
+    /// Composes an outer clockwise rotation `rotation` (in 60,000ths of a degree) on the left of
+    /// this picture's own `turn`. Returns `false` when the picture is cropped and the resulting
+    /// turn is not a whole quarter turn (or overflows).
+    pub(crate) fn compose_outer_rotation(&mut self, rotation: i64) -> bool {
+        let Some(outer) = any_turn(rotation, [false, false]) else {
+            return false;
+        };
+        let identity = Turn {
+            xx: Turn::SCALE,
+            yx: 0,
+            xy: 0,
+            yy: Turn::SCALE,
+        };
+        let cur = self.turn.unwrap_or(identity);
+        let entry = |a: i32, b: i32, c: i32, d: i32| {
+            i32::try_from(f_office_units::div_round(
+                i64::from(a) * i64::from(b) + i64::from(c) * i64::from(d),
+                i64::from(Turn::SCALE),
+            ))
+            .ok()
+        };
+        let (Some(xx), Some(yx), Some(xy), Some(yy)) = (
+            entry(outer.xx, cur.xx, outer.xy, cur.yx),
+            entry(outer.yx, cur.xx, outer.yy, cur.yx),
+            entry(outer.xx, cur.xy, outer.xy, cur.yy),
+            entry(outer.yx, cur.xy, outer.yy, cur.yy),
+        ) else {
+            return false;
+        };
+        let next = Turn { xx, yx, xy, yy };
+        if self.crop != Edges::default() && !by_quarters(next) {
+            return false;
+        }
+        self.turn = (next != identity).then_some(next);
+        true
+    }
+
     /// A picture of the image part `embed` in `frame`, the box of the picture in its drawing's
     /// box, with the parts `crop` of the image cut off: opaque, in its colors, upright, and
     /// with no image until the relationships resolve `embed`.
@@ -314,6 +370,7 @@ impl Picture {
             shadow: None,
             soft_edge: None,
             glow: None,
+            reflection: None,
             geometry: Geometry::Rect,
             scale_steps: None,
             on_device_dots: false,
@@ -966,7 +1023,10 @@ mod tests {
             };
             assert_eq!(item.image.color, expected, "{effects}");
             assert_eq!(source.color, ImageColor::Original);
-            assert!(std::sync::Arc::ptr_eq(&source.data, &item.image.data));
+            assert!(std::sync::Arc::ptr_eq(
+                source.data.inline_bytes().unwrap(),
+                item.image.data.inline_bytes().unwrap()
+            ));
 
             let xml = format!(
                 r#"<a:blipFill xmlns:a="{A}" xmlns:r="{R}"><a:blip r:embed="rId1">{effects}</a:blip></a:blipFill>"#
@@ -1009,7 +1069,10 @@ mod tests {
             };
             assert_eq!(item.image.opacity.share(), expected, "{effects}");
             assert_eq!(source.opacity, Opacity::FULL);
-            assert!(std::sync::Arc::ptr_eq(&item.image.data, &source.data));
+            assert!(std::sync::Arc::ptr_eq(
+                item.image.data.inline_bytes().unwrap(),
+                source.data.inline_bytes().unwrap()
+            ));
 
             let xml = format!(
                 r#"<a:blipFill xmlns:a="{A}" xmlns:r="{R}"><a:blip r:embed="rId1">{effects}</a:blip></a:blipFill>"#

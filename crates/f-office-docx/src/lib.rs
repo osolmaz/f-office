@@ -17,6 +17,7 @@ mod enumerations;
 mod floating;
 mod font_choice;
 mod grid;
+mod image_loader;
 mod kinsoku;
 mod layout;
 mod lengths;
@@ -68,13 +69,16 @@ mod tests;
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use f_office_fonts::{
     FamilyName, FontId, Ligature, OutlineError, ShapeFailure, ShapeRequest, ShapedGlyph,
 };
 use f_office_opc::{Package, Relationship};
-use f_office_paint::{DisplayList, Image, InkConversion};
+use f_office_paint::{DisplayList, Image, ImageFormat, InkConversion};
 use f_office_xml::Document;
+
+use crate::image_loader::PackageImageLoader;
 
 use crate::body::{Block, Body, ParagraphIds, References, Sections, read_header_story};
 use crate::layout::{
@@ -668,10 +672,6 @@ fn lay_out(
     let (quirks, device, reader, zone_minutes) = quirks_and_device(profile)?;
     let device = device.with_device_places(options.device_places);
     let main = package.main_document().map_err(Error::Package)?;
-    // The main document part is the only required part: one that does not read stops the
-    // document, and every other part follows the policy of `parts`.
-    let (mut doc, root) = parts::parse_text(package, (Role::Main, &main), reader, &mut warnings)?
-        .ok_or(Error::MissingPart(main.clone()))?;
     let relationships = parts::relationships(package, &main, &mut warnings)?;
     let related =
         |suffix: &str| Relationship::by_type(relationships, suffix).map(|rel| rel.target.clone());
@@ -685,27 +685,31 @@ fn lay_out(
         styles: None,
         small_frac: crate::props::SmallFractions::Off,
     };
-    let (settings, styles, theme, table, numbering) =
-        read_main_parts(package, &related, (&doc, root), &mut reading)?;
-    reading.styles = Some(&styles);
-    reading.small_frac = settings.small_frac;
-    reader.prepare_toc_links(&mut doc, (&main, &paragraph_ids), &styles);
-    let (notes, endnotes) = read_footnotes_and_endnotes(
+    let image_loader = PackageImageLoader::new(package);
+    let LoadedMain {
+        settings,
+        styles,
+        theme,
+        table,
+        numbering,
+        notes,
+        endnotes,
+        comments,
+        mut body,
+    } = read_main_document(
         package,
+        &image_loader,
+        &main,
         &related,
-        (&styles, &theme, &settings),
+        reader,
         &mut reading,
     )?;
-    let body_node = doc.child(root, ns::W, "body").ok_or(Error::NoBody)?;
-    let comments = read_comments(package, &related, (&doc, body_node), &theme, &mut reading)?;
-    let mut body = parts::read_with(&doc, (&main, body_node), &mut reading, |part, node| {
-        Body::read(part, node, (reader, settings.mode_rules))
-    });
-    // Free the main XML tree before reading media, headers/footers, and running layout passes.
-    drop(doc);
+    reading.styles = Some(&styles);
+    reading.small_frac = settings.small_frac;
     body.place_pages(&reader.template_section(), settings.gutter_at_top);
     attach_parts(
         package,
+        &image_loader,
         (&main, relationships),
         &theme,
         &mut [&mut body.blocks],
@@ -716,22 +720,12 @@ fn lay_out(
     let shaper = Shaper::new(fonts, &theme, &table, &shaper_settings);
     let mut stories = StoryParts::new(
         package,
+        &image_loader,
         relationships,
         (reader, &styles, &theme, settings.small_frac),
         &paragraph_ids,
     );
-    let sections = body.sections.try_map(|part| {
-        Ok::<_, Error>(SectionLayout {
-            section: part.section,
-            start: part.start,
-            end: part.end,
-            restarts_numbers: part.restarts_numbers,
-            headers: stories.stories(&part.headers, reading.warnings)?,
-            footers: stories.stories(&part.footers, reading.warnings)?,
-            borders: part.borders,
-            notes: part.notes.over(settings.notes),
-        })
-    })?;
+    let sections = build_sections(&body.sections, &mut stories, &settings, reading.warnings)?;
     warn_of_note_positions(&sections, (&notes, &endnotes), &main, reading.warnings);
     let web_part = related(ns::REL_WEB_SETTINGS);
     let html_divs = web_settings::HtmlDivs::of_part(package, web_part, (&paragraph_ids, reader));
@@ -796,7 +790,7 @@ impl LaidOut {
         let text_blocks = text_blocks::text_blocks(&body.blocks, &lines, (styles, toc));
         let laid_out = Self {
             text_blocks,
-            text_map: TextMap::new(paragraphs, turned),
+            text_map: TextMap::new(paragraphs, &lines, turned),
             list: pass.list,
             lines,
             tables: pass.tables,
@@ -963,10 +957,210 @@ fn layout_passes(
 /// Reads the comments, with the parts of their drawings from the comments part's own
 /// relationships, links their replies, and hides those whose ranges end outside a paragraph of
 /// the body. A target that prints without markup reads no comments.
+/// Parsed document parts returned by [`read_main_document`] after the main XML has been read
+/// and dropped.
+struct LoadedMain {
+    settings: Settings,
+    styles: Styles,
+    theme: Theme,
+    table: FontTable,
+    numbering: Numbering,
+    notes: body::Notes,
+    endnotes: body::Notes,
+    comments: comments::Comments,
+    body: Body,
+}
+
+/// Reads the main document part and its companion parts. When the main XML is UTF-8 and contains
+/// no tracked changes or cross-block features (`commentRange*`, `fldSimple`, `instrText`,
+/// top-level `sdt`/`AlternateContent`), streams `<w:body>` children one block at a time without
+/// constructing a whole-document XML tree; otherwise parses into the compact flat-arena tree.
+fn read_main_document(
+    package: &Package,
+    image_loader: &Arc<PackageImageLoader>,
+    main: &str,
+    related: &dyn Fn(&str) -> Option<String>,
+    reader: ReaderSettings,
+    reading: &mut Reading<'_>,
+) -> Result<LoadedMain, Error> {
+    let main_bytes = package
+        .read_part(main)
+        .map_err(Error::Package)?
+        .ok_or_else(|| Error::MissingPart(main.to_owned()))?;
+    let streamed = f_office_xml::scan_body_children(
+        &main_bytes,
+        &[ns::W, ns::W_STRICT],
+        &package.limits().xml,
+    )
+    .map_err(Error::Xml)?;
+    if let Some(streamed) = streamed
+        && !streamed.has_revisions
+        && !streamed.has_cross_block_features
+    {
+        return read_main_streamed(
+            package,
+            image_loader,
+            (main, &main_bytes, &streamed),
+            related,
+            reader,
+            reading,
+        );
+    }
+    read_main_dom(
+        package,
+        image_loader,
+        (main, &main_bytes),
+        related,
+        reader,
+        reading,
+    )
+}
+
+/// Streams `<w:body>` children one block at a time without constructing a whole-document XML tree.
+fn read_main_streamed(
+    package: &Package,
+    image_loader: &Arc<PackageImageLoader>,
+    (main, main_bytes, streamed): (&str, &[u8], &f_office_xml::StreamedBody),
+    related: &dyn Fn(&str) -> Option<String>,
+    reader: ReaderSettings,
+    reading: &mut Reading<'_>,
+) -> Result<LoadedMain, Error> {
+    let page_color = read_streamed_page_color(main_bytes, streamed, &package.limits().xml);
+    let (settings, styles, theme, table, numbering) =
+        read_main_parts(package, image_loader, related, page_color, reading)?;
+    let (notes, endnotes, comments, body) = {
+        let mut sub = Reading {
+            warnings: reading.warnings,
+            ids: reading.ids,
+            settings: reading.settings,
+            notes: None,
+            colors: reading.colors,
+            styles: Some(&styles),
+            small_frac: settings.small_frac,
+        };
+        let (notes, endnotes) = read_footnotes_and_endnotes(
+            package,
+            image_loader,
+            related,
+            (&styles, &theme, &settings),
+            &mut sub,
+        )?;
+        let comments = read_comments(package, image_loader, related, None, &theme, &mut sub)?;
+        let body = Body::read_streamed(
+            main_bytes,
+            streamed,
+            (main, &package.limits().xml),
+            &mut sub,
+            (reader, settings.mode_rules),
+        )?;
+        (notes, endnotes, comments, body)
+    };
+    Ok(LoadedMain {
+        settings,
+        styles,
+        theme,
+        table,
+        numbering,
+        notes,
+        endnotes,
+        comments,
+        body,
+    })
+}
+
+/// Fallback full-DOM reader for main documents with tracked changes, cross-block features, or
+/// non-UTF-8 encoding.
+fn read_main_dom(
+    package: &Package,
+    image_loader: &Arc<PackageImageLoader>,
+    (main, main_bytes): (&str, &[u8]),
+    related: &dyn Fn(&str) -> Option<String>,
+    reader: ReaderSettings,
+    reading: &mut Reading<'_>,
+) -> Result<LoadedMain, Error> {
+    let (mut doc, root) = parts::parse_text_bytes(
+        package,
+        (Role::Main, main),
+        main_bytes,
+        reader,
+        reading.warnings,
+    )?
+    .ok_or_else(|| Error::MissingPart(main.to_owned()))?;
+    let page_color = props::read_page_color(&doc, root);
+    let (settings, styles, theme, table, numbering) =
+        read_main_parts(package, image_loader, related, page_color, reading)?;
+    let (notes, endnotes, comments, body) = {
+        let mut sub = Reading {
+            warnings: reading.warnings,
+            ids: reading.ids,
+            settings: reading.settings,
+            notes: None,
+            colors: reading.colors,
+            styles: Some(&styles),
+            small_frac: settings.small_frac,
+        };
+        reader.prepare_toc_links(&mut doc, (main, sub.ids), &styles);
+        let (notes, endnotes) = read_footnotes_and_endnotes(
+            package,
+            image_loader,
+            related,
+            (&styles, &theme, &settings),
+            &mut sub,
+        )?;
+        let body_node = doc.child(root, ns::W, "body").ok_or(Error::NoBody)?;
+        let comments = read_comments(
+            package,
+            image_loader,
+            related,
+            Some((&doc, body_node)),
+            &theme,
+            &mut sub,
+        )?;
+        let body = parts::read_with(&doc, (main, body_node), &mut sub, |part, node| {
+            Body::read(part, node, (reader, settings.mode_rules))
+        });
+        (notes, endnotes, comments, body)
+    };
+    drop(doc);
+    Ok(LoadedMain {
+        settings,
+        styles,
+        theme,
+        table,
+        numbering,
+        notes,
+        endnotes,
+        comments,
+        body,
+    })
+}
+
+/// Parses only the `<w:background>` element slice from a streamed main document to read its page
+/// color without constructing a full-document XML tree.
+fn read_streamed_page_color(
+    main_bytes: &[u8],
+    streamed: &f_office_xml::StreamedBody,
+    xml_limits: &f_office_xml::Limits,
+) -> Option<[u8; 3]> {
+    let range = streamed.background.as_ref()?;
+    let slice = main_bytes.get(range.clone())?;
+    let frag = Document::parse_fragment_with_aliases_at(
+        slice,
+        &streamed.doc_in_scope,
+        ns::STRICT_ALIASES,
+        u64::try_from(range.start).unwrap_or(0),
+        xml_limits,
+    )
+    .ok()?;
+    let root = frag.document().root().ok()?;
+    props::read_page_color(frag.document(), root)
+}
+
 fn read_comments(
     package: &Package,
+    image_loader: &Arc<PackageImageLoader>,
     related: &dyn Fn(&str) -> Option<String>,
-    (doc, body): (&Document, f_office_xml::NodeId),
+    body_dom: Option<(&Document, f_office_xml::NodeId)>,
     theme: &Theme,
     reading: &mut Reading<'_>,
 ) -> Result<comments::Comments, Error> {
@@ -990,7 +1184,14 @@ fn read_comments(
             .into_iter()
             .map(|(_, comment)| comment.blocks.as_mut_slice())
             .collect();
-        attach_parts(package, (&target, own), theme, &mut stories, reading);
+        attach_parts(
+            package,
+            image_loader,
+            (&target, own),
+            theme,
+            &mut stories,
+            reading,
+        );
     }
     let parents = parts::read(
         package,
@@ -999,9 +1200,32 @@ fn read_comments(
         |reader, root| comments::read_parents(reader.doc, root),
     )?;
     comments.link_replies(&parents);
-    comments.hide(&comments::marked_outside_paragraphs(doc, body));
-    comments.deleted_cells = comments::holds_deleted_cells(doc, body);
+    if let Some((doc, body)) = body_dom {
+        comments.hide(&comments::marked_outside_paragraphs(doc, body));
+        comments.deleted_cells = comments::holds_deleted_cells(doc, body);
+    }
     Ok(comments)
+}
+
+/// Reads the header and footer stories of each section and attaches section-level note settings.
+fn build_sections(
+    sections: &Sections<crate::body::SectionPart>,
+    stories: &mut StoryParts<'_>,
+    settings: &Settings,
+    warnings: &mut Warnings,
+) -> Result<Sections<SectionLayout>, Error> {
+    sections.try_map(|part| {
+        Ok(SectionLayout {
+            section: part.section,
+            start: part.start,
+            end: part.end,
+            restarts_numbers: part.restarts_numbers,
+            headers: stories.stories(&part.headers, warnings)?,
+            footers: stories.stories(&part.footers, warnings)?,
+            borders: part.borders,
+            notes: part.notes.over(settings.notes),
+        })
+    })
 }
 
 /// Whether a header or footer of any section holds a `STYLEREF` field.
@@ -1071,6 +1295,7 @@ fn mark_buffers(blocks: &mut [Block], settings: ReaderSettings, relationships: &
 /// read once for all the stories of the part.
 fn attach_parts(
     package: &Package,
+    image_loader: &Arc<PackageImageLoader>,
     part: (&str, &[Relationship]),
     theme: &Theme,
     stories: &mut [&mut [Block]],
@@ -1090,19 +1315,20 @@ fn attach_parts(
         }
     }
     let inks = reading.settings.ink_conversion();
-    let mut find = images(package, part, inks, reading.warnings);
+    let mut find = images(package, image_loader, part, inks, reading.warnings);
     for blocks in stories.iter_mut() {
         picture::attach_images(blocks, &mut find);
         body::links::give_addresses(blocks, part.1);
     }
 }
 
-/// Finds the image part that a relationship ID of a part names, and reads each part once, so
-/// that every picture of the part that shows it shares its bytes. The inks of a JPEG file of
-/// four components convert as `inks` says. A picture without its image is left out with a
-/// warning.
+/// Finds the image part that a relationship ID of a part names. Raster formats become lightweight
+/// lazy [`f_office_paint::ImageRef`] handles backed by `image_loader` (reading only a 64-byte
+/// format-sniffing prefix here, with full decompression deferred to header inspection or rendering).
+/// EMF and WMF metafiles are read eagerly because layout plays them directly into vector groups.
 fn images<'a>(
     package: &'a Package,
+    image_loader: &'a Arc<PackageImageLoader>,
     (source, relationships): (&'a str, &'a [Relationship]),
     inks: InkConversion,
     warnings: &'a mut Warnings,
@@ -1120,18 +1346,28 @@ fn images<'a>(
         let image = loaded
             .entry(rel.target.as_str())
             .or_insert_with(|| {
-                let image = package
-                    .read_part(&rel.target)
+                let prefix = package
+                    .read_part_prefix(&rel.target, params::IMAGE_FORMAT_PREFIX_BYTES)
                     .ok()
-                    .flatten()
-                    .map(|data| Image {
+                    .flatten()?;
+                let format = ImageFormat::detect(&prefix);
+                if matches!(format, ImageFormat::Emf | ImageFormat::Wmf) {
+                    let data = package.read_part(&rel.target).ok().flatten()?;
+                    let image = Image {
                         inks,
                         ..Image::new(data)
-                    });
-                if let Some(image) = &image {
-                    warnings::of_metafile(image, &rel.target, warnings);
+                    };
+                    warnings::of_metafile(&image, &rel.target, warnings);
+                    return Some(image);
                 }
-                image
+                let byte_len = package
+                    .part_size(&rel.target)
+                    .unwrap_or_else(|| u64::try_from(prefix.len()).unwrap_or(0));
+                let handle = image_loader.intern(&rel.target, format, byte_len);
+                Some(Image {
+                    inks,
+                    ..Image::from_ref(format, handle)
+                })
             })
             .clone();
         if image.is_none() {
@@ -1268,13 +1504,26 @@ fn related_xml(
 /// footnotes.
 fn read_footnotes_and_endnotes(
     package: &Package,
+    image_loader: &Arc<PackageImageLoader>,
     related: &dyn Fn(&str) -> Option<String>,
     (styles, theme, settings): (&Styles, &Theme, &Settings),
     reading: &mut Reading<'_>,
 ) -> Result<(body::Notes, body::Notes), Error> {
     let parts = (styles, theme);
-    let endnotes = read_notes(package, related(ns::REL_ENDNOTES), parts, reading)?;
-    let notes = read_notes(package, related(ns::REL_FOOTNOTES), parts, reading)?;
+    let endnotes = read_notes(
+        package,
+        image_loader,
+        related(ns::REL_ENDNOTES),
+        parts,
+        reading,
+    )?;
+    let notes = read_notes(
+        package,
+        image_loader,
+        related(ns::REL_FOOTNOTES),
+        parts,
+        reading,
+    )?;
     // The written separator counts only when the settings list it.
     let notes = match settings.footnote_separators {
         styles::NoteSeparators::Listed => notes,
@@ -1311,6 +1560,7 @@ fn read_custom_properties(
 /// relationships.
 fn read_notes(
     package: &Package,
+    image_loader: &Arc<PackageImageLoader>,
     target: Option<String>,
     (styles, theme): (&Styles, &Theme),
     reading: &mut Reading<'_>,
@@ -1328,7 +1578,14 @@ fn read_notes(
         let own = parts::relationships(package, &target, reading.warnings)?;
         let mut stories: Vec<&mut [Block]> =
             notes.by_id.values_mut().map(Vec::as_mut_slice).collect();
-        attach_parts(package, (&target, own), theme, &mut stories, reading);
+        attach_parts(
+            package,
+            image_loader,
+            (&target, own),
+            theme,
+            &mut stories,
+            reading,
+        );
     }
     Ok(notes)
 }
@@ -1337,6 +1594,7 @@ fn read_notes(
 /// name. Each part is read once, and the sections that name it share it.
 struct StoryParts<'p> {
     package: &'p Package,
+    image_loader: &'p Arc<PackageImageLoader>,
     relationships: &'p [Relationship],
     settings: ReaderSettings,
     styles: &'p Styles,
@@ -1351,6 +1609,7 @@ struct StoryParts<'p> {
 impl<'p> StoryParts<'p> {
     fn new(
         package: &'p Package,
+        image_loader: &'p Arc<PackageImageLoader>,
         relationships: &'p [Relationship],
         (settings, styles, theme, small_frac): (
             ReaderSettings,
@@ -1362,6 +1621,7 @@ impl<'p> StoryParts<'p> {
     ) -> Self {
         Self {
             package,
+            image_loader,
             relationships,
             settings,
             styles,
@@ -1431,7 +1691,14 @@ impl<'p> StoryParts<'p> {
             // A story whose relationships do not read shows no pictures, charts or SmartArt.
             let own = parts::relationships(package, target, reading.warnings)?;
             let stories: &mut [&mut [Block]] = &mut [paragraphs];
-            attach_parts(package, (target, own), self.theme, stories, &mut reading);
+            attach_parts(
+                package,
+                self.image_loader,
+                (target, own),
+                self.theme,
+                stories,
+                &mut reading,
+            );
         }
         Ok(story)
     }
@@ -1443,8 +1710,9 @@ impl<'p> StoryParts<'p> {
 /// A package without a numbering part numbers its lists as Word does without one.
 fn read_main_parts(
     package: &Package,
+    image_loader: &Arc<PackageImageLoader>,
     related: &dyn Fn(&str) -> Option<String>,
-    main: (&Document, f_office_xml::NodeId),
+    page_color: Option<[u8; 3]>,
     reading: &mut Reading<'_>,
 ) -> Result<(Settings, Styles, Theme, FontTable, Numbering), Error> {
     let settings_of_reader = reading.settings;
@@ -1458,7 +1726,7 @@ fn read_main_parts(
             settings
         },
     )?;
-    settings.page_color = props::read_page_color(main.0, main.1);
+    settings.page_color = page_color;
     let (styles, theme) = read_styles_and_theme(package, related, &settings, reading)?;
     let table = parts::read(
         package,
@@ -1477,7 +1745,7 @@ fn read_main_parts(
             if numbering.has_picture_embeds() {
                 let rels = parts::relationships(package, &name, reading.warnings)?;
                 let inks = reading.settings.ink_conversion();
-                let mut find = images(package, (&name, rels), inks, reading.warnings);
+                let mut find = images(package, image_loader, (&name, rels), inks, reading.warnings);
                 numbering.attach_images(&mut find);
             }
             numbering

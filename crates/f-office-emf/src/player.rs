@@ -5,16 +5,15 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use f_office_paint::stroke as paint_stroke;
 use f_office_paint::{Clip, FillRule, Image, ImageItem, Item, PathCommand, PathItem, Rgb, Turn};
 use f_office_units::Length;
-use f_office_units::scale::DRAWING_WHOLE;
 
 use crate::character_set::Loss;
 use crate::codes;
 use crate::command::{
-    Bitmap, BoxFill, Brush, Command, Decoded, Draw, Font, GraphicsMode, MixMode, Object, Pen,
-    Raster, Restore, Shape, TextAlignment, TextClip, TextLine, TextUnits, WorldChange,
+    ArcDirection, Bitmap, BkMode, BoxFill, Brush, Command, Decoded, Draw, Font, GraphicsMode,
+    MixMode, Object, Pen, PenStyle, Raster, Restore, Shape, TextAlignment, TextClip, TextLine,
+    TextUnits, WorldChange,
 };
 use crate::geometry::{Part, Point, Rectangle, Size};
 use crate::map::{Affine, Header, Mapping, device_place, units, units_f64};
@@ -22,8 +21,10 @@ use crate::stroke;
 use crate::{Drawing, FontHeight, Frame, RecordType, Text, Warned, Warning, Warnings, dib};
 
 mod clip;
+mod gradient;
 mod objects;
 mod raster;
+mod shapes;
 
 #[cfg(test)]
 pub(crate) use objects::PLACE_STEPS;
@@ -55,12 +56,16 @@ struct Dc {
     text_color: Rgb,
     /// The color that fills the rectangle of an opaque text record.
     background: Rgb,
+    /// Whether text draws its background fill (`TRANSPARENT` or `OPAQUE`).
+    bk_mode: BkMode,
     text_align: TextAlignment,
     fill_rule: FillRule,
     /// Whether the pens and the brushes draw.
     mix: MixMode,
     /// The current position in logical units.
     position: Point,
+    /// The sweep direction of elliptical arcs.
+    arc_direction: ArcDirection,
     /// The clip, or `None` for the default clip, which cuts nothing.
     clip: Option<Rc<clip::Clip>>,
 }
@@ -69,18 +74,17 @@ impl Default for Dc {
     fn default() -> Self {
         Self {
             mapping: Mapping::default(),
-            pen: Pen {
-                color: Some(BLACK),
-                width: None,
-            },
+            pen: Pen::solid(Some(BLACK), None),
             brush: Brush { color: Some(WHITE) },
             font: None,
             text_color: BLACK,
             background: WHITE,
+            bk_mode: BkMode::default(),
             text_align: TextAlignment::default(),
             fill_rule: FillRule::EvenOdd,
             mix: MixMode::Draws,
             position: Point::ORIGIN,
+            arc_direction: ArcDirection::default(),
             clip: None,
         }
     }
@@ -193,19 +197,25 @@ impl Player {
             Command::TextAlign(alignment) => self.dc.text_align = alignment,
             Command::TextColor(color) => self.dc.text_color = color,
             Command::BackgroundColor(color) => self.dc.background = color,
+            Command::BackgroundMode(mode) => self.dc.bk_mode = mode,
             Command::MoveTo(position) => self.dc.position = position,
+            Command::ArcDirection(direction) => self.dc.arc_direction = direction,
             Command::Save => self.save(record),
             Command::Restore(restore) => self.restore(record, Some(restore)),
             Command::ModeNotKept => self.warnings.push(Warning::StateNotHonoured { record }),
             Command::MixMode(mix) => self.dc.mix = mix,
             Command::Object(change) => self.apply_object(record, change)?,
-            Command::Shape(shape) => self.shape(record, shape)?,
+            Command::Shape(shape) => self.shape(shape)?,
             Command::BeginPath => self.path = Some(Vec::new()),
             Command::CloseFigure => self.close_figure(),
             Command::AbortPath => self.path = None,
             Command::DrawPath { fill, stroke } => self.draw_path(fill, stroke)?,
             Command::Clip(change) => self.apply_clip(change)?,
             Command::FillBox { corners, fill } => self.fill_box(corners, fill)?,
+            Command::NoOp => {}
+            Command::GradientFill { vertices, mesh } => {
+                self.gradient_fill(&vertices, &mesh, record)?;
+            }
             Command::Bitmap {
                 corners,
                 bitmap,
@@ -310,22 +320,31 @@ impl Player {
         self.saved.truncate(keep);
     }
 
-    /// Draws a line or a shape of a record of the type `record`; `None` for a place beyond the
-    /// range of a length, which leaves out the shape that holds it (of polygons, that polygon
-    /// and the ones after it), and after the polygons that read of a record that is cut.
-    fn shape(&mut self, record: RecordType, shape: Shape) -> Option<()> {
+    /// Draws a line or a shape; `None` for a place beyond the range of a length, which leaves
+    /// out the shape that holds it (of polygons, that polygon and the ones after it), and after
+    /// the polygons that read of a record that is cut.
+    fn shape(&mut self, shape: Shape) -> Option<()> {
         match shape {
             Shape::LineTo(points) => self.line_to(&points),
+            Shape::Bezier(points) => self.bezier(&points),
             Shape::BezierTo(points) => self.bezier_to(&points),
+            Shape::PolyDraw { points, types } => self.poly_draw(&points, &types),
             Shape::Figures { figures, closed } => self.figures(&figures, closed),
             Shape::Polygons { polygons, cut } => self.polygons(&polygons, cut),
-            Shape::Rectangle { corners, rounded } => {
-                self.figures(&[corners.corners().to_vec()], true)?;
-                // The corners of a rounded rectangle are drawn square.
-                self.as_asked(record, !rounded);
-                Some(())
-            }
+            Shape::RoundRect { corners, ellipse } => self.round_rect(corners, ellipse),
             Shape::Ellipse(corners) => self.ellipse(corners),
+            Shape::Arc {
+                corners,
+                start,
+                end,
+                kind,
+            } => self.arc(corners, start, end, kind),
+            Shape::AngleArc {
+                center,
+                radius,
+                start_deg,
+                sweep_deg,
+            } => self.angle_arc(center, radius, start_deg, sweep_deg),
         }
     }
 
@@ -338,29 +357,6 @@ impl Player {
             .collect();
         if let Some(&last) = points.last() {
             self.dc.position = last;
-        }
-        self.draw_open(through)
-    }
-
-    /// Bézier curves from the current position, three points for each curve. Each curve is
-    /// cut on the page. A control beyond the range of a length leaves out all the curves, with
-    /// `None`, and the current position still moves to the last end.
-    fn bezier_to(&mut self, points: &[Point]) -> Option<()> {
-        let transform = self.transform();
-        let mut through = vec![transform.apply(self.dc.position)];
-        let mut start = self.dc.position;
-        let mut far = false;
-        for [first, second, end] in points.as_chunks::<3>().0 {
-            let controls = [start, *first, *second, *end].map(|p| transform.apply(p));
-            match stroke::cubic(controls) {
-                Some(curve) => through.extend(curve),
-                None => far = true,
-            }
-            start = *end;
-        }
-        self.dc.position = start;
-        if far {
-            return None;
         }
         self.draw_open(through)
     }
@@ -393,19 +389,6 @@ impl Player {
     fn polygons(&mut self, polygons: &[Vec<Point>], cut: bool) -> Option<()> {
         self.figures(polygons, true)?;
         (!cut).then_some(())
-    }
-
-    /// An ellipse in its box in logical units, `EMR_ELLIPSE` or `META_ELLIPSE`: a closed figure
-    /// of four curves, each cut on the page.
-    fn ellipse(&mut self, rect: Rectangle) -> Option<()> {
-        let transform = self.transform();
-        let quarters = ellipse_quarters(rect).map(|quarter| quarter.map(|p| transform.apply(p)));
-        let mut points = vec![quarters[0][0]];
-        for quarter in quarters {
-            points.extend(stroke::cubic(quarter)?);
-        }
-        let closed = true;
-        self.figures_on_page(vec![Figure { points, closed }], closed)
     }
 
     /// Figures in logical units, each closed for a polygon: a part of the open path, or filled
@@ -489,18 +472,23 @@ impl Player {
             return Some(Vec::new());
         };
         let pixel = self.pixel();
-        let width = self.dc.pen.width.map_or(pixel, |width| {
-            let transform = self.transform();
-            width * f64::midpoint(transform.scale_x(), transform.scale_y())
-        });
-        let half = width.max(pixel) / 2.0;
+        let transform = self.transform();
+        let scale = f64::midpoint(transform.scale_x(), transform.scale_y());
+        let width = self.dc.pen.width.map_or(pixel, |width| width * scale);
+        let w = width.max(pixel);
+        let half = w / 2.0;
+        let pattern = dash_pattern(&self.dc.pen.style, w, scale);
         let mut commands = Vec::new();
         for figure in figures {
             let mut points = figure.points.clone();
             if figure.closed {
                 points.extend(figure.points.first().copied());
             }
-            commands.extend(stroke::line(&points, half)?);
+            if let Some(pat) = pattern.as_deref() {
+                commands.extend(stroke::dashed_line(&points, half, pat, self.dc.pen.cap)?);
+            } else {
+                commands.extend(stroke::line(&points, half)?);
+            }
         }
         Some(path_item(commands, color, FillRule::NonZero))
     }
@@ -684,12 +672,6 @@ impl Player {
         match clip {
             TextClip::Whole => self.push(text),
             TextClip::Inside(rectangle) => self.push_in_rectangle(text, rectangle, record)?,
-            TextClip::NotDrawn => {
-                let option = codes::ETO_CLIPPED;
-                self.warnings
-                    .push(Warning::OptionNotHonoured { record, option });
-                self.push(text);
-            }
         }
         Some(())
     }
@@ -764,9 +746,11 @@ impl Player {
             weight: font.weight,
             italic: font.italic,
             underline: font.underline,
+            strikeout: font.strikeout,
             charset: font.charset_value,
             pitch_and_family: font.pitch_and_family,
             color: self.dc.text_color,
+            background: (self.dc.bk_mode == BkMode::Opaque).then_some(self.dc.background),
             x,
             y,
             align: self.dc.text_align.align,
@@ -866,6 +850,19 @@ fn path_item(commands: Vec<PathCommand>, color: Rgb, fill_rule: FillRule) -> Vec
     }]
 }
 
+/// Center-to-center dash pattern in display list units for `style` at stroke width `w` and
+/// logical-to-page `scale` (with round caps, `[2w, 2w]` paints `3w` ink and `1w` gap).
+fn dash_pattern(style: &PenStyle, w: f64, scale: f64) -> Option<Vec<f64>> {
+    match style {
+        PenStyle::Solid => None,
+        PenStyle::Dash => Some(vec![2.0 * w, 2.0 * w]),
+        PenStyle::Dot => Some(vec![0.0, 2.0 * w]),
+        PenStyle::DashDot => Some(vec![2.0 * w, 2.0 * w, 0.0, 2.0 * w]),
+        PenStyle::DashDotDot => Some(vec![2.0 * w, 2.0 * w, 0.0, 2.0 * w, 0.0, 2.0 * w]),
+        PenStyle::UserStyle(entries) => Some(entries.iter().map(|&v| v * scale).collect()),
+    }
+}
+
 /// Whether a command is a raster operation, which joins the run of raster operations.
 const fn raster_command(command: &Command<'_>) -> bool {
     matches!(
@@ -957,32 +954,4 @@ fn page_box(left: f64, top: f64, width: f64, height: f64) -> Option<Clip> {
         width: length(width)?,
         height: length(height)?,
     })
-}
-
-/// The four quarter curves of an ellipse in its box, from its right end down and around.
-fn ellipse_quarters(
-    Rectangle {
-        left,
-        top,
-        right,
-        bottom,
-    }: Rectangle,
-) -> [[Point; 4]; 4] {
-    // The control points of a quarter circle lie this far along its tangents.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "both numbers are far below 2^52"
-    )]
-    let kappa = paint_stroke::KAPPA as f64 / DRAWING_WHOLE as f64;
-    let (cx, cy) = (f64::midpoint(left, right), f64::midpoint(top, bottom));
-    let (rx, ry) = ((right - left) / 2.0, (bottom - top) / 2.0);
-    let (kx, ky) = (rx * kappa, ry * kappa);
-    // Each point by its offset from the center.
-    let at = |dx: f64, dy: f64| Point::new(cx + dx, cy + dy);
-    [
-        [at(rx, 0.0), at(rx, ky), at(kx, ry), at(0.0, ry)],
-        [at(0.0, ry), at(-kx, ry), at(-rx, ky), at(-rx, 0.0)],
-        [at(-rx, 0.0), at(-rx, -ky), at(-kx, -ry), at(0.0, -ry)],
-        [at(0.0, -ry), at(kx, -ry), at(rx, -ky), at(rx, 0.0)],
-    ]
 }

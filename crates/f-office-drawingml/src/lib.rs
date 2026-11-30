@@ -17,7 +17,6 @@ pub mod color;
 pub mod custom;
 mod dash;
 pub mod effect;
-mod fixed;
 pub mod gradient;
 mod guide;
 mod line_end;
@@ -174,7 +173,7 @@ fn case_of<T: Clone>(
 /// The local name of the element `node`, or an empty name.
 fn element_name(doc: &Document, node: NodeId) -> Name {
     doc.element(node)
-        .map_or_default(|element| Name::new(&element.name.local))
+        .map_or_default(|element| Name::new(element.name.local))
 }
 
 /// The DrawingML main namespace.

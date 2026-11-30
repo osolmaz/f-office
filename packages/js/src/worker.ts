@@ -1,4 +1,12 @@
-import { Document, init, Renderer, wasmMemoryBytes } from "./index.js";
+import {
+  createBlobSource,
+  createOpfsSource,
+  Document,
+  init,
+  type OpfsSyncAccessHandle,
+  Renderer,
+  wasmMemoryBytes,
+} from "./index.js";
 import type {
   FontNeed,
   OpenOptions,
@@ -16,8 +24,12 @@ type WorkerPayload =
   | { op: "addFont"; data: Uint8Array }
   | { op: "addArtPictures"; data: Uint8Array }
   | { op: "fontsNeeded"; docx: Uint8Array; target?: TargetId }
+  | { op: "fontsNeededFile"; file: Blob; target?: TargetId }
+  | { op: "fontsNeededOpfs"; path: string; target?: TargetId }
   | { op: "targets" }
   | { op: "openDocx"; docx: Uint8Array; options?: OpenOptions }
+  | { op: "openDocxFile"; file: Blob; options?: OpenOptions }
+  | { op: "openDocxOpfs"; path: string; options?: OpenOptions }
   | { op: "closeDocx"; docId: number }
   | { op: "renderPage"; docId: number; page: number; dpi: number }
   | {
@@ -28,6 +40,7 @@ type WorkerPayload =
       dpi: number;
     }
   | { op: "writePdf"; docId: number }
+  | { op: "writePdfBlob"; docId: number }
   | { op: "textRuns"; docId: number; page: number }
   | { op: "memoryBytes" }
   | { op: "dispose" };
@@ -53,9 +66,17 @@ export interface WorkerRendererClient {
   init(source?: WasmInitSource): Promise<void>;
   targets(): Promise<TargetId[]>;
   fontsNeeded(docx: Uint8Array, target?: TargetId): Promise<FontNeed[]>;
+  /** Lists fonts requested by a `File`/`Blob` using zero-copy `FileReaderSync` slicing. */
+  fontsNeededFile(file: Blob, target?: TargetId): Promise<FontNeed[]>;
+  /** Lists fonts requested by a DOCX file in Origin Private File System (OPFS). */
+  fontsNeededOpfs(path: string, target?: TargetId): Promise<FontNeed[]>;
   addFont(data: Uint8Array): Promise<number>;
   addArtPictures(data: Uint8Array): Promise<number>;
   openDocx(docx: Uint8Array, options?: OpenOptions): Promise<WorkerDocumentInfo>;
+  /** Opens a `File`/`Blob` via `File.slice()` inside the worker without copying bytes into WASM. */
+  openDocxFile(file: Blob, options?: OpenOptions): Promise<WorkerDocumentInfo>;
+  /** Opens a DOCX file from OPFS via `FileSystemSyncAccessHandle` without copying into WASM. */
+  openDocxOpfs(path: string, options?: OpenOptions): Promise<WorkerDocumentInfo>;
   renderPage(docId: number, page: number, dpi: number): Promise<RenderedPageData>;
   renderRegion(
     docId: number,
@@ -64,6 +85,8 @@ export interface WorkerRendererClient {
     dpi: number,
   ): Promise<RenderedPageData>;
   writePdf(docId: number): Promise<Uint8Array>;
+  /** Streams PDF chunks out of WASM directly into a `Blob` without a contiguous WASM buffer. */
+  writePdfBlob(docId: number): Promise<Blob>;
   textRuns(docId: number, page: number): Promise<TextRun[]>;
   memoryBytes(): Promise<number>;
   closeDocx(docId: number): Promise<void>;
@@ -133,6 +156,18 @@ export function createWorkerRenderer(worker: Worker): WorkerRendererClient {
           ? { op: "fontsNeeded", docx }
           : { op: "fontsNeeded", docx, target },
       ),
+    fontsNeededFile: (file, target) =>
+      call<FontNeed[]>(
+        target === undefined
+          ? { op: "fontsNeededFile", file }
+          : { op: "fontsNeededFile", file, target },
+      ),
+    fontsNeededOpfs: (path, target) =>
+      call<FontNeed[]>(
+        target === undefined
+          ? { op: "fontsNeededOpfs", path }
+          : { op: "fontsNeededOpfs", path, target },
+      ),
     addFont: (data) => call<number>({ op: "addFont", data }),
     addArtPictures: (data) => call<number>({ op: "addArtPictures", data }),
     openDocx: (docx, options) =>
@@ -141,11 +176,24 @@ export function createWorkerRenderer(worker: Worker): WorkerRendererClient {
           ? { op: "openDocx", docx }
           : { op: "openDocx", docx, options },
       ),
+    openDocxFile: (file, options) =>
+      call<WorkerDocumentInfo>(
+        options === undefined
+          ? { op: "openDocxFile", file }
+          : { op: "openDocxFile", file, options },
+      ),
+    openDocxOpfs: (path, options) =>
+      call<WorkerDocumentInfo>(
+        options === undefined
+          ? { op: "openDocxOpfs", path }
+          : { op: "openDocxOpfs", path, options },
+      ),
     renderPage: (docId, page, dpi) =>
       call<RenderedPageData>({ op: "renderPage", docId, page, dpi }),
     renderRegion: (docId, page, region, dpi) =>
       call<RenderedPageData>({ op: "renderRegion", docId, page, region, dpi }),
     writePdf: (docId) => call<Uint8Array>({ op: "writePdf", docId }),
+    writePdfBlob: (docId) => call<Blob>({ op: "writePdfBlob", docId }),
     textRuns: (docId, page) => call<TextRun[]>({ op: "textRuns", docId, page }),
     memoryBytes: () => call<number>({ op: "memoryBytes" }),
     closeDocx: (docId) => call<void>({ op: "closeDocx", docId }),
@@ -194,6 +242,8 @@ export function createRecyclableWorkerRenderer(
     },
     targets: () => inner.targets(),
     fontsNeeded: (docx, target) => inner.fontsNeeded(docx, target),
+    fontsNeededFile: (file, target) => inner.fontsNeededFile(file, target),
+    fontsNeededOpfs: (path, target) => inner.fontsNeededOpfs(path, target),
     addFont: (data) => inner.addFont(data),
     addArtPictures: (data) => inner.addArtPictures(data),
     openDocx: async (docx, openOpts) => {
@@ -201,10 +251,21 @@ export function createRecyclableWorkerRenderer(
       openDocs.add(info.id);
       return info;
     },
+    openDocxFile: async (file, openOpts) => {
+      const info = await inner.openDocxFile(file, openOpts);
+      openDocs.add(info.id);
+      return info;
+    },
+    openDocxOpfs: async (path, openOpts) => {
+      const info = await inner.openDocxOpfs(path, openOpts);
+      openDocs.add(info.id);
+      return info;
+    },
     renderPage: (docId, page, dpi) => inner.renderPage(docId, page, dpi),
     renderRegion: (docId, page, region, dpi) =>
       inner.renderRegion(docId, page, region, dpi),
     writePdf: (docId) => inner.writePdf(docId),
+    writePdfBlob: (docId) => inner.writePdfBlob(docId),
     textRuns: (docId, page) => inner.textRuns(docId, page),
     memoryBytes: () => inner.memoryBytes(),
     closeDocx: async (docId) => {
@@ -229,7 +290,40 @@ if (
   const scope = self as unknown as DedicatedWorkerGlobalScope;
   let renderer: Renderer | null = null;
   let nextDocId = 1;
-  const docs = new Map<number, Document>();
+  const docs = new Map<number, { doc: Document; opfsHandle?: OpfsSyncAccessHandle }>();
+
+  const openOpfsSyncHandle = async (path: string): Promise<OpfsSyncAccessHandle> => {
+    const segments = path.split("/").filter((part) => part.length > 0);
+    if (segments.length === 0) {
+      throw new Error("OPFS path must not be empty");
+    }
+    let dir = await navigator.storage.getDirectory();
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      dir = await dir.getDirectoryHandle(segments[i]!);
+    }
+    const fileHandle = (await dir.getFileHandle(
+      segments[segments.length - 1]!,
+    )) as FileSystemFileHandle & {
+      createSyncAccessHandle(): Promise<OpfsSyncAccessHandle>;
+    };
+    return fileHandle.createSyncAccessHandle();
+  };
+
+  const registerDoc = (
+    doc: Document,
+    opfsHandle?: OpfsSyncAccessHandle,
+  ): WorkerDocumentInfo => {
+    const id = nextDocId++;
+    docs.set(id, opfsHandle ? { doc, opfsHandle } : { doc });
+    return {
+      id,
+      pageCount: doc.pageCount(),
+      pageSizes: doc.pageSizes(),
+      outline: doc.outline(),
+      warnings: doc.warnings(),
+      fontNeeds: doc.fontNeeds(),
+    };
+  };
 
   const requireRenderer = (): Renderer => {
     if (renderer === null) {
@@ -239,11 +333,11 @@ if (
   };
 
   const requireDoc = (docId: number): Document => {
-    const doc = docs.get(docId);
-    if (!doc) {
+    const entry = docs.get(docId);
+    if (!entry) {
       throw new Error(`document ${docId} is not open`);
     }
-    return doc;
+    return entry.doc;
   };
 
   scope.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
@@ -263,24 +357,44 @@ if (
         case "fontsNeeded":
           value = Renderer.fontsNeeded(req.docx, req.target);
           break;
+        case "fontsNeededFile":
+          value = Renderer.fontsNeededSource(createBlobSource(req.file), req.target);
+          break;
+        case "fontsNeededOpfs": {
+          const handle = await openOpfsSyncHandle(req.path);
+          try {
+            value = Renderer.fontsNeededSource(createOpfsSource(handle), req.target);
+          } finally {
+            handle.close();
+          }
+          break;
+        }
         case "addFont":
           value = requireRenderer().addFont(req.data);
           break;
         case "addArtPictures":
           value = requireRenderer().addArtPictures(req.data);
           break;
-        case "openDocx": {
-          const doc = requireRenderer().openDocx(req.docx, req.options);
-          const id = nextDocId++;
-          docs.set(id, doc);
-          value = {
-            id,
-            pageCount: doc.pageCount(),
-            pageSizes: doc.pageSizes(),
-            outline: doc.outline(),
-            warnings: doc.warnings(),
-            fontNeeds: doc.fontNeeds(),
-          } satisfies WorkerDocumentInfo;
+        case "openDocx":
+          value = registerDoc(requireRenderer().openDocx(req.docx, req.options));
+          break;
+        case "openDocxFile":
+          value = registerDoc(
+            requireRenderer().openDocxSource(createBlobSource(req.file), req.options),
+          );
+          break;
+        case "openDocxOpfs": {
+          const handle = await openOpfsSyncHandle(req.path);
+          try {
+            const doc = requireRenderer().openDocxSource(
+              createOpfsSource(handle),
+              req.options,
+            );
+            value = registerDoc(doc, handle);
+          } catch (err) {
+            handle.close();
+            throw err;
+          }
           break;
         }
         case "renderPage": {
@@ -328,21 +442,31 @@ if (
           transfer = [pdf.buffer];
           break;
         }
+        case "writePdfBlob": {
+          const chunks: BlobPart[] = [];
+          requireDoc(req.docId).writePdfTo((chunk) => {
+            chunks.push(new Uint8Array(chunk));
+          });
+          value = new Blob(chunks, { type: "application/pdf" });
+          break;
+        }
         case "textRuns":
           value = requireDoc(req.docId).textRuns(req.page);
           break;
         case "closeDocx": {
-          const doc = docs.get(req.docId);
-          if (doc) {
+          const entry = docs.get(req.docId);
+          if (entry) {
             docs.delete(req.docId);
-            doc.free();
+            entry.doc.free();
+            entry.opfsHandle?.close();
           }
           value = undefined;
           break;
         }
         case "dispose":
-          for (const doc of docs.values()) {
-            doc.free();
+          for (const entry of docs.values()) {
+            entry.doc.free();
+            entry.opfsHandle?.close();
           }
           docs.clear();
           if (renderer) {

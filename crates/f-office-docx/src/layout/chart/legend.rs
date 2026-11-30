@@ -52,10 +52,9 @@ impl Keys {
     /// holding each series' marker.
     pub(super) fn of(chart: &Columns) -> Self {
         match &chart.group {
-            ChartGroup::Lines { looks, .. } | ChartGroup::Combo { looks, .. } => {
-                Self::line_keys(looks)
-            }
-            ChartGroup::Scatter { looks, .. } => {
+            ChartGroup::Lines { looks, .. }
+            | ChartGroup::Combo { looks, .. }
+            | ChartGroup::Scatter { looks, .. } => {
                 if looks.iter().all(|look| look.width.is_none()) {
                     Self::Squares
                 } else {
@@ -298,58 +297,108 @@ impl Layout<'_> {
         (kind, side, font_size): (Keys, Length, Length),
         items: &mut Vec<Item>,
     ) -> Option<()> {
+        match kind {
+            Keys::Squares => self.push_square_key(
+                chart,
+                (index, fill),
+                (left, middle),
+                (side, font_size),
+                items,
+            ),
+            Keys::Lines(area) => self.push_line_area_key(
+                chart,
+                (index, fill),
+                (left, middle),
+                (area, side, font_size),
+                items,
+            ),
+        }
+    }
+
+    /// Appends a square-area swatch or marker-only key for legend entry `index`.
+    fn push_square_key(
+        &self,
+        chart: &Columns,
+        (index, fill): (usize, KeyFill<'_>),
+        (left, middle): (Length, Length),
+        (side, font_size): (Length, Length),
+        items: &mut Vec<Item>,
+    ) -> Option<()> {
         let theme = &self.shaper.theme().shapes;
         let top = middle - side.div_toward_zero(2);
-        match kind {
-            Keys::Squares => match &chart.group {
-                ChartGroup::Scatter { looks, .. } => {
-                    let look = looks.get(index)?;
-                    let KeyFill::Color(fill) = fill else {
-                        return None;
-                    };
-                    let center = Point {
-                        x: left + side.div_toward_zero(2),
-                        y: middle,
-                    };
-                    items.extend(self.line_key(look, fill, (side, font_size), center)?);
+        if let Some(KeyEntry::Line(look)) = line_key_entry(chart, index) {
+            return self.push_line_key_items(
+                look,
+                fill,
+                (side, font_size),
+                Point {
+                    x: left + side.div_toward_zero(2),
+                    y: middle,
+                },
+                items,
+            );
+        }
+        if !matches!(fill, KeyFill::None) {
+            items.push(filled_key_item(fill, (left, top), (side, side), theme)?);
+        }
+        Some(())
+    }
+
+    /// Appends a line-area key (line+marker or wide bar swatch) for legend entry `index`.
+    fn push_line_area_key(
+        &self,
+        chart: &Columns,
+        (index, fill): (usize, KeyFill<'_>),
+        (left, middle): (Length, Length),
+        (area, side, font_size): (Length, Length, Length),
+        items: &mut Vec<Item>,
+    ) -> Option<()> {
+        let theme = &self.shaper.theme().shapes;
+        let top = middle - side.div_toward_zero(2);
+        let center = left - side.div_toward_zero(2) + area.div_toward_zero(2);
+        match line_key_entry(chart, index)? {
+            KeyEntry::Line(look) => self.push_line_key_items(
+                look,
+                fill,
+                (area, font_size),
+                Point {
+                    x: center,
+                    y: middle,
+                },
+                items,
+            ),
+            KeyEntry::WideBar => {
+                if !matches!(fill, KeyFill::None) {
+                    let width = Length::from_units(
+                        area.units()
+                            .checked_mul(CHART_LINE_KEY_STROKE.units())?
+                            .checked_div(CHART_LINE_KEY_AREA.units())?,
+                    );
+                    items.push(filled_key_item(
+                        fill,
+                        (center - width.div_toward_zero(2), top),
+                        (width, side),
+                        theme,
+                    )?);
                 }
-                _ => {
-                    items.push(filled_key_item(fill, (left, top), (side, side), theme)?);
-                }
-            },
-            Keys::Lines(area) => {
-                let center = left - side.div_toward_zero(2) + area.div_toward_zero(2);
-                match line_key_entry(chart, index)? {
-                    KeyEntry::Line(look) => {
-                        let KeyFill::Color(fill) = fill else {
-                            return None;
-                        };
-                        items.extend(self.line_key(
-                            look,
-                            fill,
-                            (area, font_size),
-                            Point {
-                                x: center,
-                                y: middle,
-                            },
-                        )?);
-                    }
-                    KeyEntry::WideBar => {
-                        let width = Length::from_units(
-                            area.units()
-                                .checked_mul(CHART_LINE_KEY_STROKE.units())?
-                                .checked_div(CHART_LINE_KEY_AREA.units())?,
-                        );
-                        items.push(filled_key_item(
-                            fill,
-                            (center - width.div_toward_zero(2), top),
-                            (width, side),
-                            theme,
-                        )?);
-                    }
-                }
+                Some(())
             }
         }
+    }
+
+    /// Appends a line+marker key's items, or nothing when `fill` is [`KeyFill::None`].
+    fn push_line_key_items(
+        &self,
+        look: &LineLook,
+        fill: KeyFill<'_>,
+        (area, font_size): (Length, Length),
+        center: Point,
+        items: &mut Vec<Item>,
+    ) -> Option<()> {
+        let KeyFill::Color(fill) = fill else {
+            return matches!(fill, KeyFill::None).then_some(());
+        };
+        items.extend(self.line_key(look, fill, (area, font_size), center)?);
         Some(())
     }
 
@@ -481,6 +530,7 @@ fn filled_key_item(
             );
             Some(Item::Gradient(gradient.item(corners, &theme.colors)?))
         }
+        KeyFill::None => None,
     }
 }
 
@@ -499,13 +549,15 @@ fn key_marker_cap(size: Length) -> Option<Length> {
     ))
 }
 
-/// What paints the key of a legend entry: a color, or the gradient of a bar series.
+/// What paints the key of a legend entry: a color, the gradient of a bar series, or no swatch.
 #[derive(Clone, Copy)]
 pub(super) enum KeyFill<'a> {
     /// A pie slice's fill, or a series' color.
     Color(&'a DrawColor),
     /// A bar series' gradient, over the key's own box.
     Gradient(&'a LinearGradient),
+    /// Transparent / no fill (`a:noFill`), keeping the legend entry's text without a swatch.
+    None,
 }
 
 impl<'a> KeyFill<'a> {
@@ -514,7 +566,11 @@ impl<'a> KeyFill<'a> {
         match fill {
             SeriesFill::Color(color) => Some(Self::Color(color)),
             SeriesFill::Gradient(gradient) => Some(Self::Gradient(gradient)),
+            SeriesFill::None => Some(Self::None),
             SeriesFill::Points(colors) => colors.first().map(Self::Color),
+            SeriesFill::BarPoints { base, .. } => {
+                Some(base.as_ref().map_or(Self::None, Self::Color))
+            }
         }
     }
 }
@@ -528,7 +584,10 @@ fn category_legend_fills(chart: &Columns) -> Option<&[DrawColor]> {
         ChartGroup::Doughnut { .. } => {
             return chart.series.first().and_then(|series| match &series.fill {
                 SeriesFill::Points(fills) => Some(fills.as_slice()),
-                SeriesFill::Color(_) | SeriesFill::Gradient(_) => None,
+                SeriesFill::Color(_)
+                | SeriesFill::Gradient(_)
+                | SeriesFill::None
+                | SeriesFill::BarPoints { .. } => None,
             });
         }
         ChartGroup::Columns { .. }
@@ -540,7 +599,10 @@ fn category_legend_fills(chart: &Columns) -> Option<&[DrawColor]> {
     match chart.series.as_slice() {
         [one] => match &one.fill {
             SeriesFill::Points(fills) => Some(fills),
-            SeriesFill::Color(_) | SeriesFill::Gradient(_) => None,
+            SeriesFill::Color(_)
+            | SeriesFill::Gradient(_)
+            | SeriesFill::None
+            | SeriesFill::BarPoints { .. } => None,
         },
         _ => None,
     }

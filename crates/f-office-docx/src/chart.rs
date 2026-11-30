@@ -1681,17 +1681,29 @@ pub enum SeriesFill {
     Color(DrawColor),
     /// A gradient fill of its bars (`a:gradFill` of its `c:spPr`) that F-Office paints.
     Gradient(LinearGradient),
-    /// Per-category solid fills of a single-series bar or column chart whose colors vary by point.
+    /// No fill (`a:noFill`): bars/lines draw no filled shape while keeping stack/cluster slots
+    /// and legend text without a swatch.
+    None,
+    /// Per-category solid fills of a single-series bar/column or doughnut ring whose colors vary
+    /// by point (listing category names in a single-series bar chart's legend).
     Points(Vec<DrawColor>),
+    /// Per-point solid/noFill overrides on a bar/column series, keeping the series `base` fill
+    /// for its legend swatch.
+    BarPoints {
+        /// The series' base solid fill for its legend swatch, or `None` when transparent.
+        base: Option<DrawColor>,
+        /// The resolved fill of each category's bar (`None` omits that bar's rectangle).
+        points: Vec<Option<DrawColor>>,
+    },
 }
 
 impl SeriesFill {
-    /// Its color, or `None` for a gradient or per-category point fills.
+    /// Its color, or `None` for a gradient, no fill, or per-point fills.
     #[must_use]
     pub fn color(&self) -> Option<&DrawColor> {
         match self {
             Self::Color(color) => Some(color),
-            Self::Gradient(_) | Self::Points(_) => None,
+            Self::Gradient(_) | Self::None | Self::Points(_) | Self::BarPoints { .. } => None,
         }
     }
 }
@@ -2660,8 +2672,6 @@ struct Bars {
     /// Whether the group writes that the colors of its points do not vary
     /// (`c:varyColors` of `0` or `false`), so that each series has one color.
     uniform_colors: bool,
-    /// The own fills of the points (`c:dPt`) of the first series when the group has one series.
-    point_fills: Vec<pie::PointFill>,
     /// The series (`c:ser`), in their order.
     series: Vec<ChartSeries>,
 }
@@ -2680,6 +2690,10 @@ struct ChartSeries {
     /// Whether its properties name a fill of any kind for its bars, such as `a:solidFill`,
     /// `a:gradFill` or `a:noFill`; a bar series without one takes its chart style's color.
     fill_written: bool,
+    /// Whether its fill is explicitly `a:noFill` (transparent spacer bar or unmarked hidden line).
+    no_fill: bool,
+    /// Per-point `<c:dPt>` fills read from bar/column series.
+    point_fills: Vec<pie::PointFill>,
     /// Its name, as [`series_name`] reads it.
     name: Option<String>,
     /// Its cached values (`c:numCache` of `c:val`), as [`cached_values`] reads them.
@@ -3366,17 +3380,13 @@ impl Group {
             percent("overlap", CHART_OVERLAP),
         );
         let uniform_colors = Flag::of(doc, node, "varyColors") == Flag::Off;
-        let point_fills = if series.len() == 1 {
-            series
-                .first()
-                .map_or_else(Vec::new, |&ser| pie::point_fills_of(reader, ser))
-        } else {
-            Vec::new()
-        };
         let series = series
             .into_iter()
             .map(|ser| {
-                ChartSeries::read(reader, (ser, group_labels), |_, props| Some(props), "val")
+                let mut s =
+                    ChartSeries::read(reader, (ser, group_labels), |_, props| Some(props), "val");
+                s.point_fills = pie::point_fills_of(reader, ser);
+                s
             })
             .collect();
         Ok(Self::Bars(Bars {
@@ -3385,7 +3395,6 @@ impl Group {
             gap,
             overlap,
             uniform_colors,
-            point_fills,
             series,
         }))
     }
@@ -3528,6 +3537,8 @@ impl ChartSeries {
                 .iter()
                 .any(|name| doc.child(element, A, name).is_some())
         });
+        let no_fill =
+            colored_element.is_some_and(|element| doc.child(element, A, "noFill").is_some());
         let fill = colored_element
             .and_then(|element| doc.child(element, A, "solidFill"))
             .and_then(|solid| DrawColor::read(doc, solid, &mut warnings));
@@ -3543,6 +3554,8 @@ impl ChartSeries {
             fill: Warned::new(fill, warnings),
             gradient,
             fill_written,
+            no_fill,
+            point_fills: Vec::new(),
             name: series_name(doc, ser),
             values: cached_values(reader, ser, values),
             format,
@@ -3813,8 +3826,14 @@ impl Lines {
                 rules.fills_marker_looks(),
             )?;
             if width.is_none() {
-                let fill = marker.as_ref().and_then(|marker| marker.fill.clone());
+                let fill = marker.as_ref().and_then(|marker| {
+                    marker
+                        .fill
+                        .clone()
+                        .or_else(|| marker.outline.as_ref().and_then(|o| o.color.clone()))
+                });
                 series.fill = Warned::new(fill, Warnings::new());
+                series.no_fill = series.fill.value.is_none() && marker.is_none();
             }
             let form = if line.smooth {
                 LineForm::Smooth
@@ -4125,7 +4144,7 @@ impl Part {
         let DrawnGroup {
             mut group,
             series: drawn_series,
-            vary_points,
+            vary_by_category,
             x_format,
             line_ax_ids,
         } = drawn_group(chart.groups, (line_palette, style_palette), rules)?;
@@ -4149,7 +4168,7 @@ impl Part {
         let first_categories = first_categories(&group, &drawn_series);
         let series = drawn_series_of(
             drawn_series,
-            vary_points,
+            vary_by_category,
             ((&group, chart.blanks), rules, &chart.text, style_palette),
             &mut warnings,
         )?;
@@ -4253,7 +4272,10 @@ fn resolve_categories_and_data_table(
     warnings: &mut Warnings<DrawingMlWarning>,
 ) -> Result<(usize, Option<Box<DataTable>>), ChartReason> {
     let supported = axis_lines
-        && plot_place == PlotPlace::Automatic
+        && matches!(
+            plot_place,
+            PlotPlace::Automatic | PlotPlace::Manual(PlotLayout { inner: true, .. })
+        )
         && matches!(
             group,
             ChartGroup::Columns { .. } | ChartGroup::Lines { .. } | ChartGroup::Combo { .. }
@@ -4444,7 +4466,9 @@ struct DrawnGroup {
     /// The series, in their order.
     series: Vec<ChartSeries>,
     /// Per-point own fills for a single-series bar/column chart whose colors vary by category.
-    vary_points: Option<Vec<pie::PointFill>>,
+    /// Whether a single-series bar/column chart varies its bar colors by category from the style
+    /// palette (`BarColorMode::ByCategory`).
+    vary_by_category: bool,
     /// The format code of the series' cached x values of a scatter group, General only when
     /// every series' is; `None` for another group.
     x_format: Option<FormatCode>,
@@ -4461,15 +4485,19 @@ fn drawn_group(
     (line_palette, style_palette): (Option<StylePalette>, Option<StylePalette>),
     rules: PlotRules,
 ) -> Result<DrawnGroup, ChartReason> {
+    let hidden_line = if rules.draws_style_look() {
+        HiddenLine::MarkersAlone
+    } else {
+        HiddenLine::NoColor
+    };
     let bars = match <[Group; 1]>::try_from(groups) {
         Ok([Group::Bars(bars)]) => bars,
         Ok([Group::Lines(lines)]) => {
-            let (looks, stacking, series) =
-                lines.drawn(line_palette, HiddenLine::NoColor, rules)?;
+            let (looks, stacking, series) = lines.drawn(line_palette, hidden_line, rules)?;
             return Ok(DrawnGroup {
                 group: ChartGroup::Lines { looks, stacking },
                 series,
-                vary_points: None,
+                vary_by_category: false,
                 x_format: None,
                 line_ax_ids: Vec::new(),
             });
@@ -4482,7 +4510,7 @@ fn drawn_group(
             return Ok(DrawnGroup {
                 group,
                 series,
-                vary_points: None,
+                vary_by_category: false,
                 x_format: Some(x_format),
                 line_ax_ids: Vec::new(),
             });
@@ -4517,7 +4545,7 @@ fn drawn_group(
     let mut series = bars.series;
     // In the style look, a series without a fill of its own takes the chart style's color of
     // its place (or per-category colors for a single-series bar chart whose colors vary).
-    let vary_points = if let Some(palette) = style_palette {
+    let vary_by_category = if let Some(palette) = style_palette {
         match rules.bar_color_mode(bars.uniform_colors, series.len()) {
             BarColorMode::BySeries => {
                 let count = series.len();
@@ -4528,18 +4556,18 @@ fn drawn_group(
                         one.fill = Warned::new(Some(color), Warnings::new());
                     }
                 }
-                None
+                false
             }
-            BarColorMode::ByCategory => Some(bars.point_fills),
-            BarColorMode::None => None,
+            BarColorMode::ByCategory => true,
+            BarColorMode::None => false,
         }
     } else {
-        None
+        false
     };
     Ok(DrawnGroup {
         group,
         series,
-        vary_points,
+        vary_by_category,
         x_format: None,
         line_ax_ids: Vec::new(),
     })
@@ -4585,12 +4613,13 @@ fn drawn_combo(
         }
     }
     let line_ax_ids = lines.ax_ids.clone();
-    let (looks, line_stacking, line_series) = lines.drawn_with(
-        line_palette,
-        HiddenLine::NoColor,
-        rules,
-        Some((bar_count, total)),
-    )?;
+    let hidden_line = if rules.draws_style_look() {
+        HiddenLine::MarkersAlone
+    } else {
+        HiddenLine::NoColor
+    };
+    let (looks, line_stacking, line_series) =
+        lines.drawn_with(line_palette, hidden_line, rules, Some((bar_count, total)))?;
     if line_stacking == BarStacking::PercentStacked {
         return Err(ChartReason::StackedLines);
     }
@@ -4603,10 +4632,53 @@ fn drawn_combo(
     Ok(DrawnGroup {
         group,
         series,
-        vary_points: None,
+        vary_by_category: false,
         x_format: None,
         line_ax_ids,
     })
+}
+
+/// Resolves the painted fill of one series (`ChartSeries`) in `group`.
+fn resolve_series_fill(
+    (fill, gradient, fill_written, no_fill, point_fills): (
+        Look<Option<DrawColor>>,
+        Option<LinearGradient>,
+        bool,
+        bool,
+        Vec<pie::PointFill>,
+    ),
+    (is_bar, vary_by_category, single_series, count): (bool, bool, bool, usize),
+    (rules, palette): (PlotRules, Option<StylePalette>),
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Result<SeriesFill, ChartReason> {
+    if vary_by_category
+        && !fill_written
+        && let Some(palette) = palette
+    {
+        return Ok(SeriesFill::Points(pie::slice_fills(
+            fill,
+            point_fills,
+            (count, pie::SliceStyle::ByPoint(palette)),
+            warnings,
+        )?));
+    }
+    let styled = rules.draws_style_look();
+    if styled && is_bar && pie::has_bar_point_override(&point_fills, count, gradient.is_some()) {
+        return pie::resolve_bar_point_fills(
+            fill,
+            no_fill,
+            point_fills,
+            (count, single_series),
+            warnings,
+        );
+    }
+    warnings.extend(fill.warnings, std::convert::identity);
+    match (fill.value, gradient) {
+        (Some(color), _) => Ok(SeriesFill::Color(color)),
+        (None, Some(gradient)) if is_bar => Ok(SeriesFill::Gradient(gradient)),
+        (None, None) if styled && no_fill => Ok(SeriesFill::None),
+        _ => Err(ChartReason::SeriesFill),
+    }
 }
 
 /// The drawn series of a chart's `series` in the chart group `group`, which shows its blank
@@ -4618,7 +4690,7 @@ fn drawn_combo(
 /// labels go to `warnings`.
 fn drawn_series_of(
     series: Vec<ChartSeries>,
-    mut vary_points: Option<Vec<pie::PointFill>>,
+    vary_by_category: bool,
     ((group, blanks), rules, text, palette): (
         (&ChartGroup, BlankPoints),
         PlotRules,
@@ -4627,6 +4699,7 @@ fn drawn_series_of(
     ),
     warnings: &mut Warnings<DrawingMlWarning>,
 ) -> Result<Vec<Series>, ChartReason> {
+    let single_series = series.len() == 1;
     let mut drawn = Vec::with_capacity(series.len());
     for (
         series_index,
@@ -4634,6 +4707,8 @@ fn drawn_series_of(
             fill,
             gradient,
             fill_written,
+            no_fill,
+            point_fills,
             name,
             values,
             labels,
@@ -4652,23 +4727,17 @@ fn drawn_series_of(
         let drawn_at = drawn_label_positions(group, is_bar);
         let labels = labels.drawn((drawn_at, false, rules), text, warnings);
         let values = values.drawn((group.has_blank_points(), blanks), rules)?;
-        let fill = if !fill_written
-            && let (Some(point_fills), Some(palette)) = (vary_points.take(), palette)
-        {
-            SeriesFill::Points(pie::slice_fills(
-                fill,
-                point_fills,
-                (values.len(), pie::SliceStyle::ByPoint(palette)),
-                warnings,
-            )?)
-        } else {
-            warnings.extend(fill.warnings, std::convert::identity);
-            match (fill.value, gradient) {
-                (Some(color), _) => SeriesFill::Color(color),
-                (None, Some(gradient)) if is_bar => SeriesFill::Gradient(gradient),
-                _ => return Err(ChartReason::SeriesFill),
-            }
-        };
+        let fill = resolve_series_fill(
+            (fill, gradient, fill_written, no_fill, point_fills),
+            (
+                is_bar,
+                vary_by_category && series_index == 0,
+                single_series,
+                values.len(),
+            ),
+            (rules, palette),
+            warnings,
+        )?;
         drawn.push(Series {
             fill,
             values,

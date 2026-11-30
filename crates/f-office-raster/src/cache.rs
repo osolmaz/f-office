@@ -4,18 +4,20 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use f_office_paint::{Image, ImageColor, ImageFormat, InkConversion, Opacity};
+use f_office_paint::{
+    Image, ImageColor, ImageFormat, ImageKey as SourceKey, InkConversion, Opacity,
+};
 
 /// Default decoded-image cache byte budget: 64 MiB.
 pub const DEFAULT_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Cache key for one decoded, scaled use of an image.
 ///
-/// Each cached entry retains an `Arc<[u8]>` clone of the source image bytes so no other buffer
-/// can reuse the same pointer address while the entry stays cached.
+/// Inline entries retain an `Arc<[u8]>` clone of the source image bytes so no other buffer can
+/// reuse the same pointer address while the entry stays cached. Lazy [`f_office_paint::ImageRef`]
+/// handles are keyed by stable [`f_office_paint::ImageId`] without pinning raw bytes.
 pub(crate) type ImageKey = (
-    usize,
-    usize,
+    SourceKey,
     ImageFormat,
     ImageColor,
     InkConversion,
@@ -24,7 +26,7 @@ pub(crate) type ImageKey = (
 );
 
 struct Entry {
-    _source: Arc<[u8]>,
+    _source: Option<Arc<[u8]>>,
     pixmap: Arc<vello_cpu::Pixmap>,
     bytes: usize,
     last_used: u64,
@@ -60,8 +62,7 @@ impl ImageCache {
 
     pub(crate) fn key(image: &Image, size: (u32, u32)) -> ImageKey {
         (
-            image.data.as_ptr().addr(),
-            image.data.len(),
+            image.cache_key(),
             image.format,
             image.color.clone(),
             image.inks,
@@ -82,7 +83,7 @@ impl ImageCache {
     pub(crate) fn insert(
         &mut self,
         key: ImageKey,
-        source: Arc<[u8]>,
+        source: Option<Arc<[u8]>>,
         pixmap: Arc<vello_cpu::Pixmap>,
     ) -> bool {
         let bytes = pixmap_bytes(&pixmap);

@@ -8,12 +8,14 @@ import wasmInit, {
   type TextRun as RawTextRun,
 } from "./wasm/f_office_wasm.js";
 import type {
+  ByteSource,
   FontFetcher,
   FontNeed,
   LimitProfile,
   OpenOptions,
   OutlineEntry,
   PageSizePoints,
+  PdfChunkCallback,
   PixelRegion,
   TargetId,
   TextRun,
@@ -21,18 +23,27 @@ import type {
 } from "./types.js";
 
 export type {
+  ByteSource,
   FontFetcher,
   FontNeed,
   LimitProfile,
   OpenOptions,
   OutlineEntry,
   PageSizePoints,
+  PdfChunkCallback,
   PixelRegion,
   RenderedPageData,
   TargetId,
   TextRun,
   WasmInitSource,
 } from "./types.js";
+
+export {
+  createBlobSource,
+  createMemorySource,
+  createOpfsSource,
+  type OpfsSyncAccessHandle,
+} from "./source.js";
 
 const DEFAULT_TARGET: TargetId = "word-win";
 
@@ -277,6 +288,14 @@ export class Document implements Disposable {
     return this.#raw.writePdf();
   }
 
+  /**
+   * Streams all pages as PDF 1.7 chunks into `onChunk` without allocating the full PDF in
+   * WebAssembly linear memory. Returns distinct PDF warnings.
+   */
+  writePdfTo(onChunk: PdfChunkCallback): string[] {
+    return this.#raw.writePdfTo(onChunk);
+  }
+
   /** Releases WebAssembly memory held by this document. */
   free(): void {
     this.#raw.free();
@@ -311,6 +330,23 @@ export class Renderer implements Disposable {
     return unwrapFontNeeds(RawRenderer.fontsNeeded(docx, target));
   }
 
+  /**
+   * Lists fonts requested by a DOCX file read lazily from a random-access `ByteSource` without
+   * copying the archive into WebAssembly linear memory.
+   */
+  static fontsNeededSource(
+    source: ByteSource,
+    target: TargetId = DEFAULT_TARGET,
+  ): FontNeed[] {
+    return unwrapFontNeeds(
+      RawRenderer.fontsNeededSource(
+        source.byteLength,
+        (offset: number, length: number) => source.readAt(offset, length),
+        target,
+      ),
+    );
+  }
+
   /** Adds all faces from an OpenType font or collection (`.ttf`, `.otf`, `.ttc`, `.otc`). */
   addFont(data: Uint8Array): number {
     return this.#raw.addFont(data);
@@ -329,6 +365,25 @@ export class Renderer implements Disposable {
       options?.limits === "mobile"
         ? this.#raw.openDocxMobile(docx, target, now)
         : this.#raw.openDocx(docx, target, now);
+    return new Document(raw);
+  }
+
+  /**
+   * Lays out a DOCX file read lazily from a random-access `ByteSource` (such as
+   * `createBlobSource(file)` or `createOpfsSource(handle)` inside a Web Worker) without copying
+   * the full archive into WebAssembly linear memory.
+   */
+  openDocxSource(source: ByteSource, options?: OpenOptions): Document {
+    const target = options?.target ?? DEFAULT_TARGET;
+    const now = options?.now;
+    const mobile = options?.limits === "mobile";
+    const raw = this.#raw.openDocxSource(
+      source.byteLength,
+      (offset: number, length: number) => source.readAt(offset, length),
+      target,
+      now,
+      mobile,
+    );
     return new Document(raw);
   }
 

@@ -425,10 +425,12 @@ fn page_pixels(length: Length, dpi: u32) -> Result<u16, RasterError> {
         .ok_or(RasterError::PageSize)
 }
 
-/// The scaled pixmap of one use of an image, or why the image is left out, with the image's
-/// data, which the entry holds so that no other data takes its address while the painter
-/// lives, and so no two images share a key.
-type Scaled = (Arc<[u8]>, Result<Arc<vello_cpu::Pixmap>, ImageFault>);
+/// The scaled pixmap of one use of an image, or why the image is left out, retaining inline
+/// source bytes only when needed to prevent pointer reuse while the painter lives.
+type Scaled = (
+    Option<Arc<[u8]>>,
+    Result<Arc<vello_cpu::Pixmap>, ImageFault>,
+);
 
 /// Draws the items of one page.
 struct Painter<'a> {
@@ -623,21 +625,20 @@ impl<'a> Painter<'a> {
         let decoded = picture::decode(image)
             .and_then(|pixels| picture::pixmap(pixels, size))
             .map(Arc::new);
+        let inline_pin = image.data.inline_bytes().cloned();
         match decoded {
             Ok(pixmap) => {
-                if !self.shared_images.insert(
-                    key.clone(),
-                    Arc::clone(&image.data),
-                    Arc::clone(&pixmap),
-                ) {
+                if !self
+                    .shared_images
+                    .insert(key.clone(), inline_pin.clone(), Arc::clone(&pixmap))
+                {
                     self.pixmaps
-                        .insert(key, (Arc::clone(&image.data), Ok(Arc::clone(&pixmap))));
+                        .insert(key, (inline_pin, Ok(Arc::clone(&pixmap))));
                 }
                 Some(pixmap)
             }
             Err(fault) => {
-                self.pixmaps
-                    .insert(key, (Arc::clone(&image.data), Err(fault)));
+                self.pixmaps.insert(key, (inline_pin, Err(fault)));
                 self.warnings.push(Warning::ImageSkipped {
                     format: image.format,
                     fault,
@@ -1215,8 +1216,9 @@ mod tests {
 
     /// `image` with the same bytes in data of its own.
     fn copy_of(image: &Image) -> Image {
+        let bytes = image.load_bytes().unwrap();
         Image {
-            data: Arc::from(&image.data[..]),
+            data: Arc::<[u8]>::from(&bytes[..]).into(),
             ..image.clone()
         }
     }

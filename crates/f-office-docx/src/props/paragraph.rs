@@ -714,7 +714,7 @@ impl ParaProps {
         let Some(element) = doc.element(child) else {
             return;
         };
-        match element.name.local.as_str() {
+        match element.name.local {
             "pStyle" => self.style = val(doc, child).map(str::to_owned),
             "jc" => self.read_alignment(reader, child),
             "textAlignment" => {

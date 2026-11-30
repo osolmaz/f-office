@@ -30,8 +30,8 @@ const RGBA_BYTES_PER_PIXEL: u64 = 4;
 ///
 /// As [`decode_file`].
 pub fn decode(image: &Image) -> Result<RgbaImage, ImageFault> {
-    let mut pixels =
-        decode_inks(&image.data, image.format, MAX_DECODED_BYTES, image.inks)?.into_rgba8();
+    let (bytes, format) = image.load_bytes_with_format().ok_or(ImageFault::Data)?;
+    let mut pixels = decode_inks(&bytes, format, MAX_DECODED_BYTES, image.inks)?.into_rgba8();
     image.color.apply(pixels.as_mut());
     Ok(pixels)
 }
@@ -42,7 +42,17 @@ pub fn decode(image: &Image) -> Result<RgbaImage, ImageFault> {
 /// with its own arithmetic and draws other colors.
 #[must_use]
 pub fn converts_inks(image: &Image) -> bool {
-    image.format == ImageFormat::Jpeg && profile::jpeg_components(&image.data) == Some(4)
+    if image.format != ImageFormat::Jpeg {
+        return false;
+    }
+    if let Some(prefix) = image.load_prefix(64 * 1024)
+        && let Some(components) = profile::jpeg_components(&prefix)
+    {
+        return components == 4;
+    }
+    image
+        .load_bytes()
+        .is_some_and(|bytes| profile::jpeg_components(&bytes) == Some(4))
 }
 
 /// Decodes the file `data` of a PNG, JPEG, GIF, BMP or TIFF image into its own pixels, with

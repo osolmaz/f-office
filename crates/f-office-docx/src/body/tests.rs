@@ -2662,3 +2662,82 @@ fn keeps_the_most_open_fields_open_when_fields_do_not_end() {
     let past = u32::try_from(count.saturating_sub(MAX_FIELD_DEPTH)).unwrap();
     assert_eq!(limits, [(Limit::FieldDepth, past)]);
 }
+
+#[test]
+fn streamed_body_matches_full_dom_blocks_sections_and_spans() {
+    use crate::mode::ModeRules;
+    use crate::reader::settings::ReaderSettings;
+
+    let xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:background w:color="FFEEAA"/>"#,
+        r#"<w:body>"#,
+        r#"<w:bookmarkStart w:id="0" w:name="intro"/>"#,
+        r#"<w:p><w:r><w:t>First paragraph</w:t></w:r></w:p>"#,
+        r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t>End section 1</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:t>Second section</w:t></w:r></w:p>"#,
+        r#"<w:sectPr><w:pgSz w:w="15840" w:h="12240"/></w:sectPr>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let limits = f_office_xml::Limits::default();
+    let streamed_scan = f_office_xml::scan_body_children(
+        xml.as_bytes(),
+        &[crate::ns::W, crate::ns::W_STRICT],
+        &limits,
+    )
+    .unwrap()
+    .expect("should scan UTF-8 body");
+    assert!(!streamed_scan.has_revisions);
+    assert!(!streamed_scan.has_cross_block_features);
+    assert!(streamed_scan.background.is_some());
+
+    let doc =
+        Document::parse_with_aliases(xml.as_bytes(), &limits, crate::ns::STRICT_ALIASES).unwrap();
+    let root = doc.root().unwrap();
+    let body_node = doc.child(root, crate::ns::W, "body").unwrap();
+
+    let mut dom_warnings = crate::Warnings::new();
+    let dom_ids = crate::body::ParagraphIds::default();
+    let mut dom_reading = crate::parts::Reading {
+        warnings: &mut dom_warnings,
+        ids: &dom_ids,
+        settings: ReaderSettings::base(),
+        notes: None,
+        colors: f_office_drawingml::color::SchemeColors::default(),
+        styles: None,
+        small_frac: crate::props::SmallFractions::Off,
+    };
+    let dom_body = crate::parts::read_with(
+        &doc,
+        ("word/document.xml", body_node),
+        &mut dom_reading,
+        |part, node| Body::read(part, node, (ReaderSettings::base(), ModeRules::default())),
+    );
+
+    let mut stream_warnings = crate::Warnings::new();
+    let stream_ids = crate::body::ParagraphIds::default();
+    let mut stream_reading = crate::parts::Reading {
+        warnings: &mut stream_warnings,
+        ids: &stream_ids,
+        settings: ReaderSettings::base(),
+        notes: None,
+        colors: f_office_drawingml::color::SchemeColors::default(),
+        styles: None,
+        small_frac: crate::props::SmallFractions::Off,
+    };
+    let streamed_body = Body::read_streamed(
+        xml.as_bytes(),
+        &streamed_scan,
+        ("word/document.xml", &limits),
+        &mut stream_reading,
+        (ReaderSettings::base(), ModeRules::default()),
+    )
+    .unwrap();
+
+    assert_eq!(streamed_body.blocks, dom_body.blocks);
+    assert_eq!(streamed_body.sections, dom_body.sections);
+    assert_eq!(streamed_body.without_section, dom_body.without_section);
+    assert_eq!(stream_warnings, dom_warnings);
+}

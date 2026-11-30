@@ -9,10 +9,12 @@ use f_office_xml::enumeration::{Values, another, own};
 use f_office_xml::{Document, NodeId};
 
 use crate::dash::{DashStyle, MAX_DASHES};
-use crate::fixed::{self, FULL_TURN, HALF_TURN, ONE, QUARTER_TURN, UNIT, product, rounded};
 use crate::guide::{self, Formula, Guides, Operand};
 use crate::line_end::{LineEnds, head_tangent, tail_tangent, trim_polyline};
 use crate::{A, COORDINATE_LIMIT, Warning, element_name, enumeration};
+use f_office_units::fixed::{
+    self, FULL_TURN, HALF_TURN, ONE, QUARTER_TURN, UNIT, product, rounded,
+};
 
 /// `ST_PathFillMode`, whether a path is filled: F-Office fills the lighter and darker modes
 /// with the shape's fill as it is.
@@ -89,10 +91,10 @@ pub struct LiteralPath {
     pub stroked: bool,
 }
 
-/// A full turn and a quarter turn in 60,000ths of a degree (DrawingML's angle unit).
+/// A full turn, a quarter turn, and one degree in 60,000ths of a degree (DrawingML's angle unit).
 const QUARTER_TURN_ANG: i64 = f_office_units::scale::QUARTER_TURN;
-const FULL_TURN_ANG: i64 = 4 * QUARTER_TURN_ANG;
-const DEG_UNITS: i128 = (f_office_units::scale::QUARTER_TURN / 90) as i128;
+const FULL_TURN_ANG: i64 = f_office_units::scale::FULL_TURN;
+const DEG_UNITS: i128 = f_office_units::scale::DEGREE as i128;
 
 fn literal_operand(value: i64) -> Option<Operand> {
     (-COORDINATE_LIMIT..=COORDINATE_LIMIT)

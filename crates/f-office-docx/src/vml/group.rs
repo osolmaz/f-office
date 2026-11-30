@@ -5,6 +5,7 @@
 
 use std::rc::Rc;
 
+use f_office_drawingml::shape::turned_clockwise;
 use f_office_units::measure::decimal_thousandths;
 use f_office_units::scale::THOUSANDTHS;
 use f_office_units::{Length, div_round_i128, lowest_terms};
@@ -12,15 +13,15 @@ use f_office_vml::css::{self, Style};
 use f_office_xml::{Document, NodeId};
 
 use super::{
-    DOWN, FLIP, SHAPES, UNREAD, across, changes_colors, curve_geometry, drawn, image_data, look,
-    look_with_geometry, pair, picture, polyline_geometry, position, quarter_turns_of, size,
-    text_box, turn_drawing, turns, wrap,
+    DOWN, FLIP, SHAPES, UNREAD, across, apply_floating_rotation, changes_colors, curve_geometry,
+    drawn, floating_rotation, image_data, look, look_with_geometry, pair, picture,
+    polyline_geometry, position, rotation_of, size, text_box, wrap,
 };
 use crate::body::{Content, InlineDrawing};
 use crate::floating::Floating;
 use crate::ns::{V, W10};
 use crate::params::VML_GROUP_COORDINATES;
-use crate::picture::{VML_IMAGE, embedded_image, turn};
+use crate::picture::{VML_IMAGE, embedded_image};
 use crate::reader::PartReader;
 use crate::warnings::{Drawing, Feature, Reason};
 
@@ -46,12 +47,19 @@ pub(super) fn read_floating(
         wrap: wrap(reader, group, style),
         ..Floating::in_part(reader.part())
     };
-    warn_of_rotation(reader, group, style);
+    let rotation = rotation_of(reader, group, style);
     let Some(map) = GroupMap::root(reader, group, style, (width, height)) else {
         reader.drawing_skipped(Drawing::Shape, Reason::Unsupported);
         return None;
     };
     collect_parts(reader, group, map, &mut floating.parts);
+    apply_group_rotation(
+        reader,
+        &mut floating.parts,
+        [width.units(), height.units()],
+        rotation,
+        map.flip(),
+    );
     Some(floating)
 }
 
@@ -65,7 +73,9 @@ pub(super) fn read_inline(
         reader.drawing_skipped(Drawing::Shape, Reason::Unsupported);
         return None;
     };
-    warn_of_rotation(reader, group, style);
+    if rotation_of(reader, group, style) != 0 {
+        reader.feature_not_supported(Feature::VmlRotation);
+    }
     let Some(map) = GroupMap::root(reader, group, style, (width, height)) else {
         reader.drawing_skipped(Drawing::Shape, Reason::Unsupported);
         return None;
@@ -89,14 +99,73 @@ pub(super) fn read_inline(
     })))
 }
 
-/// Warns when a `v:group` carries a non-zero CSS `rotation`, which F-Office draws upright.
-fn warn_of_rotation(reader: &mut PartReader, group: NodeId, style: &Style) {
-    let rotation = reader
-        .style_value(group, style, "rotation", css::angle)
-        .unwrap_or(0);
-    if rotation != 0 {
+/// Rotates all collected `parts` of a `v:group` clockwise about its doubled box center `center2`
+/// by `rotation` (when unflipped). A flipped group with non-zero rotation warns and stays upright.
+fn apply_group_rotation(
+    reader: &mut PartReader,
+    parts: &mut [(Length, Length, Floating)],
+    center2: [i64; 2],
+    rotation: i64,
+    flip: [bool; 2],
+) {
+    if rotation == 0 {
+        return;
+    }
+    if flip != [false; 2] {
+        reader.feature_not_supported(Feature::VmlRotation);
+        return;
+    }
+    for (left, top, part) in parts {
+        rotate_group_part(reader, (left, top), part, center2, rotation);
+    }
+}
+
+/// Rotates one flattened group child `(left, top, part)` clockwise about `center2` by `rotation`.
+fn rotate_group_part(
+    reader: &mut PartReader,
+    (left, top): (&mut Length, &mut Length),
+    part: &mut Floating,
+    center2: [i64; 2],
+    rotation: i64,
+) {
+    let Some((new_left, new_top)) = rotated_child_origin(*left, *top, part, center2, rotation)
+    else {
+        reader.feature_not_supported(Feature::VmlRotation);
+        return;
+    };
+    *left = new_left;
+    *top = new_top;
+    part.look = part.look.take().map(|look| look.rotated_by(rotation));
+    if let Some(pic) = &mut part.picture
+        && !pic.compose_outer_rotation(rotation)
+    {
         reader.feature_not_supported(Feature::VmlRotation);
     }
+    if !part.blocks.is_empty() {
+        reader.feature_not_supported(Feature::TurnedTextBox);
+    }
+}
+
+/// Computes the new `(left, top)` of `part` after rotating its center clockwise about `center2`.
+fn rotated_child_origin(
+    left: Length,
+    top: Length,
+    part: &Floating,
+    center2: [i64; 2],
+    rotation: i64,
+) -> Option<(Length, Length)> {
+    let cx2 = left
+        .units()
+        .checked_mul(2)?
+        .checked_add(part.width.units())?;
+    let cy2 = top
+        .units()
+        .checked_mul(2)?
+        .checked_add(part.height.units())?;
+    let [rx2, ry2] = turned_clockwise([cx2, cy2], center2, rotation)?;
+    let new_left = Length::from_units(rx2.checked_sub(part.width.units())?).div_round(2);
+    let new_top = Length::from_units(ry2.checked_sub(part.height.units())?).div_round(2);
+    Some((new_left, new_top))
 }
 
 /// Affine map for one axis from group coordinates (in thousandths) to half-EMUs relative to the
@@ -330,17 +399,28 @@ fn collect_nested_group(
 ) {
     let doc = reader.doc;
     let style = Style::new(doc.attribute(child, None, "style").unwrap_or(""));
-    warn_of_rotation(reader, child, &style);
+    let rotation = rotation_of(reader, child, &style);
     let flip = reader
         .style_keyword(child, &style, "flip", FLIP)
         .unwrap_or([false; 2]);
-    let inner = child_rect(&style).and_then(|rect| {
+    let placed = child_rect(&style).and_then(|rect| {
         let origin = group_origin(doc, child)?;
         let size = group_size(doc, child)?;
-        map.inner(rect, origin, size, flip)
+        let ([left, top], [w, h]) = map.place_box(rect)?;
+        let center2 = [
+            left.units().checked_mul(2)?.checked_add(w.units())?,
+            top.units().checked_mul(2)?.checked_add(h.units())?,
+        ];
+        Some((map.inner(rect, origin, size, flip)?, center2))
     });
-    match inner {
-        Some(inner_map) => collect_parts(reader, child, inner_map, parts),
+    match placed {
+        Some((inner_map, center2)) => {
+            let start = parts.len();
+            collect_parts(reader, child, inner_map, parts);
+            if let Some(slice) = parts.get_mut(start..) {
+                apply_group_rotation(reader, slice, center2, rotation, inner_map.flip());
+            }
+        }
         None => reader.drawing_skipped(Drawing::Shape, Reason::Unsupported),
     }
 }
@@ -387,9 +467,9 @@ fn read_polyline_child(
         look: Some(look_with_geometry(reader, child, None, placed.geometry)),
         ..Floating::in_part(reader.part())
     };
-    let quarters = quarter_turns_of(reader, child, style);
-    turn_drawing(&mut part, quarters);
-    text_box(reader, child, &mut part, quarters);
+    let rotation = rotation_of(reader, child, style);
+    apply_floating_rotation(reader, &mut part, rotation, [false; 2], [false; 2]);
+    text_box(reader, child, &mut part, rotation != 0);
     Some((placed.left, placed.top, part))
 }
 
@@ -419,9 +499,9 @@ fn read_curve_child(
         look: Some(look_with_geometry(reader, child, None, placed.geometry)),
         ..Floating::in_part(reader.part())
     };
-    let quarters = quarter_turns_of(reader, child, style);
-    turn_drawing(&mut part, quarters);
-    text_box(reader, child, &mut part, quarters);
+    let rotation = rotation_of(reader, child, style);
+    apply_floating_rotation(reader, &mut part, rotation, [false; 2], [false; 2]);
+    text_box(reader, child, &mut part, rotation != 0);
     Some((placed.left, placed.top, part))
 }
 
@@ -447,9 +527,9 @@ fn read_line_child(
         look: Some(look(reader, child, (width, height)).flipped(flip)),
         ..Floating::in_part(reader.part())
     };
-    let quarters = quarter_turns_of(reader, child, style);
-    turn_drawing(&mut part, quarters);
-    text_box(reader, child, &mut part, quarters);
+    let rotation = rotation_of(reader, child, style);
+    apply_floating_rotation(reader, &mut part, rotation, [false; 2], [false; 2]);
+    text_box(reader, child, &mut part, rotation != 0);
     Some((left, top, part))
 }
 
@@ -495,12 +575,8 @@ fn read_box_child(
         text_path,
         ..Floating::in_part(reader.part())
     };
-    let quarters = turns(reader, child, style, &part);
-    if let Some(pic) = &mut part.picture {
-        pic.turn = turn(quarters, effective_flip);
-    } else {
-        turn_drawing(&mut part, quarters);
-    }
-    text_box(reader, child, &mut part, quarters);
+    let rotation = floating_rotation(reader, child, style, &part);
+    apply_floating_rotation(reader, &mut part, rotation, effective_flip, effective_flip);
+    text_box(reader, child, &mut part, rotation != 0);
     Some((left, top, part))
 }

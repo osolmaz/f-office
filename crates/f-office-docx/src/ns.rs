@@ -75,12 +75,15 @@ pub const VT: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docP
 /// The relationship type suffix of the custom properties part.
 pub const REL_CUSTOM_PROPERTIES: &str = "/custom-properties";
 
+/// Strict WordprocessingML namespace URI (ECMA-376 Part 1 Strict).
+pub const W_STRICT: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
+
 /// The Strict namespaces of ECMA-376 and the Transitional namespaces that this crate reads
 /// them as. Both spellings define the same elements and attributes.
 pub const STRICT_ALIASES: &[(&str, &str)] = &[
     ("http://purl.oclc.org/ooxml/drawingml/diagram", DGM),
     ("http://purl.oclc.org/ooxml/drawingml/chart", C),
-    ("http://purl.oclc.org/ooxml/wordprocessingml/main", W),
+    (W_STRICT, W),
     ("http://purl.oclc.org/ooxml/drawingml/main", A),
     ("http://purl.oclc.org/ooxml/drawingml/picture", PIC),
     ("http://purl.oclc.org/ooxml/officeDocument/relationships", R),

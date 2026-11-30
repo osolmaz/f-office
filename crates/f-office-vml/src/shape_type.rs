@@ -2,8 +2,9 @@
 //! formulas (`v:f eqn`, 14.1.2.5) and the text rectangle of its path (`v:path textboxrect`,
 //! 14.1.2.14), which a format crate lays the text of a shape of the type in.
 
+use f_office_units::fixed::{ONE, angle_of, product, root, rounded, sin_cos};
 use f_office_units::measure::decimal_thousandths;
-use f_office_units::scale::THOUSANDTHS;
+use f_office_units::scale::{DEGREE, THOUSANDTHS};
 use f_office_units::{Edges, Length, div_round_i128};
 
 /// The size of a shape type's coordinates on each axis when its `coordsize` does not say
@@ -82,210 +83,211 @@ fn scale(coordinate: i64, length: Length, size: i64) -> Option<Length> {
     i64::try_from(units).ok().map(Length::from_units)
 }
 
+/// One operation of a VML shape-type formula (`v:f eqn`, ECMA-376 Part 4, 14.1.2.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormulaOp {
+    Val,
+    Sum,
+    Prod,
+    Mid,
+    Abs,
+    Min,
+    Max,
+    If,
+    Sqrt,
+    Mod,
+    Ellipse,
+    SumAngle,
+    Sin,
+    Cos,
+    Tan,
+    Atan2,
+    SinAtan2,
+    CosAtan2,
+}
+
+impl FormulaOp {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "val" => Self::Val,
+            "sum" => Self::Sum,
+            "prod" => Self::Prod,
+            "mid" => Self::Mid,
+            "abs" => Self::Abs,
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "if" => Self::If,
+            "sqrt" => Self::Sqrt,
+            "mod" => Self::Mod,
+            "ellipse" => Self::Ellipse,
+            "sumangle" => Self::SumAngle,
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "tan" => Self::Tan,
+            "atan2" => Self::Atan2,
+            "sinatan2" => Self::SinAtan2,
+            "cosatan2" => Self::CosAtan2,
+            _ => return None,
+        })
+    }
+}
+
+/// One argument of a VML shape-type formula, parsed once before evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormulaArg {
+    Number(i64),
+    Adjust(usize),
+    Formula(usize),
+    Width,
+    Height,
+    XCenter,
+    YCenter,
+}
+
+impl FormulaArg {
+    fn parse(word: &str) -> Option<Self> {
+        if let Some(index) = word.strip_prefix('#') {
+            return Some(Self::Adjust(index.parse().ok()?));
+        }
+        if let Some(index) = word.strip_prefix('@') {
+            return Some(Self::Formula(index.parse().ok()?));
+        }
+        Some(match word {
+            "width" => Self::Width,
+            "height" => Self::Height,
+            "xcenter" => Self::XCenter,
+            "ycenter" => Self::YCenter,
+            _ => Self::Number(word.parse().ok()?),
+        })
+    }
+
+    fn resolve(self, adjust: &[i64], values: &[i64], size: (i64, i64)) -> Option<i64> {
+        match self {
+            Self::Number(value) => Some(value),
+            // An adjust value that the shape and its type leave out is 0.
+            Self::Adjust(index) => Some(adjust.get(index).copied().unwrap_or(0)),
+            Self::Formula(index) => values.get(index).copied(),
+            Self::Width => Some(size.0),
+            Self::Height => Some(size.1),
+            Self::XCenter => Some(size.0 / 2),
+            Self::YCenter => Some(size.1 / 2),
+        }
+    }
+}
+
+/// A parsed VML formula (`v:f eqn`), ready for evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Formula {
+    op: FormulaOp,
+    args: [FormulaArg; 3],
+}
+
+impl Formula {
+    fn parse(equation: &str) -> Option<Self> {
+        let mut words = equation.split_whitespace();
+        let op = FormulaOp::parse(words.next()?)?;
+        let mut args = [FormulaArg::Number(0); 3];
+        for (slot, word) in args.iter_mut().zip(words) {
+            *slot = FormulaArg::parse(word)?;
+        }
+        Some(Self { op, args })
+    }
+
+    fn eval(self, adjust: &[i64], values: &[i64], size: (i64, i64)) -> Option<i64> {
+        let resolved = [
+            i128::from(self.args[0].resolve(adjust, values, size)?),
+            i128::from(self.args[1].resolve(adjust, values, size)?),
+            i128::from(self.args[2].resolve(adjust, values, size)?),
+        ];
+        let value = eval_operation(self.op, resolved)?;
+        i64::try_from(value).ok()
+    }
+}
+
 /// The values of a shape type's formulas `equations`, each the text of a `v:f eqn`, for the
 /// adjust values `adjust` and the coordinates' size `size`: a formula names the adjust values
 /// as `#0`, `#1` and so on, the values of the formulas before it as `@0`, `@1` and so on, and
 /// the size as `width` and `height`. `None` when a formula has an operation or an argument
 /// that F-Office does not read, or a value beyond the range of an `i64`. Each value is a whole
-/// number; a product's division rounds to the nearest, a half up.
+/// number, rounded to the nearest, a half away from 0, via [`f_office_units::fixed`].
 #[must_use]
 pub fn formulas(equations: &[&str], adjust: &[i64], size: (i64, i64)) -> Option<Vec<i64>> {
-    let mut values: Vec<i64> = Vec::with_capacity(equations.len());
-    for equation in equations {
-        let mut words = equation.split_whitespace();
-        let operation = words.next()?;
-        let mut arguments = [0_i64; 3];
-        for (slot, word) in arguments.iter_mut().zip(words) {
-            *slot = argument(word, adjust, &values, size)?;
-        }
-        let value = eval_operation(operation, arguments.map(i128::from))?;
-        values.push(i64::try_from(value).ok()?);
+    let parsed: Vec<Formula> = equations
+        .iter()
+        .map(|equation| Formula::parse(equation))
+        .collect::<Option<_>>()?;
+    let mut values: Vec<i64> = Vec::with_capacity(parsed.len());
+    for formula in parsed {
+        values.push(formula.eval(adjust, &values, size)?);
     }
     Some(values)
 }
 
-/// One degree in VML fixed-point angle units (`fd` = 1/65,536 degree).
-const FD_PER_DEGREE: i128 = 65_536;
+/// One degree in VML fixed-point angle units (`fd` = 1/65,536 degree), matching [`fixed::ONE`].
+const FD_PER_DEGREE: i128 = ONE;
 
-/// A quarter turn (90 degrees) in VML `fd` units.
-const FD_QUARTER: i128 = 90 * FD_PER_DEGREE;
+/// One degree in DrawingML's 60,000ths of a degree: multiplying a VML `fd` angle by `DEGREE_UNIT`
+/// converts it losslessly into [`fixed`]'s angle unit (`65,536ths of 60,000ths of a degree`).
+const DEGREE_UNIT: i128 = DEGREE as i128;
 
-/// Fixed-point unit `2^50` for integer trigonometric evaluations in VML formulas.
-const TRIG_UNIT: i128 = 1 << 50;
-
-/// Fixed-point π, π/2, π/4, and tan(π/8) in units of `2^-50`.
-const TRIG_PI: i128 = 3_537_118_876_014_220;
-const TRIG_HALF_PI: i128 = 1_768_559_438_007_110;
-const TRIG_QUARTER_PI: i128 = 884_279_719_003_555;
-const TRIG_TAN_PI_8: i128 = 466_363_011_288_819;
-
-fn eval_operation(operation: &str, args @ [a, b, c]: [i128; 3]) -> Option<i128> {
-    Some(match operation {
-        "val" => a,
-        "sum" => a + b - c,
-        "prod" if c != 0 => div_round_i128(a * b, c),
-        "mid" => div_round_i128(a + b, 2),
-        "abs" => a.abs(),
-        "min" => a.min(b),
-        "max" => a.max(b),
-        "if" => {
+fn eval_operation(op: FormulaOp, args @ [a, b, c]: [i128; 3]) -> Option<i128> {
+    Some(match op {
+        FormulaOp::Val => a,
+        FormulaOp::Sum => a.checked_add(b)?.checked_sub(c)?,
+        FormulaOp::Prod if c != 0 => rounded(a.checked_mul(b)?, c),
+        FormulaOp::Mid => rounded(a.checked_add(b)?, 2),
+        FormulaOp::Abs => a.checked_abs()?,
+        FormulaOp::Min => a.min(b),
+        FormulaOp::Max => a.max(b),
+        FormulaOp::If => {
             if a > 0 {
                 b
             } else {
                 c
             }
         }
-        "sqrt" if a >= 0 => a.isqrt(),
-        "mod" => eval_mod(a, b, c)?,
-        "ellipse" if b != 0 => eval_ellipse(a, b, c)?,
-        _ => return eval_trig_operation(operation, args),
+        FormulaOp::Sqrt => root(u128::try_from(a).ok()?),
+        FormulaOp::Mod => eval_mod(a, b, c)?,
+        FormulaOp::Ellipse if b != 0 => eval_ellipse(a, b, c)?,
+        FormulaOp::Prod | FormulaOp::Ellipse => return None,
+        other => return eval_trig_operation(other, args),
     })
 }
 
-fn eval_trig_operation(operation: &str, [a, b, c]: [i128; 3]) -> Option<i128> {
-    Some(match operation {
-        "sumangle" => a
+fn eval_trig_operation(op: FormulaOp, [a, b, c]: [i128; 3]) -> Option<i128> {
+    Some(match op {
+        FormulaOp::SumAngle => a
             .checked_add(b.checked_mul(FD_PER_DEGREE)?)?
             .checked_sub(c.checked_mul(FD_PER_DEGREE)?)?,
-        "sin" => div_round_i128(a.checked_mul(sin_cos_fd(b).0)?, TRIG_UNIT),
-        "cos" => div_round_i128(a.checked_mul(sin_cos_fd(b).1)?, TRIG_UNIT),
-        "tan" => {
-            let (s, cs) = sin_cos_fd(b);
-            if cs == 0 {
+        FormulaOp::Sin => product(a, sin_cos(b.checked_mul(DEGREE_UNIT)?)[0]),
+        FormulaOp::Cos => product(a, sin_cos(b.checked_mul(DEGREE_UNIT)?)[1]),
+        FormulaOp::Tan => {
+            let [sin, cos] = sin_cos(b.checked_mul(DEGREE_UNIT)?);
+            if cos == 0 {
                 return None;
             }
-            div_round_i128(a.checked_mul(s)?, cs)
+            rounded(a.checked_mul(sin)?, cos)
         }
-        "atan2" => eval_atan2_fd(a, b)?,
-        "sinatan2" => eval_trig_atan2(a, c, b, c)?,
-        "cosatan2" => eval_trig_atan2(a, b, b, c)?,
+        FormulaOp::Atan2 => rounded(angle_of(a, b), DEGREE_UNIT),
+        FormulaOp::SinAtan2 if b != 0 || c != 0 => product(a, sin_cos(angle_of(b, c))[0]),
+        FormulaOp::CosAtan2 if b != 0 || c != 0 => product(a, sin_cos(angle_of(b, c))[1]),
         _ => return None,
     })
 }
 
-/// Pure-integer `(sin, cos)` of `angle_fd` (in 1/65,536ths of a degree) in units of `2^-50`,
-/// using a 10-term Taylor series on `[0, π/2]`.
-fn sin_cos_fd(angle_fd: i128) -> (i128, i128) {
-    let quarter = angle_fd.div_euclid(FD_QUARTER);
-    let rest = angle_fd.rem_euclid(FD_QUARTER);
-    let x = div_round_i128(rest * TRIG_HALF_PI, FD_QUARTER);
-    let sq = div_round_i128(x * x, TRIG_UNIT);
-    let (mut sin, mut cos) = (x, TRIG_UNIT);
-    let (mut sin_t, mut cos_t) = (x, TRIG_UNIT);
-    for n in 1_i128..=10 {
-        let step = 2 * n;
-        sin_t = -div_round_i128(div_round_i128(sin_t * sq, TRIG_UNIT), step * (step + 1));
-        cos_t = -div_round_i128(div_round_i128(cos_t * sq, TRIG_UNIT), (step - 1) * step);
-        sin += sin_t;
-        cos += cos_t;
-    }
-    match quarter.rem_euclid(4) {
-        0 => (sin, cos),
-        1 => (cos, -sin),
-        2 => (-sin, -cos),
-        _ => (-cos, sin),
-    }
-}
-
-/// Pure-integer `atan(t)` for `0 <= t <= TRIG_UNIT` (units of `2^-50`) using reduction at
-/// `tan(π/8)` and a 14-term alternating power series.
-fn atan_fixed(t: i128) -> i128 {
-    let (reduced, offset) = if t > TRIG_TAN_PI_8 {
-        (
-            div_round_i128((t - TRIG_UNIT) * TRIG_UNIT, t + TRIG_UNIT),
-            TRIG_QUARTER_PI,
-        )
-    } else {
-        (t, 0)
-    };
-    let sq = div_round_i128(reduced * reduced, TRIG_UNIT);
-    let mut sum = reduced;
-    let mut power = reduced;
-    for n in 1_i128..=14 {
-        power = -div_round_i128(power * sq, TRIG_UNIT);
-        sum += div_round_i128(power, 2 * n + 1);
-    }
-    offset + sum
-}
-
-/// Evaluates VML `atan2 x y` (ECMA-376 Part 4, 14.1.2.5: first arg is `x`, second is `y`) in
-/// fixed-point `fd` (`1/65,536` degree) units using pure `i128` arithmetic.
-fn eval_atan2_fd(x: i128, y: i128) -> Option<i128> {
-    if x == 0 && y == 0 {
-        return Some(0);
-    }
-    let (ax, ay) = (x.abs(), y.abs());
-    let first_quad = if ax >= ay {
-        atan_fixed(div_round_i128(ay.checked_mul(TRIG_UNIT)?, ax))
-    } else {
-        TRIG_HALF_PI - atan_fixed(div_round_i128(ax.checked_mul(TRIG_UNIT)?, ay))
-    };
-    let rad = match (x >= 0, y >= 0) {
-        (true, true) => first_quad,
-        (false, true) => TRIG_PI - first_quad,
-        (false, false) => first_quad - TRIG_PI,
-        (true, false) => -first_quad,
-    };
-    Some(div_round_i128(rad.checked_mul(2 * FD_QUARTER)?, TRIG_PI))
-}
-
-/// Evaluates `round(a * num / sqrt(x^2 + y^2))` for `sinatan2` and `cosatan2` in pure `i128`.
-fn eval_trig_atan2(a: i128, num: i128, x: i128, y: i128) -> Option<i128> {
-    const HYPO_SCALE: i128 = 1 << 20;
-    if x == 0 && y == 0 {
-        return None;
-    }
-    let sum_sq = x
-        .checked_mul(x)?
-        .checked_add(y.checked_mul(y)?)?
-        .checked_mul(HYPO_SCALE * HYPO_SCALE)?;
-    let hypot_scaled = sum_sq.isqrt();
-    if hypot_scaled == 0 {
-        return None;
-    }
-    let numerator = a.checked_mul(num)?.checked_mul(HYPO_SCALE)?;
-    Some(div_round_i128(numerator, hypot_scaled))
-}
-
 fn eval_mod(a: i128, b: i128, c: i128) -> Option<i128> {
-    Some(
-        a.checked_mul(a)?
-            .checked_add(b.checked_mul(b)?)?
-            .checked_add(c.checked_mul(c)?)?
-            .isqrt(),
-    )
+    let sq = |v: i128| v.unsigned_abs().checked_mul(v.unsigned_abs());
+    let sum = sq(a)?.checked_add(sq(b)?)?.checked_add(sq(c)?)?;
+    Some(root(sum))
 }
 
 fn eval_ellipse(a: i128, b: i128, c: i128) -> Option<i128> {
     let diff = b.checked_mul(b)?.checked_sub(a.checked_mul(a)?)?;
-    if diff < 0 {
-        return None;
-    }
-    let root = diff.checked_mul(c.checked_mul(c)?)?.isqrt();
-    Some(div_round_i128(if c < 0 { -root } else { root }, b.abs()))
-}
-
-/// The value of an argument `word` of a formula.
-fn argument(word: &str, adjust: &[i64], values: &[i64], size: (i64, i64)) -> Option<i64> {
-    if let Some(index) = word.strip_prefix('#') {
-        // An adjust value that the shape and its type leave out is 0.
-        return Some(
-            adjust
-                .get(index.parse::<usize>().ok()?)
-                .copied()
-                .unwrap_or(0),
-        );
-    }
-    if let Some(index) = word.strip_prefix('@') {
-        return values.get(index.parse::<usize>().ok()?).copied();
-    }
-    match word {
-        "width" => Some(size.0),
-        "height" => Some(size.1),
-        "xcenter" => Some(size.0 / 2),
-        "ycenter" => Some(size.1 / 2),
-        _ => word.parse().ok(),
-    }
+    let mag = u128::try_from(diff)
+        .ok()?
+        .checked_mul(c.unsigned_abs().checked_mul(c.unsigned_abs())?)?;
+    let magnitude = root(mag);
+    Some(rounded(if c < 0 { -magnitude } else { magnitude }, b.abs()))
 }
 
 /// The text rectangle of a shape of the preset type `preset` (`o:spt`), whose type gives the

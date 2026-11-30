@@ -9,7 +9,7 @@ const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(scriptsDir, "..");
 const repoDir = path.resolve(pkgDir, "..", "..");
 
-const { init, Renderer, wasmMemoryBytes } = await import(
+const { init, Renderer, createMemorySource, wasmMemoryBytes } = await import(
   path.join(pkgDir, "dist", "index.js")
 );
 
@@ -117,8 +117,47 @@ try {
     }
     const pdf = doc.writePdf();
     assert.equal(Buffer.from(pdf.subarray(0, 5)).toString("ascii"), "%PDF-");
+
+    // Verify streaming writePdfTo matches writePdf byte-for-byte.
+    const streamedChunks = [];
+    const pdfWarnings = doc.writePdfTo((chunk) => {
+      streamedChunks.push(Buffer.from(chunk));
+    });
+    assert.deepEqual(pdfWarnings, []);
+    assert.ok(streamedChunks.length >= 1, "expected at least one PDF chunk");
+    const streamedPdf = Buffer.concat(streamedChunks);
+    assert.deepEqual(streamedPdf, Buffer.from(pdf));
   } finally {
     doc.free();
+  }
+
+  // Verify zero-copy random-access ByteSource path (fontsNeededSource + openDocxSource).
+  let readCalls = 0;
+  const memSource = createMemorySource(sampleDocx);
+  const countingSource = {
+    byteLength: memSource.byteLength,
+    readAt(offset, length) {
+      readCalls += 1;
+      return memSource.readAt(offset, length);
+    },
+  };
+  const sourceNeeds = Renderer.fontsNeededSource(countingSource, "word-win");
+  assert.deepEqual(sourceNeeds, needs);
+  assert.ok(readCalls > 0, "expected random-access readAt calls");
+
+  const docFromSource = renderer.openDocxSource(countingSource, {
+    target: "word-win",
+    limits: "mobile",
+  });
+  try {
+    assert.equal(docFromSource.pageCount(), 1);
+    const pdfFromSource = docFromSource.writePdf();
+    assert.equal(
+      Buffer.from(pdfFromSource.subarray(0, 5)).toString("ascii"),
+      "%PDF-",
+    );
+  } finally {
+    docFromSource.free();
   }
 } finally {
   renderer.free();

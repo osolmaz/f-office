@@ -857,7 +857,7 @@ impl RunRecord {
                     .name
                     .namespace
                     .map_or_default(|id| doc.namespace_uri(id).to_owned());
-                let local = element.name.local.clone();
+                let local = element.name.local.to_owned();
                 let value = if namespace == W && ON_OFF_RUN_PROPERTIES.contains(&local.as_str()) {
                     RecordValue::OnOff(crate::on_off::element(doc, child, W))
                 } else {
@@ -865,7 +865,7 @@ impl RunRecord {
                         .attributes
                         .iter()
                         .filter(|attribute| {
-                            attribute.name.prefix.as_deref() != Some("xmlns")
+                            attribute.name.prefix != Some("xmlns")
                                 && !(attribute.name.prefix.is_none()
                                     && attribute.name.local == "xmlns")
                         })
@@ -875,8 +875,8 @@ impl RunRecord {
                                     .name
                                     .namespace
                                     .map_or_default(|id| doc.namespace_uri(id).to_owned()),
-                                attribute.name.local.clone(),
-                                attribute.value.clone(),
+                                attribute.name.local.to_owned(),
+                                attribute.value.to_owned(),
                             )
                         })
                         .collect();
@@ -1106,6 +1106,162 @@ impl Body {
         out
     }
 
+    /// Streams `<w:body>` direct child elements one block at a time from raw `main_bytes` using
+    /// the byte ranges in `streamed`, parsing each block into a transient single-block XML
+    /// fragment with exact part byte spans and dropping it before reading the next block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Xml`] if any streamed block fails XML fragment parsing.
+    pub(crate) fn read_streamed(
+        main_bytes: &[u8],
+        streamed: &f_office_xml::StreamedBody,
+        (main_part, xml_limits): (&str, &f_office_xml::Limits),
+        reading: &mut crate::parts::Reading<'_>,
+        (settings, mode): (ReaderSettings, ModeRules),
+    ) -> Result<Self, crate::Error> {
+        let mut out = Self {
+            part: std::rc::Rc::new(f_office_warnings::Name::new(main_part)),
+            ..Self::default()
+        };
+        let mut parts: Vec<StreamedSection> = Vec::new();
+        let mut bookmarks = Vec::new();
+        let mut text_columns: Vec<(usize, f_office_warnings::Name)> = Vec::new();
+        let mut marks = 0;
+        let mut seen_undeclared: HashSet<String> = HashSet::new();
+
+        for range in &streamed.children {
+            let Some(slice) = main_bytes.get(range.clone()) else {
+                continue;
+            };
+            let frag = Document::parse_fragment_with_aliases_at(
+                slice,
+                &streamed.in_scope,
+                crate::ns::STRICT_ALIASES,
+                u64::try_from(range.start).unwrap_or(u64::MAX),
+                xml_limits,
+            )
+            .map_err(crate::Error::Xml)?;
+            for prefix in frag.document().undeclared_prefixes() {
+                if seen_undeclared.insert(prefix.clone()) {
+                    crate::parts::undeclared_prefixes(
+                        main_part,
+                        std::slice::from_ref(prefix),
+                        reading.warnings,
+                    );
+                }
+            }
+            let Some(&child) = frag.nodes().first() else {
+                continue;
+            };
+            crate::parts::read_with(
+                frag.document(),
+                (main_part, child),
+                reading,
+                |part_reader, node| {
+                    let doc = part_reader.doc;
+                    let block = read_block(part_reader, node);
+                    let shapes = part_reader.take_text_columns();
+                    if let Some(mut block) = block {
+                        give_bookmarks(&mut bookmarks, &mut block);
+                        give_marks(&mut marks, &mut block);
+                        if !shapes.is_empty() && doc.is(node, W, "p") {
+                            let outside = outside_text_boxes(doc, node);
+                            let block_idx = out.blocks.len();
+                            for shape in shapes {
+                                if outside.contains(&shape) {
+                                    let name = doc.element(shape).map_or_default(|e| {
+                                        f_office_warnings::Name::new(e.name.local)
+                                    });
+                                    text_columns.push((block_idx, name));
+                                }
+                            }
+                        }
+                        out.push_streamed_block(part_reader, node, block, &mut parts);
+                    } else if doc.is(node, W, "sectPr") {
+                        let sect = read_section_part(part_reader, node, 0);
+                        parts.push(StreamedSection::Body(Box::new(sect)));
+                    } else if doc.is(node, W, "bookmarkStart") {
+                        bookmarks.extend(bookmark_run(doc, node));
+                    } else if doc.is(node, W, "sdt") || doc.is(node, W, "sdtContent") {
+                        marks += crate::params::TEXT_BUFFER_MARK_LENGTH;
+                    }
+                },
+            );
+        }
+
+        out.finish_streamed_sections(parts);
+
+        // Emit VML text-column warnings and resolve body-level fields using a minimal empty XML
+        // document (neither step inspects XML nodes).
+        let empty = Document::parse(b"<r/>", xml_limits).map_err(crate::Error::Xml)?;
+        let empty_root = empty.root().map_err(crate::Error::Xml)?;
+        crate::parts::read_with(
+            &empty,
+            (main_part, empty_root),
+            reading,
+            |part_reader, _| {
+                warn_streamed_text_columns(part_reader, &out.sections, &text_columns);
+                inherit_references(&mut out.sections);
+                keep_section_ends(&mut out.blocks, &out.sections, (settings, mode));
+                out.table_of_contents = toc::read(&out.blocks);
+                resolve_fields(part_reader, &mut out.blocks, settings.body_updates());
+                fields::keep_stored_properties(&mut out.blocks);
+            },
+        );
+        Ok(out)
+    }
+
+    /// Finalizes the body's [`Sections`] list from streamed section markers.
+    fn finish_streamed_sections(&mut self, mut parts: Vec<StreamedSection>) {
+        let count = self.blocks.len();
+        self.without_section = parts.is_empty();
+        let own = match parts.pop() {
+            Some(StreamedSection::Body(mut sect)) => {
+                sect.end = count;
+                Some(*sect)
+            }
+            other => {
+                parts.extend(other);
+                None
+            }
+        };
+        let before = parts
+            .into_iter()
+            .map(|part| match part {
+                StreamedSection::Ended(sect) => *sect,
+                StreamedSection::Body(mut sect) => {
+                    sect.end = count;
+                    *sect
+                }
+            })
+            .collect();
+        let last = own.unwrap_or_else(|| SectionPart {
+            end: count,
+            ..SectionPart::default()
+        });
+        self.sections = Sections::ending_with(before, last);
+    }
+
+    /// Adds a streamed block and records any paragraph-level `w:sectPr` ending at this block.
+    fn push_streamed_block(
+        &mut self,
+        reader: &mut PartReader,
+        node: NodeId,
+        block: Block,
+        parts: &mut Vec<StreamedSection>,
+    ) {
+        let doc = reader.doc;
+        self.blocks.push(block);
+        let inner = doc
+            .child(node, W, "pPr")
+            .and_then(|ppr| doc.child(ppr, W, "sectPr"));
+        if let Some(sect) = inner.filter(|_| doc.is(node, W, "p")) {
+            let part = read_section_part(reader, sect, self.blocks.len());
+            parts.push(StreamedSection::Ended(Box::new(part)));
+        }
+    }
+
     /// Adds a block of the body, and to `parts` the section that a paragraph's `w:sectPr` ends
     /// there.
     fn push_block(
@@ -1203,6 +1359,32 @@ thread_local! {
 fn count_text_column_step() {
     #[cfg(test)]
     TEXT_COLUMN_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+/// Emits deferred VML text-column warnings for streamed `<w:body>` blocks that fall inside
+/// multi-column sections.
+fn warn_streamed_text_columns(
+    reader: &mut PartReader,
+    sections: &Sections<SectionPart>,
+    shapes: &[(usize, f_office_warnings::Name)],
+) {
+    let mut parts = sections.iter().peekable();
+    for (index, element_name) in shapes {
+        while parts.next_if(|part| *index >= part.end).is_some() {}
+        let columns = parts.peek().map_or(1, |part| part.section.columns.count);
+        if columns > 1 {
+            crate::vml::warn_text_column_named(reader, element_name.clone());
+        }
+    }
+}
+
+/// A `w:sectPr` encountered while streaming `<w:body>` blocks.
+#[derive(Debug)]
+enum StreamedSection {
+    /// Section ended by a paragraph's `w:pPr/w:sectPr`.
+    Ended(Box<SectionPart>),
+    /// Body-level `w:sectPr` whose `end` is set once all blocks are counted.
+    Body(Box<SectionPart>),
 }
 
 /// A `w:sectPr` of the body as the reader meets it, in the order of the body.

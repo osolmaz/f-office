@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use f_office_paint::{
-    AlphaMix, DisplayList, GroupPlaces, ImageFormat, ImageItem, Item, JpegQuality, JpegSample,
-    JpegShare, MAX_DECODED_BYTES, MAX_DECODED_BYTES_TO_WRITE_AGAIN, PaletteClass, PictureCrop,
-    Resampler,
+    AlphaMix, DEFAULT_IMAGE_BYTES_CACHE, DisplayList, GroupPlaces, ImageData, ImageFormat, ImageId,
+    ImageItem, ImageLoader, ImageRef, Item, JpegQuality, JpegSample, JpegShare, LruBytesCache,
+    MAX_DECODED_BYTES, MAX_DECODED_BYTES_TO_WRITE_AGAIN, PaletteClass, PictureCrop, Resampler,
+    next_store_id,
 };
 use f_office_units::div_round_i128;
 
@@ -85,12 +86,13 @@ impl Hash for SamePlace {
 }
 
 /// What the writer reads from the header of a picture file: the pixel size of a JPEG or PNG
-/// file, when the header gives it, and the class of the palette of a PNG file
-/// ([`png_palette_class`]).
+/// file, when the header gives it, the class of the palette of a PNG file
+/// ([`png_palette_class`]), and whether a PNG file has an RGB color type (2 or 6).
 #[derive(Clone, Copy)]
 struct Header {
     pixels: Option<(usize, usize)>,
     palette: Option<PaletteClass>,
+    png_rgb: bool,
 }
 
 impl Header {
@@ -100,16 +102,176 @@ impl Header {
             ImageFormat::Jpeg => Self {
                 pixels: jpeg_header(data).map(|header| header.pixels),
                 palette: None,
+                png_rgb: false,
             },
             ImageFormat::Png => Self {
                 pixels: png_header(data).map(|header| header.pixels),
                 palette: png_palette_class(data),
+                png_rgb: png_color_type(data).is_some_and(|kind| RGB_TYPES.contains(&kind)),
             },
             _ => Self {
                 pixels: None,
                 palette: None,
+                png_rgb: false,
             },
         }
+    }
+
+    /// Reads the header of a lazy [`ImageRef`] from a bounded leading prefix, falling back to full
+    /// bytes only if a JPEG header lies past the prefix.
+    fn of_lazy(handle: &ImageRef, format: ImageFormat) -> Self {
+        if let Some(prefix) = handle.load_prefix(64 * 1024) {
+            let header = Self::of(&prefix, format);
+            if header.pixels.is_some() || format != ImageFormat::Jpeg {
+                return header;
+            }
+        }
+        handle.load().map_or(
+            Self {
+                pixels: None,
+                palette: None,
+                png_rgb: false,
+            },
+            |full| Self::of(&full, format),
+        )
+    }
+}
+
+/// Deferred rewrite rule for one lazy [`ImageRef`].
+#[derive(Clone, Copy, Debug)]
+enum LazyRewriteKind {
+    Jpeg {
+        quality: JpegQuality,
+    },
+    PngOrJpeg {
+        quality: JpegQuality,
+        share: JpegShare,
+        jpeg_sample: Option<JpegSample>,
+    },
+    Png,
+}
+
+/// Specification stored per deduplicated lazy image rewrite (no decoded/re-encoded bytes pinned).
+#[derive(Clone, Debug)]
+struct LazyRewriteSpec {
+    source: ImageRef,
+    format: ImageFormat,
+    part: Option<Part>,
+    size: Option<Resampled>,
+    kind: LazyRewriteKind,
+    crop: PictureCrop,
+    alpha_mix: AlphaMix,
+}
+
+/// Deduplication key for lazy image rewrites.
+type LazyKey = (ImageId, Option<Part>, Option<Resampled>);
+
+/// Lazily performs target picture rewriting (`jpeg_again`, `png_or_jpeg`, `png_again`) on demand
+/// when a page or tile is rasterized or emitted to PDF, behind a bounded 16 MiB LRU cache.
+#[derive(Debug)]
+struct LazyRewritingLoader {
+    store_id: u64,
+    specs: Mutex<LazySpecTable>,
+    cache: LruBytesCache,
+}
+
+#[derive(Debug, Default)]
+struct LazySpecTable {
+    list: Vec<LazyRewriteSpec>,
+    by_key: HashMap<LazyKey, u32>,
+}
+
+impl LazyRewritingLoader {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            store_id: next_store_id(),
+            specs: Mutex::new(LazySpecTable::default()),
+            cache: LruBytesCache::new(DEFAULT_IMAGE_BYTES_CACHE),
+        })
+    }
+
+    fn intern(self: &Arc<Self>, key: LazyKey, spec: LazyRewriteSpec) -> ImageRef {
+        let byte_len = spec.source.byte_len();
+        let index = {
+            let Ok(mut table) = self.specs.lock() else {
+                return spec.source;
+            };
+            if let Some(&existing) = table.by_key.get(&key) {
+                existing
+            } else {
+                let next = u32::try_from(table.list.len()).unwrap_or(u32::MAX);
+                table.list.push(spec);
+                table.by_key.insert(key, next);
+                next
+            }
+        };
+        ImageRef::new(
+            ImageId::new(self.store_id, index),
+            byte_len,
+            Arc::clone(self) as Arc<dyn ImageLoader>,
+        )
+    }
+
+    fn spec(&self, index: u32) -> Option<LazyRewriteSpec> {
+        let table = self.specs.lock().ok()?;
+        let idx = usize::try_from(index).ok()?;
+        table.list.get(idx).cloned()
+    }
+}
+
+impl ImageLoader for LazyRewritingLoader {
+    fn load(&self, index: u32) -> Option<Arc<[u8]>> {
+        self.load_with_format(index, ImageFormat::Unknown)
+            .map(|(bytes, _)| bytes)
+    }
+
+    fn load_with_format(
+        &self,
+        index: u32,
+        fallback: ImageFormat,
+    ) -> Option<(Arc<[u8]>, ImageFormat)> {
+        if let Some(cached) = self.cache.get(index) {
+            return Some(cached);
+        }
+        let spec = self.spec(index)?;
+        let raw = spec.source.load()?;
+        let dummy_resampling =
+            |_pixels: (usize, usize), _palette: Option<PaletteClass>, _item: &ImageItem| None;
+        let rewritten = match spec.kind {
+            LazyRewriteKind::Jpeg { quality } => {
+                jpeg_again(&raw, (spec.part, spec.size), quality, spec.crop)
+                    .map(|bytes| (bytes, ImageFormat::Jpeg))
+            }
+            LazyRewriteKind::PngOrJpeg {
+                quality,
+                share,
+                jpeg_sample,
+            } => {
+                let rewriting = Rewriting {
+                    quality: Some(quality),
+                    jpeg_share: Some(share),
+                    jpeg_sample,
+                    crop: spec.crop,
+                    alpha_mix: spec.alpha_mix,
+                    resampling: &dummy_resampling,
+                };
+                png_or_jpeg(&raw, (spec.part, spec.size), (quality, share), rewriting)
+            }
+            LazyRewriteKind::Png => {
+                png_again(&raw, (spec.part, spec.size), spec.alpha_mix, spec.crop)
+                    .map(|bytes| (bytes, ImageFormat::Png))
+            }
+        };
+        let (bytes, format) = rewritten.unwrap_or((
+            raw,
+            if spec.format == ImageFormat::Unknown {
+                fallback
+            } else {
+                spec.format
+            },
+        ));
+        self.cache.insert(index, Arc::clone(&bytes), format);
+        Some((bytes, format))
     }
 }
 
@@ -178,63 +340,180 @@ pub fn write_pictures_again(
     warnings: &mut Warnings,
 ) -> DisplayList {
     let mut files = Files::default();
+    let mut lazy_headers: HashMap<(ImageId, ImageFormat), Header> = HashMap::new();
     let mut written: HashMap<Key, Option<Written>> = HashMap::new();
+    let lazy_loader = LazyRewritingLoader::new();
     let mut pages = Vec::new();
     for page in list.into_pages() {
         pages.push(page.map_items(|mut items| {
             for image in page_images(&mut items) {
-                let (data, format) = (&image.image.data, image.image.format);
-                let file = files.number(data);
-                let header = files.header(file, data, format);
-                // A turned picture has no pixel size of its own here.
-                let own = header.pixels.filter(|_| image.turn.is_none());
-                let part = own
-                    .filter(|_| rewriting.crop.keeps_visible_part())
-                    .and_then(|own| visible_part(image, own));
-                let drawn = part.map_or_else(|| image.clone(), |_| at_clip(image));
-                let shown = part.map(|[left, top, right, bottom]| (right - left, bottom - top));
-                let size = shown
-                    .or(own)
-                    .and_then(|pixels| (rewriting.resampling)(pixels, header.palette, &drawn));
-                let key = (file, part, size);
-                let data = &image.image.data;
-                let again = match (format, rewriting.quality, rewriting.jpeg_share) {
-                    (ImageFormat::Jpeg, Some(quality), _) => {
-                        written.entry(key).or_insert_with(|| {
-                            jpeg_again(data, (part, size), quality, rewriting.crop)
-                                .map(|file| (file, ImageFormat::Jpeg))
-                        })
+                match &image.image.data {
+                    ImageData::Lazy(handle) => {
+                        let handle = handle.clone();
+                        rewrite_lazy_image(
+                            image,
+                            handle,
+                            rewriting,
+                            (&mut lazy_headers, &lazy_loader),
+                            warnings,
+                        );
                     }
-                    (ImageFormat::Png, Some(quality), Some(share))
-                        if png_color_type(data).is_some_and(|kind| RGB_TYPES.contains(&kind)) =>
-                    {
-                        written.entry(key).or_insert_with(|| {
-                            png_or_jpeg(data, (part, size), (quality, share), rewriting)
-                        })
+                    ImageData::Inline(data) => {
+                        let data = Arc::clone(data);
+                        rewrite_inline_image(
+                            image,
+                            &data,
+                            rewriting,
+                            (&mut files, &mut written),
+                            warnings,
+                        );
                     }
-                    (ImageFormat::Png, _, _) if part.is_some() || size.is_some() => {
-                        written.entry(key).or_insert_with(|| {
-                            png_again(data, (part, size), rewriting.alpha_mix, rewriting.crop)
-                                .map(|file| (file, ImageFormat::Png))
-                        })
-                    }
-                    _ => continue,
-                };
-                let Some((data, format)) = again else {
-                    warnings.push(Warning::PictureNotWrittenAgain { format });
-                    continue;
-                };
-                let (data, format) = (Arc::clone(data), *format);
-                if part.is_some() {
-                    *image = drawn;
                 }
-                image.image.data = data;
-                image.image.format = format;
             }
             items
         }));
     }
     DisplayList::new(pages)
+}
+
+/// Computes target-rewritten crop (`part`), drawn geometry (`drawn`), and resampled size (`size`)
+/// from an image's header alone.
+fn rewrite_geometry(
+    image: &ImageItem,
+    header: Header,
+    rewriting: Rewriting,
+) -> (Option<Part>, ImageItem, Option<Resampled>) {
+    let own = header.pixels.filter(|_| image.turn.is_none());
+    let part = own
+        .filter(|_| rewriting.crop.keeps_visible_part())
+        .and_then(|own| visible_part(image, own));
+    let drawn = part.map_or_else(|| image.clone(), |_| at_clip(image));
+    let shown = part.map(|[left, top, right, bottom]| (right - left, bottom - top));
+    let size = shown
+        .or(own)
+        .and_then(|pixels| (rewriting.resampling)(pixels, header.palette, &drawn));
+    (part, drawn, size)
+}
+
+/// Selects the lazy rewrite rule for `format` and `header`, or `None` when the image stays as is.
+fn lazy_rewrite_kind(
+    format: ImageFormat,
+    header: Header,
+    rewriting: Rewriting,
+    part: Option<Part>,
+    size: Option<Resampled>,
+) -> Option<LazyRewriteKind> {
+    match (format, rewriting.quality, rewriting.jpeg_share) {
+        (ImageFormat::Jpeg, Some(quality), _) => Some(LazyRewriteKind::Jpeg { quality }),
+        (ImageFormat::Png, Some(quality), Some(share)) if header.png_rgb => {
+            Some(LazyRewriteKind::PngOrJpeg {
+                quality,
+                share,
+                jpeg_sample: rewriting.jpeg_sample,
+            })
+        }
+        (ImageFormat::Png, _, _) if part.is_some() || size.is_some() => Some(LazyRewriteKind::Png),
+        _ => None,
+    }
+}
+
+/// Returns `true` when header dimensions alone exceed the decoded-RGBA byte limit for rewriting.
+fn exceeds_rewrite_limit(own: Option<(usize, usize)>, format: ImageFormat) -> bool {
+    let Some((width, height)) = own else {
+        return false;
+    };
+    let rgba_bytes = (width as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(4);
+    let limit = if format == ImageFormat::Png {
+        MAX_DECODED_BYTES_TO_WRITE_AGAIN
+    } else {
+        MAX_DECODED_BYTES
+    };
+    rgba_bytes > limit
+}
+
+/// Attaches a deferred [`LazyRewritingLoader`] handle to a lazy [`ImageItem`] using only its
+/// header, without decoding or re-encoding pixels during `Document::open`.
+fn rewrite_lazy_image(
+    image: &mut ImageItem,
+    handle: ImageRef,
+    rewriting: Rewriting,
+    (lazy_headers, lazy_loader): (
+        &mut HashMap<(ImageId, ImageFormat), Header>,
+        &Arc<LazyRewritingLoader>,
+    ),
+    warnings: &mut Warnings,
+) {
+    let format = image.image.format;
+    let header = *lazy_headers
+        .entry((handle.id(), format))
+        .or_insert_with(|| Header::of_lazy(&handle, format));
+    let (part, drawn, size) = rewrite_geometry(image, header, rewriting);
+    let Some(kind) = lazy_rewrite_kind(format, header, rewriting, part, size) else {
+        return;
+    };
+    if exceeds_rewrite_limit(header.pixels.filter(|_| image.turn.is_none()), format) {
+        warnings.push(Warning::PictureNotWrittenAgain { format });
+        return;
+    }
+    if part.is_some() {
+        *image = drawn;
+    }
+    let new_handle = lazy_loader.intern(
+        (handle.id(), part, size),
+        LazyRewriteSpec {
+            source: handle,
+            format,
+            part,
+            size,
+            kind,
+            crop: rewriting.crop,
+            alpha_mix: rewriting.alpha_mix,
+        },
+    );
+    image.image.data = ImageData::Lazy(new_handle);
+}
+
+/// Eagerly rewrites an inline [`ImageItem`] (used for synthetic images and direct unit tests).
+fn rewrite_inline_image(
+    image: &mut ImageItem,
+    data: &Arc<[u8]>,
+    rewriting: Rewriting,
+    (files, written): (&mut Files, &mut HashMap<Key, Option<Written>>),
+    warnings: &mut Warnings,
+) {
+    let format = image.image.format;
+    let file = files.number(data);
+    let header = files.header(file, data, format);
+    let (part, drawn, size) = rewrite_geometry(image, header, rewriting);
+    let key = (file, part, size);
+    let again = match (format, rewriting.quality, rewriting.jpeg_share) {
+        (ImageFormat::Jpeg, Some(quality), _) => written.entry(key).or_insert_with(|| {
+            jpeg_again(data, (part, size), quality, rewriting.crop)
+                .map(|file| (file, ImageFormat::Jpeg))
+        }),
+        (ImageFormat::Png, Some(quality), Some(share)) if header.png_rgb => written
+            .entry(key)
+            .or_insert_with(|| png_or_jpeg(data, (part, size), (quality, share), rewriting)),
+        (ImageFormat::Png, _, _) if part.is_some() || size.is_some() => {
+            written.entry(key).or_insert_with(|| {
+                png_again(data, (part, size), rewriting.alpha_mix, rewriting.crop)
+                    .map(|file| (file, ImageFormat::Png))
+            })
+        }
+        _ => return,
+    };
+    let Some((rewritten, out_format)) = again else {
+        warnings.push(Warning::PictureNotWrittenAgain { format });
+        return;
+    };
+    let (rewritten, out_format) = (Arc::clone(rewritten), *out_format);
+    if part.is_some() {
+        *image = drawn;
+    }
+    image.image.data = ImageData::Inline(rewritten);
+    image.image.format = out_format;
 }
 
 /// The pictures that the writer writes as the page's own among `items`: each picture item, and
