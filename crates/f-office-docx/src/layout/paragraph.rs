@@ -583,8 +583,13 @@ impl Layout<'_> {
                 .checked_sub(1)
                 .and_then(|before| resolved.get(before))
                 .map_or(after_kept_row, kept);
+            let drawings_top =
+                self.y + gap_parts(self.previous.as_ref(), &resolved_paragraph.props).after;
+            let floating_pushes =
+                !self.page_has_no_line() && self.floating_overflows_page(paragraph, drawings_top);
             if self.column.cell.is_none()
-                && self.keep_breaks(paragraphs, &resolved, (index, chained), rest)
+                && (self.keep_breaks(paragraphs, &resolved, (index, chained), rest)
+                    || floating_pushes)
             {
                 // A paragraph that starts the next column or page this way has no space above
                 // it, but after a continuous section end it keeps the rest of its space before
@@ -799,6 +804,9 @@ impl Layout<'_> {
         (mut y, mut space_before): (Length, Length),
         (bottom, whole): (Length, bool),
     ) -> Option<(Length, bool)> {
+        if self.floating_overflows_page(paragraph, y - space_before) {
+            return None;
+        }
         let (lines, mark, _) = self.prepare(paragraph, r);
         let may_split = !whole && splits_kept(r, lines.len());
         let frame = self.frame(r);

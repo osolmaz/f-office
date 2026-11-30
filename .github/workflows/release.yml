@@ -87,7 +87,7 @@ jobs:
           )
           for layer in "${LAYERS[@]}"; do
             for crate in ${layer}; do
-              if cargo info "${crate}@${VERSION}" >/dev/null 2>&1; then
+              if curl -fsSL -A "f-office-release/1.0" "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null 2>&1; then
                 echo "Skipping ${crate}@${VERSION} (already published)"
                 continue
               fi

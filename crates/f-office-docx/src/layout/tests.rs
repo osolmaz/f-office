@@ -2449,3 +2449,40 @@ fn a_blanks_only_line_ending_in_a_manual_break_takes_the_breaks_face() {
     assert_eq!(nbsp24_br9, empty_br24);
     assert!(empty_br24 > empty_br9);
 }
+
+#[test]
+fn wrapped_floating_overflowing_body_bottom_pushes_anchor_paragraph_to_next_page() {
+    use super::testing::{NORMAL, find, lay_out};
+    use crate::ns::{A, WP, WPS};
+    let filler: String = (0..40)
+        .map(|_| r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="293" w:lineRule="exact"/></w:pPr><w:r><w:t>L</w:t></w:r></w:p>"#)
+        .collect();
+    let anchor = |y_emu: i64, wrap: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="293" w:lineRule="exact"/></w:pPr><w:r><w:drawing><wp:anchor xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>3810000</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>{y_emu}</wp:posOffset></wp:positionV><wp:extent cx="1524000" cy="1524000"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{wrap}<wp:docPr id="1" name="B"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r><w:r><w:t>A</w:t></w:r></w:p>"#
+        )
+    };
+    let sq = r#"<wp:wrapSquare wrapText="bothSides"/>"#;
+
+    // Mode 15 wrapped 120 pt box at y=658 overflows body_bottom (720) -> anchor moves to page 2.
+    let pushed = lay_out(&(filler.clone() + &anchor(0, sq)), NORMAL, Some(15));
+    assert_eq!(find(&pushed, 'A').0, 1);
+
+    // Negative offset (-80 pt) keeps box inside body_bottom -> anchor stays on page 1.
+    let neg_ok = lay_out(
+        &(filler.clone() + &anchor(-1_016_000, sq)),
+        NORMAL,
+        Some(15),
+    );
+    assert_eq!(find(&neg_ok, 'A').0, 0);
+
+    // wrapNone and mode 14 stay on page 1.
+    let unwrapped = lay_out(
+        &(filler.clone() + &anchor(0, "<wp:wrapNone/>")),
+        NORMAL,
+        Some(15),
+    );
+    assert_eq!(find(&unwrapped, 'A').0, 0);
+    let old_mode = lay_out(&(filler + &anchor(0, sq)), NORMAL, Some(14));
+    assert_eq!(find(&old_mode, 'A').0, 0);
+}

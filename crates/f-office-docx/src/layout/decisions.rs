@@ -1310,8 +1310,8 @@ pub(in crate::layout) fn wrap_outline<T>(quirks: &Quirks, outline: T) -> Option<
     }
 }
 
-/// The height of the band over which a line meets the outline of a tight or through wrap from
-/// its top: its height `height`, or under automatic multiple spacing above single spacing its
+/// The height of the band down from a line's top over which it meets wraps beside which text
+/// flows: its height `height`, or under automatic multiple spacing above single spacing its
 /// single line `single` where the target tests that (`LineWrapBand::SingleLine`).
 pub(in crate::layout) fn line_wrap_band(
     quirks: &Quirks,

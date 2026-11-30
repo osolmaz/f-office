@@ -434,6 +434,15 @@ impl Line {
             .any(|p| !is_space(&p.piece) && run_rtl(&p.piece) == Some(false))
     }
 
+    /// Whether the line holds text of a run with `w:rtl`: a glyph of such a run that is
+    /// not a space.
+    #[must_use]
+    pub(crate) fn holds_right_to_left_text(&self) -> bool {
+        self.placed
+            .iter()
+            .any(|p| !is_space(&p.piece) && run_rtl(&p.piece) == Some(true))
+    }
+
     /// The index of the last piece that is not a trailing space, of text or of an operator
     /// where an equation breaks, or of the last space at the line's end that counts as its
     /// written text ([`Self::written_end_spaces`]).

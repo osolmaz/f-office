@@ -493,6 +493,62 @@ impl Layout<'_> {
         clamped - offset
     }
 
+    /// Whether this layout clamps body wrapped drawings vertically between the top margin and the
+    /// body bottom (`keeps_drawings_below_top_margin`, compatibility mode 15 and later).
+    fn clamps_floating_vertically(&self, drawing: &Floating) -> bool {
+        drawing.wrap.is_some()
+            && self.page.is_none()
+            && self.column.cell.is_none()
+            && drawing.v.from.follows_text()
+            && self.settings.mode_rules.keeps_drawings_below_top_margin()
+    }
+
+    /// Whether any wrapped floating drawing anchored to `paragraph` (placed from its paragraph or
+    /// line, excluding `later` anchors that belong to a later page) would overflow the body bottom
+    /// at `paragraph_top` and require clamping above `paragraph_top`, in which case Word moves the
+    /// anchor paragraph and its drawing to the next page (compatibility mode 15 and later).
+    pub(super) fn floating_overflows_page(
+        &mut self,
+        paragraph: &Paragraph,
+        paragraph_top: Length,
+    ) -> bool {
+        if self.page.is_some() || self.column.cell.is_some() || self.story.is_some() {
+            return false;
+        }
+        let later = self.context.earlier.later_anchors.of(paragraph.id);
+        let page = self.output.pages.len();
+        let body_bottom = self.body_bottom_of(page);
+        let s = self.section;
+        let horizontal = areas(s.width, s.left, s.right);
+        for (index, drawing) in floatings(paragraph).enumerate() {
+            if later.contains(&index) || !self.clamps_floating_vertically(drawing) {
+                continue;
+            }
+            let (p, notes) = self.body_margins(drawing);
+            let vertical = areas(p.height, p.top, p.bottom + notes);
+            let (size, inset) = sized(drawing, &horizontal, &vertical);
+            let size = self.fitted(drawing, size);
+            let Edges { top, bottom, .. } = self.aligned_effect(drawing, size);
+            let y = place(
+                drawing.v,
+                (size.height, top, bottom),
+                inset.1,
+                &vertical,
+                paragraph_top,
+            );
+            let Some((_, vis_height)) = visual_size(drawing, size) else {
+                continue;
+            };
+            let offset = (size.height - vis_height).div_toward_zero(2);
+            let vis_top = y + offset;
+            let ceiling = body_bottom - vis_height - drawing.effect.bottom;
+            if vis_top > ceiling && ceiling < paragraph_top {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The top of a drawing at `y` with `size`, which from Word 2013 stays between the top margin
     /// `margin` and the bottom of the body area (above any tall footer), including its
     /// `wp:effectExtent`, when the drawing lies in the body, text wraps around it and it is placed
@@ -506,10 +562,7 @@ impl Layout<'_> {
         size: Size,
         (margin, paragraph): (Length, Length),
     ) -> Length {
-        let wraps = drawing.wrap.is_some();
-        let modern = self.settings.mode_rules.keeps_drawings_below_top_margin();
-        let body = self.page.is_none() && self.column.cell.is_none();
-        if !wraps || !modern || !body || !drawing.v.from.follows_text() {
+        if !self.clamps_floating_vertically(drawing) {
             return y;
         }
         let eff = drawing.effect;
@@ -1541,28 +1594,25 @@ impl Square {
 }
 
 impl Layout<'_> {
-    /// Where a line of `height` with its top at `top`, which starts at `start` from the column
-    /// edge with `width`, may go beside the drawings of the page, as narrowed pieces, when a
-    /// drawing is in its way. A drawing on the line's left moves its start to the wrap edge
-    /// plus `kept`, the part of its start that it keeps beside a drawing; a frame or a floating
-    /// table moves it to the wrap edge plus its whole start ([`StartPastWrap`]). `None` means
-    /// that no drawing is in the way. A start of `None` means that the line does not fit
-    /// beside the drawing and must go below it, to the returned top, which a tight or through
-    /// wrap can give in steps of `step` (`Square::line_end`). The line meets the bounds of the
-    /// wraps over its `height`, and the outline of a tight or through wrap over `band` from its
-    /// top (`Layout::wrap_band`).
+    /// Where a line whose wrap band from `top` has height `band` (`Layout::wrap_band`), which
+    /// starts at `start` from the column edge with `width`, may go beside the drawings of the
+    /// page, as narrowed pieces, when a drawing is in its way. A drawing on the line's left moves
+    /// its start to the wrap edge plus `kept`, the part of its start that it keeps beside a
+    /// drawing; a frame or a floating table moves it to the wrap edge plus its whole start
+    /// ([`StartPastWrap`]). `None` means that no drawing is in the way. A start of `None` means
+    /// that the line does not fit beside the drawing and must go below it, to the returned top,
+    /// which a tight or through wrap can give in steps of `step` (`Square::line_end`).
     pub(super) fn beside(
         &self,
-        (top, (height, band), step): (Length, (Length, Length), Length),
+        (top, band_height, step): (Length, Length, Length),
         (start, width): (Length, Length),
         kept: Length,
     ) -> Option<Beside> {
-        let band_height = band;
         let band = (top, top + band_height);
         let (meeting, across): (Vec<&Square>, Vec<(Length, Length)>) = self
             .squares
             .iter()
-            .filter(|s| top < s.bottom && top + height > s.top)
+            .filter(|s| top < s.bottom && top + band_height > s.top)
             .filter_map(|s| s.across(band).map(|edges| (s, edges)))
             .unzip();
         let column_left = self.column.left;
@@ -1613,13 +1663,11 @@ impl Layout<'_> {
         ))
     }
 
-    /// The heights over which the line `size` meets the wraps of the page from its top: its
-    /// height, which meets the wraps' bounds, and the band that meets the outline of a tight or
-    /// through wrap, its height or its single line where the target tests that
+    /// The height of the band down from a line's top over which the line `size` meets the wraps
+    /// of the page: its height, or its single line where the target tests that
     /// (`decisions::line_wrap_band`).
-    pub(super) fn wrap_band(&self, size: &super::line::height::LineBox) -> (Length, Length) {
-        let band = decisions::line_wrap_band(&self.context.quirks, (size.height, size.step()));
-        (size.height, band)
+    pub(super) fn wrap_band(&self, size: &super::line::height::LineBox) -> Length {
+        decisions::line_wrap_band(&self.context.quirks, (size.height, size.step()))
     }
 
     /// Moves the current position below every drawing that starts above it and reaches

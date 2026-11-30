@@ -992,11 +992,11 @@ fn wrap_band_baseline(wrap: &str, spacing: &str, band: LineWrapBand) -> i64 {
 }
 
 #[test]
-fn a_line_of_multiple_spacing_meets_an_outline_over_its_single_line() {
-    // A line of double spacing is 20 pt high over a single line of 10 pt. The outline's top,
-    // 12 to 15 pt down across the page, lies in its extra: the whole line meets the outline
-    // and goes below the box, 72 pt down, and its single line does not. An exact line of 20 pt
-    // meets the outline under both.
+fn a_line_of_multiple_spacing_meets_wraps_over_its_single_line() {
+    // A line of double spacing is 20 pt high over a single line of 10 pt. Both a slanted
+    // polygon outline and a square wrap whose top lies in the 10 pt extra (12 to 15 pt down)
+    // push the line below the box under WholeLine and leave it on the first line under
+    // SingleLine. An exact line of 20 pt meets the wrap under both.
     const DOUBLE: &str = r#"<w:pPr><w:spacing w:line="480" w:lineRule="auto"/></w:pPr>"#;
     const EXACT_20: &str = r#"<w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr>"#;
     let moves = |wrap, spacing| {
@@ -1009,6 +1009,32 @@ fn a_line_of_multiple_spacing_meets_an_outline_over_its_single_line() {
             moves(THROUGH_SLANTED_TOP, EXACT_20),
         ],
         [du(1440), 0]
+    );
+
+    let square_in_extra = |spacing: &str, band: LineWrapBand| {
+        let target = on_base_with(|p| p.with_variant(band));
+        let shape = AnchoredShape {
+            across: ("page", 0),
+            down: ("paragraph", 15 * 12_700),
+            size: (7_772_400, 914_400),
+            wrap: r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+            outline: None,
+            text: None,
+        };
+        let body = format!(
+            "<w:p>{spacing}<w:r>{}</w:r><w:r><w:t>x</w:t></w:r></w:p>",
+            shape.drawing()
+        );
+        let pass = pass_with(&body, (NORMAL, None), None, Numbering::default(), target);
+        find(&pass.list, 'x').2
+    };
+    assert!(
+        square_in_extra(DOUBLE, LineWrapBand::WholeLine)
+            > square_in_extra(DOUBLE, LineWrapBand::SingleLine)
+    );
+    assert_eq!(
+        square_in_extra(EXACT_20, LineWrapBand::WholeLine),
+        square_in_extra(EXACT_20, LineWrapBand::SingleLine)
     );
 }
 

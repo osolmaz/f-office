@@ -5975,9 +5975,9 @@ pub enum StepEnd {
 }
 quirk!(StepEnd: AtBottom, PastBottom);
 
-/// Over which band a line meets the outline of a tight or through wrap (`PolygonWrap::Outline`):
-/// where the outline on the band ends the line's room, and whether a step of a blocked line
-/// has room. The bounds of every wrap meet the line over its whole height.
+/// Over which band from a line's top it meets the wraps beside which text flows (their bounds,
+/// the outline of a tight or through wrap under `PolygonWrap::Outline`, and whether a step of a
+/// blocked line has room).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineWrapBand {
     /// The whole line, from its top to its bottom, under every line spacing. This is

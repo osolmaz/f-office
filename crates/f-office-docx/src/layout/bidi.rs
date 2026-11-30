@@ -154,21 +154,15 @@ fn run_end(placed: &[crate::lines::Placed], start: usize) -> usize {
 }
 
 /// In a run without `w:rtl` that holds no right-to-left letter and no Arabic number, every
-/// character that is not a left-to-right letter is treated as left-to-right. Runs containing a
-/// right-to-left letter keep their original classes apart from numeric tokens.
+/// character that is not a left-to-right letter is treated as left-to-right (including spaces).
+/// Runs containing a right-to-left letter keep their original classes apart from numeric tokens.
 fn left_run(run: &[crate::lines::Placed], stands: &mut [Stand]) {
     let foreign = |class| matches!(class, BidiClass::R | BidiClass::AL | BidiClass::AN);
     if run.iter().any(|p| foreign(class_of(&p.piece))) {
         return;
     }
-    // Spaces alongside other characters keep their original class; a run of spaces alone is left-to-right.
-    let spaces = run.iter().all(|p| class_of(&p.piece) == BidiClass::WS);
     for (placed, stand) in run.iter().zip(stands) {
-        let own = match class_of(&placed.piece) {
-            BidiClass::L | BidiClass::NSM => true,
-            BidiClass::WS => !spaces,
-            _ => false,
-        };
+        let own = matches!(class_of(&placed.piece), BidiClass::L | BidiClass::NSM);
         if !own {
             *stand = Stand::Left;
         }
@@ -342,9 +336,12 @@ fn end_spaces(line: &Line) -> usize {
         .count()
 }
 
-/// For each space at the end of `line`, in the line's order, whether its run has `w:rtl`;
-/// none for a line of spaces only.
-pub(in crate::layout) fn end_space_runs(line: &Line) -> impl Iterator<Item = bool> + '_ {
+/// For each space at the end of `line`, in the line's order, whether its run's `w:rtl` equals
+/// `want`; none for a line of spaces only.
+pub(in crate::layout) fn end_space_runs(
+    line: &Line,
+    want: bool,
+) -> impl Iterator<Item = bool> + '_ {
     let spaces = end_spaces(line);
     let first = match line.placed.len() - spaces {
         0 => line.placed.len(),
@@ -354,7 +351,7 @@ pub(in crate::layout) fn end_space_runs(line: &Line) -> impl Iterator<Item = boo
         .get(first..)
         .unwrap_or_default()
         .iter()
-        .map(|p| run_rtl(&p.piece) == Some(true))
+        .map(move |p| run_rtl(&p.piece) == Some(want))
 }
 
 /// The pieces of [`visual`] and their directions.
@@ -554,7 +551,10 @@ mod tests {
         // A Latin word, then a run with `w:rtl` of a Hebrew word and the space after it at the
         // line's end. Kept at its run's level, the space lies at the Hebrew word's left.
         let mut mixed = marked_from("ab \u{5d0}\u{5d1} ", 3);
-        assert_eq!(super::end_space_runs(&mixed).collect::<Vec<_>>(), [true]);
+        assert_eq!(
+            super::end_space_runs(&mixed, true).collect::<Vec<_>>(),
+            [true]
+        );
         let plain = visual(&mixed, false);
         assert_eq!(shown(&plain.line), "ab \u{5d1}\u{5d0} ");
         assert_eq!(plain.written, 5);
@@ -641,6 +641,40 @@ mod tests {
         assert_eq!(after, [format!("{D2}ef#*{D1}"), format!("{D1}ef#*{D2}")]);
         let space = both(&[(H1, true), (" ", false), (H2, true)]);
         assert_eq!(space, [format!("{D2} {D1}"), format!("{D1} {D2}")]);
+    }
+
+    #[test]
+    fn draws_the_spaces_of_a_run_without_rtl_from_the_left() {
+        // Spaces alongside punctuation or Latin letters in a run without `w:rtl` keep the
+        // run's left-to-right order in a right-to-left paragraph too.
+        assert_eq!(both(&[("- ", false), (H1, true)])[0], format!("{D1}- "));
+        assert_eq!(both(&[("ab ", false), (H1, true)])[0], format!("{D1}ab "));
+        assert_eq!(
+            both(&[(H1, true), ("   ef", false)])[0],
+            format!("   ef{D1}")
+        );
+        assert_eq!(
+            both(&[(H1, true), ("  ef", false), (H2, true)])[0],
+            format!("{D2}  ef{D1}")
+        );
+        assert_eq!(
+            both(&[(H1, true), ("ef  ", false), (H2, true)])[0],
+            format!("{D2}ef  {D1}")
+        );
+    }
+
+    #[test]
+    fn puts_a_kept_line_end_space_of_an_ltr_run_after_its_word_in_bidi() {
+        let mut mixed = runs(&[(H1, true), ("   ef ", false)]);
+        assert!(mixed.holds_right_to_left_text());
+        assert_eq!(
+            super::end_space_runs(&mixed, false).collect::<Vec<_>>(),
+            [true]
+        );
+        mixed.written_end_spaces = 1;
+        let kept = visual(&mixed, true);
+        assert_eq!(shown(&kept.line), format!("   ef {D1}"));
+        assert_eq!(kept.written, 8);
     }
 
     #[test]
@@ -809,14 +843,14 @@ mod tests {
         mixed.placed[9].piece = Piece::Note(NoteNumber::of_index(0));
         assert_eq!(
             ordering_text(&mixed.placed),
-            "\u{200E}\u{200E}\u{200E} x \u{200E}\u{200E}\u{200E}\u{FFFC}\u{200E}\u{200E}\u{200E}\u{200E}"
+            "\u{200E}\u{200E}\u{200E}\u{200E}x\u{200E}\u{200E}\u{200E}\u{200E}\u{FFFC}\u{200E}\u{200E}\u{200E}\u{200E}"
         );
         if let Piece::Glyph(glyph) = &mut mixed.placed[12].piece {
             glyph.direction = crate::text::RunDirection::of(true, None);
         }
         assert_eq!(
             ordering_text(&mixed.placed),
-            "\u{200E}\u{200E}\u{200E} x \u{200E}\u{200E}\u{200E}\u{FFFC}\u{200E}\u{200E}\u{200F}\u{200E}"
+            "\u{200E}\u{200E}\u{200E}\u{200E}x\u{200E}\u{200E}\u{200E}\u{200E}\u{FFFC}\u{200E}\u{200E}\u{200F}\u{200E}"
         );
     }
 }

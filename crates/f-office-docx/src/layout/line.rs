@@ -532,22 +532,26 @@ impl Layout<'_> {
         (paginate, before)
     }
 
-    /// `line` with the spaces at its end that count as its written text in a left-to-right
-    /// paragraph of the properties `props`, where the target keeps their runs' right-to-left
-    /// level ([`decisions::kept_end_spaces`]): the line then measures, aligns and justifies
+    /// `line` with the spaces at its end that count as its written text in a paragraph of the
+    /// properties `props`, where the target keeps opposite-direction trailing spaces at their
+    /// runs' level ([`decisions::kept_end_spaces`]): the line then measures, aligns and justifies
     /// them with its other written pieces.
     pub(super) fn written_end_spaces<'l>(
         &self,
         line: &'l Line,
         props: &ParaProps,
     ) -> Cow<'l, Line> {
-        if props.flags().bidi {
-            return Cow::Borrowed(line);
-        }
+        let bidi = props.flags().bidi;
         match decisions::kept_end_spaces(
             &self.context.quirks,
-            || line.holds_left_to_right_text(),
-            super::bidi::end_space_runs(line),
+            || {
+                if bidi {
+                    line.holds_right_to_left_text()
+                } else {
+                    line.holds_left_to_right_text()
+                }
+            },
+            super::bidi::end_space_runs(line, !bidi),
         ) {
             0 => Cow::Borrowed(line),
             kept => Cow::Owned(Line {
