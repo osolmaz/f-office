@@ -140,10 +140,13 @@ impl ImageRef {
     }
 }
 
+/// The debug form names the image by its index within its loader and its length, and leaves out
+/// the loader's store identifier: that identifier counts the loaders of the whole process, so a
+/// document laid out after another one would print another form of the same items.
 impl fmt::Debug for ImageRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageRef")
-            .field("id", &self.id)
+            .field("index", &self.id.index)
             .field("byte_len", &self.byte_len)
             .finish_non_exhaustive()
     }
@@ -439,6 +442,29 @@ mod tests {
             (true, true, true)
         );
         assert_eq!(cache.total_bytes(), 8);
+    }
+
+    /// A loader that has no images.
+    #[derive(Debug)]
+    struct Empty;
+
+    impl ImageLoader for Empty {
+        fn load(&self, _index: u32) -> Option<Arc<[u8]>> {
+            None
+        }
+    }
+
+    #[test]
+    fn an_image_handles_debug_form_is_the_same_for_every_store() {
+        let loader: Arc<dyn ImageLoader> = Arc::new(Empty);
+        let first = ImageRef::new(ImageId::new(next_store_id(), 3), 120, Arc::clone(&loader));
+        let second = ImageRef::new(ImageId::new(next_store_id(), 3), 120, loader);
+        assert_ne!(first.id(), second.id());
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
+        assert_eq!(
+            format!("{first:?}"),
+            "ImageRef { index: 3, byte_len: 120, .. }"
+        );
     }
 
     #[test]

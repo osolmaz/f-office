@@ -74,6 +74,7 @@ defineFOfficeDocsElement();
 - `open`: fires when Page 1 is ready (`detail: { pageCount, zoomSteps, headings, complete }`).
 - `pageschange`: fires as more pages arrive (`detail: { pageCount, headings, complete }`).
 - `progress`: fires across `engine`, `scan`, `fonts`, `layout`, and `render` stages (`detail: OpenProgress` with `stage`, `loaded`, `total`, `fraction`, `pagesReady`, and `complete`).
+- `fidelitychange`: fires when layout finishes with a typed `FidelityReport` (`exact` | `approximate` | `degraded`, per-font match status, missing-glyph groups, and render omissions) or `null` when closed (also readable via `el.fidelity` / `docs.fidelity`).
 
 ## Headless React 19 snippet
 

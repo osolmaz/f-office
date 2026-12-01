@@ -27,12 +27,13 @@ export function Page() {
 
 ## Custom header & navigation (`<DocsProvider>`)
 
-Compose your own header (brand links, Next.js / React Router `<Link>`, site navigation) using `<DocsProvider>` and the exported header primitives:
+Compose your own header (brand links, Next.js / React Router `<Link>`, site navigation) using `<DocsProvider>` and the exported header primitives (add `<DocsFidelityBanner />` below your `<header>` to show the dismissible banner when fonts fall back or content is degraded; `<DocsTitle />` includes the header fidelity indicator automatically):
 
 ```tsx
 import {
   DocsCanvas,
   DocsDialogs,
+  DocsFidelityBanner,
   DocsMark,
   DocsOpenButton,
   DocsOutlineButton,
@@ -57,6 +58,7 @@ export function DocsRoute() {
           <DocsThemeButton />
           <DocsOpenButton />
         </header>
+        <DocsFidelityBanner />
         <DocsCanvas />
         <DocsDialogs />
       </DocsProvider>
@@ -67,7 +69,7 @@ export function DocsRoute() {
 
 ## Headless React 19 wrapper (`<FOfficeDocs />`)
 
-For zero UI chrome (no header, menus, floating outline button, dialogs, or stylesheet required; pass `outlineButton` if you want the floating outline toggle), with optional `onProgress` and `onPagesChange` callbacks for progressive Page-1-first loading:
+For zero UI chrome (no header, menus, floating outline button, dialogs, or stylesheet required; pass `outlineButton` if you want the floating outline toggle), with optional `onProgress`, `onPagesChange`, and `onFidelityChange` callbacks:
 
 ```tsx
 import { FOfficeDocs } from "@f-office/docs-react";
@@ -82,6 +84,7 @@ export function EmbeddedDoc({ file }: { file: File }) {
         onPagesChange={({ pageCount, complete }) =>
           console.log(`${pageCount}${complete ? "" : "…"} pages`)
         }
+        onFidelityChange={(report) => console.log(report?.level)}
       />
     </div>
   );
