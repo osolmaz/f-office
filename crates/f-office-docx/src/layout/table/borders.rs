@@ -426,6 +426,9 @@ impl Layout<'_> {
     /// Draws the own box of a cell in a table with cell spacing, for a row from `top` with its
     /// cells' content down to `bottom`. The lines lie inside the box, the bottom line below
     /// `bottom`, and each edge of the box goes to the device grid toward the inside of the box.
+    /// Where the spacing is zero and the target places such lines by their inner edges
+    /// ([`decisions::cell_box_inner_edges`]), each single line goes where [`inner_edges`] puts
+    /// it, and the box runs from the outer edge of one line to that of the other.
     fn cell_box(&mut self, slot: &Slot, gaps: Gaps, (top, bottom): (Length, Length)) {
         let b = &slot.borders;
         let device = self.device;
@@ -433,22 +436,49 @@ impl Layout<'_> {
             let down = device.floor(v);
             if up && down < v { device.ceil(v) } else { down }
         };
-        let (x0, x1) = (
-            inward(slot.left + gaps.left, true),
-            inward(slot.right - gaps.right, false),
+        let mut place = BoxPlace::new(
+            (
+                b,
+                (
+                    inward(slot.left + gaps.left, true),
+                    inward(slot.right - gaps.right, false),
+                ),
+            ),
+            (
+                inward(top + gaps.top, true),
+                inward(bottom + width(b.bottom), false),
+            ),
         );
-        let (y0, y1) = (
-            inward(top + gaps.top, true),
-            inward(bottom + width(b.bottom), false),
-        );
-        for (border, y) in [(b.top, y0), (b.bottom, y1 - width(b.bottom))] {
+        if gaps.spacing == Length::ZERO && decisions::cell_box_inner_edges(&self.context.quirks) {
+            place.take_inner_edges(&inner_edges(
+                &device,
+                (b, &slot.margins),
+                (slot.left + gaps.left, slot.right - gaps.right),
+                (top, bottom + width(b.bottom)),
+                (gaps.top, gaps.closing),
+            ));
+        }
+        let BoxPlace {
+            left,
+            right,
+            top,
+            bottom,
+            right_line,
+            bottom_line,
+        } = place;
+        for (border, y) in [(b.top, top), (b.bottom, bottom_line)] {
             if let Some(border) = border {
-                self.border_rect(border, Point { x: x0, y }, x1 - x0, Direction::Across);
+                self.border_rect(
+                    border,
+                    Point { x: left, y },
+                    right - left,
+                    Direction::Across,
+                );
             }
         }
-        for (border, x) in [(b.left, x0), (b.right, x1 - width(b.right))] {
+        for (border, x) in [(b.left, left), (b.right, right_line)] {
             if let Some(border) = border {
-                self.border_rect(border, Point { x, y: y0 }, y1 - y0, Direction::Down);
+                self.border_rect(border, Point { x, y: top }, bottom - top, Direction::Down);
             }
         }
     }
@@ -471,23 +501,37 @@ impl Layout<'_> {
             return;
         };
         let lines = shape.grid.outline(index);
-        let x0 = first.left - width(lines.left).div_toward_zero(2);
-        let x1 = last.right + width(lines.right).div_toward_zero(2);
+        let mut x0 = first.left - width(lines.left).div_toward_zero(2);
+        let mut x1 = last.right + width(lines.right).div_toward_zero(2);
+        // Where the cells' boxes touch and the target places their lines by their inner edges,
+        // the table's top, the row's bottom and the outer edge of the line below the table lie
+        // on their nearest dots, the line below is drawn up from that edge, and the lines across
+        // end at the outer edge of the drawn right line.
+        let device = self.device;
+        let on_dots =
+            spacing == Length::ZERO && decisions::cell_box_inner_edges(&self.context.quirks);
+        let (top, bottom) = if on_dots {
+            x0 = device.snap(x0);
+            if let Some(right) = lines.right.filter(|border| border.lines().len() == 1) {
+                x1 = device.snap(last.right - right.width.div_toward_zero(2))
+                    + device.table_line_thickness(right.width);
+            }
+            (device.snap(top), bottom)
+        } else {
+            (top, bottom)
+        };
         if let Some(border) = opening {
             self.border_rect(border, Point { x: x0, y: top }, x1 - x0, Direction::Across);
         }
-        let closing = match end {
-            OutlineEnd::Row => None,
-            OutlineEnd::Table => Some((spacing, lines.bottom)),
-            OutlineEnd::Page(line) => Some((Length::ZERO, line)),
-        };
-        let mut end = bottom;
-        if let Some((gap, line)) = closing {
-            end += gap;
-            if let Some(border) = line {
-                self.border_rect(border, Point { x: x0, y: end }, x1 - x0, Direction::Across);
+        let mut end = match end {
+            OutlineEnd::Row => bottom,
+            OutlineEnd::Table => {
+                self.closing_line((x0, x1), bottom + spacing, lines.bottom, on_dots)
             }
-            end += width(line);
+            OutlineEnd::Page(line) => self.closing_line((x0, x1), bottom, line, on_dots),
+        };
+        if on_dots {
+            end = device.snap(end);
         }
         for (border, x) in [(lines.left, first.left), (lines.right, last.right)] {
             if let Some(border) = border {
@@ -500,6 +544,28 @@ impl Layout<'_> {
                 );
             }
         }
+    }
+
+    /// Draws `line`, the table's own line that closes it or its part on the page, from `x0` to
+    /// `x1` across and down from `top`, and returns the foot of the line. Where `on_dots` holds,
+    /// a single line is drawn up from the nearest dot of its foot.
+    fn closing_line(
+        &mut self,
+        (x0, x1): (Length, Length),
+        top: Length,
+        line: Option<Border>,
+        on_dots: bool,
+    ) -> Length {
+        let foot = top + width(line);
+        if let Some(border) = line {
+            let at = if on_dots && border.lines().len() == 1 {
+                self.device.snap(foot) - self.device.table_line_thickness(border.width)
+            } else {
+                top
+            };
+            self.border_rect(border, Point { x: x0, y: at }, x1 - x0, Direction::Across);
+        }
+        foot
     }
 
     /// Draws the bottom border of a cell below `y`, from the left edge of the line on the left
@@ -1446,6 +1512,116 @@ fn dashes(b: Edges<Length>, dash: DashStyle, direction: Direction) -> Vec<Edges<
         at = next;
     }
     out
+}
+
+/// Where the lines of a cell's own box lie: the box's outer edges, and the left edge of its
+/// right line and the top edge of its bottom line.
+struct BoxPlace {
+    left: Length,
+    right: Length,
+    top: Length,
+    bottom: Length,
+    right_line: Length,
+    bottom_line: Length,
+}
+
+impl BoxPlace {
+    /// The box from `left` to `right` across and from `top` to `bottom` down, each line of
+    /// `borders` inside its edge.
+    fn new(
+        (borders, (left, right)): (&Sides<Option<Border>>, (Length, Length)),
+        (top, bottom): (Length, Length),
+    ) -> Self {
+        Self {
+            left,
+            right,
+            top,
+            bottom,
+            right_line: right - width(borders.right),
+            bottom_line: bottom - width(borders.bottom),
+        }
+    }
+
+    /// Moves each line that `edges` places to its inner edge, with its thickness outward, and
+    /// the box's edge to the line's outer edge.
+    fn take_inner_edges(&mut self, edges: &Sides<Option<(Length, Length)>>) {
+        if let Some((at, thick)) = edges.left {
+            self.left = at - thick;
+        }
+        if let Some((at, thick)) = edges.right {
+            (self.right_line, self.right) = (at, at + thick);
+        }
+        if let Some((at, thick)) = edges.top {
+            self.top = at - thick;
+        }
+        if let Some((at, thick)) = edges.bottom {
+            (self.bottom_line, self.bottom) = (at, at + thick);
+        }
+    }
+}
+
+/// The inner edge of each single side line of a cell's own box, the edge toward the cell's
+/// content, with the line's thickness on `device`, in a table whose cell spacing is zero, for a
+/// box of the cell `margins` whose exact edges lie at `left` and `right` across, and whose row
+/// runs down from `top` to `bottom`, with the widths of the table's own lines above the box,
+/// `opening`, and below it, `closing` (zero where none).
+///
+/// Each line's inner edge lies its side's margin, rounded to the nearest whole dots, outside the
+/// edge of the cell's text on the dots, but the line stays inside the box: its outer edge lies
+/// no further out than the box edge's nearest dot, a half up. Across, each edge of the box goes
+/// to whole twips, a half up, and the edge of the text, the line's width and the margin inside
+/// that edge, rounds to the nearest dot, a half up. Down, the row's top and the outer edge of the
+/// table's line below the box go to their nearest dots, a half up, and the box lies inside the
+/// table's lines above and below; the top of the text lies the line's own width and the top
+/// margin below the box's top, and the bottom of the text the line's own width and the bottom
+/// margin above the box's bottom, each rounded to the nearest dot, a half toward the content.
+/// The line keeps its thickness on the device outward from its inner edge.
+fn inner_edges(
+    device: &Device,
+    (borders, margins): (&Sides<Option<Border>>, &Sides<Length>),
+    (left, right): (Length, Length),
+    (top, bottom): (Length, Length),
+    (opening, closing): (Length, Length),
+) -> Sides<Option<(Length, Length)>> {
+    let single = |border: Option<Border>| {
+        border
+            .filter(|border| border.lines().len() == 1)
+            .map(|border| (border.width, device.table_line_thickness(border.width)))
+    };
+    let twips = |v: Length| v.nearest_whole(Length::UNITS_PER_TWIP);
+    let (m, on_dots) = (margins, |margin: Length| device.snap(margin));
+    let (left, right) = (twips(left), twips(right));
+    let (top, foot) = (
+        device.snap(top) + opening,
+        device.snap(bottom + closing) - closing,
+    );
+    Sides {
+        left: single(borders.left).map(|(width, thick)| {
+            let text = device.snap(left + width + m.left);
+            (
+                (text - on_dots(m.left)).max(device.snap(left) + thick),
+                thick,
+            )
+        }),
+        right: single(borders.right).map(|(width, thick)| {
+            let text = device.snap(right - width - m.right);
+            (
+                (text + on_dots(m.right)).min(device.snap(right) - thick),
+                thick,
+            )
+        }),
+        top: single(borders.top).map(|(width, thick)| {
+            let text = device.snap(top + width + m.top);
+            ((text - on_dots(m.top)).max(device.snap(top) + thick), thick)
+        }),
+        bottom: single(borders.bottom).map(|(width, thick)| {
+            let text = device.snap_half_down(foot - width - m.bottom);
+            (
+                (text + on_dots(m.bottom)).min(device.snap(foot) - thick),
+                thick,
+            )
+        }),
+    }
 }
 
 #[cfg(test)]

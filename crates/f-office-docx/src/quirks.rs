@@ -1970,6 +1970,30 @@ pub enum PagePartJunctions {
 }
 quirk!(PagePartJunctions: Whole, Cut);
 
+/// Where the side lines of each cell's own box lie in a table whose cell spacing is zero
+/// (`w:tblCellSpacing w:w="0"`), where the boxes of neighbor cells touch
+/// (`layout/table/borders.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellBoxLines {
+    /// Each edge of the box goes to the device's grid toward the inside of the box, and each
+    /// line lies inside its edge.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Inward,
+    /// Each single line keeps its dot width and puts the edge toward the cell's content, its
+    /// inner edge, the cell's margin on that side, rounded to whole dots, outside the edge of
+    /// the content on the dots, but never so far out that the line passes the nearest dot of
+    /// the box's edge. Across, the box's edge goes to whole twips, a half up, and the content's
+    /// edge to the nearest dot, a half up. Down, the row's edge goes to its nearest dot, a half
+    /// up, and the content's edge to the nearest dot, a half toward the content.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    InnerEdges,
+}
+quirk!(CellBoxLines: Inward, InnerEdges);
+
 /// Where the lines of a merged cell (`w:vMerge`) whose content is centered or at the bottom
 /// take their dots, once the merged cell ends in a row of the page where it starts
 /// (`layout/table/rows.rs`).
@@ -6658,6 +6682,8 @@ pub struct Quirks {
     pub(crate) split_row_fills: SplitRowFills,
     /// See [`PagePartJunctions`].
     pub(crate) page_part_junctions: PagePartJunctions,
+    /// See [`CellBoxLines`].
+    pub(crate) cell_box_lines: CellBoxLines,
     /// See [`MergedCellLines`].
     pub(crate) merged_cell_lines: MergedCellLines,
     /// See [`HiddenLastMark`].
@@ -7129,7 +7155,7 @@ pub struct Quirks {
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 280] = [
+pub const NAMES: [&str; 281] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -7174,6 +7200,7 @@ pub const NAMES: [&str; 280] = [
     LaterPartWidows::NAME,
     SplitRowFills::NAME,
     PagePartJunctions::NAME,
+    CellBoxLines::NAME,
     MergedCellLines::NAME,
     TableIndent::NAME,
     RightToLeftEdge::NAME,
@@ -7499,6 +7526,7 @@ impl Quirks {
             later_part_widows: one(variant)?,
             split_row_fills: one(variant)?,
             page_part_junctions: one(variant)?,
+            cell_box_lines: one(variant)?,
             merged_cell_lines: one(variant)?,
             table_indent: one(variant)?,
             right_to_left_edge: one(variant)?,
@@ -7792,6 +7820,7 @@ impl Quirks {
             chosen(self.later_part_widows),
             chosen(self.split_row_fills),
             chosen(self.page_part_junctions),
+            chosen(self.cell_box_lines),
             chosen(self.merged_cell_lines),
             chosen(self.table_indent),
             chosen(self.right_to_left_edge),

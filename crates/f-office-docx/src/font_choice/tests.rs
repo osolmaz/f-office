@@ -1796,3 +1796,28 @@ fn carries_target_units_per_em_onto_stand_in_metrics_when_em_grids_differ() {
     assert_eq!(yahei.metrics.units_per_em, 2048);
     assert_eq!(yahei.metrics.target_units_per_em, None);
 }
+
+#[test]
+fn resolves_wave_1_east_asian_stand_ins_from_compatifont_known() {
+    let db = FontDb::new();
+    let profile = Profile::base();
+    let choice = FontChoice::of(&db, &profile);
+    for (target, expected) in [
+        ("SimSun", "Noto Serif SC CF"),
+        ("SimHei", "Noto Hei SC CF"),
+        ("Microsoft YaHei", "Noto Sans SC CF"),
+        ("DengXian", "Noto Clean SC CF"),
+        ("PMingLiU", "Noto Serif TC CF"),
+        ("Microsoft JhengHei", "Noto Sans TC CF"),
+        ("Yu Gothic", "Noto Sans JP CF"),
+        ("MS Gothic", "Noto Gothic JP CF"),
+        ("MS Mincho", "Noto Serif JP CF"),
+        ("Malgun Gothic", "Noto Sans KR CF"),
+    ] {
+        assert_eq!(
+            choice.drawn_with(target).first().map(String::as_str),
+            Some(expected),
+            "{target}"
+        );
+    }
+}

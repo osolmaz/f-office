@@ -904,6 +904,13 @@ value = "EachPart"
 [quirks.PagePartJunctions]
 value = "Cut"
 
+# Each single side line of a cell's own box in a table of cell spacing zero keeps its dot
+# width and puts its inner edge where that edge rounds to: across, from the box's edge in
+# whole twips, a sixth of a dot toward the content, to the nearest dot; down, from the row's
+# edge on its nearest dot, to the nearest dot, a half toward the content.
+[quirks.CellBoxLines]
+value = "InnerEdges"
+
 # A merged cell whose content is centered or at the bottom lays its content out from its exact
 # aligned top once it ends, as a cell of one row does: each line takes its own dot.
 [quirks.MergedCellLines]

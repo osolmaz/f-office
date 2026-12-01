@@ -19,6 +19,7 @@ use crate::quirks::PropertyDateZone;
 use crate::quirks::StoryMarginArea;
 
 use super::output::BodyArea;
+use crate::quirks::CellBoxLines;
 use crate::quirks::InlinePictureClip;
 use crate::quirks::{
     AlignedTabOverrun, AlignmentWithNotes, AutofitGrid, AutomaticHyphenation, BookmarkText,
@@ -1265,6 +1266,18 @@ pub(in crate::layout) fn page_part_junctions(quirks: &Quirks) -> bool {
         PagePartJunctions::Whole => false,
         // quirk: PagePartJunctions::Cut (src/quirks.rs)
         PagePartJunctions::Cut => true,
+    }
+}
+
+/// Whether each single side line of a cell's own box in a table whose cell spacing is zero
+/// keeps its dot width and puts its inner edge the cell's margin, in whole dots, outside the
+/// content's edge on the dots (`CellBoxLines::InnerEdges`); else each edge of the box goes
+/// toward the inside of the box.
+pub(in crate::layout) fn cell_box_inner_edges(quirks: &Quirks) -> bool {
+    match quirks.cell_box_lines {
+        CellBoxLines::Inward => false,
+        // quirk: CellBoxLines::InnerEdges (src/quirks.rs)
+        CellBoxLines::InnerEdges => true,
     }
 }
 

@@ -95,7 +95,7 @@ export type DocsProviderProps = {
   children: ReactNode;
   /** Optional persistence keeper; pass `null` to disable browser storage. */
   keeper?: Keeper | null;
-  /** Compatifont CDN base URL for open fonts (defaults to verified v0.1.2 CDN). */
+  /** Compatifont CDN base URL for open fonts (defaults to verified v0.2.0 CDN). */
   fontCdnUrl?: string;
   /** Local font folder URL override (used by dev/QA builds serving local fonts). */
   fontFolderUrl?: string | URL;

@@ -879,6 +879,11 @@ value = "Unfilled"
 [quirks.PagePartJunctions]
 value = "Whole"
 
+# The edges of each cell's own box in a table of cell spacing zero go toward the inside of
+# the box, and each line lies inside its edge.
+[quirks.CellBoxLines]
+value = "Inward"
+
 # A merged cell whose content is centered or at the bottom moves its content, laid out at its
 # top, down as one block by the shift rounded to the dot.
 [quirks.MergedCellLines]
