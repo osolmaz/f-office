@@ -236,8 +236,19 @@ fn reads_east_asian_fonts_and_language() {
         Some(&FontRef::MinorEastAsia)
     );
     assert_eq!(
-        props.east_asian_script,
+        props.east_asian_script(),
         Some(super::EastAsianScript::Japanese)
+    );
+    let en = parse(r#"<w:lang w:val="en-US" w:eastAsia="en-US"/>"#);
+    let mut overridden = props.clone();
+    overridden.apply(&RunProps::read(
+        &mut PartReader::new(&en),
+        en.root().unwrap(),
+    ));
+    assert_eq!(overridden.east_asian_script(), None);
+    assert_eq!(
+        overridden.east_asian_language,
+        Some(super::EastAsianLanguage::NonEastAsian)
     );
     assert_eq!(props.east_asian().font_ascii, Some(FontRef::MinorEastAsia));
     let doc = parse(r#"<w:rFonts w:ascii="Century" w:eastAsia="MS Mincho"/>"#);

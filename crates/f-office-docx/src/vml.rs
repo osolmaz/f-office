@@ -7,7 +7,9 @@ use std::rc::Rc;
 
 use f_office_drawingml::color::on_white;
 use f_office_drawingml::custom::{CustomGeometry, LiteralPath, LiteralStep};
+use f_office_drawingml::effect::{ShadowColor, ShadowOffset};
 use f_office_drawingml::shape::{Geometry, ShapeLook, quarter_turns};
+use f_office_drawingml::theme::ShapeTheme;
 use f_office_fonts::FamilyName;
 use f_office_paint::{Opacity, Rgb};
 use f_office_units::scale::{FULL_TURN, QUARTER_TURN};
@@ -21,10 +23,14 @@ use f_office_xml::{Document, NodeId};
 use crate::body::{Content, InlineDrawing, read_story};
 use crate::enumerations::style_place;
 use crate::floating::{
-    Floating, InsetEdge, PageArea, Position, Relative, TextFlow, TextPath, Wrap, WrapSides,
+    Floating, InsetEdge, PageArea, Position, Relative, TextFlow, TextPath, VmlShadow, Wrap,
+    WrapSides,
 };
 use crate::ns::{self, O, R, V, W, W10};
-use crate::params::{VML_ARC_SIZE, VML_STROKE_WEIGHT, VML_TEXT_BOX_INSETS, VML_WRAP_DISTANCE};
+use crate::params::{
+    VML_ARC_SIZE, VML_SHADOW_COLOR, VML_SHADOW_OFFSET, VML_STROKE_WEIGHT, VML_TEXT_BOX_INSETS,
+    VML_WRAP_DISTANCE,
+};
 use crate::picture::{Picture, VML_IMAGE, any_turn, embedded_image, scale_to_original, turn};
 use crate::props::Align;
 use crate::reader::settings::{InlineVml, InlineVmlKind, VmlHolder};
@@ -619,6 +625,18 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
     apply_floating_rotation(reader, &mut floating, rotation, css_flip, css_flip);
     floating.wrap = wrap(reader, shape, style);
     text_box(reader, shape, &mut floating, rotation != 0);
+    let kind = doc
+        .attribute(shape, None, "type")
+        .and_then(|id| reader.shape_type(id.trim().trim_start_matches('#')));
+    if let Some(shadow) = vml_shadow(reader, shape, kind) {
+        let stroke = floating
+            .look
+            .as_ref()
+            .and_then(|look| look.line(&ShapeTheme::default()))
+            .map_or(Length::ZERO, |(_, _, width)| width);
+        floating.vml_shadow = Some(shadow);
+        floating.effect = vml_shadow_effect(shadow.offset, stroke);
+    }
     Some(floating)
 }
 
@@ -1299,6 +1317,78 @@ pub(super) fn look_with_geometry(
         (color, width)
     });
     ShapeLook::plain(geometry, fill, line)
+}
+
+/// Reads an active single drop shadow (`v:shadow`, ECMA-376 Part 4, 14.1.2.18) on `shape` (or
+/// its `kind` shape type), returning `None` when absent, turned off (`on` defaults to false),
+/// or of a non-single type.
+fn vml_shadow(reader: &mut PartReader, shape: NodeId, kind: Option<NodeId>) -> Option<VmlShadow> {
+    let doc = reader.doc;
+    let shadow = doc
+        .child(shape, V, "shadow")
+        .or_else(|| kind.and_then(|k| doc.child(k, V, "shadow")))?;
+    let on = doc.attribute(shadow, None, "on")?;
+    if !matches!(on.trim().to_ascii_lowercase().as_str(), "t" | "true") {
+        return None;
+    }
+    if let Some(shadow_type) = doc.attribute(shadow, None, "type")
+        && !shadow_type.trim().eq_ignore_ascii_case("single")
+    {
+        return None;
+    }
+    let offset = vml_shadow_offset(doc.attribute(shadow, None, "offset"));
+    let [r, g, b] = VML_SHADOW_COLOR;
+    let rgb = reader
+        .or_missing_in(shadow, (None, "color"), css::color)
+        .unwrap_or(Rgb { r, g, b });
+    let opacity = reader
+        .or_missing_in(shadow, (None, "opacity"), css::fraction)
+        .map_or(Opacity::FULL, Opacity::clamped);
+    Some(VmlShadow {
+        offset,
+        color: ShadowColor { rgb, opacity },
+    })
+}
+
+/// Parses the `offset` attribute of a VML `v:shadow` (`"x,y"`, each defaulting to
+/// [`VML_SHADOW_OFFSET`]).
+fn vml_shadow_offset(text: Option<&str>) -> ShadowOffset {
+    let Some(text) = text else {
+        return ShadowOffset {
+            across: VML_SHADOW_OFFSET,
+            down: VML_SHADOW_OFFSET,
+        };
+    };
+    let mut parts = text.split(',');
+    let parse = |part: Option<&str>| {
+        part.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(css::length)
+            .unwrap_or(VML_SHADOW_OFFSET)
+    };
+    ShadowOffset {
+        across: parse(parts.next()),
+        down: parse(parts.next()),
+    }
+}
+
+/// Computes the outer effect extents of a floating VML shape with an active drop shadow of
+/// `offset` and outline weight `stroke`.
+fn vml_shadow_effect(offset: ShadowOffset, stroke: Length) -> Edges<Length> {
+    let zero = Length::ZERO;
+    let edge = |out: Length| {
+        if stroke > VML_STROKE_WEIGHT {
+            out.max(zero) + stroke.div_toward_zero(2)
+        } else {
+            out.max(zero).max(stroke)
+        }
+    };
+    Edges {
+        left: edge(-offset.across),
+        top: edge(-offset.down),
+        right: edge(offset.across),
+        bottom: edge(offset.down),
+    }
 }
 
 /// The explicit path string of `shape` (`@path` or `<v:path v="..."/>`), if present.

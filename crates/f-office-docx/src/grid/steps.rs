@@ -75,9 +75,16 @@ pub(super) trait SegmentRule {
     ) -> Option<Restart>;
 
     /// The segment that the glyph after a gap with a width that is neither a tab nor a list
-    /// label's gap, such as an inline object, counts in, after `segment`; `None` starts a
-    /// segment as the line's first glyph does.
+    /// label's gap counts in, after `segment`; `None` starts a segment as the line's first glyph
+    /// does.
     fn after_gap(&self, segment: Option<Segment>) -> Option<Segment>;
+
+    /// Whether an inline object keeps the active segment and edge-check anchor (shifted by the
+    /// object's whole-dot width) and places the next glyph at the nearest dot of its counted exact
+    /// place instead of restarting as a gap.
+    fn continues_after_inline_object(&self) -> bool {
+        false
+    }
 }
 
 /// The segment rule of `device`: the variant of the quirk `GlyphSegments` that its quirks
@@ -230,6 +237,14 @@ enum NextPlace {
     Stepped,
     /// At the dot nearest to its exact place as the edge check counts it.
     NearestExact,
+    /// First glyph of an auto-numbered endnote reference: placed at the dot nearest to its exact
+    /// place as the edge check counts it, and counted by its device width without adding edge
+    /// drift.
+    EndnoteStart,
+    /// Later glyph of an auto-numbered endnote reference or any glyph of an endnote's own mark:
+    /// stepped from the glyph before without the edge check's move, and counted by its device
+    /// width without adding edge drift.
+    EndnoteStep,
     /// Stepped from the glyph before without the edge check's move; the edge check counts the
     /// exact places after it from its dot, as from a glyph that started the steps.
     Restepped,
@@ -448,10 +463,28 @@ impl EdgeSteps {
     /// `NoteMarkPlace::NearestExact`, it goes to the dot nearest to its exact place
     /// ([`Self::at_nearest_exact`]); under `Stepped`, it steps as any glyph does.
     pub const fn at_note_mark(&mut self, device: &Device) {
+        self.at_note_mark_place(device, NextPlace::NearestExact);
+    }
+
+    /// Says that the next glyph is the first glyph of an auto-numbered endnote reference: under
+    /// `NoteMarkPlace::NearestExact`, it goes to the dot nearest to its exact place and its
+    /// device width advances the edge-check anchor without adding drift.
+    pub const fn at_endnote_start(&mut self, device: &Device) {
+        self.at_note_mark_place(device, NextPlace::EndnoteStart);
+    }
+
+    /// Says that the next glyph is a later glyph of an auto-numbered endnote reference or a glyph
+    /// of an endnote's own mark: under `NoteMarkPlace::NearestExact`, it steps by its device width
+    /// without an edge-check move and advances the edge-check anchor by its device width.
+    pub const fn at_endnote_step(&mut self, device: &Device) {
+        self.at_note_mark_place(device, NextPlace::EndnoteStep);
+    }
+
+    const fn at_note_mark_place(&mut self, device: &Device, place: NextPlace) {
         // quirk: NoteMarkPlace::NearestExact (src/quirks.rs)
         match device.quirks.note_mark_place {
             NoteMarkPlace::Stepped => {}
-            NoteMarkPlace::NearestExact => self.at_nearest_exact(),
+            NoteMarkPlace::NearestExact => self.next_place = place,
         }
     }
 
@@ -495,6 +528,36 @@ impl EdgeSteps {
         self.share_count = self.share_count.restarted();
         self.nudge = Length::ZERO;
         self.segment = rule(device).after_gap(self.segment);
+    }
+
+    /// The whole-dot width by which right-edge steps advance across a DrawingML inline object of
+    /// `width`: `Some(device.floor(width.toward_zero_whole(UNITS_PER_TWIP)))` where the device's
+    /// segment rule continues across inline objects (`GlyphSegments::FromRestart`), else `None`.
+    #[must_use]
+    pub fn inline_object_step(device: &Device, width: Length) -> Option<Length> {
+        rule(device)
+            .continues_after_inline_object()
+            .then(|| device.floor(width.toward_zero_whole(Length::UNITS_PER_TWIP)))
+    }
+
+    /// Continues after a DrawingML inline object of whole-dot width `width`: where the device's
+    /// segment rule continues across inline objects (`GlyphSegments::FromRestart`), shifts the
+    /// active segment and edge-check anchor by `width` (so the object's whole dots neither count
+    /// toward the text segment nor scale at the device's rounded dots per point) and places the
+    /// next glyph at the dot nearest to its counted exact place ([`Self::at_nearest_exact`]);
+    /// otherwise restarts as [`Self::gap`].
+    pub fn after_inline_object(&mut self, device: &Device, width: Length) {
+        if rule(device).continues_after_inline_object() {
+            if let Some(segment) = &mut self.segment {
+                segment.first += width;
+                segment.counted += width;
+                self.anchor.0 += width;
+                self.anchor.1 += width;
+            }
+            self.at_nearest_exact();
+        } else {
+            self.gap(device);
+        }
     }
 
     /// Says that the next glyphs have the nominal size `size` and are drawn at `drawn`, so
@@ -673,6 +736,10 @@ impl EdgeSteps {
         } else {
             self.stepped.saturating_add(1)
         };
+        // The own step of a glyph with an extra is its width's step and its extra in
+        // whole dots, as the step to the glyph after it counts them.
+        let own = step_with(advance - stretched.length(), unbiased(without_bias))
+            + extra_dots(device, stretched);
         let at = match self.previous {
             None => {
                 let exact = restarted.map_or(x, |restart| restart.place);
@@ -695,8 +762,7 @@ impl EdgeSteps {
                     self.start = at - exact;
                 }
                 self.shift = at - tied_place(device, first, x);
-                self.anchor = (x, at);
-                self.drift = counted;
+                self.set_first_anchor(next_place, (x, at), (advance, own + widens), counted);
                 self.checked = None;
                 at
             }
@@ -707,27 +773,67 @@ impl EdgeSteps {
                         + unbiased(before_without_bias),
                 );
                 let at = drawn + out + justified + widened;
-                // The own step of a glyph with an extra is its width's step and its extra in
-                // whole dots, as the step to the glyph after it counts them.
-                let own = step_with(advance - stretched.length(), unbiased(without_bias))
-                    + extra_dots(device, stretched);
-                if next_place == NextPlace::Restepped {
-                    self.restepped(device, first, (x, at), counted)
-                } else {
-                    let right = at + own + widens;
-                    let near = next_place == NextPlace::NearestExact;
-                    self.checked_place(
-                        device,
-                        (first, x, advance),
-                        (at, right),
-                        (limit, short_ease),
-                        (counted, rounding, near),
-                    )
+                match next_place {
+                    NextPlace::Restepped => self.restepped(device, first, (x, at), counted),
+                    NextPlace::EndnoteStart | NextPlace::EndnoteStep => {
+                        self.place_endnote(device, next_place, (x, advance), (own + widens, at))
+                    }
+                    NextPlace::Stepped | NextPlace::NearestExact => {
+                        let right = at + own + widens;
+                        let near = next_place == NextPlace::NearestExact;
+                        self.checked_place(
+                            device,
+                            (first, x, advance),
+                            (at, right),
+                            (limit, short_ease),
+                            (counted, rounding, near),
+                        )
+                    }
                 }
             }
         };
         self.previous = Some((x, at));
         at
+    }
+
+    /// Sets the anchor and drift for the first glyph of a run of steps; an endnote mark glyph
+    /// advances the anchor by its device width without adding drift.
+    fn set_first_anchor(
+        &mut self,
+        next_place: NextPlace,
+        (x, at): (Length, Length),
+        (advance, device_width): (Length, Length),
+        counted: Exact,
+    ) {
+        if matches!(next_place, NextPlace::EndnoteStart | NextPlace::EndnoteStep) {
+            self.anchor = (x + advance, at + device_width);
+            self.drift = Exact::ZERO;
+        } else {
+            self.anchor = (x, at);
+            self.drift = counted;
+        }
+    }
+
+    /// Places a glyph of an auto-numbered endnote reference or own mark: snaps the reference's
+    /// first glyph to the nearest exact dot, steps all later glyphs by pure device width without
+    /// edge-check moves, and advances the edge-check anchor by the glyph's device width.
+    fn place_endnote(
+        &mut self,
+        device: &Device,
+        next_place: NextPlace,
+        (x, advance): (Length, Length),
+        (device_width, at): (Length, Length),
+    ) -> Length {
+        let placed = if next_place == NextPlace::EndnoteStart {
+            self.end(device, x).unwrap_or(at)
+        } else {
+            at
+        };
+        self.anchor.0 += advance;
+        self.anchor.1 += device_width;
+        self.start_place = None;
+        self.checked = None;
+        placed
     }
 
     /// The place of a glyph that the steps placed at `at` from the glyph before, with its right
@@ -1709,5 +1815,49 @@ pub(in crate::grid) mod tests {
         let dot = summed.dots(1);
         assert_eq!(place(&summed), dot * 15);
         assert_eq!(place(&device(DeviceAdvance::ExtrasOnTheirOwn)), dot * 14);
+    }
+
+    #[test]
+    fn endnote_mark_snaps_start_and_steps_without_edge_moves() {
+        // At 600 dpi (1 dot = 3,048 half-EMUs), prefix glyphs of 10.35 dots accumulate -0.70 dot
+        // lag so the mark's first glyph snaps +1 dot to its nearest exact dot. Inside the mark,
+        // three glyphs each 10.4 dots wide (device step 10 dots, or 10.6 -> 11 dots, +0.4 dot
+        // wider per glyph) would exceed a 1.5-dot limit if edge-checked; stepping without edge
+        // moves keeps all three at pure device steps and advances the anchor by device width so
+        // the text after the mark inherits no drift from the mark.
+        let device = Device::per_inch_with(600, |p| {
+            p.with_variant(crate::quirks::NoteMarkPlace::NearestExact)
+                .with_variant(GlyphEdgeCheck::Exact)
+        });
+        let dot = device.dots(1);
+        let numbers = (Length::ZERO, Length::from_units(4_572), device.dots(1_024));
+        let u = Length::from_units;
+        let mut edge = EdgeSteps::default();
+        let mut x = Length::ZERO;
+        // Two prefix glyphs of 10.35 dots (31,547 units): device steps 10 + 10 = 20 dots, exact
+        // position 20.70 dots -> nearest exact is 21 dots (+1 dot).
+        for _ in 0..2 {
+            edge.place(&device, numbers, x, u(31_547));
+            x += u(31_547);
+        }
+        // Mark glyph 0: 9.4 dots (28,651 units) -> device width 9 dots, snaps to 21 dots.
+        edge.at_endnote_start(&device);
+        let m0 = edge.place(&device, numbers, x, u(28_651));
+        assert_eq!(m0, dot * 21);
+        x += u(28_651);
+        // Mark glyphs 1..4: each 10.6 dots (32,309 units) -> device step 11 dots (+0.4 dot wider),
+        // accumulating +1.6 dots if checked; must stay at pure 11-dot steps with no -1 move.
+        let mut expected = dot * 30;
+        for _ in 0..4 {
+            edge.at_endnote_step(&device);
+            let mk = edge.place(&device, numbers, x, u(32_309));
+            assert_eq!(mk, expected);
+            x += u(32_309);
+            expected += dot * 11;
+        }
+        // First glyph after the mark starts at expected (74 dots) and stays there without a -1
+        // move because the mark advanced the anchor by its device width.
+        let after = edge.place(&device, numbers, x, dot * 10);
+        assert_eq!(after, expected);
     }
 }

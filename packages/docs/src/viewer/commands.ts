@@ -10,6 +10,10 @@ export type CommandId =
   | "open"
   | "print"
   | "download"
+  | "export-pdf"
+  | "export-docx"
+  | "export-text"
+  | "export-markdown"
   | "close"
   | "copy"
   | "select-all"
@@ -73,6 +77,30 @@ export const COMMANDS: Readonly<Record<CommandId, Command>> = {
   },
   print: { name: "Print…", keys: [command("p")], taker: "page", needs: "file" },
   download: { name: "Download", keys: [], taker: "page", needs: "file" },
+  "export-pdf": {
+    name: "PDF Document (.pdf)",
+    keys: [],
+    taker: "page",
+    needs: "file",
+  },
+  "export-docx": {
+    name: "Microsoft Word (.docx)",
+    keys: [],
+    taker: "page",
+    needs: "file",
+  },
+  "export-text": {
+    name: "Plain Text (.txt)",
+    keys: [],
+    taker: "page",
+    needs: "file",
+  },
+  "export-markdown": {
+    name: "Markdown (.md)",
+    keys: [],
+    taker: "page",
+    needs: "file",
+  },
   close: { name: "Close", keys: [], taker: "page", needs: "file" },
   copy: {
     name: "Copy",

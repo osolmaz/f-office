@@ -232,26 +232,30 @@ impl Layout<'_> {
     }
 
     /// The lowest bottom of any `wrapTopAndBottom` band overlapping a line of box `size` at
-    /// `self.y`, or `None` when no band overlaps it. From compatibility mode 15, the line is
-    /// tested over its [`Self::wrap_band`] (omitting multiple-spacing extra room under
-    /// `LineWrapBand::SingleLine`); earlier modes test the line's full height.
-    pub(super) fn band_below(&self, size: &height::LineBox) -> Option<Length> {
-        let height = if self.uses_modern_floating_layout() {
+    /// `self.y`, or `None` when no band overlaps it. The first line of a paragraph tests from
+    /// `self.y - self.own_space_before` (so a band inside the paragraph's own space before moves
+    /// it down in every compatibility mode). From compatibility mode 15, the downward extent is
+    /// [`Self::wrap_band`] (omitting multiple-spacing extra room under
+    /// `LineWrapBand::SingleLine`); earlier modes test the line's full height plus the kept
+    /// `spaceAfter` (`after`) on a paragraph's last line.
+    pub(super) fn band_below(&self, size: &height::LineBox, after: Length) -> Option<Length> {
+        let base = if self.uses_modern_floating_layout() {
             self.wrap_band(size)
         } else {
-            size.height
+            size.height + after
         };
-        top_below_bands(&self.bands, self.y, height)
+        let before = self.own_space_before;
+        top_below_bands(&self.bands, self.y - before, before + base)
     }
 
     /// Moves a line that would run into a band that a drawing keeps free below the bands
     /// ([`Self::band_below`]). The first line of a paragraph keeps the paragraph's own space
     /// before above it there, and an empty line of a header that keeps its empty lines stays.
-    fn below_bands(&mut self, line: &Line, size: &height::LineBox) {
+    fn below_bands(&mut self, line: &Line, size: &height::LineBox, after: Length) {
         if self.empty_lines() == super::EmptyLines::Stay && line.placed.is_empty() {
             return;
         }
-        if let Some(below) = self.band_below(size) {
+        if let Some(below) = self.band_below(size, after) {
             self.move_to(below);
             self.y += std::mem::take(&mut self.own_space_before);
         }
@@ -274,7 +278,7 @@ impl Layout<'_> {
     pub(super) fn east_asian_punctuation_script(&self) -> Option<EastAsianScript> {
         self.settings
             .east_asian_script
-            .or(self.styles.default_run().east_asian_script)
+            .or(self.styles.default_run().east_asian_script())
     }
 
     /// Which sides of the document's compressed marks give up their share: in Traditional
@@ -587,7 +591,7 @@ impl Layout<'_> {
     ) {
         let rule = props.line.unwrap_or(LineSpacing::Auto(LINE));
         let size = self.line_box_of(line, (mark, place.last), props);
-        self.below_bands(line, &size);
+        self.below_bands(line, &size, self.kept_after(props, place.last));
         let (paginate, before) = self.line_page(line, props, &place, &size);
         let at = (self.y, self.held_space_before(before, &size));
         let rounding = (self.ties(), self.box_top(at));
@@ -759,7 +763,9 @@ fn face_of(piece: &Piece) -> Option<FaceIndex> {
         | Piece::Diagonal { .. }
         | Piece::Object { .. }
         | Piece::Note(_)
+        | Piece::Endnote(_)
         | Piece::NoteMarkEnd
+        | Piece::EndnoteMarkEnd(_)
         | Piece::Comment(_)
         | Piece::Anchor(_)
         | Piece::Clear => None,

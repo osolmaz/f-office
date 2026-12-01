@@ -152,9 +152,10 @@ pub struct RunProps {
     /// Whether the punctuation that Latin and East Asian fonts share, such as quotes and
     /// dashes, takes the East Asian font (`w:rFonts w:hint="eastAsia"`).
     pub east_asian_hint: Option<bool>,
-    /// The script of the language of East Asian text (`w:lang w:eastAsia`), which picks the
-    /// theme's font for that script.
-    pub east_asian_script: Option<EastAsianScript>,
+    /// The East Asian language of the run (`w:lang w:eastAsia`), which picks the theme's font for
+    /// that script and governs per-run kinsoku and hanging punctuation. An explicit non-East-Asian
+    /// language (such as `en-US`) clears an inherited East Asian script.
+    pub east_asian_language: Option<EastAsianLanguage>,
     /// The language of the run's Latin text (`w:lang w:val`). Runs of different languages are
     /// different text objects in Word's PDFs.
     pub lang: Option<Box<str>>,
@@ -285,6 +286,34 @@ impl EastAsianScript {
             Self::Simplified => "Hans",
             Self::Traditional => "Hant",
             Self::Korean => "Hang",
+        }
+    }
+}
+
+/// The East Asian language setting of a run (`w:lang w:eastAsia`), distinguishing an explicit
+/// non-East-Asian language (such as `en-US`, which clears an inherited East Asian script) from an
+/// East Asian script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EastAsianLanguage {
+    /// An East Asian language (`ja-*`, `ko-*`, `zh-*`).
+    Script(EastAsianScript),
+    /// A non-East-Asian language (such as `en-US`), overriding any inherited East Asian script.
+    NonEastAsian,
+}
+
+impl EastAsianLanguage {
+    /// Parses a `w:lang w:eastAsia` tag such as `zh-CN` or `en-US`.
+    #[must_use]
+    pub fn of(lang: &str) -> Self {
+        EastAsianScript::of(lang).map_or(Self::NonEastAsian, Self::Script)
+    }
+
+    /// The East Asian script, if this language is East Asian.
+    #[must_use]
+    pub const fn script(self) -> Option<EastAsianScript> {
+        match self {
+            Self::Script(script) => Some(script),
+            Self::NonEastAsian => None,
         }
     }
 }
@@ -975,13 +1004,20 @@ impl RunProps {
             form_text,
             font_east_asia,
             east_asian_hint,
-            east_asian_script,
+            east_asian_language,
             lang,
             bidi_script,
             bidi_class,
             snap_to_grid,
             bordered,
         );
+    }
+
+    /// The resolved East Asian script of this run's `w:lang w:eastAsia`, or `None` when unset or
+    /// set to a non-East-Asian language.
+    #[must_use]
+    pub fn east_asian_script(&self) -> Option<EastAsianScript> {
+        self.east_asian_language.and_then(EastAsianLanguage::script)
     }
 
     /// Overlays the resolved run properties of a style layer (`other`: table style, paragraph
@@ -1200,7 +1236,7 @@ impl RunProps {
             }
             "lang" => {
                 if let Some(lang) = doc.attribute(child, Some(W), "eastAsia") {
-                    self.east_asian_script = EastAsianScript::of(lang);
+                    self.east_asian_language = Some(EastAsianLanguage::of(lang));
                 }
                 if let Some(lang) = doc.attribute(child, Some(W), "val") {
                     self.lang = Some(lang.into());

@@ -947,20 +947,28 @@ impl Layout<'_> {
                 start,
                 !self.uses_modern_floating_layout(),
             );
-            if let Some(floating::Beside::Below(below) | floating::Beside::Step(below)) = self
-                .beside(
-                    (y, self.wrap_band(&size), size.step()),
-                    (start, width),
-                    kept,
-                )
-            {
-                y = below + space_before;
-            }
             let after = if n + 1 == lines.len() {
                 own
             } else {
                 Length::ZERO
             };
+            let wrap_after = if self.uses_modern_floating_layout() {
+                Length::ZERO
+            } else {
+                after
+            };
+            let span = floating::LineWrap {
+                top: y,
+                band: self.wrap_band(&size),
+                step: size.step(),
+                before: space_before,
+                after: wrap_after,
+            };
+            if let Some(floating::Beside::Below(below) | floating::Beside::Step(below)) =
+                self.beside(span, (start, width), kept)
+            {
+                y = below + space_before;
+            }
             if y + needed_room(&size, after, self.body_notes()) > bottom {
                 // In every mode, a kept paragraph whose lines run past the foot splits there
                 // when its first lines fit.
@@ -1726,23 +1734,35 @@ impl Layout<'_> {
     fn clear_stacked_wraps(
         &mut self,
         size: &super::line::height::LineBox,
+        after: Length,
         now: Wrap,
-    ) -> (Option<floating::NarrowedPiece>, Length) {
+    ) -> (Option<floating::NarrowedPiece>, Length, bool) {
         let space = self.own_space_before;
+        let wrap_after = if self.uses_modern_floating_layout() {
+            Length::ZERO
+        } else {
+            after
+        };
         let mut moved = false;
         let mut last_below = self.y;
         loop {
-            let next_bottom = if let Some(below) = self.band_below(size) {
+            let next_bottom = if let Some(below) = self.band_below(size, after) {
                 Some(below)
             } else {
-                let at = (self.y, self.wrap_band(size), size.step());
-                match self.beside(at, now.normal, now.kept) {
-                    Some(floating::Beside::Line(piece, below, more)) => {
+                let span = floating::LineWrap {
+                    top: self.y,
+                    band: self.wrap_band(size),
+                    step: size.step(),
+                    before: self.own_space_before,
+                    after: wrap_after,
+                };
+                match self.beside(span, now.normal, now.kept) {
+                    Some(floating::Beside::Line(piece, below, line_steps, more)) => {
                         if moved {
                             self.own_space_before = Length::ZERO;
                         }
                         self.same_baseline = more;
-                        return (Some(piece), below);
+                        return (Some(piece), below, line_steps);
                     }
                     Some(floating::Beside::Below(bottom) | floating::Beside::Step(bottom)) => {
                         Some(bottom)
@@ -1760,7 +1780,7 @@ impl Layout<'_> {
         if moved {
             self.own_space_before = Length::ZERO;
         }
-        (None, last_below)
+        (None, last_below, false)
     }
 
     /// Breaks the lines of a paragraph from `now.index` on again when a drawing that text
@@ -1782,71 +1802,67 @@ impl Layout<'_> {
         }
         let last = now.index + 1 == lines.len();
         let size = self.line_box_of(line, (mark, last), props);
-        let (mut wanted, below) = self.clear_stacked_wraps(&size, now);
-        // A line without text chooses its free piece: a line of inline objects takes the first
-        // one from the left that holds them, as a line of text does, and another line, such as
-        // an empty paragraph's or one of tabs, keeps to the widest one.
-        let no_text = !holds_glyph_besides_ascii_space(line);
-        let objects = no_text && holds_object(line);
-        let objects_width = line.width();
-        if no_text && !self.same_baseline.is_empty() {
-            let pieces: Vec<_> = wanted
-                .into_iter()
-                .chain(self.same_baseline.drain(..))
-                .collect();
-            wanted = if objects {
-                pieces
-                    .iter()
-                    .copied()
-                    .find(|piece| objects_width <= piece.width)
-                    .or_else(|| pieces.first().copied())
-            } else {
-                pieces.into_iter().max_by_key(|piece| piece.width)
-            };
-        }
-        let tail = lines.get(now.index..).unwrap_or_default();
+        let after = self.kept_after(props, last);
+        let (mut wanted, below, line_steps) = self.clear_stacked_wraps(&size, after, now);
         let modern = self.uses_modern_floating_layout();
+        wanted = choose_no_text_piece(line, wanted, &mut self.same_baseline, modern);
+        let multi_piece = !self.same_baseline.is_empty();
+        // In modern floating layout, beside a stepping (tight/through) wrap, or after exhausting
+        // multiple pieces on the same baseline, an overflowing line leaves the wrap; beside a
+        // single-piece square wrap in compatibility modes below 15, text splits in place.
+        let can_drop = modern || line_steps || multi_piece;
+        let drop_below = if line_steps {
+            below
+        } else {
+            below + self.own_space_before
+        };
+        let tail = lines.get(now.index..).unwrap_or_default();
         let needs_fallback = wanted.is_some_and(|piece| {
-            (!self.same_baseline.is_empty() && rejects_piece(tail, piece.width, modern))
-                || (below > self.y && overflows_piece(tail, piece.width, modern))
+            (multi_piece && rejects_piece(tail, piece.width, modern))
+                || (can_drop && drop_below > self.y && overflows_piece(tail, piece.width, modern))
         });
         if narrow.get(now.index).copied().flatten() == wanted && !needs_fallback {
             return;
         }
         let pieces = Line::pieces(tail);
-        let rest = self.break_for_piece(&pieces, frame, wanted, now.normal);
+        let mut rest = self.break_for_piece(&pieces, frame, wanted, now.normal);
         // A piece that cannot hold one whole word stays empty, and the line goes on in the
-        // next free piece on its baseline.
-        if let Some(piece) = wanted
-            && !self.same_baseline.is_empty()
-            && rejects_piece(&rest, piece.width, modern)
-        {
-            let next = self.same_baseline.remove(0);
-            let more = std::mem::take(&mut self.same_baseline);
-            narrow.truncate(now.index);
-            lines.truncate(now.index + 1);
-            let rest = self.break_for_piece(&pieces, frame, Some(next), now.normal);
-            self.same_baseline = more;
-            lines.truncate(now.index);
-            narrow.extend(std::iter::repeat_n(Some(next), rest.len()));
-            lines.extend(rest);
-            return;
-        }
-        // A line beside a drawing that cannot hold one whole word, or a line of inline pictures
-        // that no free piece holds, goes below the drawing.
-        if let Some(piece) = wanted
-            && below > self.y
-            && overflows_piece(&rest, piece.width, modern)
-        {
-            self.move_to(below);
-            lines.truncate(now.index + 1);
-            narrow.truncate(now.index);
-            lines.splice(
-                now.index..,
-                break_part(&pieces, frame, now.normal, (false, Length::ZERO)),
-            );
-            self.wrap_beside(lines, narrow, now, frame, (props, mark));
-            return;
+        // next free piece on its baseline until one holds it or no free piece remains.
+        if let Some(mut piece) = wanted {
+            while !self.same_baseline.is_empty() && rejects_piece(&rest, piece.width, modern) {
+                let next = self.same_baseline.remove(0);
+                let more = std::mem::take(&mut self.same_baseline);
+                narrow.truncate(now.index);
+                lines.truncate(now.index + 1);
+                rest = self.break_for_piece(&pieces, frame, Some(next), now.normal);
+                self.same_baseline = more;
+                piece = next;
+                wanted = Some(next);
+            }
+            // A line beside a drawing that cannot hold one whole word, or (in modern floating
+            // layout) a line of inline objects that no free piece holds, moves below the drawing.
+            // In compatibility modes below 15, exhausting multiple pieces beside a square wrap
+            // steps down by the line height rather than jumping directly to the wrap's bottom.
+            if can_drop && drop_below > self.y && overflows_piece(&rest, piece.width, modern) {
+                let (target, clear_before) = if !modern && !line_steps && size.step() > Length::ZERO
+                {
+                    (self.y + size.step(), true)
+                } else {
+                    (drop_below, false)
+                };
+                self.move_to(target);
+                if clear_before {
+                    self.own_space_before = Length::ZERO;
+                }
+                lines.truncate(now.index + 1);
+                narrow.truncate(now.index);
+                lines.splice(
+                    now.index..,
+                    break_part(&pieces, frame, now.normal, (false, Length::ZERO)),
+                );
+                self.wrap_beside(lines, narrow, now, frame, (props, mark));
+                return;
+            }
         }
         lines.truncate(now.index);
         narrow.truncate(now.index);
@@ -2726,8 +2742,8 @@ impl Layout<'_> {
         // Automatic space before is left out above the first paragraph of the document, even
         // when that paragraph is empty.
         let first = !std::mem::replace(&mut self.started, true);
-        let pending = std::mem::take(&mut self.section_top) == super::columns::SectionTop::Pending;
-        let above_columns = pending && self.column.cell.is_none();
+        let above_columns = self.column.cell.is_none()
+            && std::mem::take(&mut self.section_top) == super::columns::SectionTop::Pending;
         let top = first && self.output.pages.is_empty() && self.column.cell.is_none();
         let section_previous = self.section_previous.take();
         let flags = props.flags();
@@ -3083,12 +3099,44 @@ fn orphans_prefix(lines: &[Line], modern: bool) -> bool {
         })
 }
 
+/// Chooses the narrowed piece for a line without text when multiple free pieces lie on the same
+/// baseline: in modern floating layout (compatibility mode 15+), a line of inline objects takes
+/// the first piece from the left that holds its width (or the first piece if none does); in
+/// earlier modes, it keeps to the first piece; and any other line without text (such as an empty
+/// paragraph or a line of tabs) keeps to the widest piece.
+fn choose_no_text_piece(
+    line: &Line,
+    wanted: Option<floating::NarrowedPiece>,
+    same_baseline: &mut Vec<floating::NarrowedPiece>,
+    modern: bool,
+) -> Option<floating::NarrowedPiece> {
+    if holds_glyph_besides_ascii_space(line) || same_baseline.is_empty() {
+        return wanted;
+    }
+    let pieces: Vec<_> = wanted.into_iter().chain(same_baseline.drain(..)).collect();
+    if !holds_object(line) {
+        return pieces.into_iter().max_by_key(|piece| piece.width);
+    }
+    if modern {
+        let objects_width = line.width();
+        pieces
+            .iter()
+            .copied()
+            .find(|piece| objects_width <= piece.width)
+            .or_else(|| pieces.first().copied())
+    } else {
+        pieces.first().copied()
+    }
+}
+
 /// Whether a narrowed piece of `width` beside a drawing cannot hold the first line of `lines`,
 /// sending it to the next free piece on the same baseline.
 fn rejects_piece(lines: &[Line], width: Length, modern: bool) -> bool {
-    lines
-        .first()
-        .is_some_and(|line| !holds(line, width) || orphans_prefix(lines, modern))
+    lines.first().is_some_and(|line| {
+        (!holds(line, width)
+            && (modern || holds_glyph_besides_ascii_space(line) || !holds_object(line)))
+            || orphans_prefix(lines, modern)
+    })
 }
 
 /// Whether `lines`, broken for a narrowed piece of `width` beside a drawing, cannot stay there and
@@ -3096,14 +3144,18 @@ fn rejects_piece(lines: &[Line], width: Length, modern: bool) -> bool {
 fn overflows_piece(lines: &[Line], width: Length, modern: bool) -> bool {
     lines
         .first()
-        .is_some_and(|line| overflows_narrow(line, width) || orphans_prefix(lines, modern))
+        .is_some_and(|line| overflows_narrow(line, width, modern) || orphans_prefix(lines, modern))
 }
 
 /// Whether a line broken for a narrowed piece of `width` beside a drawing cannot stay there and
-/// must move below the drawing: it splits a word, or holds only inline objects wider than `width`.
-fn overflows_narrow(line: &Line, width: Length) -> bool {
+/// must move below the drawing: it splits a word, or (in modern floating layout) holds only inline
+/// objects wider than `width`.
+fn overflows_narrow(line: &Line, width: Length, modern: bool) -> bool {
     line.end == LineEnd::Split
-        || (!holds_glyph_besides_ascii_space(line) && holds_object(line) && !holds(line, width))
+        || (modern
+            && !holds_glyph_besides_ascii_space(line)
+            && holds_object(line)
+            && !holds(line, width))
 }
 
 #[cfg(test)]

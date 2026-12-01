@@ -56,6 +56,7 @@ pub(crate) struct LayoutState {
     number_context: Option<NumberContext>,
     bands: Vec<Band>,
     hyphen_runs: Option<Vec<measure::HyphenRun>>,
+    paragraph_bidi: measure::ParagraphDirection,
     squares: Vec<floating::Square>,
     frame_boxes: Vec<frames::FrameBox>,
     frame_places: Vec<(usize, Length)>,
@@ -165,6 +166,7 @@ impl<'a> Layout<'a> {
             number_context: self.number_context,
             bands: self.bands,
             hyphen_runs: self.hyphen_runs,
+            paragraph_bidi: self.paragraph_bidi,
             squares: self.squares,
             frame_boxes: self.frame_boxes,
             frame_places: self.frame_places,
@@ -266,6 +268,7 @@ impl<'a> Layout<'a> {
             number_context: state.number_context,
             bands: state.bands,
             hyphen_runs: state.hyphen_runs,
+            paragraph_bidi: state.paragraph_bidi,
             squares: state.squares,
             frame_boxes: state.frame_boxes,
             frame_places: state.frame_places,
@@ -440,6 +443,7 @@ impl<'a> Layout<'a> {
         }
 
         self.leave_blocks();
+        self.section_top = super::columns::SectionTop::Placed;
         if continuous && matches!(blocks.get(end), Some(Block::Paragraph(_))) {
             self.hidden_section_end(part);
         }

@@ -306,6 +306,18 @@ impl Document {
         count(self.laid_out.page_count())
     }
 
+    /// Exports the body text as UTF-8 plain text.
+    #[must_use]
+    pub fn to_plain_text(&self) -> String {
+        self.laid_out.to_plain_text()
+    }
+
+    /// Exports the body text as UTF-8 Markdown.
+    #[must_use]
+    pub fn to_markdown(&self) -> String {
+        self.laid_out.to_markdown()
+    }
+
     /// Returns the width and height in pixels of the image that [`Document::render_page`]
     /// draws for page `index` at `dpi` pixels per inch.
     ///

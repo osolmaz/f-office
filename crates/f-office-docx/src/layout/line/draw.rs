@@ -147,7 +147,7 @@ impl Layout<'_> {
         let mut edge_steps = EdgeGlyphs::of_line(&self.device, (&origin, line, order), tabs);
         let (mut steps, mut parts) = (Steps::default(), LigatureParts::default());
         let departures = self.width_departures(line, order, origin.space_extra);
-        let exact = exact_places(line, order, origin, &departures);
+        let exact = self.line_exact_places(line, order, origin, &departures);
         let trailing = self.trailing_space(line, (&exact, rtl), &origin);
         let stretches = self.right_to_left_stretches(line, &exact, rtl, origin.mark);
         let marks = self.object_marks(line, (rtl, &stretches), &origin, &edge_steps);
@@ -168,13 +168,12 @@ impl Layout<'_> {
                 (&mut edge_steps, &mut steps),
                 &mut run,
             );
-            self.picture(placed.piece, x, origin);
-            self.inline_drawing(placed.piece, x, origin);
-            self.draw_lines_of(placed.piece, x, origin.baseline);
+            self.draw_object_and_lines(placed.piece, x, origin);
             let Some(glyph) = self.drawn_glyph(placed.piece) else {
                 drawn = None;
                 objects.restart();
-                edge_steps.gap(&self.device, (index, placed, &origin), run.as_mut());
+                let step = self.drawingml_object_step(placed);
+                edge_steps.gap(&self.device, (index, placed, &origin), step, run.as_mut());
                 continue;
             };
             edge_steps.after_label = glyph.label;
@@ -262,7 +261,13 @@ impl Layout<'_> {
         edge_steps.finish(run.as_mut());
         self.flush(run, origin.baseline);
         edge_steps.tabs.close(&self.device, &edge_steps.edge);
-        let end = edge_steps.end(&self.device, written_end(line, exact, (origin.x, written)));
+        let ends_with_object = written
+            .checked_sub(1)
+            .and_then(|last| line.placed.get(last))
+            .is_some_and(|placed| matches!(placed.piece, Piece::Object { .. }));
+        let end = (!ends_with_object)
+            .then(|| edge_steps.end(&self.device, written_end(line, exact, (origin.x, written))))
+            .flatten();
         steps.drawn.edges = piece_edges(line, exact, std::mem::take(&mut self.glyph_places));
         (steps.drawn, end, edge_steps.tabs)
     }
@@ -769,6 +774,62 @@ impl Layout<'_> {
             along - half(height),
             top + half(height) - half(width),
         )
+    }
+
+    /// Draws any inline picture, inline drawing, or rule/line piece at `(x, origin)`.
+    fn draw_object_and_lines(&mut self, piece: Piece, x: Length, origin: Origin) {
+        self.picture(piece, x, origin);
+        self.inline_drawing(piece, x, origin);
+        self.draw_lines_of(piece, x, origin.baseline);
+    }
+
+    /// Exact piece places for `line`, advancing text pieces after each DrawingML inline object by
+    /// its whole-dot device step where the device continues right-edge steps across inline
+    /// objects. Tabs reset the accumulated shift to their absolute stop, and inline objects keep
+    /// their unshifted line positions for drawing.
+    fn line_exact_places(
+        &self,
+        line: &Line,
+        order: VisualOrder<'_>,
+        origin: Origin,
+        departures: &[Length],
+    ) -> Vec<(Length, Length)> {
+        let mut exact = exact_places(line, order, origin, departures);
+        let mut shift = Length::ZERO;
+        for (placed, (x, _)) in line.placed.iter().zip(&mut exact) {
+            if matches!(placed.piece, Piece::Tab(_) | Piece::PositionTab(..)) {
+                shift = Length::ZERO;
+            } else if !matches!(placed.piece, Piece::Object { .. }) {
+                *x += shift;
+            }
+            if let Some(step) = self.drawingml_object_step(placed) {
+                shift += step - placed.advance;
+            }
+        }
+        exact
+    }
+
+    /// The whole-dot device step across a DrawingML inline object (`wp:inline`, excluding VML),
+    /// when the device continues right-edge steps across inline objects; `None` for VML objects
+    /// and non-object pieces.
+    fn drawingml_object_step(&self, placed: &Placed) -> Option<Length> {
+        let Piece::Object {
+            picture, drawing, ..
+        } = placed.piece
+        else {
+            return None;
+        };
+        let drawingml = match (picture, drawing) {
+            (Some(index), _) => self.output.pictures.get(index).is_some_and(|p| !p.drops),
+            (_, Some(index)) => self
+                .output
+                .drawing(index)
+                .is_some_and(|d| d.extent.is_some()),
+            (None, None) => false,
+        };
+        drawingml
+            .then(|| grid::EdgeSteps::inline_object_step(&self.device, placed.advance))
+            .flatten()
     }
 
     /// Draws the shape and the text box of an inline drawing that starts at `x`, with the
@@ -1526,10 +1587,52 @@ pub(in crate::layout) fn drawn_x(
     at(p.at + (drawn * step).div_round(steps), Some(spacing))
 }
 
-/// For each piece of `line`, whether it is the first glyph of a footnote's reference mark: the
-/// first of the glyphs right before the footnote's mark without width that share the face of
-/// the last of them, the mark's own face at its raised size.
-fn note_mark_starts(line: &Line) -> Vec<bool> {
+/// Role of a glyph in a note's reference mark or an endnote's own mark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MarkRole {
+    #[default]
+    None,
+    /// First glyph of a footnote reference (`Piece::Note`).
+    FootnoteStart,
+    /// First glyph of an auto-numbered endnote reference (`Piece::Endnote`).
+    EndnoteRefStart,
+    /// Later glyph of an auto-numbered endnote reference (`Piece::Endnote`) or any glyph of an
+    /// endnote's own mark (`Piece::EndnoteMarkEnd`).
+    EndnoteMarkGlyph,
+}
+
+/// Assigns `first_role` to the first of `count` glyphs ending at `end`, and
+/// `MarkRole::EndnoteMarkGlyph` to any remaining glyphs in that span.
+fn assign_endnote_roles(
+    line: &Line,
+    roles: &mut [MarkRole],
+    end: usize,
+    count: u16,
+    first_role: MarkRole,
+) {
+    let Some(first) = end.checked_sub(usize::from(count)) else {
+        return;
+    };
+    if !matches!(
+        line.placed.get(first),
+        Some(Placed {
+            piece: Piece::Glyph(_),
+            ..
+        })
+    ) {
+        return;
+    }
+    for (offset, role) in roles.get_mut(first..end).into_iter().flatten().enumerate() {
+        *role = if offset == 0 {
+            first_role
+        } else {
+            MarkRole::EndnoteMarkGlyph
+        };
+    }
+}
+
+/// For each piece of `line`, its role in a footnote or endnote mark.
+fn note_mark_starts(line: &Line) -> Vec<MarkRole> {
     let glyph_at = |k: usize| match line.placed.get(k) {
         Some(Placed {
             piece: Piece::Glyph(glyph),
@@ -1537,27 +1640,35 @@ fn note_mark_starts(line: &Line) -> Vec<bool> {
         }) => Some(*glyph),
         _ => None,
     };
-    let mut starts = vec![false; line.placed.len()];
+    let mut roles = vec![MarkRole::None; line.placed.len()];
     for (index, placed) in line.placed.iter().enumerate() {
-        if !matches!(placed.piece, Piece::Note(_)) {
-            continue;
-        }
-        let Some(last) = index.checked_sub(1).filter(|&k| glyph_at(k).is_some()) else {
-            continue;
-        };
-        let face = glyph_at(last).map(|glyph| glyph.face);
-        let mut first = last;
-        while let Some(before) = first.checked_sub(1) {
-            if glyph_at(before).map(|glyph| glyph.face) != face {
-                break;
+        match placed.piece {
+            Piece::Note(_) => {
+                let Some(last) = index.checked_sub(1).filter(|&k| glyph_at(k).is_some()) else {
+                    continue;
+                };
+                let face = glyph_at(last).map(|glyph| glyph.face);
+                let mut first = last;
+                while let Some(before) = first.checked_sub(1) {
+                    if glyph_at(before).map(|glyph| glyph.face) != face {
+                        break;
+                    }
+                    first = before;
+                }
+                if let Some(role) = roles.get_mut(first) {
+                    *role = MarkRole::FootnoteStart;
+                }
             }
-            first = before;
-        }
-        if let Some(start) = starts.get_mut(first) {
-            *start = true;
+            Piece::Endnote(count) => {
+                assign_endnote_roles(line, &mut roles, index, count, MarkRole::EndnoteRefStart);
+            }
+            Piece::EndnoteMarkEnd(count) => {
+                assign_endnote_roles(line, &mut roles, index, count, MarkRole::EndnoteMarkGlyph);
+            }
+            _ => {}
         }
     }
-    starts
+    roles
 }
 
 /// The characters of the parts of a ligature that wait for the ligature's glyph. A part of a
@@ -2108,9 +2219,8 @@ struct EdgeGlyphs {
     after_tab: bool,
     /// The text after the line's tabs to right and center stops.
     tabs: TabTexts,
-    /// For each piece of the line, whether it is the first glyph of a footnote's reference
-    /// mark.
-    note_marks: Vec<bool>,
+    /// For each piece of the line, its role in a footnote or endnote mark.
+    note_marks: Vec<MarkRole>,
     /// For each piece of the line, what the edge check counts beside the share of a stretched
     /// space there ([`counted_share_excesses`]).
     share_excesses: Vec<Option<(i128, i128)>>,
@@ -2156,13 +2266,15 @@ impl EdgeGlyphs {
             .with_counted_share(self.share_excesses.get(index).copied().flatten());
     }
 
-    /// Tells the right-edge steps where `device` puts the line's piece `index` when it is the
-    /// first glyph of a footnote's reference mark.
+    /// Tells the right-edge steps where `device` puts the line's piece `index` when it belongs to
+    /// a footnote or endnote mark.
     fn note_mark(&mut self, device: &Device, index: usize) {
-        if self.note_marks.get(index) != Some(&true) {
-            return;
+        match self.note_marks.get(index).copied().unwrap_or_default() {
+            MarkRole::None => {}
+            MarkRole::FootnoteStart => self.edge.at_note_mark(device),
+            MarkRole::EndnoteRefStart => self.edge.at_endnote_start(device),
+            MarkRole::EndnoteMarkGlyph => self.edge.at_endnote_step(device),
         }
-        self.edge.at_note_mark(device);
     }
 
     /// Keeps the place `at` of the first glyph that comes `after` the line's written text.
@@ -2235,6 +2347,7 @@ impl EdgeGlyphs {
         &mut self,
         device: &Device,
         (index, placed, origin): (usize, &Placed, &Origin),
+        object_step: Option<Length>,
         run: Option<&mut RunBuilder>,
     ) {
         self.tabs.at_piece(placed.piece, device, &self.edge);
@@ -2247,13 +2360,15 @@ impl EdgeGlyphs {
                 self.edge.with_stop_nudge(
                     stop_nudge(device, (origin.start, origin.own), placed) + origin.segment_rest,
                 );
+            } else if let Some(step) = object_step {
+                self.edge.after_inline_object(device, step);
             } else {
                 self.edge.gap(device);
             }
             self.objects.restart();
             self.finish(run);
             self.tabs.after_gap(index, placed);
-        } else if placed.piece == Piece::NoteMarkEnd {
+        } else if matches!(placed.piece, Piece::NoteMarkEnd | Piece::EndnoteMarkEnd(_)) {
             self.edge.after_note_mark(device);
         }
     }
@@ -2794,7 +2909,58 @@ mod tests {
             ..Line::default()
         };
         let starts = super::note_mark_starts(&line);
-        assert_eq!(starts, [false, false, true, false, false, true, false]);
+        assert_eq!(
+            starts,
+            [
+                super::MarkRole::None,
+                super::MarkRole::None,
+                super::MarkRole::FootnoteStart,
+                super::MarkRole::None,
+                super::MarkRole::None,
+                super::MarkRole::FootnoteStart,
+                super::MarkRole::None,
+            ]
+        );
+    }
+
+    #[test]
+    fn endnote_marks_assign_start_and_step_roles_by_glyph_count() {
+        use crate::lines::Line;
+        use crate::text::Glyph;
+        let pieces = [
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'a')),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'i')),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'v')),
+            Piece::Endnote(2),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'x')),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'i')),
+            Piece::EndnoteMarkEnd(2),
+        ];
+        let line = Line {
+            placed: pieces
+                .iter()
+                .map(|&piece| Placed {
+                    piece,
+                    x: Length::ZERO,
+                    advance: Length::ZERO,
+                    leader: None,
+                    tab: None,
+                })
+                .collect(),
+            ..Line::default()
+        };
+        assert_eq!(
+            super::note_mark_starts(&line),
+            [
+                super::MarkRole::None,
+                super::MarkRole::EndnoteRefStart,
+                super::MarkRole::EndnoteMarkGlyph,
+                super::MarkRole::None,
+                super::MarkRole::EndnoteMarkGlyph,
+                super::MarkRole::EndnoteMarkGlyph,
+                super::MarkRole::None,
+            ]
+        );
     }
 
     #[test]
@@ -3047,6 +3213,7 @@ mod tests {
             place: crate::text::TextPlace::default(),
             sizing: crate::text::LineSizing::ByFace,
             punctuation_half: crate::text::PunctuationHalf::Open,
+            east_asian_language: None,
         }
     }
 

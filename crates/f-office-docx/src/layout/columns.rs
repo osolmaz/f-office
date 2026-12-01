@@ -86,6 +86,7 @@ pub(super) struct Mark {
     column_index: usize,
     column_top: Length,
     column_ends: Vec<Length>,
+    section_top: SectionTop,
     output: OutputMark,
 }
 
@@ -147,7 +148,7 @@ pub(super) struct RowMark {
     section_previous: Option<super::Previous>,
     table_chain: super::TableChain,
     markup_mark: super::markup::MarkupMark,
-    found: (usize, usize, usize),
+    found: super::WrapCounts,
     body_floatings: usize,
     found_later: usize,
     bookmarks: usize,
@@ -296,10 +297,21 @@ impl Layout<'_> {
             .collect()
     }
 
+    /// Marks the column top as placed at the current vertical position if a continuous
+    /// multi-column section is still waiting for the preceding section's trailing space after.
+    pub(super) fn place_column_top(&mut self) {
+        if self.column.cell.is_none()
+            && std::mem::take(&mut self.section_top) == SectionTop::Pending
+        {
+            self.column_top = self.y;
+        }
+    }
+
     /// Goes back to the first column at the top of a new page.
     pub(super) fn first_column(&mut self) {
         self.column_index = 0;
         self.column_top = self.y;
+        self.section_top = SectionTop::Placed;
         self.column_ends.clear();
         if let Some(&(left, width)) = self.columns.first().filter(|_| self.column.cell.is_none()) {
             self.column.left = left;
@@ -651,6 +663,7 @@ impl Layout<'_> {
             column_index,
             column_top,
             column_ends,
+            section_top,
             output,
             // Kept by the row mark (`Self::row_mark`), with the border lines and the cell
             // clips among them.
@@ -696,6 +709,7 @@ impl Layout<'_> {
             // endnote, finds the same value before and after it.
             number_context: _,
             hyphen_runs: _,
+            paragraph_bidi: _,
             table_number: _,
             table_prev_style: _,
             cell_place: _,
@@ -754,10 +768,6 @@ impl Layout<'_> {
             // (`paragraph`), so it holds nothing between the blocks and rows where the marks
             // are taken.
             drawings_under_fill: _,
-            // `Self::plain_blocks` sets it before each balanced trial. In a trial of a table,
-            // a cell's paragraph takes it, and a cell has no columns above it, as in the
-            // layout after the rewind.
-            section_top: _,
             // Only `Self::balanced_blocks` sets it, around the first layout of a section, and
             // takes it back before any trial.
             page_marks: _,
@@ -787,6 +797,7 @@ impl Layout<'_> {
             column_index: *column_index,
             column_top: *column_top,
             column_ends: column_ends.clone(),
+            section_top: *section_top,
             output: OutputMark::of(output),
         }
     }
@@ -813,6 +824,7 @@ impl Layout<'_> {
             column_index,
             column_top,
             column_ends,
+            section_top,
             output,
         } = mark;
         let OutputMark {
@@ -843,6 +855,7 @@ impl Layout<'_> {
         self.column_index = *column_index;
         self.column_top = *column_top;
         self.column_ends.clone_from(column_ends);
+        self.section_top = *section_top;
         self.output.endnotes.truncate(*endnotes);
         self.output.notes = note_numbers.clone();
         self.output.warnings.clone_from(warnings);

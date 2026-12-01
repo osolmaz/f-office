@@ -305,9 +305,11 @@ impl Layout<'_> {
                 below: bottom + v_space,
                 sides: Some(WrapSides::Both),
                 line_steps: false,
+                polygon: false,
                 outline: None,
                 narrowest,
                 start_past: StartPastWrap::Whole,
+                table: false,
             }),
             FrameWrap::NotBeside => self.bands.push(super::Band {
                 top: top - v_space,

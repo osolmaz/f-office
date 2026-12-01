@@ -686,6 +686,39 @@ fn cuts_half_a_text_box_outline_to_whole_twips_at_its_left_text_edge() {
     assert!(shifts(12_700).iter().all(|&shift| shift == 0));
 }
 
+#[test]
+fn cuts_half_a_text_box_outline_to_whole_twips_at_its_right_text_edge() {
+    let right_x = |outline: i64, rule: BoxOutlineLeft| -> i64 {
+        let shape = AnchoredShape {
+            across: ("page", 1_530 * 635),
+            down: ("paragraph", 0),
+            size: (9_150 * 635, 508_000),
+            wrap: "<wp:wrapNone/>",
+            outline: Some(outline),
+            text: Some(ShapeText {
+                blocks: r#"<w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#,
+                body: r#"<wps:bodyPr lIns="91440" tIns="45720" rIns="91440" bIns="45720"/>"#,
+            }),
+        };
+        let body = format!("<w:p><w:r>{}</w:r></w:p>", shape.drawing());
+        let target = on_base_with(|p| p.with_variant(rule));
+        let list = pass_with(&body, ("", None), None, Numbering::default(), target).list;
+        find(&list, 'a').1
+    };
+    // Cutting half of a 15-twip outline from 7.5 to 7 twips on both horizontal edges widens the
+    // column by a full twip while keeping the left text edge on the same dot at x = 1530 twips,
+    // shifting a right-aligned line right by one twip; an even 20-twip outline moves nothing.
+    assert_eq!(
+        right_x(9_525, BoxOutlineLeft::WholeTwipsHalf) - right_x(9_525, BoxOutlineLeft::ExactHalf),
+        Length::UNITS_PER_TWIP
+    );
+    assert_eq!(
+        right_x(12_700, BoxOutlineLeft::WholeTwipsHalf)
+            - right_x(12_700, BoxOutlineLeft::ExactHalf),
+        0
+    );
+}
+
 /// The x and the baseline in whole device dots of the first glyph of the line "a" of a VML text box placed
 /// `twips` right of the page's left edge, with an outline of `line` (such as `strokeweight =
 /// "0.75pt"`), on a target whose VML box outlines take `rule`.
@@ -1313,4 +1346,50 @@ fn clears_stacked_square_and_band_wraps_iteratively() {
     let y_with = find(&passes(&with_before).list, 'N').2;
     let y_without = find(&passes(&no_before).list, 'N').2;
     assert_eq!(y_with - y_without, du(240));
+}
+
+#[test]
+fn pins_pass_one_paragraph_wraps_on_early_wrap_reflow_in_compat_below_15() {
+    use crate::layout::testing::passes_mode;
+    const EMU_PER_PT: i64 = 12_700;
+    let p1 = (1..=54)
+        .map(|i| format!("word{i:02}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let anchor_b = AnchoredShape {
+        across: ("column", 200 * EMU_PER_PT),
+        down: ("paragraph", 6_985),
+        size: (20 * EMU_PER_PT, 20 * EMU_PER_PT),
+        wrap: "<wp:wrapTopAndBottom/>",
+        outline: None,
+        text: None,
+    }
+    .drawing();
+    let anchor_c = AnchoredShape {
+        across: ("margin", 348 * EMU_PER_PT),
+        down: ("margin", 0),
+        size: (120 * EMU_PER_PT, 60 * EMU_PER_PT),
+        wrap: SQUARE_WRAP,
+        outline: None,
+        text: None,
+    }
+    .drawing();
+    let same_para = format!(
+        "<w:p><w:r><w:t>{p1}</w:t></w:r></w:p><w:p><w:r><w:t>M</w:t></w:r></w:p><w:p><w:r>{anchor_b}</w:r><w:r>{anchor_c}</w:r><w:r><w:t>Z</w:t></w:r></w:p>"
+    );
+    let m14 = passes_mode(&same_para, Some(14));
+    let m15 = passes_mode(&same_para, Some(15));
+    // In mode 14, anchor B stays pinned at pass-1 y and pushes "M" down by ~20 pt; in mode 15,
+    // anchor B moves down with paragraph 3 so "M" stays above it.
+    let m14_y = find(&m14.list, 'M').2;
+    let m15_y = find(&m15.list, 'M').2;
+    assert!(m14_y > m15_y + du(15 * 20), "m14_y={m14_y} m15_y={m15_y}");
+
+    // When anchor C is anchored in an earlier paragraph (p1) before anchor B (p3), anchor B is
+    // not pinned even in mode 14.
+    let earlier_c = format!(
+        "<w:p><w:r>{anchor_c}</w:r><w:r><w:t>{p1}</w:t></w:r></w:p><w:p><w:r><w:t>M</w:t></w:r></w:p><w:p><w:r>{anchor_b}</w:r><w:r><w:t>Z</w:t></w:r></w:p>"
+    );
+    let m14_earlier = passes_mode(&earlier_c, Some(14));
+    assert_eq!(find(&m14_earlier.list, 'M').2, m15_y);
 }

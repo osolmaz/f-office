@@ -585,6 +585,25 @@ impl JsSession {
         writer.flush().map_err(|err| JsError::new(&err.to_string()))
     }
 
+    /// Exports the open document's body text as UTF-8 plain text.
+    ///
+    /// # Errors
+    ///
+    /// Throws when no document is open.
+    #[wasm_bindgen(js_name = plainText)]
+    pub fn plain_text(&mut self) -> Result<String, JsError> {
+        self.0.plain_text().map_err(js)
+    }
+
+    /// Exports the open document's body text as UTF-8 Markdown.
+    ///
+    /// # Errors
+    ///
+    /// Throws when no document is open.
+    pub fn markdown(&mut self) -> Result<String, JsError> {
+        self.0.markdown().map_err(js)
+    }
+
     /// Draws a page at a resolution, and counts the drawing as the shell's.
     ///
     /// # Errors

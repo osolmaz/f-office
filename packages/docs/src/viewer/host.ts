@@ -156,7 +156,7 @@ export class Host {
       this.#close(reqId);
     } else {
       if (!this.#session) {
-        if (message.kind === "pdf") {
+        if (isExportKind(message.kind)) {
           throw new Error(NOT_OPEN);
         }
         return;
@@ -164,7 +164,7 @@ export class Host {
       const reply = this.#view(message);
       if (reply?.post) {
         const post =
-          reqId !== undefined && reply.post.kind === "pdf"
+          reqId !== undefined && isExportKind(reply.post.kind)
             ? { ...reply.post, reqId }
             : reply.post;
         this.#post(post, reply.transfer);
@@ -354,6 +354,8 @@ export class Host {
     if (
       this.#layoutPending &&
       (message.kind === "pdf" ||
+        message.kind === "text" ||
+        message.kind === "markdown" ||
         message.kind === "print-copies" ||
         message.kind === "find" ||
         message.kind === "bookmark" ||
@@ -618,6 +620,12 @@ export class Host {
     }
     this.#update();
   }
+}
+
+function isExportKind(
+  kind: ToWorker["kind"] | FromWorker["kind"],
+): kind is "pdf" | "text" | "markdown" {
+  return kind === "pdf" || kind === "text" || kind === "markdown";
 }
 
 function key(request: Frame["draw"][number]): string {

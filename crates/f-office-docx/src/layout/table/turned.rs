@@ -68,8 +68,8 @@ impl Layout<'_> {
         // lies, so that a line's place exactly half a dot past a whole dot rounds as that sum.
         self.y_rest = self.turned_side_rest(&upright, dots);
         self.previous = None;
-        // Only the floor is a turned cell's own: the cell keeps the place and the boxes of the
-        // flow that holds it.
+        // A turned cell lays out in an unrotated frame whose coordinates are not in page space,
+        // so outer wrap squares and bands do not apply inside it.
         let outer_floor = self.cell_floor.replace(super::CellFloor::Clear);
         let outer_place = self.cell_place.replace(CellPlace {
             table: self.table_number,
@@ -78,8 +78,12 @@ impl Layout<'_> {
         });
         let prev_style = self.cell_prev_style(slot);
         let outer_prev_style = std::mem::replace(&mut self.cell_prev_style, prev_style);
+        let outer_squares = std::mem::take(&mut self.squares);
+        let outer_bands = std::mem::take(&mut self.bands);
         // A cell that hides its end-of-cell mark leaves out an empty last paragraph.
         self.blocks(slot.cell.shown_blocks());
+        self.squares = outer_squares;
+        self.bands = outer_bands;
         self.cell_floor = outer_floor;
         self.cell_place = outer_place;
         self.cell_prev_style = outer_prev_style;

@@ -1443,3 +1443,152 @@ fn fills_a_shaded_paragraph_that_a_split_row_moves_to_the_next_page_around_its_l
         "{fills:?} {baseline}"
     );
 }
+
+#[test]
+fn split_row_uses_each_page_footer_bottom_under_title_pg() {
+    use crate::layout::testing::Fake;
+    use crate::testing::{WordParts, docx};
+
+    // Page 1 has no footer (`w:titlePg`); pages 2+ have an 8-line default footer that reaches
+    // well above the 1-inch bottom margin. A single-row table spanning 3 pages must keep page 1's
+    // full capacity and break higher on page 2 above the default footer.
+    let footer: String = (0..8).map(|_| p("f")).collect();
+    let rows: &[(&str, &[&str])] = &[("", &[&filler(135)])];
+    let sect = r#"<w:sectPr><w:footerReference w:type="default" r:id="fDef"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:titlePg/></w:sectPr>"#;
+    let body = table("", &[2000], rows) + sect;
+    let bytes = docx(&body)
+        .plain_styles()
+        .word_part("fDef", "footer", "footer1.xml", "ftr", &footer)
+        .zip()
+        .unwrap();
+    let pkg = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout(
+        &pkg,
+        (&Fake, &crate::ArtPictures::new()),
+        &crate::Options::base(),
+    )
+    .unwrap()
+    .value;
+    let pages = filler_pages(&list);
+    let p0 = pages.iter().filter(|&&p| p == 0).count();
+    let p1 = pages.iter().filter(|&&p| p == 1).count();
+    let p2 = pages.iter().filter(|&&p| p == 2).count();
+    assert_eq!(p0 + p1 + p2, 135, "{p0} {p1} {p2}");
+    assert!(
+        p1 < p0,
+        "page 2 should break higher above default footer: p0={p0} p1={p1}"
+    );
+    assert!(p2 > 0, "remaining lines should spill onto page 3");
+}
+
+#[test]
+fn split_row_uses_even_and_odd_headers_and_footers_on_later_pages() {
+    use crate::layout::testing::Fake;
+    use crate::testing::{WordParts, docx};
+
+    // With `w:evenAndOddHeaders`, page 2 (even) has both a tall header and a tall footer while
+    // pages 1 and 3 (odd) have neither. Page 2 must start lower and hold fewer lines than page 1,
+    // and page 3 must return to the normal top margin rather than reusing page 2's header top.
+    let tall_h: String = (0..8).map(|_| p("h")).collect();
+    let tall_f: String = (0..8).map(|_| p("f")).collect();
+    let rows: &[(&str, &[&str])] = &[("", &[&filler(140)])];
+    let sect = r#"<w:sectPr><w:headerReference w:type="even" r:id="hEven"/><w:footerReference w:type="even" r:id="fEven"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#;
+    let body = table("", &[2000], rows) + sect;
+    let bytes = docx(&body)
+        .plain_styles()
+        .word_part(
+            "settings",
+            "settings",
+            "settings.xml",
+            "settings",
+            "<w:evenAndOddHeaders/>",
+        )
+        .word_part("hEven", "header", "header1.xml", "hdr", &tall_h)
+        .word_part("fEven", "footer", "footer1.xml", "ftr", &tall_f)
+        .zip()
+        .unwrap();
+    let pkg = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout(
+        &pkg,
+        (&Fake, &crate::ArtPictures::new()),
+        &crate::Options::base(),
+    )
+    .unwrap()
+    .value;
+    let glyphs = find_all(&list, 'q');
+    let first_on = |page: usize| glyphs.iter().find(|g| g.0 == page).map(|g| g.2).unwrap();
+    let count_on = |page: usize| glyphs.iter().filter(|g| g.0 == page).count();
+    let (p0, p1, p2) = (count_on(0), count_on(1), count_on(2));
+    assert_eq!(p0 + p1 + p2, 140, "{p0} {p1} {p2}");
+    assert!(
+        p1 < p0,
+        "even page 2 should fit fewer lines: p0={p0} p1={p1}"
+    );
+    assert!(
+        first_on(1) > first_on(0),
+        "even page 2 should start below its tall header: p0={} p1={}",
+        first_on(0),
+        first_on(1)
+    );
+    assert_eq!(
+        first_on(2),
+        first_on(0),
+        "odd page 3 must return to normal top margin"
+    );
+}
+
+#[test]
+fn resets_open_vmerge_bounds_and_aligns_page_part_when_nested_table_breaks_across_pages() {
+    use crate::quirks::SplitMergeAlign;
+
+    // A nested 2-column table inside a splitting outer row whose 4-row `w:vMerge` region breaks
+    // 2/2 across pages 1 and 2. Page 1 centers the merged cell ("m") within its page-1 rows,
+    // and page 2 resets the region's bottom so the closing row takes its own height rather than
+    // stretching down to page 1's bottom coordinate.
+    let tr = |c1_pr: &str, c1_body: &str, c2: &str| {
+        format!(
+            r#"<w:tr><w:trPr><w:trHeight w:val="600"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="1000" w:type="dxa"/>{c1_pr}</w:tcPr>{c1_body}</w:tc><w:tc><w:tcPr><w:tcW w:w="1000" w:type="dxa"/></w:tcPr>{c2}</w:tc></w:tr>"#
+        )
+    };
+    let rows = tr(
+        r#"<w:vMerge w:val="restart"/><w:vAlign w:val="center"/>"#,
+        &p("m"),
+        &p("a"),
+    ) + &tr("<w:vMerge/>", "<w:p/>", &p("b"))
+        + &tr("<w:vMerge/>", "<w:p/>", &p("c"))
+        + &tr("<w:vMerge/>", "<w:p/>", &p("d"))
+        + &tr("", "<w:p/>", &p("e"));
+    let inner = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="1000"/></w:tblGrid>{rows}</w:tbl>"#
+    );
+    // 57 filler lines (11400 twips) + 1440 top = 12840 -> leaves 1560 twips (2.6 rows of 600 twips)
+    // on page 1, so rows a,b stay on page 1 and c,d,e continue on page 2.
+    let outer = table("", &[2500], &[("", &[&(filler(57) + &inner + &p("z"))])]);
+    let target = on_base_with(|p| p.with_variant(SplitMergeAlign::PagePart));
+    let list = pass_with(
+        &outer,
+        (NORMAL, Some(15)),
+        None,
+        Numbering::default(),
+        target,
+    )
+    .list;
+    let (merged, r1, r2, r3, r4, r5, after) = (
+        find(&list, 'm'),
+        find(&list, 'a'),
+        find(&list, 'b'),
+        find(&list, 'c'),
+        find(&list, 'd'),
+        find(&list, 'e'),
+        find(&list, 'z'),
+    );
+    assert_eq!((merged.0, r1.0, r2.0), (0, 0, 0));
+    assert_eq!((r3.0, r4.0, r5.0, after.0), (1, 1, 1, 1));
+    // Page-1 merged cell "m" is vertically centered below "a".
+    assert!(
+        merged.2 > r1.2 && merged.2 < r2.2,
+        "merged={merged:?} r1={r1:?} r2={r2:?}"
+    );
+    // Closing row "d" is 600 twips tall (same step as c->d), not stretched to page 1's bottom.
+    assert_eq!(r5.2 - r4.2, r4.2 - r3.2, "r3={r3:?} r4={r4:?} r5={r5:?}");
+}

@@ -5,6 +5,7 @@ use f_office_units::{Length, count_factor};
 
 use crate::character_class::CharacterClass;
 use crate::kinsoku::{Kinsoku, breaks_between};
+use crate::props::EastAsianLanguage;
 
 use crate::props::{TabKind, TabStop};
 use crate::tabs::Tabs;
@@ -34,9 +35,15 @@ pub enum Piece {
     ColumnBreak,
     /// A mark without width for the footnote with this number, whose reference is on the line.
     Note(NoteNumber),
+    /// A mark without width right after an auto-numbered endnote reference (`w:endnoteReference`)
+    /// with this many glyphs on the line.
+    Endnote(u16),
     /// A mark without width right after a footnote's own mark (`w:footnoteRef`) in the
     /// footnote's text.
     NoteMarkEnd,
+    /// A mark without width right after an endnote's own mark (`w:endnoteRef`) with this many
+    /// glyphs in the endnote's text.
+    EndnoteMarkEnd(u16),
     /// A mark without width for the anchor of the comment with this index, whose balloon goes
     /// beside the line.
     Comment(CommentIndex),
@@ -545,6 +552,8 @@ pub struct Frame {
 /// preceding pieces fit (`w:overflowPunct`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverflowPunct {
+    /// Disabled (`w:overflowPunct w:val="0"`): neither hang nor warn.
+    Off,
     /// Wrap the word and record [`Line::would_hang`] so layout can warn.
     #[default]
     Warn,
@@ -1026,7 +1035,9 @@ impl Breaker<'_> {
             }
             Some(
                 piece @ (Piece::Note(_)
+                | Piece::Endnote(_)
                 | Piece::NoteMarkEnd
+                | Piece::EndnoteMarkEnd(_)
                 | Piece::Comment(_)
                 | Piece::Strut(_)
                 | Piece::Clear),
@@ -1236,7 +1247,7 @@ impl Breaker<'_> {
             self.line.wrapped = Some(fit);
             // A word after a tab that goes to the next line with it is left out: the line's end
             // is no longer the word's start.
-            self.line.would_hang = !self.line.hung && tab.is_none() && self.would_hang(word);
+            self.line.would_hang = !self.line.hung && tab.is_none() && self.fits_before_hang(word);
             self.finish(LineEnd::Wrap);
             if let Some(tab) = tab {
                 self.place_tab(tab, pieces.get(i..).unwrap_or(&[]));
@@ -1352,23 +1363,36 @@ impl Breaker<'_> {
     }
 
     /// The pieces of `word` before a trailing mark matched by `Kinsoku::hangs`, or `None`.
+    /// Checks the mark glyph's own run `w:lang w:eastAsia` when present (so an explicit
+    /// non-East-Asian run language disables hanging, and an explicit East Asian run language
+    /// activates its script's hanging set under `OverflowPunct::Hang`).
     fn hanging_prefix<'w>(&self, word: &'w [Piece]) -> Option<&'w [Piece]> {
-        let kinsoku = self.frame.kinsoku?;
+        if self.frame.overflow_punct == OverflowPunct::Off {
+            return None;
+        }
         let last = word.iter().rposition(|piece| !is_space(piece))?;
         let (Some(Piece::Glyph(mark)), Some(rest)) = (word.get(last), word.get(..last)) else {
             return None;
         };
-        kinsoku.hangs(mark.ch).then_some(rest)
+        let hangs = match (self.frame.overflow_punct, mark.east_asian_language) {
+            (_, Some(EastAsianLanguage::NonEastAsian)) => false,
+            (OverflowPunct::Hang, Some(EastAsianLanguage::Script(script))) => {
+                Kinsoku::of(script).hangs(mark.ch)
+            }
+            _ => self.frame.kinsoku.is_some_and(|k| k.hangs(mark.ch)),
+        };
+        hangs.then_some(rest)
     }
 
     /// Whether `word` ends with a hanging punctuation mark and its preceding pieces fit within
-    /// the line's width, tab room, and punctuation compression without shrinking spaces.
+    /// the line's width, tab room, space shrink, and punctuation compression.
     fn fits_before_hang(&self, word: &[Piece]) -> bool {
         let Some(rest) = self.hanging_prefix(word) else {
             return false;
         };
         let (_, visible) = widths(rest);
-        self.x + self.counted + visible <= self.width() + self.room + self.punctuation_over(rest)
+        let fit = self.fit_with(visible, self.punctuation_over(rest));
+        fit.end <= fit.width + fit.over
     }
 
     /// Whether a trailing tab sits at the end of the line after at least one earlier piece.
@@ -1378,17 +1402,6 @@ impl Breaker<'_> {
                 self.line.placed.last().map(|p| &p.piece),
                 Some(Piece::Tab(_) | Piece::PositionTab(..))
             )
-    }
-
-    /// Whether a word that does not fit ends with a mark that Word lets stand past the end of
-    /// the line, and fits without it, its own punctuation's shrink included.
-    fn would_hang(&self, word: &[Piece]) -> bool {
-        let Some(rest) = self.hanging_prefix(word) else {
-            return false;
-        };
-        let (_, visible) = widths(rest);
-        let fit = self.fit_with(visible, self.punctuation_over(rest));
-        fit.end <= fit.width + fit.over
     }
 
     /// The numbers of the decision whether a word of visible width `word` fits after the
@@ -1636,7 +1649,7 @@ fn word_end(pieces: &[Piece], i: usize, frame: &Frame) -> usize {
             {
                 j += 1;
                 if (g.space == SpaceKind::Operator && !pieces.get(j).is_some_and(is_operator_space))
-                    || ends_word_after(g.ch, pieces.get(j), frame.kinsoku)
+                    || ends_word_after(g, pieces.get(j), frame.kinsoku)
                 {
                     return j;
                 }
@@ -1648,7 +1661,9 @@ fn word_end(pieces: &[Piece], i: usize, frame: &Frame) -> usize {
                 | Piece::Bar { .. }
                 | Piece::Vinculum { .. }
                 | Piece::Diagonal { .. }
-                | Piece::NoteMarkEnd,
+                | Piece::Endnote(_)
+                | Piece::NoteMarkEnd
+                | Piece::EndnoteMarkEnd(_),
             ) => j += 1,
             // A single inline VML vector shape attaches to the word before it and allows a break
             // after it.
@@ -1665,7 +1680,7 @@ fn word_end(pieces: &[Piece], i: usize, frame: &Frame) -> usize {
                 j += 1;
                 let before = j.checked_sub(2).and_then(|k| pieces.get(k));
                 if let Some(Piece::Glyph(g)) = before
-                    && ends_word_after(g.ch, pieces.get(j), frame.kinsoku)
+                    && ends_word_after(g, pieces.get(j), frame.kinsoku)
                 {
                     return j;
                 }
@@ -1709,13 +1724,23 @@ fn joins(pieces: &[Piece], (i, j): (usize, usize)) -> bool {
     pieces.get(j).is_some_and(is_space) && (before || no_break(pieces.get(spaces_end(pieces, j))))
 }
 
-/// Whether a word ends after a character: after a hyphen or a dash, or where East Asian text
+/// Whether a word ends after a glyph: after a hyphen or a dash, or where East Asian text
 /// may break before the next piece.
-fn ends_word_after(ch: char, next: Option<&Piece>, kinsoku: Option<Kinsoku>) -> bool {
-    if matches!(ch, '-' | '\u{2010}' | '\u{2013}' | '\u{2014}' | SOFT_HYPHEN) {
+fn ends_word_after(before: &Glyph, next: Option<&Piece>, kinsoku: Option<Kinsoku>) -> bool {
+    if matches!(
+        before.ch,
+        '-' | '\u{2010}' | '\u{2013}' | '\u{2014}' | SOFT_HYPHEN
+    ) {
         return true;
     }
-    matches!(next, Some(Piece::Glyph(next)) if next.ch != ' ' && breaks_between(ch, next.ch, kinsoku))
+    let Some(Piece::Glyph(next)) = next else {
+        return false;
+    };
+    if next.ch == ' ' {
+        return false;
+    }
+    let kinsoku = kinsoku.map(|k| k.for_pair(before.east_asian_language, next.east_asian_language));
+    breaks_between(before.ch, next.ch, kinsoku)
 }
 
 /// Whether a character is a place where a word may break with a hyphen that shows only at the
@@ -1840,7 +1865,9 @@ pub(crate) const fn advance(piece: &Piece) -> Length {
         | Piece::PageBreak
         | Piece::ColumnBreak
         | Piece::Note(_)
+        | Piece::Endnote(_)
         | Piece::NoteMarkEnd
+        | Piece::EndnoteMarkEnd(_)
         | Piece::Comment(_)
         | Piece::Anchor(_)
         | Piece::Strut(_)
@@ -3732,5 +3759,73 @@ mod tests {
             lay_out(LeftStopPastEnd::ToLineEnd),
             lay_out(LeftStopPastEnd::ToStop)
         );
+    }
+
+    #[test]
+    fn overflow_punct_uses_mark_run_east_asian_language() {
+        use crate::kinsoku::Kinsoku;
+        use crate::props::{EastAsianLanguage, EastAsianScript};
+        let tag = |text: &str, lang: Option<EastAsianLanguage>| -> Vec<Piece> {
+            glyphs(text)
+                .into_iter()
+                .map(|p| match p {
+                    Piece::Glyph(mut g) => {
+                        g.east_asian_language = lang;
+                        Piece::Glyph(g)
+                    }
+                    other => other,
+                })
+                .collect()
+        };
+        let cn = Some(EastAsianLanguage::Script(EastAsianScript::Simplified));
+        let ko = Some(EastAsianLanguage::Script(EastAsianScript::Korean));
+        let non_ea = Some(EastAsianLanguage::NonEastAsian);
+        let f_cn = Frame {
+            kinsoku: Some(Kinsoku::of(EastAsianScript::Simplified)),
+            overflow_punct: super::OverflowPunct::Hang,
+            ..frame(100)
+        };
+        // Non-East-Asian run inside a zh-CN paragraph does not hang or pull the preceding char.
+        let non_ea_lines = break_lines(&tag("甲乙丙丁戊己庚辛壬癸、异", non_ea), &f_cn);
+        assert_eq!(texts(&non_ea_lines), ["甲乙丙丁戊己庚辛壬癸", "、异"]);
+        assert!(!non_ea_lines[0].hung);
+        // zh-CN run inside a non-EA paragraph hangs the mark.
+        let f_free = Frame {
+            kinsoku: Some(Kinsoku::FREE.with_restricted(true)),
+            overflow_punct: super::OverflowPunct::Hang,
+            ..frame(100)
+        };
+        let ea_lines = break_lines(&tag("甲乙丙丁戊己庚辛壬癸、异", cn), &f_free);
+        assert_eq!(texts(&ea_lines), ["甲乙丙丁戊己庚辛壬癸、", "异"]);
+        assert!(ea_lines[0].hung);
+        // Korean word followed by space hangs trailing comma even with kinsoku == None (wordWrap on).
+        let f_ko = Frame {
+            kinsoku: None,
+            overflow_punct: super::OverflowPunct::Hang,
+            ..frame(100)
+        };
+        let ko_lines = break_lines(&tag("가나다라마바사아자차, 카타", ko), &f_ko);
+        assert_eq!(texts(&ko_lines), ["가나다라마바사아자차, ", "카타"]);
+        assert!(ko_lines[0].hung);
+    }
+
+    #[test]
+    fn overflow_punct_allows_space_shrink_before_hang() {
+        use crate::kinsoku::Kinsoku;
+        use crate::props::EastAsianScript;
+        let f = Frame {
+            kinsoku: Some(Kinsoku::of(EastAsianScript::Simplified)),
+            overflow_punct: super::OverflowPunct::Hang,
+            shrink: Shrink {
+                permille: 250,
+                ..Shrink::default()
+            },
+            ..frame(98)
+        };
+        // "aaa bbb cc" is 100 units (2 spaces of 10 -> up to 5 units shrink -> fits in 98),
+        // and trailing ',' overflows -> hangs with shrunk spaces.
+        let lines = break_lines(&glyphs("aaa bbb cc, next"), &f);
+        assert_eq!(texts(&lines), ["aaa bbb cc, ", "next"]);
+        assert!(lines[0].hung);
     }
 }

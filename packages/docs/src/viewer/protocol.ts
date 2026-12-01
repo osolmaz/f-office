@@ -263,6 +263,8 @@ export type ToWorker =
   | { kind: "find-step"; forward: boolean }
   | { kind: "read"; page: number }
   | { kind: "pdf"; reqId?: number }
+  | { kind: "text"; reqId?: number }
+  | { kind: "markdown"; reqId?: number }
   | { kind: "print-copies"; pages: number; limit?: number }
   | { kind: "highlights"; items: readonly HighlightItem[] }
   | { kind: "clear-highlights"; highlightKind?: string }
@@ -294,6 +296,8 @@ export type FromWorker =
       links: PageLink[];
     }
   | { kind: "pdf"; reqId?: number; bytes: ArrayBuffer }
+  | { kind: "text"; reqId?: number; text: string }
+  | { kind: "markdown"; reqId?: number; markdown: string }
   | {
       kind: "print-copy";
       page: number;

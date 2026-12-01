@@ -180,3 +180,83 @@ fn takes_the_room_of_the_undrawn_line_above_a_cell_that_goes_on_with_a_merge() {
         assert_eq!(at(&pass.list, 'a').1, base(1440), "{room:?}");
     }
 }
+
+#[test]
+fn overlaps_unbordered_cell_margins_with_a_neighbor_cells_border() {
+    // Cell 0 has a 6 pt (120 twips) top and bottom border and 0 margin; cell 1 has no borders
+    // and 3 pt (60 twips) top and bottom margins. Cell 1's margins overlap cell 0's borders, so
+    // the row adds 0 extra margin above or below the 6 pt borders.
+    let bordered = cell(&(line("top", 48) + &line("bottom", 48)), "a");
+    let padded = format!(
+        r#"<w:tcPr><w:tcMar><w:top w:w="60" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/></w:tcMar></w:tcPr>{}"#,
+        p("b")
+    );
+    let rows: &[(&str, &[&str])] = &[("", &[&bordered, &padded]), ("", &[&bordered, &padded])];
+    let body = table("", &[1000, 1000], rows) + &p("e");
+    let list = lay_out(&body, NORMAL, None);
+    assert_eq!(at(&list, 'a').1, base(1440 + 120));
+    assert_eq!(at(&list, 'b').1, base(1440 + 120));
+    assert_eq!(at(&list, 'e').1, base(1440 + 120 + 200 + 120 + 200 + 120));
+    // When the unbordered cell's margin (200 twips = 10 pt) exceeds the neighbor's 0.5 pt
+    // (10 twips) border + 2 pt (40 twips) margin, the effective top and bottom margins are
+    // 200 - 10 = 190 twips each (row top + 200, row height = 10 + 190 + 200 + 190 = 590 twips).
+    let thin = format!(
+        r#"<w:tcPr><w:tcBorders>{}</w:tcBorders><w:tcMar><w:top w:w="40" w:type="dxa"/><w:bottom w:w="40" w:type="dxa"/></w:tcMar></w:tcPr>{}"#,
+        line("top", 4) + &line("bottom", 4),
+        p("c")
+    );
+    let tall = format!(
+        r#"<w:tcPr><w:tcMar><w:top w:w="200" w:type="dxa"/><w:bottom w:w="200" w:type="dxa"/></w:tcMar></w:tcPr>{}"#,
+        p("d")
+    );
+    let body2 = table("", &[1000, 1000], &[("", &[&thin, &tall])]) + &p("f");
+    let list2 = lay_out(&body2, NORMAL, None);
+    assert_eq!(at(&list2, 'c').1, base(1440 + 200));
+    assert_eq!(at(&list2, 'd').1, base(1440 + 200));
+    assert_eq!(at(&list2, 'f').1, base(1440 + 200 + 200 + 190 + 10));
+}
+
+#[test]
+fn pairs_row_bottom_margins_with_table_outer_bottom_border_not_inside_h() {
+    // Table sets only insideH = 6 pt (120 twips) and no outer bottom border. On row 0, c[1]
+    // overrides bottom="nil" and sets bottom margin = 3 pt (60 twips). Because Word falls back
+    // to tblBorders.bottom (absent) rather than insideH when pairing row bottom margins, row 0
+    // keeps the full 3 pt bottom margin before row 1's 6 pt insideH border.
+    let pad_bot = format!(
+        r#"<w:tcPr><w:tcBorders><w:bottom w:val="nil"/></w:tcBorders><w:tcMar><w:bottom w:w="60" w:type="dxa"/></w:tcMar></w:tcPr>{}"#,
+        p("b")
+    );
+    let nil_top = format!(
+        r#"<w:tcPr><w:tcBorders><w:top w:val="nil"/></w:tcBorders></w:tcPr>{}"#,
+        p("d")
+    );
+    let rows: &[(&str, &[&str])] = &[("", &[&p("a"), &pad_bot]), ("", &[&p("c"), &nil_top])];
+    let list_inside_only = lay_out(
+        &table(&lines(&line("insideH", 48)), &[1000, 1000], rows),
+        NORMAL,
+        None,
+    );
+    assert_eq!(at(&list_inside_only, 'c').1, base(1440 + 200 + 60 + 120));
+
+    // When tblBorders also sets outer bottom = 6 pt (120 twips), row 0 pairs c[0]'s fallback
+    // bottom border (6 pt) against c[1]'s 3 pt bottom margin, giving 0 extra bottom margin even
+    // when insideH is only 0.5 pt (10 twips).
+    let props_outer = lines(&(line("insideH", 4) + &line("bottom", 48)));
+    let list_with_outer = lay_out(&table(&props_outer, &[1000, 1000], rows), NORMAL, None);
+    assert_eq!(at(&list_with_outer, 'c').1, base(1440 + 200 + 10));
+}
+
+#[test]
+fn includes_bottom_border_space_below_the_last_row() {
+    // A bottom border with w:space="6" (120 twips) adds both width and space below the last row
+    // (both for a drawn border and for val="none" with w:space).
+    let spaced_line = r#"<w:bottom w:val="single" w:sz="4" w:space="6"/>"#;
+    let body = table("", &[2000], &[("", &[&cell(spaced_line, "a")])]) + &p("e");
+    let list = lay_out(&body, NORMAL, None);
+    assert_eq!(at(&list, 'e').1, base(1440 + 200 + 10 + 120));
+
+    let spaced_none = r#"<w:bottom w:val="none" w:space="6"/>"#;
+    let body_none = table("", &[2000], &[("", &[&cell(spaced_none, "a")])]) + &p("e");
+    let list_none = lay_out(&body_none, NORMAL, None);
+    assert_eq!(at(&list_none, 'e').1, base(1440 + 200 + 120));
+}

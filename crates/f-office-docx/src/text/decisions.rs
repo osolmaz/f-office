@@ -672,15 +672,20 @@ impl ShaperSettings {
         )
     }
 
-    /// The character whose glyph's advance the space `ch` takes in place of its own: the en
-    /// dash for an en space and the em dash for an em space, where the target lays them out so
+    /// The character whose glyph's advance the space `ch` takes in place of its own: a plain space
+    /// for a no-break space (`U+00A0`), the en dash for an en space (`U+2002`), and the em dash
+    /// for an em space (`U+2003`), where the target lays them out so
     /// (`FixedSpaceWidths::DashWidths`); `None` for any other character or target.
     pub(super) const fn width_of(self, ch: char) -> Option<char> {
         // quirk: FixedSpaceWidths (src/quirks.rs)
-        match (self.quirks.fixed_space_widths, ch) {
-            (FixedSpaceWidths::DashWidths, '\u{2002}') => Some('\u{2013}'),
-            (FixedSpaceWidths::DashWidths, '\u{2003}') => Some('\u{2014}'),
-            _ => None,
+        match self.quirks.fixed_space_widths {
+            FixedSpaceWidths::OwnGlyphs => None,
+            FixedSpaceWidths::DashWidths => match ch {
+                '\u{00A0}' => Some(' '),
+                '\u{2002}' => Some('\u{2013}'),
+                '\u{2003}' => Some('\u{2014}'),
+                _ => None,
+            },
         }
     }
 

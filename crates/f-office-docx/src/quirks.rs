@@ -2200,8 +2200,10 @@ pub enum MarkFace {
     /// - class: undocumented
     /// - status: derived
     Ascii,
-    /// The mark's complex script face, at `w:szCs`, when the mark has complex formatting
-    /// (`w:rtl` or `w:cs`), as the text of such a run takes it; else the ASCII face.
+    /// The mark's or manual line break's complex script face, at `w:szCs`, when its properties
+    /// have complex formatting (`w:rtl` or `w:cs`); else, in a right-to-left (`w:bidi`)
+    /// paragraph, the ASCII font at `w:szCs` (defaulting to the default font size when `w:szCs`
+    /// is absent); else the ASCII face at `w:sz`.
     ///
     /// - class: undocumented
     /// - status: measured
@@ -2307,8 +2309,8 @@ pub enum FrameLeft {
 }
 quirk!(FrameLeft: AtOffset, TwipLeft);
 
-/// How far inside the left edge of a DrawingML text box's outline its text keeps its left
-/// inset: half the outline's width. The right and bottom insets keep the exact half on every
+/// How far inside the horizontal edges of a DrawingML text box's outline its text keeps its left
+/// and right insets: half the outline's width. The bottom inset keeps the exact half on every
 /// variant, the top inset takes the half that [`BoxTextTop`] says, and a VML text box keeps its
 /// insets as [`VmlBoxOutline`] says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2319,8 +2321,8 @@ pub enum BoxOutlineLeft {
     /// - class: undocumented
     /// - status: derived
     ExactHalf,
-    /// Half the outline's width cut to whole twips: a line of 15 twips keeps the text 7 twips
-    /// in.
+    /// Half the outline's width cut to whole twips on both horizontal edges: a line of 15 twips
+    /// keeps the text 7 twips inside both the left and right edges.
     ///
     /// - class: undocumented
     /// - status: derived
@@ -3903,18 +3905,30 @@ pub enum SpacedCellText {
 quirk!(SpacedCellText: LineMiddles, InsideLines);
 
 impl SpacedCellText {
-    /// The part of a box's side line of width `line` that the text leaves room for, in a table
-    /// whose cell spacing is `spacing`. A table whose cell spacing is zero keeps the text between
-    /// the middles of the lines under every variant.
+    /// The left offset from a box's outer left edge and the total side-line width taken out of its
+    /// text width, for side lines `(left, right)` in a table whose cell spacing is `spacing`.
+    ///
+    /// Under `InsideLines`, the cell's text width always excludes the whole width of both side
+    /// lines (`left + right`), while the text starts inside the whole left line for positive
+    /// spacing and at the middle of the left line when spacing is zero. Under `LineMiddles`, both
+    /// start and width leave half of each line.
     #[must_use]
-    pub fn side_room(
+    pub fn side_rooms(
         self,
-        line: f_office_units::Length,
+        (left, right): (f_office_units::Length, f_office_units::Length),
         spacing: f_office_units::Length,
-    ) -> f_office_units::Length {
+    ) -> (f_office_units::Length, f_office_units::Length) {
+        let half_left = left.div_toward_zero(2);
         match self {
-            Self::InsideLines if spacing > f_office_units::Length::ZERO => line,
-            Self::LineMiddles | Self::InsideLines => line.div_toward_zero(2),
+            Self::InsideLines => {
+                let left_room = if spacing > f_office_units::Length::ZERO {
+                    left
+                } else {
+                    half_left
+                };
+                (left_room, left + right)
+            }
+            Self::LineMiddles => (half_left, half_left + right.div_toward_zero(2)),
         }
     }
 }
@@ -4398,8 +4412,9 @@ pub enum WrittenSpacing {
     /// thousandth of a point, printed in points with `params::WRITER_SPACING_DIGITS`
     /// significant digits and at least `params::WRITER_SPACING_LEAST_DECIMALS` decimals, a
     /// dropped half away from zero: an excess of -1.512 pt draws as -1.51 pt, one of 0.01784 pt
-    /// as 0.0178 pt. The writer still decides each adjustment with the length that
-    /// `WriterSpacing` gives, so it does not make up what the printing drops.
+    /// as 0.0178 pt. The writer decides each adjustment with that unrounded counted spacing
+    /// rather than the thousandth-rounded value or the printed value, so it neither accumulates
+    /// thousandth-rounding drift nor makes up what the printing drops.
     ///
     /// - class: undocumented
     /// - status: measured

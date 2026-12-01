@@ -89,6 +89,8 @@ export type Session = {
   pageLinks: (page: number) => string;
   pdf: () => Uint8Array;
   writePdfTo?: (onChunk: (chunk: Uint8Array) => void) => void;
+  plainText?: () => string;
+  markdown?: () => string;
   printPage: (page: number, dpi: number) => Drawing;
   free?: () => void;
 };
@@ -208,6 +210,14 @@ export const VIEW_CALLS: {
     const bytes = streamPdf(session);
     return { post: { kind: "pdf", bytes }, transfer: [bytes], frame: false };
   },
+  text: (session) => ({
+    post: { kind: "text", text: session.plainText?.() ?? "" },
+    frame: false,
+  }),
+  markdown: (session) => ({
+    post: { kind: "markdown", markdown: session.markdown?.() ?? "" },
+    frame: false,
+  }),
   // The host starts the print copies itself.
   "print-copies": () => ({ frame: false }),
   highlights: (session, { items }) => {

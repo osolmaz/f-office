@@ -132,6 +132,14 @@ fn half_twip_rest(start: Length, left: Length) -> Length {
     Length::from_units(-(start - left).units().rem_euclid(Length::UNITS_PER_TWIP))
 }
 
+/// The space of a border side of `none` that names one ([`Side::Spaced`]), else zero.
+fn side_space(side: Option<Side>) -> Length {
+    match side {
+        Some(Side::Spaced(space)) => space,
+        _ => Length::ZERO,
+    }
+}
+
 fn row_spans(row: &crate::table::Row) -> Vec<Span<'_>> {
     let mut end = row.grid_before;
     row.cells
@@ -261,7 +269,7 @@ impl<'t> Shape<'t> {
         }
     }
 
-    /// The width of the border below a row.
+    /// The room of the border below a row.
     pub(super) fn bottom_border(&self, row: usize) -> Length {
         // With cell spacing, a row holds its cells' bottom lines and the spacing below them,
         // and the table's bottom line follows the spacing again below the last row.
@@ -270,12 +278,12 @@ impl<'t> Shape<'t> {
         }
         self.slots(row)
             .iter()
-            .map(|slot| width(slot.borders.bottom))
+            .map(|slot| slot.bottom_room)
             .max()
             .unwrap_or(Length::ZERO)
     }
 
-    /// The width of the line below a row that ends a page: the line of the row's outer edge,
+    /// The room of the line below a row that ends a page: the line of the row's outer edge,
     /// the cell's own bottom line or the table's, as below the table's last row.
     pub(super) fn foot_border(&self, row: usize) -> Length {
         if self.grid.spacing().is_some() {
@@ -293,7 +301,7 @@ impl<'t> Shape<'t> {
         };
         self.slots_at(row, foot)
             .iter()
-            .map(|slot| width(slot.borders.bottom))
+            .map(|slot| slot.bottom_room)
             .max()
             .unwrap_or(Length::ZERO)
     }
@@ -688,7 +696,7 @@ impl<'t> TableGrid<'t> {
             if self.right_to_left() {
                 self.rtl_edge_align_shift(align, floating, first, rules)
             } else {
-                Self::ltr_edge_align_shift(align, first, last)
+                self.ltr_edge_align_shift(align, floating, first, last)
             }
         } else {
             self.margin_align_shift(align, floating, first, last)
@@ -696,10 +704,22 @@ impl<'t> TableGrid<'t> {
     }
 
     /// Border shift for an LTR aligned inline or floating table from mode 15 on.
-    fn ltr_edge_align_shift(align: crate::props::Align, first: &Slot, last: &Slot) -> Length {
+    fn ltr_edge_align_shift(
+        &self,
+        align: crate::props::Align,
+        floating: bool,
+        first: &Slot,
+        last: &Slot,
+    ) -> Length {
         use crate::props::Align;
         let half_left = width(first.borders.left).div_toward_zero(2);
-        let half_right = width(last.borders.right).div_toward_zero(2);
+        let half_right = if let Some(border) = last.borders.right {
+            border.width.div_toward_zero(2)
+        } else if floating && self.row_borders(0).right != Some(Side::Nil) {
+            crate::params::FLOATING_UNBORDERED_RIGHT_HALF
+        } else {
+            Length::ZERO
+        };
         match align {
             Align::Start | Align::Inside => half_left,
             Align::Center => (half_left - half_right).div_toward_zero(2),
@@ -1006,7 +1026,7 @@ impl<'t> TableGrid<'t> {
         };
         let spacing = self.spacing();
         let edge = spans.len().saturating_sub(1);
-        let largest = self.largest_margins(row);
+        let largest = self.largest_margins(row, spans, &own);
         spans
             .iter()
             .enumerate()
@@ -1073,6 +1093,7 @@ impl<'t> TableGrid<'t> {
                             room
                         }
                     },
+                    bottom_room: self.bottom_room(row, *span, mine.bottom),
                     borders: if spacing.is_some() {
                         Sides {
                             top: mine.top.filter(|_| !joined_above),
@@ -1292,6 +1313,16 @@ impl<'t> TableGrid<'t> {
         (own, above.max(line_room(line)).max(own))
     }
 
+    /// The room that the bottom side of the cell of `span` in row `row` takes below a row at the
+    /// bottom of the table or page.
+    fn bottom_room(&self, row: usize, span: Span, bottom: Option<Border>) -> Length {
+        if self.spacing().is_some() {
+            width(bottom)
+        } else {
+            line_room(bottom).max(self.own_spaces(row, span).1)
+        }
+    }
+
     /// The room that the bottom side of the cell above grid column `column`, in the row before
     /// `row`, keeps above the content of row `row`: the width and the space of its line, or the
     /// space of its side of `none`.
@@ -1439,28 +1470,55 @@ impl<'t> TableGrid<'t> {
         }
     }
 
-    /// The largest top and the largest bottom margin of the cells of a row.
-    fn largest_margins(&self, row: usize) -> (Length, Length) {
-        let cells = self.table.rows.get(row).map_or(&[][..], |row| &row.cells);
-        let own: Vec<Sides<Length>> = cells
-            .iter()
-            .map(|cell| self.own_margins(row, cell))
-            .collect();
-        let largest =
-            |side: fn(&Sides<Length>) -> Length| own.iter().map(side).max().unwrap_or(Length::ZERO);
-        (largest(|m| m.top), largest(|m| m.bottom))
+    /// The row's effective top and bottom cell margins beyond its widest own top and bottom
+    /// borders. Each cell's own border and own margin sum together, so an unbordered cell's
+    /// larger margin overlaps a neighbor cell's thicker border instead of stacking on top of it.
+    /// On the bottom side, Word falls back to the table's outer bottom border (`tblBorders.bottom`)
+    /// rather than `insideH` on every row.
+    fn largest_margins(
+        &self,
+        row: usize,
+        spans: &[Span<'t>],
+        own_borders: &[Sides<Option<Border>>],
+    ) -> (Length, Length) {
+        let spacing = self.spacing().is_some();
+        let table_bottom = self.row_borders(row).bottom;
+        let border_room = |side: Option<Border>, space: Length| {
+            if spacing {
+                width(side)
+            } else {
+                line_room(side).max(space)
+            }
+        };
+        let (mut max_top_b, mut max_bot_b) = (Length::ZERO, Length::ZERO);
+        let (mut need_top, mut need_bot) = (Length::ZERO, Length::ZERO);
+        for (span, borders) in spans.iter().zip(own_borders) {
+            let own = self.own_sides(row, *span);
+            let bottom = own
+                .bottom
+                .filter(|side| *side != Side::None)
+                .or(table_bottom)
+                .and_then(Side::line)
+                .map(|border| self.table_rules.table_border(border));
+            let top_b = border_room(borders.top, side_space(own.top));
+            let bot_b = border_room(bottom, side_space(own.bottom));
+            let m = self.own_margins(row, span.cell);
+            max_top_b = max_top_b.max(top_b);
+            max_bot_b = max_bot_b.max(bot_b);
+            need_top = need_top.max(top_b + m.top);
+            need_bot = need_bot.max(bot_b + m.bottom);
+        }
+        (
+            need_top.saturating_sub(max_top_b),
+            need_bot.saturating_sub(max_bot_b),
+        )
     }
 
-    /// The margins of a cell: its own left and right margins, and the largest top and the
-    /// largest bottom margin of the cells of its row, `largest`
-    /// ([`TableGrid::largest_margins`]).
+    /// The margins of a cell: its own left and right margins, and the row's effective top and
+    /// bottom margins `largest` ([`TableGrid::largest_margins`]).
     fn margins(&self, row: usize, cell: &Cell, (top, bottom): (Length, Length)) -> Sides<Length> {
         let own = self.own_margins(row, cell);
-        Sides {
-            top: top.max(own.top),
-            bottom: bottom.max(own.bottom),
-            ..own
-        }
+        Sides { top, bottom, ..own }
     }
 
     /// The borders that a cell sets or takes from the table: the outer borders at the table
@@ -1516,11 +1574,7 @@ impl<'t> TableGrid<'t> {
     /// `none` and name one ([`Side::Spaced`]).
     fn own_spaces(&self, row: usize, span: Span) -> (Length, Length) {
         let own = self.own_sides(row, span);
-        let space = |side: Option<Side>| match side {
-            Some(Side::Spaced(space)) => space,
-            _ => Length::ZERO,
-        };
-        (space(own.top), space(own.bottom))
+        (side_space(own.top), side_space(own.bottom))
     }
 
     /// The side lines that the style region `region`, whose borders are `lines`, gives the cell

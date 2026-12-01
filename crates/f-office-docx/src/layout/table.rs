@@ -136,6 +136,9 @@ struct Slot<'t> {
     /// line and the bottom line of the cell above) below the cell's top margin, whichever is
     /// larger.
     top_room: Length,
+    /// The height that the cell's bottom border takes below a row at the bottom of the table or
+    /// page: its width and space, or the space of a `none` bottom side with `w:space`.
+    bottom_room: Length,
     /// The parts in which the cell's top line is drawn below the row before it on one page,
     /// where each cell above draws its own bottom line along its width; empty where the top
     /// line is drawn whole (`borders.top`), as below one cell that covers the whole cell.
@@ -567,6 +570,7 @@ impl Layout<'_> {
                 self.advance_space(previous.after);
             }
         }
+        self.place_column_top();
         let table_prev =
             prev_before_table.map_or_else(|| self.cell_prev_style.clone(), |p| p.style);
         let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
@@ -582,7 +586,7 @@ impl Layout<'_> {
         );
         if outer.cell.is_none()
             && self.page.is_none()
-            && self.clear_table_wraps(&shape, &outer, &mut table_column)
+            && self.clear_table_wraps(&mut shape, &outer, &mut table_column)
         {
             shape = Shape::new(table, style, &table_column, &self.shape_context(), &least);
         }
@@ -629,7 +633,7 @@ impl Layout<'_> {
     /// table's [`Shape`] must be rebuilt.
     fn clear_table_wraps(
         &mut self,
-        shape: &Shape,
+        shape: &mut Shape,
         outer: &Column,
         table_column: &mut Column,
     ) -> bool {
@@ -643,6 +647,9 @@ impl Layout<'_> {
         let table_width = grid_end - grid_start;
         let (col_left, col_right) = (outer.left, outer.left + outer.width);
         let start_y = self.y;
+        // When a floating-table wrap starts below `self.y`, measure this inline table's height so
+        // it fits above the floating table only if its whole height clears `sq.top`.
+        let table_height = self.measure_table_for_floating_wraps(shape);
         let limit = self.bands.len() + self.squares.len() + 1;
         for _ in 0..limit {
             if let Some(below) = self.intruding_band_below(col_left, col_right) {
@@ -655,7 +662,14 @@ impl Layout<'_> {
             let intruding: Vec<_> = self
                 .squares
                 .iter()
-                .filter(|sq| sq.top <= self.y && self.y < sq.bottom)
+                .filter(|sq| {
+                    let top_hit = if sq.table && table_height > Length::ZERO {
+                        sq.top < self.y + table_height
+                    } else {
+                        sq.top <= self.y
+                    };
+                    top_hit && self.y < sq.bottom
+                })
                 .filter_map(|sq| {
                     let (left, right) = sq.across(band)?;
                     (right > col_left && left < col_right).then_some((sq, left, right))
@@ -683,6 +697,20 @@ impl Layout<'_> {
             }
         }
         false
+    }
+
+    /// Measures `shape`'s whole height when at least one floating-table wrap starts below
+    /// `self.y`; returns zero otherwise so ordinary inline tables do no extra work.
+    fn measure_table_for_floating_wraps(&mut self, shape: &mut Shape) -> Length {
+        if !self.squares.iter().any(|sq| sq.table && sq.top > self.y) {
+            return Length::ZERO;
+        }
+        let mark = self.mark();
+        let before = self.y;
+        self.rows(shape, (Paging::Whole, None));
+        let height = (self.y - before).max(Length::ZERO);
+        self.rewind(&mark);
+        height
     }
 
     /// Moves `self.y` to `below`, unless the table is the first thing on the page and moving

@@ -1217,13 +1217,14 @@ fn build_sections(
     warnings: &mut Warnings,
 ) -> Result<Sections<SectionLayout>, Error> {
     sections.try_map(|part| {
+        let (headers, footers) = stories.section_stories(&part.headers, &part.footers, warnings)?;
         Ok(SectionLayout {
             section: part.section,
             start: part.start,
             end: part.end,
             restarts_numbers: part.restarts_numbers,
-            headers: stories.stories(&part.headers, warnings)?,
-            footers: stories.stories(&part.footers, warnings)?,
+            headers,
+            footers,
             borders: part.borders,
             notes: part.notes.over(settings.notes),
         })
@@ -1270,10 +1271,10 @@ fn warn_of_note_positions(
     }
 }
 
-/// Marks the runs of the body's `blocks` that start a text buffer, counting the fields and
-/// hyperlinks, and the comments' references, as the reader's `settings` say, with the addresses
-/// of the body part's `relationships`: a hyperlink's address is the URI of an external target,
-/// as `buffers::address_characters` counts it.
+/// Marks the runs of the body's `blocks` (and its text boxes) that start a text buffer, counting
+/// the fields and hyperlinks, and the comments' references, as the reader's `settings` say, with
+/// the addresses of the body part's `relationships`: a hyperlink's address is the URI of an
+/// external target, as `buffers::address_characters` counts it.
 fn mark_buffers(blocks: &mut [Block], settings: ReaderSettings, relationships: &[Relationship]) {
     let target = |id: &str| {
         relationships
@@ -1283,6 +1284,50 @@ fn mark_buffers(blocks: &mut [Block], settings: ReaderSettings, relationships: &
     };
     buffers::mark(
         blocks,
+        &buffers::Counting {
+            settings,
+            target: &target,
+        },
+    );
+}
+
+/// Marks the runs of a header or footer story (`blocks`) and its anchored text boxes that start
+/// a text buffer, using the story part's `relationships`.
+fn mark_header_footer_buffers(
+    blocks: &mut [Block],
+    filled: &mut usize,
+    settings: ReaderSettings,
+    relationships: &[Relationship],
+) {
+    let target = |id: &str| {
+        relationships
+            .iter()
+            .find(|rel| rel.id == id && rel.external)
+            .map_or(0, |rel| buffers::address_characters(&rel.target))
+    };
+    let counting = buffers::Counting {
+        settings,
+        target: &target,
+    };
+    buffers::mark_header_footer_story(blocks, filled, &counting);
+    buffers::mark_text_boxes(blocks, &counting);
+}
+
+/// Marks the runs of footnotes or endnotes (`notes`) that start a text buffer, using the notes
+/// part's `relationships`.
+fn mark_note_buffers(
+    notes: &mut body::Notes,
+    settings: ReaderSettings,
+    relationships: &[Relationship],
+) {
+    let target = |id: &str| {
+        relationships
+            .iter()
+            .find(|rel| rel.id == id && rel.external)
+            .map_or(0, |rel| buffers::address_characters(&rel.target))
+    };
+    buffers::mark_notes(
+        notes,
         &buffers::Counting {
             settings,
             target: &target,
@@ -1588,6 +1633,7 @@ fn read_notes(
             &mut stories,
             reading,
         );
+        mark_note_buffers(&mut notes, settings, own);
     }
     Ok(notes)
 }
@@ -1606,6 +1652,8 @@ struct StoryParts<'p> {
     ids: &'p ParagraphIds,
     /// The stories read so far, by the name of their part.
     read: HashMap<String, Option<PartStory>>,
+    /// The fill of Word's shared header/footer story 512-character buffer.
+    header_footer_filled: usize,
 }
 
 impl<'p> StoryParts<'p> {
@@ -1631,16 +1679,47 @@ impl<'p> StoryParts<'p> {
             small_frac,
             ids,
             read: HashMap::new(),
+            header_footer_filled: buffers::header_footer_first_fill(),
         }
     }
 
-    /// The headers or the footers of a section.
+    /// The headers or the footers of a section (used by unit tests).
+    #[cfg(test)]
     fn stories(&mut self, refs: &References, warnings: &mut Warnings) -> Result<Stories, Error> {
         Ok(Stories {
             default: self.story(refs.default.as_deref(), warnings)?,
             first: self.story(refs.first.as_deref(), warnings)?,
             even: self.story(refs.even.as_deref(), warnings)?,
         })
+    }
+
+    /// The headers and footers of a section, read in Word's header/footer story order (`even`
+    /// header, `default` header, `even` footer, `default` footer, `first` header, `first`
+    /// footer).
+    fn section_stories(
+        &mut self,
+        header_refs: &References,
+        footer_refs: &References,
+        warnings: &mut Warnings,
+    ) -> Result<(Stories, Stories), Error> {
+        let even_header = self.story(header_refs.even.as_deref(), warnings)?;
+        let default_header = self.story(header_refs.default.as_deref(), warnings)?;
+        let even_footer = self.story(footer_refs.even.as_deref(), warnings)?;
+        let default_footer = self.story(footer_refs.default.as_deref(), warnings)?;
+        let first_header = self.story(header_refs.first.as_deref(), warnings)?;
+        let first_footer = self.story(footer_refs.first.as_deref(), warnings)?;
+        Ok((
+            Stories {
+                default: default_header,
+                first: first_header,
+                even: even_header,
+            },
+            Stories {
+                default: default_footer,
+                first: first_footer,
+                even: even_footer,
+            },
+        ))
     }
 
     /// The story of the part that a relationship ID names, read on its first use.
@@ -1667,7 +1746,7 @@ impl<'p> StoryParts<'p> {
 
     /// Reads the story of a part, with the parts of its drawings from its own relationships.
     fn read_story(
-        &self,
+        &mut self,
         target: &str,
         warnings: &mut Warnings,
     ) -> Result<Option<Vec<Block>>, Error> {
@@ -1700,6 +1779,12 @@ impl<'p> StoryParts<'p> {
                 self.theme,
                 stories,
                 &mut reading,
+            );
+            mark_header_footer_buffers(
+                paragraphs,
+                &mut self.header_footer_filled,
+                self.settings,
+                own,
             );
         }
         Ok(story)

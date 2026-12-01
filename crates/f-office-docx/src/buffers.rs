@@ -1,8 +1,12 @@
 //! The text buffers in which Word gathers the text of a document's runs.
 
-use crate::body::{Block, Content, Paragraph, Run, field_code};
+use std::rc::Rc;
+
+use crate::body::{Block, Content, Notes, Paragraph, Run, field_code};
+use crate::floating::{BoxText, Floating};
 use crate::params::{
-    HYPERLINK_FIELD_EXTRA_LENGTH, TEXT_BUFFER_FIRST_FILL, TEXT_BUFFER_LENGTH,
+    HEADER_FOOTER_BUFFER_PREFIX_LENGTH, HYPERLINK_FIELD_EXTRA_LENGTH,
+    TEXT_BOX_BUFFER_BOUNDARY_LENGTH, TEXT_BUFFER_FIRST_FILL, TEXT_BUFFER_LENGTH,
     TEXT_BUFFER_MARK_LENGTH,
 };
 use crate::reader::settings::ReaderSettings;
@@ -31,6 +35,85 @@ pub struct Counting<'a> {
 pub fn mark(blocks: &mut [Block], counting: &Counting<'_>) {
     let mut filled = TEXT_BUFFER_FIRST_FILL;
     mark_blocks(blocks, &mut filled, counting);
+    mark_text_boxes(blocks, counting);
+}
+
+/// Marks each run of the text boxes anchored in `blocks` that starts a text buffer. Word gathers
+/// all text boxes of a story (main body or header/footer) in a separate 512-character text-box
+/// story buffer starting at `TEXT_BUFFER_FIRST_FILL + TEXT_BOX_BUFFER_BOUNDARY_LENGTH` (6), with
+/// `TEXT_BOX_BUFFER_BOUNDARY_LENGTH` (2) extra marks after each text box's own paragraph marks.
+pub fn mark_text_boxes(blocks: &mut [Block], counting: &Counting<'_>) {
+    let mut filled = TEXT_BUFFER_FIRST_FILL + TEXT_BOX_BUFFER_BOUNDARY_LENGTH;
+    mark_boxes_in_blocks(blocks, &mut filled, counting);
+}
+
+/// Marks each run of the footnotes or endnotes in `notes` (in XML part order, `notes.order`) that
+/// starts a text buffer. Word gathers all normal notes of the part in a dedicated 512-character
+/// story buffer starting at `TEXT_BUFFER_FIRST_FILL + TEXT_BUFFER_MARK_LENGTH` (5), with
+/// `TEXT_BUFFER_MARK_LENGTH` (1) extra mark after each note's own paragraph marks.
+pub fn mark_notes(notes: &mut Notes, counting: &Counting<'_>) {
+    let mut filled = TEXT_BUFFER_FIRST_FILL + TEXT_BUFFER_MARK_LENGTH;
+    for id in &notes.order {
+        if let Some(blocks) = notes.by_id.get_mut(id) {
+            mark_blocks(blocks, &mut filled, counting);
+            filled += TEXT_BUFFER_MARK_LENGTH;
+        }
+    }
+}
+
+/// The initial fill of Word's shared header/footer story buffer before the first header or footer
+/// part (`TEXT_BUFFER_FIRST_FILL + HEADER_FOOTER_BUFFER_PREFIX_LENGTH` = 13).
+pub const fn header_footer_first_fill() -> usize {
+    TEXT_BUFFER_FIRST_FILL + HEADER_FOOTER_BUFFER_PREFIX_LENGTH
+}
+
+/// Marks each run of one header or footer part's `blocks` that starts a text buffer in Word's
+/// shared header/footer story buffer, advancing `filled` across the part and adding
+/// `TEXT_BUFFER_MARK_LENGTH` (1) extra mark after its paragraphs' marks.
+pub fn mark_header_footer_story(blocks: &mut [Block], filled: &mut usize, counting: &Counting<'_>) {
+    mark_blocks(blocks, filled, counting);
+    *filled += TEXT_BUFFER_MARK_LENGTH;
+}
+
+fn mark_boxes_in_blocks(blocks: &mut [Block], filled: &mut usize, counting: &Counting<'_>) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(paragraph) => mark_boxes_in_paragraph(paragraph, filled, counting),
+            Block::Table(table) => {
+                for row in &mut table.rows {
+                    for cell in &mut row.cells {
+                        mark_boxes_in_blocks(&mut cell.blocks, filled, counting);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn mark_boxes_in_paragraph(paragraph: &mut Paragraph, filled: &mut usize, counting: &Counting<'_>) {
+    for run in &mut paragraph.runs {
+        for content in &mut run.content {
+            match content {
+                Content::Floating(drawing) => mark_drawing_boxes(drawing, filled, counting),
+                Content::Drawing(inline) => {
+                    if let Some(inline) = Rc::get_mut(inline) {
+                        mark_drawing_boxes(&mut inline.shape, filled, counting);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn mark_drawing_boxes(drawing: &mut Floating, filled: &mut usize, counting: &Counting<'_>) {
+    if drawing.box_text == BoxText::Paragraphs && !drawing.blocks.is_empty() {
+        mark_blocks(&mut drawing.blocks, filled, counting);
+        *filled += TEXT_BOX_BUFFER_BOUNDARY_LENGTH;
+    }
+    for (_, _, part) in &mut drawing.parts {
+        mark_drawing_boxes(part, filled, counting);
+    }
 }
 
 fn mark_blocks(blocks: &mut [Block], filled: &mut usize, counting: &Counting<'_>) {
@@ -752,5 +835,124 @@ mod tests {
             run(1).repeat(80)
         );
         assert_eq!(read_starts(&body, &counting), vec![vec![0, 1, 75]]);
+    }
+
+    #[test]
+    fn marks_text_box_story_buffers_independently_of_body_with_two_mark_boundaries() {
+        let make_box = |blocks: Vec<Block>| crate::floating::Floating {
+            box_text: crate::floating::BoxText::Paragraphs,
+            blocks,
+            ..crate::floating::Floating::default()
+        };
+        let probe_runs = |first: usize, singles: usize| -> Vec<usize> {
+            let mut lens = Vec::with_capacity(1 + singles);
+            lens.push(first);
+            lens.extend(std::iter::repeat_n(1, singles));
+            lens
+        };
+        let box_starts = |blocks: &[Block]| -> Vec<usize> {
+            let Block::Paragraph(p) = &blocks[0] else {
+                panic!("expected paragraph");
+            };
+            p.runs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| r.starts_buffer.then_some(i))
+                .collect()
+        };
+
+        // Single text box after a 100-char body paragraph: starts at filled = 6, so 430 + 76 = 506
+        // fit (512 total), and the 77th 1-char run (run index 77) overflows.
+        let mut blocks = vec![
+            paragraph(&[100]),
+            Block::Paragraph(Paragraph {
+                runs: vec![Run {
+                    content: vec![Content::Floating(Box::new(make_box(vec![paragraph(
+                        &probe_runs(430, 82),
+                    )])))],
+                    ..Run::default()
+                }],
+                ..Paragraph::empty()
+            }),
+        ];
+        super::mark(&mut blocks, &text_only());
+        let Block::Paragraph(anchor) = &blocks[1] else {
+            panic!("expected paragraph");
+        };
+        let Content::Floating(b0) = &anchor.runs[0].content[0] else {
+            panic!("expected floating");
+        };
+        assert_eq!(box_starts(&b0.blocks), vec![77]);
+
+        // Two text boxes: box 0 has two 40-char paragraphs (82 chars + 2 boundary marks = 84), so
+        // box 1 starts at filled = 6 + 84 = 90; 350 + 72 = 422 fit (512), run index 73 overflows.
+        let mut two = vec![Block::Paragraph(Paragraph {
+            runs: vec![
+                Run {
+                    content: vec![Content::Floating(Box::new(make_box(vec![
+                        paragraph(&[40]),
+                        paragraph(&[40]),
+                    ])))],
+                    ..Run::default()
+                },
+                Run {
+                    content: vec![Content::Floating(Box::new(make_box(vec![paragraph(
+                        &probe_runs(350, 100),
+                    )])))],
+                    ..Run::default()
+                },
+            ],
+            ..Paragraph::empty()
+        })];
+        super::mark(&mut two, &text_only());
+        let Block::Paragraph(anchor) = &two[0] else {
+            panic!("expected paragraph");
+        };
+        let Content::Floating(b1) = &anchor.runs[1].content[0] else {
+            panic!("expected floating");
+        };
+        assert_eq!(box_starts(&b1.blocks), vec![73]);
+    }
+
+    #[test]
+    fn marks_notes_and_header_footer_story_buffers() {
+        let probe_runs = |first: usize, singles: usize| -> Vec<usize> {
+            let mut lens = Vec::with_capacity(1 + singles);
+            lens.push(first);
+            lens.extend(std::iter::repeat_n(1, singles));
+            lens
+        };
+        let starts_of = |blocks: &[Block]| -> Vec<usize> {
+            let Block::Paragraph(p) = &blocks[0] else {
+                panic!("expected paragraph");
+            };
+            p.runs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| r.starts_buffer.then_some(i))
+                .collect()
+        };
+
+        // Footnotes in XML order: starts at 5; fn1 (50+1+1 = 52), fn2 (60+1+1 = 62) -> fn3 starts
+        // at 5 + 52 + 62 = 119; 300 + 93 = 393 fit (512), run index 94 overflows.
+        let mut notes = crate::body::Notes::default();
+        let [id1, id2, id3] = [1, 2, 3].map(crate::body::NoteId::of);
+        notes.order = vec![id1, id2, id3];
+        notes.by_id.insert(id1, vec![paragraph(&[50])]);
+        notes.by_id.insert(id2, vec![paragraph(&[60])]);
+        notes
+            .by_id
+            .insert(id3, vec![paragraph(&probe_runs(300, 120))]);
+        super::mark_notes(&mut notes, &text_only());
+        assert_eq!(starts_of(&notes.by_id[&id3]), vec![94]);
+
+        // Shared header/footer story: starts at 13; 80-char header adds 80+1+1 = 82 -> footer
+        // starts at 95; 350 + 67 = 417 fit (512), run index 68 overflows.
+        let mut filled = super::header_footer_first_fill();
+        let mut header = vec![paragraph(&[80])];
+        let mut footer = vec![paragraph(&probe_runs(350, 90))];
+        super::mark_header_footer_story(&mut header, &mut filled, &text_only());
+        super::mark_header_footer_story(&mut footer, &mut filled, &text_only());
+        assert_eq!(starts_of(&footer), vec![68]);
     }
 }

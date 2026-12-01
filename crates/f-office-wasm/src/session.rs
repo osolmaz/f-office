@@ -783,6 +783,30 @@ impl Session {
         Ok(())
     }
 
+    /// Exports the open document's body text as UTF-8 plain text, completing any pending
+    /// incremental layout first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no document is open or layout fails.
+    pub fn plain_text(&mut self) -> Result<String, Error> {
+        self.ensure_layout_complete()?;
+        let open = self.open.as_ref().ok_or(Error::NotOpen)?;
+        Ok(open.document.to_plain_text())
+    }
+
+    /// Exports the open document's body text as UTF-8 Markdown, completing any pending
+    /// incremental layout first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no document is open or layout fails.
+    pub fn markdown(&mut self) -> Result<String, Error> {
+        self.ensure_layout_complete()?;
+        let open = self.open.as_ref().ok_or(Error::NotOpen)?;
+        Ok(open.document.to_markdown())
+    }
+
     fn viewer(&mut self) -> Result<&mut Viewer, Error> {
         self.open
             .as_mut()

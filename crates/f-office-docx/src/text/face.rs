@@ -6,7 +6,7 @@ use f_office_units::Length;
 
 use super::SingleLine;
 use crate::FaceMetrics;
-use crate::props::{BidiLanguageClass, EastAsianScript, Strike, Underline};
+use crate::props::{BidiLanguageClass, EastAsianLanguage, EastAsianScript, Strike, Underline};
 use f_office_units::div_round;
 
 /// One font face at one size with the run settings that painting needs.
@@ -427,17 +427,22 @@ impl RunDirection {
     }
 }
 
-/// The side of the border between a run's East Asian font and its other fonts that a character
-/// lies on (its font side). The PDF writer of a target with
+/// The side of the border between a run's font slots (East Asian, High ANSI and ASCII/other)
+/// that a character lies on (its font side). The PDF writer of a target with
 /// `FontSideChange::StartsObject` starts a text object where the side changes, also when both
-/// fonts name one face.
+/// slots resolve to one face.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FontSide {
     /// A character that the run's East Asian font draws.
     EastAsian,
-    /// A character that the run's other fonts draw.
+    /// A character that the run's High ANSI font draws when the run's ASCII and High ANSI font
+    /// slots differ.
+    HighAnsi,
+    /// A character that the run's other fonts draw (or its ASCII font, including U+0020 spaces,
+    /// when its ASCII and High ANSI slots differ).
     Other,
-    /// A space, a complex script character, or another character that no rule puts on a side.
+    /// A space (when ASCII and High ANSI slots match), a complex script character, or another
+    /// character that no rule puts on a side.
     #[default]
     Open,
 }
@@ -483,6 +488,7 @@ impl Glyph {
             place: TextPlace::default(),
             sizing: LineSizing::ByFace,
             punctuation_half: PunctuationHalf::Open,
+            east_asian_language: None,
         }
     }
 }
@@ -617,6 +623,9 @@ pub struct Glyph {
     pub sizing: LineSizing,
     /// Whether East Asian punctuation kerning already closed up this glyph's blank half.
     pub punctuation_half: PunctuationHalf,
+    /// The run's resolved `w:lang w:eastAsia` setting (without `w:themeFontLang` fallback), used
+    /// for per-run kinsoku and hanging punctuation.
+    pub east_asian_language: Option<EastAsianLanguage>,
 }
 
 /// State of a punctuation glyph's compressible blank half after East Asian punctuation kerning.

@@ -91,12 +91,28 @@ function Menu({
   );
 }
 
+function ExportMenu(props: MenuProps & { choice: Choice }) {
+  return (
+    <MenubarSub>
+      <MenubarSubTrigger disabled={props.state.name === null}>
+        Export
+      </MenubarSubTrigger>
+      <MenubarSubContent>
+        <Item id="export-pdf" {...props} />
+        <Item id="export-docx" {...props} />
+        <Item id="export-text" {...props} />
+        <Item id="export-markdown" {...props} />
+      </MenubarSubContent>
+    </MenubarSub>
+  );
+}
+
 function FileMenu(props: MenuProps & { choice: Choice }) {
   const { state } = props;
   return (
     <Menu title="File" calls={props.calls} choice={props.choice}>
       <Item id="open" {...props} />
-      <Item id="download" {...props} />
+      <ExportMenu {...props} />
       <Item id="print" {...props} />
       <Item id="close" {...props} />
       {state.note && (

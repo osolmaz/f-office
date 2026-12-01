@@ -262,7 +262,7 @@ describe("DocsApp", () => {
     seed.keepView(view);
     await seed.flush();
     const keeper = new Keeper(Promise.resolve(slots), 0);
-    const { unmount, open, viewer, picker, menu, user } = shown(keeper);
+    const { unmount, open, viewer, picker, user } = shown(keeper);
     await waitFor(() => {
       expect(show).toHaveBeenCalledWith(view);
     });
@@ -274,14 +274,45 @@ describe("DocsApp", () => {
     await waitFor(async () => {
       expect((await keeper.load())?.view?.factor).toBe(3);
     });
+    const exportPdf = vi
+      .spyOn(FOfficeDocsElement.prototype, "exportPdf")
+      .mockResolvedValue(new Blob(["%PDF"], { type: "application/pdf" }));
+    const exportText = vi
+      .spyOn(FOfficeDocsElement.prototype, "exportText")
+      .mockResolvedValue(new Blob(["hello\n"], { type: "text/plain" }));
+    const exportMarkdown = vi
+      .spyOn(FOfficeDocsElement.prototype, "exportMarkdown")
+      .mockResolvedValue(new Blob(["# hello\n"], { type: "text/markdown" }));
     const url = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:kept");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const downloads: string[] = [];
     const save = vi
       .spyOn(HTMLAnchorElement.prototype, "click")
-      .mockImplementation(() => undefined);
-    await menu("File", "Download");
-    expect(url).toHaveBeenCalled();
-    expect(save).toHaveBeenCalled();
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        downloads.push(this.download);
+      });
+    const exportItem = async (label: string) => {
+      await user.click(screen.getByRole("menuitem", { name: "File" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Export" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: label }));
+    };
+    await exportItem("Microsoft Word (.docx)");
+    await exportItem("PDF Document (.pdf)");
+    await exportItem("Plain Text (.txt)");
+    await exportItem("Markdown (.md)");
+    await waitFor(() => {
+      expect(downloads).toEqual([
+        "kept.docx",
+        "kept.pdf",
+        "kept.txt",
+        "kept.md",
+      ]);
+    });
+    expect(exportPdf).toHaveBeenCalledTimes(1);
+    expect(exportText).toHaveBeenCalledTimes(1);
+    expect(exportMarkdown).toHaveBeenCalledTimes(1);
+    expect(url).toHaveBeenCalledTimes(4);
+    expect(save).toHaveBeenCalledTimes(4);
     await user.click(screen.getByRole("menuitem", { name: "File" }));
     expect(await screen.findByText(KEEP_NOTES.kept)).toBeDefined();
     await user.click(await screen.findByRole("menuitem", { name: "Close" }));

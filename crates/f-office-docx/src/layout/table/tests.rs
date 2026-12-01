@@ -2931,6 +2931,52 @@ fn keeps_only_the_text_of_a_table_of_zero_cell_spacing_between_the_line_middles(
     assert_eq!((rules.1 - rules.0) - (earlier.1 - earlier.0), 100 * 3048);
 }
 
+#[test]
+fn excludes_whole_side_borders_from_text_width_when_cell_spacing_is_zero() {
+    // With w:tblCellSpacing w:w="0" and 6 pt (120 twips) left and right borders, `InsideLines`
+    // starts left-aligned text at half the left border (matching `LineMiddles`), while excluding
+    // both whole borders (240 twips vs 120 twips) from the cell's text width: so centered text
+    // shifts left by 60 twips (3 pt) and right-aligned text shifts left by 120 twips (6 pt).
+    let props = concat!(
+        r#"<w:tblCellSpacing w:w="0" w:type="dxa"/>"#,
+        r#"<w:tblBorders><w:left w:val="single" w:sz="48"/><w:right w:val="single" w:sz="48"/></w:tblBorders>"#,
+        r#"<w:tblCellMar><w:left w:w="60" w:type="dxa"/><w:right w:w="60" w:type="dxa"/></w:tblCellMar>"#,
+    );
+    let cell = |jc: &str, ch: char| {
+        format!(r#"<w:p><w:pPr><w:jc w:val="{jc}"/></w:pPr><w:r><w:t>{ch}</w:t></w:r></w:p>"#)
+    };
+    let left_cell = cell("left", 'a');
+    let center_cell = cell("center", 'b');
+    let right_cell = cell("right", 'c');
+    let body = table(
+        props,
+        &[2000],
+        &[
+            ("", &[left_cell.as_str()]),
+            ("", &[center_cell.as_str()]),
+            ("", &[right_cell.as_str()]),
+        ],
+    );
+    let places = |variant: crate::quirks::SpacedCellText| {
+        let target = on_base_with(|p| p.with_variant(variant));
+        let list = pass_with(
+            &body,
+            (NORMAL, Some(15)),
+            None,
+            Numbering::default(),
+            target,
+        )
+        .list;
+        (find(&list, 'a').1, find(&list, 'b').1, find(&list, 'c').1)
+    };
+    let inside = places(crate::quirks::SpacedCellText::InsideLines);
+    let middles = places(crate::quirks::SpacedCellText::LineMiddles);
+    assert_eq!(middles.0 - inside.0, 0);
+    // 60 twips = 76_200 half-EMUs (3 pt); 120 twips = 152_400 half-EMUs (6 pt).
+    assert_eq!(middles.1 - inside.1, 60 * 1270);
+    assert_eq!(middles.2 - inside.2, 120 * 1270);
+}
+
 /// The page and the baseline in dots of `x` and of `y` in a cell whose paragraph holds `x`, a
 /// break of the kind `kind` and `y`, with the quirk `breaks`.
 fn cell_break_places(kind: &str, breaks: crate::quirks::CellBreak) -> ((usize, i64), (usize, i64)) {
@@ -3027,6 +3073,7 @@ fn shifts_aligned_inline_and_floating_tables_by_border_in_mode_15_and_margin_bef
     let l12 = format!(r#"{pad}<w:tblBorders><w:left w:val="single" w:sz="96"/></w:tblBorders>"#);
     let r12 = format!(r#"{pad}<w:tblBorders><w:right w:val="single" w:sz="96"/></w:tblBorders>"#);
     let i12 = format!(r#"{pad}<w:tblBorders><w:insideV w:val="single" w:sz="96"/></w:tblBorders>"#);
+    let r_nil = format!(r#"{pad}<w:tblBorders><w:right w:val="nil"/></w:tblBorders>"#);
 
     let ic = r#"<w:jc w:val="center"/>"#;
     let ir = r#"<w:jc w:val="right"/>"#;
@@ -3052,10 +3099,11 @@ fn shifts_aligned_inline_and_floating_tables_by_border_in_mode_15_and_margin_bef
         (&rtl_cases[3], [-50, 0, -50]),
     ];
     for (prefix, [dl, dr, di]) in mode_15_cases {
-        let base = x_of(&format!("{prefix}{pad}"), 15);
-        assert_eq!(x_of(&format!("{prefix}{l12}"), 15) - base, dl * dot);
-        assert_eq!(x_of(&format!("{prefix}{r12}"), 15) - base, dr * dot);
-        assert_eq!(x_of(&format!("{prefix}{i12}"), 15) - base, di * dot);
+        let base_nil = x_of(&format!("{prefix}{r_nil}"), 15);
+        let base_unset = x_of(&format!("{prefix}{pad}"), 15);
+        assert_eq!(x_of(&format!("{prefix}{l12}"), 15) - base_unset, dl * dot);
+        assert_eq!(x_of(&format!("{prefix}{r12}"), 15) - base_nil, dr * dot);
+        assert_eq!(x_of(&format!("{prefix}{i12}"), 15) - base_unset, di * dot);
     }
 
     let m0 = r#"<w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar>"#;
@@ -3066,6 +3114,43 @@ fn shifts_aligned_inline_and_floating_tables_by_border_in_mode_15_and_margin_bef
             delta * dot
         );
     }
+}
+
+#[test]
+fn reserves_fifteen_twips_right_edge_for_unbordered_aligned_floating_tables() {
+    let dot = Length::UNITS_PER_INCH / 600;
+    let target = crate::layout::testing::target_at(600, Clone::clone);
+    let pad = r#"<w:tblCellMar><w:left w:w="200" w:type="dxa"/><w:right w:w="200" w:type="dxa"/></w:tblCellMar>"#;
+    let r_nil = format!(r#"{pad}<w:tblBorders><w:right w:val="nil"/></w:tblBorders>"#);
+    let r_none = format!(r#"{pad}<w:tblBorders><w:right w:val="none"/></w:tblBorders>"#);
+    let x_of = |props: &str| {
+        let body = table(props, &[2000, 2000], &[("", &[&p("a"), &p("b")])]);
+        find(
+            &pass_with(
+                &body,
+                (NORMAL, Some(15)),
+                None,
+                Numbering::default(),
+                target,
+            )
+            .list,
+            'a',
+        )
+        .1
+    };
+    let fr = r#"<w:tblpPr w:horzAnchor="margin" w:tblpXSpec="right" w:vertAnchor="margin" w:tblpY="200"/>"#;
+    let fc = r#"<w:tblpPr w:horzAnchor="margin" w:tblpXSpec="center" w:vertAnchor="margin" w:tblpY="200"/>"#;
+    let ir = r#"<w:jc w:val="right"/>"#;
+    assert_eq!(
+        x_of(&format!("{fr}{pad}")) - x_of(&format!("{fr}{r_nil}")),
+        -7 * dot
+    );
+    assert_eq!(x_of(&format!("{fr}{r_none}")), x_of(&format!("{fr}{pad}")));
+    assert_eq!(
+        x_of(&format!("{fc}{pad}")) - x_of(&format!("{fc}{r_nil}")),
+        -3 * dot
+    );
+    assert_eq!(x_of(&format!("{ir}{pad}")), x_of(&format!("{ir}{r_nil}")));
 }
 
 #[test]

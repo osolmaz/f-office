@@ -48,9 +48,10 @@ impl Layout<'_> {
                         .is_some_and(|drawing| self.waits_for_line(drawing))
             })
             .collect();
+        let para_order = self.output.found.next_legacy_para();
         for (index, drawing) in floatings(paragraph).enumerate() {
             if !drawings.contains(&index) {
-                self.place_floating(drawing, top);
+                self.place_floating(drawing, top, para_order);
             }
         }
         Waiting {
@@ -58,6 +59,7 @@ impl Layout<'_> {
             drawings,
             later: later.to_vec(),
             part: (self.output.pages.len(), top),
+            para_order,
         }
     }
 
@@ -93,7 +95,7 @@ impl Layout<'_> {
                 top
             };
             if let Some(drawing) = floatings(paragraph).nth(mark) {
-                self.place_floating(drawing, from);
+                self.place_floating(drawing, from, waiting.para_order);
             }
         }
     }
@@ -226,7 +228,7 @@ impl Layout<'_> {
         self.cell_top.is_some() && self.filled_part().is_none_or(|part| part == 0)
     }
 
-    fn place_floating(&mut self, drawing: &Floating, paragraph: Length) {
+    fn place_floating(&mut self, drawing: &Floating, paragraph: Length, para_order: usize) {
         let s = self.section;
         // A drawing in a story, such as a header, counts from the page that the story is on;
         // there a drawing without wrapping also ends the margins above the page's footnotes,
@@ -269,6 +271,15 @@ impl Layout<'_> {
             &down,
             paragraph,
         );
+        let y = if !self.uses_modern_floating_layout()
+            && drawing.vml_shadow.is_some()
+            && drawing.h.align.is_some()
+            && place_down.align.is_none()
+        {
+            y + top
+        } else {
+            y
+        };
         let (x, y) = self.in_cell(drawing, (x, y), size.width);
         let x = self.within_page_width(drawing, x, size, s.width);
         let y = self.below_top_margin(drawing, y, size, (vertical.text.0, paragraph));
@@ -278,7 +289,12 @@ impl Layout<'_> {
         // A text box that fits its text keeps the text out of its side down to the bottom of
         // the fitted box.
         let height = self.drawn_height(drawing, size, (x, y));
-        self.record_floating_wrap(drawing, (x, y, size, height, paragraph), (upward, pinned));
+        self.record_floating_wrap(
+            drawing,
+            (x, y, size, height, paragraph),
+            (upward, pinned),
+            para_order,
+        );
         self.show_floating((drawing, size), (x, y), (s.width, p.height));
     }
 
@@ -340,6 +356,7 @@ impl Layout<'_> {
         drawing: &Floating,
         (x, y, size, height, paragraph): (Length, Length, Size, Length, Length),
         (upward, pinned): (Option<(bool, usize)>, Option<super::UpwardWrap>),
+        para_order: usize,
     ) {
         if let Some(pinned) = pinned {
             if matches!(upward, Some((false, _))) {
@@ -356,7 +373,7 @@ impl Layout<'_> {
             .as_deref()
             .unwrap_or(&self.context.earlier.wraps);
         let band_height = decisions::band_height(&self.context.quirks, height);
-        let shape = match drawing.wrap {
+        let (shape, new_early) = match drawing.wrap {
             Some(Wrap::TopAndBottom { above, below }) => {
                 let band = super::Band {
                     top: y - above,
@@ -364,14 +381,14 @@ impl Layout<'_> {
                     left: x,
                     right: x + size.width,
                 };
-                keep_wrap(
+                let new_early = keep_wrap(
                     page,
                     band,
                     &mut self.bands,
                     &mut self.output.found.bands,
                     &earlier.bands,
                 );
-                Some((band.top, super::UpwardShape::Band(band)))
+                (Some((band.top, super::UpwardShape::Band(band))), new_early)
             }
             Some(Wrap::Beside {
                 distances,
@@ -381,6 +398,7 @@ impl Layout<'_> {
                 // Lines flow beside the bounds of a wrap polygon, but a line without room
                 // beside the drawing goes below its box, or beside a tight or through wrap
                 // where the target puts it.
+                let has_polygon = polygon.is_some();
                 let line_steps = polygon
                     .and_then(|polygon| decisions::stepped_lines(&self.context.quirks, polygon))
                     .is_some();
@@ -402,36 +420,68 @@ impl Layout<'_> {
                     below: below.max(below - polygon.bottom),
                     sides,
                     line_steps,
+                    polygon: has_polygon,
                     outline,
                     narrowest: NARROWEST_WRAP,
                     start_past: StartPastWrap::FirstLineIndent,
+                    table: false,
                 };
-                keep_wrap(
+                let new_early = keep_wrap(
                     page,
                     square.clone(),
                     &mut self.squares,
                     &mut self.output.found.squares,
                     &earlier.squares,
                 );
-                Some((square.top, super::UpwardShape::Square(square)))
+                (
+                    Some((square.top, super::UpwardShape::Square(square))),
+                    new_early,
+                )
             }
-            None => None,
+            None => (None, false),
         };
+        let legacy_body = self.column.cell.is_none()
+            && self.story.is_none()
+            && self.page.is_none()
+            && !self.uses_modern_floating_layout();
+        if new_early && legacy_body {
+            self.output
+                .found
+                .note_legacy_reflow(self.output.pages.len(), para_order);
+        }
         if let (Some((in_cell, ordinal)), Some((wrap_top, wrap))) = (upward, shape) {
-            self.note_upward_wrap(in_cell, ordinal, (y, wrap_top, paragraph), wrap);
+            self.note_upward_wrap(
+                in_cell,
+                ordinal,
+                (y, wrap_top, paragraph),
+                wrap,
+                (legacy_body, para_order),
+            );
         }
     }
 
     /// Notes a paragraph- or line-anchored wrap that reaches above its anchor (`wrap_top <
-    /// paragraph`) when earlier content exists in the same column or table cell.
+    /// paragraph`) when earlier content exists in the same column or table cell, and in
+    /// compatibility modes below 15 also tracks non-upward body wraps for pinning when a later
+    /// or same-paragraph reflow occurs on the same page.
     fn note_upward_wrap(
         &mut self,
         in_cell: bool,
         ordinal: usize,
         (y, wrap_top, paragraph): (Length, Length, Length),
         wrap: super::UpwardShape,
+        (legacy_body, para_order): (bool, usize),
     ) {
         if wrap_top >= paragraph {
+            if !in_cell && legacy_body {
+                let entry = super::UpwardWrap {
+                    page: self.output.pages.len(),
+                    ordinal,
+                    y,
+                    wrap,
+                };
+                self.output.found.note_legacy_candidate(para_order, entry);
+            }
             return;
         }
         if in_cell {
@@ -444,12 +494,16 @@ impl Layout<'_> {
                 });
             }
         } else if paragraph > self.column_top {
+            let page = self.output.pages.len();
             self.output.found.upward.push(super::UpwardWrap {
-                page: self.output.pages.len(),
+                page,
                 ordinal,
                 y,
                 wrap,
             });
+            if legacy_body {
+                self.output.found.note_legacy_reflow(page, para_order);
+            }
         }
     }
 
@@ -1105,11 +1159,14 @@ impl Layout<'_> {
             }
             InsetEdge::Inside => {
                 let half_line = outline.div_toward_zero(2);
-                let mut insets = drawing.insets.map(|inset| inset + half_line);
-                insets.left = drawing.insets.left
-                    + decisions::box_outline_left(&self.context.quirks, half_line);
-                insets.top = drawing.insets.top
-                    + decisions::box_outline_top(&self.context.quirks, half_line);
+                let horizontal = decisions::box_outline_left(&self.context.quirks, half_line);
+                let insets = Edges {
+                    left: drawing.insets.left + horizontal,
+                    right: drawing.insets.right + horizontal,
+                    top: drawing.insets.top
+                        + decisions::box_outline_top(&self.context.quirks, half_line),
+                    bottom: drawing.insets.bottom + half_line,
+                };
                 // The preset's text rectangle lies on the whole box, mirrored with the shape,
                 // and the insets inside it.
                 let flips = drawing.look.as_ref().map_or([false; 2], ShapeLook::flips);
@@ -1189,6 +1246,43 @@ impl Layout<'_> {
         })
     }
 
+    /// Draws a shape's DrawingML or VML outer shadow into `drawn`, warning on unsupported
+    /// DrawingML shadows when omitted.
+    fn cast_shape_shadow(
+        &mut self,
+        drawing: &Floating,
+        look: &ShapeLook,
+        (items, drawn): (&[Item], &mut Vec<Item>),
+        glow_radius: Length,
+    ) {
+        let theme = &self.shaper.theme().shapes;
+        let shadow = look
+            .shadow_in(theme)
+            .map(|s| (s.blur, s.offset(), s.color(theme), false))
+            .or_else(|| {
+                drawing
+                    .vml_shadow
+                    .map(|s| (Length::ZERO, s.offset, Some(s.color), true))
+            });
+        let Some((blur, offset, color, is_vml)) = shadow else {
+            return;
+        };
+        let cast = decisions::shape_shadow(&self.context.quirks, || {
+            super::shadow::items_with_glow(blur, offset, color?, glow_radius, items)
+        })
+        .flatten();
+        if let Some(shadow_items) = cast {
+            drawn.extend(shadow_items);
+        } else if !is_vml {
+            self.output.warnings.push(crate::Warning::DrawingMl {
+                part: drawing.part.clone(),
+                warning: DrawingMlWarning::FeatureNotSupported {
+                    feature: DrawingMlFeature::Shadow,
+                },
+            });
+        }
+    }
+
     /// The fill and the line of a drawing's shape, in a box of `size` at `x` and `y`. A white
     /// fill or line is drawn as any other color, so that it covers what lies under it, and a
     /// color that lets the page show through is mixed with white. A shape whose custom path gives a place out of range is left out with
@@ -1244,29 +1338,8 @@ impl Layout<'_> {
             });
         let mut drawn = Vec::new();
         let glow_radius = look.glow().map_or(Length::ZERO, |glow| glow.radius);
-        if let Some(shadow) = look.shadow_in(theme) {
-            let cast = decisions::shape_shadow(&self.context.quirks, || {
-                let color = shadow.color(theme)?;
-                super::shadow::items_with_glow(
-                    shadow.blur,
-                    shadow.offset(),
-                    color,
-                    glow_radius,
-                    &items,
-                )
-            })
-            .flatten();
-            if let Some(shadow_items) = cast {
-                drawn.extend(shadow_items);
-            } else {
-                self.output.warnings.push(crate::Warning::DrawingMl {
-                    part: drawing.part.clone(),
-                    warning: DrawingMlWarning::FeatureNotSupported {
-                        feature: DrawingMlFeature::Shadow,
-                    },
-                });
-            }
-        }
+        self.cast_shape_shadow(drawing, look, (&items, &mut drawn), glow_radius);
+        let theme = &self.shaper.theme().shapes;
         if let Some(glow) = look.glow() {
             let cast = decisions::shape_shadow(&self.context.quirks, || {
                 let color = glow.color(theme)?;
@@ -1427,20 +1500,22 @@ impl Layout<'_> {
 /// `own`, the wraps of the page. The wrap of an `early` drawing, placed from the page or its
 /// margins, also goes into `found`, what this pass found, and a wrap that started this page with
 /// the wraps of the earlier pass, `earlier`, at the same place is on it already.
-fn keep_wrap<T: Clone + PartialEq>(
+pub(super) fn keep_wrap<T: Clone + PartialEq>(
     (page, early): (usize, bool),
     wrap: T,
     own: &mut Vec<T>,
     found: &mut Vec<(usize, T)>,
     earlier: &[(usize, T)],
-) {
+) -> bool {
     let at = (page, wrap);
-    if !early || earlier.get(found.len()) != Some(&at) {
+    let is_new = early && earlier.get(found.len()) != Some(&at);
+    if !early || is_new {
         own.push(at.1.clone());
     }
     if early {
         found.push(at);
     }
+    is_new
 }
 
 /// Whether the last line of `drawing`'s text may sit lower than its spacing puts it, by the room
@@ -1491,6 +1566,8 @@ pub(super) struct Waiting {
     later: Vec<usize>,
     /// The page that the paragraph's part being laid out stands on, and its top there.
     part: (usize, Length),
+    /// The paragraph order allocated for legacy reflow pinning.
+    para_order: usize,
 }
 
 /// The height of the footnotes of each page of a layout pass (**Note heights**), which the
@@ -1620,6 +1697,10 @@ pub(super) struct Square {
     /// Where a line that has no room beside the drawing goes: to [`Self::below`], or with
     /// `line_steps` down in steps of its height past [`Self::bottom`].
     pub(super) line_steps: bool,
+    /// Whether this wrap came from a tight or through wrap polygon (`wp:wrapTight` /
+    /// `wp:wrapThrough`), which tests only the line's own band without surrounding paragraph
+    /// `spaceBefore` or `spaceAfter`.
+    pub(super) polygon: bool,
     /// The outline of a tight or through wrap's polygon that is not a rectangle, which a line
     /// meets on its band; `None` where the line meets the bounds above.
     pub(super) outline: Option<Outline>,
@@ -1627,6 +1708,8 @@ pub(super) struct Square {
     pub(super) narrowest: Length,
     /// What a line on its right keeps of its own start past its wrap edge.
     pub(super) start_past: StartPastWrap,
+    /// Whether this wrap box belongs to a floating table (rather than a drawing or frame).
+    pub(super) table: bool,
 }
 
 /// What a line keeps of its own start past the wrap edge of a wrap on its left, which moves
@@ -1768,27 +1851,48 @@ impl Square {
     }
 }
 
+/// Vertical wrap span of one line tested against the page's [`Square`] wraps.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LineWrap {
+    pub(super) top: Length,
+    pub(super) band: Length,
+    pub(super) step: Length,
+    /// Own `spaceBefore` above a paragraph's first line (tested for non-polygon wraps in all
+    /// compatibility modes).
+    pub(super) before: Length,
+    /// Kept `spaceAfter` below a paragraph's last line (tested for non-polygon wraps in
+    /// compatibility modes below 15).
+    pub(super) after: Length,
+}
+
 impl Layout<'_> {
-    /// Where a line whose wrap band from `top` has height `band` (`Layout::wrap_band`), which
-    /// starts at `start` from the column edge with `width`, may go beside the drawings of the
-    /// page, as narrowed pieces, when a drawing is in its way. A drawing on the line's left moves
-    /// its start to the wrap edge plus `kept`, the part of its start that it keeps beside a
-    /// drawing; a frame or a floating table moves it to the wrap edge plus its whole start
-    /// ([`StartPastWrap`]). `None` means that no drawing is in the way. A start of `None` means
-    /// that the line does not fit beside the drawing and must go below it, to the returned top,
-    /// which a tight or through wrap can give in steps of `step` (`Square::line_end`).
+    /// Where a line whose wrap span is `span`, which starts at `start` from the column edge with
+    /// `width`, may go beside the drawings of the page, as narrowed pieces, when a drawing is in
+    /// its way. A drawing on the line's left moves its start to the wrap edge plus `kept`, the
+    /// part of its start that it keeps beside a drawing; a frame or a floating table moves it to
+    /// the wrap edge plus its whole start ([`StartPastWrap`]). `None` means that no drawing is in
+    /// the way. A start of `None` means that the line does not fit beside the drawing and must go
+    /// below it, to the returned top, which a tight or through wrap can give in steps of
+    /// `span.step` (`Square::line_end`).
     pub(super) fn beside(
         &self,
-        (top, band_height, step): (Length, Length, Length),
+        span: LineWrap,
         (start, width): (Length, Length),
         kept: Length,
     ) -> Option<Beside> {
-        let band = (top, top + band_height);
         let (meeting, across): (Vec<&Square>, Vec<(Length, Length)>) = self
             .squares
             .iter()
-            .filter(|s| top < s.bottom && top + band_height > s.top)
-            .filter_map(|s| s.across(band).map(|edges| (s, edges)))
+            .filter_map(|s| {
+                let (span_top, span_bottom) = if s.polygon {
+                    (span.top, span.top + span.band)
+                } else {
+                    (span.top - span.before, span.top + span.band + span.after)
+                };
+                (span_top < s.bottom && span_bottom > s.top)
+                    .then(|| s.across((span_top, span_bottom)).map(|edges| (s, edges)))
+                    .flatten()
+            })
             .unzip();
         let column_left = self.column.left;
         let left = column_left + start;
@@ -1796,7 +1900,7 @@ impl Layout<'_> {
         let quirks = &self.context.quirks;
         let first_end = meeting
             .iter()
-            .map(|s| s.line_end((top, band_height, step), (left, right), quirks))
+            .map(|s| s.line_end((span.top, span.band, span.step), (left, right), quirks))
             .min()?;
         let mut pieces = vec![(left, right)];
         for &(square_left, square_right) in &across {
@@ -1831,9 +1935,11 @@ impl Layout<'_> {
                 edge,
             }
         };
+        let line_steps = meeting.iter().any(|s| s.line_steps);
         Some(Beside::Line(
             place((a, b)),
             first_end,
+            line_steps,
             chosen.iter().skip(1).map(|&piece| place(piece)).collect(),
         ))
     }
@@ -1905,9 +2011,10 @@ impl Layout<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Beside {
     /// On the first free piece that the wraps let the text flow on, where the first of the
-    /// drawings in the way ends, for a line that does not fit there after all, and each
-    /// further piece that the line goes on in, on the same baseline.
-    Line(NarrowedPiece, Length, Vec<NarrowedPiece>),
+    /// drawings in the way ends, for a line that does not fit there after all, whether any of
+    /// those drawings steps lines down by line height, and each further piece that the line goes
+    /// on in, on the same baseline.
+    Line(NarrowedPiece, Length, bool, Vec<NarrowedPiece>),
     /// Below the drawing, which ends here.
     Below(Length),
     /// Down to this top, where the steps of a line beside the outline of a wrap polygon end,

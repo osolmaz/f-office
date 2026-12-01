@@ -437,16 +437,18 @@ impl Device {
         }
     }
 
-    /// The character that the PDF writer counts for its text objects in place of `ch`: a
-    /// hyphen-minus for a non-breaking hyphen under `NonBreakingHyphen::AsHyphenMinus`, and
-    /// `ch` itself otherwise ([`TextObjects::starts`]).
+    /// The character that the PDF writer counts for its text objects in place of `ch`:
+    /// [`crate::text::LINE_END_HYPHEN`] (which joins surrounding text) for a non-breaking hyphen
+    /// under `NonBreakingHyphen::OwnGlyph`, and `ch` itself otherwise ([`TextObjects::starts`]),
+    /// so under `AsHyphenMinus` a non-breaking hyphen forms its own isolated-character run
+    /// distinct from ASCII `'-'`.
     #[must_use]
     pub const fn writer_char(self, ch: char) -> char {
         match self.quirks.non_breaking_hyphen {
-            crate::quirks::NonBreakingHyphen::AsHyphenMinus
+            crate::quirks::NonBreakingHyphen::OwnGlyph
                 if ch == crate::text::NON_BREAKING_HYPHEN =>
             {
-                '-'
+                crate::text::LINE_END_HYPHEN
             }
             _ => ch,
         }
@@ -1431,9 +1433,8 @@ impl TextObject {
                 _ => None,
             })
             .collect();
-        let spacing = character_spacing(self.spacing, &excesses);
         // The writer decides with `spacing` and draws with `written`.
-        let written = written_spacing(self.written, self.spacing, &excesses, spacing);
+        let (spacing, written) = written_spacing(self.written, self.spacing, &excesses);
         // quirk: WriterAdjustments (src/quirks.rs)
         if self.adjustments == crate::quirks::WriterAdjustments::TwoSums {
             return two_sum_places(start, glyphs, size, (spacing, written));
@@ -1529,28 +1530,35 @@ fn first_excess(excesses: &[i64]) -> Option<i64> {
     .then_some(first)
 }
 
-/// The character spacing in thousandths of a half-EMU with which the PDF writer draws a text
-/// object whose steps exceed their glyphs' widths by `excesses`, where the quirk
-/// `WriterSpacing` says `rule` and gives the object `spacing`, as the quirk `WrittenSpacing`
-/// says `written`: with `AsCounted` the spacing itself; with `PrintedDigits` the spacing as the
-/// writer counts it, the first excess under `FirstStep` (where it gives one) and the shared
-/// excess under `SharedStep`, printed with [`printed_points`].
+/// The character spacing with which the PDF writer decides adjustments and the spacing with
+/// which it draws a text object whose steps exceed their glyphs' widths by `excesses`, both in
+/// thousandths of a half-EMU, as the quirks `WrittenSpacing` and `WriterSpacing` say: with
+/// `AsCounted` both equal [`character_spacing`]; with `PrintedDigits` and `FirstStep` the writer
+/// decides with the unrounded first step's excess ([`first_excess`]) and draws with that excess
+/// printed by [`printed_points`]; with `PrintedDigits` and `SharedStep` it decides with the
+/// unrounded shared excess and draws with [`printed_points`].
 fn written_spacing(
     written: crate::quirks::WrittenSpacing,
     rule: crate::quirks::WriterSpacing,
     excesses: &[i64],
-    spacing: i64,
-) -> i64 {
+) -> (i64, i64) {
     // quirk: WrittenSpacing (src/quirks.rs)
     match (written, rule) {
-        (crate::quirks::WrittenSpacing::AsCounted, _) => spacing,
+        (crate::quirks::WrittenSpacing::AsCounted, _) => {
+            let spacing = character_spacing(rule, excesses);
+            (spacing, spacing)
+        }
         (crate::quirks::WrittenSpacing::PrintedDigits, crate::quirks::WriterSpacing::FirstStep) => {
-            first_excess(excesses).map_or(0, printed_points)
+            let spacing = first_excess(excesses).unwrap_or(0);
+            (spacing, printed_points(spacing))
         }
         (
             crate::quirks::WrittenSpacing::PrintedDigits,
             crate::quirks::WriterSpacing::SharedStep,
-        ) => printed_points(spacing),
+        ) => {
+            let spacing = character_spacing(rule, excesses);
+            (spacing, printed_points(spacing))
+        }
     }
 }
 
@@ -1723,10 +1731,47 @@ pub struct RightToLeftObjectStarts {
     pub after_spaces: Vec<bool>,
 }
 
+/// Whether the previous glyph was an isolated character (`TextObjects`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AfterAlone {
+    /// Not an isolated character.
+    #[default]
+    None,
+    /// A dash or special space: consecutive identical copies stay in one text object.
+    Repeat(char),
+    /// A non-Latin-1 emoji character: every glyph sits in its own single-glyph text object.
+    Single,
+}
+
+impl AfterAlone {
+    fn of(ch: char) -> Self {
+        if crate::character_class::is_emoji_above_latin_1(ch) {
+            Self::Single
+        } else if alone(ch) {
+            Self::Repeat(ch)
+        } else {
+            Self::None
+        }
+    }
+
+    fn starts_alone(self, prev: Self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Single => true,
+            Self::Repeat(ch) => prev != Self::Repeat(ch),
+        }
+    }
+
+    fn starts_after(self, prev: Self) -> bool {
+        self == Self::None && prev != Self::None
+    }
+}
+
 /// Where the PDF writer starts a text object, from whose first glyph [`TextObject`] draws
-/// again: at each run of the document, at a dash or a no-break space and at the glyph after
-/// it, after the spaces that start an object, after [`params::TEXT_OBJECT_GLYPHS`] glyphs,
-/// and on a target with `FontSideChange::StartsObject` at a change of font side.
+/// again: at each run of the document, at a dash, a no-break/en/em space, or a non-Latin-1 emoji
+/// character and at the glyph after it, after the spaces that start an object, after
+/// [`params::TEXT_OBJECT_GLYPHS`] glyphs, and on a target with `FontSideChange::StartsObject` at
+/// a change of font side.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextObjects {
     /// Why the next glyph starts an object whatever it is: a piece of the line that is not a
@@ -1735,8 +1780,10 @@ pub struct TextObjects {
     /// object alone ([`ObjectStart::Alone`], [`Self::alone_off_baseline`]); `None` when none
     /// holds.
     forced: Option<ObjectStart>,
-    /// Whether the glyph before is a text object of its own.
-    after_alone: bool,
+    /// Whether the glyph before was an isolated character: consecutive identical dashes or
+    /// special spaces join into one text object (up to `TEXT_OBJECT_GLYPHS`), while every
+    /// non-Latin-1 emoji character sits in its own single-glyph text object.
+    after_alone: AfterAlone,
     /// Whether the object so far holds only spaces.
     spaces: bool,
     /// Whether the next glyph lies in a right-to-left stretch whose leading-space splits come
@@ -1821,14 +1868,16 @@ impl TextObjects {
     /// target's writer counts ([`Device::writer_side`]) and `run` says that it starts a run of
     /// the document or of the line.
     pub fn starts(&mut self, ch: char, side: FontSide, run: bool) -> bool {
-        let alone = alone(ch);
+        let cur_alone = AfterAlone::of(ch);
         let space = ch == ' ';
         // The writer ends an object after a fixed number of glyphs, spaces among them.
         let full = self.glyphs >= params::TEXT_OBJECT_GLYPHS;
         // A glyph whose font side differs from the side of the last glyph before it that has
-        // one starts an object. A space keeps the side before it; an open character leaves none.
+        // one starts an object. An open space keeps the side before it; a space with an explicit
+        // side (ASCII when ASCII and High ANSI slots differ) updates the side so transitions out
+        // of High ANSI start a space-only object; any other open character leaves none.
         let other_side = side != FontSide::Open && self.side != FontSide::Open && side != self.side;
-        if !space {
+        if !space || side != FontSide::Open {
             self.side = side;
         }
         let after_spaces = if self.reading_order_spaces {
@@ -1840,8 +1889,11 @@ impl TextObjects {
             (run, ObjectStart::Run),
             (self.forced == Some(ObjectStart::Fresh), ObjectStart::Fresh),
             (full, ObjectStart::Full),
-            (alone, ObjectStart::Alone),
-            (self.after_alone, ObjectStart::AfterAlone),
+            (cur_alone.starts_alone(self.after_alone), ObjectStart::Alone),
+            (
+                cur_alone.starts_after(self.after_alone),
+                ObjectStart::AfterAlone,
+            ),
             (after_spaces, ObjectStart::AfterSpaces),
             (other_side, ObjectStart::FontSide),
             (self.forced == Some(ObjectStart::Alone), ObjectStart::Alone),
@@ -1851,7 +1903,7 @@ impl TextObjects {
             .find_map(|(holds, reason)| holds.then_some(reason));
         let starts = self.reason.is_some();
         self.spaces = space && (starts || self.spaces);
-        self.after_alone = alone;
+        self.after_alone = cur_alone;
         self.forced = None;
         self.reading_order_spaces = false;
         self.glyphs = if starts { 1 } else { self.glyphs + 1 };
@@ -1866,10 +1918,20 @@ impl TextObjects {
     }
 }
 
-/// Whether the writer draws a glyph of `ch` as a text object of its own: a dash (hyphen-minus,
-/// en dash, em dash or minus sign) or a no-break space, which it draws as a space.
+/// Whether the writer draws a run of identical `ch` glyphs in a text object of its own: a dash
+/// (hyphen-minus, non-breaking hyphen, en dash, em dash, or minus sign), a no-break space, or an
+/// en/em space.
 const fn alone(ch: char) -> bool {
-    matches!(ch, '-' | '\u{2013}' | '\u{2014}' | '\u{2212}' | '\u{a0}')
+    matches!(
+        ch,
+        '-' | crate::text::NON_BREAKING_HYPHEN
+            | '\u{2013}'
+            | '\u{2014}'
+            | '\u{2212}'
+            | '\u{a0}'
+            | '\u{2002}'
+            | '\u{2003}'
+    )
 }
 
 /// One dot of 1/300 inch, in half-EMUs: the unit in which some fitted lengths of the parameter
@@ -2925,6 +2987,51 @@ mod tests {
     }
 
     #[test]
+    fn printed_digits_decides_adjustments_with_unrounded_first_step_excess() {
+        use crate::quirks::{WriterAdjustments, WriterSpacing, WrittenSpacing};
+        // 30 identical steps of 34 dots (4.08 pt) followed by 1 step of 33 dots (3.96 pt) at
+        // 11.04 pt (92 dots) with written width 371/1000 em (4.09584 pt): first excess is
+        // -0.01584 pt. AsCounted rounds that to -0.016 pt and accumulates -0.0048 pt across 30
+        // steps, tipping the restart adjustment from 11 to 10; PrintedDigits decides with the
+        // unrounded -0.01584 pt (adjustment 11) and draws with -0.0158 pt.
+        let size = 92 * 3_048;
+        let advance = 104_034;
+        let draw = |written| {
+            let mut object = super::TextObject {
+                adjustments: WriterAdjustments::TwoSums,
+                spacing: WriterSpacing::FirstStep,
+                written,
+                ..super::TextObject::default()
+            };
+            for i in 0..=30 {
+                push_units(
+                    &mut object,
+                    i * 34 * 3_048,
+                    advance,
+                    (size, size),
+                    Some(371),
+                );
+            }
+            push_units(
+                &mut object,
+                (30 * 34 + 33) * 3_048,
+                advance,
+                (size, size),
+                Some(371),
+            );
+            drawn_units(&mut object)
+        };
+        let as_counted = draw(WrittenSpacing::AsCounted);
+        let printed = draw(WrittenSpacing::PrintedDigits);
+        let step_counted = as_counted[31] - as_counted[30];
+        let step_printed = printed[31] - printed[30];
+        // Adjustment 10 draws (371 - 10) * 11.04 / 1000 - 0.016 = 3.96944 pt (100_824 units);
+        // adjustment 11 draws (371 - 11) * 11.04 / 1000 - 0.0158 = 3.9586 pt (100_549 units).
+        assert_eq!(step_counted, 100_824);
+        assert_eq!(step_printed, 100_549);
+    }
+
+    #[test]
     fn draws_a_text_object_in_whole_thousandths_of_an_em() {
         // Carlito's i at 448 of 2,048 units and 11 pt, 2.40625 pt, whose width is written as 219
         // thousandths: the writer draws a step of 2.5 pt as
@@ -3167,14 +3274,89 @@ mod tests {
     #[test]
     fn starts_text_objects_at_dashes_and_no_break_spaces() {
         let mut objects = super::TextObjects::default();
-        // "a–b c\u{a0}d": the en dash and the no-break space are objects of their own, and so
-        // the glyphs after them start objects too.
-        let starts: Vec<bool> = "a–b c\u{a0}d"
+        // "a–b c\u{a0}d\u{2002}e\u{2003}f": dashes, no-break space, en space, and em space are
+        // objects of their own, and so the glyphs after them start objects too.
+        let starts: Vec<bool> = "a–b c\u{a0}d\u{2002}e\u{2003}f"
             .chars()
             .enumerate()
             .map(|(k, ch)| objects.starts(ch, super::FontSide::Open, k == 0))
             .collect();
-        assert_eq!(starts, [true, true, true, false, false, true, true]);
+        assert_eq!(
+            starts,
+            [
+                true, true, true, false, false, true, true, true, true, true, true
+            ]
+        );
+    }
+
+    #[test]
+    fn joins_consecutive_identical_dashes_and_splits_distinct_ones() {
+        let starts = |text: &str| {
+            let mut objects = super::TextObjects::default();
+            text.chars()
+                .enumerate()
+                .map(|(k, ch)| objects.starts(ch, super::FontSide::Open, k == 0))
+                .collect::<Vec<_>>()
+        };
+        let cases: [(&str, &[bool]); 5] = [
+            // Consecutive identical dashes join into one object; trailing letters start a new one.
+            ("a---b", &[true, true, false, false, true]),
+            // Distinct dashes split from each other.
+            (
+                "a-\u{2013}\u{2014}\u{2212}b",
+                &[true, true, true, true, true, true],
+            ),
+            // Consecutive identical special spaces join; distinct special spaces split.
+            (
+                "a\u{a0}\u{a0}\u{2002}\u{2003}b",
+                &[true, true, false, true, true, true],
+            ),
+            // Non-breaking hyphen joins copies of itself and splits from ASCII hyphen-minus.
+            (
+                "a-\u{2011}\u{2011}-b",
+                &[true, true, true, false, true, true],
+            ),
+            // Consecutive minus signs join into one object and split from surrounding letters.
+            ("a\u{2212}\u{2212}b", &[true, true, false, true]),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(starts(text), expected, "{text:?}");
+        }
+        // A run of repeated hyphens still splits at TEXT_OBJECT_GLYPHS.
+        let many = starts(&"-".repeat(crate::params::TEXT_OBJECT_GLYPHS + 1));
+        assert_eq!(many.iter().filter(|&&s| s).count(), 2);
+        assert!(many[0] && many[crate::params::TEXT_OBJECT_GLYPHS]);
+    }
+
+    #[test]
+    fn isolates_each_non_latin1_emoji_glyph_in_its_own_text_object() {
+        let starts = |text: &str| {
+            let mut objects = super::TextObjects::default();
+            text.chars()
+                .enumerate()
+                .map(|(k, ch)| objects.starts(ch, super::FontSide::Open, k == 0))
+                .collect::<Vec<_>>()
+        };
+        // Repeated and distinct non-Latin-1 emoji characters each start a 1-glyph text object,
+        // and a following space becomes a space-only object followed by another fresh start.
+        let cases: [(&str, &[bool]); 5] = [
+            ("a\u{2122}\u{2122}b", &[true, true, true, true]),
+            ("a\u{25AA} b", &[true, true, true, true]),
+            (
+                "a\u{2660}\u{2665}\u{2663}\u{2666}b",
+                &[true, true, true, true, true, true],
+            ),
+            // Latin-1 emoji (©, ®) stay in the surrounding text object.
+            ("a\u{00A9}\u{00AE}b", &[true, false, false, false]),
+            // Non-emoji symbols in the same blocks stay in the surrounding text object.
+            (
+                "a\u{2192}\u{25A0}\u{263B}b",
+                &[true, false, false, false, false],
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(starts(text), expected, "{text:?}");
+        }
     }
 
     /// Each start gives its reason: the run, the dash and the glyph after it, the glyph after
@@ -3651,6 +3833,41 @@ mod tests {
         );
     }
 
+    /// With distinct ASCII and High ANSI sides, ASCII spaces have side `Other`: transitions
+    /// between `Other` and `HighAnsi` start text objects, adjacent `HighAnsi` characters stay
+    /// together, and a space after `HighAnsi` starts a space-only object so the following
+    /// character starts a fresh object too.
+    #[test]
+    fn starts_text_objects_across_ascii_spaces_and_high_ansi_sides() {
+        use super::FontSide::{HighAnsi, Other};
+        let mut objects = super::TextObjects::default();
+        // "a  éé ’ ’ g"
+        let glyphs = [
+            ('a', Other),
+            (' ', Other),
+            (' ', Other),
+            ('\u{00E9}', HighAnsi),
+            ('\u{00E9}', HighAnsi),
+            (' ', Other),
+            ('\u{2019}', HighAnsi),
+            (' ', Other),
+            ('\u{2019}', HighAnsi),
+            (' ', Other),
+            ('g', Other),
+        ];
+        let starts: Vec<bool> = glyphs
+            .iter()
+            .enumerate()
+            .map(|(k, &(ch, side))| objects.starts(ch, side, k == 0))
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                true, false, false, true, false, true, true, true, true, true, true
+            ]
+        );
+    }
+
     #[test]
     fn ends_a_text_object_after_its_last_glyph_place() {
         // 260 glyphs of one run, with spaces among them: objects start at glyphs 1, 126 and
@@ -3812,5 +4029,38 @@ mod tests {
         let normal = obj.draw();
         assert_eq!(normal.len(), 2);
         assert_eq!(normal[0], start);
+    }
+
+    #[test]
+    fn inline_object_step_cuts_width_to_whole_twips_then_whole_dots() {
+        use crate::quirks::GlyphSegments;
+        let dev_with = |rule: GlyphSegments| {
+            Device::per_inch_with(600, |p| p.with_variant(rule)).with_advances(
+                super::Advances::RightEdge {
+                    bias: Length::from_units(127),
+                    limit: Length::from_units(4_572),
+                    segment: Length::from_units(3_121_152),
+                    point_steps: std::num::NonZeroU32::new(1_024),
+                    start: f_office_paint::WriterOffset::NONE,
+                },
+            )
+        };
+        let step_dev = dev_with(GlyphSegments::FromRestart);
+        let step =
+            |emus: i64| EdgeSteps::inline_object_step(&step_dev, Length::from_emus(emus).unwrap());
+        // 138,684 EMU (218.40 twips) -> 218 twips -> 90 dots;
+        // 139,064 EMU (218.998 twips) -> 218 twips -> 90 dots;
+        // 139,065 EMU (219.00 twips) -> 219 twips -> 91 dots.
+        assert_eq!(step(138_684), Some(step_dev.dots(90)));
+        assert_eq!(step(139_064), Some(step_dev.dots(90)));
+        assert_eq!(step(139_065), Some(step_dev.dots(91)));
+        // Extent + effectExtent sum (137,160 + 19,050 = 156,210 EMU = 246 twips = 102.5 dots) -> 102 dots.
+        assert_eq!(step(156_210), Some(step_dev.dots(102)));
+        // FromLineStart returns None (uses standard gap restart).
+        let other = dev_with(GlyphSegments::FromLineStart);
+        assert_eq!(
+            EdgeSteps::inline_object_step(&other, Length::from_emus(156_210).unwrap()),
+            None
+        );
     }
 }

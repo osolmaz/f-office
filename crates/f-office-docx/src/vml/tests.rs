@@ -1429,3 +1429,67 @@ fn reads_shapetype_formula_paths_limo_and_implicit_presets() {
     );
     assert_eq!(warning_kinds(oval_xml), vec![]);
 }
+
+#[test]
+fn reads_vml_shadow_and_computes_effect_extents() {
+    let pt = |n| Length::from_points(n).unwrap();
+    let hairline = crate::params::VML_STROKE_WEIGHT;
+    let zero = Length::ZERO;
+    let cases = [
+        (
+            r#"<v:rect style="position:absolute;width:200pt;height:60pt"><v:shadow on="t" opacity=".5" offset="-6pt,-6pt"/></v:rect>"#,
+            true,
+            Edges {
+                left: pt(6),
+                top: pt(6),
+                right: hairline,
+                bottom: hairline,
+            },
+        ),
+        (
+            r#"<v:rect stroked="f" style="position:absolute;width:200pt;height:60pt"><v:shadow on="t" offset="-6pt,-6pt"/></v:rect>"#,
+            true,
+            Edges {
+                left: pt(6),
+                top: pt(6),
+                right: zero,
+                bottom: zero,
+            },
+        ),
+        (
+            r#"<v:rect strokeweight="4pt" style="position:absolute;width:200pt;height:60pt"><v:shadow on="t" offset="-6pt,-6pt"/></v:rect>"#,
+            true,
+            Edges {
+                left: pt(8),
+                top: pt(8),
+                right: pt(2),
+                bottom: pt(2),
+            },
+        ),
+        (
+            r##"<v:rect style="position:absolute;width:200pt;height:60pt"><v:shadow color="#868686" offset="-6pt,-6pt"/></v:rect>"##,
+            false,
+            Edges::default(),
+        ),
+        (
+            r#"<v:rect stroked="f" style="position:absolute;width:200pt;height:60pt"><v:shadow on="t"/></v:rect>"#,
+            true,
+            Edges {
+                left: zero,
+                top: zero,
+                right: pt(2),
+                bottom: pt(2),
+            },
+        ),
+    ];
+    for (xml, has_shadow, expected_effect) in cases {
+        let doc = parse(xml);
+        let mut reader = PartReader::new(&doc);
+        let Some(Content::Floating(floating)) = super::read(&mut reader, doc.root().unwrap())
+        else {
+            panic!("expected floating shape for {xml}");
+        };
+        assert_eq!(floating.vml_shadow.is_some(), has_shadow, "{xml}");
+        assert_eq!(floating.effect, expected_effect, "{xml}");
+    }
+}

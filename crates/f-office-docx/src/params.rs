@@ -2563,6 +2563,20 @@ pub const VML_GROUP_COORDINATES: i64 = 1_000;
 /// - status: specified
 pub const VML_STROKE_WEIGHT: Length = point_parts(3, 4);
 
+/// The default horizontal and vertical offset of a VML `v:shadow` when `offset` gives none:
+/// 2 pt (ECMA-376 Part 4, 14.1.2.18).
+///
+/// - unit: points
+/// - status: specified
+pub const VML_SHADOW_OFFSET: Length = points(2);
+
+/// The default sRGB color of a VML `v:shadow` when `color` gives none: `gray` (`#808080`,
+/// ECMA-376 Part 4, 14.1.2.18).
+///
+/// - unit: 8-bit sRGB channels
+/// - status: specified
+pub const VML_SHADOW_COLOR: [u8; 3] = [128, 128, 128];
+
 /// The device on which an outlined inline VML rectangle with an anchor lock allocates room.
 ///
 /// - unit: dots per inch
@@ -2683,6 +2697,20 @@ pub const TEXT_BUFFER_MARK_LENGTH: usize = 1;
 /// - unit: characters
 /// - status: measured
 pub const TEXT_BUFFER_FIRST_FILL: usize = 4;
+
+/// The extra boundary marks in Word's text-box story buffer before the first text box (beyond
+/// [`TEXT_BUFFER_FIRST_FILL`]) and after each text box (beyond its paragraphs' marks): 2.
+///
+/// - unit: characters
+/// - status: measured
+pub const TEXT_BOX_BUFFER_BOUNDARY_LENGTH: usize = 2;
+
+/// The extra characters in Word's header/footer story buffer before the first header or footer
+/// story (beyond [`TEXT_BUFFER_FIRST_FILL`], giving a starting fill of 13): 9.
+///
+/// - unit: characters
+/// - status: measured
+pub const HEADER_FOOTER_BUFFER_PREFIX_LENGTH: usize = 9;
 
 /// The characters that a `HYPERLINK` field takes in a text buffer beyond its three marks, its
 /// code and its result, also the field that Word makes of a hyperlink, where it stands after
@@ -3362,6 +3390,15 @@ pub const CELL_WIDOW_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 /// - unit: half-EMU
 /// - status: measured
 pub const UNSET_SIDE_MARGIN: Length = twips(10);
+
+/// Half the right-edge room that an aligned left-to-right floating table takes from mode 15 (and
+/// in nested tables in all modes) when the first row's last cell has no drawn right border and
+/// the table's right border is not `nil`: 15 twips, 0.75 pt.
+///
+/// - unit: half-EMU
+/// - status: measured
+/// - targets: all
+pub const FLOATING_UNBORDERED_RIGHT_HALF: Length = twips(15);
 
 // Notes.
 

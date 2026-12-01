@@ -306,6 +306,17 @@ pub struct Floating {
     pub chart: Option<crate::chart::Chart>,
     /// The line of text that fills the box, such as a watermark's, instead of a shape.
     pub text_path: Option<TextPath>,
+    /// Active single VML drop shadow (`v:shadow on="t"`), if any.
+    pub(crate) vml_shadow: Option<VmlShadow>,
+}
+
+/// Active single VML drop shadow (`v:shadow`, ECMA-376 Part 4, 14.1.2.18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VmlShadow {
+    /// Cartesian shadow offset `(across, down)` from the shape.
+    pub offset: f_office_drawingml::effect::ShadowOffset,
+    /// Shadow color and opacity.
+    pub color: f_office_drawingml::effect::ShadowColor,
 }
 
 /// Whether a floating drawing anchored in a table cell is laid out inside the cell
@@ -380,6 +391,7 @@ impl Floating {
             diagram: None,
             chart: None,
             text_path: None,
+            vml_shadow: None,
         }
     }
 }

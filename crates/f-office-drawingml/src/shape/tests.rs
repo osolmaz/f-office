@@ -80,6 +80,27 @@ fn keeps_the_width_of_a_line_without_fill_for_text_insets() {
 }
 
 #[test]
+fn inherits_theme_line_width_for_no_fill_text_insets() {
+    // A no-fill line without an explicit w falls back to the shape's lnRef theme line width,
+    // while an explicit w="0", lnRef idx="0", or absent style leaves no theme width.
+    let no_fill = format!("{RECT}<a:ln><a:noFill/></a:ln>");
+    let (inherited, theme) = shape(&no_fill, STYLE);
+    assert_eq!(inherited.line(&theme), None);
+    assert_eq!(
+        inherited.inset_line_width(&theme),
+        Length::from_emus(12_700)
+    );
+    let zero_w = format!(r#"{RECT}<a:ln w="0"><a:noFill/></a:ln>"#);
+    let (zero, theme) = shape(&zero_w, STYLE);
+    assert_eq!(zero.inset_line_width(&theme), Some(Length::ZERO));
+    let (no_style, theme) = shape(&no_fill, "");
+    assert_eq!(no_style.inset_line_width(&theme), None);
+    let zero_ref = r#"<a:lnRef idx="0"><a:srgbClr val="000000"/></a:lnRef>"#;
+    let (idx_zero, theme) = shape(&no_fill, zero_ref);
+    assert_eq!(idx_zero.inset_line_width(&theme), None);
+}
+
+#[test]
 fn reads_a_line_width_with_a_unit_and_one_with_a_fraction_as_missing() {
     let drawn = |width: &str| {
         format!(r#"{RECT}<a:ln{width}><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln>"#)

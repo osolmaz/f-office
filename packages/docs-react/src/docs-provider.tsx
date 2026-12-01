@@ -95,13 +95,32 @@ function fontsNote(error: unknown): string {
   return `The installed fonts cannot be read (${why}), so the pages use the open fonts.`;
 }
 
-function downloadFile(file: Kept): void {
-  const url = URL.createObjectURL(new Blob([file.bytes]));
+function downloadBlob(blob: Blob, name: string): void {
+  const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = file.name;
+  link.download = name;
   link.click();
   URL.revokeObjectURL(url);
+}
+
+function exportFilename(sourceName: string, extension: string): string {
+  return `${sourceName.replace(/\.docx$/i, "")}.${extension}`;
+}
+
+function saveExported(
+  work: Promise<Blob>,
+  outName: string,
+  onError: (why: string) => void,
+): void {
+  void work.then(
+    (blob) => {
+      downloadBlob(blob, outName);
+    },
+    (err: unknown) => {
+      onError(err instanceof Error ? err.message : String(err));
+    },
+  );
 }
 
 export type DocsProviderProps = {
@@ -497,8 +516,42 @@ export function DocsProvider({
           }
           return;
         case "download":
+        case "export-docx":
           if (file) {
-            downloadFile(file);
+            downloadBlob(new Blob([file.bytes]), file.name);
+          }
+          return;
+        case "export-pdf":
+          if (element && file) {
+            saveExported(
+              element.exportPdf(),
+              exportFilename(file.name, "pdf"),
+              (problem) => {
+                setDialog({ problem });
+              },
+            );
+          }
+          return;
+        case "export-text":
+          if (element && file) {
+            saveExported(
+              element.exportText(),
+              exportFilename(file.name, "txt"),
+              (problem) => {
+                setDialog({ problem });
+              },
+            );
+          }
+          return;
+        case "export-markdown":
+          if (element && file) {
+            saveExported(
+              element.exportMarkdown(),
+              exportFilename(file.name, "md"),
+              (problem) => {
+                setDialog({ problem });
+              },
+            );
           }
           return;
         case "close":

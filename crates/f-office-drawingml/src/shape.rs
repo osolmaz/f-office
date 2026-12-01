@@ -403,8 +403,9 @@ pub struct ShapeLook {
     /// this shape's top-left corner.
     fill_gradient_frame: Option<Edges<Length>>,
     line: Option<Stroke>,
-    /// The width of a line that the shape gives without a fill (`a:ln` with `a:noFill`).
-    blank_line: Option<Length>,
+    /// The width of a line that the shape gives without a fill (`a:ln` with `a:noFill`), from
+    /// its own `w` attribute or its `a:lnRef` theme line style.
+    blank_line: Option<Width>,
     /// Whether the shape is mirrored across and down (`flipH`, `flipV`).
     flip: [bool; 2],
     /// The clockwise rotation, in 60,000ths of a degree.
@@ -501,7 +502,8 @@ impl ShapeLook {
         let blank_line = whole
             .and_then(|w| doc.child(w, A, "ln"))
             .filter(|ln| doc.child(*ln, A, "noFill").is_some())
-            .and_then(|ln| emus_of(doc, ln, "w", warnings));
+            .and_then(|ln| emus_of(doc, ln, "w", warnings))
+            .map(Width::Exact);
         Self {
             compound,
             fill,
@@ -586,7 +588,15 @@ impl ShapeLook {
             blank_line: props
                 .and_then(|p| doc.child(p, A, "ln"))
                 .filter(|ln| doc.child(*ln, A, "noFill").is_some())
-                .and_then(|ln| emus_of(doc, ln, "w", warnings)),
+                .and_then(|ln| {
+                    emus_of(doc, ln, "w", warnings)
+                        .map(Width::Exact)
+                        .or_else(|| {
+                            line_reference
+                                .filter(|(index, _)| *index > 0)
+                                .map(|(index, _)| Width::Style(index))
+                        })
+                }),
             flip,
             rotation,
             styles: [fill_style, line_style, dash_style, ends_style, effect_style],
@@ -637,12 +647,16 @@ impl ShapeLook {
     }
 
     /// The width of the line that a text box keeps its text inside of: the drawn line, or a
-    /// line without a fill that the shape gives a width.
+    /// line without a fill whose width comes from its own `w` attribute or from the shape's
+    /// `a:lnRef` theme line style.
     #[must_use]
     pub fn inset_line_width(&self, theme: &ShapeTheme) -> Option<Length> {
         self.line(theme)
             .map(|(_, _, width)| width)
-            .or(self.blank_line)
+            .or_else(|| match self.blank_line? {
+                Width::Exact(width) => Some(width),
+                Width::Style(index) => theme.line_width(index),
+            })
     }
 
     /// The whole quarter turns of the shape's rotation, clockwise from 0 to 3, or `None` for

@@ -191,6 +191,18 @@ export class FOfficeDocsElement extends FOfficeViewer {
     return new Blob([bytes], { type: "application/pdf" });
   }
 
+  /** Exports the currently open document as a UTF-8 plain-text `Blob`. */
+  async exportText(): Promise<Blob> {
+    const text = await this.text();
+    return new Blob([text], { type: "text/plain;charset=utf-8" });
+  }
+
+  /** Exports the currently open document as a UTF-8 Markdown `Blob`. */
+  async exportMarkdown(): Promise<Blob> {
+    const md = await this.markdown();
+    return new Blob([md], { type: "text/markdown;charset=utf-8" });
+  }
+
   async #loadFromUrl(url: string): Promise<void> {
     this.#loadAbort?.abort();
     const controller = new AbortController();

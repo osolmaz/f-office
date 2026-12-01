@@ -54,6 +54,10 @@ impl SegmentRule for FromRestart {
     fn after_gap(&self, _: Option<Segment>) -> Option<Segment> {
         None
     }
+
+    fn continues_after_inline_object(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -247,5 +251,36 @@ mod tests {
         assert_eq!(after.first(), Some(&(501 * dot)));
         assert_eq!(after.last(), Some(&(1_519 * dot)));
         assert_ne!(line(false), after);
+    }
+
+    #[test]
+    fn inline_object_keeps_segment_and_anchor_shifted_by_width() {
+        let device = device();
+        let obj = device.dots(90);
+        let adv = Length::from_units(139_000); // ~45.60 dots
+        let mut edge = EdgeSteps::default();
+        let mut x = device.dots(600);
+        let step_restarts = |edge: &mut EdgeSteps, x: &mut Length, count: usize| -> usize {
+            (0..count)
+                .filter(|_| {
+                    edge.place(&device, NUMBERS_AT_600_DPI, *x, adv);
+                    *x += adv;
+                    edge.take_start_place().is_some()
+                })
+                .count()
+        };
+        assert_eq!(step_restarts(&mut edge, &mut x, 3), 1); // first glyph starts segment
+        // Step across a 90-dot inline object without resetting segment or anchor.
+        edge.after_inline_object(&device, obj);
+        x += obj;
+        let after = edge.place(&device, NUMBERS_AT_600_DPI, x, adv);
+        x += adv;
+        // Exact text width is 3 * 139,000 = 417,000 half-EMUs (~136.81 dots) -> rounds to 137 dots,
+        // plus 90 whole dots = 600 + 227 = 827 dots (where stepping from 3*46=138 would give 828).
+        assert_eq!(after, device.dots(827));
+        // Segment continues counting text width (excluding the 90-dot object): 1024-dot restart
+        // happens only once text advances alone reach 1024 dots (~23 glyphs), not after 21 glyphs.
+        assert_eq!(step_restarts(&mut edge, &mut x, 17), 0);
+        assert_eq!(step_restarts(&mut edge, &mut x, 3), 1);
     }
 }

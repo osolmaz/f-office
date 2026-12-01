@@ -4032,8 +4032,63 @@ fn gives_each_character_its_font_side() {
         ('a', complex, Open),
     ];
     for (ch, (all_complex, hint), side) in cases {
-        let found = font_side(ch, all_complex, hint, |_| true);
+        let found = font_side(ch, all_complex, hint, false, |_| true);
         assert_eq!(found, side, "{ch:?} {all_complex} {hint:?}");
+    }
+}
+
+/// When a run's ASCII and High ANSI font slots differ, ASCII characters (including spaces) take
+/// `Other` while High ANSI characters (including hinted Latin characters that stay outside the
+/// East Asian font) take `HighAnsi`.
+#[test]
+fn separates_ascii_and_high_ansi_sides_when_latin_slots_differ() {
+    use super::FontSide::{EastAsian, HighAnsi, Open, Other};
+    use super::script::{HintLanguage, HintedLatin};
+    use super::{ascii_hansi_differ, font_side};
+    use crate::props::{FontRef, RunProps};
+
+    let slot_cases = [
+        (None, None, false),
+        (Some(FontRef::Name("Times New Roman".into())), None, false),
+        (Some(FontRef::Name("Calibri".into())), None, true),
+        (
+            Some(FontRef::Name("Calibri".into())),
+            Some(FontRef::Name("calibri".into())),
+            false,
+        ),
+        (
+            Some(FontRef::Name("Calibri".into())),
+            Some(FontRef::MinorLatin),
+            true,
+        ),
+        (Some(FontRef::MinorLatin), Some(FontRef::MinorLatin), false),
+        (Some(FontRef::MinorLatin), Some(FontRef::MajorLatin), true),
+    ];
+    for (font_ascii, font_hansi, expected) in slot_cases {
+        let props = RunProps {
+            font_ascii,
+            font_hansi,
+            ..RunProps::default()
+        };
+        assert_eq!(ascii_hansi_differ(&props), expected);
+    }
+
+    let hint_other = Some(HintedLatin::ByLanguage(HintLanguage::Other));
+    let hint_zh = Some(HintedLatin::ByLanguage(HintLanguage::Chinese));
+    let char_cases = [
+        ('a', false, None, Other),
+        (' ', false, None, Other),
+        ('\u{2019}', false, None, HighAnsi),
+        ('\u{00E9}', false, None, HighAnsi),
+        ('\u{4E00}', false, None, EastAsian),
+        ('\u{0628}', false, None, Open),
+        (' ', true, None, Open),
+        ('\u{00E9}', false, hint_other, HighAnsi),
+        ('\u{00E9}', false, hint_zh, EastAsian),
+        ('\u{2019}', false, hint_other, EastAsian),
+    ];
+    for (ch, all_complex, hint, expected) in char_cases {
+        assert_eq!(font_side(ch, all_complex, hint, true, |_| true), expected);
     }
 }
 
@@ -4076,7 +4131,7 @@ fn gives_hinted_latin_characters_the_side_of_their_language() {
         for (language, side) in [chinese, set, other].into_iter().zip(sides) {
             let hint = Some(HintedLatin::ByLanguage(language));
             assert_eq!(
-                font_side(ch, false, hint, |_| true),
+                font_side(ch, false, hint, false, |_| true),
                 side,
                 "{ch:?} {language:?}"
             );
@@ -4086,13 +4141,13 @@ fn gives_hinted_latin_characters_the_side_of_their_language() {
     // the side whose face is asked.
     let hint = Some(HintedLatin::ByLanguage(chinese));
     let mut asked = None;
-    let side = font_side('\u{00E9}', false, hint, |side| {
+    let side = font_side('\u{00E9}', false, hint, false, |side| {
         asked = Some(side);
         false
     });
     assert_eq!((side, asked), (Open, Some(EastAsian)));
     // A character that the hint does not read never asks for a face.
-    let side = font_side('\u{00A7}', false, hint, |_| false);
+    let side = font_side('\u{00A7}', false, hint, false, |_| false);
     assert_eq!(side, EastAsian);
 }
 
@@ -4172,7 +4227,7 @@ fn asks_the_face_of_the_side_for_a_hinted_letter() {
         font_hansi: Some(FontRef::Name("Latin".into())),
         font_east_asia: Some(Box::new(FontRef::Name("East".into()))),
         east_asian_hint: Some(true),
-        east_asian_script: Some(script),
+        east_asian_language: Some(crate::props::EastAsianLanguage::Script(script)),
         ..RunProps::default()
     };
     let sides = |fonts: &Lacking, script, variant| {
@@ -4676,8 +4731,9 @@ fn the_exact_edge_check_cuts_each_advance_to_whole_parts_of_a_point() {
     );
 }
 
-/// The fonts of [`Joining`] whose en space is 500 units wide and its en dash 498, and whose em
-/// space is 1,000 and its em dash 900; every other glyph is 100.
+/// The fonts of [`Joining`] whose en space is 500 units wide and its en dash 498, whose em space
+/// is 1,000 and its em dash 900, and whose no-break space is 480 and its plain space 440; every
+/// other glyph is 100.
 struct Dashes;
 
 impl crate::Fonts for Dashes {
@@ -4691,6 +4747,8 @@ impl crate::Fonts for Dashes {
 
     fn advance(&self, _font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
         Some(match char::from_u32(glyph) {
+            Some(' ') => 440,
+            Some('\u{00A0}') => 480,
             Some('\u{2002}') => 500,
             Some('\u{2013}') => 498,
             Some('\u{2003}') => 1_000,
@@ -4730,6 +4788,31 @@ fn lays_out_en_and_em_spaces_with_their_dashes_widths_where_the_target_does() {
     assert_eq!(dashes[2], dashes[3]);
     assert_eq!(dashes[0].1, Length::ZERO);
     assert_eq!(&dashes[1..2], &own[1..2]);
+}
+
+#[test]
+fn lays_out_no_break_space_with_plain_space_width_where_the_target_does() {
+    use crate::quirks::FixedSpaceWidths;
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let measured = |widths: FixedSpaceWidths| {
+        let settings = super::ShaperSettings::base_with(|p| p.with_variant(widths));
+        let mut shaper = super::Shaper::new(&Dashes, &theme, &table, &settings);
+        let mut glyphs = Vec::new();
+        shaper.measure(&RunProps::default(), "\u{00A0} ", &mut glyphs);
+        glyphs
+            .iter()
+            .map(|g| (g.ch, g.advance, g.kerning))
+            .collect::<Vec<_>>()
+    };
+    let own = measured(FixedSpaceWidths::OwnGlyphs);
+    let dashes = measured(FixedSpaceWidths::DashWidths);
+    assert_ne!(own[0].1, own[1].1);
+    assert_eq!(dashes[0].0, '\u{00A0}');
+    assert_eq!(dashes[0].1, dashes[1].1);
+    assert_eq!(dashes[0].2, Length::ZERO);
 }
 
 #[test]

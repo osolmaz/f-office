@@ -204,29 +204,61 @@ const fn letter_for_chinese(ch: char) -> bool {
 }
 
 /// The font side of a character of a run that has complex formatting when `all_complex`, with
-/// the East Asian hint when `hint` is some: the East Asian side for a character of the class of
-/// the East Asian font; without the hint, the other side for every other character; with the
-/// hint, the other side for an ASCII character and the East Asian side for the middle dot, the
-/// section sign and every character outside Latin-1 but the Latin letters and Greek Extended.
-/// A space and a complex script character are open. With the hint, the other characters of
-/// Latin-1, the Latin letters outside it and Greek Extended ([`open_with_hint`]) take the side
-/// that `hint` gives them, and stay open where `has_glyph` says that the face of that side has
-/// no glyph for them: Word then draws them in another face.
+/// the East Asian hint when `hint` is some, and with distinct ASCII and High ANSI font slots
+/// when `ascii_hansi_differ` is true: the East Asian side for a character of the class of the
+/// East Asian font; without the hint, `Other` for ASCII and `HighAnsi` (when
+/// `ascii_hansi_differ`) or `Other` otherwise; with the hint, `Other` for ASCII and the East
+/// Asian side for the middle dot, the section sign and every character outside Latin-1 but the
+/// Latin letters and Greek Extended. A space is `Other` when `ascii_hansi_differ` (so transitions
+/// between High ANSI and ASCII spaces start a text object) and `Open` otherwise. A complex script
+/// character is `Open`. With the hint, the other characters of Latin-1, the Latin letters outside
+/// it and Greek Extended ([`open_with_hint`]) take the side that `hint` gives them (with
+/// non-East-Asian characters taking `HighAnsi` when `ascii_hansi_differ`), and stay open where
+/// `has_glyph` says that the face of that side has no glyph for them: Word then draws them in
+/// another face.
 pub(super) fn font_side(
     ch: char,
     all_complex: bool,
     hint: Option<HintedLatin>,
+    ascii_hansi_differ: bool,
     has_glyph: impl FnOnce(FontSide) -> bool,
 ) -> FontSide {
-    if ch == ' ' || all_complex || complex_script(ch) {
+    if all_complex || complex_script(ch) {
         return FontSide::Open;
+    }
+    if ch == ' ' {
+        return if ascii_hansi_differ {
+            FontSide::Other
+        } else {
+            FontSide::Open
+        };
     }
     if CharacterClass::EastAsianFont.contains(ch) {
         return FontSide::EastAsian;
     }
-    let Some(hint) = hint else {
-        return FontSide::Other;
+    let non_ascii = if ascii_hansi_differ {
+        FontSide::HighAnsi
+    } else {
+        FontSide::Other
     };
+    let Some(hint) = hint else {
+        return if ch.is_ascii() {
+            FontSide::Other
+        } else {
+            non_ascii
+        };
+    };
+    hinted_font_side(ch, hint, non_ascii, has_glyph)
+}
+
+/// The font side of a non-space, non-complex, non-East-Asian character in a run with the East
+/// Asian hint, where `non_ascii` is the side taken by characters assigned to the High ANSI slot.
+fn hinted_font_side(
+    ch: char,
+    hint: HintedLatin,
+    non_ascii: FontSide,
+    has_glyph: impl FnOnce(FontSide) -> bool,
+) -> FontSide {
     if ch.is_ascii() {
         FontSide::Other
     } else if matches!(ch, '\u{00A7}' | '\u{00B7}') {
@@ -235,7 +267,10 @@ pub(super) fn font_side(
         match hint {
             HintedLatin::Open => FontSide::Open,
             HintedLatin::ByLanguage(language) => {
-                let side = language.side(ch);
+                let side = match language.side(ch) {
+                    FontSide::Other => non_ascii,
+                    other => other,
+                };
                 if has_glyph(side) {
                     side
                 } else {

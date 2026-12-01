@@ -66,6 +66,7 @@ impl Layout<'_> {
                 self.balanced_blocks(part);
             } else {
                 self.blocks(part);
+                self.section_top = super::columns::SectionTop::Placed;
                 if continuous && matches!(blocks.get(end), Some(Block::Paragraph(_))) {
                     self.hidden_section_end(part);
                 }
@@ -105,6 +106,7 @@ impl Layout<'_> {
                 self.adopt(index);
                 self.move_to_body_top(self.output.pages.len());
                 self.column_top = self.y;
+                self.section_top = super::columns::SectionTop::Placed;
                 return;
             }
             // The margins, columns, and line numbering change at once; the page size and the
@@ -114,6 +116,11 @@ impl Layout<'_> {
                 self.section.columns = next.columns;
                 self.adopt_continuous_line_numbers(&next);
                 self.set_columns();
+                self.section_top = if self.columns.len() > 1 {
+                    super::columns::SectionTop::Pending
+                } else {
+                    super::columns::SectionTop::Placed
+                };
             }
             self.pending = Some(index);
             return;
@@ -155,6 +162,7 @@ impl Layout<'_> {
         }
         self.move_to_body_top(self.output.pages.len());
         self.column_top = self.y;
+        self.section_top = super::columns::SectionTop::Placed;
     }
 
     /// Updates line numbering when a continuous section begins mid-page: enables or disables line

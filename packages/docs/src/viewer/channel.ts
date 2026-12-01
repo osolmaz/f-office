@@ -10,13 +10,13 @@ export type WorkerLike = {
 /** A message of the worker that answers an ask. */
 export type Answer = Extract<
   FromWorker,
-  { kind: "ready" | "needs" | "opened" | "closed" | "pdf" }
+  { kind: "ready" | "needs" | "opened" | "closed" | "pdf" | "text" | "markdown" }
 >;
 
 /** A message to the worker that carries a correlation request ID. */
 export type AskMessage = Extract<
   ToWorker,
-  { kind: "init" | "needs" | "open" | "close" | "pdf" }
+  { kind: "init" | "needs" | "open" | "close" | "pdf" | "text" | "markdown" }
 >;
 
 const ANSWER_KINDS: ReadonlySet<FromWorker["kind"]> = new Set<Answer["kind"]>([
@@ -25,6 +25,8 @@ const ANSWER_KINDS: ReadonlySet<FromWorker["kind"]> = new Set<Answer["kind"]>([
   "opened",
   "closed",
   "pdf",
+  "text",
+  "markdown",
 ]);
 
 /** Whether `message` answers an ask. */

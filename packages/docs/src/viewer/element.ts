@@ -333,20 +333,40 @@ export class FOfficeViewer extends BaseElement {
     });
   }
 
+  async #askStatus<K extends "pdf" | "text" | "markdown">(
+    kind: K,
+    label: string,
+  ): Promise<Extract<FromWorker, { kind: K }>> {
+    this.#controls.status.textContent = label;
+    try {
+      const answer = await this.#channel.ask(kind, { kind });
+      this.#controls.status.textContent = "";
+      return answer as Extract<FromWorker, { kind: K }>;
+    } catch (error) {
+      this.#fail(reason(error));
+      throw error;
+    }
+  }
+
   /**
    * Writes the open document's pages as F-Office's PDF, each page one PDF page of the same size
    * with the fonts that the viewer draws with, for printing. Resolves with the file's bytes.
    */
   async pdf(): Promise<ArrayBuffer> {
-    this.#controls.status.textContent = "Preparing the pages…";
-    try {
-      const answer = await this.#channel.ask("pdf", { kind: "pdf" });
-      this.#controls.status.textContent = "";
-      return answer.kind === "pdf" ? answer.bytes : new ArrayBuffer(0);
-    } catch (error) {
-      this.#fail(reason(error));
-      throw error;
-    }
+    const answer = await this.#askStatus("pdf", "Preparing the pages…");
+    return answer.kind === "pdf" ? answer.bytes : new ArrayBuffer(0);
+  }
+
+  /** Exports the open document's body text as UTF-8 plain text. */
+  async text(): Promise<string> {
+    const answer = await this.#askStatus("text", "Exporting plain text…");
+    return answer.kind === "text" ? answer.text : "";
+  }
+
+  /** Exports the open document's body text as UTF-8 Markdown. */
+  async markdown(): Promise<string> {
+    const answer = await this.#askStatus("markdown", "Exporting Markdown…");
+    return answer.kind === "markdown" ? answer.markdown : "";
   }
 
   /** Scrolls to a page, counted from 0. */

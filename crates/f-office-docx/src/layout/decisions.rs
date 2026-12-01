@@ -111,10 +111,12 @@ pub(in crate::layout) fn cell_text_room(quirks: &Quirks, cell: &CellParts) -> Ce
     let (left, right, gap) = match cell.gaps {
         Some(gaps) => {
             // quirk: SpacedCellText::InsideLines (src/quirks.rs)
-            let text = quirks.spaced_cell_text;
+            let (left_room, total_lines) = quirks
+                .spaced_cell_text
+                .side_rooms((left_line, right_line), gaps.spacing);
             (
-                cell.left + gaps.left + text.side_room(left_line, gaps.spacing),
-                cell.right - gaps.right - text.side_room(right_line, gaps.spacing),
+                cell.left + gaps.left + left_room,
+                cell.right - gaps.right - (total_lines - left_room),
                 left_margin,
             )
         }
@@ -173,17 +175,37 @@ pub(in crate::layout) fn cell_frame(quirks: &Quirks, in_cell: bool, props: &mut 
     }
 }
 
-/// The face of a paragraph mark whose properties use complex formatting
-/// (`complex_formatting`) or not, which `face` gives as the complex script face (`true`) or the
-/// face of ASCII text (`false`): the complex script face of a mark with complex formatting under
-/// `MarkFace::ComplexFormatting`, and the face of ASCII text otherwise.
+/// Which face a paragraph mark or manual line break takes under [`mark_face`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layout) enum MarkFaceKind {
+    /// The ASCII font at `w:sz`.
+    Ascii,
+    /// The ASCII font at `w:szCs` (or the default size when `w:szCs` is absent), for a mark or
+    /// manual line break in a right-to-left (`w:bidi`) paragraph without `w:rtl` or `w:cs`.
+    ComplexSize,
+    /// The complex script font at `w:szCs`, for properties with `w:rtl` or `w:cs`.
+    Complex,
+}
+
+/// The face of a paragraph mark or manual line break whose properties use complex formatting
+/// (`complex_formatting`) or lie in a right-to-left (`w:bidi`) paragraph (`bidi`), passed to
+/// `face` as a [`MarkFaceKind`]: under `MarkFace::ComplexFormatting`, the complex script face when
+/// `w:rtl` or `w:cs` is set, the ASCII font at `w:szCs` when `w:bidi` is set without `w:rtl` or
+/// `w:cs`, and the ASCII face otherwise; always the ASCII face under `MarkFace::Ascii`.
 pub(in crate::layout) fn mark_face<T>(
     quirks: &Quirks,
     complex_formatting: bool,
-    face: impl FnOnce(bool) -> T,
+    bidi: bool,
+    face: impl FnOnce(MarkFaceKind) -> T,
 ) -> T {
     // quirk: MarkFace::ComplexFormatting (src/quirks.rs)
-    face(complex_formatting && quirks.mark_face == MarkFace::ComplexFormatting)
+    let enabled = quirks.mark_face == MarkFace::ComplexFormatting;
+    let kind = match (enabled && complex_formatting, enabled && bidi) {
+        (true, _) => MarkFaceKind::Complex,
+        (false, true) => MarkFaceKind::ComplexSize,
+        (false, false) => MarkFaceKind::Ascii,
+    };
+    face(kind)
 }
 
 /// Whether the content `content` between joined texts starts a text object of the writer at
@@ -1468,9 +1490,9 @@ pub(in crate::layout) fn box_last_line_drop(
     }
 }
 
-/// How far inside the left edge of a DrawingML text box its text keeps its left inset, from
-/// `half_outline`, the exact half of the outline's width: that half cut to whole twips under
-/// `BoxOutlineLeft::WholeTwipsHalf`.
+/// How far inside the left and right edges of a DrawingML text box its text keeps its side
+/// insets, from `half_outline`, the exact half of the outline's width: that half cut to whole
+/// twips under `BoxOutlineLeft::WholeTwipsHalf`.
 pub(in crate::layout) fn box_outline_left(quirks: &Quirks, half_outline: Length) -> Length {
     match quirks.box_outline_left {
         // quirk: BoxOutlineLeft::WholeTwipsHalf (src/quirks.rs)

@@ -186,6 +186,16 @@ export class FOfficeDocs {
     return this.#element.exportPdf();
   }
 
+  /** Exports the open document as a UTF-8 plain-text `Blob`. */
+  exportText(): Promise<Blob> {
+    return this.#element.exportText();
+  }
+
+  /** Exports the open document as a UTF-8 Markdown `Blob`. */
+  exportMarkdown(): Promise<Blob> {
+    return this.#element.exportMarkdown();
+  }
+
   /** Detaches the `<f-office-docs>` element and terminates its worker. */
   destroy(): Promise<void> {
     if (this.#destroyed) return Promise.resolve();

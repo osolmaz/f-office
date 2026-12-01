@@ -1154,6 +1154,32 @@ fn leaves_out_the_space_before_at_the_top_of_a_column_at_the_page_top_where_the_
     assert_eq!(column_top(Stays, true), (below_a, below_d));
 }
 
+#[test]
+fn starts_unbalanced_continuous_columns_level_below_preceding_space_after() {
+    let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+    let s1 = format!(
+        r#"<w:p><w:pPr><w:spacing w:after="240"/><w:sectPr>{page}</w:sectPr></w:pPr><w:r><w:t>T</w:t></w:r></w:p>"#
+    );
+    let col2 = r#"<w:p><w:r><w:br w:type="column"/><w:t>D</w:t></w:r></w:p>"#;
+    let s2 = format!(
+        r#"<w:sectPr><w:type w:val="continuous"/>{page}<w:cols w:num="2" w:space="720"/></w:sectPr>"#
+    );
+
+    // First block is a table: column 2 starts level with the table below S1's space_after.
+    let tbl = testing::table("", &[4000], &[("", &[&p("A")])]);
+    let list_tbl = lay_out(&(s1.clone() + &tbl + col2 + &s2), NORMAL, None);
+    let (a, d) = (find(&list_tbl, 'A'), find(&list_tbl, 'D'));
+    assert!(d.1 > a.1 && d.2 == a.2, "table: a={a:?} d={d:?}");
+
+    // First block is a paragraph with before > after: column 2 starts below S1's after, while
+    // column 1 also takes the excess before - after.
+    let p_a = r#"<w:p><w:pPr><w:spacing w:before="360"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#;
+    let list_p = lay_out(&(s1 + p_a + col2 + &s2), NORMAL, None);
+    let (pa, pd) = (find(&list_p, 'A'), find(&list_p, 'D'));
+    assert!(pd.1 > pa.1 && pa.2 > pd.2, "para: pa={pa:?} pd={pd:?}");
+    assert_eq!(pd.2, a.2, "col 2 top matches after-only baseline");
+}
+
 /// The page and the baseline in dots of "A", which has 12 pt before it, after a table whose
 /// rows all went, in a document of the mode `mode` on a target with the variant `top`. The
 /// table stands at a section's top after "T" (`start` "section"), after a page break ("break"),
@@ -4298,7 +4324,7 @@ fn a_line_at_a_wrap_edge_takes_the_dot_of_the_edge_on_a_target_that_counts_from_
         text: None,
     };
     let body = format!(
-        r#"<w:p><w:r>{}</w:r><w:r><w:t>W</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="1440"/></w:pPr><w:r><w:t>K</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1208" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#,
+        r#"<w:p><w:pPr><w:spacing w:after="1440"/></w:pPr><w:r>{}</w:r><w:r><w:t>W</w:t></w:r></w:p><w:p><w:r><w:t>K</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1208" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#,
         shape.drawing()
     );
     let dots = |variant: WrapEdgeDot, ch| {
@@ -4615,4 +4641,254 @@ fn leading_spaces_and_first_of_two_tabs_stay_beside_narrow_wrap() {
         tx >= Length::from_points(107).unwrap().units()
             && tx <= Length::from_points(109).unwrap().units()
     );
+}
+
+fn wrap_anchor_with(x_pt: i64, width_pt: i64, height_pt: i64, wrap: &str) -> String {
+    const EMU_PER_PT: i64 = 12_700;
+    let shape = AnchoredShape {
+        across: ("column", x_pt * EMU_PER_PT),
+        down: ("paragraph", 0),
+        size: (width_pt * EMU_PER_PT, height_pt * EMU_PER_PT),
+        wrap,
+        outline: None,
+        text: None,
+    };
+    format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr><w:r>{}</w:r></w:p>"#,
+        shape.drawing()
+    )
+}
+
+fn inline_rect_run(width_pt: i64, height_pt: i64) -> String {
+    use crate::ns::{A, WP, WPS};
+    const EMU_PER_PT: i64 = 12_700;
+    let (cx, cy) = (width_pt * EMU_PER_PT, height_pt * EMU_PER_PT);
+    format!(
+        r#"<w:r><w:drawing><wp:inline xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="9" name="In"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="{A}"><a:graphicData uri="{WPS}"><wps:wsp xmlns:wps="{WPS}"><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="cccccc"/></a:solidFill></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+    )
+}
+
+fn wide_word_beside_wrap(
+    x_pt: i64,
+    width_pt: i64,
+    height_pt: i64,
+    wrap: &str,
+    compat: u32,
+) -> (i64, i64) {
+    use crate::quirks::BlockedLines;
+    let long_word = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="72"/><w:szCs w:val="72"/></w:rPr><w:t>{}</w:t></w:r></w:p><w:p><w:r><w:t>E</w:t></w:r></w:p>"#,
+        "W".repeat(16)
+    );
+    let body = format!(
+        "{}{long_word}{LETTER_ONE_INCH_SECT}",
+        wrap_anchor_with(x_pt, width_pt, height_pt, wrap)
+    );
+    let pass = testing::pass_with(
+        &body,
+        ("", Some(compat)),
+        None,
+        Numbering::default(),
+        testing::on_base_with(|p| p.with_variant(BlockedLines::LineSteps)),
+    );
+    let (_, x, y) = find(&pass.list, 'W');
+    (x, y * DOT)
+}
+
+#[test]
+fn wrap_square_multi_piece_wide_word_overflow_follows_compat_mode() {
+    let pt = |n: i64| Length::from_points(n).unwrap().units();
+    // Centered 200x20 pt box (two 134 pt pieces): mode 15 drops to box bottom (~92 pt),
+    // mode 12 steps down by one line height (~41 pt), and a 60 pt box in mode 12 takes two steps.
+    let (w15_x, w15_y) = wide_word_beside_wrap(134, 200, 20, testing::SQUARE_WRAP, 15);
+    let (w12_x, w12_y) = wide_word_beside_wrap(134, 200, 20, testing::SQUARE_WRAP, 12);
+    let (_, tall_y) = wide_word_beside_wrap(134, 200, 60, testing::SQUARE_WRAP, 12);
+    assert!(w15_x < pt(75) && w12_x < pt(75));
+    assert!(w15_y > pt(85) && w15_y < pt(140));
+    assert!(w12_y > w15_y + pt(10));
+    assert!(tall_y > w12_y + pt(30));
+}
+
+#[test]
+fn wrap_square_single_piece_wide_word_overflow_follows_wrap_kind_and_mode() {
+    let pt = |n: i64| Length::from_points(n).unwrap().units();
+    let tight_wrap = r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapTight>"#;
+    // Single-piece left box (138 pt right piece): mode 15 drops below, mode 12 splits beside
+    // wrapSquare, and mode 12 steps below rectangular wrapTight.
+    let (lm15_x, _) = wide_word_beside_wrap(0, 330, 33, testing::SQUARE_WRAP, 15);
+    let (lm12_x, _) = wide_word_beside_wrap(0, 330, 33, testing::SQUARE_WRAP, 12);
+    let (tm12_x, _) = wide_word_beside_wrap(0, 330, 33, tight_wrap, 12);
+    assert!(lm15_x < pt(75));
+    assert!(lm12_x > pt(390));
+    assert!(tm12_x < pt(75));
+}
+
+#[test]
+fn wrap_square_inline_object_overflow_follows_compat_mode() {
+    let pt = |n: i64| Length::from_points(n).unwrap().units();
+    let inline_para = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>{}</w:p><w:p><w:r><w:t>E</w:t></w:r></w:p>"#,
+        inline_rect_run(300, 140)
+    );
+    // Centered 200x33 pt box + 300x140 pt inline drawing:
+    // - Mode 15 drops the inline drawing below the box (E shifts down by ~33 pt).
+    // - Mode 12 keeps the inline drawing at the paragraph top (E stays ~33 pt higher).
+    let centered = format!(
+        "{}{inline_para}{LETTER_ONE_INCH_SECT}",
+        wrap_anchor_with(134, 200, 33, testing::SQUARE_WRAP)
+    );
+    let m15 = testing::pass_with(
+        &centered,
+        ("", Some(15)),
+        None,
+        Numbering::default(),
+        testing::on_base(),
+    );
+    let m12 = testing::pass_with(
+        &centered,
+        ("", Some(12)),
+        None,
+        Numbering::default(),
+        testing::on_base(),
+    );
+    let (_, _, e15) = find(&m15.list, 'E');
+    let (_, _, e12) = find(&m12.list, 'E');
+    assert!(
+        e15 * DOT > e12 * DOT + pt(25),
+        "mode 15 drops wide inline object below wrapSquare while mode 12 keeps it: e15={}, e12={}",
+        e15 * DOT,
+        e12 * DOT
+    );
+
+    // Full-width 468x33 pt box (no free pieces): even mode 12 drops the inline drawing below.
+    let fullwidth = format!(
+        "{}{inline_para}{LETTER_ONE_INCH_SECT}",
+        wrap_anchor_with(0, 468, 33, testing::SQUARE_WRAP)
+    );
+    let fw12 = testing::pass_with(
+        &fullwidth,
+        ("", Some(12)),
+        None,
+        Numbering::default(),
+        testing::on_base(),
+    );
+    let (_, _, efw) = find(&fw12.list, 'E');
+    assert!(
+        efw * DOT > e12 * DOT + pt(25),
+        "full-width box still drops inline object in mode 12: efw={}, e12={}",
+        efw * DOT,
+        e12 * DOT
+    );
+}
+
+#[test]
+fn bidi_paragraph_mark_and_break_take_complex_script_size() {
+    use crate::quirks::MarkFace;
+    let measure_gap = |middle: &str, mark_face| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>{middle}<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"#
+        );
+        let (device, mut quirks) = testing::on_base();
+        quirks.mark_face = mark_face;
+        let pass = testing::pass_with(
+            &body,
+            ("", Some(15)),
+            None,
+            Numbering::default(),
+            (device, quirks),
+        );
+        let (_, _, ya) = find(&pass.list, 'A');
+        let (_, _, yb) = find(&pass.list, 'B');
+        (yb - ya) * DOT
+    };
+    let ltr_empty = r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:rPr><w:sz w:val="24"/><w:szCs w:val="40"/></w:rPr></w:pPr></w:p>"#;
+    let bidi_empty = r#"<w:p><w:pPr><w:bidi/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:rPr><w:sz w:val="24"/><w:szCs w:val="40"/></w:rPr></w:pPr></w:p>"#;
+    let bidi_no_szcs = r#"<w:p><w:pPr><w:bidi/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:rPr><w:sz w:val="40"/></w:rPr></w:pPr></w:p>"#;
+    let bidi_break = r#"<w:p><w:pPr><w:bidi/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="40"/></w:rPr><w:br/></w:r></w:p>"#;
+    let ltr_break = r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="40"/></w:rPr><w:br/></w:r></w:p>"#;
+
+    let cf = MarkFace::ComplexFormatting;
+    let ascii = MarkFace::Ascii;
+    // Direct w:bidi without w:rtl/w:cs sizes the empty paragraph at w:szCs (20 pt > 12 pt).
+    assert!(measure_gap(bidi_empty, cf) > measure_gap(ltr_empty, cf));
+    // Absent w:szCs on a w:bidi empty paragraph falls back to default 10 pt, not w:sz (20 pt).
+    assert!(measure_gap(bidi_no_szcs, cf) < measure_gap(bidi_empty, cf));
+    // A manual line break in a w:bidi paragraph also takes its run's w:szCs.
+    assert!(measure_gap(bidi_break, cf) > measure_gap(ltr_break, cf));
+    // MarkFace::Ascii keeps the ASCII w:sz on every case.
+    assert_eq!(
+        measure_gap(bidi_empty, ascii),
+        measure_gap(ltr_empty, ascii)
+    );
+    assert_eq!(
+        measure_gap(bidi_break, ascii),
+        measure_gap(ltr_break, ascii)
+    );
+}
+
+fn wrap_in_gap_place(
+    mode: u32,
+    wrap: &str,
+    width_pt: i64,
+    pos_v_pt: i64,
+    (p1_after, p2_before): (i64, i64),
+    target_text: &str,
+) -> ((i64, i64), (i64, i64)) {
+    use crate::quirks::BlockedLines;
+    const EMU_PER_PT: i64 = 12_700;
+    let shape = AnchoredShape {
+        across: ("column", 0),
+        down: ("paragraph", pos_v_pt * EMU_PER_PT),
+        size: (width_pt * EMU_PER_PT, 2 * EMU_PER_PT),
+        wrap,
+        outline: None,
+        text: None,
+    };
+    let body = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="{p1_after}" w:line="280" w:lineRule="exact"/></w:pPr><w:r>{}</w:r><w:r><w:t>A</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="{p2_before}" w:after="0" w:line="280" w:lineRule="exact"/></w:pPr><w:r><w:t>{target_text}</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"#,
+        shape.drawing()
+    );
+    let pass = testing::pass_with(
+        &body,
+        ("", Some(mode)),
+        None,
+        Numbering::default(),
+        testing::on_base_with(|p| p.with_variant(BlockedLines::LineSteps)),
+    );
+    let (_, ax, ay) = find(&pass.list, 'A');
+    let first_ch = target_text.chars().next().unwrap();
+    let (_, tx, ty) = find(&pass.list, first_ch);
+    ((ax, ay * DOT), (tx, ty * DOT))
+}
+
+#[test]
+fn non_polygon_wraps_in_space_before_and_legacy_space_after() {
+    let pt = |n: i64| Length::from_points(n).unwrap().units();
+    let tb = "<wp:wrapTopAndBottom/>";
+    let sq = testing::SQUARE_WRAP;
+    let tight = r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapTight>"#;
+
+    // 1. wrapTopAndBottom & full-width wrapSquare inside own_space_before push Target down in modes 14 & 15;
+    //    narrow wrapSquare wraps horizontally; wrapTight ignores spaceBefore.
+    let (_, (_, tb14_y)) = wrap_in_gap_place(14, tb, 468, 18, (0, 240), "T");
+    let (_, (_, tb15_y)) = wrap_in_gap_place(15, tb, 468, 18, (0, 240), "T");
+    let (_, (_, sq15_y)) = wrap_in_gap_place(15, sq, 468, 18, (0, 240), "T");
+    let (_, (nsq_x, nsq_y)) = wrap_in_gap_place(15, sq, 144, 18, (0, 240), "T");
+    let (_, (tight_x, tight_y)) = wrap_in_gap_place(14, tight, 144, 18, (0, 240), "T");
+    let (_, (_, over_y)) = wrap_in_gap_place(15, sq, 360, 18, (0, 240), &"W".repeat(24));
+
+    assert_eq!((tb14_y, sq15_y, over_y), (tb15_y, tb15_y, tb15_y));
+    assert!(tb15_y > tight_y + pt(5));
+    assert!(nsq_x > tight_x + pt(140) && nsq_y == tight_y);
+
+    // 2. Partial collapse (after=4 pt, before=12 pt -> own_before=8 pt): band in P1's after is
+    //    ignored in mode 15, band in own_before shifts by own_before (8 pt).
+    let (_, (_, in_after_y)) = wrap_in_gap_place(15, tb, 468, 15, (80, 240), "T");
+    let (_, (_, in_own_y)) = wrap_in_gap_place(15, tb, 468, 20, (80, 240), "T");
+    assert!(in_after_y == tight_y && in_own_y > tight_y + pt(3) && in_own_y < tb15_y);
+
+    // 3. Space after (12 pt): mode 14 pushes Anchor below the band in its spaceAfter; mode 15 does not.
+    let ((_, a14_y), _) = wrap_in_gap_place(14, tb, 468, 18, (240, 0), "T");
+    let ((_, a15_y), _) = wrap_in_gap_place(15, tb, 468, 18, (240, 0), "T");
+    assert!(a14_y > a15_y + pt(18));
 }

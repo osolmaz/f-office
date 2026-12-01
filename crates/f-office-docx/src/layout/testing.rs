@@ -622,7 +622,12 @@ fn in_passes(
 /// drawings of the body the footnotes of their page from the pass before, until the drawings
 /// stay on their pages.
 pub(super) fn passes(body: &str) -> crate::layout::Pass {
-    let read = (body, (NORMAL, None), None);
+    passes_mode(body, None)
+}
+
+/// Lays out a body in passes under compatibility mode `mode` (`None` for the default mode 15).
+pub(super) fn passes_mode(body: &str, mode: Option<u32>) -> crate::layout::Pass {
+    let read = (body, (NORMAL, mode), None);
     let fonts = (&Fake as &dyn Fonts, ShaperSettings::base());
     in_passes(read, Numbering::default(), on_base(), fonts, |pass| {
         let first = pass(&EarlierPass::default());

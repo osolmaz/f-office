@@ -389,6 +389,22 @@ fn font_slot(props: &RunProps, ascii: bool) -> Option<&FontRef> {
     }
 }
 
+/// Whether the run's ASCII and High ANSI font slots differ at the slot/reference level: two
+/// explicit names match ASCII case-insensitively, an omitted slot matches the default
+/// [`LAST_RESORT`] (`Times New Roman`), and theme slots match only the same theme slot (not an
+/// explicit family name or another theme slot).
+fn ascii_hansi_differ(props: &RunProps) -> bool {
+    !match (props.font_ascii.as_ref(), props.font_hansi.as_ref()) {
+        (None, None) => true,
+        (Some(FontRef::Name(a)), Some(FontRef::Name(b))) => a.eq_ignore_ascii_case(b),
+        (Some(FontRef::Name(name)), None) | (None, Some(FontRef::Name(name))) => {
+            name.eq_ignore_ascii_case(LAST_RESORT.as_str())
+        }
+        (Some(a), Some(b)) => a == b,
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
 /// A stretch of characters of one shaped script in a run's text, by character index.
 struct Stretch {
     range: std::ops::Range<usize>,
@@ -1160,7 +1176,9 @@ impl<'a> Shaper<'a> {
             reflection: None,
             relief: None,
             kerned: kerned(props),
-            east_asian_script: props.east_asian_script.or(self.settings.east_asian_script),
+            east_asian_script: props
+                .east_asian_script()
+                .or(self.settings.east_asian_script),
             ligatures: self.settings.ligatures && props.ligatures.unwrap_or(false),
             scale: props.scale,
             border: if props.bordered.unwrap_or(false) {
@@ -1456,18 +1474,20 @@ impl<'a> Shaper<'a> {
         };
         let all_complex = props.uses_complex_formatting();
         let hint = self.hinted_latin(props);
+        let split_latin = ascii_hansi_differ(props);
         // The font of the run's East Asian face, found when a character first asks for it.
         let mut east_asian: Option<Option<FontId>> = None;
         for glyph in measured.iter_mut() {
             glyph.direction = direction;
+            glyph.east_asian_language = props.east_asian_language;
             let (ch, face) = (glyph.ch, glyph.face);
             let has_glyph = |side| match side {
                 FontSide::EastAsian => east_asian
                     .get_or_insert_with(|| self.east_asian_font(props))
                     .is_some_and(|font| self.fonts.glyph(font, ch).is_some()),
-                FontSide::Other | FontSide::Open => self.has_glyph(face, ch),
+                FontSide::HighAnsi | FontSide::Other | FontSide::Open => self.has_glyph(face, ch),
             };
-            glyph.side = font_side(ch, all_complex, hint, has_glyph);
+            glyph.side = font_side(ch, all_complex, hint, split_latin, has_glyph);
         }
         self.finish_math_spaces(props.math, measured);
         // Character spacing keeps the letters apart.
@@ -1695,6 +1715,7 @@ impl<'a> Shaper<'a> {
             place: TextPlace::default(),
             sizing: LineSizing::ByFace,
             punctuation_half: PunctuationHalf::Open,
+            east_asian_language: None,
         };
         let glyph_units = self.fonts.advance(f.font, shaped.glyph).unwrap_or(0);
         let advance =
@@ -2086,7 +2107,7 @@ impl<'a> Shaper<'a> {
             let charset = self
                 .asked_family(props.font_east_asia.as_deref(), props)
                 .and_then(|family| self.table.east_asian_charset(&FamilyName::new(family)));
-            HintLanguage::of(props.east_asian_script, charset)
+            HintLanguage::of(props.east_asian_script(), charset)
         }))
     }
 
@@ -2416,6 +2437,7 @@ impl<'a> Shaper<'a> {
             place: TextPlace::default(),
             sizing: LineSizing::ByFace,
             punctuation_half: PunctuationHalf::Open,
+            east_asian_language: None,
         })
     }
 
@@ -2745,7 +2767,7 @@ impl<'a> Shaper<'a> {
         let Some(slot) = defaults.font_east_asia.as_deref() else {
             return false;
         };
-        let Some(written) = self.theme_family(slot, defaults.east_asian_script) else {
+        let Some(written) = self.theme_family(slot, defaults.east_asian_script()) else {
             return !matches!(slot, FontRef::Name(_));
         };
         let family = FamilyName::new(written);
@@ -2760,7 +2782,7 @@ impl<'a> Shaper<'a> {
 
     /// The family that a run's font slot asks for, with a theme font resolved.
     fn asked_family<'s>(&'s self, slot: Option<&'s FontRef>, props: &RunProps) -> Option<&'s str> {
-        slot.and_then(|s| self.theme_family(s, props.east_asian_script))
+        slot.and_then(|s| self.theme_family(s, props.east_asian_script()))
     }
 
     /// The family that a font reference stands for, for text whose East Asian language has the

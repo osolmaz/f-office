@@ -27,16 +27,36 @@ use crate::layout::{FirstItem, Layout, decisions};
 /// The limit of a part that has none, as on the pages after a row with merged cells splits.
 pub(super) const NO_LIMIT: Length = Length::from_units(i64::MAX);
 
-/// Where the parts of a cell of a row that splits end and start: two limits and one top.
+/// Where the parts of a cell of a row that splits end and start across pages.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PartLimits {
-    /// The lowest bottom of a line that stays on this page.
+    /// The lowest bottom of a line that stays on this page (part 0).
     pub(super) limit: Length,
-    /// Where the content of the cell goes on on the next page.
+    /// Where the content of the cell goes on on the next column/page (part 1).
     pub(super) next_top: Length,
-    /// The lowest bottom of a line on a page after this one, the next page and the pages after
-    /// it alike. A line below it starts a new part of the cell, for the page after.
+    /// The lowest bottom of a line on the next column/page (part 1), or [`NO_LIMIT`].
     pub(super) later_limit: Length,
+    /// Constant offset added to each later page's top (`headers + top_border + cell_margin.top`),
+    /// or `None` when `next_top` is fixed.
+    pub(super) top_inset: Option<Length>,
+    /// Constant deduction subtracted from each later page's bottom (`foot_room + cell_margin.bottom`).
+    pub(super) bottom_inset: Length,
+    /// Part step of the enclosing split row when this fragment starts (`0` for a top-level split).
+    pub(super) base_step: usize,
+}
+
+impl PartLimits {
+    /// Creates fixed-bound limits (e.g. for a merged region or single-break probe).
+    const fn fixed(limit: Length, next_top: Length, later_limit: Length) -> Self {
+        Self {
+            limit,
+            next_top,
+            later_limit,
+            top_inset: None,
+            bottom_inset: Length::ZERO,
+            base_step: 0,
+        }
+    }
 }
 
 /// Where a cell of a row that splits stopped on this page, once a line went to the next page.
@@ -92,17 +112,13 @@ impl Fragment {
         }
     }
 
-    /// For a table in this cell: the lowest bottom of a row in the part of the cell that is
-    /// being filled, the top of the content in the next part, and the lowest bottom of a row
-    /// in the parts after it.
-    pub(super) const fn part_limits(&self) -> PartLimits {
-        PartLimits {
-            limit: if self.stop.is_none() {
-                self.limits.limit
-            } else {
-                self.limits.later_limit
-            },
-            ..self.limits
+    /// The part step currently being filled: `0` on the starting page, `1` on the next
+    /// column/page, `2` on the one after, and so on.
+    pub(super) const fn step(&self) -> usize {
+        if self.stop.is_none() {
+            0
+        } else {
+            self.parts.len() + 1
         }
     }
 
@@ -121,28 +137,25 @@ impl Fragment {
     /// Stops the cell on this page at `y`, where its content ends there: the page's items,
     /// which `items` hold with their border lines and cell clips, go aside, and `items`, empty
     /// again, fill the part for the next page, whose lines start at line record `records`.
-    /// Gives the top of the content in that part.
-    fn stop_here(&mut self, y: Length, items: &mut PageItems, records: usize) -> Length {
+    fn stop_here(&mut self, y: Length, items: &mut PageItems, records: usize) {
         self.stop = Some(Stop {
             y,
             items: items.count(),
         });
         std::mem::swap(items, &mut self.page_items);
         self.part_start = records;
-        self.limits.next_top
     }
 
     /// Ends the part for a later page that `items` hold, at its bottom `y` and before line
     /// record `records`, and starts the next part there, with `items` afresh: the parts on
-    /// later pages show uncut. Gives the top of the content in the next part.
-    fn end_later_part(&mut self, y: Length, items: &mut PageItems, records: usize) -> Length {
+    /// later pages show uncut.
+    fn end_later_part(&mut self, y: Length, items: &mut PageItems, records: usize) {
         self.parts.push(Part {
             items: std::mem::take(items).into_items(),
             records: self.part_start..records,
             bottom: y,
         });
         self.part_start = records;
-        self.limits.next_top
     }
 }
 
@@ -207,12 +220,11 @@ impl Layout<'_> {
         let headers = self.headers(shape, index);
         self.back_to_row_mark(&mark);
         let above = self.page_edges(index, merges).above;
-        let limit = self.body_end() - shape.split_foot_room(index);
-        let later = self.later_limit(shape, index, merges);
-        let later_above = self.later_above(shape, index);
+        let (row_limits, later_above) =
+            self.split_row_limits(shape, index, merges, next_top, headers);
+        let limit = row_limits.limit;
+        let next = row_limits.next_top;
         let next_above = later_above.unwrap_or(Above::Row);
-        let next =
-            next_top + headers + Shape::top_part(&Self::next_page_slots(shape, index, later_above));
         let (mut cells, ranges, mut carried, end) = {
             let here = shape.part_slots(index, above);
             let slots = &*here;
@@ -221,7 +233,7 @@ impl Layout<'_> {
             let trial = self.output.start_trial();
             let fills = self.part_fills();
             let (cells, ranges, carried) =
-                self.split_cells(slots, merges, (top + border, (limit, later), next));
+                self.split_cells(slots, merges, (top + border, row_limits));
             let splits = keeps_lines(&cells);
             self.output.end_trial(trial, splits);
             if !splits {
@@ -303,6 +315,32 @@ impl Layout<'_> {
         let end = self.part_outline(shape, (index, &next_slots), (top, end), part);
         self.move_to(end);
         true
+    }
+
+    /// Computes the per-page limits and continuation edge style for splitting row `index`.
+    fn split_row_limits(
+        &self,
+        shape: &Shape,
+        index: usize,
+        merges: &Merges,
+        next_top: Length,
+        headers: Length,
+    ) -> (PartLimits, Option<Above>) {
+        let foot_room = shape.split_foot_room(index);
+        let limit = self.body_end() - foot_room;
+        let later_limit = self.later_limit(shape, index, merges);
+        let later_above = self.later_above(shape, index);
+        let top_inset =
+            headers + Shape::top_part(&Self::next_page_slots(shape, index, later_above));
+        let limits = PartLimits {
+            limit,
+            next_top: next_top + top_inset,
+            later_limit,
+            top_inset: Some(top_inset),
+            bottom_inset: foot_room,
+            base_step: 0,
+        };
+        (limits, later_above)
     }
 
     /// The slots of row `index` for its continuation parts on pages after the first.
@@ -445,13 +483,78 @@ impl Layout<'_> {
         let limit = self.body_end() - shape.split_foot_room(index);
         let next = self.next_area_top() + border;
         // The test asks only about the first break, so the later pages have no limit.
-        let limits = (limit, NO_LIMIT);
-        let (cells, _, _) = self.split_cells(slots, merges, (top + border, limits, next));
+        let limits = PartLimits::fixed(limit, next, NO_LIMIT);
+        let (cells, _, _) = self.split_cells(slots, merges, (top + border, limits));
         self.rewind(&mark);
         keeps_lines(&cells)
     }
 
-    /// The lowest bottom of a line of a row's part on a page after the one where the row
+    /// `(page_index, same_page_column)` after advancing `step` columns/pages from the current
+    /// `(page, column_index)`.
+    fn area_after(&self, step: usize) -> (usize, bool) {
+        let ncols = self.columns.len().max(1);
+        let total = self.column_index + step;
+        let delta = total / ncols;
+        (self.output.pages.len() + delta, delta == 0)
+    }
+
+    /// Top of the column/page `step` advances after the current one.
+    fn area_top_at(&self, step: usize) -> Length {
+        let (page, same_page) = self.area_after(step);
+        if same_page {
+            self.column_top
+        } else {
+            self.page_top(page)
+        }
+    }
+
+    /// Bottom of the body area `step` advances after the current one.
+    fn area_bottom_at(&self, step: usize) -> Length {
+        let (page, same_page) = self.area_after(step);
+        if same_page {
+            self.page_bottom()
+        } else {
+            self.body_bottom_of(page)
+        }
+    }
+
+    /// Content top for part `step` (`step >= 1`) of a fragment with `limits`.
+    fn fragment_top_at(&self, limits: &PartLimits, step: usize) -> Length {
+        if step == 1 {
+            return limits.next_top;
+        }
+        match limits.top_inset {
+            Some(inset) => self.area_top_at(limits.base_step + step) + inset,
+            None => limits.next_top,
+        }
+    }
+
+    /// Lowest bottom of a line for part `step` of a fragment with `limits`.
+    fn fragment_limit_at(&self, limits: &PartLimits, step: usize) -> Length {
+        if step == 0 {
+            return limits.limit;
+        }
+        if limits.later_limit == NO_LIMIT {
+            return NO_LIMIT;
+        }
+        self.area_bottom_at(limits.base_step + step)
+            .saturating_sub(limits.bottom_inset)
+    }
+
+    /// Part limits for a nested table laid out inside the active part of `holder`.
+    pub(super) fn part_limits_of(&self, holder: &Fragment) -> PartLimits {
+        let step = holder.step();
+        PartLimits {
+            limit: self.fragment_limit_at(&holder.limits, step),
+            next_top: self.fragment_top_at(&holder.limits, step + 1),
+            later_limit: self.fragment_limit_at(&holder.limits, step + 1),
+            top_inset: holder.limits.top_inset,
+            bottom_inset: holder.limits.bottom_inset,
+            base_step: holder.limits.base_step + step,
+        }
+    }
+
+    /// The lowest bottom of a line of a row's part on the column/page after the one where the row
     /// splits. A row without merged cells goes on over as many pages as its content needs; a
     /// row with merged cells has no such limit, and its rest stays on the next page.
     fn later_limit(&self, shape: &Shape, index: usize, merges: &Merges) -> Length {
@@ -461,7 +564,7 @@ impl Layout<'_> {
         if joined {
             NO_LIMIT
         } else {
-            self.page_bottom() - shape.split_foot_room(index)
+            self.area_bottom_at(1) - shape.split_foot_room(index)
         }
     }
 
@@ -545,7 +648,7 @@ impl Layout<'_> {
         &mut self,
         slots: &[Slot],
         merges: &Merges,
-        (top, limits, next): (Length, (Length, Length), Length),
+        (top, limits): (Length, PartLimits),
     ) -> (Vec<SplitCell>, Vec<Range<usize>>, Vec<Item>) {
         let mut carried = Vec::new();
         let mut cells = Vec::new();
@@ -558,8 +661,8 @@ impl Layout<'_> {
                 .find(|open| slot.merged_above() && open.first == slot.first)
                 .filter(|open| open.carried.is_some());
             cells.push(match region {
-                Some(open) => region_part(slot, open, next, &mut carried),
-                None => self.split_cell(slot, (top, limits, next), &mut carried, false),
+                Some(open) => region_part(slot, open, limits.next_top, &mut carried),
+                None => self.split_cell(slot, (top, limits), &mut carried, false),
             });
             ranges.push(from..carried.len());
         }
@@ -586,15 +689,18 @@ impl Layout<'_> {
     pub(super) fn split_cell(
         &mut self,
         slot: &Slot,
-        (top, (limit, later), next): (Length, (Length, Length), Length),
+        (top, row_limits): (Length, PartLimits),
         carried: &mut Vec<Item>,
         moved_on: bool,
     ) -> SplitCell {
         let limits = PartLimits {
-            limit: limit - slot.margins.bottom,
-            next_top: next + slot.margins.top,
+            limit: row_limits.limit - slot.margins.bottom,
+            next_top: row_limits.next_top + slot.margins.top,
             // Only `NO_LIMIT` reaches the bound, and it stays there.
-            later_limit: later.saturating_sub(slot.margins.bottom),
+            later_limit: row_limits.later_limit.saturating_sub(slot.margins.bottom),
+            top_inset: row_limits.top_inset.map(|i| i + slot.margins.top),
+            bottom_inset: row_limits.bottom_inset + slot.margins.bottom,
+            base_step: row_limits.base_step,
         };
         let (first, drawn) = (self.items.len(), self.items.count());
         let (bottom, fragment) = self.fragment_content(slot, top, limits, moved_on);
@@ -620,7 +726,7 @@ impl Layout<'_> {
             }
             None => SplitCell {
                 end: bottom,
-                next_end: next + slot.margins.top + slot.margins.bottom,
+                next_end: row_limits.next_top + slot.margins.top + slot.margins.bottom,
                 keeps: true,
                 continues: false,
                 page_part: (!slot.merged_below).then_some((first..self.items.len(), bottom)),
@@ -641,11 +747,11 @@ impl Layout<'_> {
         (limit, base): (Length, Length),
         moved_on: bool,
     ) -> (super::rows::CellBottom, Option<Carried>) {
-        let limits = PartLimits {
-            limit: limit - slot.margins.bottom,
-            next_top: base + slot.margins.top,
-            later_limit: NO_LIMIT,
-        };
+        let limits = PartLimits::fixed(
+            limit - slot.margins.bottom,
+            base + slot.margins.top,
+            NO_LIMIT,
+        );
         let records = self.output.placed.len();
         let (bottom, mut fragment) = self.fragment_content_bottom(slot, top, limits, moved_on);
         let Some(stop) = fragment.stop else {
@@ -734,23 +840,18 @@ impl Layout<'_> {
     /// the next page, and on a target that asks, the limit of the later pages once it has.
     pub(in crate::layout) fn carry_limit(&self) -> Option<Length> {
         let fragment = self.fragment.as_ref()?;
-        if fragment.stop.is_none() {
+        let step = fragment.step();
+        if step == 0 {
             return Some(fragment.limits.limit);
         }
-        let later = fragment.limits.later_limit;
+        let later = self.fragment_limit_at(&fragment.limits, step);
         decisions::later_part_limit(&self.context.quirks, later).filter(|&later| later != NO_LIMIT)
     }
 
     /// Which part of the cell of a row that splits the layout fills now: 0 for the part on the
     /// row's first page, then 1, 2 and so on for its later parts; none outside such a cell.
     pub(in crate::layout) fn filled_part(&self) -> Option<usize> {
-        self.fragment.as_ref().map(|fragment| {
-            if fragment.stop.is_none() {
-                0
-            } else {
-                fragment.parts.len() + 1
-            }
-        })
+        self.fragment.as_ref().map(Fragment::step)
     }
 
     /// Moves the rest of a cell to the next page while its row splits, as for a line below
@@ -813,19 +914,21 @@ impl Layout<'_> {
     /// the cell or inside one, as [`Self::carry_line`] ends it at a line. `records` is the
     /// number of line records that belong to the parts so far.
     pub(super) fn end_part(&mut self, holder: &mut Fragment, records: usize) {
-        let end = if holder.stop.is_none() {
-            holder.stop_here(self.y, &mut self.items, records)
+        let next_top = self.fragment_top_at(&holder.limits, holder.step() + 1);
+        if holder.stop.is_none() {
+            holder.stop_here(self.y, &mut self.items, records);
         } else {
-            holder.end_later_part(self.y, &mut self.items, records)
-        };
-        self.move_to_part(end, Length::ZERO);
+            holder.end_later_part(self.y, &mut self.items, records);
+        }
+        self.move_to_part(next_top, Length::ZERO);
     }
 
     /// The top of the content of the cell's part that the layout fills now, once a line of a
     /// cell of a row that splits went on to a later part; none before.
     pub(in crate::layout) fn part_top(&self) -> Option<Length> {
         let fragment = self.fragment.as_ref()?;
-        fragment.stop.is_some().then_some(fragment.limits.next_top)
+        let step = fragment.step();
+        (step > 0).then(|| self.fragment_top_at(&fragment.limits, step))
     }
 
     /// Moves the rest of a cell to the next page when its row splits and a line of the cell
@@ -834,24 +937,34 @@ impl Layout<'_> {
     pub(in crate::layout) fn carry_line(&mut self, line_bottom: Length) {
         let records = self.output.placed.len();
         let before = self.own_space_before;
-        let Some(fragment) = self.fragment.as_mut() else {
+        let Some((step, limits)) = self.fragment.as_ref().map(|f| (f.step(), f.limits)) else {
             return;
         };
-        if fragment.stop.is_some() {
+        if step > 0 {
+            let cur_limit = self.fragment_limit_at(&limits, step);
+            let cur_top = self.fragment_top_at(&limits, step);
             // A line below the foot of a later page starts the part for the page after it.
             // The first line of a part stays, whatever its height.
-            if line_bottom > fragment.limits.later_limit && self.y > fragment.limits.next_top {
-                let end = fragment.end_later_part(self.y, &mut self.items, records);
-                self.move_to_part(end, before);
+            if line_bottom > cur_limit && self.y > cur_top {
+                let next_top = self.fragment_top_at(&limits, step + 1);
+                if let Some(fragment) = self.fragment.as_mut() {
+                    fragment.end_later_part(self.y, &mut self.items, records);
+                }
+                self.move_to_part(next_top, before);
             }
             return;
         }
-        if line_bottom <= fragment.limits.limit {
-            fragment.kept += 1;
+        if line_bottom <= limits.limit {
+            if let Some(fragment) = self.fragment.as_mut() {
+                fragment.kept += 1;
+            }
             return;
         }
-        let end = fragment.stop_here(self.y, &mut self.items, records);
-        self.move_to_part(end, before);
+        let next_top = self.fragment_top_at(&limits, 1);
+        if let Some(fragment) = self.fragment.as_mut() {
+            fragment.stop_here(self.y, &mut self.items, records);
+        }
+        self.move_to_part(next_top, before);
     }
 
     /// Moves the cursor to `top`, the text top of a cell's part on a later page in a row that

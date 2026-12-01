@@ -306,6 +306,17 @@ struct UpwardWrap {
     wrap: UpwardShape,
 }
 
+/// Saved lengths of a [`PageWraps`] accumulator, for rewinding a trial pass.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct WrapCounts {
+    bands: usize,
+    squares: usize,
+    upward: usize,
+    legacy_candidates: usize,
+    legacy_reflow_para: usize,
+    legacy_para_seq: usize,
+}
+
 /// The wraps of floating drawings that are placed from a page or its margins, with the index
 /// of the page that each one lies on, plus paragraph- or line-anchored wraps that reach above
 /// their anchor.
@@ -313,8 +324,18 @@ struct UpwardWrap {
 pub struct PageWraps {
     bands: Vec<(usize, Band)>,
     squares: Vec<(usize, floating::Square)>,
-    /// Paragraph- or line-anchored wrapped drawings whose wrap reaches above their anchor.
+    /// Paragraph- or line-anchored wrapped drawings whose wrap reaches above their anchor, or
+    /// (in compatibility modes below 15) whose pass-1 placement is pinned by a later
+    /// reflow-causing wrap on the same page.
     upward: Vec<UpwardWrap>,
+    /// Non-upward wrapped paragraph- or line-anchored body drawings placed in the current pass
+    /// in compatibility modes below 15, paired with their paragraph order. Cleared between passes.
+    legacy_candidates: Vec<(usize, UpwardWrap)>,
+    /// Pages and paragraph orders that triggered a page reflow in the current pass in
+    /// compatibility modes below 15. Cleared between passes.
+    legacy_reflow_para: Vec<(usize, usize)>,
+    /// Monotonic paragraph order counter within the current pass. Cleared between passes.
+    legacy_para_seq: usize,
     /// The pages that the anchor paragraphs of the drawings of the bands and the squares do
     /// not come before.
     held: HeldPages,
@@ -333,15 +354,64 @@ struct HeldPages {
 impl PageWraps {
     /// The numbers of the bands, squares and upward wraps found so far, which a mark keeps: a
     /// pass only adds to them (`keep_wrap` and upward-wrap recording).
-    fn counts(&self) -> (usize, usize, usize) {
-        (self.bands.len(), self.squares.len(), self.upward.len())
+    fn counts(&self) -> WrapCounts {
+        WrapCounts {
+            bands: self.bands.len(),
+            squares: self.squares.len(),
+            upward: self.upward.len(),
+            legacy_candidates: self.legacy_candidates.len(),
+            legacy_reflow_para: self.legacy_reflow_para.len(),
+            legacy_para_seq: self.legacy_para_seq,
+        }
     }
 
     /// Takes back the bands, squares and upward wraps found after `counts`.
-    fn take_back(&mut self, (bands, squares, upward): (usize, usize, usize)) {
-        self.bands.truncate(bands);
-        self.squares.truncate(squares);
-        self.upward.truncate(upward);
+    fn take_back(&mut self, counts: WrapCounts) {
+        self.bands.truncate(counts.bands);
+        self.squares.truncate(counts.squares);
+        self.upward.truncate(counts.upward);
+        self.legacy_candidates.truncate(counts.legacy_candidates);
+        self.legacy_reflow_para.truncate(counts.legacy_reflow_para);
+        self.legacy_para_seq = counts.legacy_para_seq;
+    }
+
+    /// Allocates the next body paragraph order for tracking same-pass reflow pinning in
+    /// compatibility modes below 15.
+    fn next_legacy_para(&mut self) -> usize {
+        self.legacy_para_seq += 1;
+        self.legacy_para_seq
+    }
+
+    /// Notes that a reflow-causing wrap (a new page/margin early wrap or an upward wrap) was
+    /// placed on `page` in paragraph `para_order` in compatibility mode below 15, promoting any
+    /// earlier or same-paragraph wrapped body anchor on that page into `upward`.
+    fn note_legacy_reflow(&mut self, page: usize, para_order: usize) {
+        self.legacy_reflow_para.push((page, para_order));
+        for (cand_para, entry) in &self.legacy_candidates {
+            if entry.page == page
+                && *cand_para <= para_order
+                && !self.upward.iter().any(|u| u.ordinal == entry.ordinal)
+            {
+                self.upward.push(entry.clone());
+            }
+        }
+    }
+
+    /// Records a non-upward wrapped body anchor in compatibility mode below 15: pins it at once
+    /// if the same paragraph already triggered a reflow on `entry.page`, or holds it for later
+    /// reflows on that page.
+    fn note_legacy_candidate(&mut self, para_order: usize, entry: UpwardWrap) {
+        if self
+            .legacy_reflow_para
+            .iter()
+            .any(|&(p, o)| p == entry.page && o >= para_order)
+        {
+            if !self.upward.iter().any(|u| u.ordinal == entry.ordinal) {
+                self.upward.push(entry);
+            }
+        } else {
+            self.legacy_candidates.push((para_order, entry));
+        }
     }
 
     /// Whether no drawing placed from a page or its margins, or reaching above its anchor, has a
@@ -366,6 +436,9 @@ impl PageWraps {
             return None;
         }
         let mut next = found.clone();
+        next.legacy_candidates.clear();
+        next.legacy_reflow_para.clear();
+        next.legacy_para_seq = 0;
         if early_moved {
             let (bands, squares) = pages.split_at(self.bands.len());
             let (given_bands, given_squares) = given.split_at(self.bands.len());
@@ -1293,6 +1366,9 @@ pub struct Layout<'a> {
     /// The measured texts whose words may take automatic hyphenation points, while a paragraph
     /// that the document's automatic hyphenation applies to is measured; else `None`.
     hyphen_runs: Option<Vec<measure::HyphenRun>>,
+    /// Whether the paragraph currently being measured is right to left (`w:bidi`), saved and
+    /// restored around nested text-box paragraphs.
+    paragraph_bidi: measure::ParagraphDirection,
     /// The boxes of the page being filled that text flows beside.
     squares: Vec<floating::Square>,
     /// The boxes of the frames of the body on the page being filled.
@@ -1604,6 +1680,7 @@ impl<'a> Layout<'a> {
             number_context: None,
             bands: Vec::new(),
             hyphen_runs: None,
+            paragraph_bidi: measure::ParagraphDirection::LeftToRight,
             squares: Vec::new(),
             frame_boxes: Vec::new(),
             frame_places: Vec::new(),

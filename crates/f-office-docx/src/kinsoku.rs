@@ -6,7 +6,7 @@
 //! does not do; the layout only warns where Word would hang one.
 
 use crate::character_class::{CharacterClass, is_hangul};
-use crate::props::EastAsianScript;
+use crate::props::{EastAsianLanguage, EastAsianScript};
 
 /// Which adjacent non-space characters may break a line without a space between them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +33,9 @@ pub struct Kinsoku {
     /// before it.
     hanging: &'static str,
     char_break: CharBreak,
+    /// Whether `w:kinsoku` is enabled so per-run East Asian languages enforce their `no_start` and
+    /// `no_end` sets.
+    restricted: bool,
 }
 
 impl Kinsoku {
@@ -44,6 +47,7 @@ impl Kinsoku {
         no_end: "",
         hanging: "",
         char_break: CharBreak::CjkNonHangul,
+        restricted: false,
     };
 
     /// The default sets of a script's language.
@@ -55,24 +59,28 @@ impl Kinsoku {
                 no_end: "$([{£¥·‘“〈《「『【〔〖〝﹙﹛﹝＄（．［｛￡￥",
                 hanging: "!%),.:;>?]}¢°·ˇ’”‰′″℃∶、。〃〉》」』】〕〗〞﹚﹜﹞！＂％＇），：；？］｝￠",
                 char_break: CharBreak::CjkNonHangul,
+                restricted: true,
             },
             EastAsianScript::Traditional => Self {
                 no_start: "!),.:;?]}¢·–—’”•‥…‧′╴、。〉》」』】〕〞︰︱︳︴︶︸︺︼︾﹀﹂﹄﹏﹐﹑﹒﹔﹕﹖﹗﹚﹜﹞！），．：；？］｜｝､",
                 no_end: "([{£¥‘“‵〈《「『【〔〝︵︷︹︻︽︿﹁﹃﹙﹛﹝（｛",
                 hanging: "!),.:;?]}’”′、。〉》」』】〕〞﹚﹜﹞！），．：；？］｝",
                 char_break: CharBreak::CjkNonHangul,
+                restricted: true,
             },
             EastAsianScript::Japanese => Self {
                 no_start: "!%),.:;?]}¢°’”‰′″℃、。々〉》」』】〕゛゜ゝゞ・ヽヾ！％），．：；？］｝｡｣､･ﾞﾟ￠",
                 no_end: "$([\\{£¥‘“〈《「『【〔＄（［｛｢￡￥",
                 hanging: ",.’”、。」』】），．］｝｡､",
                 char_break: CharBreak::CjkNonHangul,
+                restricted: true,
             },
             EastAsianScript::Korean => Self {
                 no_start: "!%),.:;?]}¢°’”′″℃〉》」』】〕！％），．：；？］｝￠",
                 no_end: "$([\\{£¥‘“〈《「『【〔＄（［｛￡￥￦",
                 hanging: "!%),.:;?]}¢°’”′″℃〉》」』】〕！％），．：；？］｝￠",
                 char_break: CharBreak::CjkNonHangul,
+                restricted: true,
             },
         }
     }
@@ -100,6 +108,40 @@ impl Kinsoku {
     #[must_use]
     pub const fn with_char_break(self, char_break: CharBreak) -> Self {
         Self { char_break, ..self }
+    }
+
+    /// Whether per-run East Asian languages enforce their `no_start`/`no_end` sets (`w:kinsoku`).
+    #[must_use]
+    pub const fn with_restricted(self, restricted: bool) -> Self {
+        Self { restricted, ..self }
+    }
+
+    /// Resolves `no_end` for the preceding glyph and `no_start` for the following glyph using each
+    /// glyph's own run `w:lang w:eastAsia` setting when `w:kinsoku` is enabled.
+    #[must_use]
+    pub const fn for_pair(
+        self,
+        before: Option<EastAsianLanguage>,
+        after: Option<EastAsianLanguage>,
+    ) -> Self {
+        if !self.restricted {
+            return self;
+        }
+        let no_end = match before {
+            Some(EastAsianLanguage::Script(script)) => Self::of(script).no_end,
+            Some(EastAsianLanguage::NonEastAsian) => "",
+            None => self.no_end,
+        };
+        let no_start = match after {
+            Some(EastAsianLanguage::Script(script)) => Self::of(script).no_start,
+            Some(EastAsianLanguage::NonEastAsian) => "",
+            None => self.no_start,
+        };
+        Self {
+            no_start,
+            no_end,
+            ..self
+        }
     }
 
     /// Whether Word lets `ch` stand past the end of a line where it does not fit.
@@ -222,5 +264,28 @@ mod tests {
         assert!(Kinsoku::of(EastAsianScript::Korean).hangs('!'));
         assert!(!Kinsoku::of(EastAsianScript::Japanese).hangs('!'));
         assert!(!Kinsoku::FREE.hangs('，'));
+    }
+
+    #[test]
+    fn for_pair_respects_per_run_east_asian_language() {
+        use crate::props::EastAsianLanguage;
+        let cn = Kinsoku::of(EastAsianScript::Simplified);
+        let non_ea = Some(EastAsianLanguage::NonEastAsian);
+        let ea_cn = Some(EastAsianLanguage::Script(EastAsianScript::Simplified));
+        // Explicit non-East-Asian run language clears kinsoku no_start on the mark.
+        assert!(breaks_between('癸', '、', Some(cn.for_pair(ea_cn, non_ea))));
+        // Paragraph without EA script still applies a run's EA no_start when w:kinsoku is on.
+        let free_restricted = Kinsoku::FREE.with_restricted(true);
+        assert!(!breaks_between(
+            '癸',
+            '、',
+            Some(free_restricted.for_pair(ea_cn, ea_cn))
+        ));
+        // With w:kinsoku off (restricted == false), a run's EA script does not re-enable no_start.
+        assert!(breaks_between(
+            '癸',
+            '、',
+            Some(Kinsoku::FREE.for_pair(ea_cn, ea_cn))
+        ));
     }
 }

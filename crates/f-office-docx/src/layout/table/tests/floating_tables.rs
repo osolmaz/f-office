@@ -4,7 +4,7 @@
 use f_office_units::Length;
 
 use crate::layout::testing::{
-    NORMAL, filler, find, find_all, lay_out, on_base_with, p, pass_with, table,
+    NORMAL, filler, find, find_all, lay_out, on_base_with, p, pass_with, passes_mode, table,
 };
 use crate::numbering::Numbering;
 use crate::quirks::FloatingTableBreaks;
@@ -318,4 +318,190 @@ fn inline_table_clears_right_wraps_and_polygon_bounds() {
     let t_poly = find(&lay_out(&body_poly, NORMAL, None), 't');
     let t_ctrl = find(&lay_out(&body_ctrl, NORMAL, None), 't');
     assert_eq!(t_poly.2, t_ctrl.2);
+}
+
+#[test]
+fn places_fitting_paragraphs_above_a_full_width_text_anchored_floating_table() {
+    let lay = |body: &str| {
+        let target = on_base_with(|p| p.with_variant(FloatingTableBreaks::AcrossPages));
+        pass_with(body, (NORMAL, None), None, Numbering::default(), target).list
+    };
+    let wide = |tblp_y: i32, top_from: u32, bottom_from: u32| {
+        table(
+            &format!(
+                r#"<w:tblpPr w:vertAnchor="text" w:horzAnchor="margin" w:tblpX="0" w:tblpY="{tblp_y}" w:topFromText="{top_from}" w:bottomFromText="{bottom_from}"/><w:tblW w:w="9360" w:type="dxa"/>"#
+            ),
+            &[9360],
+            &[("", &[&p("r")])],
+        )
+    };
+
+    // 1. With 15 pt above (`tblpY=300`), 10 pt "a" fits above the table and "b" drops below it.
+    let fit = lay(&(p("t") + &wide(300, 0, 0) + &p("a") + &p("b")));
+    let (t, a, r, b) = (
+        find(&fit, 't'),
+        find(&fit, 'a'),
+        find(&fit, 'r'),
+        find(&fit, 'b'),
+    );
+    assert!(
+        t.2 < a.2 && a.2 < r.2 && r.2 < b.2,
+        "{t:?} {a:?} {r:?} {b:?}"
+    );
+
+    // 2. When `topFromText` leaves only 5 pt above, "a" drops below the table.
+    let blocked = lay(&(p("t") + &wide(300, 200, 0) + &p("a")));
+    assert!(find(&blocked, 'r').2 < find(&blocked, 'a').2);
+
+    // 3. The paragraph before the table consumes its `after` above the table, so a following
+    //    paragraph that drops below keeps its full `before` rather than collapsing against it.
+    let b_before =
+        r#"<w:p><w:pPr><w:spacing w:before="240"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p>"#;
+    let dropped_after = lay(&(spaced_a() + &wide(300, 0, 0) + b_before));
+    let dropped_plain = lay(&(spaced_a() + &wide(300, 0, 0) + &p("b")));
+    let r_after = find(&dropped_after, 'r');
+    let b_after = find(&dropped_after, 'b');
+    let b_plain = find(&dropped_plain, 'b');
+    assert!(r_after.2 < b_after.2, "{r_after:?} {b_after:?}");
+    assert!(
+        b_after.2 > b_plain.2,
+        "before kept below table: {b_after:?} vs {b_plain:?}"
+    );
+
+    // 4. Inside a table cell, a full-width floating table with room above behaves the same way.
+    let inner = table(
+        r#"<w:tblpPr w:vertAnchor="text" w:horzAnchor="text" w:tblpX="0" w:tblpY="300"/><w:tblW w:w="8784" w:type="dxa"/>"#,
+        &[8784],
+        &[("", &[&p("r")])],
+    );
+    let in_cell = lay(&in_a_cell(&(p("t") + &inner + &p("a") + &p("b"))));
+    assert!(find(&in_cell, 'a').2 < find(&in_cell, 'r').2);
+    assert!(find(&in_cell, 'r').2 < find(&in_cell, 'b').2);
+}
+
+#[test]
+fn clears_and_stacks_tables_after_a_full_width_text_anchored_floating_table() {
+    let lay = |body: &str| {
+        let target = on_base_with(|p| p.with_variant(FloatingTableBreaks::AcrossPages));
+        pass_with(body, (NORMAL, None), None, Numbering::default(), target).list
+    };
+    let wide = table(
+        r#"<w:tblpPr w:vertAnchor="text" w:horzAnchor="margin" w:tblpX="0" w:tblpY="300"/><w:tblW w:w="9360" w:type="dxa"/>"#,
+        &[9360],
+        &[("", &[&p("r")])],
+    );
+
+    // A following inline table that is taller than the room above drops below the floating table.
+    let tall_inline = table("", &[9360], &[("", &[&p("i")]), ("", &[&p("j")])]);
+    let after_tall = lay(&(p("t") + &wide + &tall_inline));
+    assert!(find(&after_tall, 'r').2 < find(&after_tall, 'i').2);
+
+    // A second full-width floating table stacks below the first while text still fits above it.
+    let second_wide = table(
+        r#"<w:tblpPr w:vertAnchor="text" w:horzAnchor="margin" w:tblpX="0" w:tblpY="300"/><w:tblW w:w="9360" w:type="dxa"/>"#,
+        &[4680, 4680],
+        &[("", &[&p("s"), &p("")])],
+    );
+    let stacked = lay(&(p("t") + &wide + &second_wide + &p("a")));
+    assert!(find(&stacked, 'a').2 < find(&stacked, 'r').2);
+    assert!(find(&stacked, 'r').2 < find(&stacked, 's').2);
+}
+
+#[test]
+fn mode_14_narrow_floating_table_breaks_by_bottom_only_for_text_anchor() {
+    let lay = |body: &str| {
+        let target = on_base_with(|p| p.with_variant(FloatingTableBreaks::AcrossPages));
+        pass_with(body, (NORMAL, Some(14)), None, Numbering::default(), target).list
+    };
+    let narrow = |tblp: &str| {
+        table(
+            &format!(
+                r#"<w:tblpPr w:horzAnchor="margin" w:tblpXSpec="right" {tblp}/><w:tblW w:w="3000" w:type="dxa"/>"#
+            ),
+            &[3000],
+            &[("", &[&p("a")]), ("", &[&p("b")]), ("", &[&p("c")])],
+        )
+    };
+    // Body runs 1440..14400 twips; 63 lines reach 14040 twips (360 twips left).
+    // With 200-twip rows: row "a" ends at 14240, row "b" starts at 14240 (< 14400) and ends at
+    // 14440 (> 14400).
+    let text_anchor = lay(&(filler(63) + &narrow(r#"w:vertAnchor="text" w:tblpY="0""#) + &p("z")));
+    assert_eq!(find(&text_anchor, 'a').0, 0);
+    assert_eq!(find(&text_anchor, 'b').0, 1);
+    assert_eq!(find(&text_anchor, 'z').0, 1);
+
+    // Anchored to page or margin at the same y (14040 twips from page / 12600 from margin),
+    // mode 14 keeps row "b" on page 1 because its top lies above 14400.
+    let page_anchor = lay(&(p("t") + &narrow(r#"w:vertAnchor="page" w:tblpY="14040""#) + &p("z")));
+    assert_eq!(find(&page_anchor, 'b').0, 0);
+    assert_eq!(find(&page_anchor, 'c').0, 1);
+
+    let margin_anchor =
+        lay(&(p("t") + &narrow(r#"w:vertAnchor="margin" w:tblpY="12600""#) + &p("z")));
+    assert_eq!(find(&margin_anchor, 'b').0, 0);
+    assert_eq!(find(&margin_anchor, 'c').0, 1);
+}
+
+#[test]
+fn page_anchored_floating_table_wraps_preceding_text_and_moves_on_overflow() {
+    let full_width = table(
+        r#"<w:tblpPr w:vertAnchor="page" w:horzAnchor="margin" w:tblpX="0" w:tblpY="2296"/><w:tblW w:w="9360" w:type="dxa"/>"#,
+        &[9360],
+        &[
+            (r#"<w:trHeight w:val="400" w:hRule="exact"/>"#, &[&p("r")]),
+            (r#"<w:trHeight w:val="400" w:hRule="exact"/>"#, &[&p("s")]),
+            (r#"<w:trHeight w:val="400" w:hRule="exact"/>"#, &[&p("t")]),
+        ],
+    );
+
+    // A 60 pt line starting at the 72 pt top margin reaches 132 pt > tblpY (114.8 pt), so it
+    // collides with the table's early wrap and wraps below it on page 1.
+    let tall_a = r#"<w:p><w:pPr><w:spacing w:line="1200" w:lineRule="exact"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#;
+    let fits = passes_mode(&(String::from(tall_a) + &full_width + &p("z")), Some(14)).list;
+    let (fits_a, fits_r, fits_t) = (find(&fits, 'a'), find(&fits, 'r'), find(&fits, 't'));
+    assert_eq!((fits_r.0, fits_a.0, fits_a.2 > fits_t.2), (0, 0, true));
+
+    // When pushing preceding text below the table overflows page 1, the table moves to page 2 at
+    // its page-relative position while the preceding text stays untouched on page 1.
+    let overflow = passes_mode(
+        &(String::from(tall_a) + &filler(56) + &p("b") + &full_width + &p("z")),
+        Some(14),
+    )
+    .list;
+    let (ov_a, ov_b, ov_r, ov_z) = (
+        find(&overflow, 'a'),
+        find(&overflow, 'b'),
+        find(&overflow, 'r'),
+        find(&overflow, 'z'),
+    );
+    assert_eq!(
+        (
+            ov_a.0,
+            ov_b.0,
+            ov_a.2 < fits_a.2,
+            ov_r.0,
+            ov_r.2,
+            ov_z.0,
+            ov_z.2 < ov_r.2,
+        ),
+        (0, 0, true, 1, fits_r.2, 1, true),
+    );
+}
+
+#[test]
+fn turned_cell_in_page_anchored_floating_table_ignores_outer_wraps() {
+    let turned_cell = format!(
+        r#"<w:tc><w:tcPr><w:tcW w:w="1000" w:type="dxa"/><w:textDirection w:val="btLr"/></w:tcPr>{}</w:tc>"#,
+        p("v")
+    );
+    let upright_cell = format!(
+        r#"<w:tc><w:tcPr><w:tcW w:w="8000" w:type="dxa"/></w:tcPr>{}</w:tc>"#,
+        p("u")
+    );
+    let floating = format!(
+        r#"<w:tbl><w:tblPr><w:tblpPr w:vertAnchor="page" w:horzAnchor="margin" w:tblpX="0" w:tblpY="1440"/><w:tblW w:w="9000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="8000"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="1200" w:hRule="exact"/></w:trPr>{turned_cell}{upright_cell}</w:tr></w:tbl>"#
+    );
+    let list = passes_mode(&floating, Some(15)).list;
+    let (v, u) = (find(&list, 'v'), find(&list, 'u'));
+    assert_eq!((v.0, u.0, v.1 < u.1), (0, 0, true));
 }

@@ -23,7 +23,7 @@ impl Layout<'_> {
         merges: &mut Merges,
         holder: &mut Fragment,
     ) {
-        let limit = holder.part_limits().limit;
+        let limit = self.part_limits_of(holder).limit;
         let mark = self.mark();
         let open = merges.open.clone();
         let top = self.y;
@@ -75,11 +75,25 @@ impl Layout<'_> {
                 self.bottom_line(slot, top);
             }
         }
+        // On a target that aligns a merged cell in its part on the page, the content of a
+        // region that stays on this part takes its alignment in the region's rows here.
+        if let Some(open) = decisions::page_part_merges(&self.context.quirks, &merges.open) {
+            for open in open.iter().filter(|open| open.carried.is_none()) {
+                let shift = align(open.align, top - open.bottom);
+                self.shift(open.items.clone(), self.device.snap(shift));
+            }
+        }
+        self.end_turned_regions(shape, merges, top);
         self.end_part(holder, self.output.placed.len());
-        // The part after it fills page items of its own: each region that goes on takes a
-        // fills entry there, before the row, for the fills of its later cells.
+        // The part after it fills page items of its own: each region that goes on resets its
+        // bounds to this part's top (so its closing row measures from this part rather than the
+        // previous page's bottom) and opens a fills entry before the row for its later cells.
+        let base = self.y + Shape::top_part(shape.slots(index));
         for open in &mut merges.open {
             open.fills = Some(self.items.open_fills());
+            let start = self.items.len();
+            open.bottom = base;
+            open.items = start..start;
         }
         self.carried_row(shape, index, merges, holder);
     }
@@ -93,32 +107,34 @@ impl Layout<'_> {
         (index, top): (usize, Length),
         holder: &mut Fragment,
     ) -> bool {
-        let super::split::PartLimits {
-            limit,
-            next_top,
-            later_limit: later,
-        } = holder.part_limits();
+        let holder_limits = self.part_limits_of(holder);
         let records = self.output.placed.len();
         let slots = shape.slots(index);
         let border = Shape::top_part(slots);
         let below = shape.bottom_border(index);
         // Only `NO_LIMIT` reaches the bound, and it stays there.
-        let limits = (limit - below, later.saturating_sub(below));
-        let next = next_top + border;
+        let row_limits = super::split::PartLimits {
+            limit: holder_limits.limit - below,
+            next_top: holder_limits.next_top + border,
+            later_limit: holder_limits.later_limit.saturating_sub(below),
+            top_inset: holder_limits.top_inset.map(|i| i + border),
+            bottom_inset: holder_limits.bottom_inset + below,
+            base_step: holder_limits.base_step,
+        };
         let mut carried = Vec::new();
         let mut cells = Vec::new();
         let mut spans = Vec::new();
         let moved_on = holder.moved_on();
         for slot in slots {
             let from = self.output.placed.len();
-            let bounds = (top + border, limits, next);
+            let bounds = (top + border, row_limits);
             cells.push(self.split_cell(slot, bounds, &mut carried, moved_on));
             spans.push(from..self.output.placed.len());
         }
         if !keeps_lines(&cells) {
             return false;
         }
-        let min_end = (top + Self::minimum(shape, index)).min(limits.0);
+        let min_end = (top + Self::minimum(shape, index)).min(row_limits.limit);
         let end = self.first_part(slots, &cells, (top, min_end));
         self.move_to(end);
         let mut bounds = self.order_records(records, &cells, &spans).into_iter();

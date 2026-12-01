@@ -33,6 +33,23 @@ use crate::warnings::Feature;
 use super::decisions::{self, RevisionReading};
 use super::{Layout, Resolved, Within};
 
+/// The direction of the paragraph currently being measured, used for manual line break faces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ParagraphDirection {
+    /// Left-to-right paragraph (`w:bidi` unset or false).
+    #[default]
+    LeftToRight,
+    /// Right-to-left paragraph (`w:bidi` true).
+    RightToLeft,
+}
+
+impl ParagraphDirection {
+    /// Whether this direction is right to left.
+    pub(super) const fn is_rtl(self) -> bool {
+        matches!(self, Self::RightToLeft)
+    }
+}
+
 mod accents;
 mod bars;
 mod border_boxes;
@@ -208,6 +225,37 @@ fn mark_glyphs(pieces: &mut [Piece], indexes: &[usize], mark: impl Fn(&mut crate
             mark(glyph);
         }
     }
+}
+
+/// Adds run-start splits for runs with an East Asian font (`w:eastAsia`) that begin with a
+/// General Punctuation space (`U+2000..=U+200A`, `U+202F`, or `U+205F`): Word groups that
+/// leading space and any immediately following General Punctuation characters (`U+2000..=U+206F`)
+/// into their own run and starts a new text run (and 256-character piece count) at the first
+/// character outside that block.
+fn add_east_asian_space_splits(pieces: &[Piece], firsts: &mut Vec<usize>) {
+    let mut extra = Vec::new();
+    for (pos, &run_start) in firsts.iter().enumerate() {
+        let run_end = firsts.get(pos + 1).copied().unwrap_or(pieces.len());
+        let Some(Piece::Glyph(first)) = pieces.get(run_start) else {
+            continue;
+        };
+        if !matches!(first.ch, '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}') {
+            continue;
+        }
+        let mut cursor = run_start + 1;
+        while cursor < run_end {
+            match pieces.get(cursor) {
+                Some(Piece::Glyph(glyph)) if ('\u{2000}'..='\u{206F}').contains(&glyph.ch) => {
+                    cursor += 1;
+                }
+                _ => break,
+            }
+        }
+        if cursor < run_end {
+            extra.push(cursor);
+        }
+    }
+    firsts.extend(extra);
 }
 
 impl Pending {
@@ -912,6 +960,29 @@ impl Layout<'_> {
         widest + right.max(Length::ZERO)
     }
 
+    /// The face of a paragraph mark or manual line break with properties `props` in a paragraph
+    /// whose direction is `direction`.
+    fn mark_face_of(
+        &mut self,
+        props: &RunProps,
+        direction: ParagraphDirection,
+    ) -> Option<FaceIndex> {
+        decisions::mark_face(
+            &self.context.quirks,
+            props.uses_complex_formatting(),
+            direction.is_rtl(),
+            |kind| match kind {
+                decisions::MarkFaceKind::Complex => self.shaper.complex_face(props),
+                decisions::MarkFaceKind::ComplexSize => {
+                    let mut sized = props.clone();
+                    sized.size = props.size_cs;
+                    self.shaper.face(&sized, true)
+                }
+                decisions::MarkFaceKind::Ascii => self.shaper.face(props, true),
+            },
+        )
+    }
+
     /// Measures a paragraph into its pieces, with its list label, and returns them with the
     /// face of its paragraph mark and the features that its runs and its label that draw text
     /// show.
@@ -923,19 +994,17 @@ impl Layout<'_> {
     ) -> (Vec<Piece>, Option<FaceIndex>, RunFeatures) {
         let base_run = &resolved.run;
         let mark = self.mark_props(base_run, &resolved.props);
-        let complex = mark.uses_complex_formatting();
-        let mark_face = decisions::mark_face(&self.context.quirks, complex, |complex| {
-            if complex {
-                self.shaper.complex_face(&mark)
-            } else {
-                self.shaper.face(&mark, true)
-            }
-        });
+        let right_to_left = resolved.props.bidi.unwrap_or(false);
+        let direction = if right_to_left {
+            ParagraphDirection::RightToLeft
+        } else {
+            ParagraphDirection::LeftToRight
+        };
+        let mark_face = self.mark_face_of(&mark, direction);
         let mut pieces = Vec::new();
         let mut features = RunFeatures::default();
         let behind = self.text_background(&resolved.props);
         if let Some(label) = resolved.label.as_ref() {
-            let right_to_left = resolved.props.bidi.unwrap_or(false);
             self.measure_label(
                 label,
                 (&mark, behind, right_to_left),
@@ -947,8 +1016,10 @@ impl Layout<'_> {
         let rules = self.word_rules(&resolved.props);
         // A paragraph inside this one, such as one of a text box, keeps its own runs.
         let outer = std::mem::replace(&mut self.hyphen_runs, rules.map(|_| Vec::new()));
+        let outer_bidi = std::mem::replace(&mut self.paragraph_bidi, direction);
         let offset = pieces.len();
         pieces.extend(self.measure(paragraph, base_run, behind, &mut features));
+        self.paragraph_bidi = outer_bidi;
         let runs = std::mem::replace(&mut self.hyphen_runs, outer);
         self.number_context = previous;
         self.auto_space(&mut pieces, resolved);
@@ -1125,7 +1196,11 @@ impl Layout<'_> {
             },
             thai_keeps_spaces: props.alignment == Some(Alignment::ThaiDistribute),
             end_space_fit: decisions::end_space_fit(&self.context.quirks, props.flags().bidi),
-            kinsoku: self.paragraph_kinsoku(props, resolved.run.east_asian_script, overflow_punct),
+            kinsoku: self.paragraph_kinsoku(
+                props,
+                resolved.run.east_asian_script(),
+                overflow_punct,
+            ),
             joined_spaces: self.settings.mode_rules.joins_space_runs(),
             breaking: decisions::line_breaking(&self.context.quirks, self.settings.mode_rules),
             limits_past_end: self.settings.mode_rules.limits_text_past_the_line_end(),
@@ -1187,12 +1262,15 @@ impl Layout<'_> {
     /// Whether overflowing trailing punctuation marks hang past the right margin (`w:overflowPunct`)
     /// rather than wrapping: outside table cells, in left-to-right paragraphs with `w:overflowPunct`
     /// on, when `w:docDefaults` names an East Asian font, and either the compatibility mode precedes
-    /// `HANGING_PUNCTUATION_JUSTIFIED_MODE` (all alignments) or the paragraph is justified.
+    /// `HANGING_PUNCTUATION_JUSTIFIED_MODE` (all alignments, regardless of `w:kinsoku`) or the
+    /// paragraph is justified with `w:kinsoku` enabled.
     fn overflow_punct(&self, props: &ParaProps) -> crate::lines::OverflowPunct {
         let flags = props.flags();
+        if !flags.overflow_punct {
+            return crate::lines::OverflowPunct::Off;
+        }
         let active = self.column.cell.is_none()
             && !flags.bidi
-            && flags.overflow_punct
             && self
                 .shaper
                 .names_east_asian_default(self.styles.default_run())
@@ -1200,7 +1278,7 @@ impl Layout<'_> {
                 .settings
                 .mode_rules
                 .hangs_punctuation_on_all_alignments()
-                || props.alignment.is_some_and(Alignment::justified));
+                || (props.alignment.is_some_and(Alignment::justified) && flags.kinsoku));
         if active {
             crate::lines::OverflowPunct::Hang
         } else {
@@ -1244,8 +1322,16 @@ impl Layout<'_> {
             (Some(EastAsianScript::Korean), _) => break_words
                 .then(|| sets(EastAsianScript::Korean).with_char_break(CharBreak::FullWidth)),
             (Some(script), _) => Some(sets(script).with_char_break(non_korean_mode)),
-            (None, Some(_)) => Some(Kinsoku::FREE.with_char_break(non_korean_mode)),
-            (None, None) => break_words.then(|| Kinsoku::FREE.with_char_break(CharBreak::Any)),
+            (None, Some(_)) => Some(
+                Kinsoku::FREE
+                    .with_restricted(flags.kinsoku)
+                    .with_char_break(non_korean_mode),
+            ),
+            (None, None) => break_words.then(|| {
+                Kinsoku::FREE
+                    .with_restricted(flags.kinsoku)
+                    .with_char_break(CharBreak::Any)
+            }),
         }
     }
 
@@ -1625,6 +1711,9 @@ impl Layout<'_> {
         if props.field_rtl.is_none() {
             set_classes(pieces, &classes);
         }
+        if props.font_east_asia.is_some() {
+            add_east_asian_space_splits(pieces, &mut firsts);
+        }
         mark_glyphs(pieces, &firsts, |glyph| glyph.starts_run = true);
         name_joined_runs(pieces, &run_firsts);
         mark_glyphs(pieces, &buffer_firsts, |glyph| {
@@ -1787,9 +1876,13 @@ impl Layout<'_> {
             Content::ContinuationSeparator => {
                 self.measure_rule(self.continuation_rule_width(), props, pieces);
             }
-            Content::LineBreak => pieces.push(Piece::LineBreak(self.shaper.face(props, true))),
+            Content::LineBreak => {
+                let face = self.mark_face_of(props, self.paragraph_bidi);
+                pieces.push(Piece::LineBreak(face));
+            }
             Content::ClearingBreak => {
-                pieces.push(Piece::LineBreak(self.shaper.face(props, true)));
+                let face = self.mark_face_of(props, self.paragraph_bidi);
+                pieces.push(Piece::LineBreak(face));
                 pieces.push(Piece::Clear);
             }
             Content::PageBreak => pieces.push(Piece::PageBreak),
@@ -1889,12 +1982,21 @@ impl Layout<'_> {
             Content::EndnoteReference(id, mark) => {
                 let label = self.endnote_label(Some((*id, *mark)));
                 if *mark == NoteMark::Number {
+                    let before = pieces.len();
                     self.measure_content(&Content::Text(label.to_string()), props, pieces);
+                    if let Ok(count) = u16::try_from(pieces.len().saturating_sub(before))
+                        && count > 0
+                    {
+                        pieces.push(Piece::Endnote(count));
+                    }
                 }
             }
             Content::EndnoteMark => {
                 let label = self.endnote_label(None);
+                let before = pieces.len();
                 self.measure_content(&Content::Text(label.to_string()), props, pieces);
+                let count = u16::try_from(pieces.len().saturating_sub(before)).unwrap_or(0);
+                pieces.push(Piece::EndnoteMarkEnd(count));
             }
             _ => {}
         }
@@ -2007,7 +2109,10 @@ impl Layout<'_> {
             }
             match rest[end..].chars().next() {
                 Some('\t') => pieces.push(Piece::Tab(self.shaper.face(props, true))),
-                Some('\n') => pieces.push(Piece::LineBreak(self.shaper.face(props, true))),
+                Some('\n') => {
+                    let face = self.mark_face_of(props, self.paragraph_bidi);
+                    pieces.push(Piece::LineBreak(face));
+                }
                 _ => break,
             }
             rest = &rest[end + 1..];
@@ -2666,5 +2771,63 @@ mod tests {
         };
         assert_eq!(a0, a2);
         assert_eq!(*a0 - *a1, pitch.div_toward_zero(2));
+    }
+
+    #[test]
+    fn east_asian_run_splits_after_leading_general_punctuation_space() {
+        let run = |text: &str, east_asia: bool| {
+            let ea = if east_asia {
+                r#" w:eastAsia="Calibri""#
+            } else {
+                ""
+            };
+            let xml = format!(
+                r#"<w:hdr xmlns:w="{W}"><w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri"{ea}/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:p></w:hdr>"#
+            );
+            let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+            let blocks = read_story(&mut PartReader::new(&doc), doc.root().unwrap());
+            let Block::Paragraph(paragraph) = &blocks[0] else {
+                panic!("no paragraph");
+            };
+            let (styles, settings) = (Styles::default(), Settings::default());
+            let (theme, table) = (Theme::default(), FontTable::default());
+            let context = base_context(&styles, &settings);
+            let shaper = ShaperSettings::of(&settings, &context.quirks, context.device.dot_size());
+            let stories = context.for_stories();
+            let sections = Sections::one(SectionLayout::plain(&Section::default(), blocks.len()));
+            let mut layout = Layout::new(
+                (&context, &stories),
+                &sections,
+                Shaper::new(&Fake, &theme, &table, &shaper),
+            );
+            layout
+                .measure(
+                    paragraph,
+                    &RunProps::default(),
+                    None,
+                    &mut super::RunFeatures::default(),
+                )
+                .into_iter()
+                .filter_map(|p| match p {
+                    Piece::Glyph(g) => Some((g.starts_run, g.place.in_run)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(run("\u{202F}A", true), [(true, 0), (true, 0)]);
+        assert_eq!(
+            run("\u{202F}\u{201C}W", true),
+            [(true, 0), (false, 1), (true, 0)]
+        );
+        assert_eq!(
+            run("\u{202F}\u{00B7}K", true),
+            [(true, 0), (true, 0), (false, 1)]
+        );
+        assert_eq!(run("a\u{202F}b", true), [(true, 0), (false, 1), (false, 2)]);
+        assert_eq!(
+            run("\u{202F}\u{201C}W", false),
+            [(true, 0), (false, 1), (false, 2)]
+        );
     }
 }

@@ -255,7 +255,9 @@ fn piece_char(piece: &Piece) -> Option<char> {
         Piece::LineBreak(_) | Piece::PageBreak | Piece::ColumnBreak => Some('\n'),
         Piece::Object { .. } | Piece::CheckBox { .. } => Some(OBJECT),
         Piece::Note(_)
+        | Piece::Endnote(_)
         | Piece::NoteMarkEnd
+        | Piece::EndnoteMarkEnd(_)
         | Piece::Comment(_)
         | Piece::Anchor(_)
         | Piece::Strut(_)

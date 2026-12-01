@@ -4,7 +4,7 @@ use f_office_units::{Edges, Length};
 
 use super::{Paging, Shape, TableGrid};
 use crate::floating::WrapSides;
-use crate::layout::floating::{Square, StartPastWrap};
+use crate::layout::floating::{Square, StartPastWrap, keep_wrap};
 use crate::layout::{Column, Layout, decisions};
 use crate::params::NARROWEST_WRAP;
 use crate::props::{Align, Anchor};
@@ -20,6 +20,11 @@ impl Layout<'_> {
         style: TableStyle,
         place: TablePlacement,
     ) {
+        let early = place.vertical != Anchor::Text
+            && self.column.cell.is_none()
+            && self.story.is_none()
+            && self.page.is_none();
+        self.advance_held_table(early);
         let rules = self.settings.mode_rules;
         let outer = self.column.clone();
         let least = self.least_widths_for(table, &style);
@@ -51,13 +56,29 @@ impl Layout<'_> {
             bottom: below,
         } = place.distance;
         let room = (x - before - outer_left).max(outer_left + outer_width - x - total - after);
-        if place.vertical == Anchor::Text && room < NARROWEST_WRAP {
+        let no_side_room = place.vertical == Anchor::Text && room < NARROWEST_WRAP;
+        // On targets whose floating tables break across pages, a full-width body/cell table
+        // hanging on the text with vertical room above it (`tblpY > topFromText`) still floats so
+        // following paragraphs can fit into that room above the table.
+        let floats_above = place.y > above
+            && self.story.is_none()
+            && self.fragment.is_none()
+            && decisions::floating_breaks(&self.context.quirks, || ()).is_some();
+        if no_side_room && !floats_above {
             self.table_in_flow(&mut shape, (column, outer), (place.y, below));
             return;
         }
         // A floating table in a cell of a row that splits stays in one part of the row: its
         // cells start side by side, so their lines do not tell where a page is full.
         let held = self.hold_parts();
+        let previous = self.previous.clone();
+        if no_side_room {
+            self.after_break = false;
+            if let Some(prev) = self.previous.take() {
+                self.y += prev.after;
+            }
+            self.place_column_top();
+        }
         let flow = self.y;
         let (anchor, room) = match place.vertical {
             Anchor::Page => (Length::ZERO, page.1),
@@ -69,11 +90,145 @@ impl Layout<'_> {
             }
         };
         self.column = column;
-        // An alignment down has nothing to align in when the table hangs on the text: the
-        // table stands at its anchor. An alignment wins over the offset down.
+        let raw_top =
+            self.floating_table_top(&mut shape, place, (anchor, room), (outer_left, x, start));
+        let top = self.clear_overlapping_table_wraps(
+            raw_top,
+            (x - before, x + total + after),
+            no_side_room,
+        );
+        // The text after a narrow table keeps the space after the paragraph before it, which the
+        // table's own paragraphs do not replace; a full-width table consumes that space above it.
+        let table_prev = previous
+            .as_ref()
+            .map_or_else(|| self.cell_prev_style.clone(), |p| p.style.clone());
+        let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
+        let start_page = self.output.pages.len();
+        let start_bottom = self.body_bottom_of(start_page);
+        let (end_top, bottom, broke) =
+            self.placed_rows(&mut shape, (top, flow), outer, place.vertical);
+        self.table_prev_style = outer_table_prev;
+        self.previous = if no_side_room { None } else { previous };
+        // In a table cell, the cell's content reaches down to the table's bottom.
+        self.cell_floor = self.cell_floor.map(|floor| floor.lowered(bottom, true));
+        if no_side_room && broke {
+            // A broken full-width table starts at the top of its final column/page, leaving no
+            // room above or beside it; continue directly below its bottom distance.
+            self.move_to(bottom + below);
+        } else {
+            // The text flows on both sides of a floating table where there is room, and above it
+            // where vertical room precedes `top - above`.
+            self.record_floating_table_wrap(
+                (start_page, early, broke),
+                (x - before, x + total + after),
+                (top - above, start_bottom + below),
+                (end_top - above, bottom + below),
+            );
+        }
+        self.release_parts(held);
+    }
+
+    /// Advances to a new page when an earlier pass found that a page- or margin-anchored floating
+    /// table's wrap pushed preceding text onto a later page so the table itself starts there.
+    fn advance_held_table(&mut self, early: bool) {
+        let held = early
+            && self
+                .context
+                .earlier
+                .wraps
+                .held
+                .squares
+                .get(self.output.found.squares.len())
+                .is_some_and(|&page| page > self.output.pages.len())
+            && !self.page_has_no_line();
+        if held {
+            self.new_page();
+            self.previous = None;
+        }
+    }
+
+    /// Records the wrap box of a floating table, participating in early-pass page wraps when
+    /// `early` is set (page- or margin-anchored body table) so preceding text on the page wraps
+    /// around it and moves the table to the next page when its wrap overflows the page.
+    fn record_floating_table_wrap(
+        &mut self,
+        (start_page, early, broke): (usize, bool, bool),
+        (left, right): (Length, Length),
+        (start_top, start_bottom): (Length, Length),
+        (end_top, end_bottom): (Length, Length),
+    ) {
+        let make_square = |top: Length, bottom: Length| Square {
+            top,
+            bottom,
+            left,
+            right,
+            below: bottom,
+            sides: Some(WrapSides::Both),
+            line_steps: false,
+            polygon: false,
+            outline: None,
+            narrowest: NARROWEST_WRAP,
+            start_past: StartPastWrap::Whole,
+            table: true,
+        };
+        let end_square = make_square(end_top, end_bottom);
+        if broke {
+            self.squares.push(end_square);
+            if early {
+                self.output
+                    .found
+                    .squares
+                    .push((start_page, make_square(start_top, start_bottom)));
+            }
+        } else {
+            keep_wrap(
+                (start_page, early),
+                end_square,
+                &mut self.squares,
+                &mut self.output.found.squares,
+                &self.context.earlier.wraps.squares,
+            );
+        }
+    }
+
+    /// Pushes `top` below any earlier floating-table wrap on the page that overlaps `top` across
+    /// `[left, right]` when `no_side_room` is set, so back-to-back full-width floating tables
+    /// stack instead of overlapping.
+    fn clear_overlapping_table_wraps(
+        &self,
+        mut top: Length,
+        (left, right): (Length, Length),
+        no_side_room: bool,
+    ) -> Length {
+        if !no_side_room {
+            return top;
+        }
+        while let Some(next) = self
+            .squares
+            .iter()
+            .filter(|sq| sq.table && sq.right > left && sq.left < right)
+            .filter(|sq| sq.top <= top && top < sq.bottom)
+            .map(|sq| sq.below)
+            .max()
+        {
+            top = next;
+        }
+        top
+    }
+
+    /// Vertical top of a floating table from its anchor, offset, and alignment. An alignment
+    /// down has nothing to align in when the table hangs on the text: the table stands at its
+    /// anchor. An alignment wins over the offset down.
+    fn floating_table_top(
+        &mut self,
+        shape: &mut Shape,
+        place: TablePlacement,
+        (anchor, room): (Length, Length),
+        (outer_left, x, start): (Length, Length, Length),
+    ) -> Length {
         let offset = place.y_align.map_or(place.y, |_| Length::ZERO);
         let aligned = place.y_align.filter(|_| place.vertical != Anchor::Text);
-        let top = match aligned {
+        match aligned {
             None => {
                 anchor + offset
                     - decisions::floating_table_rise(&self.context.quirks, place.vertical)
@@ -82,12 +237,12 @@ impl Layout<'_> {
             Some(align) => {
                 let mark = self.mark();
                 self.move_to(Length::ZERO);
-                self.rows(&mut shape, (Paging::Whole, None));
+                self.rows(shape, (Paging::Whole, None));
                 let height = self.y;
                 self.rewind(&mark);
                 self.column = Column {
                     left: outer_left + x - start,
-                    ..outer.clone()
+                    ..self.column.clone()
                 };
                 if align == Align::Center {
                     anchor + (room - height).div_toward_zero(2)
@@ -95,33 +250,7 @@ impl Layout<'_> {
                     anchor + room - height
                 }
             }
-        };
-        // The text after the table keeps the space after the paragraph before it, which the
-        // table's own paragraphs do not replace.
-        let previous = self.previous.clone();
-        let table_prev = previous
-            .as_ref()
-            .map_or_else(|| self.cell_prev_style.clone(), |p| p.style.clone());
-        let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
-        let (top, bottom) = self.placed_rows(&mut shape, (top, flow), outer);
-        self.table_prev_style = outer_table_prev;
-        self.previous = previous;
-        // In a table cell, the cell's content reaches down to the table's bottom.
-        self.cell_floor = self.cell_floor.map(|floor| floor.lowered(bottom, true));
-        // The text flows on both sides of a floating table where there is room.
-        self.squares.push(Square {
-            top: top - above,
-            bottom: bottom + below,
-            left: x - before,
-            right: x + total + after,
-            below: bottom + below,
-            sides: Some(WrapSides::Both),
-            line_steps: false,
-            outline: None,
-            narrowest: NARROWEST_WRAP,
-            start_past: StartPastWrap::Whole,
-        });
-        self.release_parts(held);
+        }
     }
 
     /// Lays out a table that hangs on the text and leaves no room beside it in the flow, `y`
@@ -139,6 +268,7 @@ impl Layout<'_> {
         if let Some(previous) = &prev_before_table {
             self.y += previous.after;
         }
+        self.place_column_top();
         let table_prev =
             prev_before_table.map_or_else(|| self.cell_prev_style.clone(), |p| p.style);
         let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
@@ -167,15 +297,15 @@ impl Layout<'_> {
         shape: &mut Shape,
         (top, flow): (Length, Length),
         outer: Column,
-    ) -> (Length, Length) {
+        vertical: Anchor,
+    ) -> (Length, Length, bool) {
         let breaks = decisions::floating_breaks(&self.context.quirks, || {
             self.story.is_none() && outer.cell.is_none()
         })
         .unwrap_or(false);
-        let paging = match (
-            breaks,
-            self.settings.mode_rules.fits_floating_rows_by_bottom(),
-        ) {
+        let by_bottom =
+            vertical == Anchor::Text || self.settings.mode_rules.fits_floating_rows_by_bottom();
+        let paging = match (breaks, by_bottom) {
             (false, _) => Paging::Whole,
             (true, true) => Paging::ByBottom,
             (true, false) => Paging::ByTop,
@@ -187,7 +317,7 @@ impl Layout<'_> {
         self.column = outer;
         if (self.output.pages.len(), self.column_index) == area {
             self.move_to(flow);
-            return (top, bottom);
+            return (top, bottom, false);
         }
         if let Some(&(left, width)) = self.columns.get(self.column_index) {
             self.column.left = left;
@@ -195,7 +325,7 @@ impl Layout<'_> {
             self.column.width = width;
         }
         self.move_to(self.column_top);
-        (self.column_top, bottom)
+        (self.column_top, bottom, true)
     }
 
     /// Horizontal visual left grid edge of a floating table placed by `place` in `(left, width)`.
