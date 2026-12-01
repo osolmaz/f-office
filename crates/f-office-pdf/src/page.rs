@@ -15,9 +15,8 @@ use crate::fonts::UsedFonts;
 use crate::images::EmittedImages;
 use crate::stream::{StreamPdf, deflate};
 use crate::{
-    Anchor, Error, FillAnchor, SideStart, Warning, Warnings, clip_commands, decimal, exact_points,
-    points, printed, side_scale, stop_offset, text, to_f32, turn_entries, upright_run,
-    upright_start,
+    Anchor, Error, FillAnchor, SideStart, Warning, Warnings, clip_commands, decimal, points,
+    printed, side_scale, stop_offset, text, to_f32, turn_entries, upright_run, upright_start,
 };
 
 /// Shared cross-page registries for streaming a PDF document.
@@ -493,8 +492,8 @@ fn draw_image<W: Write>(
 }
 
 fn draw_image_clipped(ctx: &mut PageCtx, clip: paint::Clip, draw: impl FnOnce(&mut PageCtx)) {
-    let width_pt = exact_points(clip.width).abs();
-    let height_pt = exact_points(clip.height).abs();
+    let width_pt = clip.width.points_f64().abs();
+    let height_pt = clip.height.points_f64().abs();
     if width_pt < 127.0 && height_pt < 127.0 {
         let anchor = Anchor::at(ctx.height, clip.x, clip.y);
         let Some((l, t, r, b)) =
@@ -546,8 +545,8 @@ fn clip_rect_ltrb(
     (across, down): (Length, Length),
 ) -> Option<(f32, f32, f32, f32)> {
     let span = |start: Length, length: Length| {
-        let from = exact_points(start);
-        let to = from + exact_points(length);
+        let from = start.points_f64();
+        let to = from + length.points_f64();
         (decimal(from.min(to)), decimal(from.max(to)))
     };
     let (left, right) = span(x - anchor.x, across);
@@ -600,8 +599,8 @@ fn emit_image_xobject(
 fn draw_upright_image(ctx: &mut PageCtx, item: &ImageItem, name: &str, gstate: Option<&str>) {
     let bottom = item.y + item.height;
     let anchor = Anchor::at(ctx.height, item.x, bottom);
-    let (scale_across, across) = side_scale(exact_points(item.width), SideStart::Corner, 1.0);
-    let (scale_down, down) = side_scale(exact_points(item.height), SideStart::Corner, 1.0);
+    let (scale_across, across) = side_scale(item.width.points_f64(), SideStart::Corner, 1.0);
+    let (scale_down, down) = side_scale(item.height.points_f64(), SideStart::Corner, 1.0);
     if !(across > 0.0 && down > 0.0) {
         return;
     }
@@ -626,9 +625,9 @@ fn draw_turned_image(
     let [xx, yx, xy, yy] = turn_entries(turn);
     let length = |a: f32, b: f32| printed(a).hypot(printed(b));
     let (scale_across, across) =
-        side_scale(exact_points(item.width), SideStart::Centre, length(xx, yx));
+        side_scale(item.width.points_f64(), SideStart::Centre, length(xx, yx));
     let (scale_down, down) =
-        side_scale(exact_points(item.height), SideStart::Centre, length(xy, yy));
+        side_scale(item.height.points_f64(), SideStart::Centre, length(xy, yy));
     if !(across > 0.0 && down > 0.0) {
         return;
     }
@@ -638,7 +637,7 @@ fn draw_turned_image(
         item.x + half(item.width),
         item.y + half(item.height),
     );
-    let centre = |from: Length, side: Length| decimal(exact_points(from + from + side) / 2.0);
+    let centre = |from: Length, side: Length| decimal((from + from + side).points_f64() / 2.0);
     let (centre_x, centre_y) = (
         centre(item.x - anchor.x, item.width),
         centre(item.y - anchor.y, item.height),
@@ -884,8 +883,8 @@ fn emit_turned_groups(
         let mut has_tm = false;
         let mut items: Vec<TjItem> = Vec::new();
         for gl in &group.glyphs {
-            let target_x = f64::from(ux) + exact_points(gl.x - first_upright.x);
-            let target_y = f64::from(uy) + exact_points(gl.y - first_upright.y);
+            let target_x = f64::from(ux) + (gl.x - first_upright.x).points_f64();
+            let target_y = f64::from(uy) + (gl.y - first_upright.y).points_f64();
             push_glyph_tj(
                 &mut ctx.content,
                 &mut items,
@@ -927,8 +926,8 @@ fn emit_anchored_text_object(
             has_tm = false;
         }
         for gl in &group.glyphs {
-            let target_x = exact_points(gl.x - anchor.x);
-            let target_y = exact_points(gl.y - anchor.y);
+            let target_x = (gl.x - anchor.x).points_f64();
+            let target_y = (gl.y - anchor.y).points_f64();
             push_glyph_tj(
                 content,
                 &mut items,

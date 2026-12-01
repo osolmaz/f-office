@@ -213,7 +213,7 @@ impl Renderer {
         max_blocks: usize,
     ) -> Result<f_office::LayoutProgress, Error> {
         let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
-        continuation
+        let mut progress = continuation
             .step(
                 &mut document.laid_out,
                 &fonts,
@@ -221,7 +221,11 @@ impl Renderer {
                 max_new_pages,
                 max_blocks,
             )
-            .map_err(Error::Docx)
+            .map_err(Error::Docx)?;
+        if let Some(warnings) = progress.warnings.take() {
+            document.warnings = warnings;
+        }
+        Ok(progress)
     }
 
     /// Fast-forwards an incremental layout continuation to completion on `document`.
@@ -235,13 +239,18 @@ impl Renderer {
         continuation: f_office::LayoutContinuation,
     ) -> Result<f_office::LayoutProgress, Error> {
         let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
-        continuation
+        let mut progress = continuation
             .finish(&mut document.laid_out, &fonts, &self.art)
-            .map_err(Error::Docx)
+            .map_err(Error::Docx)?;
+        if let Some(warnings) = progress.warnings.take() {
+            document.warnings = warnings;
+        }
+        Ok(progress)
     }
 
     /// Returns the fonts that a DOCX file asks for under the target of `options`, reading from
-    /// a random-access byte source without copying the full archive into memory.
+    /// a random-access byte source without copying the full archive into memory or running a
+    /// dummy full-document layout pass.
     ///
     /// # Errors
     ///
@@ -250,24 +259,31 @@ impl Renderer {
         source: Arc<dyn RandomAccessRead>,
         options: &Options,
     ) -> Result<Vec<FontNeed>, Error> {
-        let opened = f_office::Document::open_source(source, &FontDb::default(), options)
-            .map_err(Error::Docx)?;
-        Ok(content::font_needs(&opened.warnings))
+        let prepared =
+            f_office::PreparedDocument::open_source(source, options).map_err(Error::Docx)?;
+        Ok(prepared
+            .font_needs()
+            .into_iter()
+            .map(|(family, tried)| FontNeed { family, tried })
+            .collect())
     }
 
     /// Returns the fonts that a DOCX file asks for under the target of `options`, for its text
     /// and for the pieces without text that set the heights of its lines, such as paragraph
-    /// marks, each once, with the families that the target tries for each. It lays the file
-    /// out once without any font, so that all of them ask, and needs no fonts of the renderer:
+    /// marks, each once, with the families that the target tries for each. It scans the parsed
+    /// document directly without running a dummy layout pass and needs no fonts of the renderer:
     /// a caller fetches the fonts, adds them, and then opens the document.
     ///
     /// # Errors
     ///
     /// Returns an error when the data is not a DOCX file that F-Office can read.
     pub fn fonts_needed(docx: &[u8], options: &Options) -> Result<Vec<FontNeed>, Error> {
-        let opened =
-            f_office::Document::open(docx, &FontDb::default(), options).map_err(Error::Docx)?;
-        Ok(content::font_needs(&opened.warnings))
+        let prepared = f_office::PreparedDocument::open(docx, options).map_err(Error::Docx)?;
+        Ok(prepared
+            .font_needs()
+            .into_iter()
+            .map(|(family, tried)| FontNeed { family, tried })
+            .collect())
     }
 }
 

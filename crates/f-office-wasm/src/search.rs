@@ -9,8 +9,6 @@ use std::collections::{HashMap, HashSet};
 use f_office::{LineTurn, TextLine, TextStory};
 use f_office_paint::Turn;
 
-use crate::content::points;
-
 /// Compact per-paragraph index of `(page, line)` entries across all stories.
 type ParagraphLines = HashMap<(TextStory, usize), Vec<(u32, TextLine)>>;
 
@@ -277,16 +275,16 @@ fn line_match_rect(line: &TextLine, match_start: u32, match_end: u32) -> Option<
         if cluster.end <= match_start || cluster.start >= match_end {
             continue;
         }
-        let c_left = points(cluster.left).min(points(cluster.right));
-        let c_right = points(cluster.left).max(points(cluster.right));
+        let c_left = cluster.left.points_f64().min(cluster.right.points_f64());
+        let c_right = cluster.left.points_f64().max(cluster.right.points_f64());
         min_left = min_left.min(c_left);
         max_right = max_right.max(c_right);
     }
     if !min_left.is_finite() || !max_right.is_finite() {
         return None;
     }
-    let top = points(line.top);
-    let height = points(line.height).max(0.0);
+    let top = line.top.points_f64();
+    let height = line.height.points_f64().max(0.0);
     let width = (max_right - min_left).max(0.0);
     Some(match line.turn {
         Some(turn) => turned_rect(min_left, top, width, height, turn),
@@ -301,10 +299,10 @@ fn line_match_rect(line: &TextLine, match_start: u32, match_end: u32) -> Option<
 
 /// Maps an upright rectangle in a turned frame onto its axis-aligned page bounding box.
 fn turned_rect(left: f64, top: f64, width: f64, height: f64, turn: LineTurn) -> PageRect {
-    let fx = points(turn.from.0);
-    let fy = points(turn.from.1);
-    let tx = points(turn.to.0);
-    let ty = points(turn.to.1);
+    let fx = turn.from.0.points_f64();
+    let fy = turn.from.1.points_f64();
+    let tx = turn.to.0.points_f64();
+    let ty = turn.to.1.points_f64();
     let scale = f64::from(Turn::SCALE);
     let xx = f64::from(turn.turn.xx) / scale;
     let yx = f64::from(turn.turn.yx) / scale;

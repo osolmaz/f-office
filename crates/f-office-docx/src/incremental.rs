@@ -1,69 +1,42 @@
 //! Staged single-parse preparation (`PreparedDocx`) and resumable Page-1-first layout
 //! (`IncrementalLayout`) for interactive browser/app viewers.
 
-use std::sync::Arc;
+use std::ops::RangeInclusive;
+use std::rc::Rc;
 
 use f_office_fonts::FontDb;
-use f_office_opc::{Package, Relationship};
+use f_office_opc::Package;
 use f_office_paint::{DisplayList, Page};
 use f_office_units::count_factor;
 
-use crate::body::{Block, Body, Content, Paragraph, ParagraphId, ParagraphIds, Sections};
-use crate::comments::Comments;
+use crate::body::{Block, Content, Paragraph};
 use crate::font_choice::FontChoice;
-use crate::image_loader::PackageImageLoader;
 use crate::layout::{
-    BodyCursor, Context, EarlierPass, HeaderStyles, Layout, LayoutState, Pass, SectionLayout,
+    BodyCursor, Context, EarlierPass, Layout, LayoutState, Pass, list_label_props, mark_run_props,
 };
 use crate::numbering::Numbering;
-use crate::parts::{self, Reading};
-use crate::props::RunProps;
-use crate::reader::settings::ReaderSettings;
-use crate::styles::{FontTable, Settings, Styles, TableStyle, Theme};
-use crate::text::{FontNotes, Shaper, ShaperSettings};
+use crate::pass_loop::{PassDecision, PassLoop};
+use crate::props::{ListLevel, ListRef, MarkChange, RunProps};
+use crate::styles::{Styles, TableStyle};
+use crate::text::{Shaper, ShaperSettings};
 use crate::text_addresses::StoryParagraphs;
-use crate::text_blocks::{TextBlock, text_blocks};
-use crate::text_map::{TextMap, turned_apart};
+use crate::text_blocks::{IncrementalTextBlocks, TextBlock};
+use crate::text_map::{TextMap, TextMapDelta};
 use crate::web_settings::{HtmlDivs, HtmlDivsCache};
-use crate::{
-    ArtPictures, DateTime, Error, LaidOut, LoadedMain, Options, StoryParts, Warned, Warnings,
-    attach_parts, build_sections, equivalent_entries, mark_buffers, ns, params, profile, quirks,
-    quirks_and_device, read_custom_properties, read_main_document, stories_refer_to_styles,
-    text_addresses, warn_of_note_positions,
-};
+use crate::{ArtPictures, Error, LaidOut, Options, ParsedDocx, Warned, profile, text_addresses};
 
 /// A DOCX package parsed once and ready for fast font discovery and incremental layout.
 pub struct PreparedDocx {
     package: Package,
     profile: profile::Profile,
-    reader: ReaderSettings,
-    quirks: quirks::Quirks,
-    device: crate::grid::Device,
-    zone_minutes: i32,
-    main: String,
-    web_part: Option<String>,
-    paragraph_ids: ParagraphIds,
-    deleted_cell_label: ParagraphId,
-    properties: Arc<crate::properties::Properties>,
-    settings: Settings,
-    styles: Styles,
-    theme: Theme,
-    table: FontTable,
-    numbering: Numbering,
-    notes: crate::body::Notes,
-    endnotes: crate::body::Notes,
-    comments: Comments,
-    body: Body,
-    sections: Sections<SectionLayout>,
-    warnings: Warnings,
-    now: Option<DateTime>,
+    parsed: ParsedDocx,
 }
 
 impl std::fmt::Debug for PreparedDocx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedDocx")
-            .field("main", &self.main)
-            .field("blocks", &self.body.blocks.len())
+            .field("main", &self.parsed.main)
+            .field("blocks", &self.parsed.body.blocks.len())
             .finish_non_exhaustive()
     }
 }
@@ -77,115 +50,52 @@ impl PreparedDocx {
     /// Returns an error when the configuration does not resolve or the package/XML cannot be read.
     pub fn open(package: Package, options: &Options) -> Result<Self, Error> {
         let profile = options.profile().map_err(Error::Configuration)?;
-        let mut warnings = equivalent_entries(&package);
-        let paragraph_ids = ParagraphIds::default();
-        let (quirks, device, reader, zone_minutes) = quirks_and_device(&profile)?;
-        let device = device.with_device_places(options.device_places);
-        let main = package.main_document().map_err(Error::Package)?;
-        let relationships = parts::relationships(&package, &main, &mut warnings)?;
-        let related = |suffix: &str| {
-            Relationship::by_type(relationships, suffix).map(|rel| rel.target.clone())
-        };
-        let mut reading = Reading {
-            warnings: &mut warnings,
-            ids: &paragraph_ids,
-            settings: reader,
-            notes: None,
-            colors: f_office_drawingml::color::SchemeColors::default(),
-            styles: None,
-            small_frac: crate::props::SmallFractions::Off,
-        };
-        let image_loader = PackageImageLoader::new(&package);
-        let LoadedMain {
-            settings,
-            styles,
-            theme,
-            table,
-            numbering,
-            notes,
-            endnotes,
-            comments,
-            mut body,
-        } = read_main_document(
-            &package,
-            &image_loader,
-            &main,
-            &related,
-            reader,
-            &mut reading,
-        )?;
-        reading.styles = Some(&styles);
-        reading.small_frac = settings.small_frac;
-        body.place_pages(&reader.template_section(), settings.gutter_at_top);
-        attach_parts(
-            &package,
-            &image_loader,
-            (&main, relationships),
-            &theme,
-            &mut [&mut body.blocks],
-            &mut reading,
-        );
-        mark_buffers(&mut body.blocks, reader, relationships);
-        let mut stories = StoryParts::new(
-            &package,
-            &image_loader,
-            relationships,
-            (reader, &styles, &theme, settings.small_frac),
-            &paragraph_ids,
-        );
-        let sections = build_sections(&body.sections, &mut stories, &settings, reading.warnings)?;
-        warn_of_note_positions(&sections, (&notes, &endnotes), &main, reading.warnings);
-        let web_part = related(ns::REL_WEB_SETTINGS);
-        let properties = Arc::new(read_custom_properties(&package, &mut reading)?);
-        let deleted_cell_label = paragraph_ids.next();
+        let parsed = ParsedDocx::parse(&package, options, &profile)?;
         Ok(Self {
             package,
             profile,
-            reader,
-            quirks,
-            device,
-            zone_minutes,
-            main,
-            web_part,
-            paragraph_ids,
-            deleted_cell_label,
-            properties,
-            settings,
-            styles,
-            theme,
-            table,
-            numbering,
-            notes,
-            endnotes,
-            comments,
-            body,
-            sections,
-            warnings,
-            now: options.now,
+            parsed,
         })
     }
 
     /// Number of top-level blocks in the document body.
     #[must_use]
     pub fn block_count(&self) -> usize {
-        self.body.blocks.len()
+        self.parsed.body.blocks.len()
     }
 
     /// Quickly scans the parsed document for `(asked, tried)` font needs without running a dummy
     /// full-document layout pass.
+    ///
+    /// Fonts asked for by visible text are ordered ahead of fonts asked for only by paragraph
+    /// marks or empty runs, matching full-layout font warnings.
     #[must_use]
     pub fn font_needs(&self) -> Vec<(Option<String>, Vec<String>)> {
         let empty = FontDb::default();
         let font_choice = FontChoice::of(&empty, &self.profile);
-        let shaper_settings =
-            ShaperSettings::of(&self.settings, &self.quirks, self.device.dot_size());
-        let shaper = Shaper::new(&font_choice, &self.theme, &self.table, &shaper_settings);
-        let mut out = Vec::new();
-        let (_, default_run) = self.styles.paragraph(None, None);
-        shaper.collect_run_needs(&default_run, "", &mut out);
-        scan_blocks(&self.body.blocks, &self.styles, None, &shaper, &mut out);
-        for index in 0..self.sections.count() {
-            if let Some(section) = self.sections.get(index) {
+        let shaper_settings = ShaperSettings::of(
+            &self.parsed.settings,
+            &self.parsed.quirks,
+            self.parsed.device.dot_size(),
+        );
+        let shaper = Shaper::new(
+            &font_choice,
+            &self.parsed.theme,
+            &self.parsed.table,
+            &shaper_settings,
+        );
+        let mut collected = CollectedNeeds::default();
+        let mut numbering = (*self.parsed.numbering).clone();
+        scan_blocks(
+            &self.parsed.body.blocks,
+            &self.parsed.styles,
+            None,
+            &mut numbering,
+            &shaper,
+            &mut collected,
+        );
+        for index in 0..self.parsed.sections.count() {
+            if let Some(section) = self.parsed.sections.get(index) {
                 for story in [
                     section.headers.default.as_ref(),
                     section.headers.first.as_ref(),
@@ -197,21 +107,59 @@ impl PreparedDocx {
                 .into_iter()
                 .flatten()
                 {
-                    scan_blocks(&story.blocks, &self.styles, None, &shaper, &mut out);
+                    scan_blocks(
+                        &story.blocks,
+                        &self.parsed.styles,
+                        None,
+                        &mut numbering,
+                        &shaper,
+                        &mut collected,
+                    );
                 }
             }
         }
-        for notes in [&self.notes, &self.endnotes] {
-            scan_blocks(&notes.separator, &self.styles, None, &shaper, &mut out);
-            scan_blocks(&notes.continuation, &self.styles, None, &shaper, &mut out);
+        for notes in [&self.parsed.notes, &self.parsed.endnotes] {
+            if notes.by_id.is_empty() {
+                continue;
+            }
+            scan_blocks(
+                &notes.separator,
+                &self.parsed.styles,
+                None,
+                &mut numbering,
+                &shaper,
+                &mut collected,
+            );
+            scan_blocks(
+                &notes.continuation,
+                &self.parsed.styles,
+                None,
+                &mut numbering,
+                &shaper,
+                &mut collected,
+            );
             for blocks in notes.by_id.values() {
-                scan_blocks(blocks, &self.styles, None, &shaper, &mut out);
+                scan_blocks(
+                    blocks,
+                    &self.parsed.styles,
+                    None,
+                    &mut numbering,
+                    &shaper,
+                    &mut collected,
+                );
             }
         }
-        for comment in self.comments.by_id.values() {
-            scan_blocks(&comment.blocks, &self.styles, None, &shaper, &mut out);
+        for comment in self.parsed.comments.by_id.values() {
+            scan_blocks(
+                &comment.blocks,
+                &self.parsed.styles,
+                None,
+                &mut numbering,
+                &shaper,
+                &mut collected,
+            );
         }
-        out
+        collected.into_ordered()
     }
 
     /// Consumes the prepared document and starts an incremental Page-1-first layout.
@@ -221,23 +169,55 @@ impl PreparedDocx {
     }
 }
 
+#[derive(Default)]
+struct CollectedNeeds {
+    text: Vec<(Option<String>, Vec<String>)>,
+    marks: Vec<(Option<String>, Vec<String>)>,
+}
+
+impl CollectedNeeds {
+    fn into_ordered(mut self) -> Vec<(Option<String>, Vec<String>)> {
+        for need in self.marks {
+            if !self.text.contains(&need) {
+                self.text.push(need);
+            }
+        }
+        self.text
+    }
+}
+
+fn has_explicit_font(props: &RunProps) -> bool {
+    props.font_ascii.is_some()
+        || props.font_hansi.is_some()
+        || props.font_cs.is_some()
+        || props.font_east_asia.is_some()
+}
+
 fn scan_blocks(
     blocks: &[Block],
     styles: &Styles,
     table_style: Option<&TableStyle>,
+    numbering: &mut Numbering,
     shaper: &Shaper<'_>,
-    out: &mut Vec<(Option<String>, Vec<String>)>,
+    out: &mut CollectedNeeds,
 ) {
     for block in blocks {
         match block {
             Block::Paragraph(paragraph) => {
-                scan_paragraph(paragraph, styles, table_style, shaper, out);
+                scan_paragraph(paragraph, styles, table_style, numbering, shaper, out);
             }
             Block::Table(table) => {
                 let resolved_table = styles.table(table.props.style.as_deref());
                 for row in &table.rows {
                     for cell in &row.cells {
-                        scan_blocks(&cell.blocks, styles, Some(&resolved_table), shaper, out);
+                        scan_blocks(
+                            &cell.blocks,
+                            styles,
+                            Some(&resolved_table),
+                            numbering,
+                            shaper,
+                            out,
+                        );
                     }
                 }
             }
@@ -249,56 +229,152 @@ fn scan_paragraph(
     paragraph: &Paragraph,
     styles: &Styles,
     table_style: Option<&TableStyle>,
+    numbering: &mut Numbering,
     shaper: &Shaper<'_>,
-    out: &mut Vec<(Option<String>, Vec<String>)>,
+    out: &mut CollectedNeeds,
 ) {
-    let (_, base_run) = styles.paragraph(paragraph.props.style.as_deref(), table_style);
-    let mut mark_run = base_run.clone();
-    mark_run.apply(&paragraph.props.mark);
-    shaper.collect_run_needs(&mark_run, "", out);
+    let (mut para_props, base_run) =
+        styles.paragraph(paragraph.props.style.as_deref(), table_style);
+    para_props.apply(&paragraph.props);
+    let mark_run = mark_run_props(styles, &base_run, &para_props);
+    shaper.collect_run_needs(&mark_run, "", &mut out.marks);
+    collect_list_label_needs(
+        paragraph,
+        (&para_props, &mark_run),
+        (styles, table_style),
+        numbering,
+        shaper,
+        out,
+    );
     for run in &paragraph.runs {
-        let mut resolved = base_run.clone();
-        if let Some(style_id) = run.style.as_deref() {
-            styles.apply_character(&mut resolved, style_id);
+        scan_run(run, &base_run, styles, numbering, shaper, out);
+    }
+}
+
+fn collect_list_label_needs(
+    paragraph: &Paragraph,
+    (para_props, mark_run): (&crate::props::ParaProps, &RunProps),
+    (styles, table_style): (&Styles, Option<&TableStyle>),
+    numbering: &mut Numbering,
+    shaper: &Shaper<'_>,
+    out: &mut CollectedNeeds,
+) {
+    let flags = paragraph.props.flags();
+    if flags.section_end || flags.continuous_end {
+        return;
+    }
+    let ilvl = para_props
+        .numbering_level
+        .unwrap_or(ListLevel::FIRST)
+        .index();
+    let list = para_props.numbering.and_then(ListRef::id).zip(ilvl);
+    let original_list = match &paragraph.props.original {
+        Some(original) => {
+            let props = styles.paragraph_properties_without_list_level(original, table_style);
+            let orig_ilvl = props.numbering_level.unwrap_or(ListLevel::FIRST).index();
+            props.numbering.and_then(ListRef::id).zip(orig_ilvl)
         }
-        resolved.apply(&run.props);
-        let mut text = String::new();
-        for item in &run.content {
-            match item {
-                Content::Text(s) => text.push_str(s),
-                Content::Drawing(drawing) => {
-                    scan_blocks(&drawing.shape.blocks, styles, None, shaper, out);
-                    for (_, _, child) in &drawing.shape.parts {
-                        scan_blocks(&child.blocks, styles, None, shaper, out);
-                    }
-                }
-                Content::Floating(floating) => {
-                    scan_blocks(&floating.blocks, styles, None, shaper, out);
-                    for (_, _, child) in &floating.parts {
-                        scan_blocks(&child.blocks, styles, None, shaper, out);
-                    }
-                }
-                Content::Stack(_)
-                | Content::Grown(_)
-                | Content::Radical(_)
-                | Content::Accent(_)
-                | Content::Matrix(_)
-                | Content::MathBar(_)
-                | Content::MathSlash(_)
-                | Content::MathLimit(_)
-                | Content::GroupChr(_)
-                | Content::MathBox(_)
-                | Content::Scripts(_) => {
-                    let math_run = RunProps {
-                        font_ascii: Some(crate::props::FontRef::Name("Cambria Math".into())),
-                        ..RunProps::default()
-                    };
-                    shaper.collect_run_needs(&math_run, "x", out);
-                }
-                _ => {}
+        None => list,
+    };
+    let change = paragraph.props.mark_change;
+    let new = list.filter(|_| change != Some(MarkChange::Deleted));
+    let original = original_list.filter(|_| change != Some(MarkChange::Inserted));
+    let Some(label) = numbering.next_label(new, original) else {
+        return;
+    };
+    if label.picture || label.text.is_empty() {
+        return;
+    }
+    let rtl = para_props.bidi.unwrap_or(false);
+    let label_props = list_label_props(shaper, &label, mark_run, rtl);
+    shaper.collect_run_needs(&label_props, &label.text, &mut out.text);
+}
+
+fn scan_run(
+    run: &crate::body::Run,
+    base_run: &RunProps,
+    styles: &Styles,
+    numbering: &mut Numbering,
+    shaper: &Shaper<'_>,
+    out: &mut CollectedNeeds,
+) {
+    let mut resolved = base_run.clone();
+    if let Some(style_id) = run.style.as_deref() {
+        styles.apply_character(&mut resolved, style_id);
+    }
+    resolved.apply(&run.props);
+    let mut text = String::new();
+    let mut has_visible_item = false;
+    let mut needs_math = resolved.math == Some(true);
+    for item in &run.content {
+        let (visible, math) = scan_run_item(item, styles, numbering, shaper, &mut text, out);
+        has_visible_item |= visible;
+        needs_math |= math;
+    }
+    if needs_math {
+        shaper.collect_math_needs(&resolved, &mut out.text);
+    }
+    if has_visible_item {
+        shaper.collect_run_needs(&resolved, &text, &mut out.text);
+    } else if has_explicit_font(&run.props) {
+        shaper.collect_run_needs(&resolved, "", &mut out.marks);
+    }
+}
+
+fn scan_run_item(
+    item: &Content,
+    styles: &Styles,
+    numbering: &mut Numbering,
+    shaper: &Shaper<'_>,
+    text: &mut String,
+    out: &mut CollectedNeeds,
+) -> (bool, bool) {
+    match item {
+        Content::Text(s) => {
+            text.push_str(s);
+            (!s.is_empty(), false)
+        }
+        Content::PageNumber
+        | Content::PageCount
+        | Content::CheckBox(_)
+        | Content::Date(_)
+        | Content::DocProperty(_)
+        | Content::StyleRef(_)
+        | Content::PageRef(_)
+        | Content::NumberRef(_)
+        | Content::If(_)
+        | Content::FootnoteReference(_, _)
+        | Content::FootnoteMark
+        | Content::EndnoteReference(_, _)
+        | Content::EndnoteMark
+        | Content::Tab
+        | Content::PositionTab { .. } => (true, false),
+        Content::Drawing(drawing) => {
+            scan_blocks(&drawing.shape.blocks, styles, None, numbering, shaper, out);
+            for (_, _, child) in &drawing.shape.parts {
+                scan_blocks(&child.blocks, styles, None, numbering, shaper, out);
             }
+            (false, false)
         }
-        shaper.collect_run_needs(&resolved, &text, out);
+        Content::Floating(floating) => {
+            scan_blocks(&floating.blocks, styles, None, numbering, shaper, out);
+            for (_, _, child) in &floating.parts {
+                scan_blocks(&child.blocks, styles, None, numbering, shaper, out);
+            }
+            (false, false)
+        }
+        Content::Stack(_)
+        | Content::Grown(_)
+        | Content::Radical(_)
+        | Content::Accent(_)
+        | Content::Matrix(_)
+        | Content::MathBar(_)
+        | Content::MathSlash(_)
+        | Content::MathLimit(_)
+        | Content::GroupChr(_)
+        | Content::MathBox(_)
+        | Content::Scripts(_) => (false, true),
+        _ => (false, false),
     }
 }
 
@@ -310,10 +386,15 @@ pub enum LayoutStep {
         new_pages: Vec<Page>,
         /// Total pages currently emitted to the viewer.
         total_pages: usize,
-        /// Updated text blocks snapshot for the currently laid-out pages (when `new_pages` is non-empty).
-        text_blocks: Option<Vec<TextBlock>>,
-        /// Updated text map snapshot for the currently laid-out pages (when `new_pages` is non-empty).
-        text_map: Option<TextMap>,
+        /// Initial body text-block skeleton emitted once on the first page batch.
+        initial_text_blocks: Option<Vec<TextBlock>>,
+        /// Incremental `(block_index, page_indices)` page-span updates for newly laid-out lines.
+        text_block_pages: Vec<(usize, RangeInclusive<usize>)>,
+        /// Initial empty text map (paragraph addresses and marks) emitted once on the first page
+        /// batch.
+        initial_text_map: Option<TextMap>,
+        /// Compact line delta covering only lines newly emitted in this slice.
+        text_map_delta: Option<TextMapDelta>,
         /// Target PDF writer for page/picture post-processing.
         writer: f_office_paint::Writer,
         /// Approximate count of blocks processed in the current pass.
@@ -324,7 +405,14 @@ pub enum LayoutStep {
         pass: u8,
     },
     /// All passes finished; final document layout matches synchronous [`crate::layout_lines`].
-    Finished(Warned<LaidOut>),
+    Finished {
+        /// Final laid-out document and accumulated warnings.
+        laid_out: Warned<LaidOut>,
+        /// Total body blocks in the document (matching `Progress::blocks_total`).
+        blocks_total: usize,
+        /// Final one-based pass number that produced `laid_out`.
+        pass: u8,
+    },
 }
 
 /// Resumable, chunked layout state machine over a [`PreparedDocx`].
@@ -334,20 +422,20 @@ pub struct IncrementalLayout {
     cursor: BodyCursor,
     earlier: EarlierPass,
     html_divs_cache: HtmlDivsCache,
-    pass_number: u8,
-    further_remaining: usize,
-    stored_refs: bool,
-    final_stored_refs_pass: bool,
-    font_notes: FontNotes,
+    pass_loop: PassLoop,
     emitted_pages: usize,
-    emitted_header_footer_lines: Vec<crate::PlacedLine>,
+    indexed_body_lines: usize,
+    story_paragraphs: Option<StoryParagraphs>,
+    initial_text_blocks: Option<Vec<TextBlock>>,
+    initial_text_map: Option<TextMap>,
+    text_block_tracker: IncrementalTextBlocks,
     finished: bool,
 }
 
 impl std::fmt::Debug for IncrementalLayout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IncrementalLayout")
-            .field("pass_number", &self.pass_number)
+            .field("pass_number", &self.pass_loop.pass_number())
             .field("emitted_pages", &self.emitted_pages)
             .field("blocks_done", &self.cursor.blocks_done)
             .field("finished", &self.finished)
@@ -359,19 +447,29 @@ impl IncrementalLayout {
     /// Creates a resumable layout starting before block 0 of Pass 1.
     #[must_use]
     pub fn new(prepared: PreparedDocx) -> Self {
+        let parsed = &prepared.parsed;
+        let story_paragraphs = text_addresses::story_paragraphs(
+            &parsed.body.blocks,
+            &parsed.sections,
+            (&parsed.notes, &parsed.endnotes),
+        );
+        let initial_text_map = TextMap::from_paragraphs(story_paragraphs.clone());
+        let toc = parsed.body.table_of_contents.as_ref();
+        let (initial_text_blocks, text_block_tracker) =
+            IncrementalTextBlocks::new(&parsed.body.blocks, (&parsed.styles, toc));
         Self {
             prepared,
             state: None,
             cursor: BodyCursor::default(),
             earlier: EarlierPass::default(),
             html_divs_cache: None,
-            pass_number: 1,
-            further_remaining: params::FURTHER_PASSES,
-            stored_refs: false,
-            final_stored_refs_pass: false,
-            font_notes: FontNotes::default(),
+            pass_loop: PassLoop::new(),
             emitted_pages: 0,
-            emitted_header_footer_lines: Vec::new(),
+            indexed_body_lines: 0,
+            story_paragraphs: Some(story_paragraphs),
+            initial_text_blocks: Some(initial_text_blocks),
+            initial_text_map: Some(initial_text_map),
+            text_block_tracker,
             finished: false,
         }
     }
@@ -394,77 +492,68 @@ impl IncrementalLayout {
         max_new_pages: Option<usize>,
         max_blocks: usize,
     ) -> Result<LayoutStep, Error> {
-        let blocks_total = self.prepared.body.blocks.len();
+        let parsed = &self.prepared.parsed;
+        let blocks_total = parsed.body.blocks.len();
         let font_choice = FontChoice::of(fonts, &self.prepared.profile);
         let html_divs = HtmlDivs::from_cache(
             &self.prepared.package,
-            self.prepared.web_part.clone(),
-            (&self.prepared.paragraph_ids, self.prepared.reader),
+            parsed.web_part.clone(),
+            (&parsed.paragraph_ids, parsed.reader),
             self.html_divs_cache.take(),
         );
         let context = Context {
-            main: &self.prepared.main,
-            styles: &self.prepared.styles,
-            settings: &self.prepared.settings,
+            main: &parsed.main,
+            styles: &parsed.styles,
+            settings: &parsed.settings,
             html_divs: &html_divs,
-            numbering: self.prepared.numbering.clone(),
-            notes: self.prepared.notes.clone(),
-            endnotes: self.prepared.endnotes.clone(),
-            comments: self.prepared.comments.clone(),
-            device: self.prepared.device,
-            quirks: self.prepared.quirks,
-            now: self.prepared.now,
-            properties: Arc::clone(&self.prepared.properties),
-            zone_minutes: self.prepared.zone_minutes,
+            numbering: Rc::clone(&parsed.numbering),
+            notes: Rc::clone(&parsed.notes),
+            endnotes: Rc::clone(&parsed.endnotes),
+            comments: Rc::clone(&parsed.comments),
+            device: parsed.device,
+            quirks: parsed.quirks,
+            now: parsed.now,
+            properties: std::sync::Arc::clone(&parsed.properties),
+            zone_minutes: parsed.zone_minutes,
             earlier: std::mem::take(&mut self.earlier),
-            deleted_cell_label: self.prepared.deleted_cell_label,
+            deleted_cell_label: parsed.deleted_cell_label,
             art,
         };
         let stories = context.for_stories();
-        let shaper_settings = ShaperSettings::of(
-            &self.prepared.settings,
-            &self.prepared.quirks,
-            self.prepared.device.dot_size(),
-        );
+        let shaper_settings =
+            ShaperSettings::of(&parsed.settings, &parsed.quirks, parsed.device.dot_size());
         let mut layout = if let Some(state) = self.state.take() {
             Layout::from_state(
                 (&context, &stories),
-                &self.prepared.sections,
+                &parsed.sections,
                 &font_choice,
-                &self.prepared.theme,
-                &self.prepared.table,
+                &parsed.theme,
+                &parsed.table,
                 state,
             )
         } else {
-            let shaper = Shaper::new(
-                &font_choice,
-                &self.prepared.theme,
-                &self.prepared.table,
-                &shaper_settings,
-            );
-            let mut fresh = Layout::new((&context, &stories), &self.prepared.sections, shaper);
-            fresh.begin_body(&self.prepared.body);
+            let shaper = Shaper::new(&font_choice, &parsed.theme, &parsed.table, &shaper_settings);
+            let mut fresh = Layout::new((&context, &stories), &parsed.sections, shaper);
+            fresh.begin_body(&parsed.body);
             fresh
         };
 
-        let stop_pages = if self.pass_number == 1 {
+        let active_pass = self.pass_loop.pass_number();
+        let stop_pages = if active_pass == 1 {
             max_new_pages.map(|n| self.emitted_pages.saturating_add(n))
         } else {
             None
         };
-        layout.step_body(
-            &self.prepared.body,
-            &mut self.cursor,
-            stop_pages,
-            max_blocks,
-        );
+        layout.step_body(&parsed.body, &mut self.cursor, stop_pages, max_blocks);
 
-        if !self.cursor.is_done(self.prepared.sections.count()) {
-            let (new_pages, text_blocks_out, text_map_out) = collect_mid_pass_preview(
-                &self.prepared,
-                self.pass_number,
+        if !self.cursor.is_done(parsed.sections.count()) {
+            let preview = collect_mid_pass_preview(
+                active_pass,
                 &mut self.emitted_pages,
-                &mut self.emitted_header_footer_lines,
+                &mut self.indexed_body_lines,
+                &mut self.initial_text_blocks,
+                &mut self.initial_text_map,
+                &mut self.text_block_tracker,
                 &mut layout,
                 &font_choice,
             );
@@ -472,14 +561,16 @@ impl IncrementalLayout {
             self.earlier = context.earlier;
             self.html_divs_cache = html_divs.into_cache();
             return Ok(LayoutStep::Progress {
-                new_pages,
+                new_pages: preview.new_pages,
                 total_pages: self.emitted_pages,
-                text_blocks: text_blocks_out,
-                text_map: text_map_out,
+                initial_text_blocks: preview.initial_text_blocks,
+                text_block_pages: preview.text_block_pages,
+                initial_text_map: preview.initial_text_map,
+                text_map_delta: preview.text_map_delta,
                 writer: self.prepared.profile.writer(),
                 blocks_done: self.cursor.blocks_done.min(blocks_total),
                 blocks_total,
-                pass: self.pass_number,
+                pass: active_pass,
             });
         }
 
@@ -496,17 +587,26 @@ impl IncrementalLayout {
         html_divs_cache: HtmlDivsCache,
         pass: &mut Pass,
     ) -> Result<LayoutStep, Error> {
-        let blocks_total = self.prepared.body.blocks.len();
-        match self.evaluate_pass_transition(earlier_done, pass) {
-            PassAction::Continue(next_earlier) => {
+        let blocks_total = self.prepared.parsed.body.blocks.len();
+        let finished_pass = self.pass_loop.pass_number();
+        match self.pass_loop.advance(
+            &self.prepared.parsed.body,
+            &self.prepared.parsed.sections,
+            earlier_done,
+            pass,
+        ) {
+            PassDecision::Continue(next_earlier) => {
                 let mut new_pages = Vec::new();
-                let mut text_blocks_out = None;
-                let mut text_map_out = None;
-                if self.pass_number == 1 && pass.list.pages().len() > self.emitted_pages {
+                let mut initial_text_blocks = None;
+                let mut text_block_pages = Vec::new();
+                let mut initial_text_map = None;
+                let mut text_map_delta = None;
+                if finished_pass == 1 && pass.list.pages().len() > self.emitted_pages {
+                    let prev_emitted = self.emitted_pages;
                     let raw = pass
                         .list
                         .pages()
-                        .get(self.emitted_pages..)
+                        .get(prev_emitted..)
                         .unwrap_or_default()
                         .to_vec();
                     let font_choice = FontChoice::of(fonts, &self.prepared.profile);
@@ -514,207 +614,163 @@ impl IncrementalLayout {
                         .draw_symbol_stand_ins(DisplayList::new(raw))
                         .into_pages();
                     self.emitted_pages = pass.list.pages().len();
-                    let (tb, tm) = self.build_preview_text(&pass.lines);
-                    text_blocks_out = Some(tb);
-                    text_map_out = Some(tm);
+                    let trailing_lines: Vec<crate::PlacedLine> = pass
+                        .lines
+                        .iter()
+                        .filter(|line| line.page >= prev_emitted)
+                        .cloned()
+                        .collect();
+                    initial_text_blocks = self.initial_text_blocks.take();
+                    text_block_pages = self.text_block_tracker.update(&trailing_lines);
+                    initial_text_map = self.initial_text_map.take();
+                    let delta = TextMap::delta_from_placed(trailing_lines);
+                    if !delta.is_empty() {
+                        text_map_delta = Some(delta);
+                    }
                 }
                 self.earlier = *next_earlier;
                 self.cursor = BodyCursor::default();
                 self.state = None;
-                self.pass_number = self.pass_number.saturating_add(1);
                 self.html_divs_cache = html_divs_cache;
                 Ok(LayoutStep::Progress {
                     new_pages,
                     total_pages: self.emitted_pages,
-                    text_blocks: text_blocks_out,
-                    text_map: text_map_out,
+                    initial_text_blocks,
+                    text_block_pages,
+                    initial_text_map,
+                    text_map_delta,
                     writer: self.prepared.profile.writer(),
                     blocks_done: 0,
                     blocks_total,
-                    pass: self.pass_number,
+                    pass: self.pass_loop.pass_number(),
                 })
             }
-            PassAction::Done => {
-                let mut taken = Pass {
-                    list: std::mem::replace(&mut pass.list, DisplayList::new(Vec::new())),
-                    wraps: std::mem::take(&mut pass.wraps),
-                    bookmarks: std::mem::take(&mut pass.bookmarks),
-                    bookmark_numbers: std::mem::take(&mut pass.bookmark_numbers),
-                    styles: std::mem::take(&mut pass.styles),
-                    note_places: std::mem::take(&mut pass.note_places),
-                    later_anchors: std::mem::take(&mut pass.later_anchors),
-                    note_heights: std::mem::take(&mut pass.note_heights),
-                    notes_missed: pass.notes_missed,
-                    lines: std::mem::take(&mut pass.lines),
-                    tables: std::mem::take(&mut pass.tables),
-                    warnings: std::mem::take(&mut pass.warnings),
-                    font_notes: std::mem::take(&mut pass.font_notes),
-                };
-                self.font_notes.add(taken.font_notes);
-                taken.font_notes = std::mem::take(&mut self.font_notes);
-                let paragraphs: StoryParagraphs = text_addresses::story_paragraphs(
-                    &self.prepared.body.blocks,
-                    &self.prepared.sections,
-                    (&self.prepared.notes, &self.prepared.endnotes),
-                );
-                let warnings = std::mem::take(&mut self.prepared.warnings);
-                let html_divs = HtmlDivs::from_cache(
-                    &self.prepared.package,
-                    self.prepared.web_part.clone(),
-                    (&self.prepared.paragraph_ids, self.prepared.reader),
-                    html_divs_cache,
-                );
-                let font_choice = FontChoice::of(fonts, &self.prepared.profile);
-                let laid_out = LaidOut::of(
-                    taken,
-                    (&self.prepared.body, &self.prepared.styles, paragraphs),
-                    (html_divs, &font_choice, self.prepared.profile.writer()),
-                    warnings,
-                )?;
-                let laid_out = laid_out.map(|lo| LaidOut {
-                    list: font_choice.draw_symbol_stand_ins(lo.list),
-                    ..lo
-                });
-                self.finished = true;
-                Ok(LayoutStep::Finished(laid_out))
+            PassDecision::Done => {
+                self.finish_final_pass(fonts, html_divs_cache, pass, blocks_total, finished_pass)
             }
         }
     }
 
-    fn build_preview_text(&self, body_placed: &[crate::PlacedLine]) -> (Vec<TextBlock>, TextMap) {
-        build_preview_text_for(
-            &self.prepared,
-            &self.emitted_header_footer_lines,
-            body_placed,
-        )
-    }
-
-    fn evaluate_pass_transition(
+    fn finish_final_pass(
         &mut self,
-        mut earlier: EarlierPass,
+        fonts: &FontDb,
+        html_divs_cache: HtmlDivsCache,
         pass: &mut Pass,
-    ) -> PassAction {
-        if self.pass_number == 1 {
-            let counts = crate::body::refers_to_pages(&self.prepared.body.blocks);
-            let header_fields = stories_refer_to_styles(&self.prepared.sections);
-            if !counts
-                && pass.wraps.is_empty()
-                && !header_fields
-                && pass.note_places.is_empty()
-                && pass.later_anchors.is_empty()
-                && !pass.notes_missed
-            {
-                return PassAction::Done;
-            }
-            let page_count = count_factor(pass.list.pages().len());
-            self.stored_refs = crate::body::refers_to_pages_and_numbers(&self.prepared.body.blocks);
-            self.font_notes.add(std::mem::take(&mut pass.font_notes));
-            return PassAction::Continue(Box::new(EarlierPass {
-                page_count: counts.then_some(page_count),
-                wraps: std::mem::take(&mut pass.wraps),
-                bookmarks: Some(std::mem::take(&mut pass.bookmarks)),
-                bookmark_numbers: std::mem::take(&mut pass.bookmark_numbers),
-                stored_number_refs: self.stored_refs,
-                header_styles: if header_fields {
-                    std::mem::take(&mut pass.styles)
-                } else {
-                    HeaderStyles::default()
-                },
-                note_places: std::mem::take(&mut pass.note_places),
-                later_anchors: std::mem::take(&mut pass.later_anchors),
-                note_heights: std::mem::take(&mut pass.note_heights),
-            }));
-        }
-
-        if self.final_stored_refs_pass {
-            return PassAction::Done;
-        }
-
-        if self.further_remaining > 0 {
-            let moved = earlier.wraps.after(&pass.wraps);
-            let grew = earlier.later_anchors.join(&pass.later_anchors);
-            let converged = moved.is_none()
-                && earlier.bookmarks.as_ref() == Some(&pass.bookmarks)
-                && pass.bookmark_numbers == earlier.bookmark_numbers
-                && pass.note_places == earlier.note_places
-                && !grew
-                && !pass.notes_missed;
-            if !converged {
-                self.further_remaining -= 1;
-                if let Some(wraps) = moved {
-                    earlier.wraps = wraps;
-                }
-                earlier.bookmarks = Some(std::mem::take(&mut pass.bookmarks));
-                earlier.bookmark_numbers = std::mem::take(&mut pass.bookmark_numbers);
-                earlier.note_places = std::mem::take(&mut pass.note_places);
-                earlier.note_heights = std::mem::take(&mut pass.note_heights);
-                self.font_notes.add(std::mem::take(&mut pass.font_notes));
-                return PassAction::Continue(Box::new(earlier));
-            }
-        }
-
-        if self.stored_refs {
-            self.final_stored_refs_pass = true;
-            earlier.bookmarks = Some(std::mem::take(&mut pass.bookmarks));
-            earlier.stored_number_refs = false;
-            self.font_notes.add(std::mem::take(&mut pass.font_notes));
-            return PassAction::Continue(Box::new(earlier));
-        }
-
-        PassAction::Done
+        blocks_total: usize,
+        finished_pass: u8,
+    ) -> Result<LayoutStep, Error> {
+        let mut taken = Pass {
+            list: std::mem::replace(&mut pass.list, DisplayList::new(Vec::new())),
+            wraps: std::mem::take(&mut pass.wraps),
+            bookmarks: std::mem::take(&mut pass.bookmarks),
+            bookmark_numbers: std::mem::take(&mut pass.bookmark_numbers),
+            styles: std::mem::take(&mut pass.styles),
+            note_places: std::mem::take(&mut pass.note_places),
+            later_anchors: std::mem::take(&mut pass.later_anchors),
+            note_heights: std::mem::take(&mut pass.note_heights),
+            notes_missed: pass.notes_missed,
+            lines: std::mem::take(&mut pass.lines),
+            tables: std::mem::take(&mut pass.tables),
+            warnings: std::mem::take(&mut pass.warnings),
+            font_notes: std::mem::take(&mut pass.font_notes),
+        };
+        self.pass_loop.merge_final_font_notes(&mut taken);
+        let parsed = &mut self.prepared.parsed;
+        let paragraphs = self.story_paragraphs.take().unwrap_or_else(|| {
+            text_addresses::story_paragraphs(
+                &parsed.body.blocks,
+                &parsed.sections,
+                (&parsed.notes, &parsed.endnotes),
+            )
+        });
+        let warnings = std::mem::take(&mut parsed.warnings);
+        let html_divs = HtmlDivs::from_cache(
+            &self.prepared.package,
+            parsed.web_part.clone(),
+            (&parsed.paragraph_ids, parsed.reader),
+            html_divs_cache,
+        );
+        let font_choice = FontChoice::of(fonts, &self.prepared.profile);
+        let laid_out = LaidOut::of(
+            taken,
+            (&parsed.body, &parsed.styles, paragraphs),
+            (html_divs, &font_choice, self.prepared.profile.writer()),
+            warnings,
+        )?;
+        let laid_out = laid_out.map(|lo| LaidOut {
+            list: font_choice.draw_symbol_stand_ins(lo.list),
+            ..lo
+        });
+        self.finished = true;
+        Ok(LayoutStep::Finished {
+            laid_out,
+            blocks_total,
+            pass: finished_pass,
+        })
     }
 }
 
+struct MidPassPreview {
+    new_pages: Vec<Page>,
+    initial_text_blocks: Option<Vec<TextBlock>>,
+    text_block_pages: Vec<(usize, RangeInclusive<usize>)>,
+    initial_text_map: Option<TextMap>,
+    text_map_delta: Option<TextMapDelta>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal slice preview collector mutating disjoint incremental state fields"
+)]
 fn collect_mid_pass_preview(
-    prepared: &PreparedDocx,
     pass_number: u8,
     emitted_pages: &mut usize,
-    emitted_header_footer_lines: &mut Vec<crate::PlacedLine>,
+    indexed_body_lines: &mut usize,
+    initial_text_blocks: &mut Option<Vec<TextBlock>>,
+    initial_text_map: &mut Option<TextMap>,
+    text_block_tracker: &mut IncrementalTextBlocks,
     layout: &mut Layout<'_>,
     font_choice: &FontChoice<'_>,
-) -> (Vec<Page>, Option<Vec<TextBlock>>, Option<TextMap>) {
+) -> MidPassPreview {
     if pass_number != 1 || layout.finished_page_count() <= *emitted_pages {
-        return (Vec::new(), None, None);
+        return MidPassPreview {
+            new_pages: Vec::new(),
+            initial_text_blocks: None,
+            text_block_pages: Vec::new(),
+            initial_text_map: None,
+            text_map_delta: None,
+        };
     }
     let finished_now = layout.finished_page_count();
     let provisional_count = count_factor(finished_now);
     let mut new_pages = Vec::new();
+    let mut slice_header_footer_lines = Vec::new();
     for idx in *emitted_pages..finished_now {
         if let Some((page, header_footer_lines)) = layout.preview_page(idx, provisional_count) {
             new_pages.push(page);
-            emitted_header_footer_lines.extend(header_footer_lines);
+            slice_header_footer_lines.extend(header_footer_lines);
         }
     }
     let new_pages = font_choice
         .draw_symbol_stand_ins(DisplayList::new(new_pages))
         .into_pages();
     *emitted_pages = finished_now;
-    let (tb, tm) =
-        build_preview_text_for(prepared, emitted_header_footer_lines, layout.placed_lines());
-    (new_pages, Some(tb), Some(tm))
-}
 
-fn build_preview_text_for(
-    prepared: &PreparedDocx,
-    emitted_header_footer_lines: &[crate::PlacedLine],
-    body_placed: &[crate::PlacedLine],
-) -> (Vec<TextBlock>, TextMap) {
-    let mut combined = Vec::with_capacity(body_placed.len() + emitted_header_footer_lines.len());
-    combined.extend(body_placed.iter().cloned());
-    combined.extend(emitted_header_footer_lines.iter().cloned());
-    let (lines, turned) = turned_apart(combined);
-    let toc = prepared.body.table_of_contents.as_ref();
-    let tb = text_blocks(&prepared.body.blocks, &lines, (&prepared.styles, toc));
-    let paragraphs = text_addresses::story_paragraphs(
-        &prepared.body.blocks,
-        &prepared.sections,
-        (&prepared.notes, &prepared.endnotes),
-    );
-    let tm = TextMap::new(paragraphs, &lines, turned);
-    (tb, tm)
-}
+    let body_placed = layout.placed_lines();
+    let new_body_slice = body_placed.get(*indexed_body_lines..).unwrap_or_default();
+    let text_block_pages = text_block_tracker.update(new_body_slice);
+    let mut delta_lines =
+        Vec::with_capacity(new_body_slice.len() + slice_header_footer_lines.len());
+    delta_lines.extend(new_body_slice.iter().cloned());
+    delta_lines.extend(slice_header_footer_lines);
+    *indexed_body_lines = body_placed.len();
 
-enum PassAction {
-    Continue(Box<EarlierPass>),
-    Done,
+    let delta = TextMap::delta_from_placed(delta_lines);
+    MidPassPreview {
+        new_pages,
+        initial_text_blocks: initial_text_blocks.take(),
+        text_block_pages,
+        initial_text_map: initial_text_map.take(),
+        text_map_delta: (!delta.is_empty()).then_some(delta),
+    }
 }

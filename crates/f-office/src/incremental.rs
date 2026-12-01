@@ -27,6 +27,8 @@ pub struct LayoutProgress {
     pub pass: u8,
     /// Whether all layout passes have completed and the [`Document`] holds final pages.
     pub complete: bool,
+    /// Final accumulated warnings once `complete` is `true`, or `None` while layout is in progress.
+    pub warnings: Option<Warnings>,
 }
 
 /// A DOCX file opened and parsed once, ready for fast font discovery and incremental layout.
@@ -158,8 +160,10 @@ impl Document {
         match step {
             LayoutStep::Progress {
                 new_pages,
-                text_blocks,
-                text_map,
+                initial_text_blocks,
+                text_block_pages,
+                initial_text_map,
+                text_map_delta,
                 writer,
                 blocks_done,
                 blocks_total,
@@ -169,14 +173,24 @@ impl Document {
                 let mut warnings = Warnings::new();
                 let list = post_process_list(DisplayList::new(new_pages), &writer, &mut warnings);
                 let page_count = list.pages().len();
+                let mut text_blocks = initial_text_blocks.unwrap_or_default();
+                for (idx, span) in text_block_pages {
+                    if let Some(block) = text_blocks.get_mut(idx) {
+                        block.page_indices = Some(span);
+                    }
+                }
+                let mut text_map = initial_text_map.unwrap_or_default();
+                if let Some(delta) = text_map_delta {
+                    text_map.extend_delta(delta);
+                }
                 let doc = Self {
                     list,
                     #[cfg(any(test, feature = "development"))]
                     lines: Vec::new(),
                     #[cfg(any(test, feature = "development"))]
                     tables: Vec::new(),
-                    text_blocks: text_blocks.unwrap_or_default(),
-                    text_map: text_map.unwrap_or_default(),
+                    text_blocks,
+                    text_map,
                 };
                 let progress = LayoutProgress {
                     page_count,
@@ -185,6 +199,7 @@ impl Document {
                     blocks_total,
                     pass,
                     complete: false,
+                    warnings: None,
                 };
                 Ok((
                     Warned::new(doc, warnings),
@@ -192,16 +207,21 @@ impl Document {
                     progress,
                 ))
             }
-            LayoutStep::Finished(laid_out) => {
+            LayoutStep::Finished {
+                laid_out,
+                blocks_total,
+                pass,
+            } => {
                 let (doc, warnings) = finish_laid_out(laid_out);
                 let page_count = doc.page_count();
                 let progress = LayoutProgress {
                     page_count,
                     invalidated_pages: Vec::new(),
-                    blocks_done: page_count,
-                    blocks_total: page_count,
-                    pass: 1,
+                    blocks_done: blocks_total,
+                    blocks_total,
+                    pass,
                     complete: true,
+                    warnings: Some(warnings.clone()),
                 };
                 Ok((Warned::new(doc, warnings), None, progress))
             }
@@ -213,8 +233,10 @@ fn apply_step(document: &mut Document, step: LayoutStep) -> LayoutProgress {
     match step {
         LayoutStep::Progress {
             new_pages,
-            text_blocks,
-            text_map,
+            initial_text_blocks,
+            text_block_pages,
+            initial_text_map,
+            text_map_delta,
             writer,
             blocks_done,
             blocks_total,
@@ -229,11 +251,19 @@ fn apply_step(document: &mut Document, step: LayoutStep) -> LayoutProgress {
                 pages.extend(batch.into_pages());
                 document.list = DisplayList::new(pages);
             }
-            if let Some(tb) = text_blocks {
+            if let Some(tb) = initial_text_blocks {
                 document.text_blocks = tb;
             }
-            if let Some(tm) = text_map {
+            for (idx, span) in text_block_pages {
+                if let Some(block) = document.text_blocks.get_mut(idx) {
+                    block.page_indices = Some(span);
+                }
+            }
+            if let Some(tm) = initial_text_map {
                 document.text_map = tm;
+            }
+            if let Some(delta) = text_map_delta {
+                document.text_map.extend_delta(delta);
             }
             LayoutProgress {
                 page_count: document.page_count(),
@@ -242,10 +272,15 @@ fn apply_step(document: &mut Document, step: LayoutStep) -> LayoutProgress {
                 blocks_total,
                 pass,
                 complete: false,
+                warnings: None,
             }
         }
-        LayoutStep::Finished(laid_out) => {
-            let (final_doc, _warnings) = finish_laid_out(laid_out);
+        LayoutStep::Finished {
+            laid_out,
+            blocks_total,
+            pass,
+        } => {
+            let (final_doc, warnings) = finish_laid_out(laid_out);
             let invalidated_pages: Vec<usize> = document
                 .list
                 .pages()
@@ -259,10 +294,11 @@ fn apply_step(document: &mut Document, step: LayoutStep) -> LayoutProgress {
             LayoutProgress {
                 page_count,
                 invalidated_pages,
-                blocks_done: page_count,
-                blocks_total: page_count,
-                pass: 1,
+                blocks_done: blocks_total,
+                blocks_total,
+                pass,
                 complete: true,
+                warnings: Some(warnings),
             }
         }
     }
@@ -292,7 +328,7 @@ fn post_process_list(
     list
 }
 
-fn finish_laid_out(
+pub(crate) fn finish_laid_out(
     laid_out: f_office_docx::Warned<f_office_docx::LaidOut>,
 ) -> (Document, Warnings) {
     let mut warnings = laid_out.warnings.map(Warning::Docx);

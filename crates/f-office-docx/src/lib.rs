@@ -33,6 +33,7 @@ mod numbers;
 pub mod on_off;
 mod params;
 mod parts;
+mod pass_loop;
 mod picture;
 #[cfg(feature = "development")]
 pub mod profile;
@@ -81,14 +82,14 @@ use f_office_xml::Document;
 
 use crate::image_loader::PackageImageLoader;
 pub use crate::incremental::{IncrementalLayout, LayoutStep, PreparedDocx};
+pub use crate::text_map::TextMapDelta;
 
 use crate::body::{Block, Body, ParagraphIds, References, Sections, read_header_story};
-use crate::layout::{
-    Context, EarlierPass, HeaderStyles, Layout, PartStory, Pass, SectionLayout, Stories,
-};
+use crate::layout::{Context, EarlierPass, Layout, PartStory, Pass, SectionLayout, Stories};
 use crate::note_setup::NotePosition;
 use crate::numbering::Numbering;
 use crate::parts::{Reading, Role};
+use crate::pass_loop::{PassDecision, PassLoop};
 use crate::reader::settings::ReaderSettings;
 use crate::styles::{FontTable, Settings, Styles, Theme};
 use crate::text::Shaper;
@@ -661,6 +662,128 @@ pub(crate) fn layout_with_fonts(
     lay_out(package, (fonts, art), options, &profile)
 }
 
+/// Parsed document parts shared between synchronous [`layout_lines`] and resumable
+/// [`PreparedDocx`].
+pub(crate) struct ParsedDocx {
+    pub(crate) reader: ReaderSettings,
+    pub(crate) quirks: quirks::Quirks,
+    pub(crate) device: grid::Device,
+    pub(crate) zone_minutes: i32,
+    pub(crate) main: String,
+    pub(crate) web_part: Option<String>,
+    pub(crate) paragraph_ids: ParagraphIds,
+    pub(crate) deleted_cell_label: body::ParagraphId,
+    pub(crate) properties: Arc<properties::Properties>,
+    pub(crate) settings: styles::Settings,
+    pub(crate) styles: Styles,
+    pub(crate) theme: styles::Theme,
+    pub(crate) table: styles::FontTable,
+    pub(crate) numbering: Rc<Numbering>,
+    pub(crate) notes: Rc<body::Notes>,
+    pub(crate) endnotes: Rc<body::Notes>,
+    pub(crate) comments: Rc<comments::Comments>,
+    pub(crate) body: Body,
+    pub(crate) sections: Sections<SectionLayout>,
+    pub(crate) warnings: Warnings,
+    pub(crate) now: Option<DateTime>,
+}
+
+impl ParsedDocx {
+    /// Parses a DOCX `package` once with `options` and resolved `profile`.
+    pub(crate) fn parse(
+        package: &Package,
+        options: &Options,
+        profile: &profile::Profile,
+    ) -> Result<Self, Error> {
+        let mut warnings = equivalent_entries(package);
+        // The one source of paragraph IDs of the document, which every part reader takes.
+        let paragraph_ids = ParagraphIds::default();
+        let (quirks, device, reader, zone_minutes) = quirks_and_device(profile)?;
+        let device = device.with_device_places(options.device_places);
+        let main = package.main_document().map_err(Error::Package)?;
+        let relationships = parts::relationships(package, &main, &mut warnings)?;
+        let related = |suffix: &str| {
+            Relationship::by_type(relationships, suffix).map(|rel| rel.target.clone())
+        };
+        // Each part reader takes the reading until the last part is read; the passes warn after it.
+        let mut reading = Reading {
+            warnings: &mut warnings,
+            ids: &paragraph_ids,
+            settings: reader,
+            notes: None,
+            colors: f_office_drawingml::color::SchemeColors::default(),
+            styles: None,
+            small_frac: crate::props::SmallFractions::Off,
+        };
+        let image_loader = PackageImageLoader::new(package);
+        let LoadedMain {
+            settings,
+            styles,
+            theme,
+            table,
+            numbering,
+            notes,
+            endnotes,
+            comments,
+            mut body,
+        } = read_main_document(
+            package,
+            &image_loader,
+            &main,
+            &related,
+            reader,
+            &mut reading,
+        )?;
+        reading.styles = Some(&styles);
+        reading.small_frac = settings.small_frac;
+        body.place_pages(&reader.template_section(), settings.gutter_at_top);
+        attach_parts(
+            package,
+            &image_loader,
+            (&main, relationships),
+            &theme,
+            &mut [&mut body.blocks],
+            &mut reading,
+        );
+        mark_buffers(&mut body.blocks, reader, relationships);
+        let mut stories = StoryParts::new(
+            package,
+            &image_loader,
+            relationships,
+            (reader, &styles, &theme, settings.small_frac),
+            &paragraph_ids,
+        );
+        let sections = build_sections(&body.sections, &mut stories, &settings, reading.warnings)?;
+        warn_of_note_positions(&sections, (&notes, &endnotes), &main, reading.warnings);
+        let web_part = related(ns::REL_WEB_SETTINGS);
+        let properties = Arc::new(read_custom_properties(package, &mut reading)?);
+        let deleted_cell_label = paragraph_ids.next();
+        Ok(Self {
+            reader,
+            quirks,
+            device,
+            zone_minutes,
+            main,
+            web_part,
+            paragraph_ids,
+            deleted_cell_label,
+            properties,
+            settings,
+            styles,
+            theme,
+            table,
+            numbering: Rc::new(numbering),
+            notes: Rc::new(notes),
+            endnotes: Rc::new(endnotes),
+            comments: Rc::new(comments),
+            body,
+            sections,
+            warnings,
+            now: options.now,
+        })
+    }
+}
+
 /// Lays out a DOCX package with the fonts `fonts` for the profile `profile` of `options`.
 fn lay_out(
     package: &Package,
@@ -668,27 +791,16 @@ fn lay_out(
     options: &Options,
     profile: &profile::Profile,
 ) -> Result<Warned<LaidOut>, Error> {
-    let mut warnings = equivalent_entries(package);
-    // The one source of paragraph IDs of the document, which every part reader takes.
-    let paragraph_ids = ParagraphIds::default();
-    let (quirks, device, reader, zone_minutes) = quirks_and_device(profile)?;
-    let device = device.with_device_places(options.device_places);
-    let main = package.main_document().map_err(Error::Package)?;
-    let relationships = parts::relationships(package, &main, &mut warnings)?;
-    let related =
-        |suffix: &str| Relationship::by_type(relationships, suffix).map(|rel| rel.target.clone());
-    // Each part reader takes the reading until the last part is read; the passes warn after it.
-    let mut reading = Reading {
-        warnings: &mut warnings,
-        ids: &paragraph_ids,
-        settings: reader,
-        notes: None,
-        colors: f_office_drawingml::color::SchemeColors::default(),
-        styles: None,
-        small_frac: crate::props::SmallFractions::Off,
-    };
-    let image_loader = PackageImageLoader::new(package);
-    let LoadedMain {
+    let ParsedDocx {
+        reader,
+        quirks,
+        device,
+        zone_minutes,
+        main,
+        web_part,
+        paragraph_ids,
+        deleted_cell_label,
+        properties,
         settings,
         styles,
         theme,
@@ -697,39 +809,13 @@ fn lay_out(
         notes,
         endnotes,
         comments,
-        mut body,
-    } = read_main_document(
-        package,
-        &image_loader,
-        &main,
-        &related,
-        reader,
-        &mut reading,
-    )?;
-    reading.styles = Some(&styles);
-    reading.small_frac = settings.small_frac;
-    body.place_pages(&reader.template_section(), settings.gutter_at_top);
-    attach_parts(
-        package,
-        &image_loader,
-        (&main, relationships),
-        &theme,
-        &mut [&mut body.blocks],
-        &mut reading,
-    );
-    mark_buffers(&mut body.blocks, reader, relationships);
+        body,
+        sections,
+        warnings,
+        now,
+    } = ParsedDocx::parse(package, options, profile)?;
     let shaper_settings = text::ShaperSettings::of(&settings, &quirks, device.dot_size());
     let shaper = Shaper::new(fonts, &theme, &table, &shaper_settings);
-    let mut stories = StoryParts::new(
-        package,
-        &image_loader,
-        relationships,
-        (reader, &styles, &theme, settings.small_frac),
-        &paragraph_ids,
-    );
-    let sections = build_sections(&body.sections, &mut stories, &settings, reading.warnings)?;
-    warn_of_note_positions(&sections, (&notes, &endnotes), &main, reading.warnings);
-    let web_part = related(ns::REL_WEB_SETTINGS);
     let html_divs = web_settings::HtmlDivs::of_part(package, web_part, (&paragraph_ids, reader));
     let context = Context {
         main: &main,
@@ -742,11 +828,11 @@ fn lay_out(
         comments,
         device,
         quirks,
-        now: options.now,
-        properties: std::sync::Arc::new(read_custom_properties(package, &mut reading)?),
+        now,
+        properties,
         zone_minutes,
         earlier: EarlierPass::default(),
-        deleted_cell_label: paragraph_ids.next(),
+        deleted_cell_label,
         art,
     };
     let paragraphs = text_addresses::story_paragraphs(
@@ -878,82 +964,25 @@ fn layout_passes(
     body: &Body,
 ) -> Pass {
     let stories = context.for_stories();
-    let first_pass =
-        Layout::new((&context, &stories), sections, shaper.fork()).run_with_wraps(body);
-    let counts = body::refers_to_pages(&body.blocks);
-    // Headers and footers with `STYLEREF` fields take the height of their page's text.
-    let header_fields = stories_refer_to_styles(sections);
-    // Footnotes that start their numbers again on each page take their places on their pages
-    // from the pass before, drawings placed down from their paragraph whose anchor stands on a
-    // later page take their place from the pass that found them there, and drawings of the body
-    // that count from the body's area take the footnotes of their page from the pass before.
-    if !counts
-        && first_pass.wraps.is_empty()
-        && !header_fields
-        && first_pass.note_places.is_empty()
-        && first_pass.later_anchors.is_empty()
-        && !first_pass.notes_missed
-    {
-        return first_pass;
-    }
-    // Move the small cross-pass state directly into `context.earlier` and drop `first_pass`
-    // (its display list and placed lines) before allocating the second pass.
-    let page_count = f_office_units::count_factor(first_pass.list.pages().len());
-    let stored_refs = body::refers_to_pages_and_numbers(&body.blocks);
-    let mut font_notes = first_pass.font_notes;
-    context.earlier = EarlierPass {
-        page_count: counts.then_some(page_count),
-        wraps: first_pass.wraps,
-        bookmarks: Some(first_pass.bookmarks),
-        bookmark_numbers: first_pass.bookmark_numbers,
-        stored_number_refs: stored_refs,
-        header_styles: if header_fields {
-            first_pass.styles
-        } else {
-            HeaderStyles::default()
-        },
-        note_places: first_pass.note_places,
-        later_anchors: first_pass.later_anchors,
-        note_heights: first_pass.note_heights,
-    };
-    let mut pass = Layout::new((&context, &stories), sections, shaper.fork()).run_with_wraps(body);
-    for _ in 0..params::FURTHER_PASSES {
-        let moved = context.earlier.wraps.after(&pass.wraps);
-        let grew = context.earlier.later_anchors.join(&pass.later_anchors);
-        if moved.is_none()
-            && context.earlier.bookmarks.as_ref() == Some(&pass.bookmarks)
-            && pass.bookmark_numbers == context.earlier.bookmark_numbers
-            && pass.note_places == context.earlier.note_places
-            && !grew
-            && !pass.notes_missed
-        {
-            break;
+    let mut pass_loop = PassLoop::new();
+    loop {
+        let mut pass =
+            Layout::new((&context, &stories), sections, shaper.fork()).run_with_wraps(body);
+        let earlier = std::mem::take(&mut context.earlier);
+        match pass_loop.advance(body, sections, earlier, &mut pass) {
+            PassDecision::Continue(next_earlier) => {
+                context.earlier = *next_earlier;
+                // Release large per-pass buffers before allocating the next pass.
+                drop(pass.list);
+                drop(pass.lines);
+                drop(pass.tables);
+            }
+            PassDecision::Done => {
+                pass_loop.merge_final_font_notes(&mut pass);
+                return pass;
+            }
         }
-        if let Some(wraps) = moved {
-            context.earlier.wraps = wraps;
-        }
-        context.earlier.bookmarks = Some(pass.bookmarks);
-        context.earlier.bookmark_numbers = pass.bookmark_numbers;
-        context.earlier.note_places = pass.note_places;
-        context.earlier.note_heights = pass.note_heights;
-        font_notes.add(pass.font_notes);
-        drop(pass.list);
-        drop(pass.lines);
-        drop(pass.tables);
-        pass = Layout::new((&context, &stories), sections, shaper.fork()).run_with_wraps(body);
     }
-    if stored_refs {
-        context.earlier.bookmarks = Some(pass.bookmarks);
-        context.earlier.stored_number_refs = false;
-        font_notes.add(pass.font_notes);
-        drop(pass.list);
-        drop(pass.lines);
-        drop(pass.tables);
-        pass = Layout::new((&context, &stories), sections, shaper.fork()).run_with_wraps(body);
-    }
-    font_notes.add(pass.font_notes);
-    pass.font_notes = font_notes;
-    pass
 }
 
 /// Reads the comments, with the parts of their drawings from the comments part's own
@@ -992,6 +1021,7 @@ fn read_main_document(
     let streamed = f_office_xml::scan_body_children(
         &main_bytes,
         &[ns::W, ns::W_STRICT],
+        &body::BodyWrapper::LOCALS,
         &package.limits().xml,
     )
     .map_err(Error::Xml)?;
@@ -1271,24 +1301,33 @@ fn warn_of_note_positions(
     }
 }
 
-/// Marks the runs of the body's `blocks` (and its text boxes) that start a text buffer, counting
-/// the fields and hyperlinks, and the comments' references, as the reader's `settings` say, with
-/// the addresses of the body part's `relationships`: a hyperlink's address is the URI of an
-/// external target, as `buffers::address_characters` counts it.
-fn mark_buffers(blocks: &mut [Block], settings: ReaderSettings, relationships: &[Relationship]) {
+/// Runs `run` with a [`buffers::Counting`] that resolves hyperlink external target lengths from
+/// `relationships`.
+fn with_buffer_counting(
+    settings: ReaderSettings,
+    relationships: &[Relationship],
+    run: impl FnOnce(&buffers::Counting<'_>),
+) {
     let target = |id: &str| {
         relationships
             .iter()
             .find(|rel| rel.id == id && rel.external)
             .map_or(0, |rel| buffers::address_characters(&rel.target))
     };
-    buffers::mark(
-        blocks,
-        &buffers::Counting {
-            settings,
-            target: &target,
-        },
-    );
+    run(&buffers::Counting {
+        settings,
+        target: &target,
+    });
+}
+
+/// Marks the runs of the body's `blocks` (and its text boxes) that start a text buffer, counting
+/// the fields and hyperlinks, and the comments' references, as the reader's `settings` say, with
+/// the addresses of the body part's `relationships`: a hyperlink's address is the URI of an
+/// external target, as `buffers::address_characters` counts it.
+fn mark_buffers(blocks: &mut [Block], settings: ReaderSettings, relationships: &[Relationship]) {
+    with_buffer_counting(settings, relationships, |counting| {
+        buffers::mark(blocks, counting);
+    });
 }
 
 /// Marks the runs of a header or footer story (`blocks`) and its anchored text boxes that start
@@ -1299,18 +1338,10 @@ fn mark_header_footer_buffers(
     settings: ReaderSettings,
     relationships: &[Relationship],
 ) {
-    let target = |id: &str| {
-        relationships
-            .iter()
-            .find(|rel| rel.id == id && rel.external)
-            .map_or(0, |rel| buffers::address_characters(&rel.target))
-    };
-    let counting = buffers::Counting {
-        settings,
-        target: &target,
-    };
-    buffers::mark_header_footer_story(blocks, filled, &counting);
-    buffers::mark_text_boxes(blocks, &counting);
+    with_buffer_counting(settings, relationships, |counting| {
+        buffers::mark_header_footer_story(blocks, filled, counting);
+        buffers::mark_text_boxes(blocks, counting);
+    });
 }
 
 /// Marks the runs of footnotes or endnotes (`notes`) that start a text buffer, using the notes
@@ -1320,19 +1351,9 @@ fn mark_note_buffers(
     settings: ReaderSettings,
     relationships: &[Relationship],
 ) {
-    let target = |id: &str| {
-        relationships
-            .iter()
-            .find(|rel| rel.id == id && rel.external)
-            .map_or(0, |rel| buffers::address_characters(&rel.target))
-    };
-    buffers::mark_notes(
-        notes,
-        &buffers::Counting {
-            settings,
-            target: &target,
-        },
-    );
+    with_buffer_counting(settings, relationships, |counting| {
+        buffers::mark_notes(notes, counting);
+    });
 }
 
 /// Gives the drawings of `stories`, the stories of one part, their parts from the part's

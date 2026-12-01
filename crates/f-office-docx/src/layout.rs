@@ -40,6 +40,7 @@ pub use floating::{LaterAnchors, NoteHeights};
 pub(crate) use incremental_state::{BodyCursor, LayoutState};
 pub(crate) use line_text::RunSpan;
 pub use line_text::{LineText, LineTextEnd, LineTurn, TextCluster};
+pub(crate) use measure::{list_label_props, mark_run_props};
 pub use notes::NotePlaces;
 
 use std::borrow::Cow;
@@ -78,13 +79,13 @@ pub struct Context<'a> {
     /// paragraphs, of which the layout warns.
     pub html_divs: &'a crate::web_settings::HtmlDivs<'a>,
     /// The list definitions, with their counters at the start of the body.
-    pub numbering: Numbering,
+    pub numbering: Rc<Numbering>,
     /// The footnotes.
-    pub notes: Notes,
+    pub notes: Rc<Notes>,
     /// The endnotes.
-    pub endnotes: Notes,
+    pub endnotes: Rc<Notes>,
     /// The comments, which Word prints in balloons beside the pages.
-    pub comments: Comments,
+    pub comments: Rc<Comments>,
     /// The target's layout device, from its profile.
     pub device: crate::grid::Device,
     /// The variant of every quirk that the target's profile names, which the layout's rules
@@ -120,10 +121,10 @@ impl Context<'_> {
     #[must_use]
     pub fn for_stories(&self) -> Self {
         Self {
-            numbering: Numbering::default(),
-            notes: Notes::default(),
-            endnotes: Notes::default(),
-            comments: Comments::default(),
+            numbering: Rc::new(Numbering::default()),
+            notes: Rc::new(Notes::default()),
+            endnotes: Rc::new(Notes::default()),
+            comments: Rc::new(Comments::default()),
             properties: std::sync::Arc::clone(&self.properties),
             earlier: EarlierPass::default(),
             ..*self
@@ -1618,7 +1619,7 @@ impl<'a> Layout<'a> {
         sections: &'a Sections<SectionLayout>,
         shaper: Shaper<'a>,
     ) -> Self {
-        let numbering = contexts.0.numbering.clone();
+        let numbering = (*contexts.0.numbering).clone();
         Self::with_sections(contexts, Cow::Borrowed(sections), shaper, numbering)
     }
 
@@ -1858,9 +1859,7 @@ impl<'a> Layout<'a> {
     /// Lays out `blocks` from `start`, as [`Self::blocks`] does, when the blocks before it are
     /// laid out already and the layout stands at the mark of `start`'s paragraph.
     fn blocks_from(&mut self, blocks: &[Block], start: columns::BlockStart) {
-        let paragraphs =
-            |a: &Block, b: &Block| matches!((a, b), (Block::Paragraph(_), Block::Paragraph(_)));
-        let chunks: Vec<&[Block]> = blocks.chunk_by(paragraphs).collect();
+        let chunks = paragraph_chunks(blocks);
         // A floating table that the tables after it go on, as rows of one table.
         let mut joined: Option<Table> = None;
         self.enter_blocks();
@@ -1895,4 +1894,11 @@ impl<'a> Layout<'a> {
         }
         self.leave_blocks();
     }
+}
+
+/// Groups consecutive paragraphs into chunks while keeping each table in a chunk of its own.
+fn paragraph_chunks(blocks: &[Block]) -> Vec<&[Block]> {
+    blocks
+        .chunk_by(|a, b| matches!((a, b), (Block::Paragraph(_), Block::Paragraph(_))))
+        .collect()
 }

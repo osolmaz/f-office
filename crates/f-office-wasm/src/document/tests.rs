@@ -292,3 +292,33 @@ fn gives_the_text_maps_of_several_pages_as_those_of_each_page() {
         Err(Error::NoPage { index: 2, count: 2 })
     );
 }
+
+#[test]
+fn preserves_final_pass_warnings_and_block_units_after_incremental_open() {
+    let renderer = with_carlito();
+    let bytes = docx(TWO_PAGES);
+    let options = Options::default();
+    let sync_doc = renderer.open_docx(&bytes, &options).unwrap();
+
+    let prepared = f_office::PreparedDocument::open(&bytes, &options).unwrap();
+    let expected_blocks = prepared.block_count();
+    let (mut inc_doc, continuation, first) = renderer.begin_open_prepared(prepared).unwrap();
+    assert_eq!(
+        (first.complete, first.blocks_total, first.pass),
+        (false, expected_blocks, 1)
+    );
+
+    let progress = renderer
+        .finish_document(&mut inc_doc, continuation.expect("multi-page continuation"))
+        .unwrap();
+    assert_eq!(
+        (
+            progress.complete,
+            progress.blocks_done,
+            progress.blocks_total,
+            progress.pass
+        ),
+        (true, expected_blocks, expected_blocks, 1)
+    );
+    assert_eq!(inc_doc.warnings(), sync_doc.warnings());
+}

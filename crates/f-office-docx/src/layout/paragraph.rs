@@ -573,6 +573,7 @@ impl Wrap {
 /// Resumable state for stepping through one contiguous chunk of paragraphs.
 pub(super) struct ParagraphChunkState {
     resolved: Vec<Resolved>,
+    run_start: Option<(crate::numbering::Numbering, super::TableChain)>,
     after_kept_row: bool,
     framed_until: usize,
     with_frame: bool,
@@ -586,11 +587,17 @@ impl Layout<'_> {
         paragraphs: &[&Paragraph],
         first: usize,
     ) -> ParagraphChunkState {
+        // Capture numbering and keep-chain state before `resolve` mutates list counters and
+        // before `table_chain` is taken, matching synchronous `flow` rewind semantics.
+        let run_start = self
+            .keeps_page_marks()
+            .then(|| (self.numbering.clone(), self.table_chain));
         let mut resolved: Vec<Resolved> = paragraphs.iter().map(|p| self.resolve(p)).collect();
         self.join_hidden_mark_borders(paragraphs, &mut resolved);
         let after_kept_row = std::mem::take(&mut self.table_chain) == super::TableChain::GoesOn;
         ParagraphChunkState {
             resolved,
+            run_start,
             after_kept_row,
             framed_until: 0,
             with_frame: false,
@@ -612,9 +619,6 @@ impl Layout<'_> {
         if paragraphs.is_empty() {
             return (true, 0);
         }
-        let run_start = self
-            .keeps_page_marks()
-            .then(|| (self.numbering.clone(), self.table_chain));
         let mut processed = 0usize;
         while state.index < paragraphs.len() {
             let index = state.index;
@@ -622,7 +626,7 @@ impl Layout<'_> {
             if index < state.framed_until {
                 continue;
             }
-            if !self.flow_one_paragraph(paragraphs, rest, state, index, run_start.as_ref()) {
+            if !self.flow_one_paragraph(paragraphs, rest, state, index) {
                 continue;
             }
             processed += 1;
@@ -641,7 +645,6 @@ impl Layout<'_> {
         rest: Rest<'_>,
         state: &mut ParagraphChunkState,
         index: usize,
-        run_start: Option<&(crate::numbering::Numbering, super::TableChain)>,
     ) -> bool {
         let Some(&paragraph) = paragraphs.get(index) else {
             return false;
@@ -651,7 +654,10 @@ impl Layout<'_> {
                 .filter(|r| !r.props.flags().continuous_end)
                 .and_then(|r| BorderKey::of(&r.props))
         };
-        self.note_paragraph_start(index, run_start.filter(|_| !state.with_frame));
+        self.note_paragraph_start(
+            index,
+            state.run_start.as_ref().filter(|_| !state.with_frame),
+        );
         let group = Group {
             previous: border_key(index.checked_sub(1)),
             next: border_key(Some(index + 1)),

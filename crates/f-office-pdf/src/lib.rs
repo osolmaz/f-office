@@ -323,8 +323,8 @@ impl Anchor {
 
     pub(crate) fn local(self, x: Length, y: Length) -> (f32, f32) {
         (
-            decimal(exact_points(x - self.x)),
-            decimal(exact_points(y - self.y)),
+            decimal((x - self.x).points_f64()),
+            decimal((y - self.y).points_f64()),
         )
     }
 }
@@ -352,7 +352,7 @@ impl FillAnchor {
             bottom - anchor.y,
         ]
         .into_iter()
-        .map(|distance| exact_points(distance).abs())
+        .map(|distance| distance.points_f64().abs())
         .fold(0.0, f64::max);
         let hundredths = if reach < Self::REACH {
             100
@@ -382,14 +382,14 @@ impl FillAnchor {
 
     pub(crate) fn local(self, x: Length, y: Length) -> (f32, f32) {
         (
-            self.number(exact_points(x - self.anchor.x)),
-            self.number(exact_points(y - self.anchor.y)),
+            self.number((x - self.anchor.x).points_f64()),
+            self.number((y - self.anchor.y).points_f64()),
         )
     }
 
     pub(crate) fn span(self, start: Length, length: Length) -> (f32, f32) {
-        let from = exact_points(start);
-        let to = from + exact_points(length);
+        let from = start.points_f64();
+        let to = from + length.points_f64();
         (self.number(from.min(to)), self.number(from.max(to)))
     }
 }
@@ -410,8 +410,8 @@ pub(crate) fn upright_start(
 ) -> (f32, f32) {
     let [xx, yx, xy, yy] = [turn.xx, turn.yx, turn.xy, turn.yy].map(i64::from);
     let (dx, dy) = (
-        exact_points(origin.x - anchor.x),
-        exact_points(origin.y - anchor.y),
+        (origin.x - anchor.x).points_f64(),
+        (origin.y - anchor.y).points_f64(),
     );
     let determinant = xx * yy - xy * yx;
     if determinant == 0 {
@@ -496,7 +496,7 @@ pub(crate) fn path_bounds(commands: &[paint::PathCommand]) -> Option<(paint::Poi
 }
 
 pub(crate) fn points(length: Length) -> f32 {
-    to_f32(exact_points(length))
+    to_f32(length.points_f64())
 }
 
 pub(crate) fn decimal(value: f64) -> f32 {
@@ -534,14 +534,6 @@ pub(crate) fn printed(number: f32) -> f64 {
         number.to_string()
     };
     text.parse().unwrap_or(f64::from(number))
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "page coordinates stay far below 2^53 half-EMUs, so the conversion is exact"
-)]
-pub(crate) fn exact_points(length: Length) -> f64 {
-    length.units() as f64 / Length::UNITS_PER_POINT as f64
 }
 
 #[expect(

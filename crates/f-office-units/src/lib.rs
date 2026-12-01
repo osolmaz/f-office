@@ -70,6 +70,18 @@ impl Length {
         self.0
     }
 
+    /// This length in typographic points (`1/72` inch) as `f64`, for output edges such as PDF and
+    /// browser geometry.
+    #[must_use]
+    #[expect(
+        clippy::float_arithmetic,
+        clippy::cast_precision_loss,
+        reason = "page coordinates stay far below 2^52 half-EMUs, and layout remains integer-only"
+    )]
+    pub fn points_f64(self) -> f64 {
+        self.0 as f64 / Self::UNITS_PER_POINT as f64
+    }
+
     /// Makes a length from whole points.
     #[must_use]
     pub const fn from_points(points: i64) -> Option<Self> {
@@ -590,6 +602,13 @@ mod tests {
             Length::from_points(72),
             Some(Length::from_units(Length::UNITS_PER_INCH))
         );
+    }
+
+    #[test]
+    fn points_f64_converts_half_emus_to_points() {
+        assert_eq!(Length::ZERO.points_f64(), 0.0);
+        assert_eq!(Length::from_half_points(25).unwrap().points_f64(), 12.5);
+        assert_eq!(Length::from_points(-72).unwrap().points_f64(), -72.0);
     }
 
     #[test]

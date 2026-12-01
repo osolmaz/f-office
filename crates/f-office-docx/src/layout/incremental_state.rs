@@ -497,9 +497,7 @@ impl<'a> Layout<'a> {
         max_blocks: usize,
         processed: &mut usize,
     ) -> bool {
-        let paragraphs_pred =
-            |a: &Block, b: &Block| matches!((a, b), (Block::Paragraph(_), Block::Paragraph(_)));
-        let chunks: Vec<&[Block]> = part.chunk_by(paragraphs_pred).collect();
+        let chunks = super::paragraph_chunks(part);
 
         while let Some(&chunk) = chunks.get(cursor.chunk_index) {
             let ci = cursor.chunk_index;

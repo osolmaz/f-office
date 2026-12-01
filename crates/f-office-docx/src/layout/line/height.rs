@@ -391,17 +391,16 @@ impl Layout<'_> {
         let rise = rise + self.room_once(rule, shift_room) + face_room;
         let excess = self.object_excess(line, rule, ascent, descent);
         let box_parts = (ascent, descent, rise);
-        let (mut height, baseline) = line_box(&self.device, box_parts, rule, (excess, spaced));
+        let (mut height, mut baseline) = line_box(&self.device, box_parts, rule, (excess, spaced));
         // A line of SmartArt text below single spacing places its baseline by the target's
         // SmartArt rule.
-        let baseline = if self.smartart_text()
+        if self.smartart_text()
             && excess <= Length::ZERO
             && matches!(rule, LineSpacing::Auto(n) if n < LINE)
         {
-            decisions::smartart_low_baseline(&self.context.quirks, (height, descent), baseline)
-        } else {
-            baseline
-        };
+            baseline =
+                decisions::smartart_low_baseline(&self.context.quirks, (height, descent), baseline);
+        }
         // A line of automatic spacing at or above single spacing whose faces are of 2,048 units
         // per em takes its height in whole 1/4096 pt, and the rest past its half-EMUs goes
         // down the page with it ([`Layout::whole_box`]).
@@ -413,8 +412,14 @@ impl Layout<'_> {
         let whole_parts = whole.is_some();
         let rest = whole.map_or(0, |(_, rest)| rest);
         height = whole.map_or(height, |(whole, _)| whole);
-        let text_height = height;
+        let mut text_height = height;
         height += below_text(rule, excess, drop);
+        self.adjust_at_least_drop(
+            line,
+            rule,
+            (ascent, descent, rise, excess, drop, spaced),
+            (&mut height, &mut text_height, &mut baseline),
+        );
         // Below a taller object on the baseline, the descent of the line's text stays in the
         // line, and the part of a multiple spacing above single spacing comes below it. A line
         // with no text but spaces keeps the object's height.
@@ -438,38 +443,23 @@ impl Layout<'_> {
             (excess, spaced),
             (height, baseline),
         );
-        let single = !spaced
-            && excess <= Length::ZERO
-            && match rule {
-                LineSpacing::Auto(n) => n == LINE && self.grid_pitch.is_none(),
-                LineSpacing::AtLeast(h) => h <= text,
-                LineSpacing::Exact(_) => false,
-            };
-        let multiple = excess <= Length::ZERO
-            && self.grid_pitch.is_none()
-            && matches!(rule, LineSpacing::Auto(n) if n != LINE);
+        let (single, multiple, text_bottom, after_ok) = self.line_box_tail(
+            line,
+            rule,
+            (ascent, descent, excess, drop, spaced),
+            (baseline, depth, mark.1),
+        );
         LineBox {
             ascent,
             descent,
             height,
             text_height,
             baseline,
-            text_bottom: reaching_below(
-                text_end(
-                    ascent,
-                    descent,
-                    rule,
-                    excess,
-                    baseline,
-                    self.object_alone_no_descent(line, rule),
-                ),
-                baseline,
-                (depth, Length::ZERO),
-            ) + self.foot_border_room(mark.1),
+            text_bottom,
             single,
-            from_bottom: self.bottom_kind(rule, (excess, text), spaced),
+            from_bottom: self.bottom_kind(rule, (excess, text + drop), spaced),
             multiple,
-            after: self.box_after(props, border, spaced && excess <= Length::ZERO),
+            after: self.box_after(props, border, after_ok),
             // quirk: BorderSpace::Held (src/quirks.rs)
             top_room: self.held_borders.top,
             rest,
@@ -1239,6 +1229,229 @@ impl Layout<'_> {
             .filter(|run_line| *run_line > Length::ZERO)
     }
 
+    /// The height (including raising) of the tallest real inline object (`picture` or `drawing`,
+    /// excluding zero-height legacy list spacers) on `line`, or `None` when `line` holds none.
+    fn tallest_real_object_room(&self, line: &Line, rule: LineSpacing) -> Option<Length> {
+        let anchored = self.anchor_line(line, rule);
+        line.placed
+            .iter()
+            .filter_map(|p| match p.piece {
+                Piece::Object {
+                    height,
+                    raised,
+                    picture,
+                    drawing,
+                    ..
+                } if picture.is_some() || drawing.is_some() => {
+                    let room = drawing
+                        .filter(|_| anchored)
+                        .and_then(|index| self.anchor_room(index))
+                        .map_or(height, |room| room.above + room.below);
+                    // A raised or lowered object reaches its raising above its height.
+                    Some(room + raised)
+                }
+                _ => None,
+            })
+            .max()
+    }
+
+    /// Whether `line` holds any inline VML object whose vertical placement follows its own VML
+    /// rule: any inline VML drawing (`drawing.extent.is_none()`, including `<v:rect>` and
+    /// `<o:hr>`), or a VML picture (`picture.drops`) under multiple spacing.
+    fn holds_vml_baseline_object(&self, line: &Line, multiple: bool) -> bool {
+        line.placed.iter().any(|p| match p.piece {
+            Piece::Object {
+                drawing: Some(index),
+                ..
+            } => self
+                .output
+                .drawing(index)
+                .is_some_and(|d| d.extent.is_none()),
+            Piece::Object {
+                picture: Some(index),
+                ..
+            } if multiple => self.output.pictures.get(index).is_some_and(|pic| pic.drops),
+            _ => false,
+        })
+    }
+
+    /// Whether `line` holds only inline objects and optional ASCII spaces/tabs (no text glyphs —
+    /// including non-breaking spaces `\u{00A0}`, which Word treats as text — and no struts,
+    /// rules, check boxes, notes, or equation pieces).
+    fn holds_only_objects_and_space(line: &Line) -> bool {
+        !line.placed.iter().any(|p| {
+            matches!(
+                p.piece,
+                Piece::Glyph(g) if g.ch != ' '
+            ) || matches!(
+                p.piece,
+                Piece::Strut(_)
+                    | Piece::Rule { .. }
+                    | Piece::CheckBox { .. }
+                    | Piece::Note(_)
+                    | Piece::Endnote(_)
+                    | Piece::NoteMarkEnd
+                    | Piece::EndnoteMarkEnd(_)
+                    | Piece::Shift(_)
+                    | Piece::Advance(_)
+                    | Piece::Bar { .. }
+                    | Piece::Vinculum { .. }
+                    | Piece::Diagonal { .. }
+            )
+        })
+    }
+
+    /// Computes `(single, multiple, text_bottom, hold_after)` for [`Self::line_box_of`].
+    fn line_box_tail(
+        &self,
+        line: &Line,
+        rule: LineSpacing,
+        (ascent, descent, excess, drop, spaced): (Length, Length, Length, Length, bool),
+        (baseline, depth, last): (Length, Length, bool),
+    ) -> (bool, bool, Length, bool) {
+        let text = ascent + descent;
+        let single = !spaced
+            && excess <= Length::ZERO
+            && match rule {
+                LineSpacing::Auto(n) => n == LINE && self.grid_pitch.is_none(),
+                LineSpacing::AtLeast(h) => h <= text + drop,
+                LineSpacing::Exact(_) => false,
+            };
+        let multiple = excess <= Length::ZERO
+            && self.grid_pitch.is_none()
+            && matches!(rule, LineSpacing::Auto(n) if n != LINE);
+        let end_drop = if matches!(rule, LineSpacing::AtLeast(_)) {
+            drop
+        } else {
+            Length::ZERO
+        };
+        let text_bottom = reaching_below(
+            text_end(
+                ascent,
+                descent,
+                rule,
+                excess,
+                baseline,
+                self.object_alone_no_descent(line, rule),
+            ) + end_drop,
+            baseline,
+            (depth, Length::ZERO),
+        ) + self.foot_border_room(last);
+        let hold_after = spaced
+            && excess <= Length::ZERO
+            && (drop <= Length::ZERO || !matches!(rule, LineSpacing::AtLeast(_)));
+        (single, multiple, text_bottom, hold_after)
+    }
+
+    /// Adjusts `(height, baseline)` for a line of `LineSpacing::AtLeast(h)` that carries
+    /// below-text room (`drop > 0`, e.g., stacked fraction denominators):
+    /// - Without a taller inline object (`excess <= 0`): natural line height is
+    ///   `ascent + descent + drop`. When `h <= text + drop`, the line takes `text + drop` with the
+    ///   single-line baseline; when `h > text + drop`, the line takes `h` with
+    ///   `baseline = h - descent - drop`.
+    /// - With a taller inline object (`excess > 0`) alongside non-whitespace text: the line takes
+    ///   `max(h, text + excess + descent + drop)` with `baseline = height - descent - drop`.
+    fn adjust_at_least_drop(
+        &self,
+        line: &Line,
+        rule: LineSpacing,
+        (ascent, descent, rise, excess, drop, spaced): (
+            Length,
+            Length,
+            Length,
+            Length,
+            Length,
+            bool,
+        ),
+        (height, text_height, baseline): (&mut Length, &mut Length, &mut Length),
+    ) {
+        let LineSpacing::AtLeast(h) = rule else {
+            return;
+        };
+        if drop <= Length::ZERO {
+            return;
+        }
+        let text = ascent + descent;
+        if excess <= Length::ZERO {
+            if h <= text + drop {
+                let (single_h, single_b) = line_box(
+                    &self.device,
+                    (ascent, descent, rise),
+                    LineSpacing::Auto(LINE),
+                    (excess, spaced),
+                );
+                *text_height = single_h;
+                *height = single_h + drop;
+                *baseline = single_b;
+            } else {
+                *text_height = h;
+                *height = h;
+                *baseline = h - descent - drop;
+            }
+        } else if holds_glyph_besides_white_space(line) {
+            *height = h.max(text + excess + descent + drop);
+            *baseline = *height - descent - drop;
+        }
+    }
+
+    /// Places `(baseline, form, unrounded_offset)` for `line`, using [`Self::object_alone_baseline`]
+    /// when a short non-underlined inline object stands alone on its line and
+    /// [`placed_baseline_and_form`] otherwise.
+    pub(in crate::layout) fn placed_line_baseline(
+        &self,
+        line: &Line,
+        rule: LineSpacing,
+        size: &LineBox,
+        at: (Length, SpaceBefore),
+        rounding: (Ties, BoxTop),
+        rests: (i64, Option<i64>),
+    ) -> (Length, BaselineForm, Length) {
+        if let Some(offset) = self.object_alone_baseline(line, rule, size) {
+            let (base, form) = placed_object_baseline(&self.device, at.0, offset, rounding, rests);
+            (base, form, offset)
+        } else {
+            let (base, form) = placed_baseline_and_form(&self.device, at, size, rounding, rests);
+            (base, form, size.baseline)
+        }
+    }
+
+    /// The baseline offset from the line's top for a short non-underlined inline object standing
+    /// alone on its line (`excess == 0`, not lowered, no non-whitespace text, struts, rules, or
+    /// check boxes, no document line grid, and no inline VML drawing or multiple-spaced VML
+    /// picture): the bottom of the single line (`ascent + descent`, or `size.height` for
+    /// `auto < 1x` and `atLeast >= single`) without font descent. `None` for any other line.
+    pub(in crate::layout) fn object_alone_baseline(
+        &self,
+        line: &Line,
+        rule: LineSpacing,
+        size: &LineBox,
+    ) -> Option<Length> {
+        let text = size.ascent + size.descent;
+        if self.grid_pitch.is_some()
+            || self.smartart_text()
+            || !Self::holds_only_objects_and_space(line)
+            || self
+                .tallest_real_object_room(line, rule)
+                .is_none_or(|room| room <= Length::ZERO)
+            || self.object_excess(line, rule, size.ascent, size.descent) > Length::ZERO
+            || object_depth(line, rule) > Length::ZERO
+            || !self.object_alone_no_descent(line, rule)
+        {
+            return None;
+        }
+        match rule {
+            LineSpacing::Auto(n) if !self.holds_vml_baseline_object(line, n != LINE) => {
+                Some(if n >= LINE { text } else { size.height })
+            }
+            LineSpacing::AtLeast(h)
+                if h >= text && !self.holds_vml_baseline_object(line, false) =>
+            {
+                Some(size.height)
+            }
+            _ => None,
+        }
+    }
+
     /// How much the tallest inline object on a line is taller than the text's single line.
     pub(super) fn object_excess(
         &self,
@@ -1247,28 +1460,10 @@ impl Layout<'_> {
         ascent: Length,
         descent: Length,
     ) -> Length {
-        let anchored = self.anchor_line(line, rule);
-        line.placed
-            .iter()
-            .filter_map(|p| match p.piece {
-                Piece::Object {
-                    height,
-                    raised,
-                    drawing,
-                    ..
-                } => {
-                    let room = drawing
-                        .filter(|_| anchored)
-                        .and_then(|index| self.anchor_room(index))
-                        .map_or(height, |room| room.above + room.below);
-                    // A raised or lowered object reaches its raising above its height.
-                    Some(room + raised - ascent - descent)
-                }
-                _ => None,
+        self.tallest_real_object_room(line, rule)
+            .map_or(Length::ZERO, |room| {
+                (room - ascent - descent).max(Length::ZERO)
             })
-            .max()
-            .unwrap_or(Length::ZERO)
-            .max(Length::ZERO)
     }
     /// Whether a line's tall inline object stands alone without text or an underline that keeps
     /// the font's descent below the baseline.
@@ -1678,6 +1873,26 @@ fn rounded_baseline_and_form(
             place(device, top + size.baseline, ties),
             BaselineForm::Baseline,
         )
+    }
+}
+
+/// Places the baseline of a short non-underlined inline object standing alone on its line
+/// ([`Layout::object_alone_baseline`]) at `offset` below `top`.
+pub(in crate::layout) fn placed_object_baseline(
+    device: &Device,
+    top: Length,
+    offset: Length,
+    (ties, box_top): (Ties, BoxTop),
+    (rest, twips): (i64, Option<i64>),
+) -> (Length, BaselineForm) {
+    let top = ExactPlace::carried(top, rest + twips.unwrap_or(0));
+    if device.snap(offset) == offset {
+        (
+            box_top_place(device, top, ties, box_top) + offset,
+            BaselineForm::WholeDotsBelowTop,
+        )
+    } else {
+        (place(device, top + offset, ties), BaselineForm::Baseline)
     }
 }
 

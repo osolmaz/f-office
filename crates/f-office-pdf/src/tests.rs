@@ -660,7 +660,7 @@ fn bounds_the_drawing_of_a_run_past_its_last_glyph() {
     let last = glyphs.glyphs.last().unwrap();
     let units = f64::from(fonts.metrics(font).unwrap().units_per_em);
     let advance = f64::from(fonts.advance(font, last.id).unwrap()) / units * 24.0;
-    let right = crate::exact_points(last.x) + advance;
+    let right = last.x.points_f64() + advance;
     let pdf = write_pdf(&DisplayList::new(vec![page(300, 100, vec![item])]), &fonts).unwrap();
     assert_eq!(operators(&pdf, b"BT"), 1, "the run is one text object");
     let boxes = form_boxes(&pdf);

@@ -712,14 +712,35 @@ fn incremental_open_handles_two_pass_numpages_and_invalidates_changed_page() {
     let _ = inc.stage_docx(&bytes, None).unwrap();
     let _ = inc.add_font(CARLITO).unwrap();
     let first = json(&inc.begin_open_staged().unwrap());
-    assert_eq!(first["pageCount"], 1);
-    assert_eq!(first["complete"], false);
+    assert_eq!(
+        (&first["pageCount"], &first["complete"]),
+        (&json_u32(1), &serde_json::Value::Bool(false))
+    );
 
     let (_, final_count, invalidated) = step_until_complete(&mut inc, 1);
     assert_eq!(final_count, 3);
-    assert!(
-        invalidated.contains(&0),
-        "expected page 0 to be invalidated when NUMPAGES updated 1 -> 3"
-    );
+    assert!(invalidated.contains(&0));
     assert_eq!(inc.print_page(0, 96).unwrap(), expected_page0);
+
+    // Idempotent calls after completion preserve block units and final pass number (2 for NUMPAGES).
+    let after_step = json(&inc.step_layout(4).unwrap());
+    assert_eq!(
+        (
+            &after_step["complete"],
+            &after_step["blocksDone"],
+            &after_step["blocksTotal"],
+            &after_step["pass"],
+        ),
+        (
+            &serde_json::Value::Bool(true),
+            &json_u32(3),
+            &json_u32(3),
+            &json_u32(2),
+        )
+    );
+    assert_eq!(json(&inc.finish_layout().unwrap()), after_step);
+}
+
+fn json_u32(value: u32) -> serde_json::Value {
+    serde_json::Value::from(value)
 }

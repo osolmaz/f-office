@@ -282,7 +282,7 @@ impl Layout<'_> {
         };
         let (x, y) = self.in_cell(drawing, (x, y), size.width);
         let x = self.within_page_width(drawing, x, size, s.width);
-        let y = self.below_top_margin(drawing, y, size, (vertical.text.0, paragraph));
+        let y = self.below_top_margin(drawing, y, size, paragraph);
         let (upward, pinned) = self.upward_wrap_slot(drawing);
         let y = pinned.as_ref().map_or(y, |p| p.y);
         self.lower_cell_floor(drawing, y + size.height, cell_top.is_some());
@@ -750,30 +750,31 @@ impl Layout<'_> {
         false
     }
 
-    /// The top of a drawing at `y` with `size`, which from Word 2013 stays between the top margin
-    /// `margin` and the bottom of the body area (above any tall footer), including its
-    /// `wp:effectExtent`, when the drawing lies in the body, text wraps around it and it is placed
-    /// from its paragraph. Bottom clamping only applies when the clamped top remains at or below
-    /// `paragraph` (otherwise Word moves the anchor paragraph to the next page instead of pulling
-    /// the box above its anchor).
+    /// The top of a drawing at `y` with `size`, which from Word 2013 stays between the effective
+    /// body top (the top margin, or below a header that reaches past it) and the bottom of the
+    /// body area (above any tall footer), including its `wp:effectExtent`, when the drawing lies
+    /// in the body, text wraps around it and it is placed from its paragraph. Bottom clamping only
+    /// applies when the clamped top remains at or below `paragraph` (otherwise Word moves the
+    /// anchor paragraph to the next page instead of pulling the box above its anchor).
     fn below_top_margin(
         &self,
         drawing: &Floating,
         y: Length,
         size: Size,
-        (margin, paragraph): (Length, Length),
+        paragraph: Length,
     ) -> Length {
-        if !self.clamps_floating_vertically(drawing) {
+        if !self.clamps_floating_vertically(drawing) || self.story.is_some() {
             return y;
         }
+        let page = self.output.pages.len();
         let eff = drawing.effect;
-        let floor = margin + eff.top;
+        let floor = self.page_top(page) + eff.top;
         let Some((_, vis_height)) = visual_size(drawing, size) else {
             return y.max(floor);
         };
         let offset = (size.height - vis_height).div_toward_zero(2);
         let vis_top = y + offset;
-        let ceiling = self.body_bottom_of(self.output.pages.len()) - vis_height - eff.bottom;
+        let ceiling = self.body_bottom_of(page) - vis_height - eff.bottom;
         let bottom_clamped = if ceiling >= paragraph {
             vis_top.min(ceiling)
         } else {

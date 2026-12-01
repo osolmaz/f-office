@@ -1245,15 +1245,11 @@ pub enum SideMargins {
 impl SideMargins {
     /// Reads side-margin settings (`w:mirrorMargins`, `w:bookFoldPrinting`, `w:bookFoldRevPrinting`).
     fn read(doc: &Document, root: NodeId) -> Self {
-        let on = |name: &str| {
-            doc.child(root, W, name)
-                .is_some_and(|n| on_off::off_only_for_0_or_false(doc, n))
-        };
-        if on("mirrorMargins") {
+        if on_off::child_off_only_for_0_or_false(doc, root, "mirrorMargins") {
             Self::Mirrored
-        } else if on("bookFoldPrinting") {
+        } else if on_off::child_off_only_for_0_or_false(doc, root, "bookFoldPrinting") {
             Self::BookFold
-        } else if on("bookFoldRevPrinting") {
+        } else if on_off::child_off_only_for_0_or_false(doc, root, "bookFoldRevPrinting") {
             Self::BookFoldReverse
         } else {
             Self::Section
@@ -1483,11 +1479,8 @@ impl Settings {
         let open_type_features = compat_setting("enableOpenTypeFeatures")
             .and_then(|node| doc.attribute(node, Some(W), "val"))
             .is_some_and(|value| on_off::read(value) == Some(true));
-        let on = |name: &str| {
-            doc.child(root, W, name)
-                .is_some_and(|n| on_off::off_only_for_0_or_false(doc, n))
-        };
-        let even_and_odd_headers = on("evenAndOddHeaders");
+        let even_and_odd_headers =
+            on_off::child_off_only_for_0_or_false(doc, root, "evenAndOddHeaders");
         let hyphenation = auto_hyphenation(reader, root);
         let notes = ByNoteKind::read(reader, root).over(defaults.notes);
         let compressed = doc
@@ -1501,10 +1494,11 @@ impl Settings {
             even_and_odd_headers,
             notes,
             indent_is_numbering_tab_stop,
-            gutter_at_top: on("gutterAtTop"),
+            gutter_at_top: on_off::child_off_only_for_0_or_false(doc, root, "gutterAtTop"),
             side_margins: SideMargins::read(doc, root),
             footnote_separators: NoteSeparators::read(doc, root),
-            template_styles: if on("linkStyles") && doc.child(root, W, "attachedTemplate").is_none()
+            template_styles: if on_off::child_off_only_for_0_or_false(doc, root, "linkStyles")
+                && doc.child(root, W, "attachedTemplate").is_none()
             {
                 TemplateStyles::Linked
             } else {
@@ -1514,7 +1508,9 @@ impl Settings {
                 .child(root, W, "themeFontLang")
                 .and_then(|node| doc.attribute(node, Some(W), "eastAsia"))
                 .and_then(EastAsianScript::of),
-            punctuation_kerning: if use_fe_layout && !on("noPunctuationKerning") {
+            punctuation_kerning: if use_fe_layout
+                && !on_off::child_off_only_for_0_or_false(doc, root, "noPunctuationKerning")
+            {
                 PunctuationKerning::On
             } else {
                 PunctuationKerning::Off

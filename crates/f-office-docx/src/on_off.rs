@@ -53,11 +53,33 @@ pub fn on_only_for_1_or_true(value: &str) -> bool {
     matches!(value, "1" | "true")
 }
 
+/// The meaning of a VML `ST_TrueFalse` value (ECMA-376 Part 4): `Some(true)` for `t` and `true`,
+/// `Some(false)` for `f` and `false`, and `None` for any other text.
+#[must_use]
+pub fn vml_true_false(value: &str) -> Option<bool> {
+    match value {
+        "t" | "true" => Some(true),
+        "f" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether child element `w:<name>` of `parent` is present and on under
+/// [`off_only_for_0_or_false`].
+#[must_use]
+pub(crate) fn child_off_only_for_0_or_false(doc: &Document, parent: NodeId, name: &str) -> bool {
+    doc.child(parent, W, name)
+        .is_some_and(|node| off_only_for_0_or_false(doc, node))
+}
+
 #[cfg(test)]
 mod tests {
     use f_office_xml::{Document, Limits};
 
-    use super::{element, off_also_for_none, off_only_for_0_or_false, on_only_for_1_or_true, read};
+    use super::{
+        child_off_only_for_0_or_false, element, off_also_for_none, off_only_for_0_or_false,
+        on_only_for_1_or_true, read, vml_true_false,
+    };
     use crate::ns::{M, W};
 
     /// The values of the tests: the six of `ST_OnOff`, one outside it, and `none`.
@@ -121,5 +143,26 @@ mod tests {
         let (doc, node) = element_of("<w:b/>");
         assert!(off_only_for_0_or_false(&doc, node));
         assert!(off_also_for_none(&doc, node));
+    }
+
+    #[test]
+    fn reads_vml_true_false_and_child_setting() {
+        assert_eq!(
+            ["t", "true", "f", "false", "1", "0", ""].map(vml_true_false),
+            [
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                None,
+                None,
+                None
+            ]
+        );
+        let (doc, root) =
+            element_of(r#"<w:settings><w:mirrorMargins/><w:gutterAtTop w:val="0"/></w:settings>"#);
+        assert!(child_off_only_for_0_or_false(&doc, root, "mirrorMargins"));
+        assert!(!child_off_only_for_0_or_false(&doc, root, "gutterAtTop"));
+        assert!(!child_off_only_for_0_or_false(&doc, root, "linkStyles"));
     }
 }

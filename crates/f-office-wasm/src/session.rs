@@ -82,6 +82,8 @@ struct Open {
     document: Document,
     viewer: Viewer,
     continuation: Option<f_office::LayoutContinuation>,
+    last_blocks_total: usize,
+    last_pass: u8,
 }
 
 impl Session {
@@ -236,18 +238,7 @@ impl Session {
     pub fn step_layout(&mut self, max_blocks: usize) -> Result<String, Error> {
         let open = self.open.as_mut().ok_or(Error::NotOpen)?;
         let Some(mut continuation) = open.continuation.take() else {
-            let page_count = open.document.page_count();
-            let outline: Vec<Value> = open.viewer.outline().iter().map(outline_entry).collect();
-            return Ok(json!({
-                "pageCount": page_count,
-                "outline": outline,
-                "invalidatedPages": [],
-                "complete": true,
-                "blocksDone": page_count,
-                "blocksTotal": page_count,
-                "pass": 1,
-            })
-            .to_string());
+            return Ok(Self::complete_step_json(open));
         };
         let progress =
             self.renderer
@@ -266,23 +257,27 @@ impl Session {
     pub fn finish_layout(&mut self) -> Result<String, Error> {
         let open = self.open.as_mut().ok_or(Error::NotOpen)?;
         let Some(continuation) = open.continuation.take() else {
-            let page_count = open.document.page_count();
-            let outline: Vec<Value> = open.viewer.outline().iter().map(outline_entry).collect();
-            return Ok(json!({
-                "pageCount": page_count,
-                "outline": outline,
-                "invalidatedPages": [],
-                "complete": true,
-                "blocksDone": page_count,
-                "blocksTotal": page_count,
-                "pass": 1,
-            })
-            .to_string());
+            return Ok(Self::complete_step_json(open));
         };
         let progress = self
             .renderer
             .finish_document(&mut open.document, continuation)?;
         Ok(Self::sync_after_step(open, &progress))
+    }
+
+    fn complete_step_json(open: &Open) -> String {
+        let page_count = open.document.page_count();
+        let outline: Vec<Value> = open.viewer.outline().iter().map(outline_entry).collect();
+        json!({
+            "pageCount": page_count,
+            "outline": outline,
+            "invalidatedPages": [],
+            "complete": true,
+            "blocksDone": open.last_blocks_total,
+            "blocksTotal": open.last_blocks_total,
+            "pass": open.last_pass,
+        })
+        .to_string()
     }
 
     fn ensure_layout_complete(&mut self) -> Result<(), Error> {
@@ -297,6 +292,8 @@ impl Session {
     }
 
     fn sync_after_step(open: &mut Open, progress: &f_office::LayoutProgress) -> String {
+        open.last_blocks_total = progress.blocks_total;
+        open.last_pass = progress.pass;
         let outline = open.document.outline();
         let outline_json: Vec<Value> = outline.iter().map(outline_entry).collect();
         open.viewer.sync_pages(
@@ -332,15 +329,18 @@ impl Session {
     ) -> String {
         let outline = document.outline();
         let page_count = document.page_count();
+        let blocks_done = progress.map_or(page_count as usize, |p| p.blocks_done);
+        let blocks_total = progress.map_or(page_count as usize, |p| p.blocks_total);
+        let pass = progress.map_or(1, |p| p.pass);
         let facts = json!({
             "pageCount": page_count,
             "outline": outline.iter().map(outline_entry).collect::<Vec<_>>(),
             "zoomSteps": STEPS,
             "smallestZoom": SMALLEST,
             "complete": progress.is_none_or(|p| p.complete),
-            "blocksDone": progress.map_or(page_count as usize, |p| p.blocks_done),
-            "blocksTotal": progress.map_or(page_count as usize, |p| p.blocks_total),
-            "pass": progress.map_or(1, |p| p.pass),
+            "blocksDone": blocks_done,
+            "blocksTotal": blocks_total,
+            "pass": pass,
         });
         let mut viewer = Viewer::new(document.page_points(), outline);
         viewer.set_progressive_draft(self.progressive_draft);
@@ -352,6 +352,8 @@ impl Session {
             document,
             viewer,
             continuation,
+            last_blocks_total: blocks_total,
+            last_pass: pass,
         });
         facts.to_string()
     }

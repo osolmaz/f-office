@@ -10,7 +10,7 @@ mod reading;
 mod search;
 mod units;
 
-use f_office::{Address, Length, LineTextEnd, LineTurn, StoryParagraph, TextLine, TextStory};
+use f_office::{Address, LineTextEnd, LineTurn, StoryParagraph, TextLine, TextStory};
 use f_office_paint::Turn;
 
 pub use crate::text::links::PageLink;
@@ -126,8 +126,8 @@ impl FrameTurn {
     fn new(turn: &LineTurn) -> Self {
         let entry = |value: i32| f64::from(value) / f64::from(Turn::SCALE);
         Self {
-            from: (points(turn.from.0), points(turn.from.1)),
-            to: (points(turn.to.0), points(turn.to.1)),
+            from: (turn.from.0.points_f64(), turn.from.1.points_f64()),
+            to: (turn.to.0.points_f64(), turn.to.1.points_f64()),
             xx: entry(turn.turn.xx),
             yx: entry(turn.turn.yx),
             xy: entry(turn.turn.xy),
@@ -191,24 +191,32 @@ impl Line {
             .map(|cluster| Cluster {
                 start: cluster.start,
                 end: cluster.end,
-                left: points(cluster.left),
-                right: points(cluster.right),
+                left: cluster.left.points_f64(),
+                right: cluster.right.points_f64(),
                 right_to_left: false,
             })
             .collect();
         mark_right_to_left(&mut clusters);
-        let top = points(line.top);
+        let top = line.top.points_f64();
         Self {
             story: line.story,
             paragraph: line.paragraph,
             start: line.start,
             end: line.end,
             top,
-            bottom: top + points(line.height),
-            left: points(line.left),
+            bottom: top + line.height.points_f64(),
+            left: line.left.points_f64(),
             clusters,
             ends: line.ends,
             turn: line.turn.as_ref().map(FrameTurn::new),
+        }
+    }
+
+    /// A [`StoryOffset`] in this line's paragraph at byte offset `offset`.
+    const fn at(&self, offset: u32) -> StoryOffset {
+        StoryOffset {
+            paragraph: self.paragraph,
+            offset,
         }
     }
 
@@ -296,14 +304,6 @@ fn mark_right_to_left(clusters: &mut [Cluster]) {
             .is_some_and(|&before| before > cluster.start);
         cluster.right_to_left = next || before;
     }
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a length on a page is far below 2^52 units"
-)]
-pub(crate) fn points(length: Length) -> f64 {
-    length.units() as f64 / Length::UNITS_PER_POINT as f64
 }
 
 /// The text that the viewer has of each page and story.

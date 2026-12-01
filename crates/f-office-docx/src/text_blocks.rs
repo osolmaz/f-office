@@ -401,6 +401,90 @@ pub struct TextBlock {
     pub toc_level: Option<u8>,
 }
 
+/// Incremental page-span tracker for body [`TextBlock`] entries during Pass-1 streaming.
+pub(crate) struct IncrementalTextBlocks {
+    by_paragraph: HashMap<ParagraphId, Vec<usize>>,
+    spans: Vec<Option<RangeInclusive<usize>>>,
+}
+
+#[derive(Default)]
+struct BlockIndex {
+    enclosing: Vec<usize>,
+    by_paragraph: HashMap<ParagraphId, Vec<usize>>,
+}
+
+impl BlockIndex {
+    fn record_paragraph(&mut self, id: ParagraphId, block_idx: usize) {
+        let entry = self.by_paragraph.entry(id).or_default();
+        entry.push(block_idx);
+        entry.extend(self.enclosing.iter().copied());
+    }
+}
+
+impl IncrementalTextBlocks {
+    /// Builds the fixed body [`TextBlock`] skeleton (all `page_indices: None`) and an index
+    /// mapping each [`ParagraphId`] to every block index (paragraph and enclosing tables) whose
+    /// `page_indices` covers it.
+    #[must_use]
+    pub(crate) fn new(
+        blocks: &[Block],
+        (styles, toc): (&Styles, Option<&TableOfContents>),
+    ) -> (Vec<TextBlock>, Self) {
+        let levels = toc_levels::toc_levels(blocks, styles, toc);
+        let empty_pages = HashMap::new();
+        let mut out = Vec::new();
+        let mut index = BlockIndex::default();
+        add_blocks_indexed(
+            blocks,
+            None,
+            (&empty_pages, styles, &levels),
+            Some(&mut index),
+            &mut out,
+        );
+        let spans = vec![None; out.len()];
+        (
+            out,
+            Self {
+                by_paragraph: index.by_paragraph,
+                spans,
+            },
+        )
+    }
+
+    /// Updates tracked page spans from newly placed `lines` in `O(lines)` time, returning only
+    /// the `(block_index, page_indices)` entries that widened.
+    pub(crate) fn update(&mut self, lines: &[PlacedLine]) -> Vec<(usize, RangeInclusive<usize>)> {
+        let mut dirty: Vec<usize> = Vec::new();
+        for line in lines {
+            let Some(indices) = self.by_paragraph.get(&line.paragraph) else {
+                continue;
+            };
+            let page = line.page..=line.page;
+            for &idx in indices {
+                let Some(slot) = self.spans.get_mut(idx) else {
+                    continue;
+                };
+                let next = widen(slot.clone(), Some(&page));
+                if next != *slot {
+                    *slot = next;
+                    if !dirty.contains(&idx) {
+                        dirty.push(idx);
+                    }
+                }
+            }
+        }
+        dirty
+            .into_iter()
+            .filter_map(|idx| {
+                self.spans
+                    .get(idx)
+                    .and_then(Clone::clone)
+                    .map(|span| (idx, span))
+            })
+            .collect()
+    }
+}
+
 /// The text blocks of the body's `blocks`, in the order of the document, with the pages of the
 /// `lines` that the layout placed, the outline levels that the paragraphs take from their
 /// properties and `styles`, and the levels that the body's table of contents `toc` gives them.
@@ -420,96 +504,131 @@ pub(crate) fn text_blocks(
     }
     let levels = toc_levels::toc_levels(blocks, styles, toc);
     let mut out = Vec::new();
-    add_blocks(blocks, None, (&pages, styles, &levels), &mut out);
+    add_blocks_indexed(blocks, None, (&pages, styles, &levels), None, &mut out);
     out
 }
 
 /// Adds the text blocks of `blocks`, the blocks of the body when `within` is none, or else of
 /// the cell at that address, and gives the pages that their lines lie on.
-fn add_blocks(
+fn add_blocks_indexed(
     blocks: &[Block],
     within: Option<&Address>,
-    (pages, styles, levels): (
+    context: (
         &HashMap<ParagraphId, RangeInclusive<usize>>,
         &Styles,
         &HashMap<ParagraphId, u8>,
     ),
+    mut index: Option<&mut BlockIndex>,
     out: &mut Vec<TextBlock>,
 ) -> Option<RangeInclusive<usize>> {
     let (mut paragraphs, mut tables) = (0, 0);
     let mut all = None;
     for block in blocks {
-        let (block_address, kind, span, source, (outline_level, toc_level)) = match block {
+        let span = match block {
             Block::Paragraph(paragraph) => {
                 paragraphs += 1;
-                let kind = TextBlockKind::Paragraph {
-                    style: paragraph.props.style.clone(),
-                    text: paragraph_text(paragraph),
-                };
-                let step = AddressStep::Paragraph(number(paragraphs));
-                let source = paragraph.source.range();
-                let address = Address::within(within, step);
-                (
-                    address,
-                    kind,
-                    pages.get(&paragraph.id).cloned(),
-                    source,
-                    (
-                        outline_level(paragraph, styles),
-                        levels.get(&paragraph.id).copied(),
-                    ),
+                push_paragraph_block(
+                    paragraph,
+                    within,
+                    paragraphs,
+                    context,
+                    index.as_deref_mut(),
+                    out,
                 )
             }
             Block::Table(table) => {
                 tables += 1;
-                let table_address = Address::within(within, AddressStep::Table(number(tables)));
-                let at = out.len();
-                let mut span = None;
-                for (row_index, row) in table.rows.iter().enumerate() {
-                    let row_address = table_address.then(AddressStep::Row(number(row_index + 1)));
-                    for (cell_index, cell) in row.cells.iter().enumerate() {
-                        let step = AddressStep::Cell(number(cell_index + 1));
-                        let cell_span = add_blocks(
-                            &cell.blocks,
-                            Some(&row_address.then(step)),
-                            (pages, styles, levels),
-                            out,
-                        );
-                        span = widen(span, cell_span.as_ref());
-                    }
-                }
-                let kind = TextBlockKind::Table {
-                    rows: table.rows.len(),
-                };
-                // The table comes before the blocks of its cells.
-                out.insert(
-                    at,
-                    TextBlock {
-                        address: table_address,
-                        kind,
-                        page_indices: span.clone(),
-                        source: table.source.range(),
-                        row_sources: table.rows.iter().map(|row| row.source.range()).collect(),
-                        outline_level: None,
-                        toc_level: None,
-                    },
-                );
-                all = widen(all, span.as_ref());
-                continue;
+                push_table_block(table, within, tables, context, index.as_deref_mut(), out)
             }
         };
         all = widen(all, span.as_ref());
-        out.push(TextBlock {
-            address: block_address,
-            kind,
-            page_indices: span,
-            source,
-            row_sources: Vec::new(),
-            outline_level,
-            toc_level,
-        });
     }
     all
+}
+
+fn push_paragraph_block(
+    paragraph: &Paragraph,
+    within: Option<&Address>,
+    ordinal: usize,
+    (pages, styles, levels): (
+        &HashMap<ParagraphId, RangeInclusive<usize>>,
+        &Styles,
+        &HashMap<ParagraphId, u8>,
+    ),
+    index: Option<&mut BlockIndex>,
+    out: &mut Vec<TextBlock>,
+) -> Option<RangeInclusive<usize>> {
+    let span = pages.get(&paragraph.id).cloned();
+    let block_idx = out.len();
+    if let Some(index) = index {
+        index.record_paragraph(paragraph.id, block_idx);
+    }
+    out.push(TextBlock {
+        address: Address::within(within, AddressStep::Paragraph(number(ordinal))),
+        kind: TextBlockKind::Paragraph {
+            style: paragraph.props.style.clone(),
+            text: paragraph_text(paragraph),
+        },
+        page_indices: span.clone(),
+        source: paragraph.source.range(),
+        row_sources: Vec::new(),
+        outline_level: outline_level(paragraph, styles),
+        toc_level: levels.get(&paragraph.id).copied(),
+    });
+    span
+}
+
+fn push_table_block(
+    table: &crate::table::Table,
+    within: Option<&Address>,
+    ordinal: usize,
+    context: (
+        &HashMap<ParagraphId, RangeInclusive<usize>>,
+        &Styles,
+        &HashMap<ParagraphId, u8>,
+    ),
+    mut index: Option<&mut BlockIndex>,
+    out: &mut Vec<TextBlock>,
+) -> Option<RangeInclusive<usize>> {
+    let table_address = Address::within(within, AddressStep::Table(number(ordinal)));
+    let at = out.len();
+    // Push the table block first so child indices remain stable without Vec::insert shifts.
+    out.push(TextBlock {
+        address: table_address.clone(),
+        kind: TextBlockKind::Table {
+            rows: table.rows.len(),
+        },
+        page_indices: None,
+        source: table.source.range(),
+        row_sources: table.rows.iter().map(|row| row.source.range()).collect(),
+        outline_level: None,
+        toc_level: None,
+    });
+    if let Some(index) = index.as_deref_mut() {
+        index.enclosing.push(at);
+    }
+    let mut span = None;
+    for (row_index, row) in table.rows.iter().enumerate() {
+        let row_address = table_address.then(AddressStep::Row(number(row_index + 1)));
+        for (cell_index, cell) in row.cells.iter().enumerate() {
+            let step = AddressStep::Cell(number(cell_index + 1));
+            let cell_span = add_blocks_indexed(
+                &cell.blocks,
+                Some(&row_address.then(step)),
+                context,
+                index.as_deref_mut(),
+                out,
+            );
+            span = widen(span, cell_span.as_ref());
+        }
+    }
+    if let Some(index) = index {
+        let _ = index.enclosing.pop();
+    }
+    if let Some(table_block) = out.get_mut(at) {
+        table_block.page_indices.clone_from(&span);
+    }
+    span
 }
 
 /// The outline level of `paragraph`, as [`TextBlock::outline_level`] says: none for the level

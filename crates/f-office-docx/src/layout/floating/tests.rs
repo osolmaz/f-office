@@ -1393,3 +1393,42 @@ fn pins_pass_one_paragraph_wraps_on_early_wrap_reflow_in_compat_below_15() {
     let m14_earlier = passes_mode(&earlier_c, Some(14));
     assert_eq!(find(&m14_earlier.list, 'M').2, m15_y);
 }
+
+#[test]
+fn clamps_mode_15_wrapped_body_drawings_to_effective_body_top_below_tall_header() {
+    let pt = |n: i64| n * 12_700;
+    // Four 15 pt exact lines starting at header distance 36 pt end at 96 pt > 72 pt top margin.
+    let tall_header = (0..4)
+        .map(|_| r#"<w:p><w:pPr><w:spacing w:line="300" w:lineRule="exact"/></w:pPr><w:r><w:t>H</w:t></w:r></w:p>"#)
+        .collect::<String>();
+    let box_y = |mode: u32, down: (&str, i64), wrap: &str| {
+        let shape = AnchoredShape {
+            across: ("column", pt(300)),
+            down: (down.0, pt(down.1)),
+            size: (pt(72), pt(60)),
+            wrap,
+            outline: None,
+            text: Some(ShapeText {
+                blocks: "<w:p><w:r><w:t>B</w:t></w:r></w:p>",
+                body: r#"<wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/>"#,
+            }),
+        };
+        let body = format!(
+            "<w:p><w:r>{}</w:r><w:r><w:t>x</w:t></w:r></w:p>",
+            shape.drawing()
+        );
+        let list = lay_out_with_header(&body, NORMAL, Some(mode), Some(&tall_header));
+        find(&list, 'B').2
+    };
+    let square = SQUARE_WRAP;
+    let none = "<wp:wrapNone/>";
+    let y_m15_sq = box_y(15, ("paragraph", -21), square);
+    let y_m15_none = box_y(15, ("paragraph", -21), none);
+    let y_m14_sq = box_y(14, ("paragraph", -21), square);
+    let y_m15_page = box_y(15, ("page", 50), square);
+    // Mode 15 paragraph-relative wrapSquare clamps up to effective body_top (96 pt), 21 pt below
+    // its unclamped position (75 pt), whereas wrapNone, mode 14, and relativeFrom="page" do not.
+    assert!((y_m15_sq - y_m15_none - du(21 * 20)).abs() <= 2);
+    assert_eq!(y_m14_sq, y_m15_none);
+    assert!(y_m15_page < y_m15_none);
+}

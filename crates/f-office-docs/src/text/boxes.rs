@@ -97,11 +97,7 @@ impl Texts {
     /// The left and right edges of the selected stretches of `line` in `range`, or one narrow
     /// box at the left edge of a line without a cluster that it covers.
     fn line_boxes(&self, line: &Line, range: TextRange) -> Vec<(f64, f64)> {
-        let at = |offset| StoryOffset {
-            paragraph: line.paragraph,
-            offset,
-        };
-        if range.end <= at(line.start) || range.start >= at(line.end) {
+        if range.end <= line.at(line.start) || range.start >= line.at(line.end) {
             return Vec::new();
         }
         let from = if range.start.paragraph == line.paragraph {

@@ -103,7 +103,7 @@ fn with_notes_in(
     let styles = Styles::default();
     let (theme, fonts) = (Theme::default(), FontTable::default());
     let context = Context {
-        notes,
+        notes: std::rc::Rc::new(notes),
         quirks,
         ..base_context(&styles, settings)
     };

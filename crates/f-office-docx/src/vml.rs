@@ -1328,7 +1328,7 @@ fn vml_shadow(reader: &mut PartReader, shape: NodeId, kind: Option<NodeId>) -> O
         .child(shape, V, "shadow")
         .or_else(|| kind.and_then(|k| doc.child(k, V, "shadow")))?;
     let on = doc.attribute(shadow, None, "on")?;
-    if !matches!(on.trim().to_ascii_lowercase().as_str(), "t" | "true") {
+    if crate::on_off::vml_true_false(&on.trim().to_ascii_lowercase()) != Some(true) {
         return None;
     }
     if let Some(shadow_type) = doc.attribute(shadow, None, "type")

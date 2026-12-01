@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use f_office::{Address, Length, Page, TextBlock, TextBlockKind, Warning, Warnings};
+use f_office::{Address, Page, TextBlock, TextBlockKind, Warning, Warnings};
 use f_office_fonts::FontDb;
 use f_office_paint::{GlyphRun, Painted};
 
@@ -109,18 +109,18 @@ fn text_run(run: &GlyphRun, fonts: &FontDb) -> Option<TextRun> {
         return None;
     }
     let metrics = fonts.metrics(run.font)?;
-    let size = points(run.size);
+    let size = run.size.points_f64();
     let scale = size / f64::from(metrics.units_per_em);
     let glyphs: Vec<RunGlyph> = run
         .glyphs
         .iter()
         .map(|glyph| RunGlyph {
-            left: points(glyph.x),
+            left: glyph.x.points_f64(),
             width: f64::from(fonts.advance(run.font, glyph.id).unwrap_or(0)) * scale,
             text: run.glyph_range(glyph).unwrap_or(0..0),
         })
         .collect();
-    let baseline = points(run.glyphs.first()?.y);
+    let baseline = run.glyphs.first()?.y.points_f64();
     let left = glyphs
         .iter()
         .map(|glyph| glyph.left)
@@ -193,16 +193,7 @@ pub(crate) fn paragraph_page(blocks: &[TextBlock], address: &Address) -> Option<
 
 /// The width and the height of `page` in points.
 pub(crate) fn page_points(page: &Page) -> (f64, f64) {
-    (points(page.width()), points(page.height()))
-}
-
-/// Converts a length to points.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "page coordinates stay far below 2^53 half-EMUs, so the conversion is exact"
-)]
-pub(crate) fn points(length: Length) -> f64 {
-    length.units() as f64 / Length::UNITS_PER_POINT as f64
+    (page.width().points_f64(), page.height().points_f64())
 }
 
 #[cfg(test)]

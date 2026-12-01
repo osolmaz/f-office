@@ -396,9 +396,9 @@ fn font_slot(props: &RunProps, ascii: bool) -> Option<&FontRef> {
 fn ascii_hansi_differ(props: &RunProps) -> bool {
     !match (props.font_ascii.as_ref(), props.font_hansi.as_ref()) {
         (None, None) => true,
-        (Some(FontRef::Name(a)), Some(FontRef::Name(b))) => a.eq_ignore_ascii_case(b),
+        (Some(FontRef::Name(a)), Some(FontRef::Name(b))) => FamilyName::new(a.as_str()).is(b),
         (Some(FontRef::Name(name)), None) | (None, Some(FontRef::Name(name))) => {
-            name.eq_ignore_ascii_case(LAST_RESORT.as_str())
+            LAST_RESORT.is(name)
         }
         (Some(a), Some(b)) => a == b,
         (Some(_), None) | (None, Some(_)) => false,
@@ -634,6 +634,17 @@ impl<'a> Shaper<'a> {
             let cs = props.complex_script();
             push(self.asked_and_tried(font_slot(&cs, true), &cs, Script::Complex));
         }
+    }
+
+    /// Collects the `(asked, tried)` font needs for the target's math font using the same
+    /// [`Self::math_font_props`] path that layout uses for equations.
+    pub(crate) fn collect_math_needs(
+        &self,
+        props: &RunProps,
+        out: &mut Vec<(Option<String>, Vec<String>)>,
+    ) {
+        let math_props = Self::math_font_props(props);
+        self.collect_run_needs(&math_props, "x", out);
     }
 
     /// Makes a shaper that applies `settings` to every run.

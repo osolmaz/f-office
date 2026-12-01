@@ -1178,33 +1178,16 @@ impl Body {
                 frag.document(),
                 (main_part, child),
                 reading,
-                |part_reader, node| {
-                    let doc = part_reader.doc;
-                    let block = read_block(part_reader, node);
-                    let shapes = part_reader.take_text_columns();
-                    if let Some(mut block) = block {
-                        give_bookmarks(&mut bookmarks, &mut block);
-                        give_marks(&mut marks, &mut block);
-                        if !shapes.is_empty() && doc.is(node, W, "p") {
-                            let outside = outside_text_boxes(doc, node);
-                            let block_idx = out.blocks.len();
-                            for shape in shapes {
-                                if outside.contains(&shape) {
-                                    let name = doc.element(shape).map_or_default(|e| {
-                                        f_office_warnings::Name::new(e.name.local)
-                                    });
-                                    text_columns.push((block_idx, name));
-                                }
-                            }
-                        }
-                        out.push_streamed_block(part_reader, node, block, &mut parts);
-                    } else if doc.is(node, W, "sectPr") {
-                        let sect = read_section_part(part_reader, node, 0);
-                        parts.push(StreamedSection::Body(Box::new(sect)));
-                    } else if doc.is(node, W, "bookmarkStart") {
-                        bookmarks.extend(bookmark_run(doc, node));
-                    } else if doc.is(node, W, "sdt") || doc.is(node, W, "sdtContent") {
-                        marks += crate::params::TEXT_BUFFER_MARK_LENGTH;
+                |part_reader, root_node| {
+                    for node in unwrap_streamed_child(part_reader, root_node) {
+                        out.ingest_streamed_node(
+                            part_reader,
+                            node,
+                            &mut parts,
+                            &mut bookmarks,
+                            &mut marks,
+                            &mut text_columns,
+                        );
                     }
                 },
             );
@@ -1230,6 +1213,45 @@ impl Body {
             },
         );
         Ok(out)
+    }
+
+    /// Ingests one unwrapped body child element into the streamed [`Body`].
+    fn ingest_streamed_node(
+        &mut self,
+        part_reader: &mut PartReader,
+        node: NodeId,
+        parts: &mut Vec<StreamedSection>,
+        bookmarks: &mut Vec<Run>,
+        marks: &mut usize,
+        text_columns: &mut Vec<(usize, f_office_warnings::Name)>,
+    ) {
+        let doc = part_reader.doc;
+        let block = read_block(part_reader, node);
+        let shapes = part_reader.take_text_columns();
+        if let Some(mut block) = block {
+            give_bookmarks(bookmarks, &mut block);
+            give_marks(marks, &mut block);
+            if !shapes.is_empty() && doc.is(node, W, "p") {
+                let outside = outside_text_boxes(doc, node);
+                let block_idx = self.blocks.len();
+                for shape in shapes {
+                    if outside.contains(&shape) {
+                        let name = doc
+                            .element(shape)
+                            .map_or_default(|e| f_office_warnings::Name::new(e.name.local));
+                        text_columns.push((block_idx, name));
+                    }
+                }
+            }
+            self.push_streamed_block(part_reader, node, block, parts);
+        } else if doc.is(node, W, "sectPr") {
+            let sect = read_section_part(part_reader, node, 0);
+            parts.push(StreamedSection::Body(Box::new(sect)));
+        } else if doc.is(node, W, "bookmarkStart") {
+            bookmarks.extend(bookmark_run(doc, node));
+        } else if doc.is(node, W, "sdt") || doc.is(node, W, "sdtContent") {
+            *marks += crate::params::TEXT_BUFFER_MARK_LENGTH;
+        }
     }
 
     /// Finalizes the body's [`Sections`] list from streamed section markers.
@@ -1981,14 +2003,54 @@ fn passed_choice(doc: &Document, choice: NodeId) -> PassedChoice {
     PassedChoice::Other
 }
 
-/// The block-level children of a story, with the content of block-level content controls
-/// (`w:sdt`), custom XML elements and the shown branch of alternate content in their place
-/// (ECMA-376 Part 1, 17.5.2.31).
-pub(crate) fn block_children(reader: &mut PartReader, node: NodeId) -> Vec<NodeId> {
-    let doc = reader.doc;
+/// Wrapper elements at story/body level whose child blocks are unwrapped by [`block_children`]
+/// and flagged by [`f_office_xml::scan_body_children`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BodyWrapper {
+    /// Custom XML element (`w:customXml`).
+    CustomXml,
+    /// Block-level structured document tag (`w:sdt`).
+    Sdt,
+    /// Markup compatibility alternate content (`mc:AlternateContent`).
+    AlternateContent,
+}
+
+impl BodyWrapper {
+    const CUSTOM_XML: &'static str = "customXml";
+    const SDT: &'static str = "sdt";
+    const ALTERNATE_CONTENT: &'static str = "AlternateContent";
+
+    /// Single source of truth for the local names of body wrapper elements, passed to
+    /// [`f_office_xml::scan_body_children`].
+    pub(crate) const LOCALS: [&'static str; 3] =
+        [Self::CUSTOM_XML, Self::SDT, Self::ALTERNATE_CONTENT];
+
+    /// Matches `node` against the shared wrapper element list.
+    fn of(doc: &Document, node: NodeId) -> Option<Self> {
+        if doc.is(node, W, Self::CUSTOM_XML) {
+            Some(Self::CustomXml)
+        } else if doc.is(node, W, Self::SDT) {
+            Some(Self::Sdt)
+        } else if doc.is(node, MC, Self::ALTERNATE_CONTENT) {
+            Some(Self::AlternateContent)
+        } else {
+            None
+        }
+    }
+}
+
+/// Unwraps one body child element (whether from a tree or a streamed fragment) using the shared
+/// [`BodyWrapper`] rules.
+fn unwrap_streamed_child(reader: &mut PartReader, child: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
-    for child in doc.child_elements(node) {
-        if doc.is(child, W, "sdt") {
+    push_unwrapped_child(reader, child, &mut out);
+    out
+}
+
+fn push_unwrapped_child(reader: &mut PartReader, child: NodeId, out: &mut Vec<NodeId>) {
+    let doc = reader.doc;
+    match BodyWrapper::of(doc, child) {
+        Some(BodyWrapper::Sdt) => {
             if let Some(content) = doc.child(child, W, "sdtContent") {
                 // The control's start and end marks stand in Word's text: the control and
                 // its content mark them for the reader.
@@ -1996,15 +2058,26 @@ pub(crate) fn block_children(reader: &mut PartReader, node: NodeId) -> Vec<NodeI
                 out.extend(block_children(reader, content));
                 out.push(content);
             }
-        } else if doc.is(child, W, "customXml") {
+        }
+        Some(BodyWrapper::CustomXml) => {
             out.extend(block_children(reader, child));
-        } else if doc.is(child, MC, "AlternateContent") {
+        }
+        Some(BodyWrapper::AlternateContent) => {
             if let Some(branch) = shown_branch(reader, child) {
                 out.extend(block_children(reader, branch));
             }
-        } else {
-            out.push(child);
         }
+        None => out.push(child),
+    }
+}
+
+/// The block-level children of a story, with the content of block-level content controls
+/// (`w:sdt`), custom XML elements and the shown branch of alternate content in their place
+/// (ECMA-376 Part 1, 17.5.2.31).
+pub(crate) fn block_children(reader: &mut PartReader, node: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    for child in reader.doc.child_elements(node) {
+        push_unwrapped_child(reader, child, &mut out);
     }
     out
 }

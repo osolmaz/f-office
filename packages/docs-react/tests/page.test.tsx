@@ -395,4 +395,58 @@ describe("DocsApp", () => {
     ).toBeDefined();
     expect(window.location.search).toBe("?fonts=open");
   });
+
+  it("deduplicates overlapping export requests for the same format while in flight", async () => {
+    const { open, picker, user } = shown();
+    fireEvent.change(picker(), { target: { files: files("report.docx") } });
+    await waitFor(() => {
+      expect(open).toHaveBeenCalledTimes(1);
+    });
+
+    let resolveFirst!: (blob: Blob) => void;
+    const firstPdf = new Promise<Blob>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const exportPdf = vi
+      .spyOn(FOfficeDocsElement.prototype, "exportPdf")
+      .mockReturnValueOnce(firstPdf)
+      .mockResolvedValueOnce(new Blob(["%PDF-2"], { type: "application/pdf" }));
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:pdf");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const downloads: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(
+      function (this: HTMLAnchorElement) {
+        downloads.push(this.download);
+      },
+    );
+
+    const triggerPdfExport = async () => {
+      await user.click(screen.getByRole("menuitem", { name: "File" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Export" }));
+      fireEvent.click(
+        await screen.findByRole("menuitem", { name: "PDF Document (.pdf)" }),
+      );
+      // Wait for Radix Menubar onCloseAutoFocus to dispatch the selected command.
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("menuitem", { name: "PDF Document (.pdf)" }),
+        ).toBeNull();
+      });
+    };
+
+    await triggerPdfExport();
+    await triggerPdfExport();
+    expect(exportPdf).toHaveBeenCalledTimes(1);
+
+    resolveFirst(new Blob(["%PDF-1"], { type: "application/pdf" }));
+    await waitFor(() => {
+      expect(downloads).toEqual(["report.pdf"]);
+    });
+
+    await triggerPdfExport();
+    await waitFor(() => {
+      expect(exportPdf).toHaveBeenCalledTimes(2);
+      expect(downloads).toEqual(["report.pdf", "report.pdf"]);
+    });
+  });
 });

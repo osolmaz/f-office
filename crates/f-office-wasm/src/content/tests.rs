@@ -69,6 +69,72 @@ fn refuses_to_read_the_fonts_of_a_file_that_is_not_a_docx() {
 }
 
 #[test]
+fn staged_font_needs_matches_full_layout_across_lists_math_symbols_fields_notes_and_headers() {
+    use f_office_docx::testing::{WordParts, docx as docx_builder};
+    use f_office_fonts::FontDb;
+    use std::collections::BTreeSet;
+
+    let body = concat!(
+        r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>"#,
+        r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><w:t>Bullet item</w:t></w:r></w:p>"#,
+        r#"<w:p xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">"#,
+        r#"<m:oMath><m:f><m:num><m:r><m:t>x</m:t></m:r></m:num><m:den><m:r><m:t>y</m:t></m:r></m:den></m:f></m:oMath></w:p>"#,
+        r#"<w:p><w:r><w:sym w:font="Wingdings" w:char="F0E0"/></w:r></w:p>"#,
+        r#"<w:p><w:fldSimple w:instr=" PAGE "><w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple></w:p>"#,
+        r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><w:t>Ref</w:t></w:r>"#,
+        r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><w:footnoteReference w:id="1"/></w:r></w:p>"#,
+        r#"<w:sectPr xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+        r#"<w:headerReference w:type="default" r:id="rHeader"/>"#,
+        r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+    );
+    let numbering = concat!(
+        r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/>"#,
+        r#"<w:lvlText w:val="&#xF0B7;"/>"#,
+        r#"<w:rPr><w:rFonts w:ascii="Symbol" w:hAnsi="Symbol"/></w:rPr></w:lvl></w:abstractNum>"#,
+        r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#,
+    );
+    let footnotes = concat!(
+        r#"<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><w:separator/></w:r></w:p></w:footnote>"#,
+        r#"<w:footnote w:id="1"><w:p><w:r><w:rPr><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/></w:rPr><w:t>Note text</w:t></w:r></w:p></w:footnote>"#,
+    );
+    let header = r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Trebuchet MS" w:hAnsi="Trebuchet MS"/></w:rPr><w:t>Header</w:t></w:r></w:p>"#;
+    let bytes = docx_builder(body)
+        .word_part("rNum", "numbering", "numbering.xml", "numbering", numbering)
+        .word_part("rFn", "footnotes", "footnotes.xml", "footnotes", footnotes)
+        .word_part("rHeader", "header", "header1.xml", "hdr", header)
+        .zip()
+        .unwrap();
+
+    let options = Options::default();
+    let staged = Renderer::fonts_needed(&bytes, &options).unwrap();
+    let full = f_office::Document::open(&bytes, &FontDb::default(), &options).unwrap();
+    let layout_needs = font_needs(&full.warnings);
+
+    let to_set = |list: &[FontNeed]| -> BTreeSet<(Option<String>, Vec<String>)> {
+        list.iter()
+            .map(|n| (n.family.clone(), n.tried.clone()))
+            .collect()
+    };
+    let staged_families: BTreeSet<Option<&str>> =
+        staged.iter().map(|n| n.family.as_deref()).collect();
+    for expected in [
+        "Symbol",
+        "Calibri",
+        "Cambria Math",
+        "Wingdings",
+        "Courier New",
+        "Georgia",
+        "Trebuchet MS",
+    ] {
+        assert!(
+            staged_families.contains(&Some(expected)),
+            "missing {expected} in staged font_needs: {staged:?}"
+        );
+    }
+    assert_eq!(to_set(&staged), to_set(&layout_needs));
+}
+
+#[test]
 fn gives_each_page_its_size_in_points() {
     let document = with_carlito()
         .open_docx(&docx(TWO_PAGES), &Options::default())

@@ -775,12 +775,7 @@ impl Layout<'_> {
     /// The run properties of a paragraph mark: the paragraph's, then the mark's character
     /// style (`w:rStyle` in `w:pPr/w:rPr`), then the mark's own.
     pub(super) fn mark_props(&self, run: &RunProps, props: &ParaProps) -> RunProps {
-        let mut mark = run.clone();
-        if let Some(style) = &props.mark_style {
-            self.styles.apply_character(&mut mark, style);
-        }
-        mark.apply(&props.mark);
-        mark
+        mark_run_props(self.styles, run, props)
     }
 
     /// The stop of a positional tab: the left edge, the middle or the right edge of the text
@@ -1442,18 +1437,7 @@ impl Layout<'_> {
     /// only in a paragraph that is right to left (`right_to_left`), whatever the mark's
     /// direction, and never in a symbol font; elsewhere the mark's `w:rtl` does not reach it.
     fn list_label_props(&self, label: &Label, mark: &RunProps, right_to_left: bool) -> RunProps {
-        let mut props = RunProps {
-            underline: None,
-            rtl: None,
-            ..mark.clone()
-        };
-        props.apply(&label.run);
-        if self.shaper.names_symbol_font(&props) {
-            symbol_label_style(&mut props, &label.run);
-        } else if right_to_left {
-            props.rtl = Some(true);
-        }
-        props
+        list_label_props(&self.shaper, label, mark, right_to_left)
     }
 
     /// Places a mark of a stack, with the face of its run. At the end of a fraction, a part
@@ -2267,6 +2251,43 @@ impl Layout<'_> {
                 },
             )
     }
+}
+
+/// The run properties of a paragraph mark: the paragraph's, then the mark's character style
+/// (`w:rStyle` in `w:pPr/w:rPr`), then the mark's own.
+pub(crate) fn mark_run_props(
+    styles: &crate::styles::Styles,
+    run: &RunProps,
+    props: &ParaProps,
+) -> RunProps {
+    let mut mark = run.clone();
+    if let Some(style) = &props.mark_style {
+        styles.apply_character(&mut mark, style);
+    }
+    mark.apply(&props.mark);
+    mark
+}
+
+/// The run properties of a list label: the paragraph mark's without its underline, with the
+/// level's own (`Label::run`) on top. Shared between layout and staged font discovery.
+pub(crate) fn list_label_props(
+    shaper: &crate::text::Shaper<'_>,
+    label: &Label,
+    mark: &RunProps,
+    right_to_left: bool,
+) -> RunProps {
+    let mut props = RunProps {
+        underline: None,
+        rtl: None,
+        ..mark.clone()
+    };
+    props.apply(&label.run);
+    if shaper.names_symbol_font(&props) {
+        symbol_label_style(&mut props, &label.run);
+    } else if right_to_left {
+        props.rtl = Some(true);
+    }
+    props
 }
 
 /// The style of a list label in a symbol font, whose properties `props` join the paragraph

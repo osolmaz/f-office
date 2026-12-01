@@ -36,6 +36,10 @@ pub struct StreamedBody {
 /// byte ranges of every direct child element of `<w:body>` (when `bytes` is UTF-8 and contains a
 /// `<w:document>` / `<w:body>` in one of `w_namespaces`).
 ///
+/// Any direct `<w:body>` child whose local name is in `body_wrappers` (such as `customXml`, `sdt`,
+/// or `AlternateContent`) sets [`StreamedBody::has_cross_block_features`] so callers can route the
+/// document to the tree reader.
+///
 /// Returns `Ok(None)` when the document is not UTF-8 or does not match the standard
 /// `<w:document><w:body>...</w:body></w:document>` layout (callers fall back to [`crate::Document::parse_with_aliases`]).
 ///
@@ -46,6 +50,7 @@ pub struct StreamedBody {
 pub fn scan_body_children(
     bytes: &[u8],
     w_namespaces: &[&str],
+    body_wrappers: &[&str],
     limits: &Limits,
 ) -> Result<Option<StreamedBody>, Error> {
     u32::try_from(bytes.len()).map_err(|_| Error::TooLarge)?;
@@ -59,7 +64,7 @@ pub fn scan_body_children(
     };
     let mut reader = NsReader::from_reader(bytes);
     reader.config_mut().check_end_names = true;
-    let mut state = ScanState::new(w_namespaces, limits, skipped);
+    let mut state = ScanState::new(w_namespaces, body_wrappers, limits, skipped);
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -103,6 +108,7 @@ enum ScanPhase {
 
 struct ScanState<'a> {
     w_namespaces: &'a [&'a str],
+    body_wrappers: &'a [&'a str],
     limits: &'a Limits,
     skipped: usize,
     depth: usize,
@@ -119,9 +125,15 @@ struct ScanState<'a> {
 }
 
 impl<'a> ScanState<'a> {
-    fn new(w_namespaces: &'a [&'a str], limits: &'a Limits, skipped: usize) -> Self {
+    fn new(
+        w_namespaces: &'a [&'a str],
+        body_wrappers: &'a [&'a str],
+        limits: &'a Limits,
+        skipped: usize,
+    ) -> Self {
         Self {
             w_namespaces,
+            body_wrappers,
             limits,
             skipped,
             depth: 0,
@@ -222,7 +234,7 @@ impl<'a> ScanState<'a> {
         } else {
             self.child_start = Some(start);
         }
-        if local == "AlternateContent" || local == "sdt" {
+        if self.body_wrappers.contains(&local) {
             self.has_cross_block_features = true;
         }
     }
@@ -328,12 +340,14 @@ mod tests {
 
     const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
+    const WRAPPERS: [&str; 3] = ["customXml", "sdt", "AlternateContent"];
+
     #[test]
     fn scans_body_children_with_exact_byte_spans_and_background() {
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}"><w:background w:color="FFEEAA"/><w:body><w:p><w:r><w:t>One</w:t></w:r></w:p><w:tbl/><w:sectPr/></w:body></w:document>"#
         );
-        let streamed = scan_body_children(xml.as_bytes(), &[W], &Limits::default())
+        let streamed = scan_body_children(xml.as_bytes(), &[W], &WRAPPERS, &Limits::default())
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -382,7 +396,7 @@ mod tests {
         let rev_xml = format!(
             r#"<w:document xmlns:w="{W}"><w:body><w:p><w:ins><w:r><w:t>hi</w:t></w:r></w:ins></w:p></w:body></w:document>"#
         );
-        let streamed = scan_body_children(rev_xml.as_bytes(), &[W], &Limits::default())
+        let streamed = scan_body_children(rev_xml.as_bytes(), &[W], &WRAPPERS, &Limits::default())
             .unwrap()
             .unwrap();
         assert!(streamed.has_revisions);
@@ -390,9 +404,18 @@ mod tests {
         let toc_xml = format!(
             r#"<w:document xmlns:w="{W}"><w:body><w:p><w:r><w:instrText>TOC</w:instrText></w:r></w:p></w:body></w:document>"#
         );
-        let streamed = scan_body_children(toc_xml.as_bytes(), &[W], &Limits::default())
+        let streamed = scan_body_children(toc_xml.as_bytes(), &[W], &WRAPPERS, &Limits::default())
             .unwrap()
             .unwrap();
+        assert!(streamed.has_cross_block_features);
+
+        let custom_xml = format!(
+            r#"<w:document xmlns:w="{W}"><w:body><w:customXml><w:p><w:r><w:t>inside</w:t></w:r></w:p></w:customXml></w:body></w:document>"#
+        );
+        let streamed =
+            scan_body_children(custom_xml.as_bytes(), &[W], &WRAPPERS, &Limits::default())
+                .unwrap()
+                .unwrap();
         assert!(streamed.has_cross_block_features);
     }
 }

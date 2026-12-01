@@ -378,7 +378,7 @@ impl JsSession {
         self.0.forget_requests().map_err(js)
     }
 
-    /// What the shell shows now, as JSON ([`frame_json`]).
+    /// What the shell shows now, as JSON ([`crate::frame_json`]).
     ///
     /// # Errors
     ///

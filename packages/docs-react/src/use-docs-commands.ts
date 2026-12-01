@@ -1,0 +1,95 @@
+import { useCallback, type RefObject } from "react";
+import type { FOfficeDocsElement } from "@f-office/docs";
+import { available, printTarget, type CommandId } from "@f-office/docs/chrome";
+import type { ShownDialog } from "./chrome.js";
+import { useCommandKeys } from "./page-keys.js";
+import type { ExportFormat } from "./use-docs-exports.js";
+
+export type UseDocsCommandsOptions = {
+  elementRef: RefObject<FOfficeDocsElement | null>;
+  pickerRef: RefObject<HTMLInputElement | null>;
+  hasFile: boolean;
+  hasSelection: boolean;
+  exportDocument: (format: ExportFormat) => void;
+  closeFile: () => void;
+  setDialog: (dialog: ShownDialog | null) => void;
+};
+
+/** Command dispatcher and keyboard shortcut binding for `<DocsProvider>`. */
+export function useDocsCommands({
+  elementRef,
+  pickerRef,
+  hasFile,
+  hasSelection,
+  exportDocument,
+  closeFile,
+  setDialog,
+}: UseDocsCommandsOptions): (id: CommandId) => void {
+  const run = useCallback(
+    (id: CommandId) => {
+      const element = elementRef.current;
+      switch (id) {
+        case "open":
+          pickerRef.current?.click();
+          return;
+        case "print":
+          if (element) {
+            const targetPrint = printTarget();
+            element.pdf().then(targetPrint.print, targetPrint.cancel);
+          }
+          return;
+        case "download":
+        case "export-docx":
+          exportDocument("docx");
+          return;
+        case "export-pdf":
+          exportDocument("pdf");
+          return;
+        case "export-text":
+          exportDocument("text");
+          return;
+        case "export-markdown":
+          exportDocument("markdown");
+          return;
+        case "close":
+          closeFile();
+          return;
+        case "copy":
+          element?.copyText(null);
+          return;
+        case "select-all":
+          element?.selectAll();
+          return;
+        case "find":
+          element?.find();
+          return;
+        case "zoom-in":
+          element?.zoomStep(true);
+          return;
+        case "zoom-out":
+          element?.zoomStep(false);
+          return;
+        case "actual-size":
+          element?.setZoom("fixed", 1);
+          return;
+        case "advanced":
+          setDialog("advanced");
+          return;
+        case "shortcuts":
+          setDialog("shortcuts");
+          return;
+        case "about":
+          setDialog("about");
+          return;
+        default:
+          return;
+      }
+    },
+    [elementRef, pickerRef, exportDocument, closeFile, setDialog],
+  );
+
+  const takes = (id: CommandId) => available(id, hasFile, hasSelection);
+  useCommandKeys({ takes, run }, elementRef);
+
+  return run;
+}

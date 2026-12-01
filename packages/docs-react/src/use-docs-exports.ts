@@ -1,0 +1,75 @@
+import { useCallback, useRef, type RefObject } from "react";
+import type { FOfficeDocsElement } from "@f-office/docs";
+import type { Kept } from "./keep.js";
+
+export type ExportFormat = "docx" | "pdf" | "text" | "markdown";
+
+function downloadBlob(blob: Blob, name: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+function exportFilename(sourceName: string, extension: string): string {
+  return `${sourceName.replace(/\.docx$/i, "")}.${extension}`;
+}
+
+export type UseDocsExportsOptions = {
+  elementRef: RefObject<FOfficeDocsElement | null>;
+  file: Kept | null;
+  onError: (why: string) => void;
+};
+
+/** Handles DOCX/PDF/TXT/Markdown downloads with per-format in-flight deduplication. */
+export function useDocsExports({
+  elementRef,
+  file,
+  onError,
+}: UseDocsExportsOptions): (format: ExportFormat) => void {
+  const inFlightRef = useRef<Set<ExportFormat>>(new Set());
+
+  return useCallback(
+    (format: ExportFormat) => {
+      if (!file) {
+        return;
+      }
+      if (format === "docx") {
+        downloadBlob(new Blob([file.bytes]), file.name);
+        return;
+      }
+      const element = elementRef.current;
+      if (!element || inFlightRef.current.has(format)) {
+        return;
+      }
+      let work: Promise<Blob>;
+      let extension: string;
+      if (format === "pdf") {
+        work = element.exportPdf();
+        extension = "pdf";
+      } else if (format === "text") {
+        work = element.exportText();
+        extension = "txt";
+      } else {
+        work = element.exportMarkdown();
+        extension = "md";
+      }
+      inFlightRef.current.add(format);
+      void work
+        .then(
+          (blob) => {
+            downloadBlob(blob, exportFilename(file.name, extension));
+          },
+          (err: unknown) => {
+            onError(err instanceof Error ? err.message : String(err));
+          },
+        )
+        .finally(() => {
+          inFlightRef.current.delete(format);
+        });
+    },
+    [elementRef, file, onError],
+  );
+}

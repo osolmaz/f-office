@@ -37,14 +37,10 @@ impl Texts {
                     continue;
                 }
                 seen.push(key);
-                let offset = |offset| StoryOffset {
-                    paragraph: line.paragraph,
-                    offset,
-                };
                 let range = TextRange {
                     story: line.story,
-                    start: offset(link.start_byte),
-                    end: offset(link.end_byte),
+                    start: line.at(link.start_byte),
+                    end: line.at(link.end_byte),
                 };
                 let boxes = self.boxes(range, |at| at == page);
                 let bytes = link.start_byte as usize..link.end_byte as usize;

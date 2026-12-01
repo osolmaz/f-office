@@ -28,33 +28,26 @@ import {
   type OpenProgress,
 } from "@f-office/docs";
 import {
-  available,
   docxFile,
   fixedValue,
   NARROW,
-  printTarget,
   readZoom,
   setUrlTarget,
   setUrlValue,
   urlTarget,
-  type CommandId,
   type MenuRequest,
   type View,
   type ViewerFiles,
 } from "@f-office/docs/chrome";
 import type { ChromeCalls, ChromeState, ShownDialog } from "./chrome.js";
-import { browserSlots, KEEP_NOTES, Keeper, type Kept } from "./keep.js";
-import { useCommandKeys } from "./page-keys.js";
-import {
-  applyTheme,
-  DEFAULT_THEME_STORAGE_KEY,
-  loadTheme,
-  saveTheme,
-  type Theme,
-} from "./theme.js";
+import { browserSlots, Keeper, type Kept } from "./keep.js";
+import { DEFAULT_THEME_STORAGE_KEY, type Theme } from "./theme.js";
 import { cn } from "./ui/utils.js";
 import { PortalThemeContext } from "./ui/portal-theme.js";
-import * as urlFile from "./url-file.js";
+import { useDocsCommands } from "./use-docs-commands.js";
+import { useDocsExports } from "./use-docs-exports.js";
+import { useDocsPersistence } from "./use-docs-persistence.js";
+import { useDocsTheme } from "./use-docs-theme.js";
 
 let defaultKeeper: Keeper | null = null;
 function getDefaultKeeper(): Keeper {
@@ -93,34 +86,6 @@ function zoomValue(view: View): string {
 function fontsNote(error: unknown): string {
   const why = error instanceof Error ? error.message : String(error);
   return `The installed fonts cannot be read (${why}), so the pages use the open fonts.`;
-}
-
-function downloadBlob(blob: Blob, name: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  link.click();
-  URL.revokeObjectURL(url);
-}
-
-function exportFilename(sourceName: string, extension: string): string {
-  return `${sourceName.replace(/\.docx$/i, "")}.${extension}`;
-}
-
-function saveExported(
-  work: Promise<Blob>,
-  outName: string,
-  onError: (why: string) => void,
-): void {
-  void work.then(
-    (blob) => {
-      downloadBlob(blob, outName);
-    },
-    (err: unknown) => {
-      onError(err instanceof Error ? err.message : String(err));
-    },
-  );
 }
 
 export type DocsProviderProps = {
@@ -227,55 +192,39 @@ export function DocsProvider({
   const keeper = keeperProp === undefined ? getDefaultKeeper() : keeperProp;
   const picker = useRef<HTMLInputElement>(null);
   const elementRef = useRef<FOfficeDocsElement | null>(null);
-  const openFileSeqRef = useRef(0);
 
   const [target, setTargetState] = useState(() =>
     readUrlParams ? urlTarget(window.location.search) : "word-win",
   );
-  const [asked] = useState<urlFile.AskedFile | null>(() => {
-    if (initialUrl) {
-      return urlFile.askedFile(
-        `?${urlFile.FILE_PARAMETER}=${encodeURIComponent(initialUrl)}`,
-        window.location.href,
-      );
-    }
-    return readUrlParams
-      ? urlFile.askedFile(window.location.search, window.location.href)
-      : null;
-  });
-  const [file, setFile] = useState<Kept | null>(null);
-  const [note, setNote] = useState<string | null>(null);
-  const [generation, setGeneration] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [dialog, setDialog] = useState<ShownDialog | null>(null);
-  const [uncontrolledTheme, setUncontrolledTheme] = useState<Theme>(() =>
-    loadTheme(undefined, themeStorageKey),
-  );
-  const theme = controlledTheme ?? uncontrolledTheme;
-
-  const setTheme = useCallback(
-    (chosen: Theme) => {
-      if (controlledTheme === undefined) {
-        saveTheme(chosen, undefined, themeStorageKey);
-        setUncontrolledTheme(chosen);
-      }
-      onThemeChange?.(chosen);
-    },
-    [controlledTheme, onThemeChange, themeStorageKey],
-  );
-
-  useEffect(() => {
-    if (applyDocumentTheme) {
-      applyTheme(theme);
-    }
-  }, [theme, applyDocumentTheme]);
-
   const [fonts, setFonts] = useState<FontMode>(() =>
     readUrlParams ? urlFontMode(window.location.search) : "open",
   );
   const [installed, setInstalled] = useState<readonly LocalFont[] | null>(null);
   const [shown, setShown] = useState<Shown>(NOTHING_SHOWN);
   const [menu, setMenu] = useState<MenuRequest | null>(null);
+  const [mountId, setMountId] = useState(0);
+
+  const [theme, setTheme] = useDocsTheme({
+    controlledTheme,
+    onThemeChange,
+    applyDocumentTheme,
+    themeStorageKey,
+  });
+
+  const showProblem = useCallback((problem: string) => {
+    setDialog({ problem });
+  }, []);
+
+  const { file, note, setNote, generation, openFile, closeFile } =
+    useDocsPersistence({
+      keeper,
+      readUrlParams,
+      initialFile,
+      initialUrl,
+      onProblem: showProblem,
+    });
 
   const resolvedFontSource = useMemo<FontSource>(() => {
     if (customFontSource) {
@@ -294,53 +243,6 @@ export function DocsProvider({
       : fallback;
   }, [customFontSource, fontFolderUrl, fontCdnUrl, fonts, installed]);
 
-  const take = useCallback(
-    ({ name, bytes }: urlFile.FetchedFile) => {
-      setFile({ name, bytes, view: null });
-      setNote(null);
-      if (keeper) {
-        void keeper.keep(name, bytes).then((result) => {
-          setNote(KEEP_NOTES[result]);
-        });
-      }
-    },
-    [keeper],
-  );
-
-  const refuse = useCallback((why: string) => {
-    setDialog({ problem: why });
-  }, []);
-
-  urlFile.useAskedFile(asked, take, refuse);
-
-  useEffect(() => {
-    if (!initialFile) return;
-    let active = true;
-    void initialFile.arrayBuffer().then((bytes) => {
-      if (active) {
-        take({ name: initialFile.name, bytes });
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [initialFile, take]);
-
-  useEffect(() => {
-    if (!keeper) return;
-    void keeper.load().then((kept) => {
-      if (kept && asked?.kind !== "address" && !initialFile) {
-        setFile((opened) => opened ?? kept);
-        setNote((before) => before ?? KEEP_NOTES.kept);
-      }
-    });
-    const flush = () => void keeper.flush();
-    window.addEventListener("pagehide", flush);
-    return () => {
-      window.removeEventListener("pagehide", flush);
-    };
-  }, [keeper, asked, initialFile]);
-
   useEffect(() => {
     if (fonts !== "installed" || installed) {
       return;
@@ -349,9 +251,7 @@ export function DocsProvider({
       setFonts("open");
       setNote(fontsNote(error));
     });
-  }, [fonts, installed]);
-
-  const [mountId, setMountId] = useState(0);
+  }, [fonts, installed, setNote]);
 
   // Event listeners attached via useEffect + React 19 useEffectEvent.
   const onViewChange = useEffectEvent((event: Event) => {
@@ -483,122 +383,21 @@ export function DocsProvider({
     document.title = file ? `${file.name} — F-Office Docs` : "F-Office Docs";
   }, [file, syncDocumentTitle]);
 
-  const openFile = useCallback(
-    (picked: File | undefined) => {
-      if (!picked) {
-        return;
-      }
-      const seq = ++openFileSeqRef.current;
-      void picked.arrayBuffer().then((bytes) => {
-        if (seq !== openFileSeqRef.current) {
-          return;
-        }
-        if (readUrlParams) {
-          urlFile.dropFileParameter();
-        }
-        take({ name: picked.name, bytes });
-      });
-    },
-    [readUrlParams, take],
-  );
+  const exportDocument = useDocsExports({
+    elementRef,
+    file,
+    onError: showProblem,
+  });
 
-  const run = useCallback(
-    (id: CommandId) => {
-      const element = elementRef.current;
-      switch (id) {
-        case "open":
-          picker.current?.click();
-          return;
-        case "print":
-          if (element) {
-            const targetPrint = printTarget();
-            element.pdf().then(targetPrint.print, targetPrint.cancel);
-          }
-          return;
-        case "download":
-        case "export-docx":
-          if (file) {
-            downloadBlob(new Blob([file.bytes]), file.name);
-          }
-          return;
-        case "export-pdf":
-          if (element && file) {
-            saveExported(
-              element.exportPdf(),
-              exportFilename(file.name, "pdf"),
-              (problem) => {
-                setDialog({ problem });
-              },
-            );
-          }
-          return;
-        case "export-text":
-          if (element && file) {
-            saveExported(
-              element.exportText(),
-              exportFilename(file.name, "txt"),
-              (problem) => {
-                setDialog({ problem });
-              },
-            );
-          }
-          return;
-        case "export-markdown":
-          if (element && file) {
-            saveExported(
-              element.exportMarkdown(),
-              exportFilename(file.name, "md"),
-              (problem) => {
-                setDialog({ problem });
-              },
-            );
-          }
-          return;
-        case "close":
-          if (readUrlParams) {
-            urlFile.dropFileParameter();
-          }
-          void keeper?.forget();
-          setFile(null);
-          setNote(null);
-          setGeneration((count) => count + 1);
-          return;
-        case "copy":
-          element?.copyText(null);
-          return;
-        case "select-all":
-          element?.selectAll();
-          return;
-        case "find":
-          element?.find();
-          return;
-        case "zoom-in":
-          element?.zoomStep(true);
-          return;
-        case "zoom-out":
-          element?.zoomStep(false);
-          return;
-        case "actual-size":
-          element?.setZoom("fixed", 1);
-          return;
-        case "advanced":
-          setDialog("advanced");
-          return;
-        case "shortcuts":
-          setDialog("shortcuts");
-          return;
-        case "about":
-          setDialog("about");
-          return;
-        default:
-          return;
-      }
-    },
-    [file, keeper, readUrlParams],
-  );
-
-  const takes = (id: CommandId) => available(id, file !== null, shown.selected);
-  useCommandKeys({ takes, run }, elementRef);
+  const run = useDocsCommands({
+    elementRef,
+    pickerRef: picker,
+    hasFile: file !== null,
+    hasSelection: shown.selected,
+    exportDocument,
+    closeFile,
+    setDialog,
+  });
 
   const setTarget = useCallback(
     (id: string) => {
@@ -652,7 +451,7 @@ export function DocsProvider({
         elementRef.current?.focus();
       },
     }),
-    [run, setTheme, readUrlParams],
+    [run, setTheme, readUrlParams, setNote],
   );
 
   const state = useMemo<ChromeState>(

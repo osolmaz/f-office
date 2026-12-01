@@ -241,6 +241,18 @@ impl CompactLine {
     }
 }
 
+/// Incremental batch of compact lines produced by one [`crate::IncrementalLayout::step`] slice.
+#[derive(Clone, Debug, Default)]
+pub struct TextMapDelta(Vec<CompactLine>);
+
+impl TextMapDelta {
+    /// Whether this delta contains no lines.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Self-contained compact reading-order text index of a laid-out document: holds paragraph
 /// addresses, hyperlinks/bookmarks, and compact per-line text/cluster metadata without retaining
 /// full [`PlacedLine`] layout diagnostics.
@@ -252,6 +264,42 @@ pub struct TextMap {
 }
 
 impl TextMap {
+    /// Initializes an empty [`TextMap`] from precomputed paragraph addresses and marks, ready to
+    /// receive [`TextMapDelta`] batches during incremental layout.
+    pub(crate) fn from_paragraphs(
+        (addresses, marks): (
+            HashMap<ParagraphId, Address>,
+            HashMap<ParagraphId, RunMarks>,
+        ),
+    ) -> Self {
+        Self {
+            addresses,
+            marks,
+            lines: Vec::new(),
+        }
+    }
+
+    /// Converts a newly placed batch of lines into a compact [`TextMapDelta`] without cloning any
+    /// lines from earlier slices.
+    pub(crate) fn delta_from_placed(placed: Vec<PlacedLine>) -> TextMapDelta {
+        let (upright, turned) = turned_apart(placed);
+        let mut turned = turned.into_iter().peekable();
+        let mut lines = Vec::with_capacity(upright.len() + turned.len());
+        for (index, line) in upright.into_iter().enumerate() {
+            while let Some((_, before)) = turned.next_if(|&(at, _)| at <= index) {
+                lines.push(CompactLine::from_owned(before));
+            }
+            lines.push(CompactLine::from_owned(line));
+        }
+        lines.extend(turned.map(|(_, line)| CompactLine::from_owned(line)));
+        TextMapDelta(lines)
+    }
+
+    /// Appends a [`TextMapDelta`] produced by an incremental layout slice in `O(delta)` time.
+    pub fn extend_delta(&mut self, delta: TextMapDelta) {
+        self.lines.extend(delta.0);
+    }
+
     /// Builds a self-contained [`TextMap`] from `addresses`, `marks`, upright `lines`, and
     /// `turned` lines (as returned by [`turned_apart`]), merged in reading order.
     pub(crate) fn new(

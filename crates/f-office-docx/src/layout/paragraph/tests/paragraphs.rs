@@ -831,13 +831,13 @@ fn lay_out_numbered_styled(
     );
     let (theme, fonts) = (Theme::default(), FontTable::default());
     let context = Context {
-        numbering: Numbering::read(
+        numbering: std::rc::Rc::new(Numbering::read(
             &mut PartReader::new(&numbering),
             numbering.root().unwrap(),
             crate::reader::settings::ReaderSettings::with_built_in_list(
                 crate::quirks::BuiltInList::WithoutPart,
             ),
-        ),
+        )),
         ..base_context(&styles, settings)
     };
     let stories = context.for_stories();
@@ -4891,4 +4891,85 @@ fn non_polygon_wraps_in_space_before_and_legacy_space_after() {
     let ((_, a14_y), _) = wrap_in_gap_place(14, tb, 468, 18, (240, 0), "T");
     let ((_, a15_y), _) = wrap_in_gap_place(15, tb, 468, 18, (240, 0), "T");
     assert!(a14_y > a15_y + pt(18));
+}
+
+#[test]
+fn short_inline_object_alone_sits_at_line_bottom_without_descent() {
+    use crate::quirks::UnderlinedObjectRoom;
+    let pt = |n: i64| Length::from_points(n).unwrap().units();
+    let shape_top = |line_twips: i64, rule: &str, rpr: &str, extra: &str| {
+        let obj = inline_rect_run(72, 4).replace("<w:r>", &format!("<w:r><w:rPr>{rpr}</w:rPr>"));
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="44"/></w:rPr><w:t>A</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{line_twips}" w:lineRule="{rule}"/><w:rPr><w:sz w:val="44"/></w:rPr></w:pPr>{obj}{extra}</w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="44"/></w:rPr><w:t>C</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"#
+        );
+        let pass = testing::pass_with(
+            &body,
+            ("", Some(15)),
+            None,
+            Numbering::default(),
+            testing::on_base_with(|p| p.with_variant(UnderlinedObjectRoom::FontDescent)),
+        );
+        pass.list
+            .pages()
+            .first()
+            .and_then(|p| {
+                p.items().iter().find_map(|item| match item {
+                    f_office_paint::Item::Path(path) => {
+                        Some(corners_of(&path.commands).0.y.units())
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap()
+    };
+    let sz = r#"<w:sz w:val="44"/>"#;
+    let sz_u = r#"<w:sz w:val="44"/><w:u w:val="single"/>"#;
+    let txt = r#"<w:r><w:rPr><w:sz w:val="44"/></w:rPr><w:t>x</w:t></w:r>"#;
+    let nbsp =
+        "<w:r><w:rPr><w:sz w:val=\"44\"/></w:rPr><w:t xml:space=\"preserve\">\u{00A0}</w:t></w:r>";
+
+    let top_auto = shape_top(240, "auto", sz, "");
+    let top_mult = shape_top(360, "auto", sz, "");
+    let top_text = shape_top(240, "auto", sz, txt);
+    let top_nbsp = shape_top(240, "auto", sz, nbsp);
+    let top_under = shape_top(240, "auto", sz_u, "");
+    let top_at30 = shape_top(600, "atLeast", sz, "");
+    let top_at30_txt = shape_top(600, "atLeast", sz, txt);
+
+    // Short non-underlined inline object alone sits lower (at single-line / atLeast bottom without
+    // font descent) than when paired with text, a non-breaking space, or an underline; 1.5x keeps
+    // the single-line bottom.
+    assert_eq!(
+        (top_auto, top_text, top_nbsp),
+        (top_mult, top_under, top_text)
+    );
+    assert!(top_auto > top_text + pt(3) && top_at30 > top_at30_txt + pt(3));
+}
+
+#[test]
+fn at_least_line_spacing_keeps_below_text_drop_for_stacked_fractions() {
+    let frac = r#"<w:r><w:t>x</w:t></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath>"#;
+    let measure = |line_twips: i64, rule: &str| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{line_twips}" w:lineRule="{rule}"/></w:pPr>{frac}</w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>C</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"#
+        );
+        let list = lay_out(&body, NORMAL, Some(15));
+        // Baseline positions in device dots (1/600 in = 0.12 pt).
+        (find(&list, 'A').2, find(&list, 'x').2, find(&list, 'C').2)
+    };
+    let (a_auto, x_auto, c_auto) = measure(240, "auto");
+    let (a_13, x_13, c_13) = measure(260, "atLeast");
+    let (a_48, x_48, c_48) = measure(960, "atLeast");
+    let (_a_ex, x_ex, c_ex) = measure(960, "exact");
+
+    // atLeast <= single + drop matches single spacing (auto 240) with below-text drop included.
+    assert_eq!((a_13, x_13, c_13), (a_auto, x_auto, c_auto));
+    // atLeast 48 pt (> single + drop) caps line height at 48 pt and keeps the same descent + drop
+    // below the fraction baseline as auto 240 (within 1 device dot).
+    assert_eq!(a_48, a_auto);
+    assert!(((c_48 - x_48) - (c_auto - x_auto)).abs() <= 1);
+    assert!((c_48 - c_auto) > 80);
+    // exact 48 pt ignores below-text drop (uses 4/5 baseline, placing x higher than atLeast 48 pt).
+    assert_eq!(c_ex, c_48);
+    assert!(x_ex < x_48 - 10);
 }

@@ -28,7 +28,7 @@ mod shadow_path;
 pub(super) mod shift;
 mod vml;
 
-use height::{FromBottom, LineBox, REST_PARTS, SpaceBefore, placed_baseline_and_form, twips_rest};
+use height::{FromBottom, LineBox, REST_PARTS, SpaceBefore, twips_rest};
 
 use super::TwipsRest;
 use shift::{CountedShares, MarkSides, Shift, compressed_marks, spread_over_gaps};
@@ -596,7 +596,8 @@ impl Layout<'_> {
         let at = (self.y, self.held_space_before(before, &size));
         let rounding = (self.ties(), self.box_top(at));
         let rests = (self.y_rest, self.twips_here());
-        let (base, form) = placed_baseline_and_form(&self.device, at, &size, rounding, rests);
+        let (base, form, unrounded_offset) =
+            self.placed_line_baseline(line, rule, &size, at, rounding, rests);
         let (alignment, shift) = self.alignment_and_shift(line, props, place);
         let own = place.own_at_indent(alignment.starts_at_indent());
         // The left edge of the column lands on the device grid, and so does the line's start
@@ -612,7 +613,7 @@ impl Layout<'_> {
             start: place.start,
             own,
             baseline: base,
-            unrounded_baseline: self.y + size.baseline,
+            unrounded_baseline: self.y + unrounded_offset,
             grid_shift: self.column.left + place.start - from - left,
             space_extra: shares.per_space,
             space_rest: shares.rest,
@@ -654,7 +655,7 @@ impl Layout<'_> {
             height: size.height,
             height_rests: (size.rest, size.twips),
             baseline: base - self.y,
-            unrounded_baseline: size.baseline,
+            unrounded_baseline: unrounded_offset,
             baseline_form: form,
             ascent: size.ascent,
             descent: size.descent,

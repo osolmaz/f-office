@@ -2792,35 +2792,27 @@ fn keeps_the_most_open_fields_open_when_fields_do_not_end() {
     assert_eq!(limits, [(Limit::FieldDepth, past)]);
 }
 
-#[test]
-fn streamed_body_matches_full_dom_blocks_sections_and_spans() {
+fn read_streamed_and_dom(
+    xml: &str,
+) -> (
+    f_office_xml::StreamedBody,
+    Body,
+    Body,
+    crate::Warnings,
+    crate::Warnings,
+) {
     use crate::mode::ModeRules;
     use crate::reader::settings::ReaderSettings;
 
-    let xml = concat!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
-        r#"<w:background w:color="FFEEAA"/>"#,
-        r#"<w:body>"#,
-        r#"<w:bookmarkStart w:id="0" w:name="intro"/>"#,
-        r#"<w:p><w:r><w:t>First paragraph</w:t></w:r></w:p>"#,
-        r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
-        r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t>End section 1</w:t></w:r></w:p>"#,
-        r#"<w:p><w:r><w:t>Second section</w:t></w:r></w:p>"#,
-        r#"<w:sectPr><w:pgSz w:w="15840" w:h="12240"/></w:sectPr>"#,
-        r#"</w:body></w:document>"#,
-    );
     let limits = f_office_xml::Limits::default();
     let streamed_scan = f_office_xml::scan_body_children(
         xml.as_bytes(),
         &[crate::ns::W, crate::ns::W_STRICT],
+        &crate::body::BodyWrapper::LOCALS,
         &limits,
     )
     .unwrap()
     .expect("should scan UTF-8 body");
-    assert!(!streamed_scan.has_revisions);
-    assert!(!streamed_scan.has_cross_block_features);
-    assert!(streamed_scan.background.is_some());
 
     let doc =
         Document::parse_with_aliases(xml.as_bytes(), &limits, crate::ns::STRICT_ALIASES).unwrap();
@@ -2865,8 +2857,61 @@ fn streamed_body_matches_full_dom_blocks_sections_and_spans() {
     )
     .unwrap();
 
+    (
+        streamed_scan,
+        streamed_body,
+        dom_body,
+        stream_warnings,
+        dom_warnings,
+    )
+}
+
+#[test]
+fn streamed_body_matches_full_dom_blocks_sections_and_spans() {
+    let xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:background w:color="FFEEAA"/>"#,
+        r#"<w:body>"#,
+        r#"<w:bookmarkStart w:id="0" w:name="intro"/>"#,
+        r#"<w:p><w:r><w:t>First paragraph</w:t></w:r></w:p>"#,
+        r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t>End section 1</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:t>Second section</w:t></w:r></w:p>"#,
+        r#"<w:sectPr><w:pgSz w:w="15840" w:h="12240"/></w:sectPr>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let (streamed_scan, streamed_body, dom_body, stream_warnings, dom_warnings) =
+        read_streamed_and_dom(xml);
+    assert!(!streamed_scan.has_revisions);
+    assert!(!streamed_scan.has_cross_block_features);
+    assert!(streamed_scan.background.is_some());
     assert_eq!(streamed_body.blocks, dom_body.blocks);
     assert_eq!(streamed_body.sections, dom_body.sections);
     assert_eq!(streamed_body.without_section, dom_body.without_section);
+    assert_eq!(stream_warnings, dom_warnings);
+}
+
+#[test]
+fn streamed_body_unwraps_body_level_custom_xml_identically_to_tree_reader() {
+    let xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:body>"#,
+        r#"<w:p><w:r><w:t>Before</w:t></w:r></w:p>"#,
+        r#"<w:customXml w:element="block">"#,
+        r#"<w:p><w:r><w:t>Inside customXml</w:t></w:r></w:p>"#,
+        r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell inside customXml</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        r#"</w:customXml>"#,
+        r#"<w:p><w:r><w:t>After</w:t></w:r></w:p>"#,
+        r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let (streamed_scan, streamed_body, dom_body, stream_warnings, dom_warnings) =
+        read_streamed_and_dom(xml);
+    assert!(streamed_scan.has_cross_block_features);
+    assert_eq!(dom_body.blocks.len(), 4);
+    assert_eq!(streamed_body.blocks, dom_body.blocks);
+    assert_eq!(streamed_body.sections, dom_body.sections);
     assert_eq!(stream_warnings, dom_warnings);
 }

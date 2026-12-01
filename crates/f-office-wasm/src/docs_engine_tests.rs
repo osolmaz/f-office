@@ -5,7 +5,6 @@
 use f_office_docs::{Down, GAP, HitKind, PIXELS_PER_POINT, PointerEvent, PointerKind, Viewer};
 use f_office_docx::testing::{WordParts, docx};
 
-use crate::content::points;
 use crate::{Document, LinkTarget, Renderer, TextLine, TextStory, options};
 
 fn over(viewer: &mut Viewer, page: usize, (x, y): (f64, f64)) -> (f64, f64) {
@@ -77,8 +76,11 @@ fn viewer_of(document: &Document) -> Viewer {
 
 /// The middle of the box of `line`, in points, a step `right` from its left edge.
 fn in_line(line: &TextLine, right: f64) -> (f64, f64) {
-    let left = points(line.clusters.first().unwrap().left);
-    (left + right, points(line.top) + points(line.height) / 2.0)
+    let left = line.clusters.first().unwrap().left.points_f64();
+    (
+        left + right,
+        line.top.points_f64() + line.height.points_f64() / 2.0,
+    )
 }
 
 /// Presses at the point of `page` at `at`, drags to `to` and releases.
@@ -133,7 +135,7 @@ fn hits_the_line_of_the_column_under_the_point() {
     let lines = document.text_map(0).unwrap();
     let right = lines
         .iter()
-        .find(|line| points(line.clusters[0].left) > 100.0)
+        .find(|line| line.clusters[0].left.points_f64() > 100.0)
         .unwrap();
     let mut viewer = viewer_of(&document);
     drag(&mut viewer, 0, in_line(right, -1.0), in_line(right, 200.0));
@@ -215,7 +217,7 @@ fn divides_a_ligature_of_the_layout_between_its_letters() {
         .iter()
         .find(|cluster| cluster.end - cluster.start == 3)
         .unwrap();
-    let (left, right) = (points(ligature.left), points(ligature.right));
+    let (left, right) = (ligature.left.points_f64(), ligature.right.points_f64());
     let mut viewer = viewer_of(&document);
     // From the start of "ffi" to two thirds of its width: "ff".
     let height = in_line(&line, 0.0).1;
@@ -253,8 +255,8 @@ fn selects_a_mixed_line_by_the_visual_places_of_its_clusters() {
     drag(
         &mut viewer,
         0,
-        (points(alef.right) - 0.1, height),
-        (points(gimel.left) + 0.1, height),
+        (alef.right.points_f64() - 0.1, height),
+        (gimel.left.points_f64() + 0.1, height),
     );
     assert_eq!(viewer.selected_text(), "\u{5D0}\u{5D1}\u{5D2}");
 }
@@ -327,7 +329,7 @@ fn shown_at(document: &Document, viewer: &mut Viewer, index: usize) -> f64 {
         .find(|shown| shown.index == page)
         .unwrap()
         .place;
-    place.top + points(line.top) * frame.zoom * PIXELS_PER_POINT - frame.scroll.1
+    place.top + line.top.points_f64() * frame.zoom * PIXELS_PER_POINT - frame.scroll.1
 }
 
 #[test]
@@ -427,7 +429,7 @@ fn gives_the_innermost_link_under_a_point() {
         outer,
         Some((heading.clone(), Some("To the heading".to_owned())))
     );
-    let right = points(entry_line.clusters.last().unwrap().right);
+    let right = entry_line.clusters.last().unwrap().right.points_f64();
     let number = (right - 1.0, in_line(entry_line, 0.0).1);
     assert_eq!(link_at(number), Some((heading, None)));
     // Below the entry's line, no link.
@@ -451,8 +453,8 @@ fn lists_the_links_of_a_page_with_their_text_and_boxes_an_outer_link_first() {
         [("Entry\t2", Some("To the heading"), 1), ("2", None, 1)]
     );
     let (entry, number) = (links[0].boxes[0], links[1].boxes[0]);
-    let left = points(clusters.first().unwrap().left);
-    let right = points(clusters.last().unwrap().right);
+    let left = clusters.first().unwrap().left.points_f64();
+    let right = clusters.last().unwrap().right.points_f64();
     assert!((entry.left - left).abs() < 1e-9);
     assert!((entry.left + entry.width - right).abs() < 1e-9);
     assert!(number.left > entry.left + entry.width / 2.0);
@@ -479,7 +481,7 @@ fn goes_to_the_line_of_a_bookmark_on_a_later_page() {
         .unwrap();
     let frame = viewer.frame();
     let shown = frame.pages.iter().find(|shown| shown.index == 1).unwrap();
-    let top = shown.place.top + points(line.top) * frame.zoom * PIXELS_PER_POINT;
+    let top = shown.place.top + line.top.points_f64() * frame.zoom * PIXELS_PER_POINT;
     assert!((top - frame.scroll.1 - GAP).abs() < 1e-9);
     assert_eq!(viewer.bookmark("Nowhere"), None);
 }

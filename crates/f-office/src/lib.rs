@@ -390,57 +390,8 @@ impl Document {
             f_office_docx::Error::Configuration(error) => Error::Configuration(error),
             error => Error::Docx(error),
         })?;
-        let mut warnings = laid_out.warnings.map(Warning::Docx);
-        #[cfg(not(any(test, feature = "development")))]
-        let f_office_docx::LaidOut {
-            mut list,
-            lines: _,
-            text_blocks,
-            text_map,
-            tables: _,
-            writer,
-        } = laid_out.value;
-        #[cfg(any(test, feature = "development"))]
-        let f_office_docx::LaidOut {
-            mut list,
-            lines,
-            text_blocks,
-            text_map,
-            tables,
-            writer,
-        } = laid_out.value;
-        // The target's PDF writer decides how the page size is written, and which picture files
-        // it writes again.
-        writer.finish(&mut list);
-        list = pictures::write_pictures_again(
-            list,
-            pictures::Rewriting {
-                quality: writer.jpeg_quality(),
-                jpeg_share: writer.jpeg_share(),
-                jpeg_sample: writer.jpeg_sample(),
-                crop: writer.picture_crop(),
-                alpha_mix: writer.alpha_mix(),
-                resampling: &|pixels, palette, image| {
-                    writer.resampled_size(pixels, (image.width, image.height), palette)
-                },
-            },
-            &mut warnings,
-        );
-        // It then writes each picture's matrix with its own digits, at the place where the
-        // picture is drawn after a crop.
-        writer.place_pictures(&mut list);
-        Ok(Warned::new(
-            Self {
-                list,
-                #[cfg(any(test, feature = "development"))]
-                lines,
-                #[cfg(any(test, feature = "development"))]
-                tables,
-                text_blocks,
-                text_map,
-            },
-            warnings,
-        ))
+        let (doc, warnings) = incremental::finish_laid_out(laid_out);
+        Ok(Warned::new(doc, warnings))
     }
 
     /// The display list of the pages, the only border between the layout and an output.

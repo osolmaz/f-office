@@ -348,10 +348,10 @@ pub(super) fn base_context<'a>(styles: &'a Styles, settings: &'a Settings) -> Co
         styles,
         settings,
         html_divs: &NO_DIVS,
-        numbering: Numbering::default(),
-        notes: crate::body::Notes::default(),
-        endnotes: crate::body::Notes::default(),
-        comments: crate::comments::Comments::default(),
+        numbering: std::rc::Rc::default(),
+        notes: std::rc::Rc::default(),
+        endnotes: std::rc::Rc::default(),
+        comments: std::rc::Rc::default(),
         device: crate::grid::base_device(),
         quirks: crate::grid::base_quirks(),
         now: None,
@@ -600,7 +600,7 @@ fn in_passes(
     let sections = sections_of(&body, &headers);
     let pass = move |earlier: &EarlierPass| {
         let context = Context {
-            numbering: numbering.clone(),
+            numbering: std::rc::Rc::new(numbering.clone()),
             device,
             quirks,
             earlier: earlier.clone(),
