@@ -2685,6 +2685,114 @@ impl crate::Fonts for OwnFaces {
     }
 }
 
+/// The fake fonts as the target's own faces, whose instructions give the period a device width
+/// two dots wider than its advance at the size in whole dots per em, and every other glyph the
+/// device width of [`OwnFaces`].
+struct WideDots;
+
+impl crate::Fonts for WideDots {
+    fn face(
+        &self,
+        family: &f_office_fonts::FamilyName,
+        bold: bool,
+        italic: bool,
+    ) -> Option<crate::ChosenFace> {
+        Fake.face(family, bold, italic)
+    }
+
+    fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+        Fake.glyph(font, ch)
+    }
+
+    fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+        Fake.advance(font, glyph)
+    }
+
+    fn target_face(&self, font: f_office_fonts::FontId) -> Option<(String, String)> {
+        OwnFaces.target_face(font)
+    }
+
+    fn device_width(&self, font: f_office_fonts::FontId, glyph: u32, ppem: u16) -> Option<i32> {
+        let wider = if Some(glyph) == Fake.glyph(font, '.') {
+            2
+        } else {
+            0
+        };
+        Some(OwnFaces.device_width(font, glyph, ppem)? + wider)
+    }
+}
+
+#[test]
+fn steps_a_leader_as_the_quirk_says() {
+    // A dot leader at 11 pt, 91.67 dots per em on a device of 600 dots per inch, which the
+    // device takes as 92 whole dots: the period, 500 of 1,000 units, is 46 dots wide there, and
+    // the fonts' instructions make it 48. Under `LeaderSteps::DeviceWidths`, on a target that
+    // steps glyphs by whole dots, the leader's grid steps by its device width at the size in
+    // whole dots per em; under `LeaderSteps::Advance` by the advance rounded to the target's
+    // leader step, 46 dots.
+    let body = r#"<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="8640"/></w:tabs></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>a</w:t><w:tab/><w:t>b</w:t></w:r></w:p>"#;
+    let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#;
+    let bytes = crate::tests::package(body, "", page);
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let size = Length::from_units(11 * Length::UNITS_PER_POINT);
+    let mut stepped = false;
+    for target in crate::Target::all() {
+        let profile = crate::profile::Profile::of(target).unwrap();
+        let device = profile.device();
+        let options = crate::Options {
+            configuration: crate::Configuration::of(target),
+            ..crate::Options::default()
+        };
+        let list = crate::layout(&package, (&WideDots, &crate::ArtPictures::new()), &options)
+            .unwrap()
+            .value;
+        let step = common_dot_step(&list);
+        if let Some(width) = device_leader_step(&profile, &device, size) {
+            assert!(
+                (step - width).abs() <= 1,
+                "{target}: {step} against {width}"
+            );
+            stepped = true;
+        } else {
+            let advance = Length::from_units(size.units() / 2);
+            assert_eq!(step, device.leader_step(advance).units(), "{target}");
+        }
+    }
+    assert!(stepped);
+}
+
+/// The most common step between consecutive periods of `list`. A new text object of the PDF
+/// writer moves a few of the characters off a leader's grid, within the half-EMU of rounding
+/// each place once from the writer's exact sum.
+fn common_dot_step(list: &DisplayList) -> i64 {
+    let dots: Vec<i64> = find_all(list, '.').iter().map(|&(_, x, _)| x).collect();
+    assert!(dots.len() > 32);
+    let mut counts = std::collections::BTreeMap::<i64, usize>::new();
+    for pair in dots.windows(2) {
+        *counts.entry(pair[1] - pair[0]).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|&(_, count)| count)
+        .map_or(0, |(step, _)| step)
+}
+
+/// The step of a leader of periods of [`WideDots`] at `size` under
+/// `LeaderSteps::DeviceWidths` on a target that steps glyphs by whole dots: half an em in whole
+/// dots and 2 dots. `None` on another target.
+fn device_leader_step(
+    profile: &crate::profile::Profile,
+    device: &crate::grid::Device,
+    size: Length,
+) -> Option<i64> {
+    let whole_dots = matches!(device.advances(), crate::grid::Advances::RightEdge { .. });
+    let measured = profile.quirks().leader_steps == crate::quirks::LeaderSteps::DeviceWidths;
+    (whole_dots && measured).then(|| {
+        let per_em = device.count(size, crate::grid::Rounding::HalfUp);
+        device.dots(per_em / 2 + 2).units()
+    })
+}
+
 #[test]
 fn steps_the_glyphs_of_right_to_left_text_as_the_quirk_says() {
     // The same bold glyph twelve times at 11.5 pt, in a left-to-right paragraph and in a

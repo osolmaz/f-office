@@ -22,8 +22,9 @@ import { cn } from "./ui/utils.js";
 const MATCH_LABELS: Record<FontMatchKind, string> = {
   native: "Native",
   "exact-stand-in": "Exact layout",
+  "metric-stand-in": "Metric match",
   "other-version": "Other version",
-  widths: "Width-matched",
+  widths: "Approximate match",
   fallback: "Fallback",
   missing: "Missing",
 };
@@ -31,6 +32,7 @@ const MATCH_LABELS: Record<FontMatchKind, string> = {
 const MATCH_BADGE_CLASS: Record<FontMatchKind, string> = {
   native: "text-fidelity-exact-fg bg-fidelity-exact-bg",
   "exact-stand-in": "text-fidelity-exact-fg bg-fidelity-exact-bg",
+  "metric-stand-in": "text-fidelity-exact-fg bg-fidelity-exact-bg",
   "other-version": "text-fidelity-approx-fg bg-fidelity-approx-bg",
   widths: "text-fidelity-approx-fg bg-fidelity-approx-bg",
   fallback: "text-fidelity-approx-fg bg-fidelity-approx-bg",
@@ -109,7 +111,10 @@ function bannerSummary(report: FidelityReport): string {
       const only = approxFonts[0];
       if (only) {
         const asked = only.asked ?? "Document font";
-        const used = only.used ?? "a fallback font";
+        const used = only.used ?? "a substitute font";
+        if (only.matchKind === "other-version") {
+          return `${asked} rendered with a different font version (${used}) — line breaks may differ slightly.`;
+        }
         return `${asked} rendered with ${used} — line breaks may differ.`;
       }
     }
@@ -120,7 +125,17 @@ function bannerSummary(report: FidelityReport): string {
         .join(", ");
       const extra = approxFonts.length - 2;
       const list = extra > 0 ? `${names} and ${String(extra)} more` : names;
-      return `${list} rendered with fallback fonts — line breaks may differ.`;
+      const hasFallback = approxFonts.some((f) => f.matchKind === "fallback");
+      const allOtherVersion = approxFonts.every(
+        (f) => f.matchKind === "other-version",
+      );
+      if (hasFallback) {
+        return `${list} rendered with fallback fonts — line breaks may differ.`;
+      }
+      if (allOtherVersion) {
+        return `${list} rendered with different font versions — line breaks may differ slightly.`;
+      }
+      return `${list} rendered with approximate stand-in fonts — line breaks may differ slightly.`;
     }
     return "Some document styles were approximated — layout may differ slightly.";
   }
@@ -220,7 +235,7 @@ export function DocsFidelityPill({ className }: { className?: string }) {
             <h2 className="text-sm font-semibold">Document Fidelity</h2>
             <p className="mt-0.5 text-xs text-muted-foreground">
               {report.level === "exact"
-                ? "All document fonts matched natively or with exact metric stand-ins."
+                ? "All document fonts matched natively or with verified metric stand-ins."
                 : bannerSummary(report)}
             </p>
           </div>

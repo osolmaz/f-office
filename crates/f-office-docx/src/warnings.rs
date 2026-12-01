@@ -1231,6 +1231,9 @@ pub enum SubstituteLayout {
     /// that lines can break where the family's do not.
     #[default]
     Widths,
+    /// A verified metric-compatible stand-in whose advance widths and line metrics match the
+    /// target's own face of the family, so lines break in the same places.
+    Metrics,
     /// An open font made from the target's own face of the family, which has its layout.
     Exact,
     /// An open font made for another version of a family than the target's own face of it.
@@ -1264,6 +1267,7 @@ fn substituted(
     };
     match layout {
         SubstituteLayout::Widths => Ok(()),
+        SubstituteLayout::Metrics => write!(f, " {version}, which matches its metrics"),
         SubstituteLayout::Exact => write!(f, " {version}, which has its layout"),
         SubstituteLayout::Fallback => write!(f, " {version} as a fallback"),
         SubstituteLayout::OtherVersion {

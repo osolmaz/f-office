@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use crate::body::{Content, Run};
 use crate::chart::{Columns, PlotRule};
 use crate::dates::{DateTime, PROPERTY_DATE_PICTURE};
-use crate::grid::{Device, Rounding, in_fixed_points};
+use crate::grid::{Device, LineRounding, Rounding, in_fixed_points};
 use crate::lines::{EndSpaceFit, LeadingBreaks, LineBreaking, Piece};
 use crate::mode::ModeRules;
 use crate::params;
@@ -26,15 +26,16 @@ use crate::quirks::{
     CellEndListSpace, CellFillRows, CellFillSides, CellFrames, CellTextRoom, CellTopBand,
     CenteredLine, CenteredMultiple, ChartAxisOrder, ChartAxisRoom, ChartDataLabels, ChartLineClip,
     CheckBoxSide, ColumnEdgeHalves, ComputedFieldDecorations, ComputedFieldFormat, ControlObjects,
-    EdgeShares, ExactRowMargin, FaceRoomSpacing, FixedAutoSpacing, FloatingTableBreaks,
-    FloatingTableLeft, FloatingTableTop, GrownDelimiters, HyperlinkObjects, LabelAloneRise,
-    LaterPartWidows, LeadingPageBreak, LeftStopPastEnd, ListLabelDescent, MarkFace, MergedCellFill,
-    MergedCellLines, MergedTopRoom, MetafileTopAscent, NestedRowMinimum, NoBreakSpaceShare,
-    NoteReferenceBreak, ObjectAscent, ObjectLineMultiple, PictureLinePlace, PictureShadows, Quirks,
-    RaisedRunSpacing, RemovedTextObjects, RowBelowHeaders, RowEndBorders, RowLineRoom, ScaledSteps,
-    ShapeShadows, SoftBreakLine, SpacedColumns, SpacedTableBreaks, SplitMergeAlign, SplitRowFills,
-    StretchedSpaceShare, StyleRegionBorders, TurnedLineRoom, TurnedPicture, UnderlinedObjectRoom,
-    VmlObjectSize, WrapEdgeDot, ZeroRevision,
+    EastAsianUnderline, EdgeShares, ExactRowMargin, FaceRoomSpacing, FixedAutoSpacing,
+    FloatingTableBreaks, FloatingTableLeft, FloatingTableTop, GrownDelimiters, HyperlinkObjects,
+    LabelAloneRise, LaterPartWidows, LeaderSteps, LeadingPageBreak, LeftStopPastEnd,
+    ListLabelDescent, MarkFace, MergedCellFill, MergedCellLines, MergedTopRoom, MetafileTopAscent,
+    NestedRowMinimum, NoBreakSpaceShare, NoteReferenceBreak, ObjectAscent, ObjectLineMultiple,
+    PictureLinePlace, PictureShadows, Quirks, RaisedRunSpacing, RemovedTextObjects,
+    RowBelowHeaders, RowEndBorders, RowLineRoom, ScaledSteps, ShapeShadows, SoftBreakLine,
+    SpacedColumns, SpacedTableBreaks, SplitMergeAlign, SplitRowFills, StretchedSpaceShare,
+    StyleRegionBorders, TurnedLineRoom, TurnedPicture, UnderlinedObjectRoom, VmlObjectSize,
+    WrapEdgeDot, ZeroRevision,
 };
 use crate::quirks::{
     BandHeight, BetweenBorders, BlockedLines, BorderSides, BottomBorderSpaceAfter, BoxLastLine,
@@ -599,6 +600,20 @@ pub(in crate::layout) fn rounded_middle<T>(
         CenteredMultiple::OnBaseline => None,
         // quirk: CenteredMultiple::MiddleRounded (src/quirks.rs)
         CenteredMultiple::MiddleRounded => face(),
+    }
+}
+
+/// The step of a tab leader's grid in whole dots, the leader character's device width that
+/// `width` gives, on a target that steps a leader so (`LeaderSteps::DeviceWidths`). `None` where
+/// the leader steps by its character's advance rounded to the target's leader step.
+pub(in crate::layout) fn leader_device_width<T>(
+    quirks: &Quirks,
+    width: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    match quirks.leader_steps {
+        LeaderSteps::Advance => None,
+        // quirk: LeaderSteps::DeviceWidths (src/quirks.rs)
+        LeaderSteps::DeviceWidths => width(),
     }
 }
 
@@ -1249,6 +1264,42 @@ pub(in crate::layout) fn metafile_top_ascent(
         // quirk: MetafileTopAscent::LogicalPixels (src/quirks.rs)
         MetafileTopAscent::LogicalPixels => logical_pixels().unwrap_or_else(font_units),
     }
+}
+
+/// The top above the baseline (below 0 under it) and the thickness, both in whole dots of
+/// `device`, of the single underline of a run of a face of `size`, which is made for East Asian
+/// text when `east_asian` holds. `post` gives them from the face's `post` underline, which
+/// every face takes but an East Asian one on a target with `EastAsianUnderline::PixelDescent`.
+/// That face's line lies a share of its pixel depth below the baseline, from
+/// `pixel_descent`, its depth below the baseline in whole pixels at a size in pixels per em,
+/// and is a part of the size thick in whole twips, to the nearest dot. A size beyond the
+/// pixel sizes takes `post`.
+pub(in crate::layout) fn single_underline(
+    quirks: &Quirks,
+    device: &Device,
+    (size, east_asian): (Length, bool),
+    post: impl FnOnce() -> (Length, Length),
+    pixel_descent: impl FnOnce(u16) -> Option<i64>,
+) -> (Length, Length) {
+    if !east_asian || quirks.east_asian_underline == EastAsianUnderline::PostTable {
+        return post();
+    }
+    // quirk: EastAsianUnderline::PixelDescent (src/quirks.rs)
+    let pels = u16::try_from(device.count(size, Rounding::HalfUp)).ok();
+    let Some(descent) = pels.and_then(pixel_descent) else {
+        return post();
+    };
+    let (share, parts) = params::EAST_ASIAN_UNDERLINE_DESCENT_SHARE;
+    let below =
+        f_office_units::div_round(descent * share, parts) + params::EAST_ASIAN_UNDERLINE_DROP;
+    let twip = Length::UNITS_PER_TWIP;
+    let twips =
+        f_office_units::div_round(size.units(), params::EAST_ASIAN_UNDERLINE_SIZE_PARTS * twip);
+    let thickness = Length::from_units(twips * twip);
+    (
+        -device.dots(below),
+        device.line_thickness(thickness, LineRounding::Nearest),
+    )
 }
 
 /// The rule that places the plot area of the drawn chart `chart` on the target, or `None` where

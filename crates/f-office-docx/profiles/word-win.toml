@@ -1503,6 +1503,11 @@ value = "StopDot"
 [quirks.LeftStopPastEnd]
 value = "ToLineEnd"
 
+# A tab leader of a face of the target's own steps by its character's device width at the size
+# in whole dots per em, as a glyph of text of a run without kerning.
+[quirks.LeaderSteps]
+value = "DeviceWidths"
+
 # A paragraph that starts with a page break and holds text after it starts its first line after
 # the break: there it takes the first-line indent or the hanging start, and the list label.
 [quirks.LeadingPageBreak]
@@ -1576,6 +1581,11 @@ value = "Outside"
 # the font's size in whole logical units.
 [quirks.MetafileTopAscent]
 value = "LogicalPixels"
+
+# The single underline of a face made for East Asian text from the face's depth below the
+# baseline in whole pixels of the device, and a twentieth of the size thick in whole twips.
+[quirks.EastAsianUnderline]
+value = "PixelDescent"
 
 # Labels, page numbers and note numbers in each number format's own signs, such as East
 # Asian numerals, with the format's limits and cycles.

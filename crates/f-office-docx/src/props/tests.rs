@@ -196,9 +196,14 @@ fn draws_a_marked_run_without_a_complex_script_size_at_the_default_size() {
         complex(r#"<w:sz w:val="28"/><w:szCs w:val="24"/><w:rtl/>"#),
         (24, 24)
     );
-    // The complex script characters of an unmarked run fall back to the run's size.
+    // The complex script characters of an unmarked run take `w:sz` alone, ignoring `w:szCs`.
     assert_eq!(complex(r#"<w:sz w:val="28"/>"#), (28, 28));
     assert_eq!(complex(r#"<w:sz w:val="28"/><w:rtl w:val="0"/>"#), (28, 28));
+    assert_eq!(
+        complex(r#"<w:sz w:val="20"/><w:szCs w:val="28"/>"#),
+        (20, 20)
+    );
+    assert_eq!(complex(r#"<w:szCs w:val="28"/>"#), (20, 20));
 }
 
 #[test]

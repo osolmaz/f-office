@@ -1,10 +1,16 @@
 //! The layout's target decisions on the variants of their quirks.
 
-use super::{end_space_fit, inline_picture_cut, kept_end_spaces, property_date, top_band_rows};
+use super::{
+    end_space_fit, inline_picture_cut, kept_end_spaces, property_date, single_underline,
+    top_band_rows,
+};
 use crate::dates::DateTime;
+use crate::grid::Device;
 use crate::lines::EndSpaceFit;
 use crate::profile::Profile;
-use crate::quirks::{CellTopBand, InlinePictureClip, PropertyDateZone, RightToLeftEndSpace};
+use crate::quirks::{
+    CellTopBand, EastAsianUnderline, InlinePictureClip, PropertyDateZone, RightToLeftEndSpace,
+};
 use f_office_units::Length;
 
 #[test]
@@ -112,4 +118,37 @@ fn cuts_an_inline_picture_only_on_a_target_that_clips_it() {
     );
     let whole = base.with_variant(InlinePictureClip::Unknown).quirks();
     assert_eq!(inline_picture_cut(&whole, || Some(band)), None);
+}
+
+#[test]
+fn places_an_east_asian_underline_from_the_pixel_depth_where_the_target_does() {
+    let base = Profile::base();
+    let pixels = base.with_variant(EastAsianUnderline::PixelDescent).quirks();
+    let post = base.with_variant(EastAsianUnderline::PostTable).quirks();
+    let device = Device::per_inch(600).unwrap();
+    let dot = device.dots(1);
+    let size = Length::from_half_points(21).unwrap();
+    let from_post = || (-(dot * 6), dot * 2);
+    // 10.5 pt is 87.5 pixels at 600 dpi, 88 rounded; a depth of 36 units of 256 there is 12.375
+    // pixels, 12 rounded.
+    let depth = |pels: u16| (pels == 88).then_some(12);
+    // 0.7 of 12 pixels is 8.4, 8 rounded, and 4 more: 12 dots below the baseline. A twentieth of
+    // 10.5 pt is 10.5 twips, 11 rounded, which is 0.55 pt or 4.58 dots: 5 dots.
+    assert_eq!(
+        single_underline(&pixels, &device, (size, true), from_post, depth),
+        (-(dot * 12), dot * 5)
+    );
+    assert_eq!(
+        single_underline(&pixels, &device, (size, false), from_post, depth),
+        from_post()
+    );
+    assert_eq!(
+        single_underline(&post, &device, (size, true), from_post, depth),
+        from_post()
+    );
+    // A size whose depth the face does not give keeps the post line.
+    assert_eq!(
+        single_underline(&pixels, &device, (size, true), from_post, |_| None),
+        from_post()
+    );
 }

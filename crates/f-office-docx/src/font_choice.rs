@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock};
 
-use compatifont::{Description, Level};
+use compatifont::{Description, Group, Item, Level};
 use f_office_fonts::environment::{FontEnvironment, OwnFace, WordLine};
 use f_office_fonts::{
     FaceInfo, FamilyName, FileNotRead, FontDb, FontId, KerningSource, Ligature, MathBars,
@@ -116,9 +116,13 @@ pub struct FontChoice<'a> {
 /// the face can replace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Described {
-    /// The face lays out as the target's own face, at this place of the font environment's faces.
-    Exact(usize),
-    /// The face has the layout of another version of the family than the target's own face.
+    /// The face lays out as the target's own face, at this place of the font environment's faces,
+    /// for the legacy family named by the Compatifont entry.
+    Exact { at: usize, family: String },
+    /// The face is verified (`Basis::Check`, `Level::Widths`) to match the target face's advance
+    /// widths and line metrics for this family.
+    Metrics { family: String },
+    /// The face has the layout or metrics of another version of the family than the target's own face.
     OtherVersion {
         family: String,
         made_for: String,
@@ -246,7 +250,10 @@ impl Fonts for FontChoice<'_> {
             return Some(Self::symbol_family(&face));
         }
         let info = self.db.info(font)?;
-        let target = self.exact_own_face(font).map(|own| own.family.clone());
+        let target = match self.described(font) {
+            Some(Described::Exact { family, .. }) => Some(family),
+            _ => None,
+        };
         Some(target.unwrap_or_else(|| info.family.clone()))
     }
 
@@ -268,15 +275,8 @@ impl Fonts for FontChoice<'_> {
             };
         }
         match self.described(font) {
-            Some(Described::Exact(at))
-                if self
-                    .environment
-                    .faces()
-                    .get(at)
-                    .is_some_and(|own| asked.is(&own.family)) =>
-            {
-                SubstituteLayout::Exact
-            }
+            Some(Described::Exact { family, .. }) if asked.is(&family) => SubstituteLayout::Exact,
+            Some(Described::Metrics { family }) if asked.is(&family) => SubstituteLayout::Metrics,
             Some(Described::OtherVersion {
                 family,
                 made_for,
@@ -651,18 +651,17 @@ impl<'a> FontChoice<'a> {
     /// of that face ([`FontChoice::described`]).
     fn exact_own_face(&self, font: FontId) -> Option<&OwnFace> {
         match self.described(font)? {
-            Described::Exact(at) => self.environment.faces().get(at),
-            Described::OtherVersion { .. } => None,
+            Described::Exact { at, .. } => self.environment.faces().get(at),
+            Described::Metrics { .. } | Described::OtherVersion { .. } => None,
         }
     }
 
     /// What the descriptions say of the layout of `font`, kept for each face. A face lays out as
     /// the target's own face of a family when its file is one of its description's, by its
     /// SHA-256, and the description has an entry from a check against that family whose items
-    /// reach the layout level: as the own face of the entry's version, or else as a face of
-    /// another version than the own face's. A description belongs to a face of its family and
-    /// version, and an entry that names scripts holds for every script of the face: the
-    /// layout asks for the face, not for a script.
+    /// reach the layout level, or matches its metrics when its items reach the widths level with
+    /// equal line metrics: as the own face of the entry's version, or else as a face of another
+    /// version than the own face's.
     fn described(&self, font: FontId) -> Option<Described> {
         if let Some(known) = self.described.borrow().get(&font) {
             return known.clone();
@@ -685,30 +684,66 @@ impl<'a> FontChoice<'a> {
         if sha256(bytes) != file.sha256.as_str() {
             return None;
         }
+        let mut metrics = None;
         let mut other = None;
         for entry in &description.compatible_with {
-            if entry.basis != compatifont::Basis::Check || entry.level() != Some(Level::Layout) {
-                continue;
-            }
-            let style = (entry.subfamilies.get(&info.subfamily)).unwrap_or(&info.subfamily);
-            let mut own = (self.environment.faces().iter().enumerate())
-                .filter(|(_, own)| own.family == entry.family_name && own.style == *style);
-            let made_for = entry.version.as_deref();
-            if let Some((at, _)) = own
-                .clone()
-                .find(|(_, own)| Some(version_number(&own.version)) == made_for)
-            {
-                return Some(Described::Exact(at));
-            }
-            if let (None, Some((_, own)), Some(made_for)) = (&other, own.next(), made_for) {
-                other = Some(Described::OtherVersion {
-                    family: entry.family_name.clone(),
-                    made_for: made_for.to_owned(),
-                    target: version_number(&own.version).to_owned(),
-                });
+            match self.describe_entry(entry, &info.subfamily) {
+                Some(exact @ Described::Exact { .. }) => return Some(exact),
+                Some(found @ Described::Metrics { .. }) => {
+                    metrics.get_or_insert(found);
+                }
+                Some(found @ Described::OtherVersion { .. }) => {
+                    other.get_or_insert(found);
+                }
+                None => {}
             }
         }
-        other
+        metrics.or(other)
+    }
+
+    /// Classifies one Compatifont `compatible_with` entry against the target's font environment.
+    fn describe_entry(
+        &self,
+        entry: &compatifont::CompatibleWith,
+        subfamily: &str,
+    ) -> Option<Described> {
+        if entry.basis != compatifont::Basis::Check {
+            return None;
+        }
+        let level = entry.level()?;
+        let exact_layout = level == Level::Layout;
+        let exact_metrics = level == Level::Widths && line_metrics_equal(&entry.items);
+        if !exact_layout && !exact_metrics {
+            return None;
+        }
+        let style = entry
+            .subfamilies
+            .get(subfamily)
+            .map_or(subfamily, String::as_str);
+        let mut own = (self.environment.faces().iter().enumerate())
+            .filter(|(_, own)| own_matches_entry(own, &entry.family_name, style));
+        let made_for = entry.version.as_deref();
+        if let Some((at, _)) = own
+            .clone()
+            .find(|(_, own)| Some(version_number(&own.version)) == made_for)
+        {
+            return Some(if exact_layout {
+                Described::Exact {
+                    at,
+                    family: entry.family_name.clone(),
+                }
+            } else {
+                Described::Metrics {
+                    family: entry.family_name.clone(),
+                }
+            });
+        }
+        let (_, own) = own.next()?;
+        Some(Described::OtherVersion {
+            family: entry.family_name.clone(),
+            made_for: made_for?.to_owned(),
+            target: version_number(&own.version).to_owned(),
+        })
     }
 
     /// The families that draw `family` in its place, best first: the family that the
@@ -765,9 +800,10 @@ impl<'a> FontChoice<'a> {
     /// The version of the target's own face of `family`, as Compatifont writes versions: of its
     /// regular face, else of its first face.
     fn target_version(&self, family: &str) -> Option<&str> {
-        let faces = || (self.environment.faces().iter()).filter(|face| face.family == family);
+        let faces =
+            || (self.environment.faces().iter()).filter(|face| own_matches_family(face, family));
         faces()
-            .find(|face| face.style == "Regular")
+            .find(|face| own_matches_entry(face, family, "Regular"))
             .or_else(|| faces().next())
             .map(|face| version_number(&face.version))
     }
@@ -855,6 +891,57 @@ impl<'a> FontChoice<'a> {
     fn metrics(&self, font: FontId) -> Option<FaceMetrics> {
         self.db.metrics(font).map(metrics_of)
     }
+}
+
+/// Whether `own` belongs to the legacy family `family`: either directly (`own.family == family`)
+/// or under its typographic family (e.g. `("Aptos", "Display")` or `("Aptos", "Display Bold")`
+/// for `"Aptos Display"`).
+fn own_matches_family(own: &OwnFace, family: &str) -> bool {
+    if own.family == family {
+        return true;
+    }
+    let Some(suffix) = family
+        .strip_prefix(&own.family)
+        .and_then(|rest| rest.strip_prefix(' '))
+    else {
+        return false;
+    };
+    own.style == suffix
+        || own
+            .style
+            .strip_prefix(suffix)
+            .is_some_and(|rest| rest.starts_with(' '))
+}
+
+/// Whether `own` is the target face for legacy `(family, style)`: either directly
+/// (`own.family == family && own.style == style`) or under its typographic family (e.g.
+/// `("Aptos", "Display")` for `("Aptos Display", "Regular")`, or `("Arial", "Narrow Bold")` for
+/// `("Arial Narrow", "Bold")`).
+fn own_matches_entry(own: &OwnFace, family: &str, style: &str) -> bool {
+    if own.family == family {
+        return own.style == style;
+    }
+    let Some(suffix) = family
+        .strip_prefix(&own.family)
+        .and_then(|rest| rest.strip_prefix(' '))
+    else {
+        return false;
+    };
+    if style == "Regular" {
+        own.style == suffix
+    } else {
+        own.style
+            .strip_prefix(suffix)
+            .and_then(|rest| rest.strip_prefix(' '))
+            == Some(style)
+    }
+}
+
+/// Whether every line-height item (`Group::Line`) in a Compatifont check matches.
+fn line_metrics_equal(items: &std::collections::BTreeMap<Item, compatifont::ItemResult>) -> bool {
+    Item::all()
+        .filter(|item| item.group() == Group::Line)
+        .all(|item| items.get(&item).is_some_and(|result| result.is_same()))
 }
 
 /// The face metrics of a face with the metrics `m` of its tables. A face without a `post` table

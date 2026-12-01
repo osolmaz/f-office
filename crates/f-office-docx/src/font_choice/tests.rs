@@ -600,6 +600,124 @@ fn says_whether_a_described_face_has_the_layout_of_the_targets_face() {
 }
 
 #[test]
+fn distinguishes_verified_metric_stand_ins_from_unverified_widths_and_fallbacks() {
+    let mut db = FontDb::new();
+    let bytes = with_names(CARLITO, "Intos CF", "Version 2.01.1");
+    let items = Item::all().fold(String::new(), |mut out, item| {
+        let value = if matches!(item, Item::GposKern | Item::Gsub | Item::Gpos) {
+            "differs"
+        } else {
+            "equal"
+        };
+        let _ = writeln!(out, "\"{}\" = \"{value}\"", item.name());
+        out
+    });
+    let desc_toml = format!(
+        "format = 1\nfamily_name = \"Intos CF\"\nversion = \"2.01.1\"\n\n[[fonts]]\n\
+         filename = \"IntosCF-Regular.ttf\"\nsubfamily_name = \"Regular\"\n\
+         full_name = \"Intos CF Regular\"\npost_script_name = \"IntosCF-Regular\"\n\
+         weight = 400\nstyle = \"normal\"\nsha256 = \"{}\"\n\n[[compatible_with]]\n\
+         family_name = \"Aptos\"\nversion = \"2.01\"\nbasis = \"check\"\n\
+         reference = \"checks/test.toml\"\nsubfamilies = {{ Regular = \"Regular\" }}\n\n\
+         [compatible_with.items]\n{items}",
+        sha256(&bytes)
+    );
+    db.add_description(Description::from_toml(&desc_toml).unwrap());
+    let intos_cf = db.add_font(bytes).unwrap()[0];
+
+    let windows = own_regular("Aptos", "Version 2.01", None);
+    let older = own_regular("Aptos", "Version 1.00", None);
+    let choice_win = FontChoice::new(&db, &windows, &with_line(HelveticaLine::TwelveTenthsEm));
+    let choice_old = FontChoice::new(&db, &older, &with_line(HelveticaLine::TwelveTenthsEm));
+
+    assert_eq!(
+        choice_win.substitute_layout(&FamilyName::new("Aptos"), intos_cf),
+        SubstituteLayout::Metrics
+    );
+    assert_eq!(
+        choice_win.substitute_layout(&FamilyName::new("MyBrandFont"), intos_cf),
+        SubstituteLayout::Fallback
+    );
+    assert_eq!(
+        choice_old.substitute_layout(&FamilyName::new("Aptos"), intos_cf),
+        SubstituteLayout::OtherVersion {
+            family: Name::new("Aptos"),
+            made_for: Name::new("2.01"),
+            target: Name::new("1.00"),
+        }
+    );
+}
+
+#[test]
+fn matches_typographic_family_faces_for_legacy_compatifont_targets() {
+    let mut db = FontDb::new();
+    let display_bytes = with_names(CARLITO, "Intos Display CF", "Version 2.01.1");
+    let metric_items = Item::all().fold(String::new(), |mut out, item| {
+        let value = if matches!(item, Item::GposKern | Item::Gsub | Item::Gpos) {
+            "differs"
+        } else {
+            "equal"
+        };
+        let _ = writeln!(out, "\"{}\" = \"{value}\"", item.name());
+        out
+    });
+    let display_desc = format!(
+        "format = 1\nfamily_name = \"Intos Display CF\"\nversion = \"2.01.1\"\n\n[[fonts]]\n\
+         filename = \"IntosDisplayCF-Regular.ttf\"\nsubfamily_name = \"Regular\"\n\
+         full_name = \"Intos Display CF Regular\"\npost_script_name = \"IntosDisplayCF-Regular\"\n\
+         weight = 400\nstyle = \"normal\"\nsha256 = \"{}\"\n\n[[compatible_with]]\n\
+         family_name = \"Aptos Display\"\nversion = \"2.01\"\nbasis = \"check\"\n\
+         reference = \"checks/test.toml\"\nsubfamilies = {{ Regular = \"Regular\" }}\n\n\
+         [compatible_with.items]\n{metric_items}",
+        sha256(&display_bytes)
+    );
+    db.add_description(Description::from_toml(&display_desc).unwrap());
+    let intos_display = db.add_font(display_bytes).unwrap()[0];
+    let arimo_narrow = add_described(
+        &mut db,
+        ("Arimo Narrow CF", "2.40.1"),
+        ("Arial Narrow", "2.40"),
+    );
+
+    let environment = FontEnvironment::new(vec![
+        OwnFace {
+            family: "Aptos".to_owned(),
+            style: "Display".to_owned(),
+            version: "Version 2.01;O365".to_owned(),
+            kerning: None,
+        },
+        OwnFace {
+            family: "Arial".to_owned(),
+            style: "Narrow".to_owned(),
+            version: "Version 2.40".to_owned(),
+            kerning: None,
+        },
+    ]);
+    let choice = FontChoice::new(&db, &environment, &with_line(HelveticaLine::TwelveTenthsEm));
+
+    assert_eq!(
+        choice.substitute_layout(&FamilyName::new("Aptos Display"), intos_display),
+        SubstituteLayout::Metrics
+    );
+    assert_eq!(
+        choice.substitute_layout(&FamilyName::new("MyBrandFont"), intos_display),
+        SubstituteLayout::Fallback
+    );
+    assert_eq!(
+        choice.substitute_layout(&FamilyName::new("Arial Narrow"), arimo_narrow),
+        SubstituteLayout::Exact
+    );
+    assert_eq!(
+        choice.layout_family(arimo_narrow).as_deref(),
+        Some("Arial Narrow")
+    );
+    assert_eq!(
+        choice.substitute_layout(&FamilyName::new("Arial"), arimo_narrow),
+        SubstituteLayout::Fallback
+    );
+}
+
+#[test]
 fn draws_arial_and_times_new_roman_with_the_fonts_of_their_layout_first() {
     let environment = FontEnvironment::default();
     let mut db = FontDb::new();

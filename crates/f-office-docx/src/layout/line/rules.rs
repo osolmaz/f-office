@@ -202,11 +202,11 @@ impl Layout<'_> {
     /// width, also at the end of a line.
     pub(super) fn tab_marks(
         &mut self,
-        face: FaceIndex,
+        index: FaceIndex,
         (x, width): (Length, Length),
         baseline: Length,
     ) {
-        let Some(face) = self.shaper.faces().get(face).copied() else {
+        let Some(face) = self.shaper.faces().get(index).copied() else {
             return;
         };
         if width <= Length::ZERO {
@@ -222,27 +222,53 @@ impl Layout<'_> {
             }));
         }
         // A tab has no word under it, so an underline of words leaves it out.
-        let rects = run_lines(&self.device, &face, ((x, x + width), &[]), baseline);
+        let single = self.single_underline(index, &face);
+        let rects = run_lines(&self.device, &face, single, ((x, x + width), &[]), baseline);
         self.items.extend(rects.into_iter().map(Item::Rect));
     }
 }
 
+impl Layout<'_> {
+    /// The top above the baseline and the thickness, in whole dots, of the single underline of
+    /// a run of `face`, the face `index`: from its `post` underline, or from its pixel depth
+    /// below the baseline at the device's size where the target places an East Asian face's
+    /// line so ([`decisions::single_underline`]).
+    pub(super) fn single_underline(&self, index: FaceIndex, face: &Face) -> (Length, Length) {
+        let metrics = face.metrics;
+        decisions::single_underline(
+            &self.context.quirks,
+            &self.device,
+            (face.size, metrics.east_asian),
+            || {
+                font_line(
+                    &self.device,
+                    face,
+                    (metrics.underline_position, metrics.underline_thickness),
+                )
+            },
+            |pels| {
+                self.shaper
+                    .whole_pixel_heights(index, pels)
+                    .map(|(_, descent)| descent)
+            },
+        )
+    }
+}
+
 /// The rectangles of the lines of a run of `face` over `span` on `baseline`: its underline,
-/// then its line through, each in the form of its kind. `words` holds the span of each word of
-/// the run, under which an underline of words draws.
+/// then its line through, each in the form of its kind. `single` holds the top above the
+/// baseline and the thickness of its single underline in whole dots
+/// ([`Layout::single_underline`]), from which the other kinds take their forms. `words` holds
+/// the span of each word of the run, under which an underline of words draws.
 pub(super) fn run_lines(
     device: &Device,
     face: &Face,
+    single: (Length, Length),
     (span, words): ((Length, Length), &[(Length, Length)]),
     baseline: Length,
 ) -> Vec<Rect> {
     let metrics = face.metrics;
-    let single = span_line(
-        device,
-        face,
-        (span, baseline),
-        (metrics.underline_position, metrics.underline_thickness),
-    );
+    let single = span_line(device, face, (span, baseline), single);
     let mut rects = Vec::new();
     // quirk: UnderlineForms (src/quirks.rs), which gives the kinds that reach here.
     match face.lines.under {
@@ -274,12 +300,12 @@ pub(super) fn run_lines(
         }
     }
     if face.lines.through.is_on() {
-        let line = span_line(
+        let place = font_line(
             device,
             face,
-            (span, baseline),
             (metrics.strikeout_position, metrics.strikeout_thickness),
         );
+        let line = span_line(device, face, (span, baseline), place);
         match face.lines.through {
             Strike::Double => rects.extend([
                 Rect {
@@ -379,17 +405,26 @@ fn dashed(device: &Device, band: &Rect, span: (Length, Length), pattern: &[Lengt
     rects
 }
 
-/// A line from `start` to `end` whose top is `position` font units above the baseline. Word
-/// puts the line's ends on the nearest device dots of the page, its top and its thickness on
-/// whole device dots, and a line is at least one device dot thick.
+/// The top above the baseline and the thickness of a line whose top is `position` font units
+/// of `face` above the baseline and which is `thickness` font units thick. Word puts its top
+/// and its thickness on whole device dots, and a line is at least one device dot thick.
+fn font_line(device: &Device, face: &Face, (position, thickness): (i16, i16)) -> (Length, Length) {
+    (
+        device.snap(face.scale(i64::from(position))),
+        device.line_thickness(face.scale(i64::from(thickness)), LineRounding::Nearest),
+    )
+}
+
+/// A line of `face` from `start` to `end` whose top lies `above` the baseline and which is
+/// `thickness` thick, both in whole dots. Word puts the line's ends on the nearest device dots
+/// of the page.
 fn span_line(
     device: &Device,
     face: &Face,
     ((start, end), baseline): ((Length, Length), Length),
-    (position, thickness): (i16, i16),
+    (above, thickness): (Length, Length),
 ) -> Rect {
-    let thickness = device.line_thickness(face.scale(i64::from(thickness)), LineRounding::Nearest);
-    let top = baseline - device.snap(face.scale(i64::from(position)));
+    let top = baseline - above;
     let (start, end) = (device.snap(start), device.snap(end));
     Rect {
         x: start,

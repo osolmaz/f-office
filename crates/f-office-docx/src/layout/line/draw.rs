@@ -916,8 +916,7 @@ impl Layout<'_> {
         let Some(glyph) = self.shaper.glyph(face, ch) else {
             return;
         };
-        // The grid's step is the character's advance, rounded to the target's leader step.
-        let step = self.device.leader_step(glyph.advance);
+        let step = self.leader_step(&glyph);
         if step <= Length::ZERO {
             return;
         }
@@ -974,6 +973,27 @@ impl Layout<'_> {
         self.flush(Some(builder), baseline);
     }
 
+    /// The step of the grid of a tab leader whose character is `glyph`: under
+    /// `LeaderSteps::DeviceWidths`, the character's device width at its size in whole dots per
+    /// em, a half up, for a face of the target's own on a target that steps glyphs by whole
+    /// dots; else the character's advance, rounded to the target's leader step.
+    fn leader_step(&self, glyph: &crate::text::Glyph) -> Length {
+        let measured = decisions::leader_device_width(&self.context.quirks, || {
+            let size = self
+                .shaper
+                .faces()
+                .get(glyph.face)
+                .map_or(Length::ZERO, |face| face.size);
+            let per_em = self.device.count(size, Rounding::HalfUp);
+            self.shaper
+                .leader_width(glyph.face, self.shaper.width_glyph(glyph), per_em)
+        });
+        measured.map_or_else(
+            || self.device.leader_step(glyph.advance),
+            |dots| self.device.dots(dots),
+        )
+    }
+
     fn flush(&mut self, run: Option<RunBuilder>, baseline: Length) {
         let Some(mut run) = run else {
             return;
@@ -1000,7 +1020,8 @@ impl Layout<'_> {
             }));
         }
         let span = run.span().unwrap_or((Length::ZERO, Length::ZERO));
-        let lines = rules::run_lines(&self.device, &face, (span, &run.words), baseline);
+        let single = self.single_underline(run.face, &face);
+        let lines = rules::run_lines(&self.device, &face, single, (span, &run.words), baseline);
         self.items.extend(lines.into_iter().map(Item::Rect));
         let needs_outlines = face.shadow.is_some()
             || face.glow.is_some()

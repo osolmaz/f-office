@@ -112,6 +112,7 @@ function FileMenu(props: MenuProps & { choice: Choice }) {
   return (
     <Menu title="File" calls={props.calls} choice={props.choice}>
       <Item id="open" {...props} />
+      <Item id="download" {...props} />
       <ExportMenu {...props} />
       <Item id="print" {...props} />
       <Item id="close" {...props} />

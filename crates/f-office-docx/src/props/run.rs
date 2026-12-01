@@ -1085,13 +1085,13 @@ impl RunProps {
 
     /// The size of text with complex script formatting. A run whose text all takes complex
     /// script formatting (`w:rtl` or `w:cs`) has its complex script size, or the default size
-    /// when no level gives one; the complex script characters of another run have their
-    /// complex script size, or else the run's size.
+    /// when no level gives one; the complex script characters of an unmarked run take the
+    /// run's own `w:sz` (or the default size when unset), ignoring `w:szCs`.
     fn complex_size(&self) -> Option<i64> {
         if self.uses_complex_formatting() {
             self.size_cs
         } else {
-            self.size_cs.or(self.size)
+            self.size
         }
     }
 

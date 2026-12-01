@@ -262,7 +262,7 @@ describe("DocsApp", () => {
     seed.keepView(view);
     await seed.flush();
     const keeper = new Keeper(Promise.resolve(slots), 0);
-    const { unmount, open, viewer, picker, user } = shown(keeper);
+    const { unmount, open, viewer, picker, user, menu } = shown(keeper);
     await waitFor(() => {
       expect(show).toHaveBeenCalledWith(view);
     });
@@ -296,12 +296,14 @@ describe("DocsApp", () => {
       await user.click(await screen.findByRole("menuitem", { name: "Export" }));
       fireEvent.click(await screen.findByRole("menuitem", { name: label }));
     };
+    await menu("File", "Download (.docx)");
     await exportItem("Microsoft Word (.docx)");
     await exportItem("PDF Document (.pdf)");
     await exportItem("Plain Text (.txt)");
     await exportItem("Markdown (.md)");
     await waitFor(() => {
       expect(downloads).toEqual([
+        "kept.docx",
         "kept.docx",
         "kept.pdf",
         "kept.txt",
@@ -311,8 +313,8 @@ describe("DocsApp", () => {
     expect(exportPdf).toHaveBeenCalledTimes(1);
     expect(exportText).toHaveBeenCalledTimes(1);
     expect(exportMarkdown).toHaveBeenCalledTimes(1);
-    expect(url).toHaveBeenCalledTimes(4);
-    expect(save).toHaveBeenCalledTimes(4);
+    expect(url).toHaveBeenCalledTimes(5);
+    expect(save).toHaveBeenCalledTimes(5);
     await user.click(screen.getByRole("menuitem", { name: "File" }));
     expect(await screen.findByText(KEEP_NOTES.kept)).toBeDefined();
     await user.click(await screen.findByRole("menuitem", { name: "Close" }));

@@ -76,7 +76,12 @@ export const COMMANDS: Readonly<Record<CommandId, Command>> = {
     needs: "nothing",
   },
   print: { name: "Print…", keys: [command("p")], taker: "page", needs: "file" },
-  download: { name: "Download", keys: [], taker: "page", needs: "file" },
+  download: {
+    name: "Download (.docx)",
+    keys: [],
+    taker: "page",
+    needs: "file",
+  },
   "export-pdf": {
     name: "PDF Document (.pdf)",
     keys: [],

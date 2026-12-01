@@ -173,6 +173,7 @@ export const fontMatchKindSchema = z.enum([
   "fallback",
   "widths",
   "other-version",
+  "metric-stand-in",
   "exact-stand-in",
   "native",
 ]);

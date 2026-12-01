@@ -748,14 +748,28 @@ impl<'a> Shaper<'a> {
         let face = self.faces().get(face)?;
         self.settings
             .kerned_device_width(self.kerned_run(face), Some(()))?;
+        let width = self.own_device_width(face, glyph, per_em)?;
+        let units = i64::from(self.fonts.advance(face.font, glyph)?);
+        let em = i64::from(face.metrics.units_per_em.max(1));
+        Some((width, f_office_units::div_round(units * size, em)))
+    }
+
+    /// The target's device width of a tab leader's glyph `glyph` of the face `face` at
+    /// `per_em` device dots per em, in dots: the width that the face's instructions give, as
+    /// for text, whether or not the leader's run kerns. Nothing for a face that is not the
+    /// target's own, whose leader steps by its advance rounded.
+    pub(crate) fn leader_width(&self, face: FaceIndex, glyph: u32, per_em: i64) -> Option<i64> {
+        self.own_device_width(self.faces().get(face)?, glyph, per_em)
+    }
+
+    /// The device width of `glyph` of the target's own face `face` at `per_em` device dots per
+    /// em, in dots; nothing for another face.
+    fn own_device_width(&self, face: &Face, glyph: u32, per_em: i64) -> Option<i64> {
         if !self.own_faces.contains(&face.font) {
             return None;
         }
         let ppem = u16::try_from(per_em).ok()?;
-        let width = i64::from(self.fonts.device_width(face.font, glyph, ppem)?);
-        let units = i64::from(self.fonts.advance(face.font, glyph)?);
-        let em = i64::from(face.metrics.units_per_em.max(1));
-        Some((width, f_office_units::div_round(units * size, em)))
+        Some(i64::from(self.fonts.device_width(face.font, glyph, ppem)?))
     }
 
     /// The advance that a glyph's font gives it at its face's size, in half-EMUs, which the

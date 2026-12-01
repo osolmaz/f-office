@@ -1647,6 +1647,29 @@ pub const UNDERLINE_DOT_DOT_DASH: [Length; 6] = [
     point_parts(72, PERCENT),
 ];
 
+/// The share of a face's depth below the baseline in whole pixels of the device at which the
+/// top of the single underline of a face made for East Asian text lies, before
+/// [`EAST_ASIAN_UNDERLINE_DROP`] (quirk `EastAsianUnderline::PixelDescent`): a numerator and a
+/// denominator.
+///
+/// - unit: share
+/// - status: measured
+pub const EAST_ASIAN_UNDERLINE_DESCENT_SHARE: (i64, i64) = (7, 10);
+
+/// The pixels of the device that the top of the single underline of a face made for East
+/// Asian text lies below [`EAST_ASIAN_UNDERLINE_DESCENT_SHARE`] of the face's pixel depth.
+///
+/// - unit: pixels
+/// - status: measured
+pub const EAST_ASIAN_UNDERLINE_DROP: i64 = 4;
+
+/// The parts of the size, of which the single underline of a face made for East Asian text is
+/// one thick before it rounds to the nearest twip and then to the nearest dot.
+///
+/// - unit: parts of the size
+/// - status: measured
+pub const EAST_ASIAN_UNDERLINE_SIZE_PARTS: i64 = 20;
+
 /// Fallback strikeout for a face without an `OS/2` table, which holds a face's strikeout position
 /// and thickness: a quarter of an em above the baseline, and a twentieth of an em thick
 /// (see [`UNDERLINE_WITHOUT_POST`]).

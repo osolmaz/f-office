@@ -12,6 +12,12 @@ const EXACT_REPORT: FidelityReport = {
   level: "exact",
   fonts: [
     {
+      asked: "Aptos",
+      used: "Intos CF",
+      version: "2.01.1",
+      matchKind: "metric-stand-in",
+    },
+    {
       asked: "Arial",
       used: "Arimo CF",
       version: null,
@@ -111,20 +117,24 @@ describe("Document Fidelity UI", () => {
     const dialog = await screen.findByLabelText("Document Fidelity");
     expect(
       within(dialog).getByText(
-        "All document fonts matched natively or with exact metric stand-ins.",
+        "All document fonts matched natively or with verified metric stand-ins.",
       ),
     ).toBeTruthy();
 
     const table = within(dialog).getByRole("table");
     const rows = within(table).getAllByRole("row");
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(4);
     const firstRow = must(rows[1]);
     const secondRow = must(rows[2]);
-    expect(within(firstRow).getByText("Arial")).toBeTruthy();
-    expect(within(firstRow).getByText("Arimo CF")).toBeTruthy();
-    expect(within(firstRow).getByText("Exact layout")).toBeTruthy();
-    expect(within(secondRow).getAllByText("Calibri")).toHaveLength(2);
-    expect(within(secondRow).getByText("Native")).toBeTruthy();
+    const thirdRow = must(rows[3]);
+    expect(within(firstRow).getByText("Aptos")).toBeTruthy();
+    expect(within(firstRow).getByText("Intos CF")).toBeTruthy();
+    expect(within(firstRow).getByText("Metric match")).toBeTruthy();
+    expect(within(secondRow).getByText("Arial")).toBeTruthy();
+    expect(within(secondRow).getByText("Arimo CF")).toBeTruthy();
+    expect(within(secondRow).getByText("Exact layout")).toBeTruthy();
+    expect(within(thirdRow).getAllByText("Calibri")).toHaveLength(2);
+    expect(within(thirdRow).getByText("Native")).toBeTruthy();
 
     expect(within(dialog).queryByLabelText("Missing characters")).toBeNull();
     expect(within(dialog).queryByLabelText("Other render notes")).toBeNull();
@@ -271,7 +281,81 @@ describe("Document Fidelity UI", () => {
       container.querySelector('[data-fidelity-banner="approximate"]')
         ?.textContent,
     ).toContain(
-      "FontA, FontB and 1 more rendered with fallback fonts — line breaks may differ.",
+      "FontA, FontB and 1 more rendered with approximate stand-in fonts — line breaks may differ slightly.",
+    );
+
+    // Other-version fonts (single & multiple) get accurate version copy, not "fallback fonts"
+    emitFidelity(viewer(), {
+      level: "approximate",
+      fonts: [
+        {
+          asked: "Arial",
+          used: "Arimo CF",
+          version: "7.06.1",
+          matchKind: "other-version",
+        },
+      ],
+      missingGlyphs: [],
+      omissions: [],
+    });
+    expect(
+      container.querySelector('[data-fidelity-banner="approximate"]')
+        ?.textContent,
+    ).toContain(
+      "Arial rendered with a different font version (Arimo CF) — line breaks may differ slightly.",
+    );
+
+    emitFidelity(viewer(), {
+      level: "approximate",
+      fonts: [
+        {
+          asked: "Arial",
+          used: "Arimo CF",
+          version: null,
+          matchKind: "other-version",
+        },
+        {
+          asked: "Times New Roman",
+          used: "Tinos CF",
+          version: null,
+          matchKind: "other-version",
+        },
+      ],
+      missingGlyphs: [],
+      omissions: [],
+    });
+    expect(
+      container.querySelector('[data-fidelity-banner="approximate"]')
+        ?.textContent,
+    ).toContain(
+      "Arial, Times New Roman rendered with different font versions — line breaks may differ slightly.",
+    );
+
+    // Multiple fallback fonts get fallback copy
+    emitFidelity(viewer(), {
+      level: "approximate",
+      fonts: [
+        {
+          asked: "BrandA",
+          used: "Celeborn CF",
+          version: null,
+          matchKind: "fallback",
+        },
+        {
+          asked: "BrandB",
+          used: "Celeborn CF",
+          version: null,
+          matchKind: "fallback",
+        },
+      ],
+      missingGlyphs: [],
+      omissions: [],
+    });
+    expect(
+      container.querySelector('[data-fidelity-banner="approximate"]')
+        ?.textContent,
+    ).toContain(
+      "BrandA, BrandB rendered with fallback fonts — line breaks may differ.",
     );
 
     // Missing glyphs only -> "Missing glyphs" pill label

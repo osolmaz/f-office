@@ -722,6 +722,33 @@ pub enum MetafileTopAscent {
 }
 quirk!(MetafileTopAscent: FontUnits, LogicalPixels);
 
+/// Where the target draws the single underline of a run whose glyphs come from a face made
+/// for East Asian text, as the face's `OS/2` code pages say, and how thick. The other kinds of
+/// underline take their forms from this single one ([`UnderlineForms`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EastAsianUnderline {
+    /// At the face's `post` underline position and with its thickness, as for every other
+    /// face. This keeps F-Office's drawing before the rule, rather than asserting a behavior
+    /// of the targets that choose it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    PostTable,
+    /// From the face's depth below the baseline in whole pixels of the device, whatever its
+    /// `post` table says. The size in pixels per em is the size on the device rounded to the
+    /// nearest pixel, and the depth there is the face's `VDMX` depth where its table lists
+    /// that size, or else `usWinDescent` at that size rounded to the nearest pixel. The
+    /// line's top lies `params::EAST_ASIAN_UNDERLINE_DESCENT_SHARE` of that depth below the
+    /// baseline, rounded to the nearest pixel, and `params::EAST_ASIAN_UNDERLINE_DROP` pixels
+    /// further down. The line is one `params::EAST_ASIAN_UNDERLINE_SIZE_PARTS`th of the size
+    /// thick, rounded to the nearest twip and then to the nearest dot.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    PixelDescent,
+}
+quirk!(EastAsianUnderline: PostTable, PixelDescent);
+
 impl AutomaticHyphenation {
     /// The hyphenation language of a run's language tag (`w:lang w:val`), or `None` where the
     /// target keeps the words of that language whole.
@@ -6250,6 +6277,28 @@ pub enum LeftStopPastEnd {
 }
 quirk!(LeftStopPastEnd: ToStop, ToLineEnd);
 
+/// The step of a tab leader's grid: what the device takes of the leader's character
+/// (`layout::line`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaderSteps {
+    /// The character's advance at its size, rounded to the target's leader step
+    /// (`layout.leader_steps_per_inch`), or exact where the target has none. This is
+    /// F-Office's layout before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Advance,
+    /// The character's device width in whole dots at its size in whole dots per em, a half up,
+    /// where the face is the target's own and the target steps glyphs by whole dots
+    /// (`GridAdvances::RightEdgeSteps`), as the device steps a glyph of text of a run without
+    /// kerning; the advance as with `Advance` for another face.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    DeviceWidths,
+}
+quirk!(LeaderSteps: Advance, DeviceWidths);
+
 /// The **leading page break**: which line of a paragraph that starts with a page break, and
 /// holds text after it, takes the paragraph's first-line start (its first-line indent or its
 /// hanging start) and its list label.
@@ -6895,6 +6944,8 @@ pub struct Quirks {
     pub(crate) style_ref_trailing_spaces: StyleRefTrailingSpaces,
     /// See [`LeftStopPastEnd`].
     pub(crate) left_stop_past_end: LeftStopPastEnd,
+    /// See [`LeaderSteps`].
+    pub(crate) leader_steps: LeaderSteps,
     /// See [`LeadingPageBreak`].
     pub(crate) leading_page_break: LeadingPageBreak,
     /// See [`FixedSpaceWidths`].
@@ -6915,12 +6966,14 @@ pub struct Quirks {
     pub(crate) picture_line_place: PictureLinePlace,
     /// See [`MetafileTopAscent`].
     pub(crate) metafile_top_ascent: MetafileTopAscent,
+    /// See [`EastAsianUnderline`].
+    pub(crate) east_asian_underline: EastAsianUnderline,
     /// See [`NumberForms`].
     pub(crate) number_forms: NumberForms,
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 272] = [
+pub const NAMES: [&str; 274] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -7180,6 +7233,7 @@ pub const NAMES: [&str; 272] = [
     StyleRefNoBreakSpace::NAME,
     StyleRefTrailingSpaces::NAME,
     LeftStopPastEnd::NAME,
+    LeaderSteps::NAME,
     LeadingPageBreak::NAME,
     FixedSpaceWidths::NAME,
     WordPerfectJustification::NAME,
@@ -7192,6 +7246,7 @@ pub const NAMES: [&str; 272] = [
     UnderlineForms::NAME,
     PictureLinePlace::NAME,
     MetafileTopAscent::NAME,
+    EastAsianUnderline::NAME,
     NumberForms::NAME,
 ];
 
@@ -7497,6 +7552,7 @@ impl Quirks {
             style_ref_no_break_space: one(variant)?,
             style_ref_trailing_spaces: one(variant)?,
             left_stop_past_end: one(variant)?,
+            leader_steps: one(variant)?,
             leading_page_break: one(variant)?,
             fixed_space_widths: one(variant)?,
             word_perfect_justification: one(variant)?,
@@ -7509,6 +7565,7 @@ impl Quirks {
             underline_forms: one(variant)?,
             picture_line_place: one(variant)?,
             metafile_top_ascent: one(variant)?,
+            east_asian_underline: one(variant)?,
             number_forms: one(variant)?,
         })
     }
@@ -7782,6 +7839,7 @@ impl Quirks {
             chosen(self.style_ref_no_break_space),
             chosen(self.style_ref_trailing_spaces),
             chosen(self.left_stop_past_end),
+            chosen(self.leader_steps),
             chosen(self.leading_page_break),
             chosen(self.fixed_space_widths),
             chosen(self.word_perfect_justification),
@@ -7794,6 +7852,7 @@ impl Quirks {
             chosen(self.underline_forms),
             chosen(self.picture_line_place),
             chosen(self.metafile_top_ascent),
+            chosen(self.east_asian_underline),
             chosen(self.number_forms),
         ]
     }

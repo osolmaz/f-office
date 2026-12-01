@@ -44,11 +44,15 @@ pub enum FontMatchKind {
     /// Fell back to another family because neither the requested family nor a metric stand-in
     /// was available.
     Fallback,
-    /// Substituted with a width-compatible font whose line breaks may still differ.
+    /// Substituted with an unverified or approximate width-compatible font whose line breaks may
+    /// still differ.
     Widths,
     /// Substituted with a metric stand-in made for a different version of the requested family.
     OtherVersion,
-    /// Substituted with an exact metric stand-in for the requested family and target version.
+    /// Substituted with a verified metric-compatible stand-in whose advance widths and line
+    /// metrics match the requested family and target version.
+    MetricStandIn,
+    /// Substituted with an exact layout stand-in for the requested family and target version.
     ExactStandIn,
     /// Rendered with the requested family's own native face.
     Native,
@@ -63,6 +67,7 @@ impl FontMatchKind {
             Self::Fallback => "fallback",
             Self::Widths => "widths",
             Self::OtherVersion => "other-version",
+            Self::MetricStandIn => "metric-stand-in",
             Self::ExactStandIn => "exact-stand-in",
             Self::Native => "native",
         }
@@ -370,6 +375,7 @@ fn classify_docx_warning(
         } => {
             let match_kind = match layout {
                 SubstituteLayout::Exact => FontMatchKind::ExactStandIn,
+                SubstituteLayout::Metrics => FontMatchKind::MetricStandIn,
                 SubstituteLayout::OtherVersion { .. } => FontMatchKind::OtherVersion,
                 SubstituteLayout::Fallback => FontMatchKind::Fallback,
                 _ => FontMatchKind::Widths,
@@ -702,5 +708,42 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn verified_metric_stand_ins_are_exact_while_unverified_widths_are_approximate() {
+        let mut exact_warnings = Warnings::new();
+        exact_warnings.push(Warning::Docx(f_office_docx::Warning::FontSubstituted {
+            asked: Name::new("Aptos"),
+            used: Some(Name::new("Intos CF")),
+            version: Some(Name::new("2.01.1")),
+            layout: SubstituteLayout::Metrics,
+        }));
+        exact_warnings.push(Warning::Docx(f_office_docx::Warning::FontSubstituted {
+            asked: Name::new("Calibri"),
+            used: Some(Name::new("Celeborn CF")),
+            version: Some(Name::new("6.27.1")),
+            layout: SubstituteLayout::Metrics,
+        }));
+        let exact_report = FidelityReport::from_parts(&[], &exact_warnings);
+        assert_eq!(exact_report.level, FidelityLevel::Exact);
+        assert_eq!(exact_report.fonts.len(), 2);
+        assert!(
+            exact_report
+                .fonts
+                .iter()
+                .all(|f| f.match_kind == FontMatchKind::MetricStandIn)
+        );
+
+        let mut approx_warnings = Warnings::new();
+        approx_warnings.push(Warning::Docx(f_office_docx::Warning::FontSubstituted {
+            asked: Name::new("Calibri"),
+            used: Some(Name::new("Carlito")),
+            version: Some(Name::new("1.104")),
+            layout: SubstituteLayout::Widths,
+        }));
+        let approx_report = FidelityReport::from_parts(&[], &approx_warnings);
+        assert_eq!(approx_report.level, FidelityLevel::Approximate);
+        assert_eq!(approx_report.fonts[0].match_kind, FontMatchKind::Widths);
     }
 }

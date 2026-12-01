@@ -37,7 +37,12 @@ export function useDocsExports({
         return;
       }
       if (format === "docx") {
-        downloadBlob(new Blob([file.bytes]), file.name);
+        downloadBlob(
+          new Blob([file.bytes], {
+            type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          }),
+          file.name,
+        );
         return;
       }
       const element = elementRef.current;

@@ -1261,6 +1261,10 @@ value = "Unended"
 [quirks.LeftStopPastEnd]
 value = "ToStop"
 
+# A tab leader steps by its character's advance, rounded to the leader step of the layout.
+[quirks.LeaderSteps]
+value = "Advance"
+
 # A paragraph that starts with a page break takes its first-line start and its list label on
 # the break's line.
 [quirks.LeadingPageBreak]
@@ -1300,6 +1304,11 @@ value = "Undrawn"
 # units, F-Office's drawing before the rule.
 [quirks.MetafileTopAscent]
 value = "FontUnits"
+
+# The single underline of a face made for East Asian text at the face's `post` underline, as
+# for every other face, F-Office's drawing before the rule.
+[quirks.EastAsianUnderline]
+value = "PostTable"
 
 # Labels, page numbers and note numbers in decimal digits where a number format writes other
 # signs, such as East Asian numerals.
