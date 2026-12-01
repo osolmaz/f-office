@@ -77,6 +77,10 @@ pub(crate) struct Header {
     pub(crate) frame: Rectangle,
     /// Device pixels per millimeter, across and down.
     pub(crate) pixels_per_mm: (f64, f64),
+    /// The picture's natural size in display list units, from an EMF header's `rclFrame` or a
+    /// placeable WMF header's bounding box and units per inch; `None` for a WMF without a
+    /// placeable header or with a non-positive size.
+    pub(crate) natural_size: Option<(f64, f64)>,
 }
 
 /// The map mode of `SetMapMode` (MS-WMF `MapMode`): how page units become device pixels.

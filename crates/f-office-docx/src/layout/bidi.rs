@@ -357,14 +357,9 @@ fn embedding(before: Option<&Piece>, here: &Piece) -> Option<char> {
 fn ordering(
     all: &[crate::lines::Placed],
     rtl: bool,
-    with_units: bool,
+    units: &[bool],
 ) -> (String, Vec<Option<usize>>) {
-    let units = if with_units {
-        left_units(all)
-    } else {
-        vec![false; all.len()]
-    };
-    let stands = stands(all, &units);
+    let stands = stands(all, units);
     let mut text = String::new();
     let mut pieces = Vec::with_capacity(all.len());
     let mut before: Option<(&Piece, Stand)> = None;
@@ -469,6 +464,41 @@ pub(in crate::layout) fn end_space_runs(
         .map(move |p| run_rtl(&p.piece) == Some(want))
 }
 
+/// For each of `pieces`, whether it takes the mirrored glyph that its run gives a bracket
+/// (`Glyph::unit_mirror`): where it lies in a left-to-right unit (`units`) and resolves right to
+/// left (`visual`, each piece with its direction); empty for a line without a unit.
+// quirk: MixedRunNumbers::UnitOrder (src/quirks.rs)
+fn unit_mirrors(
+    pieces: &[crate::lines::Placed],
+    units: &[bool],
+    visual: &[(usize, bool)],
+) -> Vec<bool> {
+    if !units.contains(&true) {
+        return Vec::new();
+    }
+    let mut mirrors = vec![false; pieces.len()];
+    for &(index, rtl) in visual {
+        let bracket = pieces
+            .get(index)
+            .and_then(|placed| run_glyph(&placed.piece))
+            .is_some_and(|glyph| glyph.unit_mirror.is_some());
+        if let Some(mirror) = mirrors.get_mut(index) {
+            *mirror = rtl && bracket && units.get(index) == Some(&true);
+        }
+    }
+    mirrors
+}
+
+/// Gives a bracket's glyph the mirrored glyph that its run gives it (`Glyph::unit_mirror`).
+fn mirror_bracket(piece: &mut Piece) {
+    if let Piece::Glyph(glyph) = piece
+        && let Some(mirrored) = glyph.unit_mirror
+    {
+        glyph.id = mirrored.id;
+        glyph.ch = mirrored.ch;
+    }
+}
+
 /// The pieces of [`visual`] and their directions.
 fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Vec<usize>) {
     let turns = |piece: &Piece| right_to_left(char_of(piece)) || run_rtl(piece) == Some(true);
@@ -479,9 +509,14 @@ fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Ve
     let trailing = spaces - line.written_end_spaces.min(spaces);
     let content = line.placed.len() - trailing;
     let pieces = line.placed.get(..content).unwrap_or_default();
+    let units = if units {
+        left_units(pieces)
+    } else {
+        vec![false; pieces.len()]
+    };
     // A character without a direction of its own takes one from its run, in a paragraph of
     // either direction.
-    let (text, stood) = ordering(pieces, rtl, units);
+    let (text, stood) = ordering(pieces, rtl, &units);
     let base = if rtl { Level::rtl() } else { Level::ltr() };
     let info = BidiInfo::new(&text, Some(base));
     let Some(paragraph) = info.paragraphs.first() else {
@@ -502,8 +537,27 @@ fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Ve
         .map(|&(_, rtl)| rtl)
         .chain((content..line.placed.len()).map(|_| false))
         .collect();
+    let mirrors = unit_mirrors(pieces, &units, &visual);
     if order.iter().enumerate().all(|(i, &j)| i == j) {
-        return (Cow::Borrowed(line), directions, Vec::new());
+        if !mirrors.contains(&true) {
+            return (Cow::Borrowed(line), directions, Vec::new());
+        }
+        let mut placed = line.placed.clone();
+        for (piece, _) in placed
+            .iter_mut()
+            .zip(&mirrors)
+            .filter(|(_, mirror)| **mirror)
+        {
+            mirror_bracket(&mut piece.piece);
+        }
+        return (
+            Cow::Owned(Line {
+                placed,
+                ..line.clone()
+            }),
+            directions,
+            Vec::new(),
+        );
     }
     let order: Vec<usize> = order
         .into_iter()
@@ -515,6 +569,9 @@ fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Ve
         let Some(mut piece) = line.placed.get(index).copied() else {
             continue;
         };
+        if mirrors.get(index) == Some(&true) {
+            mirror_bracket(&mut piece.piece);
+        }
         piece.x = x;
         x += piece.advance;
         placed.push(piece);
@@ -536,12 +593,12 @@ mod tests {
     use super::visual;
     use crate::lines::{Line, NoteNumber, Piece, Placed};
     use crate::props::BidiLanguageClass;
-    use crate::text::{FaceIndex, Glyph};
+    use crate::text::{FaceIndex, Glyph, MirroredGlyph};
     use f_office_units::Length;
 
     /// The text of a line for the algorithm.
     fn ordering_text(placed: &[Placed]) -> String {
-        super::ordering(placed, true, false).0
+        super::ordering(placed, true, &vec![false; placed.len()]).0
     }
 
     /// A line of glyphs 10 wide each, in logical order.
@@ -644,6 +701,57 @@ mod tests {
             shown(&visual(&token, true, true).line),
             ")%83.6( \u{062A}\u{062A}"
         );
+    }
+
+    #[test]
+    fn mirrors_the_brackets_of_a_unit_that_resolve_right_to_left_where_their_run_gives_a_glyph() {
+        // The shaper gives each bracket of the run the mirrored glyph 7, written as the bracket
+        // of the file. Inside the unit after the Arabic letters the brackets resolve right to
+        // left and take it, in a paragraph of either direction; without units they stay.
+        let marked = |text: &str| {
+            let mut mixed = line(text);
+            for placed in &mut mixed.placed {
+                if let Piece::Glyph(glyph) = &mut placed.piece
+                    && matches!(glyph.ch, '(' | ')')
+                {
+                    glyph.unit_mirror = Some(MirroredGlyph {
+                        id: 7,
+                        ch: glyph.ch,
+                    });
+                }
+            }
+            mixed
+        };
+        let ids = |shown: &Line| -> Vec<(char, u32)> {
+            let mut placed = shown.placed.clone();
+            placed.sort_by_key(|p| p.x);
+            placed
+                .iter()
+                .filter_map(|p| match p.piece {
+                    Piece::Glyph(g) if matches!(g.ch, '(' | ')') => Some((g.ch, g.id)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mixed = marked("\u{062A}\u{062A} (2010)");
+        for rtl in [false, true] {
+            let unit = visual(&mixed, rtl, true);
+            assert_eq!(shown(&unit.line), ")2010( \u{062A}\u{062A}");
+            assert_eq!(ids(&unit.line), [(')', 7), ('(', 7)]);
+        }
+        assert_eq!(
+            ids(&visual(&mixed, false, false).line),
+            [('(', 1), (')', 1)]
+        );
+        // A bracket that resolves left to right, before the Arabic letters, keeps its glyph.
+        let before = marked("(2010) \u{062A}\u{062A}");
+        assert_eq!(
+            ids(&visual(&before, false, true).line),
+            [('(', 1), (')', 1)]
+        );
+        // A bracket without a mirrored glyph from its run keeps its own.
+        let plain = line("\u{062A}\u{062A} (2010)");
+        assert_eq!(ids(&visual(&plain, false, true).line), [(')', 1), ('(', 1)]);
     }
 
     #[test]

@@ -11,8 +11,8 @@ use super::field_code::{
 };
 use super::links::{Hyperlink, LinkMark};
 use super::{
-    Block, CodePart, CodeRun, Content, DateField, DocProperty, IfField, NumberRef, PageRef, Run,
-    StyleRef, paragraphs_mut,
+    Block, CodePart, CodeRun, Content, DateField, DocProperty, FileNameField, IfField, NumberRef,
+    PageRef, Run, StyleRef, TextCase, paragraphs_mut,
 };
 use crate::params::{MAX_FIELD_DEPTH, TEXT_BUFFER_MARK_LENGTH};
 use crate::props::CodeFormat;
@@ -48,6 +48,12 @@ fn computed_field(code: &str, saved: Option<&str>) -> Option<Content> {
             Content::DocProperty(Box::new(DocProperty {
                 name,
                 picture: picture_switch(code),
+                stored: String::new(),
+            }))
+        }),
+        "FILENAME" => file_name_case(code).map(|case| {
+            Content::FileName(Box::new(FileNameField {
+                case,
                 stored: String::new(),
             }))
         }),
@@ -127,6 +133,27 @@ fn number_ref(code: &str) -> Option<NumberRef> {
         stored: String::new(),
         code: None,
     })
+}
+
+/// The case of the name that a `FILENAME` field shows: that of its format switch `\* Upper`,
+/// `Lower`, `FirstCap` or `Caps`, or the name as it is without one or with `\* MERGEFORMAT` or
+/// `\* CHARFORMAT`. None for a field with the path switch `\p`, whose folder F-Office does not
+/// know, or with another switch, which keeps its stored result.
+fn file_name_case(code: &str) -> Option<TextCase> {
+    let mut case = TextCase::AsIs;
+    let mut words = field_code::words_after_kind(code);
+    while let Some(word) = words.next() {
+        if !FORMAT.is(word) {
+            return None;
+        }
+        let format = words.next().unwrap_or_default();
+        if let Some(named) = TextCase::of(format) {
+            case = named;
+        } else if !field_code::is_format(format, &[CHAR_FORMAT, MERGE_FORMAT]) {
+            return None;
+        }
+    }
+    Some(case)
 }
 
 /// The name of the property that a `DOCPROPERTY` field shows: its first argument, a quoted
@@ -291,6 +318,12 @@ impl Updates {
             Self::Live | Self::LiveNumbers | Self::PageFields => Some(true),
             Self::Computed | Self::References | Self::WithoutResult => code_rtl,
         }
+    }
+
+    /// Whether Word updates a `FILENAME` field in the story: in a header or footer, and never
+    /// in the body, also where the field has no stored result.
+    const fn updates_file_name(self) -> bool {
+        matches!(self, Self::Live | Self::LiveNumbers)
     }
 
     /// Whether Word updates a field whose value is `value`, and which has a stored result when
@@ -573,14 +606,14 @@ impl Field {
     }
 
     /// The format that the computed `value` of the field takes from its code run: for a page
-    /// number, page count, or `STYLEREF` field, when the code has no `\* MERGEFORMAT`. Word
-    /// for Windows lays out and draws the value with the size, face, weight, slant and color of
-    /// the code run (and for `STYLEREF`, its character style), and with `\* MERGEFORMAT` with
-    /// those of the run of the stored result.
+    /// number, page count, `STYLEREF` or `FILENAME` field, when the code has no
+    /// `\* MERGEFORMAT`. Word for Windows lays out and draws the value with the size, face,
+    /// weight, slant and color of the code run (and for `STYLEREF`, its character style), and
+    /// with `\* MERGEFORMAT` with those of the run of the stored result.
     fn value_format(&self, value: &Content) -> Option<CodeFormat> {
         let formatted = matches!(
             value,
-            Content::PageNumber | Content::PageCount | Content::StyleRef(_)
+            Content::PageNumber | Content::PageCount | Content::StyleRef(_) | Content::FileName(_)
         );
         if formatted && !merges_format(&self.code) {
             self.code_run.as_ref().map(|code| {
@@ -638,10 +671,16 @@ impl Field {
         if self.locked && matches!(value, Content::StyleRef(_)) {
             return None;
         }
+        // A locked `FILENAME` field, or one that the story does not update, shows its stored
+        // result, or nothing where it has none.
+        if matches!(value, Content::FileName(_)) && (self.locked || !updates.updates_file_name()) {
+            return None;
+        }
         let stored = || stored.get(self.index).cloned().unwrap_or_default();
         match &mut value {
             Content::Date(date) => date.stored = stored(),
             Content::DocProperty(property) => property.stored = stored(),
+            Content::FileName(file_name) => file_name.stored = stored(),
             Content::StyleRef(style_ref) => style_ref.stored = stored(),
             Content::PageRef(page_ref) => {
                 page_ref.stored = stored();

@@ -858,3 +858,88 @@ fn creates_objects_on_a_full_wmf_object_table_without_a_scan_for_each() {
     let steps = crate::player::PLACE_STEPS.with(std::cell::Cell::get);
     assert!(steps <= records.len(), "{steps} steps");
 }
+
+/// Height in half-EMUs of the stroked path produced by a single horizontal line.
+pub(crate) fn stroked_line_thickness(drawings: &[Drawing]) -> i64 {
+    let [Drawing::Item(Item::Path(path))] = drawings else {
+        panic!("expected one stroked path, got {drawings:?}");
+    };
+    let ys: Vec<i64> = path
+        .commands
+        .iter()
+        .flat_map(PathCommand::points)
+        .map(|p| p.y.units())
+        .collect();
+    ys.iter().copied().max().unwrap() - ys.iter().copied().min().unwrap()
+}
+
+#[test]
+fn emf_cosmetic_and_sub_hairline_pens_use_scaled_0p14_pt_hairline() {
+    // 1-inch (2540 hundredths of a mm) EMF at 96 dpi with a zero-width pen (EMR_CREATEPEN)
+    // drawing a horizontal line across the middle.
+    let make_emf = |dpi: i32, win_ext: i32, pen_width: i32| {
+        let mut hdr = le(&[
+            0,
+            0,
+            dpi,
+            dpi, // rclBounds
+            0,
+            0,
+            2540,
+            2540, // rclFrame = 1 in x 1 in
+            0x464D_4520,
+            0x0001_0000,
+            0,
+            0,
+        ]);
+        hdr.extend_from_slice(&0_u16.to_le_bytes()); // handles (patched below)
+        hdr.extend_from_slice(&0_u16.to_le_bytes());
+        hdr.extend_from_slice(&le(&[0, 0, 0, dpi * 10, dpi * 10, 254, 254]));
+        let mut recs = vec![
+            record(17, &le(&[8])),                        // EMR_SETMAPMODE MM_ANISOTROPIC
+            record(9, &le(&[win_ext, win_ext])),          // EMR_SETWINDOWEXTEX
+            record(11, &le(&[dpi, dpi])),                 // EMR_SETVIEWPORTEXTEX
+            record(38, &le(&[1, 0, pen_width, 0, 0])),    // EMR_CREATEPEN PS_SOLID black
+            record(37, &le(&[1])),                        // EMR_SELECTOBJECT
+            record(27, &le(&[win_ext / 4, win_ext / 2])), // EMR_MOVETOEX
+            record(54, &le(&[(win_ext * 3) / 4, win_ext / 2])), // EMR_LINETO
+            record(14, &le(&[0, 16, 20])),                // EMR_EOF
+        ];
+        let mut out = Vec::new();
+        out.extend_from_slice(&record(1, &hdr));
+        for rec in recs.drain(..) {
+            out.extend_from_slice(&rec);
+        }
+        out
+    };
+    let inch = Length::from_units(Length::UNITS_PER_INCH);
+    let one_in = Frame {
+        x: Length::ZERO,
+        y: Length::ZERO,
+        width: inch,
+        height: inch,
+    };
+    let two_in = Frame {
+        width: Length::from_units(Length::UNITS_PER_INCH * 2),
+        height: Length::from_units(Length::UNITS_PER_INCH * 2),
+        ..one_in
+    };
+    // 0.14 pt = 3,556 half-EMUs at 1x, 7,112 at 2x, regardless of reference DPI or window extent.
+    assert_eq!(
+        stroked_line_thickness(&play(&make_emf(96, 96, 0), one_in).unwrap()),
+        3_556
+    );
+    assert_eq!(
+        stroked_line_thickness(&play(&make_emf(600, 600, 0), one_in).unwrap()),
+        3_556
+    );
+    assert_eq!(
+        stroked_line_thickness(&play(&make_emf(96, 96, 0), two_in).unwrap()),
+        7_112
+    );
+    // Thin non-zero pen (1 / 2880 in = 0.025 pt < 0.14 pt) clamps to 0.14 pt hairline.
+    assert_eq!(
+        stroked_line_thickness(&play(&make_emf(96, 2880, 1), one_in).unwrap()),
+        3_556
+    );
+}

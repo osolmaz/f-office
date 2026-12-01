@@ -3236,7 +3236,10 @@ pub enum MixedRunNumbers {
     /// In a left-to-right unit: the runs without `w:rtl` side by side that hold a right-to-left
     /// letter are one left-to-right unit of the line, in a paragraph of either direction, whose
     /// characters keep the classes of the Unicode Bidirectional Algorithm, but that a European
-    /// number in brackets after no Arabic letter is left to right.
+    /// number in brackets after no Arabic letter is left to right. A bracket of the unit that
+    /// resolves right to left takes the mirrored glyph when its run's text holds a right-to-left
+    /// letter and the run's East Asian font is Times New Roman, by name or because no level
+    /// names one, and keeps its own glyph with any other East Asian font.
     ///
     /// - class: undocumented
     /// - status: measured

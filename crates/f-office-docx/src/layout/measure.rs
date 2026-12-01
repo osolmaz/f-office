@@ -182,6 +182,9 @@ struct Pending {
     /// among the runs of its paragraph; empty for the value of a field that layout computes,
     /// whose glyphs take the index of the run that shows it.
     runs: Vec<(usize, u32)>,
+    /// Whether the first text of this pending batch began at the head of its `<w:r>` (false
+    /// after an in-run tab or line break).
+    starts_at_run_head: bool,
 }
 
 /// Gives the glyphs of joined text the indexes of their runs: `firsts` holds the index of the
@@ -227,25 +230,32 @@ fn mark_glyphs(pieces: &mut [Piece], indexes: &[usize], mark: impl Fn(&mut crate
     }
 }
 
-/// Adds run-start splits for runs with an East Asian font (`w:eastAsia`) that begin with a
-/// General Punctuation space (`U+2000..=U+200A`, `U+202F`, or `U+205F`): Word groups that
-/// leading space and any immediately following General Punctuation characters (`U+2000..=U+206F`)
-/// into their own run and starts a new text run (and 256-character piece count) at the first
-/// character outside that block.
-fn add_east_asian_space_splits(pieces: &[Piece], firsts: &mut Vec<usize>) {
+/// Adds run-start splits for runs whose resolved `w:eastAsia` font is not Word's default
+/// (`Times New Roman`) and that begin with a `U+2000..=U+2BFF` symbol or punctuation character
+/// not round-tripping in any legacy Windows ANSI/CJK code page (`is_unmapped_symbol`, including
+/// General Punctuation spaces `U+2000..=U+200A`, `U+202F`, `U+205F` and unmapped math/geometric
+/// symbols such as `U+2212` and `U+25BA`): Word groups that leading symbol and any immediately
+/// following `U+2000..=U+2BFF` characters into their own text object and starts a new run (and
+/// 256-character piece count) at the first character outside `U+2000..=U+2BFF`.
+fn add_east_asian_leading_splits(
+    pieces: &[Piece],
+    firsts: &mut Vec<usize>,
+    starts_at_run_head: bool,
+) {
     let mut extra = Vec::new();
-    for (pos, &run_start) in firsts.iter().enumerate() {
+    let skip = usize::from(!starts_at_run_head);
+    for (pos, &run_start) in firsts.iter().enumerate().skip(skip) {
         let run_end = firsts.get(pos + 1).copied().unwrap_or(pieces.len());
         let Some(Piece::Glyph(first)) = pieces.get(run_start) else {
             continue;
         };
-        if !matches!(first.ch, '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}') {
+        if !crate::character_class::is_unmapped_symbol(first.ch) {
             continue;
         }
         let mut cursor = run_start + 1;
         while cursor < run_end {
             match pieces.get(cursor) {
-                Some(Piece::Glyph(glyph)) if ('\u{2000}'..='\u{206F}').contains(&glyph.ch) => {
+                Some(Piece::Glyph(glyph)) if ('\u{2000}'..='\u{2BFF}').contains(&glyph.ch) => {
                     cursor += 1;
                 }
                 _ => break,
@@ -323,6 +333,14 @@ impl Pending {
         }
     }
 
+    /// Records whether the first text of this batch started at the head of its `<w:r>`.
+    fn at_run_head(self, starts_at_run_head: bool) -> Self {
+        Self {
+            starts_at_run_head,
+            ..self
+        }
+    }
+
     /// The text `text` with the properties `props`, which no other text joins: the value
     /// of a field that layout computes.
     fn alone(props: &RunProps, text: String) -> Self {
@@ -339,6 +357,7 @@ impl Pending {
             classes: Vec::new(),
             class: props.bidi_class,
             runs: Vec::new(),
+            starts_at_run_head: true,
         }
     }
 }
@@ -586,6 +605,7 @@ fn draws_text(content: &Content) -> bool {
         | Content::PageCount
         | Content::Date(_)
         | Content::DocProperty(_)
+        | Content::FileName(_)
         | Content::StyleRef(_)
         | Content::PageRef(_)
         | Content::NumberRef(_)
@@ -662,6 +682,15 @@ fn luma(rgb: [u8; 3]) -> i64 {
         .zip(LUMA_WEIGHTS)
         .map(|(channel, weight)| i64::from(*channel) * weight)
         .sum()
+}
+
+/// The file name `name` without its extension: the part before its last period, or the whole
+/// name where no period follows its first character.
+fn without_extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(at) if at > 0 => name.get(..at).unwrap_or(name),
+        _ => name,
+    }
 }
 
 impl Layout<'_> {
@@ -1549,6 +1578,7 @@ impl Layout<'_> {
                         self.measure_pending(pending.take(), &mut pieces);
                         pending = Some(
                             Pending::new(&props, text, (run, index))
+                                .at_run_head(first)
                                 .reading(RevisionReading::of(&self.context.quirks)),
                         );
                     }
@@ -1658,6 +1688,7 @@ impl Layout<'_> {
             buffer_starts,
             classes,
             runs,
+            starts_at_run_head,
             ..
         }) = pending
         else {
@@ -1695,8 +1726,8 @@ impl Layout<'_> {
         if props.field_rtl.is_none() {
             set_classes(pieces, &classes);
         }
-        if props.font_east_asia.is_some() {
-            add_east_asian_space_splits(pieces, &mut firsts);
+        if self.shaper.has_non_default_east_asia(&props) {
+            add_east_asian_leading_splits(pieces, &mut firsts, starts_at_run_head);
         }
         mark_glyphs(pieces, &firsts, |glyph| glyph.starts_run = true);
         name_joined_runs(pieces, &run_firsts);
@@ -1881,6 +1912,7 @@ impl Layout<'_> {
             | Content::PageCount
             | Content::Date(_)
             | Content::DocProperty(_)
+            | Content::FileName(_)
             | Content::StyleRef(_)
             | Content::PageRef(_)
             | Content::NumberRef(_)
@@ -2201,6 +2233,12 @@ impl Layout<'_> {
                     _ => field.stored.clone(),
                 }
             }
+            // A file name shows the name that the caller gives without its extension, in the
+            // case of the field's format switch, and else the stored result.
+            Content::FileName(field) => self.context.file_name.map_or_else(
+                || field.stored.clone(),
+                |name| field.case.apply(without_extension(name)),
+            ),
             Content::StyleRef(field) => self.style_ref_text(field),
             // A page reference shows the page of its bookmark in an earlier pass, or Word's
             // error text when the document has no such bookmark. A first pass, which knows no
@@ -2796,6 +2834,7 @@ mod tests {
 
     #[test]
     fn east_asian_run_splits_after_leading_general_punctuation_space() {
+        type Case = (&'static str, bool, &'static [(bool, u32)]);
         let run = |text: &str, east_asia: bool| {
             let ea = if east_asia {
                 r#" w:eastAsia="Calibri""#
@@ -2836,19 +2875,40 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(run("\u{202F}A", true), [(true, 0), (true, 0)]);
-        assert_eq!(
-            run("\u{202F}\u{201C}W", true),
-            [(true, 0), (false, 1), (true, 0)]
-        );
-        assert_eq!(
-            run("\u{202F}\u{00B7}K", true),
-            [(true, 0), (true, 0), (false, 1)]
-        );
-        assert_eq!(run("a\u{202F}b", true), [(true, 0), (false, 1), (false, 2)]);
-        assert_eq!(
-            run("\u{202F}\u{201C}W", false),
-            [(true, 0), (false, 1), (false, 2)]
-        );
+        let cases: [Case; 10] = [
+            ("\u{202F}A", true, &[(true, 0), (true, 0)]),
+            (
+                "\u{202F}\u{201C}W",
+                true,
+                &[(true, 0), (false, 1), (true, 0)],
+            ),
+            (
+                "\u{202F}\u{00B7}K",
+                true,
+                &[(true, 0), (true, 0), (false, 1)],
+            ),
+            ("a\u{202F}b", true, &[(true, 0), (false, 1), (false, 2)]),
+            (
+                "\u{202F}\u{201C}W",
+                false,
+                &[(true, 0), (false, 1), (false, 2)],
+            ),
+            ("\u{25BA}A", true, &[(true, 0), (true, 0)]),
+            (
+                "\u{25BA}\u{2022}A",
+                true,
+                &[(true, 0), (false, 1), (true, 0)],
+            ),
+            (
+                "\u{2022}\u{25BA}A",
+                true,
+                &[(true, 0), (false, 1), (false, 2)],
+            ),
+            ("\u{2212}A", false, &[(true, 0), (false, 1)]),
+            ("a\u{25BA}b", true, &[(true, 0), (false, 1), (false, 2)]),
+        ];
+        for (text, east_asia, expected) in cases {
+            assert_eq!(run(text, east_asia), expected, "{text:?} ea={east_asia}");
+        }
     }
 }

@@ -175,6 +175,10 @@ pub struct FaceEntry {
     /// The kerning source that the layout takes for the face in place of its tables' own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kerning_source: Option<Kerning>,
+    /// The target face's `head.unitsPerEm`, recorded when stand-ins normalized to another
+    /// `units_per_em` need the target's font-unit granularity for unit-level rounding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_per_em: Option<u16>,
 }
 
 /// A kerning source by its name in a profile.
@@ -271,6 +275,9 @@ impl Table {
                 let source = entry.kerning_source.as_ref();
                 let path = ["face", family, style, "kerning_source"];
                 take(&mut own.kerning_source, source, &path, set);
+                let upem = entry.units_per_em.as_ref();
+                let path = ["face", family, style, "units_per_em"];
+                take(&mut own.units_per_em, upem, &path, set);
             }
         }
         for (family, entry) in &later.lacking {
@@ -387,11 +394,15 @@ pub fn environment(table: &Table) -> Result<FontEnvironment, EnvironmentError> {
                 .as_ref()
                 .filter(|versions| !versions.all().is_empty() && !family.is_empty())
                 .ok_or_else(|| EnvironmentError::Entry(format!("{family}, {style}")))?;
+            if entry.units_per_em == Some(0) {
+                return Err(EnvironmentError::Entry(format!("{family}, {style}")));
+            }
             faces.extend(versions.all().iter().map(|version| OwnFace {
                 family: family.clone(),
                 style: style.clone(),
                 version: version.clone(),
                 kerning: entry.kerning_source.map(KerningSource::from),
+                units_per_em: entry.units_per_em,
             }));
         }
     }
@@ -554,6 +565,7 @@ pub fn table(environment: &FontEnvironment) -> Table {
             }
         });
         entry.kerning_source = entry.kerning_source.or(face.kerning.map(Kerning::from));
+        entry.units_per_em = entry.units_per_em.or(face.units_per_em);
     }
     for lacking in environment.lacking() {
         table.lacking.insert(

@@ -387,6 +387,7 @@ impl Fonts for Named {
                 script_top: 800,
                 east_asian: false,
                 average_width: 500,
+                target_units_per_em: None,
             },
             synthetic_bold: false,
             synthetic_italic: false,
@@ -593,7 +594,8 @@ fn warns_of_each_family_that_another_draws_once_with_the_names_cut() {
             r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="{family}" w:hAnsi="{family}" w:cs="Cambria"/></w:rPr><w:t>{TEXT}</w:t></w:r></w:p>"#
         )
     };
-    let arabic = r#"<w:p><w:r><w:rPr><w:rFonts w:cs="Cambria"/></w:rPr><w:t>بلا</w:t></w:r></w:p>"#;
+    let arabic =
+        r#"<w:p><w:r><w:rPr><w:rFonts w:cs="Cambria"/><w:rtl/></w:rPr><w:t>بلا</w:t></w:r></w:p>"#;
     let body = [
         run("Lost Sans"),
         run("Lost Sans"),
@@ -727,9 +729,10 @@ fn warns_once_of_each_family_whose_text_no_face_draws_with_the_families_tried() 
     let body = [
         run(latin, TEXT),
         run(latin, TEXT),
-        // East Asian text, and a stretch of a shaped script.
+        // East Asian text, and a stretch of a shaped complex-script run.
         run(r#"w:eastAsia="Lost Mincho""#, "静かな港"),
-        run(r#"w:cs="Lost Naskh""#, "بلا"),
+        r#"<w:p><w:r><w:rPr><w:rFonts w:cs="Lost Naskh"/><w:rtl/></w:rPr><w:t>بلا</w:t></w:r></w:p>"#
+            .to_owned(),
     ]
     .concat();
     let bytes = package(&body, "", &[], &[]);

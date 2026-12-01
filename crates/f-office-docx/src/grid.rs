@@ -1919,15 +1919,13 @@ impl TextObjects {
 }
 
 /// Whether the writer draws a run of identical `ch` glyphs in a text object of its own: a dash
-/// (hyphen-minus, non-breaking hyphen, en dash, em dash, or minus sign), a no-break space, or an
-/// en/em space.
+/// (hyphen-minus, non-breaking hyphen, en dash, or em dash), a no-break space, or an en/em space.
 const fn alone(ch: char) -> bool {
     matches!(
         ch,
         '-' | crate::text::NON_BREAKING_HYPHEN
             | '\u{2013}'
             | '\u{2014}'
-            | '\u{2212}'
             | '\u{a0}'
             | '\u{2002}'
             | '\u{2003}'
@@ -3302,10 +3300,7 @@ mod tests {
             // Consecutive identical dashes join into one object; trailing letters start a new one.
             ("a---b", &[true, true, false, false, true]),
             // Distinct dashes split from each other.
-            (
-                "a-\u{2013}\u{2014}\u{2212}b",
-                &[true, true, true, true, true, true],
-            ),
+            ("a-\u{2013}\u{2014}b", &[true, true, true, true, true]),
             // Consecutive identical special spaces join; distinct special spaces split.
             (
                 "a\u{a0}\u{a0}\u{2002}\u{2003}b",
@@ -3316,8 +3311,9 @@ mod tests {
                 "a-\u{2011}\u{2011}-b",
                 &[true, true, true, false, true, true],
             ),
-            // Consecutive minus signs join into one object and split from surrounding letters.
-            ("a\u{2212}\u{2212}b", &[true, true, false, true]),
+            // Mid-run minus signs stay joined with surrounding letters (run-leading splits come
+            // from the run's non-default `w:eastAsia` font in `layout::measure`).
+            ("a\u{2212}\u{2212}b", &[true, false, false, false]),
         ];
         for (text, expected) in cases {
             assert_eq!(starts(text), expected, "{text:?}");

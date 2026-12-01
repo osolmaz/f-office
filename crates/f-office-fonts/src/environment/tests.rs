@@ -9,6 +9,7 @@ fn face(family: &str, style: &str, version: &str, kerning: Option<KerningSource>
         style: style.to_owned(),
         version: version.to_owned(),
         kerning,
+        units_per_em: None,
     }
 }
 
@@ -443,5 +444,21 @@ fn refuses_wrong_metafile_faces() {
         Err(EnvironmentError::Repeated(
             "metafile faces of character set 0".to_owned()
         ))
+    );
+}
+
+#[test]
+fn writes_and_reads_own_face_units_per_em_and_refuses_zero() {
+    let mut simsun = face("SimSun", "Regular", "Version 5.24", None);
+    simsun.units_per_em = Some(256);
+    let env = FontEnvironment::new(vec![simsun]);
+    let written = env.write("").unwrap();
+    assert!(written.contains("units_per_em = 256\n"), "{written}");
+    assert_eq!(FontEnvironment::parse(&written), Ok(env));
+
+    let zero = "[[face]]\nfamily = \"SimSun\"\nstyle = \"Regular\"\nversion = \"5.24\"\nunits_per_em = 0\n";
+    assert_eq!(
+        FontEnvironment::parse(zero),
+        Err(EnvironmentError::Entry("SimSun".to_owned()))
     );
 }

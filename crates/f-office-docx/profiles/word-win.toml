@@ -600,7 +600,8 @@ value = "WrapEdge"
 # The runs without `w:rtl` side by side that hold a right-to-left letter are one left-to-right
 # unit of their line, in a paragraph of either direction: their characters keep the classes of
 # the bidirectional algorithm, but that a European number in brackets after no Arabic letter is
-# left to right.
+# left to right. A bracket of the unit that resolves right to left is drawn mirrored when its run
+# holds a right-to-left letter and the run's East Asian font is Times New Roman or none.
 [quirks.MixedRunNumbers]
 value = "UnitOrder"
 

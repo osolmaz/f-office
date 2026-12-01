@@ -125,6 +125,7 @@ const fn holds_no_story(content: &Content) -> bool {
         | Content::PageCount
         | Content::Date(_)
         | Content::DocProperty(_)
+        | Content::FileName(_)
         | Content::StyleRef(_)
         | Content::PageRef(_)
         | Content::NumberRef(_)

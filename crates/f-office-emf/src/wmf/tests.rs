@@ -285,3 +285,77 @@ fn skips_a_stretched_bitmap_whose_colors_are_palette_indices() {
     );
     assert_eq!(stretched(0).value.len(), 1);
 }
+
+fn placeable_wmf(bbox: (i16, i16), inch: u16, records: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&codes::META_PLACEABLE_KEY.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    for v in [0_i16, 0, bbox.0, bbox.1] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&inch.to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&wmf(records)[22..]);
+    out
+}
+
+#[test]
+fn wmf_cosmetic_and_sub_hairline_pens_use_scaled_0p14_pt_hairline() {
+    let make = |bbox: (i16, i16), inch: u16, win: (i16, i16), pen_w: i16| {
+        placeable_wmf(
+            bbox,
+            inch,
+            &[
+                wmf_record(0x020B, &[0, 0]),
+                wmf_record(0x020C, &[win.1, win.0]),
+                wmf_record(0x02FA, &[0, pen_w, 0, 0, 0]),
+                wmf_record(0x012D, &[0]),
+                wmf_record(0x0214, &[win.1 / 2, win.0 / 4]),
+                wmf_record(0x0213, &[win.1 / 2, (win.0 * 3) / 4]),
+            ],
+        )
+    };
+    let line_thickness = |bytes: &[u8], width_units: i64| {
+        let f = crate::Frame {
+            x: Length::ZERO,
+            y: Length::ZERO,
+            width: Length::from_units(width_units),
+            height: Length::from_units(width_units),
+        };
+        let drawings = crate::play_wmf(bytes, f).unwrap().value;
+        crate::tests::stroked_line_thickness(&drawings)
+    };
+    let inch = Length::UNITS_PER_INCH;
+    // 0.14 pt = 3,556 half-EMUs at 1x, 7,112 at 2x, 1,778 at 0.5x, independent of inch/window.
+    assert_eq!(
+        line_thickness(&make((72, 72), 72, (72, 72), 0), inch),
+        3_556
+    );
+    assert_eq!(
+        line_thickness(&make((72, 72), 72, (72, 72), 0), inch * 2),
+        7_112
+    );
+    assert_eq!(
+        line_thickness(&make((72, 72), 72, (72, 72), 0), inch / 2),
+        1_778
+    );
+    assert_eq!(
+        line_thickness(&make((72, 72), 72, (2880, 2880), 0), inch),
+        3_556
+    );
+    assert_eq!(
+        line_thickness(&make((1440, 1440), 1440, (1440, 1440), 0), inch),
+        3_556
+    );
+    // Thin non-zero pen (1 / 2880 in = 0.025 pt < 0.14 pt) clamps to 0.14 pt.
+    assert_eq!(
+        line_thickness(&make((72, 72), 72, (2880, 2880), 1), inch),
+        3_556
+    );
+    // Normal 1 pt pen (1 / 72 in = 25,400 half-EMUs) stays 1 pt.
+    assert_eq!(
+        line_thickness(&make((72, 72), 72, (72, 72), 1), inch),
+        25_400
+    );
+}

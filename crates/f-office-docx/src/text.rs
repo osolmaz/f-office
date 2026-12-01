@@ -263,8 +263,8 @@ pub(crate) fn is_selector(glyph: &Glyph) -> bool {
 }
 pub use face::{
     DrawnGlow, DrawnReflection, DrawnShadow, DrawnTextFill, Face, FaceIndex, Faces, FontSide,
-    Glyph, LeftOutBefore, LineSizing, MathFace, MathRoom, PunctuationHalf, RunDirection, RunLines,
-    ShadowForm, ShadowRoom, SpaceKind, Standing, TextPlace, TextRelief,
+    Glyph, LeftOutBefore, LineSizing, MathFace, MathRoom, MirroredGlyph, PunctuationHalf,
+    RunDirection, RunLines, ShadowForm, ShadowRoom, SpaceKind, Standing, TextPlace, TextRelief,
 };
 use look::{
     Edges, ScriptMove, ScriptScale, background, color, full_size, hold_math_spaces, kerned,
@@ -273,7 +273,7 @@ use look::{
 pub use radical::RadicalLengths;
 use script::{
     FaceSlot, HintLanguage, HintedLatin, HintedSet, SymbolFont, complex_script, face_slot,
-    font_side, mirrored, numeric_at, symbol_stand_in, takes_east_asian_face, upper,
+    font_side, mirror, mirrored, numeric_at, symbol_stand_in, takes_east_asian_face, upper,
 };
 pub(crate) use shadow::legacy_offset;
 
@@ -1367,7 +1367,7 @@ impl<'a> Shaper<'a> {
                 .then(|| shaper.face_at(props, ascii, true, Script::Latin))
                 .flatten()
         };
-        let complex = props.uses_complex_formatting() || text.chars().any(complex_script);
+        let complex = props.uses_complex_formatting();
         let hinted = self.hinted_set(props);
         let east_asian = text.chars().any(|ch| takes_east_asian_face(ch, hinted));
         let math_fallback = (props.math == Some(true)
@@ -1459,6 +1459,7 @@ impl<'a> Shaper<'a> {
         let start = out.len();
         let symbol_font = self.symbol_font(props);
         let chars: Vec<char> = text.chars().collect();
+        let unit_brackets = !right_to_left && self.mirrors_unit_brackets(props, &chars);
         // A stretch of characters of a shaped script takes its glyphs from the font's layout
         // tables; every other character takes the glyph of the font's character map. The
         // stretches are in the order of the text and do not overlap, so one walk over them
@@ -1516,15 +1517,61 @@ impl<'a> Shaper<'a> {
                 if let Some(mut glyph) = face.and_then(|f| self.glyph(f, ch)) {
                     glyph.sizing = self.line_sizing(&faces, (ch, small, all_complex), glyph.face);
                     glyph.ch = self.settings.symbol_text(ch, symbol_font, glyph.id);
-                    if right_to_left {
-                        glyph.ch = self.settings.bracket_text(glyph.ch);
-                    }
+                    self.mark_bracket(&mut glyph, right_to_left, unit_brackets);
                     out.push(glyph);
                 }
             }
         }
         format_characters.mark(out);
         self.finish_run(props, out.get_mut(start..).unwrap_or_default());
+    }
+
+    /// Whether the run's East Asian font resolves to a family other than Word's default
+    /// (`Times New Roman`), including a theme slot that resolves to another family.
+    pub(crate) fn has_non_default_east_asia(&self, props: &RunProps) -> bool {
+        self.asked_family(props.font_east_asia.as_deref(), props)
+            .is_some_and(|family| !LAST_RESORT.is(family))
+    }
+
+    /// Whether the brackets of the text `chars` of a run without `w:rtl` take a mirrored glyph
+    /// where they resolve right to left in a left-to-right unit: when the text holds a bracket
+    /// and a right-to-left letter, and the run's East Asian font is Times New Roman, by its name
+    /// or because no level of the run's chain names one, so that Word's default font stands.
+    /// With any other East Asian font, a missing one too, the brackets keep their own glyphs.
+    // quirk: MixedRunNumbers::UnitOrder (src/quirks.rs)
+    fn mirrors_unit_brackets(&self, props: &RunProps, chars: &[char]) -> bool {
+        chars.iter().any(|&ch| mirror(ch) != ch)
+            && chars.iter().any(|&ch| crate::lines::right_to_left(ch))
+            && !self.has_non_default_east_asia(props)
+    }
+
+    /// Gives a glyph of a run what its bracket asks: in a run with `w:rtl`, whose text is
+    /// mirrored already, the character that the target writes for it, and with `unit_brackets`
+    /// ([`Self::mirrors_unit_brackets`]) the mirrored glyph that it takes where it resolves
+    /// right to left in a left-to-right unit. Another glyph stays as it is.
+    fn mark_bracket(&self, glyph: &mut Glyph, right_to_left: bool, unit_brackets: bool) {
+        if right_to_left {
+            glyph.ch = self.settings.bracket_text(glyph.ch);
+        } else if unit_brackets {
+            glyph.unit_mirror = self.unit_mirror(glyph.face, glyph.ch);
+        }
+    }
+
+    /// The mirrored glyph of the bracket `ch` in the face `face`, with the character that the
+    /// target writes for it; none for a character that is no bracket or that the face lacks.
+    fn unit_mirror(&self, face: FaceIndex, ch: char) -> Option<MirroredGlyph> {
+        let drawn = mirror(ch);
+        if drawn == ch {
+            return None;
+        }
+        let id = self
+            .faces()
+            .get(face)
+            .and_then(|f| self.fonts.glyph(f.font, drawn))?;
+        Some(MirroredGlyph {
+            id,
+            ch: self.settings.bracket_text(drawn),
+        })
     }
 
     /// Holds equation run spaces and sizes operator spaces for math runs.
@@ -1791,6 +1838,7 @@ impl<'a> Shaper<'a> {
             sizing: LineSizing::ByFace,
             punctuation_half: PunctuationHalf::Open,
             east_asian_language: None,
+            unit_mirror: None,
         };
         let glyph_units = self.fonts.advance(f.font, shaped.glyph).unwrap_or(0);
         let advance =
@@ -1914,7 +1962,7 @@ impl<'a> Shaper<'a> {
             .and_then(|face| {
                 self.settings.bold_counted_unit(
                     face.size.units(),
-                    i64::from(face.metrics.units_per_em.max(1)),
+                    i64::from(face.metrics.layout_units_per_em().max(1)),
                 )
             })
     }
@@ -2513,6 +2561,7 @@ impl<'a> Shaper<'a> {
             sizing: LineSizing::ByFace,
             punctuation_half: PunctuationHalf::Open,
             east_asian_language: None,
+            unit_mirror: None,
         })
     }
 

@@ -775,15 +775,27 @@ impl SingleLine {
 
     /// The room that the line of a font of the metrics `m` gets above and below its text, in
     /// font units: [`crate::params::EAST_ASIAN_LINE_EXTRA`] of its single line each for a font
-    /// made for East Asian text, to the nearest unit, and 0 for another font.
+    /// made for East Asian text, rounded to the nearest unit of the target's em grid (rescaled
+    /// back to `m.units_per_em` when a stand-in uses a finer em grid), and 0 for another font.
     pub(crate) fn east_asian_room(self, m: &FaceMetrics) -> i64 {
-        if m.east_asian {
+        if !m.east_asian {
+            return 0;
+        }
+        let own_line = self.of_metrics(m);
+        let em = i64::from(m.units_per_em.max(1));
+        let target_em = i64::from(m.layout_units_per_em().max(1));
+        if target_em == em {
             f_office_units::div_round(
-                self.of_metrics(m) * crate::params::EAST_ASIAN_LINE_EXTRA,
+                own_line * crate::params::EAST_ASIAN_LINE_EXTRA,
                 f_office_units::scale::PERCENT,
             )
         } else {
-            0
+            let target_line = f_office_units::div_round(own_line * target_em, em);
+            let target_room = f_office_units::div_round(
+                target_line * crate::params::EAST_ASIAN_LINE_EXTRA,
+                f_office_units::scale::PERCENT,
+            );
+            f_office_units::div_round(target_room * em, target_em)
         }
     }
 }

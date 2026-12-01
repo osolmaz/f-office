@@ -114,6 +114,10 @@ pub struct OwnFace {
     /// The kerning source that the layout takes for the face in place of the one that the
     /// face's own tables give; nothing when those tables give the target's.
     pub kerning: Option<KerningSource>,
+    /// The target face's `head.unitsPerEm`, recorded when stand-ins normalized to another
+    /// `units_per_em` (such as 2048 for 256- or 1024-upem East Asian fonts) need the target's
+    /// font-unit granularity for unit-level rounding.
+    pub units_per_em: Option<u16>,
 }
 
 impl OwnFace {
@@ -519,22 +523,7 @@ impl FontEnvironment {
         for line in header.lines() {
             let _ = writeln!(out, "# {line}");
         }
-        for face in &self.faces {
-            let _ = write!(
-                out,
-                "\n[[{FACE}]]\nfamily = {}\nstyle = {}\nversion = {}\n",
-                quoted(&face.family)?,
-                quoted(&face.style)?,
-                quoted(&face.version)?
-            );
-            if let Some(source) = face.kerning {
-                let source = match source {
-                    KerningSource::Gpos => GPOS,
-                    KerningSource::KernTable => KERN_TABLE,
-                };
-                let _ = writeln!(out, "kerning_source = {}", quoted(source)?);
-            }
-        }
+        write_faces(&mut out, &self.faces)?;
         for lacking in &self.lacking {
             let _ = write!(
                 out,
@@ -559,6 +548,30 @@ impl FontEnvironment {
         write_face_names(&mut out, &self.face_names)?;
         Ok(out)
     }
+}
+
+/// Writes one section for each of `faces`.
+fn write_faces(out: &mut String, faces: &[OwnFace]) -> Result<(), EnvironmentError> {
+    for face in faces {
+        let _ = write!(
+            out,
+            "\n[[{FACE}]]\nfamily = {}\nstyle = {}\nversion = {}\n",
+            quoted(&face.family)?,
+            quoted(&face.style)?,
+            quoted(&face.version)?
+        );
+        if let Some(source) = face.kerning {
+            let source = match source {
+                KerningSource::Gpos => GPOS,
+                KerningSource::KernTable => KERN_TABLE,
+            };
+            let _ = writeln!(out, "kerning_source = {}", quoted(source)?);
+        }
+        if let Some(units_per_em) = face.units_per_em {
+            let _ = writeln!(out, "units_per_em = {units_per_em}");
+        }
+    }
+    Ok(())
 }
 
 /// Writes one section of Word's line for each of `lines`.
@@ -665,7 +678,16 @@ fn family_of(section: &Section<'_>) -> String {
 
 /// The own face of one `[[face]]` section.
 fn own_face(section: &Section<'_>) -> Result<OwnFace, EnvironmentError> {
-    known_keys(section, &["family", "style", "version", "kerning_source"])?;
+    known_keys(
+        section,
+        &[
+            "family",
+            "style",
+            "version",
+            "kerning_source",
+            "units_per_em",
+        ],
+    )?;
     let family = family_of(section);
     let text = |key: &str| text_of(section, key, &family);
     let kerning = match text("kerning_source")?.as_deref() {
@@ -674,12 +696,20 @@ fn own_face(section: &Section<'_>) -> Result<OwnFace, EnvironmentError> {
         None => None,
         Some(_) => return Err(entry(&family)),
     };
+    let units_per_em = match form::value_of(&section.1, "units_per_em") {
+        None => None,
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => return Err(entry(&family)),
+        },
+    };
     match (text("family")?, text("style")?, text("version")?) {
         (Some(family), Some(style), Some(version)) if !family.is_empty() => Ok(OwnFace {
             family,
             style,
             version,
             kerning,
+            units_per_em,
         }),
         _ => Err(entry(&family)),
     }

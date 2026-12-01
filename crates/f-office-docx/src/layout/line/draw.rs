@@ -3298,6 +3298,7 @@ mod tests {
             sizing: crate::text::LineSizing::ByFace,
             punctuation_half: crate::text::PunctuationHalf::Open,
             east_asian_language: None,
+            unit_mirror: None,
         }
     }
 

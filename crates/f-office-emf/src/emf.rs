@@ -171,6 +171,14 @@ fn header(record: &Record<'_>) -> Option<Header> {
     );
     // The frame counts hundredths of a millimeter.
     let in_mm = |hundredths: f64| hundredths / 100.0;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "UNITS_PER_HUNDREDTH_MM is 720, exact in f64"
+    )]
+    let unit_per_hmm = UNITS_PER_HUNDREDTH_MM as f64;
+    let nat_w = (frame.right - frame.left) * unit_per_hmm;
+    let nat_h = (frame.bottom - frame.top) * unit_per_hmm;
+    let natural_size = (nat_w > 0.0 && nat_h > 0.0).then_some((nat_w, nat_h));
     Some(Header {
         frame: Rectangle {
             left: in_mm(frame.left) * pixels_per_mm.0,
@@ -179,6 +187,7 @@ fn header(record: &Record<'_>) -> Option<Header> {
             bottom: in_mm(frame.bottom) * pixels_per_mm.1,
         },
         pixels_per_mm,
+        natural_size,
     })
 }
 

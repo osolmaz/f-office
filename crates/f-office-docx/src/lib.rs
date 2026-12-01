@@ -143,6 +143,24 @@ pub struct FaceMetrics {
     /// without an `OS/2` table. It sets the factor with which some targets draw the glyphs of
     /// a run with a character scale.
     pub average_width: i16,
+    /// The target face's `head.unitsPerEm` when a stand-in face normalized to a different
+    /// `units_per_em` (such as 2048 for 256- or 1024-upem East Asian fonts) stands in for it.
+    /// `None` when the face's own `units_per_em` is the target's.
+    pub target_units_per_em: Option<u16>,
+}
+
+impl FaceMetrics {
+    /// The `units_per_em` granularity used for target-level unit rounding (`east_asian_room`,
+    /// `SyntheticBoldWidth::CountsAFontUnit`, and `whole_line`): the target face's recorded
+    /// `units_per_em` when a stand-in normalized to a different em grid draws it, else the face's
+    /// own `units_per_em`.
+    #[must_use]
+    pub(crate) const fn layout_units_per_em(&self) -> u16 {
+        match self.target_units_per_em {
+            Some(em) if em > 0 => em,
+            _ => self.units_per_em,
+        }
+    }
 }
 
 /// A face that the caller chose for a family, with the metrics that layout uses for it.
@@ -560,6 +578,9 @@ pub struct Options {
     /// The time that `DATE` and `TIME` fields show, or none for the results that the file
     /// stores (`f_office::Options::now`).
     pub now: Option<DateTime>,
+    /// The name of the document's file, which `FILENAME` fields show, or none for the results
+    /// that the file stores (`f_office::Options::file_name`).
+    pub file_name: Option<String>,
     /// The configuration, whose target's profile the layout and the output stage read
     /// (`f_office::Options::configuration`).
     pub configuration: Configuration,
@@ -688,6 +709,7 @@ pub(crate) struct ParsedDocx {
     pub(crate) sections: Sections<SectionLayout>,
     pub(crate) warnings: Warnings,
     pub(crate) now: Option<DateTime>,
+    pub(crate) file_name: Option<String>,
 }
 
 impl ParsedDocx {
@@ -782,6 +804,7 @@ impl ParsedDocx {
             sections,
             warnings,
             now: options.now,
+            file_name: options.file_name.clone(),
         })
     }
 }
@@ -815,6 +838,7 @@ fn lay_out(
         sections,
         warnings,
         now,
+        file_name,
     } = ParsedDocx::parse(package, options, profile)?;
     let shaper_settings = text::ShaperSettings::of(&settings, &quirks, device.dot_size());
     let shaper = Shaper::new(fonts, &theme, &table, &shaper_settings);
@@ -831,6 +855,7 @@ fn lay_out(
         device,
         quirks,
         now,
+        file_name: file_name.as_deref(),
         properties,
         zone_minutes,
         earlier: EarlierPass::default(),
@@ -897,6 +922,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             now: None,
+            file_name: None,
             configuration: Configuration::of(Target::default()),
             #[cfg(any(test, feature = "development"))]
             overrides: profile::Overrides::default(),

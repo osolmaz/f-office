@@ -93,6 +93,9 @@ pub enum Content {
     Date(Box<DateField>),
     /// A `DOCPROPERTY` field, which shows a custom property of the document.
     DocProperty(Box<DocProperty>),
+    /// A `FILENAME` field, which shows the name of the document's file when the caller gives
+    /// one.
+    FileName(Box<FileNameField>),
     /// A `STYLEREF` field.
     StyleRef(Box<StyleRef>),
     /// A `PAGEREF` field, which shows the page number of a bookmark.
@@ -632,6 +635,78 @@ pub struct DateField {
     pub picture: String,
     /// The result stored in the file.
     pub stored: String,
+}
+
+/// A `FILENAME` field without `\p`: the case that its format switch gives the name, and its
+/// stored result for a document whose file name the caller does not give.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileNameField {
+    /// The case of the name.
+    pub case: TextCase,
+    /// The result stored in the file.
+    pub stored: String,
+}
+
+/// The case that a field's general format switch (`\*`) gives a text result: `Upper`,
+/// `Lower`, `FirstCap` and `Caps` (ECMA-376 Part 1, 17.16.4.3), or the text as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextCase {
+    /// The text as it is.
+    #[default]
+    AsIs,
+    /// Every letter in capitals (`Upper`).
+    Upper,
+    /// Every letter in small letters (`Lower`).
+    Lower,
+    /// The first letter of the text in capitals (`FirstCap`).
+    FirstCap,
+    /// The first letter of each word in capitals (`Caps`).
+    Caps,
+}
+
+impl TextCase {
+    /// The case of the format switch's argument `word`, in any case of letters, or none for
+    /// another argument.
+    #[must_use]
+    pub fn of(word: &str) -> Option<Self> {
+        [
+            ("Upper", Self::Upper),
+            ("Lower", Self::Lower),
+            ("FirstCap", Self::FirstCap),
+            ("Caps", Self::Caps),
+        ]
+        .into_iter()
+        .find_map(|(name, case)| word.eq_ignore_ascii_case(name).then_some(case))
+    }
+
+    /// `text` in this case.
+    #[must_use]
+    pub fn apply(self, text: &str) -> String {
+        match self {
+            Self::AsIs => text.to_owned(),
+            Self::Upper => text.to_uppercase(),
+            Self::Lower => text.to_lowercase(),
+            Self::FirstCap => capital_first(text, false),
+            Self::Caps => capital_first(text, true),
+        }
+    }
+}
+
+/// `text` with the first letter of its first word in capitals, and with `every_word` the first
+/// letter of each word, a word being what follows the start of the text or white space. A word
+/// that starts with another character, such as a digit, keeps its letters.
+fn capital_first(text: &str, every_word: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut word_start = true;
+    for ch in text.chars() {
+        if word_start && ch.is_alphabetic() {
+            out.extend(ch.to_uppercase());
+        } else {
+            out.push(ch);
+        }
+        word_start = ch.is_whitespace() && (word_start || every_word);
+    }
+    out
 }
 
 /// A `DOCPROPERTY` field: the name of the property that it shows, and its stored result for a
@@ -1546,6 +1621,7 @@ fn is_empty_paragraph(paragraph: &Paragraph) -> bool {
             | Content::PageCount
             | Content::Date(_)
             | Content::DocProperty(_)
+            | Content::FileName(_)
             | Content::StyleRef(_)
             | Content::PageRef(_)
             | Content::NumberRef(_)

@@ -265,14 +265,20 @@ impl Player {
         self.dc.mapping.page_transform(&self.header, self.frame)
     }
 
-    /// The length of one device pixel in display list units.
-    fn pixel(&self) -> f64 {
-        let Rectangle { left, right, .. } = self.header.frame;
-        if right > left {
-            units_f64(self.frame.width) / (right - left)
-        } else {
-            0.0
-        }
+    /// The cosmetic and minimum stroke width in display list units: 0.14 pt (`3,556` half-EMUs) in
+    /// the metafile's natural size, scaled by the ratio of the display frame to the natural size
+    /// (falling back to 0.14 pt unscaled when the header carries no natural size).
+    fn hairline(&self) -> f64 {
+        /// 0.14 pt in display list units (`0.14 * 25,400`).
+        const NATURAL_HAIRLINE_UNITS: f64 = 3_556.0;
+        let scale = match self.header.natural_size {
+            Some((nat_w, nat_h)) if nat_w > 0.0 && nat_h > 0.0 => f64::midpoint(
+                units_f64(self.frame.width) / nat_w,
+                units_f64(self.frame.height) / nat_h,
+            ),
+            _ => 1.0,
+        };
+        NATURAL_HAIRLINE_UNITS * scale
     }
 
     /// `ModifyWorldTransform`: changes the world transform with `change` as `how` says.
@@ -471,11 +477,11 @@ impl Player {
         let Some(color) = self.dc.pen.color.filter(|_| self.dc.mix == MixMode::Draws) else {
             return Some(Vec::new());
         };
-        let pixel = self.pixel();
+        let hairline = self.hairline();
         let transform = self.transform();
         let scale = f64::midpoint(transform.scale_x(), transform.scale_y());
-        let width = self.dc.pen.width.map_or(pixel, |width| width * scale);
-        let w = width.max(pixel);
+        let width = self.dc.pen.width.map_or(hairline, |width| width * scale);
+        let w = width.max(hairline);
         let half = w / 2.0;
         let pattern = dash_pattern(&self.dc.pen.style, w, scale);
         let mut commands = Vec::new();

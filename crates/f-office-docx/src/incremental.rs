@@ -339,6 +339,7 @@ fn scan_run_item(
         | Content::CheckBox(_)
         | Content::Date(_)
         | Content::DocProperty(_)
+        | Content::FileName(_)
         | Content::StyleRef(_)
         | Content::PageRef(_)
         | Content::NumberRef(_)
@@ -513,6 +514,7 @@ impl IncrementalLayout {
             device: parsed.device,
             quirks: parsed.quirks,
             now: parsed.now,
+            file_name: parsed.file_name.as_deref(),
             properties: std::sync::Arc::clone(&parsed.properties),
             zone_minutes: parsed.zone_minutes,
             earlier: std::mem::take(&mut self.earlier),

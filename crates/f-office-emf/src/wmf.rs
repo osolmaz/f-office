@@ -105,15 +105,6 @@ pub fn play_wmf(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
     );
     // The map modes of fixed sizes count in millimeters of the device.
     let per_mm = units_f64(Length::from_units(Length::UNITS_PER_INCH)) / MM_PER_INCH / pixel;
-    let header = Header {
-        frame: Rectangle {
-            left: 0.0,
-            top: 0.0,
-            right: width,
-            bottom: height,
-        },
-        pixels_per_mm: (per_mm, per_mm),
-    };
     // With `MM_ANISOTROPIC`, the window fills the viewport, which is the picture's box.
     let picture = Size { width, height };
     let mut mapping = Mapping {
@@ -122,9 +113,23 @@ pub fn play_wmf(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
         window_extent: picture,
         ..Mapping::default()
     };
+    let mut natural_size = None;
     if placeable {
-        (mapping.window_origin, mapping.window_extent) = bounding_box(&whole)?;
+        let p = placeable_header(&whole)?;
+        mapping.window_origin = p.origin;
+        mapping.window_extent = p.extent;
+        natural_size = p.natural_size;
     }
+    let header = Header {
+        frame: Rectangle {
+            left: 0.0,
+            top: 0.0,
+            right: width,
+            bottom: height,
+        },
+        pixels_per_mm: (per_mm, per_mm),
+        natural_size,
+    };
     let mut player = Player::new(header, frame, mapping);
     let mut ended = false;
     for record in records(file.get(start + 18..)?) {
@@ -135,11 +140,30 @@ pub fn play_wmf(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
     Some(player.finish(ended))
 }
 
-/// The origin and the size of the bounding box of a placeable header.
-fn bounding_box(header: &Record<'_>) -> Option<(Point, Size)> {
+/// Fields read from a WMF Aldus placeable header.
+struct PlaceableHeader {
+    origin: Point,
+    extent: Size,
+    natural_size: Option<(f64, f64)>,
+}
+
+/// The origin, logical extent, and natural physical size (in half-EMUs) of a placeable header.
+fn placeable_header(header: &Record<'_>) -> Option<PlaceableHeader> {
     let side = |at| header.i16(at).map(f64::from);
     let (left, top, right, bottom) = (side(6)?, side(8)?, side(10)?, side(12)?);
-    Some((Point::new(left, top), Size::new(right - left, bottom - top)))
+    let extent = Size::new(right - left, bottom - top);
+    let inch = f64::from(header.u16(14)?);
+    let units_per_inch = units_f64(Length::from_units(Length::UNITS_PER_INCH));
+    let natural_size = (inch > 0.0 && extent.width.abs() > 0.0 && extent.height.abs() > 0.0)
+        .then_some((
+            extent.width.abs() / inch * units_per_inch,
+            extent.height.abs() / inch * units_per_inch,
+        ));
+    Some(PlaceableHeader {
+        origin: Point::new(left, top),
+        extent,
+        natural_size,
+    })
 }
 
 /// The records of a WMF file after its header, up to and with `META_EOF`.

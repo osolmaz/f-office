@@ -1,4 +1,7 @@
-//! Layout tests of fields: page references, dates, page counts and style references.
+//! Layout tests of fields: page references, dates, file names, page counts and style
+//! references.
+
+use std::fmt::Write as _;
 
 use super::{
     CARLITO_RUN, RELATIONSHIPS, SECTION, anchored_at, capacity, carlito, carlito_line, docx, field,
@@ -111,6 +114,62 @@ fn shows_the_layout_time_as_the_last_saved_time_in_a_footer() {
         ..crate::Options::base()
     };
     assert_eq!(footer(&options), "9/25/2026 5:56 PM");
+}
+
+#[test]
+fn shows_the_file_name_without_its_extension_in_a_footer_and_the_stored_result_in_the_body() {
+    // The footer's fields: plain, in capitals, locked, with the path switch, and without a
+    // separator. The body's: plain, and without a separator.
+    let locked = format!(
+        r#"<w:r><w:fldChar w:fldCharType="begin" w:fldLock="true"/></w:r><w:r><w:instrText>FILENAME</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r>{CARLITO_RUN}<w:t>99</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+    );
+    let no_separator = format!(
+        r#"<w:r>{CARLITO_RUN}<w:t>x</w:t></w:r><w:r>{CARLITO_RUN}<w:fldChar w:fldCharType="begin"/></w:r><w:r>{CARLITO_RUN}<w:instrText>FILENAME</w:instrText></w:r><w:r>{CARLITO_RUN}<w:fldChar w:fldCharType="end"/></w:r>"#
+    );
+    let foot = [
+        field("FILENAME"),
+        field(r"FILENAME \* Upper"),
+        locked,
+        field(r"FILENAME \p"),
+        no_separator.clone(),
+    ]
+    .iter()
+    .fold(String::new(), |mut out, content| {
+        let _ = write!(out, "<w:p>{content}</w:p>");
+        out
+    });
+    let body = format!(
+        r#"<w:p>{}</w:p><w:p>{no_separator}</w:p><w:sectPr xmlns:r="{RELATIONSHIPS}"><w:footerReference w:type="default" r:id="f1"/>{SECTION}</w:sectPr>"#,
+        field("FILENAME")
+    );
+    let file = docx(&body, &[("f1", &foot)], "");
+    let fonts = carlito();
+    let page = |file_name: Option<&str>| {
+        let options = crate::Options {
+            file_name: file_name.map(str::to_owned),
+            ..crate::Options::base()
+        };
+        let document = crate::Document::open(&file, &fonts, &options)
+            .unwrap()
+            .value;
+        lines(document.display_list())[0]
+            .iter()
+            .map(|line| line.1.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(page(None), ["99", "x", "99", "99", "99", "99", "x"]);
+    assert_eq!(
+        page(Some("report.v2.docx")),
+        [
+            "99",
+            "x",
+            "report.v2",
+            "REPORT.V2",
+            "99",
+            "99",
+            "xreport.v2"
+        ]
+    );
 }
 
 #[test]

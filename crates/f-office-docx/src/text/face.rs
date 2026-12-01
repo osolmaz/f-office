@@ -334,7 +334,7 @@ impl Face {
     /// another face, or where the parts are not whole, which a size in half points never gives.
     #[must_use]
     pub fn whole_line(&self) -> Option<(i64, i64)> {
-        if self.metrics.units_per_em != crate::params::WHOLE_HEIGHT_UNITS_PER_EM
+        if self.metrics.layout_units_per_em() != crate::params::WHOLE_HEIGHT_UNITS_PER_EM
             || self.raised != Length::ZERO
             || !self.shadow_room.is_none()
         {
@@ -489,6 +489,7 @@ impl Glyph {
             sizing: LineSizing::ByFace,
             punctuation_half: PunctuationHalf::Open,
             east_asian_language: None,
+            unit_mirror: None,
         }
     }
 }
@@ -626,6 +627,21 @@ pub struct Glyph {
     /// The run's resolved `w:lang w:eastAsia` setting (without `w:themeFontLang` fallback), used
     /// for per-run kinsoku and hanging punctuation.
     pub east_asian_language: Option<EastAsianLanguage>,
+    /// For a bracket of a run without `w:rtl` whose text holds a right-to-left letter and
+    /// whose East Asian font is Times New Roman, the mirrored glyph that the bracket takes where
+    /// it resolves right to left in a left-to-right unit; else none.
+    ///
+    /// quirk: `MixedRunNumbers::UnitOrder` (src/quirks.rs)
+    pub unit_mirror: Option<MirroredGlyph>,
+}
+
+/// The mirrored glyph that a bracket takes in place of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MirroredGlyph {
+    /// The glyph ID of the mirrored bracket in the bracket's face.
+    pub id: u32,
+    /// The character that the target writes for it (`MirroredBracketText`).
+    pub ch: char,
 }
 
 /// State of a punctuation glyph's compressible blank half after East Asian punctuation kerning.

@@ -677,6 +677,7 @@ fn paragraph_text(paragraph: &Paragraph) -> String {
             Content::PageCount => text.push_str("{NUMPAGES}"),
             Content::Date(field) => text.push_str(&field.stored),
             Content::DocProperty(field) => text.push_str(&field.stored),
+            Content::FileName(field) => text.push_str(&field.stored),
             Content::StyleRef(field) => text.push_str(&field.stored),
             Content::PageRef(field) => text.push_str(&field.stored),
             Content::NumberRef(field) => text.push_str(&field.stored),

@@ -240,6 +240,7 @@ fn length_of(content: &Content, counting: &Counting<'_>) -> usize {
         | Content::PageCount
         | Content::Date(_)
         | Content::DocProperty(_)
+        | Content::FileName(_)
         | Content::StyleRef(_)
         | Content::PageRef(_)
         | Content::NumberRef(_)

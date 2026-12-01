@@ -164,6 +164,7 @@ fn push_text(text: &mut String, content: &Content, field_text: &impl Fn(&Content
         | Content::PageCount
         | Content::Date(_)
         | Content::DocProperty(_)
+        | Content::FileName(_)
         | Content::StyleRef(_)
         | Content::PageRef(_)
         | Content::NumberRef(_)

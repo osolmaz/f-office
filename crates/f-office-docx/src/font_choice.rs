@@ -797,15 +797,27 @@ impl<'a> FontChoice<'a> {
             })
     }
 
-    /// The version of the target's own face of `family`, as Compatifont writes versions: of its
-    /// regular face, else of its first face.
-    fn target_version(&self, family: &str) -> Option<&str> {
+    /// The target's own face of `family`: its regular face, else its first face.
+    fn target_own_face(&self, family: &str) -> Option<&OwnFace> {
         let faces =
             || (self.environment.faces().iter()).filter(|face| own_matches_family(face, family));
         faces()
             .find(|face| own_matches_entry(face, family, "Regular"))
             .or_else(|| faces().next())
+    }
+
+    /// The version of the target's own face of `family`, as Compatifont writes versions: of its
+    /// regular face, else of its first face.
+    fn target_version(&self, family: &str) -> Option<&str> {
+        self.target_own_face(family)
             .map(|face| version_number(&face.version))
+    }
+
+    /// The `units_per_em` recorded for the target's own face of `family`, when its em grid
+    /// differs from standard 2048-upem stand-ins.
+    fn target_units_per_em(&self, family: &str) -> Option<u16> {
+        self.target_own_face(family)
+            .and_then(|face| face.units_per_em)
     }
 
     /// The line that Word gives `family` where the target's rule for stand-ins gives it one.
@@ -838,7 +850,9 @@ impl<'a> FontChoice<'a> {
     }
 
     /// The face that draws `family` in its place, of the first of the families `drawn_with`
-    /// that the database has, among the faces other than `not_loaded`.
+    /// that the database has, among the faces other than `not_loaded`. Bold and italic beyond the
+    /// chosen face's own style are synthetic, matching [`Self::chosen_own`] and
+    /// [`Self::draw_face_name`].
     fn draw_stand_in(
         &self,
         family: &str,
@@ -853,13 +867,19 @@ impl<'a> FontChoice<'a> {
                 .query_with(&other, bold, italic, accept)
                 .or_else(|| self.db.query_with(&other, false, false, accept))
         })?;
+        let info = self.db.info(font)?;
         let own = self.metrics(font)?;
-        // Word draws the missing font itself, whose bold and italic faces are not known here.
+        let mut metrics = self.line(family).map_or(own, |line| apply_line(line, own));
+        if let Some(target_em) = self.target_units_per_em(family)
+            && target_em != metrics.units_per_em
+        {
+            metrics.target_units_per_em = Some(target_em);
+        }
         Some(ChosenFace {
             font,
-            metrics: self.line(family).map_or(own, |line| apply_line(line, own)),
-            synthetic_bold: false,
-            synthetic_italic: false,
+            metrics,
+            synthetic_bold: bold && info.light(),
+            synthetic_italic: italic && !info.italic,
             stands_in: true,
         })
     }
@@ -994,6 +1014,7 @@ fn metrics_of(m: &f_office_fonts::FontMetrics) -> FaceMetrics {
         script_top,
         east_asian: m.os2.as_ref().is_some_and(|os2| os2.east_asian),
         average_width: m.os2.as_ref().map_or(0, |os2| os2.average_width),
+        target_units_per_em: None,
     }
 }
 

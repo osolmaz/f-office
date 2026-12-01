@@ -66,15 +66,24 @@ pub(super) enum FaceSlot {
     EastAsian,
 }
 
-/// The slot of the face that a character takes. With the East Asian hint, the punctuation that
-/// Latin and East Asian fonts share takes the East Asian face.
+/// The slot of the face that a character takes. Complex-script formatting (`w:cs`, `w:szCs`,
+/// `w:bCs`, `w:iCs`) applies only when the run carries `<w:rtl/>` or `<w:cs/>` (`all_complex`);
+/// complex-script characters in a run without either flag take the ASCII slot (`w:ascii`) and its
+/// normal size, bold, and italic. With the East Asian hint, the punctuation that Latin and East
+/// Asian fonts share takes the East Asian face.
 pub(super) fn face_slot(
     ch: char,
     small: bool,
     (all_complex, hint): (bool, Option<HintedSet>),
 ) -> FaceSlot {
-    if all_complex || complex_script(ch) {
+    if all_complex {
         FaceSlot::Complex
+    } else if complex_script(ch) {
+        if small {
+            FaceSlot::SmallAscii
+        } else {
+            FaceSlot::Ascii
+        }
     } else if takes_east_asian_face(ch, hint) {
         FaceSlot::EastAsian
     } else {

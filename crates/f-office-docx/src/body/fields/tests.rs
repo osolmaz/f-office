@@ -1,6 +1,9 @@
 //! Tests for field code argument and switch parsing across field readers.
 
-use super::{advance, number_ref, page_ref, picture_switch, property_name, style_ref};
+use super::{
+    advance, file_name_case, number_ref, page_ref, picture_switch, property_name, style_ref,
+};
+use crate::body::TextCase;
 use crate::numbering::ReferenceKind;
 use f_office_units::Length;
 
@@ -90,4 +93,44 @@ fn reads_the_moves_of_advance_right_and_left_in_any_case() {
     for (code, expected) in cases {
         assert_eq!(advance(code), expected, "{code}");
     }
+}
+
+#[test]
+fn reads_the_case_of_a_file_name_and_keeps_the_stored_result_with_the_path_or_another_switch() {
+    let cases = [
+        ("FILENAME", Some(TextCase::AsIs)),
+        ("filename", Some(TextCase::AsIs)),
+        (r"FILENAME \* MERGEFORMAT", Some(TextCase::AsIs)),
+        (r"FILENAME \* charformat", Some(TextCase::AsIs)),
+        (r"FILENAME \* Upper", Some(TextCase::Upper)),
+        (r"FILENAME \* LOWER \* MERGEFORMAT", Some(TextCase::Lower)),
+        (r"FILENAME \* FirstCap", Some(TextCase::FirstCap)),
+        (r"FILENAME \* caps", Some(TextCase::Caps)),
+        (r"FILENAME \p", None),
+        (r"FILENAME \P \* MERGEFORMAT", None),
+        (r"FILENAME \* roman", None),
+        (r"FILENAME \*", None),
+        ("FILENAME name", None),
+    ];
+    for (code, expected) in cases {
+        assert_eq!(file_name_case(code), expected, "{code}");
+    }
+}
+
+#[test]
+fn puts_a_text_in_the_case_of_each_format() {
+    let text = "my file 2b";
+    let cases = [
+        (TextCase::AsIs, "my file 2b"),
+        (TextCase::Upper, "MY FILE 2B"),
+        (TextCase::Lower, "my file 2b"),
+        (TextCase::FirstCap, "My file 2b"),
+        (TextCase::Caps, "My File 2b"),
+    ];
+    for (case, expected) in cases {
+        assert_eq!(case.apply(text), expected, "{case:?}");
+    }
+    // A word that starts with a digit keeps its letters.
+    assert_eq!(TextCase::Caps.apply("4ab cd"), "4ab Cd");
+    assert_eq!(TextCase::FirstCap.apply("  ab"), "  Ab");
 }

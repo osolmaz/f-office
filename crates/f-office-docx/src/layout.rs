@@ -94,6 +94,9 @@ pub struct Context<'a> {
     /// The local date and time that `DATE` and `TIME` fields show, or none for their stored
     /// results.
     pub now: Option<DateTime>,
+    /// The name of the document's file that `FILENAME` fields show, or none for their stored
+    /// results.
+    pub file_name: Option<&'a str>,
     /// The custom properties of the document, which `DOCPROPERTY` fields show.
     pub properties: std::sync::Arc<crate::properties::Properties>,
     /// The time zone of the machine, in minutes east of UTC, in which a target that writes a

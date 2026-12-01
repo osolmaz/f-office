@@ -361,6 +361,7 @@ fn a_reference_stand_in_needs_the_targets_family_style_and_version() {
         style: info.subfamily.clone(),
         version: info.version.clone().unwrap(),
         kerning: None,
+        units_per_em: None,
     }])
     .with_available(vec![FamilyName::from_static("Arial")]);
     let choice = FontChoice::new(&db, &environment, &with_line(HelveticaLine::TakesFaceLine));
@@ -385,6 +386,7 @@ fn names_a_face_only_when_it_is_the_targets_own() {
             style: style.to_owned(),
             version: version.to_owned(),
             kerning: None,
+            units_per_em: None,
         }])
     };
     let named = |environment: &FontEnvironment| {
@@ -422,6 +424,7 @@ fn takes_the_recorded_kerning_source_of_the_targets_file_over_its_own() {
             style: style.clone(),
             version: version.to_owned(),
             kerning,
+            units_per_em: None,
         }])
     };
     let source = |environment: &FontEnvironment| {
@@ -506,6 +509,7 @@ fn own_regular(family: &str, version: &str, kerning: Option<KerningSource>) -> F
         style: "Regular".to_owned(),
         version: version.to_owned(),
         kerning,
+        units_per_em: None,
     }])
 }
 
@@ -685,12 +689,14 @@ fn matches_typographic_family_faces_for_legacy_compatifont_targets() {
             style: "Display".to_owned(),
             version: "Version 2.01;O365".to_owned(),
             kerning: None,
+            units_per_em: None,
         },
         OwnFace {
             family: "Arial".to_owned(),
             style: "Narrow".to_owned(),
             version: "Version 2.40".to_owned(),
             kerning: None,
+            units_per_em: None,
         },
     ]);
     let choice = FontChoice::new(&db, &environment, &with_line(HelveticaLine::TwelveTenthsEm));
@@ -1564,10 +1570,18 @@ fn draws_a_missing_family_with_the_open_font_that_carries_its_layout() {
                 Some(*open),
                 "{asked}"
             );
-            // A face of the open font in the asked style draws it without a synthetic style.
+            // A face of the open font in the asked style draws it without a synthetic style;
+            // styles the open font does not ship synthesize bold/italic like the target face does.
+            let info = db.info(chosen.font).unwrap();
+            let synthetic = (chosen.synthetic_bold, chosen.synthetic_italic);
             if let Some(face) = styled_face(&db, open, (bold, italic)) {
-                let synthetic = (chosen.synthetic_bold, chosen.synthetic_italic);
                 assert_eq!((chosen.font, synthetic), (face, (false, false)), "{asked}");
+            } else {
+                assert_eq!(
+                    synthetic,
+                    (bold && info.light(), italic && !info.italic),
+                    "{asked}"
+                );
             }
         }
     }
@@ -1673,4 +1687,112 @@ fn reads_limit_gaps_from_caladea_math_cf() {
         "{gaps:?}"
     );
     assert_eq!(db.math_limit_gaps(query("Caladea CF").unwrap()), None);
+}
+
+#[test]
+fn synthesizes_missing_bold_and_italic_on_stand_in_faces() {
+    let mut db = FontDb::new();
+    // Single-weight family (Regular only, e.g. SimSun -> Noto Serif SC CF).
+    let single_reg = db
+        .add_font(with_names(CARLITO, "Single Stand-In", "Version 1.0"))
+        .unwrap()[0];
+    // Regular + Bold family with no Italic (e.g. Microsoft YaHei -> Noto Sans SC CF).
+    let two_reg = db
+        .add_font(with_names(CARLITO, "Two Weight Stand-In", "Version 1.0"))
+        .unwrap()[0];
+    let two_bold = db
+        .add_font(with_weight(
+            &with_names(CARLITO, "Two Weight Stand-In", "Version 1.0"),
+            700,
+        ))
+        .unwrap()[0];
+
+    let mut configuration = crate::Configuration::of(crate::Target::all().next().unwrap());
+    configuration
+        .fonts
+        .uses
+        .insert("Single Target".to_owned(), "Single Stand-In".to_owned());
+    configuration.fonts.uses.insert(
+        "Two Weight Target".to_owned(),
+        "Two Weight Stand-In".to_owned(),
+    );
+    let profile = Profile::resolve(&configuration, &crate::profile::Overrides::default()).unwrap();
+    let environment = FontEnvironment::default();
+    let choice = FontChoice::new(&db, &environment, &profile);
+
+    // Single-weight stand-in synthesizes both bold and italic beyond Regular; Regular+Bold
+    // stand-in uses real Bold without synthetic bold and synthesizes italic on both.
+    let cases = [
+        (("Single Target", false, false), (single_reg, false, false)),
+        (("Single Target", true, false), (single_reg, true, false)),
+        (("Single Target", false, true), (single_reg, false, true)),
+        (("Single Target", true, true), (single_reg, true, true)),
+        (("Two Weight Target", false, false), (two_reg, false, false)),
+        (("Two Weight Target", true, false), (two_bold, false, false)),
+        (("Two Weight Target", false, true), (two_reg, false, true)),
+        (("Two Weight Target", true, true), (two_bold, false, true)),
+    ];
+    for ((family, bold, italic), (font, synth_bold, synth_italic)) in cases {
+        let chosen = choice
+            .face(&FamilyName::from_static(family), bold, italic)
+            .unwrap();
+        assert_eq!(
+            (
+                chosen.font,
+                chosen.stands_in,
+                chosen.synthetic_bold,
+                chosen.synthetic_italic,
+            ),
+            (font, true, synth_bold, synth_italic),
+            "{family} bold={bold} italic={italic}"
+        );
+    }
+}
+
+#[test]
+fn carries_target_units_per_em_onto_stand_in_metrics_when_em_grids_differ() {
+    let mut db = FontDb::new();
+    // Carlito has 2048 units per em.
+    db.add_font(with_names(CARLITO, "SimSun Stand-In", "Version 1.0"))
+        .unwrap();
+    let mut configuration = crate::Configuration::of(crate::Target::all().next().unwrap());
+    configuration
+        .fonts
+        .uses
+        .insert("SimSun".to_owned(), "SimSun Stand-In".to_owned());
+    configuration
+        .fonts
+        .uses
+        .insert("YaHei".to_owned(), "SimSun Stand-In".to_owned());
+    let profile = Profile::resolve(&configuration, &crate::profile::Overrides::default()).unwrap();
+    let environment = FontEnvironment::new(vec![
+        OwnFace {
+            family: "SimSun".to_owned(),
+            style: "Regular".to_owned(),
+            version: "Version 5.24".to_owned(),
+            kerning: None,
+            units_per_em: Some(256),
+        },
+        OwnFace {
+            family: "YaHei".to_owned(),
+            style: "Regular".to_owned(),
+            version: "Version 6.26".to_owned(),
+            kerning: None,
+            units_per_em: Some(2048),
+        },
+    ]);
+    let choice = FontChoice::new(&db, &environment, &profile);
+
+    let simsun = choice
+        .face(&FamilyName::from_static("SimSun"), false, false)
+        .unwrap();
+    assert_eq!(simsun.metrics.units_per_em, 2048);
+    assert_eq!(simsun.metrics.target_units_per_em, Some(256));
+
+    // When the target face already uses the same 2048 em grid, target_units_per_em stays None.
+    let yahei = choice
+        .face(&FamilyName::from_static("YaHei"), false, false)
+        .unwrap();
+    assert_eq!(yahei.metrics.units_per_em, 2048);
+    assert_eq!(yahei.metrics.target_units_per_em, None);
 }

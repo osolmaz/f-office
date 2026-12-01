@@ -43,6 +43,7 @@ impl Fonts for StandIn {
                 script_top: 800,
                 east_asian: false,
                 average_width: 500,
+                target_units_per_em: None,
             },
             synthetic_bold: false,
             synthetic_italic: false,

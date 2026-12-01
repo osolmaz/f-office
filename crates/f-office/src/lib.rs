@@ -207,6 +207,11 @@ pub struct Options {
     /// printing. Without it, they show the results stored in the file, so that the same file
     /// always gives the same pages.
     pub now: Option<DateTime>,
+    /// The name of the document's file, such as `report.docx`, as Word opened it. A `FILENAME`
+    /// field of a header or footer shows it without its extension, as Word for Windows shows
+    /// the name of the file that it opened when it prints. Without it, such fields show the
+    /// results stored in the file, so that the same file always gives the same pages.
+    pub file_name: Option<String>,
     /// The configuration of the pages: the target and the setup of Word's machine, such as the
     /// resolution of the printer that Word lays out for ([`Configuration::of`]).
     pub configuration: Configuration,
@@ -227,6 +232,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             now: None,
+            file_name: None,
             configuration: Configuration::of(Target::default()),
             #[cfg(any(test, feature = "development"))]
             overrides: f_office_docx::profile::Overrides::default(),
@@ -251,6 +257,7 @@ impl Options {
     fn layout(&self) -> f_office_docx::Options {
         let mut layout = f_office_docx::Options::default();
         layout.now = self.now;
+        layout.file_name.clone_from(&self.file_name);
         layout.configuration = self.configuration.clone();
         #[cfg(any(test, feature = "development"))]
         {

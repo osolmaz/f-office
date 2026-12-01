@@ -376,12 +376,102 @@ const EMOJI_ABOVE_LATIN_1: [(char, char); 145] = [
     ('\u{1FAEF}', '\u{1FAFA}'),
 ];
 
-/// Whether `ch` is a non-Latin-1 character with the Unicode `Emoji` binary property.
-pub(crate) fn is_emoji_above_latin_1(ch: char) -> bool {
-    if ch < '\u{203C}' {
-        return false;
-    }
-    EMOJI_ABOVE_LATIN_1
+/// Sorted inclusive ranges of symbols and punctuation in `U+2000..=U+2BFF` that round-trip in
+/// at least one legacy Windows ANSI (`cp1250`–`cp1254`, `cp1257`, `cp1258`) or East Asian
+/// (`cp932`, `cp936`, `cp949`, `cp950`) code page.
+const WINDOWS_CODEPAGE_SYMBOLS: [(char, char); 87] = [
+    ('\u{2010}', '\u{2010}'),
+    ('\u{2013}', '\u{2016}'),
+    ('\u{2018}', '\u{201A}'),
+    ('\u{201C}', '\u{201E}'),
+    ('\u{2020}', '\u{2022}'),
+    ('\u{2025}', '\u{2027}'),
+    ('\u{2030}', '\u{2030}'),
+    ('\u{2032}', '\u{2033}'),
+    ('\u{2035}', '\u{2035}'),
+    ('\u{2039}', '\u{203B}'),
+    ('\u{2074}', '\u{2074}'),
+    ('\u{207F}', '\u{207F}'),
+    ('\u{2081}', '\u{2084}'),
+    ('\u{20AB}', '\u{20AC}'),
+    ('\u{2103}', '\u{2103}'),
+    ('\u{2105}', '\u{2105}'),
+    ('\u{2109}', '\u{2109}'),
+    ('\u{2113}', '\u{2113}'),
+    ('\u{2116}', '\u{2116}'),
+    ('\u{2121}', '\u{2122}'),
+    ('\u{2126}', '\u{2126}'),
+    ('\u{212B}', '\u{212B}'),
+    ('\u{2153}', '\u{2154}'),
+    ('\u{215B}', '\u{215E}'),
+    ('\u{2160}', '\u{216B}'),
+    ('\u{2170}', '\u{2179}'),
+    ('\u{2190}', '\u{2199}'),
+    ('\u{21D2}', '\u{21D2}'),
+    ('\u{21D4}', '\u{21D4}'),
+    ('\u{2200}', '\u{2200}'),
+    ('\u{2202}', '\u{2203}'),
+    ('\u{2207}', '\u{2208}'),
+    ('\u{220B}', '\u{220B}'),
+    ('\u{220F}', '\u{220F}'),
+    ('\u{2211}', '\u{2211}'),
+    ('\u{2215}', '\u{2215}'),
+    ('\u{221A}', '\u{221A}'),
+    ('\u{221D}', '\u{2220}'),
+    ('\u{2223}', '\u{2223}'),
+    ('\u{2225}', '\u{2225}'),
+    ('\u{2227}', '\u{222C}'),
+    ('\u{222E}', '\u{222E}'),
+    ('\u{2234}', '\u{2237}'),
+    ('\u{223C}', '\u{223D}'),
+    ('\u{2248}', '\u{2248}'),
+    ('\u{224C}', '\u{224C}'),
+    ('\u{2252}', '\u{2252}'),
+    ('\u{2260}', '\u{2261}'),
+    ('\u{2264}', '\u{2267}'),
+    ('\u{226A}', '\u{226B}'),
+    ('\u{226E}', '\u{226F}'),
+    ('\u{2282}', '\u{2283}'),
+    ('\u{2286}', '\u{2287}'),
+    ('\u{2295}', '\u{2295}'),
+    ('\u{2299}', '\u{2299}'),
+    ('\u{22A5}', '\u{22A5}'),
+    ('\u{22BF}', '\u{22BF}'),
+    ('\u{2312}', '\u{2312}'),
+    ('\u{2460}', '\u{24B5}'),
+    ('\u{24D0}', '\u{24E9}'),
+    ('\u{2500}', '\u{254B}'),
+    ('\u{2550}', '\u{2574}'),
+    ('\u{2581}', '\u{258F}'),
+    ('\u{2592}', '\u{2595}'),
+    ('\u{25A0}', '\u{25A1}'),
+    ('\u{25A3}', '\u{25A9}'),
+    ('\u{25B2}', '\u{25B3}'),
+    ('\u{25B6}', '\u{25B7}'),
+    ('\u{25BC}', '\u{25BD}'),
+    ('\u{25C0}', '\u{25C1}'),
+    ('\u{25C6}', '\u{25C8}'),
+    ('\u{25CB}', '\u{25CB}'),
+    ('\u{25CE}', '\u{25D1}'),
+    ('\u{25E2}', '\u{25E5}'),
+    ('\u{25EF}', '\u{25EF}'),
+    ('\u{2605}', '\u{2606}'),
+    ('\u{2609}', '\u{2609}'),
+    ('\u{260E}', '\u{260F}'),
+    ('\u{261C}', '\u{261C}'),
+    ('\u{261E}', '\u{261E}'),
+    ('\u{2640}', '\u{2640}'),
+    ('\u{2642}', '\u{2642}'),
+    ('\u{2660}', '\u{2661}'),
+    ('\u{2663}', '\u{2665}'),
+    ('\u{2667}', '\u{266A}'),
+    ('\u{266C}', '\u{266D}'),
+    ('\u{266F}', '\u{266F}'),
+];
+
+/// Whether `ch` lies in one of the sorted inclusive `(first, last)` ranges of `ranges`.
+fn in_ranges(ranges: &[(char, char)], ch: char) -> bool {
+    ranges
         .binary_search_by(|&(first, last)| {
             if ch < first {
                 std::cmp::Ordering::Greater
@@ -394,9 +484,25 @@ pub(crate) fn is_emoji_above_latin_1(ch: char) -> bool {
         .is_ok()
 }
 
+/// Whether `ch` is a non-Latin-1 character with the Unicode `Emoji` binary property.
+pub(crate) fn is_emoji_above_latin_1(ch: char) -> bool {
+    ch >= '\u{203C}' && in_ranges(&EMOJI_ABOVE_LATIN_1, ch)
+}
+
+/// Whether `ch` is a symbol or punctuation character in `U+2000..=U+2BFF` that does not
+/// round-trip in any legacy Windows ANSI or East Asian code page: at the start of a run whose
+/// resolved `w:eastAsia` font is not Word's default (`Times New Roman`), Word starts a separate
+/// text object for the leading `U+2000..=U+2BFF` prefix before returning to the remaining text.
+pub(crate) fn is_unmapped_symbol(ch: char) -> bool {
+    ('\u{2000}'..='\u{2BFF}').contains(&ch) && !in_ranges(&WINDOWS_CODEPAGE_SYMBOLS, ch)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CharacterClass, EMOJI_ABOVE_LATIN_1, in_code_page_1252, is_emoji_above_latin_1};
+    use super::{
+        CharacterClass, EMOJI_ABOVE_LATIN_1, WINDOWS_CODEPAGE_SYMBOLS, in_code_page_1252,
+        is_emoji_above_latin_1, is_unmapped_symbol,
+    };
 
     const CLASSES: [CharacterClass; 6] = [
         CharacterClass::FullWidthCell,
@@ -415,6 +521,35 @@ mod tests {
         }
         for pair in EMOJI_ABOVE_LATIN_1.windows(2) {
             assert!(pair[0].1 < pair[1].0, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn windows_codepage_symbol_ranges_are_sorted_without_overlap() {
+        for &(first, last) in &WINDOWS_CODEPAGE_SYMBOLS {
+            assert!(first <= last);
+            assert!(('\u{2000}'..='\u{2BFF}').contains(&first));
+            assert!(('\u{2000}'..='\u{2BFF}').contains(&last));
+        }
+        for pair in WINDOWS_CODEPAGE_SYMBOLS.windows(2) {
+            assert!(pair[0].1 < pair[1].0, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn tells_unmapped_symbols() {
+        for ch in [
+            '\u{2002}', '\u{202F}', '\u{2206}', '\u{2212}', '\u{2219}', '\u{2580}', '\u{2591}',
+            '\u{25AC}', '\u{25BA}', '\u{25C4}', '\u{25CA}', '\u{25E6}', '\u{263B}', '\u{263C}',
+            '\u{266B}',
+        ] {
+            assert!(is_unmapped_symbol(ch), "U+{:04X}", u32::from(ch));
+        }
+        for ch in [
+            'a', '\u{00B5}', '\u{0192}', '\u{2022}', '\u{2039}', '\u{2202}', '\u{2211}',
+            '\u{2215}', '\u{2248}', '\u{2588}', '\u{25A0}', '\u{25B2}', '\u{25CF}', '\u{266A}',
+        ] {
+            assert!(!is_unmapped_symbol(ch), "U+{:04X}", u32::from(ch));
         }
     }
 

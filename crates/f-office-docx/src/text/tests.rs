@@ -90,6 +90,7 @@ impl crate::Fonts for Joining {
                 script_top: 800,
                 east_asian: false,
                 average_width: 500,
+                target_units_per_em: None,
             },
             synthetic_bold: bold,
             synthetic_italic: false,
@@ -322,6 +323,62 @@ fn writes_the_character_of_the_file_for_a_mirrored_bracket_when_the_quirk_says_s
 }
 
 #[test]
+fn gives_unit_brackets_a_mirrored_glyph_by_the_east_asian_font() {
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    // For each bracket of the run, its mirrored glyph as the glyph ID of the other bracket
+    // with the character written for it, or none.
+    let mirrors = |east_asian: Option<&str>, rtl, text: &str| {
+        let props = RunProps {
+            rtl,
+            font_east_asia: east_asian
+                .map(|name| Box::new(crate::props::FontRef::Name(name.into()))),
+            ..RunProps::default()
+        };
+        let mut shaper = super::Shaper::new(
+            &Joining,
+            &theme,
+            &table,
+            &super::ShaperSettings::base_with(|p| p.with_variant(MirroredBracketText::AsInFile)),
+        );
+        let mut glyphs = Vec::new();
+        shaper.measure(&props, text, &mut glyphs);
+        let id_of = |ch| glyphs.iter().find(|g| g.ch == ch).map(|g| g.id);
+        glyphs
+            .iter()
+            .filter(|g| matches!(g.ch, '(' | ')'))
+            .map(|g| {
+                g.unit_mirror.map(|m| {
+                    let other = if g.ch == '(' { ')' } else { '(' };
+                    (m.ch, Some(m.id) == id_of(other))
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let mirrored = [Some(('(', true)), Some((')', true))];
+    let none = [None, None];
+    // No East Asian font at any level, or Times New Roman: the mirrored glyph, written as the
+    // bracket of the file.
+    assert_eq!(mirrors(None, None, "\u{0628} (7)"), mirrored);
+    assert_eq!(
+        mirrors(Some("Times New Roman"), None, "\u{0628} (7)"),
+        mirrored
+    );
+    assert_eq!(
+        mirrors(Some("times new roman"), None, "(7) \u{05D0}"),
+        mirrored
+    );
+    // Another East Asian font, a missing one too: none.
+    assert_eq!(mirrors(Some("Arial"), None, "\u{0628} (7)"), none);
+    assert_eq!(mirrors(Some("Missing Face"), None, "\u{0628} (7)"), none);
+    // A run without a right-to-left letter, and a run with `w:rtl`: none.
+    assert_eq!(mirrors(None, None, "a (7)"), none);
+    assert_eq!(mirrors(None, Some(true), "\u{0628} (7)"), none);
+}
+
+#[test]
 fn takes_the_direction_of_a_computed_page_number_from_the_reader_of_fields() {
     let (theme, table) = (
         crate::styles::Theme::default(),
@@ -483,8 +540,9 @@ fn arabic_space_and_punctuation_stay_in_the_arabic_stretch_when_sharing_its_face
     assert_eq!(punct[1], ('و', u32::from('و'), 16, false, (-4, 0)));
     assert_eq!(punct[2], ('.', u32::from('.'), 20, false, (0, 0)));
 
-    // When `rtl` is unset and ASCII vs complex script use different fonts, spaces keep their
-    // own ASCII face and do not merge into the Arabic stretch.
+    // When `rtl` and `cs` are unset, Arabic characters take the ASCII slot rather than `w:cs`, so
+    // the entire Arabic phrase stays in the ASCII face; when `rtl` is set, the whole run takes
+    // the complex-script face.
     let diff_fonts = Only(&["Latin", "Complex"]);
     let props = RunProps {
         font_ascii: Some(crate::props::FontRef::Name("Latin".into())),
@@ -505,7 +563,20 @@ fn arabic_space_and_punctuation_stay_in_the_arabic_stretch_when_sharing_its_face
             .iter()
             .map(|g| shaper.faces[g.face.0].font.index())
             .collect::<Vec<_>>(),
-        [1, 1, 0, 1, 1, 1]
+        [0, 0, 0, 0, 0, 0]
+    );
+    let rtl_props = RunProps {
+        rtl: Some(true),
+        ..props
+    };
+    let mut rtl_mixed = Vec::new();
+    shaper.measure(&rtl_props, "أو الم", &mut rtl_mixed);
+    assert_eq!(
+        rtl_mixed
+            .iter()
+            .map(|g| shaper.faces[g.face.0].font.index())
+            .collect::<Vec<_>>(),
+        [1, 1, 1, 1, 1, 1]
     );
 }
 
@@ -672,9 +743,9 @@ fn draws_complex_script_characters_with_the_complex_script_font() {
             .map(|g| shaper.faces[g.face.0].font.index())
             .collect::<Vec<_>>()
     };
-    // Hebrew and Arabic letters take the complex script font, Latin letters and spaces
-    // their own.
-    assert_eq!(fonts_of(&props, "a \u{05D0}\u{0628}"), [0, 0, 1, 1]);
+    // Without `w:rtl` or `w:cs`, Hebrew and Arabic letters take the ASCII font rather than
+    // `w:cs`, matching Word's complex-script slot rules.
+    assert_eq!(fonts_of(&props, "a \u{05D0}\u{0628}"), [0, 0, 0, 0]);
     // Chinese, Japanese and Korean characters take the East Asian font, and without one
     // the run's other font.
     let east_asian = RunProps {
@@ -686,12 +757,17 @@ fn draws_complex_script_characters_with_the_complex_script_font() {
         [0, 1, 1, 1]
     );
     assert_eq!(fonts_of(&props, "a\u{4E2D}"), [0, 0]);
-    // In a right-to-left run, every character takes it.
-    let rtl = RunProps {
+    // In a complex-script (`w:cs`) or right-to-left (`w:rtl`) run, every character takes `w:cs`.
+    let cs = RunProps {
         complex: Some(true),
         ..props.clone()
     };
-    assert_eq!(fonts_of(&rtl, "a \u{05D0}"), [1, 1, 1]);
+    assert_eq!(fonts_of(&cs, "a \u{05D0}"), [1, 1, 1]);
+    let rtl = RunProps {
+        rtl: Some(true),
+        ..props
+    };
+    assert_eq!(fonts_of(&rtl, "a \u{05D0}\u{0628}"), [1, 1, 1, 1]);
 }
 
 /// [`Only`] fonts in which the first font has no glyphs for East Asian characters.
@@ -951,15 +1027,20 @@ fn draws_complex_script_text_of_a_missing_font_with_the_font_of_the_quirk() {
     let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
     let table = crate::styles::FontTable::read(&doc, doc.root().unwrap());
     let drawn = |quirk: MissingComplexFont, complex: &str| {
-        let props = RunProps {
+        let latin = RunProps {
             font_ascii: Some(FontRef::Name("Latin".into())),
             font_cs: Some(Box::new(FontRef::Name(complex.into()))),
             ..RunProps::default()
         };
+        let rtl = RunProps {
+            rtl: Some(true),
+            ..latin.clone()
+        };
         let settings = super::ShaperSettings::base_with(|p| p.with_variant(quirk));
         let mut shaper = super::Shaper::new(&fonts, &theme, &table, &settings);
         let mut glyphs = Vec::new();
-        shaper.measure(&props, "a \u{05D0}", &mut glyphs);
+        shaper.measure(&latin, "a", &mut glyphs);
+        shaper.measure(&rtl, "\u{05D0}", &mut glyphs);
         let faces: Vec<u32> = glyphs
             .iter()
             .map(|g| shaper.faces[g.face.0].font.index())
@@ -3966,7 +4047,9 @@ fn gives_each_character_the_face_slot_of_its_script_and_size() {
         ('\u{00E9}', false, plain, FaceSlot::Other),
         ('a', true, plain, FaceSlot::SmallAscii),
         ('\u{00E9}', true, plain, FaceSlot::SmallOther),
-        ('\u{0628}', false, plain, FaceSlot::Complex),
+        ('\u{0628}', false, plain, FaceSlot::Ascii),
+        ('\u{0628}', true, plain, FaceSlot::SmallAscii),
+        ('\u{0628}', false, (true, None), FaceSlot::Complex),
         ('a', true, (true, None), FaceSlot::Complex),
         ('\u{4E2D}', true, plain, FaceSlot::EastAsian),
         ('\u{2019}', false, plain, FaceSlot::Other),
@@ -5047,4 +5130,98 @@ fn draws_text_reflection_and_expands_descent_when_text_shadows_scale() {
     assert!(drawn.pivot > Length::ZERO && drawn.blur > Length::ZERO);
     assert_eq!(scaled_face.shadow_room.above, Length::ZERO);
     assert!(scaled_face.shadow_room.below > Length::ZERO);
+}
+
+#[test]
+fn east_asian_stand_in_rounds_line_room_whole_line_and_bold_unit_on_target_em_grid() {
+    use crate::quirks::{LineHeight, SyntheticBoldWidth};
+    use crate::text::decisions::{ShaperSettings, SingleLine};
+
+    let size = Length::from_points(11).unwrap();
+    let single = SingleLine::of(LineHeight::TakesHheaLine);
+    let make_face = |metrics: crate::FaceMetrics| super::Face {
+        font: f_office_fonts::FontId::from_index(0),
+        metrics,
+        size,
+        line_size: size,
+        single_line: single,
+        color: f_office_paint::Rgb::BLACK,
+        lines: super::RunLines::default(),
+        background: None,
+        rise: Length::ZERO,
+        raised: Length::ZERO,
+        math: super::MathFace::default(),
+        outline: None,
+        text_fill: super::DrawnTextFill::Solid,
+        effect: false,
+        shadow_room: super::ShadowRoom::default(),
+        shadow: None,
+        glow: None,
+        reflection: None,
+        relief: None,
+        kerned: false,
+        east_asian_script: None,
+        ligatures: false,
+        standing: super::Standing {
+            synthetic_bold: true,
+            synthetic_italic: false,
+            font: true,
+        },
+        scale: None,
+        border: super::RunBorder::default(),
+    };
+
+    for (target_em, ascent, descent, scale) in [
+        (256_u16, 224_u16, 32_u16, 8_u16),
+        (1024_u16, 896_u16, 128_u16, 2_u16),
+    ] {
+        let asc_i = i16::try_from(ascent).unwrap();
+        let desc_i = i16::try_from(descent).unwrap();
+        let scale_i = i16::try_from(scale).unwrap();
+        let native = make_face(crate::FaceMetrics {
+            units_per_em: target_em,
+            hhea_ascender: asc_i,
+            hhea_descender: -desc_i,
+            descent,
+            line_top: ascent,
+            script_top: ascent,
+            east_asian: true,
+            ..crate::FaceMetrics::default()
+        });
+        let stand_in = make_face(crate::FaceMetrics {
+            units_per_em: 2048,
+            hhea_ascender: asc_i * scale_i,
+            hhea_descender: -desc_i * scale_i,
+            descent: descent * scale,
+            line_top: ascent * scale,
+            script_top: ascent * scale,
+            east_asian: true,
+            target_units_per_em: Some(target_em),
+            ..crate::FaceMetrics::default()
+        });
+
+        assert_eq!(
+            stand_in.line_height(),
+            native.line_height(),
+            "upem={target_em}"
+        );
+        assert_eq!(stand_in.descent(), native.descent(), "upem={target_em}");
+        assert_eq!(stand_in.whole_line(), None, "upem={target_em}");
+        assert_eq!(native.whole_line(), None, "upem={target_em}");
+
+        let settings = ShaperSettings::of(
+            &crate::Settings::default(),
+            &crate::profile::Profile::base()
+                .with_variant(SyntheticBoldWidth::CountsAFontUnit)
+                .quirks(),
+            crate::grid::Device::per_inch(600).unwrap().dot_size(),
+        );
+        assert_eq!(
+            settings.bold_counted_unit(
+                size.units(),
+                i64::from(stand_in.metrics.layout_units_per_em())
+            ),
+            Some((size.units(), i64::from(target_em)))
+        );
+    }
 }
