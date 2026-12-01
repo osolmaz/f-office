@@ -22,6 +22,7 @@ import {
   urlFontMode,
   type DocsEvents,
   type FOfficeDocsElement,
+  type FidelityReport,
   type FontMode,
   type FontSource,
   type LocalFont,
@@ -66,6 +67,7 @@ type Shown = {
   pageCount: number;
   layoutComplete: boolean;
   progress: OpenProgress | null;
+  fidelity: FidelityReport | null;
 };
 
 const NOTHING_SHOWN: Shown = {
@@ -77,6 +79,7 @@ const NOTHING_SHOWN: Shown = {
   pageCount: 0,
   layoutComplete: true,
   progress: null,
+  fidelity: null,
 };
 
 function zoomValue(view: View): string {
@@ -129,6 +132,10 @@ export type DocsContextValue = {
   readonly setTarget: (id: string) => void;
   readonly dialog: ShownDialog | null;
   readonly closeDialog: () => void;
+  readonly fidelityOpen: boolean;
+  readonly setFidelityOpen: (open: boolean) => void;
+  readonly fidelityBannerDismissed: boolean;
+  readonly dismissFidelityBanner: () => void;
 };
 
 /** Internal wiring shared between {@link DocsProvider} and {@link DocsCanvas}. */
@@ -205,6 +212,13 @@ export function DocsProvider({
   const [shown, setShown] = useState<Shown>(NOTHING_SHOWN);
   const [menu, setMenu] = useState<MenuRequest | null>(null);
   const [mountId, setMountId] = useState(0);
+  const [fidelityOpenState, setFidelityOpenState] = useState<{
+    scope: string;
+    open: boolean;
+  }>({ scope: "", open: false });
+  const [dismissedBannerScope, setDismissedBannerScope] = useState<
+    string | null
+  >(null);
 
   const [theme, setTheme] = useDocsTheme({
     controlledTheme,
@@ -313,6 +327,11 @@ export function DocsProvider({
     event.preventDefault();
     setMenu((event as CustomEvent<DocsEvents["menu"]>).detail);
   });
+  const onFidelityChange = useEffectEvent((event: Event) => {
+    const fidelity = (event as CustomEvent<DocsEvents["fidelitychange"]>)
+      .detail;
+    setShown((before) => ({ ...before, fidelity }));
+  });
 
   const attachElement = useCallback((node: FOfficeDocsElement | null) => {
     elementRef.current = node;
@@ -335,6 +354,7 @@ export function DocsProvider({
     el.addEventListener("outlinechange", onOutlineChange);
     el.addEventListener("selectionchange", onSelectionChange);
     el.addEventListener("menu", onMenuEvent);
+    el.addEventListener("fidelitychange", onFidelityChange);
     return () => {
       el.removeEventListener("viewchange", onViewChange);
       el.removeEventListener("open", onOpenEvent);
@@ -345,8 +365,16 @@ export function DocsProvider({
       el.removeEventListener("outlinechange", onOutlineChange);
       el.removeEventListener("selectionchange", onSelectionChange);
       el.removeEventListener("menu", onMenuEvent);
+      el.removeEventListener("fidelitychange", onFidelityChange);
     };
   }, [mountId]);
+
+  const fidelityScope = `${String(generation)}:${target}:${fonts}:${file?.name ?? ""}`;
+  const fidelityOpen =
+    file !== null &&
+    fidelityOpenState.scope === fidelityScope &&
+    fidelityOpenState.open;
+  const fidelityBannerDismissed = dismissedBannerScope === fidelityScope;
 
   useEffect(() => {
     const el = elementRef.current;
@@ -413,6 +441,17 @@ export function DocsProvider({
     setDialog(null);
   }, []);
 
+  const setFidelityOpen = useCallback(
+    (open: boolean) => {
+      setFidelityOpenState({ scope: fidelityScope, open });
+    },
+    [fidelityScope],
+  );
+
+  const dismissFidelityBanner = useCallback(() => {
+    setDismissedBannerScope(fidelityScope);
+  }, [fidelityScope]);
+
   const calls = useMemo<ChromeCalls>(
     () => ({
       run,
@@ -457,6 +496,7 @@ export function DocsProvider({
   const state = useMemo<ChromeState>(
     () => ({
       ...shown,
+      fidelity: file ? shown.fidelity : null,
       name: file?.name ?? null,
       note,
       theme,
@@ -477,6 +517,10 @@ export function DocsProvider({
         setTarget,
         dialog,
         closeDialog,
+        fidelityOpen,
+        setFidelityOpen,
+        fidelityBannerDismissed,
+        dismissFidelityBanner,
       },
       internal: {
         file,
@@ -495,6 +539,10 @@ export function DocsProvider({
       setTarget,
       dialog,
       closeDialog,
+      fidelityOpen,
+      setFidelityOpen,
+      fidelityBannerDismissed,
+      dismissFidelityBanner,
       file,
       dragging,
       generation,

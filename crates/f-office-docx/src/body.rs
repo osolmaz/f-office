@@ -1466,7 +1466,7 @@ fn keep_section_ends(
         let Some(Block::Paragraph(paragraph)) = last else {
             continue;
         };
-        if next.start != SectionStart::Continuous {
+        if next.start != SectionStart::Continuous || !part.section.same_page_size(&next.section) {
             if is_empty_paragraph(paragraph) {
                 paragraph.props.page_break_before = Some(false);
                 paragraph.props.section_end = Some(true);

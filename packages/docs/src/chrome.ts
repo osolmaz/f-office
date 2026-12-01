@@ -38,8 +38,14 @@ export { linkOfElement, pageLinkElement } from "./viewer/page-links.js";
 export { printTarget } from "./viewer/print.js";
 export {
   viewSchema,
+  type FidelityLevel,
+  type FidelityReport,
+  type FontMatchKind,
+  type FontStatus,
   type Link,
   type MenuRequest,
+  type MissingGlyphGroup,
+  type Omission,
   type OpenProgress,
   type OpenProgressStage,
   type View,

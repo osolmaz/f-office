@@ -2,6 +2,7 @@ import { ListIcon, MonitorIcon, MoonIcon, SunIcon } from "lucide-react";
 import mark from "./assets/mark.svg";
 import { zoomOptions } from "./chrome.js";
 import { useDocs } from "./docs-provider.js";
+import { DocsFidelityPill } from "./fidelity.js";
 import { DocsMenuBar } from "./menus.js";
 import { nextTheme, THEME_NAMES, type Theme } from "./theme.js";
 import { cn } from "./ui/utils.js";
@@ -47,7 +48,7 @@ export function DocsOutlineButton({ className }: { className?: string }) {
   );
 }
 
-/** Document title heading + {@link DocsMenuBar}, bound to {@link useDocs}. */
+/** Document title heading + {@link DocsFidelityPill} + {@link DocsMenuBar}, bound to {@link useDocs}. */
 export function DocsTitle({
   fallback = "F-Office Docs",
   className,
@@ -58,7 +59,10 @@ export function DocsTitle({
   const { state } = useDocs();
   return (
     <div className={cn("min-w-0 flex-1", className)}>
-      <h1 className="truncate text-lg leading-6">{state.name ?? fallback}</h1>
+      <div className="flex min-w-0 items-center gap-2">
+        <h1 className="truncate text-lg leading-6">{state.name ?? fallback}</h1>
+        <DocsFidelityPill />
+      </div>
       <DocsMenuBar />
     </div>
   );

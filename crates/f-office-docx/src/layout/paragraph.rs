@@ -1235,13 +1235,18 @@ impl Layout<'_> {
     fn paragraph(&mut self, paragraph: &Paragraph, resolved: &Resolved, group: &Group) {
         let mut props = resolved.props.clone();
         // A table cell's lines follow the line grid only when the document sets
-        // `w:adjustLineHeightInTable`.
+        // `w:adjustLineHeightInTable`. A zero at-least spacing (`w:line="0"
+        // w:lineRule="atLeast"`) leaves the paragraph off the document line grid.
         let cell_grid =
             self.table_number == 0 || self.settings.cell_grid == crate::styles::CellGrid::Follows;
+        let line_grid = !matches!(
+            props.line,
+            Some(crate::props::LineSpacing::AtLeast(min)) if min <= Length::ZERO
+        );
         self.grid_pitch = self
             .section
             .line_pitch
-            .filter(|_| props.flags().snap_to_grid && cell_grid);
+            .filter(|_| props.flags().snap_to_grid && cell_grid && line_grid);
         let cell_before = self.drops_leading_break_space().then_some(&mut props);
         let (lines, mark_face, features) = self.prepare_with(paragraph, resolved, cell_before);
         // A drawing placed down from its paragraph whose anchor stands on a later page than

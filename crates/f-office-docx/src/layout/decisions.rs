@@ -1415,21 +1415,76 @@ pub(in crate::layout) fn text_box_section(
     section
 }
 
-/// The offset below its top of the baseline of a line of SmartArt text of automatic spacing below
-/// single spacing, whose height is `height`, whose text has the descent `descent`, and whose
-/// spacing puts its baseline `baseline` below its top, as in Word's own text: under
-/// `SmartArtLowSpacing::ScaledAscent` that baseline, and under `SmartArtLowSpacing::FullDescent`
-/// the height less the full descent.
-pub(in crate::layout) fn smartart_low_baseline(
-    quirks: &Quirks,
-    (height, descent): (Length, Length),
-    baseline: Length,
-) -> Length {
-    match quirks.smartart_low_spacing {
-        // quirk: SmartArtLowSpacing::ScaledAscent (src/quirks.rs)
-        SmartArtLowSpacing::ScaledAscent => baseline,
-        // quirk: SmartArtLowSpacing::FullDescent (src/quirks.rs)
-        SmartArtLowSpacing::FullDescent => height - descent,
+/// How a target lays out SmartArt shape text (`dsp:txBody`) with automatic line spacing below or
+/// above single spacing.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::layout) struct SmartArtSpacing {
+    full_descent: bool,
+}
+
+impl SmartArtSpacing {
+    /// Reads the target's SmartArt line-spacing rule from `quirks`.
+    pub(in crate::layout) fn of(quirks: &Quirks) -> Self {
+        let full_descent = match quirks.smartart_low_spacing {
+            // quirk: SmartArtLowSpacing::ScaledAscent (src/quirks.rs)
+            SmartArtLowSpacing::ScaledAscent => false,
+            // quirk: SmartArtLowSpacing::FullDescent (src/quirks.rs)
+            SmartArtLowSpacing::FullDescent => true,
+        };
+        Self { full_descent }
+    }
+
+    /// The baseline offset below its top of a SmartArt line with automatic spacing below single
+    /// spacing: `height - descent` under `FullDescent`, or `baseline` under `ScaledAscent`.
+    pub(in crate::layout) fn low_baseline(
+        self,
+        (height, descent): (Length, Length),
+        baseline: Length,
+    ) -> Length {
+        if self.full_descent {
+            height - descent
+        } else {
+            baseline
+        }
+    }
+
+    /// The baseline offset below its top of a SmartArt line with automatic spacing above single
+    /// spacing under `FullDescent`:
+    /// `min(ascent, part/whole * single) + part/whole * (height - single)` for
+    /// [`params::SMARTART_TALL_BASELINE_SHARE`], or `None` under `ScaledAscent`.
+    pub(in crate::layout) fn tall_baseline(
+        self,
+        (ascent, descent, height): (Length, Length, Length),
+    ) -> Option<Length> {
+        if !self.full_descent {
+            return None;
+        }
+        let (part, whole) = params::SMARTART_TALL_BASELINE_SHARE;
+        let single = ascent + descent;
+        let base = ascent.min(Length::from_units(single.units() * part / whole));
+        let extra = Length::from_units((height - single).units() * part / whole);
+        Some(base + extra)
+    }
+
+    /// Where a SmartArt shape's text ends: at the bottom of its last line's text
+    /// (`top + unrounded_baseline + descent`) when that line has automatic spacing above single
+    /// spacing under `FullDescent`, or `fallback` otherwise.
+    pub(in crate::layout) fn text_end(
+        self,
+        last: Option<&super::PlacedLine>,
+        fallback: Length,
+    ) -> Length {
+        if self.full_descent
+            && let Some(last) = last
+            && matches!(
+                last.spacing,
+                crate::props::LineSpacing::Auto(n) if n > f_office_units::scale::LINE
+            )
+        {
+            last.top + last.unrounded_baseline + last.descent
+        } else {
+            fallback
+        }
     }
 }
 

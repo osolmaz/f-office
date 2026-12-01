@@ -392,15 +392,11 @@ impl Layout<'_> {
         let excess = self.object_excess(line, rule, ascent, descent);
         let box_parts = (ascent, descent, rise);
         let (mut height, mut baseline) = line_box(&self.device, box_parts, rule, (excess, spaced));
-        // A line of SmartArt text below single spacing places its baseline by the target's
-        // SmartArt rule.
-        if self.smartart_text()
-            && excess <= Length::ZERO
-            && matches!(rule, LineSpacing::Auto(n) if n < LINE)
-        {
-            baseline =
-                decisions::smartart_low_baseline(&self.context.quirks, (height, descent), baseline);
-        }
+        // A line of SmartArt text with automatic spacing below or above single spacing places its
+        // baseline by SmartArt's rule rather than Word's body-paragraph rule.
+        let (smartart_base, smartart_tall) =
+            self.smartart_baseline(rule, (ascent, descent, height, excess), baseline);
+        baseline = smartart_base;
         // A line of automatic spacing at or above single spacing whose faces are of 2,048 units
         // per em takes its height in whole 1/4096 pt, and the rest past its half-EMUs goes
         // down the page with it ([`Layout::whole_box`]).
@@ -447,7 +443,7 @@ impl Layout<'_> {
             line,
             rule,
             (ascent, descent, excess, drop, spaced),
-            (baseline, depth, mark.1),
+            (baseline, depth, mark.1, smartart_tall),
         );
         LineBox {
             ascent,
@@ -492,9 +488,37 @@ impl Layout<'_> {
         (excess, spaced): (Length, bool),
         (height, baseline): (Length, Length),
     ) -> (Length, Length, Option<Rounding>) {
-        let (LineSpacing::Auto(n), Some(pitch)) = (rule, self.grid_pitch) else {
+        let Some(pitch) = self.grid_pitch else {
             return (height, baseline, None);
         };
+        match rule {
+            LineSpacing::Auto(n) => self.on_grid_auto(
+                n,
+                pitch,
+                (ascent, descent),
+                (excess, spaced),
+                (height, baseline),
+            ),
+            LineSpacing::AtLeast(min) => self.on_grid_at_least(
+                min,
+                pitch,
+                (ascent, descent),
+                (excess, spaced),
+                (height, baseline),
+            ),
+            LineSpacing::Exact(_) => (height, baseline, None),
+        }
+    }
+
+    /// Places a line of automatic spacing `n` on a document line grid of `pitch`.
+    fn on_grid_auto(
+        &self,
+        n: i64,
+        pitch: Length,
+        (ascent, descent): (Length, Length),
+        (excess, spaced): (Length, bool),
+        (height, baseline): (Length, Length),
+    ) -> (Length, Length, Option<Rounding>) {
         // The count of whole pitches that a length fills, rounded up.
         let steps = |length: Length| (length.units() + pitch.units() - 1) / pitch.units();
         let rounded = (n == LINE && excess <= Length::ZERO)
@@ -531,6 +555,41 @@ impl Layout<'_> {
         }
     }
 
+    /// Places a line of at-least spacing `min` on a document line grid of `pitch`: Word pads the
+    /// line's natural single height to whole grid steps `grown` (centering the single line inside
+    /// `grown`), then enforces `min`, putting any extra `min - grown` above the grid-padded line.
+    fn on_grid_at_least(
+        &self,
+        min: Length,
+        pitch: Length,
+        (ascent, descent): (Length, Length),
+        (excess, spaced): (Length, bool),
+        (height, baseline): (Length, Length),
+    ) -> (Length, Length, Option<Rounding>) {
+        let text = ascent + descent;
+        let natural = if excess <= Length::ZERO && min > text && height == min {
+            (
+                text,
+                text_baseline(&self.device, (ascent, descent), LINE, spaced),
+            )
+        } else {
+            (height, baseline)
+        };
+        let (grown, grid_base, grid_ties) =
+            self.on_grid_auto(LINE, pitch, (ascent, descent), (excess, spaced), natural);
+        if min <= grown {
+            return (grown, grid_base, grid_ties);
+        }
+        if let Some(ties) = grid_ties {
+            let grown_dots = self.device.dots(self.device.count(grown, ties));
+            let grid_descent = grown_dots - grid_base;
+            (min, self.device.snap(min) - grid_descent, None)
+        } else {
+            let grid_descent = grown - grid_base;
+            (min, min - grid_descent, None)
+        }
+    }
+
     /// The kind of a line of the spacing `rule` that the page places up from its bottom
     /// ([`FromBottom::of`]), with an object `excess` taller than its single line `text`: a line
     /// of exact height that ends its paragraph outside table cells with the space after
@@ -543,6 +602,7 @@ impl Layout<'_> {
         spaced: bool,
     ) -> FromBottom {
         match FromBottom::of(rule, excess, text) {
+            FromBottom::AtLeast if self.grid_pitch.is_some() => FromBottom::No,
             FromBottom::Exact if spaced && self.column.cell.is_none() => self
                 .device
                 .spaced_exact_bottom(FromBottom::ExactSpaced)
@@ -1307,17 +1367,18 @@ impl Layout<'_> {
         line: &Line,
         rule: LineSpacing,
         (ascent, descent, excess, drop, spaced): (Length, Length, Length, Length, bool),
-        (baseline, depth, last): (Length, Length, bool),
+        (baseline, depth, last, smartart_tall): (Length, Length, bool, bool),
     ) -> (bool, bool, Length, bool) {
         let text = ascent + descent;
         let single = !spaced
             && excess <= Length::ZERO
             && match rule {
                 LineSpacing::Auto(n) => n == LINE && self.grid_pitch.is_none(),
-                LineSpacing::AtLeast(h) => h <= text + drop,
+                LineSpacing::AtLeast(h) => h <= text + drop && self.grid_pitch.is_none(),
                 LineSpacing::Exact(_) => false,
             };
-        let multiple = excess <= Length::ZERO
+        let multiple = !smartart_tall
+            && excess <= Length::ZERO
             && self.grid_pitch.is_none()
             && matches!(rule, LineSpacing::Auto(n) if n != LINE);
         let end_drop = if matches!(rule, LineSpacing::AtLeast(_)) {
@@ -1337,10 +1398,37 @@ impl Layout<'_> {
             baseline,
             (depth, Length::ZERO),
         ) + self.foot_border_room(last);
-        let hold_after = spaced
+        let hold_after = !smartart_tall
+            && spaced
             && excess <= Length::ZERO
             && (drop <= Length::ZERO || !matches!(rule, LineSpacing::AtLeast(_)));
         (single, multiple, text_bottom, hold_after)
+    }
+
+    /// The baseline offset for a SmartArt line whose automatic spacing is below or above single
+    /// spacing, and whether the tall-spacing rule applied.
+    fn smartart_baseline(
+        &self,
+        rule: LineSpacing,
+        (ascent, descent, height, excess): (Length, Length, Length, Length),
+        baseline: Length,
+    ) -> (Length, bool) {
+        if !self.smartart_text() || excess > Length::ZERO {
+            return (baseline, false);
+        }
+        let spacing = decisions::SmartArtSpacing::of(&self.context.quirks);
+        match rule {
+            LineSpacing::Auto(n) if n < LINE => {
+                (spacing.low_baseline((height, descent), baseline), false)
+            }
+            LineSpacing::Auto(n) if n > LINE => {
+                match spacing.tall_baseline((ascent, descent, height)) {
+                    Some(tall) => (tall, true),
+                    None => (baseline, false),
+                }
+            }
+            _ => (baseline, false),
+        }
     }
 
     /// Adjusts `(height, baseline)` for a line of `LineSpacing::AtLeast(h)` that carries

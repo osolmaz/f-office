@@ -744,3 +744,84 @@ fn incremental_open_handles_two_pass_numpages_and_invalidates_changed_page() {
 fn json_u32(value: u32) -> serde_json::Value {
     serde_json::Value::from(value)
 }
+
+#[test]
+fn fidelity_updates_on_open_and_add_font() {
+    use f_office_docx::testing::{self, WordParts as _};
+
+    let rpr = r#"<w:rPr><w:rFonts w:ascii="MyBrandFont" w:hAnsi="MyBrandFont"/></w:rPr>"#;
+    let body = format!("<w:p><w:pPr>{rpr}</w:pPr><w:r>{rpr}<w:t>Hello world</w:t></w:r></w:p>");
+    let themed = testing::docx(&body)
+        .plain_styles()
+        .word_part(
+            "ft",
+            "fontTable",
+            "fontTable.xml",
+            "fonts",
+            r#"<w:font w:name="MyBrandFont"><w:family w:val="swiss"/></w:font>"#,
+        )
+        .relationship(testing::DOCUMENT, "th", "theme", "theme/theme1.xml")
+        .part(
+            "word/theme/theme1.xml",
+            r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fontScheme name="Test"><a:majorFont><a:latin typeface="Calibri"/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#,
+        )
+        .zip()
+        .unwrap();
+
+    let mut session = Session::new();
+    assert!(matches!(session.fidelity(), Err(Error::NotOpen)));
+
+    let open_facts = json(&session.open(&themed, None).unwrap());
+    let before = json(&session.fidelity().unwrap());
+    assert_eq!(open_facts["fidelity"], before);
+    assert_eq!(
+        (&before["level"], &before["fonts"][0]["matchKind"]),
+        (
+            &serde_json::json!("degraded"),
+            &serde_json::json!("missing")
+        )
+    );
+
+    assert_eq!(session.add_font(CARLITO).unwrap(), 1);
+    let after = json(&session.fidelity().unwrap());
+    assert_eq!(
+        (
+            &after["level"],
+            &after["fonts"][0]["asked"],
+            &after["fonts"][0]["used"],
+            &after["fonts"][0]["matchKind"],
+        ),
+        (
+            &serde_json::json!("approximate"),
+            &serde_json::json!("MyBrandFont"),
+            &serde_json::json!("Carlito"),
+            &serde_json::json!("fallback"),
+        )
+    );
+}
+
+#[test]
+fn fidelity_updates_on_incremental_finish() {
+    let multi = five_page_docx();
+    let mut inc = Session::new();
+    let _ = inc.stage_docx(&multi, None).unwrap();
+    let _ = inc.add_font(CARLITO).unwrap();
+    let first = json(&inc.begin_open_staged().unwrap());
+    assert_eq!(
+        (&first["complete"], &first["fidelity"]),
+        (&serde_json::json!(false), &serde_json::Value::Null)
+    );
+
+    let finished = json(&inc.finish_layout().unwrap());
+    assert_eq!(
+        (&finished["complete"], &finished["fidelity"]),
+        (&serde_json::json!(true), &json(&inc.fidelity().unwrap()))
+    );
+    assert!(
+        finished["fidelity"]["fonts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|font| font["asked"] == "Calibri" && font["used"] == "Carlito")
+    );
+}

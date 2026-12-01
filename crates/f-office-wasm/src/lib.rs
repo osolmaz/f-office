@@ -27,7 +27,9 @@ pub use crate::content::{FontNeed, OutlineEntry, RunGlyph, TextRun};
 pub use crate::docs_bindings::{JsDrawing, JsSession};
 pub use crate::document::{Document, Error, Renderer, options, options_at};
 pub use crate::search::{PageRect, SearchMatch, SearchOptions, SearchRange};
-pub use crate::session::{Drawing, Session, SessionError, down, frame_json, handled_json};
+pub use crate::session::{
+    Drawing, Session, SessionError, down, fidelity_json, frame_json, handled_json,
+};
 /// Random-access byte source trait for opening DOCX archives without copying them into memory.
 pub use f_office::RandomAccessRead;
 /// The text map's types, which [`Document::text_map`] and [`Document::story_text`] give.

@@ -9,11 +9,16 @@ use std::fmt;
 
 pub mod edit;
 mod export;
+mod fidelity;
 mod incremental;
 mod pictures;
 #[cfg(any(test, feature = "development"))]
 pub mod suite;
 
+pub use fidelity::{
+    FidelityLevel, FidelityReport, FontMatchKind, FontStatus, MissingGlyphGroup, Omission,
+    OmissionKind,
+};
 pub use incremental::{LayoutContinuation, LayoutProgress, PreparedDocument};
 
 #[cfg(any(test, feature = "development"))]
@@ -47,8 +52,8 @@ pub use f_office_warnings::Name;
 pub mod docx {
     pub use f_office_docx::{
         ChartReason, Drawing, DrawingMlFeature, DrawingMlWarning, Feature, GroupTransform, Limit,
-        MetafileRecordType, MetafileWarning, NoteKind, ReadAs, Reason, SubstituteLayout,
-        ValuePlace, Warning,
+        MatchedFont, MetafileRecordType, MetafileWarning, NoteKind, ReadAs, Reason,
+        SubstituteLayout, UnicodeBlock, ValuePlace, Warning,
     };
     pub use f_office_fonts::ShapeFailure;
 }
@@ -268,6 +273,7 @@ pub struct Document {
     tables: Vec<f_office_docx::TableColumns>,
     text_blocks: Vec<TextBlock>,
     text_map: TextMap,
+    fidelity: FidelityReport,
 }
 
 impl Document {
@@ -398,6 +404,12 @@ impl Document {
     #[must_use]
     pub fn display_list(&self) -> &DisplayList {
         &self.list
+    }
+
+    /// Typed rendering fidelity summary derived from layout font records and warnings.
+    #[must_use]
+    pub fn fidelity(&self) -> &FidelityReport {
+        &self.fidelity
     }
 
     /// The pages in order: the pages of the display list ([`Document::display_list`]).

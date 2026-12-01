@@ -378,6 +378,15 @@ impl JsSession {
         self.0.forget_requests().map_err(js)
     }
 
+    /// Typed rendering fidelity summary of the open document, as JSON ([`crate::fidelity_json`]).
+    ///
+    /// # Errors
+    ///
+    /// Throws when no document is open.
+    pub fn fidelity(&self) -> Result<String, JsError> {
+        self.0.fidelity().map_err(js)
+    }
+
     /// What the shell shows now, as JSON ([`crate::frame_json`]).
     ///
     /// # Errors

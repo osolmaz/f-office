@@ -7,7 +7,7 @@ use f_office_drawingml::color::{DrawColor, percentage};
 use f_office_drawingml::shape::ShapeLook;
 use f_office_drawingml::theme::ShapeTheme;
 use f_office_units::scale::{DRAWING_WHOLE, HALF_POINTS_PER_POINT, LINE, PERCENT};
-use f_office_units::{Edges, Length};
+use f_office_units::{Edges, Length, div_round};
 use f_office_xml::enumeration::{Values, another, own};
 use f_office_xml::{Document, NodeId};
 
@@ -324,9 +324,8 @@ fn paragraph(reader: &mut PartReader, p: NodeId, base: &Base, theme: &ShapeTheme
         .and_then(|n| doc.child(n, A, "spcPct"))
         .and_then(|s| reader.or_missing_in(s, (None, "val"), percentage))
         .map_or(LineSpacing::Auto(LINE), |share| {
-            LineSpacing::Auto(
-                reader.bounded_line_multiple(LINE.saturating_mul(share) / DRAWING_WHOLE),
-            )
+            let multiple = div_round(LINE.saturating_mul(share), DRAWING_WHOLE);
+            LineSpacing::Auto(reader.bounded_line_multiple(multiple))
         });
     let mut spacing = |name: &str| -> Length {
         let Some(node) = ppr.and_then(|n| doc.child(n, A, name)) else {

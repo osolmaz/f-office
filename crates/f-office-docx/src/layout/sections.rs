@@ -57,11 +57,8 @@ impl Layout<'_> {
                 }
                 _ => None,
             };
-            // Columns before a continuous section break share their text evenly.
-            let continuous = self
-                .sections
-                .get(index + 1)
-                .is_some_and(|s| s.start == SectionStart::Continuous);
+            // Columns before a continuous section break on the same page share their text evenly.
+            let continuous = self.continues_on_same_page(index + 1);
             if continuous && self.columns.len() > 1 {
                 self.balanced_blocks(part);
             } else {
@@ -94,10 +91,19 @@ impl Layout<'_> {
         }
     }
 
-    /// Starts a section on a new page, or on this page for a continuous section.
+    /// Whether section `index` starts continuously on the current page (continuous break with the
+    /// same page size and orientation as the current section).
+    pub(super) fn continues_on_same_page(&self, index: usize) -> bool {
+        self.sections.get(index).is_some_and(|next| {
+            next.start == SectionStart::Continuous && self.section.same_page_size(&next.section)
+        })
+    }
+
+    /// Starts a section on a new page, or on this page for a continuous section with the same page
+    /// size and orientation.
     pub(super) fn start_section(&mut self, index: usize, start: SectionStart) {
         let from_break = self.page_from_break == Some(self.output.pages.len());
-        if start == SectionStart::Continuous {
+        if start == SectionStart::Continuous && self.continues_on_same_page(index) {
             // The section before ends on this page with its columns.
             self.paint_column_separators();
             if from_break && self.page_has_no_line() {
@@ -461,5 +467,51 @@ mod tests {
         // An extra empty paragraph on page 2 keeps section 1 on page 2.
         let kept = run(true);
         assert_eq!(kept.section.0, 0);
+    }
+
+    #[test]
+    fn continuous_section_with_different_page_size_starts_new_page() {
+        let letter = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+        let a4 = r#"<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+        let tall_margin = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="2880" w:right="1440" w:bottom="2880" w:left="1440"/>"#;
+        let run = |s2_props: &str, s2_body: &str| {
+            let xml = format!(
+                r#"<w:body xmlns:w="{W}">{p1}<w:p><w:pPr><w:sectPr>{letter}</w:sectPr></w:pPr></w:p>{s2_body}<w:sectPr><w:type w:val="continuous"/>{s2_props}</w:sectPr></w:body>"#,
+                p1 = p("A"),
+            );
+            let doc = parse(&xml);
+            let quirks = crate::profile::Profile::base().quirks();
+            let settings = Settings::default();
+            let body = Body::read(
+                &mut PartReader::new(&doc),
+                doc.root().unwrap(),
+                (
+                    crate::reader::settings::ReaderSettings::of(&quirks),
+                    settings.mode_rules,
+                ),
+            );
+            let styles = Styles::default();
+            let sections = sections_of(&body, &Stories::default());
+            let context = Context {
+                quirks,
+                ..base_context(&styles, &settings)
+            };
+            let stories = context.for_stories();
+            let (theme, fonts) = (Theme::default(), FontTable::default());
+            let mut layout = Layout::new(
+                (&context, &stories),
+                &sections,
+                Shaper::new(&Fake, &theme, &fonts, &ShaperSettings::base()),
+            );
+            layout.sections_flow(&body.blocks);
+            (layout.output.pages.len() + 1, layout.section.width)
+        };
+        // Letter -> A4 continuous section forces page 2 even with only empty paragraphs.
+        let (pages_a4, width_a4) = run(a4, "<w:p/>");
+        assert_eq!(pages_a4, 2);
+        assert_eq!(width_a4, f_office_units::Length::from_twips(11906).unwrap());
+        // Same page size with changed top/bottom margins stays on page 1.
+        let (pages_mar, _) = run(tall_margin, &p("B"));
+        assert_eq!(pages_mar, 1);
     }
 }

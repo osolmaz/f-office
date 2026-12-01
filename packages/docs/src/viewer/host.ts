@@ -1,14 +1,27 @@
 import {
+  fidelityReportSchema,
   fontNeedsSchema,
   frameSchema,
   layoutStepSchema,
   openedSchema,
   reason,
+  type FidelityReport,
   type Frame,
   type FromWorker,
   type LayoutStep,
   type ToWorker,
 } from "./protocol.js";
+
+function readSessionFidelity(session: Session): FidelityReport | null {
+  if (typeof session.fidelity !== "function") {
+    return null;
+  }
+  try {
+    return fidelityReportSchema.parse(JSON.parse(session.fidelity()));
+  } catch {
+    return null;
+  }
+}
 import { CopyQueue } from "./print-copies.js";
 import {
   VIEW_CALLS,
@@ -306,27 +319,42 @@ export class Host {
       staged && session.beginOpenStaged
         ? session.beginOpenStaged()
         : await this.#openDocx(session, this.#docx, this.#target);
-    const opened = openedSchema.parse(JSON.parse(rawOpened));
+    const { fidelity: openedFidelity, ...openedRest } = openedSchema.parse(
+      JSON.parse(rawOpened),
+    );
+    const fidelity =
+      openedFidelity ??
+      (openedRest.complete ? readSessionFidelity(session) : null);
     this.#session = session;
-    this.#pageCount = opened.pageCount;
-    this.#layoutPending = !opened.complete && typeof session.stepLayout === "function";
+    this.#pageCount = openedRest.pageCount;
+    this.#layoutPending =
+      !openedRest.complete && typeof session.stepLayout === "function";
     const memoryBytes = this.#engine.memoryBytes?.();
     this.#post({
       kind: "opened",
       fontsSkipped,
       ...(reqId !== undefined ? { reqId } : {}),
       ...(memoryBytes !== undefined ? { memoryBytes } : {}),
-      ...opened,
+      ...openedRest,
+      ...(fidelity !== null ? { fidelity } : {}),
     });
     this.#post({
       kind: "progress",
       progress: {
-        stage: opened.complete ? "render" : "layout",
-        ...(opened.blocksDone !== undefined ? { loaded: opened.blocksDone } : {}),
-        ...(opened.blocksTotal !== undefined ? { total: opened.blocksTotal } : {}),
-        fraction: layoutFraction(opened.blocksDone, opened.blocksTotal, opened.complete),
-        pagesReady: opened.pageCount,
-        complete: opened.complete,
+        stage: openedRest.complete ? "render" : "layout",
+        ...(openedRest.blocksDone !== undefined
+          ? { loaded: openedRest.blocksDone }
+          : {}),
+        ...(openedRest.blocksTotal !== undefined
+          ? { total: openedRest.blocksTotal }
+          : {}),
+        fraction: layoutFraction(
+          openedRest.blocksDone,
+          openedRest.blocksTotal,
+          openedRest.complete,
+        ),
+        pagesReady: openedRest.pageCount,
+        complete: openedRest.complete,
       },
     });
     if (this.#layoutPending) {
@@ -379,20 +407,31 @@ export class Host {
   }
 
   #emitLayoutStep(step: LayoutStep): void {
-    this.#pageCount = step.pageCount;
+    const { fidelity: stepFidelity, ...stepRest } = step;
+    this.#pageCount = stepRest.pageCount;
+    const fidelity =
+      stepFidelity ??
+      (stepRest.complete && this.#session
+        ? readSessionFidelity(this.#session)
+        : null);
     this.#post({
       kind: "pages-updated",
-      ...step,
+      ...stepRest,
+      ...(fidelity !== null ? { fidelity } : {}),
     });
     this.#post({
       kind: "progress",
       progress: {
-        stage: step.complete ? "render" : "layout",
-        loaded: step.blocksDone,
-        total: step.blocksTotal,
-        fraction: layoutFraction(step.blocksDone, step.blocksTotal, step.complete),
-        pagesReady: step.pageCount,
-        complete: step.complete,
+        stage: stepRest.complete ? "render" : "layout",
+        loaded: stepRest.blocksDone,
+        total: stepRest.blocksTotal,
+        fraction: layoutFraction(
+          stepRest.blocksDone,
+          stepRest.blocksTotal,
+          stepRest.complete,
+        ),
+        pagesReady: stepRest.pageCount,
+        complete: stepRest.complete,
       },
     });
   }

@@ -495,3 +495,17 @@ fn starts_a_paragraph_with_its_bullet_and_a_tab_in_the_look_of_its_first_run() {
         assert_eq!(bulleted_runs(bullet, text).len(), 1, "{bullet} {text}");
     }
 }
+
+#[test]
+fn rounds_line_spacing_percentage_to_nearest_240th() {
+    let shapes = DRAWING.replaced(r#"<a:spcPct val="90%"/>"#, r#"<a:spcPct val="114000"/>"#);
+    let doc = parse(&format!(
+        r#"<dsp:drawing xmlns:dsp="{DSP}" xmlns:a="{A}">{shapes}</dsp:drawing>"#
+    ));
+    let mut reader = PartReader::new(&doc);
+    let parts = read_drawing(&mut reader, doc.root().unwrap(), &theme(), &HashMap::new());
+    let Some(Block::Paragraph(paragraph)) = parts[1].2.blocks.first() else {
+        panic!();
+    };
+    assert_eq!(paragraph.props.line, Some(LineSpacing::Auto(274)));
+}

@@ -62,6 +62,7 @@ export type Session = {
   gestureZoom: (factor: number, x?: number, y?: number) => void;
   endGesture: () => void;
   forgetRequests: () => void;
+  fidelity?: () => string;
   frame: () => string;
   draw: (page: number, dpi: number) => Drawing;
   pointerDown: (

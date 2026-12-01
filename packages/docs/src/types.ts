@@ -1,11 +1,27 @@
 import type { FontFetcher, PageRect, TargetId } from "@f-office/core";
 import type {
+  FidelityLevel,
+  FidelityReport,
+  FontMatchKind,
+  FontStatus,
+  MissingGlyphGroup,
+  Omission,
   OpenProgress,
   OpenProgressStage,
   ScrollBlock,
 } from "./viewer/protocol.js";
 
-export type { OpenProgress, OpenProgressStage, PageRect };
+export type {
+  FidelityLevel,
+  FidelityReport,
+  FontMatchKind,
+  FontStatus,
+  MissingGlyphGroup,
+  Omission,
+  OpenProgress,
+  OpenProgressStage,
+  PageRect,
+};
 
 /** A highlight overlay item rendered lazily on its target page. */
 export interface HighlightItem {
@@ -67,6 +83,8 @@ export interface DocsOptions {
   onLoad?: (info: LoadedDocumentInfo) => void;
   /** Invoked as document loading and incremental pagination advance through stages. */
   onProgress?: (progress: OpenProgress) => void;
+  /** Invoked when the typed rendering fidelity report becomes available or changes. */
+  onFidelityChange?: (fidelity: FidelityReport | null) => void;
   /** Invoked when loading or rendering reports an error. */
   onError?: (error: Error) => void;
 }

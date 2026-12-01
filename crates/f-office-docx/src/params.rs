@@ -2525,6 +2525,15 @@ pub const FRAME_FITTED_ROOM: Length = emus(319);
 /// - status: specified
 pub const TEXT_BOX_INSETS: (Length, Length) = (emus(91_440), emus(45_720));
 
+/// The share `(part, whole)` of a line's height placed above the baseline in a SmartArt shape's
+/// text (`dsp:txBody`) when automatic line spacing exceeds single spacing (`> 100%`): three
+/// quarters of the line's extra spacing above single, starting from the smaller of the font's
+/// ascent and three quarters of its single line.
+///
+/// - unit: fraction
+/// - status: measured
+pub const SMARTART_TALL_BASELINE_SHARE: (i64, i64) = (3, 4);
+
 /// The insets of a VML text box when `inset` gives none: 0.1 inch at the sides and 0.05 inch
 /// above and below (ECMA-376 Part 4, 14.1.2.22).
 ///

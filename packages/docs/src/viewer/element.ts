@@ -15,6 +15,7 @@ import { printCopyLimit } from "./print-copies.js";
 import {
   reason,
   type Anchor,
+  type FidelityReport,
   type FontNeed,
   type Frame,
   type FromWorker,
@@ -52,6 +53,7 @@ export type ViewerEvents = {
     complete?: boolean;
   };
   pageschange: { pageCount: number; headings: number; complete: boolean };
+  fidelitychange: FidelityReport | null;
   progress: OpenProgress;
   outlinechange: { open: boolean };
   pagechange: { page: number };
@@ -105,6 +107,7 @@ export class FOfficeViewer extends BaseElement {
   readonly #channel = new WorkerChannel();
   #ready: Promise<unknown> | null = null;
   #opened: Opened | null = null;
+  #fidelity: FidelityReport | null = null;
   #frame: Frame | null = null;
   #zoomKind: ZoomKind = "fixed";
   #shownView = "";
@@ -175,7 +178,9 @@ export class FOfficeViewer extends BaseElement {
   }
 
   #clearDocumentState(): void {
+    const hadFidelity = this.#fidelity !== null;
     this.#opened = null;
+    this.#fidelity = null;
     this.#frame = null;
     this.#zoomKind = "fixed";
     this.#shownView = "";
@@ -184,6 +189,9 @@ export class FOfficeViewer extends BaseElement {
     this.#gesture = null;
     this.#pages.clear(0);
     this.#text.reset();
+    if (hadFidelity) {
+      this.#emit("fidelitychange", null);
+    }
   }
 
   #connectWorker(): void {
@@ -231,6 +239,10 @@ export class FOfficeViewer extends BaseElement {
   /** The page that holds the viewport's middle, counted from 0. */
   get currentPage(): number {
     return this.#frame?.currentPage ?? 0;
+  }
+  /** Typed rendering fidelity summary for the open document, or `null` before layout completes. */
+  get fidelity(): FidelityReport | null {
+    return this.#fidelity;
   }
   /** What the reader sees of the open document, or null before its first frame. */
   get view(): View | null {
@@ -500,7 +512,11 @@ export class FOfficeViewer extends BaseElement {
           message.outline,
           message.invalidatedPages,
           message.complete,
+          message.fidelity ?? null,
         );
+        return;
+      case "fidelity":
+        this.#setFidelity(message.fidelity);
         return;
       case "error":
         this.#error(message.message, message.reqId);
@@ -549,6 +565,10 @@ export class FOfficeViewer extends BaseElement {
       this.#resize();
     }
     this.onOpened();
+    const initialFidelity = opened.fidelity ?? null;
+    if (initialFidelity !== null || this.#fidelity !== null) {
+      this.#setFidelity(initialFidelity);
+    }
     this.#emit("open", {
       pageCount: opened.pageCount,
       zoomSteps: opened.zoomSteps,
@@ -557,11 +577,17 @@ export class FOfficeViewer extends BaseElement {
     });
   }
 
+  #setFidelity(fidelity: FidelityReport | null): void {
+    this.#fidelity = fidelity;
+    this.#emit("fidelitychange", fidelity);
+  }
+
   #pagesUpdated(
     pageCount: number,
     outline: readonly OutlineEntry[],
     invalidatedPages: readonly number[],
     complete: boolean,
+    fidelity: FidelityReport | null,
   ): void {
     if (!this.#opened) return;
     this.#opened = { ...this.#opened, pageCount, outline: [...outline], complete };
@@ -576,6 +602,9 @@ export class FOfficeViewer extends BaseElement {
     this.#outline.update(outline, this.clientWidth, (index) => {
       this.#send({ kind: "heading", index });
     });
+    if (fidelity !== null) {
+      this.#setFidelity(fidelity);
+    }
     this.#emit("pageschange", {
       pageCount,
       headings: outline.length,

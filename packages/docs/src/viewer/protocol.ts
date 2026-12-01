@@ -163,6 +163,57 @@ export type OpenProgress = {
   complete: boolean;
 };
 
+/** Overall rendering fidelity tier computed by the Rust engine. */
+export const fidelityLevelSchema = z.enum(["exact", "approximate", "degraded"]);
+export type FidelityLevel = z.infer<typeof fidelityLevelSchema>;
+
+/** How a font family requested by the document was resolved for rendering. */
+export const fontMatchKindSchema = z.enum([
+  "missing",
+  "fallback",
+  "widths",
+  "other-version",
+  "exact-stand-in",
+  "native",
+]);
+export type FontMatchKind = z.infer<typeof fontMatchKindSchema>;
+
+/** Resolution details for one font family requested by the document. */
+export const fontStatusSchema = z.object({
+  asked: z.string().nullable(),
+  used: z.string().nullable(),
+  version: z.string().nullable(),
+  matchKind: fontMatchKindSchema,
+});
+export type FontStatus = z.infer<typeof fontStatusSchema>;
+
+/** Missing (`.notdef`) characters grouped by font and Unicode block (zero raw document text). */
+export const missingGlyphGroupSchema = z.object({
+  font: z.string().nullable(),
+  block: z.string(),
+  blockLabel: z.string(),
+  count: z.number().int(),
+});
+export type MissingGlyphGroup = z.infer<typeof missingGlyphGroupSchema>;
+
+/** Counted summary of one category of non-font rendering omission or approximation. */
+export const omissionSchema = z.object({
+  kind: z.string(),
+  label: z.string(),
+  count: z.number().int(),
+  degraded: z.boolean(),
+});
+export type Omission = z.infer<typeof omissionSchema>;
+
+/** Typed rendering fidelity report computed in Rust and passed across the WASM/Worker border. */
+export const fidelityReportSchema = z.object({
+  level: fidelityLevelSchema,
+  fonts: z.array(fontStatusSchema),
+  missingGlyphs: z.array(missingGlyphGroupSchema),
+  omissions: z.array(omissionSchema),
+});
+export type FidelityReport = z.infer<typeof fidelityReportSchema>;
+
 /** What the engine says of a document that it opened. */
 export const openedSchema = z.object({
   pageCount: z.number().int(),
@@ -175,6 +226,8 @@ export const openedSchema = z.object({
   blocksDone: z.number().int().optional(),
   blocksTotal: z.number().int().optional(),
   pass: z.number().int().optional(),
+  /** Final rendering fidelity report once layout is complete, or null/undefined while streaming. */
+  fidelity: fidelityReportSchema.nullable().optional(),
 });
 export type Opened = z.infer<typeof openedSchema>;
 
@@ -187,6 +240,7 @@ export const layoutStepSchema = z.object({
   blocksDone: z.number().int(),
   blocksTotal: z.number().int(),
   pass: z.number().int(),
+  fidelity: fidelityReportSchema.nullable().optional(),
 });
 export type LayoutStep = z.infer<typeof layoutStepSchema>;
 
@@ -325,7 +379,9 @@ export type FromWorker =
       blocksDone: number;
       blocksTotal: number;
       pass: number;
+      fidelity?: FidelityReport | null;
     }
+  | { kind: "fidelity"; fidelity: FidelityReport }
   | { kind: "error"; reqId?: number; message: string };
 
 /** The message of an error, whatever was thrown. */

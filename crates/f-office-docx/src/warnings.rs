@@ -3,16 +3,17 @@
 //! only the names that the file uses to point at a part or a font, as `f_office_warnings::Name`
 //! keeps them.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use f_office_emf::Frame;
-use f_office_fonts::{NotReadCause, OutlineError, ShapeFailure};
-use f_office_paint::{Image, ImageFormat};
+use f_office_fonts::{FamilyName, FontId, NotReadCause, OutlineError, ShapeFailure};
+use f_office_paint::{DisplayList, Image, ImageFormat, Item};
 use f_office_units::Length;
 use f_office_warnings::Name;
 
 use crate::Fonts;
-use crate::text::FontNotes;
+use crate::text::{FontNotes, FontResolution};
 
 /// What the player of an EMF or WMF picture left out of it, or drew in another way than it
 /// asks, which [`Warning::Metafile`] holds.
@@ -138,6 +139,18 @@ pub enum Warning {
         font: Option<Name>,
         /// Why the caller could not measure it.
         cause: OutlineError,
+    },
+    /// Characters that rendered as `.notdef` because neither the chosen font nor character
+    /// fallback had a glyph for them: the font family (when known), the coarse Unicode block, and
+    /// how many characters rendered as `.notdef`. Never holds raw document text.
+    GlyphMissing {
+        /// The family of the font that drew `.notdef`, `None` when the caller does not know it
+        /// ([`crate::Fonts::family_name`]).
+        font: Option<Name>,
+        /// The coarse Unicode script or block of the missing characters.
+        block: UnicodeBlock,
+        /// Number of characters in this font and block that rendered as `.notdef`.
+        count: u32,
     },
     /// A value that does not read as its type, such as a length written as text: the part, the
     /// element and the place in the element that hold it, and the reading that the layout took
@@ -995,6 +1008,7 @@ impl Warning {
             Self::ScriptNotShaped { .. } => "script-not-shaped",
             Self::FontFileNotRead { .. } => "font-file-not-read",
             Self::InkNotMeasured { .. } => "ink-not-measured",
+            Self::GlyphMissing { .. } => "glyph-missing",
             Self::InvalidValue { .. } => "invalid-value",
             Self::ValueNotSupported { .. } => "value-not-supported",
             Self::NoteIdRepeated { .. } => "note-id-repeated",
@@ -1052,6 +1066,163 @@ fn no_face(f: &mut fmt::Formatter<'_>, tried: &[Name]) -> fmt::Result {
     f.write_str(", nor one that stands in for them")
 }
 
+/// Coarse Unicode script or block for a character that rendered as `.notdef`, carrying no
+/// document prose or raw code points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum UnicodeBlock {
+    /// Basic Latin (U+0000–U+007F).
+    BasicLatin,
+    /// Latin-1 Supplement and Latin Extended blocks.
+    LatinExtended,
+    /// Greek and Coptic / Greek Extended.
+    Greek,
+    /// Cyrillic and Cyrillic extensions.
+    Cyrillic,
+    /// Hebrew.
+    Hebrew,
+    /// Arabic and Arabic presentation forms.
+    Arabic,
+    /// Devanagari and Devanagari Extended.
+    Devanagari,
+    /// Thai.
+    Thai,
+    /// CJK Unified Ideographs, radicals, and CJK punctuation/compatibility.
+    Cjk,
+    /// Hiragana.
+    Hiragana,
+    /// Katakana and Katakana Phonetic Extensions.
+    Katakana,
+    /// Hangul Jamo and Hangul Syllables.
+    Hangul,
+    /// General punctuation, arrows, box drawing, geometric shapes, dingbats, and symbols.
+    Symbols,
+    /// Mathematical operators and mathematical alphanumeric symbols.
+    Mathematical,
+    /// Emoticons, pictographs, and supplemental emoji symbols.
+    Emoji,
+    /// Private Use Area code points.
+    PrivateUse,
+    /// Any other Unicode block.
+    Other,
+}
+
+impl UnicodeBlock {
+    /// Classifies `ch` into a coarse Unicode script or block.
+    #[must_use]
+    pub const fn of(ch: char) -> Self {
+        match ch {
+            '\u{0000}'..='\u{007F}' => Self::BasicLatin,
+            '\u{0080}'..='\u{02AF}'
+            | '\u{1E00}'..='\u{1EFF}'
+            | '\u{2C60}'..='\u{2C7F}'
+            | '\u{A720}'..='\u{A7FF}' => Self::LatinExtended,
+            '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}' => Self::Greek,
+            '\u{0400}'..='\u{052F}' | '\u{2DE0}'..='\u{2DFF}' | '\u{A640}'..='\u{A69F}' => {
+                Self::Cyrillic
+            }
+            '\u{0590}'..='\u{05FF}' | '\u{FB1D}'..='\u{FB4F}' => Self::Hebrew,
+            '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}' => Self::Arabic,
+            '\u{0900}'..='\u{097F}' | '\u{A8E0}'..='\u{A8FF}' => Self::Devanagari,
+            '\u{0E00}'..='\u{0E7F}' => Self::Thai,
+            '\u{1100}'..='\u{11FF}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{A960}'..='\u{A97F}'
+            | '\u{AC00}'..='\u{D7FF}' => Self::Hangul,
+            '\u{3040}'..='\u{309F}' => Self::Hiragana,
+            '\u{30A0}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => Self::Katakana,
+            '\u{2E80}'..='\u{303F}'
+            | '\u{3100}'..='\u{312F}'
+            | '\u{3190}'..='\u{31EF}'
+            | '\u{3200}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE30}'..='\u{FE4F}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{20000}'..='\u{2FFFF}' => Self::Cjk,
+            '\u{2200}'..='\u{22FF}'
+            | '\u{27C0}'..='\u{27EF}'
+            | '\u{2980}'..='\u{2AFF}'
+            | '\u{1D400}'..='\u{1D7FF}' => Self::Mathematical,
+            '\u{1F000}'..='\u{1FAFF}' => Self::Emoji,
+            '\u{2000}'..='\u{21FF}'
+            | '\u{2300}'..='\u{27BF}'
+            | '\u{27F0}'..='\u{297F}'
+            | '\u{2B00}'..='\u{2BFF}' => Self::Symbols,
+            '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{10FFFF}' => Self::PrivateUse,
+            _ => Self::Other,
+        }
+    }
+
+    /// Stable machine-readable identifier for this block.
+    #[must_use]
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Self::BasicLatin => "basic-latin",
+            Self::LatinExtended => "latin-extended",
+            Self::Greek => "greek",
+            Self::Cyrillic => "cyrillic",
+            Self::Hebrew => "hebrew",
+            Self::Arabic => "arabic",
+            Self::Devanagari => "devanagari",
+            Self::Thai => "thai",
+            Self::Cjk => "cjk",
+            Self::Hiragana => "hiragana",
+            Self::Katakana => "katakana",
+            Self::Hangul => "hangul",
+            Self::Symbols => "symbols",
+            Self::Mathematical => "mathematical",
+            Self::Emoji => "emoji",
+            Self::PrivateUse => "private-use",
+            Self::Other => "other",
+        }
+    }
+
+    /// Human-readable name for this Unicode block.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BasicLatin => "Basic Latin",
+            Self::LatinExtended => "Latin Extended",
+            Self::Greek => "Greek",
+            Self::Cyrillic => "Cyrillic",
+            Self::Hebrew => "Hebrew",
+            Self::Arabic => "Arabic",
+            Self::Devanagari => "Devanagari",
+            Self::Thai => "Thai",
+            Self::Cjk => "CJK Unified Ideographs",
+            Self::Hiragana => "Hiragana",
+            Self::Katakana => "Katakana",
+            Self::Hangul => "Hangul",
+            Self::Symbols => "Punctuation & Symbols",
+            Self::Mathematical => "Mathematical Operators",
+            Self::Emoji => "Emoji",
+            Self::PrivateUse => "Private Use",
+            Self::Other => "Other Unicode",
+        }
+    }
+}
+
+impl fmt::Display for UnicodeBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// A font family requested by the document that resolved natively to a face of that family.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MatchedFont {
+    /// The family requested by the document.
+    pub asked: Name,
+    /// The family name of the face that drew it, when known.
+    pub used: Option<Name>,
+    /// The version of the face that drew it, when known.
+    pub version: Option<Name>,
+}
+
 /// How the layout of a face that draws another family stands to that family's layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -1071,6 +1242,9 @@ pub enum SubstituteLayout {
         /// The version of the target's own face of the family, such as "5.01.2x".
         target: Name,
     },
+    /// A fallback font of another family used because neither the requested family nor a
+    /// metric-compatible stand-in was available, so lines can break in other places.
+    Fallback,
 }
 
 /// The text of the warning of a substituted font.
@@ -1091,6 +1265,7 @@ fn substituted(
     match layout {
         SubstituteLayout::Widths => Ok(()),
         SubstituteLayout::Exact => write!(f, " {version}, which has its layout"),
+        SubstituteLayout::Fallback => write!(f, " {version} as a fallback"),
         SubstituteLayout::OtherVersion {
             family,
             made_for,
@@ -1099,6 +1274,23 @@ fn substituted(
             f,
             " {version}, made for {family} {made_for}; this target has {family} {target}, so \
              lines can break in other places"
+        ),
+    }
+}
+
+/// The text of [`Warning::GlyphMissing`].
+fn glyph_missing(
+    f: &mut fmt::Formatter<'_>,
+    font: Option<&Name>,
+    block: UnicodeBlock,
+    count: u32,
+) -> fmt::Result {
+    let unit = if count == 1 { "glyph" } else { "glyphs" };
+    match font {
+        Some(font) => write!(f, "font {font} is missing {count} {unit} in {block}"),
+        None => write!(
+            f,
+            "a font of an unknown family is missing {count} {unit} in {block}"
         ),
     }
 }
@@ -1152,6 +1344,9 @@ impl fmt::Display for Warning {
                 "the ink of a glyph of a font of an unknown family is not measured, and the \
                  glyph is placed as one without ink: {cause}"
             ),
+            Self::GlyphMissing { font, block, count } => {
+                glyph_missing(f, font.as_ref(), *block, *count)
+            }
             Self::InvalidValue {
                 part,
                 element,
@@ -1396,27 +1591,106 @@ pub(crate) fn of_metafile(image: &Image, part: &str, warnings: &mut Warnings) {
     }
 }
 
+fn font_family_name(fonts: &dyn Fonts, font: FontId) -> Option<Name> {
+    fonts
+        .family_name(font)
+        .map(|family| Name::new(&family))
+        .filter(|family| !family.as_str().is_empty())
+}
+
+/// Counts rendered `.notdef` glyphs (`id == 0`) in `list`, grouped by `(Some(font), UnicodeBlock)`.
+/// Never records raw document text or code points.
+pub(crate) fn collect_missing_glyphs(
+    list: &DisplayList,
+    out: &mut BTreeMap<(Option<FontId>, UnicodeBlock), u32>,
+) {
+    fn walk(items: &[Item], out: &mut BTreeMap<(Option<FontId>, UnicodeBlock), u32>) {
+        for item in items {
+            match item {
+                Item::Glyphs(run) => {
+                    for glyph in &run.glyphs {
+                        if glyph.id != 0 {
+                            continue;
+                        }
+                        let ch = run
+                            .glyph_text(glyph)
+                            .and_then(|text| text.chars().find(|ch| !ch.is_control()));
+                        let block = ch.map_or(UnicodeBlock::Other, UnicodeBlock::of);
+                        out.entry((Some(run.font), block))
+                            .and_modify(|count| *count = count.saturating_add(1))
+                            .or_insert(1);
+                    }
+                }
+                Item::Group(group) => walk(&group.items, out),
+                _ => {}
+            }
+        }
+    }
+    for page in list.pages() {
+        walk(page.items(), out);
+    }
+}
+
+/// Returns deduplicated native font matches recorded in `notes`.
+pub(crate) fn matched_fonts(notes: &FontNotes, fonts: &dyn Fonts) -> Vec<MatchedFont> {
+    let mut seen = BTreeSet::new();
+    for (asked, font) in &notes.matched {
+        seen.insert(MatchedFont {
+            asked: Name::new(asked),
+            used: font_family_name(fonts, *font),
+            version: fonts.face_version(*font).map(|version| Name::new(&version)),
+        });
+    }
+    seen.into_iter().collect()
+}
+
+fn push_font_failures(notes: &FontNotes, fonts: &dyn Fonts, warnings: &mut Warnings) {
+    for &(font, cause) in &notes.unshaped {
+        warnings.push(Warning::ScriptNotShaped {
+            font: font_family_name(fonts, font),
+            cause,
+        });
+    }
+    for &(font, cause) in &notes.ink_not_measured {
+        warnings.push(Warning::InkNotMeasured {
+            font: font_family_name(fonts, font),
+            cause,
+        });
+    }
+    for (&(font, block), &count) in &notes.missing_glyphs {
+        if count > 0 {
+            warnings.push(Warning::GlyphMissing {
+                font: font.and_then(|font| font_family_name(fonts, font)),
+                block,
+                count,
+            });
+        }
+    }
+    for not_read in fonts.files_not_read() {
+        warnings.push(Warning::FontFileNotRead {
+            file: Name::new(&not_read.file),
+            cause: not_read.cause,
+        });
+    }
+}
+
 /// The warnings of the faces that the shapers chose: each family that a face of another
 /// family drew, each family whose text no face drew, each other family that it found no face of,
 /// each font whose text of a shaped script
-/// the caller could not shape, and each font with a glyph whose ink the caller could not
-/// measure, once for each cause; and each font file that did not load when the caller chose
-/// one of its faces.
+/// the caller could not shape, each font with a glyph whose ink the caller could not
+/// measure, once for each cause, each font with missing `.notdef` glyphs by Unicode block,
+/// and each font file that did not load when the caller chose one of its faces.
 pub(crate) fn of_fonts(notes: &FontNotes, fonts: &dyn Fonts, warnings: &mut Warnings) {
-    // A family that the caller does not know, or that keeps no character as a name, such as
-    // an empty one, is `None`, so that no warning holds an empty name.
-    let family = |font| {
-        fonts
-            .family_name(font)
-            .map(|family| Name::new(&family))
-            .filter(|family| !family.as_str().is_empty())
-    };
-    for (asked, font) in &notes.substituted {
+    for ((asked, font), resolution) in &notes.substituted {
+        let layout = match resolution {
+            FontResolution::Fallback => SubstituteLayout::Fallback,
+            FontResolution::StandIn => fonts.substitute_layout(&FamilyName::new(asked), *font),
+        };
         warnings.push(Warning::FontSubstituted {
             asked: Name::new(asked),
-            used: family(*font),
+            used: font_family_name(fonts, *font),
             version: fonts.face_version(*font).map(|version| Name::new(&version)),
-            layout: fonts.substitute_layout(*font),
+            layout,
         });
     }
     for (asked, tried) in &notes.not_drawn {
@@ -1432,24 +1706,7 @@ pub(crate) fn of_fonts(notes: &FontNotes, fonts: &dyn Fonts, warnings: &mut Warn
             tried: tried.iter().map(|family| Name::new(family)).collect(),
         });
     }
-    for &(font, cause) in &notes.unshaped {
-        warnings.push(Warning::ScriptNotShaped {
-            font: family(font),
-            cause,
-        });
-    }
-    for &(font, cause) in &notes.ink_not_measured {
-        warnings.push(Warning::InkNotMeasured {
-            font: family(font),
-            cause,
-        });
-    }
-    for not_read in fonts.files_not_read() {
-        warnings.push(Warning::FontFileNotRead {
-            file: Name::new(&not_read.file),
-            cause: not_read.cause,
-        });
-    }
+    push_font_failures(notes, fonts, warnings);
 }
 
 #[cfg(test)]

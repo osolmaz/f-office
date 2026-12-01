@@ -170,7 +170,12 @@ fn says_a_font_whose_family_is_not_known_without_an_empty_name() {
     // The caller gives an empty family for the first face, one that keeps no character as a
     // name for the second, and none for the third.
     let notes = super::FontNotes {
-        substituted: [("Lost Sans".to_owned(), FontId::from_index(0))].into(),
+        matched: std::collections::BTreeSet::new(),
+        substituted: [(
+            ("Lost Sans".to_owned(), FontId::from_index(0)),
+            crate::text::FontResolution::StandIn,
+        )]
+        .into(),
         unshaped: [
             (FontId::from_index(1), ShapeFailure::NoShaper),
             (FontId::from_index(2), ShapeFailure::NoShaper),
@@ -181,6 +186,7 @@ fn says_a_font_whose_family_is_not_known_without_an_empty_name() {
             (FontId::from_index(2), OutlineError::NoOutlines),
         ]
         .into(),
+        missing_glyphs: std::collections::BTreeMap::new(),
         not_drawn: std::collections::BTreeSet::new(),
         faceless: std::collections::BTreeSet::new(),
     };
@@ -604,7 +610,7 @@ fn warns_of_each_family_that_another_draws_once_with_the_names_cut() {
                 asked,
                 used,
                 version: None,
-                layout: crate::SubstituteLayout::Widths,
+                layout: crate::SubstituteLayout::Fallback,
             },
             1,
         )
@@ -976,7 +982,7 @@ fn warns_of_metafile_text_that_no_face_draws() {
         asked: Name::new("Lost Sans"),
         used: Some(Name::new("Cambria")),
         version: None,
-        layout: crate::SubstituteLayout::Widths,
+        layout: crate::SubstituteLayout::Fallback,
     };
     assert_eq!(
         warnings_of(&bytes, &Named(&["Cambria"])),

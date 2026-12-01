@@ -305,6 +305,12 @@ impl Document {
         &self.warnings
     }
 
+    /// Returns the typed rendering fidelity summary derived from layout font records and warnings.
+    #[must_use]
+    pub fn fidelity(&self) -> &f_office::FidelityReport {
+        self.laid_out.fidelity()
+    }
+
     /// Returns the fonts that the layout looked for and the renderer lacks, each once, with the
     /// families that the target tries for each, as [`Renderer::fonts_needed`] gives them. With
     /// the renderer's fonts the layout looks for more of them than without any font, such as

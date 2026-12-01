@@ -26,6 +26,15 @@
   --color-border: var(--f-office-border);
   --color-input: var(--f-office-input);
   --color-ring: var(--f-office-ring);
+  --color-fidelity-exact-bg: var(--f-office-fidelity-exact-bg);
+  --color-fidelity-exact-fg: var(--f-office-fidelity-exact-fg);
+  --color-fidelity-exact-border: var(--f-office-fidelity-exact-border);
+  --color-fidelity-approx-bg: var(--f-office-fidelity-approx-bg);
+  --color-fidelity-approx-fg: var(--f-office-fidelity-approx-fg);
+  --color-fidelity-approx-border: var(--f-office-fidelity-approx-border);
+  --color-fidelity-degraded-bg: var(--f-office-fidelity-degraded-bg);
+  --color-fidelity-degraded-fg: var(--f-office-fidelity-degraded-fg);
+  --color-fidelity-degraded-border: var(--f-office-fidelity-degraded-border);
 }
 
 .f-office-docs-root,
@@ -51,6 +60,15 @@
   --f-office-input: light-dark(#dcdfe8, #36363c);
   --f-office-ring: light-dark(#4137c8, #d697ff);
   --f-office-drop: light-dark(#f3f1fe, #221c33);
+  --f-office-fidelity-exact-bg: light-dark(#ecfdf3, #0f291c);
+  --f-office-fidelity-exact-fg: light-dark(#166534, #86efac);
+  --f-office-fidelity-exact-border: light-dark(#bbf7d0, #1e4d34);
+  --f-office-fidelity-approx-bg: light-dark(#fffbeb, #2e2108);
+  --f-office-fidelity-approx-fg: light-dark(#92400e, #fcd34d);
+  --f-office-fidelity-approx-border: light-dark(#fde68a, #5c3d0d);
+  --f-office-fidelity-degraded-bg: light-dark(#fef2f2, #311214);
+  --f-office-fidelity-degraded-fg: light-dark(#991b1b, #fca5a5);
+  --f-office-fidelity-degraded-border: light-dark(#fecaca, #5f1d22);
 }
 
 :root[data-theme="light"] .f-office-docs-root:not([data-f-office-theme]),

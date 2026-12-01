@@ -481,18 +481,45 @@ fn count_stretch_look() {
     STRETCH_LOOKS.with(|looks| looks.set(looks.get() + 1));
 }
 
-/// The fonts that a shaper drew in another way than the runs ask, for the warnings of a
-/// layout.
+/// How a substituted font was resolved by [`Shaper`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FontResolution {
+    /// Resolved through a named stand-in for the requested family (Compatifont stand-in,
+    /// font-table alternate, comma-list head, suffixed base, or family substitute).
+    StandIn,
+    /// Resolved through Word's missing-font fallback (theme/font-table fallback, script
+    /// fallback, or last resort).
+    Fallback,
+}
+
+/// Which source resolved a face lookup in [`Shaper::find`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaceOrigin {
+    /// Matched the requested family directly (may still have `chosen.stands_in == true`).
+    Own,
+    /// Resolved through an alternate name, comma-list head, suffixed base, or family substitute.
+    StandIn,
+    /// Resolved through missing-font fallback.
+    Fallback,
+}
+
+/// The fonts that a shaper matched or drew in another way than the runs ask, for the warnings
+/// and fidelity report of a layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FontNotes {
-    /// Each family that a run asks for, with the font of the face that draws it in its place.
-    pub substituted: std::collections::BTreeSet<(String, FontId)>,
+    /// Each family that a run asked for and that resolved natively (not a stand-in or fallback).
+    pub matched: std::collections::BTreeSet<(String, FontId)>,
+    /// Each family that a run asks for, with the font of the face that draws it in its place and
+    /// whether it came from a stand-in or missing-font fallback.
+    pub substituted: std::collections::BTreeMap<(String, FontId), FontResolution>,
     /// Each font whose text of a shaped script the caller could not shape, with the cause. Its
     /// characters have the glyphs of the font's character map.
     pub unshaped: std::collections::BTreeSet<(FontId, ShapeFailure)>,
     /// Each font with a glyph whose ink the layout asked for and the caller could not measure,
     /// with the cause. The layout places that glyph as one without ink.
     pub ink_not_measured: std::collections::BTreeSet<(FontId, OutlineError)>,
+    /// Rendered `.notdef` glyphs grouped by `(font, UnicodeBlock)` with occurrence counts.
+    pub missing_glyphs: std::collections::BTreeMap<(Option<FontId>, crate::UnicodeBlock), u32>,
     /// Each family whose text the layout left out because the caller has no face for it, nor
     /// for a family that Word draws in its place: the family that the text asks for, `None`
     /// for text that names no font, with the families tried, in order.
@@ -508,9 +535,21 @@ pub struct FontNotes {
 impl FontNotes {
     /// Adds the notes of `other`; a note that both hold stays one.
     pub fn add(&mut self, other: Self) {
-        self.substituted.extend(other.substituted);
+        self.matched.extend(other.matched);
+        for (key, resolution) in other.substituted {
+            self.substituted
+                .entry(key)
+                .and_modify(|existing| *existing = (*existing).max(resolution))
+                .or_insert(resolution);
+        }
         self.unshaped.extend(other.unshaped);
         self.ink_not_measured.extend(other.ink_not_measured);
+        for (key, count) in other.missing_glyphs {
+            self.missing_glyphs
+                .entry(key)
+                .and_modify(|existing| *existing = existing.saturating_add(count))
+                .or_insert(count);
+        }
         self.not_drawn.extend(other.not_drawn);
         self.faceless.extend(other.faceless);
     }
@@ -1076,23 +1115,34 @@ impl<'a> Shaper<'a> {
         (self.has_glyph(face, letter) && family(self, face) == family(self, italic)).then_some(face)
     }
 
-    /// Notes the face that [`Self::find`] chose for a run when it is a face of another family
-    /// than the run asks for: one that stands in for the family, or one that the caller draws
-    /// the family with. Text that asks for no family gives no note.
-    fn note_substituted(
+    /// Notes the face that [`Self::find`] chose for a run: either a native match, a stand-in, or
+    /// a missing-font fallback. Text that asks for no family gives no note.
+    fn note_face(
         &mut self,
         slot: Option<&FontRef>,
         props: &RunProps,
-        (chosen, stand_in): (&ChosenFace, bool),
+        (chosen, origin): (&ChosenFace, FaceOrigin),
     ) {
-        if (stand_in || chosen.stands_in)
-            && let Some(family) = self.asked_family(slot, props)
-        {
-            let family = family.to_owned();
-            self.notes
-                .get_mut()
-                .substituted
-                .insert((family, chosen.font));
+        let Some(family) = self.asked_family(slot, props) else {
+            return;
+        };
+        let family = family.to_owned();
+        let notes = self.notes.get_mut();
+        match origin {
+            FaceOrigin::Own if !chosen.stands_in => {
+                notes.matched.insert((family, chosen.font));
+            }
+            FaceOrigin::Fallback => {
+                notes
+                    .substituted
+                    .insert((family, chosen.font), FontResolution::Fallback);
+            }
+            FaceOrigin::Own | FaceOrigin::StandIn => {
+                notes
+                    .substituted
+                    .entry((family, chosen.font))
+                    .or_insert(FontResolution::StandIn);
+            }
         }
     }
 
@@ -1105,8 +1155,8 @@ impl<'a> Shaper<'a> {
         script: Script,
     ) -> Option<FaceIndex> {
         let slot = font_slot(props, ascii);
-        let (mut chosen, stand_in) = self.find_noted(slot, props, script)?;
-        self.note_substituted(slot, props, (&chosen, stand_in));
+        let (mut chosen, origin) = self.find_noted(slot, props, script)?;
+        self.note_face(slot, props, (&chosen, origin));
         // A font made for East Asian text gives the lines of its East Asian and Latin text
         // more room, and not those of its complex script text.
         if script == Script::Complex {
@@ -1200,7 +1250,7 @@ impl<'a> Shaper<'a> {
             standing: Standing {
                 synthetic_bold: chosen.synthetic_bold,
                 synthetic_italic: chosen.synthetic_italic,
-                font: stand_in,
+                font: origin != FaceOrigin::Own,
             },
         };
         self.apply_face_effects(&mut face, props);
@@ -2814,8 +2864,8 @@ impl<'a> Shaper<'a> {
     }
 
     /// The face of a run's text of `script`, from the first of its [face sources] that the
-    /// caller has, and whether it stands in for the family that the run asks for: every face
-    /// other than the family's own does.
+    /// caller has, together with whether it came from the requested family, a stand-in, or a
+    /// missing-font fallback.
     ///
     /// [face sources]: Self::face_sources
     fn find(
@@ -2823,7 +2873,7 @@ impl<'a> Shaper<'a> {
         slot: Option<&FontRef>,
         props: &RunProps,
         script: Script,
-    ) -> Option<(ChosenFace, bool)> {
+    ) -> Option<(ChosenFace, FaceOrigin)> {
         let written = self.asked_family(slot, props);
         let family = written.map(FamilyName::new);
         // The math font itself asks for the upright regular face: its bold and italic are the
@@ -2836,7 +2886,12 @@ impl<'a> Shaper<'a> {
         self.face_sources(written, family.as_ref(), script)
             .find_map(|source| {
                 let chosen = self.face_of(&source, bold, italic)?;
-                Some((chosen, !matches!(source, FaceSource::Own(_))))
+                let origin = match source {
+                    FaceSource::Own(_) => FaceOrigin::Own,
+                    FaceSource::StandIn(_) | FaceSource::FamilySubstitute(_) => FaceOrigin::StandIn,
+                    FaceSource::Fallback(_) => FaceOrigin::Fallback,
+                };
+                Some((chosen, origin))
             })
     }
 
@@ -2847,7 +2902,7 @@ impl<'a> Shaper<'a> {
         slot: Option<&FontRef>,
         props: &RunProps,
         script: Script,
-    ) -> Option<(ChosenFace, bool)> {
+    ) -> Option<(ChosenFace, FaceOrigin)> {
         let found = self.find(slot, props, script);
         if found.is_none() {
             let faceless = self.asked_and_tried(slot, props, script);

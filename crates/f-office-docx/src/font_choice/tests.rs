@@ -559,31 +559,43 @@ fn says_whether_a_described_face_has_the_layout_of_the_targets_face() {
     let sans = db
         .add_font(with_names(CARLITO, "Liberation Sans", "Version 2.1"))
         .unwrap()[0];
-    let answers = |environment: &FontEnvironment, font| {
+    let answers = |environment: &FontEnvironment, asked: &str, font| {
         let choice = FontChoice::new(&db, environment, &with_line(HelveticaLine::TwelveTenthsEm));
-        (choice.face_version(font), choice.substitute_layout(font))
+        (
+            choice.face_version(font),
+            choice.substitute_layout(&FamilyName::new(asked), font),
+        )
     };
     let version = |text: &str| Some(text.to_owned());
     let windows = own_regular("Arial", "Version 7.06", None);
     let mac = own_regular("Arial", "Version 5.01.2x", None);
     assert_eq!(
-        answers(&windows, arimo_cf),
+        answers(&windows, "Arial", arimo_cf),
         (version("7.06.1"), SubstituteLayout::Exact)
+    );
+    // An uninstalled custom font falling back to an exact stand-in for Arial is Fallback, not Exact.
+    assert_eq!(
+        answers(&windows, "MyBrandFont", arimo_cf),
+        (version("7.06.1"), SubstituteLayout::Fallback)
     );
     let other = SubstituteLayout::OtherVersion {
         family: Name::new("Arial"),
         made_for: Name::new("7.06"),
         target: Name::new("5.01.2x"),
     };
-    assert_eq!(answers(&mac, arimo_cf), (version("7.06.1"), other));
+    assert_eq!(answers(&mac, "Arial", arimo_cf), (version("7.06.1"), other));
     let nothing = FontEnvironment::default();
     assert_eq!(
-        answers(&nothing, arimo_cf),
+        answers(&nothing, "Arial", arimo_cf),
         (version("7.06.1"), SubstituteLayout::Widths)
     );
     assert_eq!(
-        answers(&windows, sans),
+        answers(&windows, "Arial", sans),
         (version("2.1"), SubstituteLayout::Widths)
+    );
+    assert_eq!(
+        answers(&windows, "MyBrandFont", sans),
+        (version("2.1"), SubstituteLayout::Fallback)
     );
 }
 
@@ -1126,7 +1138,7 @@ fn lays_out_a_symbol_stand_in_face_as_its_font_and_names_the_face_that_draws_it(
         let family = choice.layout_family(font);
         let layout = (
             family.as_deref(),
-            choice.substitute_layout(font),
+            choice.substitute_layout(&FamilyName::new("Wingdings"), font),
             choice.classification(font),
         );
         let expected = (
@@ -1135,6 +1147,10 @@ fn lays_out_a_symbol_stand_in_face_as_its_font_and_names_the_face_that_draws_it(
             Some(widths.classification),
         );
         assert_eq!(layout, expected);
+        assert_eq!(
+            choice.substitute_layout(&FamilyName::new("MyCustomSymbol"), font),
+            SubstituteLayout::Fallback
+        );
         // A warning names the face that draws it.
         let names = (choice.family_name(font), choice.face_version(font));
         assert_eq!(names, (choice.family_name(noto), choice.face_version(noto)));

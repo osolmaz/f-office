@@ -2639,6 +2639,29 @@ fn hanging_indent_first_line_beside_left_drawing_keeps_first_start_before_mode_1
 }
 
 #[test]
+fn smartart_tall_baselines() {
+    use super::decisions::SmartArtSpacing;
+    use crate::profile::{Profile, Target};
+    use crate::quirks::SmartArtLowSpacing;
+    let u = Length::from_units;
+    let mut quirks = Profile::of(Target::base()).unwrap().quirks();
+    quirks.smartart_low_spacing = SmartArtLowSpacing::ScaledAscent;
+    assert_eq!(
+        SmartArtSpacing::of(&quirks).tall_baseline((u(80), u(20), u(150))),
+        None
+    );
+    quirks.smartart_low_spacing = SmartArtLowSpacing::FullDescent;
+    let spacing = SmartArtSpacing::of(&quirks);
+    // When ascent >= 3/4 of single (e.g., Arial/Calibri), baseline is 3/4 of line height.
+    assert_eq!(spacing.tall_baseline((u(80), u(20), u(150))), Some(u(112)));
+    assert_eq!(spacing.tall_baseline((u(80), u(20), u(200))), Some(u(150)));
+    // When ascent < 3/4 of single (e.g., Courier New), baseline starts from ascent and adds
+    // 3/4 of the extra spacing above single.
+    assert_eq!(spacing.tall_baseline((u(70), u(30), u(150))), Some(u(107)));
+    assert_eq!(spacing.tall_baseline((u(70), u(30), u(200))), Some(u(145)));
+}
+
+#[test]
 fn keep_lines_paragraph_before_mode_15_shifts_to_wrap_top_when_line_overlaps_it() {
     use super::testing::{NORMAL, find, lay_out};
     use crate::ns::{A, WP, WPS};
@@ -2671,4 +2694,110 @@ fn keep_lines_paragraph_before_mode_15_shifts_to_wrap_top_when_line_overlaps_it(
     assert_eq!(find(&m14_keep, 'B').2 - find(&m14_plain, 'B').2, dots(120));
     // Mode 15 with keepLines does not move B.
     assert_eq!(find(&m15_keep, 'B').2, find(&m14_plain, 'B').2);
+}
+
+#[test]
+fn at_least_line_spacing_pads_single_line_to_document_grid_pitch() {
+    use super::testing::{NORMAL, find, lay_out};
+    let make = |grid: &str, spacing: &str, snap: &str| {
+        format!(
+            concat!(
+                r#"<w:p><w:pPr>{snap}<w:spacing w:before="0" w:after="0" {spacing}/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr>{snap}<w:spacing w:before="0" w:after="0" {spacing}/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>{grid}</w:sectPr>"#,
+            ),
+            grid = grid,
+            spacing = spacing,
+            snap = snap,
+        )
+    };
+    let grid = r#"<w:docGrid w:type="lines" w:linePitch="360"/>"#; // 18 pt pitch
+    // atLeast 15 pt < 18 pt pitch: snaps line height to 18 pt pitch (same as single on grid).
+    let below_pitch = lay_out(
+        &make(grid, r#"w:line="300" w:lineRule="atLeast""#, ""),
+        NORMAL,
+        Some(15),
+    );
+    let single_grid = lay_out(
+        &make(grid, r#"w:line="240" w:lineRule="auto""#, ""),
+        NORMAL,
+        Some(15),
+    );
+    assert_eq!(find(&below_pitch, 'A').2, find(&single_grid, 'A').2);
+    assert_eq!(find(&below_pitch, 'B').2, find(&single_grid, 'B').2);
+    // atLeast 22 pt > 18 pt pitch: keeps 22 pt step, lifts baseline above no-grid atLeast 22 pt.
+    let above_pitch = lay_out(
+        &make(grid, r#"w:line="440" w:lineRule="atLeast""#, ""),
+        NORMAL,
+        Some(15),
+    );
+    let no_grid = lay_out(
+        &make("", r#"w:line="440" w:lineRule="atLeast""#, ""),
+        NORMAL,
+        Some(15),
+    );
+    let snap_off = lay_out(
+        &make(
+            grid,
+            r#"w:line="440" w:lineRule="atLeast""#,
+            r#"<w:snapToGrid w:val="0"/>"#,
+        ),
+        NORMAL,
+        Some(15),
+    );
+    assert!(find(&above_pitch, 'A').2 < find(&no_grid, 'A').2);
+    assert_eq!(find(&snap_off, 'A').2, find(&no_grid, 'A').2);
+    // exact 22 pt ignores the document grid.
+    let exact_grid = lay_out(
+        &make(grid, r#"w:line="440" w:lineRule="exact""#, ""),
+        NORMAL,
+        Some(15),
+    );
+    let exact_plain = lay_out(
+        &make("", r#"w:line="440" w:lineRule="exact""#, ""),
+        NORMAL,
+        Some(15),
+    );
+    assert_eq!(find(&exact_grid, 'A').2, find(&exact_plain, 'A').2);
+}
+
+#[test]
+fn zero_at_least_line_spacing_leaves_paragraph_off_document_grid() {
+    use super::testing::{NORMAL, find, lay_out};
+    let make = |grid: &str, spacing: &str| {
+        format!(
+            concat!(
+                r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" {spacing}/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" {spacing}/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>{grid}</w:sectPr>"#,
+            ),
+            grid = grid,
+            spacing = spacing,
+        )
+    };
+    let grid = r#"<w:docGrid w:type="lines" w:linePitch="360"/>"#;
+    let zero_grid = lay_out(
+        &make(grid, r#"w:line="0" w:lineRule="atLeast""#),
+        NORMAL,
+        Some(15),
+    );
+    let zero_plain = lay_out(
+        &make("", r#"w:line="0" w:lineRule="atLeast""#),
+        NORMAL,
+        Some(15),
+    );
+    let one_twip_grid = lay_out(
+        &make(grid, r#"w:line="1" w:lineRule="atLeast""#),
+        NORMAL,
+        Some(15),
+    );
+    let single_grid = lay_out(
+        &make(grid, r#"w:line="240" w:lineRule="auto""#),
+        NORMAL,
+        Some(15),
+    );
+    assert_eq!(find(&zero_grid, 'A').2, find(&zero_plain, 'A').2);
+    assert_eq!(find(&zero_grid, 'B').2, find(&zero_plain, 'B').2);
+    assert_eq!(find(&one_twip_grid, 'A').2, find(&single_grid, 'A').2);
+    assert_eq!(find(&one_twip_grid, 'B').2, find(&single_grid, 'B').2);
 }

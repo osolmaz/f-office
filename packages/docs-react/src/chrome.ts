@@ -1,6 +1,7 @@
 import {
   fixedValue,
   type CommandId,
+  type FidelityReport,
   type FontMode,
   type OpenProgress,
 } from "@f-office/docs/chrome";
@@ -26,6 +27,8 @@ export type ChromeState = {
   readonly layoutComplete: boolean;
   /** Active loading/pagination progress snapshot, or `null` when idle. */
   readonly progress: OpenProgress | null;
+  /** Typed rendering fidelity report once layout completes, or `null` when unavailable. */
+  readonly fidelity: FidelityReport | null;
   readonly theme: Theme;
   readonly fonts: FontMode;
   /** Whether the browser supports reading locally installed fonts. */

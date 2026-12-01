@@ -191,6 +191,7 @@ impl Document {
                     tables: Vec::new(),
                     text_blocks,
                     text_map,
+                    fidelity: crate::FidelityReport::default(),
                 };
                 let progress = LayoutProgress {
                     page_count,
@@ -340,6 +341,7 @@ pub(crate) fn finish_laid_out(
         text_map,
         tables: _,
         writer,
+        matched_fonts,
     } = laid_out.value;
     #[cfg(any(test, feature = "development"))]
     let f_office_docx::LaidOut {
@@ -349,8 +351,10 @@ pub(crate) fn finish_laid_out(
         text_map,
         tables,
         writer,
+        matched_fonts,
     } = laid_out.value;
     let list = post_process_list(list, &writer, &mut warnings);
+    let fidelity = crate::FidelityReport::from_parts(&matched_fonts, &warnings);
     let doc = Document {
         list,
         #[cfg(any(test, feature = "development"))]
@@ -359,6 +363,7 @@ pub(crate) fn finish_laid_out(
         tables,
         text_blocks,
         text_map,
+        fidelity,
     };
     (doc, warnings)
 }

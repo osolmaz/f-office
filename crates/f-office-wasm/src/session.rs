@@ -74,7 +74,23 @@ pub struct Session {
     words: Words,
     progressive_draft: bool,
     staged: Option<f_office::PreparedDocument>,
+    staged_input: Option<(OpenInput, Option<String>)>,
     open: Option<Open>,
+}
+
+#[derive(Clone)]
+enum OpenInput {
+    Bytes(Arc<[u8]>),
+    Source(Arc<dyn RandomAccessRead>),
+}
+
+impl fmt::Debug for OpenInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes(bytes) => f.debug_tuple("Bytes").field(&bytes.len()).finish(),
+            Self::Source(_) => f.write_str("Source(..)"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -82,6 +98,7 @@ struct Open {
     document: Document,
     viewer: Viewer,
     continuation: Option<f_office::LayoutContinuation>,
+    input: Option<(OpenInput, Option<String>)>,
     last_blocks_total: usize,
     last_pass: u8,
 }
@@ -128,13 +145,44 @@ impl Session {
         }
     }
 
-    /// Adds the faces of a font file and returns how many it holds.
+    /// Adds the faces of a font file and returns how many it holds. When a document is already
+    /// open, re-lays it out with the updated font set so its pages and [`Session::fidelity`]
+    /// reflect the newly added faces immediately.
     ///
     /// # Errors
     ///
-    /// Returns an error when the data is no font.
+    /// Returns an error when the data is no font or re-layout fails.
     pub fn add_font(&mut self, data: &[u8]) -> Result<u32, Error> {
-        Ok(self.renderer.add_font(data)?)
+        let added = self.renderer.add_font(data)?;
+        self.relayout_open()?;
+        Ok(added)
+    }
+
+    fn relayout_open(&mut self) -> Result<(), Error> {
+        let Some((input, target)) = self.open.as_ref().and_then(|open| open.input.clone()) else {
+            return Ok(());
+        };
+        let opts = options(target.as_deref())?;
+        let document = match input {
+            OpenInput::Bytes(bytes) => self.renderer.open_docx(&bytes, &opts)?,
+            OpenInput::Source(source) => self.renderer.open_docx_source(source, &opts)?,
+        };
+        let Some(open) = self.open.as_mut() else {
+            return Ok(());
+        };
+        let old_count = open.document.page_count() as usize;
+        let new_count = document.page_count() as usize;
+        let invalidated: Vec<usize> = (0..old_count.max(new_count)).collect();
+        let outline = document.outline();
+        open.viewer
+            .sync_pages(document.page_points(), outline, &invalidated);
+        for story in TextStory::RUNNING {
+            open.viewer
+                .set_story_text(story, document.story_text(story));
+        }
+        open.document = document;
+        open.continuation = None;
+        Ok(())
     }
 
     /// Takes the word dictionaries from `blob` ([`Words::with_dictionaries`]), for the open
@@ -160,7 +208,8 @@ impl Session {
     /// Returns an error when no target has the ID or the file cannot be opened.
     pub fn open(&mut self, docx: &[u8], target: Option<&str>) -> Result<String, Error> {
         let document = self.renderer.open_docx(docx, &options(target)?)?;
-        Ok(self.finish_open(document))
+        let input = (OpenInput::Bytes(Arc::from(docx)), target.map(str::to_owned));
+        Ok(self.finish_open_with(document, None, None, Some(input)))
     }
 
     /// Opens a random-access DOCX `source` for `target` without copying the full archive into
@@ -174,8 +223,11 @@ impl Session {
         source: Arc<dyn RandomAccessRead>,
         target: Option<&str>,
     ) -> Result<String, Error> {
-        let document = self.renderer.open_docx_source(source, &options(target)?)?;
-        Ok(self.finish_open(document))
+        let document = self
+            .renderer
+            .open_docx_source(Arc::clone(&source), &options(target)?)?;
+        let input = (OpenInput::Source(source), target.map(str::to_owned));
+        Ok(self.finish_open_with(document, None, None, Some(input)))
     }
 
     /// Opens and parses `docx` once, stages it on the session for [`Session::begin_open_staged`],
@@ -187,7 +239,8 @@ impl Session {
     pub fn stage_docx(&mut self, docx: &[u8], target: Option<&str>) -> Result<String, Error> {
         let prepared = f_office::PreparedDocument::open(docx, &options(target)?)
             .map_err(crate::Error::Docx)?;
-        Ok(self.store_staged(prepared))
+        let input = (OpenInput::Bytes(Arc::from(docx)), target.map(str::to_owned));
+        Ok(self.store_staged(prepared, input))
     }
 
     /// Opens and parses a random-access DOCX `source` once, stages it on the session for
@@ -202,18 +255,25 @@ impl Session {
         source: Arc<dyn RandomAccessRead>,
         target: Option<&str>,
     ) -> Result<String, Error> {
-        let prepared = f_office::PreparedDocument::open_source(source, &options(target)?)
-            .map_err(crate::Error::Docx)?;
-        Ok(self.store_staged(prepared))
+        let prepared =
+            f_office::PreparedDocument::open_source(Arc::clone(&source), &options(target)?)
+                .map_err(crate::Error::Docx)?;
+        let input = (OpenInput::Source(source), target.map(str::to_owned));
+        Ok(self.store_staged(prepared, input))
     }
 
-    fn store_staged(&mut self, prepared: f_office::PreparedDocument) -> String {
+    fn store_staged(
+        &mut self,
+        prepared: f_office::PreparedDocument,
+        input: (OpenInput, Option<String>),
+    ) -> String {
         let needs: Vec<Value> = prepared
             .font_needs()
             .into_iter()
             .map(|(family, tried)| json!({ "family": family, "tried": tried }))
             .collect();
         self.staged = Some(prepared);
+        self.staged_input = Some(input);
         Value::Array(needs).to_string()
     }
 
@@ -225,8 +285,9 @@ impl Session {
     /// Returns an error when no document is staged or opening fails.
     pub fn begin_open_staged(&mut self) -> Result<String, Error> {
         let prepared = self.staged.take().ok_or(Error::NotOpen)?;
+        let input = self.staged_input.take();
         let (document, continuation, progress) = self.renderer.begin_open_prepared(prepared)?;
-        Ok(self.finish_open_with(document, continuation, Some(&progress)))
+        Ok(self.finish_open_with(document, continuation, Some(&progress), input))
     }
 
     /// Advances incremental layout by up to `max_blocks` body blocks, syncing newly completed
@@ -276,6 +337,7 @@ impl Session {
             "blocksDone": open.last_blocks_total,
             "blocksTotal": open.last_blocks_total,
             "pass": open.last_pass,
+            "fidelity": fidelity_json(open.document.fidelity()),
         })
         .to_string()
     }
@@ -305,6 +367,9 @@ impl Session {
             open.viewer
                 .set_story_text(story, open.document.story_text(story));
         }
+        let fidelity = progress
+            .complete
+            .then(|| fidelity_json(open.document.fidelity()));
         json!({
             "pageCount": progress.page_count,
             "outline": outline_json,
@@ -313,12 +378,9 @@ impl Session {
             "blocksDone": progress.blocks_done,
             "blocksTotal": progress.blocks_total,
             "pass": progress.pass,
+            "fidelity": fidelity,
         })
         .to_string()
-    }
-
-    fn finish_open(&mut self, document: Document) -> String {
-        self.finish_open_with(document, None, None)
     }
 
     fn finish_open_with(
@@ -326,21 +388,25 @@ impl Session {
         document: Document,
         continuation: Option<f_office::LayoutContinuation>,
         progress: Option<&f_office::LayoutProgress>,
+        input: Option<(OpenInput, Option<String>)>,
     ) -> String {
         let outline = document.outline();
         let page_count = document.page_count();
         let blocks_done = progress.map_or(page_count as usize, |p| p.blocks_done);
         let blocks_total = progress.map_or(page_count as usize, |p| p.blocks_total);
         let pass = progress.map_or(1, |p| p.pass);
+        let complete = progress.is_none_or(|p| p.complete);
+        let fidelity = complete.then(|| fidelity_json(document.fidelity()));
         let facts = json!({
             "pageCount": page_count,
             "outline": outline.iter().map(outline_entry).collect::<Vec<_>>(),
             "zoomSteps": STEPS,
             "smallestZoom": SMALLEST,
-            "complete": progress.is_none_or(|p| p.complete),
+            "complete": complete,
             "blocksDone": blocks_done,
             "blocksTotal": blocks_total,
             "pass": pass,
+            "fidelity": fidelity,
         });
         let mut viewer = Viewer::new(document.page_points(), outline);
         viewer.set_progressive_draft(self.progressive_draft);
@@ -352,10 +418,21 @@ impl Session {
             document,
             viewer,
             continuation,
+            input,
             last_blocks_total: blocks_total,
             last_pass: pass,
         });
         facts.to_string()
+    }
+
+    /// Typed rendering fidelity summary of the open document, as JSON ([`fidelity_json`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no document is open.
+    pub fn fidelity(&self) -> Result<String, Error> {
+        let open = self.open.as_ref().ok_or(Error::NotOpen)?;
+        Ok(fidelity_json(open.document.fidelity()).to_string())
     }
 
     /// Gives the viewer the viewport's size in CSS pixels and the device pixel ratio.
@@ -1030,4 +1107,51 @@ pub fn down(
 #[must_use]
 pub fn handled_json(handled: Handled) -> String {
     json!({ "changed": handled.changed, "ended": handled.ended }).to_string()
+}
+
+/// Typed rendering fidelity summary as JSON: `{"level", "fonts", "missingGlyphs", "omissions"}`.
+#[must_use]
+pub fn fidelity_json(report: &f_office::FidelityReport) -> Value {
+    let fonts: Vec<Value> = report
+        .fonts
+        .iter()
+        .map(|font| {
+            json!({
+                "asked": font.asked.as_ref().map(f_office::Name::as_str),
+                "used": font.used.as_ref().map(f_office::Name::as_str),
+                "version": font.version.as_ref().map(f_office::Name::as_str),
+                "matchKind": font.match_kind.as_str(),
+            })
+        })
+        .collect();
+    let missing_glyphs: Vec<Value> = report
+        .missing_glyphs
+        .iter()
+        .map(|group| {
+            json!({
+                "font": group.font.as_ref().map(f_office::Name::as_str),
+                "block": group.block.kind(),
+                "blockLabel": group.block.label(),
+                "count": group.count,
+            })
+        })
+        .collect();
+    let omissions: Vec<Value> = report
+        .omissions
+        .iter()
+        .map(|omission| {
+            json!({
+                "kind": omission.kind.as_str(),
+                "label": omission.kind.label(),
+                "count": omission.count,
+                "degraded": omission.degraded,
+            })
+        })
+        .collect();
+    json!({
+        "level": report.level.as_str(),
+        "fonts": fonts,
+        "missingGlyphs": missing_glyphs,
+        "omissions": omissions,
+    })
 }

@@ -249,6 +249,13 @@ pub(super) const CHAPTER_SEPARATOR: &Values<ChapterSeparator> = &Values::new(&[
 ]);
 
 impl Section {
+    /// Whether this section shares the same physical page size and orientation as `other`.
+    pub(crate) fn same_page_size(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.orientation == other.orientation
+    }
+
     /// Writes a page number in the section's page number format.
     #[must_use]
     pub fn page_number(&self, number: i64) -> String {

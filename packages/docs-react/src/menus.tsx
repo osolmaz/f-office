@@ -170,7 +170,12 @@ const FONT_NAMES: Record<FontMode, string> = {
   installed: "Installed fonts",
 };
 
-function FontsMenu({ state, calls, choice }: MenuProps & { choice: Choice }) {
+function FontsMenu({
+  state,
+  calls,
+  choice,
+  onShowFidelity,
+}: MenuProps & { choice: Choice; onShowFidelity: () => void }) {
   return (
     <MenubarSub>
       <MenubarSubTrigger>Fonts</MenubarSubTrigger>
@@ -188,6 +193,15 @@ function FontsMenu({ state, calls, choice }: MenuProps & { choice: Choice }) {
             {FONT_NAMES.installed}
           </MenubarRadioItem>
         </MenubarRadioGroup>
+        <MenubarSeparator />
+        <MenubarItem
+          disabled={state.fidelity === null}
+          onSelect={() => {
+            choice.choose(onShowFidelity);
+          }}
+        >
+          Document fonts…
+        </MenubarItem>
         {!state.installedFonts && (
           <>
             <MenubarSeparator />
@@ -201,7 +215,9 @@ function FontsMenu({ state, calls, choice }: MenuProps & { choice: Choice }) {
   );
 }
 
-function ViewMenu(props: MenuProps & { choice: Choice }) {
+function ViewMenu(
+  props: MenuProps & { choice: Choice; onShowFidelity: () => void },
+) {
   const { state, calls } = props;
   return (
     <Menu title="View" calls={calls} choice={props.choice}>
@@ -246,7 +262,7 @@ function ViewMenu(props: MenuProps & { choice: Choice }) {
  * Can be rendered inside {@link DocsHeader} or inside any host-provided custom header.
  */
 export function DocsMenuBar({ className }: { className?: string }) {
-  const { state, calls } = useDocs();
+  const { state, calls, setFidelityOpen } = useDocs();
   const chosen = useRef<(() => void) | null>(null);
   const choice: Choice = {
     choose: (command) => {
@@ -263,7 +279,12 @@ export function DocsMenuBar({ className }: { className?: string }) {
     <Menubar aria-label="Menus" className={className ?? "-ml-1.5"}>
       <FileMenu {...props} />
       <EditMenu {...props} />
-      <ViewMenu {...props} />
+      <ViewMenu
+        {...props}
+        onShowFidelity={() => {
+          setFidelityOpen(true);
+        }}
+      />
       <Menu title="Tools" calls={calls} choice={choice}>
         <Item id="advanced" {...props} />
       </Menu>

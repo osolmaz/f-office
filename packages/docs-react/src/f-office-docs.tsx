@@ -11,6 +11,7 @@ import {
   type DocsChrome,
   type DocsEvents,
   type DocsSource,
+  type FidelityReport,
   type FOfficeDocsElement,
   type FontSource,
   type HighlightItem,
@@ -49,6 +50,7 @@ export type FOfficeDocsProps = {
   onOpen?: (detail: DocsEvents["open"]) => void;
   onPagesChange?: (detail: DocsEvents["pageschange"]) => void;
   onProgress?: (progress: OpenProgress) => void;
+  onFidelityChange?: (fidelity: FidelityReport | null) => void;
   onViewChange?: (view: View) => void;
   onPageChange?: (detail: DocsEvents["pagechange"]) => void;
   onOutlineChange?: (detail: DocsEvents["outlinechange"]) => void;
@@ -92,6 +94,7 @@ export function FOfficeDocs({
   onOpen,
   onPagesChange,
   onProgress,
+  onFidelityChange,
   onViewChange,
   onPageChange,
   onOutlineChange,
@@ -110,6 +113,11 @@ export function FOfficeDocs({
   });
   const handleProgress = useEffectEvent((event: Event) => {
     onProgress?.((event as CustomEvent<DocsEvents["progress"]>).detail);
+  });
+  const handleFidelityChange = useEffectEvent((event: Event) => {
+    onFidelityChange?.(
+      (event as CustomEvent<DocsEvents["fidelitychange"]>).detail,
+    );
   });
   const handleViewChange = useEffectEvent((event: Event) => {
     onViewChange?.((event as CustomEvent<DocsEvents["viewchange"]>).detail);
@@ -167,6 +175,7 @@ export function FOfficeDocs({
     el.addEventListener("open", handleOpen);
     el.addEventListener("pageschange", handlePagesChange);
     el.addEventListener("progress", handleProgress);
+    el.addEventListener("fidelitychange", handleFidelityChange);
     el.addEventListener("viewchange", handleViewChange);
     el.addEventListener("pagechange", handlePageChange);
     el.addEventListener("outlinechange", handleOutlineChange);
@@ -177,6 +186,7 @@ export function FOfficeDocs({
       el.removeEventListener("open", handleOpen);
       el.removeEventListener("pageschange", handlePagesChange);
       el.removeEventListener("progress", handleProgress);
+      el.removeEventListener("fidelitychange", handleFidelityChange);
       el.removeEventListener("viewchange", handleViewChange);
       el.removeEventListener("pagechange", handlePageChange);
       el.removeEventListener("outlinechange", handleOutlineChange);

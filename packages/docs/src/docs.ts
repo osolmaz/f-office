@@ -8,6 +8,7 @@ import type { ViewerEvents } from "./viewer/element.js";
 import type {
   DocsOptions,
   DocsSource,
+  FidelityReport,
   HighlightItem,
   LoadedDocumentInfo,
   ScrollToOptions,
@@ -83,6 +84,12 @@ export class FOfficeDocs {
       ).detail;
       options.onProgress?.(detail);
     });
+    element.addEventListener("fidelitychange", (event) => {
+      const detail = (
+        event as unknown as CustomEvent<ViewerEvents["fidelitychange"]>
+      ).detail;
+      options.onFidelityChange?.(detail);
+    });
     element.addEventListener("pagechange", (event) => {
       const detail = (event as CustomEvent<ViewerEvents["pagechange"]>).detail;
       options.onPageChange?.(detail.page, this.#pageCount);
@@ -106,6 +113,11 @@ export class FOfficeDocs {
   /** The underlying `<f-office-docs>` custom element. */
   get element(): FOfficeDocsElement {
     return this.#element;
+  }
+
+  /** Typed rendering fidelity report for the open document, or `null` before layout finishes. */
+  get fidelity(): FidelityReport | null {
+    return this.#element.fidelity;
   }
 
   /** Whether the viewer is in read-only mode. */

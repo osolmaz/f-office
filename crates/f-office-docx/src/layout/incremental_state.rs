@@ -425,10 +425,7 @@ impl<'a> Layout<'a> {
         };
         let end = raw_end.clamp(cursor.section_begin, blocks.len());
         let part = blocks.get(cursor.section_begin..end).unwrap_or_default();
-        let continuous = self
-            .sections
-            .get(index + 1)
-            .is_some_and(|s| s.start == SectionStart::Continuous);
+        let continuous = self.continues_on_same_page(index + 1);
 
         if !cursor.section_entered
             && self.enter_section(index, start, part, continuous, cursor, processed)

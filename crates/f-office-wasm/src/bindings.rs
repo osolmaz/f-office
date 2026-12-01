@@ -218,6 +218,12 @@ impl JsDocument {
         warnings.map(|(warning, _)| warning.to_string()).collect()
     }
 
+    /// Returns the typed rendering fidelity report as JSON ([`crate::fidelity_json`]).
+    #[must_use]
+    pub fn fidelity(&self) -> String {
+        crate::fidelity_json(self.0.fidelity()).to_string()
+    }
+
     /// Returns the fonts that the layout looked for and the renderer lacks, each once, with the
     /// families that the target tries for each. This includes fallback fonts looked up for
     /// characters that the primary fonts lack.

@@ -1028,6 +1028,8 @@ impl Layout<'_> {
         self.layout_without_warnings(|layout| {
             if drawing.room == Room::TextBox {
                 layout.story_end(section, &drawing.blocks, text_top, story)
+            } else if drawing.box_text == crate::floating::BoxText::SmartArt {
+                layout.smartart_text_end(section, &drawing.blocks, text_top, story)
             } else {
                 layout.story_in(section, &drawing.blocks, text_top, story).1
             }

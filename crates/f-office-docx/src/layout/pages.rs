@@ -538,6 +538,22 @@ impl<'a> Layout<'a> {
             .end_below_space_after()
     }
 
+    /// Where a SmartArt shape's story laid out from `top` ends: at the bottom of its last line's
+    /// text (`unrounded_baseline + descent`) when that line has automatic spacing above single
+    /// spacing (dropping the trailing extra line-spacing slack below the last line's descent),
+    /// and otherwise at [`Self::end_of_story`].
+    pub(super) fn smartart_text_end(
+        &mut self,
+        section: &Section,
+        blocks: &[Block],
+        top: Length,
+        story: Story,
+    ) -> Length {
+        let layout = self.story_layout(section, blocks, top, story);
+        decisions::SmartArtSpacing::of(&self.context.quirks)
+            .text_end(layout.output.placed.last(), layout.end_of_story())
+    }
+
     /// Where the footnote `number` ends when it starts at 0, without the space after its last
     /// paragraph, and that paragraph.
     pub(super) fn note_end(

@@ -291,10 +291,10 @@ pub trait Fonts {
         let _ = font;
         None
     }
-    /// Returns how the layout of a font that draws another family stands to that family's, for
-    /// the warning of a substituted font. A caller that does not know keeps this default.
-    fn substitute_layout(&self, font: FontId) -> SubstituteLayout {
-        let _ = font;
+    /// Returns how the layout of `font` stands to the requested family `asked`, for the warning
+    /// of a substituted font. A caller that does not know keeps this default.
+    fn substitute_layout(&self, asked: &FamilyName, font: FontId) -> SubstituteLayout {
+        let _ = (asked, font);
         SubstituteLayout::Widths
     }
     /// Returns the classification of a font in its `OS/2` table, by which the target chooses
@@ -546,8 +546,8 @@ pub use text_blocks::{Address, AddressError, AddressStep, TextBlock, TextBlockKi
 pub use text_map::{StoryBookmark, StoryLink, StoryParagraph, TextLine, TextMap, TextStory};
 pub use warnings::{
     ChartReason, Drawing, DrawingMlFeature, DrawingMlWarning, Feature, GroupTransform, Limit,
-    MetafileRecordType, MetafileWarning, NoteKind, ReadAs, Reason, SubstituteLayout, ValuePlace,
-    Warned, Warning, Warnings,
+    MatchedFont, MetafileRecordType, MetafileWarning, NoteKind, ReadAs, Reason, SubstituteLayout,
+    UnicodeBlock, ValuePlace, Warned, Warning, Warnings,
 };
 
 /// The layout's own choices: the choices of `f_office::Options` that the layout reads, which
@@ -609,6 +609,8 @@ pub struct LaidOut {
     pub tables: Vec<TableColumns>,
     /// The PDF writer of the configuration's target, which writes the pages.
     pub writer: f_office_paint::Writer,
+    /// Fonts requested by the document that resolved natively (not via stand-in or fallback).
+    pub matched_fonts: Vec<MatchedFont>,
 }
 
 /// The first warnings of a package's layout: one for each entry that the package skips as
@@ -859,7 +861,7 @@ impl LaidOut {
     ///
     /// When the web settings part did not read, as [`web_settings::HtmlDivs::finish`] says.
     fn of(
-        pass: Pass,
+        mut pass: Pass,
         (body, styles, paragraphs): (&body::Body, &Styles, text_addresses::StoryParagraphs),
         (html_divs, fonts, writer): (
             web_settings::HtmlDivs<'_>,
@@ -872,7 +874,9 @@ impl LaidOut {
         warnings.extend(pass.warnings, std::convert::identity);
         // The web settings part, read when a paragraph named a div.
         warnings.extend(html_divs.finish()?, std::convert::identity);
+        warnings::collect_missing_glyphs(&pass.list, &mut pass.font_notes.missing_glyphs);
         warnings::of_fonts(&pass.font_notes, fonts, &mut warnings);
+        let matched_fonts = warnings::matched_fonts(&pass.font_notes, fonts);
         let (lines, turned) = text_map::turned_apart(pass.lines);
         let toc = body.table_of_contents.as_ref();
         let text_blocks = text_blocks::text_blocks(&body.blocks, &lines, (styles, toc));
@@ -883,6 +887,7 @@ impl LaidOut {
             lines,
             tables: pass.tables,
             writer,
+            matched_fonts,
         };
         Ok(Warned::new(laid_out, warnings))
     }

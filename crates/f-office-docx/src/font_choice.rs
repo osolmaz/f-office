@@ -258,23 +258,36 @@ impl Fonts for FontChoice<'_> {
         Some(version_number(version).to_owned())
     }
 
-    fn substitute_layout(&self, font: FontId) -> SubstituteLayout {
-        // A symbol stand-in face lays out with Word's numbers of the target's file.
-        if self.symbol_face(font).is_some() {
-            return SubstituteLayout::Exact;
+    fn substitute_layout(&self, asked: &FamilyName, font: FontId) -> SubstituteLayout {
+        // A symbol stand-in face lays out with Word's numbers only for its own symbol family.
+        if let Some(face) = self.symbol_face(font) {
+            return if asked.is(&Self::symbol_family(&face)) {
+                SubstituteLayout::Exact
+            } else {
+                SubstituteLayout::Fallback
+            };
         }
         match self.described(font) {
-            Some(Described::Exact(_)) => SubstituteLayout::Exact,
+            Some(Described::Exact(at))
+                if self
+                    .environment
+                    .faces()
+                    .get(at)
+                    .is_some_and(|own| asked.is(&own.family)) =>
+            {
+                SubstituteLayout::Exact
+            }
             Some(Described::OtherVersion {
                 family,
                 made_for,
                 target,
-            }) => SubstituteLayout::OtherVersion {
+            }) if asked.is(&family) => SubstituteLayout::OtherVersion {
                 family: Name::new(&family),
                 made_for: Name::new(&made_for),
                 target: Name::new(&target),
             },
-            None => SubstituteLayout::Widths,
+            _ if self.is_stand_in_for(asked, font) => SubstituteLayout::Widths,
+            _ => SubstituteLayout::Fallback,
         }
     }
 
@@ -723,6 +736,17 @@ impl<'a> FontChoice<'a> {
             }
         }
         drawn_with
+    }
+
+    /// Whether `font` is a configured, built-in, or Compatifont stand-in for `asked`.
+    fn is_stand_in_for(&self, asked: &FamilyName, font: FontId) -> bool {
+        let Some(info) = self.db.info(font) else {
+            return false;
+        };
+        let used = FamilyName::new(&info.family);
+        self.drawn_with(asked.as_str())
+            .iter()
+            .any(|candidate| used.is(candidate))
     }
 
     /// The family that draws `family` by the configuration (`fonts.use`) or else by
