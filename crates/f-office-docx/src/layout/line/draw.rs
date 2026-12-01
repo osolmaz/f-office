@@ -98,7 +98,8 @@ impl Layout<'_> {
         origin: Origin,
     ) -> (DrawnSteps, Option<Length>) {
         let stretched_bounds = (line.first_stretched(), line.last_visible());
-        let visual = crate::layout::bidi::visual(line, origin.right_to_left.is_some());
+        let units = decisions::mixed_run_units(&self.context.quirks);
+        let visual = crate::layout::bidi::visual(line, origin.right_to_left.is_some(), units);
         let order = VisualOrder {
             rtl: &visual.right_to_left,
             written: visual.written,
@@ -163,8 +164,8 @@ impl Layout<'_> {
                 origin.space_extra != Length::ZERO && order.is_stretched(&placed.piece, index),
             );
             self.tab(
-                (placed, x),
-                origin.baseline,
+                (index, placed, x),
+                &origin,
                 (&mut edge_steps, &mut steps),
                 &mut run,
             );
@@ -878,30 +879,36 @@ impl Layout<'_> {
         self.items.extend(items);
     }
 
-    /// Draws a tab's leader and its marks at `x`. A tab ends the run before it, so that the
-    /// run's fill and lines stop at the tab, and the tab draws those of its own run.
+    /// Draws the leader and the marks of the tab `placed`, the line's piece `index`, at `x`. A
+    /// tab ends the run before it, so that the run's fill and lines stop at the tab, and the
+    /// tab draws those of its own run.
     fn tab(
         &mut self,
-        (placed, x): (&Placed, Length),
-        baseline: Length,
+        (index, placed, x): (usize, &Placed, Length),
+        origin: &Origin,
         (edge_steps, steps): (&mut EdgeGlyphs, &mut Steps),
         run: &mut Option<RunBuilder>,
     ) {
         let (Piece::Tab(Some(face)) | Piece::PositionTab(Some(face), _)) = placed.piece else {
             return;
         };
+        let baseline = origin.baseline;
         let span = (x, placed.advance);
         if let Some(ch) = placed.leader {
+            let ends = decisions::drawn_leader_ends(&self.context.quirks, || {
+                edge_steps.leader_ends(&self.device, (index, placed, origin), span)
+            });
             edge_steps.finish(run.as_mut());
             self.flush(run.take(), baseline);
-            self.leader(face, ch, span, (baseline, steps));
+            self.leader(face, ch, (span, ends), (baseline, steps));
         }
         edge_steps.finish(run.as_mut());
         self.flush(run.take(), baseline);
         self.tab_marks(face, span, baseline);
     }
 
-    /// Fills a tab's space with leader characters that end where the tab ends. The PDF writer
+    /// Fills a tab's space with leader characters that end where the tab ends, or between the
+    /// drawn places `ends` of the text around the tab ([`leader_cells`]). The PDF writer
     /// draws a leader in text objects of [`params::LEADER_OBJECT_GLYPHS`] characters, counted
     /// from its first character. Each object starts at its first character's place, and the
     /// writer steps the characters after it as it steps text. The line's record `steps` gets
@@ -910,7 +917,7 @@ impl Layout<'_> {
         &mut self,
         face: FaceIndex,
         ch: char,
-        (x, width): (Length, Length),
+        (span, ends): ((Length, Length), Option<(Length, Length)>),
         (baseline, steps): (Length, &mut Steps),
     ) {
         let Some(glyph) = self.shaper.glyph(face, ch) else {
@@ -920,14 +927,9 @@ impl Layout<'_> {
         if step <= Length::ZERO {
             return;
         }
-        // Leader characters sit on a grid of their step from the page's left edge, and only
-        // those that fit fully inside the tab are drawn. The grid counts whole steps of the
-        // lengths in half-EMUs: up for the first and down for the last.
-        let edge = Length::ZERO;
-        let first = ((x - edge + step).units() - 1).div_euclid(step.units());
-        let last = (x + width - edge).units().div_euclid(step.units());
+        let (first, last) = leader_cells(span, ends, step);
         let count = (last - first).max(0);
-        let start = edge + step * first;
+        let start = step * first;
         let (size, em, stand_in) =
             self.shaper
                 .faces()
@@ -1921,6 +1923,29 @@ const fn visual_start(starts: bool, rtl: bool, before: Option<(bool, bool)>) -> 
     }
 }
 
+/// The first cell of a tab leader's grid of `step` that the leader draws, and the cell after
+/// its last. Leader characters sit on a grid of their step from the page's left edge, and the
+/// grid counts whole steps of the lengths in half-EMUs. The cells lie fully inside the tab's
+/// exact span `(x, width)`; or, with the tab's dot and the dot of the text after it as `ends`
+/// (`LeaderEnds::DrawnText`), fully between them.
+fn leader_cells(
+    (x, width): (Length, Length),
+    ends: Option<(Length, Length)>,
+    step: Length,
+) -> (i64, i64) {
+    let step = step.units();
+    match ends {
+        None => (
+            (x.units() + step - 1).div_euclid(step),
+            (x + width).units().div_euclid(step),
+        ),
+        Some((start, end)) => (
+            (start.units() + step - 1).div_euclid(step),
+            end.units().div_euclid(step),
+        ),
+    }
+}
+
 /// How far the exact place of the glyph after `placed`, a piece of a line that starts `start`
 /// past its column's edge (with the first line's own indent in it), moves before it goes to
 /// its dot. After a tab to a left stop, the device lands that glyph as
@@ -1929,6 +1954,18 @@ const fn visual_start(starts: bool, rtl: bool, before: Option<(bool, bool)>) -> 
 /// stop's own conversion less those of the line's start. Zero after any other piece or stop.
 fn stop_nudge(device: &Device, start: (Length, Length), placed: &Placed) -> Length {
     if !matches!(placed.piece, Piece::Tab(_)) || placed.tab != Some(TabKind::Left) {
+        return Length::ZERO;
+    }
+    device.stop_halves(start, placed.x + placed.advance)
+}
+
+/// How far the end of `placed`, a tab to a stop of any kind in a piece of a line that starts
+/// `start` past its column's edge, moves before it goes to its dot, where a leader ends with no
+/// glyph after the tab or after a left stop: the device takes the stop's dot as it takes the
+/// place of the glyph after a tab to a left stop ([`stop_nudge`]), also when the stop is a
+/// right or a center one. Zero after any other piece.
+fn stop_end_nudge(device: &Device, start: (Length, Length), placed: &Placed) -> Length {
+    if !matches!(placed.piece, Piece::Tab(_)) {
         return Length::ZERO;
     }
     device.stop_halves(start, placed.x + placed.advance)
@@ -2602,6 +2639,32 @@ impl EdgeGlyphs {
     ) -> (Option<crate::grid::EdgeCheck>, Option<Length>) {
         let checked = self.edge.take_checked().filter(|_| stepped).or(right);
         (checked, self.edge.take_start_place().filter(|_| stepped))
+    }
+
+    /// The drawn places between which the leader of the tab `placed`, the line's piece `index`
+    /// with the exact span `(x, width)`, fills its cells: the dot that the device gives the tab
+    /// as it gives a glyph whose exact place and advance are the tab's, after the glyphs before
+    /// it and with the edge check, and the dot that the first glyph after the tab takes, as
+    /// [`Self::place`] gives it. With no glyph after a tab to a right or a center stop, and
+    /// after a tab to a left stop, that dot is the stop's: the device converts the stop's
+    /// distance from the column's edge as it converts a line's start ([`stop_end_nudge`]).
+    /// `None` where the line keeps the PDF writer's steps.
+    fn leader_ends(
+        &self,
+        device: &Device,
+        (index, placed, origin): (usize, &Placed, &Origin),
+        (x, width): (Length, Length),
+    ) -> Option<(Length, Length)> {
+        let numbers = self.numbers?;
+        // The tab takes its dot on a copy of the steps: the line's own steps do not place the
+        // tab, and the glyph after it starts them again.
+        let mut edge = self.edge;
+        let start = edge.place(device, numbers, x, width);
+        let end = self.tabs.start_of(index).unwrap_or_else(|| {
+            let nudge = stop_end_nudge(device, (origin.start, origin.own), placed);
+            device.snap(x + width + nudge + origin.segment_rest)
+        });
+        Some((start + self.shift, end + self.shift))
     }
 
     /// The place of a leader character, as [`Self::place`] gives it, where `starts` alone

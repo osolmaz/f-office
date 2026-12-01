@@ -334,6 +334,36 @@ pub const CHART_GAP_WIDTH: i64 = 150;
 /// - status: specified
 pub const CHART_OVERLAP: i64 = 0;
 
+/// The gap in depth in front of and behind the columns of a 3-D bar chart that does not write
+/// one (`c:gapDepth`, ECMA-376 Part 1, the default of `ST_GapAmount`), in percent of a
+/// column's depth.
+///
+/// - unit: percent
+/// - status: specified
+pub const CHART_GAP_DEPTH: i64 = 150;
+
+/// The depth of a 3-D chart that does not write one (`c:depthPercent`, ECMA-376 Part 1, the
+/// default of `ST_DepthPercent`), in percent of its base: of a column's width for a
+/// 3-D column chart.
+///
+/// - unit: percent
+/// - status: specified
+pub const CHART_DEPTH_PERCENT: i64 = 100;
+
+/// The smallest and the largest depth of a 3-D chart (`c:depthPercent`, ECMA-376 Part 1, the
+/// bounds of `ST_DepthPercent`), in percent of its base.
+///
+/// - unit: percent
+/// - status: specified
+pub const CHART_DEPTH_PERCENTS: (i64, i64) = (20, 2_000);
+
+/// The largest gap in depth in front of and behind the columns of a 3-D bar chart
+/// (`c:gapDepth`, ECMA-376 Part 1, the largest `ST_GapAmount`), in percent of a column's depth.
+///
+/// - unit: percent
+/// - status: specified
+pub const CHART_LARGEST_GAP: i64 = 500;
+
 /// The major units that a value axis' automatic scale chooses from: these times a power of
 /// ten.
 ///
@@ -522,6 +552,78 @@ pub const CHART_PIE_3D_THICKNESS: (i64, i64) = (24, 100);
 /// - unit: share
 /// - status: measured
 pub const CHART_PIE_3D_MARGIN: (i64, i64) = (139, 10_000);
+
+/// The pixels of the picture of a 3-D column chart for each inch of its box, across and down.
+///
+/// - unit: pixels per inch
+/// - status: measured
+pub const CHART_COLUMN_3D_PIXELS_PER_INCH: i64 = 200;
+
+/// The room that the figure of a 3-D column chart leaves at each side of its picture, in
+/// pixels of the figure before its scale, whose front is its plot area at
+/// [`CHART_COLUMN_3D_PIXELS_PER_INCH`]: a numerator and a denominator.
+///
+/// - unit: pixels
+/// - status: measured
+pub const CHART_COLUMN_3D_MARGIN: (i64, i64) = (57, 10);
+
+/// The room that the figure of a 3-D column chart leaves beyond the depth of its floor, at the
+/// right and at the top, for a sine of one of the turn or the tilt, in pixels of the figure
+/// before its scale: a numerator and a denominator.
+///
+/// - unit: pixels
+/// - status: measured
+pub const CHART_COLUMN_3D_ROOM: (i64, i64) = (131, 10);
+
+/// How far each edge of the plot area of a 3-D column chart's figure lies from the edge of the
+/// plot area of its 2-D twin: the left, the top, the right and the bottom, each to the right or
+/// down.
+///
+/// - unit: points
+/// - status: measured
+pub const CHART_COLUMN_3D_PLOT_MOVES: [Length; 4] =
+    [emus(-1_143), emus(-1_016), emus(-1_397), emus(-2_159)];
+
+/// The win descents that the baseline of a value label of a 3-D column chart takes off the
+/// em and the win top, where a 2-D chart's takes [`CHART_LINES_VALUE_BASELINE_DESCENTS`].
+///
+/// - unit: win descents
+/// - status: fitted
+pub const CHART_COLUMN_3D_VALUE_BASELINE_DESCENTS: i64 = 2;
+
+/// How much further below the floor's front edge of a 3-D column chart a category label's
+/// baseline lies than a 2-D chart's below its plot area.
+///
+/// - unit: points
+/// - status: fitted
+pub const CHART_COLUMN_3D_CATEGORY_DROP: Length = emus(1_524);
+
+/// The share of its fill that the top of a 3-D column shows: a numerator and a denominator.
+///
+/// - unit: share
+/// - status: measured
+pub const CHART_COLUMN_3D_TOP_TONE: (i64, i64) = (762, 1_000);
+
+/// The share of its fill that the right side of a 3-D column shows: a numerator and a
+/// denominator.
+///
+/// - unit: share
+/// - status: measured
+pub const CHART_COLUMN_3D_SIDE_TONE: (i64, i64) = (640, 1_000);
+
+/// The share of its color that a gridline on the walls of a 3-D column chart shows: a
+/// numerator and a denominator.
+///
+/// - unit: share
+/// - status: measured
+pub const CHART_COLUMN_3D_LINE_TONE: (i64, i64) = (991, 1_000);
+
+/// The width of a gridline on the walls of a 3-D column chart's figure, before its scale, over
+/// the gridline's own width: a numerator and a denominator.
+///
+/// - unit: share
+/// - status: measured
+pub const CHART_COLUMN_3D_LINE_WIDTH: (i64, i64) = (4, 3);
 
 /// The pixels of the picture of a shape's outer shadow for each inch of the picture, across and
 /// down, without a blur; a blurred shadow's picture has the largest whole part of them at which
@@ -1783,6 +1885,13 @@ pub const EAST_ASIAN_SPACING_PARTS: i64 = 4;
 /// - unit: characters
 /// - status: specified
 pub const SYMBOL_AREA: [char; 2] = ['\u{F000}', '\u{F0FF}'];
+
+/// The depth of the stack of opening brackets at which the Unicode Bidirectional Algorithm
+/// stops looking for bracket pairs in a sequence of text (BD16): 63 brackets.
+///
+/// - unit: opening brackets
+/// - status: specified
+pub const BRACKET_PAIR_DEPTH: usize = 63;
 
 /// The character of the Symbol font's bullet, which Word's PDFs write as U+2022.
 ///

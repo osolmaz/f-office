@@ -690,3 +690,130 @@ fn gradient_scene_round_trips_and_draws_all_kinds() {
         assert!(pixels[2] > 220 && pixels[3] < 40);
     }
 }
+
+/// A length of `pixels` whole pixels.
+const fn whole(pixels: i64) -> PixelLength {
+    PixelLength(pixels * SUBPIXELS)
+}
+
+/// A column chart with a front of 400 × 200 pixels, a floor 100 deep and two columns, seen at
+/// a tilt of 30 degrees and a turn of 30 degrees, with a margin of 5 and a room of 10 pixels.
+fn column_chart() -> ColumnChart {
+    let mut chart = ColumnChart::new(
+        (Angle(30 * DEGREE), Angle(30 * DEGREE)),
+        (whole(400), whole(200)),
+        whole(100),
+        (whole(5), whole(10)),
+    );
+    chart.gridlines = [0, 100, 200]
+        .map(|up| WallLine::new(whole(up), whole(4), [217, 217, 217]))
+        .to_vec();
+    chart.columns = vec![
+        Column::new(
+            (whole(50), whole(150)),
+            whole(150),
+            (whole(25), whole(75)),
+            [[68, 114, 196], [52, 86, 149], [42, 72, 126]],
+        ),
+        Column::new(
+            (whole(250), whole(350)),
+            whole(50),
+            (whole(25), whole(75)),
+            [[237, 125, 49], [181, 94, 36], [151, 80, 30]],
+        ),
+    ];
+    chart
+}
+
+#[test]
+fn reads_the_bytes_of_a_column_chart_that_it_writes() {
+    let picture = Picture {
+        width: 500,
+        height: 300,
+        scene: Scene::Columns(column_chart()),
+    };
+    assert_eq!(bytes::read(&picture.encode()), Some(picture));
+}
+
+#[test]
+fn fits_the_box_of_the_figure_to_the_front_in_one_direction() {
+    let chart = column_chart();
+    // The figure needs 400 + 110 sin 30 + 10 = 465 across and 200 + 65 = 265 down: its box
+    // fills the front down, and takes 200/265 of 465 across.
+    let (across, down) = chart.box_shares().unwrap();
+    assert_eq!(down.hundred_thousandths(), 100_000);
+    assert_eq!(across.hundred_thousandths(), 87_736);
+    let mut flat = chart;
+    flat.turn = Angle(0);
+    flat.tilt = Angle(0);
+    flat.margin = PixelLength::ZERO;
+    let shares = flat.box_shares().unwrap();
+    assert_eq!(
+        (
+            shares.0.hundred_thousandths(),
+            shares.1.hundred_thousandths()
+        ),
+        (100_000, 100_000)
+    );
+}
+
+/// Where the point of the front of `picture`'s figure `across` and `up` half pixels from its
+/// left bottom corner lands: the picture's column and row, each rounded down.
+fn front_place(picture: &Picture, (across, up): (i64, i64)) -> (usize, usize) {
+    let half = |n: i64| PixelLength::ratio(n, 2).unwrap();
+    let point = picture.front_point(half(across), half(up)).unwrap();
+    let place = |share: Share, side: u32| {
+        usize::try_from(u64::from(share.hundred_thousandths()) * u64::from(side) / 100_000).unwrap()
+    };
+    (
+        place(point.across, picture.width),
+        place(point.down, picture.height),
+    )
+}
+
+/// The red, green, blue and alpha of the pixel at `(column, row)` of a drawing `width` pixels
+/// wide.
+fn pixel_at(pixels: &[u8], width: u32, (column, row): (usize, usize)) -> Vec<u8> {
+    let at = (row * usize::try_from(width).unwrap() + column) * 4;
+    pixels[at..at + 4].to_vec()
+}
+
+#[test]
+fn draws_the_columns_faces_over_the_gridlines_in_their_tones() {
+    // The box of 351 × 200 pixels and one more: the figure fills the picture across at a scale
+    // of 352/465 and down at 201/265, and a point at depth d behind the front lands d/2 right
+    // and d/2 up of its place on the front (the turn and the tilt are 30 degrees).
+    let picture = Picture {
+        width: 352,
+        height: 201,
+        scene: Scene::Columns(column_chart()),
+    };
+    let Rgba { width, pixels, .. } = draw(&picture.encode(), u64::MAX).unwrap();
+    // The front's left bottom corner, 5 pixels of the figure from the picture's edges: 3.79
+    // across and 197.21 down.
+    assert_eq!(front_place(&picture, (0, 0)), (3, 197));
+    let pixel = |half_pixels| pixel_at(&pixels, width, front_place(&picture, half_pixels));
+    // The middle of the first column's front, (100, 75), 25 deep: its color, opaque.
+    assert_eq!(pixel((225, 175)), [68, 114, 196, 255]);
+    // Above the first column's front, on its top face: (100, 150) at depth 50.
+    assert_eq!(pixel((250, 350)), [52, 86, 149, 255]);
+    // Right of the first column's front, on its side: (150, 75) at depth 50.
+    assert_eq!(pixel((350, 200)), [42, 72, 126, 255]);
+    // The back wall's top gridline, right of the columns, (380, 200) at the floor's depth 100:
+    // gray; 5 rows above it nothing.
+    let (column, row) = front_place(&picture, (860, 500));
+    assert_eq!(
+        pixel_at(&pixels, width, (column, row)),
+        [217, 217, 217, 255]
+    );
+    assert_eq!(pixel_at(&pixels, width, (column, row - 5)), [0, 0, 0, 0]);
+    assert!(alphas(&pixels).iter().all(|a| samples_alpha().contains(a)));
+}
+
+#[test]
+fn gives_no_front_point_in_a_pie() {
+    assert_eq!(
+        picture().front_point(PixelLength::ZERO, PixelLength::ZERO),
+        None
+    );
+}

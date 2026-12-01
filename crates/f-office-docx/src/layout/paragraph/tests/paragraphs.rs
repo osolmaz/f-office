@@ -2731,22 +2731,12 @@ fn steps_a_leader_as_the_quirk_says() {
     // whole dots per em; under `LeaderSteps::Advance` by the advance rounded to the target's
     // leader step, 46 dots.
     let body = r#"<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="8640"/></w:tabs></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>a</w:t><w:tab/><w:t>b</w:t></w:r></w:p>"#;
-    let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#;
-    let bytes = crate::tests::package(body, "", page);
-    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
     let size = Length::from_units(11 * Length::UNITS_PER_POINT);
     let mut stepped = false;
     for target in crate::Target::all() {
         let profile = crate::profile::Profile::of(target).unwrap();
         let device = profile.device();
-        let options = crate::Options {
-            configuration: crate::Configuration::of(target),
-            ..crate::Options::default()
-        };
-        let list = crate::layout(&package, (&WideDots, &crate::ArtPictures::new()), &options)
-            .unwrap()
-            .value;
-        let step = common_dot_step(&list);
+        let step = common_dot_step(&wide_dots_page(body, target));
         if let Some(width) = device_leader_step(&profile, &device, size) {
             assert!(
                 (step - width).abs() <= 1,
@@ -2759,6 +2749,120 @@ fn steps_a_leader_as_the_quirk_says() {
         }
     }
     assert!(stepped);
+}
+
+#[test]
+fn starts_a_leader_at_the_dot_of_its_tab() {
+    // A letter b at 11 pt that starts 26.25 dots past the margin, on the dot 626 from the
+    // page's left edge on a device of 600 dots per inch: its exact advance, 45.83 dots, ends it
+    // at 672.08 dots, just past the leader cell at 672 dots (14 steps of the period's device
+    // width, 48 dots). The device gives the tab, as a glyph after the letter, the letter's dot
+    // and its step of 46 dots: 672. Under `LeaderEnds::DrawnText` the leader starts at that
+    // cell, 46 dots after the letter; with the tab's exact span it would start at the next
+    // cell, 94 dots after it.
+    let body = r#"<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="8640"/></w:tabs><w:ind w:left="63"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>b</w:t><w:tab/><w:t>b</w:t></w:r></w:p>"#;
+    for (target, device) in drawn_leader_targets() {
+        let page = wide_dots_page(body, target);
+        let first = find_all(&page, '.')
+            .iter()
+            .map(|&(_, x, _)| x)
+            .min()
+            .unwrap();
+        let letter = find_all(&page, 'b')
+            .iter()
+            .map(|&(_, x, _)| x)
+            .min()
+            .unwrap();
+        let expected = device.dots(46).units();
+        assert!(
+            (first - letter - expected).abs() < device.dots(1).units(),
+            "{target}: {} against {expected}",
+            first - letter
+        );
+    }
+}
+
+#[test]
+fn ends_a_leader_on_the_dot_of_the_text_after_its_tab() {
+    // A left stop 8,351 twips past the margin puts the letter b at 4,079.58 dots from the
+    // page's left edge on a device of 600 dots per inch, and on the dot 4,080: 85 steps of the
+    // period's device width, 48 dots. Under `LeaderEnds::DrawnText` the leader's last cell
+    // ends on that dot, 48 dots before the letter; with the tab's exact span the cell before
+    // it would be the last, 96 dots before the letter.
+    let body = r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:leader="dot" w:pos="8351"/></w:tabs></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>a</w:t><w:tab/><w:t>b</w:t></w:r></w:p>"#;
+    for (target, device) in drawn_leader_targets() {
+        let page = wide_dots_page(body, target);
+        let last = find_all(&page, '.')
+            .iter()
+            .map(|&(_, x, _)| x)
+            .max()
+            .unwrap();
+        let after = find_all(&page, 'b')[0].1;
+        let expected = device.dots(48).units();
+        assert!(
+            (after - last - expected).abs() < device.dots(1).units(),
+            "{target}: {} against {expected}",
+            after - last
+        );
+    }
+}
+
+#[test]
+fn ends_a_leader_with_no_text_after_its_tab_on_the_dot_of_its_stop() {
+    // A right stop 8,466 twips past the margin lies at 4,127.5 dots from the page's left edge
+    // on a device of 600 dots per inch, half a dot before the end of the period cell 85 (48
+    // dots each). The line starts 18 twips, 7.5 dots, past the margin, and the device takes
+    // that start to the dot below; it converts the stop's own distance from the column's edge
+    // to the dot above, 4,128. Under `LeaderEnds::DrawnText` the leader ends there, so its last
+    // cell is cell 85; from the line's start plus the stop's distance from it, the leader would
+    // end at 4,127 and its last cell would be cell 84.
+    let body = r#"<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="8466"/></w:tabs><w:ind w:left="18"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>b</w:t><w:tab/></w:r></w:p>"#;
+    for (target, device) in drawn_leader_targets() {
+        let page = wide_dots_page(body, target);
+        let last = find_all(&page, '.')
+            .iter()
+            .map(|&(_, x, _)| x)
+            .max()
+            .unwrap();
+        let step = device.dots(48).units();
+        let cell = (last + step / 2).div_euclid(step);
+        assert_eq!(cell, 85, "{target}: the last cell starts at {last}");
+    }
+}
+
+/// The display list of the body `body` on a Letter page with margins of 1 inch, laid out for
+/// `target` with the fonts of [`WideDots`].
+fn wide_dots_page(body: &str, target: crate::Target) -> DisplayList {
+    let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#;
+    let bytes = crate::tests::package(body, "", page);
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let options = crate::Options {
+        configuration: crate::Configuration::of(target),
+        ..crate::Options::default()
+    };
+    crate::layout(&package, (&WideDots, &crate::ArtPictures::new()), &options)
+        .unwrap()
+        .value
+}
+
+/// The targets, with their devices, that step glyphs by whole dots and draw a leader between
+/// the drawn places of the text around its tab (`LeaderEnds::DrawnText`).
+fn drawn_leader_targets() -> Vec<(crate::Target, crate::grid::Device)> {
+    let targets: Vec<_> = crate::Target::all()
+        .filter_map(|target| {
+            let profile = crate::profile::Profile::of(target).ok()?;
+            let device = profile.device();
+            let whole_dots = matches!(device.advances(), crate::grid::Advances::RightEdge { .. });
+            let drawn = profile.quirks().leader_ends == crate::quirks::LeaderEnds::DrawnText;
+            (whole_dots && drawn).then_some((target, device))
+        })
+        .collect();
+    assert_ne!(
+        targets.len(),
+        0,
+        "no target draws a leader between drawn places"
+    );
+    targets
 }
 
 /// The most common step between consecutive periods of `list`. A new text object of the PDF
@@ -4769,10 +4873,9 @@ fn wrap_anchor_with(x_pt: i64, width_pt: i64, height_pt: i64, wrap: &str) -> Str
 
 fn inline_rect_run(width_pt: i64, height_pt: i64) -> String {
     use crate::ns::{A, WP, WPS};
-    const EMU_PER_PT: i64 = 12_700;
-    let (cx, cy) = (width_pt * EMU_PER_PT, height_pt * EMU_PER_PT);
+    let (cx, cy) = (width_pt * 12_700, height_pt * 12_700);
     format!(
-        r#"<w:r><w:drawing><wp:inline xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="9" name="In"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="{A}"><a:graphicData uri="{WPS}"><wps:wsp xmlns:wps="{WPS}"><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="cccccc"/></a:solidFill></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        r#"<w:r><w:drawing><wp:inline xmlns:wp="{WP}"><wp:extent cx="{cx}" cy="{cy}"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="cccccc"/></a:solidFill></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
     )
 }
 
@@ -4819,13 +4922,20 @@ fn wrap_square_multi_piece_wide_word_overflow_follows_compat_mode() {
 
 #[test]
 fn wrap_square_single_piece_wide_word_overflow_follows_wrap_kind_and_mode() {
+    use std::fmt::Write as _;
     let pt = |n: i64| Length::from_points(n).unwrap().units();
-    let tight_wrap = r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapTight>"#;
+    let mut poly = String::from(r#"<wp:start x="0" y="0"/>"#);
+    for (x, y) in [(0, 21600), (21600, 21600), (21600, 0), (0, 0)] {
+        let _ = write!(poly, r#"<wp:lineTo x="{x}" y="{y}"/>"#);
+    }
+    let tight_wrap = format!(
+        r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0">{poly}</wp:wrapPolygon></wp:wrapTight>"#
+    );
     // Single-piece left box (138 pt right piece): mode 15 drops below, mode 12 splits beside
     // wrapSquare, and mode 12 steps below rectangular wrapTight.
     let (lm15_x, _) = wide_word_beside_wrap(0, 330, 33, testing::SQUARE_WRAP, 15);
     let (lm12_x, _) = wide_word_beside_wrap(0, 330, 33, testing::SQUARE_WRAP, 12);
-    let (tm12_x, _) = wide_word_beside_wrap(0, 330, 33, tight_wrap, 12);
+    let (tm12_x, _) = wide_word_beside_wrap(0, 330, 33, &tight_wrap, 12);
     assert!(lm15_x < pt(75));
     assert!(lm12_x > pt(390));
     assert!(tm12_x < pt(75));

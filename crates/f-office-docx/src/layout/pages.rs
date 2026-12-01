@@ -1,7 +1,7 @@
 //! Pages: which header and footer a page takes, where its body starts and ends, how headers,
 //! footers and notes are laid out, and how a page is finished.
 
-use f_office_paint::{Item, Page, Rect};
+use f_office_paint::{Item, Page, Rect, Rgb};
 use f_office_units::{Edges, Length};
 
 use std::rc::Rc;
@@ -279,7 +279,16 @@ impl<'a> Layout<'a> {
         });
         if let Some(borders) = shown {
             let pictures = self.context.art;
-            let missing = page_borders(&borders, (&section, &self.device), pictures, &mut items);
+            let drawing = (
+                decisions::nested_page_corners(&self.context.quirks),
+                decisions::white_page_border_gaps(&self.context.quirks),
+            );
+            let missing = page_borders(
+                &borders,
+                (&section, &self.device, drawing),
+                pictures,
+                &mut items,
+            );
             for (style, size) in missing {
                 self.output
                     .warnings
@@ -1013,12 +1022,14 @@ fn outer_edges(borders: &PageBorders, section: &Section, width: &Edges<Length>) 
 /// Word puts each outer edge on the nearest device dot of the page, and each line on the
 /// device as the quirk `PageBorderLines` says ([`Device::page_border_lines`]).
 /// The bands of a 3-D style touch, and where two sides of 3-D styles meet, their bands nest
-/// ([`band_ends`]). A side of an art style is as wide as its corner square, and its pictures
+/// ([`band_ends`]); with `nested`, the lines of two sides of more than one line join as
+/// [`corner_join`] says, and with `white_gaps` the gaps between a side's lines are painted white
+/// ([`side_rects`]). A side of an art style is as wide as its corner square, and its pictures
 /// come from `pictures` ([`art_borders::art_items`]); this adds the items to `items` and gives
 /// the style and size of each art side whose picture `pictures` lacks.
 fn page_borders(
     borders: &PageBorders,
-    (section, device): (&Section, &Device),
+    (section, device, (nested, white_gaps)): (&Section, &Device, (bool, bool)),
     pictures: &ArtPictures,
     items: &mut Vec<Item>,
 ) -> Vec<(ArtStyle, u32)> {
@@ -1062,108 +1073,319 @@ fn page_borders(
         right,
         bottom,
     } = outer_edges(borders, section, &width).map(|edge| device.snap(edge));
-    let depth = band_depths(&sides, &drawn);
+    let nests = Edges {
+        left: side_nest(sides.left, &drawn.left, (width.left, true)),
+        top: side_nest(sides.top, &drawn.top, (width.top, true)),
+        right: side_nest(sides.right, &drawn.right, (width.right, false)),
+        bottom: side_nest(sides.bottom, &drawn.bottom, (width.bottom, false)),
+    };
+    let edges = Edges {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    sides_rects(
+        items,
+        (&sides, &drawn, &nests),
+        (edges, &width),
+        (nested, white_gaps),
+    );
+    art_borders::art_items(&arts, edges, device, pictures, items)
+}
+
+/// Adds to `items` the lines of the page border's sides `sides`, whose lines are `drawn` and
+/// whose nests are `nests`, in the box whose outer edges are `edges`, each side `width` wide.
+/// Each corner joins its two sides as [`corner_join`] says, with `nested`, and with `white_gaps`
+/// each side's gaps are painted white ([`side_rects`]).
+fn sides_rects(
+    items: &mut Vec<Item>,
+    (sides, drawn, nests): SideLines<'_>,
+    (edges, width): (Edges<Length>, &Edges<Length>),
+    (nested, white_gaps): (bool, bool),
+) {
+    let Edges {
+        left,
+        top,
+        right,
+        bottom,
+    } = edges;
+    let join = |across: Option<Border>, down: Option<Border>, (a, d): (&Nest, &Nest)| {
+        corner_join((across, a), (down, d), nested)
+    };
+    let top_left = join(sides.top, sides.left, (&nests.top, &nests.left));
+    let top_right = join(sides.top, sides.right, (&nests.top, &nests.right));
+    let bottom_left = join(sides.bottom, sides.left, (&nests.bottom, &nests.left));
+    let bottom_right = join(sides.bottom, sides.right, (&nests.bottom, &nests.right));
     // The lines in the order top, left, bottom and right, each with its box, whether it runs
-    // across, whether its outer edge is its top or left, and the depths of the sides at its
-    // ends: the top and bottom lines run across, and the side lines down.
+    // across, whether its outer edge is its top or left, its own parts, and the joins and the
+    // sides at its ends: the top and bottom lines run across, and the side lines down.
     let lines = [
         (
             (sides.top, &drawn.top),
             [left, top, right - left, width.top],
             true,
             true,
-            (depth.left.as_slice(), depth.right.as_slice()),
+            (
+                &nests.top,
+                ((top_left, &nests.left), (top_right, &nests.right)),
+            ),
         ),
         (
             (sides.left, &drawn.left),
             [left, top, width.left, bottom - top],
             false,
             true,
-            (depth.top.as_slice(), depth.bottom.as_slice()),
+            (
+                &nests.left,
+                ((top_left, &nests.top), (bottom_left, &nests.bottom)),
+            ),
         ),
         (
             (sides.bottom, &drawn.bottom),
             [left, bottom - width.bottom, right - left, width.bottom],
             true,
             false,
-            (depth.left.as_slice(), depth.right.as_slice()),
+            (
+                &nests.bottom,
+                ((bottom_left, &nests.left), (bottom_right, &nests.right)),
+            ),
         ),
         (
             (sides.right, &drawn.right),
             [right - width.right, top, width.right, bottom - top],
             false,
             false,
-            (depth.top.as_slice(), depth.bottom.as_slice()),
+            (
+                &nests.right,
+                ((top_right, &nests.top), (bottom_right, &nests.bottom)),
+            ),
         ),
     ];
-    for ((side, drawn), bounds, across, outer_first, ends) in lines {
+    for ((side, drawn), bounds, across, outer_first, (own, ends)) in lines {
         if let Some(border) = side {
-            side_rects(items, (border, drawn), bounds, (across, outer_first), ends);
+            side_rects(
+                items,
+                (border, drawn),
+                bounds,
+                (across, outer_first, white_gaps),
+                (own, ends),
+            );
         }
     }
-    let box_edges = Edges {
-        left,
-        top,
-        right,
-        bottom,
-    };
-    art_borders::art_items(&arts, box_edges, device, pictures, items)
 }
 
-/// The thicknesses of each side's lines from its outer edge in, for a side whose lines touch,
-/// where its bands nest with those of the sides that it meets; none for another side.
-fn band_depths(
-    sides: &Edges<Option<Border>>,
-    drawn: &Edges<Vec<(Length, Length)>>,
-) -> Edges<Vec<Length>> {
-    let depths = |side: Option<Border>, lines: &[(Length, Length)], outer_first: bool| {
-        let mut depths: Vec<Length> = lines.iter().map(|(_, thickness)| *thickness).collect();
-        if !outer_first {
-            depths.reverse();
+/// One part of a page border's side that nests at the corners: a line, or the gap between two
+/// lines, as its distances from the side's outer edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Part {
+    /// The distance of the part's outer edge from the side's outer edge.
+    outer: Length,
+    /// The distance of the part's inner edge from the side's outer edge.
+    inner: Length,
+    /// Whether the part is a line; else it is a gap.
+    line: bool,
+}
+
+/// A page border's side as the sides at its ends meet it: its parts from its outer edge, none
+/// for a side that does not nest ([`side_nest`]), and the distance of its innermost line's
+/// inner edge from its outer edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Nest {
+    /// The side's lines and the gaps between them, from its outer edge in.
+    parts: Vec<Part>,
+    /// The distance of the inner edge of the side's innermost line from its outer edge.
+    inner: Length,
+}
+
+/// The page border's side `side` as the sides at its ends meet it, whose lines are `lines` at
+/// their offsets and thicknesses in its band of the width `width` (`outer_first` when its outer
+/// edge is the band's top or left). A side has parts, its lines and the gaps between them from
+/// its outer edge in, when its lines touch (a 3-D style) or when it has more than one line.
+fn side_nest(
+    side: Option<Border>,
+    lines: &[(Length, Length)],
+    (width, outer_first): (Length, bool),
+) -> Nest {
+    let mut spans: Vec<(Length, Length)> = lines
+        .iter()
+        .map(|&(offset, thickness)| {
+            if outer_first {
+                (offset, offset + thickness)
+            } else {
+                (width - offset - thickness, width - offset)
+            }
+        })
+        .collect();
+    spans.sort_by_key(|&(outer, _)| outer);
+    let inner = spans.last().map_or(Length::ZERO, |&(_, inner)| inner);
+    let has_parts = side.is_some_and(|b| b.touches() || lines.len() > 1);
+    let mut parts: Vec<Part> = Vec::new();
+    for (outer, inner) in spans.into_iter().filter(|_| has_parts) {
+        if let Some(gap_outer) = parts.last().map(|last| last.inner)
+            && outer > gap_outer
+        {
+            parts.push(Part {
+                outer: gap_outer,
+                inner: outer,
+                line: false,
+            });
         }
-        if side.is_some_and(|b| b.touches()) {
-            depths
-        } else {
-            Vec::new()
-        }
+        parts.push(Part {
+            outer,
+            inner,
+            line: true,
+        });
+    }
+    Nest { parts, inner }
+}
+
+/// How the lines of two sides of a page border meet at the corner that they share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Join {
+    /// Each side's lines run through the corner square.
+    Crossed,
+    /// The parts of the two sides nest ([`band_ends`]).
+    Nested,
+    /// The top or the bottom side runs its lines to the outer edge of the side that it meets,
+    /// and that side's lines stop at its inner edge.
+    AcrossOver,
+}
+
+/// How the page border's side `across`, the top or the bottom, and the side `down`, the left or
+/// the right, each with its [`Nest`], join at their corner. Two sides of 3-D styles nest. With
+/// `nested`, two sides that draw the same lines ([`Border::draws_like`]) nest, and two that
+/// differ, one of them with more than one line, join with the across side over. Every other
+/// corner, of two single lines or where a side is missing, has its lines crossed.
+fn corner_join(
+    (across, across_nest): (Option<Border>, &Nest),
+    (down, down_nest): (Option<Border>, &Nest),
+    nested: bool,
+) -> Join {
+    let (Some(across), Some(down)) = (across, down) else {
+        return Join::Crossed;
     };
-    Edges {
-        left: depths(sides.left, &drawn.left, true),
-        top: depths(sides.top, &drawn.top, true),
-        right: depths(sides.right, &drawn.right, false),
-        bottom: depths(sides.bottom, &drawn.bottom, false),
+    if across.touches() && down.touches() {
+        return Join::Nested;
+    }
+    if !nested || (across_nest.parts.is_empty() && down_nest.parts.is_empty()) {
+        return Join::Crossed;
+    }
+    if across.draws_like(&down) {
+        Join::Nested
+    } else {
+        Join::AcrossOver
     }
 }
+
+/// The join of a page border's side at one of its ends, and the side that it meets there.
+type End<'a> = (Join, &'a Nest);
+
+/// The sides of a page border, the places of each side's lines, and each side's nest.
+type SideLines<'a> = (
+    &'a Edges<Option<Border>>,
+    &'a Edges<Vec<(Length, Length)>>,
+    &'a Edges<Nest>,
+);
 
 /// Adds to `items` the lines `drawn` of the page border's side `border` in the box `[x, y, w,
 /// h]`: across it from the left when `across`, else down it from the top, at their offsets
-/// and thicknesses. With `outer_first` the first line lies at the side's outer edge. The bands
-/// of a side whose lines touch end where they nest with the sides at its ends, whose depths
-/// are `ends` ([`band_ends`]).
+/// and thicknesses. With `outer_first` the first line lies at the side's outer edge. The lines
+/// of the side, whose nest is `own`, end where they join the sides at its ends, `ends`
+/// ([`band_ends`]). With `white_gaps`, a side with gaps is drawn part by part from its outer
+/// edge in, each gap a white band that ends as a line of its part number would
+/// ([`side_parts_rects`]).
 fn side_rects(
     items: &mut Vec<Item>,
     (border, drawn): (Border, &[(Length, Length)]),
     [x, y, w, h]: [Length; 4],
-    (across, outer_first): (bool, bool),
-    ends: (&[Length], &[Length]),
+    (across, outer_first, white_gaps): (bool, bool, bool),
+    (own, ends): (&Nest, (End<'_>, End<'_>)),
 ) {
+    let colors = border.line_colors();
     let count = drawn.len();
-    for (index, (&(offset, thickness), color)) in drawn.iter().zip(border.line_colors()).enumerate()
+    // The color of the line at the depth `depth` from the side's outer edge.
+    let color_at = |depth: usize| {
+        let index = if outer_first {
+            depth
+        } else {
+            count - 1 - depth
+        };
+        colors.get(index).copied()
+    };
+    let has_gap = own.parts.iter().any(|part| !part.line);
+    if white_gaps && has_gap && !border.touches() {
+        side_parts_rects(
+            items,
+            [x, y, w, h],
+            (across, outer_first),
+            own,
+            ends,
+            color_at,
+        );
+        return;
+    }
+    for (index, (&(offset, thickness), color)) in
+        drawn.iter().zip(colors.iter().copied()).enumerate()
     {
         let depth = if outer_first {
             index
         } else {
             count - 1 - index
         };
-        let nested = if border.touches() {
-            band_ends(depth, across, ends)
-        } else {
-            (Length::ZERO, Length::ZERO)
-        };
+        // The number of the line's part from the side's outer edge, counting the gaps.
+        let part = own
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| part.line)
+            .nth(depth)
+            .map(|(number, _)| number);
+        let nested = band_ends(part, across, ends);
         let [x, y, width, height] = if across {
             [x + nested.0, y + offset, w - nested.0 - nested.1, thickness]
         } else {
             [x + offset, y + nested.0, thickness, h - nested.0 - nested.1]
+        };
+        items.push(Item::Rect(Rect {
+            x,
+            y,
+            width,
+            height,
+            color,
+        }));
+    }
+}
+
+/// Adds to `items` each part of a page border's side whose nest is `own`, in the box `[x, y, w,
+/// h]`, from its outer edge in: a line in its color, `color_at` its depth among the lines, and a
+/// gap in white. Each part ends where a part of its number ends at the joins `ends`
+/// ([`band_ends`]); across the box when `across`, else down it, and with `outer_first` the
+/// side's outer edge is the box's top or left.
+fn side_parts_rects(
+    items: &mut Vec<Item>,
+    [x, y, w, h]: [Length; 4],
+    (across, outer_first): (bool, bool),
+    own: &Nest,
+    ends: (End<'_>, End<'_>),
+    color_at: impl Fn(usize) -> Option<Rgb>,
+) {
+    let mut depth = 0;
+    for (number, part) in own.parts.iter().enumerate() {
+        let color = if part.line {
+            depth += 1;
+            color_at(depth - 1)
+        } else {
+            Some(Rgb::WHITE)
+        };
+        let Some(color) = color else { continue };
+        let (start, end) = band_ends(Some(number), across, ends);
+        let thickness = part.inner - part.outer;
+        let [x, y, width, height] = match (across, outer_first) {
+            (true, true) => [x + start, y + part.outer, w - start - end, thickness],
+            (true, false) => [x + start, y + h - part.inner, w - start - end, thickness],
+            (false, true) => [x + part.outer, y + start, thickness, h - start - end],
+            (false, false) => [x + w - part.inner, y + start, thickness, h - start - end],
         };
         items.push(Item::Rect(Rect {
             x,
@@ -1191,20 +1413,42 @@ fn side_width(
     })
 }
 
-/// How far the band of a page border's 3-D side at `depth` from its outer edge stops short of
-/// each end of the side, where it meets the sides `ends` of 3-D styles, given as the
-/// thicknesses of their bands from their outer edges in (none for a side of another style).
-/// The bands nest: a band of the top or the bottom (`across`) runs to the outer edge of the
-/// side's band of the same depth and covers the corner square that they share, and a band of
-/// the left or the right side stops at the inner edge of the top's or the bottom's band of the
-/// same depth.
-fn band_ends(depth: usize, across: bool, (start, end): (&[Length], &[Length])) -> (Length, Length) {
-    let reach = |depths: &[Length]| {
-        if depths.is_empty() {
-            return Length::ZERO;
+/// How far the line of a page border's side that is its part `part` from its outer edge, a gap
+/// counting as a part (none for a side without parts), stops short of each end of the side,
+/// where it joins the sides `ends`. Where the lines cross, it runs to the end. Where the across
+/// side runs over, a line of the top or the bottom (`across`) runs to the end, and a line of the
+/// left or the right side stops at the inner edge of the top's or the bottom's innermost line.
+/// Where the parts nest, a line of the top or the bottom runs to the outer edge of the other
+/// side's part of the same number and covers the corner square that they share, and a line of
+/// the left or the right side stops at the inner edge of the top's or the bottom's part of the
+/// same number; where the other side has fewer parts, the line stops at its inner edge. A point
+/// of the corner square so takes the part whose number is the smaller of its two numbers, as the
+/// bands of the 3-D styles do.
+fn band_ends(
+    part: Option<usize>,
+    across: bool,
+    (start, end): (End<'_>, End<'_>),
+) -> (Length, Length) {
+    let reach = |(join, other): End<'_>| match join {
+        Join::Crossed => Length::ZERO,
+        Join::AcrossOver => {
+            if across {
+                Length::ZERO
+            } else {
+                other.inner
+            }
         }
-        let count = if across { depth } else { depth + 1 };
-        depths.iter().take(count).copied().sum()
+        Join::Nested => match (part.map(|part| other.parts.get(part)), other.parts.last()) {
+            (None, _) | (_, None) => Length::ZERO,
+            (Some(Some(meets)), _) => {
+                if across {
+                    meets.outer
+                } else {
+                    meets.inner
+                }
+            }
+            (Some(None), Some(last)) => last.inner,
+        },
     };
     (reach(start), reach(end))
 }

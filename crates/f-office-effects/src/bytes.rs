@@ -1,12 +1,14 @@
 //! The bytes of a picture: a mark, the picture's size, the kind of its scene and the scene's
 //! values, every number little-endian. A pie's values are its thickness and margin, its tilt
 //! and angle of view, and each slice. A shadow's values are its blur, its color and its
-//! opacity, and each outline: its rule and its pieces, each a kind and its places.
+//! opacity, and each outline: its rule and its pieces, each a kind and its places. A column
+//! chart's values are its view, its lengths, each gridline and each column.
 
 use crate::{
-    Angle, ColoredLayer, FillRule, Gradient, GradientKind, GradientStop, MaskFormat, MaskSource,
-    Outline, Picture, PictureMask, Pie, PixelLength, Place, Reflection, ReflectionContent, Scene,
-    Segment, Shadow, Share, Slice, SoftEdge, SoftEdgeBorder, SurfaceReflection,
+    Angle, ColoredLayer, Column, ColumnChart, FillRule, Gradient, GradientKind, GradientStop,
+    MaskFormat, MaskSource, Outline, Picture, PictureMask, Pie, PixelLength, Place, Reflection,
+    ReflectionContent, Scene, Segment, Shadow, Share, Slice, SoftEdge, SoftEdgeBorder,
+    SurfaceReflection, WallLine,
 };
 
 /// The first bytes of a picture.
@@ -28,6 +30,8 @@ const GRADIENT: u8 = 4;
 const REFLECTION: u8 = 5;
 /// The kind of a surface reflection's scene.
 const SURFACE_REFLECTION: u8 = 6;
+/// The kind of a column chart's scene.
+const COLUMNS: u8 = 7;
 /// The kind of a picture content inside a surface reflection.
 const CONTENT_PICTURE: u8 = 0;
 /// The kind of colored vector layers inside a surface reflection.
@@ -79,8 +83,47 @@ pub(crate) fn write(picture: &Picture) -> Vec<u8> {
         Scene::Gradient(gradient) => write_gradient(gradient, &mut out),
         Scene::Reflection(reflection) => write_reflection(reflection, &mut out),
         Scene::SurfaceReflection(sr) => write_surface_reflection(sr, &mut out),
+        Scene::Columns(chart) => write_columns(chart, &mut out),
     }
     out
+}
+
+/// The kind and the values of the column chart `chart`, added to `out`.
+fn write_columns(chart: &ColumnChart, out: &mut Vec<u8>) {
+    out.push(COLUMNS);
+    for value in [chart.tilt.0, chart.turn.0] {
+        out.extend(value.to_le_bytes());
+    }
+    for length in [
+        chart.front_width,
+        chart.front_height,
+        chart.floor_depth,
+        chart.margin,
+        chart.room,
+    ] {
+        out.extend(length.0.to_le_bytes());
+    }
+    out.extend(count(chart.gridlines.len()));
+    for line in &chart.gridlines {
+        out.extend(line.height.0.to_le_bytes());
+        out.extend(line.width.0.to_le_bytes());
+        out.extend(line.color);
+    }
+    out.extend(count(chart.columns.len()));
+    for column in &chart.columns {
+        for length in [
+            column.left,
+            column.right,
+            column.height,
+            column.front,
+            column.back,
+        ] {
+            out.extend(length.0.to_le_bytes());
+        }
+        for color in column.colors {
+            out.extend(color);
+        }
+    }
 }
 
 /// The count `count` as 4 bytes, the largest count where it does not fit.
@@ -344,6 +387,7 @@ pub(crate) fn read(data: &[u8]) -> Option<Picture> {
         [GRADIENT] => Scene::Gradient(read_gradient(&mut input)?),
         [REFLECTION] => Scene::Reflection(read_reflection(&mut input)?),
         [SURFACE_REFLECTION] => Scene::SurfaceReflection(read_surface_reflection(&mut input)?),
+        [COLUMNS] => Scene::Columns(read_columns(&mut input)?),
         _ => return None,
     };
     input.0.is_empty().then_some(Picture {
@@ -374,6 +418,42 @@ fn read_pie(input: &mut Input) -> Option<Pie> {
         margin: Share(margin?),
         slices,
     })
+}
+
+/// The values of a column chart from `input`.
+fn read_columns(input: &mut Input) -> Option<ColumnChart> {
+    let tilt = Angle(input.i64()?);
+    let turn = Angle(input.i64()?);
+    let [front_width, front_height, floor_depth, margin, room] =
+        [(); 5].map(|()| input.i64().map(PixelLength));
+    let mut chart = ColumnChart::new(
+        (tilt, turn),
+        (front_width?, front_height?),
+        floor_depth?,
+        (margin?, room?),
+    );
+    chart.gridlines = (0..input.u32()?)
+        .map(|_| {
+            Some(WallLine::new(
+                PixelLength(input.i64()?),
+                PixelLength(input.i64()?),
+                input.take::<3>()?,
+            ))
+        })
+        .collect::<Option<_>>()?;
+    chart.columns = (0..input.u32()?)
+        .map(|_| {
+            let [left, right, height, front, back] = [(); 5].map(|()| input.i64().map(PixelLength));
+            let colors = [input.take::<3>()?, input.take::<3>()?, input.take::<3>()?];
+            Some(Column::new(
+                (left?, right?),
+                height?,
+                (front?, back?),
+                colors,
+            ))
+        })
+        .collect::<Option<_>>()?;
+    Some(chart)
 }
 
 /// The values of a reflection from `input`.

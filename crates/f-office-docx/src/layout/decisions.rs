@@ -28,14 +28,14 @@ use crate::quirks::{
     CheckBoxSide, ColumnEdgeHalves, ComputedFieldDecorations, ComputedFieldFormat, ControlObjects,
     EastAsianUnderline, EdgeShares, ExactRowMargin, FaceRoomSpacing, FixedAutoSpacing,
     FloatingTableBreaks, FloatingTableLeft, FloatingTableTop, GrownDelimiters, HyperlinkObjects,
-    LabelAloneRise, LaterPartWidows, LeaderSteps, LeadingPageBreak, LeftStopPastEnd,
+    LabelAloneRise, LaterPartWidows, LeaderEnds, LeaderSteps, LeadingPageBreak, LeftStopPastEnd,
     ListLabelDescent, MarkFace, MergedCellFill, MergedCellLines, MergedTopRoom, MetafileTopAscent,
-    NestedRowMinimum, NoBreakSpaceShare, NoteReferenceBreak, ObjectAscent, ObjectLineMultiple,
-    PictureLinePlace, PictureShadows, Quirks, RaisedRunSpacing, RemovedTextObjects,
-    RowBelowHeaders, RowEndBorders, RowLineRoom, ScaledSteps, ShapeShadows, SoftBreakLine,
-    SpacedColumns, SpacedTableBreaks, SplitMergeAlign, SplitRowFills, StretchedSpaceShare,
-    StyleRegionBorders, TurnedLineRoom, TurnedPicture, UnderlinedObjectRoom, VmlObjectSize,
-    WrapEdgeDot, ZeroRevision,
+    MixedRunNumbers, NestedRowMinimum, NoBreakSpaceShare, NoteReferenceBreak, ObjectAscent,
+    ObjectLineMultiple, PageBorderCorners, PageBorderGaps, PagePartJunctions, PictureLinePlace,
+    PictureShadows, Quirks, RaisedRunSpacing, RemovedTextObjects, RowBelowHeaders, RowEndBorders,
+    RowLineRoom, ScaledSteps, ShapeShadows, SoftBreakLine, SpacedColumns, SpacedTableBreaks,
+    SplitMergeAlign, SplitRowFills, StretchedSpaceShare, StyleRegionBorders, TurnedLineRoom,
+    TurnedPicture, UnderlinedObjectRoom, VmlObjectSize, WrapEdgeDot, ZeroRevision,
 };
 use crate::quirks::{
     BandHeight, BetweenBorders, BlockedLines, BorderSides, BottomBorderSpaceAfter, BoxLastLine,
@@ -617,6 +617,20 @@ pub(in crate::layout) fn leader_device_width<T>(
     }
 }
 
+/// The drawn places between which a tab leader fills its grid's cells, which `ends` gives, on
+/// a target whose leaders follow the drawn text around the tab (`LeaderEnds::DrawnText`).
+/// `None` where a leader fills the cells inside the tab's exact span.
+pub(in crate::layout) fn drawn_leader_ends<T>(
+    quirks: &Quirks,
+    ends: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    match quirks.leader_ends {
+        LeaderEnds::ExactSpan => None,
+        // quirk: LeaderEnds::DrawnText (src/quirks.rs)
+        LeaderEnds::DrawnText => ends(),
+    }
+}
+
 /// The character scale `scale` of a glyph's run, at whose nominal size the device counts the
 /// glyph's steps (`ScaledSteps::NominalSum`). `None` where it counts them at the drawn size.
 pub(in crate::layout) fn nominal_steps<T>(quirks: &Quirks, scale: Option<T>) -> Option<T> {
@@ -1179,6 +1193,27 @@ pub(in crate::layout) fn clipped_cells<T>(quirks: &Quirks, cells: T) -> Option<T
     }
 }
 
+/// Whether the target nests the lines of two sides of a page border of several lines where they
+/// meet, so that each line turns the corner (`PageBorderCorners::Nested`); else each side's lines
+/// run through the corner square.
+pub(in crate::layout) fn nested_page_corners(quirks: &Quirks) -> bool {
+    match quirks.page_border_corners {
+        PageBorderCorners::Crossed => false,
+        // quirk: PageBorderCorners::Nested (src/quirks.rs)
+        PageBorderCorners::Nested => true,
+    }
+}
+
+/// Whether the target paints each gap between the lines of a page border's side white and draws
+/// the side's parts from its outer edge in (`PageBorderGaps::White`); else the gaps stay empty.
+pub(in crate::layout) fn white_page_border_gaps(quirks: &Quirks) -> bool {
+    match quirks.page_border_gaps {
+        PageBorderGaps::Empty => false,
+        // quirk: PageBorderGaps::White (src/quirks.rs)
+        PageBorderGaps::White => true,
+    }
+}
+
 /// The dashes `dash` of a table's border line, which the target draws where it draws the lines
 /// of a dash style as their dashes (`BorderDashes::DashesCellPieces`). `None` where it draws
 /// them solid.
@@ -1219,6 +1254,17 @@ pub(in crate::layout) fn split_part_fills<T>(quirks: &Quirks, part: T) -> Option
         SplitRowFills::Unfilled => None,
         // quirk: SplitRowFills::EachPart (src/quirks.rs)
         SplitRowFills::EachPart => Some(part),
+    }
+}
+
+/// Whether the target cuts the line below a page's last row and the lines of each part of a
+/// row that splits at their junctions, as a whole row's lines are (`PagePartJunctions::Cut`);
+/// else it draws them whole.
+pub(in crate::layout) fn page_part_junctions(quirks: &Quirks) -> bool {
+    match quirks.page_part_junctions {
+        PagePartJunctions::Whole => false,
+        // quirk: PagePartJunctions::Cut (src/quirks.rs)
+        PagePartJunctions::Cut => true,
     }
 }
 
@@ -2054,5 +2100,16 @@ pub(in crate::layout) fn kept_separator_space<T>(quirks: &Quirks, last: T) -> Op
         SeparatorSpaceAfter::Dropped => None,
         // quirk: SeparatorSpaceAfter::Kept (src/quirks.rs)
         SeparatorSpaceAfter::Kept => Some(last),
+    }
+}
+
+/// Whether the runs without `w:rtl` side by side that hold a right-to-left letter are one
+/// left-to-right unit of their line, in place of a numeric token that stands left to right in
+/// them (`layout::bidi`).
+pub(in crate::layout) const fn mixed_run_units(quirks: &Quirks) -> bool {
+    match quirks.mixed_run_numbers {
+        MixedRunNumbers::LeftToRight => false,
+        // quirk: MixedRunNumbers::UnitOrder (src/quirks.rs)
+        MixedRunNumbers::UnitOrder => true,
     }
 }

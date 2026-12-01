@@ -7,7 +7,7 @@ use crate::layout::testing::{
     on_base_with, p, pass_with, rects, table,
 };
 use crate::numbering::Numbering;
-use crate::quirks::RowBelowHeaders;
+use crate::quirks::{CompoundTableLines, PagePartJunctions, RowBelowHeaders, TableLines};
 
 #[test]
 fn moves_a_row_that_does_not_fit_with_its_bottom_border() {
@@ -1591,4 +1591,145 @@ fn resets_open_vmerge_bounds_and_aligns_page_part_when_nested_table_breaks_acros
     );
     // Closing row "d" is 600 twips tall (same step as c->d), not stretched to page 1's bottom.
     assert_eq!(r5.2 - r4.2, r4.2 - r3.2, "r3={r3:?} r4={r4:?} r5={r5:?}");
+}
+
+/// Every border of a table: its outer lines and its inside lines, single and 0.5 pt wide.
+fn every_border() -> String {
+    format!(
+        "<w:tblBorders><w:top {SINGLE}/><w:left {SINGLE}/><w:bottom {SINGLE}/><w:right {SINGLE}/><w:insideH {SINGLE}/><w:insideV {SINGLE}/></w:tblBorders>"
+    )
+}
+
+/// A filled rectangle's left edge, top, width and height in device dots.
+type Dots = (i64, i64, i64, i64);
+
+/// The pairs of filled rectangles of page `page` of `list` that lie on each other and are not
+/// the same rectangle drawn again, as a junction square drawn twice is.
+fn lying_on_each_other(list: &DisplayList, page: usize) -> Vec<(Dots, Dots)> {
+    let all = rects(list, page);
+    let mut pairs = Vec::new();
+    for (i, a) in all.iter().enumerate() {
+        for b in all.iter().skip(i + 1) {
+            let meet = a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3;
+            if meet && a != b {
+                pairs.push((*a, *b));
+            }
+        }
+    }
+    pairs
+}
+
+/// The rectangles of the first page of `list` whose top is `top` dots, and how many squares
+/// stand at each place among them, from left to right.
+fn line_at(list: &DisplayList, top: i64) -> (Vec<Dots>, Vec<usize>) {
+    let line: Vec<_> = (rects(list, 0).into_iter())
+        .filter(|r| r.1 == top)
+        .collect();
+    let mut places: Vec<i64> = line.iter().filter(|r| r.2 == r.3).map(|r| r.0).collect();
+    places.sort_unstable();
+    let mut counts: Vec<(i64, usize)> = Vec::new();
+    for x in places {
+        match counts.last_mut() {
+            Some((at, count)) if *at == x => *count += 1,
+            _ => counts.push((x, 1)),
+        }
+    }
+    (line, counts.into_iter().map(|(_, count)| count).collect())
+}
+
+#[test]
+fn cuts_the_line_at_a_page_s_foot_at_its_junctions_on_a_target_that_does() {
+    // Two rows of two cells of 160 and 400 twips exactly, which cannot split: after 63 lines
+    // the first row ends at 14200 twips and the second goes to the next page, so the first
+    // row, now the last on its page, draws the table's bottom line below it. Drawn whole, it
+    // is one line for each cell, from the outer edge of its left line to the outer edge of its
+    // right line, and the two lie on each other at the middle line. Cut, it is two pieces
+    // between three junction squares: each corner twice, where the side line and the bottom
+    // line end, and the middle once, where only the middle line ends.
+    let row =
+        |twips: u32| format!(r#"<w:cantSplit/><w:trHeight w:val="{twips}" w:hRule="exact"/>"#);
+    let (short, tall) = (row(160), row(400));
+    let rows: &[(&str, &[&str])] = &[(&short, &[&p("a"), &p("b")]), (&tall, &[&p("c"), &p("d")])];
+    let body = filler(63) + &table(&every_border(), &[2000, 2000], rows);
+    let cases = [
+        (PagePartJunctions::Whole, 2, vec![], true),
+        (PagePartJunctions::Cut, 7, vec![2, 1, 2], false),
+    ];
+    for (junctions, pieces, squares, lying) in cases {
+        let target = on_base_with(|p| p.with_variant(junctions));
+        let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+        assert_eq!((find(&list, 'a').0, find(&list, 'c').0), (0, 1));
+        let (foot, counts) = line_at(&list, du(14200));
+        assert_eq!((foot.len(), counts), (pieces, squares), "{foot:?}");
+        assert_eq!(!lying_on_each_other(&list, 0).is_empty(), lying);
+    }
+}
+
+#[test]
+fn cuts_the_lines_of_each_part_of_a_split_row_at_their_junctions_on_a_target_that_does() {
+    // A first row of 160 twips exactly and a second row whose first cell holds 100 lines,
+    // which splits between the pages, with every border.
+    let first = r#"<w:trHeight w:val="160" w:hRule="exact"/>"#;
+    let lines = p("q").repeat(100);
+    let rows: &[(&str, &[&str])] = &[
+        (first, &[&p("a"), &p("b")]),
+        ("", &[&lines, &p("d")]),
+        ("", &[&p("e"), &p("f")]),
+    ];
+    let body = table(&every_border(), &[2000, 2000], rows);
+    for junctions in [PagePartJunctions::Whole, PagePartJunctions::Cut] {
+        let target = on_base_with(|p| p.with_variant(junctions));
+        let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+        assert_eq!((find(&list, 'a').0, find(&list, 'e').0), (0, 1));
+        let pages = [lying_on_each_other(&list, 0), lying_on_each_other(&list, 1)];
+        if junctions == PagePartJunctions::Whole {
+            // The parts' vertical lines run through their top and bottom lines.
+            assert!(pages.iter().all(|pairs| !pairs.is_empty()));
+        } else {
+            assert_eq!(pages, [vec![], vec![]]);
+        }
+    }
+}
+
+/// The rectangles of page `page` of `list` that end within 24 dots above the bottom of its
+/// lowest rectangle across, cut at 24 dots above it and placed from that bottom, in order: the
+/// line there, its squares and the ends of the vertical lines that meet it.
+fn lowest_line(list: &DisplayList, page: usize) -> Vec<(i64, i64, i64, i64)> {
+    let all = rects(list, page);
+    let bottom = all.iter().filter(|r| r.2 > r.3).map(|r| r.1 + r.3).max();
+    let bottom = bottom.unwrap_or_default();
+    let mut line: Vec<_> = (all.into_iter())
+        .filter(|r| (bottom - 24 + 1..=bottom).contains(&(r.1 + r.3)))
+        .map(|r| (r.0, r.1.max(bottom - 24) - bottom, r.2, r.1 + r.3 - bottom))
+        .collect();
+    line.sort_unstable();
+    line
+}
+
+#[test]
+fn draws_a_thick_or_double_line_at_a_page_s_foot_as_at_the_table_s_end_on_a_target_that_cuts() {
+    // Every border, with a bottom line of 1.5 pt or a double line, which start below the end
+    // of the row above them, on a target that rounds the centers of a table's lines and places
+    // a compound line as a whole. The first row ends the first page and the second row, which
+    // cannot split, ends the table on the next page.
+    let row =
+        |twips: u32| format!(r#"<w:cantSplit/><w:trHeight w:val="{twips}" w:hRule="exact"/>"#);
+    let (short, tall) = (row(160), row(400));
+    let rows: &[(&str, &[&str])] = &[(&short, &[&p("a"), &p("b")]), (&tall, &[&p("c"), &p("d")])];
+    for bottom in [r#"w:val="single" w:sz="12""#, r#"w:val="double" w:sz="4""#] {
+        let borders = format!(
+            "<w:tblBorders><w:top {SINGLE}/><w:left {SINGLE}/><w:bottom {bottom}/><w:right {SINGLE}/><w:insideH {SINGLE}/><w:insideV {SINGLE}/></w:tblBorders>"
+        );
+        let body = filler(62) + &table(&borders, &[2000, 2000], rows);
+        let target = on_base_with(|p| {
+            (p.with_variant(PagePartJunctions::Cut))
+                .with_variant(TableLines::RoundsCenters)
+                .with_variant(CompoundTableLines::WholeBorder)
+        });
+        let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+        assert_eq!((find(&list, 'a').0, find(&list, 'c').0), (0, 1));
+        // The vertical lines run on to the line's top in one piece, and the line and its
+        // squares are those of the table's end.
+        assert_eq!(lowest_line(&list, 0), lowest_line(&list, 1), "{bottom}");
+    }
 }

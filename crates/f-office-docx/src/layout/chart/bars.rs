@@ -518,6 +518,7 @@ pub(super) fn legend_order(chart: &Columns) -> Vec<&Series> {
         } => chart.series.iter().rev().collect(),
         ChartGroup::Bars { .. }
         | ChartGroup::Columns { .. }
+        | ChartGroup::Columns3D { .. }
         | ChartGroup::Lines { .. }
         | ChartGroup::Scatter { .. }
         | ChartGroup::Pie { .. }

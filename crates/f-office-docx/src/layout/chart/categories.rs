@@ -92,7 +92,10 @@ impl Layout<'_> {
         frame: Edges<Length>,
     ) -> Option<CategoryForm> {
         let (
-            ChartGroup::Columns { .. } | ChartGroup::Lines { .. } | ChartGroup::Combo { .. },
+            ChartGroup::Columns { .. }
+            | ChartGroup::Columns3D { .. }
+            | ChartGroup::Lines { .. }
+            | ChartGroup::Combo { .. },
             Some(names),
         ) = (&chart.group, &chart.category_names)
         else {

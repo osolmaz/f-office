@@ -354,6 +354,19 @@ pub enum ChartGroup {
         /// How far the series and each point's slice are pulled out (`c:explosion`).
         explosion: PieExplosion,
     },
+    /// Clustered columns of box shape in 3-D (`c:bar3DChart` with `c:barDir val="col"`), seen
+    /// with right-angle axes, on a target that draws them (`PlotRules::draws_columns_3d`): each
+    /// series' columns side by side as [`ChartGroup::Columns`] places their fronts, with their
+    /// depth, on a floor between walls, all in one picture.
+    Columns3D {
+        /// The gap between the clusters, as a percentage of a column's width (`c:gapWidth`).
+        gap: i64,
+        /// The gap in depth in front of and behind the columns, as a percentage of a
+        /// column's depth (`c:gapDepth`).
+        gap_depth: i64,
+        /// The view.
+        view: ColumnView,
+    },
     /// A doughnut (`c:doughnutChart`), on a target that draws it (`PlotRules::doughnut_group`):
     /// one concentric annular ring per series from inside (`hole_size` percent of the outer
     /// radius) out to the outer circle, each ring's slices colored by its `SeriesFill::Points`.
@@ -393,6 +406,7 @@ impl ChartGroup {
         match self {
             Self::Columns { .. }
             | Self::Bars { .. }
+            | Self::Columns3D { .. }
             | Self::Lines { .. }
             | Self::Pie { .. }
             | Self::Doughnut { .. }
@@ -408,6 +422,7 @@ impl ChartGroup {
             Self::Columns { stacking, .. }
             | Self::Bars { stacking, .. }
             | Self::Combo { stacking, .. } => Some(stacking),
+            Self::Columns3D { .. } => Some(BarStacking::Clustered),
             Self::Lines { .. }
             | Self::Scatter { .. }
             | Self::Pie { .. }
@@ -423,6 +438,7 @@ impl ChartGroup {
             Self::Combo { line_stacking, .. } => Some(line_stacking),
             Self::Columns { .. }
             | Self::Bars { .. }
+            | Self::Columns3D { .. }
             | Self::Scatter { .. }
             | Self::Pie { .. }
             | Self::Doughnut { .. } => None,
@@ -676,7 +692,9 @@ impl Columns {
     #[must_use]
     pub(crate) fn bar_series(&self) -> &[Series] {
         match self.group {
-            ChartGroup::Columns { .. } | ChartGroup::Bars { .. } => &self.series,
+            ChartGroup::Columns { .. } | ChartGroup::Bars { .. } | ChartGroup::Columns3D { .. } => {
+                &self.series
+            }
             ChartGroup::Combo { bar_count, .. } => self.series.get(..bar_count).unwrap_or_default(),
             ChartGroup::Lines { .. }
             | ChartGroup::Scatter { .. }
@@ -694,6 +712,7 @@ impl Columns {
             ChartGroup::Combo { bar_count, .. } => self.series.get(bar_count..).unwrap_or_default(),
             ChartGroup::Columns { .. }
             | ChartGroup::Bars { .. }
+            | ChartGroup::Columns3D { .. }
             | ChartGroup::Pie { .. }
             | ChartGroup::Doughnut { .. } => &[],
         }
@@ -707,7 +726,9 @@ impl Columns {
         let other_group = match self.group {
             ChartGroup::Scatter { .. } => ChartReason::Scatter,
             ChartGroup::Bars { .. } => ChartReason::HorizontalBars,
-            ChartGroup::Pie { .. } | ChartGroup::Doughnut { .. } => ChartReason::OtherGroup,
+            ChartGroup::Pie { .. } | ChartGroup::Doughnut { .. } | ChartGroup::Columns3D { .. } => {
+                ChartReason::OtherGroup
+            }
             ChartGroup::Combo { .. } => ChartReason::NotOneGroup,
             ChartGroup::Columns {
                 stacking: BarStacking::Stacked | BarStacking::PercentStacked,
@@ -2674,6 +2695,8 @@ struct Bars {
     uniform_colors: bool,
     /// The series (`c:ser`), in their order.
     series: Vec<ChartSeries>,
+    /// What a 3-D bar group (`c:bar3DChart`) adds, `None` for a 2-D bar group.
+    solid: Option<columns_3d::Solid>,
 }
 
 /// A series of a bar or line chart (`c:ser`).
@@ -3226,9 +3249,13 @@ impl ChartModel {
                 .is_some_and(|&first| doc.child(first, C, "tx").is_some()),
             marked: doc.child(chart, C, "autoTitleDeleted").is_some(),
         };
+        let scene = (
+            doc.child(chart, C, "view3D"),
+            columns_3d::plain_walls(doc, chart),
+        );
         let groups = groups
             .into_iter()
-            .map(|node| Group::read(reader, node, doc.child(chart, C, "view3D")))
+            .map(|node| Group::read(reader, node, scene))
             .collect::<Result<Vec<_>, _>>()?;
         let axes: Vec<(NodeId, AxisKind)> = doc
             .child_elements(plot)
@@ -3299,12 +3326,13 @@ impl ChartModel {
 }
 
 impl Group {
-    /// Reads a chart group, or gives why it has no model: a group other than a bar, line or
-    /// scatter chart, or a bar chart without a direction that reads.
+    /// Reads a chart group with the chart's view `view` and whether its floor and walls are
+    /// plain, or gives why it has no model: a group other than a bar (2-D or 3-D), line, scatter,
+    /// pie or doughnut chart, or a bar chart without a direction that reads.
     fn read(
         reader: &mut PartReader,
         node: NodeId,
-        view: Option<NodeId>,
+        (view, plain_walls): (Option<NodeId>, bool),
     ) -> Result<Self, ChartReason> {
         let doc = reader.doc;
         let series: Vec<NodeId> = doc
@@ -3365,7 +3393,10 @@ impl Group {
                 (series, group_labels),
             )));
         }
-        if !doc.is(node, C, "barChart") {
+        let solid = doc
+            .is(node, C, "bar3DChart")
+            .then(|| columns_3d::Solid::read(reader, node, (view, plain_walls)));
+        if !doc.is(node, C, "barChart") && solid.is_none() {
             return Err(ChartReason::OtherGroup);
         }
         let direction =
@@ -3396,6 +3427,7 @@ impl Group {
             overlap,
             uniform_colors,
             series,
+            solid,
         }))
     }
 }
@@ -4519,28 +4551,32 @@ fn drawn_group(
         Ok([Group::Pie(_) | Group::Doughnut(_)]) => return Err(ChartReason::OtherGroup),
         Err(groups) => return drawn_combo(groups, (line_palette, style_palette), rules),
     };
-    if bars.direction != BarDirection::Vertical && !rules.draws_horizontal_bars() {
-        return Err(ChartReason::HorizontalBars);
-    }
-    let stacking = rules.bar_stacking(match bars.grouping {
-        BarGrouping::Clustered => Some(BarStacking::Clustered),
-        BarGrouping::Stacked => Some(BarStacking::Stacked),
-        BarGrouping::PercentStacked => Some(BarStacking::PercentStacked),
-        BarGrouping::Standard => None,
-    })?;
     let (gap, overlap) = (bars.gap, bars.overlap);
-    let group = match bars.direction {
-        BarDirection::Vertical => ChartGroup::Columns {
-            gap,
-            overlap,
-            stacking,
-        },
-        // quirk: ChartHorizontalBars::Turned (src/quirks.rs)
-        BarDirection::Horizontal => ChartGroup::Bars {
-            gap,
-            overlap,
-            stacking,
-        },
+    let group = if let Some(solid) = &bars.solid {
+        solid.drawn((bars.direction, bars.grouping), (gap, overlap), rules)?
+    } else {
+        if bars.direction != BarDirection::Vertical && !rules.draws_horizontal_bars() {
+            return Err(ChartReason::HorizontalBars);
+        }
+        let stacking = rules.bar_stacking(match bars.grouping {
+            BarGrouping::Clustered => Some(BarStacking::Clustered),
+            BarGrouping::Stacked => Some(BarStacking::Stacked),
+            BarGrouping::PercentStacked => Some(BarStacking::PercentStacked),
+            BarGrouping::Standard => None,
+        })?;
+        match bars.direction {
+            BarDirection::Vertical => ChartGroup::Columns {
+                gap,
+                overlap,
+                stacking,
+            },
+            // quirk: ChartHorizontalBars::Turned (src/quirks.rs)
+            BarDirection::Horizontal => ChartGroup::Bars {
+                gap,
+                overlap,
+                stacking,
+            },
+        }
     };
     let mut series = bars.series;
     // In the style look, a series without a fill of its own takes the chart style's color of
@@ -4717,7 +4753,9 @@ fn drawn_series_of(
     ) in series.into_iter().enumerate()
     {
         let is_bar = match group {
-            ChartGroup::Columns { .. } | ChartGroup::Bars { .. } => true,
+            ChartGroup::Columns { .. } | ChartGroup::Bars { .. } | ChartGroup::Columns3D { .. } => {
+                true
+            }
             ChartGroup::Combo { bar_count, .. } => series_index < *bar_count,
             ChartGroup::Lines { .. }
             | ChartGroup::Scatter { .. }
@@ -4827,6 +4865,7 @@ fn drawn_axes(
         ChartGroup::Combo { .. } if axes.len() > 2 => combo_secondary_axes(axes, line_ax_ids)?,
         ChartGroup::Columns { .. }
         | ChartGroup::Bars { .. }
+        | ChartGroup::Columns3D { .. }
         | ChartGroup::Lines { .. }
         | ChartGroup::Combo { .. } => {
             let (cat, val) = category_and_value(axes).ok_or(ChartReason::Axes)?;
@@ -5678,8 +5717,10 @@ impl Columns {
     }
 }
 
+mod columns_3d;
 mod label_format;
 mod pie;
+pub(crate) use columns_3d::ColumnView;
 pub(crate) use pie::PieView;
 
 pub(crate) use label_format::all_digits;

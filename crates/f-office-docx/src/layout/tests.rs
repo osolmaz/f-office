@@ -2572,17 +2572,25 @@ fn a_blanks_only_line_ending_in_a_manual_break_takes_the_breaks_face() {
 
 #[test]
 fn wrapped_floating_overflowing_body_bottom_pushes_anchor_paragraph_to_next_page() {
-    use super::testing::{NORMAL, find, lay_out};
-    use crate::ns::{A, WP, WPS};
+    use super::testing::{AnchoredShape, NORMAL, SQUARE_WRAP, find, lay_out};
     let filler: String = (0..40)
         .map(|_| r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="293" w:lineRule="exact"/></w:pPr><w:r><w:t>L</w:t></w:r></w:p>"#)
         .collect();
     let anchor = |y_emu: i64, wrap: &str| {
+        let drawing = AnchoredShape {
+            across: ("column", 3_810_000),
+            down: ("paragraph", y_emu),
+            size: (1_524_000, 1_524_000),
+            wrap,
+            outline: None,
+            text: None,
+        }
+        .drawing();
         format!(
-            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="293" w:lineRule="exact"/></w:pPr><w:r><w:drawing><wp:anchor xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>3810000</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>{y_emu}</wp:posOffset></wp:positionV><wp:extent cx="1524000" cy="1524000"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{wrap}<wp:docPr id="1" name="B"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r><w:r><w:t>A</w:t></w:r></w:p>"#
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="293" w:lineRule="exact"/></w:pPr><w:r>{drawing}</w:r><w:r><w:t>A</w:t></w:r></w:p>"#
         )
     };
-    let sq = r#"<wp:wrapSquare wrapText="bothSides"/>"#;
+    let sq = SQUARE_WRAP;
 
     // Mode 15 wrapped 120 pt box at y=658 overflows body_bottom (720) -> anchor moves to page 2.
     let pushed = lay_out(&(filler.clone() + &anchor(0, sq)), NORMAL, Some(15));
@@ -2609,25 +2617,25 @@ fn wrapped_floating_overflowing_body_bottom_pushes_anchor_paragraph_to_next_page
 
 #[test]
 fn hanging_indent_first_line_beside_left_drawing_keeps_first_start_before_mode_15() {
-    use super::testing::{NORMAL, find, lay_out};
-    use crate::ns::{A, WP, WPS};
+    use super::testing::{AnchoredShape, NORMAL, SQUARE_WRAP, find, lay_out};
     // 1-inch square wrap at left edge of column (914400 EMU = 72 pt, distR = 0).
+    let drawing = AnchoredShape {
+        across: ("column", 0),
+        down: ("paragraph", 0),
+        size: (914_400, 914_400),
+        wrap: SQUARE_WRAP,
+        outline: None,
+        text: None,
+    }
+    .drawing();
     let body = format!(
         concat!(
             r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr>"#,
-            r#"<w:r><w:drawing><wp:anchor xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">"#,
-            r#"<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>"#,
-            r#"<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>"#,
-            r#"<wp:extent cx="914400" cy="914400"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#,
-            r#"<wp:wrapSquare wrapText="bothSides"/><wp:docPr id="1" name="B"/>"#,
-            r#"<a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>"#,
-            r#"</wp:anchor></w:drawing></w:r><w:r><w:t>A</w:t></w:r></w:p>"#,
+            r#"<w:r>{drawing}</w:r><w:r><w:t>A</w:t></w:r></w:p>"#,
             // left=720 (36 pt), hanging=240 (12 pt) -> first_start = 480 twips (24 pt = 100 dots at 300 dpi).
             r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/><w:ind w:left="720" w:hanging="240"/></w:pPr><w:r><w:t>H</w:t><w:tab/><w:t>T</w:t></w:r></w:p>"#,
         ),
-        WP = WP,
-        A = A,
-        WPS = WPS,
+        drawing = drawing,
     );
     let m15 = lay_out(&body, NORMAL, Some(15));
     let m14 = lay_out(&body, NORMAL, Some(14));
@@ -2663,26 +2671,26 @@ fn smartart_tall_baselines() {
 
 #[test]
 fn keep_lines_paragraph_before_mode_15_shifts_to_wrap_top_when_line_overlaps_it() {
-    use super::testing::{NORMAL, find, lay_out};
-    use crate::ns::{A, WP, WPS};
+    use super::testing::{AnchoredShape, NORMAL, SQUARE_WRAP, find, lay_out};
     // Anchor line is 240 twips (12 pt); box starts 18 pt (228600 EMU) below anchor top, i.e.,
     // 6 pt below the second paragraph's natural top (12 pt).
+    let drawing = AnchoredShape {
+        across: ("column", 0),
+        down: ("paragraph", 228_600),
+        size: (914_400, 914_400),
+        wrap: SQUARE_WRAP,
+        outline: None,
+        text: None,
+    }
+    .drawing();
     let make = |keep: &str| {
         format!(
             concat!(
                 r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr>"#,
-                r#"<w:r><w:drawing><wp:anchor xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">"#,
-                r#"<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>"#,
-                r#"<wp:positionV relativeFrom="paragraph"><wp:posOffset>228600</wp:posOffset></wp:positionV>"#,
-                r#"<wp:extent cx="914400" cy="914400"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#,
-                r#"<wp:wrapSquare wrapText="bothSides"/><wp:docPr id="1" name="B"/>"#,
-                r#"<a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>"#,
-                r#"</wp:anchor></w:drawing></w:r><w:r><w:t>A</w:t></w:r></w:p>"#,
+                r#"<w:r>{drawing}</w:r><w:r><w:t>A</w:t></w:r></w:p>"#,
                 r#"<w:p><w:pPr>{keep}<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#,
             ),
-            WP = WP,
-            A = A,
-            WPS = WPS,
+            drawing = drawing,
             keep = keep,
         )
     };

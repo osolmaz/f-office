@@ -1576,6 +1576,51 @@ pub enum PageBorderLines {
 }
 quirk!(PageBorderLines: Nearest, Down);
 
+/// How Word joins the lines of two sides of a page border where they meet at a corner, when one
+/// of them has more than one line. Two sides of 3-D styles nest their bands on every target, and
+/// two single lines cross.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageBorderCorners {
+    /// Each line of a side runs through the whole corner square, across the lines and the gaps
+    /// of the other side.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Crossed,
+    /// Two sides that draw the same lines (one width and one style, a thick and thin style
+    /// counting as its thin and thick turn) nest: their parts, lines and gaps counted from each
+    /// side's outer edge, meet so that a point of the corner square takes the part whose number
+    /// is the smaller of its two numbers, and each line turns the corner. Two sides that differ
+    /// meet with the top or the bottom side over: its lines run to the outer edge of the side
+    /// that it meets, whose lines stop at its inner edge.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Nested,
+}
+quirk!(PageBorderCorners: Crossed, Nested);
+
+/// How Word paints the gaps between the lines of a page border's side of more than one line.
+/// A paragraph border's gaps stay empty on every target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageBorderGaps {
+    /// The gaps stay empty, so the page, its color or what lies under the border shows through
+    /// them, and a side's lines are drawn in any order.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Empty,
+    /// Each gap is painted white, a band of the gap's place that reaches as far at the corners
+    /// as a line of its part number would, whatever the color of the lines and of the page, and
+    /// each side's parts are drawn from its outer edge in, so that a gap paints over the inner
+    /// edge of the line outside it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    White,
+}
+quirk!(PageBorderGaps: Empty, White);
+
 /// How the first cell sets a table's grid place before the edge-aligned mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableIndent {
@@ -1900,6 +1945,30 @@ pub enum SplitRowFills {
     EachPart,
 }
 quirk!(SplitRowFills: Unfilled, EachPart);
+
+/// How a table without cell spacing draws the line below the last row of a page, where the
+/// table goes on to the next page, and the lines of each part of a row that splits between
+/// pages (`layout/table/rows.rs`, `layout/table/split.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagePartJunctions {
+    /// The line below the page's last row is drawn whole, one piece for each cell from the
+    /// outer edge of its left line to the outer edge of its right line, so that the pieces lie
+    /// on each other where they meet, and the lines of a part of a row that splits are drawn
+    /// whole too.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Whole,
+    /// They are cut where they meet the vertical lines, as the lines of a whole row are: each
+    /// line runs between the junction squares, and each junction square is drawn once for
+    /// each line that ends there. The vertical lines of the page's last row run on through
+    /// the line below it, as those of the table's last row run through its bottom line.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Cut,
+}
+quirk!(PagePartJunctions: Whole, Cut);
 
 /// Where the lines of a merged cell (`w:vMerge`) whose content is centered or at the bottom
 /// take their dots, once the merged cell ends in a row of the page where it starts
@@ -3152,6 +3221,28 @@ pub enum WrapEdgeDot {
     WrapEdge,
 }
 quirk!(WrapEdgeDot: ColumnAndDistance, WrapEdge);
+/// How a number of a run without `w:rtl` that also holds a right-to-left letter enters the
+/// order of its line (`layout::bidi`): the number with the separators, terminators and neutral
+/// characters beside it, a numeric token.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MixedRunNumbers {
+    /// Left to right, as a numeric token of every run without `w:rtl`: its characters stand in
+    /// their own order after the letters, in a paragraph of either direction.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    LeftToRight,
+    /// In a left-to-right unit: the runs without `w:rtl` side by side that hold a right-to-left
+    /// letter are one left-to-right unit of the line, in a paragraph of either direction, whose
+    /// characters keep the classes of the Unicode Bidirectional Algorithm, but that a European
+    /// number in brackets after no Arabic letter is left to right.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    UnitOrder,
+}
+quirk!(MixedRunNumbers: LeftToRight, UnitOrder);
 /// Where the device's right-edge steps put the first glyph of a footnote's reference mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NoteMarkPlace {
@@ -4946,6 +5037,33 @@ pub enum ChartPies3D {
 }
 quirk!(ChartPies3D: Unknown, Picture);
 
+/// The **3-D column charts**: whether a chart whose plot area holds a 3-D bar group
+/// (`c:bar3DChart`) of clustered columns of box shape, seen with right-angle axes, is drawn, and
+/// how.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChartColumns3D {
+    /// Not known: a 3-D column chart gives no chart.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Unknown,
+    /// The floor, the walls' gridlines and the columns are one picture of pixels at 200 per
+    /// inch with eight samples a pixel, in an oblique projection: each unit of depth goes the
+    /// sine of the turn to the right and the sine of the tilt up. The front of the floor and
+    /// the walls has the shape of a 2-D column chart's plot area, its columns those of a 2-D
+    /// clustered chart; a column is its front's width times the depth percentage deep and
+    /// stands in the middle of the floor, which is the column's depth and the gap depth deep.
+    /// The value axis ends at the largest value rounded up to its unit. The figure with a margin
+    /// at each side and a room beyond the depth is scaled to the largest box that fits the plot
+    /// area; the picture has that box's pixels rounded up and one more, which the figure fills.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Picture,
+}
+quirk!(ChartColumns3D: Unknown, Picture);
+
 /// The **outer shadows of shapes**: whether a shape's own outer shadow (`a:outerShdw`) of the
 /// shape's size and not skewed is drawn, and how.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -6299,6 +6417,29 @@ pub enum LeaderSteps {
 }
 quirk!(LeaderSteps: Advance, DeviceWidths);
 
+/// The **leader's ends**: which cells of a tab leader's grid the leader fills between the text
+/// before the tab and the text after it (`layout::line`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaderEnds {
+    /// The cells that lie fully inside the tab's exact span. This is F-Office's layout before
+    /// the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    ExactSpan,
+    /// Where the target steps glyphs by whole dots (`GridAdvances::RightEdgeSteps`), the cells
+    /// that lie fully between the tab's dot and the dot of the first glyph after the tab: the
+    /// tab's dot is the one that the device gives a glyph whose exact place and advance are the
+    /// tab's, after the glyphs before it and with the edge check. A tab with no text after it
+    /// ends at its stop's dot, which the device takes from the stop's distance from the
+    /// column's edge as it takes a line's start, for a stop of any kind.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    DrawnText,
+}
+quirk!(LeaderEnds: ExactSpan, DrawnText);
+
 /// The **leading page break**: which line of a paragraph that starts with a page break, and
 /// holds text after it, takes the paragraph's first-line start (its first-line indent or its
 /// hanging start) and its list label.
@@ -6512,6 +6653,8 @@ pub struct Quirks {
     pub(crate) later_part_widows: LaterPartWidows,
     /// See [`SplitRowFills`].
     pub(crate) split_row_fills: SplitRowFills,
+    /// See [`PagePartJunctions`].
+    pub(crate) page_part_junctions: PagePartJunctions,
     /// See [`MergedCellLines`].
     pub(crate) merged_cell_lines: MergedCellLines,
     /// See [`HiddenLastMark`].
@@ -6720,6 +6863,8 @@ pub struct Quirks {
     pub(crate) hidden_mark_borders: HiddenMarkBorders,
     /// See [`WrapEdgeDot`].
     pub(crate) wrap_edge_dot: WrapEdgeDot,
+    /// See [`MixedRunNumbers`].
+    pub(crate) mixed_run_numbers: MixedRunNumbers,
     /// See [`NoteMarkPlace`].
     pub(crate) note_mark_place: NoteMarkPlace,
     /// See [`NoteStartSteps`].
@@ -6888,6 +7033,8 @@ pub struct Quirks {
     pub(crate) chart_pies: ChartPies,
     /// See [`ChartPies3D`].
     pub(crate) chart_pies_3d: ChartPies3D,
+    /// See [`ChartColumns3D`].
+    pub(crate) chart_columns_3d: ChartColumns3D,
     /// See [`ShapeShadows`].
     pub(crate) shape_shadows: ShapeShadows,
     /// See [`PictureShadows`].
@@ -6946,6 +7093,8 @@ pub struct Quirks {
     pub(crate) left_stop_past_end: LeftStopPastEnd,
     /// See [`LeaderSteps`].
     pub(crate) leader_steps: LeaderSteps,
+    /// See [`LeaderEnds`].
+    pub(crate) leader_ends: LeaderEnds,
     /// See [`LeadingPageBreak`].
     pub(crate) leading_page_break: LeadingPageBreak,
     /// See [`FixedSpaceWidths`].
@@ -6970,10 +7119,14 @@ pub struct Quirks {
     pub(crate) east_asian_underline: EastAsianUnderline,
     /// See [`NumberForms`].
     pub(crate) number_forms: NumberForms,
+    /// See [`PageBorderCorners`].
+    pub(crate) page_border_corners: PageBorderCorners,
+    /// See [`PageBorderGaps`].
+    pub(crate) page_border_gaps: PageBorderGaps,
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 274] = [
+pub const NAMES: [&str; 280] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -7017,6 +7170,7 @@ pub const NAMES: [&str; 274] = [
     FloatingTableBreaks::NAME,
     LaterPartWidows::NAME,
     SplitRowFills::NAME,
+    PagePartJunctions::NAME,
     MergedCellLines::NAME,
     TableIndent::NAME,
     RightToLeftEdge::NAME,
@@ -7123,6 +7277,7 @@ pub const NAMES: [&str; 274] = [
     ColumnSeparator::NAME,
     HiddenMarkBorders::NAME,
     WrapEdgeDot::NAME,
+    MixedRunNumbers::NAME,
     NoteMarkPlace::NAME,
     NoteStartSteps::NAME,
     TopHalves::NAME,
@@ -7205,6 +7360,7 @@ pub const NAMES: [&str; 274] = [
     ChartHorizontalBars::NAME,
     ChartPies::NAME,
     ChartPies3D::NAME,
+    ChartColumns3D::NAME,
     ShapeShadows::NAME,
     PictureShadows::NAME,
     PictureAspect::NAME,
@@ -7234,6 +7390,7 @@ pub const NAMES: [&str; 274] = [
     StyleRefTrailingSpaces::NAME,
     LeftStopPastEnd::NAME,
     LeaderSteps::NAME,
+    LeaderEnds::NAME,
     LeadingPageBreak::NAME,
     FixedSpaceWidths::NAME,
     WordPerfectJustification::NAME,
@@ -7248,6 +7405,8 @@ pub const NAMES: [&str; 274] = [
     MetafileTopAscent::NAME,
     EastAsianUnderline::NAME,
     NumberForms::NAME,
+    PageBorderCorners::NAME,
+    PageBorderGaps::NAME,
 ];
 
 /// A quirk that a profile does not name, or names with a variant that the registry lacks. It
@@ -7336,6 +7495,7 @@ impl Quirks {
             floating_table_breaks: one(variant)?,
             later_part_widows: one(variant)?,
             split_row_fills: one(variant)?,
+            page_part_junctions: one(variant)?,
             merged_cell_lines: one(variant)?,
             table_indent: one(variant)?,
             right_to_left_edge: one(variant)?,
@@ -7442,6 +7602,7 @@ impl Quirks {
             column_separator: one(variant)?,
             hidden_mark_borders: one(variant)?,
             wrap_edge_dot: one(variant)?,
+            mixed_run_numbers: one(variant)?,
             note_mark_place: one(variant)?,
             note_start_steps: one(variant)?,
             top_halves: one(variant)?,
@@ -7524,6 +7685,7 @@ impl Quirks {
             chart_horizontal_bars: one(variant)?,
             chart_pies: one(variant)?,
             chart_pies_3d: one(variant)?,
+            chart_columns_3d: one(variant)?,
             shape_shadows: one(variant)?,
             picture_shadows: one(variant)?,
             picture_aspect: one(variant)?,
@@ -7553,6 +7715,7 @@ impl Quirks {
             style_ref_trailing_spaces: one(variant)?,
             left_stop_past_end: one(variant)?,
             leader_steps: one(variant)?,
+            leader_ends: one(variant)?,
             leading_page_break: one(variant)?,
             fixed_space_widths: one(variant)?,
             word_perfect_justification: one(variant)?,
@@ -7567,6 +7730,8 @@ impl Quirks {
             metafile_top_ascent: one(variant)?,
             east_asian_underline: one(variant)?,
             number_forms: one(variant)?,
+            page_border_corners: one(variant)?,
+            page_border_gaps: one(variant)?,
         })
     }
 }
@@ -7623,6 +7788,7 @@ impl Quirks {
             chosen(self.floating_table_breaks),
             chosen(self.later_part_widows),
             chosen(self.split_row_fills),
+            chosen(self.page_part_junctions),
             chosen(self.merged_cell_lines),
             chosen(self.table_indent),
             chosen(self.right_to_left_edge),
@@ -7729,6 +7895,7 @@ impl Quirks {
             chosen(self.column_separator),
             chosen(self.hidden_mark_borders),
             chosen(self.wrap_edge_dot),
+            chosen(self.mixed_run_numbers),
             chosen(self.note_mark_place),
             chosen(self.note_start_steps),
             chosen(self.top_halves),
@@ -7811,6 +7978,7 @@ impl Quirks {
             chosen(self.chart_horizontal_bars),
             chosen(self.chart_pies),
             chosen(self.chart_pies_3d),
+            chosen(self.chart_columns_3d),
             chosen(self.shape_shadows),
             chosen(self.picture_shadows),
             chosen(self.picture_aspect),
@@ -7840,6 +8008,7 @@ impl Quirks {
             chosen(self.style_ref_trailing_spaces),
             chosen(self.left_stop_past_end),
             chosen(self.leader_steps),
+            chosen(self.leader_ends),
             chosen(self.leading_page_break),
             chosen(self.fixed_space_widths),
             chosen(self.word_perfect_justification),
@@ -7854,6 +8023,8 @@ impl Quirks {
             chosen(self.metafile_top_ascent),
             chosen(self.east_asian_underline),
             chosen(self.number_forms),
+            chosen(self.page_border_corners),
+            chosen(self.page_border_gaps),
         ]
     }
 }

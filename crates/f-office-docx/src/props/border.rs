@@ -168,6 +168,15 @@ impl Border {
         matches!(self.parts.style, LineStyle::ThreeD(_))
     }
 
+    /// Whether the side draws the same lines as `other`: the same line width, `w:sz`, and the
+    /// same style, a style of a thick and a thin line counting as the style of a thin and a
+    /// thick line with the same gap, which draws the same lines turned.
+    #[must_use]
+    pub(crate) fn draws_like(&self, other: &Border) -> bool {
+        self.parts.line == other.parts.line
+            && self.parts.style.unturned() == other.parts.style.unturned()
+    }
+
     /// The lines of a border whose lines touch, from its top or left edge, each `thick(t)` thick
     /// for its thickness `t` and starting where the one before it ends.
     pub(crate) fn touching_lines(&self, thick: impl Fn(Length) -> Length) -> Vec<(Length, Length)> {
@@ -247,6 +256,17 @@ pub(crate) enum LineStyle {
     /// Three bands that touch, the line between two narrower bands, in three shades of the
     /// line's color (`threeDEmboss`, `threeDEngrave`).
     ThreeD(Relief),
+}
+
+impl LineStyle {
+    /// The style with a thick and a thin line read as the style of a thin and a thick line with
+    /// the same gap; every other style as it is.
+    const fn unturned(self) -> Self {
+        match self {
+            Self::ThickThin(gap) => Self::ThinThick(gap),
+            other => other,
+        }
+    }
 }
 
 /// Which shade of a 3-D border style comes first on the page, read left to right or top to
@@ -969,7 +989,8 @@ pub(crate) fn read_border_as(
 #[cfg(test)]
 mod tests {
     use super::{
-        Border, BorderParts, Borders, Color, LineStyle, NamedSide, NamedSides, Relief, border_parts,
+        Border, BorderParts, Borders, Color, Gap, LineStyle, NamedSide, NamedSides, Relief,
+        border_parts,
     };
     use f_office_paint::Rgb;
     use f_office_units::Length;
@@ -1084,5 +1105,24 @@ mod tests {
         // A level that names no side leaves every side as it was.
         sides.apply(&NamedSides::default());
         assert_eq!(sides.borders().right, Some(line(24)));
+    }
+
+    #[test]
+    fn counts_a_thick_and_thin_side_as_drawing_the_lines_of_its_thin_and_thick_turn() {
+        let side = |style: LineStyle, eighths: i64| {
+            let line = Length::from_eighth_points(eighths).unwrap();
+            Border::new(border_parts(style, line), Length::ZERO, Color::Auto)
+        };
+        let thin_thick = side(LineStyle::ThinThick(Gap::Small), 24);
+        assert!(thin_thick.draws_like(&side(LineStyle::ThickThin(Gap::Small), 24)));
+        assert!(thin_thick.draws_like(&thin_thick));
+        // Another width, another gap or another style draws other lines.
+        assert!(!thin_thick.draws_like(&side(LineStyle::ThickThin(Gap::Small), 18)));
+        assert!(!thin_thick.draws_like(&side(LineStyle::ThickThin(Gap::Medium), 24)));
+        assert!(!side(LineStyle::Double, 24).draws_like(&side(LineStyle::Triple, 24)));
+        assert!(
+            !side(LineStyle::ThinThickThin(Gap::Small), 24)
+                .draws_like(&side(LineStyle::ThinThick(Gap::Small), 24))
+        );
     }
 }

@@ -27,13 +27,13 @@ use crate::picture::Shape;
 use crate::props::{Gap, LineSpacing, LineStyle, ListLevel, ParaProps};
 use crate::quirks::{
     ArtPageBorders, AutomaticHyphenation, BodyFieldResults, BuiltInList, ChartAutomaticTitle,
-    ChartAxisCrossings, ChartAxisTitles, ChartBarVaryColors, ChartBlankPoints, ChartComboCharts,
-    ChartDeletedAxis, ChartDoughnuts, ChartHorizontalBars, ChartLabelFormats, ChartLineStrokes,
-    ChartLowLabels, ChartMarkerLooks, ChartPieExplosion, ChartPies, ChartPies3D, ChartPlotArea,
-    ChartScatter, ChartSmoothLines, ChartStackedBars, ChartStyleLook, ChartTitlePlaceholder,
-    ChartTitleText, CommentBuffer, ContinuousSectionEnd, FieldBuffer, FourComponentInks,
-    HeaderFieldResults, InlineVmlSize, InsertionRevision, LargeGapBorders, LinkedStyles,
-    ListLevelReading, Markup, NumberForms, OwnSeparatorSpacing, PageWithoutSection,
+    ChartAxisCrossings, ChartAxisTitles, ChartBarVaryColors, ChartBlankPoints, ChartColumns3D,
+    ChartComboCharts, ChartDeletedAxis, ChartDoughnuts, ChartHorizontalBars, ChartLabelFormats,
+    ChartLineStrokes, ChartLowLabels, ChartMarkerLooks, ChartPieExplosion, ChartPies, ChartPies3D,
+    ChartPlotArea, ChartScatter, ChartSmoothLines, ChartStackedBars, ChartStyleLook,
+    ChartTitlePlaceholder, ChartTitleText, CommentBuffer, ContinuousSectionEnd, FieldBuffer,
+    FourComponentInks, HeaderFieldResults, InlineVmlSize, InsertionRevision, LargeGapBorders,
+    LinkedStyles, ListLevelReading, Markup, NumberForms, OwnSeparatorSpacing, PageWithoutSection,
     ParagraphStyleReference, PictureAspect, PictureTurns, Quirks, RepeatedNoteId,
     SavedDateWithoutPicture, TemplateFonts, TocLinkStyle, VmlPictureRoom, VmlPreviewRoom,
     VmlTextPath,
@@ -568,6 +568,7 @@ pub(crate) struct PlotRules {
     horizontal_bars: ChartHorizontalBars,
     pies: ChartPies,
     pies_3d: ChartPies3D,
+    columns_3d: ChartColumns3D,
     smooth_lines: ChartSmoothLines,
     line_strokes: ChartLineStrokes,
     marker_looks: ChartMarkerLooks,
@@ -600,6 +601,7 @@ impl PlotRules {
             horizontal_bars: quirks.chart_horizontal_bars,
             pies: quirks.chart_pies,
             pies_3d: quirks.chart_pies_3d,
+            columns_3d: quirks.chart_columns_3d,
             smooth_lines: quirks.chart_smooth_lines,
             line_strokes: quirks.chart_line_strokes,
             marker_looks: quirks.chart_marker_looks,
@@ -632,6 +634,7 @@ impl PlotRules {
             horizontal_bars: ChartHorizontalBars::Unknown,
             pies: ChartPies::Unknown,
             pies_3d: ChartPies3D::Unknown,
+            columns_3d: ChartColumns3D::Unknown,
             smooth_lines: ChartSmoothLines::Unknown,
             line_strokes: ChartLineStrokes::Unknown,
             marker_looks: ChartMarkerLooks::Unknown,
@@ -711,6 +714,12 @@ impl PlotRules {
     #[cfg(test)]
     pub(crate) const fn with_pies_3d(self, pies_3d: ChartPies3D) -> Self {
         Self { pies_3d, ..self }
+    }
+
+    /// These rules with the quirk `ChartColumns3D` at `columns_3d`, as the tests choose it.
+    #[cfg(test)]
+    pub(crate) const fn with_columns_3d(self, columns_3d: ChartColumns3D) -> Self {
+        Self { columns_3d, ..self }
     }
 
     /// These rules with the quirk `ChartSmoothLines` at `smooth_lines`, as the tests choose it.
@@ -1118,6 +1127,17 @@ impl PlotRules {
             ChartPies3D::Unknown => false,
             // quirk: ChartPies3D::Picture (src/quirks.rs)
             ChartPies3D::Picture => true,
+        }
+    }
+
+    /// Whether the target draws a chart whose plot area holds a 3-D bar group of clustered
+    /// columns of box shape seen with right-angle axes, as one picture of its floor, walls and
+    /// columns: never under `ChartColumns3D::Unknown`, always under `Picture`.
+    pub(crate) const fn draws_columns_3d(self) -> bool {
+        match self.columns_3d {
+            ChartColumns3D::Unknown => false,
+            // quirk: ChartColumns3D::Picture (src/quirks.rs)
+            ChartColumns3D::Picture => true,
         }
     }
 

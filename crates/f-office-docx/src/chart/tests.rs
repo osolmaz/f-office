@@ -208,6 +208,7 @@ fn line_looks(xml: &str) -> Result<Vec<LineLook>, ChartReason> {
         | ChartGroup::Scatter { .. }
         | ChartGroup::Pie { .. }
         | ChartGroup::Doughnut { .. }
+        | ChartGroup::Columns3D { .. }
         | ChartGroup::Combo { .. } => Err(ChartReason::OtherGroup),
     }
 }
@@ -2167,6 +2168,7 @@ fn line_forms(
         | ChartGroup::Bars { .. }
         | ChartGroup::Pie { .. }
         | ChartGroup::Doughnut { .. }
+        | ChartGroup::Columns3D { .. }
         | ChartGroup::Combo { .. } => {
             panic!("not a group of lines")
         }
@@ -2198,6 +2200,7 @@ fn line_strokes(
         | ChartGroup::Scatter { .. }
         | ChartGroup::Pie { .. }
         | ChartGroup::Doughnut { .. }
+        | ChartGroup::Columns3D { .. }
         | ChartGroup::Combo { .. } => {
             panic!("not a line chart")
         }
@@ -2279,6 +2282,7 @@ fn line_markers(
         | ChartGroup::Scatter { .. }
         | ChartGroup::Pie { .. }
         | ChartGroup::Doughnut { .. }
+        | ChartGroup::Columns3D { .. }
         | ChartGroup::Combo { .. } => {
             panic!("not a line chart")
         }
@@ -2769,6 +2773,98 @@ fn reads_a_3d_pie_with_its_view() {
     assert_eq!(
         read(&pie_3d_chart("<c:view3D/>"), ChartPies3D::Picture).err(),
         Some(ChartReason::OtherGroup)
+    );
+}
+
+/// [`default_chart`] as clustered columns in 3-D without overlap, seen in `view`, with the
+/// gap depth and the shape `group`, after the gap width, and `walls` before the plot area.
+fn columns_3d_chart(view: &str, group: &str, walls: &str) -> String {
+    default_chart("b", TITLE)
+        .replace("<c:plotArea>", &format!("{view}{walls}<c:plotArea>"))
+        .replace("c:barChart>", "c:bar3DChart>")
+        .replace(r#"<c:overlap val="-27"/>"#, group)
+}
+
+/// A view of right-angle axes, tilted 15 and turned 20 degrees, with columns as deep as wide.
+const RIGHT_ANGLE_VIEW: &str = r#"<c:view3D><c:rotX val="15"/><c:rotY val="20"/><c:depthPercent val="100"/><c:rAngAx val="1"/></c:view3D>"#;
+
+#[test]
+fn reads_clustered_3d_columns_of_box_shape_seen_with_right_angle_axes() {
+    use crate::quirks::ChartColumns3D;
+    let read = |xml: &str, columns_3d| {
+        let doc = parse(xml);
+        super::read(
+            &mut PartReader::new(&doc),
+            doc.root().unwrap(),
+            crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+                .with_columns_3d(columns_3d),
+        )
+        .map(|part| part.columns.group)
+    };
+    let picture = |xml: &str| read(xml, ChartColumns3D::Picture);
+    let boxes = r#"<c:gapDepth val="80"/><c:shape val="box"/>"#;
+    let plain = r#"<c:floor><c:thickness val="0"/><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr></c:floor><c:sideWall><c:thickness val="0"/></c:sideWall>"#;
+    let xml = columns_3d_chart(RIGHT_ANGLE_VIEW, boxes, plain);
+    let view = super::ColumnView {
+        tilt: 15,
+        turn: 20,
+        depth: 100,
+    };
+    assert_eq!(
+        picture(&xml),
+        Ok(ChartGroup::Columns3D {
+            gap: 219,
+            gap_depth: 80,
+            view,
+        })
+    );
+    // Without a gap depth, a shape or a depth, the defaults: 150, a box and 100.
+    let defaults =
+        r#"<c:view3D><c:rotX val="15"/><c:rotY val="20"/><c:rAngAx val="1"/></c:view3D>"#;
+    assert_eq!(
+        picture(&columns_3d_chart(defaults, "", "")),
+        Ok(ChartGroup::Columns3D {
+            gap: 219,
+            gap_depth: 150,
+            view,
+        })
+    );
+    // Not on a target that draws no 3-D columns, and not in the forms that it has not measured.
+    let other = Err(ChartReason::OtherGroup);
+    assert_eq!(read(&xml, ChartColumns3D::Unknown), other);
+    for (old, new) in [
+        (r#"<c:rAngAx val="1"/>"#, r#"<c:rAngAx val="0"/>"#),
+        (r#"<c:rotX val="15"/>"#, r#"<c:rotX val="-15"/>"#),
+        (r#"<c:rotY val="20"/>"#, r#"<c:rotY val="200"/>"#),
+        (r#"<c:shape val="box"/>"#, r#"<c:shape val="cylinder"/>"#),
+        (
+            r#"<c:grouping val="clustered"/>"#,
+            r#"<c:grouping val="standard"/>"#,
+        ),
+        (r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#),
+        (
+            "<c:sideWall><c:thickness val=\"0\"/></c:sideWall>",
+            r#"<c:sideWall><c:spPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></c:spPr></c:sideWall>"#,
+        ),
+        (
+            r"<a:ln><a:noFill/></a:ln>",
+            r#"<a:ln><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln>"#,
+        ),
+    ] {
+        assert_eq!(picture(&xml.replaced(old, new)), other, "{new}");
+    }
+    assert_eq!(
+        picture(&columns_3d_chart(
+            RIGHT_ANGLE_VIEW,
+            r#"<c:overlap val="-27"/>"#,
+            plain
+        )),
+        other
+    );
+    // A series of another shape keeps the group out too.
+    assert_eq!(
+        picture(&xml.replaced(FIRST_FILL, &format!("{FIRST_FILL}<c:shape val=\"cone\"/>"))),
+        other
     );
 }
 

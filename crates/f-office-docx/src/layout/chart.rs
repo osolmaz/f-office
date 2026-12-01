@@ -232,7 +232,22 @@ impl ValueAxis {
         most: i64,
         clamp_unit: bool,
     ) -> Option<Self> {
-        let needs = AxisNeeds::of(values, set, clamp_unit)?;
+        let needs = AxisNeeds::of(values, set, (clamp_unit, true))?;
+        Self::of_needs(&needs, most)
+    }
+
+    /// The axis of `chart`'s series values whose automatic major unit takes at most `most`
+    /// units, without headroom: its highest value is the largest value, or zero when no value
+    /// lies above zero, and its lowest the smallest value, or zero when no value lies below
+    /// zero, each rounded out to whole units; a 3-D column chart's axis
+    /// (`ChartColumns3D::Picture`). `None` as [`Self::over`] gives it.
+    pub(super) fn flush_for_chart(chart: &Columns, most: i64) -> Option<Self> {
+        let needs = AxisNeeds::of(values(chart), chart.scale, (false, false))?;
+        Self::of_needs(&needs, most)
+    }
+
+    /// The axis that `needs` ask for, whose automatic major unit takes at most `most` units.
+    fn of_needs(needs: &AxisNeeds, most: i64) -> Option<Self> {
         let (unit, (low, high, units)) = needs.unit_and_ends(most)?;
         if units > i128::from(CHART_AXIS_STEP_LIMIT) {
             return None;
@@ -459,11 +474,11 @@ struct AxisNeeds {
 impl AxisNeeds {
     /// The needs of `values` with what the axis sets `set`, counted [`HEADROOM_PLACES`] below
     /// the lowest power of ten of their numbers; when `clamp_unit` is set, automatic ends stay
-    /// within `[-1, 1]`.
+    /// within `[-1, 1]`; without `headroom`, the automatic ends are the values' own, or zero.
     fn of(
         values: impl Iterator<Item = Decimal> + Clone,
         set: SetScale,
-        clamp_unit: bool,
+        (clamp_unit, headroom): (bool, bool),
     ) -> Option<Self> {
         let min_exp = values
             .clone()
@@ -476,11 +491,12 @@ impl AxisNeeds {
         let exponent = base_exp.checked_sub_unsigned(HEADROOM_PLACES)?;
         let count = |d: Decimal| i128::from(d.digits).checked_mul(ten_power(d.exponent, exponent)?);
         let counts = values.map(count).collect::<Option<Vec<_>>>()?;
-        let (low, high) = need_bounds(
-            *counts.iter().min()?,
-            *counts.iter().max()?,
-            (exponent, clamp_unit),
-        )?;
+        let (least, most) = (*counts.iter().min()?, *counts.iter().max()?);
+        let (low, high) = if headroom {
+            need_bounds(least, most, (exponent, clamp_unit))?
+        } else {
+            (least.min(0), most.max(0))
+        };
         let set_count = |d: Option<Decimal>| d.map_or(Some(None), |d| count(d).map(Some));
         Some(Self {
             exponent,
@@ -1161,7 +1177,13 @@ impl LabelLines {
     /// the win top less [`CHART_LINES_VALUE_BASELINE_DESCENTS`] win descents, over
     /// [`CHART_LINES_VALUE_BASELINE_PARTS`].
     fn value_baseline(self) -> Option<Length> {
-        let descents = (self.line - self.top).checked_mul(CHART_LINES_VALUE_BASELINE_DESCENTS)?;
+        self.value_baseline_with(CHART_LINES_VALUE_BASELINE_DESCENTS)
+    }
+
+    /// How far a value label's baseline lies below the place of its value with `descents` win
+    /// descents taken off the em and the win top, over [`CHART_LINES_VALUE_BASELINE_PARTS`].
+    fn value_baseline_with(self, descents: i64) -> Option<Length> {
+        let descents = (self.line - self.top).checked_mul(descents)?;
         Some((self.size + self.top - descents).div_toward_zero(CHART_LINES_VALUE_BASELINE_PARTS))
     }
 
@@ -1288,9 +1310,9 @@ impl Layout<'_> {
             && !matches!(chart.group, ChartGroup::Scatter { .. })
     }
 
-    /// Dispatches chart groups that have their own plot layout (`Pie`, `Doughnut`, `Bars`), all
-    /// of which require `PlotRule::FontLines`, returning [`SpecialLayout::Standard`] for vertical
-    /// column/line/scatter charts.
+    /// Dispatches chart groups that have their own plot layout (`Pie`, `Doughnut`, `Bars`,
+    /// `Columns3D`), all of which require `PlotRule::FontLines`, returning
+    /// [`SpecialLayout::Standard`] for vertical column/line/scatter charts.
     fn special_chart_group(
         &mut self,
         chart: &Columns,
@@ -1331,6 +1353,15 @@ impl Layout<'_> {
                     .then(|| self.horizontal_bars(chart, (*gap, *overlap), frame))
                     .flatten(),
             ),
+            ChartGroup::Columns3D {
+                gap,
+                gap_depth,
+                view,
+            } => SpecialLayout::Handled(
+                allowed
+                    .then(|| self.columns_3d(chart, (*gap, *gap_depth, *view), frame))
+                    .flatten(),
+            ),
             ChartGroup::Columns { .. }
             | ChartGroup::Lines { .. }
             | ChartGroup::Scatter { .. }
@@ -1366,10 +1397,11 @@ impl Layout<'_> {
                 items.extend(axis_line);
                 Some((items, data_labels))
             }
-            // Horizontal bars, pies, and doughnuts have their own layouts.
-            ChartGroup::Bars { .. } | ChartGroup::Pie { .. } | ChartGroup::Doughnut { .. } => {
-                Some((Vec::new(), None))
-            }
+            // Horizontal bars, 3-D columns, pies, and doughnuts have their own layouts.
+            ChartGroup::Bars { .. }
+            | ChartGroup::Columns3D { .. }
+            | ChartGroup::Pie { .. }
+            | ChartGroup::Doughnut { .. } => Some((Vec::new(), None)),
             ChartGroup::Lines { looks, .. } => {
                 let lines = self.series_lines(chart, looks, (axis, across), plot)?;
                 self.append_lines_and_axes(chart, axis, plot, (lines, axis_line), &mut items);
@@ -1450,8 +1482,11 @@ impl Layout<'_> {
             ChartGroup::Columns { .. } | ChartGroup::Lines { .. } | ChartGroup::Combo { .. } => {
                 Some(Across::Bands)
             }
-            // Horizontal bars, pies, and doughnuts have their own layouts.
-            ChartGroup::Bars { .. } | ChartGroup::Pie { .. } | ChartGroup::Doughnut { .. } => None,
+            // Horizontal bars, 3-D columns, pies, and doughnuts have their own layouts.
+            ChartGroup::Bars { .. }
+            | ChartGroup::Columns3D { .. }
+            | ChartGroup::Pie { .. }
+            | ChartGroup::Doughnut { .. } => None,
         }
     }
 
@@ -2548,6 +2583,7 @@ fn chart_props(chart: &Columns, size: i64) -> RunProps {
 
 mod bars;
 mod categories;
+mod columns_3d;
 mod data_table;
 mod labels;
 mod legend;

@@ -73,7 +73,7 @@ impl Layout<'_> {
 
     /// The value labels ([`Self::value_labels`]) and whether each label of the axis has one,
     /// or none for a deleted value axis, which draws no labels.
-    fn shown_value_labels(
+    pub(super) fn shown_value_labels(
         &mut self,
         chart: &Columns,
         axis: &ValueAxis,

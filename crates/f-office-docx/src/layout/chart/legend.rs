@@ -63,6 +63,7 @@ impl Keys {
             }
             ChartGroup::Columns { .. }
             | ChartGroup::Bars { .. }
+            | ChartGroup::Columns3D { .. }
             | ChartGroup::Pie { .. }
             | ChartGroup::Doughnut { .. } => Self::Squares,
         }
@@ -592,6 +593,7 @@ fn category_legend_fills(chart: &Columns) -> Option<&[DrawColor]> {
         }
         ChartGroup::Columns { .. }
         | ChartGroup::Bars { .. }
+        | ChartGroup::Columns3D { .. }
         | ChartGroup::Lines { .. }
         | ChartGroup::Scatter { .. }
         | ChartGroup::Combo { .. } => {}

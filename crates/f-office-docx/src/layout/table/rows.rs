@@ -135,6 +135,8 @@ impl Layout<'_> {
         // Whether the row is the first thing on its page, before its own lines stand there.
         let first = self.page_has_no_line();
         let open = merges.open.clone();
+        // The vertical lines of the row above, which the trial replaces with the row's own.
+        let lines_above = merges.lines.clone();
         // A row that ends a merged region whose content goes on on the next page splits, so
         // that its part there holds the rest of the content.
         let carries = merges.ends_carried(shape.slots(index));
@@ -168,6 +170,7 @@ impl Layout<'_> {
         }
         self.back_to_row_mark(&mark);
         merges.open = open;
+        merges.lines = lines_above;
         // A region of turned text does not stay open over the page break: its text turns over
         // its part on this page, and its part on the next page holds none.
         merges.cut_turned();
@@ -396,9 +399,8 @@ impl Layout<'_> {
                 foot: true,
                 ..PageEdges::default()
             };
-            for slot in shape.slots_at(above, foot).iter() {
-                self.bottom_line(slot, top);
-            }
+            let slots = shape.slots_at(above, foot);
+            self.foot_line(&slots, top, &shape.grid.table.part);
         }
         // On a target that aligns a merged cell in its part on the page, the content of a
         // region that stays on this page takes its alignment in the region's rows here.
@@ -610,9 +612,7 @@ impl Layout<'_> {
         // The lines of the cells meet at junctions, unless cell spacing gives each cell a box
         // of its own.
         let above = std::mem::take(&mut merges.lines);
-        if slots.iter().all(|slot| slot.gaps.is_none()) {
-            merges.lines = self.split_at_junctions(lines_from, &above, &shape.grid.table.part);
-        }
+        merges.lines = self.cut_at_junctions(lines_from, &above, &slots, &shape.grid.table.part);
         // Word paints each filled cell's top margin again after the row's borders.
         self.top_bands(&slots, (row_top, inner), lines_from);
         // With cell spacing, the row also holds its cells' bottom lines and the spacing below

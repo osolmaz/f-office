@@ -8,6 +8,7 @@
 //! machine.
 
 mod bytes;
+mod columns;
 mod gradient;
 mod pie;
 mod reflection;
@@ -109,6 +110,8 @@ pub enum Scene {
     /// A vertically reflected picture or multi-color shape with linear opacity fade and optional
     /// blur.
     SurfaceReflection(SurfaceReflection),
+    /// The columns of a 3-D column chart with the gridlines of its walls.
+    Columns(ColumnChart),
 }
 
 /// One colored vector layer of a [`SurfaceReflection`].
@@ -309,6 +312,139 @@ pub struct Pie {
     pub slices: Vec<Slice>,
 }
 
+/// The columns of a 3-D column chart whose axes stand at right angles, seen in an oblique
+/// projection: the front of the floor, of the walls and of each column lies flat in the
+/// picture, and each unit of depth goes the sine of the turn to the right and the sine of the
+/// tilt up. The floor and the walls have no fill; the gridlines lie on the back wall and on the
+/// side wall at the left. The figure is the front, the floor's depth and the gridlines, with the
+/// margin at each side and the room times the sine beyond the floor's depth at the right and at
+/// the top. Its box, scaled to the largest size that fits the front with the figure's shape,
+/// gives the picture's pixels; the figure is scaled to fill them across and down, each with its
+/// own scale, with the floor's front left corner the margin from the picture's left and bottom
+/// edges.
+///
+/// Lengths are in pixels before the scale, from the floor's front left corner: across to the
+/// right, up, and in depth away from the viewer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ColumnChart {
+    /// How far the view looks down onto the floor.
+    pub tilt: Angle,
+    /// How far the view looks from the right onto the columns' sides.
+    pub turn: Angle,
+    /// The width of the floor's front edge.
+    pub front_width: PixelLength,
+    /// The height of the walls at the front, the value axis' span.
+    pub front_height: PixelLength,
+    /// The depth of the floor and the walls.
+    pub floor_depth: PixelLength,
+    /// The room at each side of the figure.
+    pub margin: PixelLength,
+    /// The room beyond the floor's depth, at the right and at the top, for a sine of one.
+    pub room: PixelLength,
+    /// The gridlines on the walls.
+    pub gridlines: Vec<WallLine>,
+    /// The columns, in the order in which they are drawn, each over those before it.
+    pub columns: Vec<Column>,
+}
+
+impl ColumnChart {
+    /// A chart seen at `tilt` and `turn`, whose front is `front` wide and high, whose floor is
+    /// `floor_depth` deep, and whose figure has `margin` at each side and `room` beyond the
+    /// floor's depth, without gridlines or columns.
+    #[must_use]
+    pub const fn new(
+        (tilt, turn): (Angle, Angle),
+        front: (PixelLength, PixelLength),
+        floor_depth: PixelLength,
+        (margin, room): (PixelLength, PixelLength),
+    ) -> Self {
+        Self {
+            tilt,
+            turn,
+            front_width: front.0,
+            front_height: front.1,
+            floor_depth,
+            margin,
+            room,
+            gridlines: Vec::new(),
+            columns: Vec::new(),
+        }
+    }
+
+    /// The box of the figure with its margins, scaled to the largest size that fits the front:
+    /// its width and height as shares of the front's width and height. `None` when the front
+    /// has no width or height.
+    #[must_use]
+    pub fn box_shares(&self) -> Option<(Share, Share)> {
+        columns::box_shares(self)
+    }
+}
+
+/// A gridline on the walls of a [`ColumnChart`]: along the side wall from the front to the
+/// back and along the back wall from the left to the right, with square ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WallLine {
+    /// The height above the floor.
+    pub height: PixelLength,
+    /// The width.
+    pub width: PixelLength,
+    /// The color: red, green and blue.
+    pub color: [u8; 3],
+}
+
+impl WallLine {
+    /// A gridline at `height`, `width` wide, in `color`.
+    #[must_use]
+    pub const fn new(height: PixelLength, width: PixelLength, color: [u8; 3]) -> Self {
+        Self {
+            height,
+            width,
+            color,
+        }
+    }
+}
+
+/// A column of a [`ColumnChart`]: a box standing on the floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Column {
+    /// The left edge of its front, from the floor's left edge.
+    pub left: PixelLength,
+    /// The right edge of its front, from the floor's left edge.
+    pub right: PixelLength,
+    /// Its height above the floor.
+    pub height: PixelLength,
+    /// The depth of its front, from the floor's front edge.
+    pub front: PixelLength,
+    /// The depth of its back, from the floor's front edge.
+    pub back: PixelLength,
+    /// The colors of its front, its top and its right side.
+    pub colors: [[u8; 3]; 3],
+}
+
+impl Column {
+    /// A column from `left` to `right` across, `height` high, from the depth `front` to `back`,
+    /// with the colors of its front, its top and its right side.
+    #[must_use]
+    pub const fn new(
+        (left, right): (PixelLength, PixelLength),
+        height: PixelLength,
+        (front, back): (PixelLength, PixelLength),
+        colors: [[u8; 3]; 3],
+    ) -> Self {
+        Self {
+            left,
+            right,
+            height,
+            front,
+            back,
+            colors,
+        }
+    }
+}
+
 /// Where a point of a picture's scene lands in the picture: its shares of the picture's width
 /// and height, from the picture's top left corner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,7 +633,8 @@ impl Picture {
             | Scene::SoftEdge(_)
             | Scene::Gradient(_)
             | Scene::Reflection(_)
-            | Scene::SurfaceReflection(_) => None,
+            | Scene::SurfaceReflection(_)
+            | Scene::Columns(_) => None,
         }
     }
 
@@ -508,6 +645,25 @@ impl Picture {
         match &self.scene {
             Scene::Pie(pie) => pie::rim_point((self.width, self.height), pie, angle, explosion),
             Scene::Shadow(_)
+            | Scene::SoftEdge(_)
+            | Scene::Gradient(_)
+            | Scene::Reflection(_)
+            | Scene::SurfaceReflection(_)
+            | Scene::Columns(_) => None,
+        }
+    }
+
+    /// Where the point of a column chart's front, `across` from the floor's front left corner
+    /// and `up` from the floor, lands in the picture. `None` for a scene that is not a column
+    /// chart, a chart without a front, or a point outside the picture.
+    #[must_use]
+    pub fn front_point(&self, across: PixelLength, up: PixelLength) -> Option<PicturePoint> {
+        match &self.scene {
+            Scene::Columns(chart) => {
+                columns::front_point((self.width, self.height), chart, (across, up))
+            }
+            Scene::Pie(_)
+            | Scene::Shadow(_)
             | Scene::SoftEdge(_)
             | Scene::Gradient(_)
             | Scene::Reflection(_)
@@ -592,6 +748,10 @@ where
                 Err(DrawError::Unfit)
             })?
         }
+        Scene::Columns(chart) => {
+            let triangles = columns::triangles((width, height), chart).ok_or(DrawError::Unfit)?;
+            samples::draw((width, height), &triangles)
+        }
     };
     Ok(Rgba {
         width,
@@ -642,6 +802,10 @@ where
         Scene::Reflection(reflection) => reflection::draw((width, height), reflection)?,
         Scene::SurfaceReflection(sr) => {
             reflection::draw_surface((width, height), sr, remaining, decode_rgba)?
+        }
+        Scene::Columns(chart) => {
+            let triangles = columns::triangles((width, height), chart).ok_or(DrawError::Unfit)?;
+            samples::draw((width, height), &triangles)
         }
     };
     Ok(Rgba {

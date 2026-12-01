@@ -255,9 +255,9 @@ impl Layout<'_> {
                     self.shift(range, self.device.snap(shift));
                 }
             }
-            for slot in slots {
-                self.cell_borders(slot, (row_top, end), true);
-            }
+            // The row above's vertical lines run on into the part on this page.
+            let part = &shape.grid.table.part;
+            self.part_borders(slots, ((row_top, end), true), &merges.lines, part);
             self.fill_part(slots, fills, (top, end));
             self.part_outline(
                 shape,
@@ -307,8 +307,11 @@ impl Layout<'_> {
         let end = end.max(top + Self::minimum(shape, index));
         let last = index + 1 == shape.grid.table.rows.len();
         let next_slots = Self::next_page_slots(shape, index, later_above);
-        for slot in &*next_slots {
-            self.cell_borders(slot, (RowTop::without_rest(top), end), last);
+        // The row's last part starts a page: no vertical line runs on into it, and the row
+        // below meets its vertical lines.
+        let span = ((RowTop::without_rest(top), end), last);
+        if let Some(lines) = self.part_borders(&next_slots, span, &[], &shape.grid.table.part) {
+            merges.lines = lines;
         }
         self.fill_part(&next_slots, fills, (top, end));
         let part = (next_above, PartEnd::RowEnd);
@@ -586,9 +589,8 @@ impl Layout<'_> {
         for part in 0..parts {
             {
                 let slots = Self::next_page_slots(shape, index, later_above);
-                for slot in &*slots {
-                    self.cell_borders(slot, (RowTop::without_rest(top), end), true);
-                }
+                let span = ((RowTop::without_rest(top), end), true);
+                self.part_borders(&slots, span, &[], &shape.grid.table.part);
                 self.fill_part(&slots, fills, (top, end));
                 self.part_outline(
                     shape,

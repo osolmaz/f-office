@@ -4149,3 +4149,51 @@ fn places_manual_inner_data_table_and_clamps_narrow_left_margin() {
     assert!((clamped_stub - points(12)).units().abs() <= points(1).units());
     assert!(clamped_right > points(324) && wide_right > clamped_right);
 }
+
+#[test]
+fn counts_the_pixels_of_a_3d_column_picture_from_its_box_rounded_up_and_one_more() {
+    let hundredths = |value: i64| Length::from_units(value * Length::UNITS_PER_POINT / 100);
+    // A box of 380.34 by 217.74 pt is 1,056.5 by 604.8 pixels at 200 per inch; Word's picture
+    // has 1,058 by 606.
+    assert_eq!(
+        super::columns_3d::picture_pixels(hundredths(38_034)),
+        Some(1_058)
+    );
+    assert_eq!(
+        super::columns_3d::picture_pixels(hundredths(21_774)),
+        Some(606)
+    );
+    // A whole count of pixels takes one more alone.
+    assert_eq!(
+        super::columns_3d::picture_pixels(hundredths(7_200)),
+        Some(201)
+    );
+    assert_eq!(super::columns_3d::picture_pixels(Length::ZERO), None);
+}
+
+#[test]
+fn tones_the_faces_of_a_3d_column_by_their_shares() {
+    use crate::params::{CHART_COLUMN_3D_LINE_TONE, CHART_COLUMN_3D_SIDE_TONE};
+    let fill = Rgb {
+        r: 0x44,
+        g: 0x72,
+        b: 0xC4,
+    };
+    assert_eq!(
+        super::columns_3d::tone(fill, CHART_COLUMN_3D_SIDE_TONE),
+        [44, 73, 125]
+    );
+    let line = Rgb {
+        r: 0xD9,
+        g: 0xD9,
+        b: 0xD9,
+    };
+    assert_eq!(
+        super::columns_3d::tone(line, CHART_COLUMN_3D_LINE_TONE),
+        [0xD7; 3]
+    );
+    assert_eq!(
+        super::columns_3d::tone(Rgb { r: 255, g: 0, b: 1 }, (3, 2)),
+        [255, 0, 2]
+    );
+}

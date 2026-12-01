@@ -512,6 +512,137 @@ impl Layout<'_> {
         }
     }
 
+    /// Draws the line below the cells `slots` of a page's last row at `y`, where the table goes
+    /// on to the next page: each cell's bottom border ([`Self::bottom_line`]). On a target that
+    /// cuts the lines of a page's part of a table at their junctions (`PagePartJunctions::Cut`),
+    /// the row's vertical lines run on through that line, as those of the table's last row run
+    /// through its bottom line ([`Self::cell_borders`]), and the line and those ends are cut at
+    /// their junctions ([`Self::split_at_junctions`]).
+    pub(super) fn foot_line(&mut self, slots: &[Slot], y: Length, part: &f_office_warnings::Name) {
+        let from = self.items.len();
+        for slot in slots {
+            self.bottom_line(slot, y);
+        }
+        if decisions::page_part_junctions(&self.context.quirks) {
+            let ends = self.items.len();
+            let mut above = Vec::new();
+            for slot in slots {
+                self.foot_line_ends(slot, y, &mut above);
+            }
+            self.split_lines_at_junctions((from, ends), &above, part);
+        }
+    }
+
+    /// Draws each vertical line of `slot`'s cell on from `y`, the bottom of a page's last row
+    /// where the line ends, to the end of the cell's bottom border below `y`
+    /// ([`Self::bottom_end`]), where the cell draws one. Where that border starts below `y`,
+    /// the line that the row drew runs on to the border's top in one piece
+    /// ([`Self::run_on_to`]), and its end starts there. Adds to `above` the left edge and top
+    /// of each end that a line of the row runs on into.
+    fn foot_line_ends(&mut self, slot: &Slot, y: Length, above: &mut Vec<Point>) {
+        let Some(bottom) = slot.borders.bottom else {
+            return;
+        };
+        let start = self.device.snap(y);
+        let top = (self.bottom_parts(bottom, y).first())
+            .map_or(start, |part| part.start)
+            .max(start);
+        let end = self.bottom_end(bottom, y);
+        for (border, side) in [
+            (slot.borders.left, CellSide::Left),
+            (slot.borders.right, CellSide::Right),
+        ] {
+            let Some(border) = border else { continue };
+            for &line in slot.sides.parts(side) {
+                let found = self.run_on_to(border, line, (start, top));
+                let at = Point {
+                    x: line.start,
+                    y: found.unwrap_or(start),
+                };
+                if found.is_some() {
+                    above.push(at);
+                }
+                self.push_line(border, line_rect(border, at, line.thick, end - at.y));
+            }
+        }
+    }
+
+    /// Lengthens the vertical line of `border` at `line` that ends at `start`, the last one
+    /// drawn, down to `top`, so that it runs on in one piece to the top of the line at a
+    /// page's foot. Gives where the line now ends, `top`, also when another cell that shares
+    /// it lengthened it, or `None` where the line is drawn with dashes or where no such line
+    /// is drawn.
+    fn run_on_to(
+        &mut self,
+        border: Border,
+        line: LinePart,
+        (start, top): (Length, Length),
+    ) -> Option<Length> {
+        if decisions::table_dash(&self.context.quirks, border.dash).is_some() {
+            return None;
+        }
+        let color = border.color.drawn();
+        let found = (self.items.placed(0..self.items.len()))
+            .filter_map(|(at, item)| match item {
+                Item::Rect(r)
+                    if (r.x, r.width, r.color) == (line.start, line.thick, color)
+                        && [start, top].contains(&(r.y + r.height)) =>
+                {
+                    Some((at, r.y + r.height))
+                }
+                _ => None,
+            })
+            .last();
+        let (at, bottom) = found?;
+        if bottom != top
+            && let Some(Item::Rect(r)) = self.items.item_mut(at)
+        {
+            r.height = top - r.y;
+        }
+        Some(top)
+    }
+
+    /// Cuts the lines that a row, or a part of a row, drew from item `from` on at their
+    /// junctions ([`Self::split_at_junctions`]), with the vertical lines of the row above
+    /// `above` that run on into it, unless cell spacing gives each of its cells `slots` a box
+    /// of its own. Gives the left edge and bottom of its vertical lines for the row below, or
+    /// none.
+    pub(super) fn cut_at_junctions(
+        &mut self,
+        from: usize,
+        above: &[Point],
+        slots: &[Slot],
+        part: &f_office_warnings::Name,
+    ) -> Vec<Point> {
+        if slots.iter().all(|slot| slot.gaps.is_none()) {
+            self.split_at_junctions(from, above, part)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Draws the lines of the cells `slots` of a part of a row that splits between pages, over
+    /// `span` and as the part that ends the table or its page when `last` says so
+    /// ([`Self::cell_borders`]). On a target that does (`PagePartJunctions::Cut`), cuts them at
+    /// their junctions with the vertical lines `above` of the row above, which run on into the
+    /// part, as a whole row's lines are ([`Self::cut_at_junctions`]), and gives the left edge
+    /// and bottom of the part's vertical lines for the row below. Elsewhere leaves the lines
+    /// whole and gives `None`.
+    pub(super) fn part_borders(
+        &mut self,
+        slots: &[Slot],
+        (span, last): ((RowTop, Length), bool),
+        above: &[Point],
+        part: &f_office_warnings::Name,
+    ) -> Option<Vec<Point>> {
+        let from = self.items.len();
+        for slot in slots {
+            self.cell_borders(slot, span, last);
+        }
+        decisions::page_part_junctions(&self.context.quirks)
+            .then(|| self.cut_at_junctions(from, above, slots, part))
+    }
+
     /// Takes back the bottom border line that [`Self::bottom_line`] drew below `slot`'s cell
     /// at `y`, each of its rectangles that still stands among the border lines, so that the
     /// line of another border can stand there alone.
@@ -589,6 +720,19 @@ impl Layout<'_> {
         above: &[Point],
         part: &f_office_warnings::Name,
     ) -> Vec<Point> {
+        let all = self.items.len();
+        self.split_lines_at_junctions((from, all), above, part)
+    }
+
+    /// Splits the lines from item `from` on at their junctions, as
+    /// [`Self::split_at_junctions`] does, where the items from `down` on are ends of vertical
+    /// lines through a line across, which run down whatever their shape ([`by_direction`]).
+    fn split_lines_at_junctions(
+        &mut self,
+        (from, down): (usize, usize),
+        above: &[Point],
+        part: &f_office_warnings::Name,
+    ) -> Vec<Point> {
         let items = self.items.placed(from..self.items.len());
         let Some(lines) = drawn_lines(items, |at| self.items.line_dash(at)) else {
             self.output.warnings.push(crate::Warning::LimitReached {
@@ -597,9 +741,7 @@ impl Layout<'_> {
             });
             return Vec::new();
         };
-        let (horizontal, vertical): (Vec<_>, Vec<_>) = lines
-            .into_iter()
-            .partition(|line| Direction::of(line.edges) == Direction::Across);
+        let (horizontal, vertical) = by_direction(lines, (from, down));
         let cell_cuts = decisions::cell_dash_cuts(&self.context.quirks, ())
             .map_or_else(Vec::new, |()| cell_cuts(&horizontal, &vertical));
         let horizontal = joined(horizontal);
@@ -919,6 +1061,26 @@ impl Direction {
             Self::Down
         }
     }
+}
+
+/// The lines across and the lines down of `lines`, the rectangles of the items from `from` on
+/// in their order: a rectangle before item `down` runs as its shape says ([`Direction::of`]),
+/// and one from `down` on runs down, as the end of a vertical line through a line across that
+/// can be wider than that line is high.
+fn by_direction(
+    lines: Vec<DrawnLine>,
+    (from, down): (usize, usize),
+) -> (Vec<DrawnLine>, Vec<DrawnLine>) {
+    let mut across = Vec::new();
+    let mut down_lines = Vec::new();
+    for (at, line) in (from..).zip(lines) {
+        if at < down && Direction::of(line.edges) == Direction::Across {
+            across.push(line);
+        } else {
+            down_lines.push(line);
+        }
+    }
+    (across, down_lines)
 }
 
 /// The rectangles of `items`, each with the dashes that `dash` gives for its place, or `None`

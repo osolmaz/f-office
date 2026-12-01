@@ -518,6 +518,17 @@ value = "Pictures"
 [quirks.PageBorderLines]
 value = "Down"
 
+# Where two sides of a page border meet and one has more than one line, two sides that draw the
+# same lines nest, each line turning the corner, and two that differ meet with the top or the
+# bottom side over.
+[quirks.PageBorderCorners]
+value = "Nested"
+
+# Each gap between the lines of a page border's side is painted white, whatever the colors of
+# the lines and the page, and each side is drawn from its outer edge in.
+[quirks.PageBorderGaps]
+value = "White"
+
 # A glyph of a kerned run in a document of compatibility mode 15 or above and in a GPOS-kerned
 # face has no device width: it steps by its exact distance to the next glyph at the nearest dot,
 # without the bias; in a legacy-kern face there by its advance rounded and the bias. In an
@@ -585,6 +596,13 @@ value = "ByMode"
 # length from the page's left edge, and its indent past it.
 [quirks.WrapEdgeDot]
 value = "WrapEdge"
+
+# The runs without `w:rtl` side by side that hold a right-to-left letter are one left-to-right
+# unit of their line, in a paragraph of either direction: their characters keep the classes of
+# the bidirectional algorithm, but that a European number in brackets after no Arabic letter is
+# left to right.
+[quirks.MixedRunNumbers]
+value = "UnitOrder"
 
 # The first glyph of a footnote's reference mark goes to the dot nearest to its exact place, as
 # the edge check counts that place; the glyphs after it step from it.
@@ -880,6 +898,11 @@ value = "Applied"
 [quirks.SplitRowFills]
 value = "EachPart"
 
+# The line below a page's last row and the lines of each part of a row that splits are cut
+# where they meet the vertical lines, as a whole row's lines are.
+[quirks.PagePartJunctions]
+value = "Cut"
+
 # A merged cell whose content is centered or at the bottom lays its content out from its exact
 # aligned top once it ends, as a cell of one row does: each line takes its own dot.
 [quirks.MergedCellLines]
@@ -1088,6 +1111,11 @@ value = "Inscribed"
 # The plot area of a 3-D pie is one picture of pixels: the pie in perspective at the view's
 # tilt, a quarter of its radius thick, as large as it fits the picture.
 [quirks.ChartPies3D]
+value = "Picture"
+
+# The plot area of a 3-D column chart of clustered box columns with right-angle axes is one
+# picture of pixels: the floor, the walls' gridlines and the columns in an oblique projection.
+[quirks.ChartColumns3D]
 value = "Picture"
 
 # A shape's outer shadow of its size, blurred or below opaque, is one picture of pixels before
@@ -1507,6 +1535,11 @@ value = "ToLineEnd"
 # in whole dots per em, as a glyph of text of a run without kerning.
 [quirks.LeaderSteps]
 value = "DeviceWidths"
+
+# A tab leader fills the cells of its grid from the drawn end of the text before the tab to
+# before the dot of the first glyph after it.
+[quirks.LeaderEnds]
+value = "DrawnText"
 
 # A paragraph that starts with a page break and holds text after it starts its first line after
 # the break: there it takes the first-line indent or the hanging start, and the list label.

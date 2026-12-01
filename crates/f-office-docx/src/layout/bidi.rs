@@ -4,9 +4,10 @@
 use std::borrow::Cow;
 
 use f_office_units::Length;
-use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
+use unicode_bidi::{BidiClass, BidiDataSource, BidiInfo, HardcodedBidiData, Level, bidi_class};
 
 use crate::lines::{Line, Piece, is_space, right_to_left, run_glyph, run_rtl};
+use crate::params::BRACKET_PAIR_DEPTH;
 use crate::props::BidiLanguageClass;
 
 /// The character that stands for a piece in the algorithm: its own for a glyph, a tab for a
@@ -116,23 +117,117 @@ fn numeric(class: BidiClass) -> bool {
 }
 
 /// The stand-in of each piece of a line: the direction that a character without one of its
-/// own takes from its run.
-fn stands(placed: &[crate::lines::Placed]) -> Vec<Stand> {
+/// own takes from its run. A piece of a left-to-right unit (`units`, [`left_units`]) keeps
+/// its own class, but for a European number in brackets ([`bracketed_numbers`]).
+fn stands(placed: &[crate::lines::Placed], units: &[bool]) -> Vec<Stand> {
     let mut stands = vec![Stand::Own; placed.len()];
     let mut start = 0;
     while start < placed.len() {
         let end = run_end(placed, start);
         let run = placed.get(start..end).unwrap_or_default();
         let marks = stands.get_mut(start..end).unwrap_or_default();
+        let in_unit = units.get(start).copied().unwrap_or(false);
         match run.first().and_then(|first| run_rtl(&first.piece)) {
-            Some(false) => left_run(run, marks),
+            Some(false) if !in_unit => left_run(run, marks),
             Some(true) => right_run(run, marks),
-            None => {}
+            _ => {}
         }
         start = end;
     }
-    numeric_tokens(placed, &mut stands);
+    numeric_tokens(placed, &mut stands, units);
+    bracketed_numbers(placed, &mut stands, units);
     stands
+}
+
+/// For each piece of a line, whether it lies in a left-to-right unit: a sequence of adjacent
+/// pieces of runs without `w:rtl` that holds a right-to-left letter (UAX 9 class R or AL).
+fn left_units(placed: &[crate::lines::Placed]) -> Vec<bool> {
+    let mut units = vec![false; placed.len()];
+    let mut start = 0;
+    while start < placed.len() {
+        let count = placed
+            .iter()
+            .skip(start)
+            .take_while(|p| run_rtl(&p.piece) == Some(false))
+            .count();
+        let end = start + count;
+        if placed
+            .get(start..end)
+            .is_some_and(holds_right_to_left_letter)
+        {
+            units.get_mut(start..end).unwrap_or_default().fill(true);
+        }
+        start = end.max(start + 1);
+    }
+    units
+}
+
+/// Whether pieces hold a right-to-left letter (UAX 9 class R or AL).
+fn holds_right_to_left_letter(pieces: &[crate::lines::Placed]) -> bool {
+    pieces
+        .iter()
+        .any(|p| matches!(class_of(&p.piece), BidiClass::R | BidiClass::AL))
+}
+
+/// In each left-to-right unit (`units`), a European number inside a bracket pair counts as
+/// left to right, unless the nearest strong letter before it in the unit is an Arabic letter,
+/// which makes it an Arabic number (W2). So the brackets take the unit's direction where
+/// UAX 9 (N0) counts the number as right to left.
+fn bracketed_numbers(placed: &[crate::lines::Placed], stands: &mut [Stand], units: &[bool]) {
+    let mut start = 0;
+    while start < placed.len() {
+        let count = units.iter().skip(start).take_while(|&&unit| unit).count();
+        let end = start + count;
+        let unit = placed.get(start..end).unwrap_or_default();
+        let mut inside = vec![false; unit.len()];
+        for (open, close) in bracket_pairs(unit) {
+            inside
+                .get_mut(open + 1..close)
+                .unwrap_or_default()
+                .fill(true);
+        }
+        let mut arabic = false;
+        for (index, (placed, &bracketed)) in unit.iter().zip(&inside).enumerate() {
+            let class = class_of(&placed.piece);
+            arabic = arabic_after(arabic, char_of(&placed.piece));
+            if bracketed
+                && class == BidiClass::EN
+                && !arabic
+                && let Some(stand) = stands.get_mut(start + index)
+            {
+                *stand = Stand::Left;
+            }
+        }
+        start = end.max(start + 1);
+    }
+}
+
+/// The bracket pairs of `pieces` by UAX 9 (BD16), each as the indexes of its opening and its
+/// closing bracket.
+fn bracket_pairs(pieces: &[crate::lines::Placed]) -> Vec<(usize, usize)> {
+    let mut open: Vec<(char, usize)> = Vec::new();
+    let mut pairs = Vec::new();
+    for (index, placed) in pieces.iter().enumerate() {
+        let ch = char_of(&placed.piece);
+        let Some(bracket) = HardcodedBidiData.bidi_matched_opening_bracket(ch) else {
+            continue;
+        };
+        if bidi_class(ch) != BidiClass::ON {
+            continue;
+        }
+        if bracket.is_open {
+            if open.len() == BRACKET_PAIR_DEPTH {
+                break;
+            }
+            open.push((bracket.opening, index));
+        } else if let Some(depth) = open.iter().rposition(|&(ch, _)| ch == bracket.opening) {
+            if let Some(&(_, first)) = open.get(depth) {
+                pairs.push((first, index));
+            }
+            open.truncate(depth);
+        }
+    }
+    pairs
 }
 
 /// The end of the run that starts at `start`: the next piece that has another direction or
@@ -198,12 +293,13 @@ fn right_run(run: &[crate::lines::Placed], stands: &mut [Stand]) {
     }
 }
 
-/// A numeric token of runs without `w:rtl` is left to right also across runs and in a run
-/// with a right-to-left letter: adjacent numbers, separators, terminators and neutral
-/// characters with at least one European number.
-fn numeric_tokens(placed: &[crate::lines::Placed], stands: &mut [Stand]) {
-    let eligible = |piece: &Piece| {
-        run_rtl(piece) == Some(false)
+/// A numeric token of runs without `w:rtl` is left to right also across runs: adjacent
+/// numbers, separators, terminators and neutral characters with at least one European number.
+/// A piece of a left-to-right unit (`units`, [`left_units`]) belongs to no token.
+fn numeric_tokens(placed: &[crate::lines::Placed], stands: &mut [Stand], units: &[bool]) {
+    let eligible = |index: usize, piece: &Piece| {
+        !units.get(index).copied().unwrap_or(false)
+            && run_rtl(piece) == Some(false)
             && matches!(
                 class_of(piece),
                 BidiClass::EN | BidiClass::ES | BidiClass::ET | BidiClass::CS | BidiClass::ON
@@ -213,8 +309,9 @@ fn numeric_tokens(placed: &[crate::lines::Placed], stands: &mut [Stand]) {
     while start < placed.len() {
         let count = placed
             .iter()
+            .enumerate()
             .skip(start)
-            .take_while(|p| eligible(&p.piece))
+            .take_while(|&(index, p)| eligible(index, &p.piece))
             .count();
         let token = placed.get(start..start + count).unwrap_or_default();
         if token.iter().any(|p| class_of(&p.piece) == BidiClass::EN) {
@@ -257,8 +354,17 @@ fn embedding(before: Option<&Piece>, here: &Piece) -> Option<char> {
 /// The text of a line for the algorithm in a paragraph that is right to left when `rtl`,
 /// and for each of its characters the piece that it stands for; none for a mark that parts
 /// two neighbours ([`parted`]) and for an embedding character ([`embedding`]).
-fn ordering(all: &[crate::lines::Placed], rtl: bool) -> (String, Vec<Option<usize>>) {
-    let stands = stands(all);
+fn ordering(
+    all: &[crate::lines::Placed],
+    rtl: bool,
+    with_units: bool,
+) -> (String, Vec<Option<usize>>) {
+    let units = if with_units {
+        left_units(all)
+    } else {
+        vec![false; all.len()]
+    };
+    let stands = stands(all, &units);
     let mut text = String::new();
     let mut pieces = Vec::with_capacity(all.len());
     let mut before: Option<(&Piece, Stand)> = None;
@@ -272,6 +378,14 @@ fn ordering(all: &[crate::lines::Placed], rtl: bool) -> (String, Vec<Option<usiz
         let mark = embedding(before.map(|(piece, _)| piece), &placed.piece);
         if let Some(mark) = mark.filter(|_| !rtl) {
             text.push(mark);
+            pieces.push(None);
+        }
+        // In a right-to-left paragraph, a left-to-right unit is a left-to-right embedding: it
+        // has the order that a left-to-right paragraph gives it.
+        let unit = units.get(index).copied().unwrap_or(false);
+        let after_unit = index > 0 && units.get(index - 1).copied().unwrap_or(false);
+        if rtl && unit != after_unit {
+            text.push(if unit { '\u{202A}' } else { '\u{202C}' });
             pieces.push(None);
         }
         // A sequence of runs with `w:rtl` whose first number has no letter before it starts
@@ -314,10 +428,11 @@ pub(super) struct Visual<'a> {
 /// right-to-left characters stays as it is. The spaces at the end of the line stay at its
 /// visual end, so that they take no room, and count as left to right, but for those that
 /// count as the line's written text ([`Line::written_end_spaces`]), which take part in the
-/// order as the line's other pieces do.
-pub(super) fn visual(line: &Line, rtl: bool) -> Visual<'_> {
+/// order as the line's other pieces do. With `units`, the runs without `w:rtl` side by side
+/// that hold a right-to-left letter are left-to-right units ([`left_units`]).
+pub(super) fn visual(line: &Line, rtl: bool, units: bool) -> Visual<'_> {
     let own = line.written();
-    let (line, right_to_left, order) = reorder(line, rtl);
+    let (line, right_to_left, order) = reorder(line, rtl, units);
     let written = if rtl { own } else { line.written() };
     Visual {
         line,
@@ -355,7 +470,7 @@ pub(in crate::layout) fn end_space_runs(
 }
 
 /// The pieces of [`visual`] and their directions.
-fn reorder(line: &Line, rtl: bool) -> (Cow<'_, Line>, Vec<bool>, Vec<usize>) {
+fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Vec<usize>) {
     let turns = |piece: &Piece| right_to_left(char_of(piece)) || run_rtl(piece) == Some(true);
     if !rtl && !line.placed.iter().any(|p| turns(&p.piece)) {
         return (Cow::Borrowed(line), Vec::new(), Vec::new());
@@ -366,7 +481,7 @@ fn reorder(line: &Line, rtl: bool) -> (Cow<'_, Line>, Vec<bool>, Vec<usize>) {
     let pieces = line.placed.get(..content).unwrap_or_default();
     // A character without a direction of its own takes one from its run, in a paragraph of
     // either direction.
-    let (text, stood) = ordering(pieces, rtl);
+    let (text, stood) = ordering(pieces, rtl, units);
     let base = if rtl { Level::rtl() } else { Level::ltr() };
     let info = BidiInfo::new(&text, Some(base));
     let Some(paragraph) = info.paragraphs.first() else {
@@ -426,7 +541,7 @@ mod tests {
 
     /// The text of a line for the algorithm.
     fn ordering_text(placed: &[Placed]) -> String {
-        super::ordering(placed, true).0
+        super::ordering(placed, true, false).0
     }
 
     /// A line of glyphs 10 wide each, in logical order.
@@ -463,7 +578,7 @@ mod tests {
     #[test]
     fn leaves_left_to_right_lines_alone() {
         let plain = line("abc def");
-        let shown = visual(&plain, false);
+        let shown = visual(&plain, false, false);
         assert!(matches!(shown.line, std::borrow::Cow::Borrowed(_)));
         assert_eq!(shown.right_to_left, [] as [bool; 0]);
     }
@@ -471,7 +586,7 @@ mod tests {
     #[test]
     fn turns_hebrew_around_inside_left_to_right_text() {
         let mixed = line("ab \u{5d0}\u{5d1}\u{5d2} cd");
-        let reordered = visual(&mixed, false);
+        let reordered = visual(&mixed, false, false);
         assert_eq!(shown(&reordered.line), "ab \u{5d2}\u{5d1}\u{5d0} cd");
         let directions: String = reordered
             .right_to_left
@@ -486,7 +601,7 @@ mod tests {
         // In a right-to-left paragraph, the Latin word stays readable and comes after the
         // Hebrew one, on its left, and the space at the end stays at the visual end.
         let mixed = line("\u{5d0}\u{5d1} copy ");
-        let reordered = visual(&mixed, true);
+        let reordered = visual(&mixed, true, false);
         assert_eq!(shown(&reordered.line), "copy \u{5d1}\u{5d0} ");
         // The Latin word is left to right; the space between it and the Hebrew word takes the
         // paragraph's direction.
@@ -500,7 +615,7 @@ mod tests {
     fn keeps_non_rtl_numbers_and_punctuation_together_after_arabic() {
         for token in ["(83.6%)", "[%83.6]", "[83/6%]", "(83-6%)"] {
             let mixed = line(&format!("\u{062A}\u{062A} {token}"));
-            let reordered = visual(&mixed, true);
+            let reordered = visual(&mixed, true, false);
             assert_eq!(shown(&reordered.line), format!("{token} \u{062A}\u{062A}"));
             assert!(
                 reordered.right_to_left[..token.chars().count()]
@@ -511,12 +626,69 @@ mod tests {
     }
 
     #[test]
+    fn orders_a_left_to_right_unit_with_arabic_letters_by_its_own_classes() {
+        // One run without `w:rtl`: two Arabic words, then a year in brackets and marks. In a
+        // left-to-right unit, the year is an Arabic number after the letters, its brackets join
+        // their right-to-left sequence, and nothing mirrors them; the paragraph's direction
+        // changes nothing.
+        let mixed = line("\u{062A}\u{062A} \u{062B}\u{062B} (2010).,");
+        let unit = ")2010( \u{062B}\u{062B} \u{062A}\u{062A}.,";
+        assert_eq!(shown(&visual(&mixed, false, true).line), unit);
+        assert_eq!(shown(&visual(&mixed, true, true).line), unit);
+        assert_eq!(
+            shown(&visual(&mixed, false, false).line),
+            "\u{062B}\u{062B} \u{062A}\u{062A} (2010).,"
+        );
+        let token = line("\u{062A}\u{062A} (83.6%)");
+        assert_eq!(
+            shown(&visual(&token, true, true).line),
+            ")%83.6( \u{062A}\u{062A}"
+        );
+    }
+
+    #[test]
+    fn keeps_a_bracketed_number_after_hebrew_left_to_right_in_a_unit() {
+        // After a Hebrew letter, a European number in brackets is left to right, and a number
+        // without brackets keeps its class, in a paragraph of either direction.
+        for rtl in [false, true] {
+            let bracketed = line("\u{05D0}\u{05D1} (2010)");
+            assert_eq!(
+                shown(&visual(&bracketed, rtl, true).line),
+                "\u{05D1}\u{05D0} (2010)"
+            );
+            let bare = line("\u{05D0}\u{05D1} 12/5");
+            assert_eq!(
+                shown(&visual(&bare, rtl, true).line),
+                "12/5 \u{05D1}\u{05D0}"
+            );
+        }
+    }
+
+    #[test]
+    fn joins_a_run_without_letters_to_the_unit_of_the_run_before() {
+        // A token in a run of its own after a run without `w:rtl` with Arabic letters is part
+        // of their unit: an Arabic number in brackets that join the letters' sequence.
+        let mut mixed = line("\u{062A}\u{062A} (2010)");
+        if let Some(Piece::Glyph(glyph)) = mixed.placed.get_mut(3).map(|p| &mut p.piece) {
+            glyph.starts_run = true;
+        }
+        assert_eq!(
+            shown(&visual(&mixed, false, true).line),
+            ")2010( \u{062A}\u{062A}"
+        );
+        assert_eq!(
+            shown(&visual(&mixed, false, false).line),
+            "\u{062A}\u{062A} (2010)"
+        );
+    }
+
+    #[test]
     fn ends_the_rtl_sequence_at_a_number_of_a_left_to_right_paragraph() {
         // In a left-to-right paragraph, a number of a run without `w:rtl` between two
         // right-to-left words ends their sequence: the first word stays at the left.
         let mixed = line("\u{05D0}\u{05D1} 2 \u{05D2}\u{05D3} 3");
         assert_eq!(
-            shown(&visual(&mixed, false).line),
+            shown(&visual(&mixed, false, false).line),
             "\u{05D1}\u{05D0} 2 \u{05D3}\u{05D2} 3"
         );
     }
@@ -530,7 +702,7 @@ mod tests {
             }
         }
         assert_eq!(
-            shown(&visual(&mixed, false).line),
+            shown(&visual(&mixed, false, false).line),
             "3 \u{05D3}\u{05D2} 2 \u{05D1}\u{05D0}"
         );
     }
@@ -555,12 +727,12 @@ mod tests {
             super::end_space_runs(&mixed, true).collect::<Vec<_>>(),
             [true]
         );
-        let plain = visual(&mixed, false);
+        let plain = visual(&mixed, false, false);
         assert_eq!(shown(&plain.line), "ab \u{5d1}\u{5d0} ");
         assert_eq!(plain.written, 5);
         mixed.written_end_spaces = 1;
         assert_eq!(mixed.written(), 6);
-        let kept = visual(&mixed, false);
+        let kept = visual(&mixed, false, false);
         assert_eq!(shown(&kept.line), "ab  \u{5d1}\u{5d0}");
         assert_eq!(kept.written, 6);
     }
@@ -585,7 +757,10 @@ mod tests {
             }
         }
         assert_eq!(ordering_text(&mixed.placed), "1- \u{062A}\u{062A}");
-        assert_eq!(shown(&visual(&mixed, true).line), "\u{062A}\u{062A} -1");
+        assert_eq!(
+            shown(&visual(&mixed, true, false).line),
+            "\u{062A}\u{062A} -1"
+        );
     }
 
     #[test]
@@ -598,7 +773,7 @@ mod tests {
             }
         }
         assert_eq!(
-            shown(&visual(&mixed, true).line),
+            shown(&visual(&mixed, true, false).line),
             "(83.6%) \u{062A}\u{062A}"
         );
     }
@@ -628,7 +803,7 @@ mod tests {
     /// The order of a line in a right-to-left paragraph and in a left-to-right one.
     fn both(line: &[(&str, bool)]) -> [String; 2] {
         let line = runs(line);
-        [true, false].map(|rtl| shown(&visual(&line, rtl).line))
+        [true, false].map(|rtl| shown(&visual(&line, rtl, false).line))
     }
 
     #[test]
@@ -672,7 +847,7 @@ mod tests {
             [true]
         );
         mixed.written_end_spaces = 1;
-        let kept = visual(&mixed, true);
+        let kept = visual(&mixed, true, false);
         assert_eq!(shown(&kept.line), format!("   ef {D1}"));
         assert_eq!(kept.written, 8);
     }
@@ -777,7 +952,7 @@ mod tests {
 
     /// The order of `text` in a run with `w:rtl` of the class `class`, from the left.
     fn order(text: &str, class: BidiLanguageClass) -> String {
-        shown(&visual(&classed(text, class), false).line)
+        shown(&visual(&classed(text, class), false, true).line)
     }
 
     #[test]
@@ -800,7 +975,7 @@ mod tests {
         assert_eq!(order("38.5", class), "38.5");
         // A run without a bidi language has this class.
         let plain = classed("38%", BidiLanguageClass::default());
-        assert_eq!(shown(&visual(&plain, true).line), "%38");
+        assert_eq!(shown(&visual(&plain, true, false).line), "%38");
     }
 
     #[test]

@@ -360,6 +360,68 @@ fn nests_the_side_bands_of_a_three_d_page_border_below_the_top_bands() {
     assert!(rects.contains(&([2688, 2760, 72, 73680], 0)));
 }
 
+/// A target that joins the corners of a page border by the kind of its sides and rounds page
+/// border lines down.
+fn nesting_target() -> crate::Target {
+    target_where(|quirks| {
+        quirks.page_border_corners == crate::quirks::PageBorderCorners::Nested
+            && quirks.page_border_lines == crate::quirks::PageBorderLines::Down
+    })
+}
+
+#[test]
+fn nests_the_lines_of_two_sides_of_the_same_lines_at_a_corner() {
+    let rects = page_border_rects(&page_sides("thinThickSmallGap", 24), nesting_target());
+    // From the outer edge, a line of 3 pt, a gap of 0.72 pt and a line of 0.72 pt on each side.
+    // The top's lines run to the outer edge of the left's line of the same number, and the
+    // left's lines start at the inner edge of the top's line of their number.
+    for rect in [
+        [2400, 2400, 56400, 300],
+        [2772, 2772, 55884, 72],
+        [2400, 2700, 300, 74028],
+        [2772, 2844, 72, 73512],
+    ] {
+        assert!(rects.contains(&(rect, 0)), "{rect:?} in {rects:?}");
+    }
+}
+
+#[test]
+fn runs_the_top_and_the_bottom_over_a_side_of_other_lines() {
+    let sides = ["top", "left", "bottom", "right"]
+        .map(|side| {
+            let style = if side == "top" || side == "bottom" {
+                "double"
+            } else {
+                "triple"
+            };
+            format!(r#"<w:{side} w:val="{style}" w:sz="24" w:space="24" w:color="000000"/>"#)
+        })
+        .concat();
+    let rects = page_border_rects(&sides, nesting_target());
+    // The top's two lines of 3 pt run across the whole box, and the left's three lines start
+    // at the top's inner edge, 33 pt, and end at the bottom's, 759 pt.
+    for rect in [
+        [2400, 2400, 56400, 300],
+        [2400, 3000, 56400, 300],
+        [2400, 3300, 300, 72600],
+        [3000, 3300, 300, 72600],
+        [3600, 3300, 300, 72600],
+    ] {
+        assert!(rects.contains(&(rect, 0)), "{rect:?} in {rects:?}");
+    }
+    // A target that crosses the corners runs the left's outer line from the box's top.
+    let crossing = target_where(|quirks| {
+        quirks.page_border_corners == crate::quirks::PageBorderCorners::Crossed
+    });
+    let crossed = page_border_rects(&sides, crossing);
+    assert!(
+        crossed
+            .iter()
+            .any(|([x, y, _, h], _)| *x == 2400 && *y == 2400 && *h > 70000),
+        "{crossed:?}"
+    );
+}
+
 #[test]
 fn turns_the_bands_of_an_engraved_page_border_and_draws_one_line_where_3d_is_one_line() {
     // `threeDEngrave` turns the order: dark at the top and the left.
@@ -394,20 +456,64 @@ fn stacks_the_parts_of_a_page_border_in_whole_dots_from_its_outer_edges() {
     let down =
         target_where(|quirks| quirks.page_border_lines == crate::quirks::PageBorderLines::Down);
     let rects = page_border_rects(&page_sides("thinThickThinMediumGap", 24), down);
-    let across: Vec<[i64; 4]> = rects
+    // The top's and the bottom's lines, as their tops and thicknesses: the black rectangles that
+    // run across more than half the box, whichever corners they nest at.
+    let across: Vec<[i64; 2]> = rects
         .iter()
-        .filter(|(rect, _)| rect[2] == 56400)
-        .map(|(rect, _)| *rect)
+        .filter(|(rect, red)| rect[2] > 28200 && *red == 0)
+        .map(|(rect, _)| [rect[1], rect[3]])
         .collect();
     assert_eq!(across.len(), 6);
-    assert!(across.contains(&[2400, 2400, 56400, 144]));
-    assert!(across.contains(&[2400, 2688, 56400, 300]));
-    assert!(across.contains(&[2400, 3132, 56400, 144]));
+    assert!(across.contains(&[2400, 144]));
+    assert!(across.contains(&[2688, 300]));
+    assert!(across.contains(&[3132, 144]));
     // The bottom side keeps the order of the parts from the top, and ends at its outer edge.
-    let bottom = across.iter().map(|rect| rect[1] + rect[3]).max().unwrap();
-    assert!(across.contains(&[2400, bottom - 144, 56400, 144]));
-    assert!(across.contains(&[2400, bottom - 588, 56400, 300]));
-    assert!(across.contains(&[2400, bottom - 876, 56400, 144]));
+    let bottom = across.iter().map(|rect| rect[0] + rect[1]).max().unwrap();
+    assert!(across.contains(&[bottom - 144, 144]));
+    assert!(across.contains(&[bottom - 588, 300]));
+    assert!(across.contains(&[bottom - 876, 144]));
+}
+
+#[test]
+fn paints_the_gaps_of_a_page_border_white_from_the_outer_edge_in() {
+    // `thinThickThinMediumGap` at 3 pt in whole dots: lines and gaps of 1.44 pt and the middle
+    // line of 3 pt. Where the gaps are white, each side is drawn part by part from its outer
+    // edge, the gaps white between the black lines; else the gaps stay empty.
+    let gaps = |test: &dyn Fn(&crate::quirks::Quirks) -> bool| {
+        // The tops, thicknesses and red of the rectangles across more than half the box.
+        page_border_rects(
+            &page_sides("thinThickThinMediumGap", 24),
+            target_where(test),
+        )
+        .into_iter()
+        .filter(|(rect, _)| rect[2] > 28200)
+        .map(|(rect, red)| [rect[1], rect[3], i64::from(red)])
+        .collect::<Vec<_>>()
+    };
+    let white = gaps(&|quirks| {
+        quirks.page_border_gaps == crate::quirks::PageBorderGaps::White
+            && quirks.page_border_lines == crate::quirks::PageBorderLines::Down
+    });
+    let top = [
+        [2400, 144, 0],
+        [2544, 144, 255],
+        [2688, 300, 0],
+        [2988, 144, 255],
+        [3132, 144, 0],
+    ];
+    assert_eq!(white[..5], top, "{white:?}");
+    let bottom = white[5][0] + white[5][1];
+    let outer_in = [
+        [bottom - 144, 144, 0],
+        [bottom - 288, 144, 255],
+        [bottom - 588, 300, 0],
+        [bottom - 732, 144, 255],
+        [bottom - 876, 144, 0],
+    ];
+    assert_eq!(white[5..], outer_in, "{white:?}");
+    let empty = gaps(&|quirks| quirks.page_border_gaps == crate::quirks::PageBorderGaps::Empty);
+    assert_eq!(empty.len(), 6, "{empty:?}");
+    assert!(empty.iter().all(|rect| rect[2] == 0), "{empty:?}");
 }
 
 /// The top in half-EMUs of a shape centered on the margins with `wrap`, in the header or in

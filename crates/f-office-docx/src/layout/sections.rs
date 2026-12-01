@@ -423,6 +423,35 @@ mod tests {
         );
     }
 
+    fn flow_body<R>(xml: &str, read: impl FnOnce(&Layout<'_>) -> R) -> R {
+        let doc = parse(xml);
+        let quirks = crate::profile::Profile::base().quirks();
+        let settings = Settings::default();
+        let body = Body::read(
+            &mut PartReader::new(&doc),
+            doc.root().unwrap(),
+            (
+                crate::reader::settings::ReaderSettings::of(&quirks),
+                settings.mode_rules,
+            ),
+        );
+        let styles = Styles::default();
+        let sections = sections_of(&body, &Stories::default());
+        let context = Context {
+            quirks,
+            ..base_context(&styles, &settings)
+        };
+        let stories = context.for_stories();
+        let (theme, fonts) = (Theme::default(), FontTable::default());
+        let mut layout = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&Fake, &theme, &fonts, &ShaperSettings::base()),
+        );
+        layout.sections_flow(&body.blocks);
+        read(&layout)
+    }
+
     #[test]
     fn continuous_section_adopts_empty_page_started_by_page_break() {
         let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
@@ -433,32 +462,7 @@ mod tests {
                 p1 = p("A"),
                 p2 = p("B"),
             );
-            let doc = parse(&xml);
-            let quirks = crate::profile::Profile::base().quirks();
-            let settings = Settings::default();
-            let body = Body::read(
-                &mut PartReader::new(&doc),
-                doc.root().unwrap(),
-                (
-                    crate::reader::settings::ReaderSettings::of(&quirks),
-                    settings.mode_rules,
-                ),
-            );
-            let styles = Styles::default();
-            let sections = sections_of(&body, &Stories::default());
-            let context = Context {
-                quirks,
-                ..base_context(&styles, &settings)
-            };
-            let stories = context.for_stories();
-            let (theme, fonts) = (Theme::default(), FontTable::default());
-            let mut layout = Layout::new(
-                (&context, &stories),
-                &sections,
-                Shaper::new(&Fake, &theme, &fonts, &ShaperSettings::base()),
-            );
-            layout.sections_flow(&body.blocks);
-            layout.page_info(1)
+            flow_body(&xml, |layout| layout.page_info(1))
         };
         // No line of section 1 on page 2 -> continuous section 2 adopts page 2 immediately.
         let adopted = run(false);
@@ -479,32 +483,9 @@ mod tests {
                 r#"<w:body xmlns:w="{W}">{p1}<w:p><w:pPr><w:sectPr>{letter}</w:sectPr></w:pPr></w:p>{s2_body}<w:sectPr><w:type w:val="continuous"/>{s2_props}</w:sectPr></w:body>"#,
                 p1 = p("A"),
             );
-            let doc = parse(&xml);
-            let quirks = crate::profile::Profile::base().quirks();
-            let settings = Settings::default();
-            let body = Body::read(
-                &mut PartReader::new(&doc),
-                doc.root().unwrap(),
-                (
-                    crate::reader::settings::ReaderSettings::of(&quirks),
-                    settings.mode_rules,
-                ),
-            );
-            let styles = Styles::default();
-            let sections = sections_of(&body, &Stories::default());
-            let context = Context {
-                quirks,
-                ..base_context(&styles, &settings)
-            };
-            let stories = context.for_stories();
-            let (theme, fonts) = (Theme::default(), FontTable::default());
-            let mut layout = Layout::new(
-                (&context, &stories),
-                &sections,
-                Shaper::new(&Fake, &theme, &fonts, &ShaperSettings::base()),
-            );
-            layout.sections_flow(&body.blocks);
-            (layout.output.pages.len() + 1, layout.section.width)
+            flow_body(&xml, |layout| {
+                (layout.output.pages.len() + 1, layout.section.width)
+            })
         };
         // Letter -> A4 continuous section forces page 2 even with only empty paragraphs.
         let (pages_a4, width_a4) = run(a4, "<w:p/>");

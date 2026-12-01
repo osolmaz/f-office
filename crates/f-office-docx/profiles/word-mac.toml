@@ -275,6 +275,16 @@ value = "NotDrawn"
 [quirks.PageBorderLines]
 value = "Nearest"
 
+# Each line of a page border's side runs through the whole corner square where two sides meet,
+# unless both have 3-D styles, F-Office's drawing before the rule.
+[quirks.PageBorderCorners]
+value = "Crossed"
+
+# The gaps between the lines of a page border's side stay empty, F-Office's drawing before the
+# rule.
+[quirks.PageBorderGaps]
+value = "Empty"
+
 [quirks.HiddenLastMark]
 value = "HidesEmptyParagraph"
 
@@ -703,6 +713,11 @@ value = "Dropped"
 [quirks.WrapEdgeDot]
 value = "ColumnAndDistance"
 
+# A number of a run without `w:rtl` stands left to right with the marks beside it, also in a run
+# that holds a right-to-left letter.
+[quirks.MixedRunNumbers]
+value = "LeftToRight"
+
 # The first glyph of a footnote's reference mark steps from the glyph before, as every other
 # glyph.
 [quirks.NoteMarkPlace]
@@ -859,6 +874,11 @@ value = "Ignored"
 [quirks.SplitRowFills]
 value = "Unfilled"
 
+# The line below a page's last row and the lines of a row that splits are drawn whole, one
+# piece for each cell.
+[quirks.PagePartJunctions]
+value = "Whole"
+
 # A merged cell whose content is centered or at the bottom moves its content, laid out at its
 # top, down as one block by the shift rounded to the dot.
 [quirks.MergedCellLines]
@@ -990,6 +1010,10 @@ value = "Unknown"
 
 # A chart whose plot area holds a 3-D pie group gives no chart.
 [quirks.ChartPies3D]
+value = "Unknown"
+
+# A chart whose plot area holds a 3-D bar group gives no chart.
+[quirks.ChartColumns3D]
 value = "Unknown"
 
 # A shape's outer shadow is not drawn.
@@ -1264,6 +1288,10 @@ value = "ToStop"
 # A tab leader steps by its character's advance, rounded to the leader step of the layout.
 [quirks.LeaderSteps]
 value = "Advance"
+
+# A tab leader fills the cells of its grid that lie fully inside the tab's exact span.
+[quirks.LeaderEnds]
+value = "ExactSpan"
 
 # A paragraph that starts with a page break takes its first-line start and its list label on
 # the break's line.

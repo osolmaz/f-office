@@ -12,6 +12,7 @@ import {
 import { OutlinePanel } from "./outline.js";
 import { listenToScroll, PageLayer, syncScroll } from "./pages.js";
 import { printCopyLimit } from "./print-copies.js";
+import { OpenProgressTracker } from "./progress.js";
 import {
   reason,
   type Anchor,
@@ -105,7 +106,11 @@ export class FOfficeViewer extends BaseElement {
   readonly #pages: PageLayer;
   readonly #text: TextShell;
   readonly #channel = new WorkerChannel();
+  readonly #progress = new OpenProgressTracker(true);
   #ready: Promise<unknown> | null = null;
+  #engineReady = false;
+  #opening = false;
+  #pendingEngineProgress: OpenProgress | null = null;
   #opened: Opened | null = null;
   #fidelity: FidelityReport | null = null;
   #frame: Frame | null = null;
@@ -170,6 +175,8 @@ export class FOfficeViewer extends BaseElement {
 
   disconnectedCallback(): void {
     this.#openSeq += 1;
+    this.#opening = false;
+    this.#pendingEngineProgress = null;
     window.removeEventListener("beforeprint", this.#onBeforePrint);
     this.#clearDocumentState();
     this.#text.disconnect();
@@ -196,13 +203,22 @@ export class FOfficeViewer extends BaseElement {
 
   #connectWorker(): void {
     const ctor = this.constructor as typeof FOfficeViewer;
+    this.#engineReady = false;
+    this.#pendingEngineProgress = null;
+    this.#progress.reset(true);
     this.#channel.connect(ctor.createWorker(), (message) => {
       this.#receive(message);
     });
-    this.#ready = this.#channel.ask("ready", {
-      kind: "init",
-      ...moduleUrls((name) => this.getAttribute(name), document.baseURI),
-    });
+    this.#ready = this.#channel
+      .ask("ready", {
+        kind: "init",
+        ...moduleUrls((name) => this.getAttribute(name), document.baseURI),
+      })
+      .then((answer) => {
+        this.#engineReady = true;
+        this.#pendingEngineProgress = null;
+        return answer;
+      });
     this.#ready.catch(() => undefined);
   }
 
@@ -269,6 +285,14 @@ export class FOfficeViewer extends BaseElement {
       if (this.#lastMemoryBytes > RECYCLE_MEMORY_BYTES) {
         this.#recycleWorker();
       }
+      this.#opening = true;
+      if (this.#engineReady) {
+        this.#progress.reset(false);
+      } else if (this.#pendingEngineProgress !== null) {
+        const pending = this.#pendingEngineProgress;
+        this.#pendingEngineProgress = null;
+        this.#emit("progress", pending);
+      }
       await this.#ready;
       if (seq !== this.#openSeq) {
         throw new Error("a newer file was opened");
@@ -326,6 +350,8 @@ export class FOfficeViewer extends BaseElement {
   /** Closes the open document and recycles the worker if WASM linear memory exceeded 128 MiB. */
   async close(): Promise<void> {
     this.#openSeq += 1;
+    this.#opening = false;
+    this.#pendingEngineProgress = null;
     if (!this.#opened) return;
     this.#clearDocumentState();
     const closed = await this.#channel.ask("closed", { kind: "close" });
@@ -454,7 +480,7 @@ export class FOfficeViewer extends BaseElement {
       fontFolder(
         new URL(this.getAttribute("fonts") ?? "fonts/", document.baseURI),
       );
-    this.#emit("progress", {
+    this.#recordProgress({
       stage: "fonts",
       loaded: 0,
       ...(needs.length > 0 ? { total: needs.length } : {}),
@@ -464,7 +490,7 @@ export class FOfficeViewer extends BaseElement {
     });
     return source(needs, (loaded, total) => {
       if (seq !== this.#openSeq) return;
-      this.#emit("progress", {
+      this.#recordProgress({
         stage: "fonts",
         loaded,
         total,
@@ -504,7 +530,7 @@ export class FOfficeViewer extends BaseElement {
         this.#pages.sheets.take(message);
         return;
       case "progress":
-        this.#emit("progress", message.progress);
+        this.#recordProgress(message.progress);
         return;
       case "pages-updated":
         this.#pagesUpdated(
@@ -658,7 +684,21 @@ export class FOfficeViewer extends BaseElement {
     if (!this.#channel.reject(message, reqId)) this.#fail(message);
   }
 
+  #recordProgress(raw: OpenProgress): void {
+    if (!this.#opening && raw.stage === "engine") {
+      this.#pendingEngineProgress = this.#progress.update(raw);
+      return;
+    }
+    const progress = this.#progress.update(raw);
+    if (progress.complete) {
+      this.#opening = false;
+    }
+    this.#emit("progress", progress);
+  }
+
   #fail(message: string): void {
+    this.#opening = false;
+    this.#pendingEngineProgress = null;
     this.#controls.status.textContent = message;
     this.#emit("error", { message });
   }

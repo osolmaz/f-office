@@ -92,6 +92,18 @@ impl TabTexts {
         }
     }
 
+    /// The dot that the first glyph after the tab of the line's piece `tab` goes to, when
+    /// [`Self::Place`] places the text after it.
+    pub(super) fn start_of(&self, tab: usize) -> Option<Length> {
+        match self {
+            Self::Place { starts, .. } => starts
+                .iter()
+                .find(|&&(index, _)| index == tab)
+                .map(|&(_, dot)| dot),
+            Self::Find { .. } => None,
+        }
+    }
+
     /// The dot that the next glyph goes to, when it is the first after a tab whose text
     /// [`Self::Place`] places.
     pub(super) fn take_start(&mut self) -> Option<Length> {
