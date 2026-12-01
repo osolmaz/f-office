@@ -403,7 +403,7 @@ fn puts_a_line_of_one_inline_object_in_the_first_free_piece_that_holds_it_or_bel
         let body = format!(
             r"<w:p>{drawing}</w:p><w:p><w:r>{inline}</w:r></w:p><w:sectPr>{SECTION}</w:sectPr>"
         );
-        let page = &placed(&render(&docx(&body, &[], "")))[0];
+        let page = &placed(&render(&docx(&body, &[], &compatibility_mode(15))))[0];
         let (x, y, _) = page.iter().find(|(_, _, t)| t == "Inside").unwrap();
         (*x, *y)
     };
@@ -441,7 +441,7 @@ fn keeps_the_text_beside_a_text_box_that_fits_its_text_down_to_its_fitted_bottom
             r"<w:p>{}</w:p><w:p><w:r>{inline}</w:r></w:p><w:sectPr>{SECTION}</w:sectPr>",
             drawing(fit)
         );
-        let page = &placed(&render(&docx(&body, &[], "")))[0];
+        let page = &placed(&render(&docx(&body, &[], &compatibility_mode(15))))[0];
         let (_, y, _) = page.iter().find(|(_, _, t)| t == "Inside").unwrap();
         *y
     };
