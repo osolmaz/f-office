@@ -12,8 +12,8 @@ use f_office_units::{Edges, Length};
 
 use super::scatter::x_units;
 use super::{
-    BarDirection, DrawnText, LabelLines, ValueAxis, ZERO, chart_props, holds_all_data_labels, sum,
-    ten_power,
+    BarDirection, DrawnParts, LabelLines, UnitParts, ValueAxis, ZERO, chart_props,
+    holds_all_data_labels, sum, ten_power,
 };
 use crate::chart::{BarStacking, ChartGroup, Columns, Decimal, LegendPlace, PlotPlace, Series};
 use crate::layout::{Layout, decisions};
@@ -294,7 +294,7 @@ impl Layout<'_> {
         chart: &Columns,
         (gap, overlap): (i64, i64),
         frame: Edges<Length>,
-    ) -> Option<(Vec<Item>, DrawnText)> {
+    ) -> Option<(Vec<Item>, DrawnParts)> {
         if chart.plot_place != PlotPlace::Automatic {
             return None;
         }
@@ -339,9 +339,11 @@ impl Layout<'_> {
             self.bar_texts(chart, (&axis, plot, twin, label_anchor), frame, &mut items);
         Some((
             items,
-            DrawnText {
+            DrawnParts {
                 axes_and_legend,
                 data_labels: all_data_labels,
+                slice_outlines: true,
+                units: UnitParts::ALL,
             },
         ))
     }

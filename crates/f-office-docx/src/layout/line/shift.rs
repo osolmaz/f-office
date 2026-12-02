@@ -158,7 +158,9 @@ impl Layout<'_> {
     /// the line moves across its column. A line that ends in a soft line break is aligned as
     /// the last line where [`aligned_as_last`] says so. A justified last line whose free space
     /// is negative (held on the line by shrinking its spaces) keeps its justified alignment so
-    /// right-to-left last lines shrink their spaces just as left-to-right ones do.
+    /// right-to-left last lines shrink their spaces just as left-to-right ones do. An overfull
+    /// line of a right-to-left paragraph, whose spaces take none of its negative free space,
+    /// moves as [`decisions::overfull_right_to_left_offset`] says.
     pub(super) fn alignment_and_shift(
         &self,
         line: &Line,
@@ -178,7 +180,12 @@ impl Layout<'_> {
         let last = aligned_as_last(line, place.last, self.settings, &self.context.quirks);
         let free = place.width - line.width();
         let alignment = line_alignment(props, last && free >= Length::ZERO);
-        (alignment, shift(alignment, free, last))
+        let mut shift = shift(alignment, free, last);
+        let spaces_take = shift.spread != Length::ZERO && stretched_spaces(line).is_some();
+        if props.flags().bidi && free < Length::ZERO && !spaces_take {
+            shift.offset = decisions::overfull_right_to_left_offset(&self.context.quirks, free);
+        }
+        (alignment, shift)
     }
 }
 
@@ -213,6 +220,184 @@ fn blank_halves_before(line: &Line, index: usize, sides: MarkSides) -> i64 {
         index > 0 && open_glyph(line, index - 1).is_some_and(|ch| sides.has_trailing_half(ch));
     let opening = open_glyph(line, index).is_some_and(crate::lines::opening_mark);
     i64::from(closing) + i64::from(opening)
+}
+
+/// The blank part after the ink of the mark that ends `line`, when its last visible piece is a
+/// mark with a blank half after it ([`MarkSides::has_trailing_half`]) that punctuation kerning
+/// has not closed up: a quarter of its em for a mark that stands in the middle of its em
+/// ([`MarkSides::splits`]), and half its em for another. Zero when the line ends otherwise.
+pub(in crate::layout) fn end_mark_blank(line: &Line, sides: MarkSides) -> Length {
+    match end_mark_half(line, sides) {
+        // A centered mark's blank half is split between its two sides.
+        Some((half, true)) => half.div_toward_zero(2),
+        Some((half, false)) => half,
+        None => Length::ZERO,
+    }
+}
+
+/// The blank half of the mark that ends `line` ([`end_mark_blank`]), half its em, and whether
+/// the mark stands in the middle of its em; `None` when the line ends otherwise.
+fn end_mark_half(line: &Line, sides: MarkSides) -> Option<(Length, bool)> {
+    let last = line.last_visible().and_then(|last| line.placed.get(last));
+    match last.map(|placed| placed.piece) {
+        Some(Piece::Glyph(g))
+            if !g.label && g.punctuation_half.is_open() && sides.has_trailing_half(g.ch) =>
+        {
+            let half = g.punctuation_half.full_em(g.advance).div_toward_zero(2);
+            Some((half, sides.splits(g.ch)))
+        }
+        _ => None,
+    }
+}
+
+/// What the mark that ends a line gives where the line's marks share its overrun with it
+/// ([`end_mark_share`]): the gap before the end mark, at the piece `at`, takes `gap`, each of the
+/// line's last `widened` gaps, up to that one, takes `each` more, and each gap after the piece
+/// `first` up to that one takes `every` more. Nothing on another line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::layout) struct EndMarkShare {
+    /// The index of the end mark's piece on the line.
+    at: usize,
+    /// What the gap before the end mark takes: below zero where the mark's left blank quarter
+    /// shrinks, and the rest of the widening of the last gaps where they widen.
+    gap: Length,
+    /// How many of the line's last gaps take `each`.
+    widened: usize,
+    /// What each of those gaps takes: above zero where they widen, below zero where they narrow.
+    each: Length,
+    /// The index of the line's first stretched piece.
+    first: usize,
+    /// What each gap after the piece `first`, up to the end mark, takes.
+    every: Length,
+}
+
+impl EndMarkShare {
+    /// What the share adds to the place of the piece at `index` of the line, and so to the
+    /// places of every piece after it.
+    pub(in crate::layout) fn before(&self, index: usize) -> Length {
+        let own = if index == self.at {
+            self.gap
+        } else {
+            Length::ZERO
+        };
+        let widens = index <= self.at && index + self.widened > self.at;
+        let all = index > self.first && index <= self.at;
+        own + if widens { self.each } else { Length::ZERO }
+            + if all { self.every } else { Length::ZERO }
+    }
+}
+
+/// What a mark that stands in the middle of its em and ends a line does with the line's overrun
+/// past its right blank quarter ([`end_mark_share`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layout) enum CenteredEnd {
+    /// It takes a share of the overrun beside the inner marks, and its right blank quarter lies
+    /// past the line's width.
+    Shares,
+    /// Its box stays within the line while the inner marks and the line's characters can give
+    /// the overrun with no more than the end mark's right blank quarter from the characters
+    /// ([`staying_in`]), and it takes a share as with [`CenteredEnd::Shares`] past that: in a
+    /// paragraph where Word may hang a mark past the margin.
+    StaysIn,
+}
+
+/// How the marks of `line` share its overrun `over` where the line ends with a mark that stands
+/// in the middle of its em ([`MarkSides::splits`]) and runs past its width by more than that
+/// mark's right blank quarter ([`end_mark_blank`]).
+///
+/// With [`CenteredEnd::Shares`], each inner blank half and the end mark give an equal share,
+/// `over` over their count, rounded down in half-EMUs as [`compressed_marks`] rounds. The end
+/// mark's right blank quarter lies past the line's width, and the gap before it gives the rest
+/// of its share. Where that rest is below zero, the line is that much short of its place, and
+/// its last gaps widen by about one `dot` each: as many gaps as the rest holds dots, rounded, at
+/// least one and at most every gap before the end mark. With [`CenteredEnd::StaysIn`], the end
+/// mark's box stays within the line as [`staying_in`] says, and past that the marks share as
+/// with [`CenteredEnd::Shares`]. The shrink of each inner half and the end mark's share; `None`
+/// on another line.
+pub(in crate::layout) fn end_mark_share(
+    line: &Line,
+    over: Length,
+    sides: MarkSides,
+    (end, dot): (CenteredEnd, Length),
+) -> Option<(Length, EndMarkShare)> {
+    let at = line.last_visible()?;
+    let centered = open_glyph(line, at).is_some_and(|ch| sides.splits(ch));
+    let quarter = end_mark_blank(line, sides);
+    if !centered || quarter <= Length::ZERO || over <= quarter {
+        return None;
+    }
+    if end == CenteredEnd::StaysIn
+        && let Some(kept) = staying_in(line, over, sides, (quarter, dot))
+    {
+        return Some(kept);
+    }
+    let halves: i64 = (0..line.placed.len())
+        .map(|index| inner_blank_halves_before(line, index, sides))
+        .sum::<i64>()
+        + 1;
+    let shrink = Length::from_units((-over.units() - halves + 1) / halves);
+    let rest = shrink + quarter;
+    if rest <= Length::ZERO {
+        let share = EndMarkShare {
+            at,
+            gap: rest,
+            ..EndMarkShare::default()
+        };
+        return Some((shrink, share));
+    }
+    let gaps = i64::try_from(at).ok()?;
+    let widened = ((rest.units() + dot.units() / 2) / dot.units().max(1)).clamp(1, gaps.max(1));
+    let each = rest.div_toward_zero(widened);
+    let share = EndMarkShare {
+        at,
+        gap: rest - each * widened,
+        widened: usize::try_from(widened).ok()?,
+        each,
+        ..EndMarkShare::default()
+    };
+    Some((shrink, share))
+}
+
+/// How the marks and characters of `line` take its overrun `over` while the box of its centered
+/// end mark, whose right blank quarter is `quarter`, stays within the line
+/// ([`CenteredEnd::StaysIn`]). While the share of each inner blank half is at most the end mark's
+/// blank half, the inner halves give the whole overrun. Past that, while the rest is at most
+/// `quarter`, each inner half gives as much as the end mark's blank half, and the rest, in whole
+/// `dot`s, comes from the line's characters from its first stretched piece to the end mark, one
+/// dot each from the end and one more each from the end for each further round: each character
+/// narrows the gap after it, and the end mark's dots lie past the line's width. The shrink of
+/// each inner half and the share of the gaps; `None` past that, where the end mark takes a share.
+fn staying_in(
+    line: &Line,
+    over: Length,
+    sides: MarkSides,
+    (quarter, dot): (Length, Length),
+) -> Option<(Length, EndMarkShare)> {
+    let halves: i64 = (0..line.placed.len())
+        .map(|index| inner_blank_halves_before(line, index, sides))
+        .sum();
+    let (half, _) = end_mark_half(line, sides)?;
+    let full = half * halves;
+    if over <= full {
+        return compressed_marks(line, -over, sides)
+            .map(|shrink| (shrink, EndMarkShare::default()));
+    }
+    let rest = over - full;
+    if rest > quarter {
+        return None;
+    }
+    let (first, at) = (line.first_stretched(), line.last_visible()?);
+    let characters = i64::try_from(at.checked_sub(first)?).ok()? + 1;
+    let dots = (rest.units() + dot.units() / 2) / dot.units().max(1);
+    let share = EndMarkShare {
+        at,
+        widened: usize::try_from(dots % characters - 1).unwrap_or(0),
+        each: -dot,
+        first,
+        every: -(dot * (dots / characters)),
+        ..EndMarkShare::default()
+    };
+    Some((-half, share))
 }
 
 /// [`blank_halves_before`] the piece at `index` when it lies after the first stretched piece of
@@ -250,10 +435,19 @@ impl MarkSides {
         }
     }
 
-    /// Whether `ch` carries a compressible blank half counted after it (closing marks, plus the
-    /// middle dot in Japanese).
+    /// The marks that carry a blank half in the script of these sides.
+    const fn marks(self) -> crate::lines::BlankMarks {
+        match self {
+            Self::BlankHalf => crate::lines::BlankMarks::All,
+            Self::Japanese => crate::lines::BlankMarks::Japanese,
+            Self::Centered => crate::lines::BlankMarks::Traditional,
+        }
+    }
+
+    /// Whether `ch` carries a compressible blank half counted after it
+    /// ([`crate::lines::BlankMarks::closing`]).
     fn has_trailing_half(self, ch: char) -> bool {
-        crate::lines::closing_mark(ch) || (self == Self::Japanese && crate::lines::middle_dot(ch))
+        self.marks().closing(ch)
     }
 }
 

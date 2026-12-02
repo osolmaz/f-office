@@ -17,7 +17,8 @@ use crate::FaceMetrics;
 use crate::font_choice::HELVETICA;
 use crate::params::{ADVANCE_PARTS_PER_POINT, SYMBOL_AREA, SYMBOL_BULLET};
 use crate::props::{
-    EastAsianScript, RunProps, Strike, TextGlow, TextReflection, TextShadow, Underline,
+    EastAsianScript, RunProps, Strike, TextGlow, TextReflection, TextShadow, ThemeBidiScript,
+    Underline,
 };
 use crate::quirks::{
     ComplexItalicFace, DeviceAdvance, DisplayFractionRoom, FixedSpaceWidths, GlyphEdgeCheck,
@@ -83,6 +84,8 @@ pub struct ShaperSettings {
     pub space_balance: SpaceBalance,
     /// The script of the document's East Asian language (`w:themeFontLang w:eastAsia`).
     pub east_asian_script: Option<EastAsianScript>,
+    /// How `w:themeFontLang w:bidi` resolves `minorBidi` and `majorBidi` theme fonts.
+    pub(crate) bidi_theme_script: Option<ThemeBidiScript>,
     /// The rules of the document's compatibility mode where they reach the shaper: the steps
     /// of a kerned run (`KernedDeviceWidths::in_run`).
     pub mode_rules: crate::mode::ModeRules,
@@ -106,6 +109,7 @@ impl ShaperSettings {
             full_width_spacing: settings.full_width_spacing,
             space_balance: settings.space_balance,
             east_asian_script: settings.east_asian_script,
+            bidi_theme_script: settings.bidi_theme_script,
             mode_rules: settings.mode_rules,
             quirks: *quirks,
             dot,
@@ -252,31 +256,36 @@ impl ShaperSettings {
         }
     }
 
-    /// How the glyphs of a kerned run step, for a face whose kerning comes from `source` and
-    /// that stands in for the run's font (`stands_in`) or not: the target's variant in the
+    /// How a glyph for `ch` of a kerned run steps, for a face whose kerning comes from `source`
+    /// and that stands in for the run's font (`stands_in`) or not: the target's variant in the
     /// document's mode and the face's kerning source, which a stand-in face can change.
-    fn kerned_steps(self, (source, stands_in): (KerningSource, bool)) -> KernedDeviceWidths {
-        let steps = self
-            .quirks
-            .kerned_device_widths
-            .in_run(self.mode_rules, source);
+    fn kerned_steps(
+        self,
+        (source, stands_in): (KerningSource, bool),
+        ch: char,
+    ) -> KernedDeviceWidths {
+        let steps =
+            self.quirks
+                .kerned_device_widths
+                .in_run(self.mode_rules, source, self.shown_char(ch));
         // quirk: DeviceAdvance::ExtrasOnTheirOwn (src/quirks.rs)
         self.quirks.device_advance.stand_in_steps(steps, stands_in)
     }
 
-    /// The device width `width` of a glyph of a run that is kerned (`kerned`, with its face's
-    /// kerning source and whether the face stands in) or not: kept unless the kerned run steps
-    /// without device widths (`KernedDeviceWidths` other than `Own` and
+    /// The device width `width` of a glyph for `ch` of a run that is kerned (`kerned`, with its
+    /// face's kerning source and whether the face stands in) or not: kept unless the kerned run
+    /// steps without device widths (`KernedDeviceWidths` other than `Own` and
     /// `OwnWithKerningOnItsOwn`, after `KernedDeviceWidths::in_run`).
     pub(crate) fn kerned_device_width<T>(
         self,
         kerned: Option<(KerningSource, bool)>,
+        ch: char,
         width: Option<T>,
     ) -> Option<T> {
         // quirk: KernedDeviceWidths (src/quirks.rs), whose variant the run takes.
         let dropped = kerned.is_some_and(|run| {
             !matches!(
-                self.kerned_steps(run),
+                self.kerned_steps(run, ch),
                 KernedDeviceWidths::Own | KernedDeviceWidths::OwnWithKerningOnItsOwn
             )
         });
@@ -290,28 +299,38 @@ impl ShaperSettings {
     pub(crate) fn kerning_on_its_own(
         self,
         kerned: Option<(KerningSource, bool)>,
+        ch: char,
         kerning: Length,
     ) -> Length {
         // quirk: KernedDeviceWidths::OwnWithKerningOnItsOwn (src/quirks.rs)
-        match kerned.map(|run| self.kerned_steps(run)) {
+        match kerned.map(|run| self.kerned_steps(run, ch)) {
             Some(KernedDeviceWidths::OwnWithKerningOnItsOwn) => kerning,
             _ => Length::ZERO,
         }
     }
 
-    /// Whether the device steps the glyphs of a kerned run (`kerned`) by their exact distances
+    /// Whether the device steps a glyph for `ch` of a kerned run (`kerned`) by its exact distance
     /// rounded without the bias (`KernedDeviceWidths::Nearest` after
     /// `KernedDeviceWidths::in_run`).
-    pub(crate) fn steps_without_bias(self, kerned: Option<(KerningSource, bool)>) -> bool {
+    pub(crate) fn steps_without_bias(
+        self,
+        kerned: Option<(KerningSource, bool)>,
+        ch: char,
+    ) -> bool {
         // quirk: KernedDeviceWidths::Nearest (src/quirks.rs)
-        kerned.map(|run| self.kerned_steps(run)) == Some(KernedDeviceWidths::Nearest)
+        kerned.map(|run| self.kerned_steps(run, ch)) == Some(KernedDeviceWidths::Nearest)
     }
 
-    /// The table that the pairs of a kerned run read, by the target's variant in the
-    /// document's mode (`KerningTableRead::in_mode`).
-    pub(crate) fn kerning_table(self) -> crate::KerningTable {
+    /// The table that a pair of glyphs `(left, right)` in a kerned run reads, by the target's
+    /// variant in the document's mode (`KerningTableRead::for_pair`), or `None` where the target
+    /// suppresses kerning across either character.
+    pub(crate) fn kerning_table(self, left: char, right: char) -> Option<crate::KerningTable> {
         // quirk: KerningTableRead (src/quirks.rs), whose variant the document's mode takes.
-        self.quirks.kerning_table_read.in_mode(self.mode_rules)
+        self.quirks.kerning_table_read.for_pair(
+            self.mode_rules,
+            self.shown_char(left),
+            self.shown_char(right),
+        )
     }
 
     /// The character that a glyph for the character `ch` shows: the hyphen-minus for a soft or
@@ -364,17 +383,6 @@ impl ShaperSettings {
     /// draw as any other.
     pub(crate) const fn leaves_out(self, ch: char, math: bool) -> bool {
         !matches!(self.invisible(ch, math), Invisible::Drawn)
-    }
-
-    /// The characters, in order, whose glyph gives the kerning pairs of a glyph for `ch` that
-    /// is drawn as another glyph: a non-breaking hyphen drawn as a hyphen-minus under
-    /// `NonBreakingHyphen::AsHyphenMinus` keeps the pairs of U+2011, or else of the
-    /// hyphen-minus. `None` for a glyph that keeps its own pairs.
-    pub(crate) fn kerning_chars(self, ch: char) -> Option<[char; 2]> {
-        // quirk: NonBreakingHyphen::AsHyphenMinus (src/quirks.rs)
-        (ch == NON_BREAKING_HYPHEN
-            && self.quirks.non_breaking_hyphen == NonBreakingHyphen::AsHyphenMinus)
-            .then_some(['\u{2011}', '-'])
     }
 
     /// What a synthetic bold adds to the advance of each of its glyphs of a face of the size

@@ -82,19 +82,19 @@ impl Layout<'_> {
     pub(super) fn emit_aligned(
         &mut self,
         line: &Line,
-        origin: Origin,
+        origin: &Origin,
         moved: (Alignment, Length),
         width: Length,
     ) -> super::draw::DrawnSteps {
         let origin = self.aligned_start(line, origin, moved, width);
-        self.emit_visual(line, origin).0
+        self.emit_visual(line, &origin).0
     }
 
     /// The edges of the column of a line that starts at `origin` in a space `width` wide, a
     /// column of the page or the text area of an upright table cell, from which the space's
     /// right edge can take its dot; a turned cell, whose lines run down or up the page, gives
     /// none.
-    fn column_edges(&self, origin: Origin, width: Length) -> Option<ColumnEdges> {
+    fn column_edges(&self, origin: &Origin, width: Length) -> Option<ColumnEdges> {
         (!matches!(self.column.within, Within::TurnedFrame(..))).then(|| ColumnEdges {
             left: self.column_dot(),
             width: self.column.width,
@@ -116,7 +116,7 @@ impl Layout<'_> {
         let start = self.device.snap(origin.x - offset);
         let edge = self
             .device
-            .aligned_edge((start, width), self.column_edges(origin, width));
+            .aligned_edge((start, width), self.column_edges(&origin, width));
         self.device
             .right_to_left_center((start, edge), line.width())
     }
@@ -145,7 +145,7 @@ impl Layout<'_> {
     fn aligned_start(
         &mut self,
         line: &Line,
-        origin: Origin,
+        origin: &Origin,
         (alignment, offset): (Alignment, Length),
         width: Length,
     ) -> Origin {
@@ -173,10 +173,10 @@ impl Layout<'_> {
         });
         if right_to_left && centered && origin.mark && !boxed {
             // quirk: RightToLeftCenteredLine (src/quirks.rs)
-            let x = self.right_to_left_center(line, (origin, offset), width);
+            let x = self.right_to_left_center(line, (*origin, offset), width);
             return Origin {
                 x: x.unwrap_or(origin.x),
-                ..origin
+                ..*origin
             };
         }
         if !(moves || ends_at_edge)
@@ -184,15 +184,15 @@ impl Layout<'_> {
             || !self.device.aligns_on_dots()
             || (right_to_left && !steps_alone)
         {
-            return origin;
+            return *origin;
         }
         let stepped = if steps_alone {
             Origin {
                 right_to_left: Some(Length::ZERO),
-                ..origin
+                ..*origin
             }
         } else {
-            origin
+            *origin
         };
         let exact_start = origin.x - offset;
         let start = self.device.snap(exact_start);
@@ -215,7 +215,7 @@ impl Layout<'_> {
         let drawn = self.items.len();
         let (_, end) = self.emit_visual(
             line,
-            Origin {
+            &Origin {
                 x: start,
                 segment_rest,
                 ..stepped
@@ -246,7 +246,7 @@ impl Layout<'_> {
             x,
             right_to_left,
             segment_rest: shift.map_or(Length::ZERO, |_| segment_rest),
-            ..origin
+            ..*origin
         }
     }
 }

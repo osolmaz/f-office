@@ -22,7 +22,7 @@ use super::measure;
 use super::notes;
 use super::output;
 use super::page_items;
-use super::paragraph::{HeldBorders, NewPageSpace, ParagraphChunkState, Previous};
+use super::paragraph::{HeldBorders, NewPageSpace, ParagraphChunkState, PartFrame, Previous};
 use super::sections::SectionIndex;
 use super::{
     AlignedParts, Band, CellPlace, Column, Context, Layout, PageWraps, PlacedLine, Rest,
@@ -96,7 +96,6 @@ pub(crate) struct LayoutState {
     following_after: Option<Length>,
     kept_tail: Option<usize>,
     centered_middle: Option<line::centered::CenteredMiddle>,
-    line_band: Option<(Length, Length)>,
     east_asian_axis: Option<Length>,
     aligned_parts: Option<AlignedParts>,
     glyph_places: Vec<(usize, Length)>,
@@ -104,9 +103,11 @@ pub(crate) struct LayoutState {
     first_space_before: Length,
     held_borders: HeldBorders,
     drawings_under_fill: Option<page_items::FillsEntry>,
+    open_frame: Option<PartFrame>,
     new_page_space: NewPageSpace,
     last_bar: Option<(usize, usize)>,
     text_part: ((usize, usize), u32),
+    text_piece_length: Option<usize>,
     section_index: SectionIndex,
     section_first_page: usize,
     section_title_page: Option<usize>,
@@ -206,7 +207,6 @@ impl<'a> Layout<'a> {
             following_after: self.following_after,
             kept_tail: self.kept_tail,
             centered_middle: self.centered_middle,
-            line_band: self.line_band,
             east_asian_axis: self.east_asian_axis,
             aligned_parts: self.aligned_parts,
             glyph_places: self.glyph_places,
@@ -214,9 +214,11 @@ impl<'a> Layout<'a> {
             first_space_before: self.first_space_before,
             held_borders: self.held_borders,
             drawings_under_fill: self.drawings_under_fill,
+            open_frame: self.open_frame,
             new_page_space: self.new_page_space,
             last_bar: self.last_bar,
             text_part: self.text_part,
+            text_piece_length: self.text_piece_length,
             section_index: self.section_index,
             section_first_page: self.section_first_page,
             section_title_page: self.section_title_page,
@@ -308,7 +310,6 @@ impl<'a> Layout<'a> {
             following_after: state.following_after,
             kept_tail: state.kept_tail,
             centered_middle: state.centered_middle,
-            line_band: state.line_band,
             east_asian_axis: state.east_asian_axis,
             aligned_parts: state.aligned_parts,
             glyph_places: state.glyph_places,
@@ -316,9 +317,11 @@ impl<'a> Layout<'a> {
             first_space_before: state.first_space_before,
             held_borders: state.held_borders,
             drawings_under_fill: state.drawings_under_fill,
+            open_frame: state.open_frame,
             new_page_space: state.new_page_space,
             last_bar: state.last_bar,
             text_part: state.text_part,
+            text_piece_length: state.text_piece_length,
             section_index: state.section_index,
             section_first_page: state.section_first_page,
             section_title_page: state.section_title_page,

@@ -13,9 +13,9 @@ use f_office_vml::css::{self, Style};
 use f_office_xml::{Document, NodeId};
 
 use super::{
-    DOWN, FLIP, SHAPES, UNREAD, across, apply_floating_rotation, changes_colors, curve_geometry,
-    drawn, floating_rotation, image_data, look, look_with_geometry, pair, picture,
-    polyline_geometry, position, rotation_of, size, text_box, wrap,
+    DOWN, FLIP, SHAPES, UNREAD, across, apply_floating_rotation, curve_geometry, drawn,
+    floating_rotation, image_data, look, look_with_geometry, pair, picture, polyline_geometry,
+    position, rotation_of, size, text_box, wrap,
 };
 use crate::body::{Content, InlineDrawing};
 use crate::floating::Floating;
@@ -46,6 +46,7 @@ pub(super) fn read_floating(
         cell_layout: super::cell_layout(reader.doc, group),
         stack: z_index.map_or(0, i64::unsigned_abs),
         wrap: wrap(reader, group, style),
+        center_grid: crate::floating::CenterGrid::WholeTwip,
         ..Floating::in_part(reader.part())
     };
     let rotation = rotation_of(reader, group, style);
@@ -543,10 +544,6 @@ fn read_box_child(
     let doc = reader.doc;
     let embed = match image_data(doc, child) {
         None => None,
-        Some(data) if changes_colors(doc, data) => {
-            reader.drawing_skipped(Drawing::Picture, Reason::Unsupported);
-            return None;
-        }
         Some(data) => Some((embedded_image(reader, data, VML_IMAGE)?, data)),
     };
     let Some(([left, top], [width, height])) = child_rect(style).and_then(|r| map.place_box(r))

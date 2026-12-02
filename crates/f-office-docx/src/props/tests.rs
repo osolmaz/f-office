@@ -1177,6 +1177,7 @@ fn reads_a_border_between_paragraphs_and_warns_of_a_bar_border_with_a_line() {
     assert_eq!(
         Borders {
             between: None,
+            bar: false,
             ..borders
         },
         alone,

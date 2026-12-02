@@ -174,13 +174,17 @@ impl ModeRules {
         self.holds_from(params::LEADING_BREAK_MODE)
     }
 
-    /// The length of the text pieces of a paragraph, in characters (`TEXT_PIECE_MODE`).
+    /// The length of the text pieces of a paragraph, in characters (`TEXT_PIECE_MODE`), or
+    /// `None` when pre-mode-15 paragraph shading (`w:shd`) or visible borders (`w:pBdr`) omit
+    /// 512-character piece splits (`shaded_or_bordered`).
     #[must_use]
-    pub fn text_piece_length(self) -> usize {
+    pub fn text_piece_length(self, shaded_or_bordered: bool) -> Option<usize> {
         if self.holds_from(params::TEXT_PIECE_MODE) {
-            params::TEXT_PIECE_LENGTH
+            Some(params::TEXT_PIECE_LENGTH)
+        } else if shaded_or_bordered {
+            None
         } else {
-            params::OLD_MODE_TEXT_PIECE_LENGTH
+            Some(params::OLD_MODE_TEXT_PIECE_LENGTH)
         }
     }
 
@@ -306,6 +310,21 @@ impl ModeRules {
         self.holds_from(params::HIDDEN_MARK_BORDERS_MODE)
     }
 
+    /// Whether every line of a run-on paragraph takes the indents and the alignment of its
+    /// first run-on lead, and not only its first line (`RUN_ON_LEAD_LINES_MODE`).
+    #[must_use]
+    pub fn lead_sets_every_line(self) -> bool {
+        self.holds_from(params::RUN_ON_LEAD_LINES_MODE)
+    }
+
+    /// Whether each line of a paragraph that draws a bottom border, and not only its last line,
+    /// needs the border's room below its text at the foot of a page, where the target asks for
+    /// that room: before `FOOT_BORDER_LAST_LINE_MODE`.
+    #[must_use]
+    pub fn every_line_needs_foot_border_room(self) -> bool {
+        !self.holds_from(params::FOOT_BORDER_LAST_LINE_MODE)
+    }
+
     /// Whether a line above the footnotes of its page needs its whole height, and the last
     /// line of a paragraph the space after too (`NOTE_WHOLE_ROOM_MODE`).
     #[must_use]
@@ -392,20 +411,36 @@ impl ModeRules {
     }
 
     /// Whether a target whose kerned runs step at the nearest dot by the mode and the OpenType
-    /// features setting (`KernedDeviceWidths::Nearest`) steps so in this document: from
-    /// `KERNED_STEP_MODE`, and in an earlier mode with the setting.
+    /// features setting (`KernedDeviceWidths::Nearest`) steps the shown character `ch` so in this
+    /// document: from `KERNED_STEP_MODE`, and in an earlier mode with the setting, except
+    /// characters split out of OpenType shaping ([`OpenTypeKerning::is_legacy_object`]), which
+    /// keep their hinted device widths.
     #[must_use]
-    pub fn steps_kerned_runs_at_nearest_dot_with_open_type_features(self) -> bool {
-        self.steps_kerned_runs_at_nearest_dot() || self.open_type_features
+    pub fn steps_kerned_runs_at_nearest_dot_with_open_type_features(self, ch: char) -> bool {
+        let regime = if self.holds_from(params::KERNED_STEP_MODE) {
+            OpenTypeKerning::Mode15
+        } else if self.open_type_features {
+            OpenTypeKerning::PreMode15
+        } else {
+            OpenTypeKerning::Legacy
+        };
+        regime != OpenTypeKerning::Legacy && !regime.is_legacy_object(ch)
     }
 
-    /// Whether a target that reads the `kern` table before a mode
-    /// (`KerningTableRead::KernTableBeforeMode`) gives a kerned pair the value of the face's
-    /// kerning source in this document: from `KERNED_KERN_FEATURE_MODE`, and in an earlier mode
-    /// when the OpenType features setting is on.
+    /// Which kerning regime a target that reads the `kern` table before a mode
+    /// (`KerningTableRead::KernTableBeforeMode`) uses in this document:
+    /// [`OpenTypeKerning::Mode15`] from `KERNED_KERN_FEATURE_MODE` on,
+    /// [`OpenTypeKerning::PreMode15`] in an earlier mode when the OpenType features setting is
+    /// on, and [`OpenTypeKerning::Legacy`] otherwise.
     #[must_use]
-    pub fn kerns_by_the_kern_feature(self) -> bool {
-        self.holds_from(params::KERNED_KERN_FEATURE_MODE) || self.open_type_features
+    pub fn open_type_kerning(self) -> OpenTypeKerning {
+        if self.holds_from(params::KERNED_KERN_FEATURE_MODE) {
+            OpenTypeKerning::Mode15
+        } else if self.open_type_features {
+            OpenTypeKerning::PreMode15
+        } else {
+            OpenTypeKerning::Legacy
+        }
     }
 
     /// Whether a paragraph with `w:keepNext` that may split splits at the page's foot, so that
@@ -429,6 +464,14 @@ impl ModeRules {
         self.holds_from(params::SECTION_END_AFTER_TABLE_LINE_MODE)
     }
 
+    /// Whether a breaking dash (`-`, `–`, `—`) in right-to-left text is drawn via Word's
+    /// pre-Mode-15 per-glyph dash path (before `LEGACY_RTL_DASH_MODE`).
+    #[must_use]
+    pub fn draws_legacy_rtl_dash(self, ch: char) -> bool {
+        !self.holds_from(params::LEGACY_RTL_DASH_MODE)
+            && matches!(ch, '-' | '\u{2013}' | '\u{2014}')
+    }
+
     /// How the edge check rounds the shares of a justified line's free space that it counts on
     /// a target that counts Word's shares (`EdgeShares::ExactFree`): their sum toward zero from
     /// `SUMMED_SHARE_MODE`, and before it equal shares of the line's whole parts, to the nearest,
@@ -439,6 +482,37 @@ impl ModeRules {
             ShareRounding::SumTowardZero
         } else {
             ShareRounding::RemainderFirst
+        }
+    }
+}
+
+/// How a target that reads the `kern` table before a mode
+/// (`KerningTableRead::KernTableBeforeMode`) kerns pairs in a document's compatibility mode and
+/// OpenType features setting ([`ModeRules::open_type_kerning`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenTypeKerning {
+    /// Before `KERNED_KERN_FEATURE_MODE` without `enableOpenTypeFeatures`: reads the legacy
+    /// `kern` table for every pair.
+    Legacy,
+    /// Before `KERNED_KERN_FEATURE_MODE` with `enableOpenTypeFeatures`: reads the face's
+    /// kerning source, except pairs touching a no-break space or a hyphen/dash character, which
+    /// do not kern.
+    PreMode15,
+    /// From `KERNED_KERN_FEATURE_MODE` on: reads the face's kerning source, except pairs
+    /// touching a no-break space, which do not kern.
+    Mode15,
+}
+
+impl OpenTypeKerning {
+    /// Whether the shown character `ch` is split out of OpenType shaping in this regime —
+    /// suppressing pair kerning and keeping its hinted TrueType device width: `U+00A0` in both
+    /// OpenType regimes, and hyphens/dashes (`-`, `–`, `—`) also in [`Self::PreMode15`].
+    #[must_use]
+    pub const fn is_legacy_object(self, ch: char) -> bool {
+        match self {
+            Self::Legacy => false,
+            Self::PreMode15 => matches!(ch, '\u{00A0}' | '-' | '\u{2013}' | '\u{2014}'),
+            Self::Mode15 => ch == '\u{00A0}',
         }
     }
 }
@@ -475,11 +549,16 @@ mod tests {
 
     #[test]
     fn cuts_pieces_of_256_characters_from_mode_15_and_of_512_before() {
-        let length = |value| ModeRules::of(CompatibilityMode::read(value)).text_piece_length();
-        assert_eq!(length(Some(15)), 256);
-        assert_eq!(length(Some(16)), 256);
-        assert_eq!(length(Some(14)), 512);
-        assert_eq!(length(None), 512);
+        let length = |value, shaded_or_bordered| {
+            ModeRules::of(CompatibilityMode::read(value)).text_piece_length(shaded_or_bordered)
+        };
+        assert_eq!(length(Some(15), false), Some(256));
+        assert_eq!(length(Some(15), true), Some(256));
+        assert_eq!(length(Some(16), false), Some(256));
+        assert_eq!(length(Some(14), false), Some(512));
+        assert_eq!(length(Some(14), true), None);
+        assert_eq!(length(None, false), Some(512));
+        assert_eq!(length(None, true), None);
     }
 
     #[test]
@@ -523,19 +602,20 @@ mod tests {
     }
 
     #[test]
-    fn kerns_by_the_kern_feature_from_mode_15() {
-        let kerns =
-            |value| ModeRules::of(CompatibilityMode::read(value)).kerns_by_the_kern_feature();
-        assert!(kerns(Some(15)) && kerns(Some(16)));
-        assert!(!kerns(Some(14)) && !kerns(Some(12)) && !kerns(None));
-        // The OpenType features setting kerns by the `kern` feature in every mode.
-        for value in [None, Some(12), Some(14), Some(15)] {
-            let rules = ModeRules::of(CompatibilityMode::read(value));
-            assert!(
-                rules
-                    .with_open_type_features(true)
-                    .kerns_by_the_kern_feature()
-            );
+    fn picks_the_open_type_kerning_regime_by_mode_and_setting() {
+        use super::OpenTypeKerning::{Legacy, Mode15, PreMode15};
+        let regime = |value, open_type| {
+            ModeRules::of(CompatibilityMode::read(value))
+                .with_open_type_features(open_type)
+                .open_type_kerning()
+        };
+        for value in [None, Some(12), Some(14)] {
+            assert_eq!(regime(value, false), Legacy);
+            assert_eq!(regime(value, true), PreMode15);
+        }
+        for value in [Some(15), Some(16)] {
+            assert_eq!(regime(value, false), Mode15);
+            assert_eq!(regime(value, true), Mode15);
         }
     }
 
@@ -572,9 +652,42 @@ mod tests {
                     .steps_kerned_runs_at_nearest_dot()
             );
             let with_setting = rules.with_open_type_features(true);
-            assert!(with_setting.steps_kerned_runs_at_nearest_dot_with_open_type_features());
-            assert!(!rules.steps_kerned_runs_at_nearest_dot_with_open_type_features());
+            assert!(with_setting.steps_kerned_runs_at_nearest_dot_with_open_type_features('a'));
+            assert!(!rules.steps_kerned_runs_at_nearest_dot_with_open_type_features('a'));
         }
+    }
+
+    #[test]
+    fn legacy_objects_keep_hinted_device_widths_in_open_type_regimes() {
+        let m14_otf = ModeRules::of(CompatibilityMode::Mode14).with_open_type_features(true);
+        for ch in ['-', '\u{2013}', '\u{2014}', '\u{00A0}'] {
+            assert!(!m14_otf.steps_kerned_runs_at_nearest_dot_with_open_type_features(ch));
+        }
+        let m15 = ModeRules::of(CompatibilityMode::Mode15);
+        for ch in ['-', '\u{2013}', '\u{2014}'] {
+            assert!(m15.steps_kerned_runs_at_nearest_dot_with_open_type_features(ch));
+        }
+        assert!(!m15.steps_kerned_runs_at_nearest_dot_with_open_type_features('\u{00A0}'));
+    }
+
+    #[test]
+    fn draws_legacy_rtl_dashes_before_mode_15() {
+        let dashes = ['-', '\u{2013}', '\u{2014}'];
+        let others = [
+            '\u{2011}', '\u{2012}', '\u{2015}', '\u{2212}', '\u{00A0}', '/',
+        ];
+        for mode in [CompatibilityMode::Below14, CompatibilityMode::Mode14] {
+            let rules = ModeRules::of(mode);
+            let otf = rules.with_open_type_features(true);
+            assert!(
+                dashes
+                    .iter()
+                    .all(|&c| rules.draws_legacy_rtl_dash(c) && otf.draws_legacy_rtl_dash(c))
+            );
+            assert!(others.iter().all(|&c| !rules.draws_legacy_rtl_dash(c)));
+        }
+        let m15 = ModeRules::of(CompatibilityMode::Mode15);
+        assert!(dashes.iter().all(|&c| !m15.draws_legacy_rtl_dash(c)));
     }
 
     #[test]

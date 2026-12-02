@@ -1693,9 +1693,9 @@ fn warns_of_the_vml_that_it_does_not_draw_with_its_part_and_holds_no_text() {
             r##"<v:shape type="#_x0000_t5" style="{floating}"/>"##
         )),
         pict(r#"<v:rect style="width:10pt;height:10pt;rotation:30"><v:fill type="pattern"/></v:rect>"#),
-        // A picture in its line that turns gray, whose image the package lacks.
+        // A picture in its line with an unsupported VML color attribute, whose image the package lacks.
         pict(
-            r#"<v:shape style="width:10pt;height:10pt"><v:imagedata r:id="lost" grayscale="t"/></v:shape>"#,
+            r#"<v:shape style="width:10pt;height:10pt"><v:imagedata r:id="lost" embosscolor="gray"/></v:shape>"#,
         ),
         pict("<v:polyline/><v:image/>"),
     ]
@@ -3021,6 +3021,10 @@ const fn feature_place_in_all(feature: crate::warnings::Feature) -> usize {
         Feature::PictureBullet => 39,
         Feature::NoteMarkInBox => 40,
         Feature::DataLabels => 41,
+        Feature::SliceOutline => 42,
+        Feature::DisplayUnits => 43,
+        Feature::DisplayUnitLabel => 44,
+        Feature::ContinuationNotice => 45,
     }
 }
 
@@ -3381,4 +3385,150 @@ fn warns_once_for_each_paragraph_of_a_header_row_whatever_the_number_of_its_page
         })
         .collect();
     assert_eq!(counts, [1, 1]);
+}
+
+#[test]
+fn warns_of_continuation_notice_only_when_non_empty_and_a_note_splits() {
+    use crate::warnings::Feature;
+
+    let empty_footnotes = concat!(
+        r#"<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>"#,
+        r#"<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"#,
+        r#"<w:footnote w:type="continuationNotice" w:id="1"><w:p/></w:footnote>"#,
+    );
+    let empty_doc = testing::docx("<w:p><w:r><w:t>No notes</w:t></w:r></w:p>")
+        .plain_styles()
+        .word_part(
+            "rFn",
+            "footnotes",
+            "footnotes.xml",
+            "footnotes",
+            empty_footnotes,
+        )
+        .zip()
+        .unwrap();
+    let fonts = Named(&["Times New Roman"]);
+    let empty_warnings: Vec<_> = warnings_of(&empty_doc, &fonts)
+        .into_iter()
+        .filter(|(w, _)| {
+            matches!(
+                w,
+                Warning::ValueNotSupported { .. } | Warning::FeatureNotSupported { .. }
+            )
+        })
+        .collect();
+    assert_eq!(empty_warnings, []);
+
+    // A non-empty continuationNotice still gives no warning when no footnote splits across pages.
+    let notice_unsplit = concat!(
+        r#"<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>"#,
+        r#"<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"#,
+        r#"<w:footnote w:type="continuationNotice" w:id="1"><w:p><w:r><w:t>Continued...</w:t></w:r></w:p></w:footnote>"#,
+        r#"<w:footnote w:id="2"><w:p><w:r><w:t>Short note</w:t></w:r></w:p></w:footnote>"#,
+    );
+    let unsplit_body =
+        r#"<w:p><w:r><w:t>Body</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r></w:p>"#;
+    let unsplit_doc = testing::docx(unsplit_body)
+        .plain_styles()
+        .word_part(
+            "rFn",
+            "footnotes",
+            "footnotes.xml",
+            "footnotes",
+            notice_unsplit,
+        )
+        .zip()
+        .unwrap();
+    let (_, unsplit_warnings) = pages_and_feature_warnings(&unsplit_doc);
+    assert!(!unsplit_warnings.iter().any(|(w, _)| {
+        matches!(
+            w,
+            Warning::FeatureNotSupported {
+                feature: Feature::ContinuationNotice,
+                ..
+            }
+        )
+    }));
+
+    // When a footnote is long enough to split across pages, the non-empty notice warns once.
+    let body_line = "<w:p><w:r><w:t>Body line</w:t></w:r></w:p>";
+    let split_body = format!(
+        "{}{unsplit_body}{}",
+        body_line.repeat(30),
+        body_line.repeat(10)
+    );
+    let long_lines = "<w:p><w:r><w:t>Long footnote paragraph line</w:t></w:r></w:p>".repeat(50);
+    let notice_split = format!(
+        r#"<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote><w:footnote w:type="continuationNotice" w:id="1"><w:p><w:r><w:t>Continued...</w:t></w:r></w:p></w:footnote><w:footnote w:id="2">{long_lines}</w:footnote>"#
+    );
+    let split_doc = testing::docx(&split_body)
+        .plain_styles()
+        .word_part(
+            "rFn",
+            "footnotes",
+            "footnotes.xml",
+            "footnotes",
+            &notice_split,
+        )
+        .zip()
+        .unwrap();
+    let (split_pages, split_warnings) = pages_and_feature_warnings(&split_doc);
+    assert!(split_pages >= 2, "{split_pages}");
+    assert!(split_warnings.iter().any(|(w, _)| {
+        matches!(
+            w,
+            Warning::FeatureNotSupported {
+                feature: Feature::ContinuationNotice,
+                ..
+            }
+        )
+    }));
+}
+
+#[test]
+fn font_records_deduplicates_missing_and_native_against_substituted() {
+    use crate::text::{FontNotes, FontResolution};
+    use crate::warnings::{FontOutcome, FontRecord, SubstituteLayout, font_records};
+
+    let fonts = Named(&["Celeborn CF", "Carlito"]);
+    let mut notes = FontNotes::default();
+    notes.substituted.insert(
+        ("Segoe UI Symbol".to_owned(), FontId::from_index(0)),
+        FontResolution::Fallback,
+    );
+    notes.faceless.insert((
+        Some("Segoe UI Symbol".to_owned()),
+        vec!["Segoe UI Symbol".to_owned()],
+    ));
+    notes
+        .matched
+        .insert(("Segoe UI Symbol".to_owned(), FontId::from_index(0)));
+    notes
+        .matched
+        .insert(("Carlito".to_owned(), FontId::from_index(1)));
+    notes.not_drawn.insert((
+        Some("MissingFont".to_owned()),
+        vec!["MissingFont".to_owned()],
+    ));
+
+    let records = font_records(&notes, &fonts);
+    assert_eq!(records.len(), 3, "{records:?}");
+    assert!(records.contains(&FontRecord {
+        asked: Some(Name::new("Segoe UI Symbol")),
+        used: Some(Name::new("Celeborn CF")),
+        version: None,
+        outcome: FontOutcome::Substituted(SubstituteLayout::Fallback),
+    }));
+    assert!(records.contains(&FontRecord {
+        asked: Some(Name::new("MissingFont")),
+        used: None,
+        version: None,
+        outcome: FontOutcome::Missing,
+    }));
+    assert!(records.contains(&FontRecord {
+        asked: Some(Name::new("Carlito")),
+        used: Some(Name::new("Carlito")),
+        version: None,
+        outcome: FontOutcome::Native,
+    }));
 }

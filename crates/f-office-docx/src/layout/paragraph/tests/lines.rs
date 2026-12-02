@@ -1091,32 +1091,116 @@ fn east_asian_auto_space_uses_average_width_half_for_non_east_asian_faces() {
 
     let base = crate::profile::Profile::base();
     let default_quirks = base.with_variant(EastAsianAutoSpace::QuarterEm).quirks();
-    let q = east_asian_auto_space(&default_quirks, size, &metrics, false);
+    let q = east_asian_auto_space(&default_quirks, size, Length::ZERO, &metrics, false);
     assert_eq!((q.advance, q.extra), (quarter, Length::ZERO));
 
     let win_quirks = base
         .with_variant(EastAsianAutoSpace::AverageWidthHalf)
         .quirks();
-    let latin = east_asian_auto_space(&win_quirks, size, &metrics, false);
+    let latin = east_asian_auto_space(&win_quirks, size, Length::ZERO, &metrics, false);
     assert_eq!(
         (latin.advance, latin.extra),
         (expected_latin, expected_latin)
     );
 
     // With w:balanceSingleByteDoubleByteWidth set, non-East-Asian faces also take 1/4 em.
-    let balanced = east_asian_auto_space(&win_quirks, size, &metrics, true);
+    let balanced = east_asian_auto_space(&win_quirks, size, Length::ZERO, &metrics, true);
     assert_eq!((balanced.advance, balanced.extra), (quarter, quarter));
+
+    // With an active character-grid pitch, auto-space includes a quarter of the grid pitch.
+    let pitch = Length::from_units(39_371);
+    let gridded = east_asian_auto_space(&win_quirks, size, pitch, &metrics, true);
+    let expected_gridded = (size + pitch).div_toward_zero(4);
+    assert_eq!(
+        (gridded.advance, gridded.extra),
+        (expected_gridded, expected_gridded)
+    );
 
     // East Asian faces (e.g. Microsoft YaHei with average_width=987) still take 1/4 em, stepped
     // in whole dots on its own.
     metrics.east_asian = true;
     metrics.average_width = 987;
-    let ea = east_asian_auto_space(&win_quirks, size, &metrics, false);
+    let ea = east_asian_auto_space(&win_quirks, size, Length::ZERO, &metrics, false);
     assert_eq!((ea.advance, ea.extra), (quarter, quarter));
 
     // Non-East-Asian face with missing average_width falls back to 1/4 em.
     metrics.east_asian = false;
     metrics.average_width = 0;
-    let fallback = east_asian_auto_space(&win_quirks, size, &metrics, false);
+    let fallback = east_asian_auto_space(&win_quirks, size, Length::ZERO, &metrics, false);
     assert_eq!((fallback.advance, fallback.extra), (quarter, quarter));
+}
+
+#[test]
+fn keeps_trailing_spaces_and_balances_all_spaces_under_east_asian_word_wrap_off() {
+    use crate::body::Body;
+    use crate::layout::testing::{Fake, base_context, parse, sections_of};
+    use crate::layout::{Layout, Stories};
+    use crate::ns::W;
+    use crate::reader::PartReader;
+    use crate::styles::{FontTable, FullWidthSpacing, Settings, Styles, Theme};
+    use crate::text::{Shaper, ShaperSettings};
+
+    // Bold Fake glyphs are 6 pt wide at 10 pt (600/1000 em), while balance_space sets spaces to
+    // 0.5 em (5 pt).
+    let pt = |v: i64| v * 25_400;
+    let body = r#"<w:p><w:pPr><w:wordWrap w:val="0"/><w:jc w:val="right"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">a b  </w:t></w:r></w:p>"#;
+    let normal_wrap = r#"<w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">a b  </w:t></w:r></w:p>"#;
+    let ea_styles = run_defaults(r#"<w:rFonts w:eastAsiaTheme="minorEastAsia"/>"#);
+    let ko_styles =
+        run_defaults(r#"<w:rFonts w:eastAsiaTheme="minorEastAsia"/><w:lang w:eastAsia="ko-KR"/>"#);
+
+    let pos = |xml: &str, styles_xml: &str, balanced: bool| {
+        let bdoc = parse(&format!(r#"<w:body xmlns:w="{W}">{xml}</w:body>"#));
+        let body = Body::read(
+            &mut PartReader::new(&bdoc),
+            bdoc.root().unwrap(),
+            (
+                crate::reader::settings::ReaderSettings::base(),
+                crate::mode::ModeRules::default(),
+            ),
+        );
+        let sdoc = parse(&format!(
+            r#"<w:styles xmlns:w="{W}">{styles_xml}</w:styles>"#
+        ));
+        let styles = Styles::read(&mut PartReader::new(&sdoc), sdoc.root().unwrap());
+        let settings = Settings {
+            full_width_spacing: if balanced {
+                FullWidthSpacing::Twice
+            } else {
+                FullWidthSpacing::Once
+            },
+            ..Settings::default()
+        };
+        let theme = Theme::default();
+        let table = FontTable::default();
+        let shaper = ShaperSettings::base();
+        let sections = sections_of(&body, &Stories::default());
+        let context = base_context(&styles, &settings);
+        let stories = context.for_stories();
+        let pass = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&Fake, &theme, &table, &shaper),
+        )
+        .run_with_wraps(&body);
+        (find(&pass.list, 'a').1, find(&pass.list, 'b').1)
+    };
+    let trimmed = pos(normal_wrap, &ea_styles, true);
+    // Without balanceSingleByteDoubleByteWidth, trailing spaces are kept at their own 6 pt width
+    // (2 * 6 pt = 12 pt left shift), and the interior space stays 6 pt.
+    let kept_only = pos(body, &ea_styles, false);
+    assert_eq!(kept_only.1 - kept_only.0, pt(12));
+    assert_eq!(trimmed.1 - kept_only.1, pt(12));
+    // With balanceSingleByteDoubleByteWidth (even without useFELayout), every plain space becomes
+    // 0.5 em (5 pt): interior 'a' -> 'b' is 6 + 5 = 11 pt, and 2 trailing spaces shift 'b' left
+    // by 2 * 5 = 10 pt.
+    let balanced = pos(body, &ea_styles, true);
+    assert_eq!(balanced.1 - balanced.0, pt(11));
+    assert_eq!(trimmed.1 - balanced.1, pt(10));
+    // Korean East Asian language and non-East-Asian run defaults activate neither rule.
+    assert_eq!(
+        pos(body, &ko_styles, true),
+        pos(normal_wrap, &ko_styles, true)
+    );
+    assert_eq!(pos(body, NORMAL, true), pos(normal_wrap, NORMAL, true));
 }

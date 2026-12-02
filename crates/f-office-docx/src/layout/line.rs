@@ -31,7 +31,10 @@ mod vml;
 use height::{FromBottom, LineBox, REST_PARTS, SpaceBefore, twips_rest};
 
 use super::TwipsRest;
-use shift::{CountedShares, MarkSides, Shift, compressed_marks, spread_over_gaps};
+use shift::{
+    CenteredEnd, CountedShares, EndMarkShare, MarkSides, Shift, compressed_marks, end_mark_blank,
+    end_mark_share, spread_over_gaps,
+};
 
 /// Where a line goes across the column: its start and width from the column edge, whether it is
 /// the first or the last line of its paragraph, and the paragraph's ID, which its record keeps.
@@ -90,6 +93,8 @@ struct Origin {
     mark_shrink: Length,
     /// Which sides of the compressed marks give up their share.
     mark_sides: MarkSides,
+    /// What the mark that ends the line gives where the line's marks share its overrun with it.
+    end_share: EndMarkShare,
     /// On a justified line with compressed punctuation that has room left and no space, what
     /// each gap between its glyphs takes.
     gap_extra: Length,
@@ -272,6 +277,18 @@ impl Layout<'_> {
         self.text_part.1
     }
 
+    /// The text-piece length for a paragraph with `props`, or `None` when pre-mode-15 paragraph
+    /// shading (`w:shd`) or visible borders (`w:pBdr`) omit piece splits.
+    fn piece_length(&self, props: &ParaProps) -> Option<usize> {
+        let shaded_or_bordered = props.shading.is_some()
+            || props
+                .borders()
+                .is_some_and(crate::props::Borders::has_visible_side);
+        self.settings
+            .mode_rules
+            .text_piece_length(shaded_or_bordered)
+    }
+
     /// The East Asian script governing punctuation compression and mark sides: the document's
     /// East Asian theme language, or the document default run's East Asian language when the
     /// theme language is absent.
@@ -296,21 +313,81 @@ impl Layout<'_> {
     /// What each inner blank half gives up and what each gap takes on a justified line: with
     /// compressed punctuation the halves shrink when the line runs past its width, and where
     /// the document spreads gaps the gaps share the room left on a line without spaces. Both
-    /// are 0 on other lines.
-    fn punctuation_steps(&self, line: &Line, props: &ParaProps, shift: &Shift) -> (Length, Length) {
+    /// are 0 on other lines, except that the halves of a line of another alignment shrink by
+    /// its negative `free` space where [`decisions::shrinks_marks_of_every_line`] says so.
+    /// There, the blank part after the ink of a mark that ends a line that is not hung lies past
+    /// the line's width ([`shift::end_mark_blank`]), and only the rest of an overrun shrinks the
+    /// halves, except where the end mark shares the overrun ([`Self::shrink_with_end`]). The
+    /// third value is what the end mark gives.
+    fn punctuation_steps(
+        &self,
+        line: &Line,
+        props: &ParaProps,
+        shift: &Shift,
+        free: Length,
+    ) -> (Length, Length, EndMarkShare) {
+        let compressed = self.settings.punctuation == crate::styles::Punctuation::Compressed;
+        let every_line = compressed
+            && decisions::shrinks_marks_of_every_line(
+                &self.context.quirks,
+                self.settings.mode_rules,
+            );
+        // On a line that shrinks its marks as every line does, the blank part after the ink of
+        // a mark that ends it lies past its width, and its inner marks shrink by the rest.
+        let past = if every_line && !line.hung {
+            end_mark_blank(line, self.mark_sides())
+        } else {
+            Length::ZERO
+        };
+        // Where Word may hang a mark, a centered mark that ends the line keeps its box within it.
+        let end = if self.overflow_punct(props) == crate::lines::OverflowPunct::Hang {
+            CenteredEnd::StaysIn
+        } else {
+            CenteredEnd::Shares
+        };
         if !line.hung && !props.alignment.is_some_and(Alignment::justified) {
-            return (Length::ZERO, Length::ZERO);
+            let (shrink, share) = every_line
+                .then(|| self.shrink_with_end(line, free, past, end))
+                .flatten()
+                .unwrap_or_default();
+            return (shrink, Length::ZERO, share);
         }
-        let shrink = (self.settings.punctuation == crate::styles::Punctuation::Compressed)
+        if past > Length::ZERO && shift.spread < Length::ZERO {
+            let (shrink, share) = self
+                .shrink_with_end(line, shift.spread, past, end)
+                .unwrap_or_default();
+            return (shrink, Length::ZERO, share);
+        }
+        let shrink = compressed
             .then(|| compressed_marks(line, shift.spread, self.mark_sides()))
             .flatten();
+        let none = EndMarkShare::default();
         match shrink {
-            Some(shrink) => (shrink, Length::ZERO),
+            Some(shrink) => (shrink, Length::ZERO, none),
             None if self.settings.gap_spread == crate::styles::GapSpread::Spread || line.hung => {
-                (Length::ZERO, spread_over_gaps(line, shift.spread))
+                (Length::ZERO, spread_over_gaps(line, shift.spread), none)
             }
-            None => (Length::ZERO, Length::ZERO),
+            None => (Length::ZERO, Length::ZERO, none),
         }
+    }
+
+    /// What each inner blank half of `line`, which has `free` space (below zero where it runs
+    /// past its width), gives up, and what its end mark gives: where the end mark stands in the
+    /// middle of its em, as `end` says ([`shift::end_mark_share`]); elsewhere the blank part
+    /// `past` after the end mark's ink lies past the width and only the rest of the overrun
+    /// shrinks the inner halves.
+    fn shrink_with_end(
+        &self,
+        line: &Line,
+        free: Length,
+        past: Length,
+        end: CenteredEnd,
+    ) -> Option<(Length, EndMarkShare)> {
+        let sides = self.mark_sides();
+        end_mark_share(line, -free, sides, (end, self.device.dots(1))).or_else(|| {
+            compressed_marks(line, free + past, sides)
+                .map(|shrink| (shrink, EndMarkShare::default()))
+        })
     }
 
     /// The shift of `line` and how its stretched spaces share its free space, where the inner
@@ -554,32 +631,83 @@ impl Layout<'_> {
     }
 
     /// `line` with the spaces at its end that count as its written text in a paragraph of the
-    /// properties `props`, where the target keeps opposite-direction trailing spaces at their
-    /// runs' level ([`decisions::kept_end_spaces`]): the line then measures, aligns and justifies
-    /// them with its other written pieces.
+    /// properties `props` and East Asian script `run_script`: all trailing spaces on a hard-ended
+    /// line under non-Korean East Asian `w:wordWrap w:val="0"`, and opposite-direction trailing
+    /// spaces that the target keeps at their runs' level ([`decisions::kept_end_spaces`]). The
+    /// line measures, aligns and justifies kept spaces with its other written pieces.
     pub(super) fn written_end_spaces<'l>(
         &self,
         line: &'l Line,
         props: &ParaProps,
+        run_script: Option<crate::props::EastAsianScript>,
     ) -> Cow<'l, Line> {
         let bidi = props.flags().bidi;
-        match decisions::kept_end_spaces(
+        let word_wrap_kept =
+            if self.east_asian_word_wrap_off(props, run_script) && line.wrapped.is_none() {
+                line.placed
+                    .iter()
+                    .rev()
+                    .take_while(|p| crate::lines::is_space(&p.piece))
+                    .count()
+            } else {
+                0
+            };
+        let bidi_kept = decisions::kept_end_spaces(
             &self.context.quirks,
             || {
-                if bidi {
-                    line.holds_right_to_left_text()
-                } else {
-                    line.holds_left_to_right_text()
-                }
+                line.wrapped.is_none()
+                    || if bidi {
+                        line.holds_right_to_left_text()
+                    } else {
+                        line.holds_left_to_right_text()
+                    }
             },
             super::bidi::end_space_runs(line, !bidi),
-        ) {
+        );
+        match word_wrap_kept.max(bidi_kept) {
             0 => Cow::Borrowed(line),
             kept => Cow::Owned(Line {
                 written_end_spaces: kept,
                 ..line.clone()
             }),
         }
+    }
+
+    /// Records this line's vertical band (including top/bottom paragraph border space) in the
+    /// current paragraph's band for deferred inline picture clipping. Must run *after*
+    /// [`Self::emit_for_line`] because aligned/tabbed lines run a trial draw and rewind via
+    /// `PageItems::cut(entry_start)` inside `emit_for_line`.
+    fn record_paragraph_band(
+        &mut self,
+        entry_start: usize,
+        before: Length,
+        height: Length,
+        props: &ParaProps,
+        last: bool,
+    ) {
+        let top = self.y - before - self.held_borders.top;
+        let bottom = self.y + height + self.kept_after(props, last) + self.held_space_after(last);
+        self.items.extend_paragraph_band(entry_start, top, bottom);
+    }
+
+    /// Draws one placed `line` of a paragraph with `props`, setting the per-line centered-middle
+    /// and text-piece-length state for the duration of `emit_aligned`.
+    fn emit_for_line(
+        &mut self,
+        line: &Line,
+        props: &ParaProps,
+        origin: &Origin,
+        align: (Alignment, Length),
+        place: &LinePlace,
+    ) -> draw::DrawnSteps {
+        // quirk: CenteredLine::MiddlesShared (src/quirks.rs)
+        self.centered_middle = self.centered_line(line, props).map(|c| c.middle);
+        self.text_piece_length = self.piece_length(props);
+        self.aligned_parts = None;
+        let drawn = self.emit_aligned(line, origin, align, place.width);
+        self.text_piece_length = None;
+        self.centered_middle = None;
+        drawn
     }
 
     pub(super) fn line(
@@ -604,10 +732,11 @@ impl Layout<'_> {
         // past it, with the halves of `Device::line_start` (`Self::column_dot`); a line at a
         // drawing's wrap edge can count from that edge's own dot (`Self::line_edge`).
         let (left, from) = self.line_edge(&place, props);
-        let (mark_shrink, gap_extra) = self.punctuation_steps(line, props, &shift);
+        let (mark_shrink, gap_extra, end_share) =
+            self.punctuation_steps(line, props, &shift, place.width - line.width());
         let (shift, shares, narrowing) = self.narrowed_shift(line, props, (shift, mark_shrink));
         let counted_shares = self.counted_shares(line, &shift, (shares, mark_shrink));
-        let origin = Origin {
+        let origin = &Origin {
             x: left + self.device.first_line_start(from, own) + shift.offset,
             edge: left,
             start: place.start,
@@ -620,6 +749,7 @@ impl Layout<'_> {
             counted_shares,
             mark_shrink,
             mark_sides: self.mark_sides(),
+            end_share,
             gap_extra,
             narrowing,
             drop: self.shape_drop(line, rule, &size),
@@ -634,14 +764,9 @@ impl Layout<'_> {
         let (free_space, free_rounding_thousandths) =
             self.free_space_and_rounding(line, &shift, origin.space_extra);
         let item = self.record_item();
-        // quirk: CenteredLine::MiddlesShared (src/quirks.rs)
-        self.centered_middle = self.centered_line(line, props).map(|c| c.middle);
-        self.aligned_parts = None;
-        let bottom = self.y + size.height + self.kept_after(props, place.last);
-        self.line_band = Some((self.y - before, bottom));
-        let drawn = self.emit_aligned(line, origin, (alignment, shift.offset), place.width);
-        self.line_band = None;
-        self.centered_middle = None;
+        let entry_start = self.items.len();
+        let drawn = self.emit_for_line(line, props, origin, (alignment, shift.offset), &place);
+        self.record_paragraph_band(entry_start, before, size.height, props, place.last);
         self.output.placed.push(super::PlacedLine {
             paragraph: place.paragraph,
             page: self.output.pages.len(),
@@ -691,7 +816,7 @@ impl Layout<'_> {
             paginate,
         );
         self.advance_line(&size);
-        self.break_after_line(line, paginate);
+        self.break_after_line(line, (paginate, place.last));
     }
 
     /// The change bar beside a line whose box is `height` high below the paragraph's own space
@@ -722,18 +847,35 @@ impl Layout<'_> {
     }
 
     /// Starts the next page or column after a line that ends with a page or column break, in a
-    /// story that the page breaks (`paginate`).
-    fn break_after_line(&mut self, line: &Line, paginate: bool) {
+    /// story that the page breaks (`paginate`). A page break that ends a paragraph's `last` line
+    /// starts its page only after the paragraph closes where the target closes the paragraph on
+    /// the page of the break ([`super::decisions::ends_before_page_break`]).
+    fn break_after_line(&mut self, line: &Line, (paginate, last): (bool, bool)) {
         self.after_break = line.breaks_page_or_column() && paginate;
-        if self.after_break {
-            if line.end == LineEnd::PageBreak {
-                self.new_page();
-                self.page_from_break = Some(self.output.pages.len());
-                self.break_numbers = (0, self.output.line_count);
-            } else {
-                self.next_column();
-            }
+        if !self.after_break {
+            return;
         }
+        if line.end != LineEnd::PageBreak {
+            self.next_column();
+        } else if !(last && self.holds_page_break(line)) {
+            self.start_break_page();
+        }
+    }
+
+    /// Whether the page break that ends `line`, the last line of a paragraph outside table
+    /// cells, waits until the paragraph closes on the page of the break
+    /// ([`super::decisions::ends_before_page_break`]).
+    pub(super) fn holds_page_break(&self, line: &Line) -> bool {
+        self.column.cell.is_none()
+            && line.end == LineEnd::PageBreak
+            && super::decisions::ends_before_page_break(&self.context.quirks)
+    }
+
+    /// Starts the page that a page break begins.
+    pub(super) fn start_break_page(&mut self) {
+        self.new_page();
+        self.page_from_break = Some(self.output.pages.len());
+        self.break_numbers = (0, self.output.line_count);
     }
 }
 

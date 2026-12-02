@@ -100,7 +100,8 @@ impl FontDb {
 }
 
 /// Returns the face whose italic flag matches, then whose weight is closest, then whose
-/// family name (name ID 1) is `family`, and then that the caller added.
+/// family name (name ID 1) is `family`, and then by origin priority
+/// (`Caller > Embedded > BuiltIn`).
 fn best_style<'a>(
     faces: impl Iterator<Item = (FontId, &'a Face)>,
     (bold, italic): (bool, bool),
@@ -114,17 +115,25 @@ fn best_style<'a>(
                 info.italic != italic,
                 info.weight.abs_diff(weight),
                 face.style_group != *family,
-                face.origin != FaceOrigin::Caller,
+                origin_rank(face.origin),
             )
         })
         .map(|(id, _)| id)
 }
 
-/// Returns the first face that the caller added, or else the first face.
+/// Returns the first face with highest origin priority (`Caller > Embedded > BuiltIn`).
 fn callers_first<'a>(
     faces: impl Iterator<Item = (FontId, &'a Face)>,
 ) -> Option<(FontId, &'a Face)> {
-    faces.min_by_key(|(_, face)| face.origin != FaceOrigin::Caller)
+    faces.min_by_key(|(_, face)| origin_rank(face.origin))
+}
+
+const fn origin_rank(origin: FaceOrigin) -> u8 {
+    match origin {
+        FaceOrigin::Caller => 0,
+        FaceOrigin::Embedded => 1,
+        FaceOrigin::BuiltIn => 2,
+    }
 }
 
 fn has_style(info: &FaceInfo, bold: bool, italic: bool) -> bool {

@@ -107,9 +107,13 @@ impl fmt::Display for FontError {
 impl std::error::Error for FontError {}
 
 /// Font faces loaded from bytes, addressed by [`FontId`].
-#[derive(Default)]
+///
+/// Cloning shares every loaded face and its lazily populated shaping/outline caches by reference
+/// without copying font bytes, so per-document embedded fonts can be layered over a shared base
+/// database without mutating it.
+#[derive(Clone, Default)]
 pub struct FontDb {
-    faces: Vec<Face>,
+    faces: Vec<Arc<Face>>,
     descriptions: Vec<Description>,
 }
 
@@ -162,6 +166,32 @@ impl FontDb {
         self.add_bytes(data.into(), FaceOrigin::BuiltIn)
     }
 
+    /// Adds every face of an OpenType font or font collection embedded inside a document package
+    /// (such as a de-obfuscated OOXML `.odttf` font).
+    ///
+    /// Of two faces with the same family, style and weight, [`FontDb::query`] prefers a
+    /// caller-added face first, then an embedded face, then a built-in face ([`FaceOrigin`]).
+    ///
+    /// # Errors
+    ///
+    /// As for [`FontDb::add_font`]; then no face is added.
+    pub fn add_embedded_font(
+        &mut self,
+        data: impl Into<Arc<[u8]>>,
+    ) -> Result<Vec<FontId>, FontError> {
+        let data: Arc<[u8]> = data.into();
+        self.add_bytes(data.into(), FaceOrigin::Embedded)
+    }
+
+    /// Returns a shallow clone of this database with all faces of `embedded` appended, sharing
+    /// existing face bytes and caches by reference while preserving every [`FontId`] of `self`.
+    #[must_use]
+    pub fn with_embedded(&self, embedded: &Self) -> Self {
+        let mut merged = self.clone();
+        merged.faces.extend(embedded.faces.iter().cloned());
+        merged
+    }
+
     fn add_bytes(&mut self, data: FontBytes, origin: FaceOrigin) -> Result<Vec<FontId>, FontError> {
         #[cfg(feature = "woff2")]
         let data = if data.starts_with(b"wOF2") {
@@ -197,7 +227,9 @@ impl FontDb {
         let faces = descriptions
             .into_iter()
             .zip(0..)
-            .map(|(description, index)| Face::new(description, Arc::clone(&source), index, origin));
+            .map(|(description, index)| {
+                Arc::new(Face::new(description, Arc::clone(&source), index, origin))
+            });
         self.faces.extend(faces);
         Ok(ids.map(FontId).collect())
     }
@@ -284,11 +316,11 @@ impl FontDb {
     }
 
     fn indexed(&self) -> impl Iterator<Item = (FontId, &Face)> {
-        (0..).map(FontId).zip(&self.faces)
+        (0..).map(FontId).zip(self.faces.iter().map(Arc::as_ref))
     }
 
     fn face(&self, id: FontId) -> Option<&Face> {
-        self.faces.get(usize::try_from(id.0).ok()?)
+        self.faces.get(usize::try_from(id.0).ok()?).map(Arc::as_ref)
     }
 
     fn next_ids(&self, count: usize) -> Result<Range<u32>, FontError> {

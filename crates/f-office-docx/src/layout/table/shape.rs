@@ -382,10 +382,9 @@ impl<'t> TableGrid<'t> {
             device,
             spans: table.rows.iter().map(row_spans).collect(),
         };
-        let widths = grid.column_widths(column.width);
-        grid.columns = widths.len();
         // A nested table takes the rule from mode 15 in every mode.
         let rules = rules.for_table(column.cell.is_some());
+        let widths = grid.column_widths(column.width, rules);
         let widths = table_rules
             .fitting_cells(|| grid.fitting_cells(&widths, column, rules, least))
             .unwrap_or(widths);
@@ -487,8 +486,8 @@ impl<'t> TableGrid<'t> {
     /// spans one column, where a percent counts from the table's width, and the columns that
     /// still have none share the rest of the table's width. The table's width is its own
     /// preferred width, or the width of the room it sits in.
-    fn column_widths(&self, room: Length) -> Vec<Length> {
-        let mut widths = self.grid_widths(room);
+    fn column_widths(&mut self, room: Length, rules: ModeRules) -> Vec<Length> {
+        let mut widths = self.grid_widths(room, rules);
         let fixed = self.props.layout == Some(crate::table::TableLayout::Fixed);
         if fixed && let Some(spacing) = self.table_rules.cell_width_spacing(self.spacing()) {
             let last = widths.len().saturating_sub(1);
@@ -534,12 +533,8 @@ impl<'t> TableGrid<'t> {
             return None;
         }
         let slots = self.build_slots(0, PageEdges::default());
-        let end = slots.last()?;
-        let right = if rules.aligns_table_edge() {
-            -width(end.borders.right).div_toward_zero(2)
-        } else {
-            end.margins.right
-        };
+        let (first, end) = (slots.first()?, slots.last()?);
+        let (_, right) = outer_room_edges(first, end, rules);
         let indent = match self.props.alignment {
             Some(TableAlignment::Start) | None => self.props.indent.unwrap_or(Length::ZERO),
             Some(TableAlignment::Center | TableAlignment::End) => Length::ZERO,
@@ -589,7 +584,7 @@ impl<'t> TableGrid<'t> {
 
     /// The table's grid columns, or its first row's cell widths without a grid, with the
     /// columns of no width given a share of the table's width.
-    fn grid_widths(&self, room: Length) -> Vec<Length> {
+    fn grid_widths(&mut self, room: Length, rules: ModeRules) -> Vec<Length> {
         let mut widths: Vec<Length> = if self.table.grid.is_empty() {
             self.table.rows.first().map_or_else(Vec::new, |row| {
                 row.cells
@@ -604,14 +599,17 @@ impl<'t> TableGrid<'t> {
         } else {
             self.table.grid.clone()
         };
+        self.columns = widths.len();
         if widths.iter().all(|width| *width > Length::ZERO) {
             return widths;
         }
-        let table = self
-            .props
-            .width
-            .and_then(|width| width.of(room))
-            .unwrap_or(room);
+        let table = self.preferred_table_width(room, rules).unwrap_or(room);
+        if self.has_explicit_table_width()
+            && widths.iter().all(|width| *width <= Length::ZERO)
+            && let Some(scaled) = self.scaled_percent_columns(widths.len(), table)
+        {
+            return scaled;
+        }
         for (column, width) in widths.iter_mut().enumerate() {
             if *width <= Length::ZERO {
                 *width = self.asked_width(column, table);
@@ -636,21 +634,83 @@ impl<'t> TableGrid<'t> {
         widths
     }
 
+    /// Whether the table sets an explicit positive preferred width (`w:tblW`).
+    fn has_explicit_table_width(&self) -> bool {
+        match self.props.width {
+            Some(PreferredWidth::Length(length)) => length > Length::ZERO,
+            Some(PreferredWidth::Percent(pct)) => pct > 0,
+            None => false,
+        }
+    }
+
+    /// The table's preferred width resolved against its room: for `w:type="pct"`, from mode 15
+    /// the room minus half the outer left and right borders, and before mode 15 the room plus
+    /// the first cell's left margin and the last cell's right margin.
+    fn preferred_table_width(&self, room: Length, rules: ModeRules) -> Option<Length> {
+        let base = match self.props.width? {
+            PreferredWidth::Length(length) => return Some(length),
+            PreferredWidth::Percent(_) => self.percent_room(room, rules),
+        };
+        self.props.width?.of(base)
+    }
+
+    /// The 100% width against which a percentage `w:tblW` resolves for `rules`.
+    fn percent_room(&self, room: Length, rules: ModeRules) -> Length {
+        let slots = self.build_slots(0, PageEdges::default());
+        let (Some(first), Some(last)) = (slots.first(), slots.last()) else {
+            return room;
+        };
+        let (left, right) = outer_room_edges(first, last, rules);
+        (room + left + right).max(Length::ZERO)
+    }
+
+    /// When every column asks for a positive percentage width (`w:tcW w:type="pct"`), resolves
+    /// them against `table` in whole twips: sums below 5,000 (100%) scale proportionally to fill
+    /// `table`, and sums above 5,000 clamp left to right at 5,000.
+    fn scaled_percent_columns(&self, count: usize, table: Length) -> Option<Vec<Length>> {
+        let pcts: Vec<i64> = (0..count)
+            .map(|column| match self.asked_preferred(column) {
+                Some(PreferredWidth::Percent(p)) if p > 0 => Some(p),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let sum: i64 = pcts.iter().copied().sum();
+        let table_twips = f_office_units::div_round(table.units(), Length::UNITS_PER_TWIP);
+        let full = f_office_units::scale::FIFTIETHS_PER_PERCENT * f_office_units::scale::PERCENT;
+        let denom = sum.min(full).max(1);
+        let mut remaining = full;
+        pcts.into_iter()
+            .map(|pct| {
+                let kept = if sum <= full {
+                    pct
+                } else {
+                    let take = pct.min(remaining);
+                    remaining -= take;
+                    take
+                };
+                let twips = f_office_units::div_round(table_twips.checked_mul(kept)?, denom);
+                Length::from_twips(twips)
+            })
+            .collect()
+    }
+
+    /// The preferred width that a cell asks for which starts at a grid column and spans only it.
+    fn asked_preferred(&self, column: usize) -> Option<PreferredWidth> {
+        self.table.rows.iter().find_map(|row| {
+            let mut start = row.grid_before;
+            row.cells.iter().find_map(|cell| {
+                let here = start;
+                start += cell.span.get();
+                cell.width
+                    .filter(|_| here == column && cell.span == NonZeroUsize::MIN)
+            })
+        })
+    }
+
     /// The width that a cell asks for which starts at a grid column and spans only it, with a
     /// percent of the table's width, or 0.
     fn asked_width(&self, column: usize, table: Length) -> Length {
-        self.table
-            .rows
-            .iter()
-            .find_map(|row| {
-                let mut start = row.grid_before;
-                row.cells.iter().find_map(|cell| {
-                    let here = start;
-                    start += cell.span.get();
-                    cell.width
-                        .filter(|_| here == column && cell.span == NonZeroUsize::MIN)
-                })
-            })
+        self.asked_preferred(column)
             .and_then(|width| width.of(table))
             .unwrap_or(Length::ZERO)
     }
@@ -1690,5 +1750,19 @@ impl<'t> TableGrid<'t> {
             bottom: line(borders.bottom),
             right: line(borders.right),
         }
+    }
+}
+
+/// The outer left and right room adjustments of a table's first and last cells for `rules`:
+/// from mode 15 on, minus half the outer borders so borders sit inside the text column; before
+/// mode 15, plus the outer cell margins so the cells' text reaches the text column's edges.
+fn outer_room_edges(first: &Slot, last: &Slot, rules: ModeRules) -> (Length, Length) {
+    if rules.aligns_table_edge() {
+        (
+            -width(first.borders.left).div_toward_zero(2),
+            -width(last.borders.right).div_toward_zero(2),
+        )
+    } else {
+        (first.margins.left, last.margins.right)
     }
 }

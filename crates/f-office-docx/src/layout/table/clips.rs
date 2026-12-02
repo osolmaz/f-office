@@ -6,7 +6,7 @@ use std::iter::Peekable;
 use std::ops::Range;
 use std::vec;
 
-use f_office_paint::{Group, GroupClip, Item};
+use f_office_paint::{Group, GroupClip, GroupPlaces, Item};
 use f_office_units::{Edges, Length};
 
 use super::borders::{CellSide, LineEdge, RowTop};
@@ -22,21 +22,62 @@ fn group_clip(rect: Edges<Length>) -> GroupClip {
     GroupClip::rect(left, rect.top, right - left, height)
 }
 
+/// The intersection of two clip rectangles, clamped to zero width/height when disjoint.
+fn intersect_rect(a: Edges<Length>, b: Edges<Length>) -> Edges<Length> {
+    let left = a.left.max(b.left);
+    let right = a.right.min(b.right).max(left);
+    let top = a.top.max(b.top);
+    let bottom = a.bottom.min(b.bottom).max(top);
+    Edges {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+/// Whether `item` is an inline raster picture emitted by picture layout: a bare `Item::Image`, or
+/// a page-placed clip group holding only raster picture items. Metafile groups
+/// (`GroupPlaces::Own`) stay inside `Group::of_cell` so metafiles containing text keep their text
+/// box and cell clips unchanged.
+fn is_raster_picture_item(item: &Item) -> bool {
+    match item {
+        Item::Image(_) => true,
+        Item::Group(group) if group.places == GroupPlaces::Page => {
+            !group.items.is_empty() && group.items.iter().all(is_raster_picture_item)
+        }
+        _ => false,
+    }
+}
+
 /// The clip of a merged region's first cell, before the row that ends the region gives its
-/// bottom: the page that the region starts on, and the rectangle's other sides.
+/// bottom: the page that the region starts on, its text/fill clip rectangle (when not a spaced
+/// table), and its picture clip rectangle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RegionClip {
     page: usize,
-    rect: Edges<Length>,
+    rect: Option<Edges<Length>>,
+    picture_rect: Edges<Length>,
 }
 
 impl Layout<'_> {
+    /// Snaps all four edges of `rect` onto the target device grid.
+    fn snapped_edges(&self, rect: Edges<Length>) -> Edges<Length> {
+        Edges {
+            left: self.device.snap(rect.left),
+            top: self.device.snap(rect.top),
+            right: self.device.snap(rect.right),
+            bottom: self.device.snap(rect.bottom),
+        }
+    }
+
     /// Adds the clip of each cell of row `index` whose row ends here, from the row's `top`,
     /// the top of its cells below their top lines `inner` and its `bottom`, with the items of
     /// each cell as `laid` gives them, on a target that cuts what a cell draws: the clip of
     /// each cell outside a merged region, and that of each region in `closed`, which the row
-    /// ends, when the region started on this page. A cell of turned text and a cell of a table
-    /// with cell spacing get none.
+    /// ends, when the region started on this page. A cell of turned text gets none; a cell of a
+    /// table with cell spacing clips its inline pictures at its inner box without changing text
+    /// clips.
     pub(super) fn clip_row(
         &mut self,
         (shape, index): (&Shape, usize),
@@ -48,14 +89,12 @@ impl Layout<'_> {
             return;
         };
         for (slot, (items, _)) in slots.iter().zip(laid) {
-            if !clipped(slot) || slot.merged_above() || slot.merged_below {
+            if !slot.upright() || slot.merged_above() || slot.merged_below {
                 continue;
             }
-            let rect = Edges {
-                bottom: self.clip_bottom((shape, index), slot, bottom),
-                ..self.clip_sides(slot, (top, inner))
-            };
-            self.items.clip_cell(items.clone(), rect);
+            let (rect, picture_rect) =
+                self.cell_clip_rects((shape, index), slot, (top, inner, bottom));
+            self.items.clip_cell(items.clone(), rect, picture_rect);
         }
         let page = self.output.pages.len();
         for open in closed {
@@ -66,12 +105,61 @@ impl Layout<'_> {
                 .iter()
                 .find(|slot| slot.first == open.first && slot.merged_above());
             if let Some(slot) = last {
-                let rect = Edges {
-                    bottom: self.clip_bottom((shape, index), slot, bottom),
-                    ..clip.rect
-                };
-                self.items.clip_cell(open.items.clone(), rect);
+                let (rect, picture_rect) =
+                    self.closed_region_rects((shape, index), slot, (top, inner, bottom), clip);
+                self.items.clip_cell(open.items.clone(), rect, picture_rect);
             }
+        }
+    }
+
+    /// Computes `(text_and_fill_rect, device_snapped_picture_rect)` for a single upright cell.
+    fn cell_clip_rects(
+        &self,
+        (shape, index): (&Shape, usize),
+        slot: &Slot,
+        (top, inner, bottom): (RowTop, Length, Length),
+    ) -> (Option<Edges<Length>>, Edges<Length>) {
+        if let Some(gaps) = slot.gaps {
+            let inner_box = self.cell_box_inner(slot, gaps, (top.at, inner, bottom));
+            (None, self.snapped_edges(inner_box))
+        } else {
+            let rect = Edges {
+                bottom: self.clip_bottom((shape, index), slot, bottom),
+                ..self.clip_sides(slot, (top, inner))
+            };
+            (Some(rect), self.snapped_edges(rect))
+        }
+    }
+
+    /// Computes `(text_and_fill_rect, device_snapped_picture_rect)` for a merged region closing at
+    /// row `index`.
+    fn closed_region_rects(
+        &self,
+        (shape, index): (&Shape, usize),
+        slot: &Slot,
+        (top, inner, bottom): (RowTop, Length, Length),
+        clip: RegionClip,
+    ) -> (Option<Edges<Length>>, Edges<Length>) {
+        if let Some(gaps) = slot.gaps {
+            let end = self
+                .cell_box_inner(slot, gaps, (top.at, inner, bottom))
+                .bottom;
+            let picture_rect = Edges {
+                bottom: self.device.snap(end),
+                ..clip.picture_rect
+            };
+            (None, picture_rect)
+        } else {
+            let bottom_edge = self.clip_bottom((shape, index), slot, bottom);
+            let rect = clip.rect.map(|r| Edges {
+                bottom: bottom_edge,
+                ..r
+            });
+            let picture_rect = Edges {
+                bottom: self.device.snap(bottom_edge),
+                ..clip.picture_rect
+            };
+            (rect, picture_rect)
         }
     }
 
@@ -83,10 +171,20 @@ impl Layout<'_> {
         (top, inner): (RowTop, Length),
     ) -> Option<RegionClip> {
         decisions::clipped_cells(&self.context.quirks, slot)
-            .filter(|slot| clipped(slot))
-            .map(|slot| RegionClip {
-                page: self.output.pages.len(),
-                rect: self.clip_sides(slot, (top, inner)),
+            .filter(|slot| slot.upright())
+            .map(|slot| {
+                let (rect, picture_rect) = if let Some(gaps) = slot.gaps {
+                    let inner_box = self.cell_box_inner(slot, gaps, (top.at, inner, inner));
+                    (None, self.snapped_edges(inner_box))
+                } else {
+                    let sides = self.clip_sides(slot, (top, inner));
+                    (Some(sides), self.snapped_edges(sides))
+                };
+                RegionClip {
+                    page: self.output.pages.len(),
+                    rect,
+                    picture_rect,
+                }
             })
     }
 
@@ -130,17 +228,14 @@ impl Layout<'_> {
     }
 }
 
-/// Whether a cell's clip cuts what it draws: a cell of upright text in a table without cell
-/// spacing.
-fn clipped(slot: &Slot) -> bool {
-    slot.upright() && slot.gaps.is_none()
-}
-
-/// A cell's clip: the items of its content among the items being filled, and its rectangle.
+/// A cell's clip: the items of its content among the items being filled, its text/fill clip
+/// rectangle (`None` for a table with cell spacing), and its device-snapped picture clip
+/// rectangle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Cell {
     items: Range<usize>,
-    rect: Edges<Length>,
+    rect: Option<Edges<Length>>,
+    picture_rect: Edges<Length>,
 }
 
 /// The cell clip list: the clip of each cell laid out on the page being filled, with the items
@@ -187,10 +282,21 @@ impl CellClips {
         self.cells.truncate(count);
     }
 
-    /// Adds the clip `rect` of a cell whose content is `items`.
-    pub(in crate::layout) fn push(&mut self, items: Range<usize>, rect: Edges<Length>) {
+    /// Adds the clip of a cell whose content is `items`: `rect` for its text and fills (`None` in
+    /// tables with cell spacing), and `picture_rect` (snapped to the device grid) for its inline
+    /// pictures.
+    pub(in crate::layout) fn push(
+        &mut self,
+        items: Range<usize>,
+        rect: Option<Edges<Length>>,
+        picture_rect: Edges<Length>,
+    ) {
         if !items.is_empty() {
-            self.cells.push(Cell { items, rect });
+            self.cells.push(Cell {
+                items,
+                rect,
+                picture_rect,
+            });
         }
     }
 
@@ -213,8 +319,12 @@ impl CellClips {
     pub(in crate::layout) fn moved(&mut self, range: &Range<usize>, dy: Length) {
         for cell in &mut self.cells {
             if range.start <= cell.items.start && cell.items.end <= range.end {
-                cell.rect.top += dy;
-                cell.rect.bottom += dy;
+                if let Some(rect) = &mut cell.rect {
+                    rect.top += dy;
+                    rect.bottom += dy;
+                }
+                cell.picture_rect.top += dy;
+                cell.picture_rect.bottom += dy;
             }
         }
     }
@@ -222,11 +332,11 @@ impl CellClips {
     /// Puts the items of each cell into groups of the page's items under the cell's clip, in
     /// one walk of `items`, and empties the list. A cell inside another, in a nested table,
     /// makes its groups inside the groups of the cell around it. A floating drawing anchored in
-    /// a cell and a picture stay out of every group: they close the groups of all the cells
-    /// open around them, and the next item opens those groups again. The target's writer writes
-    /// a picture's file again only outside a group, as it does for a text box's pictures. The
-    /// list names places of entries, and `starts` gives the index in `items` of the first item
-    /// of each entry, and last the count of the items.
+    /// a cell stays out of every group. An inline picture inside one or more open cells closes
+    /// the open cell groups around it and is wrapped in a `GroupPlaces::Page` clip equal to the
+    /// intersection of the open cells' device-snapped picture rectangles (without the writer's
+    /// cell-clip page offset). The list names places of entries, and `starts` gives the index in
+    /// `items` of the first item of each entry, and last the count of the items.
     pub(in crate::layout) fn apply(&mut self, items: Vec<Item>, starts: &[usize]) -> Vec<Item> {
         let (cells, drawings) = self.walk_order(starts);
         let mut walk = Walk {
@@ -267,6 +377,7 @@ impl CellClips {
                     Cell {
                         items,
                         rect: cell.rect,
+                        picture_rect: cell.picture_rect,
                     },
                 ))
             })
@@ -288,22 +399,25 @@ impl CellClips {
     }
 }
 
-/// A cell that the walk of [`CellClips::apply`] is in: the end of its items, its clip, and its
-/// items since its group last opened.
+/// A cell that the walk of [`CellClips::apply`] is in: the end of its items, its text/fill clip
+/// (`None` for a spaced table), its device-snapped picture clip, and its items since its group
+/// last opened.
 struct OpenCell {
     end: usize,
-    rect: Edges<Length>,
+    rect: Option<Edges<Length>>,
+    picture_rect: Edges<Length>,
     run: Vec<Item>,
 }
 
 impl OpenCell {
-    /// The group of the cell's items since its group last opened, if it has any, and opens the
-    /// group again.
+    /// The group of the cell's items since its group last opened, if it has a text/fill clip and
+    /// any items, and opens the group again.
     fn group(&mut self) -> Option<Item> {
+        let rect = self.rect?;
         (!self.run.is_empty()).then(|| {
             Item::Group(Group::of_cell(
                 std::mem::take(&mut self.run),
-                group_clip(self.rect),
+                group_clip(rect),
             ))
         })
     }
@@ -334,6 +448,7 @@ impl Walk {
             self.open.push(OpenCell {
                 end: cell.items.end,
                 rect: cell.rect,
+                picture_rect: cell.picture_rect,
                 run: Vec::new(),
             });
         }
@@ -346,8 +461,10 @@ impl Walk {
 
     /// Takes `item`, the item `at`: an item of a floating drawing in front of the text stands
     /// alone after all the page's items, whether a cell clip holds it or not; an item of a
-    /// floating drawing behind the text in the innermost open cell and a picture stand alone
-    /// in their place; and any other item joins the innermost open cell.
+    /// floating drawing behind the text in the innermost open cell stands alone in its place; an
+    /// inline picture inside open cells stands alone wrapped in a `GroupPlaces::Page` clip equal
+    /// to the intersection of the open cells' picture rectangles; and any other item joins the
+    /// innermost open cell with a text/fill clip.
     fn take(&mut self, at: usize, item: Item) {
         if at >= self.alone_to {
             let innermost_end = self.open.last().map(|cell| cell.end);
@@ -357,14 +474,33 @@ impl Walk {
             });
             if let Some(drawing) = drawing {
                 (self.alone_to, self.lifted) = (drawing.items.end, drawing.front);
-            } else if matches!(item, Item::Image(_)) {
+            } else if !self.open.is_empty() && is_raster_picture_item(&item) {
                 self.lifted = false;
+                let clipped = self.clip_picture(item);
+                self.stand_alone(clipped);
+                return;
             } else {
                 self.push(item);
                 return;
             }
         }
         self.stand_alone(item);
+    }
+
+    /// Wraps `item` in a `GroupPlaces::Page` clip equal to the intersection of all open cells'
+    /// device-snapped picture rectangles.
+    fn clip_picture(&self, item: Item) -> Item {
+        let Some(first) = self.open.first() else {
+            return item;
+        };
+        let rect = self
+            .open
+            .iter()
+            .skip(1)
+            .fold(first.picture_rect, |acc, cell| {
+                intersect_rect(acc, cell.picture_rect)
+            });
+        Item::Group(Group::of_page(vec![item], group_clip(rect)))
     }
 
     /// Puts `item`, which stands alone, after the items of the page when it belongs to a
@@ -378,9 +514,10 @@ impl Walk {
         }
     }
 
-    /// Adds `item` to the group of the innermost open cell, or to the page's items.
+    /// Adds `item` to the group of the innermost open cell with a text/fill clip, or to the
+    /// page's items.
     fn push(&mut self, item: Item) {
-        match self.open.last_mut() {
+        match self.open.iter_mut().rev().find(|cell| cell.rect.is_some()) {
             Some(cell) => cell.run.push(item),
             None => self.out.push(item),
         }
@@ -398,8 +535,10 @@ impl Walk {
     fn close_runs(&mut self) {
         let mut inner = None;
         for cell in self.open.iter_mut().rev() {
-            cell.run.extend(inner.take());
-            inner = cell.group();
+            if cell.rect.is_some() {
+                cell.run.extend(inner.take());
+                inner = cell.group();
+            }
         }
         self.out.extend(inner);
     }
@@ -407,10 +546,10 @@ impl Walk {
 
 #[cfg(test)]
 mod tests {
-    use f_office_paint::{Group, Image, ImageItem, Item, Rect, Rgb};
+    use f_office_paint::{Group, GroupPlaces, Image, ImageItem, Item, Rect, Rgb};
     use f_office_units::{Edges, Length};
 
-    use super::{CellClips, group_clip};
+    use super::{CellClips, group_clip, intersect_rect};
 
     fn fill(y: i64) -> Item {
         Item::Rect(Rect {
@@ -443,14 +582,15 @@ mod tests {
         })
     }
 
-    /// The items as a tree of their `y`, with a group as the list of its items' `y` and a
-    /// picture as its `y` after `p`.
+    /// The items as a tree of their `y`, with a cell group as `[...]`, a page-placed picture
+    /// group as `(...)`, and a picture as its `y` after `p`.
     fn shape(items: &[Item]) -> String {
         items
             .iter()
             .map(|item| match item {
                 Item::Rect(r) => r.y.units().to_string(),
                 Item::Image(i) => format!("p{}", i.y.units()),
+                Item::Group(g) if g.places == GroupPlaces::Page => format!("({})", shape(&g.items)),
                 Item::Group(g) => format!("[{}]", shape(&g.items)),
                 _ => "?".to_string(),
             })
@@ -464,10 +604,10 @@ mod tests {
         let mut clips = CellClips::new();
         // An outer cell 1..9 with a nested cell 3..5 and a floating drawing at 6, and a second
         // cell 9..10.
-        clips.push(3..5, rect(3));
+        clips.push(3..5, Some(rect(3)), rect(3));
         clips.drawing(6..7, false);
-        clips.push(1..9, rect(1));
-        clips.push(9..10, rect(9));
+        clips.push(1..9, Some(rect(1)), rect(1));
+        clips.push(9..10, Some(rect(9)), rect(9));
         let starts: Vec<usize> = (0..=items.len()).collect();
         let items = clips.apply(items, &starts);
         assert_eq!(shape(&items), "0 [1 2 [3 4] 5] 6 [7 8] [9]");
@@ -475,22 +615,46 @@ mod tests {
     }
 
     #[test]
-    fn leaves_the_pictures_of_a_cell_out_of_its_group() {
+    fn clips_cell_pictures_in_page_groups_with_nested_intersection() {
         let items: Vec<Item> = vec![fill(0), fill(1), picture(2), fill(3), picture(4)];
         let mut clips = CellClips::new();
         // A nested cell 1..3 that holds a picture, in an outer cell 0..5 that ends with one.
-        clips.push(1..3, rect(1));
-        clips.push(0..5, rect(0));
+        clips.push(1..3, Some(rect(1)), rect(1));
+        clips.push(0..5, Some(rect(0)), rect(0));
         let starts: Vec<usize> = (0..=items.len()).collect();
         let items = clips.apply(items, &starts);
-        assert_eq!(shape(&items), "[0 [1]] p2 [3] p4");
+        assert_eq!(shape(&items), "[0 [1]] (p2) [3] (p4)");
+        let Item::Group(nested_pic) = &items[1] else {
+            panic!("expected page clip group for nested cell picture");
+        };
+        assert_eq!(nested_pic.places, GroupPlaces::Page);
+        assert_eq!(
+            nested_pic.clip,
+            Some(group_clip(intersect_rect(rect(0), rect(1))))
+        );
+        let Item::Group(outer_pic) = &items[3] else {
+            panic!("expected page clip group for outer cell picture");
+        };
+        assert_eq!(outer_pic.places, GroupPlaces::Page);
+        assert_eq!(outer_pic.clip, Some(group_clip(rect(0))));
+    }
+
+    #[test]
+    fn spaced_cell_clips_only_pictures_and_leaves_floating_pictures_unclipped() {
+        let items: Vec<Item> = vec![fill(0), picture(1), picture(2)];
+        let mut clips = CellClips::new();
+        clips.push(0..3, None, rect(2));
+        clips.drawing(2..3, true);
+        let starts: Vec<usize> = (0..=items.len()).collect();
+        let items = clips.apply(items, &starts);
+        assert_eq!(shape(&items), "0 (p1) p2");
     }
 
     /// Two cells, the second with a floating drawing at its start.
     fn two_cells() -> CellClips {
         let mut clips = CellClips::new();
-        clips.push(4..6, rect(0));
-        clips.push(7..10, rect(0));
+        clips.push(4..6, Some(rect(0)), rect(0));
+        clips.push(7..10, Some(rect(0)), rect(0));
         clips.drawing(7..8, false);
         clips
     }
@@ -500,7 +664,9 @@ mod tests {
         let mut clips = two_cells();
         clips.moved(&(0..6), Length::from_units(5));
         let rects: Vec<_> = clips.cells.iter().map(|cell| cell.rect).collect();
-        assert_eq!(rects, [rect(5), rect(0)]);
+        assert_eq!(rects, [Some(rect(5)), Some(rect(0))]);
+        let pic_rects: Vec<_> = clips.cells.iter().map(|cell| cell.picture_rect).collect();
+        assert_eq!(pic_rects, [rect(5), rect(0)]);
     }
 
     #[test]
@@ -509,8 +675,8 @@ mod tests {
         let items: Vec<Item> = (0..4).map(fill).collect();
         let starts = [0, 1, 3, 3, 4];
         let mut clips = CellClips::new();
-        clips.push(1..3, rect(1));
-        clips.push(3..4, rect(3));
+        clips.push(1..3, Some(rect(1)), rect(1));
+        clips.push(3..4, Some(rect(3)), rect(3));
         let items = clips.apply(items, &starts);
         assert_eq!(shape(&items), "0 [1 2] [3]");
     }
@@ -519,8 +685,8 @@ mod tests {
     fn nests_the_earlier_of_two_cells_with_one_range_in_the_later() {
         let items: Vec<Item> = (0..2).map(fill).collect();
         let mut clips = CellClips::new();
-        clips.push(0..2, rect(0));
-        clips.push(0..2, rect(5));
+        clips.push(0..2, Some(rect(0)), rect(0));
+        clips.push(0..2, Some(rect(5)), rect(5));
         let starts: Vec<usize> = (0..=items.len()).collect();
         let inner = Item::Group(Group::of_cell(items.clone(), group_clip(rect(0))));
         let outer = Item::Group(Group::of_cell(vec![inner], group_clip(rect(5))));
@@ -531,7 +697,7 @@ mod tests {
     fn leaves_a_drawing_at_a_cell_s_first_item_out_of_its_group() {
         let items: Vec<Item> = (0..4).map(fill).collect();
         let mut clips = CellClips::new();
-        clips.push(1..4, rect(1));
+        clips.push(1..4, Some(rect(1)), rect(1));
         clips.drawing(1..3, false);
         let starts: Vec<usize> = (0..=items.len()).collect();
         assert_eq!(shape(&clips.apply(items, &starts)), "0 1 2 [3]");
@@ -543,9 +709,9 @@ mod tests {
         let mut clips = CellClips::new();
         // A drawing in front of the text at 2..4 in a cell 1..5, and a second cell 5..7 below
         // it: the drawing comes last, and the first cell's group stays whole.
-        clips.push(1..5, rect(1));
+        clips.push(1..5, Some(rect(1)), rect(1));
         clips.drawing(2..4, true);
-        clips.push(5..7, rect(5));
+        clips.push(5..7, Some(rect(5)), rect(5));
         let starts: Vec<usize> = (0..=items.len()).collect();
         assert_eq!(shape(&clips.apply(items, &starts)), "0 [1 4] [5 6] 2 3");
     }
@@ -568,7 +734,7 @@ mod tests {
         // the next place, stand alone no more than any other item of the cell.
         let items: Vec<Item> = (0..4).map(fill).collect();
         let mut clips = CellClips::new();
-        clips.push(0..5, rect(0));
+        clips.push(0..5, Some(rect(0)), rect(0));
         clips.drawing(2..3, false);
         let starts = [0, 1, 2, 2, 3, 4];
         assert_eq!(shape(&clips.apply(items, &starts)), "[0 1 2 3]");

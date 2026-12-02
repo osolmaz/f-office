@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use f_office_units::Length;
 use unicode_bidi::{BidiClass, BidiDataSource, BidiInfo, HardcodedBidiData, Level, bidi_class};
 
-use crate::lines::{Line, Piece, is_space, right_to_left, run_glyph, run_rtl};
+use crate::lines::{Line, Piece, is_trailing_space, right_to_left, run_glyph, run_rtl};
 use crate::params::BRACKET_PAIR_DEPTH;
 use crate::props::BidiLanguageClass;
 
@@ -407,6 +407,10 @@ pub(super) struct Visual<'a> {
     /// For each piece of `line`, whether it lies at a right-to-left level of the algorithm;
     /// empty when every piece is left to right.
     pub right_to_left: Vec<bool>,
+    /// For each piece of `line`, its resolved UAX 9 bidi level (`0` for left-to-right base,
+    /// `1` for right-to-left, `2` for embedded left-to-right inside right-to-left, etc.); empty
+    /// when every piece lies at level `0`.
+    pub levels: Vec<u8>,
     /// How many pieces at the start of `line` hold its written text. In a right-to-left
     /// paragraph these are all but the line's trailing spaces in its own order, which stay at
     /// the visual end, so that the spaces that start the line lie among them, at their visual
@@ -427,11 +431,12 @@ pub(super) struct Visual<'a> {
 /// that hold a right-to-left letter are left-to-right units ([`left_units`]).
 pub(super) fn visual(line: &Line, rtl: bool, units: bool) -> Visual<'_> {
     let own = line.written();
-    let (line, right_to_left, order) = reorder(line, rtl, units);
+    let (line, right_to_left, levels, order) = reorder(line, rtl, units);
     let written = if rtl { own } else { line.written() };
     Visual {
         line,
         right_to_left,
+        levels,
         written,
         order,
     }
@@ -442,7 +447,7 @@ fn end_spaces(line: &Line) -> usize {
     line.placed
         .iter()
         .rev()
-        .take_while(|p| is_space(&p.piece))
+        .take_while(|p| is_trailing_space(&p.piece))
         .count()
 }
 
@@ -500,10 +505,10 @@ fn mirror_bracket(piece: &mut Piece) {
 }
 
 /// The pieces of [`visual`] and their directions.
-fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Vec<usize>) {
+fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Vec<u8>, Vec<usize>) {
     let turns = |piece: &Piece| right_to_left(char_of(piece)) || run_rtl(piece) == Some(true);
     if !rtl && !line.placed.iter().any(|p| turns(&p.piece)) {
-        return (Cow::Borrowed(line), Vec::new(), Vec::new());
+        return (Cow::Borrowed(line), Vec::new(), Vec::new(), Vec::new());
     }
     let spaces = end_spaces(line);
     let trailing = spaces - line.written_end_spaces.min(spaces);
@@ -520,27 +525,36 @@ fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Ve
     let base = if rtl { Level::rtl() } else { Level::ltr() };
     let info = BidiInfo::new(&text, Some(base));
     let Some(paragraph) = info.paragraphs.first() else {
-        return (Cow::Borrowed(line), Vec::new(), Vec::new());
+        return (Cow::Borrowed(line), Vec::new(), Vec::new(), Vec::new());
     };
     let levels = info.reordered_levels_per_char(paragraph, 0..text.len());
     // The marks between neighbours take part in the order and are no pieces of the line.
-    let visual: Vec<(usize, bool)> = BidiInfo::reorder_visual(&levels)
+    let visual: Vec<(usize, u8)> = BidiInfo::reorder_visual(&levels)
         .into_iter()
         .filter_map(|at| {
             let piece = stood.get(at).copied().flatten()?;
-            Some((piece, levels.get(at).is_some_and(Level::is_rtl)))
+            Some((piece, levels.get(at).map_or(0, Level::number)))
         })
         .collect();
     let order: Vec<usize> = visual.iter().map(|&(piece, _)| piece).collect();
-    let directions = visual
+    let directions: Vec<bool> = visual
         .iter()
-        .map(|&(_, rtl)| rtl)
+        .map(|&(_, level)| level % 2 == 1)
         .chain((content..line.placed.len()).map(|_| false))
         .collect();
-    let mirrors = unit_mirrors(pieces, &units, &visual);
+    let visual_levels: Vec<u8> = visual
+        .iter()
+        .map(|&(_, level)| level)
+        .chain((content..line.placed.len()).map(|_| 0))
+        .collect();
+    let visual_rtl: Vec<(usize, bool)> = visual
+        .iter()
+        .map(|&(piece, level)| (piece, level % 2 == 1))
+        .collect();
+    let mirrors = unit_mirrors(pieces, &units, &visual_rtl);
     if order.iter().enumerate().all(|(i, &j)| i == j) {
         if !mirrors.contains(&true) {
-            return (Cow::Borrowed(line), directions, Vec::new());
+            return (Cow::Borrowed(line), directions, visual_levels, Vec::new());
         }
         let mut placed = line.placed.clone();
         for (piece, _) in placed
@@ -556,6 +570,7 @@ fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Ve
                 ..line.clone()
             }),
             directions,
+            visual_levels,
             Vec::new(),
         );
     }
@@ -584,6 +599,7 @@ fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Ve
             ..line.clone()
         }),
         directions,
+        visual_levels,
         order,
     )
 }

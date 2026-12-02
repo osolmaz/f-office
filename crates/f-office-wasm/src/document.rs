@@ -142,7 +142,6 @@ impl Renderer {
         Ok(Document {
             laid_out: opened.value,
             warnings: opened.warnings,
-            fonts: Rc::clone(&self.fonts),
             rasterizer: RefCell::new(Rasterizer::with_image_cache_bytes(WASM_IMAGE_CACHE_BYTES)),
         })
     }
@@ -164,7 +163,6 @@ impl Renderer {
         Ok(Document {
             laid_out: opened.value,
             warnings: opened.warnings,
-            fonts: Rc::clone(&self.fonts),
             rasterizer: RefCell::new(Rasterizer::with_image_cache_bytes(WASM_IMAGE_CACHE_BYTES)),
         })
     }
@@ -194,7 +192,6 @@ impl Renderer {
         let doc = Document {
             laid_out: opened.value,
             warnings: opened.warnings,
-            fonts: Rc::clone(&self.fonts),
             rasterizer: RefCell::new(Rasterizer::with_image_cache_bytes(WASM_IMAGE_CACHE_BYTES)),
         };
         Ok((doc, continuation, progress))
@@ -288,12 +285,11 @@ impl Renderer {
 }
 
 /// A document laid out into pages, which draw one at a time: F-Office's document with the
-/// warnings of its layout and the renderer's fonts.
+/// warnings of its layout and its own shallow font snapshot.
 #[derive(Debug)]
 pub struct Document {
     laid_out: f_office::Document,
     warnings: f_office::Warnings,
-    fonts: Rc<RefCell<FontDb>>,
     rasterizer: RefCell<Rasterizer>,
 }
 
@@ -360,10 +356,9 @@ impl Document {
     /// drawn at this resolution or would have more than [`f_office_raster::MAX_PIXELS`] pixels.
     pub fn render_page(&self, index: u32, dpi: u32) -> Result<Warned<Pixmap>, Error> {
         let page = self.page(index)?;
-        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
         let mut rasterizer = self.rasterizer.try_borrow_mut().map_err(|_| Error::Busy)?;
         rasterizer
-            .render_page(page, &fonts, dpi)
+            .render_page(page, self.laid_out.fonts(), dpi)
             .map_err(Error::Raster)
     }
 
@@ -382,10 +377,9 @@ impl Document {
         dpi: u32,
     ) -> Result<Warned<Pixmap>, Error> {
         let page = self.page(index)?;
-        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
         let mut rasterizer = self.rasterizer.try_borrow_mut().map_err(|_| Error::Busy)?;
         rasterizer
-            .render_region(page, &fonts, region, dpi)
+            .render_region(page, self.laid_out.fonts(), region, dpi)
             .map_err(Error::Raster)
     }
 
@@ -397,8 +391,7 @@ impl Document {
     ///
     /// Returns an error when the pages cannot be written as PDF.
     pub fn write_pdf(&self) -> Result<f_office::Warned<Vec<u8>>, Error> {
-        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
-        self.laid_out.write_pdf(&fonts).map_err(Error::Pdf)
+        self.laid_out.write_pdf().map_err(Error::Pdf)
     }
 
     /// Streams the laid-out pages directly as PDF 1.7 into `writer` without buffering the full
@@ -408,10 +401,7 @@ impl Document {
     ///
     /// Returns an error when the pages cannot be written as PDF or writing to `writer` fails.
     pub fn write_pdf_to<W: Write>(&self, writer: &mut W) -> Result<f_office::Warned<()>, Error> {
-        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
-        self.laid_out
-            .write_pdf_to(&fonts, writer)
-            .map_err(Error::Pdf)
+        self.laid_out.write_pdf_to(writer).map_err(Error::Pdf)
     }
 
     /// Returns the width and the height in points of every page, in order.
@@ -432,8 +422,7 @@ impl Document {
     /// Returns an error when the document has no page at `index`.
     pub fn text_runs(&self, index: u32) -> Result<Vec<TextRun>, Error> {
         let page = self.page(index)?;
-        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
-        Ok(content::text_runs(page, &fonts))
+        Ok(content::text_runs(page, self.laid_out.fonts()))
     }
 
     /// Returns the headings of the body in the order of the document, each with its level, its

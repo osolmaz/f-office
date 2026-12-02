@@ -11,6 +11,9 @@ use crate::ns::W;
 use crate::params;
 use crate::reader::{PartReader, attribute};
 use crate::warnings::Feature;
+use shades::relief_shades;
+
+mod shades;
 
 /// One side of a paragraph border.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +27,7 @@ pub struct Border {
     /// The lines and the gaps across the width.
     pub parts: BorderParts,
     /// The dashes of the side's style, which a target may draw the line with: `None` for a
-    /// solid style, and for a side that is read without its dashes, such as a paragraph's.
+    /// solid style, and for a side that is read without its dashes, such as a page border's.
     pub dash: Option<DashStyle>,
 }
 
@@ -655,80 +658,6 @@ fn eighth_points(eighths: i64) -> Length {
     Length::from_eighth_points(eighths).unwrap_or(Length::ZERO)
 }
 
-/// The light, middle and dark shades of the bands of a 3-D border style of the color `color`.
-/// Black and the automatic color, and white, take shades of their own. Any other color's light
-/// band is the color made lighter once for each lightness of `THREE_D_LIGHTER_BELOW` that it
-/// lies below, and the middle and dark bands are darker than the light band, each with the
-/// color's hue and saturation.
-fn relief_shades(color: Color) -> [Rgb; 3] {
-    let rgb = |[r, g, b]: [u8; 3]| Rgb { r, g, b };
-    let channels = match color {
-        Color::Auto => return params::THREE_D_BLACK_BANDS.map(rgb),
-        Color::Rgb(channels) => channels,
-    };
-    if channels == [0; 3] {
-        return params::THREE_D_BLACK_BANDS.map(rgb);
-    }
-    if channels == super::color::WHITE {
-        return params::THREE_D_WHITE_BANDS.map(rgb);
-    }
-    let steps = params::THREE_D_LIGHTNESS_STEPS;
-    let light = lightness(channels);
-    let light = light
-        + params::THREE_D_LIGHTER_STEP
-            * params::THREE_D_LIGHTER_BELOW
-                .iter()
-                .fold(0, |count, &below| count + i64::from(light < below));
-    let [middle, dark] = params::THREE_D_DARKER.map(|darker| (light - darker).max(0));
-    [light.min(steps), middle, dark].map(|lightness| rgb(with_lightness(channels, lightness)))
-}
-
-/// The lightness of `channels` in steps of `THREE_D_LIGHTNESS_STEPS`, to the nearest step: the
-/// mean of the largest and the smallest channel.
-fn lightness(channels: [u8; 3]) -> i64 {
-    let (high, low) = extremes(channels);
-    f_office_units::div_round(
-        (high + low) * params::THREE_D_LIGHTNESS_STEPS,
-        2 * i64::from(u8::MAX),
-    )
-}
-
-/// The largest and the smallest of `channels`.
-fn extremes(channels: [u8; 3]) -> (i64, i64) {
-    let wide = channels.map(i64::from);
-    let high = wide.iter().copied().max().unwrap_or(0);
-    let low = wide.iter().copied().min().unwrap_or(0);
-    (high, low)
-}
-
-/// `channels` with the lightness `lightness`, in steps of `THREE_D_LIGHTNESS_STEPS`, and their
-/// hue and saturation kept, each channel rounded to the nearest whole step.
-fn with_lightness(channels: [u8; 3], lightness: i64) -> [u8; 3] {
-    let steps = params::THREE_D_LIGHTNESS_STEPS;
-    let whole = i64::from(u8::MAX);
-    let (high, low) = extremes(channels);
-    // Sums of the largest and the smallest channel, in steps times whole channels: white is
-    // `full`, and a sum of chroma `c` keeps its saturation where the room around it is wider.
-    let full = 2 * whole * steps;
-    let room = |sum: i64| sum.min(full - sum);
-    let (old, new) = ((high + low) * steps, lightness * 2 * whole);
-    let chroma = (high - low) * steps;
-    let new_chroma = if room(old) == 0 {
-        0
-    } else {
-        chroma * room(new) / room(old)
-    };
-    channels.map(|channel| {
-        let share = if high == low {
-            0
-        } else {
-            (i64::from(channel) - low) * new_chroma / (high - low)
-        };
-        let value = f_office_units::div_round(new - new_chroma + 2 * share, 2 * steps);
-        u8::try_from(value.clamp(0, whole)).unwrap_or(u8::MAX)
-    })
-}
-
 /// The borders of a paragraph.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Borders {
@@ -742,6 +671,9 @@ pub struct Borders {
     pub right: Option<Border>,
     /// The line between two paragraphs of a group with equal borders (`w:between`).
     pub between: Option<Border>,
+    /// Whether the paragraph has a visible bar border (`w:bar`), which is not drawn but still
+    /// counts as a paragraph border for pre-mode-15 text-piece suppression.
+    pub bar: bool,
 }
 
 impl Borders {
@@ -757,6 +689,7 @@ impl Borders {
             left: cut(self.left),
             right: cut(self.right),
             between: cut(self.between),
+            bar: self.bar,
         }
     }
 
@@ -771,6 +704,7 @@ impl Borders {
             left: one(self.left),
             right: one(self.right),
             between: one(self.between),
+            bar: self.bar,
         }
     }
 
@@ -784,6 +718,17 @@ impl Borders {
             bottom: line(self.bottom),
             ..self
         }
+    }
+
+    /// Whether any side of the paragraph's borders draws a visible line (`w:top`, `w:bottom`,
+    /// `w:left`, `w:right`, `w:between`, or `w:bar`), excluding `w:val="none"` spacer borders.
+    #[must_use]
+    pub fn has_visible_side(self) -> bool {
+        self.bar
+            || [self.top, self.bottom, self.left, self.right, self.between]
+                .into_iter()
+                .flatten()
+                .any(|border| !border.is_none())
     }
 }
 
@@ -808,9 +753,9 @@ impl NamedSide {
     }
 }
 
-/// The sides of a paragraph's border by name, `w:top`, `w:bottom`, `w:left`, `w:right` and
-/// `w:between` of `w:pBdr`, each taken from the nearest level of the cascade that names it; `None` for a side
-/// that no level names. `w:start` and `w:end` name no side here.
+/// The sides of a paragraph's border by name, `w:top`, `w:bottom`, `w:left`, `w:right`,
+/// `w:between` and `w:bar` of `w:pBdr`, each taken from the nearest level of the cascade that
+/// names it; `None` for a side that no level names. `w:start` and `w:end` name no side here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NamedSides {
     /// The side above the paragraph.
@@ -823,6 +768,8 @@ pub struct NamedSides {
     pub right: Option<NamedSide>,
     /// The side between two paragraphs of a group.
     pub between: Option<NamedSide>,
+    /// Whether `w:bar` names a visible bar border (`Some(true)`) or hides it (`Some(false)`).
+    pub bar: Option<bool>,
 }
 
 impl NamedSides {
@@ -838,6 +785,9 @@ impl NamedSides {
             if named.is_some() {
                 *side = named;
             }
+        }
+        if other.bar.is_some() {
+            self.bar = other.bar;
         }
     }
 
@@ -859,6 +809,7 @@ impl NamedSides {
             left: NamedSide::line(self.left),
             right: NamedSide::line(self.right),
             between: NamedSide::line(self.between),
+            bar: self.bar.unwrap_or(false),
         }
     }
 }
@@ -869,19 +820,23 @@ impl NamedSides {
 /// keeps or drops by its target; one of `nil`, or without a space, is no border. The borders
 /// take `w:start` and `w:end` for a left and a right side without a line; the named sides do
 /// not. It reads the side between the paragraphs of a group (`w:between`), which the layout
-/// draws or drops by its target. A bar border (`w:bar`) is not drawn, with a warning when it has
-/// a line ([`has_line`]).
+/// draws or drops by its target. Each side keeps the dashes of its style ([`Border::dash`]),
+/// which a target may draw it with. A bar border (`w:bar`) is not drawn, with a warning when it
+/// has a line ([`has_line`]), and is recorded on [`Borders::bar`].
 pub(super) fn read_borders(reader: &mut PartReader, node: NodeId) -> (Borders, NamedSides) {
     let doc = reader.doc;
-    if doc
-        .child(node, W, "bar")
-        .is_some_and(|side| has_line(doc, side))
-    {
+    let bar = doc.child(node, W, "bar").map(|side| has_line(doc, side));
+    if bar == Some(true) {
         reader.feature_not_supported(Feature::BarBorder);
     }
     let mut named = |name, edge: bool| {
         let side = doc.child(node, W, name)?;
-        let line = read_border(reader, side).or_else(|| edge.then(|| read_none(reader, side))?);
+        let line = read_border(reader, side)
+            .map(|border| Border {
+                dash: dash_of(doc, side),
+                ..border
+            })
+            .or_else(|| edge.then(|| read_none(reader, side))?);
         Some(line.map_or(NamedSide::Hidden, NamedSide::Line))
     };
     let left = named("left", false);
@@ -894,6 +849,7 @@ pub(super) fn read_borders(reader: &mut PartReader, node: NodeId) -> (Borders, N
         left,
         right,
         between: named("between", false),
+        bar,
     };
     let borders = Borders {
         left: left_start,
@@ -954,15 +910,19 @@ pub(crate) fn read_line_style(
 /// Reads one side of a table's or a cell's borders, as [`read_border`] does, with the dashes
 /// of its style. A side of a 3-D style is one line ([`Border::as_one_line`]).
 pub(crate) fn read_table_border(reader: &mut PartReader, side: NodeId) -> Option<Border> {
-    let dash = reader
-        .doc
-        .attribute(side, Some(W), "val")
-        .and_then(|name| BORDER_DASH.find(name))
-        .map(|(dash, _, _)| *dash);
+    let dash = dash_of(reader.doc, side);
     read_border(reader, side).map(|border| Border {
         dash,
         ..border.as_one_line()
     })
+}
+
+/// The dashes of the style of the border side `side`, such as `w:top`: `None` for a style
+/// without dashes.
+fn dash_of(doc: &Document, side: NodeId) -> Option<DashStyle> {
+    doc.attribute(side, Some(W), "val")
+        .and_then(|name| BORDER_DASH.find(name))
+        .map(|(dash, _, _)| *dash)
 }
 
 /// Reads one border side, such as `w:top`, of the line style `style`. A missing width or space
@@ -1084,6 +1044,7 @@ mod tests {
             left: Some(NamedSide::Line(line(12))),
             right: Some(NamedSide::Line(line(12))),
             between: None,
+            bar: None,
         };
         let own = NamedSides {
             right: Some(NamedSide::Line(line(24))),
@@ -1100,6 +1061,7 @@ mod tests {
                 left: Some(line(12)),
                 right: Some(line(24)),
                 between: None,
+                bar: false,
             }
         );
         // A level that names no side leaves every side as it was.
@@ -1124,5 +1086,52 @@ mod tests {
             !side(LineStyle::ThinThickThin(Gap::Small), 24)
                 .draws_like(&side(LineStyle::ThinThick(Gap::Small), 24))
         );
+    }
+
+    #[test]
+    fn visible_side_detects_drawn_sides_and_bar_but_ignores_none_borders() {
+        let single = Border::new(
+            border_parts(LineStyle::Single, Length::from_eighth_points(4).unwrap()),
+            Length::ZERO,
+            Color::Auto,
+        );
+        let none = Border::none(Length::from_points(2).unwrap());
+        assert!(!Borders::default().has_visible_side());
+        assert!(
+            !(Borders {
+                top: Some(none),
+                bottom: Some(none),
+                ..Borders::default()
+            })
+            .has_visible_side()
+        );
+        for borders in [
+            Borders {
+                top: Some(single),
+                ..Borders::default()
+            },
+            Borders {
+                bottom: Some(single),
+                ..Borders::default()
+            },
+            Borders {
+                left: Some(single),
+                ..Borders::default()
+            },
+            Borders {
+                right: Some(single),
+                ..Borders::default()
+            },
+            Borders {
+                between: Some(single),
+                ..Borders::default()
+            },
+            Borders {
+                bar: true,
+                ..Borders::default()
+            },
+        ] {
+            assert!(borders.has_visible_side(), "{borders:?}");
+        }
     }
 }

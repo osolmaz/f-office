@@ -27,13 +27,12 @@ export function Page() {
 
 ## Custom header & navigation (`<DocsProvider>`)
 
-Compose your own header (brand links, Next.js / React Router `<Link>`, site navigation) using `<DocsProvider>` and the exported header primitives (add `<DocsFidelityBanner />` below your `<header>` to show the dismissible banner when fonts fall back or content is degraded; `<DocsTitle />` includes the header fidelity indicator automatically):
+Compose your own header (brand links, Next.js / React Router `<Link>`, site navigation) using `<DocsProvider>` and the exported header primitives (`<DocsTitle />` includes the quiet header fidelity indicator automatically):
 
 ```tsx
 import {
   DocsCanvas,
   DocsDialogs,
-  DocsFidelityBanner,
   DocsMark,
   DocsOpenButton,
   DocsOutlineButton,
@@ -58,7 +57,6 @@ export function DocsRoute() {
           <DocsThemeButton />
           <DocsOpenButton />
         </header>
-        <DocsFidelityBanner />
         <DocsCanvas />
         <DocsDialogs />
       </DocsProvider>

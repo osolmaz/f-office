@@ -106,6 +106,7 @@ impl Layout<'_> {
         if start == SectionStart::Continuous && self.continues_on_same_page(index) {
             // The section before ends on this page with its columns.
             self.paint_column_separators();
+            self.clip_column_pictures();
             if from_break && self.page_has_no_line() {
                 // Nothing of the previous section has taken a line on the page that its page
                 // break began, so the continuous section adopts this page directly.

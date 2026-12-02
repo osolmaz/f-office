@@ -367,18 +367,6 @@ enum FaceSource<'a> {
     Fallback(Cow<'a, FamilyName>),
 }
 
-impl FaceSource<'_> {
-    /// The family that the source names.
-    fn family(&self) -> &FamilyName {
-        match self {
-            Self::Own(family)
-            | Self::StandIn(family)
-            | Self::FamilySubstitute(family)
-            | Self::Fallback(family) => family,
-        }
-    }
-}
-
 /// The font slot of a run's ASCII characters, or of its other characters: each falls back to
 /// the other when the run leaves it out.
 fn font_slot(props: &RunProps, ascii: bool) -> Option<&FontRef> {
@@ -641,12 +629,14 @@ impl<'a> Shaper<'a> {
         text: &str,
         out: &mut Vec<(Option<String>, Vec<String>)>,
     ) {
-        let mut push = |need: (Option<String>, Vec<String>)| {
-            if !out.contains(&need) {
+        let mut push = |need: Option<(Option<String>, Vec<String>)>| {
+            if let Some(need) = need
+                && !out.contains(&need)
+            {
                 out.push(need);
             }
         };
-        push(self.asked_and_tried(font_slot(props, true), props, Script::Latin));
+        push(self.need_for_slot(font_slot(props, true), props, Script::Latin));
         let mut saw_other = false;
         let mut saw_ea = false;
         let mut saw_complex = false;
@@ -663,15 +653,15 @@ impl<'a> Shaper<'a> {
             }
         }
         if saw_other || props.font_hansi.is_some() {
-            push(self.asked_and_tried(font_slot(props, false), props, Script::Latin));
+            push(self.need_for_slot(font_slot(props, false), props, Script::Latin));
         }
         if saw_ea || props.font_east_asia.is_some() {
             let ea = props.east_asian();
-            push(self.asked_and_tried(font_slot(&ea, true), &ea, Script::EastAsian));
+            push(self.need_for_slot(font_slot(&ea, true), &ea, Script::EastAsian));
         }
         if saw_complex || props.font_cs.is_some() || props.rtl.unwrap_or(false) {
             let cs = props.complex_script();
-            push(self.asked_and_tried(font_slot(&cs, true), &cs, Script::Complex));
+            push(self.need_for_slot(font_slot(&cs, true), &cs, Script::Complex));
         }
     }
 
@@ -742,12 +732,13 @@ impl<'a> Shaper<'a> {
     pub(crate) fn device_width(
         &self,
         face: FaceIndex,
+        ch: char,
         glyph: u32,
         (size, per_em): (i64, i64),
     ) -> Option<(i64, i64)> {
         let face = self.faces().get(face)?;
         self.settings
-            .kerned_device_width(self.kerned_run(face), Some(()))?;
+            .kerned_device_width(self.kerned_run(face), ch, Some(()))?;
         let width = self.own_device_width(face, glyph, per_em)?;
         let units = i64::from(self.fonts.advance(face.font, glyph)?);
         let em = i64::from(face.metrics.units_per_em.max(1));
@@ -808,18 +799,19 @@ impl<'a> Shaper<'a> {
             .faces()
             .get(glyph.face)
             .and_then(|face| self.kerned_run(face));
-        self.settings.kerning_on_its_own(kerned, glyph.kerning)
+        self.settings
+            .kerning_on_its_own(kerned, glyph.ch, glyph.kerning)
     }
 
-    /// Whether the device steps the glyphs of the face `face` by their exact distances
+    /// Whether the device steps a glyph for `ch` of the face `face` by its exact distance
     /// rounded without the bias: the glyphs of a kerned run that so steps
     /// (`KernedDeviceWidths::Nearest` after `KernedDeviceWidths::in_run`).
-    pub(crate) fn steps_without_bias(&self, face: FaceIndex) -> bool {
+    pub(crate) fn steps_without_bias(&self, face: FaceIndex, ch: char) -> bool {
         let kerned = self
             .faces()
             .get(face)
             .and_then(|face| self.kerned_run(face));
-        self.settings.steps_without_bias(kerned)
+        self.settings.steps_without_bias(kerned, ch)
     }
 
     /// The kerning source of the face `face` of a run that steps as a kerned run and whether it
@@ -1574,6 +1566,19 @@ impl<'a> Shaper<'a> {
         })
     }
 
+    /// Marks en spaces (`U+2002`) inside `FORMTEXT` results as visible form blanks so they are
+    /// neither stripped at line end nor hung past the right margin.
+    fn mark_form_blanks(form_text: Option<bool>, measured: &mut [Glyph]) {
+        if form_text != Some(true) {
+            return;
+        }
+        for glyph in measured {
+            if glyph.ch == '\u{2002}' {
+                glyph.space = SpaceKind::Fixed;
+            }
+        }
+    }
+
     /// Holds equation run spaces and sizes operator spaces for math runs.
     fn finish_math_spaces(&self, math: Option<bool>, measured: &mut [Glyph]) {
         let Some(italic_math) = math else {
@@ -1602,6 +1607,12 @@ impl<'a> Shaper<'a> {
         for glyph in measured.iter_mut() {
             glyph.direction = direction;
             glyph.east_asian_language = props.east_asian_language;
+            // A stop of a run whose East Asian language is not East Asian has no blank half.
+            if props.east_asian_language == Some(crate::props::EastAsianLanguage::NonEastAsian)
+                && crate::lines::stop_mark(glyph.ch)
+            {
+                glyph.punctuation_half = PunctuationHalf::Absent;
+            }
             let (ch, face) = (glyph.ch, glyph.face);
             let has_glyph = |side| match side {
                 FontSide::EastAsian => east_asian
@@ -1611,6 +1622,7 @@ impl<'a> Shaper<'a> {
             };
             glyph.side = font_side(ch, all_complex, hint, split_latin, has_glyph);
         }
+        Self::mark_form_blanks(props.form_text, measured);
         self.finish_math_spaces(props.math, measured);
         // Character spacing keeps the letters apart.
         let spaced = props.spacing.is_some_and(|s| s != Length::ZERO);
@@ -2081,8 +2093,7 @@ impl<'a> Shaper<'a> {
         };
         if l.kerned && r.kerned && l.size == r.size && !right.part {
             if l.font == r.font {
-                let units =
-                    self.kerning_units(l, self.kerning_id(l, left), self.kerning_id(r, right));
+                let units = self.kerning_units(l, (left.ch, left.id), (right.ch, right.id));
                 self.kern_pair(left, l.scale(i64::from(units)));
             }
             self.punctuation_kerning(left, right);
@@ -2153,25 +2164,13 @@ impl<'a> Shaper<'a> {
     }
 
     /// The kerning of a pair of glyphs of `face` in font units, from the table that the target
-    /// reads in the document's mode and compatibility settings.
-    fn kerning_units(&self, face: &Face, left: u32, right: u32) -> i32 {
-        let table = self.settings.kerning_table();
-        self.fonts.kerning(face.font, left, right, table)
-    }
-
-    /// The glyph of `face` whose kerning pairs `glyph` takes: the glyph itself, but for a
-    /// non-breaking hyphen that the target draws as a hyphen-minus, which keeps the pairs of the
-    /// glyph that it is drawn with under `NonBreakingHyphen::OwnGlyph`: the face's glyph for
-    /// U+2011, or else its hyphen-minus.
-    fn kerning_id(&self, face: &Face, glyph: &Glyph) -> u32 {
-        self.settings
-            .kerning_chars(glyph.ch)
-            .map_or(glyph.id, |chars| {
-                chars
-                    .iter()
-                    .find_map(|ch| self.fonts.glyph(face.font, *ch))
-                    .unwrap_or(glyph.id)
-            })
+    /// reads in the document's mode and compatibility settings, or 0 where the target suppresses
+    /// kerning across either glyph's character.
+    fn kerning_units(&self, face: &Face, left: (char, u32), right: (char, u32)) -> i32 {
+        let Some(table) = self.settings.kerning_table(left.0, right.0) else {
+            return 0;
+        };
+        self.fonts.kerning(face.font, left.1, right.1, table)
     }
 
     /// The font-table pair kerning between two glyphs, or 0 when they are in different faces.
@@ -2182,11 +2181,7 @@ impl<'a> Shaper<'a> {
             // The layout tables kerned the glyphs of a shaped script already.
             .filter(|_| ShapedScript::of(left.ch).is_none() && ShapedScript::of(right.ch).is_none())
             .map_or(Length::ZERO, |face| {
-                let units = self.kerning_units(
-                    face,
-                    self.kerning_id(face, left),
-                    self.kerning_id(face, right),
-                );
+                let units = self.kerning_units(face, (left.ch, left.id), (right.ch, right.id));
                 face.scale(i64::from(units))
             })
     }
@@ -2210,11 +2205,17 @@ impl<'a> Shaper<'a> {
         let half = l.size.div_toward_zero(2);
         self.kern_punctuation(left, half);
         match closed {
-            crate::lines::KernedMark::Left => left.punctuation_half = PunctuationHalf::Closed,
+            crate::lines::KernedMark::Left => {
+                left.punctuation_half = PunctuationHalf::ClosedShortened;
+            }
             crate::lines::KernedMark::Right => {
-                if left.punctuation_half == PunctuationHalf::Open {
-                    left.punctuation_half = PunctuationHalf::OpenShortened(half);
-                }
+                left.punctuation_half = match left.punctuation_half {
+                    PunctuationHalf::Open => PunctuationHalf::OpenShortened(half),
+                    PunctuationHalf::Closed | PunctuationHalf::Absent => {
+                        PunctuationHalf::ClosedShortened
+                    }
+                    other => other,
+                };
                 right.punctuation_half = PunctuationHalf::Closed;
             }
         }
@@ -2334,7 +2335,18 @@ impl<'a> Shaper<'a> {
             && let Some(substitute) = settings.block_substitute(|| {
                 (!self.keeps_east_asian(face))
                     .then(|| {
-                        self.substitute_face(&substitute::EAST_ASIAN_SUBSTITUTE, slot, props, ch)
+                        let mut missed = Vec::new();
+                        let found = self.substitute_face(
+                            &substitute::EAST_ASIAN_SUBSTITUTE,
+                            slot,
+                            props,
+                            ch,
+                            &mut missed,
+                        );
+                        if found.is_none() {
+                            self.record_faceless(missed);
+                        }
+                        found
                     })
                     .flatten()
             })
@@ -2415,9 +2427,14 @@ impl<'a> Shaper<'a> {
             Some(label) => vec![label],
             None => substitute::substitutes((&family, self.fonts.classification(font)), ch, latin),
         };
-        substitutes
-            .iter()
-            .find_map(|substitute| self.substitute_face(substitute, slot, props, ch))
+        let mut missed = Vec::new();
+        for substitute in &substitutes {
+            if let Some(found) = self.substitute_face(substitute, slot, props, ch, &mut missed) {
+                return Some(found);
+            }
+        }
+        self.record_faceless(missed);
+        None
     }
 
     /// The face of the family `family` for `ch` of `slot`, with the run's properties of that
@@ -2428,6 +2445,7 @@ impl<'a> Shaper<'a> {
         slot: FaceSlot,
         props: &RunProps,
         ch: char,
+        missed: &mut Vec<String>,
     ) -> Option<FaceIndex> {
         let (base, script) = match slot {
             FaceSlot::Complex => (props.complex_script(), Script::Complex),
@@ -2435,7 +2453,7 @@ impl<'a> Shaper<'a> {
             _ => (props.clone(), Script::Latin),
         };
         let (bold, italic) = (base.bold.unwrap_or(false), base.italic.unwrap_or(false));
-        let chosen = self.fallback_family_face(family, bold, italic)?;
+        let chosen = self.fallback_family_face(family, bold, italic, missed)?;
         self.fonts.glyph(chosen.font, ch)?;
         let named = Some(FontRef::Name(family.as_str().to_owned()));
         let other = RunProps {
@@ -2475,30 +2493,46 @@ impl<'a> Shaper<'a> {
     }
 
     /// The caller's face of a family that a glyph fallback looks in, in the style asked for,
-    /// or none. A family that the caller lacks is noted as one without a face.
+    /// or none. Missing families are collected into `missed` and only recorded as faceless when
+    /// no candidate in the fallback chain supplies the glyph.
     fn fallback_family_face(
         &self,
         family: &FamilyName,
         bold: bool,
         italic: bool,
+        missed: &mut Vec<String>,
     ) -> Option<ChosenFace> {
         let chosen = self.fonts.face(family, bold, italic);
         if chosen.is_none() {
-            let name = family.as_str().to_owned();
-            let faceless = (Some(name.clone()), vec![name]);
-            self.notes.borrow_mut().faceless.insert(faceless);
+            missed.push(family.as_str().to_owned());
         }
         chosen
+    }
+
+    /// Records candidate fallback families that were missing after the entire chain failed.
+    fn record_faceless(&self, missed: Vec<String>) {
+        if missed.is_empty() {
+            return;
+        }
+        let mut notes = self.notes.borrow_mut();
+        for name in missed {
+            notes.faceless.insert((Some(name.clone()), vec![name]));
+        }
     }
 
     /// The face for an East Asian character that the run's East Asian font has no glyph for:
     /// the first font of Word's list that the caller has and that has the glyph.
     fn east_asian_fallback(&mut self, props: &RunProps, ch: char) -> Option<FaceIndex> {
         let (bold, italic) = (props.bold.unwrap_or(false), props.italic.unwrap_or(false));
+        let mut missed = Vec::new();
         let family = EAST_ASIAN_GLYPH_FALLBACK.into_iter().find(|family| {
-            self.fallback_family_face(&FamilyName::from_static(family), bold, italic)
+            self.fallback_family_face(&FamilyName::from_static(family), bold, italic, &mut missed)
                 .is_some_and(|chosen| self.fonts.glyph(chosen.font, ch).is_some())
-        })?;
+        });
+        let Some(family) = family else {
+            self.record_faceless(missed);
+            return None;
+        };
         let named = Some(FontRef::Name(family.to_owned()));
         let other = RunProps {
             font_ascii: named.clone(),
@@ -2917,6 +2951,11 @@ impl<'a> Shaper<'a> {
         font: &'s FontRef,
         run: Option<EastAsianScript>,
     ) -> Option<&'s str> {
+        if matches!(font, FontRef::MinorBidi | FontRef::MajorBidi) {
+            return self
+                .theme
+                .bidi_family(font, self.settings.bidi_theme_script);
+        }
         match self.settings.theme_script(run) {
             ThemeScript::Of(script) => self.theme.family_for(font, script),
             ThemeScript::Unnamed => self.theme.family_for(font, None).or_else(|| {
@@ -3112,6 +3151,27 @@ impl<'a> Shaper<'a> {
     /// The family that the font slot `slot` of a run with `props` asks for, `None` when the run
     /// names no font, with the families that the layout tries for it in `script`, each once,
     /// in order.
+    /// Returns `(asked, tried)` for an upfront font loader when the slot's primary family is not
+    /// already resolved natively by `self.fonts` (such as from document-embedded fonts).
+    fn need_for_slot(
+        &self,
+        slot: Option<&FontRef>,
+        props: &RunProps,
+        script: Script,
+    ) -> Option<(Option<String>, Vec<String>)> {
+        let written = self.asked_family(slot, props);
+        let family = written.map(FamilyName::new);
+        let bold = props.bold.unwrap_or(false);
+        let italic = props.italic.unwrap_or(false);
+        let primary = self.face_sources(written, family.as_ref(), script).next();
+        if let Some(FaceSource::Own(name) | FaceSource::Fallback(name)) = primary
+            && self.fonts.face(&name, bold, italic).is_some()
+        {
+            return None;
+        }
+        Some(self.asked_and_tried(slot, props, script))
+    }
+
     fn asked_and_tried(
         &self,
         slot: Option<&FontRef>,
@@ -3121,9 +3181,27 @@ impl<'a> Shaper<'a> {
         let written = self.asked_family(slot, props);
         let family = written.map(FamilyName::new);
         let mut tried: Vec<FamilyName> = Vec::new();
+        let mut push_unique = |name: FamilyName| {
+            if !tried.contains(&name) {
+                tried.push(name);
+            }
+        };
         for source in self.face_sources(written, family.as_ref(), script) {
-            if !tried.contains(source.family()) {
-                tried.push(source.family().clone());
+            match &source {
+                FaceSource::FamilySubstitute(name) => {
+                    if let Some(sub) = self.fonts.family_substitute_name(name) {
+                        push_unique(sub.clone());
+                        for stand_in in self.fonts.tried_stand_ins(&sub) {
+                            push_unique(stand_in);
+                        }
+                    }
+                }
+                FaceSource::Own(name) | FaceSource::StandIn(name) | FaceSource::Fallback(name) => {
+                    push_unique((**name).clone());
+                    for stand_in in self.fonts.tried_stand_ins(name) {
+                        push_unique(stand_in);
+                    }
+                }
             }
         }
         let asked = written.map(str::to_owned);

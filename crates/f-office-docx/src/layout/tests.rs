@@ -7,8 +7,8 @@ use super::line::height::{
     text_baseline, text_below_object, text_end, twips_rest,
 };
 use super::line::shift::{
-    MarkSides, Shift, SpaceShares, aligned_as_last, compressed_marks, inner_mark_shrink_before,
-    shift, spread_over_gaps,
+    CenteredEnd, MarkSides, Shift, SpaceShares, aligned_as_last, compressed_marks, end_mark_blank,
+    end_mark_share, inner_mark_shrink_before, shift, spread_over_gaps,
 };
 use super::measure::{
     JUSTIFIED_SHRINK, WORD_PERFECT_SHRINK, place_in_paragraph, shrink, spaces_beside_east_asian,
@@ -2191,6 +2191,163 @@ fn inner_blank_halves_give_up_the_overrun_and_a_last_closing_mark_keeps_its_half
 }
 
 #[test]
+fn the_blank_after_an_end_marks_ink_is_half_its_em_or_a_quarter_when_it_is_centered() {
+    let u = Length::from_units;
+    // Each glyph of `line_of` is 10 wide, with an em of 10.
+    assert_eq!(
+        end_mark_blank(&line_of("永、永、"), MarkSides::BlankHalf),
+        u(5)
+    );
+    assert_eq!(
+        end_mark_blank(&line_of("永、永。"), MarkSides::Centered),
+        u(2)
+    );
+    assert_eq!(
+        end_mark_blank(&line_of("永、永」"), MarkSides::Centered),
+        u(5)
+    );
+    assert_eq!(
+        end_mark_blank(&line_of("永、永永"), MarkSides::BlankHalf),
+        u(0)
+    );
+    assert_eq!(
+        end_mark_blank(&line_of("永、永！"), MarkSides::Centered),
+        u(0)
+    );
+    assert_eq!(
+        end_mark_blank(&line_of("永、永！"), MarkSides::BlankHalf),
+        u(5)
+    );
+}
+
+#[test]
+fn a_centered_end_mark_shares_the_overrun_with_the_inner_marks() {
+    let u = Length::from_units;
+    let sides = MarkSides::Centered;
+    let shares = CenteredEnd::Shares;
+    // Glyphs 10 wide: the full stop's right blank quarter is 2.
+    let one = line_of("永、永永。");
+    assert_eq!(end_mark_share(&one, u(2), sides, (shares, u(1))), None);
+    // Past the quarter, the comma and the full stop each take half the overrun, and the gap
+    // before the stop gives what is left after its right quarter.
+    let (shrink, share) = end_mark_share(&one, u(10), sides, (shares, u(1))).unwrap();
+    assert_eq!(shrink, u(-5));
+    assert_eq!((share.before(3), share.before(4)), (u(0), u(-3)));
+    // A mark that does not stand in the middle of its em, and sides that do not split, share
+    // nothing.
+    assert_eq!(
+        end_mark_share(&line_of("永、永永」"), u(10), sides, (shares, u(1))),
+        None
+    );
+    assert_eq!(
+        end_mark_share(&one, u(10), MarkSides::BlankHalf, (shares, u(1))),
+        None
+    );
+}
+
+#[test]
+fn a_centered_end_marks_share_below_its_quarter_widens_the_last_gaps() {
+    let u = Length::from_units;
+    let sides = MarkSides::Centered;
+    let shares = CenteredEnd::Shares;
+    // A full stop 100 wide after three inner commas: its quarter is 25, and each of the four
+    // takes 8 of an overrun of 30. The 17 left over widen the last gaps by about one dot each:
+    // four gaps of 4 with dots of 4, the last one taking the rest.
+    let mut three = line_of("永、永、永、永。");
+    if let Some(Placed {
+        piece: Piece::Glyph(glyph),
+        ..
+    }) = three.placed.last_mut()
+    {
+        glyph.advance = u(100);
+    }
+    let (shrink, share) = end_mark_share(&three, u(30), sides, (shares, u(4))).unwrap();
+    assert_eq!(shrink, u(-8));
+    let befores = |share: super::line::shift::EndMarkShare| -> Vec<i64> {
+        (0..8).map(|index| share.before(index).units()).collect()
+    };
+    assert_eq!(befores(share), [0, 0, 0, 0, 4, 4, 4, 5]);
+    // With dots of 1, every gap before the stop widens, no more.
+    let (_, share) = end_mark_share(&three, u(30), sides, (shares, u(1))).unwrap();
+    assert_eq!(befores(share), [0, 2, 2, 2, 2, 2, 2, 5]);
+}
+
+#[test]
+fn where_word_may_hang_a_mark_a_centered_end_mark_stays_within_the_line() {
+    let u = Length::from_units;
+    // Glyphs 10 wide: the comma's blank half is 5 and the full stop's right quarter 2. Past the
+    // quarter, the full stop's box stays within the line while the comma can give the overrun,
+    // and up to the quarter nothing shrinks.
+    let one = line_of("永、永永。");
+    let kept = |over| {
+        end_mark_share(
+            &one,
+            u(over),
+            MarkSides::Centered,
+            (CenteredEnd::StaysIn, u(1)),
+        )
+    };
+    let befores = |share: super::line::shift::EndMarkShare| -> Vec<i64> {
+        (0..5).map(|index| share.before(index).units()).collect()
+    };
+    assert_eq!(
+        kept(5),
+        Some((u(-5), super::line::shift::EndMarkShare::default()))
+    );
+    assert_eq!(kept(2), None);
+    // A rest of up to the quarter past the comma's half comes from the characters, one dot
+    // each from the end: the full stop's dot lies past the width, and the gap before it gives
+    // the other.
+    let (shrink, share) = kept(7).unwrap();
+    assert_eq!((shrink, befores(share)), (u(-5), vec![0, 0, 0, 0, -1]));
+    // Past that, the full stop takes a share as where the paragraph hangs no mark.
+    let (shrink, share) = kept(10).unwrap();
+    assert_eq!((shrink, befores(share)), (u(-5), vec![0, 0, 0, 0, -3]));
+}
+
+#[test]
+fn where_word_may_hang_a_mark_the_characters_give_the_rest_in_rounds_of_dots() {
+    let u = Length::from_units;
+    // Glyphs 100 wide: the comma gives 50 and the full stop's right quarter is 25. A rest of
+    // 25 holds 6 dots of 4: each of the five characters gives one, and the full stop's second
+    // lies past the width.
+    let mut one = line_of("永、永永。");
+    for (i, placed) in one.placed.iter_mut().enumerate() {
+        placed.x = u(i64::try_from(i).unwrap() * 100);
+        placed.advance = u(100);
+        if let Piece::Glyph(glyph) = &mut placed.piece {
+            glyph.advance = u(100);
+        }
+    }
+    let befores = |dot| -> Vec<i64> {
+        let (shrink, share) = end_mark_share(
+            &one,
+            u(75),
+            MarkSides::Centered,
+            (CenteredEnd::StaysIn, u(dot)),
+        )
+        .unwrap();
+        assert_eq!(shrink, u(-50));
+        (0..5).map(|index| share.before(index).units()).collect()
+    };
+    assert_eq!(befores(4), [0, -4, -4, -4, -4]);
+    // 8 dots of 3: one round of five, and three more from the end.
+    assert_eq!(befores(3), [0, -3, -3, -6, -6]);
+}
+
+#[test]
+fn an_exclamation_mark_gives_up_no_shrink_in_traditional_chinese_or_japanese() {
+    let u = Length::from_units;
+    let bang = line_of("永！永永");
+    assert_eq!(
+        compressed_marks(&bang, u(-20), MarkSides::BlankHalf),
+        Some(u(-20))
+    );
+    assert_eq!(compressed_marks(&bang, u(-20), MarkSides::Centered), None);
+    assert_eq!(compressed_marks(&bang, u(-20), MarkSides::Japanese), None);
+}
+
+#[test]
 fn japanese_middle_dot_counts_and_splits_shrink_only_for_japanese() {
     let u = Length::from_units;
     let jp_dot = line_of("所属・役職");
@@ -2412,6 +2569,388 @@ fn cuts_a_picture_in_a_frame_by_a_clip_of_the_page_where_word_cuts_it() {
     );
     assert_eq!(shown("LineBox"), Some((false, picture, Some(frame))));
     assert_eq!(shown("Unknown"), Some((false, picture, None)));
+}
+
+#[test]
+fn clips_an_inline_picture_at_the_neighboring_column_gutter_midpoint() {
+    use f_office_paint::{GroupPlaces, Item};
+    // Two equal 216 pt columns on a Letter page with 1 in margins and a 36 pt gutter: col 1
+    // spans 72..288 pt, col 2 spans 324..540 pt, and the gutter midpoint lies at 306 pt.
+    // Col 1 holds an inline picture at 18..338 pt (-54 pt indent, 320 pt wide) and col 2 holds
+    // one at 270..540 pt (-54 pt indent, 270 pt wide). Under `InlinePictureClip::LineBox`, col 1
+    // clips on the right at 306 pt (leaving the left margin overhang at 18 pt unclipped) and
+    // col 2 clips on the left at 306 pt.
+    let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    png.extend_from_slice(&20_u32.to_be_bytes());
+    png.extend_from_slice(&15_u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    let pic = |cx: u32| {
+        format!(
+            r#"<w:p><w:pPr><w:ind w:left="-1080"/></w:pPr><w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><wp:inline><wp:extent cx="{cx}" cy="457200"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="p1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
+        )
+    };
+    let body = format!(
+        r#"{}<w:p><w:r><w:br w:type="column"/></w:r></w:p>{}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="2" w:space="720"/></w:sectPr>"#,
+        pic(320 * 12_700),
+        pic(270 * 12_700),
+    );
+    let bytes = crate::testing::docx(&body)
+        .relationship(crate::testing::DOCUMENT, "p1", "image", "media/p.png")
+        .part("word/media/p.png", png)
+        .zip()
+        .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let clips = |variant: &str| -> Vec<Option<(Length, Length)>> {
+        let options = crate::Options {
+            overrides: crate::profile::Overrides::default()
+                .with_quirk("InlinePictureClip", variant),
+            ..crate::Options::default()
+        };
+        let list = crate::layout(
+            &package,
+            (&super::testing::Fake, &crate::ArtPictures::new()),
+            &options,
+        )
+        .unwrap()
+        .value;
+        list.pages()[0]
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Item::Image(_) => Some(None),
+                Item::Group(group) if group.places == GroupPlaces::Page => {
+                    let xs: Vec<Length> = group
+                        .clip
+                        .as_ref()?
+                        .commands
+                        .iter()
+                        .flat_map(f_office_paint::PathCommand::points)
+                        .map(|point| point.x)
+                        .collect();
+                    Some(Some((*xs.iter().min()?, *xs.iter().max()?)))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let pt = |n: i64| Length::from_units(n * 25_400);
+    assert_eq!(
+        clips("LineBox"),
+        vec![Some((pt(18), pt(306))), Some((pt(306), pt(540)))]
+    );
+    assert_eq!(clips("Unknown"), vec![None, None]);
+
+    // When column 2 stays empty, column 1's inline picture is NOT clipped at the gutter.
+    let single_filled = format!(
+        r#"{}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="2" w:space="720"/></w:sectPr>"#,
+        pic(270 * 12_700),
+    );
+    let empty_col2_bytes = crate::testing::docx(&single_filled)
+        .relationship(crate::testing::DOCUMENT, "p1", "image", "media/p.png")
+        .part("word/media/p.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x14\x00\x00\x00\x0f\x08\x02\x00\x00\x00\x00\x00\x00\x00".to_vec())
+        .zip()
+        .unwrap();
+    let empty_pkg =
+        f_office_opc::Package::open(&empty_col2_bytes, &f_office_opc::Limits::default()).unwrap();
+    let options = crate::Options {
+        overrides: crate::profile::Overrides::default().with_quirk("InlinePictureClip", "LineBox"),
+        ..crate::Options::default()
+    };
+    let empty_list = crate::layout(
+        &empty_pkg,
+        (&super::testing::Fake, &crate::ArtPictures::new()),
+        &options,
+    )
+    .unwrap()
+    .value;
+    assert!(
+        empty_list.pages()[0]
+            .items()
+            .iter()
+            .any(|item| matches!(item, Item::Image(_)))
+    );
+}
+
+#[test]
+fn snaps_inline_picture_line_clip_edges_to_device_dots() {
+    use f_office_paint::{GroupPlaces, Item};
+    // At 600 DPI (1 dot = 0.12 pt = 2.4 twips), a 72 pt picture following a 12 pt line with
+    // 1 twip (0.05 pt) space before occupies y = 84.05..156.05 pt inside a line band of
+    // 84.00..156.05 pt. Snapping the line band bottom to 600 DPI gives 156.00 pt (1300 dots),
+    // clipping 0.05 pt off the bottom under `InlinePictureClip::LineBox`. With 2 twips (0.10 pt)
+    // space before, the line band bottom 156.10 pt snaps up to 156.12 pt (1301 dots) and leaves
+    // the picture unclipped.
+    let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    png.extend_from_slice(&20_u32.to_be_bytes());
+    png.extend_from_slice(&20_u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    let clip_y_bounds = |before_twips: u32, variant: &str| -> Option<(Length, Length)> {
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="{before_twips}" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><wp:inline><wp:extent cx="914400" cy="914400"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="p1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#
+        );
+        let bytes = crate::testing::docx(&body)
+            .relationship(crate::testing::DOCUMENT, "p1", "image", "media/p.png")
+            .part("word/media/p.png", png.clone())
+            .zip()
+            .unwrap();
+        let package =
+            f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+        let mut options = crate::Options::default();
+        options.configuration.printer.dots_per_inch = std::num::NonZeroU32::new(600);
+        options.overrides =
+            crate::profile::Overrides::default().with_quirk("InlinePictureClip", variant);
+        let list = crate::layout(
+            &package,
+            (&super::testing::Fake, &crate::ArtPictures::new()),
+            &options,
+        )
+        .unwrap()
+        .value;
+        list.pages()[0].items().iter().find_map(|item| match item {
+            Item::Group(group) if group.places == GroupPlaces::Page => {
+                let ys: Vec<Length> = group
+                    .clip
+                    .as_ref()?
+                    .commands
+                    .iter()
+                    .flat_map(f_office_paint::PathCommand::points)
+                    .map(|point| point.y)
+                    .collect();
+                Some((*ys.iter().min()?, *ys.iter().max()?))
+            }
+            _ => None,
+        })
+    };
+    let pt_hundredths = |h: i64| Length::from_units(h * 254);
+    assert_eq!(
+        clip_y_bounds(1, "LineBox"),
+        Some((pt_hundredths(8405), pt_hundredths(15600)))
+    );
+    assert_eq!(clip_y_bounds(1, "Unknown"), None);
+    assert_eq!(clip_y_bounds(2, "LineBox"), None);
+}
+
+#[test]
+fn clips_inline_pictures_to_paragraph_band_with_borders_and_to_cell_box_in_tables() {
+    use f_office_paint::{GroupPlaces, Item};
+
+    const PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        0, 20, 0, 0, 0, 20, 8, 2, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let pic = |cy_emu: u32| {
+        format!(
+            r#"<w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><wp:inline><wp:extent cx="914400" cy="{cy_emu}"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="p1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        )
+    };
+    let page_clip_ys = |body: &str| -> Vec<(Length, Length)> {
+        let xml = format!(
+            r#"{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#
+        );
+        let bytes = crate::testing::docx(&xml)
+            .relationship(crate::testing::DOCUMENT, "p1", "image", "media/p.png")
+            .part("word/media/p.png", PNG.to_vec())
+            .zip()
+            .unwrap();
+        let package =
+            f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+        let mut options = crate::Options::default();
+        options.configuration.printer.dots_per_inch = std::num::NonZeroU32::new(600);
+        options.overrides =
+            crate::profile::Overrides::default().with_quirk("InlinePictureClip", "LineBox");
+        let list = crate::layout(
+            &package,
+            (&super::testing::Fake, &crate::ArtPictures::new()),
+            &options,
+        )
+        .unwrap()
+        .value;
+        list.pages()[0]
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Item::Group(group) if group.places == GroupPlaces::Page => {
+                    let ys: Vec<Length> = group
+                        .clip
+                        .as_ref()?
+                        .commands
+                        .iter()
+                        .flat_map(f_office_paint::PathCommand::points)
+                        .map(|point| point.y)
+                        .collect();
+                    Some((*ys.iter().min()?, *ys.iter().max()?))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let pt_hundredths = |h: i64| Length::from_units(h * 254);
+
+    // 1. Multi-line exact-spaced body paragraph clips line 2's picture at paragraph top (72 pt),
+    // not line 2's top (92 pt).
+    let exact_cont = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="400" w:lineRule="exact"/></w:pPr>{}<w:r><w:br/></w:r>{}</w:p>"#,
+        pic(244 * 635),
+        pic(1440 * 635)
+    );
+    assert_eq!(
+        page_clip_ys(&exact_cont),
+        vec![(pt_hundredths(7200), pt_hundredths(10800))]
+    );
+
+    // 2. Top paragraph border space keeps an off-dot picture top (92.60 pt) unclipped.
+    let top_border = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="242" w:lineRule="exact"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p><w:p><w:pPr><w:pBdr><w:top w:val="single" w:sz="4" w:space="8" w:color="000000"/></w:pBdr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>{}</w:p>"#,
+        pic(1440 * 635)
+    );
+    assert_eq!(page_clip_ys(&top_border), Vec::new());
+
+    // 3. Multi-paragraph table cell does not clip para 1's off-dot bottom (144.05 pt) to 144.00 pt;
+    // only the cell box clip surrounds it.
+    let cell_body = format!(
+        concat!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="4320" w:type="dxa"/><w:tblLayout w:type="fixed"/>"#,
+            r#"<w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/>"#,
+            r#"<w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr>"#,
+            r#"<w:tblGrid><w:gridCol w:w="4320"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4320" w:type="dxa"/></w:tcPr>"#,
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>{}</w:p>"#,
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>Below</w:t></w:r></w:p>"#,
+            r#"</w:tc></w:tr></w:tbl>"#
+        ),
+        pic(1441 * 635)
+    );
+    let cell_clips = page_clip_ys(&cell_body);
+    assert_eq!(cell_clips.len(), 1);
+    assert!(cell_clips[0].1 > pt_hundredths(14500));
+
+    // 4. Centered / right-tabbed multi-line paragraphs (whose measurement pass calls
+    // `PageItems::cut` inside `emit_for_line`) keep line 0's band in the paragraph band.
+    let tabbed = format!(
+        r#"<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="8640"/></w:tabs><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>{}<w:r><w:tab/></w:r><w:r><w:tab/></w:r></w:p>"#,
+        pic(1440 * 635)
+    );
+    assert_eq!(page_clip_ys(&tabbed), Vec::new());
+}
+
+#[test]
+fn truncates_wp_extent_to_whole_twips_for_inline_and_anchor_placement() {
+    use f_office_paint::Item;
+    let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    png.extend_from_slice(&20_u32.to_be_bytes());
+    png.extend_from_slice(&20_u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    let pic = |cx: u32, cy: u32| {
+        format!(
+            r#"<w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><wp:inline><wp:extent cx="{cx}" cy="{cy}"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="p1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        )
+    };
+    let anchor = |cx: u32, cy: u32| {
+        format!(
+            r#"<w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="0" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH><wp:positionV relativeFrom="margin"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:wrapNone/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="p1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"#
+        )
+    };
+    // `cx = 1440 * 635 + 500` (1440.79 twips) truncates toward zero to 1440 twips (72 pt) for both
+    // inline advance (second picture starts at 72 + 72 = 144 pt) and right-aligned floating
+    // placement (540 - 72 = 468 pt), while preserving raw EMU aspect fitting in `Picture::read`.
+    let body = format!(
+        r#"<w:p>{}{}{}</w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+        pic(1440 * 635 + 500, 1440 * 635),
+        pic(1440 * 635, 1440 * 635),
+        anchor(1440 * 635 + 500, 1440 * 635 + 500),
+    );
+    let bytes = crate::testing::docx(&body)
+        .relationship(crate::testing::DOCUMENT, "p1", "image", "media/p.png")
+        .part("word/media/p.png", png)
+        .zip()
+        .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout(
+        &package,
+        (&super::testing::Fake, &crate::ArtPictures::new()),
+        &crate::Options::default(),
+    )
+    .unwrap()
+    .value;
+    let xs: Vec<Length> = list.pages()[0]
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Image(image) => Some(image.x),
+            _ => None,
+        })
+        .collect();
+    let pt = |n: i64| Length::from_units(n * 25_400);
+    assert_eq!(xs, vec![pt(72), pt(144), pt(468)]);
+}
+
+#[test]
+fn places_an_overfull_right_to_left_line_from_its_start_side_where_the_target_says_so() {
+    use f_office_paint::Item;
+    let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    png.extend_from_slice(&20_u32.to_be_bytes());
+    png.extend_from_slice(&20_u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    // A picture 488 pt wide in a paragraph of a Letter page with margins of 1 inch, whose line
+    // runs from 72 pt to 540 pt: 20 pt wider than the line.
+    let paragraph = |properties: &str| {
+        format!(
+            r#"<w:p><w:pPr>{properties}</w:pPr><w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><wp:inline><wp:extent cx="{cx}" cy="127000"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="p1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            cx = 488 * 12_700
+        )
+    };
+    let paragraphs = [
+        "<w:bidi/>",
+        r#"<w:bidi/><w:jc w:val="center"/>"#,
+        r#"<w:bidi/><w:jc w:val="right"/>"#,
+        r#"<w:bidi/><w:jc w:val="both"/>"#,
+        r#"<w:jc w:val="center"/>"#,
+    ];
+    let body = format!(
+        r#"{}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+        paragraphs.map(paragraph).concat()
+    );
+    let bytes = crate::testing::docx(&body)
+        .relationship(crate::testing::DOCUMENT, "p1", "image", "media/p.png")
+        .part("word/media/p.png", png)
+        .zip()
+        .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let pt = |n: i64| Length::from_units(n * 25_400);
+    for target in crate::Target::all() {
+        let lefts = |variant: &str| -> Vec<Length> {
+            let options = crate::Options {
+                configuration: crate::Configuration::of(target),
+                overrides: crate::profile::Overrides::default()
+                    .with_quirk("OverfullLineSide", variant),
+                ..crate::Options::default()
+            };
+            let list = crate::layout(
+                &package,
+                (&super::testing::Fake, &crate::ArtPictures::new()),
+                &options,
+            )
+            .unwrap()
+            .value;
+            list.pages()[0]
+                .items()
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Image(image) => Some(image.x),
+                    _ => None,
+                })
+                .collect()
+        };
+        // From the start side, each right-to-left picture ends at the line's right edge, 540
+        // pt, whatever the alignment; the left-to-right picture starts at the line's left edge.
+        assert_eq!(lefts("StartSide"), [pt(52), pt(52), pt(52), pt(52), pt(72)]);
+        // From the left edge, the pictures that are not centered start at the line's left
+        // edge; a centered line takes its place by the target's rules of centered lines.
+        let left_edge = lefts("LeftEdge");
+        assert_eq!(
+            [left_edge[0], left_edge[2], left_edge[3], left_edge[4]],
+            [pt(72); 4]
+        );
+    }
 }
 
 #[test]
@@ -2808,4 +3347,135 @@ fn zero_at_least_line_spacing_leaves_paragraph_off_document_grid() {
     assert_eq!(find(&zero_grid, 'B').2, find(&zero_plain, 'B').2);
     assert_eq!(find(&one_twip_grid, 'A').2, find(&single_grid, 'A').2);
     assert_eq!(find(&one_twip_grid, 'B').2, find(&single_grid, 'B').2);
+}
+
+fn grid_inline_object_next_y(cy_emu: i64, spacing: &str, text_prefix: &str, mode: u32) -> i64 {
+    use super::testing::{NORMAL, find, lay_out};
+    use crate::ns::{A, WP, WPS};
+    let rect = format!(
+        r#"<w:drawing><wp:inline xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="127000" cy="{cy_emu}"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"#
+    );
+    let body = format!(
+        concat!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" {spacing}/><w:rPr><w:sz w:val="48"/></w:rPr></w:pPr>"#,
+            r#"{text_prefix}<w:r><w:rPr><w:sz w:val="48"/></w:rPr>{rect}</w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="520" w:lineRule="exact"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:docGrid w:type="lines" w:linePitch="360"/></w:sectPr>"#,
+        ),
+        spacing = spacing,
+        text_prefix = text_prefix,
+        rect = rect,
+    );
+    let list = lay_out(&body, NORMAL, Some(mode));
+    find(&list, 'B').2
+}
+
+#[test]
+fn inline_object_alone_on_document_grid_steps_by_object_height() {
+    // 18 pt pitch with a 24 pt mark (single > 18 pt):
+    // 10 pt object alone takes 1 step (18 pt), whereas 19 pt object or text+object takes 2 steps (36 pt).
+    let single = r#"w:line="240" w:lineRule="auto""#;
+    let short_14 = grid_inline_object_next_y(127_000, single, "", 14);
+    let short_15 = grid_inline_object_next_y(127_000, single, "", 15);
+    let tall_14 = grid_inline_object_next_y(241_300, single, "", 14);
+    let with_text = grid_inline_object_next_y(
+        127_000,
+        single,
+        r#"<w:r><w:rPr><w:sz w:val="48"/></w:rPr><w:t>A</w:t></w:r>"#,
+        14,
+    );
+    assert_eq!(short_14, short_15);
+    // 18 pt difference on the 300 dpi (0.24 pt/dot) test device is 75 dots.
+    assert!(
+        (tall_14 - short_14 - 75).abs() <= 1,
+        "{tall_14} vs {short_14}"
+    );
+    assert_eq!(with_text, tall_14);
+}
+
+#[test]
+fn inline_object_alone_on_document_grid_handles_multiple_and_at_least() {
+    let single = r#"w:line="240" w:lineRule="auto""#;
+    let base = grid_inline_object_next_y(127_000, single, "", 14);
+    // 1.5x spacing on 18 pt pitch = 27 pt (+9 pt = ~37-38 dots above 18 pt).
+    let mult_15 = grid_inline_object_next_y(127_000, r#"w:line="360" w:lineRule="auto""#, "", 14);
+    assert!((mult_15 - base - 38).abs() <= 1, "{mult_15} vs {base}");
+    // atLeast 12 pt <= 18 pt stays at 1 step; atLeast 30 pt > 18 pt takes 30 pt (+12 pt = 50 dots).
+    let al_12 = grid_inline_object_next_y(127_000, r#"w:line="240" w:lineRule="atLeast""#, "", 14);
+    let al_30 = grid_inline_object_next_y(127_000, r#"w:line="600" w:lineRule="atLeast""#, "", 14);
+    assert_eq!(al_12, base);
+    assert!((al_30 - base - 50).abs() <= 1, "{al_30} vs {base}");
+}
+
+#[test]
+fn wmf_picture_clips_to_its_shown_box() {
+    let mut recs = Vec::new();
+    let push_rec = |buf: &mut Vec<u8>, fn_code: u16, params: &[i16]| {
+        let words = u32::try_from(3 + params.len()).unwrap();
+        buf.extend_from_slice(&words.to_le_bytes());
+        buf.extend_from_slice(&fn_code.to_le_bytes());
+        for p in params {
+            buf.extend_from_slice(&p.to_le_bytes());
+        }
+    };
+    push_rec(&mut recs, 0x020B, &[0, 0]);
+    push_rec(&mut recs, 0x020C, &[100, 100]);
+    push_rec(&mut recs, 0x041B, &[120, 120, -20, -20]);
+    push_rec(&mut recs, 0x0000, &[]);
+    let mut wmf = Vec::new();
+    let file_words = u32::try_from(9 + recs.len() / 2).unwrap();
+    wmf.extend_from_slice(&1u16.to_le_bytes());
+    wmf.extend_from_slice(&9u16.to_le_bytes());
+    wmf.extend_from_slice(&0x0300u16.to_le_bytes());
+    wmf.extend_from_slice(&file_words.to_le_bytes());
+    wmf.extend_from_slice(&0u16.to_le_bytes());
+    wmf.extend_from_slice(&7u32.to_le_bytes());
+    wmf.extend_from_slice(&0u16.to_le_bytes());
+    wmf.extend_from_slice(&recs);
+
+    let cx = 100 * 12_700;
+    let body = format!(
+        concat!(
+            r#"<w:p><w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+            r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" "#,
+            r#"xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+            r#"<wp:inline><wp:extent cx="{cx}" cy="{cx}"/><a:graphic><a:graphicData>"#,
+            r#"<pic:pic><pic:blipFill><a:blip r:embed="p1"/></pic:blipFill></pic:pic>"#,
+            r#"</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+        ),
+        cx = cx,
+    );
+    let bytes = crate::testing::docx(&body)
+        .relationship(crate::testing::DOCUMENT, "p1", "image", "media/p.wmf")
+        .part("word/media/p.wmf", wmf)
+        .zip()
+        .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout(
+        &package,
+        (&super::testing::Fake, &crate::ArtPictures::new()),
+        &crate::Options::default(),
+    )
+    .unwrap()
+    .value;
+    let group = list.pages()[0]
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            f_office_paint::Item::Group(group) => Some(group),
+            _ => None,
+        })
+        .expect("WMF picture emits a display-list group");
+    let clip = group
+        .clip
+        .as_ref()
+        .expect("WMF picture group clips to the picture's shown box");
+    let expected = f_office_paint::GroupClip::rect(
+        Length::from_points(72).unwrap(),
+        Length::from_points(72).unwrap(),
+        Length::from_points(100).unwrap(),
+        Length::from_points(100).unwrap(),
+    );
+    assert_eq!(clip, &expected);
 }

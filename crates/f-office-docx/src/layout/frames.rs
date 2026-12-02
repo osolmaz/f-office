@@ -310,6 +310,7 @@ impl Layout<'_> {
                 narrowest,
                 start_past: StartPastWrap::Whole,
                 table: false,
+                anchor_order: None,
             }),
             FrameWrap::NotBeside => self.bands.push(super::Band {
                 top: top - v_space,

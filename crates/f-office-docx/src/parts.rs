@@ -51,6 +51,8 @@ pub(crate) enum Role {
     Story,
     /// The package's custom properties.
     CustomProperties,
+    /// The package's extended properties, which name the application that saved it.
+    ExtendedProperties,
 }
 
 /// What a part that does not read does to the document.
@@ -77,7 +79,8 @@ impl Role {
             | Self::Notes
             | Self::Comments
             | Self::Story
-            | Self::CustomProperties => WhenBad::Skipped,
+            | Self::CustomProperties
+            | Self::ExtendedProperties => WhenBad::Skipped,
         }
     }
 }
@@ -239,6 +242,7 @@ pub(crate) fn read_with<T>(
         .with_border_styles(reading.settings.border_styles())
         .with_turned_pictures(reading.settings.turned_pictures())
         .with_saved_date_picture(reading.settings.saved_date_picture())
+        .with_missing_chart_flags(reading.settings.missing_chart_flags())
         .with_note_ids(reading.notes.as_ref())
         .with_scheme(reading.colors)
         .with_small_frac(reading.small_frac)

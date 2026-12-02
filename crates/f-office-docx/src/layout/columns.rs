@@ -297,6 +297,101 @@ impl Layout<'_> {
             .collect()
     }
 
+    /// The snapped midpoints of the gutters between `column` and its physical left and right
+    /// neighbors among `filled`, or `None` on sides with no populated neighbor.
+    fn column_gutter_bounds(
+        &self,
+        filled: &[(Length, Length)],
+        column: usize,
+    ) -> (Option<Length>, Option<Length>) {
+        let Some(&(cur_left, cur_width)) = filled.get(column) else {
+            return (None, None);
+        };
+        let cur_right = cur_left + cur_width;
+        let left_neighbor = filled
+            .iter()
+            .map(|&(l, w)| l + w)
+            .filter(|&right| right <= cur_left)
+            .max();
+        let right_neighbor = filled
+            .iter()
+            .map(|&(l, _)| l)
+            .filter(|&left| left >= cur_right)
+            .min();
+        let midpoint = |a: Length, b: Length| self.device.snap((a + b).div_toward_zero(2));
+        (
+            left_neighbor.map(|right| midpoint(right, cur_left)),
+            right_neighbor.map(|left| midpoint(cur_right, left)),
+        )
+    }
+
+    /// Clips recorded inline pictures of the current paragraph to the paragraph's vertical band on
+    /// this page and column, and forwards multi-column body pictures for deferred gutter clipping.
+    pub(super) fn flush_paragraph_pictures(&mut self) {
+        let (band, pending) = self.items.take_paragraph_pictures();
+        let Some((band_top, band_bottom)) = band else {
+            return;
+        };
+        for clip in pending {
+            let raw = super::metafile::PictureCut::Line {
+                top: band_top,
+                bottom: band_bottom,
+                left: None,
+                right: None,
+            };
+            let cut = match clip.dot_shift {
+                Some(shift) => raw.moved(shift),
+                None => raw.snapped(&self.device),
+            };
+            for at in clip.entries.clone() {
+                if let Some(item) = self.items.item_mut(at) {
+                    super::metafile::clip_item_to(item, clip.bounds, cut);
+                }
+            }
+            if let Some(column) = clip.column {
+                self.items
+                    .push_column_picture(super::page_items::ColumnPictureClip {
+                        entries: clip.entries,
+                        column,
+                        bounds: clip.bounds,
+                        cut_down: cut.down(),
+                    });
+            }
+        }
+    }
+
+    /// Clips recorded multi-column DrawingML inline pictures horizontally at the snapped midpoints
+    /// of neighboring columns that hold content in this multi-column block (`0..=column_index`).
+    pub(super) fn clip_column_pictures(&mut self) {
+        self.flush_paragraph_pictures();
+        let pending = self.items.take_column_pictures();
+        if pending.is_empty() || self.story.is_some() || self.columns.len() < 2 {
+            return;
+        }
+        let filled = self
+            .columns
+            .get(..=self.column_index)
+            .unwrap_or(&self.columns)
+            .to_vec();
+        if filled.len() < 2 {
+            return;
+        }
+        for clip in pending {
+            let (left, right) = self.column_gutter_bounds(&filled, clip.column);
+            let cut = super::metafile::PictureCut::Line {
+                top: clip.cut_down.0,
+                bottom: clip.cut_down.1,
+                left,
+                right,
+            };
+            for at in clip.entries {
+                if let Some(item) = self.items.item_mut(at) {
+                    super::metafile::clip_item_to(item, clip.bounds, cut);
+                }
+            }
+        }
+    }
+
     /// Marks the column top as placed at the current vertical position if a continuous
     /// multi-column section is still waiting for the preceding section's trailing space after.
     pub(super) fn place_column_top(&mut self) {
@@ -322,6 +417,8 @@ impl Layout<'_> {
 
     /// Continues at the top of the next column, or on the next page after the last column.
     pub(super) fn next_column(&mut self) {
+        self.flush_paragraph_pictures();
+        self.close_frame_part();
         self.end_column();
         if let Some(&(left, width)) = self.columns.get(self.column_index + 1) {
             self.place_column_notes();
@@ -747,7 +844,6 @@ impl Layout<'_> {
             // The line that sets them clears them once drawn (`line`, `emit_with`), so they hold
             // nothing between lines.
             centered_middle: _,
-            line_band: _,
             east_asian_axis: _,
             aligned_parts: _,
             // The line that fills it takes it once drawn (`emit_with`), so it holds nothing
@@ -758,6 +854,7 @@ impl Layout<'_> {
             held_borders: _,
             new_page_space: _,
             text_part: _,
+            text_piece_length: _,
             // A paragraph leaves them empty when it ends (`go_on_beside` after its last line,
             // and the end of `paragraph`), so they hold nothing between the blocks and rows
             // where the marks are taken.
@@ -768,6 +865,10 @@ impl Layout<'_> {
             // (`paragraph`), so it holds nothing between the blocks and rows where the marks
             // are taken.
             drawings_under_fill: _,
+            // Each paragraph with a part frame opens it as its lines start and closes it when
+            // it ends (`paragraph`), so it holds nothing between the blocks and rows where the
+            // marks are taken.
+            open_frame: _,
             // Only `Self::balanced_blocks` sets it, around the first layout of a section, and
             // takes it back before any trial.
             page_marks: _,
@@ -918,6 +1019,7 @@ impl Layout<'_> {
         // mark: the fills come out first, the last first.
         self.items.take_back_region_fills(*region_fills);
         self.items.cut(*items);
+        self.items.clear_paragraph_pictures();
         self.items.truncate_clips(*clips);
         self.output.placed.truncate(*lines);
         self.numbering.clone_from(numbering);

@@ -7,7 +7,8 @@
 //! ([`Keys`]). A legend at the right has one entry in each
 //! row; a legend at the bottom or the top has its entries in one row, spaced by the room that
 //! their names and key areas count for, up to a cap of the frame's width. A legend with a manual
-//! layout stands in its box, in one row or one column, and leaves the plot area where it is
+//! layout stands in its box, in one row, in a grid, or in one column with its names broken into
+//! lines when the box is narrower than its widest entry, and leaves the plot area where it is
 //! without the layout.
 
 use f_office_drawingml::color::{DrawColor, on_white};
@@ -19,6 +20,7 @@ use f_office_units::{Edges, Length};
 
 use super::bars::{legend_order, reverses_line_legend};
 use super::labels::ChartText;
+use super::legend_wraps::{shown_rows, wraps};
 use super::{
     Across, LabelLines, ValueAxis, layout_edges, legend_props, line_commands, line_width,
     marker_items, marker_size, path,
@@ -27,12 +29,14 @@ use crate::chart::{ChartGroup, Columns, LegendBox, LegendPlace, LineLook, Marker
 use crate::layout::Layout;
 use crate::params::{
     CHART_LEGEND_AREA_TITLE, CHART_LEGEND_BOX_COLUMN_KEY, CHART_LEGEND_BOX_ENTRY,
-    CHART_LEGEND_BOX_ROW_KEY, CHART_LEGEND_ENTRY_FACTOR, CHART_LEGEND_ENTRY_SIDES,
-    CHART_LEGEND_KEY, CHART_LEGEND_LEFT_START, CHART_LEGEND_MULTI_ROW_TRIM,
-    CHART_LEGEND_NAME_INSET, CHART_LEGEND_ROW_CAP, CHART_LEGEND_ROW_INSET, CHART_LEGEND_ROW_LEAD,
-    CHART_LEGEND_ROW_LINES, CHART_LEGEND_ROW_PAD, CHART_LEGEND_SIDE_START, CHART_LINE_KEY_AREA,
-    CHART_LINE_KEY_DASHED_AREA, CHART_LINE_KEY_MARKER_SHARE, CHART_LINE_KEY_STROKE,
-    CHART_LINES_LEGEND_ROOM, CHART_LINES_SIDE_LEGEND, CHART_STYLE_LINE_STYLES,
+    CHART_LEGEND_BOX_GRID_MARGIN, CHART_LEGEND_BOX_GRID_ROOM, CHART_LEGEND_BOX_ROW_KEY,
+    CHART_LEGEND_BOX_ROW_LOW, CHART_LEGEND_BOX_WRAP_COUNT, CHART_LEGEND_ENTRY_FACTOR,
+    CHART_LEGEND_ENTRY_SIDES, CHART_LEGEND_KEY, CHART_LEGEND_LEFT_START,
+    CHART_LEGEND_MULTI_ROW_TRIM, CHART_LEGEND_NAME_INSET, CHART_LEGEND_ROW_CAP,
+    CHART_LEGEND_ROW_INSET, CHART_LEGEND_ROW_LEAD, CHART_LEGEND_ROW_LINES, CHART_LEGEND_ROW_PAD,
+    CHART_LEGEND_SIDE_START, CHART_LINE_KEY_AREA, CHART_LINE_KEY_DASHED_AREA,
+    CHART_LINE_KEY_MARKER_SHARE, CHART_LINE_KEY_STROKE, CHART_LINES_LEGEND_ROOM,
+    CHART_LINES_SIDE_LEGEND, CHART_STYLE_LINE_STYLES,
 };
 
 /// The kind of the keys of a chart's legend, which decides the area of each entry's key.
@@ -151,8 +155,10 @@ impl Layout<'_> {
     /// legend at the left without a manual layout, one in another font than the labels', one
     /// with entries of its own ([`crate::chart::LegendText::own_entries`]), a series without a
     /// name, a row that goes on more than one line ([`row_keys`]), rows taller than the
-    /// legend's area, a manual layout in another mode than the edge mode, or entries that its box
-    /// does not hold in one row or one column ([`boxed_keys`]). The legend's
+    /// legend's area, or a manual layout in another mode than the edge mode. A box shows the
+    /// first rows of its entries that its height holds ([`boxed_keys`]). A box narrower than the widest entry
+    /// ([`wraps`]) takes one column with the names broken into lines ([`Self::wrapped_legend`]).
+    /// The legend's
     /// lines are those of its face ([`Self::legend_lines`]). A square key has a side of
     /// [`CHART_LEGEND_KEY`] of the legend's line, and the places of the entries are the left
     /// edges and middles of such squares; a line key stands in its area there ([`Keys`]). Each
@@ -177,12 +183,13 @@ impl Layout<'_> {
             LegendBox::Automatic => {
                 self.automatic_keys(chart, (place, &names), (kind, side, lines), (plot, frame))?
             }
-            LegendBox::Manual(layout) => boxed_keys(
-                &names,
-                place,
-                (kind, side, lines),
-                layout_edges(frame, layout)?,
-            )?,
+            LegendBox::Manual(layout) => {
+                let edges = layout_edges(frame, layout)?;
+                if wraps(&names, (kind, side), edges) {
+                    return self.wrapped_legend(chart, place, (kind, side, lines), edges);
+                }
+                boxed_keys(&names, place, (kind, side, lines), edges)?
+            }
             LegendBox::Other => return None,
         };
         self.legend_items(chart, names, &keys, (kind, side, lines))
@@ -237,12 +244,19 @@ impl Layout<'_> {
     }
 
     /// The name of each entry ([`legend_entries`]), shaped in the legend's face at the labels'
-    /// size, or `None` when one has no name.
+    /// size, or `None` when one has no name. A category's empty name (a blank point of the
+    /// names, or a category beyond their count) gives a name without glyphs, whose entry shows
+    /// its key alone.
     fn legend_names(&mut self, chart: &Columns) -> Option<Vec<ChartText>> {
         let props = legend_props(chart);
+        let categories = category_legend_fills(chart).is_some();
         legend_entries(chart)
             .into_iter()
-            .map(|(name, _)| self.chart_text(&props, name?))
+            .map(|(name, _)| match name? {
+                // A category without a name lists its key alone.
+                "" if categories => self.chart_text(&props, "0").map(ChartText::without_glyphs),
+                name => self.chart_text(&props, name),
+            })
             .collect()
     }
 
@@ -284,7 +298,9 @@ impl Layout<'_> {
                 (kind, side, lines.size),
                 &mut items,
             )?;
-            items.push(name.item(left + lead, middle + down, color)?);
+            if !name.is_empty() {
+                items.push(name.item(left + lead, middle + down, color)?);
+            }
         }
         Some(items)
     }
@@ -504,7 +520,7 @@ fn line_key_entry(chart: &Columns, index: usize) -> Option<KeyEntry<'_>> {
 }
 
 /// A filled rectangle or gradient legend key of `(width, height)` at `(x, y)`.
-fn filled_key_item(
+pub(super) fn filled_key_item(
     fill: KeyFill<'_>,
     (x, y): (Length, Length),
     (width, height): (Length, Length),
@@ -572,6 +588,24 @@ impl<'a> KeyFill<'a> {
             SeriesFill::BarPoints { base, .. } => {
                 Some(base.as_ref().map_or(Self::None, Self::Color))
             }
+        }
+    }
+
+    /// The key paint of the point of category `category` of a series of the fill `fill`, as its
+    /// bar paints it: its own color, or the series' color or gradient, or no swatch where the
+    /// bar has no fill. `None` when the series holds no fill for the point.
+    pub(super) fn of_point(fill: &'a SeriesFill, category: usize) -> Option<Self> {
+        match fill {
+            SeriesFill::Color(color) => Some(Self::Color(color)),
+            SeriesFill::Gradient(gradient) => Some(Self::Gradient(gradient)),
+            SeriesFill::None => Some(Self::None),
+            SeriesFill::Points(colors) => colors.get(category).map(Self::Color),
+            SeriesFill::BarPoints { points, .. } => Some(
+                points
+                    .get(category)?
+                    .as_ref()
+                    .map_or(Self::None, Self::Color),
+            ),
         }
     }
 }
@@ -658,11 +692,10 @@ pub(super) fn row_step(lines: LabelLines) -> Option<Length> {
 
 /// The left edge and the middle of each key of a legend at `place` whose names are `names`, in
 /// the box `edges` of its manual layout. Each entry counts its drawn width (from its key to its
-/// name's end, [`Keys::lead`]) and [`CHART_LEGEND_BOX_ENTRY`]. When the counted widths fit in the box, the entries take one
-/// row ([`boxed_row`]); else, when two counted widths of the widest entry do not fit, one
-/// column ([`boxed_column`]). `None` for entries that need more columns, whose places these
-/// rules do not know, and for rows lower than the step of a legend at the right
-/// ([`row_step`]), where the application may leave entries out.
+/// name's end, [`Keys::lead`]) and [`CHART_LEGEND_BOX_ENTRY`]. When the counted widths fit in
+/// the box, the entries take one row ([`boxed_row`]); else they take a legend grid of one or
+/// more columns, of which the legend shows the most first rows that the box's height holds
+/// ([`boxed_grid`]).
 fn boxed_keys(
     names: &[ChartText],
     place: LegendPlace,
@@ -673,14 +706,18 @@ fn boxed_keys(
         .iter()
         .map(|name| kind.lead(side) + name.width())
         .collect();
-    let counted = drawn.iter().fold(Length::ZERO, |sum, &width| {
-        sum + width + CHART_LEGEND_BOX_ENTRY
-    });
-    let step = row_step(lines)?;
-    if counted <= edges.right - edges.left {
-        return boxed_row((&drawn, side), edges, counted, step);
+    if counted_width(&drawn) <= edges.right - edges.left {
+        return boxed_row((&drawn, side, lines), edges);
     }
-    boxed_column((&drawn, side), place, edges, step)
+    boxed_grid((&drawn, side, lines), place, edges)
+}
+
+/// What the entries whose drawn widths are `drawn` count in one row of a box: each its drawn
+/// width and [`CHART_LEGEND_BOX_ENTRY`].
+fn counted_width(drawn: &[Length]) -> Length {
+    drawn.iter().fold(Length::ZERO, |sum, &width| {
+        sum + width + CHART_LEGEND_BOX_ENTRY
+    })
 }
 
 /// A quarter of a key's side `side`.
@@ -688,23 +725,24 @@ fn quarter(side: Length) -> Length {
     side.div_toward_zero(2).div_toward_zero(2)
 }
 
-/// The keys of entries whose drawn widths are `drawn` and whose counted widths add up to
-/// `counted`, in one row in the box `edges`: the space that the counted widths leave in the
-/// box stands in equal parts before, between and after them, each key stands a quarter of its
-/// side and [`CHART_LEGEND_BOX_ROW_KEY`] into its counted width, and the keys' middle is the
-/// box's middle. `None` when the box is lower than `step`.
+/// The keys of entries whose drawn widths are `drawn` and whose legend's lines are `lines`, in
+/// one row in the box `edges`: the space that their counted widths ([`counted_width`]) leave in
+/// the box stands in equal parts before, between and after them, and each key stands a quarter
+/// of its side and [`CHART_LEGEND_BOX_ROW_KEY`] into its counted width. The keys' middle is the
+/// box's middle, or in a box lower than one row counts ([`CHART_LEGEND_BOX_WRAP_COUNT`] of the
+/// legend's win line), as in a box [`CHART_LEGEND_BOX_ROW_LOW`] of that line high from the box's
+/// top.
 fn boxed_row(
-    (drawn, side): (&[Length], Length),
+    (drawn, side, lines): (&[Length], Length, LabelLines),
     edges: Edges<Length>,
-    counted: Length,
-    step: Length,
 ) -> Option<Vec<(Length, Length)>> {
-    let height = edges.bottom - edges.top;
-    if height < step {
-        return None;
+    let (share, whole) = CHART_LEGEND_BOX_WRAP_COUNT;
+    let mut height = edges.bottom - edges.top;
+    if height < lines.line.checked_mul(share)?.div_toward_zero(whole) {
+        height = lines.of_line(CHART_LEGEND_BOX_ROW_LOW)?;
     }
     let count = i64::try_from(drawn.len()).ok()?;
-    let space = (edges.right - edges.left - counted).div_toward_zero(count + 1);
+    let space = (edges.right - edges.left - counted_width(drawn)).div_toward_zero(count + 1);
     let middle = edges.top + height.div_toward_zero(2);
     let mut left = edges.left + space;
     let mut keys = Vec::with_capacity(drawn.len());
@@ -715,38 +753,97 @@ fn boxed_row(
     Some(keys)
 }
 
-/// The keys of entries whose drawn widths are `drawn` and whose keys' side is `side` in one
-/// column in the box `edges` of a legend at `place`: each entry's row is an equal part of the
-/// box's height, with its key's middle at the row's middle. At the top or the bottom, the widest
-/// counted width ([`CHART_LEGEND_BOX_ENTRY`]) less half a key's side is centered in the box and
-/// the keys stand [`CHART_LEGEND_BOX_ROW_KEY`] into it, as in one row; at the left or the
-/// right, the widest drawn width less half a key's side is centered and the keys stand
-/// [`CHART_LEGEND_BOX_COLUMN_KEY`] from its left edge. `None`
-/// when two counted widths of the widest entry fit in the box, where the entries take more
-/// columns, when the widest entry is wider than the box, or when a row is lower than `step`.
-fn boxed_column(
-    (drawn, side): (&[Length], Length),
+/// The keys of entries whose drawn widths are `drawn`, whose keys' side is `side` and whose
+/// lines are `lines` in the legend grid of the box `edges` of a legend at `place`. The grid's
+/// rows are the entries over the most columns that fit ([`grid_columns`]), rounded up, and its
+/// columns the entries over the rows, rounded up; the entries fill it row by row. The legend
+/// shows the most first rows that the box's height holds, and at least one ([`shown_rows`]),
+/// and leaves out the entries of the other rows. The shown entries take one row when they fit
+/// in the box ([`boxed_row`]). Else each column is an equal part of the box's width
+/// ([`column_left`]) and each shown row an equal part of its height, with its key's middle at
+/// the row's middle. `None` when the widest entry is wider than the box.
+fn boxed_grid(
+    (drawn, side, lines): (&[Length], Length, LabelLines),
     place: LegendPlace,
     edges: Edges<Length>,
-    step: Length,
 ) -> Option<Vec<(Length, Length)>> {
     let width = edges.right - edges.left;
     let widest = drawn.iter().copied().max()?;
-    let column = widest + CHART_LEGEND_BOX_ENTRY;
-    let count = i64::try_from(drawn.len()).ok()?;
-    let row = (edges.bottom - edges.top).div_toward_zero(count);
-    if column.checked_mul(2)? <= width || widest > width || row < step {
+    if widest > width {
         return None;
     }
+    let most = grid_columns(width, widest, side)?.min(drawn.len());
+    let rows = drawn.len().div_ceil(most);
+    let columns = drawn.len().div_ceil(rows);
+    let height = edges.bottom - edges.top;
+    let shown = shown_rows(rows, 1, lines, height)?;
+    let entries = drawn.get(..drawn.len().min(shown.saturating_mul(columns)))?;
+    if counted_width(entries) <= width {
+        return boxed_row((entries, side, lines), edges);
+    }
+    let row = height.div_toward_zero(i64::try_from(shown).ok()?);
+    let (left, column) = column_left(place, edges, (columns, widest, side))?;
+    let middle = edges.top + row.div_toward_zero(2);
+    (0..entries.len())
+        .map(|index| {
+            let across = i64::try_from(index % columns).ok()?;
+            let down = i64::try_from(index / columns).ok()?;
+            Some((
+                left + column.checked_mul(across)?,
+                middle + row.checked_mul(down)?,
+            ))
+        })
+        .collect()
+}
+
+/// The left edge of the keys of the first column of a legend grid of `columns` columns in the box
+/// `edges` of a legend at `place`, whose widest entry's drawn width is `widest` and whose keys'
+/// side is `side`, and the width of each column. Each column is an equal part of the box's
+/// width, but never less than the widest drawn width, [`CHART_LEGEND_BOX_GRID_ROOM`] and half a
+/// key's side; the keys stand in it as [`centered_key`] says.
+pub(super) fn column_left(
+    place: LegendPlace,
+    edges: Edges<Length>,
+    (columns, widest, side): (usize, Length, Length),
+) -> Option<(Length, Length)> {
+    let column = (edges.right - edges.left)
+        .div_toward_zero(i64::try_from(columns).ok()?)
+        .max(widest + CHART_LEGEND_BOX_GRID_ROOM + side.div_toward_zero(2));
+    Some((
+        edges.left + centered_key(place, column, (widest, side)),
+        column,
+    ))
+}
+
+/// How far right of a column's left edge, in a column `column` wide of a legend at `place`, the
+/// keys stand, when the widest entry's drawn width is `widest` and the keys' side is `side`. At
+/// the top or the bottom, the widest counted width ([`CHART_LEGEND_BOX_ENTRY`]) less half a key's
+/// side is centered in the column and the keys stand [`CHART_LEGEND_BOX_ROW_KEY`] into it, as in
+/// one row; at the left or the right, the widest drawn width less half a key's side is centered
+/// and the keys stand [`CHART_LEGEND_BOX_COLUMN_KEY`] from its left edge.
+pub(super) fn centered_key(
+    place: LegendPlace,
+    column: Length,
+    (widest, side): (Length, Length),
+) -> Length {
     let (centered, key) = match place {
-        LegendPlace::Top | LegendPlace::Bottom => (column, CHART_LEGEND_BOX_ROW_KEY),
+        LegendPlace::Top | LegendPlace::Bottom => {
+            (widest + CHART_LEGEND_BOX_ENTRY, CHART_LEGEND_BOX_ROW_KEY)
+        }
         LegendPlace::Left | LegendPlace::Right => (widest, CHART_LEGEND_BOX_COLUMN_KEY),
     };
-    let left = edges.left + (width - centered + side.div_toward_zero(2)).div_toward_zero(2) + key;
-    let middle = edges.top + row.div_toward_zero(2);
-    (0..count)
-        .map(|index| Some((left, middle + row.checked_mul(index)?)))
-        .collect()
+    (column - centered + side.div_toward_zero(2)).div_toward_zero(2) + key
+}
+
+/// The most columns, at least one, that a legend grid in a box of `width` can take when its
+/// widest entry's drawn width is `widest` and its keys' side is `side`: each column counts the
+/// widest drawn width, [`CHART_LEGEND_BOX_GRID_ROOM`] and half a key's side, and the box keeps
+/// [`CHART_LEGEND_BOX_GRID_MARGIN`] beyond the columns.
+pub(super) fn grid_columns(width: Length, widest: Length, side: Length) -> Option<usize> {
+    let each = widest + CHART_LEGEND_BOX_GRID_ROOM + side.div_toward_zero(2);
+    let room = width - CHART_LEGEND_BOX_GRID_MARGIN;
+    let fit = room.units().checked_div(each.units())?;
+    Some(usize::try_from(fit).unwrap_or(0).max(1))
 }
 
 /// The gap from a key of `side` to its name: half the side less [`CHART_LEGEND_NAME_INSET`].

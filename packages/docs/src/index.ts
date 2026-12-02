@@ -34,6 +34,7 @@ export type {
   LoadedDocumentInfo,
   MissingGlyphGroup,
   Omission,
+  OmissionDetail,
   OpenProgress,
   OpenProgressStage,
   PageRect,

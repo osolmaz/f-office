@@ -635,7 +635,7 @@ fn read_inline(reader: &mut PartReader, drawing: NodeId) -> Option<Content> {
     let doc = reader.doc;
     let inline = doc.child(drawing, WP, "inline")?;
     let (
-        [cx, cy],
+        [raw_width, raw_height],
         Edges {
             left,
             top,
@@ -643,6 +643,13 @@ fn read_inline(reader: &mut PartReader, drawing: NodeId) -> Option<Content> {
             bottom,
         },
     ) = crate::floating::extents(reader, inline);
+    // Word truncates `wp:extent` toward zero to whole twips for layout room and drawn shapes,
+    // while keeping the raw EMU aspect ratio when fitting a picture inside whole twips.
+    let twip = Length::UNITS_PER_TWIP;
+    let (cx, cy) = (
+        raw_width.toward_zero_whole(twip),
+        raw_height.toward_zero_whole(twip),
+    );
     let rotation = crate::picture::rotation(doc, inline);
     let (box_width, box_height) = reader.turned_pictures().turned_box((cx, cy), rotation);
     // Each value reads within `f_office_drawingml::COORDINATE_LIMIT`; the sums are taken as
@@ -652,7 +659,7 @@ fn read_inline(reader: &mut PartReader, drawing: NodeId) -> Option<Content> {
     // The picture lies inside the effect extent, its frame centred in the box.
     let frame_left = left + (box_width - cx).div_round(2);
     let frame_top = top + (box_height - cy).div_round(2);
-    let picture = Edges::placed(frame_left, frame_top, cx, cy)
+    let picture = Edges::placed(frame_left, frame_top, raw_width, raw_height)
         .and_then(|frame| Picture::read(reader, inline, frame));
     // A shape takes the same room, and shows its look and its text box in its box.
     let shape = picture

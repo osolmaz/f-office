@@ -132,6 +132,7 @@ fn finds_the_families_that_draw_a_family_in_its_place() {
         ("Aptos", Some("Intos CF")),
         ("Courier New", Some("Curunír CF")),
         ("arial narrow", Some("Arimo Narrow CF")),
+        ("arial black", Some("Arimo Black CF")),
         ("Book Antiqua", Some("P052")),
         ("Bookman Old Style", Some("URW Bookman")),
         ("Segoe UI", Some("Sindar CF")),
@@ -1525,12 +1526,13 @@ fn lays_out_a_missing_symbol_font_with_its_stand_in_and_draws_it_with_its_drawin
 
 /// Office families with the open font of the build that carries the layout of each, and the
 /// PostScript name of Word's regular file of the family.
-const OPEN_FONTS_OF_FAMILIES: [(&str, &str, &str); 9] = [
+const OPEN_FONTS_OF_FAMILIES: [(&str, &str, &str); 10] = [
     ("Cambria", "Caladea CF", "Cambria"),
     ("Cambria Math", "Caladea Math CF", "CambriaMath"),
     ("Aptos", "Intos CF", "Aptos"),
     ("Aptos Display", "Intos Display CF", "AptosDisplay"),
     ("Arial Narrow", "Arimo Narrow CF", "ArialNarrow"),
+    ("Arial Black", "Arimo Black CF", "Arial-Black"),
     ("Courier New", "Curunír CF", "CourierNewPSMT"),
     ("Georgia", "Gelasio CF", "Georgia"),
     ("Segoe UI", "Sindar CF", "SegoeUI"),
@@ -1820,4 +1822,252 @@ fn resolves_wave_1_east_asian_stand_ins_from_compatifont_known() {
             "{target}"
         );
     }
+}
+
+fn ensure_described(db: &mut FontDb, open: (&str, &str), target: (&str, &str)) {
+    if db.query(&FamilyName::new(open.0), false, false).is_none() {
+        add_described(db, open, target);
+    }
+}
+
+#[test]
+fn reports_exact_layout_for_explicit_and_generic_face_names() {
+    let (mut db, _) = open_fonts();
+    ensure_described(&mut db, ("Arimo CF", "7.06.1"), ("Arial", "7.06"));
+    let profile = Profile::of(crate::Target::default()).unwrap();
+    let choice = FontChoice::of(&db, &profile);
+
+    // Explicit face name ("Arial Bold") and generic face names ("Cambria Bold", "Georgia Bold",
+    // "Aptos Bold") resolve to their Compatifont stand-in and report Exact/Metrics layout.
+    for (asked, expected_open, expect_bold, expected_layout) in [
+        ("Arial Bold", "Arimo CF", false, SubstituteLayout::Exact),
+        (
+            "Cambria Bold",
+            "Caladea CF",
+            true,
+            SubstituteLayout::Metrics,
+        ),
+        (
+            "Georgia Bold",
+            "Gelasio CF",
+            true,
+            SubstituteLayout::Metrics,
+        ),
+        ("Aptos Bold", "Intos CF", true, SubstituteLayout::Metrics),
+    ] {
+        let name = FamilyName::new(asked);
+        let chosen = choice.substitute(&name, false, false).expect(asked);
+        assert_eq!(
+            family_of(&db, chosen.font).as_deref(),
+            Some(expected_open),
+            "{asked}"
+        );
+        assert!(
+            !expect_bold || db.info(chosen.font).unwrap().bold(),
+            "{asked} should pick the bold face"
+        );
+        assert_eq!(
+            choice.substitute_layout(&name, chosen.font),
+            expected_layout,
+            "{asked}"
+        );
+    }
+}
+
+#[test]
+fn reports_stand_in_and_substitute_hints_for_face_names_symbols_and_pan_unicode() {
+    let db = FontDb::new();
+    let profile = Profile::of(crate::Target::default()).unwrap();
+    let choice = FontChoice::of(&db, &profile);
+
+    // tried_stand_ins guides on-demand loaders to Noto Symbols CF for symbol fonts and to
+    // the base family for full face names.
+    for (asked, expected) in [
+        ("Symbol", "Noto Symbols CF"),
+        ("Wingdings", "Noto Symbols CF"),
+        ("Arial Bold", "Arial"),
+        ("Calibri Bold", "Calibri"),
+    ] {
+        assert_eq!(
+            choice.tried_stand_ins(&FamilyName::new(asked)),
+            vec![FamilyName::new(expected)],
+            "{asked}"
+        );
+    }
+    assert_eq!(
+        choice.family_substitute_name(&FamilyName::from_static("Arial Unicode MS")),
+        Some(FamilyName::from_static("Arial"))
+    );
+}
+
+#[test]
+fn six_font_document_matches_expected_substitutions_and_layouts() {
+    use std::collections::BTreeMap;
+
+    use crate::testing::{WordParts as _, docx};
+    use crate::{Options, Warning};
+
+    let (mut db, _) = open_fonts();
+    ensure_described(&mut db, ("Arimo CF", "7.06.1"), ("Arial", "7.06"));
+    ensure_described(&mut db, ("Tinos CF", "7.12.1"), ("Times New Roman", "7.12"));
+    // Also add Noto Sans JP CF (for Yu Gothic): Arial Unicode MS with w:charset="80" (Shift JIS)
+    // renders Latin in Yu Gothic on Word for Windows, whereas w:charset="00" (ANSI) falls through
+    // to word_uses = "Arial" (Arimo CF).
+    ensure_described(
+        &mut db,
+        ("Noto Sans JP CF", "1.00.1"),
+        ("Yu Gothic", "1.90"),
+    );
+
+    let font_table = concat!(
+        r#"<w:font w:name="Arial Unicode MS">"#,
+        r#"<w:charset w:val="80"/>"#,
+        r#"<w:sig w:usb0="E0002EFF" w:usb1="C000785B" w:usb2="00000009" w:usb3="00000000" w:csb0="003F01FF" w:csb1="00000000"/>"#,
+        r#"</w:font>"#,
+        r#"<w:font w:name="Helvetica"><w:altName w:val="Arial"/><w:charset w:val="00"/></w:font>"#,
+    );
+    let body = concat!(
+        r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr><w:t>Arial text</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Arial Bold" w:hAnsi="Arial Bold"/></w:rPr><w:t>Arial Bold heading</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr><w:t>Times text</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Helvetica" w:hAnsi="Helvetica"/></w:rPr><w:t>Helvetica text</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:sym w:font="Symbol" w:char="F0B7"/></w:r></w:p>"#,
+        r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Arial Unicode MS" w:hAnsi="Arial Unicode MS"/></w:rPr><w:t>Sample text</w:t></w:r></w:p>"#,
+    );
+    let bytes = docx(body)
+        .plain_styles()
+        .word_part(
+            "rFontTable",
+            "fontTable",
+            "fontTable.xml",
+            "fonts",
+            font_table,
+        )
+        .zip()
+        .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let laid = crate::layout_lines(
+        &package,
+        (&db, &crate::ArtPictures::default()),
+        &Options::default(),
+    )
+    .unwrap();
+
+    let subs: BTreeMap<String, (Option<String>, SubstituteLayout)> = laid
+        .warnings
+        .iter()
+        .filter_map(|(warning, _)| match warning {
+            Warning::FontSubstituted {
+                asked,
+                used,
+                layout,
+                ..
+            } => Some((
+                asked.as_str().to_owned(),
+                (used.as_ref().map(|u| u.as_str().to_owned()), layout.clone()),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    for (asked, used, layout) in [
+        ("Arial", "Arimo CF", SubstituteLayout::Exact),
+        ("Arial Bold", "Arimo CF", SubstituteLayout::Exact),
+        ("Times New Roman", "Tinos CF", SubstituteLayout::Exact),
+        ("Symbol", "Noto Symbols CF", SubstituteLayout::Exact),
+        ("Helvetica", "Arimo CF", SubstituteLayout::Widths),
+        (
+            "Arial Unicode MS",
+            "Noto Sans JP CF",
+            SubstituteLayout::Fallback,
+        ),
+    ] {
+        assert_eq!(
+            subs.get(asked),
+            Some(&(Some(used.to_owned()), layout)),
+            "{asked}: {subs:?}"
+        );
+    }
+}
+
+#[test]
+fn resolves_localized_east_asian_family_aliases_to_compatifonts() {
+    let mut db = FontDb::new();
+    add_described(&mut db, ("Noto Hei SC CF", "5.04.1"), ("SimHei", "5.04"));
+    let profile = Profile::of(crate::Target::default()).unwrap();
+    let choice = FontChoice::of(&db, &profile);
+
+    let hei = FamilyName::from_static("黑体");
+    let chosen = choice
+        .substitute(&hei, false, false)
+        .expect("黑体 -> SimHei");
+    assert_eq!(
+        family_of(&db, chosen.font).as_deref(),
+        Some("Noto Hei SC CF")
+    );
+    assert_eq!(
+        choice.substitute_layout(&hei, chosen.font),
+        SubstituteLayout::Exact
+    );
+
+    for (localized, canonical) in [
+        ("宋体", "SimSun"),
+        ("黑体", "SimHei"),
+        ("微软雅黑", "Microsoft YaHei"),
+        ("等线", "DengXian"),
+        ("新細明體", "PMingLiU"),
+        ("微軟正黑體", "Microsoft JhengHei"),
+        ("游ゴシック", "Yu Gothic"),
+        ("ＭＳ ゴシック", "MS Gothic"),
+        ("ＭＳ 明朝", "MS Mincho"),
+        ("맑은 고딕", "Malgun Gothic"),
+    ] {
+        assert_eq!(
+            choice.tried_stand_ins(&FamilyName::new(localized)),
+            vec![FamilyName::new(canonical)],
+            "{localized}"
+        );
+    }
+}
+
+#[test]
+fn target_file_is_not_shadowed_by_heavier_wrong_version_duplicate() {
+    let target_bytes = with_names(CARLITO, "Display Bold", "Version 1.51");
+    let duplicate_bytes = with_weight(&with_names(CARLITO, "Display Bold", "Version 1.00"), 700);
+    let environment = FontEnvironment::new(vec![OwnFace {
+        family: "Display Bold".to_owned(),
+        style: "Regular".to_owned(),
+        version: "Version 1.51".to_owned(),
+        kerning: None,
+        units_per_em: None,
+    }])
+    .with_available(vec![
+        FamilyName::from_static("Display Bold"),
+        FamilyName::from_static("Display Bold-Regular"),
+    ]);
+    let profile = Profile::base();
+
+    // When the database holds both the target file (weight 400) and a wrong-version duplicate
+    // of the same family and style with weight 700, asking for bold selects the target file
+    // with synthetic bold rather than being shadowed by the wrong-version duplicate.
+    let mut both = FontDb::new();
+    let target_id = both.add_font(target_bytes).unwrap()[0];
+    both.add_font(duplicate_bytes.clone()).unwrap();
+    let choice = FontChoice::new(&both, &environment, &profile);
+    let chosen = choice
+        .face(&FamilyName::from_static("Display Bold"), true, false)
+        .unwrap();
+    assert_eq!(chosen.font, target_id);
+    assert!(chosen.synthetic_bold);
+
+    // When the target file is absent from the database, the non-target duplicate still serves
+    // as a fallback.
+    let mut fallback = FontDb::new();
+    let dup_id = fallback.add_font(duplicate_bytes).unwrap()[0];
+    let choice = FontChoice::new(&fallback, &environment, &profile);
+    let chosen = choice
+        .face(&FamilyName::from_static("Display Bold"), true, false)
+        .unwrap();
+    assert_eq!(chosen.font, dup_id);
+    assert!(!chosen.synthetic_bold);
 }

@@ -526,10 +526,22 @@ impl<'a> Painter<'a> {
             self.draw_turned_image(item, bounds, turned_about(turn, bounds.center()));
             return;
         }
+        let room = self.pixels(CLIP_ROOM);
         let area = item.clip.map_or(bounds, |clip| {
-            bounds.intersect(self.pixel_rect(clip.x, clip.y, clip.width, clip.height))
+            let rect = self.pixel_rect(clip.x, clip.y, clip.width, clip.height);
+            if holds(rect, bounds, room) {
+                bounds
+            } else {
+                bounds.intersect(rect)
+            }
         });
-        let area = self.rect_clip().map_or(area, |rect| area.intersect(rect));
+        let area = self.rect_clip().map_or(area, |rect| {
+            if holds(rect, area, room) {
+                area
+            } else {
+                area.intersect(rect)
+            }
+        });
         // Nothing shows, so the image need not be decoded.
         if area.is_zero_area() {
             return;
@@ -545,14 +557,17 @@ impl<'a> Painter<'a> {
     /// its clip and the rectangle clips that hold it: the turned rectangle is filled with the
     /// image under the same turn, with the overlap of the clips as a mask.
     fn draw_turned_image(&mut self, item: &ImageItem, bounds: kurbo::Rect, turn: Affine) {
+        let room = self.pixels(CLIP_ROOM);
+        let shape = turn.transform_rect_bbox(bounds);
         let own = item
             .clip
-            .map(|clip| self.pixel_rect(clip.x, clip.y, clip.width, clip.height));
-        let clip = match (own, self.rect_clip()) {
+            .map(|clip| self.pixel_rect(clip.x, clip.y, clip.width, clip.height))
+            .filter(|&rect| !holds(rect, shape, room));
+        let rect = self.rect_clip().filter(|&rect| !holds(rect, shape, room));
+        let clip = match (own, rect) {
             (Some(own), Some(rect)) => Some(own.intersect(rect)),
             (own, rect) => own.or(rect),
         };
-        let shape = turn.transform_rect_bbox(bounds);
         if clip
             .map_or(shape, |clip| shape.intersect(clip))
             .is_zero_area()

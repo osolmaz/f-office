@@ -75,6 +75,14 @@ pub const VT: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docP
 /// The relationship type suffix of the custom properties part.
 pub const REL_CUSTOM_PROPERTIES: &str = "/custom-properties";
 
+/// Extended document properties (`docProps/app.xml`), which name the application that saved
+/// the document.
+pub const EXTENDED_PROPERTIES: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties";
+
+/// The relationship type suffix of the extended properties part.
+pub const REL_EXTENDED_PROPERTIES: &str = "/extended-properties";
+
 /// Strict WordprocessingML namespace URI (ECMA-376 Part 1 Strict).
 pub const W_STRICT: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
 
@@ -88,6 +96,10 @@ pub const STRICT_ALIASES: &[(&str, &str)] = &[
     ("http://purl.oclc.org/ooxml/drawingml/picture", PIC),
     ("http://purl.oclc.org/ooxml/officeDocument/relationships", R),
     ("http://purl.oclc.org/ooxml/officeDocument/math", M),
+    (
+        "http://purl.oclc.org/ooxml/officeDocument/extendedProperties",
+        EXTENDED_PROPERTIES,
+    ),
     (
         "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing",
         WP,

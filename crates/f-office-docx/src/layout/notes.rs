@@ -353,6 +353,14 @@ impl<'a> Layout<'a> {
         self.record_places(&numbers, rest.map(|(number, _)| number));
         let mut y = self.page_bottom() - height;
         let separator = if rest.is_some() {
+            if self.context.notes.has_continuation_notice {
+                self.output
+                    .warnings
+                    .push(crate::Warning::FeatureNotSupported {
+                        part: (*self.context.notes.part).clone(),
+                        feature: crate::Feature::ContinuationNotice,
+                    });
+            }
             Separator::Continuation
         } else {
             Separator::Normal

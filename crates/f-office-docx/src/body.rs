@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use f_office_units::Length;
-use f_office_xml::enumeration::{Values, another, own};
+use f_office_xml::enumeration::{Values, own};
 use f_office_xml::{Document, NodeId};
 
 pub(crate) use fields::Updates;
@@ -1860,6 +1860,9 @@ pub struct Notes {
     pub separator: Vec<Block>,
     /// The separator above the rest of a footnote that started on the page before.
     pub continuation: Vec<Block>,
+    /// Whether the part carries a non-empty `continuationNotice` story (Word's default empty
+    /// `<w:p/>` boilerplate counts as false).
+    pub has_continuation_notice: bool,
     /// The footnotes by ID.
     pub by_id: std::collections::HashMap<NoteId, Vec<Block>>,
     /// The IDs of the normal notes, each once, in the order in which the part first gives it,
@@ -1879,14 +1882,24 @@ enum NoteType {
     ContinuationNotice,
 }
 
-/// `ST_FtnEdn`: the notice of a note continued on the next page is not drawn, and a note
-/// without a kind is a normal note.
+/// `ST_FtnEdn`: a note without a kind is a normal note; `continuationNotice` is recognized so
+/// Word's default empty boilerplate warns nothing, while non-empty notices warn at layout time
+/// only when a note splits across pages.
 const NOTE_TYPE: &Values<NoteType> = &Values::new(&[
     own("normal", NoteType::Normal),
     own("separator", NoteType::Separator),
     own("continuationSeparator", NoteType::ContinuationSeparator),
-    another("continuationNotice", NoteType::ContinuationNotice),
+    own("continuationNotice", NoteType::ContinuationNotice),
 ]);
+
+/// Whether a story carries any visible content (a table, or a paragraph with at least one
+/// non-empty run), distinguishing custom continuation notices from Word's empty `<w:p/>` default.
+fn story_has_visible_content(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::Table(_) => true,
+        Block::Paragraph(paragraph) => paragraph.runs.iter().any(|run| !run.content.is_empty()),
+    })
+}
 
 impl Notes {
     /// The IDs of the normal notes.
@@ -1910,7 +1923,11 @@ impl Notes {
             match reader.enumeration(note, "type", NOTE_TYPE) {
                 Some(NoteType::Separator) => out.separator = story,
                 Some(NoteType::ContinuationSeparator) => out.continuation = story,
-                Some(NoteType::ContinuationNotice) => {}
+                Some(NoteType::ContinuationNotice) => {
+                    if story_has_visible_content(&story) {
+                        out.has_continuation_notice = true;
+                    }
+                }
                 Some(NoteType::Normal) | None => {
                     // Of two normal notes of one number, the target keeps one, with a warning
                     // for each repeat.

@@ -17,7 +17,7 @@ pub mod suite;
 
 pub use fidelity::{
     FidelityLevel, FidelityReport, FontMatchKind, FontStatus, MissingGlyphGroup, Omission,
-    OmissionKind,
+    OmissionDetail, OmissionKind,
 };
 pub use incremental::{LayoutContinuation, LayoutProgress, PreparedDocument};
 
@@ -51,8 +51,8 @@ pub use f_office_warnings::Name;
 /// fields.
 pub mod docx {
     pub use f_office_docx::{
-        ChartReason, Drawing, DrawingMlFeature, DrawingMlWarning, Feature, GroupTransform, Limit,
-        MatchedFont, MetafileRecordType, MetafileWarning, NoteKind, ReadAs, Reason,
+        ChartReason, Drawing, DrawingMlFeature, DrawingMlWarning, Feature, FontOutcome, FontRecord,
+        GroupTransform, Limit, MetafileRecordType, MetafileWarning, NoteKind, ReadAs, Reason,
         SubstituteLayout, UnicodeBlock, ValuePlace, Warning,
     };
     pub use f_office_fonts::ShapeFailure;
@@ -281,6 +281,7 @@ pub struct Document {
     text_blocks: Vec<TextBlock>,
     text_map: TextMap,
     fidelity: FidelityReport,
+    fonts: FontDb,
 }
 
 impl Document {
@@ -419,6 +420,13 @@ impl Document {
         &self.fidelity
     }
 
+    /// Returns the shallow font database snapshot (including any document-embedded fonts) that
+    /// laid out this document, so rasterizers and PDF writers always match its `FontId`s.
+    #[must_use]
+    pub fn fonts(&self) -> &FontDb {
+        &self.fonts
+    }
+
     /// The pages in order: the pages of the display list ([`Document::display_list`]).
     #[must_use]
     pub fn pages(&self) -> &[Page] {
@@ -493,9 +501,10 @@ impl Document {
     /// # Errors
     ///
     /// Returns an error when the pages cannot be written as PDF.
-    pub fn write_pdf(&self, fonts: &FontDb) -> Result<Warned<Vec<u8>>, Error> {
-        let pdf = f_office_docx::timing::span("pdf", || f_office_pdf::write_pdf(&self.list, fonts))
-            .map_err(Error::Pdf)?;
+    pub fn write_pdf(&self) -> Result<Warned<Vec<u8>>, Error> {
+        let pdf =
+            f_office_docx::timing::span("pdf", || f_office_pdf::write_pdf(&self.list, &self.fonts))
+                .map_err(Error::Pdf)?;
         Ok(Warned::new(pdf.value, pdf.warnings.map(Warning::Pdf)))
     }
 
@@ -505,13 +514,9 @@ impl Document {
     /// # Errors
     ///
     /// Returns an error when the pages cannot be written as PDF or when writing to `writer` fails.
-    pub fn write_pdf_to<W: std::io::Write>(
-        &self,
-        fonts: &FontDb,
-        writer: &mut W,
-    ) -> Result<Warned<()>, Error> {
+    pub fn write_pdf_to<W: std::io::Write>(&self, writer: &mut W) -> Result<Warned<()>, Error> {
         let pdf = f_office_docx::timing::span("pdf", || {
-            f_office_pdf::write_pdf_to(&self.list, fonts, writer)
+            f_office_pdf::write_pdf_to(&self.list, &self.fonts, writer)
         })
         .map_err(Error::Pdf)?;
         Ok(Warned::new((), pdf.warnings.map(Warning::Pdf)))

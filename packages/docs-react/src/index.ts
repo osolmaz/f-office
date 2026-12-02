@@ -8,7 +8,7 @@ export {
 } from "./docs-provider.js";
 export { DocsDialogs, DocsWordmark } from "./dialogs.js";
 export { FOfficeDocs, type FOfficeDocsProps } from "./f-office-docs.js";
-export { DocsFidelityBanner, DocsFidelityPill } from "./fidelity.js";
+export { DocsFidelityPill } from "./fidelity.js";
 export {
   DocsHeader,
   DocsMark,

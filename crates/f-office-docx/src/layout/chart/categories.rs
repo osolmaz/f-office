@@ -70,7 +70,7 @@ impl CategoryForm {
 }
 
 /// The outcome of wrapping a label in a width.
-enum Wrapped {
+pub(super) enum Wrapped {
     /// The lines of the label.
     Lines(Vec<String>),
     /// A word alone is wider than the width.
@@ -395,7 +395,7 @@ fn diagonal_units(units: i64) -> Option<i64> {
 /// `text` wrapped at its spaces into lines whose `measure` is at most `width`: each line takes
 /// the next word while the line with it fits. [`Wrapped::Wider`] when a word alone is wider;
 /// `None` when `measure` gives no width.
-fn wrapped(
+pub(super) fn wrapped(
     text: &str,
     width: Length,
     mut measure: impl FnMut(&str) -> Option<Length>,

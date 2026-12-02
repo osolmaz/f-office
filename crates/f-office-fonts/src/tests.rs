@@ -403,6 +403,34 @@ fn takes_the_callers_face_over_an_equal_built_in_face() {
 }
 
 #[test]
+fn ranks_embedded_faces_between_caller_and_built_in_without_mutating_base() {
+    let mut base = FontDb::new();
+    let built_in = base.add_static(CARLITO).unwrap()[0];
+    let mut embedded_only = FontDb::new();
+    let emb_local = embedded_only.add_embedded_font(CARLITO.to_vec()).unwrap()[0];
+    assert_eq!(embedded_only.origin(emb_local), Some(FaceOrigin::Embedded));
+
+    let merged = base.with_embedded(&embedded_only);
+    assert_eq!(base.len(), 1);
+    assert_eq!(merged.len(), 2);
+    let embedded_id = FontId::from_index(1);
+    assert_eq!(merged.origin(built_in), Some(FaceOrigin::BuiltIn));
+    assert_eq!(merged.origin(embedded_id), Some(FaceOrigin::Embedded));
+    assert_eq!(
+        merged.query(&name("Carlito"), false, false),
+        Some(embedded_id)
+    );
+
+    let mut caller_base = base.clone();
+    let caller_id = caller_base.add_font(CARLITO.to_vec()).unwrap()[0];
+    let caller_merged = caller_base.with_embedded(&embedded_only);
+    assert_eq!(
+        caller_merged.query(&name("Carlito"), false, false),
+        Some(caller_id)
+    );
+}
+
+#[test]
 fn reads_style_from_head_without_os2() {
     let mut data = without_table(*b"OS/2");
     let db = database(std::slice::from_ref(&data));

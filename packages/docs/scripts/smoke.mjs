@@ -41,7 +41,7 @@ assert.equal(typeof FOfficeDocsElement, "function");
 assert.equal(typeof defineFOfficeDocsElement, "function");
 assert.equal(typeof fontFetcherToSource, "function");
 assert.equal(typeof compatifontCdnSource, "function");
-assert.equal(DEFAULT_COMPATIFONT_CDN, "https://cdn.compatifont.com/v0.2.0");
+assert.equal(DEFAULT_COMPATIFONT_CDN, "https://cdn.compatifont.com/v0.2.2");
 assert.equal(typeof chromeMod.COMMANDS, "object");
 assert.equal(typeof chromeMod.readZoom, "function");
 assert.equal(typeof chromeMod.printTarget, "function");
@@ -210,5 +210,63 @@ assert.equal(pdfHead, "%PDF-");
 // 2. Verify mobile vs desktop print-copy limit helper.
 assert.equal(copyMod.printCopyLimit(390), copyMod.MOBILE_PRINT_COPY_LIMIT);
 assert.equal(copyMod.printCopyLimit(1280), copyMod.PRINT_COPY_LIMIT);
+
+// 3. Verify compatifontCdnSource resolves standsInFor (Symbol/Wingdings/Webdings -> Noto Symbols CF).
+const fakeTtf = new Uint8Array([0, 1, 0, 0]);
+const fakeCatalog = {
+  version: "0.2.0",
+  families: [
+    {
+      slug: "noto-symbols-cf",
+      familyName: "Noto Symbols CF",
+      version: "1.00.1",
+      spdxLicense: "OFL-1.1",
+      compatibleWith: [],
+      standsInFor: ["Symbol", "Wingdings", "Wingdings 2", "Wingdings 3", "Webdings"],
+      files: [
+        {
+          filename: "NotoSymbolsCF-Regular.ttf",
+          subfamilyName: "Regular",
+          fullName: "Noto Symbols CF Regular",
+          postScriptName: "NotoSymbolsCF-Regular",
+          weight: 400,
+          style: "normal",
+          sha256: "0000",
+          bytes: fakeTtf.byteLength,
+        },
+      ],
+    },
+  ],
+};
+const requestedUrls = [];
+const originalFetch = globalThis.fetch;
+globalThis.fetch = async (input) => {
+  const url = String(input);
+  requestedUrls.push(url);
+  if (url.endsWith("/catalog.json")) {
+    return new Response(JSON.stringify(fakeCatalog), { status: 200 });
+  }
+  if (url.endsWith("/noto-symbols-cf/files/NotoSymbolsCF-Regular.ttf")) {
+    return new Response(fakeTtf, { status: 200 });
+  }
+  return new Response("not found", { status: 404 });
+};
+try {
+  const cdnSource = compatifontCdnSource("https://cdn.example.test/v0.2.0", false);
+  // Works both via standsInFor ("Symbol" alone) and via tried ("Noto Symbols CF").
+  const byAlias = await cdnSource([{ family: "Symbol", tried: ["Symbol"] }]);
+  assert.equal(byAlias.length, 1);
+  const byFamilyName = await cdnSource([
+    { family: "Wingdings", tried: ["Wingdings", "Noto Symbols CF"] },
+  ]);
+  assert.equal(byFamilyName.length, 1);
+  assert.equal(
+    requestedUrls.filter((u) => u.endsWith("NotoSymbolsCF-Regular.ttf")).length,
+    1,
+    "expected NotoSymbolsCF-Regular.ttf to be cached after first fetch",
+  );
+} finally {
+  globalThis.fetch = originalFetch;
+}
 
 console.log("@f-office/docs converged Node smoke test passed.");

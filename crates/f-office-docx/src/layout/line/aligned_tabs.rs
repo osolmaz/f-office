@@ -16,11 +16,13 @@ pub(super) struct TabText {
     tab: usize,
     /// Whether the stop is a center stop; else it is a right stop.
     centered: bool,
-    /// The dot and the exact place of the text's first glyph.
+    /// The dot and the exact place of the text's first glyph or check box.
     first: Option<(Length, Length)>,
     /// The exact right edge of the text's last glyph that is not a space.
     visible_end: Option<Length>,
-    /// The dot of the first space after the text's last glyph that is not a space.
+    /// The dot where the text's last check box ends when no non-space glyph follows it.
+    box_end: Option<Length>,
+    /// The dot of the first space after the text's last visible glyph or check box.
     trails: Option<Length>,
     /// The dot where the text's written end lies.
     end: Option<Length>,
@@ -35,11 +37,12 @@ pub(super) enum TabTexts {
         open: Option<TabText>,
         found: Vec<TabText>,
     },
-    /// Puts the first glyph after each tab of `starts`, by its piece's index, on the dot
-    /// that it names.
+    /// Puts the first piece after each tab of `starts`, by its piece's index, on the dot
+    /// that it names, and carries the resulting shift across any check boxes in the segment.
     Place {
         starts: Vec<(usize, Length)>,
         pending: Option<Length>,
+        offset: Length,
     },
 }
 
@@ -48,6 +51,7 @@ impl Default for TabTexts {
         Self::Place {
             starts: Vec::new(),
             pending: None,
+            offset: Length::ZERO,
         }
     }
 }
@@ -70,8 +74,11 @@ fn aligned_tab(placed: &Placed) -> Option<bool> {
 impl TabTexts {
     /// After the piece `placed` at `index`, which has a width and ends the text before it:
     /// opens the text after it when it is a tab to a right or a center stop, or says where
-    /// that text's first glyph goes.
+    /// that text's first piece goes. A check box stays inside the open aligned-tab segment.
     pub(super) fn after_gap(&mut self, index: usize, placed: &Placed) {
+        if matches!(placed.piece, Piece::CheckBox { .. }) {
+            return;
+        }
         match self {
             Self::Find { open, .. } => {
                 *open = aligned_tab(placed).map(|centered| TabText {
@@ -79,20 +86,26 @@ impl TabTexts {
                     centered,
                     first: None,
                     visible_end: None,
+                    box_end: None,
                     trails: None,
                     end: None,
                 });
             }
-            Self::Place { starts, pending } => {
+            Self::Place {
+                starts,
+                pending,
+                offset,
+            } => {
                 *pending = starts
                     .iter()
                     .find(|(tab, _)| *tab == index)
                     .map(|&(_, dot)| dot);
+                *offset = Length::ZERO;
             }
         }
     }
 
-    /// The dot that the first glyph after the tab of the line's piece `tab` goes to, when
+    /// The dot that the first piece after the tab of the line's piece `tab` goes to, when
     /// [`Self::Place`] places the text after it.
     pub(super) fn start_of(&self, tab: usize) -> Option<Length> {
         match self {
@@ -104,18 +117,67 @@ impl TabTexts {
         }
     }
 
-    /// The dot that the next glyph goes to, when it is the first after a tab whose text
-    /// [`Self::Place`] places.
-    pub(super) fn take_start(&mut self) -> Option<Length> {
+    /// The dot that the next glyph at exact place `x` goes to, when it is the first piece after
+    /// a tab whose text [`Self::Place`] places, recording the resulting shift for any check box
+    /// later in the same segment.
+    pub(super) fn take_start(&mut self, x: Length) -> Option<Length> {
         match self {
-            Self::Place { pending, .. } => pending.take(),
+            Self::Place {
+                pending, offset, ..
+            } => {
+                let dot = pending.take()?;
+                *offset = dot - x;
+                Some(dot)
+            }
             Self::Find { .. } => None,
         }
     }
 
+    /// The active shift (`start_dot - first_x`) of the current aligned-tab segment, to restore
+    /// after a check box gap.
+    pub(super) const fn offset(&self) -> Length {
+        match self {
+            Self::Place { offset, .. } => *offset,
+            Self::Find { .. } => Length::ZERO,
+        }
+    }
+
+    /// Records a check box at exact place `x` of `width` inside an open aligned-tab segment (in
+    /// [`Self::Find`]), or shifts it to the segment's dot-aligned place (in [`Self::Place`]).
+    pub(super) fn check_box(
+        &mut self,
+        device: &Device,
+        edge: &EdgeSteps,
+        x: Length,
+        width: Length,
+    ) -> Length {
+        match self {
+            Self::Find {
+                open: Some(text), ..
+            } => {
+                let at = edge.end(device, x).unwrap_or_else(|| device.snap(x));
+                text.first.get_or_insert((at, x));
+                text.visible_end = None;
+                text.box_end = Some(at + device.snap(width));
+                text.trails = None;
+                x
+            }
+            Self::Find { open: None, .. } => x,
+            Self::Place {
+                pending, offset, ..
+            } => {
+                if let Some(dot) = pending.take() {
+                    *offset = dot - x;
+                }
+                edge.end(device, x).unwrap_or(x + *offset)
+            }
+        }
+    }
+
     /// Keeps the glyph at the dot `at`, whose exact place and advance are `x` and `advance`,
-    /// in the open text, where `space` says that it is a space (U+0020), the only character
-    /// that the width that a stop takes leaves out at the text's end ([`following_width`]).
+    /// in the open text, where `space` says that it is a trailing space character
+    /// (`U+0020`, `U+2002`, `U+2003`, `U+2005`, or `U+3000`) that the width a stop takes leaves
+    /// out at the text's end ([`following_width`]).
     pub(super) fn glyph(&mut self, at: Length, (x, advance): (Length, Length), space: bool) {
         let Self::Find {
             open: Some(text), ..
@@ -126,23 +188,27 @@ impl TabTexts {
         text.first.get_or_insert((at, x));
         if !space {
             text.visible_end = Some(x + advance);
+            text.box_end = None;
             text.trails = None;
-        } else if text.visible_end.is_some() && text.trails.is_none() {
+        } else if (text.visible_end.is_some() || text.box_end.is_some()) && text.trails.is_none() {
             text.trails = Some(at);
         }
     }
 
-    /// Ends the open text at `piece` when it is not a glyph, where the width that its stop
-    /// takes ends too ([`following_width`]), with [`Self::close`].
+    /// Ends the open text at `piece` when it is neither a glyph nor a check box, where the width
+    /// that its stop takes ends too ([`following_width`]), with [`Self::close`].
     pub(super) fn at_piece(&mut self, piece: Piece, device: &Device, edge: &EdgeSteps) {
-        if !matches!(piece, Piece::Glyph(_)) {
+        if !matches!(piece, Piece::Glyph(_) | Piece::CheckBox { .. }) {
             self.close(device, edge);
+            if let Self::Place { offset, .. } = self {
+                *offset = Length::ZERO;
+            }
         }
     }
 
-    /// Ends the open text at a piece that is not a glyph or at the line's end, where `edge`
-    /// holds the steps of its glyphs: its written end is the place of its first trailing space, or,
-    /// with none, the dot that the steps give its exact end.
+    /// Ends the open text at a piece that ends its width or at the line's end, where `edge`
+    /// holds the steps of its glyphs: its written end is the place of its first trailing space,
+    /// its last check box's end dot, or the dot that the steps give its exact end.
     pub(super) fn close(&mut self, device: &Device, edge: &EdgeSteps) {
         let Self::Find { open, found } = self else {
             return;
@@ -150,7 +216,10 @@ impl TabTexts {
         let Some(mut text) = open.take() else {
             return;
         };
-        text.end = text.trails.or_else(|| edge.end(device, text.visible_end?));
+        text.end = text
+            .trails
+            .or(text.box_end)
+            .or_else(|| edge.end(device, text.visible_end?));
         found.push(text);
     }
 
@@ -206,7 +275,7 @@ impl Layout<'_> {
         &mut self,
         line: &Line,
         order: super::draw::VisualOrder<'_>,
-        origin: Origin,
+        origin: &Origin,
     ) -> TabTexts {
         let boxed = line.placed.iter().any(|placed| {
             matches!(
@@ -235,8 +304,9 @@ impl Layout<'_> {
         let (_, _, found) = self.emit_with(line, order, origin, find);
         self.items.cut(drawn);
         TabTexts::Place {
-            starts: found.starts(&self.device, line, &origin),
+            starts: found.starts(&self.device, line, origin),
             pending: None,
+            offset: Length::ZERO,
         }
     }
 }

@@ -27,7 +27,9 @@ use f_office_paint::{
 use f_office_units::scale::{DEGREE, PERCENT};
 use f_office_units::{Edges, Length};
 
-use super::{Clusters, DrawnText, ValueAxis, bar_paint, holds_all_data_labels, room_units, share};
+use super::{
+    Clusters, DrawnParts, UnitParts, ValueAxis, bar_paint, holds_all_data_labels, room_units, share,
+};
 use crate::chart::{ColumnView, Columns, PlotPlace, Series};
 use crate::layout::{Layout, decisions};
 use crate::params::{
@@ -48,7 +50,7 @@ impl Layout<'_> {
         chart: &Columns,
         (gap, gap_depth, view): (i64, i64, ColumnView),
         frame: Edges<Length>,
-    ) -> Option<(Vec<Item>, DrawnText)> {
+    ) -> Option<(Vec<Item>, DrawnParts)> {
         if chart.plot_place != PlotPlace::Automatic {
             return None;
         }
@@ -65,9 +67,11 @@ impl Layout<'_> {
         let axes_and_legend = self.column_texts(chart, (&axis, front), (twin, frame), &mut items);
         Some((
             items,
-            DrawnText {
+            DrawnParts {
                 axes_and_legend,
                 data_labels: all_data_labels,
+                slice_outlines: true,
+                units: UnitParts::ALL,
             },
         ))
     }

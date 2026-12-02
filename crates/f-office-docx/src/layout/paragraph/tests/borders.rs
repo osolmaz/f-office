@@ -663,3 +663,106 @@ fn border_groups_split_when_outer_indents_differ_and_merge_when_they_match() {
     assert_eq!(split_right, split_left);
     assert_eq!(split_hanging, split_left);
 }
+
+fn count_object_starts(
+    ppr: &str,
+    mode: Option<u32>,
+    runs_xml: &str,
+    kind: crate::grid::ObjectStart,
+) -> usize {
+    let body = format!("<w:p><w:pPr>{ppr}</w:pPr>{runs_xml}</w:p>");
+    let target = crate::layout::testing::target_at(600, Clone::clone);
+    let pass = pass_with(&body, (NORMAL, mode), None, Numbering::default(), target);
+    pass.lines
+        .iter()
+        .flat_map(|line| &line.drawn)
+        .filter(|glyph| glyph.object_start == Some(kind))
+        .count()
+}
+
+#[test]
+fn pre_mode_15_shaded_and_bordered_paragraphs_omit_512_char_piece_splits() {
+    use crate::grid::ObjectStart;
+
+    let words: String = (1..=145)
+        .map(|n| format!("k{n:03}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let run = format!(
+        r#"<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="20"/></w:rPr><w:t>{words}</w:t></w:r>"#
+    );
+    let shd_tint = r#"<w:shd w:val="clear" w:color="auto" w:fill="F8FCFF"/>"#;
+    let cases = [
+        ("m14 plain", "", Some(14), 1),
+        (
+            "m14 white shd",
+            r#"<w:shd w:val="clear" w:color="auto" w:fill="FFFFFF"/>"#,
+            Some(14),
+            0,
+        ),
+        ("m14 tint shd", shd_tint, Some(14), 0),
+        (
+            "m14 pct10 shd",
+            r#"<w:shd w:val="pct10" w:color="000000" w:fill="auto"/>"#,
+            Some(14),
+            0,
+        ),
+        (
+            "m14 top bdr",
+            r#"<w:pBdr><w:top w:val="single" w:sz="4" w:space="1" w:color="000000"/></w:pBdr>"#,
+            Some(14),
+            0,
+        ),
+        (
+            "m14 bar bdr",
+            r#"<w:pBdr><w:bar w:val="single" w:sz="4" w:space="1" w:color="000000"/></w:pBdr>"#,
+            Some(14),
+            0,
+        ),
+        ("m12 tint shd", shd_tint, Some(12), 0),
+        ("unset tint shd", shd_tint, None, 0),
+        (
+            "m14 auto shd",
+            r#"<w:shd w:val="clear" w:color="auto" w:fill="auto"/>"#,
+            Some(14),
+            1,
+        ),
+        (
+            "m14 nil shd",
+            r#"<w:shd w:val="nil" w:color="auto" w:fill="F8FCFF"/>"#,
+            Some(14),
+            1,
+        ),
+        (
+            "m14 none bdr",
+            r#"<w:pBdr><w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:pBdr>"#,
+            Some(14),
+            1,
+        ),
+        ("m15 tint shd", shd_tint, Some(15), 2),
+        (
+            "m15 bottom bdr",
+            r#"<w:pBdr><w:bottom w:val="single" w:sz="4" w:space="1" w:color="000000"/></w:pBdr>"#,
+            Some(15),
+            2,
+        ),
+    ];
+    for (label, ppr, mode, expected) in cases {
+        assert_eq!(
+            count_object_starts(ppr, mode, &run, ObjectStart::Piece),
+            expected,
+            "{label}"
+        );
+    }
+    let half: String = (1..=61)
+        .map(|n| format!("k{n:03}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let two_runs = format!(
+        r#"<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="20"/></w:rPr><w:t xml:space="preserve">{half} </w:t></w:r><w:r w:rsidR="001A7C29"><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="20"/></w:rPr><w:t>{half}</w:t></w:r>"#
+    );
+    assert_eq!(
+        count_object_starts(shd_tint, Some(14), &two_runs, ObjectStart::Run),
+        1
+    );
+}

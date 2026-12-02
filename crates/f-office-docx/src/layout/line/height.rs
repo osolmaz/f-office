@@ -364,6 +364,7 @@ impl Layout<'_> {
         // after, which then follows the line.
         let border = self.held_space_after(mark.1);
         let spaced = mark.1 && self.kept_after(props, true) + border > Length::ZERO;
+        let depth = object_depth(line, rule);
         let LineMetrics {
             ascent,
             descent,
@@ -374,7 +375,7 @@ impl Layout<'_> {
             shift_room,
             face_room,
             size,
-        } = self.line_metrics(line, mark);
+        } = self.line_metrics(line, mark, depth);
         let (ascent, descent, whole_single) =
             self.turned_room((ascent, descent, whole_single), size);
         // On a centered line whose pieces' middles lie on one line, the line ends at the lowest
@@ -431,12 +432,12 @@ impl Layout<'_> {
         // An object of a lowered run reaches its lowering below the baseline, and the line
         // holds it below its text's descent, with the part of a multiple spacing above single
         // spacing below it.
-        let depth = object_depth(line, rule);
         height = reaching_below(height, baseline, (depth, above_single(rule, text - lifted)));
         let (height, baseline, grid_ties) = self.on_grid(
+            line,
             rule,
             (ascent, descent),
-            (excess, spaced),
+            (excess, spaced, depth),
             (height, baseline),
         );
         let (single, multiple, text_bottom, after_ok) = self.line_box_tail(
@@ -483,14 +484,25 @@ impl Layout<'_> {
     /// middle of that height.
     fn on_grid(
         &self,
+        line: &Line,
         rule: LineSpacing,
         (ascent, descent): (Length, Length),
-        (excess, spaced): (Length, bool),
+        (excess, spaced, depth): (Length, bool, Length),
         (height, baseline): (Length, Length),
     ) -> (Length, Length, Option<Rounding>) {
         let Some(pitch) = self.grid_pitch else {
             return (height, baseline, None);
         };
+        if let Some((obj_ascent, obj_descent)) =
+            self.grid_object_alone_box(line, rule, descent, depth)
+        {
+            return on_grid_object_alone(
+                rule,
+                pitch,
+                (obj_ascent, obj_descent),
+                (height, baseline),
+            );
+        }
         match rule {
             LineSpacing::Auto(n) => self.on_grid_auto(
                 n,
@@ -508,6 +520,29 @@ impl Layout<'_> {
             ),
             LineSpacing::Exact(_) => (height, baseline, None),
         }
+    }
+
+    /// For a line holding only real inline objects (plus optional ASCII spaces/tabs) on a
+    /// document line grid, returns `(obj_ascent, obj_descent)` from the objects' own room height
+    /// (and any lowering or underlined-object font descent), ignoring the paragraph mark's font
+    /// height. Returns `None` for any line with text, struts, rules, or no real inline object.
+    fn grid_object_alone_box(
+        &self,
+        line: &Line,
+        rule: LineSpacing,
+        descent: Length,
+        depth: Length,
+    ) -> Option<(Length, Length)> {
+        if self.smartart_text() || !Self::holds_only_objects_and_space(line) {
+            return None;
+        }
+        let above = self.tallest_real_object_room(line, rule)?.max(Length::ZERO);
+        let below = if self.object_alone_no_descent(line, rule) {
+            depth
+        } else {
+            depth.max(descent)
+        };
+        (above + below > Length::ZERO).then_some((above, below))
     }
 
     /// Places a line of automatic spacing `n` on a document line grid of `pitch`.
@@ -674,7 +709,7 @@ impl Layout<'_> {
 
     /// The room of the paragraph's bottom border that the box of its last line (`last`) holds
     /// as space after (`HeldBorders`), and 0 on its other lines.
-    fn held_space_after(&self, last: bool) -> Length {
+    pub(super) fn held_space_after(&self, last: bool) -> Length {
         // quirk: BorderSpace::Held (src/quirks.rs)
         if last {
             self.held_borders.bottom
@@ -683,11 +718,13 @@ impl Layout<'_> {
         }
     }
 
-    /// The room of the paragraph's bottom border that its last line (`last`) needs below its
-    /// text at the foot of a page (`HeldBorders::foot`), and 0 on its other lines.
+    /// The room of the paragraph's bottom border that a line needs below its text at the foot
+    /// of a page (`HeldBorders::foot`): on its last line (`last`), and on each of its lines in
+    /// the modes where every line needs it
+    /// ([`crate::mode::ModeRules::every_line_needs_foot_border_room`]); 0 on its other lines.
     fn foot_border_room(&self, last: bool) -> Length {
         // quirk: FootBorderRoom::Fits (src/quirks.rs)
-        if last {
+        if last || self.settings.mode_rules.every_line_needs_foot_border_room() {
             self.held_borders.foot
         } else {
             Length::ZERO
@@ -696,7 +733,12 @@ impl Layout<'_> {
 
     /// The tallest ascent and descent on a line, and how far a list label's ascent rises above
     /// the ascent of the text. The rise of superscripts and subscripts does not count.
-    fn line_metrics(&self, line: &Line, (mark, last): (Option<FaceIndex>, bool)) -> LineMetrics {
+    fn line_metrics(
+        &self,
+        line: &Line,
+        (mark, last): (Option<FaceIndex>, bool),
+        object_depth: Length,
+    ) -> LineMetrics {
         // Spaces and tabs size the line only when it holds nothing else.
         let only_blanks = line.placed.iter().all(is_blank);
         let sizing: Vec<&Placed> = line
@@ -809,9 +851,7 @@ impl Layout<'_> {
             face_room: self.face_room(&text, whole_text),
             size,
         };
-        if !alone && !object_faces.is_empty() {
-            self.apply_object_run_height(&mut metrics, &object_faces);
-        }
+        self.apply_object_run_metrics(&mut metrics, alone, &object_faces, object_depth);
         metrics
     }
 
@@ -877,9 +917,35 @@ impl Layout<'_> {
             .collect()
     }
 
+    /// Adjusts `metrics` for inline objects whose run faces size the line
+    /// (`ObjectLineMultiple::ObjectRun`, mode 15 and later), placing any lowered object depth
+    /// inside the object run's single line.
+    fn apply_object_run_metrics(
+        &self,
+        metrics: &mut LineMetrics,
+        alone: bool,
+        object_faces: &[FaceIndex],
+        object_depth: Length,
+    ) {
+        if object_faces.is_empty() {
+            return;
+        }
+        if alone {
+            shift_alone_object_depth(metrics, object_depth);
+        } else {
+            self.apply_object_run_height(metrics, object_faces, object_depth);
+        }
+    }
+
     /// Expands a text line's single line to the tallest inline object run's single line when that
-    /// run is taller than the text's single line, keeping the text's descent below the baseline.
-    fn apply_object_run_height(&self, metrics: &mut LineMetrics, object_faces: &[FaceIndex]) {
+    /// run is taller than the text's single line. Any lowered inline object depth on the line
+    /// shares that single line below the baseline up to the spare room above the text's ascent.
+    fn apply_object_run_height(
+        &self,
+        metrics: &mut LineMetrics,
+        object_faces: &[FaceIndex],
+        object_depth: Length,
+    ) {
         let Some(tallest) = object_faces
             .iter()
             .filter_map(|i| self.shaper.faces().get(*i))
@@ -889,7 +955,12 @@ impl Layout<'_> {
         };
         let single = tallest.line_height();
         if single > metrics.ascent + metrics.descent {
-            metrics.ascent = single - metrics.descent;
+            let below = metrics
+                .descent
+                .max(object_depth)
+                .min(single - metrics.ascent);
+            metrics.ascent = single - below;
+            metrics.descent = below;
             metrics.rise = Length::ZERO;
             metrics.whole_single = tallest.whole_line().map(|(up, down)| up + down);
             metrics.whole_rise = 0;
@@ -2361,6 +2432,52 @@ pub(in crate::layout) fn below_text(rule: LineSpacing, excess: Length, drop: Len
     } else {
         Length::ZERO
     }
+}
+
+/// Places an object-alone line of height `ascent + descent` on a document line grid of `pitch`,
+/// centering the object box inside whole grid steps (or multiplied pitch for `Auto(n)` with
+/// `n != 240`, or placing any excess above the grid-padded box for `AtLeast(min)`).
+fn on_grid_object_alone(
+    rule: LineSpacing,
+    pitch: Length,
+    (ascent, descent): (Length, Length),
+    (height, baseline): (Length, Length),
+) -> (Length, Length, Option<Rounding>) {
+    let total = ascent + descent;
+    let steps = ((total.units() + pitch.units() - 1) / pitch.units()).max(1);
+    let steps_h = pitch * steps;
+    match rule {
+        LineSpacing::Auto(n) => {
+            let grown = if n == LINE {
+                steps_h
+            } else {
+                times_lines(pitch, n).max(steps_h)
+            };
+            (grown, ascent + (grown - total).div_toward_zero(2), None)
+        }
+        LineSpacing::AtLeast(min) => {
+            let grid_base = ascent + (steps_h - total).div_toward_zero(2);
+            if min <= steps_h {
+                (steps_h, grid_base, None)
+            } else {
+                (min, min - (steps_h - grid_base), None)
+            }
+        }
+        LineSpacing::Exact(_) => (height, baseline, None),
+    }
+}
+
+/// Places a lowered inline object's depth inside the run's single line on an object-alone line
+/// sized by the object's run (`ObjectLineMultiple::ObjectRun`), keeping the single line height
+/// unchanged up to the run's own line height.
+fn shift_alone_object_depth(metrics: &mut LineMetrics, object_depth: Length) {
+    if object_depth <= metrics.descent {
+        return;
+    }
+    let text_single = (metrics.ascent - metrics.rise) + metrics.descent;
+    let below = object_depth.min(text_single);
+    metrics.ascent = metrics.rise + (text_single - below);
+    metrics.descent = below;
 }
 
 /// How far the objects of lowered runs on a line of spacing `rule` reach below its baseline:

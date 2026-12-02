@@ -1,8 +1,16 @@
-//! The headers of PNG and JPEG files: the pixel size, and the resolution when the file gives
-//! one. PNG: ISO/IEC 15948, 11.2.2 `IHDR` and 11.3.5.3 `pHYs`, which comes before the first
-//! `IDAT` chunk, and the palette's class from `IHDR`, 11.2.3 `PLTE` and 11.3.2.1 `tRNS`, which
-//! also come before it. JPEG: ITU-T T.81, B.2.2, the frame header after the segments before it,
-//! and the density of a JFIF `APP0` segment among them (JPEG File Interchange Format 1.02).
+//! Unified header readers for PNG, JPEG, GIF, BMP, and classic TIFF files.
+//!
+//! Each format has one header parser here, shared by layout (`f-office-docx`), picture rewriting
+//! (`f-office`), and PDF writing (`f-office-pdf`):
+//! - **PNG** (ISO/IEC 15948): `IHDR`, `pHYs`, `PLTE`, and `tRNS` before the first `IDAT`/`IEND`.
+//! - **JPEG** (ITU-T T.81, B.2.2): SOI + marker walk skipping `0xFF` fill bytes, capturing JFIF
+//!   `APP0` density and the first SOF frame header (marker, precision, pixels, component count,
+//!   and component-specification fields).
+//! - **GIF** (`GIF87a` / `GIF89a`): logical screen descriptor pixel dimensions.
+//! - **BMP**: 12-byte `BITMAPCOREHEADER` and >= 40-byte `BITMAPINFOHEADER`/V4/V5 headers, giving
+//!   pixel dimensions, palette class, and truecolor flag.
+//! - **TIFF**: classic TIFF (`II*\0` / `MM\0*`) first-IFD tags for pixel dimensions, bilevel
+//!   palette class, and RGB flag.
 
 use crate::PaletteClass;
 
@@ -27,6 +35,49 @@ pub struct ImageHeader {
     pub density: Option<(u32, u32, DensityUnit)>,
 }
 
+/// Parsed header of a Windows BMP file (`BITMAPCOREHEADER` or `BITMAPINFOHEADER`/V4/V5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BmpHeader {
+    /// The width and the height, in pixels.
+    pub pixels: (usize, usize),
+    /// The palette class of a 1-, 4-, or 8-bpp BMP, matching [`png_palette_class`].
+    pub palette: Option<PaletteClass>,
+    /// Whether the BMP stores direct RGB(A) color samples (16, 24, or 32 bpp).
+    pub truecolor: bool,
+}
+
+/// Parsed first-IFD header of a classic TIFF file (`II*\0` or `MM\0*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TiffHeader {
+    /// The width and the height, in pixels.
+    pub pixels: (usize, usize),
+    /// [`PaletteClass::OneBit`] for 1-bit bilevel grayscale TIFFs.
+    pub palette: Option<PaletteClass>,
+    /// Whether the TIFF stores RGB (`PhotometricInterpretation = 2`) or multi-channel (>= 3
+    /// samples/pixel) color.
+    pub rgb: bool,
+}
+
+/// Parsed first SOF frame header (and preceding JFIF density, if any) of a JPEG file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct JpegFrame<'a> {
+    /// The SOF marker byte (for example `0xC0` baseline, `0xC2` progressive).
+    pub marker: u8,
+    /// Sample precision in bits (typically `8`).
+    pub precision: u8,
+    /// The width and the height, in pixels.
+    pub pixels: (usize, usize),
+    /// Number of color components (1 = gray, 3 = RGB/YCbCr, 4 = CMYK/YCCK).
+    pub components: u8,
+    /// JFIF `APP0` density encountered before the frame header, if any.
+    pub density: Option<(u32, u32, DensityUnit)>,
+    /// Raw component-specification bytes following the component count (3 bytes per component).
+    pub component_fields: &'a [u8],
+}
+
 /// The type of the PNG chunk of the header, which comes first.
 const IHDR: &[u8] = b"IHDR";
 
@@ -38,6 +89,9 @@ const PLTE: &[u8] = b"PLTE";
 
 /// The type of the PNG chunk of the transparency.
 const TRNS: &[u8] = b"tRNS";
+
+/// The PNG color type of grayscale.
+const PNG_GRAY: u8 = 0;
 
 /// The PNG color type of a palette.
 const PNG_PALETTE: u8 = 3;
@@ -61,21 +115,174 @@ const JFIF: &[u8] = b"JFIF\0";
 /// 6..10 little-endian).
 #[must_use]
 pub fn gif_pixels(data: &[u8]) -> Option<(usize, usize)> {
-    let head = data.get(6..10)?;
-    let w = u16::from_le_bytes([*head.first()?, *head.get(1)?]);
-    let h = u16::from_le_bytes([*head.get(2)?, *head.get(3)?]);
+    let w = le16(data, 6)?;
+    let h = le16(data, 8)?;
     (w > 0 && h > 0).then_some((usize::from(w), usize::from(h)))
 }
 
-/// The pixel size `(width, height)` from a Windows BMP DIB header (`BITMAPINFOHEADER`, bytes
-/// 18..26 little-endian signed 32-bit integers).
+/// The pixel size `(width, height)` from a Windows BMP file (`BITMAPCOREHEADER` 12-byte header or
+/// `BITMAPINFOHEADER` >= 40-byte header and its V4/V5 extensions).
 #[must_use]
 pub fn bmp_pixels(data: &[u8]) -> Option<(usize, usize)> {
-    let w_bytes: [u8; 4] = data.get(18..22)?.try_into().ok()?;
-    let h_bytes: [u8; 4] = data.get(22..26)?.try_into().ok()?;
-    let w = usize::try_from(i32::from_le_bytes(w_bytes)).ok()?;
-    let h = usize::try_from(i32::from_le_bytes(h_bytes).unsigned_abs()).ok()?;
-    (w > 0 && h > 0).then_some((w, h))
+    (data.get(..2) == Some(b"BM")).then_some(())?;
+    let dib_size = le32(data, 14)?;
+    bmp_dimensions(data, dib_size)
+}
+
+/// Reads the pixel size, palette class, and truecolor flag of a Windows BMP file
+/// (`BITMAPCOREHEADER` or `BITMAPINFOHEADER` and its V4/V5 extensions).
+#[must_use]
+pub fn bmp_header(data: &[u8]) -> Option<BmpHeader> {
+    (data.get(..2) == Some(b"BM")).then_some(())?;
+    let dib_size = le32(data, 14)?;
+    let pixels = bmp_dimensions(data, dib_size)?;
+    let (bpp, entry_bytes, clr_used) = if dib_size == 12 {
+        (le16(data, 24)?, 3_usize, 0_usize)
+    } else if dib_size >= 40 {
+        let bpp = le16(data, 28)?;
+        let clr_used = le32(data, 46)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+        (bpp, 4_usize, clr_used)
+    } else {
+        return None;
+    };
+    let palette = bmp_palette_class(data, dib_size, bpp, entry_bytes, clr_used);
+    Some(BmpHeader {
+        pixels,
+        palette,
+        truecolor: matches!(bpp, 16 | 24 | 32),
+    })
+}
+
+/// Reads the positive pixel dimensions from a BMP DIB header of `dib_size` bytes.
+fn bmp_dimensions(data: &[u8], dib_size: u32) -> Option<(usize, usize)> {
+    if dib_size == 12 {
+        let (w, h) = (le16(data, 18)?, le16(data, 20)?);
+        (w > 0 && h > 0).then_some((usize::from(w), usize::from(h)))
+    } else if dib_size >= 40 {
+        let w = usize::try_from(le32(data, 18)?.cast_signed()).ok()?;
+        let h = usize::try_from(le32(data, 22)?.cast_signed().unsigned_abs()).ok()?;
+        (w > 0 && h > 0).then_some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Returns the [`PaletteClass`] of a paletted BMP (1-, 4-, or 8-bpp), matching
+/// [`png_palette_class`]: 1-bpp is always [`PaletteClass::OneBit`], while 4- and 8-bpp classify as
+/// color palettes only when at least one palette entry is non-gray.
+fn bmp_palette_class(
+    data: &[u8],
+    dib_size: u32,
+    bpp: u16,
+    entry_bytes: usize,
+    clr_used: usize,
+) -> Option<PaletteClass> {
+    let class = match bpp {
+        1 => return Some(PaletteClass::OneBit),
+        4 => PaletteClass::FourBitColor,
+        8 => PaletteClass::EightBitColor,
+        _ => return None,
+    };
+    let entries = if clr_used > 0 {
+        clr_used
+    } else {
+        1_usize << bpp
+    };
+    let pal_start = 14_usize.checked_add(usize::try_from(dib_size).ok()?)?;
+    let pixel_offset = usize::try_from(le32(data, 10)?).ok()?;
+    let pal_end = pal_start
+        .checked_add(entries.checked_mul(entry_bytes)?)?
+        .min(pixel_offset)
+        .min(data.len());
+    let has_color = data
+        .get(pal_start..pal_end)?
+        .chunks_exact(entry_bytes)
+        .any(|entry| matches!(entry, [blue, green, red, ..] if blue != green || green != red));
+    has_color.then_some(class)
+}
+
+/// The pixel size `(width, height)` from the first IFD of a classic TIFF file.
+#[must_use]
+pub fn tiff_pixels(data: &[u8]) -> Option<(usize, usize)> {
+    tiff_header(data).map(|header| header.pixels)
+}
+
+/// Reads the pixel size, bilevel palette class, and RGB flag from the first IFD of a classic TIFF.
+#[must_use]
+pub fn tiff_header(data: &[u8]) -> Option<TiffHeader> {
+    let le = match data.get(..4) {
+        Some(b"II*\0") => true,
+        Some(b"MM\0*") => false,
+        _ => return None,
+    };
+    let ifd = usize::try_from(endian_u32(data, 4, le)?).ok()?;
+    let count = endian_u16(data, ifd, le).map_or(0, usize::from).min(256);
+    let mut fields = TiffFields::default();
+    for idx in 0..count {
+        let Some(entry) = ifd
+            .checked_add(2)
+            .and_then(|base| base.checked_add(idx * 12))
+        else {
+            break;
+        };
+        if let (Some(tag), Some(val)) = (
+            endian_u16(data, entry, le),
+            tiff_entry_scalar(data, entry, le),
+        ) {
+            apply_tiff_tag(&mut fields, tag, val);
+        }
+    }
+    if fields.width == 0 || fields.height == 0 {
+        return None;
+    }
+    let one_bit = fields.bps == Some(1)
+        && fields.spp.unwrap_or(1) == 1
+        && matches!(fields.photometric, Some(0 | 1));
+    let rgb = fields.photometric == Some(2) || fields.spp.is_some_and(|n| n >= 3);
+    Some(TiffHeader {
+        pixels: (fields.width, fields.height),
+        palette: one_bit.then_some(PaletteClass::OneBit),
+        rgb,
+    })
+}
+
+/// Parsed tags from the first IFD of a classic TIFF file.
+#[derive(Default)]
+struct TiffFields {
+    width: usize,
+    height: usize,
+    bps: Option<u32>,
+    photometric: Option<u32>,
+    spp: Option<u32>,
+}
+
+/// Reads the inline scalar `SHORT` or `LONG` value of one TIFF IFD entry.
+fn tiff_entry_scalar(data: &[u8], entry: usize, le: bool) -> Option<u32> {
+    let kind = endian_u16(data, entry.checked_add(2)?, le)?;
+    let count = endian_u32(data, entry.checked_add(4)?, le)?;
+    if count != 1 {
+        return None;
+    }
+    let val_off = entry.checked_add(8)?;
+    match kind {
+        3 => Some(u32::from(endian_u16(data, val_off, le)?)),
+        4 => endian_u32(data, val_off, le),
+        _ => None,
+    }
+}
+
+/// Applies one scalar TIFF IFD entry `(tag, val)` onto `fields`.
+fn apply_tiff_tag(fields: &mut TiffFields, tag: u16, val: u32) {
+    match tag {
+        256 => fields.width = usize::try_from(val).unwrap_or(0),
+        257 => fields.height = usize::try_from(val).unwrap_or(0),
+        258 => fields.bps = Some(val),
+        262 => fields.photometric = Some(val),
+        277 => fields.spp = Some(val),
+        _ => {}
+    }
 }
 
 /// The header of the PNG file `data`.
@@ -101,12 +308,19 @@ fn png_density(data: &[u8]) -> Option<(u32, u32, DensityUnit)> {
 }
 
 /// The class of the palette of the PNG file `data` ([`PaletteClass`]): none for another color
-/// type, a palette with a `tRNS` chunk, a palette of 2 bits, a palette of more than 1 bit whose
-/// entries are all gray, or a file whose `PLTE` chunk the walk of the chunks does not reach
-/// before the data.
+/// type (except 1-bit grayscale without a `tRNS` chunk, which classifies as
+/// [`PaletteClass::OneBit`]), a palette with a `tRNS` chunk, a palette of 2 bits, a palette of
+/// more than 1 bit whose entries are all gray, or a file whose `PLTE` chunk the walk of the
+/// chunks does not reach before the data.
 #[must_use]
 pub fn png_palette_class(data: &[u8]) -> Option<PaletteClass> {
-    (png_color_type(data) == Some(PNG_PALETTE)).then_some(())?;
+    let color_type = png_color_type(data)?;
+    if color_type == PNG_GRAY {
+        let is_one_bit = data.get(24) == Some(&1);
+        let has_trns = png_chunks(data).any(|(kind, _)| kind == TRNS);
+        return (is_one_bit && !has_trns).then_some(PaletteClass::OneBit);
+    }
+    (color_type == PNG_PALETTE).then_some(())?;
     let mut palette = None;
     for (kind, body) in png_chunks(data) {
         if kind == TRNS {
@@ -195,32 +409,87 @@ fn png_chunks(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
+/// The first SOF frame header (and preceding JFIF density, if any) of the JPEG file `data`.
+///
+/// Follows ITU-T T.81 Annex B: verifies the SOI marker (`0xFF 0xD8`), skips any `0xFF` fill bytes
+/// before each marker, ignores standalone markers (`0x01`, `0xD0..=0xD8`), records JFIF `APP0`
+/// density, and returns at the first SOF marker (`0xC0..=0xC3`, `0xC5..=0xC7`, `0xC9..=0xCB`,
+/// `0xCD..=0xCF`).
+#[must_use]
+pub fn jpeg_frame(data: &[u8]) -> Option<JpegFrame<'_>> {
+    (data.get(..2) == Some(&[0xFF, 0xD8])).then_some(())?;
+    let mut density = None;
+    let mut at = 2_usize;
+    while let Some((marker, body, end)) = next_jpeg_segment(data, at) {
+        if is_sof_marker(marker) {
+            return parse_sof_body(marker, body, density);
+        }
+        if marker == APP0 {
+            density = jfif_density(body).or(density);
+        }
+        at = end;
+    }
+    None
+}
+
+/// Advances to the next sized JPEG segment before EOI/SOS, skipping standalone markers and `0xFF`
+/// fill bytes.
+fn next_jpeg_segment(data: &[u8], mut at: usize) -> Option<(u8, &[u8], usize)> {
+    loop {
+        let (marker, next) = next_jpeg_marker(data, at)?;
+        match marker {
+            0x00 | 0xD9 | 0xDA => return None,
+            0x01 | 0xD0..=0xD8 => at = next,
+            _ => {
+                let length = usize::from(be16(data, next)?);
+                let end = next.checked_add(length)?;
+                let body = data.get(next.checked_add(2)?..end)?;
+                return Some((marker, body, end));
+            }
+        }
+    }
+}
+
+fn parse_sof_body(
+    marker: u8,
+    body: &[u8],
+    density: Option<(u32, u32, DensityUnit)>,
+) -> Option<JpegFrame<'_>> {
+    Some(JpegFrame {
+        marker,
+        precision: *body.first()?,
+        pixels: (usize::from(be16(body, 3)?), usize::from(be16(body, 1)?)),
+        components: *body.get(5)?,
+        density,
+        component_fields: body.get(6..)?,
+    })
+}
+
 /// The header of the JPEG file `data`.
 #[must_use]
 pub fn jpeg_header(data: &[u8]) -> Option<ImageHeader> {
-    let mut density = None;
-    let mut at = 2;
-    loop {
-        let (&mark, &kind) = (data.get(at)?, data.get(at + 1)?);
-        if mark != 0xff {
-            return None;
-        }
-        let frame = matches!(kind, 0xc0..=0xcf) && !matches!(kind, 0xc4 | 0xc8 | 0xcc);
-        if frame {
-            let pixels = (
-                usize::from(be16(data, at + 7)?),
-                usize::from(be16(data, at + 5)?),
-            );
-            return Some(ImageHeader { pixels, density });
-        }
-        let length = usize::from(be16(data, at + 2)?);
-        if kind == APP0
-            && let Some(segment) = data.get(at + 4..at + 2 + length)
-        {
-            density = jfif_density(segment).or(density);
-        }
-        at += 2 + length;
+    let frame = jpeg_frame(data)?;
+    Some(ImageHeader {
+        pixels: frame.pixels,
+        density: frame.density,
+    })
+}
+
+/// Advances past the leading `0xFF` marker prefix and any `0xFF` fill bytes, returning
+/// `(marker, after_marker)`.
+fn next_jpeg_marker(data: &[u8], mut at: usize) -> Option<(u8, usize)> {
+    (data.get(at) == Some(&0xFF)).then_some(())?;
+    while data.get(at) == Some(&0xFF) {
+        at = at.checked_add(1)?;
     }
+    Some((*data.get(at)?, at.checked_add(1)?))
+}
+
+const fn is_sof_marker(marker: u8) -> bool {
+    matches!(
+        marker,
+        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+    )
 }
 
 /// The density of the JFIF `APP0` segment `segment`, after its length: none for another
@@ -240,23 +509,52 @@ fn jfif_density(segment: &[u8]) -> Option<(u32, u32, DensityUnit)> {
 
 /// The big-endian 32-bit number at `at` of `data`.
 fn be32(data: &[u8], at: usize) -> Option<u32> {
-    let bytes: [u8; 4] = data.get(at..at.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_be_bytes(bytes))
+    endian_u32(data, at, false)
 }
 
 /// The big-endian 16-bit number at `at` of `data`.
 fn be16(data: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([
-        *data.get(at)?,
-        *data.get(at.checked_add(1)?)?,
-    ]))
+    endian_u16(data, at, false)
+}
+
+/// The little-endian 16-bit number at `at` of `data`.
+fn le16(data: &[u8], at: usize) -> Option<u16> {
+    endian_u16(data, at, true)
+}
+
+/// The little-endian 32-bit number at `at` of `data`.
+fn le32(data: &[u8], at: usize) -> Option<u32> {
+    endian_u32(data, at, true)
+}
+
+/// Reads a `u16` at `at` in `data` with little-endian (`le = true`) or big-endian byte order.
+fn endian_u16(data: &[u8], at: usize, le: bool) -> Option<u16> {
+    let bytes: [u8; 2] = data.get(at..at.checked_add(2)?)?.try_into().ok()?;
+    Some(if le {
+        u16::from_le_bytes(bytes)
+    } else {
+        u16::from_be_bytes(bytes)
+    })
+}
+
+/// Reads a `u32` at `at` in `data` with little-endian (`le = true`) or big-endian byte order.
+fn endian_u32(data: &[u8], at: usize, le: bool) -> Option<u32> {
+    let bytes: [u8; 4] = data.get(at..at.checked_add(4)?)?.try_into().ok()?;
+    Some(if le {
+        u32::from_le_bytes(bytes)
+    } else {
+        u32::from_be_bytes(bytes)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use crate::PaletteClass;
 
-    use super::{DensityUnit, jpeg_header, png_can_be_clear, png_header, png_palette_class};
+    use super::{
+        DensityUnit, bmp_header, bmp_pixels, jpeg_frame, jpeg_header, png_can_be_clear, png_header,
+        png_palette_class, tiff_header, tiff_pixels,
+    };
 
     /// A PNG file's signature and chunks, each with a CRC of zeros, which the reader does not
     /// check.
@@ -345,6 +643,24 @@ mod tests {
             (b"tRNS", vec![0]),
         ]);
         assert_eq!(png_palette_class(&after), Some(PaletteClass::EightBitColor));
+    }
+
+    #[test]
+    fn png_palette_class_recognizes_one_bit_grayscale_without_trns() {
+        let mut gray1 = ihdr(4, 4);
+        gray1[8..10].copy_from_slice(&[1, 0]);
+        let plain = png(&[(b"IHDR", gray1.clone()), (b"IDAT", vec![0])]);
+        let with_trns = png(&[
+            (b"IHDR", gray1.clone()),
+            (b"tRNS", vec![0, 1]),
+            (b"IDAT", vec![0]),
+        ]);
+        let mut gray4 = ihdr(4, 4);
+        gray4[8..10].copy_from_slice(&[4, 0]);
+        let four_bit = png(&[(b"IHDR", gray4), (b"IDAT", vec![0])]);
+        assert_eq!(png_palette_class(&plain), Some(PaletteClass::OneBit));
+        assert_eq!(png_palette_class(&with_trns), None);
+        assert_eq!(png_palette_class(&four_bit), None);
     }
 
     /// Whether a PNG file of the color type `color_type` can be clear, with a transparency
@@ -462,7 +778,84 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_skips_fill_bytes_before_markers_and_reports_frame_details() {
+        let mut file = vec![0xff, 0xd8, 0xff, 0xff, 0xff, 0xe0, 0, 16];
+        file.extend_from_slice(b"JFIF\0\x01\x02\x01\x00\x60\x00\x60\0\0");
+        file.extend_from_slice(&[0xff, 0xff, 0xc2, 0, 17, 8, 0, 20, 0, 30, 3]);
+        file.extend_from_slice(&[1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        let frame = jpeg_frame(&file).unwrap();
+        assert_eq!(frame.marker, 0xc2);
+        assert_eq!(frame.precision, 8);
+        assert_eq!(frame.pixels, (30, 20));
+        assert_eq!(frame.components, 3);
+        assert_eq!(frame.density, Some((96, 96, DensityUnit::Inch)));
+        assert_eq!(frame.component_fields.len(), 9);
+        assert_eq!(jpeg_header(&file).unwrap().pixels, (30, 20));
+    }
+
+    #[test]
     fn jpeg_cut_short_has_no_header() {
         assert_eq!(jpeg_header(b"\xff\xd8\xff\xe0 cut short"), None);
+    }
+
+    #[test]
+    fn bmp_core_header_reads_pixels_and_header() {
+        // 12-byte BITMAPCOREHEADER: 16x24, 1 plane, 24 bpp.
+        let mut core = Vec::new();
+        core.extend_from_slice(b"BM");
+        core.extend_from_slice(&26_u32.to_le_bytes());
+        core.extend_from_slice(&0_u32.to_le_bytes());
+        core.extend_from_slice(&26_u32.to_le_bytes());
+        core.extend_from_slice(&12_u32.to_le_bytes());
+        core.extend_from_slice(&16_u16.to_le_bytes());
+        core.extend_from_slice(&24_u16.to_le_bytes());
+        core.extend_from_slice(&1_u16.to_le_bytes());
+        core.extend_from_slice(&24_u16.to_le_bytes());
+        assert_eq!(bmp_pixels(&core), Some((16, 24)));
+        let parsed = bmp_header(&core).unwrap();
+        assert_eq!(parsed.pixels, (16, 24));
+        assert_eq!(parsed.palette, None);
+        assert!(parsed.truecolor);
+    }
+
+    #[test]
+    fn bmp_info_header_reads_pixels_and_header() {
+        // 40-byte BITMAPINFOHEADER with top-down negative height: 32x(-48), 1-bpp palette.
+        let mut info = Vec::new();
+        info.extend_from_slice(b"BM");
+        info.extend_from_slice(&62_u32.to_le_bytes());
+        info.extend_from_slice(&0_u32.to_le_bytes());
+        info.extend_from_slice(&62_u32.to_le_bytes());
+        info.extend_from_slice(&40_u32.to_le_bytes());
+        info.extend_from_slice(&32_i32.to_le_bytes());
+        info.extend_from_slice(&(-48_i32).to_le_bytes());
+        info.extend_from_slice(&1_u16.to_le_bytes());
+        info.extend_from_slice(&1_u16.to_le_bytes());
+        info.resize(54, 0);
+        assert_eq!(bmp_pixels(&info), Some((32, 48)));
+        let parsed = bmp_header(&info).unwrap();
+        assert_eq!(parsed.pixels, (32, 48));
+        assert_eq!(parsed.palette, Some(PaletteClass::OneBit));
+        assert!(!parsed.truecolor);
+    }
+
+    #[test]
+    fn tiff_header_reads_first_ifd_dimensions_palette_and_rgb() {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II*\0");
+        tiff.extend_from_slice(&8_u32.to_le_bytes());
+        // 4 IFD entries: width=40, height=25, bps=1, photometric=1 (BlackIsZero).
+        tiff.extend_from_slice(&4_u16.to_le_bytes());
+        for (tag, val) in [(256_u16, 40_u32), (257, 25), (258, 1), (262, 1)] {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&4_u16.to_le_bytes()); // LONG
+            tiff.extend_from_slice(&1_u32.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        assert_eq!(tiff_pixels(&tiff), Some((40, 25)));
+        let parsed = tiff_header(&tiff).unwrap();
+        assert_eq!(parsed.pixels, (40, 25));
+        assert_eq!(parsed.palette, Some(PaletteClass::OneBit));
+        assert!(!parsed.rgb);
     }
 }

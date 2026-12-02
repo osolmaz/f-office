@@ -19,7 +19,7 @@ use crate::layout::floating::Size;
 use crate::layout::metafile::PictureCut;
 use crate::layout::table::after;
 use crate::layout::{Layout, TurnedGlyphs, Within, decisions};
-use crate::lines::{Line, Piece, Placed, Step, is_space, stretches};
+use crate::lines::{Line, Piece, Placed, Step, is_space, is_trailing_space, stretches};
 use crate::params;
 use crate::props::TabKind;
 use crate::text::{
@@ -33,6 +33,10 @@ pub(super) struct VisualOrder<'a> {
     /// For each piece in visual order, whether it lies at a right-to-left bidi level (empty
     /// when every piece is left to right).
     pub(super) rtl: &'a [bool],
+    /// For each piece in visual order, its resolved UAX 9 bidi level (`0` for left-to-right
+    /// base, `1` for right-to-left, `2` for embedded left-to-right inside right-to-left, etc.;
+    /// empty when every piece lies at level `0`).
+    pub(super) levels: &'a [u8],
     /// How many pieces at the start of the visual line hold its written text.
     pub(super) written: usize,
     /// For each visual piece, its index in the logical (reading-order) line; empty when visual
@@ -48,10 +52,15 @@ impl VisualOrder<'_> {
     pub(super) fn ltr(line: &Line) -> Self {
         Self {
             rtl: &[],
+            levels: &[],
             written: line.written(),
             logical: &[],
             stretched_bounds: (line.first_stretched(), line.last_visible()),
         }
+    }
+
+    fn level(self, visual_index: usize) -> u8 {
+        self.levels.get(visual_index).copied().unwrap_or(0)
     }
 
     fn logical_index(self, visual_index: usize) -> usize {
@@ -73,10 +82,14 @@ impl VisualOrder<'_> {
 impl Layout<'_> {
     /// Whether the glyph at `place` starts a piece of its paragraph's text, counted from
     /// `from`, and with it a new text object. In the body lines of a section with line
-    /// numbers no piece starts a text object.
+    /// numbers, or when `self.text_piece_length` is `None` (pre-mode-15 shaded or bordered
+    /// paragraph), no piece starts a text object.
     fn starts_piece(&self, place: crate::text::TextPlace, from: u32) -> bool {
+        let Some(length) = self.text_piece_length else {
+            return false;
+        };
         let numbered = self.section.line_numbers.is_some() && self.column.cell.is_none();
-        !numbered && place.starts_piece(from, self.settings.mode_rules.text_piece_length())
+        !numbered && place.starts_piece(from, length)
     }
 
     /// Whether the PDF writer counts `glyph` as the start of a run of text in reading order: at
@@ -95,13 +108,14 @@ impl Layout<'_> {
     pub(super) fn emit_visual(
         &mut self,
         line: &Line,
-        origin: Origin,
+        origin: &Origin,
     ) -> (DrawnSteps, Option<Length>) {
         let stretched_bounds = (line.first_stretched(), line.last_visible());
         let units = decisions::mixed_run_units(&self.context.quirks);
         let visual = crate::layout::bidi::visual(line, origin.right_to_left.is_some(), units);
         let order = VisualOrder {
             rtl: &visual.right_to_left,
+            levels: &visual.levels,
             written: visual.written,
             logical: &visual.order,
             stretched_bounds,
@@ -122,7 +136,7 @@ impl Layout<'_> {
         &mut self,
         line: &Line,
         order: VisualOrder<'_>,
-        origin: Origin,
+        origin: &Origin,
     ) -> (DrawnSteps, Option<Length>) {
         let tabs = self.tab_texts(line, order, origin);
         let (drawn, end, _) = self.emit_with(line, order, origin, tabs);
@@ -135,7 +149,7 @@ impl Layout<'_> {
         &mut self,
         line: &Line,
         order: VisualOrder<'_>,
-        origin: Origin,
+        origin: &Origin,
         tabs: TabTexts,
     ) -> (DrawnSteps, Option<Length>, TabTexts) {
         let (rtl, written) = (order.rtl, order.written);
@@ -145,13 +159,13 @@ impl Layout<'_> {
         let mut run: Option<RunBuilder> = None;
         let mut drawn: Option<Drawn> = None;
         let mut objects = grid::TextObjects::default();
-        let mut edge_steps = EdgeGlyphs::of_line(&self.device, (&origin, line, order), tabs);
+        let mut edge_steps = EdgeGlyphs::of_line(&self.device, (origin, line, order), tabs);
         let (mut steps, mut parts) = (Steps::default(), LigatureParts::default());
         let departures = self.width_departures(line, order, origin.space_extra);
         let exact = self.line_exact_places(line, order, origin, &departures);
-        let trailing = self.trailing_space(line, (&exact, rtl), &origin);
-        let stretches = self.right_to_left_stretches(line, &exact, rtl, origin.mark);
-        let marks = self.object_marks(line, (rtl, &stretches), &origin, &edge_steps);
+        let trailing = self.trailing_space(line, (&exact, rtl), origin);
+        let stretches = self.right_to_left_stretches(line, &exact, order, origin.mark);
+        let marks = self.object_marks(line, (rtl, &stretches), origin, &edge_steps);
         let mut stretches = stretches.into_iter().peekable();
         let mut from_right = RightToLeftPlaces::of(line.placed.len());
         self.glyph_places.clear();
@@ -165,16 +179,16 @@ impl Layout<'_> {
             );
             self.tab(
                 (index, placed, x),
-                &origin,
+                origin,
                 (&mut edge_steps, &mut steps),
                 &mut run,
             );
-            self.draw_object_and_lines(placed.piece, x, origin);
+            self.draw_object_and_lines(placed.piece, x, origin, &mut edge_steps);
             let Some(glyph) = self.drawn_glyph(placed.piece) else {
                 drawn = None;
                 objects.restart();
                 let step = self.drawingml_object_step(placed);
-                edge_steps.gap(&self.device, (index, placed, &origin), step, run.as_mut());
+                edge_steps.gap(&self.device, (index, placed, origin), step, run.as_mut());
                 continue;
             };
             edge_steps.after_label = glyph.label;
@@ -219,7 +233,7 @@ impl Layout<'_> {
                     &self.device,
                     (x, placed.advance, size, stretch),
                     (
-                        (glyph.ch, self.writer_char(&glyph)),
+                        (is_trailing_space(&placed.piece), self.writer_char(&glyph)),
                         glyph.side,
                         starts,
                         glyph.written,
@@ -256,7 +270,7 @@ impl Layout<'_> {
         exact: &[(Length, Length)],
         mut run: Option<RunBuilder>,
         (mut steps, mut edge_steps): (Steps, EdgeGlyphs),
-        origin: Origin,
+        origin: &Origin,
         written: usize,
     ) -> (DrawnSteps, Option<Length>, TabTexts) {
         edge_steps.finish(run.as_mut());
@@ -360,6 +374,7 @@ impl Layout<'_> {
             .shaper
             .device_width(
                 glyph.face,
+                glyph.ch,
                 self.shaper.width_glyph(glyph),
                 (size.units(), per_em),
             )
@@ -371,7 +386,7 @@ impl Layout<'_> {
         DeviceStep {
             size,
             measured,
-            without_bias: self.shaper.steps_without_bias(glyph.face),
+            without_bias: self.shaper.steps_without_bias(glyph.face, glyph.ch),
             rounding: self.shaper.advance_rounding(glyph),
             spacing: glyph.spacing,
             counted_extra,
@@ -456,51 +471,53 @@ impl Layout<'_> {
     ) -> RtlObjectMarks {
         let mut marks = RtlObjectMarks::of(line.placed.len());
         for stretch in stretches {
-            let drawn: Vec<Option<crate::text::Glyph>> = stretch
+            for rtl_slice in stretch
                 .glyphs
-                .iter()
-                .map(|g| {
-                    line.placed
-                        .get(g.piece)
-                        .and_then(|placed| self.drawn_glyph(placed.piece))
-                })
-                .collect();
-            let glyphs: Vec<(char, FontSide, bool)> = drawn
-                .iter()
-                .enumerate()
-                .map(|(at, glyph)| {
-                    let Some(glyph) = glyph else {
-                        return ('\0', FontSide::Open, false);
-                    };
-                    let face_change = drawn
-                        .get(at + 1)
-                        .and_then(|next| next.as_ref())
-                        .is_some_and(|next| next.face != glyph.face);
-                    (
-                        self.writer_char(glyph),
-                        self.device.writer_side(glyph.side),
-                        face_change || self.starts_text(glyph, from),
-                    )
-                })
-                .collect();
-            let starts = self.device.right_to_left_object_starts(&glyphs);
-            if !starts.reading_order {
-                continue;
-            }
-            for ((g, full), after_spaces) in stretch
-                .glyphs
-                .iter()
-                .zip(starts.full)
-                .zip(starts.after_spaces)
+                .split(|g| g.level % 2 == 0)
+                .filter(|s| !s.is_empty())
             {
-                if let Some(mark) = marks.reading_order.get_mut(g.piece) {
-                    *mark = true;
+                let drawn: Vec<Option<crate::text::Glyph>> = rtl_slice
+                    .iter()
+                    .map(|g| {
+                        line.placed
+                            .get(g.piece)
+                            .and_then(|placed| self.drawn_glyph(placed.piece))
+                    })
+                    .collect();
+                let glyphs: Vec<(char, FontSide, bool)> = drawn
+                    .iter()
+                    .enumerate()
+                    .map(|(at, glyph)| {
+                        let Some(glyph) = glyph else {
+                            return ('\0', FontSide::Open, false);
+                        };
+                        let face_change = drawn
+                            .get(at + 1)
+                            .and_then(|next| next.as_ref())
+                            .is_some_and(|next| next.face != glyph.face);
+                        (
+                            self.writer_char(glyph),
+                            self.device.writer_side(glyph.side),
+                            face_change || self.starts_text(glyph, from),
+                        )
+                    })
+                    .collect();
+                let starts = self.device.right_to_left_object_starts(&glyphs);
+                if !starts.reading_order {
+                    continue;
                 }
-                if full && let Some(mark) = marks.full.get_mut(g.piece) {
-                    *mark = true;
-                }
-                if after_spaces && let Some(mark) = marks.after_spaces.get_mut(g.piece) {
-                    *mark = true;
+                for ((g, full), after_spaces) in
+                    rtl_slice.iter().zip(starts.full).zip(starts.after_spaces)
+                {
+                    if let Some(mark) = marks.reading_order.get_mut(g.piece) {
+                        *mark = true;
+                    }
+                    if full && let Some(mark) = marks.full.get_mut(g.piece) {
+                        *mark = true;
+                    }
+                    if after_spaces && let Some(mark) = marks.after_spaces.get_mut(g.piece) {
+                        *mark = true;
+                    }
                 }
             }
         }
@@ -533,6 +550,7 @@ impl Layout<'_> {
                         let in_rtl = rtl.get(index) == Some(&true);
                         let right_to_left = steps && in_rtl;
                         let (size, _, _) = self.face_numbers(&glyph);
+                        let legacy_dash = self.legacy_rtl_dash(glyph.ch);
                         let facts = ObjectGlyph {
                             face: glyph.face,
                             ch: self.writer_char(&glyph),
@@ -542,7 +560,7 @@ impl Layout<'_> {
                             off: (self.device).object_per_glyph(
                                 glyph.offset.1,
                                 size,
-                                right_to_left,
+                                (right_to_left, legacy_dash),
                             ),
                         };
                         if glyph.part {
@@ -564,24 +582,33 @@ impl Layout<'_> {
         }
     }
 
-    /// The stretches of right-to-left text on a line, where `rtl` says for each piece whether
-    /// it lies in such text and `mark` that the line ends its paragraph. A piece with a width
-    /// that is not a drawn glyph ends a stretch, as it ends the steps of left-to-right text.
+    /// Whether `ch` uses Word's pre-Mode-15 breaking-dash path in right-to-left text.
+    fn legacy_rtl_dash(&self, ch: char) -> bool {
+        self.settings.mode_rules.draws_legacy_rtl_dash(ch)
+    }
+
+    /// The stretches of right-to-left text (and any embedded left-to-right runs at bidi level
+    /// `>= 1` within them) on a line, where `order` gives each piece's bidi level and logical
+    /// index, and `mark` says that the line ends its paragraph. A piece with a width that is not
+    /// a drawn glyph ends a stretch, as it ends the steps of left-to-right text.
     fn right_to_left_stretches(
         &self,
         line: &Line,
         exact: &[(Length, Length)],
-        rtl: &[bool],
+        order: VisualOrder<'_>,
         mark: bool,
     ) -> Vec<Stretch> {
+        if order.levels.is_empty() {
+            return Vec::new();
+        }
         let mut stretches: Vec<Stretch> = Vec::new();
         let mut open = false;
-        let pieces = line.placed.iter().zip(exact).zip(rtl).enumerate();
-        for (index, ((placed, &(x, stretch)), &right_to_left)) in pieces {
+        for (index, (placed, &(x, stretch))) in line.placed.iter().zip(exact).enumerate() {
             let glyph = self.drawn_glyph(placed.piece);
             let advance = placed.advance + stretch;
             let gap = glyph.is_none() && placed.advance != Length::ZERO;
-            if !right_to_left || gap {
+            let level = order.level(index);
+            if level == 0 || gap {
                 if let Some(last) = stretches.last_mut().filter(|_| open) {
                     last.next = glyph.filter(|g| !g.part).map_or(After::Other, |g| {
                         After::Glyph(advance, self.device_step(&g, self.size_of(&g)))
@@ -595,10 +622,14 @@ impl Layout<'_> {
             };
             let glyph = StretchGlyph {
                 piece: index,
+                logical: order.logical_index(index),
+                level,
                 x,
                 advance,
                 stretch,
+                spacing: self.steps_extra(&glyph),
                 device: self.device_step(&glyph, self.size_of(&glyph)),
+                legacy_dash: level % 2 == 1 && self.legacy_rtl_dash(glyph.ch),
             };
             match stretches.last_mut() {
                 Some(last) if open => last.glyphs.push(glyph),
@@ -609,6 +640,9 @@ impl Layout<'_> {
             }
             open = true;
         }
+        // A pure-LTR span (all glyphs at even bidi level, e.g., Latin-only text inside a `w:bidi`
+        // paragraph) has no right-to-left text to mirror and stays on the line's normal LTR steps.
+        stretches.retain(|stretch| stretch.glyphs.iter().any(|glyph| glyph.level % 2 == 1));
         stretches
     }
 
@@ -668,7 +702,7 @@ impl Layout<'_> {
     /// Paints the picture of an inline object that starts at `x`, with the bottom of the
     /// object's box on the exact baseline, or raised or lowered with its run. A picture that
     /// drops stands `drop` lower.
-    fn picture(&mut self, piece: Piece, x: Length, origin: Origin) {
+    fn picture(&mut self, piece: Piece, x: Length, origin: &Origin) {
         let Piece::Object {
             width,
             height,
@@ -697,40 +731,97 @@ impl Layout<'_> {
             }
             Within::Page | Within::Cell(_) => None,
         };
-        // A picture that reaches past its line's box can show only inside it; in a text box or
-        // a frame, only inside the box's text area.
-        let line_band = self.line_band;
+        // A picture in a text box or frame clips immediately to the box's text area; in a table
+        // cell, `CellClips` clips it to the device-snapped cell box; elsewhere it clips to its
+        // paragraph's full vertical band on this page/column once the paragraph finishes.
         let story = self.story.as_ref().map(|story| &story.kind);
-        let band = decisions::inline_picture_cut(&self.context.quirks, || match story {
+        let in_cell = self.column.cell.is_some();
+        let device = &self.device;
+        let box_cut = decisions::inline_picture_cut(&self.context.quirks, || match story {
             Some(
                 crate::layout::StoryKind::TextBox { inside, .. }
                 | crate::layout::StoryKind::Frame { inside },
-            ) => inside.map(PictureCut::Box),
-            _ => line_band.map(|(top, bottom)| PictureCut::Line(top, bottom)),
+            ) => inside.map(|edges| PictureCut::Box(edges).snapped(device)),
+            _ => None,
         });
-        let items = match upright {
-            Some(turn) => self.upright_picture(&picture, (exact_x, top, width, height), turn),
+        let defer_paragraph = box_cut.is_none()
+            && !in_cell
+            && decisions::inline_picture_cut(&self.context.quirks, || Some(())).is_some();
+        let base = self.items.len();
+        let (items, pending) = match upright {
+            Some(turn) => (
+                self.upright_picture(&picture, (exact_x, top, width, height), turn),
+                None,
+            ),
             None if picture.lies_on_device_dots() => {
                 let bottom = origin.baseline + drop - raised;
-                self.picture_on_dots(&picture, (x, bottom), (top, band))
+                let (drawn, dot_shift) =
+                    self.picture_on_dots(&picture, (x, bottom), (top, box_cut));
+                let clip = defer_paragraph
+                    .then(|| {
+                        self.paragraph_picture_clip(
+                            &picture,
+                            base,
+                            drawn.image,
+                            drawn.bounds,
+                            Some(dot_shift),
+                        )
+                    })
+                    .flatten();
+                (drawn.items, clip)
             }
-            None => self.picture_items_in(&picture, exact_x, top, band),
+            None => {
+                let drawn = self.picture_items_in(&picture, exact_x, top, box_cut);
+                let clip = defer_paragraph
+                    .then(|| {
+                        self.paragraph_picture_clip(&picture, base, drawn.image, drawn.bounds, None)
+                    })
+                    .flatten();
+                (drawn.items, clip)
+            }
         };
         self.items.extend(items);
+        if let Some(clip) = pending {
+            self.items.push_paragraph_picture(clip);
+        }
+    }
+
+    /// Builds a deferred paragraph-band clip (plus optional multi-column gutter forwarding) for an
+    /// inline picture laid out outside a text box, frame, or table cell under
+    /// `InlinePictureClip::LineBox`.
+    fn paragraph_picture_clip(
+        &self,
+        picture: &crate::picture::Picture,
+        base: usize,
+        image: std::ops::Range<usize>,
+        bounds: Option<f_office_units::Edges<Length>>,
+        dot_shift: Option<(Length, Length)>,
+    ) -> Option<crate::layout::page_items::ParagraphPictureClip> {
+        if image.is_empty() {
+            return None;
+        }
+        let column = (!picture.drops && self.story.is_none() && self.columns.len() >= 2)
+            .then_some(self.column_index);
+        Some(crate::layout::page_items::ParagraphPictureClip {
+            entries: (base + image.start)..(base + image.end),
+            bounds: bounds?,
+            dot_shift,
+            column,
+        })
     }
 
     /// Draws a picture whose image lies on the device's dots (`Picture::lies_on_device_dots`): its
     /// left edge on the dot of its place `x` on its line, its bottom on the dot of `bottom`, the
     /// line's baseline on the device with the picture's drop and raise, and its width and
     /// height in the nearest whole dots, a half up; then each edge in the nearest twip, a half
-    /// up. Its image shows nothing outside `band`, where it has one, taken along with the
-    /// picture from its exact place, whose room has its top at `exact_top`.
+    /// up. Returns the drawn items together with the `(top, bottom)` shift from the exact place
+    /// so deferred paragraph cuts move with the picture's own edges.
     fn picture_on_dots(
         &mut self,
         picture: &crate::picture::Picture,
         (x, bottom): (Length, Length),
         (exact_top, band): (Length, Option<PictureCut>),
-    ) -> Vec<Item> {
+    ) -> (crate::layout::metafile::DrawnPicture, (Length, Length)) {
         let device = self.device;
         let (left, bottom) = (device.snap(x), device.snap(bottom));
         let (right, top) = (
@@ -741,12 +832,14 @@ impl Layout<'_> {
             [left, top, right, bottom].map(|edge| edge.nearest_whole(Length::UNITS_PER_TWIP));
         let mut drawn = picture.clone();
         (drawn.width, drawn.height) = (right - left, bottom - top);
-        // A line's box moves with the picture's own edges, so that it cuts the picture on the
-        // dots where it cuts the picture at its exact place.
         let exact_top = exact_top + picture.top;
         let exact_bottom = exact_top + picture.height;
-        let band = band.map(|band| band.moved((top - exact_top, bottom - exact_bottom)));
-        self.picture_items_in(&drawn, left - picture.left, top - picture.top, band)
+        let shift = (top - exact_top, bottom - exact_bottom);
+        let band = band.map(|band| band.moved(shift));
+        (
+            self.picture_items_in(&drawn, left - picture.left, top - picture.top, band),
+            shift,
+        )
     }
 
     /// Draws a picture in the frame of a turned cell whose turn onto the page is `turn`, in its
@@ -777,8 +870,16 @@ impl Layout<'_> {
         )
     }
 
-    /// Draws any inline picture, inline drawing, or rule/line piece at `(x, origin)`.
-    fn draw_object_and_lines(&mut self, piece: Piece, x: Length, origin: Origin) {
+    /// Draws any inline picture, inline drawing, or rule/line piece at `(x, origin)`, aligning
+    /// check boxes with `edge_steps`.
+    fn draw_object_and_lines(
+        &mut self,
+        piece: Piece,
+        x: Length,
+        origin: &Origin,
+        edge_steps: &mut EdgeGlyphs,
+    ) {
+        let x = edge_steps.piece_x(&self.device, piece, x);
         self.picture(piece, x, origin);
         self.inline_drawing(piece, x, origin);
         self.draw_lines_of(piece, x, origin.baseline);
@@ -792,7 +893,7 @@ impl Layout<'_> {
         &self,
         line: &Line,
         order: VisualOrder<'_>,
-        origin: Origin,
+        origin: &Origin,
         departures: &[Length],
     ) -> Vec<(Length, Length)> {
         let mut exact = exact_places(line, order, origin, departures);
@@ -810,33 +911,38 @@ impl Layout<'_> {
         exact
     }
 
-    /// The whole-dot device step across a DrawingML inline object (`wp:inline`, excluding VML),
-    /// when the device continues right-edge steps across inline objects; `None` for VML objects
-    /// and non-object pieces.
+    /// The whole-dot device step across a DrawingML inline object (`wp:inline`, excluding VML) or
+    /// a `FORMCHECKBOX` form field, when the device continues right-edge steps across inline
+    /// objects; `None` for VML objects and other pieces.
     fn drawingml_object_step(&self, placed: &Placed) -> Option<Length> {
-        let Piece::Object {
-            picture, drawing, ..
-        } = placed.piece
-        else {
-            return None;
-        };
-        let drawingml = match (picture, drawing) {
-            (Some(index), _) => self.output.pictures.get(index).is_some_and(|p| !p.drops),
-            (_, Some(index)) => self
-                .output
-                .drawing(index)
-                .is_some_and(|d| d.extent.is_some()),
-            (None, None) => false,
-        };
-        drawingml
-            .then(|| grid::EdgeSteps::inline_object_step(&self.device, placed.advance))
-            .flatten()
+        match placed.piece {
+            Piece::CheckBox { width, .. } => {
+                grid::EdgeSteps::inline_object_step(&self.device, width)
+                    .map(|_| self.device.snap(width))
+            }
+            Piece::Object {
+                picture, drawing, ..
+            } => {
+                let drawingml = match (picture, drawing) {
+                    (Some(index), _) => self.output.pictures.get(index).is_some_and(|p| !p.drops),
+                    (_, Some(index)) => self
+                        .output
+                        .drawing(index)
+                        .is_some_and(|d| d.extent.is_some()),
+                    (None, None) => false,
+                };
+                drawingml
+                    .then(|| grid::EdgeSteps::inline_object_step(&self.device, placed.advance))
+                    .flatten()
+            }
+            _ => None,
+        }
     }
 
     /// Draws the shape and the text box of an inline drawing that starts at `x`, with the
     /// bottom of its room on the baseline, or raised or lowered with its run, in the order of
     /// the text. A drawing that drops stands `drop` lower.
-    fn inline_drawing(&mut self, piece: Piece, x: Length, origin: Origin) {
+    fn inline_drawing(&mut self, piece: Piece, x: Length, origin: &Origin) {
         let Piece::Object {
             height,
             raised,
@@ -1994,7 +2100,7 @@ fn written_end(
 fn exact_places(
     line: &Line,
     order: VisualOrder<'_>,
-    origin: Origin,
+    origin: &Origin,
     departures: &[Length],
 ) -> Vec<(Length, Length)> {
     let mut extra = Length::ZERO;
@@ -2003,7 +2109,8 @@ fn exact_places(
         .enumerate()
         .map(|(index, placed)| {
             extra += inner_mark_shrink_before(line, index, origin.mark_shrink, origin.mark_sides)
-                + origin.gap_extra * i64::from(spread_gap(line, index));
+                + origin.gap_extra * i64::from(spread_gap(line, index))
+                + origin.end_share.before(index);
             let x = origin.x + placed.x + extra;
             // A space that a justified line stretches or shrinks takes the edge of its
             // justified width in the device's steps, and so does a piece that the line narrows.
@@ -2111,18 +2218,27 @@ enum After {
     Other,
 }
 
-/// A drawn glyph of a stretch of right-to-left text.
+/// A drawn glyph of a stretch of right-to-left text (or an embedded left-to-right run within it).
 struct StretchGlyph {
-    /// The index of its piece on the line.
+    /// The index of its piece on the line (in visual order).
     piece: usize,
+    /// Its index in logical (reading) order.
+    logical: usize,
+    /// Its resolved UAX 9 bidi level (`>= 1`).
+    level: u8,
     /// Its exact place.
     x: Length,
     /// Its advance, with what a justified line adds to it.
     advance: Length,
     /// What a justified line adds to it.
     stretch: Length,
+    /// What the device steps in whole dots on its own after it (`Layout::steps_extra`).
+    spacing: Length,
     /// How the device steps it, as it steps a glyph of left-to-right text.
     device: DeviceStep,
+    /// Whether the glyph is a pre-Mode-15 breaking dash (`-`, `–`, `—`) in right-to-left text,
+    /// placed at the left edge of its stepped slot minus one device dot.
+    legacy_dash: bool,
 }
 
 /// How the device steps one glyph ([`Layout::device_step`]): its size, its measured device
@@ -2248,6 +2364,52 @@ impl RightToLeftPlaces {
         if let Some(slot) = self.checks.get_mut(index) {
             *slot = check;
         }
+    }
+}
+
+/// One glyph of a bidi stretch after its reading-order device step.
+#[derive(Clone, Copy)]
+struct SteppedBidi {
+    piece: usize,
+    is_rtl: bool,
+    at: Length,
+    own: Length,
+    legacy_dash: bool,
+}
+
+/// Places the reading-order `stepped` slots of a bidi stretch into `out` in visual order,
+/// walking from `end` leftward by each glyph's stepped slot width (`next_at - at`, using
+/// `tail_end` after the reading-order last glyph). Right-to-left glyphs sit at
+/// `slot_right - own` (or `slot_left - 1 dot` for pre-Mode-15 breaking dashes); embedded
+/// left-to-right glyphs sit at `slot_left`.
+fn place_stepped_stretch(
+    device: &Device,
+    stepped: &[SteppedBidi],
+    visual_to_stepped: &[usize],
+    (end, tail_end): (Length, Length),
+    out: &mut RightToLeftPlaces,
+) {
+    let mut right = end;
+    for &stepped_idx in visual_to_stepped.iter().rev() {
+        let Some(&entry) = stepped.get(stepped_idx) else {
+            continue;
+        };
+        let next_at = stepped
+            .get(stepped_idx + 1)
+            .map_or(tail_end, |next| next.at);
+        let slot_width = next_at - entry.at;
+        let left = right - slot_width;
+        let place = if entry.is_rtl {
+            device.right_to_left_place(
+                right,
+                (Length::ZERO, entry.own),
+                entry.legacy_dash.then_some(slot_width),
+            )
+        } else {
+            left
+        };
+        out.place_at(entry.piece, place);
+        right = left;
     }
 }
 
@@ -2394,13 +2556,37 @@ impl EdgeGlyphs {
         }
     }
 
+    /// The horizontal position at which a non-glyph piece is drawn: check boxes join any active
+    /// aligned-tab segment and continue from the preceding glyph cursor, while other pieces keep
+    /// their exact place `x`.
+    fn piece_x(&mut self, device: &Device, piece: Piece, x: Length) -> Length {
+        match piece {
+            Piece::CheckBox { width, .. } => self.tabs.check_box(device, &self.edge, x, width),
+            _ => x,
+        }
+    }
+
+    /// Advances the step state across a non-tab gap with a width, restoring any active aligned-tab
+    /// segment offset across a check box.
+    fn step_non_tab_gap(&mut self, device: &Device, piece: Piece, object_step: Option<Length>) {
+        if let Some(step) = object_step {
+            self.edge.after_inline_object(device, step);
+        } else {
+            self.edge.gap(device);
+        }
+        if matches!(piece, Piece::CheckBox { .. }) {
+            self.edge.with_stop_nudge(self.tabs.offset());
+        }
+    }
+
     /// After a `placed` piece that is not a glyph: one with a width ends the text object, and
     /// the next glyph goes to the nearest dot of its exact place. After a tab or the gap after a
     /// list label it starts a segment there; after another piece with a width, such as an inline
     /// object, the device's segment rule says whether it does. A mark without width keeps the
     /// steps of the glyphs around it, except the end of a note's own mark, after which the
-    /// device's quirk may start the steps again. Every piece that is not a glyph ends the text after a tab
-    /// to a right or a center stop ([`TabTexts`]), and a tab to such a stop starts one.
+    /// device's quirk may start the steps again. Every piece that is not a glyph or check box ends
+    /// the text after a tab to a right or a center stop ([`TabTexts`]), and a tab to such a stop
+    /// starts one.
     fn gap(
         &mut self,
         device: &Device,
@@ -2418,10 +2604,8 @@ impl EdgeGlyphs {
                 self.edge.with_stop_nudge(
                     stop_nudge(device, (origin.start, origin.own), placed) + origin.segment_rest,
                 );
-            } else if let Some(step) = object_step {
-                self.edge.after_inline_object(device, step);
             } else {
-                self.edge.gap(device);
+                self.step_non_tab_gap(device, placed.piece, object_step);
             }
             self.objects.restart();
             self.finish(run);
@@ -2457,8 +2641,8 @@ impl EdgeGlyphs {
         &mut self,
         device: &Device,
         (x, advance, size, stretch): (Length, Length, Length, Length),
-        ((ch, writer_ch), glyph_side, starts, written, spacing): (
-            (char, char),
+        ((trailing_space, writer_ch), glyph_side, starts, written, spacing): (
+            (bool, char),
             FontSide,
             bool,
             Option<u16>,
@@ -2483,7 +2667,7 @@ impl EdgeGlyphs {
             // quirk: DeviceAdvance (src/quirks.rs)
             let extra = crate::grid::GlyphExtra::of(stretch, spacing);
             self.edge.with_extra(extra);
-            if let Some(dot) = self.tabs.take_start() {
+            if let Some(dot) = self.tabs.take_start(x) {
                 self.edge.with_stop_nudge(dot - x);
             }
             let place = self.edge.place(device, numbers, x, advance + stretch);
@@ -2493,7 +2677,7 @@ impl EdgeGlyphs {
             let place = self.scaled_place(device, place, x);
             place + self.end_move(device, numbers, last, place - x)
         } + self.shift;
-        self.tabs.glyph(place, (x, advance), ch == ' ');
+        self.tabs.glyph(place, (x, advance), trailing_space);
         if self
             .objects
             .starts(writer_ch, device.writer_side(glyph_side), starts)
@@ -2554,28 +2738,70 @@ impl EdgeGlyphs {
         device.trailing_space_move(at, (space.x, space.end, space.edge), self.edge.started())
     }
 
-    /// Places the glyphs of a stretch of right-to-left text, given from the left, into
-    /// `places` by the index of their pieces. The line's steps run in reading order: they
-    /// take the stretch's glyphs from its right end, each at the exact place that the text
-    /// before it in reading order gives it, from the stretch's exact left edge, or, when the
-    /// stretch starts the line's steps, from the place that the device gives
-    /// ([`Device::right_to_left_origin`]), and go on from the stretch's last glyph to the text
-    /// after it at its own exact places. The glyphs are then drawn mirrored
-    /// in the span that the steps give the stretch: from its first glyph's place to the place
-    /// that the steps give the piece after it, or, with none, to its last glyph's place plus
-    /// that glyph's step. Each glyph steps as the device steps right-to-left text
-    /// ([`Device::right_to_left_step`]): by its own device step, as a glyph of left-to-right
-    /// text does, or by its advance at the nearest dot. Its span on the device is its advance
-    /// rounded plus what its device width adds, its device width; a stretched space spans its
-    /// advance with the stretch, or its own advance alone, as the quirk
-    /// `RightToLeftJustifiedLine` says. What the edge check found at each glyph as the steps
-    /// placed it goes to `out` too, for the record of the drawn glyph.
+    /// Steps one glyph of a bidi stretch in reading order at exact position `read`, returning
+    /// its stepped entry and recording its edge check in `out`.
+    fn step_stretch_glyph(
+        &mut self,
+        device: &Device,
+        numbers: (Length, Length, Length),
+        own_steps: bool,
+        read: Length,
+        glyph: &StretchGlyph,
+        out: &mut RightToLeftPlaces,
+    ) -> SteppedBidi {
+        let is_rtl = glyph.level % 2 == 1;
+        // A stretched space spans its own step, beside the glyph before it in reading order, or
+        // its stretched width.
+        let spanned = if is_rtl && own_steps {
+            glyph.advance - glyph.stretch
+        } else {
+            glyph.advance
+        };
+        let own = device.snap(spanned + numbers.0) + glyph.device.widens(device, numbers.0);
+        let mut stepped_device = glyph.device;
+        let extra = crate::grid::GlyphExtra::of(
+            glyph.stretch,
+            if is_rtl { Length::ZERO } else { glyph.spacing },
+        );
+        if is_rtl {
+            (stepped_device.measured, stepped_device.without_bias) = device.right_to_left_step(
+                &mut self.edge,
+                (glyph.device.measured, glyph.device.without_bias),
+            );
+        } else {
+            self.edge.with_extra(extra);
+            self.edge
+                .with_counted_share(self.share_excesses.get(glyph.piece).copied().flatten());
+        }
+        let at = stepped_device.place(&mut self.edge, device, numbers, (read, glyph.advance));
+        out.check(glyph.piece, self.edge.take_checked());
+        if extra.length() != Length::ZERO {
+            self.edge.after_extra(extra);
+        }
+        SteppedBidi {
+            piece: glyph.piece,
+            is_rtl,
+            at,
+            own,
+            legacy_dash: glyph.legacy_dash,
+        }
+    }
+
+    /// Places the glyphs of a bidi stretch (right-to-left text and any embedded left-to-right
+    /// runs at bidi level `>= 1` within it), given in visual order from the left, into `out` by
+    /// the index of their pieces. The line's steps run in reading order: they sort the stretch's
+    /// glyphs by logical index, step each glyph at the exact place that the text before it in
+    /// reading order gives (starting from [`Device::right_to_left_origin`] when the stretch
+    /// starts the line's steps), and continue on from the stretch's last glyph to the text after
+    /// it. Each right-to-left glyph steps as [`Device::right_to_left_step`] says, while embedded
+    /// left-to-right glyphs keep left-to-right device widths, bias, spacing and justified shares.
+    /// The stepped slots are then laid out in visual order from `end` leftward
+    /// ([`place_stepped_stretch`]).
     fn place_stretch(&mut self, device: &Device, stretch: &Stretch, out: &mut RightToLeftPlaces) {
         let glyphs = &stretch.glyphs;
         let (Some(numbers), Some(first)) = (self.numbers, glyphs.first()) else {
             return;
         };
-        let step = |advance: Length| device.snap(advance + numbers.0);
         let own_steps = device.ends_right_to_left_at_edge();
         // A stretch that starts the line's steps counts its exact places from where the device
         // says (quirk: RightToLeftCount); the steps go back to its own places after it.
@@ -2583,36 +2809,24 @@ impl EdgeGlyphs {
             .edge
             .when_starting(device.right_to_left_origin(first.x) - first.x);
         let mut read = first.x + moved;
-        let mut stepped = Vec::with_capacity(glyphs.len());
-        for glyph in glyphs.iter().rev() {
-            // A stretched space spans its own step, beside the glyph before it in reading
-            // order, or its stretched width.
-            let spanned = if own_steps {
-                glyph.advance - glyph.stretch
-            } else {
-                glyph.advance
-            };
-            let own = step(spanned) + glyph.device.widens(device, numbers.0);
-            let mut stepped_device = glyph.device;
-            (stepped_device.measured, stepped_device.without_bias) = device.right_to_left_step(
-                &mut self.edge,
-                (glyph.device.measured, glyph.device.without_bias),
-            );
-            let at = stepped_device.place(&mut self.edge, device, numbers, (read, glyph.advance));
-            out.check(glyph.piece, self.edge.take_checked());
-            if glyph.stretch != Length::ZERO {
-                self.edge
-                    .after_extra(crate::grid::GlyphExtra::Justified(glyph.stretch));
-            }
+        let mut reading: Vec<(usize, &StretchGlyph)> = glyphs.iter().enumerate().collect();
+        reading.sort_by_key(|&(_, glyph)| glyph.logical);
+        let mut stepped = Vec::with_capacity(reading.len());
+        let mut visual_to_stepped = vec![0usize; glyphs.len()];
+        for (visual_idx, glyph) in reading {
+            let entry = self.step_stretch_glyph(device, numbers, own_steps, read, glyph, out);
             read += glyph.advance;
-            stepped.push((glyph.piece, at, own));
+            if let Some(slot) = visual_to_stepped.get_mut(visual_idx) {
+                *slot = stepped.len();
+            }
+            stepped.push(entry);
         }
         self.edge.move_exact(Length::ZERO - moved);
         read -= moved;
-        let (Some(&(_, start, _)), Some(&(_, last, width))) = (stepped.first(), stepped.last())
-        else {
+        let Some(last_stepped) = stepped.last() else {
             return;
         };
+        let (last, width) = (last_stepped.at, last_stepped.own);
         let end = match stretch.next {
             After::Glyph(advance, after) => {
                 let mut ahead = self.edge;
@@ -2624,9 +2838,11 @@ impl EdgeGlyphs {
             // glyph after it would count it.
             After::Other => last + width + self.edge.pending_extra(device),
         };
-        for (piece, at, own) in stepped {
-            out.place_at(piece, start + end - at - own);
-        }
+        let tail_end = match stretch.next {
+            After::Mark => last + width,
+            After::Glyph(..) | After::Other => end,
+        };
+        place_stepped_stretch(device, &stepped, &visual_to_stepped, (end, tail_end), out);
     }
 
     /// What the edge check found at the glyph that comes next, and where its steps start
@@ -3535,6 +3751,7 @@ mod tests {
         let logical = [7, 6, 5, 4, 3, 2, 1, 0];
         let order = VisualOrder {
             rtl: &[true; 8],
+            levels: &[1; 8],
             written: 8,
             logical: &logical,
             stretched_bounds: (5, Some(7)),
@@ -3552,6 +3769,7 @@ mod tests {
             counted_shares: None,
             mark_shrink: Length::ZERO,
             mark_sides: crate::layout::line::MarkSides::BlankHalf,
+            end_share: crate::layout::line::EndMarkShare::default(),
             gap_extra: Length::ZERO,
             narrowing: None,
             drop: Length::ZERO,
@@ -3563,13 +3781,197 @@ mod tests {
             segment_rest: Length::ZERO,
             steps_alone: false,
         };
-        let stretches: Vec<i64> = exact_places(&visual_line, order, origin, &[])
+        let stretches: Vec<i64> = exact_places(&visual_line, order, &origin, &[])
             .into_iter()
             .map(|(_, stretch)| stretch.units())
             .collect();
         // Only visual index 1 (logical index 6) stretches by 50; the leading space after the
         // tab (visual 3 / logical 4) and the space inside the label (visual 6 / logical 1) do not.
         assert_eq!(stretches, [0, 50, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn places_legacy_rtl_dashes_at_stepped_slot_left_minus_one_dot() {
+        use super::{After, RightToLeftPlaces, Stretch, StretchGlyph};
+        use crate::quirks::RightToLeftSteps;
+        let run = |variant: RightToLeftSteps, legacy_dash: bool| {
+            let (device, _, step) = end_move_device_with(|p| p.with_variant(variant));
+            let dot = device.dots(1);
+            // Three glyphs in visual order [left letter, dash, right letter]; reading order visits
+            // index 2 -> 1 (dash) -> 0. Each advance is an exact whole number of dots so no edge
+            // check fires.
+            let adv = dot * 33;
+            let base = dot * 1000;
+            let stretch = Stretch {
+                glyphs: vec![
+                    StretchGlyph {
+                        piece: 0,
+                        logical: 2,
+                        level: 1,
+                        x: base,
+                        advance: adv,
+                        stretch: Length::ZERO,
+                        spacing: Length::ZERO,
+                        device: step,
+                        legacy_dash: false,
+                    },
+                    StretchGlyph {
+                        piece: 1,
+                        logical: 1,
+                        level: 1,
+                        x: base + adv,
+                        advance: adv,
+                        stretch: Length::ZERO,
+                        spacing: Length::ZERO,
+                        device: step,
+                        legacy_dash,
+                    },
+                    StretchGlyph {
+                        piece: 2,
+                        logical: 0,
+                        level: 1,
+                        x: base + adv * 2,
+                        advance: adv,
+                        stretch: Length::ZERO,
+                        spacing: Length::ZERO,
+                        device: step,
+                        legacy_dash: false,
+                    },
+                ],
+                next: After::Mark,
+            };
+            let mut edge = EdgeGlyphs::new(&device);
+            let mut places = RightToLeftPlaces::of(3);
+            edge.place_stretch(&device, &stretch, &mut places);
+            (
+                dot,
+                [
+                    places.place(0).unwrap(),
+                    places.place(1).unwrap(),
+                    places.place(2).unwrap(),
+                ],
+            )
+        };
+        let (dot, mode_15) = run(RightToLeftSteps::Nearest, false);
+        let (_, legacy) = run(RightToLeftSteps::Nearest, true);
+        assert_eq!(legacy[0], mode_15[0]);
+        assert_eq!(legacy[1], mode_15[1] - dot);
+        assert_eq!(legacy[2], mode_15[2]);
+        // Under DeviceWidths (non-Windows targets), legacy dashes keep Mode-15 placement.
+        let (_, other_off) = run(RightToLeftSteps::DeviceWidths, false);
+        let (_, other_on) = run(RightToLeftSteps::DeviceWidths, true);
+        assert_eq!(other_on, other_off);
+    }
+
+    #[test]
+    fn steps_embedded_ltr_inside_rtl_stretch_in_reading_order_and_lays_out_visually() {
+        use super::{After, RightToLeftPlaces, Stretch, StretchGlyph};
+        use crate::quirks::RightToLeftSteps;
+        let (device, _, step) = end_move_device_with(|p| p.with_variant(RightToLeftSteps::Nearest));
+        let dot = device.dots(1);
+        // Logical order: RTL0(0, +0.4d drift -> 30d), RTL1(1, +0.4d), RTL2(2, +0.4d),
+        // LTR0(3, +0.4d -> triggers -1d edge-check move!), LTR1(4, 30d), RTL3(5, 30d).
+        // Visual order: [RTL3(5), LTR0(3), LTR1(4), RTL2(2), RTL1(1), RTL0(0)].
+        let short = Length::from_units(dot.units() * 30 - dot.units() * 4 / 10);
+        let exact = dot * 30;
+        let base = dot * 1000;
+        let glyph = |piece, logical, level, x, advance| StretchGlyph {
+            piece,
+            logical,
+            level,
+            x,
+            advance,
+            stretch: Length::ZERO,
+            spacing: Length::ZERO,
+            device: step,
+            legacy_dash: false,
+        };
+        let stretch = Stretch {
+            glyphs: vec![
+                glyph(0, 5, 1, base, exact),
+                glyph(1, 3, 2, base + exact, short),
+                glyph(2, 4, 2, base + exact + short, exact),
+                glyph(3, 2, 1, base + exact * 2 + short, short),
+                glyph(4, 1, 1, base + exact * 2 + short * 2, short),
+                glyph(5, 0, 1, base + exact * 2 + short * 3, short),
+            ],
+            next: After::Mark,
+        };
+        let mut edge = EdgeGlyphs::new(&device);
+        let mut places = RightToLeftPlaces::of(6);
+        edge.place_stretch(&device, &stretch, &mut places);
+        let xs: Vec<Length> = (0..6).map(|i| places.place(i).unwrap()).collect();
+        // LTR0 (visual 1) triggers -1d edge check from the drift carried out of RTL0..RTL2, so
+        // LTR0..LTR1 still spans 30d internally (`xs[2] - xs[1] == 30d`) while the gap between
+        // LTR1 (visual 2) and RTL2 (visual 3) shrinks by 1d (`29d`).
+        assert_eq!(xs[2] - xs[1], dot * 30);
+        assert_eq!(xs[3] - xs[2], dot * 29);
+        assert_eq!(xs[1] - xs[0], dot * 30);
+        assert_eq!(xs[4] - xs[3], dot * 30);
+        assert_eq!(xs[5] - xs[4], dot * 30);
+    }
+
+    #[test]
+    fn preserves_visual_order_when_adjacent_level_2_pieces_are_parted() {
+        use super::{RightToLeftPlaces, SteppedBidi, place_stepped_stretch};
+        use crate::quirks::RightToLeftSteps;
+        let (device, _, _) = end_move_device_with(|p| p.with_variant(RightToLeftSteps::Nearest));
+        let dot = device.dots(1);
+        // Logical order: RTL0(0, 40d), DIG0(1, 50d), DIG1(2, 50d), parted space(3, 25d),
+        // RTL1(4, 40d). Visual order puts parted space LEFT of DIG0..DIG1:
+        // [RTL1(4), space(3), DIG0(1), DIG1(2), RTL0(0)].
+        let stepped = [
+            SteppedBidi {
+                piece: 4,
+                is_rtl: true,
+                at: Length::ZERO,
+                own: dot * 40,
+                legacy_dash: false,
+            },
+            SteppedBidi {
+                piece: 2,
+                is_rtl: false,
+                at: dot * 40,
+                own: dot * 50,
+                legacy_dash: false,
+            },
+            SteppedBidi {
+                piece: 3,
+                is_rtl: false,
+                at: dot * 90,
+                own: dot * 50,
+                legacy_dash: false,
+            },
+            SteppedBidi {
+                piece: 1,
+                is_rtl: false,
+                at: dot * 140,
+                own: dot * 25,
+                legacy_dash: false,
+            },
+            SteppedBidi {
+                piece: 0,
+                is_rtl: true,
+                at: dot * 165,
+                own: dot * 40,
+                legacy_dash: false,
+            },
+        ];
+        let visual_to_stepped = [4, 3, 1, 2, 0];
+        let mut places = RightToLeftPlaces::of(5);
+        place_stepped_stretch(
+            &device,
+            &stepped,
+            &visual_to_stepped,
+            (dot * 205, dot * 205),
+            &mut places,
+        );
+        // RTL1 at 0, space at 40, DIG0 at 65, DIG1 at 115, RTL0 at 165.
+        assert_eq!(places.place(0), Some(Length::ZERO));
+        assert_eq!(places.place(1), Some(dot * 40));
+        assert_eq!(places.place(2), Some(dot * 65));
+        assert_eq!(places.place(3), Some(dot * 115));
+        assert_eq!(places.place(4), Some(dot * 165));
     }
 
     #[test]

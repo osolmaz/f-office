@@ -11,12 +11,14 @@ use f_office_paint::{Item, Rgb};
 use f_office_units::scale::THOUSANDTHS;
 use f_office_units::{Edges, Length};
 
-use crate::chart::{AxisTitle, Columns, LayoutCorner, LegendPlace, PlotPlace, Title, TitleText};
+use crate::chart::{
+    AxisTitle, Columns, LayoutCorner, LegendPlace, PlotPlace, Title, TitleAlong, TitleText,
+};
 use crate::layout::Layout;
 use crate::params::{
     CHART_AXIS_TITLE_GAP, CHART_CATEGORY_TITLE_BOTTOM, CHART_LINES_LABEL_START,
     CHART_TITLE_CORNER_LEFT, CHART_TITLE_CORNER_TOP, CHART_TITLE_LINE_INSET,
-    CHART_TITLE_LINE_SHARE, CHART_TITLE_LINE_TOP, CHART_VALUE_TITLE_LEFT,
+    CHART_TITLE_LINE_SHARE, CHART_TITLE_LINE_TOP, CHART_UNIT_LABEL_END, CHART_VALUE_TITLE_LEFT,
 };
 use crate::props::RunProps;
 
@@ -97,7 +99,8 @@ impl Layout<'_> {
 
     /// The upward-rotated item of the left axis title `title`: at its manual layout corner
     /// (the `-90°` transpose of [`corner_place`]), at [`CHART_VALUE_TITLE_LEFT`] on an automatic
-    /// plot area, or beside the left tick labels on a manual plot area.
+    /// plot area, or beside the left tick labels on a manual plot area; along the plot area's
+    /// side as its place along says ([`TitleAlong`]).
     fn left_axis_title_item(
         &mut self,
         chart: &Columns,
@@ -131,10 +134,11 @@ impl Layout<'_> {
                 }
                 PlotPlace::Other => return None,
             };
-            (
-                box_left + lines.single_top,
-                (plot.top + plot.bottom + width).div_toward_zero(2),
-            )
+            let along = match title.along {
+                TitleAlong::Middle => (plot.top + plot.bottom + width).div_toward_zero(2),
+                TitleAlong::BelowTop => plot.top + CHART_UNIT_LABEL_END + width,
+            };
+            (box_left + lines.single_top, along)
         };
         shaped.turned_item(start, (UPWARD, color), |reached| {
             Some((Length::ZERO, -reached))

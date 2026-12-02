@@ -1,6 +1,6 @@
 //! The clips of table cells (quirk `CellClip`).
 
-use f_office_paint::{DisplayList, Group, Item, PathCommand};
+use f_office_paint::{DisplayList, Group, GroupPlaces, Item, PathCommand};
 
 use crate::grid::DOT;
 use crate::layout::testing::{SINGLE, find_all, on_base_with, p, pass_with, rects, table};
@@ -107,4 +107,94 @@ fn a_target_that_does_not_cut_a_cell_draws_its_content_without_a_clip() {
     for ch in ['a', 'b', 'c', 'd'] {
         assert_eq!(find_all(&cut, ch), find_all(&uncut, ch));
     }
+}
+
+#[test]
+fn cell_clip_snaps_inline_picture_edges_to_device_dots_including_zero_cell_spacing() {
+    // Minimal 16x12 8-bit RGB PNG header (`IHDR` chunk) for layout natural-size reading.
+    const TINY_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        0, 16, 0, 0, 0, 12, 8, 2, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let cell_with_image = |cx: u32, cy: u32, ind: &str| {
+        format!(
+            concat!(
+                r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0"/>{}</w:pPr>"#,
+                r#"<w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+                r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" "#,
+                r#"xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+                r#"<wp:inline><wp:extent cx="{}" cy="{}"/>"#,
+                r#"<a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="img1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>"#,
+                r#"</wp:inline></w:drawing></w:r></w:p>"#,
+            ),
+            ind, cx, cy
+        )
+    };
+    let layout_with_cell_clip = |tbl: &str| {
+        let xml = format!(
+            r#"{tbl}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#
+        );
+        let zip = crate::testing::docx(&xml)
+            .relationship(crate::testing::DOCUMENT, "img1", "image", "media/pic.png")
+            .part("word/media/pic.png", TINY_PNG.to_vec())
+            .zip()
+            .unwrap();
+        let pkg = f_office_opc::Package::open(&zip, &f_office_opc::Limits::default()).unwrap();
+        let opts = crate::Options {
+            overrides: crate::profile::Overrides::default()
+                .with_quirk("CellClip", "InsideLines")
+                .with_quirk("TableLines", "RoundsCenters"),
+            ..crate::Options::default()
+        };
+        crate::layout(
+            &pkg,
+            (&crate::layout::testing::Fake, &crate::ArtPictures::new()),
+            &opts,
+        )
+        .unwrap()
+        .value
+    };
+    // Unbordered fixed cell with tblInd=1 twip (left = 72.05 pt -> snaps to 600 dots = 72.00 pt),
+    // col width 2005 twips (right = 172.30 pt -> snaps to 1436 dots = 172.32 pt), and exact row
+    // height 603 twips (bottom = 102.15 pt -> snaps to 851 dots = 102.12 pt). `clip_box` reports
+    // coordinates in `DOT` (`2` 600-DPI dots).
+    let noborder = table(
+        r#"<w:tblInd w:w="1" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar>"#,
+        &[2005],
+        &[(
+            r#"<w:trHeight w:val="603" w:hRule="exact"/>"#,
+            &[&cell_with_image(
+                1_400_000,
+                635_000,
+                r#"<w:ind w:left="-120"/>"#,
+            )],
+        )],
+    );
+    let list = layout_with_cell_clip(&noborder);
+    let pic_group = clipped_groups(&list)
+        .into_iter()
+        .find(|g| g.places == GroupPlaces::Page)
+        .expect("expected page-placed cell picture clip group");
+    assert_eq!(clip_box(pic_group), (300, 300, 718, 425));
+
+    // Spaced table with w:tblCellSpacing w:w="0" still clips inline pictures inside its cell box
+    // without creating a GroupPlaces::Cell around text/fills.
+    let spaced = table(
+        r#"<w:tblCellSpacing w:w="0" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblBorders><w:top w:val="single" w:sz="12"/><w:left w:val="single" w:sz="12"/><w:bottom w:val="single" w:sz="12"/><w:right w:val="single" w:sz="12"/></w:tblBorders><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar>"#,
+        &[2000],
+        &[("", &[&cell_with_image(1_460_500, 508_000, "")])],
+    );
+    let list = layout_with_cell_clip(&spaced);
+    assert!(
+        clipped_groups(&list)
+            .iter()
+            .any(|g| g.places == GroupPlaces::Page),
+        "spaced table cell must clip overhanging inline picture"
+    );
+    assert!(
+        clipped_groups(&list)
+            .iter()
+            .all(|g| g.places != GroupPlaces::Cell),
+        "spaced table cell must not add a GroupPlaces::Cell text clip"
+    );
 }

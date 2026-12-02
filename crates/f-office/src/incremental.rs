@@ -168,6 +168,7 @@ impl Document {
                 blocks_done,
                 blocks_total,
                 pass,
+                fonts,
                 ..
             } => {
                 let mut warnings = Warnings::new();
@@ -192,6 +193,7 @@ impl Document {
                     text_blocks,
                     text_map,
                     fidelity: crate::FidelityReport::default(),
+                    fonts,
                 };
                 let progress = LayoutProgress {
                     page_count,
@@ -242,8 +244,10 @@ fn apply_step(document: &mut Document, step: LayoutStep) -> LayoutProgress {
             blocks_done,
             blocks_total,
             pass,
+            fonts,
             ..
         } => {
+            document.fonts = fonts;
             if !new_pages.is_empty() {
                 let mut warnings = Warnings::new();
                 let batch = post_process_list(DisplayList::new(new_pages), &writer, &mut warnings);
@@ -341,7 +345,8 @@ pub(crate) fn finish_laid_out(
         text_map,
         tables: _,
         writer,
-        matched_fonts,
+        font_records,
+        fonts,
     } = laid_out.value;
     #[cfg(any(test, feature = "development"))]
     let f_office_docx::LaidOut {
@@ -351,10 +356,11 @@ pub(crate) fn finish_laid_out(
         text_map,
         tables,
         writer,
-        matched_fonts,
+        font_records,
+        fonts,
     } = laid_out.value;
     let list = post_process_list(list, &writer, &mut warnings);
-    let fidelity = crate::FidelityReport::from_parts(&matched_fonts, &warnings);
+    let fidelity = crate::FidelityReport::from_parts(&font_records, &warnings);
     let doc = Document {
         list,
         #[cfg(any(test, feature = "development"))]
@@ -364,6 +370,7 @@ pub(crate) fn finish_laid_out(
         text_blocks,
         text_map,
         fidelity,
+        fonts,
     };
     (doc, warnings)
 }

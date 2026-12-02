@@ -74,9 +74,11 @@ pub struct Picture {
     pub scale_steps: Option<NonZeroU16>,
     /// Whether the picture took a scaled size, as an inline VML picture or a preview does from
     /// its image's natural size or its object's original size. The image of such a picture
-    /// lies on the device's dots when it is a raster image of a measured format
-    /// ([`Self::lies_on_device_dots`]).
+    /// lies on the device's dots when it is a measured format ([`Self::lies_on_device_dots`]).
     pub on_device_dots: bool,
+    /// Whether this picture comes from legacy VML markup (`w:pict` / `w:object`), whose metafile
+    /// forms (`Emf` / `Wmf`) are shifted by half a 600-DPI dot (`+0.06 pt`) on Word for Windows.
+    pub(crate) from_vml: bool,
 }
 
 /// The outer shadow of a picture, with the part that holds the picture, which a layout that
@@ -374,6 +376,7 @@ impl Picture {
             geometry: Geometry::Rect,
             scale_steps: None,
             on_device_dots: false,
+            from_vml: false,
         }
     }
 

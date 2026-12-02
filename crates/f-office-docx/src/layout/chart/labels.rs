@@ -7,11 +7,14 @@
 //! label size in the markup and are drawn at the size on the device.
 
 use f_office_drawingml::color::{DrawColor, on_white};
+use f_office_drawingml::theme::ShapeTheme;
 use f_office_fonts::FontId;
 use f_office_paint::{Glyph, GlyphRun, Item, Rgb};
 use f_office_units::{Edges, Length};
 
 use super::bars::{BarSpans, stacked_line_values};
+use super::categories::{Wrapped, wrapped};
+use super::legend::{KeyFill, filled_key_item};
 use super::{
     Across, BarDirection, Clusters, LabelLines, ONE, ValueAxis, chart_props, marker_size, share,
 };
@@ -19,8 +22,11 @@ use crate::chart::{
     Columns, DataLabelPosition, DataLabelText, Decimal, LabelFormat, LabelPiece, LineLook,
     PointLabelLayout, PointLabelOverride, SecondaryValueAxis, SeriesLabels,
 };
-use crate::layout::Layout;
-use crate::params::{CHART_DATA_LABEL_GAP, CHART_LINE_DATA_LABEL_MARKER_MIN};
+use crate::layout::{Layout, decisions};
+use crate::params::{
+    CHART_DATA_LABEL_GAP, CHART_LABEL_KEY_GAP, CHART_LABEL_KEY_LEAD, CHART_LEGEND_KEY,
+    CHART_LINE_DATA_LABEL_MARKER_MIN,
+};
 use crate::props::RunProps;
 
 impl Layout<'_> {
@@ -154,23 +160,44 @@ impl Layout<'_> {
     }
 
     /// Shapes one resolved data label, computes its automatic place through `auto_place`,
-    /// applies any per-point manual layout, and pushes its painted text items into `items`.
+    /// applies any per-point manual layout, and pushes its painted items into `items`: the
+    /// legend key in `key_fill` where the label shows it ([`LabelKey`]), and its text. `None`
+    /// when the label shows a key and `key_fill` is `None`.
     fn push_resolved_label(
         &mut self,
         items: &mut Vec<Item>,
-        (labels, point): (&DataLabelText, &LabelPoint<'_>),
+        (labels, point, key_fill): (&DataLabelText, &LabelPoint<'_>, Option<KeyFill<'_>>),
         (layout, frame): (PointLabelLayout, Edges<Length>),
         auto_place: impl FnOnce(Length, i64, LabelLines) -> Option<(Length, Length)>,
     ) -> Option<()> {
+        let label = self.shaped_label((labels, point), (frame.right - frame.left, key_fill))?;
+        let placed = auto_place(label.width(), label.line_count, label.lines)?;
+        let place = apply_point_layout(placed, layout, frame, (labels.insets, label.lines))?;
+        label.push(items, place, &self.shaper.theme().shapes)
+    }
+
+    /// The data label `labels` of the point `point`, shaped into its lines in a chart frame
+    /// `frame_width` wide ([`Self::data_label_lines`]), with its legend key painted by
+    /// `key_fill` ([`LabelKey::shown`]). `None` when a line cannot be shaped, or the label shows
+    /// a key without a paint.
+    pub(super) fn shaped_label<'a>(
+        &mut self,
+        (labels, point): (&DataLabelText, &LabelPoint<'_>),
+        (frame_width, key_fill): (Length, Option<KeyFill<'a>>),
+    ) -> Option<ShapedLabel<'a>> {
         let props = data_label_props(labels);
         let lines = self.lines_of(&props)?;
         let color = self.label_color(labels.fill.as_ref());
-        let shaped = self.data_label_lines(&props, labels, point)?;
+        let shaped = self.data_label_lines(&props, labels, point, frame_width)?;
         let max_width = shaped.iter().map(|(t, _)| t.width()).max()?;
-        let line_count = i64::try_from(shaped.len()).ok()?;
-        let placed = auto_place(max_width, line_count, lines)?;
-        let place = apply_point_layout(placed, layout, frame, (labels.insets, lines))?;
-        push_label_lines(items, shaped, place, (max_width, lines.single_line), color)
+        Some(ShapedLabel {
+            line_count: i64::try_from(shaped.len()).ok()?,
+            key: LabelKey::shown(labels, key_fill, lines)?,
+            shaped,
+            lines,
+            color,
+            max_width,
+        })
     }
 
     /// The data labels of the series of a bar or column chart whose data labels show their
@@ -205,6 +232,7 @@ impl Layout<'_> {
                     continue;
                 };
                 let start = direction.at(plot, clusters.start((category, index))?);
+                let key_fill = KeyFill::of_point(&one.fill, cat_idx);
                 let point = LabelPoint {
                     series_name: one.name.as_deref(),
                     category_name: category_name_at(chart, cat_idx),
@@ -215,7 +243,7 @@ impl Layout<'_> {
                 };
                 self.push_resolved_label(
                     &mut items,
-                    (labels, &point),
+                    (labels, &point, key_fill),
                     (layout, frame),
                     |max_width, line_count, lines| {
                         bar_data_label_place(
@@ -279,7 +307,7 @@ impl Layout<'_> {
                 };
                 self.push_resolved_label(
                     &mut items,
-                    (labels, &point),
+                    (labels, &point, None),
                     (layout, frame),
                     |max_width, line_count, lines| {
                         line_data_label_place(
@@ -296,12 +324,15 @@ impl Layout<'_> {
     }
 
     /// Shapes one point's data label into one or more lines according to `point.rich_lines` or
-    /// `labels.parts`.
+    /// `labels.parts`. A label of its parts breaks where its text holds a line break, and each
+    /// of its lines wraps as the target's quirk `ChartLabelWrap` says in a chart frame
+    /// `frame_width` wide ([`Self::label_rows`]).
     pub(super) fn data_label_lines(
         &mut self,
         props: &RunProps,
         labels: &DataLabelText,
         point: &LabelPoint<'_>,
+        frame_width: Length,
     ) -> Option<Vec<(ChartText, Option<Rgb>)>> {
         if let Some(rich) = point.rich_lines {
             let mut shaped = Vec::with_capacity(rich.len());
@@ -316,12 +347,40 @@ impl Layout<'_> {
             ]);
         }
         let (joined, own_color) = format_label_parts(labels, point)?;
+        let sides = labels.insets.left + labels.insets.right;
+        let wrap = decisions::chart_label_wrap(&self.context.quirks, frame_width, sides);
         let mut shaped = Vec::new();
         for raw_line in joined.split('\n') {
             let line = raw_line.trim_end_matches('\r');
-            shaped.push((self.chart_text(props, line)?, own_color));
+            for row in self.label_rows(props, line, wrap)? {
+                shaped.push((self.chart_text(props, &row)?, own_color));
+            }
         }
         (!shaped.is_empty()).then_some(shaped)
+    }
+
+    /// The rows of one line of a data label's text: the line wrapped at its spaces into rows
+    /// whose width at the label's size is at most `wrap` ([`wrapped`]), or the line itself
+    /// without a width, without a space, or when one of its words alone is wider.
+    fn label_rows(
+        &mut self,
+        props: &RunProps,
+        line: &str,
+        wrap: Option<Length>,
+    ) -> Option<Vec<String>> {
+        let Some(width) = wrap.filter(|_| line.contains(' ')) else {
+            return Some(vec![line.to_owned()]);
+        };
+        let wrap = wrapped(line, width, |text| {
+            if text.is_empty() {
+                return Some(Length::ZERO);
+            }
+            Some(self.chart_text(props, text)?.width())
+        })?;
+        Some(match wrap {
+            Wrapped::Lines(rows) => rows,
+            Wrapped::Wider => vec![line.to_owned()],
+        })
     }
 
     /// The color of a label's text: its fill, or black for the automatic color.
@@ -549,18 +608,63 @@ fn format_label_parts(
     (!pieces.is_empty()).then(|| (pieces.join(parts_cfg.effective_separator()), own_color))
 }
 
-/// Emits one glyph run per line in `shaped`, horizontally centered inside `max_width` starting at
-/// `box_x` and stepping downward by `single_line` from `top_baseline`.
-pub(super) fn push_label_lines(
+/// A data label's text shaped into its lines, with the lines of its face, its color, its widest
+/// line and its legend key ([`Layout::shaped_label`]).
+pub(super) struct ShapedLabel<'a> {
+    /// Each line's text, with its own color where it has one.
+    shaped: Vec<(ChartText, Option<Rgb>)>,
+    /// The lines of the label's face.
+    pub(super) lines: LabelLines,
+    /// The color of a line without its own.
+    color: Rgb,
+    /// The width of the widest line.
+    max_width: Length,
+    /// The number of lines.
+    pub(super) line_count: i64,
+    /// The legend key left of the text.
+    key: LabelKey<'a>,
+}
+
+impl ShapedLabel<'_> {
+    /// The width of the label's line: its key's and its widest line's.
+    pub(super) fn width(&self) -> Length {
+        self.key.width() + self.max_width
+    }
+
+    /// Appends the key and the lines of the label, painted against `theme`, whose line starts
+    /// at `place`'s first part and whose first baseline lies at its second.
+    pub(super) fn push(
+        self,
+        items: &mut Vec<Item>,
+        place: (Length, Length),
+        theme: &ShapeTheme,
+    ) -> Option<()> {
+        push_label_lines(
+            items,
+            self.shaped,
+            place,
+            (self.max_width, self.lines),
+            (self.color, self.key, theme),
+        )
+    }
+}
+
+/// Emits the label's legend key `key` at the line's start `box_x`, painted against `theme`
+/// ([`LabelKey::push`]), and one glyph run per line in `shaped`, horizontally centered inside
+/// `max_width` from the key's width right of `box_x`, stepping downward by the single line of
+/// `lines` from `top_baseline`.
+fn push_label_lines(
     items: &mut Vec<Item>,
     shaped: Vec<(ChartText, Option<Rgb>)>,
     (box_x, top_baseline): (Length, Length),
-    (max_width, single_line): (Length, Length),
-    color: Rgb,
+    (max_width, lines): (Length, LabelLines),
+    (color, key, theme): (Rgb, LabelKey<'_>, &ShapeTheme),
 ) -> Option<()> {
+    key.push(items, (box_x, top_baseline), (lines, theme))?;
+    let text_x = box_x + key.width();
     for (line_idx, (text, own)) in (0_i64..).zip(shaped) {
-        let x = box_x + (max_width - text.width()).div_toward_zero(2);
-        let baseline = top_baseline + single_line.checked_mul(line_idx)?;
+        let x = text_x + (max_width - text.width()).div_toward_zero(2);
+        let baseline = top_baseline + lines.single_line.checked_mul(line_idx)?;
         items.push(text.item(x, baseline, own.unwrap_or(color))?);
     }
     Some(())
@@ -736,6 +840,84 @@ fn data_label_place(
     Some(place)
 }
 
+/// The legend key that a data label shows left of its text (`c:showLegendKey`): a square of the
+/// legend key's side, [`CHART_LEGEND_KEY`] of the label's win line, with a lead of half the side
+/// and [`CHART_LABEL_KEY_LEAD`] left of it and a gap of half the side and
+/// [`CHART_LABEL_KEY_GAP`] between it and the text. The label's line of lead, key, gap and text
+/// stands where the label of the text alone stands, and the key's middle lies half the win line
+/// below the top of the label's first line. A label without a key has an empty key, of no width
+/// and no paint.
+#[derive(Clone, Copy)]
+pub(super) struct LabelKey<'a> {
+    /// The key's side.
+    side: Length,
+    /// The room left of the key.
+    lead: Length,
+    /// The room between the key and the text.
+    gap: Length,
+    /// What paints the key.
+    fill: KeyFill<'a>,
+}
+
+impl<'a> LabelKey<'a> {
+    /// The key of a label that shows none.
+    const EMPTY: Self = Self {
+        side: Length::ZERO,
+        lead: Length::ZERO,
+        gap: Length::ZERO,
+        fill: KeyFill::None,
+    };
+
+    /// The key that the data label `labels` of the lines `lines` shows, painted by `fill`: the
+    /// empty key when the label shows no legend key, and `None` when it shows one without a
+    /// paint.
+    pub(super) fn shown(
+        labels: &DataLabelText,
+        fill: Option<KeyFill<'a>>,
+        lines: LabelLines,
+    ) -> Option<Self> {
+        if !labels.parts.legend_key.is_shown() {
+            return Some(Self::EMPTY);
+        }
+        let side = lines.of_line(CHART_LEGEND_KEY)?;
+        let half = side.div_toward_zero(2);
+        Some(Self {
+            side,
+            lead: half + CHART_LABEL_KEY_LEAD,
+            gap: half + CHART_LABEL_KEY_GAP,
+            fill: fill?,
+        })
+    }
+
+    /// The width that the key adds to its label's line: the lead, the side and the gap.
+    pub(super) fn width(self) -> Length {
+        self.lead + self.side + self.gap
+    }
+
+    /// Appends the key, painted against `theme`, of a label whose line starts at `left` and
+    /// whose first baseline lies at `baseline`, in a face of the lines `lines`; a key without a
+    /// paint appends nothing.
+    fn push(
+        self,
+        items: &mut Vec<Item>,
+        (left, baseline): (Length, Length),
+        (lines, theme): (LabelLines, &ShapeTheme),
+    ) -> Option<()> {
+        if matches!(self.fill, KeyFill::None) {
+            return Some(());
+        }
+        let middle = baseline - lines.single_top + lines.line.div_toward_zero(2);
+        let top = middle - self.side.div_toward_zero(2);
+        items.push(filled_key_item(
+            self.fill,
+            (left + self.lead, top),
+            (self.side, self.side),
+            theme,
+        )?);
+        Some(())
+    }
+}
+
 /// A chart text shaped in one face ([`Layout::chart_text`]).
 pub(super) struct ChartText {
     /// The face's font.
@@ -766,6 +948,21 @@ impl ChartText {
     /// is placed.
     pub(super) fn room(&self) -> Length {
         self.width() + self.trail
+    }
+
+    /// The text without its glyphs and blanks, in its face and size: no width and nothing to
+    /// draw.
+    pub(super) fn without_glyphs(mut self) -> Self {
+        self.glyphs.clear();
+        self.advances.clear();
+        self.lead = Length::ZERO;
+        self.trail = Length::ZERO;
+        self
+    }
+
+    /// Whether the text has no glyphs.
+    pub(super) const fn is_empty(&self) -> bool {
+        self.glyphs.is_empty()
     }
 
     /// The text with a blank `width` wide after its last glyph.
@@ -821,12 +1018,15 @@ impl ChartText {
     }
 }
 
-/// The run properties of the data labels `labels`: their font at their size.
+/// The run properties of the data labels `labels`: their font at their size, bold and italic as
+/// their text says.
 pub(super) fn data_label_props(labels: &DataLabelText) -> RunProps {
     RunProps {
         font_ascii: Some(labels.font.clone()),
         font_hansi: Some(labels.font.clone()),
         size: Some(labels.size),
+        bold: labels.bold.then_some(true),
+        italic: labels.italic.then_some(true),
         ..RunProps::default()
     }
 }

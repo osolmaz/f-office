@@ -197,12 +197,20 @@ export const missingGlyphGroupSchema = z.object({
 });
 export type MissingGlyphGroup = z.infer<typeof missingGlyphGroupSchema>;
 
+/** Specific human-readable feature or value note inside an omission category. */
+export const omissionDetailSchema = z.object({
+  label: z.string(),
+  count: z.number().int(),
+});
+export type OmissionDetail = z.infer<typeof omissionDetailSchema>;
+
 /** Counted summary of one category of non-font rendering omission or approximation. */
 export const omissionSchema = z.object({
   kind: z.string(),
   label: z.string(),
   count: z.number().int(),
   degraded: z.boolean(),
+  details: z.array(omissionDetailSchema).default([]),
 });
 export type Omission = z.infer<typeof omissionSchema>;
 

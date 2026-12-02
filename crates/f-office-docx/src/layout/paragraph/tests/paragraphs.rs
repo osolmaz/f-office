@@ -1234,28 +1234,73 @@ fn a_table_whose_rows_all_went_at_the_page_top_leaves_the_space_before_by_the_mo
     );
 }
 
+/// The bottom border of 5 pt of space and 1.5 pt of width, the spacing of exactly 15 pt and no
+/// widow control of the bordered paragraphs of [`foot_border_page`].
+const FOOT_BORDERED: &str = r#"<w:pPr><w:widowControl w:val="0"/><w:pBdr><w:bottom w:val="single" w:sz="12" w:space="5" w:color="000000"/></w:pBdr><w:spacing w:before="0" w:after="0" w:line="300" w:lineRule="exact"/></w:pPr>"#;
+
+/// The forms of the bordered line "B" in [`foot_border_page`].
+#[derive(Clone, Copy)]
+enum FootForm {
+    /// "B" is a paragraph of one line.
+    OneLine,
+    /// "B" is the first line of a paragraph of two lines, a line break and "C" after it.
+    TwoLines,
+    /// "B" is a paragraph of one line, and a paragraph "C" with the same border follows it in
+    /// one group.
+    Group,
+}
+
 /// The page of the line "B" of exactly 15 pt with a bottom border of 5 pt of space and 1.5 pt of
-/// width below a line "S" of exactly `spacer` twips at the top of a page 648 pt high, on a target
-/// with the variant `room`.
-fn foot_border_page(room: crate::quirks::FootBorderRoom, spacer: u32) -> usize {
+/// width, of the form `form`, below a line "S" of exactly `spacer` twips at the top of a page
+/// 648 pt high, in the compatibility mode `mode`, on a target with the variant `room`.
+fn foot_border_page(
+    room: crate::quirks::FootBorderRoom,
+    (mode, spacer): (Option<u32>, u32),
+    form: FootForm,
+) -> usize {
     let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+    let bordered = match form {
+        FootForm::OneLine => format!("<w:p>{FOOT_BORDERED}<w:r><w:t>B</w:t></w:r></w:p>"),
+        FootForm::TwoLines => {
+            format!("<w:p>{FOOT_BORDERED}<w:r><w:t>B</w:t><w:br/><w:t>C</w:t></w:r></w:p>")
+        }
+        FootForm::Group => format!(
+            "<w:p>{FOOT_BORDERED}<w:r><w:t>B</w:t></w:r></w:p><w:p>{FOOT_BORDERED}<w:r><w:t>C</w:t></w:r></w:p>"
+        ),
+    };
     let body = format!(
-        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{spacer}" w:lineRule="exact"/></w:pPr><w:r><w:t>S</w:t></w:r></w:p><w:p><w:pPr><w:widowControl w:val="0"/><w:pBdr><w:bottom w:val="single" w:sz="12" w:space="5" w:color="000000"/></w:pBdr><w:spacing w:before="0" w:after="0" w:line="300" w:lineRule="exact"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p><w:sectPr>{page}</w:sectPr>"#
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{spacer}" w:lineRule="exact"/></w:pPr><w:r><w:t>S</w:t></w:r></w:p>{bordered}<w:sectPr>{page}</w:sectPr>"#
     );
     let target = testing::on_base_with(|p| p.with_variant(room));
-    let list = testing::pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+    let list = testing::pass_with(&body, (NORMAL, mode), None, Numbering::default(), target).list;
     find(&list, 'B').0
 }
 
 #[test]
 fn a_last_line_at_the_foot_needs_room_for_its_bottom_border_where_the_target_does() {
     use crate::quirks::FootBorderRoom::{Fits, Hangs};
+    let page = |room, spacer| foot_border_page(room, (Some(15), spacer), FootForm::OneLine);
     // 632 pt above "B" leave 1 pt below its box: the border's 6.5 pt do not fit.
-    assert_eq!(foot_border_page(Hangs, 12_640), 0);
-    assert_eq!(foot_border_page(Fits, 12_640), 1);
+    assert_eq!(page(Hangs, 12_640), 0);
+    assert_eq!(page(Fits, 12_640), 1);
     // 626 pt leave 7 pt, and the border fits on the page in both.
-    assert_eq!(foot_border_page(Fits, 12_520), 0);
-    assert_eq!(foot_border_page(Hangs, 12_520), 0);
+    assert_eq!(page(Fits, 12_520), 0);
+    assert_eq!(page(Hangs, 12_520), 0);
+}
+
+#[test]
+fn each_line_at_the_foot_needs_room_for_the_bottom_border_below_mode_15() {
+    use crate::quirks::FootBorderRoom::{Fits, Hangs};
+    // 632 pt above "B" leave 1 pt below its box, and "C" goes to the next page.
+    let page = |room, mode, form| foot_border_page(room, (mode, 12_640), form);
+    let two = FootForm::TwoLines;
+    let pages = [None, Some(11), Some(12), Some(14), Some(15)].map(|mode| page(Fits, mode, two));
+    assert_eq!(pages, [1, 1, 1, 1, 0]);
+    assert_eq!(page(Hangs, Some(12), two), 0);
+    // A paragraph of a group draws no bottom line, and needs no room for it.
+    assert_eq!(page(Fits, Some(12), FootForm::Group), 0);
+    // 626 pt leave 7 pt, and the border's 6.5 pt fit below "B".
+    assert_eq!(foot_border_page(Fits, (Some(12), 12_520), two), 0);
 }
 
 #[test]
@@ -2480,6 +2525,70 @@ fn draws_a_check_box_with_the_stroke_side_and_sizing_run_of_each_target() {
 }
 
 #[test]
+fn counts_check_box_widths_at_center_right_and_decimal_tab_stops() {
+    let cb = concat!(
+        r#"<w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:checkBox><w:sizeAuto/></w:checkBox></w:ffData></w:fldChar></w:r>"#,
+        r#"<w:r><w:instrText xml:space="preserve"> FORMCHECKBOX </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+    );
+    let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>"#;
+    let lay_out_win = |body: &str| {
+        let bytes = crate::tests::package(body, "", page);
+        let package =
+            f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+        let options = crate::Options {
+            configuration: crate::Configuration::of(crate::Target::default()),
+            ..crate::Options::default()
+        };
+        crate::layout(&package, (&Fake, &crate::ArtPictures::new()), &options)
+            .unwrap()
+            .value
+    };
+    let para = |kind: &str, pos: u32, runs: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="{kind}" w:pos="{pos}"/></w:tabs></w:pPr><w:r><w:tab/></w:r>{runs}</w:p>"#
+        )
+    };
+    let text = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    // Center and right tabs: `cb + "AB"` and `"AB" + cb` span the same whole-dot width, so
+    // `"A"` after `cb` sits `cb`'s snapped cell width right of `"A"` before `cb`.
+    let win = crate::profile::Profile::of(crate::Target::default())
+        .unwrap()
+        .device();
+    let cb_dots = win.snap(Length::from_points(10).unwrap()).units();
+    for (kind, pos) in [("center", 4000), ("right", 6000)] {
+        let before = lay_out_win(&para(kind, pos, &format!("{cb}{}", text("AB"))));
+        let after = lay_out_win(&para(kind, pos, &format!("{}{cb}", text("AB"))));
+        let plain = lay_out_win(&para(kind, pos, &text("AB")));
+        assert!(
+            find(&after, 'A').1 < find(&plain, 'A').1,
+            "{kind} shifts left for trailing box"
+        );
+        assert_eq!(
+            find(&before, 'A').1 - find(&after, 'A').1,
+            cb_dots,
+            "{kind} matches box step"
+        );
+    }
+    // Center tab with a check box between glyphs: `"A"` and `"B"` stay separated by `"A"` + box.
+    let middle = lay_out_win(&para(
+        "center",
+        4000,
+        &format!("{}{cb}{}", text("A"), text("B")),
+    ));
+    let glyph_step = find(&lay_out_win(&para("left", 4000, &text("AB"))), 'B').1
+        - find(&lay_out_win(&para("left", 4000, &text("AB"))), 'A').1;
+    assert_eq!(
+        find(&middle, 'B').1 - find(&middle, 'A').1,
+        glyph_step + cb_dots
+    );
+    // Decimal tab: a leading check box shifts `"1"` left by the box width so `'.'` stays at the stop.
+    let dec_box = lay_out_win(&para("decimal", 4000, &format!("{cb}{}", text("1.2"))));
+    let dec_plain = lay_out_win(&para("decimal", 4000, &text("1.2")));
+    assert_eq!(find(&dec_box, '.').1, find(&dec_plain, '.').1);
+}
+
+#[test]
 fn ends_the_underline_of_a_run_at_a_tab_of_another_run() {
     let underlined = r#"<w:rPr><w:u w:val="single"/></w:rPr>"#;
     let body = format!(
@@ -2527,6 +2636,37 @@ fn draws_a_list_label_without_the_underline_of_its_paragraph_mark() {
     assert_eq!(line, text);
     let (line, text) = starts(r#"<w:rPr><w:u w:val="single"/></w:rPr>"#);
     assert!(line < text, "{line} {text}");
+}
+
+#[test]
+fn draws_a_list_label_without_pair_kerning() {
+    use crate::ns::W;
+    // Pair kerning from either the paragraph mark or the numbering level's own run properties
+    // never kerns the list label, while the body run on the same line still kerns.
+    let numbering = |level_rpr: &str| {
+        format!(
+            r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="VA%1."/><w:suff w:val="space"/>{level_rpr}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        )
+    };
+    let measure = |kern_xml: &str| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr><w:rPr>{kern_xml}</w:rPr></w:pPr><w:r><w:rPr>{kern_xml}</w:rPr><w:t>VA</w:t></w:r></w:p>"#
+        );
+        let level_rpr = if kern_xml.is_empty() {
+            String::new()
+        } else {
+            format!("<w:rPr>{kern_xml}</w:rPr>")
+        };
+        let list = testing::lay_out_with_numbering(&body, &numbering(&level_rpr));
+        let vs = find_all(&list, 'V');
+        let a_s = find_all(&list, 'A');
+        assert_eq!((vs.len(), a_s.len()), (2, 2));
+        (a_s[0].1 - vs[0].1, a_s[1].1 - vs[1].1)
+    };
+    let (plain_label, plain_body) = measure("");
+    let (kerned_label, kerned_body) = measure(r#"<w:kern w:val="2"/>"#);
+    assert_eq!(kerned_label, plain_label);
+    assert!(kerned_body < plain_body, "{kerned_body} < {plain_body}");
 }
 
 #[test]
@@ -3930,15 +4070,16 @@ fn an_object_not_lowered_alone_on_its_line_keeps_the_single_line_where_the_targe
     }
 }
 
+fn inline_rect_xml(cy: i64) -> String {
+    use crate::ns::{A, WP, WPS};
+    format!(
+        r#"<w:drawing><wp:inline xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="127000" cy="{cy}"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"#
+    )
+}
+
 #[test]
 fn object_run_face_sizes_short_inline_objects_in_mode_15_only() {
-    use crate::ns::{A, WP, WPS};
     use crate::quirks::ObjectLineMultiple::{Mark, ObjectRun};
-    let rect = |cy: i64| {
-        format!(
-            r#"<w:drawing><wp:inline xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="127000" cy="{cy}"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"#
-        )
-    };
     let layout_baselines =
         |body: &str, variant: crate::quirks::ObjectLineMultiple, mode: Option<u32>| {
             let target = testing::on_base_with(|p| p.with_variant(variant));
@@ -3951,7 +4092,7 @@ fn object_run_face_sizes_short_inline_objects_in_mode_15_only() {
     let short_alone = format!(
         r#"{}<w:p><w:pPr><w:rPr><w:sz w:val="40"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr>{}</w:r></w:p>{}"#,
         p("a"),
-        rect(50_800),
+        inline_rect_xml(50_800),
         p("b")
     );
     let (a15, b15) = layout_baselines(&short_alone, ObjectRun, Some(15));
@@ -3966,7 +4107,7 @@ fn object_run_face_sizes_short_inline_objects_in_mode_15_only() {
     let med_alone = format!(
         r#"{}<w:p><w:pPr><w:rPr><w:sz w:val="40"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr>{}</w:r></w:p>{}"#,
         p("a"),
-        rect(203_200),
+        inline_rect_xml(203_200),
         p("b")
     );
     let (_, b15_m) = layout_baselines(&med_alone, ObjectRun, Some(15));
@@ -3978,7 +4119,7 @@ fn object_run_face_sizes_short_inline_objects_in_mode_15_only() {
     //    10 pt text descent (baseline 18 pt below top = 10 pt lower than mode 14's 8 pt).
     let beside_text = format!(
         r#"<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>a</w:t></w:r><w:r><w:rPr><w:sz w:val="40"/></w:rPr>{}</w:r></w:p>{}"#,
-        rect(50_800),
+        inline_rect_xml(50_800),
         p("b")
     );
     let (first_15, next_15) = layout_baselines(&beside_text, ObjectRun, Some(15));
@@ -3992,6 +4133,77 @@ fn object_run_face_sizes_short_inline_objects_in_mode_15_only() {
         (next_15 - next_14 - 63).abs() <= 1,
         "{next_15} vs {next_14}"
     );
+}
+
+fn lowered_object_beside_text(spacing: &str, pos: i32, mode: u32) -> (i64, i64) {
+    use crate::quirks::ObjectLineMultiple::ObjectRun;
+    let body = format!(
+        r#"<w:p><w:pPr>{spacing}</w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>a</w:t></w:r><w:r><w:rPr><w:sz w:val="40"/><w:position w:val="{pos}"/></w:rPr>{}</w:r></w:p>{}"#,
+        inline_rect_xml(127_000),
+        p("b")
+    );
+    let target = testing::on_base_with(|p| p.with_variant(ObjectRun));
+    let pass = testing::pass_with(
+        &body,
+        (NORMAL, Some(mode)),
+        None,
+        Numbering::default(),
+        target,
+    );
+    (find(&pass.list, 'a').2, find(&pass.list, 'b').2)
+}
+
+#[test]
+fn lowered_object_run_shares_expanded_line_height_beside_text() {
+    // 10 pt text (ascent 8, descent 2) beside a 10 pt inline rect in a 20 pt run (single 20).
+    let (a0, b0) = lowered_object_beside_text("", 0, 15);
+    // Lowered 6 pt (pos -12): baseline rises 4 pt (~17 dots) while total height stays 20 pt.
+    let (a6, b6) = lowered_object_beside_text("", -12, 15);
+    assert!((a0 - a6 - 17).abs() <= 1, "{a0} vs {a6}");
+    assert_eq!(b6, b0);
+    // Lowered 15 pt (pos -30): clamped at text ascent 8 pt (10 pt higher, ~42 dots),
+    // total height grows by 3 pt (~13 dots) to 23 pt.
+    let (a15, b15) = lowered_object_beside_text("", -30, 15);
+    assert!((a0 - a15 - 42).abs() <= 1, "{a0} vs {a15}");
+    assert!((b15 - b0 - 13).abs() <= 1, "{b15} vs {b0}");
+}
+
+#[test]
+fn lowered_object_run_at_least_and_mode_14() {
+    let at_least = r#"<w:spacing w:line="600" w:lineRule="atLeast"/>"#;
+    let (al0, bl0) = lowered_object_beside_text(at_least, 0, 15);
+    let (al6, bl6) = lowered_object_beside_text(at_least, -12, 15);
+    assert!((al0 - al6 - 17).abs() <= 1, "{al0} vs {al6}");
+    assert_eq!(bl6, bl0);
+    // Mode 14 ignores the object run face: baseline stays at text ascent (8 pt), height 14 pt.
+    let (_, b0) = lowered_object_beside_text("", 0, 15);
+    let (a15, _) = lowered_object_beside_text("", -30, 15);
+    let (a14, b14) = lowered_object_beside_text("", -12, 14);
+    assert!((a14 - a15).abs() <= 1, "{a14} vs {a15}");
+    assert!((b0 - b14 - 25).abs() <= 1, "{b0} vs {b14}");
+}
+
+#[test]
+fn lowered_object_run_shares_single_line_when_alone() {
+    use crate::quirks::ObjectLineMultiple::ObjectRun;
+    let rect = inline_rect_xml(127_000);
+    let next_y = |pos: i32| {
+        let body = format!(
+            r#"<w:p><w:r><w:rPr><w:sz w:val="40"/><w:position w:val="{pos}"/></w:rPr>{rect}</w:r></w:p>{}"#,
+            p("b")
+        );
+        let target = testing::on_base_with(|p| p.with_variant(ObjectRun));
+        let pass = testing::pass_with(
+            &body,
+            (NORMAL, Some(15)),
+            None,
+            Numbering::default(),
+            target,
+        );
+        find(&pass.list, 'b').2
+    };
+    // 20 pt run (ascent 16, descent 4) with a 10 pt rect lowered by 6 pt stays 20 pt tall.
+    assert_eq!(next_y(-12), next_y(0));
 }
 
 #[test]
@@ -5190,4 +5402,162 @@ fn at_least_line_spacing_keeps_below_text_drop_for_stacked_fractions() {
     // exact 48 pt ignores below-text drop (uses 4/5 baseline, placing x higher than atLeast 48 pt).
     assert_eq!(c_ex, c_48);
     assert!(x_ex < x_48 - 10);
+}
+
+#[test]
+fn opposite_direction_trailing_spaces_keep_run_level_on_hard_ended_lines_only() {
+    use crate::quirks::RightToLeftEndSpace::{ParagraphLevel, RunLevelBesideLeftToRight};
+    let first_x = |body: &str, variant, ch: char| {
+        let (device, mut quirks) = testing::on_base();
+        quirks.right_to_left_end_space = variant;
+        let pass = testing::pass_with(
+            &format!("{body}{LETTER_ONE_INCH_SECT}"),
+            ("", Some(15)),
+            None,
+            Numbering::default(),
+            (device, quirks),
+        );
+        find(&pass.list, ch).1
+    };
+
+    // w:bidi centered paragraph with LTR-only runs: trailing spaces before <w:br/> and at </w:p>
+    // shift left under RunLevelBesideLeftToRight, while a wrapped line drops the wrap space.
+    let bidi_br = r#"<w:p><w:pPr><w:bidi/><w:jc w:val="center"/></w:pPr><w:r><w:t xml:space="preserve">Ab </w:t></w:r><w:r><w:br/></w:r><w:r><w:t xml:space="preserve">Cd </w:t></w:r></w:p>"#;
+    let bidi_br_clean = r#"<w:p><w:pPr><w:bidi/><w:jc w:val="center"/></w:pPr><w:r><w:t>Ab</w:t></w:r><w:r><w:br/></w:r><w:r><w:t>Cd</w:t></w:r></w:p>"#;
+    assert!(
+        first_x(bidi_br, RunLevelBesideLeftToRight, 'A')
+            < first_x(bidi_br_clean, RunLevelBesideLeftToRight, 'A')
+    );
+    assert!(
+        first_x(bidi_br, RunLevelBesideLeftToRight, 'C')
+            < first_x(bidi_br_clean, RunLevelBesideLeftToRight, 'C')
+    );
+    assert_eq!(
+        first_x(bidi_br, ParagraphLevel, 'A'),
+        first_x(bidi_br_clean, ParagraphLevel, 'A')
+    );
+
+    // Control: LTR paragraph with LTR runs drops trailing spaces before <w:br/> under both variants.
+    let ltr_br = r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t xml:space="preserve">Ab </w:t></w:r><w:r><w:br/></w:r><w:r><w:t>Cd</w:t></w:r></w:p>"#;
+    let ltr_br_clean = r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Ab</w:t></w:r><w:r><w:br/></w:r><w:r><w:t>Cd</w:t></w:r></w:p>"#;
+    assert_eq!(
+        first_x(ltr_br, RunLevelBesideLeftToRight, 'A'),
+        first_x(ltr_br_clean, RunLevelBesideLeftToRight, 'A')
+    );
+
+    // Wrapped w:bidi paragraph with LTR-only runs drops trailing wrap space under both variants.
+    let long_words = "W ".to_owned() + &"word ".repeat(30);
+    let bidi_wrap = format!(
+        r#"<w:p><w:pPr><w:bidi/><w:jc w:val="center"/></w:pPr><w:r><w:t xml:space="preserve">{long_words}</w:t></w:r></w:p>"#
+    );
+    assert_eq!(
+        first_x(&bidi_wrap, RunLevelBesideLeftToRight, 'W'),
+        first_x(&bidi_wrap, ParagraphLevel, 'W')
+    );
+}
+
+#[test]
+fn strips_trailing_en_em_quarter_and_ideographic_spaces_when_aligning() {
+    let first_x = |body: &str, ch: char| {
+        let pass = testing::pass_with(
+            &format!("{body}{LETTER_ONE_INCH_SECT}"),
+            ("", Some(15)),
+            None,
+            Numbering::default(),
+            testing::on_base(),
+        );
+        find(&pass.list, ch).1
+    };
+
+    let center = |text: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let right_tab = |text: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="6000"/></w:tabs></w:pPr><w:r><w:tab/></w:r><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#
+        )
+    };
+
+    let base_center = first_x(&center("Alpha"), 'A');
+    let base_tab = first_x(&right_tab("Alpha"), 'A');
+    for ch in ['\u{2002}', '\u{2003}', '\u{2005}', '\u{3000}'] {
+        assert_eq!(
+            first_x(&center(&format!("Alpha{ch}{ch}{ch}")), 'A'),
+            base_center,
+            "centered trailing U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            first_x(&right_tab(&format!("Alpha{ch}{ch}{ch}")), 'A'),
+            base_tab,
+            "right-tab trailing U+{:04X}",
+            ch as u32
+        );
+    }
+    // Non-stripped Unicode spaces (e.g. U+00A0, U+2004) remain in the aligned width.
+    for ch in ['\u{00A0}', '\u{2004}'] {
+        assert!(
+            first_x(&center(&format!("Alpha{ch}{ch}{ch}")), 'A') < base_center,
+            "non-stripped centered U+{:04X}",
+            ch as u32
+        );
+    }
+    // Leading U+2002 stays in the centered width while trailing U+2002 is stripped.
+    assert!(first_x(&center("\u{2002}Alpha\u{2002}\u{2002}"), 'A') > base_center);
+}
+
+#[test]
+fn keeps_formtext_en_spaces_visible_when_aligning() {
+    let first_x = |body: &str, ch: char| {
+        let pass = testing::pass_with(
+            &format!("{body}{LETTER_ONE_INCH_SECT}"),
+            ("", Some(15)),
+            None,
+            Numbering::default(),
+            testing::on_base(),
+        );
+        find(&pass.list, ch).1
+    };
+    let base_center = first_x(
+        r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Alpha</w:t></w:r></w:p>"#,
+        'A',
+    );
+    let field_center = |instr: &str, text: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Alpha</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> {instr} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t xml:space="preserve">{text}</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+        )
+    };
+    assert!(first_x(&field_center("FORMTEXT", "\u{2002}\u{2002}\u{2002}"), 'A') < base_center);
+    assert_eq!(
+        first_x(&field_center("FORMTEXT", "\u{2003}\u{2003}\u{2003}"), 'A'),
+        base_center
+    );
+    assert_eq!(
+        first_x(
+            &field_center("MERGEFIELD Name", "\u{2002}\u{2002}\u{2002}"),
+            'A'
+        ),
+        base_center
+    );
+    // Opposite-direction LTR run in a <w:bidi/> paragraph keeps trailing U+2002 under
+    // RunLevelBesideLeftToRight.
+    let bidi_x = |body: &str| {
+        let (device, mut quirks) = testing::on_base();
+        quirks.right_to_left_end_space =
+            crate::quirks::RightToLeftEndSpace::RunLevelBesideLeftToRight;
+        let pass = testing::pass_with(
+            &format!("{body}{LETTER_ONE_INCH_SECT}"),
+            ("", Some(15)),
+            None,
+            Numbering::default(),
+            (device, quirks),
+        );
+        find(&pass.list, 'A').1
+    };
+    let bidi_en = r#"<w:p><w:pPr><w:bidi/><w:jc w:val="center"/></w:pPr><w:r><w:t xml:space="preserve">Alpha&#x2002;&#x2002;</w:t></w:r></w:p>"#;
+    let bidi_clean =
+        r#"<w:p><w:pPr><w:bidi/><w:jc w:val="center"/></w:pPr><w:r><w:t>Alpha</w:t></w:r></w:p>"#;
+    assert!(bidi_x(bidi_en) < bidi_x(bidi_clean));
 }

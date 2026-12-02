@@ -15,9 +15,9 @@ use std::sync::{Arc, LazyLock};
 use compatifont::{Description, Group, Item, Level};
 use f_office_fonts::environment::{FontEnvironment, OwnFace, WordLine};
 use f_office_fonts::{
-    FaceInfo, FamilyName, FileNotRead, FontDb, FontId, KerningSource, Ligature, MathBars,
-    MathLimits, MathRadical, Os2Metrics, OutlineError, PathCommand, ScriptLevel, ShapeFailure,
-    ShapeRequest, ShapedGlyph, version_number,
+    FaceInfo, FaceOrigin, FamilyName, FileNotRead, FontDb, FontId, KerningSource, Ligature,
+    MathBars, MathLimits, MathRadical, Os2Metrics, OutlineError, PathCommand, ScriptLevel,
+    ShapeFailure, ShapeRequest, ShapedGlyph, version_number,
 };
 use f_office_units::scale::THOUSANDTHS;
 use sha2::{Digest, Sha256};
@@ -110,6 +110,8 @@ pub struct FontChoice<'a> {
     /// The font files that did not load when the font choice chose one of their faces, for
     /// the layout's warnings.
     not_read: RefCell<BTreeSet<FileNotRead>>,
+    /// Whether `db` contains any document-embedded faces ([`FaceOrigin::Embedded`]).
+    has_embedded: bool,
 }
 
 /// What its description says of a face's layout against the target's own face of a family that
@@ -159,6 +161,28 @@ impl Fonts for FontChoice<'_> {
     ) -> Option<ChosenFace> {
         let substitute = self.environment.family_substitute(family.as_str())?;
         self.choose(&FamilyName::new(substitute), bold, italic, false)
+    }
+
+    fn family_substitute_name(&self, family: &FamilyName) -> Option<FamilyName> {
+        self.environment
+            .family_substitute(family.as_str())
+            .map(FamilyName::new)
+    }
+
+    fn tried_stand_ins(&self, family: &FamilyName) -> Vec<FamilyName> {
+        let mut out = Vec::new();
+        if self.symbols.named(family.as_str()).is_some() {
+            out.push(FamilyName::from_static(
+                f_office_fonts::SymbolFont::DRAWING_FAMILY,
+            ));
+        }
+        if let Some(face) = self.environment.resolve_face_name(family.as_str()) {
+            let base = FamilyName::new(face.family);
+            if !out.contains(&base) {
+                out.push(base);
+            }
+        }
+        out
     }
 
     fn metafile_face(
@@ -274,19 +298,34 @@ impl Fonts for FontChoice<'_> {
                 SubstituteLayout::Fallback
             };
         }
+        // Full or PostScript face names (e.g. "Arial Bold", "Arial-BoldMT") resolve to their
+        // target family ("Arial") so their exact Compatifont stand-in reports Exact layout.
+        let resolved = self
+            .environment
+            .resolve_face_name(asked.as_str())
+            .map(|face| FamilyName::new(face.family));
+        let matches = |family: &str| {
+            asked.is(family) || resolved.as_ref().is_some_and(|base| base.is(family))
+        };
+        let stands_in = || {
+            self.is_stand_in_for(asked, font)
+                || resolved
+                    .as_ref()
+                    .is_some_and(|base| self.is_stand_in_for(base, font))
+        };
         match self.described(font) {
-            Some(Described::Exact { family, .. }) if asked.is(&family) => SubstituteLayout::Exact,
-            Some(Described::Metrics { family }) if asked.is(&family) => SubstituteLayout::Metrics,
+            Some(Described::Exact { family, .. }) if matches(&family) => SubstituteLayout::Exact,
+            Some(Described::Metrics { family }) if matches(&family) => SubstituteLayout::Metrics,
             Some(Described::OtherVersion {
                 family,
                 made_for,
                 target,
-            }) if asked.is(&family) => SubstituteLayout::OtherVersion {
+            }) if matches(&family) => SubstituteLayout::OtherVersion {
                 family: Name::new(&family),
                 made_for: Name::new(&made_for),
                 target: Name::new(&target),
             },
-            _ if self.is_stand_in_for(asked, font) => SubstituteLayout::Widths,
+            _ if stands_in() => SubstituteLayout::Widths,
             _ => SubstituteLayout::Fallback,
         }
     }
@@ -506,7 +545,14 @@ impl<'a> FontChoice<'a> {
             kerning_sources: RefCell::default(),
             described: RefCell::default(),
             not_read: RefCell::default(),
+            has_embedded: db
+                .faces()
+                .any(|(id, _)| db.origin(id) == Some(FaceOrigin::Embedded)),
         }
+    }
+
+    fn has_embedded_faces(&self) -> bool {
+        self.has_embedded
     }
 
     /// The face for a family, as [`FontChoice::choose_anew`] gives it the first time that the
@@ -579,11 +625,14 @@ impl<'a> FontChoice<'a> {
     ) -> Option<ChosenFace> {
         let family = name.as_str();
         let drawn_with = self.drawn_with(family);
+        let family_permitted = self.environment.permits(family);
+        let has_embedded = self.has_embedded_faces();
         // A local face cannot supply a name absent from the target's full font listing.
-        // The document then tries its alternate through the usual font lookup.
-        if !self.environment.permits(family)
+        // Embedded faces carried inside the document itself bypass this target restriction.
+        if !has_embedded
+            && !family_permitted
             && drawn_with.is_empty()
-            && self.environment.face_name(family).is_none()
+            && self.environment.resolve_face_name(family).is_none()
         {
             return None;
         }
@@ -595,7 +644,17 @@ impl<'a> FontChoice<'a> {
             .strip_suffix("MT")
             .or_else(|| family.strip_suffix(" MS"))
             .filter(|name| !name.is_empty());
-        let accept = |id, info: &FaceInfo| !not_loaded.contains(&id) && self.permits_face(info);
+        let accept = |id, info: &FaceInfo| {
+            if not_loaded.contains(&id) {
+                return false;
+            }
+            if self.db.origin(id) == Some(FaceOrigin::Embedded) {
+                return true;
+            }
+            family_permitted
+                && self.permits_face(info)
+                && !self.shadowed_by_target_file(info, not_loaded)
+        };
         let found = self.db.query_with(name, bold, italic, accept).or_else(|| {
             older.and_then(|older| {
                 self.db
@@ -626,7 +685,8 @@ impl<'a> FontChoice<'a> {
         named: bool,
     ) -> Option<ChosenFace> {
         let info = self.db.info(font)?;
-        if self.environment.lacks(&info.family)
+        if self.db.origin(font) != Some(FaceOrigin::Embedded)
+            && self.environment.lacks(&info.family)
             && !self.added(&info.family)
             && !self.reference_stand_in(info)
         {
@@ -838,14 +898,43 @@ impl<'a> FontChoice<'a> {
         self.added_families.iter().any(|added| added.is(family))
     }
 
+    /// Whether `info` is an exact target file listed by the target's font environment.
+    fn is_target_file(&self, info: &FaceInfo) -> bool {
+        info.version.as_deref().is_some_and(|version| {
+            self.environment
+                .is_target_file(&info.family, &info.subfamily, version)
+        })
+    }
+
+    /// Whether a non-target-version duplicate `info` is shadowed by a target file of the same
+    /// family and style already present in the database (outside `not_loaded`).
+    fn shadowed_by_target_file(&self, info: &FaceInfo, not_loaded: &[FontId]) -> bool {
+        if self.is_target_file(info) {
+            return false;
+        }
+        let listed = self
+            .environment
+            .faces()
+            .binary_search_by(|own| {
+                (own.family.as_str(), own.style.as_str()).cmp(&(&info.family, &info.subfamily))
+            })
+            .is_ok();
+        if !listed {
+            return false;
+        }
+        self.db.faces().any(|(other_id, other)| {
+            !not_loaded.contains(&other_id)
+                && other.family == info.family
+                && other.subfamily == info.subfamily
+                && self.is_target_file(other)
+        })
+    }
+
     // A face of a family that a stand-in draws, such as Helvetica, which Word draws with
     // Arial, is permitted when the font environment lists it as the target's own.
     fn reference_stand_in(&self, info: &FaceInfo) -> bool {
         !self.environment.available().is_empty()
-            && info.version.as_deref().is_some_and(|version| {
-                self.environment
-                    .is_target_file(&info.family, &info.subfamily, version)
-            })
+            && self.is_target_file(info)
             && !self.drawn_with(&info.family).is_empty()
     }
 
@@ -860,7 +949,9 @@ impl<'a> FontChoice<'a> {
         (bold, italic): (bool, bool),
         not_loaded: &[FontId],
     ) -> Option<ChosenFace> {
-        let accept = |id, _: &FaceInfo| !not_loaded.contains(&id);
+        let accept = |id, info: &FaceInfo| {
+            !not_loaded.contains(&id) && !self.shadowed_by_target_file(info, not_loaded)
+        };
         let font = drawn_with.iter().find_map(|other| {
             let other = FamilyName::new(other.as_str());
             self.db
@@ -893,12 +984,12 @@ impl<'a> FontChoice<'a> {
         (bold, italic): (bool, bool),
         not_loaded: &[FontId],
     ) -> Option<ChosenFace> {
-        let face = self.environment.face_name(name)?;
-        let style = face.style.as_deref().map_or((bold, italic), |style| {
+        let face = self.environment.resolve_face_name(name)?;
+        let style = face.style.map_or((bold, italic), |style| {
             (style.contains("Bold"), style.contains("Italic"))
         });
-        let drawn_with = self.drawn_with(&face.family);
-        let chosen = self.draw_stand_in(&face.family, &drawn_with, style, not_loaded)?;
+        let drawn_with = self.drawn_with(face.family);
+        let chosen = self.draw_stand_in(face.family, &drawn_with, style, not_loaded)?;
         let info = self.db.info(chosen.font)?;
         Some(ChosenFace {
             synthetic_bold: bold && info.light(),

@@ -404,6 +404,7 @@ fn draws_the_families_of_the_open_fonts_with_them_where_the_folders_lack_them() 
         ("Courier New", "Curunír CF"),
         ("Georgia", "Gelasio CF"),
         ("Arial Narrow", "Arimo Narrow CF"),
+        ("Arial Black", "Arimo Black CF"),
         ("Segoe UI", "Sindar CF"),
         ("Comic Sans MS", "Comic Relief CF"),
     ];

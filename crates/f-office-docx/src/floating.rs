@@ -308,6 +308,18 @@ pub struct Floating {
     pub text_path: Option<TextPath>,
     /// Active single VML drop shadow (`v:shadow on="t"`), if any.
     pub(crate) vml_shadow: Option<VmlShadow>,
+    /// Grid on which centered alignment (`Align::Center`) rounds odd-twip spans.
+    pub(crate) center_grid: CenterGrid,
+}
+
+/// Grid on which centered alignment of a floating drawing rounds odd-twip spans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CenterGrid {
+    /// DrawingML (`wp:anchor`), whose centered alignment keeps half-twips.
+    #[default]
+    HalfEmu,
+    /// Legacy VML (`w:pict` / `w:object`), whose centered alignment floors to whole twips.
+    WholeTwip,
 }
 
 /// Active single VML drop shadow (`v:shadow`, ECMA-376 Part 4, 14.1.2.18).
@@ -392,6 +404,7 @@ impl Floating {
             chart: None,
             text_path: None,
             vml_shadow: None,
+            center_grid: CenterGrid::HalfEmu,
         }
     }
 }
@@ -423,10 +436,9 @@ pub enum Wrap {
         /// The space to keep at the box's edges (`distL`, `distT`, `distR`, `distB`), with the
         /// effect extents for a square wrap.
         distances: Edges<Length>,
-        /// The sides of the drawing that the text of a square wrap flows on (`wrapText`), and
-        /// of a tight or through wrap whose polygon is its bounds. `None` for another wrap,
-        /// beside which a line takes the widest free piece: Word follows the outline of such a
-        /// polygon on each line, where F-Office keeps the text out of the polygon's bounds.
+        /// The sides of the drawing that the text of a square, tight or through wrap flows on
+        /// (`wrapText`). `None` for a VML tight or through wrap, beside which a line takes the
+        /// widest free piece, as it does beside the bounds of a polygon that is not its bounds.
         sides: Option<WrapSides>,
         /// How far the bounds of a tight or through wrap's polygon lie inside the edges of the
         /// box, negative outside them, zero for a tight or through wrap without a polygon;
@@ -520,7 +532,14 @@ pub(crate) fn extents(reader: &mut PartReader, drawing: NodeId) -> ([Length; 2],
 pub(crate) fn read_anchor(reader: &mut PartReader, drawing: NodeId) -> Option<Floating> {
     let doc = reader.doc;
     let anchor = doc.child(drawing, WP, "anchor")?;
-    let ([width, height], effects) = extents(reader, anchor);
+    let ([raw_width, raw_height], effects) = extents(reader, anchor);
+    // Word truncates `wp:extent` toward zero to whole twips for anchor layout and drawn shapes,
+    // while keeping the raw EMU aspect ratio when fitting a picture inside whole twips.
+    let twip = Length::UNITS_PER_TWIP;
+    let (width, height) = (
+        raw_width.toward_zero_whole(twip),
+        raw_height.toward_zero_whole(twip),
+    );
     let (wrap, outline) = read_wrap(reader, anchor, (width, height), effects);
     // The shown branches of the anchor's alternate content, taken once for both axes, so that
     // each choice that F-Office passes over warns once.
@@ -552,7 +571,7 @@ pub(crate) fn read_anchor(reader: &mut PartReader, drawing: NodeId) -> Option<Fl
             .unwrap_or(0),
         ..Floating::in_part(reader.part())
     };
-    if let Some(picture) = Picture::read(reader, anchor, Edges::sized(width, height)) {
+    if let Some(picture) = Picture::read(reader, anchor, Edges::sized(raw_width, raw_height)) {
         let rotation = crate::picture::rotation(doc, anchor);
         let turned = reader
             .turned_pictures()
@@ -719,10 +738,8 @@ fn read_wrap(
         reader.polygon_skipped(Reason::OutOfRange);
     }
     let polygon = insets.unwrap_or_default();
-    // The text flows on the sides that a square wrap names, and so does the text of a tight
-    // or through wrap whose polygon is its bounds. Beside another polygon, whose outline Word
-    // follows on each line where F-Office keeps the text out of its bounds, a line takes the
-    // widest free piece.
+    // The text flows on the sides that a square, tight or through wrap names; the layout
+    // decides what a line beside the bounds of a polygon that is not its bounds takes.
     if let Some(square) = doc.child(anchor, WP, "wrapSquare") {
         let wrap = Wrap::Beside {
             distances: boxed,
@@ -735,7 +752,7 @@ fn read_wrap(
         let bounds = fills_its_bounds(&outline);
         let wrap = Wrap::Beside {
             distances,
-            sides: bounds.then(|| wrap_sides(reader, tight)),
+            sides: Some(wrap_sides(reader, tight)),
             polygon: Some(polygon),
         };
         // The outline of a polygon that is not its bounds, and none of one that reads as no

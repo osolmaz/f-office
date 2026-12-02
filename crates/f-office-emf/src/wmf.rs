@@ -16,9 +16,10 @@ use f_office_units::Length;
 use crate::character_set::{self, CharacterSet};
 use crate::codes;
 use crate::command::{
-    ArcKind, Bitmap, BoxFill, ClipChange, Command, Decoded, Draw, Font, GraphicsMode, Object,
-    ObjectChange, Restore, Scale, Shape, TextClip, TextLine, TextUnits, bk_mode, brush, fill_mode,
-    honour, kept, map_mode, mix_mode, pen, sourceless, text_align, text_background, window_extent,
+    ArcKind, Bitmap, BoxFill, ClipChange, Combine, Command, Decoded, Draw, Font, GraphicsMode,
+    Object, ObjectChange, Restore, Scale, Shape, TextClip, TextLine, TextUnits, bk_mode, brush,
+    fill_mode, honour, kept, map_mode, mix_mode, pen, sourceless, text_align, text_background,
+    window_extent,
 };
 use crate::geometry::{Part, Point, Rectangle, Size};
 use crate::map::{Header, MapMode, Mapping, units_f64};
@@ -272,6 +273,15 @@ pub(crate) fn decode<'a>(record: &Record<'a>, warnings: &mut Warnings) -> Option
         codes::META_INTERSECTCLIPRECT => {
             box_at(record, 6).map(|rectangle| Command::Clip(ClipChange::Intersect(rectangle)))
         }
+        // MS-WMF 2.3.4.9: handle 0 removes the clipping region unconditionally (even when object
+        // table slot 0 holds a pen, brush, or region); non-zero region handles stay skipped.
+        codes::META_SELECTCLIPREGION => match record.u16(6)? {
+            0 => Some(Command::Clip(ClipChange::Region {
+                combine: Some(Combine::Replace),
+                region: None,
+            })),
+            _ => return Some(Decoded::Skipped),
+        },
         codes::META_SETPIXEL => Some(Command::FillBox {
             corners: Rectangle::at(yx(record, 10)?, Size::new(1.0, 1.0)),
             fill: BoxFill::Color(color(record.u32(6)?)),

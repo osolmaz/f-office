@@ -320,6 +320,14 @@ impl<'a> Layout<'a> {
     fn endnote_continuation(&mut self) {
         let section = self.section;
         let context = self.context;
+        if context.endnotes.has_continuation_notice {
+            self.output
+                .warnings
+                .push(crate::Warning::FeatureNotSupported {
+                    part: (*context.endnotes.part).clone(),
+                    feature: crate::Feature::ContinuationNotice,
+                });
+        }
         let blocks = Separator::Continuation.blocks(&context.endnotes);
         let story = Story {
             kind: StoryKind::EndnoteContinuation,
@@ -878,7 +886,9 @@ impl<'a> Layout<'a> {
 
     pub(super) fn new_page(&mut self) {
         // Before the page's alignment, which moves the lines with the text.
+        self.close_frame_part();
         self.paint_column_separators();
+        self.clip_column_pictures();
         self.align_page();
         let index = self.output.pages.len();
         let area = BodyArea {
@@ -1175,34 +1185,34 @@ fn sides_rects(
     }
 }
 
-/// One part of a page border's side that nests at the corners: a line, or the gap between two
-/// lines, as its distances from the side's outer edge.
+/// One part of a border's side that nests at the corners, of a page border or of a paragraph's
+/// box: a line, or the gap between two lines, as its distances from the side's outer edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Part {
+pub(in crate::layout) struct Part {
     /// The distance of the part's outer edge from the side's outer edge.
     outer: Length,
     /// The distance of the part's inner edge from the side's outer edge.
     inner: Length,
     /// Whether the part is a line; else it is a gap.
-    line: bool,
+    pub(in crate::layout) line: bool,
 }
 
-/// A page border's side as the sides at its ends meet it: its parts from its outer edge, none
-/// for a side that does not nest ([`side_nest`]), and the distance of its innermost line's
-/// inner edge from its outer edge.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Nest {
+/// A border's side as the sides at its ends meet it: its parts from its outer edge, none for a
+/// side that does not nest ([`side_nest`]), and the distance of its innermost line's inner edge
+/// from its outer edge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::layout) struct Nest {
     /// The side's lines and the gaps between them, from its outer edge in.
-    parts: Vec<Part>,
+    pub(in crate::layout) parts: Vec<Part>,
     /// The distance of the inner edge of the side's innermost line from its outer edge.
     inner: Length,
 }
 
-/// The page border's side `side` as the sides at its ends meet it, whose lines are `lines` at
-/// their offsets and thicknesses in its band of the width `width` (`outer_first` when its outer
-/// edge is the band's top or left). A side has parts, its lines and the gaps between them from
-/// its outer edge in, when its lines touch (a 3-D style) or when it has more than one line.
-fn side_nest(
+/// The border's side `side` as the sides at its ends meet it, whose lines are `lines` at their
+/// offsets and thicknesses in its band of the width `width` (`outer_first` when its outer edge
+/// is the band's top or left). A side has parts, its lines and the gaps between them from its
+/// outer edge in, when its lines touch (a 3-D style) or when it has more than one line.
+pub(in crate::layout) fn side_nest(
     side: Option<Border>,
     lines: &[(Length, Length)],
     (width, outer_first): (Length, bool),
@@ -1240,9 +1250,10 @@ fn side_nest(
     Nest { parts, inner }
 }
 
-/// How the lines of two sides of a page border meet at the corner that they share.
+/// How the lines of two sides of a border meet at the corner that they share, of a page border
+/// or of a paragraph's box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Join {
+pub(in crate::layout) enum Join {
     /// Each side's lines run through the corner square.
     Crossed,
     /// The parts of the two sides nest ([`band_ends`]).
@@ -1252,12 +1263,12 @@ enum Join {
     AcrossOver,
 }
 
-/// How the page border's side `across`, the top or the bottom, and the side `down`, the left or
-/// the right, each with its [`Nest`], join at their corner. Two sides of 3-D styles nest. With
+/// How the border's side `across`, the top or the bottom, and the side `down`, the left or the
+/// right, each with its [`Nest`], join at their corner. Two sides of 3-D styles nest. With
 /// `nested`, two sides that draw the same lines ([`Border::draws_like`]) nest, and two that
 /// differ, one of them with more than one line, join with the across side over. Every other
 /// corner, of two single lines or where a side is missing, has its lines crossed.
-fn corner_join(
+pub(in crate::layout) fn corner_join(
     (across, across_nest): (Option<Border>, &Nest),
     (down, down_nest): (Option<Border>, &Nest),
     nested: bool,
@@ -1278,7 +1289,7 @@ fn corner_join(
     }
 }
 
-/// The join of a page border's side at one of its ends, and the side that it meets there.
+/// The join of a border's side at one of its ends, and the side that it meets there.
 type End<'a> = (Join, &'a Nest);
 
 /// The sides of a page border, the places of each side's lines, and each side's nest.
@@ -1413,7 +1424,7 @@ fn side_width(
     })
 }
 
-/// How far the line of a page border's side that is its part `part` from its outer edge, a gap
+/// How far the line of a border's side that is its part `part` from its outer edge, a gap
 /// counting as a part (none for a side without parts), stops short of each end of the side,
 /// where it joins the sides `ends`. Where the lines cross, it runs to the end. Where the across
 /// side runs over, a line of the top or the bottom (`across`) runs to the end, and a line of the

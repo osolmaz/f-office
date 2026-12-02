@@ -187,7 +187,7 @@ fn draws_pictures_as_pixels_and_into_pdf() {
         red(body.x.units() + 108 * POINT, body.y.units() + 18 * POINT),
         255
     );
-    assert!(document.write_pdf(&fonts).is_ok());
+    assert!(document.write_pdf().is_ok());
 }
 
 #[test]

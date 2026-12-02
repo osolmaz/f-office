@@ -18,9 +18,9 @@ use crate::floating::{Floating, body_insets};
 use crate::ns::{A, C, R};
 use crate::params::{
     CHART_DATA_LABEL_INSETS, CHART_EXPONENT_LIMIT, CHART_GAP_WIDTH, CHART_OVERLAP,
-    CHART_STYLE_C14_OFFSET, CHART_STYLE_COLUMNS, CHART_STYLE_DARK_TINTS, CHART_STYLE_FLAT_ROWS,
-    CHART_STYLE_LINE_TINT, CHART_STYLE_MAX, CHART_STYLE_SHADE_FLOOR, CHART_STYLED_TITLE_SIZE,
-    CHART_TEXT_SIZE, MAX_CHART_POINTS,
+    CHART_QUOTIENT_DIGITS, CHART_STYLE_C14_OFFSET, CHART_STYLE_COLUMNS, CHART_STYLE_DARK_TINTS,
+    CHART_STYLE_FLAT_ROWS, CHART_STYLE_LINE_TINT, CHART_STYLE_MAX, CHART_STYLE_SHADE_FLOOR,
+    CHART_STYLED_TITLE_SIZE, CHART_TEXT_SIZE, MAX_CHART_POINTS,
 };
 use crate::props::FontRef;
 use crate::reader::settings::PlotRules;
@@ -117,6 +117,113 @@ pub struct Columns {
     pub secondary_axis: Option<Box<SecondaryValueAxis>>,
     /// Data table (`c:dTable`) drawn beneath the plot area on a target that draws the style look.
     pub data_table: Option<Box<DataTable>>,
+    /// The display units of the value axis (`c:dispUnits`), or `None` without them.
+    pub display_units: Option<DisplayUnits>,
+    /// The unit label of the value axis (`c:dispUnitsLbl`) in a form that F-Office draws, laid
+    /// out as an automatic value axis title that stands at the top of the axis
+    /// ([`TitleAlong::BelowTop`]), or `None`.
+    pub unit_label: Option<Box<AxisTitle>>,
+}
+
+impl Columns {
+    /// Whether a value axis of the chart, the value axis or the secondary one, writes display
+    /// units.
+    #[must_use]
+    pub(crate) fn writes_display_units(&self) -> bool {
+        self.display_units.is_some()
+            || self
+                .secondary_axis
+                .as_ref()
+                .is_some_and(|axis| axis.display_units.is_some())
+    }
+
+    /// Whether a value axis of the chart shows its unit's label (`c:dispUnitsLbl`).
+    #[must_use]
+    pub(crate) fn shows_unit_label(&self) -> bool {
+        let shows = |units: Option<DisplayUnits>| units.is_some_and(|units| units.label);
+        shows(self.display_units)
+            || shows(
+                self.secondary_axis
+                    .as_ref()
+                    .and_then(|axis| axis.display_units),
+            )
+    }
+
+    /// Puts the unit label of the value axis ([`Columns::unit_label`]) in as the chart's value
+    /// axis title, on an automatic plot area of a chart without a value axis title whose
+    /// secondary axis shows no unit label; whether it did.
+    pub(crate) fn label_units_at_top(&mut self) -> bool {
+        let secondary_label = self
+            .secondary_axis
+            .as_ref()
+            .and_then(|axis| axis.display_units)
+            .is_some_and(|units| units.label);
+        if secondary_label || self.plot_place != PlotPlace::Automatic {
+            return false;
+        }
+        let AxisTitles::Drawn { value, .. } = &mut self.axis_titles else {
+            return false;
+        };
+        if value.is_some() {
+            return false;
+        }
+        let Some(label) = self.unit_label.take() else {
+            return false;
+        };
+        *value = Some(label);
+        true
+    }
+
+    /// The same chart in the display units of its value axes: the values of each series divided
+    /// by the unit of the axis that it stands on (the secondary axis for the line series of a
+    /// combination chart that has one), each axis' set scale divided by its unit, and a crossing
+    /// of the category axis at a value divided by the value axis' unit; `None` when a quotient
+    /// leaves the range of a [`Decimal`].
+    #[must_use]
+    pub(crate) fn in_display_units(&self) -> Option<Self> {
+        let primary = self.display_units.map(|units| units.unit);
+        let secondary = self
+            .secondary_axis
+            .as_ref()
+            .and_then(|axis| axis.display_units)
+            .map(|units| units.unit);
+        let first_secondary = match self.group {
+            ChartGroup::Combo { bar_count, .. } if self.secondary_axis.is_some() => bar_count,
+            _ => self.series.len(),
+        };
+        let mut chart = self.clone();
+        for (index, series) in chart.series.iter_mut().enumerate() {
+            let unit = if index < first_secondary {
+                primary
+            } else {
+                secondary
+            };
+            series.divide_by(unit)?;
+        }
+        chart.divide_axes_by(primary, secondary)?;
+        Some(chart)
+    }
+
+    /// Divides the set scale of the value axis and a crossing of the category axis at a value by
+    /// the value axis' display unit `primary`, and the set scale of the secondary axis by its
+    /// unit `secondary`, each where the axis has one; `None` when a quotient leaves the range of
+    /// a [`Decimal`].
+    fn divide_axes_by(
+        &mut self,
+        primary: Option<Decimal>,
+        secondary: Option<Decimal>,
+    ) -> Option<()> {
+        if let Some(unit) = primary {
+            self.scale = self.scale.divided_by(unit)?;
+            if let Some(CategoryCrossing::At(value)) = &mut self.category_crossing {
+                *value = value.divided_by(unit)?;
+            }
+        }
+        if let (Some(unit), Some(axis)) = (secondary, self.secondary_axis.as_mut()) {
+            axis.scale = axis.scale.divided_by(unit)?;
+        }
+        Some(())
+    }
 }
 
 /// Which border grid lines a chart data table (`c:dTable`) draws.
@@ -169,6 +276,8 @@ pub struct SecondaryValueAxis {
     pub ticks: bool,
     /// Whether secondary axis labels are hidden (`c:delete val="1"` or `c:tickLblPos val="none"`).
     pub labels_hidden: bool,
+    /// The display units of the secondary axis (`c:dispUnits`), or `None` without them.
+    pub display_units: Option<DisplayUnits>,
 }
 
 /// The forms of a drawn chart's axes besides both axes shown with their labels next to them,
@@ -253,6 +362,19 @@ pub struct AxisTitle {
     /// The top-left corner of a manual layout in the edge mode (`c:manualLayout`), or `None` for
     /// the automatic place.
     pub corner: Option<LayoutCorner>,
+    /// Where an automatic title stands along its side of the plot area.
+    pub along: TitleAlong,
+}
+
+/// Where an automatic title beside the plot area stands along its side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleAlong {
+    /// Centered on the plot area's side: an axis title.
+    Middle,
+    /// Its text ending [`CHART_UNIT_LABEL_END`](crate::params::CHART_UNIT_LABEL_END) below the
+    /// plot area's top: the unit label of a value axis at the plot area's left, which reads
+    /// upward.
+    BelowTop,
 }
 
 /// How the bars of a drawn bar or column chart share a category (`c:grouping`).
@@ -285,6 +407,35 @@ pub struct PieExplosion {
     pub series: u32,
     /// Per-slice resolved explosion in the order of the points (point override or series value).
     pub slices: Vec<u32>,
+}
+
+/// The outline of a pie's slice: the line (`a:ln`) of the shape properties (`c:spPr`) of its
+/// point (`c:dPt`), or of its series' when the point writes none, which a target may stroke
+/// along the slice's edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SliceOutline {
+    /// The shape properties whose line it is, read as a line's.
+    pub look: ShapeLook,
+    /// How the line turns at the slice's corners.
+    pub join: LineJoin,
+    /// Whether the line writes a dash other than a solid line (`a:prstDash`, `a:custDash`).
+    pub dashed: bool,
+    /// Whether the line writes its fill as one color (`a:solidFill`), rather than a gradient,
+    /// a pattern or no fill element.
+    pub solid_fill: bool,
+}
+
+/// How a line turns at a corner (`a:round`, `a:miter`, `a:bevel` of `a:ln`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineJoin {
+    /// No join is written.
+    Unwritten,
+    /// `a:round`.
+    Round,
+    /// `a:miter`.
+    Miter,
+    /// `a:bevel`.
+    Bevel,
 }
 
 /// What a drawn chart draws of its series in the plot area.
@@ -349,6 +500,9 @@ pub enum ChartGroup {
         view: Option<pie::PieView>,
         /// The fill of each point's slice, in the order of the points.
         fills: Vec<DrawColor>,
+        /// The outline of each point's slice, in the order of the points, or `None` for a slice
+        /// without one.
+        outlines: Vec<Option<SliceOutline>>,
         /// Where the first series' data labels stand.
         labels: PieLabelPlace,
         /// How far the series and each point's slice are pulled out (`c:explosion`).
@@ -444,6 +598,18 @@ impl ChartGroup {
             | Self::Doughnut { .. } => None,
         }
     }
+}
+
+/// What a point label (a data point's own `c:dLbl`) takes where it writes no separator or no
+/// number format of its own, as a target's plot rules give it
+/// ([`PlotRules::point_label_defaults`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PointLabelDefaults {
+    /// The separator that joins its parts where neither it nor its labels write one, or `None`
+    /// for the labels' default ([`DataLabelParts::effective_separator`]).
+    pub(crate) separator: Option<&'static str>,
+    /// Whether its percent takes its labels' own number format.
+    pub(crate) labels_format: bool,
 }
 
 /// Where a drawn pie's data labels stand, which also decides the room of its circle.
@@ -871,15 +1037,39 @@ impl Flag {
     const fn is_on(self) -> bool {
         matches!(self, Self::On)
     }
+
+    /// Whether the element is on, a missing element read as `missing` says, and as `unknown`
+    /// where that reading is not known: F-Office's earlier reading of the element.
+    const fn reads_on(self, missing: MissingFlags, unknown: bool) -> bool {
+        match (self, missing) {
+            (Self::On, _) | (Self::Missing, MissingFlags::On) => true,
+            (Self::Off, _) | (Self::Missing, MissingFlags::Off) => false,
+            (Self::Missing, MissingFlags::Unknown) => unknown,
+        }
+    }
+}
+
+/// How a chart part reads a **chart flag** that it does not write ([`Flag::Missing`]), as the
+/// target decides it for the document's saving application.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MissingFlags {
+    /// Not known: each flag keeps F-Office's earlier reading of it.
+    #[default]
+    Unknown,
+    /// A missing flag reads as on.
+    On,
+    /// A missing flag reads as off.
+    Off,
 }
 
 /// Whether the data labels `labels` (`c:dLbls`, or `c:dLbl` of one point) show a part of a
-/// label's text and are not deleted (`c:delete`).
-fn shows_labels(doc: &Document, labels: NodeId) -> bool {
+/// label's text and are not deleted (`c:delete`), with a part whose flag they do not write read
+/// as `missing` says.
+fn shows_labels(doc: &Document, labels: NodeId, missing: MissingFlags) -> bool {
     !Flag::of(doc, labels, "delete").is_on()
         && SHOWN_LABEL_PARTS
             .iter()
-            .any(|name| Flag::of(doc, labels, name).is_on())
+            .any(|name| Flag::of(doc, labels, name).reads_on(missing, false))
 }
 
 /// Where a series' data labels stand (`c:dLblPos`, ECMA-376 Part 1, 21.2.2.48), as the part
@@ -1022,6 +1212,8 @@ enum MarkupPercent {
 
 /// Which text parts and separator a series' `<c:dLbls>` asks for before format resolution.
 struct MarkupLabelParts {
+    /// Whether the labels show the legend key (`c:showLegendKey`).
+    legend_key: LabelKeyMode,
     show_ser_name: bool,
     show_cat_name: bool,
     show_val: bool,
@@ -1045,8 +1237,61 @@ struct MarkupPointSpec {
     insets: Edges<Length>,
     format: FormatCode,
     parts: MarkupLabelParts,
+    /// Whether the label shows the bubble size (`c:showBubbleSize`), which a drawn chart does
+    /// not have.
+    bubble_size: bool,
+    /// The labels' own number format (`c:numFmt` of the series' `c:dLbls`), which the point's
+    /// percent takes where the target's rules say so ([`PlotRules::point_label_defaults`]).
+    labels_format: Option<FormatCode>,
+    emphasis: Emphasis,
     rich_lines: Option<Vec<String>>,
     layout: PointLabelLayout,
+}
+
+/// Whether a chart element's text is bold and italic (`b` and `i` of its `a:defRPr`), each
+/// where it says so.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Emphasis {
+    bold: Option<bool>,
+    italic: Option<bool>,
+}
+
+impl Emphasis {
+    /// What the text properties of the chart element `node` write.
+    fn read(doc: &Document, node: NodeId) -> Self {
+        let flag = |name| {
+            default_run(doc, node)
+                .and_then(|run| doc.attribute(run, None, name))
+                .map(f_office_drawingml::boolean)
+        };
+        Self {
+            bold: flag("b"),
+            italic: flag("i"),
+        }
+    }
+
+    /// This emphasis, with `other`'s where this one says nothing.
+    const fn or(self, other: Self) -> Self {
+        Self {
+            bold: match self.bold {
+                Some(bold) => Some(bold),
+                None => other.bold,
+            },
+            italic: match self.italic {
+                Some(italic) => Some(italic),
+                None => other.italic,
+            },
+        }
+    }
+
+    /// Whether the text is bold and italic, with the chart text's bold `chart_bold` where it
+    /// says nothing of its own.
+    fn drawn(self, chart_bold: Option<bool>) -> (bool, bool) {
+        (
+            self.bold.or(chart_bold).unwrap_or(false),
+            self.italic.unwrap_or(false),
+        )
+    }
 }
 
 /// What a series' data labels are, as the part writes them: before the chart text gives the
@@ -1059,6 +1304,9 @@ enum LabelMarkup {
     Values {
         /// Whether points without a `<c:dLbl>` override show the series-level label.
         show_default: bool,
+        /// Whether that label shows the bubble size (`c:showBubbleSize`), which a drawn chart
+        /// does not have.
+        bubble_size: bool,
         /// Where they stand.
         position: DataLabelPosition,
         /// The size that their text sets, in half-points.
@@ -1067,6 +1315,8 @@ enum LabelMarkup {
         font: Option<FontRef>,
         /// The fill of their text, kept apart as the largest part.
         fill: Box<Look<Option<DrawColor>>>,
+        /// Whether their text is bold and italic.
+        emphasis: Emphasis,
         /// The insets of their text box.
         insets: Edges<Length>,
         /// Their number format code (own `c:numFmt`, else cached source format).
@@ -1086,10 +1336,20 @@ impl LabelMarkup {
     /// code, and the warnings of their fill in `warnings`. F-Office draws the labels only at
     /// the positions `drawn_at` that its chart's rules place, percentages only where
     /// `allow_percent` holds (pies and doughnuts), and no labels in a format that the target
-    /// does not write.
+    /// does not write. Labels that show the legend key are drawn only where `rules` draw the
+    /// keys of their series' kind, which draws square keys where `square_keys` holds
+    /// ([`PlotRules::draws_label_keys`]). Labels that show a bubble size, or a percent where
+    /// `allow_percent` does not hold, are drawn without it where `rules` draw labels without the
+    /// parts that their chart does not have ([`PlotRules::draws_without_absent_parts`]), and are
+    /// left out elsewhere.
     fn drawn(
         self,
-        (drawn_at, allow_percent, rules): (&[DataLabelPosition], bool, PlotRules),
+        (drawn_at, allow_percent, square_keys, rules): (
+            &[DataLabelPosition],
+            bool,
+            bool,
+            PlotRules,
+        ),
         text: &ChartText,
         warnings: &mut Warnings<DrawingMlWarning>,
     ) -> SeriesLabels {
@@ -1098,16 +1358,25 @@ impl LabelMarkup {
             Self::Other => SeriesLabels::Other,
             Self::Values {
                 show_default,
+                bubble_size,
                 position,
                 size,
                 font,
                 fill,
+                emphasis,
                 insets,
                 format,
                 parts,
                 point_overrides,
             } => {
                 if show_default && !drawn_at.contains(&position) {
+                    return SeriesLabels::Other;
+                }
+                if show_default && bubble_size && !rules.draws_without_absent_parts() {
+                    return SeriesLabels::Other;
+                }
+                let legend_key = LabelKeyMode::of(show_default && parts.legend_key.is_shown());
+                if !legend_key.drawn(square_keys, rules) {
                     return SeriesLabels::Other;
                 }
                 let Some((val_format, percent, parts_sep, show_ser, show_cat, show_val)) =
@@ -1118,7 +1387,7 @@ impl LabelMarkup {
                 let Some(resolved_points) = resolve_point_overrides(
                     point_overrides,
                     position,
-                    (drawn_at, allow_percent, rules),
+                    (drawn_at, allow_percent, square_keys, rules),
                     text,
                     warnings,
                 ) else {
@@ -1126,14 +1395,18 @@ impl LabelMarkup {
                 };
                 let fill = *fill;
                 warnings.extend(fill.warnings, std::convert::identity);
+                let (bold, italic) = emphasis.drawn(text.bold);
                 SeriesLabels::Values(DataLabelText {
                     position,
                     size: text.size(size),
                     font: text.font(font),
+                    bold,
+                    italic,
                     fill: fill.value,
                     insets,
                     format: val_format,
                     parts: DataLabelParts {
+                        legend_key,
                         show_ser_name: show_ser,
                         show_cat_name: show_cat,
                         show_val,
@@ -1149,10 +1422,12 @@ impl LabelMarkup {
 }
 
 /// Resolves value and percentage formats for series-level `parts` (when `active` is false, returns
-/// benign placeholders because only per-point overrides are displayed).
+/// benign placeholders because only per-point overrides are displayed). A percent where
+/// `allow_percent` does not hold is not shown where `rules` draw labels without the parts that
+/// their chart does not have, and leaves the labels out elsewhere or when no other part is shown.
 fn resolve_series_parts(
     active: bool,
-    parts: MarkupLabelParts,
+    mut parts: MarkupLabelParts,
     format: &FormatCode,
     (allow_percent, rules): (bool, PlotRules),
 ) -> Option<(LabelFormat, PercentMode, Option<String>, bool, bool, bool)> {
@@ -1167,7 +1442,11 @@ fn resolve_series_parts(
         ));
     }
     if parts.percent == MarkupPercent::Shown && !allow_percent {
-        return None;
+        let other_part = parts.show_val || parts.show_cat_name || parts.show_ser_name;
+        if !rules.draws_without_absent_parts() || !other_part {
+            return None;
+        }
+        parts.percent = MarkupPercent::Hidden;
     }
     let val_format = if parts.show_val {
         format.decided(rules, LabelPlace::Data)?
@@ -1186,11 +1465,15 @@ fn resolve_series_parts(
 }
 
 /// Resolves every parsed `<c:dLbl>` override into [`PointLabelOverride`], returning `None` if any
-/// point uses an unsupported position, format, or percentage mode.
+/// point uses an unsupported position, format, or percentage mode, or shows a legend key that
+/// `rules` do not draw ([`PlotRules::draws_label_keys`]). Where `rules` draw a point's label
+/// without the parts that its chart does not have ([`PlotRules::draws_without_absent_parts`]),
+/// its bubble size and, outside a pie or a doughnut (`allow_percent`), its percent are not
+/// shown; else a point that shows them leaves the series' labels out.
 fn resolve_point_overrides(
     overrides: Vec<(usize, MarkupPointLabel)>,
     series_position: DataLabelPosition,
-    (drawn_at, allow_percent, rules): (&[DataLabelPosition], bool, PlotRules),
+    (drawn_at, allow_percent, square_keys, rules): (&[DataLabelPosition], bool, bool, PlotRules),
     text: &ChartText,
     warnings: &mut Warnings<DrawingMlWarning>,
 ) -> Option<Vec<(usize, PointLabelOverride)>> {
@@ -1211,15 +1494,17 @@ fn resolve_point_overrides(
                     return None;
                 }
                 let has_rich = spec.rich_lines.is_some();
+                let parts = drawn_point_parts(
+                    spec.parts,
+                    (spec.bubble_size, spec.labels_format),
+                    (allow_percent, square_keys, rules),
+                )?;
+                let legend_key = parts.legend_key;
                 let (val_format, percent, sep, show_ser, show_cat, show_val) =
-                    resolve_series_parts(
-                        !has_rich,
-                        spec.parts,
-                        &spec.format,
-                        (allow_percent, rules),
-                    )?;
+                    resolve_series_parts(!has_rich, parts, &spec.format, (allow_percent, rules))?;
                 let fill = *spec.fill;
                 warnings.extend(fill.warnings, std::convert::identity);
+                let (bold, italic) = spec.emphasis.drawn(text.bold);
                 out.push((
                     idx,
                     PointLabelOverride::Custom(Box::new(PointLabelSpec {
@@ -1227,10 +1512,13 @@ fn resolve_point_overrides(
                             position: effective_pos,
                             size: text.size(spec.size),
                             font: text.font(spec.font),
+                            bold,
+                            italic,
                             fill: fill.value,
                             insets: spec.insets,
                             format: val_format,
                             parts: DataLabelParts {
+                                legend_key,
                                 show_ser_name: show_ser,
                                 show_cat_name: show_cat,
                                 show_val,
@@ -1248,6 +1536,35 @@ fn resolve_point_overrides(
         }
     }
     Some(out)
+}
+
+/// The parts of a point's own label, `parts`, as `rules` draw them: `None` when the label shows
+/// a legend key that `rules` do not draw for the series' kind (`square_keys`), or a bubble size
+/// (`bubble_size`) that they do not leave out. Where `rules` draw a point's label without the
+/// parts that its chart does not have ([`PlotRules::draws_without_absent_parts`]), its bubble
+/// size and, outside a pie or a doughnut (`allow_percent`), its percent are not shown. A label
+/// without its own separator takes the default of `rules`, and one without its own number format
+/// takes the labels' format (`labels_format`) where `rules` say so.
+fn drawn_point_parts(
+    mut parts: MarkupLabelParts,
+    (bubble_size, labels_format): (bool, Option<FormatCode>),
+    (allow_percent, square_keys, rules): (bool, bool, PlotRules),
+) -> Option<MarkupLabelParts> {
+    let absent_parts = rules.draws_without_absent_parts();
+    if !parts.legend_key.drawn(square_keys, rules) || (bubble_size && !absent_parts) {
+        return None;
+    }
+    if absent_parts && !allow_percent {
+        parts.percent = MarkupPercent::Hidden;
+    }
+    let defaults = rules.point_label_defaults();
+    if parts.separator.is_none() {
+        parts.separator = defaults.separator.map(str::to_owned);
+    }
+    if defaults.labels_format && parts.own_format.is_none() {
+        parts.own_format = labels_format;
+    }
+    Some(parts)
 }
 
 /// Resolves how `c:showPercent` formats slice shares: `PercentMode::Hidden` when off,
@@ -1288,12 +1605,6 @@ fn own_num_fmt(doc: &Document, node: NodeId) -> Option<FormatCode> {
                     .to_owned(),
             )
         })
-}
-
-/// On `<c:dLbl>`, an omitted `c:show*` flag defaults to ON in Word for Windows (unlike `<c:dLbls>`
-/// where omitted flags are OFF). Returns `false` only when the flag is explicitly written off.
-fn flag_default_on(doc: &Document, node: NodeId, name: &str) -> bool {
-    Flag::of(doc, node, name) != Flag::Off
 }
 
 /// Reads `<c:layout>` on a per-point `<c:dLbl>` into [`PointLabelLayout`], or `None` if an
@@ -1356,7 +1667,9 @@ fn read_point_rich_lines(doc: &Document, point: NodeId) -> RichTextRead {
 /// Series-level `<c:dLbls>` defaults inherited by `<c:dLbl>` overrides when omitted.
 struct SeriesLabelDefaults<'a> {
     format: &'a FormatCode,
+    own_format: Option<&'a FormatCode>,
     separator: Option<&'a str>,
+    emphasis: Emphasis,
     size: Option<i64>,
     font: Option<&'a FontRef>,
     insets: Edges<Length>,
@@ -1365,7 +1678,18 @@ struct SeriesLabelDefaults<'a> {
 
 /// Reads one `<c:dLbl>` child of `<c:dLbls>`, inheriting text properties and format from the
 /// series-level `dLbls` where omitted. Returns `None` if the `<c:dLbl>` uses an unsupported
-/// feature (legend key, bubble size, unknown position, unsupported layout, or non-rich `c:tx`).
+/// feature (a legend key flag that it does not write, a legend key beside rich text or without a
+/// part, unknown position, unsupported layout, or non-rich `c:tx`).
+/// The legend key of the point's own label `point`, with a missing flag read as `missing` says,
+/// or `None` when the label does not write its key flag where that reading is not known, which
+/// leaves its series' labels out.
+fn point_label_key(doc: &Document, point: NodeId, missing: MissingFlags) -> Option<LabelKeyMode> {
+    match Flag::of(doc, point, "showLegendKey") {
+        Flag::Missing if missing == MissingFlags::Unknown => None,
+        flag => Some(LabelKeyMode::of(flag.reads_on(missing, false))),
+    }
+}
+
 fn read_point_label(
     reader: &mut PartReader,
     point: NodeId,
@@ -1376,10 +1700,12 @@ fn read_point_label(
     if Flag::of(doc, point, "delete").is_on() {
         return Some((idx, MarkupPointLabel::Deleted));
     }
-    if flag_default_on(doc, point, "showLegendKey") || flag_default_on(doc, point, "showBubbleSize")
-    {
-        return None;
-    }
+    // A point's own label shows a part whose flag it does not write, where the reading of
+    // missing flags is not known.
+    let missing = reader.missing_chart_flags();
+    let shown = |name| Flag::of(doc, point, name).reads_on(missing, true);
+    let bubble_size = shown("showBubbleSize");
+    let legend_key = point_label_key(doc, point, missing)?;
     let position = DataLabelPosition::own(doc, point);
     if position == DataLabelPosition::Other {
         return None;
@@ -1390,11 +1716,14 @@ fn read_point_label(
         RichTextRead::Lines(lines) => Some(lines),
         RichTextRead::Unsupported => return None,
     };
-    let show_val = flag_default_on(doc, point, "showVal");
-    let show_cat_name = flag_default_on(doc, point, "showCatName");
-    let show_ser_name = flag_default_on(doc, point, "showSerName");
-    let show_percent = flag_default_on(doc, point, "showPercent");
+    let show_val = shown("showVal");
+    let show_cat_name = shown("showCatName");
+    let show_ser_name = shown("showSerName");
+    let show_percent = shown("showPercent");
     let any_part = show_val || show_cat_name || show_ser_name || show_percent;
+    if legend_key.is_shown() && (rich_lines.is_some() || !any_part) {
+        return None;
+    }
     if rich_lines.is_none() && !any_part {
         return Some((idx, MarkupPointLabel::Deleted));
     }
@@ -1403,8 +1732,7 @@ fn read_point_label(
     let separator = doc
         .child(point, C, "separator")
         .map(|sep| doc.text_content(sep))
-        .or_else(|| series.separator.map(str::to_owned))
-        .or_else(|| Some(", ".to_owned()));
+        .or_else(|| series.separator.map(str::to_owned));
     let body = doc
         .child(point, C, "txPr")
         .and_then(|text| doc.child(text, A, "bodyPr"));
@@ -1429,6 +1757,7 @@ fn read_point_label(
             insets,
             format,
             parts: MarkupLabelParts {
+                legend_key,
                 show_ser_name,
                 show_cat_name,
                 show_val,
@@ -1440,6 +1769,9 @@ fn read_point_label(
                 separator,
                 own_format,
             },
+            bubble_size,
+            labels_format: series.own_format.cloned(),
+            emphasis: Emphasis::read(doc, point).or(series.emphasis),
             rich_lines,
             layout,
         })),
@@ -1448,9 +1780,9 @@ fn read_point_label(
 
 /// The data labels `labels` of a series (its own `c:dLbls`, else its group's) whose cached
 /// values have the format code `source`. Supports any non-empty combination of `c:showSerName`,
-/// `c:showCatName`, `c:showVal`, and `c:showPercent` with optional `<c:separator>` and per-point
-/// `<c:dLbl>` overrides when no legend key or bubble size is shown and F-Office reads the
-/// position ([`DataLabelPosition`]); their number format code is their `c:numFmt`'s, else
+/// `c:showCatName`, `c:showVal`, and `c:showPercent`, with the legend key (`c:showLegendKey`),
+/// optional `<c:separator>` and per-point `<c:dLbl>` overrides when F-Office reads the position
+/// ([`DataLabelPosition`]), and with the bubble size that they show; their number format code is their `c:numFmt`'s, else
 /// `source` when it is linked to the source or missing. Labels that are deleted and show no
 /// point are hidden.
 fn label_markup(
@@ -1466,27 +1798,29 @@ fn label_markup(
         .child_elements(labels)
         .filter(|&node| doc.is(node, C, "dLbl"))
         .collect();
-    let show_default = shows_labels(doc, labels);
-    if !show_default && !points.iter().any(|&point| shows_labels(doc, point)) {
+    let missing = reader.missing_chart_flags();
+    let show_default = shows_labels(doc, labels, missing);
+    if !show_default
+        && !points
+            .iter()
+            .any(|&point| shows_labels(doc, point, missing))
+    {
         return LabelMarkup::Hidden;
     }
     let own_format = own_num_fmt(doc, labels);
     let format = own_format.clone().unwrap_or_else(|| source.clone());
-    let show_val = Flag::of(doc, labels, "showVal").is_on();
-    let show_cat_name = Flag::of(doc, labels, "showCatName").is_on();
-    let show_ser_name = Flag::of(doc, labels, "showSerName").is_on();
-    let show_percent = Flag::of(doc, labels, "showPercent").is_on();
-    let show_bubble = Flag::of(doc, labels, "showBubbleSize").is_on();
+    let shown = |name| Flag::of(doc, labels, name).reads_on(missing, false);
+    let show_val = shown("showVal");
+    let show_cat_name = shown("showCatName");
+    let show_ser_name = shown("showSerName");
+    let show_percent = shown("showPercent");
+    let show_bubble = shown("showBubbleSize");
     let any_part = show_val || show_cat_name || show_ser_name || show_percent;
     let position = DataLabelPosition::own(doc, labels);
-    if show_default
-        && (!any_part
-            || show_bubble
-            || Flag::of(doc, labels, "showLegendKey").is_on()
-            || position == DataLabelPosition::Other)
-    {
+    if show_default && (!any_part || position == DataLabelPosition::Other) {
         return LabelMarkup::Other;
     }
+    let legend_key = LabelKeyMode::of(shown("showLegendKey"));
     let separator = doc
         .child(labels, C, "separator")
         .map(|sep| doc.text_content(sep));
@@ -1496,9 +1830,12 @@ fn label_markup(
     let size = text_size(reader, labels);
     let font = text_font(doc, labels);
     let insets = body_insets(reader, body, CHART_DATA_LABEL_INSETS);
+    let emphasis = Emphasis::read(doc, labels);
     let defaults = SeriesLabelDefaults {
         format: &format,
+        own_format: own_format.as_ref(),
         separator: separator.as_deref(),
+        emphasis,
         size,
         font: font.as_ref(),
         insets,
@@ -1513,13 +1850,16 @@ fn label_markup(
     }
     LabelMarkup::Values {
         show_default,
+        bubble_size: show_bubble,
         position,
         size,
         font,
         fill: Box::new(text_fill(doc, labels)),
+        emphasis,
         insets,
         format,
         parts: Box::new(MarkupLabelParts {
+            legend_key,
             show_ser_name,
             show_cat_name,
             show_val,
@@ -1638,6 +1978,101 @@ pub struct SetScale {
     pub major_unit: Option<Decimal>,
 }
 
+impl SetScale {
+    /// The same scale in the display units `unit`: each set value divided by it, or `None` when
+    /// a quotient leaves the range of a [`Decimal`].
+    fn divided_by(self, unit: Decimal) -> Option<Self> {
+        let divided = |value: Option<Decimal>| match value {
+            Some(value) => value.divided_by(unit).map(Some),
+            None => Some(None),
+        };
+        Some(Self {
+            min: divided(self.min)?,
+            max: divided(self.max)?,
+            major_unit: divided(self.major_unit)?,
+        })
+    }
+}
+
+/// The display units of a value axis (`c:dispUnits`): the unit that the values of the series on
+/// the axis are divided by, for its scale, its labels and the data labels, and whether the axis
+/// shows the unit's label (`c:dispUnitsLbl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DisplayUnits {
+    /// The unit, above zero: the power of ten of a built-in unit (`c:builtInUnit`), or a unit of
+    /// the axis' own (`c:custUnit`).
+    pub unit: Decimal,
+    /// Whether the axis shows the unit's label (`c:dispUnitsLbl`).
+    pub label: bool,
+}
+
+impl DisplayUnits {
+    /// Reads the display units of the value axis `axis` (`c:dispUnits`), with the title of their
+    /// label (`c:dispUnitsLbl`) when the axis shows one, whose text without its own (`c:tx`) is
+    /// the unit's automatic name: `None` without them, and when its unit does not read or is not
+    /// above zero, which counts as missing with a warning. A built-in unit without a value is
+    /// thousands, the schema's default.
+    fn read(reader: &mut PartReader, axis: NodeId) -> Option<(Self, Option<OwnTitle>)> {
+        let doc = reader.doc;
+        let units = doc.child(axis, C, "dispUnits")?;
+        let (unit, name) = if doc.child(units, C, "custUnit").is_some() {
+            let unit = read_value(reader, units, "custUnit", |text| {
+                Decimal::parse(text).filter(|unit| unit.is_positive())
+            })?;
+            (unit, custom_unit_name(unit))
+        } else {
+            let built_in = doc.child(units, C, "builtInUnit")?;
+            let (text, name) = if doc.attribute(built_in, None, "val").is_some() {
+                val_case(reader, units, "builtInUnit", BUILT_IN_UNITS)?
+            } else {
+                THOUSANDS
+            };
+            (Decimal::parse(text)?, Some(name.to_owned()))
+        };
+        let label = doc.child(units, C, "dispUnitsLbl");
+        let title = label.map(|label| {
+            let placeholder = name.map_or(OwnText::Undrawn, |name| OwnText::Lines(vec![name]));
+            OwnTitle {
+                turn: TitleTurn::of_unit_label(doc, label),
+                ..shown_title(reader, label, placeholder)
+            }
+        });
+        let units = Self {
+            unit,
+            label: label.is_some(),
+        };
+        Some((units, title))
+    }
+}
+
+/// The automatic name of the custom unit `unit` in a unit label: `x` and the unit as a whole
+/// number, or `None` for a unit that is not whole or whose digits do not fit in 64 bits.
+fn custom_unit_name(unit: Decimal) -> Option<String> {
+    let unit = unit.normalized();
+    let exponent = u32::try_from(unit.exponent).ok()?;
+    let whole = unit.digits.checked_mul(TENTHS.checked_pow(exponent)?)?;
+    Some(format!("x {whole}"))
+}
+
+/// The unit `thousands` of `ST_BuiltInUnit`, the default of `c:builtInUnit`, with its automatic
+/// name, as in [`BUILT_IN_UNITS`].
+const THOUSANDS: (&str, &str) = ("1E3", "Thousands");
+
+/// `ST_BuiltInUnit` (ECMA-376 Part 1, 21.2.3.6): the number that each built-in unit divides the
+/// values by, as decimal text, and the automatic name of the unit that its label shows.
+const BUILT_IN_UNITS: &Values<(&str, &str)> = &Values::new(&[
+    own("hundreds", ("1E2", "Hundreds")),
+    own("thousands", THOUSANDS),
+    own("tenThousands", ("1E4", "x 10000")),
+    own("hundredThousands", ("1E5", "x 100000")),
+    own("millions", ("1E6", "Millions")),
+    own("tenMillions", ("1E7", "x 10000000")),
+    own("hundredMillions", ("1E8", "x 100000000")),
+    own("billions", ("1E9", "Billions")),
+    own("trillions", ("1E12", "Trillions")),
+]);
+
 /// The title of a chart (`c:title`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Title {
@@ -1692,6 +2127,20 @@ pub struct Series {
     pub labels: SeriesLabels,
 }
 
+impl Series {
+    /// Divides each value of the series by the display unit `unit` of its axis, where the axis
+    /// has one, or gives `None` when a quotient leaves the range of a [`Decimal`].
+    fn divide_by(&mut self, unit: Option<Decimal>) -> Option<()> {
+        let Some(unit) = unit else {
+            return Some(());
+        };
+        for value in self.values.iter_mut().flatten() {
+            *value = value.divided_by(unit)?;
+        }
+        Some(())
+    }
+}
+
 /// The paint of a drawn series ([`Series`]): the fill of its bars and of its legend key, or the
 /// color of its line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1743,6 +2192,41 @@ pub enum SeriesLabels {
     Other,
 }
 
+/// Whether a drawn data label shows its point's legend key left of its text
+/// (`c:showLegendKey`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LabelKeyMode {
+    /// No key.
+    #[default]
+    Hidden,
+    /// The key, in the point's fill.
+    Shown,
+}
+
+impl LabelKeyMode {
+    /// The mode of a key that is shown where `shown` says so.
+    #[must_use]
+    pub const fn of(shown: bool) -> Self {
+        if shown { Self::Shown } else { Self::Hidden }
+    }
+
+    /// Whether the label shows the key.
+    #[must_use]
+    pub const fn is_shown(self) -> bool {
+        matches!(self, Self::Shown)
+    }
+
+    /// Whether `rules` draw a label with this key for a series whose kind draws square keys
+    /// where `square_keys` says so ([`PlotRules::draws_label_keys`]); a label without a key is
+    /// drawn.
+    const fn drawn(self, square_keys: bool, rules: PlotRules) -> bool {
+        match self {
+            Self::Hidden => true,
+            Self::Shown => rules.draws_label_keys(square_keys),
+        }
+    }
+}
+
 /// How a pie or doughnut data label formats its share percentage (`c:showPercent`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PercentMode {
@@ -1766,6 +2250,8 @@ impl PercentMode {
 /// Which text parts and separator a series' drawn data labels display.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataLabelParts {
+    /// Whether to show the legend key left of the text (`c:showLegendKey`).
+    pub legend_key: LabelKeyMode,
     /// Whether to include the series name (`c:showSerName`).
     pub show_ser_name: bool,
     /// Whether to include the category name (`c:showCatName`).
@@ -1782,6 +2268,7 @@ pub struct DataLabelParts {
 impl Default for DataLabelParts {
     fn default() -> Self {
         Self {
+            legend_key: LabelKeyMode::Hidden,
             show_ser_name: false,
             show_cat_name: false,
             show_val: true,
@@ -1861,6 +2348,10 @@ pub struct DataLabelText {
     pub size: i64,
     /// The font.
     pub font: FontRef,
+    /// Whether their text is bold: `b` of their own `a:defRPr`, else of the chart text's.
+    pub bold: bool,
+    /// Whether their text is italic: `i` of their own `a:defRPr`.
+    pub italic: bool,
     /// The fill of their text, or `None` for the automatic color.
     pub fill: Option<DrawColor>,
     /// The insets of each label's text box (`a:bodyPr` of their `c:txPr`), each missing one
@@ -1936,6 +2427,47 @@ impl Decimal {
     #[must_use]
     pub const fn is_positive(self) -> bool {
         self.digits > 0
+    }
+
+    /// The number divided by `unit`, which is above zero: exact when `unit` is a power of ten,
+    /// else to [`CHART_QUOTIENT_DIGITS`] significant digits, rounded half away from zero; `None`
+    /// for a `unit` that is not above zero, and when the quotient's power of ten leaves
+    /// [`CHART_EXPONENT_LIMIT`].
+    #[must_use]
+    pub(crate) fn divided_by(self, unit: Self) -> Option<Self> {
+        let unit = unit.normalized();
+        if !unit.is_positive() {
+            return None;
+        }
+        let (digits, shift) = if unit.digits == 1 {
+            (self.digits, 0)
+        } else {
+            let numerator = i128::from(self.digits);
+            let denominator = i128::from(unit.digits);
+            let count = |value: i128| {
+                value
+                    .unsigned_abs()
+                    .checked_ilog10()
+                    .map_or(1, |log| log + 1)
+            };
+            let shift =
+                (CHART_QUOTIENT_DIGITS + count(denominator)).saturating_sub(count(numerator));
+            let scaled = numerator.checked_mul(i128::from(TENTHS).checked_pow(shift)?)?;
+            let half = denominator * scaled.signum();
+            let quotient = (2 * scaled + half) / (2 * denominator);
+            (i64::try_from(quotient).ok()?, i64::from(shift))
+        };
+        let exponent = i64::from(self.exponent) - i64::from(unit.exponent) - shift;
+        if !(-CHART_EXPONENT_LIMIT..=CHART_EXPONENT_LIMIT).contains(&exponent) {
+            return None;
+        }
+        Some(
+            Self {
+                digits,
+                exponent: i32::try_from(exponent).ok()?,
+            }
+            .normalized(),
+        )
     }
 }
 
@@ -2205,7 +2737,23 @@ impl TitleTurn {
         else {
             return Self::Other;
         };
-        let body = doc.child(rich, A, "bodyPr");
+        Self::of_body(doc, doc.child(rich, A, "bodyPr"))
+    }
+
+    /// How a unit label `node` turns its text: by the text body of its rich text, else of its
+    /// text properties (`c:txPr`), else by its element's default turn.
+    fn of_unit_label(doc: &Document, node: NodeId) -> Self {
+        let rich = doc
+            .child(node, C, "tx")
+            .and_then(|tx| doc.child(tx, C, "rich"));
+        let body = rich
+            .or_else(|| doc.child(node, C, "txPr"))
+            .and_then(|text| doc.child(text, A, "bodyPr"));
+        Self::of_body(doc, body)
+    }
+
+    /// How the text body `body` (`a:bodyPr`) turns its text, `Default` without one.
+    fn of_body(doc: &Document, body: Option<NodeId>) -> Self {
         let attribute = |name| body.and_then(|body| doc.attribute(body, None, name));
         if attribute("vert").is_some_and(|vert| vert != "horz") {
             return Self::Other;
@@ -2410,6 +2958,24 @@ impl OwnTitle {
                 fill: places.iter().find_map(|place| place.fill.clone()),
             },
             corner,
+            along: TitleAlong::Middle,
+        })
+    }
+
+    /// The title as the unit label of a value axis at the plot area's left that F-Office draws,
+    /// in a chart whose text is `text`, with the warnings of its fills added to `warnings`: an
+    /// axis title ([`Self::axis_title`]) that reads upward, at the corner of its manual layout or
+    /// with an automatic layout, whose text then ends at the top of the axis; `None` for a label
+    /// in another form.
+    fn unit_label(
+        self,
+        text: &ChartText,
+        warnings: &mut Warnings<DrawingMlWarning>,
+    ) -> Option<AxisTitle> {
+        let title = self.axis_title(TitleTurn::Upward, text, warnings)?;
+        Some(AxisTitle {
+            along: TitleAlong::BelowTop,
+            ..title
         })
     }
 }
@@ -2825,6 +3391,11 @@ struct Axis {
     /// whose `sourceLinked` is off), or `None` when it sets none or takes the source's, the
     /// format code of the series' caches.
     own_format: Option<FormatCode>,
+    /// Its display units (`c:dispUnits`), as [`DisplayUnits::read`] reads them.
+    display_units: Option<DisplayUnits>,
+    /// The label of its display units (`c:dispUnitsLbl`) as a title, as [`DisplayUnits::read`]
+    /// reads it.
+    unit_label: Option<OwnTitle>,
 }
 
 /// Where an axis crosses the axis that it stands on.
@@ -3128,13 +3699,15 @@ impl DataTableMarkup {
             run.and_then(|r| doc.attribute(r, None, name))
                 .map(f_office_drawingml::boolean)
         };
+        let missing = reader.missing_chart_flags();
+        let shown = |name| Flag::of(doc, node, name).reads_on(missing, false);
         Self {
             borders: DataTableBorders {
-                horz: Flag::of(doc, node, "showHorzBorder").is_on(),
-                vert: Flag::of(doc, node, "showVertBorder").is_on(),
-                outline: Flag::of(doc, node, "showOutline").is_on(),
+                horz: shown("showHorzBorder"),
+                vert: shown("showVertBorder"),
+                outline: shown("showOutline"),
             },
-            keys: Flag::of(doc, node, "showKeys").is_on(),
+            keys: shown("showKeys"),
             border: line_look(doc, node),
             size: text_size(reader, node),
             font: text_font(doc, node),
@@ -3353,7 +3926,8 @@ impl Group {
             let extras = ["dropLines", "hiLowLines", "upDownBars"]
                 .iter()
                 .any(|name| doc.child(node, C, name).is_some());
-            let shows_markers = Flag::of(doc, node, "marker").is_on();
+            let shows_markers =
+                Flag::of(doc, node, "marker").reads_on(reader.missing_chart_flags(), false);
             let settings = series
                 .iter()
                 .map(|&ser| SeriesLine::read(reader, ser))
@@ -3410,7 +3984,8 @@ impl Group {
             percent("gapWidth", CHART_GAP_WIDTH),
             percent("overlap", CHART_OVERLAP),
         );
-        let uniform_colors = Flag::of(doc, node, "varyColors") == Flag::Off;
+        let uniform_colors =
+            !Flag::of(doc, node, "varyColors").reads_on(reader.missing_chart_flags(), true);
         let series = series
             .into_iter()
             .map(|ser| {
@@ -3464,7 +4039,8 @@ impl Scatter {
             .collect();
         Self {
             style: val_case(reader, node, "scatterStyle", SCATTER_STYLE),
-            uniform_colors: Flag::of(reader.doc, node, "varyColors") == Flag::Off,
+            uniform_colors: !Flag::of(reader.doc, node, "varyColors")
+                .reads_on(reader.missing_chart_flags(), true),
             extras,
             lines: Lines {
                 grouping: Some(BarStacking::Clustered),
@@ -3612,7 +4188,7 @@ impl SeriesLine {
             .and_then(Length::from_emus);
         let ends = ln.map_or(LineEnds::Other, |ln| LineEnds::read(doc, ln));
         let dash = ln.map_or(SeriesDash::Solid, |ln| SeriesDash::read(doc, ln));
-        let smooth = Flag::of(doc, ser, "smooth").is_on();
+        let smooth = Flag::of(doc, ser, "smooth").reads_on(reader.missing_chart_flags(), false);
         Self {
             styled,
             width,
@@ -4046,12 +4622,13 @@ impl Axis {
         let orientation = scaling
             .and_then(|s| val_case(reader, s, "orientation", ORIENTATION))
             .unwrap_or(Orientation::MinMax);
+        let (display_units, unit_label) = DisplayUnits::read(reader, node).unzip();
         Self {
             kind,
             id: value(doc, node, "axId").map(str::to_owned),
             place: val_case(reader, node, "axPos", AXIS_PLACE),
             minor_gridlines: doc.child(node, C, "minorGridlines").is_some(),
-            deleted: Flag::of(doc, node, "delete").is_on(),
+            deleted: Flag::of(doc, node, "delete").reads_on(reader.missing_chart_flags(), false),
             scaling: Scaling {
                 min,
                 max,
@@ -4078,6 +4655,8 @@ impl Axis {
                 .child(node, C, "title")
                 .map(|title| shown_title(reader, title, OwnText::Undrawn)),
             own_format: own_format(doc, node),
+            display_units,
+            unit_label: unit_label.flatten(),
         }
     }
 }
@@ -4225,6 +4804,7 @@ impl Part {
             max: value_axis.scaling.max,
             major_unit: value_axis.major_unit,
         };
+        let display_units = value_axis.display_units;
         let (lines, category_label_fill, value_label_fill) = drawn_lines(
             chart.area,
             (category_axis, value_axis),
@@ -4263,6 +4843,8 @@ impl Part {
                 axis_forms: axis_text.forms,
                 secondary_axis,
                 data_table,
+                display_units,
+                unit_label: axis_text.unit_label,
             },
         };
         Ok(Warned::new(part, warnings))
@@ -4763,7 +5345,7 @@ fn drawn_series_of(
             | ChartGroup::Doughnut { .. } => false,
         };
         let drawn_at = drawn_label_positions(group, is_bar);
-        let labels = labels.drawn((drawn_at, false, rules), text, warnings);
+        let labels = labels.drawn((drawn_at, false, is_bar, rules), text, warnings);
         let values = values.drawn((group.has_blank_points(), blanks), rules)?;
         let fill = resolve_series_fill(
             (fill, gradient, fill_written, no_fill, point_fills),
@@ -4842,6 +5424,8 @@ struct AxisText {
     forms: AxisForms,
     /// The titles of the axes ([`axis_titles`]).
     titles: Look<AxisTitles>,
+    /// The unit label of the value axis in a form that F-Office draws ([`drawn_unit_label`]).
+    unit_label: Option<Box<AxisTitle>>,
 }
 
 /// The axis across and the value axis of a drawn case whose group is `group`, with the size
@@ -4906,14 +5490,39 @@ fn drawn_axes(
         text,
         &mut warnings,
     );
+    let unit_label = drawn_unit_label(
+        &mut value_axis,
+        titled_group && !forms.value_deleted,
+        text,
+        &mut warnings,
+    );
     let axis_text = AxisText {
         size,
         value_size,
         font,
         forms,
         titles: Warned::new(titles, warnings),
+        unit_label,
     };
     Ok((category_axis, value_axis, secondary_axis, axis_text))
+}
+
+/// The unit label of the value axis `axis` in a form that F-Office draws, in a chart whose text
+/// is `text`, with the warnings of its fills added to `warnings`: a label that reads upward
+/// with an automatic layout ([`OwnTitle::unit_label`]) of a value axis that stands at the plot
+/// area's left and shows its labels in a group whose axis titles the target draws (`titled`);
+/// `None` without a label or for one in another form.
+fn drawn_unit_label(
+    axis: &mut Axis,
+    titled: bool,
+    text: &ChartText,
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Option<Box<AxisTitle>> {
+    let label = axis.unit_label.take()?;
+    if !titled || axis.place != Some(AxisPlace::Left) {
+        return None;
+    }
+    label.unit_label(text, warnings).map(Box::new)
 }
 
 /// Validates a value axis' scale bounds, orientation, and major unit.
@@ -5026,6 +5635,7 @@ fn build_secondary_axis(
         line,
         ticks: axis_lines && sec_ticks == Some(TickMark::Outside),
         labels_hidden,
+        display_units: sec.display_units,
     })))
 }
 
@@ -5432,14 +6042,17 @@ fn first_categories(group: &ChartGroup, series: &[ChartSeries]) -> Option<Catego
 
 /// The category names drawn for `cache` over `count` categories under `rules`, using
 /// `axis_own` (`c:catAx/c:numFmt` with `sourceLinked="0"`) over a numeric cache's own
-/// `c:formatCode` when present.
+/// `c:formatCode` when present. On a target that draws blank points, the chart has as many
+/// categories as its values, whatever the names' count: a cache that counts fewer names gives
+/// the categories beyond its count empty names, and the names beyond the categories are not
+/// drawn.
 fn category_names(
     cache: Option<CategoryCache>,
     axis_own: Option<&FormatCode>,
     count: usize,
     rules: PlotRules,
 ) -> Option<Vec<String>> {
-    let names = match cache? {
+    let mut names = match cache? {
         CategoryCache::Strings(texts) => string_category_names(texts, rules)?,
         CategoryCache::Numbers { format, points } => {
             let code = axis_own.unwrap_or(&format);
@@ -5452,6 +6065,9 @@ fn category_names(
         }
         CategoryCache::Other => return None,
     };
+    if rules.draws_blank_points() {
+        names.resize(count, String::new());
+    }
     (names.len() == count).then_some(names)
 }
 
@@ -5543,7 +6159,8 @@ fn title(
     series: (AutomaticTitle, Option<String>),
 ) -> TitleState {
     let doc = reader.doc;
-    let deleted = Flag::of(doc, chart, "autoTitleDeleted").is_on();
+    let deleted =
+        Flag::of(doc, chart, "autoTitleDeleted").reads_on(reader.missing_chart_flags(), false);
     let (automatic, first_name) = series;
     let series = TitleSeries {
         automatic,
@@ -5561,7 +6178,8 @@ fn title(
     }
 }
 
-/// A title (`c:title`) of a chart or an axis: its lines, what its places write, its text, the
+/// A title (`c:title`) of a chart or an axis, or an axis' display unit label
+/// (`c:dispUnitsLbl`): its lines, what its places write, its text, the
 /// corner of its manual layout and its turn. F-Office does not draw the text of a title that
 /// overlaps the plot area or whose manual layout gives no corner ([`ManualLayout::corner`]); a
 /// title without text of its own (`c:tx`) has the text `placeholder`: the target's placeholder
@@ -5598,7 +6216,11 @@ fn shown_title(reader: &mut PartReader, node: NodeId, placeholder: OwnText) -> O
         .and_then(|layout| doc.child(layout, C, "manualLayout"))
         .map(|manual| ManualLayout::read(reader, manual));
     let corner = layout.as_ref().and_then(ManualLayout::corner);
-    let text = if (layout.is_some() && corner.is_none()) || Flag::of(doc, node, "overlay").is_on() {
+    // A display unit label (`c:dispUnitsLbl`) has no overlay in its schema, so it has no
+    // missing overlay to read either.
+    let overlays = doc.is(node, C, "title")
+        && Flag::of(doc, node, "overlay").reads_on(reader.missing_chart_flags(), false);
+    let text = if (layout.is_some() && corner.is_none()) || overlays {
         OwnText::Undrawn
     } else if doc.child(node, C, "tx").is_none() {
         placeholder
@@ -5713,6 +6335,8 @@ impl Columns {
             axis_forms: AxisForms::default(),
             secondary_axis: None,
             data_table: None,
+            display_units: None,
+            unit_label: None,
         }
     }
 }

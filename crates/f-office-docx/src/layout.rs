@@ -10,6 +10,7 @@ mod art_borders;
 mod bidi;
 mod chart;
 mod columns;
+mod dashes;
 mod decisions;
 mod endnotes;
 mod floating;
@@ -36,6 +37,7 @@ mod testing;
 mod tests;
 mod text_path;
 
+pub(crate) use decisions::run_format;
 pub use floating::{LaterAnchors, NoteHeights};
 pub(crate) use incremental_state::{BodyCursor, LayoutState};
 pub(crate) use line_text::RunSpan;
@@ -273,6 +275,8 @@ struct Resolved {
     /// How far the label starts before the start of the first line: its width when it ends
     /// there, half of it when it is centered there.
     label_shift: Length,
+    /// Whether the paragraph is a run-on lead or a run-on paragraph.
+    run_on: paragraph::RunOn,
 }
 
 /// The page number text of each bookmark, by its name.
@@ -1488,11 +1492,6 @@ pub struct Layout<'a> {
     /// puts the middles of their win lines on one line (`Self::centered_line`); `None` for
     /// every other line, and between lines.
     centered_middle: Option<line::centered::CenteredMiddle>,
-    /// The box of the line being drawn, its top and its bottom down the page, with its space
-    /// before on a paragraph's first line and the space after that it keeps on its last line,
-    /// for the clip of its inline pictures (`decisions::inline_picture_cut`); `None` between
-    /// lines.
-    line_band: Option<(Length, Length)>,
     /// The axis above the baseline of the line being drawn in a turned frame whose glyphs of the
     /// East Asian font side stand upright ([`TurnedGlyphs::EastAsianUpright`]); `None` for
     /// every other line, and between lines.
@@ -1518,6 +1517,10 @@ pub struct Layout<'a> {
     /// the drawings behind the text that the paragraph anchors, under its fill
     /// ([`page_items::PageItems::open_drawings`]); none otherwise.
     drawings_under_fill: Option<page_items::FillsEntry>,
+    /// The part frame of the paragraph being laid out, whose side lines and shading the target
+    /// draws on each part of it that a page or a column holds: the end of a page or a column
+    /// draws them for the part there ([`Self::close_frame_part`]). None otherwise.
+    open_frame: Option<paragraph::PartFrame>,
     /// What the own space before of the paragraph being laid out does at the top of the next
     /// page: it stays for the first paragraph after a continuous section end.
     new_page_space: NewPageSpace,
@@ -1528,6 +1531,9 @@ pub struct Layout<'a> {
     /// starts in its text, in UTF-16 code units: Word counts the pieces of the text again from
     /// the paragraph's first character on each page.
     text_part: ((usize, usize), u32),
+    /// The text-piece length for the line currently being drawn, or `None` when pre-mode-15
+    /// paragraph shading (`w:shd`) or visible borders (`w:pBdr`) omit piece splits.
+    text_piece_length: Option<usize>,
     /// The section of the page being filled.
     section_index: SectionIndex,
     /// The index of the first page of that section.
@@ -1724,7 +1730,6 @@ impl<'a> Layout<'a> {
             following_after: None,
             kept_tail: None,
             centered_middle: None,
-            line_band: None,
             east_asian_axis: None,
             aligned_parts: None,
             glyph_places: Vec::new(),
@@ -1732,9 +1737,11 @@ impl<'a> Layout<'a> {
             first_space_before: Length::ZERO,
             held_borders: HeldBorders::NONE,
             drawings_under_fill: None,
+            open_frame: None,
             new_page_space: NewPageSpace::Goes,
             last_bar: None,
             text_part: ((0, 0), 0),
+            text_piece_length: None,
             section_index: SectionIndex::FIRST,
             section_first_page: 0,
             section_title_page: Some(0),

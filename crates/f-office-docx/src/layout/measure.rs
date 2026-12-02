@@ -539,6 +539,20 @@ pub(super) fn spaces_beside_east_asian(pieces: &[Piece]) -> Vec<usize> {
     found
 }
 
+/// Marks trailing Unicode spaces (`U+2002`, `U+2003`, `U+2005`, `U+3000`) as fixed under
+/// non-Korean East Asian `w:wordWrap w:val="0"`, so they keep their width on hard-ended lines
+/// and wrap character-by-character instead of hanging past the right margin.
+fn fix_unicode_spaces(pieces: &mut [Piece]) {
+    for piece in pieces {
+        if let Piece::Glyph(glyph) = piece
+            && matches!(glyph.ch, '\u{2002}' | '\u{2003}' | '\u{2005}' | '\u{3000}')
+            && glyph.space == SpaceKind::Free
+        {
+            glyph.space = SpaceKind::Fixed;
+        }
+    }
+}
+
 /// Gives each glyph of a paragraph's `pieces` its place in the paragraph's text.
 pub(super) fn place_in_paragraph(pieces: &mut [Piece]) {
     let mut in_paragraph = 0;
@@ -767,6 +781,7 @@ impl Layout<'_> {
             run,
             label,
             label_shift,
+            run_on: super::paragraph::RunOn::Alone,
         }
     }
 
@@ -831,6 +846,7 @@ impl Layout<'_> {
         }
         let mut label_props = self.mark_props(run, props);
         label_props.apply(&label.run);
+        label_props.kern = None;
         let width = if label.picture {
             label
                 .bullet_image
@@ -1029,9 +1045,11 @@ impl Layout<'_> {
         let mut features = RunFeatures::default();
         let behind = self.text_background(&resolved.props);
         if let Some(label) = resolved.label.as_ref() {
+            // The label of a run-on paragraph takes the mark of its lead.
+            let label_mark = resolved.label_mark().unwrap_or(&mark);
             self.measure_label(
                 label,
-                (&mark, behind, right_to_left),
+                (label_mark, behind, right_to_left),
                 (&mut pieces, &mut features),
             );
         }
@@ -1042,11 +1060,25 @@ impl Layout<'_> {
         let outer = std::mem::replace(&mut self.hyphen_runs, rules.map(|_| Vec::new()));
         let outer_bidi = std::mem::replace(&mut self.paragraph_bidi, direction);
         let offset = pieces.len();
-        pieces.extend(self.measure(paragraph, base_run, behind, &mut features));
+        let word_wrap_off =
+            self.east_asian_word_wrap_off(&resolved.props, resolved.run.east_asian_script());
+        let word_wrap_off_balance = word_wrap_off
+            && self.settings.full_width_spacing == crate::styles::FullWidthSpacing::Twice;
+        let (measured, off_grid) = self.measure_with_off_grid(
+            paragraph,
+            (base_run, resolved.lead_bases()),
+            behind,
+            word_wrap_off_balance,
+            &mut features,
+        );
+        pieces.extend(measured);
+        if word_wrap_off {
+            fix_unicode_spaces(pieces.get_mut(offset..).unwrap_or_default());
+        }
         self.paragraph_bidi = outer_bidi;
         let runs = std::mem::replace(&mut self.hyphen_runs, outer);
         self.number_context = previous;
-        self.auto_space(&mut pieces, resolved);
+        self.auto_space(&mut pieces, resolved, &off_grid);
         self.stretching_no_break_spaces(pieces.get_mut(offset..).unwrap_or_default());
         if let (Some(rules), Some(runs)) = (rules, runs) {
             pieces = hyphen_points::with_points(pieces, offset, &runs, rules);
@@ -1064,7 +1096,7 @@ impl Layout<'_> {
     /// first of the two. Both are on unless the paragraph turns them off, and only a document
     /// whose run defaults name a font made for East Asian text in their East Asian slot gets
     /// them, whatever the language.
-    fn auto_space(&self, pieces: &mut [Piece], resolved: &Resolved) {
+    fn auto_space(&self, pieces: &mut [Piece], resolved: &Resolved, off_grid: &[u32]) {
         let flags = resolved.props.flags();
         let (digits, latin) = (flags.auto_space_digits, flags.auto_space_latin);
         if (!digits && !latin)
@@ -1091,8 +1123,19 @@ impl Layout<'_> {
             };
             let balanced =
                 self.settings.full_width_spacing == crate::styles::FullWidthSpacing::Twice;
+            let char_pitch = self
+                .section
+                .char_pitch
+                .filter(|_| !a.place.run.is_some_and(|run| off_grid.contains(&run)))
+                .unwrap_or(Length::ZERO);
             let space = self.shaper.faces().get(a.face).map_or_default(|f| {
-                decisions::east_asian_auto_space(&self.context.quirks, f.size, &f.metrics, balanced)
+                decisions::east_asian_auto_space(
+                    &self.context.quirks,
+                    f.size,
+                    char_pitch,
+                    &f.metrics,
+                    balanced,
+                )
             });
             if let (true, Some(Piece::Glyph(a))) = (spaced, pieces.get_mut(index - 1)) {
                 a.advance += space.advance;
@@ -1133,7 +1176,9 @@ impl Layout<'_> {
 
     /// Adds the pitch of the section's character grid to each glyph whose run snaps to the grid
     /// (`w:rPr/w:snapToGrid`, on by default; runs listed in `off_grid` turned it off): the whole
-    /// pitch to a full-width character, and half of it to any other.
+    /// pitch to an unshortened full-width cell (a [`CharacterClass::FullWidthCell`] character or
+    /// a full-em glyph on the East Asian font side), and half of it to any other glyph (including
+    /// a punctuation mark shortened by East Asian punctuation kerning).
     fn char_grid(&self, pieces: &mut [Piece], off_grid: &[u32]) {
         let Some(pitch) = self.section.char_pitch else {
             return;
@@ -1142,13 +1187,33 @@ impl Layout<'_> {
             if let Piece::Glyph(glyph) = piece
                 && !glyph.place.run.is_some_and(|run| off_grid.contains(&run))
             {
-                glyph.advance += if CharacterClass::FullWidthCell.contains(glyph.ch) {
-                    pitch
+                if self.is_full_grid_cell(glyph) {
+                    glyph.advance += pitch;
                 } else {
-                    pitch.div_toward_zero(2)
-                };
+                    glyph.advance += pitch.div_toward_zero(2);
+                    glyph.punctuation_half.add_grid_pitch(pitch);
+                }
             }
         }
+    }
+
+    /// Whether `glyph` occupies a full character-grid cell (`w:docGrid/@w:charSpace`) rather than
+    /// a half cell: false if East Asian punctuation kerning already shortened its advance to half
+    /// an em, true for [`CharacterClass::FullWidthCell`], and true for glyphs routed to the East
+    /// Asian font side whose unspaced advance exceeds half an em.
+    fn is_full_grid_cell(&self, glyph: &crate::text::Glyph) -> bool {
+        if glyph.punctuation_half.is_shortened() {
+            return false;
+        }
+        if CharacterClass::FullWidthCell.contains(glyph.ch) {
+            return true;
+        }
+        glyph.side == crate::text::FontSide::EastAsian
+            && self
+                .shaper
+                .faces()
+                .get(glyph.face)
+                .is_some_and(|face| glyph.advance - glyph.spacing > face.size.div_toward_zero(2))
     }
 
     /// Which automatic hyphenation points the words of a paragraph with the properties `props`
@@ -1180,12 +1245,17 @@ impl Layout<'_> {
         let right = props.indent_right.unwrap_or(Length::ZERO);
         // A label that ends or is centered at the start of the first line starts before it.
         let first = props.indent_first.unwrap_or(Length::ZERO) - resolved.label_shift;
+        // The first line of a run-on paragraph can take the indents of its lead.
+        let opening = resolved.first_line_props().unwrap_or(props);
+        let opening_left = opening.indent_left.unwrap_or(Length::ZERO);
+        let opening_right = opening.indent_right.unwrap_or(Length::ZERO);
+        let opening_first = opening.indent_first.unwrap_or(Length::ZERO) - resolved.label_shift;
         let overflow_punct = self.overflow_punct(props);
         Frame {
-            first_width: column - left - right - first,
+            first_width: column - opening_left - opening_right - opening_first,
             width: column - left - right,
             area_width: column,
-            first_start: left + first,
+            first_start: opening_left + opening_first,
             start: left,
             tabs: {
                 let indent = (first < Length::ZERO).then_some(left);
@@ -1246,8 +1316,11 @@ impl Layout<'_> {
     }
 
     /// Punctuation compression settings for a paragraph's lines: justified blank-half shrinking
-    /// under `compressPunctuation`, plus trailing closing-mark blank-half trimming in
-    /// compatibility modes before `TRAILING_PUNCTUATION_TRIM_MODE` regardless of alignment.
+    /// under `compressPunctuation` (on lines of every alignment, capped for the whole line and
+    /// without the ratio rule, where [`decisions::shrinks_marks_of_every_line`] says so), plus
+    /// trailing closing-mark
+    /// blank-half trimming in compatibility modes before `TRAILING_PUNCTUATION_TRIM_MODE`
+    /// regardless of alignment.
     fn line_punctuation(&self, props: &ParaProps) -> Option<crate::lines::Compression> {
         if self.settings.punctuation != crate::styles::Punctuation::Compressed {
             return None;
@@ -1269,7 +1342,9 @@ impl Layout<'_> {
         } else {
             crate::lines::TrailingTrim::None
         };
-        if !justified && trailing_trim == crate::lines::TrailingTrim::None {
+        let every_line =
+            decisions::shrinks_marks_of_every_line(&self.context.quirks, self.settings.mode_rules);
+        if !justified && !every_line && trailing_trim == crate::lines::TrailingTrim::None {
             return None;
         }
         Some(crate::lines::Compression {
@@ -1278,8 +1353,13 @@ impl Layout<'_> {
             } else {
                 0
             },
-            middle_dot: script == Some(EastAsianScript::Japanese),
+            marks: crate::lines::BlankMarks::of(script),
             trailing_trim,
+            cap: if every_line {
+                crate::lines::ShrinkCap::Line
+            } else {
+                crate::lines::ShrinkCap::EachHalf
+            },
         })
     }
 
@@ -1288,7 +1368,10 @@ impl Layout<'_> {
     /// on, when `w:docDefaults` names an East Asian font, and either the compatibility mode precedes
     /// `HANGING_PUNCTUATION_JUSTIFIED_MODE` (all alignments, regardless of `w:kinsoku`) or the
     /// paragraph is justified with `w:kinsoku` enabled.
-    fn overflow_punct(&self, props: &ParaProps) -> crate::lines::OverflowPunct {
+    pub(in crate::layout) fn overflow_punct(
+        &self,
+        props: &ParaProps,
+    ) -> crate::lines::OverflowPunct {
         let flags = props.flags();
         if !flags.overflow_punct {
             return crate::lines::OverflowPunct::Off;
@@ -1308,6 +1391,21 @@ impl Layout<'_> {
         } else {
             crate::lines::OverflowPunct::Warn
         }
+    }
+
+    /// Whether `props` and the document's defaults activate Word's East Asian `w:wordWrap w:val="0"`
+    /// space rules: `w:wordWrap` is off, the run defaults name a font made for East Asian text in
+    /// their East Asian slot, and the paragraph's East Asian script is not Korean.
+    pub(super) fn east_asian_word_wrap_off(
+        &self,
+        props: &ParaProps,
+        run_script: Option<EastAsianScript>,
+    ) -> bool {
+        !props.flags().word_wrap
+            && self
+                .shaper
+                .names_east_asian_default(self.styles.default_run())
+            && run_script != Some(EastAsianScript::Korean)
     }
 
     /// Line-breaking and kinsoku rules for a paragraph, from its East Asian language, the
@@ -1402,6 +1500,7 @@ impl Layout<'_> {
                     geometry: f_office_drawingml::shape::Geometry::Rect,
                     scale_steps: None,
                     on_device_dots: true,
+                    from_vml: false,
                 });
                 pieces.push(Piece::Object {
                     width,
@@ -1538,6 +1637,7 @@ impl Layout<'_> {
 
     /// Measures the runs of a paragraph. The text of runs that follow each other with the same
     /// properties is measured as one text, so that ligatures join across them.
+    #[cfg(test)]
     fn measure(
         &mut self,
         paragraph: &Paragraph,
@@ -1545,6 +1645,22 @@ impl Layout<'_> {
         behind: Option<[u8; 3]>,
         features: &mut RunFeatures,
     ) -> Vec<Piece> {
+        self.measure_with_off_grid(paragraph, (base_run, &[]), behind, false, features)
+            .0
+    }
+
+    /// Measures the runs of a paragraph and returns both its pieces and the indices of runs whose
+    /// `w:rPr/w:snapToGrid` turned off the character grid. Each run starts from `base_run`, the
+    /// run properties of the paragraph's style, and a run of a run-on lead from the base of
+    /// `lead_bases` that holds it.
+    fn measure_with_off_grid(
+        &mut self,
+        paragraph: &Paragraph,
+        (base_run, lead_bases): (&RunProps, &[(usize, RunProps)]),
+        behind: Option<[u8; 3]>,
+        word_wrap_off_balance: bool,
+        features: &mut RunFeatures,
+    ) -> (Vec<Piece>, Vec<u32>) {
         let mut pieces = Vec::new();
         let mut pending: Option<Pending> = None;
         let mut stacks = Vec::new();
@@ -1558,7 +1674,9 @@ impl Layout<'_> {
         let mut off_grid = Vec::new();
         for (place, run) in paragraph.runs.iter().enumerate() {
             index = u32::try_from(place).unwrap_or(u32::MAX);
-            let mut props = self.run_props(run, base_run);
+            // The runs of a run-on lead start from the run properties of its paragraph style.
+            let base = super::paragraph::run_base(base_run, lead_bases, place);
+            let mut props = self.run_props(run, base);
             record_off_grid(&mut off_grid, index, &props);
             automatic_color(&mut props, (behind, self.story_text_color()));
             self.drawn_effects(&mut props);
@@ -1643,10 +1761,10 @@ impl Layout<'_> {
         }
         self.measure_pending(pending, &mut pieces);
         name_runs(&mut pieces, named, index);
-        self.balance_spaces(&mut pieces);
+        self.balance_spaces(&mut pieces, word_wrap_off_balance);
         self.char_grid(&mut pieces, &off_grid);
         place_in_paragraph(&mut pieces);
-        pieces
+        (pieces, off_grid)
     }
 
     /// Ends the text that waits for the next run before a content that is not text, and measures
@@ -1664,9 +1782,23 @@ impl Layout<'_> {
         self.measure_content(content, props, pieces);
     }
 
-    /// Gives the spaces of a paragraph's `pieces` that [`spaces_beside_east_asian`] finds half
-    /// an em, when the document's settings say so.
-    fn balance_spaces(&self, pieces: &mut [Piece]) {
+    /// Gives the spaces of a paragraph's `pieces` half an em when the document's settings say so:
+    /// every plain space when `all_spaces` (non-Korean East Asian `w:wordWrap w:val="0"` with
+    /// `w:balanceSingleByteDoubleByteWidth`), and otherwise those that [`spaces_beside_east_asian`]
+    /// finds when `w:useFELayout` is also set.
+    fn balance_spaces(&self, pieces: &mut [Piece], all_spaces: bool) {
+        if all_spaces {
+            for piece in pieces {
+                if let Piece::Glyph(glyph) = piece
+                    && !glyph.part
+                    && glyph.ch == ' '
+                    && glyph.space == SpaceKind::Free
+                {
+                    self.shaper.balance_space(glyph);
+                }
+            }
+            return;
+        }
         if !self.shaper.balances_spaces() {
             return;
         }
@@ -2307,7 +2439,8 @@ pub(crate) fn mark_run_props(
 }
 
 /// The run properties of a list label: the paragraph mark's without its underline, with the
-/// level's own (`Label::run`) on top. Shared between layout and staged font discovery.
+/// level's own (`Label::run`) on top and pair kerning turned off (Word never kerns list labels).
+/// Shared between layout and staged font discovery.
 pub(crate) fn list_label_props(
     shaper: &crate::text::Shaper<'_>,
     label: &Label,
@@ -2320,6 +2453,7 @@ pub(crate) fn list_label_props(
         ..mark.clone()
     };
     props.apply(&label.run);
+    props.kern = None;
     if shaper.names_symbol_font(&props) {
         symbol_label_style(&mut props, &label.run);
     } else if right_to_left {
@@ -2910,5 +3044,128 @@ mod tests {
         for (text, east_asia, expected) in cases {
             assert_eq!(run(text, east_asia), expected, "{text:?} ea={east_asia}");
         }
+    }
+
+    struct EastAsianWidthFonts;
+
+    impl crate::Fonts for EastAsianWidthFonts {
+        fn face(
+            &self,
+            family: &f_office_fonts::FamilyName,
+            bold: bool,
+            italic: bool,
+        ) -> Option<crate::ChosenFace> {
+            Fake.face(family, bold, italic)
+        }
+        fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+            Fake.glyph(font, ch)
+        }
+        fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+            match char::from_u32(glyph) {
+                Some('\u{2116}' | '\u{300C}' | '\u{FF08}' | '\u{FF09}' | '\u{6F22}') => Some(1000),
+                _ => Fake.advance(font, glyph),
+            }
+        }
+        fn ink(
+            &self,
+            font: f_office_fonts::FontId,
+            glyph: u32,
+        ) -> Result<Option<(i32, i32)>, f_office_fonts::OutlineError> {
+            Fake.ink(font, glyph)
+        }
+    }
+
+    fn measure_char_grid_glyphs(
+        xml: &str,
+        pitch: Option<f_office_units::Length>,
+    ) -> Vec<crate::text::Glyph> {
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let blocks = read_story(&mut PartReader::new(&doc), doc.root().unwrap());
+        let Block::Paragraph(paragraph) = &blocks[0] else {
+            panic!("no paragraph");
+        };
+        let styles = Styles::default();
+        let settings = Settings {
+            punctuation_kerning: crate::styles::PunctuationKerning::On,
+            east_asian_script: Some(crate::props::EastAsianScript::Japanese),
+            ..Settings::default()
+        };
+        let (theme, table) = (Theme::default(), FontTable::default());
+        let context = base_context(&styles, &settings);
+        let shaper = ShaperSettings::of(&settings, &context.quirks, context.device.dot_size());
+        let stories = context.for_stories();
+        let section = Section {
+            char_pitch: pitch,
+            ..Section::default()
+        };
+        let sections = Sections::one(SectionLayout::plain(&section, blocks.len()));
+        let mut layout = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&EastAsianWidthFonts, &theme, &table, &shaper),
+        );
+        layout
+            .measure(
+                paragraph,
+                &RunProps::default(),
+                None,
+                &mut super::RunFeatures::default(),
+            )
+            .into_iter()
+            .filter_map(|piece| match piece {
+                Piece::Glyph(g) => Some(g),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn char_grid_gives_half_pitch_to_kerned_punctuation() {
+        let pitch = f_office_units::Length::from_points(2).unwrap();
+        let half = pitch.div_toward_zero(2);
+        let punct_xml = format!(
+            concat!(
+                r#"<w:hdr xmlns:w="{W}"><w:p><w:r><w:rPr>"#,
+                r#"<w:rFonts w:ascii="Times New Roman" w:eastAsia="MS Mincho" w:hint="eastAsia"/>"#,
+                r#"<w:kern w:val="2"/><w:sz w:val="24"/>"#,
+                r#"<w:lang w:val="en-US" w:eastAsia="ja-JP"/></w:rPr>"#,
+                r#"<w:t>）「漢（「</w:t></w:r></w:p></w:hdr>"#,
+            ),
+            W = W
+        );
+        let base_p = measure_char_grid_glyphs(&punct_xml, None);
+        let grid_p = measure_char_grid_glyphs(&punct_xml, Some(pitch));
+        assert_eq!(grid_p[0].advance - base_p[0].advance, half);
+        assert_eq!(grid_p[1].advance - base_p[1].advance, pitch);
+        assert_eq!(grid_p[2].advance - base_p[2].advance, pitch);
+        assert_eq!(grid_p[3].advance - base_p[3].advance, half);
+        assert_eq!(grid_p[4].advance - base_p[4].advance, pitch);
+        let full_em = f_office_units::Length::from_points(12).unwrap() + pitch;
+        assert_eq!(
+            grid_p[3].punctuation_half.full_em(grid_p[3].advance),
+            full_em
+        );
+    }
+
+    #[test]
+    fn char_grid_gives_full_pitch_to_east_asian_full_em_glyphs() {
+        let pitch = f_office_units::Length::from_points(2).unwrap();
+        let half = pitch.div_toward_zero(2);
+        let ea_xml = format!(
+            concat!(
+                r#"<w:hdr xmlns:w="{W}"><w:p>"#,
+                r#"<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="MS Mincho" w:hint="eastAsia"/>"#,
+                r#"<w:sz w:val="24"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/></w:rPr><w:t>№ｱ</w:t></w:r>"#,
+                r#"<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="MS Mincho"/>"#,
+                r#"<w:sz w:val="24"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/></w:rPr><w:t>№</w:t></w:r>"#,
+                r#"</w:p></w:hdr>"#,
+            ),
+            W = W
+        );
+        let base_c = measure_char_grid_glyphs(&ea_xml, None);
+        let grid_c = measure_char_grid_glyphs(&ea_xml, Some(pitch));
+        assert_eq!(grid_c[0].advance - base_c[0].advance, pitch);
+        assert_eq!(grid_c[1].advance - base_c[1].advance, half);
+        assert_eq!(grid_c[2].advance - base_c[2].advance, half);
     }
 }

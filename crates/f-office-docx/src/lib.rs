@@ -13,6 +13,7 @@ mod chart;
 mod comments;
 pub mod configuration;
 mod dates;
+mod embedded_fonts;
 mod enumerations;
 mod floating;
 mod font_choice;
@@ -232,6 +233,19 @@ pub trait Fonts {
     ) -> Option<ChosenFace> {
         let _ = (family, bold, italic);
         None
+    }
+    /// Returns the family name that the target substitutes for a missing `family`
+    /// ([`Self::family_substitute`]), for on-demand font loaders.
+    fn family_substitute_name(&self, family: &FamilyName) -> Option<FamilyName> {
+        let _ = family;
+        None
+    }
+    /// Returns additional family names tried on behalf of `family` when `family` itself is absent,
+    /// such as the drawing family of a symbol stand-in (`"Noto Symbols CF"`) or the base family of
+    /// a full or PostScript face name (`"Arial Bold"` -> `"Arial"`), for on-demand font loaders.
+    fn tried_stand_ins(&self, family: &FamilyName) -> Vec<FamilyName> {
+        let _ = family;
+        Vec::new()
     }
     /// Returns the family that the target's font mapper gives a metafile font of the family
     /// `family` when the target lacks that family, by the font's character set (`lfCharSet`)
@@ -563,9 +577,9 @@ pub use props::{Alignment, LineSpacing};
 pub use text_blocks::{Address, AddressError, AddressStep, TextBlock, TextBlockKind};
 pub use text_map::{StoryBookmark, StoryLink, StoryParagraph, TextLine, TextMap, TextStory};
 pub use warnings::{
-    ChartReason, Drawing, DrawingMlFeature, DrawingMlWarning, Feature, GroupTransform, Limit,
-    MatchedFont, MetafileRecordType, MetafileWarning, NoteKind, ReadAs, Reason, SubstituteLayout,
-    UnicodeBlock, ValuePlace, Warned, Warning, Warnings,
+    ChartReason, Drawing, DrawingMlFeature, DrawingMlWarning, Feature, FontOutcome, FontRecord,
+    GroupTransform, Limit, MetafileRecordType, MetafileWarning, NoteKind, ReadAs, Reason,
+    SubstituteLayout, UnicodeBlock, ValuePlace, Warned, Warning, Warnings,
 };
 
 /// The layout's own choices: the choices of `f_office::Options` that the layout reads, which
@@ -630,8 +644,11 @@ pub struct LaidOut {
     pub tables: Vec<TableColumns>,
     /// The PDF writer of the configuration's target, which writes the pages.
     pub writer: f_office_paint::Writer,
-    /// Fonts requested by the document that resolved natively (not via stand-in or fallback).
-    pub matched_fonts: Vec<MatchedFont>,
+    /// Deduplicated per-family font resolution records observed during layout.
+    pub font_records: Vec<FontRecord>,
+    /// Shallow snapshot of the font database (including any document-embedded fonts) that
+    /// produced `list`, so PDF writers and rasterizers always match its `FontId`s.
+    pub fonts: f_office_fonts::FontDb,
 }
 
 /// The first warnings of a package's layout: one for each entry that the package skips as
@@ -661,12 +678,23 @@ pub fn layout_lines(
     options: &Options,
 ) -> Result<Warned<LaidOut>, Error> {
     let profile = options.profile().map_err(Error::Configuration)?;
+    let parsed = ParsedDocx::parse(package, options, &profile)?;
+    let effective = parsed
+        .embedded_fonts
+        .as_ref()
+        .map_or_else(|| fonts.clone(), |embedded| fonts.with_embedded(embedded));
     // The fonts that the target lacks are missing for it, also where the caller has them.
-    let font_choice = FontChoice::of(fonts, &profile);
-    let laid_out = lay_out(package, (&font_choice, art), options, &profile)?;
-    // A symbol stand-in face's runs take the face that draws it, which the caller's fonts hold.
+    let laid_out = {
+        let font_choice = FontChoice::of(&effective, &profile);
+        let laid_out = lay_out_parsed(package, parsed, (&font_choice, art), &profile)?;
+        // A symbol stand-in face's runs take the face that draws it, which the caller's fonts hold.
+        laid_out.map(|laid_out| LaidOut {
+            list: font_choice.draw_symbol_stand_ins(laid_out.list),
+            ..laid_out
+        })
+    };
     Ok(laid_out.map(|laid_out| LaidOut {
-        list: font_choice.draw_symbol_stand_ins(laid_out.list),
+        fonts: effective,
         ..laid_out
     }))
 }
@@ -682,7 +710,8 @@ pub(crate) fn layout_with_fonts(
     options: &Options,
 ) -> Result<Warned<LaidOut>, Error> {
     let profile = options.profile().map_err(Error::Configuration)?;
-    lay_out(package, (fonts, art), options, &profile)
+    let parsed = ParsedDocx::parse(package, options, &profile)?;
+    lay_out_parsed(package, parsed, (fonts, art), &profile)
 }
 
 /// Parsed document parts shared between synchronous [`layout_lines`] and resumable
@@ -701,6 +730,7 @@ pub(crate) struct ParsedDocx {
     pub(crate) styles: Styles,
     pub(crate) theme: styles::Theme,
     pub(crate) table: styles::FontTable,
+    pub(crate) embedded_fonts: Option<f_office_fonts::FontDb>,
     pub(crate) numbering: Rc<Numbering>,
     pub(crate) notes: Rc<body::Notes>,
     pub(crate) endnotes: Rc<body::Notes>,
@@ -739,6 +769,11 @@ impl ParsedDocx {
             styles: None,
             small_frac: crate::props::SmallFractions::Off,
         };
+        // The application that saved the document decides how its chart parts read a flag that
+        // they do not write.
+        let saving_application = read_saving_application(package, &mut reading)?;
+        reading.settings = reader.with_saving_application(saving_application);
+        let reader = reading.settings;
         let image_loader = PackageImageLoader::new(package);
         let LoadedMain {
             settings,
@@ -780,6 +815,15 @@ impl ParsedDocx {
         let sections = build_sections(&body.sections, &mut stories, &settings, reading.warnings)?;
         warn_of_note_positions(&sections, (&notes, &endnotes), &main, reading.warnings);
         let web_part = related(ns::REL_WEB_SETTINGS);
+        let embedded_fonts = match related(ns::REL_FONT_TABLE) {
+            Some(font_table_part) => embedded_fonts::load(
+                package,
+                &font_table_part,
+                table.embedded_refs(),
+                reading.warnings,
+            )?,
+            None => None,
+        };
         let properties = Arc::new(read_custom_properties(package, &mut reading)?);
         let deleted_cell_label = paragraph_ids.next();
         Ok(Self {
@@ -796,6 +840,7 @@ impl ParsedDocx {
             styles,
             theme,
             table,
+            embedded_fonts,
             numbering: Rc::new(numbering),
             notes: Rc::new(notes),
             endnotes: Rc::new(endnotes),
@@ -809,11 +854,11 @@ impl ParsedDocx {
     }
 }
 
-/// Lays out a DOCX package with the fonts `fonts` for the profile `profile` of `options`.
-fn lay_out(
+/// Lays out an already-parsed DOCX package with `fonts` for `profile`.
+fn lay_out_parsed(
     package: &Package,
+    parsed: ParsedDocx,
     (fonts, art): (&dyn Fonts, &ArtPictures),
-    options: &Options,
     profile: &profile::Profile,
 ) -> Result<Warned<LaidOut>, Error> {
     let ParsedDocx {
@@ -830,6 +875,7 @@ fn lay_out(
         styles,
         theme,
         table,
+        embedded_fonts: _,
         numbering,
         notes,
         endnotes,
@@ -839,7 +885,7 @@ fn lay_out(
         warnings,
         now,
         file_name,
-    } = ParsedDocx::parse(package, options, profile)?;
+    } = parsed;
     let shaper_settings = text::ShaperSettings::of(&settings, &quirks, device.dot_size());
     let shaper = Shaper::new(fonts, &theme, &table, &shaper_settings);
     let html_divs = web_settings::HtmlDivs::of_part(package, web_part, (&paragraph_ids, reader));
@@ -901,7 +947,7 @@ impl LaidOut {
         warnings.extend(html_divs.finish()?, std::convert::identity);
         warnings::collect_missing_glyphs(&pass.list, &mut pass.font_notes.missing_glyphs);
         warnings::of_fonts(&pass.font_notes, fonts, &mut warnings);
-        let matched_fonts = warnings::matched_fonts(&pass.font_notes, fonts);
+        let font_records = warnings::font_records(&pass.font_notes, fonts);
         let (lines, turned) = text_map::turned_apart(pass.lines);
         let toc = body.table_of_contents.as_ref();
         let text_blocks = text_blocks::text_blocks(&body.blocks, &lines, (styles, toc));
@@ -912,7 +958,8 @@ impl LaidOut {
             lines,
             tables: pass.tables,
             writer,
-            matched_fonts,
+            font_records,
+            fonts: f_office_fonts::FontDb::default(),
         };
         Ok(Warned::new(laid_out, warnings))
     }
@@ -1652,6 +1699,23 @@ fn read_custom_properties(
         (Role::CustomProperties, custom),
         reading,
         |reader, root| properties::read(reader.doc, root),
+    )
+}
+
+/// The application that saved the document, from the extended properties part that the
+/// package's own relationships name.
+fn read_saving_application(
+    package: &Package,
+    reading: &mut Reading<'_>,
+) -> Result<properties::SavingApplication, Error> {
+    let own = parts::relationships(package, parts::PACKAGE, reading.warnings)?;
+    let extended =
+        Relationship::by_type(own, ns::REL_EXTENDED_PROPERTIES).map(|rel| rel.target.clone());
+    parts::read(
+        package,
+        (Role::ExtendedProperties, extended),
+        reading,
+        |reader, root| properties::SavingApplication::read(reader.doc, root),
     )
 }
 

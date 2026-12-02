@@ -10,13 +10,13 @@ use f_office_xml::{Document, NodeId};
 
 use crate::mode::{CompatibilityMode, ModeRules};
 use crate::note_setup::{ByNoteKind, NoteSetup};
-use crate::ns::{A, M, W};
+use crate::ns::{A, M, R, W};
 use crate::numbers;
 use crate::on_off;
 use crate::params;
 use crate::props::{
-    Alignment, Color, EastAsianScript, FontRef, HtmlAutoSpacing, LineSpacing, ListRef, ParaProps,
-    RunProps, UNDERLINE, Underline, read_shading,
+    Alignment, BidiFallback, Color, EastAsianScript, FontRef, HtmlAutoSpacing, LineSpacing,
+    ListRef, ParaProps, RunProps, ThemeBidiScript, UNDERLINE, Underline, read_shading,
 };
 use crate::reader::PartReader;
 use crate::table::{CELL_V_ALIGN, REGION, Region, TableBorders, TableProps, VerticalAlign};
@@ -713,20 +713,12 @@ impl Theme {
                 .and_then(|node| doc.attribute(node, None, "typeface"))
                 .map(str::to_owned)
         };
-        // The complex script font, or else the font of the Arabic script.
         let bidi = |kind: &str| {
             let font = scheme.and_then(|node| doc.child(node, A, kind))?;
-            let typeface = |node: NodeId| {
-                doc.attribute(node, None, "typeface")
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-            };
-            doc.child(font, A, "cs").and_then(typeface).or_else(|| {
-                doc.child_elements(font)
-                    .filter(|node| doc.is(*node, A, "font"))
-                    .find(|node| doc.attribute(*node, None, "script") == Some("Arab"))
-                    .and_then(typeface)
-            })
+            doc.child(font, A, "cs")
+                .and_then(|node| doc.attribute(node, None, "typeface"))
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
         };
         let east_asian = |kind: &str| {
             let font = scheme.and_then(|node| doc.child(node, A, kind))?;
@@ -758,6 +750,15 @@ impl Theme {
         }
     }
 
+    /// The non-empty typeface of `a:font` for `name` in `scripts`, if any.
+    fn script_font<'a>(scripts: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        scripts
+            .iter()
+            .find(|(script, _)| script == name)
+            .map(|(_, typeface)| typeface.as_str())
+            .filter(|typeface| !typeface.is_empty())
+    }
+
     /// The family name that a font reference stands for, for text whose East Asian language
     /// is `lang`. The theme's East Asian font is its `a:ea` typeface, or else its font for the
     /// script of that language.
@@ -772,13 +773,46 @@ impl Theme {
             FontRef::MajorEastAsia => (&self.east_asian.major, &self.scripts.major),
             _ => return self.family(font),
         };
-        own.as_deref().or_else(|| {
-            let name = script?.theme_name();
-            scripts
-                .iter()
-                .find(|(script, _)| script == name)
-                .map(|(_, typeface)| typeface.as_str())
-        })
+        own.as_deref()
+            .or_else(|| Self::script_font(scripts, script?.theme_name()))
+    }
+
+    /// The family name that a `minorBidi` or `majorBidi` reference stands for under the document's
+    /// `w:themeFontLang w:bidi` script.
+    ///
+    /// Without a settings bidi language (or with `x-none`), returns `None` (Word falls back to
+    /// Times New Roman). With a Latin tag, returns the slot's `a:latin` font. With a complex
+    /// script tag, checks `a:font script="..."` first, then `a:cs`, then the script's built-in
+    /// fallback.
+    #[must_use]
+    pub(crate) fn bidi_family<'a>(
+        &'a self,
+        font: &'a FontRef,
+        bidi: Option<ThemeBidiScript>,
+    ) -> Option<&'a str> {
+        let (own, scripts, latin) = match font {
+            FontRef::MinorBidi => (
+                &self.bidi.minor,
+                &self.scripts.minor,
+                self.family(&FontRef::MinorLatin),
+            ),
+            FontRef::MajorBidi => (
+                &self.bidi.major,
+                &self.scripts.major,
+                self.family(&FontRef::MajorLatin),
+            ),
+            _ => return None,
+        };
+        match bidi? {
+            ThemeBidiScript::Latin => latin,
+            ThemeBidiScript::Complex(tag, fallback) => Self::script_font(scripts, tag)
+                .or(own.as_deref())
+                .or(match fallback {
+                    BidiFallback::None => None,
+                    BidiFallback::Latin => latin,
+                    BidiFallback::Face(face) => Some(face),
+                }),
+        }
     }
 
     /// Returns the family name that a font reference stands for.
@@ -788,8 +822,16 @@ impl Theme {
             FontRef::Name(name) => Some(name),
             FontRef::MinorLatin => self.latin.minor.as_deref().or(self.template.minor),
             FontRef::MajorLatin => self.latin.major.as_deref().or(self.template.major),
-            FontRef::MinorBidi => self.bidi.minor.as_deref(),
-            FontRef::MajorBidi => self.bidi.major.as_deref(),
+            FontRef::MinorBidi => self
+                .bidi
+                .minor
+                .as_deref()
+                .or_else(|| Self::script_font(&self.scripts.minor, "Arab")),
+            FontRef::MajorBidi => self
+                .bidi
+                .major
+                .as_deref()
+                .or_else(|| Self::script_font(&self.scripts.major, "Arab")),
             FontRef::MinorEastAsia => self.east_asian.minor.as_deref(),
             FontRef::MajorEastAsia => self.east_asian.major.as_deref(),
         }
@@ -800,6 +842,16 @@ impl Theme {
 /// character sets of suffixed font names that the fonts' entries name.
 ///
 ///
+/// One embedded font face reference declared under `<w:font>` in `word/fontTable.xml`
+/// (`w:embedRegular`, `w:embedBold`, `w:embedItalic`, or `w:embedBoldItalic`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EmbeddedFontRef {
+    /// Relationship ID (`r:id`) in `word/_rels/fontTable.xml.rels`.
+    pub(crate) rel_id: String,
+    /// Optional obfuscation GUID (`w:fontKey`) for `.odttf` XOR de-obfuscation.
+    pub(crate) font_key: Option<String>,
+}
+
 /// Word finds an entry whose name differs from the run's font name in the case of ASCII
 /// letters, as [`FamilyName`] compares names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -810,6 +862,8 @@ pub struct FontTable {
     classes: HashMap<FamilyName, Option<FontClass>>,
     /// The complex script that each entry names, for the entries that name one.
     scripts: HashMap<FamilyName, EntryScript>,
+    /// Embedded font parts declared in `word/fontTable.xml`, in document order.
+    embedded: Vec<EmbeddedFontRef>,
 }
 
 /// The **font class** of a font table entry, its `w:family` (in the WordprocessingML schema of
@@ -1035,10 +1089,47 @@ impl FontTable {
             if let Some(alt) = alternate {
                 table.alternates.insert(name, FamilyName::new(alt));
             }
+            read_embedded_refs(doc, node, &mut table.embedded);
         }
         table
     }
 
+    /// Embedded font face references declared in `word/fontTable.xml`.
+    pub(crate) fn embedded_refs(&self) -> &[EmbeddedFontRef] {
+        &self.embedded
+    }
+}
+
+fn read_embedded_refs(doc: &Document, node: NodeId, out: &mut Vec<EmbeddedFontRef>) {
+    for tag in [
+        "embedRegular",
+        "embedBold",
+        "embedItalic",
+        "embedBoldItalic",
+    ] {
+        let Some(embed) = doc.child(node, W, tag) else {
+            continue;
+        };
+        let Some(rel_id) = doc
+            .attribute(embed, Some(R), "id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let font_key = doc
+            .attribute(embed, Some(W), "fontKey")
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+        out.push(EmbeddedFontRef {
+            rel_id: rel_id.to_owned(),
+            font_key,
+        });
+    }
+}
+
+impl FontTable {
     /// Returns the alternate name that the font table gives for a font.
     #[must_use]
     pub fn alternate(&self, name: &FamilyName) -> Option<&FamilyName> {
@@ -1105,6 +1196,8 @@ pub struct Settings {
     /// The script of the document's East Asian language (`w:themeFontLang w:eastAsia`), for
     /// text whose run properties name none.
     pub east_asian_script: Option<EastAsianScript>,
+    /// How `w:themeFontLang w:bidi` resolves `minorBidi` and `majorBidi` theme fonts.
+    pub(crate) bidi_theme_script: Option<ThemeBidiScript>,
     /// Whether kerned runs close up pairs of punctuation marks.
     pub punctuation_kerning: PunctuationKerning,
     /// What justified lines do with the blank halves of punctuation marks.
@@ -1387,6 +1480,7 @@ impl Default for Settings {
             side_margins: SideMargins::Section,
             footnote_separators: NoteSeparators::Own,
             east_asian_script: None,
+            bidi_theme_script: None,
             punctuation_kerning: PunctuationKerning::Off,
             punctuation: Punctuation::Kept,
             gap_spread: GapSpread::Kept,
@@ -1487,6 +1581,10 @@ impl Settings {
             .child(root, W, "characterSpacingControl")
             .and_then(|node| reader.enumeration(node, "val", CHARACTER_SPACING))
             .unwrap_or(false);
+        let theme_lang = |attr| {
+            doc.child(root, W, "themeFontLang")
+                .and_then(|node| doc.attribute(node, Some(W), attr))
+        };
         Self {
             default_tab_stop,
             mode_rules: ModeRules::of(compatibility_mode)
@@ -1504,10 +1602,8 @@ impl Settings {
             } else {
                 TemplateStyles::Kept
             },
-            east_asian_script: doc
-                .child(root, W, "themeFontLang")
-                .and_then(|node| doc.attribute(node, Some(W), "eastAsia"))
-                .and_then(EastAsianScript::of),
+            east_asian_script: theme_lang("eastAsia").and_then(EastAsianScript::of),
+            bidi_theme_script: theme_lang("bidi").and_then(ThemeBidiScript::of),
             punctuation_kerning: if use_fe_layout
                 && !on_off::child_off_only_for_0_or_false(doc, root, "noPunctuationKerning")
             {
@@ -2021,6 +2117,58 @@ mod tests {
         assert_eq!(theme.family(&FontRef::MajorBidi), Some("Tahoma"));
         // Without a complex script typeface, the font of the Arabic script stands in.
         assert_eq!(theme.family(&FontRef::MinorBidi), Some("Arial"));
+    }
+
+    #[test]
+    fn resolves_bidi_theme_fonts_by_settings_language_and_precedence() {
+        use super::ThemeBidiScript;
+        let xml = format!(
+            r#"<a:theme xmlns:a="{A}"><a:themeElements><a:fontScheme><a:majorFont><a:latin typeface="Cambria"/><a:cs typeface="Comic Sans MS"/><a:font script="Deva" typeface="Impact"/><a:font script="Arab" typeface="Georgia"/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:cs typeface="Trebuchet MS"/><a:font script="Deva" typeface="Mangal"/><a:font script="Hebr" typeface="Verdana"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#
+        );
+        let doc = parse(&xml);
+        let theme = Theme::read(&mut PartReader::new(&doc), doc.root().unwrap());
+        let cases = [
+            (FontRef::MinorBidi, Some("hi-IN"), Some("Mangal")),
+            (FontRef::MajorBidi, Some("hi-IN"), Some("Impact")),
+            (FontRef::MinorBidi, Some("he-IL"), Some("Verdana")),
+            (FontRef::MajorBidi, Some("ar-SA"), Some("Georgia")),
+            (FontRef::MinorBidi, Some("ar-SA"), Some("Trebuchet MS")),
+            (FontRef::MinorBidi, Some("th-TH"), Some("Trebuchet MS")),
+            (FontRef::MinorBidi, Some("en-US"), Some("Calibri")),
+            (FontRef::MajorBidi, Some("fr-FR"), Some("Cambria")),
+            (FontRef::MinorBidi, Some("x-none"), None),
+            (FontRef::MinorBidi, None, None),
+        ];
+        for (slot, lang, expected) in cases {
+            assert_eq!(
+                theme.bidi_family(&slot, lang.and_then(ThemeBidiScript::of)),
+                expected,
+                "{slot:?} {lang:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn falls_back_to_built_in_script_faces_when_bidi_theme_entries_are_empty() {
+        use super::ThemeBidiScript;
+        let empty_cs = format!(
+            r#"<a:theme xmlns:a="{A}"><a:themeElements><a:fontScheme><a:majorFont><a:latin typeface="Cambria"/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:cs typeface=""/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#
+        );
+        let doc = parse(&empty_cs);
+        let theme = Theme::read(&mut PartReader::new(&doc), doc.root().unwrap());
+        let cases = [
+            ("hi-IN", Some("Mangal")),
+            ("ml-IN", Some("Kartika")),
+            ("vi-VN", Some("Calibri")),
+            ("ar-SA", None),
+        ];
+        for (lang, expected) in cases {
+            assert_eq!(
+                theme.bidi_family(&FontRef::MinorBidi, ThemeBidiScript::of(lang)),
+                expected,
+                "{lang}"
+            );
+        }
     }
 
     #[test]

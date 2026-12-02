@@ -2370,6 +2370,80 @@ fn keeps_the_format_of_the_code_run_on_a_page_number_without_merge_format() {
 }
 
 #[test]
+fn gives_a_simple_fields_value_no_direct_format_and_each_value_its_code_runs_style() {
+    use crate::props::Color;
+    let result = r#"<w:rPr><w:rStyle w:val="Strong"/><w:b/><w:sz w:val="16"/><w:color w:val="FF0000"/></w:rPr>"#;
+    // The character style, size, bold and color of the run that shows the value, as layout
+    // reads them where the value takes the code run's format.
+    let format = |paragraph: &str| {
+        let read = body(paragraph);
+        let run = first_paragraph(&read.blocks)
+            .runs
+            .iter()
+            .find(|run| {
+                run.content
+                    .iter()
+                    .any(|c| matches!(c, Content::PageNumber | Content::PageCount))
+            })
+            .unwrap();
+        let props = run.direct_props(true, false);
+        (
+            run.character_style(true).map(str::to_owned),
+            props.size,
+            props.bold,
+            props.color,
+        )
+    };
+    let simple = |code: &str| {
+        format!(
+            r#"<w:p><w:fldSimple w:instr="{code}"><w:r>{result}<w:t>9</w:t></w:r></w:fldSimple></w:p>"#
+        )
+    };
+    assert_eq!(format(&simple(" PAGE ")), (None, None, None, None));
+    assert_eq!(
+        format(&simple(r" NUMPAGES \* CHARFORMAT ")),
+        (None, None, None, None)
+    );
+    // With `\* MERGEFORMAT`, the value keeps the format of its own run.
+    assert_eq!(
+        format(&simple(r" PAGE \* MERGEFORMAT ")),
+        (
+            Some("Strong".to_owned()),
+            Some(16),
+            Some(true),
+            Some(Color::Rgb([255, 0, 0]))
+        )
+    );
+    // A complex field's value takes the character style of its code run, or none, in place of
+    // its own.
+    let complex = |code: &str| {
+        format!(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r>{code}<w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r>{result}<w:t>9</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+        )
+    };
+    assert_eq!(format(&complex("")).0, None);
+    assert_eq!(
+        format(&complex(r#"<w:rPr><w:rStyle w:val="Emphasis"/></w:rPr>"#)).0,
+        Some("Emphasis".to_owned())
+    );
+}
+
+#[test]
+fn takes_the_one_run_of_a_complex_fields_start_code_and_separator_as_its_code_run() {
+    let read = body(
+        r#"<w:p><w:r><w:rPr><w:b/><w:sz w:val="16"/></w:rPr><w:fldChar w:fldCharType="begin"/><w:instrText>PAGE</w:instrText><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+    );
+    let run = first_paragraph(&read.blocks)
+        .runs
+        .iter()
+        .find(|run| run.content.contains(&Content::PageNumber))
+        .unwrap();
+    let props = run.direct_props(true, false);
+    // Not the format of a simple field's value, which has no code run.
+    assert_eq!((props.size, props.bold), (Some(16), Some(true)));
+}
+
+#[test]
 fn keeps_the_style_and_direct_properties_of_the_code_run_in_a_page_reference() {
     let code = r#"<w:rPr><w:rStyle w:val="Strong"/><w:u w:val="single"/></w:rPr>"#;
     let read = body(&format!(

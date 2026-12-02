@@ -39,11 +39,7 @@ pub(crate) fn run(
             "--out names one PDF file: use --outdir DIR for PNG page images",
         ));
     }
-    let Opened {
-        document,
-        fonts,
-        layered,
-    } = document::open(&args.file, cli, environment, out)?;
+    let Opened { document, layered } = document::open(&args.file, cli, environment, out)?;
     let stem = stem(&args.file);
     let reported = match args.to {
         OutputKind::Pdf => {
@@ -65,7 +61,7 @@ pub(crate) fn run(
                 )
             })?;
             let mut writer = BufWriter::new(file);
-            let pdf = match document.write_pdf_to(&fonts, &mut writer) {
+            let pdf = match document.write_pdf_to(&mut writer) {
                 Ok(warned) => warned,
                 Err(error) => {
                     drop(writer);
@@ -76,7 +72,7 @@ pub(crate) fn run(
             out.warnings(&pdf.warnings);
             vec![ReportedFile { path, page: None }]
         }
-        OutputKind::Png => write_page_images(&document, &fonts, args, &stem, out)?,
+        OutputKind::Png => write_page_images(&document, document.fonts(), args, &stem, out)?,
     };
     report(&reported, document.page_count(), args, out);
     Ok(())

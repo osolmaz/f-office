@@ -11,8 +11,9 @@ use f_office_drawingml::effect::{ShadowColor, ShadowOffset};
 use f_office_drawingml::shape::{Geometry, ShapeLook, quarter_turns};
 use f_office_drawingml::theme::ShapeTheme;
 use f_office_fonts::FamilyName;
-use f_office_paint::{Opacity, Rgb};
-use f_office_units::scale::{FULL_TURN, QUARTER_TURN};
+use f_office_paint::{ColorEffect, ImageColor, Opacity, Rgb};
+use f_office_units::fixed;
+use f_office_units::scale::{DRAWING_WHOLE, FULL_TURN, PERCENT, QUARTER_TURN};
 use f_office_units::{Edges, Length, div_round_i128};
 use f_office_vml::css::{self, Style};
 use f_office_vml::path as vml_path;
@@ -23,13 +24,13 @@ use f_office_xml::{Document, NodeId};
 use crate::body::{Content, InlineDrawing, read_story};
 use crate::enumerations::style_place;
 use crate::floating::{
-    Floating, InsetEdge, PageArea, Position, Relative, TextFlow, TextPath, VmlShadow, Wrap,
-    WrapSides,
+    CenterGrid, Floating, InsetEdge, PageArea, Position, Relative, TextFlow, TextPath, VmlShadow,
+    Wrap, WrapSides,
 };
 use crate::ns::{self, O, R, V, W, W10};
 use crate::params::{
-    VML_ARC_SIZE, VML_SHADOW_COLOR, VML_SHADOW_OFFSET, VML_STROKE_WEIGHT, VML_TEXT_BOX_INSETS,
-    VML_WRAP_DISTANCE,
+    VML_ARC_SIZE, VML_ROOM_PIXELS_PER_INCH, VML_SHADOW_COLOR, VML_SHADOW_OFFSET, VML_STROKE_WEIGHT,
+    VML_TEXT_BOX_INSETS, VML_WRAP_DISTANCE,
 };
 use crate::picture::{Picture, VML_IMAGE, any_turn, embedded_image, scale_to_original, turn};
 use crate::props::Align;
@@ -127,9 +128,6 @@ fn read_inline(
         reader.drawing_skipped(Drawing::Picture, Reason::Unsupported);
         return None;
     };
-    if changes_colors(doc, data) {
-        reader.feature_not_supported(Feature::VmlPictureColors);
-    }
     let text_box = doc.child(shape, V, "textbox");
     if text_box.is_some_and(|text_box| ns::text_box_content(doc, text_box).is_some()) {
         reader.feature_not_supported(Feature::VmlPictureTextBox);
@@ -182,7 +180,7 @@ fn image_data(doc: &Document, shape: NodeId) -> Option<NodeId> {
 }
 
 /// The picture of a `v:imagedata` of the image part `embed`, which fills the box of its shape,
-/// `width` by `height`, with its crop.
+/// `width` by `height`, with its crop and color effects.
 fn picture(
     reader: &mut PartReader,
     embed: &str,
@@ -190,7 +188,10 @@ fn picture(
     width: Length,
     height: Length,
 ) -> Picture {
-    Picture::new(embed, Edges::sized(width, height), crop(reader, data))
+    let mut pic = Picture::new(embed, Edges::sized(width, height), crop(reader, data));
+    pic.color = image_color(reader, data);
+    pic.from_vml = true;
+    pic
 }
 
 /// The parts of a picture that its `v:imagedata` cuts off at the left, top, right and bottom
@@ -576,12 +577,6 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
     let doc = reader.doc;
     let embed = match image_data(doc, shape) {
         None => None,
-        // F-Office does not draw the color effects of a picture, such as the washout of a
-        // watermark, yet, and leaves such a picture out with a warning.
-        Some(data) if changes_colors(doc, data) => {
-            reader.drawing_skipped(Drawing::Picture, Reason::Unsupported);
-            return None;
-        }
         Some(data) => Some((embedded_image(reader, data, VML_IMAGE)?, data)),
     };
     let (width, height) = (size(style, "width"), size(style, "height"));
@@ -607,6 +602,7 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
         look,
         picture: embed.map(|(embed, data)| picture(reader, embed, data, box_width, box_height)),
         text_path,
+        center_grid: CenterGrid::WholeTwip,
         ..Floating::in_part(reader.part())
     };
     if !apply_floating_geometry(reader, shape, style, (width, height), &mut floating) {
@@ -625,17 +621,22 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
     apply_floating_rotation(reader, &mut floating, rotation, css_flip, css_flip);
     floating.wrap = wrap(reader, shape, style);
     text_box(reader, shape, &mut floating, rotation != 0);
-    let kind = doc
-        .attribute(shape, None, "type")
-        .and_then(|id| reader.shape_type(id.trim().trim_start_matches('#')));
-    if let Some(shadow) = vml_shadow(reader, shape, kind) {
+    if floating.look.is_some() && floating.text_path.is_none() && !doc.is(shape, V, "line") {
+        let kind = doc
+            .attribute(shape, None, "type")
+            .and_then(|id| reader.shape_type(id.trim().trim_start_matches('#')));
+        let shadow = vml_shadow(reader, shape, kind);
         let stroke = floating
             .look
             .as_ref()
             .and_then(|look| look.line(&ShapeTheme::default()))
             .map_or(Length::ZERO, |(_, _, width)| width);
-        floating.vml_shadow = Some(shadow);
-        floating.effect = vml_shadow_effect(shadow.offset, stroke);
+        floating.vml_shadow = shadow;
+        floating.effect = vml_floating_effect(
+            (floating.width, floating.height),
+            stroke,
+            shadow.map(|s| s.offset),
+        );
     }
     Some(floating)
 }
@@ -737,15 +738,107 @@ fn turn_drawing(floating: &mut Floating, quarters: i64) {
     }
 }
 
-/// Whether a `v:imagedata` changes the colors of its picture: its contrast (`gain`), its
-/// brightness (`blacklevel`), or gray or black and white (`grayscale`, `bilevel`), as the
-/// washout of a watermark does. ECMA-376 Part 4 defines these attributes of `v:imagedata`.
-fn changes_colors(doc: &Document, data: NodeId) -> bool {
-    let on = |name| matches!(doc.attribute(data, None, name), Some("t" | "true" | "1"));
-    doc.attribute(data, None, "gain").is_some()
-        || doc.attribute(data, None, "blacklevel").is_some()
-        || on("grayscale")
-        || on("bilevel")
+/// Parses a VML `v:imagedata` fraction (`gain` or `blacklevel`) in 100,000ths, supporting
+/// 16.16 fixed-point `<n>f` (rounded to the nearest 100,000th without overflowing on large
+/// values such as `2147483647f`), `<n>%`, and decimals.
+fn vml_color_fraction(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    if let Some(fixed_str) = trimmed.strip_suffix('f') {
+        let raw = fixed_str.trim().parse::<i64>().ok()?;
+        return i64::try_from(div_round_i128(
+            i128::from(raw) * i128::from(DRAWING_WHOLE),
+            fixed::ONE,
+        ))
+        .ok();
+    }
+    if let Some(pct) = trimmed.strip_suffix('%') {
+        return css::fraction(pct).map(|val| val / PERCENT);
+    }
+    css::fraction(trimmed)
+}
+
+/// Maps a VML `gain` value in 100,000ths to a DrawingML `Luminance` contrast in
+/// `-DRAWING_WHOLE..=DRAWING_WHOLE`.
+fn vml_contrast(gain: i64) -> i32 {
+    let whole = i32::try_from(DRAWING_WHOLE).unwrap_or(i32::MAX);
+    if gain <= 0 {
+        return -whole;
+    }
+    if gain <= DRAWING_WHOLE {
+        return i32::try_from(gain - DRAWING_WHOLE).unwrap_or(-whole);
+    }
+    if gain >= DRAWING_WHOLE * PERCENT {
+        return whole;
+    }
+    let inv = div_round_i128(
+        i128::from(DRAWING_WHOLE) * i128::from(DRAWING_WHOLE),
+        i128::from(gain),
+    );
+    i32::try_from((i128::from(DRAWING_WHOLE) - inv).clamp(0, i128::from(DRAWING_WHOLE)))
+        .unwrap_or(whole)
+}
+
+/// Parses `gain` and `blacklevel` attributes of `v:imagedata` into `(Option<ColorEffect>, unsupported)`.
+fn vml_luminance(doc: &Document, data: NodeId) -> (Option<ColorEffect>, bool) {
+    let mut unsupported = false;
+    let contrast = doc.attribute(data, None, "gain").map_or(0, |text| {
+        if let Some(gain) = vml_color_fraction(text) {
+            vml_contrast(gain)
+        } else {
+            unsupported = true;
+            0
+        }
+    });
+    let bright = doc.attribute(data, None, "blacklevel").map_or(0, |text| {
+        if let Some(level) = vml_color_fraction(text) {
+            i32::try_from(level.saturating_mul(2).clamp(-DRAWING_WHOLE, DRAWING_WHOLE)).unwrap_or(0)
+        } else {
+            unsupported = true;
+            0
+        }
+    });
+    let effect =
+        (bright != 0 || contrast != 0).then_some(ColorEffect::Luminance { bright, contrast });
+    (effect, unsupported)
+}
+
+/// Reads the VML `v:imagedata` color effects (`grayscale`, `gain`, `blacklevel`, `bilevel`,
+/// `chromakey`) in Word's pipeline order (`Gray709 -> Luminance -> BiLevel -> ColorChange`),
+/// emitting [`Feature::VmlPictureColors`] only for unsupported attributes (`embosscolor`,
+/// `recolortarget`) or unreadable values.
+fn image_color(reader: &mut PartReader, data: NodeId) -> ImageColor {
+    let doc = reader.doc;
+    let is_on = |name| matches!(doc.attribute(data, None, name), Some("t" | "true" | "1"));
+    let mut effects = Vec::new();
+    let mut unsupported = doc.attribute(data, None, "embosscolor").is_some()
+        || doc.attribute(data, None, "recolortarget").is_some();
+
+    if is_on("grayscale") {
+        effects.push(ColorEffect::Gray709);
+    }
+    let (luminance, bad_lum) = vml_luminance(doc, data);
+    unsupported |= bad_lum;
+    effects.extend(luminance);
+    if is_on("bilevel") {
+        let threshold = i32::try_from(DRAWING_WHOLE / 2).unwrap_or(0);
+        effects.push(ColorEffect::BiLevel { threshold });
+    }
+    if let Some(key) = doc.attribute(data, None, "chromakey") {
+        if let Some(rgb) = css::color(key) {
+            effects.push(ColorEffect::ColorChange {
+                from: rgb,
+                to: rgb,
+                to_alpha: 0,
+                use_alpha: true,
+            });
+        } else {
+            unsupported = true;
+        }
+    }
+    if unsupported {
+        reader.feature_not_supported(Feature::VmlPictureColors);
+    }
+    ImageColor::from_effects(effects)
 }
 
 /// The CSS properties of one axis of a VML shape's place, with the tables of their keywords.
@@ -1372,22 +1465,48 @@ fn vml_shadow_offset(text: Option<&str>) -> ShadowOffset {
     }
 }
 
-/// Computes the outer effect extents of a floating VML shape with an active drop shadow of
-/// `offset` and outline weight `stroke`.
-fn vml_shadow_effect(offset: ShadowOffset, stroke: Length) -> Edges<Length> {
-    let zero = Length::ZERO;
-    let edge = |out: Length| {
-        if stroke > VML_STROKE_WEIGHT {
-            out.max(zero) + stroke.div_toward_zero(2)
-        } else {
-            out.max(zero).max(stroke)
-        }
+/// Computes the floating outer effect extents of a VML shape of `width` × `height` with outline
+/// weight `stroke` and optional active drop shadow `shadow`, on Word's 96-DPI VML pixel grid
+/// ([`VML_ROOM_PIXELS_PER_INCH`], 1 px = 0.75 pt = 15 twips).
+///
+/// Horizontally, Word aligns the union of the shape's pixel-rounded box `[0, round_px(width)]`
+/// inflated by `ceil(stroke / (2 px)) * px` and (when shadowed) the shadow box
+/// `[round_px(offset), round_px(width + offset)]` inflated by the same stroke pad for strokes
+/// `>= 2 px` (1.5 pt, where Word strokes the shadow) or `0` for thinner strokes. Vertically,
+/// `top`/`bottom` apply the same pixel-grid union when a shadow is active.
+fn vml_floating_effect(
+    (width, height): (Length, Length),
+    stroke: Length,
+    shadow: Option<ShadowOffset>,
+) -> Edges<Length> {
+    let pixel = Length::UNITS_PER_INCH / VML_ROOM_PIXELS_PER_INCH;
+    let two_px = pixel * 2;
+    let shape_pad = if stroke <= Length::ZERO {
+        Length::ZERO
+    } else {
+        stroke.up_to_whole(two_px).div_toward_zero(2)
     };
+    let shadow_pad = if stroke >= Length::from_units(two_px) {
+        shape_pad
+    } else {
+        Length::ZERO
+    };
+    let axis = |span: Length, offset: Option<Length>| {
+        let mut lead = -shape_pad;
+        let mut trail = span.nearest_whole(pixel) + shape_pad;
+        if let Some(shift) = offset {
+            lead = lead.min(shift.nearest_whole(pixel) - shadow_pad);
+            trail = trail.max((span + shift).nearest_whole(pixel) + shadow_pad);
+        }
+        ((-lead).max(Length::ZERO), (trail - span).max(Length::ZERO))
+    };
+    let (left, right) = axis(width, shadow.map(|s| s.across));
+    let (top, bottom) = shadow.map_or((Length::ZERO, Length::ZERO), |s| axis(height, Some(s.down)));
     Edges {
-        left: edge(-offset.across),
-        top: edge(-offset.down),
-        right: edge(offset.across),
-        bottom: edge(offset.down),
+        left,
+        top,
+        right,
+        bottom,
     }
 }
 

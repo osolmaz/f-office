@@ -11,21 +11,23 @@ use f_office_effects::{Angle, Picture, Pie, Scene, Share, Slice};
 use f_office_paint::Rgb;
 use f_office_paint::{
     Image, ImageColor, ImageFormat, ImageItem, InkConversion, Item, Opacity, PathCommand, Point,
+    stroke,
 };
 use f_office_units::scale::{DEGREE, FULL_TURN, PERCENT, QUARTER_TURN, THOUSANDTHS};
 use f_office_units::{Edges, Length};
 
 use super::bars::{SHARE_EXPONENT, SHARE_SCALE};
 use super::labels::{
-    LabelPoint, apply_point_layout, category_name_at, data_label_props, push_label_lines,
-    resolve_point_label, written_plain_text,
+    LabelPoint, apply_point_layout, category_name_at, resolve_point_label, written_plain_text,
 };
-use super::{DrawnText, layout_edges, path, ten_power};
+use super::legend::KeyFill;
+use super::{DrawnParts, UnitParts, layout_edges, path, ten_power};
 use crate::chart::{
     Columns, DataLabelPosition, Decimal, LabelFormat, LegendPlace, PercentMode, PieExplosion,
-    PieLabelPlace, PieView, PlotPlace, Series, SeriesFill, SeriesLabels, Title,
+    PieLabelPlace, PieView, PlotPlace, Series, SeriesFill, SeriesLabels, SliceOutline, Title,
 };
 use crate::layout::Layout;
+use crate::layout::decisions::{self, SliceStroke};
 use crate::params::{
     CHART_LINES_UNTITLED_TOP, CHART_PIE_3D_MARGIN, CHART_PIE_3D_PIXELS_PER_INCH,
     CHART_PIE_3D_THICKNESS, CHART_PIE_INNER_END_GAP, CHART_PIE_OUTER_END_ACROSS,
@@ -33,6 +35,9 @@ use crate::params::{
     CHART_PIE_OUTSIDE_LABEL_SHARE, CHART_PLOT_RIGHT, CHART_TITLE_TOP,
 };
 use crate::props::RunProps;
+
+/// The fills and the outlines of a pie's slices, in the order of its points.
+type SliceLooks<'a> = (&'a [DrawColor], &'a [Option<SliceOutline>]);
 
 impl Layout<'_> {
     /// The items of the pie `chart`, whose first slice starts at `first_angle` degrees and
@@ -44,15 +49,27 @@ impl Layout<'_> {
     pub(super) fn pie(
         &mut self,
         chart: &Columns,
-        (first_angle, view, fills, place): (i64, Option<PieView>, &[DrawColor], PieLabelPlace),
+        (first_angle, view, (fills, outlines), place): (
+            i64,
+            Option<PieView>,
+            SliceLooks<'_>,
+            PieLabelPlace,
+        ),
         explosion: &PieExplosion,
         frame: Edges<Length>,
-    ) -> Option<(Vec<Item>, DrawnText)> {
+    ) -> Option<(Vec<Item>, DrawnParts)> {
         let (plot, legend_plot) = self.pie_plot(chart, frame, view.is_some())?;
         let series = chart.series.first()?;
         let angles = slice_angles(&series.values, first_angle)?;
         let colors = self.slice_colors(fills)?;
-        let mut items = Vec::with_capacity(angles.len() * 2 + 2);
+        let strokes = self.slice_strokes(outlines);
+        // A 3-D pie draws no outline, and a flat pie those of its slices that the target strokes.
+        let slice_outlines = if view.is_some() {
+            strokes.iter().all(|stroke| *stroke == SliceStroke::None)
+        } else {
+            !strokes.contains(&SliceStroke::LeftOut)
+        };
+        let mut items = Vec::with_capacity(angles.len() * 2 + strokes.len() + 2);
         let labels = if let Some(view) = view {
             let shrinks = place.outside() && chart.plot_place == PlotPlace::Automatic;
             let picture = PiePicture::of(
@@ -66,7 +83,7 @@ impl Layout<'_> {
             self.pie_labels(
                 chart,
                 series,
-                (&angles, &explosion.slices, frame),
+                (PieSlices::of(&angles, &explosion.slices, fills), frame),
                 |bisector, pull, size, pos| {
                     let eff = pie_place_of(pos).unwrap_or(place);
                     picture.label_box_center(eff, bisector, pull, size)
@@ -78,13 +95,13 @@ impl Layout<'_> {
             items.extend(pie_slices(
                 (center, radius),
                 &angles,
-                &colors,
+                (&colors, &strokes),
                 &explosion.slices,
             )?);
             self.pie_labels(
                 chart,
                 series,
-                (&angles, &explosion.slices, frame),
+                (PieSlices::of(&angles, &explosion.slices, fills), frame),
                 |bisector, pull, size, pos| {
                     let eff = pie_place_of(pos).unwrap_or(place);
                     let apex = slice_center(center, radius, bisector, pull)?;
@@ -97,11 +114,23 @@ impl Layout<'_> {
         items.extend(extra);
         Some((
             items,
-            DrawnText {
+            DrawnParts {
                 axes_and_legend,
                 data_labels,
+                slice_outlines,
+                units: UnitParts::ALL,
             },
         ))
+    }
+
+    /// How the target strokes the outline of each slice whose outline is in `outlines`
+    /// ([`decisions::slice_stroke`]).
+    fn slice_strokes(&self, outlines: &[Option<SliceOutline>]) -> Vec<SliceStroke> {
+        let theme = &self.shaper.theme().shapes;
+        outlines
+            .iter()
+            .map(|outline| decisions::slice_stroke(&self.context.quirks, outline.as_ref(), theme))
+            .collect()
     }
 
     /// The items of the doughnut `chart`, whose first slice starts at `first_angle` degrees and
@@ -115,7 +144,7 @@ impl Layout<'_> {
         chart: &Columns,
         (first_angle, hole_size): (i64, u32),
         frame: Edges<Length>,
-    ) -> Option<(Vec<Item>, DrawnText)> {
+    ) -> Option<(Vec<Item>, DrawnParts)> {
         let (plot, legend_plot) = self.pie_plot(chart, frame, true)?;
         let shrinks = chart.plot_place == PlotPlace::Automatic
             && chart
@@ -143,7 +172,7 @@ impl Layout<'_> {
             let drawn = self.pie_labels(
                 chart,
                 series,
-                (&angles, &zeros, frame),
+                (PieSlices::of(&angles, &zeros, fills), frame),
                 |bisector, _, _, _| Some(circle_arc(center, r_mid, [bisector, 0])?.0),
             );
             if let Some(drawn) = drawn {
@@ -156,9 +185,11 @@ impl Layout<'_> {
         items.extend(extra);
         Some((
             items,
-            DrawnText {
+            DrawnParts {
                 axes_and_legend,
                 data_labels,
+                slice_outlines: true,
+                units: UnitParts::ALL,
             },
         ))
     }
@@ -194,18 +225,19 @@ impl Layout<'_> {
             .collect()
     }
 
-    /// The data labels `labels` of a pie's `values` on their slices, whose starts and swings
-    /// are `angles` and whose pull-outs are `explosions`: none when they are hidden; else each
-    /// label's text, at the labels' size and font in a text box with their insets and the face's
-    /// single line, stands with the box's center where `box_center` puts it for its slice's
-    /// bisector, pull-out, and the box's size, and its baseline the single line's ascent below
-    /// the box's top inset. `None` when the labels show more than the values, a label is not
-    /// drawn, or a value of 0 has a label, whose place these rules do not know.
+    /// The data labels `labels` of a pie's `values` on their slices `slices`: none when
+    /// they are hidden; else each label's text, at the labels' size and font in a text box with
+    /// their insets and the face's single line, after the legend key in its slice's fill where
+    /// the label shows it ([`Layout::shaped_label`]), stands with the box's center where `box_center` puts
+    /// it for its slice's bisector, pull-out, and the box's size, and its baseline the single
+    /// line's ascent below the box's top inset. `None` when the labels show more than the
+    /// values, a label is not drawn, or a value of 0 has a label, whose place these rules do
+    /// not know.
     fn pie_labels(
         &mut self,
         chart: &Columns,
         series: &Series,
-        (angles, explosions, frame): (&[(i64, i64)], &[u32], Edges<Length>),
+        (slices, frame): (PieSlices<'_>, Edges<Length>),
         box_center: impl Fn(i64, u32, (Length, Length), DataLabelPosition) -> Option<Point>,
     ) -> Option<Vec<Item>> {
         let series_labels = match &series.labels {
@@ -219,8 +251,12 @@ impl Layout<'_> {
             _ => None,
         };
         let mut items = Vec::with_capacity(series.values.len());
-        for (idx, ((value, &(start, swing)), &pull)) in
-            series.values.iter().zip(angles).zip(explosions).enumerate()
+        for (idx, ((value, &(start, swing)), &pull)) in series
+            .values
+            .iter()
+            .zip(slices.angles)
+            .zip(slices.explosions)
+            .enumerate()
         {
             let Some(value) = *value else {
                 continue;
@@ -241,9 +277,6 @@ impl Layout<'_> {
                 &cached,
             )
             .ok()?;
-            let props = data_label_props(labels);
-            let lines = self.lines_of(&props)?;
-            let color = self.label_color(labels.fill.as_ref());
             let insets = labels.insets;
             let point = LabelPoint {
                 series_name: series.name.as_deref(),
@@ -253,26 +286,45 @@ impl Layout<'_> {
                 percent,
                 rich_lines,
             };
-            let shaped = self.data_label_lines(&props, labels, &point)?;
-            let max_width = shaped.iter().map(|(t, _)| t.width()).max()?;
-            let line_count = i64::try_from(shaped.len()).ok()?;
-            let room = insets.left + max_width + insets.right;
-            let height = insets.top + lines.single_line.checked_mul(line_count)? + insets.bottom;
+            let key_fill = slices.fills.get(idx).map(KeyFill::Color);
+            let label =
+                self.shaped_label((labels, &point), (frame.right - frame.left, key_fill))?;
+            let lines = label.lines;
+            let room = insets.left + label.width() + insets.right;
+            let height =
+                insets.top + lines.single_line.checked_mul(label.line_count)? + insets.bottom;
             let middle = box_center(start + swing / 2, pull, (room, height), labels.position)?;
             let auto_place = (
                 middle.x - room.div_toward_zero(2) + insets.left,
                 middle.y - height.div_toward_zero(2) + insets.top + lines.single_top,
             );
             let place = apply_point_layout(auto_place, layout, frame, (insets, lines))?;
-            push_label_lines(
-                &mut items,
-                shaped,
-                place,
-                (max_width, lines.single_line),
-                color,
-            )?;
+            label.push(&mut items, place, &self.shaper.theme().shapes)?;
         }
         Some(items)
+    }
+}
+
+/// The slices of a pie whose data labels [`Layout::pie_labels`] draws.
+#[derive(Clone, Copy)]
+struct PieSlices<'a> {
+    /// Each slice's start and swing.
+    angles: &'a [(i64, i64)],
+    /// Each slice's pull-out.
+    explosions: &'a [u32],
+    /// Each slice's fill, which the legend key of its label takes.
+    fills: &'a [DrawColor],
+}
+
+impl<'a> PieSlices<'a> {
+    /// The slices of the starts and swings `angles`, the pull-outs `explosions` and the fills
+    /// `fills`.
+    const fn of(angles: &'a [(i64, i64)], explosions: &'a [u32], fills: &'a [DrawColor]) -> Self {
+        Self {
+            angles,
+            explosions,
+            fills,
+        }
     }
 }
 
@@ -435,14 +487,16 @@ pub(super) fn slice_center(
 /// The paths of the slices of a 2-D pie around `center` of `radius`, whose starts and swings
 /// are `angles`, in `colors`, pulled out by `explosions` percent of `radius`; a slice of no
 /// swing has none. `None` when a slice's arc does not fit the units.
-fn pie_slices(
+pub(super) fn pie_slices(
     (center, radius): (Point, Length),
     angles: &[(i64, i64)],
-    colors: &[Rgb],
+    (colors, strokes): (&[Rgb], &[SliceStroke]),
     explosions: &[u32],
 ) -> Option<Vec<Item>> {
-    let mut items = Vec::with_capacity(angles.len());
-    for ((&(start, swing), &color), &explosion) in angles.iter().zip(colors).zip(explosions) {
+    let mut items = Vec::with_capacity(angles.len() * 2);
+    for (index, ((&(start, swing), &color), &explosion)) in
+        angles.iter().zip(colors).zip(explosions).enumerate()
+    {
         if swing == 0 {
             continue;
         }
@@ -452,8 +506,52 @@ fn pie_slices(
         commands.extend(curves);
         commands.push(PathCommand::Close);
         items.push(path(commands, color));
+        // Each slice's outline follows its fill, before the next slice.
+        // quirk: ChartSliceOutline::RoundJoins (src/quirks.rs)
+        if let Some(&SliceStroke::Round { color, width }) = strokes.get(index) {
+            let half = width.div_toward_zero(2);
+            items.push(path(
+                round_slice_outline((apex, radius), (start, swing), half)?,
+                color,
+            ));
+        }
     }
     Some(items)
+}
+
+/// The outline of the slice around `apex` of radius `radius` whose start and swing are
+/// `(start, swing)`, `half` thick on each side of its edge, with round joins: the band of its arc
+/// between the radii `radius - half` and `radius + half`, the band of each of its two radii, and
+/// a disc of radius `half` at the apex and at each end of the arc. The band of the arc runs back
+/// along the outer arc and forth along the inner one, so that every part turns as a disc of
+/// `stroke::disc` turns and the nonzero rule fills their union. `None` when an arc's numbers do
+/// not fit.
+fn round_slice_outline(
+    (apex, radius): (Point, Length),
+    (start, swing): (i64, i64),
+    half: Length,
+) -> Option<Vec<PathCommand>> {
+    let (from, _) = circle_arc(apex, radius, [start, swing])?;
+    let (to, _) = circle_arc(apex, radius, [start + swing, -swing])?;
+    let (outer_to, outer) = circle_arc(apex, radius + half, [start + swing, -swing])?;
+    let mut commands = vec![PathCommand::MoveTo(outer_to)];
+    commands.extend(outer);
+    let inner = radius - half;
+    if inner > Length::ZERO {
+        let (inner_from, inner_curves) = circle_arc(apex, inner, [start, swing])?;
+        commands.push(PathCommand::LineTo(inner_from));
+        commands.extend(inner_curves);
+    } else {
+        commands.push(PathCommand::LineTo(apex));
+    }
+    commands.push(PathCommand::Close);
+    for end in [from, to] {
+        commands.extend(stroke::band(apex, end, half).into_iter().flatten());
+    }
+    for corner in [apex, from, to] {
+        commands.extend(stroke::disc(corner, half));
+    }
+    Some(commands)
 }
 
 /// The annular slices of one ring of a doughnut around `center` between `inner` and `outer`

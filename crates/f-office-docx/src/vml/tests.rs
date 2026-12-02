@@ -262,15 +262,44 @@ fn reads_a_floating_picture_without_the_look_of_its_shape() {
 }
 
 #[test]
-fn leaves_out_a_floating_picture_whose_colors_change() {
-    // A floating picture whose colors change, such as a watermark's washout, is left out with
-    // a warning.
+fn reads_vml_picture_color_effects_in_word_pipeline_order() {
+    use f_office_paint::{ColorEffect, ImageColor, Rgb};
+
+    // Floating washout watermark (gain=0.30, blacklevel=0.35 -> bright=+70%, contrast=-70%).
     let washed = parse(
         r#"<v:shape style="position:absolute;width:10pt;height:10pt"><v:imagedata r:id="a" gain="19661f" blacklevel="22938f"/></v:shape>"#,
     );
+    let floating = read_floating(&mut PartReader::new(&washed), washed.root().unwrap()).unwrap();
     assert_eq!(
-        read_floating(&mut PartReader::new(&washed), washed.root().unwrap()),
-        None
+        floating.picture.unwrap().color,
+        ImageColor::from_effects(vec![ColorEffect::Luminance {
+            bright: 70_002,
+            contrast: -70_000,
+        }])
+    );
+
+    // Combined grayscale + gain/blacklevel + bilevel + chromakey follows Gray709 -> Luminance -> BiLevel -> ColorChange.
+    let combined = parse(
+        r#"<v:shape style="position:absolute;width:10pt;height:10pt"><v:imagedata r:id="a" grayscale="t" gain="2147483647f" blacklevel="13107f" bilevel="t" chromakey="white"/></v:shape>"#,
+    );
+    let floating =
+        read_floating(&mut PartReader::new(&combined), combined.root().unwrap()).unwrap();
+    assert_eq!(
+        floating.picture.unwrap().color,
+        ImageColor::from_effects(vec![
+            ColorEffect::Gray709,
+            ColorEffect::Luminance {
+                bright: 40_000,
+                contrast: 100_000,
+            },
+            ColorEffect::BiLevel { threshold: 50_000 },
+            ColorEffect::ColorChange {
+                from: Rgb::WHITE,
+                to: Rgb::WHITE,
+                to_alpha: 0,
+                use_alpha: true,
+            },
+        ])
     );
 }
 
@@ -298,16 +327,18 @@ fn warns_of_what_it_leaves_out_or_draws_in_another_way() {
     let geometry = ("vml-geometry-not-supported", 1);
     let rotation = ("vml-rotation-not-supported", 1);
     let cases = [
-        // A floating picture whose colors change is left out, and one in its line keeps its
-        // own colors.
+        // Supported VML picture color effects (gain, grayscale) draw without warning, while
+        // unsupported attributes (embosscolor) warn.
         (
             format!(
                 r#"<v:shape style="{floating}"><v:imagedata r:id="a" gain="19661f"/></v:shape>"#
             ),
-            vec![("picture-skipped", 1)],
+            vec![],
         ),
         (
-            format!(r#"<v:shape style="{inline}"><v:imagedata r:id="a" grayscale="t"/></v:shape>"#),
+            format!(
+                r#"<v:shape style="{inline}"><v:imagedata r:id="a" embosscolor="gray"/></v:shape>"#
+            ),
             vec![("vml-picture-colors-not-supported", 1)],
         ),
         // A shape of another type or with an unsupported path command warns, while a literal
@@ -1433,8 +1464,11 @@ fn reads_shapetype_formula_paths_limo_and_implicit_presets() {
 #[test]
 fn reads_vml_shadow_and_computes_effect_extents() {
     let pt = |n| Length::from_points(n).unwrap();
+    let tw = |n| Length::from_twips(n).unwrap();
     let hairline = crate::params::VML_STROKE_WEIGHT;
     let zero = Length::ZERO;
+    // 200 pt = 4000 twips rounds up to 267 px (4005 twips, +5 twips on the right); 60 pt = 1200
+    // twips is an exact multiple of 15 twips (80 px).
     let cases = [
         (
             r#"<v:rect style="position:absolute;width:200pt;height:60pt"><v:shadow on="t" opacity=".5" offset="-6pt,-6pt"/></v:rect>"#,
@@ -1442,7 +1476,7 @@ fn reads_vml_shadow_and_computes_effect_extents() {
             Edges {
                 left: pt(6),
                 top: pt(6),
-                right: hairline,
+                right: tw(20),
                 bottom: hairline,
             },
         ),
@@ -1452,7 +1486,7 @@ fn reads_vml_shadow_and_computes_effect_extents() {
             Edges {
                 left: pt(6),
                 top: pt(6),
-                right: zero,
+                right: tw(5),
                 bottom: zero,
             },
         ),
@@ -1460,16 +1494,21 @@ fn reads_vml_shadow_and_computes_effect_extents() {
             r#"<v:rect strokeweight="4pt" style="position:absolute;width:200pt;height:60pt"><v:shadow on="t" offset="-6pt,-6pt"/></v:rect>"#,
             true,
             Edges {
-                left: pt(8),
-                top: pt(8),
-                right: pt(2),
-                bottom: pt(2),
+                left: tw(165),
+                top: tw(165),
+                right: tw(50),
+                bottom: tw(45),
             },
         ),
         (
             r##"<v:rect style="position:absolute;width:200pt;height:60pt"><v:shadow color="#868686" offset="-6pt,-6pt"/></v:rect>"##,
             false,
-            Edges::default(),
+            Edges {
+                left: hairline,
+                top: zero,
+                right: tw(20),
+                bottom: zero,
+            },
         ),
         (
             r#"<v:rect stroked="f" style="position:absolute;width:200pt;height:60pt"><v:shadow on="t"/></v:rect>"#,
@@ -1477,8 +1516,28 @@ fn reads_vml_shadow_and_computes_effect_extents() {
             Edges {
                 left: zero,
                 top: zero,
-                right: pt(2),
-                bottom: pt(2),
+                right: tw(35),
+                bottom: tw(45),
+            },
+        ),
+        (
+            r#"<v:rect strokeweight="1.25pt" style="position:absolute;width:199.5pt;height:60pt"><v:shadow on="t" offset="6pt,6pt"/></v:rect>"#,
+            true,
+            Edges {
+                left: hairline,
+                top: hairline,
+                right: pt(6),
+                bottom: pt(6),
+            },
+        ),
+        (
+            r#"<v:rect strokeweight="1.5pt" style="position:absolute;width:199.5pt;height:60pt"><v:shadow on="t" offset="6pt,6pt"/></v:rect>"#,
+            true,
+            Edges {
+                left: hairline,
+                top: hairline,
+                right: tw(135),
+                bottom: tw(135),
             },
         ),
     ];

@@ -1109,49 +1109,93 @@ pub fn handled_json(handled: Handled) -> String {
     json!({ "changed": handled.changed, "ended": handled.ended }).to_string()
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FidelityReportDto<'a> {
+    level: &'static str,
+    fonts: Vec<FontStatusDto<'a>>,
+    missing_glyphs: Vec<MissingGlyphGroupDto<'a>>,
+    omissions: Vec<OmissionDto<'a>>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FontStatusDto<'a> {
+    asked: Option<&'a str>,
+    used: Option<&'a str>,
+    version: Option<&'a str>,
+    match_kind: &'static str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MissingGlyphGroupDto<'a> {
+    font: Option<&'a str>,
+    block: &'static str,
+    block_label: &'static str,
+    count: u32,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OmissionDto<'a> {
+    kind: &'static str,
+    label: &'static str,
+    count: u32,
+    degraded: bool,
+    details: Vec<OmissionDetailDto<'a>>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OmissionDetailDto<'a> {
+    label: &'a str,
+    count: u32,
+}
+
 /// Typed rendering fidelity summary as JSON: `{"level", "fonts", "missingGlyphs", "omissions"}`.
 #[must_use]
 pub fn fidelity_json(report: &f_office::FidelityReport) -> Value {
-    let fonts: Vec<Value> = report
-        .fonts
-        .iter()
-        .map(|font| {
-            json!({
-                "asked": font.asked.as_ref().map(f_office::Name::as_str),
-                "used": font.used.as_ref().map(f_office::Name::as_str),
-                "version": font.version.as_ref().map(f_office::Name::as_str),
-                "matchKind": font.match_kind.as_str(),
+    let dto = FidelityReportDto {
+        level: report.level.as_str(),
+        fonts: report
+            .fonts
+            .iter()
+            .map(|font| FontStatusDto {
+                asked: font.asked.as_ref().map(f_office::Name::as_str),
+                used: font.used.as_ref().map(f_office::Name::as_str),
+                version: font.version.as_ref().map(f_office::Name::as_str),
+                match_kind: font.match_kind.as_str(),
             })
-        })
-        .collect();
-    let missing_glyphs: Vec<Value> = report
-        .missing_glyphs
-        .iter()
-        .map(|group| {
-            json!({
-                "font": group.font.as_ref().map(f_office::Name::as_str),
-                "block": group.block.kind(),
-                "blockLabel": group.block.label(),
-                "count": group.count,
+            .collect(),
+        missing_glyphs: report
+            .missing_glyphs
+            .iter()
+            .map(|group| MissingGlyphGroupDto {
+                font: group.font.as_ref().map(f_office::Name::as_str),
+                block: group.block.kind(),
+                block_label: group.block.label(),
+                count: group.count,
             })
-        })
-        .collect();
-    let omissions: Vec<Value> = report
-        .omissions
-        .iter()
-        .map(|omission| {
-            json!({
-                "kind": omission.kind.as_str(),
-                "label": omission.kind.label(),
-                "count": omission.count,
-                "degraded": omission.degraded,
+            .collect(),
+        omissions: report
+            .omissions
+            .iter()
+            .map(|omission| OmissionDto {
+                kind: omission.kind.as_str(),
+                label: omission.kind.label(),
+                count: omission.count,
+                degraded: omission.degraded(),
+                details: omission
+                    .details
+                    .iter()
+                    .map(|detail| OmissionDetailDto {
+                        label: detail.label,
+                        count: detail.count,
+                    })
+                    .collect(),
             })
-        })
-        .collect();
-    json!({
-        "level": report.level.as_str(),
-        "fonts": fonts,
-        "missingGlyphs": missing_glyphs,
-        "omissions": omissions,
-    })
+            .collect(),
+    };
+    serde_json::to_value(dto).unwrap_or(Value::Null)
 }

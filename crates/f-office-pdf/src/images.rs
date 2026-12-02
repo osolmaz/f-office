@@ -102,7 +102,8 @@ fn emit_jpeg_passthrough<W: Write>(
     else {
         return Ok(Err(ImageFault::Data));
     };
-    let Some(components) = jpeg_components(data) else {
+    let Some(components) = f_office_paint::image_header::jpeg_frame(data).map(|f| f.components)
+    else {
         return Ok(Err(ImageFault::Data));
     };
     if width == 0 || height == 0 || !matches!(components, 1 | 3 | 4) {
@@ -135,47 +136,6 @@ fn emit_jpeg_passthrough<W: Write>(
     xobj.finish();
     pdf.emit(xobj_ref, &chunk)?;
     Ok(Ok(xobj_ref))
-}
-
-/// Reads the JPEG SOF marker to determine the number of color components (1=Gray, 3=RGB, 4=CMYK).
-fn jpeg_components(data: &[u8]) -> Option<u8> {
-    if data.get(..2) != Some(&[0xFF, 0xD8]) {
-        return None;
-    }
-    let mut pos = 2;
-    while let Some((marker, next_pos)) = next_jpeg_marker(data, pos) {
-        pos = next_pos;
-        if marker == 0xD9 || marker == 0xDA {
-            return None;
-        }
-        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
-            continue;
-        }
-        let seg_len = (usize::from(*data.get(pos)?) << 8) | usize::from(*data.get(pos + 1)?);
-        if seg_len < 2 {
-            return None;
-        }
-        if is_sof_marker(marker) {
-            return data.get(pos + 7).copied();
-        }
-        pos = pos.checked_add(seg_len)?;
-    }
-    None
-}
-
-fn next_jpeg_marker(data: &[u8], mut pos: usize) -> Option<(u8, usize)> {
-    while data.get(pos) == Some(&0xFF) {
-        pos += 1;
-    }
-    let marker = *data.get(pos)?;
-    Some((marker, pos + 1))
-}
-
-const fn is_sof_marker(marker: u8) -> bool {
-    matches!(
-        marker,
-        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-    )
 }
 
 /// Streams a decoded `RgbaImage` as a `/FlateDecode` `DeviceRGB` Image `XObject`, plus an

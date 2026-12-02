@@ -71,7 +71,12 @@ pub(crate) fn run(
     let (old, new) = (before.value.pages(), after.value.pages());
     let span = page_span(args.pages, old.len().max(new.len()))?;
     let changes = PageChanges::between(old, new).within(&span);
-    let found = compare(&changes, (old, new), &fonts, args)?;
+    let found = compare(
+        &changes,
+        (old, new),
+        (before.value.fonts(), after.value.fonts()),
+        args,
+    )?;
     for (warning, count) in found.drawing.iter() {
         out.warning(warning.kind(), warning, count);
     }
@@ -114,7 +119,7 @@ fn both_warnings(before: &Warnings, after: &Warnings) -> Warnings {
 fn compare(
     changes: &PageChanges,
     (old, new): (&[Page], &[Page]),
-    fonts: &FontDatabase,
+    fonts: (&FontDatabase, &FontDatabase),
     args: &DiffArgs,
 ) -> Result<Found, Failure> {
     let mut found = Found::default();
@@ -158,7 +163,7 @@ impl ImageNames<'_> {
 
 /// Draws the pages of one changed page.
 struct Drawer<'a> {
-    fonts: &'a FontDatabase,
+    fonts: (&'a FontDatabase, &'a FontDatabase),
     args: &'a DiffArgs,
     /// The page's number, from 1.
     number: usize,
@@ -175,8 +180,8 @@ impl Drawer<'_> {
         found: &mut Found,
     ) -> Result<(), Failure> {
         let areas = changed_regions(
-            &self.draw(old, 1, &mut found.drawing)?,
-            &self.draw(new, 1, &mut found.drawing)?,
+            &self.draw(old, self.fonts.0, 1, &mut found.drawing)?,
+            &self.draw(new, self.fonts.1, 1, &mut found.drawing)?,
             self.args.dpi.get(),
         );
         let room = self.args.max_regions.saturating_sub(found.files.len());
@@ -211,13 +216,14 @@ impl Drawer<'_> {
     fn draw(
         &mut self,
         page: &Page,
+        fonts: &FontDatabase,
         scale: u32,
         warnings: &mut f_office_raster::Warnings,
     ) -> Result<Pixmap, Failure> {
         let dpi = self.args.dpi.get().saturating_mul(scale);
         let drawn = self
             .rasterizer
-            .render_page(page, self.fonts, dpi)
+            .render_page(page, fonts, dpi)
             .map_err(|error| {
                 Failure::new(
                     ErrorKind::Render,
@@ -242,8 +248,8 @@ impl Drawer<'_> {
         areas: &[PixelBox],
         warnings: &mut f_office_raster::Warnings,
     ) -> Result<Vec<Vec<u8>>, Failure> {
-        let before = self.draw(old, IMAGE_SCALE, warnings)?;
-        let after = self.draw(new, IMAGE_SCALE, warnings)?;
+        let before = self.draw(old, self.fonts.0, IMAGE_SCALE, warnings)?;
+        let after = self.draw(new, self.fonts.1, IMAGE_SCALE, warnings)?;
         areas
             .iter()
             .map(|&area| {

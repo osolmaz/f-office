@@ -18,8 +18,8 @@ use crate::layout::{Layout, SectionLayout};
 use crate::numbering::Numbering;
 use crate::props::Align;
 use crate::quirks::{
-    BlockedLines, BoxLastLine, BoxOutlineLeft, BoxTextTop, LineWrapBand, PolygonWrap, StepEnd,
-    VmlBoxOutline,
+    BlockedLines, BoxLastLine, BoxOutlineLeft, BoxTextTop, LineWrapBand, PolygonPlace, PolygonWrap,
+    StepEnd, VmlBoxOutline,
 };
 use crate::styles::{FontTable, Settings, Styles, Theme};
 use crate::text::{Shaper, ShaperSettings};
@@ -50,6 +50,7 @@ fn places_drawings_in_their_areas() {
             Length::ZERO,
             &page,
             units(300),
+            false,
         )
     };
     // A share of the area wins over the offset: 4.5% of the page, and 10% of the margins.
@@ -61,7 +62,16 @@ fn places_drawings_in_their_areas() {
         share: Some(share),
     };
     let sized = (units(20), Length::ZERO, Length::ZERO);
-    let shared = |from, value| place(share(from, value), sized, Length::ZERO, &page, units(300));
+    let shared = |from, value| {
+        place(
+            share(from, value),
+            sized,
+            Length::ZERO,
+            &page,
+            units(300),
+            false,
+        )
+    };
     assert_eq!(shared(Relative::Area(PageArea::Page), 4_500), units(45));
     assert_eq!(shared(Relative::Area(PageArea::Margin), 10_000), units(185));
     assert_eq!(shared(Relative::Area(PageArea::Page), i64::MAX), units(7));
@@ -113,10 +123,52 @@ fn aligns_a_drawing_with_its_effect_extent() {
         share: None,
     };
     let effect = (units(20), units(4), units(10));
-    let at = |align| place(aligned(align), effect, Length::ZERO, &page, units(300));
+    let at = |align| {
+        place(
+            aligned(align),
+            effect,
+            Length::ZERO,
+            &page,
+            units(300),
+            false,
+        )
+    };
     assert_eq!(at(Align::Start), units(104));
     assert_eq!(at(Align::End), units(920));
     assert_eq!(at(Align::Center), units(512));
+}
+
+#[test]
+fn centers_vml_drawings_on_whole_twips_and_drawingml_on_half_twips() {
+    let twip = |n: i64| Length::from_units(n * Length::UNITS_PER_TWIP);
+    let vertical = areas(twip(15_840), twip(1_440), twip(1_440));
+    let horizontal = areas(twip(12_240), twip(1_440), twip(1_440));
+    let center = Position {
+        from: Relative::Area(PageArea::Margin),
+        offset: Length::ZERO,
+        align: Some(Align::Center),
+        share: None,
+    };
+    let odd = (twip(2_001), Length::ZERO, Length::ZERO);
+    // VML floors odd-twip centering to whole twips (1440 + 5479 = 6919 tw, 1440 + 3679 = 5119 tw).
+    assert_eq!(
+        place(center, odd, Length::ZERO, &vertical, Length::ZERO, true),
+        twip(6_919)
+    );
+    assert_eq!(
+        place(center, odd, Length::ZERO, &horizontal, Length::ZERO, true),
+        twip(5_119)
+    );
+    // DrawingML keeps half-twips (6919.5 tw, 5119.5 tw).
+    let half_twip = Length::UNITS_PER_TWIP / 2;
+    assert_eq!(
+        place(center, odd, Length::ZERO, &vertical, Length::ZERO, false),
+        Length::from_units(6_919 * Length::UNITS_PER_TWIP + half_twip)
+    );
+    assert_eq!(
+        place(center, odd, Length::ZERO, &horizontal, Length::ZERO, false),
+        Length::from_units(5_119 * Length::UNITS_PER_TWIP + half_twip)
+    );
 }
 
 #[test]
@@ -435,6 +487,37 @@ fn moves_a_line_without_room_beside_a_polygon_wrap_in_steps_of_its_height() {
     assert_eq!(top(SQUARE_WRAP, BlockedLines::BelowBox), below);
 }
 
+#[test]
+fn stepped_blocked_first_line_includes_space_before_in_each_step() {
+    // A 30 pt box (381_000 EMU) with an exact 18 pt line:
+    // - before = 0: 2 steps of 18 pt from box top (36 pt down).
+    // - before = 3 pt (60 twips): 2 steps of (18 + 3) = 21 pt from box top plus 3 pt before
+    //   (45 pt down, +9 pt = +3 * 3 pt below before = 0).
+    // - before = 15 pt (300 twips): 1 step of (18 + 15) = 33 pt (> 30 pt) plus 15 pt before
+    //   (48 pt down, +12 pt below before = 0).
+    let base = blocked_baselines((THROUGH, EXACT_18, 381_000), BlockedLines::LineSteps).0;
+    let b3 = blocked_baselines(
+        (
+            THROUGH,
+            r#"<w:pPr><w:spacing w:before="60" w:line="360" w:lineRule="exact"/></w:pPr>"#,
+            381_000,
+        ),
+        BlockedLines::LineSteps,
+    )
+    .0;
+    let b15 = blocked_baselines(
+        (
+            THROUGH,
+            r#"<w:pPr><w:spacing w:before="300" w:line="360" w:lineRule="exact"/></w:pPr>"#,
+            381_000,
+        ),
+        BlockedLines::LineSteps,
+    )
+    .0;
+    assert_eq!(b3 - base, du(180));
+    assert_eq!(b15 - base, du(240));
+}
+
 /// A through wrap whose polygon covers the box's whole width in its top half and only its right
 /// half below, so that its outline leaves the left of the bottom half free.
 const THROUGH_OPEN_BOTTOM: &str = r#"<wp:wrapThrough wrapText="bothSides"><wp:wrapPolygon edited="1"><wp:start x="0" y="0"/><wp:lineTo x="0" y="10800"/><wp:lineTo x="10800" y="10800"/><wp:lineTo x="10800" y="21600"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapThrough>"#;
@@ -450,6 +533,111 @@ fn stepped_baseline(wrap: &str, outline: PolygonWrap, end: StepEnd) -> i64 {
     let body = blocked_by_a_wide_box(wrap, EXACT_18, 914_400);
     let pass = pass_with(&body, (NORMAL, None), None, Numbering::default(), target);
     find(&pass.list, 'x').2
+}
+
+/// The ends of the band of a line from 36 to 48 pt down on the outline of a polygon whose left
+/// edge runs from its top left corner to its bottom right corner, on a drawing 1,000.4 twips
+/// wide and 72 pt high whose corner lies at 100 pt, under `place`, in half-EMUs from the page's
+/// left edge.
+fn slanted_outline_ends(place: PolygonPlace) -> (i64, i64) {
+    let (_, quirks) = on_base_with(|p| p.with_variant(place));
+    let point = Length::UNITS_PER_POINT;
+    let twip = Length::UNITS_PER_TWIP;
+    let corner = (units(100 * point), Length::ZERO);
+    let grid = super::decisions::polygon_grid(&quirks);
+    let polygon = [(0, 0), (21_600, 0), (21_600, 21_600), (0, 0)];
+    let size = (units(1_000 * twip + 508), units(72 * point));
+    let outline = super::Outline::on_page(&polygon, corner, size, grid);
+    let (left, right) = outline
+        .across((units(36 * point), units(48 * point)))
+        .unwrap_or_default();
+    (left.units(), right.units())
+}
+
+#[test]
+fn puts_a_polygon_on_whole_twips_of_the_drawing_size_in_whole_twips() {
+    // Exact: the edge meets the band's top halfway down the drawing, at half its width, and
+    // the right side lies at its whole width. On whole twips: the width is cut to 1,000 twips,
+    // so the right side lies at 1,000 twips and the edge, which runs 1,000 twips across for
+    // the 1,440 twips down, meets the band's top 720 twips down at 500 twips.
+    let point = Length::UNITS_PER_POINT;
+    let twip = Length::UNITS_PER_TWIP;
+    assert_eq!(
+        slanted_outline_ends(PolygonPlace::Exact),
+        (
+            100 * point + 500 * twip + 254,
+            100 * point + 1_000 * twip + 508
+        )
+    );
+    assert_eq!(
+        slanted_outline_ends(PolygonPlace::TwipCorners),
+        (100 * point + 500 * twip, 100 * point + 1_000 * twip)
+    );
+}
+
+#[test]
+fn cuts_a_polygon_corner_left_of_its_drawing_toward_zero_to_whole_twips() {
+    // An upright left edge at -480 units of a drawing 1,000.4 twips wide: its share of the
+    // width in whole twips is -22.22 twips, so on whole twips it lies 22 twips left of the
+    // drawing, toward zero, not 23.
+    let (_, quirks) = on_base_with(|p| p.with_variant(PolygonPlace::TwipCorners));
+    let point = Length::UNITS_PER_POINT;
+    let twip = Length::UNITS_PER_TWIP;
+    let grid = super::decisions::polygon_grid(&quirks);
+    let polygon = [
+        (-480, 0),
+        (21_600, 0),
+        (21_600, 21_600),
+        (16_200, 21_600),
+        (-480, 21_600),
+        (-480, 0),
+    ];
+    let size = (units(1_000 * twip + 508), units(72 * point));
+    let outline = super::Outline::on_page(&polygon, (units(100 * point), Length::ZERO), size, grid);
+    let (left, _) = outline
+        .across((units(36 * point), units(48 * point)))
+        .unwrap_or_default();
+    assert_eq!(left.units(), 100 * point - 22 * twip);
+}
+
+/// A through wrap on the drawing's left side only, whose polygon's left edge runs from its top
+/// left corner to two thirds of the way across its bottom.
+const THROUGH_LEFT_SLANT: &str = r#"<wp:wrapThrough wrapText="left"><wp:wrapPolygon edited="1"><wp:start x="0" y="0"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="14400" y="21600"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapThrough>"#;
+
+/// The place across in device dots of the first glyph of the paragraph "x", after two
+/// paragraphs, beside a box 72 pt square, 150 pt from the page's left edge and 9 pt above the
+/// paragraph, with
+/// [`THROUGH_LEFT_SLANT`], under `outline`: the line's band meets the slanted edge from 9 to
+/// 27 pt into the box, so the piece on its left is 84 pt wide and the one on its right 318 pt.
+fn slanted_left_wrap_start(outline: PolygonWrap) -> i64 {
+    let target = on_base_with(|p| p.with_variant(outline));
+    let shape = AnchoredShape {
+        across: ("page", 1_905_000),
+        down: ("paragraph", -114_300),
+        size: (914_400, 914_400),
+        wrap: THROUGH_LEFT_SLANT,
+        outline: None,
+        text: None,
+    };
+    let body = format!(
+        "{}{}<w:p>{EXACT_18}<w:r>{}</w:r><w:r><w:t>x</w:t></w:r></w:p>",
+        p("w"),
+        p("w"),
+        shape.drawing()
+    );
+    let pass = pass_with(&body, (NORMAL, None), None, Numbering::default(), target);
+    x_du(find(&pass.list, 'x').1)
+}
+
+#[test]
+fn keeps_a_line_beside_a_polygon_outline_on_the_side_that_its_wrap_names() {
+    // Beside the outline, the line stays on the drawing's left, as the wrap names, though the
+    // piece on the right is wider; beside the bounds, which leave the left piece 78 pt wide,
+    // it takes the widest piece, on the right of the box.
+    let left = slanted_left_wrap_start(PolygonWrap::Outline);
+    assert_eq!(left, x_du(Length::UNITS_PER_POINT * 72));
+    let bounds = slanted_left_wrap_start(PolygonWrap::Bounds);
+    assert_eq!(bounds, x_du(Length::UNITS_PER_POINT * 222));
 }
 
 #[test]
@@ -1431,4 +1619,120 @@ fn clamps_mode_15_wrapped_body_drawings_to_effective_body_top_below_tall_header(
     assert!((y_m15_sq - y_m15_none - du(21 * 20)).abs() <= 2);
     assert_eq!(y_m14_sq, y_m15_none);
     assert!(y_m15_page < y_m15_none);
+}
+
+#[test]
+fn clamps_mode_14_wrapped_body_drawings_to_physical_page_edges() {
+    let pt = |n: i64| n * 12_700;
+    let place = |mode: u32, down: (&str, i64), wrap: &str, lead: usize| {
+        let shape = AnchoredShape {
+            across: ("column", pt(200)),
+            down: (down.0, pt(down.1)),
+            size: (pt(100), pt(100)),
+            wrap,
+            outline: None,
+            text: Some(ShapeText {
+                blocks: "<w:p><w:r><w:t>B</w:t></w:r></w:p>",
+                body: r#"<wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/>"#,
+            }),
+        };
+        let mut body = String::new();
+        for _ in 0..lead {
+            body.push_str(
+                r#"<w:p><w:pPr><w:spacing w:line="480" w:lineRule="exact"/></w:pPr><w:r><w:t>L</w:t></w:r></w:p>"#,
+            );
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut body,
+            format_args!(
+                "<w:p><w:r>{}</w:r><w:r><w:t>A</w:t></w:r></w:p>",
+                shape.drawing()
+            ),
+        );
+        let pass = crate::layout::testing::passes_mode(&body, Some(mode));
+        let (box_page, _, y_box) = find(&pass.list, 'B');
+        let (anchor_page, _, _) = find(&pass.list, 'A');
+        (anchor_page, box_page, y_box)
+    };
+    let square = SQUARE_WRAP;
+    let none = "<wp:wrapNone/>";
+    let top_bot = "<wp:wrapTopAndBottom/>";
+    // Mode 14 wrapped paragraph-relative box overflowing 792 pt clamps to 692 pt;
+    // wrapNone and mode 15 page-relative stay unclamped.
+    let (sq_anchor_page, sq_box_page, y_sq) = place(14, ("paragraph", 20), square, 26);
+    let (_, _, y_none) = place(14, ("paragraph", 20), none, 26);
+    let (_, _, y_m15_page) = place(15, ("page", 750), square, 0);
+    assert_eq!((sq_anchor_page, sq_box_page), (0, 0));
+    assert!(
+        (y_none - y_sq - du(24 * 20)).abs() <= 2,
+        "y_sq={y_sq} y_none={y_none}"
+    );
+    assert!((y_m15_page - y_sq - du(58 * 20)).abs() <= 2);
+    // Mode 14 negative y clamps to page top (0 pt), while positive y in top margin stays unclamped.
+    let (_, _, y_neg) = place(14, ("paragraph", -100), square, 0);
+    let (_, _, y_neg_none) = place(14, ("paragraph", -100), none, 0);
+    let (_, _, y_in_margin) = place(14, ("paragraph", -30), square, 0);
+    assert!((y_neg - y_neg_none - du(28 * 20)).abs() <= 2);
+    assert!((y_in_margin - y_neg - du(42 * 20)).abs() <= 2);
+    // Mode 14 wrapTopAndBottom clamped above its own anchor pushes both anchor and drawing to page 2.
+    let (tb_anchor_page, tb_box_page, _) = place(14, ("paragraph", 20), top_bot, 26);
+    assert_eq!((tb_anchor_page, tb_box_page), (1, 1));
+}
+
+#[test]
+fn shifts_legacy_column_anchor_beside_earlier_left_wrap() {
+    let pt = |n: i64| n * 12_700;
+    let exact =
+        r#"<w:pPr><w:spacing w:before="0" w:after="0" w:line="280" w:lineRule="exact"/></w:pPr>"#;
+    let make_box = |label: &'static str,
+                    across: (&'static str, i64),
+                    down_pt: i64,
+                    size: (i64, i64),
+                    wrap: &'static str| {
+        AnchoredShape {
+            across: (across.0, pt(across.1)),
+            down: ("paragraph", pt(down_pt)),
+            size: (pt(size.0), pt(size.1)),
+            wrap,
+            outline: None,
+            text: Some(ShapeText {
+                blocks: if label == "O" {
+                    "<w:p><w:r><w:t>O</w:t></w:r></w:p>"
+                } else {
+                    "<w:p><w:r><w:t>X</w:t></w:r></w:p>"
+                },
+                body: r#"<wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/>"#,
+            }),
+        }
+        .drawing()
+    };
+    let x_of = |mode: u32,
+                h_from: &'static str,
+                h_pt: i64,
+                obs_wrap: &'static str,
+                same_para: bool| {
+        let obs = make_box("O", ("column", 10), 0, (60, 28), obs_wrap);
+        let probe = make_box("X", (h_from, h_pt), 14, (40, 14), SQUARE_WRAP);
+        let body = if same_para {
+            format!("<w:p>{exact}<w:r>{obs}</w:r><w:r>{probe}</w:r><w:r><w:t>A</w:t></w:r></w:p>")
+        } else {
+            format!(
+                "<w:p>{exact}<w:r>{obs}</w:r><w:r><w:t>A</w:t></w:r></w:p><w:p>{exact}<w:r>{probe}</w:r></w:p>"
+            )
+        };
+        let pass = crate::layout::testing::passes_mode(&body, Some(mode));
+        find(&pass.list, 'X').1
+    };
+    let m15 = x_of(15, "column", -30, SQUARE_WRAP, false);
+    let m14 = x_of(14, "column", -30, SQUARE_WRAP, false);
+    let m12 = x_of(12, "column", -30, SQUARE_WRAP, false);
+    let shifted_ref = x_of(14, "column", 40, "<wp:wrapNone/>", false);
+    // Modes 14 and 12 shift `column`-relative anchors beside an earlier left wrap by its wrap edge (70 pt: -30 + 70 = +40 pt).
+    assert_eq!(m14, shifted_ref);
+    assert_eq!(m12, m14);
+    assert_ne!(m15, m14);
+    // `margin`-relative, `wrapNone` obstacles, and same-paragraph obstacles do not shift.
+    assert_eq!(x_of(14, "margin", -30, SQUARE_WRAP, false), m15);
+    assert_eq!(x_of(14, "column", -30, "<wp:wrapNone/>", false), m15);
+    assert_eq!(x_of(14, "column", -30, SQUARE_WRAP, true), m15);
 }

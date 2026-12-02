@@ -84,6 +84,14 @@ const DEGRADED_REPORT: FidelityReport = {
       label: "Skipped charts",
       count: 2,
       degraded: true,
+      details: [],
+    },
+    {
+      kind: "feature-approximated",
+      label: "Approximated styles or features",
+      count: 3,
+      degraded: false,
+      details: [{ label: "Table-level shading", count: 3 }],
     },
   ],
 };
@@ -98,7 +106,7 @@ function emitFidelity(
 }
 
 describe("Document Fidelity UI", () => {
-  it("shows a quiet check icon with no banner for exact matches and opens the font table from icon or View > Fonts", async () => {
+  it("shows a quiet green check icon with no banner for exact matches and opens the font table from icon or View > Fonts", async () => {
     const keeper = new Keeper(Promise.resolve(new MemorySlots()));
     const { user, picker, viewer, container } = shown(keeper);
 
@@ -110,6 +118,7 @@ describe("Document Fidelity UI", () => {
     });
     expect(pill.dataset["fidelityLevel"]).toBe("exact");
     expect(pill.textContent).toBe("");
+    expect(pill.className).toContain("text-fidelity-exact-fg");
     expect(container.querySelector("[data-fidelity-banner]")).toBeNull();
 
     await user.click(pill);
@@ -152,7 +161,7 @@ describe("Document Fidelity UI", () => {
     expect(await screen.findByLabelText("Document Fidelity")).toBeTruthy();
   });
 
-  it("shows an amber pill and dismissible banner for approximate fallback fonts, and resets dismissal on next document", async () => {
+  it("shows a calm neutral question-mark icon with no banner for approximate fallback fonts and reveals details on click", async () => {
     const keeper = new Keeper(Promise.resolve(new MemorySlots()));
     const { user, picker, viewer, container } = shown(keeper);
 
@@ -163,44 +172,24 @@ describe("Document Fidelity UI", () => {
       name: "Document fidelity: 1 fallback font",
     });
     expect(pill.dataset["fidelityLevel"]).toBe("approximate");
+    expect(pill.textContent).toBe("");
+    expect(pill.className).toContain("text-muted-foreground");
+    expect(pill.className).not.toContain("fidelity-approx");
+    expect(container.querySelector("[data-fidelity-banner]")).toBeNull();
 
-    const banner = container.querySelector<HTMLElement>(
-      '[data-fidelity-banner="approximate"]',
-    );
-    expect(banner).not.toBeNull();
-    expect(banner?.textContent).toContain(
+    await user.click(pill);
+    const popover = await screen.findByLabelText("Document Fidelity");
+    expect(popover.textContent).toContain(
       "MyBrandFont rendered with Carlito CF — line breaks may differ.",
     );
-
-    await user.click(
-      within(must(banner)).getByRole("button", { name: "View fonts" }),
-    );
-    const popover = await screen.findByLabelText("Document Fidelity");
     expect(within(popover).getByText("MyBrandFont")).toBeTruthy();
     expect(within(popover).getByText("Fallback")).toBeTruthy();
     await user.click(
       within(popover).getByRole("button", { name: "Close document fidelity" }),
     );
-
-    await user.click(
-      within(must(banner)).getByRole("button", { name: "Dismiss" }),
-    );
-    expect(container.querySelector("[data-fidelity-banner]")).toBeNull();
-    expect(
-      screen.getByRole("button", {
-        name: "Document fidelity: 1 fallback font",
-      }),
-    ).toBeTruthy();
-
-    // Opening another document resets banner dismissal.
-    await user.upload(picker(), files("brand-2.docx"));
-    emitFidelity(viewer(), APPROXIMATE_REPORT);
-    expect(
-      container.querySelector('[data-fidelity-banner="approximate"]'),
-    ).not.toBeNull();
   });
 
-  it("shows degraded pill, banner, missing characters, and render notes in the popover", async () => {
+  it("shows neutral question-mark icon with no banner for degraded reports and lists specific omission details in the popover", async () => {
     const keeper = new Keeper(Promise.resolve(new MemorySlots()));
     const { user, picker, viewer, container } = shown(keeper);
 
@@ -208,21 +197,18 @@ describe("Document Fidelity UI", () => {
     emitFidelity(viewer(), DEGRADED_REPORT);
 
     const pill = screen.getByRole("button", {
-      name: /Document fidelity: 4 render issues/,
+      name: /Document fidelity: 4 render notes/,
     });
     expect(pill.dataset["fidelityLevel"]).toBe("degraded");
+    expect(pill.textContent).toBe("");
+    expect(pill.className).toContain("text-muted-foreground");
+    expect(pill.className).not.toContain("fidelity-degraded");
+    expect(container.querySelector("[data-fidelity-banner]")).toBeNull();
 
-    const banner = container.querySelector<HTMLElement>(
-      '[data-fidelity-banner="degraded"]',
-    );
-    expect(banner).not.toBeNull();
-    expect(banner?.textContent).toContain("missing font (MissingScript)");
-    expect(banner?.textContent).toContain("14 characters could not be drawn");
-
-    await user.click(
-      within(must(banner)).getByRole("button", { name: "Details" }),
-    );
+    await user.click(pill);
     const popover = await screen.findByLabelText("Document Fidelity");
+    expect(popover.textContent).toContain("missing font (MissingScript)");
+    expect(popover.textContent).toContain("14 characters could not be drawn");
 
     const table = within(popover).getByRole("table");
     const rows = within(table).getAllByRole("row");
@@ -239,9 +225,14 @@ describe("Document Fidelity UI", () => {
     const notesSection = within(popover).getByLabelText("Other render notes");
     expect(notesSection.textContent).toContain("Skipped charts");
     expect(notesSection.textContent).toContain("2");
+    expect(notesSection.textContent).toContain("Table-level shading");
+    expect(notesSection.textContent).toContain("3");
+    expect(notesSection.textContent).not.toContain(
+      "Approximated styles or features",
+    );
   });
 
-  it("handles multiple substituted fonts, width-matched fonts, and missing-glyphs-only reports", async () => {
+  it("handles multiple substituted fonts, specific feature-only notes, and missing-glyphs-only reports", async () => {
     const keeper = new Keeper(Promise.resolve(new MemorySlots()));
     const { user, picker, viewer, container } = shown(keeper);
 
@@ -272,19 +263,17 @@ describe("Document Fidelity UI", () => {
       omissions: [],
     });
 
-    expect(
-      screen.getByRole("button", {
-        name: "Document fidelity: 3 substituted fonts",
-      }),
-    ).toBeTruthy();
-    expect(
-      container.querySelector('[data-fidelity-banner="approximate"]')
-        ?.textContent,
-    ).toContain(
+    const multiBtn = screen.getByRole("button", {
+      name: "Document fidelity: 3 substituted fonts",
+    });
+    expect(container.querySelector("[data-fidelity-banner]")).toBeNull();
+    await user.click(multiBtn);
+    const multiPopover = await screen.findByLabelText("Document Fidelity");
+    expect(multiPopover.textContent).toContain(
       "FontA, FontB and 1 more rendered with approximate stand-in fonts — line breaks may differ slightly.",
     );
 
-    // Other-version fonts (single & multiple) get accurate version copy, not "fallback fonts"
+    // Other-version fonts (single & multiple) get accurate version copy
     emitFidelity(viewer(), {
       level: "approximate",
       fonts: [
@@ -298,10 +287,7 @@ describe("Document Fidelity UI", () => {
       missingGlyphs: [],
       omissions: [],
     });
-    expect(
-      container.querySelector('[data-fidelity-banner="approximate"]')
-        ?.textContent,
-    ).toContain(
+    expect(multiPopover.textContent).toContain(
       "Arial rendered with a different font version (Arimo CF) — line breaks may differ slightly.",
     );
 
@@ -324,10 +310,7 @@ describe("Document Fidelity UI", () => {
       missingGlyphs: [],
       omissions: [],
     });
-    expect(
-      container.querySelector('[data-fidelity-banner="approximate"]')
-        ?.textContent,
-    ).toContain(
+    expect(multiPopover.textContent).toContain(
       "Arial, Times New Roman rendered with different font versions — line breaks may differ slightly.",
     );
 
@@ -351,14 +334,37 @@ describe("Document Fidelity UI", () => {
       missingGlyphs: [],
       omissions: [],
     });
-    expect(
-      container.querySelector('[data-fidelity-banner="approximate"]')
-        ?.textContent,
-    ).toContain(
+    expect(multiPopover.textContent).toContain(
       "BrandA, BrandB rendered with fallback fonts — line breaks may differ.",
     );
 
-    // Missing glyphs only -> "Missing glyphs" pill label
+    // Exact fonts + specific feature omission names the specific feature
+    emitFidelity(viewer(), {
+      level: "approximate",
+      fonts: [
+        {
+          asked: "Arial",
+          used: "Arimo CF",
+          version: "7.06.1",
+          matchKind: "exact-stand-in",
+        },
+      ],
+      missingGlyphs: [],
+      omissions: [
+        {
+          kind: "feature-approximated",
+          label: "Approximated styles or features",
+          count: 3,
+          degraded: false,
+          details: [{ label: "Table-level shading", count: 3 }],
+        },
+      ],
+    });
+    expect(multiPopover.textContent).toContain(
+      "Table-level shading was approximated — layout may differ slightly.",
+    );
+
+    // Missing glyphs only -> "Missing glyphs" label
     emitFidelity(viewer(), {
       level: "degraded",
       fonts: [],
@@ -375,9 +381,9 @@ describe("Document Fidelity UI", () => {
     expect(
       screen.getByRole("button", { name: "Document fidelity: Missing glyphs" }),
     ).toBeTruthy();
-    expect(
-      container.querySelector('[data-fidelity-banner="degraded"]')?.textContent,
-    ).toContain("1 character could not be drawn");
+    expect(multiPopover.textContent).toContain(
+      "1 character could not be drawn",
+    );
 
     // Empty exact report -> quiet check icon with no font rows
     emitFidelity(viewer(), {
@@ -386,13 +392,8 @@ describe("Document Fidelity UI", () => {
       missingGlyphs: [],
       omissions: [],
     });
-    const exactPill = screen.getByRole("button", {
-      name: "Document fidelity: All fonts matched",
-    });
-    await user.click(exactPill);
-    const popover = await screen.findByLabelText("Document Fidelity");
     expect(
-      within(popover).getByText("No font requests recorded."),
+      within(multiPopover).getByText("No font requests recorded."),
     ).toBeTruthy();
   });
 

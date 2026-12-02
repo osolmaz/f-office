@@ -12,9 +12,9 @@ use f_office_xml::NodeId;
 
 use super::{
     AxisTitles, ChartGroup, ChartModel, ChartReason, ChartSeries, Columns, DataLabelPosition,
-    DrawingMlWarning, DrawnLines, ElementLook, FILLS, Flag, Group, LabelMarkup, Look, Part,
-    PieLabelPlace, PlotRules, Series, SeriesFill, SetScale, StyleLineMode, StylePalette,
-    categories_of, category_names, drawn_legend, drawn_title, plot_place, read_value,
+    DrawingMlWarning, DrawnLines, ElementLook, FILLS, Flag, Group, LabelMarkup, LineJoin, Look,
+    Part, PieLabelPlace, PlotRules, Series, SeriesFill, SetScale, SliceOutline, StyleLineMode,
+    StylePalette, categories_of, category_names, drawn_legend, drawn_title, plot_place, read_value,
     style_color_for,
 };
 use crate::ns::{A, C};
@@ -43,8 +43,66 @@ pub(super) struct PieGroup {
     /// The own pull-out of each point of the first series (`c:explosion` on `c:dPt`), in percent
     /// of the radius, by its index; a point's own `0` overrides the series' pull-out.
     point_explosions: Vec<(usize, u32)>,
+    /// The outlines that the first series and its points write.
+    outlines: WrittenOutlines,
     /// Where the first series' data labels stand.
     label_position: DataLabelPosition,
+}
+
+/// The outlines that a series of a pie and its points write in their shape properties
+/// (`c:spPr`).
+#[derive(Default)]
+struct WrittenOutlines {
+    /// The series' own: `None` when its properties write no line.
+    series: Option<Box<SliceOutline>>,
+    /// Those of the points that write shape properties of their own, by their index: `None`
+    /// when a point's properties write no line, so that its slice has none.
+    points: Vec<(usize, Option<SliceOutline>)>,
+}
+
+impl WrittenOutlines {
+    /// The outline of each of `count` slices: its point's own when the point writes shape
+    /// properties, else the series'.
+    fn slices(mut self, count: usize) -> Vec<Option<SliceOutline>> {
+        (0..count)
+            .map(
+                |index| match self.points.iter().position(|(at, _)| *at == index) {
+                    Some(found) => self.points.swap_remove(found).1,
+                    None => self.series.as_deref().cloned(),
+                },
+            )
+            .collect()
+    }
+}
+
+/// The outline that the shape properties `props` write: their line (`a:ln`), read as a line's,
+/// with its join; `None` when they write no line or a line of no fill (`a:noFill`). The
+/// warnings of the reading are left out: the reader of the slice's fill reads the same
+/// properties and warns of what they hold, and an outline that F-Office does not draw warns
+/// where the layout leaves it out.
+fn outline_of(doc: &f_office_xml::Document, props: NodeId) -> Option<SliceOutline> {
+    let ln = doc.child(props, A, "ln")?;
+    if doc.child(ln, A, "noFill").is_some() {
+        return None;
+    }
+    Some(SliceOutline {
+        look: ShapeLook::read_line(doc, Some(props), &mut Warnings::new()),
+        join: if doc.child(ln, A, "round").is_some() {
+            LineJoin::Round
+        } else if doc.child(ln, A, "miter").is_some() {
+            LineJoin::Miter
+        } else if doc.child(ln, A, "bevel").is_some() {
+            LineJoin::Bevel
+        } else {
+            LineJoin::Unwritten
+        },
+        dashed: doc.child(ln, A, "custDash").is_some()
+            || doc
+                .child(ln, A, "prstDash")
+                .and_then(|dash| doc.attribute(dash, None, "val"))
+                .is_some_and(|val| val != "solid"),
+        solid_fill: doc.child(ln, A, "solidFill").is_some(),
+    })
 }
 
 /// The view of a 3-D pie (`c:view3D` of the chart, ECMA-376 Part 1, 21.2.2.228).
@@ -164,6 +222,7 @@ impl PieGroup {
             point_fills: points.fills,
             series_explosion: points.series_explosion,
             point_explosions: points.point_explosions,
+            outlines: points.outlines,
             label_position,
         }
     }
@@ -305,12 +364,13 @@ fn label_place(
 }
 
 /// The point properties read from the first series of a pie: each point's own fill, the series'
-/// pull-out, and each point's own pull-out.
+/// pull-out, each point's own pull-out, and the outlines of the series and its points.
 #[derive(Default)]
 struct PiePoints {
     fills: Vec<PointFill>,
     series_explosion: u32,
     point_explosions: Vec<(usize, u32)>,
+    outlines: WrittenOutlines,
 }
 
 /// The own fills and pull-outs of the points of the series `ser` by their index, and the series'
@@ -320,6 +380,13 @@ fn points_of(reader: &mut PartReader, ser: NodeId) -> PiePoints {
     let series_explosion = explosion_of(reader, ser).unwrap_or(0);
     let mut fills = Vec::new();
     let mut point_explosions = Vec::new();
+    let mut outlines = WrittenOutlines {
+        series: doc
+            .child(ser, C, "spPr")
+            .and_then(|props| outline_of(doc, props))
+            .map(Box::new),
+        points: Vec::new(),
+    };
     for point in doc.child_elements(ser).filter(|&n| doc.is(n, C, "dPt")) {
         let Some(index) = read_value(reader, point, "idx", |v| v.parse::<usize>().ok()) else {
             continue;
@@ -327,12 +394,16 @@ fn points_of(reader: &mut PartReader, ser: NodeId) -> PiePoints {
         if let Some(explosion) = explosion_of(reader, point) {
             point_explosions.push((index, explosion));
         }
+        if let Some(props) = doc.child(point, C, "spPr") {
+            outlines.points.push((index, outline_of(doc, props)));
+        }
         fills.push(point_fill(doc, point, index));
     }
     PiePoints {
         fills,
         series_explosion,
         point_explosions,
+        outlines,
     }
 }
 
@@ -424,9 +495,12 @@ pub(super) fn part(chart: ChartModel, rules: PlotRules) -> Result<Look<Part>, Ch
         (values.len(), style),
         &mut warnings,
     )?;
-    let labels = first
-        .labels
-        .drawn((&PIE_LABEL_POSITIONS, true, rules), &text, &mut warnings);
+    let outlines = pie.outlines.slices(values.len());
+    let labels = first.labels.drawn(
+        (&PIE_LABEL_POSITIONS, true, true, rules),
+        &text,
+        &mut warnings,
+    );
     let series = vec![Series {
         fill: SeriesFill::Color(fills.first().cloned().ok_or(ChartReason::NoSeries)?),
         values,
@@ -437,6 +511,7 @@ pub(super) fn part(chart: ChartModel, rules: PlotRules) -> Result<Look<Part>, Ch
         first_angle: pie.first_angle,
         view: pie.view,
         fills,
+        outlines,
         labels: label_place,
         explosion,
     };
@@ -540,10 +615,11 @@ fn doughnut_series(
             (values.len(), style),
             warnings,
         )?;
-        let labels =
-            ring.series
-                .labels
-                .drawn((&DOUGHNUT_LABEL_POSITIONS, true, rules), text, warnings);
+        let labels = ring.series.labels.drawn(
+            (&DOUGHNUT_LABEL_POSITIONS, true, true, rules),
+            text,
+            warnings,
+        );
         if index == 0 {
             first_categories = Some(ring.series.categories);
         }
@@ -646,6 +722,8 @@ fn radial_part(
             axis_forms: super::AxisForms::default(),
             secondary_axis: None,
             data_table: None,
+            display_units: None,
+            unit_label: None,
         },
     };
     Ok(Warned::new(part, warnings))

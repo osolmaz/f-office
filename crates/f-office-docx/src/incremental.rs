@@ -13,10 +13,12 @@ use crate::body::{Block, Content, Paragraph};
 use crate::font_choice::FontChoice;
 use crate::layout::{
     BodyCursor, Context, EarlierPass, Layout, LayoutState, Pass, list_label_props, mark_run_props,
+    run_format,
 };
 use crate::numbering::Numbering;
 use crate::pass_loop::{PassDecision, PassLoop};
 use crate::props::{ListLevel, ListRef, MarkChange, RunProps};
+use crate::quirks::Quirks;
 use crate::styles::{Styles, TableStyle};
 use crate::text::{Shaper, ShaperSettings};
 use crate::text_addresses::StoryParagraphs;
@@ -72,7 +74,8 @@ impl PreparedDocx {
     #[must_use]
     pub fn font_needs(&self) -> Vec<(Option<String>, Vec<String>)> {
         let empty = FontDb::default();
-        let font_choice = FontChoice::of(&empty, &self.profile);
+        let db = self.parsed.embedded_fonts.as_ref().unwrap_or(&empty);
+        let font_choice = FontChoice::of(db, &self.profile);
         let shaper_settings = ShaperSettings::of(
             &self.parsed.settings,
             &self.parsed.quirks,
@@ -84,14 +87,18 @@ impl PreparedDocx {
             &self.parsed.table,
             &shaper_settings,
         );
+        let scan = Scan {
+            styles: &self.parsed.styles,
+            shaper: &shaper,
+            quirks: &self.parsed.quirks,
+        };
         let mut collected = CollectedNeeds::default();
         let mut numbering = (*self.parsed.numbering).clone();
         scan_blocks(
             &self.parsed.body.blocks,
-            &self.parsed.styles,
+            &scan,
             None,
             &mut numbering,
-            &shaper,
             &mut collected,
         );
         for index in 0..self.parsed.sections.count() {
@@ -107,14 +114,7 @@ impl PreparedDocx {
                 .into_iter()
                 .flatten()
                 {
-                    scan_blocks(
-                        &story.blocks,
-                        &self.parsed.styles,
-                        None,
-                        &mut numbering,
-                        &shaper,
-                        &mut collected,
-                    );
+                    scan_blocks(&story.blocks, &scan, None, &mut numbering, &mut collected);
                 }
             }
         }
@@ -124,40 +124,24 @@ impl PreparedDocx {
             }
             scan_blocks(
                 &notes.separator,
-                &self.parsed.styles,
+                &scan,
                 None,
                 &mut numbering,
-                &shaper,
                 &mut collected,
             );
             scan_blocks(
                 &notes.continuation,
-                &self.parsed.styles,
+                &scan,
                 None,
                 &mut numbering,
-                &shaper,
                 &mut collected,
             );
             for blocks in notes.by_id.values() {
-                scan_blocks(
-                    blocks,
-                    &self.parsed.styles,
-                    None,
-                    &mut numbering,
-                    &shaper,
-                    &mut collected,
-                );
+                scan_blocks(blocks, &scan, None, &mut numbering, &mut collected);
             }
         }
         for comment in self.parsed.comments.by_id.values() {
-            scan_blocks(
-                &comment.blocks,
-                &self.parsed.styles,
-                None,
-                &mut numbering,
-                &shaper,
-                &mut collected,
-            );
+            scan_blocks(&comment.blocks, &scan, None, &mut numbering, &mut collected);
         }
         collected.into_ordered()
     }
@@ -193,31 +177,32 @@ fn has_explicit_font(props: &RunProps) -> bool {
         || props.font_east_asia.is_some()
 }
 
+/// What the scan of font needs reads besides the blocks: the document's styles, the shaper
+/// that tries the faces, and the target's quirks, which say which run's format a computed
+/// field's value takes, as in layout ([`run_format`]).
+struct Scan<'s, 'a> {
+    styles: &'s Styles,
+    shaper: &'s Shaper<'a>,
+    quirks: &'s Quirks,
+}
+
 fn scan_blocks(
     blocks: &[Block],
-    styles: &Styles,
+    scan: &Scan<'_, '_>,
     table_style: Option<&TableStyle>,
     numbering: &mut Numbering,
-    shaper: &Shaper<'_>,
     out: &mut CollectedNeeds,
 ) {
     for block in blocks {
         match block {
             Block::Paragraph(paragraph) => {
-                scan_paragraph(paragraph, styles, table_style, numbering, shaper, out);
+                scan_paragraph(paragraph, scan, table_style, numbering, out);
             }
             Block::Table(table) => {
-                let resolved_table = styles.table(table.props.style.as_deref());
+                let resolved_table = scan.styles.table(table.props.style.as_deref());
                 for row in &table.rows {
                     for cell in &row.cells {
-                        scan_blocks(
-                            &cell.blocks,
-                            styles,
-                            Some(&resolved_table),
-                            numbering,
-                            shaper,
-                            out,
-                        );
+                        scan_blocks(&cell.blocks, scan, Some(&resolved_table), numbering, out);
                     }
                 }
             }
@@ -227,27 +212,27 @@ fn scan_blocks(
 
 fn scan_paragraph(
     paragraph: &Paragraph,
-    styles: &Styles,
+    scan: &Scan<'_, '_>,
     table_style: Option<&TableStyle>,
     numbering: &mut Numbering,
-    shaper: &Shaper<'_>,
     out: &mut CollectedNeeds,
 ) {
-    let (mut para_props, base_run) =
-        styles.paragraph(paragraph.props.style.as_deref(), table_style);
+    let (mut para_props, base_run) = scan
+        .styles
+        .paragraph(paragraph.props.style.as_deref(), table_style);
     para_props.apply(&paragraph.props);
-    let mark_run = mark_run_props(styles, &base_run, &para_props);
-    shaper.collect_run_needs(&mark_run, "", &mut out.marks);
+    let mark_run = mark_run_props(scan.styles, &base_run, &para_props);
+    scan.shaper.collect_run_needs(&mark_run, "", &mut out.marks);
     collect_list_label_needs(
         paragraph,
         (&para_props, &mark_run),
-        (styles, table_style),
+        (scan.styles, table_style),
         numbering,
-        shaper,
+        scan.shaper,
         out,
     );
     for run in &paragraph.runs {
-        scan_run(run, &base_run, styles, numbering, shaper, out);
+        scan_run(run, &base_run, scan, numbering, out);
     }
 }
 
@@ -290,24 +275,27 @@ fn collect_list_label_needs(
     shaper.collect_run_needs(&label_props, &label.text, &mut out.text);
 }
 
+/// Collects the fonts of `run`, in the format that layout gives it: a computed field's value
+/// takes its code run's format where the target says so.
 fn scan_run(
     run: &crate::body::Run,
     base_run: &RunProps,
-    styles: &Styles,
+    scan: &Scan<'_, '_>,
     numbering: &mut Numbering,
-    shaper: &Shaper<'_>,
     out: &mut CollectedNeeds,
 ) {
+    let (style, direct) = run_format(scan.quirks, run);
     let mut resolved = base_run.clone();
-    if let Some(style_id) = run.style.as_deref() {
-        styles.apply_character(&mut resolved, style_id);
+    if let Some(style_id) = style {
+        scan.styles.apply_character(&mut resolved, style_id);
     }
-    resolved.apply(&run.props);
+    resolved.apply(&direct);
+    let shaper = scan.shaper;
     let mut text = String::new();
     let mut has_visible_item = false;
     let mut needs_math = resolved.math == Some(true);
     for item in &run.content {
-        let (visible, math) = scan_run_item(item, styles, numbering, shaper, &mut text, out);
+        let (visible, math) = scan_run_item(item, scan, numbering, &mut text, out);
         has_visible_item |= visible;
         needs_math |= math;
     }
@@ -323,9 +311,8 @@ fn scan_run(
 
 fn scan_run_item(
     item: &Content,
-    styles: &Styles,
+    scan: &Scan<'_, '_>,
     numbering: &mut Numbering,
-    shaper: &Shaper<'_>,
     text: &mut String,
     out: &mut CollectedNeeds,
 ) -> (bool, bool) {
@@ -351,16 +338,16 @@ fn scan_run_item(
         | Content::Tab
         | Content::PositionTab { .. } => (true, false),
         Content::Drawing(drawing) => {
-            scan_blocks(&drawing.shape.blocks, styles, None, numbering, shaper, out);
+            scan_blocks(&drawing.shape.blocks, scan, None, numbering, out);
             for (_, _, child) in &drawing.shape.parts {
-                scan_blocks(&child.blocks, styles, None, numbering, shaper, out);
+                scan_blocks(&child.blocks, scan, None, numbering, out);
             }
             (false, false)
         }
         Content::Floating(floating) => {
-            scan_blocks(&floating.blocks, styles, None, numbering, shaper, out);
+            scan_blocks(&floating.blocks, scan, None, numbering, out);
             for (_, _, child) in &floating.parts {
-                scan_blocks(&child.blocks, styles, None, numbering, shaper, out);
+                scan_blocks(&child.blocks, scan, None, numbering, out);
             }
             (false, false)
         }
@@ -404,6 +391,9 @@ pub enum LayoutStep {
         blocks_total: usize,
         /// Active layout pass (1 for initial stream, 2+ for cross-reference/wrap backfill).
         pass: u8,
+        /// Shallow snapshot of the font database (including any document-embedded fonts) used for
+        /// this layout slice.
+        fonts: FontDb,
     },
     /// All passes finished; final document layout matches synchronous [`crate::layout_lines`].
     Finished {
@@ -495,7 +485,11 @@ impl IncrementalLayout {
     ) -> Result<LayoutStep, Error> {
         let parsed = &self.prepared.parsed;
         let blocks_total = parsed.body.blocks.len();
-        let font_choice = FontChoice::of(fonts, &self.prepared.profile);
+        let effective = parsed
+            .embedded_fonts
+            .as_ref()
+            .map_or_else(|| fonts.clone(), |embedded| fonts.with_embedded(embedded));
+        let font_choice = FontChoice::of(&effective, &self.prepared.profile);
         let html_divs = HtmlDivs::from_cache(
             &self.prepared.package,
             parsed.web_part.clone(),
@@ -573,18 +567,20 @@ impl IncrementalLayout {
                 blocks_done: self.cursor.blocks_done.min(blocks_total),
                 blocks_total,
                 pass: active_pass,
+                fonts: effective,
             });
         }
 
         let mut pass = layout.finish_body_pass();
         let earlier_done = context.earlier;
         let html_divs_cache = html_divs.into_cache();
-        self.finish_pass(fonts, earlier_done, html_divs_cache, &mut pass)
+        drop(font_choice);
+        self.finish_pass(effective, earlier_done, html_divs_cache, &mut pass)
     }
 
     fn finish_pass(
         &mut self,
-        fonts: &FontDb,
+        effective: FontDb,
         earlier_done: EarlierPass,
         html_divs_cache: HtmlDivsCache,
         pass: &mut Pass,
@@ -611,7 +607,7 @@ impl IncrementalLayout {
                         .get(prev_emitted..)
                         .unwrap_or_default()
                         .to_vec();
-                    let font_choice = FontChoice::of(fonts, &self.prepared.profile);
+                    let font_choice = FontChoice::of(&effective, &self.prepared.profile);
                     new_pages = font_choice
                         .draw_symbol_stand_ins(DisplayList::new(raw))
                         .into_pages();
@@ -645,17 +641,22 @@ impl IncrementalLayout {
                     blocks_done: 0,
                     blocks_total,
                     pass: self.pass_loop.pass_number(),
+                    fonts: effective,
                 })
             }
-            PassDecision::Done => {
-                self.finish_final_pass(fonts, html_divs_cache, pass, blocks_total, finished_pass)
-            }
+            PassDecision::Done => self.finish_final_pass(
+                effective,
+                html_divs_cache,
+                pass,
+                blocks_total,
+                finished_pass,
+            ),
         }
     }
 
     fn finish_final_pass(
         &mut self,
-        fonts: &FontDb,
+        effective: FontDb,
         html_divs_cache: HtmlDivsCache,
         pass: &mut Pass,
         blocks_total: usize,
@@ -692,15 +693,21 @@ impl IncrementalLayout {
             (&parsed.paragraph_ids, parsed.reader),
             html_divs_cache,
         );
-        let font_choice = FontChoice::of(fonts, &self.prepared.profile);
-        let laid_out = LaidOut::of(
-            taken,
-            (&parsed.body, &parsed.styles, paragraphs),
-            (html_divs, &font_choice, self.prepared.profile.writer()),
-            warnings,
-        )?;
+        let laid_out = {
+            let font_choice = FontChoice::of(&effective, &self.prepared.profile);
+            let laid_out = LaidOut::of(
+                taken,
+                (&parsed.body, &parsed.styles, paragraphs),
+                (html_divs, &font_choice, self.prepared.profile.writer()),
+                warnings,
+            )?;
+            laid_out.map(|lo| LaidOut {
+                list: font_choice.draw_symbol_stand_ins(lo.list),
+                ..lo
+            })
+        };
         let laid_out = laid_out.map(|lo| LaidOut {
-            list: font_choice.draw_symbol_stand_ins(lo.list),
+            fonts: effective,
             ..lo
         });
         self.finished = true;

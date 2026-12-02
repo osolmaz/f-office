@@ -6,7 +6,7 @@ Drop-in browser **F-Office Docs** Web Component (`<f-office-docs>` and `FOfficeD
 - Word-grade text selection, mobile touch handles, RTL/ligature/hyphenation hit-testing, lazy CJK/SE-Asian word-break dictionaries, hyperlinks, outline panel, accessible reading layer, and vector PDF export.
 - HiDPI DPI cap (`MAX_PAGE_SIDE = 4096`, `MAX_PAGE_PIXELS = 12M`), 64M-pixel hot page budget, zero-blank downscaled scroll-back previews, `requestAnimationFrame`-coalesced scroll updates, and on-demand mobile-friendly print copies.
 - Native-feeling 2-finger touch pinch and trackpad/Ctrl+wheel zoom.
-- On-demand verified Compatifont CDN font loading (`https://cdn.compatifont.com/v0.2.0`) by default, or custom `FontFetcher` / `@compatifont/fonts`.
+- On-demand verified Compatifont CDN font loading (`https://cdn.compatifont.com/v0.2.2`) by default, or custom `FontFetcher` / `@compatifont/fonts`.
 
 Defaults to `chrome="none"` (hiding both the built-in header bar and the floating outline toggle button; set `outline-button` / `outlineButton: true` to show only the floating outline toggle) and `readOnly: true` so embeds stay headless and interactive editing lands additively with no breaking API changes. For a full Google Docs–style React 19 UI (menus, toolbar, dialogs, composable provider), see [`@f-office/docs-react`](../docs-react/README.md).
 

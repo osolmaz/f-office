@@ -28,17 +28,17 @@ workspace = true
 default = ["open-fonts"]
 # Preview non-Windows targets (`word-mac`, `word-web`); off by default.
 preview-targets = ["f-office/preview-targets"]
-# The open fonts, compiled in, which draw Arial, Arial Narrow, Times New Roman, Calibri, Cambria,
-# Cambria Math, Aptos, Aptos Display, Courier New, Georgia, Segoe UI, Comic Sans MS and the symbol
-# fonts where the font folders lack them.
-open-fonts = ["f-office-fonts/arimo-cf", "f-office-fonts/tinos-cf", "f-office-fonts/celeborn-cf", "f-office-fonts/caladea-cf", "f-office-fonts/intos-cf", "f-office-fonts/intos-display-cf", "f-office-fonts/curunir-cf", "f-office-fonts/gelasio-cf", "f-office-fonts/arimo-narrow-cf", "f-office-fonts/caladea-math-cf", "f-office-fonts/sindar-cf", "f-office-fonts/comic-relief-cf", "f-office-fonts/noto-symbols-cf"]
+# The open fonts, compiled in, which draw Arial, Arial Narrow, Arial Black, Times New Roman,
+# Calibri, Cambria, Cambria Math, Aptos, Aptos Display, Courier New, Georgia, Segoe UI, Comic Sans
+# MS and the symbol fonts where the font folders lack them.
+open-fonts = ["f-office-fonts/arimo-cf", "f-office-fonts/tinos-cf", "f-office-fonts/celeborn-cf", "f-office-fonts/caladea-cf", "f-office-fonts/intos-cf", "f-office-fonts/intos-display-cf", "f-office-fonts/curunir-cf", "f-office-fonts/gelasio-cf", "f-office-fonts/arimo-narrow-cf", "f-office-fonts/arimo-black-cf", "f-office-fonts/caladea-math-cf", "f-office-fonts/sindar-cf", "f-office-fonts/comic-relief-cf", "f-office-fonts/noto-symbols-cf"]
 
 [dependencies]
 # No color: the help and the errors are plain text for every reader.
 clap = { version = "4.6.7", default-features = false, features = ["derive", "error-context", "help", "std", "string", "suggestions", "usage"] }
-f-office = { version = "0.3.0", path = "../f-office", features = ["json"] }
-f-office-fonts = { version = "0.3.0", path = "../f-office-fonts" }
-f-office-raster = { version = "0.3.0", path = "../f-office-raster" }
+f-office = { version = "0.3.1", path = "../f-office", features = ["json"] }
+f-office-fonts = { version = "0.3.1", path = "../f-office-fonts" }
+f-office-raster = { version = "0.3.1", path = "../f-office-raster" }
 png = "0.18.1"
 serde_json = "1.0.154"
 # The configuration files and the values of --set are TOML.

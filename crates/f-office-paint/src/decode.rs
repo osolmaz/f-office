@@ -81,6 +81,20 @@ pub fn decode_file(
 }
 
 /// [`decode_file`], with the inks of a JPEG file of four components converted as `inks` says.
+///
+/// # Errors
+///
+/// As [`decode_file`].
+pub fn decode_file_with_inks(
+    data: &[u8],
+    format: ImageFormat,
+    max_bytes: u64,
+    inks: InkConversion,
+) -> Result<DynamicImage, ImageFault> {
+    decode_inks(data, format, max_bytes, inks)
+}
+
+/// [`decode_file`], with the inks of a JPEG file of four components converted as `inks` says.
 fn decode_inks(
     data: &[u8],
     format: ImageFormat,

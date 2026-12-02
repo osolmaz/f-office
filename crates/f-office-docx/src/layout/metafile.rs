@@ -28,12 +28,20 @@ use crate::text::FaceIndex;
 
 use crate::params::METAFILE_BOLD_WEIGHT as BOLD_WEIGHT;
 
+/// The painted items of a picture together with the sub-range of its own image/group items and
+/// its drawn bounds (needed when a multi-column gutter clip is applied after the block ends).
+pub(super) struct DrawnPicture {
+    pub(super) items: Vec<Item>,
+    pub(super) image: std::ops::Range<usize>,
+    pub(super) bounds: Option<Edges<Length>>,
+}
+
 impl Layout<'_> {
     /// The items of a picture when the drawing's box has its top left corner at `x` and
     /// `top`: its outer shadow ([`Self::picture_shadow`]), the picture's own items
     /// ([`Self::picture_image`]), then its line.
     pub(super) fn picture_items(&mut self, picture: &Picture, x: Length, top: Length) -> Vec<Item> {
-        self.picture_items_in(picture, x, top, None)
+        self.picture_items_in(picture, x, top, None).items
     }
 
     /// The items of a picture as [`Self::picture_items`] gives them, with its own items cut to
@@ -44,7 +52,21 @@ impl Layout<'_> {
         x: Length,
         top: Length,
         cut: Option<PictureCut>,
-    ) -> Vec<Item> {
+    ) -> DrawnPicture {
+        let is_vml_metafile = picture.from_vml
+            && picture
+                .image
+                .as_ref()
+                .is_some_and(|image| matches!(image.format, ImageFormat::Emf | ImageFormat::Wmf));
+        let shift = if is_vml_metafile {
+            decisions::vml_metafile_shift(
+                &self.context.quirks,
+                self.device.dots(1).div_toward_zero(2),
+            )
+        } else {
+            Length::ZERO
+        };
+        let (x, top) = (x + shift, top + shift);
         let line = self.picture_line(picture, x, top);
         let mut items = self.picture_shadow(picture, (x, top), line.as_ref());
         items.extend(self.picture_glow(picture, (x, top), line.as_ref()));
@@ -79,14 +101,21 @@ impl Layout<'_> {
         } else {
             image
         };
-        match cut.zip(picture.drawn_bounds(x, top)) {
+        let bounds = picture.drawn_bounds(x, top);
+        let start = items.len();
+        match cut.zip(bounds) {
             Some((cut, bounds)) => items.extend(clipped_to(image, bounds, cut)),
             None => items.extend(image),
         }
+        let image_range = start..items.len();
         if !baked_line {
             items.extend(line);
         }
-        items
+        DrawnPicture {
+            items,
+            image: image_range,
+            bounds,
+        }
     }
 
     /// The effect-picture item of a raster picture with `a:softEdge`, baking any picture border
@@ -289,8 +318,8 @@ impl Layout<'_> {
     /// The drawing of an EMF or WMF picture, in one group, or the image item of any other
     /// picture, when the drawing's box has its top left corner at `x` and `top`. A target's
     /// PDF writer draws a metafile in its own space, where the writer's stretch and digits do
-    /// not reach. The group of an EMF picture shows nothing outside the box that the picture
-    /// shows, inside its crop; a WMF picture's group cuts nothing.
+    /// not reach. The group shows nothing outside the box that the picture shows, inside its
+    /// crop.
     fn picture_image(&mut self, picture: &Picture, x: Length, top: Length) -> Vec<Item> {
         let metafile = picture
             .image
@@ -318,9 +347,8 @@ impl Layout<'_> {
         let Some(drawings) = drawings else {
             return picture.item(x, top).into_iter().collect();
         };
-        let clip = metafile
-            .filter(|image| image.format == ImageFormat::Emf)
-            .and_then(|_| picture.shown(x, top))
+        let clip = picture
+            .shown(x, top)
             .map(|shown| GroupClip::rect(shown.left, shown.top, shown.width(), shown.height()));
         vec![Item::Group(Group {
             items: self.metafile_items(drawings),
@@ -636,8 +664,14 @@ fn picture_mask_source(picture: &Picture) -> Option<MaskSource> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PictureCut {
     /// The box of the picture's line, from the top of its space before to the bottom of its
-    /// space after, as a top and a bottom down the page; it leaves the picture whole across.
-    Line(Length, Length),
+    /// space after, as a top and a bottom down the page, together with optional horizontal
+    /// neighbor-gutter midpoints in a multi-column body section.
+    Line {
+        top: Length,
+        bottom: Length,
+        left: Option<Length>,
+        right: Option<Length>,
+    },
     /// The text area of the text box or the frame that holds the picture's line, on all four
     /// sides.
     Box(Edges<Length>),
@@ -645,30 +679,123 @@ pub(super) enum PictureCut {
 
 impl PictureCut {
     /// The top and the bottom of the cut down the page.
-    const fn down(self) -> (Length, Length) {
+    pub(super) const fn down(self) -> (Length, Length) {
         match self {
-            Self::Line(top, bottom) => (top, bottom),
+            Self::Line { top, bottom, .. } => (top, bottom),
             Self::Box(edges) => (edges.top, edges.bottom),
         }
     }
 
-    /// The part of the edges `from` and `to` across that the cut leaves: all of them for a
-    /// line's box.
+    /// The part of the edges `from` and `to` across that the cut leaves.
     fn across(self, from: Length, to: Length) -> (Length, Length) {
         match self {
-            Self::Line(..) => (from, to),
+            Self::Line { left, right, .. } => (
+                left.map_or(from, |bound| from.max(bound)),
+                right.map_or(to, |bound| to.min(bound)),
+            ),
             Self::Box(edges) => (from.max(edges.left), to.min(edges.right)),
         }
     }
 
+    /// Snaps the clip edges of the cut to the layout device's dots.
+    pub(super) fn snapped(self, device: &crate::grid::Device) -> Self {
+        match self {
+            Self::Line {
+                top,
+                bottom,
+                left,
+                right,
+            } => Self::Line {
+                top: device.snap(top),
+                bottom: device.snap(bottom),
+                left: left.map(|edge| device.snap(edge)),
+                right: right.map(|edge| device.snap(edge)),
+            },
+            Self::Box(edges) => Self::Box(Edges {
+                left: device.snap(edges.left),
+                top: device.snap(edges.top),
+                right: device.snap(edges.right),
+                bottom: device.snap(edges.bottom),
+            }),
+        }
+    }
+
     /// The cut for a picture whose top moves by `top` and whose bottom moves by `bottom` onto
-    /// the device's dots: a line's box moves with the picture, so that it cuts the picture on
-    /// the dots where it cuts it at its exact place; a box stays where it is.
+    /// the device's dots: a line's box moves with the picture vertically, keeping its horizontal
+    /// column gutter midpoints fixed; a box stays where it is.
     pub(super) fn moved(self, (top, bottom): (Length, Length)) -> Self {
         match self {
-            Self::Line(above, below) => Self::Line(above + top, below + bottom),
+            Self::Line {
+                top: above,
+                bottom: below,
+                left,
+                right,
+            } => Self::Line {
+                top: above + top,
+                bottom: below + bottom,
+                left,
+                right,
+            },
             Self::Box(_) => self,
         }
+    }
+}
+
+/// Builds a non-negative rectangle clip from edges.
+fn clip_rect(left: Length, top: Length, right: Length, bottom: Length) -> GroupClip {
+    GroupClip::rect(
+        left,
+        top,
+        (right - left).max(Length::ZERO),
+        (bottom - top).max(Length::ZERO),
+    )
+}
+
+/// Applies `cut` to one picture item whose drawing covers `bounds`.
+fn clip_one_item(item: Item, bounds: Edges<Length>, cut: PictureCut) -> Item {
+    let (top, bottom) = cut.down();
+    let (left, right) = cut.across(bounds.left, bounds.right);
+    match item {
+        Item::Image(image) if image.turn.is_none() => {
+            let shown = clip_rect(left, top.max(bounds.top), right, bottom.min(bounds.bottom));
+            Item::Group(Group::of_page(vec![Item::Image(image)], shown))
+        }
+        Item::Group(mut group) if group.places == GroupPlaces::Page => {
+            group.clip = Some(clip_rect(
+                left,
+                top.max(bounds.top),
+                right,
+                bottom.min(bounds.bottom),
+            ));
+            Item::Group(group)
+        }
+        Item::Image(mut image) => {
+            let (clip_left, clip_right, clip_top, clip_bottom) = match image.clip {
+                Some(clip) => {
+                    let (clip_left, clip_right) = cut.across(clip.x, clip.x + clip.width);
+                    (
+                        clip_left,
+                        clip_right,
+                        clip.y.max(top),
+                        (clip.y + clip.height).min(bottom),
+                    )
+                }
+                None => (left, right, top, bottom),
+            };
+            image.clip = Some(Clip {
+                x: clip_left,
+                y: clip_top,
+                width: (clip_right - clip_left).max(Length::ZERO),
+                height: (clip_bottom - clip_top).max(Length::ZERO),
+            });
+            Item::Image(image)
+        }
+        Item::Group(_) => Item::Group(Group {
+            items: vec![item],
+            clip: Some(clip_rect(left, top, right, bottom)),
+            places: GroupPlaces::Own,
+        }),
+        other => other,
     }
 }
 
@@ -687,50 +814,29 @@ fn clipped_to(items: Vec<Item>, bounds: Edges<Length>, cut: PictureCut) -> Vec<I
     if inside && (left, right) == (bounds.left, bounds.right) {
         return items;
     }
-    let rect = |left: Length, top: Length, right: Length, bottom: Length| {
-        GroupClip::rect(
-            left,
-            top,
-            (right - left).max(Length::ZERO),
-            (bottom - top).max(Length::ZERO),
-        )
-    };
     items
         .into_iter()
-        .map(|item| match item {
-            Item::Image(image) if image.turn.is_none() => {
-                let shown = rect(left, top.max(bounds.top), right, bottom.min(bounds.bottom));
-                Item::Group(Group::of_page(vec![Item::Image(image)], shown))
-            }
-            Item::Image(mut image) => {
-                let (clip_left, clip_right, clip_top, clip_bottom) = match image.clip {
-                    Some(clip) => {
-                        let (clip_left, clip_right) = cut.across(clip.x, clip.x + clip.width);
-                        (
-                            clip_left,
-                            clip_right,
-                            clip.y.max(top),
-                            (clip.y + clip.height).min(bottom),
-                        )
-                    }
-                    None => (left, right, top, bottom),
-                };
-                image.clip = Some(Clip {
-                    x: clip_left,
-                    y: clip_top,
-                    width: (clip_right - clip_left).max(Length::ZERO),
-                    height: (clip_bottom - clip_top).max(Length::ZERO),
-                });
-                Item::Image(image)
-            }
-            Item::Group(_) => Item::Group(Group {
-                items: vec![item],
-                clip: Some(rect(left, top, right, bottom)),
-                places: GroupPlaces::Own,
-            }),
-            other => other,
-        })
+        .map(|item| clip_one_item(item, bounds, cut))
         .collect()
+}
+
+/// Clips `item` in place to `cut` when `bounds` reaches past it vertically or horizontally.
+pub(super) fn clip_item_to(item: &mut Item, bounds: Edges<Length>, cut: PictureCut) {
+    let (top, bottom) = cut.down();
+    let (left, right) = cut.across(bounds.left, bounds.right);
+    if bounds.top >= top && bounds.bottom <= bottom && (left, right) == (bounds.left, bounds.right)
+    {
+        return;
+    }
+    let placeholder = Item::Rect(Rect {
+        x: Length::ZERO,
+        y: Length::ZERO,
+        width: Length::ZERO,
+        height: Length::ZERO,
+        color: Rgb::BLACK,
+    });
+    let taken = std::mem::replace(item, placeholder);
+    *item = clip_one_item(taken, bounds, cut);
 }
 
 /// The opaque outline item(s) of a picture (its clip path or covered rectangle) plus its

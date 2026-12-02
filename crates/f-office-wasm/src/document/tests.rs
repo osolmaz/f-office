@@ -126,7 +126,7 @@ fn writes_its_pages_as_the_engines_pdf_with_the_fonts() {
     assert_eq!(pdf.warnings.len(), 0);
     let fonts = renderer.fonts.borrow();
     let own = f_office::Document::open(&docx(TWO_PAGES), &fonts, &Options::default()).unwrap();
-    assert_eq!(pdf.value, own.value.write_pdf(&fonts).unwrap().value);
+    assert_eq!(pdf.value, own.value.write_pdf().unwrap().value);
 }
 
 #[test]
@@ -177,7 +177,8 @@ fn reports_fonts_that_are_in_use() {
     let document = two_pages(&renderer);
     let fonts = Rc::clone(&renderer.fonts);
     let writing = fonts.borrow_mut();
-    assert_eq!(document.render_page(0, 72), Err(Error::Busy));
+    // An open document owns its shallow font snapshot, so rendering never contends with Renderer.
+    assert!(document.render_page(0, 72).is_ok());
     let opened = renderer
         .open_docx(&docx(TWO_PAGES), &Options::default())
         .map(|_| ());

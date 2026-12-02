@@ -247,6 +247,73 @@ impl BidiScript {
     }
 }
 
+/// What `Theme::bidi_family` falls back to when the theme names neither `a:font` for the
+/// settings' complex script nor a non-empty `a:cs` typeface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BidiFallback {
+    /// No theme font (Word falls back to Times New Roman).
+    None,
+    /// The theme's Latin font (`a:latin` of the same minor or major slot).
+    Latin,
+    /// Word's built-in Windows font for the script.
+    Face(&'static str),
+}
+
+/// How `w:themeFontLang w:bidi` resolves a theme's complex script font (`minorBidi` / `majorBidi`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThemeBidiScript {
+    /// A complex script, by its ISO 15924 tag in `a:font script="..."` and its fallback when
+    /// neither `a:font` nor `a:cs` supplies a typeface.
+    Complex(&'static str, BidiFallback),
+    /// A Latin language tag (such as `en-US` or `fr-FR`), which resolves to `a:latin`.
+    Latin,
+}
+
+impl ThemeBidiScript {
+    /// Resolves a `w:themeFontLang w:bidi` language tag, or `None` when empty or `x-none`.
+    #[must_use]
+    pub(crate) fn of(lang: &str) -> Option<Self> {
+        let trimmed = lang.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("x-none") {
+            return None;
+        }
+        let primary = trimmed
+            .split('-')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let resolved = match primary.as_str() {
+            "ar" | "fa" | "ur" | "ps" | "ku" | "sd" | "prs" | "ckb" => {
+                Self::Complex("Arab", BidiFallback::None)
+            }
+            "he" | "yi" => Self::Complex("Hebr", BidiFallback::None),
+            "hi" | "mr" | "ne" | "sa" | "kok" => {
+                Self::Complex("Deva", BidiFallback::Face("Mangal"))
+            }
+            "th" => Self::Complex("Thai", BidiFallback::Face("Angsana New")),
+            "bn" | "as" => Self::Complex("Beng", BidiFallback::Face("Vrinda")),
+            "ta" => Self::Complex("Taml", BidiFallback::Face("Latha")),
+            "gu" => Self::Complex("Gujr", BidiFallback::Face("Shruti")),
+            "kn" => Self::Complex("Knda", BidiFallback::Face("Tunga")),
+            "pa" => Self::Complex("Guru", BidiFallback::Face("Raavi")),
+            "te" => Self::Complex("Telu", BidiFallback::Face("Gautami")),
+            "ml" => Self::Complex("Mlym", BidiFallback::Face("Kartika")),
+            "or" => Self::Complex("Orya", BidiFallback::Face("Kalinga")),
+            "si" => Self::Complex("Sinh", BidiFallback::Face("Iskoola Pota")),
+            "vi" => Self::Complex("Viet", BidiFallback::Latin),
+            "km" => Self::Complex("Khmr", BidiFallback::Face("DaunPenh")),
+            "lo" => Self::Complex("Laoo", BidiFallback::Face("DokChampa")),
+            "am" | "ti" => Self::Complex("Ethi", BidiFallback::Latin),
+            "bo" | "dz" => Self::Complex("Tibt", BidiFallback::Face("Microsoft Himalaya")),
+            "dv" => Self::Complex("Thaa", BidiFallback::Face("MV Boli")),
+            "syr" => Self::Complex("Syrc", BidiFallback::None),
+            "ug" => Self::Complex("Uigh", BidiFallback::None),
+            _ => Self::Latin,
+        };
+        Some(resolved)
+    }
+}
+
 /// The theme script of an East Asian language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EastAsianScript {
@@ -823,10 +890,11 @@ pub enum VerticalAlign {
     Subscript,
 }
 
-/// The properties that a page number or page count that Word computes, and the box of a check
-/// box form field, take from the first run of the field's code, where the target says so: the
-/// faces, the sizes, bold and italic, and for a page number or page count the color, as that run
-/// sets them directly, each `None` where it sets none.
+/// The properties that a page number, page count, style reference or file name that Word
+/// computes, and the box of a check box form field, take from the first run of the field's code,
+/// where the target says so: the faces, the sizes, bold and italic, and for a computed value the
+/// color and the character style, as that run sets them, each `None` where it sets none. A
+/// simple field's value takes them from a code run without properties.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodeFormat {
     font_ascii: Option<FontRef>,

@@ -34,6 +34,8 @@ use f_office_units::binary32::Binary32;
 use f_office_units::{Length, div_round, div_round_i128};
 
 mod color_effect;
+#[cfg(feature = "development")]
+mod content_hash;
 #[cfg(feature = "decode")]
 mod decode;
 #[cfg(feature = "files")]
@@ -48,13 +50,15 @@ pub mod stroke;
 pub mod testing;
 
 pub use color_effect::{ColorEffect, ImageColor};
+#[cfg(feature = "development")]
+pub use content_hash::{ContentHasher, image_format_tag};
 pub use image_store::{
     DEFAULT_IMAGE_BYTES_CACHE, ImageData, ImageId, ImageKey, ImageLoader, ImageRef, LruBytesCache,
     next_store_id,
 };
 
 #[cfg(feature = "decode")]
-pub use decode::{converts_inks, decode, decode_file, without_profile};
+pub use decode::{converts_inks, decode, decode_file, decode_file_with_inks, without_profile};
 pub use page_sizes::{GivenSize, PageSizes};
 pub use sink::{PageSink, Painted};
 
@@ -2088,11 +2092,12 @@ impl Writer {
         Self { digits, ..self }
     }
 
-    /// The same writer, which prints each number of a glyph's baseline and of a filled
-    /// rectangle with its digits ([`Self::with_digits`]) but with at least `decimals` decimals:
-    /// from 1,000 pt, where five significant digits leave one decimal, a writer with 2 prints
-    /// a distance of 1,007.88 pt as `1007.88`. Zero leaves the significant digits alone. The
-    /// digits of pictures ([`Self::with_picture_digits`]) keep no least decimals.
+    /// The same writer, which prints each number of a glyph's baseline, a filled rectangle, and
+    /// an upright picture's matrix with its digits ([`Self::with_digits`],
+    /// [`Self::with_picture_digits`]) but with at least `decimals` decimals: from 1,000 pt,
+    /// where five significant digits leave one decimal, a writer with 2 prints a distance of
+    /// 1,007.88 pt as `1007.88` and a picture height of 1,234.65 pt as `1234.65`. Zero leaves
+    /// the significant digits alone.
     #[must_use]
     pub const fn with_least_decimals(self, decimals: u32) -> Self {
         Self {
@@ -2143,24 +2148,16 @@ impl Writer {
     /// Places each upright image of a display list where the writer writes its matrix with its
     /// picture digits ([`Self::with_picture_digits`]) on its page. The output stage calls this
     /// after it has written the pictures' files again, so that a cropped picture drawn at its
-    /// clip is placed as it is drawn. The images inside a group keep their places, as in
-    /// [`Self::finish`].
+    /// clip is placed as it is drawn. Images inside a group of the page's items
+    /// ([`GroupPlaces`]) are placed as the page's; images inside a group of a picture's
+    /// own items ([`GroupPlaces::Own`]) keep their places, as in [`Self::finish`].
     pub fn place_pictures(&self, list: &mut DisplayList) {
         let Some(digits) = self.picture_digits else {
             return;
         };
+        let digits = (digits.get(), self.least_decimals);
         for page in &mut list.pages {
-            for item in &mut page.items {
-                if let Item::Image(image) = item
-                    && image.turn.is_none()
-                {
-                    (image.x, image.y, image.width, image.height) = written_box(
-                        page.height,
-                        (image.x, image.y, image.width, image.height),
-                        (digits.get(), 0),
-                    );
-                }
-            }
+            place_page_pictures(page.height, digits, &mut page.items);
         }
     }
 
@@ -2333,6 +2330,28 @@ impl Writer {
                 }
             }
             Item::Path(_) | Item::Gradient(_) | Item::Image(_) => {}
+        }
+    }
+}
+
+/// Places each upright image among `items` (including inside groups of the page's items) with
+/// `digits` (`(significant, least_decimals)`) on a page of `height`.
+fn place_page_pictures(height: Length, digits: (u32, u32), items: &mut [Item]) {
+    for item in items {
+        match item {
+            Item::Image(image) if image.turn.is_none() => {
+                (image.x, image.y, image.width, image.height) = written_box(
+                    height,
+                    (image.x, image.y, image.width, image.height),
+                    digits,
+                );
+            }
+            Item::Group(group) => place_page_pictures(height, digits, group.placed_items()),
+            Item::Image(_)
+            | Item::Glyphs(_)
+            | Item::Rect(_)
+            | Item::Path(_)
+            | Item::Gradient(_) => {}
         }
     }
 }
@@ -3906,6 +3925,88 @@ mod tests {
             placed(writer.with_digits(Some(non_zero(5)))),
             [exact, exact]
         );
+
+        // An upright image inside a page-placed clip group (`Group::of_page`) is placed with the
+        // page's picture digits, while one inside a picture's own group (`Group::new`) keeps its
+        // exact coordinates.
+        let mut grouped = DisplayList {
+            pages: vec![Page {
+                width: u(612 * 25_400),
+                height: u(792 * 25_400),
+                orientation: Orientation::Portrait,
+                items: vec![
+                    Item::Group(super::Group::of_page(
+                        vec![image(None)],
+                        super::GroupClip::rect(
+                            u(1_143_000),
+                            u(1_682_799),
+                            u(914_400),
+                            u(1_219_200),
+                        ),
+                    )),
+                    Item::Group(super::Group::new(vec![image(None)])),
+                ],
+            }],
+        };
+        writer
+            .with_picture_digits(Some(non_zero(5)))
+            .place_pictures(&mut grouped);
+        let group_boxes: Vec<_> = grouped.pages[0]
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Group(group) => match &group.items[0] {
+                    Item::Image(img) => (img.x, img.y, img.width, img.height),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            group_boxes,
+            [
+                (u(1_143_000), u(1_682_750), u(914_400), u(1_219_200)),
+                exact
+            ]
+        );
+    }
+
+    #[test]
+    fn writes_an_upright_image_from_1000_pt_with_least_decimals() {
+        use super::{ImageItem, Item};
+        let u = Length::from_units;
+        // An upright picture 1,000 pt or taller keeps the writer's least decimals (e.g. 1234.65 pt
+        // stays 1234.65 pt with least_decimals = 2, instead of rounding to 5 sig figs = 1234.7 pt).
+        let tall_box = |least_decimals: u32| {
+            let mut tall = DisplayList {
+                pages: vec![Page {
+                    width: u(16_839 * 1_270),
+                    height: u(11_907 * 1_270),
+                    orientation: Orientation::Landscape,
+                    items: vec![Item::Image(ImageItem {
+                        x: u(345 * 1_270),
+                        y: u(-1_497 * 1_270),
+                        width: u(16_620 * 1_270),
+                        height: u(24_693 * 1_270),
+                        clip: None,
+                        turn: None,
+                        image: Image::new(vec![0]),
+                    })],
+                }],
+            };
+            let w = Writer::new(u(3_048))
+                .unwrap()
+                .with_picture_digits(Some(non_zero(5)))
+                .with_least_decimals(least_decimals);
+            w.finish(&mut tall);
+            w.place_pictures(&mut tall);
+            let Item::Image(img) = &tall.pages[0].items[0] else {
+                unreachable!()
+            };
+            (img.y, img.height)
+        };
+        assert_eq!(tall_box(0), (u(-1_498 * 1_270), u(24_694 * 1_270)));
+        assert_eq!(tall_box(2), (u(-1_497 * 1_270), u(24_693 * 1_270)));
     }
 
     #[test]

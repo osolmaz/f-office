@@ -5,7 +5,7 @@
 use std::num::NonZeroU16;
 
 use f_office_paint::image_header::{
-    DensityUnit, ImageHeader, bmp_pixels, gif_pixels, jpeg_header, png_header,
+    DensityUnit, ImageHeader, bmp_pixels, gif_pixels, jpeg_header, png_header, tiff_pixels,
 };
 use f_office_paint::{Image, ImageFormat};
 use f_office_units::scale::{
@@ -89,13 +89,7 @@ pub(crate) fn bullet_natural_size(image: &Image) -> Option<(Length, Length)> {
     let (w, h) = match image.format {
         ImageFormat::Gif => parse_header(image, gif_pixels)?,
         ImageFormat::Bmp => parse_header(image, bmp_pixels)?,
-        ImageFormat::Tiff => {
-            let decoded = f_office_paint::decode(image).ok()?;
-            (
-                usize::try_from(decoded.width()).ok()?,
-                usize::try_from(decoded.height()).ok()?,
-            )
-        }
+        ImageFormat::Tiff => parse_header(image, tiff_pixels)?,
         ImageFormat::Png
         | ImageFormat::Jpeg
         | ImageFormat::Emf
@@ -183,7 +177,7 @@ mod tests {
 
     use std::num::NonZeroU16;
 
-    use super::{pixel_side, scale_to_image, scaled};
+    use super::{bullet_natural_size, pixel_side, scale_to_image, scaled};
     use crate::picture::Picture;
 
     /// The scale steps of the rule: whole thousandths.
@@ -299,5 +293,42 @@ mod tests {
         let wmf = vec![0xD7, 0xCD, 0xC6, 0x9A, 0, 0, 0, 0];
         let (_, width, height) = attached(THOUSANDTHS, wmf, (80_000, 20_550));
         assert_eq!((width, height), (points(80_000), points(20_550)));
+    }
+
+    #[test]
+    fn bullet_natural_size_reads_core_header_bmp_and_header_only_tiff() {
+        // 12-byte BITMAPCOREHEADER: 16x24 px at 96 dpi -> 12x18 pt.
+        let mut core_bmp = Vec::new();
+        core_bmp.extend_from_slice(b"BM");
+        core_bmp.extend_from_slice(&26_u32.to_le_bytes());
+        core_bmp.extend_from_slice(&0_u32.to_le_bytes());
+        core_bmp.extend_from_slice(&26_u32.to_le_bytes());
+        core_bmp.extend_from_slice(&12_u32.to_le_bytes());
+        core_bmp.extend_from_slice(&16_u16.to_le_bytes());
+        core_bmp.extend_from_slice(&24_u16.to_le_bytes());
+        core_bmp.extend_from_slice(&1_u16.to_le_bytes());
+        core_bmp.extend_from_slice(&24_u16.to_le_bytes());
+        let bmp_image = Image::new(core_bmp);
+        assert_eq!(
+            bullet_natural_size(&bmp_image),
+            Some((points(12_000), points(18_000)))
+        );
+
+        // Header-only classic TIFF (no strips/pixels, so full decode would fail): 32x16 px -> 24x12 pt.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II*\0");
+        tiff.extend_from_slice(&8_u32.to_le_bytes());
+        tiff.extend_from_slice(&2_u16.to_le_bytes());
+        for (tag, val) in [(256_u16, 32_u32), (257, 16)] {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&4_u16.to_le_bytes());
+            tiff.extend_from_slice(&1_u32.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        let tiff_image = Image::new(tiff);
+        assert_eq!(
+            bullet_natural_size(&tiff_image),
+            Some((points(24_000), points(12_000)))
+        );
     }
 }

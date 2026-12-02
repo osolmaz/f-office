@@ -122,7 +122,7 @@ fn draws_a_dashed_line_whole_where_its_dashes_would_pass_the_limit_of_its_page()
     assert!(
         reached
             .iter()
-            .all(|(limit, _)| *limit == Limit::TableDashes)
+            .all(|(limit, _)| *limit == Limit::DashedItems)
     );
     // The same table of an ordinary width keeps its dashes, without the warning.
     let body = table(&borders, &[2880], &[("", &[&p("a")])]) + &p("c");

@@ -480,10 +480,10 @@ fn keeps_each_wmf_record_of_the_mapping_and_leaves_out_the_clips_and_a_scale_by_
         // A scale of the viewport by 2/0 down, and of the window by 3/0 across.
         wmf_record(0x0412, &[0, 2, 1, 1]),
         wmf_record(0x0410, &[1, 1, 0, 3]),
-        // A box cut out of the clip, a move of the clip and a clip region.
+        // A box cut out of the clip, a move of the clip and a non-zero clip region handle.
         wmf_record(0x0415, &[30, 30, 20, 20]),
         wmf_record(0x0220, &[1, 1]),
-        wmf_record(0x012C, &[0]),
+        wmf_record(0x012C, &[1]),
     ];
     let plain = play_wmf(&wmf(std::slice::from_ref(&rectangle)), frame()).unwrap();
     let records: Vec<Vec<u8>> = left_out.iter().cloned().chain([rectangle]).collect();
@@ -499,6 +499,30 @@ fn keeps_each_wmf_record_of_the_mapping_and_leaves_out_the_clips_and_a_scale_by_
         ]
     );
     assert_eq!(played.value, plain.value);
+}
+
+#[test]
+fn wmf_select_clip_region_zero_resets_clip_and_respects_save_dc() {
+    let rect_a = wmf_record(0x041B, &[60, 80, 10, 20]);
+    let rect_b = wmf_record(0x041B, &[90, 90, 50, 50]);
+    // Create a region at slot 0, set a clip, reset with handle 0 inside SaveDC, then restore.
+    let records = [
+        wmf_record(0x06FF, &[0, 6, 0, 0, 12, 0, 0, 0, 0, 0, 0]),
+        wmf_record(0x0416, &[50, 50, 0, 0]), // IntersectClipRect
+        wmf_record(0x001E, &[]),             // SaveDC
+        wmf_record(0x012C, &[0]), // SelectClipRegion(0): clears clip even with slot 0 occupied
+        rect_a.clone(),
+        wmf_record(0x0127, &[-1]), // RestoreDC(-1): restores IntersectClipRect
+        rect_b.clone(),
+    ];
+    let played = play_wmf(&wmf(&records), frame()).unwrap();
+    assert_eq!(warnings(&played), []);
+    let clipped: Vec<bool> = played
+        .value
+        .iter()
+        .map(|d| matches!(d, crate::Drawing::Clipped(_)))
+        .collect();
+    assert_eq!(clipped, [false, false, true], "{:?}", played.value);
 }
 
 #[test]

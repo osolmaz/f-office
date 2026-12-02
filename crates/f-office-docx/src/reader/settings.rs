@@ -15,7 +15,8 @@ use f_office_xml::{Document, NodeId};
 use crate::body::{BufferOnly, NoteId, ParagraphIds, Section, Updates};
 use crate::chart::{
     AutomaticTitle, BarColorMode, BarStacking, CategoryCrossing, ChartGroup, Columns, Crossing,
-    Decimal, LabelFormat, LabelPlace, LineLook, PieExplosion, PlotRule,
+    Decimal, LabelFormat, LabelPlace, LineLook, MissingFlags, PieExplosion, PlotRule,
+    PointLabelDefaults,
 };
 use crate::configuration::NumberSeparators;
 use crate::numbering::{Form, Format};
@@ -24,19 +25,20 @@ use crate::params::{
     UNNUMBERED_LEVEL_OCTETS, VML_PICTURE_SCALE_STEPS, VML_ROOM_PIXELS_PER_INCH,
 };
 use crate::picture::Shape;
+use crate::properties::SavingApplication;
 use crate::props::{Gap, LineSpacing, LineStyle, ListLevel, ParaProps};
 use crate::quirks::{
     ArtPageBorders, AutomaticHyphenation, BodyFieldResults, BuiltInList, ChartAutomaticTitle,
     ChartAxisCrossings, ChartAxisTitles, ChartBarVaryColors, ChartBlankPoints, ChartColumns3D,
     ChartComboCharts, ChartDeletedAxis, ChartDoughnuts, ChartHorizontalBars, ChartLabelFormats,
-    ChartLineStrokes, ChartLowLabels, ChartMarkerLooks, ChartPieExplosion, ChartPies, ChartPies3D,
-    ChartPlotArea, ChartScatter, ChartSmoothLines, ChartStackedBars, ChartStyleLook,
-    ChartTitlePlaceholder, ChartTitleText, CommentBuffer, ContinuousSectionEnd, FieldBuffer,
-    FourComponentInks, HeaderFieldResults, InlineVmlSize, InsertionRevision, LargeGapBorders,
-    LinkedStyles, ListLevelReading, Markup, NumberForms, OwnSeparatorSpacing, PageWithoutSection,
-    ParagraphStyleReference, PictureAspect, PictureTurns, Quirks, RepeatedNoteId,
-    SavedDateWithoutPicture, TemplateFonts, TocLinkStyle, VmlPictureRoom, VmlPreviewRoom,
-    VmlTextPath,
+    ChartLabelKeys, ChartLineStrokes, ChartLowLabels, ChartMarkerLooks, ChartMissingFlags,
+    ChartPieExplosion, ChartPies, ChartPies3D, ChartPlotArea, ChartPointLabels, ChartScatter,
+    ChartSmoothLines, ChartStackedBars, ChartStyleLook, ChartTitlePlaceholder, ChartTitleText,
+    CommentBuffer, ContinuousSectionEnd, FieldBuffer, FourComponentInks, HeaderFieldResults,
+    InlineVmlSize, InsertionRevision, LargeGapBorders, LinkedStyles, ListLevelReading, Markup,
+    NumberForms, OwnSeparatorSpacing, PageWithoutSection, ParagraphStyleReference, PictureAspect,
+    PictureTurns, Quirks, RepeatedNoteId, SavedDateWithoutPicture, TemplateFonts, TocLinkStyle,
+    VmlPictureRoom, VmlPreviewRoom, VmlTextPath,
 };
 use crate::reader::PartReader;
 use crate::styles::{Styles, TemplateStyles, Theme};
@@ -260,6 +262,23 @@ impl ReaderSettings {
     /// Which charts the target draws, and the rule that places each one's plot area.
     pub(crate) const fn plot_rules(self) -> PlotRules {
         self.plot_rules
+    }
+
+    /// These settings for a document that `saving_application` saved, whose chart parts read a
+    /// missing flag as [`PlotRules::missing_flags`] says.
+    pub(crate) const fn with_saving_application(
+        self,
+        saving_application: SavingApplication,
+    ) -> Self {
+        Self {
+            plot_rules: self.plot_rules.with_saving_application(saving_application),
+            ..self
+        }
+    }
+
+    /// How the document's chart parts read a chart flag that they do not write.
+    pub(crate) const fn missing_chart_flags(self) -> MissingFlags {
+        self.plot_rules.missing_flags()
     }
 
     /// These settings with the decimal and group separators of the machine's numbers,
@@ -578,6 +597,12 @@ pub(crate) struct PlotRules {
     blank_points: ChartBlankPoints,
     stacked_bars: ChartStackedBars,
     pie_explosion: ChartPieExplosion,
+    point_labels: ChartPointLabels,
+    label_keys: ChartLabelKeys,
+    missing_flags: ChartMissingFlags,
+    /// The application that saved the document, which the quirk `ChartMissingFlags` reads;
+    /// [`SavingApplication::Other`] until the reading names the document's.
+    saving_application: SavingApplication,
     bar_vary_colors: ChartBarVaryColors,
     doughnuts: ChartDoughnuts,
     combo_charts: ChartComboCharts,
@@ -611,6 +636,10 @@ impl PlotRules {
             blank_points: quirks.chart_blank_points,
             stacked_bars: quirks.chart_stacked_bars,
             pie_explosion: quirks.chart_pie_explosion,
+            point_labels: quirks.chart_point_labels,
+            label_keys: quirks.chart_label_keys,
+            missing_flags: quirks.chart_missing_flags,
+            saving_application: SavingApplication::Other,
             bar_vary_colors: quirks.chart_bar_vary_colors,
             doughnuts: quirks.chart_doughnuts,
             combo_charts: quirks.chart_combo_charts,
@@ -644,6 +673,10 @@ impl PlotRules {
             blank_points: ChartBlankPoints::Unknown,
             stacked_bars: ChartStackedBars::Unknown,
             pie_explosion: ChartPieExplosion::Unknown,
+            point_labels: ChartPointLabels::Unknown,
+            label_keys: ChartLabelKeys::Unknown,
+            missing_flags: ChartMissingFlags::Unknown,
+            saving_application: SavingApplication::Other,
             bar_vary_colors: ChartBarVaryColors::Unknown,
             doughnuts: ChartDoughnuts::Unknown,
             combo_charts: ChartComboCharts::Unknown,
@@ -821,6 +854,100 @@ impl PlotRules {
                 None => Err(ChartReason::NotClustered),
             },
         }
+    }
+
+    /// These rules with the quirk `ChartPointLabels` at `point_labels`, as the tests choose it.
+    #[cfg(test)]
+    pub(crate) const fn with_point_labels(self, point_labels: ChartPointLabels) -> Self {
+        Self {
+            point_labels,
+            ..self
+        }
+    }
+
+    /// What a point label takes where it writes no separator or no number format of its own:
+    /// its labels' separator, and else their default where the target joins its parts so, else
+    /// ", "; and its labels' format for its percent where the target writes it so, else a whole
+    /// percent.
+    pub(crate) const fn point_label_defaults(self) -> PointLabelDefaults {
+        match self.point_labels {
+            ChartPointLabels::Unknown => PointLabelDefaults {
+                separator: Some(", "),
+                labels_format: false,
+            },
+            // quirk: ChartPointLabels::FromLabels (src/quirks.rs)
+            ChartPointLabels::FromLabels => PointLabelDefaults {
+                separator: None,
+                labels_format: true,
+            },
+        }
+    }
+
+    /// Whether the labels that show the legend key are drawn, where their series' kind draws
+    /// square keys (`square_keys`: a bar or column series, a pie or a doughnut): under
+    /// `ChartLabelKeys::Squares`, those, and under `Unknown` none, so that every label of their
+    /// series is left out.
+    pub(crate) const fn draws_label_keys(self, square_keys: bool) -> bool {
+        match self.label_keys {
+            ChartLabelKeys::Unknown => false,
+            // quirk: ChartLabelKeys::Squares (src/quirks.rs)
+            ChartLabelKeys::Squares => square_keys,
+        }
+    }
+
+    /// Whether a data label, a series' labels or a point's own label, that shows a part that
+    /// its chart does not have is drawn without that part: the bubble size
+    /// (`c:showBubbleSize`), which no drawn chart has, and the percent (`c:showPercent`) outside
+    /// a pie or a doughnut. Under `ChartLabelKeys::Squares` it is; under `Unknown` the series'
+    /// labels are left out.
+    pub(crate) const fn draws_without_absent_parts(self) -> bool {
+        match self.label_keys {
+            ChartLabelKeys::Unknown => false,
+            // quirk: ChartLabelKeys::Squares (src/quirks.rs)
+            ChartLabelKeys::Squares => true,
+        }
+    }
+
+    /// How the document's chart parts read a chart flag that they do not write: under
+    /// `ChartMissingFlags::BySavingApplication`, as off in a document that Word 2007 or an
+    /// earlier Word saved and as on in every other, and under `Unknown` as F-Office read it
+    /// before, which each flag's reader keeps.
+    pub(crate) const fn missing_flags(self) -> MissingFlags {
+        match self.missing_flags {
+            ChartMissingFlags::Unknown => MissingFlags::Unknown,
+            // quirk: ChartMissingFlags::BySavingApplication (src/quirks.rs)
+            ChartMissingFlags::BySavingApplication => match self.saving_application {
+                SavingApplication::EarlyWord => MissingFlags::Off,
+                SavingApplication::Other => MissingFlags::On,
+            },
+        }
+    }
+
+    /// These rules for a document that `saving_application` saved.
+    pub(crate) const fn with_saving_application(
+        self,
+        saving_application: SavingApplication,
+    ) -> Self {
+        Self {
+            saving_application,
+            ..self
+        }
+    }
+
+    /// These rules with the quirk `ChartMissingFlags` at `missing_flags`, as the tests choose
+    /// it.
+    #[cfg(test)]
+    pub(crate) const fn with_missing_flags(self, missing_flags: ChartMissingFlags) -> Self {
+        Self {
+            missing_flags,
+            ..self
+        }
+    }
+
+    /// These rules with the quirk `ChartLabelKeys` at `label_keys`, as the tests choose it.
+    #[cfg(test)]
+    pub(crate) const fn with_label_keys(self, label_keys: ChartLabelKeys) -> Self {
+        Self { label_keys, ..self }
     }
 
     /// These rules with the quirk `ChartPieExplosion` at `pie_explosion`, as the tests choose it.

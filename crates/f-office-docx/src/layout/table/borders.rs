@@ -7,10 +7,10 @@ use f_office_units::{Edges, Length};
 
 use super::{Gaps, Shape, Sides, Slot, TopPart, width};
 use crate::grid::{Device, Rounding};
+use crate::layout::dashes::{Direction, along, drawn_piece, span};
 use crate::layout::line::height::{BoxTop, SpaceBefore, row_line_dot};
 use crate::layout::page_items::PageItems;
 use crate::layout::{Layout, decisions};
-use crate::params::MAX_DASHED_PAGE_ITEMS;
 use crate::props::{Border, DashStyle};
 
 /// Where the table's own outline ends below a row of a table with cell spacing.
@@ -423,13 +423,9 @@ impl Layout<'_> {
         )
     }
 
-    /// Draws the own box of a cell in a table with cell spacing, for a row from `top` with its
-    /// cells' content down to `bottom`. The lines lie inside the box, the bottom line below
-    /// `bottom`, and each edge of the box goes to the device grid toward the inside of the box.
-    /// Where the spacing is zero and the target places such lines by their inner edges
-    /// ([`decisions::cell_box_inner_edges`]), each single line goes where [`inner_edges`] puts
-    /// it, and the box runs from the outer edge of one line to that of the other.
-    fn cell_box(&mut self, slot: &Slot, gaps: Gaps, (top, bottom): (Length, Length)) {
+    /// Computes the outer and right/bottom-inner box coordinates for a cell in a table with cell
+    /// spacing (`slot.gaps = Some(gaps)`).
+    fn cell_box_place(&self, slot: &Slot, gaps: Gaps, (top, bottom): (Length, Length)) -> BoxPlace {
         let b = &slot.borders;
         let device = self.device;
         let inward = |v: Length, up: bool| {
@@ -458,6 +454,54 @@ impl Layout<'_> {
                 (gaps.top, gaps.closing),
             ));
         }
+        place
+    }
+
+    /// The inner rectangle of a spaced cell's own box (inside its borders, or at its top text
+    /// area when it has a top margin), used to clip pictures in tables with `w:tblCellSpacing`.
+    pub(super) fn cell_box_inner(
+        &self,
+        slot: &Slot,
+        gaps: Gaps,
+        (top, inner, bottom): (Length, Length, Length),
+    ) -> f_office_units::Edges<Length> {
+        let b = &slot.borders;
+        let device = self.device;
+        let place = self.cell_box_place(slot, gaps, (top, bottom));
+        let inner_after = |border: Option<Border>, start: Length| {
+            border
+                .and_then(|border| {
+                    border
+                        .lines()
+                        .into_iter()
+                        .map(|(offset, thick)| {
+                            device.snap(start + offset) + device.table_line_thickness(thick)
+                        })
+                        .max()
+                })
+                .unwrap_or(start)
+        };
+        let top_edge = if slot.margins.top > Length::ZERO {
+            inner + slot.margins.top
+        } else {
+            inner_after(b.top, place.top)
+        };
+        f_office_units::Edges {
+            left: inner_after(b.left, place.left),
+            top: top_edge,
+            right: place.right_line,
+            bottom: place.bottom_line,
+        }
+    }
+
+    /// Draws the own box of a cell in a table with cell spacing, for a row from `top` with its
+    /// cells' content down to `bottom`. The lines lie inside the box, the bottom line below
+    /// `bottom`, and each edge of the box goes to the device grid toward the inside of the box.
+    /// Where the spacing is zero and the target places such lines by their inner edges
+    /// ([`decisions::cell_box_inner_edges`]), each single line goes where [`inner_edges`] puts
+    /// it, and the box runs from the outer edge of one line to that of the other.
+    fn cell_box(&mut self, slot: &Slot, gaps: Gaps, (top, bottom): (Length, Length)) {
+        let b = &slot.borders;
         let BoxPlace {
             left,
             right,
@@ -465,7 +509,7 @@ impl Layout<'_> {
             bottom,
             right_line,
             bottom_line,
-        } = place;
+        } = self.cell_box_place(slot, gaps, (top, bottom));
         for (border, y) in [(b.top, top), (b.bottom, bottom_line)] {
             if let Some(border) = border {
                 self.border_rect(
@@ -774,12 +818,12 @@ impl Layout<'_> {
     /// and each junction is a square of its own, drawn once for every line that ends there and
     /// at least once. Two vertical lines that lie on each other are one line
     /// ([`drawn_once`]). A piece of a line that is to be drawn with dashes is drawn as its
-    /// dashes from its left or top end ([`dashes`]); a square is drawn whole. `above` holds the
-    /// left edge and bottom of the vertical lines of the row above, which run on into this
+    /// dashes from its left or top end ([`drawn_piece`]); a square is drawn whole. `above` holds
+    /// the left edge and bottom of the vertical lines of the row above, which run on into this
     /// row. Gives the same for this row. A piece whose dashes would take the page beyond
-    /// [`MAX_DASHED_PAGE_ITEMS`] items is drawn whole, with the warning `limit-reached` for the
-    /// table's part `part`, and so are all lines of a row whose edges a length does not reach
-    /// ([`drawn_lines`]).
+    /// [`MAX_DASHED_PAGE_ITEMS`](crate::params::MAX_DASHED_PAGE_ITEMS) items is drawn whole,
+    /// with the warning `limit-reached` for the table's part `part`, and so are all lines of a
+    /// row whose edges a length does not reach ([`drawn_lines`]).
     pub(super) fn split_at_junctions(
         &mut self,
         from: usize,
@@ -837,7 +881,7 @@ impl Layout<'_> {
         if whole {
             self.output.warnings.push(crate::Warning::LimitReached {
                 part: part.clone(),
-                limit: crate::warnings::Limit::TableDashes,
+                limit: crate::warnings::Limit::DashedItems,
             });
         }
         for square in &squares {
@@ -1108,25 +1152,6 @@ struct Junction {
     edges: Edges<Length>,
     color: Rgb,
     count: usize,
-}
-
-/// The way that a line of a table runs: across the page, as a horizontal line does, or down
-/// it, as a vertical line does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Direction {
-    Across,
-    Down,
-}
-
-impl Direction {
-    /// The way that the line with the edges `b` runs: across when it is wider than high.
-    fn of(b: Edges<Length>) -> Self {
-        if b.width() > b.height() {
-            Self::Across
-        } else {
-            Self::Down
-        }
-    }
 }
 
 /// The lines across and the lines down of `lines`, the rectangles of the items from `from` on
@@ -1414,104 +1439,6 @@ fn cut(b: Edges<Length>, squares: &SquareOrder, direction: Direction) -> Vec<Edg
         .into_iter()
         .map(|span| along(b, span, direction))
         .collect()
-}
-
-/// The start and the end of the box `b` in `direction`: its left and right edges across, its
-/// top and bottom down.
-fn span(b: Edges<Length>, direction: Direction) -> (Length, Length) {
-    match direction {
-        Direction::Across => (b.left, b.right),
-        Direction::Down => (b.top, b.bottom),
-    }
-}
-
-/// The part of the line `b` that runs in `direction` from `a` to `z` along its length.
-fn along(b: Edges<Length>, (a, z): (Length, Length), direction: Direction) -> Edges<Length> {
-    match direction {
-        Direction::Across => Edges {
-            left: a,
-            right: z,
-            ..b
-        },
-        Direction::Down => Edges {
-            top: a,
-            bottom: z,
-            ..b
-        },
-    }
-}
-
-/// The rectangles that draw the piece `b` of a line of the dash style `dash` that runs in
-/// `direction`, on a page whose body holds `held` items before them: the piece's dashes, or the
-/// piece whole when it has no dash style or when its dashes would take the page beyond
-/// [`MAX_DASHED_PAGE_ITEMS`] items. Says whether the limit made the piece whole.
-fn drawn_piece(
-    b: Edges<Length>,
-    dash: Option<DashStyle>,
-    direction: Direction,
-    held: usize,
-) -> (Vec<Edges<Length>>, bool) {
-    match dash {
-        Some(dash)
-            if held.saturating_add(dash_count(b, dash, direction)) <= MAX_DASHED_PAGE_ITEMS =>
-        {
-            (dashes(b, dash, direction), false)
-        }
-        Some(_) => (vec![b], true),
-        None => (vec![b], false),
-    }
-}
-
-/// The start and the end of the piece `b` along its line, which runs in `direction`, and the
-/// line's width across it.
-fn along_and_across(b: Edges<Length>, direction: Direction) -> (Length, Length, Length) {
-    let (start, end) = span(b, direction);
-    let width = match direction {
-        Direction::Across => b.height(),
-        Direction::Down => b.width(),
-    };
-    (start, end, width)
-}
-
-/// At least as many dashes as [`dashes`] gives the piece `b` of a line of the dash style
-/// `dash`: the dashes of each repeat of the style's pattern that the piece reaches into.
-fn dash_count(b: Edges<Length>, dash: DashStyle, direction: Direction) -> usize {
-    let (start, end, width) = along_and_across(b, direction);
-    let pattern = dash.pattern();
-    let widths: i64 = pattern.iter().sum();
-    let repeat = width.units().saturating_mul(widths);
-    if repeat <= 0 {
-        return 1;
-    }
-    let repeats = (end - start).units().max(0) / repeat + 1;
-    usize::try_from(repeats)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(pattern.len().div_ceil(2))
-}
-
-/// The dashes of the piece `b` of a line of the dash style `dash`: from a dash at the piece's
-/// left end, or its top end for a piece that runs down, each dash and each gap the number of
-/// the line's widths across that the style's pattern gives, and the last dash cut at the
-/// piece's end. A piece without a width is drawn whole.
-fn dashes(b: Edges<Length>, dash: DashStyle, direction: Direction) -> Vec<Edges<Length>> {
-    let (start, end, width) = along_and_across(b, direction);
-    if width <= Length::ZERO {
-        return vec![b];
-    }
-    let mut out = Vec::new();
-    let mut at = start;
-    // The pattern alternates a dash and a gap, from a dash.
-    for (index, widths) in dash.pattern().iter().cycle().enumerate() {
-        if at >= end {
-            break;
-        }
-        let next = at + width * *widths;
-        if index % 2 == 0 {
-            out.push(along(b, (at, next.min(end)), direction));
-        }
-        at = next;
-    }
-    out
 }
 
 /// Where the lines of a cell's own box lie: the box's outer edges, and the left edge of its

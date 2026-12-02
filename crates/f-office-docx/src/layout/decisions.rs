@@ -2,12 +2,16 @@
 //! and the resolved quirks, and gives the whole answer, so that the rest of the layout reads no
 //! quirk.
 
+use f_office_drawingml::color::on_white;
+use f_office_drawingml::shape::CompoundLine;
+use f_office_drawingml::theme::ShapeTheme;
+use f_office_paint::Rgb;
 use f_office_units::{Edges, Length};
 
 use std::borrow::Cow;
 
 use crate::body::{Content, Run};
-use crate::chart::{Columns, PlotRule};
+use crate::chart::{Columns, LineJoin, PlotRule, SliceOutline};
 use crate::dates::{DateTime, PROPERTY_DATE_PICTURE};
 use crate::grid::{Device, LineRounding, Rounding, in_fixed_points};
 use crate::lines::{EndSpaceFit, LeadingBreaks, LineBreaking, Piece};
@@ -21,29 +25,34 @@ use crate::quirks::StoryMarginArea;
 use super::output::BodyArea;
 use crate::quirks::CellBoxLines;
 use crate::quirks::InlinePictureClip;
+use crate::quirks::MarkShrinkBefore15;
+use crate::quirks::OverfullLineSide;
 use crate::quirks::{
     AlignedTabOverrun, AlignmentWithNotes, AutofitGrid, AutomaticHyphenation, BookmarkText,
     BorderDashes, BorderWidthUnit, CarriedMergeMove, CellBreak, CellClip, CellDrawingBounds,
     CellEndListSpace, CellFillRows, CellFillSides, CellFrames, CellTextRoom, CellTopBand,
-    CenteredLine, CenteredMultiple, ChartAxisOrder, ChartAxisRoom, ChartDataLabels, ChartLineClip,
+    CenteredLine, CenteredMultiple, ChartAxisOrder, ChartAxisRoom, ChartDataLabels,
+    ChartDisplayUnits, ChartLabelWrap, ChartLineClip, ChartSliceOutline, ChartUnitLabel,
     CheckBoxSide, ColumnEdgeHalves, ComputedFieldDecorations, ComputedFieldFormat, ControlObjects,
     EastAsianUnderline, EdgeShares, ExactRowMargin, FaceRoomSpacing, FixedAutoSpacing,
     FloatingTableBreaks, FloatingTableLeft, FloatingTableTop, GrownDelimiters, HyperlinkObjects,
     LabelAloneRise, LaterPartWidows, LeaderEnds, LeaderSteps, LeadingPageBreak, LeftStopPastEnd,
     ListLabelDescent, MarkFace, MergedCellFill, MergedCellLines, MergedTopRoom, MetafileTopAscent,
     MixedRunNumbers, NestedRowMinimum, NoBreakSpaceShare, NoteReferenceBreak, ObjectAscent,
-    ObjectLineMultiple, PageBorderCorners, PageBorderGaps, PagePartJunctions, PictureLinePlace,
-    PictureShadows, Quirks, RaisedRunSpacing, RemovedTextObjects, RowBelowHeaders, RowEndBorders,
-    RowLineRoom, ScaledSteps, ShapeShadows, SoftBreakLine, SpacedColumns, SpacedTableBreaks,
-    SplitMergeAlign, SplitRowFills, StretchedSpaceShare, StyleRegionBorders, TurnedLineRoom,
-    TurnedPicture, UnderlinedObjectRoom, VmlObjectSize, WrapEdgeDot, ZeroRevision,
+    ObjectLineMultiple, PageBorderCorners, PageBorderGaps, PagePartJunctions,
+    ParagraphBorderDashes, ParagraphPartFrames, PictureLinePlace, PictureShadows, Quirks,
+    RaisedRunSpacing, RemovedTextObjects, RowBelowHeaders, RowEndBorders, RowLineRoom, ScaledSteps,
+    ShapeShadows, SoftBreakLine, SpacedColumns, SpacedTableBreaks, SplitMergeAlign, SplitRowFills,
+    StretchedSpaceShare, StyleRegionBorders, TurnedLineRoom, TurnedPicture, UnderlinedObjectRoom,
+    VmlObjectSize, VmlPictureRoom, WrapEdgeDot, ZeroRevision,
 };
 use crate::quirks::{
-    BandHeight, BetweenBorders, BlockedLines, BorderSides, BottomBorderSpaceAfter, BoxLastLine,
-    BoxOutlineLeft, BoxTextTop, ColumnSeparator, ColumnTopSpace, ColumnWidths,
+    BandHeight, BetweenBorders, BlockedLines, BorderSides, BottomBorderSpaceAfter, BoxCorners,
+    BoxLastLine, BoxOutlineLeft, BoxTextTop, ColumnSeparator, ColumnTopSpace, ColumnWidths,
     ContinuousSectionEnd, DeletedTableTop, FootBorderRoom, FrameFittedWidth, FrameLeft, FromLine,
-    HiddenHeaderFooterEnd, HiddenMarkBorders, KashidaJustification, LastPageBalance, LineWrapBand,
-    MultipleBottomBorder, MultipleTopBorder, PageBreakBeforeSpace, PolygonWrap, RestartSide,
+    HiddenHeaderFooterEnd, HiddenMarkBorders, KashidaJustification, LastPageBalance,
+    LeadingBreakBorders, LineWrapBand, LonePageBreakBorders, MovedBoxTop, MultipleBottomBorder,
+    MultipleTopBorder, PageBreakBeforeSpace, PageBreakEnd, PolygonPlace, PolygonWrap, RestartSide,
     RightToLeftEdge, RightToLeftEndSpace, RightToLeftSectionColumns, SeenKashidas,
     SeparatorSpaceAfter, SmartArtLowSpacing, StepEnd, StyleRefNoBreakSpace, StyleRefTrailingSpaces,
     TextBoxClip, TextBoxColumns, TurnedAcrossDots, UnsetCellMargins, VmlBoxOutline, WidowForecast,
@@ -394,6 +403,19 @@ pub(in crate::layout) fn raised_room_once<T>(quirks: &Quirks, room: T) -> Option
     }
 }
 
+/// Whether a line of every alignment shrinks its punctuation marks under `compressPunctuation`,
+/// by at most half an em in all, in a document of the compatibility mode whose `rules` are given:
+/// before mode 15 under `MarkShrinkBefore15::EveryLine`, and never from mode 15, where only a
+/// justified line shrinks them.
+pub(in crate::layout) fn shrinks_marks_of_every_line(quirks: &Quirks, rules: ModeRules) -> bool {
+    rules.trims_trailing_closing_punctuation()
+        // quirk: MarkShrinkBefore15::EveryLine (src/quirks.rs)
+        && match quirks.mark_shrink_before_15 {
+            MarkShrinkBefore15::JustifiedLines => false,
+            MarkShrinkBefore15::EveryLine => true,
+        }
+}
+
 /// What the target's line breaking does with tabs and footnote references, in a document of the
 /// compatibility mode whose `rules` are given: the text after an aligned tab that would end past
 /// its limit ends there (`AlignedTabOverrun::EndsAtAreaEnd`), a footnote reference's mark is
@@ -716,6 +738,18 @@ pub(in crate::layout) fn followed_soft_break_lines(
     }
 }
 
+/// How far an overfull line of a right-to-left paragraph moves across its room from the room's
+/// left edge, when its spaces take none of its free space `free` (below zero): not at all
+/// (`OverfullLineSide::LeftEdge`), or by `free`, so that it ends at the room's right edge
+/// (`OverfullLineSide::StartSide`).
+pub(in crate::layout) fn overfull_right_to_left_offset(quirks: &Quirks, free: Length) -> Length {
+    match quirks.overfull_line_side {
+        OverfullLineSide::LeftEdge => Length::ZERO,
+        // quirk: OverfullLineSide::StartSide (src/quirks.rs)
+        OverfullLineSide::StartSide => free,
+    }
+}
+
 /// The VML rectangle `shape` with an anchor lock, on a target where such a rectangle takes the
 /// room of its outline on its line (`VmlObjectSize::TakesAnchorStrokeRoom`, and
 /// `TakesStrokeRoom`, under which every outlined shape does). `None` where it takes the room of
@@ -788,7 +822,7 @@ pub(in crate::layout) fn outline_stroke_room<T>(quirks: &Quirks, shape: T) -> Op
 /// field's code run where the target says so (`ComputedFieldFormat::CodeRun`), and a page number
 /// or page count drops its underline, strikethrough and highlight where it says so
 /// (`ComputedFieldDecorations::Dropped`).
-pub(in crate::layout) fn run_format<'r>(
+pub(crate) fn run_format<'r>(
     quirks: &Quirks,
     run: &'r Run,
 ) -> (Option<&'r str>, Cow<'r, RunProps>) {
@@ -1215,6 +1249,29 @@ pub(in crate::layout) fn white_page_border_gaps(quirks: &Quirks) -> bool {
     }
 }
 
+/// The dashes `dash` of a paragraph border's line, which the target draws where it draws the
+/// lines of a dash style as their dashes, a side line in its pieces at the box's corners
+/// (`ParagraphBorderDashes::BoxPieces`). `None` where it draws them solid.
+pub(in crate::layout) fn paragraph_dash<T>(quirks: &Quirks, dash: Option<T>) -> Option<T> {
+    match quirks.paragraph_border_dashes {
+        ParagraphBorderDashes::DrawsSolid => None,
+        // quirk: ParagraphBorderDashes::BoxPieces (src/quirks.rs)
+        ParagraphBorderDashes::BoxPieces => dash,
+    }
+}
+
+/// The frame that `frame` makes of a paragraph whose side lines and shading the target draws on
+/// each part of it that a page or a column holds, a part before the last from its top down to
+/// the bottom of its last line of text (`ParagraphPartFrames::EachPart`). `None` where it draws
+/// them on the paragraph's last part only.
+pub(in crate::layout) fn part_frame<T>(quirks: &Quirks, frame: impl FnOnce() -> T) -> Option<T> {
+    match quirks.paragraph_part_frames {
+        ParagraphPartFrames::LastPart => None,
+        // quirk: ParagraphPartFrames::EachPart (src/quirks.rs)
+        ParagraphPartFrames::EachPart => Some(frame()),
+    }
+}
+
 /// The dashes `dash` of a table's border line, which the target draws where it draws the lines
 /// of a dash style as their dashes (`BorderDashes::DashesCellPieces`). `None` where it draws
 /// them solid.
@@ -1292,6 +1349,16 @@ pub(in crate::layout) fn inline_picture_cut<T>(
         InlinePictureClip::Unknown => None,
         // quirk: InlinePictureClip::LineBox (src/quirks.rs)
         InlinePictureClip::LineBox => cut(),
+    }
+}
+
+/// Half-dot (`+0.06 pt` at 600 DPI) offset added to legacy VML metafile (`Emf`/`Wmf`) form
+/// placements under `VmlPictureRoom::NaturalScale`, else zero.
+pub(in crate::layout) fn vml_metafile_shift(quirks: &Quirks, half_dot: Length) -> Length {
+    match quirks.vml_picture_room {
+        VmlPictureRoom::AsWritten => Length::ZERO,
+        // quirk: VmlPictureRoom::NaturalScale (src/quirks.rs)
+        VmlPictureRoom::NaturalScale => half_dot,
     }
 }
 
@@ -1382,6 +1449,127 @@ pub(in crate::layout) fn chart_axis_room<T>(
         // quirk: ChartAxisRoom::LabelLines (src/quirks.rs)
         ChartAxisRoom::LabelLines => roomed(fitted),
     }
+}
+
+/// How a target strokes the outline `outline` of a pie's slice, whose line resolves against
+/// `theme`: under `ChartSliceOutline::RoundJoins`, a single line of one solid color, with no
+/// dash, a width above 0 and a round join or none, is stroked in its color, mixed with white by
+/// its opacity, at its width with round joins; every other outline is left out, and so is every
+/// outline under `Unknown`. A slice without an outline has no stroke.
+pub(in crate::layout) fn slice_stroke(
+    quirks: &Quirks,
+    outline: Option<&SliceOutline>,
+    theme: &ShapeTheme,
+) -> SliceStroke {
+    let Some(outline) = outline else {
+        return SliceStroke::None;
+    };
+    match quirks.chart_slice_outline {
+        ChartSliceOutline::Unknown => SliceStroke::LeftOut,
+        // quirk: ChartSliceOutline::RoundJoins (src/quirks.rs)
+        ChartSliceOutline::RoundJoins => {
+            let round = matches!(outline.join, LineJoin::Unwritten | LineJoin::Round);
+            let single = outline.look.compound == CompoundLine::Single;
+            match outline.look.line(theme) {
+                Some((rgb, alpha, width))
+                    if round
+                        && single
+                        && outline.solid_fill
+                        && !outline.dashed
+                        && width > Length::ZERO =>
+                {
+                    SliceStroke::Round {
+                        color: on_white(rgb, alpha),
+                        width,
+                    }
+                }
+                _ => SliceStroke::LeftOut,
+            }
+        }
+    }
+}
+
+/// How a pie's slice is outlined ([`slice_stroke`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layout) enum SliceStroke {
+    /// The slice has no outline.
+    None,
+    /// Stroked along the slice's edge in `color`, `width` wide, with round joins.
+    Round {
+        /// The line's color.
+        color: Rgb,
+        /// The line's width.
+        width: Length,
+    },
+    /// The slice has an outline that the target does not draw.
+    LeftOut,
+}
+
+/// The values that the chart `chart` shows: under `ChartDisplayUnits::Divided`, a chart whose
+/// value axis writes display units shows the values of each series divided by the unit of the
+/// axis that it stands on ([`Columns::in_display_units`]); under `Unknown`, and where a quotient
+/// leaves the range of a decimal, it shows its whole values, and the units are left out. A chart
+/// without display units shows its values.
+pub(in crate::layout) fn chart_units(quirks: &Quirks, chart: &Columns) -> ChartUnits {
+    if !chart.writes_display_units() {
+        return ChartUnits::Whole;
+    }
+    match quirks.chart_display_units {
+        ChartDisplayUnits::Unknown => ChartUnits::LeftOut,
+        // quirk: ChartDisplayUnits::Divided (src/quirks.rs)
+        ChartDisplayUnits::Divided => chart
+            .in_display_units()
+            .map_or(ChartUnits::LeftOut, |divided| {
+                ChartUnits::Divided(Box::new(divided))
+            }),
+    }
+}
+
+/// Whether the items of the chart `shown`, laid out in the display units of its value axes,
+/// hold the label of each unit that it shows: under `ChartUnitLabel::TopOfAxis`, the label of the
+/// value axis in a form that F-Office draws ([`Columns::unit_label`]) becomes the chart's value
+/// axis title, which stands at the top of the axis, on an automatic plot area of a chart without
+/// a value axis title and whose secondary axis shows no label
+/// ([`Columns::label_units_at_top`]); under `Unknown`, and in every other form, the labels are
+/// left out. A chart that shows no label holds every one.
+pub(in crate::layout) fn chart_unit_label(quirks: &Quirks, shown: &mut Columns) -> bool {
+    if !shown.shows_unit_label() {
+        return true;
+    }
+    match quirks.chart_unit_label {
+        ChartUnitLabel::Unknown => false,
+        // quirk: ChartUnitLabel::TopOfAxis (src/quirks.rs)
+        ChartUnitLabel::TopOfAxis => shown.label_units_at_top(),
+    }
+}
+
+/// The widest line of the text of a data label whose left and right insets together are `sides`,
+/// in a chart frame `frame_width` wide: under `ChartLabelWrap::FifthOfFrame`, a fifth
+/// ([`params::CHART_LABEL_WRAP_PARTS`]) of the frame's width less `sides`; under `Unknown`,
+/// none, and the label breaks only where its text holds a line break.
+pub(in crate::layout) fn chart_label_wrap(
+    quirks: &Quirks,
+    frame_width: Length,
+    sides: Length,
+) -> Option<Length> {
+    match quirks.chart_label_wrap {
+        ChartLabelWrap::Unknown => None,
+        // quirk: ChartLabelWrap::FifthOfFrame (src/quirks.rs)
+        ChartLabelWrap::FifthOfFrame => {
+            Some(frame_width.div_toward_zero(params::CHART_LABEL_WRAP_PARTS) - sides)
+        }
+    }
+}
+
+/// The values that a chart shows ([`chart_units`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::layout) enum ChartUnits {
+    /// Its values: the chart writes no display units.
+    Whole,
+    /// The same chart with its values in the display units of its value axes.
+    Divided(Box<Columns>),
+    /// Its whole values, although it writes display units, which the target does not draw.
+    LeftOut,
 }
 
 /// Whether a chart of lines or of scatter points paints the line of its axis across the bottom
@@ -1476,6 +1664,18 @@ pub(in crate::layout) fn line_wrap_band(
         LineWrapBand::WholeLine => height,
         // quirk: LineWrapBand::SingleLine (src/quirks.rs)
         LineWrapBand::SingleLine => single.min(height),
+    }
+}
+
+/// The grid in half-EMUs on which the drawing's width and height, cut toward zero, and the
+/// corners of a tight or through wrap's polygon, toward zero from their shares of them, lie: none
+/// where the corners lie at their exact shares, or the twip where the target puts them on whole
+/// twips (`PolygonPlace::TwipCorners`).
+pub(in crate::layout) const fn polygon_grid(quirks: &Quirks) -> Option<i64> {
+    match quirks.polygon_place {
+        PolygonPlace::Exact => None,
+        // quirk: PolygonPlace::TwipCorners (src/quirks.rs)
+        PolygonPlace::TwipCorners => Some(Length::UNITS_PER_TWIP),
     }
 }
 
@@ -1764,14 +1964,16 @@ pub(in crate::layout) struct AutoSpace {
 
 /// The space that `w:autoSpaceDE` or `w:autoSpaceDN` adds to the first glyph of an East Asian /
 /// Latin or East Asian / digit pair for a face of `size` and `metrics` under `quirks`, where
-/// `balanced` is whether `w:balanceSingleByteDoubleByteWidth` is set.
+/// `char_pitch` is the active `w:docGrid/@w:charSpace` pitch (zero when off-grid) and `balanced`
+/// is whether `w:balanceSingleByteDoubleByteWidth` is set.
 pub(in crate::layout) fn east_asian_auto_space(
     quirks: &Quirks,
     size: Length,
+    char_pitch: Length,
     metrics: &crate::FaceMetrics,
     balanced: bool,
 ) -> AutoSpace {
-    let quarter = size.div_toward_zero(crate::params::EAST_ASIAN_SPACING_PARTS);
+    let quarter = (size + char_pitch).div_toward_zero(crate::params::EAST_ASIAN_SPACING_PARTS);
     // quirk: EastAsianAutoSpace (src/quirks.rs)
     match quirks.east_asian_auto_space {
         crate::quirks::EastAsianAutoSpace::QuarterEm => AutoSpace {
@@ -1786,6 +1988,7 @@ pub(in crate::layout) fn east_asian_auto_space(
                     em,
                 ));
                 scaled.div_toward_zero(2)
+                    + char_pitch.div_toward_zero(crate::params::EAST_ASIAN_SPACING_PARTS)
             } else {
                 quarter
             };
@@ -1983,6 +2186,49 @@ pub(in crate::layout) fn foot_border_room(quirks: &Quirks, bottom: Option<Border
         (FootBorderRoom::Fits, Some(border)) => border.space + border.width,
         (FootBorderRoom::Fits, None) | (FootBorderRoom::Hangs, _) => Length::ZERO,
     }
+}
+
+/// Whether a paragraph whose last line ends with a page break closes on the page of the break,
+/// under that line (`PageBreakEnd::BreakPage`), so that the page that the break starts begins
+/// after the paragraph's end; else the break starts that page before the paragraph closes.
+pub(in crate::layout) fn ends_before_page_break(quirks: &Quirks) -> bool {
+    // quirk: PageBreakEnd::BreakPage (src/quirks.rs)
+    quirks.page_break_end == PageBreakEnd::BreakPage
+}
+
+/// Whether a paragraph that widow control or keep lines together moves whole to the next page
+/// takes its top border with it (`MovedBoxTop::WithParagraph`); else the border stays at the
+/// foot of the page that the paragraph leaves.
+pub(in crate::layout) fn top_moves_with_paragraph(quirks: &Quirks) -> bool {
+    // quirk: MovedBoxTop::WithParagraph (src/quirks.rs)
+    quirks.moved_box_top == MovedBoxTop::WithParagraph
+}
+
+/// Whether a paragraph of the body that holds a page break and nothing else draws none of its
+/// border lines, ends the border group of the paragraph before it and lets the paragraph after
+/// it go on with its group (`LonePageBreakBorders::Dropped`); else it draws its borders as any
+/// paragraph does.
+pub(in crate::layout) fn lone_page_break_drops_borders(quirks: &Quirks) -> bool {
+    // quirk: LonePageBreakBorders::Dropped (src/quirks.rs)
+    quirks.lone_page_break_borders == LonePageBreakBorders::Dropped
+}
+
+/// Whether a paragraph of the body whose first line holds a page break alone, and that goes on
+/// after it, starts its box on the next line and draws none of its border lines on the line of
+/// the break (`LeadingBreakBorders::AfterBreakLine`); else its box starts on the line of the
+/// break, as on any paragraph.
+pub(in crate::layout) fn box_after_leading_break(quirks: &Quirks) -> bool {
+    // quirk: LeadingBreakBorders::AfterBreakLine (src/quirks.rs)
+    quirks.leading_break_borders == LeadingBreakBorders::AfterBreakLine
+}
+
+/// Whether the target stacks the lines and gaps of a side of a paragraph's box out from its
+/// inner edge in whole dots and joins its sides with its top and bottom lines at the corners as
+/// the sides of a page border join (`BoxCorners::Nested`); else each line of a side lies at its
+/// own offset and runs through the corners.
+pub(in crate::layout) fn nested_box_corners(quirks: &Quirks) -> bool {
+    // quirk: BoxCorners::Nested (src/quirks.rs)
+    quirks.box_corners == BoxCorners::Nested
 }
 
 /// The blocks `blocks` of a section whose hidden continuous section end keeps its spaces

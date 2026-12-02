@@ -74,13 +74,17 @@ impl fmt::Debug for FontBytes {
 }
 
 /// Where a face of the database came from. Of two faces with the same family, style and
-/// weight, [`FontDb::query`](crate::FontDb::query) takes the caller's.
+/// weight, [`FontDb::query`](crate::FontDb::query) prefers a caller face, then a document-embedded
+/// face, then a built-in face.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FaceOrigin {
     /// Bytes or a font folder that the caller added ([`FontDb::add_font`](crate::FontDb::add_font),
     /// `FontDb::add_files`).
     Caller,
+    /// Bytes embedded inside a document package
+    /// ([`FontDb::add_embedded_font`](crate::FontDb::add_embedded_font)).
+    Embedded,
     /// Bytes compiled into the program
     /// ([`FontDb::add_static`](crate::FontDb::add_static)).
     BuiltIn,

@@ -23,6 +23,7 @@ use f_office_warnings::{Name, Warnings};
 use f_office_xml::{Document, NodeId};
 
 use crate::body::{NoteId, NoteIds, ParagraphId, ParagraphIds};
+use crate::chart::MissingFlags;
 use crate::ns::{V, W};
 use crate::props::{ListRef, ParaProps};
 use crate::reader::settings::{BorderStyles, ListLevels, NumberFormats, TurnedPictures, VmlSizes};
@@ -144,6 +145,10 @@ pub(crate) struct PartReader<'d> {
     /// document's target gives it, for a part of a document ([`crate::parts::read_with`]), and
     /// none, so that such a field keeps its stored result, for other readers.
     saved_date_picture: Option<&'static str>,
+    /// How the part reads a chart flag that it does not write: as the document's target reads
+    /// it for the document's saving application, for a part of a document
+    /// ([`crate::parts::read_with`]), and as F-Office read it before for other readers.
+    missing_chart_flags: MissingFlags,
     /// The VML shapes whose place across is the text column, which F-Office draws as the
     /// margins, noted for the body's reader ([`PartReader::note_text_column`]).
     text_columns: Vec<NodeId>,
@@ -184,6 +189,7 @@ impl<'d> PartReader<'d> {
             border_styles: BorderStyles::default(),
             turned_pictures: TurnedPictures::default(),
             saved_date_picture: None,
+            missing_chart_flags: MissingFlags::Unknown,
             text_columns: Vec::new(),
             scheme: SchemeColors::default(),
             shape_types: OnceCell::new(),
@@ -257,6 +263,7 @@ impl<'d> PartReader<'d> {
             .with_border_styles(self.border_styles)
             .with_turned_pictures(self.turned_pictures)
             .with_saved_date_picture(self.saved_date_picture)
+            .with_missing_chart_flags(self.missing_chart_flags)
     }
 
     /// The reader, whose colors that name a theme color take the colors of `scheme`.
@@ -427,6 +434,19 @@ impl<'d> PartReader<'d> {
     /// How the part draws a picture whose shape is rotated, and the box that it takes.
     pub(crate) const fn turned_pictures(&self) -> TurnedPictures {
         self.turned_pictures
+    }
+
+    /// The reader, which reads a chart flag that a chart part does not write as `missing`
+    /// says.
+    #[must_use]
+    pub(crate) const fn with_missing_chart_flags(mut self, missing: MissingFlags) -> Self {
+        self.missing_chart_flags = missing;
+        self
+    }
+
+    /// How the part reads a chart flag that it does not write.
+    pub(crate) const fn missing_chart_flags(&self) -> MissingFlags {
+        self.missing_chart_flags
     }
 
     /// The reader, which gives a `SAVEDATE` or `PRINTDATE` field without its own date and time

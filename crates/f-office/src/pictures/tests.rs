@@ -453,10 +453,36 @@ fn leaves_the_color_of_a_clear_pixel_out_of_a_weighted_mix() {
     let weighted = resampled_rgba(&pixels, (2, 1), AlphaMix::Weighted);
     assert_eq!(plain, vec![255, 0, 0, 255, 255, 128, 128, 128]);
     assert_eq!(weighted, vec![255, 0, 0, 255, 255, 0, 0, 128]);
-    // A picture that keeps its pixels keeps its colors either way.
+    // Under `AlphaMix::Weighted`, kept transparent images undergo Word's `/Matte [ 0 0 0 ]`
+    // black-matte quantization (clear pixels zero out, semi-transparent colors quantize via
+    // `floor(c * a / 255)`).
     assert_eq!(
         resampled_rgba(&pixels, (3, 1), AlphaMix::Weighted),
+        vec![255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        resampled_rgba(&pixels, (3, 1), AlphaMix::Plain),
         pixels.into_raw()
+    );
+}
+
+#[test]
+fn applies_fixed_point_unpremultiply_and_black_matte_floor_quantization() {
+    // Kept `(18, 14)` floors to `0` (`floor(18*14/255) = 0`), while `(182, 14)` floors to `9`
+    // (`round(9*255/14) = 164`) and opaque `(200, 255)` is unchanged.
+    assert_eq!(
+        super::matte_black_quantize(vec![18, 182, 200, 14, 200, 100, 50, 255, 255, 128, 64, 0]),
+        vec![0, 164, 182, 14, 200, 100, 50, 255, 0, 0, 0, 0]
+    );
+    // 16-bit fixed-point reciprocal on resampled `(cp=84, a=105)` gives `203`
+    // (`(84 * ((255<<16)/105)) >> 16 = 203`), which then floors to `83` under `/Matte [0 0 0]`.
+    assert_eq!(
+        super::unpremultiply_fixed_point(vec![84, 12, 169, 105]),
+        vec![203, 29, 255, 105]
+    );
+    assert_eq!(
+        super::unpremultiply_fixed_point(vec![12, 0, 0, 36]),
+        vec![84, 0, 0, 36]
     );
 }
 
@@ -686,33 +712,33 @@ fn lazy_images_defer_full_load_and_rewriting_until_requested() {
 }
 
 #[test]
-fn lazy_cropped_cmyk_jpeg_keeps_clip_and_emits_warning() {
+fn lazy_cropped_lossless_jpeg_keeps_clip_and_emits_warning() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use f_office_paint::{Clip, Image, ImageId, ImageLoader, ImageRef, JpegQuality, next_store_id};
 
-    // Minimal valid 4-component (CMYK) SOF2 JPEG header (100x80 pixels).
-    let cmyk_header: Arc<[u8]> = Arc::from(
+    // Minimal valid lossless SOF3 JPEG header (100x80 pixels), which is not rewritable.
+    let lossless_header: Arc<[u8]> = Arc::from(
         [
             0xFF, 0xD8, // SOI
-            0xFF, 0xC2, 0x00, 0x14, // SOF2, length 20
+            0xFF, 0xC3, 0x00, 0x11, // SOF3 (lossless), length 17
             0x08, // 8-bit precision
             0x00, 0x50, // height = 80
             0x00, 0x64, // width = 100
-            0x04, // 4 components (CMYK)
-            1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0, // 4 components
+            0x03, // 3 components
+            1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, // 3 components
             0xFF, 0xD9, // EOI
         ]
         .as_slice(),
     );
     let loader = Arc::new(CountingImageLoader {
-        bytes: Arc::clone(&cmyk_header),
+        bytes: Arc::clone(&lossless_header),
         full_loads: AtomicUsize::new(0),
         prefix_loads: AtomicUsize::new(0),
     });
     let handle = ImageRef::new(
         ImageId::new(next_store_id(), 0),
-        cmyk_header.len() as u64,
+        lossless_header.len() as u64,
         Arc::clone(&loader) as Arc<dyn ImageLoader>,
     );
     let clip = Clip {
@@ -751,4 +777,575 @@ fn lazy_cropped_cmyk_jpeg_keeps_clip_and_emits_warning() {
     assert_eq!(out.height, Length::from_units(80));
     assert_eq!(warnings.len(), 1);
     assert_eq!(loader.full_loads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn rewrites_crops_and_resamples_four_component_cmyk_jpeg_to_rgb() {
+    use f_office_jpeg::Channels;
+    use f_office_paint::{Clip, Image, InkConversion, JpegQuality, files::four_component_jpeg};
+
+    let cmyk: Arc<[u8]> = four_component_jpeg((64, 64), 0, None, |_, _| [!204, !51, !0, !0])
+        .unwrap()
+        .into();
+    let mut img = Image::new(cmyk);
+    img.inks = InkConversion::InkTable;
+    let clip = Clip {
+        x: Length::from_units(16),
+        y: Length::from_units(16),
+        width: Length::from_units(32),
+        height: Length::from_units(32),
+    };
+    let item = Item::Image(ImageItem {
+        x: Length::ZERO,
+        y: Length::ZERO,
+        width: Length::from_units(64),
+        height: Length::from_units(64),
+        clip: Some(clip),
+        turn: None,
+        image: img,
+    });
+    let mut warnings = Warnings::new();
+    let list = super::write_pictures_again(
+        DisplayList::new(vec![page(vec![item])]),
+        Rewriting {
+            quality: Some(JpegQuality::new(75).unwrap()),
+            jpeg_share: None,
+            jpeg_sample: None,
+            crop: PictureCrop::VisiblePart,
+            alpha_mix: AlphaMix::Plain,
+            resampling: &|(w, h), _, _| Some(((w / 2, h / 2), Resampler::Filter(COUNT))),
+        },
+        &mut warnings,
+    );
+    assert!(warnings.is_empty());
+    let Item::Image(out) = &list.pages()[0].items()[0] else {
+        panic!("expected image");
+    };
+    assert_eq!(out.clip, None);
+    let written = out.image.load_bytes().unwrap();
+    let decoded = decode(&written, MAX_DECODED_BYTES).unwrap();
+    assert_eq!(decoded.channels(), Channels::Rgb);
+    assert_eq!((decoded.width(), decoded.height()), (16, 16));
+}
+
+fn step_jpeg() -> Arc<[u8]> {
+    let mut raw_rgb = vec![0u8; 20 * 20 * 3];
+    for y in 0..20 {
+        for x in 10..20 {
+            let idx = (y * 20 + x) * 3;
+            raw_rgb[idx..idx + 3].copy_from_slice(&[200, 200, 200]);
+        }
+    }
+    let samples =
+        f_office_jpeg::Samples::new((20, 20), f_office_jpeg::Channels::Rgb, raw_rgb).unwrap();
+    f_office_jpeg::encode(&samples, 95).unwrap().into()
+}
+
+#[test]
+fn skips_lossy_jpeg_rewrite_and_subpixel_crops_color_effect_pictures() {
+    use f_office_paint::{Clip, ColorEffect, Image, ImageColor, JpegQuality};
+
+    let jpeg = step_jpeg();
+    let lum = ImageColor::from_effects(vec![ColorEffect::Luminance {
+        bright: -20_000,
+        contrast: 40_000,
+    }]);
+
+    let mut uncropped = Image::new(Arc::clone(&jpeg));
+    uncropped.color = lum.clone();
+    let mut cropped = Image::new(Arc::clone(&jpeg));
+    cropped.color = lum;
+    let items = vec![
+        Item::Image(ImageItem {
+            x: Length::ZERO,
+            y: Length::ZERO,
+            width: Length::from_units(200),
+            height: Length::from_units(200),
+            clip: None,
+            turn: None,
+            image: uncropped,
+        }),
+        Item::Image(ImageItem {
+            x: Length::ZERO,
+            y: Length::ZERO,
+            width: Length::from_units(200),
+            height: Length::from_units(200),
+            clip: Some(Clip {
+                x: Length::from_units(25),
+                y: Length::from_units(25),
+                width: Length::from_units(100),
+                height: Length::from_units(100),
+            }),
+            turn: None,
+            image: cropped,
+        }),
+    ];
+
+    let mut warnings = Warnings::new();
+    let list = super::write_pictures_again(
+        DisplayList::new(vec![page(items)]),
+        Rewriting {
+            quality: Some(JpegQuality::new(75).unwrap()),
+            jpeg_share: None,
+            jpeg_sample: None,
+            crop: PictureCrop::VisiblePartAtScale,
+            alpha_mix: AlphaMix::Plain,
+            resampling: &|_, _, _| None,
+        },
+        &mut warnings,
+    );
+    assert!(warnings.is_empty());
+
+    let [Item::Image(out_uncropped), Item::Image(out_cropped)] = list.pages()[0].items() else {
+        panic!("expected two image items");
+    };
+    assert_eq!(out_uncropped.image.format, ImageFormat::Jpeg);
+    assert_eq!(
+        out_uncropped.image.load_bytes().unwrap().as_ref(),
+        jpeg.as_ref()
+    );
+    assert_eq!(out_cropped.clip, None);
+    assert_eq!(out_cropped.image.format, ImageFormat::Png);
+    let png_bytes = out_cropped.image.load_bytes().unwrap();
+    let decoded = decode_file(&png_bytes, ImageFormat::Png, MAX_DECODED_BYTES)
+        .unwrap()
+        .to_rgb8();
+    assert_eq!((decoded.width(), decoded.height()), (10, 10));
+    let mid = decoded.get_pixel(7, 5)[0];
+    assert!(
+        (80..=125).contains(&mid),
+        "expected sub-pixel interpolated step near 100, got {mid}"
+    );
+}
+
+#[test]
+fn resamples_turned_pictures_and_crops_orthogonal_turned_pictures() {
+    use f_office_paint::{Clip, Image, JpegQuality, Turn};
+
+    let jpeg = step_jpeg();
+    // 1. 30-degree turned high-DPI JPEG gets resampled using its unrotated extent.
+    let rot30 = Turn {
+        xx: 866_025,
+        xy: 500_000,
+        yx: -500_000,
+        yy: 866_025,
+    };
+    let item_rot = Item::Image(ImageItem {
+        x: Length::ZERO,
+        y: Length::ZERO,
+        width: Length::from_units(100),
+        height: Length::from_units(100),
+        clip: None,
+        turn: Some(rot30),
+        image: Image::new(Arc::clone(&jpeg)),
+    });
+
+    // 2. Horizontally flipped cropped PNG (20x20, flipH, cropped 25% left / 15% right -> 12x14)
+    //    gets cut to its visible part in source image space and drops its clip.
+    let flip_h = Turn {
+        xx: -Turn::SCALE,
+        xy: 0,
+        yx: 0,
+        yy: Turn::SCALE,
+    };
+    let png: Arc<[u8]> = zero_png(20, 20, 8).unwrap().into();
+    // Whole image width = 200, clip = 120 centered 10 units left of image center -> in flipped
+    // image space, clip center shifts 10 units right (cuts 5 px left, 3 px right -> 12 px wide).
+    let item_flip = Item::Image(ImageItem {
+        x: Length::from_units(0),
+        y: Length::from_units(0),
+        width: Length::from_units(200),
+        height: Length::from_units(200),
+        clip: Some(Clip {
+            x: Length::from_units(30),
+            y: Length::from_units(20),
+            width: Length::from_units(120),
+            height: Length::from_units(140),
+        }),
+        turn: Some(flip_h),
+        image: Image::new(png),
+    });
+
+    let mut warnings = Warnings::new();
+    let list = super::write_pictures_again(
+        DisplayList::new(vec![page(vec![item_rot, item_flip])]),
+        Rewriting {
+            quality: Some(JpegQuality::new(75).unwrap()),
+            jpeg_share: None,
+            jpeg_sample: None,
+            crop: PictureCrop::VisiblePartAtScale,
+            alpha_mix: AlphaMix::Plain,
+            resampling: &|(w, h), _, item| {
+                (item.width.units() == 100).then_some(((w / 2, h / 2), Resampler::Filter(COUNT)))
+            },
+        },
+        &mut warnings,
+    );
+    assert!(warnings.is_empty());
+
+    let [Item::Image(out_rot), Item::Image(out_flip)] = list.pages()[0].items() else {
+        panic!("expected two image items");
+    };
+    let rot_decoded = decode(&out_rot.image.load_bytes().unwrap(), MAX_DECODED_BYTES).unwrap();
+    assert_eq!((rot_decoded.width(), rot_decoded.height()), (10, 10));
+    assert_eq!(out_rot.turn, Some(rot30));
+
+    assert_eq!(out_flip.clip, None);
+    assert_eq!(out_flip.turn, Some(flip_h));
+    assert_eq!(
+        (out_flip.x, out_flip.y, out_flip.width, out_flip.height),
+        (
+            Length::from_units(30),
+            Length::from_units(20),
+            Length::from_units(120),
+            Length::from_units(140),
+        )
+    );
+    let flip_decoded = decode_file(
+        &out_flip.image.load_bytes().unwrap(),
+        ImageFormat::Png,
+        MAX_DECODED_BYTES,
+    )
+    .unwrap();
+    assert_eq!((flip_decoded.width(), flip_decoded.height()), (12, 14));
+}
+
+/// Builds a minimal uncompressed bottom-up Windows BMP (1-, 4-, or 24-bpp).
+fn test_bmp(
+    width: u32,
+    height: u32,
+    bpp: u16,
+    palette: &[[u8; 4]],
+    pixel_bytes: &[u8],
+) -> Arc<[u8]> {
+    let offset = 14_u32 + 40_u32 + u32::try_from(palette.len() * 4).unwrap();
+    let size = offset + u32::try_from(pixel_bytes.len()).unwrap();
+    let mut out = Vec::with_capacity(usize::try_from(size).unwrap());
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&40_u32.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&bpp.to_le_bytes());
+    out.extend_from_slice(&[0; 16]);
+    out.extend_from_slice(&u32::try_from(palette.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    for entry in palette {
+        out.extend_from_slice(entry);
+    }
+    out.extend_from_slice(pixel_bytes);
+    out.into()
+}
+
+/// Builds a 24-bpp photographic-noise BMP whose Flate stream is much larger than q75 JPEG.
+fn noisy_rgb_bmp(width: u32, height: u32) -> Arc<[u8]> {
+    let stride = (usize::try_from(width).unwrap() * 3).div_ceil(4) * 4;
+    let mut pixels = vec![0_u8; stride * usize::try_from(height).unwrap()];
+    let mut state = 0x1234_5678_u32;
+    for y in 0..usize::try_from(height).unwrap() {
+        for x in 0..usize::try_from(width).unwrap() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let off = y * stride + x * 3;
+            pixels[off] = u8::try_from((state >> 24) & 0xFF).unwrap();
+            pixels[off + 1] = u8::try_from((state >> 16) & 0xFF).unwrap();
+            pixels[off + 2] = u8::try_from((state >> 8) & 0xFF).unwrap();
+        }
+    }
+    test_bmp(width, height, 24, &[], &pixels)
+}
+
+#[test]
+fn parses_bmp_headers_and_palette_classes() {
+    let mono = test_bmp(16, 8, 1, &[[0, 0, 0, 0], [255, 255, 255, 0]], &[0; 32]);
+    let color4 = test_bmp(16, 8, 4, &[[0, 0, 0, 0], [20, 40, 200, 0]], &[0; 64]);
+    let gray4 = test_bmp(16, 8, 4, &[[0, 0, 0, 0], [128, 128, 128, 0]], &[0; 64]);
+    let rgb24 = noisy_rgb_bmp(16, 8);
+
+    let h_mono = super::Header::of(&mono, ImageFormat::Bmp);
+    let h_color4 = super::Header::of(&color4, ImageFormat::Bmp);
+    let h_gray4 = super::Header::of(&gray4, ImageFormat::Bmp);
+    let h_rgb = super::Header::of(&rgb24, ImageFormat::Bmp);
+
+    assert_eq!(
+        (h_mono.pixels, h_mono.palette, h_mono.png_rgb),
+        (Some((16, 8)), Some(PaletteClass::OneBit), false)
+    );
+    assert_eq!(
+        (h_color4.pixels, h_color4.palette, h_color4.png_rgb),
+        (Some((16, 8)), Some(PaletteClass::FourBitColor), false)
+    );
+    assert_eq!(
+        (h_gray4.pixels, h_gray4.palette, h_gray4.png_rgb),
+        (Some((16, 8)), None, false)
+    );
+    assert_eq!(
+        (h_rgb.pixels, h_rgb.palette, h_rgb.png_rgb),
+        (Some((16, 8)), None, true)
+    );
+}
+
+#[test]
+fn rewrites_bmp_and_metafile_dib_pictures_like_png() {
+    use f_office_paint::{Group, Image, JpegQuality, JpegShare};
+
+    let mono = test_bmp(12, 8, 1, &[[0, 0, 0, 0], [255, 255, 255, 0]], &[0xAA; 32]);
+    let photo = noisy_rgb_bmp(64, 32);
+    let flat = test_bmp(64, 32, 24, &[], &[180_u8; 64 * 3 * 32]);
+
+    let make_item = |bytes: Arc<[u8]>| {
+        Item::Image(ImageItem {
+            x: Length::ZERO,
+            y: Length::ZERO,
+            width: Length::from_units(100),
+            height: Length::from_units(100),
+            clip: None,
+            turn: None,
+            image: Image::new(bytes),
+        })
+    };
+    let metafile = Item::Group(Group::new(vec![
+        make_item(Arc::clone(&mono)),
+        make_item(Arc::clone(&photo)),
+    ]));
+    let list = DisplayList::new(vec![page(vec![metafile, make_item(Arc::clone(&flat))])]);
+    let mut warnings = Warnings::new();
+    let out = super::write_pictures_again(
+        list,
+        Rewriting {
+            quality: Some(JpegQuality::new(75).unwrap()),
+            jpeg_share: Some(JpegShare::new(380).unwrap()),
+            jpeg_sample: None,
+            crop: PictureCrop::VisiblePartAtScale,
+            alpha_mix: AlphaMix::Plain,
+            resampling: &|(w, h), palette, _| {
+                (palette == Some(PaletteClass::OneBit))
+                    .then_some(((w / 2, h), Resampler::CentrePixel))
+            },
+        },
+        &mut warnings,
+    );
+    assert!(warnings.is_empty());
+
+    let [Item::Group(group), Item::Image(out_flat)] = out.pages()[0].items() else {
+        panic!("expected metafile group and flat BMP");
+    };
+    let [Item::Image(out_mono), Item::Image(out_photo)] = group.items.as_slice() else {
+        panic!("expected two metafile DIBs");
+    };
+    assert_eq!(out_mono.image.format, ImageFormat::Png);
+    let mono_img = decode_file(
+        &out_mono.image.load_bytes().unwrap(),
+        ImageFormat::Png,
+        MAX_DECODED_BYTES,
+    )
+    .unwrap();
+    assert_eq!((mono_img.width(), mono_img.height()), (6, 8));
+    assert_eq!(out_photo.image.format, ImageFormat::Jpeg);
+    assert_eq!(out_flat.image.format, ImageFormat::Bmp);
+}
+
+#[test]
+fn writes_pictures_and_metafile_dibs_inside_clipped_table_cells() {
+    use f_office_paint::{Group, GroupClip, GroupPlaces, Image, JpegQuality, JpegShare};
+
+    let fine = jpeg_file();
+    let photo = noisy_rgb_bmp(64, 32);
+    let dib = Item::Group(Group::new(vec![Item::Image(ImageItem {
+        x: Length::ZERO,
+        y: Length::ZERO,
+        width: Length::from_units(100),
+        height: Length::from_units(100),
+        clip: None,
+        turn: None,
+        image: Image::new(photo),
+    })]));
+    let clip = GroupClip::rect(
+        Length::ZERO,
+        Length::ZERO,
+        Length::from_units(100),
+        Length::from_units(50),
+    );
+    let cell = Item::Group(Group::of_cell(vec![picture(&fine), dib], clip.clone()));
+    let mut warnings = Warnings::new();
+    let out = super::write_pictures_again(
+        DisplayList::new(vec![page(vec![cell])]),
+        Rewriting {
+            quality: Some(JpegQuality::new(75).unwrap()),
+            jpeg_share: Some(JpegShare::new(380).unwrap()),
+            jpeg_sample: None,
+            crop: PictureCrop::VisiblePartAtScale,
+            alpha_mix: AlphaMix::Plain,
+            resampling: &|_, _, _| None,
+        },
+        &mut warnings,
+    );
+    assert!(warnings.is_empty());
+
+    let [Item::Group(cell)] = out.pages()[0].items() else {
+        panic!("expected cell group");
+    };
+    assert_eq!(
+        (cell.clip.as_ref(), cell.places),
+        (Some(&clip), GroupPlaces::Cell)
+    );
+    let [Item::Image(out_jpeg), Item::Group(out_metafile)] = cell.items.as_slice() else {
+        panic!("expected JPEG and metafile inside cell group");
+    };
+    let jpeg_bytes = out_jpeg.image.load_bytes().unwrap();
+    assert_eq!(
+        coefficients(&jpeg_bytes, MAX_DECODED_BYTES).unwrap()[0].table[0],
+        8
+    );
+    let [Item::Image(out_dib)] = out_metafile.items.as_slice() else {
+        panic!("expected DIB inside metafile group");
+    };
+    assert_eq!(out_dib.image.format, ImageFormat::Jpeg);
+}
+
+/// Builds a 128x64 noisy opaque GIF and a 128x64 noisy RGB TIFF.
+fn noisy_gif_and_tiff() -> (Vec<u8>, Vec<u8>) {
+    let mut rgba = vec![0_u8; 128 * 64 * 4];
+    let mut rgb = vec![0_u8; 128 * 64 * 3];
+    let mut state = 0x517C_C1B7_u32;
+    for idx in 0..128 * 64 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let r = u8::try_from((state >> 24) & 0xFF).unwrap();
+        let g = u8::try_from((state >> 16) & 0xFF).unwrap();
+        let b = u8::try_from((state >> 8) & 0xFF).unwrap();
+        rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[r, g, b, 255]);
+        rgb[idx * 3..idx * 3 + 3].copy_from_slice(&[r, g, b]);
+    }
+    let mut gif_bytes = Vec::new();
+    {
+        let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+        enc.encode_frame(image::Frame::new(
+            image::RgbaImage::from_raw(128, 64, rgba).unwrap(),
+        ))
+        .unwrap();
+    }
+    let mut tiff_bytes = Vec::new();
+    image::ImageEncoder::write_image(
+        image::codecs::tiff::TiffEncoder::new(std::io::Cursor::new(&mut tiff_bytes)),
+        &rgb,
+        128,
+        64,
+        image::ExtendedColorType::Rgb8,
+    )
+    .unwrap();
+    (gif_bytes, tiff_bytes)
+}
+
+#[test]
+fn parses_and_rewrites_gif_and_tiff_pictures() {
+    use f_office_paint::{Image, JpegQuality, JpegShare};
+
+    let (gif_bytes, tiff_bytes) = noisy_gif_and_tiff();
+    let h_gif = super::Header::of(&gif_bytes, ImageFormat::Gif);
+    let h_tiff = super::Header::of(&tiff_bytes, ImageFormat::Tiff);
+    assert_eq!(
+        (h_gif.pixels, h_gif.palette, h_gif.png_rgb),
+        (Some((128, 64)), None, true)
+    );
+    assert_eq!(
+        (h_tiff.pixels, h_tiff.palette, h_tiff.png_rgb),
+        (Some((128, 64)), None, true)
+    );
+
+    let make = |bytes: Vec<u8>| {
+        Item::Image(ImageItem {
+            x: Length::ZERO,
+            y: Length::ZERO,
+            width: Length::from_units(100),
+            height: Length::from_units(100),
+            clip: None,
+            turn: None,
+            image: Image::new(bytes),
+        })
+    };
+    let mut warnings = Warnings::new();
+    let out = super::write_pictures_again(
+        DisplayList::new(vec![page(vec![make(gif_bytes), make(tiff_bytes)])]),
+        Rewriting {
+            quality: Some(JpegQuality::new(75).unwrap()),
+            jpeg_share: Some(JpegShare::new(450).unwrap()),
+            jpeg_sample: None,
+            crop: PictureCrop::VisiblePartAtScale,
+            alpha_mix: AlphaMix::Plain,
+            resampling: &|(w, h), _, _| Some(((w / 2, h / 2), Resampler::Filter(COUNT))),
+        },
+        &mut warnings,
+    );
+    assert!(warnings.is_empty());
+    let [Item::Image(out_gif), Item::Image(out_tiff)] = out.pages()[0].items() else {
+        panic!("expected two images");
+    };
+    assert_eq!(out_gif.image.format, ImageFormat::Jpeg);
+    assert_eq!(out_tiff.image.format, ImageFormat::Jpeg);
+    let dec_gif = decode(&out_gif.image.load_bytes().unwrap(), MAX_DECODED_BYTES).unwrap();
+    let dec_tiff = decode(&out_tiff.image.load_bytes().unwrap(), MAX_DECODED_BYTES).unwrap();
+    assert_eq!((dec_gif.width(), dec_gif.height()), (64, 32));
+    assert_eq!((dec_tiff.width(), dec_tiff.height()), (64, 32));
+}
+
+fn noisy_transparent_pngs(width: u32, height: u32) -> (Arc<[u8]>, Arc<[u8]>) {
+    use image::{ImageEncoder, Rgba, RgbaImage};
+
+    let mut rgba_img = RgbaImage::new(width, height);
+    let mut state = 1_234_567_u32;
+    let mut next = || {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        ((state >> 16) & 0xFF) as u8
+    };
+    let mut gray_alpha = Vec::with_capacity((width * height * 2) as usize);
+    for row in 0..height {
+        for col in 0..width {
+            let (red, green, blue) = (next(), next(), next());
+            let alpha = match col {
+                0..16 => 0,
+                16..32 => 128,
+                _ => 255,
+            };
+            let pixel = if alpha == 0 {
+                Rgba([180, 120, 60, 0])
+            } else {
+                Rgba([red, green, blue, alpha])
+            };
+            rgba_img.put_pixel(col, row, pixel);
+            gray_alpha.extend_from_slice(&[red, alpha]);
+        }
+    }
+    let mut rgba_bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut rgba_bytes)
+        .write_image(&rgba_img, width, height, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let mut ga_bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut ga_bytes)
+        .write_image(&gray_alpha, width, height, image::ExtendedColorType::La8)
+        .unwrap();
+    (rgba_bytes.into(), ga_bytes.into())
+}
+
+#[test]
+fn writes_transparent_rgba_and_gray_alpha_pngs_via_premultiplied_jpeg_below_share() {
+    let (width, height) = (96u32, 64u32);
+    let (rgba_arc, ga_arc) = noisy_transparent_pngs(width, height);
+    let list = DisplayList::new(vec![page(vec![picture(&rgba_arc), picture(&ga_arc)])]);
+    let opts = Rewriting {
+        jpeg_share: f_office_paint::JpegShare::new(380),
+        ..rewriting(f_office_paint::JpegQuality::new(75), &|_, _, _| None)
+    };
+    let written = write_pictures_again(list, opts);
+    let out_files = files(&written.pages()[0]);
+    // Both transparent noisy PNGs are rewritten through black-premultiplied JPEG + un-premultiplied
+    // back to RGBA PNG, preserving the exact alpha channel while zeroing alpha==0 RGB.
+    assert_ne!(out_files[0], rgba_arc);
+    assert_ne!(out_files[1], ga_arc);
+    let dec = image::load_from_memory(&out_files[0]).unwrap().to_rgba8();
+    assert_eq!(dec.dimensions(), (width, height));
+    assert_eq!(dec.get_pixel(4, 4).0, [0, 0, 0, 0]);
+    assert_eq!(dec.get_pixel(24, 32).0[3], 128);
+    assert_eq!(dec.get_pixel(64, 32).0[3], 255);
 }

@@ -2931,6 +2931,7 @@ fn reads_a_pie_with_the_fill_of_each_point() {
         first_angle,
         view,
         fills,
+        outlines,
         labels,
         explosion,
     } = &found.columns.group
@@ -2941,6 +2942,7 @@ fn reads_a_pie_with_the_fill_of_each_point() {
         (*labels, *first_angle, *view),
         (PieLabelPlace::Center, 90, None)
     );
+    assert_eq!(outlines.len(), 3);
     assert_eq!(
         (explosion.series, explosion.slices.as_slice()),
         (0, [0, 0, 0].as_slice())
@@ -3056,6 +3058,71 @@ fn colors_bare_bars_with_omitted_or_on_vary_colors_under_varied_rule() {
 }
 
 #[test]
+fn a_point_label_takes_its_labels_separator_and_format_where_the_target_says_so() {
+    use crate::chart::{PercentMode, PointLabelOverride};
+    use crate::quirks::{ChartLabelFormats, ChartPies, ChartPointLabels};
+    let point = r#"<c:dLbl><c:idx val="0"/><c:dLblPos val="ctr"/><c:showLegendKey val="0"/><c:showVal val="0"/><c:showCatName val="1"/><c:showSerName val="0"/><c:showPercent val="1"/><c:showBubbleSize val="0"/></c:dLbl>"#;
+    let labels = format!(
+        r#"{point}<c:numFmt formatCode="0.00%" sourceLinked="0"/><c:dLblPos val="ctr"/><c:showCatName val="1"/>"#
+    );
+    let separators = crate::NumberSeparators::new('.', ',').unwrap();
+    let text_of = |mode| {
+        let doc = parse(&labeled_pie(&labels, "showPercent"));
+        let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_pies(ChartPies::Inscribed)
+            .with_label_formats(ChartLabelFormats::Codes, Some(separators))
+            .with_point_labels(mode);
+        let found = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+        let SeriesLabels::Values(text) = &found.columns.series[0].labels else {
+            panic!("labels not drawn");
+        };
+        let Some((0, PointLabelOverride::Custom(spec))) = text.point_overrides.first() else {
+            panic!("no point label");
+        };
+        (
+            spec.label.parts.effective_separator().to_owned(),
+            matches!(spec.label.parts.percent, PercentMode::Format(_)),
+        )
+    };
+    assert_eq!(text_of(ChartPointLabels::Unknown), (", ".to_owned(), false));
+    assert_eq!(
+        text_of(ChartPointLabels::FromLabels),
+        ("\n".to_owned(), true)
+    );
+}
+
+#[test]
+fn data_labels_take_the_bold_and_italic_of_their_text() {
+    use crate::chart::PointLabelOverride;
+    use crate::quirks::ChartPies;
+    let run = |b: &str, i: &str| {
+        format!(
+            r#"<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr b="{b}" i="{i}"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr>"#
+        )
+    };
+    let shown = r#"<c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/>"#;
+    let labels = format!(
+        r#"<c:dLbl><c:idx val="1"/>{}<c:dLblPos val="ctr"/>{shown}</c:dLbl><c:dLbl><c:idx val="2"/><c:dLblPos val="ctr"/>{shown}</c:dLbl>{}<c:dLblPos val="ctr"/>"#,
+        run("0", "1"),
+        run("1", "0")
+    );
+    let found = pie_part(&labeled_pie(&labels, "showVal"), ChartPies::Inscribed).unwrap();
+    let SeriesLabels::Values(text) = &found.columns.series[0].labels else {
+        panic!("labels not drawn");
+    };
+    let styles: Vec<(bool, bool)> = text
+        .point_overrides
+        .iter()
+        .filter_map(|(_, item)| match item {
+            PointLabelOverride::Custom(spec) => Some((spec.label.bold, spec.label.italic)),
+            PointLabelOverride::Deleted => None,
+        })
+        .collect();
+    assert_eq!((text.bold, text.italic), (true, false));
+    assert_eq!(styles, [(false, true), (true, false)]);
+}
+
+#[test]
 fn reads_pulled_out_pie_slices_when_target_draws_pie_explosion() {
     use crate::quirks::{ChartPieExplosion, ChartPies};
     let read = |extra: &str, mode| {
@@ -3077,6 +3144,67 @@ fn reads_pulled_out_pie_slices_when_target_draws_pie_explosion() {
     };
     assert_eq!(explosion.series, 15);
     assert_eq!(explosion.slices, vec![40, 15, 0]);
+}
+
+#[test]
+fn takes_each_slice_outline_from_its_point_or_else_from_its_series() {
+    use crate::chart::LineJoin;
+    use crate::quirks::{ChartPies, ChartStyleLook};
+    use crate::reader::settings::PlotRules;
+    let read = |xml: &str| {
+        let doc = parse(xml);
+        let rules = PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_pies(ChartPies::Inscribed)
+            .with_style_look(ChartStyleLook::StyleTwo);
+        let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+        let ChartGroup::Pie { outlines, .. } = part.columns.group else {
+            panic!("not a pie");
+        };
+        outlines
+            .into_iter()
+            .map(|outline| {
+                outline.map(|outline| (outline.join, outline.dashed, outline.solid_fill))
+            })
+            .collect::<Vec<_>>()
+    };
+    let line = |inner: &str| {
+        format!(
+            r#"<c:spPr><a:ln w="25400"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>{inner}</a:ln></c:spPr>"#
+        )
+    };
+    let point =
+        |index: usize, props: &str| format!(r#"<c:dPt><c:idx val="{index}"/>{props}</c:dPt>"#);
+    // The series writes a mitered line; the first point a round one of its own, the second
+    // only a fill, the third a dashed line, the fourth a line of no fill, the fifth a line
+    // without a fill element, and the sixth nothing, so that it takes the series'.
+    let points = [
+        line(r#"<a:miter lim="800000"/>"#),
+        point(0, &line("<a:round/>")),
+        point(
+            1,
+            r#"<c:spPr><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></c:spPr>"#,
+        ),
+        point(2, &line(r#"<a:prstDash val="dash"/>"#)),
+        point(3, r#"<c:spPr><a:ln w="25400"><a:noFill/></a:ln></c:spPr>"#),
+        point(4, r#"<c:spPr><a:ln w="25400"/></c:spPr>"#),
+    ]
+    .concat();
+    assert_eq!(
+        read(&bare_pie(6, "", &points)),
+        vec![
+            Some((LineJoin::Round, false, true)),
+            None,
+            Some((LineJoin::Unwritten, true, true)),
+            None,
+            Some((LineJoin::Unwritten, false, false)),
+            Some((LineJoin::Miter, false, true)),
+        ]
+    );
+    // Without a line of the series, a point without its own has none.
+    assert_eq!(
+        read(&bare_pie(2, "", &point(1, &line("")))),
+        vec![None, Some((LineJoin::Unwritten, false, true))]
+    );
 }
 
 /// A pie of `count` points whose series and points name no fill, with `vary` before its
@@ -3493,6 +3621,55 @@ fn reads_blank_points_and_categories_as_displayed() {
         read_blanks(&with_uncached, AsDisplayed),
         Err(ChartReason::SeriesValues)
     );
+}
+
+#[test]
+fn counts_the_categories_by_the_values_whatever_the_names_count() {
+    use crate::quirks::ChartBlankPoints::{AsDisplayed, Unknown};
+    use crate::reader::settings::PlotRules;
+    use std::fmt::Write as _;
+    let names_of = |xml: &str, blank_points| {
+        let doc = parse(xml);
+        let rules = PlotRules::with_area(ChartPlotArea::FontLines).with_blank_points(blank_points);
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+            .map(|found| found.columns.category_names)
+    };
+    // Each series with three values and `names` category names.
+    let chart = |names: &[&str]| {
+        let points = names
+            .iter()
+            .enumerate()
+            .fold(String::new(), |mut points, (i, name)| {
+                let _ = write!(points, r#"<c:pt idx="{i}"><c:v>{name}</c:v></c:pt>"#);
+                points
+            });
+        let cat = format!(
+            r#"<c:cat><c:strRef><c:strCache><c:ptCount val="{}"/>{points}</c:strCache></c:strRef></c:cat><c:val>"#,
+            names.len()
+        );
+        let orig = format!(
+            "{}{}",
+            series("accent1", &["4.3", "2.5"]),
+            series("accent2", &["2.4", "4.4"])
+        );
+        let three = format!(
+            "{}{}",
+            series("accent1", &["4.3", "2.5", "3.5"]),
+            series("accent2", &["2.4", "4.4", "1.8"])
+        );
+        default_chart("b", TITLE)
+            .replaced(&orig, &three)
+            .replaced_all("<c:val>", &cat)
+    };
+    let fewer = chart(&["A", "B"]);
+    let more = chart(&["A", "B", "C", "D"]);
+    let names = |list: &[&str]| Some(list.iter().map(|&name| name.to_owned()).collect());
+    // The names beyond their count are empty, and the names beyond the values are left out.
+    assert_eq!(names_of(&fewer, AsDisplayed), Ok(names(&["A", "B", ""])));
+    assert_eq!(names_of(&more, AsDisplayed), Ok(names(&["A", "B", "C"])));
+    // A target that does not draw blank points draws neither chart's labels.
+    assert_eq!(names_of(&fewer, Unknown), Ok(None));
+    assert_eq!(names_of(&more, Unknown), Ok(None));
 }
 
 #[test]
@@ -3942,13 +4119,19 @@ fn reads_data_label_parts_percent_cat_ser_and_separator() {
 }
 
 fn pie_with_point_labels(dlbls: &str) -> super::Part {
+    pie_with_point_labels_and_keys(dlbls, crate::quirks::ChartLabelKeys::Unknown)
+}
+
+/// [`pie_with_point_labels`] under the quirk `ChartLabelKeys` at `keys`.
+fn pie_with_point_labels_and_keys(dlbls: &str, keys: crate::quirks::ChartLabelKeys) -> super::Part {
     use crate::quirks::{ChartLabelFormats, ChartPies, ChartStyleLook};
 
     let separators = crate::NumberSeparators::new('.', ',').unwrap();
     let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
         .with_pies(ChartPies::Inscribed)
         .with_style_look(ChartStyleLook::StyleTwo)
-        .with_label_formats(ChartLabelFormats::Codes, Some(separators));
+        .with_label_formats(ChartLabelFormats::Codes, Some(separators))
+        .with_label_keys(keys);
     let flags = r#"<c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/>"#;
     let xml = format!(
         r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
@@ -4046,6 +4229,277 @@ fn applies_pie_delete_shrink_rule_and_rejects_omitted_flags() {
         pie_with_point_labels(omitted).columns.series[0].labels,
         SeriesLabels::Other
     ));
+}
+
+#[test]
+fn reads_the_legend_key_of_a_point_label_where_the_target_draws_square_keys() {
+    use crate::chart::PointLabelOverride;
+    use crate::quirks::ChartLabelKeys;
+
+    // A point's own label that writes the key and the value on and no bubble size.
+    let keyed = r#"<c:dLbl><c:idx val="0"/><c:showLegendKey val="1"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/></c:dLbl>"#;
+    let part = pie_with_point_labels_and_keys(keyed, ChartLabelKeys::Squares);
+    let SeriesLabels::Values(labels) = &part.columns.series[0].labels else {
+        panic!("the labels are drawn");
+    };
+    assert!(!labels.parts.legend_key.is_shown());
+    let [(0, PointLabelOverride::Custom(spec))] = labels.point_overrides.as_slice() else {
+        panic!("the first point has its own label");
+    };
+    let parts = &spec.label.parts;
+    assert!(parts.legend_key.is_shown() && parts.show_val);
+    assert!(!parts.show_ser_name && !parts.show_cat_name);
+    // Where the target's keys are not known, the series' labels are left out.
+    let left_out = |dlbls: &str, keys| {
+        matches!(
+            pie_with_point_labels_and_keys(dlbls, keys).columns.series[0].labels,
+            SeriesLabels::Other
+        )
+    };
+    assert!(left_out(keyed, ChartLabelKeys::Unknown));
+    // A point's own label that does not write the key flag is left out on every target.
+    let omitted = r#"<c:dLbl><c:idx val="0"/><c:showVal val="1"/></c:dLbl>"#;
+    assert!(left_out(omitted, ChartLabelKeys::Squares));
+    // A key beside the point's own text is left out on every target.
+    let rich = r#"<c:dLbl><c:idx val="0"/><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>x</a:t></a:r></a:p></c:rich></c:tx><c:showLegendKey val="1"/><c:showVal val="1"/></c:dLbl>"#;
+    assert!(left_out(rich, ChartLabelKeys::Squares));
+}
+
+#[test]
+fn reads_a_columns_point_label_without_its_bubble_size_and_percent() {
+    use crate::chart::{PercentMode, PointLabelOverride};
+    use crate::quirks::ChartLabelKeys;
+
+    let labels_of = |point: &str, keys| {
+        let xml = default_chart("b", TITLE).replaced_all(
+            "</c:spPr><c:val>",
+            &format!(r#"</c:spPr><c:dLbls>{point}<c:showVal val="1"/></c:dLbls><c:val>"#),
+        );
+        let doc = parse(&xml);
+        let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::DefaultChart)
+            .with_label_keys(keys);
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+            .unwrap()
+            .columns
+            .series[0]
+            .labels
+            .clone()
+    };
+    // The key off, the category name and the value on, and neither the percent nor the bubble
+    // size written, which read as on.
+    let point = r#"<c:dLbl><c:idx val="1"/><c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="1"/><c:showSerName val="0"/></c:dLbl>"#;
+    assert_eq!(
+        labels_of(point, ChartLabelKeys::Unknown),
+        SeriesLabels::Other
+    );
+    let SeriesLabels::Values(labels) = labels_of(point, ChartLabelKeys::Squares) else {
+        panic!("the labels are drawn");
+    };
+    let [(1, PointLabelOverride::Custom(spec))] = labels.point_overrides.as_slice() else {
+        panic!("the second point has its own label");
+    };
+    let parts = &spec.label.parts;
+    // The category name and the value, joined by a comma: no percent and no bubble size, which
+    // a chart of columns does not have.
+    assert!(parts.show_cat_name && parts.show_val);
+    assert!(!parts.legend_key.is_shown() && !parts.show_ser_name);
+    assert_eq!(parts.percent, PercentMode::Hidden);
+    assert_eq!(parts.effective_separator(), ", ");
+    // A point's own label that writes the value alone does not write the key flag.
+    let bare = r#"<c:dLbl><c:idx val="1"/><c:showVal val="1"/></c:dLbl>"#;
+    assert_eq!(
+        labels_of(bare, ChartLabelKeys::Squares),
+        SeriesLabels::Other
+    );
+}
+
+#[test]
+fn reads_a_columns_series_labels_without_their_bubble_size_and_percent() {
+    use crate::chart::PercentMode;
+    use crate::quirks::ChartLabelKeys;
+
+    let labels_of = |flags: &str, keys| {
+        let xml = default_chart("b", TITLE).replaced_all(
+            "</c:spPr><c:val>",
+            &format!("</c:spPr><c:dLbls>{flags}</c:dLbls><c:val>"),
+        );
+        let doc = parse(&xml);
+        let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::DefaultChart)
+            .with_label_keys(keys);
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+            .unwrap()
+            .columns
+            .series[0]
+            .labels
+            .clone()
+    };
+    // The value, the percent and the bubble size on: a chart of columns has neither of the
+    // last two.
+    let flags = r#"<c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="1"/><c:showBubbleSize val="1"/>"#;
+    assert_eq!(
+        labels_of(flags, ChartLabelKeys::Unknown),
+        SeriesLabels::Other
+    );
+    let SeriesLabels::Values(labels) = labels_of(flags, ChartLabelKeys::Squares) else {
+        panic!("the labels are drawn");
+    };
+    assert!(labels.parts.show_val && !labels.parts.show_cat_name && !labels.parts.show_ser_name);
+    assert_eq!(labels.parts.percent, PercentMode::Hidden);
+    // The percent alone leaves no part to draw.
+    let percent = r#"<c:showLegendKey val="0"/><c:showVal val="0"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="1"/><c:showBubbleSize val="0"/>"#;
+    assert_eq!(
+        labels_of(percent, ChartLabelKeys::Squares),
+        SeriesLabels::Other
+    );
+}
+
+#[test]
+fn reads_no_overlay_of_a_display_unit_label() {
+    use crate::chart::MissingFlags;
+    use crate::properties::SavingApplication;
+    use crate::quirks::ChartMissingFlags;
+    use crate::reader::settings::PlotRules;
+
+    let xml = default_chart("b", TITLE)
+        .replaced(
+            r#"<c:valAx><c:delete val="0"/>"#,
+            r#"<c:valAx><c:delete val="0"/><c:axPos val="l"/>"#,
+        )
+        .replaced(
+            "</c:valAx>",
+            r#"<c:dispUnits><c:builtInUnit val="millions"/><c:dispUnitsLbl><c:layout/></c:dispUnitsLbl></c:dispUnits></c:valAx>"#,
+        );
+    let doc = parse(&xml);
+    // A chart flag that the part does not write reads as on, but a display unit label has no
+    // overlay to read.
+    let rules = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_axis_titles(crate::quirks::ChartAxisTitles::BesidePlot)
+        .with_missing_flags(ChartMissingFlags::BySavingApplication)
+        .with_saving_application(SavingApplication::Other);
+    assert_eq!(rules.missing_flags(), MissingFlags::On);
+    let mut reader = PartReader::new(&doc).with_missing_chart_flags(rules.missing_flags());
+    let columns = super::read(&mut reader, doc.root().unwrap(), rules)
+        .unwrap()
+        .columns;
+    let label = columns.unit_label.expect("the unit label is drawn");
+    assert_eq!(label.text.lines, ["Millions"]);
+}
+
+#[test]
+fn reads_missing_flags_as_the_saving_application_says() {
+    use crate::chart::MissingFlags;
+    use crate::properties::SavingApplication;
+    use crate::quirks::ChartMissingFlags;
+    use crate::reader::settings::PlotRules;
+
+    let by_application = ChartMissingFlags::BySavingApplication;
+    for (quirk, saving, expected) in [
+        (
+            by_application,
+            SavingApplication::EarlyWord,
+            MissingFlags::Off,
+        ),
+        (by_application, SavingApplication::Other, MissingFlags::On),
+        (
+            ChartMissingFlags::Unknown,
+            SavingApplication::EarlyWord,
+            MissingFlags::Unknown,
+        ),
+    ] {
+        let rules = PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_missing_flags(quirk)
+            .with_saving_application(saving);
+        assert_eq!(rules.missing_flags(), expected, "{quirk:?} {saving:?}");
+    }
+    // A written flag reads as it is written; a missing one as the reading says, and as the
+    // flag's own earlier reading where it is not known.
+    for (flag, missing, unknown, expected) in [
+        (super::Flag::On, MissingFlags::Off, false, true),
+        (super::Flag::Off, MissingFlags::On, true, false),
+        (super::Flag::Missing, MissingFlags::On, false, true),
+        (super::Flag::Missing, MissingFlags::Off, true, false),
+        (super::Flag::Missing, MissingFlags::Unknown, true, true),
+        (super::Flag::Missing, MissingFlags::Unknown, false, false),
+    ] {
+        assert_eq!(
+            flag.reads_on(missing, unknown),
+            expected,
+            "{flag:?} {missing:?}"
+        );
+    }
+}
+
+/// The data labels of a chart of columns whose series' labels write the value, the key, the
+/// percent and the bubble size and leave out the category and series names, and whose second
+/// point's own label writes the value alone, with missing flags read as `missing` says.
+fn missing_flag_labels(missing: crate::chart::MissingFlags) -> SeriesLabels {
+    let series = r#"<c:dLbls><c:dLbl><c:idx val="1"/><c:showVal val="1"/></c:dLbl><c:showLegendKey val="0"/><c:showVal val="1"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbls><c:val>"#;
+    let xml =
+        default_chart("b", TITLE).replaced_all("</c:spPr><c:val>", &format!("</c:spPr>{series}"));
+    let doc = parse(&xml);
+    let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::DefaultChart)
+        .with_label_keys(crate::quirks::ChartLabelKeys::Squares);
+    let mut reader = PartReader::new(&doc).with_missing_chart_flags(missing);
+    super::read(&mut reader, doc.root().unwrap(), rules)
+        .unwrap()
+        .columns
+        .series[0]
+        .labels
+        .clone()
+}
+
+/// The parts of the series' labels `labels` and of the second point's own label.
+fn series_and_point_parts(labels: &SeriesLabels) -> (super::DataLabelParts, super::DataLabelParts) {
+    let SeriesLabels::Values(labels) = labels else {
+        panic!("the labels are drawn");
+    };
+    let [(1, crate::chart::PointLabelOverride::Custom(spec))] = labels.point_overrides.as_slice()
+    else {
+        panic!("the second point has its own label");
+    };
+    (labels.parts.clone(), spec.label.parts.clone())
+}
+
+#[test]
+fn reads_the_labels_missing_flags_off_for_early_word() {
+    use crate::chart::MissingFlags;
+
+    // F-Office's earlier reading leaves the series' labels out for the point's label.
+    assert_eq!(
+        missing_flag_labels(MissingFlags::Unknown),
+        SeriesLabels::Other
+    );
+    // Off: the value alone, on the series' labels and the point's own.
+    let (series, point) = series_and_point_parts(&missing_flag_labels(MissingFlags::Off));
+    for parts in [&series, &point] {
+        assert!(parts.show_val && !parts.show_cat_name && !parts.show_ser_name);
+        assert!(!parts.legend_key.is_shown());
+    }
+}
+
+#[test]
+fn reads_the_labels_missing_flags_on_for_other_applications() {
+    // On: the names that the series' labels leave out, and every part of the point's own label
+    // that a chart of columns has, with its key.
+    let (series, point) =
+        series_and_point_parts(&missing_flag_labels(crate::chart::MissingFlags::On));
+    assert!(series.show_val && series.show_cat_name && series.show_ser_name);
+    assert!(!series.legend_key.is_shown());
+    assert!(point.show_val && point.show_cat_name && point.show_ser_name);
+    assert!(point.legend_key.is_shown());
+}
+
+#[test]
+fn draws_label_keys_of_series_kinds_with_square_keys_only() {
+    use crate::quirks::ChartLabelKeys;
+    use crate::reader::settings::PlotRules;
+
+    let rules = |keys| PlotRules::with_area(ChartPlotArea::FontLines).with_label_keys(keys);
+    assert!(rules(ChartLabelKeys::Squares).draws_label_keys(true));
+    assert!(!rules(ChartLabelKeys::Squares).draws_label_keys(false));
+    assert!(!rules(ChartLabelKeys::Unknown).draws_label_keys(true));
+    assert!(rules(ChartLabelKeys::Squares).draws_without_absent_parts());
+    assert!(!rules(ChartLabelKeys::Unknown).draws_without_absent_parts());
 }
 
 #[test]
@@ -4336,4 +4790,166 @@ fn preserves_bar_color_and_gradient_with_non_fill_dpt() {
         grad_part.columns.series[0].fill,
         SeriesFill::Gradient(_)
     ));
+}
+
+/// The display units that `units`, the children of a `c:dispUnits` of the value axis, give the
+/// default chart.
+fn display_units_of(units: &str) -> Option<super::DisplayUnits> {
+    let xml = default_chart("b", TITLE).replaced(
+        "</c:valAx>",
+        &format!("<c:dispUnits>{units}</c:dispUnits></c:valAx>"),
+    );
+    let doc = parse(&xml);
+    let found = read_on(
+        ChartPlotArea::FontLines,
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+    )
+    .unwrap();
+    found.columns.display_units
+}
+
+#[test]
+fn reads_the_unit_and_the_label_of_the_display_units_of_a_value_axis() {
+    let unit = |text: &str| super::DisplayUnits {
+        unit: Decimal::parse(text).unwrap(),
+        label: false,
+    };
+    let millions = display_units_of(r#"<c:builtInUnit val="millions"/>"#);
+    assert_eq!(millions, Some(unit("1000000")));
+    assert_eq!(display_units_of("<c:builtInUnit/>"), Some(unit("1000")));
+    let trillions = display_units_of(r#"<c:builtInUnit val="trillions"/>"#);
+    assert_eq!(trillions, Some(unit("1E12")));
+    assert_eq!(
+        display_units_of(r#"<c:custUnit val="250"/>"#),
+        Some(unit("250"))
+    );
+    let labeled = display_units_of(
+        r#"<c:builtInUnit val="billions"/><c:dispUnitsLbl><c:layout/></c:dispUnitsLbl>"#,
+    );
+    let billions = super::DisplayUnits {
+        label: true,
+        ..unit("1E9")
+    };
+    assert_eq!(labeled, Some(billions));
+}
+
+/// The unit label that the default chart's value axis, at the plot area's left, draws with the
+/// display units `units`, the children of its `c:dispUnits`.
+fn unit_label_of(units: &str) -> Option<Box<super::AxisTitle>> {
+    let xml = default_chart("b", TITLE)
+        .replaced(
+            r#"<c:valAx><c:delete val="0"/>"#,
+            r#"<c:valAx><c:delete val="0"/><c:axPos val="l"/>"#,
+        )
+        .replaced(
+            "</c:valAx>",
+            &format!("<c:dispUnits>{units}</c:dispUnits></c:valAx>"),
+        );
+    unit_label_in(&xml).0
+}
+
+/// The unit label that F-Office draws in the chart `xml` under the plot rules of the font's
+/// lines with the quirk `ChartAxisTitles` at `BesidePlot`, and whether the chart shows a label.
+fn unit_label_in(xml: &str) -> (Option<Box<super::AxisTitle>>, bool) {
+    let doc = parse(xml);
+    let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_axis_titles(crate::quirks::ChartAxisTitles::BesidePlot);
+    let columns = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+        .unwrap()
+        .columns;
+    let shows = columns.shows_unit_label();
+    (columns.unit_label, shows)
+}
+
+#[test]
+fn reads_a_unit_label_with_the_automatic_name_of_its_unit_or_its_own_text() {
+    let automatic = "<c:dispUnitsLbl><c:layout/></c:dispUnitsLbl>";
+    let text = |unit: &str| {
+        unit_label_of(&format!("{unit}{automatic}")).map(|label| label.text.lines.join(""))
+    };
+    for (unit, name) in [
+        (r#"<c:builtInUnit val="hundreds"/>"#, "Hundreds"),
+        ("<c:builtInUnit/>", "Thousands"),
+        (r#"<c:builtInUnit val="tenThousands"/>"#, "x 10000"),
+        (r#"<c:builtInUnit val="millions"/>"#, "Millions"),
+        (r#"<c:builtInUnit val="hundredMillions"/>"#, "x 100000000"),
+        (r#"<c:builtInUnit val="trillions"/>"#, "Trillions"),
+        (r#"<c:custUnit val="250"/>"#, "x 250"),
+        (r#"<c:custUnit val="2.5E3"/>"#, "x 2500"),
+    ] {
+        assert_eq!(text(unit).as_deref(), Some(name), "{unit}");
+    }
+    // A custom unit that is not whole has no automatic name that F-Office draws.
+    assert_eq!(text(r#"<c:custUnit val="2.5"/>"#), None);
+    let millions = r#"<c:builtInUnit val="millions"/>"#;
+    let label = unit_label_of(&format!("{millions}{automatic}")).unwrap();
+    assert_eq!(label.along, super::TitleAlong::BelowTop);
+    assert!(label.text.bold);
+    let own = format!(
+        r#"{millions}<c:dispUnitsLbl><c:layout/><c:tx><c:rich><a:bodyPr rot="-5400000" vert="horz"/><a:p><a:r><a:t>Mio</a:t></a:r></a:p></c:rich></c:tx></c:dispUnitsLbl>"#
+    );
+    let own = unit_label_of(&own).map(|label| label.text.lines);
+    assert_eq!(own, Some(vec!["Mio".to_owned()]));
+}
+
+#[test]
+fn reads_a_unit_label_placed_by_hand_with_the_corner_of_its_manual_layout() {
+    let placed = r#"<c:builtInUnit val="millions"/><c:dispUnitsLbl><c:layout><c:manualLayout><c:xMode val="edge"/><c:yMode val="edge"/><c:x val="0.02"/><c:y val="0.42"/></c:manualLayout></c:layout><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>Mio</a:t></a:r></a:p></c:rich></c:tx></c:dispUnitsLbl>"#;
+    let label = unit_label_of(placed).unwrap();
+    assert_eq!(
+        label.corner,
+        Some(super::LayoutCorner {
+            x: Decimal::parse("0.02").unwrap(),
+            y: Decimal::parse("0.42").unwrap(),
+        })
+    );
+    assert_eq!(label.text.lines, vec!["Mio".to_owned()]);
+}
+
+#[test]
+fn leaves_out_a_unit_label_that_is_upright_placed_by_factors_or_not_at_the_left() {
+    let millions = r#"<c:builtInUnit val="millions"/>"#;
+    let upright = format!(
+        r#"{millions}<c:dispUnitsLbl><c:layout/><c:txPr><a:bodyPr rot="0" vert="horz"/><a:p><a:pPr><a:defRPr/></a:pPr></a:p></c:txPr></c:dispUnitsLbl>"#
+    );
+    assert_eq!(unit_label_of(&upright), None);
+    let by_factors = format!(
+        r#"{millions}<c:dispUnitsLbl><c:layout><c:manualLayout><c:xMode val="factor"/><c:yMode val="factor"/><c:x val="0"/><c:y val="0.2"/></c:manualLayout></c:layout></c:dispUnitsLbl>"#
+    );
+    assert_eq!(unit_label_of(&by_factors), None);
+    // Without a place of the value axis, the label is not drawn.
+    let xml = default_chart("b", TITLE).replaced(
+        "</c:valAx>",
+        &format!("<c:dispUnits>{millions}<c:dispUnitsLbl/></c:dispUnits></c:valAx>"),
+    );
+    assert_eq!(unit_label_in(&xml), (None, true));
+}
+
+#[test]
+fn leaves_out_display_units_whose_unit_does_not_read_or_is_not_above_zero() {
+    for units in [
+        r#"<c:custUnit val="0"/>"#,
+        r#"<c:custUnit val="-5"/>"#,
+        r#"<c:builtInUnit val="dozens"/>"#,
+        "",
+    ] {
+        assert_eq!(display_units_of(units), None, "{units}");
+    }
+}
+
+#[test]
+fn divides_a_value_by_a_display_unit_exactly_or_to_seventeen_digits() {
+    let quotient = |value: &str, unit: &str| {
+        Decimal::parse(value)
+            .unwrap()
+            .divided_by(Decimal::parse(unit).unwrap())
+            .map(|found| (found.digits, found.exponent))
+    };
+    assert_eq!(quotient("612400000", "1E6"), Some(decimal("612.4")));
+    assert_eq!(quotient("13750", "250"), Some(decimal("55")));
+    assert_eq!(quotient("2", "3"), Some(decimal("0.66666666666666667")));
+    assert_eq!(quotient("-1", "3"), Some(decimal("-0.33333333333333333")));
+    assert_eq!(quotient("5", "0"), None);
+    assert_eq!(quotient("1E340", "1E-20"), None);
 }

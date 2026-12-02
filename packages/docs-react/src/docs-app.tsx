@@ -1,7 +1,6 @@
 import { DocsDialogs } from "./dialogs.js";
 import { DocsCanvas } from "./docs-canvas.js";
 import { DocsProvider, type DocsProviderProps } from "./docs-provider.js";
-import { DocsFidelityBanner } from "./fidelity.js";
 import { DocsHeader } from "./header.js";
 
 export type DocsAppProps = Omit<DocsProviderProps, "children">;
@@ -15,7 +14,6 @@ export function DocsApp(props: DocsAppProps) {
   return (
     <DocsProvider {...props}>
       <DocsHeader />
-      <DocsFidelityBanner />
       <DocsCanvas />
       <DocsDialogs />
     </DocsProvider>

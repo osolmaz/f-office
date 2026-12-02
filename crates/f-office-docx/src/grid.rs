@@ -346,13 +346,21 @@ impl Device {
         }
     }
 
-    /// Whether the PDF writer writes each glyph of a text object as an object of its own
-    /// because of a glyph of it that the font's layout tables move `up` at `size`, in
-    /// right-to-left text when `right_to_left`: under `VerticalPlacements::WholeDots` when the
-    /// glyph is of right-to-left text and lies one dot or more off the baseline
-    /// ([`Self::vertical_placement`]), and never otherwise ([`TextObjects::alone_off_baseline`]).
+    /// Whether the PDF writer writes each glyph of a text object as an object of its own:
+    /// in right-to-left text when a glyph lies one dot or more off the baseline under
+    /// `VerticalPlacements::WholeDots` ([`Self::vertical_placement`]), or when it is a
+    /// pre-Mode-15 breaking dash (`legacy_dash`) under `RightToLeftSteps::Nearest`
+    /// ([`TextObjects::alone_off_baseline`]).
     #[must_use]
-    pub(crate) fn object_per_glyph(self, up: Length, size: Length, right_to_left: bool) -> bool {
+    pub(crate) fn object_per_glyph(
+        self,
+        up: Length,
+        size: Length,
+        (right_to_left, legacy_dash): (bool, bool),
+    ) -> bool {
+        if right_to_left && legacy_dash && self.steps_rtl_nearest() {
+            return true;
+        }
         // quirk: VerticalPlacements (src/quirks.rs)
         match self.quirks.vertical_placements {
             crate::quirks::VerticalPlacements::WholeDots => {
@@ -883,6 +891,38 @@ impl Device {
         )
     }
 
+    /// Whether the target steps right-to-left glyphs by their nearest-dot advance
+    /// (`RightToLeftSteps::Nearest`).
+    const fn steps_rtl_nearest(self) -> bool {
+        // quirk: RightToLeftSteps (src/quirks.rs)
+        matches!(
+            self.quirks.right_to_left_steps,
+            crate::quirks::RightToLeftSteps::Nearest
+        )
+    }
+
+    /// The mirrored visual left edge of a right-to-left glyph within a stretch whose endpoints
+    /// sum to `span` (`start + end`), given its reading-order start and span `(at, own)` and,
+    /// for a pre-Mode-15 breaking dash (`-`, `–`, `—`), the reading-order start of the next
+    /// slot `legacy_next_at`. Under `RightToLeftSteps::Nearest`, such a dash lies at the left
+    /// edge of its stepped slot minus one device dot (`span - next_at - 1 dot`); every other
+    /// glyph mirrors by its own span (`span - at - own`).
+    #[must_use]
+    pub fn right_to_left_place(
+        self,
+        span: Length,
+        (at, own): (Length, Length),
+        legacy_next_at: Option<Length>,
+    ) -> Length {
+        if let Some(next_at) = legacy_next_at
+            && self.steps_rtl_nearest()
+        {
+            span - next_at - self.dots(1)
+        } else {
+            span - at - own
+        }
+    }
+
     /// How the device's steps take a glyph of a stretch of right-to-left text from the glyph
     /// before it in reading order, given the glyph's measured device width with its advance
     /// alone and whether it rounds without the bias. As a glyph of left-to-right text
@@ -896,13 +936,11 @@ impl Device {
         edge: &mut EdgeSteps,
         (measured, without_bias): (Option<(i64, Length)>, bool),
     ) -> (Option<(i64, Length)>, bool) {
-        // quirk: RightToLeftSteps (src/quirks.rs)
-        match self.quirks.right_to_left_steps {
-            crate::quirks::RightToLeftSteps::DeviceWidths => (measured, without_bias),
-            crate::quirks::RightToLeftSteps::Nearest => {
-                edge.step_to_nearest_dot();
-                (None, true)
-            }
+        if self.steps_rtl_nearest() {
+            edge.step_to_nearest_dot();
+            (None, true)
+        } else {
+            (measured, without_bias)
         }
     }
 
@@ -3542,11 +3580,11 @@ mod tests {
         let size = whole.dots(129);
         let dot = hundredths_of(&whole, 113);
         let less = hundredths_of(&whole, -94);
-        assert!(whole.object_per_glyph(dot, size, true));
-        assert!(whole.object_per_glyph(-dot, size, true));
-        assert!(!whole.object_per_glyph(less, size, true));
-        assert!(!whole.object_per_glyph(dot, size, false));
-        assert!(!exact.object_per_glyph(dot, size, true));
+        assert!(whole.object_per_glyph(dot, size, (true, false)));
+        assert!(whole.object_per_glyph(-dot, size, (true, false)));
+        assert!(!whole.object_per_glyph(less, size, (true, false)));
+        assert!(!whole.object_per_glyph(dot, size, (false, false)));
+        assert!(!exact.object_per_glyph(dot, size, (true, false)));
     }
 
     /// Under `RightToLeftPlacements::Rounded` a mark whose font gives it an advance of its own

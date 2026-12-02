@@ -285,6 +285,16 @@ value = "Crossed"
 [quirks.PageBorderGaps]
 value = "Empty"
 
+# The lines of a paragraph border of a dash style are drawn solid, F-Office's drawing before the
+# rule.
+[quirks.ParagraphBorderDashes]
+value = "DrawsSolid"
+
+# A paragraph that runs onto another page draws its side lines and its shading on its last part
+# only, F-Office's drawing before the rule.
+[quirks.ParagraphPartFrames]
+value = "LastPart"
+
 [quirks.HiddenLastMark]
 value = "HidesEmptyParagraph"
 
@@ -1049,6 +1059,18 @@ value = "Unknown"
 [quirks.ChartAxisOrder]
 value = "Unknown"
 
+# A pie's slices are drawn without their outlines.
+[quirks.ChartSliceOutline]
+value = "Unknown"
+
+# A chart whose value axis writes display units shows its whole values.
+[quirks.ChartDisplayUnits]
+value = "Unknown"
+
+# The label of a value axis' display units and its room are left out.
+[quirks.ChartUnitLabel]
+value = "Unknown"
+
 # A chart with a smoothed series gives no chart.
 [quirks.ChartSmoothLines]
 value = "Unknown"
@@ -1085,6 +1107,23 @@ value = "Unknown"
 
 # A pie whose series or points set c:explosion above zero gives no chart.
 [quirks.ChartPieExplosion]
+value = "Unknown"
+
+# A point label that writes no separator joins its parts with ", " where its labels write
+# none, and one that writes no number format writes its percent whole.
+[quirks.ChartPointLabels]
+value = "Unknown"
+
+# A data label breaks only where its text holds a line break.
+[quirks.ChartLabelWrap]
+value = "Unknown"
+
+# Every label of a series whose labels show the legend key is left out.
+[quirks.ChartLabelKeys]
+value = "Unknown"
+
+# A missing chart flag reads as off, but for a point's own label and a bar group's c:varyColors.
+[quirks.ChartMissingFlags]
 value = "Unknown"
 
 # Bare bar and column charts take style colors only when c:varyColors is written off.
@@ -1184,6 +1223,10 @@ value = "OnBaseline"
 [quirks.SoftBreakLine]
 value = "Justified"
 
+# An overfull line of a right-to-left paragraph starts at its room's left edge.
+[quirks.OverfullLineSide]
+value = "LeftEdge"
+
 # Automatic paragraph spacing is 14 pt above and below, whatever the compatibility option says.
 [quirks.FixedAutoSpacing]
 value = "Ignored"
@@ -1222,6 +1265,11 @@ value = "AtBottom"
 [quirks.LineWrapBand]
 value = "WholeLine"
 
+# A wrap polygon lies where the drawing's exact corner and size put it, and a line meets its
+# outline over its band with the wrap distances.
+[quirks.PolygonPlace]
+value = "Exact"
+
 # The footnote separator that Word draws itself takes all of Normal and the document defaults.
 [quirks.OwnSeparatorSpacing]
 value = "Inherited"
@@ -1247,6 +1295,29 @@ value = "AsTable"
 # and the border may reach below the end of the body.
 [quirks.FootBorderRoom]
 value = "Hangs"
+
+# A paragraph whose last line ends with a page break closes on the page that the break starts.
+[quirks.PageBreakEnd]
+value = "NextPage"
+
+# A paragraph that widow control or keep lines together moves whole to the next page leaves
+# its top border at the foot of the page before.
+[quirks.MovedBoxTop]
+value = "Foot"
+
+# A paragraph of the body that holds a page break and nothing else draws its borders around its
+# line, as any paragraph does.
+[quirks.LonePageBreakBorders]
+value = "Drawn"
+
+# A paragraph of the body whose first line holds a page break alone starts its box on that line,
+# as any paragraph does.
+[quirks.LeadingBreakBorders]
+value = "FromBreakLine"
+
+# Each line of a side of a paragraph's box lies at its own offset and runs through the corners.
+[quirks.BoxCorners]
+value = "Crossed"
 
 # The inks of a JPEG picture of four components convert through the CMYK profile that it
 # embeds, with the perceptual intent, and by the plain conversion without one.
@@ -1347,3 +1418,8 @@ value = "PostTable"
 # signs, such as East Asian numerals.
 [quirks.NumberForms]
 value = "Digits"
+
+# Under compressPunctuation only a justified line shrinks its punctuation marks to take one more
+# word, each blank half by at most half its em, in every compatibility mode.
+[quirks.MarkShrinkBefore15]
+value = "JustifiedLines"

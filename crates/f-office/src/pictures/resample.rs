@@ -108,6 +108,86 @@ pub fn resample_part_at_scale(
     passes(&first, scaled, channels, (&across, &down), true)
 }
 
+/// Support-radius scale of Word for Windows's sub-pixel crop filter on pictures with color
+/// effects.
+const FRACTIONAL_CROP_SCALE: f64 = 1.15;
+
+/// Samples the fractional source rectangle `bounds` (`[left, top, right, bottom]` in source
+/// pixels) of a picture of `own` pixels with `channels` interleaved 8-bit samples each into
+/// `size` pixels using a separable scaled Lanczos-2 filter with edge clamping.
+pub fn resample_fractional_crop(
+    samples: &[u8],
+    own: (usize, usize),
+    channels: usize,
+    bounds: [f64; 4],
+    size: (usize, usize),
+) -> Vec<u8> {
+    let [left, top, right, bottom] = bounds;
+    let across = fractional_lanczos_weights(left, right - left, size.0, own.0);
+    let down = fractional_lanczos_weights(top, bottom - top, size.1, own.1);
+    passes(samples, own, channels, (&across, &down), true)
+}
+
+fn lanczos2_weight(delta: f64) -> f64 {
+    let x = delta.abs() / FRACTIONAL_CROP_SCALE;
+    if x < 1e-12 {
+        return 1.0;
+    }
+    if x >= 2.0 {
+        return 0.0;
+    }
+    let pi_x = std::f64::consts::PI * x;
+    (pi_x.sin() / pi_x) * ((pi_x * 0.5).sin() / (pi_x * 0.5))
+}
+
+fn fractional_lanczos_weights(start: f64, span: f64, to: usize, from: usize) -> Weights {
+    let step = span / index(to.max(1));
+    let last = from.saturating_sub(1);
+    let radius: i64 = 3;
+    (0..to)
+        .map(|i| {
+            let place = start + (index(i) + 0.5) * step - 0.5;
+            let base = signed_floor(place);
+            let mut taps: Vec<(usize, f64)> = Vec::new();
+            let mut sum = 0.0;
+            for k in (base - radius)..=(base + radius + 1) {
+                let weight = lanczos2_weight(place - signed_as_f64(k));
+                if weight != 0.0 {
+                    let clamped = usize::try_from(k.max(0)).unwrap_or(0).min(last);
+                    if let Some(slot) = taps.iter_mut().find(|(at, _)| *at == clamped) {
+                        slot.1 += weight;
+                    } else {
+                        taps.push((clamped, weight));
+                    }
+                    sum += weight;
+                }
+            }
+            if sum != 0.0 {
+                for (_, weight) in &mut taps {
+                    *weight /= sum;
+                }
+            }
+            taps
+        })
+        .collect()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "source pixel coordinates stay far within i64 range"
+)]
+fn signed_floor(value: f64) -> i64 {
+    value.floor() as i64
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "source pixel coordinates stay far below 2^52"
+)]
+const fn signed_as_f64(value: i64) -> f64 {
+    value as f64
+}
+
 /// The samples of a picture of `own` pixels with `channels` interleaved samples each through
 /// the pass across with the taps of `across` and the pass down with those of `down`, one list
 /// of taps for each output sample, rounded to whole levels after the pass across unless

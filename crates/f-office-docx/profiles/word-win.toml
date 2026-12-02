@@ -529,6 +529,18 @@ value = "Nested"
 [quirks.PageBorderGaps]
 value = "White"
 
+# Each line of a paragraph border of a dash style is drawn as its dashes: a top, bottom or
+# between line from its left end, a side line as a corner piece at each end where the paragraph
+# draws its top or bottom line, and between them its dashes from the top.
+[quirks.ParagraphBorderDashes]
+value = "BoxPieces"
+
+# A paragraph that runs from one page or column onto the next draws its side lines and its
+# shading on each part, a part before the last from its top down to the bottom of its last line
+# of text.
+[quirks.ParagraphPartFrames]
+value = "EachPart"
+
 # A glyph of a kerned run in a document of compatibility mode 15 or above and in a GPOS-kerned
 # face has no device width: it steps by its exact distance to the next glyph at the nearest dot,
 # without the bias; in a legacy-kern face there by its advance rounded and the bias. In an
@@ -1165,6 +1177,23 @@ value = "LineBox"
 [quirks.ChartAxisOrder]
 value = "BeforeLines"
 
+# Each slice of a flat pie is stroked after its fill along its own edge with its point's line,
+# or its series' when the point writes no shape properties, in the line's width and color, with
+# round joins where the line writes none. A point whose shape properties write no line has none.
+[quirks.ChartSliceOutline]
+value = "RoundJoins"
+
+# A chart whose value axis writes display units is laid out as the same chart with the values of
+# each series divided by the unit of its axis.
+[quirks.ChartDisplayUnits]
+value = "Divided"
+
+# The label of a value axis' display units takes the room of an automatic value axis title. With
+# an automatic layout it stands as one across, and its text ends a fixed distance below the plot
+# area's top; placed by hand, it stands at its corner as a value axis title placed by hand.
+[quirks.ChartUnitLabel]
+value = "TopOfAxis"
+
 # A smoothed series of a line chart or a scatter chart is drawn by cubic Bézier curves through
 # its points, with tangents of a sixth of the neighbors' difference, a third at the ends.
 [quirks.ChartSmoothLines]
@@ -1220,6 +1249,26 @@ value = "Stacked"
 # thickness by 1 / (1 + e_max / 100) about their midplane and shift each slice by r * (e_i / 100).
 [quirks.ChartPieExplosion]
 value = "PulledOut"
+
+# A point label that writes no separator or no number format takes its labels' separator,
+# else their default, and its labels' format.
+[quirks.ChartPointLabels]
+value = "FromLabels"
+
+# A data label's text breaks at the last space before which its line fits in a fifth of the
+# chart frame's width less the label's left and right insets.
+[quirks.ChartLabelWrap]
+value = "FifthOfFrame"
+
+# The labels of bars, columns, pies and doughnuts that show the legend key draw a square key in
+# the point's fill left of their text; labels of a line series with the key are left out.
+[quirks.ChartLabelKeys]
+value = "Squares"
+
+# A chart flag that a chart part does not write reads as off in a document that Word 2007 or an
+# earlier Word saved (docProps/app.xml), and as on in every other document.
+[quirks.ChartMissingFlags]
+value = "BySavingApplication"
 
 # Multi-series bar and column charts ignore omitted/on c:varyColors and take style colors by
 # series; single-series bare bar and column charts with omitted/on c:varyColors vary each bar
@@ -1418,6 +1467,12 @@ value = "MiddleRounded"
 [quirks.SoftBreakLine]
 value = "OptionFollowed"
 
+# An overfull line of a right-to-left paragraph, such as one that holds only an inline drawing
+# wider than the line, ends at its room's right edge and runs past its left edge, whatever its
+# alignment.
+[quirks.OverfullLineSide]
+value = "StartSide"
+
 # Where the compatibility option asks for it, automatic paragraph spacing is 5 pt above and
 # 10 pt below.
 [quirks.FixedAutoSpacing]
@@ -1490,6 +1545,33 @@ value = "ByMode"
 # the border's space and width fit above the end of the body.
 [quirks.FootBorderRoom]
 value = "Fits"
+
+# A paragraph whose last line ends with a page break closes on the page of the break, under that
+# line; the page that the break starts holds nothing of it.
+[quirks.PageBreakEnd]
+value = "BreakPage"
+
+# A paragraph that widow control or keep lines together moves whole to the next page takes its
+# top border with it; the page that it leaves holds nothing of it.
+[quirks.MovedBoxTop]
+value = "WithParagraph"
+
+# A paragraph of the body that holds a page break and nothing else draws none of its border
+# lines; the paragraph before it ends its border group there, and the one after it goes on with
+# the group.
+[quirks.LonePageBreakBorders]
+value = "Dropped"
+
+# A paragraph of the body whose first line holds a page break alone, and that goes on after it,
+# draws none of its border lines on that line; its box starts on the next page, with its top
+# line above the paragraph's first line.
+[quirks.LeadingBreakBorders]
+value = "AfterBreakLine"
+
+# The lines and gaps of a side of a paragraph's box stack out from its inner edge in whole dots,
+# and its sides join its top and bottom lines at the corners as a page border's sides join.
+[quirks.BoxCorners]
+value = "Nested"
 
 # The inks of every JPEG picture of four components, CMYK or YCCK, with or without a
 # profile, convert through the ink table; the profile and its header's intent change nothing.
@@ -1693,3 +1775,17 @@ value = "LocalDate"
 # and as the paragraph's first character it draws its font's missing glyph.
 [quirks.InvisibleCharacters]
 value = "OperatorsDrawnSelectorsJoined"
+
+# The drawing's width and height are cut toward zero to whole twips, and each corner of a tight
+# or through wrap's polygon lies on the whole twip toward zero from its share of them; a line meets
+# the outline of these corners exactly over its band.
+[quirks.PolygonPlace]
+value = "TwipCorners"
+
+# Before compatibility mode 15, under compressPunctuation, a line of every alignment shrinks its
+# punctuation marks to take one more word, by at most half an em in all and with no ratio rule,
+# and a closing mark that ends the line without trimming its blank right half adds no half. The
+# blank part after the ink of a mark that ends a line lies past its width, and the inner marks
+# shrink by the rest.
+[quirks.MarkShrinkBefore15]
+value = "EveryLine"

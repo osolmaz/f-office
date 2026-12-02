@@ -1,5 +1,6 @@
 use super::{
-    EnvironmentError, FaceName, FontEnvironment, Lacking, MetafileFaces, OwnFace, WordLine,
+    EnvironmentError, FaceName, FontEnvironment, Lacking, MetafileFaces, OwnFace, ResolvedFaceName,
+    WordLine,
 };
 use crate::{FamilyName, KerningSource};
 
@@ -461,4 +462,53 @@ fn writes_and_reads_own_face_units_per_em_and_refuses_zero() {
         FontEnvironment::parse(zero),
         Err(EnvironmentError::Entry("SimSun".to_owned()))
     );
+}
+
+#[test]
+fn resolves_explicit_and_generic_full_face_names_against_target_faces() {
+    let env = FontEnvironment::new(vec![
+        face("Arial", "Regular", "Version 7.06", None),
+        face("Arial", "Bold", "Version 7.06", None),
+        face("Calibri", "Bold", "Version 6.27", None),
+        face("Georgia", "Bold Italic", "Version 5.59", None),
+        face("Custom Bold", "Regular", "Version 1.00", None),
+    ])
+    .with_face_names(vec![FaceName {
+        name: FamilyName::from_static("Arial-BoldMT"),
+        family: "Arial".to_owned(),
+        style: None,
+    }]);
+
+    assert_eq!(
+        env.resolve_face_name("Arial-BoldMT"),
+        Some(ResolvedFaceName {
+            family: "Arial",
+            style: None,
+        })
+    );
+    assert_eq!(
+        env.resolve_face_name("Arial Bold"),
+        Some(ResolvedFaceName {
+            family: "Arial",
+            style: Some("Bold"),
+        })
+    );
+    assert_eq!(
+        env.resolve_face_name("Calibri Bold"),
+        Some(ResolvedFaceName {
+            family: "Calibri",
+            style: Some("Bold"),
+        })
+    );
+    assert_eq!(
+        env.resolve_face_name("Georgia Bold Italic"),
+        Some(ResolvedFaceName {
+            family: "Georgia",
+            style: Some("Bold Italic"),
+        })
+    );
+    // A name that is itself a recorded family must not be split as a style suffix.
+    assert_eq!(env.resolve_face_name("Custom Bold"), None);
+    // A missing style on a known family does not resolve.
+    assert_eq!(env.resolve_face_name("Calibri Italic"), None);
 }

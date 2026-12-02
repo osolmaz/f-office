@@ -490,7 +490,7 @@ fn keeps_the_characters_of_a_range() {
 
 /// The public methods of the database that give no layout value of a face, each with the
 /// reason.
-const NOT_LAYOUT_VALUES: [(&str, &str); 16] = [
+const NOT_LAYOUT_VALUES: [(&str, &str); 18] = [
     ("new", "makes an empty database"),
     (
         "add_description",
@@ -504,6 +504,14 @@ const NOT_LAYOUT_VALUES: [(&str, &str); 16] = [
     (
         "add_static",
         "adds the faces of a font compiled into the program",
+    ),
+    (
+        "add_embedded_font",
+        "adds the faces of a document-embedded font",
+    ),
+    (
+        "with_embedded",
+        "layers document-embedded faces over a shallow clone of the database",
     ),
     ("add_files", "adds the faces of font files"),
     ("load", "adds the faces of a folder"),

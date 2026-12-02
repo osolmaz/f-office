@@ -2979,7 +2979,15 @@ impl crate::Fonts for HyphenPairs {
         right: u32,
         _table: crate::KerningTable,
     ) -> i32 {
-        if (left, right) == (u32::from('r'), u32::from('-')) {
+        if matches!(
+            (left, right),
+            (0x72, 0x2D)
+                | (0x2D, 0x41)
+                | (0x54, 0x2013 | 0x2014 | 0xA0)
+                | (0x2013 | 0x2014, 0x61)
+                | (0xA0, 0x54)
+                | (0x41, 0x56)
+        ) {
             -76
         } else {
             0
@@ -2987,12 +2995,17 @@ impl crate::Fonts for HyphenPairs {
     }
 }
 
-/// A non-breaking hyphen drawn as a hyphen-minus keeps the kerning pairs of the face's glyph for
-/// U+2011, so a small r before it kerns under neither variant, while it kerns before a
-/// hyphen-minus.
+/// Under `KerningTableRead::KernTableBeforeMode` and `NonBreakingHyphen::AsHyphenMinus`:
+/// - Legacy regime (before mode 15 without `enableOpenTypeFeatures`): hyphens, non-breaking
+///   hyphens, en/em dashes, and no-break spaces all kern.
+/// - Pre-mode-15 OpenType regime (before mode 15 with `enableOpenTypeFeatures`): hyphens,
+///   non-breaking hyphens, en/em dashes, and no-break spaces do not kern on either side.
+/// - Mode 15+ regime: hyphens, non-breaking hyphens, and en/em dashes kern, while no-break
+///   spaces do not kern on either side.
 #[test]
-fn kerns_a_non_breaking_hyphen_with_the_pairs_of_its_own_glyph() {
-    use crate::quirks::NonBreakingHyphen;
+fn kerns_dashes_and_no_break_spaces_by_open_type_regime() {
+    use crate::mode::{CompatibilityMode, ModeRules};
+    use crate::quirks::{KerningTableRead, NonBreakingHyphen};
     let (theme, table) = (
         crate::styles::Theme::default(),
         crate::styles::FontTable::default(),
@@ -3002,21 +3015,46 @@ fn kerns_a_non_breaking_hyphen_with_the_pairs_of_its_own_glyph() {
         kern: Some(2),
         ..RunProps::default()
     };
-    let kerning = |variant, text: &str| {
-        let settings = super::ShaperSettings::base_with(|p| p.with_variant(variant));
+    let kerning = |mode, open_type, text: &str| {
+        let rules = ModeRules::of(CompatibilityMode::read(mode)).with_open_type_features(open_type);
+        let settings = super::ShaperSettings {
+            mode_rules: rules,
+            ..super::ShaperSettings::base_with(|p| {
+                p.with_variant(NonBreakingHyphen::AsHyphenMinus)
+                    .with_variant(KerningTableRead::KernTableBeforeMode)
+            })
+        };
         let mut shaper = super::Shaper::new(&HyphenPairs, &theme, &table, &settings);
         let mut glyphs = Vec::new();
         shaper.measure(&props, text, &mut glyphs);
         glyphs.first().map(|g| g.kerning.units())
     };
-    let element = format!("r{}G", super::NON_BREAKING_HYPHEN);
-    for variant in [
-        NonBreakingHyphen::OwnGlyph,
-        NonBreakingHyphen::AsHyphenMinus,
-    ] {
-        assert_eq!(kerning(variant, &element), Some(0));
-        // At 10 pt, -76 units of 2048 are -19,304 half-EMUs.
-        assert_ne!(kerning(variant, "r-G"), Some(0));
+    let nb_before = format!("r{}G", super::NON_BREAKING_HYPHEN);
+    let nb_after = format!("{}A", super::NON_BREAKING_HYPHEN);
+    let dashes = [
+        "r-G",
+        "-A",
+        &nb_before,
+        &nb_after,
+        "T\u{2013}a",
+        "\u{2013}a",
+        "T\u{2014}a",
+        "\u{2014}a",
+    ];
+    let nbsps = ["T\u{00A0}x", "\u{00A0}T"];
+    let regimes = [
+        (Some(14), false, true, true),
+        (Some(14), true, false, false),
+        (Some(15), false, true, false),
+    ];
+    for (mode, open_type, dashes_kern, nbsp_kerns) in regimes {
+        assert_ne!(kerning(mode, open_type, "AV"), Some(0));
+        for text in dashes {
+            assert_eq!(kerning(mode, open_type, text) != Some(0), dashes_kern);
+        }
+        for text in nbsps {
+            assert_eq!(kerning(mode, open_type, text) != Some(0), nbsp_kerns);
+        }
     }
 }
 
@@ -3230,7 +3268,7 @@ fn takes_the_device_width_of_the_targets_own_face_from_its_instructions() {
         let fork = shaper.fork().face(&RunProps::default(), true).unwrap();
         let face = shaper.face(&RunProps::default(), true).unwrap();
         let face = super::FaceIndex(face.0.max(fork.0));
-        shaper.device_width(face, u32::from('I'), (size, 44))
+        shaper.device_width(face, 'I', u32::from('I'), (size, 44))
     };
     // Joining's glyphs are 100 of 1000 units wide.
     assert_eq!(width(true, RightEdgeSteps), Some((17, size / 10)));
@@ -3263,7 +3301,7 @@ fn keeps_or_drops_the_device_width_of_a_kerned_run_by_the_targets_variant() {
         };
         let face = shaper.face(&props, true).unwrap();
         shaper
-            .device_width(face, u32::from('I'), (size, 44))
+            .device_width(face, 'I', u32::from('I'), (size, 44))
             .map(|(width, _)| width)
     };
     let own = KernedDeviceWidths::Own;
@@ -3338,9 +3376,9 @@ fn kerned_steps(
     // A fork keeps the mode rules.
     let mut shaper = shaper.fork();
     let face = shaper.face(&props, true).unwrap();
-    let width = shaper.device_width(face, u32::from('I'), (size, 44));
+    let width = shaper.device_width(face, 'I', u32::from('I'), (size, 44));
     (
-        shaper.steps_without_bias(face),
+        shaper.steps_without_bias(face, 'I'),
         width.map(|(width, _)| width),
     )
 }
@@ -3370,7 +3408,7 @@ fn ligature_steps_without_bias(ligatures: crate::quirks::LigatureSteps, kern: Op
         ..RunProps::default()
     };
     let face = shaper.face(&props, true).unwrap();
-    shaper.steps_without_bias(face)
+    shaper.steps_without_bias(face, 'I')
 }
 
 #[test]
@@ -4397,7 +4435,7 @@ fn kerns_by_the_kern_table_before_mode_15_where_the_target_does() {
         let shaper = super::Shaper::new(&TwoTables, &theme, &table, &settings);
         let metrics = crate::FaceMetrics::default();
         let face = plain_face(metrics, Length::from_units(1000), LineHeight::TakesHheaLine);
-        shaper.kerning_units(&face, 1, 2)
+        shaper.kerning_units(&face, ('A', 1), ('V', 2))
     };
     // Before mode 15, the target that reads the `kern` table there takes its value in a
     // document without the OpenType features setting, and the face's kerning source with it;
@@ -5224,4 +5262,113 @@ fn east_asian_stand_in_rounds_line_room_whole_line_and_bold_unit_on_target_em_gr
             Some((size.units(), i64::from(target_em)))
         );
     }
+}
+
+#[test]
+fn charset_80_overrides_family_substitute_for_latin_while_ansi_uses_family_substitute() {
+    use crate::ns::W;
+    use crate::props::FontRef;
+    use f_office_xml::{Document, Limits};
+
+    struct LackingFonts;
+    impl crate::Fonts for LackingFonts {
+        fn face(&self, family: &FamilyName, bold: bool, italic: bool) -> Option<crate::ChosenFace> {
+            Only(&["Arial", "Yu Gothic"]).face(family, bold, italic)
+        }
+        fn family_substitute(
+            &self,
+            family: &FamilyName,
+            bold: bool,
+            italic: bool,
+        ) -> Option<crate::ChosenFace> {
+            if family.is("Arial Unicode MS") || family.is("AnsiPanUnicode") {
+                return self.face(&FamilyName::from_static("Arial"), bold, italic);
+            }
+            None
+        }
+        fn family_substitute_name(&self, family: &FamilyName) -> Option<FamilyName> {
+            (family.is("Arial Unicode MS") || family.is("AnsiPanUnicode"))
+                .then_some(FamilyName::from_static("Arial"))
+        }
+        fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+            Joining.glyph(font, ch)
+        }
+        fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+            Joining.advance(font, glyph)
+        }
+    }
+
+    let xml = format!(
+        r#"<w:fonts xmlns:w="{W}">
+            <w:font w:name="Arial Unicode MS">
+                <w:charset w:val="80"/>
+                <w:family w:val="swiss"/>
+                <w:sig w:csb0="003F01FF"/>
+            </w:font>
+            <w:font w:name="AnsiPanUnicode">
+                <w:charset w:val="00"/>
+                <w:family w:val="swiss"/>
+                <w:sig w:csb0="003F01FF"/>
+            </w:font>
+        </w:fonts>"#
+    );
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let table = crate::styles::FontTable::read(&doc, doc.root().unwrap());
+    let theme = crate::styles::Theme::default();
+    let settings = super::ShaperSettings::base();
+
+    let pick = |name: &str, script: super::Script| {
+        let props = RunProps {
+            font_ascii: Some(FontRef::Name(name.into())),
+            font_east_asia: Some(Box::new(FontRef::Name(name.into()))),
+            ..RunProps::default()
+        };
+        let shaper = super::Shaper::new(&LackingFonts, &theme, &table, &settings);
+        let slot = match script {
+            super::Script::EastAsian => props.font_east_asia.as_deref(),
+            super::Script::Latin | super::Script::Complex => props.font_ascii.as_ref(),
+        };
+        let (chosen, _) = shaper.find(slot, &props, script).unwrap();
+        chosen.font.index()
+    };
+
+    // Index 0 = Arial, index 1 = Yu Gothic.
+    // With w:charset="80" (Shift JIS), even pan-Unicode csb0="003F01FF" uses Yu Gothic for Latin
+    // and East Asian, while Complex uses the target's family_substitute (Arial).
+    assert_eq!(pick("Arial Unicode MS", super::Script::Latin), 1);
+    assert_eq!(pick("Arial Unicode MS", super::Script::EastAsian), 1);
+    assert_eq!(pick("Arial Unicode MS", super::Script::Complex), 0);
+    // With w:charset="00" (ANSI), Latin falls through to the target's family_substitute (Arial).
+    assert_eq!(pick("AnsiPanUnicode", super::Script::Latin), 0);
+
+    // asked_and_tried emits "Arial" without "Yu Gothic" for ANSI Arial Unicode MS, and lists
+    // "Yu Gothic" before "Arial" when w:charset="80" is set.
+    let props_ansi = RunProps {
+        font_ascii: Some(FontRef::Name("AnsiPanUnicode".into())),
+        ..RunProps::default()
+    };
+    let shaper = super::Shaper::new(&LackingFonts, &theme, &table, &settings);
+    let (_, tried_ansi) = shaper.asked_and_tried(
+        props_ansi.font_ascii.as_ref(),
+        &props_ansi,
+        super::Script::Latin,
+    );
+    assert!(tried_ansi.iter().any(|f| f == "Arial"), "{tried_ansi:?}");
+    assert!(
+        !tried_ansi.iter().any(|f| f == "Yu Gothic"),
+        "{tried_ansi:?}"
+    );
+    let props_sjis = RunProps {
+        font_ascii: Some(FontRef::Name("Arial Unicode MS".into())),
+        ..RunProps::default()
+    };
+    let (_, tried_sjis) = shaper.asked_and_tried(
+        props_sjis.font_ascii.as_ref(),
+        &props_sjis,
+        super::Script::Latin,
+    );
+    assert!(
+        tried_sjis.iter().any(|f| f == "Yu Gothic"),
+        "{tried_sjis:?}"
+    );
 }

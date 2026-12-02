@@ -188,6 +188,9 @@ pub struct EdgeSteps {
     /// How much nearer than the limit the next glyph's right edge, when it ends short of its
     /// exact edge, makes the edge check move it one dot right ([`Self::with_short_ease`]).
     short_ease: Length,
+    /// The `short_ease` of the glyph placed right before the next glyph: when leaving a synthetic
+    /// bold run for another glyph without synthetic bold, the step out adds this one-dot overhang.
+    before_short_ease: Length,
     /// What the glyphs of the current segment, from its first glyph to the one placed last,
     /// add to their exact advances by how the edge check counts their parts, such as their
     /// character spacing (`CharacterSpacingCount`), in half-EMUs.
@@ -363,9 +366,10 @@ impl EdgeSteps {
         });
     }
 
-    /// Says that the edge check moves the next glyph one dot right when its right edge ends
-    /// `ease` less than the limit short of its exact edge, or more: a synthetic bold glyph under
-    /// `SyntheticBoldWidth::CountsAFontUnit`. Its check on the other side keeps the limit.
+    /// Says that the next glyph carries the synthetic bold overhang `ease` (one dot under
+    /// `SyntheticBoldWidth::CountsAFontUnit`): entering synthetic bold adds `ease` to the glyph's
+    /// right edge in the check, staying inside synthetic bold moves the glyph right `ease` sooner
+    /// on the short side, and leaving synthetic bold adds `ease` to the step out.
     pub const fn with_short_ease(&mut self, ease: Length) {
         self.short_ease = ease;
     }
@@ -731,6 +735,9 @@ impl EdgeSteps {
         let nudge = std::mem::take(&mut self.nudge);
         let next_place = std::mem::take(&mut self.next_place);
         let short_ease = std::mem::take(&mut self.short_ease);
+        let before_short_ease = std::mem::replace(&mut self.before_short_ease, short_ease);
+        let (overhang, right_overhang, ease) =
+            synthetic_bold_overhang(before_short_ease, short_ease);
         self.stepped = if self.previous.is_none() {
             0
         } else {
@@ -772,20 +779,20 @@ impl EdgeSteps {
                     drawn_distance(out_scale, x - exact - extra.length())
                         + unbiased(before_without_bias),
                 );
-                let at = drawn + out + justified + widened;
+                let at = drawn + out + justified + widened + overhang;
                 match next_place {
                     NextPlace::Restepped => self.restepped(device, first, (x, at), counted),
                     NextPlace::EndnoteStart | NextPlace::EndnoteStep => {
                         self.place_endnote(device, next_place, (x, advance), (own + widens, at))
                     }
                     NextPlace::Stepped | NextPlace::NearestExact => {
-                        let right = at + own + widens;
+                        let right = at + own + widens + right_overhang;
                         let near = next_place == NextPlace::NearestExact;
                         self.checked_place(
                             device,
                             (first, x, advance),
                             (at, right),
-                            (limit, short_ease),
+                            (limit, ease),
                             (counted, rounding, near),
                         )
                     }
@@ -1114,6 +1121,20 @@ pub fn counted_spacing_excess(device: &Device, spacing: Length) -> (i64, i64) {
 fn tied_place(device: &Device, first: Length, x: Length) -> Length {
     let (numerator, denominator) = device.exact_scale();
     first + ((x - first) * numerator).div_round(denominator)
+}
+
+/// The synthetic bold overhang adjustments `(step_out, right_edge, short_ease)` for a step from a
+/// glyph with `before` to one with `current` (`SyntheticBoldWidth::CountsAFontUnit`):
+/// - entering synthetic bold adds `current` (one dot) to the glyph's right edge in the check;
+/// - leaving synthetic bold adds `before` (one dot) to the step out of the synthetic bold glyph;
+/// - staying inside synthetic bold keeps `current` as the short-side ease of the edge check.
+const fn synthetic_bold_overhang(before: Length, current: Length) -> (Length, Length, Length) {
+    match (before.units() != 0, current.units() != 0) {
+        (false, false) => (Length::ZERO, Length::ZERO, Length::ZERO),
+        (false, true) => (Length::ZERO, current, Length::ZERO),
+        (true, false) => (before, Length::ZERO, Length::ZERO),
+        (true, true) => (Length::ZERO, Length::ZERO, current),
+    }
 }
 
 /// The dots by which the edge check moves a glyph: -1 when its edge ends too far past its
@@ -1712,6 +1733,69 @@ pub(in crate::grid) mod tests {
             eased
                 .iter()
                 .all(|&moved| moved == 0 || moved == device.dots(1).units())
+        );
+    }
+
+    #[test]
+    fn applies_synthetic_bold_overhang_on_entry_and_exit() {
+        // At 600 dpi (1 dot = 3,048 half-EMUs, edge limit 4,572 = 1.5 dots):
+        let device = Device::per_inch_with(600, |p| p.with_variant(GlyphEdgeCheck::Exact));
+        let dot = device.dots(1);
+        let u = Length::from_units;
+
+        // Leaving synthetic bold adds +1 dot overhang to the step out into regular text.
+        let mut exit = EdgeSteps::default();
+        exit.with_short_ease(dot);
+        assert_eq!(
+            exit.place(&device, NUMBERS_AT_600_DPI, Length::ZERO, dot * 10),
+            Length::ZERO
+        );
+        assert_eq!(
+            exit.place(&device, NUMBERS_AT_600_DPI, dot * 10, dot * 10),
+            dot * 11
+        );
+
+        // Entering synthetic bold adds +1 dot to the glyph's right edge in the check: two 9.7-dot
+        // glyphs (29,566 units, each stepping 10 dots) carry +0.6 dot raw drift, so +1 dot right
+        // overhang puts the checked edge at +1.6 dots (> +1.5) and moves the second glyph -1 dot.
+        let mut enter_long = EdgeSteps::default();
+        let narrow = u(29_566);
+        enter_long.place(&device, NUMBERS_AT_600_DPI, Length::ZERO, narrow);
+        enter_long.with_short_ease(dot);
+        assert_eq!(
+            enter_long.place(&device, NUMBERS_AT_600_DPI, narrow, narrow),
+            dot * 9
+        );
+
+        // Entering synthetic bold does not ease the short side: two 10.4-dot glyphs (31,699 units,
+        // each stepping 10 dots) carry -0.8 dot raw drift. Entering synthetic bold keeps 10 dots,
+        // whereas staying inside synthetic bold moves +1 dot right to 11 dots.
+        let wide = u(31_699);
+        let mut enter_short = EdgeSteps::default();
+        enter_short.place(&device, NUMBERS_AT_600_DPI, Length::ZERO, wide);
+        enter_short.with_short_ease(dot);
+        assert_eq!(
+            enter_short.place(&device, NUMBERS_AT_600_DPI, wide, wide),
+            dot * 10
+        );
+
+        let mut stay_short = EdgeSteps::default();
+        stay_short.with_short_ease(dot);
+        stay_short.place(&device, NUMBERS_AT_600_DPI, Length::ZERO, wide);
+        stay_short.with_short_ease(dot);
+        assert_eq!(
+            stay_short.place(&device, NUMBERS_AT_600_DPI, wide, wide),
+            dot * 11
+        );
+
+        // A tab restarts the steps, so no exit overhang carries across a tab.
+        let mut tabbed = EdgeSteps::default();
+        tabbed.with_short_ease(dot);
+        tabbed.place(&device, NUMBERS_AT_600_DPI, Length::ZERO, dot * 10);
+        tabbed.tab();
+        assert_eq!(
+            tabbed.place(&device, NUMBERS_AT_600_DPI, dot * 20, dot * 10),
+            dot * 20
         );
     }
 

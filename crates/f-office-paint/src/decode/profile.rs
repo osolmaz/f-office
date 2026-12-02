@@ -115,22 +115,7 @@ fn jpeg_segment(data: &[u8], mut at: usize) -> Option<(u8, Range<usize>)> {
 /// The number of components of a JPEG file, from its frame header, or `None` when its
 /// segments do not read up to the frame header.
 pub(super) fn jpeg_components(data: &[u8]) -> Option<u8> {
-    if *data.first_chunk::<2>()? != [0xFF, 0xD8] {
-        return None;
-    }
-    let mut at = 2;
-    loop {
-        let (marker, segment) = jpeg_segment(data, at)?;
-        at = segment.end;
-        match Segment::of(
-            marker,
-            data.get(segment.start.checked_add(4)?..segment.end)?,
-        )? {
-            Segment::Frame(components) => return Some(components),
-            Segment::Scan => return None,
-            Segment::Profile | Segment::Other => {}
-        }
-    }
+    crate::image_header::jpeg_frame(data).map(|frame| frame.components)
 }
 
 /// The byte ranges of the APP2 segments of a JPEG file that hold the pieces of its ICC profile,

@@ -528,6 +528,11 @@ pub enum SpaceKind {
     /// character: a line does not break at it, a justified line does not stretch it, and its ink
     /// still sizes the line.
     Assembly,
+    /// A fixed space that neither breaks words nor strips or hangs at line end: an en space
+    /// (`U+2002`) inside a `FORMTEXT` form field result (Word's visible form blank), or a
+    /// Unicode space (`U+2002`, `U+2003`, `U+2005`, `U+3000`) under non-Korean East Asian
+    /// `w:wordWrap w:val="0"`.
+    Fixed,
 }
 
 /// What the shaper left out of a run's text right before a glyph's character, in reading
@@ -653,15 +658,39 @@ pub enum PunctuationHalf {
     /// Kerning with the following opening bracket took `Length` from this glyph's advance, while
     /// this glyph's own blank half remains open (full em is `advance + Length`).
     OpenShortened(Length),
-    /// Punctuation kerning already removed this glyph's blank half.
+    /// Punctuation kerning already removed this glyph's blank half without shortening this glyph's
+    /// own advance (for example, the second opening bracket in a pair of opening brackets).
     Closed,
+    /// Punctuation kerning already removed this glyph's blank half and shortened its advance by
+    /// half an em (for example, the closing mark before an opening bracket).
+    ClosedShortened,
+    /// The glyph carries no blank half: a stop ([`crate::lines::stop_mark`]) of a run whose
+    /// East Asian language is not East Asian, which names no script to say where the stop's
+    /// blank part lies.
+    Absent,
 }
 
 impl PunctuationHalf {
-    /// Whether this glyph still carries an unclosed blank half for punctuation compression.
+    /// Whether this glyph still carries a blank half for punctuation compression: one that it
+    /// has and that kerning has not closed.
     #[must_use]
     pub const fn is_open(self) -> bool {
-        !matches!(self, Self::Closed)
+        !matches!(self, Self::Closed | Self::ClosedShortened | Self::Absent)
+    }
+
+    /// Whether East Asian punctuation kerning shortened this glyph's advance by half an em.
+    #[must_use]
+    pub const fn is_shortened(self) -> bool {
+        matches!(self, Self::OpenShortened(_) | Self::ClosedShortened)
+    }
+
+    /// Records the half of a character-grid pitch (`w:charSpace`) withheld when a shortened mark
+    /// takes half of the grid pitch instead of the full pitch, keeping [`Self::full_em`] equal to
+    /// the full gridded cell.
+    pub fn add_grid_pitch(&mut self, pitch: Length) {
+        if let Self::OpenShortened(taken) = self {
+            *taken += pitch - pitch.div_toward_zero(2);
+        }
     }
 
     /// The glyph's full-width em before any half-em taken by kerning a following opening bracket.
@@ -669,7 +698,7 @@ impl PunctuationHalf {
     pub fn full_em(self, advance: Length) -> Length {
         match self {
             Self::OpenShortened(taken) => advance + taken,
-            Self::Open | Self::Closed => advance,
+            Self::Open | Self::Closed | Self::ClosedShortened | Self::Absent => advance,
         }
     }
 }

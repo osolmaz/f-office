@@ -15,9 +15,14 @@ use crate::chart::{
     LegendPlace, LegendText, LineForm, LineLook, PlotLayout, PlotPlace, Series, SeriesFill,
     SeriesLabels, SetScale, StyleWidth, Title, all_digits,
 };
+use crate::chart::{BarStacking, DisplayUnits, SecondaryValueAxis};
 use crate::layout::testing::with_layout_on;
-use crate::params::{CHART_LINES_OUTER_GAP, CHART_PLOT_RIGHT};
+use crate::params::{
+    CHART_LEGEND_BOX_GRID_MARGIN, CHART_LEGEND_BOX_GRID_ROOM, CHART_LINES_OUTER_GAP,
+    CHART_PLOT_RIGHT,
+};
 use crate::props::FontRef;
+use crate::quirks::ChartDisplayUnits;
 use crate::quirks::{ChartAxisOrder, ChartDataLabels, ChartPlotArea};
 
 /// A chart of two series in two categories, with the file's `gap` and `overlap`.
@@ -1196,6 +1201,8 @@ fn labelled_columns(first: Decimal, (top, bottom): (Length, Length)) -> Columns 
             position: crate::chart::DataLabelPosition::Default,
             size: 18,
             font: FontRef::MinorLatin,
+            bold: false,
+            italic: false,
             fill: None,
             insets: Edges {
                 left: Length::ZERO,
@@ -2243,6 +2250,8 @@ fn centers_the_data_labels_of_horizontal_bars_on_their_bars_and_keeps_the_gap_be
             position: crate::chart::DataLabelPosition::Default,
             size: 18,
             font: FontRef::MinorLatin,
+            bold: false,
+            italic: false,
             fill: None,
             insets,
             format: LabelFormat::all_digits(),
@@ -2935,10 +2944,170 @@ fn puts_a_legend_in_one_column_at_a_side_and_at_the_bottom_of_its_narrow_box() {
 }
 
 #[test]
-fn leaves_out_a_legend_in_a_box_too_low_for_its_rows_or_in_another_mode() {
-    let edges = [700, 100, 150, 40];
-    let low = boxed_keys_of(&boxed_chart(LegendPlace::Right, edges), edges);
-    assert_eq!(low.keys, []);
+fn puts_a_legend_that_its_box_holds_in_neither_a_row_nor_a_column_in_a_grid() {
+    // Six entries, three of "A" and three of "Longer", in a box at the right that holds three
+    // columns of the widest entry, its room and half a key's side, but not the six in one row:
+    // two rows of three columns, filled row by row.
+    let edges = [600, 100, 330, 200];
+    let mut chart = boxed_chart(LegendPlace::Right, edges);
+    let one = chart.series[0].clone();
+    chart.series = ["A", "Longer", "A", "Longer", "A", "Longer"]
+        .map(|name| Series {
+            name: Some(name.to_owned()),
+            ..one.clone()
+        })
+        .to_vec();
+    let BoxedKeys {
+        keys,
+        edges: area,
+        drawn,
+        side,
+    } = boxed_keys_of(&chart, edges);
+    let width = area.right - area.left;
+    let widest = drawn[1];
+    let each = widest + CHART_LEGEND_BOX_GRID_ROOM + side.div_toward_zero(2);
+    assert!(each.checked_mul(3).unwrap() + CHART_LEGEND_BOX_GRID_MARGIN <= width);
+    assert!(each.checked_mul(4).unwrap() + CHART_LEGEND_BOX_GRID_MARGIN > width);
+    let counted = (drawn[0] + drawn[1] + thousandths(2_847).checked_mul(2).unwrap())
+        .checked_mul(3)
+        .unwrap();
+    assert!(counted > width);
+    // Each column is a third of the box, each row a half; at the right, the widest drawn entry
+    // less half a key's side is centered in its column and the keys stand 0.170 pt before it.
+    let column = width.div_toward_zero(3);
+    let row = (area.bottom - area.top).div_toward_zero(2);
+    let left = area.left + (column - widest + side.div_toward_zero(2)).div_toward_zero(2)
+        - thousandths(170);
+    let middle = area.top + row.div_toward_zero(2);
+    let expected: Vec<(Length, Length)> = (0..6_i64)
+        .map(|index| {
+            (
+                left + column.checked_mul(index % 3).unwrap(),
+                middle + row.checked_mul(index / 3).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(keys, expected);
+}
+
+#[test]
+fn takes_the_most_grid_columns_whose_rooms_and_margin_fit_and_at_least_one() {
+    let (widest, side) = (points(40), points(5));
+    let each = widest + CHART_LEGEND_BOX_GRID_ROOM + side.div_toward_zero(2);
+    let three = each.checked_mul(3).unwrap() + CHART_LEGEND_BOX_GRID_MARGIN;
+    let columns = |width| super::legend::grid_columns(width, widest, side);
+    assert_eq!(columns(three), Some(3));
+    assert_eq!(columns(three - Length::from_units(1)), Some(2));
+    assert_eq!(columns(points(10)), Some(1));
+}
+
+#[test]
+fn shows_the_first_rows_of_a_column_that_its_box_holds() {
+    // A column of "A" and "Longer" at the right, in boxes just lower and just higher than two
+    // rows of 0.8713 of the win line each; the row step of a legend at the right is higher.
+    let (_, lines) = font_line_items(&boxed_chart(LegendPlace::Right, [700, 100, 100, 200]));
+    let two = lines
+        .line
+        .checked_mul(2 * 8_713)
+        .unwrap()
+        .div_toward_zero(10_000);
+    let frame_unit = thousandths(252);
+    let below = two.units() / frame_unit.units() - 1;
+    let step = super::legend::row_step(lines).unwrap();
+    assert!(
+        frame_unit
+            .checked_mul(below + 3)
+            .unwrap()
+            .div_toward_zero(2)
+            < step
+    );
+    let column = |h: i64| {
+        let edges = [700, 100, 100, h];
+        boxed_keys_of(&boxed_chart(LegendPlace::Right, edges), edges)
+    };
+    let low = column(below);
+    let [(_, middle)] = low.keys[..] else {
+        panic!("{:?}", low.keys)
+    };
+    assert_eq!(
+        middle,
+        low.edges.top + (low.edges.bottom - low.edges.top).div_toward_zero(2)
+    );
+    let high = column(below + 3);
+    let row = (high.edges.bottom - high.edges.top).div_toward_zero(2);
+    let middles: Vec<Length> = high.keys.iter().map(|&(_, middle)| middle).collect();
+    assert_eq!(
+        middles,
+        [
+            high.edges.top + row.div_toward_zero(2),
+            high.edges.top + row + row.div_toward_zero(2)
+        ]
+    );
+}
+
+#[test]
+fn puts_a_row_in_a_box_lower_than_its_line_as_in_a_box_of_that_line() {
+    // A box 7.56 pt high, lower than one row counts (0.8713 of the win line): the row stands as
+    // in a box 0.981 of the win line high from the box's top.
+    let edges = [100, 800, 800, 30];
+    let chart = boxed_chart(LegendPlace::Bottom, edges);
+    let (_, lines) = font_line_items(&chart);
+    let low = boxed_keys_of(&chart, edges);
+    let line = lines.line.checked_mul(981).unwrap().div_toward_zero(1_000);
+    assert!(low.edges.bottom - low.edges.top < line);
+    let middle = low.edges.top + line.div_toward_zero(2);
+    assert_eq!(
+        low.keys.iter().map(|&(_, m)| m).collect::<Vec<_>>(),
+        [middle, middle]
+    );
+    // A box between one row's count (0.8713 of the win line) and that line: the box's middle.
+    let count = lines
+        .line
+        .checked_mul(8_713)
+        .unwrap()
+        .div_toward_zero(10_000);
+    let between = (count + line).div_toward_zero(2).units() / thousandths(252).units();
+    let edges = [100, 800, 800, between];
+    let fits = boxed_keys_of(&boxed_chart(LegendPlace::Bottom, edges), edges);
+    let height = fits.edges.bottom - fits.edges.top;
+    assert!(
+        count <= height && height < line,
+        "{count:?} {height:?} {line:?}"
+    );
+    let middle = fits.edges.top + height.div_toward_zero(2);
+    assert_eq!(
+        fits.keys.iter().map(|&(_, m)| m).collect::<Vec<_>>(),
+        [middle, middle]
+    );
+}
+
+#[test]
+fn puts_the_one_shown_row_of_a_grid_in_a_row_with_equal_spaces_and_leaves_out_another_mode() {
+    // Six entries in three columns at the right, in a box lower than two rows: the first row's
+    // three entries stand as one row of the box.
+    let edges = [600, 100, 330, 60];
+    let mut chart = boxed_chart(LegendPlace::Right, edges);
+    let one = chart.series[0].clone();
+    chart.series = ["A", "Longer", "A", "Longer", "A", "Longer"]
+        .map(|name| Series {
+            name: Some(name.to_owned()),
+            ..one.clone()
+        })
+        .to_vec();
+    let BoxedKeys {
+        keys,
+        edges: area,
+        drawn,
+        side,
+    } = boxed_keys_of(&chart, edges);
+    let counted = drawn[0] + drawn[1] + drawn[0] + thousandths(2_847).checked_mul(3).unwrap();
+    let space = (area.right - area.left - counted).div_toward_zero(4);
+    let into = side.div_toward_zero(2).div_toward_zero(2) + thousandths(2_763);
+    let middle = area.top + (area.bottom - area.top).div_toward_zero(2);
+    let first = area.left + space + into;
+    let second = first + drawn[0] + thousandths(2_847) + space;
+    let third = second + drawn[1] + thousandths(2_847) + space;
+    assert_eq!(keys, [(first, middle), (second, middle), (third, middle)]);
     let other = Columns {
         legend_box: LegendBox::Other,
         ..boxed_chart(LegendPlace::Right, edges)
@@ -3063,7 +3232,7 @@ fn reaches_left_by_the_label_that_most_passes_its_middle() {
 /// A chart without a legend and a title, the same chart with the axis titles "Amount" and
 /// "Quarter" at 10 pt, and the same chart with a value axis title too long for its side.
 fn axis_title_charts() -> [Columns; 3] {
-    use crate::chart::{AxisTitle, AxisTitles, TitleText};
+    use crate::chart::{AxisTitle, AxisTitles, TitleAlong, TitleText};
     let title = |line: &str| {
         Some(Box::new(AxisTitle {
             size: 20,
@@ -3075,6 +3244,7 @@ fn axis_title_charts() -> [Columns; 3] {
                 fill: None,
             },
             corner: None,
+            along: TitleAlong::Middle,
         }))
     };
     let plain = Columns {
@@ -3176,6 +3346,50 @@ fn assert_axis_title_places(fonts: &dyn crate::Fonts) {
         axis_title_frame().bottom - CHART_CATEGORY_TITLE_BOTTOM - (lines.line - lines.top)
     );
     assert!(category.glyphs[0].x > plot.left);
+}
+
+#[test]
+fn ends_the_text_of_a_unit_label_below_the_plot_area_top() {
+    use crate::chart::{AxisTitles, TitleAlong};
+    use crate::params::CHART_UNIT_LABEL_END;
+    let [_, middle, _] = axis_title_charts();
+    let mut top = middle.clone();
+    let AxisTitles::Drawn {
+        value: Some(title), ..
+    } = &mut top.axis_titles
+    else {
+        panic!("a value axis title");
+    };
+    title.along = TitleAlong::BelowTop;
+    let frame = axis_title_frame();
+    let mut found = None;
+    crate::layout::testing::with_layout_of(
+        &crate::layout::testing::Fake,
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| {
+            let axis = ValueAxis::of(&middle).unwrap();
+            let plot = layout.font_line_plot(&middle, &axis, frame).unwrap();
+            assert_eq!(layout.font_line_plot(&top, &axis, frame), Some(plot));
+            let centered = layout.axis_title_items(&middle, (&axis, plot), frame);
+            let at_top = layout.axis_title_items(&top, (&axis, plot), frame);
+            found = Some((plot, centered.unwrap(), at_top.unwrap()));
+        },
+    );
+    let (plot, centered, at_top) = found.unwrap();
+    let start = |items: &[Item]| match &items[0] {
+        Item::Glyphs(glyphs) => (glyphs.glyphs[0].x, glyphs.glyphs[0].y),
+        other => panic!("{other:?}"),
+    };
+    // The same place across; along, the centered text starts half its length below the plot
+    // area's middle, and the text at the top ends the parameter below the plot area's top.
+    assert_eq!(start(&at_top).0, start(&centered).0);
+    let length = start(&centered).1 + start(&centered).1 - (plot.top + plot.bottom);
+    let end = start(&at_top).1 - length - plot.top;
+    let unit = Length::from_units(1);
+    assert!(
+        end >= CHART_UNIT_LABEL_END - unit && end <= CHART_UNIT_LABEL_END + unit,
+        "{end:?}"
+    );
 }
 
 #[test]
@@ -3401,6 +3615,7 @@ fn places_manual_axis_titles_and_keeps_scatter_manual_inner_right() {
                 fill: None,
             },
             corner: Some(c),
+            along: crate::chart::TitleAlong::Middle,
         }))
     };
     let (vc, cc) = (corner("0.04", "0.35"), corner("0.40", "0.88"));
@@ -3552,6 +3767,8 @@ fn places_bar_inside_and_line_data_labels_with_marker_clearance() {
             position,
             size: 18,
             font: FontRef::MinorLatin,
+            bold: false,
+            italic: false,
             fill: None,
             insets: Edges {
                 left: Length::from_emus(38_100).unwrap(),
@@ -3788,6 +4005,7 @@ fn lays_out_combo_secondary_right_axis_with_independent_scale_and_right_legend()
         line: ShapeLook::plain(Geometry::Line, None, None),
         ticks: false,
         labels_hidden: false,
+        display_units: None,
     }));
 
     // Primary axis scales only over bar series (0..50), independent of line values (2..9).
@@ -3826,6 +4044,7 @@ fn formats_pie_hamilton_percents_and_two_line_default_separator() {
         first_angle: 0,
         view: None,
         fills: vec![DrawColor::rgb(Rgb::default()); 4],
+        outlines: vec![None; 4],
         labels: PieLabelPlace::Center,
         explosion: PieExplosion {
             series: 0,
@@ -3843,6 +4062,8 @@ fn formats_pie_hamilton_percents_and_two_line_default_separator() {
             position: DataLabelPosition::Center,
             size: 18,
             font: FontRef::MinorLatin,
+            bold: false,
+            italic: false,
             fill: None,
             insets: Edges {
                 left: Length::from_emus(38_100).unwrap(),
@@ -3852,6 +4073,7 @@ fn formats_pie_hamilton_percents_and_two_line_default_separator() {
             },
             format: LabelFormat::all_digits(),
             parts: DataLabelParts {
+                legend_key: crate::chart::LabelKeyMode::Hidden,
                 show_ser_name: false,
                 show_cat_name: true,
                 show_val: false,
@@ -3875,22 +4097,16 @@ fn formats_pie_hamilton_percents_and_two_line_default_separator() {
     assert!(y_46 > y_a);
 }
 
-#[test]
-fn applies_per_point_delete_rich_text_and_manual_layout_offsets() {
-    use crate::chart::{
-        DataLabelParts, DataLabelPosition, PercentMode, PointLabelLayout, PointLabelOverride,
-        PointLabelSpec,
-    };
+/// The text of value labels at the outer end, 9 pt in the minor face, without overrides.
+fn outside_end_values_text() -> DataLabelText {
+    use crate::chart::{DataLabelParts, DataLabelPosition, PercentMode};
 
-    let mut chart = drawn_text_columns();
-    chart.categories = 4;
-    chart.legend = None;
-    chart.title = None;
-    chart.category_names = Some(vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()]);
-    let base_text = DataLabelText {
+    DataLabelText {
         position: DataLabelPosition::OutsideEnd,
         size: 18,
         font: FontRef::MinorLatin,
+        bold: false,
+        italic: false,
         fill: None,
         insets: Edges {
             left: Length::from_emus(38_100).unwrap(),
@@ -3900,6 +4116,7 @@ fn applies_per_point_delete_rich_text_and_manual_layout_offsets() {
         },
         format: LabelFormat::all_digits(),
         parts: DataLabelParts {
+            legend_key: crate::chart::LabelKeyMode::Hidden,
             show_ser_name: false,
             show_cat_name: false,
             show_val: true,
@@ -3908,7 +4125,19 @@ fn applies_per_point_delete_rich_text_and_manual_layout_offsets() {
         },
         show_default: true,
         point_overrides: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn applies_per_point_delete_rich_text_and_manual_layout_offsets() {
+    use crate::chart::{PointLabelLayout, PointLabelOverride, PointLabelSpec};
+
+    let mut chart = drawn_text_columns();
+    chart.categories = 4;
+    chart.legend = None;
+    chart.title = None;
+    chart.category_names = Some(vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()]);
+    let base_text = outside_end_values_text();
     let mut shifted_text = base_text.clone();
     shifted_text.point_overrides.clear();
     let mut rich_text = base_text.clone();
@@ -4196,4 +4425,373 @@ fn tones_the_faces_of_a_3d_column_by_their_shares() {
         super::columns_3d::tone(Rgb { r: 255, g: 0, b: 1 }, (3, 2)),
         [255, 0, 2]
     );
+}
+
+/// Twice the signed area of each outline of `commands`, in square units of [`Length`], its
+/// curves taken by their end points and nineteen points between.
+fn outline_areas(commands: &[PathCommand]) -> Vec<i128> {
+    const STEPS: i128 = 20;
+    let place = |point: Point| (i128::from(point.x.units()), i128::from(point.y.units()));
+    let mut outlines: Vec<Vec<(i128, i128)>> = Vec::new();
+    let mut last = (0, 0);
+    for command in commands {
+        match *command {
+            PathCommand::MoveTo(point) => {
+                last = place(point);
+                outlines.push(vec![last]);
+            }
+            PathCommand::LineTo(point) | PathCommand::QuadTo(_, point) => {
+                last = place(point);
+                outlines.last_mut().unwrap().push(last);
+            }
+            PathCommand::CubicTo(first, second, end) => {
+                let controls = [last, place(first), place(second), place(end)];
+                for step in 1..=STEPS {
+                    let rest = STEPS - step;
+                    let weights = [
+                        rest * rest * rest,
+                        3 * rest * rest * step,
+                        3 * rest * step * step,
+                        step * step * step,
+                    ];
+                    let along = |pick: fn((i128, i128)) -> i128| {
+                        controls
+                            .iter()
+                            .zip(weights)
+                            .map(|(&control, weight)| pick(control) * weight)
+                            .sum::<i128>()
+                            / (STEPS * STEPS * STEPS)
+                    };
+                    let across = along(|corner| corner.0);
+                    let down = along(|corner| corner.1);
+                    outlines.last_mut().unwrap().push((across, down));
+                }
+                last = place(end);
+            }
+            PathCommand::Close => {}
+        }
+    }
+    outlines
+        .iter()
+        .map(|corners| {
+            let next = corners.iter().cycle().skip(1);
+            corners
+                .iter()
+                .zip(next)
+                .map(|(from, to)| from.0 * to.1 - to.0 * from.1)
+                .sum()
+        })
+        .collect()
+}
+
+#[test]
+fn strokes_each_slice_after_its_fill_with_parts_that_all_turn_one_way() {
+    use crate::layout::decisions::SliceStroke;
+    let center = Point {
+        x: points(200),
+        y: points(300),
+    };
+    let red = Rgb { r: 255, g: 0, b: 0 };
+    let blue = Rgb { r: 0, g: 0, b: 255 };
+    let stroke = SliceStroke::Round {
+        color: blue,
+        width: points(2),
+    };
+    let angles = [(0, 90 * 60_000), (90 * 60_000, 270 * 60_000)];
+    let items = super::pie::pie_slices(
+        (center, points(100)),
+        &angles,
+        (&[red, red], &[stroke, SliceStroke::None]),
+        &[0, 0],
+    )
+    .unwrap();
+    let colors: Vec<Rgb> = items
+        .iter()
+        .map(|item| match item {
+            Item::Path(path) => path.color,
+            _ => panic!("not a path"),
+        })
+        .collect();
+    // The first slice's fill and its outline, then the second slice's fill alone.
+    assert_eq!(colors, vec![red, blue, red]);
+    let Item::Path(outline) = &items[1] else {
+        panic!("not a path");
+    };
+    let areas = outline_areas(&outline.commands);
+    // The band of the arc, the bands of the two radii and the discs at the three corners.
+    assert_eq!(areas.len(), 6);
+    let square = i128::from(Length::UNITS_PER_POINT).pow(2);
+    // A disc of radius 1 point: twice its area is 2π square points.
+    let disc = areas[5];
+    assert!(disc.abs() > 6 * square, "{areas:?}");
+    assert!(
+        areas.iter().all(|area| area.signum() == disc.signum()),
+        "{areas:?}"
+    );
+    // The band of the arc is a quarter of the ring between radii 99 and 101 points: twice its
+    // area is 200π square points.
+    let ring = 628_318 * square / 1_000;
+    assert!((areas[0].abs() - ring).abs() < 2 * square, "{areas:?}");
+}
+
+/// A series of `values` in black, without a name or labels.
+fn black_series(values: &[&str]) -> Series {
+    Series {
+        fill: SeriesFill::Color(DrawColor::rgb(Rgb::BLACK)),
+        values: values.iter().map(|value| Some(decimal(value))).collect(),
+        name: None,
+        labels: SeriesLabels::Hidden,
+    }
+}
+
+/// The display units of the unit `unit`, without a label.
+fn units_of(unit: &str) -> DisplayUnits {
+    DisplayUnits {
+        unit: decimal(unit),
+        label: false,
+    }
+}
+
+#[test]
+fn divides_each_series_by_the_display_units_of_its_own_axis() {
+    let mut chart = Columns::plain(
+        vec![
+            black_series(&["40000000", "45000000"]),
+            black_series(&["2000", "9000"]),
+        ],
+        2,
+        ChartGroup::Combo {
+            gap: 150,
+            overlap: 0,
+            stacking: BarStacking::Clustered,
+            bar_count: 1,
+            looks: vec![plain_look()],
+            line_stacking: BarStacking::Clustered,
+        },
+        None,
+    );
+    chart.display_units = Some(units_of("1E6"));
+    chart.scale.max = Some(decimal("50000000"));
+    chart.secondary_axis = Some(Box::new(SecondaryValueAxis {
+        scale: SetScale::default(),
+        format: LabelFormat::all_digits(),
+        label_size: chart.value_label_size,
+        label_fill: None,
+        line: ShapeLook::plain(Geometry::Line, None, None),
+        ticks: false,
+        labels_hidden: false,
+        display_units: Some(units_of("1E3")),
+    }));
+    let divided = chart.in_display_units().unwrap();
+    let values = |chart: &Columns, index: usize| chart.series[index].values.clone();
+    assert_eq!(
+        values(&divided, 0),
+        [Some(decimal("40")), Some(decimal("45"))]
+    );
+    assert_eq!(
+        values(&divided, 1),
+        [Some(decimal("2")), Some(decimal("9"))]
+    );
+    assert_eq!(divided.scale.max, Some(decimal("50")));
+    // Without the secondary axis, every series stands on the value axis.
+    chart.secondary_axis = None;
+    let divided = chart.in_display_units().unwrap();
+    let thousandths = [Some(decimal("0.002")), Some(decimal("0.009"))];
+    assert_eq!(values(&divided, 1), thousandths);
+}
+
+/// The items of `chart` in a frame of 432 by 252 pt on font lines, with the display units
+/// `units`, and whether they show the values in the units and hold the unit labels.
+fn items_in_units(chart: &Columns, units: ChartDisplayUnits) -> (Vec<Item>, bool, bool) {
+    let mut out = None;
+    with_layout_on(
+        |p| p.with_variant(ChartPlotArea::FontLines).with_variant(units),
+        |layout| {
+            let frame = Edges {
+                left: Length::ZERO,
+                top: Length::ZERO,
+                right: points(432),
+                bottom: points(252),
+            };
+            out = layout.columns(chart, frame);
+        },
+    );
+    let (items, drawn) = out.unwrap();
+    (items, drawn.units.values, drawn.units.labels)
+}
+
+#[test]
+fn lays_out_a_chart_in_display_units_as_its_twin_of_divided_values_where_the_target_divides() {
+    let group = ChartGroup::Columns {
+        gap: 150,
+        overlap: 0,
+        stacking: BarStacking::Clustered,
+    };
+    let twin = Columns::plain(
+        vec![black_series(&["612.4", "187.3"])],
+        2,
+        group.clone(),
+        None,
+    );
+    let mut chart = Columns::plain(
+        vec![black_series(&["612400000", "187300000"])],
+        2,
+        group,
+        None,
+    );
+    chart.display_units = Some(units_of("1E6"));
+    let (twin_items, ..) = items_in_units(&twin, ChartDisplayUnits::Divided);
+    let divided = items_in_units(&chart, ChartDisplayUnits::Divided);
+    assert_eq!(divided, (twin_items.clone(), true, true));
+    let (whole_items, shown, _) = items_in_units(&chart, ChartDisplayUnits::Unknown);
+    assert_ne!(whole_items, twin_items);
+    assert!(!shown);
+    chart.display_units = Some(DisplayUnits {
+        label: true,
+        ..units_of("1E6")
+    });
+    let (_, _, labels) = items_in_units(&chart, ChartDisplayUnits::Divided);
+    assert!(!labels);
+}
+
+/// The text and the width of each line of the first data label of [`labelled_columns`] that
+/// shows the category name `name` alone, in a chart frame 432 pt wide under the variant `wrap`.
+fn label_rows_of(name: &str, wrap: crate::quirks::ChartLabelWrap) -> Vec<(String, Length)> {
+    let mut chart = labelled_columns(ABOVE, (Length::ZERO, Length::ZERO));
+    let SeriesLabels::Values(labels) = &mut chart.series[0].labels else {
+        unreachable!("labelled columns show their values")
+    };
+    labels.parts.show_val = false;
+    labels.parts.show_cat_name = true;
+    let point = super::labels::LabelPoint {
+        series_name: None,
+        category_name: Some(name),
+        category_index: 0,
+        value: ABOVE,
+        percent: None,
+        rich_lines: None,
+    };
+    let props = super::labels::data_label_props(labels);
+    let mut rows = Vec::new();
+    with_layout_on(
+        |p| p.with_variant(wrap),
+        |layout| {
+            let lines = layout
+                .data_label_lines(&props, labels, &point, points(432))
+                .unwrap();
+            for (text, _) in lines {
+                let characters = text.glyphs.iter().map(|(_, c)| c.as_str()).collect();
+                rows.push((characters, text.width()));
+            }
+        },
+    );
+    rows
+}
+
+#[test]
+fn wraps_a_data_label_of_its_parts_in_a_fifth_of_the_frame_where_the_target_does() {
+    use crate::quirks::ChartLabelWrap;
+    let name = "long words that wrap within a fifth of the frame on many rows";
+    // Without the rule, the label stands on one line.
+    let one = label_rows_of(name, ChartLabelWrap::Unknown);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].0, name);
+    // With it, each row fits in a fifth of 432 pt, the next word would not, and the rows hold
+    // the words in order.
+    let rows = label_rows_of(name, ChartLabelWrap::FifthOfFrame);
+    assert!(rows.len() > 1);
+    let joined: Vec<&str> = rows.iter().map(|(text, _)| text.as_str()).collect();
+    assert_eq!(joined.join(" "), name);
+    assert!(
+        rows.iter()
+            .all(|(_, width)| *width <= points(432).div_toward_zero(5))
+    );
+    // A name without a space, or one that fits, keeps its one line.
+    assert_eq!(
+        label_rows_of("short name", ChartLabelWrap::FifthOfFrame).len(),
+        1
+    );
+    let unbroken = "x".repeat(40);
+    assert_eq!(
+        label_rows_of(&unbroken, ChartLabelWrap::FifthOfFrame).len(),
+        1
+    );
+}
+
+/// The squares and the glyph runs of the value `2.25` that [`labelled_columns`] without a legend
+/// draws where the target draws its data labels at the outer end, the first series' labels showing the legend
+/// key where `keyed`; and the lines of the labels.
+fn keyed_label_items(
+    keyed: bool,
+) -> (Vec<f_office_paint::Rect>, Vec<(Length, Length)>, LabelLines) {
+    let mut chart = labelled_columns(ABOVE, (Length::ZERO, Length::ZERO));
+    chart.legend = None;
+    if let SeriesLabels::Values(labels) = &mut chart.series[0].labels {
+        labels.parts.legend_key = crate::chart::LabelKeyMode::of(keyed);
+    }
+    let (mut rects, mut runs, mut lines) = (Vec::new(), Vec::new(), None);
+    with_layout_on(
+        |p| {
+            p.with_variant(ChartPlotArea::FontLines)
+                .with_variant(ChartDataLabels::OuterEnd)
+        },
+        |layout| {
+            let SeriesLabels::Values(labels) = &chart.series[1].labels else {
+                panic!("labelled columns show their values");
+            };
+            lines = layout.lines_of(&super::labels::data_label_props(labels));
+            let frame = Edges {
+                left: Length::ZERO,
+                top: Length::ZERO,
+                right: points(432),
+                bottom: points(252),
+            };
+            let (items, drawn) = layout.columns(&chart, frame).unwrap();
+            assert!(drawn.data_labels);
+            for item in items {
+                match item {
+                    Item::Rect(rect) => rects.push(rect),
+                    Item::Glyphs(run) if run.text == "2.25" => {
+                        let first = run.glyphs.first().unwrap();
+                        runs.push((first.x, first.y));
+                    }
+                    _ => {}
+                }
+            }
+        },
+    );
+    // The squares of the labels' key side, which no bar is.
+    let lines = lines.unwrap();
+    let side = lines.of_line(crate::params::CHART_LEGEND_KEY).unwrap();
+    rects.retain(|rect| (rect.width, rect.height) == (side, side));
+    (rects, runs, lines)
+}
+
+#[test]
+fn draws_the_legend_key_of_a_data_label_left_of_its_text_and_centers_the_line() {
+    let (no_squares, plain, _) = keyed_label_items(false);
+    assert!(no_squares.is_empty(), "{no_squares:?}");
+    let (squares, keyed, lines) = keyed_label_items(true);
+    // A key for each label of the first series, of its two categories: a square of the legend
+    // key's side. The first stands left of the first category's label.
+    let side = lines.of_line(crate::params::CHART_LEGEND_KEY).unwrap();
+    assert_eq!(squares.len(), 2);
+    let key = squares.iter().min_by_key(|rect| rect.x).unwrap();
+    // The text starts the gap right of the key, and the second series' label does not move.
+    let half = side.div_toward_zero(2);
+    let gap = half + crate::params::CHART_LABEL_KEY_GAP;
+    let lead = half + crate::params::CHART_LABEL_KEY_LEAD;
+    let (start, baseline) = keyed[0];
+    assert_eq!(start - (key.x + side), gap);
+    assert_eq!(keyed[1], plain[1]);
+    // The line from the lead to the text's end stands where the text alone stood: it grows
+    // by half the key's room at each side, on the same baseline.
+    let half_room = (lead + side + gap).div_toward_zero(2);
+    let moved = (start - plain[0].0 - half_room).units();
+    assert!(moved.abs() <= 1, "{moved}");
+    assert_eq!(baseline, plain[0].1);
+    // The key's middle lies half the win line below the top of the label's line.
+    let key_middle = key.y + side.div_toward_zero(2);
+    let line_middle = baseline - lines.single_top + lines.line.div_toward_zero(2);
+    assert!((key_middle - line_middle).units().abs() <= 1);
 }

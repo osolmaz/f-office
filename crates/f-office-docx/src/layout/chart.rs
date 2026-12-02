@@ -10,8 +10,10 @@ use f_office_paint::{
 };
 use f_office_units::scale::{PERCENT, TENTHS, THOUSANDTHS};
 use f_office_units::{Edges, Length};
+use std::borrow::Cow;
 
-use super::{Layout, decisions};
+use super::Layout;
+use super::decisions::{self, ChartUnits};
 use crate::chart::{
     AxisForms, BarStacking, CategoryCrossing, ChartGroup, Columns, Decimal, LabelFormat,
     LabelPiece, LayoutBox, LayoutCorner, LegendPlace, LineDash, LineLook, Marker, MarkerSymbol,
@@ -1105,7 +1107,7 @@ impl Clusters {
     }
 }
 
-/// Whether a bar chart's items hold all of its data labels ([`DrawnText::data_labels`]): it has
+/// Whether a bar chart's items hold all of its data labels ([`DrawnParts::data_labels`]): it has
 /// no labels of other kinds, and the labels of its values are drawn (`drawn`) or no series
 /// shows them.
 fn holds_all_data_labels(chart: &Columns, drawn: bool) -> bool {
@@ -1208,13 +1210,51 @@ struct SideLines {
     below: LabelLines,
 }
 
-/// Which of a drawn chart's text its items hold.
+/// Which of a drawn chart's parts that a warning can name its items hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct DrawnText {
+pub(super) struct DrawnParts {
     /// Whether they hold the axis labels, the title and the legend.
     pub(super) axes_and_legend: bool,
     /// Whether they hold the data labels of every series that shows them.
     pub(super) data_labels: bool,
+    /// Whether they hold the outline of each slice of a pie that writes one.
+    pub(super) slice_outlines: bool,
+    /// What they show of the display units of the value axes.
+    pub(super) units: UnitParts,
+}
+
+impl DrawnParts {
+    /// The features of the chart that the items leave out, each as the feature that warns of it.
+    pub(super) fn left_out(self) -> impl Iterator<Item = crate::Feature> {
+        [
+            (self.axes_and_legend, crate::Feature::ChartLabels),
+            (self.data_labels, crate::Feature::DataLabels),
+            (self.slice_outlines, crate::Feature::SliceOutline),
+            (self.units.values, crate::Feature::DisplayUnits),
+            (self.units.labels, crate::Feature::DisplayUnitLabel),
+        ]
+        .into_iter()
+        .filter(|&(drawn, _)| !drawn)
+        .map(|(_, feature)| feature)
+    }
+}
+
+/// What the items of a chart show of the display units of its value axes ([`DrawnParts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UnitParts {
+    /// Whether they show the values in the display units of the value axes that write them.
+    pub(super) values: bool,
+    /// Whether they hold the label of the display units of each value axis that shows one.
+    pub(super) labels: bool,
+}
+
+impl UnitParts {
+    /// The values in their units and every label of the units, or a chart without display
+    /// units.
+    pub(super) const ALL: Self = Self {
+        values: true,
+        labels: true,
+    };
 }
 
 /// Whether the chart reserves room for secondary right value-axis labels at `plot.right`.
@@ -1228,7 +1268,7 @@ enum RightLabels {
 /// Dispatch result of [`Layout::special_chart_group`].
 enum SpecialLayout {
     /// Chart group laid out by its own handler (`Pie`, `Doughnut`, or `Bars`).
-    Handled(Option<(Vec<Item>, DrawnText)>),
+    Handled(Option<(Vec<Item>, DrawnParts)>),
     /// Standard vertical column, line, or scatter chart.
     Standard,
 }
@@ -1240,14 +1280,40 @@ impl Layout<'_> {
     /// ([`crate::reader::settings::PlotRules::rule`]); `None` when a step gives no place, such
     /// as an axis whose numbers leave the digits of a decimal or a plot area without room in the
     /// frame, which the caller leaves out with a warning. Says too which of the chart's text the
-    /// items hold ([`DrawnText`]): F-Office draws the axis labels, the title and the legend only
+    /// items hold ([`DrawnParts`]): F-Office draws the axis labels, the title and the legend only
     /// where the rule `FontLines` places them, and each only where its rules hold, and the data
-    /// labels of the bars only where the target's quirk `ChartDataLabels` draws them.
+    /// labels of the bars only where the target's quirk `ChartDataLabels` draws them. A chart
+    /// whose value axis writes display units is laid out with the values that the target's quirk
+    /// `ChartDisplayUnits` gives it ([`decisions::chart_units`]), and with the label of the units
+    /// that the target's quirk `ChartUnitLabel` draws ([`decisions::chart_unit_label`]).
     pub(super) fn columns(
         &mut self,
         chart: &Columns,
         frame: Edges<Length>,
-    ) -> Option<(Vec<Item>, DrawnText)> {
+    ) -> Option<(Vec<Item>, DrawnParts)> {
+        let units = decisions::chart_units(&self.context.quirks, chart);
+        let values = units != ChartUnits::LeftOut;
+        let (shown, labels) = match units {
+            ChartUnits::Divided(mut divided) => {
+                let labels = decisions::chart_unit_label(&self.context.quirks, &mut divided);
+                (Cow::Owned(*divided), labels)
+            }
+            ChartUnits::Whole => (Cow::Borrowed(chart), true),
+            ChartUnits::LeftOut => (Cow::Borrowed(chart), !chart.shows_unit_label()),
+        };
+        let (items, mut drawn) = self.columns_in_units(&shown, frame)?;
+        drawn.units = UnitParts { values, labels };
+        Some((items, drawn))
+    }
+
+    /// The items of the clustered column chart `chart`, whose values are those that it shows,
+    /// in its box on the page, `frame`, and which of its text they hold, as [`Self::columns`]
+    /// says.
+    fn columns_in_units(
+        &mut self,
+        chart: &Columns,
+        frame: Edges<Length>,
+    ) -> Option<(Vec<Item>, DrawnParts)> {
         let rule = decisions::chart_plot_rule(&self.context.quirks, chart)?;
         if let SpecialLayout::Handled(result) = self.special_chart_group(chart, rule, frame) {
             return result;
@@ -1294,9 +1360,11 @@ impl Layout<'_> {
             );
         Some((
             items,
-            DrawnText {
+            DrawnParts {
                 axes_and_legend,
                 data_labels: all_data_labels,
+                slice_outlines: true,
+                units: UnitParts::ALL,
             },
         ))
     }
@@ -1326,6 +1394,7 @@ impl Layout<'_> {
                 first_angle,
                 view,
                 fills,
+                outlines,
                 labels,
                 explosion,
             } => SpecialLayout::Handled(
@@ -1333,7 +1402,7 @@ impl Layout<'_> {
                     .then(|| {
                         self.pie(
                             chart,
-                            (*first_angle, *view, fills, *labels),
+                            (*first_angle, *view, (fills, outlines), *labels),
                             explosion,
                             frame,
                         )
@@ -2587,6 +2656,7 @@ mod columns_3d;
 mod data_table;
 mod labels;
 mod legend;
+mod legend_wraps;
 mod pie;
 mod scatter;
 mod smooth;

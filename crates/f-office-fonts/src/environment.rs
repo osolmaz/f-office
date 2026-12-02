@@ -69,6 +69,22 @@ pub struct FaceName {
     pub style: Option<String>,
 }
 
+/// The target family and optional fixed style resolved from a full or PostScript face name
+/// ([`FontEnvironment::resolve_face_name`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResolvedFaceName<'a> {
+    /// The target family name, such as "Arial".
+    pub family: &'a str,
+    /// The fixed style when resolved from a full face name (such as `"Bold"`), or `None` for a
+    /// PostScript name that keeps the run's style.
+    pub style: Option<&'a str>,
+}
+
+/// Standard legacy style suffixes recognized when splitting a full face name such as
+/// `"Calibri Bold"` or `"Georgia Bold Italic"` against the target's recorded faces.
+const LEGACY_STYLE_SUFFIXES: [&str; 4] = ["Bold Italic", "Bold", "Italic", "Regular"];
+
 /// The faces that the target's font mapper gives a metafile font of a face that the target
 /// lacks, for one character set (`lfCharSet`): one face for each family (`FF_DONTCARE` to
 /// `FF_DECORATIVE`, 0 to 5) and, within each, each pitch (default, fixed and variable, 0 to 2),
@@ -357,6 +373,54 @@ impl FontEnvironment {
             .binary_search_by(|probe| probe.name.cmp_name(name))
             .ok()
             .and_then(|at| self.face_names.get(at))
+    }
+
+    /// Resolves `name` to a target family and optional fixed style: first from the explicit
+    /// `face_names` table (which covers PostScript names and overrides), then by splitting a
+    /// `<Family> <Style>` full face name against the target's recorded [`OwnFace`] entries.
+    /// Returns `None` when `name` itself names a recorded family.
+    #[must_use]
+    pub fn resolve_face_name(&self, name: &str) -> Option<ResolvedFaceName<'_>> {
+        if let Some(entry) = self.face_name(name) {
+            return Some(ResolvedFaceName {
+                family: entry.family.as_str(),
+                style: entry.style.as_deref(),
+            });
+        }
+        let trimmed = name.trim();
+        let asked = FamilyName::new(trimmed);
+        if self.faces.iter().any(|own| asked.is(&own.family)) {
+            return None;
+        }
+        for suffix in LEGACY_STYLE_SUFFIXES {
+            if trimmed.len() <= suffix.len() + 1 {
+                continue;
+            }
+            let split_at = trimmed.len() - suffix.len();
+            if !trimmed.is_char_boundary(split_at) {
+                continue;
+            }
+            let (head, tail) = trimmed.split_at(split_at);
+            if !tail.eq_ignore_ascii_case(suffix) || !head.ends_with(' ') {
+                continue;
+            }
+            let family_part = head.trim_end();
+            if family_part.is_empty() {
+                continue;
+            }
+            let prefix = FamilyName::new(family_part);
+            if let Some(own) = self
+                .faces
+                .iter()
+                .find(|own| prefix.is(&own.family) && own.style.eq_ignore_ascii_case(suffix))
+            {
+                return Some(ResolvedFaceName {
+                    family: own.family.as_str(),
+                    style: Some(own.style.as_str()),
+                });
+            }
+        }
+        None
     }
 
     /// Whether a requested name is in the target's full font listing, when it has one, as

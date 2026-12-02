@@ -170,6 +170,7 @@ impl Layout<'_> {
             narrowest: NARROWEST_WRAP,
             start_past: StartPastWrap::Whole,
             table: true,
+            anchor_order: None,
         };
         let end_square = make_square(end_top, end_bottom);
         if broke {

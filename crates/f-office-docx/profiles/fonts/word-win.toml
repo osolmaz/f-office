@@ -970,6 +970,7 @@ word_uses = "Arial"
 word_uses = "Arial"
 
 [lacking."Arial Unicode MS"]
+word_uses = "Arial"
 
 [lacking."Avenir Next"]
 
@@ -4794,6 +4795,60 @@ family = "Times New Roman"
 
 [face_names."TimesNewRomanPSMT"]
 family = "Times New Roman"
+
+[face_names."宋体"]
+family = "SimSun"
+
+[face_names."微軟正黑體"]
+family = "Microsoft JhengHei"
+
+[face_names."微軟正黑體 Bold"]
+family = "Microsoft JhengHei"
+style = "Bold"
+
+[face_names."微软雅黑"]
+family = "Microsoft YaHei"
+
+[face_names."微软雅黑 Bold"]
+family = "Microsoft YaHei"
+style = "Bold"
+
+[face_names."新細明體"]
+family = "PMingLiU"
+
+[face_names."游ゴシック"]
+family = "Yu Gothic"
+
+[face_names."游ゴシック Bold"]
+family = "Yu Gothic"
+style = "Bold"
+
+[face_names."游ゴシック Regular"]
+family = "Yu Gothic"
+style = "Regular"
+
+[face_names."等线"]
+family = "DengXian"
+
+[face_names."等线 Bold"]
+family = "DengXian"
+style = "Bold"
+
+[face_names."黑体"]
+family = "SimHei"
+
+[face_names."맑은 고딕"]
+family = "Malgun Gothic"
+
+[face_names."맑은 고딕 Bold"]
+family = "Malgun Gothic"
+style = "Bold"
+
+[face_names."ＭＳ ゴシック"]
+family = "MS Gothic"
+
+[face_names."ＭＳ 明朝"]
+family = "MS Mincho"
 
 [symbol_font."Symbol"]
 postscript_name = "SymbolMT"

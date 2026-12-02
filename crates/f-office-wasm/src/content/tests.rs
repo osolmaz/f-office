@@ -80,7 +80,10 @@ fn staged_font_needs_matches_full_layout_across_lists_math_symbols_fields_notes_
         r#"<w:p xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">"#,
         r#"<m:oMath><m:f><m:num><m:r><m:t>x</m:t></m:r></m:num><m:den><m:r><m:t>y</m:t></m:r></m:den></m:f></m:oMath></w:p>"#,
         r#"<w:p><w:r><w:sym w:font="Wingdings" w:char="F0E0"/></w:r></w:p>"#,
-        r#"<w:p><w:fldSimple w:instr=" PAGE "><w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple></w:p>"#,
+        r#"<w:p><w:fldSimple w:instr=" PAGE \* MERGEFORMAT "><w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple></w:p>"#,
+        // A simple field's computed value takes no face of its result run, so neither the scan
+        // nor layout asks for Verdana.
+        r#"<w:p><w:fldSimple w:instr=" PAGE "><w:r><w:rPr><w:rFonts w:ascii="Verdana" w:hAnsi="Verdana"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple></w:p>"#,
         r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><w:t>Ref</w:t></w:r>"#,
         r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><w:footnoteReference w:id="1"/></w:r></w:p>"#,
         r#"<w:sectPr xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
@@ -131,7 +134,92 @@ fn staged_font_needs_matches_full_layout_across_lists_math_symbols_fields_notes_
             "missing {expected} in staged font_needs: {staged:?}"
         );
     }
+    assert!(!staged_families.contains(&Some("Verdana")), "{staged:?}");
     assert_eq!(to_set(&staged), to_set(&layout_needs));
+}
+
+#[test]
+fn document_font_needs_resolves_face_names_symbols_and_pan_unicode() {
+    use f_office_docx::testing::{WordParts, docx as docx_builder};
+    use f_office_fonts::FontDb;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Arial Unicode MS with w:charset="80" (Shift JIS) routes through Yu Gothic on Word for
+    // Windows, while an ANSI (w:charset="00") or untabled entry uses word_uses = "Arial".
+    let font_table = concat!(
+        r#"<w:font w:name="Arial Unicode MS"><w:charset w:val="00"/>"#,
+        r#"<w:sig w:csb0="003F01FF" w:csb1="00000000"/></w:font>"#,
+    );
+    let run = |family: &str, text: &str| {
+        format!(
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="{family}" w:hAnsi="{family}"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let body = format!(
+        "{}{}{}{}",
+        run("Arial Bold", "Heading"),
+        run("Calibri Bold", "Subheading"),
+        r#"<w:p><w:r><w:sym w:font="Symbol" w:char="F0B7"/></w:r></w:p>"#,
+        run("Arial Unicode MS", "Clause"),
+    );
+    let bytes = docx_builder(&body)
+        .plain_styles()
+        .word_part(
+            "rFontTable",
+            "fontTable",
+            "fontTable.xml",
+            "fonts",
+            font_table,
+        )
+        .zip()
+        .unwrap();
+
+    let options = Options::default();
+    let staged = Renderer::fonts_needed(&bytes, &options).unwrap();
+    let full = f_office::Document::open(&bytes, &FontDb::default(), &options).unwrap();
+    let layout_needs = font_needs(&full.warnings);
+
+    let to_set = |list: &[FontNeed]| -> BTreeSet<(Option<String>, Vec<String>)> {
+        list.iter()
+            .map(|n| (n.family.clone(), n.tried.clone()))
+            .collect()
+    };
+    assert_eq!(to_set(&staged), to_set(&layout_needs));
+
+    let by_family: BTreeMap<&str, &[String]> = staged
+        .iter()
+        .filter_map(|n| Some((n.family.as_deref()?, n.tried.as_slice())))
+        .collect();
+
+    assert!(
+        by_family
+            .get("Symbol")
+            .is_some_and(|t| t.iter().any(|name| name == "Noto Symbols CF")),
+        "Symbol must request Noto Symbols CF: {by_family:?}"
+    );
+    assert!(
+        by_family
+            .get("Arial Bold")
+            .is_some_and(|t| t.iter().any(|name| name == "Arial")),
+        "Arial Bold must include base family Arial: {by_family:?}"
+    );
+    assert!(
+        by_family
+            .get("Calibri Bold")
+            .is_some_and(|t| t.iter().any(|name| name == "Calibri")),
+        "Calibri Bold must include base family Calibri: {by_family:?}"
+    );
+    let aums = by_family
+        .get("Arial Unicode MS")
+        .expect("Arial Unicode MS must appear in font_needs");
+    assert!(
+        aums.iter().any(|name| name == "Arial"),
+        "Arial Unicode MS (Latin) must include Arial: {aums:?}"
+    );
+    assert!(
+        !aums.iter().any(|name| name == "Yu Gothic"),
+        "Arial Unicode MS (Latin) must not trigger Yu Gothic / Noto Sans JP CF: {aums:?}"
+    );
 }
 
 #[test]

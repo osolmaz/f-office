@@ -3,7 +3,7 @@
 //! only the names that the file uses to point at a part or a font, as `f_office_warnings::Name`
 //! keeps them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use f_office_emf::Frame;
@@ -272,8 +272,9 @@ pub enum Feature {
     /// A rotation of a VML shape or picture other than a whole number of quarter turns
     /// (`rotation` in its CSS `style`): the shape or the picture is drawn upright.
     VmlRotation,
-    /// A color change of a VML picture in its text line (`gain`, `blacklevel`, `grayscale` or
-    /// `bilevel` of `v:imagedata`): the picture keeps its own colors.
+    /// An unsupported or unreadable color change of a VML picture (`embosscolor`,
+    /// `recolortarget`, or an unreadable `gain`, `blacklevel`, or `chromakey` on `v:imagedata`):
+    /// the unsupported attribute is ignored.
     VmlPictureColors,
     /// A text box of a VML picture in its text line (a `v:textbox` with `w:txbxContent` of a
     /// `v:shape` whose `v:imagedata` names an image): the picture is drawn without its text
@@ -438,6 +439,23 @@ pub enum Feature {
     /// does not draw: the chart is drawn without them. One warning for each chart whose series
     /// show data labels.
     DataLabels,
+    /// The outline of a pie's slices (`a:ln` of the shape properties of a point or a series of
+    /// `c:pieChart` or `c:pie3DChart`) that F-Office does not draw: a line of a 3-D pie, a join
+    /// other than round (`a:miter`, `a:bevel`), a dash, a compound line, or any outline on a
+    /// target whose slice outlines are not known. The pie is drawn without it. One warning for
+    /// each such pie.
+    SliceOutline,
+    /// The display units of a chart's value axis (`c:dispUnits`) on a target whose display
+    /// units are not known, or with a value that a unit divides out of range: the chart shows its
+    /// whole values. One warning for each such chart.
+    DisplayUnits,
+    /// The label of a value axis' display units (`c:dispUnitsLbl`), which F-Office does not
+    /// draw: the chart is drawn without it and without its room. One warning for each such chart.
+    DisplayUnitLabel,
+    /// A non-empty continuation notice (`w:footnote` or `w:endnote` with
+    /// `w:type="continuationNotice"`) for a note that splits across pages: F-Office does not draw
+    /// the notice below the split note. Empty boilerplate notices give no warning.
+    ContinuationNotice,
 }
 
 /// What F-Office does not draw of a drawing group's own **group transform**.
@@ -460,7 +478,7 @@ impl GroupTransform {
 impl Feature {
     /// Every feature, in the order of their declaration, each kind once: a feature that says
     /// what is not drawn takes its first value, such as [`GroupTransform::Turn`].
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 46] = [
         Self::VmlGeometry,
         Self::VmlRotation,
         Self::VmlPictureColors,
@@ -503,6 +521,10 @@ impl Feature {
         Self::PictureBullet,
         Self::NoteMarkInBox,
         Self::DataLabels,
+        Self::SliceOutline,
+        Self::DisplayUnits,
+        Self::DisplayUnitLabel,
+        Self::ContinuationNotice,
     ];
 
     /// The kind of the warning of the feature, as [`Warning::kind`] gives it.
@@ -551,6 +573,10 @@ impl Feature {
             Self::PictureBullet => "picture-bullet-not-supported",
             Self::NoteMarkInBox => "note-mark-in-box-not-supported",
             Self::DataLabels => "data-labels-not-supported",
+            Self::SliceOutline => "slice-outline-not-supported",
+            Self::DisplayUnits => "display-units-not-supported",
+            Self::DisplayUnitLabel => "display-unit-label-not-supported",
+            Self::ContinuationNotice => "continuation-notice-not-supported",
         }
     }
 }
@@ -718,6 +744,21 @@ impl fmt::Display for Feature {
             Self::DataLabels => {
                 "a data label of a chart is not supported, and the chart is drawn without its \
                  data labels"
+            }
+            Self::SliceOutline => {
+                "an outline of a pie's slices is not supported, and the pie is drawn without it"
+            }
+            Self::DisplayUnits => {
+                "the division of a chart's values by the display units of its value axis is not \
+                 supported, and the chart shows its whole values"
+            }
+            Self::DisplayUnitLabel => {
+                "the label of a value axis' display units is not supported, and the chart is \
+                 drawn without it"
+            }
+            Self::ContinuationNotice => {
+                "a continuation notice for a split footnote or endnote is not supported, and it \
+                 is not drawn"
             }
         })
     }
@@ -970,10 +1011,10 @@ pub enum Limit {
     /// end at a continuous section break and fit within no trial, which keeps its columns as
     /// they fill.
     BalanceTrials,
-    /// The most items of a page with the dashes of table lines (`MAX_DASHED_PAGE_ITEMS`): a
-    /// piece of a dashed table line whose dashes would take its page beyond them, which is
-    /// drawn whole.
-    TableDashes,
+    /// The most items of a page with the dashes of border lines (`MAX_DASHED_PAGE_ITEMS`): a
+    /// piece of a dashed table line or paragraph border line whose dashes would take its page
+    /// beyond them, which is drawn whole.
+    DashedItems,
     /// The range of a length: a line of a table row whose edges lie beyond it, which no file
     /// gives, since every length that a reader takes lies within `Length::FILE_LIMIT`, and
     /// which leaves the row's lines whole, not cut at their junctions.
@@ -1018,6 +1059,42 @@ impl Warning {
             Self::Metafile { warning, .. } => warning.kind(),
             Self::DrawingMl { warning, .. } => warning.kind(),
             Self::FeatureNotSupported { feature, .. } => feature.kind(),
+        }
+    }
+
+    /// The fidelity omission category of this warning, or `None` when the warning is tracked
+    /// separately through font records or missing-glyph counts.
+    ///
+    /// Matched exhaustively inside `f-office-docx` so adding a new [`Warning`] or [`Drawing`]
+    /// variant requires classifying it here rather than silently ignoring it.
+    #[must_use]
+    pub const fn omission_class(&self) -> Option<&'static str> {
+        match self {
+            Self::FontSubstituted { .. }
+            | Self::TextNotDrawn { .. }
+            | Self::FontNotFound { .. }
+            | Self::GlyphMissing { .. } => None,
+            Self::DrawingSkipped { drawing, .. } => Some(match drawing {
+                Drawing::Chart => "chart-skipped",
+                Drawing::Picture => "picture-skipped",
+                Drawing::SmartArt => "smartart-skipped",
+                Drawing::Shape => "shape-skipped",
+            }),
+            Self::PartSkipped { .. } | Self::RelationshipsSkipped { .. } => Some("part-skipped"),
+            Self::NoteMissing { .. } => Some("note-missing"),
+            Self::ScriptNotShaped { .. } => Some("script-not-shaped"),
+            Self::FontFileNotRead { .. } => Some("font-file-not-read"),
+            Self::ArtBorderNotDrawn { .. } => Some("art-border-not-drawn"),
+            Self::WrapPolygonSkipped { .. } => Some("wrap-approximated"),
+            Self::ValueNotSupported { .. } | Self::FeatureNotSupported { .. } => {
+                Some("feature-approximated")
+            }
+            Self::InkNotMeasured { .. } => Some("ink-not-measured"),
+            Self::InvalidValue { .. }
+            | Self::NoteIdRepeated { .. }
+            | Self::UndeclaredPrefix { .. }
+            | Self::LimitReached { .. } => Some("document-limit-or-invalid"),
+            Self::Metafile { .. } | Self::DrawingMl { .. } => Some("drawing-detail-skipped"),
         }
     }
 }
@@ -1212,15 +1289,69 @@ impl fmt::Display for UnicodeBlock {
     }
 }
 
-/// A font family requested by the document that resolved natively to a face of that family.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MatchedFont {
-    /// The family requested by the document.
-    pub asked: Name,
+/// How a font family requested by the document resolved during layout.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FontOutcome {
+    /// Resolved natively to a face of the requested family (installed or document-embedded).
+    Native,
+    /// Resolved to another family as a stand-in or fallback.
+    Substituted(SubstituteLayout),
+    /// No face could be found to draw the requested family.
+    Missing,
+}
+
+impl FontOutcome {
+    /// Stable kebab-case classification of how this font family resolved.
+    ///
+    /// Matched exhaustively inside `f-office-docx` so adding a new [`FontOutcome`] or
+    /// [`SubstituteLayout`] variant requires classifying it here.
+    #[must_use]
+    pub const fn match_kind(&self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Missing => "missing",
+            Self::Substituted(layout) => match layout {
+                SubstituteLayout::Exact => "exact-stand-in",
+                SubstituteLayout::Metrics => "metric-stand-in",
+                SubstituteLayout::OtherVersion { .. } => "other-version",
+                SubstituteLayout::Fallback => "fallback",
+                SubstituteLayout::Widths => "widths",
+            },
+        }
+    }
+}
+
+/// The resolved outcome for one font family touched during layout.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct FontRecord {
+    /// The family requested by the document, or `None` when no family was named.
+    pub asked: Option<Name>,
     /// The family name of the face that drew it, when known.
     pub used: Option<Name>,
     /// The version of the face that drew it, when known.
     pub version: Option<Name>,
+    /// How the requested family resolved.
+    pub outcome: FontOutcome,
+}
+
+impl FontRecord {
+    /// Creates one font resolution record.
+    #[must_use]
+    pub const fn new(
+        asked: Option<Name>,
+        used: Option<Name>,
+        version: Option<Name>,
+        outcome: FontOutcome,
+    ) -> Self {
+        Self {
+            asked,
+            used,
+            version,
+            outcome,
+        }
+    }
 }
 
 /// How the layout of a face that draws another family stands to that family's layout.
@@ -1434,8 +1565,8 @@ impl fmt::Display for Limit {
                 "a section's balanced columns fit within no trial that F-Office makes, and they \
                  stay as they fill"
             }
-            Self::TableDashes => {
-                "a page's table lines have more dashes than F-Office draws, and a line past the \
+            Self::DashedItems => {
+                "a page's border lines have more dashes than F-Office draws, and a line past the \
                  limit is drawn whole"
             }
             Self::LineRange => {
@@ -1635,17 +1766,86 @@ pub(crate) fn collect_missing_glyphs(
     }
 }
 
-/// Returns deduplicated native font matches recorded in `notes`.
-pub(crate) fn matched_fonts(notes: &FontNotes, fonts: &dyn Fonts) -> Vec<MatchedFont> {
-    let mut seen = BTreeSet::new();
-    for (asked, font) in &notes.matched {
-        seen.insert(MatchedFont {
-            asked: Name::new(asked),
-            used: font_family_name(fonts, *font),
-            version: fonts.face_version(*font).map(|version| Name::new(&version)),
-        });
+/// Returns deduplicated per-family font resolution records derived directly from `notes`:
+/// substituted families first, then missing families not already resolved by substitution, then
+/// native matches not already covered by a non-native outcome.
+pub(crate) fn font_records(notes: &FontNotes, fonts: &dyn Fonts) -> Vec<FontRecord> {
+    let mut records = Vec::new();
+    let mut seen = HashSet::new();
+    let mut substituted_asked = HashSet::new();
+    let mut non_native_asked = HashSet::new();
+
+    for ((asked, font), resolution) in &notes.substituted {
+        let layout = match resolution {
+            FontResolution::Fallback => SubstituteLayout::Fallback,
+            FontResolution::StandIn => fonts.substitute_layout(&FamilyName::new(asked), *font),
+        };
+        let key = asked.to_ascii_lowercase();
+        substituted_asked.insert(key.clone());
+        non_native_asked.insert(key);
+        push_font_record(
+            FontRecord {
+                asked: Some(Name::new(asked)),
+                used: font_family_name(fonts, *font),
+                version: fonts.face_version(*font).map(|version| Name::new(&version)),
+                outcome: FontOutcome::Substituted(layout),
+            },
+            &mut records,
+            &mut seen,
+        );
     }
-    seen.into_iter().collect()
+
+    for (asked, _) in notes
+        .not_drawn
+        .iter()
+        .chain(notes.faceless.difference(&notes.not_drawn))
+    {
+        if let Some(name) = asked.as_deref() {
+            let key = name.to_ascii_lowercase();
+            if substituted_asked.contains(&key) {
+                continue;
+            }
+            non_native_asked.insert(key);
+        }
+        push_font_record(
+            FontRecord {
+                asked: asked.as_deref().map(Name::new),
+                used: None,
+                version: None,
+                outcome: FontOutcome::Missing,
+            },
+            &mut records,
+            &mut seen,
+        );
+    }
+
+    for (asked, font) in &notes.matched {
+        if non_native_asked.contains(&asked.to_ascii_lowercase()) {
+            continue;
+        }
+        push_font_record(
+            FontRecord {
+                asked: Some(Name::new(asked)),
+                used: font_family_name(fonts, *font),
+                version: fonts.face_version(*font).map(|version| Name::new(&version)),
+                outcome: FontOutcome::Native,
+            },
+            &mut records,
+            &mut seen,
+        );
+    }
+
+    records
+}
+
+fn push_font_record(
+    record: FontRecord,
+    records: &mut Vec<FontRecord>,
+    seen: &mut HashSet<FontRecord>,
+) {
+    if seen.insert(record.clone()) {
+        records.push(record);
+    }
 }
 
 fn push_font_failures(notes: &FontNotes, fonts: &dyn Fonts, warnings: &mut Warnings) {

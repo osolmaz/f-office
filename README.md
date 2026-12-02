@@ -60,7 +60,7 @@ foffice diff report.docx report-v2.docx --outdir diff
 foffice skill --outdir .agents/skills
 ```
 
-By default, `foffice` bundles open metric-compatible fonts from [Compatifont](https://github.com/osolmaz/compatifont) (OFL-1.1) covering Arial, Arial Narrow, Times New Roman, Calibri, Cambria, Cambria Math, Aptos, Aptos Display, Courier New, Georgia, Segoe UI, Comic Sans MS, and the Office symbol fonts when those fonts are not installed on your system.
+By default, `foffice` bundles open metric-compatible fonts from [Compatifont](https://github.com/osolmaz/compatifont) (OFL-1.1) covering Arial, Arial Narrow, Arial Black, Times New Roman, Calibri, Cambria, Cambria Math, Aptos, Aptos Display, Courier New, Georgia, Segoe UI, Comic Sans MS, and the Office symbol fonts when those fonts are not installed on your system.
 
 ## Use from Rust
 

@@ -128,6 +128,69 @@ fn takes_the_widths_of_grid_columns_without_a_width_from_the_cells() {
     assert_eq!(at(&shared), at(&written(&[4680, 4680])));
 }
 
+#[test]
+fn scales_or_clamps_gridless_percent_cells_and_resolves_percent_table_room_by_mode() {
+    use std::fmt::Write as _;
+    let pct_row = |pcts: [u32; 3]| {
+        let mut out = String::from("<w:tr>");
+        for ((pct, jc), text) in pcts
+            .into_iter()
+            .zip(["left", "center", "right"])
+            .zip(["a", "b", "c"])
+        {
+            let _ = write!(
+                out,
+                r#"<w:tc><w:tcPr><w:tcW w:w="{pct}" w:type="pct"/></w:tcPr><w:p><w:pPr><w:jc w:val="{jc}"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"#
+            );
+        }
+        out.push_str("</w:tr>");
+        out
+    };
+    let at = |tbl_pr: &str, pcts: [u32; 3], mode: u32| {
+        let body = format!(
+            "<w:tbl><w:tblPr>{tbl_pr}</w:tblPr>{}</w:tbl>",
+            pct_row(pcts)
+        );
+        let list = lay_out(&body, NORMAL, Some(mode));
+        (find(&list, 'a').1, find(&list, 'b').1, find(&list, 'c').1)
+    };
+    let whole = r#"<w:tblW w:w="5000" w:type="pct"/>"#;
+    // Sums below 5,000 scale proportionally to fill the table (1000/2000/1000 == 1250/2500/1250).
+    assert_eq!(
+        at(whole, [1000, 2000, 1000], 15),
+        at(whole, [1250, 2500, 1250], 15)
+    );
+    // Sums above 5,000 clamp left to right at 5,000 (2000/2000/2000 == 2000/2000/1000).
+    assert_eq!(
+        at(whole, [2000, 2000, 2000], 15),
+        at(whole, [2000, 2000, 1000], 15)
+    );
+    // Before mode 15, 100% of a percentage tblW adds the outer left and right cell margins
+    // (9360 + 120 + 120 = 9600 twips), while from mode 15 on it stays at the column room (9360).
+    let mar120 = r#"<w:tblCellMar><w:left w:w="120" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tblCellMar>"#;
+    let dxa = |w: u32| format!(r#"<w:tblW w:w="{w}" w:type="dxa"/>"#);
+    let m15_m = at(&format!("{whole}{mar120}"), [1650, 1650, 1650], 15);
+    let m14_m = at(&format!("{whole}{mar120}"), [1650, 1650, 1650], 14);
+    assert_eq!(
+        m15_m,
+        at(&format!("{}{mar120}", dxa(9360)), [1650, 1650, 1650], 15)
+    );
+    assert_eq!(
+        m14_m,
+        at(&format!("{}{mar120}", dxa(9600)), [1650, 1650, 1650], 14)
+    );
+    assert!(m14_m.2 > m15_m.2);
+    // From mode 15 on, 100% of a percentage tblW subtracts half the outer left and right borders
+    // (SINGLE is 10 twips wide, so 9360 - 5 - 5 = 9350 twips).
+    let borders = format!("<w:tblBorders><w:left {SINGLE}/><w:right {SINGLE}/></w:tblBorders>");
+    let m15_b = at(&format!("{whole}{borders}"), [1650, 1650, 1650], 15);
+    assert_eq!(
+        m15_b,
+        at(&format!("{}{borders}", dxa(9350)), [1650, 1650, 1650], 15)
+    );
+    assert!(m15_b.2 < at(whole, [1650, 1650, 1650], 15).2);
+}
+
 /// A table of two cells with single borders on all sides, followed by a paragraph.
 fn bordered() -> String {
     let borders = format!(

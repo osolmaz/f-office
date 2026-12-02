@@ -80,8 +80,8 @@ fn writes_the_pages_of_a_docx_file_with_a_font_subset() {
     let document = Document::open(&file, &fonts, &Options::base())
         .unwrap()
         .value;
-    let pdf = document.write_pdf(&fonts).unwrap().value;
-    let written = f_office_pdf::write_pdf(document.display_list(), &fonts);
+    let pdf = document.write_pdf().unwrap().value;
+    let written = f_office_pdf::write_pdf(document.display_list(), document.fonts());
     assert_eq!(pdf, written.unwrap().value);
     assert!(pdf.len() < 12_000, "{}", pdf.len());
     assert_eq!(Pdf::new(pdf).unwrap().pages().len(), document.page_count());
@@ -95,7 +95,7 @@ fn jaccards_against_the_raster(settings: RenderSettings) -> Vec<f64> {
     let document = Document::open(&file, &fonts, &Options::base())
         .unwrap()
         .value;
-    let drawn = draw_pdf(&document.write_pdf(&fonts).unwrap().value, settings);
+    let drawn = draw_pdf(&document.write_pdf().unwrap().value, settings);
     assert_eq!(drawn.len(), document.page_count());
     let pages = document.pages().iter().zip(&drawn);
     pages
@@ -134,4 +134,92 @@ fn draws_like_the_raster_of_the_display_list_without_hinting() {
     for jaccard in jaccards_against_the_raster(plain) {
         assert!(jaccard > 0.995, "{jaccard}");
     }
+}
+
+fn embedded_odttf_docx() -> Vec<u8> {
+    use crate::test_fonts::CARLITO;
+
+    let guid = "{1A889E35-5035-426C-8991-AC4C48147CC6}";
+    let key: [u8; 16] = [
+        0xC6, 0x7C, 0x14, 0x48, 0x4C, 0xAC, 0x91, 0x89, 0x6C, 0x42, 0x35, 0x50, 0x35, 0x9E, 0x88,
+        0x1A,
+    ];
+    let mut obfuscated = CARLITO.to_vec();
+    for (byte, &mask) in obfuscated.iter_mut().take(32).zip(key.iter().cycle()) {
+        *byte ^= mask;
+    }
+
+    let embedded_body = format!(
+        r#"<w:p><w:pPr><w:rPr>{CARLITO_FONTS}</w:rPr></w:pPr><w:r>{CARLITO_RUN}<w:t xml:space="preserve">The quick brown fox jumps over the lazy dog.</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="6000" w:h="4000"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr>"#
+    );
+    let font_table = format!(
+        r#"<w:font w:name="Carlito"><w:embedRegular xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rFont1" w:fontKey="{guid}"/></w:font>"#
+    );
+    testing::docx(&embedded_body)
+        .plain_styles()
+        .word_part(
+            "rFontTable",
+            "fontTable",
+            "fontTable.xml",
+            "fonts",
+            &font_table,
+        )
+        .relationship("word/fontTable.xml", "rFont1", "font", "fonts/font1.odttf")
+        .part("word/fonts/font1.odttf", obfuscated)
+        .zip()
+        .unwrap()
+}
+
+#[test]
+fn opens_and_renders_obfuscated_odttf_embedded_font_without_mutating_base_font_db() {
+    use crate::{FidelityLevel, FontDb, FontMatchKind};
+
+    let file = embedded_odttf_docx();
+    let base = FontDb::new();
+    let opened = Document::open(&file, &base, &Options::base()).unwrap();
+    assert!(base.is_empty());
+    assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+    assert_eq!(opened.value.fidelity().level, FidelityLevel::Exact);
+    let native_carlito = opened.value.fidelity().fonts.iter().any(|font| {
+        font.asked.as_ref().map(crate::Name::as_str) == Some("Carlito")
+            && font.match_kind == FontMatchKind::Native
+    });
+    assert!(native_carlito);
+
+    let pdf = opened.value.write_pdf().unwrap().value;
+    let plain = RenderSettings {
+        hinting: false,
+        glyph_caching: false,
+        ..RenderSettings::default()
+    };
+    let drawn = draw_pdf(&pdf, plain);
+    let raster =
+        f_office_raster::render_page(opened.value.page(0).unwrap(), opened.value.fonts(), DPI)
+            .unwrap()
+            .value;
+    assert!(ink_jaccard(&raster.to_gray(), &drawn[0]) > 0.995);
+}
+
+#[test]
+fn incremental_open_and_font_needs_use_embedded_odttf_fonts() {
+    use crate::{ArtPictures, FidelityLevel, FontDb, PreparedDocument};
+
+    let file = embedded_odttf_docx();
+    let prepared = PreparedDocument::open(&file, &Options::base()).unwrap();
+    let needs = prepared.font_needs();
+    assert!(
+        !needs
+            .iter()
+            .any(|(asked, _)| asked.as_deref() == Some("Carlito")),
+        "embedded font should not appear in font_needs: {needs:?}"
+    );
+
+    let base = FontDb::new();
+    let art = ArtPictures::new();
+    let (mut doc, cont, _progress) = Document::begin_open_prepared(prepared, &base, &art).unwrap();
+    if let Some(cont) = cont {
+        cont.finish(&mut doc.value, &base, &art).unwrap();
+    }
+    assert_eq!(doc.value.fidelity().level, FidelityLevel::Exact);
+    assert!(doc.value.write_pdf().is_ok());
 }

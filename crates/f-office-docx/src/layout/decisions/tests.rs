@@ -1,17 +1,88 @@
 //! The layout's target decisions on the variants of their quirks.
 
 use super::{
-    end_space_fit, inline_picture_cut, kept_end_spaces, property_date, single_underline,
-    top_band_rows,
+    ChartUnits, SliceStroke, chart_unit_label, chart_units, end_space_fit, inline_picture_cut,
+    kept_end_spaces, property_date, shrinks_marks_of_every_line, single_underline, slice_stroke,
+    top_band_rows, vml_metafile_shift,
+};
+use crate::chart::{
+    BarStacking, ChartGroup, Columns, Decimal, DisplayUnits, LineJoin, Series, SeriesFill,
+    SeriesLabels, SliceOutline,
 };
 use crate::dates::DateTime;
 use crate::grid::Device;
 use crate::lines::EndSpaceFit;
+use crate::mode::{CompatibilityMode, ModeRules};
 use crate::profile::Profile;
 use crate::quirks::{
-    CellTopBand, EastAsianUnderline, InlinePictureClip, PropertyDateZone, RightToLeftEndSpace,
+    CellTopBand, ChartDisplayUnits, ChartSliceOutline, ChartUnitLabel, EastAsianUnderline,
+    InlinePictureClip, MarkShrinkBefore15, PropertyDateZone, RightToLeftEndSpace, VmlPictureRoom,
 };
+use f_office_drawingml::shape::{CompoundLine, Geometry, ShapeLook};
+use f_office_drawingml::theme::ShapeTheme;
+use f_office_paint::Rgb;
 use f_office_units::Length;
+
+/// A red outline of one point's width with the join `join`, dashed or not.
+fn red_outline(join: LineJoin, dashed: bool) -> SliceOutline {
+    let red = Rgb { r: 255, g: 0, b: 0 };
+    SliceOutline {
+        look: ShapeLook::plain(
+            Geometry::Line,
+            None,
+            Some((red, Length::from_units(Length::UNITS_PER_POINT))),
+        ),
+        join,
+        dashed,
+        solid_fill: true,
+    }
+}
+
+#[test]
+fn strokes_a_solid_slice_outline_with_a_round_join_or_none_where_the_target_does() {
+    let round = Profile::base()
+        .with_variant(ChartSliceOutline::RoundJoins)
+        .quirks();
+    let theme = ShapeTheme::default();
+    let stroked = SliceStroke::Round {
+        color: Rgb { r: 255, g: 0, b: 0 },
+        width: Length::from_units(Length::UNITS_PER_POINT),
+    };
+    for join in [LineJoin::Unwritten, LineJoin::Round] {
+        let found = slice_stroke(&round, Some(&red_outline(join, false)), &theme);
+        assert_eq!(found, stroked);
+    }
+    assert_eq!(slice_stroke(&round, None, &theme), SliceStroke::None);
+}
+
+#[test]
+fn leaves_out_the_other_slice_outlines_and_every_one_where_the_target_does_not_know_them() {
+    let base = Profile::base();
+    let round = base.with_variant(ChartSliceOutline::RoundJoins).quirks();
+    let theme = ShapeTheme::default();
+    let mut double = red_outline(LineJoin::Round, false);
+    double.look.compound = CompoundLine::Double;
+    let mut gradient = red_outline(LineJoin::Round, false);
+    gradient.solid_fill = false;
+    let mut unresolved = red_outline(LineJoin::Round, false);
+    unresolved.look = ShapeLook::plain(Geometry::Line, None, None);
+    let others = [
+        red_outline(LineJoin::Miter, false),
+        red_outline(LineJoin::Bevel, false),
+        red_outline(LineJoin::Round, true),
+        double,
+        gradient,
+        unresolved,
+    ];
+    for outline in &others {
+        let found = slice_stroke(&round, Some(outline), &theme);
+        assert_eq!(found, SliceStroke::LeftOut, "{outline:?}");
+    }
+    let unknown = base.with_variant(ChartSliceOutline::Unknown).quirks();
+    let plain = red_outline(LineJoin::Round, false);
+    let found = slice_stroke(&unknown, Some(&plain), &theme);
+    assert_eq!(found, SliceStroke::LeftOut);
+}
 
 #[test]
 fn counts_kept_rtl_end_spaces_in_the_fit_in_a_left_to_right_paragraph() {
@@ -151,4 +222,131 @@ fn places_an_east_asian_underline_from_the_pixel_depth_where_the_target_does() {
         single_underline(&pixels, &device, (size, true), from_post, |_| None),
         from_post()
     );
+}
+
+#[test]
+fn shrinks_the_marks_of_every_line_before_mode_15_only_under_every_line() {
+    let base = Profile::base();
+    let every = base.with_variant(MarkShrinkBefore15::EveryLine).quirks();
+    let justified = base
+        .with_variant(MarkShrinkBefore15::JustifiedLines)
+        .quirks();
+    let rules = |mode| ModeRules::of(mode);
+    assert!(shrinks_marks_of_every_line(
+        &every,
+        rules(CompatibilityMode::Mode14)
+    ));
+    assert!(shrinks_marks_of_every_line(
+        &every,
+        rules(CompatibilityMode::Below14)
+    ));
+    // From mode 15 only a justified line shrinks its marks, on every target.
+    assert!(!shrinks_marks_of_every_line(
+        &every,
+        rules(CompatibilityMode::Mode15)
+    ));
+    assert!(!shrinks_marks_of_every_line(
+        &justified,
+        rules(CompatibilityMode::Mode14)
+    ));
+}
+
+/// A clustered column chart of one series of the value 2,000,000, whose value axis writes the
+/// display units `units`.
+fn chart_with_units(units: Option<DisplayUnits>) -> Columns {
+    let series = Series {
+        fill: SeriesFill::Color(f_office_drawingml::color::DrawColor::rgb(Rgb::BLACK)),
+        values: vec![Decimal::parse("2000000")],
+        name: None,
+        labels: SeriesLabels::Hidden,
+    };
+    let group = ChartGroup::Columns {
+        gap: 150,
+        overlap: 0,
+        stacking: BarStacking::Clustered,
+    };
+    let mut chart = Columns::plain(vec![series], 1, group, None);
+    chart.display_units = units;
+    chart
+}
+
+#[test]
+fn shows_a_chart_in_its_display_units_only_where_the_target_divides_them() {
+    let base = Profile::base();
+    let divided = base.with_variant(ChartDisplayUnits::Divided).quirks();
+    let unknown = base.with_variant(ChartDisplayUnits::Unknown).quirks();
+    let millions = Some(DisplayUnits {
+        unit: Decimal::parse("1E6").unwrap(),
+        label: false,
+    });
+    let chart = chart_with_units(millions);
+    let ChartUnits::Divided(shown) = chart_units(&divided, &chart) else {
+        panic!("the chart is not divided");
+    };
+    assert_eq!(shown.series[0].values, [Decimal::parse("2")]);
+    assert_eq!(chart_units(&unknown, &chart), ChartUnits::LeftOut);
+    let plain = chart_with_units(None);
+    assert_eq!(chart_units(&divided, &plain), ChartUnits::Whole);
+    assert_eq!(chart_units(&unknown, &plain), ChartUnits::Whole);
+}
+
+/// A unit label in the theme's minor face at 10 pt, bold, that stands at the top of the axis.
+fn unit_label() -> Box<crate::chart::AxisTitle> {
+    Box::new(crate::chart::AxisTitle {
+        size: 20,
+        text: crate::chart::TitleText {
+            lines: vec!["Millions".to_owned()],
+            font: crate::props::FontRef::MinorLatin,
+            bold: true,
+            italic: false,
+            fill: None,
+        },
+        corner: None,
+        along: crate::chart::TitleAlong::BelowTop,
+    })
+}
+
+#[test]
+fn draws_the_unit_label_as_the_value_axis_title_only_where_the_target_draws_it() {
+    use crate::chart::AxisTitles;
+    let base = Profile::base();
+    let top = base.with_variant(ChartUnitLabel::TopOfAxis).quirks();
+    let unknown = base.with_variant(ChartUnitLabel::Unknown).quirks();
+    let mut chart = chart_with_units(Some(DisplayUnits {
+        unit: Decimal::parse("1E6").unwrap(),
+        label: true,
+    }));
+    chart.unit_label = Some(unit_label());
+    let mut left_out = chart.clone();
+    assert!(!chart_unit_label(&unknown, &mut left_out));
+    assert_eq!(left_out, chart);
+    let mut drawn = chart.clone();
+    assert!(chart_unit_label(&top, &mut drawn));
+    let label = AxisTitles::Drawn {
+        value: Some(unit_label()),
+        category: None,
+    };
+    assert_eq!((drawn.axis_titles, drawn.unit_label), (label.clone(), None));
+    // A value axis title of its own keeps its place, and the label is left out.
+    let mut titled = chart.clone();
+    titled.axis_titles = label;
+    assert!(!chart_unit_label(&top, &mut titled.clone()));
+    // A label in a form that F-Office does not draw is left out.
+    let mut other = chart.clone();
+    other.unit_label = None;
+    assert!(!chart_unit_label(&top, &mut other));
+    // A chart that shows no label holds every label that it shows.
+    let mut plain = chart_with_units(None);
+    assert!(chart_unit_label(&unknown, &mut plain));
+}
+
+#[test]
+fn shifts_vml_metafiles_by_half_a_dot_only_under_natural_scale() {
+    let base = Profile::base();
+    let natural = base.with_variant(VmlPictureRoom::NaturalScale).quirks();
+    let as_written = base.with_variant(VmlPictureRoom::AsWritten).quirks();
+    let half_dot = Device::per_inch(600).unwrap().dots(1).div_toward_zero(2);
+    assert_eq!(half_dot, Length::from_units(1_524));
+    assert_eq!(vml_metafile_shift(&natural, half_dot), half_dot);
+    assert_eq!(vml_metafile_shift(&as_written, half_dot), Length::ZERO);
 }

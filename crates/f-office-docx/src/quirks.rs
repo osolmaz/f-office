@@ -188,9 +188,10 @@ impl DeviceAdvance {
     }
 }
 
-/// Which run gives a page number or page count that Word computes its faces, sizes, bold, italic
-/// and color, when the field's code has no `\* MERGEFORMAT`, and the box of a check box form
-/// field its face and size. A page reference keeps the format of its own run.
+/// Which run gives a page number, page count, style reference or file name that Word computes
+/// its faces, sizes, bold, italic, color and character style, when the field's code has no
+/// `\* MERGEFORMAT`, and the box of a check box form field its face and size. A page reference
+/// keeps the format of its own run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputedFieldFormat {
     /// The run that shows the value, the run of the stored result, as the file writes it; for
@@ -201,9 +202,10 @@ pub enum ComputedFieldFormat {
     /// - class: undocumented
     /// - status: derived
     ResultRun,
-    /// The first run of the field's code, as it sets these properties directly; with
-    /// `\* MERGEFORMAT` the run of the stored result. A check box takes the first run of its
-    /// code too, whatever its code says.
+    /// The first run of the field's code, as it sets these properties directly, and its
+    /// character style; with `\* MERGEFORMAT` the run of the stored result. A simple field has
+    /// no code run: its value takes none of them. A check box takes the face and size of the
+    /// first run of its code too, whatever its code says.
     ///
     /// - class: undocumented
     /// - status: measured
@@ -1621,6 +1623,46 @@ pub enum PageBorderGaps {
 }
 quirk!(PageBorderGaps: Empty, White);
 
+/// How Word draws a paragraph border's lines of the dash styles `dotted`, `dashed`, `dotDash`
+/// and `dotDotDash`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParagraphBorderDashes {
+    /// Each line is drawn solid, as a line of the style `single`.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    DrawsSolid,
+    /// Each line is drawn as the dashes of its style, with the dashes and the gaps in widths of
+    /// the line as drawn and the last dash cut at the line's end: a top, bottom or between line
+    /// from a dash at its left end; a side line in pieces, a corner piece at each end where the
+    /// paragraph draws its top or its bottom line on the page, as high as that line and drawn
+    /// whole, and between them the side's dashes from a dash at their top.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    BoxPieces,
+}
+quirk!(ParagraphBorderDashes: DrawsSolid, BoxPieces);
+
+/// On which parts of a paragraph that runs from one page or column onto the next Word draws the
+/// paragraph's side lines and shading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParagraphPartFrames {
+    /// On its last part only, from the top of that part's column.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    LastPart,
+    /// On each part: a part before the last from its top, the top of the paragraph's top line
+    /// or of its first line on its first page and the top of the column on a later one, down to
+    /// the bottom of its last line of text; the last part as on [`Self::LastPart`].
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    EachPart,
+}
+quirk!(ParagraphPartFrames: LastPart, EachPart);
+
 /// How the first cell sets a table's grid place before the edge-aligned mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableIndent {
@@ -3017,9 +3059,10 @@ impl KernedDeviceWidths {
         self,
         rules: crate::mode::ModeRules,
         source: f_office_fonts::KerningSource,
+        ch: char,
     ) -> Self {
         let in_document = match self {
-            Self::Nearest => rules.steps_kerned_runs_at_nearest_dot_with_open_type_features(),
+            Self::Nearest => rules.steps_kerned_runs_at_nearest_dot_with_open_type_features(ch),
             _ => rules.steps_kerned_runs_at_nearest_dot(),
         };
         let nearest = in_document && source == f_office_fonts::KerningSource::Gpos;
@@ -3046,9 +3089,12 @@ pub enum KerningTableRead {
     /// - status: derived
     FaceSource,
     /// The `kern` table alone where the document does not kern by the `kern` feature, before
-    /// `KERNED_KERN_FEATURE_MODE` and without the OpenType features setting, and the face's
-    /// kerning source where it does ([`Self::in_mode`], `ModeRules::kerns_by_the_kern_feature`):
-    /// a face without a `kern` table kerns no pair there.
+    /// `KERNED_KERN_FEATURE_MODE` and without the OpenType features setting (`OpenTypeKerning::Legacy`),
+    /// and the face's kerning source otherwise ([`Self::for_pair`],
+    /// `ModeRules::open_type_kerning`): a face without a `kern` table kerns no pair in the legacy
+    /// regime, pairs touching a no-break space do not kern in either OpenType regime, and pairs
+    /// touching a hyphen or dash (`-`, `–`, `—`) also do not kern before `KERNED_KERN_FEATURE_MODE`
+    /// with `enableOpenTypeFeatures` (`OpenTypeKerning::PreMode15`).
     ///
     /// - class: undocumented
     /// - status: measured
@@ -3057,14 +3103,24 @@ pub enum KerningTableRead {
 quirk!(KerningTableRead: FaceSource, KernTableBeforeMode);
 
 impl KerningTableRead {
-    /// The table that the pairs of a kerned run read in a document of the mode rules `rules`.
+    /// The table that a pair of shown characters `(left, right)` in a kerned run reads in a
+    /// document of the mode rules `rules`, or `None` when the target suppresses pair kerning
+    /// across either character in that regime.
     #[must_use]
-    pub fn in_mode(self, rules: crate::mode::ModeRules) -> crate::KerningTable {
+    pub fn for_pair(
+        self,
+        rules: crate::mode::ModeRules,
+        left: char,
+        right: char,
+    ) -> Option<crate::KerningTable> {
+        use crate::mode::OpenTypeKerning;
         match self {
-            Self::KernTableBeforeMode if !rules.kerns_by_the_kern_feature() => {
-                crate::KerningTable::KernTable
-            }
-            _ => crate::KerningTable::FaceSource,
+            Self::FaceSource => Some(crate::KerningTable::FaceSource),
+            Self::KernTableBeforeMode => match rules.open_type_kerning() {
+                OpenTypeKerning::Legacy => Some(crate::KerningTable::KernTable),
+                regime => (!regime.is_legacy_object(left) && !regime.is_legacy_object(right))
+                    .then_some(crate::KerningTable::FaceSource),
+            },
         }
     }
 }
@@ -5244,6 +5300,68 @@ pub enum ChartAxisOrder {
 }
 quirk!(ChartAxisOrder: Unknown, BeforeLines);
 
+/// The **slice outline**: whether a pie's slice is drawn with the line that its point's shape
+/// properties write (`a:ln` of the `c:spPr` of its `c:dPt`), or its series' when the point
+/// writes none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChartSliceOutline {
+    /// Not known: a slice is drawn without an outline.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Unknown,
+    /// Each slice of a flat pie is stroked after its fill along its own edge, with its line's
+    /// width and color and round joins where the line writes no join or `a:round`; a point whose
+    /// shape properties write no line has no outline, even when its series writes one.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    RoundJoins,
+}
+quirk!(ChartSliceOutline: Unknown, RoundJoins);
+
+/// The **display units** of a chart's value axis (`c:dispUnits`): whether the values of the
+/// series on the axis show divided by its unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChartDisplayUnits {
+    /// Not known: the chart shows its whole values.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Unknown,
+    /// The chart is laid out as the same chart with the values of each series divided by the
+    /// unit of the value axis that it stands on: its scale, gridlines, bars, axis labels and
+    /// data labels are those of the divided values.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Divided,
+}
+quirk!(ChartDisplayUnits: Unknown, Divided);
+
+/// The **unit label** of a chart's value axis (`c:dispUnitsLbl` of its `c:dispUnits`): whether it
+/// is drawn, and where.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChartUnitLabel {
+    /// Not known: the label and its room are left out.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Unknown,
+    /// The label of a value axis at the plot area's left, read upward, takes the room of an
+    /// automatic value axis title. With an automatic layout it stands as that title across, and
+    /// its text ends a fixed distance below the plot area's top; placed by hand, it stands at
+    /// the corner of its manual layout as a value axis title placed by hand.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    TopOfAxis,
+}
+quirk!(ChartUnitLabel: Unknown, TopOfAxis);
+
 /// The **smooth lines** of a line chart's or a scatter chart's series (`c:smooth` true): whether
 /// they are drawn, and the curves that they take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -5452,6 +5570,94 @@ pub enum ChartPieExplosion {
     PulledOut,
 }
 quirk!(ChartPieExplosion: Unknown, PulledOut);
+
+/// The **text of a point label**: what a data point's own label (`c:dLbl`) shows where it
+/// writes no separator (`c:separator`) or no number format (`c:numFmt`) of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChartPointLabels {
+    /// Not known: a point label that writes no separator takes its labels' separator, else
+    /// joins its parts with ", "; one that writes no number format writes its percent whole.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Unknown,
+    /// A point label that writes no separator takes its labels' separator, else their default
+    /// (a new line where it shows the percent, else ", "); one that writes no number format
+    /// writes its percent in its labels' format.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    FromLabels,
+}
+quirk!(ChartPointLabels: Unknown, FromLabels);
+
+/// The **wrap of a data label**: whether the text of a chart's data label breaks into lines
+/// where it is wider than its room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChartLabelWrap {
+    /// Not known: a data label breaks only where its text holds a line break.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Unknown,
+    /// A data label's text breaks at the last space before which its line fits in a fifth of
+    /// the width of the chart's frame less the label's left and right insets.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    FifthOfFrame,
+}
+quirk!(ChartLabelWrap: Unknown, FifthOfFrame);
+
+/// The **legend key of a data label** (`c:showLegendKey`), and the parts that a point's own
+/// label shows where it writes no flag and its chart does not have (`c:showBubbleSize` in every
+/// drawn chart, `c:showPercent` outside a pie or a doughnut): whether the labels that show them
+/// are drawn, and their key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChartLabelKeys {
+    /// Not known: every label of a series whose labels show the key, or whose point's own label
+    /// shows a part that its chart does not have, is left out.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Unknown,
+    /// The labels of a bar or column series and of a pie or doughnut show a square key in the
+    /// point's fill, of the legend's key side, left of their text, and the key, its lead and
+    /// its gap stand where the label without a key stands; the labels of a line series that
+    /// show the key are left out. A point's own label that shows a part that its chart does
+    /// not have is drawn without it.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Squares,
+}
+quirk!(ChartLabelKeys: Unknown, Squares);
+
+/// How a chart part reads a **chart flag** that it does not write, such as a data label's
+/// `c:showCatName`, a series' `c:smooth` or an axis' `c:delete`, by the **saving application**
+/// of its document. A data label's `c:delete`, which a label writes in place of its flags, is
+/// not one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChartMissingFlags {
+    /// Not known: a missing flag reads as off, but a point's own label shows the parts whose
+    /// flags it does not write, a point's own label that does not write its legend key flag
+    /// leaves its series' labels out, and a bar group's missing `c:varyColors` reads as on.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Unknown,
+    /// A missing flag reads as off in a document that Word 2007 or an earlier Word saved, and
+    /// as on in every other document.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    BySavingApplication,
+}
+quirk!(ChartMissingFlags: Unknown, BySavingApplication);
 
 /// How a bar or column chart assigns style colors when `c:varyColors` is not explicitly off
 /// (`0` or `false`): whether omitted or on `c:varyColors` still colors multi-series charts by
@@ -5963,6 +6169,27 @@ pub enum SoftBreakLine {
 }
 quirk!(SoftBreakLine: Justified, OptionFollowed);
 
+/// Where an **overfull line** of a right-to-left paragraph lies: a line whose content is wider
+/// than its room, such as a line that holds only an inline drawing wider than the line, and
+/// whose spaces take none of the excess (`layout::line::shift`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverfullLineSide {
+    /// The line starts at its room's left edge and runs past its right edge, as a
+    /// left-to-right line does, whatever its alignment.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    LeftEdge,
+    /// The line starts at its paragraph's start side: it ends at its room's right edge and
+    /// runs past its left edge, whatever its alignment.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    StartSide,
+}
+quirk!(OverfullLineSide: LeftEdge, StartSide);
+
 /// What the target does with the compatibility option `w:doNotUseHTMLParagraphAutoSpacing`
 /// (ECMA-376 Part 4, 14.8.3.15), which turns automatic paragraph spacing into fixed values
 /// (`props::HtmlAutoSpacing`).
@@ -6184,6 +6411,53 @@ pub enum LineWrapBand {
 }
 quirk!(LineWrapBand: WholeLine, SingleLine);
 
+/// Where the corners of a tight or through wrap's polygon lie on the drawing, for the outline
+/// that a line meets (`PolygonWrap::Outline`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolygonPlace {
+    /// Each corner lies at its exact share of the drawing's width and height. This is
+    /// F-Office's earlier layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Exact,
+    /// The drawing's width and height are cut toward zero to whole twips, and each corner lies
+    /// on the whole twip toward zero from its share of them, from the drawing's top left corner. A
+    /// line meets the outline of these corners exactly over its band with the wrap distances.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    TwipCorners,
+}
+quirk!(PolygonPlace: Exact, TwipCorners);
+
+/// How the punctuation marks of a line shrink under `compressPunctuation` before compatibility
+/// mode 15, so that the line takes one more word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkShrinkBefore15 {
+    /// As from mode 15: only a justified line shrinks its marks, each blank half by at most half
+    /// its mark's em. This is F-Office's earlier layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    JustifiedLines,
+    /// A line of every alignment shrinks its marks, by at most their whole blank halves and with
+    /// no ratio to the stretch of the line without the word; but it runs past its width by more
+    /// than half the last word's em only when the word starts at least its lead before the
+    /// width: half the em of its first character when that is full-width, the whole advance of
+    /// another first character, and nothing for a mark that its run's script lets hang. A
+    /// closing mark that ends the line without giving up its blank right half there adds no
+    /// half, except a Traditional Chinese mark that stands in the middle of its em and ends the
+    /// paragraph, and an opening mark that starts or ends the line adds none. When it is placed,
+    /// the blank part after the ink of the mark that ends it lies past its width, and its inner
+    /// marks shrink by the rest.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    EveryLine,
+}
+quirk!(MarkShrinkBefore15: JustifiedLines, EveryLine);
+
 /// Which spacing the footnote separator that Word draws itself, when the settings list no
 /// separators, takes from the style `Normal` and the document defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6304,6 +6578,126 @@ pub enum FootBorderRoom {
     Fits,
 }
 quirk!(FootBorderRoom: Hangs, Fits);
+
+/// On which page a paragraph whose last line ends with a page break (`w:br w:type="page"`)
+/// closes: where its bottom border, the end of its side lines and the end of its shading stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageBreakEnd {
+    /// The paragraph closes on the page that the break starts: its bottom border stands at the
+    /// top of that page and takes its room there, and its side lines and shading reach it. This
+    /// is F-Office's earlier layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    NextPage,
+    /// The paragraph closes on the page of the break, under its last line, as a paragraph does
+    /// that no break ends; the page that the break starts holds nothing of it.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    BreakPage,
+}
+quirk!(PageBreakEnd: NextPage, BreakPage);
+
+/// Where the top border of a paragraph stands when widow control or keep lines together moves
+/// the whole paragraph from the foot of a page to the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovedBoxTop {
+    /// The top border stays at the foot of the page that the paragraph leaves, and the
+    /// paragraph's lines start at the top of the next page without its room. This is
+    /// F-Office's earlier layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Foot,
+    /// The paragraph takes its top border with it: the page that it leaves holds nothing of
+    /// it, and the border stands above its first line on the next page, as when the first line
+    /// has no room on the page.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    WithParagraph,
+}
+quirk!(MovedBoxTop: Foot, WithParagraph);
+
+/// What a paragraph of the body that holds a page break and nothing else that shows, a lone
+/// page break, draws of its borders, and how the paragraphs next to it join its border group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LonePageBreakBorders {
+    /// The paragraph draws its borders around its line, as any paragraph does, and joins the
+    /// group of the paragraphs next to it that have the same borders. This is F-Office's
+    /// earlier layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Drawn,
+    /// The paragraph draws none of its border lines, and its shading fills its line as the
+    /// shading of a paragraph without borders does. The paragraph before it ends its group
+    /// there, with its bottom line, as before a paragraph without borders; the paragraph after
+    /// it goes on with the group of its borders, as after a paragraph with them.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Dropped,
+}
+quirk!(LonePageBreakBorders: Drawn, Dropped);
+
+/// What a paragraph of the body whose first line holds a page break alone, and that goes on
+/// after it, draws of its borders on that line, and where its box starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeadingBreakBorders {
+    /// The box starts on the line of the page break, as on any paragraph: its top line and
+    /// side lines stand around that line, and the box goes on at the top of the next page
+    /// without a top line. This is F-Office's earlier layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    FromBreakLine,
+    /// The line of the page break draws none of the border lines, and the shading fills it as
+    /// the shading of a paragraph without borders does; the paragraph before ends its group
+    /// there, with its bottom line. The box starts on the next line, at the top of the next
+    /// page, and its top line stands above the paragraph's first line as [`LeadingPageBreak`]
+    /// places it. When further page breaks come before that line, their lines draw the side
+    /// lines and the shading without a top line, and the box starts again above the first
+    /// line, at the top of its page. A paragraph of page breaks alone without a first line
+    /// after them draws no top line.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    AfterBreakLine,
+}
+quirk!(LeadingBreakBorders: FromBreakLine, AfterBreakLine);
+
+/// How the side lines of a paragraph's box lie on the device and meet its top and bottom lines
+/// at the box's corners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoxCorners {
+    /// Each line of a side lies at its own offset from the side's inner edge, as thick as its
+    /// width rounded down to whole dots, and runs through the corner squares from the box's top
+    /// to the paragraph's end. This is F-Office's earlier drawing.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Crossed,
+    /// The lines and gaps of a side, each rounded down to whole dots, at least one, stack out
+    /// from the side's inner edge, as those of the top and the bottom line stack. Where a side
+    /// meets the top or the bottom line, the two join as two sides of a page border join under
+    /// [`PageBorderCorners::Nested`]: two sides that draw the same lines nest, two that differ,
+    /// one of them with more than one line, meet with the top or the bottom line over, and two
+    /// single lines cross; two single lines that differ in width, in their dash style or, for
+    /// solid lines, in color, and two 3-D lines of different widths, meet with the top or the
+    /// bottom line over. Each corner of a top or bottom line is drawn with that line, piece by
+    /// piece from the outer edge in, the side's piece and then the top's or the bottom's piece at
+    /// each depth, in colors that depend on the two lines, and the side lines are drawn last,
+    /// between the inner edges of the top and the bottom line. A dashed top or bottom line that
+    /// runs over the sides is dashed from the left side's outer edge, and its piece over the
+    /// right side from that piece's left end.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Nested,
+}
+quirk!(BoxCorners: Crossed, Nested);
 
 /// Where the text after a tab to a right, center or decimal stop goes when the text, placed at
 /// the stop, would end past the line's end, whether the stop lies before, at or past that end.
@@ -7002,6 +7396,8 @@ pub struct Quirks {
     pub(crate) centered_multiple: CenteredMultiple,
     /// See [`SoftBreakLine`].
     pub(crate) soft_break_line: SoftBreakLine,
+    /// See [`OverfullLineSide`].
+    pub(crate) overfull_line_side: OverfullLineSide,
     /// See [`FixedAutoSpacing`].
     pub(crate) fixed_auto_spacing: FixedAutoSpacing,
     /// See [`CellEndListSpace`].
@@ -7022,6 +7418,10 @@ pub struct Quirks {
     pub(crate) step_end: StepEnd,
     /// See [`LineWrapBand`].
     pub(crate) line_wrap_band: LineWrapBand,
+    /// See [`PolygonPlace`].
+    pub(crate) polygon_place: PolygonPlace,
+    /// See [`MarkShrinkBefore15`].
+    pub(crate) mark_shrink_before_15: MarkShrinkBefore15,
     /// See [`OwnSeparatorSpacing`].
     pub(crate) own_separator_spacing: OwnSeparatorSpacing,
     /// See [`WidowForecast`].
@@ -7034,6 +7434,16 @@ pub struct Quirks {
     pub(crate) deleted_table_top: DeletedTableTop,
     /// See [`FootBorderRoom`].
     pub(crate) foot_border_room: FootBorderRoom,
+    /// See [`PageBreakEnd`].
+    pub(crate) page_break_end: PageBreakEnd,
+    /// See [`MovedBoxTop`].
+    pub(crate) moved_box_top: MovedBoxTop,
+    /// See [`LonePageBreakBorders`].
+    pub(crate) lone_page_break_borders: LonePageBreakBorders,
+    /// See [`LeadingBreakBorders`].
+    pub(crate) leading_break_borders: LeadingBreakBorders,
+    /// See [`BoxCorners`].
+    pub(crate) box_corners: BoxCorners,
     /// See [`FourComponentInks`].
     pub(crate) four_component_inks: FourComponentInks,
     /// See [`ComplexItalicFace`].
@@ -7092,6 +7502,14 @@ pub struct Quirks {
     pub(crate) chart_stacked_bars: ChartStackedBars,
     /// See [`ChartPieExplosion`].
     pub(crate) chart_pie_explosion: ChartPieExplosion,
+    /// See [`ChartPointLabels`].
+    pub(crate) chart_point_labels: ChartPointLabels,
+    /// See [`ChartLabelWrap`].
+    pub(crate) chart_label_wrap: ChartLabelWrap,
+    /// See [`ChartLabelKeys`].
+    pub(crate) chart_label_keys: ChartLabelKeys,
+    /// See [`ChartMissingFlags`].
+    pub(crate) chart_missing_flags: ChartMissingFlags,
     /// See [`ChartBarVaryColors`].
     pub(crate) chart_bar_vary_colors: ChartBarVaryColors,
     /// See [`ChartDoughnuts`].
@@ -7104,6 +7522,12 @@ pub struct Quirks {
     pub(crate) chart_label_formats: ChartLabelFormats,
     /// See [`ChartAxisOrder`].
     pub(crate) chart_axis_order: ChartAxisOrder,
+    /// See [`ChartSliceOutline`].
+    pub(crate) chart_slice_outline: ChartSliceOutline,
+    /// See [`ChartDisplayUnits`].
+    pub(crate) chart_display_units: ChartDisplayUnits,
+    /// See [`ChartUnitLabel`].
+    pub(crate) chart_unit_label: ChartUnitLabel,
     /// See [`ChartSmoothLines`].
     pub(crate) chart_smooth_lines: ChartSmoothLines,
     /// See [`ChartLineClip`].
@@ -7152,10 +7576,14 @@ pub struct Quirks {
     pub(crate) page_border_corners: PageBorderCorners,
     /// See [`PageBorderGaps`].
     pub(crate) page_border_gaps: PageBorderGaps,
+    /// See [`ParagraphBorderDashes`].
+    pub(crate) paragraph_border_dashes: ParagraphBorderDashes,
+    /// See [`ParagraphPartFrames`].
+    pub(crate) paragraph_part_frames: ParagraphPartFrames,
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 281] = [
+pub const NAMES: [&str; 298] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -7362,6 +7790,7 @@ pub const NAMES: [&str; 281] = [
     CenteredLine::NAME,
     CenteredMultiple::NAME,
     SoftBreakLine::NAME,
+    OverfullLineSide::NAME,
     FixedAutoSpacing::NAME,
     CellEndListSpace::NAME,
     CheckBoxSide::NAME,
@@ -7372,12 +7801,19 @@ pub const NAMES: [&str; 281] = [
     PolygonWrap::NAME,
     StepEnd::NAME,
     LineWrapBand::NAME,
+    PolygonPlace::NAME,
+    MarkShrinkBefore15::NAME,
     OwnSeparatorSpacing::NAME,
     WidowForecast::NAME,
     LastPageBalance::NAME,
     ColumnTopSpace::NAME,
     DeletedTableTop::NAME,
     FootBorderRoom::NAME,
+    PageBreakEnd::NAME,
+    MovedBoxTop::NAME,
+    LonePageBreakBorders::NAME,
+    LeadingBreakBorders::NAME,
+    BoxCorners::NAME,
     FourComponentInks::NAME,
     ComplexItalicFace::NAME,
     ChartAxisRoom::NAME,
@@ -7405,12 +7841,19 @@ pub const NAMES: [&str; 281] = [
     ChartBlankPoints::NAME,
     ChartStackedBars::NAME,
     ChartPieExplosion::NAME,
+    ChartPointLabels::NAME,
+    ChartLabelWrap::NAME,
+    ChartLabelKeys::NAME,
+    ChartMissingFlags::NAME,
     ChartBarVaryColors::NAME,
     ChartDoughnuts::NAME,
     ChartComboCharts::NAME,
     ChartAxisCrossings::NAME,
     ChartLabelFormats::NAME,
     ChartAxisOrder::NAME,
+    ChartSliceOutline::NAME,
+    ChartDisplayUnits::NAME,
+    ChartUnitLabel::NAME,
     ChartSmoothLines::NAME,
     ChartLineClip::NAME,
     AlignedTabOverrun::NAME,
@@ -7437,6 +7880,8 @@ pub const NAMES: [&str; 281] = [
     NumberForms::NAME,
     PageBorderCorners::NAME,
     PageBorderGaps::NAME,
+    ParagraphBorderDashes::NAME,
+    ParagraphPartFrames::NAME,
 ];
 
 /// A quirk that a profile does not name, or names with a variant that the registry lacks. It
@@ -7688,6 +8133,7 @@ impl Quirks {
             centered_line: one(variant)?,
             centered_multiple: one(variant)?,
             soft_break_line: one(variant)?,
+            overfull_line_side: one(variant)?,
             fixed_auto_spacing: one(variant)?,
             cell_end_list_space: one(variant)?,
             check_box_side: one(variant)?,
@@ -7698,12 +8144,19 @@ impl Quirks {
             polygon_wrap: one(variant)?,
             step_end: one(variant)?,
             line_wrap_band: one(variant)?,
+            polygon_place: one(variant)?,
+            mark_shrink_before_15: one(variant)?,
             own_separator_spacing: one(variant)?,
             widow_forecast: one(variant)?,
             last_page_balance: one(variant)?,
             column_top_space: one(variant)?,
             deleted_table_top: one(variant)?,
             foot_border_room: one(variant)?,
+            page_break_end: one(variant)?,
+            moved_box_top: one(variant)?,
+            lone_page_break_borders: one(variant)?,
+            leading_break_borders: one(variant)?,
+            box_corners: one(variant)?,
             four_component_inks: one(variant)?,
             complex_italic_face: one(variant)?,
             chart_axis_room: one(variant)?,
@@ -7731,12 +8184,19 @@ impl Quirks {
             chart_blank_points: one(variant)?,
             chart_stacked_bars: one(variant)?,
             chart_pie_explosion: one(variant)?,
+            chart_point_labels: one(variant)?,
+            chart_label_wrap: one(variant)?,
+            chart_label_keys: one(variant)?,
+            chart_missing_flags: one(variant)?,
             chart_bar_vary_colors: one(variant)?,
             chart_doughnuts: one(variant)?,
             chart_combo_charts: one(variant)?,
             chart_axis_crossings: one(variant)?,
             chart_label_formats: one(variant)?,
             chart_axis_order: one(variant)?,
+            chart_slice_outline: one(variant)?,
+            chart_display_units: one(variant)?,
+            chart_unit_label: one(variant)?,
             chart_smooth_lines: one(variant)?,
             chart_line_clip: one(variant)?,
             aligned_tab_overrun: one(variant)?,
@@ -7763,6 +8223,8 @@ impl Quirks {
             number_forms: one(variant)?,
             page_border_corners: one(variant)?,
             page_border_gaps: one(variant)?,
+            paragraph_border_dashes: one(variant)?,
+            paragraph_part_frames: one(variant)?,
         })
     }
 }
@@ -7982,6 +8444,7 @@ impl Quirks {
             chosen(self.centered_line),
             chosen(self.centered_multiple),
             chosen(self.soft_break_line),
+            chosen(self.overfull_line_side),
             chosen(self.fixed_auto_spacing),
             chosen(self.cell_end_list_space),
             chosen(self.check_box_side),
@@ -7992,12 +8455,19 @@ impl Quirks {
             chosen(self.polygon_wrap),
             chosen(self.step_end),
             chosen(self.line_wrap_band),
+            chosen(self.polygon_place),
+            chosen(self.mark_shrink_before_15),
             chosen(self.own_separator_spacing),
             chosen(self.widow_forecast),
             chosen(self.last_page_balance),
             chosen(self.column_top_space),
             chosen(self.deleted_table_top),
             chosen(self.foot_border_room),
+            chosen(self.page_break_end),
+            chosen(self.moved_box_top),
+            chosen(self.lone_page_break_borders),
+            chosen(self.leading_break_borders),
+            chosen(self.box_corners),
             chosen(self.four_component_inks),
             chosen(self.complex_italic_face),
             chosen(self.chart_axis_room),
@@ -8025,12 +8495,19 @@ impl Quirks {
             chosen(self.chart_blank_points),
             chosen(self.chart_stacked_bars),
             chosen(self.chart_pie_explosion),
+            chosen(self.chart_point_labels),
+            chosen(self.chart_label_wrap),
+            chosen(self.chart_label_keys),
+            chosen(self.chart_missing_flags),
             chosen(self.chart_bar_vary_colors),
             chosen(self.chart_doughnuts),
             chosen(self.chart_combo_charts),
             chosen(self.chart_axis_crossings),
             chosen(self.chart_label_formats),
             chosen(self.chart_axis_order),
+            chosen(self.chart_slice_outline),
+            chosen(self.chart_display_units),
+            chosen(self.chart_unit_label),
             chosen(self.chart_smooth_lines),
             chosen(self.chart_line_clip),
             chosen(self.aligned_tab_overrun),
@@ -8057,6 +8534,8 @@ impl Quirks {
             chosen(self.number_forms),
             chosen(self.page_border_corners),
             chosen(self.page_border_gaps),
+            chosen(self.paragraph_border_dashes),
+            chosen(self.paragraph_part_frames),
         ]
     }
 }
@@ -8130,23 +8609,54 @@ mod tests {
         // Before mode 15, `Nearest` steps a GPOS-kerned run at the nearest dot with the
         // setting only; `NearestOrOwn` asks the mode alone.
         assert_eq!(
-            Nearest.in_run(mode_14, KerningSource::Gpos),
+            Nearest.in_run(mode_14, KerningSource::Gpos, 'a'),
             OwnWithKerningOnItsOwn
         );
-        assert_eq!(Nearest.in_run(with_setting, KerningSource::Gpos), Nearest);
-        assert_eq!(NearestOrOwn.in_run(with_setting, KerningSource::Gpos), Own);
+        assert_eq!(
+            Nearest.in_run(with_setting, KerningSource::Gpos, 'a'),
+            Nearest
+        );
+        assert_eq!(
+            NearestOrOwn.in_run(with_setting, KerningSource::Gpos, 'a'),
+            Own
+        );
         // A legacy-kern face rounds the advance with the setting and from mode 15, and steps by
         // its device widths with the kerning on its own before.
         assert_eq!(
-            Nearest.in_run(with_setting, KerningSource::KernTable),
+            Nearest.in_run(with_setting, KerningSource::KernTable, 'a'),
             Rounded
         );
         assert_eq!(
-            Nearest.in_run(mode_14, KerningSource::KernTable),
+            Nearest.in_run(mode_14, KerningSource::KernTable, 'a'),
             OwnWithKerningOnItsOwn
         );
         let mode_15 = ModeRules::of(CompatibilityMode::Mode15);
-        assert_eq!(Nearest.in_run(mode_15, KerningSource::KernTable), Rounded);
-        assert_eq!(NearestOrOwn.in_run(mode_15, KerningSource::Gpos), Nearest);
+        assert_eq!(
+            Nearest.in_run(mode_15, KerningSource::KernTable, 'a'),
+            Rounded
+        );
+        assert_eq!(
+            NearestOrOwn.in_run(mode_15, KerningSource::Gpos, 'a'),
+            Nearest
+        );
+    }
+
+    #[test]
+    fn legacy_objects_step_by_device_width_on_nearest() {
+        use super::KernedDeviceWidths::{Nearest, OwnWithKerningOnItsOwn};
+        use crate::mode::{CompatibilityMode, ModeRules};
+        use f_office_fonts::KerningSource::Gpos;
+        let m14_otf = ModeRules::of(CompatibilityMode::Mode14).with_open_type_features(true);
+        for ch in ['-', '\u{2013}', '\u{2014}', '\u{00A0}'] {
+            assert_eq!(Nearest.in_run(m14_otf, Gpos, ch), OwnWithKerningOnItsOwn);
+        }
+        let m15 = ModeRules::of(CompatibilityMode::Mode15);
+        for ch in ['-', '\u{2013}', '\u{2014}'] {
+            assert_eq!(Nearest.in_run(m15, Gpos, ch), Nearest);
+        }
+        assert_eq!(
+            Nearest.in_run(m15, Gpos, '\u{00A0}'),
+            OwnWithKerningOnItsOwn
+        );
     }
 }

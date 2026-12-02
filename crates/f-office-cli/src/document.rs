@@ -12,12 +12,10 @@ use crate::failure::{ErrorKind, Failure};
 use crate::fonts;
 use crate::output::Out;
 
-/// A document laid out for the target of the command, with the fonts that drew it.
+/// A document laid out for the target of the command.
 pub(crate) struct Opened {
     /// The document.
     pub(crate) document: Document,
-    /// The fonts, which the outputs draw with too.
-    pub(crate) fonts: FontDatabase,
     /// The configuration that laid it out.
     pub(crate) layered: Layered,
 }
@@ -42,7 +40,6 @@ pub(crate) fn open(
     out.warnings(&opened.warnings);
     Ok(Opened {
         document: opened.value,
-        fonts,
         layered,
     })
 }

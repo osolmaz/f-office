@@ -46,6 +46,7 @@ export {
   type MenuRequest,
   type MissingGlyphGroup,
   type Omission,
+  type OmissionDetail,
   type OpenProgress,
   type OpenProgressStage,
   type View,

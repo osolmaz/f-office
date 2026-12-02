@@ -15,7 +15,7 @@ use super::{
     PageRef, Run, StyleRef, TextCase, paragraphs_mut,
 };
 use crate::params::{MAX_FIELD_DEPTH, TEXT_BUFFER_MARK_LENGTH};
-use crate::props::CodeFormat;
+use crate::props::{CodeFormat, RunProps};
 use crate::reader::PartReader;
 use crate::warnings::Limit;
 use f_office_units::Length;
@@ -385,12 +385,7 @@ pub(super) fn resolve_fields(reader: &mut PartReader, blocks: &mut [Block], upda
         // A simple field (`w:fldSimple`) has no run of its code: its marker holds the code
         // and the separator together. Outside a header or footer its result keeps the
         // direction of its own run.
-        let simple = content
-            .iter()
-            .any(|item| matches!(item, Content::FieldCode(_)))
-            && content
-                .iter()
-                .any(|item| matches!(item, Content::FieldSeparate));
+        let simple = simple_field_start(run, &content);
         fields.run_rtl = (!simple).then(|| run.props.rtl.unwrap_or(false));
         fields.result_rtl = None;
         let codes = content
@@ -450,6 +445,29 @@ pub(super) fn resolve_fields(reader: &mut PartReader, blocks: &mut [Block], upda
         }
     }
     reader.limit_reached_times(Limit::FieldDepth, fields.too_deep);
+}
+
+/// Whether `run`, with its `content`, is the marker that the reader of runs writes for the start
+/// of a simple field (`w:fldSimple`): a run without a style or direct properties that holds the
+/// field's start, its lock, if any, its code and its separator. A complex field whose code and
+/// separator share one run of the file, with its end or without it, has that run as its code
+/// run.
+fn simple_field_start(run: &Run, content: &[Content]) -> bool {
+    run.style.is_none()
+        && run.props == RunProps::default()
+        && matches!(
+            content,
+            [
+                Content::FieldBegin,
+                Content::FieldCode(_),
+                Content::FieldSeparate
+            ] | [
+                Content::FieldBegin,
+                Content::FieldLock,
+                Content::FieldCode(_),
+                Content::FieldSeparate
+            ]
+        )
 }
 
 /// The text of each field's stored result, by the order in which the fields begin. The text of
@@ -608,25 +626,19 @@ impl Field {
     /// The format that the computed `value` of the field takes from its code run: for a page
     /// number, page count, `STYLEREF` or `FILENAME` field, when the code has no
     /// `\* MERGEFORMAT`. Word for Windows lays out and draws the value with the size, face,
-    /// weight, slant and color of the code run (and for `STYLEREF`, its character style), and
-    /// with `\* MERGEFORMAT` with those of the run of the stored result.
+    /// weight, slant, color and character style of the code run, and with `\* MERGEFORMAT`
+    /// with those of the run of the stored result. A simple field has no code run: its value
+    /// takes none of these, as from a code run without properties.
     fn value_format(&self, value: &Content) -> Option<CodeFormat> {
         let formatted = matches!(
             value,
             Content::PageNumber | Content::PageCount | Content::StyleRef(_) | Content::FileName(_)
         );
-        if formatted && !merges_format(&self.code) {
-            self.code_run.as_ref().map(|code| {
-                let format = CodeFormat::of(&code.props);
-                if matches!(value, Content::StyleRef(_)) {
-                    format.with_style(code.style.clone())
-                } else {
-                    format
-                }
-            })
-        } else {
-            None
+        if !formatted || merges_format(&self.code) {
+            return None;
         }
+        let code = self.code_run.clone().unwrap_or_default();
+        Some(CodeFormat::of(&code.props).with_style(code.style))
     }
 
     /// The state of the field after its separator: a check box shows no result, a computed

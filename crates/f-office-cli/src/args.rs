@@ -42,8 +42,8 @@ Fonts:
   The pages are Word's pages only with the target's fonts. foffice adds the fonts of each
   --fonts folder first, then those of the system's font folders, with their subfolders; links
   to folders are not followed. Then it adds the open fonts where the folders lack them, which
-  draw Arial, Arial Narrow, Times New Roman, Calibri, Cambria, Cambria Math, Aptos, Aptos
-  Display, Courier New, Georgia, Segoe UI and Comic Sans MS with their widths, and the symbol
+  draw Arial, Arial Narrow, Arial Black, Times New Roman, Calibri, Cambria, Cambria Math, Aptos,
+  Aptos Display, Courier New, Georgia, Segoe UI and Comic Sans MS with their widths, and the symbol
   fonts with their widths and other symbols. Each font that
   the document asks for and another font draws gives a warning (font-substituted), and so does
   each font file that does not load.

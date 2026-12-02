@@ -170,3 +170,17 @@ fn blends_two_rows_of_the_whole_picture_at_the_parts_scale() {
     let at_scale = resample_part_at_scale(&samples, (1, 6), 1, [0, 1, 1, 5], (1, 2));
     assert_eq!(at_scale, vec![90, 195]);
 }
+
+#[test]
+fn resamples_fractional_crop_with_scaled_lanczos_overshoot_and_symmetry() {
+    // 10-pixel step edge [0, 0, 0, 0, 0, 200, 200, 200, 200, 200] cropped by half a pixel.
+    let step = [0u8, 0, 0, 0, 0, 200, 200, 200, 200, 200];
+    let cropped = super::resample_fractional_crop(&step, (10, 1), 1, [1.5, 0.0, 7.5, 1.0], (6, 1));
+    assert_eq!(cropped[0], 0);
+    // Right at the half-pixel step (x = 4.5): symmetric 50/50 split -> 100.
+    assert_eq!(cropped[3], 100);
+    // One pixel inside the plateau (x = 5.5): scaled Lanczos-2 negative lobe overshoots > 200.
+    assert!(cropped[4] > 200, "expected overshoot, got {}", cropped[4]);
+    // Far inside the plateau returns to 200.
+    assert_eq!(cropped[5], 200);
+}

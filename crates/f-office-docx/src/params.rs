@@ -400,6 +400,14 @@ pub const CHART_AXIS_LABEL_ROOM: Length = points(10);
 /// - status: limit
 pub const CHART_EXPONENT_LIMIT: i64 = 350;
 
+/// The significant digits of a chart value divided by a display unit that is not a power of
+/// ten, rounded half away from zero: the 17 digits that always tell two doubles apart, so that
+/// the quotient is the double that Word divides to, read as decimal.
+///
+/// - unit: decimal digits
+/// - status: derived
+pub const CHART_QUOTIENT_DIGITS: u32 = 17;
+
 /// The significant digits of a value that a chart label keeps before its number format rounds
 /// it: a value of a cache, written with 17 significant digits such as `1.0049999999999999`,
 /// first rounds half away from zero to these, then to the format's decimals (`1.01` in `0.00`).
@@ -498,6 +506,31 @@ pub const CHART_LINE_DATA_LABEL_MARKER_MIN: Length = points(5);
 /// - unit: EMU
 /// - status: fitted
 pub const CHART_DATA_LABEL_INSETS: (Length, Length) = (emus(38_100), emus(19_050));
+/// The parts of the chart frame's width of which one, less a data label's left and right
+/// insets, is the widest line of the label's text: a fifth.
+///
+/// - unit: parts of the frame's width
+/// - status: measured
+pub const CHART_LABEL_WRAP_PARTS: i64 = 5;
+/// How much more than half its side lies left of the legend key that a data label shows, in the
+/// label's line, which is centered as the label without a key: 0.82 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_LABEL_KEY_LEAD: Length = point_parts(82, PERCENT);
+/// How much more than half its side lies between the right edge of the legend key that a data
+/// label shows and the start of the label's text: 2.30 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_LABEL_KEY_GAP: Length = point_parts(230, PERCENT);
+/// The highest major version (`AppVersion`, before its first dot) of Word whose documents read
+/// a chart flag that they do not write as off: Word 2007's, 12. Word 14 and later read it as on;
+/// no Word was numbered 13.
+///
+/// - unit: major version of `AppVersion`
+/// - status: measured
+pub const EARLY_WORD_VERSION: u32 = 12;
 
 /// The distance from the plot area's right edge to the chart frame's right edge.
 ///
@@ -916,6 +949,12 @@ pub const CHART_AXIS_TITLE_GAP: Length = points(9);
 /// - unit: hundredths of a point
 /// - status: measured
 pub const CHART_VALUE_TITLE_LEFT: Length = point_parts(1_252, PERCENT);
+/// The distance from the plot area's top down to the end of the text of a value axis' unit
+/// label, which reads upward: its text starts its length further down, whatever its length.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_UNIT_LABEL_END: Length = point_parts(311, PERCENT);
 /// The distance from the chart frame's bottom, or from the top of the room of a legend at the
 /// bottom, to the end of the line box of the category axis' title: its baseline lies its win
 /// descent higher.
@@ -1093,6 +1132,60 @@ pub const CHART_LEGEND_BOX_ROW_KEY: Length = point_parts(2_763, THOUSANDTHS);
 /// - unit: thousandths of a point
 /// - status: measured
 pub const CHART_LEGEND_BOX_COLUMN_KEY: Length = point_parts(-170, THOUSANDTHS);
+/// What each column of a legend grid in the box of its manual layout counts beyond its widest
+/// entry's drawn width and half a key's side: 3.3157 pt. The grid takes the most columns whose
+/// counted widths and [`CHART_LEGEND_BOX_GRID_MARGIN`] fit in the box's width.
+///
+/// - unit: half-EMUs (3.3157 pt)
+/// - status: fitted
+pub const CHART_LEGEND_BOX_GRID_ROOM: Length = Length::from_units(84_219);
+/// What the box of a legend's manual layout keeps beyond the columns of its legend grid, each
+/// [`CHART_LEGEND_BOX_GRID_ROOM`] wider than the grid's widest entry and half a key's side:
+/// 1.523 pt.
+///
+/// - unit: half-EMUs (1.523 pt)
+/// - status: fitted
+pub const CHART_LEGEND_BOX_GRID_MARGIN: Length = Length::from_units(38_684);
+/// What a line of a name in a legend's box counts beyond its drawn width (the key, the gap and
+/// the line's text) and half a key's side: 1.838 pt. A name whose counted width passes the box's
+/// width breaks into lines that fit.
+///
+/// - unit: thousandths of a point
+/// - status: fitted
+pub const CHART_LEGEND_BOX_WRAP_ROOM: Length = point_parts(1_838, THOUSANDTHS);
+/// The share of the legend's line by which a key of a legend with broken names stands above its
+/// row's middle, for each line after the first of the tallest name, halved: 0.990.
+///
+/// - unit: thousandths of the legend's line
+/// - status: fitted
+pub const CHART_LEGEND_BOX_WRAP_LINE: i64 = 990;
+/// What an entry of a legend with broken names counts in one row beyond its drawn width and half
+/// its key's side: 0.32 pt. The entries take one row when their counted widths fit in the box.
+///
+/// - unit: hundredths of a point
+/// - status: fitted
+pub const CHART_LEGEND_BOX_WRAP_ENTRY: Length = point_parts(32, PERCENT);
+/// How far the key of an entry of a legend with broken names in one row stands right of the
+/// entry's start, beyond half the key's side: 1.50 pt.
+///
+/// - unit: hundredths of a point
+/// - status: fitted
+pub const CHART_LEGEND_BOX_WRAP_KEY: Length = point_parts(150, PERCENT);
+/// The share of the legend's win line that a legend with broken names counts for each line of
+/// the tallest of its first k names in each of its k rows: 0.8713, a numerator and a
+/// denominator. The legend shows the most first entries whose rows count at most the box's
+/// height.
+///
+/// - unit: share
+/// - status: fitted
+pub const CHART_LEGEND_BOX_WRAP_COUNT: (i64, i64) = (8_713, 10_000);
+/// The height of the box in which the keys of a legend's entries in one row stand when the box
+/// of its manual layout is lower than one row counts (`CHART_LEGEND_BOX_WRAP_COUNT`), from the
+/// box's top: 0.981 of the legend's win line.
+///
+/// - unit: thousandths of the legend's line
+/// - status: fitted
+pub const CHART_LEGEND_BOX_ROW_LOW: i64 = 981;
 /// How far the widest line of a chart title at the corner of its manual layout starts right of
 /// the title's box, and ends left of the frame's right edge when the box moves left to fit:
 /// 2.979 pt.
@@ -2107,11 +2200,35 @@ pub const THREE_D_LIGHTER_BELOW: [i64; 2] = [60, 120];
 pub const THREE_D_LIGHTER_STEP: i64 = 40;
 
 /// How much darker the middle and the dark band of a 3-D border style are than its light band,
-/// with the hue and the saturation of the line's color.
+/// with the hue and the saturation of the line's color: the dark band's lightness, and the
+/// middle band's own lightness, around which [`THREE_D_MIDDLE_SPREAD`] takes its two colors.
 ///
 /// - unit: steps of lightness
 /// - status: measured
 pub const THREE_D_DARKER: [i64; 2] = [70, 80];
+
+/// The steps of hue on the scale of [`THREE_D_LIGHTNESS_STEPS`] from one of red, yellow, green,
+/// cyan, blue and magenta to the next: a sixth of the scale.
+///
+/// - unit: steps of hue
+/// - status: measured
+pub const THREE_D_HUE_SIXTH: i64 = 40;
+
+/// How much darker and how much lighter than the middle band's own lightness, the first of
+/// [`THREE_D_DARKER`] below the light band, the two colors lie whose mean is the middle band of
+/// a 3-D border style in a color that is not a gray.
+///
+/// - unit: steps of lightness
+/// - status: measured
+pub const THREE_D_MIDDLE_SPREAD: [i64; 2] = [30, 30];
+
+/// How much darker and how much lighter than the middle band's own lightness the two colors
+/// lie whose mean is the middle band of a 3-D border style in a gray: one step further down
+/// than [`THREE_D_MIDDLE_SPREAD`].
+///
+/// - unit: steps of lightness
+/// - status: measured
+pub const THREE_D_GRAY_MIDDLE_SPREAD: [i64; 2] = [31, 30];
 
 /// The light, middle and dark bands of a 3-D border style in black or the automatic color.
 ///
@@ -2125,11 +2242,11 @@ pub const THREE_D_BLACK_BANDS: [[u8; 3]; 3] = [[192, 192, 192], [96, 96, 96], [0
 /// - status: measured
 pub const THREE_D_WHITE_BANDS: [[u8; 3]; 3] = [[255, 255, 255], [160, 160, 160], [128, 128, 128]];
 
-/// The most items of a page's body with which a target that draws a table line as its dashes
-/// draws them: a piece of a line whose dashes would take the page beyond this many items is
-/// drawn whole, with the warning `limit-reached` (`Limit::TableDashes`). Without the limit, a
-/// grid column as wide as a file can make it gives a dashed line of any count of dashes. A bound
-/// of the work, not a measure of Word.
+/// The most items of a page's body with which a target that draws a table line or a paragraph
+/// border line as its dashes draws them: a piece of a line whose dashes would take the page
+/// beyond this many items is drawn whole, with the warning `limit-reached`
+/// (`Limit::DashedItems`). Without the limit, a grid column as wide as a file can make it gives
+/// a dashed line of any count of dashes. A bound of the work, not a measure of Word.
 ///
 /// - unit: items
 /// - status: limit
@@ -2974,6 +3091,23 @@ pub const DELETED_TABLE_TOP_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 /// - status: measured
 pub const HIDDEN_MARK_BORDERS_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 
+/// The compatibility mode of Word 2013, from which every line of a run-on paragraph takes the
+/// indents and the alignment of its first run-on lead. Before it, only the first line does, and
+/// the other lines take those of the paragraph that the leads run on into.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const RUN_ON_LEAD_LINES_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
+/// The compatibility mode of Word 2013, from which only the last line of a paragraph that draws
+/// a bottom border needs the border's space and width below its text at the foot of a page,
+/// where the target's quirk `FootBorderRoom` asks for that room. Before it, and in a document
+/// that names no mode, each line of such a paragraph needs it.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const FOOT_BORDER_LAST_LINE_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
 /// The compatibility mode of Word 2013, from which a line above the footnotes of its page
 /// needs its whole height, and the last line of a paragraph the space after too. Below it,
 /// and without a mode, a line above the footnotes of earlier lines needs only the room of its
@@ -3100,6 +3234,15 @@ pub const KERNED_STEP_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 /// - unit: compatibility mode
 /// - status: measured
 pub const KERNED_KERN_FEATURE_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
+/// The compatibility mode of Word 2013, from which a target that steps right-to-left glyphs at
+/// the nearest dot (`RightToLeftSteps::Nearest`) draws breaking dashes (`-`, `–`, `—`) in
+/// right-to-left text mirrored by their own device width as other glyphs are. Before it, Word
+/// draws each such dash per glyph at the left edge of its stepped slot minus one device dot.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const LEGACY_RTL_DASH_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 
 /// The compatibility mode of Word 2013, from which a target that takes a later column's edge by
 /// its parts (`ColumnEdgeHalves::ColumnParts`) takes it as one length, as `WholeEdge`. Before
@@ -3569,3 +3712,25 @@ pub const IMAGE_FORMAT_PREFIX_BYTES: usize = 64;
 /// - unit: bytes
 /// - status: limit
 pub const IMAGE_HEADER_PREFIX_BYTES: usize = 64 * 1024;
+
+// Embedded fonts.
+
+/// Number of bytes in an OOXML embedded font obfuscation key (`w:fontKey` GUID, ECMA-376 Part 2,
+/// 14.2.1).
+///
+/// - unit: bytes
+/// - status: specified
+pub const ODTTF_KEY_BYTES: usize = 16;
+
+/// Number of leading bytes XOR-obfuscated in an OOXML embedded font (`.odttf`, ECMA-376 Part 2,
+/// 14.2.1).
+///
+/// - unit: bytes
+/// - status: specified
+pub const ODTTF_XOR_BYTES: usize = 32;
+
+/// Maximum number of embedded font parts loaded from one document's font table.
+///
+/// - unit: font parts
+/// - status: limit
+pub const MAX_EMBEDDED_FONT_PARTS: usize = 64;

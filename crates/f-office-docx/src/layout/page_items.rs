@@ -66,6 +66,36 @@ pub(in crate::layout) struct FillsEntry {
     key: u64,
 }
 
+/// A DrawingML inline picture placed in a multi-column body block whose horizontal gutter clip
+/// waits until the block ends on this page, so only populated neighboring columns clip it.
+#[derive(Clone, Debug)]
+pub(in crate::layout) struct ColumnPictureClip {
+    /// Entry places in [`PageItems`] holding the picture's own image/group items.
+    pub(in crate::layout) entries: Range<usize>,
+    /// Zero-based index into `Layout::columns` where the picture was laid out.
+    pub(in crate::layout) column: usize,
+    /// Drawn bounds of the picture on the page.
+    pub(in crate::layout) bounds: Edges<Length>,
+    /// Vertical paragraph-band cut `(top, bottom)` already applied to the picture.
+    pub(in crate::layout) cut_down: (Length, Length),
+}
+
+/// An inline picture laid out outside a text box, frame, or table cell whose vertical clip waits
+/// until its paragraph ends on this page and column, so multi-line paragraphs clip to the
+/// paragraph's full vertical band rather than one line's.
+#[derive(Clone, Debug)]
+pub(in crate::layout) struct ParagraphPictureClip {
+    /// Entry places in [`PageItems`] holding the picture's own image/group items.
+    pub(in crate::layout) entries: Range<usize>,
+    /// Drawn bounds of the picture on the page.
+    pub(in crate::layout) bounds: Edges<Length>,
+    /// `(top, bottom)` shift for dot-aligned pictures (`Picture::lies_on_device_dots`), or `None`
+    /// to snap the paragraph band's top and bottom edges to device dots.
+    pub(in crate::layout) dot_shift: Option<(Length, Length)>,
+    /// Zero-based column index when multi-column horizontal gutter clipping also applies.
+    pub(in crate::layout) column: Option<usize>,
+}
+
 /// The page items: the entries of the page being filled, in the order of painting, with the
 /// border line list and the cell clip list, which name entries by their places. An entry is an
 /// item, a **fills entry**, which holds the fills of a table row, of a merged region or of a
@@ -89,6 +119,13 @@ pub(in crate::layout) struct PageItems {
     clips: CellClips,
     /// The places of the fills entries of merged regions, one for each fill that went in.
     undo: Vec<usize>,
+    /// Multi-column inline pictures waiting for the multi-column block on this page to finish.
+    column_pictures: Vec<ColumnPictureClip>,
+    /// Line vertical bands `(entries, (top, bottom))` of the current paragraph on this page and
+    /// column, trimmed automatically on [`Self::cut`].
+    paragraph_band_marks: Vec<(Range<usize>, (Length, Length))>,
+    /// Inline pictures of the current paragraph waiting for the paragraph's full vertical band.
+    paragraph_pictures: Vec<ParagraphPictureClip>,
 }
 
 impl PageItems {
@@ -101,7 +138,58 @@ impl PageItems {
             lines: BorderLines::new(),
             clips: CellClips::new(),
             undo: Vec::new(),
+            column_pictures: Vec::new(),
+            paragraph_band_marks: Vec::new(),
+            paragraph_pictures: Vec::new(),
         }
+    }
+
+    /// Records the vertical band `(top, bottom)` of one line of the current paragraph whose items
+    /// occupy `entry_start..self.entries.len()` on this page and column.
+    pub(in crate::layout) fn extend_paragraph_band(
+        &mut self,
+        entry_start: usize,
+        top: Length,
+        bottom: Length,
+    ) {
+        let entries = entry_start..self.entries.len();
+        self.paragraph_band_marks.push((entries, (top, bottom)));
+    }
+
+    /// Discards the current paragraph's accumulated band and pending inline pictures (used when
+    /// rewinding a whole paragraph).
+    pub(in crate::layout) fn clear_paragraph_pictures(&mut self) {
+        self.paragraph_band_marks.clear();
+        self.paragraph_pictures.clear();
+    }
+
+    /// Records an inline picture of the current paragraph for vertical paragraph-band clipping.
+    pub(in crate::layout) fn push_paragraph_picture(&mut self, clip: ParagraphPictureClip) {
+        self.paragraph_pictures.push(clip);
+    }
+
+    /// Drains the current paragraph's accumulated vertical band and recorded inline pictures.
+    pub(in crate::layout) fn take_paragraph_pictures(
+        &mut self,
+    ) -> (Option<(Length, Length)>, Vec<ParagraphPictureClip>) {
+        let band = self
+            .paragraph_band_marks
+            .drain(..)
+            .map(|(_, span)| span)
+            .reduce(|(top, bottom), (line_top, line_bottom)| {
+                (top.min(line_top), bottom.max(line_bottom))
+            });
+        (band, std::mem::take(&mut self.paragraph_pictures))
+    }
+
+    /// Records a multi-column inline picture for gutter clipping once its block finishes.
+    pub(in crate::layout) fn push_column_picture(&mut self, clip: ColumnPictureClip) {
+        self.column_pictures.push(clip);
+    }
+
+    /// Drains all recorded multi-column inline pictures for the current block.
+    pub(in crate::layout) fn take_column_pictures(&mut self) -> Vec<ColumnPictureClip> {
+        std::mem::take(&mut self.column_pictures)
     }
 
     /// The count of the entries, which is the place of the next entry.
@@ -205,6 +293,11 @@ impl PageItems {
         self.entries.truncate(len);
         self.clips.cut(len);
         self.undo.retain(|&at| at < len);
+        self.column_pictures.retain(|clip| clip.entries.end <= len);
+        self.paragraph_band_marks
+            .retain(|(entries, _)| entries.end <= len);
+        self.paragraph_pictures
+            .retain(|clip| clip.entries.end <= len);
     }
 
     /// Takes out the item at `at`, a border line or a piece of one, and leaves its place
@@ -227,6 +320,26 @@ impl PageItems {
     pub(in crate::layout) fn move_down(&mut self, range: Range<usize>, dy: Length) {
         self.lines.stale();
         self.clips.moved(&range, dy);
+        for clip in &mut self.column_pictures {
+            if range.contains(&clip.entries.start) {
+                clip.bounds.top += dy;
+                clip.bounds.bottom += dy;
+                clip.cut_down.0 += dy;
+                clip.cut_down.1 += dy;
+            }
+        }
+        for (entries, span) in &mut self.paragraph_band_marks {
+            if range.start <= entries.start && entries.end <= range.end {
+                span.0 += dy;
+                span.1 += dy;
+            }
+        }
+        for clip in &mut self.paragraph_pictures {
+            if range.contains(&clip.entries.start) {
+                clip.bounds.top += dy;
+                clip.bounds.bottom += dy;
+            }
+        }
         for entry in self.entries.get_mut(range).into_iter().flatten() {
             move_items(entry.items_mut(), dy);
         }
@@ -369,9 +482,16 @@ impl PageItems {
         self.clips.truncate(count);
     }
 
-    /// Adds the clip `rect` of a cell whose content is the entries at the places `items`.
-    pub(in crate::layout) fn clip_cell(&mut self, items: Range<usize>, rect: Edges<Length>) {
-        self.clips.push(items, rect);
+    /// Adds the clip of a cell whose content is the entries at the places `items`: `rect` for its
+    /// text and fills (`None` in tables with cell spacing), and `picture_rect` (snapped to the
+    /// device grid) for its inline pictures.
+    pub(in crate::layout) fn clip_cell(
+        &mut self,
+        items: Range<usize>,
+        rect: Option<Edges<Length>>,
+        picture_rect: Edges<Length>,
+    ) {
+        self.clips.push(items, rect, picture_rect);
     }
 
     /// Adds the items of a floating drawing anchored in a table cell, which no cell clip cuts,
@@ -423,7 +543,7 @@ mod tests {
         let drawings = items.open_drawings();
         let fills = items.open_fills();
         items.push(rect(0));
-        items.clip_cell(0..3, Edges::default());
+        items.clip_cell(0..3, Some(Edges::default()), Edges::default());
         items.put_fills(drawings, vec![rect(1)]);
         items.put_fills(fills, vec![rect(2)]);
         assert_eq!(items.to_vec(), [1, 2, 0].map(rect));
