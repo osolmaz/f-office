@@ -34,13 +34,8 @@ impl Layout<'_> {
         let (outer_left, outer_width) = (outer.left, outer.width);
         let start = probe.lines.iter().copied().min().unwrap_or(outer_left);
         let total = probe.lines.iter().copied().max().unwrap_or(start) - start;
-        let section = self.section;
-        let page = (section.width, section.height);
-        let (left, width) = match across(place.horizontal, outer.cell.is_some()) {
-            Anchor::Page => (Length::ZERO, page.0),
-            Anchor::Margin => (section.left, page.0 - section.left - section.right),
-            Anchor::Text => (outer_left, outer_width),
-        };
+        let page_height = self.section.height;
+        let (left, width) = self.floating_table_frame(place.horizontal, &outer);
         // A nested table takes the edge rule of mode 15 in every mode, also when it floats.
         let edge_rules = rules.for_table(outer.cell.is_some());
         let x = self.floating_table_x(&probe, place, (left, width, total), edge_rules);
@@ -64,10 +59,15 @@ impl Layout<'_> {
             && self.story.is_none()
             && self.fragment.is_none()
             && decisions::floating_breaks(&self.context.quirks, || ()).is_some();
-        if no_side_room && !floats_above {
+        let cell_upward = outer.cell.is_some()
+            && place.vertical == Anchor::Text
+            && place.y < Length::ZERO
+            && self.fragment.is_none();
+        if no_side_room && !floats_above && !cell_upward {
             self.table_in_flow(&mut shape, (column, outer), (place.y, below));
             return;
         }
+        let (cell_ordinal, pinned_top) = self.cell_table_upward_slot(cell_upward);
         // A floating table in a cell of a row that splits stays in one part of the row: its
         // cells start side by side, so their lines do not tell where a page is full.
         let held = self.hold_parts();
@@ -80,22 +80,14 @@ impl Layout<'_> {
             self.place_column_top();
         }
         let flow = self.y;
-        let (anchor, room) = match place.vertical {
-            Anchor::Page => (Length::ZERO, page.1),
-            Anchor::Margin => (section.top, page.1 - section.top - section.bottom),
-            // The text anchor lies below the space after the paragraph before the table.
-            Anchor::Text => {
-                let after = self.previous.as_ref().map_or(Length::ZERO, |p| p.after);
-                (flow + after, Length::ZERO)
-            }
-        };
         self.column = column;
-        let raw_top =
-            self.floating_table_top(&mut shape, place, (anchor, room), (outer_left, x, start));
-        let top = self.clear_overlapping_table_wraps(
-            raw_top,
+        let top = self.resolve_floating_table_top(
+            &mut shape,
+            place,
+            (flow, page_height, outer.cell.is_some()),
+            (outer_left, x, start),
             (x - before, x + total + after),
-            no_side_room,
+            (no_side_room, pinned_top),
         );
         // The text after a narrow table keeps the space after the paragraph before it, which the
         // table's own paragraphs do not replace; a full-width table consumes that space above it.
@@ -111,21 +103,126 @@ impl Layout<'_> {
         self.previous = if no_side_room { None } else { previous };
         // In a table cell, the cell's content reaches down to the table's bottom.
         self.cell_floor = self.cell_floor.map(|floor| floor.lowered(bottom, true));
+        self.finish_floating_table_wrap(
+            (start_page, early, broke, no_side_room),
+            (flow, top, bottom),
+            (x - before, x + total + after),
+            (above, below, start_bottom, end_top),
+            (cell_ordinal, pinned_top.is_some()),
+        );
+        self.release_parts(held);
+    }
+
+    /// Computes the vertical top of a floating table, reusing `pinned_top` during pass 2 of a
+    /// cell's upward-wrap layout and otherwise clamping cell text-anchored tables to `cell_top`.
+    fn resolve_floating_table_top(
+        &mut self,
+        shape: &mut Shape,
+        place: TablePlacement,
+        (flow, page_h, in_cell): (Length, Length, bool),
+        (outer_left, x, start): (Length, Length, Length),
+        span: (Length, Length),
+        (no_side_room, pinned_top): (bool, Option<Length>),
+    ) -> Length {
+        if let Some(y) = pinned_top {
+            return y;
+        }
+        let section = self.section;
+        let (anchor, room) = match place.vertical {
+            Anchor::Page => (Length::ZERO, page_h),
+            Anchor::Margin => (section.top, page_h - section.top - section.bottom),
+            // The text anchor lies below the space after the paragraph before the table.
+            Anchor::Text => {
+                let after = self.previous.as_ref().map_or(Length::ZERO, |p| p.after);
+                (flow + after, Length::ZERO)
+            }
+        };
+        let mut raw = self.floating_table_top(shape, place, (anchor, room), (outer_left, x, start));
+        if in_cell
+            && place.vertical == Anchor::Text
+            && let Some(ct) = self.cell_top
+        {
+            raw = raw.max(ct);
+        }
+        self.clear_overlapping_table_wraps(raw, span, no_side_room)
+    }
+
+    /// Records the wrap box of a floating table (or advances below a broken full-width table),
+    /// and queues a cell upward-wrap pass when a negative-`tblpY` cell table rises above `flow`.
+    fn finish_floating_table_wrap(
+        &mut self,
+        (start_page, early, broke, no_side_room): (usize, bool, bool, bool),
+        (flow, top, bottom): (Length, Length, Length),
+        span: (Length, Length),
+        (above, below, start_bottom, end_top): (Length, Length, Length, Length),
+        (cell_ordinal, is_pinned): (Option<usize>, bool),
+    ) {
         if no_side_room && broke {
             // A broken full-width table starts at the top of its final column/page, leaving no
             // room above or beside it; continue directly below its bottom distance.
             self.move_to(bottom + below);
-        } else {
-            // The text flows on both sides of a floating table where there is room, and above it
-            // where vertical room precedes `top - above`.
-            self.record_floating_table_wrap(
-                (start_page, early, broke),
-                (x - before, x + total + after),
-                (top - above, start_bottom + below),
-                (end_top - above, bottom + below),
-            );
+            return;
         }
-        self.release_parts(held);
+        if is_pinned {
+            return;
+        }
+        // The text flows on both sides of a floating table where there is room, and above it
+        // where vertical room precedes `top - above`.
+        let end_square = self.record_floating_table_wrap(
+            (start_page, early, broke),
+            span,
+            (top - above, start_bottom + below),
+            (end_top - above, bottom + below),
+        );
+        if let Some(ordinal) = cell_ordinal
+            && end_square.top < flow
+        {
+            self.cell_upward_found.push(crate::layout::UpwardWrap {
+                page: start_page,
+                ordinal,
+                y: top,
+                wrap: crate::layout::UpwardShape::Square(end_square),
+            });
+        }
+    }
+
+    /// Returns the horizontal anchor frame `(left, width)` for a floating table.
+    ///
+    /// Inside an upright table cell, `horzAnchor="page"` anchors to the cell's inner box inside
+    /// its borders (ignoring side cell margins), while `margin` and `text` anchor to the cell's
+    /// text area.
+    fn floating_table_frame(&self, horizontal: Anchor, outer: &Column) -> (Length, Length) {
+        if let Some(cell_box) = outer.cell_box {
+            return match horizontal {
+                Anchor::Page => cell_box,
+                Anchor::Margin | Anchor::Text => (outer.left, outer.width),
+            };
+        }
+        if outer.cell.is_some() {
+            return (outer.left, outer.width);
+        }
+        let section = self.section;
+        match horizontal {
+            Anchor::Page => (Length::ZERO, section.width),
+            Anchor::Margin => (section.left, section.width - section.left - section.right),
+            Anchor::Text => (outer.left, outer.width),
+        }
+    }
+
+    /// Allocates a cell upward-wrap slot for a negative-`tblpY` text-anchored floating table
+    /// inside a cell and returns its pinned pass-1 top when replaying pass 2.
+    fn cell_table_upward_slot(&mut self, active: bool) -> (Option<usize>, Option<Length>) {
+        if !active {
+            return (None, None);
+        }
+        let ordinal = self.cell_floatings;
+        self.cell_floatings += 1;
+        let pinned_top = self
+            .cell_upward_earlier
+            .iter()
+            .find(|u| u.ordinal == ordinal)
+            .map(|u| u.y);
+        (Some(ordinal), pinned_top)
     }
 
     /// Advances to a new page when an earlier pass found that a page- or margin-anchored floating
@@ -156,7 +253,12 @@ impl Layout<'_> {
         (left, right): (Length, Length),
         (start_top, start_bottom): (Length, Length),
         (end_top, end_bottom): (Length, Length),
-    ) {
+    ) -> Square {
+        let start_past = if self.uses_modern_floating_layout() {
+            StartPastWrap::FirstLineIndent
+        } else {
+            StartPastWrap::Whole
+        };
         let make_square = |top: Length, bottom: Length| Square {
             top,
             bottom,
@@ -168,13 +270,13 @@ impl Layout<'_> {
             polygon: false,
             outline: None,
             narrowest: NARROWEST_WRAP,
-            start_past: StartPastWrap::Whole,
+            start_past,
             table: true,
             anchor_order: None,
         };
         let end_square = make_square(end_top, end_bottom);
         if broke {
-            self.squares.push(end_square);
+            self.squares.push(end_square.clone());
             if early {
                 self.output
                     .found
@@ -184,12 +286,13 @@ impl Layout<'_> {
         } else {
             keep_wrap(
                 (start_page, early),
-                end_square,
+                end_square.clone(),
                 &mut self.squares,
                 &mut self.output.found.squares,
                 &self.context.earlier.wraps.squares,
             );
         }
+        end_square
     }
 
     /// Pushes `top` below any earlier floating-table wrap on the page that overlaps `top` across
@@ -285,6 +388,7 @@ impl Layout<'_> {
         self.y += below;
         self.column = outer;
         self.previous = None;
+        self.cell_start = crate::layout::CellStart::after_table(self.column.cell.is_some());
     }
 
     /// Lays out the rows of a floating table from `top` down, and goes back to `flow`, the
@@ -354,10 +458,4 @@ impl Layout<'_> {
             left + offset + probe.offset_shift(edge_rules)
         }
     }
-}
-
-/// The anchor across that a floating table counts from: in a table cell, the page and the
-/// margin count as the cell's text column.
-const fn across(anchor: Anchor, in_cell: bool) -> Anchor {
-    if in_cell { Anchor::Text } else { anchor }
 }

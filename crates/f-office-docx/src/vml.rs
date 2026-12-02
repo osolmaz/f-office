@@ -134,7 +134,6 @@ fn read_inline(
     }
     let quarters = quarter_turns_of(reader, shape, style);
     let mut picture = Picture {
-        drops: true,
         turn: turn(quarters, [false; 2]),
         // quirk: VmlPictureRoom::NaturalScale (src/quirks.rs)
         scale_steps: reader.vml_sizes().picture_scale(holder),

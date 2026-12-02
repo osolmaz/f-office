@@ -61,6 +61,7 @@ impl Layout<'_> {
             width: along,
             within: Within::TurnedFrame(dots, turn, TurnedGlyphs::WithLine),
             origin: self.column.origin,
+            cell_box: None,
             ..upright.clone()
         };
         self.move_to(frame_top);
@@ -78,6 +79,7 @@ impl Layout<'_> {
         });
         let prev_style = self.cell_prev_style(slot);
         let outer_prev_style = std::mem::replace(&mut self.cell_prev_style, prev_style);
+        let outer_start = std::mem::replace(&mut self.cell_start, crate::layout::CellStart::Top);
         let outer_squares = std::mem::take(&mut self.squares);
         let outer_bands = std::mem::take(&mut self.bands);
         // A cell that hides its end-of-cell mark leaves out an empty last paragraph.
@@ -87,6 +89,7 @@ impl Layout<'_> {
         self.cell_floor = outer_floor;
         self.cell_place = outer_place;
         self.cell_prev_style = outer_prev_style;
+        self.cell_start = outer_start;
         self.previous = None;
         let used = self.y - frame_top;
         let down = align(slot.align(), across - used);

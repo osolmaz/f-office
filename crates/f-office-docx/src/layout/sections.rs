@@ -51,14 +51,14 @@ impl Layout<'_> {
             }
             let end = end.clamp(begin, blocks.len());
             let part = blocks.get(begin..end).unwrap_or_default();
+            // Columns before a continuous section break on the same page share their text evenly.
+            let continuous = self.continues_on_same_page(index + 1);
             self.section_end_paragraph = match part.last() {
                 Some(Block::Paragraph(paragraph)) if index + 1 < self.sections.count() => {
-                    Some(paragraph.id)
+                    Some((paragraph.id, continuous))
                 }
                 _ => None,
             };
-            // Columns before a continuous section break on the same page share their text evenly.
-            let continuous = self.continues_on_same_page(index + 1);
             if continuous && self.columns.len() > 1 {
                 self.balanced_blocks(part);
             } else {
@@ -110,6 +110,12 @@ impl Layout<'_> {
             if from_break && self.page_has_no_line() {
                 // Nothing of the previous section has taken a line on the page that its page
                 // break began, so the continuous section adopts this page directly.
+                self.after_break = false;
+                self.alone_break = None;
+                self.section_previous = self
+                    .previous
+                    .take()
+                    .or_else(|| self.section_previous.take());
                 self.adopt(index);
                 self.move_to_body_top(self.output.pages.len());
                 self.column_top = self.y;
@@ -144,7 +150,12 @@ impl Layout<'_> {
             self.new_page();
         }
         // The space after the last paragraph of the section stays on its page.
-        self.section_previous = self.previous.take();
+        self.after_break = false;
+        self.alone_break = None;
+        self.section_previous = self
+            .previous
+            .take()
+            .or_else(|| self.section_previous.take());
         self.adopt(index);
         let number = self.page_number(self.output.pages.len());
         // With different odd and even headers, a section that restarts its page numbers puts

@@ -452,6 +452,15 @@ value = "AroundTable"
 [quirks.AutofitGrid]
 value = "Saved"
 
+# The columns of a table of automatic layout whose saved grid is wider than its room are its
+# saved grid.
+[quirks.WideGrid]
+value = "Saved"
+
+# A body paragraph's right indent stays as written under w:docGrid w:type="linesAndChars".
+[quirks.CharGridRightIndent]
+value = "Kept"
+
 # F-Office gives each cell of a table style's region the region's four side lines.
 [quirks.StyleRegionBorders]
 value = "EachCell"
@@ -843,6 +852,14 @@ value = "NoRoom"
 [quirks.MergedCellFill]
 value = "EachRow"
 
+# A filled cell is filled once, from grid line to grid line and down its row.
+[quirks.CellLineFills]
+value = "CellOnly"
+
+# Only a fill of a cell's own replaces its table style's fill.
+[quirks.CellShadingOverride]
+value = "FillOnly"
+
 # A row's cells take the table's outer left and right borders only at the grid's first and last
 # column, and the inside border where a row starts after or ends before them.
 [quirks.RowEndBorders]
@@ -862,6 +879,11 @@ value = "Exact"
 # minimum height.
 [quirks.NestedRowMinimum]
 value = "Splits"
+
+# The part of a cell that a page ends after a part of a table in the cell ends at the top of
+# the bottom lines that the inner table's last row on the page draws.
+[quirks.NestedPartFoot]
+value = "OnLine"
 
 # A floating table of the body stays whole at its place and runs past the page's foot.
 [quirks.FloatingTableBreaks]
@@ -1319,6 +1341,10 @@ value = "FromBreakLine"
 [quirks.BoxCorners]
 value = "Crossed"
 
+# Each line of a table's side runs through the joints with the other sides.
+[quirks.TableJoints]
+value = "Crossed"
+
 # The inks of a JPEG picture of four components convert through the CMYK profile that it
 # embeds, with the perceptual intent, and by the plain conversion without one.
 [quirks.FourComponentInks]
@@ -1408,6 +1434,10 @@ value = "Undrawn"
 # units, F-Office's drawing before the rule.
 [quirks.MetafileTopAscent]
 value = "FontUnits"
+
+# EMF pictures map their header's rclFrame span alone, F-Office's drawing before the rule.
+[quirks.EmfFrameSpan]
+value = "Frame"
 
 # The single underline of a face made for East Asian text at the face's `post` underline, as
 # for every other face, F-Office's drawing before the rule.

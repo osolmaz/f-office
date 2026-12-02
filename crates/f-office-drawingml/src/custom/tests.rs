@@ -424,3 +424,23 @@ fn draws_a_full_circle_and_no_more() {
     assert!(matches!(full.last(), Some(PathCommand::CubicTo(_, _, end)) if *end == at(100, 0)));
     assert!(circle_arc(at(0, 0), Length::from_units(100), [0, 21_600_001]).is_none());
 }
+
+#[test]
+fn reads_custom_geometry_text_rectangle_with_guides() {
+    let xml = format!(
+        r#"<a:spPr xmlns:a="{A}"><a:custGeom><a:avLst><a:gd name="a1" fmla="val 5400"/></a:avLst><a:gdLst><a:gd name="g0" fmla="*/ w a1 21600"/><a:gd name="g1" fmla="+- w 0 g0"/><a:gd name="g2" fmla="*/ h 3 5"/></a:gdLst><a:rect l="g0" t="0" r="g1" b="g2"/><a:pathLst/></a:custGeom></a:spPr>"#
+    );
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let rect = crate::shape::text_rect(&doc, doc.root().unwrap()).unwrap();
+    let pt = |n| Length::from_points(n).unwrap();
+    let insets = rect.insets_in(pt(120), pt(50)).unwrap();
+    assert_eq!(insets.left, pt(30));
+    assert_eq!(insets.top, Length::ZERO);
+    assert_eq!(insets.right, pt(30));
+    assert_eq!(insets.bottom, pt(20));
+
+    let without =
+        format!(r#"<a:spPr xmlns:a="{A}"><a:custGeom><a:pathLst/></a:custGeom></a:spPr>"#);
+    let doc_without = Document::parse(without.as_bytes(), &Limits::default()).unwrap();
+    assert!(crate::shape::text_rect(&doc_without, doc_without.root().unwrap()).is_none());
+}

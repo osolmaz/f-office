@@ -500,7 +500,7 @@ impl Layout<'_> {
     /// What a frame's place down is measured from. Without `w:vAnchor`, a frame of the body
     /// aligns in the margins and counts `w:y` from the top of the page, while a frame of a
     /// story, such as a header or footer, counts from its paragraph.
-    fn v_anchor(&self, frame: FramePr) -> Anchor {
+    pub(super) fn v_anchor(&self, frame: FramePr) -> Anchor {
         match (frame.v_anchor_named, self.story.is_some(), frame.y_align) {
             (true, _, _) | (false, true, _) => frame.v_anchor,
             (false, false, Some(_)) => Anchor::Margin,

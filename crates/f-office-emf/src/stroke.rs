@@ -20,14 +20,49 @@ pub(crate) fn point(Point { x, y }: Point) -> Option<paint::Point> {
     })
 }
 
-/// The outlines of a line through `points`, `half` thick on each side; `None` for a place or a
-/// thickness beyond the range of a length.
-pub(crate) fn line(points: &[Point], half: f64) -> Option<Vec<PathCommand>> {
+/// The outlines of a line through `points`, `half` thick on each side, shaped at open ends by
+/// `cap` (closed figures keep [`stroke::line_pieces`] for sharp corners); `None` for a place or
+/// a thickness beyond the range of a length.
+pub(crate) fn line(
+    points: &[Point],
+    half: f64,
+    cap: StrokeCap,
+    closed: bool,
+) -> Option<Vec<PathCommand>> {
     let points: Vec<paint::Point> = points.iter().copied().map(point).collect::<Option<_>>()?;
-    Some(stroke::line_pieces(
-        &points,
-        Length::from_units(units(half)?),
-    ))
+    let half_len = Length::from_units(units(half)?);
+    if closed {
+        return Some(stroke::line_pieces(&points, half_len));
+    }
+    match cap {
+        StrokeCap::Square => Some(stroke::line_pieces(&points, half_len)),
+        StrokeCap::Round => {
+            if points.len() < 2 {
+                return Some(Vec::new());
+            }
+            Some(stroke::round_line(&points, half_len))
+        }
+        StrokeCap::Flat => {
+            let mut out = Vec::new();
+            let mut drawn = 0_usize;
+            let mut last_end = None;
+            for pair in points.windows(2) {
+                if let [a, b] = pair
+                    && let Some(quad) = stroke::band(*a, *b, half_len)
+                {
+                    if drawn > 0
+                        && let Some(joint) = last_end
+                    {
+                        out.extend(stroke::disc(joint, half_len));
+                    }
+                    out.extend(quad);
+                    last_end = Some(*b);
+                    drawn += 1;
+                }
+            }
+            Some(out)
+        }
+    }
 }
 
 /// The outlines of a dashed line through `points`, `half` thick on each side, using `pattern` in

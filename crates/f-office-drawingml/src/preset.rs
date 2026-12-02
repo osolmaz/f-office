@@ -96,7 +96,7 @@ fn add_guide<'a>(
     guides.add(guide, formula)
 }
 
-/// The text rectangle of a preset shape (`a:rect` of its definition, ECMA-376 Part 1,
+/// The text rectangle of a preset or custom shape (`a:rect`, ECMA-376 Part 1,
 /// 20.1.9.22): the edges of the part of its box that its text lies in, before the insets of its
 /// text body, as the guides of the shape's size and adjust values give them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +107,12 @@ pub struct TextRect {
 }
 
 impl TextRect {
+    /// A text rectangle whose `edges` (`[left, top, right, bottom]`) are evaluated against
+    /// `formulas`.
+    pub(crate) fn new(formulas: Vec<Formula>, edges: [Operand; 4]) -> Self {
+        Self { formulas, edges }
+    }
+
     /// The distances of the rectangle from the edges of a box of `width` by `height`, each to
     /// the nearest unit, or `None` when a guide is out of range or a distance does not fit in a
     /// length.

@@ -38,7 +38,7 @@ mod wmf;
 use f_office_paint::{GroupClip, Item, Rgb, Turn};
 use f_office_units::Length;
 
-pub use emf::{frame_size, play};
+pub use emf::{FrameSpan, frame_size, play, play_with_span};
 pub use warning::{RecordType, Warned, Warning, Warnings};
 pub use wmf::play_wmf;
 

@@ -656,9 +656,11 @@ fn read_inline(reader: &mut PartReader, drawing: NodeId) -> Option<Content> {
     // lengths, which hold them also beyond that range.
     let width = (box_width + left + right).max(Length::ZERO);
     let height = (box_height + top + bottom).max(Length::ZERO);
-    // The picture lies inside the effect extent, its frame centred in the box.
-    let frame_left = left + (box_width - cx).div_round(2);
-    let frame_top = top + (box_height - cy).div_round(2);
+    // The picture lies inside the effect extent, its frame centred in the box. Word truncates
+    // `left` and `top` toward zero to whole twips when placing the picture, while keeping raw
+    // EMU values in the drawing's layout room (`width` and `height`).
+    let frame_left = left.toward_zero_whole(twip) + (box_width - cx).div_round(2);
+    let frame_top = top.toward_zero_whole(twip) + (box_height - cy).div_round(2);
     let picture = Edges::placed(frame_left, frame_top, raw_width, raw_height)
         .and_then(|frame| Picture::read(reader, inline, frame));
     // A shape takes the same room, and shows its look and its text box in its box.

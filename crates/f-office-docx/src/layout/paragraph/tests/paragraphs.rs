@@ -1155,6 +1155,42 @@ fn leaves_out_the_space_before_at_the_top_of_a_column_at_the_page_top_where_the_
 }
 
 #[test]
+fn leaves_out_column_break_space_before_at_page_top_in_mode_15() {
+    use crate::quirks::ColumnTopSpace::{GoesAtPageTop, Stays};
+    let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+    let run = |mode: u32, space: crate::quirks::ColumnTopSpace, mid_page: bool| {
+        let lead = if mid_page {
+            format!("<w:p><w:pPr><w:sectPr>{page}</w:sectPr></w:pPr><w:r><w:t>T</w:t></w:r></w:p>")
+        } else {
+            String::new()
+        };
+        let body = format!(
+            r#"{lead}<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="400"/></w:pPr><w:r><w:br w:type="column"/></w:r><w:r><w:t>D</w:t></w:r></w:p><w:p><w:pPr><w:sectPr><w:type w:val="continuous"/>{page}<w:cols w:num="2" w:space="720"/></w:sectPr></w:pPr></w:p><w:sectPr><w:type w:val="continuous"/>{page}</w:sectPr>"#
+        );
+        let target = testing::on_base_with(|p| p.with_variant(space));
+        let list = testing::pass_with(
+            &body,
+            (NORMAL, Some(mode)),
+            None,
+            Numbering::default(),
+            target,
+        )
+        .list;
+        (find(&list, 'A').2, find(&list, 'D').2)
+    };
+    // Mode 15 with GoesAtPageTop drops the carried space before at a page-top column,
+    // while keeping it in mode 14, in mid-page columns, and under Stays.
+    let (a15, d15) = run(15, GoesAtPageTop, false);
+    assert_eq!(d15, a15);
+    let (a14, d14) = run(14, GoesAtPageTop, false);
+    assert!(d14 > a14);
+    let (am, dm) = run(15, GoesAtPageTop, true);
+    assert!(dm > am);
+    let (as_, ds) = run(15, Stays, false);
+    assert!(ds > as_);
+}
+
+#[test]
 fn starts_unbalanced_continuous_columns_level_below_preceding_space_after() {
     let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
     let s1 = format!(
@@ -1881,6 +1917,36 @@ fn leaves_out_automatic_space_only_above_the_first_paragraph_even_when_it_is_emp
         find(&lay_out(&after_empty, "", None), 'X').2,
         spaced(1440 + 200 + 280)
     );
+}
+
+#[test]
+fn keeps_automatic_space_before_after_a_nested_table_inside_a_cell() {
+    let auto = r#"<w:pPr><w:spacing w:beforeAutospacing="1"/></w:pPr>"#;
+    let tbl_pr = r#"<w:tblPr><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr>"#;
+    let nested = format!(
+        "<w:tbl>{tbl_pr}<w:tr><w:tc><w:p><w:r><w:t>N</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+    );
+    let cell = |inner: &str| {
+        let body = format!("<w:tbl>{tbl_pr}<w:tr><w:tc>{inner}</w:tc></w:tr></w:tbl>");
+        lay_out(&body, "", None)
+    };
+    let at_top = cell(&format!("<w:p>{auto}<w:r><w:t>X</w:t></w:r></w:p>"));
+    let after_nested = cell(&format!("{nested}<w:p>{auto}<w:r><w:t>X</w:t></w:r></w:p>"));
+    let after_p_and_nested = cell(&format!(
+        "<w:p><w:r><w:t>P</w:t></w:r></w:p>{nested}<w:p>{auto}<w:r><w:t>X</w:t></w:r></w:p>"
+    ));
+    // At the top of a cell, automatic space before is dropped; after a nested table, the 14 pt
+    // (280 twip) automatic space is kept, whether or not a paragraph preceded the nested table.
+    let gap = |list: &DisplayList, a: char, b: char| find(list, b).2 - find(list, a).2;
+    assert_eq!(find(&at_top, 'X').2, base(1440));
+    assert_eq!(gap(&after_nested, 'N', 'X'), du(200 + 280));
+    assert_eq!(gap(&after_p_and_nested, 'N', 'X'), du(200 + 280));
+    // Contextual spacing after a nested table still compares against the preceding style and drops.
+    let ctx = r#"<w:pPr><w:spacing w:before="280"/><w:contextualSpacing/></w:pPr>"#;
+    let after_nested_ctx = cell(&format!(
+        "<w:p><w:r><w:t>P</w:t></w:r></w:p>{nested}<w:p>{ctx}<w:r><w:t>X</w:t></w:r></w:p>"
+    ));
+    assert_eq!(gap(&after_nested_ctx, 'N', 'X'), du(200));
 }
 
 #[test]
@@ -4135,6 +4201,61 @@ fn object_run_face_sizes_short_inline_objects_in_mode_15_only() {
     );
 }
 
+#[test]
+fn wrapped_tall_inline_object_omits_multiple_spacing_before_mode_15() {
+    use crate::ns::{A, WP, WPS};
+    use crate::quirks::ObjectLineMultiple::ObjectRun;
+    let wide = format!(
+        r#"<w:r><w:drawing><wp:inline xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="5300000" cy="1270000"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+    );
+    let lay = |body: &str, mode: u32| {
+        let target = testing::on_base_with(|p| p.with_variant(ObjectRun));
+        testing::pass_with(
+            body,
+            (NORMAL, Some(mode)),
+            None,
+            Numbering::default(),
+            target,
+        )
+        .list
+    };
+    let wrapped = |line: u32| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:line="{line}" w:lineRule="auto"/></w:pPr>{wide}<w:r><w:t>cccccccccccc</w:t></w:r></w:p>"#
+        )
+    };
+    let br_after = format!(
+        r#"<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr>{wide}<w:r><w:br/></w:r><w:r><w:t>cccccccccccc</w:t></w:r></w:p>"#
+    );
+    let standalone = format!(
+        r#"<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr>{wide}</w:p><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr><w:r><w:t>cccccccccccc</w:t></w:r></w:p>"#
+    );
+
+    // Mode 14 soft-wrapped tall inline object omits extra 1.5x spacing (matches 1.0x single).
+    let m14_wrap = find(&lay(&wrapped(360), 14), 'c').2;
+    let m14_single = find(&lay(&wrapped(240), 14), 'c').2;
+    assert_eq!(m14_wrap, m14_single, "{m14_wrap} vs {m14_single}");
+
+    // Mode 15 wrapped, mode 14 explicit <w:br/>, mode 14 standalone paragraph, and mode 14
+    // wrapped lines that also hold a tab or space all keep 1.5x.
+    let tab_before = format!(
+        r#"<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr><w:r><w:tab/></w:r>{wide}<w:r><w:t>cccccccccccc</w:t></w:r></w:p>"#
+    );
+    let space_after = format!(
+        r#"<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr>{wide}<w:r><w:t xml:space="preserve"> cccccccccccc</w:t></w:r></w:p>"#
+    );
+    let m15_wrap = find(&lay(&wrapped(360), 15), 'c').2;
+    let m14_br = find(&lay(&br_after, 14), 'c').2;
+    let m14_alone = find(&lay(&standalone, 14), 'c').2;
+    let m14_tab = find(&lay(&tab_before, 14), 'c').2;
+    let m14_space = find(&lay(&space_after, 14), 'c').2;
+    assert!(m15_wrap > m14_wrap, "{m15_wrap} vs {m14_wrap}");
+    assert_eq!(m14_br, m15_wrap);
+    assert_eq!(m14_alone, m15_wrap);
+    assert_eq!(m14_tab, m15_wrap);
+    assert_eq!(m14_space, m15_wrap);
+}
+
 fn lowered_object_beside_text(spacing: &str, pos: i32, mode: u32) -> (i64, i64) {
     use crate::quirks::ObjectLineMultiple::ObjectRun;
     let body = format!(
@@ -5560,4 +5681,142 @@ fn keeps_formtext_en_spaces_visible_when_aligning() {
     let bidi_clean =
         r#"<w:p><w:pPr><w:bidi/><w:jc w:val="center"/></w:pPr><w:r><w:t>Alpha</w:t></w:r></w:p>"#;
     assert!(bidi_x(bidi_en) < bidi_x(bidi_clean));
+}
+
+#[test]
+fn checks_narrowest_wrap_strip_against_unindented_column_bounds() {
+    // Letter with 634 dxa left/right margins gives a 10,972 dxa column. A centered 9,365 dxa
+    // floating table with 180 dxa side distances leaves 623.5 dxa (31.2 pt > 18 pt) strips.
+    let sect = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="720" w:right="634" w:bottom="720" w:left="634"/></w:sectPr>"#;
+    let rows = "<w:tr><w:tc><w:tcPr><w:tcW w:w=\"9365\" w:type=\"dxa\"/></w:tcPr><w:p><w:r><w:t>R</w:t></w:r></w:p></w:tc></w:tr>".repeat(6);
+    let table = format!(
+        r#"<w:tbl><w:tblPr><w:tblpPr w:leftFromText="180" w:rightFromText="180" w:vertAnchor="text" w:horzAnchor="margin" w:tblpXSpec="center" w:tblpY="83"/><w:tblW w:w="9365" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="9365"/></w:tblGrid>{rows}</w:tbl>"#
+    );
+    let run = |mode: u32, after: &str| {
+        let body = format!("<w:p><w:r><w:t>T</w:t></w:r></w:p>{table}{after}{sect}");
+        testing::pass_with(
+            &body,
+            ("", Some(mode)),
+            None,
+            Numbering::default(),
+            testing::on_base(),
+        )
+        .list
+    };
+    let empties = |ind: &str| {
+        format!("<w:p><w:pPr><w:ind {ind}/></w:pPr></w:p>").repeat(7)
+            + "<w:p><w:r><w:t>A</w:t></w:r></w:p>"
+    };
+    let first_line = empties(r#"w:right="352" w:firstLine="720""#);
+    let left_only = empties(r#"w:left="720" w:right="352""#);
+    let m14_first = find(&run(14, &first_line), 'A').2;
+    let m15_first = find(&run(15, &first_line), 'A').2;
+    let m15_left = find(&run(15, &left_only), 'A').2;
+    // Mode 14 keeps the 7 indented empty paragraphs beside the table; mode 15 pushes firstLine
+    // below the table (both strips negative) while keeping left-only on the right strip.
+    assert!(
+        m15_first - m14_first > du(1000),
+        "{m14_first} vs {m15_first}"
+    );
+    assert_eq!(m15_left, m14_first);
+    // In mode 14, a single-character word stays beside the table while a multi-character word
+    // splits on the zero-width strip and steps down below the table.
+    let one = r#"<w:p><w:pPr><w:ind w:right="352" w:firstLine="720"/></w:pPr><w:r><w:t>X</w:t></w:r></w:p>"#;
+    let word = r#"<w:p><w:pPr><w:ind w:right="352" w:firstLine="720"/></w:pPr><w:r><w:t>Hello</w:t></w:r></w:p>"#;
+    assert!(find(&run(14, word), 'H').2 - find(&run(14, one), 'X').2 > du(1000));
+}
+
+#[test]
+fn empty_continuous_section_end_stays_over_floating_wraps_and_balanced_columns_keep_placed_end() {
+    let sect = |cols: usize, continuous: bool| {
+        let kind = if continuous {
+            r#"<w:type w:val="continuous"/>"#
+        } else {
+            ""
+        };
+        format!(
+            r#"<w:sectPr>{kind}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="{cols}" w:space="720"/></w:sectPr>"#
+        )
+    };
+    let rows = r#"<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="9360" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>R</w:t></w:r></w:p></w:tc></w:tr>"#.repeat(3);
+    let table = format!(
+        r#"<w:tbl><w:tblPr><w:tblpPr w:leftFromText="141" w:rightFromText="141" w:vertAnchor="page" w:horzAnchor="page" w:tblpX="1440" w:tblpY="1920"/><w:tblW w:w="9360" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="9360"/></w:tblGrid>{rows}</w:tbl>"#
+    );
+    let run = |mode: u32, body: &str| testing::passes_mode(body, Some(mode)).list;
+    let two_col = format!(
+        "<w:p><w:r><w:t>1</w:t></w:r></w:p><w:p><w:r><w:t>2</w:t></w:r></w:p><w:p><w:r><w:t>3</w:t></w:r></w:p><w:p><w:r><w:t>4</w:t></w:r></w:p><w:p><w:pPr>{}</w:pPr></w:p>",
+        sect(2, false)
+    );
+    // An alone empty paragraph ending a continuous section stays at its flow position instead of
+    // wrapping below the floating table; balanced columns above record their placed end rather
+    // than the abandoned wrap-cleared y of a line that moved to column 2.
+    let alone_empty = format!(
+        "{two_col}<w:p><w:pPr>{}</w:pPr></w:p>{table}<w:p><w:r><w:t>A</w:t></w:r></w:p>{}",
+        sect(1, true),
+        sect(1, true)
+    );
+    let alone_text = format!(
+        "{two_col}<w:p><w:pPr>{}</w:pPr><w:r><w:t>S</w:t></w:r></w:p>{table}<w:p><w:r><w:t>A</w:t></w:r></w:p>{}",
+        sect(1, true),
+        sect(1, true)
+    );
+    for mode in [12, 15] {
+        let empty_y = find(&run(mode, &alone_empty), 'A').2;
+        let text_list = run(mode, &alone_text);
+        let sec_y = find(&text_list, 'S').2;
+        let text_y = find(&text_list, 'A').2;
+        // With an empty continuous section end, A starts directly below the floating table (where
+        // S stands when the section-end paragraph has text and wraps below the table).
+        assert_eq!(empty_y, sec_y, "mode {mode}");
+        assert!(text_y > empty_y, "mode {mode}: {text_y} vs {empty_y}");
+    }
+    // Same-section ordinary empty paragraph still wraps below the floating table.
+    let same_sec = format!(
+        "<w:p><w:r><w:t>1</w:t></w:r></w:p><w:p><w:r><w:t>2</w:t></w:r></w:p><w:p/>{table}<w:p><w:r><w:t>A</w:t></w:r></w:p>{}",
+        sect(1, false)
+    );
+    assert!(find(&run(12, &same_sec), 'A').2 > find(&run(12, &alone_empty), 'A').2);
+}
+
+#[test]
+fn section_break_after_page_break_keeps_space_before_beyond_space_after() {
+    let sect = |kind: &str| {
+        format!(
+            r#"<w:sectPr><w:type w:val="{kind}"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#
+        )
+    };
+    let h1 = r#"<w:p><w:pPr><w:spacing w:before="240" w:after="0"/></w:pPr><w:r><w:t>H</w:t></w:r></w:p>"#;
+    let y_of = |mode: u32, body: &str| find(&testing::passes_mode(body, Some(mode)).list, 'H').2;
+    let plain_page_break = format!(
+        r#"<w:p><w:r><w:t>P</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:after="40"/></w:pPr><w:r><w:br w:type="page"/></w:r></w:p>{h1}{}"#,
+        sect("nextPage")
+    );
+    let plain_section = format!(
+        r#"<w:p><w:r><w:t>P</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:after="40"/>{}</w:pPr></w:p>{h1}{}"#,
+        sect("nextPage"),
+        sect("nextPage")
+    );
+    let br_and_next = format!(
+        r#"<w:p><w:r><w:t>P</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:after="40"/>{}</w:pPr><w:r><w:br w:type="page"/></w:r></w:p>{h1}{}"#,
+        sect("nextPage"),
+        sect("nextPage")
+    );
+    let text_br_and_next = format!(
+        r#"<w:p><w:r><w:t>P</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:after="40"/>{}</w:pPr><w:r><w:t>E</w:t></w:r><w:r><w:br w:type="page"/></w:r></w:p>{h1}{}"#,
+        sect("nextPage"),
+        sect("nextPage")
+    );
+    let br_and_cont = format!(
+        r#"<w:p><w:r><w:t>P</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:after="40"/>{}</w:pPr><w:r><w:br w:type="page"/></w:r></w:p>{h1}{}"#,
+        sect("nextPage"),
+        sect("continuous")
+    );
+    for mode in [12, 14, 15] {
+        let top = y_of(mode, &plain_page_break);
+        let kept = y_of(mode, &plain_section);
+        assert!(kept > top, "mode {mode}: {kept} vs {top}");
+        assert_eq!(y_of(mode, &br_and_next), kept, "mode {mode}");
+        assert_eq!(y_of(mode, &text_br_and_next), kept, "mode {mode}");
+        assert_eq!(y_of(mode, &br_and_cont), kept, "mode {mode}");
+    }
 }

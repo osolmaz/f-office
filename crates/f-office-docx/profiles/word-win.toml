@@ -865,6 +865,16 @@ value = "UndrawnLine"
 [quirks.MergedCellFill]
 value = "FirstCell"
 
+# A filled cell is filled again over each text line of its own paragraphs, between its margins,
+# after its own fill.
+[quirks.CellLineFills]
+value = "EachLine"
+
+# Each shading of a cell's own whose pattern is not `nil` replaces its table style's fill; one
+# without a fill of its own leaves the cell unfilled, or white under a color of its own.
+[quirks.CellShadingOverride]
+value = "AnyShading"
+
 # A row's first cell takes the table's outer left border and its last cell the outer right
 # border, wherever the row starts or ends in the grid, including after `w:gridBefore` and before
 # `w:gridAfter`.
@@ -885,6 +895,11 @@ value = "ToDot"
 # page when its minimum height does not fit in the part on the page, as a row of the body does.
 [quirks.NestedRowMinimum]
 value = "MovesWhole"
+
+# The part of a table in a cell that a page ends between two of its rows ends with the line
+# that a table of the body draws at a page's foot, and the cell's part ends below that line.
+[quirks.NestedPartFoot]
+value = "BelowLine"
 
 # A floating table of the body breaks at the body's end as a table in the flow does; its rest
 # starts at the top of the next page's body, and the paragraphs after it go on on its last
@@ -1379,6 +1394,18 @@ value = "AroundPagePart"
 [quirks.AutofitGrid]
 value = "FittingCells"
 
+# The columns of a table of automatic layout whose saved grid is wider than its room keep their
+# least widths and share the rest of the room in proportion to their asked widths less their
+# least widths.
+[quirks.WideGrid]
+value = "LeastAndRest"
+
+# Before compatibility mode 15, under w:docGrid w:type="linesAndChars", w:adjustRightInd (on by
+# default) adds the column width's remainder modulo the character-grid step (Normal font size plus
+# w:charSpace) to the right indent of top-level body paragraphs.
+[quirks.CharGridRightIndent]
+value = "SnapColumn"
+
 # Word for Windows gives the side lines of a table style's region to the region's cells as one
 # block: a cell takes the region's line of a side only where the cell across it is outside the
 # region, and else the region's line between rows or columns. Word draws no
@@ -1573,6 +1600,11 @@ value = "AfterBreakLine"
 [quirks.BoxCorners]
 value = "Nested"
 
+# Where a table's side of more than one line meets another side, two sides that draw the same
+# lines nest at the joint, and of two that differ the side that runs on is over.
+[quirks.TableJoints]
+value = "Nested"
+
 # The inks of every JPEG picture of four components, CMYK or YCCK, with or without a
 # profile, convert through the ink table; the profile and its header's intent change nothing.
 [quirks.FourComponentInks]
@@ -1704,6 +1736,11 @@ value = "Outside"
 # the font's size in whole logical units.
 [quirks.MetafileTopAscent]
 value = "LogicalPixels"
+
+# Plain DrawingML EMF pictures without text, palette creation/realization, or an EMF+ dual
+# comment map their header's rclFrame span plus one reference-device pixel on both axes.
+[quirks.EmfFrameSpan]
+value = "InclusivePlainDrawingMl"
 
 # The single underline of a face made for East Asian text from the face's depth below the
 # baseline in whole pixels of the device, and a twentieth of the size thick in whole twips.

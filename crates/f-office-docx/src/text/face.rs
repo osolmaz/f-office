@@ -69,8 +69,21 @@ pub struct Face {
     /// Whether the run carries an active character border (`w:rPr/w:bdr` with a visible line
     /// style or `w:frame="1"`), so each space starts its own PDF text object.
     pub(crate) border: RunBorder,
+    /// Which unit balanced spaces and East Asian auto-space use for this face.
+    pub(crate) balance_width: BalanceWidth,
     /// How the face stands in for the one that the run asks for.
     pub standing: Standing,
+}
+
+/// Which width unit balanced spaces and East Asian auto-space use for a [`Face`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum BalanceWidth {
+    /// Scaled `OS/2` `xAvgCharWidth` (non-East-Asian face without an East Asian fallback slot).
+    #[default]
+    AverageWidth,
+    /// Half-em (and quarter-em auto-space) East Asian unit (the face itself is East Asian or the
+    /// run's resolved East Asian font is an East Asian face).
+    HalfEm,
 }
 
 /// Whether a run carries an active character border (`w:rPr/w:bdr` with a visible line style or
@@ -533,6 +546,9 @@ pub enum SpaceKind {
     /// Unicode space (`U+2002`, `U+2003`, `U+2005`, `U+3000`) under non-Korean East Asian
     /// `w:wordWrap w:val="0"`.
     Fixed,
+    /// A space widened under `w:balanceSingleByteDoubleByteWidth`: a line may break at it and
+    /// strip or hang it at line end, but a justified line neither stretches nor shrinks it.
+    Balanced,
 }
 
 /// What the shaper left out of a run's text right before a glyph's character, in reading

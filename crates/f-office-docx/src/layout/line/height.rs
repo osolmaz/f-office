@@ -417,22 +417,32 @@ impl Layout<'_> {
             (ascent, descent, rise, excess, drop, spaced),
             (&mut height, &mut text_height, &mut baseline),
         );
-        // Below a taller object on the baseline, the descent of the line's text stays in the
-        // line, and the part of a multiple spacing above single spacing comes below it. A line
-        // with no text but spaces keeps the object's height.
         if let LineSpacing::Auto(n) = rule
+            && n < LINE
             && excess > Length::ZERO
-            && holds_glyph_besides_white_space(line)
         {
-            height = height.max(text_below_object(n, (ascent, descent), baseline));
+            (height, baseline) =
+                self.short_multiple_object_box(line, rule, (text, descent), (excess, depth), n);
+        } else {
+            // Below a taller object on the baseline, the descent of the line's text stays in the
+            // line, and the part of a multiple spacing above single spacing comes below it. A line
+            // with no text but spaces keeps the object's height.
+            if let LineSpacing::Auto(n) = rule
+                && excess > Length::ZERO
+                && holds_glyph_besides_white_space(line)
+            {
+                height = height.max(text_below_object(n, (ascent, descent), baseline));
+            }
+            // A line that holds a tall inline object alone keeps the room that Word reserves below
+            // the object: the multiple-spacing room (scaled by the object run's line in mode 15+,
+            // omitted on a soft-wrapped non-last line before mode 15), and an underline's.
+            height =
+                self.object_alone_room(line, mark.1, rule, (descent, excess), (height, baseline));
+            // An object of a lowered run reaches its lowering below the baseline, and the line
+            // holds it below its text's descent, with the part of a multiple spacing above single
+            // spacing below it.
+            height = reaching_below(height, baseline, (depth, above_single(rule, text - lifted)));
         }
-        // A line that holds a tall inline object alone keeps the room that Word reserves below the
-        // object: the multiple-spacing room scaled by the object run's line, and an underline's.
-        height = self.object_alone_room(line, rule, (descent, excess), (height, baseline));
-        // An object of a lowered run reaches its lowering below the baseline, and the line
-        // holds it below its text's descent, with the part of a multiple spacing above single
-        // spacing below it.
-        height = reaching_below(height, baseline, (depth, above_single(rule, text - lifted)));
         let (height, baseline, grid_ties) = self.on_grid(
             line,
             rule,
@@ -888,13 +898,18 @@ impl Layout<'_> {
         }
     }
 
+    /// Whether the document's compatibility mode (15+) uses the modern inline-object line rules.
+    fn uses_modern_object_lines(&self) -> bool {
+        self.settings
+            .mode_rules
+            .scales_object_lines_by_object_runs()
+    }
+
     /// Whether this layout sizes inline object lines and scales multiple spacing below tall
     /// objects alone by the objects' runs (`ObjectLineMultiple::ObjectRun`, compatibility mode 15
     /// and later).
     fn uses_object_run_faces(&self) -> bool {
-        self.settings
-            .mode_rules
-            .scales_object_lines_by_object_runs()
+        self.uses_modern_object_lines()
             && decisions::object_line_multiple(&self.context.quirks, || Some(())).is_some()
     }
 
@@ -1302,6 +1317,31 @@ impl Layout<'_> {
             .is_some_and(|(_, underlined)| underlined)
     }
 
+    /// Height and baseline of a line with multiple spacing below single spacing (`n < LINE`) that
+    /// holds an inline object taller than the text's single line (`excess > 0`).
+    ///
+    /// The object's height above the single line (`excess`) stays unscaled, while the single line
+    /// and the room below the baseline (`below`, which is `depth` when the object stands alone
+    /// without text or underline and `descent.max(depth)` otherwise) scale by `n / LINE`:
+    /// `height = m * single + excess + below`, `baseline = height - m * below`.
+    fn short_multiple_object_box(
+        &self,
+        line: &Line,
+        rule: LineSpacing,
+        (text, descent): (Length, Length),
+        (excess, depth): (Length, Length),
+        n: i64,
+    ) -> (Length, Length) {
+        let below = if self.object_alone_no_descent(line, rule) {
+            depth
+        } else {
+            descent.max(depth)
+        };
+        let height = times_lines(text, n) + excess + below;
+        let baseline = height - times_lines(below, n);
+        (height, baseline)
+    }
+
     /// The height of a line that holds a tall inline object alone, adjusted for the room Word keeps
     /// below the object, from its `height` before them with the baseline at `baseline` and the
     /// text's `descent`: the part of a multiple spacing above single spacing scaled by the object
@@ -1312,6 +1352,7 @@ impl Layout<'_> {
     fn object_alone_room(
         &self,
         line: &Line,
+        last: bool,
         rule: LineSpacing,
         (descent, excess): (Length, Length),
         (height, baseline): (Length, Length),
@@ -1323,14 +1364,23 @@ impl Layout<'_> {
             return height;
         }
         let mut height = height;
-        // The multiple spacing below the object scales by the object run's own single line.
+        // Multiple spacing above single spacing below a tall inline object alone:
+        // - Under `ObjectLineMultiple::ObjectRun` (mode 15+), scaled by the object run's single
+        //   line.
+        // - Before mode 15, a soft-wrapped non-last line holding only inline objects (no spaces,
+        //   tabs, or other text pieces) omits the extra spacing above single, while any space,
+        //   tab, explicit line break, or paragraph mark keeps it.
         // quirk: ObjectLineMultiple::ObjectRun (src/quirks.rs)
         if let LineSpacing::Auto(n) = rule
             && n > LINE
-            && self.uses_object_run_faces()
-            && let Some(run_line) = self.object_runs_line(line)
         {
-            height = baseline + above_single(rule, run_line);
+            if self.uses_object_run_faces() {
+                if let Some(run_line) = self.object_runs_line(line) {
+                    height = baseline + above_single(rule, run_line);
+                }
+            } else if self.omits_object_alone_multiple(line, last) {
+                height = baseline;
+            }
         }
         // An underlined object keeps its run's font descent below the baseline for the underline.
         // quirk: UnderlinedObjectRoom::FontDescent (src/quirks.rs)
@@ -1340,6 +1390,20 @@ impl Layout<'_> {
             height = height.max(baseline + descent);
         }
         height
+    }
+
+    /// Whether a non-last multiple-spaced line holding a tall inline object drops the extra
+    /// spacing above single spacing: before mode 15, soft-wrapped lines whose placed pieces are
+    /// exclusively inline objects (no spaces, tabs, or other text pieces) do.
+    fn omits_object_alone_multiple(&self, line: &Line, last: bool) -> bool {
+        !self.uses_modern_object_lines()
+            && !last
+            && matches!(line.end, LineEnd::Wrap | LineEnd::Split)
+            && !line.placed.is_empty()
+            && line
+                .placed
+                .iter()
+                .all(|p| matches!(p.piece, Piece::Object { .. }))
     }
 
     /// The largest single line among the runs of a line's inline objects, short ones too: each
@@ -1386,10 +1450,11 @@ impl Layout<'_> {
             .max()
     }
 
-    /// Whether `line` holds any inline VML object whose vertical placement follows its own VML
-    /// rule: any inline VML drawing (`drawing.extent.is_none()`, including `<v:rect>` and
-    /// `<o:hr>`), or a VML picture (`picture.drops`) under multiple spacing.
-    fn holds_vml_baseline_object(&self, line: &Line, multiple: bool) -> bool {
+    /// Whether `line` holds any inline VML drawing (`drawing.extent.is_none()`, including
+    /// `<v:rect>` and `<o:hr>`) whose vertical placement follows its own VML rule. Inline VML
+    /// pictures (`<w:pict>` / `<w:object>` with `<v:imagedata>`) follow the same object-alone
+    /// baseline rule as DrawingML inline pictures.
+    fn holds_vml_baseline_object(&self, line: &Line) -> bool {
         line.placed.iter().any(|p| match p.piece {
             Piece::Object {
                 drawing: Some(index),
@@ -1398,10 +1463,6 @@ impl Layout<'_> {
                 .output
                 .drawing(index)
                 .is_some_and(|d| d.extent.is_none()),
-            Piece::Object {
-                picture: Some(index),
-                ..
-            } if multiple => self.output.pictures.get(index).is_some_and(|pic| pic.drops),
             _ => false,
         })
     }
@@ -1419,9 +1480,9 @@ impl Layout<'_> {
                 Piece::Strut(_)
                     | Piece::Rule { .. }
                     | Piece::CheckBox { .. }
-                    | Piece::Note(_)
+                    | Piece::Note(_, _)
                     | Piece::Endnote(_)
-                    | Piece::NoteMarkEnd
+                    | Piece::NoteMarkEnd(_)
                     | Piece::EndnoteMarkEnd(_)
                     | Piece::Shift(_)
                     | Piece::Advance(_)
@@ -1599,12 +1660,10 @@ impl Layout<'_> {
             return None;
         }
         match rule {
-            LineSpacing::Auto(n) if !self.holds_vml_baseline_object(line, n != LINE) => {
+            LineSpacing::Auto(n) if !self.holds_vml_baseline_object(line) => {
                 Some(if n >= LINE { text } else { size.height })
             }
-            LineSpacing::AtLeast(h)
-                if h >= text && !self.holds_vml_baseline_object(line, false) =>
-            {
+            LineSpacing::AtLeast(h) if h >= text && !self.holds_vml_baseline_object(line) => {
                 Some(size.height)
             }
             _ => None,

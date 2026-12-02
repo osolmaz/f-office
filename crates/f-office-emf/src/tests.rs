@@ -943,3 +943,143 @@ fn emf_cosmetic_and_sub_hairline_pens_use_scaled_0p14_pt_hairline() {
         3_556
     );
 }
+
+#[test]
+fn inclusive_plain_span_adds_one_device_pixel_only_for_plain_gdi() {
+    let rect = record(codes::EMR_RECTANGLE, &le(&[50, 50, 100, 100]));
+    let brush = record(codes::EMR_CREATEBRUSHINDIRECT, &le(&[1, 0, 0, 0]));
+    let select_brush = record(codes::EMR_SELECTOBJECT, &le(&[1]));
+    let null_pen = record(
+        codes::EMR_SELECTOBJECT,
+        &le(&[0x8000_0008u32.cast_signed()]),
+    );
+    let base_recs = vec![brush, select_brush, null_pen, rect];
+
+    let first_x = |emf_bytes: &[u8], span: crate::FrameSpan| -> i64 {
+        let drawings = crate::play_with_span(emf_bytes, frame(), span)
+            .unwrap()
+            .value;
+        for d in drawings {
+            if let Drawing::Item(Item::Path(path)) = d
+                && let Some(PathCommand::MoveTo(p)) = path.commands.first()
+            {
+                return p.x.units();
+            }
+        }
+        panic!("expected filled rectangle path");
+    };
+
+    // Frame is 100x100 device pixels mapped into 100x200 pt starting at x=10 pt.
+    // Under FrameSpan::Frame, x=50 maps to 10 + 50 = 60 pt.
+    // Under FrameSpan::InclusivePlain, x=50 maps to 10 + 50 * 100 / 101 = 59.505 pt.
+    let plain = file(&base_recs);
+    let x_frame = first_x(&plain, crate::FrameSpan::Frame);
+    let x_inc = first_x(&plain, crate::FrameSpan::InclusivePlain);
+    assert_eq!(x_frame, pt(60).units());
+    assert!(x_inc < x_frame - 10_000);
+
+    // Adding a non-EMF+ comment keeps InclusivePlain active.
+    let mut other_comment = base_recs.clone();
+    let mut comment_data = le(&[4]);
+    comment_data.extend_from_slice(b"TEST");
+    other_comment.push(record(codes::EMR_COMMENT, &comment_data));
+    assert_eq!(
+        first_x(&file(&other_comment), crate::FrameSpan::InclusivePlain),
+        x_inc
+    );
+
+    // Adding an EMF+ comment falls back to FrameSpan::Frame.
+    let mut emfplus = base_recs.clone();
+    let mut plus_data = le(&[4]);
+    plus_data.extend_from_slice(b"EMF+");
+    emfplus.push(record(codes::EMR_COMMENT, &plus_data));
+    assert_eq!(
+        first_x(&file(&emfplus), crate::FrameSpan::InclusivePlain),
+        x_frame
+    );
+
+    // Adding EMR_CREATEPALETTE or EMR_REALIZEPALETTE falls back to FrameSpan::Frame.
+    let mut with_pal = base_recs.clone();
+    with_pal.push(record(codes::EMR_REALIZEPALETTE, &[]));
+    assert_eq!(
+        first_x(&file(&with_pal), crate::FrameSpan::InclusivePlain),
+        x_frame
+    );
+
+    // Adding a text record falls back to FrameSpan::Frame.
+    let mut with_text = base_recs;
+    with_text.push(record(codes::EMR_EXTTEXTOUTW, &le(&[0; 16])));
+    assert_eq!(
+        first_x(&file(&with_text), crate::FrameSpan::InclusivePlain),
+        x_frame
+    );
+}
+
+#[test]
+fn emf_solid_line_honors_endcap_flat_round_and_square() {
+    let measure = |cap_flag: u32| -> (i64, i64, bool) {
+        let style = (codes::PS_GEOMETRIC | cap_flag).cast_signed();
+        // EMR_EXTCREATEPEN: ihPen(1), offBmi(0), cbBmi(0), offBits(0), cbBits(0),
+        // style, width(10), brushStyle(0=BS_SOLID), color(0), hatch(0), numEntries(0).
+        let recs = vec![
+            record(
+                codes::EMR_EXTCREATEPEN,
+                &le(&[1, 0, 0, 0, 0, style, 10, 0, 0, 0, 0]),
+            ),
+            record(codes::EMR_SELECTOBJECT, &le(&[1])),
+            record(codes::EMR_MOVETOEX, &le(&[20, 50])),
+            record(codes::EMR_LINETO, &le(&[80, 50])),
+        ];
+        let bytes = file(&recs);
+        let box_100 = Frame {
+            x: Length::ZERO,
+            y: Length::ZERO,
+            width: pt(100),
+            height: pt(100),
+        };
+        let drawings = play(&bytes, box_100).unwrap();
+        let mut min_x = i64::MAX;
+        let mut max_x = i64::MIN;
+        let mut has_curve = false;
+        for d in drawings {
+            if let Drawing::Item(Item::Path(path)) = d {
+                for cmd in path.commands {
+                    match cmd {
+                        PathCommand::MoveTo(p) | PathCommand::LineTo(p) => {
+                            min_x = min_x.min(p.x.units());
+                            max_x = max_x.max(p.x.units());
+                        }
+                        PathCommand::CubicTo(a, b, c) => {
+                            has_curve = true;
+                            for p in [a, b, c] {
+                                min_x = min_x.min(p.x.units());
+                                max_x = max_x.max(p.x.units());
+                            }
+                        }
+                        PathCommand::QuadTo(a, b) => {
+                            has_curve = true;
+                            for p in [a, b] {
+                                min_x = min_x.min(p.x.units());
+                                max_x = max_x.max(p.x.units());
+                            }
+                        }
+                        PathCommand::Close => {}
+                    }
+                }
+            }
+        }
+        (min_x, max_x, has_curve)
+    };
+
+    let (flat_min, flat_max, flat_curve) = measure(codes::PS_ENDCAP_FLAT);
+    let (round_min, round_max, round_curve) = measure(0);
+    let (sq_min, sq_max, sq_curve) = measure(codes::PS_ENDCAP_SQUARE);
+
+    // Line spans x=20..80 with stroke width 10 (half=5).
+    assert_eq!((flat_min, flat_max), (pt(20).units(), pt(80).units()));
+    assert!(!flat_curve);
+    assert_eq!((round_min, round_max), (pt(15).units(), pt(85).units()));
+    assert!(round_curve);
+    assert_eq!((sq_min, sq_max), (pt(15).units(), pt(85).units()));
+    assert!(!sq_curve);
+}

@@ -255,9 +255,19 @@ impl Layout<'_> {
 
     /// Moves a line that would run into a band that a drawing keeps free below the bands
     /// ([`Self::band_below`]). The first line of a paragraph keeps the paragraph's own space
-    /// before above it there, and an empty line of a header that keeps its empty lines stays.
-    fn below_bands(&mut self, line: &Line, size: &height::LineBox, after: Length) {
-        if self.empty_lines() == super::EmptyLines::Stay && line.placed.is_empty() {
+    /// before above it there; an empty line of a header before mode 15 or the empty last line of
+    /// a paragraph ending a section before a continuous section stays.
+    fn below_bands(
+        &mut self,
+        line: &Line,
+        place: &LinePlace,
+        size: &height::LineBox,
+        after: Length,
+    ) {
+        let stays = (self.empty_lines() == super::EmptyLines::Stay
+            || self.is_continuous_end_empty_line(place.paragraph, place.last))
+            && line.placed.is_empty();
+        if stays {
             return;
         }
         if let Some(below) = self.band_below(size, after) {
@@ -719,8 +729,9 @@ impl Layout<'_> {
     ) {
         let rule = props.line.unwrap_or(LineSpacing::Auto(LINE));
         let size = self.line_box_of(line, (mark, place.last), props);
-        self.below_bands(line, &size, self.kept_after(props, place.last));
+        self.below_bands(line, &place, &size, self.kept_after(props, place.last));
         let (paginate, before) = self.line_page(line, props, &place, &size);
+        self.pre_wrap_column_end = None;
         let at = (self.y, self.held_space_before(before, &size));
         let rounding = (self.ties(), self.box_top(at));
         let rests = (self.y_rest, self.twips_here());
@@ -787,7 +798,7 @@ impl Layout<'_> {
             spacing: rule,
             index: place.index,
             last: place.last,
-            spaced: self.kept_after(props, place.last) > Length::ZERO,
+            after: self.kept_after(props, place.last),
             before,
             kept: line.kept,
             wrapped: line.wrapped,
@@ -905,9 +916,9 @@ fn face_of(piece: &Piece) -> Option<FaceIndex> {
         | Piece::Vinculum { .. }
         | Piece::Diagonal { .. }
         | Piece::Object { .. }
-        | Piece::Note(_)
+        | Piece::Note(_, _)
         | Piece::Endnote(_)
-        | Piece::NoteMarkEnd
+        | Piece::NoteMarkEnd(_)
         | Piece::EndnoteMarkEnd(_)
         | Piece::Comment(_)
         | Piece::Anchor(_)

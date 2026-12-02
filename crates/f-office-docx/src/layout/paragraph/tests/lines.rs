@@ -1204,3 +1204,91 @@ fn keeps_trailing_spaces_and_balances_all_spaces_under_east_asian_word_wrap_off(
     );
     assert_eq!(pos(body, NORMAL, true), pos(normal_wrap, NORMAL, true));
 }
+
+#[test]
+fn balances_consecutive_and_leading_spaces_by_average_width_under_east_asian_theme() {
+    use crate::body::Body;
+    use crate::layout::testing::{base_context, parse, sections_of};
+    use crate::layout::{Layout, Stories};
+    use crate::ns::W;
+    use crate::quirks::{EastAsianAutoSpace, ThemeEastAsian};
+    use crate::reader::PartReader;
+    use crate::styles::{FontTable, FullWidthSpacing, Settings, Styles, Theme};
+    use crate::text::{Shaper, ShaperSettings};
+    use f_office_fonts::{FamilyName, FontId};
+
+    struct AvgFont;
+    impl crate::Fonts for AvgFont {
+        fn face(&self, family: &FamilyName, _: bool, _: bool) -> Option<crate::ChosenFace> {
+            Some(crate::ChosenFace {
+                font: FontId::from_index(0),
+                metrics: crate::FaceMetrics {
+                    units_per_em: 1000,
+                    hhea_ascender: 800,
+                    hhea_descender: -200,
+                    average_width: 400,
+                    east_asian: family.is("MS Mincho"),
+                    ..crate::FaceMetrics::default()
+                },
+                stands_in: false,
+                synthetic_bold: false,
+                synthetic_italic: false,
+            })
+        }
+        fn glyph(&self, _: FontId, ch: char) -> Option<u32> {
+            Some(ch as u32)
+        }
+        fn advance(&self, _: FontId, glyph: u32) -> Option<u16> {
+            Some(if glyph == u32::from(b' ') { 250 } else { 500 })
+        }
+    }
+
+    let measure = |para_xml: &str| {
+        let bdoc = parse(&format!(r#"<w:body xmlns:w="{W}">{para_xml}</w:body>"#));
+        let body = Body::read(
+            &mut PartReader::new(&bdoc),
+            bdoc.root().unwrap(),
+            (
+                crate::reader::settings::ReaderSettings::base(),
+                crate::mode::ModeRules::default(),
+            ),
+        );
+        let sdoc = parse(&format!(
+            r#"<w:styles xmlns:w="{W}">{}</w:styles>"#,
+            run_defaults(r#"<w:rFonts w:eastAsiaTheme="minorEastAsia"/>"#)
+        ));
+        let styles = Styles::read(&mut PartReader::new(&sdoc), sdoc.root().unwrap());
+        let settings = Settings {
+            full_width_spacing: FullWidthSpacing::Twice,
+            ..Settings::default()
+        };
+        let profile = crate::profile::Profile::base()
+            .with_variant(EastAsianAutoSpace::AverageWidthHalf)
+            .with_variant(ThemeEastAsian::SettingsLanguage);
+        let quirks = profile.quirks();
+        let mut context = base_context(&styles, &settings);
+        context.quirks = quirks;
+        let stories = context.for_stories();
+        let shaper = ShaperSettings::of(&settings, &quirks, context.device.dot_size());
+        let sections = sections_of(&body, &Stories::default());
+        let pass = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&AvgFont, &Theme::default(), &FontTable::default(), &shaper),
+        )
+        .run_with_wraps(&body);
+        (find(&pass.list, 'a').1, find(&pass.list, 'b').1)
+    };
+
+    let pt = |v: i64| v * 25_400;
+    // At 10 pt: letter = 5 pt, own space = 2.5 pt, xAvgCharWidth = 4 pt.
+    // Single interior space stays 2.5 pt: 'a' -> 'b' = 5 + 2.5 = 7.5 pt.
+    let single = measure(r#"<w:p><w:r><w:t xml:space="preserve">a b</w:t></w:r></w:p>"#);
+    assert_eq!(single.1 - single.0, 5 * 25_400 + 25_400 * 5 / 2);
+    // Two consecutive spaces each take xAvgCharWidth (4 pt): 'a' -> 'b' = 5 + 8 = 13 pt.
+    let double = measure(r#"<w:p><w:r><w:t xml:space="preserve">a  b</w:t></w:r></w:p>"#);
+    assert_eq!(double.1 - double.0, pt(13));
+    // Single leading space takes xAvgCharWidth (4 pt), shifting 'a' right by 4 pt.
+    let leading = measure(r#"<w:p><w:r><w:t xml:space="preserve"> ab</w:t></w:r></w:p>"#);
+    assert_eq!(leading.0 - single.0, pt(4));
+}

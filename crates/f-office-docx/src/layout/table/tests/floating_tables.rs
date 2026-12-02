@@ -57,24 +57,66 @@ fn puts_two_floating_tables_of_a_cell_side_by_side() {
 
 #[test]
 fn floats_a_table_of_a_cell_that_hangs_on_the_text_down_whatever_its_anchor_across() {
-    // Across from the margin or the page, the table stands where its twin across from the text
-    // stands: offset from the cell's text column, with the paragraph beside it.
+    // Across from the margin, the table stands where its twin across from the text stands:
+    // offset from the cell's text column, with the paragraph beside it. Across from the page, it
+    // still floats beside the paragraph on the same baseline, anchored to the cell's inner box
+    // (left of the text column by the cell's left margin).
     let blocks = |across: &str| {
         p("a") + &floating(&format!(r#"{across} w:tblpX="1440" w:tblpY="200""#), &["l"]) + &p("b")
     };
     let text = lay_out(&in_a_cell(&blocks("")), NORMAL, None);
     let (l, b) = (find(&text, 'l'), find(&text, 'b'));
     assert!(b.1 < l.1);
-    for across in [r#" w:horzAnchor="margin""#, r#" w:horzAnchor="page""#] {
-        let list = lay_out(&in_a_cell(&blocks(across)), NORMAL, None);
-        assert_eq!(find(&list, 'l'), l, "{across}");
-        assert_eq!(find(&list, 'b'), b, "{across}");
-    }
+    let margin = lay_out(
+        &in_a_cell(&blocks(r#" w:horzAnchor="margin""#)),
+        NORMAL,
+        None,
+    );
+    assert_eq!((find(&margin, 'l'), find(&margin, 'b')), (l, b));
+    let page = lay_out(&in_a_cell(&blocks(r#" w:horzAnchor="page""#)), NORMAL, None);
+    let pl = find(&page, 'l');
+    assert_eq!((pl.0, pl.2, find(&page, 'b')), (l.0, l.2, b));
+    assert!(pl.1 < l.1);
     // With a negative offset down it stays in the flow, below the paragraph before it.
     let raised = p("a") + &floating(r#" w:horzAnchor="margin" w:tblpY="-165""#, &["l"]) + &p("b");
     let list = lay_out(&in_a_cell(&raised), NORMAL, None);
     let (a, l, b) = (find(&list, 'a'), find(&list, 'l'), find(&list, 'b'));
     assert!(a.2 < l.2 && l.2 < b.2);
+}
+
+#[test]
+fn anchors_a_page_floating_table_in_a_cell_to_the_cells_inner_box() {
+    // In a cell with 240-twip side margins and 12-pt (sz=96, half = 120 twips) borders, a nested
+    // floating table with horzAnchor="page" anchors to the cell's inner box (inside its borders,
+    // ignoring the 240-twip side margins), sitting 120 twips left of horzAnchor="margin"/"text"
+    // for tblpX and 120 twips right of horzAnchor="text" for tblpXSpec="right". Without outer
+    // borders the shift is the full 240-twip side margin.
+    let cell = |bdr: &str, inner: &str| {
+        let mar = r#"<w:tblCellMar><w:left w:w="240" w:type="dxa"/><w:right w:w="240" w:type="dxa"/></w:tblCellMar>"#;
+        table(&format!("{bdr}{mar}"), &[9000], &[("", &[inner])])
+    };
+    let placed_x = |bdr: &str, tblp: &str| {
+        let body = cell(bdr, &(floating(tblp, &["l"]) + &p("b")));
+        find(&lay_out(&body, NORMAL, None), 'l').1
+    };
+    let bdr = r#"<w:tblBorders><w:top w:val="single" w:sz="96"/><w:left w:val="single" w:sz="96"/><w:bottom w:val="single" w:sz="96"/><w:right w:val="single" w:sz="96"/></w:tblBorders>"#;
+    let bordered_shift = 120 * Length::UNITS_PER_TWIP;
+    let page_x = placed_x(bdr, r#" w:horzAnchor="page" w:tblpX="720" w:tblpY="0""#);
+    let margin_x = placed_x(bdr, r#" w:horzAnchor="margin" w:tblpX="720" w:tblpY="0""#);
+    let text_x = placed_x(bdr, r#" w:horzAnchor="text" w:tblpX="720" w:tblpY="0""#);
+    assert_eq!((margin_x, text_x - page_x), (text_x, bordered_shift));
+    let page_r = placed_x(
+        bdr,
+        r#" w:horzAnchor="page" w:tblpXSpec="right" w:tblpY="0""#,
+    );
+    let text_r = placed_x(
+        bdr,
+        r#" w:horzAnchor="text" w:tblpXSpec="right" w:tblpY="0""#,
+    );
+    assert_eq!(page_r - text_r, bordered_shift);
+    let open_page = placed_x("", r#" w:horzAnchor="page" w:tblpX="720" w:tblpY="0""#);
+    let open_text = placed_x("", r#" w:horzAnchor="text" w:tblpX="720" w:tblpY="0""#);
+    assert_eq!(open_text - open_page, 240 * Length::UNITS_PER_TWIP);
 }
 
 #[test]
@@ -283,6 +325,59 @@ fn inline_table_clears_or_wraps_beside_floating_drawings() {
         None,
     );
     assert_eq!(find(&margin_sq, 't'), find(&margin_none, 't'));
+}
+
+#[test]
+fn continuation_table_clears_header_wraps() {
+    use crate::layout::testing::{du, lay_out_with_header};
+    let sq = r#"<wp:wrapSquare wrapText="bothSides" distT="114300" distB="114300" distL="114300" distR="114300"/>"#;
+    // Header at 36 pt with empty line + wrapSquare box from page y = 8 pt to 88 pt (+9 pt distB = 97 pt).
+    let hdr = format!(
+        r#"<w:p><w:r><w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="114300" distB="114300" distL="114300" distR="114300" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>228600</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>101600</wp:posOffset></wp:positionV><wp:extent cx="1524000" cy="1016000"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{sq}<wp:docPr id="1" name="H"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1524000" cy="1016000"/></a:xfrm><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#
+    );
+    let make_multi = |width_dxa: i64| {
+        let cells: Vec<String> = (0..12)
+            .map(|i| p(&char::from(b'a' + u8::try_from(i).unwrap()).to_string()))
+            .collect();
+        let rows: Vec<(&str, [&str; 1])> = cells
+            .iter()
+            .map(|c| {
+                (
+                    r#"<w:cantSplit/><w:trHeight w:val="1600" w:hRule="exact"/>"#,
+                    [c.as_str()],
+                )
+            })
+            .collect();
+        let row_slices: Vec<(&str, &[&str])> =
+            rows.iter().map(|(pr, c)| (*pr, c.as_slice())).collect();
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:after="2000"/></w:pPr><w:r><w:t>I</w:t></w:r></w:p>{}"#,
+            table("", &[width_dxa], &row_slices)
+        )
+    };
+    let wide_tbl = make_multi(9360);
+    let m14_none = lay_out_with_header(&wide_tbl, NORMAL, Some(14), None);
+    let m14_hdr = lay_out_with_header(&wide_tbl, NORMAL, Some(14), Some(&hdr));
+    let p2_none = find(&m14_none, 'l');
+    let p2_hdr = find(&m14_hdr, 'l');
+    // Wide continuation table on page 2 drops below the header wrapSquare.
+    assert!(
+        p2_hdr.0 >= 1 && p2_hdr.2 > p2_none.2 + du(300),
+        "none={p2_none:?} hdr={p2_hdr:?}"
+    );
+    // Narrow continuation table on page 2 shifts right beside the wrapSquare in mode 14, but
+    // keeps its horizontal place and drops below the wrapSquare in mode 15.
+    let narrow_tbl = make_multi(4000);
+    let n14 = find(
+        &lay_out_with_header(&narrow_tbl, NORMAL, Some(14), Some(&hdr)),
+        'l',
+    );
+    let n15 = find(
+        &lay_out_with_header(&narrow_tbl, NORMAL, Some(15), Some(&hdr)),
+        'l',
+    );
+    assert!(n14.1 > n15.1 + du(500), "n14={n14:?} n15={n15:?}");
+    assert!(n15.2 > n14.2 + du(300), "n14={n14:?} n15={n15:?}");
 }
 
 #[test]
@@ -504,4 +599,80 @@ fn turned_cell_in_page_anchored_floating_table_ignores_outer_wraps() {
     let list = passes_mode(&floating, Some(15)).list;
     let (v, u) = (find(&list, 'v'), find(&list, 'u'));
     assert_eq!((v.0, u.0, v.1 < u.1), (0, 0, true));
+}
+
+#[test]
+fn negative_tblpy_table_in_cell_floats_and_wraps_earlier_lines() {
+    let inner = |width: i64, h_anchor: &str, x: i64, y: i64| {
+        table(
+            &format!(
+                r#"<w:tblpPr w:leftFromText="180" w:rightFromText="180" w:vertAnchor="text" w:horzAnchor="{h_anchor}" w:tblpX="{x}" w:tblpY="{y}"/><w:tblW w:w="{width}" w:type="dxa"/>"#
+            ),
+            &[width],
+            &[("", &[&p("r")]), ("", &[&p("s")])],
+        )
+    };
+    let outer = |cell1: &str| {
+        table(
+            r#"<w:tblW w:w="9000" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar>"#,
+            &[9000],
+            &[("", &[cell1]), ("", &[&p("z")])],
+        )
+    };
+
+    // 1. Narrow negative-tblpY table floats right at tblpX and rises by tblpY while following
+    //    text starts at the table's anchor rather than stacking below the table.
+    let narrow = lay_out(
+        &outer(&(p("a") + "<w:p/>" + &inner(2400, "page", 2000, -240) + &p("b"))),
+        NORMAL,
+        Some(15),
+    );
+    let inline = lay_out(
+        &outer(
+            &(p("a")
+                + "<w:p/>"
+                + &table(
+                    r#"<w:tblW w:w="2400" w:type="dxa"/>"#,
+                    &[2400],
+                    &[("", &[&p("r")]), ("", &[&p("s")])],
+                )
+                + &p("b")),
+        ),
+        NORMAL,
+        Some(15),
+    );
+    let (na, nr, nb) = (find(&narrow, 'a'), find(&narrow, 'r'), find(&narrow, 'b'));
+    let (ir, ib) = (find(&inline, 'r'), find(&inline, 'b'));
+    assert!(nr.1 > na.1, "narrow table shifts right: {nr:?} vs {na:?}");
+    assert!(nr.2 < ir.2, "negative tblpY raises table: {nr:?} vs {ir:?}");
+    assert!(
+        nb.2 < ib.2,
+        "following text stays at anchor instead of stacking below: {nb:?} vs {ib:?}"
+    );
+
+    // 2. Full-width negative-tblpY table pushes only overlapped preceding lines below the table.
+    let wide = lay_out(
+        &outer(&(p("a") + &p("b") + &inner(9000, "margin", 0, -165) + &p("c"))),
+        NORMAL,
+        Some(15),
+    );
+    let (wa, wb, wr, ws, wc) = (
+        find(&wide, 'a'),
+        find(&wide, 'b'),
+        find(&wide, 'r'),
+        find(&wide, 's'),
+        find(&wide, 'c'),
+    );
+    assert!(
+        wa.2 < wr.2 && wr.2 < ws.2 && ws.2 < wb.2 && wb.2 < wc.2,
+        "only overlapped second paragraph moves below table: {wa:?} {wr:?} {ws:?} {wb:?} {wc:?}"
+    );
+
+    // 3. First block in cell with negative tblpY clamps at the cell's top.
+    let first = lay_out(
+        &outer(&(inner(2400, "page", 2000, -600) + &p("b"))),
+        NORMAL,
+        Some(15),
+    );
+    assert_eq!(find(&first, 'r').2, find(&first, 'b').2);
 }

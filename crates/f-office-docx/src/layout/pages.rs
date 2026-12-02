@@ -144,6 +144,10 @@ impl<'a> Layout<'a> {
         }
     }
 
+    pub(super) fn page_kind_slot(&self, index: usize) -> usize {
+        Self::slot(self.kind(index))
+    }
+
     const fn slot(kind: Kind) -> usize {
         match kind {
             Kind::First => 0,
@@ -519,7 +523,6 @@ impl<'a> Layout<'a> {
         numbers: StoryNumbers,
     ) -> Layout<'a> {
         let kind = StoryKind::Header {
-            several_blocks: header.blocks.len() > 1,
             part: Rc::clone(&header.part),
         };
         self.story_layout(section, &header.blocks, top, Story { kind, numbers })
@@ -776,8 +779,19 @@ impl<'a> Layout<'a> {
         self.bands.clear();
         self.squares.clear();
         self.frame_boxes.clear();
-        let kind = self.kind(self.output.pages.len());
-        let number = self.page_number(self.output.pages.len());
+        let (bands, squares) = self.wraps_for_page(self.output.pages.len());
+        self.bands = bands;
+        self.squares = squares;
+    }
+
+    /// Computes the floating-drawing bands and square wraps present on page `index` (from its
+    /// header, footer, and earlier-pass page/upward wraps).
+    pub(super) fn wraps_for_page(
+        &mut self,
+        index: usize,
+    ) -> (Vec<super::Band>, Vec<super::floating::Square>) {
+        let kind = self.kind(index);
+        let number = self.page_number(index);
         let numbers = StoryNumbers::on_page(number, number);
         let section = margin_story(&self.section);
         let mut squares = Vec::new();
@@ -798,7 +812,6 @@ impl<'a> Layout<'a> {
         }
         // Drawings placed from the page or its margins keep the text out from the top of their
         // page, also before the paragraph that anchors them.
-        let index = self.output.pages.len();
         squares.extend(
             self.context
                 .earlier
@@ -830,8 +843,7 @@ impl<'a> Layout<'a> {
                 super::UpwardShape::Square(s) => squares.push(s.clone()),
             }
         }
-        self.squares = squares;
-        self.bands = bands;
+        (bands, squares)
     }
 
     /// Takes the items of the page being filled, with the drawings behind the text first and

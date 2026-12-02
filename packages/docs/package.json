@@ -2,7 +2,7 @@
   "name": "@f-office/docs",
   "version": "0.3.1",
   "description": "Drop-in F-Office Docs Web Component (<f-office-docs>) backed by the Rust f-office-docs session engine and @f-office/core WebAssembly module.",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "type": "module",
   "sideEffects": [
     "./dist/element.js",

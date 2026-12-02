@@ -230,7 +230,7 @@ impl<'a> Layout<'a> {
             .placed
             .iter()
             .filter_map(|p| match p.piece {
-                Piece::Note(number) => Some(number),
+                Piece::Note(number, _) => Some(number),
                 _ => None,
             })
             .filter(|n| !self.page_notes.page.contains(n))

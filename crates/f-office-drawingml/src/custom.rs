@@ -454,6 +454,32 @@ pub fn read(
     (!paths.is_empty()).then(|| CustomGeometry::new(guides, paths))
 }
 
+/// The text rectangle (`a:rect`, ECMA-376 Part 1, 20.1.9.22) of an `a:custGeom`, evaluated with
+/// its adjust and guide lists (`a:avLst`, then `a:gdLst`), or `None` when the geometry has no
+/// `a:rect` or a guide or edge does not read.
+pub(crate) fn text_rect(doc: &Document, geometry: NodeId) -> Option<crate::preset::TextRect> {
+    let rect = doc.child(geometry, A, "rect")?;
+    let mut guides = Guides::default();
+    for list in ["avLst", "gdLst"].map(|name| doc.child(geometry, A, name)) {
+        let entries = list.into_iter().flat_map(|list| doc.child_elements(list));
+        for gd in entries.filter(|node| doc.is(*node, A, "gd")) {
+            let name = doc.attribute(gd, None, "name").unwrap_or_default();
+            let formula = doc.attribute(gd, None, "fmla")?;
+            guides.add(name, formula)?;
+        }
+    }
+    let [Some(l), Some(t), Some(r), Some(b)] = ["l", "t", "r", "b"].map(|attr| {
+        doc.attribute(rect, None, attr)
+            .and_then(|value| guides.operand(value))
+    }) else {
+        return None;
+    };
+    Some(crate::preset::TextRect::new(
+        guides.into_formulas(),
+        [l, t, r, b],
+    ))
+}
+
 fn read_path(
     doc: &Document,
     node: NodeId,

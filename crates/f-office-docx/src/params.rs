@@ -3266,6 +3266,15 @@ pub const NARROWEST_WRAP: Length = points(18);
 /// - status: measured
 pub const FRAME_PIECE_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 
+/// The compatibility mode of Word 2013, from which `w:adjustRightInd` stops adding the column's
+/// character-grid remainder to a body paragraph's right indent under
+/// `w:docGrid w:type="linesAndChars"`. Before it, `w:adjustRightInd` snaps the column width down
+/// to a whole multiple of the character-grid step (`Normal` font size plus `w:charSpace`).
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const GRID_RIGHT_INDENT_STOP_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
 /// The narrowest piece of a line beside a frame, between a margin and the frame's distance as
 /// the frame lies on the page, that takes text before [`FRAME_PIECE_MODE`]: an inch, on either
 /// side of the frame.

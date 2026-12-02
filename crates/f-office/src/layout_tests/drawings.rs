@@ -55,28 +55,43 @@ fn starts_the_body_below_a_drawing_of_the_header_that_wraps_top_and_bottom() {
 }
 
 #[test]
-fn keeps_the_empty_lines_of_a_header_of_more_paragraphs_over_its_drawing() {
+fn keeps_the_empty_lines_of_a_header_over_its_drawing_before_mode_15() {
     // A text box from the top of the header's first paragraph, 12 pt down the page, to 48 pt
     // down, which wraps top and bottom.
     let place = r#"<wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="1270000" cy="457200"/><wp:wrapTopAndBottom/>"#;
     let mark = format!("<w:pPr>{CARLITO_RUN}</w:pPr>");
     let anchor = format!("<w:p>{mark}{}</w:p>", text_box(place));
+    let two_paras = format!("{anchor}<w:p>{mark}</w:p>");
     let body = format!(
         r#"{}<w:sectPr xmlns:r="{RELATIONSHIPS}"><w:headerReference w:type="default" r:id="h1"/>{SECTION}</w:sectPr>"#,
         para("Body")
     );
     let (ascent, line) = carlito_line();
-    let body_at = |head: &str| {
-        let page = &lines(&render(&docx(&body, &[("h1", head)], "")))[0];
+    let body_at = |head: &str, settings: &str| {
+        let page = &lines(&render(&docx(&body, &[("h1", head)], settings)))[0];
         page.iter().find(|(_, t)| t == "Body").unwrap().0
     };
-    // A lone empty paragraph goes below the box, and the body below that paragraph.
-    let alone = body_at(&anchor);
-    assert!((alone - (48.0 + line + ascent)).abs() <= 0.25, "{alone}");
-    // With a second paragraph, both empty lines stay at the top of the header, and only the
-    // box's wrap keeps the body out.
-    let two = body_at(&format!("{anchor}<w:p>{mark}</w:p>"));
-    assert!((two - (48.0 + ascent)).abs() <= 0.25, "{two}");
+    let mode_15 = compatibility_mode(15);
+    // In compatibility mode 15, empty header lines wrap below the box regardless of block count.
+    let alone_15 = body_at(&anchor, &mode_15);
+    assert!(
+        (alone_15 - (48.0 + line + ascent)).abs() <= 0.25,
+        "{alone_15}"
+    );
+    let two_15 = body_at(&two_paras, &mode_15);
+    assert!(
+        (two_15 - (48.0 + 2.0 * line + ascent)).abs() <= 0.25,
+        "{two_15}"
+    );
+    // Before mode 15, empty header lines stay over the box regardless of block count, and only
+    // the box's wrap keeps the body out.
+    let alone_legacy = body_at(&anchor, "");
+    assert!(
+        (alone_legacy - (48.0 + ascent)).abs() <= 0.25,
+        "{alone_legacy}"
+    );
+    let two_legacy = body_at(&two_paras, "");
+    assert!((two_legacy - (48.0 + ascent)).abs() <= 0.25, "{two_legacy}");
 }
 
 #[test]

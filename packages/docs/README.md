@@ -107,4 +107,4 @@ connect-src 'self' https://cdn.compatifont.com;
 
 ## License
 
-Licensed under `Apache-2.0`.
+Licensed under `MIT`.

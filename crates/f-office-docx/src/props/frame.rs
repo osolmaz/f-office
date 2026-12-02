@@ -66,17 +66,27 @@ struct Attributes {
 }
 
 impl Attributes {
-    /// These attributes, with each that they do not set taken from `under`.
+    /// These attributes, with each that they do not set taken from `under`. A vertical alignment
+    /// (`w:yAlign`) replaces an inherited vertical offset (`w:y`) and vice versa; likewise for
+    /// `w:xAlign` and `w:x`.
     fn over(self, under: Self) -> Self {
         Self {
             width: self.width.or(under.width),
             height: self.height.or(under.height),
-            x: self.x.or(under.x),
-            y: self.y.or(under.y),
+            x: self
+                .x
+                .or_else(|| self.x_align.is_none().then_some(under.x).flatten()),
+            y: self
+                .y
+                .or_else(|| self.y_align.is_none().then_some(under.y).flatten()),
             h_space: self.h_space.or(under.h_space),
             v_space: self.v_space.or(under.v_space),
-            x_align: self.x_align.or(under.x_align),
-            y_align: self.y_align.or(under.y_align),
+            x_align: self
+                .x_align
+                .or_else(|| self.x.is_none().then_some(under.x_align).flatten()),
+            y_align: self
+                .y_align
+                .or_else(|| self.y.is_none().then_some(under.y_align).flatten()),
             h_anchor: self.h_anchor.or(under.h_anchor),
             v_anchor: self.v_anchor.or(under.v_anchor),
             wrap: self.wrap.or(under.wrap),
@@ -161,6 +171,31 @@ impl FramePr {
                 Some(align) => align == Align::Start,
                 None => self.x.is_none_or(|x| x == Length::ZERO),
             }
+    }
+
+    /// Whether two consecutive paragraphs belong to the same frame, comparing effective resolved
+    /// properties (treating omitted defaults such as `hSpace="0"`, `hAnchor="text"`,
+    /// `wrap="auto"`, and the resolved `v_anchor` as equal to their explicit equivalents).
+    pub(crate) fn same_frame(
+        &self,
+        other: &Self,
+        v_anchor: Anchor,
+        other_v_anchor: Anchor,
+    ) -> bool {
+        self.width == other.width
+            && self.x == other.x
+            && self.y == other.y
+            && self.x_align == other.x_align
+            && self.h_anchor == other.h_anchor
+            && v_anchor == other_v_anchor
+            && self.inline == other.inline
+            && self.y_align == other.y_align
+            && self.attributes.wrap.unwrap_or(Wrap::Auto)
+                == other.attributes.wrap.unwrap_or(Wrap::Auto)
+            && self.spacing == other.spacing
+            && self.height == other.height
+            && self.drop_cap == other.drop_cap
+            && self.mark == other.mark
     }
 
     /// Whether a `w:framePr` makes a frame: an attribute of place or wrap has a value that

@@ -2,7 +2,7 @@
 //! math font draws in place of a glyph in a script and in a script of a script; and flattened
 //! accents from its `flac` feature, the glyphs that it draws for an accent over a tall base.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use skrifa::raw::tables::gsub::{
     AlternateSubst, AlternateSubstFormat1, ExtensionSubtable, Gsub, SingleSubst, SubstitutionLookup,
@@ -10,13 +10,114 @@ use skrifa::raw::tables::gsub::{
 use skrifa::raw::types::Tag;
 use skrifa::raw::{ReadError, TableProvider};
 
-use crate::ligature::{DEFAULT, feature_lookups};
+use crate::ligature::{DEFAULT, LATIN, feature_lookups};
 use crate::{FontDb, FontId};
 
 const MATH: Tag = Tag::new(b"math");
 const SSTY: Tag = Tag::new(b"ssty");
 const FLAC: Tag = Tag::new(b"flac");
 const DTLS: Tag = Tag::new(b"dtls");
+const PNUM: Tag = Tag::new(b"pnum");
+const TNUM: Tag = Tag::new(b"tnum");
+const LNUM: Tag = Tag::new(b"lnum");
+const ONUM: Tag = Tag::new(b"onum");
+
+const MASK_PNUM: u8 = 1 << 0;
+const MASK_TNUM: u8 = 1 << 1;
+const MASK_LNUM: u8 = 1 << 2;
+const MASK_ONUM: u8 = 1 << 3;
+
+/// OpenType figure spacing feature (`w14:numSpacing`, [MS-DOCX] 2.4.18).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NumberSpacing {
+    /// Use the font's default figure spacing (neither `pnum` nor `tnum`).
+    #[default]
+    Default,
+    /// Proportional figures (`pnum`).
+    Proportional,
+    /// Tabular figures (`tnum`).
+    Tabular,
+}
+
+/// OpenType figure form feature (`w14:numForm`, [MS-DOCX] 2.4.19).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NumberForm {
+    /// Use the font's default figure form (neither `lnum` nor `onum`).
+    #[default]
+    Default,
+    /// Lining figures (`lnum`).
+    Lining,
+    /// Old-style figures (`onum`).
+    OldStyle,
+}
+
+/// The `GSUB` single-substitution lookups for `pnum`, `tnum`, `lnum`, and `onum` in lookup order,
+/// each tagged with the bitmask of features that invoke it.
+#[derive(Debug, Default)]
+pub(crate) struct FigureGlyphs(Vec<(u8, Lookup)>);
+
+impl FigureGlyphs {
+    /// Reads the figure-form single-substitution lookups of the default language of the Latin
+    /// script, or of the default script when the font has no Latin script, in lookup order.
+    pub(crate) fn read(gsub: Result<Gsub<'_>, ReadError>) -> Self {
+        gsub.and_then(|gsub| figure_lookups(&gsub))
+            .unwrap_or_default()
+    }
+
+    /// Applies the active figure features (`spacing`, `form`) in `GSUB` lookup order; returns
+    /// `None` when no lookup changes `glyph`.
+    fn apply(&self, glyph: u32, spacing: NumberSpacing, form: NumberForm) -> Option<u32> {
+        let mask = match spacing {
+            NumberSpacing::Default => 0,
+            NumberSpacing::Proportional => MASK_PNUM,
+            NumberSpacing::Tabular => MASK_TNUM,
+        } | match form {
+            NumberForm::Default => 0,
+            NumberForm::Lining => MASK_LNUM,
+            NumberForm::OldStyle => MASK_ONUM,
+        };
+        if mask == 0 {
+            return None;
+        }
+        let mut current = glyph;
+        for (bits, lookup) in &self.0 {
+            if (bits & mask) != 0
+                && let Some(Substitute::Single(substitute)) = lookup.get(&current)
+            {
+                current = *substitute;
+            }
+        }
+        (current != glyph).then_some(current)
+    }
+}
+
+fn figure_lookups(gsub: &Gsub<'_>) -> Result<FigureGlyphs, ReadError> {
+    let scripts = gsub.script_list()?;
+    let features = gsub.feature_list()?;
+    let mut by_index: BTreeMap<u16, u8> = BTreeMap::new();
+    for (tag, bit) in [
+        (PNUM, MASK_PNUM),
+        (TNUM, MASK_TNUM),
+        (LNUM, MASK_LNUM),
+        (ONUM, MASK_ONUM),
+    ] {
+        for index in feature_lookups(&scripts, &features, tag, &[LATIN, DEFAULT])? {
+            *by_index.entry(index).or_insert(0) |= bit;
+        }
+    }
+    let list = gsub.lookup_list()?;
+    let mut lookups = Vec::new();
+    for (index, bits) in by_index {
+        let mut map = Lookup::new();
+        read_lookup(&list.lookups().get(usize::from(index))?, &mut map)?;
+        if !map.is_empty() {
+            lookups.push((bits, map));
+        }
+    }
+    Ok(FigureGlyphs(lookups))
+}
 
 /// One lookup of the `ssty` feature: each glyph that it covers maps to the glyphs that it can
 /// take, the alternates of an alternate substitution in the font's order, or the one glyph of a
@@ -239,6 +340,27 @@ impl FontDb {
         face.dotless_forms
             .get_or_init(|| ScriptGlyphs::read_feature(font.tables().gsub(), DTLS))
             .apply(glyph, ScriptLevel::Script)
+    }
+
+    /// Returns the figure-form substitute of `glyph` under `spacing` (`pnum`/`tnum`) and `form`
+    /// (`lnum`/`onum`), applying all active lookups in `GSUB` lookup order from the default
+    /// language of the Latin script (or the default script).
+    ///
+    /// Returns `None` for an unknown face, when both features are `Default`, or when no active
+    /// lookup substitutes `glyph`.
+    #[must_use]
+    pub fn figure_glyph(
+        &self,
+        id: FontId,
+        glyph: u32,
+        spacing: NumberSpacing,
+        form: NumberForm,
+    ) -> Option<u32> {
+        let face = self.face(id)?;
+        let font = face.font()?;
+        face.figure_glyphs
+            .get_or_init(|| FigureGlyphs::read(font.tables().gsub()))
+            .apply(glyph, spacing, form)
     }
 }
 

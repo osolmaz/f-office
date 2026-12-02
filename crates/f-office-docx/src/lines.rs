@@ -33,14 +33,15 @@ pub enum Piece {
     PageBreak,
     /// A column break.
     ColumnBreak,
-    /// A mark without width for the footnote with this number, whose reference is on the line.
-    Note(NoteNumber),
+    /// A mark without width for the footnote with this number, whose reference is on the line,
+    /// carrying the glyph count of an auto-numbered reference (`0` for a custom mark).
+    Note(NoteNumber, u16),
     /// A mark without width right after an auto-numbered endnote reference (`w:endnoteReference`)
     /// with this many glyphs on the line.
     Endnote(u16),
-    /// A mark without width right after a footnote's own mark (`w:footnoteRef`) in the
-    /// footnote's text.
-    NoteMarkEnd,
+    /// A mark without width right after a footnote's own mark (`w:footnoteRef`) with this many
+    /// glyphs in the footnote's text.
+    NoteMarkEnd(u16),
     /// A mark without width right after an endnote's own mark (`w:endnoteRef`) with this many
     /// glyphs in the endnote's text.
     EndnoteMarkEnd(u16),
@@ -1222,9 +1223,9 @@ impl Breaker<'_> {
                 i + 1
             }
             Some(
-                piece @ (Piece::Note(_)
+                piece @ (Piece::Note(_, _)
                 | Piece::Endnote(_)
-                | Piece::NoteMarkEnd
+                | Piece::NoteMarkEnd(_)
                 | Piece::EndnoteMarkEnd(_)
                 | Piece::Comment(_)
                 | Piece::Strut(_)
@@ -1682,7 +1683,7 @@ impl Breaker<'_> {
         let first = self.line.first_stretched();
         let placed = self.line.placed.get(first..).unwrap_or(&[]);
         let spaces =
-            i64::try_from(placed.iter().filter(|p| is_space(&p.piece)).count()).unwrap_or(0);
+            i64::try_from(placed.iter().filter(|p| stretches_plain(&p.piece)).count()).unwrap_or(0);
         let gaps = if spaces > 0 {
             spaces
         } else {
@@ -1728,7 +1729,7 @@ impl Breaker<'_> {
             .take_while(|p| self.stretching && (is_space(&p.piece) || is_operator_space(&p.piece)))
             .collect();
         let space: Length = last.iter().map(|p| p.advance).sum();
-        let last_space_count = last.iter().filter(|p| is_space(&p.piece)).count();
+        let last_space_count = last.iter().filter(|p| stretches_plain(&p.piece)).count();
         let end = self.x + self.counted + word;
         let kept = self.frame.thai_keeps_spaces && self.thai != ThaiText::None;
         let over = if kept {
@@ -1864,7 +1865,7 @@ impl Breaker<'_> {
             self.blank = Halves::default();
         } else if !is_space(&piece) {
             self.stretching = true;
-        } else if self.stretching {
+        } else if self.stretching && stretches_plain(&piece) {
             self.shrink += self.frame.shrink.of(advance);
             self.spaces += advance;
             self.space_count += 1;
@@ -1923,7 +1924,7 @@ fn word_end(pieces: &[Piece], i: usize, frame: &Frame) -> usize {
                 | Piece::Vinculum { .. }
                 | Piece::Diagonal { .. }
                 | Piece::Endnote(_)
-                | Piece::NoteMarkEnd
+                | Piece::NoteMarkEnd(_)
                 | Piece::EndnoteMarkEnd(_),
             ) => j += 1,
             // A single inline VML vector shape attaches to the word before it and allows a break
@@ -1937,7 +1938,7 @@ fn word_end(pieces: &[Piece], i: usize, frame: &Frame) -> usize {
             // A footnote reference's mark is text of its word, where the quirk says so: the
             // word goes on after it unless its last glyph and the next piece allow a break.
             // quirk: NoteReferenceBreak (src/quirks.rs)
-            Some(Piece::Note(_)) if frame.breaking.note_reference_in_word => {
+            Some(Piece::Note(_, _)) if frame.breaking.note_reference_in_word => {
                 j += 1;
                 let before = j.checked_sub(2).and_then(|k| pieces.get(k));
                 if let Some(Piece::Glyph(g)) = before
@@ -1997,7 +1998,9 @@ fn ends_word_after(before: &Glyph, next: Option<&Piece>, kinsoku: Option<Kinsoku
     let Some(Piece::Glyph(next)) = next else {
         return false;
     };
-    if is_trailing_space_char(next.ch) && next.space == SpaceKind::Free {
+    if is_trailing_space_char(next.ch)
+        && matches!(next.space, SpaceKind::Free | SpaceKind::Balanced)
+    {
         return false;
     }
     let kinsoku = kinsoku.map(|k| k.for_pair(before.east_asian_language, next.east_asian_language));
@@ -2125,9 +2128,9 @@ pub(crate) const fn advance(piece: &Piece) -> Length {
         | Piece::LineBreak(_)
         | Piece::PageBreak
         | Piece::ColumnBreak
-        | Piece::Note(_)
+        | Piece::Note(_, _)
         | Piece::Endnote(_)
-        | Piece::NoteMarkEnd
+        | Piece::NoteMarkEnd(_)
         | Piece::EndnoteMarkEnd(_)
         | Piece::Comment(_)
         | Piece::Anchor(_)
@@ -2331,22 +2334,34 @@ const fn is_trailing_space_char(ch: char) -> bool {
 pub fn is_trailing_space(piece: &Piece) -> bool {
     matches!(
         piece,
-        Piece::Glyph(g) if is_trailing_space_char(g.ch) && g.space == SpaceKind::Free
+        Piece::Glyph(g)
+            if is_trailing_space_char(g.ch)
+                && matches!(g.space, SpaceKind::Free | SpaceKind::Balanced)
     )
 }
 
-/// Whether a piece is a space glyph that a line may break at and stretch: not an equation
-/// space ([`SpaceKind::Equation`]).
+/// Whether a piece is a plain space glyph that a line may break at: not an equation, assembly,
+/// or fixed space ([`SpaceKind::Free`] or [`SpaceKind::Balanced`]).
 #[must_use]
 pub fn is_space(piece: &Piece) -> bool {
+    matches!(
+        piece,
+        Piece::Glyph(g) if g.ch == ' ' && matches!(g.space, SpaceKind::Free | SpaceKind::Balanced)
+    )
+}
+
+/// Whether a piece is a plain space glyph that a justified line stretches or shrinks
+/// ([`SpaceKind::Free`], not [`SpaceKind::Balanced`]).
+fn stretches_plain(piece: &Piece) -> bool {
     matches!(piece, Piece::Glyph(g) if g.ch == ' ' && g.space == SpaceKind::Free)
 }
 
-/// Whether a piece is a space that a justified line stretches or shrinks: a space of
-/// [`is_space`], or a no-break space that takes a plain space's share ([`SpaceKind::NoBreak`]).
+/// Whether a piece is a space that a justified line stretches or shrinks: a free plain space
+/// ([`SpaceKind::Free`]), or a no-break space that takes a plain space's share
+/// ([`SpaceKind::NoBreak`]).
 #[must_use]
 pub fn stretches(piece: &Piece) -> bool {
-    is_space(piece) || matches!(piece, Piece::Glyph(g) if g.space == SpaceKind::NoBreak)
+    stretches_plain(piece) || matches!(piece, Piece::Glyph(g) if g.space == SpaceKind::NoBreak)
 }
 
 /// Whether a piece is the space of an operator where an equation may break
@@ -2639,7 +2654,7 @@ mod tests {
             ..frame(65)
         };
         let mut pieces = glyphs("ab (c1");
-        pieces.push(Piece::Note(NoteNumber::of_index(0)));
+        pieces.push(Piece::Note(NoteNumber::of_index(0), 1));
         pieces.extend(glyphs(") d"));
         assert_eq!(
             texts(&break_lines(&pieces, &with(NoteReferenceBreak::After))),
@@ -2651,7 +2666,7 @@ mod tests {
         );
         // A space after the mark still ends the word.
         let mut spaced = glyphs("ab c1");
-        spaced.push(Piece::Note(NoteNumber::of_index(0)));
+        spaced.push(Piece::Note(NoteNumber::of_index(0), 1));
         spaced.extend(glyphs(" de"));
         assert_eq!(
             texts(&break_lines(&spaced, &with(NoteReferenceBreak::AsText))),

@@ -359,6 +359,39 @@ fn places_border_lines_from_the_rounded_text_edge_where_the_target_does() {
     assert_eq!(text, exact_text);
 }
 
+/// The top of the highest border line of a paragraph of one line of the text "h" at 11 pt in
+/// the body, with a top line of 0.75 pt with 3 pt of space and, with `bottom`, the same bottom
+/// line, under `BorderTextEdge::Rounded` and `BorderSpace::Held`.
+fn held_top_line(bottom: bool) -> i64 {
+    let target = crate::layout::testing::target_at(300, |p| {
+        p.with_variant(crate::quirks::BorderTextEdge::Rounded)
+            .with_variant(crate::quirks::BorderSpace::Held)
+    });
+    let line = r#"w:val="single" w:sz="6" w:space="3""#;
+    let under = if bottom {
+        format!("<w:bottom {line}/>")
+    } else {
+        String::new()
+    };
+    let body = format!(
+        r#"<w:p><w:pPr><w:pBdr><w:top {line}/>{under}</w:pBdr><w:rPr><w:sz w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>h</w:t></w:r></w:p>"#
+    );
+    let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+    rects(&list, 0).iter().map(|r| r.1).min().unwrap()
+}
+
+#[test]
+fn takes_the_held_bottom_room_into_the_rounded_text_edge_of_a_single_line() {
+    // In dots of 0.24 pt, as above: the outer edge lies 16 dots below the place before the
+    // border, 300, and a line of 45.833 dots with the top border's 15.625 rounds to 61, less
+    // 37 and 9, 15. A top line alone lies at 300 + 15 - 12 - 3 = 300. With a bottom line, the
+    // box of the one line also holds the bottom border's 15.625 dots below its text:
+    // 77.083 rounds to 77, less 46, 31, so the outer edge's 16 sets the text edge, and the top
+    // line lies at 301.
+    assert_eq!(held_top_line(false), 300);
+    assert_eq!(held_top_line(true), 301);
+}
+
 #[test]
 fn places_an_at_least_top_line_from_the_rounded_text_edge_in_a_header() {
     use crate::quirks::BorderTextEdge::{Exact, Rounded};

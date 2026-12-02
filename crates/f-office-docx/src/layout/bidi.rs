@@ -1139,7 +1139,7 @@ mod tests {
     #[test]
     fn ends_numeric_tokens_at_spaces_letters_objects_and_rtl_runs() {
         let mut mixed = line("(8) x (.)\u{FFFC}[3%]");
-        mixed.placed[9].piece = Piece::Note(NoteNumber::of_index(0));
+        mixed.placed[9].piece = Piece::Note(NoteNumber::of_index(0), 1);
         assert_eq!(
             ordering_text(&mixed.placed),
             "\u{200E}\u{200E}\u{200E}\u{200E}x\u{200E}\u{200E}\u{200E}\u{200E}\u{FFFC}\u{200E}\u{200E}\u{200E}\u{200E}"

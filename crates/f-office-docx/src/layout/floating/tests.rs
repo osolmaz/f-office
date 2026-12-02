@@ -1479,6 +1479,52 @@ fn wraps_earlier_header_paragraphs_around_upward_and_page_anchors_in_mode_15() {
 }
 
 #[test]
+fn empty_header_lines_wrap_in_mode_15_and_stay_before_mode_15() {
+    use crate::layout::testing::{NORMAL, lay_out_with_header};
+    let body = "<w:p><w:r><w:t>z</w:t></w:r></w:p>";
+    // Default test section has top margin 72 pt and header distance 36 pt; place a 40 pt box at
+    // page y = 40 pt..80 pt so an empty header line wrapping below it pushes the body past 80 pt,
+    // while empty header lines that stay over it end before 72 pt and leave the body at 72 pt.
+    let box_shape = AnchoredShape {
+        across: ("margin", 0),
+        down: ("page", 40 * 12_700),
+        size: (468 * 12_700, 40 * 12_700),
+        wrap: "<wp:wrapTopAndBottom/>",
+        outline: None,
+        text: None,
+    };
+    let three_empty = format!("<w:p><w:r>{}</w:r></w:p><w:p/><w:p/>", box_shape.drawing());
+    let one_empty = format!("<w:p><w:r>{}</w:r></w:p>", box_shape.drawing());
+
+    let m15_three = find(
+        &lay_out_with_header(body, NORMAL, Some(15), Some(&three_empty)),
+        'z',
+    )
+    .2;
+    let m14_three = find(
+        &lay_out_with_header(body, NORMAL, Some(14), Some(&three_empty)),
+        'z',
+    )
+    .2;
+    let m15_one = find(
+        &lay_out_with_header(body, NORMAL, Some(15), Some(&one_empty)),
+        'z',
+    )
+    .2;
+    let m14_one = find(
+        &lay_out_with_header(body, NORMAL, Some(14), Some(&one_empty)),
+        'z',
+    )
+    .2;
+
+    // Mode 15 wraps empty header lines around drawings in both multi-block and single-block headers.
+    assert!(m15_three > m14_three, "{m15_three} vs {m14_three}");
+    assert!(m15_one > m14_one, "{m15_one} vs {m14_one}");
+    // Mode 14 keeps empty header lines over drawings in both multi-block and single-block headers.
+    assert_eq!(m14_three, m14_one);
+}
+
+#[test]
 fn clears_stacked_square_and_band_wraps_iteratively() {
     let pt = 12_700;
     let shape = |y_pt: i64, w_pt: i64, h_pt: i64, wrap: &'static str| AnchoredShape {
@@ -1735,4 +1781,120 @@ fn shifts_legacy_column_anchor_beside_earlier_left_wrap() {
     assert_eq!(x_of(14, "margin", -30, SQUARE_WRAP, false), m15);
     assert_eq!(x_of(14, "column", -30, "<wp:wrapNone/>", false), m15);
     assert_eq!(x_of(14, "column", -30, SQUARE_WRAP, true), m15);
+}
+
+#[test]
+fn sizes_wrap_none_empty_space_only_and_custom_geom_shapes() {
+    let shape_width = |geom: &str, blocks: &str| {
+        let cx = 120 * 12_700;
+        let cy = 36 * 12_700;
+        let drawing = format!(
+            concat!(
+                r#"<w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">"#,
+                r#"<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>914400</wp:posOffset></wp:positionH>"#,
+                r#"<wp:positionV relativeFrom="page"><wp:posOffset>457200</wp:posOffset></wp:positionV>"#,
+                r#"<wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>"#,
+                r#"<wp:docPr id="1" name="S1"/><wp:cNvGraphicFramePr/>"#,
+                r#"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+                r#"<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+                r#"<wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>"#,
+                r#"{geom}<a:solidFill><a:srgbClr val="808080"/></a:solidFill><a:ln><a:noFill/></a:ln></wps:spPr>"#,
+                r#"<wps:txbx><w:txbxContent>{blocks}</w:txbxContent></wps:txbx>"#,
+                r#"<wps:bodyPr wrap="none" lIns="91440" tIns="45720" rIns="91440" bIns="45720"><a:noAutofit/></wps:bodyPr>"#,
+                "</wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>",
+            ),
+            cx = cx,
+            cy = cy,
+            geom = geom,
+            blocks = blocks,
+        );
+        let body = format!("<w:p><w:r>{drawing}</w:r></w:p>");
+        let pass = crate::layout::testing::passes_mode(&body, Some(15));
+        let mut min_x = Length::from_units(i64::MAX);
+        let mut max_x = Length::from_units(i64::MIN);
+        for item in pass.list.pages()[0].items() {
+            match item {
+                f_office_paint::Item::Rect(rect) => {
+                    min_x = min_x.min(rect.x);
+                    max_x = max_x.max(rect.x + rect.width);
+                }
+                f_office_paint::Item::Path(path) => {
+                    for cmd in &path.commands {
+                        match *cmd {
+                            f_office_paint::PathCommand::MoveTo(p)
+                            | f_office_paint::PathCommand::LineTo(p) => {
+                                min_x = min_x.min(p.x);
+                                max_x = max_x.max(p.x);
+                            }
+                            f_office_paint::PathCommand::QuadTo(a, b) => {
+                                for p in [a, b] {
+                                    min_x = min_x.min(p.x);
+                                    max_x = max_x.max(p.x);
+                                }
+                            }
+                            f_office_paint::PathCommand::CubicTo(a, b, c) => {
+                                for p in [a, b, c] {
+                                    min_x = min_x.min(p.x);
+                                    max_x = max_x.max(p.x);
+                                }
+                            }
+                            f_office_paint::PathCommand::Close => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        max_x - min_x
+    };
+    let rect = r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#;
+    let cust_arrow = concat!(
+        "<a:custGeom><a:avLst/><a:gdLst>",
+        r#"<a:gd name="g0" fmla="*/ w 1 4"/><a:gd name="g1" fmla="*/ w 3 4"/>"#,
+        r#"</a:gdLst><a:rect l="g0" t="0" r="g1" b="h"/>"#,
+        r#"<a:pathLst><a:path w="21600" h="21600"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>"#,
+        r#"<a:lnTo><a:pt x="21600" y="0"/></a:lnTo><a:lnTo><a:pt x="21600" y="21600"/></a:lnTo>"#,
+        r#"<a:lnTo><a:pt x="0" y="21600"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+    );
+    let insets_twips = (Length::from_emus(91_440).unwrap() * 2).up_to_whole(Length::UNITS_PER_TWIP);
+    // Empty paragraph measures the pilcrow (`¶`) in the mark font (non-zero, wider than insets alone).
+    let w_empty = shape_width(rect, "<w:p/>");
+    assert!(w_empty > insets_twips);
+    // Space-only paragraph keeps a single space's advance (independent of space count).
+    let w_one_space = shape_width(
+        rect,
+        r#"<w:p><w:r><w:t xml:space="preserve"> </w:t></w:r></w:p>"#,
+    );
+    let w_five_spaces = shape_width(
+        rect,
+        r#"<w:p><w:r><w:t xml:space="preserve">     </w:t></w:r></w:p>"#,
+    );
+    assert!(w_one_space > insets_twips);
+    assert_eq!(w_one_space, w_five_spaces);
+    // Custom geometry `a:rect` adds its horizontal margins (30 + 30 = 60 pt on a 120 pt box).
+    let w_cust_empty = shape_width(cust_arrow, "<w:p/>");
+    assert_eq!(w_cust_empty - w_empty, Length::from_points(60).unwrap());
+}
+
+#[test]
+fn draws_pic_sppr_solid_and_group_fill_behind_picture() {
+    let ext = r#"<a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="508000"/>"#;
+    let body = format!(
+        r#"<w:p><w:r><w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>914400</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>914400</wp:posOffset></wp:positionV><wp:extent cx="1270000" cy="508000"/><wp:wrapNone/><wp:docPr id="1" name="G1"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"><wpg:wgp xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"><wpg:cNvGrpSpPr/><wpg:grpSpPr>{ext}<a:chOff x="0" y="0"/><a:chExt cx="1270000" cy="508000"/></a:xfrm><a:solidFill><a:srgbClr val="4F81BD"/></a:solidFill></wpg:grpSpPr><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="2" name="P1"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rIdPic1"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>{ext}</a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:grpFill/></pic:spPr></pic:pic></wpg:wgp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#
+    );
+    let pass = crate::layout::testing::passes_mode(&body, Some(15));
+    let expected = f_office_paint::Rgb {
+        r: 0x4F,
+        g: 0x81,
+        b: 0xBD,
+    };
+    let has_fill = pass.list.pages()[0].items().iter().any(|item| match item {
+        f_office_paint::Item::Rect(rect) => rect.color == expected,
+        f_office_paint::Item::Path(path) => path.color == expected,
+        _ => false,
+    });
+    assert!(
+        has_fill,
+        "expected inherited #4F81BD group fill behind grouped pic:pic"
+    );
 }

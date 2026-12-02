@@ -127,6 +127,10 @@ pub struct RunProps {
     pub effect: Option<bool>,
     /// Whether standard ligatures are on (`w14:ligatures`).
     pub ligatures: Option<bool>,
+    /// OpenType figure spacing (`w14:numSpacing`).
+    pub num_spacing: Option<f_office_fonts::NumberSpacing>,
+    /// OpenType figure form (`w14:numForm`).
+    pub num_form: Option<f_office_fonts::NumberForm>,
     /// The font for complex script characters, such as Arabic and Hebrew (`w:rFonts w:cs`).
     pub font_cs: Option<Box<FontRef>>,
     /// The font size of complex script characters in half-points (`w:szCs`).
@@ -1062,6 +1066,8 @@ impl RunProps {
             imprint,
             effect,
             ligatures,
+            num_spacing,
+            num_form,
             font_cs,
             size_cs,
             bold_cs,
@@ -1413,7 +1419,27 @@ impl RunProps {
                     .attribute(node, Some(W14), "val")
                     .map(|v| v.starts_with("standard") || v == "all");
             }
+            "numSpacing" | "numForm" => self.read_figure_option(reader, node, local),
             _ => {}
+        }
+    }
+
+    fn read_figure_option(&mut self, reader: &PartReader, node: NodeId, local: &str) {
+        let val = reader.doc.attribute(node, Some(W14), "val");
+        if local == "numSpacing" {
+            self.num_spacing = match val {
+                Some("default") => Some(f_office_fonts::NumberSpacing::Default),
+                Some("proportional") => Some(f_office_fonts::NumberSpacing::Proportional),
+                Some("tabular") => Some(f_office_fonts::NumberSpacing::Tabular),
+                _ => self.num_spacing,
+            };
+        } else {
+            self.num_form = match val {
+                Some("default") => Some(f_office_fonts::NumberForm::Default),
+                Some("lining") => Some(f_office_fonts::NumberForm::Lining),
+                Some("oldStyle") => Some(f_office_fonts::NumberForm::OldStyle),
+                _ => self.num_form,
+            };
         }
     }
 

@@ -509,6 +509,92 @@ pub(super) fn stack(
     }
 }
 
+/// Whether `piece` is a zero-width metadata marker that neither starts a line/tab nor separates
+/// adjacent characters when checking balanced spaces.
+const fn is_space_transparent(piece: &Piece) -> bool {
+    matches!(
+        piece,
+        Piece::Note(_, _)
+            | Piece::Endnote(_)
+            | Piece::NoteMarkEnd(_)
+            | Piece::EndnoteMarkEnd(_)
+            | Piece::Comment(_)
+            | Piece::Anchor(_)
+            | Piece::Strut(_)
+    )
+}
+
+/// Whether `piece` starts a new line or tab segment for single-space balancing.
+const fn is_space_leader_break(piece: &Piece) -> bool {
+    matches!(
+        piece,
+        Piece::Tab(_)
+            | Piece::PositionTab(..)
+            | Piece::LineBreak(_)
+            | Piece::PageBreak
+            | Piece::ColumnBreak
+            | Piece::Clear
+    )
+}
+
+/// The indexes of the spaces (U+0020) and no-break spaces (U+00A0) of a paragraph's `pieces`
+/// that `w:balanceSingleByteDoubleByteWidth` balances when the document's `w:docDefaults` enables
+/// space balancing:
+///
+/// - Any run of two or more plain spaces (or plain spaces mixed with no-break spaces).
+/// - A single plain space at the start of the paragraph, immediately after a line/page/column
+///   break or tab, or adjacent to an East Asian character.
+/// - A run of two or more no-break spaces immediately preceded by a non-East-Asian character.
+pub(super) fn balanced_spaces(pieces: &[Piece]) -> Vec<usize> {
+    let glyph_at = |at: usize| match pieces.get(at) {
+        Some(Piece::Glyph(glyph)) if !glyph.part => Some(glyph),
+        _ => None,
+    };
+    let is_plain = |g: &crate::text::Glyph| g.ch == ' ' && g.space == SpaceKind::Free;
+    let is_space_like = |g: &crate::text::Glyph| is_plain(g) || g.ch == '\u{00A0}';
+    let is_east_asian = |g: &crate::text::Glyph| CharacterClass::EastAsianFont.contains(g.ch);
+
+    let mut found = Vec::new();
+    let mut start = 0;
+    while start < pieces.len() {
+        if !glyph_at(start).is_some_and(is_space_like) {
+            start += 1;
+            continue;
+        }
+        let end = (start..pieces.len())
+            .find(|&at| !glyph_at(at).is_some_and(is_space_like))
+            .unwrap_or(pieces.len());
+        let prev_piece = (0..start)
+            .rev()
+            .find_map(|at| pieces.get(at).filter(|p| !is_space_transparent(p)));
+        let next_piece =
+            (end..pieces.len()).find_map(|at| pieces.get(at).filter(|p| !is_space_transparent(p)));
+        let prev_glyph = match prev_piece {
+            Some(Piece::Glyph(g)) => Some(g),
+            _ => None,
+        };
+        let next_glyph = match next_piece {
+            Some(Piece::Glyph(g)) => Some(g),
+            _ => None,
+        };
+        let after_start_or_break = prev_piece.is_none_or(is_space_leader_break);
+        let has_plain = (start..end).any(|at| glyph_at(at).is_some_and(is_plain));
+        let balanced = if has_plain {
+            end - start >= 2
+                || after_start_or_break
+                || prev_glyph.is_some_and(is_east_asian)
+                || next_glyph.is_some_and(is_east_asian)
+        } else {
+            end - start >= 2 && prev_glyph.is_some_and(|g| !is_east_asian(g))
+        };
+        if balanced {
+            found.extend(start..end);
+        }
+        start = end;
+    }
+    found
+}
+
 /// The indexes of the spaces (U+0020) of a paragraph's `pieces` that stand next to an East
 /// Asian character, or among spaces next to one. A piece other than a glyph, such as a tab,
 /// keeps spaces apart from the text beyond it.
@@ -975,7 +1061,8 @@ impl Layout<'_> {
     }
 
     /// The width of a paragraph's widest line where only its own breaks end its lines, as in a
-    /// text body that does not wrap, with its indents.
+    /// text body that does not wrap, with its indents. An empty line measures the pilcrow (`¶`)
+    /// in the paragraph mark's font, and a line of spaces alone keeps its first space's advance.
     pub(super) fn unbroken_width(&mut self, paragraph: &Paragraph, resolved: &Resolved) -> Length {
         let (pieces, ..) = self.paragraph_pieces(paragraph, resolved, None);
         let mut frame = self.frame(resolved);
@@ -984,6 +1071,7 @@ impl Layout<'_> {
         frame.width += unbounded;
         frame.area_width += unbounded;
         let right = resolved.props.indent_right.unwrap_or(Length::ZERO);
+        let mut empty_mark: Option<Length> = None;
         let widest = break_lines(&pieces, &frame)
             .iter()
             .enumerate()
@@ -993,7 +1081,19 @@ impl Layout<'_> {
                 } else {
                     frame.start
                 };
-                line.fit_width() + start.max(Length::ZERO)
+                let line_width = if line.written() > 0 {
+                    line.fit_width()
+                } else if !line.placed.is_empty() {
+                    line.end_of(1)
+                } else {
+                    *empty_mark.get_or_insert_with(|| {
+                        let mark = self.mark_props(&resolved.run, &resolved.props);
+                        let mut glyphs = Vec::new();
+                        self.shaper.measure(&mark, "\u{00B6}", &mut glyphs);
+                        glyphs.iter().map(|g| g.advance).sum()
+                    })
+                };
+                line_width + start.max(Length::ZERO)
             })
             .max()
             .unwrap_or(Length::ZERO);
@@ -1134,7 +1234,7 @@ impl Layout<'_> {
                     f.size,
                     char_pitch,
                     &f.metrics,
-                    balanced,
+                    balanced && f.balance_width == crate::text::BalanceWidth::HalfEm,
                 )
             });
             if let (true, Some(Piece::Glyph(a))) = (spaced, pieces.get_mut(index - 1)) {
@@ -1231,6 +1331,25 @@ impl Layout<'_> {
         })
     }
 
+    /// The extra right indent added by `w:adjustRightInd` on a top-level body paragraph under
+    /// `w:docGrid w:type="linesAndChars"`, or zero when not active.
+    fn grid_right_indent(&self, props: &ParaProps) -> Length {
+        if self.story.is_some() || self.table_number != 0 || !props.flags().adjust_right_indent {
+            return Length::ZERO;
+        }
+        let Some(char_pitch) = self.section.char_pitch else {
+            return Length::ZERO;
+        };
+        let grid_step = self.styles.default_font_size() + char_pitch;
+        decisions::grid_right_indent(
+            &self.context.quirks,
+            self.settings.mode_rules,
+            self.column.width,
+            grid_step,
+        )
+        .unwrap_or(Length::ZERO)
+    }
+
     /// The indents, tab stops and space shrinking of a paragraph's lines in the column.
     pub(super) fn frame(&self, resolved: &Resolved) -> Frame {
         let props = &resolved.props;
@@ -1242,13 +1361,14 @@ impl Layout<'_> {
             && !self.settings.indent_is_numbering_tab_stop
             && self.settings.mode_rules.reads_numbering_indent_setting();
         let left = props.indent_left.unwrap_or(Length::ZERO);
-        let right = props.indent_right.unwrap_or(Length::ZERO);
+        let right = props.indent_right.unwrap_or(Length::ZERO) + self.grid_right_indent(props);
         // A label that ends or is centered at the start of the first line starts before it.
         let first = props.indent_first.unwrap_or(Length::ZERO) - resolved.label_shift;
         // The first line of a run-on paragraph can take the indents of its lead.
         let opening = resolved.first_line_props().unwrap_or(props);
         let opening_left = opening.indent_left.unwrap_or(Length::ZERO);
-        let opening_right = opening.indent_right.unwrap_or(Length::ZERO);
+        let opening_right =
+            opening.indent_right.unwrap_or(Length::ZERO) + self.grid_right_indent(opening);
         let opening_first = opening.indent_first.unwrap_or(Length::ZERO) - resolved.label_shift;
         let overflow_punct = self.overflow_punct(props);
         Frame {
@@ -1491,7 +1611,6 @@ impl Layout<'_> {
                     height,
                     crop: Edges::default(),
                     turn: None,
-                    drops: false,
                     line: None,
                     shadow: None,
                     soft_edge: None,
@@ -1501,6 +1620,7 @@ impl Layout<'_> {
                     scale_steps: None,
                     on_device_dots: true,
                     from_vml: false,
+                    fill: None,
                 });
                 pieces.push(Piece::Object {
                     width,
@@ -1782,31 +1902,91 @@ impl Layout<'_> {
         self.measure_content(content, props, pieces);
     }
 
-    /// Gives the spaces of a paragraph's `pieces` half an em when the document's settings say so:
-    /// every plain space when `all_spaces` (non-Korean East Asian `w:wordWrap w:val="0"` with
-    /// `w:balanceSingleByteDoubleByteWidth`), and otherwise those that [`spaces_beside_east_asian`]
-    /// finds when `w:useFELayout` is also set.
+    /// Gives the spaces of a paragraph's `pieces` their balanced advance when the document's
+    /// settings say so: every plain space when `all_spaces` (non-Korean East Asian
+    /// `w:wordWrap w:val="0"` with `w:balanceSingleByteDoubleByteWidth`), balanced spaces under
+    /// `w:balanceSingleByteDoubleByteWidth` with East Asian document defaults, and otherwise
+    /// those that [`spaces_beside_east_asian`] finds when `w:useFELayout` is also set.
     fn balance_spaces(&self, pieces: &mut [Piece], all_spaces: bool) {
         if all_spaces {
-            for piece in pieces {
-                if let Piece::Glyph(glyph) = piece
-                    && !glyph.part
-                    && glyph.ch == ' '
-                    && glyph.space == SpaceKind::Free
-                {
-                    self.shaper.balance_space(glyph);
-                }
+            self.balance_all_plain_spaces(pieces);
+            return;
+        }
+        match decisions::space_balance(
+            &self.context.quirks,
+            self.settings.full_width_spacing,
+            self.shaper
+                .east_asian_default_kind(self.styles.default_run()),
+            self.styles.default_run().font_east_asia.is_some(),
+            self.east_asian_text == super::BodyEastAsian::Present,
+            self.shaper.balances_spaces(),
+        ) {
+            decisions::SpaceBalance::None => {}
+            decisions::SpaceBalance::ConsecutiveAndLeading => {
+                self.balance_spaces_at(pieces, &balanced_spaces(pieces), true);
             }
-            return;
+            decisions::SpaceBalance::BesideEastAsian => {
+                self.balance_spaces_at(pieces, &spaces_beside_east_asian(pieces), false);
+            }
         }
-        if !self.shaper.balances_spaces() {
-            return;
-        }
-        for at in spaces_beside_east_asian(pieces) {
-            if let Some(Piece::Glyph(glyph)) = pieces.get_mut(at) {
+    }
+
+    /// Balances every plain space in `pieces` (used under non-Korean `w:wordWrap w:val="0"`).
+    fn balance_all_plain_spaces(&self, pieces: &mut [Piece]) {
+        for piece in pieces {
+            if let Piece::Glyph(glyph) = piece
+                && !glyph.part
+                && glyph.ch == ' '
+                && glyph.space == SpaceKind::Free
+            {
                 self.shaper.balance_space(glyph);
             }
         }
+    }
+
+    /// Balances the glyphs at `indices` in `pieces`, using average-width fallback when `use_avg`.
+    fn balance_spaces_at(&self, pieces: &mut [Piece], indices: &[usize], use_avg: bool) {
+        for &at in indices {
+            if let Some(Piece::Glyph(glyph)) = pieces.get_mut(at) {
+                if use_avg {
+                    self.shaper.balance_space_width(glyph, true);
+                } else {
+                    self.shaper.balance_space(glyph);
+                }
+            }
+        }
+    }
+
+    /// Whether any run in `blocks` (paragraphs or table cells) holds an East Asian character and
+    /// does not override `w:eastAsia` to a non-East-Asian family.
+    pub(super) fn blocks_have_east_asian_text(&self, blocks: &[crate::body::Block]) -> bool {
+        blocks.iter().any(|block| match block {
+            crate::body::Block::Paragraph(paragraph) => {
+                self.paragraph_has_east_asian_text(paragraph)
+            }
+            crate::body::Block::Table(table) => table.rows.iter().any(|row| {
+                row.cells
+                    .iter()
+                    .any(|cell| self.blocks_have_east_asian_text(&cell.blocks))
+            }),
+        })
+    }
+
+    /// Whether any run in `paragraph` holds an East Asian character without overriding
+    /// `w:eastAsia` to a non-East-Asian family.
+    fn paragraph_has_east_asian_text(&self, paragraph: &Paragraph) -> bool {
+        paragraph.runs.iter().any(|run| {
+            let has_ea_char = run.content.iter().any(|content| match content {
+                Content::Text(text) => text
+                    .chars()
+                    .any(|ch| CharacterClass::EastAsianFont.contains(ch)),
+                _ => false,
+            });
+            if !has_ea_char {
+                return false;
+            }
+            run.props.font_east_asia.is_none() || self.shaper.run_has_east_asian_font(&run.props)
+        })
     }
 
     /// Measures text that waits for the runs after it, and marks the first glyph of each run in
@@ -2106,6 +2286,27 @@ impl Layout<'_> {
         }
     }
 
+    /// Measures an auto-numbered note label (ignoring run character spacing, which Word does not
+    /// apply to auto-numbered footnote marks) and returns how many pieces were pushed.
+    fn measure_note_label(
+        &mut self,
+        label: NoteLabel,
+        props: &RunProps,
+        clear_spacing: bool,
+        pieces: &mut Vec<Piece>,
+    ) -> u16 {
+        let before = pieces.len();
+        let text = Content::Text(label.to_string());
+        if clear_spacing && props.spacing.is_some() {
+            let mut plain = props.clone();
+            plain.spacing = None;
+            self.measure_content(&text, &plain, pieces);
+        } else {
+            self.measure_content(&text, props, pieces);
+        }
+        u16::try_from(pieces.len().saturating_sub(before)).unwrap_or(0)
+    }
+
     /// Measures a footnote or endnote reference or mark into `pieces`.
     fn measure_note_content(
         &mut self,
@@ -2116,34 +2317,31 @@ impl Layout<'_> {
         match content {
             Content::FootnoteReference(id, mark) => {
                 let number = self.note_number(*id, *mark);
-                if *mark == NoteMark::Number {
+                let count = if *mark == NoteMark::Number {
                     let label = self.note_label(number);
-                    self.measure_content(&Content::Text(label.to_string()), props, pieces);
-                }
-                pieces.push(Piece::Note(number));
+                    self.measure_note_label(label, props, true, pieces)
+                } else {
+                    0
+                };
+                pieces.push(Piece::Note(number, count));
             }
             Content::FootnoteMark => {
                 let label = self.footnote_label().unwrap_or(NoteLabel::FIRST);
-                self.measure_content(&Content::Text(label.to_string()), props, pieces);
-                pieces.push(Piece::NoteMarkEnd);
+                let count = self.measure_note_label(label, props, true, pieces);
+                pieces.push(Piece::NoteMarkEnd(count));
             }
             Content::EndnoteReference(id, mark) => {
                 let label = self.endnote_label(Some((*id, *mark)));
                 if *mark == NoteMark::Number {
-                    let before = pieces.len();
-                    self.measure_content(&Content::Text(label.to_string()), props, pieces);
-                    if let Ok(count) = u16::try_from(pieces.len().saturating_sub(before))
-                        && count > 0
-                    {
+                    let count = self.measure_note_label(label, props, false, pieces);
+                    if count > 0 {
                         pieces.push(Piece::Endnote(count));
                     }
                 }
             }
             Content::EndnoteMark => {
                 let label = self.endnote_label(None);
-                let before = pieces.len();
-                self.measure_content(&Content::Text(label.to_string()), props, pieces);
-                let count = u16::try_from(pieces.len().saturating_sub(before)).unwrap_or(0);
+                let count = self.measure_note_label(label, props, false, pieces);
                 pieces.push(Piece::EndnoteMarkEnd(count));
             }
             _ => {}
@@ -3167,5 +3365,142 @@ mod tests {
         assert_eq!(grid_c[0].advance - base_c[0].advance, pitch);
         assert_eq!(grid_c[1].advance - base_c[1].advance, half);
         assert_eq!(grid_c[2].advance - base_c[2].advance, half);
+    }
+
+    #[test]
+    fn grid_right_indent_snaps_column_before_mode_15_in_whole_twips() {
+        use crate::layout::decisions;
+        use crate::mode::{CompatibilityMode, ModeRules};
+        use crate::quirks::CharGridRightIndent;
+        use f_office_units::Length;
+
+        let kept = crate::quirks::Quirks {
+            char_grid_right_indent: CharGridRightIndent::Kept,
+            ..crate::grid::base_quirks()
+        };
+        let snap = crate::quirks::Quirks {
+            char_grid_right_indent: CharGridRightIndent::SnapColumn,
+            ..crate::grid::base_quirks()
+        };
+        let m14 = ModeRules::of(CompatibilityMode::Mode14);
+        let m15 = ModeRules::of(CompatibilityMode::Mode15);
+        let below14 = ModeRules::of(CompatibilityMode::Below14);
+        let col = Length::from_units(13_958 * Length::UNITS_PER_TWIP);
+        let step12 = Length::from_points(12).unwrap();
+        let expected38 = Length::from_units(38 * Length::UNITS_PER_TWIP);
+
+        assert_eq!(decisions::grid_right_indent(&kept, m14, col, step12), None);
+        assert_eq!(
+            decisions::grid_right_indent(&snap, m14, col, step12),
+            Some(expected38)
+        );
+        assert_eq!(
+            decisions::grid_right_indent(&snap, below14, col, step12),
+            Some(expected38)
+        );
+        assert_eq!(
+            decisions::grid_right_indent(&snap, m15, col, step12),
+            Some(Length::ZERO)
+        );
+        // Fractional charSpace remainder truncates toward zero to whole twips:
+        // 8845 twips % (16 pt - 842/4096 pt = 401179 half-EMUs) = 138 half-EMUs (< 1 twip) -> 0.
+        let tiny_col = Length::from_units(8_845 * Length::UNITS_PER_TWIP);
+        let frac_step = Length::from_units(401_179);
+        assert_eq!(
+            decisions::grid_right_indent(&snap, m14, tiny_col, frac_step),
+            Some(Length::ZERO)
+        );
+        // 13958 twips % 401179 = 74784 half-EMUs = 58.885 twips -> 58 twips.
+        assert_eq!(
+            decisions::grid_right_indent(&snap, m14, col, frac_step),
+            Some(Length::from_units(58 * Length::UNITS_PER_TWIP))
+        );
+    }
+
+    #[test]
+    fn default_font_size_prefers_normal_over_doc_defaults_and_falls_back_to_ten_pt() {
+        use f_office_units::Length;
+
+        let styles_xml = format!(
+            concat!(
+                r#"<w:styles xmlns:w="{W}">"#,
+                r#"<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="20"/></w:rPr></w:rPrDefault></w:docDefaults>"#,
+                r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal">"#,
+                r#"<w:rPr><w:sz w:val="24"/></w:rPr></w:style></w:styles>"#,
+            ),
+            W = W
+        );
+        let parsed = Document::parse(styles_xml.as_bytes(), &Limits::default()).unwrap();
+        let styles = Styles::read(&mut PartReader::new(&parsed), parsed.root().unwrap());
+        assert_eq!(styles.default_font_size(), Length::from_points(12).unwrap());
+        assert_eq!(
+            Styles::default().default_font_size(),
+            Length::from_points(10).unwrap()
+        );
+    }
+
+    #[test]
+    fn footnote_marks_ignore_run_spacing_while_plain_superscript_keeps_it() {
+        let xml = format!(
+            concat!(
+                r#"<w:hdr xmlns:w="{W}"><w:p>"#,
+                r#"<w:r><w:rPr><w:spacing w:val="-20"/><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="1"/></w:r>"#,
+                r#"<w:r><w:rPr><w:spacing w:val="-20"/><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteRef/></w:r>"#,
+                r#"<w:r><w:rPr><w:spacing w:val="-20"/><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r>"#,
+                r#"<w:r><w:rPr><w:spacing w:val="-20"/><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:customMarkFollows="1" w:id="2"/><w:t>*</w:t></w:r>"#,
+                r#"</w:p></w:hdr>"#,
+            ),
+            W = W
+        );
+        let parsed = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let blocks =
+            crate::body::read_blocks(&mut PartReader::new(&parsed), parsed.root().unwrap());
+        let Block::Paragraph(paragraph) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let (styles, settings) = (Styles::default(), Settings::default());
+        let (theme, table) = (Theme::default(), FontTable::default());
+        let context = base_context(&styles, &settings);
+        let shaper = ShaperSettings::of(&settings, &context.quirks, context.device.dot_size());
+        let stories = context.for_stories();
+        let section = Section::default();
+        let sections = Sections::one(SectionLayout::plain(&section, blocks.len()));
+        let mut layout = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&EastAsianWidthFonts, &theme, &table, &shaper),
+        );
+        let pieces = layout.measure(
+            paragraph,
+            &RunProps::default(),
+            None,
+            &mut super::RunFeatures::default(),
+        );
+        let advances: Vec<_> = pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Glyph(g) => Some(g.advance),
+                _ => None,
+            })
+            .collect();
+        let marks: Vec<_> = pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Note(_, count) => Some(('N', *count)),
+                Piece::NoteMarkEnd(count) => Some(('M', *count)),
+                _ => None,
+            })
+            .collect();
+        // Auto-numbered footnoteReference ('1') and footnoteRef ('1') ignore w:spacing="-20",
+        // while plain superscript '1' applies it (so its advance is strictly smaller by 1 pt).
+        assert_eq!(
+            (
+                advances.len(),
+                advances[0] == advances[1],
+                advances[2] < advances[0]
+            ),
+            (4, true, true)
+        );
+        assert_eq!(marks, [('N', 1), ('M', 1), ('N', 0)]);
     }
 }

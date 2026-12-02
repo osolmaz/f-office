@@ -9,9 +9,11 @@ use super::{Gaps, Shape, Sides, Slot, TopPart, width};
 use crate::grid::{Device, Rounding};
 use crate::layout::dashes::{Direction, along, drawn_piece, span};
 use crate::layout::line::height::{BoxTop, SpaceBefore, row_line_dot};
-use crate::layout::page_items::PageItems;
+use crate::layout::page_items::{LineMark, PageItems};
 use crate::layout::{Layout, decisions};
 use crate::props::{Border, DashStyle};
+
+mod joints;
 
 /// Where the table's own outline ends below a row of a table with cell spacing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,12 +171,16 @@ impl Layout<'_> {
     fn cut_vertical(&mut self, cell: &Slot, (vertical, as_wide): (Border, Border), top: RowTop) {
         let line_top = self.top_line_dot(top, Length::ZERO);
         let height = self.top_line_end(as_wide, top) - line_top;
+        let number = self.items.len();
         for line in cell.sides.parts(CellSide::Right) {
             let at = Point {
                 x: line.start,
                 y: line_top,
             };
-            self.push_line(vertical, line_rect(vertical, at, line.thick, height));
+            self.push_line(
+                (vertical, number),
+                line_rect(vertical, at, line.thick, height),
+            );
         }
     }
 
@@ -216,9 +222,10 @@ impl Layout<'_> {
         let (y, height) = (line_top, end - line_top);
         for (border, side) in [(b.left, CellSide::Left), (b.right, CellSide::Right)] {
             let Some(border) = border else { continue };
+            let number = self.items.len();
             for part in slot.sides.parts(side) {
                 let at = Point { x: part.start, y };
-                self.push_line(border, line_rect(border, at, part.thick, height));
+                self.push_line((border, number), line_rect(border, at, part.thick, height));
             }
         }
     }
@@ -296,13 +303,14 @@ impl Layout<'_> {
     /// device ([`Self::top_parts`]).
     fn row_top_border(&mut self, border: Border, (x0, x1): (Length, Length), top: RowTop) {
         let device = self.device;
+        let number = self.items.len();
         for part in self.top_parts(border, top) {
             let at = Point {
                 x: device.snap(x0),
                 y: part.start,
             };
             self.push_line(
-                border,
+                (border, number),
                 line_rect(border, at, device.snap(x1 - x0), part.thick),
             );
         }
@@ -616,8 +624,9 @@ impl Layout<'_> {
     /// of the cell to the right edge of the line on its right.
     pub(super) fn bottom_line(&mut self, slot: &Slot, y: Length) {
         if let Some(border) = slot.borders.bottom {
+            let number = self.items.len();
             for line in self.bottom_rects(slot, border, y) {
-                self.push_line(border, line);
+                self.push_line((border, number), line);
             }
         }
     }
@@ -663,6 +672,7 @@ impl Layout<'_> {
             (slot.borders.right, CellSide::Right),
         ] {
             let Some(border) = border else { continue };
+            let number = self.items.len();
             for &line in slot.sides.parts(side) {
                 let found = self.run_on_to(border, line, (start, top));
                 let at = Point {
@@ -672,7 +682,10 @@ impl Layout<'_> {
                 if found.is_some() {
                     above.push(at);
                 }
-                self.push_line(border, line_rect(border, at, line.thick, end - at.y));
+                self.push_line(
+                    (border, number),
+                    line_rect(border, at, line.thick, end - at.y),
+                );
             }
         }
     }
@@ -791,6 +804,7 @@ impl Layout<'_> {
     /// grid, as wide as the target's quirk `TableLines` says.
     fn border_rect(&mut self, border: Border, start: Point, length: Length, direction: Direction) {
         let device = self.device;
+        let number = self.items.len();
         for (offset, thickness) in border.lines() {
             let thick = device.table_line_thickness(thickness);
             let line = match direction {
@@ -809,7 +823,7 @@ impl Layout<'_> {
                     line_rect(border, at, device.snap(length), thick)
                 }
             };
-            self.push_line(border, line);
+            self.push_line((border, number), line);
         }
     }
 
@@ -834,6 +848,21 @@ impl Layout<'_> {
         self.split_lines_at_junctions((from, all), above, part)
     }
 
+    /// The joints of the lines `horizontal` across and `vertical` down whose sides have more
+    /// than one line, on a target whose lines nest at such a joint; none on another target.
+    fn nested_joints(
+        &self,
+        horizontal: &[DrawnLine],
+        vertical: &[DrawnLine],
+        above: &[Point],
+    ) -> Vec<joints::Joint> {
+        if decisions::nested_table_joints(&self.context.quirks) {
+            joints::joints(horizontal, vertical, above)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Splits the lines from item `from` on at their junctions, as
     /// [`Self::split_at_junctions`] does, where the items from `down` on are ends of vertical
     /// lines through a line across, which run down whatever their shape ([`by_direction`]).
@@ -844,7 +873,7 @@ impl Layout<'_> {
         part: &f_office_warnings::Name,
     ) -> Vec<Point> {
         let items = self.items.placed(from..self.items.len());
-        let Some(lines) = drawn_lines(items, |at| self.items.line_dash(at)) else {
+        let Some(lines) = drawn_lines(items, |at| self.items.line_mark(at)) else {
             self.output.warnings.push(crate::Warning::LimitReached {
                 part: part.clone(),
                 limit: crate::warnings::Limit::LineRange,
@@ -857,6 +886,7 @@ impl Layout<'_> {
         let horizontal = joined(horizontal);
         let drawn = drawn_once(&vertical);
         let squares = junctions(&horizontal, &drawn, above);
+        let joints = self.nested_joints(&horizontal, &drawn, above);
         let order = SquareOrder::of(&squares);
         let dashed_order = SquareOrder::of(&[squares.as_slice(), &cell_cuts].concat());
         // The items of the page before the row's lines, for the limit of the dashes.
@@ -870,7 +900,11 @@ impl Layout<'_> {
                 } else {
                     &order
                 };
-                for piece in cut(line.edges, order, direction) {
+                let side = line.side.map(|(number, _)| number);
+                let kept = cut(line.edges, order, direction)
+                    .into_iter()
+                    .filter(|&piece| joints::keeps(&joints, side, piece));
+                for piece in kept {
                     let (drawn, limited) =
                         drawn_piece(piece, line.dash, direction, held + pieces.len());
                     whole |= limited;
@@ -885,10 +919,9 @@ impl Layout<'_> {
             });
         }
         for square in &squares {
-            pieces.extend(std::iter::repeat_n(
-                (square.edges, square.color),
-                square.count,
-            ));
+            if let Some(color) = joints::square_color(&joints, square) {
+                pieces.extend(std::iter::repeat_n((square.edges, color), square.count));
+            }
         }
         self.items.cut(from);
         self.items
@@ -913,12 +946,15 @@ impl Layout<'_> {
     /// Adds one filled rectangle of a border, once: two cells side by side give the same line
     /// between them, and Word draws it once. Only the border lines on the items being filled
     /// count ([`PageItems`]). The line keeps the dashes of the border's style where the
-    /// target draws a table's lines of a dash style as their dashes.
-    fn push_line(&mut self, border: Border, line: Rect) {
+    /// target draws a table's lines of a dash style as their dashes, and the side `number` of
+    /// the lines that one side of a cell's border draws together, which the joints of the
+    /// lines read ([`joints`]).
+    fn push_line(&mut self, (border, number): (Border, usize), line: Rect) {
         let line = Item::Rect(line);
         if !self.items.holds_line(&line) {
             let dash = decisions::table_dash(&self.context.quirks, border.dash);
-            self.items.push_line(line, dash);
+            let side = Some((number, border));
+            self.items.push_line(line, LineMark { dash, side });
         }
     }
 }
@@ -982,12 +1018,14 @@ pub(super) enum LineEdge {
 /// The side lines of a cell: the parts of its left and right lines as they are drawn
 /// ([`vertical_parts`]), made once with the cell's slot. A side without a line has no parts.
 /// They also hold where the cell's fill starts and ends between them on the device grid
-/// ([`SideLines::fill`]).
+/// ([`SideLines::fill`]), and the places on the device grid from which they are centered
+/// ([`SideLines::centers`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct SideLines {
     left: Vec<LinePart>,
     right: Vec<LinePart>,
     fill: (Length, Length),
+    centers: (Length, Length),
 }
 
 impl SideLines {
@@ -1014,7 +1052,17 @@ impl SideLines {
                 fill_end(slot.left, inset(slot.own_borders.left)),
                 fill_end(slot.right, -inset(slot.own_borders.right)),
             ),
+            centers: (
+                fill_end(slot.left, Length::ZERO),
+                fill_end(slot.right, Length::ZERO),
+            ),
         }
+    }
+
+    /// The left and right places from which lines on the cell's grid lines are centered, on
+    /// the device grid: the ends of its fill before half its own borders' widths move them in.
+    pub(super) const fn centers(&self) -> (Length, Length) {
+        self.centers
     }
 
     /// The left and right x of the cell's fill on the device grid, as [`SideLines::of`] makes
@@ -1138,20 +1186,24 @@ fn whole_parts(start: Length, parts: &[Length]) -> Vec<LinePart> {
         .collect()
 }
 
-/// A drawn line: its edges, its color and the dashes that it is to be drawn with.
+/// A drawn line: its edges, its color, the dashes that it is to be drawn with, and the number
+/// and border of the side of a cell's border whose lines it is among, if any.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DrawnLine {
     edges: Edges<Length>,
     color: Rgb,
     dash: Option<DashStyle>,
+    side: Option<(usize, Border)>,
 }
 
-/// A junction square: its edges, its color and how many times it is drawn.
+/// A junction square: its edges, its color, how many times it is drawn, and the numbers of the
+/// sides of its horizontal and its vertical line, if any.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Junction {
     edges: Edges<Length>,
     color: Rgb,
     count: usize,
+    sides: (Option<usize>, Option<usize>),
 }
 
 /// The lines across and the lines down of `lines`, the rectangles of the items from `from` on
@@ -1174,21 +1226,25 @@ fn by_direction(
     (across, down_lines)
 }
 
-/// The rectangles of `items`, each with the dashes that `dash` gives for its place, or `None`
-/// when anything else is among them or a rectangle's edge lies beyond the range of a length.
-/// The lines of a row are only rectangles ([`Layout::push_line`]), so only an edge beyond the
-/// range gives `None`.
+/// The rectangles of `items`, each with the dashes and the side of the mark that `mark` gives
+/// for its place, or `None` when anything else is among them or a rectangle's edge lies beyond
+/// the range of a length. The lines of a row are only rectangles ([`Layout::push_line`]), so
+/// only an edge beyond the range gives `None`.
 fn drawn_lines<'i>(
     items: impl Iterator<Item = (usize, &'i Item)>,
-    dash: impl Fn(usize) -> Option<DashStyle>,
+    mark: impl Fn(usize) -> LineMark,
 ) -> Option<Vec<DrawnLine>> {
     items
         .map(|(at, item)| match item {
-            Item::Rect(r) => Some(DrawnLine {
-                edges: Edges::placed(r.x, r.y, r.width, r.height)?,
-                color: r.color,
-                dash: dash(at),
-            }),
+            Item::Rect(r) => {
+                let LineMark { dash, side } = mark(at);
+                Some(DrawnLine {
+                    edges: Edges::placed(r.x, r.y, r.width, r.height)?,
+                    color: r.color,
+                    dash,
+                    side,
+                })
+            }
             _ => None,
         })
         .collect()
@@ -1327,6 +1383,7 @@ fn cell_cuts(horizontal: &[DrawnLine], vertical: &[DrawnLine]) -> Vec<Junction> 
                 edges: room,
                 color: after.color,
                 count: 0,
+                sides: (None, None),
             })
         })
         .collect()
@@ -1340,7 +1397,8 @@ fn junctions(horizontal: &[DrawnLine], vertical: &[DrawnLine], above: &[Point]) 
     let mut seen = HashSet::new();
     for line in horizontal {
         let h = line.edges;
-        for v in vertical.iter().map(|line| line.edges) {
+        for down in vertical {
+            let v = down.edges;
             let j = Edges {
                 left: h.left.max(v.left),
                 top: h.top.max(v.top),
@@ -1364,6 +1422,10 @@ fn junctions(horizontal: &[DrawnLine], vertical: &[DrawnLine], above: &[Point]) 
                 edges: j,
                 color: line.color,
                 count: ends.max(1),
+                sides: (
+                    line.side.map(|(number, _)| number),
+                    down.side.map(|(number, _)| number),
+                ),
             });
         }
     }

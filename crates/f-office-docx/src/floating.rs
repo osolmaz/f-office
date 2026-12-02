@@ -1396,21 +1396,22 @@ fn group_parts(
             height,
             ..Floating::in_part(reader.part())
         };
+        let child_fill = inherited_fill.map(|gf| GroupFill {
+            props: gf.props,
+            frame: Edges {
+                left: gf.frame.left - left,
+                top: gf.frame.top - top,
+                right: gf.frame.right - left,
+                bottom: gf.frame.bottom - top,
+            },
+        });
         if kind == Drawing::Shape {
-            let child_fill = inherited_fill.map(|gf| GroupFill {
-                props: gf.props,
-                frame: Edges {
-                    left: gf.frame.left - left,
-                    top: gf.frame.top - top,
-                    right: gf.frame.right - left,
-                    bottom: gf.frame.bottom - top,
-                },
-            });
             read_shape_with_ortho(reader, child, map.ortho, child_fill, &mut part);
             parts.push((left, top, part));
         } else {
             let frame = Edges::sized(part.width, part.height);
-            if let Some(mut picture) = Picture::from_pic(reader, child, frame) {
+            if let Some(mut picture) = Picture::from_pic_in_group(reader, child, frame, child_fill)
+            {
                 picture.compose_outer_turn(map.ortho.0);
                 part.picture = Some(picture);
                 parts.push((left, top, part));

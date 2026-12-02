@@ -183,6 +183,42 @@ fn shading_fill(doc: &Document, node: NodeId, pattern: Option<Pattern>) -> Optio
     ]))
 }
 
+/// The shading that a table cell gives itself (`w:tcPr/w:shd`). The fill of its table style
+/// stays under a cell without one and under one whose pattern is `nil`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellShading {
+    /// The fill that [`read_shading`] reads: the background, or a pattern's share of the
+    /// foreground over it.
+    Fill(Color),
+    /// No fill: the background is automatic, the pattern gives no share of the foreground, and
+    /// the foreground is automatic too.
+    NoFill,
+    /// The background is automatic, which is white, and the pattern gives no share of the
+    /// foreground, which is the shading's own color.
+    AutomaticFill,
+}
+
+/// Reads a table cell's own shading element (`w:shd`): the fill of [`read_shading`], else,
+/// unless its pattern is `nil`, a shading without a fill, whose foreground is automatic
+/// ([`CellShading::NoFill`]) or its own ([`CellShading::AutomaticFill`]).
+pub(crate) fn read_cell_shading(reader: &mut PartReader, node: NodeId) -> Option<CellShading> {
+    let pattern = reader.enumeration(node, "val", SHADING);
+    if let Some(fill) = shading_fill(reader.doc, node, pattern) {
+        return Some(CellShading::Fill(fill));
+    }
+    if pattern == Some(Pattern::Nil) {
+        return None;
+    }
+    let color = reader
+        .doc
+        .attribute(node, Some(W), "color")
+        .map(parse_color);
+    Some(match color {
+        Some(Color::Rgb(_)) => CellShading::AutomaticFill,
+        _ => CellShading::NoFill,
+    })
+}
+
 /// `ST_HighlightColor`: `none`, no highlight, or one of the 16 colors of
 /// [`HIGHLIGHT_COLORS`], each with its name there. Text outside the type counts as
 /// missing, so the run takes its style's highlight, where F-Office read it as no highlight

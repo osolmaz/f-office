@@ -2,8 +2,8 @@
 
 use super::{
     ChartUnits, SliceStroke, chart_unit_label, chart_units, end_space_fit, inline_picture_cut,
-    kept_end_spaces, property_date, shrinks_marks_of_every_line, single_underline, slice_stroke,
-    top_band_rows, vml_metafile_shift,
+    kept_end_spaces, play_emf, property_date, shrinks_marks_of_every_line, single_underline,
+    slice_stroke, top_band_rows, vml_metafile_shift,
 };
 use crate::chart::{
     BarStacking, ChartGroup, Columns, Decimal, DisplayUnits, LineJoin, Series, SeriesFill,
@@ -16,7 +16,8 @@ use crate::mode::{CompatibilityMode, ModeRules};
 use crate::profile::Profile;
 use crate::quirks::{
     CellTopBand, ChartDisplayUnits, ChartSliceOutline, ChartUnitLabel, EastAsianUnderline,
-    InlinePictureClip, MarkShrinkBefore15, PropertyDateZone, RightToLeftEndSpace, VmlPictureRoom,
+    EmfFrameSpan, InlinePictureClip, MarkShrinkBefore15, PropertyDateZone, RightToLeftEndSpace,
+    VmlPictureRoom,
 };
 use f_office_drawingml::shape::{CompoundLine, Geometry, ShapeLook};
 use f_office_drawingml::theme::ShapeTheme;
@@ -349,4 +350,66 @@ fn shifts_vml_metafiles_by_half_a_dot_only_under_natural_scale() {
     assert_eq!(half_dot, Length::from_units(1_524));
     assert_eq!(vml_metafile_shift(&natural, half_dot), half_dot);
     assert_eq!(vml_metafile_shift(&as_written, half_dot), Length::ZERO);
+}
+
+#[test]
+fn plays_plain_drawingml_emf_with_inclusive_span_only_under_rule() {
+    let record = |kind: u32, words: &[i32]| {
+        let size = u32::try_from(8 + words.len() * 4).unwrap();
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        for w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    };
+    let mut emf = record(
+        1,
+        &[
+            0,
+            0,
+            99,
+            99,
+            0,
+            0,
+            1000,
+            1000,
+            0x464D_4520,
+            0x10000,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            100,
+            100,
+            10,
+            10,
+        ],
+    );
+    emf.extend(record(39, &[1, 0, 0, 0])); // EMR_CREATEBRUSHINDIRECT
+    emf.extend(record(37, &[1])); // EMR_SELECTOBJECT
+    emf.extend(record(37, &[0x8000_0008u32.cast_signed()])); // NULL_PEN
+    emf.extend(record(43, &[50, 50, 100, 100])); // EMR_RECTANGLE
+    emf.extend(record(14, &[0, 0, 0])); // EMR_EOF
+
+    let frame = f_office_emf::Frame {
+        x: Length::ZERO,
+        y: Length::ZERO,
+        width: Length::from_points(100).unwrap(),
+        height: Length::from_points(100).unwrap(),
+    };
+    let base = Profile::base();
+    let span_frame = base.with_variant(EmfFrameSpan::Frame).quirks();
+    let span_inc = base
+        .with_variant(EmfFrameSpan::InclusivePlainDrawingMl)
+        .quirks();
+
+    let drawn_frame = play_emf(&span_frame, false, &emf, frame).unwrap().value;
+    let drawn_drawingml = play_emf(&span_inc, false, &emf, frame).unwrap().value;
+    let drawn_vml = play_emf(&span_inc, true, &emf, frame).unwrap().value;
+    assert_eq!(drawn_vml, drawn_frame);
+    assert_ne!(drawn_drawingml, drawn_frame);
 }

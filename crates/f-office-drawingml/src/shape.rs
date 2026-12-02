@@ -1722,16 +1722,19 @@ fn adjust_values(doc: &Document, preset: NodeId) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// The text rectangle of the preset geometry of a shape whose properties are `props`
-/// (`a:prstGeom` in `spPr`), which the shape's text lies in, inside the insets of its text
-/// body, or `None` for a shape of no preset or of a preset without a definition. An adjust
-/// value that does not read keeps the definition's, as in the outline, whose reading
+/// The text rectangle of the preset or custom geometry of a shape whose properties are `props`
+/// (`a:prstGeom` or `a:custGeom` in `spPr`), which the shape's text lies in, inside the insets of
+/// its text body, or `None` for a shape without a text rectangle. For a preset, an adjust value
+/// that does not read keeps the definition's, as in the outline, whose reading
 /// ([`ShapeLook::read`]) warns of it.
 #[must_use]
 pub fn text_rect(doc: &Document, props: NodeId) -> Option<TextRect> {
-    let preset = doc.child(props, A, "prstGeom")?;
-    let name = doc.attribute(preset, None, "prst")?;
-    preset::text_rect(name, &adjust_values(doc, preset))
+    if let Some(preset) = doc.child(props, A, "prstGeom") {
+        let name = doc.attribute(preset, None, "prst")?;
+        return preset::text_rect(name, &adjust_values(doc, preset));
+    }
+    let custom = doc.child(props, A, "custGeom")?;
+    custom::text_rect(doc, custom)
 }
 
 /// The value of a shape guide's formula (`fmla` of `a:gd`, ECMA-376 Part 1, 20.1.9.11) that

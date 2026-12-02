@@ -270,6 +270,17 @@ impl Slot<'_> {
             text_rest: self.text_rest,
         };
         let room = decisions::cell_text_room(quirks, &parts);
+        let (box_left, box_right) = match self.gaps {
+            Some(gaps) => (
+                self.left + gaps.left + width(self.borders.left),
+                self.right - gaps.right - width(self.borders.right),
+            ),
+            None => (
+                self.left + width(self.borders.left).div_toward_zero(2),
+                self.right - width(self.borders.right).div_toward_zero(2),
+            ),
+        };
+        let cell_box = Some((box_left, (box_right - box_left).max(Length::ZERO)));
         Column {
             left: room.left,
             within: Within::Cell(CellEdgeParts {
@@ -283,9 +294,11 @@ impl Slot<'_> {
             // The style's shading becomes the cell's own fill, which the text of the cell
             // stands on.
             cell: Some(Rc::new(TableStyle {
-                shading: self.cell.shading.or(self.style.shading),
+                shading: decisions::TableRules::of(quirks)
+                    .cell_fill(self.cell.shading, self.style.shading),
                 ..self.style.clone()
             })),
+            cell_box,
         }
     }
 
@@ -305,6 +318,24 @@ impl Slot<'_> {
             None => decisions::fill_inside_lines(quirks, || self.sides.fill())
                 .unwrap_or((self.left, self.right)),
         }
+    }
+
+    /// The left and right x of the cell's second fills over its text lines
+    /// ([`decisions::cell_line_fills`]): its left and right margins, each in whole dots as
+    /// `snap` gives them, inside its fill with cell spacing; else inside its grid lines, or
+    /// where the target fills inside the lines ([`decisions::fill_inside_lines`]), inside the
+    /// places on the device grid from which its side lines are centered
+    /// ([`borders::SideLines::centers`]).
+    fn line_fill(&self, quirks: &Quirks, snap: impl Fn(Length) -> Length) -> (Length, Length) {
+        let (left, right) = match self.gaps {
+            Some(_) => self.fill(quirks),
+            None => decisions::fill_inside_lines(quirks, || self.sides.centers())
+                .unwrap_or((self.left, self.right)),
+        };
+        (
+            left + snap(self.margins.left),
+            right - snap(self.margins.right),
+        )
     }
 }
 
@@ -339,6 +370,17 @@ fn heavier(own: Option<Border>, other: Option<Border>) -> Option<Border> {
         (None, other) => other,
         (own, _) => own,
     }
+}
+
+/// Whether the saved grid of `table`, with the properties `props` after its style, may be wider
+/// than its room in a text column of width `column`: wider than the column less the table's
+/// indent where that is above zero, and less its outer left and right lines, of which the room
+/// loses at most a half each. The table's shape decides from the room itself.
+fn may_be_wide(table: &Table, props: &crate::table::TableProps, column: Length) -> bool {
+    let grid: Length = table.grid.iter().copied().sum();
+    let lines = width(props.borders.left.and_then(crate::table::Side::line))
+        + width(props.borders.right.and_then(crate::table::Side::line));
+    grid > column - props.indent.unwrap_or(Length::ZERO).max(Length::ZERO) - lines
 }
 
 /// Whether a cell of `table` holds a table.
@@ -424,10 +466,11 @@ impl Layout<'_> {
     }
 
     /// The least widths of the content of the cells of `table` ([`Self::least_cell_widths`]),
-    /// where the target lays the columns of a table out from its cells
-    /// ([`decisions::TableRules::fitting_cells`]) and the table may take them: a table of
-    /// automatic layout at the top level whose saved grid disagrees with its cells and whose
-    /// cells hold no table. Else none.
+    /// where the target lays the columns of a table of automatic layout at the top level whose
+    /// cells hold no table out from its cells, and the table may take them: where its saved grid
+    /// disagrees with its cells ([`decisions::TableRules::fitting_cells`]), or where the table
+    /// does not float and its saved grid may be wider than its room
+    /// ([`decisions::TableRules::wide_grid`], [`may_be_wide`]). Else none.
     pub(super) fn least_widths_for(
         &mut self,
         table: &Table,
@@ -436,16 +479,19 @@ impl Layout<'_> {
         let mut props = style.table.clone();
         props.apply(&table.props);
         let automatic = props.layout != Some(crate::table::TableLayout::Fixed);
-        if !automatic
-            || self.column.cell.is_some()
-            || !shape::cells_disagree(table)
-            || holds_tables(table)
-        {
+        if !automatic || self.column.cell.is_some() || holds_tables(table) {
             return Vec::new();
         }
-        decisions::TableRules::of(&self.context.quirks)
-            .fitting_cells(|| Some(self.least_cell_widths(table)))
-            .unwrap_or_default()
+        let rules = decisions::TableRules::of(&self.context.quirks);
+        let fitting = shape::cells_disagree(table) && rules.fitting_cells(|| Some(())).is_some();
+        let wide = props.placement.is_none()
+            && may_be_wide(table, &props, self.column.width)
+            && rules.wide_grid(|| Some(())).is_some();
+        if fitting || wide {
+            self.least_cell_widths(table)
+        } else {
+            Vec::new()
+        }
     }
 
     /// The width that the content of each cell of `table` needs at the least, by row and cell:
@@ -533,15 +579,11 @@ impl Layout<'_> {
         self.table_chain = super::TableChain::Ends;
         let style = self.styles.table(table.props.style.as_deref());
         // A floating table lies at its own place, and the text flows around it.
-        // In a table cell it floats when it hangs on the text both ways, or hangs on the text
-        // down with another anchor across and no negative offset down. A table that rises over
-        // the paragraph before it moves that paragraph below it, which is not laid out, so such
-        // a table and one with another anchor down stay in the flow of the cell.
-        let floats = |place: &TablePlacement| {
-            self.column.cell.is_none()
-                || place.vertical == Anchor::Text
-                    && (place.horizontal == Anchor::Text || place.y >= Length::ZERO)
-        };
+        // In a table cell it floats whenever it hangs on the text down; a negative offset down
+        // uses the cell's upward-wrap pass so overlapping earlier lines wrap beside or move below
+        // the table. A table with another anchor down stays in the flow of the cell.
+        let floats =
+            |place: &TablePlacement| self.column.cell.is_none() || place.vertical == Anchor::Text;
         if let Some(placement) = table.props.placement.filter(floats) {
             self.floating_table(table, style, placement);
             return;
@@ -587,10 +629,7 @@ impl Layout<'_> {
             &self.shape_context(),
             &least,
         );
-        if outer.cell.is_none()
-            && self.page.is_none()
-            && self.clear_table_wraps(&mut shape, &outer, &mut table_column)
-        {
+        if self.page.is_none() && self.clear_table_wraps(&mut shape, &outer, &mut table_column) {
             shape = Shape::new(table, style, &table_column, &self.shape_context(), &least);
         }
         let around = Around {
@@ -616,6 +655,7 @@ impl Layout<'_> {
             self.column.width = width;
         }
         self.previous = None;
+        self.cell_start = super::CellStart::after_table(self.column.cell.is_some());
         let kept_last = table
             .rows
             .len()
@@ -628,12 +668,12 @@ impl Layout<'_> {
         };
     }
 
-    /// Moves a body inline table below overlapping `wrapTopAndBottom` bands or wrapped floating
-    /// boxes (`self.squares`) that intrude into `outer` and leave no clear horizontal band wide
-    /// enough for the table, or narrows `table_column` to the clear band beside intruding wraps
-    /// when the table fits there. Wraps wholly outside `outer` (such as margin or other-column
-    /// drawings) do not move the table. Returns `true` when `table_column` changed and the
-    /// table's [`Shape`] must be rebuilt.
+    /// Moves an inline table (in body or inside a table cell) below overlapping
+    /// `wrapTopAndBottom` bands or wrapped floating boxes (`self.squares`) that intrude into
+    /// `outer` and leave no clear horizontal band wide enough for the table, or narrows
+    /// `table_column` to the clear band beside intruding wraps when the table fits there. Wraps
+    /// wholly outside `outer` (such as margin or other-column drawings) do not move the table.
+    /// Returns `true` when `table_column` changed and the table's [`Shape`] must be rebuilt.
     fn clear_table_wraps(
         &mut self,
         shape: &mut Shape,
@@ -647,57 +687,32 @@ impl Layout<'_> {
         else {
             return false;
         };
-        let table_width = grid_end - grid_start;
-        let (col_left, col_right) = (outer.left, outer.left + outer.width);
+        let col = (outer.left, outer.left + outer.width);
         let start_y = self.y;
         // When a floating-table wrap starts below `self.y`, measure this inline table's height so
         // it fits above the floating table only if its whole height clears `sq.top`.
         let table_height = self.measure_table_for_floating_wraps(shape);
-        let limit = self.bands.len() + self.squares.len() + 1;
-        for _ in 0..limit {
-            if let Some(below) = self.intruding_band_below(col_left, col_right) {
-                if !self.advance_below_wrap(below, start_y) {
-                    return false;
-                }
-                continue;
-            }
-            let band = (self.y, self.y + Length::from_units(1));
-            let intruding: Vec<_> = self
-                .squares
-                .iter()
-                .filter(|sq| {
-                    let top_hit = if sq.table && table_height > Length::ZERO {
-                        sq.top < self.y + table_height
-                    } else {
-                        sq.top <= self.y
-                    };
-                    top_hit && self.y < sq.bottom
-                })
-                .filter_map(|sq| {
-                    let (left, right) = sq.across(band)?;
-                    (right > col_left && left < col_right).then_some((sq, left, right))
-                })
-                .collect();
-            if intruding.is_empty() {
-                return false;
-            }
-            let gaps = clear_horizontal_gaps(col_left, col_right, &intruding);
-            let next_below = intruding
-                .iter()
-                .map(|&(sq, _, _)| sq.bottom)
-                .filter(|&b| b > self.y)
-                .min();
-            if let Some((gl, gr)) = gaps.iter().copied().find(|&(a, b)| b - a >= table_width) {
-                table_column.left = gl;
-                table_column.width = gr - gl;
-                return true;
-            }
-            let Some(below) = next_below else {
-                return false;
-            };
-            if !self.advance_below_wrap(below, start_y) {
-                return false;
-            }
+        let body_end =
+            (self.column.cell.is_none() && self.page_has_no_line()).then(|| self.body_end());
+        let resolved = resolve_table_wraps(
+            TableWrapQuery {
+                start_y,
+                body_end,
+                col,
+                table_span: (grid_start, grid_end),
+                table_height,
+                allow_side_shift: true,
+            },
+            &self.bands,
+            &self.squares,
+        );
+        if resolved.y != start_y {
+            self.move_to(resolved.y);
+        }
+        if let Some((gl, gw)) = resolved.narrowed {
+            table_column.left = gl;
+            table_column.width = gw;
+            return true;
         }
         false
     }
@@ -716,27 +731,124 @@ impl Layout<'_> {
         height
     }
 
-    /// Moves `self.y` to `below`, unless the table is the first thing on the page and moving
-    /// below the wrap would push it past the body's bottom (such as a full-page header wrap),
-    /// in which case `self.y` returns to `start_y` and `false` is returned.
-    fn advance_below_wrap(&mut self, below: Length, start_y: Length) -> bool {
-        if self.page_has_no_line() && below >= self.body_end() {
-            self.move_to(start_y);
-            return false;
+    /// Realigns `shape` to the new column/page and clears any floating wraps (such as header
+    /// drawings) overlapping the continuation table at the top of the page. Before mode 15, a
+    /// narrow continuation table may shift beside a `wrapSquare` drawing; in mode 15+, a
+    /// continuation table keeps its horizontal place and moves below overlapping wraps.
+    fn realign_and_clear_continuation(&mut self, shape: &mut Shape) -> Length {
+        let body_col = (
+            self.section.left,
+            self.section.width - self.section.left - self.section.right,
+        );
+        let (col_left, col_width) = self
+            .columns
+            .get(self.column_index)
+            .copied()
+            .unwrap_or(body_col);
+        let mut dx = self.realign_table_to(shape, col_left, col_width, true);
+        if self.page.is_some() || (self.bands.is_empty() && self.squares.is_empty()) {
+            return dx;
         }
-        self.move_to(below);
-        true
+        let Some((&grid_start, &grid_end)) = shape.grid.lines.first().zip(shape.grid.lines.last())
+        else {
+            return dx;
+        };
+        let start_y = self.y;
+        let resolved = resolve_table_wraps(
+            TableWrapQuery {
+                start_y,
+                body_end: self.page_has_no_line().then(|| self.body_end()),
+                col: (col_left, col_left + col_width),
+                table_span: (grid_start, grid_end),
+                table_height: Length::ZERO,
+                allow_side_shift: !self.uses_modern_floating_layout(),
+            },
+            &self.bands,
+            &self.squares,
+        );
+        if resolved.y != start_y {
+            self.move_to(resolved.y);
+        }
+        if let Some((gl, gw)) = resolved.narrowed {
+            dx += self.realign_table_to(shape, gl, gw, false);
+        }
+        dx
     }
 
-    /// The lowest bottom of any `wrapTopAndBottom` or `notBeside` band that covers `self.y` and
-    /// intrudes horizontally into `[col_left, col_right]`.
-    fn intruding_band_below(&self, col_left: Length, col_right: Length) -> Option<Length> {
-        self.bands
-            .iter()
-            .filter(|b| b.top <= self.y && self.y < b.bottom)
-            .filter(|b| b.right > col_left && b.left < col_right)
-            .map(|b| b.bottom)
-            .max()
+    /// Computes wrap-cleared top positions per `PageKind` slot (`[First, Even, Default]`) for a
+    /// table splitting onto subsequent pages of the current section, or `None` when no future
+    /// page kind's header/footer wraps push the table below `page_top`.
+    fn continuation_page_tops(&mut self, shape: &Shape) -> Option<[Length; 3]> {
+        if self.page.is_some() {
+            return None;
+        }
+        let (&grid_start, &grid_end) = shape.grid.lines.first().zip(shape.grid.lines.last())?;
+        let body_col = (
+            self.section.left,
+            self.section.width - self.section.left - self.section.right,
+        );
+        let (col_left, col_width) = self.columns.first().copied().unwrap_or(body_col);
+        let offset = grid_start - col_left;
+        let span = (
+            col_left + offset,
+            col_left + offset + (grid_end - grid_start),
+        );
+        let allow_side_shift = !self.uses_modern_floating_layout();
+        let mut tops = [self.page_top(0), self.page_top(1), self.page_top(2)];
+        let mut any = false;
+        let base_page = self.output.pages.len();
+        let mut seen = [false; 3];
+        for delta in 1..=2 {
+            let page = base_page + delta;
+            let slot = self.page_kind_slot(page);
+            if seen.get(slot).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(flag) = seen.get_mut(slot) {
+                *flag = true;
+            }
+            let start_y = self.page_top(page);
+            let cleared = self.cleared_continuation_top(
+                page,
+                start_y,
+                (col_left, col_left + col_width),
+                span,
+                allow_side_shift,
+            );
+            if let Some(entry) = tops.get_mut(slot) {
+                *entry = cleared;
+            }
+            any |= cleared > start_y;
+        }
+        any.then_some(tops)
+    }
+
+    /// Returns the wrap-cleared top of a continuation table on `page` starting from `start_y`.
+    fn cleared_continuation_top(
+        &mut self,
+        page: usize,
+        start_y: Length,
+        col: (Length, Length),
+        table_span: (Length, Length),
+        allow_side_shift: bool,
+    ) -> Length {
+        let (bands, squares) = self.wraps_for_page(page);
+        if bands.is_empty() && squares.is_empty() {
+            return start_y;
+        }
+        let resolved = resolve_table_wraps(
+            TableWrapQuery {
+                start_y,
+                body_end: Some(self.body_bottom_of(page)),
+                col,
+                table_span,
+                table_height: Length::ZERO,
+                allow_side_shift,
+            },
+            &bands,
+            &squares,
+        );
+        resolved.y.max(start_y)
     }
 
     /// The table without its hidden rows that show nothing, or `None` when it has none: rows
@@ -864,22 +976,26 @@ impl Layout<'_> {
         self.table_number = outer;
     }
 
-    /// Realigns an inline body table's shape to the current column after moving to a new column
-    /// or mirrored page, returning the horizontal shift of the table's left edge.
-    fn realign_table(&mut self, shape: &mut Shape) -> Length {
-        let Some(&(left, width)) = self.columns.get(self.column_index) else {
-            return Length::ZERO;
-        };
+    /// Realigns an inline body table's shape to `[left, left + width]`, optionally updating
+    /// `self.column.origin`, and returns the horizontal shift of the table's left edge.
+    fn realign_table_to(
+        &mut self,
+        shape: &mut Shape,
+        left: Length,
+        width: Length,
+        update_origin: bool,
+    ) -> Length {
         let column = Column {
             left,
             origin: left,
             width,
             cell: None,
+            cell_box: None,
             ..self.column.clone()
         };
         let context = self.shape_context();
         let dx = shape.realign_to(&column, &context);
-        if shape.follows_column() {
+        if update_origin && shape.follows_column() {
             self.column.origin = left;
         }
         dx
@@ -978,6 +1094,159 @@ fn least_row_height(border: Length, cells: &[(Length, Sides<Length>)], height: L
 /// The clear horizontal bands within `[col_left, col_right]` left uncovered by `intruding` wrap
 /// squares (each with its `(left, right)` span at the table's `y`), honoring each square's
 /// [`crate::floating::WrapSides`].
+/// Inputs for resolving an inline table's wrap clearance against floating bands and squares.
+#[derive(Clone, Copy)]
+struct TableWrapQuery {
+    start_y: Length,
+    body_end: Option<Length>,
+    col: (Length, Length),
+    table_span: (Length, Length),
+    table_height: Length,
+    allow_side_shift: bool,
+}
+
+/// Resolved vertical top and optional narrowed column `(left, width)` for an inline table.
+struct ClearedTablePlace {
+    y: Length,
+    narrowed: Option<(Length, Length)>,
+}
+
+/// How an inline table fits into the horizontal gaps left by intruding square wraps.
+enum GapFit {
+    /// No clear horizontal gap accommodates the table; it must move below a wrap.
+    Blocked,
+    /// A clear gap already contains the table at its unshifted horizontal position.
+    FitsUnshifted,
+    /// A clear gap `(left, width)` fits the table when shifted beside the wrap.
+    ShiftTo(Length, Length),
+}
+
+/// Resolves vertical and optional horizontal wrap clearance for an inline table against `bands`
+/// and `squares`. When `query.body_end` is `Some(end)` (empty page outside a cell) and clearing a
+/// wrap would push `y >= end`, bails out at `query.start_y` without narrowing.
+fn resolve_table_wraps(
+    query: TableWrapQuery,
+    bands: &[super::Band],
+    squares: &[super::floating::Square],
+) -> ClearedTablePlace {
+    let (col_left, col_right) = query.col;
+    let (grid_start, grid_end) = query.table_span;
+    let table_width = grid_end - grid_start;
+    let mut y = query.start_y;
+    let limit = bands.len() + squares.len() + 1;
+    for _ in 0..limit {
+        if let Some(below) = intruding_band_below(bands, y, col_left, col_right) {
+            if query.body_end.is_some_and(|end| below >= end) {
+                return ClearedTablePlace {
+                    y: query.start_y,
+                    narrowed: None,
+                };
+            }
+            y = below;
+            continue;
+        }
+        let intruding = intruding_squares(squares, y, query.table_height, col_left, col_right);
+        if intruding.is_empty() {
+            return ClearedTablePlace { y, narrowed: None };
+        }
+        let gaps = clear_horizontal_gaps(col_left, col_right, &intruding);
+        match matching_table_gap(
+            &gaps,
+            (grid_start, grid_end),
+            table_width,
+            query.allow_side_shift,
+        ) {
+            GapFit::FitsUnshifted => return ClearedTablePlace { y, narrowed: None },
+            GapFit::ShiftTo(gl, gw) => {
+                return ClearedTablePlace {
+                    y,
+                    narrowed: Some((gl, gw)),
+                };
+            }
+            GapFit::Blocked => {}
+        }
+        let Some(below) = intruding
+            .iter()
+            .map(|&(sq, _, _)| sq.bottom)
+            .filter(|&b| b > y)
+            .min()
+        else {
+            return ClearedTablePlace { y, narrowed: None };
+        };
+        if query.body_end.is_some_and(|end| below >= end) {
+            return ClearedTablePlace {
+                y: query.start_y,
+                narrowed: None,
+            };
+        }
+        y = below;
+    }
+    ClearedTablePlace { y, narrowed: None }
+}
+
+/// The lowest bottom of any band covering `y` that intrudes horizontally into `[col_left, col_right]`.
+fn intruding_band_below(
+    bands: &[super::Band],
+    y: Length,
+    col_left: Length,
+    col_right: Length,
+) -> Option<Length> {
+    bands
+        .iter()
+        .filter(|b| b.top <= y && y < b.bottom)
+        .filter(|b| b.right > col_left && b.left < col_right)
+        .map(|b| b.bottom)
+        .max()
+}
+
+/// Squares overlapping `y` (or `[y, y + table_height)` for floating tables) that intrude into
+/// `[col_left, col_right]`.
+fn intruding_squares(
+    squares: &[super::floating::Square],
+    y: Length,
+    table_height: Length,
+    col_left: Length,
+    col_right: Length,
+) -> Vec<(&super::floating::Square, Length, Length)> {
+    let band = (y, y + Length::from_units(1));
+    squares
+        .iter()
+        .filter(|sq| {
+            let top_hit = if sq.table && table_height > Length::ZERO {
+                sq.top < y + table_height
+            } else {
+                sq.top <= y
+            };
+            top_hit && y < sq.bottom
+        })
+        .filter_map(|sq| {
+            let (left, right) = sq.across(band)?;
+            (right > col_left && left < col_right).then_some((sq, left, right))
+        })
+        .collect()
+}
+
+/// Picks a clear horizontal gap for the table: when `allow_side_shift`, any gap at least
+/// `table_width` wide returns [`GapFit::ShiftTo`]; otherwise only a gap that already contains
+/// `[grid_start, grid_end]` fits ([`GapFit::FitsUnshifted`]).
+fn matching_table_gap(
+    gaps: &[(Length, Length)],
+    (grid_start, grid_end): (Length, Length),
+    table_width: Length,
+    allow_side_shift: bool,
+) -> GapFit {
+    if allow_side_shift {
+        gaps.iter()
+            .copied()
+            .find(|&(a, b)| b - a >= table_width)
+            .map_or(GapFit::Blocked, |(gl, gr)| GapFit::ShiftTo(gl, gr - gl))
+    } else if gaps.iter().any(|&(a, b)| a <= grid_start && b >= grid_end) {
+        GapFit::FitsUnshifted
+    } else {
+        GapFit::Blocked
+    }
+}
+
 fn clear_horizontal_gaps(
     col_left: Length,
     col_right: Length,

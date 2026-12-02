@@ -17,8 +17,10 @@ pub(crate) use border::{
     BORDER_NAMES, Gap, LineStyle, Relief, read_border, read_border_as, read_line_style,
     read_table_border,
 };
+pub(crate) use color::{
+    CellShading, parse_color, read_cell_shading, read_page_color, read_shading, shows_shading,
+};
 pub use color::{Color, WHITE};
-pub(crate) use color::{parse_color, read_page_color, read_shading, shows_shading};
 pub use frame::{FrameMark, FramePr, FrameWrap};
 pub use paragraph::{
     Alignment, HtmlAutoSpacing, Kashidas, LineSpacing, ListLevel, ListRef, MarkChange, ParaProps,

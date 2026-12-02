@@ -254,7 +254,10 @@ impl Layout<'_> {
             let counts = line.story == super::LineStory::Body
                 && line.area == super::LineArea::OutsideTables
                 && line.top >= self.column_top
-                && !(Some(line.paragraph) == self.section_end_paragraph && line.drawn.is_empty());
+                && !(self
+                    .section_end_paragraph
+                    .is_some_and(|(id, _)| id == line.paragraph)
+                    && line.drawn.is_empty());
             let column = self
                 .columns
                 .iter()
@@ -451,8 +454,9 @@ impl Layout<'_> {
             self.column_ends
                 .resize(self.column_index + 1, self.column_top);
         }
+        let filled = self.pre_wrap_column_end.take().unwrap_or(self.y);
         if let Some(end) = self.column_ends.get_mut(self.column_index) {
-            *end = (*end).max(self.y);
+            *end = (*end).max(filled);
         }
     }
 
@@ -809,10 +813,12 @@ impl Layout<'_> {
             paragraph_bidi: _,
             table_number: _,
             table_prev_style: _,
+            pre_wrap_column_end: _,
             cell_place: _,
             cell_top: _,
             cell_sides: _,
             cell_prev_style: _,
+            cell_start: _,
             cell_floatings: _,
             cell_upward_earlier: _,
             cell_upward_found: _,
@@ -878,6 +884,8 @@ impl Layout<'_> {
             // Open gap: a trial's numbered lines on a page that a page break began move
             // it, with `line_count`.
             break_numbers: _,
+            // Body-wide property fixed at `begin_body`.
+            east_asian_text: _,
         } = self;
         Mark {
             row: self.row_mark(),

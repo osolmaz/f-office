@@ -58,6 +58,7 @@ fn plain_face(metrics: crate::FaceMetrics, size: Length, line_height: LineHeight
         ligatures: false,
         scale: None,
         border: super::face::RunBorder::None,
+        balance_width: crate::text::BalanceWidth::AverageWidth,
         standing: super::Standing::default(),
     }
 }
@@ -1621,6 +1622,97 @@ fn an_older_compatibility_mode_keeps_the_letters_apart() {
         let ids: Vec<u32> = glyphs.iter().map(|g| g.id).collect();
         assert_eq!(ids, [102, 105, 120]);
     }
+}
+
+#[test]
+fn applies_opentype_figure_forms_and_switches_stepping_when_enabled() {
+    use crate::FaceMetrics;
+    use f_office_fonts::{FontId, NumberForm, NumberSpacing};
+
+    struct FigureFonts;
+    impl crate::Fonts for FigureFonts {
+        fn face(
+            &self,
+            _: &f_office_fonts::FamilyName,
+            _: bool,
+            _: bool,
+        ) -> Option<crate::ChosenFace> {
+            Some(crate::ChosenFace {
+                font: FontId::from_index(0),
+                metrics: FaceMetrics {
+                    units_per_em: 1000,
+                    ..FaceMetrics::default()
+                },
+                synthetic_bold: false,
+                synthetic_italic: false,
+                stands_in: false,
+            })
+        }
+        fn glyph(&self, _: FontId, ch: char) -> Option<u32> {
+            Some(u32::from(ch))
+        }
+        fn advance(&self, _: FontId, glyph: u32) -> Option<u16> {
+            Some(if glyph == 500 { 340 } else { 500 })
+        }
+        fn figure_glyph(
+            &self,
+            _: FontId,
+            glyph: u32,
+            spacing: NumberSpacing,
+            _: NumberForm,
+        ) -> Option<u32> {
+            (spacing == NumberSpacing::Proportional && glyph == u32::from('1')).then_some(500)
+        }
+    }
+
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let base_props = RunProps {
+        font_ascii: Some(crate::props::FontRef::Name("Any".into())),
+        num_spacing: Some(NumberSpacing::Proportional),
+        ..RunProps::default()
+    };
+
+    // Enabled (e.g. mode 15 default or enableOpenTypeFeatures="1"): substitutes '1' -> 500,
+    // updates advance to 340/1000 em, and marks face for OpenType stepping.
+    let mut on = super::Shaper::new(
+        &FigureFonts,
+        &theme,
+        &table,
+        &super::ShaperSettings {
+            open_type_figures: crate::styles::OpenTypeFigures::On,
+            ..super::ShaperSettings::base()
+        },
+    );
+    let mut glyphs = Vec::new();
+    on.measure(&base_props, "12", &mut glyphs);
+    assert_eq!(
+        glyphs.iter().map(|g| g.id).collect::<Vec<_>>(),
+        [500, u32::from('2')]
+    );
+    assert!(glyphs[0].advance < glyphs[1].advance);
+    assert!(on.faces().get(glyphs[0].face).unwrap().ligatures);
+
+    // Disabled (e.g. enableOpenTypeFeatures="0" or mode 14 without it): no substitution and no
+    // OpenType stepping flag.
+    let mut off = super::Shaper::new(
+        &FigureFonts,
+        &theme,
+        &table,
+        &super::ShaperSettings {
+            open_type_figures: crate::styles::OpenTypeFigures::Off,
+            ..super::ShaperSettings::base()
+        },
+    );
+    let mut off_glyphs = Vec::new();
+    off.measure(&base_props, "12", &mut off_glyphs);
+    assert_eq!(
+        off_glyphs.iter().map(|g| g.id).collect::<Vec<_>>(),
+        [u32::from('1'), u32::from('2')]
+    );
+    assert!(!off.faces().get(off_glyphs[0].face).unwrap().ligatures);
 }
 
 #[test]
@@ -5207,6 +5299,7 @@ fn east_asian_stand_in_rounds_line_room_whole_line_and_bold_unit_on_target_em_gr
         },
         scale: None,
         border: super::RunBorder::default(),
+        balance_width: crate::text::BalanceWidth::AverageWidth,
     };
 
     for (target_em, ascent, descent, scale) in [

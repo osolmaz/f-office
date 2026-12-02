@@ -115,14 +115,37 @@ const REGION_HEADER: usize = 32;
 /// The size of one rectangle of a region (`RectL`).
 const RECTANGLE: usize = 16;
 
+/// Which span of reference-device pixels of an EMF header's `rclFrame` fills the picture's box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameSpan {
+    /// The frame's span alone (`right - left`, `bottom - top` in device pixels).
+    #[default]
+    Frame,
+    /// The frame's span plus one device pixel on both axes when the file holds plain GDI records
+    /// without text, palette creation/realization, or an `EMF+` dual comment; otherwise the
+    /// frame's span alone.
+    InclusivePlain,
+}
+
 /// Plays an EMF file into `frame` and returns what it draws, in order, with the warnings of
 /// what it left out. A file without an EMF header gives `None`. Which records are left out
 /// depends on the file only, not on the frame.
 #[must_use]
 pub fn play(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
+    play_with_span(file, frame, FrameSpan::Frame)
+}
+
+/// Plays an EMF file into `frame` using `span` to map its header's `rclFrame` into `frame`,
+/// returning what it draws with the warnings of what it left out.
+#[must_use]
+pub fn play_with_span(file: &[u8], frame: Frame, span: FrameSpan) -> Option<Warned<Vec<Drawing>>> {
     let mut list = records(file);
     let first = list.next()?;
-    let header = header(&first)?;
+    let mut header = header(&first)?;
+    if span == FrameSpan::InclusivePlain && is_plain_gdi(file) {
+        header.frame.right += 1.0;
+        header.frame.bottom += 1.0;
+    }
     let mut player = Player::new(header, frame, Mapping::default());
     // A device without a size in millimeters counts one pixel to a millimeter.
     let millimeters = first.size(80)?;
@@ -135,6 +158,25 @@ pub fn play(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
         player.play(record.record_type, decoded);
     }
     Some(player.finish(ended))
+}
+
+/// Whether `file` holds only plain GDI records without text, palette creation or realization, or
+/// an `EMF+` dual stream comment (`EMR_COMMENT` starting with `"EMF+"`).
+fn is_plain_gdi(file: &[u8]) -> bool {
+    for record in records(file).skip(1) {
+        match record.kind() {
+            codes::EMR_EXTTEXTOUTA
+            | codes::EMR_EXTTEXTOUTW
+            | codes::EMR_POLYTEXTOUTA
+            | codes::EMR_POLYTEXTOUTW
+            | codes::EMR_SMALLTEXTOUT
+            | codes::EMR_CREATEPALETTE
+            | codes::EMR_REALIZEPALETTE => return false,
+            codes::EMR_COMMENT if record.bytes.get(12..16) == Some(b"EMF+") => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// The display list units of a hundredth of a millimeter, the unit of an EMF header's frame.

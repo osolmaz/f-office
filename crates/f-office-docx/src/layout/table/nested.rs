@@ -66,15 +66,7 @@ impl Layout<'_> {
             self.move_to(top + height);
             return;
         }
-        // The row above, now the last of its part, draws the bottom border of its outer edge.
-        if let Some(above) = index
-            .checked_sub(1)
-            .filter(|_| shape.grid.spacing().is_none())
-        {
-            for slot in shape.slots(above) {
-                self.bottom_line(slot, top);
-            }
-        }
+        let foot = self.carried_part_foot(shape, index, top);
         // On a target that aligns a merged cell in its part on the page, the content of a
         // region that stays on this part takes its alignment in the region's rows here.
         if let Some(open) = decisions::page_part_merges(&self.context.quirks, &merges.open) {
@@ -84,6 +76,7 @@ impl Layout<'_> {
             }
         }
         self.end_turned_regions(shape, merges, top);
+        self.move_to(foot);
         self.end_part(holder, self.output.placed.len());
         // The part after it fills page items of its own: each region that goes on resets its
         // bounds to this part's top (so its closing row measures from this part rather than the
@@ -96,6 +89,27 @@ impl Layout<'_> {
             open.items = start..start;
         }
         self.carried_row(shape, index, merges, holder);
+    }
+
+    /// Draws the line below the row before row `index`, now the last of its part of the cell, at
+    /// `top`, the bottom border of its outer edge, and gives the end of the cell's part: `top`,
+    /// or below that line where the target closes the part as a page's foot.
+    fn carried_part_foot(&mut self, shape: &Shape, index: usize, top: Length) -> Length {
+        let Some(above) = index
+            .checked_sub(1)
+            .filter(|_| shape.grid.spacing().is_none())
+        else {
+            return top;
+        };
+        let room = shape.foot_border(above);
+        if let Some(room) = decisions::nested_part_foot(&self.context.quirks, room) {
+            self.page_foot_line(shape, above, top);
+            return top + room;
+        }
+        for slot in shape.slots(above) {
+            self.bottom_line(slot, top);
+        }
+        top
     }
 
     /// Splits row `index` of a table in a cell between the part of the cell that is being
@@ -120,6 +134,7 @@ impl Layout<'_> {
             top_inset: holder_limits.top_inset.map(|i| i + border),
             bottom_inset: holder_limits.bottom_inset + below,
             base_step: holder_limits.base_step,
+            wrap_tops: holder_limits.wrap_tops,
         };
         let mut carried = Vec::new();
         let mut cells = Vec::new();
@@ -136,7 +151,10 @@ impl Layout<'_> {
         }
         let min_end = (top + Self::minimum(shape, index)).min(row_limits.limit);
         let end = self.first_part(slots, &cells, (top, min_end));
-        self.move_to(end);
+        // On a target that ends the cell's part below the line that closes the row's part,
+        // each part of the cell ends below the row's bottom line.
+        let foot = decisions::nested_part_foot(&self.context.quirks, below).unwrap_or(Length::ZERO);
+        self.move_to(end + foot);
         let mut bounds = self.order_records(records, &cells, &spans).into_iter();
         self.end_part(holder, bounds.next().unwrap_or(records));
         let mut top = self.y;
@@ -147,7 +165,7 @@ impl Layout<'_> {
             for slot in slots {
                 self.cell_borders(slot, (RowTop::without_rest(top), end), true);
             }
-            self.move_to(end);
+            self.move_to(end + foot);
             self.end_part(holder, bounds.next().unwrap_or(records));
             top = self.y;
             end = self.later_part_of(&mut cells, part, top);

@@ -75,6 +75,7 @@ fn face() -> Face {
         ligatures: false,
         scale: None,
         border: crate::text::RunBorder::None,
+        balance_width: crate::text::BalanceWidth::AverageWidth,
         standing: crate::text::Standing::default(),
     }
 }

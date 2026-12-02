@@ -17,8 +17,13 @@ use crate::grid::{Device, LineRounding, Rounding, in_fixed_points};
 use crate::lines::{EndSpaceFit, LeadingBreaks, LineBreaking, Piece};
 use crate::mode::ModeRules;
 use crate::params;
-use crate::props::{Anchor, Border, HtmlAutoSpacing, Kashidas, LineSpacing, ParaProps, RunProps};
+use crate::props::{
+    Anchor, Border, CellShading, Color, HtmlAutoSpacing, Kashidas, LineSpacing, ParaProps,
+    RunProps, WHITE,
+};
+use crate::quirks::CellShadingOverride;
 use crate::quirks::GridSingleLine;
+use crate::quirks::NestedPartFoot;
 use crate::quirks::PropertyDateZone;
 use crate::quirks::StoryMarginArea;
 
@@ -30,16 +35,16 @@ use crate::quirks::OverfullLineSide;
 use crate::quirks::{
     AlignedTabOverrun, AlignmentWithNotes, AutofitGrid, AutomaticHyphenation, BookmarkText,
     BorderDashes, BorderWidthUnit, CarriedMergeMove, CellBreak, CellClip, CellDrawingBounds,
-    CellEndListSpace, CellFillRows, CellFillSides, CellFrames, CellTextRoom, CellTopBand,
-    CenteredLine, CenteredMultiple, ChartAxisOrder, ChartAxisRoom, ChartDataLabels,
+    CellEndListSpace, CellFillRows, CellFillSides, CellFrames, CellLineFills, CellTextRoom,
+    CellTopBand, CenteredLine, CenteredMultiple, ChartAxisOrder, ChartAxisRoom, ChartDataLabels,
     ChartDisplayUnits, ChartLabelWrap, ChartLineClip, ChartSliceOutline, ChartUnitLabel,
     CheckBoxSide, ColumnEdgeHalves, ComputedFieldDecorations, ComputedFieldFormat, ControlObjects,
-    EastAsianUnderline, EdgeShares, ExactRowMargin, FaceRoomSpacing, FixedAutoSpacing,
-    FloatingTableBreaks, FloatingTableLeft, FloatingTableTop, GrownDelimiters, HyperlinkObjects,
-    LabelAloneRise, LaterPartWidows, LeaderEnds, LeaderSteps, LeadingPageBreak, LeftStopPastEnd,
-    ListLabelDescent, MarkFace, MergedCellFill, MergedCellLines, MergedTopRoom, MetafileTopAscent,
-    MixedRunNumbers, NestedRowMinimum, NoBreakSpaceShare, NoteReferenceBreak, ObjectAscent,
-    ObjectLineMultiple, PageBorderCorners, PageBorderGaps, PagePartJunctions,
+    EastAsianUnderline, EdgeShares, EmfFrameSpan, ExactRowMargin, FaceRoomSpacing,
+    FixedAutoSpacing, FloatingTableBreaks, FloatingTableLeft, FloatingTableTop, GrownDelimiters,
+    HyperlinkObjects, LabelAloneRise, LaterPartWidows, LeaderEnds, LeaderSteps, LeadingPageBreak,
+    LeftStopPastEnd, ListLabelDescent, MarkFace, MergedCellFill, MergedCellLines, MergedTopRoom,
+    MetafileTopAscent, MixedRunNumbers, NestedRowMinimum, NoBreakSpaceShare, NoteReferenceBreak,
+    ObjectAscent, ObjectLineMultiple, PageBorderCorners, PageBorderGaps, PagePartJunctions,
     ParagraphBorderDashes, ParagraphPartFrames, PictureLinePlace, PictureShadows, Quirks,
     RaisedRunSpacing, RemovedTextObjects, RowBelowHeaders, RowEndBorders, RowLineRoom, ScaledSteps,
     ShapeShadows, SoftBreakLine, SpacedColumns, SpacedTableBreaks, SplitMergeAlign, SplitRowFills,
@@ -55,8 +60,8 @@ use crate::quirks::{
     MultipleTopBorder, PageBreakBeforeSpace, PageBreakEnd, PolygonPlace, PolygonWrap, RestartSide,
     RightToLeftEdge, RightToLeftEndSpace, RightToLeftSectionColumns, SeenKashidas,
     SeparatorSpaceAfter, SmartArtLowSpacing, StepEnd, StyleRefNoBreakSpace, StyleRefTrailingSpaces,
-    TextBoxClip, TextBoxColumns, TurnedAcrossDots, UnsetCellMargins, VmlBoxOutline, WidowForecast,
-    WordPerfectJustification,
+    TableJoints, TextBoxClip, TextBoxColumns, TurnedAcrossDots, UnsetCellMargins, VmlBoxOutline,
+    WideGrid, WidowForecast, WordPerfectJustification,
 };
 use crate::reader::settings::PlotRules;
 use crate::styles::{Justification, Settings, SoftBreakLines};
@@ -908,6 +913,17 @@ impl TableRules {
         }
     }
 
+    /// The column widths that `fitted` gives a table of automatic layout whose saved grid is
+    /// wider than its room, each column at its least width and a share of the rest
+    /// (`WideGrid::LeastAndRest`). `None` where the table keeps its saved grid.
+    pub(in crate::layout) fn wide_grid<T>(self, fitted: impl FnOnce() -> Option<T>) -> Option<T> {
+        match self.0.wide_grid {
+            WideGrid::Saved => None,
+            // quirk: WideGrid::LeastAndRest (src/quirks.rs)
+            WideGrid::LeastAndRest => fitted(),
+        }
+    }
+
     /// A table's first cell `cell`, with cell spacing (`spaced`) or without, where an explicit
     /// indent fixes the start of that cell's text: with spacing under
     /// `TableIndent::SpacedTextStart` only. `None` where the indent fixes the grid instead.
@@ -962,6 +978,27 @@ impl TableRules {
             MergedCellFill::EachRow => None,
             // quirk: MergedCellFill::FirstCell (src/quirks.rs)
             MergedCellFill::FirstCell => Some(first()),
+        }
+    }
+
+    /// The fill of a cell whose own shading is `own` and to which its table style gives the
+    /// fill `style`: the cell's own fill; else the style's, where only a fill of the cell's own
+    /// replaces it (`CellShadingOverride::FillOnly`); else none, or white under a foreground of
+    /// the shading's own, as the cell's shading without a fill gives
+    /// (`CellShadingOverride::AnyShading`).
+    pub(in crate::layout) fn cell_fill(
+        self,
+        own: Option<CellShading>,
+        style: Option<Color>,
+    ) -> Option<Color> {
+        match (own, self.0.cell_shading_override) {
+            (Some(CellShading::Fill(fill)), _) => Some(fill),
+            (None, _) | (Some(_), CellShadingOverride::FillOnly) => style,
+            // quirk: CellShadingOverride::AnyShading (src/quirks.rs)
+            (Some(CellShading::NoFill), CellShadingOverride::AnyShading) => None,
+            (Some(CellShading::AutomaticFill), CellShadingOverride::AnyShading) => {
+                Some(Color::Rgb(WHITE))
+            }
         }
     }
 
@@ -1049,6 +1086,20 @@ pub(in crate::layout) fn fill_inside_lines<T>(
     }
 }
 
+/// The second fills of a filled cell, one over each of its text lines, which `lines` gives,
+/// where the target fills the cell again over each line after its own fill
+/// (`CellLineFills::EachLine`). None where it fills the cell once.
+pub(in crate::layout) fn cell_line_fills<T>(
+    quirks: &Quirks,
+    lines: impl FnOnce() -> Vec<T>,
+) -> Vec<T> {
+    match quirks.cell_line_fills {
+        CellLineFills::CellOnly => Vec::new(),
+        // quirk: CellLineFills::EachLine (src/quirks.rs)
+        CellLineFills::EachLine => lines(),
+    }
+}
+
 /// A cell fill's top or bottom at `place`: moved to the nearest device dot by `snap` where the
 /// target puts it there (`CellFillRows::WholeDots`), else the place itself.
 pub(in crate::layout) fn fill_row_edge(
@@ -1120,6 +1171,18 @@ pub(in crate::layout) fn whole_nested_rows<T>(
         NestedRowMinimum::Splits => None,
         // quirk: NestedRowMinimum::MovesWhole (src/quirks.rs)
         NestedRowMinimum::MovesWhole => Some(fits()),
+    }
+}
+
+/// How far below the top of the line that closes a part of a table in a cell, whose room is
+/// `room`, the cell's part that a page ends there ends: that room, where the line is drawn as at
+/// the foot of a page of the body (`NestedPartFoot::BelowLine`). `None` where the cell's part
+/// ends at the top of the bottom lines of the inner table's last row on the page.
+pub(in crate::layout) fn nested_part_foot(quirks: &Quirks, room: Length) -> Option<Length> {
+    match quirks.nested_part_foot {
+        NestedPartFoot::OnLine => None,
+        // quirk: NestedPartFoot::BelowLine (src/quirks.rs)
+        NestedPartFoot::BelowLine => Some(room),
     }
 }
 
@@ -1373,6 +1436,31 @@ pub(in crate::layout) fn picture_line<T>(
         // quirk: PictureLinePlace::Outside (src/quirks.rs)
         PictureLinePlace::Outside => line(),
     }
+}
+
+/// Plays an EMF picture into `frame` using the target's `EmfFrameSpan` rule: under
+/// `EmfFrameSpan::InclusivePlainDrawingMl`, DrawingML EMF pictures holding plain GDI records
+/// without text, palette creation or realization, or an `EMF+` dual comment map `rclFrame`
+/// plus one reference-device pixel on both axes; VML pictures and all other EMF pictures use
+/// the header frame's span alone.
+pub(in crate::layout) fn play_emf(
+    quirks: &Quirks,
+    from_vml: bool,
+    bytes: &[u8],
+    frame: f_office_emf::Frame,
+) -> Option<f_office_emf::Warned<Vec<f_office_emf::Drawing>>> {
+    let span = match quirks.emf_frame_span {
+        EmfFrameSpan::Frame => f_office_emf::FrameSpan::Frame,
+        // quirk: EmfFrameSpan::InclusivePlainDrawingMl (src/quirks.rs)
+        EmfFrameSpan::InclusivePlainDrawingMl => {
+            if from_vml {
+                f_office_emf::FrameSpan::Frame
+            } else {
+                f_office_emf::FrameSpan::InclusivePlain
+            }
+        }
+    };
+    f_office_emf::play_with_span(bytes, frame, span)
 }
 
 /// The distance from the reference point of a line of metafile text aligned at its top down to
@@ -1831,7 +1919,7 @@ pub(in crate::layout) fn box_last_line_drop(
                 line.area == super::LineArea::OutsideTables
                     && line.spacing == LineSpacing::SINGLE
                     && line.before == Length::ZERO
-                    && !line.spaced
+                    && line.after == Length::ZERO
             };
             if !lines.iter().all(single_spaced) || room < Length::ZERO {
                 return Length::ZERO;
@@ -1997,6 +2085,79 @@ pub(in crate::layout) fn east_asian_auto_space(
                 extra: width,
             }
         }
+    }
+}
+
+/// The extra right indent added by `w:adjustRightInd` to a top-level body paragraph under
+/// `w:docGrid w:type="linesAndChars"` (`CharGridRightIndent::SnapColumn`), or `None` when the target
+/// leaves the written right indent unchanged (`CharGridRightIndent::Kept`).
+pub(in crate::layout) fn grid_right_indent(
+    quirks: &Quirks,
+    mode_rules: ModeRules,
+    column: Length,
+    grid_step: Length,
+) -> Option<Length> {
+    match quirks.char_grid_right_indent {
+        crate::quirks::CharGridRightIndent::Kept => None,
+        // quirk: CharGridRightIndent::SnapColumn (src/quirks.rs)
+        crate::quirks::CharGridRightIndent::SnapColumn => Some(
+            if mode_rules.adjusts_grid_right_indent()
+                && column > Length::ZERO
+                && grid_step > Length::ZERO
+            {
+                let twips = (column.units() % grid_step.units()) / Length::UNITS_PER_TWIP;
+                Length::from_units(twips * Length::UNITS_PER_TWIP)
+            } else {
+                Length::ZERO
+            },
+        ),
+    }
+}
+
+/// Which spaces of a paragraph `w:balanceSingleByteDoubleByteWidth` balances when
+/// `w:wordWrap w:val="0"` is not already balancing every plain space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layout) enum SpaceBalance {
+    /// Do not balance spaces.
+    None,
+    /// Balance consecutive, leading, after-break/tab, and East-Asian-adjacent spaces, using
+    /// average-width fallback for non-East-Asian runs.
+    ConsecutiveAndLeading,
+    /// Balance only spaces beside East Asian characters (when `w:useFELayout` is also set).
+    BesideEastAsian,
+}
+
+/// Chooses how [`super::measure`] balances spaces from `quirks`, `full_width_spacing`, the
+/// document default East Asian slot (`default_kind`, `has_default_ea_font`), whether the body
+/// holds East Asian text (`has_east_asian_text`), and whether `w:useFELayout` is also set
+/// (`fe_layout_balances`).
+pub(in crate::layout) fn space_balance(
+    quirks: &Quirks,
+    full_width_spacing: crate::styles::FullWidthSpacing,
+    default_kind: crate::text::EastAsianDefault,
+    has_default_ea_font: bool,
+    has_east_asian_text: bool,
+    fe_layout_balances: bool,
+) -> SpaceBalance {
+    let fallback = if fe_layout_balances {
+        SpaceBalance::BesideEastAsian
+    } else {
+        SpaceBalance::None
+    };
+    // quirk: EastAsianAutoSpace (src/quirks.rs)
+    if quirks.east_asian_auto_space != crate::quirks::EastAsianAutoSpace::AverageWidthHalf
+        || full_width_spacing != crate::styles::FullWidthSpacing::Twice
+    {
+        return fallback;
+    }
+    match default_kind {
+        crate::text::EastAsianDefault::ThemeSlot => SpaceBalance::ConsecutiveAndLeading,
+        crate::text::EastAsianDefault::LiteralEastAsian if has_east_asian_text => {
+            SpaceBalance::ConsecutiveAndLeading
+        }
+        crate::text::EastAsianDefault::LiteralEastAsian => SpaceBalance::None,
+        crate::text::EastAsianDefault::None if has_default_ea_font => SpaceBalance::None,
+        crate::text::EastAsianDefault::None => fallback,
     }
 }
 
@@ -2229,6 +2390,13 @@ pub(in crate::layout) fn box_after_leading_break(quirks: &Quirks) -> bool {
 pub(in crate::layout) fn nested_box_corners(quirks: &Quirks) -> bool {
     // quirk: BoxCorners::Nested (src/quirks.rs)
     quirks.box_corners == BoxCorners::Nested
+}
+
+/// Whether the lines of a table's sides nest or meet with one side over at a joint where a side
+/// has more than one line (`TableJoints::Nested`); else each line runs through the joint.
+pub(in crate::layout) fn nested_table_joints(quirks: &Quirks) -> bool {
+    // quirk: TableJoints::Nested (src/quirks.rs)
+    quirks.table_joints == TableJoints::Nested
 }
 
 /// The blocks `blocks` of a section whose hidden continuous section end keeps its spaces

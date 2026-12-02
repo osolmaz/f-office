@@ -493,7 +493,7 @@ impl Player {
             if let Some(pat) = pattern.as_deref() {
                 commands.extend(stroke::dashed_line(&points, half, pat, self.dc.pen.cap)?);
             } else {
-                commands.extend(stroke::line(&points, half)?);
+                commands.extend(stroke::line(&points, half, self.dc.pen.cap, figure.closed)?);
             }
         }
         Some(path_item(commands, color, FillRule::NonZero))

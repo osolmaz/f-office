@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::num::NonZeroUsize;
 
-use f_office_units::Length;
+use f_office_units::{Length, div_round_i128};
 
 use super::borders::SideLines;
 use super::{Gaps, MergeAbove, Sides, Slot, Span, TopPart, band, heavier, line_room, width};
@@ -173,30 +173,45 @@ pub(super) fn cells_disagree(table: &Table) -> bool {
         && cell_widths(table, table.grid.len()).is_some_and(|cells| cells != table.grid)
 }
 
+/// The share `part / whole` of `length`, to the nearest unit of the display list. `None` when
+/// `whole` is not above zero or the share does not fit.
+fn share(length: Length, part: Length, whole: Length) -> Option<Length> {
+    if whole <= Length::ZERO {
+        return None;
+    }
+    let units = div_round_i128(
+        i128::from(length.units()) * i128::from(part.units()),
+        i128::from(whole.units()),
+    );
+    i64::try_from(units).ok().map(Length::from_units)
+}
+
 /// The widths that the cells of `table` give its `columns` grid columns: for each, the widest
 /// width in twips of a cell of one column that starts there in any row. `None` when a column has
 /// no such cell.
 fn cell_widths(table: &Table, columns: usize) -> Option<Vec<Length>> {
     (0..columns)
-        .map(|column| {
-            table
-                .rows
-                .iter()
-                .filter_map(|row| {
-                    let mut start = row.grid_before;
-                    row.cells.iter().find_map(|cell| {
-                        let here = start;
-                        start += cell.span.get();
-                        cell.width.and_then(PreferredWidth::length).filter(|width| {
-                            here == column
-                                && cell.span == NonZeroUsize::MIN
-                                && *width > Length::ZERO
-                        })
-                    })
-                })
-                .max()
-        })
+        .map(|column| widest_cell_width(table, column))
         .collect()
+}
+
+/// The widest width in twips above zero of a cell of one column of `table` that starts at the
+/// grid column `column`, in any row, or none.
+fn widest_cell_width(table: &Table, column: usize) -> Option<Length> {
+    table
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let mut start = row.grid_before;
+            row.cells.iter().find_map(|cell| {
+                let here = start;
+                start += cell.span.get();
+                cell.width.and_then(PreferredWidth::length).filter(|width| {
+                    here == column && cell.span == NonZeroUsize::MIN && *width > Length::ZERO
+                })
+            })
+        })
+        .max()
 }
 
 impl<'t> Shape<'t> {
@@ -387,6 +402,7 @@ impl<'t> TableGrid<'t> {
         let widths = grid.column_widths(column.width, rules);
         let widths = table_rules
             .fitting_cells(|| grid.fitting_cells(&widths, column, rules, least))
+            .or_else(|| table_rules.wide_grid(|| grid.wide_grid(&widths, column, rules, least)))
             .unwrap_or(widths);
         grid.place_in(
             column,
@@ -517,12 +533,7 @@ impl<'t> TableGrid<'t> {
         rules: ModeRules,
         least: &[Vec<Length>],
     ) -> Option<Vec<Length>> {
-        let fixed = self.props.layout == Some(crate::table::TableLayout::Fixed);
-        let preferred = self
-            .props
-            .width
-            .is_some_and(|width| width != PreferredWidth::Length(Length::ZERO));
-        if fixed || preferred || column.cell.is_some() || self.spacing().is_some() {
+        if !self.fits_to_content(column) {
             return None;
         }
         let cells = cell_widths(self.table, grid.len())?;
@@ -532,15 +543,116 @@ impl<'t> TableGrid<'t> {
         if !self.cells_hold_their_content(&cells, least) {
             return None;
         }
+        let room = self.room_from_start(column, rules)?;
+        (cells.iter().copied().sum::<Length>() <= room).then_some(cells)
+    }
+
+    /// Whether the table fits its columns to their content from its cells: a table of automatic
+    /// layout at the top level of `column`, without cell spacing and without a preferred width
+    /// in twips above zero or in percent.
+    fn fits_to_content(&self, column: &Column) -> bool {
+        let fixed = self.props.layout == Some(crate::table::TableLayout::Fixed);
+        let preferred = self
+            .props
+            .width
+            .is_some_and(|width| width != PreferredWidth::Length(Length::ZERO));
+        !(fixed || preferred || column.cell.is_some() || self.spacing().is_some())
+    }
+
+    /// The room of the columns of a table that fits them to their content, from the table's
+    /// start to the right edge of `column`: from mode 15 (`rules`) less half the last cell's
+    /// right line, and before mode 15 with the last cell's right margin added. The start is the
+    /// indent of a table aligned to the start, with the shift of its first cell.
+    fn room_from_start(&self, column: &Column, rules: ModeRules) -> Option<Length> {
         let slots = self.build_slots(0, PageEdges::default());
         let (first, end) = (slots.first()?, slots.last()?);
         let (_, right) = outer_room_edges(first, end, rules);
-        let indent = match self.props.alignment {
+        Some(column.width + right - self.start_indent() - self.indent_shift(rules))
+    }
+
+    /// The indent of a table aligned to the start, else zero.
+    fn start_indent(&self) -> Length {
+        match self.props.alignment {
             Some(TableAlignment::Start) | None => self.props.indent.unwrap_or(Length::ZERO),
             Some(TableAlignment::Center | TableAlignment::End) => Length::ZERO,
-        };
-        let room = column.width + right - indent - self.indent_shift(rules);
-        (cells.iter().copied().sum::<Length>() <= room).then_some(cells)
+        }
+    }
+
+    /// The widths of the columns of a table that fits them to its content and does not float,
+    /// whose saved grid `grid` is wider than its room ([`Self::room_from_start`]): each column
+    /// keeps its least width, and the columns share the rest of the room in proportion to their
+    /// asked width less their least width. A column's least width is the widest least width in
+    /// `least` (by row and cell) of a cell of one column that starts there, with the cell's
+    /// left and right margins; it asks for the widest width in twips of such a cell, else its
+    /// saved width, and at least its least width. The asked widths themselves where they fit the
+    /// room. `None` when `least` is empty, when the grid fits the room or the text column from
+    /// the table's start (a grid that the target fitted stays within that column whatever the
+    /// table's lines, even where the room, less the lines and the shift of a right-to-left table,
+    /// is a little narrower), or when the least widths do not fit the room.
+    fn wide_grid(
+        &self,
+        grid: &[Length],
+        column: &Column,
+        rules: ModeRules,
+        least: &[Vec<Length>],
+    ) -> Option<Vec<Length>> {
+        if least.is_empty() || self.props.placement.is_some() || !self.fits_to_content(column) {
+            return None;
+        }
+        let room = self.room_from_start(column, rules)?;
+        if grid.iter().copied().sum::<Length>() <= room.max(column.width - self.start_indent()) {
+            return None;
+        }
+        let least: Vec<Length> = (0..grid.len())
+            .map(|index| self.column_least_width(index, least))
+            .collect();
+        let asked: Vec<Length> = grid
+            .iter()
+            .zip(&least)
+            .enumerate()
+            .map(|(index, (saved, least))| {
+                widest_cell_width(self.table, index)
+                    .unwrap_or(*saved)
+                    .max(*least)
+            })
+            .collect();
+        let least_total: Length = least.iter().copied().sum();
+        let asked_total: Length = asked.iter().copied().sum();
+        if least_total > room {
+            return None;
+        }
+        if asked_total <= room {
+            return Some(asked);
+        }
+        let (rest, over) = (room - least_total, asked_total - least_total);
+        asked
+            .iter()
+            .zip(&least)
+            .map(|(asked, least)| Some(*least + share(*asked - *least, rest, over)?))
+            .collect()
+    }
+
+    /// The least width of the grid column `column`: the widest least width in `least` (by row
+    /// and cell) of a cell of one column that starts there, with the cell's own left and right
+    /// margins.
+    fn column_least_width(&self, column: usize, least: &[Vec<Length>]) -> Length {
+        let mut widest = Length::ZERO;
+        for (index, row) in self.table.rows.iter().enumerate() {
+            let mut start = row.grid_before;
+            for (cell_index, cell) in row.cells.iter().enumerate() {
+                if start == column && cell.span == NonZeroUsize::MIN {
+                    let content = least
+                        .get(index)
+                        .and_then(|cells| cells.get(cell_index))
+                        .copied()
+                        .unwrap_or(Length::ZERO);
+                    let margins = self.own_margins(index, cell);
+                    widest = widest.max(content + margins.left + margins.right);
+                }
+                start += cell.span.get();
+            }
+        }
+        widest
     }
 
     /// Whether each cell holds its content's least width in `least` (by row and cell) with its
@@ -1268,8 +1380,9 @@ impl<'t> TableGrid<'t> {
 
     /// The cell of a row that covers a grid column.
     /// The shading that a cell's fill draws: its own, else the one that its table style gives
-    /// it. A cell that goes on with a merged cell draws its first cell's instead, on a target
-    /// whose merged cells take their first cell's fill over all their rows.
+    /// it, as the target's [`TableRules::cell_fill`] chooses between them. A cell that goes on
+    /// with a merged cell draws its first cell's instead, on a target whose merged cells take
+    /// their first cell's fill over all their rows.
     fn fill_shading(
         &self,
         row: usize,
@@ -1279,15 +1392,13 @@ impl<'t> TableGrid<'t> {
     ) -> Option<Color> {
         let first_fill = || {
             let (start, first) = self.region_start(row, span);
-            first
-                .cell
-                .shading
-                .or_else(|| self.region_style(start, first).shading)
+            let style = self.region_style(start, first).shading;
+            self.table_rules.cell_fill(first.cell.shading, style)
         };
         merged_above
             .then(|| self.table_rules.first_cell_fill(first_fill))
             .flatten()
-            .unwrap_or_else(|| span.cell.shading.or(style.shading))
+            .unwrap_or_else(|| self.table_rules.cell_fill(span.cell.shading, style.shading))
     }
 
     /// The row and the cell that start the merged cell that the cell `span` of `row` goes on

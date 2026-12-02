@@ -21,7 +21,7 @@ const LINE: [i64; 4] = [1000, 2000, 30_000, 100];
 fn draw(layout: &mut Layout<'_>) {
     let [x, y, width, height] = LINE.map(Length::from_units);
     let at = f_office_paint::Point { x, y };
-    layout.push_line(border(), super::line_rect(border(), at, width, height));
+    layout.push_line((border(), 0), super::line_rect(border(), at, width, height));
 }
 
 /// The item of the line at [`LINE`].
@@ -186,6 +186,7 @@ fn the_squares_near_a_line_hold_every_square_on_it() {
         },
         color: Rgb::default(),
         count: 1,
+        sides: (None, None),
     };
     let squares = [
         square(0, 0, 4),
@@ -252,6 +253,7 @@ fn drawn(left: i64, right: i64, direction: Direction) -> super::DrawnLine {
         edges,
         color: border().color.drawn(),
         dash,
+        side: None,
     }
 }
 

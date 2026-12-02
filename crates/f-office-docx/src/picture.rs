@@ -7,7 +7,8 @@ use f_office_drawingml::Feature;
 use f_office_drawingml::color::percentage;
 use f_office_drawingml::effect::{Glow, OuterShadow, Reflection, picture_effects};
 use f_office_drawingml::shape::{
-    Geometry, PictureLine, picture_clip_path, picture_properties, turned_clockwise,
+    Geometry, GroupFill, PictureLine, ShapeLook, picture_clip_path, picture_properties,
+    turned_clockwise,
 };
 use f_office_paint::{
     Clip, FillRule, Image, ImageColor, ImageFormat, ImageItem, Item, Opacity, PathCommand, Point,
@@ -53,9 +54,6 @@ pub struct Picture {
     /// How the picture is turned about the centre of its frame: flipped (`flipH`, `flipV`)
     /// and then rotated clockwise by whole quarter turns (`rot`), or `None` when it is upright.
     pub turn: Option<Turn>,
-    /// Whether the picture is a VML one in its text line, which stands lower on a line of
-    /// multiple spacing that holds no text.
-    pub drops: bool,
     /// The line around the picture (`a:ln` of `pic:spPr`) that F-Office can draw.
     pub line: Option<Box<PictureLine>>,
     /// The picture's own outer shadow (`a:outerShdw` of `pic:spPr`) that a layout can draw.
@@ -79,6 +77,9 @@ pub struct Picture {
     /// Whether this picture comes from legacy VML markup (`w:pict` / `w:object`), whose metafile
     /// forms (`Emf` / `Wmf`) are shifted by half a 600-DPI dot (`+0.06 pt`) on Word for Windows.
     pub(crate) from_vml: bool,
+    /// The shape fill (`a:solidFill`, `a:gradFill`, or inherited `a:grpFill`) on `pic:spPr` drawn
+    /// behind the picture image.
+    pub(crate) fill: Option<Box<ShapeLook>>,
 }
 
 /// The outer shadow of a picture, with the part that holds the picture, which a layout that
@@ -233,6 +234,16 @@ impl Picture {
         pic: NodeId,
         frame: Edges<Length>,
     ) -> Option<Self> {
+        Self::from_pic_in_group(reader, pic, frame, None)
+    }
+
+    /// Reads a picture (`pic:pic`) inside an optional group with inherited `group_fill`.
+    pub(crate) fn from_pic_in_group(
+        reader: &mut PartReader,
+        pic: NodeId,
+        frame: Edges<Length>,
+        group_fill: Option<GroupFill>,
+    ) -> Option<Self> {
         let doc = reader.doc;
         let fill = doc.child(pic, PIC, "blipFill")?;
         let blip = doc.child(fill, A, "blip")?;
@@ -244,9 +255,26 @@ impl Picture {
         };
         // The picture is drawn in its box in its own colors, with its line and its shadow,
         // without what F-Office does not draw, each with a warning.
-        let look = doc
-            .child(pic, PIC, "spPr")
-            .map_or_default(|props| picture_properties(doc, props, reader.drawing_warnings()));
+        let props = doc.child(pic, PIC, "spPr");
+        let look =
+            props.map_or_default(|props| picture_properties(doc, props, reader.drawing_warnings()));
+        let fill_look = props
+            .filter(|&props| {
+                ["solidFill", "gradFill", "grpFill"]
+                    .iter()
+                    .any(|name| doc.child(props, A, name).is_some())
+            })
+            .map(|props| {
+                let mut ignored = f_office_warnings::Warnings::new();
+                let mut shape = match group_fill {
+                    Some(gf) => {
+                        ShapeLook::read_in_group(doc, (Some(props), None), gf, &mut ignored)
+                    }
+                    None => ShapeLook::read(doc, (Some(props), None), &mut ignored),
+                };
+                shape.geometry = look.geometry.clone();
+                shape
+            });
         let shadow = look.shadow.map(|shadow| {
             Box::new(PictureShadow {
                 shadow,
@@ -289,6 +317,7 @@ impl Picture {
             geometry: look.geometry,
             opacity: opacity(reader, blip),
             color,
+            fill: fill_look.map(Box::new),
             ..Self::new(embed, frame, crop)
         })
     }
@@ -298,6 +327,9 @@ impl Picture {
     pub(crate) fn compose_outer_turn(&mut self, matrix: [[i32; 2]; 2]) {
         if matrix == [[1, 0], [0, 1]] {
             return;
+        }
+        if let Some(fill) = self.fill.take() {
+            self.fill = Some(Box::new(fill.compose_outer(matrix)));
         }
         let identity = Turn {
             xx: Turn::SCALE,
@@ -367,7 +399,6 @@ impl Picture {
             height: frame.height(),
             crop,
             turn: None,
-            drops: false,
             line: None,
             shadow: None,
             soft_edge: None,
@@ -377,6 +408,7 @@ impl Picture {
             scale_steps: None,
             on_device_dots: false,
             from_vml: false,
+            fill: None,
         }
     }
 

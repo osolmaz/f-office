@@ -765,6 +765,50 @@ fn turns_on_standard_ligatures_for_every_value_that_names_them() {
 }
 
 #[test]
+fn reads_number_spacing_and_form_and_default_resets_inherited_value() {
+    use f_office_fonts::{NumberForm, NumberSpacing};
+
+    let read_pair = |xml: &str| {
+        let doc = parse(xml);
+        let p = RunProps::read(&mut PartReader::new(&doc), doc.root().unwrap());
+        (p.num_spacing, p.num_form)
+    };
+    assert_eq!(
+        read_pair(&format!(
+            r#"<w14:numSpacing xmlns:w14="{W14}" w14:val="proportional"/><w14:numForm xmlns:w14="{W14}" w14:val="oldStyle"/>"#
+        )),
+        (
+            Some(NumberSpacing::Proportional),
+            Some(NumberForm::OldStyle)
+        )
+    );
+    assert_eq!(
+        read_pair(&format!(
+            r#"<w14:numSpacing xmlns:w14="{W14}" w14:val="tabular"/><w14:numForm xmlns:w14="{W14}" w14:val="lining"/>"#
+        )),
+        (Some(NumberSpacing::Tabular), Some(NumberForm::Lining))
+    );
+    let mut inherited = RunProps {
+        num_spacing: Some(NumberSpacing::Proportional),
+        num_form: Some(NumberForm::OldStyle),
+        ..RunProps::default()
+    };
+    let reset_spacing = RunProps::read(
+        &mut PartReader::new(&parse(&format!(
+            r#"<w14:numSpacing xmlns:w14="{W14}" w14:val="default"/>"#
+        ))),
+        parse(&format!(
+            r#"<w14:numSpacing xmlns:w14="{W14}" w14:val="default"/>"#
+        ))
+        .root()
+        .unwrap(),
+    );
+    inherited.apply(&reset_spacing);
+    assert_eq!(inherited.num_spacing, Some(NumberSpacing::Default));
+    assert_eq!(inherited.num_form, Some(NumberForm::OldStyle));
+}
+
+#[test]
 fn reads_vertical_alignment_and_hidden_text() {
     let doc = parse(
         r#"<w:vertAlign w:val="superscript"/><w:vanish/><w:kern w:val="28"/><w:smallCaps/><w:spacing w:val="-8"/>"#,
@@ -1813,13 +1857,14 @@ fn takes_each_frame_attribute_that_the_paragraph_does_not_set_from_its_style() {
         (wrapped.wrap, wrapped.spacing.1),
         (FrameWrap::Around, twips(187))
     );
-    // Values that make no frame by themselves still leave a frame with the style's lengths.
+    // Values that make no frame by themselves still leave a frame with the style's width,
+    // while `w:yAlign` clears the style's inherited `w:y`.
     let flowing =
         r#"w:wrap="auto" w:hAnchor="text" w:vAnchor="margin" w:xAlign="left" w:yAlign="inline""#;
     let kept = over(centered, flowing);
     assert_eq!(
         (kept.mark, kept.width, kept.y),
-        (FrameMark::Frame, Some(twips(4320)), Some(twips(1)))
+        (FrameMark::Frame, Some(twips(4320)), None)
     );
     assert_eq!(over(centered, "").mark, FrameMark::Frame);
     // Without a frame under it, such a `w:framePr` makes none.
@@ -1849,6 +1894,49 @@ fn keeps_a_frame_in_place_by_its_left_alignment_over_the_style_s_x() {
         placed,
         r#"w:yAlign="inline" w:hAnchor="text" w:xAlign="center""#
     ));
+}
+
+#[test]
+fn merges_adjacent_frames_by_effective_resolved_properties() {
+    use super::{Anchor, FramePr};
+    let frame = |attributes: &str| {
+        let doc = parse(&format!("<w:framePr {attributes}/>"));
+        let node = doc.child_elements(doc.root().unwrap()).next().unwrap();
+        FramePr::read(&mut PartReader::new(&doc), node)
+    };
+    let over = |style: &str, own: &str| {
+        let mut merged = Some(Box::new(frame(style)));
+        FramePr::overlay(&mut merged, Some(&frame(own)));
+        *merged.unwrap()
+    };
+    let base = frame(r#"w:w="2659" w:wrap="around" w:hAnchor="page" w:x="8971" w:yAlign="bottom""#);
+    // Direct yAlign clears style-inherited y, and explicit defaults (hSpace=0, vAnchor=margin)
+    // match omitted defaults when comparing adjacent frames.
+    let style = r#"w:w="2279" w:hSpace="181" w:wrap="around" w:vAnchor="page" w:hAnchor="page" w:x="9016" w:y="3176""#;
+    let own = r#"w:w="2659" w:hSpace="0" w:wrap="around" w:vAnchor="margin" w:x="8971" w:yAlign="bottom""#;
+    let resolved = over(style, own);
+    assert_eq!(resolved.y, None);
+    assert!(base.same_frame(&resolved, Anchor::Margin, Anchor::Margin));
+    assert!(base.same_frame(
+        &frame(
+            r#"w:w="2659" w:hSpace="0" w:wrap="around" w:hAnchor="page" w:x="8971" w:yAlign="bottom""#
+        ),
+        Anchor::Margin,
+        Anchor::Margin,
+    ));
+    // Direct y alongside yAlign stays distinct from yAlign alone.
+    let direct_y = frame(
+        r#"w:w="2659" w:wrap="around" w:hAnchor="page" w:x="8971" w:y="3176" w:yAlign="bottom""#,
+    );
+    assert!(!base.same_frame(&direct_y, Anchor::Margin, Anchor::Margin));
+    // Omitted wrap matches wrap="auto", while wrap="around" stays distinct from wrap="auto".
+    let auto_wrap =
+        frame(r#"w:w="2659" w:wrap="auto" w:hAnchor="page" w:x="8971" w:yAlign="bottom""#);
+    let no_wrap = frame(r#"w:w="2659" w:hAnchor="page" w:x="8971" w:yAlign="bottom""#);
+    assert!(auto_wrap.same_frame(&no_wrap, Anchor::Margin, Anchor::Margin));
+    assert!(!base.same_frame(&auto_wrap, Anchor::Margin, Anchor::Margin));
+    // Different resolved vertical anchors stay distinct.
+    assert!(!base.same_frame(&base, Anchor::Margin, Anchor::Page));
 }
 
 #[test]

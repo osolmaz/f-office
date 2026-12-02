@@ -75,6 +75,18 @@ const MISSING_EAST_ASIAN: FamilyName = FamilyName::from_static("Microsoft YaHei"
 /// whose settings name no East Asian language, where the target takes the settings' script.
 const UNNAMED_THEME_EAST_ASIAN: &str = "MS Mincho";
 
+/// What a document's default run properties (`w:docDefaults`) declare in their East Asian font
+/// slot (`w:eastAsia` / `w:eastAsiaTheme`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EastAsianDefault {
+    /// No East Asian font or theme slot, or an explicit non-East-Asian family.
+    None,
+    /// An East Asian theme slot (`minorEastAsia` or `majorEastAsia`).
+    ThemeSlot,
+    /// An explicit East Asian family name (such as `Yu Mincho` or `Malgun Gothic`).
+    LiteralEastAsian,
+}
+
 /// The script by which a shaper resolves an East Asian theme font with an empty typeface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThemeScript {
@@ -249,7 +261,7 @@ pub use bar::BarLengths;
 use decisions::Invisible;
 pub(crate) use decisions::StandInLines;
 pub use decisions::{ShaperSettings, SingleLine};
-pub(crate) use face::RunBorder;
+pub(crate) use face::{BalanceWidth, RunBorder};
 
 /// Whether `glyph` is a variation selector's, which the shaper writes only for one that opens
 /// its run where the target joins a selector to the character before it: the face's missing
@@ -833,10 +845,32 @@ impl<'a> Shaper<'a> {
     /// Gives a space next to East Asian text half an em of its face as its advance. The space
     /// keeps its own width for the PDF writer, as a kerned glyph does.
     pub fn balance_space(&self, glyph: &mut Glyph) {
-        let Some(size) = self.faces().get(glyph.face).map(|face| face.size) else {
+        self.balance_space_width(glyph, false);
+    }
+
+    /// Gives a balanced space either half an em (when `use_average_width` is false, or the face
+    /// uses the East Asian balance unit) or the face's scaled `OS/2` `xAvgCharWidth`. The space
+    /// keeps its own width for the PDF writer, as a kerned glyph does.
+    pub(crate) fn balance_space_width(&self, glyph: &mut Glyph, use_average_width: bool) {
+        let Some(face) = self.faces().get(glyph.face) else {
             return;
         };
-        self.kern_glyph(glyph, size.div_toward_zero(2) - glyph.advance);
+        let target = if use_average_width
+            && face.balance_width == face::BalanceWidth::AverageWidth
+            && face.metrics.average_width > 0
+        {
+            let em = i64::from(face.metrics.units_per_em.max(1));
+            Length::from_units(f_office_units::div_round(
+                i64::from(face.metrics.average_width) * face.size.units(),
+                em,
+            ))
+        } else {
+            face.size.div_toward_zero(2)
+        };
+        self.kern_glyph(glyph, target - glyph.advance);
+        if use_average_width && glyph.space == SpaceKind::Free {
+            glyph.space = SpaceKind::Balanced;
+        }
     }
 
     /// Whether the target draws the `w14:shadow`, `w14:glow`, `w14:reflection`, and legacy
@@ -1246,13 +1280,14 @@ impl<'a> Shaper<'a> {
             east_asian_script: props
                 .east_asian_script()
                 .or(self.settings.east_asian_script),
-            ligatures: self.settings.ligatures && props.ligatures.unwrap_or(false),
+            ligatures: self.open_type_steps(props),
             scale: props.scale,
             border: if props.bordered.unwrap_or(false) {
                 face::RunBorder::Active
             } else {
                 face::RunBorder::None
             },
+            balance_width: self.face_balance_width(&chosen.metrics, props),
             standing: Standing {
                 synthetic_bold: chosen.synthetic_bold,
                 synthetic_italic: chosen.synthetic_italic,
@@ -1626,6 +1661,7 @@ impl<'a> Shaper<'a> {
         self.finish_math_spaces(props.math, measured);
         // Character spacing keeps the letters apart.
         let spaced = props.spacing.is_some_and(|s| s != Length::ZERO);
+        self.apply_figure_forms(props, measured);
         if self.settings.ligatures && props.ligatures.unwrap_or(false) && !spaced {
             self.join_ligatures(measured);
         }
@@ -1885,6 +1921,52 @@ impl<'a> Shaper<'a> {
         self.fonts
             .advance(font, self.width_glyph_of(font, ch, id))
             .unwrap_or(0)
+    }
+
+    /// Returns the active `(numSpacing, numForm)` pair for `props` when OpenType figure features
+    /// are enabled in the document and at least one of the two is non-default.
+    fn figure_features(
+        &self,
+        props: &RunProps,
+    ) -> Option<(f_office_fonts::NumberSpacing, f_office_fonts::NumberForm)> {
+        if self.settings.open_type_figures != crate::styles::OpenTypeFigures::On {
+            return None;
+        }
+        let spacing = props.num_spacing.unwrap_or_default();
+        let form = props.num_form.unwrap_or_default();
+        if spacing == f_office_fonts::NumberSpacing::Default
+            && form == f_office_fonts::NumberForm::Default
+        {
+            return None;
+        }
+        Some((spacing, form))
+    }
+
+    /// Whether `props` enables OpenType features (`w14:ligatures` or non-default figure forms)
+    /// that switch the run onto the OpenType stepping path (`LigatureSteps::AsKernedRun`).
+    fn open_type_steps(&self, props: &RunProps) -> bool {
+        (self.settings.ligatures && props.ligatures.unwrap_or(false))
+            || self.figure_features(props).is_some()
+    }
+
+    /// Applies `w14:numSpacing` (`pnum`/`tnum`) and `w14:numForm` (`lnum`/`onum`) single-glyph
+    /// substitutions to `glyphs` when active for `props`.
+    fn apply_figure_forms(&self, props: &RunProps, glyphs: &mut [Glyph]) {
+        let Some((spacing, form)) = self.figure_features(props) else {
+            return;
+        };
+        for glyph in glyphs.iter_mut() {
+            let Some(f) = self.faces().get(glyph.face) else {
+                continue;
+            };
+            let Some(substitute) = self.fonts.figure_glyph(f.font, glyph.id, spacing, form) else {
+                continue;
+            };
+            let advance = self.fonts.advance(f.font, substitute).unwrap_or(0);
+            glyph.id = substitute;
+            glyph.advance = f.scale(i64::from(advance));
+            glyph.written = self.written_width(f, substitute);
+        }
     }
 
     /// Replaces the standard ligatures in each stretch of glyphs of one face. The ligature takes
@@ -2921,13 +3003,73 @@ impl<'a> Shaper<'a> {
     /// name counts when its own face, or the face that stands for it, covers an East Asian code
     /// page, or when the caller has neither and the font table's entry names an East Asian
     /// character set. No font, a Latin face and a name that no font has do not count.
-    pub(crate) fn names_east_asian_default(&self, defaults: &RunProps) -> bool {
+    /// Whether `defaults` names an East Asian font or East Asian theme slot in `w:eastAsia` /
+    /// `w:eastAsiaTheme`, and whether it is a theme slot or a literal East Asian font name.
+    pub(crate) fn east_asian_default_kind(&self, defaults: &RunProps) -> EastAsianDefault {
         let Some(slot) = defaults.font_east_asia.as_deref() else {
+            return EastAsianDefault::None;
+        };
+        if matches!(slot, FontRef::MinorEastAsia | FontRef::MajorEastAsia) {
+            return match self.theme_family(slot, defaults.east_asian_script()) {
+                Some(written) if !self.is_east_asian_family(written) => EastAsianDefault::None,
+                _ => EastAsianDefault::ThemeSlot,
+            };
+        }
+        let Some(written) = self.theme_family(slot, defaults.east_asian_script()) else {
+            return if matches!(slot, FontRef::Name(_)) {
+                EastAsianDefault::None
+            } else {
+                EastAsianDefault::ThemeSlot
+            };
+        };
+        if self.is_east_asian_family(written) {
+            EastAsianDefault::LiteralEastAsian
+        } else {
+            EastAsianDefault::None
+        }
+    }
+
+    /// Whether a document's default run properties (`w:docDefaults`) name an East Asian font or
+    /// theme slot in their East Asian font slot.
+    pub(crate) fn names_east_asian_default(&self, defaults: &RunProps) -> bool {
+        self.east_asian_default_kind(defaults) != EastAsianDefault::None
+    }
+
+    /// Which width unit balanced spaces and East Asian auto-space use for a run with `metrics`
+    /// and `props`.
+    fn face_balance_width(&self, metrics: &FaceMetrics, props: &RunProps) -> face::BalanceWidth {
+        if metrics.east_asian || self.run_has_east_asian_font(props) {
+            face::BalanceWidth::HalfEm
+        } else {
+            face::BalanceWidth::AverageWidth
+        }
+    }
+
+    /// Whether a run's resolved `w:eastAsia` / `w:eastAsiaTheme` font is a concrete East Asian
+    /// font (not unset, not an East Asian theme slot without a configured East Asian language,
+    /// and not a non-East-Asian family).
+    pub(crate) fn run_has_east_asian_font(&self, props: &RunProps) -> bool {
+        let Some(slot) = props.font_east_asia.as_deref() else {
             return false;
         };
-        let Some(written) = self.theme_family(slot, defaults.east_asian_script()) else {
-            return !matches!(slot, FontRef::Name(_));
-        };
+        if matches!(slot, FontRef::MinorEastAsia | FontRef::MajorEastAsia) {
+            let ThemeScript::Of(Some(script)) =
+                self.settings.theme_script(props.east_asian_script())
+            else {
+                return false;
+            };
+            return self
+                .theme
+                .family_for(slot, Some(script))
+                .is_some_and(|written| self.is_east_asian_family(written));
+        }
+        self.theme_family(slot, props.east_asian_script())
+            .is_some_and(|written| self.is_east_asian_family(written))
+    }
+
+    /// Whether the concrete family name `written` resolves to an East Asian font on the target or
+    /// carries an East Asian charset in `fontTable.xml`.
+    fn is_east_asian_family(&self, written: &str) -> bool {
         let family = FamilyName::new(written);
         self.face_sources(Some(written), Some(&family), Script::EastAsian)
             .filter(|source| matches!(source, FaceSource::Own(_) | FaceSource::StandIn(_)))

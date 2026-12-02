@@ -247,6 +247,16 @@ impl Fonts for FontChoice<'_> {
         self.db.ligatures(font, glyphs)
     }
 
+    fn figure_glyph(
+        &self,
+        font: FontId,
+        glyph: u32,
+        spacing: f_office_fonts::NumberSpacing,
+        form: f_office_fonts::NumberForm,
+    ) -> Option<u32> {
+        self.db.figure_glyph(font, glyph, spacing, form)
+    }
+
     fn shape(
         &self,
         font: FontId,

@@ -292,8 +292,14 @@ impl Styles {
             styles.default_run = template_run(None);
             styles.template_run_defaults = true;
         }
+        let mut normal_fallback = None;
         for node in doc.child_elements(root).filter(|n| doc.is(*n, W, "style")) {
-            styles.read_style(reader, node);
+            if let Some(id) = styles.read_style(reader, node) {
+                normal_fallback = Some(id);
+            }
+        }
+        if styles.default_paragraph_style.is_none() {
+            styles.default_paragraph_style = normal_fallback;
         }
         styles
     }
@@ -341,11 +347,9 @@ impl Styles {
         }
     }
 
-    fn read_style(&mut self, reader: &mut PartReader, node: NodeId) {
+    fn read_style(&mut self, reader: &mut PartReader, node: NodeId) -> Option<String> {
         let doc = reader.doc;
-        let Some(id) = doc.attribute(node, Some(W), "styleId") else {
-            return;
-        };
+        let id = doc.attribute(node, Some(W), "styleId")?;
         let kind = style_kind(reader, node);
         if is_default(doc, node) {
             match kind {
@@ -416,6 +420,8 @@ impl Styles {
                     .or_insert_with(|| id.to_owned());
             }
         }
+        (kind == StyleKind::Paragraph && name.is_some_and(|n| n.eq_ignore_ascii_case("normal")))
+            .then(|| id.to_owned())
     }
 
     /// The ID of the style with this name, as a `STYLEREF` field names it, or of the style with
@@ -470,6 +476,21 @@ impl Styles {
     #[must_use]
     pub fn default_paragraph_style(&self) -> Option<&str> {
         self.default_paragraph_style.as_deref()
+    }
+
+    /// The resolved font size of the default paragraph style (`Normal`), falling back to
+    /// `docDefaults` and then [`params::DEFAULT_FONT_SIZE`] (10 pt).
+    pub(crate) fn default_font_size(&self) -> Length {
+        let mut size = self.default_run.size;
+        for style in self.chain(self.default_paragraph_style.as_deref()) {
+            if let Some(s) = style.run.size {
+                size = Some(s);
+            }
+        }
+        let half_points = size
+            .filter(|&value| value > 0)
+            .unwrap_or(params::DEFAULT_FONT_SIZE);
+        Length::from_units(half_points * (Length::UNITS_PER_POINT / 2))
     }
 
     /// Makes a paragraph whose `w:pStyle` names no paragraph style of the part take the
@@ -1198,6 +1219,8 @@ pub struct Settings {
     pub east_asian_script: Option<EastAsianScript>,
     /// How `w:themeFontLang w:bidi` resolves `minorBidi` and `majorBidi` theme fonts.
     pub(crate) bidi_theme_script: Option<ThemeBidiScript>,
+    /// Whether OpenType figure features (`w14:numSpacing`, `w14:numForm`) are enabled.
+    pub(crate) open_type_figures: OpenTypeFigures,
     /// Whether kerned runs close up pairs of punctuation marks.
     pub punctuation_kerning: PunctuationKerning,
     /// What justified lines do with the blank halves of punctuation marks.
@@ -1466,6 +1489,25 @@ impl SoftBreakLines {
     }
 }
 
+/// Whether OpenType figure features (`w14:numSpacing`, `w14:numForm`) are enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OpenTypeFigures {
+    /// Disabled (explicit `enableOpenTypeFeatures="0"`, or absent before mode 15).
+    #[default]
+    Off,
+    /// Enabled (explicit `enableOpenTypeFeatures="1"`, or absent from mode 15 onward).
+    On,
+}
+
+impl OpenTypeFigures {
+    fn read(mode_rules: ModeRules, open_type_setting: Option<bool>) -> Self {
+        let on = open_type_setting.unwrap_or_else(|| {
+            mode_rules.open_type_kerning() != crate::mode::OpenTypeKerning::Legacy
+        });
+        if on { Self::On } else { Self::Off }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -1481,6 +1523,7 @@ impl Default for Settings {
             footnote_separators: NoteSeparators::Own,
             east_asian_script: None,
             bidi_theme_script: None,
+            open_type_figures: OpenTypeFigures::Off,
             punctuation_kerning: PunctuationKerning::Off,
             punctuation: Punctuation::Kept,
             gap_spread: GapSpread::Kept,
@@ -1554,9 +1597,7 @@ impl Settings {
                 .is_some_and(|n| on_off::off_only_for_0_or_false(doc, n))
         };
         let use_fe_layout = compat_on("useFELayout");
-        let indent_is_numbering_tab_stop = !compat
-            .and_then(|c| doc.child(c, W, "doNotUseIndentAsNumberingTabStop"))
-            .is_some_and(|n| on_off::off_only_for_0_or_false(doc, n));
+        let indent_is_numbering_tab_stop = !compat_on("doNotUseIndentAsNumberingTabStop");
         // Word also reads the mode outside `w:compat`.
         let compat_setting = |name: &str| {
             compat
@@ -1570,9 +1611,12 @@ impl Settings {
             compat_setting("compatibilityMode")
                 .and_then(|node| reader.number(node, "val", numbers::ANY)),
         );
-        let open_type_features = compat_setting("enableOpenTypeFeatures")
+        let open_type_setting = compat_setting("enableOpenTypeFeatures")
             .and_then(|node| doc.attribute(node, Some(W), "val"))
-            .is_some_and(|value| on_off::read(value) == Some(true));
+            .and_then(on_off::read);
+        let mode_rules = ModeRules::of(compatibility_mode)
+            .with_open_type_features(open_type_setting == Some(true));
+        let open_type_figures = OpenTypeFigures::read(mode_rules, open_type_setting);
         let even_and_odd_headers =
             on_off::child_off_only_for_0_or_false(doc, root, "evenAndOddHeaders");
         let hyphenation = auto_hyphenation(reader, root);
@@ -1587,8 +1631,7 @@ impl Settings {
         };
         Self {
             default_tab_stop,
-            mode_rules: ModeRules::of(compatibility_mode)
-                .with_open_type_features(open_type_features),
+            mode_rules,
             even_and_odd_headers,
             notes,
             indent_is_numbering_tab_stop,
@@ -1604,6 +1647,7 @@ impl Settings {
             },
             east_asian_script: theme_lang("eastAsia").and_then(EastAsianScript::of),
             bidi_theme_script: theme_lang("bidi").and_then(ThemeBidiScript::of),
+            open_type_figures,
             punctuation_kerning: if use_fe_layout
                 && !on_off::child_off_only_for_0_or_false(doc, root, "noPunctuationKerning")
             {
@@ -1695,6 +1739,42 @@ mod tests {
         let read = ["paragraph", "Paragraph", "", "list", "table"].map(default_style);
         let s = Some("S".to_owned());
         assert_eq!(read, [s.clone(), s.clone(), s.clone(), s, None]);
+    }
+
+    #[test]
+    fn falls_back_to_normal_paragraph_style_when_no_style_marks_default() {
+        let default_of = |inner: &str| {
+            let doc = parse(&format!(r#"<w:styles xmlns:w="{W}">{inner}</w:styles>"#));
+            let styles = Styles::read(&mut PartReader::new(&doc), doc.root().unwrap());
+            styles.default_paragraph_style().map(str::to_owned)
+        };
+        // Matches by w:name="Normal" (case-insensitively), even with w:default="0" or a non-"Normal" styleId.
+        assert_eq!(
+            default_of(
+                r#"<w:style w:type="paragraph" w:styleId="MyNorm"><w:name w:val="Normal"/></w:style>"#
+            ),
+            Some("MyNorm".to_owned())
+        );
+        assert_eq!(
+            default_of(
+                r#"<w:style w:type="paragraph" w:default="0" w:styleId="n"><w:name w:val="normal"/></w:style>"#
+            ),
+            Some("n".to_owned())
+        );
+        // styleId="Normal" without w:name="Normal" does not match.
+        assert_eq!(
+            default_of(
+                r#"<w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Other"/></w:style>"#
+            ),
+            None
+        );
+        // Explicit w:default="1" wins over Normal.
+        assert_eq!(
+            default_of(
+                r#"<w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:default="1" w:styleId="Custom"/>"#
+            ),
+            Some("Custom".to_owned())
+        );
     }
 
     #[test]

@@ -60,7 +60,7 @@ pub use crate::math::{
     MathLimits, MathRadical, MathSkewedFraction, MathStretchStack,
 };
 pub use crate::metrics::{Decoration, FontMetrics, LineMetrics, Os2Metrics, ScriptMetrics};
-pub use crate::script_glyphs::ScriptLevel;
+pub use crate::script_glyphs::{NumberForm, NumberSpacing, ScriptLevel};
 pub use crate::shape::{ShapeDirection, ShapeFailure, ShapeRequest, ShapedGlyph, ShapedScript};
 pub use crate::symbol_map::SymbolFont;
 

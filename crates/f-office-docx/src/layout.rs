@@ -683,6 +683,21 @@ pub struct CellPlace {
     pub column: usize,
 }
 
+/// Whether the next paragraph in a table cell sits at the true top of the cell or immediately
+/// after a nested table (where `previous` is also `None`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CellStart {
+    #[default]
+    Top,
+    AfterTable,
+}
+
+impl CellStart {
+    const fn after_table(in_cell: bool) -> Self {
+        if in_cell { Self::AfterTable } else { Self::Top }
+    }
+}
+
 /// The widths of the grid columns that the layout gave one table of the body, nested tables
 /// too, for a tool that compares them with the grid that the file saved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -808,9 +823,9 @@ pub struct PlacedLine {
     pub index: usize,
     /// Whether it is the last line of its paragraph.
     pub last: bool,
-    /// Whether its paragraph's space after follows it: a last line whose space after the next
-    /// paragraph does not remove.
-    pub spaced: bool,
+    /// The space after its paragraph below it: on a last line, the space after that the next
+    /// paragraph does not remove, and zero on the other lines.
+    pub after: Length,
     /// The paragraph's own space before above it, on a first line that keeps it.
     pub before: Length,
     /// The decision that kept its last word on it.
@@ -953,8 +968,6 @@ enum EmptyLines {
 enum StoryKind {
     /// A page's header.
     Header {
-        /// Whether the header holds more than one block.
-        several_blocks: bool,
         /// The name of its part.
         part: Rc<str>,
     },
@@ -1001,18 +1014,6 @@ enum StoryKind {
 }
 
 impl StoryKind {
-    /// How a line that holds nothing meets the floating drawings: in a header of more than
-    /// one block it stays where it is.
-    const fn empty_lines(&self) -> EmptyLines {
-        match self {
-            Self::Header {
-                several_blocks: true,
-                ..
-            } => EmptyLines::Stay,
-            _ => EmptyLines::Wrap,
-        }
-    }
-
     /// Which way a position of a line halfway between two device dots rounds: up the page in
     /// a header, and in a footer down the page except a line's bottom, which the device's quirk
     /// `FooterHalves` decides.
@@ -1190,12 +1191,20 @@ impl Layout<'_> {
         self.y_twips = None;
     }
 
-    /// How a line that holds nothing meets the floating drawings: as the story's kind says
-    /// ([`StoryKind::empty_lines`]), and in the body as other lines.
+    /// How a line that holds nothing meets the floating drawings: in a header before mode 15
+    /// (`!self.uses_modern_floating_layout()`), it stays where it is; in mode 15+ and outside
+    /// headers it wraps as other lines.
     fn empty_lines(&self) -> EmptyLines {
-        self.story
-            .as_ref()
-            .map_or(EmptyLines::Wrap, |story| story.kind.empty_lines())
+        if !self.uses_modern_floating_layout()
+            && self
+                .story
+                .as_ref()
+                .is_some_and(|story| matches!(story.kind, StoryKind::Header { .. }))
+        {
+            EmptyLines::Stay
+        } else {
+            EmptyLines::Wrap
+        }
     }
 
     /// Which way a position of a line halfway between two device dots rounds: down the frame of
@@ -1404,9 +1413,14 @@ pub struct Layout<'a> {
     column_top: Length,
     /// How far down each column of the page has been filled.
     column_ends: Vec<Length>,
-    /// The paragraph that ends the section being laid out, when a later section follows: its
-    /// lines that draw nothing do not reach the line between the columns.
-    section_end_paragraph: Option<ParagraphId>,
+    /// The column bottom before the current line cleared floating wraps, used if that line leaves
+    /// the column so speculative wrap clearance does not inflate `column_ends`.
+    pre_wrap_column_end: Option<Length>,
+    /// The paragraph that ends the section being laid out, when a later section follows, paired
+    /// with whether the next section continues on the same page: its lines that draw nothing do
+    /// not reach the line between the columns, and before a continuous section its empty last
+    /// line stays at its flow position without wrapping around floats.
+    section_end_paragraph: Option<(ParagraphId, bool)>,
     /// While the columns of a section are balanced, how far down they may go.
     balance: Option<columns::Balance>,
     /// Whether the next paragraph is the first one of a section whose columns are balanced.
@@ -1439,6 +1453,9 @@ pub struct Layout<'a> {
     /// the previous row's end-of-row mark as the default style, or the paragraph before the table
     /// for the first cell of its first row); `None` outside a cell.
     cell_prev_style: Option<String>,
+    /// Whether the next paragraph in the current table cell sits at the true top of the cell or
+    /// immediately after a nested table (where `previous` is also `None`).
+    cell_start: CellStart,
     /// While a table is laid out, the effective paragraph style ID of the paragraph immediately
     /// before the table (or the enclosing cell's predecessor style for a nested table at cell
     /// top); `None` when none preceded it.
@@ -1550,6 +1567,27 @@ pub struct Layout<'a> {
     table_number: usize,
     /// The table cell whose content the layout places, for the line records.
     cell_place: Option<CellPlace>,
+    /// Whether the body contains an East Asian character in a run that inherits or names an
+    /// East Asian font, used when `w:docDefaults` names a literal East Asian family under
+    /// `w:balanceSingleByteDoubleByteWidth`.
+    east_asian_text: BodyEastAsian,
+}
+
+/// The layout device configured for `section`'s page size and orientation.
+fn section_device(context: &Context<'_>, section: &Section) -> crate::grid::Device {
+    context
+        .device
+        .with_page(section.width, section.height, section.orientation)
+}
+
+/// Whether the document body contains East Asian text shaped with an East Asian font.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BodyEastAsian {
+    /// No East Asian text (or not checked because `w:docDefaults` is not a literal East Asian font).
+    #[default]
+    Absent,
+    /// At least one body run holds an East Asian character shaped with an East Asian font.
+    Present,
 }
 
 /// What holds a column of text.
@@ -1604,6 +1642,9 @@ struct Column {
     /// a new page itself. Its row moves or splits instead. The copies of the column, such as
     /// the one that a mark of the layout keeps, share it, since the layout only reads it.
     cell: Option<Rc<TableStyle>>,
+    /// Inside an upright table cell, the horizontal inner box `(left, width)` inside its borders
+    /// without cell margins, used as the `w:horzAnchor="page"` anchor for nested floating tables.
+    cell_box: Option<(Length, Length)>,
 }
 
 impl Column {
@@ -1615,6 +1656,7 @@ impl Column {
             within: Within::Page,
             origin: left,
             cell: None,
+            cell_box: None,
         }
     }
 }
@@ -1654,7 +1696,6 @@ impl<'a> Layout<'a> {
         numbering: Numbering,
     ) -> Self {
         let section = sections.first().section;
-        let top = section.top;
         let columns = columns::areas(&section, &context.quirks);
         let (left, width) = columns.first().copied().unwrap_or_default();
         Self {
@@ -1663,19 +1704,17 @@ impl<'a> Layout<'a> {
             styles: context.styles,
             settings: context.settings,
             numbering,
-            device: context
-                .device
-                .with_page(section.width, section.height, section.orientation),
+            device: section_device(context, &section),
             sections,
             section,
             shaper,
             items: page_items::PageItems::new(),
-            y: top,
+            y: section.top,
             y_rest: 0,
             y_twips: None,
             table_twips: TableTwips::default(),
             previous: None,
-            tops: [top; 3],
+            tops: [section.top; 3],
             bottoms: [section.height - section.bottom; 3],
             story: None,
             body_part: std::rc::Rc::default(),
@@ -1701,8 +1740,9 @@ impl<'a> Layout<'a> {
             column: Column::page(left, width),
             columns,
             column_index: 0,
-            column_top: top,
+            column_top: section.top,
             column_ends: Vec::new(),
+            pre_wrap_column_end: None,
             section_end_paragraph: None,
             balance: None,
             section_top: columns::SectionTop::Placed,
@@ -1713,6 +1753,7 @@ impl<'a> Layout<'a> {
             cell_top: None,
             cell_sides: None,
             cell_prev_style: None,
+            cell_start: CellStart::Top,
             table_prev_style: None,
             body_floatings: 0,
             cell_floatings: 0,
@@ -1749,12 +1790,24 @@ impl<'a> Layout<'a> {
             pending: None,
             table_number: 0,
             cell_place: None,
+            east_asian_text: BodyEastAsian::Absent,
         }
     }
 
     /// Prepares the layout for stepping or running through `body`.
     pub(crate) fn begin_body(&mut self, body: &Body) {
         self.body_part = std::rc::Rc::clone(&body.part);
+        let has_ea = self.settings.full_width_spacing == crate::styles::FullWidthSpacing::Twice
+            && self
+                .shaper
+                .east_asian_default_kind(self.styles.default_run())
+                == crate::text::EastAsianDefault::LiteralEastAsian
+            && self.blocks_have_east_asian_text(&body.blocks);
+        self.east_asian_text = if has_ea {
+            BodyEastAsian::Present
+        } else {
+            BodyEastAsian::Absent
+        };
         self.output.styled = Some(style_refs::Record::default());
         if self.settings.side_margins != SideMargins::Section {
             // The first page takes the side margins of its side.

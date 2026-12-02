@@ -6,7 +6,17 @@ use f_office_paint::{Item, Rect, Rgb};
 use f_office_units::Length;
 
 use super::Entry;
-use crate::props::DashStyle;
+use crate::props::{Border, DashStyle};
+
+/// What the border line list keeps of a line beside its place: the dashes that it is to be
+/// drawn with, and the side of a cell's border whose lines it is among, as a number that all
+/// the lines of that side share and the side's border. A line that the list takes as it is,
+/// such as a piece of a line cut at its junctions, has neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::layout) struct LineMark {
+    pub(in crate::layout) dash: Option<DashStyle>,
+    pub(in crate::layout) side: Option<(usize, Border)>,
+}
 
 /// The border line list: the places in the items being filled of the table border lines that
 /// stand there, in the order of the items. A line that two passes give at one place, such as
@@ -25,8 +35,8 @@ use crate::props::DashStyle;
 /// and the next look builds it again from the items as they stand.
 #[derive(Debug, Default)]
 pub(in crate::layout) struct BorderLines {
-    /// The place of each line, in the order of the items, with its dashes.
-    places: Vec<(usize, Option<DashStyle>)>,
+    /// The place of each line, in the order of the items, with its mark.
+    places: Vec<(usize, LineMark)>,
     /// The places of the lines by the rectangle that stands at each, each list in the order of
     /// the items, or `None` when it is stale.
     index: Option<HashMap<LineKey, Vec<usize>>>,
@@ -82,15 +92,18 @@ impl BorderLines {
             .find(|&at| item_at(items, at) == Some(line))
     }
 
-    /// The dashes that the line at the place `at` is to be drawn with, if any.
-    pub(in crate::layout) fn dash(&self, at: usize) -> Option<DashStyle> {
+    /// The mark of the line at the place `at`, or no mark where no line stands there.
+    pub(in crate::layout) fn mark(&self, at: usize) -> LineMark {
         let found = self.places.binary_search_by_key(&at, |&(place, _)| place);
-        self.places.get(found.ok()?)?.1
+        found
+            .ok()
+            .and_then(|found| self.places.get(found))
+            .map_or_else(LineMark::default, |&(_, mark)| mark)
     }
 
-    /// Adds the line `line` at the place `at`, after the others, to be drawn with `dash`.
-    pub(in crate::layout) fn push(&mut self, at: usize, dash: Option<DashStyle>, line: &Item) {
-        self.places.push((at, dash));
+    /// Adds the line `line` at the place `at`, after the others, with its mark `mark`.
+    pub(in crate::layout) fn push(&mut self, at: usize, mark: LineMark, line: &Item) {
+        self.places.push((at, mark));
         self.index_line(at, line);
     }
 
@@ -98,7 +111,7 @@ impl BorderLines {
     /// drawn as they are.
     pub(in crate::layout) fn extend(&mut self, at: usize, lines: &[Entry]) {
         for (place, line) in (at..).zip(lines.iter().filter_map(Entry::item)) {
-            self.places.push((place, None));
+            self.places.push((place, LineMark::default()));
             self.index_line(place, line);
         }
     }
@@ -142,7 +155,7 @@ impl BorderLines {
 
 /// The index of the lines at `places` of `items`: the places of each rectangle, in the order of
 /// the items.
-fn indexed(places: &[(usize, Option<DashStyle>)], items: &[Entry]) -> HashMap<LineKey, Vec<usize>> {
+fn indexed(places: &[(usize, LineMark)], items: &[Entry]) -> HashMap<LineKey, Vec<usize>> {
     let mut index: HashMap<LineKey, Vec<usize>> = HashMap::new();
     for &(at, _) in places {
         if let Some(Item::Rect(rect)) = item_at(items, at) {
@@ -162,7 +175,7 @@ mod tests {
     use f_office_paint::{Item, Rect, Rgb};
     use f_office_units::Length;
 
-    use super::{BorderLines, Entry};
+    use super::{BorderLines, Entry, LineMark};
 
     /// A line ten units wide and one high at `y`.
     fn line(y: i64) -> Item {
@@ -184,7 +197,7 @@ mod tests {
         lines.cut(1, &items);
         items.truncate(1);
         assert_eq!(lines.place_of(&items, &line(5)), None);
-        lines.push(1, None, &line(9));
+        lines.push(1, LineMark::default(), &line(9));
         items.push(Entry::Item(line(9)));
         assert_eq!(lines.place_of(&items, &line(0)), Some(0));
         assert_eq!(lines.place_of(&items, &line(9)), Some(1));
@@ -196,7 +209,7 @@ mod tests {
         let mut lines = BorderLines::new();
         lines.extend(1, items.get(1..).unwrap_or_default());
         assert_eq!(lines.place_of(&items, &line(0)), Some(1));
-        lines.push(2, None, &line(7));
+        lines.push(2, LineMark::default(), &line(7));
         items.push(Entry::Item(line(7)));
         // A line taken out leaves its place empty, and the line stands there no more.
         if let Some(entry) = items.get_mut(1) {

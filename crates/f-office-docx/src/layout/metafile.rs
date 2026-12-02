@@ -102,10 +102,12 @@ impl Layout<'_> {
             image
         };
         let bounds = picture.drawn_bounds(x, top);
+        let mut body = self.picture_fill(picture, x, top);
+        body.extend(image);
         let start = items.len();
         match cut.zip(bounds) {
-            Some((cut, bounds)) => items.extend(clipped_to(image, bounds, cut)),
-            None => items.extend(image),
+            Some((cut, bounds)) => items.extend(clipped_to(body, bounds, cut)),
+            None => items.extend(body),
         }
         let image_range = start..items.len();
         if !baked_line {
@@ -116,6 +118,21 @@ impl Layout<'_> {
             image: image_range,
             bounds,
         }
+    }
+
+    /// Background shape fill (`a:solidFill`, `a:gradFill`, or inherited `a:grpFill`) on
+    /// `pic:spPr` drawn behind the picture image inside `picture.shown(x, top)`.
+    fn picture_fill(&self, picture: &Picture, x: Length, top: Length) -> Vec<Item> {
+        let Some(look) = picture.fill.as_deref() else {
+            return Vec::new();
+        };
+        let Some(frame) = picture.shown(x, top) else {
+            return Vec::new();
+        };
+        let theme = &self.shaper.theme().shapes;
+        let fill = look.fill(theme).map(|(rgb, alpha)| on_white(rgb, alpha));
+        look.items_with_theme(theme, frame, fill, None, &[1])
+            .unwrap_or_default()
     }
 
     /// The effect-picture item of a raster picture with `a:softEdge`, baking any picture border
@@ -340,7 +357,7 @@ impl Layout<'_> {
                 let played = if image.format == ImageFormat::Wmf {
                     f_office_emf::play_wmf(&bytes, frame)
                 } else {
-                    f_office_emf::play(&bytes, frame)
+                    decisions::play_emf(&self.context.quirks, picture.from_vml, &bytes, frame)
                 };
                 played.map(|played| played.value)
             });

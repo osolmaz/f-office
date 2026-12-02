@@ -724,6 +724,27 @@ pub enum MetafileTopAscent {
 }
 quirk!(MetafileTopAscent: FontUnits, LogicalPixels);
 
+/// Which span of reference-device pixels of an EMF header's `rclFrame` fills the picture's box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmfFrameSpan {
+    /// The header frame's span alone (`right - left`, `bottom - top` in device pixels). This
+    /// keeps F-Office's drawing before the rule, rather than asserting a behavior of the
+    /// targets that choose it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Frame,
+    /// The header frame's span plus one device pixel on both axes for a DrawingML EMF picture
+    /// holding plain GDI records without text, palette creation or realization, or an `EMF+`
+    /// dual comment; every other EMF picture (including VML pictures) uses the frame's span
+    /// alone.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    InclusivePlainDrawingMl,
+}
+quirk!(EmfFrameSpan: Frame, InclusivePlainDrawingMl);
+
 /// Where the target draws the single underline of a run whose glyphs come from a face made
 /// for East Asian text, as the face's `OS/2` code pages say, and how thick. The other kinds of
 /// underline take their forms from this single one ([`UnderlineForms`]).
@@ -1850,6 +1871,54 @@ pub enum MergedCellFill {
 }
 quirk!(MergedCellFill: EachRow, FirstCell);
 
+/// Whether a filled table cell is filled once more over each of its text lines
+/// (`layout/table/rows.rs`, the fills of a row's cells).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CellLineFills {
+    /// The cell is filled once, from grid line to grid line and down its row. This keeps
+    /// F-Office's existing fills rather than asserting a behavior of the targets that choose it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    CellOnly,
+    /// After the cell's own fill, each text line of the cell's own paragraphs is filled again
+    /// in the cell's color: down from the top of the space before that the line holds to the
+    /// bottom of the space after below it, each on the nearest device dot, and across from the
+    /// place on the device grid from which the cell's left side line is centered plus its left
+    /// margin in whole dots to the same place on the right less its right margin in whole dots.
+    /// Where such a fill shares an edge with the cell's fill, the two coats darken the pixels
+    /// that the edge covers in part.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    EachLine,
+}
+quirk!(CellLineFills: CellOnly, EachLine);
+
+/// Which shading of a table cell's own replaces the fill that its table style gives it
+/// (`layout/table/shape.rs`, the fill of a cell).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CellShadingOverride {
+    /// Only a shading that gives a fill replaces the style's fill; one with an automatic
+    /// background and no share of its foreground leaves it. This keeps F-Office's existing fills
+    /// rather than asserting a behavior of the targets that choose it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    FillOnly,
+    /// Each shading of the cell's own whose pattern is not `nil` replaces the style's fill. One
+    /// with an automatic background and no share of its foreground leaves the cell without a
+    /// fill when its foreground is automatic too, and fills it white when its foreground is a
+    /// color of its own.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    AnyShading,
+}
+quirk!(CellShadingOverride: FillOnly, AnyShading);
+
 /// Which border of the table a row's first and last cell take on their outer sides, the left
 /// side of the first and the right side of the last, where the cell and the regions of the
 /// table style set none of their own (`layout/table/shape.rs`, the borders of a cell).
@@ -1931,6 +2000,28 @@ pub enum NestedRowMinimum {
     MovesWhole,
 }
 quirk!(NestedRowMinimum: Splits, MovesWhole);
+
+/// Where the part of a table cell on a page ends when a table in the cell goes on to the cell's
+/// part on the next page between two of its rows (`layout/table/nested.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NestedPartFoot {
+    /// The inner table's last row on the page draws its cells' bottom lines below it, and the
+    /// cell's part ends at their top, so that the outer table's line below the part lies on
+    /// them. This keeps F-Office's existing layout rather than asserting a behavior of the
+    /// targets that choose it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    OnLine,
+    /// The inner table's part ends with the line that a table of the body draws below the last
+    /// row of a page, and the cell's part ends below that line: the outer table's line below the
+    /// part and the vertical lines of the outer row lie below it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    BelowLine,
+}
+quirk!(NestedPartFoot: OnLine, BelowLine);
 
 /// Whether a floating table of the body (`w:tblpPr`, outside the flow) that is taller than the
 /// room below its top breaks across pages (`layout/table/floating.rs`).
@@ -4212,6 +4303,57 @@ pub enum AutofitGrid {
     FittingCells,
 }
 quirk!(AutofitGrid: Saved, FittingCells);
+
+/// How wide the columns of a table of automatic layout are whose saved grid (`w:tblGrid`) is wider
+/// than its room, a **wide grid** (`layout/table/shape.rs`, the column widths of a table).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WideGrid {
+    /// The saved grid.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Saved,
+    /// In a table at the top level whose layout fits its columns to their content (no
+    /// `w:tblLayout` `fixed`), without cell spacing, without a preferred width in twips or a
+    /// percent and without a cell that holds a table, whose saved grid is wider than its room,
+    /// each grid column keeps its least width and the columns share the rest of the room in
+    /// proportion to their asked width less their least width. A column asks for the widest
+    /// width in twips of a cell of one column that starts there, else its saved width, and at
+    /// least its least width: the widest least width of such a cell's paragraphs with the
+    /// cell's left and right margins. The room is that of [`AutofitGrid::FittingCells`]. A
+    /// grid counts as wider than its room only when it is also wider than the text column from
+    /// the table's start, which a grid that the target fitted never is. A table whose least
+    /// widths do not fit the room keeps its saved grid.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    LeastAndRest,
+}
+quirk!(WideGrid: Saved, LeastAndRest);
+
+/// Whether `w:adjustRightInd` adds the column's character-grid remainder to a body paragraph's
+/// right indent under `w:docGrid w:type="linesAndChars"` (`layout/measure.rs`, the paragraph's
+/// frame).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CharGridRightIndent {
+    /// Leaves the paragraph's right indent as written and warns of `Feature::GridRightIndent`.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Kept,
+    /// Before compatibility mode 15 (`GRID_RIGHT_INDENT_STOP_MODE`), adds `column % grid_step`
+    /// to the right indent of top-level body paragraphs where `w:adjustRightInd` is on (by
+    /// default) under `w:docGrid w:type="linesAndChars"`, where `grid_step` is the resolved
+    /// `Normal` font size plus `w:charSpace`. Independent of `w:snapToGrid` and `w:useFELayout`;
+    /// headers, footers, frames, and table cells keep their written right indent.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    SnapColumn,
+}
+quirk!(CharGridRightIndent: Kept, SnapColumn);
 
 /// Which side lines a style region of a table style (`w:tblStylePr`) gives the cells that it
 /// formats (`layout/table/shape.rs`, the borders of a cell).
@@ -6699,6 +6841,34 @@ pub enum BoxCorners {
 }
 quirk!(BoxCorners: Crossed, Nested);
 
+/// How the lines of a table's sides meet at a joint where one of the two sides, a top or bottom
+/// line and a vertical line of the cells, has more than one line (`layout/table/borders.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableJoints {
+    /// Each line of a side runs through the joint, across the lines and the gaps of the other
+    /// side. This is F-Office's earlier drawing.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Crossed,
+    /// Two sides that draw the same lines (one width and one style, a thick and thin style
+    /// counting as its thin and thick turn) nest: each quarter of the joint between an arm
+    /// across and an arm down, where both sides run on, claims the lines of the two sides that
+    /// lie nearer to it, the middle line of an odd number to both, and there the two lines of
+    /// the same depth from the quarter's corner meet, each running to the far edge of the
+    /// other; a line that meets none runs through the joint. Two sides that differ meet with
+    /// one side over, whose lines run through the joint while the other side's lines stop at
+    /// its edge: at a T the side that runs on through the joint, at a cross the side whose
+    /// lines span more across the joint and the horizontal side where both span the same, and
+    /// at a corner the horizontal side. Dashed sides and sides whose lines touch, as those of a
+    /// 3-D style do, cross.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Nested,
+}
+quirk!(TableJoints: Crossed, Nested);
+
 /// Where the text after a tab to a right, center or decimal stop goes when the text, placed at
 /// the stop, would end past the line's end, whether the stop lies before, at or past that end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7060,6 +7230,10 @@ pub struct Quirks {
     pub(crate) merged_top_room: MergedTopRoom,
     /// See [`MergedCellFill`].
     pub(crate) merged_cell_fill: MergedCellFill,
+    /// See [`CellLineFills`].
+    pub(crate) cell_line_fills: CellLineFills,
+    /// See [`CellShadingOverride`].
+    pub(crate) cell_shading_override: CellShadingOverride,
     /// See [`RowEndBorders`].
     pub(crate) row_end_borders: RowEndBorders,
     /// See [`SplitMergeAlign`].
@@ -7068,6 +7242,8 @@ pub struct Quirks {
     pub(crate) carried_merge_move: CarriedMergeMove,
     /// See [`NestedRowMinimum`].
     pub(crate) nested_row_minimum: NestedRowMinimum,
+    /// See [`NestedPartFoot`].
+    pub(crate) nested_part_foot: NestedPartFoot,
     /// See [`FloatingTableBreaks`].
     pub(crate) floating_table_breaks: FloatingTableBreaks,
     /// See [`LaterPartWidows`].
@@ -7166,6 +7342,10 @@ pub struct Quirks {
     pub(crate) spaced_table_breaks: SpacedTableBreaks,
     /// See [`AutofitGrid`].
     pub(crate) autofit_grid: AutofitGrid,
+    /// See [`WideGrid`].
+    pub(crate) wide_grid: WideGrid,
+    /// See [`CharGridRightIndent`].
+    pub(crate) char_grid_right_indent: CharGridRightIndent,
     /// See [`StyleRegionBorders`].
     pub(crate) style_region_borders: StyleRegionBorders,
     /// See [`ContinuousSectionEnd`].
@@ -7444,6 +7624,8 @@ pub struct Quirks {
     pub(crate) leading_break_borders: LeadingBreakBorders,
     /// See [`BoxCorners`].
     pub(crate) box_corners: BoxCorners,
+    /// See [`TableJoints`].
+    pub(crate) table_joints: TableJoints,
     /// See [`FourComponentInks`].
     pub(crate) four_component_inks: FourComponentInks,
     /// See [`ComplexItalicFace`].
@@ -7568,6 +7750,8 @@ pub struct Quirks {
     pub(crate) picture_line_place: PictureLinePlace,
     /// See [`MetafileTopAscent`].
     pub(crate) metafile_top_ascent: MetafileTopAscent,
+    /// See [`EmfFrameSpan`].
+    pub(crate) emf_frame_span: EmfFrameSpan,
     /// See [`EastAsianUnderline`].
     pub(crate) east_asian_underline: EastAsianUnderline,
     /// See [`NumberForms`].
@@ -7583,7 +7767,7 @@ pub struct Quirks {
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 298] = [
+pub const NAMES: [&str; 305] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -7620,10 +7804,13 @@ pub const NAMES: [&str; 298] = [
     RowLineRoom::NAME,
     MergedTopRoom::NAME,
     MergedCellFill::NAME,
+    CellLineFills::NAME,
+    CellShadingOverride::NAME,
     RowEndBorders::NAME,
     SplitMergeAlign::NAME,
     CarriedMergeMove::NAME,
     NestedRowMinimum::NAME,
+    NestedPartFoot::NAME,
     FloatingTableBreaks::NAME,
     LaterPartWidows::NAME,
     SplitRowFills::NAME,
@@ -7675,6 +7862,8 @@ pub const NAMES: [&str; 298] = [
     SpacedColumns::NAME,
     SpacedTableBreaks::NAME,
     AutofitGrid::NAME,
+    WideGrid::NAME,
+    CharGridRightIndent::NAME,
     StyleRegionBorders::NAME,
     ContinuousSectionEnd::NAME,
     PageBreakBeforeSpace::NAME,
@@ -7814,6 +8003,7 @@ pub const NAMES: [&str; 298] = [
     LonePageBreakBorders::NAME,
     LeadingBreakBorders::NAME,
     BoxCorners::NAME,
+    TableJoints::NAME,
     FourComponentInks::NAME,
     ComplexItalicFace::NAME,
     ChartAxisRoom::NAME,
@@ -7876,6 +8066,7 @@ pub const NAMES: [&str; 298] = [
     UnderlineForms::NAME,
     PictureLinePlace::NAME,
     MetafileTopAscent::NAME,
+    EmfFrameSpan::NAME,
     EastAsianUnderline::NAME,
     NumberForms::NAME,
     PageBorderCorners::NAME,
@@ -7963,10 +8154,13 @@ impl Quirks {
             row_line_room: one(variant)?,
             merged_top_room: one(variant)?,
             merged_cell_fill: one(variant)?,
+            cell_line_fills: one(variant)?,
+            cell_shading_override: one(variant)?,
             row_end_borders: one(variant)?,
             split_merge_align: one(variant)?,
             carried_merge_move: one(variant)?,
             nested_row_minimum: one(variant)?,
+            nested_part_foot: one(variant)?,
             floating_table_breaks: one(variant)?,
             later_part_widows: one(variant)?,
             split_row_fills: one(variant)?,
@@ -8018,6 +8212,8 @@ impl Quirks {
             spaced_columns: one(variant)?,
             spaced_table_breaks: one(variant)?,
             autofit_grid: one(variant)?,
+            wide_grid: one(variant)?,
+            char_grid_right_indent: one(variant)?,
             style_region_borders: one(variant)?,
             continuous_section_end: one(variant)?,
             page_break_before_space: one(variant)?,
@@ -8157,6 +8353,7 @@ impl Quirks {
             lone_page_break_borders: one(variant)?,
             leading_break_borders: one(variant)?,
             box_corners: one(variant)?,
+            table_joints: one(variant)?,
             four_component_inks: one(variant)?,
             complex_italic_face: one(variant)?,
             chart_axis_room: one(variant)?,
@@ -8219,6 +8416,7 @@ impl Quirks {
             underline_forms: one(variant)?,
             picture_line_place: one(variant)?,
             metafile_top_ascent: one(variant)?,
+            emf_frame_span: one(variant)?,
             east_asian_underline: one(variant)?,
             number_forms: one(variant)?,
             page_border_corners: one(variant)?,
@@ -8274,10 +8472,13 @@ impl Quirks {
             chosen(self.row_line_room),
             chosen(self.merged_top_room),
             chosen(self.merged_cell_fill),
+            chosen(self.cell_line_fills),
+            chosen(self.cell_shading_override),
             chosen(self.row_end_borders),
             chosen(self.split_merge_align),
             chosen(self.carried_merge_move),
             chosen(self.nested_row_minimum),
+            chosen(self.nested_part_foot),
             chosen(self.floating_table_breaks),
             chosen(self.later_part_widows),
             chosen(self.split_row_fills),
@@ -8329,6 +8530,8 @@ impl Quirks {
             chosen(self.spaced_columns),
             chosen(self.spaced_table_breaks),
             chosen(self.autofit_grid),
+            chosen(self.wide_grid),
+            chosen(self.char_grid_right_indent),
             chosen(self.style_region_borders),
             chosen(self.continuous_section_end),
             chosen(self.page_break_before_space),
@@ -8468,6 +8671,7 @@ impl Quirks {
             chosen(self.lone_page_break_borders),
             chosen(self.leading_break_borders),
             chosen(self.box_corners),
+            chosen(self.table_joints),
             chosen(self.four_component_inks),
             chosen(self.complex_italic_face),
             chosen(self.chart_axis_room),
@@ -8530,6 +8734,7 @@ impl Quirks {
             chosen(self.underline_forms),
             chosen(self.picture_line_place),
             chosen(self.metafile_top_ascent),
+            chosen(self.emf_frame_span),
             chosen(self.east_asian_underline),
             chosen(self.number_forms),
             chosen(self.page_border_corners),

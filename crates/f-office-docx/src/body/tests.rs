@@ -1584,6 +1584,38 @@ fn reads_the_picture_inside_the_effect_extent() {
 }
 
 #[test]
+fn truncates_inline_picture_effect_extent_toward_zero_twips() {
+    let parse = |l: i64, t: i64, r: i64, b: i64| {
+        let body = body(&format!(
+            r#"<w:p><w:r><w:drawing xmlns:wp="{WP}" xmlns:a="{A}" xmlns:pic="{PIC}" xmlns:r="{R}"><wp:inline><wp:extent cx="1270000" cy="1016000"/><wp:effectExtent l="{l}" t="{t}" r="{r}" b="{b}"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rId4"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
+        ));
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("no paragraph");
+        };
+        let Content::Object {
+            width,
+            height,
+            picture: Some(picture),
+            ..
+        } = &paragraph.runs[0].content[0]
+        else {
+            panic!("no picture");
+        };
+        (*width, *height, picture.left, picture.top)
+    };
+    let twip = Length::from_units(Length::UNITS_PER_TWIP);
+    // 6033 EMU = 9.501 twips -> truncates to 9 twips for placement, keeps exact EMUs for room.
+    let (width, height, left, top) = parse(6033, 634, 318, 317);
+    assert_eq!(left, twip * 9);
+    assert_eq!(top, Length::ZERO);
+    assert_eq!(width, Length::from_units((1_270_000 + 6033 + 318) * 2));
+    assert_eq!(height, Length::from_units((1_016_000 + 634 + 317) * 2));
+    // Negative fractional values truncate toward zero to 0 twips.
+    let (_, _, neg_left, neg_top) = parse(-318, -634, 0, 0);
+    assert_eq!((neg_left, neg_top), (Length::ZERO, Length::ZERO));
+}
+
+#[test]
 fn reads_stories_and_breaks_outside_runs() {
     let doc = Document::parse(
         format!(r#"<w:hdr xmlns:w="{W}"><w:p><w:r><w:t>a</w:t></w:r><w:br/></w:p><w:tbl/><w:p/></w:hdr>"#)

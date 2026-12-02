@@ -700,14 +700,14 @@ impl Layout<'_> {
     }
 
     /// Paints the picture of an inline object that starts at `x`, with the bottom of the
-    /// object's box on the exact baseline, or raised or lowered with its run. A picture that
-    /// drops stands `drop` lower.
+    /// object's box on the exact baseline, or raised or lowered with its run.
     fn picture(&mut self, piece: Piece, x: Length, origin: &Origin) {
         let Piece::Object {
             width,
             height,
             raised,
             picture: Some(index),
+            run_face,
             ..
         } = piece
         else {
@@ -716,14 +716,21 @@ impl Layout<'_> {
         let Some(picture) = self.output.pictures.get(index).cloned() else {
             return;
         };
-        let drop = if picture.drops {
-            origin.drop
+        // Inline VML pictures (`<w:pict>` and `<w:object>`) follow their run's script shift
+        // (`w:vertAlign` subscript/superscript) in addition to `w:position`, without changing line
+        // height or clipping at the unshifted paragraph band. DrawingML `<wp:inline>` pictures
+        // ignore `w:vertAlign`.
+        let script_rise = if picture.from_vml {
+            run_face
+                .and_then(|face| self.shaper.faces().get(face))
+                .map_or(Length::ZERO, |face| face.rise)
         } else {
             Length::ZERO
         };
+        let shift = raised + script_rise;
         // A picture stands on the exact baseline and starts at the exact place of its line,
         // neither of which lands on the device grid, unless its image lies on the device's dots.
-        let top = origin.unrounded_baseline + drop - height - raised;
+        let top = origin.unrounded_baseline - height - shift;
         let exact_x = x + origin.grid_shift;
         let upright = match self.column.within {
             Within::TurnedFrame(_, turn, _) => {
@@ -754,9 +761,10 @@ impl Layout<'_> {
                 None,
             ),
             None if picture.lies_on_device_dots() => {
-                let bottom = origin.baseline + drop - raised;
+                let bottom = origin.baseline - shift;
                 let (drawn, dot_shift) =
                     self.picture_on_dots(&picture, (x, bottom), (top, box_cut));
+                let band_shift = (dot_shift.0 - script_rise, dot_shift.1 - script_rise);
                 let clip = defer_paragraph
                     .then(|| {
                         self.paragraph_picture_clip(
@@ -764,7 +772,7 @@ impl Layout<'_> {
                             base,
                             drawn.image,
                             drawn.bounds,
-                            Some(dot_shift),
+                            Some(band_shift),
                         )
                     })
                     .flatten();
@@ -772,9 +780,17 @@ impl Layout<'_> {
             }
             None => {
                 let drawn = self.picture_items_in(&picture, exact_x, top, box_cut);
+                let band_shift =
+                    (script_rise != Length::ZERO).then_some((-script_rise, -script_rise));
                 let clip = defer_paragraph
                     .then(|| {
-                        self.paragraph_picture_clip(&picture, base, drawn.image, drawn.bounds, None)
+                        self.paragraph_picture_clip(
+                            &picture,
+                            base,
+                            drawn.image,
+                            drawn.bounds,
+                            band_shift,
+                        )
                     })
                     .flatten();
                 (drawn.items, clip)
@@ -800,7 +816,7 @@ impl Layout<'_> {
         if image.is_empty() {
             return None;
         }
-        let column = (!picture.drops && self.story.is_none() && self.columns.len() >= 2)
+        let column = (!picture.from_vml && self.story.is_none() && self.columns.len() >= 2)
             .then_some(self.column_index);
         Some(crate::layout::page_items::ParagraphPictureClip {
             entries: (base + image.start)..(base + image.end),
@@ -924,7 +940,9 @@ impl Layout<'_> {
                 picture, drawing, ..
             } => {
                 let drawingml = match (picture, drawing) {
-                    (Some(index), _) => self.output.pictures.get(index).is_some_and(|p| !p.drops),
+                    (Some(index), _) => {
+                        self.output.pictures.get(index).is_some_and(|p| !p.from_vml)
+                    }
                     (_, Some(index)) => self
                         .output
                         .drawing(index)
@@ -1716,29 +1734,31 @@ pub(in crate::layout) fn drawn_x(
     at(p.at + (drawn * step).div_round(steps), Some(spacing))
 }
 
-/// Role of a glyph in a note's reference mark or an endnote's own mark.
+/// Role of a glyph in a footnote or endnote reference mark or own mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum MarkRole {
     #[default]
     None,
-    /// First glyph of a footnote reference (`Piece::Note`).
-    FootnoteStart,
-    /// First glyph of an auto-numbered endnote reference (`Piece::Endnote`).
-    EndnoteRefStart,
-    /// Later glyph of an auto-numbered endnote reference (`Piece::Endnote`) or any glyph of an
-    /// endnote's own mark (`Piece::EndnoteMarkEnd`).
-    EndnoteMarkGlyph,
+    /// First glyph of an auto-numbered footnote or endnote reference (`Piece::Note`,
+    /// `Piece::Endnote`).
+    NoteRefStart,
+    /// Later glyph of an auto-numbered footnote or endnote reference or any glyph of a footnote
+    /// or endnote's own mark (`Piece::NoteMarkEnd`, `Piece::EndnoteMarkEnd`).
+    NoteMarkGlyph,
 }
 
 /// Assigns `first_role` to the first of `count` glyphs ending at `end`, and
-/// `MarkRole::EndnoteMarkGlyph` to any remaining glyphs in that span.
-fn assign_endnote_roles(
+/// `MarkRole::NoteMarkGlyph` to any remaining glyphs in that span.
+fn assign_note_roles(
     line: &Line,
     roles: &mut [MarkRole],
     end: usize,
     count: u16,
     first_role: MarkRole,
 ) {
+    if count == 0 {
+        return;
+    }
     let Some(first) = end.checked_sub(usize::from(count)) else {
         return;
     };
@@ -1755,44 +1775,21 @@ fn assign_endnote_roles(
         *role = if offset == 0 {
             first_role
         } else {
-            MarkRole::EndnoteMarkGlyph
+            MarkRole::NoteMarkGlyph
         };
     }
 }
 
 /// For each piece of `line`, its role in a footnote or endnote mark.
 fn note_mark_starts(line: &Line) -> Vec<MarkRole> {
-    let glyph_at = |k: usize| match line.placed.get(k) {
-        Some(Placed {
-            piece: Piece::Glyph(glyph),
-            ..
-        }) => Some(*glyph),
-        _ => None,
-    };
     let mut roles = vec![MarkRole::None; line.placed.len()];
     for (index, placed) in line.placed.iter().enumerate() {
         match placed.piece {
-            Piece::Note(_) => {
-                let Some(last) = index.checked_sub(1).filter(|&k| glyph_at(k).is_some()) else {
-                    continue;
-                };
-                let face = glyph_at(last).map(|glyph| glyph.face);
-                let mut first = last;
-                while let Some(before) = first.checked_sub(1) {
-                    if glyph_at(before).map(|glyph| glyph.face) != face {
-                        break;
-                    }
-                    first = before;
-                }
-                if let Some(role) = roles.get_mut(first) {
-                    *role = MarkRole::FootnoteStart;
-                }
+            Piece::Note(_, count) | Piece::Endnote(count) => {
+                assign_note_roles(line, &mut roles, index, count, MarkRole::NoteRefStart);
             }
-            Piece::Endnote(count) => {
-                assign_endnote_roles(line, &mut roles, index, count, MarkRole::EndnoteRefStart);
-            }
-            Piece::EndnoteMarkEnd(count) => {
-                assign_endnote_roles(line, &mut roles, index, count, MarkRole::EndnoteMarkGlyph);
+            Piece::NoteMarkEnd(count) | Piece::EndnoteMarkEnd(count) => {
+                assign_note_roles(line, &mut roles, index, count, MarkRole::NoteMarkGlyph);
             }
             _ => {}
         }
@@ -2491,9 +2488,8 @@ impl EdgeGlyphs {
     fn note_mark(&mut self, device: &Device, index: usize) {
         match self.note_marks.get(index).copied().unwrap_or_default() {
             MarkRole::None => {}
-            MarkRole::FootnoteStart => self.edge.at_note_mark(device),
-            MarkRole::EndnoteRefStart => self.edge.at_endnote_start(device),
-            MarkRole::EndnoteMarkGlyph => self.edge.at_endnote_step(device),
+            MarkRole::NoteRefStart => self.edge.at_note_ref_start(device),
+            MarkRole::NoteMarkGlyph => self.edge.at_note_mark_step(device),
         }
     }
 
@@ -2610,7 +2606,10 @@ impl EdgeGlyphs {
             self.objects.restart();
             self.finish(run);
             self.tabs.after_gap(index, placed);
-        } else if matches!(placed.piece, Piece::NoteMarkEnd | Piece::EndnoteMarkEnd(_)) {
+        } else if matches!(
+            placed.piece,
+            Piece::NoteMarkEnd(_) | Piece::EndnoteMarkEnd(_)
+        ) {
             self.edge.after_note_mark(device);
         }
     }
@@ -3179,21 +3178,23 @@ mod tests {
     }
 
     #[test]
-    fn a_footnote_mark_starts_at_the_first_glyph_of_the_marks_face_before_the_note() {
+    fn a_footnote_mark_assigns_roles_by_glyph_count_without_absorbing_preceding_same_face() {
         use crate::lines::{Line, NoteNumber};
         use crate::text::Glyph;
-        // Text in face 0, a two-digit mark in face 1, the note's mark without width, then one
-        // glyph in face 0 and a second note: the mark of each note starts at the first of the
-        // glyphs right before it that share the face of the last of them, and a piece that is
-        // not a glyph ends the run back.
+        // Text in face 0, a same-face superscript space in face 1 followed by a two-digit mark
+        // in face 1, a custom mark (count 0), then a one-digit mark in face 0: each auto-numbered
+        // footnote mark spans only its own glyph count and never absorbs a preceding same-face
+        // glyph or custom-mark text.
         let pieces = [
             Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'a')),
-            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'b')),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(1), ' ')),
             Piece::Glyph(Glyph::plain(FaceIndex::nth(1), '1')),
             Piece::Glyph(Glyph::plain(FaceIndex::nth(1), '2')),
-            Piece::Note(NoteNumber::of_index(0)),
-            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'c')),
-            Piece::Note(NoteNumber::of_index(1)),
+            Piece::Note(NoteNumber::of_index(0), 2),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), '*')),
+            Piece::Note(NoteNumber::of_index(1), 0),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), '3')),
+            Piece::Note(NoteNumber::of_index(2), 1),
         ];
         let line = Line {
             placed: pieces
@@ -3214,17 +3215,19 @@ mod tests {
             [
                 super::MarkRole::None,
                 super::MarkRole::None,
-                super::MarkRole::FootnoteStart,
+                super::MarkRole::NoteRefStart,
+                super::MarkRole::NoteMarkGlyph,
                 super::MarkRole::None,
                 super::MarkRole::None,
-                super::MarkRole::FootnoteStart,
+                super::MarkRole::None,
+                super::MarkRole::NoteRefStart,
                 super::MarkRole::None,
             ]
         );
     }
 
     #[test]
-    fn endnote_marks_assign_start_and_step_roles_by_glyph_count() {
+    fn endnote_and_footnote_own_marks_assign_start_and_step_roles_by_glyph_count() {
         use crate::lines::Line;
         use crate::text::Glyph;
         let pieces = [
@@ -3235,6 +3238,9 @@ mod tests {
             Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'x')),
             Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'i')),
             Piece::EndnoteMarkEnd(2),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), '1')),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), '0')),
+            Piece::NoteMarkEnd(2),
         ];
         let line = Line {
             placed: pieces
@@ -3253,11 +3259,14 @@ mod tests {
             super::note_mark_starts(&line),
             [
                 super::MarkRole::None,
-                super::MarkRole::EndnoteRefStart,
-                super::MarkRole::EndnoteMarkGlyph,
+                super::MarkRole::NoteRefStart,
+                super::MarkRole::NoteMarkGlyph,
                 super::MarkRole::None,
-                super::MarkRole::EndnoteMarkGlyph,
-                super::MarkRole::EndnoteMarkGlyph,
+                super::MarkRole::NoteMarkGlyph,
+                super::MarkRole::NoteMarkGlyph,
+                super::MarkRole::None,
+                super::MarkRole::NoteMarkGlyph,
+                super::MarkRole::NoteMarkGlyph,
                 super::MarkRole::None,
             ]
         );

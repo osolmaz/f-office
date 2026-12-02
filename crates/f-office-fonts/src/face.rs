@@ -13,7 +13,7 @@ use skrifa::raw::tables::os2::SelectionFlags;
 use crate::bilevel::KeptHinters;
 use crate::file::{FaceOrigin, FaceSource};
 use crate::ligature::Lookups;
-use crate::script_glyphs::ScriptGlyphs;
+use crate::script_glyphs::{FigureGlyphs, ScriptGlyphs};
 use crate::{FamilyName, FontBytes, FontError, FontMetrics};
 
 /// The OpenType weight class of a regular face.
@@ -179,6 +179,8 @@ pub(crate) struct Face {
     pub(crate) flattened_accents: OnceLock<ScriptGlyphs>,
     /// The lookups of the `dtls` feature, read when they are first needed.
     pub(crate) dotless_forms: OnceLock<ScriptGlyphs>,
+    /// The figure-form lookups (`pnum`, `tnum`, `lnum`, `onum`), read when they are first needed.
+    pub(crate) figure_glyphs: OnceLock<FigureGlyphs>,
     /// The bi-level advances computed so far, by pixels per em and glyph, with `None` where
     /// the face's instructions give none.
     pub(crate) bi_level: Mutex<BTreeMap<(u16, u16), Option<i32>>>,
@@ -219,6 +221,7 @@ impl Face {
             script_glyphs: OnceLock::new(),
             flattened_accents: OnceLock::new(),
             dotless_forms: OnceLock::new(),
+            figure_glyphs: OnceLock::new(),
             bi_level: Mutex::default(),
             device: Mutex::default(),
             bi_level_hinters: Mutex::default(),

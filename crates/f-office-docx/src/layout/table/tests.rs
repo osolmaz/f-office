@@ -29,6 +29,9 @@ mod floating_lefts;
 mod floating_tables;
 mod floating_tops;
 mod keeps;
+mod line_fills;
+mod nested_foot;
+mod own_shading;
 mod pages;
 mod spaced_breaks;
 mod top_dots;
@@ -3317,4 +3320,212 @@ fn realigns_inline_table_across_mirrored_pages_and_columns() {
     let (pz, xz, _) = find(&list_mirror, 'Z');
     assert_eq!((pw, pz), (0, 1));
     assert_eq!((xz - xw) / Length::UNITS_PER_TWIP, 720);
+}
+
+/// The step in twips from the text of the first to the text of the second cell of a table of
+/// automatic layout in mode 15 in a text column of 9,360 twips, whose cells ask for `cells` twips
+/// on a saved grid `grid`, holding the texts `first` and "b", under the quirk `wide`.
+fn wide_grid_step(
+    props: &str,
+    first: &str,
+    cells: [i64; 2],
+    grid: [i64; 2],
+    wide: crate::quirks::WideGrid,
+) -> i64 {
+    let section = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#;
+    let cell = |width: i64, text: &str| {
+        format!(
+            r#"<w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>{}"#,
+            p(text)
+        )
+    };
+    let (a, b) = (cell(cells[0], first), cell(cells[1], "b"));
+    let body = table(props, &grid, &[("", &[&a, &b])]) + section;
+    let target = on_base_with(|p| p.with_variant(wide));
+    let list = pass_with(
+        &body,
+        (NORMAL, Some(15)),
+        None,
+        Numbering::default(),
+        target,
+    )
+    .list;
+    (find(&list, 'b').1 - find(&list, 'a').1) / Length::UNITS_PER_TWIP
+}
+
+#[test]
+fn narrows_a_grid_wider_than_its_room_to_the_room_under_least_and_rest() {
+    // Cells of 9,000 and 3,000 twips on the same grid ask for 12,000 twips in a room of 9,360:
+    // under `LeastAndRest` each column keeps its least width, one letter and the cell margins,
+    // and the columns share the rest in proportion to 9,000 and 3,000 less those, so that the
+    // first column is about 7,000 twips wide. The saved grid keeps 9,000.
+    use crate::quirks::WideGrid::{LeastAndRest, Saved};
+    assert_eq!(
+        wide_grid_step("", "a", [9000, 3000], [9000, 3000], Saved),
+        9000
+    );
+    let narrowed = wide_grid_step("", "a", [9000, 3000], [9000, 3000], LeastAndRest);
+    assert!((6950..=7030).contains(&narrowed), "{narrowed}");
+    // A long word in the first cell raises its least width, so the first column keeps more.
+    let long = wide_grid_step(
+        "",
+        &"a".repeat(40),
+        [9000, 3000],
+        [9000, 3000],
+        LeastAndRest,
+    );
+    assert!(long > narrowed, "{long} {narrowed}");
+}
+
+#[test]
+fn keeps_a_grid_that_fits_its_room_or_whose_least_widths_do_not_under_least_and_rest() {
+    // A grid of 6,000 twips fits the room, and a word of 200 letters is wider than the room:
+    // both keep the saved grid.
+    use crate::quirks::WideGrid::{LeastAndRest, Saved};
+    for (first, cells, grid) in [
+        ("a", [9000, 3000], [3000, 3000]),
+        (&*"a".repeat(200), [9000, 3000], [9000, 3000]),
+    ] {
+        assert_eq!(
+            wide_grid_step("", first, cells, grid, LeastAndRest),
+            wide_grid_step("", first, cells, grid, Saved)
+        );
+    }
+}
+
+#[test]
+fn keeps_a_grid_as_wide_as_the_text_column_with_thick_lines_under_least_and_rest() {
+    // A right-to-left table whose grid fills the text column of 9,360 twips exactly, with outer
+    // and inside lines of 1.5 pt: its room less half its lines and its leading shift is a little
+    // narrower than the column, but the grid stays within the column, so it keeps its grid.
+    use crate::quirks::WideGrid::{LeastAndRest, Saved};
+    let line =
+        |side: &str| format!(r#"<w:{side} w:val="single" w:sz="12" w:space="0" w:color="auto"/>"#);
+    let props = format!(
+        "<w:bidiVisual/><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>{}{}{}</w:tblBorders>",
+        line("left"),
+        line("right"),
+        line("insideV")
+    );
+    assert_eq!(
+        wide_grid_step(&props, "a", [4680, 4680], [4680, 4680], LeastAndRest),
+        wide_grid_step(&props, "a", [4680, 4680], [4680, 4680], Saved)
+    );
+}
+
+fn cell_nested_wrap_doc(
+    left_pt: i64,
+    height_pt: i64,
+    dist_b_emu: i64,
+    wrap: &str,
+    auto_fit: bool,
+    nested_w_twips: i64,
+) -> String {
+    let x_emu = left_pt * 12_700;
+    let w_emu = 150 * 12_700;
+    let h_emu = height_pt * 12_700;
+    let fit = if auto_fit { "<a:spAutoFit/>" } else { "" };
+    let anchor = format!(
+        r#"<w:r><w:drawing><wp:anchor distT="0" distB="{dist_b_emu}" distL="114300" distR="114300" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>{x_emu}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>127000</wp:posOffset></wp:positionV><wp:extent cx="{w_emu}" cy="{h_emu}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>{wrap}<wp:docPr id="1" name="box"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{w_emu}" cy="{h_emu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>x</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0">{fit}</wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"#
+    );
+    let nested = table(
+        &format!(r#"<w:tblW w:w="{nested_w_twips}" w:type="dxa"/>"#),
+        &[nested_w_twips],
+        &[("", &[&p("n")])],
+    );
+    let cell1 = format!("<w:p>{anchor}<w:r><w:t>a</w:t></w:r></w:p>{nested}");
+    let outer_props = r#"<w:tblW w:w="9360" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar>"#;
+    table(outer_props, &[9360], &[("", &[&cell1]), ("", &[&p("r")])])
+}
+
+#[test]
+fn nested_table_clears_or_fits_beside_cell_square_wrap() {
+    let sq = r#"<wp:wrapSquare wrapText="bothSides"/>"#;
+    let wide_15 = lay_out(
+        &cell_nested_wrap_doc(300, 70, 45_720, sq, false, 8000),
+        SINGLE,
+        Some(15),
+    );
+    let wide_14 = lay_out(
+        &cell_nested_wrap_doc(300, 70, 45_720, sq, false, 8000),
+        SINGLE,
+        Some(14),
+    );
+    let narrow_right = lay_out(
+        &cell_nested_wrap_doc(300, 70, 45_720, sq, false, 4000),
+        SINGLE,
+        Some(15),
+    );
+    let narrow_left = lay_out(
+        &cell_nested_wrap_doc(0, 70, 45_720, sq, false, 4000),
+        SINGLE,
+        Some(15),
+    );
+    let none = lay_out(
+        &cell_nested_wrap_doc(300, 70, 45_720, "<wp:wrapNone/>", false, 8000),
+        SINGLE,
+        Some(15),
+    );
+
+    // Wide nested table clears below the right-side square wrap in both modes 15 and 14.
+    assert_eq!(find(&wide_15, 'n').2, find(&wide_14, 'n').2);
+    assert!(
+        find(&wide_15, 'n').2 > find(&none, 'n').2,
+        "wide nested table must drop below wrapSquare: {} vs {}",
+        find(&wide_15, 'n').2,
+        find(&none, 'n').2
+    );
+
+    // Narrow nested table stays at the same height beside a right-side wrap, and shifts right of
+    // a left-side wrap.
+    assert_eq!(find(&narrow_right, 'n').2, find(&none, 'n').2);
+    assert_eq!(find(&narrow_left, 'n').2, find(&none, 'n').2);
+    assert!(
+        find(&narrow_left, 'n').1 > find(&narrow_right, 'n').1,
+        "narrow nested table must shift right of left wrapSquare: {} vs {}",
+        find(&narrow_left, 'n').1,
+        find(&narrow_right, 'n').1
+    );
+}
+
+#[test]
+fn cell_floor_uses_fitted_autofit_height_and_modern_bottom_distance() {
+    let sq = r#"<wp:wrapSquare wrapText="bothSides"/>"#;
+    // Narrow nested table beside a 70 pt tall wrapSquare with distB = 3.6 pt:
+    // mode 15 extends the row by distB while mode 14 stops at the box's bottom.
+    let m15 = lay_out(
+        &cell_nested_wrap_doc(300, 70, 45_720, sq, false, 4000),
+        SINGLE,
+        Some(15),
+    );
+    let m14 = lay_out(
+        &cell_nested_wrap_doc(300, 70, 45_720, sq, false, 4000),
+        SINGLE,
+        Some(14),
+    );
+    assert!(
+        find(&m15, 'r').2 > find(&m14, 'r').2,
+        "mode 15 row2 must lie below mode 14 row2 by distB: {} vs {}",
+        find(&m15, 'r').2,
+        find(&m14, 'r').2
+    );
+
+    // An spAutoFit text box with a 110 pt declared extent and one short line uses its fitted
+    // height for the cell floor, so row 2 sits well above where the 110 pt fixed box puts it.
+    let autofit = lay_out(
+        &cell_nested_wrap_doc(300, 110, 45_720, sq, true, 4000),
+        SINGLE,
+        Some(15),
+    );
+    let fixed = lay_out(
+        &cell_nested_wrap_doc(300, 110, 45_720, sq, false, 4000),
+        SINGLE,
+        Some(15),
+    );
+    assert!(
+        find(&autofit, 'r').2 < find(&fixed, 'r').2,
+        "spAutoFit cell floor must use fitted height rather than declared cy: {} vs {}",
+        find(&autofit, 'r').2,
+        find(&fixed, 'r').2
+    );
 }

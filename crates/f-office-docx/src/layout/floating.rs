@@ -353,10 +353,10 @@ impl Layout<'_> {
         let y = self.below_top_margin(drawing, y, size, paragraph);
         let (upward, pinned) = self.upward_wrap_slot(drawing);
         let y = pinned.as_ref().map_or(y, |p| p.y);
-        self.lower_cell_floor(drawing, y + size.height, cell_top.is_some());
-        // A text box that fits its text keeps the text out of its side down to the bottom of
-        // the fitted box.
+        // A text box that fits its text keeps the text out of its side and extends its cell down
+        // to the bottom of the fitted box.
         let height = self.drawn_height(drawing, size, (x, y));
+        self.lower_cell_floor(drawing, y + height, cell_top.is_some());
         self.record_floating_wrap(
             drawing,
             (x, y, size, height, paragraph),
@@ -685,7 +685,18 @@ impl Layout<'_> {
             return;
         }
         let wraps = drawing.wrap.is_some();
-        self.cell_floor = self.cell_floor.map(|floor| floor.lowered(bottom, wraps));
+        let wrap_below = if self.uses_modern_floating_layout() {
+            match drawing.wrap {
+                Some(Wrap::TopAndBottom { below, .. }) => below,
+                Some(Wrap::Beside { distances, .. }) => distances.bottom,
+                None => Length::ZERO,
+            }
+        } else {
+            Length::ZERO
+        };
+        self.cell_floor = self
+            .cell_floor
+            .map(|floor| floor.lowered(bottom + wrap_below, wraps));
     }
 
     /// The margins from which a floating drawing of the body places itself down the page, and
@@ -2087,6 +2098,7 @@ impl Layout<'_> {
             })
             .unzip();
         let column_left = self.column.left;
+        let column_right = column_left + self.column.width;
         let left = column_left + start;
         let right = left + width;
         let quirks = &self.context.quirks;
@@ -2100,7 +2112,11 @@ impl Layout<'_> {
                 )
             })
             .min()?;
-        let mut pieces = vec![(left, right)];
+        // Subtract wraps from the unindented column span (widened when negative indents reach
+        // outside the column) so the minimum-strip check tests column room beside each wrap.
+        let span_left = column_left.min(left);
+        let span_right = column_right.max(right);
+        let mut pieces = vec![(span_left, span_right)];
         for &(square_left, square_right) in &across {
             pieces = pieces
                 .into_iter()
@@ -2109,13 +2125,6 @@ impl Layout<'_> {
                 .collect();
         }
         let chosen = chosen_pieces(&meeting, &across, pieces);
-        let Some(&(a, b)) = chosen.first() else {
-            // Beside an outline, the line meets the wraps again where its steps end.
-            if meeting.iter().any(|s| s.outline.is_some()) {
-                return Some(Beside::Step(first_end));
-            }
-            return Some(Beside::Below(first_end));
-        };
         // Beside a wrap on its left, the line starts at the wrap edge and keeps part of its
         // start past it.
         let past = |edge: Length| {
@@ -2124,22 +2133,30 @@ impl Layout<'_> {
             });
             if whole { start } else { kept }
         };
-        let place = |(a, b): (Length, Length)| {
+        let modern = self.uses_modern_floating_layout();
+        let place = |(a, b): (Length, Length)| -> Option<NarrowedPiece> {
             let edge = (a > left).then(|| a - column_left);
             let from = edge.map_or(start, |edge| edge + past(a));
-            NarrowedPiece {
-                start: from,
-                width: (b - column_left - from).min(width),
-                edge,
+            let raw_width = b.min(right) - (column_left + from);
+            if modern && raw_width <= Length::ZERO {
+                return None;
             }
+            Some(NarrowedPiece {
+                start: from,
+                width: raw_width.max(Length::ZERO).min(width),
+                edge,
+            })
+        };
+        let mut placed = chosen.into_iter().filter_map(place);
+        let Some(first) = placed.next() else {
+            // Beside an outline, the line meets the wraps again where its steps end.
+            if meeting.iter().any(|s| s.outline.is_some()) {
+                return Some(Beside::Step(first_end));
+            }
+            return Some(Beside::Below(first_end));
         };
         let line_steps = meeting.iter().any(|s| s.line_steps);
-        Some(Beside::Line(
-            place((a, b)),
-            first_end,
-            line_steps,
-            chosen.iter().skip(1).map(|&piece| place(piece)).collect(),
-        ))
+        Some(Beside::Line(first, first_end, line_steps, placed.collect()))
     }
 
     /// The height of the band down from a line's top over which the line `size` meets the wraps

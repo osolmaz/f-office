@@ -91,4 +91,4 @@ export function EmbeddedDoc({ file }: { file: File }) {
 
 ## License
 
-Licensed under `Apache-2.0`.
+Licensed under `MIT`.

@@ -154,8 +154,7 @@ fn reads_a_picture_in_its_line_with_its_css_size() {
     assert_eq!(height, Length::from_units(75 * 25_400 + 5_080));
     assert_eq!(picture.embed, "rId8");
     assert_eq!((picture.width, picture.height), (width, height));
-    // On a line of multiple spacing without text, it stands lower than the baseline.
-    assert!(picture.drops);
+    assert!(picture.from_vml);
     // A picture is not a floating shape.
     assert_eq!(
         read_floating(&mut PartReader::new(&doc), doc.root().unwrap()),
@@ -258,7 +257,7 @@ fn reads_a_floating_picture_without_the_look_of_its_shape() {
     let picture = floating.picture.unwrap();
     assert_eq!(picture.embed, "rId1");
     assert_eq!((picture.width, picture.height), size);
-    assert!(!picture.drops);
+    assert!(picture.from_vml);
 }
 
 #[test]

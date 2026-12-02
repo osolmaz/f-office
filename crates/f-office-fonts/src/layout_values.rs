@@ -49,8 +49,9 @@ pub enum ValueKind {
     /// glyph's advance and box.
     Ligatures,
     /// The other glyphs that a character takes: its script glyphs
-    /// ([`FontDb::script_glyph`]), its flattened accent ([`FontDb::flattened_accent`]) and its
-    /// dotless form ([`FontDb::dotless_form`]), each by the glyph's advance and box.
+    /// ([`FontDb::script_glyph`]), its flattened accent ([`FontDb::flattened_accent`]), its
+    /// dotless form ([`FontDb::dotless_form`]) and its OpenType figure forms
+    /// ([`FontDb::figure_glyph`]), each by the glyph's advance and box.
     Forms,
     /// The values of the `MATH` table that the layout reads: the constants and each
     /// character's values.
@@ -478,8 +479,50 @@ impl Reader<'_> {
         }
     }
 
-    /// The script glyphs, flattened accents and dotless forms of each character.
+    /// The script glyphs, flattened accents, dotless forms and OpenType figure forms of each
+    /// character.
     fn forms(&mut self) {
+        use crate::{NumberForm, NumberSpacing};
+
+        const FIGURE_FORMS: [(&str, NumberSpacing, NumberForm); 8] = [
+            (
+                "proportional figure",
+                NumberSpacing::Proportional,
+                NumberForm::Default,
+            ),
+            (
+                "tabular figure",
+                NumberSpacing::Tabular,
+                NumberForm::Default,
+            ),
+            ("lining figure", NumberSpacing::Default, NumberForm::Lining),
+            (
+                "old-style figure",
+                NumberSpacing::Default,
+                NumberForm::OldStyle,
+            ),
+            (
+                "proportional lining figure",
+                NumberSpacing::Proportional,
+                NumberForm::Lining,
+            ),
+            (
+                "proportional old-style figure",
+                NumberSpacing::Proportional,
+                NumberForm::OldStyle,
+            ),
+            (
+                "tabular lining figure",
+                NumberSpacing::Tabular,
+                NumberForm::Lining,
+            ),
+            (
+                "tabular old-style figure",
+                NumberSpacing::Tabular,
+                NumberForm::OldStyle,
+            ),
+        ];
+
         let glyphs: Vec<(char, u32)> = self.glyphs.iter().map(|(&c, &g)| (c, g)).collect();
         for (c, glyph) in glyphs {
             let forms = [
@@ -498,6 +541,12 @@ impl Reader<'_> {
             for (name, form) in forms {
                 if let Some(form) = form {
                     let values = self.glyph_values(form);
+                    self.put(ValueKind::Forms, Place::CharacterValue(c, name), values);
+                }
+            }
+            for (name, spacing, form) in FIGURE_FORMS {
+                if let Some(figure) = self.db.figure_glyph(self.id, glyph, spacing, form) {
+                    let values = self.glyph_values(figure);
                     self.put(ValueKind::Forms, Place::CharacterValue(c, name), values);
                 }
             }

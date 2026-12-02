@@ -166,6 +166,7 @@ impl Layout<'_> {
         self.column = around.column.clone();
         self.move_to(end);
         self.previous = None;
+        self.cell_start = crate::layout::CellStart::after_table(self.column.cell.is_some());
         let resolved: Vec<_> = paragraphs.iter().map(|p| self.resolve(p)).collect();
         if resolved.first().is_some_and(starts_page) {
             return false;

@@ -9,8 +9,8 @@ use f_office_paint::Item;
 use f_office_units::{Edges, Length};
 
 use super::table::{CellClips, move_items};
-use crate::props::DashStyle;
 use lines::BorderLines;
+pub(in crate::layout) use lines::LineMark;
 
 mod lines;
 
@@ -453,14 +453,14 @@ impl PageItems {
         self.lines.holds(&self.entries, line)
     }
 
-    /// The dashes that the border line at the place `at` is to be drawn with, if any.
-    pub(in crate::layout) fn line_dash(&self, at: usize) -> Option<DashStyle> {
-        self.lines.dash(at)
+    /// The mark of the border line at the place `at`: its dashes and its side, if any.
+    pub(in crate::layout) fn line_mark(&self, at: usize) -> LineMark {
+        self.lines.mark(at)
     }
 
-    /// Adds the border line `line` after the others, to be drawn with `dash`.
-    pub(in crate::layout) fn push_line(&mut self, line: Item, dash: Option<DashStyle>) {
-        self.lines.push(self.entries.len(), dash, &line);
+    /// Adds the border line `line` after the others, with its mark `mark`.
+    pub(in crate::layout) fn push_line(&mut self, line: Item, mark: LineMark) {
+        self.lines.push(self.entries.len(), mark, &line);
         self.push(line);
     }
 
@@ -525,7 +525,7 @@ mod tests {
     use f_office_paint::{Item, Rect, Rgb};
     use f_office_units::{Edges, Length};
 
-    use super::PageItems;
+    use super::{LineMark, PageItems};
 
     fn rect(y: i64) -> Item {
         Item::Rect(Rect {
@@ -557,7 +557,7 @@ mod tests {
         let mut items = PageItems::new();
         items.push(rect(2));
         items.push(rect(0));
-        items.push_line(rect(1), None);
+        items.push_line(rect(1), LineMark::default());
         assert_eq!(items.place_of_line(&rect(1)), Some(2));
         assert_eq!(items.take_out(0), Some(rect(2)));
         assert_eq!(items.place_of_line(&rect(1)), Some(2));

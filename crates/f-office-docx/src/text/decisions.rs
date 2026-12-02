@@ -74,6 +74,8 @@ pub(super) struct DrawnEffects {
 pub struct ShaperSettings {
     /// Whether runs may turn on standard ligatures: not in a compatibility mode before 14.
     pub ligatures: bool,
+    /// Whether OpenType figure features (`w14:numSpacing`, `w14:numForm`) are enabled.
+    pub(crate) open_type_figures: crate::styles::OpenTypeFigures,
     /// Whether kerned runs close up pairs of East Asian punctuation marks, the document's
     /// setting.
     pub punctuation_kerning: PunctuationKerning,
@@ -105,6 +107,7 @@ impl ShaperSettings {
     pub fn of(settings: &Settings, quirks: &crate::quirks::Quirks, dot: crate::grid::Dot) -> Self {
         Self {
             ligatures: settings.mode_rules.joins_ligatures(),
+            open_type_figures: settings.open_type_figures,
             punctuation_kerning: settings.punctuation_kerning,
             full_width_spacing: settings.full_width_spacing,
             space_balance: settings.space_balance,

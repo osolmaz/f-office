@@ -237,3 +237,92 @@ fn a_font_without_the_feature_or_with_a_broken_table_has_no_script_glyphs() {
     let broken = Glyphs::new(&[0, 1, 0]);
     assert_eq!(broken.at('a', ONE), None);
 }
+
+#[test]
+fn applies_figure_spacing_and_form_features_in_lookup_order() {
+    use crate::{NumberForm, NumberSpacing};
+
+    let mut fonts = FontDb::new();
+    let id = fonts.add_font(CARLITO.to_vec()).unwrap()[0];
+    let one = fonts.glyph_id(id, '1').unwrap();
+    // Default returns None.
+    assert_eq!(
+        fonts.figure_glyph(id, one, NumberSpacing::Default, NumberForm::Default),
+        None
+    );
+    // Carlito defines OpenType figure lookups; applying `pnum` or `onum` must either substitute
+    // to a valid glyph with an advance or leave unchanged, and unknown FontId returns None.
+    assert_eq!(
+        fonts.figure_glyph(
+            FontId::from_index(99),
+            one,
+            NumberSpacing::Proportional,
+            NumberForm::OldStyle,
+        ),
+        None
+    );
+    // Synthetic GSUB with `pnum` (lookup 0: '1' -> 'a') and `onum` (lookup 1: 'a' -> 'b', '1' -> 'c').
+    let g1 = u16::try_from(fonts.glyph_id(id, '1').unwrap()).unwrap();
+    let ga = u16::try_from(fonts.glyph_id(id, 'a').unwrap()).unwrap();
+    let gb = u16::try_from(fonts.glyph_id(id, 'b').unwrap()).unwrap();
+    let gc = u16::try_from(fonts.glyph_id(id, 'c').unwrap()).unwrap();
+    let mut pairs1 = vec![(g1, gc), (ga, gb)];
+    pairs1.sort_unstable_by_key(|&(from, _)| from);
+    let l0 = lookup(1, singles(&[(g1, ga)]));
+    let l1 = lookup(1, singles(&pairs1));
+    let script = words(&[4, 0, 0, 0xFFFF, 2, 0, 1]);
+    let script_list = [words(&[1]), b"latn".to_vec(), words(&[8]), script].concat();
+    let proportional_feature = words(&[0, 1, 0]);
+    let old_style_feature = words(&[0, 1, 1]);
+    let feat_list = [
+        words(&[2]),
+        b"onum".to_vec(),
+        words(&[14]),
+        b"pnum".to_vec(),
+        words(&[20]),
+        old_style_feature,
+        proportional_feature,
+    ]
+    .concat();
+    let lookup_list = with_parts(&[2], &[l0, l1]);
+    let gsub_bytes = [
+        words(&[1, 0]),
+        words(&[
+            10,
+            len16(10 + script_list.len()),
+            len16(10 + script_list.len() + feat_list.len()),
+        ]),
+        script_list,
+        feat_list,
+        lookup_list,
+    ]
+    .concat();
+    let synth = Glyphs::new(&gsub_bytes);
+    let sid = FontId::from_index(0);
+    let one_id = u32::from(g1);
+    assert_eq!(
+        synth.0.figure_glyph(
+            sid,
+            one_id,
+            NumberSpacing::Proportional,
+            NumberForm::Default
+        ),
+        Some(u32::from(ga))
+    );
+    assert_eq!(
+        synth
+            .0
+            .figure_glyph(sid, one_id, NumberSpacing::Default, NumberForm::OldStyle),
+        Some(u32::from(gc))
+    );
+    // Both active: lookup 0 (`pnum`) maps '1' -> 'a', then lookup 1 (`onum`) maps 'a' -> 'b'.
+    assert_eq!(
+        synth.0.figure_glyph(
+            sid,
+            one_id,
+            NumberSpacing::Proportional,
+            NumberForm::OldStyle
+        ),
+        Some(u32::from(gb))
+    );
+}

@@ -282,6 +282,18 @@ pub trait Fonts {
         let _ = (font, glyphs);
         Vec::new()
     }
+    /// Returns the figure-form substitute of `glyph` under `spacing` (`pnum`/`tnum`) and `form`
+    /// (`lnum`/`onum`), or `None` when unchanged.
+    fn figure_glyph(
+        &self,
+        font: FontId,
+        glyph: u32,
+        spacing: f_office_fonts::NumberSpacing,
+        form: f_office_fonts::NumberForm,
+    ) -> Option<u32> {
+        let _ = (font, glyph, spacing, form);
+        None
+    }
     /// Returns the glyphs of a text of a shaped script by the layout tables of a font, in
     /// the order of the text.
     ///

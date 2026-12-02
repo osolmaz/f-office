@@ -18,11 +18,11 @@ use f_office_units::Length;
 
 use super::borders::{OutlineEnd, RowTop};
 use super::merges::{Carried, Merges, Open};
-use super::rows::cell_fills;
+use super::rows::{cell_fills, stays_here};
 use super::shape::{Above, PageEdges};
 use super::{Shape, Slot, align, move_items, move_items_by};
 use crate::layout::page_items::{FillsEntry, PageItems};
-use crate::layout::{FirstItem, Layout, decisions};
+use crate::layout::{FirstItem, Layout, PlacedLine, decisions};
 
 /// The limit of a part that has none, as on the pages after a row with merged cells splits.
 pub(super) const NO_LIMIT: Length = Length::from_units(i64::MAX);
@@ -43,6 +43,9 @@ pub(super) struct PartLimits {
     pub(super) bottom_inset: Length,
     /// Part step of the enclosing split row when this fragment starts (`0` for a top-level split).
     pub(super) base_step: usize,
+    /// Wrap-cleared page tops per `PageKind` slot (`[First, Even, Default]`) when header/footer
+    /// wraps push a split table's continuation below `page_top`.
+    pub(super) wrap_tops: Option<[Length; 3]>,
 }
 
 impl PartLimits {
@@ -55,6 +58,7 @@ impl PartLimits {
             top_inset: None,
             bottom_inset: Length::ZERO,
             base_step: 0,
+            wrap_tops: None,
         }
     }
 }
@@ -214,14 +218,14 @@ impl Layout<'_> {
         let top = row_top.at;
         let start_left = shape.grid.left_edge();
         let mark = self.row_mark();
-        let next_top = self.next_area_top();
-        self.move_to(next_top);
+        let next_start = self.split_continuation_start(shape);
+        self.move_to(next_start.0);
         // The header rows are laid out here only to measure them, and again on the next page.
         let headers = self.headers(shape, index);
         self.back_to_row_mark(&mark);
         let above = self.page_edges(index, merges).above;
         let (row_limits, later_above) =
-            self.split_row_limits(shape, index, merges, next_top, headers);
+            self.split_row_limits(shape, index, merges, next_start, headers);
         let limit = row_limits.limit;
         let next = row_limits.next_top;
         let next_above = later_above.unwrap_or(Above::Row);
@@ -258,7 +262,8 @@ impl Layout<'_> {
             // The row above's vertical lines run on into the part on this page.
             let part = &shape.grid.table.part;
             self.part_borders(slots, ((row_top, end), true), &merges.lines, part);
-            self.fill_part(slots, fills, (top, end));
+            // The lines that go on lie on this page until their part is placed.
+            self.fill_part(slots, fills, (top, end), (mark.lines, stays_here));
             self.part_outline(
                 shape,
                 (index, slots),
@@ -272,7 +277,7 @@ impl Layout<'_> {
         let rows = mark.lines..self.output.placed.len();
         self.end_turned_regions(shape, merges, end);
         self.next_column();
-        self.realign_table(shape);
+        self.realign_and_clear_continuation(shape);
         let dx = self.device.snap(shape.grid.left_edge() - start_left);
         move_items_by(&mut carried, dx, Length::ZERO);
         self.place_split_records(rows, &cells, dx);
@@ -300,7 +305,7 @@ impl Layout<'_> {
         let (top, end, fills) = self.later_parts(
             shape,
             (index, later_above, next_above),
-            start_left,
+            (start_left, mark.lines),
             &mut cells,
             (top, end, fills),
         );
@@ -313,7 +318,12 @@ impl Layout<'_> {
         if let Some(lines) = self.part_borders(&next_slots, span, &[], &shape.grid.table.part) {
             merges.lines = lines;
         }
-        self.fill_part(&next_slots, fills, (top, end));
+        self.fill_part(
+            &next_slots,
+            fills,
+            (top, end),
+            (mark.lines, |_, _: &PlacedLine| true),
+        );
         let part = (next_above, PartEnd::RowEnd);
         let end = self.part_outline(shape, (index, &next_slots), (top, end), part);
         self.move_to(end);
@@ -326,7 +336,7 @@ impl Layout<'_> {
         shape: &Shape,
         index: usize,
         merges: &Merges,
-        next_top: Length,
+        (next_top, wrap_tops): (Length, Option<[Length; 3]>),
         headers: Length,
     ) -> (PartLimits, Option<Above>) {
         let foot_room = shape.split_foot_room(index);
@@ -342,6 +352,7 @@ impl Layout<'_> {
             top_inset: Some(top_inset),
             bottom_inset: foot_room,
             base_step: 0,
+            wrap_tops,
         };
         (limits, later_above)
     }
@@ -420,21 +431,28 @@ impl Layout<'_> {
     }
 
     /// Fills the filled cells of the part of a row that splits from `top` to `end` into the
-    /// part's fills entry `fills`, below the part's top line, as a whole row fills them. A cell
-    /// that continues a merged region gets no fill there.
+    /// part's fills entry `fills`, below the part's top line, as a whole row fills them, each
+    /// with its second fills over its lines of this page from the record `from` on that `keep`
+    /// keeps ([`Layout::line_fills`]). A cell that continues a merged region gets no fill there.
     fn fill_part(
         &mut self,
         slots: &[Slot],
         fills: Option<FillsEntry>,
         (top, end): (Length, Length),
+        (from, keep): (usize, impl Fn(usize, &PlacedLine) -> bool),
     ) {
         let Some(entry) = fills else {
             return;
         };
+        let lines: Vec<Vec<Item>> = slots
+            .iter()
+            .map(|slot| self.line_fills(slot, from, &keep))
+            .collect();
         let device = self.device;
         let (fills, _) = cell_fills(
             (slots, &self.context.quirks, |place| device.snap(place)),
             (top, top + Shape::top_part(slots), end),
+            &lines,
         );
         self.items.put_fills(entry, fills);
     }
@@ -501,13 +519,22 @@ impl Layout<'_> {
         (self.output.pages.len() + delta, delta == 0)
     }
 
-    /// Top of the column/page `step` advances after the current one.
-    fn area_top_at(&self, step: usize) -> Length {
+    /// Computes `(next_top, wrap_tops)` for a splitting row's continuation pages.
+    fn split_continuation_start(&mut self, shape: &Shape) -> (Length, Option<[Length; 3]>) {
+        let wrap_tops = self.continuation_page_tops(shape);
+        (self.continuation_area_top(1, wrap_tops), wrap_tops)
+    }
+
+    /// Top of the column/page `step` advances after the current one, including any precomputed
+    /// header/footer wrap clearance for continuation pages.
+    fn continuation_area_top(&self, step: usize, wrap_tops: Option<[Length; 3]>) -> Length {
         let (page, same_page) = self.area_after(step);
         if same_page {
             self.column_top
         } else {
-            self.page_top(page)
+            wrap_tops
+                .and_then(|tops| tops.get(self.page_kind_slot(page)).copied())
+                .unwrap_or_else(|| self.page_top(page))
         }
     }
 
@@ -527,7 +554,9 @@ impl Layout<'_> {
             return limits.next_top;
         }
         match limits.top_inset {
-            Some(inset) => self.area_top_at(limits.base_step + step) + inset,
+            Some(inset) => {
+                self.continuation_area_top(limits.base_step + step, limits.wrap_tops) + inset
+            }
             None => limits.next_top,
         }
     }
@@ -554,6 +583,7 @@ impl Layout<'_> {
             top_inset: holder.limits.top_inset,
             bottom_inset: holder.limits.bottom_inset,
             base_step: holder.limits.base_step + step,
+            wrap_tops: holder.limits.wrap_tops,
         }
     }
 
@@ -576,12 +606,14 @@ impl Layout<'_> {
     /// ends below the content of its tallest cell, and the next part starts on the page after
     /// it, below the header rows. Each part draws the borders of `slots`, the row's cells where
     /// it stands on those pages, and fills its filled cells into its fills entry, `fills` for
-    /// the part from `top`. Gives the top, the end and the fills entry of the row's last part.
+    /// the part from `top`, with the second fills over the lines of the row's records from
+    /// `from` on that lie there. Gives the top, the end and the fills entry of the row's last
+    /// part.
     fn later_parts(
         &mut self,
         shape: &mut Shape,
         (index, later_above, above): (usize, Option<Above>, Above),
-        start_left: Length,
+        (start_left, from): (Length, usize),
         cells: &mut [SplitCell],
         (mut top, mut end, mut fills): (Length, Length, Option<FillsEntry>),
     ) -> (Length, Length, Option<FillsEntry>) {
@@ -591,7 +623,13 @@ impl Layout<'_> {
                 let slots = Self::next_page_slots(shape, index, later_above);
                 let span = ((RowTop::without_rest(top), end), true);
                 self.part_borders(&slots, span, &[], &shape.grid.table.part);
-                self.fill_part(&slots, fills, (top, end));
+                // The records of the parts not yet placed keep the page of the part before.
+                let placed = |record: usize, _: &PlacedLine| {
+                    !cells.iter().any(|cell| {
+                        (cell.later.iter().skip(part)).any(|later| later.records.contains(&record))
+                    })
+                };
+                self.fill_part(&slots, fills, (top, end), (from, placed));
                 self.part_outline(
                     shape,
                     (index, &slots),
@@ -600,7 +638,7 @@ impl Layout<'_> {
                 );
             }
             self.next_column();
-            self.realign_table(shape);
+            self.realign_and_clear_continuation(shape);
             let dx = self.device.snap(shape.grid.left_edge() - start_left);
             self.headers(shape, index);
             top = self.y;
@@ -703,6 +741,7 @@ impl Layout<'_> {
             top_inset: row_limits.top_inset.map(|i| i + slot.margins.top),
             bottom_inset: row_limits.bottom_inset + slot.margins.bottom,
             base_step: row_limits.base_step,
+            wrap_tops: row_limits.wrap_tops,
         };
         let (first, drawn) = (self.items.len(), self.items.count());
         let (bottom, fragment) = self.fragment_content(slot, top, limits, moved_on);

@@ -472,6 +472,14 @@ impl ModeRules {
             && matches!(ch, '-' | '\u{2013}' | '\u{2014}')
     }
 
+    /// Whether `w:adjustRightInd` adds the column's character-grid remainder to a body
+    /// paragraph's right indent under `w:docGrid w:type="linesAndChars"` (before
+    /// `GRID_RIGHT_INDENT_STOP_MODE`).
+    #[must_use]
+    pub fn adjusts_grid_right_indent(self) -> bool {
+        !self.holds_from(params::GRID_RIGHT_INDENT_STOP_MODE)
+    }
+
     /// How the edge check rounds the shares of a justified line's free space that it counts on
     /// a target that counts Word's shares (`EdgeShares::ExactFree`): their sum toward zero from
     /// `SUMMED_SHARE_MODE`, and before it equal shares of the line's whole parts, to the nearest,

@@ -69,7 +69,8 @@ pub(crate) struct LayoutState {
     column_index: usize,
     column_top: Length,
     column_ends: Vec<Length>,
-    section_end_paragraph: Option<ParagraphId>,
+    pre_wrap_column_end: Option<Length>,
+    section_end_paragraph: Option<(ParagraphId, bool)>,
     balance: Option<columns::Balance>,
     section_top: columns::SectionTop,
     page_marks: Option<columns::PageMarks>,
@@ -79,6 +80,7 @@ pub(crate) struct LayoutState {
     cell_top: Option<Length>,
     cell_sides: Option<(Length, Length)>,
     cell_prev_style: Option<String>,
+    cell_start: super::CellStart,
     table_prev_style: Option<String>,
     body_floatings: usize,
     cell_floatings: usize,
@@ -115,6 +117,7 @@ pub(crate) struct LayoutState {
     pending: Option<usize>,
     table_number: usize,
     cell_place: Option<CellPlace>,
+    east_asian_text: super::BodyEastAsian,
 }
 
 /// Resumable cursor across sections, block chunks, and paragraphs of a body.
@@ -180,6 +183,7 @@ impl<'a> Layout<'a> {
             column_index: self.column_index,
             column_top: self.column_top,
             column_ends: self.column_ends,
+            pre_wrap_column_end: self.pre_wrap_column_end,
             section_end_paragraph: self.section_end_paragraph,
             balance: self.balance,
             section_top: self.section_top,
@@ -190,6 +194,7 @@ impl<'a> Layout<'a> {
             cell_top: self.cell_top,
             cell_sides: self.cell_sides,
             cell_prev_style: self.cell_prev_style,
+            cell_start: self.cell_start,
             table_prev_style: self.table_prev_style,
             body_floatings: self.body_floatings,
             cell_floatings: self.cell_floatings,
@@ -226,6 +231,7 @@ impl<'a> Layout<'a> {
             pending: self.pending,
             table_number: self.table_number,
             cell_place: self.cell_place,
+            east_asian_text: self.east_asian_text,
         }
     }
 
@@ -283,6 +289,7 @@ impl<'a> Layout<'a> {
             column_index: state.column_index,
             column_top: state.column_top,
             column_ends: state.column_ends,
+            pre_wrap_column_end: state.pre_wrap_column_end,
             section_end_paragraph: state.section_end_paragraph,
             balance: state.balance,
             section_top: state.section_top,
@@ -293,6 +300,7 @@ impl<'a> Layout<'a> {
             cell_top: state.cell_top,
             cell_sides: state.cell_sides,
             cell_prev_style: state.cell_prev_style,
+            cell_start: state.cell_start,
             table_prev_style: state.table_prev_style,
             body_floatings: state.body_floatings,
             cell_floatings: state.cell_floatings,
@@ -329,6 +337,7 @@ impl<'a> Layout<'a> {
             pending: state.pending,
             table_number: state.table_number,
             cell_place: state.cell_place,
+            east_asian_text: state.east_asian_text,
         }
     }
 
@@ -470,7 +479,9 @@ impl<'a> Layout<'a> {
         }
         let section_count = self.sections.count();
         self.section_end_paragraph = match part.last() {
-            Some(Block::Paragraph(paragraph)) if index + 1 < section_count => Some(paragraph.id),
+            Some(Block::Paragraph(paragraph)) if index + 1 < section_count => {
+                Some((paragraph.id, continuous))
+            }
             _ => None,
         };
         if continuous && self.columns.len() > 1 {

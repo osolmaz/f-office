@@ -11,7 +11,8 @@ use super::line::shift::{
     end_mark_share, inner_mark_shrink_before, shift, spread_over_gaps,
 };
 use super::measure::{
-    JUSTIFIED_SHRINK, WORD_PERFECT_SHRINK, place_in_paragraph, shrink, spaces_beside_east_asian,
+    JUSTIFIED_SHRINK, WORD_PERFECT_SHRINK, balanced_spaces, place_in_paragraph, shrink,
+    spaces_beside_east_asian,
 };
 use super::paragraph::{Previous, gap, holds_glyph_besides_ascii_space};
 use super::testing::plain_line_box;
@@ -2117,6 +2118,47 @@ fn keeps_latin_spaces_and_spaces_beyond_a_tab() {
     assert_eq!(found("文\u{00A0}字"), Vec::<usize>::new());
 }
 
+#[test]
+fn balanced_spaces_matches_consecutive_leading_break_cjk_and_nbsp_rules() {
+    let cases: [(&str, &[usize]); 12] = [
+        ("A B", &[]),
+        ("A  B", &[1, 2]),
+        (" A", &[0]),
+        ("A\n B", &[2]),
+        ("A\t B", &[2]),
+        ("A 文", &[1]),
+        ("文 B", &[1]),
+        ("A\u{00A0}B", &[]),
+        ("A\u{00A0}\u{00A0}B", &[1, 2]),
+        ("\u{00A0}\u{00A0}B", &[]),
+        ("文\u{00A0}\u{00A0}字", &[]),
+        ("A \u{00A0}B", &[1, 2]),
+    ];
+    for (text, expected) in cases {
+        let pieces: Vec<Piece> = text
+            .chars()
+            .map(|ch| match ch {
+                '\t' => Piece::Tab(None),
+                '\n' => Piece::LineBreak(None),
+                _ => Piece::Glyph(Glyph::plain(FaceIndex::nth(0), ch)),
+            })
+            .collect();
+        assert_eq!(balanced_spaces(&pieces), expected, "case {text:?}");
+    }
+
+    // Ligature continuations (`part: true`) and zero-width anchors do not act as line starts.
+    let mut lig = Glyph::plain(FaceIndex::nth(0), 'i');
+    lig.part = true;
+    let pieces = vec![
+        Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'f')),
+        Piece::Glyph(lig),
+        Piece::Anchor(0),
+        Piece::Glyph(Glyph::plain(FaceIndex::nth(0), ' ')),
+        Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'x')),
+    ];
+    assert_eq!(balanced_spaces(&pieces), Vec::<usize>::new());
+}
+
 /// A line of `text` whose characters are 10 wide.
 fn line_of(text: &str) -> Line {
     Line {
@@ -2668,6 +2710,112 @@ fn clips_an_inline_picture_at_the_neighboring_column_gutter_midpoint() {
             .items()
             .iter()
             .any(|item| matches!(item, Item::Image(_)))
+    );
+}
+
+#[test]
+fn places_inline_vml_picture_at_object_alone_baseline_without_shape_drop() {
+    use f_office_paint::Item;
+    let vml_top = |line: i64| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:line="{line}" w:lineRule="auto" w:after="0"/></w:pPr><w:r><w:pict xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><v:shape style="width:16pt;height:8pt"><v:imagedata xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="p1" o:title=""/></v:shape></w:pict></w:r></w:p>"#
+        );
+        let bytes = crate::testing::docx(&body)
+            .relationship(crate::testing::DOCUMENT, "p1", "image", "media/p.png")
+            .part(
+                "word/media/p.png",
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x14\x00\x00\x00\x0f\x08\x02\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+            )
+            .zip()
+            .unwrap();
+        let pkg = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+        let list = crate::layout(
+            &pkg,
+            (&super::testing::Fake, &crate::ArtPictures::new()),
+            &crate::Options::default(),
+        )
+        .unwrap()
+        .value;
+        list.pages()[0]
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                Item::Image(image) => Some(image.y),
+                _ => None,
+            })
+            .expect("inline VML picture drawn")
+    };
+    let single = vml_top(240);
+    assert_eq!(vml_top(276), single);
+    assert_eq!(vml_top(360), single);
+    assert_eq!(vml_top(480), single);
+    assert!(vml_top(180) < single);
+}
+
+#[test]
+fn shifts_inline_vml_picture_on_vert_align_without_moving_next_line() {
+    use f_office_paint::Item;
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x14\x00\x00\x00\x0f\x08\x02\x00\x00\x00\x00\x00\x00\x00".to_vec();
+    let measure = |rpr: &str, item: &str| -> (Length, Length) {
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="36"/>{rpr}</w:rPr>{item}</w:r></w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>N</w:t></w:r></w:p>"#
+        );
+        let bytes = crate::testing::docx(&body)
+            .relationship(crate::testing::DOCUMENT, "p1", "image", "media/p.png")
+            .part("word/media/p.png", png.clone())
+            .zip()
+            .unwrap();
+        let pkg = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+        let list = crate::layout(
+            &pkg,
+            (&super::testing::Fake, &crate::ArtPictures::new()),
+            &crate::Options::default(),
+        )
+        .unwrap()
+        .value;
+        let items = list.pages()[0].items();
+        let img_y = items
+            .iter()
+            .find_map(|i| match i {
+                Item::Image(img) => Some(img.y),
+                _ => None,
+            })
+            .expect("image drawn");
+        let next_y = items
+            .iter()
+            .find_map(|i| match i {
+                Item::Glyphs(g) => g.glyphs.first().map(|glyph| glyph.y),
+                _ => None,
+            })
+            .expect("following line drawn");
+        (img_y, next_y)
+    };
+    let vml = r#"<w:object><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="width:20pt;height:30pt"><v:imagedata xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="p1"/></v:shape></w:object>"#;
+    let dml = r#"<w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><wp:inline><wp:extent cx="254000" cy="381000"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="p1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"#;
+    let (vml_base, vml_next) = measure("", vml);
+    let (vml_lowered, lowered_next) = measure(r#"<w:vertAlign w:val="subscript"/>"#, vml);
+    let (vml_raised, raised_next) = measure(r#"<w:vertAlign w:val="superscript"/>"#, vml);
+    assert!(
+        vml_lowered > vml_base,
+        "subscript lowers inline VML picture"
+    );
+    assert!(
+        vml_raised < vml_base,
+        "superscript raises inline VML picture"
+    );
+    assert_eq!(lowered_next, vml_next, "subscript keeps line height");
+    assert_eq!(raised_next, vml_next, "superscript keeps line height");
+
+    let (dml_base, _) = measure("", dml);
+    let (dml_lowered, _) = measure(r#"<w:vertAlign w:val="subscript"/>"#, dml);
+    let (dml_raised, _) = measure(r#"<w:vertAlign w:val="superscript"/>"#, dml);
+    assert_eq!(
+        dml_lowered, dml_base,
+        "DrawingML wp:inline ignores subscript"
+    );
+    assert_eq!(
+        dml_raised, dml_base,
+        "DrawingML wp:inline ignores superscript"
     );
 }
 
@@ -3478,4 +3626,112 @@ fn wmf_picture_clips_to_its_shown_box() {
         Length::from_points(100).unwrap(),
     );
     assert_eq!(clip, &expected);
+}
+
+#[test]
+fn places_tall_inline_picture_under_short_multiple_spacing() {
+    fn find_image_bottom(items: &[f_office_paint::Item]) -> Option<Length> {
+        items.iter().find_map(|item| match item {
+            f_office_paint::Item::Image(im) => Some(im.y + im.height),
+            f_office_paint::Item::Group(g) => find_image_bottom(&g.items),
+            _ => None,
+        })
+    }
+    // Fake font at 12 pt has ascent = 9.6 pt (80% of 12 pt), descent = 2.4 pt (20% of 12 pt),
+    // single = 12.0 pt. For a 48 pt picture at m = 0.5 (w:line="120"):
+    // - with text: baseline shifts up by 0.5 * ascent = 4.8 pt, next line moves up by 0.5 * single = 6.0 pt;
+    // - alone: picture bottom and next line both move up by 0.5 * single = 6.0 pt;
+    // - with text and lowered 6 pt (depth = 6 pt > descent = 2.4 pt):
+    //   next line moves up by 0.5 * single = 6.0 pt, baseline shifts up by 3.0 pt (0.5 * depth below line bottom).
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x14\x00\x00\x00\x0f\x08\x02\x00\x00\x00\x00\x00\x00\x00".to_vec();
+    let cx = 20 * 12_700;
+    let cy = 48 * 12_700;
+    let pic_xml = format!(
+        concat!(
+            r#"<w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+            r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" "#,
+            r#"xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+            r#"<wp:inline><wp:extent cx="{cx}" cy="{cy}"/><a:graphic><a:graphicData>"#,
+            r#"<pic:pic><pic:blipFill><a:blip r:embed="p1"/></pic:blipFill></pic:pic>"#,
+            r#"</a:graphicData></a:graphic></wp:inline></w:drawing>"#,
+        ),
+        cx = cx,
+        cy = cy,
+    );
+    let measure = |with_text: bool, pos: Option<i32>, line_240: i32| -> (Length, Length, Length) {
+        let lead = if with_text {
+            r#"<w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>H</w:t></w:r>"#
+        } else {
+            ""
+        };
+        let pos_xml = pos.map_or_else(String::new, |p| format!(r#"<w:position w:val="{p}"/>"#));
+        let body = format!(
+            concat!(
+                r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{line}" w:lineRule="auto"/>"#,
+                r#"<w:rPr><w:sz w:val="24"/></w:rPr></w:pPr>{lead}"#,
+                r#"<w:r><w:rPr><w:sz w:val="24"/>{pos}</w:rPr>{pic}</w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>"#,
+                r#"<w:rPr><w:sz w:val="24"/></w:rPr></w:pPr>"#,
+                r#"<w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>N</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+            ),
+            line = line_240,
+            lead = lead,
+            pos = pos_xml,
+            pic = pic_xml,
+        );
+        let bytes = crate::testing::docx(&body)
+            .relationship(crate::testing::DOCUMENT, "p1", "image", "media/p.png")
+            .part("word/media/p.png", png.clone())
+            .zip()
+            .unwrap();
+        let package =
+            f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+        let list = crate::layout(
+            &package,
+            (&super::testing::Fake, &crate::ArtPictures::new()),
+            &crate::Options::default(),
+        )
+        .unwrap()
+        .value;
+        let items = list.pages()[0].items();
+        let img_bot = find_image_bottom(items).expect("inline picture emits an image");
+        let glyph_ys: Vec<Length> = items
+            .iter()
+            .filter_map(|item| match item {
+                f_office_paint::Item::Glyphs(g) => g.glyphs.first().map(|gl| gl.y),
+                _ => None,
+            })
+            .collect();
+        let next_y = *glyph_ys.last().expect("next paragraph emits glyphs");
+        let first_y = if with_text { glyph_ys[0] } else { img_bot };
+        (first_y, img_bot, next_y)
+    };
+    let near = |actual: Length, expected_tenths: i64| {
+        let target = Length::from_units(expected_tenths * Length::UNITS_PER_POINT / 10);
+        let tol = Length::from_units(Length::UNITS_PER_POINT / 4);
+        assert!(
+            (actual - target).units().abs() <= tol.units(),
+            "got {} units, expected ~{} units",
+            actual.units(),
+            target.units()
+        );
+    };
+
+    let (base_txt_y, base_txt_bot, base_txt_next) = measure(true, None, 240);
+    let (half_txt_y, half_txt_bot, half_txt_next) = measure(true, None, 120);
+    near(base_txt_y - half_txt_y, 48);
+    near(base_txt_bot - half_txt_bot, 48);
+    near(base_txt_next - half_txt_next, 60);
+
+    let (_, base_alone_bot, base_alone_next) = measure(false, None, 240);
+    let (_, half_alone_bot, half_alone_next) = measure(false, None, 120);
+    near(base_alone_bot - half_alone_bot, 60);
+    near(base_alone_next - half_alone_next, 60);
+
+    let (base_low_y, _, base_low_next) = measure(true, Some(-12), 240);
+    let (half_low_y, half_low_bot, half_low_next) = measure(true, Some(-12), 120);
+    near(base_low_next - half_low_next, 60);
+    near(base_low_y - half_low_y, 30);
+    near(half_low_bot - half_low_y, 60);
 }
