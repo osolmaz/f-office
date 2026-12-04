@@ -301,3 +301,398 @@ fn warns_of_a_note_mark_that_a_text_box_or_a_frame_of_its_note_shows_as_one() {
     assert_eq!(box_mark_warnings((true, false), false, "endnoteRef"), 0);
     assert_eq!(box_mark_warnings((false, false), false, "footnoteRef"), 0);
 }
+
+#[test]
+fn places_beneath_text_footnotes_below_deepest_body_and_trailing_after() {
+    let pt = |n: i64| Length::from_units(n * Length::UNITS_PER_POINT);
+    let bottom = pt(690);
+    let styles = Styles::default();
+    let settings = Settings::default();
+    let (theme, fonts) = (Theme::default(), FontTable::default());
+    let context = Context {
+        quirks: crate::grid::base_quirks(),
+        ..base_context(&styles, &settings)
+    };
+    let stories = context.for_stories();
+
+    let mut plain_section = SectionLayout::plain(&Section::default(), 0);
+    plain_section.footnotes_beneath_text = false;
+    let plain_sections = Sections::one(plain_section);
+    let mut plain_layout = Layout::new(
+        (&context, &stories),
+        &plain_sections,
+        Shaper::new(&StandIn, &theme, &fonts, &ShaperSettings::base()),
+    );
+    plain_layout.y = pt(120);
+    assert_eq!(plain_layout.notes_top(bottom), bottom);
+
+    let mut beneath_section = SectionLayout::plain(&Section::default(), 0);
+    beneath_section.footnotes_beneath_text = true;
+    let beneath_sections = Sections::one(beneath_section);
+    let mut layout = Layout::new(
+        (&context, &stories),
+        &beneath_sections,
+        Shaper::new(&StandIn, &theme, &fonts, &ShaperSettings::base()),
+    );
+    layout.y = pt(120);
+    assert_eq!(layout.notes_top(bottom), pt(120));
+
+    // Trailing paragraph space after pushes beneathText footnotes down.
+    let props = crate::props::ParaProps {
+        after: Some(pt(20)),
+        ..Default::default()
+    };
+    layout.previous = Some(crate::layout::Previous::of(&props));
+    assert_eq!(layout.notes_top(bottom), pt(140));
+
+    // Deepest earlier column wins over a shorter later column.
+    layout.column_ends = vec![pt(200), pt(120)];
+    assert_eq!(layout.notes_top(bottom), pt(200));
+
+    // Never drops below the bottom-margin limit.
+    layout.y = pt(710);
+    assert_eq!(layout.notes_top(bottom), bottom);
+}
+
+/// Lays out a document with `body_xml`, `footnotes_xml`, and compatibility mode `mode`, using
+/// Letter page margins of 1440 twips (text area `1440..14400`, height `12960` twips = `648 pt`)
+/// and a listed 240-twip exact footnote separator.
+fn laid_out_footnotes(
+    mode: u32,
+    body_xml: &str,
+    footnotes_xml: &str,
+) -> f_office_paint::DisplayList {
+    use crate::layout::testing::Fake;
+    use crate::testing::{WordParts, docx};
+
+    let sep = concat!(
+        r#"<w:footnote w:type="separator" w:id="-1"><w:p><w:pPr>"#,
+        r#"<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/>"#,
+        r#"</w:pPr><w:r><w:separator/></w:r></w:p></w:footnote>"#,
+        r#"<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:pPr>"#,
+        r#"<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/>"#,
+        r#"</w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"#,
+    );
+    let notes = format!("{sep}{footnotes_xml}");
+    let settings = format!(
+        concat!(
+            r#"<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>"#,
+            r#"<w:compat><w:compatSetting w:name="compatibilityMode" "#,
+            r#"w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>"#,
+        ),
+        mode = mode,
+    );
+    let sect = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#;
+    let full_body = format!("{body_xml}{sect}");
+    let bytes = docx(&full_body)
+        .plain_styles()
+        .word_part("t0", "footnotes", "footnotes.xml", "footnotes", &notes)
+        .word_part("t1", "settings", "settings.xml", "settings", &settings)
+        .zip()
+        .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    crate::layout_with_fonts(
+        &package,
+        (&Fake, &crate::ArtPictures::new()),
+        &crate::Options::base(),
+    )
+    .unwrap()
+    .value
+    .list
+}
+
+/// Builds a body with one exact 240-twip spacer paragraph with `before = spacer_before` twips,
+/// followed by an exact 240-twip line referencing footnote 1, plus `extra` XML.
+fn ref_body(spacer_before: u32, extra: &str) -> String {
+    format!(
+        concat!(
+            r#"<w:p><w:pPr><w:spacing w:before="{spacer_before}" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr>"#,
+            r#"<w:r><w:t>r</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>{extra}"#,
+        ),
+        spacer_before = spacer_before,
+        extra = extra,
+    )
+}
+
+#[test]
+fn footnote_trailing_after_slack_fits_in_mode_14_not_15() {
+    use crate::layout::testing::find_all;
+
+    let dots = |twips: i64| (twips * 300 + 720) / 1440;
+    // Text area 1440..14400: spacer + ref line (240) ends at 13600, leaving 800 twips.
+    // Footnote = separator (240) + note (240) + trailing after (480) = 960 twips.
+    let body = ref_body(11680, "");
+    let note = concat!(
+        r#"<w:footnote w:id="1"><w:p><w:pPr>"#,
+        r#"<w:spacing w:before="0" w:after="480" w:line="240" w:lineRule="exact"/>"#,
+        r#"</w:pPr><w:r><w:t>n</w:t></w:r></w:p></w:footnote>"#,
+    );
+
+    // Mode 15 requires full trailing after: ref line and footnote both move to page 2.
+    let list_15 = laid_out_footnotes(15, &body, note);
+    assert_eq!(
+        (find_all(&list_15, 'r')[0].0, find_all(&list_15, 'n')[0].0),
+        (1, 1)
+    );
+
+    // Mode 14 overlaps trailing after (160 twips of slack): separator starts at y = 13600,
+    // so the note line starts 480 twips below the ref line top.
+    let list_14 = laid_out_footnotes(14, &body, note);
+    let (ref_14, note_14) = (find_all(&list_14, 'r')[0], find_all(&list_14, 'n')[0]);
+    assert_eq!((ref_14.0, note_14.0), (0, 0));
+    assert_eq!(note_14.2 - ref_14.2, dots(480));
+}
+
+#[test]
+fn later_body_line_does_not_overlap_footnote_trailing_after() {
+    use crate::layout::testing::find_all;
+
+    let dots = |twips: i64| (twips * 300 + 720) / 1440;
+    let note = concat!(
+        r#"<w:footnote w:id="1"><w:p><w:pPr>"#,
+        r#"<w:spacing w:before="0" w:after="480" w:line="240" w:lineRule="exact"/>"#,
+        r#"</w:pPr><w:r><w:t>n</w:t></w:r></w:p></w:footnote>"#,
+    );
+    // Ref line ends at 13360 (room 1040 >= 960, so note sits 560 twips below ref). The next
+    // body line (240 twips) brings no footnotes, so it checks full notes height and moves to p2.
+    let body_later = ref_body(
+        11440,
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>z</w:t></w:r></w:p>"#,
+    );
+    let list_later = laid_out_footnotes(14, &body_later, note);
+    let (ref_later, note_later) = (find_all(&list_later, 'r')[0], find_all(&list_later, 'n')[0]);
+    assert_eq!(
+        (ref_later.0, note_later.0, find_all(&list_later, 'z')[0].0),
+        (0, 0, 1)
+    );
+    assert_eq!(note_later.2 - ref_later.2, dots(560));
+}
+
+#[test]
+fn split_footnote_keeps_paragraph_boundary_after_and_respects_keep_lines() {
+    use crate::layout::testing::find_all;
+
+    let dots = |twips: i64| (twips * 300 + 720) / 1440;
+
+    // Room below ref line = 1200 twips (60 pt): ref line starts at 12960, ends at 13200.
+    // Footnote has p1 (1 line = 240 twips, after = 360 twips) and p2 (6 lines of 240 twips with
+    // keepLines, before = 480 twips). Because p2 has keepLines, the footnote must split after p1.
+    // On page 1, p1 keeps its own 360-twip after (ignoring p2's 480-twip before), so p1 sits at
+    // 14400 - 360 - 240 = 13800 twips (840 twips below ref line 12960) in both modes 14 and 15.
+    let body = ref_body(11280, "");
+    let long_p2 = "w ".repeat(260);
+    let note = format!(
+        concat!(
+            r#"<w:footnote w:id="1">"#,
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="360" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>p</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:keepLines/><w:spacing w:before="480" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>{long_p2}</w:t></w:r></w:p>"#,
+            r#"</w:footnote>"#,
+        ),
+        long_p2 = long_p2,
+    );
+
+    for mode in [14, 15] {
+        let list = laid_out_footnotes(mode, &body, &note);
+        let ref_g = find_all(&list, 'r')[0];
+        let p1 = find_all(&list, 'p')[0];
+        assert_eq!(p1.0, 0, "mode {mode}");
+        assert_eq!(p1.2 - ref_g.2, dots(840), "mode {mode}");
+        let p2_pages: Vec<_> = find_all(&list, 'w').into_iter().map(|g| g.0).collect();
+        assert!(p2_pages.iter().all(|&p| p == 1), "mode {mode}");
+    }
+
+    // Without keepLines, when room is 840 twips (ref line starts at 13320, ends at 13560), a
+    // 4-line single-paragraph footnote with after = 360 splits mid-paragraph after line 2 and
+    // keeps zero after at the bottom of page 1 (line 2 at 14400 - 240 = 14160, 840 twips below
+    // ref line 13320).
+    let body_mid = ref_body(11640, "");
+    let note_mid = format!(
+        concat!(
+            r#"<w:footnote w:id="1"><w:p><w:pPr>"#,
+            r#"<w:spacing w:before="0" w:after="360" w:line="240" w:lineRule="exact"/>"#,
+            r#"</w:pPr><w:r><w:t>{}</w:t></w:r></w:p></w:footnote>"#,
+        ),
+        "m ".repeat(180),
+    );
+    let list_mid = laid_out_footnotes(15, &body_mid, &note_mid);
+    let ref_mid = find_all(&list_mid, 'r')[0];
+    let p1_m_ys: Vec<i64> = find_all(&list_mid, 'm')
+        .into_iter()
+        .filter(|g| g.0 == 0)
+        .map(|g| g.2)
+        .collect();
+    assert_eq!(p1_m_ys.iter().copied().max(), Some(ref_mid.2 + dots(840)));
+}
+
+#[test]
+fn moved_cant_split_row_rewinds_footnotes_from_old_page() {
+    use crate::layout::testing::find_all;
+
+    // Page text area is 12960 twips (1440..14400). Fill 11520 twips (48 lines * 240 twips),
+    // then add a cantSplit 10-line row (2400 twips) referencing footnote 1: the row moves whole
+    // to page 2 and footnote 1 must appear ONLY on page 2, never leaked onto page 1.
+    let pre = "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"exact\"/></w:pPr><w:r><w:t>p</w:t></w:r></w:p>".repeat(48);
+    let cell_lines = format!(
+        "{}{}",
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>r</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>c</w:t></w:r></w:p>"#.repeat(9),
+    );
+    let body = format!(
+        "{pre}<w:tbl><w:tblGrid><w:gridCol w:w=\"9360\"/></w:tblGrid><w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"9360\" w:type=\"dxa\"/></w:tcPr>{cell_lines}</w:tc></w:tr></w:tbl>"
+    );
+    let note = r#"<w:footnote w:id="1"><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>f</w:t></w:r></w:p></w:footnote>"#;
+    let list = laid_out_footnotes(15, &body, note);
+    let f_pages: Vec<_> = find_all(&list, 'f').into_iter().map(|g| g.0).collect();
+    assert_eq!(f_pages, vec![1]);
+}
+
+#[test]
+fn split_row_places_footnotes_on_their_own_pages() {
+    use crate::layout::testing::find_all;
+
+    // 70-line splitting row (16800 twips > 12960): line 5 references fn1 ('a'), line 65
+    // references fn2 ('b'). fn1 must stay on page 1 (page 0) and fn2 must appear ONLY on page 2.
+    let mut cell = String::new();
+    for i in 1..=70 {
+        let fref = match i {
+            5 => r#"<w:r><w:footnoteReference w:id="1"/></w:r>"#,
+            65 => r#"<w:r><w:footnoteReference w:id="2"/></w:r>"#,
+            _ => "",
+        };
+        cell.push_str(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>x</w:t></w:r>"#,
+        );
+        cell.push_str(fref);
+        cell.push_str("</w:p>");
+    }
+    let body = format!(
+        "<w:tbl><w:tblGrid><w:gridCol w:w=\"9360\"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w=\"9360\" w:type=\"dxa\"/></w:tcPr>{cell}</w:tc></w:tr></w:tbl>"
+    );
+    let notes = concat!(
+        r#"<w:footnote w:id="1"><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p></w:footnote>"#,
+        r#"<w:footnote w:id="2"><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p></w:footnote>"#,
+    );
+    for mode in [14, 15] {
+        let list = laid_out_footnotes(mode, &body, notes);
+        let a_pages: Vec<_> = find_all(&list, 'a').into_iter().map(|g| g.0).collect();
+        let b_pages: Vec<_> = find_all(&list, 'b').into_iter().map(|g| g.0).collect();
+        assert_eq!(a_pages, vec![0], "mode {mode}");
+        assert_eq!(b_pages, vec![1], "mode {mode}");
+    }
+}
+
+#[test]
+fn mode_15_forced_split_whole_row_defers_first_part_footnotes() {
+    use crate::layout::testing::find_all;
+
+    // Oversized 70-line row at the top of page 1 with w:cantSplit (or leading w:keepNext):
+    // line 20 references fn1 ('a'). In mode 15, part 0 defers fn1 onto page 2 (page 1); in
+    // mode 14, fn1 stays on page 1 (page 0).
+    let mut cell = String::new();
+    for i in 1..=70 {
+        let fref = if i == 20 {
+            r#"<w:r><w:footnoteReference w:id="1"/></w:r>"#
+        } else {
+            ""
+        };
+        cell.push_str(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>x</w:t></w:r>"#,
+        );
+        cell.push_str(fref);
+        cell.push_str("</w:p>");
+    }
+    let body = format!(
+        "<w:tbl><w:tblGrid><w:gridCol w:w=\"9360\"/></w:tblGrid><w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"9360\" w:type=\"dxa\"/></w:tcPr>{cell}</w:tc></w:tr></w:tbl>"
+    );
+    let note = r#"<w:footnote w:id="1"><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p></w:footnote>"#;
+    let pages_15: Vec<_> = find_all(&laid_out_footnotes(15, &body, note), 'a')
+        .into_iter()
+        .map(|g| g.0)
+        .collect();
+    let pages_14: Vec<_> = find_all(&laid_out_footnotes(14, &body, note), 'a')
+        .into_iter()
+        .map(|g| g.0)
+        .collect();
+    assert_eq!(pages_15, vec![1]);
+    assert_eq!(pages_14, vec![0]);
+}
+
+/// A body whose second line, "r", refers to three footnotes and has `room` twips below it, in
+/// lines of 240 twips: the footnote "p" of one line, "q" of three lines without widow control,
+/// and "z" of one line, all of exact 240-twip lines.
+fn three_notes(room: u32) -> (String, String) {
+    let exact = r#"<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/>"#;
+    let before = 12960 - 480 - room;
+    let body = format!(
+        concat!(
+            r#"<w:p><w:pPr><w:spacing w:before="{before}" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr>{exact}</w:pPr><w:r><w:t>r</w:t></w:r>"#,
+            r#"<w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:footnoteReference w:id="2"/></w:r>"#,
+            r#"<w:r><w:footnoteReference w:id="3"/></w:r></w:p>"#,
+        ),
+        before = before,
+        exact = exact,
+    );
+    let note = |id: u32, text: &str| {
+        format!(
+            r#"<w:footnote w:id="{id}"><w:p><w:pPr><w:widowControl w:val="0"/>{exact}</w:pPr><w:r>{text}</w:r></w:p></w:footnote>"#
+        )
+    };
+    let notes = [
+        note(1, "<w:t>p</w:t>"),
+        note(2, "<w:t>q</w:t><w:br/><w:t>q</w:t><w:br/><w:t>q</w:t>"),
+        note(3, "<w:t>z</w:t>"),
+    ]
+    .concat();
+    (body, notes)
+}
+
+/// The pages of the line "r" and of the lines of the footnotes "p", "q" and "z" of
+/// [`three_notes`] with `room` twips below "r", in the compatibility mode `mode`.
+fn three_note_pages(mode: u32, room: u32) -> [Vec<usize>; 4] {
+    use crate::layout::testing::find_all;
+
+    let (body, notes) = three_notes(room);
+    let list = laid_out_footnotes(mode, &body, &notes);
+    ['r', 'p', 'q', 'z'].map(|ch| find_all(&list, ch).into_iter().map(|g| g.0).collect())
+}
+
+#[test]
+fn below_mode_15_a_line_keeps_its_first_footnote_and_carries_the_later_ones() {
+    // Room for the separator, "p" and half a line: "q" and "z" go on whole.
+    let carried = [vec![0], vec![0], vec![1, 1, 1], vec![1]];
+    // Room for one line more: "q" breaks after its first line, and "z" goes on whole.
+    let broken = [vec![0], vec![0], vec![0, 1, 1], vec![1]];
+    // No room for "p": the line goes with its footnotes.
+    let moved = [vec![1], vec![1], vec![1, 1, 1], vec![1]];
+    for mode in [12, 14] {
+        assert_eq!(three_note_pages(mode, 600), carried, "mode {mode}");
+        assert_eq!(three_note_pages(mode, 840), broken, "mode {mode}");
+        assert_eq!(three_note_pages(mode, 360), moved, "mode {mode}");
+    }
+    for room in [360, 600, 840] {
+        assert_eq!(three_note_pages(15, room), moved, "room {room}");
+    }
+}
+
+#[test]
+fn carried_footnotes_follow_the_rest_at_the_foot_of_the_next_page() {
+    use crate::layout::testing::find_all;
+
+    let (body, notes) = three_notes(840);
+    let list = laid_out_footnotes(12, &body, &notes);
+    let on_next = |ch: char| -> Vec<i64> {
+        find_all(&list, ch)
+            .into_iter()
+            .filter(|g| g.0 == 1)
+            .map(|g| g.2)
+            .collect()
+    };
+    let (q, z) = (on_next('q'), on_next('z'));
+    // The two lines of the rest of "q", then "z", each 240 twips below the line before.
+    let step = (240 * 300 + 720) / 1440;
+    assert_eq!(q.len(), 2);
+    assert_eq!(q[1] - q[0], step);
+    assert_eq!(z, vec![q[1] + step]);
+}

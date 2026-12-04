@@ -7,14 +7,15 @@ use f_office_units::{Edges, Length};
 use std::rc::Rc;
 
 use crate::art_pictures::ArtPictures;
-use crate::body::{ArtSide, Block, BorderPages, NoteId, PageAlign, PageBorders, PageSide, Section};
+use crate::body::{
+    ArtSide, Block, BorderPages, NoteId, PageAlign, PageBorders, PageSide, PieceSide, Section,
+};
 use crate::grid::Device;
 use crate::lines::NoteNumber;
 use crate::note_setup::NoteLabel;
 use crate::numbering::ListCounters;
-use crate::props::{ArtStyle, Border};
+use crate::props::{ArtStyle, Border, PieceStyle};
 
-use super::art_borders;
 use super::decisions;
 use super::line::height::REST_PARTS;
 use super::notes::{Footnote, Separator};
@@ -22,6 +23,7 @@ use super::output::{BodyArea, PassOutput};
 use super::sections::Parity;
 use super::style_refs::StyledPages;
 use super::{Kind, Layout, LineStory, PartStory, PlacedLine, Story, StoryKind, StoryNumbers};
+use super::{art_borders, piece_borders};
 
 /// The height of the page on which a story (a header, a footer, a footnote, a text box) is
 /// laid out. It is endless because a story never breaks to a next page: its lines go onto the
@@ -29,7 +31,7 @@ use super::{Kind, Layout, LineStory, PartStory, PlacedLine, Story, StoryKind, St
 /// itself, so that the layout can still add lengths to it without an overflow. The other
 /// places that read the page's height during a story read this height too, also a frame or a
 /// floating table in a story.
-const ENDLESS_STORY_HEIGHT: Length =
+pub(super) const ENDLESS_STORY_HEIGHT: Length =
     Length::from_units(i64::MAX / crate::params::STORY_HEIGHT_PARTS);
 
 /// The story inputs: what the layout of a story reads from the layout that holds it, besides
@@ -44,6 +46,8 @@ pub(super) struct StoryInputs {
     /// The height of the footnotes of the page that holds the story, which its floating
     /// drawings without wrapping keep above the end of the page's margins.
     notes: Length,
+    /// The section's un-pushed `(top, bottom)` margins on the page that holds the story.
+    section_margins: (Length, Length),
     /// The list counters of the flow that holds the story, from which its lists go on.
     counters: ListCounters,
     /// The styled text of the pages, and the page whose styled text the story's `STYLEREF`
@@ -65,6 +69,7 @@ impl PartialEq for StoryInputs {
         self.section == other.section
             && self.page == other.page
             && self.notes == other.notes
+            && self.section_margins == other.section_margins
             && self.counters == other.counters
             && style_page
     }
@@ -135,7 +140,7 @@ impl<'a> Layout<'a> {
 
     /// Where the body of the page being filled ends above the footnotes placed on it so far.
     pub(super) fn body_end(&self) -> Length {
-        let end = self.page_bottom() - self.notes_height();
+        let end = self.page_bottom() - self.notes_height() - self.endnote_notice.room;
         // Below a line whose footnote goes on to the next page, the body has ended.
         if self.body_has_ended() {
             end.min(self.y)
@@ -253,29 +258,22 @@ impl<'a> Layout<'a> {
             .get(index)
             .copied()
             .unwrap_or(between);
-        let area = decisions::story_margin_area(&self.context.quirks, between, body);
-        let frame = Section {
-            top: area.top,
-            bottom: section.height - area.end,
-            ..margins
-        };
-        let body_page = self.page.replace(frame);
-        let body_notes = std::mem::replace(&mut self.story_notes, area.notes);
-        let (mut items, mut lines) = (Vec::new(), Vec::new());
-        if let Some(header) = headers.get(kind) {
-            let mut layout = self.header_layout(&margins, header, section.header, numbers);
-            lines.extend(story_lines(&mut layout, index));
-            items.extend(layout.page_items());
-        }
-        if let Some(footer) = footers.get(kind) {
-            let height = self.footer_height(&margins, footer, numbers);
-            let top = footer_start(section.height - section.footer, height);
-            let mut layout = self.footer_layout(&margins, footer, top, numbers);
-            lines.extend(story_lines(&mut layout, index));
-            items.extend(layout.page_items());
-        }
-        self.page = body_page;
-        self.story_notes = body_notes;
+        let (mut items, lines) = self.with_story_margin_area(&section, &margins, body, |layout| {
+            let (mut items, mut lines) = (Vec::new(), Vec::new());
+            if let Some(header) = headers.get(kind) {
+                let mut hdr = layout.header_layout(&margins, header, section.header, numbers);
+                lines.extend(story_lines(&mut hdr, index));
+                items.extend(hdr.page_items());
+            }
+            if let Some(footer) = footers.get(kind) {
+                let height = layout.footer_height(&margins, footer, numbers);
+                let top = footer_start(section.height - section.footer, height);
+                let mut ftr = layout.footer_layout(&margins, footer, top, numbers);
+                lines.extend(story_lines(&mut ftr, index));
+                items.extend(ftr.page_items());
+            }
+            (items, lines)
+        });
         let shown = borders.filter(|b| match b.pages {
             BorderPages::All => true,
             BorderPages::First => info.first,
@@ -287,16 +285,24 @@ impl<'a> Layout<'a> {
                 decisions::nested_page_corners(&self.context.quirks),
                 decisions::white_page_border_gaps(&self.context.quirks),
             );
-            let missing = page_borders(
+            let (missing_art, missing_pieces) = page_borders(
                 &borders,
                 (&section, &self.device, drawing),
                 pictures,
                 &mut items,
             );
-            for (style, size) in missing {
+            for (style, size) in missing_art {
                 self.output
                     .warnings
                     .push(crate::Warning::ArtBorderNotDrawn {
+                        style: style.name(),
+                        size,
+                    });
+            }
+            for (style, size) in missing_pieces {
+                self.output
+                    .warnings
+                    .push(crate::Warning::BorderPiecesNotDrawn {
                         style: style.name(),
                         size,
                     });
@@ -324,14 +330,6 @@ impl<'a> Layout<'a> {
     fn endnote_continuation(&mut self) {
         let section = self.section;
         let context = self.context;
-        if context.endnotes.has_continuation_notice {
-            self.output
-                .warnings
-                .push(crate::Warning::FeatureNotSupported {
-                    part: (*context.endnotes.part).clone(),
-                    feature: crate::Feature::ContinuationNotice,
-                });
-        }
         let blocks = Separator::Continuation.blocks(&context.endnotes);
         let story = Story {
             kind: StoryKind::EndnoteContinuation,
@@ -346,6 +344,10 @@ impl<'a> Layout<'a> {
         let end = layout.y + after;
         self.items.extend(layout.page_items());
         self.move_to(end);
+        self.endnote_notice.has_line = false;
+        let start = self.endnote_notice.index;
+        self.refresh_endnote_notice_room(start);
+        self.endnote_notice.recheck_next = true;
     }
 
     /// Lays out a separator of the footnotes from 0 with the story inputs `inputs`, as
@@ -646,8 +648,51 @@ impl<'a> Layout<'a> {
             section: *section,
             page: self.page.unwrap_or(*section),
             notes: self.story_notes,
+            section_margins: if self.page.is_some() {
+                self.story_margins
+            } else {
+                (section.top, section.bottom)
+            },
             counters: self.numbering.counters().clone(),
             style_page: styles.zip(self.story_page),
+        }
+    }
+
+    /// Vertical page geometry `(height, top, bottom)` for resolving `Anchor::Page` and
+    /// `Anchor::Margin` of floating tables and frames: uses the real page height and the
+    /// section's un-pushed top and bottom margins even inside a header, footer, or other story
+    /// whose `self.section` has a synthetic top and endless height.
+    pub(super) fn vertical_page_margins(&self) -> (Length, Length, Length) {
+        match self.page {
+            Some(page) => (page.height, self.story_margins.0, self.story_margins.1),
+            None => (self.section.height, self.section.top, self.section.bottom),
+        }
+    }
+
+    /// Measures the bottom-of-page room that the endnote `continuationNotice` blocks need on an
+    /// endless page from 0: every paragraph's full height and spacing up to the last line's text
+    /// bottom (excluding multiple-spacing extra on the last line and trailing paragraph `after`).
+    pub(super) fn measure_endnote_notice(&self, blocks: &[Block]) -> Length {
+        let mut section = self.section;
+        section.line_numbers = None;
+        section.right_to_left = false;
+        section.top = Length::ZERO;
+        section.height = ENDLESS_STORY_HEIGHT;
+        section.bottom = Length::ZERO;
+        let mut layout = Layout::story(
+            (self.stories, self.stories),
+            &section,
+            blocks.len(),
+            self.shaper.fork(),
+            self.numbering
+                .with_counters(self.numbering.counters().clone()),
+        );
+        layout.output = PassOutput::for_story();
+        layout.blocks(blocks);
+        if matches!(blocks.last(), Some(Block::Paragraph(_))) {
+            layout.last_line_text_end
+        } else {
+            layout.y
         }
     }
 
@@ -718,6 +763,7 @@ impl<'a> Layout<'a> {
             mut section,
             page,
             notes,
+            section_margins,
             counters,
             style_page,
         } = inputs.clone();
@@ -754,6 +800,7 @@ impl<'a> Layout<'a> {
             .with_page(page.width, page.height, page.orientation);
         layout.page = Some(page);
         layout.story_notes = notes;
+        layout.story_margins = section_margins;
         layout.style_page = style_page;
         if let Some(earlier) = earlier {
             layout
@@ -784,32 +831,82 @@ impl<'a> Layout<'a> {
         self.squares = squares;
     }
 
+    /// Runs `f` with `self.page`, `self.story_notes`, and `self.story_margins` set to the margin
+    /// area that `section` and `body` give header and footer floating drawings on this target.
+    fn with_story_margin_area<T>(
+        &mut self,
+        section: &Section,
+        margins: &Section,
+        body: BodyArea,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let between = BodyArea {
+            top: section.top,
+            end: section.height - section.bottom,
+            notes: Length::ZERO,
+        };
+        let area = decisions::story_margin_area(&self.context.quirks, between, body);
+        let frame = Section {
+            top: area.top,
+            bottom: section.height - area.end,
+            ..*margins
+        };
+        // Header and footer drawings only subtract the page's footnote height from the margin area
+        // in modern floating layout (mode 15+) when neither the header nor the footer pushes past
+        // the section's margins.
+        let pushed = area.top != between.top || area.end != between.end;
+        let story_notes = if !pushed && self.uses_modern_floating_layout() {
+            area.notes
+        } else {
+            Length::ZERO
+        };
+        let body_page = self.page.replace(frame);
+        let body_notes = std::mem::replace(&mut self.story_notes, story_notes);
+        let body_margins =
+            std::mem::replace(&mut self.story_margins, (section.top, section.bottom));
+        let result = f(self);
+        self.page = body_page;
+        self.story_notes = body_notes;
+        self.story_margins = body_margins;
+        result
+    }
+
     /// Computes the floating-drawing bands and square wraps present on page `index` (from its
     /// header, footer, and earlier-pass page/upward wraps).
-    pub(super) fn wraps_for_page(
+    pub(in crate::layout) fn wraps_for_page(
         &mut self,
         index: usize,
     ) -> (Vec<super::Band>, Vec<super::floating::Square>) {
         let kind = self.kind(index);
         let number = self.page_number(index);
         let numbers = StoryNumbers::on_page(number, number);
-        let section = margin_story(&self.section);
-        let mut squares = Vec::new();
-        let mut bands = Vec::new();
+        let page_section = self.section;
+        let section = margin_story(&page_section);
+        let body = BodyArea {
+            top: self.page_top(index),
+            end: self.body_bottom_of(index),
+            notes: Length::ZERO,
+        };
         let part = self.section_layout(self.section_index);
         let (headers, footers) = (part.headers.clone(), part.footers.clone());
-        if let Some(header) = headers.get(kind) {
-            let layout = self.header_layout(&section, header, section.header, numbers);
-            squares.extend(layout.squares);
-            bands.extend(layout.bands);
-        }
-        if let Some(footer) = footers.get(kind) {
-            let height = self.footer_height(&section, footer, numbers);
-            let top = footer_start(section.height - section.footer, height);
-            let layout = self.footer_layout(&section, footer, top, numbers);
-            squares.extend(layout.squares);
-            bands.extend(layout.bands);
-        }
+        let (mut squares, mut bands) =
+            self.with_story_margin_area(&page_section, &section, body, |layout| {
+                let mut squares = Vec::new();
+                let mut bands = Vec::new();
+                if let Some(header) = headers.get(kind) {
+                    let hdr = layout.header_layout(&section, header, section.header, numbers);
+                    squares.extend(hdr.squares);
+                    bands.extend(hdr.bands);
+                }
+                if let Some(footer) = footers.get(kind) {
+                    let height = layout.footer_height(&section, footer, numbers);
+                    let top = footer_start(section.height - section.footer, height);
+                    let ftr = layout.footer_layout(&section, footer, top, numbers);
+                    squares.extend(ftr.squares);
+                    bands.extend(ftr.bands);
+                }
+                (squares, bands)
+            });
         // Drawings placed from the page or its margins keep the text out from the top of their
         // page, also before the paragraph that anchors them.
         squares.extend(
@@ -897,6 +994,7 @@ impl<'a> Layout<'a> {
     }
 
     pub(super) fn new_page(&mut self) {
+        self.place_endnote_continuation_notice();
         // Before the page's alignment, which moves the lines with the text.
         self.close_frame_part();
         self.paint_column_separators();
@@ -925,6 +1023,11 @@ impl<'a> Layout<'a> {
         if let Some(index) = self.pending.take() {
             let saved = self.output.line_count;
             self.adopt(index);
+            if self.needs_restart_blank_page(index) {
+                self.output.blank_pages.push(self.output.pages.len());
+                self.new_page();
+                self.adopt(index);
+            }
             if self
                 .section
                 .line_numbers
@@ -1011,58 +1114,74 @@ const fn note_separator(separator: Separator) -> Story {
     }
 }
 
-/// The outer edges of a section's page borders, before they go to the device's dots, with each
-/// side `width` wide: each side's space from the page's edge, or, measured from the text, its
-/// space and width outside the margins.
-fn outer_edges(borders: &PageBorders, section: &Section, width: &Edges<Length>) -> Edges<Length> {
+/// The outer edges of a section's page borders on the device, with each side `width` wide:
+/// each side's space from the page's edge, or, measured from the text, its space and width
+/// outside the margins, put on the device's dots as [`Device::page_border_edges`] says.
+fn outer_edges(
+    borders: &PageBorders,
+    (section, device): (&Section, &Device),
+    width: Edges<Length>,
+) -> Edges<Length> {
     let space = borders.sides.map(|side| match side {
         Some(PageSide::Line(border)) => border.space,
         Some(PageSide::Art(art)) => art.space,
+        Some(PageSide::Pieces(pieces)) => pieces.space,
         None => Length::ZERO,
     });
     let (page_w, page_h) = (section.width, section.height);
-    if borders.from_page {
+    let from = if borders.from_page {
         Edges {
-            left: space.left,
-            top: space.top,
-            right: page_w - space.right,
-            bottom: page_h - space.bottom,
+            left: Length::ZERO,
+            top: Length::ZERO,
+            right: page_w,
+            bottom: page_h,
         }
     } else {
         Edges {
-            left: section.left - space.left - width.left,
-            top: section.top - space.top - width.top,
-            right: page_w - section.right + space.right + width.right,
-            bottom: page_h - section.bottom + space.bottom + width.bottom,
+            left: section.left,
+            top: section.top,
+            right: page_w - section.right,
+            bottom: page_h - section.bottom,
         }
-    }
+    };
+    device.page_border_edges((from, borders.from_page), (space, width))
 }
+
+/// The style and size of each art side, and of each side of pieces, that a page border could
+/// not draw for want of its pictures or masks.
+type UndrawnSides = (Vec<(ArtStyle, u32)>, Vec<(PieceStyle, u32)>);
 
 /// The lines of a section's page borders, as filled rectangles. A line's outer edge lies its
 /// space from the page edge, or, measured from the text, its space and width outside the
 /// margins. The top and bottom lines run across the whole box, and the side lines down it.
-/// Word puts each outer edge on the nearest device dot of the page, and each line on the
-/// device as the quirk `PageBorderLines` says ([`Device::page_border_lines`]).
+/// Word puts each outer edge on a device dot as the quirk `PageBorderEdges` says
+/// ([`Device::page_border_edges`]), and each line on the device as the quirk `PageBorderLines`
+/// says ([`Device::page_border_lines`]).
 /// The bands of a 3-D style touch, and where two sides of 3-D styles meet, their bands nest
 /// ([`band_ends`]); with `nested`, the lines of two sides of more than one line join as
 /// [`corner_join`] says, and with `white_gaps` the gaps between a side's lines are painted white
 /// ([`side_rects`]). A side of an art style is as wide as its corner square, and its pictures
-/// come from `pictures` ([`art_borders::art_items`]); this adds the items to `items` and gives
-/// the style and size of each art side whose picture `pictures` lacks.
+/// come from `pictures` ([`art_borders::art_items`]). A side of pieces, such as `wave`, is as wide
+/// as its band, and its pieces take their masks from `pictures`
+/// ([`piece_borders::piece_items`]). This adds the items to `items` and gives the style and size
+/// of each art side whose picture `pictures` lacks, and of each side of pieces for which it lacks
+/// a mask.
 fn page_borders(
     borders: &PageBorders,
     (section, device, (nested, white_gaps)): (&Section, &Device, (bool, bool)),
     pictures: &ArtPictures,
     items: &mut Vec<Item>,
-) -> Vec<(ArtStyle, u32)> {
+) -> UndrawnSides {
     let thick = |width: Length| device.page_border_line(width);
     let sides = borders.sides.map(|side| {
         side.and_then(PageSide::line)
             .map(|b| device.drawn_border(b))
     });
     let arts = borders.sides.map(|side| side.and_then(PageSide::art));
-    let art_width = |art: Option<ArtSide>| {
+    let pieces = borders.sides.map(|side| side.and_then(PageSide::pieces));
+    let art_width = |(art, pieces): (Option<ArtSide>, Option<PieceSide>)| {
         art.map(|art| device.dots(art_borders::corner_dots(art.size, device)))
+            .or_else(|| pieces.map(|side| device.dots(side.style.band_and_tile(side.size).0)))
     };
     // Each side's lines as their offset from its top or left edge and their thickness; the
     // outer edge of the top and the left sides is their top or left.
@@ -1082,11 +1201,13 @@ fn page_borders(
         bottom: lines_of(sides.bottom, false),
     };
     let width = Edges {
-        left: art_width(arts.left).unwrap_or_else(|| side_width(sides.left, &drawn.left, thick)),
-        top: art_width(arts.top).unwrap_or_else(|| side_width(sides.top, &drawn.top, thick)),
-        right: art_width(arts.right)
+        left: art_width((arts.left, pieces.left))
+            .unwrap_or_else(|| side_width(sides.left, &drawn.left, thick)),
+        top: art_width((arts.top, pieces.top))
+            .unwrap_or_else(|| side_width(sides.top, &drawn.top, thick)),
+        right: art_width((arts.right, pieces.right))
             .unwrap_or_else(|| side_width(sides.right, &drawn.right, thick)),
-        bottom: art_width(arts.bottom)
+        bottom: art_width((arts.bottom, pieces.bottom))
             .unwrap_or_else(|| side_width(sides.bottom, &drawn.bottom, thick)),
     };
     let Edges {
@@ -1094,12 +1215,31 @@ fn page_borders(
         top,
         right,
         bottom,
-    } = outer_edges(borders, section, &width).map(|edge| device.snap(edge));
+    } = outer_edges(borders, (section, device), width);
+    // Whether each side is a side of pieces, whose nest is its whole band.
+    let of_pieces = pieces.map(|side| side.is_some());
+    let nest = |side: Option<Border>, lines: &[(Length, Length)], band: (Length, bool), is_band| {
+        if is_band {
+            Nest::band(band.0)
+        } else {
+            side_nest(side, lines, band)
+        }
+    };
     let nests = Edges {
-        left: side_nest(sides.left, &drawn.left, (width.left, true)),
-        top: side_nest(sides.top, &drawn.top, (width.top, true)),
-        right: side_nest(sides.right, &drawn.right, (width.right, false)),
-        bottom: side_nest(sides.bottom, &drawn.bottom, (width.bottom, false)),
+        left: nest(sides.left, &drawn.left, (width.left, true), of_pieces.left),
+        top: nest(sides.top, &drawn.top, (width.top, true), of_pieces.top),
+        right: nest(
+            sides.right,
+            &drawn.right,
+            (width.right, false),
+            of_pieces.right,
+        ),
+        bottom: nest(
+            sides.bottom,
+            &drawn.bottom,
+            (width.bottom, false),
+            of_pieces.bottom,
+        ),
     };
     let edges = Edges {
         left,
@@ -1111,20 +1251,24 @@ fn page_borders(
         items,
         (&sides, &drawn, &nests),
         (edges, &width),
-        (nested, white_gaps),
+        (nested, white_gaps, of_pieces),
     );
-    art_borders::art_items(&arts, edges, device, pictures, items)
+    (
+        art_borders::art_items(&arts, edges, device, pictures, items),
+        piece_borders::piece_items(&pieces, (edges, width), device, pictures, items),
+    )
 }
 
 /// Adds to `items` the lines of the page border's sides `sides`, whose lines are `drawn` and
 /// whose nests are `nests`, in the box whose outer edges are `edges`, each side `width` wide.
-/// Each corner joins its two sides as [`corner_join`] says, with `nested`, and with `white_gaps`
-/// each side's gaps are painted white ([`side_rects`]).
+/// Each corner joins its two sides as [`corner_join`] says, with `nested`, or, where a side of
+/// lines meets a side of pieces (`pieced`), with the side across over ([`meets_pieces`]); with
+/// `white_gaps` each side's gaps are painted white ([`side_rects`]).
 fn sides_rects(
     items: &mut Vec<Item>,
     (sides, drawn, nests): SideLines<'_>,
     (edges, width): (Edges<Length>, &Edges<Length>),
-    (nested, white_gaps): (bool, bool),
+    (nested, white_gaps, pieced): (bool, bool, Edges<bool>),
 ) {
     let Edges {
         left,
@@ -1132,13 +1276,34 @@ fn sides_rects(
         right,
         bottom,
     } = edges;
-    let join = |across: Option<Border>, down: Option<Border>, (a, d): (&Nest, &Nest)| {
-        corner_join((across, a), (down, d), nested)
-    };
-    let top_left = join(sides.top, sides.left, (&nests.top, &nests.left));
-    let top_right = join(sides.top, sides.right, (&nests.top, &nests.right));
-    let bottom_left = join(sides.bottom, sides.left, (&nests.bottom, &nests.left));
-    let bottom_right = join(sides.bottom, sides.right, (&nests.bottom, &nests.right));
+    let join =
+        |across: (Option<Border>, bool), down: (Option<Border>, bool), (a, d): (&Nest, &Nest)| {
+            if meets_pieces((across.0, down.0), (across.1, down.1)) {
+                Join::AcrossOver
+            } else {
+                corner_join((across.0, a), (down.0, d), nested)
+            }
+        };
+    let top_left = join(
+        (sides.top, pieced.top),
+        (sides.left, pieced.left),
+        (&nests.top, &nests.left),
+    );
+    let top_right = join(
+        (sides.top, pieced.top),
+        (sides.right, pieced.right),
+        (&nests.top, &nests.right),
+    );
+    let bottom_left = join(
+        (sides.bottom, pieced.bottom),
+        (sides.left, pieced.left),
+        (&nests.bottom, &nests.left),
+    );
+    let bottom_right = join(
+        (sides.bottom, pieced.bottom),
+        (sides.right, pieced.right),
+        (&nests.bottom, &nests.right),
+    );
     // The lines in the order top, left, bottom and right, each with its box, whether it runs
     // across, whether its outer edge is its top or left, its own parts, and the joins and the
     // sides at its ends: the top and bottom lines run across, and the side lines down.
@@ -1197,6 +1362,18 @@ fn sides_rects(
     }
 }
 
+/// Whether a corner joins a side of lines to a side of pieces, from the lines of the side across
+/// and of the side down, `sides`, and whether each is a side of pieces, `pieced`. There the side
+/// of lines down stops at the inner edge of the side of pieces across, and the side of lines
+/// across runs to the outer edge of the side of pieces down, as a side of pieces meets a side of
+/// another style.
+const fn meets_pieces(
+    (across, down): (Option<Border>, Option<Border>),
+    (across_pieced, down_pieced): (bool, bool),
+) -> bool {
+    (across.is_some() && down_pieced) || (across_pieced && down.is_some())
+}
+
 /// One part of a border's side that nests at the corners, of a page border or of a paragraph's
 /// box: a line, or the gap between two lines, as its distances from the side's outer edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1218,6 +1395,17 @@ pub(in crate::layout) struct Nest {
     pub(in crate::layout) parts: Vec<Part>,
     /// The distance of the inner edge of the side's innermost line from its outer edge.
     inner: Length,
+}
+
+impl Nest {
+    /// A side drawn as one band of the width `width` that does not nest, such as a side of
+    /// pieces: its inner edge lies its width from its outer edge.
+    const fn band(width: Length) -> Self {
+        Self {
+            parts: Vec::new(),
+            inner: width,
+        }
+    }
 }
 
 /// The border's side `side` as the sides at its ends meet it, whose lines are `lines` at their

@@ -1,0 +1,19 @@
+== human: exit 10
+-- stdout
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+error[address-not-found]: the body has no block at p9: it has 3 paragraphs (p1 to p3) and 1 tables at its top; `foffice read $DIR/doc.docx` lists every address
+== agent: exit 10
+-- stdout
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+error[address-not-found]: the body has no block at p9: it has 3 paragraphs (p1 to p3) and 1 tables at its top; `foffice read $DIR/doc.docx` lists every address
+== json: exit 10
+-- stdout
+-- stderr
+{"count":1,"message":"font Carlito is drawn with Caladea CF 6.99.1 as a fallback","warning":"font-substituted"}
+{"code":10,"error":"address-not-found","message":"the body has no block at p9: it has 3 paragraphs (p1 to p3) and 1 tables at its top; `foffice read $DIR/doc.docx` lists every address"}
+== quiet: exit 10
+-- stdout
+-- stderr
+error[address-not-found]: the body has no block at p9: it has 3 paragraphs (p1 to p3) and 1 tables at its top; `foffice read $DIR/doc.docx` lists every address

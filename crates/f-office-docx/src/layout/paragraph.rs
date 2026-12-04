@@ -16,7 +16,7 @@ use crate::props::{
 use crate::quirks::Quirks;
 use crate::text::FaceIndex;
 
-use super::dashes::{Direction, drawn_piece};
+use super::dashes::{Direction, drawn_piece, squares_at_ends};
 use super::floating::{AnchorPages, holds_later};
 use super::frames::frame_lead;
 use super::line::height::SpaceBefore;
@@ -214,12 +214,13 @@ fn is_empty_run(run: &crate::body::Run, blank: bool) -> bool {
 
 /// Whether a run's content shows nothing: empty text (or, with `blank`, text of only spaces),
 /// a field's or a control's edge, a field code or a bookmark.
-fn shows_nothing(content: &Content, blank: bool) -> bool {
+pub(super) fn shows_nothing(content: &Content, blank: bool) -> bool {
     match content {
         Content::Text(text) => text.chars().all(|c| blank && c == ' '),
         Content::FieldBegin
         | Content::FieldLock
         | Content::DropDown(_)
+        | Content::DropDownMark(_)
         | Content::FieldCode(_)
         | Content::FieldSeparate
         | Content::FieldEnd
@@ -426,24 +427,42 @@ impl Layout<'_> {
         }
     }
 
-    /// Joins the paragraph at `index` to the paragraph before it, when that one shows
-    /// something and its mark is hidden, and this one shows nothing but spaces and its mark,
-    /// has no list label and ends no section. The join adds no line, and the joined paragraph
-    /// ends with this paragraph's mark, so that its space after follows. Gives whether it
-    /// joined them.
+    /// Whether a paragraph has a hidden paragraph mark, shows nothing, and does not lie in a
+    /// frame. Such paragraphs collapse between a visible hidden-mark lead and the paragraph it
+    /// joins or runs on into.
+    fn is_empty_hidden_mark(&self, paragraph: &Paragraph, resolved: &Resolved) -> bool {
+        self.mark_hidden(resolved)
+            && self.runs_show_nothing(paragraph, resolved, false)
+            && resolved.props.frame.is_none()
+    }
+
+    /// Joins the paragraph at `index` to the nearest non-empty paragraph before it (skipping
+    /// intermediate empty paragraphs whose marks are hidden), when that one shows something and
+    /// its mark is hidden, and this one shows nothing but spaces and its mark, has no list label
+    /// and ends no section. The join adds no line, and the joined paragraph ends with this
+    /// paragraph's mark, so that its space after follows. Gives whether it joined them.
     fn join_without_line(
         &mut self,
         paragraphs: &[&Paragraph],
         resolved: &[Resolved],
         index: usize,
     ) -> bool {
-        let (Some((before, before_resolved)), Some((paragraph, props))) = (
-            index
-                .checked_sub(1)
-                .and_then(|before| paragraph_at(paragraphs, resolved, before)),
-            paragraph_at(paragraphs, resolved, index),
-        ) else {
+        let Some((paragraph, props)) = paragraph_at(paragraphs, resolved, index) else {
             return false;
+        };
+        let mut prev_index = index;
+        let (before, before_resolved) = loop {
+            let Some(prev) = prev_index.checked_sub(1) else {
+                return false;
+            };
+            let Some((p, r)) = paragraph_at(paragraphs, resolved, prev) else {
+                return false;
+            };
+            if self.is_empty_hidden_mark(p, r) {
+                prev_index = prev;
+                continue;
+            }
+            break (p, r);
         };
         let joins = self.mark_hidden(before_resolved)
             && !self.runs_show_nothing(before, before_resolved, false)
@@ -679,6 +698,20 @@ fn needed_lines(r: &Resolved, lines: usize, splits: bool) -> usize {
     }
 }
 
+/// The relative line offset before which widow/orphan control or `w:keepLines` breaks when
+/// `first_break` (`> 0`) of `count` remaining lines fit in the current column or page.
+fn widow_break_offset(first_break: usize, count: usize, whole: bool) -> Option<usize> {
+    if whole || first_break == 1 {
+        Some(0)
+    } else if first_break + 1 == count {
+        // Moving one more line down must not leave the first line alone.
+        let moved = count.saturating_sub(WIDOW_LINES);
+        Some(if moved < WIDOW_LINES { 0 } else { moved })
+    } else {
+        None
+    }
+}
+
 /// The widow break of a paragraph that is being placed.
 #[derive(Clone, Copy)]
 struct WidowBreak {
@@ -691,6 +724,11 @@ struct WidowBreak {
     /// The column of the page that holds the paragraph's last placed line, and the first of
     /// the paragraph's lines there.
     column: ((usize, usize), usize),
+    /// The column of the page where `line` was most recently forecast.
+    forecast_column: (usize, usize),
+    /// Whether the paragraph's lone last line overflowed out of an empty-page column and must
+    /// skip remaining non-empty-page columns until a fresh page starts.
+    overflow_widow: bool,
     /// Whether the break was forecast again after a drawing broke the lines again
     /// ([`Layout::wrap_and_forecast`]). Such a break applies once its line has met the drawings
     /// of its place: a line that goes below a drawing breaks again at the whole width there,
@@ -708,6 +746,7 @@ impl WidowBreak {
         if here != self.column.0 {
             self.column = (here, index);
         }
+        self.overflow_widow = false;
     }
 
     /// Whether the page breaks before the line `index`, in the part `part` of a split cell,
@@ -874,14 +913,17 @@ impl Layout<'_> {
         );
         let group = self.group_of(paragraphs, &state.resolved, index);
         if self.takes_no_room(paragraphs, &state.resolved, index, rest) {
+            self.clear_active_paragraph_mark();
             return false;
         }
         if let Some((end, moved)) = self.frame_at(paragraphs, &state.resolved, index, rest) {
+            self.clear_active_paragraph_mark();
             state.framed_until = end;
             state.with_frame = moved;
             return true;
         }
         self.place_body_paragraph(paragraphs, rest, state, index, paragraph, &group);
+        self.clear_active_paragraph_mark();
         true
     }
 
@@ -899,14 +941,15 @@ impl Layout<'_> {
             return;
         };
         self.page_start(paragraph, resolved_paragraph, with_frame);
+        self.note_moved_paragraph_start(false);
         let chained = index
             .checked_sub(1)
             .and_then(|before| state.resolved.get(before))
             .map_or(state.after_kept_row, kept);
         let drawings_top =
             self.y + gap_parts(self.previous.as_ref(), &resolved_paragraph.props).after;
-        let floating_pushes =
-            !self.page_has_no_line() && self.floating_overflows_page(paragraph, drawings_top);
+        let floating_pushes = !self.page_has_no_line()
+            && self.floating_overflows_page(paragraph, resolved_paragraph, None, drawings_top);
         if self.column.cell.is_none()
             && (self.keep_breaks(paragraphs, &state.resolved, (index, chained), rest)
                 || floating_pushes)
@@ -917,6 +960,7 @@ impl Layout<'_> {
                 .section_previous
                 .as_ref()
                 .is_some_and(|p| p.next_space == NewPageSpace::Stays);
+            self.note_moved_paragraph_start(!stays);
             if !stays {
                 self.advance_space(-resolved_paragraph.props.space_before());
             }
@@ -1116,6 +1160,26 @@ impl Layout<'_> {
         self.table_chain_breaks(table, (top, bottom), after)
     }
 
+    /// Whether the lines that the paragraph `paragraph` needs at the foot of a page fit on this
+    /// page when nothing stands before it and its space before starts at `top`: its first line,
+    /// or the lines that widow control or `w:keepLines` keeps together.
+    pub(super) fn first_lines_fit(
+        &mut self,
+        paragraph: &Paragraph,
+        r: &Resolved,
+        top: Length,
+    ) -> bool {
+        let gap = gap_parts(None, &r.props);
+        let bottom = self.body_end();
+        self.link_end(
+            paragraph,
+            (r, None),
+            (top + gap.total(), gap.own()),
+            (bottom, false),
+        )
+        .is_some()
+    }
+
     /// Where the lines end that the paragraph `paragraph` needs on this page as a link of a
     /// chain of kept paragraphs, when its first line starts at `y`, and whether a page break
     /// ends them, or `None` when they run past `bottom`. `next` is the paragraph after it,
@@ -1134,10 +1198,10 @@ impl Layout<'_> {
         (mut y, mut space_before): (Length, Length),
         (bottom, whole): (Length, bool),
     ) -> Option<(Length, bool)> {
-        if self.floating_overflows_page(paragraph, y - space_before) {
+        let (lines, mark, _) = self.prepare(paragraph, r);
+        if self.floating_overflows_page(paragraph, r, Some(&lines), y - space_before) {
             return None;
         }
-        let (lines, mark, _) = self.prepare(paragraph, r);
         let may_split = !whole && splits_kept(r, lines.len());
         let frame = self.frame(r);
         let dropped = next.is_some_and(|next| drops_after(&Previous::of(&r.props), &next.props));
@@ -1158,46 +1222,50 @@ impl Layout<'_> {
             .position(|line| line.end == LineEnd::PageBreak);
         let needed = page_break.map_or(needed, |at| at + 1);
         let first_line = Line::first_index(&lines, frame.breaking.leading_breaks);
+        let (bands_len, squares_len) = (self.bands.len(), self.squares.len());
+        let has_own_bands = if self.column.cell.is_none()
+            && self.story.is_none()
+            && !self.skips_continuous_end_wrap(paragraph.id, &lines, 0)
+        {
+            let later = self.context.earlier.later_anchors.of(paragraph.id);
+            let (own_bands, own_squares) = self.forecast_paragraph_wraps(
+                paragraph,
+                (y - space_before, &lines, &r.props, mark),
+                &later,
+            );
+            let has_bands = !own_bands.is_empty();
+            self.bands.extend(own_bands);
+            self.squares.extend(own_squares);
+            has_bands
+        } else {
+            false
+        };
+        let check_bands = self.uses_modern_floating_layout() || has_own_bands;
+        let mut outcome = None;
+        let mut fit_all = true;
         for (n, line) in lines.iter().enumerate().take(needed) {
             let size = self.line_box_of(line, (mark, n + 1 == lines.len()), &r.props);
-            let bidi = r.props.flags().bidi;
-            let (start, width) = frame.on_page(n == first_line, self.column.width, bidi);
-            let kept = kept_past_wrap_edge(
-                &frame,
-                n == first_line,
-                bidi,
-                start,
-                !self.uses_modern_floating_layout(),
-            );
+            let now = self.wrap_for(&frame, (n, n == first_line), r.props.flags().bidi);
             let after = if n + 1 == lines.len() {
                 own
             } else {
                 Length::ZERO
             };
-            let wrap_after = if self.uses_modern_floating_layout() {
-                Length::ZERO
-            } else {
-                after
-            };
-            let span = floating::LineWrap {
-                top: y,
-                band: self.wrap_band(&size),
-                step: size.step(),
-                before: space_before,
-                after: wrap_after,
-            };
-            if let Some(floating::Beside::Below(below) | floating::Beside::Step(below)) =
-                self.beside(span, (start, width), kept)
-            {
-                y = below + space_before;
-            }
+            y = self.advance_forecast_wraps(y, &mut space_before, &size, after, now, check_bands);
             if y + needed_room(&size, after, self.body_notes()) > bottom {
                 // In every mode, a kept paragraph whose lines run past the foot splits there
                 // when its first lines fit.
-                return (may_split && n >= first).then_some((y, true));
+                outcome = (may_split && n >= first).then_some((y, true));
+                fit_all = false;
+                break;
             }
             y += size.height;
             space_before = Length::ZERO;
+        }
+        self.bands.truncate(bands_len);
+        self.squares.truncate(squares_len);
+        if !fit_all {
+            return outcome;
         }
         // From Word 2013 on, a kept paragraph that may split splits also when all its lines
         // fit, and its first lines end the chain.
@@ -1353,10 +1421,12 @@ impl Layout<'_> {
     /// the paragraph stay on their page, as they do without a border.
     fn first_leaves_page(
         &mut self,
+        paragraph: &Paragraph,
         lines: &[Line],
+        frame: &Frame,
         props: &ParaProps,
         mark: Option<FaceIndex>,
-        (anchors, room): (bool, Length),
+        (anchors, room, later): (bool, Length, &[usize]),
     ) {
         let Some(line) = lines.first() else { return };
         let last = lines.len() == 1;
@@ -1367,24 +1437,90 @@ impl Layout<'_> {
         }
         self.y += room;
         let leaves = self.leaves_page(line, props, (mark, 0, last))
+            || (anchors
+                && !held
+                && self.anchor_wraps_leave_page(
+                    paragraph,
+                    (lines, frame, props, mark),
+                    (room, later),
+                ))
             || (room > Length::ZERO
                 && !held
                 && self.column.cell.is_none()
                 && super::decisions::top_moves_with_paragraph(&self.context.quirks)
-                && self.moves_whole(lines, props, mark));
+                && self.moves_whole(lines, frame, props, mark));
         self.y -= room;
         if leaves {
             self.own_space_before = self.leave_column(self.own_space_before);
         }
     }
 
+    /// Whether existing wraps on the page together with `paragraph`'s own non-waiting wrapped
+    /// drawings push `paragraph`'s first line past the body foot, so that the anchor paragraph
+    /// and all of its drawings must move together to the next page before placing them.
+    fn anchor_wraps_leave_page(
+        &mut self,
+        paragraph: &Paragraph,
+        (lines, frame, props, mark): (&[Line], &Frame, &ParaProps, Option<FaceIndex>),
+        (room, later): (Length, &[usize]),
+    ) -> bool {
+        let same_page_legacy_column =
+            self.column_index + 1 < self.columns.len() && !self.uses_modern_floating_layout();
+        if self.column.cell.is_none()
+            && self.story.is_none()
+            && !self.page_has_no_line()
+            && !props.flags().section_end
+            && !same_page_legacy_column
+            && !self.skips_continuous_end_wrap(paragraph.id, lines, 0)
+            && let Some(line) = lines.first()
+        {
+            let drawings_top = self.y - room - self.own_space_before;
+            let (own_bands, own_squares) =
+                self.forecast_paragraph_wraps(paragraph, (drawings_top, lines, props, mark), later);
+            if self.bands.is_empty()
+                && self.squares.is_empty()
+                && own_bands.is_empty()
+                && own_squares.is_empty()
+            {
+                return false;
+            }
+            let (bands_len, squares_len) = (self.bands.len(), self.squares.len());
+            self.bands.extend(own_bands);
+            self.squares.extend(own_squares);
+            let last = lines.len() == 1;
+            let size = self.line_box_of(line, (mark, last), props);
+            let after = self.kept_after(props, last);
+            let now = self.wrap_for(frame, (0, true), props.flags().bidi);
+            let mut space_before = self.own_space_before + room;
+            let wrapped_y =
+                self.advance_forecast_wraps(self.y, &mut space_before, &size, after, now, true);
+            self.bands.truncate(bands_len);
+            self.squares.truncate(squares_len);
+            if wrapped_y <= self.y {
+                return false;
+            }
+            let saved_y = self.y;
+            self.y = wrapped_y;
+            let leaves = self.leaves_page(line, props, (mark, 0, last));
+            self.y = saved_y;
+            return leaves;
+        }
+        false
+    }
+
     /// Whether widow control or keep lines together, forecast from here, moves every line of
     /// the paragraph of `lines` to the next page or column ([`Self::widow_break`]). The
     /// forecast leaves the footnotes of the page and the kept tail as they were, so that the
     /// paragraph's own forecast ([`Self::widow_start`]) finds them.
-    fn moves_whole(&mut self, lines: &[Line], props: &ParaProps, mark: Option<FaceIndex>) -> bool {
+    fn moves_whole(
+        &mut self,
+        lines: &[Line],
+        frame: &Frame,
+        props: &ParaProps,
+        mark: Option<FaceIndex>,
+    ) -> bool {
         let kept = (self.kept_tail, self.page_notes.clone());
-        let whole = self.widow_break(lines, props, mark, None) == Some(0);
+        let whole = self.widow_break(lines, frame, props, mark, None) == Some(0);
         (self.kept_tail, self.page_notes) = kept;
         whole
     }
@@ -1406,6 +1542,7 @@ impl Layout<'_> {
         };
         let alone_break = self.alone_break.take().filter(|_| self.after_break);
         self.space_before(props);
+        self.previous = None;
         // The paragraph starts below the space after the paragraph before it, so that its own
         // space before lies inside it.
         self.start_space_before((self.y - start - after).max(Length::ZERO));
@@ -1502,8 +1639,13 @@ impl Layout<'_> {
             .section
             .line_pitch
             .filter(|_| props.flags().snap_to_grid && cell_grid && line_grid);
-        let cell_before = self.drops_leading_break_space().then_some(&mut props);
-        let (lines, mark_face, features) = self.prepare_with(paragraph, resolved, cell_before);
+        let (lines, mark_face, features, dropped_lead) =
+            self.prepare_with(paragraph, resolved, self.drops_leading_break_space());
+        if dropped_lead {
+            props.before = Some(Length::ZERO);
+            props.before_auto = Some(false);
+            props.indent_first = Some(Length::ZERO);
+        }
         // A drawing placed down from its paragraph whose anchor stands on a later page than
         // the paragraph's first line counts from the top of the paragraph's part on that page.
         // A pass places such a drawing from the paragraph's top, finds the page of its anchor
@@ -1512,7 +1654,7 @@ impl Layout<'_> {
         if !self.may_anchor_later(paragraph, &lines) {
             self.paragraph_lines(
                 paragraph,
-                (resolved, props, group),
+                (resolved, props, group, dropped_lead),
                 (lines, mark_face, features),
                 &[],
             );
@@ -1520,7 +1662,12 @@ impl Layout<'_> {
         }
         let later = self.context.earlier.later_anchors.of(paragraph.id);
         let lines = (lines, mark_face, features);
-        let pages = self.paragraph_lines(paragraph, (resolved, props, group), lines, &later);
+        let pages = self.paragraph_lines(
+            paragraph,
+            (resolved, props, group, dropped_lead),
+            lines,
+            &later,
+        );
         for drawing in pages.later() {
             self.output.found_later.push((paragraph.id, drawing));
         }
@@ -1535,17 +1682,22 @@ impl Layout<'_> {
     fn paragraph_lines(
         &mut self,
         paragraph: &Paragraph,
-        (resolved, props, group): (&Resolved, ParaProps, &Group),
+        (resolved, props, group, dropped_lead): (&Resolved, ParaProps, &Group, bool),
         (lines, mark_face, features): (Vec<Line>, Option<FaceIndex>, RunFeatures),
         later: &[usize],
     ) -> AnchorPages {
         let dropped_end = self.start_trailing_break_end(&props, &lines);
-        let mut frame = self.frame(resolved);
+        let mut frame = self.frame_with(resolved, dropped_lead);
         let mut column_width = self.column.width;
         let start = self.paragraph_top(&props);
         let anchors = anchors_drawings(paragraph, later);
         let mut pages = AnchorPages::default();
-        let (top, bottom, between) = self.border_lines(group, &props, (&lines, mark_face, anchors));
+        let (top, bottom, between) = self.border_lines(
+            paragraph,
+            group,
+            &props,
+            (&lines, &frame, mark_face, anchors, later),
+        );
         // A paragraph whose box starts after the line of its leading page break draws none of
         // its border lines on that line, and fills it as a paragraph without borders.
         let mut after_break =
@@ -1557,18 +1709,18 @@ impl Layout<'_> {
         // A shaded paragraph keeps a fills entry before its items for its fill, which comes
         // after them.
         let fills = self.open_paragraph_fill(opening);
-        let fill_from = (fills, self.output.pages.len(), self.y);
         // The paragraph's drawings count from its top, above its top border.
         let drawings_top = self.y - self.own_space_before;
+        let first_on_empty_page = self.page_has_no_line();
         let mut waiting =
             self.floating(paragraph, (drawings_top, &lines, &props, mark_face), later);
         let mut from = self.open_paragraph_box(
             (top, between),
-            (&props, opening),
-            (&lines, mark_face),
-            (fill_from, group.sides_top(opening, (start, self.y))),
+            (&props, opening, group),
+            (&lines, &frame, mark_face),
+            (fills, start, paragraph, anchors, later),
         );
-        let mut widows = self.widow_start(&lines, &props, mark_face);
+        let mut widows = self.widow_start(&lines, &frame, &props, mark_face);
         self.text_part = ((self.output.pages.len(), self.column_index), 0);
         let mut lines = lines;
         // The start and width of the lines that a drawing beside them narrows.
@@ -1579,39 +1731,22 @@ impl Layout<'_> {
         // Whether the line before stood beside a drop cap in the text.
         let mut beside_drop_cap = false;
         while index < lines.len() {
-            if widows.breaks_before(index, self.filled_part(), false) {
-                self.break_before_line();
-            }
-            let stays = self.empty_lines() == super::EmptyLines::Stay
-                && lines.get(index).is_some_and(|l| l.placed.is_empty());
-            // A page break that starts a paragraph which goes on after the break needs no
-            // room: it stays on a page that is full.
-            let leading_break = lines
-                .get(index)
-                .is_some_and(|l| l.starts_with_page_break(index, index + 1 == lines.len()));
-            // A line that goes to the next page meets the wraps of that page there, those of
-            // its header and footer among them. A paragraph that anchors drawings has placed
-            // them on this page, so its lines keep their room here; but a line that holds the
-            // anchor of a drawing that waits for its page goes before the drawing is placed.
-            if !stays
-                && !leading_break
-                && let Some(line) = lines.get(index)
-                && (!anchors || holds_later(line, later))
-                && self.leaves_page(line, &props, (mark_face, index, index + 1 == lines.len()))
-            {
-                self.own_space_before = self.leave_column(self.own_space_before);
-            }
-            // The lines that go on in a column of another width break for that width.
-            let rest = (&mut lines, &mut narrow, index);
-            self.column_frame((&mut column_width, &mut frame), rest, resolved);
-            trim_rebroken_end(&mut lines, &mut narrow, dropped_end);
+            let Some(stays) = self.prepare_line_column(
+                (&mut lines, &mut narrow, index, dropped_end),
+                (&mut column_width, &mut frame, resolved, &props, mark_face),
+                (&mut widows, &waiting, later),
+            ) else {
+                continue;
+            };
             // The paragraph's first line, which may come after leading page breaks.
             let first = index == Line::first_index(&lines, frame.breaking.leading_breaks);
             let (bidi, line_props) = (props.flags().bidi, resolved.line_props(&props, first));
             let now = self.wrap_for(&frame, (index, first), bidi);
             // A drawing that waits for the line of its anchor is placed before the line meets
             // the wraps, as a drawing placed from the paragraph is placed before its lines.
-            self.floating_on_line(paragraph, (&lines, index, &props, mark_face), &mut waiting);
+            if self.floating_on_line(paragraph, (&lines, index, &props, mark_face), &mut waiting) {
+                widows.line = None;
+            }
             if self.wrap_and_forecast(
                 (&mut lines, &mut narrow),
                 (now, &frame),
@@ -1631,7 +1766,15 @@ impl Layout<'_> {
             let (top, page, held) = self.draw_paragraph_line(
                 (paragraph, resolved, line_props),
                 (line, &frame, piece, now.normal),
-                (index, lines.len(), first, bidi, mark_face, anchors),
+                (
+                    index,
+                    lines.len(),
+                    first,
+                    bidi,
+                    mark_face,
+                    anchors,
+                    first_on_empty_page && anchors && index == 0,
+                ),
                 (&mut pages, &mut widows),
             );
             self.open_box_after_break(
@@ -1655,6 +1798,126 @@ impl Layout<'_> {
         pages
     }
 
+    /// Applies any pending widow break before line `index`, advances past column/page overflow,
+    /// re-breaks for a new column's width, and re-forecasts widow/orphan control when entering a
+    /// new body column or page. Returns `None` when a continuation widow break advanced to another
+    /// column or page so the caller re-runs the line loop there, or `Some(stays)` otherwise.
+    fn prepare_line_column(
+        &mut self,
+        (lines, narrow, index, dropped_end): (&mut Vec<Line>, &mut Narrowed, usize, bool),
+        (column_width, frame, resolved, props, mark_face): (
+            &mut Length,
+            &mut Frame,
+            &Resolved,
+            &ParaProps,
+            Option<FaceIndex>,
+        ),
+        (widows, waiting, later): (&mut WidowBreak, &floating::Waiting, &[usize]),
+    ) -> Option<bool> {
+        if widows.breaks_before(index, self.filled_part(), false) {
+            self.break_before_line();
+            widows.line = None;
+        }
+        let (stays, overflowed) =
+            self.leave_before_line_wrap(lines, index, (props, mark_face), (waiting, later));
+        // The lines that go on in a column of another width break for that width.
+        self.column_frame(
+            (column_width, frame),
+            (&mut *lines, &mut *narrow, index),
+            resolved,
+        );
+        trim_rebroken_end(lines, narrow, dropped_end);
+        if self.continue_widow_in_column(
+            lines,
+            index,
+            (frame, props, mark_face),
+            (widows, overflowed),
+        ) {
+            return None;
+        }
+        Some(stays)
+    }
+
+    /// Re-evaluates widow/orphan control when a body paragraph enters a new column or page at
+    /// line `index`. Returns `true` when it advances to another column or page before `index`.
+    fn continue_widow_in_column(
+        &mut self,
+        lines: &[Line],
+        index: usize,
+        (frame, props, mark): (&Frame, &ParaProps, Option<FaceIndex>),
+        (widows, overflowed): (&mut WidowBreak, bool),
+    ) -> bool {
+        if self.column.cell.is_some() || self.story.is_some() {
+            return false;
+        }
+        let here = (self.output.pages.len(), self.column_index);
+        if here == widows.forecast_column {
+            return false;
+        }
+        widows.forecast_column = here;
+        widows.after_wraps = false;
+        widows.cell_part = self.filled_part();
+        let next_break =
+            self.continuation_widow_break(lines, index, (frame, props, mark), (widows, overflowed));
+        if next_break == Some(index) && !self.page_has_no_line() {
+            self.break_before_line();
+            widows.line = None;
+            return (self.output.pages.len(), self.column_index) != here;
+        }
+        widows.line = next_break.filter(|&at| at > index);
+        false
+    }
+
+    /// Returns the widow/orphan break index for a continuation column or page starting at `index`.
+    fn continuation_widow_break(
+        &mut self,
+        lines: &[Line],
+        index: usize,
+        (frame, props, mark): (&Frame, &ParaProps, Option<FaceIndex>),
+        (widows, overflowed): (&mut WidowBreak, bool),
+    ) -> Option<usize> {
+        let remaining = lines.get(index..)?;
+        if remaining.len() == 1 {
+            let flags = props.flags();
+            let lone_overflow = (overflowed || widows.overflow_widow)
+                && lines.len() >= 2
+                && flags.widow_control
+                && !flags.keep_lines;
+            if lone_overflow {
+                widows.overflow_widow = true;
+                return Some(index);
+            }
+            return None;
+        }
+        self.widow_break_from_column(lines, index, frame, props, mark)
+    }
+
+    /// Advances to the next column or page before line `index` meets wraps when the line cannot
+    /// fit on the current page, returning `(stays, overflowed)`.
+    fn leave_before_line_wrap(
+        &mut self,
+        lines: &[Line],
+        index: usize,
+        (props, mark_face): (&ParaProps, Option<FaceIndex>),
+        (waiting, later): (&floating::Waiting, &[usize]),
+    ) -> (bool, bool) {
+        let Some(line) = lines.get(index) else {
+            return (false, false);
+        };
+        let last = index + 1 == lines.len();
+        let stays = self.empty_lines() == super::EmptyLines::Stay && line.placed.is_empty();
+        let can_leave =
+            !waiting.has_placed() || holds_later(line, later) || waiting.holds_waiting(line);
+        let overflowed = !stays
+            && !line.starts_with_page_break(index, last)
+            && can_leave
+            && self.leaves_page(line, props, (mark_face, index, last));
+        if overflowed {
+            self.own_space_before = self.leave_column(self.own_space_before);
+        }
+        (stays, overflowed)
+    }
+
     /// Places one line of `paragraph`, updates anchor-page and widow tracking, and returns the
     /// line's `(top, page, holds_page_break)`.
     fn draw_paragraph_line(
@@ -1666,12 +1929,13 @@ impl Layout<'_> {
             Option<floating::NarrowedPiece>,
             (Length, Length),
         ),
-        (index, count, first, bidi, mark_face, anchors): (
+        (index, count, first, bidi, mark_face, anchors, stays_on_page): (
             usize,
             usize,
             bool,
             bool,
             Option<FaceIndex>,
+            bool,
             bool,
         ),
         (pages, widows): (&mut AnchorPages, &mut WidowBreak),
@@ -1680,9 +1944,15 @@ impl Layout<'_> {
             frame,
             (piece, normal),
             ((index, count, paragraph.id), first),
-            bidi,
+            (bidi, stays_on_page),
         );
         let held = place.last && self.holds_page_break(line);
+        if index == 0 {
+            if !anchors {
+                self.note_moved_paragraph_start(self.new_page_space == NewPageSpace::Goes);
+            }
+            self.clear_active_paragraph_mark();
+        }
         self.note_styled_parts(paragraph, resolved, index == 0);
         let (top, page) = (self.y, self.output.pages.len());
         let carries = !anchors || !anchors_before_column_break(paragraph);
@@ -1780,22 +2050,44 @@ impl Layout<'_> {
         fill.2 = self.fill_edge(inner).unwrap_or(fill.2);
     }
 
-    /// Opens the box of a paragraph with `props` whose shading starts at `fill`: draws the line
-    /// `between` it and the paragraph before and its top line `top` above its first line, the
-    /// first of `lines`, and opens its part frame with the properties `opening`, which are
-    /// those of the line of its leading page break when its box starts after that line. Its
-    /// side lines start at `sides_top`, or at its top line.
+    /// Opens the box of a paragraph with `props` whose shading entry `fills` was opened before
+    /// its floating drawings: clears full-width wraps before a top or `between` border so the
+    /// border moves below them with the first line, draws `between` and `top` above the first
+    /// line of `lines`, and opens the part frame with `opening` (the properties of the leading
+    /// page-break line when the box starts after it).
     fn open_paragraph_box(
         &mut self,
         (top, between): (Option<Border>, Option<Border>),
-        (props, opening): (&ParaProps, &ParaProps),
-        (lines, mark_face): (&[Line], Option<FaceIndex>),
-        (fill, sides_top): (FillFrom, Length),
+        (props, opening, group): (&ParaProps, &ParaProps, &Group),
+        (lines, frame, mark_face): (&[Line], &Frame, Option<FaceIndex>),
+        (fills, start, paragraph, anchors, later): (
+            Option<FillsEntry>,
+            Length,
+            &Paragraph,
+            bool,
+            &[usize],
+        ),
     ) -> BoxFrom {
+        let page_before = self.output.pages.len();
+        let moved_below_wrap = self.clear_wraps_before_top_border(
+            (top, between),
+            (lines, frame, props, mark_face),
+            (paragraph, anchors, later),
+        );
+        let fills = if self.output.pages.len() == page_before {
+            fills
+        } else {
+            self.open_paragraph_fill(opening)
+        };
+        let sides_top = if moved_below_wrap {
+            self.y
+        } else {
+            group.sides_top(opening, (start, self.y))
+        };
         let mut sides = (self.output.pages.len(), sides_top, None);
-        let mut fill = fill;
+        let mut fill = (fills, self.output.pages.len(), self.y);
         if let Some(border) = between {
-            self.between_line(props, border);
+            self.between_line(props, border, moved_below_wrap);
         }
         self.draw_top_line(top, props, (lines, mark_face), (&mut sides, &mut fill));
         let framed = self.open_part_frame(opening, (sides, fill));
@@ -2098,15 +2390,16 @@ impl Layout<'_> {
     fn forced_break(
         &mut self,
         lines: &[Line],
+        frame: &Frame,
         props: &ParaProps,
         mark: Option<FaceIndex>,
     ) -> Option<usize> {
         if self.column.cell.is_none() {
-            return self.widow_break(lines, props, mark, None);
+            return self.widow_break(lines, frame, props, mark, None);
         }
         self.carry_limit()
             .filter(|_| self.settings.mode_rules.controls_widows_in_cells())
-            .and_then(|limit| self.widow_break(lines, props, mark, Some(limit)))
+            .and_then(|limit| self.widow_break(lines, frame, props, mark, Some(limit)))
     }
 
     /// Starts the next column or page before a line, or, in a cell, moves the rest of the
@@ -2116,6 +2409,10 @@ impl Layout<'_> {
             self.carry_rest();
         } else if !self.page_has_no_line() {
             self.next_column();
+        } else if let Some(balance) = self.balance.as_mut() {
+            // A balance trial whose height limit cannot hold the first column's kept or
+            // widow-protected paragraph must grow its limit rather than splitting the paragraph.
+            balance.overflowed = true;
         }
     }
 
@@ -2229,6 +2526,102 @@ impl Layout<'_> {
             .unwrap_or(Length::ZERO);
         let bounds = piece.map_or(normal, |p| (p.start, p.width));
         break_part(pieces, frame, bounds, (piece.is_some(), shift))
+    }
+
+    /// Clears full-width `wrapTopAndBottom` bands and `wrapSquare` wraps before opening a
+    /// paragraph's top or between border, so the border (and its `width + space` room) moves below
+    /// the wrap together with the first line. Returns `true` if `self.y` moved below a wrap.
+    fn clear_wraps_before_top_border(
+        &mut self,
+        (top, between): (Option<Border>, Option<Border>),
+        (lines, frame, props, mark_face): (&[Line], &Frame, &ParaProps, Option<FaceIndex>),
+        (paragraph, anchors, later): (&Paragraph, bool, &[usize]),
+    ) -> bool {
+        let room = top.map_or(Length::ZERO, |b| b.total_width() + b.space)
+            + between.map_or(Length::ZERO, |b| b.total_width() + b.space);
+        let Some(line) = self.first_line_for_border_wrap(room, lines, paragraph.id) else {
+            return false;
+        };
+        let last = lines.len() == 1;
+        let size = self.line_box_of(line, (mark_face, last), props);
+        let after = self.kept_after(props, last);
+        let now = self.wrap_for(frame, (0, true), props.flags().bidi);
+        let space = self.own_space_before;
+        let mut moved = false;
+        while let Some(bottom) = self
+            .full_wrap_below_border(&size, after, room, now)
+            .filter(|&b| b + space > self.y)
+        {
+            self.move_to(bottom + space);
+            moved = true;
+        }
+        if moved {
+            self.own_space_before = Length::ZERO;
+            self.first_leaves_page(
+                paragraph,
+                lines,
+                frame,
+                props,
+                mark_face,
+                (anchors, room, later),
+            );
+        }
+        moved
+    }
+
+    /// Returns the paragraph's first line when it has a top/between border (`room > 0`), wraps are
+    /// present on the page, and the first line participates in wrap clearing.
+    fn first_line_for_border_wrap<'a>(
+        &self,
+        room: Length,
+        lines: &'a [Line],
+        paragraph: crate::body::ParagraphId,
+    ) -> Option<&'a Line> {
+        if room == Length::ZERO || (self.bands.is_empty() && self.squares.is_empty()) {
+            return None;
+        }
+        let line = lines.first()?;
+        let last = lines.len() == 1;
+        let stays = (self.empty_lines() == super::EmptyLines::Stay
+            || self.is_continuous_end_empty_line(paragraph, last))
+            && line.placed.is_empty();
+        if stays
+            || line.starts_with_page_break(0, last)
+            || self.skips_continuous_end_wrap(paragraph, lines, 0)
+        {
+            return None;
+        }
+        Some(line)
+    }
+
+    /// Bottom of any band or full-width square wrap overlapping the bordered first line at `self.y`.
+    fn full_wrap_below_border(
+        &self,
+        size: &super::line::height::LineBox,
+        after: Length,
+        room: Length,
+        now: Wrap,
+    ) -> Option<Length> {
+        self.band_below_with_room(size, after, room).or_else(|| {
+            let wrap_after = if self.uses_modern_floating_layout() {
+                Length::ZERO
+            } else {
+                after
+            };
+            let span = floating::LineWrap {
+                top: self.y + room,
+                band: self.wrap_band(size),
+                step: size.step(),
+                before: self.own_space_before + room,
+                after: wrap_after,
+            };
+            match self.beside(span, now.normal, now.kept) {
+                Some(floating::Beside::Below(bottom) | floating::Beside::Step(bottom)) => {
+                    Some(bottom)
+                }
+                Some(floating::Beside::Line(..)) | None => None,
+            }
+        })
     }
 
     /// Clears stacked `wrapTopAndBottom` bands and full-width or stepped `wrapSquare` wraps
@@ -2373,6 +2766,62 @@ impl Layout<'_> {
         lines.extend(rest);
     }
 
+    /// Advances a forecast cursor `y` past stacked `wrapTopAndBottom` bands (when `check_bands`
+    /// holds) and full-width `wrapSquare` wraps that leave no horizontal room for the line.
+    fn advance_forecast_wraps(
+        &self,
+        mut y: Length,
+        space_before: &mut Length,
+        size: &super::line::height::LineBox,
+        after: Length,
+        now: Wrap,
+        check_bands: bool,
+    ) -> Length {
+        let has_bands = check_bands && !self.bands.is_empty();
+        if !has_bands && self.squares.is_empty() {
+            return y;
+        }
+        let modern = self.uses_modern_floating_layout();
+        let band_base = if modern {
+            self.wrap_band(size)
+        } else {
+            size.height + after
+        };
+        let wrap_after = if modern { Length::ZERO } else { after };
+        let space = *space_before;
+        let mut moved = false;
+        let column = (self.column.left, self.column.left + self.column.width);
+        loop {
+            let band = has_bands.then(|| {
+                super::line::top_below_bands(&self.bands, column, y - space, space + band_base)
+            });
+            let next_bottom = band.flatten().or_else(|| {
+                let span = floating::LineWrap {
+                    top: y,
+                    band: self.wrap_band(size),
+                    step: size.step(),
+                    before: space,
+                    after: wrap_after,
+                };
+                match self.beside(span, now.normal, now.kept) {
+                    Some(floating::Beside::Below(bottom) | floating::Beside::Step(bottom)) => {
+                        Some(bottom)
+                    }
+                    _ => None,
+                }
+            });
+            let Some(bottom) = next_bottom.filter(|&b| b + space > y) else {
+                break;
+            };
+            y = bottom + space;
+            moved = true;
+        }
+        if moved {
+            *space_before = Length::ZERO;
+        }
+        y
+    }
+
     /// The first line of a paragraph that has no room on the page where the paragraph starts,
     /// if the lines before it hold no page or column break. In the body, each line needs its
     /// room above the footnotes of the page, those of the lines before it and its own among
@@ -2380,18 +2829,29 @@ impl Layout<'_> {
     fn first_break(
         &mut self,
         lines: &[Line],
+        (frame, from, first_line): (&Frame, usize, usize),
         props: &ParaProps,
         mark: Option<FaceIndex>,
         limit: Option<Length>,
     ) -> Option<usize> {
+        let had_part = self.page_notes.part.is_some();
+        let flags = props.flags();
+        let check_wraps = self.uses_modern_floating_layout() || flags.keep_lines;
         let mut y = self.y;
+        let mut space_before = self.own_space_before;
         for (index, line) in lines.iter().enumerate() {
             let last = index + 1 == lines.len();
             let size = self.line_box_of(line, (mark, last), props);
             let after = self.kept_after(props, last);
             let first = index == 0 && self.page_has_no_line();
+            let stays = self.empty_lines() == super::EmptyLines::Stay && line.placed.is_empty();
+            if check_wraps && !stays {
+                let line_index = from + index;
+                let now = self.wrap_for(frame, (line_index, line_index == first_line), flags.bidi);
+                y = self.advance_forecast_wraps(y, &mut space_before, &size, after, now, true);
+            }
             let over = if let Some(limit) = limit {
-                y + self.line_room(&size, after) > limit
+                self.forecast_cell_over(line, (y, &size, after), (limit, first, had_part))
             } else {
                 self.forecast_over(line, (y, &size, after), first)
             };
@@ -2402,8 +2862,44 @@ impl Layout<'_> {
                 return None;
             }
             y += size.height;
+            space_before = Length::ZERO;
         }
         None
+    }
+
+    /// Whether a line in a cell of a row that splits overflows its part's limit during widow
+    /// control forecasting, accounting for the line's own footnotes (and splitting a footnote
+    /// when part of it fits) unless the fragment defers part 0 footnotes.
+    fn forecast_cell_over(
+        &mut self,
+        line: &Line,
+        (y, size, after): (Length, &super::line::height::LineBox, Length),
+        (limit, first, had_part): (Length, bool, bool),
+    ) -> bool {
+        let line_bottom = y + self.line_room(size, after);
+        if self.fragment_defers_notes() {
+            return line_bottom > limit;
+        }
+        if !had_part && self.page_notes.part.is_some() {
+            return true;
+        }
+        let cur_limit = self.carry_limit().unwrap_or(limit);
+        let (numbers, room) = self.new_notes(line);
+        let slack = self.note_trailing_slack(&numbers);
+        let over = line_bottom + room - slack > cur_limit;
+        if over
+            && !first
+            && room > Length::ZERO
+            && line_bottom <= cur_limit
+            && let Some((with_part, part)) =
+                self.split_part_for_limit(&numbers, line_bottom, cur_limit)
+        {
+            self.add_notes(numbers, with_part);
+            self.keep_part(part);
+            return false;
+        }
+        self.add_notes(numbers, room);
+        over
     }
 
     /// Whether a line of the body at `y`, with the box `size` and the space `after`, has no
@@ -2420,7 +2916,8 @@ impl Layout<'_> {
         if self.body_has_ended() {
             return true;
         }
-        let over = self.lacks_room_at(y, size, after, room);
+        let slack = self.note_trailing_slack(&numbers);
+        let over = self.lacks_room_at(y, size, after, room, slack);
         let part = if over && !first {
             self.split_part(&numbers, (y, size, after), Length::ZERO)
         } else {
@@ -2443,6 +2940,7 @@ impl Layout<'_> {
     fn widow_break(
         &mut self,
         lines: &[Line],
+        frame: &Frame,
         props: &ParaProps,
         mark: Option<FaceIndex>,
         limit: Option<Length>,
@@ -2456,7 +2954,8 @@ impl Layout<'_> {
         // The forecast records the footnotes of the lines, and the page gets its footnotes
         // back as they were before it.
         let notes = self.page_notes.clone();
-        let first_break = self.first_break(lines, props, mark, limit);
+        let first_line = Line::first_index(lines, frame.breaking.leading_breaks);
+        let first_break = self.first_break(lines, (frame, 0, first_line), props, mark, limit);
         let splits = self.forecast_splits(&notes);
         self.page_notes = notes;
         // A kept paragraph whose lines all fit leaves its last lines to the paragraph after it.
@@ -2475,16 +2974,38 @@ impl Layout<'_> {
             return None;
         }
         let first_break = first_break.filter(|index| *index > 0)?;
-        let count = lines.len();
-        if whole || first_break == 1 {
-            Some(0)
-        } else if first_break + 1 == count {
-            // Moving one more line down must not leave the first line alone.
-            let moved = count.saturating_sub(WIDOW_LINES);
-            Some(if moved < WIDOW_LINES { 0 } else { moved })
-        } else {
-            None
+        widow_break_offset(first_break, lines.len(), whole)
+    }
+
+    /// Forecasts a widow/orphan (or `w:keepLines` when `from == 0`) break for the remaining lines
+    /// `lines[from..]` after entering a new body column or page.
+    fn widow_break_from_column(
+        &mut self,
+        lines: &[Line],
+        from: usize,
+        frame: &Frame,
+        props: &ParaProps,
+        mark: Option<FaceIndex>,
+    ) -> Option<usize> {
+        let remaining = lines.get(from..)?;
+        let flags = props.flags();
+        let whole = from == 0 && flags.keep_lines;
+        if !(flags.widow_control || whole) || remaining.len() < 2 {
+            return None;
         }
+        let notes = self.page_notes.clone();
+        let first_line = Line::first_index(lines, frame.breaking.leading_breaks);
+        let first_break = self.first_break(remaining, (frame, from, first_line), props, mark, None);
+        let splits = self.forecast_splits(&notes);
+        self.page_notes = notes;
+        if splits && !whole {
+            if let Some(rel) = first_break {
+                self.reserve_bound_lines(remaining, (props, mark), rel);
+            }
+            return None;
+        }
+        let rel = first_break.filter(|index| *index > 0)?;
+        widow_break_offset(rel, remaining.len(), whole).map(|offset| from + offset)
     }
 
     /// The widow break that a paragraph of the lines `lines` starts with: the forecast of its
@@ -2492,13 +3013,17 @@ impl Layout<'_> {
     fn widow_start(
         &mut self,
         lines: &[Line],
+        frame: &Frame,
         props: &ParaProps,
         mark: Option<FaceIndex>,
     ) -> WidowBreak {
+        let here = (self.output.pages.len(), self.column_index);
         WidowBreak {
-            line: self.forced_break(lines, props, mark),
+            line: self.forced_break(lines, frame, props, mark),
             cell_part: self.filled_part(),
-            column: ((self.output.pages.len(), self.column_index), 0),
+            column: (here, 0),
+            forecast_column: here,
+            overflow_widow: false,
             after_wraps: false,
             aligned_keep_wrap: false,
         }
@@ -2541,7 +3066,7 @@ impl Layout<'_> {
                 && self.story.is_none()
                 && super::decisions::widows_as_wrapped(&self.context.quirks)
             {
-                self.forecast_after_wraps(lines, now.index, (props, mark), widows);
+                self.forecast_after_wraps(lines, (frame, now.index), (props, mark), widows);
             }
         }
         if !widows.breaks_before(now.index, self.filled_part(), true) {
@@ -2583,7 +3108,7 @@ impl Layout<'_> {
     fn forecast_after_wraps(
         &mut self,
         lines: &[Line],
-        from: usize,
+        (frame, from): (&Frame, usize),
         (props, mark): (&ParaProps, Option<FaceIndex>),
         widows: &mut WidowBreak,
     ) {
@@ -2593,7 +3118,7 @@ impl Layout<'_> {
         } else {
             from
         };
-        widows.line = self.widow_break_from(lines, (from, part_start), props, mark);
+        widows.line = self.widow_break_from(lines, (frame, from, part_start), props, mark);
         widows.cell_part = self.filled_part();
         widows.after_wraps = true;
     }
@@ -2607,7 +3132,7 @@ impl Layout<'_> {
     fn widow_break_from(
         &mut self,
         lines: &[Line],
-        (from, part_start): (usize, usize),
+        (frame, from, part_start): (&Frame, usize, usize),
         props: &ParaProps,
         mark: Option<FaceIndex>,
     ) -> Option<usize> {
@@ -2618,7 +3143,14 @@ impl Layout<'_> {
         // The forecast records the footnotes of the lines, and the page gets its footnotes
         // back as they were before it.
         let notes = self.page_notes.clone();
-        let first_break = self.first_break(lines.get(from..)?, props, mark, None);
+        let first_line = Line::first_index(lines, frame.breaking.leading_breaks);
+        let first_break = self.first_break(
+            lines.get(from..)?,
+            (frame, from, first_line),
+            props,
+            mark,
+            None,
+        );
         let splits = self.forecast_splits(&notes);
         self.page_notes = notes;
         let at = from + first_break.filter(|_| !splits)?;
@@ -2685,7 +3217,7 @@ impl Layout<'_> {
     /// places it less the line's ascent and the border's width and space rounded to the device
     /// together.
     fn on_ascent_shift(&self, size: &super::line::height::LineBox, border: Border) -> Length {
-        let rule = border.width + border.space;
+        let rule = border.total_width() + border.space;
         let space = SpaceBefore::of(self.first_space_before, self.own_space_before);
         let at = (self.y + rule, space);
         let (ties, box_top) = (self.ties(), self.box_top(at));
@@ -2790,7 +3322,7 @@ impl Layout<'_> {
         props: &ParaProps,
         border: Border,
     ) -> (Length, Length) {
-        let rule = border.width + border.space;
+        let rule = border.total_width() + border.space;
         let room = self.text_edge_room(size, rule, TextEdgeSide::Top(held));
         let edge = self.device.snap(self.y) + room;
         self.top_line_above(edge, props, border)
@@ -2803,7 +3335,7 @@ impl Layout<'_> {
     /// at least one dot. It adds the border's width and space to the paragraph and returns the
     /// top and the bottom of the line as drawn.
     fn multiple_top_line(&mut self, props: &ParaProps, border: Border) -> (Length, Length) {
-        let edge = self.device.snap(self.y) + self.device.snap(border.width + border.space);
+        let edge = self.device.snap(self.y) + self.device.snap(border.total_width() + border.space);
         self.top_line_above(edge, props, border)
     }
 
@@ -2817,7 +3349,7 @@ impl Layout<'_> {
         props: &ParaProps,
         border: Border,
     ) -> (Length, Length) {
-        let rule = border.width + border.space;
+        let rule = border.total_width() + border.space;
         let edges = self.border_edges(props);
         let parts = self.drawn_parts(border);
         let room = parts.iter().copied().sum::<Length>() + self.device.floor(border.space);
@@ -2843,7 +3375,7 @@ impl Layout<'_> {
         border: Border,
         (below, after): (Length, Length),
     ) -> Length {
-        let rule = border.space + border.width;
+        let rule = border.space + border.total_width();
         let room = self.text_edge_room(size, rule + after, TextEdgeSide::Bottom(below));
         let edge = self.device.snap(self.y + rule + after) - room;
         let top = edge + self.device.floor(border.space);
@@ -2870,7 +3402,7 @@ impl Layout<'_> {
         let top = self.device.content_start_top(self.y, border, &parts)?;
         let edges = self.border_edges(props);
         let bottom = self.stacked_lines(&parts, edges, top, border);
-        self.y += border.width + border.space;
+        self.y += border.total_width() + border.space;
         Some((top, bottom))
     }
 
@@ -2902,7 +3434,7 @@ impl Layout<'_> {
 
     /// Draws the lines of `parts`, a line, a gap, a line and so on, stacked down from `top`
     /// between the ends `left` and `right`, each line in its color of the lines of `border` and
-    /// with its dashes ([`Self::push_border_piece`]), and returns the place below the last part.
+    /// with its dashes ([`Self::push_across_line`]), and returns the place below the last part.
     fn stacked_lines(
         &mut self,
         parts: &[Length],
@@ -2921,11 +3453,38 @@ impl Layout<'_> {
                     height: *size,
                     color: colors.get(index / 2).copied().unwrap_or(Rgb::BLACK),
                 };
-                self.push_border_piece(&line, border.dash, Direction::Across);
+                self.push_across_line(&line, border.dash);
             }
             y += *size;
         }
         y
+    }
+
+    /// Draws `line`, a paragraph border's line across, with the dashes `dash`
+    /// ([`Self::push_border_piece`]). Where the target draws the dashes and they keep a square at
+    /// each end of the line ([`squares_at_ends`]), each end is a square as long as the line is
+    /// high, drawn whole, and the dashes lie between them.
+    fn push_across_line(&mut self, line: &Rect, dash: Option<DashStyle>) {
+        let drawn = super::decisions::paragraph_dash(&self.context.quirks, dash);
+        let side = line.height;
+        if !squares_at_ends(drawn) || line.width <= side * 2 {
+            self.push_border_piece(line, dash, Direction::Across);
+            return;
+        }
+        let square = |x: Length| Rect {
+            x,
+            width: side,
+            ..*line
+        };
+        self.items.push(Item::Rect(square(line.x)));
+        let between = Rect {
+            x: line.x + side,
+            width: line.width - side * 2,
+            ..*line
+        };
+        self.push_border_piece(&between, dash, Direction::Across);
+        self.items
+            .push(Item::Rect(square(line.x + line.width - side)));
     }
 
     /// Draws `piece`, a piece of a paragraph border's line that runs in `direction`, as the
@@ -3000,17 +3559,31 @@ impl Layout<'_> {
     /// ([`Self::first_leaves_page`]).
     fn border_lines(
         &mut self,
+        paragraph: &Paragraph,
         group: &Group,
         props: &ParaProps,
-        (lines, mark_face, anchors): (&[Line], Option<FaceIndex>, bool),
+        (lines, frame, mark_face, anchors, later): (
+            &[Line],
+            &Frame,
+            Option<FaceIndex>,
+            bool,
+            &[usize],
+        ),
     ) -> (Option<Border>, Option<Border>, Option<Border>) {
         let (top, bottom) = group.lines(props);
         let between = group.between(props);
-        let room = top.map_or(Length::ZERO, |b| b.width + b.space);
+        let room = top.map_or(Length::ZERO, |b| b.total_width() + b.space);
         self.held_borders = self.held_borders_of((room, bottom));
         self.clear_reserve();
-        let between_room = between.map_or(Length::ZERO, |b| b.width + b.space + b.space);
-        self.first_leaves_page(lines, props, mark_face, (anchors, room + between_room));
+        let between_room = between.map_or(Length::ZERO, |b| b.total_width() + b.space + b.space);
+        self.first_leaves_page(
+            paragraph,
+            lines,
+            frame,
+            props,
+            mark_face,
+            (anchors, room + between_room, later),
+        );
         (top, bottom, between)
     }
 
@@ -3019,14 +3592,14 @@ impl Layout<'_> {
     /// line lies its space below the space after of the paragraph before, and the paragraph's own
     /// space before lies below the line's second space. At the top of a column the line lies at
     /// the column's top, without the space above it.
-    fn between_line(&mut self, props: &ParaProps, border: Border) {
+    fn between_line(&mut self, props: &ParaProps, border: Border, moved_below_wrap: bool) {
         let above = self.y - self.own_space_before;
-        let space = if above <= self.column_top {
+        let space = if moved_below_wrap || above <= self.column_top {
             Length::ZERO
         } else {
             border.space
         };
-        let end = self.y + space + border.width + border.space;
+        let end = self.y + space + border.total_width() + border.space;
         self.y = above + space;
         self.border_line(props, border, true);
         self.y = end;
@@ -3038,7 +3611,9 @@ impl Layout<'_> {
     /// and the top of its highest part below it.
     fn border_line(&mut self, props: &ParaProps, border: Border, above: bool) -> Length {
         let edges = self.border_edges(props);
-        if !above {
+        if above {
+            self.y += border.shadow_width();
+        } else {
             self.y += border.space;
         }
         let stacked = if above {
@@ -3054,9 +3629,10 @@ impl Layout<'_> {
         } else {
             self.nearest_lines(border, edges, above)
         };
-        self.y += border.width;
         if above {
-            self.y += border.space;
+            self.y += border.width + border.space;
+        } else {
+            self.y += border.total_width();
         }
         edge
     }
@@ -3099,7 +3675,7 @@ impl Layout<'_> {
                 height,
                 color,
             };
-            self.push_border_piece(&line, border.dash, Direction::Across);
+            self.push_across_line(&line, border.dash);
             let edge = if above { y + height } else { y };
             inner = Some(inner.map_or(edge, |inner: Length| {
                 if above {
@@ -3484,7 +4060,7 @@ fn line_place(
     frame: &Frame,
     (narrowed, normal): (Option<floating::NarrowedPiece>, (Length, Length)),
     ((index, count, paragraph), first): ((usize, usize, crate::body::ParagraphId), bool),
-    bidi: bool,
+    (bidi, stays_on_page): (bool, bool),
 ) -> LinePlace {
     let (start, width) = narrowed.map_or(normal, |piece| (piece.start, piece.width));
     let edge = narrowed.and_then(|piece| piece.edge);
@@ -3500,6 +4076,7 @@ fn line_place(
         width,
         index,
         last: index + 1 == count,
+        stays_on_page,
         paragraph,
     }
 }
@@ -3737,9 +4314,12 @@ fn holds_label_glyph(line: &Line) -> bool {
 
 /// Whether a line holds at least one tab or positional tab.
 fn holds_tab(line: &Line) -> bool {
-    line.placed
-        .iter()
-        .any(|placed| matches!(placed.piece, Piece::Tab(_) | Piece::PositionTab(..)))
+    line.placed.iter().any(|placed| {
+        matches!(
+            placed.piece,
+            Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..)
+        )
+    })
 }
 
 /// Whether `lines` starts with a wrapped line that holds only a list label or a tab wrapped before

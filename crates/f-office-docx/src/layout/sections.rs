@@ -51,16 +51,18 @@ impl Layout<'_> {
             }
             let end = end.clamp(begin, blocks.len());
             let part = blocks.get(begin..end).unwrap_or_default();
-            // Columns before a continuous section break on the same page share their text evenly.
+            // Columns before a continuous section break on the same page share their text evenly;
+            // in compatibility mode 15+, a multi-column final section also balances before endnotes.
             let continuous = self.continues_on_same_page(index + 1);
+            let final_section = index + 1 == self.sections.count();
             self.section_end_paragraph = match part.last() {
-                Some(Block::Paragraph(paragraph)) if index + 1 < self.sections.count() => {
+                Some(Block::Paragraph(paragraph)) if !final_section => {
                     Some((paragraph.id, continuous))
                 }
                 _ => None,
             };
-            if continuous && self.columns.len() > 1 {
-                self.balanced_blocks(part);
+            if let Some(kind) = self.section_balance_kind(final_section, continuous) {
+                self.balanced_blocks(part, kind);
             } else {
                 self.blocks(part);
                 self.section_top = super::columns::SectionTop::Placed;
@@ -158,13 +160,7 @@ impl Layout<'_> {
             .or_else(|| self.section_previous.take());
         self.adopt(index);
         let number = self.page_number(self.output.pages.len());
-        // With different odd and even headers, a section that restarts its page numbers puts
-        // an odd number on a right-hand page and an even number on a left-hand page.
-        let restarts = self.sections.get(index).is_some_and(|s| s.restarts_numbers);
-        let right_hand = self.right_hand_next();
-        let other_side = self.settings.even_and_odd_headers
-            && restarts
-            && (Parity::of(number) == Parity::Odd) != right_hand;
+        let other_side = self.needs_restart_blank_page(index);
         let wrong = other_side
             || match start {
                 SectionStart::EvenPage => Parity::of(number) != Parity::Even,
@@ -181,6 +177,19 @@ impl Layout<'_> {
         self.move_to_body_top(self.output.pages.len());
         self.column_top = self.y;
         self.section_top = super::columns::SectionTop::Placed;
+    }
+
+    /// Whether adopting section `index` on the page now starting puts a restarted page number on
+    /// the wrong side under different odd and even headers (`w:evenAndOddHeaders`), requiring a
+    /// blank parity page first.
+    pub(super) fn needs_restart_blank_page(&self, index: usize) -> bool {
+        let restarts = self.sections.get(index).is_some_and(|s| s.restarts_numbers);
+        if !self.settings.even_and_odd_headers || !restarts {
+            return false;
+        }
+        let number = self.page_number(self.output.pages.len());
+        let right_hand = self.right_hand_next();
+        (Parity::of(number) == Parity::Odd) != right_hand
     }
 
     /// Updates line numbering when a continuous section begins mid-page: enables or disables line
@@ -506,5 +515,58 @@ mod tests {
         // Same page size with changed top/bottom margins stays on page 1.
         let (pages_mar, _) = run(tall_margin, &p("B"));
         assert_eq!(pages_mar, 1);
+    }
+
+    #[test]
+    fn continuous_section_restart_inserts_blank_parity_page_on_overflow() {
+        let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+        let run = |s1_lines: usize, s2_start: u32, even_odd: bool| {
+            let mut s1 = String::new();
+            for _ in 1..s1_lines {
+                s1.push_str(
+                    r#"<w:p><w:pPr><w:spacing w:line="480" w:lineRule="exact"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#,
+                );
+            }
+            let xml = format!(
+                r#"<w:body xmlns:w="{W}">{s1}<w:p><w:pPr><w:spacing w:line="480" w:lineRule="exact"/><w:sectPr>{page}</w:sectPr></w:pPr><w:r><w:t>a</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:line="480" w:lineRule="exact"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p><w:sectPr><w:type w:val="continuous"/>{page}<w:pgNumType w:start="{s2_start}"/></w:sectPr></w:body>"#
+            );
+            let doc = parse(&xml);
+            let quirks = crate::profile::Profile::base().quirks();
+            let settings = Settings {
+                even_and_odd_headers: even_odd,
+                ..Settings::default()
+            };
+            let body = Body::read(
+                &mut PartReader::new(&doc),
+                doc.root().unwrap(),
+                (
+                    crate::reader::settings::ReaderSettings::of(&quirks),
+                    settings.mode_rules,
+                ),
+            );
+            let styles = Styles::default();
+            let sections = sections_of(&body, &Stories::default());
+            let context = Context {
+                quirks,
+                ..base_context(&styles, &settings)
+            };
+            let stories = context.for_stories();
+            let (theme, fonts) = (Theme::default(), FontTable::default());
+            let layout = Layout::new(
+                (&context, &stories),
+                &sections,
+                Shaper::new(&Fake, &theme, &fonts, &ShaperSettings::base()),
+            );
+            layout.run_with_wraps(&body).list.pages().len()
+        };
+        // Fits on page 1 -> stays on 1 page even after flushing the final page.
+        assert_eq!(run(2, 1, true), 1);
+        // Overflows odd page 1 onto even page 2 with start=1 (odd) and evenAndOddHeaders ->
+        // inserts blank page 2 and puts section 2 on odd page 3.
+        assert_eq!(run(27, 1, true), 3);
+        // Without evenAndOddHeaders, no blank page is inserted.
+        assert_eq!(run(27, 1, false), 2);
+        // Matching parity (start=2 on even page 2) inserts no blank page.
+        assert_eq!(run(27, 2, true), 2);
     }
 }

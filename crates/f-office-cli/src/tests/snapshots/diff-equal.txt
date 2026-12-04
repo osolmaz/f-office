@@ -1,0 +1,21 @@
+== human: exit 0
+-- stdout
+pages: 2 before, 2 after
+no page differs
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+next: foffice read $DIR/old.docx
+== agent: exit 0
+-- stdout
+page	state	region	x0	y0	x1	y1	image
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+next: foffice read $DIR/old.docx
+== json: exit 0
+-- stdout
+{"added":[],"after":"$DIR/old.docx","before":"$DIR/old.docx","changed":[],"pages_after":2,"pages_before":2,"regions":[],"regions_without_image":0,"removed":[]}
+-- stderr
+{"count":1,"message":"font Carlito is drawn with Caladea CF 6.99.1 as a fallback","warning":"font-substituted"}
+== quiet: exit 0
+-- stdout
+-- stderr

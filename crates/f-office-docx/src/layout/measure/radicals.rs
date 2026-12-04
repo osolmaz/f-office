@@ -145,7 +145,8 @@ fn end((shaper, device): (&mut Shaper, Device), pieces: &mut Vec<Piece>, radical
     };
     let height = drawn.high - drawn.low;
     let rise = drawn.low + (height * lengths.degree_raise_percent).div_round(PERCENT);
+    let leading = lengths.room_above - lengths.extra_ascender;
     if let Some(part) = pieces.get_mut(degree) {
-        gap_minimums::move_part((shaper, device), part, rise - baseline);
+        gap_minimums::lift_part_with_leading((shaper, device), part, rise - baseline, leading);
     }
 }

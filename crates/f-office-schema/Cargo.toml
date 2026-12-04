@@ -1,0 +1,16 @@
+[package]
+name = "f-office-schema"
+description = "Checks Office Open XML parts against the XML schemas of ECMA-376."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+f-office-xml = { version = "0.4.0", path = "../f-office-xml" }

@@ -260,8 +260,9 @@ pub struct Floating {
     /// The width as a share of an area of the page (`wp14:sizeRelH`), in thousandths of a
     /// percent, which wins over `width`.
     pub relative_width: Option<(PageArea, i64)>,
-    /// The height as a share of an area of the page (`wp14:sizeRelV`), unless the shape fits
-    /// its height to its text.
+    /// The height as a share of an area of the page (`wp14:sizeRelV`), in thousandths of a
+    /// percent. When `fits_text` is also set (`a:spAutoFit`), the shape fits its height to its
+    /// text while still keeping the vertical `effectExtent` offset from `sizeRelV`.
     pub relative_height: Option<(PageArea, i64)>,
     /// The content of a text box.
     pub blocks: Vec<Block>,
@@ -310,6 +311,10 @@ pub struct Floating {
     pub(crate) vml_shadow: Option<VmlShadow>,
     /// Grid on which centered alignment (`Align::Center`) rounds odd-twip spans.
     pub(crate) center_grid: CenterGrid,
+    /// Vertical `(above, below)` wrap padding added by a stroked floating VML shape's 96-DPI
+    /// pixel bounding rectangle for `w10:wrap type="topAndBottom"` (suppressed under
+    /// `w:shapeLayoutLikeWW8` before compatibility mode 15).
+    pub(crate) vml_wrap_pad: (Length, Length),
 }
 
 /// Grid on which centered alignment of a floating drawing rounds odd-twip spans.
@@ -405,6 +410,7 @@ impl Floating {
             text_path: None,
             vml_shadow: None,
             center_grid: CenterGrid::HalfEmu,
+            vml_wrap_pad: (Length::ZERO, Length::ZERO),
         }
     }
 }
@@ -722,8 +728,7 @@ fn read_wrap(
     // Top and bottom wrap and square wrap keep the text away from the box of the drawing with
     // its effect extent, such as a shadow, and the wrap distances around that.
     let distances = Edges::from(
-        ["distL", "distT", "distR", "distB"]
-            .map(|name| reader.emu_length(anchor, name).unwrap_or(Length::ZERO)),
+        ["distL", "distT", "distR", "distB"].map(|name| wrap_distance(reader, anchor, name)),
     );
     let boxed = distances.with(effects, |distance, effect| distance + effect);
     // Tight and through wraps keep the text out of the bounds of their wrap polygon, with the
@@ -731,7 +736,10 @@ fn read_wrap(
     let tight = ["wrapTight", "wrapThrough"]
         .iter()
         .find_map(|name| doc.child(anchor, WP, name));
-    let outline = tight.map_or_else(Vec::new, |wrap| polygon_points(reader, wrap));
+    let ortho = graphic_polygon_ortho(doc, anchor);
+    let outline = tight.map_or_else(Vec::new, |wrap| {
+        transform_polygon(polygon_points(reader, wrap), ortho)
+    });
     // A polygon whose bounds lie out of range reads as no polygon, with a warning.
     let insets = polygon_insets(&outline, size);
     if insets.is_none() {
@@ -835,6 +843,54 @@ fn polygon_points(reader: &mut PartReader, wrap: NodeId) -> Vec<(i64, i64)> {
         })
 }
 
+/// Reads the orthogonal transform (`flipH`, `flipV`, and quarter-turn `rot`) from an anchor's
+/// graphic (`a:graphic/a:graphicData/*/(spPr|grpSpPr)/a:xfrm`). Non-orthogonal rotations keep any
+/// flip without rotating the polygon.
+fn graphic_polygon_ortho(doc: &Document, anchor: NodeId) -> Ortho {
+    let Some(data) = doc
+        .child(anchor, A, "graphic")
+        .and_then(|g| doc.child(g, A, "graphicData"))
+    else {
+        return Ortho::IDENTITY;
+    };
+    let Some(xfrm) = doc.child_elements(data).find_map(|item| {
+        ["grpSpPr", "spPr"]
+            .iter()
+            .find_map(|name| shape_child(doc, item, name).or_else(|| doc.child(item, PIC, name)))
+            .and_then(|props| doc.child(props, A, "xfrm"))
+    }) else {
+        return Ortho::IDENTITY;
+    };
+    let flip = ["flipH", "flipV"].map(|name| {
+        doc.attribute(xfrm, None, name)
+            .is_some_and(f_office_drawingml::boolean)
+    });
+    let rotation = doc
+        .attribute(xfrm, None, "rot")
+        .and_then(f_office_drawingml::integer)
+        .unwrap_or(0);
+    let quarters = quarter_turns(rotation).unwrap_or(0);
+    Ortho::from_xfrm(quarters, flip)
+}
+
+/// Transforms `wp:wrapPolygon` coordinates in `0..=WRAP_POLYGON_WHOLE` space by `ortho` around
+/// the polygon's center (`WRAP_POLYGON_WHOLE / 2`).
+fn transform_polygon(points: Vec<(i64, i64)>, ortho: Ortho) -> Vec<(i64, i64)> {
+    if ortho == Ortho::IDENTITY {
+        return points;
+    }
+    let half = i128::from(crate::params::WRAP_POLYGON_WHOLE / 2);
+    points
+        .into_iter()
+        .map(|(x, y)| {
+            let [dx, dy] = ortho.apply([i128::from(x) - half, i128::from(y) - half]);
+            let tx = i64::try_from(half + dx).unwrap_or(x);
+            let ty = i64::try_from(half + dy).unwrap_or(y);
+            (tx, ty)
+        })
+        .collect()
+}
+
 /// The lowest and the highest value of the points along an axis, the whole drawing without
 /// points.
 fn bounds(points: &[(i64, i64)], axis: fn(&(i64, i64)) -> i64) -> (i64, i64) {
@@ -856,10 +912,39 @@ fn fills_its_bounds(points: &[(i64, i64)]) -> bool {
         .all(|&(x, y)| (x == left || x == right) && (y == top || y == bottom))
 }
 
-/// Takes the wrap away from a shape without height, such as a horizontal line, which keeps no
-/// text out.
+/// A wrap distance attribute (`distL`, `distT`, `distR`, `distB`, `ST_WrapDistance`): unsigned
+/// 32-bit EMU values above `i32::MAX` represent wrapped negative signed 32-bit distances written
+/// by Word and collapse to zero.
+fn wrap_distance(reader: &mut PartReader, anchor: NodeId, name: &str) -> Length {
+    let Some(length) = reader.emu_length(anchor, name) else {
+        return Length::ZERO;
+    };
+    let max_signed = Length::from_emus(i64::from(i32::MAX)).unwrap_or(Length::ZERO);
+    if length > max_signed {
+        Length::ZERO
+    } else {
+        length
+    }
+}
+
+/// Takes the wrap away from a shape whose total vertical wrap span is empty (zero height with no
+/// positive vertical wrap distance or effect extent), such as a zero-height horizontal line
+/// without effect extent or wrap distance, which keeps no text out.
 fn keep_text_flow_of_shapes(floating: &mut Floating) {
-    if floating.height == Length::ZERO {
+    if floating.relative_height.is_some_and(|(_, pct)| pct > 0) {
+        return;
+    }
+    let span = match floating.wrap {
+        Some(Wrap::TopAndBottom { above, below }) => floating.height + above + below,
+        Some(Wrap::Beside {
+            distances, polygon, ..
+        }) => {
+            let inset = polygon.map_or(Length::ZERO, |p| p.top + p.bottom);
+            floating.height - inset + distances.top + distances.bottom
+        }
+        None => return,
+    };
+    if span <= Length::ZERO {
         floating.wrap = None;
     }
 }
@@ -1085,9 +1170,9 @@ fn read_shape_with_ortho(
     // The text lies at the top, in the middle or at the bottom of the box.
     floating.anchor = TextAnchor::of(body.and_then(|n| doc.attribute(n, None, "anchor")));
     floating.room = Room::TextBox;
-    // A shape that fits its height to its text does not take a relative height.
+    // A shape that fits its height to its text keeps `relative_height` so layout still applies
+    // the vertical `effectExtent` offset of `wp14:sizeRelV`, while ignoring the relative height.
     if body.and_then(|b| doc.child(b, A, "spAutoFit")).is_some() {
-        floating.relative_height = None;
         floating.fits_text = true;
     }
 }
@@ -1748,6 +1833,48 @@ mod tests {
     }
 
     #[test]
+    fn zero_height_shape_keeps_wrap_when_effect_or_distance_gives_span() {
+        let line = |dist: &str, eff: &str, wrap: &str| {
+            anchor(&format!(
+                r#"<wp:anchor {dist}><wp:extent cx="1828800" cy="0"/>{eff}{wrap}<a:graphic><a:graphicData><wps:wsp><wps:spPr><a:prstGeom prst="line"/></wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:anchor>"#
+            ))
+        };
+        // Non-zero effectExtent gives a positive vertical span for wrapTopAndBottom and wrapSquare.
+        let with_eff = line(
+            r#"distT="0" distB="0""#,
+            r#"<wp:effectExtent l="9525" t="10160" r="9525" b="8890"/>"#,
+            "<wp:wrapTopAndBottom/>",
+        );
+        assert_eq!(
+            with_eff.wrap,
+            Some(Wrap::TopAndBottom {
+                above: Length::from_emus(10_160).unwrap(),
+                below: Length::from_emus(8_890).unwrap(),
+            })
+        );
+        let sq_eff = line(
+            r#"distT="0" distB="0""#,
+            r#"<wp:effectExtent l="9525" t="10160" r="9525" b="8890"/>"#,
+            r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+        );
+        assert!(sq_eff.wrap.is_some());
+        // Zero effectExtent and zero wrap distances leave an empty span and drop the wrap.
+        let zero_tb = line(
+            r#"distT="0" distB="0""#,
+            r#"<wp:effectExtent l="0" t="0" r="0" b="0"/>"#,
+            "<wp:wrapTopAndBottom/>",
+        );
+        assert_eq!(zero_tb.wrap, None);
+        // Wrapped negative u32 distances (e.g. 4294967294 = -2 as i32) collapse to zero.
+        let overflow_dist = line(
+            r#"distT="4294967294" distB="4294967294""#,
+            r#"<wp:effectExtent l="0" t="0" r="0" b="0"/>"#,
+            r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+        );
+        assert_eq!(overflow_dist.wrap, None);
+    }
+
+    #[test]
     fn cuts_an_offset_toward_zero_to_whole_twips() {
         let placed = |x: i64, y: i64| {
             let drawing = anchor(&format!(
@@ -2084,6 +2211,68 @@ mod tests {
     }
 
     #[test]
+    fn transforms_wrap_polygon_by_graphic_flips_and_quarter_turns() {
+        let with_xfrm = |xfrm_attrs: &str, poly: &str| {
+            let doc = drawing_doc(&format!(
+                r#"<wp:anchor><wp:extent cx="914400" cy="914400"/><wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0">{poly}</wp:wrapPolygon></wp:wrapTight><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill><pic:spPr><a:xfrm{xfrm_attrs}><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:anchor>"#
+            ));
+            read_anchor(&mut PartReader::new(&doc), doc.root().unwrap()).unwrap()
+        };
+        let rect_x = r#"<wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="16200" y="21600"/><wp:lineTo x="16200" y="0"/><wp:lineTo x="0" y="0"/>"#;
+        // flipH mirrors right inset (0.25 in) to left inset (0.25 in).
+        let Some(Wrap::Beside {
+            polygon: Some(flipped_h),
+            ..
+        }) = with_xfrm(r#" flipH="1""#, rect_x).wrap
+        else {
+            panic!("expected beside wrap");
+        };
+        assert_eq!(
+            flipped_h,
+            Edges::from([inches(250), inches(0), inches(0), inches(0)])
+        );
+        // flipH + 180-degree rotation cancel horizontally.
+        let Some(Wrap::Beside {
+            polygon: Some(cancelled),
+            ..
+        }) = with_xfrm(r#" flipH="1" rot="10800000""#, rect_x).wrap
+        else {
+            panic!("expected beside wrap");
+        };
+        assert_eq!(
+            cancelled,
+            Edges::from([inches(0), inches(0), inches(250), inches(0)])
+        );
+        // 90-degree clockwise rotation maps left half (x=0..10800) to top half (y=0..10800).
+        let left_half = r#"<wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="10800" y="21600"/><wp:lineTo x="10800" y="0"/><wp:lineTo x="0" y="0"/>"#;
+        let Some(Wrap::Beside {
+            polygon: Some(rot90),
+            ..
+        }) = with_xfrm(r#" rot="5400000""#, left_half).wrap
+        else {
+            panic!("expected beside wrap");
+        };
+        assert_eq!(
+            rot90,
+            Edges::from([inches(0), inches(0), inches(0), inches(500)])
+        );
+        // flipV mirrors a non-rectangular L-shape outline vertically.
+        let lshape = r#"<wp:start x="0" y="0"/><wp:lineTo x="0" y="10800"/><wp:lineTo x="10800" y="10800"/><wp:lineTo x="10800" y="21600"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/>"#;
+        assert_eq!(
+            with_xfrm(r#" flipV="1""#, lshape).outline,
+            vec![
+                (0, 21600),
+                (0, 10800),
+                (10800, 10800),
+                (10800, 0),
+                (21600, 0),
+                (21600, 21600),
+                (0, 21600),
+            ]
+        );
+    }
+
+    #[test]
     fn reads_the_bounds_of_a_wrap_polygon() {
         // The polygon lies 0.25 inch inside the top and the bottom edges, edited or not, and
         // the text keeps 0.1 inch from it.
@@ -2125,8 +2314,9 @@ mod tests {
         assert_eq!(fixed.inset_edge, super::InsetEdge::Inside);
         let fitting = relative_box("<wps:bodyPr><a:spAutoFit/></wps:bodyPr>");
         assert_eq!(fitting.relative_width, Some((PageArea::Margin, 40_000)));
-        assert_eq!(fitting.relative_height, None);
-        // The box that fits its text takes its height from the text when it is drawn.
+        assert_eq!(fitting.relative_height, Some((PageArea::Page, 20_000)));
+        // The box that fits its text takes its height from the text when it is drawn while
+        // keeping `relative_height` so its vertical `effectExtent` inset still applies.
         assert!(fitting.fits_text);
         assert!(!fixed.fits_text);
     }

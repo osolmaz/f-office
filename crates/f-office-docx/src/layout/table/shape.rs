@@ -5,19 +5,20 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::num::NonZeroUsize;
 
-use f_office_units::{Length, div_round_i128};
+use f_office_units::Length;
 
 use super::borders::SideLines;
-use super::{Gaps, MergeAbove, Sides, Slot, Span, TopPart, band, heavier, line_room, width};
+use super::columns::CellContent;
+use super::{
+    ClosingStart, Gaps, MergeAbove, Sides, Slot, Span, TopPart, band, drawn_line, heavier,
+    line_room, width,
+};
 use crate::layout::Column;
 use crate::layout::decisions::TableRules;
 use crate::mode::ModeRules;
 use crate::props::{Border, Color};
 use crate::styles::TableStyle;
-use crate::table::{
-    Cell, Look, Merge, PreferredWidth, Region, Side, Table, TableAlignment, TableBorders,
-    TableProps,
-};
+use crate::table::{Look, Merge, Region, Side, Table, TableAlignment, TableBorders, TableProps};
 
 /// Where a row stands at a page break. A row that starts a page, below no row of its table,
 /// takes the line of the table's top edge; a row below the header rows that repeat at the top
@@ -102,11 +103,11 @@ pub(super) struct TableGrid<'t> {
     /// What the shape takes from the target: how the first cell sets the grid, the columns of a
     /// table with cell spacing, the room of the line between two rows, what a merged cell takes
     /// over its rows, and the borders of the outer cells and of the style regions.
-    table_rules: TableRules,
+    pub(super) table_rules: TableRules,
     /// The layout device, which draws the cells' side lines.
-    device: crate::grid::Device,
+    pub(super) device: crate::grid::Device,
     /// The cells of each row with the grid columns that they cover.
-    spans: Vec<Vec<Span<'t>>>,
+    pub(super) spans: Vec<Vec<Span<'t>>>,
 }
 
 /// A table after the cascade with its grid lines ([`TableGrid`]), which keeps the slots of each
@@ -140,7 +141,7 @@ fn side_space(side: Option<Side>) -> Length {
     }
 }
 
-fn row_spans(row: &crate::table::Row) -> Vec<Span<'_>> {
+pub(super) fn row_spans(row: &crate::table::Row) -> Vec<Span<'_>> {
     let mut end = row.grid_before;
     row.cells
         .iter()
@@ -167,51 +168,64 @@ pub(super) struct Context {
     pub(super) right_to_left: bool,
 }
 
-/// Whether the saved grid of `table` disagrees with the widths of its cells ([`cell_widths`]).
-pub(super) fn cells_disagree(table: &Table) -> bool {
-    !table.grid.is_empty()
-        && cell_widths(table, table.grid.len()).is_some_and(|cells| cells != table.grid)
+/// Resolved cell style and horizontal margins needed to measure cell content before column
+/// widths are solved.
+#[derive(Clone, Default)]
+pub(super) struct CellMeasureStyle {
+    pub(super) style: TableStyle,
+    pub(super) margin_left: Length,
+    pub(super) margin_right: Length,
 }
 
-/// The share `part / whole` of `length`, to the nearest unit of the display list. `None` when
-/// `whole` is not above zero or the share does not fit.
-fn share(length: Length, part: Length, whole: Length) -> Option<Length> {
-    if whole <= Length::ZERO {
-        return None;
-    }
-    let units = div_round_i128(
-        i128::from(length.units()) * i128::from(part.units()),
-        i128::from(whole.units()),
-    );
-    i64::try_from(units).ok().map(Length::from_units)
-}
-
-/// The widths that the cells of `table` give its `columns` grid columns: for each, the widest
-/// width in twips of a cell of one column that starts there in any row. `None` when a column has
-/// no such cell.
-fn cell_widths(table: &Table, columns: usize) -> Option<Vec<Length>> {
-    (0..columns)
-        .map(|column| widest_cell_width(table, column))
-        .collect()
-}
-
-/// The widest width in twips above zero of a cell of one column of `table` that starts at the
-/// grid column `column`, in any row, or none.
-fn widest_cell_width(table: &Table, column: usize) -> Option<Length> {
-    table
-        .rows
-        .iter()
-        .filter_map(|row| {
-            let mut start = row.grid_before;
-            row.cells.iter().find_map(|cell| {
-                let here = start;
-                start += cell.span.get();
-                cell.width.and_then(PreferredWidth::length).filter(|width| {
-                    here == column && cell.span == NonZeroUsize::MIN && *width > Length::ZERO
-                })
-            })
+/// Computes the resolved [`CellMeasureStyle`] for every cell of `table` before column widths are
+/// solved.
+pub(super) fn cell_styles_and_margins(
+    table: &Table,
+    style: &TableStyle,
+    context: &Context,
+) -> Vec<Vec<CellMeasureStyle>> {
+    let mut props = style.table.clone();
+    props.apply(&table.props);
+    let columns = if table.grid.is_empty() {
+        table.rows.first().map_or(0, |row| {
+            row.grid_before + row.cells.iter().map(|c| c.span.get()).sum::<usize>()
         })
-        .max()
+    } else {
+        table.grid.len()
+    };
+    let grid = TableGrid {
+        table,
+        props,
+        style: style.clone(),
+        lines: Vec::new(),
+        columns,
+        headers: 0,
+        rounding: None,
+        twip_rest: Length::ZERO,
+        halves_away_from: None,
+        text_rest: Length::ZERO,
+        outer_place: None,
+        table_rules: context.table_rules,
+        device: context.device,
+        spans: table.rows.iter().map(row_spans).collect(),
+    };
+    grid.spans
+        .iter()
+        .enumerate()
+        .map(|(row, spans)| {
+            spans
+                .iter()
+                .map(|span| {
+                    let margins = grid.own_margins(row, *span);
+                    CellMeasureStyle {
+                        style: grid.region_style(row, *span),
+                        margin_left: margins.left,
+                        margin_right: margins.right,
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 impl<'t> Shape<'t> {
@@ -222,10 +236,10 @@ impl<'t> Shape<'t> {
         style: TableStyle,
         column: &Column,
         context: &Context,
-        least: &[Vec<Length>],
+        cells: &[Vec<CellContent>],
     ) -> Self {
         Self {
-            grid: TableGrid::new(table, style, column, *context, least),
+            grid: TableGrid::new(table, style, column, *context, cells),
             slots: table.rows.iter().map(|_| OnceCell::new()).collect(),
             column_left: column.left,
             follows_column: table.props.placement.is_none() && column.cell.is_none(),
@@ -377,7 +391,7 @@ impl<'t> TableGrid<'t> {
             table_rules,
             right_to_left,
         }: Context,
-        least: &[Vec<Length>],
+        content: &[Vec<CellContent>],
     ) -> Self {
         let mut props = style.table.clone();
         props.apply(&table.props);
@@ -399,11 +413,7 @@ impl<'t> TableGrid<'t> {
         };
         // A nested table takes the rule from mode 15 in every mode.
         let rules = rules.for_table(column.cell.is_some());
-        let widths = grid.column_widths(column.width, rules);
-        let widths = table_rules
-            .fitting_cells(|| grid.fitting_cells(&widths, column, rules, least))
-            .or_else(|| table_rules.wide_grid(|| grid.wide_grid(&widths, column, rules, least)))
-            .unwrap_or(widths);
+        let widths = grid.solve_columns(column, rules, content);
         grid.place_in(
             column,
             &widths,
@@ -495,336 +505,6 @@ impl<'t> TableGrid<'t> {
     /// Whether the cells run from right to left (`w:bidiVisual`).
     pub(super) fn right_to_left(&self) -> bool {
         self.props.right_to_left == Some(true)
-    }
-
-    /// The widths of the grid columns. Without a grid, the cells of the first row give them.
-    /// A column without a width takes the width that a cell asks for that starts there and
-    /// spans one column, where a percent counts from the table's width, and the columns that
-    /// still have none share the rest of the table's width. The table's width is its own
-    /// preferred width, or the width of the room it sits in.
-    fn column_widths(&mut self, room: Length, rules: ModeRules) -> Vec<Length> {
-        let mut widths = self.grid_widths(room, rules);
-        let fixed = self.props.layout == Some(crate::table::TableLayout::Fixed);
-        if fixed && let Some(spacing) = self.table_rules.cell_width_spacing(self.spacing()) {
-            let last = widths.len().saturating_sub(1);
-            for (column, width) in widths.iter_mut().enumerate() {
-                if let Some(cell) = self.cell_length(column) {
-                    let edges = i64::from(column == 0) + i64::from(column == last);
-                    *width = cell + spacing * (2 + edges);
-                }
-            }
-        }
-        widths
-    }
-
-    /// The widths that the cells give the columns of a table of automatic layout at the top
-    /// level, without cell spacing and without a preferred width, whose saved grid `grid`
-    /// disagrees with them: each column takes the widest width in twips of a cell of one column
-    /// that starts there ([`cell_widths`]). `None` when a column has no such cell, when the
-    /// widths are the grid's, when a cell's content does not fit the columns that it spans
-    /// ([`Self::cells_hold_their_content`] of the least widths `least`), or when their
-    /// sum does not fit the room from the table's start to the text column's right edge, which
-    /// from mode 15 ends half the last cell's right line before that edge, and before mode 15
-    /// the last cell's right margin after it.
-    fn fitting_cells(
-        &self,
-        grid: &[Length],
-        column: &Column,
-        rules: ModeRules,
-        least: &[Vec<Length>],
-    ) -> Option<Vec<Length>> {
-        if !self.fits_to_content(column) {
-            return None;
-        }
-        let cells = cell_widths(self.table, grid.len())?;
-        if cells == grid || least.is_empty() {
-            return None;
-        }
-        if !self.cells_hold_their_content(&cells, least) {
-            return None;
-        }
-        let room = self.room_from_start(column, rules)?;
-        (cells.iter().copied().sum::<Length>() <= room).then_some(cells)
-    }
-
-    /// Whether the table fits its columns to their content from its cells: a table of automatic
-    /// layout at the top level of `column`, without cell spacing and without a preferred width
-    /// in twips above zero or in percent.
-    fn fits_to_content(&self, column: &Column) -> bool {
-        let fixed = self.props.layout == Some(crate::table::TableLayout::Fixed);
-        let preferred = self
-            .props
-            .width
-            .is_some_and(|width| width != PreferredWidth::Length(Length::ZERO));
-        !(fixed || preferred || column.cell.is_some() || self.spacing().is_some())
-    }
-
-    /// The room of the columns of a table that fits them to their content, from the table's
-    /// start to the right edge of `column`: from mode 15 (`rules`) less half the last cell's
-    /// right line, and before mode 15 with the last cell's right margin added. The start is the
-    /// indent of a table aligned to the start, with the shift of its first cell.
-    fn room_from_start(&self, column: &Column, rules: ModeRules) -> Option<Length> {
-        let slots = self.build_slots(0, PageEdges::default());
-        let (first, end) = (slots.first()?, slots.last()?);
-        let (_, right) = outer_room_edges(first, end, rules);
-        Some(column.width + right - self.start_indent() - self.indent_shift(rules))
-    }
-
-    /// The indent of a table aligned to the start, else zero.
-    fn start_indent(&self) -> Length {
-        match self.props.alignment {
-            Some(TableAlignment::Start) | None => self.props.indent.unwrap_or(Length::ZERO),
-            Some(TableAlignment::Center | TableAlignment::End) => Length::ZERO,
-        }
-    }
-
-    /// The widths of the columns of a table that fits them to its content and does not float,
-    /// whose saved grid `grid` is wider than its room ([`Self::room_from_start`]): each column
-    /// keeps its least width, and the columns share the rest of the room in proportion to their
-    /// asked width less their least width. A column's least width is the widest least width in
-    /// `least` (by row and cell) of a cell of one column that starts there, with the cell's
-    /// left and right margins; it asks for the widest width in twips of such a cell, else its
-    /// saved width, and at least its least width. The asked widths themselves where they fit the
-    /// room. `None` when `least` is empty, when the grid fits the room or the text column from
-    /// the table's start (a grid that the target fitted stays within that column whatever the
-    /// table's lines, even where the room, less the lines and the shift of a right-to-left table,
-    /// is a little narrower), or when the least widths do not fit the room.
-    fn wide_grid(
-        &self,
-        grid: &[Length],
-        column: &Column,
-        rules: ModeRules,
-        least: &[Vec<Length>],
-    ) -> Option<Vec<Length>> {
-        if least.is_empty() || self.props.placement.is_some() || !self.fits_to_content(column) {
-            return None;
-        }
-        let room = self.room_from_start(column, rules)?;
-        if grid.iter().copied().sum::<Length>() <= room.max(column.width - self.start_indent()) {
-            return None;
-        }
-        let least: Vec<Length> = (0..grid.len())
-            .map(|index| self.column_least_width(index, least))
-            .collect();
-        let asked: Vec<Length> = grid
-            .iter()
-            .zip(&least)
-            .enumerate()
-            .map(|(index, (saved, least))| {
-                widest_cell_width(self.table, index)
-                    .unwrap_or(*saved)
-                    .max(*least)
-            })
-            .collect();
-        let least_total: Length = least.iter().copied().sum();
-        let asked_total: Length = asked.iter().copied().sum();
-        if least_total > room {
-            return None;
-        }
-        if asked_total <= room {
-            return Some(asked);
-        }
-        let (rest, over) = (room - least_total, asked_total - least_total);
-        asked
-            .iter()
-            .zip(&least)
-            .map(|(asked, least)| Some(*least + share(*asked - *least, rest, over)?))
-            .collect()
-    }
-
-    /// The least width of the grid column `column`: the widest least width in `least` (by row
-    /// and cell) of a cell of one column that starts there, with the cell's own left and right
-    /// margins.
-    fn column_least_width(&self, column: usize, least: &[Vec<Length>]) -> Length {
-        let mut widest = Length::ZERO;
-        for (index, row) in self.table.rows.iter().enumerate() {
-            let mut start = row.grid_before;
-            for (cell_index, cell) in row.cells.iter().enumerate() {
-                if start == column && cell.span == NonZeroUsize::MIN {
-                    let content = least
-                        .get(index)
-                        .and_then(|cells| cells.get(cell_index))
-                        .copied()
-                        .unwrap_or(Length::ZERO);
-                    let margins = self.own_margins(index, cell);
-                    widest = widest.max(content + margins.left + margins.right);
-                }
-                start += cell.span.get();
-            }
-        }
-        widest
-    }
-
-    /// Whether each cell holds its content's least width in `least` (by row and cell) with its
-    /// left and right margins within the widths `cells` of the grid columns that it spans.
-    fn cells_hold_their_content(&self, cells: &[Length], least: &[Vec<Length>]) -> bool {
-        self.table.rows.iter().enumerate().all(|(index, row)| {
-            let mut start = row.grid_before;
-            row.cells.iter().enumerate().all(|(cell_index, cell)| {
-                let spanned: Length = cells
-                    .iter()
-                    .skip(start)
-                    .take(cell.span.get())
-                    .copied()
-                    .sum();
-                start += cell.span.get();
-                let content = least
-                    .get(index)
-                    .and_then(|cells| cells.get(cell_index))
-                    .copied()
-                    .unwrap_or(Length::ZERO);
-                let margins = self.own_margins(index, cell);
-                content + margins.left + margins.right <= spanned
-            })
-        })
-    }
-
-    /// The length that a cell of one column gives the grid column `column`, from the first row
-    /// with one, or none.
-    fn cell_length(&self, column: usize) -> Option<Length> {
-        self.table.rows.iter().find_map(|row| {
-            let mut start = row.grid_before;
-            row.cells.iter().find_map(|cell| {
-                let here = start;
-                start += cell.span.get();
-                cell.width.and_then(PreferredWidth::length).filter(|width| {
-                    here == column && cell.span == NonZeroUsize::MIN && *width > Length::ZERO
-                })
-            })
-        })
-    }
-
-    /// The table's grid columns, or its first row's cell widths without a grid, with the
-    /// columns of no width given a share of the table's width.
-    fn grid_widths(&mut self, room: Length, rules: ModeRules) -> Vec<Length> {
-        let mut widths: Vec<Length> = if self.table.grid.is_empty() {
-            self.table.rows.first().map_or_else(Vec::new, |row| {
-                row.cells
-                    .iter()
-                    .map(|cell| {
-                        cell.width
-                            .and_then(PreferredWidth::length)
-                            .unwrap_or(Length::ZERO)
-                    })
-                    .collect()
-            })
-        } else {
-            self.table.grid.clone()
-        };
-        self.columns = widths.len();
-        if widths.iter().all(|width| *width > Length::ZERO) {
-            return widths;
-        }
-        let table = self.preferred_table_width(room, rules).unwrap_or(room);
-        if self.has_explicit_table_width()
-            && widths.iter().all(|width| *width <= Length::ZERO)
-            && let Some(scaled) = self.scaled_percent_columns(widths.len(), table)
-        {
-            return scaled;
-        }
-        for (column, width) in widths.iter_mut().enumerate() {
-            if *width <= Length::ZERO {
-                *width = self.asked_width(column, table);
-            }
-        }
-        let missing = widths
-            .iter()
-            .filter(|width| **width <= Length::ZERO)
-            .count();
-        let rest = table
-            - widths
-                .iter()
-                .copied()
-                .filter(|width| *width > Length::ZERO)
-                .sum::<Length>();
-        if let Ok(missing @ 1..) = i64::try_from(missing) {
-            let share = rest.max(Length::ZERO).div_toward_zero(missing);
-            for width in widths.iter_mut().filter(|width| **width <= Length::ZERO) {
-                *width = share;
-            }
-        }
-        widths
-    }
-
-    /// Whether the table sets an explicit positive preferred width (`w:tblW`).
-    fn has_explicit_table_width(&self) -> bool {
-        match self.props.width {
-            Some(PreferredWidth::Length(length)) => length > Length::ZERO,
-            Some(PreferredWidth::Percent(pct)) => pct > 0,
-            None => false,
-        }
-    }
-
-    /// The table's preferred width resolved against its room: for `w:type="pct"`, from mode 15
-    /// the room minus half the outer left and right borders, and before mode 15 the room plus
-    /// the first cell's left margin and the last cell's right margin.
-    fn preferred_table_width(&self, room: Length, rules: ModeRules) -> Option<Length> {
-        let base = match self.props.width? {
-            PreferredWidth::Length(length) => return Some(length),
-            PreferredWidth::Percent(_) => self.percent_room(room, rules),
-        };
-        self.props.width?.of(base)
-    }
-
-    /// The 100% width against which a percentage `w:tblW` resolves for `rules`.
-    fn percent_room(&self, room: Length, rules: ModeRules) -> Length {
-        let slots = self.build_slots(0, PageEdges::default());
-        let (Some(first), Some(last)) = (slots.first(), slots.last()) else {
-            return room;
-        };
-        let (left, right) = outer_room_edges(first, last, rules);
-        (room + left + right).max(Length::ZERO)
-    }
-
-    /// When every column asks for a positive percentage width (`w:tcW w:type="pct"`), resolves
-    /// them against `table` in whole twips: sums below 5,000 (100%) scale proportionally to fill
-    /// `table`, and sums above 5,000 clamp left to right at 5,000.
-    fn scaled_percent_columns(&self, count: usize, table: Length) -> Option<Vec<Length>> {
-        let pcts: Vec<i64> = (0..count)
-            .map(|column| match self.asked_preferred(column) {
-                Some(PreferredWidth::Percent(p)) if p > 0 => Some(p),
-                _ => None,
-            })
-            .collect::<Option<_>>()?;
-        let sum: i64 = pcts.iter().copied().sum();
-        let table_twips = f_office_units::div_round(table.units(), Length::UNITS_PER_TWIP);
-        let full = f_office_units::scale::FIFTIETHS_PER_PERCENT * f_office_units::scale::PERCENT;
-        let denom = sum.min(full).max(1);
-        let mut remaining = full;
-        pcts.into_iter()
-            .map(|pct| {
-                let kept = if sum <= full {
-                    pct
-                } else {
-                    let take = pct.min(remaining);
-                    remaining -= take;
-                    take
-                };
-                let twips = f_office_units::div_round(table_twips.checked_mul(kept)?, denom);
-                Length::from_twips(twips)
-            })
-            .collect()
-    }
-
-    /// The preferred width that a cell asks for which starts at a grid column and spans only it.
-    fn asked_preferred(&self, column: usize) -> Option<PreferredWidth> {
-        self.table.rows.iter().find_map(|row| {
-            let mut start = row.grid_before;
-            row.cells.iter().find_map(|cell| {
-                let here = start;
-                start += cell.span.get();
-                cell.width
-                    .filter(|_| here == column && cell.span == NonZeroUsize::MIN)
-            })
-        })
-    }
-
-    /// The width that a cell asks for which starts at a grid column and spans only it, with a
-    /// percent of the table's width, or 0.
-    fn asked_width(&self, column: usize, table: Length) -> Length {
-        self.asked_preferred(column)
-            .and_then(|width| width.of(table))
-            .unwrap_or(Length::ZERO)
     }
 
     /// The x of the first grid line. In a mode before 15, the text of the first cell lines up
@@ -956,7 +636,7 @@ impl<'t> TableGrid<'t> {
     /// How far the first grid line of a table in the text at its leading edge lies in from its
     /// indent (`rules`): [`Self::leading_shift`] for a right-to-left table where the target
     /// takes it, else [`Self::edge_shift`].
-    fn indent_shift(&self, rules: ModeRules) -> Length {
+    pub(super) fn indent_shift(&self, rules: ModeRules) -> Length {
         self.leading_shift(rules)
             .unwrap_or_else(|| self.edge_shift(rules))
     }
@@ -1187,18 +867,16 @@ impl<'t> TableGrid<'t> {
     }
 
     /// Builds the slots of a row that stands at the page's edges `edges`.
-    fn build_slots(&self, row: usize, edges: PageEdges) -> Vec<Slot<'t>> {
+    pub(super) fn build_slots(&self, row: usize, edges: PageEdges) -> Vec<Slot<'t>> {
         let spans = self.spans(row);
         let own: Vec<Sides<Option<Border>>> = spans
             .iter()
             .map(|span| self.own_borders(row, *span, edges))
             .collect();
-        let side = |i: Option<usize>, pick: fn(&Sides<Option<Border>>) -> Option<Border>| {
-            i.and_then(|i| own.get(i)).and_then(pick)
-        };
         let spacing = self.spacing();
         let edge = spans.len().saturating_sub(1);
         let largest = self.largest_margins(row, spans, &own);
+        let closing_start = self.closing_start(row, spans);
         spans
             .iter()
             .enumerate()
@@ -1216,11 +894,12 @@ impl<'t> TableGrid<'t> {
                 // the region's part there and takes its own top line, as every cell of a row
                 // that starts a page does.
                 let joined_above = merged_above && edges.above == Above::Row;
-                let margins = self.margins(row, span.cell, largest);
+                let margins = self.margins(row, *span, largest);
                 let (own_room, edge_room) =
                     self.top_rooms(row, *span, edges, (mine.top, room_line));
                 let style = self.region_style(row, *span);
                 let shading = self.fill_shading(row, *span, &style, merged_above);
+                let left_margin_set = self.left_margin_set(row, span.cell, &style);
                 Slot {
                     cell: span.cell,
                     prev_cell: i.checked_sub(1).and_then(|j| spans.get(j)).map(|s| s.cell),
@@ -1230,7 +909,9 @@ impl<'t> TableGrid<'t> {
                     first: span.first,
                     row,
                     merge_above: MergeAbove::of(merged_above, joined_above),
+                    floating: self.table.props.placement.is_some(),
                     merged_below: self.merge_joins(row, span.first),
+                    closing_start,
                     left: self.line(span.first),
                     right: self.line(span.end),
                     edge: self.left_edge(),
@@ -1240,9 +921,7 @@ impl<'t> TableGrid<'t> {
                     text_rest: self.text_rest,
                     outer_place: self.outer_place,
                     margins,
-                    left_margin_set: span.cell.margins.left.is_some()
-                        || self.row_margins(row).left.is_some()
-                        || self.table_rules.unset_side_margin().is_some(),
+                    left_margin_set,
                     // With cell spacing, each cell keeps its own borders. Its box lies twice
                     // the spacing inside the table's lines and the spacing inside the grid
                     // lines between cells, so neighbor boxes are twice the spacing apart.
@@ -1272,11 +951,10 @@ impl<'t> TableGrid<'t> {
                             ..mine
                         }
                     } else {
+                        let drawn = self.drawn_borders(&own, i, above);
                         Sides {
-                            top: top.filter(|_| !joined_above),
-                            left: heavier(mine.left, side(i.checked_sub(1), |s| s.right)),
-                            bottom: mine.bottom,
-                            right: heavier(mine.right, side(Some(i + 1), |s| s.left)),
+                            top: drawn.top.filter(|_| !joined_above),
+                            ..drawn
                         }
                     },
                     own_borders: mine,
@@ -1294,6 +972,7 @@ impl<'t> TableGrid<'t> {
                         spacing: s,
                     }),
                     sides: SideLines::default(),
+                    table_layout: self.props.layout,
                 }
             })
             .map(|slot| {
@@ -1358,6 +1037,7 @@ impl<'t> TableGrid<'t> {
             run: self.style.run.clone(),
             shading: self.style.shading,
             align: self.style.align,
+            cell_margins: self.style.cell_margins,
             ..TableStyle::default()
         };
         for region in self.regions(row, span) {
@@ -1373,9 +1053,30 @@ impl<'t> TableGrid<'t> {
                 if region.align.is_some() {
                     style.align = region.align;
                 }
+                style.cell_margins.apply(&region.margins);
             }
         }
         style
+    }
+
+    /// Whether the cell, table style, row, table, or target default sets the cell's left margin.
+    fn left_margin_set(&self, row: usize, cell: &crate::table::Cell, style: &TableStyle) -> bool {
+        cell.margins.left.is_some()
+            || style.cell_margins.left.is_some()
+            || self.row_margins(row).left.is_some()
+            || self.table_rules.unset_side_margin().is_some()
+    }
+
+    /// The cell margins set by the table style's `w:tcPr/w:tcMar` and its active conditional
+    /// regions (`w:tblStylePr/w:tcPr/w:tcMar`) for a cell.
+    fn style_cell_margins(&self, row: usize, span: Span) -> crate::table::Margins {
+        let mut margins = self.style.cell_margins;
+        for region in self.regions(row, span) {
+            if let Some(region) = self.style.region(region) {
+                margins.apply(&region.margins);
+            }
+        }
+        margins
     }
 
     /// The cell of a row that covers a grid column.
@@ -1425,6 +1126,20 @@ impl<'t> TableGrid<'t> {
             .copied()
     }
 
+    /// How a line that closes the table or its part below row `row`, whose cells are `spans`,
+    /// starts its dashes where the target starts such lines early: with the lead when the cells
+    /// run from left to right and no merged region comes down into the row from the row above
+    /// or goes on from it into the row below, as at a page's foot, else in place.
+    fn closing_start(&self, row: usize, spans: &[Span<'t>]) -> ClosingStart {
+        let merged = |row: usize| spans.iter().any(|span| self.merge_joins(row, span.first));
+        let merged_above = row.checked_sub(1).is_some_and(merged);
+        if self.right_to_left() || merged_above || merged(row) {
+            ClosingStart::InPlace
+        } else {
+            ClosingStart::Lead
+        }
+    }
+
     /// Whether the cell of `row` that starts at the grid column `first` and the cell of the next
     /// row that starts there form one merged region: the cell of `row` is merged (`w:vMerge`)
     /// and the cell below goes on with it. A cell that goes on with a merge below a cell of the
@@ -1459,7 +1174,7 @@ impl<'t> TableGrid<'t> {
         let above = match above {
             Above::Row => row.checked_sub(1)?,
             Above::Nothing => return None,
-            Above::Headers(_) => self.headers.min(row).checked_sub(1)?,
+            Above::Headers(_) => self.has_headers_above(row).then(|| self.headers - 1)?,
         };
         let span = self.span_at(above, column)?;
         self.own_borders(above, span, PageEdges::default()).bottom
@@ -1519,6 +1234,31 @@ impl<'t> TableGrid<'t> {
             .fold(None, heavier)
     }
 
+    /// The lines that the cell `i` of a row draws without cell spacing, of the cells' own lines
+    /// `own`: its top line against the bottom line `above` of the cell above it, its left and
+    /// right lines against the right line of the cell before it and the left line of the cell
+    /// after it, each the line that the table draws where two cells meet ([`drawn_line`]), and
+    /// its own bottom line. The room above its content takes the wider line as [`heavier`]
+    /// picks it, which of two of one width is the cell's own.
+    fn drawn_borders(
+        &self,
+        own: &[Sides<Option<Border>>],
+        i: usize,
+        above: Option<Border>,
+    ) -> Sides<Option<Border>> {
+        let side = |at: Option<usize>, pick: fn(&Sides<Option<Border>>) -> Option<Border>| {
+            at.and_then(|at| own.get(at)).and_then(pick)
+        };
+        let mine = own.get(i).copied().unwrap_or_default();
+        let rules = &self.table_rules;
+        Sides {
+            top: drawn_line(rules, mine.top, above),
+            left: drawn_line(rules, mine.left, side(i.checked_sub(1), |s| s.right)),
+            bottom: mine.bottom,
+            right: drawn_line(rules, mine.right, side(Some(i + 1), |s| s.left)),
+        }
+    }
+
     /// The parts of the top line of the cell `span` of `row`, on a target whose cells above
     /// draw their own bottom lines along their widths ([`Self::top_parts`]): none with cell
     /// spacing, in a cell `joined_above` by a merge, or where the row meets no row above it.
@@ -1574,11 +1314,16 @@ impl<'t> TableGrid<'t> {
                         cell.end,
                         line(Some(i), |s| s.bottom),
                         (
-                            heavier(
+                            drawn_line(
+                                &self.table_rules,
                                 line(Some(i), |s| s.left),
                                 line(i.checked_sub(1), |s| s.right),
                             ),
-                            heavier(line(Some(i), |s| s.right), line(Some(i + 1), |s| s.left)),
+                            drawn_line(
+                                &self.table_rules,
+                                line(Some(i), |s| s.right),
+                                line(Some(i + 1), |s| s.left),
+                            ),
                         ),
                     )
                 } else {
@@ -1592,7 +1337,7 @@ impl<'t> TableGrid<'t> {
                         (line(before, |s| s.right), line(next, |s| s.left)),
                     )
                 };
-            if let Some(border) = heavier(own, bottom) {
+            if let Some(border) = drawn_line(&self.table_rules, own, bottom) {
                 parts.push(TopPart {
                     left: self.line(first),
                     right: self.line(end),
@@ -1623,13 +1368,15 @@ impl<'t> TableGrid<'t> {
         borders
     }
 
-    /// The margins of a cell of a row, with the row's margins over the table's and the
-    /// cell's over them. A top or bottom side that none of them sets is 0; a left or right
-    /// side takes the target's default side margin ([`TableRules::unset_side_margin`]) only
-    /// when the table has no defined table style, else 0.
-    fn own_margins(&self, row: usize, cell: &Cell) -> Sides<Length> {
+    /// The margins of a cell of a row, cascading table/row `w:tblCellMar`, table-style and
+    /// conditional-region `w:tcPr/w:tcMar`, and finally the cell's direct `w:tcPr/w:tcMar`. A top
+    /// or bottom side that none of them sets is 0; a left or right side takes the target's
+    /// default side margin ([`TableRules::unset_side_margin`]) only when the table has no defined
+    /// table style, else 0.
+    pub(super) fn own_margins(&self, row: usize, span: Span) -> Sides<Length> {
         let mut margins = self.row_margins(row);
-        margins.apply(&cell.margins);
+        margins.apply(&self.style_cell_margins(row, span));
+        margins.apply(&span.cell.margins);
         let unset_side = (!self.style.resolved)
             .then(|| self.table_rules.unset_side_margin())
             .flatten();
@@ -1674,7 +1421,7 @@ impl<'t> TableGrid<'t> {
                 .map(|border| self.table_rules.table_border(border));
             let top_b = border_room(borders.top, side_space(own.top));
             let bot_b = border_room(bottom, side_space(own.bottom));
-            let m = self.own_margins(row, span.cell);
+            let m = self.own_margins(row, *span);
             max_top_b = max_top_b.max(top_b);
             max_bot_b = max_bot_b.max(bot_b);
             need_top = need_top.max(top_b + m.top);
@@ -1688,8 +1435,8 @@ impl<'t> TableGrid<'t> {
 
     /// The margins of a cell: its own left and right margins, and the row's effective top and
     /// bottom margins `largest` ([`TableGrid::largest_margins`]).
-    fn margins(&self, row: usize, cell: &Cell, (top, bottom): (Length, Length)) -> Sides<Length> {
-        let own = self.own_margins(row, cell);
+    fn margins(&self, row: usize, span: Span, (top, bottom): (Length, Length)) -> Sides<Length> {
+        let own = self.own_margins(row, span);
         Sides { top, bottom, ..own }
     }
 
@@ -1700,7 +1447,12 @@ impl<'t> TableGrid<'t> {
     /// (`page_part_lines`) takes the inside border on top: the table's top line lies above it.
     /// The style regions that format the cell give it their lines first, as the target's quirk
     /// `StyleRegionBorders` says.
-    fn own_borders(&self, row: usize, span: Span, edges: PageEdges) -> Sides<Option<Border>> {
+    pub(super) fn own_borders(
+        &self,
+        row: usize,
+        span: Span,
+        edges: PageEdges,
+    ) -> Sides<Option<Border>> {
         let table = &self.row_borders(row);
         let own = self.own_sides(row, span);
         let (first_cell, last_cell) = self.row_end_sides(row, span);
@@ -1804,9 +1556,10 @@ impl<'t> TableGrid<'t> {
     }
 
     /// Whether header rows of the table stand above `row`, and so repeat above it at the top of
-    /// a new page.
+    /// a new page. Header rows repeat only above body rows (`row >= self.headers`), never above
+    /// another header row when the header block itself splits across a page break.
     pub(super) fn has_headers_above(&self, row: usize) -> bool {
-        self.headers.min(row) > 0
+        self.headers > 0 && row >= self.headers
     }
 
     /// The table's cell spacing, when it has one.
@@ -1861,19 +1614,5 @@ impl<'t> TableGrid<'t> {
             bottom: line(borders.bottom),
             right: line(borders.right),
         }
-    }
-}
-
-/// The outer left and right room adjustments of a table's first and last cells for `rules`:
-/// from mode 15 on, minus half the outer borders so borders sit inside the text column; before
-/// mode 15, plus the outer cell margins so the cells' text reaches the text column's edges.
-fn outer_room_edges(first: &Slot, last: &Slot, rules: ModeRules) -> (Length, Length) {
-    if rules.aligns_table_edge() {
-        (
-            -width(first.borders.left).div_toward_zero(2),
-            -width(last.borders.right).div_toward_zero(2),
-        )
-    } else {
-        (first.margins.left, last.margins.right)
     }
 }

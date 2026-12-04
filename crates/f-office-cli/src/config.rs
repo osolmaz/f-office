@@ -3,8 +3,8 @@
 
 use serde_json::json;
 
-use crate::args::Cli;
-use crate::configuration::{self, Entry, value_text};
+use crate::configuration::{Entry, value_text};
+use crate::context::Context;
 use crate::failure::Failure;
 use crate::output::{Format, Out, escaped};
 
@@ -13,18 +13,18 @@ use crate::output::{Format, Out, escaped};
 /// # Errors
 ///
 /// When the file of `--config` or a `--set` is no configuration.
-pub(crate) fn run(cli: &Cli, out: &mut Out<'_>) -> Result<(), Failure> {
-    let entries = configuration::read(cli)?.entries;
+pub(crate) fn run(context: &Context, out: &mut Out<'_>) -> Result<(), Failure> {
+    let entries = &context.layered()?.entries;
     match out.format {
-        Format::Json => out.json(&json_of(&entries)),
+        Format::Json => out.json(&json_of(entries)),
         Format::Quiet => {
-            for entry in &entries {
+            for entry in entries {
                 out.data(&entry.key);
             }
         }
         Format::Agent => {
             out.data("key\tvalue\tlayer\tprofile");
-            for entry in &entries {
+            for entry in entries {
                 let profile = entry.profile.as_ref().map_or_default(value_text);
                 out.data(format_args!(
                     "{}\t{}\t{}\t{}",
@@ -35,7 +35,7 @@ pub(crate) fn run(cli: &Cli, out: &mut Out<'_>) -> Result<(), Failure> {
                 ));
             }
         }
-        Format::Human => human(&entries, out),
+        Format::Human => human(entries, out),
     }
     Ok(())
 }

@@ -182,6 +182,9 @@ impl<'a> ScanState<'a> {
         match (next_depth, self.phase) {
             (1, ScanPhase::BeforeDocument) if is_w && local_str == "document" => {
                 self.doc_decls = collect_xmlns(tag)?;
+                if has_xml_space(tag)? {
+                    self.has_cross_block_features = true;
+                }
                 if !empty {
                     self.phase = ScanPhase::InDocument;
                 }
@@ -219,6 +222,9 @@ impl<'a> ScanState<'a> {
             }
         } else if local == "body" {
             self.body_decls = collect_xmlns(tag)?;
+            if has_xml_space(tag)? {
+                self.has_cross_block_features = true;
+            }
             self.phase = if empty {
                 ScanPhase::AfterBody
             } else {
@@ -309,6 +315,19 @@ impl<'a> ScanState<'a> {
             has_cross_block_features: self.has_cross_block_features,
         })
     }
+}
+
+/// Reports whether `tag` carries an `xml:space` attribute whose inherited value affects blocks.
+fn has_xml_space(tag: &BytesStart<'_>) -> Result<bool, Error> {
+    for attr in tag.attributes() {
+        let attr = attr.map_err(|error| Error::Syntax(error.to_string()))?;
+        if attr.key.prefix().is_some_and(|p| p.as_ref() == "xml")
+            && attr.key.local_name().as_ref() == "space"
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Collects `xmlns` / `xmlns:prefix` declarations directly on `tag`.
@@ -414,6 +433,15 @@ mod tests {
         );
         let streamed =
             scan_body_children(custom_xml.as_bytes(), &[W], &WRAPPERS, &Limits::default())
+                .unwrap()
+                .unwrap();
+        assert!(streamed.has_cross_block_features);
+
+        let xml_space = format!(
+            r#"<w:document xmlns:w="{W}" xml:space="preserve"><w:body><w:p><w:r><w:t> </w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let streamed =
+            scan_body_children(xml_space.as_bytes(), &[W], &WRAPPERS, &Limits::default())
                 .unwrap()
                 .unwrap();
         assert!(streamed.has_cross_block_features);

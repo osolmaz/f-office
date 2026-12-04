@@ -32,8 +32,10 @@ use height::{FromBottom, LineBox, REST_PARTS, SpaceBefore, twips_rest};
 
 use super::TwipsRest;
 use shift::{
-    CenteredEnd, CountedShares, EndMarkShare, MarkSides, Shift, compressed_marks, end_mark_blank,
-    end_mark_share, spread_over_gaps,
+    AutoSpaceSpread, CenteredEnd, CountedShares, EndMarkShare, MarkShrink, MarkSides, Shift,
+    aligned_as_last, centered_end_mode15, compressed_marks_and_auto_space, east_asian_gap_spread,
+    end_mark_blank, end_mark_share, has_centered_end_mark, inner_shrink_capacity,
+    widen_end_mark_room,
 };
 
 /// Where a line goes across the column: its start and width from the column edge, whether it is
@@ -51,6 +53,10 @@ pub(super) struct LinePlace {
     pub(super) width: Length,
     pub(super) index: usize,
     pub(super) last: bool,
+    /// Whether this line is the first line of an anchor paragraph that started on an empty page
+    /// and therefore must stay on that page with its anchored drawings even if wraps pushed it
+    /// past the body foot.
+    pub(super) stays_on_page: bool,
     pub(super) paragraph: crate::body::ParagraphId,
 }
 
@@ -88,16 +94,18 @@ struct Origin {
     /// On a justified line of a target that counts other shares in the edge check of right-edge
     /// steps (`EdgeShares::ExactFree`), the shares that the check counts.
     counted_shares: Option<CountedShares>,
-    /// On a justified line of East Asian text with compressed punctuation, what each inner blank
-    /// half of a punctuation mark gives up, zero or below.
-    mark_shrink: Length,
+    /// On a justified line of East Asian text with compressed punctuation, how each inner blank
+    /// half of a punctuation mark shrinks.
+    mark_shrink: MarkShrink,
     /// Which sides of the compressed marks give up their share.
     mark_sides: MarkSides,
     /// What the mark that ends the line gives where the line's marks share its overrun with it.
     end_share: EndMarkShare,
-    /// On a justified line with compressed punctuation that has room left and no space, what
-    /// each gap between its glyphs takes.
-    gap_extra: Length,
+    /// On a justified East Asian line, how much of its room or overrun its `w:autoSpaceDE` /
+    /// `w:autoSpaceDN` gaps take in proportion to their widths.
+    auto_space: AutoSpaceSpread,
+    /// On a justified line with East Asian gap spread, what each qualifying gap takes in Phase 3.
+    gap_extra: shift::GapExtra,
     /// On a justified line with the justification of `WordPerfect` that runs past its width,
     /// how its pieces narrow.
     narrowing: Option<shift::Narrowing>,
@@ -130,18 +138,26 @@ struct Origin {
     steps_alone: bool,
 }
 
-/// The top of a line of `height` at `y` below the bands `bands` (each a top and the end below
-/// it) when one of them holds the line, and `None` when none does. The line goes below each
-/// band that it runs into, and a move can take it into a band that it had passed, so the bands
-/// are taken from the top down: after a band that the line ends above, no later band holds it.
-/// The bands themselves keep the order in which they were found, as a pass takes them back by
-/// their count, so a sorted copy gives the order.
-fn top_below_bands(bands: &[super::Band], y: Length, height: Length) -> Option<Length> {
-    let holds = |y: Length, band: &super::Band| y < band.bottom && y + height > band.top;
+/// The top of a line of `height` at `y` in the horizontal column span `(column_left, column_right)`
+/// below the bands `bands` when one of them horizontally overlaps the column and vertically holds
+/// the line, and `None` when none does. The line goes below each overlapping band that it runs
+/// into, and a move can take it into a band that it had passed, so the bands are taken from the
+/// top down: after a band that the line ends above, no later band holds it. The bands themselves
+/// keep the order in which they were found, as a pass takes them back by their count, so a sorted
+/// copy gives the order.
+pub(super) fn top_below_bands(
+    bands: &[super::Band],
+    (column_left, column_right): (Length, Length),
+    y: Length,
+    height: Length,
+) -> Option<Length> {
+    let overlaps = |band: &super::Band| band.left < column_right && band.right > column_left;
+    let holds =
+        |y: Length, band: &super::Band| overlaps(band) && y < band.bottom && y + height > band.top;
     if !bands.iter().any(|band| holds(y, band)) {
         return None;
     }
-    let mut from_top = bands.to_vec();
+    let mut from_top: Vec<super::Band> = bands.iter().copied().filter(overlaps).collect();
     from_top.sort_unstable();
     Some(
         from_top
@@ -155,7 +171,12 @@ fn free_glyphs(line: &Line) -> impl Iterator<Item = &crate::text::Glyph> {
     let after_tab = line
         .placed
         .iter()
-        .rposition(|p| matches!(p.piece, Piece::Tab(_) | Piece::PositionTab(..)))
+        .rposition(|p| {
+            matches!(
+                p.piece,
+                Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..)
+            )
+        })
         .map_or(0, |i| i + 1);
     line.placed
         .iter()
@@ -224,7 +245,7 @@ impl Layout<'_> {
         &self,
         line: &Line,
         shift: &Shift,
-        shares: (shift::SpaceShares, Length),
+        shares: (shift::SpaceShares, MarkShrink),
     ) -> Option<CountedShares> {
         decisions::counted_edge_shares(&self.context.quirks, || {
             shift.counted_shares(
@@ -244,13 +265,25 @@ impl Layout<'_> {
     /// `LineWrapBand::SingleLine`); earlier modes test the line's full height plus the kept
     /// `spaceAfter` (`after`) on a paragraph's last line.
     pub(super) fn band_below(&self, size: &height::LineBox, after: Length) -> Option<Length> {
+        self.band_below_with_room(size, after, Length::ZERO)
+    }
+
+    /// Like [`Self::band_below`], including `room` (such as a top or between paragraph border)
+    /// directly above the first line box.
+    pub(super) fn band_below_with_room(
+        &self,
+        size: &height::LineBox,
+        after: Length,
+        room: Length,
+    ) -> Option<Length> {
         let base = if self.uses_modern_floating_layout() {
             self.wrap_band(size)
         } else {
             size.height + after
         };
         let before = self.own_space_before;
-        top_below_bands(&self.bands, self.y - before, before + base)
+        let column = (self.column.left, self.column.left + self.column.width);
+        top_below_bands(&self.bands, column, self.y - before, before + room + base)
     }
 
     /// Moves a line that would run into a band that a drawing keeps free below the bands
@@ -308,6 +341,18 @@ impl Layout<'_> {
             .or(self.styles.default_run().east_asian_script())
     }
 
+    /// Whether East Asian punctuation and automatic-space compression (`compressPunctuation`) is
+    /// active for this document: `w:characterSpacingControl` is compressed with `w:useFELayout`,
+    /// `w:docDefaults` names an East Asian font, and the document's East Asian script is not
+    /// Korean (`ko-KR`).
+    pub(super) fn compresses_punctuation(&self) -> bool {
+        self.settings.punctuation == crate::styles::Punctuation::Compressed
+            && self
+                .shaper
+                .names_east_asian_default(self.styles.default_run())
+            && self.east_asian_punctuation_script() != Some(EastAsianScript::Korean)
+    }
+
     /// Which sides of the document's compressed marks give up their share: in Traditional
     /// Chinese, `，、。；：` split equally on both sides; in Japanese, `：；・` split equally on
     /// both sides (and `・` counts as a compressible blank half); other scripts use each mark's
@@ -319,85 +364,361 @@ impl Layout<'_> {
             _ => MarkSides::BlankHalf,
         }
     }
+}
+
+/// The East Asian punctuation compression and gap-spread shares computed for a line.
+#[derive(Clone, Copy, Default)]
+struct EastAsianSteps {
+    mark_shrink: MarkShrink,
+    auto_space: AutoSpaceSpread,
+    gap_extra: shift::GapExtra,
+    end_share: EndMarkShare,
+    space_spread: Option<Length>,
+}
+
+impl EastAsianSteps {
+    /// Replaces `shift.spread` with the space-capped spread when East Asian justification spilled
+    /// part of the line's free space into automatic spaces or full-width gaps.
+    const fn apply_space_spread(self, shift: Shift) -> Shift {
+        match self.space_spread {
+            Some(spread) => Shift {
+                offset: shift.offset,
+                spread,
+            },
+            None => shift,
+        }
+    }
+
+    /// The mark-shrink suppression value for [`Shift::space_shares`]: none when `space_spread`
+    /// already holds the spaces' own share, else `self.mark_shrink`.
+    const fn space_share_suppress(self) -> MarkShrink {
+        if self.space_spread.is_some() {
+            MarkShrink::None
+        } else {
+            self.mark_shrink
+        }
+    }
+}
+
+impl Layout<'_> {
+    /// Whether the document's compatibility mode applies Word 2013+ width-based stretched-space
+    /// sharing (`WIDTH_SHARE_MODE`, capping stretched spaces at `STRETCH_BY_WIDTH` of their width
+    /// before equal or East Asian gap sharing).
+    pub(super) fn uses_width_share_mode(&self) -> bool {
+        self.settings.mode_rules.shares_stretched_spaces_by_quirk()
+    }
+
+    /// Whether the last visible glyph of `line` is a punctuation mark that hangs past the right
+    /// margin in `props` (`OverflowPunct::Hang` and matched by its script's hanging set).
+    fn end_mark_hangs(&self, line: &Line, props: &ParaProps) -> bool {
+        if self.overflow_punct(props) != crate::lines::OverflowPunct::Hang {
+            return false;
+        }
+        let Some(Piece::Glyph(mark)) = line
+            .last_visible()
+            .and_then(|i| line.placed.get(i))
+            .map(|p| p.piece)
+        else {
+            return false;
+        };
+        match mark.east_asian_language {
+            Some(crate::props::EastAsianLanguage::NonEastAsian) => false,
+            Some(crate::props::EastAsianLanguage::Script(script)) => {
+                crate::kinsoku::Kinsoku::of(script).hangs(mark.ch)
+            }
+            None => self
+                .east_asian_punctuation_script()
+                .is_some_and(|script| crate::kinsoku::Kinsoku::of(script).hangs(mark.ch)),
+        }
+    }
 
     /// What each inner blank half gives up and what each gap takes on a justified line: with
     /// compressed punctuation the halves shrink when the line runs past its width, and where
-    /// the document spreads gaps the gaps share the room left on a line without spaces. Both
-    /// are 0 on other lines, except that the halves of a line of another alignment shrink by
-    /// its negative `free` space where [`decisions::shrinks_marks_of_every_line`] says so.
-    /// There, the blank part after the ink of a mark that ends a line that is not hung lies past
-    /// the line's width ([`shift::end_mark_blank`]), and only the rest of an overrun shrinks the
-    /// halves, except where the end mark shares the overrun ([`Self::shrink_with_end`]). The
-    /// third value is what the end mark gives.
+    /// the document spreads gaps the gaps share the room left on a line without spaces (or past
+    /// the stretched spaces' cap). Both are 0 on other lines, except that the halves of a line of
+    /// another alignment shrink by its negative `free` space where
+    /// [`decisions::shrinks_marks_of_every_line`] says so. On an overfull line ending in a mark
+    /// with a blank right part (`past = end_mark_blank`), that blank part hangs past the margin:
+    /// when the overrun is at most `past`, inner marks do not shrink, and where the mark may hang
+    /// the remaining room (`free + past`) stretches the line; past `past`, inner marks take the
+    /// remaining overrun (or share it with a centered end mark).
     fn punctuation_steps(
         &self,
         line: &Line,
         props: &ParaProps,
         shift: &Shift,
         free: Length,
-    ) -> (Length, Length, EndMarkShare) {
-        let compressed = self.settings.punctuation == crate::styles::Punctuation::Compressed;
-        let every_line = compressed
-            && decisions::shrinks_marks_of_every_line(
-                &self.context.quirks,
-                self.settings.mode_rules,
-            );
-        // On a line that shrinks its marks as every line does, the blank part after the ink of
-        // a mark that ends it lies past its width, and its inner marks shrink by the rest.
-        let past = if every_line && !line.hung {
+        last: bool,
+    ) -> EastAsianSteps {
+        let compressed = self.compresses_punctuation();
+        let shrink_mode =
+            decisions::punctuation_shrink(&self.context.quirks, self.settings.mode_rules);
+        let every_line = compressed && shrink_mode == decisions::PunctuationShrink::EveryLine;
+        let past = if compressed
+            && !line.hung
+            && shrink_mode != decisions::PunctuationShrink::JustifiedOnly
+        {
             end_mark_blank(line, self.mark_sides())
         } else {
             Length::ZERO
         };
-        // Where Word may hang a mark, a centered mark that ends the line keeps its box within it.
         let end = if self.overflow_punct(props) == crate::lines::OverflowPunct::Hang {
             CenteredEnd::StaysIn
         } else {
             CenteredEnd::Shares
         };
-        if !line.hung && !props.alignment.is_some_and(Alignment::justified) {
-            let (shrink, share) = every_line
-                .then(|| self.shrink_with_end(line, free, past, end))
-                .flatten()
-                .unwrap_or_default();
-            return (shrink, Length::ZERO, share);
-        }
-        if past > Length::ZERO && shift.spread < Length::ZERO {
-            let (shrink, share) = self
-                .shrink_with_end(line, shift.spread, past, end)
-                .unwrap_or_default();
-            return (shrink, Length::ZERO, share);
-        }
-        let shrink = compressed
-            .then(|| compressed_marks(line, shift.spread, self.mark_sides()))
-            .flatten();
-        let none = EndMarkShare::default();
-        match shrink {
-            Some(shrink) => (shrink, Length::ZERO, none),
-            None if self.settings.gap_spread == crate::styles::GapSpread::Spread || line.hung => {
-                (Length::ZERO, spread_over_gaps(line, shift.spread), none)
+        let justified = props.alignment.is_some_and(Alignment::justified);
+        let space_cap = self.overfull_space_cap(line, every_line, justified);
+        if !line.hung && !justified {
+            if !every_line {
+                return EastAsianSteps::default();
             }
-            None => (Length::ZERO, Length::ZERO, none),
+            return self.overfull_end_mark_steps(
+                line,
+                props,
+                free,
+                past,
+                (end, true, false),
+                space_cap,
+            );
+        }
+        if compressed && shift.spread < Length::ZERO {
+            let spread_as_justified = !(every_line && last);
+            return self.overfull_end_mark_steps(
+                line,
+                props,
+                shift.spread,
+                past,
+                (end, every_line, spread_as_justified),
+                space_cap,
+            );
+        }
+        if self.settings.gap_spread == crate::styles::GapSpread::Spread || line.hung {
+            let pre_mode15_cap =
+                (!self.uses_width_share_mode()).then(|| self.pre_mode15_space_spread_cap(line));
+            let (auto_space, width, space_spread) =
+                east_asian_gap_spread(line, shift.spread, pre_mode15_cap, |piece| {
+                    self.legacy_space_kerning(piece)
+                });
+            return EastAsianSteps {
+                auto_space,
+                gap_extra: shift::GapExtra {
+                    width,
+                    include_spaces: pre_mode15_cap.is_some(),
+                },
+                space_spread,
+                ..EastAsianSteps::default()
+            };
+        }
+        EastAsianSteps::default()
+    }
+
+    /// The pre-mode-15 Phase-1 expansion cap of stretched spaces on `line`: each stretched space
+    /// expands up to its target width (`half_em` when `w:balanceSingleByteDoubleByteWidth` is set
+    /// and the face uses `BalanceWidth::HalfEm`, or when the face itself is East Asian; otherwise
+    /// `OS/2 xAvgCharWidth`).
+    fn pre_mode15_space_spread_cap(&self, line: &Line) -> Length {
+        let bounds = (line.first_stretched(), line.last_visible());
+        let balanced = self.settings.full_width_spacing == crate::styles::FullWidthSpacing::Twice;
+        line.placed
+            .iter()
+            .enumerate()
+            .filter(|&(index, p)| Line::is_stretched_space(&p.piece, index, bounds))
+            .filter_map(|(_, p)| match p.piece {
+                Piece::Glyph(g) => {
+                    let face = self.shaper.faces().get(g.face)?;
+                    let use_half_em = if balanced {
+                        face.balance_width == crate::text::BalanceWidth::HalfEm
+                    } else {
+                        face.metrics.east_asian
+                    };
+                    let target = if use_half_em {
+                        face.size.div_toward_zero(2)
+                    } else {
+                        self.shaper
+                            .scaled_average_width(g.face)
+                            .unwrap_or_else(|| face.size.div_toward_zero(2))
+                    };
+                    Some((target - p.advance).max(Length::ZERO))
+                }
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// How much stretched spaces on `line` may shrink before punctuation marks compress on an
+    /// overfull `compressPunctuation` line: before mode 15 (`every_line`), each space shrinks down
+    /// to a quarter of its face size on every alignment; from mode 15, each space shrinks by
+    /// `JUSTIFIED_SPACE_SHRINK` on justified lines only.
+    fn overfull_space_cap(&self, line: &Line, every_line: bool, justified: bool) -> Length {
+        let bounds = (line.first_stretched(), line.last_visible());
+        let is_shrinkable =
+            |piece: &Piece, index: usize| Line::is_adjusted_space(piece, index, bounds, true);
+        if every_line {
+            return line
+                .placed
+                .iter()
+                .enumerate()
+                .filter(|&(index, p)| is_shrinkable(&p.piece, index))
+                .filter_map(|(_, p)| match p.piece {
+                    Piece::Glyph(g) => {
+                        let size = self.shaper.faces().get(g.face)?.size;
+                        let floor = size.div_toward_zero(params::EAST_ASIAN_SPACING_PARTS);
+                        Some((p.advance - floor).max(Length::ZERO))
+                    }
+                    _ => None,
+                })
+                .sum();
+        }
+        if !justified {
+            return Length::ZERO;
+        }
+        line.placed
+            .iter()
+            .enumerate()
+            .filter(|&(index, p)| is_shrinkable(&p.piece, index))
+            .map(|(_, p)| super::measure::JUSTIFIED_SHRINK.of(p.advance))
+            .sum()
+    }
+
+    /// East Asian steps for an overfull (`free < 0`) `compressPunctuation` line: when `past`
+    /// exceeds the overrun, spreads the positive room; otherwise shrinks stretched spaces up to
+    /// `space_cap` first and passes the remaining overrun to centered end-mark sharing or inner
+    /// mark and automatic-space compression.
+    fn overfull_end_mark_steps(
+        &self,
+        line: &Line,
+        props: &ParaProps,
+        free: Length,
+        past: Length,
+        (end, every_line, spread_as_justified): (CenteredEnd, bool, bool),
+        space_cap: Length,
+    ) -> EastAsianSteps {
+        if free >= Length::ZERO {
+            return EastAsianSteps::default();
+        }
+        let end_hangs = self.end_mark_hangs(line, props);
+        let room = free + past;
+        if past > Length::ZERO && room >= Length::ZERO {
+            return self.overfull_end_mark_room(line, room, end_hangs, spread_as_justified);
+        }
+        let sides = self.mark_sides();
+        if has_centered_end_mark(line, sides) && (past > Length::ZERO || (line.hung && !every_line))
+        {
+            return self.overfull_centered_end_steps(
+                line,
+                free,
+                past,
+                (sides, end, every_line),
+                space_cap,
+            );
+        }
+        let effective = if past > Length::ZERO
+            && !(end_hangs && -free <= space_cap + inner_shrink_capacity(line, sides))
+        {
+            free + past
+        } else {
+            free
+        };
+        let space_taken = (-effective).min(space_cap);
+        let remaining = effective + space_taken;
+        let (mark_shrink, auto_space, excess) =
+            compressed_marks_and_auto_space(line, remaining, sides, !every_line)
+                .unwrap_or_default();
+        if past == Length::ZERO
+            && mark_shrink.is_zero()
+            && auto_space == AutoSpaceSpread::default()
+            && remaining < Length::ZERO
+        {
+            return EastAsianSteps::default();
+        }
+        let end_share = if excess > Length::ZERO {
+            widen_end_mark_room(line, excess, self.device.dots(1)).unwrap_or_default()
+        } else {
+            EndMarkShare::default()
+        };
+        EastAsianSteps {
+            mark_shrink,
+            auto_space,
+            end_share,
+            space_spread: Some(-space_taken),
+            ..EastAsianSteps::default()
         }
     }
 
-    /// What each inner blank half of `line`, which has `free` space (below zero where it runs
-    /// past its width), gives up, and what its end mark gives: where the end mark stands in the
-    /// middle of its em, as `end` says ([`shift::end_mark_share`]); elsewhere the blank part
-    /// `past` after the end mark's ink lies past the width and only the rest of the overrun
-    /// shrinks the inner halves.
-    fn shrink_with_end(
+    /// Positive-room steps when an overfull line's trailing blank right part `past` exceeds the
+    /// overrun by `room >= 0`.
+    fn overfull_end_mark_room(
+        &self,
+        line: &Line,
+        room: Length,
+        end_hangs: bool,
+        spread_as_justified: bool,
+    ) -> EastAsianSteps {
+        if room > Length::ZERO && end_hangs {
+            if spread_as_justified {
+                let pre_mode15_cap =
+                    (!self.uses_width_share_mode()).then(|| self.pre_mode15_space_spread_cap(line));
+                let (auto_space, width, space_spread) =
+                    east_asian_gap_spread(line, room, pre_mode15_cap, |piece| {
+                        self.legacy_space_kerning(piece)
+                    });
+                return EastAsianSteps {
+                    auto_space,
+                    gap_extra: shift::GapExtra {
+                        width,
+                        include_spaces: pre_mode15_cap.is_some(),
+                    },
+                    space_spread: Some(space_spread.unwrap_or(room)),
+                    ..EastAsianSteps::default()
+                };
+            }
+            let end_share =
+                widen_end_mark_room(line, room, self.device.dots(1)).unwrap_or_default();
+            return EastAsianSteps {
+                end_share,
+                space_spread: Some(Length::ZERO),
+                ..EastAsianSteps::default()
+            };
+        }
+        EastAsianSteps {
+            space_spread: Some(Length::ZERO),
+            ..EastAsianSteps::default()
+        }
+    }
+
+    /// Overfull steps for a line ending in a centered East Asian mark: shrinks stretched spaces up
+    /// to `space_cap` first, then shares the remaining overrun via [`end_mark_share`] (before mode
+    /// 15) or [`centered_end_mode15`] (from mode 15, including when the end mark hung).
+    fn overfull_centered_end_steps(
         &self,
         line: &Line,
         free: Length,
         past: Length,
-        end: CenteredEnd,
-    ) -> Option<(Length, EndMarkShare)> {
-        let sides = self.mark_sides();
-        end_mark_share(line, -free, sides, (end, self.device.dots(1))).or_else(|| {
-            compressed_marks(line, free + past, sides)
-                .map(|shrink| (shrink, EndMarkShare::default()))
-        })
+        (sides, end, every_line): (MarkSides, CenteredEnd, bool),
+        space_cap: Length,
+    ) -> EastAsianSteps {
+        let hung_mode15 = line.hung && !every_line;
+        let space_limit = if hung_mode15 || end == CenteredEnd::StaysIn {
+            -free
+        } else {
+            (-free - past).max(Length::ZERO)
+        };
+        let space_taken = space_limit.min(space_cap);
+        let remaining_over = -free - space_taken;
+        let centered = if every_line {
+            end_mark_share(line, remaining_over, sides, (end, self.device.dots(1)))
+        } else {
+            centered_end_mode15(line, remaining_over, sides, end, hung_mode15)
+        };
+        let (mark_shrink, auto_space, end_share) = centered.unwrap_or_default();
+        EastAsianSteps {
+            mark_shrink,
+            auto_space,
+            end_share,
+            space_spread: Some(-space_taken),
+            ..EastAsianSteps::default()
+        }
     }
 
     /// The shift of `line` and how its stretched spaces share its free space, where the inner
@@ -410,8 +731,10 @@ impl Layout<'_> {
         &self,
         line: &Line,
         props: &ParaProps,
-        (shift, mark_shrink): (Shift, Length),
+        shift: Shift,
+        ea: EastAsianSteps,
     ) -> (Shift, shift::SpaceShares, Option<shift::Narrowing>) {
+        let shift = ea.apply_space_spread(shift);
         let word_perfect = props.alignment == Some(crate::props::Alignment::Both)
             && decisions::justification(&self.context.quirks, self.settings)
                 == crate::styles::Justification::WordPerfect;
@@ -428,7 +751,7 @@ impl Layout<'_> {
             ),
             None => (shift, None),
         };
-        let shares = shift.space_shares(line, mark_shrink);
+        let shares = shift.space_shares(line, ea.space_share_suppress());
         (shift, shares, narrowing)
     }
 
@@ -494,9 +817,11 @@ impl Layout<'_> {
         size: &height::LineBox,
         after: Length,
         room: Length,
+        slack: Length,
     ) -> bool {
-        let notes = self.notes_height() + room;
-        let fitted = self.fitted_notes(notes);
+        let notice = self.endnote_notice.room;
+        let notes = self.notes_height() + room - slack + notice;
+        let fitted = self.fitted_notes(self.notes_height() + room) + notice;
         let needed = if room > Length::ZERO && fitted == Length::ZERO {
             size.height
         } else {
@@ -518,6 +843,7 @@ impl Layout<'_> {
     ) -> Length {
         let (mut notes, mut room) = self.new_notes(line);
         let mut before = before;
+        let mut slack = Length::ZERO;
         match self.foot((&notes, room), (size, after), index) {
             Foot::Leaves if moves => {
                 before = self.leave_column(before);
@@ -525,12 +851,17 @@ impl Layout<'_> {
             }
             Foot::Splits(with_part, part) if moves => {
                 room = with_part;
+                slack = part.slack;
                 self.keep_part(part);
             }
-            Foot::Stays => self.count_bound_line(),
+            Foot::Stays => {
+                slack = self.note_trailing_slack(&notes);
+                self.count_bound_line();
+            }
             _ => {}
         }
         self.add_notes(notes, room);
+        self.record_note_slack(self.y + size.height, slack);
         before
     }
 
@@ -563,6 +894,10 @@ impl Layout<'_> {
     /// to the exact sum of the heights, a half up, with the part past it as its rest. The
     /// line's twips rest joins the cursor's ([`Self::twips_here`]).
     fn advance_line(&mut self, size: &LineBox) {
+        self.last_line_text_end = self.y + size.text_bottom;
+        if self.endnote.is_some() {
+            self.endnote_notice.has_line = true;
+        }
         let twips = self.twips_here();
         let rest = self.y_rest + size.rest;
         let carry = f_office_units::div_round(rest, REST_PARTS);
@@ -620,23 +955,26 @@ impl Layout<'_> {
         let paginate = self.column.cell.is_none();
         // The empty paragraph that ends a section before a new page stays on its page.
         // So does a page break that starts a paragraph which goes on after the break.
-        let stays =
-            props.flags().section_end || line.starts_with_page_break(place.index, place.last);
+        let stays = place.stays_on_page
+            || props.flags().section_end
+            || line.starts_with_page_break(place.index, place.last);
         // The paragraph's own space before above its first line, which a new column or page
         // leaves out.
         let moves = !self.page_has_no_line() && paginate && !stays;
         let after = self.kept_after(props, place.last);
+        if !paginate && self.fragment.is_some() {
+            // In a row that splits, the last line of a paragraph stays on the page only with
+            // the space after that the paragraph keeps, and its footnotes belong to the part
+            // where the line lands.
+            self.carry_line_with_notes(line, size, after);
+            return (false, self.own_space_before);
+        }
         let before = self.find_page(
             line,
             (size, after),
             (place.index, moves),
             self.own_space_before,
         );
-        if !paginate {
-            // In a row that splits, the last line of a paragraph stays on the page only with
-            // the space after that the paragraph keeps.
-            self.carry_line(self.y + size.height + after);
-        }
         (paginate, before)
     }
 
@@ -743,10 +1081,10 @@ impl Layout<'_> {
         // past it, with the halves of `Device::line_start` (`Self::column_dot`); a line at a
         // drawing's wrap edge can count from that edge's own dot (`Self::line_edge`).
         let (left, from) = self.line_edge(&place, props);
-        let (mark_shrink, gap_extra, end_share) =
-            self.punctuation_steps(line, props, &shift, place.width - line.width());
-        let (shift, shares, narrowing) = self.narrowed_shift(line, props, (shift, mark_shrink));
-        let counted_shares = self.counted_shares(line, &shift, (shares, mark_shrink));
+        let last = aligned_as_last(line, place.last, self.settings, &self.context.quirks);
+        let ea = self.punctuation_steps(line, props, &shift, place.width - line.width(), last);
+        let (shift, shares, narrowing) = self.narrowed_shift(line, props, shift, ea);
+        let counted_shares = self.counted_shares(line, &shift, (shares, ea.mark_shrink));
         let origin = &Origin {
             x: left + self.device.first_line_start(from, own) + shift.offset,
             edge: left,
@@ -758,10 +1096,11 @@ impl Layout<'_> {
             space_extra: shares.per_space,
             space_rest: shares.rest,
             counted_shares,
-            mark_shrink,
+            mark_shrink: ea.mark_shrink,
             mark_sides: self.mark_sides(),
-            end_share,
-            gap_extra,
+            end_share: ea.end_share,
+            auto_space: ea.auto_space,
+            gap_extra: ea.gap_extra,
             narrowing,
             drop: self.shape_drop(line, rule, &size),
             anchor_bottom: self.anchor_bottom(line, rule, &size),
@@ -906,7 +1245,7 @@ fn face_of(piece: &Piece) -> Option<FaceIndex> {
     match piece {
         Piece::Glyph(g) => (g.sizing == LineSizing::ByFace).then_some(g.face),
         Piece::Rule { face, .. } | Piece::CheckBox { face, .. } | Piece::Strut(face) => Some(*face),
-        Piece::Tab(face) | Piece::PositionTab(face, _) => *face,
+        Piece::Tab(face) | Piece::LabelTab(face) | Piece::PositionTab(face, _) => *face,
         Piece::LineBreak(_)
         | Piece::PageBreak
         | Piece::ColumnBreak
@@ -920,6 +1259,7 @@ fn face_of(piece: &Piece) -> Option<FaceIndex> {
         | Piece::Endnote(_)
         | Piece::NoteMarkEnd(_)
         | Piece::EndnoteMarkEnd(_)
+        | Piece::DropDownEnd(_)
         | Piece::Comment(_)
         | Piece::Anchor(_)
         | Piece::Clear => None,

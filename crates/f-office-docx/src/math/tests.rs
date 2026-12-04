@@ -89,11 +89,7 @@ fn warns_of_each_structure_that_it_lays_out_as_a_row_unless_it_draws_nothing_of_
     let hidden = r#"<m:hideTop/><m:hideBot m:val="on"/><m:hideLeft m:val="1"/><m:hideRight/>"#;
     let structure = vec!["math-structure-not-supported"];
     let cases = [
-        // A box that acts as an operator or holds a break warns once for the part.
-        (
-            format!(r#"<m:box><m:boxPr><m:opEmu m:val="on"/></m:boxPr>{x}</m:box>"#),
-            structure.clone(),
-        ),
+        // A box that holds a break warns once for the part.
         (
             format!("<m:box><m:boxPr><m:brk/></m:boxPr>{x}</m:box>"),
             structure.clone(),
@@ -104,7 +100,11 @@ fn warns_of_each_structure_that_it_lays_out_as_a_row_unless_it_draws_nothing_of_
             ),
             structure,
         ),
-        // No warning: border boxes, plain boxes, and all other structures that the walk lays out.
+        // No warning: border boxes, plain/operator-emulator boxes, and all other structures that the walk lays out.
+        (
+            format!(r#"<m:box><m:boxPr><m:opEmu m:val="on"/></m:boxPr>{x}</m:box>"#),
+            vec![],
+        ),
         (format!("<m:borderBox>{x}</m:borderBox>"), vec![]),
         (
             format!(
@@ -1079,22 +1079,45 @@ fn marks_a_radical_around_its_degree_sign_and_element() {
 }
 
 #[test]
-fn leaves_out_a_hidden_or_empty_degree() {
+fn hides_degree_only_when_deg_hide_is_set_and_reserves_placeholder_when_empty() {
     let x = "<m:e><m:r><m:t>x</m:t></m:r></m:e>";
     let three = "<m:deg><m:r><m:t>3</m:t></m:r></m:deg>";
+    let hidden = format!(r#"<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr>{three}{x}</m:rad>"#);
+    let read = runs(&hidden);
+    assert_eq!(
+        radical_marks(&read).first(),
+        Some(&RadicalMark::Start { degree: false }),
+        "{hidden}"
+    );
+    assert!(!text(&read).contains('3'), "{hidden}");
+    assert!(!text(&read).contains('\u{2B1A}'), "{hidden}");
+
     for math in [
-        format!(r#"<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr>{three}{x}</m:rad>"#),
         format!("<m:rad><m:deg/>{x}</m:rad>"),
         format!("<m:rad><m:deg><m:ctrlPr/></m:deg>{x}</m:rad>"),
+        format!("<m:rad><m:deg><m:r><m:t/></m:r></m:deg>{x}</m:rad>"),
+        format!("<m:rad>{x}</m:rad>"),
     ] {
         let read = runs(&math);
         assert_eq!(
             radical_marks(&read).first(),
-            Some(&RadicalMark::Start { degree: false }),
+            Some(&RadicalMark::Start { degree: true }),
             "{math}"
         );
-        assert!(!text(&read).contains('3'), "{math}");
+        let placeholder = read
+            .iter()
+            .find(|r| text(std::slice::from_ref(r)) == "\u{2B1A}")
+            .unwrap_or_else(|| panic!("expected phantom placeholder for {math}"));
+        assert_eq!(placeholder.props.phantom, Some(true), "{math}");
     }
+
+    let empty_elem =
+        runs(r#"<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/><m:e/></m:rad>"#);
+    let elem_placeholder = empty_elem
+        .iter()
+        .find(|r| text(std::slice::from_ref(r)) == "\u{2B1A}")
+        .expect("expected phantom placeholder for empty m:e");
+    assert_eq!(elem_placeholder.props.phantom, Some(true));
 }
 
 #[test]
@@ -1991,7 +2014,7 @@ fn wrappers_around_fractions_carry_outer_thin_spaces() {
     ));
     assert_eq!(
         text(&rad),
-        "\u{1D44E}??\u{221A}??\u{1D44F}?\u{1D450}??\u{2009}\u{1D451}"
+        "\u{1D44E}?\u{2B1A}?\u{221A}??\u{1D44F}?\u{1D450}??\u{2009}\u{1D451}"
     );
 }
 
@@ -2022,6 +2045,21 @@ fn group_chr_defaults_and_baseline_operator_spacing() {
         .find(|r| r.content.contains(&Content::Text("\u{1D453}".into())))
         .unwrap();
     assert_eq!(f_run.props.math_script.unwrap().style(), MathStyle::Script);
+
+    let top_default = runs(
+        r#"<m:groupChr><m:groupChrPr><m:pos m:val="top"/></m:groupChrPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:groupChr>"#,
+    );
+    assert_eq!(text(&top_default), "?\u{1D465}?\u{23DE}?");
+
+    let top_explicit_under = runs(
+        r#"<m:groupChr><m:groupChrPr><m:chr m:val="⏟"/><m:pos m:val="top"/><m:vertJc m:val="top"/></m:groupChrPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:groupChr>"#,
+    );
+    assert_eq!(text(&top_explicit_under), "?\u{1D465}?\u{23DE}?");
+
+    let top_overbrace = runs(
+        r#"<m:groupChr><m:groupChrPr><m:pos m:val="top"/><m:vertJc m:val="bot"/></m:groupChrPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:groupChr>"#,
+    );
+    assert_eq!(text(&top_overbrace), "?\u{1D465}?\u{23DE}?");
 }
 
 #[test]
@@ -2149,5 +2187,103 @@ fn top_level_structures_take_the_equations_first_child_size() {
             r#"{ssup}<m:r><w:rPr><w:sz w:val="22"/></w:rPr><m:t>=C</m:t></m:r>"#
         )),
         None
+    );
+}
+
+#[test]
+fn spaces_operator_emulator_and_differential_math_boxes() {
+    let op_box = |inner: &str| {
+        format!(
+            r#"<m:box><m:boxPr><m:opEmu m:val="1"/></m:boxPr><m:e><m:r><m:t>{inner}</m:t></m:r></m:e></m:box>"#
+        )
+    };
+    let diff_box = |inner: &str| {
+        format!(
+            r#"<m:box><m:boxPr><m:diff m:val="1"/></m:boxPr><m:e><m:r><m:t>{inner}</m:t></m:r></m:e></m:box>"#
+        )
+    };
+    // Operator emulator between operands gets 4/18 em before and after, no space between `==`.
+    assert_eq!(
+        text(&runs(&format!(
+            "<m:r><m:t>a</m:t></m:r>{}<m:r><m:t>b</m:t></m:r>",
+            op_box("==")
+        ))),
+        "\u{1D44E}\u{a0}==?\u{a0}\u{1D44F}"
+    );
+    // Operator emulator with letters still gets binary spacing and makes a following `+` unary.
+    assert_eq!(
+        text(&runs(&format!(
+            "<m:r><m:t>a</m:t></m:r>{}<m:r><m:t>+b</m:t></m:r>",
+            op_box("op")
+        ))),
+        "\u{1D44E}\u{a0}\u{1D45C}\u{1D45D}?\u{a0}+\u{1D44F}"
+    );
+    // Operator emulator after a binary operator drops the space between them.
+    assert_eq!(
+        text(&runs(&format!(
+            "<m:r><m:t>a+</m:t></m:r>{}<m:r><m:t>b</m:t></m:r>",
+            op_box("==")
+        ))),
+        "\u{1D44E}\u{a0}+==?\u{a0}\u{1D44F}"
+    );
+    // Script style omits outer operator-emulator spaces.
+    assert_eq!(
+        text(&runs(&format!(
+            "<m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>a</m:t></m:r>{}<m:r><m:t>b</m:t></m:r></m:sup></m:sSup>",
+            op_box("==")
+        ))),
+        "\u{1D465}\u{1D44E}==?\u{1D44F}"
+    );
+    // Differential box after an operand takes a leading thin space; standalone takes none.
+    assert_eq!(
+        text(&runs(&format!("<m:r><m:t>a</m:t></m:r>{}", diff_box("dx")))),
+        "\u{1D44E}\u{2009}\u{1D451}\u{1D465}"
+    );
+    assert_eq!(text(&runs(&diff_box("dx"))), "\u{1D451}\u{1D465}");
+    // Plain box with `==` omits internal space between consecutive relations.
+    assert_eq!(
+        text(&runs(
+            "<m:r><m:t>a</m:t></m:r><m:box><m:e><m:r><m:t>==</m:t></m:r></m:e></m:box><m:r><m:t>b</m:t></m:r>"
+        )),
+        "\u{1D44E}==\u{1D44F}"
+    );
+}
+
+#[test]
+fn trims_operator_emulator_inner_and_boundary_spaces() {
+    let op_box = |inner: &str| {
+        format!(
+            r#"<m:box><m:boxPr><m:opEmu m:val="1"/></m:boxPr><m:e><m:r><m:t>{inner}</m:t></m:r></m:e></m:box>"#
+        )
+    };
+    // Operator emulator drops its trailing space before a relation, punctuation mark, or closing fence.
+    assert_eq!(
+        text(&runs(&format!(
+            "<m:r><m:t>a</m:t></m:r>{}<m:r><m:t>=b</m:t></m:r>",
+            op_box("==")
+        ))),
+        "\u{1D44E}\u{a0}==?=\u{200A}\u{E0A0}\u{1D44F}"
+    );
+    assert_eq!(
+        text(&runs(&format!(
+            "<m:r><m:t>a</m:t></m:r>{}<m:r><m:t>,b</m:t></m:r>",
+            op_box("==")
+        ))),
+        "\u{1D44E}\u{a0}==?,\u{2009}\u{1D44F}"
+    );
+    assert_eq!(
+        text(&runs(&format!(
+            "<m:r><m:t>(a</m:t></m:r>{}<m:r><m:t>)</m:t></m:r>",
+            op_box("==")
+        ))),
+        "(\u{1D44E}\u{a0}==?)"
+    );
+    // Trailing operator spacing inside the box is stripped before the box's own outer space.
+    assert_eq!(
+        text(&runs(&format!(
+            "<m:r><m:t>a</m:t></m:r>{}<m:r><m:t>b</m:t></m:r>",
+            op_box("a=")
+        ))),
+        "\u{1D44E}\u{a0}\u{1D44E}\u{a0}\u{200A}=?\u{a0}\u{1D44F}"
     );
 }

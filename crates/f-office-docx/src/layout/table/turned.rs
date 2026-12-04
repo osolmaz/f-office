@@ -82,8 +82,8 @@ impl Layout<'_> {
         let outer_start = std::mem::replace(&mut self.cell_start, crate::layout::CellStart::Top);
         let outer_squares = std::mem::take(&mut self.squares);
         let outer_bands = std::mem::take(&mut self.bands);
-        // A cell that hides its end-of-cell mark leaves out an empty last paragraph.
-        self.blocks(slot.cell.shown_blocks());
+        // A cell that hides its end-of-cell mark leaves out an empty unnumbered last paragraph.
+        self.blocks(self.cell_shown_blocks(slot.cell));
         self.squares = outer_squares;
         self.bands = outer_bands;
         self.cell_floor = outer_floor;

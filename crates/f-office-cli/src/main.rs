@@ -7,8 +7,9 @@ fn main() -> ExitCode {
     let code = f_office_cli::run(
         std::env::args_os(),
         &environment,
-        &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        // Not locked: `foffice mcp` writes its messages to stdout from another thread.
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
     );
     ExitCode::from(code)
 }

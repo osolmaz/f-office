@@ -44,6 +44,37 @@ pub fn universal_measure(value: &str, per_inch: i64) -> Option<i64> {
     .ok()
 }
 
+/// Why a text is not a length (`Length`'s `FromStr`): it is no universal measure, or its length
+/// lies beyond `Length::FILE_LIMIT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotALength(String);
+
+impl std::fmt::Display for NotALength {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let units: Vec<&str> = UNITS.iter().map(|(unit, _, _)| *unit).collect();
+        write!(
+            f,
+            "`{}` is not a length: write a number and one of the units {}, such as 2.5cm or 1in",
+            self.0,
+            units.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for NotALength {}
+
+/// The universal measure `text` in the unit of which `per_inch` make one inch, within `limit` of
+/// zero.
+///
+/// # Errors
+///
+/// When `text` is no universal measure, or its length lies beyond `limit`.
+pub(crate) fn within(text: &str, per_inch: i64, limit: i64) -> Result<i64, NotALength> {
+    universal_measure(text, per_inch)
+        .filter(|value| value.unsigned_abs() <= limit.unsigned_abs())
+        .ok_or_else(|| NotALength(text.to_owned()))
+}
+
 /// Reads a decimal number such as `11905.51` or `-6.8` in thousandths, and drops the digits of
 /// the fraction after the third: `1.23456` is 1,234. The number may have a sign and may leave
 /// out the fraction; `None` when it has another character or does not fit in an `i64`.

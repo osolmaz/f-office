@@ -463,33 +463,15 @@ impl Device {
     }
 
     /// How far the device draws the last visible glyph of a filled justified line from its
-    /// steps' place, by the place `space` that the steps give the space after it, whose exact
-    /// place `x` is the line's right edge: one dot left when `space` lies more than one dot
-    /// past the nearest dot of `x`, the lower dot at an exact half, and one dot right when it
-    /// lies more than one dot short of it (`AlignedEnds::OnDots`).
+    /// steps' place, by the place `space` that the steps give the space after it and the line's
+    /// right edge `end`, which lies past `edge`, the dot that the line counts its start from:
+    /// one dot left when `space` lies more than one dot past the dot of `end`, and one dot right
+    /// when it lies more than one dot short of it (`AlignedEnds::OnDots`,
+    /// `SpacedLastGlyph::EdgeLimit`). The right edge takes its dot as a line's start does, by
+    /// its length from `edge` ([`Self::line_start`]): its nearest dot, and at an exact half the
+    /// dot that the quirk `LineStartHalves` gives.
     #[must_use]
-    pub fn justified_end_move(self, space: Length, x: Length) -> Length {
-        let past = space - self.snap_half_down(x);
-        let dot = self.dots(1);
-        if past > dot {
-            -dot
-        } else if past < -dot {
-            dot
-        } else {
-            Length::ZERO
-        }
-    }
-
-    /// How far the device draws the last visible glyph of a filled justified line from its
-    /// place when a segment of its steps starts at that glyph, by the place `space` that the
-    /// steps give the space after it and the line's right edge `end`, which lies past `edge`,
-    /// the dot that the line counts its start from: one dot left when `space` lies more than
-    /// one dot past the dot of `end`, and one dot right when it lies more than one dot short of
-    /// it (`AlignedEnds::OnDots`). The right edge takes its dot as a line's
-    /// start does, by its length from `edge` ([`Self::line_start`]): its nearest dot, and at an
-    /// exact half the dot that the quirk `LineStartHalves` gives.
-    #[must_use]
-    pub fn restarted_end_move(self, space: Length, end: Length, edge: Length) -> Length {
+    pub fn justified_end_move(self, space: Length, end: Length, edge: Length) -> Length {
         let past = space - edge - self.snap(self.line_start(end - edge));
         let dot = self.dots(1);
         if past > dot {
@@ -499,22 +481,6 @@ impl Device {
         } else {
             Length::ZERO
         }
-    }
-
-    /// How far the device draws the last visible glyph of a filled justified line that
-    /// stretched spaces come right before, whose place with the edge check's move lies `past`
-    /// right of its exact place: left by whole dots until it lies `limit` or less right of that
-    /// place, and never right (`SpacedLastGlyph::EdgeLimit`). Zero under the other variant.
-    #[must_use]
-    pub fn spaced_end_move(self, past: Length, limit: Length) -> Length {
-        let over = past - limit;
-        // quirk: SpacedLastGlyph::EdgeLimit (src/quirks.rs)
-        if self.quirks.spaced_last_glyph != crate::quirks::SpacedLastGlyph::EdgeLimit
-            || over <= Length::ZERO
-        {
-            return Length::ZERO;
-        }
-        -self.dots(self.count(over, Rounding::Up))
     }
 
     /// The same device, whose glyphs step as `advances` says.
@@ -737,15 +703,17 @@ impl Device {
         })
     }
 
-    /// The factor in millionths by which the device narrows or widens each glyph of a run of
-    /// drawn size `size` and character scale `percent` in a face of `metrics`, as
-    /// [`Self::glyph_turn`] says, or `None` for glyphs at their normal width.
-    fn glyph_scale(
+    /// The rational horizontal scale factor `(N, A)` (`floor(A * w / 100)` over `A`, where `A` is
+    /// the face's average width at the drawn size `size` in whole dots) with which the device
+    /// narrows or widens each glyph of a scaled run (`ScaledGlyphs::AverageWidthDots`), or `None`
+    /// for glyphs at their normal width.
+    #[must_use]
+    pub(crate) fn glyph_scale_ratio(
         self,
         size: Length,
         metrics: &crate::FaceMetrics,
         percent: Option<i64>,
-    ) -> Option<i32> {
+    ) -> Option<(i64, i64)> {
         let percent = percent.filter(|p| *p > 0 && *p != PERCENT)?;
         match self.quirks.scaled_glyphs {
             crate::quirks::ScaledGlyphs::Upright => None,
@@ -754,11 +722,24 @@ impl Device {
                 let em = i64::from(metrics.units_per_em);
                 let average = div_round(i64::from(metrics.average_width) * dots, em);
                 let count = (average * percent).div_euclid(PERCENT);
-                let whole = i64::from(f_office_paint::Turn::SCALE);
-                (average > 0 && count > 0 && count != average).then_some(())?;
-                i32::try_from(div_round(count * whole, average)).ok()
+                (average > 0 && count > 0 && count != average).then_some((count, average))
             }
         }
+    }
+
+    /// The factor in millionths by which the device narrows or widens each glyph of a run of
+    /// drawn size `size` and character scale `percent` in a face of `metrics`, as
+    /// [`Self::glyph_turn`] says, or `None` for glyphs at their normal width.
+    #[must_use]
+    pub fn glyph_scale(
+        self,
+        size: Length,
+        metrics: &crate::FaceMetrics,
+        percent: Option<i64>,
+    ) -> Option<i32> {
+        let (count, average) = self.glyph_scale_ratio(size, metrics, percent)?;
+        let whole = i64::from(f_office_paint::Turn::SCALE);
+        i32::try_from(div_round(count * whole, average)).ok()
     }
 
     /// The factor, as a numerator and a denominator, by which the edge check of
@@ -1292,6 +1273,9 @@ pub struct TextObject {
     glyphs: Vec<(Length, i64)>,
     /// The size at which the writer draws the object.
     size: Length,
+    /// Horizontal scale factor `(N, A)` of the text matrix (`Tm`), when the writer draws
+    /// scaled glyphs (`Device::glyph_scale_ratio`), or `None` for normal width.
+    x_scale: Option<(i64, i64)>,
     /// The writer's offset of the object's start, and the width of the page on which it
     /// lies.
     start: (f_office_paint::Offset, Length),
@@ -1402,6 +1386,12 @@ impl TextObject {
         self.per_glyph = true;
     }
 
+    /// Records the text matrix's horizontal scale ratio `(N, A)` (`Device::glyph_scale_ratio`)
+    /// for the current text object; reset when [`Self::draw`] finishes the object.
+    pub(crate) fn set_x_scale(&mut self, x_scale: Option<(i64, i64)>) {
+        self.x_scale = x_scale;
+    }
+
     /// Whether the object holds no glyph.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -1424,6 +1414,7 @@ impl TextObject {
             .map(|exact| Length::from_units(div_round(exact, THOUSANDTHS)))
             .collect();
         self.per_glyph = false;
+        self.x_scale = None;
         drawn
     }
 
@@ -1446,7 +1437,15 @@ impl TextObject {
     /// Where the writer draws each of `glyphs`, given by their places in half-EMUs and their
     /// widths in whole thousandths of an em, in thousandths of a half-EMU.
     fn writer_places(&self, glyphs: &[(i64, i64)]) -> Vec<i64> {
-        let size = self.size.units();
+        let ratio = self.x_scale.filter(|&(n, a)| n > 0 && a > 0);
+        let size = match ratio {
+            Some((n, a)) => i64::try_from(f_office_units::div_round_i128(
+                i128::from(self.size.units()) * i128::from(n),
+                i128::from(a),
+            ))
+            .unwrap_or(self.size.units()),
+            None => self.size.units(),
+        };
         let Some(&(first, _)) = glyphs.first() else {
             return Vec::new();
         };
@@ -1472,10 +1471,15 @@ impl TextObject {
             })
             .collect();
         // The writer decides with `spacing` and draws with `written`.
-        let (spacing, written) = written_spacing(self.written, self.spacing, &excesses);
+        let (spacing, written) = written_spacing(self.written, self.spacing, &excesses, ratio);
         // quirk: WriterAdjustments (src/quirks.rs)
         if self.adjustments == crate::quirks::WriterAdjustments::TwoSums {
-            return two_sum_places(start, glyphs, size, (spacing, written));
+            return two_sum_places(
+                start,
+                glyphs,
+                (self.size.units(), size, ratio),
+                (spacing, written),
+            );
         }
         let mut drawn = vec![start];
         let mut at = start;
@@ -1579,7 +1583,24 @@ fn written_spacing(
     written: crate::quirks::WrittenSpacing,
     rule: crate::quirks::WriterSpacing,
     excesses: &[i64],
+    x_scale: Option<(i64, i64)>,
 ) -> (i64, i64) {
+    let print_scaled = |spacing: i64| match x_scale {
+        Some((n, a)) if n > 0 && a > 0 => {
+            let unscaled = i64::try_from(div_round_i128(
+                i128::from(spacing) * i128::from(a),
+                i128::from(n),
+            ))
+            .unwrap_or(spacing);
+            let printed = printed_points(unscaled);
+            i64::try_from(div_round_i128(
+                i128::from(printed) * i128::from(n),
+                i128::from(a),
+            ))
+            .unwrap_or(printed)
+        }
+        _ => printed_points(spacing),
+    };
     // quirk: WrittenSpacing (src/quirks.rs)
     match (written, rule) {
         (crate::quirks::WrittenSpacing::AsCounted, _) => {
@@ -1588,14 +1609,14 @@ fn written_spacing(
         }
         (crate::quirks::WrittenSpacing::PrintedDigits, crate::quirks::WriterSpacing::FirstStep) => {
             let spacing = first_excess(excesses).unwrap_or(0);
-            (spacing, printed_points(spacing))
+            (spacing, print_scaled(spacing))
         }
         (
             crate::quirks::WrittenSpacing::PrintedDigits,
             crate::quirks::WriterSpacing::SharedStep,
         ) => {
             let spacing = character_spacing(rule, excesses);
-            (spacing, printed_points(spacing))
+            (spacing, print_scaled(spacing))
         }
     }
 }
@@ -1698,7 +1719,7 @@ impl WriterCount {
 fn two_sum_places(
     start: i64,
     glyphs: &[(i64, i64)],
-    size: i64,
+    (raw_size, size, x_scale): (i64, i64, Option<(i64, i64)>),
     (spacing, written): (i64, i64),
 ) -> Vec<i64> {
     let mut drawn = vec![start];
@@ -1708,7 +1729,11 @@ fn two_sum_places(
         let [(place, width), (next, _)] = pair else {
             continue;
         };
-        let adjustment = count.step(width * size + spacing, next - place, size);
+        let adjustment = count.step_scaled(
+            width * size + spacing,
+            next - place,
+            (raw_size, size, x_scale),
+        );
         at += (width - adjustment) * size + written;
         drawn.push(at);
     }
@@ -1729,18 +1754,40 @@ struct TwoSums {
 
 impl TwoSums {
     /// Adds a step whose width and spacing draw `drawn` thousandths of a half-EMU and whose
-    /// glyphs lie `step` half-EMUs apart on the device, at the drawn size `size` in half-EMUs,
-    /// and gives the adjustment that the writer writes after it in thousandths of the em, 0
-    /// when it carries.
+    /// glyphs lie `step` half-EMUs apart on the device, at the unscaled drawn size `size` in
+    /// half-EMUs, and gives the adjustment that the writer writes after it in thousandths of
+    /// the em, 0 when it carries.
+    #[cfg(test)]
     fn step(&mut self, drawn: i64, step: i64, size: i64) -> i64 {
+        self.step_scaled(drawn, step, (size, size, None))
+    }
+
+    /// Adds a step whose width and spacing draw `drawn` thousandths of a half-EMU and whose
+    /// glyphs lie `step` half-EMUs apart on the device, at the drawn size `raw_size` (and scaled
+    /// size `size`, under optional horizontal scale ratio `x_scale`) in half-EMUs, and gives the
+    /// adjustment that the writer writes after it in thousandths of the em, 0 when it carries.
+    fn step_scaled(
+        &mut self,
+        drawn: i64,
+        step: i64,
+        (raw_size, size, x_scale): (i64, i64, Option<(i64, i64)>),
+    ) -> i64 {
         let em = i128::from(THOUSANDTHS) * i128::from(size);
         self.widths = self.widths.plus(Binary32::nearest(drawn.into(), em));
         let inch = Length::UNITS_PER_INCH;
         let in_points =
             |length: i64| Binary32::nearest(length.into(), inch.into()).times(POINTS_PER_INCH);
         // The drawn size is a device length too, its whole dots taken through inches and
-        // points as a step is, not the size in points.
-        self.places = self.places.plus(in_points(step).over(in_points(size)));
+        // points as a step is, not the size in points. When a horizontal scale `N / A` is
+        // active, divide the step by the unscaled em and then by `N / A` in binary32 so that
+        // intermediate rounding to half-EMUs does not shift borderline adjustments.
+        let step_ems = match x_scale {
+            Some((n, a)) => in_points(step)
+                .over(in_points(raw_size))
+                .over(Binary32::nearest(n.into(), a.into())),
+            None => in_points(step).over(in_points(raw_size)),
+        };
+        self.places = self.places.plus(step_ems);
         let count = self.widths.minus(self.places);
         let dead = Binary32::nearest(params::WRITER_DEAD_ZONE.into(), THOUSANDTHS.into());
         if !count.reaches(dead) {
@@ -2036,26 +2083,31 @@ mod tests {
     use f_office_units::{Length, div_round};
 
     /// The last visible glyph of a justified line moves one dot when its trailing space lies
-    /// more than one dot from the dot of the line's right edge, counted from the lower dot at
-    /// an exact half.
+    /// more than one dot from the dot of the line's right edge, snapped as a line start from
+    /// the column's edge (`LineStartHalves`).
     #[test]
     fn moves_a_justified_lines_last_glyph_by_its_trailing_space_and_the_right_edges_dot() {
         let device = Device::per_inch(600).unwrap();
         let dot = device.dots(1);
         let u = Length::from_units;
-        let moves = |space: i64, right: Length| device.justified_end_move(dot * space, right);
-        // A right edge 0.4 dots past dot 100 has dot 100.
+        let moves =
+            |space: i64, right: Length| device.justified_end_move(dot * space, right, Length::ZERO);
+        // A right edge 0.4 dots past dot 100 has dot 100; on a plain device
+        // (`LineStartHalves::HalfUp`), an exact half dot snaps to dot 101.
         let right = dot * 100 + u(dot.units() * 2 / 5);
-        assert_eq!(moves(101, right), Length::ZERO);
-        assert_eq!(moves(102, right), -dot);
-        assert_eq!(moves(99, right), Length::ZERO);
-        assert_eq!(moves(98, right), dot);
-        // A right edge exactly half a dot past dot 100 counts from dot 100, where the nearest
-        // dot a half up, 101, would keep the glyph at 102 and move it at 99.
         let half = dot * 100 + u(dot.units() / 2);
-        assert_eq!(moves(102, half), -dot);
-        assert_eq!(moves(99, half), Length::ZERO);
-        assert_eq!(moves(98, half), dot);
+        for (space, edge, expected) in [
+            (101, right, Length::ZERO),
+            (102, right, -dot),
+            (99, right, Length::ZERO),
+            (98, right, dot),
+            (103, half, -dot),
+            (102, half, Length::ZERO),
+            (100, half, Length::ZERO),
+            (99, half, dot),
+        ] {
+            assert_eq!(moves(space, edge), expected);
+        }
     }
 
     /// Adds a glyph to `object` whose place, advance and sizes are given in half-EMUs, through
@@ -2527,14 +2579,14 @@ mod tests {
             assert_eq!((end - edge).units() % dot.units(), dot.units() / 2);
             let space = device.snap(end) + dot;
             let expected = if moves { -dot } else { Length::ZERO };
-            assert_eq!(device.restarted_end_move(space, end, edge), expected);
-            assert_eq!(plain.restarted_end_move(space, end, edge), Length::ZERO);
+            assert_eq!(device.justified_end_move(space, end, edge), expected);
+            assert_eq!(plain.justified_end_move(space, end, edge), Length::ZERO);
         }
         // An edge off a half dot takes its nearest dot on either device.
         let end = edge + twips(7_195);
         let space = device.snap(end) + dot * 2;
-        assert_eq!(device.restarted_end_move(space, end, edge), -dot);
-        assert_eq!(plain.restarted_end_move(space, end, edge), -dot);
+        assert_eq!(device.justified_end_move(space, end, edge), -dot);
+        assert_eq!(plain.justified_end_move(space, end, edge), -dot);
     }
 
     #[test]
@@ -4096,5 +4148,76 @@ mod tests {
             EdgeSteps::inline_object_step(&other, Length::from_emus(156_210).unwrap()),
             None
         );
+    }
+
+    #[test]
+    fn scaled_text_object_applies_x_scale_to_em_and_resets_after_draw() {
+        let device = Device::per_inch_with(600, |p| {
+            p.with_variant(crate::quirks::WriterAdjustments::TwoSums)
+                .with_variant(crate::quirks::WriterSpacing::FirstStep)
+        });
+        let drawn = Length::from_units(329_184); // 12.96 pt
+        let first = device.dots(600); // 72.00 pt
+        let step1 = device.dots(63); // 7.56 pt (close to 556/1000 * 12.96 * 1.046512 = 7.541 pt)
+        let step2 = device.dots(53); // 6.36 pt (far from 444/1000 * scaled_em = 6.022 pt -> Tc = 0)
+        let mut obj = super::TextObject::of(&device);
+        obj.set_x_scale(Some((45, 43)));
+        obj.push_at(first, step1, (drawn, drawn), Some(556));
+        obj.push_at(first + step1, step2, (drawn, drawn), Some(444));
+        obj.push_at(first + step1 + step2, step2, (drawn, drawn), Some(444));
+        let scaled = obj.draw();
+        // Within dead zone at scaled em -> no TJ adjustment on step 1, advances by 556/1000 * scaled_em.
+        let expected_em = f_office_units::div_round(drawn.units() * 45, 43);
+        let expected_step = f_office_units::div_round(556 * expected_em, 1_000);
+        assert_eq!(scaled[1] - scaled[0], Length::from_units(expected_step));
+
+        // After draw(), x_scale resets to None (1.0x).
+        let step_u1 = device.dots(60); // 7.20 pt (close to 556/1000 * 12.96 = 7.206 pt)
+        let step_u2 = device.dots(50); // 6.00 pt (far from 444/1000 * 12.96 = 5.754 pt -> Tc = 0)
+        obj.push_at(first, step_u1, (drawn, drawn), Some(556));
+        obj.push_at(first + step_u1, step_u2, (drawn, drawn), Some(444));
+        obj.push_at(
+            first + step_u1 + step_u2,
+            step_u2,
+            (drawn, drawn),
+            Some(444),
+        );
+        let unscaled = obj.draw();
+        let unscaled_step = f_office_units::div_round(556 * drawn.units(), 1_000);
+        assert_eq!(unscaled[1] - unscaled[0], Length::from_units(unscaled_step));
+    }
+
+    #[test]
+    fn scaled_text_object_keeps_exact_ratio_in_two_sums_and_unscaled_printed_tc() {
+        // At 9 pt (75 dots) with N/A = 16/33 and width 556, a 21-dot step has exact binary32
+        // count -21.49999 -> -20 thousandths (whereas rounding 16/33 to 484,848 millionths gives -21).
+        let dot = 3_048_i64;
+        let raw_size = 75 * dot;
+        let scaled_size = f_office_units::div_round(raw_size * 16, 33);
+        let mut count = super::TwoSums::default();
+        assert_eq!(
+            count.step_scaled(
+                556 * scaled_size,
+                21 * dot,
+                (raw_size, scaled_size, Some((16, 33)))
+            ),
+            -20
+        );
+
+        // Under WrittenSpacing::PrintedDigits with x_scale = 34/33, a shared excess of
+        // 1.05 * (34/33) pt prints as 1.05 pt in unscaled text space (not 1.08 pt in scaled
+        // space), preserving 1.05 * 34/33 pt per glyph.
+        let excess = f_office_units::div_round_i128(
+            i128::from(Length::UNITS_PER_POINT * 1_000) * 105 * 34,
+            100 * 33,
+        );
+        let excess = i64::try_from(excess).unwrap();
+        let (_, written) = super::written_spacing(
+            crate::quirks::WrittenSpacing::PrintedDigits,
+            crate::quirks::WriterSpacing::SharedStep,
+            &[excess; 15],
+            Some((34, 33)),
+        );
+        assert!((written - excess).abs() <= 1);
     }
 }

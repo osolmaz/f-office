@@ -34,7 +34,6 @@ impl Layout<'_> {
         let (outer_left, outer_width) = (outer.left, outer.width);
         let start = probe.lines.iter().copied().min().unwrap_or(outer_left);
         let total = probe.lines.iter().copied().max().unwrap_or(start) - start;
-        let page_height = self.section.height;
         let (left, width) = self.floating_table_frame(place.horizontal, &outer);
         // A nested table takes the edge rule of mode 15 in every mode, also when it floats.
         let edge_rules = rules.for_table(outer.cell.is_some());
@@ -71,12 +70,12 @@ impl Layout<'_> {
         // A floating table in a cell of a row that splits stays in one part of the row: its
         // cells start side by side, so their lines do not tell where a page is full.
         let held = self.hold_parts();
-        let previous = self.previous.clone();
+        let previous = self.previous.take();
+        if let Some(prev) = &previous {
+            self.advance_space(prev.after);
+        }
         if no_side_room {
             self.after_break = false;
-            if let Some(prev) = self.previous.take() {
-                self.y += prev.after;
-            }
             self.place_column_top();
         }
         let flow = self.y;
@@ -84,23 +83,24 @@ impl Layout<'_> {
         let top = self.resolve_floating_table_top(
             &mut shape,
             place,
-            (flow, page_height, outer.cell.is_some()),
+            (flow, outer.cell.is_some()),
             (outer_left, x, start),
             (x - before, x + total + after),
             (no_side_room, pinned_top),
         );
-        // The text after a narrow table keeps the space after the paragraph before it, which the
-        // table's own paragraphs do not replace; a full-width table consumes that space above it.
+        // Any floating table consumes the space after the paragraph before it into the flow so
+        // the following paragraph keeps its own space before and does not collapse spacing or
+        // contextual spacing across the table.
         let table_prev = previous
             .as_ref()
             .map_or_else(|| self.cell_prev_style.clone(), |p| p.style.clone());
         let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
-        let start_page = self.output.pages.len();
-        let start_bottom = self.body_bottom_of(start_page);
-        let (end_top, bottom, broke) =
-            self.placed_rows(&mut shape, (top, flow), outer, place.vertical);
+        let (start_page, end_top, bottom, broke, start_part_bottom) =
+            self.placed_rows(&mut shape, (top, flow), outer, place);
+        let start_bottom = start_part_bottom.unwrap_or_else(|| self.body_bottom_of(start_page));
         self.table_prev_style = outer_table_prev;
-        self.previous = if no_side_room { None } else { previous };
+        self.previous = None;
+        self.cell_start = crate::layout::CellStart::after_table(self.column.cell.is_some());
         // In a table cell, the cell's content reaches down to the table's bottom.
         self.cell_floor = self.cell_floor.map(|floor| floor.lowered(bottom, true));
         self.finish_floating_table_wrap(
@@ -119,7 +119,7 @@ impl Layout<'_> {
         &mut self,
         shape: &mut Shape,
         place: TablePlacement,
-        (flow, page_h, in_cell): (Length, Length, bool),
+        (flow, in_cell): (Length, bool),
         (outer_left, x, start): (Length, Length, Length),
         span: (Length, Length),
         (no_side_room, pinned_top): (bool, Option<Length>),
@@ -127,15 +127,13 @@ impl Layout<'_> {
         if let Some(y) = pinned_top {
             return y;
         }
-        let section = self.section;
+        let (page_h, margin_top, margin_bottom) = self.vertical_page_margins();
         let (anchor, room) = match place.vertical {
             Anchor::Page => (Length::ZERO, page_h),
-            Anchor::Margin => (section.top, page_h - section.top - section.bottom),
-            // The text anchor lies below the space after the paragraph before the table.
-            Anchor::Text => {
-                let after = self.previous.as_ref().map_or(Length::ZERO, |p| p.after);
-                (flow + after, Length::ZERO)
-            }
+            Anchor::Margin => (margin_top, page_h - margin_top - margin_bottom),
+            // The text anchor lies below the space after the paragraph before the table, which
+            // has already been advanced into `flow`.
+            Anchor::Text => (flow, Length::ZERO),
         };
         let mut raw = self.floating_table_top(shape, place, (anchor, room), (outer_left, x, start));
         if in_cell
@@ -392,45 +390,80 @@ impl Layout<'_> {
     }
 
     /// Lays out the rows of a floating table from `top` down, and goes back to `flow`, the
-    /// place of the text, in the column `outer`. Returns the top and the bottom of the table's
-    /// part in the column where it ends. On a target where a floating table breaks across
-    /// pages, one of the body breaks at the body's end, and its rest starts at the top of the
-    /// next column or page; the paragraphs after it then go on in the column of its last part,
-    /// from the top of that column, around its part there.
+    /// place of the text, in the column `outer`. Returns the starting page, the top and bottom of
+    /// the table's part in the column where it ends, and whether the table split across columns or
+    /// pages. On a target where a floating table breaks across pages, one of the body breaks at
+    /// the body's end, and its rest starts at the top of the next column or page; when row 0 of a
+    /// text-anchored table with a positive `tblpY` moves whole onto the next column or page, it
+    /// keeps that offset below the new column top and following text resumes at the new column top
+    /// so it can flow into the room above the table.
     fn placed_rows(
         &mut self,
         shape: &mut Shape,
         (top, flow): (Length, Length),
         outer: Column,
-        vertical: Anchor,
-    ) -> (Length, Length, bool) {
+        place: TablePlacement,
+    ) -> (usize, Length, Length, bool, Option<Length>) {
         let breaks = decisions::floating_breaks(&self.context.quirks, || {
             self.story.is_none() && outer.cell.is_none()
         })
         .unwrap_or(false);
-        let by_bottom =
-            vertical == Anchor::Text || self.settings.mode_rules.fits_floating_rows_by_bottom();
+        let by_bottom = place.vertical == Anchor::Text
+            || self.settings.mode_rules.fits_floating_rows_by_bottom();
         let paging = match (breaks, by_bottom) {
             (false, _) => Paging::Whole,
             (true, true) => Paging::ByBottom,
             (true, false) => Paging::ByTop,
         };
+        let overflow_offset = (place.vertical == Anchor::Text && place.y_align.is_none())
+            .then_some(place.y)
+            .filter(|&y| y > Length::ZERO)
+            .unwrap_or(Length::ZERO);
+        let start_flow_shift = if breaks && !by_bottom && place.vertical != Anchor::Text {
+            (flow - top).max(Length::ZERO)
+        } else {
+            Length::ZERO
+        };
         let area = (self.output.pages.len(), self.column_index);
         self.move_to(top);
-        self.rows(shape, (paging, None));
+        let outcome = self.rows_with_overflow_offset(
+            shape,
+            (paging, None),
+            overflow_offset,
+            start_flow_shift,
+        );
         let bottom = self.y;
         self.column = outer;
-        if (self.output.pages.len(), self.column_index) == area {
-            self.move_to(flow);
-            return (top, bottom, false);
-        }
-        if let Some(&(left, width)) = self.columns.get(self.column_index) {
+        let (start_area, start_top, start_flow) = match outcome.moved_whole {
+            Some((new_area, new_top)) => (new_area, new_top, self.column_top),
+            None => (area, top, flow),
+        };
+        let current = (self.output.pages.len(), self.column_index);
+        if current != area
+            && let Some(&(left, width)) = self.columns.get(self.column_index)
+        {
             self.column.left = left;
             self.column.origin = left;
             self.column.width = width;
         }
+        if current == start_area {
+            self.move_to(start_flow);
+            return (
+                start_area.0,
+                start_top,
+                bottom,
+                false,
+                outcome.start_part_bottom,
+            );
+        }
         self.move_to(self.column_top);
-        (self.column_top, bottom, true)
+        (
+            start_area.0,
+            self.column_top,
+            bottom,
+            true,
+            outcome.start_part_bottom,
+        )
     }
 
     /// Horizontal visual left grid edge of a floating table placed by `place` in `(left, width)`.

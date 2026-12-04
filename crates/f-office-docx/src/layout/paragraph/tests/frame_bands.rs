@@ -2,7 +2,7 @@
 
 use f_office_units::Length;
 
-use crate::layout::testing::{on_base, p, pass_with};
+use crate::layout::testing::{find, on_base, p, pass_with};
 use crate::numbering::Numbering;
 
 /// The tops of the lines of a paragraph "a" with `lead_after` twips after it, of a frame at the
@@ -63,4 +63,35 @@ fn moves_the_last_line_before_a_frame_with_its_space_after_before_mode_15() {
     let newer = lines(240, 0, 187, 15);
     assert!(older[0] > older[1], "{older:?}");
     assert!(newer[0] < newer[1], "{newer:?}");
+}
+
+fn around_pass(lead: &str, width: u32, wrap: &str, y: i32, v_space: u32) -> crate::layout::Pass {
+    let body = format!(
+        r#"{}{lead}<w:p><w:pPr><w:framePr w:w="{width}" w:vSpace="{v_space}" w:wrap="{wrap}" w:vAnchor="text" w:hAnchor="margin" w:x="0" w:y="{y}"/></w:pPr><w:r><w:t>f</w:t></w:r></w:p>{}"#,
+        p("t"),
+        p("z")
+    );
+    pass_with(&body, ("", Some(15)), None, Numbering::default(), on_base())
+}
+
+#[test]
+fn wraps_preceding_lines_for_around_and_negative_y_frames() {
+    // Full-width wrap="auto" with negative y + vSpace pushes both visible and empty preceding
+    // paragraphs below the frame, while wrap="none" leaves the preceding paragraph above it.
+    let wide = around_pass(&p("a"), 9360, "auto", -180, 240).list;
+    assert!(find(&wide, 'f').2 < find(&wide, 'a').2 && find(&wide, 'a').2 < find(&wide, 'z').2);
+    let empty_moved = around_pass(&p(""), 9360, "auto", -180, 240).list;
+    let empty_none = around_pass(&p(""), 9360, "none", -180, 240).list;
+    assert!(find(&empty_moved, 'z').2 > find(&empty_none, 'z').2);
+
+    // Negative y reaches upward even with vSpace=0 (for both around and notBeside).
+    for wrap in ["around", "notBeside"] {
+        let neg = around_pass(&p("a"), 9360, wrap, -200, 0).list;
+        assert!(find(&neg, 'f').2 < find(&neg, 'a').2, "wrap={wrap}");
+    }
+
+    // Narrow wrap="around" wraps the overlapping preceding line beside the frame.
+    let narrow = around_pass(&p("a"), 3000, "around", -200, 240).list;
+    let (t, a, f) = (find(&narrow, 't'), find(&narrow, 'a'), find(&narrow, 'f'));
+    assert!(t.2 < a.2 && a.2 == f.2 && a.1 > t.1, "{t:?} {a:?} {f:?}");
 }

@@ -3,7 +3,7 @@
 
 use crate::layout::testing::{NORMAL, pass_with, rects, target_at};
 use crate::numbering::Numbering;
-use crate::quirks::{NoneBorders, ParagraphBorderDashes};
+use crate::quirks::{NoneBorders, ParagraphBorderDashes, SmallGapBorders};
 
 /// A rectangle of a page in device dots: x, y, width and height, as `rects` gives it.
 type Rect = (i64, i64, i64, i64);
@@ -121,4 +121,69 @@ fn draws_a_box_of_solid_lines_whole_under_each_rule() {
         boxed(&sides, ParagraphBorderDashes::BoxPieces),
         boxed(&sides, ParagraphBorderDashes::DrawsSolid)
     );
+}
+
+/// The rectangles of the first page, in order, of one paragraph with a box of `dashSmallGap`,
+/// 3 pt wide, laid out as [`boxed`] lays it out under `ParagraphBorderDashes::BoxPieces`, on a
+/// device that draws the lines of `dashSmallGap` as `rule` says.
+fn small_gap_box(rule: SmallGapBorders) -> Vec<Rect> {
+    let sides = [
+        side("top", "dashSmallGap", 1),
+        side("left", "dashSmallGap", 4),
+        side("bottom", "dashSmallGap", 1),
+        side("right", "dashSmallGap", 4),
+    ]
+    .concat();
+    let body = format!("<w:p><w:pPr><w:pBdr>{sides}</w:pBdr></w:pPr><w:r><w:t>a</w:t></w:r></w:p>");
+    let target = target_at(300, |p| {
+        p.with_variant(ParagraphBorderDashes::BoxPieces)
+            .with_variant(NoneBorders::KeepSpace)
+            .with_variant(rule)
+    });
+    let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+    let mut drawn = rects(&list, 0);
+    drawn.sort_unstable();
+    drawn
+}
+
+/// The parts from `start` to `end` of the dashes of four widths with gaps of one, of a line
+/// `width` dots wide, laid end to end from the page's edge.
+fn page_dashes((start, end): (i64, i64), width: i64) -> Vec<(i64, i64)> {
+    let repeat = 5 * width;
+    (start.div_euclid(repeat)..=end.div_euclid(repeat))
+        .filter_map(|k| {
+            let (a, z) = ((k * repeat).max(start), (k * repeat + 4 * width).min(end));
+            (a < z).then_some((a, z))
+        })
+        .collect()
+}
+
+#[test]
+fn draws_a_small_gap_box_as_dashes_fixed_to_the_page_with_whole_corner_squares() {
+    let solid = small_gap_box(SmallGapBorders::DrawsSolid);
+    let [left, top, bottom, right] = solid[..] else {
+        panic!("{solid:?}")
+    };
+    let mut expected = Vec::new();
+    // The top and bottom lines: a square as long as the line is wide at each end, and the
+    // dashes fixed to the page between them.
+    for line in [top, bottom] {
+        let (start, end, width) = (line.0, line.0 + line.2, line.3);
+        expected.push((start, line.1, width, width));
+        for (a, z) in page_dashes((start + width, end - width), width) {
+            expected.push((a, line.1, z - a, width));
+        }
+        expected.push((end - width, line.1, width, width));
+    }
+    // Each side line: the corner pieces as high as the top and bottom lines, and the dashes
+    // fixed to the page between them.
+    for line in [left, right] {
+        expected.push((line.0, top.1, line.2, top.3));
+        for (a, z) in page_dashes((top.1 + top.3, bottom.1), line.2) {
+            expected.push((line.0, a, line.2, z - a));
+        }
+        expected.push((line.0, bottom.1, line.2, bottom.3));
+    }
+    expected.sort_unstable();
+    assert_eq!(small_gap_box(SmallGapBorders::PageDashes), expected);
 }

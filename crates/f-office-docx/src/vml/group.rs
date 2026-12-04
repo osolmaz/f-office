@@ -6,6 +6,7 @@
 use std::rc::Rc;
 
 use f_office_drawingml::shape::turned_clockwise;
+use f_office_drawingml::theme::ShapeTheme;
 use f_office_units::measure::decimal_thousandths;
 use f_office_units::scale::THOUSANDTHS;
 use f_office_units::{Length, div_round_i128, lowest_terms};
@@ -20,7 +21,7 @@ use super::{
 use crate::body::{Content, InlineDrawing};
 use crate::floating::Floating;
 use crate::ns::{V, W10};
-use crate::params::VML_GROUP_COORDINATES;
+use crate::params::{VML_ANCHOR_DOTS_PER_INCH, VML_GROUP_COORDINATES};
 use crate::picture::{VML_IMAGE, embedded_image};
 use crate::reader::PartReader;
 use crate::warnings::{Drawing, Feature, Reason};
@@ -65,7 +66,8 @@ pub(super) fn read_floating(
     Some(floating)
 }
 
-/// Reads an inline `v:group` into an [`InlineDrawing`] taking its CSS `width` and `height`.
+/// Reads an inline `v:group` into an [`InlineDrawing`], expanding its line room and offsetting
+/// the group inside that room when child shapes or their strokes overhang the group's CSS box.
 pub(super) fn read_inline(
     reader: &mut PartReader,
     group: NodeId,
@@ -89,16 +91,82 @@ pub(super) fn read_inline(
         ..Floating::in_part(reader.part())
     };
     collect_parts(reader, group, map, &mut floating.parts);
+    let (left, top, room_width, room_height) = inline_group_room(width, height, &floating.parts);
     Some(Content::Drawing(Rc::new(InlineDrawing {
-        width,
-        height,
-        left: Length::ZERO,
-        top: Length::ZERO,
+        width: room_width,
+        height: room_height,
+        left,
+        top,
         shape: floating,
         drops: true,
         anchor_locked,
         extent: None,
     })))
+}
+
+/// Computes `(left, top, room_width, room_height)` for an inline `v:group` whose CSS box is
+/// `(width, height)`. When flattened child shapes or their centered outlines overhang the CSS box,
+/// each overflowing edge expands in whole 96-dpi pixels (`VML_ANCHOR_DOTS_PER_INCH`): rounded up
+/// when an outline extends past the edge, and rounded to the nearest pixel (half up) for unstroked
+/// geometry overflow. Left and top expansion shift the group inside its room by `(left, top)`.
+fn inline_group_room(
+    width: Length,
+    height: Length,
+    parts: &[(Length, Length, Floating)],
+) -> (Length, Length, Length, Length) {
+    let theme = ShapeTheme::default();
+    let mut stroked = [Length::ZERO; 4];
+    let mut plain = [Length::ZERO; 4];
+    for (cx, cy, part) in parts {
+        let half_stroke = part
+            .look
+            .as_ref()
+            .and_then(|look| look.line(&theme))
+            .map_or(Length::ZERO, |(_, _, weight)| {
+                Length::from_units(weight.max(Length::ZERO).units() / 2)
+            });
+        let overs = [
+            half_stroke - *cx,
+            half_stroke - *cy,
+            (*cx + part.width + half_stroke) - width,
+            (*cy + part.height + half_stroke) - height,
+        ];
+        let bucket = if half_stroke > Length::ZERO {
+            &mut stroked
+        } else {
+            &mut plain
+        };
+        for (max_over, over) in bucket.iter_mut().zip(overs) {
+            if over > *max_over {
+                *max_over = over;
+            }
+        }
+    }
+    let dot = Length::UNITS_PER_INCH / VML_ANCHOR_DOTS_PER_INCH;
+    let ceil_pixel = |over: Length| {
+        let units = over.units();
+        if units <= 0 {
+            Length::ZERO
+        } else {
+            Length::from_units(((units + dot - 1) / dot) * dot)
+        }
+    };
+    let nearest_pixel = |over: Length| {
+        let units = over.units();
+        if units <= 0 {
+            Length::ZERO
+        } else {
+            Length::from_units(((units + dot / 2) / dot) * dot)
+        }
+    };
+    let pad = |s: Length, p: Length| ceil_pixel(s).max(nearest_pixel(p));
+    let [sl, st, sr, sb] = stroked;
+    let [pl, pt, pr, pb] = plain;
+    let left = pad(sl, pl);
+    let top = pad(st, pt);
+    let right = pad(sr, pr);
+    let bottom = pad(sb, pb);
+    (left, top, width + left + right, height + top + bottom)
 }
 
 /// Rotates all collected `parts` of a `v:group` clockwise about its doubled box center `center2`
@@ -190,7 +258,12 @@ struct GroupAxis {
 
 impl GroupAxis {
     fn new(len: Length, coord_origin: i64, coord_size: i64, flip: bool) -> Option<Self> {
-        if coord_size <= 0 {
+        let coord_size = if coord_size == 0 {
+            VML_GROUP_COORDINATES
+        } else {
+            coord_size
+        };
+        if coord_size < 0 {
             return None;
         }
         let origin_t = coord_origin.checked_mul(THOUSANDTHS)?;
@@ -237,7 +310,12 @@ impl GroupAxis {
         (coord_origin, coord_size): (i64, i64),
         flip: bool,
     ) -> Option<Self> {
-        if len_t < 0 || coord_size <= 0 {
+        let coord_size = if coord_size == 0 {
+            VML_GROUP_COORDINATES
+        } else {
+            coord_size
+        };
+        if len_t < 0 || coord_size < 0 {
             return None;
         }
         let origin_t = coord_origin.checked_mul(THOUSANDTHS)?;

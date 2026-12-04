@@ -786,21 +786,32 @@ fn draws_a_target_face_named_by_its_full_or_postscript_name_with_its_compatible_
             .unwrap();
         (chosen.font, chosen.stands_in, chosen.synthetic_bold)
     };
+    let ps_chosen = |name, bold| {
+        let chosen = choice
+            .family_substitute(&FamilyName::from_static(name), bold, false)
+            .unwrap();
+        (chosen.font, chosen.stands_in, chosen.synthetic_bold)
+    };
     assert_eq!(chosen("Arial Bold", false), (arimo_cf, true, false));
-    assert_eq!(chosen("ArialMT", false), (arimo_cf, true, false));
-    // The open font has no bold face here, so a bold run of the regular face's name is bold
-    // by synthesis, as the target's regular face found by that name is.
-    assert_eq!(chosen("Arial-ItalicMT", true), (arimo_cf, true, true));
     assert!(
         choice
-            .face(&FamilyName::from_static("TimesNewRomanPSMT"), false, false)
+            .face(&FamilyName::from_static("ArialMT"), false, false)
+            .is_none()
+    );
+    assert_eq!(ps_chosen("ArialMT", false), (arimo_cf, true, false));
+    // The open font has no bold face here, so a bold run of the regular face's name is bold
+    // by synthesis, as the target's regular face found by that name is.
+    assert_eq!(ps_chosen("Arial-ItalicMT", true), (arimo_cf, true, true));
+    assert!(
+        choice
+            .family_substitute(&FamilyName::from_static("TimesNewRomanPSMT"), false, false)
             .is_none()
     );
     let nameless = FontEnvironment::default();
     let choice = FontChoice::new(&db, &nameless, &with_line(HelveticaLine::TwelveTenthsEm));
     assert!(
         choice
-            .face(&FamilyName::from_static("ArialMT"), false, false)
+            .family_substitute(&FamilyName::from_static("ArialMT"), false, false)
             .is_none()
     );
 }
@@ -870,10 +881,23 @@ fn finds_older_builds_by_names_without_mt_or_ms() {
             .face(&FamilyName::from_static(family), false, false)
             .map(|f| f.font)
     };
-    // A PostScript name with "MT" and a family name with " MS" find the build without it.
-    assert_eq!(font("Carlito-RegularMT"), Some(carlito));
+    // A family name with " MS" matches directly; a PostScript name with "MT" resolves after
+    // `w:altName` through `family_substitute`.
+    assert_eq!(font("Carlito-RegularMT"), None);
+    assert_eq!(
+        choice
+            .family_substitute(&FamilyName::from_static("Carlito-RegularMT"), false, false)
+            .map(|f| f.font),
+        Some(carlito)
+    );
     assert_eq!(font("Carlito MS"), Some(carlito));
     assert_eq!(font("MT"), None);
+    assert_eq!(
+        choice
+            .family_substitute(&FamilyName::from_static("MT"), false, false)
+            .map(|f| f.font),
+        None
+    );
     assert_eq!(font(" MS"), None);
 }
 
@@ -1204,17 +1228,24 @@ fn gives_a_missing_symbol_font_a_stand_in_face_with_the_metrics_of_its_file() {
 }
 
 #[test]
-fn gives_the_stand_in_face_of_a_symbol_font_to_the_postscript_name_of_its_file() {
+fn does_not_match_symbol_stand_in_by_postscript_name() {
     let (db, _) = open_fonts();
     for (_, profile, ..) in with_symbol_widths(SymbolFont::Symbol, 0x61) {
         let choice = FontChoice::of(&db, &profile);
         let fonts = profile.symbol_fonts();
         let (_, widths) = fonts.get(SymbolFont::Symbol).unwrap();
         let postscript = FamilyName::new(&widths.postscript_name);
-        let chosen = choice
-            .face(&postscript, false, false)
-            .map(|chosen| chosen.font);
-        assert_eq!(chosen, Some(stand_in(&choice, "Symbol")));
+        assert!(choice.face(&postscript, false, false).is_none());
+        assert!(
+            choice
+                .family_substitute(&postscript, false, false)
+                .is_none()
+        );
+        assert!(
+            choice
+                .face(&FamilyName::from_static("Symbol"), false, false)
+                .is_some()
+        );
     }
 }
 
@@ -2070,4 +2101,57 @@ fn target_file_is_not_shadowed_by_heavier_wrong_version_duplicate() {
         .unwrap();
     assert_eq!(chosen.font, dup_id);
     assert!(!chosen.synthetic_bold);
+}
+
+#[test]
+fn postscript_names_defer_to_alt_name_and_skip_symbol_fonts() {
+    let (mut db, _) = open_fonts();
+    ensure_described(&mut db, ("Arimo CF", "7.06.1"), ("Arial", "7.06"));
+    ensure_described(&mut db, ("Tinos CF", "7.12.1"), ("Times New Roman", "7.12"));
+
+    let profile = Profile::of(crate::Target::default()).unwrap();
+    let choice = FontChoice::of(&db, &profile);
+    let family = |chosen: Option<crate::ChosenFace>| chosen.and_then(|c| family_of(&db, c.font));
+
+    // Direct lookup before w:altName accepts family names and full names, not PostScript names.
+    assert!(
+        choice
+            .face(&FamilyName::from_static("Symbol"), false, false)
+            .is_some()
+    );
+    assert_eq!(
+        family(choice.face(&FamilyName::from_static("Arial Bold"), false, false)).as_deref(),
+        Some("Arimo CF")
+    );
+    assert!(
+        choice
+            .face(&FamilyName::from_static("SymbolMT"), false, false)
+            .is_none()
+    );
+    assert!(
+        choice
+            .face(&FamilyName::from_static("ArialMT"), false, false)
+            .is_none()
+    );
+
+    // After w:altName, non-symbol PostScript names resolve while symbol PostScript names do not.
+    assert!(
+        choice
+            .family_substitute(&FamilyName::from_static("SymbolMT"), false, false)
+            .is_none()
+    );
+    assert_eq!(
+        family(choice.family_substitute(&FamilyName::from_static("ArialMT"), false, false))
+            .as_deref(),
+        Some("Arimo CF")
+    );
+    assert_eq!(
+        family(choice.family_substitute(
+            &FamilyName::from_static("TimesNewRomanPSMT"),
+            false,
+            false
+        ))
+        .as_deref(),
+        Some("Tinos CF")
+    );
 }

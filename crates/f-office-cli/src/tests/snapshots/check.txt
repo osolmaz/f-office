@@ -1,0 +1,29 @@
+== human: exit 1
+-- stdout
+errors: 1, warnings: 2
+error content-types-missing in [Content_Types].xml
+  the package has no content types part: add [Content_Types].xml with a Default for the extension of each part or an Override for its name
+warning child-missing in word/document.xml w:document/w:body/w:tbl
+  `w:tbl` needs `w:tblPr` before `w:tblGrid`: add it
+warning no-such-style in word/document.xml w:document/w:body/w:p[1]/w:pPr/w:pStyle
+  w:pStyle names the style Heading1, which word/styles.xml does not define: name the w:styleId of a style of the styles part, or add the style
+-- stderr
+next: foffice read $DIR/doc.docx --part word/document.xml --at w:document/w:body/w:tbl
+== agent: exit 1
+-- stdout
+severity	kind	part	at	message
+error	content-types-missing	[Content_Types].xml		the package has no content types part: add [Content_Types].xml with a Default for the extension of each part or an Override for its name
+warning	child-missing	word/document.xml	w:document/w:body/w:tbl	`w:tbl` needs `w:tblPr` before `w:tblGrid`: add it
+warning	no-such-style	word/document.xml	w:document/w:body/w:p[1]/w:pPr/w:pStyle	w:pStyle names the style Heading1, which word/styles.xml does not define: name the w:styleId of a style of the styles part, or add the style
+-- stderr
+next: foffice read $DIR/doc.docx --part word/document.xml --at w:document/w:body/w:tbl
+== json: exit 1
+-- stdout
+{"error_count":1,"file":"$DIR/doc.docx","findings":[{"at":null,"kind":"content-types-missing","message":"the package has no content types part: add [Content_Types].xml with a Default for the extension of each part or an Override for its name","part":"[Content_Types].xml","severity":"error"},{"at":"w:document/w:body/w:tbl","kind":"child-missing","message":"`w:tbl` needs `w:tblPr` before `w:tblGrid`: add it","part":"word/document.xml","severity":"warning"},{"at":"w:document/w:body/w:p[1]/w:pPr/w:pStyle","kind":"no-such-style","message":"w:pStyle names the style Heading1, which word/styles.xml does not define: name the w:styleId of a style of the styles part, or add the style","part":"word/document.xml","severity":"warning"}],"warning_count":2}
+-- stderr
+== quiet: exit 1
+-- stdout
+content-types-missing
+child-missing
+no-such-style
+-- stderr

@@ -2,6 +2,7 @@
 
 mod borders;
 mod clips;
+mod columns;
 mod floating;
 mod keeps;
 mod merges;
@@ -18,7 +19,7 @@ use std::rc::Rc;
 use f_office_paint::{Item, Point};
 use f_office_units::Length;
 
-use super::decisions::{self, CellGaps, CellParts, DeletedTableAtTop};
+use super::decisions::{self, CellGaps, CellParts, DeletedTableAtTop, TableRules};
 use super::{CellEdgeParts, Column, Layout, Rest, Within};
 use crate::body::Block;
 use crate::props::{Anchor, Border, Color};
@@ -54,6 +55,18 @@ struct Sides<T> {
     left: T,
     bottom: T,
     right: T,
+}
+
+/// How a line that closes a table or its part below a row starts its dashes on a target that
+/// starts such lines early (`ClosingDashStart::Early`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosingStart {
+    /// A lead further left: the row's cells run from left to right and no merged region comes
+    /// down into the row from the row above or goes on from it into the row below.
+    Lead,
+    /// Where the lines between rows start: the row's cells run from right to left, or a merged
+    /// region comes down into the row or goes on below it, as across a page's foot.
+    InPlace,
 }
 
 /// How a cell meets a merged region (`w:vMerge`) that comes down from the row above it.
@@ -101,8 +114,13 @@ struct Slot<'t> {
     row: usize,
     /// How the cell meets a merged region that comes down from the row above.
     merge_above: MergeAbove,
+    /// Whether this slot belongs to a floating table (`w:tblpPr`).
+    floating: bool,
     /// Whether the cell in the row below continues this cell's merged region.
     merged_below: bool,
+    /// How a line that closes the table or its part below the cell's row starts its dashes,
+    /// where the target starts such lines early.
+    closing_start: ClosingStart,
     /// The x of the grid line on its left.
     left: Length,
     /// The x of the grid line on its right.
@@ -148,6 +166,8 @@ struct Slot<'t> {
     /// The parts of the cell's left and right lines as they are drawn, made once with the
     /// slot.
     sides: borders::SideLines,
+    /// The resolved layout mode of this cell's enclosing table (`fixed` vs `autofit`).
+    table_layout: Option<crate::table::TableLayout>,
 }
 
 /// A part of a cell's top line, which a cell of the row above draws along its width: the line
@@ -299,6 +319,7 @@ impl Slot<'_> {
                 ..self.style.clone()
             })),
             cell_box,
+            in_fixed_table: self.table_layout == Some(crate::table::TableLayout::Fixed),
         }
     }
 
@@ -372,26 +393,55 @@ fn heavier(own: Option<Border>, other: Option<Border>) -> Option<Border> {
     }
 }
 
-/// Whether the saved grid of `table`, with the properties `props` after its style, may be wider
-/// than its room in a text column of width `column`: wider than the column less the table's
-/// indent where that is above zero, and less its outer left and right lines, of which the room
-/// loses at most a half each. The table's shape decides from the room itself.
-fn may_be_wide(table: &Table, props: &crate::table::TableProps, column: Length) -> bool {
-    let grid: Length = table.grid.iter().copied().sum();
-    let lines = width(props.borders.left.and_then(crate::table::Side::line))
-        + width(props.borders.right.and_then(crate::table::Side::line));
-    grid > column - props.indent.unwrap_or(Length::ZERO).max(Length::ZERO) - lines
+/// Where two cells meet, the line that the table draws: the wider of their two lines, a line over
+/// no line, and of two lines of one width, `own` of the cell that lays out the line and `other`
+/// of the cell beside it, the one that the target draws ([`TableRules::tie_line`]).
+fn drawn_line(rules: &TableRules, own: Option<Border>, other: Option<Border>) -> Option<Border> {
+    match (own, other) {
+        (Some(a), Some(b)) if a.width == b.width => Some(rules.tie_line(a, b)),
+        _ => heavier(own, other),
+    }
 }
 
-/// Whether a cell of `table` holds a table.
-fn holds_tables(table: &Table) -> bool {
-    table.rows.iter().any(|row| {
-        row.cells.iter().any(|cell| {
-            cell.blocks
-                .iter()
-                .any(|block| matches!(block, Block::Table(_)))
-        })
-    })
+/// Outcomes of laying out a table's rows for floating-table wrap bookkeeping.
+pub(super) struct RowsOutcome {
+    /// When row 0 moved whole onto a new `(page, column)` with a positive text-anchor offset,
+    /// that new starting area and its shifted top.
+    pub(super) moved_whole: Option<((usize, usize), Length)>,
+    /// Actual bottom of the starting-page part when a pre-mode-15 floating table broke early due
+    /// to `start_flow_shift`.
+    pub(super) start_part_bottom: Option<Length>,
+}
+
+#[derive(Default)]
+struct CellMeasureBounds {
+    min: Option<Length>,
+    max: Length,
+    turned_max: Option<Length>,
+    turned_sum: Length,
+}
+
+impl CellMeasureBounds {
+    fn include_content(&mut self, content: columns::CellContent) {
+        if let Some(w) = content.min {
+            self.min = Some(self.min.map_or(w, |c| c.max(w)));
+        }
+        self.max = self.max.max(content.max);
+    }
+
+    fn finish(mut self) -> columns::CellContent {
+        if let Some(tp) = self.turned_max {
+            let extra = crate::params::MIN_TABLE_CELL_CONTENT;
+            let t_min = tp + extra;
+            let t_max = self.turned_sum + extra;
+            self.min = Some(self.min.map_or(t_min, |c| c.max(t_min)));
+            self.max = self.max.max(t_max);
+        }
+        columns::CellContent {
+            min: self.min,
+            max: self.max,
+        }
+    }
 }
 
 impl Layout<'_> {
@@ -465,69 +515,117 @@ impl Layout<'_> {
         }
     }
 
-    /// The least widths of the content of the cells of `table` ([`Self::least_cell_widths`]),
-    /// where the target lays the columns of a table of automatic layout at the top level whose
-    /// cells hold no table out from its cells, and the table may take them: where its saved grid
-    /// disagrees with its cells ([`decisions::TableRules::fitting_cells`]), or where the table
-    /// does not float and its saved grid may be wider than its room
-    /// ([`decisions::TableRules::wide_grid`], [`may_be_wide`]). Else none.
+    /// Measures each cell's minimum (widest unbreakable word) and maximum (unwrapped line) content
+    /// width with that cell's resolved table-style context (`column.cell`), for autofit tables.
     pub(super) fn least_widths_for(
         &mut self,
         table: &Table,
         style: &TableStyle,
-    ) -> Vec<Vec<Length>> {
-        let mut props = style.table.clone();
-        props.apply(&table.props);
-        let automatic = props.layout != Some(crate::table::TableLayout::Fixed);
-        if !automatic || self.column.cell.is_some() || holds_tables(table) {
-            return Vec::new();
-        }
-        let rules = decisions::TableRules::of(&self.context.quirks);
-        let fitting = shape::cells_disagree(table) && rules.fitting_cells(|| Some(())).is_some();
-        let wide = props.placement.is_none()
-            && may_be_wide(table, &props, self.column.width)
-            && rules.wide_grid(|| Some(())).is_some();
-        if fitting || wide {
-            self.least_cell_widths(table)
-        } else {
-            Vec::new()
-        }
+    ) -> Vec<Vec<columns::CellContent>> {
+        self.measure_table_content(table, style, 0)
     }
 
-    /// The width that the content of each cell of `table` needs at the least, by row and cell:
-    /// the widest of its paragraphs' least widths ([`Layout::least_width`]). It measures the paragraphs on trial and takes back what that changed:
-    /// the list counters, the pictures and the drawings of the output, and the warnings.
-    fn least_cell_widths(&mut self, table: &Table) -> Vec<Vec<Length>> {
+    fn measure_table_content(
+        &mut self,
+        table: &Table,
+        style: &TableStyle,
+        depth: usize,
+    ) -> Vec<Vec<columns::CellContent>> {
+        let mut props = style.table.clone();
+        props.apply(&table.props);
+        if props.layout == Some(crate::table::TableLayout::Fixed)
+            || (depth == 0 && props.layout.is_none() && self.column.in_fixed_table)
+        {
+            return Vec::new();
+        }
+        let context = self.shape_context();
+        let styles = shape::cell_styles_and_margins(table, style, &context);
         let numbering = self.numbering.clone();
         let (pictures, drawings) = (self.output.pictures.len(), self.output.drawings.len());
-        let least = self.layout_without_warnings(|layout| {
+        let outer_cell = self.column.cell.clone();
+        let measured = self.layout_without_warnings(|layout| {
             table
                 .rows
                 .iter()
-                .map(|row| {
+                .enumerate()
+                .map(|(row_idx, row)| {
                     row.cells
                         .iter()
-                        .map(|cell| {
-                            cell.blocks
-                                .iter()
-                                .filter_map(|block| match block {
-                                    Block::Paragraph(paragraph) => {
-                                        let resolved = layout.resolve(paragraph);
-                                        Some(layout.least_width(paragraph, &resolved))
-                                    }
-                                    Block::Table(_) => None,
-                                })
-                                .max()
-                                .unwrap_or(Length::ZERO)
+                        .enumerate()
+                        .map(|(cell_idx, cell)| {
+                            let cell_style = styles
+                                .get(row_idx)
+                                .and_then(|r| r.get(cell_idx))
+                                .cloned()
+                                .unwrap_or_default();
+                            layout.measure_cell_content(cell, cell_style, &context, depth)
                         })
                         .collect()
                 })
                 .collect()
         });
+        self.column.cell = outer_cell;
         self.output.pictures.truncate(pictures);
         self.output.drawings.truncate(drawings);
         self.numbering = numbering;
-        least
+        measured
+    }
+
+    fn measure_cell_content(
+        &mut self,
+        cell: &Cell,
+        cell_style: shape::CellMeasureStyle,
+        context: &shape::Context,
+        depth: usize,
+    ) -> columns::CellContent {
+        self.column.cell = Some(Rc::new(cell_style.style));
+        let turned = cell.direction != crate::table::TextDirection::Upright;
+        let margins = (cell_style.margin_left, cell_style.margin_right);
+        let mut bounds = CellMeasureBounds::default();
+        for block in cell.shown_blocks() {
+            match block {
+                Block::Paragraph(paragraph) => {
+                    self.measure_cell_paragraph(paragraph, turned, margins, &mut bounds);
+                }
+                Block::Table(nested) if depth < crate::params::MAX_NESTED_TABLE_MEASURE_DEPTH => {
+                    let nested_style = self.styles.table(nested.props.style.as_deref());
+                    let nested_cells = self.measure_table_content(nested, &nested_style, depth + 1);
+                    let nested_bounds = columns::intrinsic_table_bounds(
+                        nested,
+                        &nested_style,
+                        context,
+                        &nested_cells,
+                    );
+                    bounds.include_content(nested_bounds);
+                }
+                Block::Table(_) => {}
+            }
+        }
+        for paragraph in &cell.deleted_paragraphs {
+            self.measure_cell_paragraph(paragraph, turned, margins, &mut bounds);
+        }
+        bounds.finish()
+    }
+
+    fn measure_cell_paragraph(
+        &mut self,
+        paragraph: &crate::body::Paragraph,
+        turned: bool,
+        (margin_left, margin_right): (Length, Length),
+        bounds: &mut CellMeasureBounds,
+    ) {
+        let resolved = self.resolve(paragraph);
+        if turned {
+            let w = self.turned_cell_width(paragraph, &resolved);
+            bounds.turned_max = Some(bounds.turned_max.map_or(w, |c| c.max(w)));
+            bounds.turned_sum += w;
+        } else {
+            if let Some(w) = self.least_width(paragraph, &resolved, margin_left, margin_right) {
+                bounds.min = Some(bounds.min.map_or(w, |c| c.max(w)));
+            }
+            let max_w = self.cell_unbroken_width(paragraph, &resolved, margin_left);
+            bounds.max = bounds.max.max(max_w);
+        }
     }
 
     /// What a table's shape takes from the layout.
@@ -687,6 +785,7 @@ impl Layout<'_> {
         else {
             return false;
         };
+        let table_span = (grid_start.min(grid_end), grid_start.max(grid_end));
         let col = (outer.left, outer.left + outer.width);
         let start_y = self.y;
         // When a floating-table wrap starts below `self.y`, measure this inline table's height so
@@ -699,7 +798,7 @@ impl Layout<'_> {
                 start_y,
                 body_end,
                 col,
-                table_span: (grid_start, grid_end),
+                table_span,
                 table_height,
                 allow_side_shift: true,
             },
@@ -731,11 +830,67 @@ impl Layout<'_> {
         height
     }
 
+    /// Measures the combined height of rows `from_index..` of `shape`, stopping once `height`
+    /// reaches `need`, for testing whether a continuation inline table clears a floating-table
+    /// wrap starting below the current vertical position.
+    fn measure_remaining_rows(
+        &mut self,
+        shape: &mut Shape,
+        from_index: usize,
+        need: Length,
+    ) -> Length {
+        let count = shape.grid.table.rows.len();
+        if from_index >= count || need <= Length::ZERO {
+            return Length::ZERO;
+        }
+        let mark = self.mark();
+        let trial = self.output.start_trial();
+        let mut merges = merges::Merges::default();
+        let mut height = Length::ZERO;
+        for row in from_index..count {
+            let h = self.row_at(shape, row, self.y + height, &mut merges, false);
+            height += h;
+            if height >= need {
+                break;
+            }
+        }
+        self.output.end_trial(trial, false);
+        self.rewind(&mark);
+        height
+    }
+
+    /// Computes the remaining height of a continuation inline table starting from `from_index`
+    /// (with `already` height from a split row's continuation part) when at least one
+    /// floating-table wrap on the current page starts below `self.y`; returns zero otherwise.
+    fn continuation_floating_height(
+        &mut self,
+        shape: &mut Shape,
+        from_index: usize,
+        already: Length,
+    ) -> Length {
+        let Some(max_top) = self
+            .squares
+            .iter()
+            .filter(|sq| sq.table && sq.top > self.y)
+            .map(|sq| sq.top)
+            .max()
+        else {
+            return Length::ZERO;
+        };
+        let need = (max_top - self.y + Length::from_units(1)).saturating_sub(already);
+        already + self.measure_remaining_rows(shape, from_index, need)
+    }
+
     /// Realigns `shape` to the new column/page and clears any floating wraps (such as header
-    /// drawings) overlapping the continuation table at the top of the page. Before mode 15, a
-    /// narrow continuation table may shift beside a `wrapSquare` drawing; in mode 15+, a
-    /// continuation table keeps its horizontal place and moves below overlapping wraps.
-    fn realign_and_clear_continuation(&mut self, shape: &mut Shape) -> Length {
+    /// drawings or page-anchored floating tables) overlapping the continuation table at the top
+    /// of the page. Before mode 15, a narrow continuation table may shift beside a `wrapSquare`
+    /// drawing; in mode 15+, a continuation table keeps its horizontal place and moves below
+    /// overlapping wraps.
+    fn realign_and_clear_continuation(
+        &mut self,
+        shape: &mut Shape,
+        table_height: Length,
+    ) -> Length {
         let body_col = (
             self.section.left,
             self.section.width - self.section.left - self.section.right,
@@ -746,7 +901,10 @@ impl Layout<'_> {
             .copied()
             .unwrap_or(body_col);
         let mut dx = self.realign_table_to(shape, col_left, col_width, true);
-        if self.page.is_some() || (self.bands.is_empty() && self.squares.is_empty()) {
+        if self.page.is_some()
+            || shape.grid.table.props.placement.is_some()
+            || (self.bands.is_empty() && self.squares.is_empty())
+        {
             return dx;
         }
         let Some((&grid_start, &grid_end)) = shape.grid.lines.first().zip(shape.grid.lines.last())
@@ -760,7 +918,7 @@ impl Layout<'_> {
                 body_end: self.page_has_no_line().then(|| self.body_end()),
                 col: (col_left, col_left + col_width),
                 table_span: (grid_start, grid_end),
-                table_height: Length::ZERO,
+                table_height,
                 allow_side_shift: !self.uses_modern_floating_layout(),
             },
             &self.bands,
@@ -779,7 +937,7 @@ impl Layout<'_> {
     /// table splitting onto subsequent pages of the current section, or `None` when no future
     /// page kind's header/footer wraps push the table below `page_top`.
     fn continuation_page_tops(&mut self, shape: &Shape) -> Option<[Length; 3]> {
-        if self.page.is_some() {
+        if self.page.is_some() || shape.grid.table.props.placement.is_some() {
             return None;
         }
         let (&grid_start, &grid_end) = shape.grid.lines.first().zip(shape.grid.lines.last())?;
@@ -813,7 +971,7 @@ impl Layout<'_> {
                 start_y,
                 (col_left, col_left + col_width),
                 span,
-                allow_side_shift,
+                (Length::ZERO, allow_side_shift),
             );
             if let Some(entry) = tops.get_mut(slot) {
                 *entry = cleared;
@@ -830,7 +988,7 @@ impl Layout<'_> {
         start_y: Length,
         col: (Length, Length),
         table_span: (Length, Length),
-        allow_side_shift: bool,
+        (table_height, allow_side_shift): (Length, bool),
     ) -> Length {
         let (bands, squares) = self.wraps_for_page(page);
         if bands.is_empty() && squares.is_empty() {
@@ -842,13 +1000,55 @@ impl Layout<'_> {
                 body_end: Some(self.body_bottom_of(page)),
                 col,
                 table_span,
-                table_height: Length::ZERO,
+                table_height,
                 allow_side_shift,
             },
             &bands,
             &squares,
         );
         resolved.y.max(start_y)
+    }
+
+    /// Checks whether a split row's continuation part on `next_page` (height `part_height`,
+    /// followed by rows `index + 1..`) collides with an earlier-pass floating-table wrap starting
+    /// below `start_y`. Returns `Some((cleared_y, cont_height))` when a floating-table wrap is
+    /// present below `start_y` on `next_page`.
+    fn split_floating_continuation_top(
+        &mut self,
+        shape: &mut Shape,
+        index: usize,
+        next_page: usize,
+        start_y: Length,
+        part_height: Length,
+    ) -> Option<(Length, Length)> {
+        if self.page.is_some() || shape.grid.table.props.placement.is_some() {
+            return None;
+        }
+        let max_top = self
+            .context
+            .earlier
+            .wraps
+            .squares
+            .iter()
+            .filter(|(p, sq)| *p == next_page && sq.table && sq.top > start_y)
+            .map(|(_, sq)| sq.top)
+            .max()?;
+        let (&grid_start, &grid_end) = shape.grid.lines.first().zip(shape.grid.lines.last())?;
+        let need = (max_top - start_y + Length::from_units(1)).saturating_sub(part_height);
+        let cont_height = part_height + self.measure_remaining_rows(shape, index + 1, need);
+        let body_col = (
+            self.section.left,
+            self.section.width - self.section.left - self.section.right,
+        );
+        let (col_left, col_width) = self.columns.first().copied().unwrap_or(body_col);
+        let cleared = self.cleared_continuation_top(
+            next_page,
+            start_y,
+            (col_left, col_left + col_width),
+            (grid_start, grid_end),
+            (cont_height, !self.uses_modern_floating_layout()),
+        );
+        Some((cleared, cont_height))
     }
 
     /// The table without its hidden rows that show nothing, or `None` when it has none: rows
@@ -937,6 +1137,20 @@ impl Layout<'_> {
     /// `paging` says. `around` holds the blocks around a table in the flow of the body, whose
     /// rows can be kept with the next row.
     fn rows(&mut self, shape: &mut Shape, (paging, around): (Paging, Option<Around<'_>>)) {
+        self.rows_with_overflow_offset(shape, (paging, around), Length::ZERO, Length::ZERO);
+    }
+
+    /// Lays out the rows of a table like [`Self::rows`], preserving `whole_overflow_offset` below
+    /// `column_top` when row 0 moves whole onto the next column or page, applying
+    /// `start_flow_shift` on the starting page of a pre-mode-15 floating table above the text
+    /// flow, and returning the shifted starting `(page, column)` and top if row 0 moved whole.
+    fn rows_with_overflow_offset(
+        &mut self,
+        shape: &mut Shape,
+        (paging, around): (Paging, Option<Around<'_>>),
+        whole_overflow_offset: Length,
+        start_flow_shift: Length,
+    ) -> RowsOutcome {
         let paginate = paging != Paging::Whole;
         self.warn_of_table_features(&shape.grid);
         // The table takes the next number of its story, which the line records of its cells
@@ -950,6 +1164,8 @@ impl Layout<'_> {
         let mut merges = Merges {
             paginate,
             fits_by_top: paging == Paging::ByTop,
+            whole_overflow_offset,
+            start_flow_shift,
             ..Merges::default()
         };
         // A table in a cell of a row that splits breaks between the parts of the cell as a
@@ -974,6 +1190,10 @@ impl Layout<'_> {
             self.give_holder_back(holder);
         }
         self.table_number = outer;
+        RowsOutcome {
+            moved_whole: merges.moved_whole,
+            start_part_bottom: merges.start_part_bottom,
+        }
     }
 
     /// Realigns an inline body table's shape to `[left, left + width]`, optionally updating

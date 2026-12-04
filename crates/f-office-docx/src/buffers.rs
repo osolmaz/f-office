@@ -264,7 +264,8 @@ fn length_of(content: &Content, counting: &Counting<'_>) -> usize {
         | Content::Scripts(_)
         | Content::Advance(_)
         | Content::FieldLock
-        | Content::DropDown(_) => 0,
+        | Content::DropDown(_)
+        | Content::DropDownMark(_) => 0,
         Content::Tab
         | Content::PositionTab { .. }
         | Content::LineBreak

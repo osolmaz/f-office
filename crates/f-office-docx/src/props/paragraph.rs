@@ -287,6 +287,9 @@ pub(crate) struct ParaFlags {
     /// Whether the paragraph ends a single-column section before a continuous section in a mode
     /// that drops a trailing empty line after a line break and its space after, off by default.
     pub(crate) continuous_break_end: bool,
+    /// Whether the paragraph mark lies inside an open field instruction (between `begin` and
+    /// `separate` or `end`), off by default.
+    pub(crate) field_code_mark: bool,
     /// `w:beforeAutospacing`, off by default.
     pub(crate) before_auto: bool,
     /// `w:afterAutospacing`, off by default.
@@ -299,6 +302,61 @@ pub(crate) struct ParaFlags {
     pub(crate) suppress_overlap: bool,
     /// `w:textboxTightWrap` other than `none`, which it is by default.
     pub(crate) tight_wrap: bool,
+}
+
+/// Internal parser-set paragraph flags packed into one byte so `ParaProps` does not grow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InternalFlags(u8);
+
+impl InternalFlags {
+    /// Paragraph ends a single-column section before a continuous section in a mode that drops a
+    /// trailing empty line after a line break together with its space after.
+    const CONTINUOUS_BREAK_END: u8 = 1 << 0;
+    /// Paragraph mark lies inside an open field instruction (between `begin` and `separate`/`end`).
+    const FIELD_CODE_MARK: u8 = 1 << 1;
+    /// Paragraph carries a paragraph-level `<w:sectPr>`, so it ends in a section break rather than
+    /// a paragraph mark.
+    const ENDS_SECTION: u8 = 1 << 2;
+    /// Empty section-ending paragraph before a new-page section still counts and draws a line
+    /// number because it is the only block of its section or follows a table in a mode that keeps
+    /// that line.
+    const SECTION_END_LINE_NUMBER: u8 = Self::ENDS_SECTION << 1;
+
+    pub(crate) const fn continuous_break_end(self) -> bool {
+        self.0 & Self::CONTINUOUS_BREAK_END != 0
+    }
+
+    pub(crate) const fn field_code_mark(self) -> bool {
+        self.0 & Self::FIELD_CODE_MARK != 0
+    }
+
+    pub(crate) const fn ends_section(self) -> bool {
+        self.0 & Self::ENDS_SECTION != 0
+    }
+
+    pub(crate) const fn section_end_line_number(self) -> bool {
+        self.0 & Self::SECTION_END_LINE_NUMBER != 0
+    }
+
+    pub(crate) const fn set_continuous_break_end(&mut self) {
+        self.0 |= Self::CONTINUOUS_BREAK_END;
+    }
+
+    pub(crate) const fn set_field_code_mark(&mut self) {
+        self.0 |= Self::FIELD_CODE_MARK;
+    }
+
+    pub(crate) const fn set_ends_section(&mut self) {
+        self.0 |= Self::ENDS_SECTION;
+    }
+
+    pub(crate) const fn set_section_end_line_number(&mut self) {
+        self.0 |= Self::SECTION_END_LINE_NUMBER;
+    }
+
+    const fn overlay(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
 }
 
 /// Paragraph properties. `None` means "not set here".
@@ -377,10 +435,8 @@ pub struct ParaProps {
     /// section of one column before a continuous section, after a paragraph of its section,
     /// which holds nothing or only bookmarks, as the quirk `ContinuousSectionEnd` reads it.
     pub continuous_end: Option<bool>,
-    /// Whether the paragraph ends a single-column section before a continuous section in a
-    /// compatibility mode that drops a trailing empty line after a line break (`w:br`, `w:cr`,
-    /// or clearing break) together with its space after.
-    pub(crate) continuous_break_end: Option<bool>,
+    /// Internal parser-set flags (`continuous_break_end` and `field_code_mark`).
+    pub(crate) internal: InternalFlags,
     /// Let Word choose the space above, as for HTML.
     pub before_auto: Option<bool>,
     /// Let Word choose the space below, as for HTML.
@@ -573,7 +629,7 @@ impl ParaProps {
             page_break_before,
             section_end,
             continuous_end,
-            continuous_break_end,
+            internal,
             before_auto,
             after_auto,
             html_auto_spacing,
@@ -624,7 +680,7 @@ impl ParaProps {
             page_break_before,
             section_end,
             continuous_end,
-            continuous_break_end,
+            internal,
             before_auto,
             after_auto,
             html_auto_spacing,
@@ -702,10 +758,7 @@ impl ParaProps {
         );
         overlay(&mut self.section_end, other.section_end.as_ref());
         overlay(&mut self.continuous_end, other.continuous_end.as_ref());
-        overlay(
-            &mut self.continuous_break_end,
-            other.continuous_break_end.as_ref(),
-        );
+        self.internal.overlay(other.internal);
         overlay(&mut self.before_auto, other.before_auto.as_ref());
         overlay(&mut self.after_auto, other.after_auto.as_ref());
         overlay(
@@ -788,7 +841,8 @@ impl ParaProps {
             page_break_before: off(self.page_break_before),
             section_end: off(self.section_end),
             continuous_end: off(self.continuous_end),
-            continuous_break_end: off(self.continuous_break_end),
+            continuous_break_end: self.internal.continuous_break_end(),
+            field_code_mark: self.internal.field_code_mark(),
             before_auto: off(self.before_auto),
             after_auto: off(self.after_auto),
             mirror_indents: off(value_of(self.mirror_indents.as_ref())),
@@ -917,6 +971,7 @@ impl ParaProps {
                     None
                 };
             }
+            "sectPr" => self.internal.set_ends_section(),
             _ => {}
         }
     }

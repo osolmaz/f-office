@@ -9,7 +9,7 @@ use f_office::FontDatabase;
 use f_office_fonts::is_font_file;
 
 use crate::failure::{ErrorKind, Failure};
-use crate::output::Out;
+use crate::output::Notes;
 
 /// The deepest subfolder of a font folder that is searched, counted from the folder itself at
 /// 0. Font folders of systems nest a few levels; the limit ends a walk through a loop of
@@ -59,7 +59,7 @@ pub(crate) fn system_folders(var: &dyn Fn(&str) -> Option<OsString>) -> Vec<Path
 pub(crate) fn load(
     given: &[PathBuf],
     system: &[PathBuf],
-    out: &mut Out<'_>,
+    out: &mut dyn Notes,
 ) -> Result<FontDatabase, Failure> {
     let mut walk = Walk::default();
     for folder in given {
@@ -84,7 +84,7 @@ pub(crate) fn load(
     for file in &walk.files {
         match fonts.add_files(std::slice::from_ref(file)) {
             Ok(ids) => faces += ids.len(),
-            Err(not_added) => out.warning("font-file-not-added", not_added, 1),
+            Err(not_added) => out.warning("font-file-not-added", &not_added, 1),
         }
     }
     faces += open_fonts(&mut fonts, out);
@@ -109,14 +109,14 @@ struct Walk {
 
 impl Walk {
     /// Adds the font files of `root` and its subfolders, depth first in the order of the names.
-    fn folder(&mut self, root: &Path, out: &mut Out<'_>) {
+    fn folder(&mut self, root: &Path, out: &mut dyn Notes) {
         let mut stack = vec![(root.to_owned(), 0)];
         let mut too_deep = false;
         while let Some((folder, depth)) = stack.pop() {
             let Ok(listing) = std::fs::read_dir(&folder) else {
                 out.warning(
                     "font-folder-not-read",
-                    format!("the font folder {} cannot be read", folder.display()),
+                    &format!("the font folder {} cannot be read", folder.display()),
                     1,
                 );
                 continue;
@@ -148,7 +148,7 @@ impl Walk {
         if too_deep {
             out.warning(
                 "font-folder-depth-limit",
-                format!(
+                &format!(
                     "the font folder {} has subfolders deeper than {FOLDER_DEPTH_LIMIT} levels, \
                      whose fonts are not added",
                     root.display()
@@ -159,12 +159,12 @@ impl Walk {
     }
 
     /// Warns once that the walks stopped at [`FONT_FILE_LIMIT`].
-    fn warn_full(&mut self, out: &mut Out<'_>) {
+    fn warn_full(&mut self, out: &mut dyn Notes) {
         if !self.full {
             self.full = true;
             out.warning(
                 "font-file-limit",
-                format!(
+                &format!(
                     "the font folders hold more than {FONT_FILE_LIMIT} font files; the rest are \
                      not added: pass --no-system-fonts and --fonts with fewer files"
                 ),
@@ -178,11 +178,11 @@ impl Walk {
 /// Intos CF, which draw Arial and Aptos), and returns the number of faces that it added, with a
 /// warning on `out` when they do not load.
 #[cfg(feature = "open-fonts")]
-fn open_fonts(fonts: &mut FontDatabase, out: &mut Out<'_>) -> usize {
+fn open_fonts(fonts: &mut FontDatabase, out: &mut dyn Notes) -> usize {
     match f_office_fonts::open_fonts::add_missing(fonts) {
         Ok(added) => added.iter().map(|font| font.files.len()).sum(),
         Err(error) => {
-            out.warning("open-fonts-not-added", error, 1);
+            out.warning("open-fonts-not-added", &error, 1);
             0
         }
     }
@@ -190,6 +190,6 @@ fn open_fonts(fonts: &mut FontDatabase, out: &mut Out<'_>) -> usize {
 
 /// A build without the open fonts adds none.
 #[cfg(not(feature = "open-fonts"))]
-fn open_fonts(_fonts: &mut FontDatabase, _out: &mut Out<'_>) -> usize {
+fn open_fonts(_fonts: &mut FontDatabase, _out: &mut dyn Notes) -> usize {
     0
 }

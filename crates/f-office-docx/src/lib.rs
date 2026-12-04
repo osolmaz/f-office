@@ -6,6 +6,7 @@
 #![deny(clippy::float_arithmetic)]
 
 mod art_pictures;
+pub mod blank;
 mod body;
 mod buffers;
 mod character_class;
@@ -26,15 +27,16 @@ mod lengths;
 mod lines;
 mod math;
 mod mode;
-pub mod named_edits;
 mod note_setup;
 mod ns;
 mod numbering;
 mod numbers;
 pub mod on_off;
+pub mod package_check;
 mod params;
 mod parts;
 mod pass_loop;
+pub mod patch;
 mod picture;
 #[cfg(feature = "development")]
 pub mod profile;
@@ -47,6 +49,7 @@ pub mod quirks;
 #[cfg(not(feature = "development"))]
 mod quirks;
 mod reader;
+mod reference_check;
 mod revisions;
 mod smartart;
 mod source_span;
@@ -1093,9 +1096,10 @@ struct LoadedMain {
 }
 
 /// Reads the main document part and its companion parts. When the main XML is UTF-8 and contains
-/// no tracked changes or cross-block features (`commentRange*`, `fldSimple`, `instrText`,
-/// top-level `sdt`/`AlternateContent`), streams `<w:body>` children one block at a time without
-/// constructing a whole-document XML tree; otherwise parses into the compact flat-arena tree.
+/// no tracked changes, VML shape type definitions, or cross-block features (`commentRange*`,
+/// `fldSimple`, `instrText`, top-level `sdt`/`AlternateContent`), streams `<w:body>` children one
+/// block at a time without constructing a whole-document XML tree; otherwise parses into the
+/// compact flat-arena tree.
 fn read_main_document(
     package: &Package,
     image_loader: &Arc<PackageImageLoader>,
@@ -1115,9 +1119,12 @@ fn read_main_document(
         &package.limits().xml,
     )
     .map_err(Error::Xml)?;
+    let has_vml_shapetype =
+        std::str::from_utf8(&main_bytes).is_ok_and(|text| text.contains("shapetype"));
     if let Some(streamed) = streamed
         && !streamed.has_revisions
         && !streamed.has_cross_block_features
+        && !has_vml_shapetype
     {
         return read_main_streamed(
             package,
@@ -1347,6 +1354,8 @@ fn build_sections(
             footers,
             borders: part.borders,
             notes: part.notes.over(settings.notes),
+            footnotes_beneath_text: part.notes.footnotes.position
+                == Some(NotePosition::BeneathText),
         })
     })
 }
@@ -1381,7 +1390,12 @@ fn warn_of_note_positions(
         });
     };
     for section in sections {
-        if !notes.by_id.is_empty() && section.notes.footnotes.position != NotePosition::PageBottom {
+        if !notes.by_id.is_empty()
+            && !matches!(
+                section.notes.footnotes.position,
+                NotePosition::PageBottom | NotePosition::BeneathText
+            )
+        {
             warn(Feature::FootnotePosition);
         }
         if !endnotes.by_id.is_empty() && section.notes.endnotes.position == NotePosition::SectionEnd

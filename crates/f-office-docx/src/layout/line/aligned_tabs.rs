@@ -59,8 +59,10 @@ impl Default for TabTexts {
 /// Whether `placed` is a tab to a right or a center stop that moved the text after it, and
 /// whether it is a center stop.
 fn aligned_tab(placed: &Placed) -> Option<bool> {
-    if !matches!(placed.piece, Piece::Tab(_) | Piece::PositionTab(..))
-        || placed.advance <= Length::ZERO
+    if !matches!(
+        placed.piece,
+        Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..)
+    ) || placed.advance <= Length::ZERO
     {
         return None;
     }
@@ -195,13 +197,46 @@ impl TabTexts {
         }
     }
 
-    /// Ends the open text at `piece` when it is neither a glyph nor a check box, where the width
-    /// that its stop takes ends too ([`following_width`]), with [`Self::close`].
+    /// Ends the open text at a tab or break, keeps it open across glyphs, check boxes, and
+    /// zero-width marks, and drops dot-based re-alignment for a segment containing inline
+    /// objects, rules, or math shifts whose width does not come from glyph steps alone.
     pub(super) fn at_piece(&mut self, piece: Piece, device: &Device, edge: &EdgeSteps) {
-        if !matches!(piece, Piece::Glyph(_) | Piece::CheckBox { .. }) {
-            self.close(device, edge);
-            if let Self::Place { offset, .. } = self {
-                *offset = Length::ZERO;
+        match piece {
+            Piece::Glyph(_)
+            | Piece::CheckBox { .. }
+            | Piece::Note(_, _)
+            | Piece::Endnote(_)
+            | Piece::NoteMarkEnd(_)
+            | Piece::EndnoteMarkEnd(_)
+            | Piece::DropDownEnd(_)
+            | Piece::Comment(_)
+            | Piece::Anchor(_) => {}
+            Piece::Tab(_)
+            | Piece::LabelTab(_)
+            | Piece::PositionTab(..)
+            | Piece::LineBreak(_)
+            | Piece::PageBreak
+            | Piece::ColumnBreak
+            | Piece::Strut(_)
+            | Piece::Clear => {
+                self.close(device, edge);
+                if let Self::Place { offset, .. } = self {
+                    *offset = Length::ZERO;
+                }
+            }
+            Piece::Shift(_)
+            | Piece::Advance(_)
+            | Piece::Object { .. }
+            | Piece::Rule { .. }
+            | Piece::Bar { .. }
+            | Piece::Vinculum { .. }
+            | Piece::Diagonal { .. } => {
+                if let Self::Find { open, .. } = self {
+                    *open = None;
+                }
+                if let Self::Place { offset, .. } = self {
+                    *offset = Length::ZERO;
+                }
             }
         }
     }

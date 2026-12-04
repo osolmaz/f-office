@@ -78,6 +78,15 @@ pub enum Warning {
         /// The side's size, in points (`w:sz`).
         size: u32,
     },
+    /// A page border's side of a style that the target draws as pieces, such as `wave`, that
+    /// the layout leaves out because the caller gave no mask of one of its pieces
+    /// ([`crate::ArtPictures`]): the style and the size.
+    BorderPiecesNotDrawn {
+        /// The style, as the schema spells it.
+        style: &'static str,
+        /// The side's size, in eighths of a point (`w:sz`).
+        size: u32,
+    },
     /// A font family that the document asks for and that a face of another family draws: the
     /// family asked for, and the family and version of the face that draws it, when the caller
     /// knows them, with how its layout stands to the family's.
@@ -1043,6 +1052,7 @@ impl Warning {
             },
             Self::WrapPolygonSkipped { .. } => "wrap-polygon-skipped",
             Self::ArtBorderNotDrawn { .. } => "art-border-not-drawn",
+            Self::BorderPiecesNotDrawn { .. } => "border-pieces-not-drawn",
             Self::FontSubstituted { .. } => "font-substituted",
             Self::TextNotDrawn { .. } => "text-not-drawn",
             Self::FontNotFound { .. } => "font-not-found",
@@ -1085,6 +1095,7 @@ impl Warning {
             Self::ScriptNotShaped { .. } => Some("script-not-shaped"),
             Self::FontFileNotRead { .. } => Some("font-file-not-read"),
             Self::ArtBorderNotDrawn { .. } => Some("art-border-not-drawn"),
+            Self::BorderPiecesNotDrawn { .. } => Some("border-pieces-not-drawn"),
             Self::WrapPolygonSkipped { .. } => Some("wrap-approximated"),
             Self::ValueNotSupported { .. } | Self::FeatureNotSupported { .. } => {
                 Some("feature-approximated")
@@ -1452,6 +1463,11 @@ impl fmt::Display for Warning {
                 f,
                 "a page border side of the art style {style} at {size} pt is not drawn: the \
                  caller gave no picture of it"
+            ),
+            Self::BorderPiecesNotDrawn { style, size } => write!(
+                f,
+                "a page border side of the style {style} at {size} eighths of a point is not \
+                 drawn: the caller gave no mask of one of its pieces"
             ),
             Self::FontSubstituted {
                 asked,

@@ -195,6 +195,13 @@ impl ModeRules {
         !self.holds_from(params::NUMBERING_INDENT_SETTING_MODE)
     }
 
+    /// Whether `w:splitPgBreakAndParaMark` keeps the paragraph-mark line after a page break at
+    /// the end of a paragraph (before `SPLIT_MARK_IGNORED_MODE`).
+    #[must_use]
+    pub fn splits_page_break_mark(self) -> bool {
+        !self.holds_from(params::SPLIT_MARK_IGNORED_MODE)
+    }
+
     /// Whether the outer edge of a table's left border, and not the text of its first cell,
     /// sits at the table indent (`EDGE_ALIGNED_MODE`). A nested table has this in every mode
     /// ([`Self::for_table`]).
@@ -339,6 +346,14 @@ impl ModeRules {
         self.holds_from(params::NOTE_NARROW_CONTINUATION_MODE)
     }
 
+    /// Whether every footnote of a line starts on the line's page, and not only the first, the
+    /// footnotes after one without room going on to the next page whole
+    /// (`NOTES_OF_LINE_TOGETHER_MODE`).
+    #[must_use]
+    pub fn keeps_notes_of_line_together(self) -> bool {
+        self.holds_from(params::NOTES_OF_LINE_TOGETHER_MODE)
+    }
+
     /// Whether a row with `w:cantSplit` splits in a table with `w:tblpPr`
     /// (`PLACED_ROW_SPLITS_MODE`).
     #[must_use]
@@ -478,6 +493,14 @@ impl ModeRules {
     #[must_use]
     pub fn adjusts_grid_right_indent(self) -> bool {
         !self.holds_from(params::GRID_RIGHT_INDENT_STOP_MODE)
+    }
+
+    /// Whether a direct `w:pPr/w:rPr/w:sz` matching `w:docDefaults` inside a table cell yields to
+    /// `Normal`'s font size when `overrideTableStyleFontSizeAndJustification` is unset (before
+    /// `TABLE_MARK_DEFAULT_SIZE_STOP_MODE`).
+    #[must_use]
+    pub fn drops_table_mark_default_size(self) -> bool {
+        !self.holds_from(params::TABLE_MARK_DEFAULT_SIZE_STOP_MODE)
     }
 
     /// How the edge check rounds the shares of a justified line's free space that it counts on

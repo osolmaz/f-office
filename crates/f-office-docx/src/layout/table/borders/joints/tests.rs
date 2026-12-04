@@ -41,6 +41,7 @@ fn across(
             color: Rgb::default(),
             dash: None,
             side: Some((number, border)),
+            closing: false,
         })
         .collect()
 }
@@ -60,6 +61,7 @@ fn down(
             color: Rgb::default(),
             dash: None,
             side: Some((number, border)),
+            closing: false,
         })
         .collect()
 }

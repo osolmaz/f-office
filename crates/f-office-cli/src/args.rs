@@ -4,14 +4,17 @@
 use std::fmt;
 use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use f_office::{Address, Target};
+use f_office::{Address, Length, Target};
+use serde::Serialize;
 
 use crate::Environment;
+use crate::context::GlobalOptions;
 use crate::failure::{ErrorKind, Failure};
 use crate::output::Format;
 
@@ -50,14 +53,15 @@ Fonts:
 
 Exit codes:
   0   success
-  1   pages-differ: foffice diff found a page that changed, was added or was removed
+  1   pages-differ: foffice diff found a page that changed, was added or was removed;
+      file-has-errors: foffice check found a finding that is an error
   2   usage: an unknown option or a wrong value, such as a page range, an address or a key
       of the configuration
   3   input-unreadable: the input file cannot be read
   4   not-docx: the file is not a DOCX package, or its content cannot be laid out
   5   no-fonts: no font file was found in the font folders, in a build without the open fonts
   6   font-folder: a folder of --fonts cannot be read
-  7   output-exists: an output file exists, and --force is not given
+  7   output-exists: an output file exists, and --overwrite is not given
   8   output-unwritable: an output file or folder cannot be written
   9   page-out-of-range: --pages names a page past the last page
   10  address-not-found: --at names a block that the body does not have
@@ -65,6 +69,8 @@ Exit codes:
   12  target: the target's profile or font environment does not read, a fault of foffice
   13  edit-list: the edit list is not JSON, or an entry of it is not an edit
   14  edit-not-made: an edit does not fit the file, or the edited file does not open in F-Office
+  15  limit-exceeded: a call asks for more than a named limit, such as --dpi above 600
+  16  path-not-allowed: a path lies outside the folders of --allow
 
 Configuration:
   The configuration is the setup of Word's machine that changes its pages: the target, the
@@ -74,115 +80,165 @@ Configuration:
   the keys.
 
 Examples:
+  foffice new report.docx --page letter
   foffice convert report.docx --to pdf --outdir out
   foffice convert report.docx --to pdf --set printer.dots_per_inch=1200
   foffice convert report.docx --to png --pages 2-3 --dpi 96
   foffice read report.docx
   foffice read report.docx --at t2 --format json
-  foffice read report.docx --part word/document.xml --at 'w:body/w:p[3]'
+  foffice read report.docx --part word/document.xml --at 'w:document/w:body/w:p[3]'
   foffice edit report.docx edits.json --out report-2.docx
+  foffice check report-2.docx
   foffice diff report.docx report-2.docx --pages 2-3
   foffice config --config my-office.toml
   foffice skill --outdir .agents/skills";
+
+/// The text after the help of `foffice new`.
+const NEW_AFTER_HELP: &str = "\
+The new file holds one empty paragraph in one section, with the page's size, its side and its
+margins, and the header and footer half an inch from the edges. Its text is 11 pt Arial, and it
+has the styles Normal, Title, Heading1 to Heading3, Caption, ListParagraph and TableGrid, a
+bullet list (w:numId 1) and a numbered list (w:numId 2), and compatibility mode 15. No file is
+written when FILE exists, unless --overwrite.
+
+Examples:
+  foffice new report.docx
+  foffice new letter.docx --page letter --margins 2.5cm
+  foffice new wide.docx --landscape --overwrite";
 
 /// The text after the help of `foffice convert`.
 const CONVERT_AFTER_HELP: &str = "\
 A PDF file holds every page, and its name is the input's name with .pdf unless --out names the
 file. Page images are PNG files, one for each page, named NAME-N.png with the page's number from
 1, padded with zeros to the digits of the last page. No file is written when one of them exists,
-unless --force.
+unless --overwrite.
 
 Examples:
   foffice convert report.docx --to pdf --outdir out
   foffice convert report.docx --to pdf --out out/report.pdf
   foffice convert report.docx --to png --pages 3
-  foffice convert report.docx --to png --pages 2-4 --dpi 150 --outdir pages --force";
+  foffice convert report.docx --to png --pages 2-4 --dpi 150 --outdir pages --overwrite";
 
 /// The text after the help of `foffice read`.
 const READ_AFTER_HELP: &str = "\
 Each line is a paragraph or a table of the body, in the order of the document, with its address,
-its kind, the pages that its lines lie on, its paragraph style and its text. The paragraphs of a
-table's cells follow the table. Tabs show as \\t and line breaks as \\n; a field that Word
+the path of its element in the main document part, its kind, the pages that its lines lie on,
+its paragraph style and its text. The paragraphs of a table's cells follow the table. Tabs show as \\t and line breaks as \\n; a field that Word
 computes, such as the page number, shows as {PAGE} or {NUMPAGES}, a note's reference as
 {FOOTNOTE} or {ENDNOTE}, and a picture or a drawing as {PICTURE}, {OBJECT} or {DRAWING}.
 Headers, footers, notes and text boxes are not listed yet.
 
-With --part, --at is the path of an element in that part, as a raw edit names it, and read
-prints the element's XML as the part holds it, which a raw edit can take as its expect.
+With --part, --at is a path in that part, as an operation names it and as the lines give it for
+word/document.xml, and read prints each node that it matches as an expect takes it: an element's
+XML as the part holds it, an attribute's value or an element's text. A step without [N] or
+[@name='value'] matches every child of its name, and // in place of / matches at any depth, so
+a path can match several nodes: then read prints each one's own path before it, the path that an
+operation's at takes. An operation's at must match exactly one node.
 
 Examples:
   foffice read report.docx
   foffice read report.docx --at p12
   foffice read report.docx --at t2/r4 --format agent
   foffice read report.docx --format json --fonts fonts --no-system-fonts
-  foffice read report.docx --part word/styles.xml --at \"w:style[@w:styleId='Heading1']\"";
+  foffice read report.docx --part word/styles.xml --at \"w:styles/w:style[@w:styleId='Heading1']\"
+  foffice read report.docx --part word/document.xml --at w:document//w:drawing --format agent";
 
 /// The text after the help of `foffice edit`.
 const EDIT_AFTER_HELP: &str = "\
-The edit list is a JSON list of edits, made all or none: when one edit fails, nothing is
-written. Each address names the file as it was before the list, so addresses do not move.
+The edit list is a JSON list of patch operations after XML Patch (RFC 5261), made all or none:
+when one operation fails, nothing is written. Each target names the file as it was before the
+list, so addresses and paths do not move.
 
-The named edits change the block of the body at an address, as foffice read prints it:
-  {\"op\": \"replace\", \"at\": \"p12\", \"find\": \"30 days\", \"with\": \"45 days\"}
-  {\"op\": \"insert-after\", \"at\": \"p12\", \"text\": \"A new paragraph.\"}
-  {\"op\": \"insert-before\", \"at\": \"t2\", \"text\": \"Table 2\", \"style\": \"Caption\"}
-  {\"op\": \"delete\", \"at\": \"t2/r4\"}
-  {\"op\": \"style\", \"at\": \"p3\", \"style\": \"heading 1\"}
-  {\"op\": \"set-text\", \"at\": \"t2/r4/c3\", \"text\": \"45\"}
-  {\"op\": \"insert-row-after\", \"at\": \"t2/r4\", \"cells\": [\"Total\", \"45\"]}
-  {\"op\": \"comment\", \"at\": \"p12\", \"find\": \"30 days\", \"text\": \"Check this.\"}
-  {\"op\": \"insert-image-after\", \"at\": \"p4\", \"image\": \"chart.png\", \"alt\": \"Sales\", \"width\": \"12cm\"}
-  replace  replaces text that the paragraph holds once, also text across runs; a match across
-           a tab, a break, a field code or an equation, or across the edge of a hyperlink, a
-           content control or a field, is an error, and the text of an equation, which foffice
-           read shows too, takes no replace
-  insert-before, insert-after
-           add a paragraph of the text: next to a paragraph, with its properties without its
-           section break, or with the next style of its style; next to a table, with none; the
-           edit's style, an ID or a name, comes first
-  delete   removes a paragraph, a table or a row; a paragraph that holds one end of a bookmark,
-           comment or permission range whose other end is elsewhere is an error
-  style    gives a paragraph a style by its ID or its name
-  set-text replaces all the text of a paragraph, with the formatting of its first run, or of a
-           cell, which keeps one paragraph with the properties of its first paragraph
-  insert-row-before, insert-row-after
-           add a row with the properties of the row and of each of its cells, and the texts of
-           cells, the first cells first; a new cell continues a vertical merge that goes on
-           past it
-  comment  adds a comment around the paragraph's content, or around the text find, which
-           follows the rules of replace; the author is the edit's author, else --author
-  insert-image-before, insert-image-after
-           add a paragraph, as an insert does, with one PNG or JPEG picture; image is the
-           file's path, read from the current folder, and its format comes from its first
-           bytes; alt describes it; width and height are lengths such as 12cm, 4in or 200pt,
-           and the other keeps the aspect; with neither, the picture takes its own size at its
-           resolution, or 96 pixels per inch, made smaller to the width of the text column
-A file with tracked changes takes no named edit. After named edits, the new file must have the
-text blocks that they make, or nothing is written.
+  op       add, replace or remove
+  part     the part, such as word/styles.xml; the main document part when it is left out
+  at       an address that foffice read prints, such as p12 or t2/r4/c1/p1, or a path from the
+           part's root element, such as w:document/w:body/w:p[3]/w:pPr/w:jc/@w:val: each step a
+           name with an optional [N], from 1 among the siblings of that name, or
+           [@prefix:name='value'], with the prefixes that the root element declares; an
+           attribute (@prefix:name) or text() may end it; leave at out to change a whole part
+  text     a range of the paragraph's text, which it holds once, also across runs
+  pos      before, after, prepend or append, for add
+  value    the new content: XML for an element or a part, plain text for an attribute, a text
+           node or a range of text
+  file     the path of a part's new content, such as a picture
+  comment  {author, initials, date, value}: a comment on the paragraph or on its range of
+           text; the author is --author when it is left out
+  inline   {file, descr, cx, cy}: a picture in line with the text, before or after a block in
+           a paragraph of its own, or at the start or the end of a paragraph; cx and cy are
+           lengths such as 12cm, 4in or 200pt, or EMUs, and the other keeps the aspect; with
+           neither, the picture takes its own size, no wider than the text column
+  expect   the element, the attribute or the text as it is now; required to replace or remove
+           an element; foffice read FILE --part PART --at PATH prints it
+  rel      {from, id}: the relationship to a new part, from the part from with the ID id,
+           which no relationship of that part has
 
-The raw edit replaces the XML of one element of any XML part:
-  {\"op\": \"xml\", \"part\": \"word/document.xml\", \"at\": \"w:body/w:p[3]\", \"expect\": \"...\", \"xml\": \"...\"}
-  part     the part's name, such as word/document.xml or word/styles.xml
-  at       the path of the element: steps below the part's root element, each a name with an
-           optional [N], from 1 among the siblings of that name only, or [@prefix:name='value'];
-           the prefixes are those that the root element declares
-  expect   the element as the edit expects it; foffice read FILE --part PART --at PATH prints
-           it. It must equal the element by namespace: names by their URI, attributes in any
-           order, text exactly
-  xml      the new XML: one element, several, or none to delete the element; each prefix must
-           be declared at the element's place or in the new XML
-Two edits of one element, or of an element and an element in it, are an error.
+  {\"op\": \"replace\", \"at\": \"p12\", \"text\": \"30 days\", \"value\": \"45 days\"}
+  {\"op\": \"replace\", \"at\": \"w:document/w:body/w:p[3]/w:pPr/w:jc/@w:val\", \"value\": \"center\"}
+  {\"op\": \"add\", \"at\": \"p12\", \"pos\": \"after\", \"value\": \"<w:p><w:r><w:t>New.</w:t></w:r></w:p>\"}
+  {\"op\": \"remove\", \"at\": \"t2/r4\", \"expect\": \"<w:tr>...</w:tr>\"}
+  {\"op\": \"add\", \"at\": \"p12\", \"text\": \"45 days\", \"comment\": {\"author\": \"Ann\", \"value\": \"Was 30.\"}}
+  {\"op\": \"add\", \"at\": \"p4\", \"pos\": \"after\", \"inline\": {\"file\": \"chart.png\", \"descr\": \"Sales\", \"cx\": \"12cm\"}}
+  {\"op\": \"add\", \"part\": \"word/header1.xml\", \"value\": \"<w:hdr ...>...</w:hdr>\", \"rel\": {\"from\": \"word/document.xml\", \"id\": \"rIdH1\"}}
+
+A range of text across a tab, a break, a field code or an equation, or across the edge of a
+hyperlink, a content control or a field, is an error, and new text takes the formatting of the
+run that it joins. An expect equals the node by namespace: names by their URI, attributes in
+any order, text exactly. An operation that changes a node conflicts with every other operation
+on it or inside it; several adds at one place keep the order of the list. A file with tracked
+changes takes no range of text, comment or picture. A remove of a part also removes its
+content type and the relationships to it.
 
 After the edits, foffice lays out the new file and prints the pages whose display list changed,
-the pages added and removed, and each new warning. When the new file does not open in F-Office,
-nothing is written. --out is written through a temporary file and a rename, and --dry-run makes
-the same checks without writing.
+the pages added and removed, and each new warning. When the new file has more errors of the
+package check (foffice check) of one kind in one part than the file before, or does not open in
+F-Office, nothing is written. When the operations change blocks in a way that F-Office knows,
+the new file must also have the text blocks that they make. --out is written through a temporary file
+and a rename, and --dry-run makes the same checks without writing.
 
 Examples:
-  foffice read report.docx --part word/document.xml --at 'w:body/w:p[3]'
+  foffice read report.docx --part word/document.xml --at 'w:document/w:body/w:p[3]'
   foffice edit report.docx edits.json --dry-run
   foffice edit report.docx edits.json --out report-2.docx
-  foffice edit report.docx - --out report.docx --force < edits.json";
+  foffice edit report.docx - --out report.docx --overwrite < edits.json";
+
+/// The text after the help of `foffice check`.
+const CHECK_AFTER_HELP: &str = "\
+check reads the package of a DOCX file, the XML of its parts against the schemas of ECMA-376,
+and the references between and inside its parts, and prints each fault that it finds: its severity, its kind, its part, the path of its element in
+the part when it has one, and what fixes it. It lays out nothing and needs no fonts.
+
+The package: each part has a content type, by a Default for its extension or an Override for its
+name; the target of each relationship in the package is a part that the package holds, of a
+content type that fits the relationship's type; no two relationships of one part share an ID;
+and the package names its main document.
+
+The schemas, in each XML part whose root element ECMA-376 Transitional declares: the order and
+the number of each element's children, the elements and attributes of the schemas' namespaces
+that an element does not allow, the attributes that it needs, and the values of attributes and
+of text. An element or attribute of a namespace that mc:Ignorable names, or of Word's own
+extensions (http://schemas.microsoft.com/office/...), is passed over; mc:AlternateContent counts
+as the content of its mc:Fallback; any other namespace is a fault.
+
+The references, in the main document and its headers, footers, notes, comments, styles and
+numbering: each r:id, r:embed and r:link names a relationship of its part, of a type that fits
+its element; each comment range start, end and reference names a comment of the comments part,
+and each range has a start and an end; each w:numId other than 0 names a w:num; each w:pStyle,
+w:rStyle and w:tblStyle names a style that the styles part defines; and no two drawings
+(wp:docPr) or bookmarks (w:bookmarkStart) share an ID. The content of an mc:Fallback counts for
+its relationships only.
+
+A finding is a warning when the target's Word opens a file that has it, such as a style that
+the styles part does not define, and an error when Word refuses such a file or when its outcome
+is not known, such as a part that is not XML. The path of a finding is the one that foffice
+read FILE --part PART --at PATH takes.
+
+The exit code is 0 when no finding is an error and 1 when one is; errors of the command have
+their own codes from 2.
+
+Examples:
+  foffice check report.docx
+  foffice check report.docx --format json
+  foffice check report.docx --format quiet";
 
 /// The text after the help of `foffice diff`.
 const DIFF_AFTER_HELP: &str = "\
@@ -249,15 +305,31 @@ the binary that prints it, so make it again after an update.
 Examples:
   foffice skill
   foffice skill --outdir .agents/skills
-  foffice skill --outdir .claude/skills --force";
+  foffice skill --outdir .claude/skills --overwrite";
+
+/// The text after the help of `foffice mcp`.
+#[cfg(feature = "mcp")]
+const MCP_AFTER_HELP: &str = "\
+The server speaks MCP on stdin and stdout, one JSON-RPC message on each line, and writes its start
+errors and the warnings of its fonts to stderr. Its tools are new, read, edit, check, diff and
+convert, the commands of foffice with the same names and arguments; diff and convert give their
+images in their results when a call names no output folder. The global options apply to every
+call: the target, the configuration, the fonts and the --allow folders, which limit the files
+that the calls read and write. --format does not apply.
+
+Examples:
+  foffice mcp
+  foffice mcp --allow ~/documents --fonts ~/fonts
+  claude mcp add foffice -- foffice mcp --allow .";
 
 /// `foffice`: Word's pages and text of a DOCX file, for agents and people.
 #[derive(Debug, Parser)]
 #[command(
     name = "foffice",
     version,
-    about = "Converts DOCX files to PDF files or page images with Word's pages, prints their \
-             text with addresses, edits them, and shows where two files' pages differ.",
+    about = "Makes blank DOCX files, converts DOCX files to PDF files or page images with Word's \
+             pages, prints their text with addresses, edits them, checks them for faults, and \
+             shows where two files' pages differ.",
     after_help = MAIN_AFTER_HELP,
     propagate_version = true
 )]
@@ -289,12 +361,38 @@ pub(crate) struct Cli {
     /// Add only the fonts of the --fonts folders, not those of the system.
     #[arg(long, global = true)]
     pub(crate) no_system_fonts: bool,
+    /// A folder that the command may read and write files in. Give it more than once for more
+    /// folders. Without it, any path that the user can reach.
+    #[arg(long, global = true, value_name = "DIR")]
+    pub(crate) allow: Vec<PathBuf>,
 }
 
 impl Cli {
+    /// Whether `--format` was given.
+    pub(crate) const fn has_format(&self) -> bool {
+        self.format.is_some()
+    }
+
+    /// The global options, which the command context takes.
+    pub(crate) fn global_options(&self) -> GlobalOptions {
+        GlobalOptions {
+            target: self.target,
+            config: self.config.clone(),
+            set: self.set.clone(),
+            fonts: self.fonts.clone(),
+            no_system_fonts: self.no_system_fonts,
+            allow: self.allow.clone(),
+        }
+    }
+
     /// The output format: the one that `--format` chooses, else agent output when an agent runs
     /// the command, else human output.
     pub(crate) fn format(&self, environment: &Environment) -> Format {
+        // The MCP server writes its start output for a person, whatever runs it.
+        #[cfg(feature = "mcp")]
+        if matches!(self.command, Command::Mcp) {
+            return Format::Human;
+        }
         self.format.unwrap_or(if environment.agent {
             Format::Agent
         } else {
@@ -306,6 +404,10 @@ impl Cli {
 /// A command of `foffice`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Makes a blank DOCX file: one empty paragraph on a page of the size and margins that it
+    /// is given, with the styles, the lists and the settings that a new document starts from.
+    #[command(after_help = NEW_AFTER_HELP)]
+    New(NewArgs),
     /// Converts a DOCX file to a PDF file, or to a PNG image for each page.
     #[command(after_help = CONVERT_AFTER_HELP)]
     Convert(ConvertArgs),
@@ -316,6 +418,11 @@ pub(crate) enum Command {
     /// Makes the edits of an edit list, all or none, and prints the pages that changed.
     #[command(after_help = EDIT_AFTER_HELP)]
     Edit(EditArgs),
+    /// Prints the faults of the package of a DOCX file, of the XML of its parts against the
+    /// schemas and of the references between and inside its parts, each with its part, the path
+    /// of its element and its fix.
+    #[command(after_help = CHECK_AFTER_HELP)]
+    Check(CheckArgs),
     /// Prints the pages that differ between two DOCX files, and draws an image of each changed
     /// region of a changed page.
     #[command(after_help = DIFF_AFTER_HELP)]
@@ -328,6 +435,54 @@ pub(crate) enum Command {
     /// folder of skills.
     #[command(after_help = SKILL_AFTER_HELP)]
     Skill(SkillArgs),
+    /// Serves the commands as tools of the Model Context Protocol (MCP) on stdin and stdout,
+    /// until stdin ends.
+    #[cfg(feature = "mcp")]
+    #[command(after_help = MCP_AFTER_HELP)]
+    Mcp,
+}
+
+/// The arguments of `foffice new`.
+#[derive(Debug, Args)]
+pub(crate) struct NewArgs {
+    /// The DOCX file to make, in a folder that is made when it does not exist.
+    pub(crate) file: PathBuf,
+    /// The size of the paper.
+    #[arg(long, value_enum, default_value_t = PageSize::A4)]
+    pub(crate) page: PageSize,
+    /// Turn the page on its side, wider than it is tall.
+    #[arg(long)]
+    pub(crate) landscape: bool,
+    /// The margin on each side of the page, a length such as 2.5cm, 1in or 72pt.
+    #[arg(long, value_name = "LENGTH", default_value = "1in")]
+    pub(crate) margins: Length,
+    /// Overwrite FILE when it exists.
+    #[arg(long)]
+    pub(crate) overwrite: bool,
+}
+
+/// The size of the paper of a blank document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+#[cfg_attr(
+    feature = "mcp",
+    derive(serde::Deserialize, schemars::JsonSchema),
+    serde(rename_all = "lowercase")
+)]
+pub(crate) enum PageSize {
+    /// A4, 210 by 297 mm.
+    #[default]
+    A4,
+    /// US Letter, 8.5 by 11 in.
+    Letter,
+}
+
+impl From<PageSize> for f_office::PageSize {
+    fn from(page: PageSize) -> Self {
+        match page {
+            PageSize::A4 => Self::A4,
+            PageSize::Letter => Self::Letter,
+        }
+    }
 }
 
 /// The arguments of `foffice skill`.
@@ -339,7 +494,14 @@ pub(crate) struct SkillArgs {
     pub(crate) outdir: Option<PathBuf>,
     /// Overwrite foffice/SKILL.md when it exists.
     #[arg(long, requires = "outdir")]
-    pub(crate) force: bool,
+    pub(crate) overwrite: bool,
+}
+
+/// The arguments of `foffice check`.
+#[derive(Debug, Args)]
+pub(crate) struct CheckArgs {
+    /// The DOCX file.
+    pub(crate) file: PathBuf,
 }
 
 /// The arguments of `foffice diff`.
@@ -356,17 +518,17 @@ pub(crate) struct DiffArgs {
     /// The folder of the region images, which is made when it does not exist.
     #[arg(long, value_name = "DIR", default_value = ".")]
     pub(crate) outdir: PathBuf,
-    /// The resolution at which the pages are compared, in pixels per inch. The region images
-    /// have twice it.
+    /// The resolution at which the pages are compared, in pixels per inch, at most 300. The
+    /// region images have twice it.
     #[arg(long, value_name = "DPI", default_value = "96")]
     pub(crate) dpi: NonZeroU32,
     /// The most region images that one run draws; the regions past it are listed without an
     /// image. 0 draws none.
-    #[arg(long, value_name = "N", default_value_t = 20)]
+    #[arg(long, value_name = "N", default_value_t = crate::diff::DEFAULT_MAX_REGIONS)]
     pub(crate) max_regions: usize,
     /// Overwrite region images that exist.
     #[arg(long)]
-    pub(crate) force: bool,
+    pub(crate) overwrite: bool,
 }
 
 /// The arguments of `foffice edit`.
@@ -376,15 +538,15 @@ pub(crate) struct EditArgs {
     pub(crate) file: PathBuf,
     /// The edit list: a JSON file, or - for stdin.
     pub(crate) edits: PathBuf,
-    /// The edited DOCX file to write.
+    /// The edited DOCX file to write, in a folder that is made when it does not exist.
     #[arg(long, value_name = "OUT", required_unless_present = "dry_run")]
     pub(crate) out: Option<PathBuf>,
-    /// Make the edits and the checks, and write nothing.
+    /// Make the operations and the checks, and write nothing.
     #[arg(long)]
     pub(crate) dry_run: bool,
     /// Overwrite --out when it exists.
     #[arg(long)]
-    pub(crate) force: bool,
+    pub(crate) overwrite: bool,
     /// The author of each comment of the list that names none.
     #[arg(long, value_name = "NAME")]
     pub(crate) author: Option<String>,
@@ -408,12 +570,13 @@ pub(crate) struct ConvertArgs {
     /// every page.
     #[arg(long, value_name = "PAGES")]
     pub(crate) pages: Option<PageRange>,
-    /// The resolution of the page images, in pixels per inch.
-    #[arg(long, value_name = "DPI", default_value = "96")]
-    pub(crate) dpi: NonZeroU32,
+    /// The resolution of the page images, in pixels per inch, at most 600; 96 when not given.
+    /// Valid only with --to png.
+    #[arg(long, value_name = "DPI")]
+    pub(crate) dpi: Option<NonZeroU32>,
     /// Overwrite output files that exist.
     #[arg(long)]
-    pub(crate) force: bool,
+    pub(crate) overwrite: bool,
 }
 
 /// What `foffice convert` writes.
@@ -431,23 +594,29 @@ pub(crate) struct ReadArgs {
     /// The DOCX file.
     pub(crate) file: PathBuf,
     /// Print only the block at this address and the blocks in it, such as p12, t2 or t2/r4.
-    /// With --part, the path of an element in that part, such as w:body/w:tbl/w:tr.
+    /// With --part, a path in that part from its root element, such as
+    /// w:document/w:body/w:tbl/w:tr or w:document/w:body/w:p/w:pPr/w:jc/@w:val, which may
+    /// match several nodes, such as w:document//w:drawing at any depth.
     #[arg(long, value_name = "ADDRESS")]
     pub(crate) at: Option<String>,
-    /// Print the XML of the element at the path of --at in this part, such as word/styles.xml,
-    /// as a raw edit's expect takes it.
+    /// Print each node that the path of --at matches in this part, such as word/styles.xml,
+    /// as an operation's expect takes it, with its own path.
     #[arg(long, value_name = "PART", requires = "at")]
     pub(crate) part: Option<String>,
+    /// Print only the blocks with a line on these pages, one page or a range from 1, such as 3
+    /// or 2-4. Not with --part.
+    #[arg(long, value_name = "PAGES")]
+    pub(crate) pages: Option<PageRange>,
 }
 
-/// What `foffice read --at` names: a block of the body, or, with `--part`, an element of a
-/// part.
+/// What `foffice read --at` names: a block of the body, or, with `--part`, the nodes of a part
+/// that a path matches.
 #[derive(Debug)]
 pub(crate) enum ReadAt {
     /// The block at an address and the blocks in it.
     Block(Address),
-    /// The element at a path of a part.
-    Element {
+    /// The nodes of a part that a path matches.
+    Nodes {
         /// The part.
         part: String,
         /// The path.
@@ -469,7 +638,7 @@ impl ReadArgs {
             Failure::new(ErrorKind::Usage, format!("--at {at}: {error}"))
         };
         Ok(Some(match &self.part {
-            Some(part) => ReadAt::Element {
+            Some(part) => ReadAt::Nodes {
                 part: part.clone(),
                 path: at.parse().map_err(|error| usage(&error))?,
             },
@@ -485,14 +654,29 @@ fn target_parser() -> impl clap::builder::TypedValueParser<Value = Target> {
 }
 
 /// The pages from `first` to `last`, each counted from 1, as `--pages` names them: `3` or
-/// `2-4`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `2-4`. A reply writes it as `{"first": N, "last": M}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub(crate) struct PageRange {
     first: NonZeroUsize,
     last: NonZeroUsize,
 }
 
 impl PageRange {
+    /// The pages from `first` to `last`, each from 1, or none when `first` is 0 or past `last`.
+    pub(crate) fn new(first: usize, last: usize) -> Option<Self> {
+        let (first, last) = (NonZeroUsize::new(first)?, NonZeroUsize::new(last)?);
+        (first <= last).then_some(Self { first, last })
+    }
+
+    /// The pages of the page indices `indices`, which count from 0.
+    pub(crate) fn of_indices(indices: &RangeInclusive<usize>) -> Option<Self> {
+        Self::new(
+            indices.start().checked_add(1)?,
+            indices.end().checked_add(1)?,
+        )
+    }
+
     /// The first page, from 1.
     pub(crate) const fn first(self) -> NonZeroUsize {
         self.first

@@ -1,14 +1,16 @@
 //! The output files of `foffice convert` and `foffice diff`: PNG images, and the rule that no
-//! file is written when one of them exists, unless `--force`.
+//! file is written when one of them exists, unless `--overwrite`.
 
-use std::fs::File;
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use f_office::{FontDatabase, Page};
 use f_office_raster::{PixelRegion, Rasterizer};
 
-use crate::failure::{ErrorKind, Failure};
+use crate::failure::{Choice, ErrorKind, Failure, Piece, text};
 
 /// Pixel threshold above which PNG export renders in horizontal bands (~16 MiB RGBA) rather than
 /// allocating a full-page pixmap at once.
@@ -18,12 +20,6 @@ const BAND_PIXEL_BUDGET: u64 = 4 * 1024 * 1024;
 pub(crate) struct Written {
     pub(crate) path: PathBuf,
     pub(crate) bytes: Vec<u8>,
-}
-
-/// A written file entry for reporting (without keeping the encoded bytes in memory).
-pub(crate) struct ReportedFile {
-    pub(crate) path: PathBuf,
-    pub(crate) page: Option<usize>,
 }
 
 /// The PNG file of `image`, an image of the page `page`.
@@ -48,26 +44,28 @@ pub(crate) fn png(image: &f_office_raster::Pixmap, page: usize) -> Result<Vec<u8
     Ok(bytes)
 }
 
-/// Checks that none of `paths` exists unless `force` is set, and creates `outdir`.
+/// Checks that none of `paths` exists unless `overwrite` is set, and creates `outdir`.
 ///
 /// # Errors
 ///
-/// When a file exists without `force`, or `outdir` cannot be created.
+/// When a file exists without `overwrite`, or `outdir` cannot be created.
 pub(crate) fn prepare_outputs(
     paths: &[PathBuf],
     outdir: &Path,
-    force: bool,
+    overwrite: bool,
 ) -> Result<(), Failure> {
     if paths.is_empty() {
         return Ok(());
     }
-    if let Some(existing) = paths.iter().find(|path| !force && path.exists()) {
-        return Err(Failure::new(
+    if let Some(existing) = paths.iter().find(|path| !overwrite && path.exists()) {
+        return Err(Failure::of(
             ErrorKind::OutputExists,
-            format!(
-                "{} exists: pass --force to overwrite it, or choose another --outdir",
-                existing.display()
-            ),
+            vec![
+                text(format!("{} exists: pass ", existing.display())),
+                Piece::Choice(Choice::Overwrite),
+                text(" to overwrite it, or choose another "),
+                Piece::Choice(Choice::Outdir),
+            ],
         ));
     }
     std::fs::create_dir_all(outdir).map_err(|error| unwritable(outdir, &error))
@@ -190,13 +188,17 @@ fn render_failure(
     dpi: u32,
     error: f_office_raster::RasterError,
 ) -> Failure {
-    Failure::new(
+    Failure::of(
         ErrorKind::Render,
-        format!(
-            "page {page_number} of {} cannot be drawn at {dpi} pixels per inch: {error}: \
-             choose a lower --dpi, or report the file to F-Office",
-            input.display()
-        ),
+        vec![
+            text(format!(
+                "page {page_number} of {} cannot be drawn at {dpi} pixels per inch: {error}: \
+                 choose a lower ",
+                input.display()
+            )),
+            Piece::Choice(Choice::Dpi),
+            text(", or report the file to F-Office"),
+        ],
     )
 }
 
@@ -208,28 +210,164 @@ fn png_failure(page_number: usize, error: &png::EncodingError) -> Failure {
 }
 
 fn unwritable(path: &Path, error: &std::io::Error) -> Failure {
-    Failure::new(
+    Failure::of(
         ErrorKind::OutputUnwritable,
-        format!(
-            "{} cannot be written: {error}: choose an --outdir that can be written",
-            path.display()
-        ),
+        vec![
+            text(format!(
+                "{} cannot be written: {error}: choose an ",
+                path.display()
+            )),
+            Piece::Choice(Choice::Outdir),
+            text(" that can be written"),
+        ],
     )
 }
 
 /// Writes `files` into `outdir`, which is made when it does not exist and a file goes into it.
-/// When a file exists and `force` is not set, nothing is written.
+/// When a file exists and `overwrite` is not set, nothing is written.
 ///
 /// # Errors
 ///
-/// When a file exists without `force`, or a file or the folder cannot be written.
-pub(crate) fn write_all(files: &[Written], outdir: &Path, force: bool) -> Result<(), Failure> {
+/// When a file exists without `overwrite`, or a file or the folder cannot be written.
+pub(crate) fn write_all(files: &[Written], outdir: &Path, overwrite: bool) -> Result<(), Failure> {
     let paths: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
-    prepare_outputs(&paths, outdir, force)?;
+    prepare_outputs(&paths, outdir, overwrite)?;
     for file in files {
         std::fs::write(&file.path, &file.bytes).map_err(|error| unwritable(&file.path, &error))?;
     }
     Ok(())
+}
+
+/// Refuses the output file `path` when it exists and `overwrite` is not set, with a fix that
+/// names `overwrite` or another `choice`, the option that named the file.
+///
+/// # Errors
+///
+/// When `path` exists without `overwrite`.
+pub(crate) fn check_new(path: &Path, overwrite: bool, choice: Choice) -> Result<(), Failure> {
+    if overwrite || !path.exists() {
+        return Ok(());
+    }
+    Err(Failure::of(
+        ErrorKind::OutputExists,
+        vec![
+            text(format!("{} exists: pass ", path.display())),
+            Piece::Choice(Choice::Overwrite),
+            text(" to overwrite it, or choose another "),
+            Piece::Choice(choice),
+        ],
+    ))
+}
+
+/// Writes `bytes` to the file `path` through a temporary file in its folder and a rename, so
+/// that `path` holds the old bytes or the new bytes and never a part of them. The folder is made
+/// when it does not exist, as `convert` makes its output folder, so that a caller without a shell,
+/// such as an agent with the MCP server only, can write into a new folder.
+///
+/// # Errors
+///
+/// When the folder or the file cannot be written, with a fix that names `choice`, the option
+/// that named the file.
+pub(crate) fn write_new(path: &Path, bytes: &[u8], choice: Choice) -> Result<(), Failure> {
+    let unwritable = |error: std::io::Error| {
+        Failure::of(
+            ErrorKind::OutputUnwritable,
+            vec![
+                text(format!(
+                    "{} cannot be written: {error}: choose another ",
+                    path.display()
+                )),
+                Piece::Choice(choice),
+                text(" in a folder that can be written"),
+            ],
+        )
+    };
+    if let Some(folder) = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(folder).map_err(&unwritable)?;
+    }
+    let temporary = temporary_path(path);
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        // The temporary file may not exist; a failure to remove it changes nothing to report.
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.map_err(unwritable)
+}
+
+/// The temporary files of this process so far, which makes each temporary name new.
+static TEMPORARY_FILES: AtomicU64 = AtomicU64::new(0);
+
+/// A new temporary path for the file `path`, in its folder: `.NAME.foffice-PID-N.tmp`, with the
+/// process ID and a count of this process, so that two calls of one process that write into one
+/// folder do not meet.
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map_or_else(|| "file".into(), |name| name.to_string_lossy());
+    let count = TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed);
+    folder.join(format!(
+        ".{name}.foffice-{}-{count}.tmp",
+        std::process::id()
+    ))
+}
+
+/// The files of a call, written under temporary names in their folders and renamed to their names
+/// only when the call commits them, so that a call that fails or is cancelled leaves no file of
+/// its own: the temporary files that it does not commit are removed.
+#[derive(Debug, Default)]
+pub(crate) struct Staged {
+    /// Each temporary file with the name that the commit gives it.
+    files: VecDeque<(PathBuf, PathBuf)>,
+}
+
+impl Staged {
+    /// The temporary path of the file `path`, which the commit renames to `path`.
+    pub(crate) fn stage(&mut self, path: &Path) -> PathBuf {
+        let temporary = temporary_path(path);
+        self.files
+            .push_back((temporary.clone(), path.to_path_buf()));
+        temporary
+    }
+
+    /// Renames each temporary file to its name.
+    ///
+    /// # Errors
+    ///
+    /// When a file cannot be renamed; the temporary files not yet renamed are then removed.
+    pub(crate) fn commit(mut self) -> Result<(), Failure> {
+        while let Some((temporary, path)) = self.files.pop_front() {
+            if let Err(error) = std::fs::rename(&temporary, &path) {
+                // The rename failed, so the temporary file may still exist.
+                let _ = std::fs::remove_file(&temporary);
+                return Err(unwritable(&path, &error));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        for (temporary, _) in self.files.drain(..) {
+            // A temporary file that was never made has nothing to remove.
+            let _ = std::fs::remove_file(&temporary);
+        }
+    }
 }
 
 /// The name of the output files of `file`: its name without its extension.

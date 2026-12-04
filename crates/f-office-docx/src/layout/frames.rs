@@ -54,6 +54,14 @@ pub(super) fn frame_lead(previous: Option<&Previous>) -> Length {
     previous.map_or(Length::ZERO, |previous| previous.after)
 }
 
+/// Top edge of an upward frame wrap shape.
+const fn upward_wrap_top(wrap: &super::UpwardShape) -> Length {
+    match wrap {
+        super::UpwardShape::Band(band) => band.top,
+        super::UpwardShape::Square(square) => square.top,
+    }
+}
+
 impl Layout<'_> {
     /// Lays out neighbor paragraphs with equal frame properties in one frame at its own
     /// place, without moving the flow. The paragraphs stack in the frame, which is as wide
@@ -274,6 +282,35 @@ impl Layout<'_> {
         (widest_paragraph, count)
     }
 
+    /// Builds a `Square` wrap for a `FrameWrap::Around` frame spanning `[left, right]` across and
+    /// `[top, bottom]` down.
+    fn frame_square(
+        &self,
+        (left, right): (Length, Length),
+        (top, bottom): (Length, Length),
+    ) -> Square {
+        let narrowest = if self.settings.mode_rules.frames_take_narrow_pieces() {
+            NARROWEST_WRAP
+        } else {
+            FRAME_NARROWEST_PIECE
+        };
+        Square {
+            top,
+            bottom,
+            left,
+            right,
+            below: bottom,
+            sides: Some(WrapSides::Both),
+            line_steps: false,
+            polygon: false,
+            outline: None,
+            narrowest,
+            start_past: StartPastWrap::Whole,
+            table: false,
+            anchor_order: None,
+        }
+    }
+
     /// Keeps the text of the page out of a frame that it flows around, by the frame's
     /// distances: beside it for `around`, and below it for `notBeside`. The frame is as tall as
     /// `w:h` when the height is exact, at least `w:h` otherwise, and else as its content.
@@ -290,33 +327,16 @@ impl Layout<'_> {
         }
         let bottom = frame_bottom(frame, top, end);
         let (h_space, v_space) = frame.spacing;
-        let narrowest = if self.settings.mode_rules.frames_take_narrow_pieces() {
-            NARROWEST_WRAP
-        } else {
-            FRAME_NARROWEST_PIECE
-        };
+        let span = (left - h_space, left + width + h_space);
+        let vertical = (top - v_space, bottom + v_space);
         match frame.wrap {
             // The text flows on both sides of a frame where there is room.
-            FrameWrap::Around => self.squares.push(Square {
-                top: top - v_space,
-                bottom: bottom + v_space,
-                left: left - h_space,
-                right: left + width + h_space,
-                below: bottom + v_space,
-                sides: Some(WrapSides::Both),
-                line_steps: false,
-                polygon: false,
-                outline: None,
-                narrowest,
-                start_past: StartPastWrap::Whole,
-                table: false,
-                anchor_order: None,
-            }),
+            FrameWrap::Around => self.squares.push(self.frame_square(span, vertical)),
             FrameWrap::NotBeside => self.bands.push(super::Band {
-                top: top - v_space,
-                bottom: bottom + v_space,
-                left: left - h_space,
-                right: left + width + h_space,
+                top: vertical.0,
+                bottom: vertical.1,
+                left: span.0,
+                right: span.1,
             }),
             FrameWrap::None => {}
         }
@@ -348,11 +368,11 @@ impl Layout<'_> {
         place: Option<Length>,
         height: impl FnOnce(&mut Self) -> Length,
     ) -> Length {
-        let page = self.section.height;
+        let (page, margin_top, margin_bottom) = self.vertical_page_margins();
         let v_anchor = self.v_anchor(frame);
         let area = match v_anchor {
             Anchor::Page => Some((Length::ZERO, page)),
-            Anchor::Margin => Some((self.section.top, page - self.section.bottom)),
+            Anchor::Margin => Some((margin_top, page - margin_bottom)),
             Anchor::Text => None,
         };
         if let (Some(align), Some((top, bottom))) = (frame.y_align, area) {
@@ -365,7 +385,7 @@ impl Layout<'_> {
         let offset = frame.y.unwrap_or(Length::ZERO);
         match v_anchor {
             Anchor::Page => offset,
-            Anchor::Margin => self.section.top + offset,
+            Anchor::Margin => margin_top + offset,
             // A frame at the text starts below the space after the paragraph before it, or at
             // the place that it held before that paragraph went below its band.
             Anchor::Text => place.unwrap_or_else(|| self.frame_text_place()) + offset,
@@ -379,18 +399,18 @@ impl Layout<'_> {
     }
 
     /// Lays out the paragraph at `index` of `paragraphs` with `lay`, and the paragraph again
-    /// when the frames at the text right after it move its lines. Each such frame that keeps
-    /// the text below it and has a distance above it has a band, from its top less that
-    /// distance; when the band reaches above the paragraph's last line on the same page and
-    /// column, the paragraph is laid out again with the bands so far: its lines that reach
-    /// into a band go below it. Each frame whose band moves the lines keeps the place that the
-    /// paragraph gave it before that band, and a later frame counts from the paragraph's lines
-    /// below the bands before it. A frame whose band moves none keeps its place too, and its
-    /// band takes the lines that a later band moves into it; or, from the compatibility mode
-    /// that `ModeRules::frame_without_band_follows_the_lines` names, it counts from the lines
-    /// as all the bands leave them. Before the compatibility mode that
+    /// when the frames at the text right after it move its lines. Each such frame that wraps text
+    /// (`notBeside` or `around`/`auto`) and reaches above its anchor (via `w:vSpace > 0` or
+    /// `w:y < 0`) has a wrap (`Band` or `Square`) from its top less `w:vSpace`; when that wrap
+    /// reaches above the paragraph's last line on the same page and column, the paragraph is laid
+    /// out again with the wraps so far. Each frame whose wrap moves the lines keeps the place that
+    /// the paragraph gave it before that wrap, and a later frame counts from the paragraph's lines
+    /// after the wraps before it. A frame whose wrap moves none keeps its place too, and its wrap
+    /// takes the lines that a later wrap moves into it; or, from the compatibility mode that
+    /// `ModeRules::frame_without_band_follows_the_lines` names, it counts from the lines as all
+    /// the wraps leave them. Before the compatibility mode that
     /// `ModeRules::frame_band_reaches_from_frame_top` names, the paragraph's last line reaches
-    /// into a band with its space after.
+    /// into a `notBeside` band with its space after.
     pub(super) fn before_frame_band(
         &mut self,
         (paragraphs, resolved): (&[&Paragraph], &[Resolved]),
@@ -406,7 +426,7 @@ impl Layout<'_> {
         let mark = self.mark();
         let area = (self.output.pages.len(), self.column_index);
         lay(self);
-        let mut bands = Vec::new();
+        let mut wraps = Vec::new();
         let mut waiting = Vec::new();
         let mut places = Vec::new();
         let follows = self
@@ -423,78 +443,100 @@ impl Layout<'_> {
                 paragraphs.get(start..end).unwrap_or_default(),
                 resolved.get(start..end).unwrap_or_default(),
             );
-            let band = self.band_before(run, frame, place);
-            let reaches = band.filter(|band| band.top < self.y);
-            if reaches.is_some() || !follows {
+            let wrap = self.wrap_before(run, frame, place);
+            let reaches = wrap.as_ref().is_some_and(|w| upward_wrap_top(w) < self.y);
+            if reaches || !follows {
                 places.push((start, place));
             }
-            match (reaches, band) {
-                (Some(band), _) => {
-                    bands.push(band);
-                    // The frames before that kept their places take the moved lines with their
-                    // bands too.
-                    loop {
-                        self.rewind(&mark);
-                        self.bands.extend_from_slice(&bands);
-                        lay(self);
-                        let Some(at) = waiting
-                            .iter()
-                            .position(|band: &super::Band| band.top < self.y)
-                        else {
-                            break;
-                        };
-                        bands.push(waiting.swap_remove(at));
-                    }
-                }
-                (None, Some(band)) if !follows => waiting.push(band),
-                _ => {}
+            if reaches {
+                wraps.extend(wrap);
+                self.relayout_with_frame_wraps(&mark, &mut wraps, &mut waiting, &mut lay);
+            } else if !follows {
+                waiting.extend(wrap);
             }
             start = end;
         }
-        if !bands.is_empty() {
+        if !wraps.is_empty() {
             self.frame_places = places;
         }
     }
 
-    /// The band of the frame of the paragraphs `run`, at `place` in the text, when it keeps the
-    /// text below it and has a distance above it.
-    fn band_before(
+    /// Rewinds to `mark`, applies `wraps`, re-runs `lay`, and promotes any `waiting` wraps whose
+    /// top the re-laid lines now cross.
+    fn relayout_with_frame_wraps(
+        &mut self,
+        mark: &super::columns::Mark,
+        wraps: &mut Vec<super::UpwardShape>,
+        waiting: &mut Vec<super::UpwardShape>,
+        lay: &mut impl FnMut(&mut Self),
+    ) {
+        loop {
+            self.rewind(mark);
+            for wrap in wraps.iter() {
+                match wrap {
+                    super::UpwardShape::Band(band) => self.bands.push(*band),
+                    super::UpwardShape::Square(square) => self.squares.push(square.clone()),
+                }
+            }
+            lay(self);
+            let Some(at) = waiting.iter().position(|w| upward_wrap_top(w) < self.y) else {
+                break;
+            };
+            wraps.push(waiting.swap_remove(at));
+        }
+    }
+
+    /// The upward wrap (`Band` for `notBeside`, `Square` for `around`/`auto`) of the frame of the
+    /// paragraphs `run`, at `place` in the text, when its wrap top reaches above `place`
+    /// (`w:vSpace > 0` or `w:y < 0`).
+    fn wrap_before(
         &mut self,
         (paragraphs, resolved): (&[&Paragraph], &[Resolved]),
         frame: FramePr,
         place: Length,
-    ) -> Option<super::Band> {
-        let keeps_below = frame.wrap == FrameWrap::NotBeside
-            && frame.spacing.1 > Length::ZERO
+    ) -> Option<super::UpwardShape> {
+        let offset = frame.y.unwrap_or(Length::ZERO);
+        let (h_space, v_space) = frame.spacing;
+        let reaches_up = frame.wrap != FrameWrap::None
+            && (v_space > Length::ZERO || offset < Length::ZERO)
             && frame.y_align.is_none()
             && self.v_anchor(frame) == Anchor::Text;
-        if !keeps_below {
+        if !reaches_up {
             return None;
         }
-        let (section, story, (left, _), width) = self.framed(paragraphs, resolved, frame);
+        let (section, story, (left, width), _) = self.framed(paragraphs, resolved, frame);
         let inner = self.frame_story(None);
         let height = self.layout_without_warnings(|layout| {
             layout.story_in(&section, &story, Length::ZERO, inner).1
         });
-        let top = place + frame.y.unwrap_or(Length::ZERO);
-        let (h_space, v_space) = frame.spacing;
+        let top = place + offset;
         let reach = top - v_space;
-        // Before the mode, the last line counts with the space after below it, which the frame
-        // starts below: a band from the middle of that line takes that line alone.
-        let last_line_middle = self
-            .output
-            .placed
-            .last()
-            .filter(|_| !self.settings.mode_rules.frame_band_reaches_from_frame_top())
-            .filter(|_| place > reach)
-            .map(|line| line.top + line.height.div_toward_zero(2));
-        let band_top = last_line_middle.map_or(reach, |middle| reach.min(middle));
-        Some(super::Band {
-            top: band_top,
-            bottom: frame_bottom(frame, top, top + height) + v_space,
-            left: left - h_space,
-            right: left + width + h_space,
-        })
+        let bottom = frame_bottom(frame, top, top + height) + v_space;
+        let span = (left - h_space, left + width + h_space);
+        match frame.wrap {
+            FrameWrap::NotBeside => {
+                // Before the mode, the last line counts with the space after below it, which the
+                // frame starts below: a band from the middle of that line takes that line alone.
+                let last_line_middle = self
+                    .output
+                    .placed
+                    .last()
+                    .filter(|_| !self.settings.mode_rules.frame_band_reaches_from_frame_top())
+                    .filter(|_| place > reach)
+                    .map(|line| line.top + line.height.div_toward_zero(2));
+                let band_top = last_line_middle.map_or(reach, |middle| reach.min(middle));
+                Some(super::UpwardShape::Band(super::Band {
+                    top: band_top,
+                    bottom,
+                    left: span.0,
+                    right: span.1,
+                }))
+            }
+            FrameWrap::Around => Some(super::UpwardShape::Square(
+                self.frame_square(span, (reach, bottom)),
+            )),
+            FrameWrap::None => None,
+        }
     }
 
     /// What a frame's place down is measured from. Without `w:vAnchor`, a frame of the body

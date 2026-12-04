@@ -2,12 +2,14 @@
 //! values, every number little-endian. A pie's values are its thickness and margin, its tilt
 //! and angle of view, and each slice. A shadow's values are its blur, its color and its
 //! opacity, and each outline: its rule and its pieces, each a kind and its places. A column
-//! chart's values are its view, its lengths, each gridline and each column.
+//! chart's values are its view, its lengths, each gridline and each column. A stencil's values
+//! are its color and one bit for each pixel, row by row from the top left, eight to a byte from
+//! the highest bit, the last byte filled with clear bits.
 
 use crate::{
     Angle, ColoredLayer, Column, ColumnChart, FillRule, Gradient, GradientKind, GradientStop,
     MaskFormat, MaskSource, Outline, Picture, PictureMask, Pie, PixelLength, Place, Reflection,
-    ReflectionContent, Scene, Segment, Shadow, Share, Slice, SoftEdge, SoftEdgeBorder,
+    ReflectionContent, Scene, Segment, Shadow, Share, Slice, SoftEdge, SoftEdgeBorder, Stencil,
     SurfaceReflection, WallLine,
 };
 
@@ -32,6 +34,8 @@ const REFLECTION: u8 = 5;
 const SURFACE_REFLECTION: u8 = 6;
 /// The kind of a column chart's scene.
 const COLUMNS: u8 = 7;
+/// The kind of a stencil's scene.
+const STENCIL: u8 = 8;
 /// The kind of a picture content inside a surface reflection.
 const CONTENT_PICTURE: u8 = 0;
 /// The kind of colored vector layers inside a surface reflection.
@@ -84,8 +88,22 @@ pub(crate) fn write(picture: &Picture) -> Vec<u8> {
         Scene::Reflection(reflection) => write_reflection(reflection, &mut out),
         Scene::SurfaceReflection(sr) => write_surface_reflection(sr, &mut out),
         Scene::Columns(chart) => write_columns(chart, &mut out),
+        Scene::Stencil(stencil) => write_stencil(stencil, &mut out),
     }
     out
+}
+
+/// The kind and the values of the stencil `stencil`, added to `out`.
+fn write_stencil(stencil: &Stencil, out: &mut Vec<u8>) {
+    out.push(STENCIL);
+    out.extend(stencil.color);
+    for byte in stencil.inked.chunks(8) {
+        out.push(
+            byte.iter()
+                .enumerate()
+                .fold(0, |bits, (at, &inked)| bits | (u8::from(inked) << (7 - at))),
+        );
+    }
 }
 
 /// The kind and the values of the column chart `chart`, added to `out`.
@@ -380,6 +398,7 @@ fn write_surface_reflection(sr: &SurfaceReflection, out: &mut Vec<u8>) {
 pub(crate) fn read(data: &[u8]) -> Option<Picture> {
     let mut input = Input(data.strip_prefix(MARK)?);
     let [width, height] = [(); 2].map(|()| input.u32());
+    let (width, height) = (width?, height?);
     let scene = match input.take::<1>()? {
         [PIE] => Scene::Pie(read_pie(&mut input)?),
         [SHADOW] => Scene::Shadow(read_shadow(&mut input)?),
@@ -388,13 +407,30 @@ pub(crate) fn read(data: &[u8]) -> Option<Picture> {
         [REFLECTION] => Scene::Reflection(read_reflection(&mut input)?),
         [SURFACE_REFLECTION] => Scene::SurfaceReflection(read_surface_reflection(&mut input)?),
         [COLUMNS] => Scene::Columns(read_columns(&mut input)?),
+        [STENCIL] => Scene::Stencil(read_stencil(&mut input, (width, height))?),
         _ => return None,
     };
     input.0.is_empty().then_some(Picture {
-        width: width?,
-        height: height?,
+        width,
+        height,
         scene,
     })
+}
+
+/// The values of a stencil of `width` × `height` pixels from `input`, or `None` when `input`
+/// holds fewer bytes than the pixels need.
+fn read_stencil(input: &mut Input, (width, height): (u32, u32)) -> Option<Stencil> {
+    let color = input.take::<3>()?;
+    let count = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
+    let bytes = input.slice(count.div_ceil(8))?;
+    let inked = (0..count)
+        .map(|at| {
+            bytes
+                .get(at / 8)
+                .is_some_and(|byte| byte & (0x80 >> (at % 8)) != 0)
+        })
+        .collect();
+    Some(Stencil { color, inked })
 }
 
 /// The values of a pie from `input`.

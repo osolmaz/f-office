@@ -1,0 +1,16 @@
+== human: exit 2
+-- stdout
+-- stderr
+error[usage]: --pages chooses page images, and a PDF file holds every page: use --to png, or leave out --pages
+== agent: exit 2
+-- stdout
+-- stderr
+error[usage]: --pages chooses page images, and a PDF file holds every page: use --to png, or leave out --pages
+== json: exit 2
+-- stdout
+-- stderr
+{"code":2,"error":"usage","message":"--pages chooses page images, and a PDF file holds every page: use --to png, or leave out --pages"}
+== quiet: exit 2
+-- stdout
+-- stderr
+error[usage]: --pages chooses page images, and a PDF file holds every page: use --to png, or leave out --pages

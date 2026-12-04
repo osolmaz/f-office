@@ -15,7 +15,7 @@ use crate::props::BidiLanguageClass;
 fn char_of(piece: &Piece) -> char {
     match piece {
         Piece::Glyph(glyph) => glyph.ch,
-        Piece::Tab(_) | Piece::PositionTab(..) => '\t',
+        Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..) => '\t',
         _ => '\u{FFFC}',
     }
 }

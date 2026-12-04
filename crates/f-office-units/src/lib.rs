@@ -213,6 +213,17 @@ impl Length {
     }
 }
 
+/// A length written as a universal measure, a decimal number and one of the units `mm`, `cm`,
+/// `in`, `pt`, `pc` and `pi`, such as `2.5cm` or `72pt` ([`measure::universal_measure`]),
+/// within [`Length::FILE_LIMIT`].
+impl std::str::FromStr for Length {
+    type Err = measure::NotALength;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        measure::within(text, Self::UNITS_PER_INCH, Self::FILE_LIMIT).map(Self)
+    }
+}
+
 impl Add for Length {
     type Output = Self;
 
@@ -356,6 +367,23 @@ mod tests {
         assert_eq!(count_factor(largest), i64::MAX);
         assert_eq!(count_factor(largest + 1), i64::MAX);
         assert_eq!(count_factor(usize::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn reads_a_length_from_a_universal_measure() {
+        let inch = Length::from_units(Length::UNITS_PER_INCH);
+        assert_eq!("1in".parse::<Length>(), Ok(inch));
+        assert_eq!("2.54cm".parse::<Length>(), Ok(inch));
+        assert_eq!("72pt".parse::<Length>(), Ok(inch));
+        assert_eq!("-0.5in".parse::<Length>(), Ok(-inch.div_round(2)));
+        let error = "12".parse::<Length>().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`12` is not a length: write a number and one of the units mm, cm, in, pt, pc, pi, \
+             such as 2.5cm or 1in"
+        );
+        let far = format!("{}in", Length::FILE_LIMIT / Length::UNITS_PER_INCH + 1);
+        assert!(far.parse::<Length>().is_err());
     }
 
     #[test]

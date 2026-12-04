@@ -2,15 +2,16 @@
 
 use f_office_docx::testing;
 
-use super::{EditOutcome, Made, NamedEdit, Operation, edits, once_word, other_parts_kept};
+use super::{Case, EditOutcome, Made, edits, once_word, other_parts_kept};
 use crate::Options;
+use crate::edit::{At, Operation, Payload, Position};
 use crate::test_fonts::carlito;
 
 /// A styles part with the paragraph style `Heading1`.
 const STYLES: &str =
     r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>"#;
 
-/// The content types part of a test file, which a comment and an image change.
+/// The content types part of a test file, which a comment and a picture change.
 const CONTENT_TYPES: &str = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
 
 /// A test file of `body`, with the styles part of [`STYLES`] and a content types part.
@@ -23,7 +24,7 @@ fn file(body: &str) -> Vec<u8> {
         .unwrap()
 }
 
-fn outcomes(body: &str) -> Vec<(Operation, EditOutcome)> {
+fn outcomes(body: &str) -> Vec<(Case, EditOutcome)> {
     edits(&file(body), &carlito(), &Options::base()).unwrap()
 }
 
@@ -31,12 +32,15 @@ fn paragraph(ppr: &str, text: &str) -> String {
     format!("<w:p><w:pPr>{ppr}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
 }
 
-const MADE: Made = Made {
-    lays_out: true,
-    blocks_confirmed: true,
-    other_parts_kept: true,
-    note_kept: false,
-};
+/// A made operation whose new file lays out and keeps the other parts, with `blocks_confirmed`.
+const fn made(blocks_confirmed: Option<bool>) -> EditOutcome {
+    EditOutcome::Made(Made {
+        lays_out: true,
+        blocks_confirmed,
+        other_parts_kept: true,
+        note_kept: false,
+    })
+}
 
 #[test]
 fn takes_a_word_that_the_text_holds_once_and_no_brace_touches() {
@@ -67,76 +71,81 @@ fn table(columns: usize, rows: &[(&str, &[&str])]) -> String {
     xml + "</w:tbl>"
 }
 
-/// The address of the edit of the rule of `operation` in the file `docx`, with the word of a
-/// replace and of a comment on a match, and the style of a style edit.
-fn address(operation: Operation, docx: &[u8]) -> String {
+/// The operation of the rule of `case` in the file `docx`, in short: its verb, its address,
+/// its range of text and its position.
+fn operation(case: Case, docx: &[u8]) -> String {
     let blocks = crate::Document::open(docx, &carlito(), &Options::base())
         .unwrap()
         .value
         .text_blocks()
         .to_vec();
-    match operation.edit(docx, &blocks).unwrap() {
-        NamedEdit::Replace { at, find, with } => format!("{at} {find} {with}"),
-        NamedEdit::Comment {
-            at,
-            find: Some(find),
-            ..
-        } => format!("{at} {find}"),
-        NamedEdit::Insert { at, .. }
-        | NamedEdit::Delete { at }
-        | NamedEdit::SetText { at, .. }
-        | NamedEdit::InsertRow { at, .. }
-        | NamedEdit::Comment { at, .. }
-        | NamedEdit::InsertImage { at, .. } => at.to_string(),
-        NamedEdit::Style { at, style } => format!("{at} {style}"),
-        other => panic!("{other:?}"),
+    let Operation {
+        verb,
+        at,
+        text,
+        pos,
+        payload,
+        ..
+    } = case.operation(docx, &blocks).unwrap();
+    let Some(At::Address(at)) = at else {
+        panic!("{case:?}: {at:?}");
+    };
+    let mut short = format!("{} {at}", verb.name());
+    for word in [text.as_deref(), pos.map(Position::name)]
+        .into_iter()
+        .flatten()
+    {
+        short.push(' ');
+        short.push_str(word);
     }
+    if let Some(Payload::Value(value)) = payload {
+        short = format!("{short} {value:?}");
+    }
+    short
 }
 
 #[test]
-fn makes_each_operation_at_the_block_of_its_rule_and_checks_the_new_file() {
+fn makes_each_case_at_the_block_of_its_rule_and_checks_the_new_file() {
     let heading = r#"<w:pStyle w:val="Heading1"/>"#;
     let body = [
         "<w:p/>".to_owned(),
         paragraph(heading, "Title"),
         paragraph("", "Some text here"),
         table(1, &[("", &["In cell"])]),
-        table(
-            2,
-            &[
-                (r#"<w:gridBefore w:val="0"/>"#, &["a", "b"]),
-                (r#"<w:gridBefore w:val="1"/>"#, &["c"]),
-            ],
-        ),
         paragraph("", "Last words"),
     ]
     .concat();
     let docx = file(&body);
-    let addresses = [
-        "p2 Title [Title]",
-        "p2",
-        "p1 Heading1",
-        "p2",
-        "t1/r1/c1",
-        "t1/r1",
-        "t2/r2",
-        "p2",
-        "p2 Title",
-        "p2",
+    let operations = [
+        r#"replace p2 Title "[Title]""#,
+        r#"add p2 Title after " [added]""#,
+        "remove p2 Title",
+        "remove p2",
+        "add p2",
+        "add p2 Title",
+        "add p2 after",
+        "add p2 append",
     ];
-    for (operation, expected) in Operation::ALL.into_iter().zip(addresses) {
-        assert_eq!(address(operation, &docx), expected, "{operation:?}");
+    for (case, expected) in Case::ALL.into_iter().zip(operations) {
+        assert_eq!(operation(case, &docx), expected, "{case:?}");
     }
     let found = outcomes(&body);
-    let expected: Vec<_> = Operation::ALL
-        .into_iter()
-        .map(|operation| (operation, EditOutcome::Made(MADE)))
-        .collect();
+    let expected = [
+        made(Some(true)),
+        made(Some(true)),
+        made(Some(true)),
+        made(None),
+        made(None),
+        made(None),
+        made(Some(true)),
+        made(Some(true)),
+    ];
+    let expected: Vec<_> = Case::ALL.into_iter().zip(expected).collect();
     assert_eq!(found, expected);
 }
 
 #[test]
-fn counts_an_operation_without_a_block_apart_from_a_refused_edit() {
+fn counts_a_case_without_a_block_apart_from_a_refused_operation() {
     let found = outcomes("<w:p/>");
     assert!(
         found
@@ -148,7 +157,7 @@ fn counts_an_operation_without_a_block_apart_from_a_refused_edit() {
     assert_eq!(
         outcomes(crossing)[0],
         (
-            Operation::Replace,
+            Case::ReplaceText,
             EditOutcome::Refused("match crosses the edge of w:hyperlink".to_owned())
         )
     );
@@ -159,27 +168,14 @@ fn counts_an_operation_without_a_block_apart_from_a_refused_edit() {
     assert_eq!(
         outcomes(&tracked)[0],
         (
-            Operation::Replace,
+            Case::ReplaceText,
             EditOutcome::Refused("tracked-changes".to_owned())
         )
     );
 }
 
 #[test]
-fn takes_a_grid_after_a_row_and_finds_no_row_without_a_grid_edge() {
-    let after = table(2, &[(r#"<w:gridAfter w:val="1"/>"#, &["a"])]);
-    assert_eq!(address(Operation::GridRow, &file(&after)), "t1/r1");
-    let plain = file(&table(1, &[("", &["a"])]));
-    let blocks = crate::Document::open(&plain, &carlito(), &Options::base())
-        .unwrap()
-        .value
-        .text_blocks()
-        .to_vec();
-    assert_eq!(Operation::GridRow.edit(&plain, &blocks), None);
-}
-
-#[test]
-fn keeps_other_parts_unless_the_operation_changes_or_adds_them() {
+fn keeps_other_parts_unless_the_case_changes_or_adds_them() {
     let before = file(&paragraph("", "words"));
     let more = testing::docx(&paragraph("", "other words"))
         .relationship(testing::DOCUMENT, "styles", "styles", "styles.xml")
@@ -188,14 +184,14 @@ fn keeps_other_parts_unless_the_operation_changes_or_adds_them() {
         .part("word/media/image1.png", "png")
         .zip()
         .unwrap();
-    assert!(other_parts_kept(Operation::Replace, &before, &before));
-    assert!(!other_parts_kept(Operation::Replace, &before, &more));
-    assert!(other_parts_kept(Operation::Image, &before, &more));
+    assert!(other_parts_kept(Case::ReplaceText, &before, &before));
+    assert!(!other_parts_kept(Case::ReplaceText, &before, &more));
+    assert!(other_parts_kept(Case::InlineAfter, &before, &more));
     let restyled = testing::docx(&paragraph("", "words"))
         .relationship(testing::DOCUMENT, "styles", "styles", "styles.xml")
         .part("word/styles.xml", testing::word("styles", ""))
         .part("[Content_Types].xml", CONTENT_TYPES)
         .zip()
         .unwrap();
-    assert!(!other_parts_kept(Operation::Image, &before, &restyled));
+    assert!(!other_parts_kept(Case::InlineAfter, &before, &restyled));
 }

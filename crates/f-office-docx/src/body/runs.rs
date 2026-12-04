@@ -9,7 +9,7 @@ use f_office_xml::{Document, NodeId};
 
 use super::links::{Hyperlink, LinkMark};
 use super::{BufferOnly, Content, InlineDrawing, NoteId, Paragraph, Run, shown_branch};
-use crate::ns::{MC, R, W, W14, W16SE, WP};
+use crate::ns::{MC, R, W, W14, W16SE, WP, XML};
 use crate::numbers;
 use crate::on_off;
 use crate::params::{
@@ -22,6 +22,123 @@ use crate::props::{
 use crate::reader::PartReader;
 use crate::source_span::SourceSpan;
 use crate::warnings::{Drawing, Feature, Reason};
+
+/// Reads tracked-deletion runs preserved on paragraphs inside a table cell (`note:autofit_del`)
+/// into synthetic paragraphs for autofit column-width measurement (never rendered).
+pub(crate) fn read_deleted_paragraphs(reader: &mut PartReader, cell: NodeId) -> Vec<Paragraph> {
+    let mut out = Vec::new();
+    collect_deleted_paragraphs(reader, cell, &mut out);
+    out
+}
+
+fn collect_deleted_paragraphs(reader: &mut PartReader, node: NodeId, out: &mut Vec<Paragraph>) {
+    let doc = reader.doc;
+    for child in doc.child_elements(node) {
+        if doc.is(child, W, "tbl") {
+            continue;
+        }
+        if doc.is(child, W, "p") {
+            if has_autofit_deleted(doc, child) {
+                let mut runs = Vec::new();
+                collect_runs_with_autofit_deleted(reader, child, Equations::AsWritten, &mut runs);
+                if !runs.is_empty() {
+                    let mut props = ParaProps::default();
+                    for ppr in doc.child_elements(child).filter(|c| doc.is(*c, W, "pPr")) {
+                        props.read_into(reader, ppr);
+                    }
+                    out.push(Paragraph {
+                        id: reader.paragraph_id(),
+                        props,
+                        runs,
+                        source: SourceSpan::of(doc, child),
+                    });
+                }
+            }
+        } else {
+            collect_deleted_paragraphs(reader, child, out);
+        }
+    }
+}
+
+fn is_autofit_deleted(doc: &Document, node: NodeId) -> bool {
+    doc.attribute(node, Some(crate::ns::NOTE), "autofit_del")
+        .is_some()
+}
+
+fn has_autofit_deleted(doc: &Document, node: NodeId) -> bool {
+    for child in doc.child_elements(node) {
+        if is_autofit_deleted(doc, child) {
+            return true;
+        }
+        if !doc.is(child, W, "pPr") && !doc.is(child, W, "r") && has_autofit_deleted(doc, child) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_runs_with_autofit_deleted(
+    reader: &mut PartReader,
+    node: NodeId,
+    equations: Equations,
+    runs: &mut Vec<Run>,
+) {
+    reader.with_xml_space(node, |reader| {
+        let doc = reader.doc;
+        for child in doc.child_elements(node) {
+            if doc
+                .attribute(child, Some(crate::ns::NOTE), "autofit_del")
+                .is_some()
+            {
+                collect_runs_with_autofit_deleted(reader, child, Equations::AsWritten, runs);
+                continue;
+            }
+            let local = doc.element(child).map_or("", |e| e.name.local);
+            if RunWrapper::of(local).is_some() {
+                collect_runs_with_autofit_deleted(reader, child, Equations::AsWritten, runs);
+                continue;
+            }
+            match local {
+                "r" => runs.extend(read_run(reader, child)),
+                "br" => runs.push(Run {
+                    content: vec![read_break(reader, child)],
+                    ..Run::default()
+                }),
+                "AlternateContent" if doc.is(child, MC, "AlternateContent") => {
+                    if let Some(branch) = shown_branch(reader, child) {
+                        collect_runs_with_autofit_deleted(
+                            reader,
+                            branch,
+                            Equations::AsWritten,
+                            runs,
+                        );
+                    }
+                }
+                "fldSimple" => {
+                    collect_runs_with_autofit_deleted(reader, child, Equations::AsWritten, runs);
+                }
+                _ if read_math_child(reader, child, local, equations, false, runs) => {}
+                _ => {}
+            }
+        }
+    });
+}
+
+fn read_math_child(
+    reader: &mut PartReader,
+    child: NodeId,
+    local: &str,
+    equations: Equations,
+    after_equation: bool,
+    runs: &mut Vec<Run>,
+) -> bool {
+    if !matches!(local, "oMath" | "oMathPara") || !reader.doc.is(child, crate::ns::M, local) {
+        return false;
+    }
+    let script = equations.script(local == "oMathPara");
+    crate::math::read(reader, child, (script, after_equation), runs);
+    true
+}
 
 /// Reads a `w:p` element.
 pub(super) fn read_paragraph(reader: &mut PartReader, node: NodeId) -> Paragraph {
@@ -108,12 +225,26 @@ impl Equations {
 /// directly in `node` start as `equations` says, and those further in as written. An equation
 /// right after another one, with nothing drawn between them, goes on from it.
 fn collect_runs(reader: &mut PartReader, node: NodeId, equations: Equations, runs: &mut Vec<Run>) {
+    reader.with_xml_space(node, |reader| {
+        collect_runs_inner(reader, node, equations, runs);
+    });
+}
+
+fn collect_runs_inner(
+    reader: &mut PartReader,
+    node: NodeId,
+    equations: Equations,
+    runs: &mut Vec<Run>,
+) {
     let doc = reader.doc;
     let nested = |reader: &mut PartReader, child, runs: &mut Vec<Run>| {
         collect_runs(reader, child, Equations::AsWritten, runs);
     };
     let mut after_equation = false;
-    for child in doc.child_elements(node) {
+    for child in doc
+        .child_elements(node)
+        .filter(|&child| !is_autofit_deleted(doc, child))
+    {
         let local = doc.element(child).map_or("", |e| e.name.local);
         if let Some(wrapper) = RunWrapper::of(local) {
             collect_wrapped(reader, (child, local), wrapper, runs);
@@ -134,9 +265,7 @@ fn collect_runs(reader: &mut PartReader, node: NodeId, equations: Equations, run
                 }
             }
             "bookmarkStart" => runs.extend(bookmark_run(doc, child)),
-            "oMath" | "oMathPara" if doc.is(child, crate::ns::M, local) => {
-                let script = equations.script(local == "oMathPara");
-                crate::math::read(reader, child, (script, after_equation), runs);
+            _ if read_math_child(reader, child, local, equations, after_equation, runs) => {
                 after_equation = local == "oMath";
                 continue;
             }
@@ -379,6 +508,10 @@ pub(crate) fn author_color(author: &str) -> [u8; 3] {
 /// Reads a run. A symbol (`w:sym`) becomes a run of its own with the symbol's font, between
 /// the parts of the run before and after it.
 fn read_run(reader: &mut PartReader, node: NodeId) -> Vec<Run> {
+    reader.with_xml_space(node, |reader| read_run_inner(reader, node))
+}
+
+fn read_run_inner(reader: &mut PartReader, node: NodeId) -> Vec<Run> {
     let doc = reader.doc;
     let mut runs = Vec::new();
     let mut revision = |name: &str| reader.hex(node, name, numbers::LONG_HEX);
@@ -470,17 +603,18 @@ fn read_run_child(reader: &mut PartReader, child: NodeId, runs: &mut Vec<Run>, r
             // Alternate content offers choices, such as DrawingML shapes, and a fallback for
             // older readers (ECMA-376 Part 3).
             "AlternateContent" if doc.is(child, MC, "AlternateContent") => {
-                let branch = shown_branch(reader, child);
-                for inner in branch.into_iter().flat_map(|b| doc.child_elements(b)) {
-                    read_run_child(reader, inner, runs, run);
-                }
+                reader.with_xml_space(child, |reader| {
+                    if let Some(branch) = shown_branch(reader, child) {
+                        reader.with_xml_space(branch, |reader| {
+                            for inner in doc.child_elements(branch) {
+                                read_run_child(reader, inner, runs, run);
+                            }
+                        });
+                    }
+                });
             }
             "rPr" => read_run_props(reader, child, runs, run),
-            // A line end inside the text of a run is a space.
-            "t" | "delText" => push_text(
-                run,
-                &compose_marks(&doc.text_content(child).replace(['\n', '\r'], " ")),
-            ),
+            "t" | "delText" => read_text(reader, child, run),
             "noBreakHyphen" => push_text(run, &crate::text::NON_BREAKING_HYPHEN.to_string()),
             "softHyphen" => push_text(run, &crate::text::SOFT_HYPHEN.to_string()),
             "tab" => run.content.push(Content::Tab),
@@ -689,28 +823,120 @@ fn read_inline(reader: &mut PartReader, drawing: NodeId) -> Option<Content> {
     })
 }
 
-/// The text with each character and the combining marks after it (canonical combining class
-/// above 0) joined into the precomposed character of Unicode's composition table where it has
-/// one. Other characters stay as they are, such as the Greek question mark or the ohm sign,
-/// whose canonical forms are other characters.
-fn compose_marks(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut last: Option<char> = None;
-    for ch in text.chars() {
-        if let Some(previous) = last {
+/// The text of a `w:t` or `w:delText` element as layout reads it, with the byte offset in
+/// `trimmed` corresponding to each character boundary of `text`.
+pub(crate) struct ElementText {
+    /// Whether `xml:space="preserve"` is in effect on this element.
+    pub(crate) preserve: bool,
+    /// Raw XML text with leading and trailing XML whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`)
+    /// trimmed when `!preserve`.
+    pub(crate) trimmed: String,
+    /// Displayed text after line-end/non-preserved-tab normalization and canonical mark
+    /// composition (joining each character and following combining marks with canonical combining
+    /// class above 0 where Unicode's composition table has a precomposed character). Literal
+    /// `'\t'` characters stay in `text` when `preserve` holds.
+    pub(crate) text: String,
+    /// `(text_byte, trimmed_byte)` at every character boundary of `text`, ending with
+    /// `(text.len(), trimmed.len())`.
+    boundaries: Vec<(usize, usize)>,
+}
+
+impl ElementText {
+    /// Byte offset in `self.trimmed` corresponding to UTF-8 character boundary `text_byte` in
+    /// `self.text`.
+    pub(crate) fn raw_offset(&self, text_byte: usize) -> usize {
+        let index = self
+            .boundaries
+            .binary_search_by_key(&text_byte, |&(t, _)| t)
+            .unwrap_or_else(|i| i);
+        self.boundaries
+            .get(index)
+            .map_or(self.trimmed.len(), |&(_, r)| r)
+    }
+}
+
+/// Normalizes line ends (and tabs when `!preserve`) to ASCII spaces and joins each character with
+/// following combining marks (canonical combining class above 0) into the precomposed character of
+/// Unicode's composition table where one exists, returning the resulting text and the
+/// `(text_byte, trimmed_byte)` boundary pairs ending at `(text.len(), trimmed.len())`.
+fn compose_marks(trimmed: &str, preserve: bool) -> (String, Vec<(usize, usize)>) {
+    let mut text = String::with_capacity(trimmed.len());
+    let mut boundaries = Vec::with_capacity(trimmed.len() + 1);
+    let mut last: Option<(char, usize)> = None;
+    for (start, ch) in trimmed.char_indices() {
+        let ch = match ch {
+            '\n' | '\r' => ' ',
+            '\t' if !preserve => ' ',
+            _ => ch,
+        };
+        if let Some((previous, prev_start)) = last {
             let mark = unicode_normalization::char::canonical_combining_class(ch) > 0;
             if let Some(composed) =
                 unicode_normalization::char::compose(previous, ch).filter(|_| mark)
             {
-                last = Some(composed);
+                last = Some((composed, prev_start));
                 continue;
             }
-            out.push(previous);
+            boundaries.push((text.len(), prev_start));
+            text.push(previous);
         }
-        last = Some(ch);
+        last = Some((ch, start));
     }
-    out.extend(last);
-    out
+    if let Some((previous, prev_start)) = last {
+        boundaries.push((text.len(), prev_start));
+        text.push(previous);
+    }
+    boundaries.push((text.len(), trimmed.len()));
+    (text, boundaries)
+}
+
+/// Reads a `w:t` or `w:delText` element's text with the layout's `xml:space` trimming,
+/// whitespace normalization, and canonical mark composition rules, tracking raw byte boundaries.
+pub(crate) fn read_text_element(
+    doc: &Document,
+    node: NodeId,
+    inherited_preserve: bool,
+) -> ElementText {
+    let raw = doc.text_content(node);
+    let preserve = match doc.attribute(node, Some(XML), "space") {
+        Some(space) => space == "preserve",
+        None => inherited_preserve,
+    };
+    let trimmed = if preserve {
+        raw
+    } else {
+        raw.trim_matches([' ', '\t', '\n', '\r']).to_owned()
+    };
+    let (text, boundaries) = compose_marks(&trimmed, preserve);
+    ElementText {
+        preserve,
+        trimmed,
+        text,
+        boundaries,
+    }
+}
+
+/// Reads a `w:t` or `w:delText` element into `run`.
+///
+/// With `xml:space="preserve"`, leading and trailing whitespace stay intact, line ends become
+/// ASCII spaces, and each literal `U+0009` tab character becomes a tab item (`Content::Tab`).
+/// Without `xml:space="preserve"`, leading and trailing XML whitespace (`' '`, `'\t'`, `'\n'`,
+/// `'\r'`) are trimmed and remaining tabs and line ends become ASCII spaces without collapsing
+/// runs of whitespace.
+fn read_text(reader: &PartReader, child: NodeId, run: &mut Run) {
+    let elem = read_text_element(reader.doc, child, reader.preserve_space());
+    if elem.preserve && elem.text.contains('\t') {
+        for (index, part) in elem.text.split('\t').enumerate() {
+            if index > 0 {
+                run.content.push(Content::Tab);
+            }
+            if !part.is_empty() {
+                push_text(run, part);
+            }
+        }
+    } else {
+        push_text(run, &elem.text);
+    }
 }
 
 fn push_text(run: &mut Run, text: &str) {
@@ -861,6 +1087,64 @@ mod tests {
             .map(|(c, style, size)| (&c[..], *style, *size))
             .collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn honors_xml_space_preserve_and_literal_tabs_in_text_runs() {
+        let xml = format!(
+            concat!(
+                r#"<w:p xmlns:w="{w}">"#,
+                r#"<w:r><w:t xml:space="preserve">&#x9;A&#x9;&#x9;B&#xA;C </w:t></w:r>"#,
+                r#"<w:r><w:t> &#x9;D&#x9;&#x9;E&#xA;&#xD;F&#x9; </w:t></w:r>"#,
+                r#"<w:r><w:t>   &#x9; </w:t></w:r>"#,
+                r#"</w:p>"#,
+            ),
+            w = W
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let paragraph = read_paragraph(&mut PartReader::new(&doc), doc.root().unwrap());
+        assert_eq!(
+            paragraph.runs[0].content,
+            vec![
+                Content::Tab,
+                Content::Text("A".into()),
+                Content::Tab,
+                Content::Tab,
+                Content::Text("B C ".into()),
+            ]
+        );
+        assert_eq!(
+            paragraph.runs[1].content,
+            vec![Content::Text("D  E  F".into())]
+        );
+        assert_eq!(
+            paragraph.runs[2].content,
+            vec![Content::Text(String::new())]
+        );
+    }
+
+    #[test]
+    fn inherits_xml_space_preserve_from_ancestors_and_honors_default_override() {
+        let xml = format!(
+            concat!(
+                r#"<w:p xmlns:w="{w}" xml:space="preserve">"#,
+                r#"<w:r><w:t> A&#x9;B </w:t></w:r>"#,
+                r#"<w:r><w:t xml:space="default"> C&#x9;D </w:t></w:r>"#,
+                r#"</w:p>"#,
+            ),
+            w = W
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let paragraph = read_paragraph(&mut PartReader::new(&doc), doc.root().unwrap());
+        assert_eq!(
+            paragraph.runs[0].content,
+            vec![
+                Content::Text(" A".into()),
+                Content::Tab,
+                Content::Text("B ".into()),
+            ]
+        );
+        assert_eq!(paragraph.runs[1].content, vec![Content::Text("C D".into())]);
     }
 
     #[test]

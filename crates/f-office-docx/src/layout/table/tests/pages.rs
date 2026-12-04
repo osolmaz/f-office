@@ -379,6 +379,24 @@ fn centers_a_cell_merged_over_two_header_rows_on_the_next_page_as_on_the_first()
     assert!(merged[0].2 > header[0].2);
 }
 
+#[test]
+fn does_not_repeat_header_rows_above_a_remaining_header_row_when_header_block_splits() {
+    // 64 lines of 10 pt fit on a page. Place 63 filler lines so only the first of two 10 pt
+    // header rows fits on page 1 in mode 14, and the second header row starts page 2.
+    let (h0, h1, body) = (p("H"), p("K"), p("b"));
+    let (r0, r1, rb): (&[&str], &[&str], &[&str]) = (&[&h0], &[&h1], &[&body]);
+    let mut rows = vec![("<w:tblHeader/>", r0), ("<w:tblHeader/>", r1)];
+    rows.extend(std::iter::repeat_n(("", rb), 70));
+    let doc = format!("{}{}", filler(63), table("", &[4000], &rows));
+    let list = lay_out(&doc, NORMAL, Some(14));
+    let h_pages: Vec<usize> = find_all(&list, 'H').into_iter().map(|p| p.0).collect();
+    let k_pages: Vec<usize> = find_all(&list, 'K').into_iter().map(|p| p.0).collect();
+    // H stands on page 0 only (NOT repeated on page 1 above K), then both H and K repeat on page 2
+    // above the body rows that spill onto page 2.
+    assert_eq!(h_pages, vec![0, 2]);
+    assert_eq!(k_pages, vec![1, 2]);
+}
+
 /// A header cell whose own bottom line is 3 pt wide (60 twips), above rows that the table's
 /// 0.5 pt `w:insideH` (10 twips) separates.
 fn wide_header_cell(text: &str) -> String {
@@ -715,22 +733,26 @@ fn keeps_the_later_part_whole_when_a_widow_break_of_the_part_before_comes_too_la
     use crate::quirks::LaterPartWidows;
     let words = "bbbbbbbbbbbbbbb ".repeat(6);
     // After a line of the body and 58 single lines of the cell, the forecast of widow control
-    // keeps five lines of the paragraph on the first page and breaks before its fifth. A band
-    // across the page below the paragraph's first line moves its second line past the foot,
-    // so the paragraph goes on on the next page before that break: the break no longer
-    // applies there, and the four lines stay on that page.
-    let band = AnchoredShape {
-        across: ("page", 0),
-        down: ("page", 673 * 12_700),
-        size: (612 * 12_700, 60 * 12_700),
-        wrap: "<wp:wrapTopAndBottom/>",
+    // sees room beside a narrow square wrap box, so it keeps five lines of the paragraph on the
+    // first page and breaks before its fifth (index 4). When the second line's long word
+    // overflows the narrowed piece beside that box, wrap placement drops it below the box past
+    // the foot onto page 2 before index 4: the part-0 break no longer applies there, and all
+    // five carried lines stay on page 2.
+    let box_shape = AnchoredShape {
+        across: ("column", 0),
+        down: ("paragraph", 21 * 12_700),
+        size: (40 * 12_700, 60 * 12_700),
+        wrap: r#"<wp:wrapSquare wrapText="bothSides"/>"#,
         outline: None,
         text: None,
     }
     .drawing();
-    let cell = p("q").repeat(58) + &p(&words) + &p("z");
+    let cell = p("q").repeat(57)
+        + &format!("<w:p><w:r>{box_shape}<w:t>q</w:t></w:r></w:p>")
+        + &p(&words)
+        + &p("z");
     let rows: &[(&str, &[&str])] = &[("", &[&cell])];
-    let body = format!("<w:p><w:r>{band}<w:t>a</w:t></w:r></w:p>") + &table("", &[2000], rows);
+    let body = p("a") + &table("", &[2000], rows);
     for widows in [LaterPartWidows::Ignored, LaterPartWidows::Applied] {
         let target = on_base_with(|p| p.with_variant(widows));
         let pass = pass_with(
@@ -1732,4 +1754,102 @@ fn draws_a_thick_or_double_line_at_a_page_s_foot_as_at_the_table_s_end_on_a_targ
         // squares are those of the table's end.
         assert_eq!(lowest_line(&list, 0), lowest_line(&list, 1), "{bottom}");
     }
+}
+
+#[test]
+fn recuts_vmerge_content_at_the_last_fitted_row_on_the_page() {
+    // Page body is 12,960 twips (64 lines of 200 twips = 12,800 twips). After 61 lines
+    // (12,200 twips), 760 twips remain: R0 (480 twips) fits while R1 (cantSplit, 600 twips)
+    // moves whole to page 1. The vMerge cell has three 200-twip lines (600 twips <= 760 twips),
+    // so only the two lines fitting inside R0 stay on page 0 and the third carries to page 1.
+    let line = |ch: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:line="200" w:lineRule="exact"/></w:pPr><w:r><w:t>{ch}</w:t></w:r></w:p>"#
+        )
+    };
+    let merged = format!(
+        r#"<w:tcPr><w:vMerge w:val="restart"/><w:vAlign w:val="center"/></w:tcPr>{}{}{}"#,
+        line("a"),
+        line("b"),
+        line("c"),
+    );
+    let cont = "<w:tcPr><w:vMerge/></w:tcPr><w:p/>";
+    let r0 = r#"<w:trHeight w:val="480" w:hRule="atLeast"/>"#;
+    let r1 = r#"<w:cantSplit/><w:trHeight w:val="600" w:hRule="atLeast"/>"#;
+    let rows: &[(&str, &[&str])] = &[(r0, &[&merged, &line("x")]), (r1, &[cont, &line("y")])];
+    let body = filler(61) + &table("", &[2000, 2000], rows);
+    let list = lay_out(&body, NORMAL, None);
+    assert_eq!(
+        (
+            find(&list, 'a').0,
+            find(&list, 'b').0,
+            find(&list, 'c').0,
+            find(&list, 'x').0,
+            find(&list, 'y').0,
+        ),
+        (0, 0, 1, 0, 1)
+    );
+}
+
+#[test]
+fn widow_control_in_mode_15_moves_recut_vmerge_paragraph_to_next_page() {
+    // Same geometry as above in compatibility mode 15 with a single 3-line paragraph
+    // (widowControl on by default): re-cutting at R0's 480-twip bottom leaves line 3 as a
+    // widow, so widow/orphan control moves all three lines onto page 1.
+    let para = r#"<w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:pPr><w:spacing w:line="200" w:lineRule="exact"/></w:pPr><w:r><w:t>a</w:t><w:br/><w:t>b</w:t><w:br/><w:t>c</w:t></w:r></w:p>"#;
+    let cont = "<w:tcPr><w:vMerge/></w:tcPr><w:p/>";
+    let r0 = r#"<w:trHeight w:val="480" w:hRule="atLeast"/>"#;
+    let r1 = r#"<w:cantSplit/><w:trHeight w:val="600" w:hRule="atLeast"/>"#;
+    let rows: &[(&str, &[&str])] = &[(r0, &[para, &p("x")]), (r1, &[cont, &p("y")])];
+    let body = filler(61) + &table("", &[2000, 2000], rows);
+    let list = lay_out(&body, NORMAL, Some(15));
+    assert_eq!(
+        (
+            find(&list, 'x').0,
+            find(&list, 'a').0,
+            find(&list, 'b').0,
+            find(&list, 'c').0,
+            find(&list, 'y').0,
+        ),
+        (0, 1, 1, 1, 1)
+    );
+}
+
+#[test]
+fn recut_vmerge_keeps_first_line_when_row_is_shorter_than_line() {
+    // When R0 (160 twips) is shorter than the first 200-twip line of a mode 14 vMerge cell,
+    // line 0 still stays on page 0 and only the following line carries to page 1.
+    let line = |ch: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:line="200" w:lineRule="exact"/></w:pPr><w:r><w:t>{ch}</w:t></w:r></w:p>"#
+        )
+    };
+    let short_line = |ch: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:line="120" w:lineRule="exact"/></w:pPr><w:r><w:t>{ch}</w:t></w:r></w:p>"#
+        )
+    };
+    let merged = format!(
+        r#"<w:tcPr><w:vMerge w:val="restart"/></w:tcPr>{}{}"#,
+        line("a"),
+        line("b"),
+    );
+    let cont = "<w:tcPr><w:vMerge/></w:tcPr><w:p/>";
+    let r0 = r#"<w:trHeight w:val="160" w:hRule="atLeast"/>"#;
+    let r1 = r#"<w:cantSplit/><w:trHeight w:val="800" w:hRule="atLeast"/>"#;
+    let rows: &[(&str, &[&str])] = &[
+        (r0, &[&merged, &short_line("x")]),
+        (r1, &[cont, &line("y")]),
+    ];
+    let body = filler(61) + &table("", &[2000, 2000], rows);
+    let list = lay_out(&body, NORMAL, None);
+    assert_eq!(
+        (
+            find(&list, 'a').0,
+            find(&list, 'b').0,
+            find(&list, 'x').0,
+            find(&list, 'y').0,
+        ),
+        (0, 1, 0, 1)
+    );
 }

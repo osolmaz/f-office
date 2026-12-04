@@ -1,86 +1,150 @@
-//! `foffice edit`: an edit list made all or none, with the check after: the new file must open
-//! in F-Office and, after named edits, have the text blocks that they make, and the command
-//! prints the pages that the edits changed, added or removed, and each new warning.
+//! `foffice edit`: an edit list of patch operations made all or none, with the check after: the
+//! new file must open in F-Office and, when the operations change blocks in a way that F-Office
+//! knows, have the text blocks that they make, and the command prints the pages that the
+//! operations changed, added or removed, and each new warning.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use f_office::edit::{
-    self, Edit, EditError, EditFault, EditLimits, ExpectedBlocks, ListContext, NamedFault,
+    self, At, EditError, EditFault, ExpectedBlocks, ListContext, Operation, PatchFault,
 };
 use f_office::{Document, TextBlock, Warned, Warning, Warnings};
-use serde_json::json;
+use serde::Serialize;
 
-use crate::Environment;
-use crate::args::{Cli, EditArgs};
-use crate::configuration;
+use crate::Done;
+use crate::args::{EditArgs, PageRange};
+use crate::context::Context;
 use crate::document;
-use crate::failure::{ErrorKind, Failure};
-use crate::output::{Format, Out, escaped, shell_word};
-use crate::pages::{PageChanges, pages_word};
+use crate::failure::{Choice, ErrorKind, Failure};
+use crate::files::{check_new, write_new};
+use crate::next::Next;
+use crate::output::{Format, Notes, Out, escaped, stop_if_cancelled};
+use crate::pages::PageChanges;
 
 /// The name of the edit list that `foffice edit` reads from stdin.
 const STDIN: &str = "-";
+
+/// What `edit` is asked for.
+#[derive(Debug)]
+pub(crate) struct EditRequest {
+    /// The DOCX file.
+    pub(crate) file: PathBuf,
+    /// The edit list.
+    pub(crate) list: ListInput,
+    /// The edited DOCX file to write.
+    pub(crate) out: Option<PathBuf>,
+    /// Whether to make the edits and the checks and write nothing.
+    pub(crate) dry_run: bool,
+    /// Whether to write over `out` when it exists.
+    pub(crate) overwrite: bool,
+    /// The author of each comment of the list that names none.
+    pub(crate) author: Option<String>,
+}
+
+impl EditRequest {
+    /// The request of the arguments `args`.
+    pub(crate) fn of_args(args: &EditArgs) -> Self {
+        Self {
+            file: args.file.clone(),
+            list: ListInput::File(args.edits.clone()),
+            out: args.out.clone(),
+            dry_run: args.dry_run,
+            overwrite: args.overwrite,
+            author: args.author.clone(),
+        }
+    }
+}
+
+/// Where the edit list of a call comes from.
+#[derive(Debug)]
+pub(crate) enum ListInput {
+    /// A JSON file, or `-` for stdin.
+    File(PathBuf),
+    /// The bytes of the JSON list that the call holds, which the MCP server writes from the
+    /// call's value.
+    Json(Vec<u8>),
+}
+
+impl ListInput {
+    /// The name of the list in a failure: the file, or `edits` for a list in the call.
+    fn name(&self) -> String {
+        match self {
+            Self::File(path) => path.display().to_string(),
+            Self::Json(_) => "edits".to_owned(),
+        }
+    }
+}
+
+/// The reply of `edit`.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub(crate) struct EditReply {
+    /// The written file, or none for a dry run.
+    pub(crate) file: Option<PathBuf>,
+    /// Whether the call wrote a file.
+    pub(crate) written: bool,
+    /// The number of edits.
+    pub(crate) edits: usize,
+    /// The page count before the edits, 0 when the file before did not open.
+    pub(crate) pages_before: usize,
+    /// The page count after the edits.
+    pub(crate) pages_after: usize,
+    /// The pages, from 1, whose display list changed.
+    pub(crate) changed: Vec<usize>,
+    /// The pages, from 1, that the edits added.
+    pub(crate) added: Vec<usize>,
+    /// The pages, from 1, that the edits removed.
+    pub(crate) removed: Vec<usize>,
+}
 
 /// Runs `foffice edit`.
 ///
 /// # Errors
 ///
-/// When `--out` exists without `--force`, a file cannot be read, the edit list does not read,
-/// the list holds a named edit and the file does not open in F-Office, an edit does not fit the
-/// file, the edited file does not open in F-Office or lacks the text blocks that the named edits
-/// make, or `--out` cannot be written. In each case the command writes nothing.
-pub(crate) fn run(
-    cli: &Cli,
-    args: &EditArgs,
-    environment: &Environment,
-    out: &mut Out<'_>,
-) -> Result<(), Failure> {
-    let target = if args.dry_run {
+/// When [`execute`] fails.
+pub(crate) fn run(args: &EditArgs, context: &Context, out: &mut Out<'_>) -> Result<(), Failure> {
+    let done = execute(&EditRequest::of_args(args), context, out)?;
+    print(&done.reply, out);
+    if let Some(next) = &done.next {
+        out.next(next.command_line());
+    }
+    Ok(())
+}
+
+/// Makes the edits of `request` and writes the edited file, with the warnings on `notes`.
+///
+/// # Errors
+///
+/// When `out` exists without `overwrite`, a file cannot be read, the edit list does not read,
+/// the list names a block by its address and the file does not open in F-Office, an operation
+/// does not fit the file, the edited file does not open in F-Office or lacks the text blocks
+/// that the operations make, or `out` cannot be written. In each case the call writes nothing.
+pub(crate) fn execute(
+    request: &EditRequest,
+    context: &Context,
+    notes: &mut dyn Notes,
+) -> Result<Done<EditReply>, Failure> {
+    let target = if request.dry_run {
         None
     } else {
-        args.out.as_deref()
+        request.out.as_deref()
     };
-    if let Some(path) = target
-        && !args.force
-        && path.exists()
-    {
-        return Err(Failure::new(
-            ErrorKind::OutputExists,
-            format!(
-                "{} exists: pass --force to overwrite it, or choose another --out",
-                path.display()
-            ),
-        ));
-    }
-    let bytes = document::read(&args.file)?;
-    let limits = EditLimits::default();
-    let list = read_list(&args.edits, limits.max_list_bytes)?;
-    let read_image = |path: &str| {
-        std::fs::File::open(path)
-            .and_then(|file| read_capped(file, limits.max_image_bytes))
-            .map_err(|error| format!("{path} cannot be read: {error}: check the path"))
-    };
-    let context = ListContext {
-        author: args.author.as_deref(),
-        read_image: &read_image,
-    };
-    let edits = edit::parse(&list, &limits, &context).map_err(|error| {
-        Failure::new(
-            ErrorKind::EditList,
-            format!("{}: {error}", args.edits.display()),
-        )
-    })?;
-    let layered = configuration::read(cli)?;
-    let fonts = document::load_fonts(cli, environment, out)?;
-    let before = document::lay_out(&bytes, &fonts, &layered);
+    check_paths(request, context, target)?;
+    let bytes = document::read(&request.file)?;
+    let limits = context.limits;
+    let edits = parse_list(request, context)?;
+    let layered = context.layered()?;
+    let fonts = context.fonts(notes)?;
+    let before = document::lay_out(&bytes, fonts, layered);
     let blocks = blocks_before(&before, &edits)?;
-    let edited = edit::apply(&bytes, blocks, &edits, &limits)
-        .map_err(|error| failure_of_edit(&args.file, &error))?;
+    let word = layered.configuration.target.unwrap_or_default();
+    let edited = edit::apply(&bytes, blocks, &edits, word, &limits)
+        .map_err(|error| failure_of_edit(&request.file, &error))?;
     let before = before.ok();
-    let after = document::lay_out(&edited.value.docx, &fonts, &layered).map_err(|error| {
+    let after = document::lay_out(&edited.value.docx, fonts, layered).map_err(|error| {
         Failure::new(
             ErrorKind::EditNotMade,
             format!(
@@ -95,27 +159,31 @@ pub(crate) fn run(
         .map_or(&[][..], |opened| opened.value.pages());
     let changes = PageChanges::between(old_pages, after.value.pages());
     let old_warnings = before.as_ref().map(|opened| &opened.warnings);
-    out.warnings(&new_warnings(
+    notes.warnings(&new_warnings(
         &edited.warnings,
         &after.warnings,
         old_warnings,
     ));
-    let replaces_file = target.is_some_and(|path| same_file(&args.file, path));
+    let replaces_file = target.is_some_and(|path| same_file(&request.file, path));
     if let Some(path) = target {
-        write_new(path, &edited.value.docx)?;
+        stop_if_cancelled(notes)?;
+        write_new(path, &edited.value.docx, Choice::Out)?;
     }
-    report(
-        &Report {
-            args,
-            written: target,
+    let before_kept = before.is_some() && !replaces_file;
+    let next = Some(next(request, target, before_kept, &changes));
+    Ok(Done {
+        reply: EditReply {
+            file: target.map(Path::to_path_buf),
+            written: target.is_some(),
             edits: edits.len(),
-            pages: (old_pages.len(), after.value.pages().len()),
-            before_kept: before.is_some() && !replaces_file,
-            changes: &changes,
+            pages_before: old_pages.len(),
+            pages_after: after.value.pages().len(),
+            changed: changes.changed,
+            added: changes.added,
+            removed: changes.removed,
         },
-        out,
-    );
-    Ok(())
+        next,
+    })
 }
 
 /// Whether the paths `file` and `out` name the same file that exists, so that writing `out`
@@ -127,26 +195,32 @@ fn same_file(file: &Path, out: &Path) -> bool {
     }
 }
 
-/// The text blocks of the file before the edits, which its named edits name: none when the list
-/// holds no named edit and the file does not open.
+/// The text blocks of the file before the operations, which their addresses name: none when no
+/// operation names a block by its address and the file does not open.
 fn blocks_before<'d>(
     before: &'d Result<Warned<Document>, f_office::Error>,
-    edits: &[Edit],
+    operations: &[Operation],
 ) -> Result<&'d [TextBlock], Failure> {
     match before {
         Ok(opened) => Ok(opened.value.text_blocks()),
-        Err(error) if edits.iter().any(|edit| matches!(edit, Edit::Named(_))) => Err(Failure::new(
-            ErrorKind::EditNotMade,
-            format!(
-                "the file does not open in F-Office, and a named edit needs its blocks: {}: nothing was written; use raw edits (\"op\": \"xml\")",
-                f_office::error_chain(error)
-            ),
-        )),
+        Err(error)
+            if operations
+                .iter()
+                .any(|operation| matches!(operation.at, Some(At::Address(_)))) =>
+        {
+            Err(Failure::new(
+                ErrorKind::EditNotMade,
+                format!(
+                    "the file does not open in F-Office, and an address needs its blocks: {}: nothing was written; name the node by its path",
+                    f_office::error_chain(error)
+                ),
+            ))
+        }
         Err(_) => Ok(&[]),
     }
 }
 
-/// The check after named edits: the new file's text blocks must be those that the edits make.
+/// The check after: the new file's text blocks must be those that the operations make.
 fn check_blocks(expected: Option<&ExpectedBlocks>, after: &[TextBlock]) -> Result<(), Failure> {
     let Some(expected) = expected else {
         return Ok(());
@@ -155,22 +229,26 @@ fn check_blocks(expected: Option<&ExpectedBlocks>, after: &[TextBlock]) -> Resul
         Failure::new(
             ErrorKind::EditNotMade,
             format!(
-                "the edited file's text blocks differ from those that the edits make: {mismatch}: nothing was written; make the edit with a raw edit (\"op\": \"xml\")"
+                "the edited file's text blocks differ from those that the operations make: {mismatch}: nothing was written; replace the paragraph's XML by its path instead"
             ),
         )
     })
 }
 
-/// The failure of an edit list that could not be made: a file that is no package, an address
-/// that names nothing, or an edit that does not fit the file.
+/// The failure of an edit list that could not be made: a file that is no package, a part, a
+/// path or an address that names nothing, or an operation that does not fit the file.
 pub(crate) fn failure_of_edit(file: &Path, error: &EditError) -> Failure {
-    let kind = match error.fault {
+    let kind = match &error.fault {
         EditFault::Package(_) => ErrorKind::NotDocx,
-        EditFault::NoSuchPart(_)
-        | EditFault::UndeclaredPathPrefix(_)
-        | EditFault::NoElement { .. }
-        | EditFault::Ambiguous { .. }
-        | EditFault::Named(NamedFault::NoBlock(_)) => ErrorKind::AddressNotFound,
+        EditFault::Patch(
+            PatchFault::NoSuchPart(_)
+            | PatchFault::UndeclaredPathPrefix(_)
+            | PatchFault::NoRoot(_)
+            | PatchFault::NoMatch { .. }
+            | PatchFault::Ambiguous { .. }
+            | PatchFault::NoAttribute
+            | PatchFault::NoBlock(_),
+        ) => ErrorKind::AddressNotFound,
         _ => ErrorKind::EditNotMade,
     };
     let fix = match kind {
@@ -225,62 +303,8 @@ fn new_warnings(edits: &Warnings, after: &Warnings, before: Option<&Warnings>) -
     new
 }
 
-/// Writes `bytes` to `path` through a temporary file in its folder and a rename, so that a
-/// failure leaves no part of a file at `path`.
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let unwritable = |error: std::io::Error| {
-        Failure::new(
-            ErrorKind::OutputUnwritable,
-            format!(
-                "{} cannot be written: {error}: choose an --out in a folder that can be written",
-                path.display()
-            ),
-        )
-    };
-    let folder = path
-        .parent()
-        .filter(|folder| !folder.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map_or_else(|| "edited".into(), |name| name.to_string_lossy());
-    let temporary: PathBuf = folder.join(format!(".{name}.foffice-{}.tmp", std::process::id()));
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temporary, path));
-    if written.is_err() {
-        // The temporary file may not exist; a failure to remove it changes nothing to report.
-        let _ = std::fs::remove_file(&temporary);
-    }
-    written.map_err(unwritable)
-}
-
-/// What `foffice edit` reports.
-struct Report<'r> {
-    /// The command's arguments.
-    args: &'r EditArgs,
-    /// The written file, or `None` for a dry run.
-    written: Option<&'r Path>,
-    /// The number of edits.
-    edits: usize,
-    /// The page counts before and after.
-    pages: (usize, usize),
-    /// Whether the file before the edits opened in F-Office and stays beside the written file,
-    /// which does not replace it, so that `foffice diff` can compare the two.
-    before_kept: bool,
-    /// The pages that changed.
-    changes: &'r PageChanges,
-}
-
-/// Writes the report and the next command.
-fn report(report: &Report<'_>, out: &mut Out<'_>) {
-    let changes = report.changes;
+/// Writes the reply in the format of `out`.
+fn print(reply: &EditReply, out: &mut Out<'_>) {
     let list = |pages: &[usize]| {
         pages
             .iter()
@@ -288,54 +312,46 @@ fn report(report: &Report<'_>, out: &mut Out<'_>) {
             .collect::<Vec<String>>()
             .join(",")
     };
-    let (before, after) = report.pages;
+    let (before, after) = (reply.pages_before, reply.pages_after);
     match out.format {
-        Format::Json => out.json(&json!({
-            "file": report.written,
-            "written": report.written.is_some(),
-            "edits": report.edits,
-            "pages_before": before,
-            "pages_after": after,
-            "changed": changes.changed,
-            "added": changes.added,
-            "removed": changes.removed,
-        })),
+        Format::Json => out.reply(reply),
         Format::Quiet => {
-            if let Some(path) = report.written {
+            if let Some(path) = &reply.file {
                 out.data(path.display());
             }
         }
         Format::Agent => {
             out.data("file\tedits\tpages_before\tpages_after\tchanged\tadded\tremoved");
-            let file = report
-                .written
+            let file = reply
+                .file
+                .as_deref()
                 .map_or_else(Default::default, Path::to_string_lossy);
             out.data(format_args!(
                 "{}\t{}\t{before}\t{after}\t{}\t{}\t{}",
                 escaped(&file),
-                report.edits,
-                list(&changes.changed),
-                list(&changes.added),
-                list(&changes.removed)
+                reply.edits,
+                list(&reply.changed),
+                list(&reply.added),
+                list(&reply.removed)
             ));
         }
         Format::Human => {
-            match report.written {
+            match &reply.file {
                 Some(path) => out.data(format_args!(
                     "wrote {}  {} edits",
                     path.display(),
-                    report.edits
+                    reply.edits
                 )),
                 None => out.data(format_args!(
                     "dry run: {} edits made, nothing written",
-                    report.edits
+                    reply.edits
                 )),
             }
             out.data(format_args!("pages: {before} before, {after} after"));
             for (name, pages) in [
-                ("changed", &changes.changed),
-                ("added", &changes.added),
-                ("removed", &changes.removed),
+                ("changed", &reply.changed),
+                ("added", &reply.added),
+                ("removed", &reply.removed),
             ] {
                 if !pages.is_empty() {
                     out.data(format_args!("{name} pages: {}", list(pages)));
@@ -343,38 +359,98 @@ fn report(report: &Report<'_>, out: &mut Out<'_>) {
             }
         }
     }
-    next(report, out);
 }
 
-/// Writes the next command: the changed regions of the changed and added pages of the written
-/// file, or their page images when the file before did not open or the written file replaced
-/// it, or the same edit without `--dry-run`.
-fn next(report: &Report<'_>, out: &mut Out<'_>) {
-    let args = report.args;
-    let Some(written) = report.written else {
-        let target = args
-            .out
-            .as_deref()
-            .map_or_else(|| "OUT.docx".to_owned(), shell_word);
-        out.next(format_args!(
-            "foffice edit {} {} --out {target}",
-            shell_word(&args.file),
-            shell_word(&args.edits)
-        ));
-        return;
+/// Checks that the call may read the file and the list and write `target`, and that `target`
+/// does not exist unless the request overwrites it.
+fn check_paths(
+    request: &EditRequest,
+    context: &Context,
+    target: Option<&Path>,
+) -> Result<(), Failure> {
+    context.check_allowed(&request.file)?;
+    if let ListInput::File(path) = &request.list
+        && path.as_os_str() != STDIN
+    {
+        context.check_allowed(path)?;
+    }
+    if let Some(path) = target {
+        context.check_allowed(path)?;
+    }
+    if let Some(path) = target {
+        check_new(path, request.overwrite, Choice::Out)?;
+    }
+    Ok(())
+}
+
+/// The operations of the request's list, with the files that they name read through the
+/// `--allow` check.
+fn parse_list(request: &EditRequest, context: &Context) -> Result<Vec<Operation>, Failure> {
+    let limits = context.limits;
+    let list = match &request.list {
+        ListInput::File(path) => read_list(path, limits.max_list_bytes)?,
+        ListInput::Json(bytes) => bytes.clone(),
     };
-    match report.changes.span() {
-        Some((first, last)) if report.before_kept => out.next(format_args!(
-            "foffice diff {} {} --pages {}",
-            shell_word(&args.file),
-            shell_word(written),
-            pages_word(first, last)
-        )),
-        Some((first, last)) => out.next(format_args!(
-            "foffice convert {} --to png --pages {}",
-            shell_word(written),
-            pages_word(first, last)
-        )),
-        None => out.next(format_args!("foffice read {}", shell_word(written))),
+    let refused = RefCell::new(None);
+    let read_file = |path: &str| {
+        if let Err(failure) = context.check_allowed(Path::new(path)) {
+            let message = failure.to_string();
+            refused.replace(Some(failure));
+            return Err(message);
+        }
+        std::fs::File::open(path)
+            .and_then(|file| read_capped(file, limits.max_file_bytes))
+            .map_err(|error| format!("{path} cannot be read: {error}: check the path"))
+    };
+    let list_context = ListContext {
+        author: request.author.as_deref(),
+        read_file: &read_file,
+    };
+    let edits = edit::parse(&list, &limits, &list_context);
+    if let Some(failure) = refused.take() {
+        return Err(failure);
+    }
+    edits.map_err(|error| {
+        Failure::new(
+            ErrorKind::EditList,
+            format!("{}: {error}", request.list.name()),
+        )
+    })
+}
+
+/// The next step: the changed regions of the changed and added pages of the written file, or
+/// their page images when the file before did not open or the written file replaced it, or the
+/// same edit without the dry run.
+fn next(
+    request: &EditRequest,
+    written: Option<&Path>,
+    before_kept: bool,
+    changes: &PageChanges,
+) -> Next {
+    let Some(written) = written else {
+        return Next::Edit {
+            file: request.file.clone(),
+            list: match &request.list {
+                ListInput::File(path) => Some(path.clone()),
+                ListInput::Json(_) => None,
+            },
+            out: request.out.clone(),
+        };
+    };
+    let written = written.to_path_buf();
+    match changes
+        .span()
+        .and_then(|(first, last)| PageRange::new(first, last))
+    {
+        Some(pages) if before_kept => Next::Diff {
+            before: request.file.clone(),
+            after: written,
+            pages,
+        },
+        Some(pages) => Next::PageImages {
+            file: written,
+            pages,
+        },
+        None => Next::Read { file: written },
     }
 }

@@ -100,3 +100,60 @@ fn a_picture_takes_the_conversion_of_inks_that_the_target_names() {
     assert!(seen.contains(&InkConversion::InkTable));
     assert!(seen.contains(&InkConversion::EmbeddedProfile));
 }
+
+#[test]
+fn resolves_vml_shapetype_across_paragraphs_in_plain_document() {
+    use crate::body::{Block, Content};
+    use f_office_units::Length;
+
+    let body = concat!(
+        r#"<w:p><w:r><w:pict><v:shapetype xmlns:v="urn:schemas-microsoft-com:vml" id="_x0000_t75" filled="f" stroked="f"/></w:pict></w:r></w:p>"#,
+        r#"<w:p><w:r><w:pict><v:group xmlns:v="urn:schemas-microsoft-com:vml" style="width:200pt;height:91.5pt" coordsize="4000,1830">"#,
+        r##"<v:shape type="#_x0000_t75" style="position:absolute;width:4000;height:1830"/>"##,
+        r#"</v:group></w:pict></w:r></w:p>"#,
+    );
+    let bytes = testing::docx(body).plain_styles().zip().unwrap();
+    let package = Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let main = package.main_document().unwrap();
+    let relationships = &package.relationships(&main).unwrap().relationships;
+    let (_, _, reader, _) = quirks_and_device(&Options::default().profile().unwrap()).unwrap();
+    let mut warnings = Warnings::new();
+    let mut reading = crate::Reading {
+        warnings: &mut warnings,
+        ids: &crate::body::TEST_PARAGRAPH_IDS,
+        settings: reader,
+        notes: None,
+        colors: f_office_drawingml::color::SchemeColors::default(),
+        styles: None,
+        small_frac: crate::props::SmallFractions::Off,
+    };
+    let image_loader = std::sync::Arc::new(crate::image_loader::PackageImageLoader::new(&package));
+    let related = |kind: &str| {
+        relationships
+            .iter()
+            .find(|r| r.rel_type == kind)
+            .map(|r| r.target.clone())
+    };
+    let loaded = crate::read_main_document(
+        &package,
+        &image_loader,
+        &main,
+        &related,
+        reader,
+        &mut reading,
+    )
+    .unwrap();
+    let Block::Paragraph(para) = &loaded.body.blocks[1] else {
+        panic!("expected second paragraph");
+    };
+    let Some(Content::Drawing(inline)) = para.runs.iter().flat_map(|r| &r.content).next() else {
+        panic!("expected inline v:group");
+    };
+    // Because _x0000_t75 has stroked="f", the full-box background shape adds no stroke overhang.
+    assert_eq!(inline.left, Length::ZERO);
+    assert_eq!(inline.top, Length::ZERO);
+    assert_eq!(
+        inline.height,
+        Length::from_units(1830 * Length::UNITS_PER_TWIP)
+    );
+}

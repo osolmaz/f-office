@@ -125,6 +125,9 @@ pub enum OmissionKind {
     FontFileNotRead,
     /// An art page border was omitted because its artwork was not provided.
     ArtBorderNotDrawn,
+    /// A page border side of pieces, such as `wave`, was omitted because a mask of its pieces
+    /// was not provided.
+    BorderPiecesNotDrawn,
     /// A tight or through wrap polygon fell back to box wrapping.
     WrapApproximated,
     /// A style, effect, or feature value was approximated.
@@ -151,6 +154,7 @@ impl OmissionKind {
             Self::ScriptNotShaped => "script-not-shaped",
             Self::FontFileNotRead => "font-file-not-read",
             Self::ArtBorderNotDrawn => "art-border-not-drawn",
+            Self::BorderPiecesNotDrawn => "border-pieces-not-drawn",
             Self::WrapApproximated => "wrap-approximated",
             Self::FeatureApproximated => "feature-approximated",
             Self::InkNotMeasured => "ink-not-measured",
@@ -172,6 +176,7 @@ impl OmissionKind {
             Self::ScriptNotShaped => "Unshaped complex-script runs",
             Self::FontFileNotRead => "Unreadable font files",
             Self::ArtBorderNotDrawn => "Omitted art page borders",
+            Self::BorderPiecesNotDrawn => "Omitted page borders of pieces",
             Self::WrapApproximated => "Approximated wrap polygons",
             Self::FeatureApproximated => "Approximated styles or features",
             Self::InkNotMeasured => "Unmeasured glyph ink bounds",
@@ -417,6 +422,7 @@ fn omission_kind_from_class(class: &str) -> OmissionKind {
         "script-not-shaped" => OmissionKind::ScriptNotShaped,
         "font-file-not-read" => OmissionKind::FontFileNotRead,
         "art-border-not-drawn" => OmissionKind::ArtBorderNotDrawn,
+        "border-pieces-not-drawn" => OmissionKind::BorderPiecesNotDrawn,
         "wrap-approximated" => OmissionKind::WrapApproximated,
         "ink-not-measured" => OmissionKind::InkNotMeasured,
         "document-limit-or-invalid" => OmissionKind::DocumentLimitOrInvalid,
@@ -864,6 +870,7 @@ mod tests {
             OmissionKind::ScriptNotShaped,
             OmissionKind::FontFileNotRead,
             OmissionKind::ArtBorderNotDrawn,
+            OmissionKind::BorderPiecesNotDrawn,
             OmissionKind::WrapApproximated,
             OmissionKind::FeatureApproximated,
             OmissionKind::InkNotMeasured,

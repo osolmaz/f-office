@@ -159,8 +159,10 @@ impl Fonts for FontChoice<'_> {
         bold: bool,
         italic: bool,
     ) -> Option<ChosenFace> {
-        let substitute = self.environment.family_substitute(family.as_str())?;
-        self.choose(&FamilyName::new(substitute), bold, italic, false)
+        if let Some(substitute) = self.environment.family_substitute(family.as_str()) {
+            return self.choose(&FamilyName::new(substitute), bold, italic, false);
+        }
+        self.choose_postscript(family, bold, italic)
     }
 
     fn family_substitute_name(&self, family: &FamilyName) -> Option<FamilyName> {
@@ -591,23 +593,83 @@ impl<'a> FontChoice<'a> {
         if let Some(face) = known {
             return face;
         }
-        // Each pass leaves one more face out, so the passes end within the number of faces.
-        let mut not_loaded = Vec::new();
-        let face = loop {
-            let Some(chosen) = self.choose_anew(family, bold, italic, named, &not_loaded) else {
-                break None;
-            };
-            if self.loads(chosen.font) {
-                break Some(chosen);
-            }
-            not_loaded.push(chosen.font);
-        };
+        let face = self
+            .load_chosen(|not_loaded| self.choose_anew(family, bold, italic, named, not_loaded));
         self.chosen
             .borrow_mut()
             .entry(family.clone())
             .or_default()
             .push((request, face));
         face
+    }
+
+    /// Calls `pick` until it returns a face whose file loads or `None`, skipping faces whose
+    /// files failed to load.
+    fn load_chosen(
+        &self,
+        mut pick: impl FnMut(&[FontId]) -> Option<ChosenFace>,
+    ) -> Option<ChosenFace> {
+        // Each pass leaves one more face out, so the passes end within the number of faces.
+        let mut not_loaded = Vec::new();
+        loop {
+            let chosen = pick(&not_loaded)?;
+            if self.loads(chosen.font) {
+                return Some(chosen);
+            }
+            not_loaded.push(chosen.font);
+        }
+    }
+
+    /// Whether `id`/`info` is an eligible face from the database for a family with
+    /// `family_permitted`, excluding `not_loaded`.
+    fn accepts_face(
+        &self,
+        id: FontId,
+        info: &FaceInfo,
+        family_permitted: bool,
+        not_loaded: &[FontId],
+    ) -> bool {
+        if not_loaded.contains(&id) {
+            return false;
+        }
+        if self.db.origin(id) == Some(FaceOrigin::Embedded) {
+            return true;
+        }
+        family_permitted
+            && self.permits_face(info)
+            && !self.shadowed_by_target_file(info, not_loaded)
+    }
+
+    /// Resolves a non-symbol PostScript font name after `w:altName`.
+    fn choose_postscript(&self, name: &FamilyName, bold: bool, italic: bool) -> Option<ChosenFace> {
+        let family = name.as_str();
+        if self.symbols.named(family).is_some() {
+            return None;
+        }
+        let family_permitted = self.environment.permits(family);
+        if !self.has_embedded_faces()
+            && !family_permitted
+            && self.environment.resolve_face_name(family).is_none()
+        {
+            return None;
+        }
+        let older = family.strip_suffix("MT").filter(|s| !s.is_empty());
+        self.load_chosen(|not_loaded| {
+            let accept = |id, info: &FaceInfo| {
+                self.accepts_face(id, info, family_permitted, not_loaded)
+                    && f_office_fonts::SymbolFont::of(&info.family).is_none()
+            };
+            let found = self.db.query_with(name, bold, italic, accept).or_else(|| {
+                older.and_then(|s| {
+                    self.db
+                        .query_with(&FamilyName::new(s), bold, italic, accept)
+                })
+            });
+            if let Some(font) = found {
+                return self.chosen_own(font, family, (bold, italic), false);
+            }
+            self.draw_face_name(family, (bold, italic), not_loaded, false)
+        })
     }
 
     /// Whether the file of a chosen face loads ([`FontDb::load`]): the database reads a font
@@ -646,31 +708,24 @@ impl<'a> FontChoice<'a> {
         {
             return None;
         }
-        // Older builds of the Monotype fonts have PostScript names without the "MT" that
-        // documents name, such as `TimesNewRomanPS-Bold` for `TimesNewRomanPS-BoldMT`, and
-        // older builds of some Microsoft fonts have family names without the " MS", such as
-        // "Comic Sans" for "Comic Sans MS".
-        let older = family
-            .strip_suffix("MT")
-            .or_else(|| family.strip_suffix(" MS"))
-            .filter(|name| !name.is_empty());
-        let accept = |id, info: &FaceInfo| {
-            if not_loaded.contains(&id) {
-                return false;
-            }
-            if self.db.origin(id) == Some(FaceOrigin::Embedded) {
-                return true;
-            }
-            family_permitted
-                && self.permits_face(info)
-                && !self.shadowed_by_target_file(info, not_loaded)
+        // Older builds of some Microsoft fonts have family names without the " MS", such as
+        // "Comic Sans" for "Comic Sans MS". PostScript names (including "MT" forms) resolve after
+        // `w:altName` in [`Self::choose_postscript`].
+        let older = family.strip_suffix(" MS").filter(|name| !name.is_empty());
+        let direct = |target: &FamilyName, id, info: &FaceInfo| {
+            self.accepts_face(id, info, family_permitted, not_loaded)
+                && matches_direct_name(target, info)
         };
-        let found = self.db.query_with(name, bold, italic, accept).or_else(|| {
-            older.and_then(|older| {
-                self.db
-                    .query_with(&FamilyName::new(older), bold, italic, accept)
-            })
-        });
+        let found = self
+            .db
+            .query_with(name, bold, italic, |id, info| direct(name, id, info))
+            .or_else(|| {
+                older.and_then(|older| {
+                    let older = FamilyName::new(older);
+                    self.db
+                        .query_with(&older, bold, italic, |id, info| direct(&older, id, info))
+                })
+            });
         if let Some(font) = found {
             return self.chosen_own(font, family, (bold, italic), named);
         }
@@ -678,9 +733,13 @@ impl<'a> FontChoice<'a> {
         // Arial, comes after the stand-ins.
         self.draw_stand_in(family, &drawn_with, (bold, italic), not_loaded)
             .or_else(|| self.symbol_stand_in(family, (bold, italic), named))
-            .or_else(|| self.draw_face_name(family, (bold, italic), not_loaded))
+            .or_else(|| self.draw_face_name(family, (bold, italic), not_loaded, true))
             .or_else(|| {
-                let font = self.db.query_typographic_with(name, bold, italic, accept)?;
+                let font = self
+                    .db
+                    .query_typographic_with(name, bold, italic, |id, info| {
+                        direct(name, id, info)
+                    })?;
                 self.chosen_own(font, family, (bold, italic), named)
             })
     }
@@ -987,14 +1046,19 @@ impl<'a> FontChoice<'a> {
 
     /// The stand-in of the target's face that `name` names by its full or PostScript name, as
     /// the font environment records it. The run's bold and italic beyond the face's own are
-    /// synthetic, as for the target's face found by that name.
+    /// synthetic, as for the target's face found by that name. When `direct_only` is set, ASCII
+    /// PostScript names (entries without a fixed style) wait until after `w:altName`.
     fn draw_face_name(
         &self,
         name: &str,
         (bold, italic): (bool, bool),
         not_loaded: &[FontId],
+        direct_only: bool,
     ) -> Option<ChosenFace> {
         let face = self.environment.resolve_face_name(name)?;
+        if direct_only && face.style.is_none() && name.is_ascii() {
+            return None;
+        }
         let style = face.style.map_or((bold, italic), |style| {
             (style.contains("Bold"), style.contains("Italic"))
         });
@@ -1012,6 +1076,12 @@ impl<'a> FontChoice<'a> {
     fn metrics(&self, font: FontId) -> Option<FaceMetrics> {
         self.db.metrics(font).map(metrics_of)
     }
+}
+
+/// Whether `info` matches `name` directly by family name (name ID 1 or 16) or full name (name ID
+/// 4), excluding PostScript-only matches (name ID 6), which resolve after `w:altName`.
+fn matches_direct_name(name: &FamilyName, info: &FaceInfo) -> bool {
+    info.family_names.iter().any(|n| name.is(n)) || info.full_names.iter().any(|n| name.is(n))
 }
 
 /// Whether `own` belongs to the legacy family `family`: either directly (`own.family == family`)

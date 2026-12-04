@@ -1,0 +1,16 @@
+== human: exit 4
+-- stdout
+-- stderr
+error[not-docx]: $DIR/text.docx: the package could not be read: unreadable ZIP package: its central directory does not read: check that it is a DOCX file that Word saved; foffice reads DOCX only
+== agent: exit 4
+-- stdout
+-- stderr
+error[not-docx]: $DIR/text.docx: the package could not be read: unreadable ZIP package: its central directory does not read: check that it is a DOCX file that Word saved; foffice reads DOCX only
+== json: exit 4
+-- stdout
+-- stderr
+{"code":4,"error":"not-docx","message":"$DIR/text.docx: the package could not be read: unreadable ZIP package: its central directory does not read: check that it is a DOCX file that Word saved; foffice reads DOCX only"}
+== quiet: exit 4
+-- stdout
+-- stderr
+error[not-docx]: $DIR/text.docx: the package could not be read: unreadable ZIP package: its central directory does not read: check that it is a DOCX file that Word saved; foffice reads DOCX only

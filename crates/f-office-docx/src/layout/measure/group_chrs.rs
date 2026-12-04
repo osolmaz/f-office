@@ -78,6 +78,7 @@ fn end((shaper, device): (&mut Shaper, Device), pieces: &mut Vec<Piece>, group: 
         base_width,
         lengths.min_connector_overlap,
         lengths.leading,
+        group.placement.position == group.placement.vertical_align,
     ) else {
         return;
     };
@@ -174,20 +175,27 @@ mod tests {
         assert!(matches!(glyphs[1].2, MathRoom::Ink { .. }));
     }
 
+    fn assert_baseline_group(pr: &str, sign: i64) {
+        let glyphs = group_glyphs(pr);
+        let summary = (
+            glyphs.len(),
+            glyphs[0].1.signum(),
+            matches!(glyphs[0].2, MathRoom::Ink { .. }),
+            glyphs[1].1,
+            matches!(glyphs[1].2, MathRoom::LinesAndInk { .. }),
+        );
+        assert_eq!(summary, (2, sign, true, 0, true), "{glyphs:?}");
+    }
+
     #[test]
     fn matching_pos_and_vert_jc_keeps_character_on_baseline_and_shifts_base() {
-        let up = group_glyphs(
+        assert_baseline_group(
             r#"<m:groupChrPr><m:chr m:val="→"/><m:pos m:val="bot"/><m:vertJc m:val="bot"/></m:groupChrPr>"#,
+            1,
         );
-        assert_eq!(up.len(), 2, "{up:?}");
-        assert!(up[0].1 > 0, "base rises above arrow: {up:?}");
-        assert_eq!(up[1].1, 0);
-
-        let down = group_glyphs(
+        assert_baseline_group(
             r#"<m:groupChrPr><m:chr m:val="→"/><m:pos m:val="top"/><m:vertJc m:val="top"/></m:groupChrPr>"#,
+            -1,
         );
-        assert_eq!(down.len(), 2, "{down:?}");
-        assert!(down[0].1 < 0, "base drops below arrow: {down:?}");
-        assert_eq!(down[1].1, 0);
     }
 }

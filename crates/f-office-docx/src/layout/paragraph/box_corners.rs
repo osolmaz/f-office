@@ -130,7 +130,8 @@ fn join(across: Option<&Band>, down: Option<&Band>) -> Join {
         (Some(across), Some(down))
             if joined == Join::Crossed
                 && (!across.border.draws_like(&down.border)
-                    || across.border.dash != down.border.dash) =>
+                    || across.border.dash != down.border.dash
+                    || across.border.shadow != down.border.shadow) =>
         {
             Join::AcrossOver
         }
@@ -247,6 +248,54 @@ fn over_pieces(across: &Band, side: &Band) -> Vec<Rect> {
             color: across.color(line.index),
         })
         .collect()
+}
+
+/// The black shadow rectangles below a shadowed bottom border `across` (and at its bottom-right
+/// corner when it meets a right side `right`).
+fn bottom_shadow_items(
+    across: &Band,
+    right: Option<&Band>,
+    over_left: Option<Length>,
+    ends: (Length, Length),
+) -> Vec<Item> {
+    if across.outer_first || !across.border.shadow {
+        return Vec::new();
+    }
+    let start_x = over_left.unwrap_or(ends.0);
+    let mut items = vec![Item::Rect(Rect {
+        x: start_x,
+        y: across.end(),
+        width: ends.1 - start_x,
+        height: across.width,
+        color: Rgb::BLACK,
+    })];
+    if let Some(side) = right {
+        if side.border.shadow {
+            items.push(Item::Rect(Rect {
+                x: side.end(),
+                y: across.start,
+                width: side.width,
+                height: across.width + across.width,
+                color: Rgb::BLACK,
+            }));
+            items.push(Item::Rect(Rect {
+                x: side.start,
+                y: across.end(),
+                width: side.width + side.width,
+                height: across.width,
+                color: Rgb::BLACK,
+            }));
+        } else {
+            items.push(Item::Rect(Rect {
+                x: side.start,
+                y: across.end(),
+                width: side.width,
+                height: across.width,
+                color: Rgb::BLACK,
+            }));
+        }
+    }
+    items
 }
 
 impl Layout<'_> {
@@ -399,6 +448,7 @@ impl Layout<'_> {
         let Some(drawn) = &across.drawn else {
             return;
         };
+        let right_band = right;
         let (left, right) = (corner_of(across, left), corner_of(across, right));
         let mut items: Vec<Item> = Vec::new();
         let over_left = match left {
@@ -446,6 +496,9 @@ impl Layout<'_> {
             Some((_, side)) => items.extend(depth_pieces(across, side).into_iter().map(Item::Rect)),
             None => {}
         }
+        items.extend(bottom_shadow_items(
+            across, right_band, over_left, drawn.ends,
+        ));
         self.items.put_fills(drawn.entry, items);
     }
 
@@ -485,6 +538,15 @@ impl Layout<'_> {
                 color: side.color(line.index),
             };
             self.side_pieces(rect, side.border.dash, inner);
+        }
+        if !side.outer_first && side.border.shadow {
+            self.items.push(Item::Rect(Rect {
+                x: side.end(),
+                y: from,
+                width: side.width,
+                height: to - from,
+                color: Rgb::BLACK,
+            }));
         }
     }
 }

@@ -629,9 +629,18 @@ pub(super) fn passes(body: &str) -> crate::layout::Pass {
 
 /// Lays out a body in passes under compatibility mode `mode` (`None` for the default mode 15).
 pub(super) fn passes_mode(body: &str, mode: Option<u32>) -> crate::layout::Pass {
+    passes_mode_on(body, mode, on_base)
+}
+
+/// Lays out a body in passes under compatibility mode `mode` on the given target `(device, quirks)`.
+pub(super) fn passes_mode_on(
+    body: &str,
+    mode: Option<u32>,
+    target: impl FnOnce() -> (crate::grid::Device, crate::quirks::Quirks),
+) -> crate::layout::Pass {
     let read = (body, (NORMAL, mode), None);
     let fonts = (&Fake as &dyn Fonts, ShaperSettings::base());
-    in_passes(read, Numbering::default(), on_base(), fonts, |pass| {
+    in_passes(read, Numbering::default(), target(), fonts, |pass| {
         let first = pass(&EarlierPass::default());
         let mut earlier = EarlierPass {
             wraps: first.wraps,
@@ -668,13 +677,42 @@ pub(super) fn sections_of(body: &Body, headers: &Stories) -> Sections<SectionLay
             footers: Stories::default(),
             borders: part.borders,
             notes: part.notes.over(crate::note_setup::ByNoteKind::DEFAULT),
+            footnotes_beneath_text: part.notes.footnotes.position
+                == Some(crate::note_setup::NotePosition::BeneathText),
         })
     });
     sections.unwrap()
 }
 
 /// A table with one cell for each text in each row, on a grid of the given widths in twips.
+/// Builds a synthetic `<w:tbl>` with explicit grid columns. Unless `props` already sets
+/// `<w:tblLayout .../>` or `grid` is empty, adds `<w:tblLayout w:type="fixed"/>` so tests of
+/// borders, pagination, alignment, and spacing exercise the given `grid` widths directly.
+/// Use [`autofit_table`] when testing automatic column-width solving.
 pub(super) fn table(props: &str, grid: &[i64], rows: &[(&str, &[&str])]) -> String {
+    let layout = if grid.is_empty() || props.contains("tblLayout") {
+        ""
+    } else {
+        r#"<w:tblLayout w:type="fixed"/>"#
+    };
+    let mut out = format!("<w:tbl><w:tblPr>{layout}{props}</w:tblPr><w:tblGrid>");
+    for width in grid {
+        write!(out, r#"<w:gridCol w:w="{width}"/>"#).unwrap();
+    }
+    out += "</w:tblGrid>";
+    for (trpr, cells) in rows {
+        write!(out, "<w:tr><w:trPr>{trpr}</w:trPr>").unwrap();
+        for cell in *cells {
+            write!(out, "<w:tc>{cell}</w:tc>").unwrap();
+        }
+        out += "</w:tr>";
+    }
+    out + "</w:tbl>"
+}
+
+/// Builds a synthetic `<w:tbl>` without injecting `<w:tblLayout w:type="fixed"/>`, for tests
+/// exercising autofit column-width solving.
+pub(super) fn autofit_table(props: &str, grid: &[i64], rows: &[(&str, &[&str])]) -> String {
     let mut out = format!("<w:tbl><w:tblPr>{props}</w:tblPr><w:tblGrid>");
     for width in grid {
         write!(out, r#"<w:gridCol w:w="{width}"/>"#).unwrap();

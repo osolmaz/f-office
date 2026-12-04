@@ -439,10 +439,9 @@ fn walk_in(
                 limit_structure(reader, child, LimitSide::Upper, (script, is_followed), runs);
             }
             "eqArr" => equation_array(reader, child, script, runs),
-            "box" if !laid_out_otherwise(doc, child, name) => {
-                let mut inner = Vec::new();
-                walk(reader, child, script, &mut inner);
-                runs.extend(inner);
+            "box" => {
+                let rest = children.get(index + 1..).unwrap_or(&[]);
+                math_box(reader, child, (script, rest), runs);
             }
             // The equations of a display go on lines of their own.
             "oMath" => {
@@ -501,24 +500,127 @@ fn draws_nothing(local: &str) -> bool {
 /// Warns of [`Feature::MathStructure`] when the element `node`, named `name`, is a structure
 /// that no arm of the walk lays out and that Word lays out in another way than its content in a
 /// row.
-fn warn_of_a_row(reader: &mut PartReader, node: NodeId, name: &str) {
-    if STRUCTURES.contains(&name) && laid_out_otherwise(reader.doc, node, name) {
+fn warn_of_a_row(reader: &mut PartReader, _node: NodeId, name: &str) {
+    if STRUCTURES.contains(&name) {
         reader.feature_not_supported(Feature::MathStructure);
     }
 }
 
-/// Whether Word lays out the structure `node`, named `name`, which the walk shows as its
-/// content in a row, in another way than that row: every such structure but a box (`m:box`)
-/// that only groups its content, without acting as an operator (`m:opEmu`) or holding a break
-/// (`m:brk`).
-fn laid_out_otherwise(doc: &Document, node: NodeId, name: &str) -> bool {
-    match name {
-        "box" => {
-            let props = doc.child(node, M, "boxPr");
-            flag(doc, props, "opEmu").unwrap_or(false)
-                || props.and_then(|props| doc.child(props, M, "brk")).is_some()
+/// A math box (`m:box`): walks its content (`m:e`) in a fresh operand context, and:
+/// - with `m:opEmu`, acts as a binary operator (`4/18 em` medium math space before it after an
+///   operand and after it when followed, outside script style; trims any trailing operator space
+///   from a preceding operator; ends as a non-operand via [`MathBoxMark::OpEmuEnd`]);
+/// - with `m:diff` (without `m:opEmu`), acts as a differential (thin space before it after an
+///   operand, outside script style);
+/// - with `m:brk`, emits [`Feature::MathStructure`].
+fn math_box(
+    reader: &mut PartReader,
+    node: NodeId,
+    (script, rest): (MathScript, &[NodeId]),
+    runs: &mut Vec<Run>,
+) {
+    let doc = reader.doc;
+    let props = doc.child(node, M, "boxPr");
+    let op_emu = flag(doc, props, "opEmu").unwrap_or(false);
+    let diff = flag(doc, props, "diff").unwrap_or(false);
+    if props.and_then(|p| doc.child(p, M, "brk")).is_some() {
+        reader.feature_not_supported(Feature::MathStructure);
+    }
+    let spaced = script.style() < MathStyle::Script;
+    math_box_leading_space(reader, props, (op_emu, diff, spaced), script, runs);
+    let mut inner = Vec::new();
+    walk(reader, node, script, &mut inner);
+    if op_emu {
+        strip_trailing_operator_space(&mut inner);
+    }
+    runs.extend(inner);
+    if op_emu {
+        runs.push(structure_mark(reader, props, script)(Content::MathBox(
+            MathBoxMark::OpEmuEnd,
+        )));
+        if spaced && op_emu_followed_space(doc, rest) {
+            let after: String = space_after_operator(script, '+').iter().collect();
+            runs.push(control_symbol(reader, props, &after, script));
         }
-        _ => true,
+    }
+}
+
+/// Emits the leading math space before an `m:opEmu` or `m:diff` box, or trims trailing operator
+/// spacing when an `m:opEmu` box immediately follows another operator.
+fn math_box_leading_space(
+    reader: &mut PartReader,
+    props: Option<NodeId>,
+    (op_emu, diff, spaced): (bool, bool, bool),
+    script: MathScript,
+    runs: &mut Vec<Run>,
+) {
+    if op_emu {
+        if ends_with_operand(runs) {
+            if spaced {
+                runs.push(control_symbol(
+                    reader,
+                    props,
+                    &OPERATOR_SPACE.to_string(),
+                    script,
+                ));
+            }
+        } else {
+            strip_trailing_operator_space(runs);
+        }
+    } else if diff && ends_with_operand(runs) && spaced {
+        runs.push(control_symbol(
+            reader,
+            props,
+            &THIN_SPACE.to_string(),
+            script,
+        ));
+    }
+}
+
+/// Whether an operator-emulator box takes a trailing operator space before `rest`: true when
+/// `rest` has following content that does not start with a binary or relation operator, a
+/// punctuation mark, or a closing fence.
+fn op_emu_followed_space(doc: &Document, rest: &[NodeId]) -> bool {
+    for &node in rest {
+        let name = doc.element(node).map_or("", |e| e.name.local);
+        if !doc.is(node, M, name) || name.ends_with("Pr") {
+            continue;
+        }
+        if name != "r" {
+            return true;
+        }
+        let first = doc
+            .child_elements(node)
+            .filter(|t| doc.is(*t, M, "t"))
+            .find_map(|t| doc.text_content(t).chars().next());
+        let Some(ch) = first else {
+            continue;
+        };
+        let ch = shown(ch);
+        return !leads(ch) && !SPACED_MARKS.contains(&ch) && !is_close_fence(ch);
+    }
+    false
+}
+
+/// Removes trailing operator spacing emitted after a preceding operator run when an operator
+/// emulator box immediately follows it.
+fn strip_trailing_operator_space(runs: &mut [Run]) {
+    for run in runs.iter_mut().rev() {
+        for content in run.content.iter_mut().rev() {
+            let Content::Text(text) = content else {
+                return;
+            };
+            while text
+                .chars()
+                .last()
+                .is_some_and(|c| matches!(c, OPERATOR_SPACE | OPERATOR_BREAK_SPACE | HAIR_SPACE))
+            {
+                text.pop();
+            }
+            if !text.is_empty() {
+                return;
+            }
+        }
     }
 }
 
@@ -651,13 +753,19 @@ fn phantom(reader: &mut PartReader, node: NodeId, script: MathScript, runs: &mut
     }
 }
 
-/// A radical (`m:rad`): its degree (`m:deg`) when it has content and its properties do not
-/// hide it (`m:degHide`), the root sign U+221A, and its element (`m:e`), between marks of
-/// [`RadicalMark`] that let the layout choose and place the sign's glyph, its bar and the
-/// degree once the element is measured. The sign and the marks take the properties of the
-/// radical's settings (`m:ctrlPr` in `m:radPr`), the degree is in script-script style, and the
-/// element is cramped (ECMA-376 Part 1, 22.1.2: `m:rad`, `m:radPr`, `m:deg`, `m:degHide` and
-/// `m:e`; OpenType `MATH` table, `MathConstants`).
+/// The invisible placeholder glyph (DOTTED SQUARE, U+2B1A) that Word reserves for an unhidden
+/// empty radical degree or empty radical element so it keeps its horizontal and vertical room
+/// without drawing ink.
+const EMPTY_PLACEHOLDER: char = '\u{2B1A}';
+
+/// A radical (`m:rad`): its degree (`m:deg`) unless its properties hide it (`m:degHide`), the
+/// root sign U+221A, and its element (`m:e`), between marks of [`RadicalMark`] that let the
+/// layout choose and place the sign's glyph, its bar and the degree once the element is measured.
+/// When the degree is not hidden and has no content (including an omitted `m:deg`), or when the
+/// element has no content, Word reserves the room of [`EMPTY_PLACEHOLDER`] as a phantom glyph.
+/// The sign and the marks take the properties of the radical's settings (`m:ctrlPr` in `m:radPr`),
+/// the degree is in script-script style, and the element is cramped (ECMA-376 Part 1, 22.1.2:
+/// `m:rad`, `m:radPr`, `m:deg`, `m:degHide` and `m:e`; OpenType `MATH` table, `MathConstants`).
 fn radical(
     reader: &mut PartReader,
     node: NodeId,
@@ -666,24 +774,43 @@ fn radical(
 ) {
     let doc = reader.doc;
     let settings = doc.child(node, M, "radPr");
-    let degree = doc
-        .child(node, M, "deg")
-        .filter(|_| !flag(doc, settings, "degHide").unwrap_or(false))
-        .filter(|deg| doc.child_elements(*deg).any(|n| !doc.is(n, M, "ctrlPr")));
+    let has_degree = !flag(doc, settings, "degHide").unwrap_or(false);
     let mark = structure_mark(reader, settings, script);
     let step = steps_in(reader, settings, script);
     runs.push(mark(Content::Radical(RadicalMark::Start {
-        degree: degree.is_some(),
+        degree: has_degree,
     })));
-    if let Some(degree) = degree {
-        walk(reader, degree, step(MathStep::Degree), runs);
+    if has_degree {
+        let deg_script = step(MathStep::Degree);
+        let before = runs.len();
+        if let Some(degree) = doc.child(node, M, "deg") {
+            walk(reader, degree, deg_script, runs);
+        }
+        if runs.len() == before {
+            let mut placeholder =
+                control_symbol(reader, settings, &EMPTY_PLACEHOLDER.to_string(), deg_script);
+            placeholder.props.phantom = Some(true);
+            runs.push(placeholder);
+        }
     }
     let mut sign = control_symbol(reader, settings, &ROOT_SIGN.to_string(), script);
     sign.content.insert(0, Content::Radical(RadicalMark::Sign));
     runs.push(sign);
     runs.push(mark(Content::Radical(RadicalMark::Element)));
+    let elem_script = script.cramped();
+    let before_elem = runs.len();
     if let Some(element) = doc.child(node, M, "e") {
-        walk(reader, element, script.cramped(), runs);
+        walk(reader, element, elem_script, runs);
+    }
+    if runs.len() == before_elem {
+        let mut placeholder = control_symbol(
+            reader,
+            settings,
+            &EMPTY_PLACEHOLDER.to_string(),
+            elem_script,
+        );
+        placeholder.props.phantom = Some(true);
+        runs.push(placeholder);
     }
     runs.push(mark(Content::Radical(RadicalMark::End)));
     fraction_space_after_base(reader, (node, settings), (script, rest), runs);
@@ -1626,11 +1753,23 @@ fn group_chr_outer_space(
     }
 }
 
+/// Default grouping character when `m:chr` is omitted and `m:pos="top"`: top curly bracket (`⏞`).
+const DEFAULT_TOP_GROUP_CHR: char = '\u{23DE}';
+
+/// Default grouping character for `position` when `m:chr` is omitted in `m:groupChrPr`.
+const fn default_group_chr(position: BarSide) -> char {
+    match position {
+        BarSide::Bottom => DEFAULT_GROUP_CHR,
+        BarSide::Top => DEFAULT_TOP_GROUP_CHR,
+    }
+}
+
 /// A grouping character (`m:groupChr`): its base (`m:e`) and stretched character (`m:chr` in
-/// `m:groupChrPr`, defaulting to [`DEFAULT_GROUP_CHR`]), with `m:pos` (default bottom) and
-/// `m:vertJc` (default top). When `pos == vertJc`, the character stays on the baseline and `m:e`
-/// steps down one script level above or below it; when `pos == vertJc` and the character is a
-/// math operator (such as an arrow), thin spaces surround the structure outside script style.
+/// `m:groupChrPr`, defaulting to [`DEFAULT_GROUP_CHR`] for bottom and `U+23DE` `⏞` for top),
+/// with `m:pos` (default bottom) and `m:vertJc` (default top). When `pos == vertJc`, the character
+/// stays on the baseline and `m:e` steps down one script level above or below it; when
+/// `pos == vertJc` and the character is a math operator (such as an arrow), thin spaces surround
+/// the structure outside script style.
 fn group_chr(
     reader: &mut PartReader,
     node: NodeId,
@@ -1639,12 +1778,16 @@ fn group_chr(
 ) {
     let doc = reader.doc;
     let settings = doc.child(node, M, "groupChrPr");
-    let character = settings
+    let placement = group_chr_placement(reader, settings);
+    let mut character = settings
         .and_then(|props| doc.child(props, M, "chr"))
         .map_or_else(
-            || DEFAULT_GROUP_CHR.to_string(),
+            || default_group_chr(placement.position).to_string(),
             |chr| doc.attribute(chr, Some(M), "val").unwrap_or("").to_owned(),
         );
+    if placement.position == BarSide::Top && character == "\u{23DF}" {
+        character = DEFAULT_TOP_GROUP_CHR.to_string();
+    }
     let base = doc.child(node, M, "e");
     if character.is_empty() {
         if let Some(base) = base {
@@ -1652,7 +1795,6 @@ fn group_chr(
         }
         return;
     }
-    let placement = group_chr_placement(reader, settings);
     let chr_on_baseline = placement.position == placement.vertical_align;
     let single_op = group_chr_operator(reader, settings).is_some();
     let spaced = single_op && script.style() < MathStyle::Script;
@@ -1757,12 +1899,15 @@ fn group_chr_operator(reader: &mut PartReader, settings: Option<NodeId>) -> Opti
         return None;
     }
     let doc = reader.doc;
-    let character = settings
+    let mut character = settings
         .and_then(|props| doc.child(props, M, "chr"))
         .map_or_else(
-            || DEFAULT_GROUP_CHR.to_string(),
+            || default_group_chr(placement.position).to_string(),
             |chr| doc.attribute(chr, Some(M), "val").unwrap_or("").to_owned(),
         );
+    if placement.position == BarSide::Top && character == "\u{23DF}" {
+        character = DEFAULT_TOP_GROUP_CHR.to_string();
+    }
     let mut chars = character.chars();
     let ch = shown(chars.next()?);
     if chars.next().is_some() {
@@ -2468,7 +2613,12 @@ fn styled(
         match operator_class(ch) {
             Some(class) if after_operand => between(&mut out, script, (ch, class), next),
             Some(OperatorClass::Binary | OperatorClass::Relation) => {
-                leading(&mut out, script, ch, next.is_some() || followed);
+                leading(
+                    &mut out,
+                    script,
+                    ch,
+                    (next.is_some() || followed) && !next.is_some_and(leads),
+                );
             }
             _ => operand_char(&mut out, (style, script), &chars, index, after_operand),
         }

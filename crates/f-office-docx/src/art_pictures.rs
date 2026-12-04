@@ -27,6 +27,9 @@
 //! clips to its own path shows only its inner half. A `repeat` part is the picture of each
 //! square along its side, a `span` part one picture from corner to corner, and a side can have
 //! both.
+//!
+//! The same set holds the border pieces, the masks of the pieces of a page border's side of a
+//! style such as `wave`, which come in a form of their own ([`pieces`]).
 
 use f_office_paint::{FillRule, Rgb};
 use f_office_units::Edges;
@@ -34,6 +37,10 @@ use std::fmt;
 
 use crate::params::ART_STROKE_UNIT;
 use crate::props::ArtStyle;
+
+mod pieces;
+
+pub(crate) use pieces::{PieceKey, PieceMask};
 
 pub use crate::params::{
     ART_PICTURES_BYTE_LIMIT, ART_PICTURES_CLIP_DEPTH_LIMIT, ART_PICTURES_COMMAND_LIMIT,
@@ -46,13 +53,17 @@ const HEADER: &str = "f-office art pictures 3";
 /// One box, in the parts in which the points are given.
 pub(crate) const UNIT: i32 = crate::params::ART_PICTURE_UNIT;
 
-/// The pictures of the art page borders that a caller gives, by art style and size. An empty set,
-/// the default, draws no art border: the layout leaves each side of an art style out, with a
-/// warning ([`crate::Warning::ArtBorderNotDrawn`]).
+/// The pictures of the art page borders that a caller gives, by art style and size, and the masks
+/// of the border pieces, by their keys. An empty set, the default, draws no art border and no
+/// border pieces: the layout leaves each side of an art style out, with a warning
+/// ([`crate::Warning::ArtBorderNotDrawn`]), and each side whose pieces have no mask
+/// ([`crate::Warning::BorderPiecesNotDrawn`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArtPictures {
     /// The pictures, in the order of their style and size, each key once.
     pictures: Vec<ArtPicture>,
+    /// The masks of the border pieces.
+    pieces: std::collections::BTreeMap<PieceKey, PieceMask>,
 }
 
 /// The picture of one art style at one size: what each side repeats or spans, and each corner.
@@ -171,18 +182,30 @@ pub struct ArtPicturesError {
     pub fault: ArtPicturesFault,
 }
 
+impl ArtPicturesError {
+    /// The error `fault` of the file as a whole.
+    const fn of_file(fault: ArtPicturesFault) -> Self {
+        Self { line: 0, fault }
+    }
+}
+
 /// What is wrong with a file of art pictures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ArtPicturesFault {
     /// The file holds more than [`ART_PICTURES_BYTE_LIMIT`] bytes.
     TooLarge,
+    /// A `mask` line of a file of border pieces has a direction, a number or bits that do not
+    /// read, a number beyond [`ART_PICTURES_SIZE_LIMIT`], a length or a size of 0, another count
+    /// of bits than its pixels need, or comes before a `style` line.
+    Mask,
     /// The file is not UTF-8 text.
     NotText,
     /// The first line is not the form's own.
     Header,
     /// A `style` line names no art style, or its size is no whole number from 1 to
-    /// [`ART_PICTURES_SIZE_LIMIT`].
+    /// [`ART_PICTURES_SIZE_LIMIT`]; in a file of border pieces, it names no style of pieces, or its
+    /// band is no whole number of dots from 1 to that limit.
     Style,
     /// A `part` line names no part or kind, or comes before a `style` line.
     Part,
@@ -216,6 +239,7 @@ impl fmt::Display for ArtPicturesError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let what = match self.fault {
             ArtPicturesFault::TooLarge => "the file is too large",
+            ArtPicturesFault::Mask => "a mask line does not read",
             ArtPicturesFault::NotText => "the file is not UTF-8 text",
             ArtPicturesFault::Header => "the file does not start with the form's first line",
             ArtPicturesFault::Style => "a style line does not read",
@@ -250,18 +274,26 @@ impl ArtPictures {
     pub const fn new() -> Self {
         Self {
             pictures: Vec::new(),
+            pieces: std::collections::BTreeMap::new(),
         }
     }
 
-    /// Reads the pictures of a file of the form and adds them, and returns how many it read. A
-    /// picture of a style and size that the set holds already takes its place. A file that does
-    /// not read adds nothing.
+    /// Reads the pictures of a file of the form, or the masks of a file of border pieces, and
+    /// adds them, and returns how many it read. A picture of a style and size, or a mask of a
+    /// key, that the set holds already takes its place. A file that does not read adds nothing.
     ///
     /// # Errors
     ///
     /// Returns the line and the fault when the file does not read.
     pub fn add(&mut self, bytes: &[u8]) -> Result<usize, ArtPicturesError> {
-        let read = read(bytes)?;
+        let text = text_of(bytes)?;
+        if pieces::is_pieces(text) {
+            let masks = pieces::read(text)?;
+            let count = masks.len();
+            self.pieces.extend(masks);
+            return Ok(count);
+        }
+        let read = read(text)?;
         let count = read.len();
         for picture in read {
             let key = (picture.style, picture.size);
@@ -280,16 +312,22 @@ impl ArtPictures {
         Ok(count)
     }
 
-    /// How many pictures the set holds: one for each style and size.
+    /// How many pictures and masks the set holds: one for each art style and size, and one for
+    /// each key of the border pieces.
     #[must_use]
-    pub const fn len(&self) -> usize {
-        self.pictures.len()
+    pub fn len(&self) -> usize {
+        self.pictures.len() + self.pieces.len()
     }
 
-    /// Whether the set holds no picture.
+    /// Whether the set holds no picture and no mask.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.pictures.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.pictures.is_empty() && self.pieces.is_empty()
+    }
+
+    /// The mask of the border pieces of `key`, if the set holds it.
+    pub(crate) fn piece_mask(&self, key: &PieceKey) -> Option<&PieceMask> {
+        self.pieces.get(key)
     }
 
     /// The picture of `style` at `size` points, if the set holds it.
@@ -351,13 +389,17 @@ impl ArtPicture {
     }
 }
 
-/// The pictures of a file of the form, in the order of the file.
-fn read(bytes: &[u8]) -> Result<Vec<ArtPicture>, ArtPicturesError> {
-    let whole = |fault| ArtPicturesError { line: 0, fault };
+/// The text of a file of art pictures or border pieces, `bytes`, of at most
+/// [`ART_PICTURES_BYTE_LIMIT`] bytes.
+fn text_of(bytes: &[u8]) -> Result<&str, ArtPicturesError> {
     if bytes.len() > ART_PICTURES_BYTE_LIMIT {
-        return Err(whole(ArtPicturesFault::TooLarge));
+        return Err(ArtPicturesError::of_file(ArtPicturesFault::TooLarge));
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| whole(ArtPicturesFault::NotText))?;
+    std::str::from_utf8(bytes).map_err(|_| ArtPicturesError::of_file(ArtPicturesFault::NotText))
+}
+
+/// The pictures of a file of the form, in the order of the file.
+fn read(text: &str) -> Result<Vec<ArtPicture>, ArtPicturesError> {
     let mut lines = text
         .lines()
         .enumerate()
@@ -385,7 +427,7 @@ fn read(bytes: &[u8]) -> Result<Vec<ArtPicture>, ArtPicturesError> {
             })?;
     }
     if reading.open_clips > 0 {
-        return Err(whole(ArtPicturesFault::End));
+        return Err(ArtPicturesError::of_file(ArtPicturesFault::End));
     }
     Ok(reading.pictures)
 }

@@ -18,13 +18,17 @@ use crate::lines::{EndSpaceFit, LeadingBreaks, LineBreaking, Piece};
 use crate::mode::ModeRules;
 use crate::params;
 use crate::props::{
-    Anchor, Border, CellShading, Color, HtmlAutoSpacing, Kashidas, LineSpacing, ParaProps,
-    RunProps, WHITE,
+    Anchor, Border, CellShading, Color, DashStyle, HtmlAutoSpacing, Kashidas, LineSpacing,
+    ParaProps, RunProps, WHITE,
 };
 use crate::quirks::CellShadingOverride;
+use crate::quirks::ClosingDashStart;
+use crate::quirks::EndnoteSeparatorKeep;
 use crate::quirks::GridSingleLine;
 use crate::quirks::NestedPartFoot;
+use crate::quirks::NestedPartTop;
 use crate::quirks::PropertyDateZone;
+use crate::quirks::SmallGapBorders;
 use crate::quirks::StoryMarginArea;
 
 use super::output::BodyArea;
@@ -33,10 +37,10 @@ use crate::quirks::InlinePictureClip;
 use crate::quirks::MarkShrinkBefore15;
 use crate::quirks::OverfullLineSide;
 use crate::quirks::{
-    AlignedTabOverrun, AlignmentWithNotes, AutofitGrid, AutomaticHyphenation, BookmarkText,
-    BorderDashes, BorderWidthUnit, CarriedMergeMove, CellBreak, CellClip, CellDrawingBounds,
-    CellEndListSpace, CellFillRows, CellFillSides, CellFrames, CellLineFills, CellTextRoom,
-    CellTopBand, CenteredLine, CenteredMultiple, ChartAxisOrder, ChartAxisRoom, ChartDataLabels,
+    AlignedTabOverrun, AlignmentWithNotes, AutomaticHyphenation, BookmarkText, BorderDashes,
+    BorderWidthUnit, CarriedMergeMove, CellBreak, CellClip, CellDrawingBounds, CellEndListSpace,
+    CellFillRows, CellFillSides, CellFrames, CellLineFills, CellTextRoom, CellTopBand,
+    CenteredLine, CenteredMultiple, ChartAxisOrder, ChartAxisRoom, ChartDataLabels,
     ChartDisplayUnits, ChartLabelWrap, ChartLineClip, ChartSliceOutline, ChartUnitLabel,
     CheckBoxSide, ColumnEdgeHalves, ComputedFieldDecorations, ComputedFieldFormat, ControlObjects,
     EastAsianUnderline, EdgeShares, EmfFrameSpan, ExactRowMargin, FaceRoomSpacing,
@@ -46,22 +50,22 @@ use crate::quirks::{
     MetafileTopAscent, MixedRunNumbers, NestedRowMinimum, NoBreakSpaceShare, NoteReferenceBreak,
     ObjectAscent, ObjectLineMultiple, PageBorderCorners, PageBorderGaps, PagePartJunctions,
     ParagraphBorderDashes, ParagraphPartFrames, PictureLinePlace, PictureShadows, Quirks,
-    RaisedRunSpacing, RemovedTextObjects, RowBelowHeaders, RowEndBorders, RowLineRoom, ScaledSteps,
+    RaisedRunSpacing, RemovedTextObjects, RowBelowHeaders, RowEndBorders, RowLineRoom,
     ShapeShadows, SoftBreakLine, SpacedColumns, SpacedTableBreaks, SplitMergeAlign, SplitRowFills,
     StretchedSpaceShare, StyleRegionBorders, TurnedLineRoom, TurnedPicture, UnderlinedObjectRoom,
     VmlObjectSize, VmlPictureRoom, WrapEdgeDot, ZeroRevision,
 };
 use crate::quirks::{
     BandHeight, BetweenBorders, BlockedLines, BorderSides, BottomBorderSpaceAfter, BoxCorners,
-    BoxLastLine, BoxOutlineLeft, BoxTextTop, ColumnSeparator, ColumnTopSpace, ColumnWidths,
-    ContinuousSectionEnd, DeletedTableTop, FootBorderRoom, FrameFittedWidth, FrameLeft, FromLine,
-    HiddenHeaderFooterEnd, HiddenMarkBorders, KashidaJustification, LastPageBalance,
-    LeadingBreakBorders, LineWrapBand, LonePageBreakBorders, MovedBoxTop, MultipleBottomBorder,
-    MultipleTopBorder, PageBreakBeforeSpace, PageBreakEnd, PolygonPlace, PolygonWrap, RestartSide,
-    RightToLeftEdge, RightToLeftEndSpace, RightToLeftSectionColumns, SeenKashidas,
-    SeparatorSpaceAfter, SmartArtLowSpacing, StepEnd, StyleRefNoBreakSpace, StyleRefTrailingSpaces,
-    TableJoints, TextBoxClip, TextBoxColumns, TurnedAcrossDots, UnsetCellMargins, VmlBoxOutline,
-    WideGrid, WidowForecast, WordPerfectJustification,
+    BoxLastLine, BoxOutlineLeft, BoxTextTop, CellLineTies, ColumnSeparator, ColumnTopSpace,
+    ColumnWidths, ContinuousSectionEnd, DeletedTableTop, FootBorderRoom, FrameFittedWidth,
+    FrameLeft, FromLine, HiddenHeaderFooterEnd, HiddenMarkBorders, KashidaJustification,
+    LastPageBalance, LeadingBreakBorders, LineWrapBand, LonePageBreakBorders, MovedBoxTop,
+    MultipleBottomBorder, MultipleTopBorder, PageBreakBeforeSpace, PageBreakEnd, PolygonPlace,
+    PolygonWrap, RestartSide, RightToLeftEdge, RightToLeftEndSpace, RightToLeftSectionColumns,
+    SeenKashidas, SeparatorSpaceAfter, SmartArtLowSpacing, StepEnd, StyleRefNoBreakSpace,
+    StyleRefTrailingSpaces, TableJoints, TextBoxClip, TextBoxColumns, TurnedAcrossDots,
+    UnsetCellMargins, VmlBoxOutline, WidowForecast, WordPerfectJustification,
 };
 use crate::reader::settings::PlotRules;
 use crate::styles::{Justification, Settings, SoftBreakLines};
@@ -408,17 +412,42 @@ pub(in crate::layout) fn raised_room_once<T>(quirks: &Quirks, room: T) -> Option
     }
 }
 
+/// How a document under `compressPunctuation` shrinks punctuation marks and handles a trailing
+/// mark's blank right part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layout) enum PunctuationShrink {
+    /// Lines of every alignment shrink their marks and let a trailing mark's blank right part
+    /// hang (before `TRAILING_PUNCTUATION_TRIM_MODE` under `MarkShrinkBefore15::EveryLine`).
+    EveryLine,
+    /// Only justified lines shrink, and a trailing mark's blank right part hangs (from
+    /// `TRAILING_PUNCTUATION_TRIM_MODE`).
+    JustifiedWithEndBlank,
+    /// Only justified lines shrink, without hanging a trailing mark's blank right part (before
+    /// `TRAILING_PUNCTUATION_TRIM_MODE` under `MarkShrinkBefore15::JustifiedLines`).
+    JustifiedOnly,
+}
+
+/// How `quirks` and `rules` handle `compressPunctuation` mark shrinking and trailing blank parts.
+pub(in crate::layout) fn punctuation_shrink(
+    quirks: &Quirks,
+    rules: ModeRules,
+) -> PunctuationShrink {
+    if !rules.trims_trailing_closing_punctuation() {
+        return PunctuationShrink::JustifiedWithEndBlank;
+    }
+    // quirk: MarkShrinkBefore15::EveryLine (src/quirks.rs)
+    match quirks.mark_shrink_before_15 {
+        MarkShrinkBefore15::JustifiedLines => PunctuationShrink::JustifiedOnly,
+        MarkShrinkBefore15::EveryLine => PunctuationShrink::EveryLine,
+    }
+}
+
 /// Whether a line of every alignment shrinks its punctuation marks under `compressPunctuation`,
 /// by at most half an em in all, in a document of the compatibility mode whose `rules` are given:
 /// before mode 15 under `MarkShrinkBefore15::EveryLine`, and never from mode 15, where only a
 /// justified line shrinks them.
 pub(in crate::layout) fn shrinks_marks_of_every_line(quirks: &Quirks, rules: ModeRules) -> bool {
-    rules.trims_trailing_closing_punctuation()
-        // quirk: MarkShrinkBefore15::EveryLine (src/quirks.rs)
-        && match quirks.mark_shrink_before_15 {
-            MarkShrinkBefore15::JustifiedLines => false,
-            MarkShrinkBefore15::EveryLine => true,
-        }
+    punctuation_shrink(quirks, rules) == PunctuationShrink::EveryLine
 }
 
 /// What the target's line breaking does with tabs and footnote references, in a document of the
@@ -455,6 +484,8 @@ pub(in crate::layout) fn line_breaking(quirks: &Quirks, rules: ModeRules) -> Lin
             }
             LeadingPageBreak::AfterBreak => LeadingBreaks::All,
         },
+        page_break_mark: crate::lines::PageBreakMark::Dropped,
+        dash_break: crate::lines::DashBreak::All,
     }
 }
 
@@ -517,14 +548,16 @@ pub(in crate::layout) fn justification(quirks: &Quirks, settings: &Settings) -> 
 }
 
 /// Takes the page and column breaks out of the pieces of a paragraph in a table cell, on a
-/// target where such a break does nothing (`CellBreak::Ignored`), and zeroes `before` when a
-/// leading page or column break precedes the paragraph's content (at `offset`). Where it ends
-/// its line, the pieces and `before` stay as they are.
+/// target where such a break does nothing (`CellBreak::Ignored`). When a leading page or column
+/// break precedes the paragraph's content (at `offset`) and `on_leading` is `Some`, drops the
+/// paragraph's list label (`..offset`) and runs `on_leading` so the caller clears leading
+/// `space_before` and first-line/hanging indent. Where it ends its line, the pieces stay as they
+/// are.
 pub(in crate::layout) fn cell_breaks(
     quirks: &Quirks,
     pieces: &mut Vec<Piece>,
     offset: usize,
-    before: Option<&mut crate::props::ParaProps>,
+    on_leading: Option<impl FnOnce()>,
 ) {
     match quirks.cell_break {
         CellBreak::EndsLine => {}
@@ -536,9 +569,9 @@ pub(in crate::layout) fn cell_breaks(
                 .iter()
                 .find(|piece| !matches!(piece, Piece::Anchor(_) | Piece::Strut(_)))
                 .is_some_and(|piece| matches!(piece, Piece::PageBreak | Piece::ColumnBreak));
-            if leading && let Some(props) = before {
-                props.before = Some(Length::ZERO);
-                props.before_auto = Some(false);
+            if leading && let Some(action) = on_leading {
+                pieces.drain(..offset);
+                action();
             }
             pieces.retain(|piece| !matches!(piece, Piece::PageBreak | Piece::ColumnBreak));
         }
@@ -656,16 +689,6 @@ pub(in crate::layout) fn drawn_leader_ends<T>(
         LeaderEnds::ExactSpan => None,
         // quirk: LeaderEnds::DrawnText (src/quirks.rs)
         LeaderEnds::DrawnText => ends(),
-    }
-}
-
-/// The character scale `scale` of a glyph's run, at whose nominal size the device counts the
-/// glyph's steps (`ScaledSteps::NominalSum`). `None` where it counts them at the drawn size.
-pub(in crate::layout) fn nominal_steps<T>(quirks: &Quirks, scale: Option<T>) -> Option<T> {
-    match quirks.scaled_steps {
-        ScaledSteps::DrawnSize => None,
-        // quirk: ScaledSteps::NominalSum (src/quirks.rs)
-        ScaledSteps::NominalSum => scale,
     }
 }
 
@@ -854,10 +877,51 @@ pub(crate) fn run_format<'r>(
 #[derive(Clone, Copy, Debug)]
 pub(in crate::layout) struct TableRules(Quirks);
 
+/// Whether the line `line` comes before `other`, a line of the same width, where two cells meet
+/// under `CellLineTies::SolidThenDarker`: of the same line style, a solid line before a dashed
+/// one, and of the same style and dashes, the darker color by [`darkness`]. Lines that differ
+/// otherwise, or that look the same, come in no order.
+fn tie_first(line: &Border, other: &Border) -> bool {
+    if !line.same_line_style(other) {
+        return false;
+    }
+    match (line.dash, other.dash) {
+        (None, Some(_)) => true,
+        (dash, other_dash) if dash == other_dash => darkness(line.color) < darkness(other.color),
+        _ => false,
+    }
+}
+
+/// The order of the darkness of a line's color, darker first: red plus blue plus twice green,
+/// then blue plus twice green, then green, the automatic color as black.
+fn darkness(color: Color) -> (u16, u16, u8) {
+    let Rgb { r, g, b } = color.drawn();
+    let (r, g16, b) = (u16::from(r), u16::from(g), u16::from(b));
+    (r + b + 2 * g16, b + 2 * g16, g)
+}
+
 impl TableRules {
     /// The rules of the target whose resolved quirks are `quirks`.
     pub(in crate::layout) const fn of(quirks: &Quirks) -> Self {
         Self(*quirks)
+    }
+
+    /// Of two lines of one width where two cells meet, `own` of the cell that lays out the line
+    /// and `other` of the cell beside it, the line that the table draws: `other` where the
+    /// target draws a solid side over a dashed one and the darker of two colors
+    /// (`CellLineTies::SolidThenDarker`) and `other` comes first by [`tie_first`]; else `own`.
+    pub(in crate::layout) fn tie_line(self, own: Border, other: Border) -> Border {
+        match self.0.cell_line_ties {
+            CellLineTies::OwnSide => own,
+            // quirk: CellLineTies::SolidThenDarker (src/quirks.rs)
+            CellLineTies::SolidThenDarker => {
+                if tie_first(&other, &own) {
+                    other
+                } else {
+                    own
+                }
+            }
+        }
     }
 
     /// The cell spacing `spacing` of a table of fixed layout, where its columns take the widths
@@ -896,31 +960,6 @@ impl TableRules {
             UnsetCellMargins::AfterLeftLine => None,
             // quirk: UnsetCellMargins::DefaultSides (src/quirks.rs)
             UnsetCellMargins::DefaultSides => Some(params::UNSET_SIDE_MARGIN),
-        }
-    }
-
-    /// The column widths that `cells` gives a table of automatic layout from its cells, where
-    /// they disagree with its saved grid and fit its room (`AutofitGrid::FittingCells`). `None`
-    /// where the table keeps its saved grid.
-    pub(in crate::layout) fn fitting_cells<T>(
-        self,
-        cells: impl FnOnce() -> Option<T>,
-    ) -> Option<T> {
-        match self.0.autofit_grid {
-            AutofitGrid::Saved => None,
-            // quirk: AutofitGrid::FittingCells (src/quirks.rs)
-            AutofitGrid::FittingCells => cells(),
-        }
-    }
-
-    /// The column widths that `fitted` gives a table of automatic layout whose saved grid is
-    /// wider than its room, each column at its least width and a share of the rest
-    /// (`WideGrid::LeastAndRest`). `None` where the table keeps its saved grid.
-    pub(in crate::layout) fn wide_grid<T>(self, fitted: impl FnOnce() -> Option<T>) -> Option<T> {
-        match self.0.wide_grid {
-            WideGrid::Saved => None,
-            // quirk: WideGrid::LeastAndRest (src/quirks.rs)
-            WideGrid::LeastAndRest => fitted(),
         }
     }
 
@@ -1186,6 +1225,21 @@ pub(in crate::layout) fn nested_part_foot(quirks: &Quirks, room: Length) -> Opti
     }
 }
 
+/// What lies above a row of a table in a cell, or a later part of such a row that splits, that
+/// starts the cell's part on a later page: `start`, the lines of a row that starts a page, where
+/// the target draws them there (`NestedPartTop::TableTop`). `None` where the row meets the row
+/// before it.
+pub(in crate::layout) fn nested_part_top<T>(
+    quirks: &Quirks,
+    start: impl FnOnce() -> T,
+) -> Option<T> {
+    match quirks.nested_part_top {
+        NestedPartTop::RowBefore => None,
+        // quirk: NestedPartTop::TableTop (src/quirks.rs)
+        NestedPartTop::TableTop => Some(start()),
+    }
+}
+
 /// How far the content of a merged cell that a row carries to the next page moves there, for
 /// its exact move `exact`: that move, or that move rounded to the device's dots
 /// (`CarriedMergeMove::ToDot`).
@@ -1314,12 +1368,30 @@ pub(in crate::layout) fn white_page_border_gaps(quirks: &Quirks) -> bool {
 
 /// The dashes `dash` of a paragraph border's line, which the target draws where it draws the
 /// lines of a dash style as their dashes, a side line in its pieces at the box's corners
-/// (`ParagraphBorderDashes::BoxPieces`). `None` where it draws them solid.
-pub(in crate::layout) fn paragraph_dash<T>(quirks: &Quirks, dash: Option<T>) -> Option<T> {
+/// (`ParagraphBorderDashes::BoxPieces`), and those of `dashSmallGap` where it draws that style
+/// so ([`small_gap_dash`]). `None` where it draws them solid.
+pub(in crate::layout) fn paragraph_dash(
+    quirks: &Quirks,
+    dash: Option<DashStyle>,
+) -> Option<DashStyle> {
     match quirks.paragraph_border_dashes {
         ParagraphBorderDashes::DrawsSolid => None,
         // quirk: ParagraphBorderDashes::BoxPieces (src/quirks.rs)
-        ParagraphBorderDashes::BoxPieces => dash,
+        ParagraphBorderDashes::BoxPieces => small_gap_dash(quirks, dash),
+    }
+}
+
+/// The dashes `dash` of a border line, without those of `dashSmallGap` where the target draws
+/// that style solid (`SmallGapBorders::DrawsSolid`); where it draws them as dashes fixed to the
+/// page (`SmallGapBorders::PageDashes`), `dash` itself.
+pub(in crate::layout) fn small_gap_dash(
+    quirks: &Quirks,
+    dash: Option<DashStyle>,
+) -> Option<DashStyle> {
+    match quirks.small_gap_borders {
+        SmallGapBorders::DrawsSolid => dash.filter(|dash| *dash != DashStyle::SmallGap),
+        // quirk: SmallGapBorders::PageDashes (src/quirks.rs)
+        SmallGapBorders::PageDashes => dash,
     }
 }
 
@@ -1336,13 +1408,14 @@ pub(in crate::layout) fn part_frame<T>(quirks: &Quirks, frame: impl FnOnce() -> 
 }
 
 /// The dashes `dash` of a table's border line, which the target draws where it draws the lines
-/// of a dash style as their dashes (`BorderDashes::DashesCellPieces`). `None` where it draws
-/// them solid.
-pub(in crate::layout) fn table_dash<T>(quirks: &Quirks, dash: Option<T>) -> Option<T> {
+/// of a dash style as their dashes (`BorderDashes::DashesCellPieces`), and those of
+/// `dashSmallGap` where it draws that style so ([`small_gap_dash`]). `None` where it draws them
+/// solid.
+pub(in crate::layout) fn table_dash(quirks: &Quirks, dash: Option<DashStyle>) -> Option<DashStyle> {
     match quirks.border_dashes {
         BorderDashes::DrawsSolid => None,
         // quirk: BorderDashes::DashesCellPieces (src/quirks.rs)
-        BorderDashes::DashesCellPieces => dash,
+        BorderDashes::DashesCellPieces => small_gap_dash(quirks, dash),
     }
 }
 
@@ -1354,6 +1427,17 @@ pub(in crate::layout) fn cell_dash_cuts<T>(quirks: &Quirks, cuts: T) -> Option<T
         BorderDashes::DrawsSolid => None,
         // quirk: BorderDashes::DashesCellPieces (src/quirks.rs)
         BorderDashes::DashesCellPieces => Some(cuts),
+    }
+}
+
+/// How much further left the pieces of a dashed line below a table's last row start, where no
+/// line down meets them, and the squares at its passes, than on the lines between rows
+/// (`ClosingDashStart::Early`, [`params::CLOSING_DASH_LEAD`]); `None` where they start alike.
+pub(in crate::layout) fn closing_dash_lead(quirks: &Quirks) -> Option<Length> {
+    match quirks.closing_dash_start {
+        ClosingDashStart::AtLine => None,
+        // quirk: ClosingDashStart::Early (src/quirks.rs)
+        ClosingDashStart::Early => Some(params::CLOSING_DASH_LEAD),
     }
 }
 
@@ -2121,23 +2205,30 @@ pub(in crate::layout) enum SpaceBalance {
     /// Do not balance spaces.
     None,
     /// Balance consecutive, leading, after-break/tab, and East-Asian-adjacent spaces, using
-    /// average-width fallback for non-East-Asian runs.
-    ConsecutiveAndLeading,
+    /// average-width fallback for non-East-Asian runs (`w:balanceSingleByteDoubleByteWidth`).
+    /// When `width_share_mode` (mode 15+) is true, native half-em spaces that are not isolated
+    /// between two East Asian characters become `SpaceKind::BalancedStretch` (stretching on
+    /// positive expansion without shrinking) rather than `SpaceKind::Balanced`.
+    ConsecutiveAndLeading { width_share_mode: bool },
+    /// Without `w:balanceSingleByteDoubleByteWidth`, before mode 15 under `w:useFELayout`:
+    /// native half-em East Asian font spaces in balanced positions become
+    /// `SpaceKind::BalancedShrink` (suppressing Phase-1 positive stretch while still shrinking on
+    /// overfull lines and during line breaking).
+    PreMode15Native,
     /// Balance only spaces beside East Asian characters (when `w:useFELayout` is also set).
     BesideEastAsian,
 }
 
-/// Chooses how [`super::measure`] balances spaces from `quirks`, `full_width_spacing`, the
-/// document default East Asian slot (`default_kind`, `has_default_ea_font`), whether the body
-/// holds East Asian text (`has_east_asian_text`), and whether `w:useFELayout` is also set
-/// (`fe_layout_balances`).
+/// Chooses how [`super::measure`] balances spaces from `quirks`, `settings`, the document default
+/// East Asian slot (`default_kind`, `has_default_ea_font`), whether the body holds East Asian
+/// text (`has_east_asian_text`), and mode/layout flags (`fe_layout_balances`, `width_share_mode`).
 pub(in crate::layout) fn space_balance(
     quirks: &Quirks,
-    full_width_spacing: crate::styles::FullWidthSpacing,
+    settings: &crate::styles::Settings,
     default_kind: crate::text::EastAsianDefault,
     has_default_ea_font: bool,
     has_east_asian_text: bool,
-    fe_layout_balances: bool,
+    (fe_layout_balances, width_share_mode): (bool, bool),
 ) -> SpaceBalance {
     let fallback = if fe_layout_balances {
         SpaceBalance::BesideEastAsian
@@ -2145,15 +2236,27 @@ pub(in crate::layout) fn space_balance(
         SpaceBalance::None
     };
     // quirk: EastAsianAutoSpace (src/quirks.rs)
-    if quirks.east_asian_auto_space != crate::quirks::EastAsianAutoSpace::AverageWidthHalf
-        || full_width_spacing != crate::styles::FullWidthSpacing::Twice
-    {
+    if quirks.east_asian_auto_space != crate::quirks::EastAsianAutoSpace::AverageWidthHalf {
+        return fallback;
+    }
+    if settings.full_width_spacing != crate::styles::FullWidthSpacing::Twice {
+        let pre_mode15_fe =
+            settings.gap_spread == crate::styles::GapSpread::Spread && !width_share_mode;
+        if pre_mode15_fe
+            && (default_kind == crate::text::EastAsianDefault::ThemeSlot
+                || (default_kind == crate::text::EastAsianDefault::LiteralEastAsian
+                    && has_east_asian_text))
+        {
+            return SpaceBalance::PreMode15Native;
+        }
         return fallback;
     }
     match default_kind {
-        crate::text::EastAsianDefault::ThemeSlot => SpaceBalance::ConsecutiveAndLeading,
+        crate::text::EastAsianDefault::ThemeSlot => {
+            SpaceBalance::ConsecutiveAndLeading { width_share_mode }
+        }
         crate::text::EastAsianDefault::LiteralEastAsian if has_east_asian_text => {
-            SpaceBalance::ConsecutiveAndLeading
+            SpaceBalance::ConsecutiveAndLeading { width_share_mode }
         }
         crate::text::EastAsianDefault::LiteralEastAsian => SpaceBalance::None,
         crate::text::EastAsianDefault::None if has_default_ea_font => SpaceBalance::None,
@@ -2180,6 +2283,19 @@ pub(in crate::layout) fn space_above_after<T>(quirks: &Quirks, space: T) -> Opti
         PageBreakBeforeSpace::KeepsSpaceBefore => None,
         // quirk: PageBreakBeforeSpace::AboveSpaceAfter (src/quirks.rs)
         PageBreakBeforeSpace::AboveSpaceAfter => Some(space),
+    }
+}
+
+/// The first paragraph of the first endnote, `start`, that the endnotes' separator keeps with
+/// it at the foot of a page, where the target moves the separator to the next page when the
+/// lines of that paragraph that may stand at a page's foot do not fit below it
+/// (`EndnoteSeparatorKeep::WithFirstLines`), and `None` where the separator stays alone at
+/// the foot whenever it fits (`EndnoteSeparatorKeep::Alone`).
+pub(in crate::layout) fn kept_note_start<T>(quirks: &Quirks, start: T) -> Option<T> {
+    match quirks.endnote_separator_keep {
+        EndnoteSeparatorKeep::Alone => None,
+        // quirk: EndnoteSeparatorKeep::WithFirstLines (src/quirks.rs)
+        EndnoteSeparatorKeep::WithFirstLines => Some(start),
     }
 }
 
@@ -2344,7 +2460,7 @@ pub(in crate::layout) fn drop_between_border(quirks: &Quirks, props: &mut ParaPr
 pub(in crate::layout) fn foot_border_room(quirks: &Quirks, bottom: Option<Border>) -> Length {
     match (quirks.foot_border_room, bottom) {
         // quirk: FootBorderRoom::Fits (src/quirks.rs)
-        (FootBorderRoom::Fits, Some(border)) => border.space + border.width,
+        (FootBorderRoom::Fits, Some(border)) => border.space + border.total_width(),
         (FootBorderRoom::Fits, None) | (FootBorderRoom::Hangs, _) => Length::ZERO,
     }
 }

@@ -28,15 +28,29 @@ pub(super) struct BlockStart {
     pub(super) paragraph: usize,
 }
 
+/// Why a section's multi-column blocks are balanced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BalanceKind {
+    /// Before a continuous section break on the same page.
+    Continuous,
+    /// At the end of the document before endnotes in compatibility mode 15+.
+    BeforeEndnotes,
+}
+
 /// While the first layout of a section of balanced columns keeps them: how deep the layout of
-/// blocks is, the section's own blocks being the first level, the chunk of the section's
-/// blocks being laid out, and the mark of the first paragraph of the section's blocks that
-/// starts on the newest page, with that page and where the paragraph's layout starts.
+/// blocks is, the section's own blocks being the first level, the active endnote index (0 for
+/// body blocks), the chunk of the section's blocks being laid out, and the mark of the first
+/// paragraph of the section's blocks that starts on the newest page, with that page, endnote
+/// index, and where the paragraph's layout starts.
 #[derive(Default)]
 pub(super) struct PageMarks {
     depth: usize,
+    note_index: usize,
     chunk: usize,
-    first: Option<(usize, BlockStart, Mark)>,
+    first: Option<(usize, usize, BlockStart, Mark)>,
+    /// While laying out a section-level paragraph before its first line is drawn: the paragraph's
+    /// index, the page count when it began, and the chunk's `run_start`.
+    active: Option<(usize, usize, crate::numbering::Numbering, super::TableChain)>,
 }
 
 /// Whether the first paragraph of a section whose columns are balanced is still to come: the
@@ -74,7 +88,6 @@ pub(super) struct Mark {
     bands: usize,
     squares: usize,
     frame_boxes: usize,
-    page_notes: super::notes::PageNotes,
     previous: Option<super::Previous>,
     y: Length,
     y_rest: i64,
@@ -95,8 +108,9 @@ pub(super) struct Mark {
 /// the pictures and inline drawings that the pieces of the row's lines name, the record of
 /// styled text with the number of the last chapter heading, the last paragraph of the
 /// previous section and the keep chain of the table before, which the first paragraph after
-/// the mark takes, the comments' record, the wraps found of drawings placed from a page, the later anchors found, and
-/// the bookmark records of page number texts and number contexts. So a trial leaves none of
+/// the mark takes, the comments' record, the wraps found of drawings placed from a page, the later anchors found,
+/// the bookmark records of page number texts and number contexts, the current page's footnotes,
+/// and the endnotes and footnote numbers allocated during the trial. So a trial leaves none of
 /// them as it found them, and the layout after the rewind writes them as a layout without the
 /// trial would. It is the first part of every
 /// [`Mark`] too. Of the other fields that a mark keeps, a row's trial changes none that the
@@ -118,13 +132,9 @@ pub(super) struct Mark {
 /// - the column's index, top and ends, and the pages: they change at a page or column break,
 ///   at the start of a page or section, or above balanced columns, which no cell reaches, so
 ///   a trial ends no page or column;
-/// - the endnotes and the footnote numbers: a note is numbered at its first reference, by its
-///   ID (`endnote_label`, `note_number`), so the layout after the trial numbers the same notes
-///   in the same order;
 /// - the warnings and the story warnings: a warnings trial around each row's trial takes them
 ///   back (`PassOutput::start_trial`), and a row that splits measures its header rows
 ///   without warnings (`layout_without_warnings`);
-/// - the notes of the page stay as the trial left them;
 /// - the place down the page: each cell sets it before its content, and the callers lay the
 ///   row out again from the top that they hold or on the next page. Open gap: a row that is
 ///   the first thing on its page and does not split is laid out again from the place that its
@@ -153,14 +163,16 @@ pub(super) struct RowMark {
     found_later: usize,
     bookmarks: usize,
     bookmark_numbers: usize,
+    page_notes: super::notes::PageNotes,
+    endnotes: usize,
+    note_numbers: usize,
 }
 
 /// The part of a [`Mark`] that the layout's output gives, but for its part in the
 /// [`RowMark`].
 struct OutputMark {
     pages: usize,
-    endnotes: usize,
-    note_numbers: super::notes::NoteNumbers,
+    note_places: super::notes::NotePlaces,
     warnings: crate::Warnings,
     story_warnings: Vec<(super::output::StoryKey, crate::Warnings)>,
 }
@@ -172,7 +184,6 @@ impl OutputMark {
         let super::output::PassOutput {
             // Kept.
             pages,
-            endnotes,
             notes,
             warnings,
             story_warnings,
@@ -183,6 +194,7 @@ impl OutputMark {
             tables: _,
             styled: _,
             chapter_number: _,
+            endnotes: _,
             found: _,
             found_later: _,
             found_bookmarks: _,
@@ -207,8 +219,7 @@ impl OutputMark {
         } = output;
         Self {
             pages: pages.len(),
-            endnotes: endnotes.len(),
-            note_numbers: notes.clone(),
+            note_places: notes.places(),
             warnings: warnings.clone(),
             story_warnings: story_warnings.clone(),
         }
@@ -423,6 +434,18 @@ impl Layout<'_> {
         self.flush_paragraph_pictures();
         self.close_frame_part();
         self.end_column();
+        if let Some(balance) = self.balance.as_mut()
+            && self
+                .column_ends
+                .get(self.column_index)
+                .copied()
+                .unwrap_or(self.column_top)
+                <= self.column_top
+        {
+            // Leaving an empty column during a balance trial means the limit is too low for even
+            // the first line or kept block of that column.
+            balance.overflowed = true;
+        }
         if let Some(&(left, width)) = self.columns.get(self.column_index + 1) {
             self.place_column_notes();
             self.column_index += 1;
@@ -472,16 +495,35 @@ impl Layout<'_> {
     /// first paragraph that starts on it in the same way, with the page's top as their top;
     /// the lines before that paragraph stay in the first column, and the pages before stay as
     /// they fill.
-    pub(super) fn balanced_blocks(&mut self, blocks: &[Block]) {
+    /// Whether the current section's multi-column blocks balance before a continuous section break
+    /// or, in compatibility mode 15+, before endnotes at the end of the document.
+    pub(super) fn section_balance_kind(
+        &self,
+        final_section: bool,
+        continuous: bool,
+    ) -> Option<BalanceKind> {
+        if self.columns.len() <= 1 {
+            return None;
+        }
+        if continuous {
+            Some(BalanceKind::Continuous)
+        } else if final_section && self.uses_modern_floating_layout() {
+            Some(BalanceKind::BeforeEndnotes)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn balanced_blocks(&mut self, blocks: &[Block], kind: BalanceKind) {
         let section_mark = self.mark();
         let count = i64::try_from(self.columns.len()).unwrap_or(1);
         if count >= 2 {
             self.page_marks =
                 decisions::balanced_last_page(&self.context.quirks, PageMarks::default());
         }
-        self.plain_blocks(blocks, BlockStart::default());
+        self.plain_blocks(blocks, BlockStart::default(), kind);
         let marks = self.page_marks.take();
-        if count < 2 {
+        if count < 2 || (kind == BalanceKind::BeforeEndnotes && self.output.endnotes.is_empty()) {
             return;
         }
         let page = self.output.pages.len();
@@ -492,37 +534,41 @@ impl Layout<'_> {
                 .and_then(|marks| marks.first)
                 .filter(|(on, ..)| *on == page)
             {
-                Some((_, start, mark)) => (mark, start),
+                Some((_, _, start, mark)) => (mark, start),
                 None => return,
             }
         };
-        self.end_column();
-        let top = self.column_top;
-        let bottom = self.page_bottom();
-        let after = self
-            .hidden_end(blocks)
-            .map_or(Length::ZERO, |(after, _)| after);
-        let step = self.limit_step(&mark, after);
-        let limit = top + self.mean_height(top);
-        let trials = self.balance(&mark, (blocks, start), (limit, step, bottom));
-        if trials != Trials::Fit {
-            // The columns stay as they fill.
-            self.rewind(&mark);
-            self.plain_blocks(blocks, start);
-        }
-        if trials == Trials::Limit {
-            // After the rewind, which takes back the warnings of the trials.
-            self.output.warnings.push(crate::Warning::LimitReached {
-                part: (*self.body_part).clone(),
-                limit: Limit::BalanceTrials,
-            });
-        }
-        // The section ends below its longest column, with the space after of that column's
-        // last paragraph. The empty paragraph that ends the section and shows nothing is the
-        // paragraph before the next one, and its space after lies within the section: the
-        // next paragraph has only the part of its space before beyond it.
-        if let Some((_, props)) = self.hidden_end(blocks) {
-            self.section_previous = Some(super::Previous::of(&props));
+        let after = if kind == BalanceKind::Continuous {
+            self.hidden_end(blocks)
+                .map_or(Length::ZERO, |(after, _)| after)
+        } else {
+            Length::ZERO
+        };
+        self.balance(&mark, after, |layout| {
+            layout.plain_blocks(blocks, start, kind);
+        });
+        self.finish_balanced_blocks(blocks, kind);
+    }
+
+    /// Finalizes a balanced section's trailing spacing and moves the cursor below its longest
+    /// column.
+    fn finish_balanced_blocks(&mut self, blocks: &[Block], kind: BalanceKind) {
+        match kind {
+            BalanceKind::Continuous => {
+                // The section ends below its longest column, with the space after of that
+                // column's last paragraph. The empty paragraph that ends the section and shows
+                // nothing is the paragraph before the next one, and its space after lies within
+                // the section: the next paragraph has only the part of its space before beyond
+                // it.
+                if let Some((_, props)) = self.hidden_end(blocks) {
+                    self.section_previous = Some(super::Previous::of(&props));
+                }
+            }
+            BalanceKind::BeforeEndnotes => {
+                if let Some(previous) = self.previous.take() {
+                    self.advance_space(previous.after);
+                }
+            }
         }
         self.end_column();
         let end = self.column_ends.iter().copied().fold(self.y, Length::max);
@@ -531,26 +577,82 @@ impl Layout<'_> {
         }
     }
 
-    /// Lays out `blocks` from `mark` below a limit that starts at `limit` and grows by `step`
-    /// until they fit, while it lies above `bottom`, in at most [`MAX_BALANCE_TRIALS`] trials,
-    /// and says how the trials end.
-    fn balance(
-        &mut self,
-        mark: &Mark,
-        blocks: (&[Block], BlockStart),
-        (mut limit, step, bottom): (Length, Length, Length),
-    ) -> Trials {
+    /// Lays out endnote paragraphs across the current multi-column section and balances their
+    /// last page in compatibility mode 15+.
+    pub(super) fn balanced_endnotes(&mut self, notes: &[super::notes::NumberedNote]) {
+        let start_mark = self.mark();
+        let count = i64::try_from(self.columns.len()).unwrap_or(1);
+        if count >= 2 {
+            self.page_marks =
+                decisions::balanced_last_page(&self.context.quirks, PageMarks::default());
+        }
+        self.flow_endnotes_from(notes, (0, BlockStart::default()));
+        let marks = self.page_marks.take();
+        if count < 2 {
+            return;
+        }
+        let page = self.output.pages.len();
+        let (mark, start) = if page == start_mark.output.pages {
+            (start_mark, (0, BlockStart::default()))
+        } else {
+            match marks
+                .and_then(|marks| marks.first)
+                .filter(|(on, ..)| *on == page)
+            {
+                Some((_, note, block, mark)) => (mark, (note, block)),
+                None => return,
+            }
+        };
+        self.balance(&mark, Length::ZERO, |layout| {
+            layout.flow_endnotes_from(notes, start);
+        });
+        self.end_column();
+        let end = self.column_ends.iter().copied().fold(self.y, Length::max);
+        if end > self.y {
+            self.move_to(end);
+        }
+    }
+
+    /// Balances the columns on the current page from `mark` by growing the column height limit
+    /// from the mean height by `limit_step` until `flow` fits within the page's columns.
+    fn balance<F: FnMut(&mut Self)>(&mut self, mark: &Mark, after: Length, mut flow: F) {
+        self.end_column();
+        let top = self.column_top;
+        let bottom = self.page_bottom();
+        let step = self.limit_step(mark, after);
+        let mut limit = top + self.mean_height(top);
+        let mut trials = Trials::Limit;
         for _ in 0..MAX_BALANCE_TRIALS {
-            if self.limited_blocks(mark, blocks, limit) {
-                return Trials::Fit;
+            self.rewind(mark);
+            self.balance = Some(Balance {
+                limit,
+                overflowed: false,
+            });
+            flow(self);
+            let overflowed = self.balance.take().is_some_and(|b| b.overflowed);
+            if !overflowed && self.output.pages.len() == mark.output.pages {
+                trials = Trials::Fit;
+                break;
             }
             // A column break leaves no column for the rest, or the page has no room.
             if step <= Length::ZERO || limit >= bottom {
-                return Trials::NoFit;
+                trials = Trials::NoFit;
+                break;
             }
             limit += step;
         }
-        Trials::Limit
+        if trials != Trials::Fit {
+            // The columns stay as they fill.
+            self.rewind(mark);
+            flow(self);
+        }
+        if trials == Trials::Limit {
+            // After the rewind, which takes back the warnings of the trials.
+            self.output.warnings.push(crate::Warning::LimitReached {
+                part: (*self.body_part).clone(),
+                limit: Limit::BalanceTrials,
+            });
+        }
     }
 
     /// The space after of the last paragraph of a section's blocks that shows something,
@@ -614,13 +716,15 @@ impl Layout<'_> {
     /// ends the section: with that space the column must end at the limit, and the mean counts
     /// it. A layout from a later paragraph than the section's first finds the columns' top
     /// placed.
-    fn plain_blocks(&mut self, blocks: &[Block], start: BlockStart) {
+    fn plain_blocks(&mut self, blocks: &[Block], start: BlockStart, kind: BalanceKind) {
         if start == BlockStart::default() {
             self.section_top = SectionTop::Pending;
         }
         self.blocks_from(blocks, start);
         self.section_top = SectionTop::Placed;
-        if let Some((after, _)) = self.hidden_end(blocks) {
+        if kind == BalanceKind::Continuous
+            && let Some((after, _)) = self.hidden_end(blocks)
+        {
             self.y += after;
             if let Some(balance) = self.balance.as_mut()
                 && self.y > balance.limit
@@ -654,25 +758,6 @@ impl Layout<'_> {
         before
     }
 
-    /// Lays out the blocks from `mark`, where the layout of `blocks` starts at their
-    /// `BlockStart`, with columns that end at `limit`, and says whether they fit in the
-    /// columns.
-    fn limited_blocks(
-        &mut self,
-        mark: &Mark,
-        (blocks, start): (&[Block], BlockStart),
-        limit: Length,
-    ) -> bool {
-        self.rewind(mark);
-        self.balance = Some(Balance {
-            limit,
-            overflowed: false,
-        });
-        self.plain_blocks(blocks, start);
-        let overflowed = self.balance.take().is_some_and(|b| b.overflowed);
-        !overflowed && self.output.pages.len() == mark.output.pages
-    }
-
     /// Starts a layout of blocks: one level deeper while the first layout of a section of
     /// balanced columns keeps its marks.
     pub(super) fn enter_blocks(&mut self) {
@@ -685,6 +770,13 @@ impl Layout<'_> {
     pub(super) fn leave_blocks(&mut self) {
         if let Some(marks) = self.page_marks.as_mut() {
             marks.depth = marks.depth.saturating_sub(1);
+        }
+    }
+
+    /// Notes the active endnote index while balanced endnotes keep their page marks.
+    pub(super) fn note_endnote_index(&mut self, note: usize) {
+        if let Some(marks) = self.page_marks.as_mut() {
+            marks.note_index = note;
         }
     }
 
@@ -716,22 +808,72 @@ impl Layout<'_> {
     ) {
         let page = self.output.pages.len();
         let Some(run_start) = run_start else {
+            self.clear_active_paragraph_mark();
             return;
         };
-        let Some(chunk) = self
-            .page_marks
-            .as_ref()
-            .filter(|marks| marks.depth == 1)
-            .filter(|marks| marks.first.as_ref().is_none_or(|(on, ..)| *on != page))
-            .map(|marks| marks.chunk)
-        else {
+        let Some(marks) = self.page_marks.as_mut().filter(|marks| marks.depth == 1) else {
             return;
         };
+        if marks.first.as_ref().is_some_and(|(on, ..)| *on == page) {
+            marks.active = Some((paragraph, page, run_start.0.clone(), run_start.1));
+            return;
+        }
+        let (note_index, chunk) = (marks.note_index, marks.chunk);
+        marks.active = None;
         let mut mark = self.mark();
         mark.row.numbering = run_start.0.clone();
         mark.row.table_chain = run_start.1;
         if let Some(marks) = self.page_marks.as_mut() {
-            marks.first = Some((page, BlockStart { chunk, paragraph }, mark));
+            marks.first = Some((page, note_index, BlockStart { chunk, paragraph }, mark));
+        }
+    }
+
+    /// Records the mark of the active section-level paragraph when it moved whole onto a fresh
+    /// page before any of its lines were placed on the old page (via `w:pageBreakBefore`, keep
+    /// breaks, widow/orphan control, or overflow).
+    pub(super) fn note_moved_paragraph_start(&mut self, drop_space: bool) {
+        let page = self.output.pages.len();
+        if !self.page_is_empty() || self.column_index != 0 {
+            return;
+        }
+        let Some((note_index, chunk, paragraph, numbering, table_chain)) = self
+            .page_marks
+            .as_mut()
+            .filter(|marks| marks.depth == 1)
+            .and_then(|marks| {
+                let (_, start_page, _, _) = marks.active.as_ref()?;
+                if *start_page == page || marks.first.as_ref().is_some_and(|(on, ..)| *on == page) {
+                    return None;
+                }
+                let (paragraph, _, numbering, table_chain) = marks.active.take()?;
+                Some((
+                    marks.note_index,
+                    marks.chunk,
+                    paragraph,
+                    numbering,
+                    table_chain,
+                ))
+            })
+        else {
+            return;
+        };
+        let mut mark = self.mark();
+        mark.row.numbering = numbering;
+        mark.row.table_chain = table_chain;
+        if drop_space {
+            mark.previous = None;
+            mark.after_break = true;
+        }
+        if let Some(marks) = self.page_marks.as_mut() {
+            marks.first = Some((page, note_index, BlockStart { chunk, paragraph }, mark));
+        }
+    }
+
+    /// Clears any pending moved-paragraph mark once the paragraph's first line is placed or the
+    /// paragraph finishes.
+    pub(super) fn clear_active_paragraph_mark(&mut self) {
+        if let Some(marks) = self.page_marks.as_mut() {
+            marks.active = None;
         }
     }
 
@@ -752,7 +894,6 @@ impl Layout<'_> {
             bands,
             squares,
             frame_boxes,
-            page_notes,
             previous,
             y,
             y_rest,
@@ -766,9 +907,10 @@ impl Layout<'_> {
             column_ends,
             section_top,
             output,
-            // Kept by the row mark (`Self::row_mark`), with the border lines and the cell
-            // clips among them.
+            // Kept by the row mark (`Self::row_mark`), with the border lines, cell clips, and
+            // page footnotes among them.
             items: _,
+            page_notes: _,
             // Each row sets them and its caller reads them at once (`Layout::row_at`).
             table_twips: _,
             numbering: _,
@@ -784,6 +926,7 @@ impl Layout<'_> {
             story: _,
             page: _,
             story_notes: _,
+            story_margins: _,
             style_page: _,
             sections: _,
             // Changed only when a section or a page starts. A trial starts no section:
@@ -805,7 +948,7 @@ impl Layout<'_> {
             // Set and given back around their own use, so a trial ends with the value that it
             // found: around the measure of a paragraph (`number_context`, `hyphen_runs`), a table
             // (`table_number`), a cell (`swap_cell_state`) and a balanced trial (`balance`,
-            // `Self::limited_blocks`). `endnote` is set around the blocks of each endnote
+            // (`Self::balance`). `endnote` is set around the blocks of each endnote
             // (`endnotes_flow`), so a trial inside them, such as a row keep of a table in an
             // endnote, finds the same value before and after it.
             number_context: _,
@@ -827,6 +970,8 @@ impl Layout<'_> {
             body_floatings: _,
             balance: _,
             endnote: _,
+            endnote_notice: _,
+            last_line_text_end: _,
             // Changed in place while they are set: the fragment of a cell of a split row counts
             // its kept lines and drawings and stops its parts, and a drawing or a floating
             // table in a cell lowers the floor. They hold only because no mark is taken while a
@@ -894,7 +1039,6 @@ impl Layout<'_> {
             bands: bands.len(),
             squares: squares.len(),
             frame_boxes: frame_boxes.len(),
-            page_notes: page_notes.clone(),
             previous: previous.clone(),
             y: *y,
             y_rest: *y_rest,
@@ -921,7 +1065,6 @@ impl Layout<'_> {
             bands,
             squares,
             frame_boxes,
-            page_notes,
             previous,
             y,
             y_rest,
@@ -937,8 +1080,7 @@ impl Layout<'_> {
             output,
         } = mark;
         let OutputMark {
-            endnotes,
-            note_numbers,
+            note_places,
             warnings,
             story_warnings,
             // The callers compare it with the pages after a trial; the rewind takes back no
@@ -952,7 +1094,6 @@ impl Layout<'_> {
         self.bands.truncate(*bands);
         self.squares.truncate(*squares);
         self.frame_boxes.truncate(*frame_boxes);
-        self.page_notes = page_notes.clone();
         self.previous.clone_from(previous);
         self.y = *y;
         self.y_rest = *y_rest;
@@ -965,8 +1106,7 @@ impl Layout<'_> {
         self.column_top = *column_top;
         self.column_ends.clone_from(column_ends);
         self.section_top = *section_top;
-        self.output.endnotes.truncate(*endnotes);
-        self.output.notes = note_numbers.clone();
+        self.output.notes.restore_places(note_places);
         self.output.warnings.clone_from(warnings);
         self.output.story_warnings.clone_from(story_warnings);
     }
@@ -997,6 +1137,9 @@ impl Layout<'_> {
             found_later: self.output.found_later.len(),
             bookmarks: self.output.found_bookmarks.count(),
             bookmark_numbers: self.output.found_numbers.count(),
+            page_notes: self.page_notes.clone(),
+            endnotes: self.output.endnotes.len(),
+            note_numbers: self.output.notes.count(),
         }
     }
 
@@ -1022,6 +1165,9 @@ impl Layout<'_> {
             found_later,
             bookmarks,
             bookmark_numbers,
+            page_notes,
+            endnotes,
+            note_numbers,
         } = mark;
         // A fill that went under an earlier row's content after the mark lies before the
         // mark: the fills come out first, the last first.
@@ -1043,6 +1189,9 @@ impl Layout<'_> {
         self.output.found_later.truncate(*found_later);
         self.output.found_bookmarks.take_back(*bookmarks);
         self.output.found_numbers.take_back(*bookmark_numbers);
+        self.page_notes.clone_from(page_notes);
+        self.output.endnotes.truncate(*endnotes);
+        self.output.notes.take_back(*note_numbers);
     }
 }
 

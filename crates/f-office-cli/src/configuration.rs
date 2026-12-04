@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use f_office::{Configuration, ConfigurationError, Target};
 
-use crate::args::Cli;
+use crate::context::GlobalOptions;
 use crate::failure::{ErrorKind, Failure};
 
 /// The largest file of `--config`, in bytes: a configuration file is outside input.
@@ -78,14 +78,14 @@ struct Parsed {
     layer: Layer,
 }
 
-/// The configuration of the command `cli`.
+/// The configuration of the global options `cli`.
 ///
 /// # Errors
 ///
 /// A usage failure when the file of `--config` or a `--set` is no configuration, or names
 /// another target than `--target`; an input failure when the file cannot be read or is larger
 /// than [`MOST_FILE_BYTES`].
-pub(crate) fn read(cli: &Cli) -> Result<Layered, Failure> {
+pub(crate) fn read(cli: &GlobalOptions) -> Result<Layered, Failure> {
     let file = cli.config.as_deref().map(file_layer).transpose()?;
     let sets = (cli.set.iter())
         .map(|set| set_layer(set))

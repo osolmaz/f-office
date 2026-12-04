@@ -168,3 +168,44 @@ fn binds_each_uri_as_written() {
         Some(NodeKind::Text(text)) if text == "text"
     ));
 }
+
+/// A document with an empty paragraph, a text node and a paragraph in a content control.
+const STEPS: &str = "<w:document xmlns:w=\"W\"><w:body><w:p/>text<w:sdt><w:sdtContent><w:p>a</w:p></w:sdtContent></w:sdt></w:body></w:document>";
+
+/// The local names of the steps to the element that starts at `start` of `xml`.
+fn step_names(xml: &str, start: usize) -> Option<Vec<String>> {
+    let doc = parse(xml.as_bytes());
+    let steps = doc.steps_to(start)?;
+    Some(
+        (steps.iter())
+            .map(|id| doc.element(*id).unwrap().name.local.to_owned())
+            .collect(),
+    )
+}
+
+#[test]
+fn finds_the_steps_to_the_element_that_starts_at_a_byte() {
+    let xml = STEPS.replace("\"W\"", &format!("\"{W}\""));
+    let at = |needle: &str| step_names(&xml, xml.find(needle).unwrap());
+    assert_eq!(step_names(&xml, 0), Some(vec![]));
+    assert_eq!(at("<w:body"), Some(vec!["body".to_owned()]));
+    assert_eq!(at("<w:p/>"), Some(vec!["body".to_owned(), "p".to_owned()]));
+    let control = ["body", "sdt", "sdtContent", "p"].map(str::to_owned);
+    assert_eq!(at("<w:p>"), Some(control.to_vec()));
+}
+
+#[test]
+fn finds_no_steps_where_no_element_starts_or_without_spans() {
+    let xml = STEPS.replace("\"W\"", &format!("\"{W}\""));
+    // A text node, a byte inside a tag and the byte past the part start no element.
+    for start in [
+        xml.find("text").unwrap(),
+        xml.find("/>").unwrap(),
+        xml.len(),
+    ] {
+        assert_eq!(step_names(&xml, start), None, "{start}");
+    }
+    // A part not in UTF-8 has no spans, so no steps.
+    let declared = "<?xml version=\"1.0\" encoding=\"windows-1252\"?><a><b/></a>";
+    assert_eq!(step_names(declared, declared.find("<a>").unwrap()), None);
+}

@@ -19,29 +19,29 @@ impl Device {
         last.filter(|_| moves)
     }
 
-    /// How far the device draws the last visible glyph of a filled justified line that a glyph
-    /// comes right before, under `AlignedEnds::OnDots`, by the place `at` that
-    /// the steps give the space after it, whose exact place is `x` and whose line's right edge
-    /// `end` lies past the dot `edge` that the line counts its start from: from that right edge
-    /// ([`Self::restarted_end_move`]) when a segment of the steps starts at the glyph
-    /// (`started`), else from `x` ([`Self::justified_end_move`]). Zero under the other variant.
+    /// How far the device draws the last visible glyph of a filled justified line, under
+    /// `AlignedEnds::OnDots` after a glyph or `SpacedLastGlyph::EdgeLimit` after stretched
+    /// spaces (`after_stretched`), by the place `at` that the steps give the space after it and
+    /// the line's right edge `end`, which lies past the dot `edge` that the line counts its
+    /// start from ([`Self::justified_end_move`]). Zero under the other variants.
     #[must_use]
     pub fn trailing_space_move(
         self,
         at: impl FnOnce() -> Length,
-        (x, end, edge): (Length, Length, Length),
-        started: bool,
+        (end, edge): (Length, Length),
+        after_stretched: bool,
     ) -> Length {
         // quirk: AlignedEnds::OnDots (src/quirks.rs)
-        if self.quirks.aligned_ends != AlignedEnds::OnDots {
+        // quirk: SpacedLastGlyph::EdgeLimit (src/quirks.rs)
+        let active = if after_stretched {
+            self.quirks.spaced_last_glyph == SpacedLastGlyph::EdgeLimit
+        } else {
+            self.quirks.aligned_ends == AlignedEnds::OnDots
+        };
+        if !active {
             return Length::ZERO;
         }
-        let at = at();
-        if started {
-            self.restarted_end_move(at, end, edge)
-        } else {
-            self.justified_end_move(at, x)
-        }
+        self.justified_end_move(at(), end, edge)
     }
 
     /// Where a line number starts, `width` wide at the distance `distance` left of a column whose

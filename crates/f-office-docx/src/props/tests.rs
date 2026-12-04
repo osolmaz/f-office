@@ -809,6 +809,69 @@ fn reads_number_spacing_and_form_and_default_resets_inherited_value() {
 }
 
 #[test]
+fn reads_contextual_alternates_stylistic_sets_and_non_standard_ligatures() {
+    let read = |xml: &str| {
+        let doc = parse(xml);
+        RunProps::read(&mut PartReader::new(&doc), doc.root().unwrap())
+    };
+    let cntxt_cases = [
+        (format!(r#"<w14:cntxtAlts xmlns:w14="{W14}"/>"#), Some(true)),
+        (
+            format!(r#"<w14:cntxtAlts xmlns:w14="{W14}" w14:val="1"/>"#),
+            Some(true),
+        ),
+        (
+            format!(r#"<w14:cntxtAlts xmlns:w14="{W14}" w14:val="0"/>"#),
+            Some(false),
+        ),
+    ];
+    for (xml, expected) in cntxt_cases {
+        assert_eq!(read(&xml).open_type_flags.contextual_alternates(), expected);
+    }
+    let sset_cases = [
+        (
+            format!(r#"<w14:stylisticSets xmlns:w14="{W14}"/>"#),
+            Some(false),
+        ),
+        (
+            format!(
+                r#"<w14:stylisticSets xmlns:w14="{W14}"><w14:styleSet w14:id="1" w14:val="off"/></w14:stylisticSets>"#
+            ),
+            Some(false),
+        ),
+        (
+            format!(
+                r#"<w14:stylisticSets xmlns:w14="{W14}"><w14:styleSet w14:id="1" w14:val="on"/></w14:stylisticSets>"#
+            ),
+            Some(true),
+        ),
+    ];
+    for (xml, expected) in sset_cases {
+        assert_eq!(read(&xml).open_type_flags.stylistic_sets(), expected);
+    }
+    let ctx_lig = read(&format!(
+        r#"<w14:ligatures xmlns:w14="{W14}" w14:val="contextual"/>"#
+    ));
+    assert_eq!(
+        (
+            ctx_lig.ligatures,
+            ctx_lig.open_type_flags.open_type_ligatures()
+        ),
+        (Some(false), Some(true))
+    );
+    let none_lig = read(&format!(
+        r#"<w14:ligatures xmlns:w14="{W14}" w14:val="none"/>"#
+    ));
+    assert_eq!(
+        (
+            none_lig.ligatures,
+            none_lig.open_type_flags.open_type_ligatures()
+        ),
+        (Some(false), Some(false))
+    );
+}
+
+#[test]
 fn reads_vertical_alignment_and_hidden_text() {
     let doc = parse(
         r#"<w:vertAlign w:val="superscript"/><w:vanish/><w:kern w:val="28"/><w:smallCaps/><w:spacing w:val="-8"/>"#,
@@ -2109,8 +2172,10 @@ fn run_border_marks_active_for_visible_or_framed_bdr() {
         )
         .unwrap();
         let mut reader = PartReader::new(&doc);
-        RunProps::read(&mut reader, doc.root().unwrap()).bordered
+        let props = RunProps::read(&mut reader, doc.root().unwrap());
+        (props.bordered, props.border_room_length())
     };
+    let eighths = |n| Some(Length::from_eighth_points(n).unwrap());
     assert_eq!(
         [
             read(""),
@@ -2118,7 +2183,23 @@ fn run_border_marks_active_for_visible_or_framed_bdr() {
             read(r#"<w:bdr w:val="nil"/>"#),
             read(r#"<w:bdr w:val="none" w:frame="1"/>"#),
             read(r#"<w:bdr w:val="single" w:sz="4"/>"#),
+            read(r#"<w:bdr w:val="single" w:sz="4" w:space="1"/>"#),
+            read(r#"<w:bdr w:val="double" w:sz="4" w:shadow="1"/>"#),
+            read(r#"<w:bdr w:val="triple" w:sz="4"/>"#),
+            read(r#"<w:bdr w:val="none" w:sz="24" w:space="4"/>"#),
+            read(r#"<w:bdr w:val="nil" w:sz="24" w:space="4"/>"#),
         ],
-        [None, Some(false), Some(false), Some(true), Some(true)]
+        [
+            (None, None),
+            (Some(false), eighths(0)),
+            (Some(false), eighths(0)),
+            (Some(true), eighths(0)),
+            (Some(true), eighths(4)),
+            (Some(true), eighths(12)),
+            (Some(true), eighths(24)),
+            (Some(true), eighths(20)),
+            (Some(false), eighths(32)),
+            (Some(false), eighths(0)),
+        ]
     );
 }

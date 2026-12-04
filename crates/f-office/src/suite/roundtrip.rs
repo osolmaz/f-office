@@ -2,8 +2,8 @@
 //! whether the bytes of each element's span in each XML part of a package parse back to the same
 //! element, with the namespace declarations in scope at its place ([`spans`]), and whether the
 //! package writer saves a package with no change as the same bytes and with every part replaced
-//! by its own bytes as the same parts ([`save`]), and what one named edit of each operation gives
-//! ([`edits`]).
+//! by its own bytes as the same parts ([`save`]), and what the patch operation of each case of
+//! the edit check gives ([`edits`]).
 
 use std::ops::AddAssign;
 

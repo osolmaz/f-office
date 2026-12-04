@@ -203,3 +203,297 @@ fn ends_a_chain_at_a_page_break_in_a_kept_paragraph() {
     let body = filler(61) + &kept("k") + &breaks("<w:keepNext/>", "") + &after;
     assert_eq!(pages(&body, NORMAL, "kxz"), [0, 1, 1]);
 }
+
+#[test]
+fn splits_page_break_and_paragraph_mark_before_word_2013_mode() {
+    use crate::body::Body;
+    use crate::layout::testing::{Fake, base_context, parse, sections_of};
+    use crate::layout::{Context, Layout, Stories};
+    use crate::ns::W;
+    use crate::reader::PartReader;
+    use crate::styles::{FontTable, Settings, Styles, Theme};
+    use crate::text::{Shaper, ShaperSettings};
+
+    let run = |body_xml: &str, mode: Option<u32>| {
+        let mode_xml = mode.map_or_else(String::new, |m| {
+            format!(
+                r#"<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{m}"/>"#
+            )
+        });
+        let settings_xml = format!(
+            r#"<w:settings xmlns:w="{W}"><w:compat><w:splitPgBreakAndParaMark/>{mode_xml}</w:compat></w:settings>"#
+        );
+        let settings_doc = parse(&settings_xml);
+        let settings = Settings::read(
+            &mut PartReader::new(&settings_doc),
+            settings_doc.root().unwrap(),
+        );
+        let doc = parse(&format!(r#"<w:body xmlns:w="{W}">{body_xml}</w:body>"#));
+        let quirks = crate::grid::base_quirks();
+        let body = Body::read(
+            &mut PartReader::new(&doc),
+            doc.root().unwrap(),
+            (
+                crate::reader::settings::ReaderSettings::of(&quirks)
+                    .with_body_results(crate::quirks::BodyFieldResults::ComputesFields),
+                settings.mode_rules,
+            ),
+        );
+        let styles = Styles::default();
+        let (theme, fonts) = (Theme::default(), FontTable::default());
+        let context = Context {
+            quirks,
+            ..base_context(&styles, &settings)
+        };
+        let stories = context.for_stories();
+        let sections = sections_of(&body, &Stories::default());
+        Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&Fake, &theme, &fonts, &ShaperSettings::base()),
+        )
+        .run_with_wraps(&body)
+        .list
+    };
+
+    // Mid-page lone page break: below mode 15 (and with no mode), the mark takes one line at
+    // the top of page 2; in mode 15 the option is ignored.
+    let two_lines = r"<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p>";
+    let first_line_y = find(&run(two_lines, Some(15)), 'A').2;
+    let second_line_y = find(&run(two_lines, Some(15)), 'B').2;
+    let mid = r#"<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:br w:type="page"/></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p>"#;
+    let m15 = find(&run(mid, Some(15)), 'B');
+    let m14 = find(&run(mid, Some(14)), 'B');
+    let none = find(&run(mid, None), 'B');
+    assert_eq!((m15.0, m14.0, none.0), (1, 1, 1));
+    assert_eq!(m15.2, first_line_y);
+    assert_eq!(m14.2, second_line_y);
+    assert_eq!(none.2, second_line_y);
+
+    // At the bottom of a full 64-line page: the split break stays on page 1 instead of wrapping
+    // to page 2 and leaving page 2 blank, so `B` lands on page 2 below the split mark line.
+    let foot = filler(64)
+        + r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p>"#;
+    let foot_none = find(&run(&foot, None), 'B');
+    assert_eq!(foot_none.0, 1);
+    assert_eq!(foot_none.2, none.2);
+}
+
+fn header_band() -> String {
+    use crate::layout::testing::AnchoredShape;
+    // Header top-and-bottom band at y = 665..735 pt (page bottom is 720 pt).
+    // 59 lines of 10 pt fill 72..662 pt; the 60th line (662..672) hits the band and overflows.
+    let drawing = AnchoredShape {
+        across: ("margin", 0),
+        down: ("page", 8_445_500),
+        size: (5_943_600, 889_000),
+        wrap: "<wp:wrapTopAndBottom/>",
+        outline: None,
+        text: None,
+    }
+    .drawing();
+    format!("<w:p><w:r>{drawing}</w:r></w:p>")
+}
+
+#[test]
+fn widow_keep_lines_and_keep_next_forecast_across_wrap_bands() {
+    use crate::layout::testing::lay_out_with_header;
+
+    let band_header = header_band();
+
+    // 3-line paragraph after 58 lines: X fits (652..662), Y hits band.
+    // Mode 15 moves all 3 lines to page 2; mode 14 leaves X on page 1.
+    let three =
+        filler(58) + "<w:p><w:r><w:t>X</w:t><w:br/><w:t>Y</w:t><w:br/><w:t>Z</w:t></w:r></w:p>";
+    let modern_widow = lay_out_with_header(&three, NORMAL, Some(15), Some(&band_header));
+    let legacy_widow = lay_out_with_header(&three, NORMAL, Some(14), Some(&band_header));
+    assert_eq!(['X', 'Y', 'Z'].map(|c| find(&modern_widow, c).0), [1, 1, 1]);
+    assert_eq!(['X', 'Y', 'Z'].map(|c| find(&legacy_widow, c).0), [0, 1, 1]);
+
+    // 4-line keepLines paragraph after 57 lines: W, X fit above 665, Y hits band.
+    // Both mode 15 and mode 14 move the whole paragraph to page 2.
+    let keep_lines = filler(57)
+        + "<w:p><w:pPr><w:keepLines/></w:pPr><w:r><w:t>W</w:t><w:br/><w:t>X</w:t><w:br/><w:t>Y</w:t><w:br/><w:t>Z</w:t></w:r></w:p>";
+    let modern_lines = lay_out_with_header(&keep_lines, NORMAL, Some(15), Some(&band_header));
+    let legacy_lines = lay_out_with_header(&keep_lines, NORMAL, Some(14), Some(&band_header));
+    assert_eq!(
+        ['W', 'X', 'Y', 'Z'].map(|c| find(&modern_lines, c).0),
+        [1, 1, 1, 1]
+    );
+    assert_eq!(
+        ['W', 'X', 'Y', 'Z'].map(|c| find(&legacy_lines, c).0),
+        [1, 1, 1, 1]
+    );
+
+    // keepNext heading + 3-line paragraph after 57 lines: H and X fit above 665, Y hits band.
+    // Mode 15 moves H and X..Z to page 2; mode 14 keeps H and X on page 1.
+    let keep_next = filler(57)
+        + &kept("H")
+        + "<w:p><w:r><w:t>X</w:t><w:br/><w:t>Y</w:t><w:br/><w:t>Z</w:t></w:r></w:p>";
+    let modern_next = lay_out_with_header(&keep_next, NORMAL, Some(15), Some(&band_header));
+    let legacy_next = lay_out_with_header(&keep_next, NORMAL, Some(14), Some(&band_header));
+    assert_eq!(
+        ['H', 'X', 'Y', 'Z'].map(|c| find(&modern_next, c).0),
+        [1, 1, 1, 1]
+    );
+    assert_eq!(
+        ['H', 'X', 'Y', 'Z'].map(|c| find(&legacy_next, c).0),
+        [0, 0, 1, 1]
+    );
+}
+
+#[test]
+fn split_table_cell_keeps_continuation_page_outer_wrap_bands() {
+    use crate::layout::testing::lay_out_with_header;
+    use crate::quirks::LaterPartWidows;
+
+    let band_header = header_band();
+    // 59 lines on page 1 + 58 lines on page 2 = 117 filler lines before X/Y/Z inside one cell.
+    let cell =
+        filler(117) + "<w:p><w:r><w:t>X</w:t><w:br/><w:t>Y</w:t><w:br/><w:t>Z</w:t></w:r></w:p>";
+    let body = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="9360"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="9360" w:type="dxa"/></w:tcPr>{cell}</w:tc></w:tr></w:tbl>"#
+    );
+
+    // Mode 15 with LaterPartWidows::Applied: page 2 keeps the header band and widow control moves
+    // all 3 lines (X, Y, Z) onto page 3 (0-based page 2).
+    let m15 = pass_with(
+        &body,
+        (NORMAL, Some(15)),
+        Some(&band_header),
+        Numbering::default(),
+        on_base_with(|p| p.with_variant(LaterPartWidows::Applied)),
+    )
+    .list;
+    assert_eq!(['X', 'Y', 'Z'].map(|c| find(&m15, c).0), [2, 2, 2]);
+
+    // Mode 14: page 2 still keeps the header band, so X stays on page 2 while Y and Z move to page 3.
+    let m14 = lay_out_with_header(&body, NORMAL, Some(14), Some(&band_header));
+    assert_eq!(['X', 'Y', 'Z'].map(|c| find(&m14, c).0), [1, 2, 2]);
+}
+
+#[test]
+fn continuation_column_widow_control_moves_remaining_lines_to_next_page() {
+    // 64 lines of 10 pt fit on a page. After 62 filler lines, a continuous 2-column section
+    // leaves room for 2 lines per column on page 1.
+    let sect1 = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:space="720"/></w:sectPr>"#;
+    let sect2 = r#"<w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="2" w:space="720"/></w:sectPr>"#;
+    let prefix = format!(
+        "{}<w:p><w:pPr>{sect1}</w:pPr><w:r><w:t>a</w:t></w:r></w:p>",
+        filler(61)
+    );
+    let tail = format!("{}{sect2}", filler(4));
+    let five = "<w:p><w:r><w:t>A</w:t><w:br/><w:t>B</w:t><w:br/><w:t>C</w:t><w:br/><w:t>D</w:t><w:br/><w:t>E</w:t></w:r></w:p>";
+    // With widow control on, A and B stay in page 1 col 1, col 2 stays empty, and C..E move to page 2.
+    let on = lay_out(&format!("{prefix}{five}{tail}"), NORMAL, Some(14));
+    assert_eq!(
+        ['A', 'B', 'C', 'D', 'E'].map(|c| find(&on, c).0),
+        [0, 0, 1, 1, 1]
+    );
+    // Without widow control, C and D fill page 1 col 2 and E stands alone on page 2.
+    let five_off = r#"<w:p><w:pPr><w:widowControl w:val="0"/></w:pPr><w:r><w:t>A</w:t><w:br/><w:t>B</w:t><w:br/><w:t>C</w:t><w:br/><w:t>D</w:t><w:br/><w:t>E</w:t></w:r></w:p>"#;
+    let off = lay_out(&format!("{prefix}{five_off}{tail}"), NORMAL, Some(15));
+    assert_eq!(
+        ['A', 'B', 'C', 'D', 'E'].map(|c| find(&off, c).0),
+        [0, 0, 0, 0, 1]
+    );
+}
+
+#[test]
+fn continuation_column_and_page_widow_splits_prevent_lone_widows() {
+    // 64 lines per page: 62 filler lines + 67-line paragraph -> 2 on page 1, 63 on page 2, 2 on page 3.
+    let mut runs = String::from("<w:t>A</w:t><w:br/><w:t>B</w:t>");
+    for _ in 0..63 {
+        runs.push_str("<w:br/><w:t>m</w:t>");
+    }
+    runs.push_str("<w:br/><w:t>Y</w:t><w:br/><w:t>Z</w:t>");
+    let one_col = format!("{}{}<w:p><w:r>{runs}</w:r></w:p>", filler(62), "");
+    let multi = lay_out(&one_col, NORMAL, Some(15));
+    assert_eq!(
+        ['A', 'B', 'Y', 'Z'].map(|c| find(&multi, c).0),
+        [0, 0, 2, 2]
+    );
+
+    // Explicit column break before the last line keeps it in column 2 (not skipped to page 2).
+    let two_col = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="2" w:space="720"/></w:sectPr>"#;
+    let explicit = format!(
+        r#"<w:p><w:r><w:t>A</w:t><w:br/><w:t>B</w:t><w:br w:type="column"/><w:t>C</w:t></w:r></w:p>{two_col}"#
+    );
+    let exp_out = lay_out(&explicit, NORMAL, Some(15));
+    assert_eq!(['A', 'B', 'C'].map(|c| find(&exp_out, c).0), [0, 0, 0]);
+    assert!(find(&exp_out, 'C').1 > find(&exp_out, 'A').1);
+
+    // Short 2-column page (body = 400 twips = 2 lines) with 3-line paragraph:
+    // A, B stay on empty page 1 col 1; lone overflow widow C skips page 1 col 2 to page 2 col 1.
+    let short_sect = r#"<w:sectPr><w:pgSz w:w="12240" w:h="3280"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="2" w:space="720"/></w:sectPr>"#;
+    let short_doc = format!(
+        "<w:p><w:r><w:t>A</w:t><w:br/><w:t>B</w:t><w:br/><w:t>C</w:t></w:r></w:p>{short_sect}"
+    );
+    let short_out = lay_out(&short_doc, NORMAL, Some(15));
+    assert_eq!(['A', 'B', 'C'].map(|c| find(&short_out, c).0), [0, 0, 1]);
+}
+
+#[test]
+fn drops_list_label_on_page_break_only_paragraphs() {
+    use crate::layout::testing::find_all;
+    use crate::quirks::LeadingPageBreak;
+
+    let num_xml = concat!(
+        r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0">"#,
+        r#"<w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>"#,
+        r#"<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>"#,
+        r#"</w:lvl></w:abstractNum>"#,
+        r#"<w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+    );
+    let num_doc =
+        f_office_xml::Document::parse(num_xml.as_bytes(), &f_office_xml::Limits::default())
+            .unwrap();
+    let numbering = Numbering::read(
+        &mut crate::reader::PartReader::new(&num_doc),
+        num_doc.root().unwrap(),
+        crate::ReaderSettings::base(),
+    );
+    let num_p = |inner: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>{inner}</w:p>"#
+        )
+    };
+    let after = on_base_with(|p| p.with_variant(LeadingPageBreak::AfterBreak));
+    let on_line = on_base_with(|p| p.with_variant(LeadingPageBreak::OnBreakLine));
+
+    // One or two lone page breaks drop label "2." in every mode while keeping the counter step.
+    for breaks in [
+        r#"<w:r><w:br w:type="page"/></w:r>"#,
+        r#"<w:r><w:br w:type="page"/></w:r><w:r><w:br w:type="page"/></w:r>"#,
+        r#"<w:r><w:br w:type="page"/></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>x</w:t></w:r>"#,
+    ] {
+        let body = format!(
+            "{}{}{}",
+            num_p("<w:r><w:t>A</w:t></w:r>"),
+            num_p(breaks),
+            num_p("<w:r><w:t>B</w:t></w:r>"),
+        );
+        for mode in [Some(15), Some(14), Some(12), None] {
+            let list = pass_with(&body, (NORMAL, mode), None, numbering.clone(), after).list;
+            assert_eq!(find_all(&list, '1').len(), 1, "{breaks} mode={mode:?}");
+            assert_eq!(find_all(&list, '2').len(), 0, "{breaks} mode={mode:?}");
+            assert_eq!(find_all(&list, '3').len(), 1, "{breaks} mode={mode:?}");
+        }
+        // OnBreakLine keeps the label.
+        let kept = pass_with(&body, (NORMAL, Some(15)), None, numbering.clone(), on_line).list;
+        assert_eq!(find_all(&kept, '2').len(), 1, "{breaks} on_line");
+    }
+
+    // Vanished text before the page break keeps the label on page 1.
+    let hid_before = format!(
+        "{}{}{}",
+        num_p("<w:r><w:t>A</w:t></w:r>"),
+        num_p(
+            r#"<w:r><w:rPr><w:vanish/></w:rPr><w:t>x</w:t></w:r><w:r><w:br w:type="page"/></w:r>"#
+        ),
+        num_p("<w:r><w:t>B</w:t></w:r>"),
+    );
+    let kept = pass_with(&hid_before, (NORMAL, Some(15)), None, numbering, after).list;
+    assert_eq!(find_all(&kept, '2').len(), 1);
+}

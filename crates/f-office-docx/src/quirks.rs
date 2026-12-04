@@ -1504,8 +1504,9 @@ pub enum BorderDashes {
     /// across is also cut where it passes from one cell to the next with no line down between
     /// them, also where the two cells' lines leave a gap shorter than the line is wide: the
     /// piece over the next cell starts as far right of that cell's start as the line is wide,
-    /// and the room between the two pieces stays empty, so that the dashes start again in each
-    /// cell. The lines of a table with cell spacing stay solid.
+    /// so that the dashes start again in each cell, and the room between the two pieces is
+    /// drawn once, a square as long as the line is wide. The lines of a table with cell spacing
+    /// stay solid.
     ///
     /// - class: undocumented
     /// - status: measured
@@ -1581,6 +1582,32 @@ pub enum ArtPageBorders {
     Pictures,
 }
 quirk!(ArtPageBorders: NotDrawn, Pictures);
+
+/// How Word draws a page border's side of `wave`, `doubleWave` or `dashDotStroked`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PicturePageBorders {
+    /// The side is one line of its width, with a warning that its style is not supported. This
+    /// is F-Office's own layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    OneLine,
+    /// The side is a row of pieces, each a small picture of the side's color with a mask of one
+    /// bit a pixel, in a band of a fixed width whatever the side's `w:sz`: a corner square of the
+    /// band where two sides of the style meet, owned by the left or the right side at the top and
+    /// by the bottom side at the bottom, and between the ends tiles of a fixed length from the
+    /// start, the last one cut to what is left. A side across that meets a side of another style
+    /// starts at that side's outer edge, and ends at its inner edge with one more piece over its
+    /// width; a side down starts and ends at the inner edges of the sides across. Each piece
+    /// takes the mask that the target's own pieces give for its style, band, direction, start
+    /// modulo the tile and length, which the caller gives beside the fonts.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Pieces,
+}
+quirk!(PicturePageBorders: OneLine, Pieces);
 
 /// How Word puts the lines of a page border on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2022,6 +2049,26 @@ pub enum NestedPartFoot {
     BelowLine,
 }
 quirk!(NestedPartFoot: OnLine, BelowLine);
+
+/// Which line a row of a table in a cell takes above it when it starts the cell's part on a
+/// later page, whole or as a later part of a row that splits (`layout/table/nested.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NestedPartTop {
+    /// It meets the row before it, on the page before, and takes the line between them with
+    /// its room, unless nothing stands on the page above it. This keeps F-Office's existing
+    /// layout rather than asserting a behavior of the targets that choose it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    RowBefore,
+    /// It takes the lines of a row that starts a page: the table's top line, or a cell's own
+    /// top line, with their room, also below the outer table's line at the top of the page.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    TableTop,
+}
+quirk!(NestedPartTop: RowBefore, TableTop);
 
 /// Whether a floating table of the body (`w:tblpPr`, outside the flow) that is taller than the
 /// room below its top breaks across pages (`layout/table/floating.rs`).
@@ -3183,9 +3230,11 @@ pub enum KerningTableRead {
     /// `KERNED_KERN_FEATURE_MODE` and without the OpenType features setting (`OpenTypeKerning::Legacy`),
     /// and the face's kerning source otherwise ([`Self::for_pair`],
     /// `ModeRules::open_type_kerning`): a face without a `kern` table kerns no pair in the legacy
-    /// regime, pairs touching a no-break space do not kern in either OpenType regime, and pairs
+    /// regime, pairs touching a no-break space do not kern in either OpenType regime, pairs
     /// touching a hyphen or dash (`-`, `–`, `—`) also do not kern before `KERNED_KERN_FEATURE_MODE`
-    /// with `enableOpenTypeFeatures` (`OpenTypeKerning::PreMode15`).
+    /// with `enableOpenTypeFeatures` (`OpenTypeKerning::PreMode15`), and a run with OpenType
+    /// shaping features (`w14:ligatures` or non-default figure forms) does not fall back to a
+    /// legacy `kern` table in either OpenType regime.
     ///
     /// - class: undocumented
     /// - status: measured
@@ -3196,21 +3245,25 @@ quirk!(KerningTableRead: FaceSource, KernTableBeforeMode);
 impl KerningTableRead {
     /// The table that a pair of shown characters `(left, right)` in a kerned run reads in a
     /// document of the mode rules `rules`, or `None` when the target suppresses pair kerning
-    /// across either character in that regime.
+    /// across either character or skips legacy `kern`-table fallback (`open_type_legacy_face`)
+    /// in an OpenType regime.
     #[must_use]
     pub fn for_pair(
         self,
         rules: crate::mode::ModeRules,
         left: char,
         right: char,
+        open_type_legacy_face: bool,
     ) -> Option<crate::KerningTable> {
         use crate::mode::OpenTypeKerning;
         match self {
             Self::FaceSource => Some(crate::KerningTable::FaceSource),
             Self::KernTableBeforeMode => match rules.open_type_kerning() {
                 OpenTypeKerning::Legacy => Some(crate::KerningTable::KernTable),
-                regime => (!regime.is_legacy_object(left) && !regime.is_legacy_object(right))
-                    .then_some(crate::KerningTable::FaceSource),
+                regime => (!open_type_legacy_face
+                    && !regime.is_legacy_object(left)
+                    && !regime.is_legacy_object(right))
+                .then_some(crate::KerningTable::FaceSource),
             },
         }
     }
@@ -4274,63 +4327,6 @@ pub enum SpacedTableBreaks {
     AroundPagePart,
 }
 quirk!(SpacedTableBreaks: AroundTable, AroundPagePart);
-
-/// Which widths the columns of a table of automatic layout take when its saved grid disagrees
-/// with its cells (`layout/table/shape.rs`, the column widths of a table).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AutofitGrid {
-    /// The saved grid (`w:tblGrid`).
-    ///
-    /// - class: undocumented
-    /// - status: derived
-    #[default]
-    Saved,
-    /// In a table at the top level whose layout fits its columns to their content (no
-    /// `w:tblLayout` `fixed`), without cell spacing and without a preferred width in twips or a
-    /// percent, each grid column takes the widest width in twips of a cell of one column that
-    /// starts there, when every column has such a cell, these widths differ from the saved grid,
-    /// every cell's least width fits within the widths of the columns that it spans, no cell
-    /// holds a table, and their sum fits the room. The least width of a cell is the widest word
-    /// of its paragraphs, with the paragraph's left indent (or its first line's start, when that
-    /// lies further right) and its right indent, and the cell's left and right margins. The room
-    /// runs from the table's start (its indent, for a left-aligned table, with the shift of its
-    /// first cell) to the text column's right edge: from mode 15 less half the last cell's right
-    /// line, and before mode 15 with the last cell's right margin added. Any other table keeps
-    /// its saved grid.
-    ///
-    /// - class: undocumented
-    /// - status: measured
-    FittingCells,
-}
-quirk!(AutofitGrid: Saved, FittingCells);
-
-/// How wide the columns of a table of automatic layout are whose saved grid (`w:tblGrid`) is wider
-/// than its room, a **wide grid** (`layout/table/shape.rs`, the column widths of a table).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WideGrid {
-    /// The saved grid.
-    ///
-    /// - class: undocumented
-    /// - status: derived
-    #[default]
-    Saved,
-    /// In a table at the top level whose layout fits its columns to their content (no
-    /// `w:tblLayout` `fixed`), without cell spacing, without a preferred width in twips or a
-    /// percent and without a cell that holds a table, whose saved grid is wider than its room,
-    /// each grid column keeps its least width and the columns share the rest of the room in
-    /// proportion to their asked width less their least width. A column asks for the widest
-    /// width in twips of a cell of one column that starts there, else its saved width, and at
-    /// least its least width: the widest least width of such a cell's paragraphs with the
-    /// cell's left and right margins. The room is that of [`AutofitGrid::FittingCells`]. A
-    /// grid counts as wider than its room only when it is also wider than the text column from
-    /// the table's start, which a grid that the target fitted never is. A table whose least
-    /// widths do not fit the room keeps its saved grid.
-    ///
-    /// - class: undocumented
-    /// - status: measured
-    LeastAndRest,
-}
-quirk!(WideGrid: Saved, LeastAndRest);
 
 /// Whether `w:adjustRightInd` adds the column's character-grid remainder to a body paragraph's
 /// right indent under `w:docGrid w:type="linesAndChars"` (`layout/measure.rs`, the paragraph's
@@ -6869,6 +6865,122 @@ pub enum TableJoints {
 }
 quirk!(TableJoints: Crossed, Nested);
 
+/// Which of two lines of one width a table draws where two cells meet, each cell giving the
+/// line a side of its own or of the table's inside line (`layout/table.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellLineTies {
+    /// The cell that lays out the line keeps its own side: the lower cell's side on a line
+    /// between two rows and the right cell's side, drawn over the left cell's, on a line
+    /// between two cells. This is F-Office's earlier drawing.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    OwnSide,
+    /// Of two sides of the same line style, a solid side over a dashed one, and of two sides of
+    /// the same style and dashes, the darker color: the smaller red plus blue plus twice green,
+    /// then the smaller blue plus twice green, then the smaller green, the automatic color as
+    /// black. Whatever cell gives it, and whether it is the cell's own side or the table's
+    /// inside line, the same side is drawn. Two sides that differ otherwise, and two that look
+    /// the same, keep the side of the cell that lays out the line.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    SolidThenDarker,
+}
+quirk!(CellLineTies: OwnSide, SolidThenDarker);
+
+/// Whether the endnotes' separator stays alone at the foot of a page when the first lines of
+/// the first endnote do not fit below it (`layout/endnotes.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndnoteSeparatorKeep {
+    /// The separator stays on the page whenever it fits, and the first endnote starts the next
+    /// page below the continuation separator. This is F-Office's earlier layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Alone,
+    /// The separator goes to the next page with the first endnote when the lines of its first
+    /// paragraph that may stand at the foot of a page do not fit below it: its first line, or
+    /// the lines that widow control or `w:keepLines` keeps together. The next page then starts
+    /// with the separator, and no continuation separator.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    WithFirstLines,
+}
+quirk!(EndnoteSeparatorKeep: Alone, WithFirstLines);
+
+/// Where the pieces of a dashed line that closes a table start, a line below the table's last
+/// row (`layout/table/borders.rs`), on a target that draws the lines of a table's dash styles as
+/// their dashes (`BorderDashes::DashesCellPieces`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosingDashStart {
+    /// The pieces start where they start on the lines between rows: at the line's own end, after
+    /// a junction square, or after the square at a pass from one cell to the next. This is
+    /// F-Office's earlier layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    AtLine,
+    /// A piece that starts at the line's own end with no line down there, or after the square
+    /// at a pass, starts `CLOSING_DASH_LEAD` further left, and the square at each pass lies as
+    /// far further left; a piece after a junction square starts where it starts on the other
+    /// lines, and every piece ends where it ends on them.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Early,
+}
+quirk!(ClosingDashStart: AtLine, Early);
+
+/// How Word draws a table's or a paragraph border's lines of the dash style `dashSmallGap`, on a
+/// target that draws the lines of the dash styles as their dashes (`BorderDashes::DashesCellPieces`,
+/// `ParagraphBorderDashes::BoxPieces`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmallGapBorders {
+    /// Each line is drawn solid, as a line of the style `single`. This is F-Office's earlier
+    /// drawing.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    DrawsSolid,
+    /// Each piece of a line is drawn as dashes four times as long as the line is wide, with gaps
+    /// as long as it is wide (`SMALL_GAP_BORDER_DASHES`), fixed to the page: a gap lies wherever
+    /// the place along the line, from the page's left edge for a line across and from its top
+    /// edge for a line down, is between four and five widths in a repeat of five widths. A
+    /// paragraph border's line across has a square at each end, as long as the line is wide,
+    /// drawn whole.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    PageDashes,
+}
+quirk!(SmallGapBorders: DrawsSolid, PageDashes);
+
+/// Where Word puts the outer edges of a page border's sides on its device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageBorderEdges {
+    /// Each outer edge goes to its nearest dot: the space from the page's edge, or, measured
+    /// from the text, the margin less or plus the space and the side's width. This is
+    /// F-Office's earlier layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Nearest,
+    /// Measured from the page, the space goes to whole dots rounded down, and the right and the
+    /// bottom side lie on the nearest dot of the page's size less those dots. Measured from the
+    /// text, the length from the page's top or left edge to the margin and the space each go to
+    /// points in binary fixed point, a half up, as the start of a line does
+    /// (`LineStartHalves::FixedPoint`); their difference at the top and the left, or their sum at
+    /// the right and the bottom, goes to the nearest dot, a half up, and the side's width lies
+    /// outside that dot.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    FloorAndFixedPoint,
+}
+quirk!(PageBorderEdges: Nearest, FloorAndFixedPoint);
+
 /// Where the text after a tab to a right, center or decimal stop goes when the text, placed at
 /// the stop, would end past the line's end, whether the stop lies before, at or past that end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7212,6 +7324,8 @@ pub struct Quirks {
     pub(crate) large_gap_borders: LargeGapBorders,
     /// See [`ArtPageBorders`].
     pub(crate) art_page_borders: ArtPageBorders,
+    /// See [`PicturePageBorders`].
+    pub(crate) picture_page_borders: PicturePageBorders,
     /// See [`PageBorderLines`].
     pub(crate) page_border_lines: PageBorderLines,
     /// See [`TableIndent`].
@@ -7244,6 +7358,8 @@ pub struct Quirks {
     pub(crate) nested_row_minimum: NestedRowMinimum,
     /// See [`NestedPartFoot`].
     pub(crate) nested_part_foot: NestedPartFoot,
+    /// See [`NestedPartTop`].
+    pub(crate) nested_part_top: NestedPartTop,
     /// See [`FloatingTableBreaks`].
     pub(crate) floating_table_breaks: FloatingTableBreaks,
     /// See [`LaterPartWidows`].
@@ -7340,10 +7456,6 @@ pub struct Quirks {
     pub(crate) spaced_columns: SpacedColumns,
     /// See [`SpacedTableBreaks`].
     pub(crate) spaced_table_breaks: SpacedTableBreaks,
-    /// See [`AutofitGrid`].
-    pub(crate) autofit_grid: AutofitGrid,
-    /// See [`WideGrid`].
-    pub(crate) wide_grid: WideGrid,
     /// See [`CharGridRightIndent`].
     pub(crate) char_grid_right_indent: CharGridRightIndent,
     /// See [`StyleRegionBorders`].
@@ -7626,6 +7738,16 @@ pub struct Quirks {
     pub(crate) box_corners: BoxCorners,
     /// See [`TableJoints`].
     pub(crate) table_joints: TableJoints,
+    /// See [`CellLineTies`].
+    pub(crate) cell_line_ties: CellLineTies,
+    /// See [`EndnoteSeparatorKeep`].
+    pub(crate) endnote_separator_keep: EndnoteSeparatorKeep,
+    /// See [`ClosingDashStart`].
+    pub(crate) closing_dash_start: ClosingDashStart,
+    /// See [`SmallGapBorders`].
+    pub(crate) small_gap_borders: SmallGapBorders,
+    /// See [`PageBorderEdges`].
+    pub(crate) page_border_edges: PageBorderEdges,
     /// See [`FourComponentInks`].
     pub(crate) four_component_inks: FourComponentInks,
     /// See [`ComplexItalicFace`].
@@ -7767,7 +7889,7 @@ pub struct Quirks {
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 305] = [
+pub const NAMES: [&str; 310] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -7797,6 +7919,7 @@ pub const NAMES: [&str; 305] = [
     ThreeDBorders::NAME,
     LargeGapBorders::NAME,
     ArtPageBorders::NAME,
+    PicturePageBorders::NAME,
     PageBorderLines::NAME,
     CellTextRoom::NAME,
     UnsetCellMargins::NAME,
@@ -7811,6 +7934,7 @@ pub const NAMES: [&str; 305] = [
     CarriedMergeMove::NAME,
     NestedRowMinimum::NAME,
     NestedPartFoot::NAME,
+    NestedPartTop::NAME,
     FloatingTableBreaks::NAME,
     LaterPartWidows::NAME,
     SplitRowFills::NAME,
@@ -7861,8 +7985,6 @@ pub const NAMES: [&str; 305] = [
     SpacedCellText::NAME,
     SpacedColumns::NAME,
     SpacedTableBreaks::NAME,
-    AutofitGrid::NAME,
-    WideGrid::NAME,
     CharGridRightIndent::NAME,
     StyleRegionBorders::NAME,
     ContinuousSectionEnd::NAME,
@@ -8004,6 +8126,11 @@ pub const NAMES: [&str; 305] = [
     LeadingBreakBorders::NAME,
     BoxCorners::NAME,
     TableJoints::NAME,
+    CellLineTies::NAME,
+    EndnoteSeparatorKeep::NAME,
+    ClosingDashStart::NAME,
+    SmallGapBorders::NAME,
+    PageBorderEdges::NAME,
     FourComponentInks::NAME,
     ComplexItalicFace::NAME,
     ChartAxisRoom::NAME,
@@ -8147,6 +8274,7 @@ impl Quirks {
             three_d_borders: one(variant)?,
             large_gap_borders: one(variant)?,
             art_page_borders: one(variant)?,
+            picture_page_borders: one(variant)?,
             page_border_lines: one(variant)?,
             cell_text_room: one(variant)?,
             unset_cell_margins: one(variant)?,
@@ -8161,6 +8289,7 @@ impl Quirks {
             carried_merge_move: one(variant)?,
             nested_row_minimum: one(variant)?,
             nested_part_foot: one(variant)?,
+            nested_part_top: one(variant)?,
             floating_table_breaks: one(variant)?,
             later_part_widows: one(variant)?,
             split_row_fills: one(variant)?,
@@ -8211,8 +8340,6 @@ impl Quirks {
             spaced_cell_text: one(variant)?,
             spaced_columns: one(variant)?,
             spaced_table_breaks: one(variant)?,
-            autofit_grid: one(variant)?,
-            wide_grid: one(variant)?,
             char_grid_right_indent: one(variant)?,
             style_region_borders: one(variant)?,
             continuous_section_end: one(variant)?,
@@ -8354,6 +8481,11 @@ impl Quirks {
             leading_break_borders: one(variant)?,
             box_corners: one(variant)?,
             table_joints: one(variant)?,
+            cell_line_ties: one(variant)?,
+            endnote_separator_keep: one(variant)?,
+            closing_dash_start: one(variant)?,
+            small_gap_borders: one(variant)?,
+            page_border_edges: one(variant)?,
             four_component_inks: one(variant)?,
             complex_italic_face: one(variant)?,
             chart_axis_room: one(variant)?,
@@ -8465,6 +8597,7 @@ impl Quirks {
             chosen(self.three_d_borders),
             chosen(self.large_gap_borders),
             chosen(self.art_page_borders),
+            chosen(self.picture_page_borders),
             chosen(self.page_border_lines),
             chosen(self.cell_text_room),
             chosen(self.unset_cell_margins),
@@ -8479,6 +8612,7 @@ impl Quirks {
             chosen(self.carried_merge_move),
             chosen(self.nested_row_minimum),
             chosen(self.nested_part_foot),
+            chosen(self.nested_part_top),
             chosen(self.floating_table_breaks),
             chosen(self.later_part_widows),
             chosen(self.split_row_fills),
@@ -8529,8 +8663,6 @@ impl Quirks {
             chosen(self.spaced_cell_text),
             chosen(self.spaced_columns),
             chosen(self.spaced_table_breaks),
-            chosen(self.autofit_grid),
-            chosen(self.wide_grid),
             chosen(self.char_grid_right_indent),
             chosen(self.style_region_borders),
             chosen(self.continuous_section_end),
@@ -8672,6 +8804,11 @@ impl Quirks {
             chosen(self.leading_break_borders),
             chosen(self.box_corners),
             chosen(self.table_joints),
+            chosen(self.cell_line_ties),
+            chosen(self.endnote_separator_keep),
+            chosen(self.closing_dash_start),
+            chosen(self.small_gap_borders),
+            chosen(self.page_border_edges),
             chosen(self.four_component_inks),
             chosen(self.complex_italic_face),
             chosen(self.chart_axis_room),

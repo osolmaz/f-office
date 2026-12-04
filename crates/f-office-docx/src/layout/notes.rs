@@ -21,6 +21,18 @@ mod tests;
 
 pub(super) use splits::{Foot, Part};
 
+/// The rest of a footnote that starts the footnotes of a page, from the page of its reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rest {
+    /// The footnote's number.
+    number: NoteNumber,
+    /// The first line of the rest: 0 for a footnote that goes on whole, below mode 15.
+    from: usize,
+    /// How many footnotes after it go on whole from the page of their references, below mode
+    /// 15.
+    carried: usize,
+}
+
 /// The footnotes that a layout pass has numbered: part of its output.
 #[derive(Clone, Debug, Default)]
 pub(super) struct NoteNumbers {
@@ -43,6 +55,30 @@ impl NoteNumbers {
     /// The places of the footnotes on their pages that this pass found.
     pub(super) fn take_places(&mut self) -> NotePlaces {
         std::mem::take(&mut self.places)
+    }
+
+    /// How many footnotes have been numbered so far, for rewinding a trial.
+    pub(super) fn count(&self) -> usize {
+        self.numbered.len()
+    }
+
+    /// Discards footnotes numbered after `count`, keeping cached sizes of earlier notes and
+    /// separators.
+    pub(super) fn take_back(&mut self, count: usize) {
+        for (offset, note) in self.numbered.drain(count..).enumerate() {
+            self.numbers.remove(&note.id);
+            self.sizes.remove(&NoteNumber::of_index(count + offset));
+        }
+    }
+
+    /// Snapshot of recorded per-page footnote places, for rewinding a [`super::columns::Mark`].
+    pub(super) fn places(&self) -> NotePlaces {
+        self.places.clone()
+    }
+
+    /// Restores recorded per-page footnote places from a snapshot.
+    pub(super) fn restore_places(&mut self, places: &NotePlaces) {
+        self.places.clone_from(places);
     }
 }
 
@@ -118,21 +154,37 @@ struct SeparatorHeight {
 }
 
 /// The footnotes of the page being filled: part of the page state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PageNotes {
     /// The numbers of the footnotes on the page being filled.
     page: Vec<NoteNumber>,
     /// The height that those footnotes and the separator take at the bottom of the page.
     height: Length,
-    /// The first lines of the last footnote of the page, when the footnote goes on to the
-    /// next page.
-    part: Option<Part>,
-    /// The footnote whose rest starts the footnotes of the page, and the first line of the
-    /// rest.
-    rest: Option<(NoteNumber, usize)>,
+    /// The first lines of the footnote of the page that goes on to the next page, which is
+    /// the last one but those that go on whole after it.
+    pub(super) part: Option<Part>,
+    /// The rest of a footnote that starts the footnotes of the page.
+    rest: Option<Rest>,
     /// The room for the lines that widow control binds to a line of the paragraph being laid
     /// out, when the footnote of that line goes on to the next page.
     reserve: Option<splits::Reserve>,
+    /// How far below `page_bottom - height` a line bringing footnotes below
+    /// `NOTE_WHOLE_ROOM_MODE` reached into the trailing footnote's `after` spacing.
+    slack: Length,
+}
+
+impl PageNotes {
+    /// Whether no footnotes are currently recorded on the page.
+    pub(super) fn is_empty(&self) -> bool {
+        self.page.is_empty()
+    }
+
+    /// The footnotes of the page that go on to the next page whole with the rest of its part.
+    pub(super) fn carried(&self) -> Vec<NoteNumber> {
+        self.part.map_or_else(Vec::new, |part| {
+            splits::carried_with(&self.page, part).to_vec()
+        })
+    }
 }
 
 /// Where the footnotes of a page stand across.
@@ -338,6 +390,111 @@ impl<'a> Layout<'a> {
         self.page_notes.height += height;
     }
 
+    /// Merges footnotes carried by a cell part of a split row onto this page, deduplicating
+    /// notes already present (such as a split footnote's continuation carried by `place_notes`)
+    /// and sharing a single separator across cells on the same page.
+    pub(super) fn merge_page_notes(&mut self, other: PageNotes) {
+        if other.page.is_empty() {
+            return;
+        }
+        if self.page_notes.page.is_empty()
+            || (self.page_notes.rest == other.rest && other.page.starts_with(&self.page_notes.page))
+        {
+            self.page_notes = other;
+            return;
+        }
+        let added: Vec<NoteNumber> = other
+            .page
+            .into_iter()
+            .filter(|n| !self.page_notes.page.contains(n))
+            .collect();
+        self.page_notes.slack = self.page_notes.slack.max(other.slack);
+        if added.is_empty() {
+            return;
+        }
+        self.append_merged_notes(added, other.part);
+    }
+
+    /// Appends deduplicated `added` footnotes (and an optional split `part` for the last one)
+    /// onto a non-empty `self.page_notes`.
+    fn append_merged_notes(&mut self, added: Vec<NoteNumber>, part: Option<Part>) {
+        if let NoteColumns::Flow(columns) = self.note_columns() {
+            self.page_notes.page.extend(added);
+            let height = self.separator_height(Separator::Normal)
+                + self.note_flow(&self.page_notes.page.clone(), columns).0;
+            self.page_notes.height = height;
+            return;
+        }
+        let last = self.page_notes.page.last().copied();
+        let height = match part {
+            Some(split) if added.last().copied() == Some(split.number) => {
+                let before = added.get(..added.len() - 1).unwrap_or_default();
+                let mut span = self.notes_span(last, before);
+                if let Some(prev) = before.last().copied().or(last) {
+                    span -= self.note_after(prev, None) - self.note_after(prev, Some(split.number));
+                }
+                if self.page_notes.part.is_none() {
+                    self.page_notes.part = Some(split);
+                }
+                span + split.kept
+            }
+            _ => self.notes_span(last, &added),
+        };
+        self.page_notes.page.extend(added);
+        self.page_notes.height += height;
+    }
+
+    /// The portion of a footnote's trailing explicit space after that a bringing line may overlap
+    /// instead of splitting or moving to the next page: zero from `NOTE_WHOLE_ROOM_MODE`, `after`
+    /// below it.
+    pub(super) fn note_after_slack(&self, after: Length) -> Length {
+        after - self.fitted_notes(after)
+    }
+
+    /// The trailing space after of the last footnote in `numbers` that a line bringing footnotes
+    /// below `NOTE_WHOLE_ROOM_MODE` may overlap instead of splitting or moving to the next page.
+    pub(super) fn note_trailing_slack(&mut self, numbers: &[NoteNumber]) -> Length {
+        let after = numbers
+            .last()
+            .map_or(Length::ZERO, |&n| self.note_after(n, None));
+        self.note_after_slack(after)
+    }
+
+    /// Records how far below `page_bottom - notes_height` a line that brought footnotes below
+    /// `NOTE_WHOLE_ROOM_MODE` reached into the trailing footnote's `after` spacing.
+    pub(super) fn record_note_slack(&mut self, body_bottom: Length, max_slack: Length) {
+        if max_slack <= Length::ZERO {
+            return;
+        }
+        let top = self.page_bottom() - self.page_notes.height;
+        if body_bottom > top {
+            self.page_notes.slack = self
+                .page_notes
+                .slack
+                .max((body_bottom - top).min(max_slack));
+        }
+    }
+
+    /// Top of the footnote separator on this page: `bottom` (`page_bottom - height`) for
+    /// `PageBottom`, or directly below the deepest body content (including trailing paragraph
+    /// `after` spacing, clamped to `bottom`) for `BeneathText`.
+    fn notes_top(&self, bottom: Length) -> Length {
+        if !self
+            .section_layout(self.section_index)
+            .footnotes_beneath_text
+        {
+            return bottom;
+        }
+        let after = self.previous.as_ref().map_or(Length::ZERO, |p| p.after);
+        let current = self.y + after;
+        let text_end = if self.note_columns() == NoteColumns::Reference {
+            current
+        } else {
+            self.column_ends.iter().copied().fold(current, Length::max)
+        };
+        text_end.min(bottom)
+    }
+
     /// Lays out the footnotes of the page that ends now, so that they end at the bottom
     /// margin, below the separator. A page that starts with the rest of a footnote has the
     /// continuation separator, and the rest of a footnote that goes on becomes the first
@@ -347,11 +504,12 @@ impl<'a> Layout<'a> {
         let height = std::mem::take(&mut self.page_notes.height);
         let part = self.page_notes.part.take();
         let rest = self.page_notes.rest.take();
+        let slack = std::mem::take(&mut self.page_notes.slack);
         if numbers.is_empty() {
             return;
         }
-        self.record_places(&numbers, rest.map(|(number, _)| number));
-        let mut y = self.page_bottom() - height;
+        self.record_places(&numbers, rest);
+        let mut y = self.notes_top(self.page_bottom() - height + slack);
         let separator = if rest.is_some() {
             if self.context.notes.has_continuation_notice {
                 self.output
@@ -376,16 +534,21 @@ impl<'a> Layout<'a> {
             return;
         }
         let section = self.note_section();
+        let carried = part.map_or(&[][..], |part| splits::carried_with(&numbers, part));
         for (index, number) in numbers.iter().enumerate() {
-            let from = rest.filter(|r| r.0 == *number).map_or(0, |r| r.1);
+            let from = rest.filter(|r| r.number == *number).map_or(0, |r| r.from);
             let to = part.filter(|p| p.number == *number).map(|p| p.lines);
+            if to == Some(0) || carried.contains(number) {
+                continue;
+            }
             let cut = self.place_note(&section, *number, y, (from, to));
             let next = numbers.get(index + 1).copied();
             let size = self.note_size(*number).0 + self.note_after(*number, next);
             y += size - cut;
         }
         if let Some(part) = part {
-            self.carry_note_rest(part);
+            let carried = carried.to_vec();
+            self.carry_note_rest(part, &carried);
         }
     }
 
@@ -416,9 +579,15 @@ impl<'a> Layout<'a> {
 
     /// Records the place of each footnote `numbers` of the page that ends now among those
     /// whose references stand on the page, all but the rest `rest` of a footnote from the page
-    /// before, for the footnotes of the sections that start their numbers again on each page.
-    fn record_places(&mut self, numbers: &[NoteNumber], rest: Option<NoteNumber>) {
-        let referenced = numbers.iter().filter(|number| Some(**number) != rest);
+    /// before and the footnotes that went on whole with it, for the footnotes of the sections
+    /// that start their numbers again on each page.
+    fn record_places(&mut self, numbers: &[NoteNumber], rest: Option<Rest>) {
+        let carried = rest.map_or(&[][..], |rest| {
+            splits::following(numbers, rest.number, rest.carried)
+        });
+        let referenced = numbers.iter().filter(|number| {
+            Some(**number) != rest.map(|rest| rest.number) && !carried.contains(number)
+        });
         for (place, number) in referenced.enumerate() {
             let Some(note) = self.output.notes.numbered.get(number.index()) else {
                 continue;

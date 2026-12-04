@@ -206,6 +206,22 @@ pub struct EdgeSteps {
     /// What the edge check counted beside the shares of the current segment's stretched
     /// spaces, from its first glyph to the one placed last ([`Self::counted_share`]).
     segment_share: Exact,
+    /// Active `FORMDROPDOWN` inline span being stepped by pure device widths without mutating
+    /// the surrounding line's edge-check state.
+    drop_down: Option<DropDownSpan>,
+}
+
+/// Accumulated state of a `FORMDROPDOWN` form field's entry while its glyphs are being placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DropDownSpan {
+    /// Whole-dot start position where the drop-down entry begins.
+    start_at: Length,
+    /// Exact right edge of the last placed drop-down glyph.
+    end_x: Length,
+    /// Sum of exact advances of the drop-down glyphs placed so far.
+    width: Length,
+    /// Whole-dot cursor for the next glyph inside the drop-down entry.
+    cursor: Length,
 }
 
 /// Whether the edge check of right-edge steps counts the shares of a justified line's free space
@@ -251,6 +267,12 @@ enum NextPlace {
     /// Stepped from the glyph before without the edge check's move; the edge check counts the
     /// exact places after it from its dot, as from a glyph that started the steps.
     Restepped,
+    /// First glyph of a `FORMDROPDOWN` form field's entry: placed at the dot nearest to its
+    /// counted exact place and stepped inside the entry by pure device widths.
+    DropDownStart,
+    /// Later glyph of a `FORMDROPDOWN` form field's entry: stepped from the glyph before by its
+    /// device width without edge-check moves or segment restarts.
+    DropDownGlyph,
 }
 
 /// What the edge check of the right-edge steps found at a glyph that the steps placed from the
@@ -486,6 +508,46 @@ impl EdgeSteps {
         }
     }
 
+    /// Says that the next glyph is the first glyph of a `FORMDROPDOWN` form field's entry: where
+    /// the device's segment rule continues across inline objects (`GlyphSegments::FromRestart`),
+    /// it starts at the dot nearest to its counted exact place and steps inside the entry by pure
+    /// device widths without mutating the surrounding segment.
+    pub fn at_drop_down_start(&mut self, device: &Device) {
+        if rule(device).continues_after_inline_object() {
+            self.next_place = NextPlace::DropDownStart;
+        }
+    }
+
+    /// Says that the next glyph is a later glyph of a `FORMDROPDOWN` form field's entry.
+    pub fn at_drop_down_glyph(&mut self, device: &Device) {
+        if rule(device).continues_after_inline_object() {
+            self.next_place = NextPlace::DropDownGlyph;
+        }
+    }
+
+    /// Ends a `FORMDROPDOWN` form field's entry, advancing the surrounding segment and edge-check
+    /// anchor across its exact width and whole-dot snapped width so the text after it continues
+    /// from `start_at + device.snap(width)`.
+    pub fn after_drop_down(&mut self, device: &Device) {
+        let Some(span) = self.drop_down.take() else {
+            return;
+        };
+        let step = device.snap(span.width);
+        if let Some(segment) = &mut self.segment {
+            segment.first += span.width;
+            segment.counted += step;
+            self.anchor.0 += span.width;
+            self.anchor.1 += step;
+            self.previous = Some((span.end_x, span.start_at + step));
+            self.widened = Length::ZERO;
+            self.before_short_ease = Length::ZERO;
+            self.before_without_bias = true;
+        } else {
+            self.previous = None;
+            self.nudge = (span.start_at + step) - span.end_x;
+        }
+    }
+
     /// Says that a note's own mark ended: under `NoteStartSteps::SteppedAfterMark`, the steps
     /// start again at the next glyph's step ([`Self::restart_at_step`]); under `Continued`, they
     /// go on.
@@ -683,6 +745,38 @@ impl EdgeSteps {
     pub fn place(
         &mut self,
         device: &Device,
+        numbers: (Length, Length, Length),
+        x: Length,
+        advance: Length,
+    ) -> Length {
+        if let Some(at) = self.take_drop_down_place(device, numbers.0, (x, advance)) {
+            return at;
+        }
+        self.place_regular(device, numbers, x, advance)
+    }
+
+    /// Places a glyph when the next place is part of a `FORMDROPDOWN` entry; returns `None` for
+    /// ordinary glyphs.
+    fn take_drop_down_place(
+        &mut self,
+        device: &Device,
+        bias: Length,
+        (x, advance): (Length, Length),
+    ) -> Option<Length> {
+        if !matches!(
+            self.next_place,
+            NextPlace::DropDownStart | NextPlace::DropDownGlyph
+        ) {
+            return None;
+        }
+        let next_place = std::mem::take(&mut self.next_place);
+        Some(self.place_drop_down(device, bias, next_place, (x, advance)))
+    }
+
+    /// Places an ordinary (non-`FORMDROPDOWN`) glyph at exact place `x` with advance `advance`.
+    fn place_regular(
+        &mut self,
+        device: &Device,
         (bias, limit, segment): (Length, Length, Length),
         x: Length,
         advance: Length,
@@ -706,7 +800,6 @@ impl EdgeSteps {
         };
         let step_with =
             move |distance: Length, bias: Length| device.snap(at_drawn_size(distance) + bias);
-        let step = |distance: Length| step_with(distance, bias);
         // A glyph that steps without the bias rounds its own step and the step to the glyph
         // after it so.
         let without_bias = std::mem::take(&mut self.without_bias);
@@ -723,7 +816,7 @@ impl EdgeSteps {
         let extra = std::mem::take(&mut self.extra);
         let stretched = std::mem::take(&mut self.stretched);
         let widens = std::mem::take(&mut self.measured).map_or(Length::ZERO, |(width, alone)| {
-            device.dots(width) - step(alone)
+            device.dots(width) - step_with(alone, unbiased(without_bias))
         });
         let widened = std::mem::replace(&mut self.widened, widens);
         let nudge = std::mem::take(&mut self.nudge);
@@ -779,7 +872,10 @@ impl EdgeSteps {
                     NextPlace::NoteRefStart | NextPlace::NoteMarkStep => {
                         self.place_note_mark(device, next_place, (x, advance), (own + widens, at))
                     }
-                    NextPlace::Stepped | NextPlace::NearestExact => {
+                    NextPlace::Stepped
+                    | NextPlace::NearestExact
+                    | NextPlace::DropDownStart
+                    | NextPlace::DropDownGlyph => {
                         let right = at + own + widens + right_overhang;
                         let near = next_place == NextPlace::NearestExact;
                         self.checked_place(
@@ -839,6 +935,57 @@ impl EdgeSteps {
         self.start_place = None;
         self.checked = None;
         placed
+    }
+
+    /// Places a glyph of a `FORMDROPDOWN` form field's entry: starts the entry at the dot nearest
+    /// to its counted exact place, steps each subsequent glyph by its pure device width without
+    /// edge-check moves or segment restarts, and leaves the surrounding line's segment and anchor
+    /// untouched until [`Self::after_drop_down`] advances them across the entry's snapped width.
+    fn place_drop_down(
+        &mut self,
+        device: &Device,
+        bias: Length,
+        next_place: NextPlace,
+        (x, advance): (Length, Length),
+    ) -> Length {
+        let _ = std::mem::take(&mut self.rounding);
+        let without_bias = std::mem::take(&mut self.without_bias);
+        let measured = std::mem::take(&mut self.measured);
+        let _ = std::mem::take(&mut self.extra);
+        let _ = std::mem::take(&mut self.stretched);
+        let _ = std::mem::take(&mut self.short_ease);
+        let nudge = std::mem::take(&mut self.nudge);
+        let _ = std::mem::take(&mut self.share);
+        let _ = std::mem::take(&mut self.spacing);
+        let _ = std::mem::take(&mut self.counted_extra);
+        self.checked = None;
+        self.start_place = None;
+        let step_bias = if without_bias { Length::ZERO } else { bias };
+        let own = device.snap(drawn_distance(self.scale, advance) + step_bias);
+        let widens = measured.map_or(Length::ZERO, |(width, alone)| {
+            device.dots(width) - device.snap(drawn_distance(self.scale, alone) + bias)
+        });
+        let step = own + widens;
+        if next_place == NextPlace::DropDownStart || self.drop_down.is_none() {
+            let at = self
+                .end(device, x)
+                .unwrap_or_else(|| device.snap(x + nudge));
+            self.drop_down = Some(DropDownSpan {
+                start_at: at,
+                end_x: x + advance,
+                width: advance,
+                cursor: at + step,
+            });
+            at
+        } else if let Some(span) = &mut self.drop_down {
+            let at = span.cursor;
+            span.cursor = at + step;
+            span.end_x = x + advance;
+            span.width += advance;
+            at
+        } else {
+            device.snap(x + nudge)
+        }
     }
 
     /// The place of a glyph that the steps placed at `at` from the glyph before, with its right
@@ -968,7 +1115,16 @@ impl EdgeSteps {
         let thousandths = i64::try_from(div_round_i128(edge * i128::from(THOUSANDTHS), per)).ok();
         let short = i128::from((limit - ease).units()) * per;
         let limit = i128::from(limit.units()) * per;
-        (moves(edge > limit, edge <= -short), near.zip(thousandths))
+        let two_dots = i128::from(device.dots(2).units()) * per;
+        let delta = if edge > limit {
+            -(1 + (edge - limit - 1) / two_dots)
+        } else if edge <= -short {
+            1 + (-short - edge) / two_dots
+        } else {
+            0
+        };
+        let delta = i64::try_from(delta).unwrap_or_else(|_| moves(edge > limit, edge <= -short));
+        (delta, near.zip(thousandths))
     }
 }
 
@@ -1665,10 +1821,15 @@ pub(in crate::grid) mod tests {
         // 2.84 half-EMUs more in the exact edge, from the glyph that started the steps on, so
         // for some widths a glyph whose edge lies that close past the limit stays where `Exact`
         // moves it. A spacing of 5 twips counts as it is and changes no place.
-        let line = |count: CharacterSpacingCount, width: i64, spacing: i64| -> Vec<Length> {
-            let device = Device::per_inch_with(600, |p| {
-                p.with_variant(GlyphEdgeCheck::Exact).with_variant(count)
-            });
+        let exact_device = Device::per_inch_with(600, |p| {
+            p.with_variant(GlyphEdgeCheck::Exact)
+                .with_variant(CharacterSpacingCount::Exact)
+        });
+        let nearest_device = Device::per_inch_with(600, |p| {
+            p.with_variant(GlyphEdgeCheck::Exact)
+                .with_variant(CharacterSpacingCount::NearestUnit)
+        });
+        let line = |device: &Device, width: i64, spacing: i64| -> Vec<Length> {
             let spacing = Length::from_units(spacing);
             let advance = Length::from_units(width) + spacing;
             let mut edge = EdgeSteps::default();
@@ -1676,7 +1837,7 @@ pub(in crate::grid) mod tests {
                 .map(|k| {
                     edge.with_extra(GlyphExtra::Spacing(spacing));
                     edge.with_character_spacing(spacing);
-                    let at = edge.place(&device, NUMBERS_AT_600_DPI, advance * k, advance);
+                    let at = edge.place(device, NUMBERS_AT_600_DPI, advance * k, advance);
                     edge.after_extra(GlyphExtra::Spacing(spacing));
                     at
                 })
@@ -1685,8 +1846,7 @@ pub(in crate::grid) mod tests {
         let differ = |spacing: i64| {
             (30_000..36_000)
                 .filter(|&width| {
-                    line(CharacterSpacingCount::Exact, width, spacing)
-                        != line(CharacterSpacingCount::NearestUnit, width, spacing)
+                    line(&exact_device, width, spacing) != line(&nearest_device, width, spacing)
                 })
                 .count()
         };
@@ -1985,5 +2145,85 @@ pub(in crate::grid) mod tests {
         // counted from restep's 100 dots + 50 dots = 150 dots, not 101.20 + 50 = 151 dots.
         let restarted = edge.place(&device, numbers, x, dot * 60);
         assert_eq!(restarted, dot * 150);
+    }
+
+    #[test]
+    fn form_drop_down_steps_by_device_widths_and_advances_segment_by_snapped_width() {
+        let base = Device::per_inch_with(600, |p| {
+            p.with_variant(crate::quirks::GlyphSegments::FromRestart)
+                .with_variant(GlyphEdgeCheck::Exact)
+        });
+        let dot = base.dots(1);
+        let segment = dot * 1000;
+        let numbers = (Length::ZERO, Length::from_units(4_572), segment);
+        let device = base.with_advances(crate::grid::Advances::RightEdge {
+            bias: numbers.0,
+            limit: numbers.1,
+            segment,
+            point_steps: None,
+            start: f_office_paint::WriterOffset::NONE,
+        });
+        let u = Length::from_units;
+        // Glyph of 44.385 dots (135,285 half-EMUs): pure device step is 44 dots.
+        let adv = u(135_285);
+        let mut edge = EdgeSteps::default();
+        let mut x = dot * 10;
+        // One prefix glyph establishes the segment.
+        assert_eq!(edge.place(&device, numbers, x, adv), dot * 10);
+        x += adv;
+        // Ten-glyph FORMDROPDOWN entry starts at nearest exact dot (10 + 44.385 -> 54 dots)
+        // and steps purely by 44 dots per glyph without any edge-check moves.
+        let mut places = Vec::new();
+        for i in 0..10 {
+            if i == 0 {
+                edge.at_drop_down_start(&device);
+            } else {
+                edge.at_drop_down_glyph(&device);
+            }
+            places.push(edge.place(&device, numbers, x, adv));
+            x += adv;
+        }
+        assert_eq!(places[0], dot * 54);
+        for (i, &place) in places.iter().enumerate() {
+            assert_eq!(place, dot * (54 + i64::try_from(i).unwrap_or(0) * 44));
+        }
+        // After the entry (10 * 44.385 = 443.85 -> snaps to 444 dots), the following glyph
+        // continues from 54 + 444 = 498 dots rather than 54 + 440 = 494 dots.
+        edge.after_drop_down(&device);
+        let after = edge.place(&device, numbers, x, adv);
+        assert_eq!(after, dot * 498);
+    }
+
+    #[test]
+    fn exact_edge_check_moves_multiple_dots_at_two_dot_steps_beyond_limit() {
+        let base = Device::per_inch_with(600, |p| {
+            p.with_variant(crate::quirks::GlyphSegments::FromRestart)
+                .with_variant(GlyphEdgeCheck::Exact)
+        });
+        let dot = base.dots(1);
+        let segment = dot * 1_024;
+        let numbers = (Length::ZERO, Length::from_units(4_572), segment);
+        let device = base.with_advances(crate::grid::Advances::RightEdge {
+            bias: numbers.0,
+            limit: numbers.1,
+            segment,
+            point_steps: None,
+            start: f_office_paint::WriterOffset::NONE,
+        });
+        // Exact advance 47.16 dots with measured device width 46 dots (-1.16 dots/glyph):
+        // glyphs 1..=8 move +1 dot each (edge -2.32..-3.44), and glyph 9 crosses -3.50 dots and
+        // moves +2 dots to step by 48 dots.
+        let adv = Length::from_units(f_office_units::div_round(4_716 * dot.units(), 100));
+        let mut edge = EdgeSteps::default();
+        let mut places = Vec::new();
+        for k in 0..11 {
+            edge.with_device_width(Some((46, adv)));
+            places.push(edge.place(&device, numbers, adv * k, adv));
+        }
+        let steps: Vec<i64> = places
+            .windows(2)
+            .map(|w| (w[1] - w[0]).units() / dot.units())
+            .collect();
+        assert_eq!(steps, [47, 47, 47, 47, 47, 47, 47, 47, 48, 47]);
     }
 }

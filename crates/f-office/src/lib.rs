@@ -7,14 +7,19 @@
 
 use std::fmt;
 
+mod blank;
+mod block_paths;
 pub mod edit;
 mod export;
 mod fidelity;
 mod incremental;
+pub mod package_check;
 mod pictures;
 #[cfg(any(test, feature = "development"))]
 pub mod suite;
 
+pub use blank::{BlankDocument, BlankError, PageSize, blank_document};
+pub use block_paths::text_block_paths;
 pub use fidelity::{
     FidelityLevel, FidelityReport, FontMatchKind, FontStatus, MissingGlyphGroup, Omission,
     OmissionDetail, OmissionKind,
@@ -134,8 +139,8 @@ pub enum Warning {
     /// An edit changed a package that holds a digital signature, which no longer matches the
     /// changed parts ([`edit::apply`]).
     SignatureBroken,
-    /// A deleted block held the reference of a footnote or an endnote, whose note stays in its
-    /// part ([`edit::apply`]).
+    /// A removed or replaced element held the reference of a footnote or an endnote, whose note
+    /// stays in its part ([`edit::apply`]).
     NoteKept,
 }
 
@@ -169,7 +174,7 @@ impl fmt::Display for Warning {
                 "the package holds a digital signature, which the edits break: sign the new file again",
             ),
             Self::NoteKept => f.write_str(
-                "a deleted block held the reference of a footnote or an endnote, and the note stays in its part: delete it with a raw edit if it must go",
+                "a removed block held the reference of a footnote or an endnote, and the note stays in its part: remove it by its part and path if it must go",
             ),
         }
     }

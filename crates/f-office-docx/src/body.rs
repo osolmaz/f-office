@@ -10,7 +10,9 @@ mod section;
 pub(crate) mod toc;
 
 pub(crate) use drawings::{DrawingMut, visit_drawings};
-pub(crate) use runs::{FIELD_CHAR, FieldChar, RunWrapper, author_color, read_wrapped};
+pub(crate) use runs::{
+    ElementText, FIELD_CHAR, FieldChar, RunWrapper, author_color, read_text_element, read_wrapped,
+};
 pub(crate) use section::first_column_width;
 
 use std::borrow::Cow;
@@ -25,10 +27,11 @@ use f_office_xml::{Document, NodeId};
 pub(crate) use fields::Updates;
 use fields::resolve_fields;
 pub use fields::{refers_to_pages, refers_to_pages_and_numbers, refers_to_styles};
+pub(crate) use runs::read_deleted_paragraphs;
 use runs::{bookmark_run, read_paragraph};
 pub use section::{
-    ArtSide, BorderPages, Columns, LineNumberRestart, PageAlign, PageBorders, PageSide, References,
-    Section, SectionPart, SectionStart, Sections,
+    ArtSide, BorderPages, Columns, LineNumberRestart, PageAlign, PageBorders, PageSide, PieceSide,
+    References, Section, SectionPart, SectionStart, Sections,
 };
 use section::{inherit_references, read_section_part};
 
@@ -43,6 +46,15 @@ use crate::reader::settings::ReaderSettings;
 use crate::source_span::SourceSpan;
 use crate::table::Table;
 use crate::warnings::{Feature, Reason};
+
+/// Boundary of a drop-down form field's shown entry (`FORMDROPDOWN`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropDownMark {
+    /// Start of the drop-down entry's text.
+    Start,
+    /// End of the drop-down entry's text.
+    End,
+}
 
 /// One piece of run content.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +91,9 @@ pub enum Content {
     /// The entry that a drop-down form field shows (`w:ffData` with `w:ddList` in the field's
     /// start). The field reader takes it as the field's value; it shows nothing itself.
     DropDown(String),
+    /// Boundary of a drop-down form field's shown entry (`FORMDROPDOWN`), emitted by the field
+    /// reader right before and after the entry's [`Content::Text`]. It shows nothing itself.
+    DropDownMark(DropDownMark),
     /// Part of a field's code (`w:instrText`).
     FieldCode(String),
     /// The end of a field's code and the start of its last result (`w:fldChar` separate).
@@ -439,13 +454,17 @@ impl BorderBoxFlags {
     }
 }
 
-/// A place in a border box (`m:borderBox`) of an equation.
+/// A place in a border box (`m:borderBox`) or operator-emulator box (`m:box` with `m:opEmu`) of
+/// an equation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MathBoxMark {
     /// The start of a border box, before its content, with the sides and strikes it draws.
     BorderStart(BorderBoxFlags),
     /// The end of a border box, after its content.
     BorderEnd,
+    /// The end of an operator-emulator box (`m:box` with `m:opEmu`), marking a non-operand so
+    /// a following sign or operator treats it as an operator rather than an operand.
+    OpEmuEnd,
 }
 
 /// A place in a matrix of an equation (`m:m`), as [`crate::math`] reads it: the layout puts
@@ -1147,24 +1166,26 @@ impl Body {
         let mut bookmarks = Vec::new();
         let mut text_columns = Vec::new();
         let mut marks = 0;
-        for child in block_children(reader, body) {
-            let block = read_block(reader, child);
-            // The shapes of a child that gives no block are not drawn, so they never go with the
-            // next block.
-            let shapes = reader.take_text_columns().into_iter();
-            if let Some(mut block) = block {
-                give_bookmarks(&mut bookmarks, &mut block);
-                give_marks(&mut marks, &mut block);
-                text_columns.extend(shapes.map(|shape| (out.blocks.len(), child, shape)));
-                out.push_block(reader, child, block, &mut parts);
-            } else if doc.is(child, W, "sectPr") {
-                parts.push(MetSection::Body(child));
-            } else if doc.is(child, W, "bookmarkStart") {
-                bookmarks.extend(bookmark_run(doc, child));
-            } else if doc.is(child, W, "sdt") || doc.is(child, W, "sdtContent") {
-                marks += crate::params::TEXT_BUFFER_MARK_LENGTH;
+        reader.with_xml_space(body, |reader| {
+            for child in block_children(reader, body) {
+                let block = read_block(reader, child);
+                // The shapes of a child that gives no block are not drawn, so they never go with the
+                // next block.
+                let shapes = reader.take_text_columns().into_iter();
+                if let Some(mut block) = block {
+                    give_bookmarks(&mut bookmarks, &mut block);
+                    give_marks(&mut marks, &mut block);
+                    text_columns.extend(shapes.map(|shape| (out.blocks.len(), child, shape)));
+                    out.push_block(reader, child, block, &mut parts);
+                } else if doc.is(child, W, "sectPr") {
+                    parts.push(MetSection::Body(child));
+                } else if doc.is(child, W, "bookmarkStart") {
+                    bookmarks.extend(bookmark_run(doc, child));
+                } else if doc.is(child, W, "sdt") || doc.is(child, W, "sdtContent") {
+                    marks += crate::params::TEXT_BUFFER_MARK_LENGTH;
+                }
             }
-        }
+        });
         let count = out.blocks.len();
         out.without_section = parts.is_empty();
         // The body's own `w:sectPr` gives the last section; without one, the last section has
@@ -1541,17 +1562,21 @@ fn keep_section_ends(
         let Some(Block::Paragraph(paragraph)) = last else {
             continue;
         };
+        let keeps_after_table = mode.keeps_section_end_line_after_table();
         if next.start != SectionStart::Continuous || !part.section.same_page_size(&next.section) {
             if is_empty_paragraph(paragraph) {
                 paragraph.props.page_break_before = Some(false);
                 paragraph.props.section_end = Some(true);
+                if alone || (!after_paragraph && keeps_after_table) {
+                    paragraph.props.internal.set_section_end_line_number();
+                }
             }
             continue;
         }
         let keeps_spaces = settings.keeps_end_spaces(part.section.columns.count);
-        let keeps_line = keeps_spaces && mode.keeps_section_end_line_after_table();
+        let keeps_line = keeps_spaces && keeps_after_table;
         if keeps_spaces && !keeps_line {
-            paragraph.props.continuous_break_end = Some(true);
+            paragraph.props.internal.set_continuous_break_end();
         }
         if alone {
             // quirk: ContinuousSectionEnd::OnlyBlockKeepsLine (src/quirks.rs)
@@ -1603,6 +1628,7 @@ fn is_empty_paragraph(paragraph: &Paragraph) -> bool {
             | Content::FieldBegin
             | Content::FieldLock
             | Content::DropDown(_)
+            | Content::DropDownMark(_)
             | Content::FieldCode(_)
             | Content::FieldSeparate
             | Content::FieldEnd
@@ -1705,22 +1731,24 @@ pub(crate) fn read_header_story(
 
 /// Reads the paragraphs and tables in an element, such as a table cell.
 pub(crate) fn read_blocks(reader: &mut PartReader, node: NodeId) -> Vec<Block> {
-    let doc = reader.doc;
-    let mut bookmarks = Vec::new();
-    let mut blocks = Vec::new();
-    let mut marks = 0;
-    for child in block_children(reader, node) {
-        if let Some(mut block) = read_block(reader, child) {
-            give_bookmarks(&mut bookmarks, &mut block);
-            give_marks(&mut marks, &mut block);
-            blocks.push(block);
-        } else if doc.is(child, W, "bookmarkStart") {
-            bookmarks.extend(bookmark_run(doc, child));
-        } else if doc.is(child, W, "sdt") || doc.is(child, W, "sdtContent") {
-            marks += crate::params::TEXT_BUFFER_MARK_LENGTH;
+    reader.with_xml_space(node, |reader| {
+        let doc = reader.doc;
+        let mut bookmarks = Vec::new();
+        let mut blocks = Vec::new();
+        let mut marks = 0;
+        for child in block_children(reader, node) {
+            if let Some(mut block) = read_block(reader, child) {
+                give_bookmarks(&mut bookmarks, &mut block);
+                give_marks(&mut marks, &mut block);
+                blocks.push(block);
+            } else if doc.is(child, W, "bookmarkStart") {
+                bookmarks.extend(bookmark_run(doc, child));
+            } else if doc.is(child, W, "sdt") || doc.is(child, W, "sdtContent") {
+                marks += crate::params::TEXT_BUFFER_MARK_LENGTH;
+            }
         }
-    }
-    blocks
+        blocks
+    })
 }
 
 /// Gives the marks of block content controls before `block` (`marks` characters of Word's text
@@ -1860,6 +1888,10 @@ pub struct Notes {
     pub separator: Vec<Block>,
     /// The separator above the rest of a footnote that started on the page before.
     pub continuation: Vec<Block>,
+    /// The continuation notice (`w:type="continuationNotice"`) story and its `w:id`, if present.
+    pub continuation_notice: Vec<Block>,
+    /// The `w:id` of the `continuationNotice` note, used to verify `word/settings.xml` listing.
+    pub continuation_notice_id: Option<NoteId>,
     /// Whether the part carries a non-empty `continuationNotice` story (Word's default empty
     /// `<w:p/>` boilerplate counts as false).
     pub has_continuation_notice: bool,
@@ -1927,6 +1959,8 @@ impl Notes {
                     if story_has_visible_content(&story) {
                         out.has_continuation_notice = true;
                     }
+                    out.continuation_notice_id = NoteId::read(reader, note);
+                    out.continuation_notice = story;
                 }
                 Some(NoteType::Normal) | None => {
                     // Of two normal notes of one number, the target keeps one, with a warning

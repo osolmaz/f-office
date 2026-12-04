@@ -1,0 +1,85 @@
+//! Tests of `foffice check`: the findings of a file in each format, the exit code of a file with
+//! an error, and the failures of a file that is not a DOCX package.
+
+use super::{ErrorKind, foffice, has, paragraph, text, write_checked_docx, write_docx};
+use crate::FILE_HAS_ERRORS;
+
+/// A paragraph whose style the styles part does not define.
+fn unstyled() -> String {
+    paragraph(r#"<w:pStyle w:val="Missing"/>"#, "Text")
+}
+
+#[test]
+fn finds_nothing_in_a_valid_file_and_suggests_reading_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_checked_docx(dir.path(), "doc.docx", &paragraph("", "Text"));
+    let ran = foffice(&["check", text(&file)]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, "no finding\n");
+    assert_eq!(ran.stderr, format!("next: foffice read {}\n", text(&file)));
+}
+
+#[test]
+fn exits_with_0_when_every_finding_is_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_checked_docx(dir.path(), "doc.docx", &unstyled());
+    let ran = foffice(&["check", text(&file), "--format", "agent"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", ran.stdout);
+    assert_eq!(lines[0], "severity\tkind\tpart\tat\tmessage");
+    assert!(
+        lines[1].starts_with(
+            "warning\tno-such-style\tword/document.xml\tw:document/w:body/w:p/w:pPr/w:pStyle\tw:pStyle names the style Missing"
+        ),
+        "{}",
+        lines[1]
+    );
+    has(
+        &ran.stderr,
+        &format!(
+            "next: foffice read {} --part word/document.xml --at w:document/w:body/w:p/w:pPr/w:pStyle\n",
+            text(&file)
+        ),
+    );
+}
+
+#[test]
+fn exits_with_1_when_a_finding_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"<w:p><w:hyperlink r:id="nothing"><w:r><w:t>Link</w:t></w:r></w:hyperlink></w:p>"#;
+    let file = write_docx(dir.path(), "doc.docx", body);
+    let ran = foffice(&["check", text(&file), "--format", "json"]);
+    assert_eq!(ran.code, FILE_HAS_ERRORS, "{}", ran.stderr);
+    let reply: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(reply["error_count"], 2);
+    assert_eq!(reply["warning_count"], 0);
+    let kinds: Vec<&str> = (reply["findings"].as_array().unwrap().iter())
+        .map(|finding| finding["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["content-types-missing", "no-such-relationship"]);
+    assert_eq!(
+        reply["findings"][1]["at"],
+        "w:document/w:body/w:p/w:hyperlink"
+    );
+    assert_eq!(reply["findings"][0]["at"], serde_json::Value::Null);
+}
+
+#[test]
+fn fails_on_a_file_that_is_not_a_docx_package_or_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.docx");
+    let ran = foffice(&["check", text(&missing)]);
+    assert_eq!(
+        ran.code,
+        ErrorKind::InputUnreadable.code(),
+        "{}",
+        ran.stderr
+    );
+    let not_zip = dir.path().join("text.docx");
+    std::fs::write(&not_zip, "not a package").unwrap();
+    let ran = foffice(&["check", text(&not_zip)]);
+    assert_eq!(ran.code, ErrorKind::NotDocx.code(), "{}", ran.stderr);
+    has(&ran.stderr, "error[not-docx]: ");
+    has(&ran.stderr, "foffice reads DOCX only");
+}

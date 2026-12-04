@@ -12,7 +12,7 @@ use crate::numbering::{Format, format_number, read_format};
 use crate::numbers;
 use crate::on_off;
 use crate::props::{
-    ArtStyle, BORDER_NAMES, Color, Gap, LineStyle, Relief, parse_color, read_border_as,
+    ArtStyle, BORDER_NAMES, Color, Gap, LineStyle, PieceStyle, Relief, parse_color, read_border_as,
     read_line_style,
 };
 use crate::reader::PartReader;
@@ -181,9 +181,6 @@ impl Columns {
         equal: impl FnOnce(Length) -> Length,
     ) -> Vec<(Length, Length)> {
         let count = self.count.max(1);
-        if count == 1 {
-            return vec![(left, width)];
-        }
         if let Some(widths) = self.widths {
             let mut x = left;
             return widths
@@ -195,6 +192,9 @@ impl Columns {
                     area
                 })
                 .collect();
+        }
+        if count == 1 {
+            return vec![(left, width)];
         }
         let n = i64::try_from(count).unwrap_or(1);
         let exact = (width - self.space * (n - 1)).div_toward_zero(n);
@@ -513,26 +513,53 @@ pub enum PageSide {
     /// Pictures of an art style, such as `apples`, on a target that draws them
     /// (`BorderStyles::draws_art`).
     Art(ArtSide),
+    /// Pieces of a style such as `wave`, on a target that draws them
+    /// (`BorderStyles::draws_pieces`).
+    Pieces(PieceSide),
 }
 
 impl PageSide {
-    /// The side's line, or `None` for an art side.
+    /// The side's line, or `None` for a side of pictures.
     #[must_use]
     pub const fn line(self) -> Option<crate::props::Border> {
         match self {
             Self::Line(border) => Some(border),
-            Self::Art(_) => None,
+            Self::Art(_) | Self::Pieces(_) => None,
         }
     }
 
-    /// The side's art, or `None` for a line.
+    /// The side's art, or `None` for another side.
     #[must_use]
     pub const fn art(self) -> Option<ArtSide> {
         match self {
-            Self::Line(_) => None,
             Self::Art(art) => Some(art),
+            Self::Line(_) | Self::Pieces(_) => None,
         }
     }
+
+    /// The side's pieces, or `None` for another side.
+    #[must_use]
+    pub const fn pieces(self) -> Option<PieceSide> {
+        match self {
+            Self::Pieces(pieces) => Some(pieces),
+            Self::Line(_) | Self::Art(_) => None,
+        }
+    }
+}
+
+/// A page border's side of a style that the target draws as pieces, such as `wave`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PieceSide {
+    /// The style.
+    pub style: PieceStyle,
+    /// The width, in eighths of a point (`w:sz`), which chooses the band and the pieces of some
+    /// styles ([`PieceStyle`]).
+    pub size: u32,
+    /// The space between the side and the page edge or the text, as `w:offsetFrom` says.
+    pub space: Length,
+    /// The color of the pieces.
+    pub color: Color,
 }
 
 /// A page border's side of an art style.
@@ -621,8 +648,8 @@ pub(super) const SECTION_V_ALIGN: &Values<PageAlign> = &Values::new(&[
 ]);
 
 /// The width of the first text column of the section `node` (`w:sectPr`), as the body reader
-/// reads its page, its margins and its columns, for the named edit that inserts an image: none
-/// when the margins leave no width.
+/// reads its page, its margins and its columns, for a new picture at its own size: none when the
+/// margins leave no width.
 pub(crate) fn first_column_width(reader: &mut PartReader, node: NodeId) -> Option<Length> {
     let section = read_section(reader, node);
     let width = section.width - section.left - section.right;
@@ -733,6 +760,11 @@ fn read_page_borders(reader: &mut PartReader, node: NodeId) -> Option<PageBorder
         {
             return Some(PageSide::Art(art));
         }
+        if reader.border_styles().draws_pieces()
+            && let Some(pieces) = read_piece_side(reader, side)
+        {
+            return Some(PageSide::Pieces(pieces));
+        }
         let style = read_line_style(reader, side, PAGE_BORDER_LINE)?;
         read_border_as(reader, side, style).map(PageSide::Line)
     };
@@ -772,6 +804,26 @@ fn read_art_side(reader: &mut PartReader, node: NodeId) -> Option<ArtSide> {
     Some(ArtSide {
         style,
         size: points,
+        space,
+        color: doc
+            .attribute(node, Some(W), "color")
+            .map_or(Color::Auto, parse_color),
+    })
+}
+
+/// Reads a page border's side `node` of a style that a target draws as pieces, or gives `None`
+/// for a side of another style. A missing size, space or color, or one that does not read, is
+/// 0 or automatic, as for a line.
+fn read_piece_side(reader: &mut PartReader, node: NodeId) -> Option<PieceSide> {
+    let doc = reader.doc;
+    let style = doc
+        .attribute(node, Some(W), "val")
+        .and_then(PieceStyle::of_name)?;
+    let size = u32::try_from(reader.whole_number(node, "sz").unwrap_or(0)).unwrap_or(0);
+    let space = Length::from_points(reader.whole_number(node, "space").unwrap_or(0))?;
+    Some(PieceSide {
+        style,
+        size,
         space,
         color: doc
             .attribute(node, Some(W), "color")
@@ -938,7 +990,8 @@ fn read_columns(reader: &mut PartReader, node: NodeId) -> Columns {
     let equal = doc
         .attribute(node, Some(W), "equalWidth")
         .is_none_or(|v| on_off::read(v) != Some(false));
-    if !equal && !own.is_empty() && own.len() <= MAX_COLUMNS {
+    let single_without_width = matches!(own.as_slice(), [only] if twips(*only, "w").is_none());
+    if !equal && !own.is_empty() && own.len() <= MAX_COLUMNS && !single_without_width {
         let mut widths = [(Length::ZERO, Length::ZERO); MAX_COLUMNS];
         for (slot, col) in widths.iter_mut().zip(&own) {
             *slot = (

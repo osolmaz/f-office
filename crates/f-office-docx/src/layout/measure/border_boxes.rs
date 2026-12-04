@@ -65,6 +65,7 @@ pub(in crate::layout) fn mark(
                 );
             }
         }
+        MathBoxMark::OpEmuEnd => {}
     }
 }
 

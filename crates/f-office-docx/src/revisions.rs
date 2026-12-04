@@ -21,7 +21,7 @@ pub(crate) fn accept(doc: &mut Document, settings: ReaderSettings) {
     if let Ok(root) = doc.root() {
         note_inserted_runs(doc, root, settings);
         note_deleted_characters(doc, root, settings);
-        accept_below(doc, root);
+        accept_below(doc, root, false);
     }
 }
 
@@ -254,20 +254,48 @@ fn mark_removed(doc: &Document, paragraph: NodeId) -> bool {
 }
 
 /// The children of `node` that stay, in order, each with whether it is a paragraph whose mark
-/// goes. The children of an unwrapped node take its place.
-fn kept_children(doc: &Document, node: NodeId, out: &mut Vec<(NodeId, bool)>) {
+/// goes. The children of an unwrapped node take its place. Inside a kept table cell (`in_cell`),
+/// deleted run wrappers (`w:del`/`w:moveFrom` holding `w:r`) are recorded in `autofit_dels` so
+/// Word-faithful table autofit can still measure their column-width contribution while rendering
+/// ignores them.
+fn kept_children(
+    doc: &Document,
+    node: NodeId,
+    in_cell: bool,
+    out: &mut Vec<(NodeId, bool)>,
+    autofit_dels: &mut Vec<NodeId>,
+) {
     for &child in doc.children(node) {
         match role(doc, child) {
-            Role::Removed => {}
-            Role::Unwrapped => kept_children(doc, child, out),
+            Role::Removed => {
+                if in_cell
+                    && REMOVED.iter().any(|name| doc.is(child, W, name))
+                    && doc.child(child, W, "r").is_some()
+                {
+                    autofit_dels.push(child);
+                    out.push((child, false));
+                }
+            }
+            Role::Unwrapped => kept_children(doc, child, in_cell, out, autofit_dels),
             Role::Kept => out.push((child, mark_removed(doc, child))),
         }
     }
 }
 
-fn accept_below(doc: &mut Document, node: NodeId) {
+fn accept_below(doc: &mut Document, node: NodeId, in_cell: bool) {
+    let child_in_cell = if doc.is(node, W, "tc") {
+        true
+    } else if doc.is(node, W, "tbl") {
+        false
+    } else {
+        in_cell
+    };
     let mut kept = Vec::new();
-    kept_children(doc, node, &mut kept);
+    let mut autofit_dels = Vec::new();
+    kept_children(doc, node, child_in_cell, &mut kept, &mut autofit_dels);
+    for &del in &autofit_dels {
+        doc.set_attribute(del, Some(crate::ns::NOTE), "autofit_del", "1");
+    }
     let marks: Vec<(NodeId, NodeId)> = kept
         .iter()
         .filter_map(|&(child, _)| Some((child, mark_in_deleted_rows(doc, child)?)))
@@ -277,7 +305,10 @@ fn accept_below(doc: &mut Document, node: NodeId) {
         .map(|(child, _)| child)
         .chain(marks.iter().map(|(_, p)| p))
     {
-        accept_below(doc, child);
+        if autofit_dels.contains(&child) {
+            continue;
+        }
+        accept_below(doc, child, child_in_cell);
     }
     let children = join_paragraphs(doc, &kept, &marks);
     // A table whose rows all go leaves an empty table with no height, which keeps the space
@@ -310,6 +341,12 @@ fn holds_row(doc: &Document, node: NodeId) -> bool {
 /// Whether a node holds a run with more than its properties and the mark of a page break that
 /// Word last drew.
 fn holds_content(doc: &Document, node: NodeId) -> bool {
+    if doc
+        .attribute(node, Some(crate::ns::NOTE), "autofit_del")
+        .is_some()
+    {
+        return false;
+    }
     if doc.is(node, W, "r") {
         return doc
             .child_elements(node)

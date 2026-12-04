@@ -132,7 +132,7 @@ fn keeps_the_text_before_an_anchor_out_of_a_drawing_placed_from_the_page() {
 /// A table of one cell with "Cell", `width` twips wide, with the floating place `placement`.
 fn floating_table(placement: &str, width: i64) -> String {
     format!(
-        r#"<w:tbl><w:tblPr><w:tblpPr {placement}/></w:tblPr><w:tblGrid><w:gridCol w:w="{width}"/></w:tblGrid><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>"#,
+        r#"<w:tbl><w:tblPr><w:tblpPr {placement}/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="{width}"/></w:tblGrid><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>"#,
         para("Cell")
     )
 }
@@ -596,7 +596,7 @@ fn grows_a_cell_to_hold_a_drawing_that_wraps_only() {
             r#"<wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="914400"/>{wrap}"#
         );
         let body = format!(
-            r#"<w:tbl><w:tblGrid><w:gridCol w:w="4320"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:vAlign w:val="{align}"/></w:tcPr><w:p>{}<w:r>{CARLITO_RUN}<w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>{}<w:sectPr>{SECTION}</w:sectPr>"#,
+            r#"<w:tbl><w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="4320"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:vAlign w:val="{align}"/></w:tcPr><w:p>{}<w:r>{CARLITO_RUN}<w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>{}<w:sectPr>{SECTION}</w:sectPr>"#,
             text_box(&place),
             para("After")
         );
@@ -634,7 +634,7 @@ fn places_a_drawing_from_the_column_or_the_margin_of_its_table_cell() {
         let cell =
             |content: &str| format!("<w:tc><w:p>{content}<w:r><w:t>x</w:t></w:r></w:p></w:tc>");
         let body = format!(
-            r#"<w:tbl><w:tblPr><w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="1440"/><w:gridCol w:w="1440"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl><w:p/><w:sectPr>{SECTION}</w:sectPr>"#,
+            r#"<w:tbl><w:tblPr><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="1440"/><w:gridCol w:w="1440"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl><w:p/><w:sectPr>{SECTION}</w:sectPr>"#,
             cell(""),
             cell(&shape)
         );

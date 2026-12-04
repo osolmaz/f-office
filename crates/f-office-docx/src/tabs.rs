@@ -1,7 +1,8 @@
 //! Tab stops.
 
-use f_office_units::Length;
+use f_office_units::{Length, div_round_i128, saturated};
 
+use crate::params;
 use crate::props::{TabKind, TabStop};
 
 /// The tab stops of one paragraph, measured from the left edge of the text column (or from
@@ -10,6 +11,7 @@ use crate::props::{TabKind, TabStop};
 pub struct Tabs {
     stops: Vec<TabStop>,
     default: Length,
+    default_parts: Option<i64>,
     hanging: Option<Length>,
     origin: Length,
     indent_after_custom: bool,
@@ -28,6 +30,7 @@ impl Tabs {
         Self {
             stops: stops.into_iter().collect(),
             default,
+            default_parts: None,
             hanging,
             origin: Length::ZERO,
             indent_after_custom: false,
@@ -53,16 +56,34 @@ impl Tabs {
     /// stop is a default stop.
     #[must_use]
     pub fn next_stop(&self, from: Length) -> (TabStop, bool) {
+        self.next_stop_from(from, false)
+    }
+
+    /// The stop that a tab at `from` moves to, matching custom stops and the hanging indent
+    /// inclusively (`position >= from`) when `inclusive` is true (for a list-label suffix tab),
+    /// or strictly (`position > from`) otherwise. Default tab stops always strictly advance.
+    #[must_use]
+    pub fn next_stop_from(&self, from: Length, inclusive: bool) -> (TabStop, bool) {
+        let reaches = |position: Length| {
+            if inclusive {
+                position >= from
+            } else {
+                position > from
+            }
+        };
         let custom = self
             .stops
             .iter()
             .map(|&s| self.placed_custom(s))
-            .find(|s| s.position > from);
-        let hanging = self.hanging.filter(|h| *h > from).map(|position| TabStop {
-            position,
-            kind: TabKind::Left,
-            leader: None,
-        });
+            .find(|s| reaches(s.position));
+        let hanging = self
+            .hanging
+            .filter(|h| reaches(*h))
+            .map(|position| TabStop {
+                position,
+                kind: TabKind::Left,
+                leader: None,
+            });
         let default = self.default_after(from);
         let nearest = match (custom, hanging) {
             (Some(c), Some(_)) if self.indent_after_custom => Some(c),
@@ -91,6 +112,16 @@ impl Tabs {
         self
     }
 
+    /// Counts default tab stops as multiples of `parts` whole parts of
+    /// `params::HEIGHT_PARTS_PER_POINT` of a point (`TwipLengthUnit::Nearest4096ths`), so a
+    /// default tab interval that is not a multiple of 5 twips carries its 1/4096 pt rounding
+    /// across stop multiples.
+    #[must_use]
+    pub(crate) const fn with_default_parts(mut self, parts: i64) -> Self {
+        self.default_parts = Some(parts);
+        self
+    }
+
     /// Measures custom and default tab stops from `origin` (leaving the column-relative hanging
     /// indent stop unshifted) when a left floating wrap narrows a line before compatibility mode
     /// 15.
@@ -107,14 +138,33 @@ impl Tabs {
 
     fn default_after(&self, from: Length) -> TabStop {
         let rel = from - self.origin;
-        let step = self.default.max(Length::from_units(1));
-        let steps = if self.truncates_negative_default && rel < Length::ZERO {
-            rel.units() / step.units()
+        let position = if let Some(parts) = self.default_parts.filter(|&p| p > 0) {
+            let per_point = i128::from(params::HEIGHT_PARTS_PER_POINT);
+            let step_scaled = i128::from(parts) * i128::from(Length::UNITS_PER_POINT);
+            let rel_scaled = i128::from(rel.units()) * per_point;
+            let truncates = self.truncates_negative_default && rel < Length::ZERO;
+            let mut steps = if truncates {
+                rel_scaled / step_scaled
+            } else {
+                rel_scaled.div_euclid(step_scaled) + 1
+            };
+            let mut units = div_round_i128(steps * step_scaled, per_point);
+            if !truncates && units <= i128::from(rel.units()) {
+                steps += 1;
+                units = div_round_i128(steps * step_scaled, per_point);
+            }
+            self.origin + Length::from_units(saturated(units))
         } else {
-            rel.units().div_euclid(step.units()) + 1
+            let step = self.default.max(Length::from_units(1));
+            let steps = if self.truncates_negative_default && rel < Length::ZERO {
+                rel.units() / step.units()
+            } else {
+                rel.units().div_euclid(step.units()) + 1
+            };
+            self.origin + step * steps
         };
         TabStop {
-            position: self.origin + step * steps,
+            position,
             kind: TabKind::Left,
             leader: None,
         }
@@ -229,5 +279,82 @@ mod tests {
         plain.shift_origin(Length::from_units(1763));
         assert_eq!(plain.next(Length::from_units(2120)).position.units(), 2471);
         assert_eq!(plain.next(Length::from_units(2483)).position.units(), 3179);
+    }
+
+    #[test]
+    fn inclusive_label_tab_matches_exact_custom_or_hanging_stop_only() {
+        let at = Length::from_units(360);
+        let default = Length::from_units(420);
+
+        let custom = Tabs::new([stop(360, TabKind::Left)], default, None);
+        assert_eq!(
+            custom.next_stop_from(at, true),
+            (stop(360, TabKind::Left), false)
+        );
+        assert_eq!(
+            custom.next_stop_from(at, false),
+            (stop(420, TabKind::Left), true)
+        );
+        assert_eq!(
+            custom.next_stop_from(Length::from_units(361), true),
+            (stop(420, TabKind::Left), true)
+        );
+
+        let hanging = Tabs::new([], default, Some(at));
+        assert_eq!(
+            hanging.next_stop_from(at, true),
+            (stop(360, TabKind::Left), false)
+        );
+        assert_eq!(
+            hanging.next_stop_from(at, false),
+            (stop(420, TabKind::Left), true)
+        );
+
+        // Exact default stop multiples still advance to the next default stop.
+        let default_only = Tabs::new([], default, None);
+        assert_eq!(
+            default_only.next_stop_from(Length::from_units(840), true),
+            (stop(1260, TabKind::Left), true)
+        );
+    }
+
+    #[test]
+    fn default_tab_parts_accumulate_4096th_point_rounding_and_strictly_advance() {
+        // 14 twips = 2867.2 parts of 1/4096 pt -> 2867 parts (-0.2/4096 pt per stop).
+        let d14 = Tabs::new([], Length::from_twips(14).unwrap(), None).with_default_parts(2_867);
+        // Stop 288 lies 288 * 0.2/4096 pt = 0.28125 twips (~357 half-EMUs) below 288 * 14 twips.
+        let exact_288 = 288 * 14 * Length::UNITS_PER_TWIP;
+        let stop_288 = d14.next(Length::from_units(exact_288 - 364)).position;
+        assert_eq!(stop_288.units(), exact_288 - 357);
+        // 354 half-EMUs below exact 288 * 14 is already past quantized stop 288, so it jumps to 289.
+        let stop_289 = d14.next(Length::from_units(exact_288 - 354)).position;
+        assert_eq!(
+            stop_289.units(),
+            exact_288 + 14 * Length::UNITS_PER_TWIP - 358
+        );
+        // Consecutive default tabs always advance strictly even when a stop rounds down to half-EMUs.
+        let mut at = d14
+            .next(Length::from_units(406 * 14 * Length::UNITS_PER_TWIP))
+            .position;
+        for _ in 0..4 {
+            let next = d14.next(at).position;
+            assert!(next > at);
+            at = next;
+        }
+        assert_eq!(at.units(), 411 * 14 * Length::UNITS_PER_TWIP - 510);
+
+        // 12 twips = 2457.6 parts of 1/4096 pt -> 2458 parts (+0.4/4096 pt per stop).
+        let d12 = Tabs::new([], Length::from_twips(12).unwrap(), None).with_default_parts(2_458);
+        let stop_700 = d12
+            .next(Length::from_units(699 * 12 * Length::UNITS_PER_TWIP + 6000))
+            .position;
+        assert_eq!(stop_700.units(), 700 * 12 * Length::UNITS_PER_TWIP + 1_736);
+
+        // 15 twips = 3072.0 parts of 1/4096 pt (exact) has zero drift.
+        let d15 = Tabs::new([], Length::from_twips(15).unwrap(), None).with_default_parts(3_072);
+        let stop_851 = d15
+            .next(Length::from_units(850 * 15 * Length::UNITS_PER_TWIP + 6000))
+            .position;
+        assert_eq!(stop_851.units(), 851 * 15 * Length::UNITS_PER_TWIP);
     }
 }

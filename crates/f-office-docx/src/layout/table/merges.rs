@@ -48,12 +48,16 @@ pub(super) struct Open {
 }
 
 /// Where the content of a merged region was laid out: the region's first row, that row's top
-/// below its border, and the count of the pages then.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// below its border, the count of the pages then, the line records pushed for it, the next-page
+/// top used when paginating, and whether its layout added footnotes on that page.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RegionStart {
     pub(super) row: usize,
     pub(super) top: Length,
     pub(super) pages: usize,
+    pub(super) records: Range<usize>,
+    pub(super) base: Option<Length>,
+    pub(super) has_notes: bool,
 }
 
 /// The part of a merged region's content that goes on on the next page.
@@ -69,6 +73,8 @@ pub(super) struct Carried {
     /// The records of the lines that the first cell placed, of which those of the carried
     /// lines wait for their page.
     pub(super) records: Range<usize>,
+    /// Footnotes referenced by the carried part of the region.
+    pub(super) notes: crate::layout::notes::PageNotes,
 }
 
 /// The merged regions that are open, the left edge and bottom of each vertical line of the
@@ -93,6 +99,20 @@ pub(super) struct Merges {
     /// The regions of turned text that a page break ends, whose text is laid out over their
     /// part on the page when the page ends.
     pub(super) cut: Vec<Open>,
+    /// Positive vertical offset below `column_top` preserved when row 0 of a text-anchored
+    /// floating table moves whole onto the next column or page.
+    pub(super) whole_overflow_offset: Length,
+    /// When row 0 moved whole onto a new `(page, column)` with `whole_overflow_offset`, records
+    /// that starting area and its shifted top (`column_top + whole_overflow_offset`).
+    pub(super) moved_whole: Option<((usize, usize), Length)>,
+    /// Positive `(flow - start_top)` subtracted from `body_end` when checking subsequent rows
+    /// (`index > 0`) on the starting page of a pre-mode-15 page- or margin-anchored floating
+    /// table whose top lies above the surrounding text flow. Cleared once the table breaks.
+    pub(super) start_flow_shift: Length,
+    /// Actual bottom of the starting-page part when a floating table broke early due to
+    /// `start_flow_shift`, so its starting-page wrap ends at the broken part's bottom rather than
+    /// blocking the entire rest of the page down to `body_bottom`.
+    pub(super) start_part_bottom: Option<Length>,
 }
 
 impl Merges {
@@ -136,12 +156,13 @@ impl Merges {
             .position(|m| m.first == slot.first)
             .map(|i| self.open.remove(i));
         match open {
-            Some(open) => {
-                let needed = own.max(open.bottom - inner);
+            Some(mut open) => {
                 if slot.merged_below {
                     self.open.push(open);
                     empty
                 } else {
+                    let needed = own.max(open.bottom + slot.margins.bottom - inner);
+                    open.align_bottom += slot.margins.bottom;
                     regions.closed.push(open);
                     needed
                 }
@@ -188,6 +209,7 @@ impl Layout<'_> {
             move_items_by(&mut items, dx, dy);
             self.items.extend(items);
             self.carried_records(carried.records, (dx, dy));
+            self.merge_page_notes(carried.notes);
             open.bottom = carried.bottom + exact;
             open.items = start..self.items.len();
         }

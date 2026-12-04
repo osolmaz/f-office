@@ -1,202 +1,239 @@
-//! The edit check of the round trip: one named edit of each [`Operation`] on a document, at the
-//! block that a fixed rule chooses from the document's text blocks, each made alone on the file
-//! as it was with [`crate::edit::apply`], and what the new file gives ([`Made`]). The rules read
-//! no document text into the edit list but the word that a replace and a comment find.
+//! The edit check of the round trip: one patch operation of each [`Case`] on a document, at
+//! the block that a fixed rule chooses from the document's text blocks, each made alone on the
+//! file as it was with [`crate::edit::apply`], and what the new file gives ([`Made`]). The rules
+//! read no document text into the edit list but the word that a range of text names, and the
+//! XML of the paragraph that a remove expects.
 
-use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use f_office_opc::{Limits, Package, relationships_part};
-use f_office_xml::{Document as Xml, NodeId};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder as _};
 
-use crate::edit::{self, Edit, EditFault, EditLimits, Edited, NamedEdit, NamedFault, Place};
+use crate::edit::{
+    self, At, Comment, EditFault, EditLimits, Edited, Inline, Operation, PatchFault, Payload,
+    Position, TextFault, Verb, WholePartFault,
+};
 use crate::{
     Address, Document, Error, FontDatabase, Options, TextBlock, TextBlockKind, Warned, Warning,
 };
 
-/// The text of the paragraph that [`Operation::Insert`] inserts.
-const INSERTED: &str = "Inserted paragraph";
+/// The text that [`Case::AddText`] adds after its word.
+const ADDED: &str = " [added]";
 
-/// The text that [`Operation::SetText`] gives a cell.
-const SET_TEXT: &str = "Set text";
-
-/// The text of the first cell of the row that [`Operation::InsertRow`] and
-/// [`Operation::GridRow`] insert.
-const NEW_CELL: &str = "New cell";
-
-/// The text and the author of the comment of [`Operation::Comment`] and
-/// [`Operation::CommentFind`].
+/// The text and the author of the comment of [`Case::Comment`] and [`Case::CommentText`].
 const COMMENT: (&str, &str) = ("Comment of the edit check", "Edit check");
 
-/// The text that describes the image of [`Operation::Image`].
-const ALT: &str = "Gray image of the edit check";
+/// The text that describes the picture of [`Case::InlineAfter`] and [`Case::InlineAppend`].
+const DESCR: &str = "Gray image of the edit check";
 
-/// The width and the height in pixels of the image of [`Operation::Image`], a PNG file without
-/// a resolution: 25 by 12.5 inches at the 96 pixels per inch that the edit then takes, wider
-/// than the column of any page that Word makes, so that the edit makes it as wide as its column.
+/// The width and the height in pixels of the picture of [`Case::InlineAfter`], a PNG file
+/// without a resolution: 25 by 12.5 inches at the 96 pixels per inch that `inline` then takes,
+/// wider than the column of any page that Word makes, so that `inline` makes it as wide as its
+/// column.
 const IMAGE_PIXELS: (u32, u32) = (2_400, 1_200);
 
-/// The gray of every pixel of the image of [`Operation::Image`].
+/// The gray of every pixel of the picture of [`Case::InlineAfter`].
 const IMAGE_GRAY: u8 = 0xc0;
 
 /// The name of the content types part (ECMA-376 Part 2, 10.1.2.1).
 const CONTENT_TYPES: &str = "[Content_Types].xml";
 
-/// The fewest characters of the word that [`Operation::Replace`] replaces.
+/// The fewest characters of the word that [`Case::ReplaceText`] replaces.
 const MIN_WORD_CHARS: usize = 4;
 
-/// An operation of the edit check, with the rule that chooses its block.
+/// A case of the edit check: one patch operation, with the rule that chooses its block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Operation {
+pub enum Case {
     /// In the first paragraph of the document, in the order of the text blocks, whose text
     /// holds a word (letters and digits) of at least four characters only once, replaces the
-    /// first such word with the word in brackets. A word next to a brace, which may be part of
-    /// a marker such as `{PAGE}`, does not count.
-    Replace,
-    /// Inserts a paragraph after the first paragraph of the body whose text is not empty.
-    Insert,
-    /// Gives the first paragraph of the body whose style is not S the style S, the style of
-    /// the first paragraph of the body that has one.
-    Style,
-    /// Deletes the first paragraph of the body whose text is not empty, among the blocks of
-    /// the body after its first block and before its last.
-    Delete,
-    /// Gives the first cell of the first table of the body the text `Set text`.
-    SetText,
-    /// Inserts a row after the first row of the first table of the body, with the text
-    /// `New cell` in its first cell.
-    InsertRow,
-    /// Inserts a row as [`Operation::InsertRow`] does, after the first row of the tables of the
-    /// body, in the order of the blocks, whose `w:trPr` gives a `w:gridBefore` or a
-    /// `w:gridAfter` of more than zero grid columns.
-    GridRow,
-    /// Comments on all of the paragraph that [`Operation::Insert`] chooses.
+    /// range of text of the first such word with the word in brackets. A word next to a brace,
+    /// which may be part of a marker such as `{PAGE}`, does not count.
+    ReplaceText,
+    /// Adds ` [added]` after the word that [`Case::ReplaceText`] chooses, in its paragraph.
+    AddText,
+    /// Removes the word that [`Case::ReplaceText`] chooses, in its paragraph.
+    RemoveText,
+    /// Removes, by its address and with its XML as `expect`, the first paragraph of the body
+    /// whose text is not empty, among the blocks of the body after its first block and before
+    /// its last.
+    RemoveParagraph,
+    /// Comments on all of the first paragraph of the body whose text is not empty.
     Comment,
-    /// Comments on the word that [`Operation::Replace`] chooses, in its paragraph.
-    CommentFind,
-    /// Inserts a PNG image of 2,400 by 1,200 gray pixels without a resolution after the
-    /// paragraph that [`Operation::Insert`] chooses, at its own size, which the edit makes as
+    /// Comments on the word that [`Case::ReplaceText`] chooses, in its paragraph.
+    CommentText,
+    /// Adds a picture of a PNG image of 2,400 by 1,200 gray pixels without a resolution after
+    /// the paragraph that [`Case::Comment`] chooses, at its own size, which `inline` makes as
     /// wide as the column.
-    Image,
+    InlineAfter,
+    /// Adds the picture of [`Case::InlineAfter`] at the end of the paragraph that
+    /// [`Case::Comment`] chooses.
+    InlineAppend,
 }
 
-impl Operation {
-    /// Every operation, in the order of the counts.
-    pub const ALL: [Self; 10] = [
-        Self::Replace,
-        Self::Insert,
-        Self::Style,
-        Self::Delete,
-        Self::SetText,
-        Self::InsertRow,
-        Self::GridRow,
+impl Case {
+    /// Every case, in the order of the counts.
+    pub const ALL: [Self; 8] = [
+        Self::ReplaceText,
+        Self::AddText,
+        Self::RemoveText,
+        Self::RemoveParagraph,
         Self::Comment,
-        Self::CommentFind,
-        Self::Image,
+        Self::CommentText,
+        Self::InlineAfter,
+        Self::InlineAppend,
     ];
 
-    /// The name of the operation in the counts: the name of its edit in an edit list, or for a
-    /// second rule of one edit, that name with a word for the rule.
+    /// The name of the case in the counts.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Replace => "replace",
-            Self::Insert => "insert-after",
-            Self::Style => "style",
-            Self::Delete => "delete",
-            Self::SetText => "set-text",
-            Self::InsertRow => "insert-row-after",
-            Self::GridRow => "insert-row-grid",
+            Self::ReplaceText => "replace-text",
+            Self::AddText => "add-text",
+            Self::RemoveText => "remove-text",
+            Self::RemoveParagraph => "remove-paragraph",
             Self::Comment => "comment",
-            Self::CommentFind => "comment-find",
-            Self::Image => "insert-image-after",
+            Self::CommentText => "comment-text",
+            Self::InlineAfter => "inline-after",
+            Self::InlineAppend => "inline-append",
         }
     }
 
-    /// The edit that the rule chooses in the file `docx`, whose text blocks are `blocks`, or
-    /// none when no block fits it.
+    /// The operation that the rule chooses in the file `docx`, whose text blocks are `blocks`,
+    /// or none when no block fits it.
     #[must_use]
-    pub fn edit(self, docx: &[u8], blocks: &[TextBlock]) -> Option<NamedEdit> {
+    pub fn operation(self, docx: &[u8], blocks: &[TextBlock]) -> Option<Operation> {
+        let word =
+            || replace_word(blocks).map(|(block, word)| (block.address.clone(), word.to_owned()));
         match self {
-            Self::Replace => replace_word(blocks).map(|(block, word)| NamedEdit::Replace {
-                at: block.address.clone(),
-                find: word.to_owned(),
-                with: format!("[{word}]"),
+            Self::ReplaceText => word().map(|(at, word)| {
+                let with = format!("[{word}]");
+                text_operation(Verb::Replace, at, word, Some(Payload::Value(with)), None)
             }),
-            Self::Insert => first_text_paragraph(blocks).map(|at| NamedEdit::Insert {
-                at,
-                place: Place::After,
-                text: INSERTED.to_owned(),
-                style: None,
-            }),
-            Self::Style => style(blocks),
-            Self::Delete => delete(blocks),
-            Self::SetText => first_cell(blocks).map(|at| NamedEdit::SetText {
-                at,
-                text: SET_TEXT.to_owned(),
-            }),
-            Self::InsertRow => first_row(blocks).map(new_row),
-            Self::GridRow => grid_row(docx, blocks).map(new_row),
-            Self::Comment => first_text_paragraph(blocks).map(|at| comment(at, None)),
-            Self::CommentFind => replace_word(blocks)
-                .map(|(block, word)| comment(block.address.clone(), Some(word.to_owned()))),
-            Self::Image => {
-                let at = first_text_paragraph(blocks)?;
-                let image = edit::image_file(check_image()?.to_vec(), &EditLimits::default());
-                Some(NamedEdit::InsertImage {
+            Self::AddText => word().map(|(at, word)| {
+                text_operation(
+                    Verb::Add,
                     at,
-                    place: Place::After,
-                    image: image.ok()?,
-                    alt: ALT.to_owned(),
-                    size: (None, None),
-                })
+                    word,
+                    Some(Payload::Value(ADDED.to_owned())),
+                    Some(Position::After),
+                )
+            }),
+            Self::RemoveText => {
+                word().map(|(at, word)| text_operation(Verb::Remove, at, word, None, None))
             }
+            Self::RemoveParagraph => remove_paragraph(docx, blocks),
+            Self::Comment => first_text_paragraph(blocks).map(|at| comment(at, None)),
+            Self::CommentText => word().map(|(at, word)| comment(at, Some(word))),
+            Self::InlineAfter => inline(blocks, Position::After),
+            Self::InlineAppend => inline(blocks, Position::Append),
         }
     }
 
-    /// Whether the edit changes or adds parts other than the main document part: the comments
-    /// part, or the image part, with the main part's relationships and the content types.
+    /// Whether the operation changes or adds parts other than the main document part: the
+    /// comments part, or the image part, with the main part's relationships and the content
+    /// types.
     const fn adds_parts(self) -> bool {
-        matches!(self, Self::Comment | Self::CommentFind | Self::Image)
+        matches!(
+            self,
+            Self::Comment | Self::CommentText | Self::InlineAfter | Self::InlineAppend
+        )
     }
 }
 
-/// What one edit of the check gave.
+/// An operation of the verb `verb` on the range `text` of the paragraph at `at`.
+fn text_operation(
+    verb: Verb,
+    at: Address,
+    text: String,
+    payload: Option<Payload>,
+    pos: Option<Position>,
+) -> Operation {
+    let mut operation = Operation::new(verb);
+    operation.at = Some(At::Address(at));
+    operation.text = Some(text);
+    operation.payload = payload;
+    operation.pos = pos;
+    operation
+}
+
+/// The comment of [`Case::Comment`] at `at`, on the range `text` when given.
+fn comment(at: Address, text: Option<String>) -> Operation {
+    let (value, author) = COMMENT;
+    let mut operation = Operation::new(Verb::Add);
+    operation.at = Some(At::Address(at));
+    operation.text = text;
+    operation.payload = Some(Payload::Comment(Comment::new(
+        author.to_owned(),
+        value.to_owned(),
+    )));
+    operation
+}
+
+/// The picture of [`Case::InlineAfter`] at `pos` of the paragraph that [`Case::Comment`]
+/// chooses.
+fn inline(blocks: &[TextBlock], pos: Position) -> Option<Operation> {
+    let at = first_text_paragraph(blocks)?;
+    let image = edit::image_file(check_image()?.to_vec(), &EditLimits::default()).ok()?;
+    let mut operation = Operation::new(Verb::Add);
+    operation.at = Some(At::Address(at));
+    operation.pos = Some(pos);
+    operation.payload = Some(Payload::Inline(Inline::new(image, DESCR.to_owned())));
+    Some(operation)
+}
+
+/// The operation of [`Case::RemoveParagraph`] in the file `docx`: its `expect` is the XML of the
+/// paragraph's element, by the source span of its block.
+fn remove_paragraph(docx: &[u8], blocks: &[TextBlock]) -> Option<Operation> {
+    let body: Vec<&TextBlock> = blocks
+        .iter()
+        .filter(|block| block.address.steps().len() == 1)
+        .collect();
+    let inner = body.get(1..body.len().saturating_sub(1))?;
+    let (block, _, _) = inner
+        .iter()
+        .filter_map(|block| paragraph(block))
+        .find(|(_, _, text)| !text.is_empty())?;
+    let package = Package::open(docx, &Limits::default()).ok()?;
+    let main = package.main_document().ok()?;
+    let xml = package.part(&main)?.get(block.source.clone()?)?;
+    let mut operation = Operation::new(Verb::Remove);
+    operation.at = Some(At::Address(block.address.clone()));
+    operation.expect = Some(String::from_utf8_lossy(xml).into_owned());
+    Some(operation)
+}
+
+/// What one operation of the check gave.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditOutcome {
-    /// The rule found no block for the operation.
+    /// The rule found no block for the case.
     NoAddress,
-    /// `apply` refused the edit, for the fault of this kind, such as `text-not-found`.
+    /// `apply` refused the operation, for the fault of this kind, such as `text-not-found`.
     Refused(String),
-    /// `apply` made the edit.
+    /// `apply` made the operation.
     Made(Made),
 }
 
-/// What a made edit gave.
+/// What a made operation gave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "four independent findings of one check, each counted on its own"
-)]
 pub struct Made {
     /// Whether the new file lays out.
     pub lays_out: bool,
-    /// Whether the new file's text blocks are those that the edit makes; false when it does not
-    /// lay out.
-    pub blocks_confirmed: bool,
+    /// Whether the new file's text blocks are those that the operation makes: none when the
+    /// operation gives no expected blocks, as a remove of a paragraph's XML, and false when the
+    /// new file does not lay out.
+    pub blocks_confirmed: Option<bool>,
     /// Whether the new file opens with every part of the file before and the bytes of each part
     /// that the operation does not change, and adds no part that the operation does not add:
-    /// a comment and an image change the main part's relationships part and the content types
-    /// part, a comment also the comments part, which it adds when the file has none, and an
-    /// image adds its image part.
+    /// a comment and a picture change the main part's relationships part and the content types
+    /// part, a comment also the comments part, which it adds when the file has none, and a
+    /// picture adds its image part.
     pub other_parts_kept: bool,
-    /// Whether the edit warned that a note stays in its part ([`Warning::NoteKept`]).
+    /// Whether the operation warned that a note stays in its part ([`Warning::NoteKept`]).
     pub note_kept: bool,
 }
 
-/// Lays out `docx` for its text blocks, makes the edit of each operation alone on it, and lays
+/// Lays out `docx` for its text blocks, makes the operation of each case alone on it, and lays
 /// out each new file.
 ///
 /// # Errors
@@ -206,52 +243,54 @@ pub fn edits(
     docx: &[u8],
     fonts: &FontDatabase,
     options: &Options,
-) -> Result<Vec<(Operation, EditOutcome)>, Error> {
+) -> Result<Vec<(Case, EditOutcome)>, Error> {
     let before = Document::open(docx, fonts, options)?;
     let blocks = before.value.text_blocks();
-    Ok(Operation::ALL
+    Ok(Case::ALL
         .into_iter()
-        .map(|operation| {
-            let outcome = operation
-                .edit(docx, blocks)
-                .map_or(EditOutcome::NoAddress, |named| {
-                    check(docx, blocks, (operation, named), (fonts, options))
+        .map(|case| {
+            let outcome = case
+                .operation(docx, blocks)
+                .map_or(EditOutcome::NoAddress, |operation| {
+                    check(docx, blocks, (case, operation), (fonts, options))
                 });
-            (operation, outcome)
+            (case, outcome)
         })
         .collect())
 }
 
-/// Makes the edit `named` of `operation` on `docx`, whose text blocks are `blocks`, and checks
-/// the new file.
+/// Makes the operation `operation` of `case` on `docx`, whose text blocks are `blocks`, and
+/// checks the new file.
 fn check(
     docx: &[u8],
     blocks: &[TextBlock],
-    (operation, named): (Operation, NamedEdit),
+    (case, operation): (Case, Operation),
     (fonts, options): (&FontDatabase, &Options),
 ) -> EditOutcome {
-    match edit::apply(docx, blocks, &[Edit::Named(named)], &EditLimits::default()) {
+    let target = options.configuration.target.unwrap_or_default();
+    match edit::apply(docx, blocks, &[operation], target, &EditLimits::default()) {
         Err(error) => EditOutcome::Refused(fault_kind(&error.fault)),
-        Ok(edited) => EditOutcome::Made(made(docx, operation, &edited, (fonts, options))),
+        Ok(edited) => EditOutcome::Made(made(docx, case, &edited, (fonts, options))),
     }
 }
 
-/// What the new file of a made edit of `operation` gives.
+/// What the new file of a made operation of `case` gives.
 fn made(
     docx: &[u8],
-    operation: Operation,
+    case: Case,
     edited: &Warned<Edited>,
     (fonts, options): (&FontDatabase, &Options),
 ) -> Made {
     let after = Document::open(&edited.value.docx, fonts, options).ok();
-    let blocks_confirmed = match (&after, &edited.value.expected) {
-        (Some(after), Some(expected)) => expected.compare(after.value.text_blocks()).is_ok(),
-        _ => false,
-    };
+    let blocks_confirmed = edited.value.expected.as_ref().map(|expected| {
+        after
+            .as_ref()
+            .is_some_and(|after| expected.compare(after.value.text_blocks()).is_ok())
+    });
     Made {
         lays_out: after.is_some(),
         blocks_confirmed,
-        other_parts_kept: other_parts_kept(operation, docx, &edited.value.docx),
+        other_parts_kept: other_parts_kept(case, docx, &edited.value.docx),
         note_kept: edited
             .warnings
             .iter()
@@ -260,12 +299,12 @@ fn made(
 }
 
 /// Whether `after` opens with every part of `before`, by name, and with the bytes of each part
-/// that `operation` does not change, and holds no part but those and the parts that it adds.
-/// Every operation changes the main document part. A comment and an image also change the main
-/// part's relationships part (or add it, when the file had none), the content types part and,
-/// for a comment, the part that the main part's comments relationship names; a comment adds
-/// that part when the file had none, and an image adds its image part.
-fn other_parts_kept(operation: Operation, before: &[u8], after: &[u8]) -> bool {
+/// that the operation of `case` does not change, and holds no part but those and the parts that
+/// it adds. Every case changes the main document part. A comment and a picture also change the
+/// main part's relationships part (or add it, when the file had none), the content types part
+/// and, for a comment, the part that the main part's comments relationship names; a comment
+/// adds that part when the file had none, and a picture adds its image part.
+fn other_parts_kept(case: Case, before: &[u8], after: &[u8]) -> bool {
     let limits = Limits::default();
     let (Ok(before), Ok(after)) = (
         Package::open(before, &limits),
@@ -278,7 +317,7 @@ fn other_parts_kept(operation: Operation, before: &[u8], after: &[u8]) -> bool {
     };
     let mut changed = vec![main.clone()];
     let mut added = 0;
-    if operation.adds_parts() {
+    if case.adds_parts() {
         let relationships = relationships_part(&main);
         added = 1 + usize::from(before.part(&relationships).is_none());
         changed.extend([relationships, CONTENT_TYPES.to_owned()]);
@@ -327,7 +366,7 @@ fn first_text_paragraph(blocks: &[TextBlock]) -> Option<Address> {
         .map(|(block, _, _)| block.address.clone())
 }
 
-/// The paragraph and the word of [`Operation::Replace`].
+/// The paragraph and the word of [`Case::ReplaceText`].
 fn replace_word(blocks: &[TextBlock]) -> Option<(&TextBlock, &str)> {
     blocks
         .iter()
@@ -335,108 +374,7 @@ fn replace_word(blocks: &[TextBlock]) -> Option<(&TextBlock, &str)> {
         .find_map(|(block, _, text)| once_word(text).map(|word| (block, word)))
 }
 
-/// The address of the first cell of the first table of the body: the cell of the first block
-/// whose address has the four steps of a paragraph in a cell of a table of the body.
-fn first_cell(blocks: &[TextBlock]) -> Option<Address> {
-    let paragraph = blocks
-        .iter()
-        .find(|block| block.address.steps().len() == 4)?
-        .address
-        .to_string();
-    paragraph.rsplit_once('/')?.0.parse().ok()
-}
-
-/// The address of the first row of the first table of the body.
-fn first_row(blocks: &[TextBlock]) -> Option<Address> {
-    body_tables(blocks)
-        .find(|(_, rows)| *rows > 0)
-        .and_then(|(block, _)| row_address(block, 0))
-}
-
-/// The tables of the body, each with its number of rows.
-fn body_tables(blocks: &[TextBlock]) -> impl Iterator<Item = (&TextBlock, usize)> {
-    blocks
-        .iter()
-        .filter(|block| block.address.steps().len() == 1)
-        .filter_map(|block| match block.kind {
-            TextBlockKind::Table { rows } => Some((block, rows)),
-            _ => None,
-        })
-}
-
-/// The address of the row of the index `index` of the table `table`.
-fn row_address(table: &TextBlock, index: usize) -> Option<Address> {
-    format!("{}/r{}", table.address, index + 1).parse().ok()
-}
-
-/// The address of the row of [`Operation::GridRow`] in the file `docx`, whose text blocks are
-/// `blocks`: the row elements whose properties give a grid before or after, found by the span
-/// of each row that the blocks of the tables give.
-fn grid_row(docx: &[u8], blocks: &[TextBlock]) -> Option<Address> {
-    let package = Package::open(docx, &Limits::default()).ok()?;
-    let main = package.main_document().ok()?;
-    let xml = Xml::parse(package.part(&main)?, &package.limits().xml).ok()?;
-    let starts = grid_row_starts(&xml)?;
-    body_tables(blocks).find_map(|(table, _)| {
-        let index = table.row_sources.iter().position(|source| {
-            source
-                .as_ref()
-                .is_some_and(|source| starts.contains(&source.start))
-        })?;
-        row_address(table, index)
-    })
-}
-
-/// The offsets of the row elements of the main document part `xml` whose `w:trPr` gives a
-/// `w:gridBefore` or a `w:gridAfter` of more than zero grid columns, in the namespace of the
-/// document element, which is the main namespace in both spellings of WordprocessingML.
-fn grid_row_starts(xml: &Xml) -> Option<HashSet<usize>> {
-    let root = xml.root().ok()?;
-    let w = xml.namespace_uri(xml.element(root)?.name.namespace?);
-    let mut starts = HashSet::new();
-    let mut stack: Vec<NodeId> = vec![root];
-    while let Some(node) = stack.pop() {
-        if xml.is(node, w, "tr") && has_grid_edge(xml, w, node) {
-            starts.extend(xml.span(node).ok().map(|span| span.start));
-        }
-        stack.extend(xml.child_elements(node));
-    }
-    Some(starts)
-}
-
-/// Whether the row `row` gives a grid before or after it of more than zero grid columns.
-fn has_grid_edge(xml: &Xml, w: &str, row: NodeId) -> bool {
-    xml.child(row, w, "trPr").is_some_and(|properties| {
-        ["gridBefore", "gridAfter"].into_iter().any(|local| {
-            xml.child(properties, w, local)
-                .and_then(|edge| xml.attribute(edge, Some(w), "val"))
-                .and_then(|value| value.trim().parse::<u32>().ok())
-                .is_some_and(|columns| columns > 0)
-        })
-    })
-}
-
-/// The edit of [`Operation::InsertRow`] at the row `at`.
-fn new_row(at: Address) -> NamedEdit {
-    NamedEdit::InsertRow {
-        at,
-        place: Place::After,
-        cells: vec![NEW_CELL.to_owned()],
-    }
-}
-
-/// The comment of [`Operation::Comment`] at `at`, on the one match of `find` when given.
-fn comment(at: Address, find: Option<String>) -> NamedEdit {
-    let (text, author) = COMMENT;
-    NamedEdit::Comment {
-        at,
-        text: text.to_owned(),
-        find,
-        author: author.to_owned(),
-    }
-}
-
-/// The PNG file of [`Operation::Image`], made once.
+/// The PNG file of [`Case::InlineAfter`], made once.
 fn check_image() -> Option<&'static [u8]> {
     static FILE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     FILE.get_or_init(|| {
@@ -467,91 +405,70 @@ fn once_word(text: &str) -> Option<&str> {
         })
 }
 
-/// The edit of [`Operation::Style`].
-fn style(blocks: &[TextBlock]) -> Option<NamedEdit> {
-    let style = body_paragraphs(blocks).find_map(|(_, style, _)| style)?;
-    let (block, _, _) = body_paragraphs(blocks).find(|(_, other, _)| *other != Some(style))?;
-    Some(NamedEdit::Style {
-        at: block.address.clone(),
-        style: style.to_owned(),
-    })
-}
-
-/// The edit of [`Operation::Delete`].
-fn delete(blocks: &[TextBlock]) -> Option<NamedEdit> {
-    let body: Vec<&TextBlock> = blocks
-        .iter()
-        .filter(|block| block.address.steps().len() == 1)
-        .collect();
-    let inner = body.get(1..body.len().saturating_sub(1))?;
-    inner
-        .iter()
-        .filter_map(|block| paragraph(block))
-        .find(|(_, _, text)| !text.is_empty())
-        .map(|(block, _, _)| NamedEdit::Delete {
-            at: block.address.clone(),
-        })
-}
-
-/// The kind of an edit's fault, for the counts: a short name, with the element's name for a
-/// match that crosses an element or for a range end.
+/// The kind of an operation's fault, for the counts: a short name, with the element's name for
+/// a range of text that crosses an element, and the kind of the first error for a list that adds
+/// errors of the package check.
 fn fault_kind(fault: &EditFault) -> String {
     let kind = match fault {
-        EditFault::Named(fault) => return named_kind(fault),
+        EditFault::Patch(fault) => return patch_kind(fault),
         EditFault::TooManyEdits { .. } => "too-many-edits",
         EditFault::Package(_) => "package",
+        EditFault::Configuration(_) => "configuration",
         EditFault::XmlTooLarge { .. } => "xml-too-large",
-        EditFault::NoSuchPart(_) => "no-such-part",
-        EditFault::PartNotXml(_) => "part-not-xml",
-        EditFault::PartNotUtf8(_) => "part-not-utf8",
-        EditFault::UndeclaredPathPrefix(_) => "undeclared-path-prefix",
-        EditFault::NoElement { .. } => "no-element",
-        EditFault::Ambiguous { .. } => "ambiguous",
-        EditFault::ExpectNotXml(_) => "expect-not-xml",
-        EditFault::ExpectNotOneElement => "expect-not-one-element",
-        EditFault::ExpectDiffers => "expect-differs",
-        EditFault::XmlNotValid(_) => "xml-not-valid",
-        EditFault::Overlap { .. } => "overlap",
-        EditFault::PartBroken(_) => "part-broken",
+        EditFault::FileTooLarge { .. } => "file-too-large",
         EditFault::Write(_) => "write",
+        EditFault::AddsErrors(findings) => {
+            let first = findings.first().map_or("", |finding| finding.kind.name());
+            return format!("adds {first}");
+        }
     };
     kind.to_owned()
 }
 
-/// The kind of a named edit's fault, as [`fault_kind`] names it.
-fn named_kind(fault: &NamedFault) -> String {
+/// The kind of a fault of the patch, as [`fault_kind`] names it.
+fn patch_kind(fault: &PatchFault) -> String {
     let kind = match fault {
-        NamedFault::MatchCrossesElement { element } => return format!("match crosses {element}"),
-        NamedFault::MatchCrossesEdge { element } => {
+        PatchFault::Text(TextFault::CrossesElement { element }) => {
+            return format!("match crosses {element}");
+        }
+        PatchFault::Text(TextFault::CrossesEdge { element }) => {
             return format!("match crosses the edge of {element}");
         }
-        NamedFault::RangeEnd { element } => return format!("range end {element}"),
-        NamedFault::MainPart(_) => "main-part",
-        NamedFault::TrackedChanges => "tracked-changes",
-        NamedFault::NoBlock(_) => "no-block",
-        NamedFault::OutsideBody(_) => "outside-body",
-        NamedFault::WrongKind { .. } => "wrong-kind",
-        NamedFault::NoElement(_) => "no-element",
-        NamedFault::NoPrefix => "no-prefix",
-        NamedFault::EmptyFind => "empty-find",
-        NamedFault::TextNotFound => "text-not-found",
-        NamedFault::TextNotFoundOutsideEquations => "text-not-found-outside-equations",
-        NamedFault::TextAmbiguous { .. } => "text-ambiguous",
-        NamedFault::MatchesOverlap { .. } => "matches-overlap",
-        NamedFault::BadCharacter(_) => "bad-character",
-        NamedFault::SectionBreak => "section-break",
-        NamedFault::NeedsParagraph => "needs-paragraph",
-        NamedFault::LastRow => "last-row",
-        NamedFault::NoSuchStyle { .. } => "no-such-style",
-        NamedFault::NewXml(_) => "new-xml",
-        NamedFault::WrappedCells => "wrapped-cells",
-        NamedFault::TooManyCells { .. } => "too-many-cells",
-        NamedFault::MergedCellText { .. } => "merged-cell-text",
-        NamedFault::EmptyAuthor => "empty-author",
-        NamedFault::EmptyAlt => "empty-alt",
-        NamedFault::ImageSize => "image-size",
-        NamedFault::NoFreeId(_) => "no-free-id",
-        NamedFault::Part { .. } => "part",
+        PatchFault::Shape(_) => "shape",
+        PatchFault::MainPart(_) => "main-part",
+        PatchFault::NoSuchPart(_) => "no-such-part",
+        PatchFault::WholePart(WholePartFault::Exists(_)) => "part-exists",
+        PatchFault::PartNotXml(_) => "part-not-xml",
+        PatchFault::PartNotUtf8(_) => "part-not-utf8",
+        PatchFault::UndeclaredPathPrefix(_) => "undeclared-path-prefix",
+        PatchFault::NoRoot(_) => "no-root",
+        PatchFault::RootElement => "root-element",
+        PatchFault::NoMatch { .. } => "no-match",
+        PatchFault::Ambiguous { .. } => "ambiguous",
+        PatchFault::AddressOutsideMain => "address-outside-main",
+        PatchFault::TrackedChanges => "tracked-changes",
+        PatchFault::NoBlock(_) => "no-block",
+        PatchFault::OutsideBody(_) => "outside-body",
+        PatchFault::WrongKind { .. } => "wrong-kind",
+        PatchFault::BlockWithoutElement(_) => "block-without-element",
+        PatchFault::NoPrefix => "no-prefix",
+        PatchFault::ExpectNotXml(_) => "expect-not-xml",
+        PatchFault::ExpectNotOneElement => "expect-not-one-element",
+        PatchFault::ExpectDiffers => "expect-differs",
+        PatchFault::XmlNotValid(_) => "xml-not-valid",
+        PatchFault::Overlap { .. } => "overlap",
+        PatchFault::PartBroken(_) => "part-broken",
+        PatchFault::Text(TextFault::Empty) => "empty-text",
+        PatchFault::Text(TextFault::NotFound) => "text-not-found",
+        PatchFault::Text(TextFault::NotFoundOutsideEquations) => "text-not-found-outside-equations",
+        PatchFault::Text(TextFault::Ambiguous { .. }) => "text-ambiguous",
+        PatchFault::BadCharacter(_) => "bad-character",
+        PatchFault::NewXml(_) => "new-xml",
+        PatchFault::EmptyAuthor => "empty-author",
+        PatchFault::EmptyDescr => "empty-descr",
+        PatchFault::ImageSize => "image-size",
+        PatchFault::NoFreeId(_) => "no-free-id",
+        PatchFault::Part { .. } => "part",
         _ => "other",
     };
     kind.to_owned()

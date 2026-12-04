@@ -1,5 +1,6 @@
 //! One layer of a profile, as a profile's file or the development override writes it: the keys
-//! at its top, and the tables `configuration`, `layout`, `writer`, `quirks` and `fonts`. Each
+//! at its top, and the tables `configuration`, `layout`, `writer`, `quirks`, `fonts` and
+//! `open_outcomes`. Each
 //! value is optional, so that a layer lists only what it changes; the reader merges the layers
 //! in order and checks the merged values ([`super::Profile`]).
 
@@ -50,6 +51,67 @@ pub struct Layer {
     /// The font environment.
     #[serde(default, skip_serializing_if = "is_empty_table")]
     pub fonts: Table,
+    /// What the target's Word does with a file that has a fault of the package check.
+    #[serde(default, skip_serializing_if = "OpenOutcomes::is_empty")]
+    pub open_outcomes: OpenOutcomes,
+}
+
+/// What a target's Word does with a file that has a fault of the package check: the outcome of
+/// each kind of finding, by the kind's name, and of each subject of a kind, by the kind's name
+/// and the subject. The outcome of a subject comes before that of its kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenOutcomes {
+    /// The outcome of each kind, by its name, such as `child-order`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kinds: BTreeMap<String, OpenOutcome>,
+    /// The outcome of each subject of a kind, by the kind's name and the subject, such as
+    /// `w:body/w:r` of `child-unexpected`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subjects: BTreeMap<String, BTreeMap<String, OpenOutcome>>,
+}
+
+/// What Word does with a file that has a fault (**Open outcome**).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum OpenOutcome {
+    /// Word opens the file and prints its pages.
+    Opens,
+    /// Word does not open the file.
+    Refuses,
+}
+
+impl OpenOutcomes {
+    /// Whether the table gives no outcome.
+    fn is_empty(&self) -> bool {
+        self.kinds.is_empty() && self.subjects.is_empty()
+    }
+
+    /// Takes in each outcome that `later` gives, and tells `set` its path below the table:
+    /// `kinds` and the kind, or `subjects`, the kind and the subject.
+    pub(super) fn merge(&mut self, later: &Self, set: &mut dyn FnMut(&[&str])) {
+        for (kind, outcome) in &later.kinds {
+            self.kinds.insert(kind.clone(), *outcome);
+            set(&["kinds", kind]);
+        }
+        for (kind, subjects) in &later.subjects {
+            let own = self.subjects.entry(kind.clone()).or_default();
+            for (subject, outcome) in subjects {
+                own.insert(subject.clone(), *outcome);
+                set(&["subjects", kind, subject]);
+            }
+        }
+    }
+
+    /// The outcome of a fault of the kind named `kind` about `subject`: that of the subject,
+    /// else that of the kind; none when the table gives neither.
+    pub(crate) fn of(&self, kind: &str, subject: Option<&str>) -> Option<OpenOutcome> {
+        subject
+            .and_then(|subject| self.subjects.get(kind)?.get(subject))
+            .or_else(|| self.kinds.get(kind))
+            .copied()
+    }
 }
 
 /// Whether a font environment's table holds nothing.

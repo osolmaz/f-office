@@ -1,9 +1,9 @@
-//! The image file of an image edit ([`NamedEdit::InsertImage`](super::NamedEdit)): its format
-//! by its first bytes, never by its name, and its size at its own resolution by its header.
+//! The image file of the typed payload `inline` ([`Inline`](super::Inline)): its format by its
+//! first bytes, never by its name, and its size at its own resolution by its header.
 
 use std::fmt;
 
-use f_office_docx::named_edits::ImageFile;
+use f_office_docx::patch::ImageFile;
 use f_office_paint::ImageFormat;
 use f_office_units::scale::{EMUS_PER_INCH, TENTHS_OF_MM_PER_CM, TENTHS_OF_MM_PER_INCH};
 use f_office_units::{Length, div_round_i128};
@@ -18,11 +18,11 @@ const PIXELS_PER_INCH: u32 = 96;
 /// One meter in tenths of a millimeter.
 const TENTHS_OF_MM_PER_METER: i64 = 10_000;
 
-/// Why a file is not an image that an edit inserts. Each message names the fix.
+/// Why a file is not an image that `inline` inserts. Each message names the fix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ImageError {
-    /// The file is larger than [`EditLimits::max_image_bytes`].
+    /// The file is larger than [`EditLimits::max_file_bytes`].
     TooLarge {
         /// The limit.
         limit: usize,
@@ -43,11 +43,11 @@ impl fmt::Display for ImageError {
                 "the image file is larger than {limit} bytes: save it smaller"
             ),
             Self::Format(ImageFormat::Unknown) => f.write_str(
-                "the image file is of no known format by its first bytes, and an image edit takes only PNG and JPEG files: convert it to PNG",
+                "the image file is of no known format by its first bytes, and inline takes only PNG and JPEG files: convert it to PNG",
             ),
             Self::Format(format) => write!(
                 f,
-                "the image file is a {format} file by its first bytes, and an image edit takes only PNG and JPEG files: convert it to PNG"
+                "the image file is a {format} file by its first bytes, and inline takes only PNG and JPEG files: convert it to PNG"
             ),
             Self::Header => {
                 f.write_str("the image file's header does not read: save the image again")
@@ -61,7 +61,7 @@ impl fmt::Display for ImageError {
 
 impl std::error::Error for ImageError {}
 
-/// The image file `data` of an image edit: a PNG or a JPEG file by its first bytes, with its
+/// The image file `data` of an `inline`: a PNG or a JPEG file by its first bytes, with its
 /// size at the resolution that its header gives, or at 96 pixels per inch when it gives none.
 ///
 /// # Errors
@@ -69,9 +69,9 @@ impl std::error::Error for ImageError {}
 /// Returns [`ImageError`] for a file beyond `limits`, of another format, whose header does not
 /// read, or without a size.
 pub fn image_file(data: Vec<u8>, limits: &EditLimits) -> Result<ImageFile, ImageError> {
-    if data.len() > limits.max_image_bytes {
+    if data.len() > limits.max_file_bytes {
         return Err(ImageError::TooLarge {
-            limit: limits.max_image_bytes,
+            limit: limits.max_file_bytes,
         });
     }
     let format = ImageFormat::detect(&data);
@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn a_file_beyond_the_limit_is_refused() {
         let limits = EditLimits {
-            max_image_bytes: 10,
+            max_file_bytes: 10,
             ..EditLimits::default()
         };
         assert_eq!(

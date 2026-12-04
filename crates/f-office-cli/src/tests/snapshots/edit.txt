@@ -1,0 +1,21 @@
+== human: exit 0
+-- stdout
+wrote $DIR/edited-human.docx  1 edits
+pages: 2 before, 2 after
+changed pages: 2
+-- stderr
+next: foffice diff $DIR/doc.docx $DIR/edited-human.docx --pages 2
+== agent: exit 0
+-- stdout
+file	edits	pages_before	pages_after	changed	added	removed
+$DIR/edited-agent.docx	1	2	2	2		
+-- stderr
+next: foffice diff $DIR/doc.docx $DIR/edited-agent.docx --pages 2
+== json: exit 0
+-- stdout
+{"added":[],"changed":[2],"edits":1,"file":"$DIR/edited-json.docx","pages_after":2,"pages_before":2,"removed":[],"written":true}
+-- stderr
+== quiet: exit 0
+-- stdout
+$DIR/edited-quiet.docx
+-- stderr

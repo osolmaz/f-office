@@ -34,8 +34,8 @@ pub fn number(text: &str) -> Option<i64> {
     text.parse().ok()
 }
 
-/// A length: a number, which may be negative, with the unit `pt`, `in`, `cm`, `mm`, `pc` or
-/// `px`, where a pixel is 0.75 pt as in CSS, or without a unit, which counts in pixels. A
+/// A length: a number, which may be negative, with the unit `pt`, `in`, `cm`, `mm`, `pc`, `px`
+/// or `emu`, where a pixel is 0.75 pt as in CSS, or without a unit, which counts in pixels. A
 /// length beyond [`Length::FILE_LIMIT`] does not read, as the other readers of a file's
 /// lengths refuse it.
 #[must_use]
@@ -55,6 +55,7 @@ pub fn length(text: &str) -> Option<Length> {
         "mm" => 72 * point * 10 / 254,
         "pc" => 12 * point,
         "px" | "" => point * 3 / 4,
+        "emu" => Length::UNITS_PER_EMU,
         _ => return None,
     };
     let units = milli.checked_mul(per_unit)?;
@@ -300,5 +301,12 @@ mod tests {
         assert_eq!(color("Black"), rgb(0, 0, 0));
         assert_eq!(color("silver"), rgb(192, 192, 192));
         assert_eq!((color("#12345"), color("fill darken(118)")), (None, None));
+    }
+
+    #[test]
+    fn reads_emu_lengths() {
+        assert_eq!(length("12700emu"), Some(points(1_000)));
+        assert_eq!(length("7560emu"), Length::from_emus(7_560));
+        assert_eq!(length("25400EMU"), Some(points(2_000)));
     }
 }

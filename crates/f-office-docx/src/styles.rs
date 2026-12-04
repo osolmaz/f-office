@@ -19,7 +19,9 @@ use crate::props::{
     ListRef, ParaProps, RunProps, ThemeBidiScript, UNDERLINE, Underline, read_shading,
 };
 use crate::reader::PartReader;
-use crate::table::{CELL_V_ALIGN, REGION, Region, TableBorders, TableProps, VerticalAlign};
+use crate::table::{
+    CELL_V_ALIGN, Margins, REGION, Region, TableBorders, TableProps, VerticalAlign,
+};
 
 const MAX_CHAIN: usize = params::MAX_STYLE_CHAIN;
 
@@ -32,18 +34,6 @@ pub(crate) enum StyleKind {
     Character,
     Table,
     Numbering,
-}
-
-impl StyleKind {
-    /// The kind's name in `ST_StyleType`, for a message.
-    pub(crate) const fn word(self) -> &'static str {
-        match self {
-            Self::Paragraph => "paragraph",
-            Self::Character => "character",
-            Self::Table => "table",
-            Self::Numbering => "numbering",
-        }
-    }
 }
 
 /// `ST_StyleType`. A style without a kind is a paragraph style, and text outside the type
@@ -85,6 +75,8 @@ struct Style {
     shading: Option<Color>,
     /// The vertical alignment of a table style's cells.
     align: Option<VerticalAlign>,
+    /// The cell margins of a table style's `w:tcPr/w:tcMar`.
+    cell_margins: Margins,
     regions: Vec<(Region, RegionStyle)>,
 }
 
@@ -101,6 +93,16 @@ pub struct RegionStyle {
     pub shading: Option<Color>,
     /// The vertical alignment of the region's cells.
     pub align: Option<VerticalAlign>,
+    /// The cell margins of the region's `w:tcPr/w:tcMar`.
+    pub(crate) margins: Margins,
+}
+
+/// The cell margins of a `w:tcPr/w:tcMar` element.
+fn cell_margins(reader: &mut PartReader, node: NodeId) -> Margins {
+    let doc = reader.doc;
+    doc.child(node, W, "tcPr")
+        .and_then(|t| doc.child(t, W, "tcMar"))
+        .map_or_default(|m| Margins::read(reader, m))
 }
 
 /// The fill of the cells of a `w:tcPr` element.
@@ -132,6 +134,7 @@ impl RegionStyle {
         if other.align.is_some() {
             self.align = other.align;
         }
+        self.margins.apply(&other.margins);
     }
 
     fn read(reader: &mut PartReader, node: NodeId) -> Self {
@@ -149,6 +152,7 @@ impl RegionStyle {
                 .map_or_default(|b| TableBorders::read(reader, b)),
             shading: cell_shading(reader, node),
             align: cell_align(reader, node),
+            margins: cell_margins(reader, node),
         }
     }
 }
@@ -167,6 +171,8 @@ pub struct TableStyle {
     pub shading: Option<Color>,
     /// The vertical alignment of the table's cells.
     pub align: Option<VerticalAlign>,
+    /// The cell margins set on the table style's `w:tcPr/w:tcMar` (and its active regions).
+    pub(crate) cell_margins: Margins,
     /// The formatting of regions, one entry for each region that the style sets.
     pub regions: Vec<(Region, RegionStyle)>,
     /// The alignment set by a conditional region (`w:tblStylePr`) for a cell.
@@ -395,6 +401,7 @@ impl Styles {
                 .map_or_default(|t| TableProps::read(reader, t)),
             shading: cell_shading(reader, node),
             align: cell_align(reader, node),
+            cell_margins: cell_margins(reader, node),
             regions: doc
                 .child_elements(node)
                 .filter(|n| doc.is(*n, W, "tblStylePr"))
@@ -455,6 +462,7 @@ impl Styles {
             if style.align.is_some() {
                 out.align = style.align;
             }
+            out.cell_margins.apply(&style.cell_margins);
             out.add_regions(&style.regions);
         }
         out
@@ -522,6 +530,18 @@ impl Styles {
                 .chain(self.paragraph_style_id(style))
                 .iter()
                 .any(|s| s.para.alignment.is_some())
+    }
+
+    /// Whether any style in the paragraph's style chain other than the default paragraph style
+    /// (`Normal`) explicitly sets `w:sz`.
+    pub(crate) fn paragraph_style_overrides_normal_size(&self, style: Option<&str>) -> bool {
+        let normal = self
+            .default_paragraph_style
+            .as_deref()
+            .and_then(|id| self.by_id.get(id));
+        self.chain(self.paragraph_style_id(style))
+            .into_iter()
+            .any(|s| normal.is_none_or(|n| !std::ptr::eq(s, n)) && s.run.size.is_some())
     }
 
     /// The list that a paragraph style gives a paragraph (`w:numPr` of the style or of a style
@@ -873,16 +893,34 @@ pub(crate) struct EmbeddedFontRef {
     pub(crate) font_key: Option<String>,
 }
 
+/// How a missing font whose last `w:charset` entry declares `02` (`SYMBOL_CHARSET`) classifies
+/// under PANOSE (`w:panose1` family type byte).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SymbolCharset {
+    /// Absent or `00` (Any) PANOSE family type: `Symbol` for `roman`, `Wingdings` otherwise
+    /// (`Segoe UI Symbol` for `OpenSymbol` / `StarSymbol`).
+    Any,
+    /// `05` (Pictorial) PANOSE family type: `Symbol` (`Segoe UI Symbol` for `OpenSymbol` /
+    /// `StarSymbol`).
+    Pictorial,
+}
+
 /// Word finds an entry whose name differs from the run's font name in the case of ASCII
 /// letters, as [`FamilyName`] compares names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FontTable {
     alternates: HashMap<FamilyName, FamilyName>,
     charsets: HashMap<FamilyName, EntryCharset>,
+    /// Families whose last `w:charset` entry in `word/fontTable.xml` declares `02`
+    /// (`SYMBOL_CHARSET`) with an absent, `00`, or `05` PANOSE family type.
+    symbol_charsets: HashMap<FamilyName, SymbolCharset>,
     /// The font class of each entry, `None` for an entry that names none.
     classes: HashMap<FamilyName, Option<FontClass>>,
     /// The complex script that each entry names, for the entries that name one.
     scripts: HashMap<FamilyName, EntryScript>,
+    /// The complex script that each non-WGL4 entry names for Latin fallback (`w:charset` `B2`/`B1`
+    /// or `w:csb0` Arabic/Hebrew without all four European code pages `1250`/`1251`/`1253`/`1254`).
+    latin_scripts: HashMap<FamilyName, EntryScript>,
     /// Embedded font parts declared in `word/fontTable.xml`, in document order.
     embedded: Vec<EmbeddedFontRef>,
 }
@@ -1011,16 +1049,20 @@ impl SuffixCharset {
     }
 }
 
-/// The complex script that a font table entry names: by its character set (`w:charset`,
-/// ECMA-376 Part 1, 17.8.3.2), or else by a code page of its font signature (`w:csb0` of
-/// `w:sig`, 17.8.3.16, whose bits are those of `ulCodePageRange1` in the OpenType `OS/2`
-/// table).
+/// The complex or script-specific charset that a font table entry names: by its character set
+/// (`w:charset`, ECMA-376 Part 1, 17.8.3.2), or else by a code page of its font signature
+/// (`w:csb0` of `w:sig`, 17.8.3.16, whose bits are those of `ulCodePageRange1` in the OpenType
+/// `OS/2` table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryScript {
     /// Arabic: the character set `B2`, or the code page 1256.
     Arabic,
     /// Hebrew: the character set `B1`, or the code page 1255.
     Hebrew,
+    /// Thai: the character set `DE`, or the code page 874 (Latin fallback only).
+    Thai,
+    /// Vietnamese: the character set `A3` (Latin fallback only).
+    Vietnamese,
 }
 
 impl EntryScript {
@@ -1044,6 +1086,37 @@ impl EntryScript {
         } else {
             None
         }
+    }
+
+    /// The script that governs Latin fallback for a missing font on Windows: explicit
+    /// Arabic/Hebrew/Thai/Vietnamese `w:charset` (`B2`/`B1`/`DE`/`A3`), or `w:csb0`
+    /// Hebrew/Arabic/Thai when the signature does not declare all four pan-European Windows
+    /// code pages (`1250`, `1251`, `1253`, `1254`, bits `1..HEBREW_CODE_PAGE_BIT`).
+    fn of_latin(charset: Option<&str>, code_pages: Option<&str>) -> Option<Self> {
+        use crate::params::{ARABIC_CHARSET, HEBREW_CHARSET, HEBREW_CODE_PAGE_BIT};
+        let code = charset.and_then(numbers::hex);
+        if code == Some(ARABIC_CHARSET) {
+            return Some(Self::Arabic);
+        }
+        if code == Some(HEBREW_CHARSET) {
+            return Some(Self::Hebrew);
+        }
+        if code.is_some() && code == numbers::hex("DE") {
+            return Some(Self::Thai);
+        }
+        if code.is_some() && code == numbers::hex("A3") {
+            return Some(Self::Vietnamese);
+        }
+        let pages = code_pages.and_then(numbers::hex)?;
+        let pan_european = (1_i64 << HEBREW_CODE_PAGE_BIT) - 2;
+        if pages & pan_european == pan_european {
+            return None;
+        }
+        Self::of(charset, code_pages).or_else(|| {
+            numbers::hex("00010000")
+                .filter(|&thai| pages & thai != 0)
+                .map(|_| Self::Thai)
+        })
     }
 }
 
@@ -1081,12 +1154,13 @@ impl FontTable {
                 continue;
             };
             let name = FamilyName::new(name);
-            if !seen.insert(name.clone()) {
-                continue;
-            }
             let charset = doc
                 .child(node, W, "charset")
                 .and_then(|set| doc.attribute(set, Some(W), "val"));
+            table.record_symbol_charset(doc, node, &name, charset);
+            if !seen.insert(name.clone()) {
+                continue;
+            }
             if let Some(set) = charset.and_then(EntryCharset::of) {
                 table.charsets.insert(name.clone(), set);
             }
@@ -1095,6 +1169,9 @@ impl FontTable {
                 .and_then(|sig| doc.attribute(sig, Some(W), "csb0"));
             if let Some(script) = EntryScript::of(charset, code_pages) {
                 table.scripts.insert(name.clone(), script);
+            }
+            if let Some(script) = EntryScript::of_latin(charset, code_pages) {
+                table.latin_scripts.insert(name.clone(), script);
             }
             let class = doc
                 .child(node, W, "family")
@@ -1118,6 +1195,36 @@ impl FontTable {
     /// Embedded font face references declared in `word/fontTable.xml`.
     pub(crate) fn embedded_refs(&self) -> &[EmbeddedFontRef] {
         &self.embedded
+    }
+
+    /// Updates `self.symbol_charsets` from a font entry's `w:charset` and `w:panose1` elements.
+    fn record_symbol_charset(
+        &mut self,
+        doc: &Document,
+        node: NodeId,
+        name: &FamilyName,
+        charset: Option<&str>,
+    ) {
+        let Some(code) = charset.and_then(numbers::hex) else {
+            return;
+        };
+        let panose_type = doc
+            .child(node, W, "panose1")
+            .and_then(|pan| doc.attribute(pan, Some(W), "val"))
+            .and_then(|val| val.get(..2));
+        match (code, panose_type) {
+            (0x02, None | Some("00")) => {
+                self.symbol_charsets
+                    .insert(name.clone(), SymbolCharset::Any);
+            }
+            (0x02, Some("05")) => {
+                self.symbol_charsets
+                    .insert(name.clone(), SymbolCharset::Pictorial);
+            }
+            _ => {
+                self.symbol_charsets.remove(name);
+            }
+        }
     }
 }
 
@@ -1181,6 +1288,12 @@ impl FontTable {
         self.scripts.get(name).copied()
     }
 
+    /// The complex script that governs Latin fallback for a missing font on Windows.
+    #[must_use]
+    pub(crate) fn latin_complex_script(&self, name: &FamilyName) -> Option<EntryScript> {
+        self.latin_scripts.get(name).copied()
+    }
+
     /// What the font table's entry for a font says of its font class.
     #[must_use]
     pub fn entry(&self, name: &FamilyName) -> FontEntry {
@@ -1189,6 +1302,13 @@ impl FontTable {
             Some(None) => FontEntry::NoClass,
             Some(Some(class)) => FontEntry::Class(*class),
         }
+    }
+
+    /// The symbol-charset classification of `name` when its last `w:charset` entry declares
+    /// `02` (`SYMBOL_CHARSET`) without a non-pictorial Latin PANOSE family type.
+    #[must_use]
+    pub(crate) fn symbol_charset(&self, name: &FamilyName) -> Option<SymbolCharset> {
+        self.symbol_charsets.get(name).copied()
     }
 }
 
@@ -1200,6 +1320,8 @@ pub struct Settings {
     /// What the rules that depend on the compatibility mode do in this document, from the
     /// `compatibilityMode` compatibility setting.
     pub mode_rules: ModeRules,
+    /// Whether `overrideTableStyleFontSizeAndJustification` is turned on in `w:compat`.
+    pub(crate) table_style_override: TableStyleOverride,
     /// Whether even pages have their own headers and footers (`w:evenAndOddHeaders`).
     pub even_and_odd_headers: bool,
     /// How footnotes and endnotes are numbered and where they stand (`w:footnotePr`,
@@ -1214,6 +1336,8 @@ pub struct Settings {
     pub side_margins: SideMargins,
     /// Which separator stands above the footnotes of a page.
     pub footnote_separators: NoteSeparators,
+    /// Special endnote IDs listed under `<w:settings><w:endnotePr><w:endnote w:id="..."/>`.
+    pub(crate) listed_endnotes: ListedEndnotes,
     /// The script of the document's East Asian language (`w:themeFontLang w:eastAsia`), for
     /// text whose run properties name none.
     pub east_asian_script: Option<EastAsianScript>,
@@ -1253,6 +1377,79 @@ pub struct Settings {
     /// Whether `w:compat/w:spaceForUL` is set, which shifts the alignment box of exact lines
     /// under `w:textAlignment`.
     pub(crate) space_for_ul: SpaceForUl,
+    /// Whether `w:compat/w:splitPgBreakAndParaMark` is set, which keeps the trailing paragraph
+    /// mark on its own line at the top of the next page below `SPLIT_MARK_IGNORED_MODE`.
+    pub(crate) split_page_break_mark: SplitPageBreakMark,
+    /// Whether `w:compat/w:useAltKinsokuLineBreakRules` is set (ECMA-376 Part 1, 17.15.3.57),
+    /// which disables hanging punctuation (`w:overflowPunct`).
+    pub(crate) alt_kinsoku: AltKinsoku,
+    /// Whether `w:compat/w:shapeLayoutLikeWW8` is set (ECMA-376 Part 4, 2.15.3.41), which
+    /// emulates Word 97 floating shape wrapping in compatibility modes below 15.
+    pub(crate) shape_layout_like_ww8: ShapeLayoutLikeWw8,
+}
+
+/// Whether `w:compat/w:shapeLayoutLikeWW8` is set in `word/settings.xml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ShapeLayoutLikeWw8 {
+    /// Option absent or off.
+    #[default]
+    Off,
+    /// Option set.
+    On,
+}
+
+impl ShapeLayoutLikeWw8 {
+    /// Reads `w:compat/w:shapeLayoutLikeWW8`.
+    fn read(doc: &Document, compat: Option<NodeId>) -> Self {
+        if compat
+            .and_then(|c| doc.child(c, W, "shapeLayoutLikeWW8"))
+            .is_some_and(|n| on_off::off_only_for_0_or_false(doc, n))
+        {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
+}
+
+/// Whether `w:compat/w:useAltKinsokuLineBreakRules` is set in `word/settings.xml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AltKinsoku {
+    /// Standard kinsoku rules (option absent or off).
+    #[default]
+    Standard,
+    /// Alternate kinsoku rules (option set; disables hanging punctuation).
+    Alternate,
+}
+
+impl AltKinsoku {
+    const fn of(alternate: bool) -> Self {
+        if alternate {
+            Self::Alternate
+        } else {
+            Self::Standard
+        }
+    }
+}
+
+/// Whether `w:compat/w:splitPgBreakAndParaMark` is set in `word/settings.xml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SplitPageBreakMark {
+    /// Option absent or off.
+    #[default]
+    Off,
+    /// Option set.
+    On,
+}
+
+impl Settings {
+    /// Whether a paragraph ending with a page break keeps an empty trailing line for its mark
+    /// at the top of the next page (`w:splitPgBreakAndParaMark` below `SPLIT_MARK_IGNORED_MODE`).
+    #[must_use]
+    pub(crate) fn keeps_split_page_break_mark(&self) -> bool {
+        self.split_page_break_mark == SplitPageBreakMark::On
+            && self.mode_rules.splits_page_break_mark()
+    }
 }
 
 /// Whether `w:compat/w:spaceForUL` is set in `word/settings.xml`.
@@ -1294,6 +1491,34 @@ pub enum Capitals {
     Kept,
 }
 
+/// Special endnote IDs listed under `<w:settings><w:endnotePr><w:endnote w:id="..."/>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ListedEndnotes {
+    ids: [Option<crate::body::NoteId>; 4],
+}
+
+impl ListedEndnotes {
+    fn read(reader: &mut PartReader, root: NodeId) -> Self {
+        let doc = reader.doc;
+        let mut ids = [None; 4];
+        let Some(pr) = doc.child(root, W, "endnotePr") else {
+            return Self { ids };
+        };
+        for (slot, id) in ids.iter_mut().zip(
+            doc.child_elements(pr)
+                .filter(|node| doc.is(*node, W, "endnote"))
+                .filter_map(|node| crate::body::NoteId::read(reader, node)),
+        ) {
+            *slot = Some(id);
+        }
+        Self { ids }
+    }
+
+    pub(crate) fn contains(self, id: crate::body::NoteId) -> bool {
+        self.ids.contains(&Some(id))
+    }
+}
+
 /// Which separator stands above the footnotes of a page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NoteSeparators {
@@ -1325,6 +1550,18 @@ pub enum TemplateStyles {
     /// `w:linkStyles` is on and the settings name no attached template, so the template is
     /// the application's own.
     Linked,
+}
+
+impl TemplateStyles {
+    fn read(doc: &Document, root: NodeId) -> Self {
+        if on_off::child_off_only_for_0_or_false(doc, root, "linkStyles")
+            && doc.child(root, W, "attachedTemplate").is_none()
+        {
+            Self::Linked
+        } else {
+            Self::Kept
+        }
+    }
 }
 
 /// Whether the lines of table cells follow the section's line grid.
@@ -1515,12 +1752,14 @@ impl Default for Settings {
                 params::DEFAULT_TAB_DISTANCE * Length::UNITS_PER_TWIP,
             ),
             mode_rules: ModeRules::default(),
+            table_style_override: TableStyleOverride::Off,
             even_and_odd_headers: false,
             notes: ByNoteKind::DEFAULT,
             indent_is_numbering_tab_stop: true,
             gutter_at_top: false,
             side_margins: SideMargins::Section,
             footnote_separators: NoteSeparators::Own,
+            listed_endnotes: ListedEndnotes::default(),
             east_asian_script: None,
             bidi_theme_script: None,
             open_type_figures: OpenTypeFigures::Off,
@@ -1538,6 +1777,9 @@ impl Default for Settings {
             page_color: None,
             small_frac: crate::props::SmallFractions::Off,
             space_for_ul: SpaceForUl::Off,
+            split_page_break_mark: SplitPageBreakMark::Off,
+            alt_kinsoku: AltKinsoku::Standard,
+            shape_layout_like_ww8: ShapeLayoutLikeWw8::Off,
         }
     }
 }
@@ -1578,6 +1820,31 @@ fn auto_hyphenation(reader: &mut PartReader, root: NodeId) -> Option<AutoHyphena
     })
 }
 
+/// Whether `overrideTableStyleFontSizeAndJustification` is enabled in `word/settings.xml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TableStyleOverride {
+    /// Setting absent or turned off.
+    #[default]
+    Off,
+    /// Setting enabled (`w:val="1"`).
+    On,
+}
+
+/// Finds a `<w:compatSetting w:name="name">` inside `w:compat` or directly under `root`.
+fn find_compat_setting(
+    doc: &f_office_xml::Document,
+    compat: Option<NodeId>,
+    root: NodeId,
+    name: &str,
+) -> Option<NodeId> {
+    compat
+        .into_iter()
+        .flat_map(|c| doc.child_elements(c))
+        .chain(doc.child_elements(root))
+        .filter(|node| doc.is(*node, W, "compatSetting"))
+        .find(|node| doc.attribute(*node, Some(W), "name") == Some(name))
+}
+
 impl Settings {
     /// Reads `word/settings.xml`.
     pub(crate) fn read(reader: &mut PartReader, root: NodeId) -> Self {
@@ -1599,21 +1866,18 @@ impl Settings {
         let use_fe_layout = compat_on("useFELayout");
         let indent_is_numbering_tab_stop = !compat_on("doNotUseIndentAsNumberingTabStop");
         // Word also reads the mode outside `w:compat`.
-        let compat_setting = |name: &str| {
-            compat
-                .into_iter()
-                .flat_map(|compat| doc.child_elements(compat))
-                .chain(doc.child_elements(root))
-                .filter(|node| doc.is(*node, W, "compatSetting"))
-                .find(|node| doc.attribute(*node, Some(W), "name") == Some(name))
-        };
+        let compat_flag = |name: &str| read_compat_flag(doc, compat, root, name);
         let compatibility_mode = CompatibilityMode::read(
-            compat_setting("compatibilityMode")
+            find_compat_setting(doc, compat, root, "compatibilityMode")
                 .and_then(|node| reader.number(node, "val", numbers::ANY)),
         );
-        let open_type_setting = compat_setting("enableOpenTypeFeatures")
-            .and_then(|node| doc.attribute(node, Some(W), "val"))
-            .and_then(on_off::read);
+        let open_type_setting = compat_flag("enableOpenTypeFeatures");
+        let table_style_override =
+            if compat_flag("overrideTableStyleFontSizeAndJustification") == Some(true) {
+                TableStyleOverride::On
+            } else {
+                TableStyleOverride::Off
+            };
         let mode_rules = ModeRules::of(compatibility_mode)
             .with_open_type_features(open_type_setting == Some(true));
         let open_type_figures = OpenTypeFigures::read(mode_rules, open_type_setting);
@@ -1632,19 +1896,15 @@ impl Settings {
         Self {
             default_tab_stop,
             mode_rules,
+            table_style_override,
             even_and_odd_headers,
             notes,
             indent_is_numbering_tab_stop,
             gutter_at_top: on_off::child_off_only_for_0_or_false(doc, root, "gutterAtTop"),
             side_margins: SideMargins::read(doc, root),
             footnote_separators: NoteSeparators::read(doc, root),
-            template_styles: if on_off::child_off_only_for_0_or_false(doc, root, "linkStyles")
-                && doc.child(root, W, "attachedTemplate").is_none()
-            {
-                TemplateStyles::Linked
-            } else {
-                TemplateStyles::Kept
-            },
+            listed_endnotes: ListedEndnotes::read(reader, root),
+            template_styles: TemplateStyles::read(doc, root),
             east_asian_script: theme_lang("eastAsia").and_then(EastAsianScript::of),
             bidi_theme_script: theme_lang("bidi").and_then(ThemeBidiScript::of),
             open_type_figures,
@@ -1683,8 +1943,26 @@ impl Settings {
             page_color: None,
             small_frac: small_fractions(doc, root),
             space_for_ul: SpaceForUl::of(compat_on("spaceForUL")),
+            split_page_break_mark: if compat_on("splitPgBreakAndParaMark") {
+                SplitPageBreakMark::On
+            } else {
+                SplitPageBreakMark::Off
+            },
+            alt_kinsoku: AltKinsoku::of(compat_on("useAltKinsokuLineBreakRules")),
+            shape_layout_like_ww8: ShapeLayoutLikeWw8::read(doc, compat),
         }
     }
+}
+
+fn read_compat_flag(
+    doc: &Document,
+    compat: Option<NodeId>,
+    root: NodeId,
+    name: &str,
+) -> Option<bool> {
+    find_compat_setting(doc, compat, root, name)
+        .and_then(|node| doc.attribute(node, Some(W), "val"))
+        .and_then(on_off::read)
 }
 
 fn small_fractions(doc: &Document, root: NodeId) -> crate::props::SmallFractions {
@@ -2119,6 +2397,31 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_cell_margins_of_a_table_style_and_its_regions() {
+        let doc = parse(&format!(
+            r#"<w:styles xmlns:w="{W}">
+              <w:style w:type="table" w:styleId="Base">
+                <w:tcPr><w:tcMar><w:top w:w="200" w:type="dxa"/><w:bottom w:w="160" w:type="dxa"/></w:tcMar></w:tcPr>
+                <w:tblStylePr w:type="firstRow"><w:tcPr><w:tcMar><w:top w:w="300" w:type="dxa"/><w:left w:w="240" w:type="dxa"/></w:tcMar></w:tcPr></w:tblStylePr>
+              </w:style>
+              <w:style w:type="table" w:styleId="Child">
+                <w:basedOn w:val="Base"/>
+                <w:tcPr><w:tcMar><w:top w:w="100" w:type="dxa"/></w:tcMar></w:tcPr>
+              </w:style>
+            </w:styles>"#
+        ));
+        let styles = Styles::read(&mut PartReader::new(&doc), doc.root().unwrap());
+        let child = styles.table(Some("Child"));
+        assert_eq!(child.cell_margins.top, Length::from_twips(100));
+        assert_eq!(child.cell_margins.bottom, Length::from_twips(160));
+        assert_eq!(child.cell_margins.left, None);
+        let first = child.region(Region::FirstRow).unwrap();
+        assert_eq!(first.margins.top, Length::from_twips(300));
+        assert_eq!(first.margins.left, Length::from_twips(240));
+        assert_eq!(first.margins.bottom, None);
+    }
+
+    #[test]
     fn reads_the_cell_shading_of_a_table_style_and_its_regions() {
         let doc = parse(&TABLE_STYLES.replace(
             r#"<w:tblStylePr w:type="lastRow">"#,
@@ -2289,6 +2592,38 @@ mod tests {
         let other = FamilyName::new("Other");
         assert_eq!(table.alternate(&other), None);
         assert_eq!(table.east_asian_charset(&other), None);
+    }
+
+    #[test]
+    fn tracks_symbol_charset_from_the_last_font_table_entry() {
+        use super::SymbolCharset;
+        let doc = parse(&format!(
+            concat!(
+                r#"<w:fonts xmlns:w="{W}">"#,
+                r#"<w:font w:name="OpenSymbol"><w:altName w:val="Arial Unicode MS"/><w:charset w:val="01"/></w:font>"#,
+                r#"<w:font w:name="OpenSymbol"><w:altName w:val="Arial Unicode MS"/><w:charset w:val="02"/></w:font>"#,
+                r#"<w:font w:name="Cleared"><w:charset w:val="02"/></w:font>"#,
+                r#"<w:font w:name="Cleared"><w:charset w:val="01"/></w:font>"#,
+                r#"<w:font w:name="AnsiCleared"><w:charset w:val="02"/></w:font>"#,
+                r#"<w:font w:name="AnsiCleared"><w:charset w:val="00"/></w:font>"#,
+                r#"<w:font w:name="Pictorial"><w:panose1 w:val="05000000000000000000"/><w:charset w:val="02"/></w:font>"#,
+                r#"<w:font w:name="LatinPanose"><w:panose1 w:val="020F0502020204030204"/><w:charset w:val="02"/></w:font>"#,
+                r#"</w:fonts>"#,
+            ),
+            W = W
+        ));
+        let table = super::FontTable::read(&doc, doc.root().unwrap());
+        assert_eq!(
+            table.symbol_charset(&FamilyName::new("OpenSymbol")),
+            Some(SymbolCharset::Any)
+        );
+        assert_eq!(table.symbol_charset(&FamilyName::new("Cleared")), None);
+        assert_eq!(table.symbol_charset(&FamilyName::new("AnsiCleared")), None);
+        assert_eq!(
+            table.symbol_charset(&FamilyName::new("Pictorial")),
+            Some(SymbolCharset::Pictorial)
+        );
+        assert_eq!(table.symbol_charset(&FamilyName::new("LatinPanose")), None);
     }
 
     #[test]
@@ -2715,6 +3050,44 @@ mod tests {
                 styles.character("CChild").size,
             ),
             (false, false, Length::from_twips(720), Some(36))
+        );
+    }
+
+    #[test]
+    fn reads_use_alt_kinsoku_line_break_rules_compat_flag() {
+        let read = |compat: &str| {
+            let doc = parse(&format!(
+                r#"<w:settings xmlns:w="{W}"><w:compat>{compat}</w:compat></w:settings>"#
+            ));
+            Settings::read(&mut PartReader::new(&doc), doc.root().unwrap()).alt_kinsoku
+        };
+        assert_eq!(read(""), super::AltKinsoku::Standard);
+        assert_eq!(
+            read(r#"<w:useAltKinsokuLineBreakRules w:val="0"/>"#),
+            super::AltKinsoku::Standard
+        );
+        assert_eq!(
+            read("<w:useAltKinsokuLineBreakRules/>"),
+            super::AltKinsoku::Alternate
+        );
+    }
+
+    #[test]
+    fn reads_shape_layout_like_ww8_compat_flag() {
+        let read = |compat: &str| {
+            let doc = parse(&format!(
+                r#"<w:settings xmlns:w="{W}"><w:compat>{compat}</w:compat></w:settings>"#
+            ));
+            Settings::read(&mut PartReader::new(&doc), doc.root().unwrap()).shape_layout_like_ww8
+        };
+        assert_eq!(read(""), super::ShapeLayoutLikeWw8::Off);
+        assert_eq!(
+            read(r#"<w:shapeLayoutLikeWW8 w:val="0"/>"#),
+            super::ShapeLayoutLikeWw8::Off
+        );
+        assert_eq!(
+            read("<w:shapeLayoutLikeWW8/>"),
+            super::ShapeLayoutLikeWw8::On
         );
     }
 }

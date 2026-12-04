@@ -3,20 +3,24 @@
 //! region** and **Region image**).
 
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use f_office::{Document, FontDatabase, Page, Warned, Warning, Warnings};
 use f_office_raster::Pixmap;
-use serde_json::json;
+use serde::Serialize;
 
-use crate::Environment;
-use crate::args::{Cli, DiffArgs};
-use crate::configuration::{self, Layered};
+use crate::Done;
+use crate::args::{DiffArgs, PageRange};
+use crate::configuration::Layered;
+use crate::context::Context;
 use crate::document;
 use crate::failure::{ErrorKind, Failure};
 use crate::files::{Written, png, stem, write_all};
-use crate::output::{Format, Out, escaped, shell_word};
-use crate::pages::{PageChanges, page_span, pages_word};
+use crate::limits::{MAX_DPI, check_dpi};
+use crate::next::Next;
+use crate::output::{Format, Notes, Out, escaped, stop_if_cancelled};
+use crate::pages::{PageChanges, page_span};
 
 mod regions;
 
@@ -27,26 +31,104 @@ use regions::{PixelBox, changed_regions, region_image};
 pub const PAGES_DIFFER: u8 = 1;
 
 /// How many times the resolution of the comparison the region images are drawn at.
-const IMAGE_SCALE: u32 = 2;
+pub(crate) const IMAGE_SCALE: u32 = 2;
+
+/// The most region images that one call writes as files when it names no number.
+pub(crate) const DEFAULT_MAX_REGIONS: usize = 20;
 
 /// Points in an inch, for the boxes of the regions.
 const POINTS_PER_INCH: f64 = 72.0;
 
-/// A changed region: its page and its number on the page, each from 1, its box in pixels at the
-/// resolution of the comparison, and its image file, when the run drew one.
-struct Region {
-    page: usize,
-    number: usize,
-    area: PixelBox,
-    image: Option<PathBuf>,
+/// What `diff` is asked for.
+#[derive(Debug)]
+pub(crate) struct DiffRequest {
+    /// The DOCX file before.
+    pub(crate) before: PathBuf,
+    /// The DOCX file after.
+    pub(crate) after: PathBuf,
+    /// The pages to compare, by their numbers in both files, or every page.
+    pub(crate) pages: Option<PageRange>,
+    /// The resolution of the comparison, in pixels per inch; the region images have twice it.
+    pub(crate) dpi: NonZeroU32,
+    /// The most region images of the call.
+    pub(crate) max_regions: usize,
+    /// The folder of the region images, or none to give them in the result.
+    pub(crate) outdir: Option<PathBuf>,
+    /// Whether to write over region images that exist.
+    pub(crate) overwrite: bool,
 }
 
-/// What the comparison of the changed pages found: the regions, the region images to write and
-/// the warnings of the drawn pages.
+/// The reply of `diff`.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub(crate) struct DiffReply {
+    /// The DOCX file before.
+    pub(crate) before: PathBuf,
+    /// The DOCX file after.
+    pub(crate) after: PathBuf,
+    /// The page count of the file before.
+    pub(crate) pages_before: usize,
+    /// The page count of the file after.
+    pub(crate) pages_after: usize,
+    /// The pages, from 1, that both files have and whose display lists differ.
+    pub(crate) changed: Vec<usize>,
+    /// The pages, from 1, of the file after past the last page of the file before.
+    pub(crate) added: Vec<usize>,
+    /// The pages, from 1, of the file before past the last page of the file after.
+    pub(crate) removed: Vec<usize>,
+    /// The changed regions of the changed pages.
+    pub(crate) regions: Vec<Region>,
+    /// The regions that got no image because of `max_regions`.
+    pub(crate) regions_without_image: usize,
+    /// The most region images of the call.
+    #[serde(skip)]
+    pub(crate) max_regions: usize,
+}
+
+/// A changed region (**Changed region**).
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub(crate) struct Region {
+    /// The page, from 1.
+    pub(crate) page: usize,
+    /// The region's number on the page, from 1.
+    #[serde(rename = "region")]
+    pub(crate) number: usize,
+    /// Its box in points from the page's top left corner, to a tenth of a point: left, top,
+    /// right, bottom.
+    #[serde(rename = "box")]
+    pub(crate) points: [f64; 4],
+    /// Its image file, when the call wrote one.
+    pub(crate) image: Option<PathBuf>,
+    /// Whether the call drew an image of it.
+    #[serde(skip)]
+    pub(crate) drawn: bool,
+}
+
+/// A drawn region image (**Region image**): its page and region, and its PNG file.
+pub(crate) struct RegionImage {
+    /// The page, from 1.
+    pub(crate) page: usize,
+    /// The region's number on the page, from 1.
+    pub(crate) region: usize,
+    /// The PNG file.
+    pub(crate) png: Vec<u8>,
+}
+
+/// What `diff` gives: the reply, the region images and the next step.
+pub(crate) struct Diffed {
+    /// The reply and the next step.
+    pub(crate) done: Done<DiffReply>,
+    /// The drawn region images, in the order of the regions, when the call wrote no files.
+    pub(crate) images: Vec<RegionImage>,
+}
+
+/// What the comparison of the changed pages found: the regions, the region images and the
+/// warnings of the drawn pages.
 #[derive(Default)]
 struct Found {
     regions: Vec<Region>,
-    files: Vec<Written>,
+    images: Vec<RegionImage>,
     drawing: f_office_raster::Warnings,
 }
 
@@ -54,43 +136,110 @@ struct Found {
 ///
 /// # Errors
 ///
-/// When a file cannot be read or does not open, the fonts do not load, `--pages` lies past the
-/// last page of both files, a page cannot be drawn, or a region image exists without `--force`
-/// or cannot be written.
-pub(crate) fn run(
-    cli: &Cli,
-    args: &DiffArgs,
-    environment: &Environment,
-    out: &mut Out<'_>,
-) -> Result<bool, Failure> {
-    let layered = configuration::read(cli)?;
-    let fonts = document::load_fonts(cli, environment, out)?;
-    let before = open(&args.before, &fonts, &layered)?;
-    let after = open(&args.after, &fonts, &layered)?;
-    out.warnings(&both_warnings(&before.warnings, &after.warnings));
+/// When [`execute`] fails.
+pub(crate) fn run(args: &DiffArgs, context: &Context, out: &mut Out<'_>) -> Result<bool, Failure> {
+    let request = DiffRequest {
+        before: args.before.clone(),
+        after: args.after.clone(),
+        pages: args.pages,
+        dpi: args.dpi,
+        max_regions: args.max_regions,
+        outdir: Some(args.outdir.clone()),
+        overwrite: args.overwrite,
+    };
+    let Diffed { done, .. } = execute(&request, context, out)?;
+    let differs = !done.reply.changed.is_empty()
+        || !done.reply.added.is_empty()
+        || !done.reply.removed.is_empty();
+    print(&done.reply, out);
+    if let Some(next) = &done.next {
+        out.next(next.command_line());
+    }
+    Ok(differs)
+}
+
+/// Compares the pages of `request`, with the warnings on `notes`, and writes the region images
+/// into `outdir` when the request names one.
+///
+/// # Errors
+///
+/// When a file cannot be read or does not open, the fonts do not load, `pages` lies past the
+/// last page of both files, a page cannot be drawn, or a region image exists without
+/// `overwrite` or cannot be written.
+pub(crate) fn execute(
+    request: &DiffRequest,
+    context: &Context,
+    notes: &mut dyn Notes,
+) -> Result<Diffed, Failure> {
+    context.check_allowed(&request.before)?;
+    context.check_allowed(&request.after)?;
+    if let Some(outdir) = &request.outdir {
+        context.check_allowed(outdir)?;
+    }
+    check_dpi(request.dpi, MAX_DPI / IMAGE_SCALE)?;
+    let layered = context.layered()?;
+    let fonts = context.fonts(notes)?;
+    let before = open(&request.before, fonts, layered)?;
+    let after = open(&request.after, fonts, layered)?;
+    notes.warnings(&both_warnings(&before.warnings, &after.warnings));
     let (old, new) = (before.value.pages(), after.value.pages());
-    let span = page_span(args.pages, old.len().max(new.len()))?;
+    let span = page_span(request.pages, old.len().max(new.len()))?;
     let changes = PageChanges::between(old, new).within(&span);
     let found = compare(
         &changes,
         (old, new),
         (before.value.fonts(), after.value.fonts()),
-        args,
+        request,
+        notes,
     )?;
-    for (warning, count) in found.drawing.iter() {
-        out.warning(warning.kind(), warning, count);
-    }
-    write_all(&found.files, &args.outdir, args.force)?;
-    report(
-        &Report {
-            args,
-            pages: (old.len(), new.len()),
-            changes: &changes,
-            regions: &found.regions,
+    notes.drawing_warnings(&found.drawing);
+    let next = next(request, &changes, &found.regions);
+    let regions_without_image = found.regions.iter().filter(|region| !region.drawn).count();
+    let mut diffed = Diffed {
+        done: Done {
+            reply: DiffReply {
+                before: request.before.clone(),
+                after: request.after.clone(),
+                pages_before: old.len(),
+                pages_after: new.len(),
+                changed: changes.changed,
+                added: changes.added,
+                removed: changes.removed,
+                regions: found.regions,
+                regions_without_image,
+                max_regions: request.max_regions,
+            },
+            next,
         },
-        out,
-    );
-    Ok(!changes.is_empty())
+        images: found.images,
+    };
+    if let Some(outdir) = &request.outdir {
+        write_images(&mut diffed, outdir, request)?;
+    }
+    Ok(diffed)
+}
+
+/// Writes the region images of `diffed` into `outdir`, all or none, and names each file in its
+/// region.
+fn write_images(diffed: &mut Diffed, outdir: &Path, request: &DiffRequest) -> Result<(), Failure> {
+    let reply = &mut diffed.done.reply;
+    let names = ImageNames {
+        outdir,
+        stem: stem(&request.after),
+        digits: reply.pages_before.max(reply.pages_after).to_string().len(),
+    };
+    let files: Vec<Written> = std::mem::take(&mut diffed.images)
+        .into_iter()
+        .map(|image| Written {
+            path: names.path(image.page, image.region),
+            bytes: image.png,
+        })
+        .collect();
+    write_all(&files, outdir, request.overwrite)?;
+    for region in reply.regions.iter_mut().filter(|region| region.drawn) {
+        region.image = Some(names.path(region.page, region.number));
+    }
+    Ok(())
 }
 
 /// The DOCX file `file` laid out with `fonts` and the configuration `layered`.
@@ -115,31 +264,31 @@ fn both_warnings(before: &Warnings, after: &Warnings) -> Warnings {
 }
 
 /// The changed regions of each changed page of `changes`, of the pages `old` and `new`, with an
-/// image of each of the first `--max-regions` regions.
+/// image of each of the first `max_regions` regions.
 fn compare(
     changes: &PageChanges,
     (old, new): (&[Page], &[Page]),
     fonts: (&FontDatabase, &FontDatabase),
-    args: &DiffArgs,
+    request: &DiffRequest,
+    notes: &mut dyn Notes,
 ) -> Result<Found, Failure> {
     let mut found = Found::default();
+    let mut compared = 0;
     let mut rasterizer = f_office_raster::Rasterizer::new();
-    let names = ImageNames {
-        outdir: &args.outdir,
-        stem: stem(&args.after),
-        digits: old.len().max(new.len()).to_string().len(),
-    };
     for &number in &changes.changed {
         let mut drawer = Drawer {
             fonts,
-            args,
+            request,
             number,
             rasterizer: &mut rasterizer,
         };
         let index = number - 1;
         if let Some(pages) = old.get(index).zip(new.get(index)) {
-            drawer.compare(pages, &names, &mut found)?;
+            stop_if_cancelled(notes)?;
+            drawer.compare(pages, &mut found)?;
         }
+        compared += 1;
+        notes.progress(compared, changes.changed.len());
     }
     Ok(found)
 }
@@ -164,7 +313,7 @@ impl ImageNames<'_> {
 /// Draws the pages of one changed page.
 struct Drawer<'a> {
     fonts: (&'a FontDatabase, &'a FontDatabase),
-    args: &'a DiffArgs,
+    request: &'a DiffRequest,
     /// The page's number, from 1.
     number: usize,
     rasterizer: &'a mut f_office_raster::Rasterizer,
@@ -172,19 +321,15 @@ struct Drawer<'a> {
 
 impl Drawer<'_> {
     /// Adds the changed regions of the page, `old` before and `new` after, to `found`, with the
-    /// image of each while `found` holds fewer than `--max-regions` images.
-    fn compare(
-        &mut self,
-        (old, new): (&Page, &Page),
-        names: &ImageNames<'_>,
-        found: &mut Found,
-    ) -> Result<(), Failure> {
+    /// image of each while `found` holds fewer than `max_regions` images.
+    fn compare(&mut self, (old, new): (&Page, &Page), found: &mut Found) -> Result<(), Failure> {
+        let dpi = self.request.dpi.get();
         let areas = changed_regions(
             &self.draw(old, self.fonts.0, 1, &mut found.drawing)?,
             &self.draw(new, self.fonts.1, 1, &mut found.drawing)?,
-            self.args.dpi.get(),
+            dpi,
         );
-        let room = self.args.max_regions.saturating_sub(found.files.len());
+        let room = self.request.max_regions.saturating_sub(found.images.len());
         let drawn = areas.len().min(room);
         let mut images = if drawn > 0 {
             let first = areas.get(..drawn).unwrap_or_default();
@@ -194,19 +339,19 @@ impl Drawer<'_> {
         }
         .into_iter();
         for (at, area) in areas.into_iter().enumerate() {
-            let image = images.next().map(|bytes| {
-                let path = names.path(self.number, at + 1);
-                found.files.push(Written {
-                    path: path.clone(),
-                    bytes,
+            let drawn = images.next().map(|png| {
+                found.images.push(RegionImage {
+                    page: self.number,
+                    region: at + 1,
+                    png,
                 });
-                path
             });
             found.regions.push(Region {
                 page: self.number,
                 number: at + 1,
-                area,
-                image,
+                points: points(area, dpi),
+                image: None,
+                drawn: drawn.is_some(),
             });
         }
         Ok(())
@@ -220,7 +365,7 @@ impl Drawer<'_> {
         scale: u32,
         warnings: &mut f_office_raster::Warnings,
     ) -> Result<Pixmap, Failure> {
-        let dpi = self.args.dpi.get().saturating_mul(scale);
+        let dpi = self.request.dpi.get().saturating_mul(scale);
         let drawn = self
             .rasterizer
             .render_page(page, fonts, dpi)
@@ -268,52 +413,34 @@ impl Drawer<'_> {
     }
 }
 
-/// What `foffice diff` reports.
-struct Report<'r> {
-    args: &'r DiffArgs,
-    /// The page counts of the files before and after.
-    pages: (usize, usize),
-    /// The pages that differ, within `--pages`.
-    changes: &'r PageChanges,
-    regions: &'r [Region],
+/// The box of `area`, in pixels at `dpi`, in points from the page's top left corner, to a tenth
+/// of a point.
+fn points(area: PixelBox, dpi: u32) -> [f64; 4] {
+    let dpi = f64::from(dpi);
+    let point = |pixels: u32| (f64::from(pixels) * POINTS_PER_INCH / dpi * 10.0).round() / 10.0;
+    [
+        point(area.x0),
+        point(area.y0),
+        point(area.x1),
+        point(area.y1),
+    ]
 }
 
-impl Report<'_> {
+impl DiffReply {
     /// The regions of the page `page`.
     fn regions_of(&self, page: usize) -> impl Iterator<Item = &Region> {
         self.regions
             .iter()
             .filter(move |region| region.page == page)
     }
-
-    /// The number of regions without an image.
-    fn without_image(&self) -> usize {
-        self.regions
-            .iter()
-            .filter(|region| region.image.is_none())
-            .count()
-    }
-
-    /// The box of `region` in points from the page's top left corner, to a tenth of a point.
-    fn points(&self, region: &Region) -> [f64; 4] {
-        let dpi = f64::from(self.args.dpi.get());
-        let point = |pixels: u32| (f64::from(pixels) * POINTS_PER_INCH / dpi * 10.0).round() / 10.0;
-        let area = region.area;
-        [
-            point(area.x0),
-            point(area.y0),
-            point(area.x1),
-            point(area.y1),
-        ]
-    }
 }
 
-/// Writes the report and the next command.
-fn report(report: &Report<'_>, out: &mut Out<'_>) {
+/// Writes the reply in the format of `out`.
+fn print(reply: &DiffReply, out: &mut Out<'_>) {
     match out.format {
-        Format::Json => report_json(report, out),
+        Format::Json => out.reply(reply),
         Format::Quiet => {
-            for path in report
+            for path in reply
                 .regions
                 .iter()
                 .filter_map(|region| region.image.as_ref())
@@ -321,46 +448,18 @@ fn report(report: &Report<'_>, out: &mut Out<'_>) {
                 out.data(path.display());
             }
         }
-        Format::Agent => report_agent(report, out),
-        Format::Human => report_human(report, out),
+        Format::Agent => print_agent(reply, out),
+        Format::Human => print_human(reply, out),
     }
-    next(report, out);
 }
 
-fn report_json(report: &Report<'_>, out: &mut Out<'_>) {
-    let regions: Vec<_> = report
-        .regions
-        .iter()
-        .map(|region| {
-            json!({
-                "page": region.page,
-                "region": region.number,
-                "box": report.points(region),
-                "image": region.image,
-            })
-        })
-        .collect();
-    let changes = report.changes;
-    out.json(&json!({
-        "before": report.args.before,
-        "after": report.args.after,
-        "pages_before": report.pages.0,
-        "pages_after": report.pages.1,
-        "changed": changes.changed,
-        "added": changes.added,
-        "removed": changes.removed,
-        "regions": regions,
-        "regions_without_image": report.without_image(),
-    }));
-}
-
-fn report_agent(report: &Report<'_>, out: &mut Out<'_>) {
+fn print_agent(reply: &DiffReply, out: &mut Out<'_>) {
     out.data("page\tstate\tregion\tx0\ty0\tx1\ty1\timage");
-    for &page in &report.changes.changed {
+    for &page in &reply.changed {
         let mut any = false;
-        for region in report.regions_of(page) {
+        for region in reply.regions_of(page) {
             any = true;
-            let [x0, y0, x1, y1] = report.points(region);
+            let [x0, y0, x1, y1] = region.points;
             let image = region
                 .image
                 .as_deref()
@@ -375,29 +474,26 @@ fn report_agent(report: &Report<'_>, out: &mut Out<'_>) {
             out.data(format_args!("{page}\tchanged\t\t\t\t\t\t"));
         }
     }
-    for (state, pages) in [
-        ("added", &report.changes.added),
-        ("removed", &report.changes.removed),
-    ] {
+    for (state, pages) in [("added", &reply.added), ("removed", &reply.removed)] {
         for page in pages {
             out.data(format_args!("{page}\t{state}\t\t\t\t\t\t"));
         }
     }
 }
 
-fn report_human(report: &Report<'_>, out: &mut Out<'_>) {
-    let (before, after) = report.pages;
+fn print_human(reply: &DiffReply, out: &mut Out<'_>) {
+    let (before, after) = (reply.pages_before, reply.pages_after);
     out.data(format_args!("pages: {before} before, {after} after"));
-    if report.changes.is_empty() {
+    if reply.changed.is_empty() && reply.added.is_empty() && reply.removed.is_empty() {
         out.data("no page differs");
     }
-    for &page in &report.changes.changed {
-        let count = report.regions_of(page).count();
+    for &page in &reply.changed {
+        let count = reply.regions_of(page).count();
         out.data(format_args!("page {page} changed, regions: {count}"));
-        for region in report.regions_of(page) {
-            let [x0, y0, x1, y1] = report.points(region);
+        for region in reply.regions_of(page) {
+            let [x0, y0, x1, y1] = region.points;
             let image = region.image.as_ref().map_or_else(
-                || format!("no image: past --max-regions {}", report.args.max_regions),
+                || format!("no image: past --max-regions {}", reply.max_regions),
                 |path| path.display().to_string(),
             );
             out.data(format_args!(
@@ -406,47 +502,42 @@ fn report_human(report: &Report<'_>, out: &mut Out<'_>) {
             ));
         }
     }
-    for (state, pages) in [
-        ("added", &report.changes.added),
-        ("removed", &report.changes.removed),
-    ] {
+    for (state, pages) in [("added", &reply.added), ("removed", &reply.removed)] {
         for page in pages {
             out.data(format_args!("page {page} {state}"));
         }
     }
 }
 
-/// Writes the next command: the same comparison from the first page with a region without an
-/// image, unless `--max-regions 0` asked for none; else the page images of the changed and added
-/// pages of the file after, or its blocks.
-fn next(report: &Report<'_>, out: &mut Out<'_>) {
-    let args = report.args;
-    let after = shell_word(&args.after);
-    let first_without = report
-        .regions
+/// The next step: the same comparison from the first page with a region without an image,
+/// unless `max_regions` 0 asked for none; else the page images of the changed and added pages of
+/// the file after, or its blocks.
+fn next(request: &DiffRequest, changes: &PageChanges, regions: &[Region]) -> Option<Next> {
+    let after = request.after.clone();
+    let first_without = regions
         .iter()
-        .find(|region| region.image.is_none())
+        .find(|region| !region.drawn)
         .map(|region| region.page)
-        .filter(|_| args.max_regions > 0);
-    match (first_without, report.changes.span()) {
+        .filter(|_| request.max_regions > 0);
+    match (first_without, changes.span()) {
         (Some(first), Some((_, last))) => {
-            let drawn_on_first = report
-                .regions_of(first)
-                .any(|region| region.image.is_some());
-            out.next(format_args!(
-                "foffice diff {} {after} --pages {} --outdir {} --dpi {} --max-regions {}{}",
-                shell_word(&args.before),
-                pages_word(first, last.max(first)),
-                shell_word(&args.outdir),
-                args.dpi,
-                args.max_regions,
-                if drawn_on_first { " --force" } else { "" }
-            ));
+            let drawn_on_first = regions
+                .iter()
+                .any(|region| region.page == first && region.drawn);
+            Some(Next::DiffRegions {
+                before: request.before.clone(),
+                after,
+                pages: PageRange::new(first, last.max(first))?,
+                outdir: request.outdir.clone(),
+                dpi: request.dpi,
+                max_regions: request.max_regions,
+                overwrite: drawn_on_first,
+            })
         }
-        (_, Some((first, last))) => out.next(format_args!(
-            "foffice convert {after} --to png --pages {}",
-            pages_word(first, last)
-        )),
-        (_, None) => out.next(format_args!("foffice read {after}")),
+        (_, Some((first, last))) => Some(Next::PageImages {
+            file: after,
+            pages: PageRange::new(first, last)?,
+        }),
+        (_, None) => Some(Next::Read { file: after }),
     }
 }

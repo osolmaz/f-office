@@ -119,6 +119,22 @@ impl StyledPages {
     }
 }
 
+/// Appends `text` of character style `style` to `runs`, joining it onto the previous stretch
+/// when `previous` carried the same style.
+fn push_styled_run(
+    runs: &mut Vec<(String, String)>,
+    previous: Option<&str>,
+    style: &str,
+    text: &str,
+) {
+    match runs.last_mut() {
+        Some((last, joined)) if last == style && previous == Some(style) => {
+            joined.push_str(text);
+        }
+        _ => runs.push((style.to_owned(), text.to_owned())),
+    }
+}
+
 /// The text of a paragraph and of its runs with a character style, with `field_text` giving
 /// the text of each field that the layout computes, as the paragraph's own lines show it.
 fn styled(paragraph: &Paragraph, field_text: impl Fn(&Content) -> String) -> Styled {
@@ -128,24 +144,31 @@ fn styled(paragraph: &Paragraph, field_text: impl Fn(&Content) -> String) -> Sty
     };
     // The character style of the last run with text. Text of another style, or of none, ends
     // a stretch.
-    let mut previous: Option<&String> = None;
+    let mut previous: Option<&str> = None;
     for run in &paragraph.runs {
         let mut text = String::new();
         for content in &run.content {
             push_text(&mut text, content, &field_text);
         }
         out.text.push_str(&text);
-        if let Some(style) = &run.style {
-            match out.runs.last_mut() {
-                Some((last, joined)) if last == style && previous == Some(style) => {
-                    joined.push_str(&text);
-                }
-                _ => out.runs.push((style.clone(), text.clone())),
-            }
+        if let Some(style) = run.style.as_deref() {
+            push_styled_run(&mut out.runs, previous, style, &text);
         }
         if !text.is_empty() || run.style.is_some() {
-            previous = run.style.as_ref();
+            previous = run.style.as_deref();
         }
+    }
+    // A paragraph mark carrying a character style (`w:pPr/w:rPr/w:rStyle`) behaves as a
+    // trailing line break (`\n`) of that character style on a normal paragraph, or as an empty
+    // section-break character (`""`) when the paragraph carries `<w:sectPr>`, joining a
+    // contiguous trailing run of the same style or forming its own stretch.
+    if let Some(style) = paragraph.props.mark_style.as_deref() {
+        let mark = if paragraph.props.internal.ends_section() {
+            ""
+        } else {
+            "\n"
+        };
+        push_styled_run(&mut out.runs, previous, style, mark);
     }
     out
 }
@@ -622,5 +645,54 @@ mod tests {
         );
         assert_eq!((kept.1, dropped.1), (2, 2));
         assert_eq!(kept.0, dropped.0 + 2);
+    }
+
+    #[test]
+    fn copies_paragraph_mark_character_style_as_line_break_in_styleref() {
+        let style = r#"<w:style w:type="character" w:styleId="CharRef"><w:name w:val="CharRef"/></w:style>"#;
+        let header = r#"<w:p><w:pPr><w:spacing w:before="240" w:after="240"/></w:pPr><w:fldSimple w:instr=" STYLEREF CharRef "><w:r><w:t>Z</w:t></w:r></w:fldSimple><w:r><w:t> AFTER</w:t></w:r></w:p>"#;
+        let lay = |body: &str| {
+            let pass = pass_with(
+                body,
+                (style, None),
+                Some(header),
+                Numbering::default(),
+                on_base_with(Clone::clone),
+            );
+            (
+                crate::layout::testing::find(&pass.list, 'A').2,
+                crate::layout::testing::find(&pass.list, 'F').2,
+            )
+        };
+        // Contiguous mark rStyle appends a soft line break: AFTER sits one line below Alpha.
+        let (a1, f1) = lay(
+            r#"<w:p><w:pPr><w:rPr><w:rStyle w:val="CharRef"/></w:rPr></w:pPr><w:r><w:rPr><w:rStyle w:val="CharRef"/></w:rPr><w:t>Alpha</w:t></w:r></w:p>"#,
+        );
+        // Without mark rStyle, AFTER stays on the same baseline as Alpha.
+        let (a2, f2) = lay(
+            r#"<w:p><w:r><w:rPr><w:rStyle w:val="CharRef"/></w:rPr><w:t>Alpha</w:t></w:r></w:p>"#,
+        );
+        // Non-contiguous mark rStyle (plain trailing run) does not append a break to the first stretch.
+        let (a3, f3) = lay(
+            r#"<w:p><w:pPr><w:rPr><w:rStyle w:val="CharRef"/></w:rPr></w:pPr><w:r><w:rPr><w:rStyle w:val="CharRef"/></w:rPr><w:t>Alpha</w:t></w:r><w:r><w:t> tail</w:t></w:r></w:p>"#,
+        );
+        assert!(f1 > a1);
+        assert_eq!(a2, f2);
+        assert_eq!(a3, f3);
+        // Mark-only paragraph matches STYLEREF with a single line break (ignoring later paragraphs).
+        let mark_only = pass_with(
+            r#"<w:p><w:pPr><w:rPr><w:rStyle w:val="CharRef"/></w:rPr></w:pPr><w:r><w:t>plain</w:t></w:r></w:p><w:p><w:r><w:rPr><w:rStyle w:val="CharRef"/></w:rPr><w:t>Later</w:t></w:r></w:p>"#,
+            (style, None),
+            Some(header),
+            Numbering::default(),
+            on_base_with(Clone::clone),
+        );
+        assert_eq!(crate::layout::testing::find(&mark_only.list, 'F').2, f1);
+        // A paragraph ending with <w:sectPr> ends in a section break rather than a paragraph mark,
+        // so its mark rStyle matches as empty text without adding a line break.
+        let (a4, f4) = lay(
+            r#"<w:p><w:pPr><w:rPr><w:rStyle w:val="CharRef"/></w:rPr><w:sectPr/></w:pPr><w:r><w:rPr><w:rStyle w:val="CharRef"/></w:rPr><w:t>Alpha</w:t></w:r></w:p>"#,
+        );
+        assert_eq!(a4, f4);
     }
 }

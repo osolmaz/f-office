@@ -411,7 +411,7 @@ fn fills_highlights_shaded_paragraphs_and_cells() {
         )
     };
     let body = format!(
-        r#"<w:p>{}</w:p><w:p><w:pPr><w:shd w:val="clear" w:fill="00FF00"/><w:ind w:left="720"/></w:pPr>{}</w:p><w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl><w:sectPr>{SECTION}</w:sectPr>"#,
+        r#"<w:p>{}</w:p><w:p><w:pPr><w:shd w:val="clear" w:fill="00FF00"/><w:ind w:left="720"/></w:pPr>{}</w:p><w:tbl><w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl><w:sectPr>{SECTION}</w:sectPr>"#,
         run(r#"<w:highlight w:val="yellow"/>"#, "Marked"),
         run("", "Shaded"),
         cell("0000FF", "Blue"),

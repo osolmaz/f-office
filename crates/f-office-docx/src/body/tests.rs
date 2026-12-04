@@ -218,7 +218,7 @@ fn reads_the_shown_branch_of_alternate_content_around_runs_blocks_and_cells() {
             r#"<mc:AlternateContent xmlns:mc="{mc}" xmlns:w14="{w14}"><mc:Choice Requires="w14">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"#
         )
     };
-    let run = |text: &str| format!("<w:r><w:t>{text}</w:t></w:r>");
+    let run = |text: &str| format!(r#"<w:r><w:t xml:space="preserve">{text}</w:t></w:r>"#);
     let para = |text: &str| format!("<w:p>{}</w:p>", run(text));
     let cell = |text: &str| format!("<w:tc>{}</w:tc>", para(text));
     let xml = format!(
@@ -1084,6 +1084,66 @@ fn reads_page_borders_without_art_borders() {
     assert_eq!(art.sections.first().borders, None);
 }
 
+/// The top side of the page border of `doc`'s body as `target` reads it, with the target's
+/// border styles.
+fn top_page_side(
+    doc: &Document,
+    target: crate::Target,
+) -> (
+    Option<super::PageSide>,
+    crate::reader::settings::BorderStyles,
+) {
+    let quirks = crate::profile::Profile::of(target).unwrap().quirks();
+    let styles = crate::reader::settings::BorderStyles::of(&quirks);
+    let read = Body::read(
+        &mut PartReader::new(doc).with_border_styles(styles),
+        doc.root().unwrap(),
+        (
+            crate::reader::settings::ReaderSettings::of(&quirks),
+            crate::mode::ModeRules::default(),
+        ),
+    );
+    let top = read
+        .sections
+        .first()
+        .borders
+        .and_then(|borders| borders.sides.top);
+    (top, styles)
+}
+
+#[test]
+fn reads_a_page_border_of_a_picture_style_as_pieces_where_the_target_draws_them() {
+    // `doubleWave` at 1 pt: a target that draws its pieces keeps the side's style, size, space
+    // and color; any other target draws it as a line.
+    let doc = Document::parse(
+        format!(
+            r#"<w:body xmlns:w="{W}"><w:sectPr><w:pgBorders><w:top w:val="doubleWave" w:sz="8" w:space="3" w:color="C00000"/></w:pgBorders></w:sectPr></w:body>"#
+        )
+        .as_bytes(),
+        &Limits::default(),
+    )
+    .unwrap();
+    for target in crate::Target::all() {
+        let (top, styles) = top_page_side(&doc, target);
+        let side = super::PieceSide {
+            style: crate::props::PieceStyle::DoubleWave,
+            size: 8,
+            space: Length::from_points(3).unwrap(),
+            color: crate::props::Color::Rgb([0xC0, 0, 0]),
+        };
+        assert_eq!(
+            top.and_then(super::PageSide::pieces),
+            styles.draws_pieces().then_some(side),
+            "{target:?}"
+        );
+        assert_eq!(
+            top.and_then(super::PageSide::line).is_some(),
+            !styles.draws_pieces(),
+            "{target:?}"
+        );
+    }
+}
+
 #[test]
 fn draws_a_page_border_of_other_lines_as_one_line_and_text_as_no_line() {
     let page = |style: &str| {
@@ -1175,6 +1235,37 @@ fn reads_columns_and_their_areas() {
     assert_eq!(
         own.areas(twips(1_000), twips(8_500), whole_twips),
         [(twips(1_000), twips(2_000)), (twips(3_500), twips(6_000))]
+    );
+}
+
+#[test]
+fn reads_single_unequal_column_width() {
+    let twips = |t: i64| Length::from_units(t * Length::UNITS_PER_TWIP);
+    let area = |cols: &str| {
+        last_section(&format!("<w:sectPr>{cols}</w:sectPr>"))
+            .columns
+            .areas(twips(1_440), twips(9_360), whole_twips)
+    };
+    assert_eq!(
+        area(r#"<w:cols w:equalWidth="0"><w:col w:w="10080"/></w:cols>"#),
+        [(twips(1_440), twips(10_080))]
+    );
+    assert_eq!(
+        area(r#"<w:cols w:equalWidth="0"><w:col w:w="6000"/></w:cols>"#),
+        [(twips(1_440), twips(6_000))]
+    );
+    assert_eq!(
+        area(r#"<w:cols w:equalWidth="0"><w:col w:w="0"/></w:cols>"#),
+        [(twips(1_440), Length::ZERO)]
+    );
+    // Omitted w:w on a single w:col or equalWidth="1" falls back to the text area width.
+    assert_eq!(
+        area(r#"<w:cols w:equalWidth="0"><w:col/></w:cols>"#),
+        [(twips(1_440), twips(9_360))]
+    );
+    assert_eq!(
+        area(r#"<w:cols w:equalWidth="1"><w:col w:w="6000"/></w:cols>"#),
+        [(twips(1_440), twips(9_360))]
     );
 }
 
@@ -1316,7 +1407,7 @@ fn reads_negative_top_and_bottom_margins_as_fixed() {
 
 #[test]
 fn computes_page_fields_and_keeps_other_results() {
-    let xml = r#"<w:p><w:r><w:t>Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>9</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:fldSimple w:instr="NUMPAGES"><w:r><w:t>7</w:t></w:r></w:fldSimple><w:fldSimple w:instr="AUTHOR"><w:r><w:t>Ann</w:t></w:r></w:fldSimple><w:r><w:fldChar w:fldCharType="begin"/><w:instrText>page</w:instrText><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
+    let xml = r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>9</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:fldSimple w:instr="NUMPAGES"><w:r><w:t>7</w:t></w:r></w:fldSimple><w:fldSimple w:instr="AUTHOR"><w:r><w:t>Ann</w:t></w:r></w:fldSimple><w:r><w:fldChar w:fldCharType="begin"/><w:instrText>page</w:instrText><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
     let content = |results| -> Vec<Content> {
         let body = body_with(xml, results);
         first_paragraph(&body.blocks)

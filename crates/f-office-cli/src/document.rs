@@ -5,43 +5,30 @@ use std::path::Path;
 
 use f_office::{Document, FontDatabase, Options, Warned};
 
-use crate::Environment;
-use crate::args::Cli;
-use crate::configuration::{self, Layered};
+use crate::configuration::Layered;
+use crate::context::Context;
 use crate::failure::{ErrorKind, Failure};
-use crate::fonts;
-use crate::output::Out;
+use crate::output::Notes;
 
-/// A document laid out for the target of the command.
-pub(crate) struct Opened {
-    /// The document.
-    pub(crate) document: Document,
-    /// The configuration that laid it out.
-    pub(crate) layered: Layered,
-}
-
-/// Reads `file`, loads the fonts of the command and lays the document out for its target,
-/// with the warnings of the fonts and of the layout on `out`.
+/// Reads `file`, loads the fonts of the context and lays the document out for its target, with
+/// the warnings of the fonts and of the layout on `notes`.
 ///
 /// # Errors
 ///
-/// When the file cannot be read, the fonts do not load, or the document does not open.
+/// When the configuration does not read, the file cannot be read, the fonts do not load, or the
+/// document does not open.
 pub(crate) fn open(
     file: &Path,
-    cli: &Cli,
-    environment: &Environment,
-    out: &mut Out<'_>,
-) -> Result<Opened, Failure> {
-    let layered = configuration::read(cli)?;
+    context: &Context,
+    notes: &mut dyn Notes,
+) -> Result<Document, Failure> {
+    let layered = context.layered()?;
     check_readable(file)?;
-    let fonts = load_fonts(cli, environment, out)?;
-    let opened = lay_out_file(file, &fonts, &layered)
-        .map_err(|error| Failure::of_document(file, &error, &layered))?;
-    out.warnings(&opened.warnings);
-    Ok(Opened {
-        document: opened.value,
-        layered,
-    })
+    let fonts = context.fonts(notes)?;
+    let opened = lay_out_file(file, fonts, layered)
+        .map_err(|error| Failure::of_document(file, &error, layered))?;
+    notes.warnings(&opened.warnings);
+    Ok(opened.value)
 }
 
 /// Checks that `file` exists and can be opened as a readable file, reporting the same
@@ -79,25 +66,6 @@ pub(crate) fn read(file: &Path) -> Result<Vec<u8>, Failure> {
             format!("{} cannot be read: {error}: check the path", file.display()),
         )
     })
-}
-
-/// The fonts of the command: those of `--fonts`, then those of the system unless
-/// `--no-system-fonts`, with the warnings of the font files on `out`.
-///
-/// # Errors
-///
-/// When a font folder cannot be read or no font file is found.
-pub(crate) fn load_fonts(
-    cli: &Cli,
-    environment: &Environment,
-    out: &mut Out<'_>,
-) -> Result<FontDatabase, Failure> {
-    let system: &[_] = if cli.no_system_fonts {
-        &[]
-    } else {
-        &environment.system_fonts
-    };
-    fonts::load(&cli.fonts, system, out)
 }
 
 /// The DOCX file `bytes` laid out with `fonts` and the configuration `layered`, with the

@@ -1,0 +1,494 @@
+//! Tests of the typed payloads, the comment and the picture in line with the text, and of the
+//! operations on whole parts, with the other parts that they change and add.
+
+use f_office_paint::ImageFormat;
+use f_office_units::Length;
+
+use super::super::{
+    Comment, ImageFile, Inline, NewRelationship, Operation, PatchFault, Payload, Position,
+    TextFault, Verb, WholePartFault,
+};
+use super::{
+    File, add_xml, address, at, has_part, p, part_text, path, replace_node, replace_text, texts,
+    with_value,
+};
+
+/// A comment by Ann on the paragraph at `address`, or on its range `text`.
+fn comment(address_text: &str, text: Option<&str>) -> Operation {
+    let mut operation = at(Verb::Add, address(address_text));
+    operation.text = text.map(str::to_owned);
+    operation.payload = Some(Payload::Comment(Comment::new(
+        "Ann".to_owned(),
+        "Check this.".to_owned(),
+    )));
+    operation
+}
+
+/// An inch, in a length.
+fn inches(count: i64) -> Length {
+    Length::from_emus(count * 914_400).unwrap()
+}
+
+/// A PNG file of `width` by `height` inches at its resolution.
+fn png(own: (i64, i64)) -> ImageFile {
+    ImageFile::new(
+        ImageFormat::Png,
+        b"\x89PNG\r\n\x1a\nbytes".to_vec(),
+        (inches(own.0), inches(own.1)),
+    )
+    .unwrap()
+}
+
+/// A picture after the paragraph or the table at `address`, of a PNG file of `own` inches, with
+/// the size `size` of its drawing.
+fn inline(
+    address_text: &str,
+    own: (i64, i64),
+    size: (Option<Length>, Option<Length>),
+) -> Operation {
+    let mut picture = Inline::new(png(own), "A chart".to_owned());
+    (picture.cx, picture.cy) = size;
+    let mut operation = at(Verb::Add, address(address_text));
+    operation.pos = Some(Position::After);
+    operation.payload = Some(Payload::Inline(picture));
+    operation
+}
+
+/// An operation of `verb` on the whole part `part`.
+fn whole(verb: Verb, part: &str, payload: Option<Payload>) -> Operation {
+    let mut operation = Operation::new(verb);
+    operation.part = Some(part.to_owned());
+    operation.payload = payload;
+    operation
+}
+
+/// An add of the part `part` with the content `value` and a relationship `id` from the main
+/// document part.
+fn new_part(part: &str, value: &str, id: &str) -> Operation {
+    let mut operation = whole(Verb::Add, part, Some(Payload::Value(value.to_owned())));
+    operation.rel = Some(NewRelationship::new(
+        "word/document.xml".to_owned(),
+        id.to_owned(),
+    ));
+    operation
+}
+
+/// A table of one row of one cell with `text`, with a grid, and a paragraph after it.
+fn table(text: &str) -> String {
+    format!(
+        r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>{}"#,
+        p(text),
+        p("end")
+    )
+}
+
+#[test]
+fn comments_on_a_paragraph_and_adds_the_comments_part() {
+    let body = r#"<w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:t>Pay now</w:t></w:r></w:p>"#;
+    let file = File::new(body);
+    let (bytes, blocks) = file.edited_file(&[comment("p1", None)]);
+    let main = part_text(&bytes, "word/document.xml");
+    assert!(
+        main.contains(r#"<w:pPr><w:jc w:val="left"/></w:pPr><w:commentRangeStart w:id="0"/><w:r><w:t>Pay now</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r></w:p>"#),
+        "{main}"
+    );
+    let comments = part_text(&bytes, "word/comments.xml");
+    assert!(
+        comments.contains(r#"<w:comment w:id="0" w:author="Ann"><w:p><w:r><w:annotationRef/></w:r><w:r><w:t>Check this.</w:t></w:r></w:p></w:comment>"#),
+        "{comments}"
+    );
+    let relationships = part_text(&bytes, "word/_rels/document.xml.rels");
+    assert!(
+        relationships.contains(r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#),
+        "{relationships}"
+    );
+    let types = part_text(&bytes, "[Content_Types].xml");
+    assert!(
+        types.contains(r#"<Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/></Types>"#),
+        "{types}"
+    );
+    assert_eq!(texts(&blocks), ["Pay now"]);
+}
+
+#[test]
+fn comments_on_the_one_match_of_a_range_and_cuts_its_run() {
+    let file = File::new(&p("Pay in 30 days now"));
+    let (xml, blocks) = file.edited(&[comment("p1", Some("30 days"))]);
+    assert!(
+        xml.contains(r#"<w:r><w:t xml:space="preserve">Pay in </w:t></w:r><w:commentRangeStart w:id="0"/><w:r><w:t>30 days</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r><w:r><w:t xml:space="preserve"> now</w:t></w:r>"#),
+        "{xml}"
+    );
+    assert_eq!(texts(&blocks), ["Pay in 30 days now"]);
+    let runs =
+        "<w:p><w:r><w:t>Pay </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>now</w:t></w:r></w:p>";
+    let (xml, _) = File::new(runs).edited(&[comment("p1", Some("now"))]);
+    assert!(
+        xml.contains(r#"<w:commentRangeStart w:id="0"/><w:r><w:rPr><w:b/></w:rPr><w:t>now</w:t></w:r><w:commentRangeEnd w:id="0"/>"#),
+        "{xml}"
+    );
+    assert_eq!(
+        File::new(&p("one")).fault(&[comment("p1", Some("two"))]),
+        (Some(0), PatchFault::Text(TextFault::NotFound))
+    );
+}
+
+#[test]
+fn adds_a_comment_to_the_comments_part_with_the_next_id_and_its_fields() {
+    let body = format!(
+        r#"<w:p><w:commentRangeStart w:id="7"/><w:r><w:t>x</w:t></w:r><w:commentRangeEnd w:id="7"/></w:p>{}"#,
+        p("y")
+    );
+    let held = r#"<w:comment w:id="3" w:author="Bo"><w:p/></w:comment>"#;
+    let file = File::with(&body, |builder| {
+        builder
+            .relationship("word/document.xml", "c", "comments", "comments.xml")
+            .part("word/comments.xml", crate::testing::word("comments", held))
+    });
+    let mut dated = comment("p1", None);
+    if let Some(Payload::Comment(fields)) = &mut dated.payload {
+        fields.initials = Some("A".to_owned());
+        fields.date = Some("2026-12-04T10:00:00Z".to_owned());
+    }
+    let (bytes, _) = file.edited_file(&[comment("p2", None), dated]);
+    let comments = part_text(&bytes, "word/comments.xml");
+    assert!(
+        comments.contains(r#"<w:comment w:id="8" w:author="Ann">"#)
+            && comments.contains(
+                r#"<w:comment w:id="9" w:author="Ann" w:date="2026-12-04T10:00:00Z" w:initials="A">"#
+            )
+            && comments.ends_with("</w:comment></w:comments>"),
+        "{comments}"
+    );
+    let types = part_text(&bytes, "[Content_Types].xml");
+    assert!(!types.contains("comments"), "{types}");
+}
+
+#[test]
+fn puts_new_properties_before_the_start_of_a_comment_in_either_order() {
+    let file = File::new(&p("text"));
+    let properties = add_xml(
+        address("p1"),
+        Position::Prepend,
+        r#"<w:pPr><w:pStyle w:val="Quote"/></w:pPr>"#,
+    );
+    for operations in [
+        [comment("p1", None), properties.clone()],
+        [properties.clone(), comment("p1", None)],
+    ] {
+        let (xml, blocks) = file.edited(&operations);
+        assert!(
+            xml.contains(
+                r#"<w:p><w:pPr><w:pStyle w:val="Quote"/></w:pPr><w:commentRangeStart w:id="0"/>"#
+            ),
+            "{xml}"
+        );
+        assert_eq!(super::style_at(&blocks, "p1"), Some("Quote"));
+    }
+}
+
+#[test]
+fn refuses_a_comment_without_an_author_or_on_a_table() {
+    let file = File::new(&table("a"));
+    let mut anonymous = comment("p1", None);
+    if let Some(Payload::Comment(fields)) = &mut anonymous.payload {
+        fields.author = " ".to_owned();
+    }
+    assert_eq!(file.fault(&[anonymous]), (Some(0), PatchFault::EmptyAuthor));
+    assert!(matches!(
+        file.fault(&[comment("t1", None)]),
+        (Some(0), PatchFault::WrongKind { .. })
+    ));
+}
+
+/// The file of two paragraphs with a picture after each, the second one inch wide.
+fn two_pictures() -> (Vec<u8>, Vec<crate::TextBlock>) {
+    let file = File::new(&format!("{}{}", p("one"), p("two")));
+    file.edited_file(&[
+        inline("p1", (2, 1), (None, None)),
+        inline("p2", (2, 1), (Some(inches(1)), None)),
+    ])
+}
+
+#[test]
+fn adds_pictures_with_their_sizes_ids_and_relationships() {
+    let (bytes, blocks) = two_pictures();
+    let main = part_text(&bytes, "word/document.xml");
+    assert!(
+        main.contains(r#"<wp:extent cx="1828800" cy="914400"/><wp:docPr id="1" name="Picture 1" descr="A chart"/>"#),
+        "{main}"
+    );
+    assert!(
+        main.contains(r#"<wp:extent cx="914400" cy="457200"/><wp:docPr id="2" name="Picture 2" descr="A chart"/>"#),
+        "{main}"
+    );
+    assert!(main.contains(r#"<a:blip r:embed="rId2"/>"#), "{main}");
+    assert!(main.contains(r#"<a:blip r:embed="rId3"/>"#), "{main}");
+    assert_eq!(texts(&blocks), ["one", "{PICTURE}", "two", "{PICTURE}"]);
+}
+
+#[test]
+fn adds_pictures_with_their_parts_and_one_content_type() {
+    let (bytes, _) = two_pictures();
+    let relationships = part_text(&bytes, "word/_rels/document.xml.rels");
+    assert!(
+        relationships.contains(r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image2.png"/>"#),
+        "{relationships}"
+    );
+    assert!(has_part(&bytes, "word/media/image1.png"));
+    let types = part_text(&bytes, "[Content_Types].xml");
+    assert_eq!(types.matches(r#"Extension="png""#).count(), 1, "{types}");
+}
+
+#[test]
+fn adds_a_picture_inside_a_paragraph_at_its_start_or_its_end() {
+    let file = File::new(&p("text"));
+    let mut first = inline("p1", (1, 1), (None, None));
+    first.pos = Some(Position::Prepend);
+    let mut last = inline("p1", (1, 1), (None, None));
+    last.pos = Some(Position::Append);
+    let (_, blocks) = file.edited(&[first]);
+    assert_eq!(texts(&blocks), ["{PICTURE}text"]);
+    let (_, blocks) = file.edited(&[last]);
+    assert_eq!(texts(&blocks), ["text{PICTURE}"]);
+}
+
+#[test]
+fn makes_a_picture_wider_than_its_column_as_wide_as_the_column() {
+    let section = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#;
+    let file = File::new(&format!("{}{section}", p("one")));
+    let (xml, _) = file.edited(&[inline("p1", (10, 5), (None, None))]);
+    assert!(
+        xml.contains(r#"<wp:extent cx="5943600" cy="2971800"/>"#),
+        "{xml}"
+    );
+    let (xml, _) = file.edited(&[inline("p1", (10, 5), (None, Some(inches(4))))]);
+    assert!(
+        xml.contains(r#"<wp:extent cx="7315200" cy="3657600"/>"#),
+        "{xml}"
+    );
+}
+
+#[test]
+fn refuses_a_picture_without_a_text_that_describes_it_or_at_a_row() {
+    let file = File::new(&table("a"));
+    let mut nameless = inline("p1", (1, 1), (None, None));
+    if let Some(Payload::Inline(picture)) = &mut nameless.payload {
+        picture.descr.clear();
+    }
+    assert_eq!(file.fault(&[nameless]), (Some(0), PatchFault::EmptyDescr));
+    assert!(matches!(
+        file.fault(&[inline("t1/r1", (1, 1), (None, None))]),
+        (Some(0), PatchFault::WrongKind { .. })
+    ));
+    assert_eq!(
+        file.fault(&[inline("p1", (1, 1), (Some(Length::ZERO), None))]),
+        (Some(0), PatchFault::ImageSize)
+    );
+    assert!(
+        ImageFile::new(ImageFormat::Gif, Vec::new(), (inches(1), inches(1))).is_none()
+            && ImageFile::new(ImageFormat::Png, Vec::new(), (Length::ZERO, inches(1))).is_none()
+    );
+}
+
+#[test]
+fn adds_a_header_part_with_its_relationship_and_content_type_and_a_reference_to_it() {
+    let section = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>"#;
+    let file = File::new(&format!("{}{section}", p("one")));
+    let header = crate::testing::word("hdr", &p("Head"));
+    let reference = add_xml(
+        path("w:document/w:body/w:sectPr"),
+        Position::Prepend,
+        r#"<w:headerReference w:type="default" r:id="rId9"/>"#,
+    );
+    let operations = [new_part("word/header1.xml", &header, "rId9"), reference];
+    assert!(file.plan(&operations).unwrap().expected.is_none());
+    let (bytes, blocks) = file.edited_file(&operations);
+    assert_eq!(part_text(&bytes, "word/header1.xml"), header);
+    let relationships = part_text(&bytes, "word/_rels/document.xml.rels");
+    assert!(
+        relationships.contains(r#"<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#),
+        "{relationships}"
+    );
+    let types = part_text(&bytes, "[Content_Types].xml");
+    assert!(
+        types.contains(r#"<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>"#),
+        "{types}"
+    );
+    let main = part_text(&bytes, "word/document.xml");
+    assert!(
+        main.contains(r#"<w:sectPr><w:headerReference w:type="default" r:id="rId9"/><w:pgSz"#),
+        "{main}"
+    );
+    assert_eq!(texts(&blocks), ["one"]);
+}
+
+#[test]
+fn adds_a_binary_part_with_the_default_content_type_of_its_extension() {
+    let file = File::new(&p("one"));
+    let mut picture = whole(
+        Verb::Add,
+        "word/media/logo.png",
+        Some(Payload::File(b"\x89PNG\r\n\x1a\nbytes".to_vec())),
+    );
+    picture.rel = Some(NewRelationship::new(
+        "/word/document.xml".to_owned(),
+        "rIdLogo".to_owned(),
+    ));
+    let (bytes, _) = file.edited_file(&[picture]);
+    assert!(has_part(&bytes, "word/media/logo.png"));
+    let types = part_text(&bytes, "[Content_Types].xml");
+    assert!(
+        types.contains(r#"<Default Extension="png" ContentType="image/png"/>"#),
+        "{types}"
+    );
+    let relationships = part_text(&bytes, "word/_rels/document.xml.rels");
+    assert!(
+        relationships.contains(r#"Id="rIdLogo" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/logo.png""#),
+        "{relationships}"
+    );
+}
+
+#[test]
+fn refuses_a_new_part_that_is_there_or_whose_name_kind_or_relationship_does_not_fit() {
+    let file = File::new(&p("one"));
+    let header = crate::testing::word("hdr", &p("Head"));
+    let mut stranger = new_part("word/header1.xml", &header, "rId9");
+    stranger.rel = Some(NewRelationship::new(
+        "word/missing.xml".to_owned(),
+        "rId9".to_owned(),
+    ));
+    let cases = [
+        (
+            vec![new_part("word/styles.xml", &header, "rId9")],
+            0,
+            WholePartFault::Exists("word/styles.xml".to_owned()),
+        ),
+        (
+            vec![
+                new_part("word/header1.xml", &header, "rId9"),
+                new_part("word/header1.xml", &header, "rId10"),
+            ],
+            1,
+            WholePartFault::Exists("word/header1.xml".to_owned()),
+        ),
+        (
+            vec![new_part("word/../header1.xml", &header, "rId9")],
+            0,
+            WholePartFault::Name("word/../header1.xml".to_owned()),
+        ),
+        (
+            vec![new_part("word/extra.xml", "<extra/>", "rId9")],
+            0,
+            WholePartFault::UnknownKind("word/extra.xml".to_owned()),
+        ),
+        (
+            vec![new_part("word/header1.xml", &header, "styles")],
+            0,
+            WholePartFault::RelationshipIdTaken("styles".to_owned()),
+        ),
+        (
+            vec![stranger],
+            0,
+            WholePartFault::NoRelationshipSource("word/missing.xml".to_owned()),
+        ),
+    ];
+    for (operations, edit, fault) in cases {
+        assert_eq!(
+            file.fault(&operations),
+            (Some(edit), PatchFault::WholePart(fault))
+        );
+    }
+    assert!(matches!(
+        file.fault(&[new_part("word/header1.xml", "<w:hdr", "rId9")]),
+        (
+            Some(0),
+            PatchFault::WholePart(WholePartFault::ValueNotXml(_))
+        )
+    ));
+}
+
+#[test]
+fn replaces_a_whole_part_and_refuses_another_change_of_it() {
+    let file = File::new(&p("one"));
+    let styles = crate::testing::word("styles", crate::testing::PLAIN_STYLES);
+    let replace = whole(
+        Verb::Replace,
+        "word/styles.xml",
+        Some(Payload::Value(styles.clone())),
+    );
+    let (bytes, _) = file.edited_file(std::slice::from_ref(&replace));
+    assert_eq!(part_text(&bytes, "word/styles.xml"), styles);
+    let mut rename = replace_node(
+        path("w:styles/w:style[@w:styleId='Quote']/w:name/@w:val"),
+        Some("Quote"),
+        "Intense Quote",
+    );
+    rename.part = Some("word/styles.xml".to_owned());
+    assert_eq!(
+        file.fault(&[replace.clone(), rename]),
+        (Some(1), PatchFault::Overlap { other: 0 })
+    );
+    assert_eq!(
+        file.fault(&[replace.clone(), replace]),
+        (Some(1), PatchFault::Overlap { other: 0 })
+    );
+    assert_eq!(
+        file.fault(&[whole(
+            Verb::Replace,
+            "word/missing.xml",
+            Some(Payload::Value("<x/>".to_owned()))
+        )]),
+        (
+            Some(0),
+            PatchFault::NoSuchPart("word/missing.xml".to_owned())
+        )
+    );
+    // A replace of the main document part as a whole leaves the blocks unknown, and no range
+    // of its text can change with it.
+    let main = crate::testing::word("document", &format!("<w:body>{}</w:body>", p("new")));
+    let replace_main = whole(
+        Verb::Replace,
+        "word/document.xml",
+        Some(Payload::Value(main)),
+    );
+    assert!(
+        file.plan(std::slice::from_ref(&replace_main))
+            .unwrap()
+            .expected
+            .is_none()
+    );
+    assert_eq!(
+        file.fault(&[replace_main, replace_text("p1", "one", "two")]),
+        (Some(1), PatchFault::Overlap { other: 0 })
+    );
+}
+
+#[test]
+fn removes_a_part_with_its_content_type_and_the_relationships_to_it() {
+    let file = File::new(&p("one"));
+    let (bytes, blocks) = file.edited_file(&[whole(Verb::Remove, "word/styles.xml", None)]);
+    assert!(!has_part(&bytes, "word/styles.xml"));
+    let types = part_text(&bytes, "[Content_Types].xml");
+    assert!(!types.contains("/word/styles.xml"), "{types}");
+    assert!(types.contains("/word/document.xml"), "{types}");
+    let relationships = part_text(&bytes, "word/_rels/document.xml.rels");
+    assert!(!relationships.contains("styles.xml"), "{relationships}");
+    assert_eq!(texts(&blocks), ["one"]);
+    assert_eq!(
+        file.fault(&[whole(Verb::Remove, "word/missing.xml", None)]),
+        (
+            Some(0),
+            PatchFault::NoSuchPart("word/missing.xml".to_owned())
+        )
+    );
+    assert_eq!(
+        file.fault(&[with_value(
+            whole(Verb::Remove, "word/styles.xml", None),
+            "<x/>"
+        )]),
+        (
+            Some(0),
+            PatchFault::Shape(super::super::ShapeFault::ContentOnRemove)
+        )
+    );
+}

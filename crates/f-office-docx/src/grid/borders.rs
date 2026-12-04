@@ -2,14 +2,15 @@
 //! fill land on the device's dots, what room the borders hold in the line boxes next to them,
 //! how a page's borders are drawn, and what room an inline drawing takes on its line.
 
-use f_office_units::Length;
 use f_office_units::scale::LINE;
+use f_office_units::{Edges, Length};
 
-use super::{Device, LineRounding};
+use super::{Device, LineRounding, Rounding, fixed_points};
 use crate::props::{Border, LineSpacing, ParaProps};
 use crate::quirks::{
     BorderSpace, BorderTextEdge, BorderWidthUnit, BottomBorderParts, FillAtLines, InlineRoom,
-    NoneBorders, PageBorderLines, SectionEndBorders, ThreeDBorders, TopBorderPlace,
+    NoneBorders, PageBorderEdges, PageBorderLines, SectionEndBorders, ThreeDBorders,
+    TopBorderPlace,
 };
 
 impl Device {
@@ -24,7 +25,10 @@ impl Device {
     ) -> (Length, Length) {
         // quirk: BorderSpace::Held (src/quirks.rs)
         if self.quirks.border_space == BorderSpace::Held && !in_cell {
-            (top, bottom.map_or(Length::ZERO, |b| b.space + b.width))
+            (
+                top,
+                bottom.map_or(Length::ZERO, |b| b.space + b.total_width()),
+            )
         } else {
             (Length::ZERO, Length::ZERO)
         }
@@ -52,7 +56,7 @@ impl Device {
             return None;
         }
         let room = parts.iter().copied().sum::<Length>() + self.floor(border.space);
-        Some(self.ceil(y + border.width + border.space) - room)
+        Some(self.ceil(y + border.total_width() + border.space) - room)
     }
 
     /// The top of a paragraph's bottom border of `parts` lines and gaps when its lines are
@@ -101,6 +105,60 @@ impl Device {
             && self.quirks.section_end_borders == SectionEndBorders::Dropped
         {
             props.drop_borders();
+        }
+    }
+
+    /// The outer edges of a page border's sides on the device, each side `width` wide in whole
+    /// dots and `space` from `from`: the page's edges when `from_page`, else the margins, each
+    /// edge of `from` given as its distance from the page's left or top edge. Under
+    /// `PageBorderEdges::Nearest` each outer edge goes to its nearest dot, a half up. Under
+    /// `FloorAndFixedPoint`, a space from the page goes to whole dots rounded down, and the right
+    /// and the bottom side lie on the nearest dot of the page's edge less those dots; measured
+    /// from the text, the margin's distance and the space each go to the fixed-point points of
+    /// a line's start, their difference at the top and the left and their sum at the right and
+    /// the bottom go to the nearest dot, a half up, and the side's width lies outside that dot.
+    #[must_use]
+    pub fn page_border_edges(
+        self,
+        (from, from_page): (Edges<Length>, bool),
+        (space, width): (Edges<Length>, Edges<Length>),
+    ) -> Edges<Length> {
+        match self.quirks.page_border_edges {
+            PageBorderEdges::Nearest if from_page => Edges {
+                left: self.snap(from.left + space.left),
+                top: self.snap(from.top + space.top),
+                right: self.snap(from.right - space.right),
+                bottom: self.snap(from.bottom - space.bottom),
+            },
+            PageBorderEdges::Nearest => Edges {
+                left: self.snap(from.left - space.left - width.left),
+                top: self.snap(from.top - space.top - width.top),
+                right: self.snap(from.right + space.right + width.right),
+                bottom: self.snap(from.bottom + space.bottom + width.bottom),
+            },
+            // quirk: PageBorderEdges::FloorAndFixedPoint (src/quirks.rs)
+            PageBorderEdges::FloorAndFixedPoint if from_page => {
+                let down = space.map(|space| self.dots(self.count(space, Rounding::Down)));
+                Edges {
+                    left: self.snap(from.left + down.left),
+                    top: self.snap(from.top + down.top),
+                    right: self.snap(from.right - down.right),
+                    bottom: self.snap(from.bottom - down.bottom),
+                }
+            }
+            PageBorderEdges::FloorAndFixedPoint => {
+                let dot = |edge: Length, space: Length, outward: i64| {
+                    self.dots(
+                        self.fixed_point_dot(fixed_points(edge) + outward * fixed_points(space)),
+                    )
+                };
+                Edges {
+                    left: dot(from.left, space.left, -1) - width.left,
+                    top: dot(from.top, space.top, -1) - width.top,
+                    right: dot(from.right, space.right, 1) + width.right,
+                    bottom: dot(from.bottom, space.bottom, 1) + width.bottom,
+                }
+            }
         }
     }
 

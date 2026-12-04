@@ -1,11 +1,12 @@
 use f_office_paint::{FillRule, Rgb};
 
+use super::PieceKey;
 use super::{
     ART_PICTURES_BYTE_LIMIT, ART_PICTURES_CLIP_DEPTH_LIMIT, ART_PICTURES_COMMAND_LIMIT,
     ART_PICTURES_REACH_LIMIT, ART_PICTURES_SIZE_LIMIT, ArtClip, ArtItem, ArtPictures,
     ArtPicturesError, ArtPicturesFault, ArtRect, ArtShape, UnitCommand, UnitPoint,
 };
-use crate::props::ArtStyle;
+use crate::props::{ArtStyle, PieceStyle};
 
 /// A file of one picture of `apples` at `size` points: a square on the top side, a triangle in
 /// the top left corner and a long bar along the left side.
@@ -405,4 +406,87 @@ fn refuses_a_file_beyond_its_limits_and_adds_nothing_of_it() {
         }
     );
     assert!(pictures.is_empty());
+}
+
+/// A file of border pieces of `doubleWave` with two masks: a piece across at start 5 of 9 dots,
+/// 3 × 2 pixels, and a piece down at start 0 of 43 dots, 1 × 14 pixels.
+const DOUBLE_WAVE_PIECES: &str = "f-office border pieces 1\n\
+     style doubleWave 43\n\
+     mask across 5 9 3 2 a4\n\
+     \n\
+     mask down 0 43 1 14 fffc\n";
+
+#[test]
+fn reads_the_masks_of_border_pieces_by_their_keys() {
+    let mut pictures = ArtPictures::new();
+    assert_eq!(pictures.add(DOUBLE_WAVE_PIECES.as_bytes()), Ok(2));
+    assert_eq!(pictures.len(), 2);
+    let key = PieceKey {
+        style: PieceStyle::DoubleWave,
+        band: 43,
+        across: true,
+        start: 5,
+        length: 9,
+    };
+    let mask = pictures.piece_mask(&key).unwrap();
+    assert_eq!(mask.size(), (3, 2));
+    assert_eq!(mask.inked(), [true, false, true, false, false, true]);
+    let down = PieceKey {
+        across: false,
+        start: 0,
+        length: 43,
+        ..key
+    };
+    assert_eq!(pictures.piece_mask(&down).unwrap().inked(), [true; 14]);
+    assert!(pictures.piece_mask(&PieceKey { start: 6, ..key }).is_none());
+}
+
+#[test]
+fn refuses_a_file_of_border_pieces_that_does_not_read_and_names_the_line() {
+    let file = |lines: &str| format!("f-office border pieces 1\n{lines}");
+    check_faults(&[
+        (file("mask across 0 9 3 2 a4\n"), 2, ArtPicturesFault::Mask),
+        (file("style apples 43\n"), 2, ArtPicturesFault::Style),
+        (file("style wave 0\n"), 2, ArtPicturesFault::Style),
+        (
+            file("style wave 25\nmask sideways 0 9 3 2 a4\n"),
+            3,
+            ArtPicturesFault::Mask,
+        ),
+        (
+            file("style wave 25\nmask across 0 0 3 2 a4\n"),
+            3,
+            ArtPicturesFault::Mask,
+        ),
+        (
+            file("style wave 25\nmask across 0 9 3 2 a\n"),
+            3,
+            ArtPicturesFault::Mask,
+        ),
+        (
+            file("style wave 25\nmask across 0 9 3 3 a4\n"),
+            3,
+            ArtPicturesFault::Mask,
+        ),
+        (
+            file("style wave 25\nmask across 0 9 0 2 \n"),
+            3,
+            ArtPicturesFault::Mask,
+        ),
+        (
+            file("style wave 25\nmask across 0 9 3 2 +4\n"),
+            3,
+            ArtPicturesFault::Mask,
+        ),
+        (
+            file("style wave 25\nmask across 0 9 3 2 a4 more\n"),
+            3,
+            ArtPicturesFault::Mask,
+        ),
+        (
+            file("style wave 25\nshape 0 0 0 nonzero\n"),
+            3,
+            ArtPicturesFault::Unknown,
+        ),
+    ]);
 }

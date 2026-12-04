@@ -10,7 +10,7 @@ use crate::layout::{BaselineForm, Layout, Within};
 use crate::lines::{Line, LineEnd, Piece, Placed};
 use crate::params;
 use crate::props::{LineSpacing, ParaProps};
-use crate::text::{Face, FaceIndex, MathRoom};
+use crate::text::{Face, FaceIndex, LineSizing, MathRoom, SpaceKind};
 
 /// The size of a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,14 +84,26 @@ const SHARED_TWOS: u32 = {
 
 const _: () = assert!(params::HEIGHT_PARTS_PER_POINT.count_ones() == 1);
 
+/// The sizing pieces and face buckets collected from a line ([`Layout::collect_line_faces`]).
+struct LineFaces<'a> {
+    sizing: Vec<&'a Placed>,
+    faces: Vec<FaceIndex>,
+    text: Vec<FaceIndex>,
+    note_faces: Vec<FaceIndex>,
+}
+
 /// The metrics of a line's text that size its box ([`Layout::line_metrics`]).
 struct LineMetrics {
     /// The tallest ascent, a list label's included.
     ascent: Length,
     /// The deepest descent of the text.
     descent: Length,
-    /// How far a list label's ascent rises above the text's.
+    /// How far a list label's or pre-mode-15 note reference's ascent rises above the text's.
     rise: Length,
+    /// How far a pre-mode-15 note reference's descent reaches below the non-note text's descent;
+    /// added unscaled to multiple line spacing (`n != LINE`) without disturbing `descent` or
+    /// `whole_single`.
+    note_drop: Length,
     /// The room below the text that parts of fractions need.
     drop: Length,
     /// The single line of the faces that give the ascent and the descent in whole parts of
@@ -369,6 +381,7 @@ impl Layout<'_> {
             ascent,
             descent,
             rise,
+            note_drop,
             drop,
             whole_single,
             whole_rise,
@@ -389,7 +402,10 @@ impl Layout<'_> {
             self.object_rise(line, rule, (ascent, descent), (rise, whole_single));
         let text = ascent + descent;
         let (face_room, whole_face_room) = self.face_room_once(rule, face_room);
-        let rise = rise + self.room_once(rule, shift_room) + face_room;
+        let note_drop = matches!(rule, LineSpacing::Auto(n) if n != LINE)
+            .then_some(note_drop)
+            .unwrap_or(Length::ZERO);
+        let rise = rise + note_drop + self.room_once(rule, shift_room) + face_room;
         let excess = self.object_excess(line, rule, ascent, descent);
         let box_parts = (ascent, descent, rise);
         let (mut height, mut baseline) = line_box(&self.device, box_parts, rule, (excess, spaced));
@@ -751,38 +767,18 @@ impl Layout<'_> {
     ) -> LineMetrics {
         // Spaces and tabs size the line only when it holds nothing else.
         let only_blanks = line.placed.iter().all(is_blank);
-        let sizing: Vec<&Placed> = line
-            .placed
-            .iter()
-            .filter(|p| only_blanks || !is_blank(p))
-            .collect();
-        // A list label, and a part of a fraction, stand apart from the text: the room that
-        // they need above it comes on top of the line.
-        let apart = |p: &&&Placed| match p.piece {
-            Piece::Glyph(g) => {
-                g.label
-                    || self
-                        .shaper
-                        .faces()
-                        .get(g.face)
-                        .is_some_and(|f| f.math.in_fraction)
-            }
-            _ => false,
-        };
-        let faces_of = |pieces: &mut dyn Iterator<Item = &&Placed>| -> Vec<FaceIndex> {
-            pieces
-                .filter_map(|p| face_of(&p.piece))
-                .filter(|i| !self.inked(*i))
-                .collect()
-        };
-        let mut faces = faces_of(&mut sizing.iter());
-        let mut text = faces_of(&mut sizing.iter().filter(|p| !apart(p)));
+        let LineFaces {
+            sizing,
+            mut faces,
+            mut text,
+            note_faces,
+        } = self.collect_line_faces(line, only_blanks);
         let alone = text.is_empty();
         let object_faces = self.object_run_faces(&sizing);
         self.fill_empty_line_faces(
             line,
             &sizing,
-            (mark, alone),
+            (mark, alone, !note_faces.is_empty()),
             &object_faces,
             (&mut faces, &mut text),
         );
@@ -799,17 +795,25 @@ impl Layout<'_> {
             faces = vec![face];
             text = vec![face];
         }
-        // A raised or lowered run takes its ascent and descent with it.
-        let ascent = metric(&faces, Face::raised_ascent);
-        let rise = (ascent - metric(&text, Face::raised_ascent)).max(Length::ZERO);
-        // The faces that give the line its descent: the text's, and a list label's where the
-        // target counts it.
-        let below = [
-            text.clone(),
-            self.counted_label_faces(&sizing).unwrap_or_default(),
-        ]
-        .concat();
-        let descent = metric(&below, Face::raised_descent);
+        // A raised or lowered run takes its ascent and descent with it; non-whitespace drawn
+        // glyphs also carry their character border room (`w:rPr/w:bdr`) above and below.
+        let counted_labels = self.counted_label_faces(&sizing);
+        let (b_all_up, b_text_up, b_non_note_down, b_note_down) =
+            self.bordered_line_extents(line, counted_labels.is_some());
+        let plain_ascent = metric(&faces, Face::raised_ascent);
+        let ascent = plain_ascent.max(b_all_up);
+        let text_ascent = metric(&text, Face::raised_ascent).max(b_text_up);
+        let rise = (ascent - text_ascent).max(Length::ZERO);
+        // The faces that give the line its descent: the text's, pre-mode-15 note references', and
+        // a list label's where the target counts it. Any excess descent of pre-mode-15 note
+        // references above the non-note text enters `note_drop` (added unscaled under multiple
+        // spacing without disturbing `descent`, `drop`, or `whole_single`).
+        let non_note_below = [text.clone(), counted_labels.unwrap_or_default()].concat();
+        let below = [non_note_below.clone(), note_faces].concat();
+        let plain_descent = metric(&below, Face::raised_descent);
+        let non_note_descent = metric(&non_note_below, Face::raised_descent).max(b_non_note_down);
+        let descent = plain_descent.max(non_note_descent).max(b_note_down);
+        let note_drop = (descent - non_note_descent).max(Length::ZERO);
         // The shift room counts the text only: a list label or a part of a fraction above the
         // text already comes on top of the line as the rise. The room of a shadow is not a
         // shift: a multiple spacing scales it with the line.
@@ -838,11 +842,12 @@ impl Layout<'_> {
         let rise = rise.max(top - (ascent - rise));
         let ascent = ascent.max(top);
         let drop = (depth.max(bottom) - descent).max(Length::ZERO);
-        // A list label's rise counts in whole parts too: where nothing but the faces gives the
-        // ascent, the rise is that of the label's face above the text's.
-        let plain = drop == Length::ZERO && ascent == metric(&faces, Face::raised_ascent);
+        // A list label's rise and a pre-mode-15 note reference's excess count in whole parts too:
+        // where nothing but the faces gives the line height, `whole_rise` is the difference
+        // between the full single line and the scaled text's single line.
+        let plain = drop == Length::ZERO && ascent == plain_ascent && descent == plain_descent;
         let (whole_single, whole_text, whole_rise) =
-            self.whole_singles(plain, &faces, (&text, &below));
+            self.whole_singles(plain, (&faces, &below), (&text, &non_note_below));
         let (rise, whole_rise) = self.alone_rise(alone, &sizing, (rise, whole_rise));
         let size = faces
             .iter()
@@ -854,6 +859,7 @@ impl Layout<'_> {
             ascent,
             descent,
             rise,
+            note_drop,
             drop,
             whole_single,
             whole_rise,
@@ -865,6 +871,88 @@ impl Layout<'_> {
         metrics
     }
 
+    /// Splits a line's sizing pieces into all non-inked faces, the scaled text faces (excluding
+    /// list labels, fraction parts, and pre-mode-15 auto-numbered note references), and the
+    /// pre-mode-15 auto-numbered note-reference faces.
+    fn collect_line_faces<'a>(&self, line: &'a Line, only_blanks: bool) -> LineFaces<'a> {
+        let note_mask = self.legacy_note_reference_mask(line);
+        let mut sizing = Vec::with_capacity(line.placed.len());
+        let mut faces = Vec::new();
+        let mut text = Vec::new();
+        let mut note_faces = Vec::new();
+        for (placed, is_note) in line.placed.iter().zip(note_mask) {
+            if !only_blanks && is_blank(placed) {
+                continue;
+            }
+            sizing.push(placed);
+            let Some(face) = face_of(&placed.piece).filter(|i| !self.inked(*i)) else {
+                continue;
+            };
+            faces.push(face);
+            if is_note {
+                note_faces.push(face);
+                continue;
+            }
+            let apart = matches!(
+                placed.piece,
+                Piece::Glyph(g)
+                    if g.label
+                        || self
+                            .shaper
+                            .faces()
+                            .get(g.face)
+                            .is_some_and(|f| f.math.in_fraction)
+            );
+            if !apart {
+                text.push(face);
+            }
+        }
+        LineFaces {
+            sizing,
+            faces,
+            text,
+            note_faces,
+        }
+    }
+
+    /// Maximum bordered ascent and descent contributed by non-whitespace drawn glyphs on `line`:
+    /// `(all_ascent, text_ascent, non_note_descent, note_descent)`.
+    fn bordered_line_extents(
+        &self,
+        line: &Line,
+        count_labels: bool,
+    ) -> (Length, Length, Length, Length) {
+        let note_mask = self.legacy_note_reference_mask(line);
+        let mut out = (Length::ZERO, Length::ZERO, Length::ZERO, Length::ZERO);
+        for (placed, is_note) in line.placed.iter().zip(note_mask) {
+            let Piece::Glyph(g) = placed.piece else {
+                continue;
+            };
+            let visible = g.sizing == LineSizing::ByFace
+                && (!g.ch.is_whitespace() || g.space == SpaceKind::Fixed);
+            let Some(face) = self
+                .shaper
+                .faces()
+                .get(g.face)
+                .filter(|f| f.border_room > Length::ZERO && visible && !self.inked(g.face))
+            else {
+                continue;
+            };
+            let (up, down) = (face.bordered_ascent(), face.bordered_descent());
+            out.0 = out.0.max(up);
+            match (is_note, g.label, face.math.in_fraction) {
+                (true, _, _) => out.3 = out.3.max(down),
+                (false, true, _) if count_labels => out.2 = out.2.max(down),
+                (false, false, false) => {
+                    out.1 = out.1.max(up);
+                    out.2 = out.2.max(down);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Fills `faces` and `text` on a line without non-label text: from the inline objects' run
     /// faces when present and active (`ObjectLineMultiple::ObjectRun`, mode 15 and later), or else
     /// from the line break or paragraph mark.
@@ -872,7 +960,7 @@ impl Layout<'_> {
         &self,
         line: &Line,
         sizing: &[&Placed],
-        (mark, alone): (Option<FaceIndex>, bool),
+        (mark, alone, has_note): (Option<FaceIndex>, bool, bool),
         object_faces: &[FaceIndex],
         (faces, text): (&mut Vec<FaceIndex>, &mut Vec<FaceIndex>),
     ) {
@@ -886,7 +974,7 @@ impl Layout<'_> {
             _ => None,
         };
         let empty = broken.or(mark);
-        if faces.is_empty() || (alone && self.label_only_line(sizing)) {
+        if faces.is_empty() || (alone && (self.label_only_line(sizing) || has_note)) {
             faces.extend(empty);
         }
         // A list label's descent does not size the line, unless the line holds nothing else.
@@ -896,6 +984,33 @@ impl Layout<'_> {
         if text.is_empty() {
             text.clone_from(faces);
         }
+    }
+
+    /// Marks the pieces in `line.placed` that belong to an auto-numbered footnote or endnote
+    /// reference (`Piece::Note(_, count)` / `Piece::Endnote(count)`), which stand apart from
+    /// scaled line text in compatibility modes below 15.
+    fn legacy_note_reference_mask(&self, line: &Line) -> Vec<bool> {
+        let mut mask = vec![false; line.placed.len()];
+        if self.uses_modern_object_lines() {
+            return mask;
+        }
+        for (index, placed) in line.placed.iter().enumerate() {
+            if let Piece::Note(_, count) | Piece::Endnote(count) = placed.piece
+                && count > 0
+                && let Some(first) = index.checked_sub(usize::from(count))
+                && matches!(
+                    line.placed.get(first),
+                    Some(Placed {
+                        piece: Piece::Glyph(_),
+                        ..
+                    })
+                )
+                && let Some(slots) = mask.get_mut(first..index)
+            {
+                slots.fill(true);
+            }
+        }
+        mask
     }
 
     /// Whether the document's compatibility mode (15+) uses the modern inline-object line rules.
@@ -1041,17 +1156,19 @@ impl Layout<'_> {
     }
 
     /// The whole single lines of a line whose faces `faces` give its ascent and `below` its
-    /// descent, of the text `text`, where nothing but those faces sizes it (`plain`): the
-    /// line's ([`Self::whole_single`]), its text's own with the same descent, and the part by
-    /// which a list label's ascent rises above the text's, in the same parts (0 without a whole
-    /// single line).
+    /// descent, and of its scaled text `text` with non-note descent `non_note_below`, where
+    /// nothing but those faces sizes it (`plain`): the line's ([`Self::whole_single`]), its
+    /// scaled text's own, and the unscaled excess in the same parts (0 without a whole single
+    /// line).
     fn whole_singles(
         &self,
         plain: bool,
-        faces: &[FaceIndex],
-        (text, below): (&[FaceIndex], &[FaceIndex]),
+        (faces, below): (&[FaceIndex], &[FaceIndex]),
+        (text, non_note_below): (&[FaceIndex], &[FaceIndex]),
     ) -> (Option<i64>, Option<i64>, i64) {
-        let own = plain.then(|| self.whole_single(text, below)).flatten();
+        let own = plain
+            .then(|| self.whole_single(text, non_note_below))
+            .flatten();
         let all = own.and(self.whole_single(faces, below));
         let rise = all.zip(own).map_or(0, |(all, own)| all - own);
         (all, own, rise)
@@ -1357,10 +1474,7 @@ impl Layout<'_> {
         (descent, excess): (Length, Length),
         (height, baseline): (Length, Length),
     ) -> Length {
-        if !matches!(rule, LineSpacing::Auto(_))
-            || excess <= Length::ZERO
-            || holds_glyph_besides_white_space(line)
-        {
+        if excess <= Length::ZERO || holds_glyph_besides_white_space(line) {
             return height;
         }
         let mut height = height;
@@ -1382,12 +1496,18 @@ impl Layout<'_> {
                 height = baseline;
             }
         }
-        // An underlined object keeps its run's font descent below the baseline for the underline.
+        // An underlined object keeps its run's font descent below the baseline for the underline,
+        // added to any multiple-spacing leading above single spacing, and reserved under AtLeast
+        // when the tall object sizes the line above the minimum.
         // quirk: UnderlinedObjectRoom::FontDescent (src/quirks.rs)
         if decisions::underlined_object_room(&self.context.quirks)
             && self.tallest_object_underlined(line, rule)
         {
-            height = height.max(baseline + descent);
+            match rule {
+                LineSpacing::Auto(_) => height += descent,
+                LineSpacing::AtLeast(_) => height = height.max(baseline + descent),
+                LineSpacing::Exact(_) => {}
+            }
         }
         height
     }
@@ -1484,6 +1604,7 @@ impl Layout<'_> {
                     | Piece::Endnote(_)
                     | Piece::NoteMarkEnd(_)
                     | Piece::EndnoteMarkEnd(_)
+                    | Piece::DropDownEnd(_)
                     | Piece::Shift(_)
                     | Piece::Advance(_)
                     | Piece::Bar { .. }
@@ -1513,10 +1634,10 @@ impl Layout<'_> {
             && excess <= Length::ZERO
             && self.grid_pitch.is_none()
             && matches!(rule, LineSpacing::Auto(n) if n != LINE);
-        let end_drop = if matches!(rule, LineSpacing::AtLeast(_)) {
-            drop
-        } else {
-            Length::ZERO
+        let end_drop = match rule {
+            LineSpacing::AtLeast(_) => drop,
+            LineSpacing::Auto(n) if n >= LINE && excess <= Length::ZERO => drop,
+            _ => Length::ZERO,
         };
         let text_bottom = reaching_below(
             text_end(
@@ -2139,7 +2260,7 @@ pub(in crate::layout) fn placed_baseline_and_form(
 /// another line.
 fn centered_baseline(
     device: &Device,
-    (top, space): (Length, SpaceBefore),
+    (exact_top, space): (Length, SpaceBefore),
     size: &LineBox,
     (ties, box_top): (Ties, BoxTop),
     (rest, twips): (i64, Option<i64>),
@@ -2147,19 +2268,86 @@ fn centered_baseline(
     // quirk: CenteredMultiple::MiddleRounded (src/quirks.rs)
     let face = size
         .centered
-        .filter(|_| !size.single && size.text_height >= size.ascent + size.descent)?;
+        .filter(|_| size.text_height >= size.ascent + size.descent)?;
+    if let Some(grid) = size.grid_ties {
+        let at = device.dots(device.count(exact_top, grid));
+        return Some(at + device.snap(size.baseline - face.middle) + face.pixels);
+    }
     let before = boxed_space(device, space, box_top).length();
-    let top = ExactPlace::carried(top, rest + twips.unwrap_or(0));
-    let height = before + size.text_height + size.after;
-    let from_top = device.ascent_part(before, size.ascent - face.middle);
-    let from_bottom = device.snap(height)
-        - device.snap(height - (before + size.ascent + size.descent))
-        - device.snap(face.half);
-    Some(
+    let top = ExactPlace::carried(exact_top, rest + twips.unwrap_or(0));
+    let middle_at = if size.single {
+        centered_single_middle(
+            device,
+            (exact_top, top, space),
+            size,
+            face,
+            ties,
+            (rest, twips),
+        )
+    } else if !size.multiple {
+        centered_at_least_middle(device, (top, before), size, face, (ties, box_top), twips)
+    } else {
+        let height = before + size.text_height + size.after;
+        let from_top = device.ascent_part(before, size.ascent - face.middle);
+        let from_bottom = device.snap(height)
+            - device.snap(height - (before + size.ascent + size.descent))
+            - device.snap(face.half);
+        box_top_place(device, top - before, ties, box_top) + from_top.max(from_bottom)
+    };
+    Some(middle_at + face.pixels)
+}
+
+/// The rounded middle of a single-spaced centered line, mirroring [`rested_boxed_baseline`].
+fn centered_single_middle(
+    device: &Device,
+    (exact_top, top, space): (Length, ExactPlace, SpaceBefore),
+    size: &LineBox,
+    face: crate::layout::line::centered::CenteredFace,
+    ties: Ties,
+    (rest, twips): (i64, Option<i64>),
+) -> Length {
+    let before = space.length();
+    let single = size.ascent + size.descent;
+    let height = before + single;
+    if device.snap(height) > height {
+        let bottom = ExactPlace::carried(top.at + single, top.rest + bottom_rest(size, twips));
+        bottom_place(device, bottom, ties) - device.snap(face.half)
+    } else {
+        let held = ExactPlace::carried(
+            exact_top,
+            rest + box_twips(device, twips, before).unwrap_or(0),
+        );
+        let single_top = single_box_top(ties, (exact_top, rest), held);
+        top_place(device, single_top - before, ties)
+            + device.rounded_down_baseline(
+                (before + size.ascent - face.middle, face.half),
+                height,
+                space.below_space(),
+            )
+    }
+}
+
+/// The rounded middle of an at-least-spaced centered line, mirroring [`boxed_baseline_and_form`].
+fn centered_at_least_middle(
+    device: &Device,
+    (top, before): (ExactPlace, Length),
+    size: &LineBox,
+    face: crate::layout::line::centered::CenteredFace,
+    (ties, box_top): (Ties, BoxTop),
+    twips: Option<i64>,
+) -> Length {
+    let boxed = before + size.height;
+    if size.from_bottom == FromBottom::AtLeast && device.snap(boxed) < boxed {
+        let from_top = device.ascent_part(before, size.baseline - face.middle);
+        let from_bottom = device.snap(boxed) - device.snap(face.half);
+        box_top_place(device, top - before, ties, box_top) + from_top.max(from_bottom)
+    } else if size.from_bottom != FromBottom::No {
+        let bottom = ExactPlace::carried(top.at + size.height, top.rest + bottom_rest(size, twips));
+        bottom_place(device, bottom, ties) - device.snap(face.half)
+    } else {
         box_top_place(device, top - before, ties, box_top)
-            + from_top.max(from_bottom)
-            + face.pixels,
-    )
+            + device.ascent_part(before, size.baseline - face.middle)
+    }
 }
 
 /// The baseline that [`placed_baseline_and_form`] gives, without its form.
@@ -2576,9 +2764,6 @@ fn above_single(rule: LineSpacing, single: Length) -> Length {
     }
 }
 
-/// Whether a piece is a space, also one that an equation holds, or a tab, which sizes its line
-/// only when the line holds nothing else. Continuation glyphs of math assemblies carry `' '` for
-/// text extraction but draw ink and are not blank.
 /// The face that sizes a line holding only spaces and tabs: the manual line break's face when the
 /// line ends in `<w:br/>`, or the paragraph mark's face on the paragraph's last line.
 fn blank_line_end_face(end: LineEnd, mark: Option<FaceIndex>, last: bool) -> Option<FaceIndex> {
@@ -2589,9 +2774,17 @@ fn blank_line_end_face(end: LineEnd, mark: Option<FaceIndex>, last: bool) -> Opt
     }
 }
 
+/// Whether a piece is a space of the text, also one that an equation holds, or a tab, which
+/// sizes its line only when the line holds nothing else. A list label sizes its line by its font
+/// whatever its characters, so the spaces of a label are not blank; the tab after it is.
+/// Continuation glyphs of math assemblies carry `' '` for text extraction but draw ink and are
+/// not blank.
 pub(super) fn is_blank(placed: &Placed) -> bool {
-    matches!(placed.piece, Piece::Glyph(g) if g.ch == ' ' && g.space != crate::text::SpaceKind::Assembly)
-        || matches!(placed.piece, Piece::Tab(_) | Piece::PositionTab(..))
+    matches!(placed.piece, Piece::Glyph(g) if g.ch == ' ' && !g.label && g.space != crate::text::SpaceKind::Assembly)
+        || matches!(
+            placed.piece,
+            Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..)
+        )
 }
 
 /// Whether a line holds a glyph whose character is not white space (`char::is_whitespace`,

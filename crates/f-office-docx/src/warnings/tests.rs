@@ -1765,11 +1765,14 @@ fn warns_of_the_structures_of_equations_with_their_part_and_holds_no_text() {
     let content = "<m:e><m:r><m:t>x</m:t></m:r></m:e>";
     let body = [
         equation(&format!(
+            "<m:box><m:boxPr><m:brk/></m:boxPr>{content}</m:box>"
+        )),
+        // A box that only groups its content or emulates an operator, a border box, a radical,
+        // an accent, a bar, a grouping character, and limits give no warning.
+        equation(&format!("<m:box>{content}</m:box>")),
+        equation(&format!(
             r#"<m:box><m:boxPr><m:opEmu m:val="on"/></m:boxPr>{content}</m:box>"#
         )),
-        // A box that only groups its content, a border box, a radical, an accent, a bar,
-        // a grouping character, and limits give no warning.
-        equation(&format!("<m:box>{content}</m:box>")),
         equation(&format!("<m:borderBox>{content}</m:borderBox>")),
         equation(&format!("<m:rad>{content}</m:rad>")),
         equation(&format!("<m:acc>{content}</m:acc>")),
@@ -2349,11 +2352,16 @@ fn warns_of_each_section_whose_footnotes_stand_off_the_page_bottom_in_a_noted_do
         vec![(warning, count)]
     };
     // The settings' place holds in both sections, and a section's own place stands over it.
-    let beneath = footnotes("beneathText");
-    assert_eq!(note_position_warnings(("", ""), &beneath, true), warned(2));
+    let sect_end = footnotes("sectEnd");
+    assert_eq!(note_position_warnings(("", ""), &sect_end, true), warned(2));
     let bottom = footnotes("pageBottom");
+    let beneath = footnotes("beneathText");
     assert_eq!(
-        note_position_warnings((&bottom, ""), &beneath, true),
+        note_position_warnings((&bottom, ""), &sect_end, true),
+        warned(1)
+    );
+    assert_eq!(
+        note_position_warnings((&beneath, ""), &sect_end, true),
         warned(1)
     );
     for pos in ["sectEnd", "docEnd"] {
@@ -2363,9 +2371,12 @@ fn warns_of_each_section_whose_footnotes_stand_off_the_page_bottom_in_a_noted_do
             "{pos}"
         );
     }
-    // The bottom of the page, and any place in a document without footnotes, give no warning.
-    assert_eq!(note_position_warnings((&bottom, &bottom), "", true), vec![]);
-    assert_eq!(note_position_warnings(("", ""), &beneath, false), vec![]);
+    // Page bottom, beneath text, and any place in a document without footnotes give no warning.
+    assert_eq!(
+        note_position_warnings((&bottom, &beneath), "", true),
+        vec![]
+    );
+    assert_eq!(note_position_warnings(("", ""), &sect_end, false), vec![]);
 }
 
 #[test]

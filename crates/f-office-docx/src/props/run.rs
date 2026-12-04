@@ -1,5 +1,7 @@
 //! Run properties (`w:rPr`): fonts, sizes, character formats and text effects.
 
+use std::num::NonZeroU32;
+
 use f_office_drawingml::color::{ColorNames, DrawColor};
 use f_office_drawingml::gradient::LinearGradient;
 use f_office_units::Length;
@@ -131,6 +133,9 @@ pub struct RunProps {
     pub num_spacing: Option<f_office_fonts::NumberSpacing>,
     /// OpenType figure form (`w14:numForm`).
     pub num_form: Option<f_office_fonts::NumberForm>,
+    /// Additional OpenType run feature flags (`w14:ligatures` != `none`, `w14:cntxtAlts`,
+    /// `w14:stylisticSets`) packed as presence and value bitmasks.
+    pub open_type_flags: OpenTypeFlags,
     /// The font for complex script characters, such as Arabic and Hebrew (`w:rFonts w:cs`).
     pub font_cs: Option<Box<FontRef>>,
     /// The font size of complex script characters in half-points (`w:szCs`).
@@ -176,6 +181,9 @@ pub struct RunProps {
     /// than `none`/`nil` or with `w:frame="1"`), under which Word for Windows writes each space
     /// as its own PDF text object.
     pub(crate) bordered: Option<bool>,
+    /// Vertical room added above and below a non-blank run by its character border (`w:rPr/w:bdr`),
+    /// stored as `half_emus + 1` in 4 bytes so [`RunProps`] stays compact.
+    pub(crate) border_room: Option<NonZeroU32>,
     /// The properties that show a feature that F-Office does not draw, which the layout warns
     /// of where the run draws text.
     pub unsupported: UnsupportedProperties,
@@ -386,6 +394,95 @@ impl EastAsianLanguage {
             Self::Script(script) => Some(script),
             Self::NonEastAsian => None,
         }
+    }
+}
+
+/// Packed tri-state (`None` / `Some(false)` / `Some(true)`) flags for `w14` OpenType run
+/// features that switch a run onto OpenType stepping (`w14:ligatures` != `none`, `w14:cntxtAlts`,
+/// `w14:stylisticSets`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenTypeFlags(u8);
+
+impl OpenTypeFlags {
+    const LIG_SET: u8 = 1;
+    const LIG_ON: u8 = Self::LIG_SET << 1;
+    const CALT_SET: u8 = Self::LIG_ON << 1;
+    const CALT_ON: u8 = Self::CALT_SET << 1;
+    const SSET_SET: u8 = Self::CALT_ON << 1;
+    const SSET_ON: u8 = Self::SSET_SET << 1;
+    const ANY_ON: u8 = Self::LIG_ON | Self::CALT_ON | Self::SSET_ON;
+
+    #[cfg(test)]
+    const fn get(self, set_bit: u8, on_bit: u8) -> Option<bool> {
+        if self.0 & set_bit == 0 {
+            None
+        } else {
+            Some(self.0 & on_bit != 0)
+        }
+    }
+
+    const fn set(&mut self, set_bit: u8, on_bit: u8, value: bool) {
+        self.0 |= set_bit;
+        if value {
+            self.0 |= on_bit;
+        } else {
+            self.0 &= !on_bit;
+        }
+    }
+
+    const fn overlay_bit(&mut self, other: Self, set_bit: u8, on_bit: u8) {
+        if other.0 & set_bit != 0 {
+            self.set(set_bit, on_bit, other.0 & on_bit != 0);
+        }
+    }
+
+    /// Whether `w14:ligatures` explicitly set a non-`none` ligature class.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn open_type_ligatures(self) -> Option<bool> {
+        self.get(Self::LIG_SET, Self::LIG_ON)
+    }
+
+    /// Whether `w14:cntxtAlts` is enabled.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn contextual_alternates(self) -> Option<bool> {
+        self.get(Self::CALT_SET, Self::CALT_ON)
+    }
+
+    /// Whether at least one `w14:styleSet` in `w14:stylisticSets` is enabled.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn stylistic_sets(self) -> Option<bool> {
+        self.get(Self::SSET_SET, Self::SSET_ON)
+    }
+
+    /// Records `w14:ligatures` != `none`.
+    pub const fn set_open_type_ligatures(&mut self, value: bool) {
+        self.set(Self::LIG_SET, Self::LIG_ON, value);
+    }
+
+    /// Records `w14:cntxtAlts`.
+    pub const fn set_contextual_alternates(&mut self, value: bool) {
+        self.set(Self::CALT_SET, Self::CALT_ON, value);
+    }
+
+    /// Records `w14:stylisticSets`.
+    pub const fn set_stylistic_sets(&mut self, value: bool) {
+        self.set(Self::SSET_SET, Self::SSET_ON, value);
+    }
+
+    /// Whether any of the packed OpenType run features is turned on.
+    #[must_use]
+    pub const fn any_on(self) -> bool {
+        self.0 & Self::ANY_ON != 0
+    }
+
+    /// Overlays each set flag of `other` onto `self`.
+    pub const fn apply(&mut self, other: Self) {
+        self.overlay_bit(other, Self::LIG_SET, Self::LIG_ON);
+        self.overlay_bit(other, Self::CALT_SET, Self::CALT_ON);
+        self.overlay_bit(other, Self::SSET_SET, Self::SSET_ON);
     }
 }
 
@@ -1027,9 +1124,10 @@ impl RunProps {
     pub fn apply(&mut self, other: &Self) {
         macro_rules! apply_all {
             ($($field:ident),+ $(,)?) => {{
-                let Self { $($field,)+ unsupported } = other;
+                let Self { $($field,)+ unsupported, open_type_flags } = other;
                 $(overlay(&mut self.$field, $field.as_ref());)+
                 self.unsupported.apply(unsupported);
+                self.open_type_flags.apply(*open_type_flags);
             }};
         }
         apply_all!(
@@ -1084,7 +1182,14 @@ impl RunProps {
             bidi_class,
             snap_to_grid,
             bordered,
+            border_room,
         );
+    }
+
+    /// The vertical room added above and below a non-blank run by its character border, when set.
+    pub(crate) fn border_room_length(&self) -> Option<Length> {
+        self.border_room
+            .map(|room| Length::from_units(i64::from(room.get() - 1)))
     }
 
     /// The resolved East Asian script of this run's `w:lang w:eastAsia`, or `None` when unset or
@@ -1298,15 +1403,9 @@ impl RunProps {
             "rtl" => self.rtl = Some(off_also_for_none(doc, child)),
             "cs" => self.complex = Some(off_also_for_none(doc, child)),
             "bdr" => {
-                let visible = doc
-                    .attribute(child, Some(W), "val")
-                    .and_then(|name| BORDER_LINE.find(name))
-                    .is_some_and(|(style, ..)| *style != LineStyle::None);
-                let frame = doc
-                    .attribute(child, Some(W), "frame")
-                    .and_then(on_off::read)
-                    == Some(true);
-                self.bordered = Some(visible || frame);
+                let (bordered, room) = read_run_border(reader, child);
+                self.bordered = Some(bordered);
+                self.border_room = room;
             }
             "lang" => {
                 if let Some(lang) = doc.attribute(child, Some(W), "eastAsia") {
@@ -1412,14 +1511,25 @@ impl RunProps {
                 self.text_fill = fill.or(self.text_fill.take());
             }
             // Every value that names standard ligatures turns them on, such as
-            // `standardContextual`, and `all` does too.
+            // `standardContextual`, and `all` does too; any value other than `none` enables
+            // OpenType stepping when OpenType features are active in the document.
             "ligatures" => {
-                self.ligatures = reader
-                    .doc
-                    .attribute(node, Some(W14), "val")
-                    .map(|v| v.starts_with("standard") || v == "all");
+                if let Some(v) = reader.doc.attribute(node, Some(W14), "val") {
+                    self.ligatures = Some(v.starts_with("standard") || v == "all");
+                    self.open_type_flags.set_open_type_ligatures(v != "none");
+                }
             }
             "numSpacing" | "numForm" => self.read_figure_option(reader, node, local),
+            "cntxtAlts" => {
+                self.open_type_flags
+                    .set_contextual_alternates(on_off::element(reader.doc, node, W14));
+            }
+            "stylisticSets" => {
+                let any_on = reader.doc.child_elements(node).any(|child| {
+                    reader.doc.is(child, W14, "styleSet") && on_off::element(reader.doc, child, W14)
+                });
+                self.open_type_flags.set_stylistic_sets(any_on);
+            }
             _ => {}
         }
     }
@@ -2093,4 +2203,40 @@ fn transparency(reader: &mut PartReader, node: NodeId) -> Option<i64> {
         (Some(W14), "val"),
         f_office_drawingml::color::percentage,
     )
+}
+
+/// Reads a character border (`w:rPr/w:bdr`), returning whether it is active (a visible line style
+/// or `w:frame="1"`) and the vertical room it adds above and below a non-blank run (encoded as
+/// `half_emus + 1`).
+fn read_run_border(reader: &mut PartReader, node: NodeId) -> (bool, Option<NonZeroU32>) {
+    let doc = reader.doc;
+    let val = doc.attribute(node, Some(W), "val");
+    let style = val
+        .and_then(|name| BORDER_LINE.find(name))
+        .map(|(style, ..)| *style);
+    let visible = style.is_some_and(|s| s != LineStyle::None);
+    let frame = doc.attribute(node, Some(W), "frame").and_then(on_off::read) == Some(true);
+    let space = Length::from_points(reader.whole_number(node, "space").unwrap_or(0))
+        .unwrap_or(Length::ZERO);
+    let room = match style {
+        Some(style) if style != LineStyle::None => {
+            let line = Length::from_eighth_points(reader.whole_number(node, "sz").unwrap_or(0))
+                .unwrap_or(Length::ZERO);
+            let width: Length = super::border::border_parts(style, line)
+                .sizes()
+                .iter()
+                .copied()
+                .sum();
+            let shadow = doc
+                .attribute(node, Some(W), "shadow")
+                .and_then(on_off::read)
+                == Some(true);
+            let drawn = if shadow { width * 2 } else { width };
+            drawn + space
+        }
+        _ if val == Some("none") => space,
+        _ => Length::ZERO,
+    };
+    let units = u32::try_from(room.units().max(0)).unwrap_or(u32::MAX);
+    (visible || frame, NonZeroU32::new(units.saturating_add(1)))
 }

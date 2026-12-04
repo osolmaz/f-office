@@ -18,7 +18,8 @@ const NAME: &str = "foffice";
 /// The name of the file of a skill in its folder.
 const FILE: &str = "SKILL.md";
 /// The sentence after the about text in the skill's description: when an agent uses the skill.
-const WHEN: &str = "Use it for each task that reads, edits, converts or compares a DOCX file.";
+const WHEN: &str =
+    "Use it for each task that makes, reads, edits, converts or compares a DOCX file.";
 /// The folder of skills that the next command names after the skill is printed.
 const SKILLS_FOLDER: &str = ".agents/skills";
 
@@ -26,7 +27,7 @@ const SKILLS_FOLDER: &str = ".agents/skills";
 ///
 /// # Errors
 ///
-/// When the file exists without `--force`, or the file or its folder cannot be written.
+/// When the file exists without `--overwrite`, or the file or its folder cannot be written.
 pub(crate) fn run(args: &SkillArgs, out: &mut Out<'_>) -> Result<(), Failure> {
     let text = skill(Cli::command());
     let Some(outdir) = &args.outdir else {
@@ -38,7 +39,7 @@ pub(crate) fn run(args: &SkillArgs, out: &mut Out<'_>) -> Result<(), Failure> {
         path: folder.join(FILE),
         bytes: text.into_bytes(),
     };
-    files::write_all(std::slice::from_ref(&file), &folder, args.force)?;
+    files::write_all(std::slice::from_ref(&file), &folder, args.overwrite)?;
     report(&file.path, out);
     Ok(())
 }
@@ -149,7 +150,7 @@ fn arg_line(arg: &Arg) -> String {
     format!("- `{}`{}: {help}\n", typed(arg), values(arg))
 }
 
-/// `arg` as it is typed: `<FILE>`, `--to <KIND>` or `--force`.
+/// `arg` as it is typed: `<FILE>`, `--to <KIND>` or `--overwrite`.
 pub(crate) fn typed(arg: &Arg) -> String {
     let value = || format!("<{}>", value_name(arg));
     match arg.get_long() {

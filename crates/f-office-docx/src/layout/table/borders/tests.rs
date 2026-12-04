@@ -254,23 +254,42 @@ fn drawn(left: i64, right: i64, direction: Direction) -> super::DrawnLine {
         color: border().color.drawn(),
         dash,
         side: None,
+        closing: false,
     }
 }
 
 /// The rooms of [`super::cell_cuts`] for the lines across `across` and down `down`, as their
 /// left and right ends.
 fn cell_cut_rooms(across: &[(i64, i64)], down: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    cell_cut_parts(across, down, false)
+        .into_iter()
+        .map(|(room, _)| room)
+        .collect()
+}
+
+/// The rooms and the squares of [`super::cell_cuts`] for the lines across `across`, which close
+/// a table where `closing` says so, and down `down`, as their left and right ends, on a target
+/// that draws the squares of a closing line 10 units further left.
+fn cell_cut_parts(
+    across: &[(i64, i64)],
+    down: &[(i64, i64)],
+    closing: bool,
+) -> Vec<((i64, i64), (i64, i64))> {
     let across: Vec<_> = across
         .iter()
-        .map(|&(l, r)| drawn(l, r, Direction::Across))
+        .map(|&(l, r)| super::DrawnLine {
+            closing,
+            ..drawn(l, r, Direction::Across)
+        })
         .collect();
     let down: Vec<_> = down
         .iter()
         .map(|&(l, r)| drawn(l, r, Direction::Down))
         .collect();
-    super::cell_cuts(&across, &down)
+    let ends = |j: super::Junction| (j.edges.left.units(), j.edges.right.units());
+    super::cell_cuts(&across, &down, Some(Length::from_units(10)))
         .into_iter()
-        .map(|room| (room.edges.left.units(), room.edges.right.units()))
+        .map(|cell_cut| (ends(cell_cut.room), ends(cell_cut.square)))
         .collect()
 }
 
@@ -285,6 +304,78 @@ fn cuts_a_dashed_line_where_it_passes_to_the_next_cell_or_leaves_a_gap_shorter_t
     assert_eq!(cell_cut_rooms(&[(0, 100), (104, 200)], &[]), []);
     // A line down at the pass meets the line there already.
     assert_eq!(cell_cut_rooms(&[(0, 100), (100, 200)], &[(98, 102)]), []);
+}
+
+#[test]
+fn draws_the_square_of_a_cut_further_left_on_a_line_that_closes_a_table() {
+    // On a line between rows the square is the room; on a line that closes a table the room
+    // still cuts the line where the next cell's line starts, and the square lies the lead of
+    // 10 units further left.
+    let lines = [(0, 100), (100, 200)];
+    assert_eq!(
+        cell_cut_parts(&lines, &[], false),
+        [((100, 104), (100, 104))]
+    );
+    assert_eq!(cell_cut_parts(&lines, &[], true), [((100, 104), (90, 94))]);
+}
+
+/// The pieces of a dashed line across from `left` to `right` that closes a table where
+/// `closing` says so, cut at the rooms of `cuts` and started by [`super::started`] with a lead
+/// of 10 units, as their left and right ends.
+fn started_pieces(
+    (left, right): (i64, i64),
+    pieces: &[(i64, i64)],
+    closing: bool,
+) -> Vec<(i64, i64)> {
+    let line = super::DrawnLine {
+        closing,
+        ..drawn(left, right, Direction::Across)
+    };
+    let cuts = super::cell_cuts(
+        &[
+            super::DrawnLine {
+                closing,
+                ..drawn(left, 100, Direction::Across)
+            },
+            super::DrawnLine {
+                closing,
+                ..drawn(100, right, Direction::Across)
+            },
+        ],
+        &[],
+        Some(Length::from_units(10)),
+    );
+    pieces
+        .iter()
+        .map(|&(l, r)| {
+            let piece = drawn(l, r, Direction::Across).edges;
+            let piece = super::started(
+                piece,
+                (&line, Direction::Across),
+                (&cuts, Some(Length::from_units(10))),
+            );
+            (piece.left.units(), piece.right.units())
+        })
+        .collect()
+}
+
+#[test]
+fn starts_the_free_pieces_of_a_line_that_closes_a_table_further_left() {
+    // The line from 0 to 200 is cut at the pass at 100 by a room of 4 units. Between rows the
+    // pieces start at the line's end and at the room's end; on a closing line both start the
+    // lead of 10 units further left, at the line's end less the lead and at the end of the
+    // square, and the pieces still end where they are cut.
+    let pieces = [(0, 100), (104, 200)];
+    assert_eq!(
+        started_pieces((0, 200), &pieces, false),
+        [(0, 100), (104, 200)]
+    );
+    assert_eq!(
+        started_pieces((0, 200), &pieces, true),
+        [(-10, 100), (94, 200)]
+    );
+    // A piece after a junction square, which starts inside the line, keeps its start.
+    assert_eq!(started_pieces((0, 200), &[(4, 100)], true), [(4, 100)]);
 }
 
 /// A border of one line `eighths` eighths of a point wide, in the automatic color.

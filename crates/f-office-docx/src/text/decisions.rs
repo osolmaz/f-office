@@ -9,9 +9,10 @@ use super::face::{DrawnGlow, DrawnReflection, DrawnShadow, TextRelief};
 use super::script::{InvisibleKind, invisible_kind, mirror};
 use super::{
     AUTOMATIC_HYPHEN, Edges, HintLanguage, HintedLatin, HintedSet, LINE_END_HYPHEN,
-    MISSING_COMPLEX, MISSING_WITH_THEME, MISSING_WITHOUT_THEME, MathRoom, NON_BREAKING_HYPHEN,
-    OPERATOR_BREAK_SPACE, RunLines, SOFT_HYPHEN, ScriptMove, ScriptScale, ShadowRoom, SymbolFont,
-    ThemeScript,
+    MISSING_COMPLEX, MISSING_COMPLEX_ARABIC_SERIF, MISSING_COMPLEX_SERIF, MISSING_SYMBOL_OTHER,
+    MISSING_SYMBOL_ROMAN, MISSING_THAI_OTHER, MISSING_THAI_SERIF, MISSING_UNICODE_SYMBOL,
+    MISSING_WITH_THEME, MISSING_WITHOUT_THEME, MathRoom, NON_BREAKING_HYPHEN, OPERATOR_BREAK_SPACE,
+    RunLines, SOFT_HYPHEN, ScriptMove, ScriptScale, ShadowRoom, SymbolFont, ThemeScript,
 };
 use crate::FaceMetrics;
 use crate::font_choice::HELVETICA;
@@ -148,6 +149,29 @@ impl ShaperSettings {
 }
 
 impl ShaperSettings {
+    /// The integer average-width scale ratio `(floor(average * percent / 100), average)` for a
+    /// character-scaled run (`w:w`) under `ScaledSteps::NominalSum`, or `None` outside scaled
+    /// runs, on targets using `ScaledSteps::DrawnSize`, or when the ratio is degenerate.
+    #[must_use]
+    pub(super) fn average_width_scale(
+        self,
+        percent: Option<i64>,
+        average: i64,
+    ) -> Option<(i64, i64)> {
+        // quirk: ScaledSteps::NominalSum (src/quirks.rs)
+        match self.quirks.scaled_steps {
+            crate::quirks::ScaledSteps::DrawnSize => None,
+            crate::quirks::ScaledSteps::NominalSum => {
+                let percent = percent.filter(|&p| p > 0 && p != f_office_units::scale::PERCENT)?;
+                if average <= 0 {
+                    return None;
+                }
+                let scaled = (average * percent).div_euclid(f_office_units::scale::PERCENT);
+                (scaled > 0).then_some((scaled, average))
+            }
+        }
+    }
+
     /// The room in its line of the shadow, glow, and reflection of a run's text with line
     /// `(ascent, descent, size)` (the full size of a superscript or a subscript): on a target
     /// whose shadows of text take a share of their lengths by the size (`TextShadows::Scaled`),
@@ -326,13 +350,20 @@ impl ShaperSettings {
 
     /// The table that a pair of glyphs `(left, right)` in a kerned run reads, by the target's
     /// variant in the document's mode (`KerningTableRead::for_pair`), or `None` where the target
-    /// suppresses kerning across either character.
-    pub(crate) fn kerning_table(self, left: char, right: char) -> Option<crate::KerningTable> {
+    /// suppresses kerning across either character or skips legacy `kern`-table fallback when
+    /// OpenType features are active (`open_type_legacy_face`).
+    pub(crate) fn kerning_table(
+        self,
+        left: char,
+        right: char,
+        open_type_legacy_face: bool,
+    ) -> Option<crate::KerningTable> {
         // quirk: KerningTableRead (src/quirks.rs), whose variant the document's mode takes.
         self.quirks.kerning_table_read.for_pair(
             self.mode_rules,
             self.shown_char(left),
             self.shown_char(right),
+            open_type_legacy_face,
         )
     }
 
@@ -535,21 +566,29 @@ impl ShaperSettings {
 
     /// The family that a named font that is missing gives way to: in a document with a theme
     /// (`themed`) Calibri and without one Cambria; or under `MissingFontFallback::ByFontTable`
-    /// Cambria when the font table, which `entry` reads, has no entry for the font or its
+    /// a symbol-charset (`w:charset="02"`) fallback (`Segoe UI Symbol` for `OpenSymbol` /
+    /// `StarSymbol`, `Symbol` for `roman` or pictorial PANOSE `05`, `Wingdings` for absent/`00`
+    /// PANOSE), a non-WGL4 Arabic/Hebrew/Thai or Vietnamese (`w:charset="A3"`) script fallback,
+    /// a classic Windows family-name prefix fallback (`Times*`/`Tms Rmn*`/`New York*`/`CG Times*`
+    /// -> `Times New Roman`, `Arial*`/`Helv*`/`Geneva*` -> `Arial`, `Courier*` -> `Courier New`,
+    /// `Palatino*` -> `Palatino Linotype`, `MS Sans Serif*` -> `Microsoft Sans Serif`,
+    /// `CG Omega*` -> `Candara`), Cambria when the font table has no entry for the font or its
     /// entry's font class is roman, and Calibri otherwise.
     pub(crate) fn missing_font_fallback(
         self,
         themed: bool,
-        entry: impl FnOnce() -> FontEntry,
+        family: &FamilyName,
+        entry: impl FnOnce() -> (
+            FontEntry,
+            Option<crate::styles::SymbolCharset>,
+            Option<crate::styles::EntryScript>,
+        ),
     ) -> FamilyName {
         match self.quirks.missing_font_fallback {
             MissingFontFallback::ByTheme if themed => MISSING_WITH_THEME,
             MissingFontFallback::ByTheme => MISSING_WITHOUT_THEME,
             // quirk: MissingFontFallback::ByFontTable (src/quirks.rs)
-            MissingFontFallback::ByFontTable => match entry() {
-                FontEntry::Absent | FontEntry::Class(FontClass::Roman) => MISSING_WITHOUT_THEME,
-                FontEntry::NoClass | FontEntry::Class(_) => MISSING_WITH_THEME,
-            },
+            MissingFontFallback::ByFontTable => by_font_table_fallback(family, entry()),
         }
     }
 
@@ -827,5 +866,48 @@ impl StandInLines {
     pub(crate) fn of_family(self, family: &str) -> bool {
         // quirk: HelveticaLine
         family != HELVETICA || self.0 == HelveticaLine::TwelveTenthsEm
+    }
+}
+
+/// Resolves a missing Latin font under `MissingFontFallback::ByFontTable`.
+fn by_font_table_fallback(
+    family: &FamilyName,
+    entry: (
+        FontEntry,
+        Option<crate::styles::SymbolCharset>,
+        Option<crate::styles::EntryScript>,
+    ),
+) -> FamilyName {
+    use crate::styles::{EntryScript, SymbolCharset};
+    match entry {
+        (_, Some(_), _) if family.is("OpenSymbol") || family.is("StarSymbol") => {
+            MISSING_UNICODE_SYMBOL
+        }
+        (_, Some(SymbolCharset::Pictorial), _)
+        | (FontEntry::Class(FontClass::Roman), Some(SymbolCharset::Any), _) => MISSING_SYMBOL_ROMAN,
+        (_, Some(SymbolCharset::Any), _) => MISSING_SYMBOL_OTHER,
+        (FontEntry::Class(FontClass::Roman), None, Some(EntryScript::Arabic)) => {
+            MISSING_COMPLEX_ARABIC_SERIF
+        }
+        (FontEntry::Class(FontClass::Roman), None, Some(EntryScript::Hebrew)) => {
+            MISSING_COMPLEX_SERIF
+        }
+        (FontEntry::Class(FontClass::Roman), None, Some(EntryScript::Thai)) => MISSING_THAI_SERIF,
+        (FontEntry::NoClass | FontEntry::Class(_), None, Some(EntryScript::Thai)) => {
+            MISSING_THAI_OTHER
+        }
+        (FontEntry::NoClass | FontEntry::Class(_), None, Some(_)) => MISSING_COMPLEX,
+        (class, None, None) | (class @ FontEntry::Absent, None, Some(_)) => {
+            if let Some(prefix) = super::classic_prefix_fallback(family) {
+                prefix
+            } else if matches!(
+                class,
+                FontEntry::Absent | FontEntry::Class(FontClass::Roman)
+            ) {
+                MISSING_WITHOUT_THEME
+            } else {
+                MISSING_WITH_THEME
+            }
+        }
     }
 }

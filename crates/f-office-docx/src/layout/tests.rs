@@ -7,8 +7,10 @@ use super::line::height::{
     text_baseline, text_below_object, text_end, twips_rest,
 };
 use super::line::shift::{
-    CenteredEnd, MarkSides, Shift, SpaceShares, aligned_as_last, compressed_marks, end_mark_blank,
-    end_mark_share, inner_mark_shrink_before, shift, spread_over_gaps,
+    AutoSpaceSpread, CenteredEnd, MarkShrink, MarkSides, Shift, SpaceShares, aligned_as_last,
+    centered_end_mode15, compressed_marks, compressed_marks_and_auto_space, east_asian_gap_spread,
+    end_mark_blank, end_mark_share, inner_mark_shrink_before, inner_shrink_capacity, shift,
+    spread_over_gaps, widen_end_mark_room,
 };
 use super::measure::{
     JUSTIFIED_SHRINK, WORD_PERFECT_SHRINK, balanced_spaces, place_in_paragraph, shrink,
@@ -2052,18 +2054,18 @@ fn justification_spreads_over_inner_spaces() {
         .space_shares(line, mark_shrink)
     };
     assert_eq!(
-        shares(&line, Length::ZERO),
+        shares(&line, MarkShrink::None),
         SpaceShares {
             per_space: Length::from_units(15),
             rest: Length::from_units(1),
         }
     );
     assert_eq!(
-        shares(&Line::default(), Length::ZERO),
+        shares(&Line::default(), MarkShrink::None),
         SpaceShares::default()
     );
     assert_eq!(
-        shares(&line, Length::from_units(-2)),
+        shares(&line, MarkShrink::Uniform(Length::from_units(-2))),
         SpaceShares::default()
     );
 }
@@ -2120,19 +2122,21 @@ fn keeps_latin_spaces_and_spaces_beyond_a_tab() {
 
 #[test]
 fn balanced_spaces_matches_consecutive_leading_break_cjk_and_nbsp_rules() {
-    let cases: [(&str, &[usize]); 12] = [
+    let cases: [(&str, &[(usize, bool)]); 14] = [
         ("A B", &[]),
-        ("A  B", &[1, 2]),
-        (" A", &[0]),
-        ("A\n B", &[2]),
-        ("A\t B", &[2]),
-        ("A 文", &[1]),
-        ("文 B", &[1]),
+        ("A  B", &[(1, false), (2, false)]),
+        (" A", &[(0, false)]),
+        ("A\n B", &[(2, false)]),
+        ("A\t B", &[(2, false)]),
+        ("A 文", &[(1, false)]),
+        ("文 B", &[(1, false)]),
+        ("文 字", &[(1, true)]),
+        ("文  字", &[(1, false), (2, false)]),
         ("A\u{00A0}B", &[]),
-        ("A\u{00A0}\u{00A0}B", &[1, 2]),
+        ("A\u{00A0}\u{00A0}B", &[(1, false), (2, false)]),
         ("\u{00A0}\u{00A0}B", &[]),
         ("文\u{00A0}\u{00A0}字", &[]),
-        ("A \u{00A0}B", &[1, 2]),
+        ("A \u{00A0}B", &[(1, false), (2, false)]),
     ];
     for (text, expected) in cases {
         let pieces: Vec<Piece> = text
@@ -2143,7 +2147,11 @@ fn balanced_spaces_matches_consecutive_leading_break_cjk_and_nbsp_rules() {
                 _ => Piece::Glyph(Glyph::plain(FaceIndex::nth(0), ch)),
             })
             .collect();
-        assert_eq!(balanced_spaces(&pieces), expected, "case {text:?}");
+        let got: Vec<(usize, bool)> = balanced_spaces(&pieces)
+            .into_iter()
+            .map(|s| (s.index, s.between_east_asian))
+            .collect();
+        assert_eq!(got, expected, "case {text:?}");
     }
 
     // Ligature continuations (`part: true`) and zero-width anchors do not act as line starts.
@@ -2156,7 +2164,7 @@ fn balanced_spaces_matches_consecutive_leading_break_cjk_and_nbsp_rules() {
         Piece::Glyph(Glyph::plain(FaceIndex::nth(0), ' ')),
         Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'x')),
     ];
-    assert_eq!(balanced_spaces(&pieces), Vec::<usize>::new());
+    assert_eq!(balanced_spaces(&pieces), Vec::new());
 }
 
 /// A line of `text` whose characters are 10 wide.
@@ -2272,8 +2280,8 @@ fn a_centered_end_mark_shares_the_overrun_with_the_inner_marks() {
     assert_eq!(end_mark_share(&one, u(2), sides, (shares, u(1))), None);
     // Past the quarter, the comma and the full stop each take half the overrun, and the gap
     // before the stop gives what is left after its right quarter.
-    let (shrink, share) = end_mark_share(&one, u(10), sides, (shares, u(1))).unwrap();
-    assert_eq!(shrink, u(-5));
+    let (shrink, _, share) = end_mark_share(&one, u(10), sides, (shares, u(1))).unwrap();
+    assert_eq!(shrink.for_half(u(5)), u(-5));
     assert_eq!((share.before(3), share.before(4)), (u(0), u(-3)));
     // A mark that does not stand in the middle of its em, and sides that do not split, share
     // nothing.
@@ -2303,14 +2311,14 @@ fn a_centered_end_marks_share_below_its_quarter_widens_the_last_gaps() {
     {
         glyph.advance = u(100);
     }
-    let (shrink, share) = end_mark_share(&three, u(30), sides, (shares, u(4))).unwrap();
-    assert_eq!(shrink, u(-8));
+    let (shrink, _, share) = end_mark_share(&three, u(30), sides, (shares, u(4))).unwrap();
+    assert_eq!(shrink.for_half(u(5)), u(-8));
     let befores = |share: super::line::shift::EndMarkShare| -> Vec<i64> {
         (0..8).map(|index| share.before(index).units()).collect()
     };
     assert_eq!(befores(share), [0, 0, 0, 0, 4, 4, 4, 5]);
     // With dots of 1, every gap before the stop widens, no more.
-    let (_, share) = end_mark_share(&three, u(30), sides, (shares, u(1))).unwrap();
+    let (_, _, share) = end_mark_share(&three, u(30), sides, (shares, u(1))).unwrap();
     assert_eq!(befores(share), [0, 2, 2, 2, 2, 2, 2, 5]);
 }
 
@@ -2334,17 +2342,27 @@ fn where_word_may_hang_a_mark_a_centered_end_mark_stays_within_the_line() {
     };
     assert_eq!(
         kept(5),
-        Some((u(-5), super::line::shift::EndMarkShare::default()))
+        Some((
+            MarkShrink::Floor(u(0)),
+            super::line::shift::AutoSpaceSpread::default(),
+            super::line::shift::EndMarkShare::default()
+        ))
     );
     assert_eq!(kept(2), None);
     // A rest of up to the quarter past the comma's half comes from the characters, one dot
     // each from the end: the full stop's dot lies past the width, and the gap before it gives
     // the other.
-    let (shrink, share) = kept(7).unwrap();
-    assert_eq!((shrink, befores(share)), (u(-5), vec![0, 0, 0, 0, -1]));
+    let (shrink, _, share) = kept(7).unwrap();
+    assert_eq!(
+        (shrink.for_half(u(5)), befores(share)),
+        (u(-5), vec![0, 0, 0, 0, -1])
+    );
     // Past that, the full stop takes a share as where the paragraph hangs no mark.
-    let (shrink, share) = kept(10).unwrap();
-    assert_eq!((shrink, befores(share)), (u(-5), vec![0, 0, 0, 0, -3]));
+    let (shrink, _, share) = kept(10).unwrap();
+    assert_eq!(
+        (shrink.for_half(u(5)), befores(share)),
+        (u(-5), vec![0, 0, 0, 0, -3])
+    );
 }
 
 #[test]
@@ -2362,14 +2380,14 @@ fn where_word_may_hang_a_mark_the_characters_give_the_rest_in_rounds_of_dots() {
         }
     }
     let befores = |dot| -> Vec<i64> {
-        let (shrink, share) = end_mark_share(
+        let (shrink, _, share) = end_mark_share(
             &one,
             u(75),
             MarkSides::Centered,
             (CenteredEnd::StaysIn, u(dot)),
         )
         .unwrap();
-        assert_eq!(shrink, u(-50));
+        assert_eq!(shrink.for_half(u(50)), u(-50));
         (0..5).map(|index| share.before(index).units()).collect()
     };
     assert_eq!(befores(4), [0, -4, -4, -4, -4]);
@@ -2404,14 +2422,24 @@ fn japanese_middle_dot_counts_and_splits_shrink_only_for_japanese() {
     assert_eq!(compressed_marks(&jp_dot, u(-20), MarkSides::Centered), None);
     assert_eq!(
         (0..jp_dot.placed.len())
-            .map(|index| inner_mark_shrink_before(&jp_dot, index, u(-10), MarkSides::Japanese))
+            .map(|index| inner_mark_shrink_before(
+                &jp_dot,
+                index,
+                MarkShrink::Uniform(u(-10)),
+                MarkSides::Japanese
+            ))
             .collect::<Vec<_>>(),
         [u(0), u(0), u(-5), u(-5), u(0)]
     );
     let jp_comma = line_of("所属、役職");
     assert_eq!(
         (0..jp_comma.placed.len())
-            .map(|index| inner_mark_shrink_before(&jp_comma, index, u(-10), MarkSides::Japanese))
+            .map(|index| inner_mark_shrink_before(
+                &jp_comma,
+                index,
+                MarkShrink::Uniform(u(-10)),
+                MarkSides::Japanese
+            ))
             .collect::<Vec<_>>(),
         [u(0), u(0), u(0), u(-10), u(0)]
     );
@@ -2431,7 +2459,12 @@ fn closed_kerned_punctuation_marks_do_not_shrink_a_second_time() {
     );
     assert_eq!(
         (0..tw_pair.placed.len())
-            .map(|index| inner_mark_shrink_before(&tw_pair, index, u(-20), MarkSides::Centered))
+            .map(|index| inner_mark_shrink_before(
+                &tw_pair,
+                index,
+                MarkShrink::Uniform(u(-20)),
+                MarkSides::Centered
+            ))
             .collect::<Vec<_>>(),
         [u(0), u(0), u(-10), u(-10)]
     );
@@ -2447,7 +2480,12 @@ fn closed_kerned_punctuation_marks_do_not_shrink_a_second_time() {
     );
     assert_eq!(
         (0..cn_opens.placed.len())
-            .map(|index| inner_mark_shrink_before(&cn_opens, index, u(-20), MarkSides::BlankHalf))
+            .map(|index| inner_mark_shrink_before(
+                &cn_opens,
+                index,
+                MarkShrink::Uniform(u(-20)),
+                MarkSides::BlankHalf
+            ))
             .collect::<Vec<_>>(),
         [u(0), u(-20), u(0), u(0)]
     );
@@ -2459,7 +2497,7 @@ fn a_centered_mark_gives_up_half_its_share_on_each_side_and_the_line_total_stays
     let line = line_of("永，永）永，");
     let shrinks = |sides| {
         (0..line.placed.len())
-            .map(|index| inner_mark_shrink_before(&line, index, u(-10), sides))
+            .map(|index| inner_mark_shrink_before(&line, index, MarkShrink::Uniform(u(-10)), sides))
             .collect::<Vec<_>>()
     };
     // The inner comma moves by half the share and the ideograph after it by the whole share;
@@ -2493,6 +2531,452 @@ fn room_left_spreads_over_the_gaps_of_a_line_without_spaces() {
     // Only the gaps that touch a full-width character take a share.
     assert_eq!(spread_over_gaps(&line_of("永abc永"), u(10)), u(5));
     assert_eq!(spread_over_gaps(&line_of("www.abc"), u(10)), Length::ZERO);
+}
+
+fn line_with_auto_space(text: &str, auto_at: &[(usize, i64)]) -> Line {
+    let mut line = line_of(text);
+    for &(i, w) in auto_at {
+        if let Piece::Glyph(g) = &mut line.placed[i].piece {
+            g.trailing_auto_space = Length::from_units(w);
+        }
+    }
+    line
+}
+
+#[test]
+fn east_asian_gap_spread_expands_auto_space_before_full_width_gaps() {
+    let u = Length::from_units;
+    // "永永1永永" has 4 full-width gaps (indices 1,2,3,4) and 2 autoSpace gaps (before 2 and 3).
+    let no_sp = line_with_auto_space("永永1永永", &[(1, 40), (2, 40)]);
+    let (auto, gap, sp) = east_asian_gap_spread(&no_sp, u(60), None, |_| Length::ZERO);
+    assert_eq!((gap, sp), (Length::ZERO, None));
+    assert_eq!(
+        (
+            auto.before(&no_sp, 1),
+            auto.before(&no_sp, 2),
+            auto.before(&no_sp, 3)
+        ),
+        (Length::ZERO, u(30), u(30))
+    );
+    // Past the 80-unit autoSpace cap, the leftover 40 spreads equally over all 4 full-width gaps.
+    let (auto, gap, sp) = east_asian_gap_spread(&no_sp, u(120), None, |_| Length::ZERO);
+    assert_eq!((gap, sp), (u(10), None));
+    assert_eq!(
+        (auto.before(&no_sp, 2), auto.before(&no_sp, 3)),
+        (u(40), u(40))
+    );
+    // Unequal autoSpace widths share proportionally (40:30).
+    let unequal = line_with_auto_space("永1永", &[(0, 40), (1, 30)]);
+    let (auto, gap, _) = east_asian_gap_spread(&unequal, u(70), None, |_| Length::ZERO);
+    assert_eq!(gap, Length::ZERO);
+    assert_eq!(
+        (auto.before(&unequal, 1), auto.before(&unequal, 2)),
+        (u(40), u(30))
+    );
+}
+
+#[test]
+fn east_asian_gap_spread_caps_spaces_and_spills_to_auto_space() {
+    let u = Length::from_units;
+    // 1 ASCII space (advance 10) + 2 autoSpace (40 each) + 2 CJK gaps ("永a a永"):
+    // Mode 15+ caps the space at half its width (5), mode <=14 at its supplied target cap (10).
+    let mixed = line_with_auto_space("永a a永", &[(0, 40), (3, 40)]);
+    let (auto15, gap15, sp15) = east_asian_gap_spread(&mixed, u(45), None, |_| Length::ZERO);
+    assert_eq!((gap15, sp15), (Length::ZERO, Some(u(5))));
+    assert_eq!(
+        (auto15.before(&mixed, 1), auto15.before(&mixed, 4)),
+        (u(20), u(20))
+    );
+    let (auto14, gap14, sp14) = east_asian_gap_spread(&mixed, u(45), Some(u(10)), |_| Length::ZERO);
+    assert_eq!((gap14, sp14), (Length::ZERO, Some(u(10))));
+    assert_eq!(
+        (auto14.before(&mixed, 1), auto14.before(&mixed, 4)),
+        (u(17), u(17))
+    );
+    // Pure Latin line with ASCII space stays completely uncapped in both mode 15+ and mode <=14.
+    let latin = line_of("abc def");
+    assert_eq!(
+        (
+            east_asian_gap_spread(&latin, u(100), None, |_| Length::ZERO),
+            east_asian_gap_spread(&latin, u(100), Some(u(5)), |_| Length::ZERO),
+        ),
+        (
+            (AutoSpaceSpread::default(), Length::ZERO, None),
+            (AutoSpaceSpread::default(), Length::ZERO, None),
+        )
+    );
+}
+
+#[test]
+fn east_asian_gap_spread_counts_consecutive_balanced_spaces() {
+    let u = Length::from_units;
+    // Consecutive balanced spaces between full-width glyphs widen their own advances (not the gap
+    // before a balanced space after Latin): "永  永" has 3 gaps (`永-s1`, `s1-s2`, `s2-永`).
+    let mut balanced = line_of("永  永");
+    for i in [1, 2] {
+        if let Piece::Glyph(g) = &mut balanced.placed[i].piece {
+            g.space = crate::text::SpaceKind::Balanced;
+        }
+    }
+    let (_, gap_bal, sp_bal) =
+        east_asian_gap_spread(&balanced, u(30), Some(u(0)), |_| Length::ZERO);
+    assert_eq!((gap_bal, sp_bal), (u(10), None));
+    // Between Latin letters ("a  b"), only `s1-s2` and `s2-b` spread (2 gaps); `a-s1` stays 0.
+    let mut latin_bal = line_of("a  b");
+    for i in [1, 2] {
+        if let Piece::Glyph(g) = &mut latin_bal.placed[i].piece {
+            g.space = crate::text::SpaceKind::Balanced;
+        }
+    }
+    assert_eq!(
+        east_asian_gap_spread(&latin_bal, u(20), Some(u(0)), |_| Length::ZERO),
+        (AutoSpaceSpread::default(), u(10), None)
+    );
+    // Mode 15+: stretched spaces between full-width glyphs are not double-counted in Phase 3:
+    // "永永  永永" has 2 C-C gaps + 2 spaces = 4 Phase-3 slots (not 6).
+    // Space width 10 each -> half-cap = 10; spread = 22 -> remaining = 12 -> 3 per slot ->
+    // gap_extra = 3, space_spread = 10 + 3 * 2 = 16.
+    // Pre-mode-15: spaces take their target cap in Phase 1, then Phase 3 spreads over all 5 gaps
+    // (`永|永`, `永|s1`, `s1|s2`, `s2|永`, `永|永`): remaining 15 -> 3 per gap, space_spread = cap.
+    let free_sp = line_of("永永  永永");
+    let (_, gap_free15, sp_free15) = east_asian_gap_spread(&free_sp, u(22), None, |_| Length::ZERO);
+    let (_, gap_free14, sp_free14) =
+        east_asian_gap_spread(&free_sp, u(25), Some(u(10)), |_| Length::ZERO);
+    assert_eq!(
+        (gap_free15, sp_free15, gap_free14, sp_free14),
+        (u(3), Some(u(16)), u(3), Some(u(10)))
+    );
+}
+
+#[test]
+fn balanced_stretch_and_shrink_follow_spread_sign() {
+    let u = Length::from_units;
+    let space_line = |kind| {
+        let mut line = line_of("永 a");
+        if let Piece::Glyph(g) = &mut line.placed[1].piece {
+            g.space = kind;
+        }
+        line
+    };
+    let stretch_only = space_line(crate::text::SpaceKind::BalancedStretch);
+    let shrink_only = space_line(crate::text::SpaceKind::BalancedShrink);
+    let neg = Shift {
+        offset: Length::ZERO,
+        spread: u(-10),
+    };
+    assert_eq!(
+        (
+            crate::lines::stretches(&stretch_only.placed[1].piece),
+            crate::lines::shrinks_space(&stretch_only.placed[1].piece),
+            crate::lines::stretches(&shrink_only.placed[1].piece),
+            crate::lines::shrinks_space(&shrink_only.placed[1].piece),
+            east_asian_gap_spread(&shrink_only, u(20), Some(u(0)), |_| Length::ZERO),
+            neg.space_shares(&stretch_only, MarkShrink::None).per_space,
+            neg.space_shares(&shrink_only, MarkShrink::None).per_space,
+        ),
+        (
+            true,
+            false,
+            false,
+            true,
+            (AutoSpaceSpread::default(), u(10), None),
+            Length::ZERO,
+            u(-10),
+        )
+    );
+}
+
+#[test]
+fn compressed_marks_cap_at_half_em_and_spill_overrun_into_auto_space() {
+    let u = Length::from_units;
+    let mut line = line_of("永，永1永");
+    if let Piece::Glyph(g) = &mut line.placed[1].piece {
+        g.advance = u(100);
+    }
+    if let Piece::Glyph(g) = &mut line.placed[2].piece {
+        g.trailing_auto_space = u(25);
+    }
+    if let Piece::Glyph(g) = &mut line.placed[3].piece {
+        g.trailing_auto_space = u(25);
+    }
+    // Overrun within the comma's 50-unit blank half shrinks only the comma.
+    let (shrink, auto, excess) =
+        compressed_marks_and_auto_space(&line, u(-30), MarkSides::BlankHalf, false).unwrap();
+    assert_eq!(
+        (shrink.for_half(u(50)), auto.before(&line, 3), excess),
+        (u(-30), Length::ZERO, Length::ZERO)
+    );
+    // Overrun beyond 50 caps the comma at -50 and spills the remaining -20 into autoSpace.
+    let (shrink, auto, excess) =
+        compressed_marks_and_auto_space(&line, u(-70), MarkSides::BlankHalf, false).unwrap();
+    assert_eq!(
+        (
+            shrink.for_half(u(50)),
+            auto.before(&line, 3),
+            auto.before(&line, 4),
+            excess
+        ),
+        (u(-50), u(-10), u(-10), Length::ZERO)
+    );
+    // Inner shrink capacity is inner blank halves (50) plus half of autoSpace (25) = 75.
+    assert_eq!(inner_shrink_capacity(&line, MarkSides::BlankHalf), u(75));
+}
+
+#[test]
+fn compressed_auto_space_shrinks_without_marks_even_with_stretched_spaces() {
+    let u = Length::from_units;
+    let mut line = line_of("永1永 a b");
+    if let Piece::Glyph(g) = &mut line.placed[0].piece {
+        g.trailing_auto_space = u(30);
+    }
+    if let Piece::Glyph(g) = &mut line.placed[1].piece {
+        g.trailing_auto_space = u(30);
+    }
+    let (shrink, auto, excess) =
+        compressed_marks_and_auto_space(&line, u(-20), MarkSides::BlankHalf, false).unwrap();
+    assert_eq!(
+        (shrink, auto.before(&line, 1), auto.before(&line, 2), excess),
+        (MarkShrink::None, u(-10), u(-10), Length::ZERO)
+    );
+}
+
+fn sized_line(text: &str, advances: &[i64]) -> Line {
+    let u = Length::from_units;
+    let mut line = line_of(text);
+    for (placed, &adv) in line.placed.iter_mut().zip(advances) {
+        placed.advance = u(adv);
+        if let Piece::Glyph(g) = &mut placed.piece {
+            g.advance = u(adv);
+        }
+    }
+    line
+}
+
+fn mark_shrinks(line: &Line, shrink: MarkShrink, sides: MarkSides) -> Vec<i64> {
+    (0..line.placed.len())
+        .map(|i| inner_mark_shrink_before(line, i, shrink, sides).units())
+        .collect()
+}
+
+#[test]
+fn mixed_size_punctuation_uses_floor_before_mode15_and_proportional_from_mode15() {
+    let u = Length::from_units;
+    let check = |line: &Line, free: i64, proportional: bool, want: &[i64], want_excess: i64| {
+        let (shrink, _, excess) =
+            compressed_marks_and_auto_space(line, u(free), MarkSides::BlankHalf, proportional)
+                .unwrap();
+        assert_eq!(
+            (mark_shrinks(line, shrink, MarkSides::BlankHalf), excess),
+            (want.to_vec(), u(want_excess))
+        );
+    };
+
+    // 16pt + 14pt commas (halves 80 and 70, cap 150), overrun 50.
+    let pair_16_14 = sized_line("永，永，永", &[160, 160, 140, 140, 160]);
+    check(&pair_16_14, -50, false, &[0, 0, -30, 0, -20], 0);
+    check(&pair_16_14, -50, true, &[0, 0, -27, 0, -24], 0);
+
+    // 16pt + 8pt commas (halves 80 and 40, cap 120), overrun 30: mode <=14 clamps 8pt at 0.
+    let pair_16_8 = sized_line("永，永，永", &[160, 160, 80, 80, 160]);
+    check(&pair_16_8, -30, false, &[0, 0, -35, 0, 0], 5);
+    check(&pair_16_8, -30, true, &[0, 0, -20, 0, -10], 0);
+
+    // 16pt （ (80) + 8pt ， (40) + 12pt ） (60), cap 180, overrun 45.
+    let triple = sized_line("永（永，永）永", &[160, 160, 80, 80, 120, 120, 160]);
+    check(&triple, -45, false, &[0, -35, 0, 0, 0, 0, -15], 5);
+    check(&triple, -45, true, &[0, -20, 0, 0, -10, 0, -15], 0);
+}
+
+#[test]
+fn mixed_size_punctuation_saturates_into_auto_space_and_shares_centered_end_mode15() {
+    let u = Length::from_units;
+    // Saturation spilling into autoSpace: each mark gives its own full blank half (-80 and -40).
+    let mut with_auto = sized_line("永，永，1永", &[160, 160, 80, 80, 120, 120]);
+    if let Piece::Glyph(g) = &mut with_auto.placed[3].piece {
+        g.trailing_auto_space = u(30);
+    }
+    if let Piece::Glyph(g) = &mut with_auto.placed[4].piece {
+        g.trailing_auto_space = u(30);
+    }
+    let (sat, auto, excess) =
+        compressed_marks_and_auto_space(&with_auto, u(-140), MarkSides::BlankHalf, false).unwrap();
+    assert_eq!(
+        (
+            mark_shrinks(&with_auto, sat, MarkSides::BlankHalf),
+            auto.before(&with_auto, 4),
+            auto.before(&with_auto, 5),
+            excess
+        ),
+        (vec![0, 0, -80, 0, -40, 0], u(-10), u(-10), Length::ZERO)
+    );
+
+    // Mode 15 centered end mark with mixed sizes: 16pt ， (80) + 8pt ， (40) + end 8pt 。 (q=20).
+    let centered = sized_line("永，永，永。", &[160, 160, 80, 80, 80, 80]);
+    let (shrink, _, share) = centered_end_mode15(
+        &centered,
+        u(70),
+        MarkSides::Centered,
+        CenteredEnd::StaysIn,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            mark_shrinks(&centered, shrink, MarkSides::Centered),
+            share.before(5)
+        ),
+        (vec![0, -20, -20, -10, -10, 0], u(-10))
+    );
+}
+
+#[test]
+fn widens_unjustified_end_mark_room_in_whole_dots_from_the_end() {
+    let u = Length::from_units;
+    let line = line_of("甲乙丙丁戊，");
+    // 6 characters, 15 dots of room -> 15 / 6 = 2 dots every gap, 15 % 6 = 3 -> last 2 gaps +1.
+    let share = widen_end_mark_room(&line, u(15), u(1)).unwrap();
+    let gaps: Vec<i64> = (1..line.placed.len())
+        .map(|i| share.before(i).units())
+        .collect();
+    assert_eq!(gaps, vec![2, 2, 2, 3, 3]);
+    assert_eq!(widen_end_mark_room(&line, Length::ZERO, u(1)), None);
+}
+
+#[test]
+fn centered_end_mark_mode15_shares_quarters_with_inner_marks() {
+    let u = Length::from_units;
+    let mut one = line_of("永、永永，");
+    for placed in &mut one.placed {
+        if let Piece::Glyph(g) = &mut placed.piece {
+            g.advance = u(120);
+        }
+    }
+    // quarter = 30; overrun = 50 > 30 with 1 inner mark -> 3 quarters total.
+    // StaysIn shares full overrun (-50 / 3 = -17 each quarter, -34 inner mark);
+    // Shares lets right quarter hang past margin (-(50 - 30) / 3 = -7 each quarter, -14 inner).
+    let (shrink_in, _, share_in) = centered_end_mode15(
+        &one,
+        u(50),
+        MarkSides::Centered,
+        CenteredEnd::StaysIn,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        (shrink_in.for_half(u(60)), share_in.before(4)),
+        (u(-34), u(-17))
+    );
+    let (shrink_out, _, share_out) =
+        centered_end_mode15(&one, u(50), MarkSides::Centered, CenteredEnd::Shares, false).unwrap();
+    assert_eq!(
+        (shrink_out.for_half(u(60)), share_out.before(4)),
+        (u(-14), u(-7))
+    );
+    // With no inner mark, only the end mark's left quarter takes -(over - quarter).
+    let mut none = line_of("永永永永，");
+    for placed in &mut none.placed {
+        if let Piece::Glyph(g) = &mut placed.piece {
+            g.advance = u(120);
+        }
+    }
+    let (shrink_none, _, share_none) = centered_end_mode15(
+        &none,
+        u(50),
+        MarkSides::Centered,
+        CenteredEnd::StaysIn,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        (shrink_none, share_none.before(4)),
+        (MarkShrink::None, u(-20))
+    );
+}
+
+#[test]
+fn centered_end_marks_cap_and_spill_into_auto_space() {
+    let u = Length::from_units;
+    let wide = |text: &str, auto_at: Option<(usize, i64)>| {
+        let mut line = line_of(text);
+        for placed in &mut line.placed {
+            if let Piece::Glyph(g) = &mut placed.piece {
+                g.advance = u(120);
+            }
+        }
+        if let Some((idx, gap)) = auto_at
+            && let Some(Placed {
+                piece: Piece::Glyph(g),
+                ..
+            }) = line.placed.get_mut(idx)
+        {
+            g.trailing_auto_space = u(gap);
+        }
+        line
+    };
+    let one = wide("永、永永，", None);
+    let (shrink_small, _, share_small) = centered_end_mode15(
+        &one,
+        u(20),
+        MarkSides::Centered,
+        CenteredEnd::StaysIn,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        (shrink_small.for_half(u(60)), share_small.before(4)),
+        (u(-14), u(-7))
+    );
+
+    // With autoSpaceDN (30, half = 15): marks_cap = 60 + 30 = 90, StaysIn cap = 105.
+    let with_auto = wide("永、1永。", Some((2, 30)));
+    let (shrink_spill, auto_spill, share_spill) = centered_end_mode15(
+        &with_auto,
+        u(100),
+        MarkSides::Centered,
+        CenteredEnd::StaysIn,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            shrink_spill.for_half(u(60)),
+            share_spill.before(4),
+            auto_spill.before(&with_auto, 3)
+        ),
+        (u(-60), u(-30), u(-10))
+    );
+    let (shrink_hang_q, auto_hang_q, share_hang_q) = centered_end_mode15(
+        &with_auto,
+        u(114),
+        MarkSides::Centered,
+        CenteredEnd::StaysIn,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            shrink_hang_q.for_half(u(60)),
+            share_hang_q.before(4),
+            auto_hang_q.before(&with_auto, 3)
+        ),
+        (u(-56), u(-28), Length::ZERO)
+    );
+    // Pre-mode-15 end_mark_share also includes auto_cap in staying_in and spills past marks_cap.
+    let (m14_shrink, m14_auto, m14_share) = end_mark_share(
+        &with_auto,
+        u(126),
+        MarkSides::Centered,
+        (CenteredEnd::StaysIn, u(1)),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            m14_shrink.for_half(u(60)),
+            m14_share.before(4),
+            m14_auto.before(&with_auto, 3)
+        ),
+        (u(-60), u(-30), u(-6))
+    );
 }
 
 #[test]

@@ -4,7 +4,8 @@
 use f_office_units::Length;
 
 use crate::layout::testing::{
-    NORMAL, filler, find, find_all, lay_out, on_base_with, p, pass_with, passes_mode, table,
+    NORMAL, filler, find, find_all, lay_out, on_base_with, p, pass_with, passes_mode,
+    passes_mode_on, table,
 };
 use crate::numbering::Numbering;
 use crate::quirks::FloatingTableBreaks;
@@ -237,6 +238,76 @@ fn keeps_the_space_after_the_paragraph_before_a_table_with_room_beside_it() {
     );
     let without = lay_out(&(spaced_a() + &p("b")), NORMAL, None);
     assert_eq!(find(&with_table, 'b').2, find(&without, 'b').2);
+}
+
+fn spaced_p(ch: &str, before: u32, after: u32) -> String {
+    format!(
+        r#"<w:p><w:pPr><w:spacing w:before="{before}" w:after="{after}"/></w:pPr><w:r><w:t>{ch}</w:t></w:r></w:p>"#
+    )
+}
+
+fn spaced_gap(after: u32) -> i64 {
+    let list = lay_out(
+        &(spaced_p("a", 0, after) + &spaced_p("b", 0, 0)),
+        NORMAL,
+        None,
+    );
+    find(&list, 'b').2 - find(&list, 'a').2
+}
+
+#[test]
+fn consumes_space_after_before_a_narrow_floating_table_without_collapsing() {
+    let (gap_120, gap_360, gap_480) = (spaced_gap(120), spaced_gap(360), spaced_gap(480));
+    let delta = |body: &str| {
+        let list = lay_out(body, NORMAL, None);
+        let (a, l, b) = (find(&list, 'a').2, find(&list, 'l').2, find(&list, 'b').2);
+        (l - a, b - a)
+    };
+    assert_eq!(
+        delta(&(spaced_p("a", 0, 360) + &floating("", &["l"]) + &spaced_p("b", 120, 0))),
+        (gap_360, gap_480)
+    );
+    assert_eq!(
+        delta(&(spaced_p("a", 0, 120) + &floating("", &["l"]) + &spaced_p("b", 360, 0))),
+        (gap_120, gap_480)
+    );
+    for anchor in [
+        r#"<w:tblpPr w:vertAnchor="margin" w:tblpY="2880"/><w:tblW w:w="3000" w:type="dxa"/>"#,
+        r#"<w:tblpPr w:vertAnchor="page" w:tblpY="4320"/><w:tblW w:w="3000" w:type="dxa"/>"#,
+    ] {
+        let tbl = table(anchor, &[3000], &[("", &[&p("l")])]);
+        assert_eq!(
+            delta(&(spaced_p("a", 0, 360) + &tbl + &spaced_p("b", 120, 0))).1,
+            gap_480
+        );
+    }
+    let cell = lay_out(
+        &in_a_cell(&(spaced_p("a", 0, 360) + &floating("", &["l"]) + &spaced_p("b", 120, 0))),
+        NORMAL,
+        None,
+    );
+    let a = find(&cell, 'a').2;
+    assert_eq!(
+        (find(&cell, 'l').2 - a, find(&cell, 'b').2 - a),
+        (gap_360, gap_480)
+    );
+}
+
+#[test]
+fn breaks_contextual_spacing_across_a_narrow_floating_table() {
+    let styles = format!(
+        r#"{NORMAL}<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Ctx"><w:name w:val="Ctx"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="120" w:after="360"/><w:contextualSpacing/></w:pPr></w:style>"#
+    );
+    let ctx_p = |ch: &str| {
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="Ctx"/></w:pPr><w:r><w:t>{ch}</w:t></w:r></w:p>"#)
+    };
+    let list = lay_out(
+        &(ctx_p("a") + &floating("", &["l"]) + &ctx_p("b") + &ctx_p("c")),
+        &styles,
+        None,
+    );
+    let (a, b, c) = (find(&list, 'a').2, find(&list, 'b').2, find(&list, 'c').2);
+    assert_eq!((b - a, c - b), (spaced_gap(480), spaced_gap(0)));
 }
 
 fn anchored_drawing(x_emu: i64, w_emu: i64, h_emu: i64, dist_b_emu: i64, wrap: &str) -> String {
@@ -675,4 +746,365 @@ fn negative_tblpy_table_in_cell_floats_and_wraps_earlier_lines() {
         Some(15),
     );
     assert_eq!(find(&first, 'r').2, find(&first, 'b').2);
+}
+
+#[test]
+fn floating_table_cells_ignore_outer_bands_while_keeping_cell_bands() {
+    use crate::layout::testing::{AnchoredShape, du};
+
+    let outer_band = AnchoredShape {
+        across: ("page", 0),
+        down: ("page", 120 * 12_700),
+        size: (612 * 12_700, 60 * 12_700),
+        wrap: "<wp:wrapTopAndBottom/>",
+        outline: None,
+        text: None,
+    }
+    .drawing();
+    let cell_lines = p("a") + &p("b") + &p("c") + &p("d") + &p("e") + &p("f") + &p("g");
+    let rows: &[(&str, &[&str])] = &[("", &[&cell_lines])];
+
+    // 1. Floating tables (page-anchored and full-width text-anchored) ignore an outer body
+    //    wrapTopAndBottom band, whereas an inline table clears it.
+    let anchor = format!("<w:p><w:r>{outer_band}<w:t>x</w:t></w:r></w:p>");
+    let page_float = format!(
+        "{anchor}{}",
+        table(
+            r#"<w:tblpPr w:vertAnchor="page" w:horzAnchor="margin" w:tblpY="1440"/><w:tblW w:w="9000" w:type="dxa"/>"#,
+            &[9000],
+            rows,
+        )
+    );
+    let text_float = format!(
+        "{anchor}{}",
+        table(
+            r#"<w:tblpPr w:vertAnchor="text" w:horzAnchor="margin" w:tblpY="0"/><w:tblW w:w="9000" w:type="dxa"/>"#,
+            &[9000],
+            rows,
+        )
+    );
+    let inline = format!(
+        "{anchor}{}",
+        table(r#"<w:tblW w:w="9000" w:type="dxa"/>"#, &[9000], rows)
+    );
+
+    for doc in [&page_float, &text_float] {
+        let list = passes_mode(doc, Some(15)).list;
+        let ys: Vec<i64> = ['a', 'b', 'c', 'd', 'e', 'f', 'g']
+            .into_iter()
+            .map(|ch| find(&list, ch).2)
+            .collect();
+        let step = ys[1] - ys[0];
+        assert!(
+            ys.windows(2).all(|w| (w[1] - w[0] - step).abs() <= 2),
+            "floating table cell lines should stay evenly spaced across outer band: {ys:?}"
+        );
+    }
+    let inline_list = passes_mode(&inline, Some(15)).list;
+    assert!(
+        find(&inline_list, 'g').2 > du(3600),
+        "inline table pushes overlapping content past the 180 pt outer band"
+    );
+
+    // 2. A wrapTopAndBottom drawing anchored inside a floating table cell still pushes later
+    //    lines of that cell below it.
+    let inner_band = AnchoredShape {
+        across: ("column", 0),
+        down: ("paragraph", 20 * 12_700),
+        size: (100 * 12_700, 40 * 12_700),
+        wrap: "<wp:wrapTopAndBottom/>",
+        outline: None,
+        text: None,
+    }
+    .drawing();
+    let inner_cell = format!("<w:p><w:r>{inner_band}<w:t>a</w:t></w:r></w:p>") + &p("b") + &p("c");
+    let inner_rows: &[(&str, &[&str])] = &[("", &[&inner_cell])];
+    let inner_float = table(
+        r#"<w:tblpPr w:vertAnchor="page" w:horzAnchor="margin" w:tblpY="1440"/><w:tblW w:w="9000" w:type="dxa"/>"#,
+        &[9000],
+        inner_rows,
+    );
+    let inner_list = passes_mode(&inner_float, Some(15)).list;
+    assert!(
+        find(&inner_list, 'c').2 - find(&inner_list, 'a').2 > du(1000),
+        "cell-internal wrapTopAndBottom still pushes lines in floating table cell"
+    );
+}
+
+#[test]
+fn floating_table_continuation_ignores_header_wrap() {
+    use crate::layout::testing::{AnchoredShape, lay_out_with_header};
+
+    // A floating table breaking onto page 2 ignores a header wrapTopAndBottom at the top of
+    // page 2, starting at the page top margin.
+    let hdr_band = AnchoredShape {
+        across: ("page", 0),
+        down: ("page", 72 * 12_700),
+        size: (612 * 12_700, 60 * 12_700),
+        wrap: "<wp:wrapTopAndBottom/>",
+        outline: None,
+        text: None,
+    }
+    .drawing();
+    let hdr = format!("<w:p><w:r>{hdr_band}</w:r></w:p>");
+    let tall_cells: Vec<String> = (0..12)
+        .map(|i| p(&char::from(b'a' + u8::try_from(i).unwrap()).to_string()))
+        .collect();
+    let tall_rows: Vec<(&str, [&str; 1])> = tall_cells
+        .iter()
+        .map(|c| {
+            (
+                r#"<w:cantSplit/><w:trHeight w:val="1600" w:hRule="exact"/>"#,
+                [c.as_str()],
+            )
+        })
+        .collect();
+    let tall_slices: Vec<(&str, &[&str])> = tall_rows
+        .iter()
+        .map(|(pr, c)| (*pr, c.as_slice()))
+        .collect();
+    let breaking_float = table(
+        r#"<w:tblpPr w:vertAnchor="page" w:horzAnchor="margin" w:tblpY="1440"/><w:tblW w:w="9000" w:type="dxa"/>"#,
+        &[9000],
+        &tall_slices,
+    );
+    let no_hdr = lay_out_with_header(&breaking_float, NORMAL, Some(15), None);
+    let with_hdr = lay_out_with_header(&breaking_float, NORMAL, Some(15), Some(&hdr));
+    assert_eq!(find(&with_hdr, 'l'), find(&no_hdr, 'l'));
+}
+
+fn overflow_table(lead_twips: u32, width: i64, extra_tblp: &str) -> crate::layout::Pass {
+    let lead = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{lead_twips}" w:lineRule="exact"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#
+    );
+    let rows: &[(&str, &[&str])] = &[
+        (
+            r#"<w:trHeight w:val="432" w:hRule="atLeast"/>"#,
+            &["<w:p><w:r><w:t>r</w:t></w:r></w:p>"],
+        ),
+        (
+            r#"<w:trHeight w:val="432" w:hRule="atLeast"/>"#,
+            &["<w:p><w:r><w:t>s</w:t></w:r></w:p>"],
+        ),
+    ];
+    let tbl = table(
+        &format!(
+            r#"<w:tblpPr w:vertAnchor="text" w:horzAnchor="margin" w:tblpX="0" w:tblpY="300"{extra_tblp}/><w:tblW w:w="{width}" w:type="dxa"/>"#
+        ),
+        &[width],
+        rows,
+    );
+    let body = format!("{lead}{tbl}{}{}", p("a"), p("b"));
+    let target = on_base_with(|p| p.with_variant(FloatingTableBreaks::AcrossPages));
+    pass_with(
+        &body,
+        (NORMAL, Some(15)),
+        None,
+        Numbering::default(),
+        target,
+    )
+}
+
+#[test]
+fn whole_page_overflow_keeps_tblpy_and_above_room_for_full_width_floating_table() {
+    // Row 0 overflows page 0 (8 pt or 18 pt left): table moves whole to page 1 at
+    // column_top + tblpY, "a" fits above the table on page 1, and "b" drops below it.
+    for lead in [12800, 12600] {
+        let list = overflow_table(lead, 9360, "").list;
+        let (a, r, s, b) = (
+            find(&list, 'a'),
+            find(&list, 'r'),
+            find(&list, 's'),
+            find(&list, 'b'),
+        );
+        assert_eq!((a.0, r.0, s.0, b.0), (1, 1, 1, 1));
+        assert!(a.2 < r.2 && r.2 < s.2 && s.2 < b.2);
+    }
+    // Split control (48 pt left): row 0 fits on page 0, row 1 splits to page 1 at column_top
+    // without tblpY, and "a" drops below row 1.
+    let split = overflow_table(12000, 9360, "").list;
+    let (r, s, a) = (find(&split, 'r'), find(&split, 's'), find(&split, 'a'));
+    assert_eq!((r.0, s.0, a.0), (0, 1, 1));
+    assert!(s.2 < a.2);
+}
+
+#[test]
+fn whole_page_overflow_keeps_tblpy_for_narrow_floating_table() {
+    let list = overflow_table(12800, 3000, r#" w:rightFromText="180""#).list;
+    let (a, b, r, s) = (
+        find(&list, 'a'),
+        find(&list, 'b'),
+        find(&list, 'r'),
+        find(&list, 's'),
+    );
+    assert_eq!((a.0, b.0, r.0, s.0), (1, 1, 1, 1));
+    assert!(a.2 < r.2 && a.1 < b.1 && b.2 < s.2);
+}
+
+#[test]
+fn header_floating_tables_and_frames_use_section_page_margins() {
+    use crate::layout::testing::lay_out_with_header;
+    use crate::quirks::StoryMarginArea;
+
+    // Default test section has pgMar top=1440 (72 pt), bottom=1440 (72 pt), header=720 (36 pt).
+    let rows: &[(&str, &[&str])] = &[(
+        r#"<w:trHeight w:val="720" w:hRule="exact"/>"#,
+        &["<w:p><w:r><w:t>t</w:t></w:r></w:p>"],
+    )];
+    let top_tbl = table(
+        r#"<w:tblpPr w:horzAnchor="margin" w:tblpX="3600" w:tblpY="0"/><w:tblW w:w="3000" w:type="dxa"/>"#,
+        &[3000],
+        rows,
+    );
+    let bottom_tbl = table(
+        r#"<w:tblpPr w:horzAnchor="margin" w:tblpX="3600" w:vertAnchor="margin" w:tblpYSpec="bottom"/><w:tblW w:w="3000" w:type="dxa"/>"#,
+        &[3000],
+        rows,
+    );
+    let body = p("b");
+    let plain = lay_out_with_header(&body, NORMAL, Some(15), Some(&top_tbl));
+    // Margin-anchored header floating table aligns with the 72 pt top margin (same baseline as "b"),
+    // not the 36 pt header distance.
+    assert_eq!(find(&plain, 't').2, find(&plain, 'b').2);
+
+    // Even when tall header text pushes the body down and StoryMarginArea::BodyArea is active,
+    // header floating tables and frames stay at the section's un-pushed top margin.
+    let tall: String = (0..6).map(|_| p("h")).collect();
+    let frame = r#"<w:p><w:pPr><w:framePr w:w="3000" w:hAnchor="margin" w:x="3600" w:vAnchor="margin" w:y="0" w:wrap="around"/></w:pPr><w:r><w:t>f</w:t></w:r></w:p>"#;
+    let target = on_base_with(|p| p.with_variant(StoryMarginArea::BodyArea));
+    let tall_hdr = format!("{tall}{top_tbl}{frame}");
+    let pass = pass_with(
+        &body,
+        (NORMAL, Some(15)),
+        Some(&tall_hdr),
+        Numbering::default(),
+        target,
+    );
+    assert_eq!(find(&pass.list, 't').2, find(&plain, 'b').2);
+    assert_eq!(find(&pass.list, 'f').2, find(&plain, 'b').2);
+    assert!(find(&pass.list, 'b').2 > find(&pass.list, 't').2);
+
+    // Bottom-aligned floating table in header uses real page height (792 - 72 - 36 = 684 pt,
+    // which is 612 pt below the 72 pt top margin), not ENDLESS_STORY_HEIGHT.
+    let bottom = lay_out_with_header(&body, NORMAL, Some(15), Some(&bottom_tbl));
+    let bottom_y = find(&bottom, 't').2;
+    assert_eq!(
+        bottom_y - find(&plain, 'b').2,
+        612 * Length::UNITS_PER_POINT / crate::grid::DOT
+    );
+}
+
+#[test]
+fn continuation_table_clears_page_anchored_floating_table_and_defers_on_overflow() {
+    let exact_p = |ch: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>{ch}</w:t></w:r></w:p>"#
+        )
+    };
+    let p1_cell = exact_p("a").repeat(45);
+    let split_cell = format!("{}{}", exact_p("b").repeat(9), exact_p("c").repeat(15));
+    let big_cell = exact_p("d").repeat(26);
+    let float_tbl = table(
+        r#"<w:tblpPr w:leftFromText="180" w:rightFromText="180" w:vertAnchor="page" w:horzAnchor="margin" w:tblpY="4000"/><w:tblW w:w="9360" w:type="dxa"/>"#,
+        &[9360],
+        &[(
+            r#"<w:trHeight w:val="1600" w:hRule="exact"/>"#,
+            &[&exact_p("f")],
+        )],
+    );
+
+    // Fits below the floating table on page 2: the split row's continuation part ('c') clears
+    // below 'f' (at 200..280 pt) while both stay on page 2.
+    let fits_tbl = table(
+        r#"<w:tblW w:w="9360" w:type="dxa"/>"#,
+        &[9360],
+        &[("", &[&p1_cell]), ("", &[&split_cell])],
+    );
+    let fits_body = format!("{fits_tbl}{}{float_tbl}{}", exact_p(""), exact_p("z"));
+    for mode in [14, 15] {
+        let list = passes_mode(&fits_body, Some(mode)).list;
+        let (f, c, z) = (find(&list, 'f'), find(&list, 'c'), find(&list, 'z'));
+        assert_eq!((f.0, c.0, z.0), (1, 1, 1), "mode {mode}");
+        assert!(
+            c.2 > f.2 && z.2 > c.2,
+            "mode {mode}: c={c:?} f={f:?} z={z:?}"
+        );
+    }
+
+    // Overflows page 2 if pushed below the floating table: 'c' and 'd' stay untouched at the top
+    // of page 2 while the floating table ('f') and trailing text ('z') defer to page 3.
+    let overflow_tbl = table(
+        r#"<w:tblW w:w="9360" w:type="dxa"/>"#,
+        &[9360],
+        &[("", &[&p1_cell]), ("", &[&split_cell]), ("", &[&big_cell])],
+    );
+    let ov_body = format!("{overflow_tbl}{}{float_tbl}{}", exact_p(""), exact_p("z"));
+    for mode in [14, 15] {
+        let list = passes_mode(&ov_body, Some(mode)).list;
+        let (f, c, d, z) = (
+            find(&list, 'f'),
+            find(&list, 'c'),
+            find(&list, 'd'),
+            find(&list, 'z'),
+        );
+        assert_eq!((c.0, d.0, f.0, z.0), (1, 1, 2, 2), "mode {mode}");
+        assert!(
+            c.2 < f.2 && z.2 < f.2,
+            "mode {mode}: c={c:?} f={f:?} z={z:?}"
+        );
+    }
+}
+
+#[test]
+fn pre_mode_15_floating_table_above_flow_caps_starting_page_rows() {
+    // Letter page (792 pt, margins 72 pt -> body 72..720 pt).
+    // 1. Two back-to-back page-anchored tables after a leading paragraph: T1 at 100..460 pt
+    //    (18 rows * 20 pt) and T2 at 50..150 pt (5 rows * 20 pt). In mode 14, T2 pushing the
+    //    leading paragraph below T1 leaves less than T1's height on page 1, so T1 breaks during
+    //    pass 2 and T2 defers whole to page 2 at 50 pt while T1 stays whole on page 1.
+    let make_rows = |n: usize, tag: char| -> String {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        for i in 0..n {
+            let text = if i == 0 { tag } else { 'x' };
+            let _ = write!(
+                s,
+                r#"<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="9000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc></w:tr>"#
+            );
+        }
+        s
+    };
+    let make_ftbl = |y_dxa: i32, rows: &str| -> String {
+        format!(
+            r#"<w:tbl><w:tblPr><w:tblpPr w:leftFromText="180" w:rightFromText="180" w:vertAnchor="page" w:horzAnchor="margin" w:tblpXSpec="center" w:tblpY="{y_dxa}"/><w:tblW w:w="9000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>{rows}</w:tbl>"#
+        )
+    };
+    let t1 = make_ftbl(2000, &make_rows(18, 'a'));
+    let t2 = make_ftbl(1000, &make_rows(5, 'b'));
+    let body = format!("{}{t1}{t2}{}", p("t"), p("z"));
+
+    let lay = |mode: u32| {
+        passes_mode_on(&body, Some(mode), || {
+            on_base_with(|p| p.with_variant(FloatingTableBreaks::AcrossPages))
+        })
+        .list
+    };
+    let mode14 = lay(14);
+    let mode15 = lay(15);
+    let (t14, a14, b14, z14) = (
+        find(&mode14, 't'),
+        find(&mode14, 'a'),
+        find(&mode14, 'b'),
+        find(&mode14, 'z'),
+    );
+    let (a15, b15, z15) = (find(&mode15, 'a'), find(&mode15, 'b'), find(&mode15, 'z'));
+    assert_eq!(
+        ((t14.0, a14.0, b14.0, z14.0), (a15.0, b15.0, z15.0)),
+        ((0, 0, 1, 1), (0, 0, 0)),
+        "mode 14 defers T2 to page 2 while mode 15 keeps both on page 1"
+    );
+    assert!(
+        t14.2 < a14.2 && b14.2 < z14.2,
+        "leading text stays above T1 on page 1 and trailing text sits below T2 on page 2"
+    );
 }

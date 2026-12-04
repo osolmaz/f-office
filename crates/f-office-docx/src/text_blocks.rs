@@ -695,6 +695,7 @@ fn paragraph_text(paragraph: &Paragraph) -> String {
             Content::FieldBegin
             | Content::FieldLock
             | Content::DropDown(_)
+            | Content::DropDownMark(_)
             | Content::FieldCode(_)
             | Content::FieldSeparate
             | Content::FieldEnd

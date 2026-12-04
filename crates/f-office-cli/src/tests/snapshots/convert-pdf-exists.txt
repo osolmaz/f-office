@@ -1,0 +1,19 @@
+== human: exit 7
+-- stdout
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+error[output-exists]: $DIR/pdf-human/doc.pdf exists: pass --overwrite to overwrite it, or choose another --outdir
+== agent: exit 7
+-- stdout
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+error[output-exists]: $DIR/pdf-agent/doc.pdf exists: pass --overwrite to overwrite it, or choose another --outdir
+== json: exit 7
+-- stdout
+-- stderr
+{"count":1,"message":"font Carlito is drawn with Caladea CF 6.99.1 as a fallback","warning":"font-substituted"}
+{"code":7,"error":"output-exists","message":"$DIR/pdf-json/doc.pdf exists: pass --overwrite to overwrite it, or choose another --outdir"}
+== quiet: exit 7
+-- stdout
+-- stderr
+error[output-exists]: $DIR/pdf-quiet/doc.pdf exists: pass --overwrite to overwrite it, or choose another --outdir

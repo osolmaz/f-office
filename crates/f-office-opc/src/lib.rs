@@ -3,7 +3,9 @@
 //! This crate reads the ZIP package that holds every Office Open XML file, with its
 //! relationships. It enforces input limits on the size of each part, the total size, the
 //! compression ratio and the number of entries. It also writes a package with changed or added
-//! parts ([`write_package`]), in which every byte that no change touches stays as it was.
+//! parts ([`write_package`]), in which every byte that no change touches stays as it was, a
+//! new package of given parts ([`write_new_package`]), and finds the faults of its content
+//! types and relationships ([`Package::check`]).
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -16,17 +18,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use f_office_xml::Document;
 
+mod check;
 mod error;
 mod source;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod write;
 
+pub use check::{PackageFinding, PackageFindingKind};
 pub use error::{Error, Limit, ZipFault};
 /// The limits of each XML part, which [`Limits::xml`] holds.
 pub use f_office_xml::Limits as XmlLimits;
 pub use source::RandomAccessRead;
-pub use write::{LayoutFault, PartChange, WriteError, write_package};
+pub use write::{LayoutFault, PartChange, WriteError, write_new_package, write_package};
 
 use source::{Backing, BackingReader};
 

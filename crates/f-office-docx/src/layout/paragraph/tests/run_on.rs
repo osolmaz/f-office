@@ -22,6 +22,14 @@ fn the_paragraph_after_a_hidden_mark_goes_on_on_the_line_of_the_lead() {
         // A mark that shows ends the paragraph, and the next one starts a line of its own.
         let shown = lay_out(&[p("A"), p("B")].concat(), NORMAL, Some(mode));
         assert!(find(&shown, 'B').2 > find(&shown, 'A').2, "mode {mode}");
+        // Intermediate empty or hidden-only paragraphs with hidden marks do not break the run-on.
+        let mid_empty = r"<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr></w:p>";
+        let mid_hidden = r"<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr><w:r><w:rPr><w:vanish/></w:rPr><w:t>H</w:t></w:r></w:p>";
+        assert_eq!(
+            b(&[lead("", "A"), mid_empty.into(), mid_hidden.into(), p("B")].concat()),
+            b(both),
+            "mode {mode} across empty hidden marks"
+        );
     }
 }
 
@@ -83,4 +91,48 @@ fn the_runs_of_a_run_on_lead_keep_the_run_properties_of_its_paragraph_style() {
     let direct = r#"<w:p><w:r><w:rPr><w:sz w:val="48"/></w:rPr><w:t>A</w:t></w:r><w:r><w:t>B</w:t></w:r></w:p>"#;
     let b = |body: &str| find(&lay_out(body, &styles, Some(15)), 'B').1;
     assert_eq!(b(&joined), b(direct));
+}
+
+#[test]
+fn paragraph_marks_inside_field_codes_collapse_code_only_paragraphs() {
+    let single = [
+        p("A"),
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> IF 1 = 1 "B" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>B</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#.into(),
+        p("C"),
+    ]
+    .concat();
+    let multi = [
+        p("A"),
+        r#"<w:p><w:pPr><w:spacing w:before="200" w:after="240"/></w:pPr><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> IF 1 = 1 "</w:instrText></w:r></w:p>"#.into(),
+        r#"<w:p><w:r><w:br/></w:r><w:r><w:instrText>B" </w:instrText></w:r></w:p>"#.into(),
+        r#"<w:p><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>B</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#.into(),
+        p("C"),
+    ]
+    .concat();
+    for mode in [12, 14, 15] {
+        let single_out = lay_out(&single, NORMAL, Some(mode));
+        let multi_out = lay_out(&multi, NORMAL, Some(mode));
+        assert_eq!(find(&multi_out, 'B'), find(&single_out, 'B'), "mode {mode}");
+        assert_eq!(find(&multi_out, 'C'), find(&single_out, 'C'), "mode {mode}");
+    }
+}
+
+#[test]
+fn visible_text_before_a_multiline_field_code_joins_with_following_indent() {
+    let body = [
+        p("A"),
+        r#"<w:p><w:pPr><w:spacing w:before="300"/><w:ind w:left="720"/></w:pPr><w:r><w:t>H</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> IF 1 = 1 "</w:instrText></w:r></w:p>"#.into(),
+        r"<w:p><w:r><w:instrText>mid</w:instrText></w:r></w:p>".into(),
+        r#"<w:p><w:pPr><w:ind w:left="0"/></w:pPr><w:r><w:instrText>W" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>W</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#.into(),
+    ]
+    .concat();
+    let expected = [
+        p("A"),
+        r#"<w:p><w:pPr><w:spacing w:before="300"/><w:ind w:left="0"/></w:pPr><w:r><w:t>H</w:t></w:r><w:r><w:t>W</w:t></w:r></w:p>"#.into(),
+    ]
+    .concat();
+    let got = lay_out(&body, NORMAL, Some(15));
+    let want = lay_out(&expected, NORMAL, Some(15));
+    assert_eq!(find(&got, 'H'), find(&want, 'H'));
+    assert_eq!(find(&got, 'W'), find(&want, 'W'));
 }

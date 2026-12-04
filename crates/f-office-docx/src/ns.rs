@@ -2,6 +2,9 @@
 
 use f_office_xml::{Document, NodeId};
 
+/// XML namespace, for `xml:space`.
+pub const XML: &str = "http://www.w3.org/XML/1998/namespace";
+
 /// WordprocessingML main namespace.
 pub const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 

@@ -1,0 +1,19 @@
+== human: exit 0
+-- stdout
+$DIR/new-human.docx
+-- stderr
+next: foffice read $DIR/new-human.docx
+== agent: exit 0
+-- stdout
+path
+$DIR/new-agent.docx
+-- stderr
+next: foffice read $DIR/new-agent.docx
+== json: exit 0
+-- stdout
+{"file":"$DIR/new-json.docx"}
+-- stderr
+== quiet: exit 0
+-- stdout
+$DIR/new-quiet.docx
+-- stderr

@@ -57,6 +57,13 @@ pub enum PartChange<'a> {
         /// The part's bytes.
         data: &'a [u8],
     },
+    /// Removes the part `name`, which the package must hold, with its entry. It changes
+    /// neither `[Content_Types].xml` nor any relationships part: a caller that removes a part
+    /// changes those as well, with their own changes.
+    Remove {
+        /// The part's name, as for [`PartChange::Replace`].
+        name: &'a str,
+    },
 }
 
 impl PartChange<'_> {
@@ -64,7 +71,7 @@ impl PartChange<'_> {
     #[must_use]
     pub const fn name(&self) -> &str {
         match self {
-            Self::Replace { name, .. } | Self::Add { name, .. } => name,
+            Self::Replace { name, .. } | Self::Add { name, .. } | Self::Remove { name } => name,
         }
     }
 }
@@ -77,7 +84,8 @@ pub enum WriteError {
     Layout(LayoutFault),
     /// The original uses ZIP64, which the writer does not write.
     Zip64,
-    /// A [`PartChange::Replace`] names a part that the package does not hold.
+    /// A [`PartChange::Replace`] or a [`PartChange::Remove`] names a part that the package does
+    /// not hold.
     NoSuchPart(String),
     /// A [`PartChange::Add`] names a part that the package holds under an equivalent name.
     PartExists(String),
@@ -156,6 +164,8 @@ struct Plan {
     /// The new bytes of each entry of the original, by its index in the central directory, or
     /// `None` for an entry that stays as it is.
     replaced: Vec<Option<Encoded>>,
+    /// Whether each entry of the original goes, by its index in the central directory.
+    removed: Vec<bool>,
     /// The name and the bytes of each new entry.
     added: Vec<(Vec<u8>, Encoded)>,
 }
@@ -168,7 +178,8 @@ struct Plan {
 /// A replaced part keeps its entry's place, name bytes, time, external attributes, the flag
 /// that its name is in UTF-8, its extra fields and its comment, and is stored again as it was,
 /// or deflated; it gets no data descriptor. An added part comes after the last entry, deflated,
-/// with the date 1980-01-01. Names compare as part names do ([`crate::Package::part`]); an
+/// with the date 1980-01-01. A removed part loses its local entry and its central record; the
+/// bytes before and after them stay. Names compare as part names do ([`crate::Package::part`]); an
 /// entry whose name is neither ASCII nor flagged as UTF-8 matches no change.
 ///
 /// # Errors
@@ -191,7 +202,16 @@ pub fn write_package(
     };
     let (offsets, added) = write_entries(original, &layout, &plan, &mut out)?;
     let central = out.offset()?;
-    for ((entry, replaced), offset) in layout.entries.iter().zip(&plan.replaced).zip(offsets) {
+    for (((entry, replaced), removed), offset) in layout
+        .entries
+        .iter()
+        .zip(&plan.replaced)
+        .zip(&plan.removed)
+        .zip(offsets)
+    {
+        if *removed {
+            continue;
+        }
         let record = slice(original, &entry.record)?;
         out.push(&central_record(record, replaced.as_ref(), offset)?)?;
     }
@@ -200,13 +220,36 @@ pub fn write_package(
     }
     let size = out.offset()? - central;
     out.push(slice(original, &(layout.central.end..layout.end.start))?)?;
+    let removed = plan.removed.iter().filter(|removed| **removed).count();
     let end = end_record(
         slice(original, &layout.end)?,
-        plan.added.len(),
+        (plan.added.len(), removed),
         (size, central),
     )?;
     out.push(&end)?;
     Ok(out.bytes)
+}
+
+/// A ZIP file with no entry: its end of central directory record alone, with the record's
+/// signature and every count, size, offset and the comment's length 0 (APPNOTE.TXT, 4.3.16).
+const EMPTY_ZIP: [u8; 22] = [
+    0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Writes a new package of `parts`, each a part's name and its bytes, in their order: each part
+/// deflated, with the date 1980-01-01, so that the same parts always give the same bytes. The
+/// content types part and the relationships parts are parts of `parts` like the others.
+///
+/// # Errors
+///
+/// Returns [`WriteError::ChangedTwice`] for two parts with equivalent names, and
+/// [`WriteError::TooLarge`] for a package beyond [`Limits::max_written_size`].
+pub fn write_new_package(parts: &[(&str, &[u8])], limits: &Limits) -> Result<Vec<u8>, WriteError> {
+    let changes: Vec<PartChange<'_>> = parts
+        .iter()
+        .map(|&(name, data)| PartChange::Add { name, data })
+        .collect();
+    write_package(&EMPTY_ZIP, &changes, limits)
 }
 
 /// The written package, which may not grow beyond its limit.
@@ -248,6 +291,7 @@ fn plan(original: &[u8], layout: &Layout, changes: &[PartChange<'_>]) -> Result<
         .map(|entry| entry_key(original, entry))
         .collect();
     let mut replaced: Vec<Option<Encoded>> = keys.iter().map(|_| None).collect();
+    let mut removed = vec![false; keys.len()];
     let mut added = Vec::new();
     let mut named = BTreeSet::new();
     for change in changes {
@@ -273,7 +317,12 @@ fn plan(original: &[u8], layout: &Layout, changes: &[PartChange<'_>]) -> Result<
                     *slot = Some(encode(data, method)?);
                 }
             }
-            (PartChange::Replace { name, .. }, None) => {
+            (PartChange::Remove { .. }, Some(index)) => {
+                if let Some(slot) = removed.get_mut(index) {
+                    *slot = true;
+                }
+            }
+            (PartChange::Replace { name, .. } | PartChange::Remove { name }, None) => {
                 return Err(WriteError::NoSuchPart((*name).to_owned()));
             }
             (PartChange::Add { name, .. }, Some(_)) => {
@@ -287,7 +336,11 @@ fn plan(original: &[u8], layout: &Layout, changes: &[PartChange<'_>]) -> Result<
     if layout.entries.len() + added.len() > MAX_ENTRIES {
         return Err(WriteError::TooLarge);
     }
-    Ok(Plan { replaced, added })
+    Ok(Plan {
+        replaced,
+        removed,
+        added,
+    })
 }
 
 /// The key of an entry's name ([`key`]), or `None` for a folder and for a name that is neither
@@ -340,6 +393,10 @@ fn write_entries(
     let mut cursor = 0;
     for (index, entry) in order {
         out.push(slice(original, &(cursor..entry.local.start))?)?;
+        cursor = entry.local.end;
+        if plan.removed.get(index).copied().unwrap_or(false) {
+            continue;
+        }
         if let Some(offset) = offsets.get_mut(index) {
             *offset = out.offset()?;
         }
@@ -347,7 +404,6 @@ fn write_entries(
             Some(encoded) => out.push(&changed_local(original, entry, encoded)?)?,
             None => out.push(slice(original, &entry.local)?)?,
         }
-        cursor = entry.local.end;
     }
     out.push(slice(original, &(cursor..layout.central.start))?)?;
     let mut added = Vec::with_capacity(plan.added.len());
@@ -477,17 +533,19 @@ fn new_central_record(name: &[u8], encoded: &Encoded, offset: u32) -> Result<Vec
     Ok(record)
 }
 
-/// The end of central directory record `original` with `added` more entries and the central
-/// directory of `size` bytes at `offset`, and its comment.
+/// The end of central directory record `original` with `added` more entries and `removed`
+/// fewer, the central directory of `size` bytes at `offset`, and its comment.
 fn end_record(
     original: &[u8],
-    added: usize,
+    (added, removed): (usize, usize),
     (size, offset): (u32, u32),
 ) -> Result<Vec<u8>, WriteError> {
     let mut bytes = original.to_vec();
     let entries = u16_at(original, 10)
         .map(usize::from)
         .ok_or(WriteError::Layout(LayoutFault::Truncated))?
+        .checked_sub(removed)
+        .ok_or(WriteError::Layout(LayoutFault::CentralDirectory))?
         + added;
     let entries = u16::try_from(entries).map_err(|_| WriteError::TooLarge)?;
     set(&mut bytes, 8, &entries.to_le_bytes())?;

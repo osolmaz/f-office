@@ -645,6 +645,40 @@ fn reads_the_text_insets_and_wrap_of_a_text_box() {
 }
 
 #[test]
+fn reads_vml_text_anchor_and_fit_shape_to_text() {
+    use crate::floating::{Room, TextAnchor};
+    let read_box = |shape_style: &str, tb_style: &str| {
+        let doc = parse(&format!(
+            r#"<v:rect style="position:absolute;width:100pt;height:80pt;{shape_style}"><v:textbox style="{tb_style}"><w:txbxContent><w:p/></w:txbxContent></v:textbox></v:rect>"#
+        ));
+        read_floating(&mut PartReader::new(&doc), doc.root().unwrap()).unwrap()
+    };
+    let mid = read_box("v-text-anchor:middle", "");
+    assert_eq!(
+        (mid.anchor, mid.room, mid.fits_text),
+        (TextAnchor::Center, Room::TextBox, false)
+    );
+    assert_eq!(
+        read_box("v-text-anchor:bottom", "").anchor,
+        TextAnchor::Bottom
+    );
+    assert_eq!(
+        read_box("", "v-text-anchor:middle").anchor,
+        TextAnchor::Center
+    );
+    assert_eq!(
+        read_box("v-text-anchor:middle-center", "").anchor,
+        TextAnchor::Top
+    );
+    assert_eq!(
+        read_box("v-text-anchor:bottom-center", "").anchor,
+        TextAnchor::Top
+    );
+    assert!(read_box("v-text-anchor:middle", "mso-fit-shape-to-text:t").fits_text);
+    assert!(!read_box("v-text-anchor:middle", "mso-fit-shape-to-text:f").fits_text);
+}
+
+#[test]
 fn reads_the_look_of_a_text_box() {
     let look = text_box().look.unwrap();
     assert_eq!(look.geometry, Geometry::Rect);
@@ -1212,6 +1246,45 @@ fn reads_a_straight_connector_with_the_weight_of_its_stroke() {
 }
 
 #[test]
+fn reads_unitless_and_emu_vml_stroke_weights_in_emus() {
+    let line_width = |xml: &str| {
+        let doc = parse(xml);
+        let shape = read_floating(&mut PartReader::new(&doc), doc.root().unwrap()).unwrap();
+        shape.look.unwrap().line(&ShapeTheme::default()).unwrap().2
+    };
+    assert_eq!(
+        line_width(
+            r#"<v:shape style="position:absolute;width:100pt;height:0pt"><v:stroke weight="7560"/></v:shape>"#
+        ),
+        Length::from_emus(7_560).unwrap()
+    );
+    assert_eq!(
+        line_width(
+            r#"<v:shape style="position:absolute;width:100pt;height:0pt" strokeweight="38100"/>"#
+        ),
+        points(3_000)
+    );
+    assert_eq!(
+        line_width(
+            r#"<v:shape style="position:absolute;width:100pt;height:0pt"><v:stroke weight="12700emu"/></v:shape>"#
+        ),
+        points(1_000)
+    );
+    assert_eq!(
+        line_width(
+            r#"<v:shape style="position:absolute;width:100pt;height:0pt"><v:stroke weight="2pt"/></v:shape>"#
+        ),
+        points(2_000)
+    );
+    assert_eq!(
+        line_width(
+            r#"<v:shape style="position:absolute;width:100pt;height:0pt"><v:stroke weight="4px"/></v:shape>"#
+        ),
+        points(3_000)
+    );
+}
+
+#[test]
 fn reads_the_corners_of_a_rounded_rectangle() {
     let doc = parse(
         r#"<v:roundrect arcsize="10923f" style="position:absolute;width:10pt;height:10pt"/>"#,
@@ -1427,6 +1500,69 @@ fn reads_floating_nested_flipped_and_inline_vml_groups() {
 }
 
 #[test]
+fn expands_inline_vml_group_room_for_overhanging_children_and_strokes() {
+    let read_inline = |xml: &str| {
+        let doc = parse(xml);
+        let mut reader = PartReader::new(&doc);
+        let Some(Content::Drawing(inline)) = super::read(&mut reader, doc.root().unwrap()) else {
+            panic!("expected inline v:group");
+        };
+        (inline.left, inline.top, inline.width, inline.height)
+    };
+    let w = points(200_000);
+    let h = points(91_500);
+    let px = |n: i64| points(n * 750);
+
+    // Stroked child whose stroke stays inside [0, width] x [0, height] adds no room.
+    assert_eq!(
+        read_inline(concat!(
+            r#"<v:group style="width:200pt;height:91.5pt" coordsize="4000,1830">"#,
+            r#"<v:rect style="position:absolute;left:200;top:240;width:3600;height:1530" filled="f" strokeweight="6pt"/>"#,
+            r#"</v:group>"#,
+        )),
+        (Length::ZERO, Length::ZERO, w, h)
+    );
+
+    // Bottom stroke overhang of 0.025 pt rounds up to 1 pixel (0.75 pt) without shifting top.
+    assert_eq!(
+        read_inline(concat!(
+            r#"<v:group style="width:200pt;height:91.5pt" coordsize="4000,1830">"#,
+            r#"<v:rect style="position:absolute;left:23;top:23;width:3954;height:1785" filled="f" strokeweight="2.25pt"/>"#,
+            r#"</v:group>"#,
+        )),
+        (Length::ZERO, Length::ZERO, w, h + px(1))
+    );
+
+    // Stroke overhanging all four sides by 0.375 pt pads every edge by 1 pixel and shifts origin.
+    assert_eq!(
+        read_inline(concat!(
+            r#"<v:group style="width:200pt;height:91.5pt" coordsize="4000,1830">"#,
+            r#"<v:rect style="position:absolute;left:0;top:0;width:4000;height:1830" filled="f" strokeweight="0.75pt"/>"#,
+            r#"</v:group>"#,
+        )),
+        (px(1), px(1), w + px(2), h + px(2))
+    );
+
+    // Unstroked geometry overflow rounds to the nearest pixel (half up).
+    assert_eq!(
+        read_inline(concat!(
+            r#"<v:group style="width:200pt;height:91.5pt" coordsize="4000,1830">"#,
+            r#"<v:rect style="position:absolute;left:200;top:0;width:3600;height:1837" stroked="f"/>"#,
+            r#"</v:group>"#,
+        )),
+        (Length::ZERO, Length::ZERO, w, h)
+    );
+    assert_eq!(
+        read_inline(concat!(
+            r#"<v:group style="width:200pt;height:91.5pt" coordsize="4000,1830">"#,
+            r#"<v:rect style="position:absolute;left:200;top:-60;width:3600;height:1898" stroked="f"/>"#,
+            r#"</v:group>"#,
+        )),
+        (Length::ZERO, px(4), w, h + px(5))
+    );
+}
+
+#[test]
 fn reads_shapetype_formula_paths_limo_and_implicit_presets() {
     let xml = concat!(
         r#"<v:shapetype id="_x0000_t13" coordsize="21600,21600" adj="16200,5400" path="m@0,l@0@1,0@1,0@2@0@2@0,21600,21600,10800xe">"#,
@@ -1549,5 +1685,173 @@ fn reads_vml_shadow_and_computes_effect_extents() {
         };
         assert_eq!(floating.vml_shadow.is_some(), has_shadow, "{xml}");
         assert_eq!(floating.effect, expected_effect, "{xml}");
+    }
+}
+
+#[test]
+fn defaults_zero_coordsize_axis_on_vml_shapes_and_groups() {
+    let pt = |n: i64| Length::from_points(n).unwrap();
+
+    // Horizontal and vertical custom paths with one zero coordsize axis substitute 21600.
+    for xml in [
+        r#"<v:shape style="position:absolute;width:180pt;height:.1pt" coordorigin="1260,269" coordsize="9120,0" path="m1260,269r9120,e" filled="f" strokeweight="2pt"/>"#,
+        r#"<v:shape style="position:absolute;width:.1pt;height:90pt" coordorigin="200,300" coordsize="0,9000" path="m200,300r0,9000e" filled="f" strokeweight="2pt"/>"#,
+    ] {
+        let doc = parse(xml);
+        let mut reader = PartReader::new(&doc);
+        let Some(Content::Floating(floating)) = super::read(&mut reader, doc.root().unwrap())
+        else {
+            panic!("expected floating shape for {xml}");
+        };
+        assert!(matches!(
+            floating.look.as_ref().map(|l| &l.geometry),
+            Some(Geometry::Custom(_))
+        ));
+        assert_eq!(warning_kinds(xml), Vec::<(&'static str, u32)>::new());
+    }
+
+    // Zero-axis v:group substitutes 1000 and keeps its child line at the group's origin.
+    let group_xml = r#"<v:group style="position:absolute;margin-left:72pt;margin-top:468pt;width:180pt;height:0pt" coordorigin="0,-2" coordsize="3311,0"><v:line from="0,-2" to="3311,-2" stroked="t" style="position:absolute"/></v:group>"#;
+    let doc = parse(group_xml);
+    let mut reader = PartReader::new(&doc);
+    let Some(Content::Floating(group)) = super::read(&mut reader, doc.root().unwrap()) else {
+        panic!("expected floating group");
+    };
+    assert_eq!(group.parts.len(), 1);
+    let (left, top, child) = &group.parts[0];
+    assert_eq!(
+        (*left, *top, child.width, child.height),
+        (Length::ZERO, Length::ZERO, pt(180), Length::ZERO)
+    );
+    assert_eq!(warning_kinds(group_xml), Vec::<(&'static str, u32)>::new());
+}
+
+#[test]
+fn reads_builtin_inscribed_text_rects_for_roundrect_and_oval() {
+    use f_office_vml::shape_type::{COORDINATES, TextRect};
+
+    let roundrect = |inset: i64| {
+        Some(TextRect {
+            edges: Edges {
+                left: inset,
+                top: inset,
+                right: COORDINATES - inset,
+                bottom: COORDINATES - inset,
+            },
+            size: (COORDINATES, COORDINATES),
+            limo: Some((COORDINATES / 2, COORDINATES / 2)),
+        })
+    };
+    let oval = Some(TextRect {
+        edges: Edges {
+            left: 3163,
+            top: 3163,
+            right: COORDINATES - 3163,
+            bottom: COORDINATES - 3163,
+        },
+        size: (COORDINATES, COORDINATES),
+        limo: None,
+    });
+
+    let cases = [
+        // v:roundrect defaults to arcsize=0.2 (radius 4320 -> inset 1265), obeys arcsize, clamps at 0.5.
+        (
+            r#"<v:roundrect style="position:absolute;width:200pt;height:100pt"><v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox></v:roundrect>"#,
+            roundrect(1265),
+        ),
+        (
+            r#"<v:roundrect arcsize="10923f" style="position:absolute;width:200pt;height:100pt"><v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox></v:roundrect>"#,
+            roundrect(1054),
+        ),
+        (
+            r#"<v:roundrect arcsize="0" style="position:absolute;width:200pt;height:100pt"><v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox></v:roundrect>"#,
+            roundrect(0),
+        ),
+        (
+            r#"<v:roundrect arcsize="0.8" style="position:absolute;width:200pt;height:100pt"><v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox></v:roundrect>"#,
+            roundrect(3163),
+        ),
+        // v:oval and built-in #_x0000_t3 use the inscribed ellipse rectangle without limo.
+        (
+            r#"<v:oval style="position:absolute;width:200pt;height:100pt"><v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox></v:oval>"#,
+            oval,
+        ),
+        (
+            r##"<v:shape type="#_x0000_t3" style="position:absolute;width:200pt;height:100pt"><v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox></v:shape>"##,
+            oval,
+        ),
+        // Built-in #_x0000_t2 defaults to adj=3600 (1/6 -> inset 1054) and honors explicit adj.
+        (
+            r##"<v:shape type="#_x0000_t2" style="position:absolute;width:200pt;height:100pt"><v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox></v:shape>"##,
+            roundrect(1054),
+        ),
+        (
+            r##"<v:shape type="#_x0000_t2" adj="5400" style="position:absolute;width:200pt;height:100pt"><v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox></v:shape>"##,
+            roundrect(1582),
+        ),
+    ];
+
+    for (xml, expected) in cases {
+        let doc = parse(xml);
+        let mut reader = PartReader::new(&doc);
+        let Some(Content::Floating(floating)) = super::read(&mut reader, doc.root().unwrap())
+        else {
+            panic!("expected floating shape for {xml}");
+        };
+        assert_eq!(floating.text_rect, expected, "{xml}");
+    }
+}
+
+#[test]
+fn pads_top_and_bottom_wrap_by_stroked_pixel_bounds() {
+    let tw = |n: i64| Length::from_twips(n).unwrap();
+    let zero = Length::ZERO;
+    let cases = [
+        // Unstroked v:line and v:rect keep exact zero wrap padding.
+        (
+            r#"<v:line style="position:absolute" from="0pt,20pt" to="400pt,20pt" stroked="f"><w10:wrap type="topAndBottom"/></v:line>"#,
+            (zero, zero),
+        ),
+        (
+            r#"<v:rect style="position:absolute;margin-top:20pt;width:400pt;height:20pt" stroked="f"><w10:wrap type="topAndBottom"/></v:rect>"#,
+            (zero, zero),
+        ),
+        // Stroked v:line at y = 20pt (400 twips) pads onto the 96-DPI pixel grid [floor((y-sw/2)/15), floor((y+sw/2)/15)+1].
+        (
+            r#"<v:line style="position:absolute" from="0pt,20pt" to="400pt,20pt" strokeweight="0.5pt"><w10:wrap type="topAndBottom"/></v:line>"#,
+            (tw(10), tw(20)),
+        ),
+        (
+            r#"<v:line style="position:absolute" from="0pt,20pt" to="400pt,20pt" strokeweight="2.52pt"><w10:wrap type="topAndBottom"/></v:line>"#,
+            (tw(40), tw(35)),
+        ),
+        // Pixel-boundary transition: y=19.65pt (393 tw) -> bottom 420 (+27 tw), y=19.85pt (397 tw) -> bottom 435 (+38 tw).
+        (
+            r#"<v:line style="position:absolute" from="0pt,19.65pt" to="400pt,19.65pt" strokeweight="2.52pt"><w10:wrap type="topAndBottom"/></v:line>"#,
+            (tw(33), tw(27)),
+        ),
+        (
+            r#"<v:line style="position:absolute" from="0pt,19.85pt" to="400pt,19.85pt" strokeweight="2.52pt"><w10:wrap type="topAndBottom"/></v:line>"#,
+            (tw(37), tw(38)),
+        ),
+        // Stroked v:rect at y=20pt, h=20pt, sw=4pt (800+40 = 840 -> floor/15+1 = 57 px = 855 twips, +55 tw).
+        (
+            r#"<v:rect style="position:absolute;margin-top:20pt;width:400pt;height:20pt" strokeweight="4pt"><w10:wrap type="topAndBottom"/></v:rect>"#,
+            (tw(40), tw(55)),
+        ),
+        // Explicit mso-wrap-distance-bottom stays in wrap while stroke pad stays in vml_wrap_pad.
+        (
+            r#"<v:line style="position:absolute;mso-wrap-distance-bottom:3pt" from="0pt,20pt" to="400pt,20pt" strokeweight="2.52pt"><w10:wrap type="topAndBottom"/></v:line>"#,
+            (tw(40), tw(35)),
+        ),
+    ];
+    for (xml, expected_pad) in cases {
+        let doc = parse(xml);
+        let mut reader = PartReader::new(&doc);
+        let Some(Content::Floating(floating)) = super::read(&mut reader, doc.root().unwrap())
+        else {
+            panic!("expected floating shape for {xml}");
+        };
+        assert_eq!(floating.vml_wrap_pad, expected_pad, "{xml}");
     }
 }

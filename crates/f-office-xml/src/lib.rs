@@ -625,6 +625,41 @@ impl Document {
         Ok(span.start as usize..span.end as usize)
     }
 
+    /// Returns the elements from below the root element down to the element whose markup
+    /// starts at the byte `start` of the parsed bytes ([`Document::span`]), each a child of the
+    /// one before, with that element last: none for the root element itself. It finds each
+    /// step by the spans of the children, so it follows the tree as it was parsed, before any
+    /// [`Document::set_children`]. `None` when the part is not in UTF-8 or no element starts at
+    /// `start`.
+    #[must_use]
+    pub fn steps_to(&self, start: usize) -> Option<Vec<NodeId>> {
+        if self.encoding.is_some() {
+            return None;
+        }
+        let start = u32::try_from(start).ok()?;
+        let mut at = self.root().ok()?;
+        let mut steps = Vec::new();
+        loop {
+            let span = self.node(at)?.span;
+            if span.start == start {
+                return Some(steps);
+            }
+            if start < span.start || start >= span.end {
+                return None;
+            }
+            // The children lie in the order of their spans, so the child that holds `start` is
+            // the last that starts at it or before it.
+            let children = self.children(at);
+            let after = children.partition_point(|child| {
+                self.node(*child)
+                    .is_some_and(|node| node.span.start <= start)
+            });
+            at = *children.get(after.checked_sub(1)?)?;
+            self.element(at)?;
+            steps.push(at);
+        }
+    }
+
     /// Returns the namespace declarations in scope at the element `id`, its own among them:
     /// each prefix (`""` for the default namespace) with the URI that it binds after the
     /// aliases of the parse, from the nearest declaration of the prefix only, the element's

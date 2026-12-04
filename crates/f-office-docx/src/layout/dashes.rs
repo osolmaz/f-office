@@ -1,5 +1,7 @@
 //! The dashes of border lines: how a line of a dash style of `ST_Border` is drawn as its dashes
-//! along its length, for the lines of tables and of paragraph borders.
+//! along its length, for the lines of tables and of paragraph borders. The dashes of
+//! `dashSmallGap`, which a target draws only where it fixes them to the page, repeat from the
+//! page's left or top edge; those of the other styles from each piece's start.
 
 use f_office_units::{Edges, Length};
 
@@ -86,8 +88,23 @@ fn along_and_across(b: Edges<Length>, direction: Direction) -> (Length, Length, 
     (start, end, width)
 }
 
+/// Whether the dashes of `dash` repeat from the page's edge rather than from each piece's start:
+/// those of `dashSmallGap`, which a target draws as dashes only where it fixes them to the page
+/// (`SmallGapBorders::PageDashes`).
+const fn fixed_to_page(dash: DashStyle) -> bool {
+    matches!(dash, DashStyle::SmallGap)
+}
+
+/// Whether a paragraph border's line across of the dashes `dash` has a square at each end, as
+/// long as the line is wide and drawn whole, with its dashes between them: a line of
+/// `dashSmallGap`, whose dashes are fixed to the page.
+pub(in crate::layout) fn squares_at_ends(dash: Option<DashStyle>) -> bool {
+    dash.is_some_and(fixed_to_page)
+}
+
 /// At least as many dashes as [`dashes`] gives the piece `b` of a line of the dash style
-/// `dash`: the dashes of each repeat of the style's pattern that the piece reaches into.
+/// `dash`: the dashes of each repeat of the style's pattern that the piece reaches into, and of
+/// one repeat more where the pattern is fixed to the page.
 fn dash_count(b: Edges<Length>, dash: DashStyle, direction: Direction) -> usize {
     let (start, end, width) = along_and_across(b, direction);
     let pattern = dash.pattern();
@@ -96,31 +113,46 @@ fn dash_count(b: Edges<Length>, dash: DashStyle, direction: Direction) -> usize 
     if repeat <= 0 {
         return 1;
     }
-    let repeats = (end - start).units().max(0) / repeat + 1;
+    let repeats = (end - start).units().max(0) / repeat + 1 + i64::from(fixed_to_page(dash));
     usize::try_from(repeats)
         .unwrap_or(usize::MAX)
         .saturating_mul(pattern.len().div_ceil(2))
 }
 
-/// The dashes of the piece `b` of a line of the dash style `dash`: from a dash at the piece's
-/// left end, or its top end for a piece that runs down, each dash and each gap the number of
-/// the line's widths across that the style's pattern gives, and the last dash cut at the
-/// piece's end. A piece without a width is drawn whole.
+/// Where the pattern of the dash style `dash` starts for a piece that starts at `start` along a
+/// line `width` wide: at `start`, or, for a pattern fixed to the page ([`fixed_to_page`]), at the
+/// last start of a repeat at or before `start`, the repeats laid end to end from the page's left
+/// or top edge.
+fn pattern_start(dash: DashStyle, start: Length, width: Length) -> Length {
+    let repeat = width.units().saturating_mul(dash.pattern().iter().sum());
+    if fixed_to_page(dash) && repeat > 0 {
+        start - Length::from_units(start.units().rem_euclid(repeat))
+    } else {
+        start
+    }
+}
+
+/// The dashes of the piece `b` of a line of the dash style `dash`: each dash and each gap the
+/// number of the line's widths across that the style's pattern gives, from a dash where the
+/// pattern starts ([`pattern_start`]), at the piece's left end, or its top end for a piece that
+/// runs down, or for a pattern fixed to the page at or before it; each dash cut to the piece. A
+/// piece without a width is drawn whole.
 fn dashes(b: Edges<Length>, dash: DashStyle, direction: Direction) -> Vec<Edges<Length>> {
     let (start, end, width) = along_and_across(b, direction);
     if width <= Length::ZERO {
         return vec![b];
     }
     let mut out = Vec::new();
-    let mut at = start;
+    let mut at = pattern_start(dash, start, width);
     // The pattern alternates a dash and a gap, from a dash.
     for (index, widths) in dash.pattern().iter().cycle().enumerate() {
         if at >= end {
             break;
         }
         let next = at + width * *widths;
-        if index % 2 == 0 {
-            out.push(along(b, (at, next.min(end)), direction));
+        let (from, to) = (at.max(start), next.min(end));
+        if index % 2 == 0 && from < to {
+            out.push(along(b, (from, to), direction));
         }
         at = next;
     }

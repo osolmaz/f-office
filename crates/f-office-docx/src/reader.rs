@@ -163,12 +163,19 @@ pub(crate) struct PartReader<'d> {
     styles: Option<&'d Styles>,
     /// Whether display fractions step down in size (`m:mathPr/m:smallFrac`).
     small_frac: crate::props::SmallFractions,
+    /// Inherited `xml:space="preserve"` state for text runs inside the current ancestor chain.
+    preserve_space: bool,
 }
 
 impl<'d> PartReader<'d> {
     /// A reader of the part `part`, whose XML is `doc`, without warnings, which gives its
     /// paragraphs IDs from `ids`.
     pub(crate) fn of_part(doc: &'d Document, part: &'d str, ids: &'d ParagraphIds) -> Self {
+        let preserve_space = doc
+            .root()
+            .ok()
+            .and_then(|root| doc.attribute(root, Some(crate::ns::XML), "space"))
+            == Some("preserve");
         Self {
             doc,
             part,
@@ -195,7 +202,29 @@ impl<'d> PartReader<'d> {
             shape_types: OnceCell::new(),
             styles: None,
             small_frac: crate::props::SmallFractions::Off,
+            preserve_space,
         }
+    }
+
+    /// Whether `xml:space="preserve"` is currently inherited by descendant text runs.
+    pub(crate) const fn preserve_space(&self) -> bool {
+        self.preserve_space
+    }
+
+    /// Runs `read` with `node`'s `xml:space` attribute applied (when present) and restores the
+    /// inherited state afterward.
+    pub(crate) fn with_xml_space<T>(
+        &mut self,
+        node: NodeId,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let saved = self.preserve_space;
+        if let Some(space) = self.doc.attribute(node, Some(crate::ns::XML), "space") {
+            self.preserve_space = space == "preserve";
+        }
+        let result = read(self);
+        self.preserve_space = saved;
+        result
     }
 
     /// Sets whether display fractions step down in size (`m:mathPr/m:smallFrac`).

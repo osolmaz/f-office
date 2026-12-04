@@ -1,11 +1,15 @@
 //! The `foffice` command (**foffice**): it converts a DOCX file to a PDF file
 //! or to page images with Word's pages, prints the paragraphs and tables of its body with their
-//! addresses, styles, pages and text, makes the edits of an edit list, shows where the pages of
-//! two files differ, and prints its skill for agents.
+//! addresses, styles, pages and text, makes the edits of an edit list, checks a file's package,
+//! the XML of its parts against the schemas and the references between its parts, shows where the pages of two files differ, and prints
+//! its skill for agents.
 //!
 //! The crate holds no layout: each command calls the public interface of `f-office`, draws
 //! pages with `f-office-raster` and loads fonts with `f-office-fonts`. Data goes to the output
 //! that [`run`] takes as `stdout`; hints, warnings and errors go to `stderr`.
+
+// Without the MCP server, the parts that only it uses, such as its spelling of a fix, stay unused.
+#![cfg_attr(not(feature = "mcp"), allow(dead_code))]
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -14,8 +18,10 @@ use std::path::PathBuf;
 use clap::Parser as _;
 
 mod args;
+mod check;
 mod config;
 mod configuration;
+mod context;
 mod convert;
 mod diff;
 mod document;
@@ -23,13 +29,22 @@ mod edit;
 mod failure;
 mod files;
 mod fonts;
+mod limits;
+#[cfg(feature = "mcp")]
+mod mcp;
+mod new;
+mod next;
 mod output;
+#[cfg(feature = "mcp")]
 mod pages;
 mod read;
 mod skill;
 
+pub use check::FILE_HAS_ERRORS;
 pub use diff::PAGES_DIFFER;
 pub use failure::ErrorKind;
+#[cfg(feature = "development")]
+pub use mcp::surface as mcp_surface;
 pub use output::Format;
 
 /// What `foffice` reads of the environment of its process: whether an agent runs it, and the
@@ -80,7 +95,8 @@ impl Environment {
 
 /// Runs `foffice` with the arguments `args`, whose first item is the command's name, and
 /// returns its exit code: 0 when it succeeded, [`PAGES_DIFFER`] when `foffice diff` found a
-/// page that differs, and else the code of its error's kind ([`ErrorKind::code`]), which
+/// page that differs, [`FILE_HAS_ERRORS`] when `foffice check` found a finding that is an error,
+/// and else the code of its error's kind ([`ErrorKind::code`]), which
 /// `foffice --help` lists. A usage error of the arguments, such as an unknown option, has the
 /// code of [`ErrorKind::Usage`].
 pub fn run(
@@ -99,14 +115,26 @@ pub fn run(
     let format = cli.format(environment);
     let mut out = output::Out::new(format, stdout, stderr);
     let done = |result: Result<(), failure::Failure>| result.map(|()| 0);
+    let context = match context::Context::new(cli.global_options(), environment) {
+        Ok(context) => context,
+        Err(failure) => {
+            out.error(&failure);
+            return failure.kind.code();
+        }
+    };
     let result = match &cli.command {
-        args::Command::Convert(convert) => done(convert::run(&cli, convert, environment, &mut out)),
-        args::Command::Read(read) => done(read::run(&cli, read, environment, &mut out)),
-        args::Command::Edit(edit) => done(edit::run(&cli, edit, environment, &mut out)),
-        args::Command::Diff(diff) => diff::run(&cli, diff, environment, &mut out)
+        args::Command::New(new) => done(new::run(new, &context, &mut out)),
+        args::Command::Convert(convert) => done(convert::run(convert, &context, &mut out)),
+        args::Command::Read(read) => done(read::run(read, &context, &mut out)),
+        args::Command::Edit(edit) => done(edit::run(edit, &context, &mut out)),
+        args::Command::Check(check) => check::run(check, &context, &mut out)
+            .map(|errors| if errors { FILE_HAS_ERRORS } else { 0 }),
+        args::Command::Diff(diff) => diff::run(diff, &context, &mut out)
             .map(|differs| if differs { PAGES_DIFFER } else { 0 }),
-        args::Command::Config => done(config::run(&cli, &mut out)),
+        args::Command::Config => done(config::run(&context, &mut out)),
         args::Command::Skill(skill) => done(skill::run(skill, &mut out)),
+        #[cfg(feature = "mcp")]
+        args::Command::Mcp => mcp::serve(&cli, context, &mut out),
     };
     match result {
         Ok(code) => code,
@@ -115,6 +143,16 @@ pub fn run(
             failure.kind.code()
         }
     }
+}
+
+/// What the work of a command gives: its reply (**Command reply**) and the next step that the
+/// reply suggests (**Next step**).
+#[derive(Debug)]
+pub(crate) struct Done<R> {
+    /// The reply.
+    pub(crate) reply: R,
+    /// The next step, if the reply suggests one.
+    pub(crate) next: Option<next::Next>,
 }
 
 #[cfg(test)]

@@ -1,0 +1,19 @@
+== human: exit 9
+-- stdout
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+error[page-out-of-range]: page 3 is past the last page: the document has 2 pages, so --pages takes pages from 1 to 2
+== agent: exit 9
+-- stdout
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+error[page-out-of-range]: page 3 is past the last page: the document has 2 pages, so --pages takes pages from 1 to 2
+== json: exit 9
+-- stdout
+-- stderr
+{"count":1,"message":"font Carlito is drawn with Caladea CF 6.99.1 as a fallback","warning":"font-substituted"}
+{"code":9,"error":"page-out-of-range","message":"page 3 is past the last page: the document has 2 pages, so --pages takes pages from 1 to 2"}
+== quiet: exit 9
+-- stdout
+-- stderr
+error[page-out-of-range]: page 3 is past the last page: the document has 2 pages, so --pages takes pages from 1 to 2

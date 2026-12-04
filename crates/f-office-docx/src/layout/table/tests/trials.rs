@@ -273,6 +273,158 @@ fn takes_back_at_a_rewind_to_a_mark_the_fields_that_a_trial_took_or_found() {
     });
 }
 
+/// Lays out `body` in `mode` with plain styles and `parts`.
+fn laid_out_in_mode(
+    body: &str,
+    parts: &[(&str, &str, &str, &str)],
+    mode: i64,
+) -> (DisplayList, Vec<PlacedLine>) {
+    let settings = format!(
+        r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>"#
+    );
+    let builder = parts.iter().enumerate().fold(
+        docx(body)
+            .plain_styles()
+            .word_part("s", "settings", "settings.xml", "settings", &settings),
+        |builder, (index, part)| {
+            let (kind, target, root, content) = *part;
+            builder.word_part(&format!("t{index}"), kind, target, root, content)
+        },
+    );
+    let bytes = builder.zip().unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let laid_out = crate::layout_with_fonts(
+        &package,
+        (&Fake, &crate::ArtPictures::new()),
+        &crate::Options::base(),
+    )
+    .unwrap()
+    .value;
+    (laid_out.list, laid_out.lines)
+}
+
+#[test]
+fn legacy_split_row_footnote_overflow_recuts_all_columns_before_overflowing_line() {
+    // 64 lines of 200 twips fill a page. With 58 filler lines + 6 lines in a split row, line 5
+    // ('e') is line 63 and line 6 ('f', with footnote 1) is line 64: it fits above page bottom
+    // without its footnote but overflows with it. In modes 12 and 14 both columns re-cut strictly
+    // before line 6's top, moving 'e' and 'v' to page 1 regardless of column order; in mode 15
+    // 'e' and 'v' stay on page 0.
+    let c_note = format!(
+        "{}{}{}{}{}{}",
+        p("a"),
+        p("b"),
+        p("c"),
+        p("d"),
+        p("e"),
+        after_a(r#"<w:footnoteReference w:id="1"/>"#).replace(">a<", ">f<")
+    );
+    let c_plain = format!(
+        "{}{}{}{}{}{}",
+        p("r"),
+        p("s"),
+        p("t"),
+        p("u"),
+        p("v"),
+        p("w")
+    );
+    let body = filler(58) + &table("", &[2000, 2000], &[("", &[&c_plain, &c_note])]);
+    for (mode, expected) in [
+        (12, (0, 1, 1, 0, 1)),
+        (14, (0, 1, 1, 0, 1)),
+        (15, (0, 0, 1, 0, 0)),
+    ] {
+        let (list, _) = laid_out_in_mode(&body, &[FOOTNOTE_N], mode);
+        assert_eq!(
+            (
+                pages_of(&list, 'd')[0],
+                pages_of(&list, 'e')[0],
+                pages_of(&list, 'f')[0],
+                pages_of(&list, 'u')[0],
+                pages_of(&list, 'v')[0],
+            ),
+            expected,
+            "mode {mode}"
+        );
+    }
+}
+
+#[test]
+fn legacy_split_row_footnote_overflow_skips_recut_when_line_exceeds_page_bottom() {
+    // With 59 filler lines + 5 lines, 'e' is line 64 (at page bottom) and 'f' (with footnote 1)
+    // is line 65 (exceeds page bottom without its footnote), so 'e' stays on page 0 in mode 12.
+    let cell = format!("{}{}{}{}{}", p("a"), p("b"), p("c"), p("d"), p("e"))
+        + &after_a(r#"<w:footnoteReference w:id="1"/>"#).replace(">a<", ">f<");
+    let body = filler(59) + &table("", &[2000], &[("", &[&cell])]);
+    let (list, _) = laid_out_in_mode(&body, &[FOOTNOTE_N], 12);
+    assert_eq!((pages_of(&list, 'e')[0], pages_of(&list, 'f')[0]), (0, 1));
+}
+
+#[test]
+fn legacy_split_row_footnote_overflow_respects_committed_note_floor() {
+    // Two 1-line footnotes (ids 1 and 2). When footnote 1 is on 'e' (fits on page 0) and
+    // footnote 2 is on 'f' (overflows page 0), the re-cut floor keeps 'e' on page 0. When
+    // footnote 1 is earlier on 'c' instead, 'e' has no footnote and moves to page 1.
+    let two_notes = (
+        "footnotes",
+        "footnotes.xml",
+        "footnotes",
+        concat!(
+            r#"<w:footnote w:id="1"><w:p><w:r><w:t>m</w:t></w:r></w:p></w:footnote>"#,
+            r#"<w:footnote w:id="2"><w:p><w:r><w:t>n</w:t></w:r></w:p></w:footnote>"#,
+        ),
+    );
+    let note_on = |ch: &str, id: u32| {
+        format!(r#"<w:p><w:r><w:t>{ch}</w:t><w:footnoteReference w:id="{id}"/></w:r></w:p>"#)
+    };
+    let cell_on_e = format!(
+        "{}{}{}{}{}{}",
+        p("a"),
+        p("b"),
+        p("c"),
+        p("d"),
+        note_on("e", 1),
+        note_on("f", 2)
+    );
+    let body_on_e = filler(56) + &table("", &[2000], &[("", &[&cell_on_e])]);
+    let (list_e, _) = laid_out_in_mode(&body_on_e, &[two_notes], 12);
+    assert_eq!(
+        (pages_of(&list_e, 'e')[0], pages_of(&list_e, 'f')[0]),
+        (0, 1)
+    );
+
+    let cell_on_c = format!(
+        "{}{}{}{}{}{}",
+        p("a"),
+        p("b"),
+        note_on("c", 1),
+        p("d"),
+        p("e"),
+        note_on("f", 2)
+    );
+    let body_on_c = filler(56) + &table("", &[2000], &[("", &[&cell_on_c])]);
+    let (list_c, _) = laid_out_in_mode(&body_on_c, &[two_notes], 12);
+    assert_eq!(
+        (
+            pages_of(&list_c, 'd')[0],
+            pages_of(&list_c, 'e')[0],
+            pages_of(&list_c, 'f')[0]
+        ),
+        (0, 1, 1)
+    );
+}
+
+#[test]
+fn legacy_split_row_footnote_overflow_on_line_two_moves_row_whole() {
+    // When line 1 ('a') is line 63 and line 2 ('b', with footnote 1) is line 64 (overflows with
+    // its footnote in mode 12), re-cutting strictly before line 2's top leaves no line on page 0,
+    // so the entire row moves to page 1.
+    let cell = p("a") + &after_a(r#"<w:footnoteReference w:id="1"/>"#).replace(">a<", ">b<");
+    let body = filler(62) + &table("", &[2000], &[("", &[&cell])]);
+    let (list, _) = laid_out_in_mode(&body, &[FOOTNOTE_N], 12);
+    assert_eq!((pages_of(&list, 'a')[0], pages_of(&list, 'b')[0]), (1, 1));
+}
+
 #[test]
 fn takes_back_the_styled_text_and_the_chapter_number_of_a_row_trial() {
     with_layout(|layout| {

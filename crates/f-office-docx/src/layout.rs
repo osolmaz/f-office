@@ -27,6 +27,7 @@ mod output;
 mod page_items;
 mod pages;
 mod paragraph;
+mod piece_borders;
 mod sections;
 mod shadow;
 mod style_refs;
@@ -193,6 +194,8 @@ pub struct SectionLayout {
     /// How its footnotes and endnotes are numbered and where they stand: its own elements
     /// over the settings.
     pub notes: ByNoteKind<NoteSetup>,
+    /// Whether the section's own `w:sectPr/w:footnotePr` sets `w:pos="beneathText"`.
+    pub(crate) footnotes_beneath_text: bool,
 }
 
 impl SectionLayout {
@@ -211,6 +214,7 @@ impl SectionLayout {
             footers: Stories::default(),
             borders: None,
             notes: ByNoteKind::DEFAULT,
+            footnotes_beneath_text: false,
         }
     }
 }
@@ -986,6 +990,8 @@ enum StoryKind {
     NoteSeparator(notes::Separator),
     /// The endnotes' continuation separator, at the top of a page that the endnotes go on to.
     EndnoteContinuation,
+    /// The continuation notice at the foot of an endnote page that continues onto the next page.
+    EndnoteContinuationNotice,
     /// The content of a frame.
     Frame {
         /// The frame's box on the page, outside which its inline pictures show nothing on a
@@ -1042,6 +1048,7 @@ impl StoryKind {
             Self::Footnote { id } => Some(output::StoryKey::Footnote(*id)),
             Self::NoteSeparator(separator) => Some(output::StoryKey::Separator(*separator)),
             Self::EndnoteContinuation
+            | Self::EndnoteContinuationNotice
             | Self::Frame { .. }
             | Self::TextBox { .. }
             | Self::Balloon => None,
@@ -1079,7 +1086,7 @@ impl StoryKind {
             Self::Footer { .. } => Some(LineStory::Footer),
             Self::Footnote { .. } => Some(LineStory::Footnote),
             Self::TextBox { .. } => Some(LineStory::TextBox),
-            Self::Frame { .. } => Some(LineStory::Body),
+            Self::Frame { .. } | Self::EndnoteContinuationNotice => Some(LineStory::Body),
             Self::NoteSeparator(_) | Self::EndnoteContinuation | Self::Balloon => None,
         }
     }
@@ -1192,10 +1199,11 @@ impl Layout<'_> {
     }
 
     /// How a line that holds nothing meets the floating drawings: in a header before mode 15
-    /// (`!self.uses_modern_floating_layout()`), it stays where it is; in mode 15+ and outside
-    /// headers it wraps as other lines.
+    /// (`!self.uses_modern_floating_layout()`) outside table cells, it stays where it is; in mode
+    /// 15+, inside table cells, and outside headers it wraps as other lines.
     fn empty_lines(&self) -> EmptyLines {
         if !self.uses_modern_floating_layout()
+            && self.column.cell.is_none()
             && self
                 .story
                 .as_ref()
@@ -1361,6 +1369,10 @@ pub struct Layout<'a> {
     page_notes: notes::PageNotes,
     /// The label of the endnote being laid out. Endnotes flow in the body, after its text.
     endnote: Option<NoteLabel>,
+    /// State of the listed endnote `continuationNotice` while laying out endnotes.
+    endnote_notice: endnotes::EndnoteNotice,
+    /// Bottom of the text (`y + text_bottom`) of the most recently advanced line.
+    last_line_text_end: Length,
     /// The comments, and where the body's lines put their anchors.
     comment_markup: markup::CommentMarkup<'a>,
     /// For a story, such as a header or a text box, the section of the page that it is on,
@@ -1370,6 +1382,9 @@ pub struct Layout<'a> {
     /// For a story on a page, the height of the page's footnotes, which its floating drawings
     /// without wrapping keep above the end of the page's margins.
     story_notes: Length,
+    /// For a story on a page, the section's un-pushed `(top, bottom)` margins for `sizeRelV`
+    /// relative to `bottomMargin` and for story floating-table and frame vertical anchors.
+    story_margins: (Length, Length),
     /// The page whose header or footer is being laid out.
     story_page: Option<usize>,
     /// The styled text of the body's pages and the page of the header or footer that this
@@ -1645,6 +1660,9 @@ struct Column {
     /// Inside an upright table cell, the horizontal inner box `(left, width)` inside its borders
     /// without cell margins, used as the `w:horzAnchor="page"` anchor for nested floating tables.
     cell_box: Option<(Length, Length)>,
+    /// Whether this column lies inside a cell of a `w:tblLayout="fixed"` table (inherited by
+    /// nested tables whose own `w:tblLayout` is omitted).
+    in_fixed_table: bool,
 }
 
 impl Column {
@@ -1657,6 +1675,7 @@ impl Column {
             origin: left,
             cell: None,
             cell_box: None,
+            in_fixed_table: false,
         }
     }
 }
@@ -1707,7 +1726,7 @@ impl<'a> Layout<'a> {
             device: section_device(context, &section),
             sections,
             section,
-            shaper,
+            shaper: shaper.with_east_asian_default(context.styles.default_run()),
             items: page_items::PageItems::new(),
             y: section.top,
             y_rest: 0,
@@ -1721,9 +1740,12 @@ impl<'a> Layout<'a> {
             output: output::PassOutput::default(),
             page_notes: notes::PageNotes::default(),
             endnote: None,
+            endnote_notice: endnotes::EndnoteNotice::default(),
+            last_line_text_end: Length::ZERO,
             comment_markup: markup::CommentMarkup::new(&context.comments),
             page: None,
             story_notes: Length::ZERO,
+            story_margins: (Length::ZERO, Length::ZERO),
             story_page: None,
             style_page: None,
             number_context: None,
@@ -1797,7 +1819,10 @@ impl<'a> Layout<'a> {
     /// Prepares the layout for stepping or running through `body`.
     pub(crate) fn begin_body(&mut self, body: &Body) {
         self.body_part = std::rc::Rc::clone(&body.part);
-        let has_ea = self.settings.full_width_spacing == crate::styles::FullWidthSpacing::Twice
+        let needs_ea_scan = self.settings.full_width_spacing
+            == crate::styles::FullWidthSpacing::Twice
+            || self.settings.gap_spread == crate::styles::GapSpread::Spread;
+        let has_ea = needs_ea_scan
             && self
                 .shaper
                 .east_asian_default_kind(self.styles.default_run())
@@ -1833,10 +1858,14 @@ impl<'a> Layout<'a> {
             && self.page_is_empty()
             && self.y == self.page_top(self.output.pages.len());
         if !trailing {
+            if !self.rest_waits() {
+                self.pending = None;
+            }
             self.new_page();
         }
         // The rest of a footnote that goes on after the last page of the body has a page.
         if self.rest_waits() {
+            self.pending = None;
             self.new_page();
         }
         self.output.style_pages = self.output.styled.take().map(style_refs::Record::finish);

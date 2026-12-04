@@ -1,6 +1,8 @@
 //! A footnote that goes on to the next page: when a footnote has no room whole on the page
 //! of its reference, its lines up to an allowed break stay there, the body of the page ends
-//! at the line of the reference, and the rest stands at the foot of the next page.
+//! at the line of the reference, and the rest stands at the foot of the next page. Below mode
+//! 15 (`NOTES_OF_LINE_TOGETHER_MODE`) a later footnote of the line may keep none of its lines,
+//! and the footnotes of the line after it go on whole.
 
 use f_office_units::Length;
 
@@ -19,13 +21,39 @@ use super::Separator;
 pub(in super::super) struct Part {
     /// The footnote's number.
     pub(super) number: NoteNumber,
-    /// How many of its lines stay.
+    /// How many of its lines stay: none for a footnote that goes on whole, below mode 15.
     pub(super) lines: usize,
+    /// The height of the kept lines on this page (including trailing paragraph `after` at a
+    /// paragraph boundary).
+    pub(super) kept: Length,
     /// The height of the rest.
     pub(super) rest: Length,
+    /// The trailing space after of the last kept paragraph on this page that a bringing line
+    /// below `NOTE_WHOLE_ROOM_MODE` may overlap (zero from that mode or on a mid-paragraph split).
+    pub(in super::super) slack: Length,
     /// How many lines of the body paragraph still stay on the page below the line of the
     /// reference, because widow control binds them to it.
     pub(super) bound: usize,
+    /// How many footnotes of the line after it go on to the next page whole, below its rest:
+    /// none from mode 15.
+    pub(super) carried: usize,
+}
+
+/// The footnotes among the footnotes `page` of a page that go on to the next page whole with
+/// the rest of `part`: the footnotes after it that it carries.
+pub(super) fn carried_with(page: &[NoteNumber], part: Part) -> &[NoteNumber] {
+    following(page, part.number, part.carried)
+}
+
+/// The `count` footnotes after the footnote `number` among the footnotes `page`, or as many as
+/// there are; none when `page` does not hold `number`.
+pub(super) fn following(page: &[NoteNumber], number: NoteNumber, count: usize) -> &[NoteNumber] {
+    let start = page
+        .iter()
+        .position(|n| *n == number)
+        .map_or(page.len(), |at| at + 1);
+    let end = start.saturating_add(count).min(page.len());
+    page.get(start..end).unwrap_or_default()
 }
 
 /// The room that the lines after a line with a reference need on its page, when widow
@@ -45,8 +73,10 @@ pub(super) struct Reserve {
 pub(super) struct Break {
     /// The lines before it.
     pub(super) lines: usize,
-    /// Their height.
+    /// Their height, including the last kept paragraph's space after at a paragraph boundary.
     pub(super) height: Length,
+    /// The trailing space after included in `height` at a paragraph boundary (zero mid-paragraph).
+    pub(super) after: Length,
     /// The height of the lines after it.
     pub(super) rest: Length,
 }
@@ -56,18 +86,19 @@ pub(super) struct Break {
 pub(in super::super) enum Foot {
     /// It has room, with its footnotes whole.
     Stays,
-    /// It stays with a part of its last footnote, which makes the footnotes of the line this
-    /// high.
+    /// It stays with a part of one of its footnotes, which makes the footnotes of the line this
+    /// high: of its last footnote, or below mode 15 of the first without room whole, whose
+    /// part may have no line, and after which the footnotes of the line go on whole.
     Splits(Length, Part),
     /// It goes to the next column or page.
     Leaves,
 }
 
 /// The places where a footnote with the line records `lines` may break: after each line but
-/// the last, and with the widow control of the line's paragraph (`widows`, by paragraph)
-/// neither after the first line of the paragraph nor before its last one. `total` is the
-/// footnote's height.
-fn breaks_of(lines: &[PlacedLine], widows: &[bool], total: Length) -> Vec<Break> {
+/// the last, respecting `keepLines` and widow control (`paras` holds `(widow_control,
+/// keep_lines, after)` per paragraph). A break at a paragraph boundary retains that paragraph's
+/// `after` spacing in `Break::height`. `total` is the footnote's height.
+fn breaks_of(lines: &[PlacedLine], paras: &[(bool, bool, Length)], total: Length) -> Vec<Break> {
     let mut out = Vec::new();
     let mut paragraph = 0;
     for (at, pair) in lines.windows(2).enumerate() {
@@ -78,11 +109,17 @@ fn breaks_of(lines: &[PlacedLine], widows: &[bool], total: Length) -> Vec<Break>
         let after = lines.get(at + 1..).unwrap_or_default();
         let left = after.iter().position(|l| l.last).map_or(0, |i| i + 1);
         let kept = line.index + 1;
-        let widow = widows.get(paragraph).copied().unwrap_or(true);
-        if line.last || !widow || (kept >= WIDOW_LINES && left >= WIDOW_LINES) {
+        let (widow, keep_lines, para_after) =
+            paras
+                .get(paragraph)
+                .copied()
+                .unwrap_or((true, false, Length::ZERO));
+        if line.last || (!keep_lines && (!widow || (kept >= WIDOW_LINES && left >= WIDOW_LINES))) {
+            let boundary_after = if line.last { para_after } else { Length::ZERO };
             out.push(Break {
                 lines: at + 1,
-                height: line.top + line.height,
+                height: line.top + line.height + boundary_after,
+                after: boundary_after,
                 rest: total - next.top,
             });
         }
@@ -91,12 +128,19 @@ fn breaks_of(lines: &[PlacedLine], widows: &[bool], total: Length) -> Vec<Break>
 }
 
 impl Layout<'_> {
-    /// Whether a paragraph of a footnote has widow control.
-    fn note_widow(&self, paragraph: &Paragraph) -> bool {
-        self.styles
-            .paragraph_properties_without_list_level(&paragraph.props, None)
-            .flags()
-            .widow_control
+    /// Paragraph-level split properties `(widow_control, keep_lines, explicit_after)` of a
+    /// footnote paragraph.
+    fn note_para_break(&self, paragraph: &Paragraph) -> (bool, bool, Length) {
+        let props = self
+            .styles
+            .paragraph_properties_without_list_level(&paragraph.props, None);
+        let flags = props.flags();
+        let after = if flags.after_auto {
+            Length::ZERO
+        } else {
+            props.space_after()
+        };
+        (flags.widow_control, flags.keep_lines, after)
     }
 
     /// The places where the footnote `number` may break between two pages: none for a
@@ -105,20 +149,20 @@ impl Layout<'_> {
         let Some(story) = self.note_story(number) else {
             return Vec::new();
         };
-        let widows: Option<Vec<bool>> = story
+        let paras: Option<Vec<(bool, bool, Length)>> = story
             .blocks
             .iter()
             .map(|block| match block {
-                Block::Paragraph(paragraph) => Some(self.note_widow(paragraph)),
+                Block::Paragraph(paragraph) => Some(self.note_para_break(paragraph)),
                 Block::Table(_) => None,
             })
             .collect();
         let section = self.note_section();
         let (_, _, lines) = self.placed_note(&section, story, Length::ZERO, number);
         let paragraphs = lines.iter().filter(|line| line.index == 0).count();
-        match widows {
-            Some(widows) if widows.len() == paragraphs => {
-                breaks_of(&lines, &widows, self.note_size(number).0)
+        match paras {
+            Some(paras) if paras.len() == paragraphs => {
+                breaks_of(&lines, &paras, self.note_size(number).0)
             }
             _ => Vec::new(),
         }
@@ -127,8 +171,13 @@ impl Layout<'_> {
     /// Whether a footnote may break on the page being filled. Text columns keep their
     /// footnotes whole, and so does a page that starts with the rest of a footnote.
     fn may_split(&self) -> bool {
-        self.column.cell.is_none()
-            && self.columns.len() <= 1
+        self.column.cell.is_none() && self.may_split_page()
+    }
+
+    /// Page-level eligibility for splitting a footnote (shared by body lines and cells of a
+    /// splitting table row).
+    fn may_split_page(&self) -> bool {
+        self.columns.len() <= 1
             && self.balance.is_none()
             && self.page_notes.part.is_none()
             && self.page_notes.rest.is_none()
@@ -149,6 +198,103 @@ impl Layout<'_> {
         y + size.height + after > self.page_bottom() - notes
     }
 
+    /// The part of a footnote of `numbers`, the new footnotes of a line, whose kept height
+    /// satisfies `fits` (called with the added footnote room after subtracting trailing slack),
+    /// and whose rest, with the footnotes that go on whole after it, fits on one page; and the
+    /// height that the footnotes of the line then add to the page. The footnote is the last of
+    /// `numbers`, below the others whole, unless the footnotes take the room `in_turn`: then it
+    /// is the first without room whole below those before it, its part may have no line when it
+    /// is not the first, and the footnotes after it go on whole.
+    fn split_part_matching(
+        &mut self,
+        numbers: &[NoteNumber],
+        fits: impl Fn(&Self, Length) -> bool,
+        in_turn: bool,
+    ) -> Option<(Length, Part)> {
+        let last_at = numbers.len().checked_sub(1)?;
+        let at = if in_turn {
+            self.first_without_room(numbers, &fits).unwrap_or(last_at)
+        } else {
+            last_at
+        };
+        let (whole, tail) = numbers.split_at(at);
+        let (&number, carried) = tail.split_first()?;
+        let last = self.page_notes.page.last().copied();
+        let space = self.note_after(number, None);
+        let separator = if self.page_notes.page.is_empty() {
+            self.separator_height(Separator::Normal)
+        } else {
+            Length::ZERO
+        };
+        let with = numbers.get(..=at).unwrap_or_default();
+        let before = separator + self.notes_span(last, with) - self.note_size(number).0 - space;
+        let page = self.page_bottom() - self.page_top(self.output.pages.len());
+        let limit = page
+            - self.separator_height(Separator::Continuation)
+            - space
+            - self.notes_span(Some(number), carried);
+        let carried = carried.len();
+        let part = self
+            .note_breaks(number)
+            .into_iter()
+            .rev()
+            .filter(|at| at.rest <= limit)
+            .find(|at| {
+                let fit_height = at.height - self.note_after_slack(at.after);
+                fits(self, before + fit_height)
+            })
+            .map(|at| {
+                let part = Part {
+                    number,
+                    lines: at.lines,
+                    kept: at.height,
+                    rest: at.rest,
+                    slack: self.note_after_slack(at.after),
+                    bound: 0,
+                    carried,
+                };
+                (before + at.height, part)
+            });
+        if part.is_some() || !in_turn || whole.is_empty() {
+            return part;
+        }
+        let rest = self.note_size(number).0;
+        let height = separator + self.notes_span(last, whole);
+        let slack = self.note_trailing_slack(whole);
+        (rest <= limit && fits(self, height - slack)).then_some((
+            height,
+            Part {
+                number,
+                lines: 0,
+                kept: Length::ZERO,
+                rest,
+                slack,
+                bound: 0,
+                carried,
+            },
+        ))
+    }
+
+    /// The index of the first of the footnotes `numbers` of a line that has no room whole
+    /// below those before it, which `fits` checks with the height that they add to the page.
+    fn first_without_room(
+        &mut self,
+        numbers: &[NoteNumber],
+        fits: &impl Fn(&Self, Length) -> bool,
+    ) -> Option<usize> {
+        let last = self.page_notes.page.last().copied();
+        let separator = if self.page_notes.page.is_empty() {
+            self.separator_height(Separator::Normal)
+        } else {
+            Length::ZERO
+        };
+        (0..numbers.len()).find(|&at| {
+            let with = numbers.get(..=at).unwrap_or_default();
+            let height = separator + self.notes_span(last, with) - self.note_trailing_slack(with);
+            !fits(self, height)
+        })
+    }
+
     /// The largest part of the last footnote of `numbers`, the new footnotes of a line at `y`
     /// with the box `size` and the space `after`, that leaves the line its room, and the
     /// height that the footnotes of the line then add to the page. The lines bound to the
@@ -159,32 +305,29 @@ impl Layout<'_> {
         (y, size, after): (Length, &LineBox, Length),
         reserve: Length,
     ) -> Option<(Length, Part)> {
-        let number = *numbers.last()?;
         if !self.may_split() {
             return None;
         }
-        let last = self.page_notes.page.last().copied();
-        let space = self.note_after(number, None);
-        let mut before = self.notes_span(last, numbers) - self.note_size(number).0 - space;
-        if self.page_notes.page.is_empty() {
-            before += self.separator_height(Separator::Normal);
+        let in_turn = !self.settings.mode_rules.keeps_notes_of_line_together();
+        self.split_part_matching(
+            numbers,
+            |layout, room| !layout.part_lacks_room(y + reserve, (size, after), room),
+            in_turn,
+        )
+    }
+
+    /// Like [`Self::split_part`] for a line in a cell of a splitting table row whose part ends
+    /// at `cur_limit` (already reduced by earlier footnotes on the part).
+    pub(in super::super) fn split_part_for_limit(
+        &mut self,
+        numbers: &[NoteNumber],
+        line_bottom: Length,
+        cur_limit: Length,
+    ) -> Option<(Length, Part)> {
+        if !self.may_split_page() {
+            return None;
         }
-        let page = self.page_bottom() - self.page_top(self.output.pages.len());
-        let limit = page - self.separator_height(Separator::Continuation) - space;
-        self.note_breaks(number)
-            .into_iter()
-            .rev()
-            .filter(|at| at.rest <= limit)
-            .find(|at| !self.part_lacks_room(y + reserve, (size, after), before + at.height))
-            .map(|at| {
-                let part = Part {
-                    number,
-                    lines: at.lines,
-                    rest: at.rest,
-                    bound: 0,
-                };
-                (before + at.height, part)
-            })
+        self.split_part_matching(numbers, |_, room| line_bottom + room <= cur_limit, false)
     }
 
     /// What a line at the current position does at the foot of its page. `numbers` are its
@@ -204,7 +347,8 @@ impl Layout<'_> {
                 Foot::Leaves
             };
         }
-        if !self.lacks_room_at(self.y, size, after, room) {
+        let slack = self.note_trailing_slack(numbers);
+        if !self.lacks_room_at(self.y, size, after, room, slack) {
             return Foot::Stays;
         }
         let reserve = self.page_notes.reserve.filter(|r| r.index == index);
@@ -282,13 +426,21 @@ impl Layout<'_> {
     }
 
     /// Makes the rest of a footnote the first footnote of the next page, below the
-    /// continuation separator.
-    pub(super) fn carry_note_rest(&mut self, part: Part) {
+    /// continuation separator, and the footnotes `carried` that go on whole with it the next
+    /// ones.
+    pub(in super::super) fn carry_note_rest(&mut self, part: Part, carried: &[NoteNumber]) {
         let height = self.separator_height(Separator::Continuation)
             + part.rest
-            + self.note_after(part.number, None);
-        self.page_notes.page = vec![part.number];
-        self.page_notes.rest = Some((part.number, part.lines));
+            + self.note_after(part.number, None)
+            + self.notes_span(Some(part.number), carried);
+        let mut page = vec![part.number];
+        page.extend_from_slice(carried);
+        self.page_notes.page = page;
+        self.page_notes.rest = Some(super::Rest {
+            number: part.number,
+            from: part.lines,
+            carried: carried.len(),
+        });
         self.page_notes.height = height;
     }
 

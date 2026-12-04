@@ -48,9 +48,12 @@ pub(crate) struct LayoutState {
     output: output::PassOutput,
     page_notes: notes::PageNotes,
     endnote: Option<NoteLabel>,
+    endnote_notice: super::endnotes::EndnoteNotice,
+    last_line_text_end: Length,
     comment_markup: CommentMarkupState,
     page: Option<Section>,
     story_notes: Length,
+    story_margins: (Length, Length),
     story_page: Option<usize>,
     style_page: Option<(Rc<super::style_refs::StyledPages>, usize)>,
     number_context: Option<NumberContext>,
@@ -162,9 +165,12 @@ impl<'a> Layout<'a> {
             output: self.output,
             page_notes: self.page_notes,
             endnote: self.endnote,
+            endnote_notice: self.endnote_notice,
+            last_line_text_end: self.last_line_text_end,
             comment_markup: self.comment_markup.into_state(),
             page: self.page,
             story_notes: self.story_notes,
+            story_margins: self.story_margins,
             story_page: self.story_page,
             style_page: self.style_page,
             number_context: self.number_context,
@@ -268,9 +274,12 @@ impl<'a> Layout<'a> {
             output: state.output,
             page_notes: state.page_notes,
             endnote: state.endnote,
+            endnote_notice: state.endnote_notice,
+            last_line_text_end: state.last_line_text_end,
             comment_markup: CommentMarkup::from_state(&context.comments, state.comment_markup),
             page: state.page,
             story_notes: state.story_notes,
+            story_margins: state.story_margins,
             story_page: state.story_page,
             style_page: state.style_page,
             number_context: state.number_context,
@@ -477,15 +486,13 @@ impl<'a> Layout<'a> {
         if index > 0 {
             self.start_section(index, start);
         }
-        let section_count = self.sections.count();
+        let final_section = index + 1 == self.sections.count();
         self.section_end_paragraph = match part.last() {
-            Some(Block::Paragraph(paragraph)) if index + 1 < section_count => {
-                Some((paragraph.id, continuous))
-            }
+            Some(Block::Paragraph(paragraph)) if !final_section => Some((paragraph.id, continuous)),
             _ => None,
         };
-        if continuous && self.columns.len() > 1 {
-            self.balanced_blocks(part);
+        if let Some(kind) = self.section_balance_kind(final_section, continuous) {
+            self.balanced_blocks(part, kind);
             cursor.blocks_done += part.len();
             *processed += part.len().max(1);
             cursor.section_entered = false;

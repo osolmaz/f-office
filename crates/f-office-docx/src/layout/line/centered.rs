@@ -13,7 +13,7 @@ use crate::props::{LineSpacing, ParaProps, TextAlignment};
 use crate::text::{Face, FaceIndex, MathFace};
 
 /// What an aligned line's pieces share, from which each face's place follows
-/// ([`Self::shift`]).
+/// ([`Layout::centered_shift`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::layout) enum CenteredMiddle {
     /// Pieces' win lines share one middle: the baseline of `face` moves by
@@ -32,15 +32,36 @@ pub(in crate::layout) enum CenteredMiddle {
     },
 }
 
-impl CenteredMiddle {
-    /// How far below the line's baseline the baseline of a piece of `face` goes, negative
-    /// above it.
-    pub(in crate::layout) fn shift(self, face: &Face) -> Length {
-        match self {
-            Self::Middle { tallest, top } => {
-                (tallest + face.win_top() - face.win_descent()).div_round(2) - top
-            }
-            Self::Top { top } => face.win_top() - top,
+impl Layout<'_> {
+    /// How far below the line's baseline the baseline of a piece of `face` (`index`) goes under
+    /// `middle`, in whole dots of the device (negative is above). When the face has a `VDMX`
+    /// table entry at the device's pel height, its pixel heights place the piece; otherwise the
+    /// font's `OS/2` win heights do.
+    pub(in crate::layout) fn centered_shift(
+        &self,
+        middle: CenteredMiddle,
+        index: FaceIndex,
+        face: &Face,
+    ) -> Length {
+        let pels = self.device.count(face.size, Rounding::HalfUp);
+        let vdmx = u16::try_from(pels)
+            .ok()
+            .and_then(|pels| self.shaper.pixel_heights(index, pels))
+            .map(|(y_max, y_min)| (i64::from(y_max), -i64::from(y_min)));
+        match middle {
+            CenteredMiddle::Middle { tallest, top } => match vdmx {
+                Some((ascent, descent)) => {
+                    self.device.snap(tallest.div_round(2) - top)
+                        + self.device.dots((ascent - descent + 1).div_euclid(2))
+                }
+                None => self
+                    .device
+                    .snap((tallest + face.win_top() - face.win_descent()).div_round(2) - top),
+            },
+            CenteredMiddle::Top { top } => match vdmx {
+                Some((ascent, _)) => self.device.dots(ascent) - self.device.snap(top),
+                None => self.device.snap(face.win_top() - top),
+            },
         }
     }
 }
@@ -187,21 +208,23 @@ impl Layout<'_> {
 
 impl Layout<'_> {
     /// The face of `line` in a paragraph of the properties `props`, where the target rounds the
-    /// middle of a centered line of multiple spacing (`CenteredMultiple::MiddleRounded`), the
-    /// paragraph's text alignment is `center`, its spacing automatic multiple spacing above
-    /// single spacing without a document grid, no inline object is taller than the line's
-    /// single line (`excess`), and the line's pieces besides spaces and tabs are glyphs of plain
-    /// faces ([`plain`]) of one win line and one pixel line. `None` elsewhere, and on a line
-    /// without such glyphs: the line keeps the baseline of its box.
+    /// middle of a centered line (`CenteredMultiple::MiddleRounded`), the paragraph's text
+    /// alignment is `center`, its spacing is automatic at or above single spacing or at-least,
+    /// no inline object is taller than the line's single line (`excess`), and the line's pieces
+    /// besides spaces and tabs are glyphs of unshifted non-equation faces of one win line and
+    /// one pixel line. `None` elsewhere, and on a line without such glyphs: the line keeps the
+    /// baseline of its box.
     pub(in crate::layout) fn centered_face(
         &self,
         line: &Line,
         props: &ParaProps,
         excess: Length,
     ) -> Option<CenteredFace> {
+        let rule = props.line.unwrap_or(LineSpacing::Auto(LINE));
+        let supported = matches!(rule, LineSpacing::Auto(n) if n >= LINE)
+            || matches!(rule, LineSpacing::AtLeast(_));
         if props.text_alignment.as_ref().map(|set| set.value) != Some(TextAlignment::Center)
-            || !matches!(props.line, Some(LineSpacing::Auto(n)) if n > LINE)
-            || self.grid_pitch.is_some()
+            || !supported
             || excess > Length::ZERO
         {
             return None;
@@ -213,11 +236,12 @@ impl Layout<'_> {
                     return None;
                 };
                 let face = self.shaper.faces().get(glyph.face)?;
-                if !plain(face) {
+                if !unshifted_text(face) {
                     return None;
                 }
                 let own = (
                     face.win_top(),
+                    face.win_descent(),
                     face.descent(),
                     self.pixel_shift(glyph.face, face)?,
                 );
@@ -226,33 +250,44 @@ impl Layout<'_> {
                 }
                 found = Some(own);
             }
-            let (top, descent, pixels) = found?;
+            let (top, win_descent, descent, pixels) = found?;
+            let middle = (top - win_descent).div_round(2);
             Some(CenteredFace {
-                middle: (top - descent).div_round(2),
-                half: (top + descent).div_round(2),
+                middle,
+                half: descent + middle,
                 pixels: self.device.dots(pixels),
             })
         })
     }
 
-    /// Half the pixel ascent less the pixel descent of `face`, the face `index`, rounded up to
-    /// whole dots, at the device's pel height: the size in dots, rounded to the nearest. The
-    /// pixel heights are the font's `VDMX` heights there, or else its win top and descent at
-    /// that pel height, each rounded to the nearest pixel.
-    fn pixel_shift(&self, index: FaceIndex, face: &Face) -> Option<i64> {
+    /// The pixel ascent and descent of `face` (`index`) at the device's pel height: the size in
+    /// dots, rounded to the nearest. The pixel heights are the font's `VDMX` heights there, or
+    /// else its win top and descent at that pel height, each rounded to the nearest pixel.
+    fn pixel_heights(&self, index: FaceIndex, face: &Face) -> Option<(i64, i64)> {
         let pels = self.device.count(face.size, Rounding::HalfUp);
-        let (ascent, descent) = self
-            .shaper
-            .whole_pixel_heights(index, u16::try_from(pels).ok()?)?;
+        self.shaper
+            .whole_pixel_heights(index, u16::try_from(pels).ok()?)
+    }
+
+    /// Half the pixel ascent less the pixel descent of `face`, the face `index`, rounded up to
+    /// whole dots, at the device's pel height.
+    fn pixel_shift(&self, index: FaceIndex, face: &Face) -> Option<i64> {
+        let (ascent, descent) = self.pixel_heights(index, face)?;
         Some((ascent - descent + 1).div_euclid(2))
     }
 }
 
-/// Whether a piece of `face` takes part in a centered line: a face not made for East Asian
-/// text, at its own line size, neither raised nor lowered, outside equations.
+/// Whether a piece of `face` takes part in a single-spaced multi-height centered line: a face
+/// not made for East Asian text, at its own line size, neither raised nor lowered, outside
+/// equations.
 fn plain(face: &Face) -> bool {
-    !face.metrics.east_asian
-        && face.size == face.line_size
+    !face.metrics.east_asian && unshifted_text(face)
+}
+
+/// Whether a piece of `face` is at its own line size, neither raised nor lowered, outside
+/// equations.
+fn unshifted_text(face: &Face) -> bool {
+    face.size == face.line_size
         && face.rise == Length::ZERO
         && face.raised == Length::ZERO
         && face.math == MathFace::default()

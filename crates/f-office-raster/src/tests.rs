@@ -1280,3 +1280,43 @@ fn draws_an_image_whole_when_a_rectangle_clip_holds_it_within_clip_room() {
     let clipped_past = render_page(&page(20, 20, vec![past_room]), &fonts, 144).unwrap();
     assert_ne!(clipped_past.data(), whole.data());
 }
+
+#[test]
+fn draws_a_rect_whole_when_a_rectangle_clip_holds_it_within_clip_room() {
+    let fonts = FontDb::new();
+    let rect = |y_units| {
+        Item::Rect(Rect {
+            x: pt(4),
+            y: Length::from_units(y_units),
+            width: pt(10),
+            height: pt(10),
+            color: Rgb::BLACK,
+        })
+    };
+    // Place the top edge right below a pixel coverage step so even a 14-half-EMU shift changes
+    // the top row's 8-bit coverage unless CLIP_ROOM treats the clip as non-cutting.
+    let y_units = 4 * Length::UNITS_PER_POINT + 64;
+    let whole = render_page(&page(20, 20, vec![rect(y_units)]), &fonts, 144).unwrap();
+    let within_room = Item::Group(f_office_paint::Group::of_page(
+        vec![rect(y_units)],
+        f_office_paint::GroupClip::rect(
+            pt(4),
+            Length::from_units(y_units + 14),
+            pt(10),
+            Length::from_units(10 * Length::UNITS_PER_POINT - 14),
+        ),
+    ));
+    let clipped_within = render_page(&page(20, 20, vec![within_room]), &fonts, 144).unwrap();
+    assert_eq!(clipped_within.data(), whole.data());
+    let past_room = Item::Group(f_office_paint::Group::of_page(
+        vec![rect(y_units)],
+        f_office_paint::GroupClip::rect(
+            pt(4),
+            Length::from_units(y_units + Length::UNITS_PER_POINT),
+            pt(10),
+            pt(9),
+        ),
+    ));
+    let clipped_past = render_page(&page(20, 20, vec![past_room]), &fonts, 144).unwrap();
+    assert_ne!(clipped_past.data(), whole.data());
+}

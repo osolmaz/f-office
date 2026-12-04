@@ -177,7 +177,7 @@ impl Margins {
         overlay(&mut self.right, right.as_ref());
     }
 
-    fn read(reader: &mut PartReader, node: NodeId) -> Self {
+    pub(crate) fn read(reader: &mut PartReader, node: NodeId) -> Self {
         let doc = reader.doc;
         let mut side = |names: &[&str]| {
             names
@@ -563,6 +563,12 @@ pub struct Row {
     pub hidden: bool,
     /// The number of grid columns before the first cell.
     pub grid_before: usize,
+    /// The preferred width of the skipped grid columns before the first cell (`w:wBefore`).
+    pub(crate) width_before: Option<PreferredWidth>,
+    /// The number of grid columns after the last cell (`w:gridAfter`).
+    pub(crate) grid_after: usize,
+    /// The preferred width of the skipped grid columns after the last cell (`w:wAfter`).
+    pub(crate) width_after: Option<PreferredWidth>,
     /// The row's own alignment between the margins (`w:jc` of `w:trPr`, ECMA-376 Part 1,
     /// 17.4.80). F-Office places each row where the table's alignment places the table, and
     /// the layout warns of a row whose alignment differs in a table narrower than its column.
@@ -611,6 +617,9 @@ impl Row {
                 "tblHeader" => self.header = on_off::element(doc, child, W),
                 "hidden" => self.hidden = on_off::element(doc, child, W),
                 "gridBefore" => self.grid_before = grid_columns(reader, child).unwrap_or(0),
+                "wBefore" => self.width_before = preferred(reader, child),
+                "gridAfter" => self.grid_after = grid_columns(reader, child).unwrap_or(0),
+                "wAfter" => self.width_after = preferred(reader, child),
                 "jc" => self.alignment = reader.enumeration(child, "val", TABLE_JC),
                 "tblCellSpacing" => self.cell_spacing = cell_spacing(reader, child),
                 _ => {}
@@ -724,6 +733,10 @@ pub struct Cell {
     /// Whether the cell's text is fitted into its width (`w:tcFitText`), which F-Office does
     /// not do; the layout warns of it.
     pub fit_text: bool,
+    /// Whether autofit treats the cell's text and explicit width as unshrinkable (`w:noWrap`).
+    pub(crate) no_wrap: bool,
+    /// Accepted tracked-deletion paragraphs kept only for autofit column-width measurement.
+    pub(crate) deleted_paragraphs: Vec<crate::body::Paragraph>,
     /// The content: paragraphs and nested tables.
     pub blocks: Vec<Block>,
 }
@@ -769,6 +782,8 @@ impl Default for Cell {
             deletion: None,
             hide_mark: false,
             fit_text: false,
+            no_wrap: false,
+            deleted_paragraphs: Vec::new(),
             blocks: Vec::new(),
         }
     }
@@ -782,6 +797,7 @@ impl Cell {
             cell.read_props(reader, tcpr);
         }
         cell.blocks = read_blocks(reader, node);
+        cell.deleted_paragraphs = crate::body::read_deleted_paragraphs(reader, node);
         cell
     }
 
@@ -818,6 +834,7 @@ impl Cell {
                     self.hide_mark = on_off::element(doc, child, W);
                 }
                 "tcFitText" => self.fit_text = on_off::element(doc, child, W),
+                "noWrap" => self.no_wrap = on_off::element(doc, child, W),
                 // Only the cell's own properties count, not the old ones of `w:tcPrChange`.
                 "cellDel" => {
                     let attribute = |name| {
@@ -839,35 +856,37 @@ impl Cell {
 impl Table {
     /// Reads a `w:tbl` element.
     pub(crate) fn read(reader: &mut PartReader, node: NodeId) -> Self {
-        let doc = reader.doc;
-        let mut table = Self {
-            part: std::rc::Rc::new(f_office_warnings::Name::new(reader.part())),
-            source: SourceSpan::of(doc, node),
-            ..Self::default()
-        };
-        for child in doc.child_elements(node) {
-            if doc.is(child, W, "tblPr") {
-                table.props = TableProps::read(reader, child);
-            } else if doc.is(child, W, "tblGrid") {
-                // The grid stops at the limit of grid columns, as the grid that rows add does,
-                // so that the sums of its widths fit.
-                let mut columns = doc
-                    .child_elements(child)
-                    .filter(|col| doc.is(*col, W, "gridCol"));
-                table.grid = columns
-                    .by_ref()
-                    .take(MAX_GRID_COLUMNS)
-                    .map(|col| reader.twips(col, "w").unwrap_or(Length::ZERO))
-                    .collect();
-                if columns.next().is_some() {
-                    reader.limit_reached(Limit::GridColumns);
+        reader.with_xml_space(node, |reader| {
+            let doc = reader.doc;
+            let mut table = Self {
+                part: std::rc::Rc::new(f_office_warnings::Name::new(reader.part())),
+                source: SourceSpan::of(doc, node),
+                ..Self::default()
+            };
+            for child in doc.child_elements(node) {
+                if doc.is(child, W, "tblPr") {
+                    table.props = TableProps::read(reader, child);
+                } else if doc.is(child, W, "tblGrid") {
+                    // The grid stops at the limit of grid columns, as the grid that rows add does,
+                    // so that the sums of its widths fit.
+                    let mut columns = doc
+                        .child_elements(child)
+                        .filter(|col| doc.is(*col, W, "gridCol"));
+                    table.grid = columns
+                        .by_ref()
+                        .take(MAX_GRID_COLUMNS)
+                        .map(|col| reader.twips(col, "w").unwrap_or(Length::ZERO))
+                        .collect();
+                    if columns.next().is_some() {
+                        reader.limit_reached(Limit::GridColumns);
+                    }
+                } else {
+                    collect_rows(reader, child, &mut table.rows);
                 }
-            } else {
-                collect_rows(reader, child, &mut table.rows);
             }
-        }
-        table.grid = widened_grid(reader, &table.grid, &table.rows);
-        table
+            table.grid = widened_grid(reader, &table.grid, &table.rows);
+            table
+        })
     }
 }
 
@@ -881,52 +900,6 @@ fn cell_starts(row: &Row) -> impl Iterator<Item = (usize, &Cell)> + '_ {
     })
 }
 
-/// A cell of a row with the grid column where it starts, after the row's `w:gridBefore`, and
-/// how it takes part in a vertical merge, as the table reader reads them.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RowCell {
-    /// The cell (`w:tc`).
-    pub(crate) node: NodeId,
-    /// The grid column where it starts, from 0.
-    pub(crate) start: usize,
-    /// How it takes part in a vertical merge, if it does.
-    pub(crate) merge: Option<Merge>,
-}
-
-/// The cells of the row `row` (`w:tr`), each with its place, in the order and with the grid
-/// columns of the table reader, for the named edits of rows and cells.
-pub(crate) fn row_cells(reader: &mut PartReader, row: NodeId) -> Vec<RowCell> {
-    let doc = reader.doc;
-    let mut start = doc
-        .child(row, W, "trPr")
-        .and_then(|trpr| doc.child(trpr, W, "gridBefore"))
-        .and_then(|node| grid_columns(reader, node))
-        .unwrap_or(0);
-    let mut places = Vec::new();
-    for cell in cell_nodes(reader, row) {
-        let tcpr = doc.child(cell, W, "tcPr");
-        let span = tcpr
-            .and_then(|tcpr| doc.child(tcpr, W, "gridSpan"))
-            .and_then(|node| grid_columns(reader, node))
-            .and_then(NonZeroUsize::new)
-            .unwrap_or(NonZeroUsize::MIN);
-        let merge = tcpr
-            .and_then(|tcpr| doc.child(tcpr, W, "vMerge"))
-            .map(|node| {
-                reader
-                    .enumeration(node, "val", MERGE)
-                    .unwrap_or(Merge::Continue)
-            });
-        places.push(RowCell {
-            node: cell,
-            start,
-            merge,
-        });
-        start = start.saturating_add(span.get());
-    }
-    places
-}
-
 /// A count of grid columns (`w:gridSpan`, `w:gridBefore`), at most [`MAX_GRID_COLUMNS`]: a
 /// larger count reads as the limit, with a warning.
 fn grid_columns(reader: &mut PartReader, node: NodeId) -> Option<usize> {
@@ -937,12 +910,35 @@ fn grid_columns(reader: &mut PartReader, node: NodeId) -> Option<usize> {
     Some(count.min(MAX_GRID_COLUMNS))
 }
 
+fn extend_grid_for_after(
+    reader: &mut PartReader,
+    grid_len: usize,
+    rows: &[Row],
+    added: &mut Vec<Option<Length>>,
+) {
+    for row in rows.iter().filter(|row| row.grid_after > 0) {
+        let mut end = row.grid_before;
+        for cell in &row.cells {
+            end = end.saturating_add(cell.span.get());
+        }
+        let total = end.saturating_add(row.grid_after);
+        if total > MAX_GRID_COLUMNS && end <= MAX_GRID_COLUMNS {
+            reader.limit_reached(Limit::GridColumns);
+        }
+        let capped = total.min(MAX_GRID_COLUMNS);
+        if let Some(count) = capped.checked_sub(grid_len).filter(|n| *n > added.len()) {
+            added.resize(count, None);
+        }
+    }
+}
+
 /// The grid with the columns that a row takes beyond it, up to [`MAX_GRID_COLUMNS`] columns:
 /// each new column is as wide as the widest cell of one column that starts there. One pass
 /// over the cells. A cell that would widen the grid beyond the limit warns `reader`.
 fn widened_grid(reader: &mut PartReader, grid: &[Length], rows: &[Row]) -> Vec<Length> {
     // The new columns, each with the widest width of a one-column cell that starts there.
     let mut added: Vec<Option<Length>> = Vec::new();
+    extend_grid_for_after(reader, grid.len(), rows, &mut added);
     for (start, cell) in rows.iter().flat_map(cell_starts) {
         let span = cell.span.get();
         let asked = start.saturating_add(span);
@@ -965,19 +961,23 @@ fn widened_grid(reader: &mut PartReader, grid: &[Length], rows: &[Row]) -> Vec<L
 
 /// Collects rows, also from inside content controls, custom XML and alternate content.
 fn collect_rows(reader: &mut PartReader, node: NodeId, rows: &mut Vec<Row>) {
-    let doc = reader.doc;
-    if doc.is(node, W, "tr") {
-        rows.push(Row::read(reader, node));
-    } else if let Some(inner) = wrapped(reader, node) {
-        for child in doc.child_elements(inner) {
-            collect_rows(reader, child, rows);
+    reader.with_xml_space(node, |reader| {
+        let doc = reader.doc;
+        if doc.is(node, W, "tr") {
+            rows.push(Row::read(reader, node));
+        } else if let Some(inner) = wrapped(reader, node) {
+            reader.with_xml_space(inner, |reader| {
+                for child in doc.child_elements(inner) {
+                    collect_rows(reader, child, rows);
+                }
+            });
         }
-    }
+    });
 }
 
 /// The cells (`w:tc`) of the row `row`, in order, also from inside content controls, custom XML
 /// and alternate content.
-fn cell_nodes(reader: &mut PartReader, row: NodeId) -> Vec<NodeId> {
+pub(crate) fn cell_nodes(reader: &mut PartReader, row: NodeId) -> Vec<NodeId> {
     let doc = reader.doc;
     let mut cells = Vec::new();
     let mut stack: Vec<NodeId> = doc.child_elements(row).collect();
@@ -1512,7 +1512,7 @@ mod tests {
         assert_eq!(dash("dotDash"), Some(Some(DashStyle::DotDash)));
         assert_eq!(dash("dotDotDash"), Some(Some(DashStyle::DotDotDash)));
         assert_eq!(dash("single"), Some(None));
-        assert_eq!(dash("dashSmallGap"), Some(None));
+        assert_eq!(dash("dashSmallGap"), Some(Some(DashStyle::SmallGap)));
         assert_eq!(dash("none"), None);
     }
 

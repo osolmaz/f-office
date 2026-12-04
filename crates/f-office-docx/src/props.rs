@@ -12,7 +12,7 @@ mod tests;
 /// Only the table tests build a border from its parts.
 #[cfg(test)]
 pub use border::BorderParts;
-pub use border::{ArtStyle, Border, Borders, DashStyle, NamedSides};
+pub use border::{ArtStyle, Border, Borders, DashStyle, NamedSides, PieceStyle};
 pub(crate) use border::{
     BORDER_NAMES, Gap, LineStyle, Relief, read_border, read_border_as, read_line_style,
     read_table_border,
@@ -28,6 +28,8 @@ pub use paragraph::{
 };
 pub(crate) use place::{ANCHOR, X_ALIGN, XAlign, Y_ALIGN, YAlign};
 pub use place::{Align, Anchor};
+#[cfg(test)]
+pub(crate) use run::OpenTypeFlags;
 pub(crate) use run::{BidiFallback, ThemeBidiScript};
 pub use run::{
     BidiLanguageClass, CodeFormat, EastAsianLanguage, EastAsianScript, FontRef, Limit, MathScript,

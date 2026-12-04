@@ -1375,3 +1375,29 @@ fn takes_the_targets_own_profile_for_its_defaults() {
         assert_eq!(own.configuration(), &Configuration::of(target), "{target}");
     }
 }
+
+/// A profile of a chain may tell more of what Word does with a faulty file than the profiles
+/// before it, but never that Word refuses a file with a fault of a kind or subject that an
+/// earlier profile counted in files that Word opened.
+#[test]
+fn no_profile_refuses_a_fault_that_an_earlier_profile_of_its_chain_opens() {
+    for target in Target::all() {
+        let mut opened: Vec<(String, String)> = Vec::new();
+        for (name, layer) in super::chain(target.name()).unwrap() {
+            let outcomes = &layer.open_outcomes;
+            let kinds = (outcomes.kinds.iter()).map(|(kind, outcome)| ((kind, ""), outcome));
+            let subjects = (outcomes.subjects.iter()).flat_map(|(kind, subjects)| {
+                (subjects.iter()).map(move |(subject, outcome)| ((kind, subject.as_str()), outcome))
+            });
+            for ((kind, subject), outcome) in kinds.chain(subjects) {
+                let key = (kind.clone(), subject.to_owned());
+                match outcome {
+                    super::OpenOutcome::Opens => opened.push(key),
+                    super::OpenOutcome::Refuses => {
+                        assert!(!opened.contains(&key), "{target} {name}: {key:?}");
+                    }
+                }
+            }
+        }
+    }
+}

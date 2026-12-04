@@ -1,10 +1,14 @@
-//! The JSON form of an edit list (the feature `json`): a list of objects, each with its
-//! operation in `op`, such as
-//! `[{"op": "replace", "at": "p12", "find": "30 days", "with": "45 days"}, {"op": "xml", "part": "word/styles.xml", "at": "w:style[@w:styleId='Heading1']", "expect": "...", "xml": "..."}]`.
-//! A named edit's `at` is the address of a block of the body, such as `t2/r4`; a raw edit's is
-//! a path in its part. The caller gives what the list does not hold ([`ListContext`]): the
-//! author of the comments that name none, and the bytes of the image files that the image edits
-//! name.
+//! The JSON form of an edit list (the feature `json`): a list of patch operations, each an
+//! object with its verb in `op`, such as
+//! `[{"op": "replace", "at": "p12", "text": "30 days", "value": "45 days"}, {"op": "replace", "part": "word/styles.xml", "at": "w:styles/w:style[@w:styleId='Heading1']/w:name/@w:val", "value": "Title 1"}]`.
+//! An `at` in the form of an address, such as `t2/r4`, is the address of a block of the body;
+//! any other `at` is a path in its part. The caller gives what the list does not hold
+//! ([`ListContext`]): the author of the comments that name none, and the bytes of the files that
+//! `file` fields name.
+//!
+//! One table holds the fields of an operation (`FIELDS`): [`parse`] takes from it the fields
+//! that an entry may have, and [`list_schema`] writes the list's JSON Schema from it, so that
+//! the two cannot disagree.
 
 use std::fmt;
 
@@ -14,39 +18,287 @@ use f_office_units::scale::EMUS_PER_INCH;
 use serde_json::{Map, Value};
 
 use super::image::{ImageError, image_file};
-use super::{Edit, EditLimits, NamedEdit, Path, PathError, Place, XmlEdit};
+use super::{
+    At, Comment, EditLimits, Inline, NewRelationship, Operation, Path, PathError, Payload,
+    Position, Verb,
+};
 use crate::{Address, AddressError};
 
-/// The operations of an edit list that F-Office makes.
-const OPERATIONS: &str = "replace, set-text, insert-before, insert-after, insert-row-before, insert-row-after, insert-image-before, insert-image-after, comment, delete, style, xml";
+/// The JSON type of a field's value.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FieldType {
+    /// A text: a JSON string.
+    Text,
+    /// One of these words: a JSON string.
+    Word(&'static [&'static str]),
+    /// An object of these fields.
+    Object(&'static [Field]),
+}
 
-/// The fields of a raw edit, besides `op`.
-const XML_FIELDS: [&str; 4] = ["part", "at", "expect", "xml"];
+/// One field of an operation, or of an object in it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Field {
+    /// The field's name.
+    pub(super) name: &'static str,
+    /// The JSON type of its value.
+    pub(super) value: FieldType,
+    /// Whether every entry has it.
+    pub(super) required: bool,
+    /// What it means, in one line.
+    pub(super) meaning: &'static str,
+}
 
-/// The fields of a replace, besides `op`.
-const REPLACE_FIELDS: [&str; 3] = ["at", "find", "with"];
+/// The verbs, in the order in which a message names them.
+const VERBS: [Verb; 3] = [Verb::Add, Verb::Replace, Verb::Remove];
 
-/// The fields of an insert, besides `op`; `style` may be left out.
-const INSERT_FIELDS: [&str; 3] = ["at", "text", "style"];
+/// The names of the verbs.
+const VERB_NAMES: &[&str] = &[Verb::Add.name(), Verb::Replace.name(), Verb::Remove.name()];
 
-/// The fields of a delete, besides `op`.
-const DELETE_FIELDS: [&str; 1] = ["at"];
+/// The positions of an `add`.
+const POSITIONS: [Position; 4] = [
+    Position::Before,
+    Position::After,
+    Position::Prepend,
+    Position::Append,
+];
 
-/// The fields of a style edit, besides `op`.
-const STYLE_FIELDS: [&str; 2] = ["at", "style"];
+/// The names of the positions.
+const POSITION_NAMES: &[&str] = &[
+    Position::Before.name(),
+    Position::After.name(),
+    Position::Prepend.name(),
+    Position::Append.name(),
+];
 
-/// The fields of a set-text, besides `op`.
-const SET_TEXT_FIELDS: [&str; 2] = ["at", "text"];
+/// The fields of an operation.
+pub(super) const FIELDS: &[Field] = &[
+    Field {
+        name: "op",
+        value: FieldType::Word(VERB_NAMES),
+        required: true,
+        meaning: "The verb, after XML Patch (RFC 5261): add puts new content next to or inside an element, an attribute, text next to a range of text, a typed payload or a part; replace replaces a node, a range of text or a part; remove removes one.",
+    },
+    Field {
+        name: "part",
+        value: FieldType::Text,
+        required: false,
+        meaning: "The part's name, such as word/styles.xml; without it, the main document part. With no at, the operation adds, replaces or removes the whole part.",
+    },
+    Field {
+        name: "at",
+        value: FieldType::Text,
+        required: false,
+        meaning: "The node: the address of a block of the body, such as p12, t2/r4 or t2/r4/c1/p1, or a path in the part from its root element, such as w:document/w:body/w:p[3]/w:pPr/w:jc/@w:val, whose steps are element names with an optional [N] from 1 or [@name='value'], after / for a child or // for an element at any depth, and whose last step may be @name for an attribute or text() for an element's text. Each step must match exactly one element. Copy it from read.",
+    },
+    Field {
+        name: "text",
+        value: FieldType::Text,
+        required: false,
+        meaning: "Narrows at, a paragraph, to the one range of its text that equals this text, also across runs, but not across a tab, a break, a field code, an equation or the edge of a hyperlink, a content control or a field.",
+    },
+    Field {
+        name: "pos",
+        value: FieldType::Word(POSITION_NAMES),
+        required: false,
+        meaning: "Where add puts its content: before or after the element or the range of text, or first (prepend) or last (append) in the element's content.",
+    },
+    Field {
+        name: "value",
+        value: FieldType::Text,
+        required: false,
+        meaning: "The new content: XML for an element or a whole part, which may use the prefixes declared at its place; plain text for an attribute, an element's text or a range of text, which takes the formatting of the run that it joins.",
+    },
+    Field {
+        name: "file",
+        value: FieldType::Text,
+        required: false,
+        meaning: "The file whose bytes are the new content of a whole binary part, such as a picture, which the caller reads.",
+    },
+    Field {
+        name: "comment",
+        value: FieldType::Object(COMMENT_FIELDS),
+        required: false,
+        meaning: "A typed payload in place of value: a comment (w:comment) on the paragraph at at, or on its range of text; add only.",
+    },
+    Field {
+        name: "inline",
+        value: FieldType::Object(INLINE_FIELDS),
+        required: false,
+        meaning: "A typed payload in place of value: one picture in line with the text (wp:inline) of a PNG or a JPEG file; add only. With pos before or after a paragraph or a table, the picture gets a paragraph of its own; with prepend or append, it goes into the paragraph at its start or its end.",
+    },
+    Field {
+        name: "expect",
+        value: FieldType::Text,
+        required: false,
+        meaning: "What must be at at now: the element, which must equal it by namespace (the same names by their namespace URI, the same attributes in any order and the same text), or the value of an attribute or the text of an element, exactly. Required for a replace or a remove of an element; copy it from read with part and at.",
+    },
+    Field {
+        name: "rel",
+        value: FieldType::Object(REL_FIELDS),
+        required: false,
+        meaning: "The relationship that names a new part, of an add of a whole part; with it, the new part also gets its content type.",
+    },
+];
 
-/// The fields of a new row, besides `op`; `cells` may be left out.
-const ROW_FIELDS: [&str; 2] = ["at", "cells"];
+/// The fields of `comment`.
+const COMMENT_FIELDS: &[Field] = &[
+    Field {
+        name: "author",
+        value: FieldType::Text,
+        required: false,
+        meaning: "The author, not empty; without it, the author that the caller gives for the list, and a comment without either is refused.",
+    },
+    Field {
+        name: "initials",
+        value: FieldType::Text,
+        required: false,
+        meaning: "The author's initials.",
+    },
+    Field {
+        name: "date",
+        value: FieldType::Text,
+        required: false,
+        meaning: "The date, such as 2026-12-04T10:00:00Z.",
+    },
+    Field {
+        name: "value",
+        value: FieldType::Text,
+        required: true,
+        meaning: "The comment's text, in which a tab (\\t) becomes a tab; no other control character may stand in it.",
+    },
+];
 
-/// The fields of a comment, besides `op`; `find` may be left out, and `author` when the
-/// caller gives one ([`ListContext::author`]).
-const COMMENT_FIELDS: [&str; 4] = ["at", "text", "find", "author"];
+/// The fields of `inline`.
+const INLINE_FIELDS: &[Field] = &[
+    Field {
+        name: "file",
+        value: FieldType::Text,
+        required: true,
+        meaning: "The image file that the caller reads, a PNG or a JPEG file by its first bytes, such as chart.png.",
+    },
+    Field {
+        name: "descr",
+        value: FieldType::Text,
+        required: true,
+        meaning: "The text that describes the image, not empty.",
+    },
+    Field {
+        name: "cx",
+        value: FieldType::Text,
+        required: false,
+        meaning: "The drawing's width: a whole number of EMUs, or a decimal number followed by one of the units mm, cm, in, pt, pc and pi, such as 8cm; with one of cx and cy, the other follows the image's aspect, and with neither, the image has its own size, made no wider than its column.",
+    },
+    Field {
+        name: "cy",
+        value: FieldType::Text,
+        required: false,
+        meaning: "The drawing's height, as cx, such as 3in.",
+    },
+];
 
-/// The fields of a new image, besides `op`; `width` and `height` may be left out.
-const IMAGE_FIELDS: [&str; 5] = ["at", "image", "alt", "width", "height"];
+/// The fields of `rel`.
+const REL_FIELDS: &[Field] = &[
+    Field {
+        name: "from",
+        value: FieldType::Text,
+        required: true,
+        meaning: "The part that the relationship comes from, such as word/document.xml; empty for the package.",
+    },
+    Field {
+        name: "id",
+        value: FieldType::Text,
+        required: true,
+        meaning: "The relationship's ID, such as rIdH1, which no relationship of that part has; the part names the new part by it.",
+    },
+];
+
+/// The title of an edit list's JSON Schema.
+const LIST_TITLE: &str = "Edit list";
+
+/// The description of an edit list's JSON Schema.
+const LIST_MEANING: &str = "The patch of a DOCX file after XML Patch (RFC 5261): a list of operations, made all or none, each an object with its verb in op, its target in part, at, text and pos, and its content in value, file, comment or inline. Every target names the file as it was before the list. An operation that changes a node conflicts with every other operation on that node or inside it; several adds at one place keep the order of the list.";
+
+/// The JSON Schema of an edit list, in JSON Schema 2020-12: a list of objects with the fields
+/// that [`parse`] reads, their JSON types, which of them every operation has and what each
+/// means. Which fields fit together, and a field's value, may still be refused by [`parse`]
+/// and by the plan of the list, such as an `at` that names no node.
+#[must_use]
+pub fn list_schema() -> Value {
+    object([
+        (
+            "$schema",
+            Value::from("https://json-schema.org/draft/2020-12/schema"),
+        ),
+        ("title", Value::from(LIST_TITLE)),
+        ("description", Value::from(LIST_MEANING)),
+        ("type", Value::from("array")),
+        ("items", object_schema(FIELDS, None)),
+    ])
+}
+
+/// The JSON Schema of an object of `fields`, described by `meaning`.
+fn object_schema(fields: &[Field], meaning: Option<&str>) -> Value {
+    let properties = fields
+        .iter()
+        .map(|field| (field.name.to_owned(), field.schema()))
+        .collect();
+    let required = fields
+        .iter()
+        .filter(|field| field.required)
+        .map(|field| Value::from(field.name))
+        .collect();
+    let mut schema = Map::new();
+    if let Some(meaning) = meaning {
+        schema.insert("description".to_owned(), Value::from(meaning));
+    }
+    schema.insert("type".to_owned(), Value::from("object"));
+    schema.insert("properties".to_owned(), Value::Object(properties));
+    schema.insert("required".to_owned(), Value::Array(required));
+    schema.insert("additionalProperties".to_owned(), Value::Bool(false));
+    Value::Object(schema)
+}
+
+impl Field {
+    /// The JSON Schema of the field's value.
+    fn schema(&self) -> Value {
+        match self.value {
+            FieldType::Text => object([
+                ("type", Value::from("string")),
+                ("description", Value::from(self.meaning)),
+            ]),
+            FieldType::Word(words) => object([
+                ("enum", words.iter().copied().map(Value::from).collect()),
+                ("description", Value::from(self.meaning)),
+            ]),
+            FieldType::Object(fields) => object_schema(fields, Some(self.meaning)),
+        }
+    }
+}
+
+/// A JSON object of `entries`.
+fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Value::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
+}
+
+/// The words `words`, separated by commas, for a message.
+struct Words(&'static [&'static str]);
+
+impl fmt::Display for Words {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, word) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(word)?;
+        }
+        Ok(())
+    }
+}
 
 /// What an edit list takes from its caller besides its JSON.
 #[derive(Clone, Copy)]
@@ -54,24 +306,23 @@ pub struct ListContext<'c> {
     /// The author of each comment without an `author` field, such as the value of
     /// `foffice edit --author`; with none, such a comment is refused.
     pub author: Option<&'c str>,
-    /// Reads the image file that the `image` field of an image edit names, or gives why it
-    /// does not read.
-    pub read_image: &'c dyn Fn(&str) -> Result<Vec<u8>, String>,
+    /// Reads the file that a `file` field names, or gives why it does not read.
+    pub read_file: &'c dyn Fn(&str) -> Result<Vec<u8>, String>,
 }
 
 impl Default for ListContext<'_> {
-    /// No author and no image files.
+    /// No author and no files.
     fn default() -> Self {
         Self {
             author: None,
-            read_image: &no_image_files,
+            read_file: &no_files,
         }
     }
 }
 
-/// The reader of image files of a caller that gives none.
-fn no_image_files(_: &str) -> Result<Vec<u8>, String> {
-    Err("the caller reads no image files".to_owned())
+/// The reader of files of a caller that gives none.
+fn no_files(_: &str) -> Result<Vec<u8>, String> {
+    Err("the caller reads no files".to_owned())
 }
 
 impl fmt::Debug for ListContext<'_> {
@@ -91,7 +342,7 @@ pub enum ListError {
         /// The limit.
         limit: usize,
     },
-    /// The list holds more edits than [`EditLimits::max_edits`].
+    /// The list holds more operations than [`EditLimits::max_edits`].
     TooManyEdits {
         /// The limit.
         limit: usize,
@@ -100,7 +351,7 @@ pub enum ListError {
     Json(String),
     /// The JSON is not a list.
     NotAList,
-    /// One entry of the list, by its index from 0, is not an edit.
+    /// One entry of the list, by its index from 0, is not an operation.
     Entry {
         /// The entry's index.
         index: usize,
@@ -113,29 +364,54 @@ pub enum ListError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EntryFault {
-    /// The entry is not an object.
-    NotAnObject,
+    /// The entry, or the value of a field that takes an object, is not an object.
+    NotAnObject {
+        /// The field, or none for the entry.
+        field: Option<&'static str>,
+    },
     /// The entry has no `op` text.
     NoOperation,
-    /// The entry's `op` names no operation that F-Office makes.
+    /// The entry's `op` is not a verb.
     UnknownOperation(String),
-    /// The entry lacks a field of its operation, or has one that is not text.
-    Field(&'static str),
-    /// The entry has a field that its operation does not take.
-    UnknownField(String),
-    /// The entry's `at` is not a path.
-    Path(PathError),
-    /// The `at` of a named edit is not an address.
+    /// The entry lacks a field that it needs, or one has a value of another JSON type.
+    Field {
+        /// The object that holds the field, such as `comment`, or none for the entry.
+        object: Option<&'static str>,
+        /// The field.
+        field: &'static str,
+    },
+    /// The entry has a field that it does not take.
+    UnknownField {
+        /// The object that holds the field, such as `comment`, or none for the entry.
+        object: Option<&'static str>,
+        /// The field.
+        field: String,
+    },
+    /// The `at` in the form of an address is not an address.
     Address(AddressError),
+    /// The `at` is not a path.
+    Path(PathError),
+    /// The `pos` is not a position.
+    Position(String),
+    /// The entry has more than one of `value`, `file`, `comment` and `inline`.
+    TwoPayloads,
     /// A comment has no `author` field, and the caller gives no author.
     NoAuthor,
-    /// The `cells` of a new row is not a list of texts.
-    Cells,
-    /// A `width` or a `height` is not a length with its unit.
+    /// A `cx` or a `cy` is not a length.
     Length(&'static str),
-    /// The image file does not read: why, from the caller's reader.
-    ImageFile(String),
-    /// The file is not an image that an edit inserts.
+    /// A file does not read: the field that names it and why, from the caller's reader.
+    File {
+        /// The field.
+        field: &'static str,
+        /// Why it does not read.
+        why: String,
+    },
+    /// A file is larger than [`EditLimits::max_file_bytes`].
+    FileTooLarge {
+        /// The limit.
+        limit: usize,
+    },
+    /// The file of `inline` is not an image that it inserts.
     Image(ImageError),
 }
 
@@ -152,9 +428,24 @@ impl fmt::Display for ListError {
             ),
             Self::Json(message) => write!(f, "the edit list is not JSON: {message}"),
             Self::NotAList => {
-                f.write_str("the edit list must be a JSON list of edits: [{...}, ...]")
+                f.write_str("the edit list must be a JSON list of operations: [{\"op\": ...}, ...]")
             }
             Self::Entry { index, fault } => write!(f, "edit {index} of the list (from 0): {fault}"),
+        }
+    }
+}
+
+/// The name of the field `field` of `object`, for a message.
+struct FieldName<'n> {
+    object: Option<&'static str>,
+    field: &'n str,
+}
+
+impl fmt::Display for FieldName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.object {
+            Some(object) => write!(f, "\"{object}.{}\"", self.field),
+            None => write!(f, "\"{}\"", self.field),
         }
     }
 }
@@ -162,50 +453,100 @@ impl fmt::Display for ListError {
 impl fmt::Display for EntryFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAnObject => {
-                f.write_str("an edit must be a JSON object such as {\"op\": \"xml\", ...}")
+            Self::NotAnObject { field: None } => {
+                f.write_str("an edit must be a JSON object such as {\"op\": \"replace\", ...}")
             }
-            Self::NoOperation => write!(f, "the edit has no \"op\" text: give one of {OPERATIONS}"),
+            Self::NotAnObject { field: Some(field) } => {
+                write!(f, "the field \"{field}\" must be a JSON object")
+            }
+            Self::NoOperation => write!(
+                f,
+                "the edit has no \"op\" text: give one of {}",
+                Words(VERB_NAMES)
+            ),
             Self::UnknownOperation(operation) => write!(
                 f,
-                "the operation {operation} is not one that F-Office makes: give one of {OPERATIONS}"
+                "{operation} is not a verb: give one of {}",
+                Words(VERB_NAMES)
             ),
-            Self::Field(field) => write!(f, "the edit needs the text field \"{field}\""),
-            Self::UnknownField(field) => write!(
+            Self::Field { object, field } => write!(
                 f,
-                "the edit has the field \"{field}\", which its operation does not take"
+                "the edit needs the field {} as {}",
+                FieldName {
+                    object: *object,
+                    field
+                },
+                field_type(*object, field)
             ),
-            Self::Path(error) => error.fmt(f),
+            Self::UnknownField { object, field } => write!(
+                f,
+                "the edit has the field {}, which it does not take",
+                FieldName {
+                    object: *object,
+                    field
+                }
+            ),
             Self::Address(error) => error.fmt(f),
-            Self::NoAuthor => f.write_str(
-                "a comment needs an author: supply a default author or an \"author\" field in the edit",
+            Self::Path(error) => error.fmt(f),
+            Self::Position(position) => write!(
+                f,
+                "{position} is not a position: give one of {}",
+                Words(POSITION_NAMES)
             ),
-            Self::Cells => f.write_str(
-                "the field \"cells\" must be a list of texts, one for each of the first cells, such as [\"Total\", \"45\"]",
+            Self::TwoPayloads => f.write_str(
+                "the edit has more than one of value, file, comment and inline: give one",
+            ),
+            Self::NoAuthor => f.write_str(
+                "a comment needs an author: supply a default author or an \"author\" field in the comment",
             ),
             Self::Length(field) => write!(
                 f,
-                "the field \"{field}\" must be a length with its unit, such as 8cm, 3in or 144pt"
+                "the field \"inline.{field}\" must be a length: a whole number of EMUs, or a number with its unit, such as 8cm, 3in or 144pt"
             ),
-            Self::ImageFile(why) => write!(f, "the image file does not read: {why}"),
+            Self::File { field, why } => write!(f, "the file of \"{field}\" does not read: {why}"),
+            Self::FileTooLarge { limit } => {
+                write!(f, "the file is larger than {limit} bytes: save it smaller")
+            }
             Self::Image(error) => error.fmt(f),
         }
     }
 }
 
+/// The JSON type of the field `field` of `object`, for a message.
+fn field_type(object: Option<&str>, field: &str) -> &'static str {
+    let fields = match object {
+        None => FIELDS,
+        Some(object) => FIELDS
+            .iter()
+            .find_map(|known| match known.value {
+                FieldType::Object(fields) if known.name == object => Some(fields),
+                _ => None,
+            })
+            .unwrap_or(FIELDS),
+    };
+    match fields
+        .iter()
+        .find(|known| known.name == field)
+        .map(|known| known.value)
+    {
+        Some(FieldType::Object(_)) => "an object",
+        Some(FieldType::Text | FieldType::Word(_)) | None => "a text",
+    }
+}
+
 impl std::error::Error for ListError {}
 
-/// Reads the edit list `json`, with the author and the image files of `context`.
+/// Reads the edit list `json`, with the author and the files of `context`.
 ///
 /// # Errors
 ///
 /// Returns [`ListError`] for a list beyond `limits`, for bytes that are not a JSON list, and for
-/// an entry that is not an edit, with its index.
+/// an entry that is not an operation, with its index.
 pub fn parse(
     json: &[u8],
     limits: &EditLimits,
     context: &ListContext<'_>,
-) -> Result<Vec<Edit>, ListError> {
+) -> Result<Vec<Operation>, ListError> {
     if json.len() > limits.max_list_bytes {
         return Err(ListError::TooLarge {
             limit: limits.max_list_bytes,
@@ -225,195 +566,225 @@ pub fn parse(
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            edit(entry, limits, context).map_err(|fault| ListError::Entry { index, fault })
+            operation(entry, limits, context).map_err(|fault| ListError::Entry { index, fault })
         })
         .collect()
 }
 
-/// The edit of one entry.
-fn edit(entry: &Value, limits: &EditLimits, context: &ListContext<'_>) -> Result<Edit, EntryFault> {
+/// The operation of one entry.
+fn operation(
+    entry: &Value,
+    limits: &EditLimits,
+    context: &ListContext<'_>,
+) -> Result<Operation, EntryFault> {
     let Value::Object(fields) = entry else {
-        return Err(EntryFault::NotAnObject);
+        return Err(EntryFault::NotAnObject { field: None });
     };
-    let operation = fields
+    let verb = fields
         .get("op")
         .and_then(Value::as_str)
         .ok_or(EntryFault::NoOperation)?;
-    match operation {
-        "xml" => xml(fields),
-        "replace" => replace(fields),
-        "insert-before" => insert(fields, Place::Before),
-        "insert-after" => insert(fields, Place::After),
-        "delete" => delete(fields),
-        "style" => style(fields),
-        "set-text" => set_text(fields),
-        "insert-row-before" => row(fields, Place::Before),
-        "insert-row-after" => row(fields, Place::After),
-        "comment" => comment(fields, context),
-        "insert-image-before" => image(fields, Place::Before, limits, context),
-        "insert-image-after" => image(fields, Place::After, limits, context),
-        other => Err(EntryFault::UnknownOperation(other.to_owned())),
+    let verb = VERBS
+        .into_iter()
+        .find(|known| known.name() == verb)
+        .ok_or_else(|| EntryFault::UnknownOperation(verb.to_owned()))?;
+    known_fields(fields, FIELDS, None)?;
+    let mut operation = Operation::new(verb);
+    operation.part = optional_text(fields, "part", None)?.map(str::to_owned);
+    operation.at = optional_text(fields, "at", None)?.map(at).transpose()?;
+    operation.text = optional_text(fields, "text", None)?.map(str::to_owned);
+    operation.pos = optional_text(fields, "pos", None)?
+        .map(|pos| {
+            POSITIONS
+                .into_iter()
+                .find(|known| known.name() == pos)
+                .ok_or_else(|| EntryFault::Position(pos.to_owned()))
+        })
+        .transpose()?;
+    operation.expect = optional_text(fields, "expect", None)?.map(str::to_owned);
+    operation.rel = optional_object(fields, "rel", REL_FIELDS)?
+        .map(|rel| {
+            Ok::<_, EntryFault>(NewRelationship::new(
+                text(rel, "from", Some("rel"))?.to_owned(),
+                text(rel, "id", Some("rel"))?.to_owned(),
+            ))
+        })
+        .transpose()?;
+    let payloads = ["value", "file", "comment", "inline"]
+        .iter()
+        .filter(|field| fields.contains_key(**field))
+        .count();
+    if payloads > 1 {
+        return Err(EntryFault::TwoPayloads);
+    }
+    operation.payload = if let Some(value) = optional_text(fields, "value", None)? {
+        Some(Payload::Value(value.to_owned()))
+    } else if let Some(file) = optional_text(fields, "file", None)? {
+        Some(Payload::File(read_file(file, "file", limits, context)?))
+    } else if let Some(comment_fields) = optional_object(fields, "comment", COMMENT_FIELDS)? {
+        Some(Payload::Comment(comment(comment_fields, context)?))
+    } else if let Some(inline_fields) = optional_object(fields, "inline", INLINE_FIELDS)? {
+        Some(Payload::Inline(inline(inline_fields, limits, context)?))
+    } else {
+        None
+    };
+    Ok(operation)
+}
+
+/// The node of an `at`: an address when it has the form of one, else a path.
+fn at(value: &str) -> Result<At, EntryFault> {
+    if looks_like_address(value) {
+        value
+            .parse::<Address>()
+            .map(At::Address)
+            .map_err(EntryFault::Address)
+    } else {
+        value
+            .parse::<Path>()
+            .map(At::Path)
+            .map_err(EntryFault::Path)
     }
 }
 
-/// A raw edit.
-fn xml(fields: &Map<String, Value>) -> Result<Edit, EntryFault> {
-    known_fields(fields, &XML_FIELDS)?;
-    Ok(Edit::Xml(XmlEdit {
-        part: text(fields, "part")?.to_owned(),
-        at: text(fields, "at")?
-            .parse::<Path>()
-            .map_err(EntryFault::Path)?,
-        expect: text(fields, "expect")?.to_owned(),
-        xml: text(fields, "xml")?.to_owned(),
-    }))
+/// Whether `value` has the form of an address: steps of a letter of a block, a row or a cell
+/// followed by digits, joined by `/`, such as `t2/r4/c1/p1`.
+fn looks_like_address(value: &str) -> bool {
+    value.split('/').all(|step| {
+        let mut chars = step.chars();
+        matches!(chars.next(), Some('p' | 't' | 'r' | 'c'))
+            && !chars.as_str().is_empty()
+            && chars.all(|character| character.is_ascii_digit())
+    })
 }
 
-/// A replace of a paragraph's text.
-fn replace(fields: &Map<String, Value>) -> Result<Edit, EntryFault> {
-    known_fields(fields, &REPLACE_FIELDS)?;
-    Ok(Edit::Named(NamedEdit::Replace {
-        at: address(fields)?,
-        find: text(fields, "find")?.to_owned(),
-        with: text(fields, "with")?.to_owned(),
-    }))
-}
-
-/// A new paragraph at `place` of its block.
-fn insert(fields: &Map<String, Value>, place: Place) -> Result<Edit, EntryFault> {
-    known_fields(fields, &INSERT_FIELDS)?;
-    Ok(Edit::Named(NamedEdit::Insert {
-        at: address(fields)?,
-        place,
-        text: text(fields, "text")?.to_owned(),
-        style: optional_text(fields, "style")?.map(str::to_owned),
-    }))
-}
-
-/// A delete of a block or a row.
-fn delete(fields: &Map<String, Value>) -> Result<Edit, EntryFault> {
-    known_fields(fields, &DELETE_FIELDS)?;
-    Ok(Edit::Named(NamedEdit::Delete {
-        at: address(fields)?,
-    }))
-}
-
-/// A new style of a paragraph or a table.
-fn style(fields: &Map<String, Value>) -> Result<Edit, EntryFault> {
-    known_fields(fields, &STYLE_FIELDS)?;
-    Ok(Edit::Named(NamedEdit::Style {
-        at: address(fields)?,
-        style: text(fields, "style")?.to_owned(),
-    }))
-}
-
-/// All the text of a paragraph or a cell.
-fn set_text(fields: &Map<String, Value>) -> Result<Edit, EntryFault> {
-    known_fields(fields, &SET_TEXT_FIELDS)?;
-    Ok(Edit::Named(NamedEdit::SetText {
-        at: address(fields)?,
-        text: text(fields, "text")?.to_owned(),
-    }))
-}
-
-/// A new row at `place` of its row.
-fn row(fields: &Map<String, Value>, place: Place) -> Result<Edit, EntryFault> {
-    known_fields(fields, &ROW_FIELDS)?;
-    let cells = match fields.get("cells") {
-        None => Vec::new(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| item.as_str().map(str::to_owned).ok_or(EntryFault::Cells))
-            .collect::<Result<_, _>>()?,
-        Some(_) => return Err(EntryFault::Cells),
-    };
-    Ok(Edit::Named(NamedEdit::InsertRow {
-        at: address(fields)?,
-        place,
-        cells,
-    }))
-}
-
-/// A comment on a paragraph, by the entry's author or else the caller's.
-fn comment(fields: &Map<String, Value>, context: &ListContext<'_>) -> Result<Edit, EntryFault> {
-    known_fields(fields, &COMMENT_FIELDS)?;
-    let author = optional_text(fields, "author")?
+/// A comment, by its author or else the caller's.
+fn comment(fields: &Map<String, Value>, context: &ListContext<'_>) -> Result<Comment, EntryFault> {
+    let object = Some("comment");
+    let author = optional_text(fields, "author", object)?
         .or(context.author)
         .ok_or(EntryFault::NoAuthor)?;
-    Ok(Edit::Named(NamedEdit::Comment {
-        at: address(fields)?,
-        text: text(fields, "text")?.to_owned(),
-        find: optional_text(fields, "find")?.map(str::to_owned),
-        author: author.to_owned(),
-    }))
+    let mut comment = Comment::new(author.to_owned(), text(fields, "value", object)?.to_owned());
+    comment.initials = optional_text(fields, "initials", object)?.map(str::to_owned);
+    comment.date = optional_text(fields, "date", object)?.map(str::to_owned);
+    Ok(comment)
 }
 
-/// A new image at `place` of its block, from the file that the caller reads.
-fn image(
+/// A picture in line with the text, from the file that the caller reads.
+fn inline(
     fields: &Map<String, Value>,
-    place: Place,
     limits: &EditLimits,
     context: &ListContext<'_>,
-) -> Result<Edit, EntryFault> {
-    known_fields(fields, &IMAGE_FIELDS)?;
-    let at = address(fields)?;
-    let alt = text(fields, "alt")?.to_owned();
-    let size = (length(fields, "width")?, length(fields, "height")?);
-    let data = (context.read_image)(text(fields, "image")?).map_err(EntryFault::ImageFile)?;
+) -> Result<Inline, EntryFault> {
+    let object = Some("inline");
+    let descr = text(fields, "descr", object)?.to_owned();
+    let cx = length(fields, "cx")?;
+    let cy = length(fields, "cy")?;
+    let data = read_file(
+        text(fields, "file", object)?,
+        "inline.file",
+        limits,
+        context,
+    )?;
     let image = image_file(data, limits).map_err(EntryFault::Image)?;
-    Ok(Edit::Named(NamedEdit::InsertImage {
-        at,
-        place,
-        image,
-        alt,
-        size,
-    }))
+    let mut inline = Inline::new(image, descr);
+    inline.cx = cx;
+    inline.cy = cy;
+    Ok(inline)
 }
 
-/// The length of the field `name`, if the entry has it: a universal measure, such as `8cm`.
+/// The bytes of the file `name` of the field `field`, which the caller reads.
+fn read_file(
+    name: &str,
+    field: &'static str,
+    limits: &EditLimits,
+    context: &ListContext<'_>,
+) -> Result<Vec<u8>, EntryFault> {
+    let data = (context.read_file)(name).map_err(|why| EntryFault::File { field, why })?;
+    if data.len() > limits.max_file_bytes {
+        return Err(EntryFault::FileTooLarge {
+            limit: limits.max_file_bytes,
+        });
+    }
+    Ok(data)
+}
+
+/// The length of the field `name` of `inline`, if it has it: a whole number of EMUs or a
+/// universal measure, such as `8cm`.
 fn length(fields: &Map<String, Value>, name: &'static str) -> Result<Option<Length>, EntryFault> {
-    optional_text(fields, name)?
+    optional_text(fields, name, Some("inline"))?
         .map(|value| {
-            universal_measure(value, EMUS_PER_INCH)
-                .and_then(Length::from_emus)
+            let emus = match value.parse::<i64>() {
+                Ok(emus) => Some(emus),
+                Err(_) => universal_measure(value, EMUS_PER_INCH),
+            };
+            emus.and_then(Length::from_emus)
                 .ok_or(EntryFault::Length(name))
         })
         .transpose()
 }
 
-/// The address of a named edit's `at`.
-fn address(fields: &Map<String, Value>) -> Result<Address, EntryFault> {
-    text(fields, "at")?
-        .parse::<Address>()
-        .map_err(EntryFault::Address)
-}
-
-/// Checks that each field is `op` or one of `known`.
-fn known_fields(fields: &Map<String, Value>, known: &[&str]) -> Result<(), EntryFault> {
+/// Checks that each field of `fields`, of `object`, is one of `known`.
+fn known_fields(
+    fields: &Map<String, Value>,
+    known: &[Field],
+    object: Option<&'static str>,
+) -> Result<(), EntryFault> {
     match fields
         .keys()
-        .find(|field| *field != "op" && !known.contains(&field.as_str()))
+        .find(|field| !known.iter().any(|known| known.name == *field))
     {
-        Some(field) => Err(EntryFault::UnknownField(field.clone())),
+        Some(field) => Err(EntryFault::UnknownField {
+            object,
+            field: field.clone(),
+        }),
         None => Ok(()),
     }
 }
 
-/// The text of the field `name`, if the entry has it.
+/// The object of the field `name`, whose fields are `known`, if the entry has it.
+fn optional_object<'v>(
+    fields: &'v Map<String, Value>,
+    name: &'static str,
+    known: &[Field],
+) -> Result<Option<&'v Map<String, Value>>, EntryFault> {
+    let Some(value) = fields.get(name) else {
+        return Ok(None);
+    };
+    let Value::Object(object) = value else {
+        return Err(EntryFault::NotAnObject { field: Some(name) });
+    };
+    known_fields(object, known, Some(name))?;
+    Ok(Some(object))
+}
+
+/// The text of the field `name` of `object`, if it has it.
 fn optional_text<'v>(
     fields: &'v Map<String, Value>,
     name: &'static str,
+    object: Option<&'static str>,
 ) -> Result<Option<&'v str>, EntryFault> {
     fields
         .get(name)
-        .map(|value| value.as_str().ok_or(EntryFault::Field(name)))
+        .map(|value| {
+            value.as_str().ok_or(EntryFault::Field {
+                object,
+                field: name,
+            })
+        })
         .transpose()
 }
 
-/// The text of the field `name`.
-fn text<'v>(fields: &'v Map<String, Value>, name: &'static str) -> Result<&'v str, EntryFault> {
+/// The text of the field `name` of `object`.
+fn text<'v>(
+    fields: &'v Map<String, Value>,
+    name: &'static str,
+    object: Option<&'static str>,
+) -> Result<&'v str, EntryFault> {
     fields
         .get(name)
         .and_then(Value::as_str)
-        .ok_or(EntryFault::Field(name))
+        .ok_or(EntryFault::Field {
+            object,
+            field: name,
+        })
 }

@@ -1,0 +1,22 @@
+== human: exit 0
+-- stdout
+$DIR/pdf-human/doc.pdf  2 pages
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+next: foffice read $DIR/doc.docx
+== agent: exit 0
+-- stdout
+path	pages
+$DIR/pdf-agent/doc.pdf	2
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+next: foffice read $DIR/doc.docx
+== json: exit 0
+-- stdout
+{"files":[{"pages":2,"path":"$DIR/pdf-json/doc.pdf"}],"page_count":2}
+-- stderr
+{"count":1,"message":"font Carlito is drawn with Caladea CF 6.99.1 as a fallback","warning":"font-substituted"}
+== quiet: exit 0
+-- stdout
+$DIR/pdf-quiet/doc.pdf
+-- stderr

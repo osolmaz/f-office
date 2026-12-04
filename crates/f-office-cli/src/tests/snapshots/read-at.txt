@@ -1,0 +1,25 @@
+== human: exit 0
+-- stdout
+t1           w:document/w:body/w:tbl                   2    [table, 1 rows]
+t1/r1/c1/p1  w:document/w:body/w:tbl/w:tr/w:tc/w:p     2    In a cell
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+next: foffice convert $DIR/doc.docx --to png --pages 2
+== agent: exit 0
+-- stdout
+address	path	kind	pages	style	text
+t1	w:document/w:body/w:tbl	table	2		1 rows
+t1/r1/c1/p1	w:document/w:body/w:tbl/w:tr/w:tc/w:p	paragraph	2		In a cell
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+next: foffice convert $DIR/doc.docx --to png --pages 2
+== json: exit 0
+-- stdout
+{"blocks":[{"address":"t1","kind":"table","pages":{"first":2,"last":2},"path":"w:document/w:body/w:tbl","rows":1},{"address":"t1/r1/c1/p1","kind":"paragraph","pages":{"first":2,"last":2},"path":"w:document/w:body/w:tbl/w:tr/w:tc/w:p","style":null,"text":"In a cell"}],"page_count":2}
+-- stderr
+{"count":1,"message":"font Carlito is drawn with Caladea CF 6.99.1 as a fallback","warning":"font-substituted"}
+== quiet: exit 0
+-- stdout
+t1
+t1/r1/c1/p1
+-- stderr

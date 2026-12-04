@@ -1,0 +1,20 @@
+== human: exit 0
+-- stdout
+dry run: 1 edits made, nothing written
+pages: 2 before, 2 after
+changed pages: 2
+-- stderr
+next: foffice edit $DIR/doc.docx $DIR/edits.json --out OUT.docx
+== agent: exit 0
+-- stdout
+file	edits	pages_before	pages_after	changed	added	removed
+	1	2	2	2		
+-- stderr
+next: foffice edit $DIR/doc.docx $DIR/edits.json --out OUT.docx
+== json: exit 0
+-- stdout
+{"added":[],"changed":[2],"edits":1,"file":null,"pages_after":2,"pages_before":2,"removed":[],"written":false}
+-- stderr
+== quiet: exit 0
+-- stdout
+-- stderr

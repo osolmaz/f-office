@@ -36,11 +36,16 @@ fn holds_each_command_argument_and_option_of_the_tree() {
         root.get_arguments(),
     );
     let names: Vec<String> = commands(&root).map(heading).collect();
-    assert_eq!(
-        names,
-        ["convert", "read", "edit", "diff", "config", "skill"]
-            .map(|name| format!("foffice {name}"))
-    );
+    let mut expected = vec![
+        "new", "convert", "read", "edit", "check", "diff", "config", "skill",
+    ];
+    if cfg!(feature = "mcp") {
+        expected.push("mcp");
+    }
+    let expected: Vec<String> = (expected.into_iter())
+        .map(|name| format!("foffice {name}"))
+        .collect();
+    assert_eq!(names, expected);
     for command in commands(&root) {
         let part = section(&ran.stdout, &heading(command));
         has(part, &format!("Usage: `{} ", heading(command)));
@@ -57,11 +62,17 @@ fn starts_with_its_front_matter_and_keeps_the_notes_of_the_help() {
     let ran = foffice(&["skill"]);
     assert!(
         ran.stdout
-            .starts_with("---\nname: foffice\ndescription: \"Converts DOCX files to PDF files"),
+            .starts_with("---\nname: foffice\ndescription: \"Makes blank DOCX files, converts"),
         "{}",
         ran.stdout
     );
     has(&ran.stdout, "or compares a DOCX file.\"\n---\n\n# foffice ");
+    let new = section(&ran.stdout, "foffice new");
+    has(
+        new,
+        "- `--page <PAGE>` (one of a4, letter; default a4): The size of the paper\n",
+    );
+    has(new, "- `--margins <LENGTH>` (default 1in): ");
     has(
         &ran.stdout,
         "- `--format <FORMAT>` (one of human, agent, json, quiet): The output",
@@ -69,11 +80,14 @@ fn starts_with_its_front_matter_and_keeps_the_notes_of_the_help() {
     let diff = section(&ran.stdout, "foffice diff");
     has(diff, "- `<BEFORE>`: The DOCX file before\n");
     has(diff, "- `--dpi <DPI>` (default 96): ");
-    has(diff, "- `--force`: Overwrite region images that exist\n");
+    has(
+        diff,
+        "- `--overwrite`: Overwrite region images that exist\n",
+    );
     has(diff, "```text\ndiff lays out both files");
     has(
         section(&ran.stdout, "foffice edit"),
-        "\n  {\"op\": \"set-text\", ",
+        "\n  {\"op\": \"replace\", \"at\": \"p12\", \"text\": ",
     );
     let notes = section(&ran.stdout, "Notes of every command");
     has(notes, "```text\nAddresses:\n");
@@ -83,7 +97,7 @@ fn starts_with_its_front_matter_and_keeps_the_notes_of_the_help() {
 }
 
 #[test]
-fn writes_the_skill_into_a_folder_once_and_again_only_with_force() {
+fn writes_the_skill_into_a_folder_once_and_again_only_with_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let skills = dir.path().join("skills");
     let printed = foffice(&["skill"]).stdout;
@@ -99,10 +113,10 @@ fn writes_the_skill_into_a_folder_once_and_again_only_with_force() {
         "{}",
         again.stderr
     );
-    has(&again.stderr, "pass --force");
-    let forced = foffice(&["skill", "--outdir", text(&skills), "--force"]);
-    assert_eq!(forced.code, 0, "{}", forced.stderr);
-    let alone = foffice(&["skill", "--force"]);
+    has(&again.stderr, "pass --overwrite");
+    let overwritten = foffice(&["skill", "--outdir", text(&skills), "--overwrite"]);
+    assert_eq!(overwritten.code, 0, "{}", overwritten.stderr);
+    let alone = foffice(&["skill", "--overwrite"]);
     assert_eq!(alone.code, ErrorKind::Usage.code(), "{}", alone.stderr);
 }
 
@@ -121,7 +135,7 @@ fn gives_the_skill_and_its_file_as_json_and_tab_separated_values() {
         "skill",
         "--outdir",
         text(dir.path()),
-        "--force",
+        "--overwrite",
         "--format",
         "json",
     ]);

@@ -251,13 +251,14 @@ fn piece_char(piece: &Piece) -> Option<char> {
             AUTOMATIC_HYPHEN | LINE_END_HYPHEN => None,
             ch => Some(ch),
         },
-        Piece::Tab(_) | Piece::PositionTab(..) => Some('\t'),
+        Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..) => Some('\t'),
         Piece::LineBreak(_) | Piece::PageBreak | Piece::ColumnBreak => Some('\n'),
         Piece::Object { .. } | Piece::CheckBox { .. } => Some(OBJECT),
         Piece::Note(_, _)
         | Piece::Endnote(_)
         | Piece::NoteMarkEnd(_)
         | Piece::EndnoteMarkEnd(_)
+        | Piece::DropDownEnd(_)
         | Piece::Comment(_)
         | Piece::Anchor(_)
         | Piece::Strut(_)

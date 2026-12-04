@@ -121,51 +121,9 @@ fn aligns_exact_lines_at_center_and_top_with_and_without_space_for_ul() {
 }
 
 fn lay_out_with_space_for_ul(body: &str) -> DisplayList {
-    use crate::body::Body;
-    use crate::layout::testing::{Fake, base_context, on_base_with, parse, sections_of};
-    use crate::layout::{Context, Layout, Stories};
-    use crate::reader::PartReader;
-    use crate::styles::{FontTable, Settings, SpaceForUl, Styles, Theme};
-    use crate::text::{Shaper, ShaperSettings};
-
-    let (device, quirks) = on_base_with(|p| p.with_variant(CenteredLine::MiddlesShared));
-    let settings_xml =
-        format!(r#"<w:settings xmlns:w="{W}"><w:compat><w:spaceForUL/></w:compat></w:settings>"#);
-    let settings_doc = parse(&settings_xml);
-    let settings = Settings::read(
-        &mut PartReader::new(&settings_doc),
-        settings_doc.root().unwrap(),
-    );
-    assert_eq!(settings.space_for_ul, SpaceForUl::On);
-    let doc = parse(&format!(r#"<w:body xmlns:w="{W}">{body}</w:body>"#));
-    let body = Body::read(
-        &mut PartReader::new(&doc),
-        doc.root().unwrap(),
-        (
-            crate::reader::settings::ReaderSettings::of(&quirks),
-            settings.mode_rules,
-        ),
-    );
-    let styles = Styles::default();
-    let context = Context {
-        device,
-        quirks,
-        ..base_context(&styles, &settings)
-    };
-    let stories = context.for_stories();
-    let sections = sections_of(&body, &Stories::default());
-    let (theme, table, shaper) = (
-        Theme::default(),
-        FontTable::default(),
-        ShaperSettings::base(),
-    );
-    Layout::new(
-        (&context, &stories),
-        &sections,
-        Shaper::new(&Fake, &theme, &table, &shaper),
-    )
-    .run_with_wraps(&body)
-    .list
+    lay_out_with_fonts(&crate::layout::testing::Fake, body, true, |p| {
+        p.with_variant(CenteredLine::MiddlesShared)
+    })
 }
 
 /// Lays out `body` where the target's centered lines of multiple spacing take the variant
@@ -198,9 +156,8 @@ fn rounds_the_middle_of_a_centered_line_of_multiple_spacing() {
 }
 
 #[test]
-fn leaves_single_spacing_other_alignments_and_two_faces_to_the_box() {
+fn leaves_other_alignments_and_two_faces_to_the_box() {
     for body in [
-        paragraph("center", SINGLE, "", &[("a", 22)]),
         paragraph("top", MULTIPLE, "", &[("a", 22)]),
         paragraph("center", MULTIPLE, "", &[("a", 22), ("b", 40)]),
     ] {
@@ -208,6 +165,140 @@ fn leaves_single_spacing_other_alignments_and_two_faces_to_the_box() {
         let moved = lay_out_multiple(&body, CenteredMultiple::MiddleRounded);
         assert_eq!(baseline(&moved, 'a'), baseline(&still, 'a'), "{body}");
     }
+}
+
+/// Wraps `Fake` with explicit `VDMX` pixel heights `(ascent, -descent)` that differ from the
+/// font's `OS/2` win metrics (`0.8 * pels` and `0.2 * pels`).
+struct VdmxFake {
+    ascent: i16,
+    descent: i16,
+}
+
+impl crate::Fonts for VdmxFake {
+    fn face(
+        &self,
+        family: &crate::FamilyName,
+        bold: bool,
+        italic: bool,
+    ) -> Option<crate::ChosenFace> {
+        crate::layout::testing::Fake.face(family, bold, italic)
+    }
+
+    fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+        crate::layout::testing::Fake.glyph(font, ch)
+    }
+
+    fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+        crate::layout::testing::Fake.advance(font, glyph)
+    }
+
+    fn device_heights(&self, _font: f_office_fonts::FontId, _pels: u16) -> Option<(i16, i16)> {
+        Some((self.ascent, -self.descent))
+    }
+}
+
+fn lay_out_with_fonts(
+    fonts: &dyn crate::Fonts,
+    body: &str,
+    space_for_ul: bool,
+    with_variants: impl FnOnce(&crate::profile::Profile) -> crate::profile::Profile,
+) -> DisplayList {
+    use crate::body::Body;
+    use crate::layout::testing::{base_context, on_base_with, parse, sections_of};
+    use crate::layout::{Context, Layout, Stories};
+    use crate::reader::PartReader;
+    use crate::styles::{FontTable, Settings, Styles, Theme};
+    use crate::text::{Shaper, ShaperSettings};
+
+    let (device, quirks) = on_base_with(with_variants);
+    let ul = if space_for_ul { "<w:spaceForUL/>" } else { "" };
+    let settings_xml =
+        format!(r#"<w:settings xmlns:w="{W}"><w:compat>{ul}</w:compat></w:settings>"#);
+    let settings_doc = parse(&settings_xml);
+    let settings = Settings::read(
+        &mut PartReader::new(&settings_doc),
+        settings_doc.root().unwrap(),
+    );
+    let doc = parse(&format!(r#"<w:body xmlns:w="{W}">{body}</w:body>"#));
+    let body = Body::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        (
+            crate::reader::settings::ReaderSettings::of(&quirks),
+            settings.mode_rules,
+        ),
+    );
+    let styles = Styles::default();
+    let context = Context {
+        device,
+        quirks,
+        ..base_context(&styles, &settings)
+    };
+    let stories = context.for_stories();
+    let sections = sections_of(&body, &Stories::default());
+    let (theme, table, shaper) = (
+        Theme::default(),
+        FontTable::default(),
+        ShaperSettings::base(),
+    );
+    Layout::new(
+        (&context, &stories),
+        &sections,
+        Shaper::new(fonts, &theme, &table, &shaper),
+    )
+    .run_with_wraps(&body)
+    .list
+}
+
+#[test]
+fn uses_vdmx_pixel_heights_for_exact_single_and_at_least_centered_lines() {
+    // At 12 pt on the 300 dpi test device (50 pels), Fake has win_top = 40 dots and
+    // win_descent = 10 dots (middle 15 dots). Give VDMX ascent = 34 and descent = 10
+    // (ceil((34 - 10)/2) = 12 dots): 3 dots higher on center, 6 dots higher on exact top.
+    let vdmx = VdmxFake {
+        ascent: 34,
+        descent: 10,
+    };
+    let dot = crate::grid::base_device().dots(1).units();
+    let exact = r#"w:line="400" w:lineRule="exact""#;
+    let at_least_zero = r#"w:line="0" w:lineRule="atLeast""#;
+    let at_least_tall = r#"w:line="600" w:lineRule="atLeast""#;
+
+    let body = paragraph("center", exact, "", &[("a", 24)])
+        + &paragraph("top", exact, "", &[("b", 24)])
+        + &paragraph("center", SINGLE, "", &[("c", 24)])
+        + &paragraph("center", at_least_zero, "", &[("d", 24)])
+        + &paragraph("center", at_least_tall, "", &[("e", 24)]);
+
+    let fake_list = lay_out_with_fonts(&crate::layout::testing::Fake, &body, true, |p| {
+        p.with_variant(CenteredLine::MiddlesShared)
+            .with_variant(CenteredMultiple::MiddleRounded)
+    });
+    let vdmx_list = lay_out_with_fonts(&vdmx, &body, true, |p| {
+        p.with_variant(CenteredLine::MiddlesShared)
+            .with_variant(CenteredMultiple::MiddleRounded)
+    });
+
+    assert_eq!(
+        baseline(&vdmx_list, 'a') - baseline(&fake_list, 'a'),
+        -3 * dot
+    );
+    assert_eq!(
+        baseline(&vdmx_list, 'b') - baseline(&fake_list, 'b'),
+        -6 * dot
+    );
+    assert_eq!(
+        baseline(&vdmx_list, 'c') - baseline(&fake_list, 'c'),
+        -3 * dot
+    );
+    assert_eq!(
+        baseline(&vdmx_list, 'd') - baseline(&fake_list, 'd'),
+        -3 * dot
+    );
+    assert_eq!(
+        baseline(&vdmx_list, 'e') - baseline(&fake_list, 'e'),
+        -3 * dot
+    );
 }
 
 /// The baseline of the first glyph of `ch` in `list`, in half-EMUs.

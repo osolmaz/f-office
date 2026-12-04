@@ -12,14 +12,14 @@ use super::Origin;
 use super::aligned_tabs::TabTexts;
 use super::rules;
 use super::shadow_path::{self, DevicePlace};
-use super::shift::{inner_mark_shrink_before, spread_gap};
+use super::shift::inner_mark_shrink_before;
 use crate::character_class::CharacterClass;
 use crate::grid::{self, Device, Rounding};
 use crate::layout::floating::Size;
 use crate::layout::metafile::PictureCut;
 use crate::layout::table::after;
 use crate::layout::{Layout, TurnedGlyphs, Within, decisions};
-use crate::lines::{Line, Piece, Placed, Step, is_space, is_trailing_space, stretches};
+use crate::lines::{Line, Piece, Placed, Step, is_space, is_trailing_space};
 use crate::params;
 use crate::props::TabKind;
 use crate::text::{
@@ -70,12 +70,17 @@ impl VisualOrder<'_> {
             .unwrap_or(visual_index)
     }
 
-    fn is_stretched(self, piece: &Piece, visual_index: usize) -> bool {
-        stretched_space(
+    fn is_adjusted(self, piece: &Piece, visual_index: usize, shrinking: bool) -> bool {
+        Line::is_adjusted_space(
             piece,
             self.logical_index(visual_index),
             self.stretched_bounds,
+            shrinking,
         )
+    }
+
+    fn is_stretched(self, piece: &Piece, visual_index: usize) -> bool {
+        self.is_adjusted(piece, visual_index, false)
     }
 }
 
@@ -175,7 +180,8 @@ impl Layout<'_> {
         for (index, (placed, &(x, stretch))) in line.placed.iter().zip(&exact).enumerate() {
             steps.piece(
                 placed,
-                origin.space_extra != Length::ZERO && order.is_stretched(&placed.piece, index),
+                origin.space_extra != Length::ZERO
+                    && order.is_adjusted(&placed.piece, index, origin.space_extra < Length::ZERO),
             );
             self.tab(
                 (index, placed, x),
@@ -227,7 +233,7 @@ impl Layout<'_> {
                 edge_steps.tell(self.device_step(&glyph, size), index);
             }
             edge_steps.last_glyph = steps.trailing(&glyph, index, trailing);
-            edge_steps.nominal_steps = self.steps_at_nominal_size(&glyph);
+            self.set_scaled_glyph(&mut edge_steps, &glyph, size);
             let at = edge_steps
                 .place(
                     &self.device,
@@ -319,16 +325,18 @@ impl Layout<'_> {
         self.device.placement(glyph.offset, placed)
     }
 
-    /// Whether `glyph` steps at its nominal size: a glyph of a run with a character scale
-    /// (`w:w`) other than 100% on a target whose device counts those steps so.
-    fn steps_at_nominal_size(&self, glyph: &crate::text::Glyph) -> bool {
-        let scale = self
-            .shaper
-            .faces()
-            .get(glyph.face)
-            .and_then(|face| face.scale);
-        decisions::nominal_steps(&self.context.quirks, scale)
-            .is_some_and(|percent| percent > 0 && percent != f_office_units::scale::PERCENT)
+    /// Updates `edge_steps` for a scaled run (`w:w`): its text matrix horizontal scale ratio
+    /// (`Device::glyph_scale_ratio`).
+    fn set_scaled_glyph(
+        &self,
+        edge_steps: &mut EdgeGlyphs,
+        glyph: &crate::text::Glyph,
+        size: Length,
+    ) {
+        edge_steps.glyph_x_scale = self.shaper.faces().get(glyph.face).and_then(|f| {
+            self.device
+                .glyph_scale_ratio(self.device.snap(size), &f.metrics, f.scale)
+        });
     }
 
     /// What the device steps in whole dots on its own after `glyph`: the character spacing that
@@ -369,16 +377,24 @@ impl Layout<'_> {
     /// the device draws.
     fn device_step(&self, glyph: &crate::text::Glyph, size: Length) -> DeviceStep {
         let per_em = self.device.count(size, Rounding::HalfUp);
+        let without_bias = self.shaper.steps_without_bias(glyph.face, glyph.ch);
         // The shaper gives the glyph's advance in half-EMUs.
-        let measured = self
-            .shaper
-            .device_width(
-                glyph.face,
-                glyph.ch,
-                self.shaper.width_glyph(glyph),
-                (size.units(), per_em),
-            )
-            .map(|(dots, advance)| (dots, Length::from_units(advance)));
+        let measured = if let Some(dots) =
+            self.shaper
+                .scaled_device_width(glyph, (size.units(), per_em), without_bias)
+        {
+            let alone = glyph.advance - self.steps_extra(glyph);
+            Some((dots, alone))
+        } else {
+            self.shaper
+                .device_width(
+                    glyph.face,
+                    glyph.ch,
+                    self.shaper.width_glyph(glyph),
+                    (size.units(), per_em),
+                )
+                .map(|(dots, advance)| (dots, Length::from_units(advance)))
+        };
         // quirk: SyntheticBoldWidth (src/quirks.rs): a synthetic bold glyph's extra, which the
         // edge check and the segment rule count, and the ease of one dot by which its edge
         // check moves it right sooner.
@@ -386,7 +402,7 @@ impl Layout<'_> {
         DeviceStep {
             size,
             measured,
-            without_bias: self.shaper.steps_without_bias(glyph.face, glyph.ch),
+            without_bias,
             rounding: self.shaper.advance_rounding(glyph),
             spacing: glyph.spacing,
             counted_extra,
@@ -400,14 +416,45 @@ impl Layout<'_> {
 
     /// What each piece of `line` takes beyond the equal share `each` of the line's stretched
     /// spaces ([`width_departures`]), where the target shares the free space by the spaces'
-    /// widths first and the mode rules let it: nothing elsewhere, where each space takes the
-    /// same share.
+    /// widths first and the mode rules let it; before `WIDTH_SHARE_MODE` with East Asian run
+    /// defaults, stretched spaces water-fill their deficits below each face's `OS/2`
+    /// `xAvgCharWidth` first ([`average_width_departures`]). Nothing elsewhere, where each space
+    /// takes the same share.
     fn width_departures(&self, line: &Line, order: VisualOrder<'_>, each: Length) -> Vec<Length> {
-        if !self.settings.mode_rules.shares_stretched_spaces_by_quirk() {
-            return Vec::new();
+        decisions::width_first_share(&self.context.quirks, || {
+            if self.uses_width_share_mode() {
+                width_departures(line, order, each, |piece| self.legacy_space_kerning(piece))
+            } else if self
+                .shaper
+                .names_east_asian_default(self.styles.default_run())
+            {
+                average_width_departures(line, order, each, |piece| self.space_average_width(piece))
+            } else {
+                Vec::new()
+            }
+        })
+        .unwrap_or_default()
+    }
+
+    /// Scaled `OS/2` `xAvgCharWidth` of a stretched space's face, or `None` when unavailable.
+    fn space_average_width(&self, piece: Piece) -> Option<Length> {
+        let Piece::Glyph(glyph) = piece else {
+            return None;
+        };
+        self.shaper.scaled_average_width(glyph.face)
+    }
+
+    /// Pair kerning applied to a stretched space from a legacy `kern` table (a face without `GPOS`
+    /// kerning), or zero for unkerned and `GPOS`-kerned spaces.
+    pub(super) fn legacy_space_kerning(&self, piece: Piece) -> Length {
+        match piece {
+            Piece::Glyph(glyph)
+                if glyph.kerning != Length::ZERO && self.shaper.legacy_kerning_face(glyph.face) =>
+            {
+                glyph.kerning
+            }
+            _ => Length::ZERO,
         }
-        decisions::width_first_share(&self.context.quirks, || width_departures(line, order, each))
-            .unwrap_or_default()
     }
 
     /// The index of the line's last visible piece and the space after it, by which the device
@@ -544,7 +591,12 @@ impl Layout<'_> {
             .map(|(index, placed)| {
                 let glyph = self.drawn_glyph(placed.piece);
                 match (placed.piece, glyph) {
-                    (Piece::Tab(Some(_)) | Piece::PositionTab(Some(_), _), _) => ObjectPiece::Tab,
+                    (
+                        Piece::Tab(Some(_))
+                        | Piece::LabelTab(Some(_))
+                        | Piece::PositionTab(Some(_), _),
+                        _,
+                    ) => ObjectPiece::Tab,
                     (_, None) => ObjectPiece::Gap,
                     (_, Some(glyph)) => {
                         let in_rtl = rtl.get(index) == Some(&true);
@@ -652,16 +704,16 @@ impl Layout<'_> {
     /// starts a run of the document or of the line and `glyph_run` a run of the line's glyphs;
     /// `steps` records why.
     /// The character that `TextObjects` reads for `glyph`: in a run with an active character
-    /// border (`w:rPr/w:bdr` visible or `w:frame="1"`), Word writes each space as its own text
-    /// object, like a no-break space.
+    /// border (`w:rPr/w:bdr` visible or `w:frame="1"`) or word-only underline
+    /// (`w:u w:val="words"`), Word writes each space as its own text object, like a no-break
+    /// space.
     fn writer_char(&self, glyph: &crate::text::Glyph) -> char {
         let ch = self.device.writer_char(glyph.ch);
         if ch == ' '
-            && self
-                .shaper
-                .faces()
-                .get(glyph.face)
-                .is_some_and(|face| face.border == crate::text::RunBorder::Active)
+            && self.shaper.faces().get(glyph.face).is_some_and(|face| {
+                face.border == crate::text::RunBorder::Active
+                    || face.lines.under == crate::props::Underline::Words
+            })
         {
             '\u{a0}'
         } else {
@@ -915,7 +967,10 @@ impl Layout<'_> {
         let mut exact = exact_places(line, order, origin, departures);
         let mut shift = Length::ZERO;
         for (placed, (x, _)) in line.placed.iter().zip(&mut exact) {
-            if matches!(placed.piece, Piece::Tab(_) | Piece::PositionTab(..)) {
+            if matches!(
+                placed.piece,
+                Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..)
+            ) {
                 shift = Length::ZERO;
             } else if !matches!(placed.piece, Piece::Object { .. }) {
                 *x += shift;
@@ -1013,7 +1068,10 @@ impl Layout<'_> {
         (edge_steps, steps): (&mut EdgeGlyphs, &mut Steps),
         run: &mut Option<RunBuilder>,
     ) {
-        let (Piece::Tab(Some(face)) | Piece::PositionTab(Some(face), _)) = placed.piece else {
+        let (Piece::Tab(Some(face))
+        | Piece::LabelTab(Some(face))
+        | Piece::PositionTab(Some(face), _)) = placed.piece
+        else {
             return;
         };
         let baseline = origin.baseline;
@@ -1131,9 +1189,9 @@ impl Layout<'_> {
         // face's place, in whole dots of the device.
         // quirk: CenteredLine::MiddlesShared (src/quirks.rs)
         let baseline = baseline
-            + self
-                .centered_middle
-                .map_or(Length::ZERO, |middle| self.device.snap(middle.shift(&face)));
+            + self.centered_middle.map_or(Length::ZERO, |middle| {
+                self.centered_shift(middle, run.face, &face)
+            });
         // The highlight or shading of a run fills its text from the ascent to the descent,
         // under its lines and glyphs.
         if let (Some(color), Some((start, end))) = (face.background, run.span()) {
@@ -1525,14 +1583,16 @@ impl Steps {
     fn piece(&mut self, placed: &Placed, stretches: bool) {
         let piece = placed.piece;
         let step = match piece {
-            Piece::Tab(_) | Piece::PositionTab(..) => match placed.tab {
+            Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..) => match placed.tab {
                 Some(TabKind::Center | TabKind::Right | TabKind::Decimal) => Step::AlignedTab,
                 Some(TabKind::Left) | None => Step::Tab,
             },
             Piece::Object { .. } => Step::Object,
             Piece::Glyph(glyph) if glyph.ch.is_whitespace() => {
                 self.spaces += 1;
-                if stretches && crate::lines::stretches(&piece) {
+                if stretches
+                    && (crate::lines::stretches(&piece) || crate::lines::shrinks_space(&piece))
+                {
                     Step::Stretched
                 } else {
                     Step::Space
@@ -1617,7 +1677,7 @@ impl Steps {
         let (_, space) = trailing.filter(|&(at, _)| at == index)?;
         match self.next_step(glyph) {
             Step::Glyph => Some(LastGlyph::AfterGlyph(space)),
-            Step::Stretched => Some(LastGlyph::AfterStretched),
+            Step::Stretched => Some(LastGlyph::AfterStretched(space)),
             _ => None,
         }
     }
@@ -1734,7 +1794,7 @@ pub(in crate::layout) fn drawn_x(
     at(p.at + (drawn * step).div_round(steps), Some(spacing))
 }
 
-/// Role of a glyph in a footnote or endnote reference mark or own mark.
+/// Role of a glyph in a footnote or endnote reference mark, own mark, or `FORMDROPDOWN` entry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum MarkRole {
     #[default]
@@ -1745,16 +1805,20 @@ enum MarkRole {
     /// Later glyph of an auto-numbered footnote or endnote reference or any glyph of a footnote
     /// or endnote's own mark (`Piece::NoteMarkEnd`, `Piece::EndnoteMarkEnd`).
     NoteMarkGlyph,
+    /// First glyph of a `FORMDROPDOWN` form field's entry (`Piece::DropDownEnd`).
+    DropDownStart,
+    /// Later glyph of a `FORMDROPDOWN` form field's entry (`Piece::DropDownEnd`).
+    DropDownGlyph,
 }
 
-/// Assigns `first_role` to the first of `count` glyphs ending at `end`, and
-/// `MarkRole::NoteMarkGlyph` to any remaining glyphs in that span.
-fn assign_note_roles(
+/// Assigns `first_role` to the first of `count` glyphs ending at `end`, and `rest_role` to any
+/// remaining glyphs in that span.
+fn assign_mark_roles(
     line: &Line,
     roles: &mut [MarkRole],
     end: usize,
     count: u16,
-    first_role: MarkRole,
+    (first_role, rest_role): (MarkRole, MarkRole),
 ) {
     if count == 0 {
         return;
@@ -1772,24 +1836,41 @@ fn assign_note_roles(
         return;
     }
     for (offset, role) in roles.get_mut(first..end).into_iter().flatten().enumerate() {
-        *role = if offset == 0 {
-            first_role
-        } else {
-            MarkRole::NoteMarkGlyph
-        };
+        *role = if offset == 0 { first_role } else { rest_role };
     }
 }
 
-/// For each piece of `line`, its role in a footnote or endnote mark.
+/// For each piece of `line`, its role in a footnote or endnote mark or `FORMDROPDOWN` entry.
 fn note_mark_starts(line: &Line) -> Vec<MarkRole> {
     let mut roles = vec![MarkRole::None; line.placed.len()];
     for (index, placed) in line.placed.iter().enumerate() {
         match placed.piece {
             Piece::Note(_, count) | Piece::Endnote(count) => {
-                assign_note_roles(line, &mut roles, index, count, MarkRole::NoteRefStart);
+                assign_mark_roles(
+                    line,
+                    &mut roles,
+                    index,
+                    count,
+                    (MarkRole::NoteRefStart, MarkRole::NoteMarkGlyph),
+                );
             }
             Piece::NoteMarkEnd(count) | Piece::EndnoteMarkEnd(count) => {
-                assign_note_roles(line, &mut roles, index, count, MarkRole::NoteMarkGlyph);
+                assign_mark_roles(
+                    line,
+                    &mut roles,
+                    index,
+                    count,
+                    (MarkRole::NoteMarkGlyph, MarkRole::NoteMarkGlyph),
+                );
+            }
+            Piece::DropDownEnd(count) => {
+                assign_mark_roles(
+                    line,
+                    &mut roles,
+                    index,
+                    count,
+                    (MarkRole::DropDownStart, MarkRole::DropDownGlyph),
+                );
             }
             _ => {}
         }
@@ -2056,7 +2137,9 @@ fn leader_cells(
 /// `Device::line_start`, and not the line's start plus the distance from it: the halves of the
 /// stop's own conversion less those of the line's start. Zero after any other piece or stop.
 fn stop_nudge(device: &Device, start: (Length, Length), placed: &Placed) -> Length {
-    if !matches!(placed.piece, Piece::Tab(_)) || placed.tab != Some(TabKind::Left) {
+    if !matches!(placed.piece, Piece::Tab(_) | Piece::LabelTab(_))
+        || placed.tab != Some(TabKind::Left)
+    {
         return Length::ZERO;
     }
     device.stop_halves(start, placed.x + placed.advance)
@@ -2068,7 +2151,7 @@ fn stop_nudge(device: &Device, start: (Length, Length), placed: &Placed) -> Leng
 /// place of the glyph after a tab to a left stop ([`stop_nudge`]), also when the stop is a
 /// right or a center one. Zero after any other piece.
 fn stop_end_nudge(device: &Device, start: (Length, Length), placed: &Placed) -> Length {
-    if !matches!(placed.piece, Piece::Tab(_)) {
+    if !matches!(placed.piece, Piece::Tab(_) | Piece::LabelTab(_)) {
         return Length::ZERO;
     }
     device.stop_halves(start, placed.x + placed.advance)
@@ -2106,7 +2189,8 @@ fn exact_places(
         .enumerate()
         .map(|(index, placed)| {
             extra += inner_mark_shrink_before(line, index, origin.mark_shrink, origin.mark_sides)
-                + origin.gap_extra * i64::from(spread_gap(line, index))
+                + origin.auto_space.before(line, index)
+                + origin.gap_extra.before(line, index)
                 + origin.end_share.before(index);
             let x = origin.x + placed.x + extra;
             // A space that a justified line stretches or shrinks takes the edge of its
@@ -2114,7 +2198,7 @@ fn exact_places(
             let mut stretch = origin.narrowing.map_or(Length::ZERO, |narrowing| {
                 narrowing.at(order.logical_index(index))
             });
-            if order.is_stretched(&placed.piece, index) {
+            if order.is_adjusted(&placed.piece, index, origin.space_extra < Length::ZERO) {
                 stretch += origin.space_extra + departures.get(index).copied().unwrap_or_default();
             }
             extra += stretch;
@@ -2125,37 +2209,63 @@ fn exact_places(
 
 /// What each piece of `line` takes beyond the equal share `each` of the line's stretched spaces,
 /// where they share the free space by their widths first and the spaces stretch or shrink:
-/// nothing for another piece, and nothing at all on a line whose spaces keep their widths. Of the free space n × `each` of the n
-/// stretched spaces, the part p, the free space or, where it is larger, the part
-/// `STRETCH_BY_WIDTH` of the spaces' summed width W with the free space's sign, goes to the
-/// spaces in proportion to their widths, and the rest in equal parts; so a space of width w
-/// takes p × (n × w − W) / (n × W) beyond `each`. The sum of these up to each space rounds to
-/// whole half-EMUs, so that they sum to 0 over the line.
-fn width_departures(line: &Line, order: VisualOrder<'_>, each: Length) -> Vec<Length> {
+/// nothing for another piece, and nothing at all on a line whose spaces keep their widths. Of the
+/// free space n × `each` of the n stretched spaces, the part p, the free space or, where it is
+/// larger, the part `STRETCH_BY_WIDTH` of the spaces' summed width W with the free space's sign,
+/// goes to the spaces in proportion to their widths, and the rest in equal parts; so a space of
+/// width w takes p × (n × w − W) / (n × W) beyond `each`.
+///
+/// When any stretched space carries pair kerning from a legacy `kern` table (non-zero
+/// `legacy_kerning`), each space's Phase-1 target is relative to its unkerned nominal width
+/// `w_nom = advance - kern`: `(1 + STRETCH_BY_WIDTH) × w_nom` when stretching and
+/// `(1 - JUSTIFIED_SPACE_SHRINK) × w_nom` when shrinking, so negatively kerned spaces have more
+/// stretch room and less shrink room and catch up to unkerned spaces at saturation. The cumulative
+/// sum of departures up to each space rounds to whole half-EMUs so they sum to 0 over the line.
+fn width_departures(
+    line: &Line,
+    order: VisualOrder<'_>,
+    each: Length,
+    legacy_kerning: impl FnMut(Piece) -> Length,
+) -> Vec<Length> {
     if each == Length::ZERO {
         return Vec::new();
     }
-    let widths: Vec<(usize, i128)> = line
-        .placed
-        .iter()
-        .enumerate()
-        .filter(|&(index, placed)| order.is_stretched(&placed.piece, index))
-        .map(|(index, placed)| (index, i128::from(placed.advance.units())))
-        .collect();
-    let count = i128::try_from(widths.len()).unwrap_or(0);
-    let total: i128 = widths.iter().map(|&(_, width)| width).sum();
-    if count == 0 || total <= 0 {
+    let rooms = line.stretched_space_rooms(
+        each > Length::ZERO,
+        |piece, index| order.is_adjusted(piece, index, each < Length::ZERO),
+        legacy_kerning,
+    );
+    let count = i128::try_from(rooms.spaces.len()).unwrap_or(0);
+    if count == 0 || rooms.total <= 0 {
         return Vec::new();
     }
-    let (part, whole) = params::STRETCH_BY_WIDTH;
-    // The part p, times `whole`, so that it stays exact.
-    let cap = total * i128::from(part);
-    let by_width = (count * i128::from(each.units()) * i128::from(whole)).clamp(-cap, cap);
-    let denominator = count * total * i128::from(whole);
-    let mut departures = vec![Length::ZERO; line.placed.len()];
+    let free_scaled = count * i128::from(each.units()) * rooms.whole;
+    let by_width = free_scaled.clamp(-rooms.total, rooms.total);
+    let denominator = count * rooms.total * rooms.whole;
+    rounded_departures(
+        line.placed.len(),
+        count,
+        rooms.total,
+        by_width,
+        denominator,
+        rooms.spaces.into_iter(),
+    )
+}
+
+/// Rounds cumulative proportional departures `by_width × (count × weight - total) / denominator`
+/// to whole half-EMUs so the returned per-piece departures sum to 0 over the line.
+fn rounded_departures(
+    placed_len: usize,
+    count: i128,
+    total: i128,
+    by_width: i128,
+    denominator: i128,
+    weights: impl Iterator<Item = (usize, i128)>,
+) -> Vec<Length> {
+    let mut departures = vec![Length::ZERO; placed_len];
     let (mut summed, mut before) = (0_i128, 0_i128);
-    for (index, width) in widths {
-        summed += count * width - total;
+    for (index, weight) in weights {
+        summed += count * weight - total;
         let up_to = f_office_units::div_round_i128(by_width * summed, denominator);
         if let Some(slot) = departures.get_mut(index) {
             *slot = i64::try_from(up_to - before).map_or(Length::ZERO, Length::from_units);
@@ -2165,11 +2275,79 @@ fn width_departures(line: &Line, order: VisualOrder<'_>, each: Length) -> Vec<Le
     departures
 }
 
-/// Whether `piece`, the piece at `index` of its line, is a space that a justified line stretches
-/// or shrinks: a space from the line's first stretched piece to its last visible one, as
-/// `(first, visible)` give them.
-fn stretched_space(piece: &Piece, index: usize, (first, visible): (usize, Option<usize>)) -> bool {
-    stretches(piece) && index >= first && visible.is_some_and(|v| index <= v)
+/// Departures from the equal share `each` (> 0) for a pre-`WIDTH_SHARE_MODE` justified line with
+/// East Asian run defaults: stretched spaces water-fill their deficits
+/// `avg_width(piece) - advance` below each face's scaled `OS/2` `xAvgCharWidth` from the largest
+/// deficit down, never shrinking a space below its current advance, and share any remaining room
+/// equally across all stretched spaces. Cumulative departures round to whole half-EMUs and sum to
+/// zero over the line.
+fn average_width_departures(
+    line: &Line,
+    order: VisualOrder<'_>,
+    each: Length,
+    mut avg_width: impl FnMut(Piece) -> Option<Length>,
+) -> Vec<Length> {
+    if each <= Length::ZERO {
+        return Vec::new();
+    }
+    let spaces: Vec<(usize, i128)> = line
+        .placed
+        .iter()
+        .enumerate()
+        .filter(|&(index, placed)| order.is_stretched(&placed.piece, index))
+        .map(|(index, placed)| {
+            let target = avg_width(placed.piece).unwrap_or(placed.advance);
+            (
+                index,
+                i128::from(target.units()) - i128::from(placed.advance.units()),
+            )
+        })
+        .collect();
+    let Some(&(_, first)) = spaces.first() else {
+        return Vec::new();
+    };
+    if spaces.len() <= 1 || spaces.iter().all(|&(_, deficit)| deficit == first) {
+        return Vec::new();
+    }
+    let mut sorted: Vec<i128> = spaces.iter().map(|&(_, deficit)| deficit).collect();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let total = i128::from(each.units()) * i128::try_from(spaces.len()).unwrap_or(0);
+    let mut rem = total;
+    let mut active = spaces.len();
+    let mut anchor = sorted.last().copied().unwrap_or(0);
+    for (idx, pair) in sorted.windows(2).enumerate() {
+        let [prev, next] = *pair else { continue };
+        let drop = prev - next;
+        if drop == 0 {
+            continue;
+        }
+        let k = idx + 1;
+        let need = drop * i128::try_from(k).unwrap_or(0);
+        if rem <= need {
+            active = k;
+            anchor = prev;
+            break;
+        }
+        rem -= need;
+    }
+    let active_i128 = i128::try_from(active).unwrap_or(1);
+    let each_scaled = i128::from(each.units()) * active_i128;
+    let mut departures = vec![Length::ZERO; line.placed.len()];
+    let (mut summed, mut before) = (0_i128, 0_i128);
+    for (index, deficit) in spaces {
+        let extra = if deficit >= anchor {
+            (deficit - anchor) * active_i128 + rem
+        } else {
+            0
+        };
+        summed += extra - each_scaled;
+        let up_to = f_office_units::div_round_i128(summed, active_i128);
+        if let Some(slot) = departures.get_mut(index) {
+            *slot = i64::try_from(up_to - before).map_or(Length::ZERO, Length::from_units);
+        }
+        before = up_to;
+    }
+    departures
 }
 
 /// What the edge check of right-edge steps counts beside the share of each stretched space of
@@ -2188,10 +2366,12 @@ fn counted_share_excesses(
         .iter()
         .enumerate()
         .map(|(index, placed)| {
-            order.is_stretched(&placed.piece, index).then(|| {
-                k += 1;
-                shares.excess(k)
-            })
+            order
+                .is_adjusted(&placed.piece, index, origin.space_extra < Length::ZERO)
+                .then(|| {
+                    k += 1;
+                    shares.excess(k)
+                })
         })
         .collect()
 }
@@ -2305,8 +2485,9 @@ enum LastGlyph {
     /// The glyph before it, so that the space after it moves it
     /// (`AlignedEnds::OnDots`).
     AfterGlyph(TrailingSpace),
-    /// Stretched spaces, so that its own exact place moves it (`SpacedLastGlyph::EdgeLimit`).
-    AfterStretched,
+    /// Stretched spaces, so that the space after it moves it under
+    /// `SpacedLastGlyph::EdgeLimit`.
+    AfterStretched(TrailingSpace),
 }
 
 /// A space after the last visible glyph of a filled justified line: its exact place, which is
@@ -2441,13 +2622,8 @@ struct EdgeGlyphs {
     /// For each piece of the line, what the edge check counts beside the share of a stretched
     /// space there ([`counted_share_excesses`]).
     share_excesses: Vec<Option<(i128, i128)>>,
-    /// Whether the glyph that comes next steps at its nominal size, a glyph of a run with a
-    /// character scale on a target that counts those so (`ScaledSteps::NominalSum`).
-    nominal_steps: bool,
-    /// The steps' place and the exact place of the first glyph of the scaled run that the line
-    /// draws now, from which the run's later glyphs take the dots of their exact distance at the
-    /// nominal size, rounded down; `None` outside such a run.
-    scaled_start: Option<(Length, Length)>,
+    /// Horizontal scale ratio `(N, A)` (`Device::glyph_scale_ratio`) of the glyph that comes next.
+    glyph_x_scale: Option<(i64, i64)>,
 }
 
 impl EdgeGlyphs {
@@ -2490,6 +2666,8 @@ impl EdgeGlyphs {
             MarkRole::None => {}
             MarkRole::NoteRefStart => self.edge.at_note_ref_start(device),
             MarkRole::NoteMarkGlyph => self.edge.at_note_mark_step(device),
+            MarkRole::DropDownStart => self.edge.at_drop_down_start(device),
+            MarkRole::DropDownGlyph => self.edge.at_drop_down_glyph(device),
         }
     }
 
@@ -2593,8 +2771,11 @@ impl EdgeGlyphs {
         self.tabs.at_piece(placed.piece, device, &self.edge);
         if placed.advance != Length::ZERO {
             let label = std::mem::take(&mut self.after_label);
-            self.after_tab =
-                label || matches!(placed.piece, Piece::Tab(_) | Piece::PositionTab(..));
+            self.after_tab = label
+                || matches!(
+                    placed.piece,
+                    Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..)
+                );
             if self.after_tab {
                 self.edge.tab();
                 self.edge.with_stop_nudge(
@@ -2611,6 +2792,10 @@ impl EdgeGlyphs {
             Piece::NoteMarkEnd(_) | Piece::EndnoteMarkEnd(_)
         ) {
             self.edge.after_note_mark(device);
+        } else if matches!(placed.piece, Piece::DropDownEnd(_)) {
+            self.edge.after_drop_down(device);
+            self.objects.restart();
+            self.finish(run);
         }
     }
 
@@ -2655,8 +2840,7 @@ impl EdgeGlyphs {
         let numbers = self.numbers?;
         self.note_mark(device, index);
         let drawn = device.snap(size);
-        self.edge
-            .at_size(size, if self.nominal_steps { size } else { drawn });
+        self.edge.at_size(size, drawn);
         let place = if let Some(place) = from_right {
             place
         } else {
@@ -2673,8 +2857,7 @@ impl EdgeGlyphs {
             if extra.length() != Length::ZERO {
                 self.edge.after_extra(extra);
             }
-            let place = self.scaled_place(device, place, x);
-            place + self.end_move(device, numbers, last, place - x)
+            place + self.end_move(device, numbers, last)
         } + self.shift;
         self.tabs.glyph(place, (x, advance), trailing_space);
         if self
@@ -2686,47 +2869,25 @@ impl EdgeGlyphs {
         if per_glyph {
             self.object.set_per_glyph();
         }
+        self.object.set_x_scale(self.glyph_x_scale);
         self.object.push_at(place, advance, (size, drawn), written);
         Some(place)
     }
 
-    /// The place of a glyph whose steps' place is `place` and whose exact place is `x`: in a run
-    /// with a character scale whose glyphs step at their nominal size, the first glyph keeps
-    /// its steps' place and each later glyph lies that many dots further as its exact distance
-    /// from the first glyph holds whole dots, rounded down. Every other glyph keeps `place`.
-    fn scaled_place(&mut self, device: &Device, place: Length, x: Length) -> Length {
-        if !self.nominal_steps {
-            self.scaled_start = None;
-            return place;
-        }
-        if let Some((first, first_x)) = self.scaled_start {
-            first + device.floor(x - first_x)
-        } else {
-            self.scaled_start = Some((place, x));
-            place
-        }
-    }
-
     /// How far the device draws the glyph that the steps placed last from its steps' place,
-    /// when `trailing` is the space after it on a filled justified line: the steps place the
+    /// when `last` holds the space after it on a filled justified line: the steps place the
     /// space from the glyph as they will, on a copy of them, and the device moves the glyph by
-    /// that place and the space's exact place ([`Device::trailing_space_move`],
-    /// [`Device::justified_end_move`]). When the glyph
-    /// starts a segment and went to the nearest dot of its counted place, the device measures
-    /// the space's place from the line's own right edge instead
-    /// ([`Device::restarted_end_move`]). When stretched spaces come right before the glyph, the
-    /// device moves it by `past`, how far its place lies right of its exact place, and the
-    /// steps' limit ([`Device::spaced_end_move`]). Zero without such a space.
+    /// that place and the line's own right edge ([`Device::trailing_space_move`],
+    /// [`Device::justified_end_move`]). Zero without such a space.
     fn end_move(
         &self,
         device: &Device,
         numbers: (Length, Length, Length),
         last: Option<LastGlyph>,
-        past: Length,
     ) -> Length {
-        let space = match last {
-            Some(LastGlyph::AfterGlyph(space)) => space,
-            Some(LastGlyph::AfterStretched) => return device.spaced_end_move(past, numbers.1),
+        let (space, after_stretched) = match last {
+            Some(LastGlyph::AfterGlyph(space)) => (space, false),
+            Some(LastGlyph::AfterStretched(space)) => (space, true),
             None => return Length::ZERO,
         };
         let at = || {
@@ -2734,7 +2895,7 @@ impl EdgeGlyphs {
             ahead.with_extra(crate::grid::GlyphExtra::Spacing(space.spacing));
             (space.step).place(&mut ahead, device, numbers, (space.x, space.advance))
         };
-        device.trailing_space_move(at, (space.x, space.end, space.edge), self.edge.started())
+        device.trailing_space_move(at, (space.end, space.edge), after_stretched)
     }
 
     /// Steps one glyph of a bidi stretch in reading order at exact position `read`, returning
@@ -3067,34 +3228,6 @@ mod tests {
     use crate::lines::{Piece, Placed};
     use crate::text::{FaceIndex, SpaceKind};
 
-    /// The glyphs of a run that steps at its nominal size lie as many whole dots after the run's
-    /// first glyph as their exact distance from it holds, rounded down, whatever the edge
-    /// check gives them; the first glyph of the run and every glyph outside it keep the edge
-    /// check's place.
-    #[test]
-    fn scaled_run_glyphs_lie_on_the_floor_of_their_exact_distance() {
-        let device = Device::per_inch(600).unwrap();
-        let dot = device.dots(1);
-        let mut glyphs = EdgeGlyphs {
-            nominal_steps: true,
-            ..EdgeGlyphs::default()
-        };
-        let first = Length::from_units(10 * dot.units());
-        let exact = first + Length::from_units(dot.units() / 3);
-        assert_eq!(glyphs.scaled_place(&device, first, exact), first);
-        // 2.9 dots further, where the edge check gave 4 dots: 2 dots.
-        let later = exact + Length::from_units(dot.units() * 29 / 10);
-        let steps = first + Length::from_units(4 * dot.units());
-        assert_eq!(
-            glyphs.scaled_place(&device, steps, later),
-            first + Length::from_units(2 * dot.units())
-        );
-        glyphs.nominal_steps = false;
-        assert_eq!(glyphs.scaled_place(&device, steps, later), steps);
-        glyphs.nominal_steps = true;
-        assert_eq!(glyphs.scaled_place(&device, steps, later), steps);
-    }
-
     /// The letters a to e, a space after each of the widths `widths` in turn (the last one
     /// trailing), each letter 50 wide.
     fn spaced_line(widths: [i64; 5]) -> crate::lines::Line {
@@ -3130,6 +3263,7 @@ mod tests {
                 line,
                 super::VisualOrder::ltr(line),
                 Length::from_units(each),
+                |_| Length::ZERO,
             )
         })
         .unwrap_or_default();
@@ -3137,6 +3271,92 @@ mod tests {
             .filter(|index| index % 2 == 1)
             .map(|index| found.get(index).map_or(0, |d| d.units()))
             .collect()
+    }
+
+    #[test]
+    fn legacy_kerned_spaces_target_nominal_stretch_and_shrink_bounds() {
+        // Four stretched spaces of nominal width 100 (indices 1, 3, 5, 7) plus a trailing space
+        // (index 9): spaces 0 and 2 are unkerned (advance 100), spaces 1 and 3 carry legacy pair
+        // kerning of -20 (advance 80).
+        let mut line = spaced_line([100, 80, 100, 80, 100]);
+        for index in [3, 7] {
+            if let Piece::Glyph(ref mut glyph) = line.placed[index].piece {
+                glyph.kerning = Length::from_units(-20);
+            }
+        }
+        let run = |each: i64| -> Vec<i64> {
+            let found = super::width_departures(
+                &line,
+                super::VisualOrder::ltr(&line),
+                Length::from_units(each),
+                |piece| match piece {
+                    Piece::Glyph(glyph) => glyph.kerning,
+                    _ => Length::ZERO,
+                },
+            );
+            [1, 3, 5, 7, 9]
+                .into_iter()
+                .map(|index| found.get(index).map_or(0, |d| d.units()))
+                .collect()
+        };
+        // Partial stretch (free = 120, rooms = 50, 70, 50, 70 -> shares 25, 35 -> dep -5, +5).
+        assert_eq!(run(30), [-5, 5, -5, 5, 0]);
+        // Saturated stretch (free = 400 >= 240 -> shares 90, 110 -> final widths 190 and 190).
+        assert_eq!(run(100), [-10, 10, -10, 10, 0]);
+        // Partial shrink (free = -24, rooms = 25, 5, 25, 5 -> shares -10, -2 -> dep -4, +4).
+        assert_eq!(run(-6), [-4, 4, -4, 4, 0]);
+        // Saturated shrink (free = -60 -> shares -25, -5 -> final widths 75 and 75).
+        assert_eq!(run(-15), [-10, 10, -10, 10, 0]);
+    }
+
+    #[test]
+    fn east_asian_gap_spread_and_width_departures_agree_on_legacy_kerned_space_cap() {
+        // Four stretched spaces of nominal width 300 (indices 1, 3, 5, 7) plus a trailing space:
+        // spaces at 1 and 5 are unkerned (advance 300, stretch room 150), spaces at 3 and 7 carry
+        // legacy kerning -60 (advance 240, stretch room 210), and two full-width glyphs at the end
+        // (indices 8 and 9) provide one inner full-width gap so East Asian gap spread is active.
+        let mut line = spaced_line([300, 240, 300, 240, 300]);
+        for index in [3, 7] {
+            if let Piece::Glyph(ref mut glyph) = line.placed[index].piece {
+                glyph.kerning = Length::from_units(-60);
+            }
+        }
+        if let Piece::Glyph(ref mut glyph) = line.placed[8].piece {
+            glyph.ch = '永';
+        }
+        let second_cjk = line.placed[8];
+        line.placed.insert(9, second_cjk);
+        let legacy = |piece: Piece| match piece {
+            Piece::Glyph(glyph) => glyph.kerning,
+            _ => Length::ZERO,
+        };
+        // Total Phase-1 stretch room is 2 * (150 + 210) = 720 (not 540 from kerned advances).
+        let (auto, gap, space_spread) = super::super::shift::east_asian_gap_spread(
+            &line,
+            Length::from_units(770),
+            None,
+            legacy,
+        );
+        // 50 units spill past the 720 cap across 1 full-width gap + 4 spaces = 5 Phase-3 shares
+        // (10 each), so spaces receive 720 + 4 * 10 = 760 in total.
+        assert_eq!(
+            (auto, gap, space_spread),
+            (
+                super::super::shift::AutoSpaceSpread::default(),
+                Length::from_units(10),
+                Some(Length::from_units(760)),
+            )
+        );
+        // At exact Phase-1 saturation (720 total, 180 each), writer departures bring every space
+        // to the same 1.5x nominal width (300 + 150 = 450 and 240 + 210 = 450).
+        let each = Length::from_units(180);
+        let departures =
+            super::width_departures(&line, super::VisualOrder::ltr(&line), each, legacy);
+        let widths: Vec<i64> = [1, 3, 5, 7]
+            .into_iter()
+            .map(|i| (line.placed[i].advance + each + departures[i]).units())
+            .collect();
+        assert_eq!(widths, [450, 450, 450, 450]);
     }
 
     /// Under `StretchedSpaceShare::WidthFirst`, the stretched spaces of a justified line first
@@ -3175,6 +3395,46 @@ mod tests {
         );
         let one = spaced_line([150, 150, 150, 150, 150]);
         assert_eq!(space_departures(&one, 300, WidthFirst), [0; 5]);
+    }
+
+    #[test]
+    fn pre_mode15_east_asian_water_fills_x_avg_char_width_deficits_first() {
+        // Four stretched spaces: two with deficit 200 (avg 400 - adv 200) and two with deficit
+        // 100 (avg 200 - adv 100), plus a trailing space.
+        let mut line = spaced_line([200, 100, 200, 100, 200]);
+        for index in [1, 5] {
+            if let Piece::Glyph(ref mut glyph) = line.placed[index].piece {
+                glyph.face = FaceIndex::nth(1);
+            }
+        }
+        let avg = |piece: Piece| match piece {
+            Piece::Glyph(g) if g.face == FaceIndex::nth(1) => Some(Length::from_units(400)),
+            Piece::Glyph(_) => Some(Length::from_units(200)),
+            _ => None,
+        };
+        let deps = |each: i64| -> Vec<i64> {
+            let found = super::average_width_departures(
+                &line,
+                super::VisualOrder::ltr(&line),
+                Length::from_units(each),
+                avg,
+            );
+            [1, 3, 5, 7]
+                .into_iter()
+                .map(|i| found.get(i).copied().unwrap_or_default().units())
+                .collect()
+        };
+        // Partial water-fill: total spread 4 × 30 = 120 <= 2 × 100 goes entirely to the two
+        // larger-deficit spaces (+60 each -> departure +30), leaving smaller-deficit spaces at 0
+        // (departure -30).
+        assert_eq!(deps(30), [30, -30, 30, -30]);
+        // Saturated water-fill: total spread 4 × 100 = 400 first gives +100 to each of the two
+        // larger-deficit spaces (200 total), then splits the remaining 200 equally (+50 each):
+        // shares are [150, 50, 150, 50] -> departures [+50, -50, +50, -50].
+        assert_eq!(deps(100), [50, -50, 50, -50]);
+        // Non-positive spread takes no departures.
+        assert_eq!(deps(0), [0, 0, 0, 0]);
+        assert_eq!(deps(-30), [0, 0, 0, 0]);
     }
 
     #[test]
@@ -3241,6 +3501,9 @@ mod tests {
             Piece::Glyph(Glyph::plain(FaceIndex::nth(0), '1')),
             Piece::Glyph(Glyph::plain(FaceIndex::nth(0), '0')),
             Piece::NoteMarkEnd(2),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'D')),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'C')),
+            Piece::DropDownEnd(2),
         ];
         let line = Line {
             placed: pieces
@@ -3267,6 +3530,9 @@ mod tests {
                 super::MarkRole::None,
                 super::MarkRole::NoteMarkGlyph,
                 super::MarkRole::NoteMarkGlyph,
+                super::MarkRole::None,
+                super::MarkRole::DropDownStart,
+                super::MarkRole::DropDownGlyph,
                 super::MarkRole::None,
             ]
         );
@@ -3379,9 +3645,9 @@ mod tests {
                 let x = start + advance * 6;
                 let space = trailing_space(x, x, step);
                 let last = Some(super::LastGlyph::AfterGlyph(space));
-                let moved = glyphs.end_move(&device, numbers, last, Length::ZERO);
+                let moved = glyphs.end_move(&device, numbers, last);
                 let at = step.place(&mut glyphs.edge, &device, numbers, (space.x, space.advance));
-                assert_eq!(moved, device.justified_end_move(at, space.x));
+                assert_eq!(moved, device.justified_end_move(at, space.end, space.edge));
                 found.insert(moved);
             }
         }
@@ -3390,33 +3656,41 @@ mod tests {
             [-dot, Length::ZERO, dot]
         );
         let glyphs = super::EdgeGlyphs::new(&device);
-        assert_eq!(
-            glyphs.end_move(&device, numbers, None, Length::ZERO),
-            Length::ZERO
-        );
+        assert_eq!(glyphs.end_move(&device, numbers, None), Length::ZERO);
     }
 
     /// The device moves a justified line's last visible glyph that stretched spaces come right
-    /// before left by whole dots until it lies no more than the steps' limit right of its exact
-    /// place, and never right.
+    /// before by its trailing space under `SpacedLastGlyph::EdgeLimit` (both left and right),
+    /// and leaves it at its steps' place under `SpacedLastGlyph::StepsPlace`.
     #[test]
-    fn moves_the_last_glyph_after_stretched_spaces_within_the_limit_of_its_exact_place() {
+    fn moves_the_last_glyph_after_stretched_spaces_by_its_trailing_space() {
         use crate::quirks::SpacedLastGlyph;
-        let (limited, numbers, _) =
+        let (limited, numbers, step) =
             end_move_device_with(|p| p.with_variant(SpacedLastGlyph::EdgeLimit));
         let stepped = end_move_device_with(|p| p.with_variant(SpacedLastGlyph::StepsPlace)).0;
-        let glyphs = super::EdgeGlyphs::new(&limited);
-        let (dot, limit, unit) = (limited.dots(1), numbers.1, Length::from_units(1));
-        let last = Some(super::LastGlyph::AfterStretched);
-        let moved = |past: Length| glyphs.end_move(&limited, numbers, last, past);
-        assert_eq!(moved(limit), Length::ZERO);
-        assert_eq!(moved(limit + unit), -dot);
-        assert_eq!(moved(limit + dot), -dot);
-        assert_eq!(moved(limit + dot + unit), -dot * 2);
-        assert_eq!(moved(-limit - dot * 2), Length::ZERO);
+        let dot = limited.dots(1);
+        let u = Length::from_units;
+        let check = |start: Length, adv: Length| {
+            let mut g = super::EdgeGlyphs::new(&limited);
+            for k in 0..6 {
+                g.edge.place(&limited, numbers, start + adv * k, adv);
+            }
+            let x = start + adv * 6;
+            let sp = trailing_space(x, x, step);
+            let last = Some(super::LastGlyph::AfterStretched(sp));
+            assert_eq!(g.end_move(&stepped, numbers, last), Length::ZERO);
+            let moved = g.end_move(&limited, numbers, last);
+            let at = step.place(&mut g.edge, &limited, numbers, (sp.x, sp.advance));
+            assert_eq!(moved, limited.justified_end_move(at, sp.end, sp.edge));
+            moved
+        };
+        let found: std::collections::BTreeSet<_> = [dot * 328 + u(1_494), dot * 328 + u(1_554)]
+            .into_iter()
+            .flat_map(|s| (20_000..60_000).step_by(997).map(move |a| check(s, u(a))))
+            .collect();
         assert_eq!(
-            glyphs.end_move(&stepped, numbers, last, limit + dot),
-            Length::ZERO
+            found.into_iter().collect::<Vec<_>>(),
+            [-dot, Length::ZERO, dot]
         );
     }
 
@@ -3447,11 +3721,11 @@ mod tests {
             for end in [x, device.snap_half_down(x) + half] {
                 let space = trailing_space(x, end, step);
                 let last = Some(super::LastGlyph::AfterGlyph(space));
-                let moved = glyphs.end_move(&device, numbers, last, Length::ZERO);
+                let moved = glyphs.end_move(&device, numbers, last);
                 let mut ahead = glyphs.edge;
                 let at = step.place(&mut ahead, &device, numbers, (space.x, space.advance));
-                assert_eq!(moved, device.restarted_end_move(at, end, Length::ZERO));
-                from_edge += i32::from(moved != device.justified_end_move(at, x));
+                assert_eq!(moved, device.justified_end_move(at, end, Length::ZERO));
+                from_edge += i32::from(moved != device.justified_end_move(at, x, Length::ZERO));
                 after_restart.insert((end == x, moved));
             }
         }
@@ -3482,19 +3756,18 @@ mod tests {
     }
 
     /// At a line's right edge on an exact half dot, a space two dots past the lower dot lies
-    /// one dot past the upper one, which the move of a restarted glyph takes as the nearest.
+    /// one dot past the upper one, which `justified_end_move` takes on a `HalfUp` device.
     #[test]
-    fn a_restarted_last_glyph_takes_the_upper_dot_of_an_edge_on_a_half_dot() {
+    fn a_justified_last_glyph_takes_the_upper_dot_of_an_edge_on_a_half_dot() {
         let (device, _, _) = end_move_device();
         let dot = device.dots(1);
         let edge = dot * 500 + dot.div_round(2);
         assert_eq!(
-            device.restarted_end_move(dot * 502, edge, Length::ZERO),
+            device.justified_end_move(dot * 502, edge, Length::ZERO),
             Length::ZERO
         );
-        assert_eq!(device.justified_end_move(dot * 502, edge), -dot);
         assert_eq!(
-            device.restarted_end_move(dot * 503, edge, Length::ZERO),
+            device.justified_end_move(dot * 503, edge, Length::ZERO),
             -dot
         );
     }
@@ -3776,10 +4049,11 @@ mod tests {
             space_extra: Length::from_units(50),
             space_rest: Length::ZERO,
             counted_shares: None,
-            mark_shrink: Length::ZERO,
+            mark_shrink: crate::layout::line::MarkShrink::None,
             mark_sides: crate::layout::line::MarkSides::BlankHalf,
             end_share: crate::layout::line::EndMarkShare::default(),
-            gap_extra: Length::ZERO,
+            auto_space: crate::layout::line::AutoSpaceSpread::default(),
+            gap_extra: crate::layout::line::shift::GapExtra::default(),
             narrowing: None,
             drop: Length::ZERO,
             anchor_bottom: None,

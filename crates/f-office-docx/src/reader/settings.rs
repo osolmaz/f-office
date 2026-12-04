@@ -37,8 +37,8 @@ use crate::quirks::{
     CommentBuffer, ContinuousSectionEnd, FieldBuffer, FourComponentInks, HeaderFieldResults,
     InlineVmlSize, InsertionRevision, LargeGapBorders, LinkedStyles, ListLevelReading, Markup,
     NumberForms, OwnSeparatorSpacing, PageWithoutSection, ParagraphStyleReference, PictureAspect,
-    PictureTurns, Quirks, RepeatedNoteId, SavedDateWithoutPicture, TemplateFonts, TocLinkStyle,
-    VmlPictureRoom, VmlPreviewRoom, VmlTextPath,
+    PicturePageBorders, PictureTurns, Quirks, RepeatedNoteId, SavedDateWithoutPicture,
+    TemplateFonts, TocLinkStyle, VmlPictureRoom, VmlPreviewRoom, VmlTextPath,
 };
 use crate::reader::PartReader;
 use crate::styles::{Styles, TemplateStyles, Theme};
@@ -1413,6 +1413,7 @@ fn scale_steps() -> Option<NonZeroU16> {
 pub(crate) struct BorderStyles {
     large_gaps: LargeGapBorders,
     art: ArtPageBorders,
+    pieces: PicturePageBorders,
 }
 
 impl BorderStyles {
@@ -1421,6 +1422,7 @@ impl BorderStyles {
         Self {
             large_gaps: quirks.large_gap_borders,
             art: quirks.art_page_borders,
+            pieces: quirks.picture_page_borders,
         }
     }
 
@@ -1431,6 +1433,7 @@ impl BorderStyles {
         Self {
             large_gaps,
             art: ArtPageBorders::NotDrawn,
+            pieces: PicturePageBorders::OneLine,
         }
     }
 
@@ -1444,6 +1447,19 @@ impl BorderStyles {
             ArtPageBorders::NotDrawn => false,
             // quirk: ArtPageBorders::Pictures (src/quirks.rs)
             ArtPageBorders::Pictures => true,
+        }
+    }
+
+    /// Whether the target draws a page border's side of `wave`, `doubleWave` or `dashDotStroked`
+    /// as its pieces (`PicturePageBorders::Pieces`), so that the reader keeps the side's style,
+    /// size, space and color; under `OneLine` the side is one line of its width, with a warning
+    /// that its style is not supported.
+    pub(crate) const fn draws_pieces(self) -> bool {
+        match self.pieces {
+            // quirk: PicturePageBorders::OneLine (src/quirks.rs)
+            PicturePageBorders::OneLine => false,
+            // quirk: PicturePageBorders::Pieces (src/quirks.rs)
+            PicturePageBorders::Pieces => true,
         }
     }
 

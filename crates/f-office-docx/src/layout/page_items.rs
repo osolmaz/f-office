@@ -315,6 +315,25 @@ impl PageItems {
         Some(item)
     }
 
+    /// Clears all entries in `range` by replacing each with `Entry::Empty`, preserving the
+    /// indices of all surrounding entries.
+    pub(in crate::layout) fn clear_range(&mut self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        for entry in self.entries.get_mut(range.clone()).into_iter().flatten() {
+            let old = std::mem::replace(entry, Entry::Empty);
+            self.count -= old.items().len();
+        }
+        self.lines.stale();
+        self.column_pictures
+            .retain(|clip| clip.entries.end <= range.start || clip.entries.start >= range.end);
+        self.paragraph_band_marks
+            .retain(|(entries, _)| entries.end <= range.start || entries.start >= range.end);
+        self.paragraph_pictures
+            .retain(|clip| clip.entries.end <= range.start || clip.entries.start >= range.end);
+    }
+
     /// Moves the items of the entries at the places `range` down by `dy`, with the clip of each
     /// cell whose entries lie in `range`.
     pub(in crate::layout) fn move_down(&mut self, range: Range<usize>, dy: Length) {

@@ -24,13 +24,13 @@ use f_office_xml::{Document, NodeId};
 use crate::body::{Content, InlineDrawing, read_story};
 use crate::enumerations::style_place;
 use crate::floating::{
-    CenterGrid, Floating, InsetEdge, PageArea, Position, Relative, TextFlow, TextPath, VmlShadow,
-    Wrap, WrapSides,
+    CenterGrid, Floating, InsetEdge, PageArea, Position, Relative, Room, TextAnchor, TextFlow,
+    TextPath, VmlShadow, Wrap, WrapSides,
 };
 use crate::ns::{self, O, R, V, W, W10};
 use crate::params::{
-    VML_ARC_SIZE, VML_ROOM_PIXELS_PER_INCH, VML_SHADOW_COLOR, VML_SHADOW_OFFSET, VML_STROKE_WEIGHT,
-    VML_TEXT_BOX_INSETS, VML_WRAP_DISTANCE,
+    VML_ARC_SIZE, VML_ROOM_PIXELS_PER_INCH, VML_ROUND_RECT_TYPE_ADJUST, VML_SHADOW_COLOR,
+    VML_SHADOW_OFFSET, VML_STROKE_WEIGHT, VML_TEXT_BOX_INSETS, VML_WRAP_DISTANCE,
 };
 use crate::picture::{Picture, VML_IMAGE, any_turn, embedded_image, scale_to_original, turn};
 use crate::props::Align;
@@ -317,21 +317,45 @@ const LAYOUT_FLOW: &Values<TextFlow> = &Values::new(&[
     own("vertical-ideographic", TextFlow::Turned),
 ]);
 
-/// Reads the text box of a shape (`v:textbox`): its insets and its content. A box whose text
-/// is turned ([`LAYOUT_FLOW`]), or whose shape is rotated (`rotated`), is laid out across the box
-/// upright, with one warning.
+/// Vertical text anchor of a VML text box (`v-text-anchor` on `<v:textbox>` or its shape).
+/// Word honors `top`, `middle`, and `bottom` and treats compound values (such as `middle-center`
+/// or `bottom-center`) as `top`.
+fn vml_text_anchor(tb_style: &Style, shape_style: &Style) -> TextAnchor {
+    let raw = tb_style
+        .get("v-text-anchor")
+        .or_else(|| shape_style.get("v-text-anchor"));
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("middle") => TextAnchor::Center,
+        Some("bottom") => TextAnchor::Bottom,
+        _ => TextAnchor::Top,
+    }
+}
+
+/// Reads the text box of a shape (`v:textbox`): its insets, vertical anchor, fit-to-text flag,
+/// and content. A box whose text is turned ([`LAYOUT_FLOW`]), or whose shape is rotated
+/// (`rotated`), is laid out across the box upright, with one warning.
 fn text_box(reader: &mut PartReader, shape: NodeId, floating: &mut Floating, rotated: bool) {
     let doc = reader.doc;
     if let Some(text_box) = doc.child(shape, V, "textbox") {
         floating.insets = insets(reader, text_box);
         floating.inset_edge = InsetEdge::Vml;
         floating.text_rect = text_rect(reader, shape);
+        floating.room = Room::TextBox;
+        let shape_style = Style::new(doc.attribute(shape, None, "style").unwrap_or(""));
+        let tb_style = Style::new(doc.attribute(text_box, None, "style").unwrap_or(""));
+        floating.anchor = vml_text_anchor(&tb_style, &shape_style);
+        if tb_style
+            .get("mso-fit-shape-to-text")
+            .and_then(|v| crate::on_off::vml_true_false(&v.trim().to_ascii_lowercase()))
+            == Some(true)
+        {
+            floating.fits_text = true;
+        }
         // Page numbers in a text box count like those around it.
         if let Some(content) = ns::text_box_content(doc, text_box) {
             floating.blocks = read_story(reader, content);
             // A turned text box is laid out across its box.
-            let style = Style::new(doc.attribute(text_box, None, "style").unwrap_or(""));
-            let flow = reader.style_keyword(text_box, &style, "layout-flow", LAYOUT_FLOW);
+            let flow = reader.style_keyword(text_box, &tb_style, "layout-flow", LAYOUT_FLOW);
             if flow == Some(TextFlow::Turned) || rotated {
                 reader.feature_not_supported(Feature::TurnedTextBox);
             }
@@ -339,14 +363,32 @@ fn text_box(reader: &mut PartReader, shape: NodeId, floating: &mut Floating, rot
     }
 }
 
-/// The text rectangle of a `v:shape` of a shape type (`type`, the `id` of a `v:shapetype` of
-/// the part): the first rectangle of the `textboxrect` of its path (`v:path`), the shape's own
-/// path before its type's, evaluated with the type's formulas (`v:formulas`, the shape's own
-/// before them) and adjust values (`adj`, each of the shape's in place of the type's), in the
-/// coordinates of `coordsize`. `None` for a shape without a type or a rectangle, and for a
-/// rectangle that does not evaluate, with the warning that the shape's geometry is not drawn.
+/// The text rectangle of a VML shape: for `v:roundrect`, `v:oval`, and built-in types
+/// `_x0000_t2` / `_x0000_t3` without an explicit `v:path textboxrect`, their built-in inscribed
+/// rectangle; for a `v:shape` of a shape type (`type`, the `id` of a `v:shapetype` of the part),
+/// the first rectangle of the `textboxrect` of its path (`v:path`), the shape's own path before
+/// its type's, evaluated with the type's formulas (`v:formulas`, the shape's own before them) and
+/// adjust values (`adj`, each of the shape's in place of the type's), in the coordinates of
+/// `coordsize`. `None` for a shape without a type or a rectangle, and for a rectangle that does
+/// not evaluate, with the warning that the shape's geometry is not drawn.
 fn text_rect(reader: &mut PartReader, shape: NodeId) -> Option<TextRect> {
     let doc = reader.doc;
+    if doc.is(shape, V, "roundrect") {
+        let arc = doc
+            .attribute(shape, None, "arcsize")
+            .and_then(css::fraction)
+            .unwrap_or(VML_ARC_SIZE);
+        let radius = div_round_i128(
+            i128::from(arc) * i128::from(COORDINATES),
+            i128::from(DRAWING_WHOLE),
+        );
+        return Some(roundrect_text_rect(
+            i64::try_from(radius.clamp(0, i128::from(COORDINATES / 2))).unwrap_or(0),
+        ));
+    }
+    if doc.is(shape, V, "oval") {
+        return Some(oval_text_rect());
+    }
     if !doc.is(shape, V, "shape") {
         return None;
     }
@@ -354,13 +396,74 @@ fn text_rect(reader: &mut PartReader, shape: NodeId) -> Option<TextRect> {
         .attribute(shape, None, "type")?
         .trim()
         .trim_start_matches('#');
-    let kind = reader.shape_type(id)?;
-    let rect = path_attribute(doc, [shape, kind], "textboxrect")?;
-    let evaluated = evaluate_text_rect(doc, shape, kind, rect);
-    if evaluated.is_none() {
-        reader.feature_not_supported(Feature::VmlGeometry);
+    let kind = reader.shape_type(id);
+    if let Some(kind) = kind
+        && let Some(rect) = path_attribute(doc, [shape, kind], "textboxrect")
+    {
+        let evaluated = evaluate_text_rect(doc, shape, kind, rect);
+        if evaluated.is_none() {
+            reader.feature_not_supported(Feature::VmlGeometry);
+        }
+        return evaluated;
     }
-    evaluated
+    match id {
+        "_x0000_t2" => {
+            let adj = first_adjust_value(doc, shape, kind).unwrap_or(VML_ROUND_RECT_TYPE_ADJUST);
+            Some(roundrect_text_rect(adj.clamp(0, COORDINATES / 2)))
+        }
+        "_x0000_t3" => Some(oval_text_rect()),
+        _ => None,
+    }
+}
+
+/// Inscribed corner inset `radius * (1 - cos(45°))` in VML coordinate units (`0..=COORDINATES`).
+fn inscribed_corner_inset(radius: i64) -> i64 {
+    let eighth_turn = i128::from(QUARTER_TURN / 2) * fixed::ONE;
+    let [_, cos45] = fixed::sin_cos(eighth_turn);
+    let projected = fixed::product(i128::from(radius), cos45);
+    radius - i64::try_from(projected).unwrap_or(0)
+}
+
+/// Built-in inscribed text rectangle of a VML rounded rectangle (`v:roundrect` or `_x0000_t2`)
+/// for corner `radius` in `0..=COORDINATES / 2`, stretched symmetrically with `limo` at center.
+fn roundrect_text_rect(radius: i64) -> TextRect {
+    let inset = inscribed_corner_inset(radius);
+    let half = COORDINATES / 2;
+    TextRect {
+        edges: Edges {
+            left: inset,
+            top: inset,
+            right: COORDINATES - inset,
+            bottom: COORDINATES - inset,
+        },
+        size: (COORDINATES, COORDINATES),
+        limo: Some((half, half)),
+    }
+}
+
+/// Built-in inscribed text rectangle of a VML oval (`v:oval` or `_x0000_t3`).
+fn oval_text_rect() -> TextRect {
+    let inset = inscribed_corner_inset(COORDINATES / 2);
+    TextRect {
+        edges: Edges {
+            left: inset,
+            top: inset,
+            right: COORDINATES - inset,
+            bottom: COORDINATES - inset,
+        },
+        size: (COORDINATES, COORDINATES),
+        limo: None,
+    }
+}
+
+/// The first explicit adjust value on `shape`, falling back to its `v:shapetype` `kind`.
+fn first_adjust_value(doc: &Document, shape: NodeId, kind: Option<NodeId>) -> Option<i64> {
+    let from = |node: NodeId| {
+        doc.attribute(node, None, "adj")
+            .and_then(shape_type::numbers)
+            .and_then(|values| values.first().copied().flatten())
+    };
+    from(shape).or_else(|| kind.and_then(from))
 }
 
 /// An attribute of the path (`v:path`) of the first of `nodes` whose path has it.
@@ -414,17 +517,24 @@ fn equations(doc: &Document, nodes: [NodeId; 2]) -> Vec<&str> {
         })
 }
 
+/// The coordinate space `(width, height)` of a VML shape (`coordsize`), defaulting an omitted
+/// attribute or a zero axis to [`COORDINATES`] (`21600`), matching Word for Windows.
+fn shape_coord_size(doc: &Document, nodes: [NodeId; 2]) -> Option<(i64, i64)> {
+    let (cw, ch) = nodes
+        .into_iter()
+        .find_map(|node| doc.attribute(node, None, "coordsize"))
+        .map_or(Some((COORDINATES, COORDINATES)), pair)?;
+    Some((
+        if cw == 0 { COORDINATES } else { cw },
+        if ch == 0 { COORDINATES } else { ch },
+    ))
+}
+
 /// The text rectangle `rect` of the shape `shape` of the type `kind`, or `None` when a value
 /// does not read or a formula does not evaluate ([`text_rect`]).
 fn evaluate_text_rect(doc: &Document, shape: NodeId, kind: NodeId, rect: &str) -> Option<TextRect> {
     let adjust = adjust_values(doc, shape, kind)?;
-    let size = match [shape, kind]
-        .into_iter()
-        .find_map(|node| doc.attribute(node, None, "coordsize"))
-    {
-        None => (shape_type::COORDINATES, shape_type::COORDINATES),
-        Some(text) => pair(text)?,
-    };
+    let size = shape_coord_size(doc, [shape, kind])?;
     let values = shape_type::formulas(&equations(doc, [shape, kind]), &adjust, size)?;
     let preset = doc
         .attribute(kind, Some(O), "spt")
@@ -620,16 +730,28 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
     apply_floating_rotation(reader, &mut floating, rotation, css_flip, css_flip);
     floating.wrap = wrap(reader, shape, style);
     text_box(reader, shape, &mut floating, rotation != 0);
-    if floating.look.is_some() && floating.text_path.is_none() && !doc.is(shape, V, "line") {
-        let kind = doc
+    apply_floating_effects(reader, shape, &mut floating);
+    Some(floating)
+}
+
+/// Computes stroked `topAndBottom` wrap padding, drop shadow, and alignment effect extents for
+/// a floating VML shape.
+fn apply_floating_effects(reader: &mut PartReader, shape: NodeId, floating: &mut Floating) {
+    let stroke = floating
+        .look
+        .as_ref()
+        .and_then(|look| look.line(&ShapeTheme::default()))
+        .map_or(Length::ZERO, |(_, _, width)| width);
+    if matches!(floating.wrap, Some(Wrap::TopAndBottom { .. })) {
+        floating.vml_wrap_pad =
+            vml_stroke_wrap_vertical(floating.v.offset, floating.height, stroke);
+    }
+    if floating.look.is_some() && floating.text_path.is_none() && !reader.doc.is(shape, V, "line") {
+        let kind = reader
+            .doc
             .attribute(shape, None, "type")
             .and_then(|id| reader.shape_type(id.trim().trim_start_matches('#')));
         let shadow = vml_shadow(reader, shape, kind);
-        let stroke = floating
-            .look
-            .as_ref()
-            .and_then(|look| look.line(&ShapeTheme::default()))
-            .map_or(Length::ZERO, |(_, _, width)| width);
         floating.vml_shadow = shadow;
         floating.effect = vml_floating_effect(
             (floating.width, floating.height),
@@ -637,7 +759,6 @@ fn read_floating(reader: &mut PartReader, shape: NodeId, style: &Style) -> Optio
             shadow.map(|s| s.offset),
         );
     }
-    Some(floating)
 }
 
 /// Applies bounding box and geometry overrides for `v:line`, `v:polyline`, `v:curve`, or CSS flip
@@ -1404,11 +1525,22 @@ pub(super) fn look_with_geometry(
             .unwrap_or(Rgb::BLACK);
         let width = stroke_attribute("weight")
             .or_else(|| attribute("strokeweight"))
-            .and_then(css::length)
+            .and_then(vml_stroke_weight)
             .unwrap_or(VML_STROKE_WEIGHT);
         (color, width)
     });
     ShapeLook::plain(geometry, fill, line)
+}
+
+/// Parses a VML `v:stroke weight` or `v:shape strokeweight` value. Explicit units (`pt`, `px`,
+/// `in`, `cm`, `mm`, `pc`, `emu`) follow [`css::length`], while a bare number without a unit is
+/// measured in EMUs (`12_700` per point).
+fn vml_stroke_weight(text: &str) -> Option<Length> {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() && !trimmed.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return css::length(&format!("{trimmed}emu"));
+    }
+    css::length(trimmed)
 }
 
 /// Reads an active single drop shadow (`v:shadow`, ECMA-376 Part 4, 14.1.2.18) on `shape` (or
@@ -1509,6 +1641,23 @@ fn vml_floating_effect(
     }
 }
 
+/// Computes the vertical `(above, below)` wrap padding added by a stroked floating VML shape's
+/// 96-DPI pixel bounding rectangle (`[floor((offset - stroke / 2) / px),
+/// floor((offset + height + stroke / 2) / px) + 1]`).
+fn vml_stroke_wrap_vertical(offset: Length, height: Length, stroke: Length) -> (Length, Length) {
+    if stroke <= Length::ZERO {
+        return (Length::ZERO, Length::ZERO);
+    }
+    let pixel = Length::UNITS_PER_INCH / VML_ROOM_PIXELS_PER_INCH;
+    let half = stroke.div_toward_zero(2);
+    let top = (offset - half).down_to_whole(pixel);
+    let bottom = (offset + height + half).down_to_whole(pixel) + Length::from_units(pixel);
+    (
+        (offset - top).max(Length::ZERO),
+        (bottom - (offset + height)).max(Length::ZERO),
+    )
+}
+
 /// The explicit path string of `shape` (`@path` or `<v:path v="..."/>`), if present.
 fn vml_path_string(doc: &Document, shape: NodeId) -> Option<&str> {
     doc.attribute(shape, None, "path").or_else(|| {
@@ -1532,10 +1681,7 @@ fn custom_path_geometry(
         .into_iter()
         .find_map(|node| doc.attribute(node, None, "coordorigin"))
         .map_or(Some((0, 0)), pair)?;
-    let (cw, ch) = nodes
-        .into_iter()
-        .find_map(|node| doc.attribute(node, None, "coordsize"))
-        .map_or(Some((COORDINATES, COORDINATES)), pair)?;
+    let (cw, ch) = shape_coord_size(doc, nodes)?;
     let (values, adjust) = evaluate_shape_formulas(doc, shape, kind, (cw, ch))?;
     let parsed = vml_path::parse_with(text, origin, &values, &adjust)?;
     let limo = path_attribute(doc, nodes, "limo").and_then(pair);

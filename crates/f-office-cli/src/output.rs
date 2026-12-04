@@ -4,13 +4,13 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::io::Write;
-use std::ops::RangeInclusive;
 use std::path::Path;
 
 use clap::ValueEnum;
+use serde::Serialize;
 use serde_json::json;
 
-use crate::failure::Failure;
+use crate::failure::{ErrorKind, Failure};
 
 /// How `foffice` writes its output (**Agent mode** for [`Format::Agent`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -59,6 +59,21 @@ impl<'w> Out<'w> {
         self.data(value);
     }
 
+    /// Writes the command reply `reply` as one JSON value to stdout, with its keys in the order of
+    /// their names. A reply that does not serialize, which no command reply does, gives an error
+    /// line on stderr in place of the value.
+    pub(crate) fn reply(&mut self, reply: &impl Serialize) {
+        match serde_json::to_value(reply) {
+            Ok(value) => self.data(value),
+            Err(error) => {
+                let _ = writeln!(
+                    self.stderr,
+                    "error: the reply cannot be written as JSON: {error}: report this fault of foffice"
+                );
+            }
+        }
+    }
+
     /// Writes the next command, a hint for a person or an agent, to stderr in human and agent
     /// output.
     pub(crate) fn next(&mut self, command: impl Display) {
@@ -67,8 +82,79 @@ impl<'w> Out<'w> {
         }
     }
 
-    /// Writes a warning of `kind` that came `count` times to stderr, except in quiet output.
-    pub(crate) fn warning(&mut self, kind: &str, text: impl Display, count: u32) {
+    /// Writes the error `failure` to stderr, in every format.
+    pub(crate) fn error(&mut self, failure: &Failure) {
+        let kind = failure.kind.name();
+        if self.format == Format::Json {
+            let line =
+                json!({"error": kind, "code": failure.kind.code(), "message": failure.to_string()});
+            let _ = writeln!(self.stderr, "{line}");
+        } else {
+            let _ = writeln!(self.stderr, "error[{kind}]: {failure}");
+        }
+    }
+}
+
+/// Where the warnings of a command go as it makes them: stderr for the command line, the result
+/// of the call for the MCP server.
+pub(crate) trait Notes {
+    /// Takes a warning of `kind` that came `count` times.
+    fn warning(&mut self, kind: &str, text: &dyn Display, count: u32);
+
+    /// Takes each warning of `warnings`, each distinct warning once with its count.
+    fn warnings(&mut self, warnings: &f_office::Warnings) {
+        note_each(self, warnings.iter(), f_office::Warning::kind);
+    }
+
+    /// Takes each warning of the drawing `warnings`, each distinct warning once with its count.
+    fn drawing_warnings(&mut self, warnings: &f_office_raster::Warnings) {
+        note_each(self, warnings.iter(), f_office_raster::Warning::kind);
+    }
+
+    /// Takes the progress of a call that draws pages: `done` of `total` pages. The command line
+    /// shows none.
+    fn progress(&mut self, _done: usize, _total: usize) {}
+
+    /// Whether the front end cancelled the call. The command line never does.
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// Gives `notes` each warning of `warnings`, a distinct warning with its count, with the kind that
+/// `kind` names.
+fn note_each<'w, N, W>(
+    notes: &mut N,
+    warnings: impl Iterator<Item = (&'w W, u32)>,
+    kind: fn(&W) -> &'static str,
+) where
+    N: Notes + ?Sized,
+    W: Display + 'w,
+{
+    for (warning, count) in warnings {
+        notes.warning(kind(warning), warning, count);
+    }
+}
+
+/// Ends a call that its front end cancelled, before its next page or its next file.
+///
+/// # Errors
+///
+/// A failure that says that the call was cancelled. The MCP server sends nothing for a cancelled
+/// call, so no client reads it.
+pub(crate) fn stop_if_cancelled(notes: &dyn Notes) -> Result<(), Failure> {
+    if notes.cancelled() {
+        return Err(Failure::new(
+            ErrorKind::Usage,
+            "the client cancelled the call",
+        ));
+    }
+    Ok(())
+}
+
+impl Notes for Out<'_> {
+    /// Writes the warning to stderr, except in quiet output.
+    fn warning(&mut self, kind: &str, text: &dyn Display, count: u32) {
         match self.format {
             Format::Quiet => {}
             Format::Json => {
@@ -83,25 +169,6 @@ impl<'w> Out<'w> {
                 };
                 let _ = writeln!(self.stderr, "warning[{kind}]: {text}{times}");
             }
-        }
-    }
-
-    /// Writes each warning of `warnings`, each distinct warning once with its count.
-    pub(crate) fn warnings(&mut self, warnings: &f_office::Warnings) {
-        for (warning, count) in warnings.iter() {
-            self.warning(warning.kind(), warning, count);
-        }
-    }
-
-    /// Writes the error `failure` to stderr, in every format.
-    pub(crate) fn error(&mut self, failure: &Failure) {
-        let kind = failure.kind.name();
-        if self.format == Format::Json {
-            let line =
-                json!({"error": kind, "code": failure.kind.code(), "message": failure.message});
-            let _ = writeln!(self.stderr, "{line}");
-        } else {
-            let _ = writeln!(self.stderr, "error[{kind}]: {failure}");
         }
     }
 }
@@ -123,20 +190,6 @@ pub(crate) fn escaped(text: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
-}
-
-/// The pages of `indices`, which count from 0, as the output writes them, from 1: `3` or
-/// `2-4`, and empty for none.
-pub(crate) fn pages_text(indices: Option<&RangeInclusive<usize>>) -> String {
-    match indices {
-        None => String::new(),
-        Some(span) if span.start() == span.end() => format!("{}", span.start().saturating_add(1)),
-        Some(span) => format!(
-            "{}-{}",
-            span.start().saturating_add(1),
-            span.end().saturating_add(1)
-        ),
-    }
 }
 
 /// `path` as a word of a shell command: as it is when it holds only letters, digits and

@@ -583,6 +583,36 @@ fn keeps_uncut_items_in_paint_order_inside_a_clipped_text_box() {
 }
 
 #[test]
+fn omits_clipped_text_when_text_box_clip_is_empty() {
+    use crate::quirks::TextBoxClip;
+    // Box height 6 pt with default 3.6 pt top and bottom insets + 1 pt outline has a negative
+    // clip height (6 - 7.2 - 1 = -2.2 pt).
+    let xml = AnchoredBox {
+        height: 6,
+        letters: "ABC",
+        ..AnchoredBox::PLAIN
+    }
+    .xml("t");
+    let cut_target = testing::on_base_with(|p| p.with_variant(TextBoxClip::InsideOutline));
+    let cut_pass = testing::pass_with(&xml, ("", None), None, Numbering::default(), cut_target);
+    assert_eq!(page_groups(&cut_pass.list), []);
+    assert_eq!(letters_of(cut_pass.list.pages()[0].items()), "");
+    assert_eq!(paths_of(cut_pass.list.pages()[0].items()).len(), 1);
+
+    // TextBoxClip::Overflow still draws the text and records the text box line.
+    let overflow_target = testing::on_base_with(|p| p.with_variant(TextBoxClip::Overflow));
+    let overflow_pass = testing::pass_with(
+        &xml,
+        ("", None),
+        None,
+        Numbering::default(),
+        overflow_target,
+    );
+    assert_eq!(letters_of(overflow_pass.list.pages()[0].items()), "ABC");
+    assert_eq!(cut_pass.lines.len() + 3, overflow_pass.lines.len());
+}
+
+#[test]
 fn leaves_out_the_lines_and_cells_outside_the_page_on_targets_that_leave_them_out() {
     // A text box at (x, y) pt from the page's corner, 72 pt wide and `height` pt high, with no
     // insets but `inset` pt at the bottom, with the blocks `lines`, or one paragraph for each
@@ -804,10 +834,21 @@ fn lay_out_numbered_styled(
     level: &str,
     label_run: &str,
     settings: &Settings,
+    styled: (&str, ListLevelReading),
+) -> DisplayList {
+    lay_out_labeled(body, ("%1.", level, label_run), settings, styled)
+}
+
+/// Lays out paragraphs as `lay_out_numbered_styled` does, with the level text `text` in place
+/// of "%1.".
+fn lay_out_labeled(
+    body: &str,
+    (text, level, label_run): (&str, &str, &str),
+    settings: &Settings,
     (styles, reading): (&str, ListLevelReading),
 ) -> DisplayList {
     let numbering = parse(&format!(
-        r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>{level}<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr><w:rPr>{label_run}</w:rPr></w:lvl></w:abstractNum><w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+        r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="{text}"/>{level}<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr><w:rPr>{label_run}</w:rPr></w:lvl></w:abstractNum><w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
     ));
     let body_doc = parse(&format!(r#"<w:body xmlns:w="{W}">{body}</w:body>"#));
     let body = Body::read(
@@ -976,6 +1017,76 @@ fn the_empty_paragraph_that_ends_a_section_has_no_line_number_and_no_count() {
     assert_eq!((count(&body, '2'), count(&body, '3')), (1, 1));
 }
 
+#[test]
+fn empty_section_end_numbers_when_alone() {
+    let p = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let end = |attrs: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:sectPr>{attrs}<w:lnNumType w:countBy="1" w:restart="continuous"/></w:sectPr></w:pPr></w:p>"#
+        )
+    };
+    let last = r#"<w:sectPr><w:lnNumType w:countBy="1" w:restart="continuous"/></w:sectPr>"#;
+    let count = |body: &str, mode: Option<u32>, digit: char| {
+        find_all(&lay_out(body, NORMAL, mode), digit).len()
+    };
+
+    // Sole empty paragraph of a section counts and draws line 1 in every compatibility mode.
+    let alone_body = format!("{}{}{last}", end(""), p("B"));
+    let cont_alone = format!(
+        "{}<w:p><w:pPr><w:sectPr/></w:pPr></w:p>{}{}{last}",
+        p("A"),
+        end(r#"<w:type w:val="continuous"/>"#),
+        p("B")
+    );
+    for mode in [Some(12), Some(14), Some(15)] {
+        assert_eq!(
+            (count(&alone_body, mode, '1'), count(&alone_body, mode, '2')),
+            (1, 1)
+        );
+        assert_eq!(
+            (count(&cont_alone, mode, '1'), count(&cont_alone, mode, '2')),
+            (1, 1)
+        );
+    }
+}
+
+#[test]
+fn empty_section_end_numbers_after_table_only_in_mode_15() {
+    let p = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let tbl = "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>";
+    let end = r#"<w:p><w:pPr><w:sectPr><w:lnNumType w:countBy="1" w:restart="continuous"/></w:sectPr></w:pPr></w:p>"#;
+    let last = r#"<w:sectPr><w:lnNumType w:countBy="1" w:restart="continuous"/></w:sectPr>"#;
+    let count = |body: &str, mode: Option<u32>, digit: char| {
+        find_all(&lay_out(body, NORMAL, mode), digit).len()
+    };
+
+    // After a table, mode 15 numbers the empty section end while modes 12 and 14 do not.
+    let after_tbl = format!("{tbl}{end}{}{last}", p("B"));
+    assert_eq!(
+        (
+            count(&after_tbl, Some(15), '1'),
+            count(&after_tbl, Some(15), '2')
+        ),
+        (1, 1)
+    );
+    for mode in [Some(12), Some(14)] {
+        assert_eq!(
+            (count(&after_tbl, mode, '1'), count(&after_tbl, mode, '2')),
+            (1, 0)
+        );
+    }
+
+    // Preceded by a paragraph then a table: mode 15 draws 1, 2 (section end), 3 (B).
+    let p_then_tbl = format!("{}{tbl}{end}{}{last}", p("A"), p("B"));
+    assert_eq!(
+        (
+            count(&p_then_tbl, Some(15), '2'),
+            count(&p_then_tbl, Some(15), '3')
+        ),
+        (1, 1)
+    );
+}
+
 /// The step from "L" to "N", in dots, on the base with the variant `ends` of the quirk
 /// `ContinuousSectionEnd`, with `before` and the paragraph "L" before the empty paragraph that
 /// ends a section of one column before a continuous section, or with no paragraph between "L"
@@ -1109,6 +1220,52 @@ fn balances_the_last_page_of_columns_that_start_on_an_earlier_page_where_the_tar
     assert!(h.1 > g.1);
     assert_eq!(g, plain_g);
     assert!(n < plain_n);
+}
+
+#[test]
+fn balances_a_paragraph_that_moves_whole_onto_the_last_page_and_respects_keep_lines() {
+    use crate::quirks::LastPageBalance::LastPage;
+    let page = r#"<w:pgSz w:w="12240" w:h="8880"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+    let columns = format!(r#"<w:sectPr>{page}<w:cols w:num="2" w:space="720"/></w:sectPr>"#);
+    let fill = |ch: char| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="2000" w:lineRule="exact"/></w:pPr><w:r><w:t>{ch}</w:t></w:r></w:p>"#
+        )
+    };
+    let end_p = format!("<w:p><w:pPr>{columns}</w:pPr></w:p>");
+    let after = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>N</w:t></w:r></w:p><w:sectPr><w:type w:val="continuous"/>{page}</w:sectPr>"#
+    );
+    let run = |extra_ppr: &str| {
+        // 5 lines of 100 pt fill col 1 (3) and 2/3 of col 2, leaving 100 pt (room for 1 line).
+        // A 4-line paragraph (60 pt each) moves whole to page 2 via orphan control.
+        let five: String = "ABCDE".chars().map(fill).collect();
+        let para = format!(
+            r#"<w:p><w:pPr>{extra_ppr}<w:spacing w:before="0" w:after="0" w:line="1200" w:lineRule="exact"/></w:pPr><w:r><w:t>P</w:t><w:br/><w:t>Q</w:t><w:br/><w:t>R</w:t><w:br/><w:t>S</w:t></w:r></w:p>"#
+        );
+        let body = format!("{five}{para}{end_p}{after}");
+        let target = testing::on_base_with(|p| p.with_variant(LastPage));
+        testing::pass_with(
+            &body,
+            (NORMAL, Some(14)),
+            None,
+            Numbering::default(),
+            target,
+        )
+        .list
+    };
+    // Without keepLines: P and Q stand in page 2 col 1, R and S balance into page 2 col 2.
+    let balanced = run("");
+    assert_eq!(
+        ['P', 'Q', 'R', 'S'].map(|c| find(&balanced, c).0),
+        [1, 1, 1, 1]
+    );
+    assert!(find(&balanced, 'R').1 > find(&balanced, 'P').1);
+    assert_eq!(find(&balanced, 'R').2, find(&balanced, 'P').2);
+    // With keepLines: all four lines stay together in page 2 col 1.
+    let kept = run("<w:keepLines/>");
+    assert_eq!(['P', 'Q', 'R', 'S'].map(|c| find(&kept, c).0), [1, 1, 1, 1]);
+    assert_eq!(find(&kept, 'R').1, find(&kept, 'P').1);
 }
 
 /// Columns that fill the page, of exact lines of 100 pt: three fill the first column, or two
@@ -2020,6 +2177,35 @@ fn a_list_label_sizes_the_ascent_of_its_line_but_not_its_descent() {
 }
 
 #[test]
+fn a_list_label_of_spaces_sizes_its_line_as_a_label_of_ink_does() {
+    // A 20 pt label of one space or three spaces raises the line of a 10 pt "X" as the
+    // label "1." does, and so does the line of such a label alone, before a 10 pt "Y".
+    let empty =
+        r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr></w:p>"#;
+    let places = |text: &str| {
+        let lay_out = |body: &str| {
+            lay_out_labeled(
+                body,
+                (text, "", r#"<w:sz w:val="40"/>"#),
+                &Settings::default(),
+                ("", ListLevelReading::AsWritten),
+            )
+        };
+        let item = lay_out(&format!("{NUMBERED_X}{}", p("Y")));
+        let alone = lay_out(&format!("{}{empty}{}", p("A"), p("Y")));
+        (
+            find(&item, 'X').2,
+            find(&alone, 'Y').2 - find(&alone, 'A').2,
+        )
+    };
+    let ink = places("%1.");
+    assert_eq!(places(" "), ink);
+    assert_eq!(places("   "), ink);
+    // Without a label, the text's own 10 pt line sizes the line.
+    assert!(places("").0 < ink.0, "{:?} {ink:?}", places(""));
+}
+
+#[test]
 fn an_empty_list_item_takes_its_ascent_from_the_taller_of_its_label_and_mark() {
     // A 20 pt paragraph mark with a 10 pt list label on an empty list item rises by the 20 pt
     // mark's ascent (16 pt) rather than the smaller 10 pt label's ascent (8 pt), so its baseline
@@ -2439,6 +2625,16 @@ fn an_empty_paragraph_after_a_hidden_mark_joins_the_paragraph_before_it() {
     // Without the hidden mark, the paragraph of a space keeps its own line.
     let visible = hidden.replace("<w:vanish/>", "");
     assert!(b(&[&visible, blank, &p("B")].concat()).2 > b(&[shown, &p("B")].concat()).2);
+
+    // Intermediate empty or hidden-only paragraphs whose marks are hidden do not break the join.
+    let mid_empty = r#"<w:p><w:pPr><w:spacing w:before="240" w:after="480"/><w:rPr><w:vanish/></w:rPr></w:pPr></w:p>"#;
+    let mid_hidden = r"<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr><w:r><w:rPr><w:vanish/></w:rPr><w:t>H</w:t></w:r></w:p>";
+    assert_eq!(
+        b(&[hidden, mid_empty, mid_hidden, blank, &p("B")].concat()),
+        b(&[shown, &p("B")].concat())
+    );
+    // When the lead's mark is visible, intermediate empty hidden paragraphs still do not cause a join.
+    assert!(b(&[&visible, mid_empty, blank, &p("B")].concat()).2 > b(&[shown, &p("B")].concat()).2);
 }
 
 #[test]
@@ -2733,6 +2929,37 @@ fn draws_a_list_label_without_pair_kerning() {
     let (kerned_label, kerned_body) = measure(r#"<w:kern w:val="2"/>"#);
     assert_eq!(kerned_label, plain_label);
     assert!(kerned_body < plain_body, "{kerned_body} < {plain_body}");
+}
+
+#[test]
+fn empty_list_label_tab_requires_first_line_indent() {
+    use crate::ns::W;
+    let numbering = format!(
+        concat!(
+            r#"<w:numbering xmlns:w="{W}">"#,
+            r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val=""/><w:suff w:val="tab"/></w:lvl></w:abstractNum>"#,
+            r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val=""/><w:suff w:val="tab"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum>"#,
+            r#"<w:abstractNum w:abstractNumId="2"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val=""/><w:suff w:val="tab"/><w:pPr><w:ind w:left="720"/></w:pPr></w:lvl></w:abstractNum>"#,
+            r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#,
+            r#"<w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>"#,
+            r#"<w:num w:numId="3"><w:abstractNumId w:val="2"/></w:num>"#,
+            r#"</w:numbering>"#
+        ),
+        W = W,
+    );
+    let body = concat!(
+        r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr></w:pPr><w:r><w:t>C</w:t></w:r></w:p>"#,
+    );
+    let list = testing::lay_out_with_numbering(body, &numbering);
+    let ax = find(&list, 'A').1;
+    let bx = find(&list, 'B').1;
+    let cx = find(&list, 'C').1;
+    // A has left=0 hanging=0 (no tab jump); B (left=720 hanging=360) tabs to left=720;
+    // C (left=720 hanging=0) stays at left=720 without jumping another 36 pt.
+    assert_eq!(bx - ax, 720 * Length::UNITS_PER_TWIP);
+    assert_eq!(cx, bx);
 }
 
 #[test]
@@ -4547,6 +4774,29 @@ fn keeps_the_root_sign_in_a_font_without_the_radical_constants() {
 }
 
 #[test]
+fn empty_unhidden_radical_degree_reserves_placeholder_room_without_drawing_it() {
+    let x = math_run("x");
+    let hidden = format!(
+        r#"<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/><m:e>{x}</m:e></m:rad>"#
+    );
+    let empty = format!("<m:rad><m:deg/><m:e>{x}</m:e></m:rad>");
+    let hidden_list = equation_list(&hidden, &FakeMath);
+    let empty_list = equation_list(&empty, &FakeMath);
+    let (_, hidden_sign_x, _) = find(&hidden_list, '\u{221A}');
+    let (_, empty_sign_x, _) = find(&empty_list, '\u{221A}');
+    // FakeMath has kern_before = 0.5 pt, U+2B1A at 6 pt = 3 pt, kern_after = -3 pt -> +0.5 pt net.
+    assert_eq!(empty_sign_x, hidden_sign_x + points(1) / 2);
+    let drew_placeholder = empty_list.pages()[0].painted().into_iter().any(|item| {
+        matches!(
+            item,
+            f_office_paint::Painted::Glyphs(run)
+                if run.glyphs.iter().any(|g| run.glyph_text(g) == Some("\u{2B1A}"))
+        )
+    });
+    assert!(!drew_placeholder, "phantom placeholder must not draw ink");
+}
+
+#[test]
 fn starts_scripts_by_the_corners_of_their_base_and_leaves_a_space_after_them() {
     use testing::{FakeScripts, MATH_X};
     let (x, two) = (math_run("x"), math_run("2"));
@@ -5498,6 +5748,51 @@ fn short_inline_object_alone_sits_at_line_bottom_without_descent() {
 }
 
 #[test]
+fn underlined_tall_inline_object_adds_descent_to_multiple_and_at_least_lines() {
+    use crate::quirks::UnderlinedObjectRoom;
+    let measure = |line_twips: i64, rule: &str, underlined: bool| {
+        let u = if underlined {
+            r#"<w:u w:val="single"/>"#
+        } else {
+            ""
+        };
+        let obj = inline_rect_run(72, 60).replace(
+            "<w:r>",
+            &format!(r#"<w:r><w:rPr><w:sz w:val="28"/>{u}</w:rPr>"#),
+        );
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{line_twips}" w:lineRule="{rule}"/><w:rPr><w:sz w:val="28"/>{u}</w:rPr></w:pPr>{obj}</w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>C</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"#
+        );
+        let pass = testing::pass_with(
+            &body,
+            ("", Some(15)),
+            None,
+            Numbering::default(),
+            testing::on_base_with(|p| p.with_variant(UnderlinedObjectRoom::FontDescent)),
+        );
+        testing::find(&pass.list, 'C').2
+    };
+    let single_u = measure(240, "auto", true);
+    let single_plain = measure(240, "auto", false);
+    let descent = single_u - single_plain;
+    assert!(descent > 0);
+    // Multiple spacing adds the unscaled descent on top of the multiple-spacing leading.
+    for mult in [288, 360, 480] {
+        let diff = measure(mult, "auto", true) - measure(mult, "auto", false);
+        assert!(
+            diff.abs_diff(descent) <= 1,
+            "mult={mult} diff={diff} descent={descent}"
+        );
+    }
+    // AtLeast below the tall object's height also reserves the underline's font descent.
+    let at_least_diff = measure(600, "atLeast", true) - measure(600, "atLeast", false);
+    assert!(
+        at_least_diff.abs_diff(descent) <= 1,
+        "at_least_diff={at_least_diff} descent={descent}"
+    );
+}
+
+#[test]
 fn at_least_line_spacing_keeps_below_text_drop_for_stacked_fractions() {
     let frac = r#"<w:r><w:t>x</w:t></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath>"#;
     let measure = |line_twips: i64, rule: &str| {
@@ -5819,4 +6114,118 @@ fn section_break_after_page_break_keeps_space_before_beyond_space_after() {
         assert_eq!(y_of(mode, &text_br_and_next), kept, "mode {mode}");
         assert_eq!(y_of(mode, &br_and_cont), kept, "mode {mode}");
     }
+}
+
+#[test]
+fn top_and_between_paragraph_borders_move_below_full_width_wraps() {
+    const EMU_PER_PT: i64 = 12_700;
+    let pt = |n: i64| Length::from_points(n).unwrap().units();
+    let bdr = r#"<w:pBdr><w:top w:val="single" w:sz="24" w:space="6" w:color="000000"/><w:bottom w:val="single" w:sz="24" w:space="6" w:color="000000"/></w:pBdr>"#;
+    let between = r#"<w:pBdr><w:top w:val="single" w:sz="24" w:space="6" w:color="000000"/><w:bottom w:val="single" w:sz="24" w:space="6" w:color="000000"/><w:between w:val="single" w:sz="24" w:space="6" w:color="000000"/></w:pBdr>"#;
+    let place = |mode: u32,
+                 wrap: &str,
+                 (width_pt, y_pt): (i64, i64),
+                 (p1_bdr, p2_bdr): (&str, &str),
+                 before: i64| {
+        let shape = AnchoredShape {
+            across: ("margin", 0),
+            down: ("margin", y_pt * EMU_PER_PT),
+            size: (width_pt * EMU_PER_PT, 30 * EMU_PER_PT),
+            wrap,
+            outline: None,
+            text: None,
+        };
+        let body = format!(
+            r#"<w:p><w:pPr>{p1_bdr}<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r>{}</w:r><w:r><w:t>A</w:t></w:r></w:p><w:p><w:pPr>{p2_bdr}<w:spacing w:before="{before}" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"#,
+            shape.drawing()
+        );
+        let pass = testing::pass_with(
+            &body,
+            ("", Some(mode)),
+            None,
+            Numbering::default(),
+            testing::on_base_with(|p| p.with_variant(crate::quirks::BetweenBorders::Drawn)),
+        );
+        let (_, x, y) = find(&pass.list, 'B');
+        (x, y * DOT)
+    };
+
+    for (mode, wrap) in [
+        (14, testing::SQUARE_WRAP),
+        (15, testing::SQUARE_WRAP),
+        (14, "<wp:wrapTopAndBottom/>"),
+        (15, "<wp:wrapTopAndBottom/>"),
+    ] {
+        let (_, plain_y) = place(mode, wrap, (468, 15), ("", ""), 0);
+        let (_, bordered_y) = place(mode, wrap, (468, 15), ("", bdr), 0);
+        let (_, spaced_y) = place(mode, wrap, (468, 15), ("", bdr), 200);
+        assert!(
+            (bordered_y - plain_y - pt(9)).abs() <= DOT,
+            "mode {mode} {wrap}: {}",
+            bordered_y - plain_y
+        );
+        assert!(
+            (spaced_y - bordered_y - pt(10)).abs() <= DOT,
+            "mode {mode} {wrap}: {}",
+            spaced_y - bordered_y
+        );
+    }
+
+    // Narrow wrapSquare keeps the bordered paragraph beside it rather than pushing it below.
+    let (wide_x, wide_y) = place(15, testing::SQUARE_WRAP, (468, 15), ("", bdr), 0);
+    let (narrow_x, narrow_y) = place(15, testing::SQUARE_WRAP, (150, 15), ("", bdr), 0);
+    assert!(narrow_x > wide_x + pt(140) && narrow_y < wide_y - pt(20));
+
+    // A w:between border drops its leading space when pushed below a full-width wrap, adding
+    // only width + space (9 pt) below the wrap bottom.
+    let (_, plain_y) = place(15, testing::SQUARE_WRAP, (468, 22), ("", ""), 0);
+    let (_, between_y) = place(15, testing::SQUARE_WRAP, (468, 22), (between, between), 0);
+    assert!(
+        (between_y - plain_y - pt(9)).abs() <= DOT,
+        "between delta: {}",
+        between_y - plain_y
+    );
+}
+
+#[test]
+fn auto_line_spacing_page_fit_includes_below_text_drop() {
+    let frac = r#"<w:r><w:t>X</w:t></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath>"#;
+    // Measure the fraction line's `single + drop` height in twips via `A`, `B` (plain), `X` (frac),
+    // and `C` (plain): `(C - B) - (B - A)` equals the fraction line's full height (`single + drop`).
+    let probe = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>B</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>{frac}</w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>C</w:t></w:r></w:p>{LETTER_ONE_INCH_SECT}"#
+    );
+    let probe_list = lay_out(&probe, NORMAL, Some(15));
+    let plain_h = find(&probe_list, 'B').2 - find(&probe_list, 'A').2;
+    let frac_h = (find(&probe_list, 'C').2 - find(&probe_list, 'B').2) - plain_h;
+    let frac_twips = (frac_h * DOT) / Length::UNITS_PER_TWIP;
+    // Under both single (240) and multiple (276, 1.15x) automatic spacing, the page-bottom fit
+    // threshold includes the fraction's below-text drop (`single + drop`) while allowing multiple
+    // spacing's extra leading above single spacing to extend into the bottom margin.
+    let page_of_x = |line_val: i64, rem_twips: i64| {
+        use std::fmt::Write;
+        let fill = 12_960 - rem_twips;
+        let mut body = String::new();
+        for _ in 0..(fill / 1000) {
+            body.push_str(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="1000" w:lineRule="exact"/></w:pPr><w:r><w:t>F</w:t></w:r></w:p>"#);
+        }
+        if fill % 1000 > 0 {
+            let _ = write!(
+                body,
+                r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{}" w:lineRule="exact"/></w:pPr><w:r><w:t>F</w:t></w:r></w:p>"#,
+                fill % 1000
+            );
+        }
+        let _ = write!(
+            body,
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{line_val}" w:lineRule="auto"/></w:pPr>{frac}</w:p>{LETTER_ONE_INCH_SECT}"#
+        );
+        find(&lay_out(&body, NORMAL, Some(15)), 'X').0
+    };
+    let just_below = frac_twips - 20;
+    let just_above = frac_twips + 10;
+    assert_eq!(page_of_x(240, just_below), 1);
+    assert_eq!(page_of_x(240, just_above), 0);
+    assert_eq!(page_of_x(276, just_below), 1);
+    assert_eq!(page_of_x(276, just_above), 0);
 }

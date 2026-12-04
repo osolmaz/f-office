@@ -51,13 +51,19 @@ impl SymbolFonts {
             .map(|(at, (_, widths))| (at, widths))
     }
 
+    /// The place among the fonts and the numbers of the symbol font whose family is `name`,
+    /// without matching PostScript names.
+    pub(crate) fn by_family(&self, name: &str) -> Option<(usize, &SymbolWidths)> {
+        SymbolFont::of(name).and_then(|font| self.get(font))
+    }
+
     /// The place among the fonts and the numbers of the symbol font that `name` names: by its
     /// family, such as Symbol, or by the PostScript name of the target's file of it, such as
     /// `SymbolMT`, as the font database finds a face by either name. The full name of each
     /// symbol font's file is its family.
     pub(crate) fn named(&self, name: &str) -> Option<(usize, &SymbolWidths)> {
-        if let Some(font) = SymbolFont::of(name) {
-            return self.get(font);
+        if let Some(found) = self.by_family(name) {
+            return Some(found);
         }
         let name = FamilyName::new(name);
         (self.0.iter().enumerate())
@@ -361,7 +367,7 @@ impl FontChoice<'_> {
         named: bool,
     ) -> Option<ChosenFace> {
         self.symbol_drawing?;
-        let (at, widths) = self.symbols.named(family)?;
+        let (at, widths) = self.symbols.by_family(family)?;
         let first = u32::try_from(self.db.len()).ok()?;
         let font = FontId::from_index(first.checked_add(u32::try_from(at).ok()?)?);
         let own = metrics_of(&widths.metrics);

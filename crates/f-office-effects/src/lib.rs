@@ -112,6 +112,44 @@ pub enum Scene {
     SurfaceReflection(SurfaceReflection),
     /// The columns of a 3-D column chart with the gridlines of its walls.
     Columns(ColumnChart),
+    /// A picture of one color whose pixels are each inked or clear, such as a piece of a page
+    /// border that Word draws as a small picture with a mask of one bit a pixel.
+    Stencil(Stencil),
+}
+
+/// A picture of one color whose pixels are each inked or clear.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stencil {
+    /// The color of every pixel: an inked pixel shows it, a clear one shows nothing.
+    pub color: [u8; 3],
+    /// Whether each pixel is inked, row by row from the top left: as many as the picture's
+    /// width times its height.
+    pub inked: Vec<bool>,
+}
+
+impl Stencil {
+    /// A stencil of `color` whose pixels, row by row from the top left, are inked where
+    /// `inked` holds `true`.
+    #[must_use]
+    pub const fn new(color: [u8; 3], inked: Vec<bool>) -> Self {
+        Self { color, inked }
+    }
+
+    /// The RGBA pixels of the stencil in a picture of `width` × `height` pixels: the color, opaque
+    /// where a pixel is inked and clear elsewhere.
+    fn pixels(&self, (width, height): (u32, u32)) -> Result<Vec<u8>, DrawError> {
+        let count = u64::from(width) * u64::from(height);
+        if usize::try_from(count).ok() != Some(self.inked.len()) {
+            return Err(DrawError::Unfit);
+        }
+        let [red, green, blue] = self.color;
+        Ok(self
+            .inked
+            .iter()
+            .flat_map(|&inked| [red, green, blue, if inked { 255 } else { 0 }])
+            .collect())
+    }
 }
 
 /// One colored vector layer of a [`SurfaceReflection`].
@@ -634,7 +672,8 @@ impl Picture {
             | Scene::Gradient(_)
             | Scene::Reflection(_)
             | Scene::SurfaceReflection(_)
-            | Scene::Columns(_) => None,
+            | Scene::Columns(_)
+            | Scene::Stencil(_) => None,
         }
     }
 
@@ -649,7 +688,8 @@ impl Picture {
             | Scene::Gradient(_)
             | Scene::Reflection(_)
             | Scene::SurfaceReflection(_)
-            | Scene::Columns(_) => None,
+            | Scene::Columns(_)
+            | Scene::Stencil(_) => None,
         }
     }
 
@@ -667,7 +707,8 @@ impl Picture {
             | Scene::SoftEdge(_)
             | Scene::Gradient(_)
             | Scene::Reflection(_)
-            | Scene::SurfaceReflection(_) => None,
+            | Scene::SurfaceReflection(_)
+            | Scene::Stencil(_) => None,
         }
     }
 }
@@ -752,6 +793,7 @@ where
             let triangles = columns::triangles((width, height), chart).ok_or(DrawError::Unfit)?;
             samples::draw((width, height), &triangles)
         }
+        Scene::Stencil(stencil) => stencil.pixels((width, height))?,
     };
     Ok(Rgba {
         width,
@@ -807,6 +849,7 @@ where
             let triangles = columns::triangles((width, height), chart).ok_or(DrawError::Unfit)?;
             samples::draw((width, height), &triangles)
         }
+        Scene::Stencil(stencil) => stencil.pixels((width, height))?,
     };
     Ok(Rgba {
         width,

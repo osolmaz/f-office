@@ -419,16 +419,53 @@ pub struct Numbering {
     counters: ListCounters,
 }
 
-/// The list counters: the counters of the lists and the list instances that have numbered a
-/// paragraph, in the new and the original text. They are what the layout changes in the
+/// The list counters: the counters of the lists and the list IDs that have started their
+/// levels again, in the new and the original text. They are what the layout changes in the
 /// numbering, so two numberings of one document with equal list counters number every
 /// paragraph alike.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListCounters {
     /// The counters of the new text and of the original text, by list definition.
-    levels: [HashMap<String, [Option<i64>; LEVELS]>; 2],
-    /// The list instances that have numbered a paragraph, in the new and the original text.
-    used: [std::collections::HashSet<NonZeroU32>; 2],
+    levels: [HashMap<String, [LevelCount; LEVELS]>; 2],
+    /// The list IDs that have started their levels again, in the new and the original text: an
+    /// instance that overrides a start does so once, and so does a list ID of the shared
+    /// built-in list.
+    started: [std::collections::HashSet<NonZeroU32>; 2],
+}
+
+/// One level's place in the count of its list definition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LevelCount {
+    /// The level's count: the number of its last paragraph, or the start that a deeper
+    /// paragraph gave it.
+    count: Option<i64>,
+    /// The start that the paragraph that last reset the level gave it.
+    reset: Option<i64>,
+    /// Whether a paragraph at the level has numbered it since its last reset. Until one has,
+    /// labels show the level's start rather than its count.
+    numbered: bool,
+}
+
+impl LevelCount {
+    /// A level that a paragraph reset, with the start `start` for its next paragraph.
+    const fn reset_to(start: Option<i64>) -> Self {
+        Self {
+            count: None,
+            reset: start,
+            numbered: false,
+        }
+    }
+}
+
+/// What a paragraph of a list starts again before it counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restart {
+    /// Nothing: a list ID without an override, or a level that its instance does not override.
+    Nothing,
+    /// The paragraph's own level, which takes the instance's override as its next number.
+    Level(i64),
+    /// Every level, for a list ID of the shared built-in list.
+    Every,
 }
 
 /// The text that a counter counts: the new text, without the paragraphs whose mark is deleted,
@@ -686,43 +723,70 @@ impl Numbering {
             .or_else(|| self.definitions.abstracts.get(abstract_id)?.get(&ilvl))
     }
 
-    /// The first number of a level: the list instance's `w:startOverride`, or else the level's
-    /// `w:start`.
+    /// The first number that a list gives a level: the list instance's `w:startOverride`, or
+    /// else the level's own start.
     fn start(&self, num_id: NonZeroU32, ilvl: usize) -> Option<i64> {
         let (_, instance) = self.list(num_id)?;
         instance
             .and_then(|i| i.starts.get(&ilvl))
             .copied()
-            .or_else(|| self.level(num_id, ilvl).map(|l| l.start))
+            .or_else(|| self.own_start(num_id, ilvl))
     }
 
-    /// The counters of a list: those of its definition, which its instances share. The first
-    /// paragraph of an instance that overrides a start starts the levels it overrides again.
+    /// A level's own first number: the abstract list level's `w:start`, ignoring any `w:start`
+    /// inside a `w:lvlOverride`'s `w:lvl`, and falling back to the resolved level only when
+    /// the abstract list does not define that level.
+    fn own_start(&self, num_id: NonZeroU32, ilvl: usize) -> Option<i64> {
+        let (abstract_id, _) = self.list(num_id)?;
+        let used = self.used_level(num_id, ilvl)?;
+        self.definitions
+            .abstracts
+            .get(abstract_id)
+            .and_then(|levels| levels.get(&used))
+            .or_else(|| self.own_level(num_id, used))
+            .map(|l| l.start)
+    }
+
+    /// The counters of a list: those of its definition, which its instances share, after a
+    /// paragraph at `ilvl` started what it starts again. An instance that overrides a start
+    /// starts once, at its first paragraph at a level that it overrides, and that level takes
+    /// the override; the first paragraph of a list ID of the shared built-in list starts every
+    /// level again.
     fn counters_of(
         &mut self,
         text: Text,
         num_id: NonZeroU32,
-    ) -> Option<&mut [Option<i64>; LEVELS]> {
+        ilvl: usize,
+    ) -> Option<&mut [LevelCount; LEVELS]> {
         let index = text as usize;
-        let first = self.counters.used.get_mut(index)?.insert(num_id);
-        let (key, restarts) = self.counter_key(num_id, first)?;
+        let (key, restart) = self.counter_key(num_id, ilvl)?;
+        let started = self.counters.started.get_mut(index)?;
+        let restart = if restart == Restart::Nothing || !started.insert(num_id) {
+            Restart::Nothing
+        } else {
+            restart
+        };
         let counters = self
             .counters
             .levels
             .get_mut(index)?
             .entry(key)
-            .or_insert([None; LEVELS]);
-        for (index, slot) in counters.iter_mut().enumerate() {
-            if restarts.contains(&index) {
-                *slot = None;
+            .or_insert([LevelCount::default(); LEVELS]);
+        match restart {
+            Restart::Nothing => {}
+            Restart::Level(start) => {
+                if let Some(slot) = counters.get_mut(ilvl) {
+                    *slot = LevelCount::reset_to(Some(start));
+                }
             }
+            Restart::Every => *counters = [LevelCount::default(); LEVELS],
         }
         Some(counters)
     }
 
-    /// The key of a list's counters, and the levels that its paragraph starts again, which is
-    /// the `first` of its list ID.
-    fn counter_key(&self, num_id: NonZeroU32, first: bool) -> Option<(String, Vec<usize>)> {
+    /// The key of a list's counters, and what a paragraph of it at `ilvl` starts again when
+    /// its list ID has not started yet.
+    fn counter_key(&self, num_id: NonZeroU32, ilvl: usize) -> Option<(String, Restart)> {
         let (abstract_id, instance) = self.list(num_id)?;
         let shared = self.definitions.built_in_for_undefined;
         let key = match instance {
@@ -733,12 +797,15 @@ impl Numbering {
         // The first paragraph of a list ID of the shared built-in list starts every level
         // again.
         // quirk: BuiltInList::ForUndefined (src/quirks.rs)
-        let restarts = match instance {
-            Some(instance) if first => instance.starts.keys().copied().collect(),
-            None if first && shared => (0..LEVELS).collect(),
-            _ => Vec::new(),
+        let restart = match instance {
+            Some(instance) => instance
+                .starts
+                .get(&ilvl)
+                .map_or(Restart::Nothing, |start| Restart::Level(*start)),
+            None if shared => Restart::Every,
+            None => Restart::Nothing,
         };
-        Some((key, restarts))
+        Some((key, restart))
     }
 
     /// The list counters, which the layout changes as it numbers paragraphs.
@@ -782,28 +849,46 @@ impl Numbering {
     fn count(&mut self, text: Text, num_id: NonZeroU32, ilvl: usize) -> Option<Label> {
         let ilvl = self.used_level(num_id, ilvl)?;
         let level = self.level(num_id, ilvl)?.clone();
-        let start = self.start(num_id, ilvl).unwrap_or(level.start);
-        let shallower: Vec<i64> = (0..ilvl)
-            .map(|index| self.start(num_id, index).unwrap_or(0))
-            .collect();
-        let counters = self.counters_of(text, num_id)?;
-        // A shallower level that has not been counted yet counts its first number here, so
-        // that its next paragraph takes the number after it.
-        for (slot, first) in counters.iter_mut().zip(shallower) {
-            slot.get_or_insert(first);
+        // The first number that this list gives each level, and each level's own.
+        let starts: [Option<i64>; LEVELS] = std::array::from_fn(|index| self.start(num_id, index));
+        let own: [Option<i64>; LEVELS] = std::array::from_fn(|index| self.own_start(num_id, index));
+        let counters = self.counters_of(text, num_id, ilvl)?;
+        // A shallower level without a count takes the first number that this list gives it,
+        // so that its next paragraph takes the number after it.
+        for (slot, start) in counters.iter_mut().zip(starts).take(ilvl) {
+            slot.count.get_or_insert(start.unwrap_or(0));
         }
-        let value = counters
-            .get(ilvl)
-            .copied()
-            .flatten()
-            .map_or(start, |v| v.saturating_add(1));
-        if let Some(slot) = counters.get_mut(ilvl) {
-            *slot = Some(value);
+        let start = starts.get(ilvl).copied().flatten();
+        let slot = counters.get_mut(ilvl)?;
+        // The level counts on from its count, or else starts at the start of its last reset
+        // or the one that this list gives it.
+        let value = slot.count.map_or_else(
+            || slot.reset.or(start).unwrap_or(level.start),
+            |count| count.saturating_add(1),
+        );
+        slot.count = Some(value);
+        slot.numbered = true;
+        // The deeper levels start again, at the first numbers that this list gives them.
+        for (slot, start) in counters.iter_mut().zip(starts).skip(ilvl + 1) {
+            *slot = LevelCount::reset_to(start);
         }
-        for deeper in counters.iter_mut().skip(ilvl + 1) {
-            *deeper = None;
+        // The labels show a level's count once a paragraph at it has numbered it, and before
+        // that the start of its last reset, or its own start where no paragraph reset it.
+        let mut snapshot = [None; LEVELS];
+        for (index, ((shown, slot), own)) in snapshot
+            .iter_mut()
+            .zip(counters.iter())
+            .zip(own)
+            .enumerate()
+        {
+            *shown = if slot.numbered {
+                slot.count
+            } else if index < ilvl {
+                slot.reset.or(own)
+            } else {
+                None
+            };
         }
-        let snapshot = *counters;
         let text = self.label_text(num_id, &level, &snapshot);
         let reference = NumberContext {
             list: num_id,
@@ -1433,21 +1518,74 @@ mod tests {
     }
 
     #[test]
-    fn shows_the_first_number_of_a_level_that_has_not_been_counted() {
+    fn shows_the_own_start_of_a_level_that_has_not_been_counted() {
         let text = |num_id| label(&mut numbering(), num_id, 1).unwrap().text;
         assert_eq!(text(1), "1.a)");
-        // List 2 starts level 0 at 5.
-        assert_eq!(text(2), "5.a)");
+        // List 2 starts level 0 at 5, but a label shows a level that no paragraph has counted
+        // at the level's own start.
+        assert_eq!(text(2), "1.a)");
     }
 
     #[test]
-    fn counts_the_first_number_of_a_level_that_a_deeper_paragraph_shows() {
+    fn counts_on_from_the_start_that_a_deeper_paragraphs_list_gives_a_level() {
+        // Lists 1 and 2 share one definition, and list 2 starts level 0 at 5. A paragraph of
+        // list 2 at level 1 shows level 0 at its own start, 1, and gives it list 2's 5 as its
+        // count, so that the next paragraph of list 1 at level 0 is the 6th.
         let mut n = numbering();
-        let text = |n: &mut Numbering, ilvl| label(n, 2, ilvl).unwrap().text;
-        assert_eq!(text(&mut n, 1), "5.a)");
-        assert_eq!(text(&mut n, 1), "5.b)");
-        // Level 0 has shown 5 already, so its first paragraph is the 6th.
-        assert_eq!(text(&mut n, 0), "6.");
+        let text = |n: &mut Numbering, list, ilvl| label(n, list, ilvl).unwrap().text;
+        assert_eq!(text(&mut n, 2, 1), "1.a)");
+        assert_eq!(text(&mut n, 2, 1), "1.b)");
+        assert_eq!(text(&mut n, 1, 0), "6.");
+        // List 2's first paragraph at level 0, which it overrides, starts level 0 again at 5.
+        assert_eq!(text(&mut n, 2, 0), "5.");
+    }
+
+    /// A numbering part with one abstract list of three decimal levels, whose labels show the
+    /// numbers of the levels above, and the list instances `nums` of it.
+    fn decimal_levels(nums: &str) -> Numbering {
+        let xml = format!(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:abstractNum w:abstractNumId="0">
+            <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+            <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2"/></w:lvl>
+            <w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2.%3"/></w:lvl>
+          </w:abstractNum>{nums}</w:numbering>"#
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        read_part(&doc)
+    }
+
+    /// The labels of paragraphs at `paragraphs`, each a list and a level, in order.
+    fn labels_of(n: &mut Numbering, paragraphs: &[(u32, usize)]) -> Vec<String> {
+        paragraphs
+            .iter()
+            .map(|&(list, ilvl)| label(n, list, ilvl).unwrap().text)
+            .collect()
+    }
+
+    #[test]
+    fn starts_an_instance_once_at_its_first_paragraph_at_a_level_that_it_overrides() {
+        // A nested list of its own at level 1 that starts every level at 1, as Pandoc writes
+        // it: it starts level 1 again, and the outer list goes on at level 0.
+        let every_level = r#"<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride><w:lvlOverride w:ilvl="1"><w:startOverride w:val="1"/></w:lvlOverride><w:lvlOverride w:ilvl="2"><w:startOverride w:val="1"/></w:lvlOverride>"#;
+        let mut n = decimal_levels(&format!(
+            r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/>{every_level}</w:num><w:num w:numId="2"><w:abstractNumId w:val="0"/>{every_level}</w:num>"#
+        ));
+        let labels = labels_of(&mut n, &[(1, 0), (1, 0), (2, 1), (2, 1), (1, 0), (2, 0)]);
+        // List 2 started at level 1, so its later paragraph at level 0 goes on too.
+        assert_eq!(labels, ["1.", "2.", "2.1", "2.2", "3.", "4."]);
+    }
+
+    #[test]
+    fn shows_the_start_of_the_last_reset_of_a_level_that_another_list_shows() {
+        // List 2 starts level 1 at 5. Its paragraph at level 0 resets level 1 with that start:
+        // a paragraph of list 1 at level 2 shows level 1 as 5, and gives it list 1's own start,
+        // 1, as its count, so that the next paragraph at level 1 is the 2nd.
+        let mut n = decimal_levels(
+            r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="1"><w:startOverride w:val="5"/></w:lvlOverride></w:num>"#,
+        );
+        let labels = labels_of(&mut n, &[(2, 0), (1, 2), (1, 1)]);
+        assert_eq!(labels, ["1.", "1.5.1", "1.2"]);
     }
 
     /// An instance that the part defines with the ID 0 is not kept, since that ID only removes
@@ -1733,6 +1871,25 @@ mod tests {
             ReaderSettings::with_built_in_list(crate::quirks::BuiltInList::ForUndefined),
         );
         assert!(label(&mut tail_n, 1, 0).is_none());
+    }
+
+    #[test]
+    fn lvl_override_uses_abstract_start_unless_start_override_is_set() {
+        let xml = concat!(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="5"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>"#,
+            r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="5"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>"#,
+            r#"<w:abstractNum w:abstractNumId="2"><w:lvl w:ilvl="0"><w:start w:val="5"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>"#,
+            r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:lvlOverride></w:num>"#,
+            r#"<w:num w:numId="2"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0"><w:start w:val="9"/><w:numFmt w:val="decimal"/><w:lvlText w:val="(%1)"/></w:lvl></w:lvlOverride></w:num>"#,
+            r#"<w:num w:numId="3"><w:abstractNumId w:val="2"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="3"/><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:lvlOverride></w:num>"#,
+            "</w:numbering>",
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let mut n = read_part(&doc);
+        assert_eq!(label(&mut n, 1, 0).unwrap().text, "5.");
+        assert_eq!(label(&mut n, 2, 0).unwrap().text, "(5)");
+        assert_eq!(label(&mut n, 3, 0).unwrap().text, "3.");
     }
 
     #[test]

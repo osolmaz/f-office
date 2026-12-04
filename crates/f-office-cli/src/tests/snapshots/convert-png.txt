@@ -1,0 +1,25 @@
+== human: exit 0
+-- stdout
+$DIR/png-human/doc-1.png  page 1
+$DIR/png-human/doc-2.png  page 2
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+next: foffice read $DIR/doc.docx
+== agent: exit 0
+-- stdout
+path	page
+$DIR/png-agent/doc-1.png	1
+$DIR/png-agent/doc-2.png	2
+-- stderr
+warning[font-substituted]: font Carlito is drawn with Caladea CF 6.99.1 as a fallback
+next: foffice read $DIR/doc.docx
+== json: exit 0
+-- stdout
+{"files":[{"page":1,"path":"$DIR/png-json/doc-1.png"},{"page":2,"path":"$DIR/png-json/doc-2.png"}],"page_count":2}
+-- stderr
+{"count":1,"message":"font Carlito is drawn with Caladea CF 6.99.1 as a fallback","warning":"font-substituted"}
+== quiet: exit 0
+-- stdout
+$DIR/png-quiet/doc-1.png
+$DIR/png-quiet/doc-2.png
+-- stderr

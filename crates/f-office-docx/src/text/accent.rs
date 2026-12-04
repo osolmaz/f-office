@@ -94,14 +94,16 @@ impl Shaper<'_> {
 
     /// Stretches `glyph`, a grouping character (`m:groupChr`), across `target_width` using the
     /// font's horizontal variants or glyph assembly (starting at 0 extender repeats when the
-    /// non-extender parts already reach `target_width`), giving each drawn glyph ink-based line
-    /// room with `leading`. Returns the parts with their horizontal offsets and total advance.
+    /// non-extender parts already reach `target_width`), giving each drawn glyph line-and-ink
+    /// room when it stays on the baseline (`on_baseline`) or ink-only room otherwise, with
+    /// `leading` above. Returns the parts with their horizontal offsets and total advance.
     pub fn stretched_glyph(
         &mut self,
         glyph: &Glyph,
         target_width: Length,
         overlap: i32,
         leading: Length,
+        on_baseline: bool,
     ) -> Option<(DrawnAccent, Length)> {
         let f = self.faces().get(glyph.face).copied()?;
         let em = i64::from(f.metrics.units_per_em.max(1));
@@ -114,7 +116,11 @@ impl Shaper<'_> {
             |c| (c.variants, c.assembly),
         );
         let mut drawn = f;
-        drawn.math.room = MathRoom::Ink { leading };
+        drawn.math.room = if on_baseline {
+            MathRoom::LinesAndInk { leading }
+        } else {
+            MathRoom::Ink { leading }
+        };
         let widest = variants.last().map_or(0, |&(_, measure)| measure);
         if target_units > widest && !assembly.is_empty() {
             let min_repeat = usize::from(!assembly.iter().any(|p| !p.extender));

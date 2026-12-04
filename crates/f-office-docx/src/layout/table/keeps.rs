@@ -30,24 +30,36 @@ impl Layout<'_> {
     /// [`crate::params::HEADER_ROWS_KEPT_MODE`], a header row above another row of its table
     /// is kept too.
     pub(super) fn row_kept(&self, shape: &Shape, index: usize) -> bool {
+        self.row_kept_with_mode(shape, index).0
+    }
+
+    /// Returns `(kept_whole, modern)` for body row `index`: `kept_whole` is whether the row is a
+    /// kept row that stays whole rather than splitting on a non-empty page, and `modern` is
+    /// whether the document is in compatibility mode 15+.
+    pub(super) fn kept_row_stays_whole(&self, shape: &Shape, index: usize) -> (bool, bool) {
+        let (kept, modern) = self.row_kept_with_mode(shape, index);
+        (kept && modern, modern)
+    }
+
+    fn row_kept_with_mode(&self, shape: &Shape, index: usize) -> (bool, bool) {
+        let modern = self.settings.mode_rules.keeps_header_rows();
         // From mode 15 a header row stays on the page where the row below it starts. The last
         // row of a table of header rows alone follows the rule of the other rows below.
-        if index < shape.grid.headers
-            && index + 1 < shape.grid.table.rows.len()
-            && self.settings.mode_rules.keeps_header_rows()
-        {
-            return true;
+        if index < shape.grid.headers && index + 1 < shape.grid.table.rows.len() && modern {
+            return (true, true);
         }
         let Some((cell, style)) = shape.grid.first_cell(index) else {
-            return false;
+            return (false, modern);
         };
         let Some(Block::Paragraph(paragraph)) = cell.blocks.first() else {
-            return false;
+            return (false, modern);
         };
-        self.styles
+        let kept = self
+            .styles
             .paragraph_properties_without_list_level(&paragraph.props, Some(&style))
             .flags()
-            .keep_next
+            .keep_next;
+        (kept, modern)
     }
 
     /// Whether row `index`, about to be laid out at the current position, starts a chain of

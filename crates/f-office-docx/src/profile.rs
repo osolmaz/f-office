@@ -45,7 +45,9 @@ pub use facts::{Entry, Facts, Section};
 #[cfg(all(test, not(feature = "development")))]
 use facts::{Facts, Section};
 use fonts::Table;
-pub(crate) use layer::{Decimal, Layer, Layout, OffOr, Setting, Writer as WriterTable};
+pub(crate) use layer::{
+    Decimal, Layer, Layout, OffOr, OpenOutcome, OpenOutcomes, Setting, Writer as WriterTable,
+};
 #[cfg(feature = "development")]
 pub use overrides::Overrides;
 #[cfg(not(feature = "development"))]
@@ -420,6 +422,9 @@ impl Merged {
         }
         own.fonts
             .merge(&layer.fonts, &mut |path| set(fonts_path(path)));
+        own.open_outcomes.merge(&layer.open_outcomes, &mut |path| {
+            set(table_path("open_outcomes", path));
+        });
         Ok(())
     }
 
@@ -438,12 +443,27 @@ impl Merged {
 
 /// The path of a value of the font environment's table, from `fonts` on.
 fn fonts_path(path: &[&str]) -> String {
-    let mut out = "fonts".to_owned();
+    table_path("fonts", path)
+}
+
+/// The path of a value at `path` below the table `table`, from the table's name on.
+fn table_path(table: &str, path: &[&str]) -> String {
+    let mut out = table.to_owned();
     for key in path {
         out.push('.');
         out.push_str(&path_key(key));
     }
     out
+}
+
+/// What the Word of `target` does with a file that has a fault of the package check, from the
+/// chain of the target's profile.
+///
+/// # Errors
+///
+/// Returns an error when a profile of the chain does not read.
+pub(crate) fn open_outcomes(target: Target) -> Result<&'static OpenOutcomes, Error> {
+    Merged::of(target).map(|merged| &merged.layer.open_outcomes)
 }
 
 /// The value of `key`, or the error that the merged configuration lacks it.

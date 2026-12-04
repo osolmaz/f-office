@@ -21,14 +21,17 @@ use super::merges::{Carried, Merges, Open};
 use super::rows::{cell_fills, stays_here};
 use super::shape::{Above, PageEdges};
 use super::{Shape, Slot, align, move_items, move_items_by};
+use crate::layout::line::height::LineBox;
+use crate::layout::notes::PageNotes;
 use crate::layout::page_items::{FillsEntry, PageItems};
 use crate::layout::{FirstItem, Layout, PlacedLine, decisions};
+use crate::lines::{Line, NoteNumber};
 
 /// The limit of a part that has none, as on the pages after a row with merged cells splits.
 pub(super) const NO_LIMIT: Length = Length::from_units(i64::MAX);
 
 /// Where the parts of a cell of a row that splits end and start across pages.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct PartLimits {
     /// The lowest bottom of a line that stays on this page (part 0).
     pub(super) limit: Length,
@@ -46,11 +49,24 @@ pub(super) struct PartLimits {
     /// Wrap-cleared page tops per `PageKind` slot (`[First, Even, Default]`) when header/footer
     /// wraps push a split table's continuation below `page_top`.
     pub(super) wrap_tops: Option<[Length; 3]>,
+    /// Footnote height already subtracted from `limit` before laying out part 0.
+    pub(super) base_notes: Length,
+    /// Whether part 0 of a mode-15+ whole row (`w:cantSplit` or kept row) forced to split at
+    /// the top of a page ignores footnotes on part 0 and defers them onto part 1.
+    pub(super) defer_first_notes: bool,
+    /// Horizontal span `(left, right)` of the cell when outer header/footer wrap bands apply on
+    /// continuation parts (`None` for floating tables, whose cells ignore outer bands).
+    pub(super) band_span: Option<(Length, Length)>,
+    /// Whether part 0 keeps its first line even if taller than `limit` (used when re-cutting a
+    /// vertically merged region whose starting row stays on the page).
+    pub(super) keep_first_line: bool,
+    /// Per-step line-bottom caps imposed by legacy (`mode < 15`) footnote-overflow retries.
+    pub(super) fn_caps: Vec<(usize, Length)>,
 }
 
 impl PartLimits {
     /// Creates fixed-bound limits (e.g. for a merged region or single-break probe).
-    const fn fixed(limit: Length, next_top: Length, later_limit: Length) -> Self {
+    fn fixed(limit: Length, next_top: Length, later_limit: Length, base_notes: Length) -> Self {
         Self {
             limit,
             next_top,
@@ -59,7 +75,36 @@ impl PartLimits {
             bottom_inset: Length::ZERO,
             base_step: 0,
             wrap_tops: None,
+            base_notes,
+            defer_first_notes: false,
+            band_span: None,
+            keep_first_line: false,
+            fn_caps: Vec::new(),
         }
+    }
+
+    /// Returns any legacy footnote-overflow line-bottom cap for `step`.
+    fn cap_for(&self, step: usize) -> Option<Length> {
+        self.fn_caps
+            .iter()
+            .find_map(|&(s, cap)| (s == step).then_some(cap))
+    }
+
+    /// Sets or updates the legacy footnote-overflow line-bottom cap for `step`.
+    fn set_cap(&mut self, step: usize, cap: Length) {
+        if let Some((_, existing)) = self.fn_caps.iter_mut().find(|(s, _)| *s == step) {
+            *existing = cap;
+        } else {
+            self.fn_caps.push((step, cap));
+        }
+    }
+
+    /// Translates row-coordinate `fn_caps` into cell-content coordinates by deducting `margin`.
+    fn cell_fn_caps(&self, margin: Length) -> Vec<(usize, Length)> {
+        self.fn_caps
+            .iter()
+            .map(|&(s, cap)| (s, cap - margin))
+            .collect()
     }
 }
 
@@ -94,25 +139,62 @@ pub(in crate::layout) struct Fragment {
     /// which the layout holds again when the cell ends. Meanwhile the layout's page items
     /// fill the part being filled.
     page_items: PageItems,
+    /// After the stop: the footnotes of this page, which the layout holds again when the cell
+    /// ends. Meanwhile `layout.page_notes` holds the footnotes of the part being filled.
+    page_notes: PageNotes,
     /// The parts that are full.
     parts: Vec<Part>,
     /// The number of line records when the part being filled started.
     part_start: usize,
     /// Whether a floating table in the cell holds the later parts back.
     held: bool,
+    /// Whether a line in this cell split a footnote on the part currently being filled, so
+    /// subsequent lines of this cell move to the next part.
+    pub(super) note_split: bool,
+    /// Earliest `(step, line_top)` where a line referencing a footnote overflowed with its
+    /// footnote while fitting above the raw page bottom in legacy compatibility modes.
+    fn_overflow: Option<(usize, Length)>,
+    /// Highest line bottom per part step among lines that committed a footnote on that part.
+    fn_note_floors: Vec<(usize, Length)>,
 }
 
 impl Fragment {
-    const fn new(limits: PartLimits) -> Self {
+    fn new(limits: PartLimits) -> Self {
         Self {
             limits,
             stop: None,
             drawn: 0,
             kept: 0,
             page_items: PageItems::new(),
+            page_notes: PageNotes::default(),
             parts: Vec::new(),
             part_start: 0,
             held: false,
+            note_split: false,
+            fn_overflow: None,
+            fn_note_floors: Vec::new(),
+        }
+    }
+
+    /// Records the earliest `(step, top)` legacy footnote overflow for this cell.
+    fn record_fn_overflow(&mut self, step: usize, top: Length) {
+        let replace = match self.fn_overflow {
+            None => true,
+            Some((prev_step, prev_top)) => {
+                step < prev_step || (step == prev_step && top < prev_top)
+            }
+        };
+        if replace {
+            self.fn_overflow = Some((step, top));
+        }
+    }
+
+    /// Raises the committed-footnote floor on `step` to at least `bottom`.
+    fn record_note_floor(&mut self, step: usize, bottom: Length) {
+        if let Some((_, floor)) = self.fn_note_floors.iter_mut().find(|(s, _)| *s == step) {
+            *floor = (*floor).max(bottom);
+        } else {
+            self.fn_note_floors.push((step, bottom));
         }
     }
 
@@ -139,27 +221,38 @@ impl Fragment {
     }
 
     /// Stops the cell on this page at `y`, where its content ends there: the page's items,
-    /// which `items` hold with their border lines and cell clips, go aside, and `items`, empty
-    /// again, fill the part for the next page, whose lines start at line record `records`.
-    fn stop_here(&mut self, y: Length, items: &mut PageItems, records: usize) {
+    /// which `items` hold with their border lines and cell clips, and its `notes` go aside,
+    /// and `items`, empty again, fill the part for the next page, whose lines start at line
+    /// record `records`.
+    fn stop_here(&mut self, y: Length, items: &mut PageItems, notes: PageNotes, records: usize) {
         self.stop = Some(Stop {
             y,
             items: items.count(),
         });
         std::mem::swap(items, &mut self.page_items);
+        self.page_notes = notes;
         self.part_start = records;
+        self.note_split = false;
     }
 
-    /// Ends the part for a later page that `items` hold, at its bottom `y` and before line
-    /// record `records`, and starts the next part there, with `items` afresh: the parts on
-    /// later pages show uncut.
-    fn end_later_part(&mut self, y: Length, items: &mut PageItems, records: usize) {
+    /// Ends the part for a later page that `items` and `notes` hold, at its bottom `y` and
+    /// before line record `records`, and starts the next part there, with `items` afresh: the
+    /// parts on later pages show uncut.
+    fn end_later_part(
+        &mut self,
+        y: Length,
+        items: &mut PageItems,
+        notes: PageNotes,
+        records: usize,
+    ) {
         self.parts.push(Part {
             items: std::mem::take(items).into_items(),
             records: self.part_start..records,
             bottom: y,
+            notes,
         });
         self.part_start = records;
+        self.note_split = false;
     }
 }
 
@@ -172,12 +265,14 @@ enum PartEnd {
     RowEnd,
 }
 
-/// A part of a cell on a later page: its items, the records of its lines, and its bottom.
+/// A part of a cell on a later page: its items, the records of its lines, its bottom, and
+/// the footnotes referenced in it.
 #[derive(Debug, Default)]
 pub(super) struct Part {
     pub(super) items: Vec<Item>,
     pub(super) records: Range<usize>,
     pub(super) bottom: Length,
+    pub(super) notes: PageNotes,
 }
 
 /// One cell of a row that splits.
@@ -187,18 +282,43 @@ pub(super) struct SplitCell {
     /// The bottom of the cell's part on the next page.
     pub(super) next_end: Length,
     /// Whether the cell keeps a line on this page.
-    keeps: bool,
+    pub(super) keeps: bool,
     /// Whether lines of the cell go on on the next page, also lines that draw nothing.
     pub(super) continues: bool,
     /// For a cell that is not merged with the cell below: its item range and bottom on this page,
     /// used to apply vertical alignment (`w:vAlign`) within the row's part on this page.
     pub(super) page_part: Option<(Range<usize>, Length)>,
+    /// Footnotes referenced by the cell's part on the next page.
+    pub(super) next_notes: PageNotes,
     /// The parts of the cell for the pages after the next one, when the cell needs more than
     /// two pages, each with its own bottom.
     pub(super) later: Vec<Part>,
     /// For a cell that goes on: the index of the first line record of its part for the next
     /// page.
     pub(super) carried_from: usize,
+    /// Earliest `(step, row_y)` legacy footnote overflow in row coordinates, if any.
+    fn_overflow: Option<(usize, Length)>,
+    /// Committed-footnote floors `(step, row_bottom)` in row coordinates.
+    fn_note_floors: Vec<(usize, Length)>,
+}
+
+/// Output of a single `split_cells_with_fn_caps` pass before committing its trial.
+struct SplitPass {
+    trial: crate::layout::output::WarningsTrial,
+    fills: Option<FillsEntry>,
+    cells: Vec<SplitCell>,
+    ranges: Vec<Range<usize>>,
+    carried: Vec<Item>,
+}
+
+/// Output of [`Layout::split_cells_clearing_floating`] when a row keeps at least one line on the
+/// starting page.
+struct SplitTrial {
+    cells: Vec<SplitCell>,
+    ranges: Vec<Range<usize>>,
+    carried: Vec<Item>,
+    fills: Option<FillsEntry>,
+    cont_height: Length,
 }
 
 impl Layout<'_> {
@@ -214,6 +334,7 @@ impl Layout<'_> {
         index: usize,
         row_top: RowTop,
         merges: &mut Merges,
+        defer_first_notes: bool,
     ) -> bool {
         let top = row_top.at;
         let start_left = shape.grid.left_edge();
@@ -224,26 +345,29 @@ impl Layout<'_> {
         let headers = self.headers(shape, index);
         self.back_to_row_mark(&mark);
         let above = self.page_edges(index, merges).above;
-        let (row_limits, later_above) =
-            self.split_row_limits(shape, index, merges, next_start, headers);
+        let (mut row_limits, later_above) =
+            self.split_row_limits(shape, index, merges, next_start, headers, defer_first_notes);
+        let next_above = later_above.unwrap_or(Above::Row);
+        let Some(SplitTrial {
+            mut cells,
+            ranges,
+            mut carried,
+            fills,
+            cont_height,
+        }) = self.split_cells_clearing_floating(
+            shape,
+            (index, top, above),
+            (&mark, merges, next_start.0),
+            &mut row_limits,
+        )
+        else {
+            return false;
+        };
         let limit = row_limits.limit;
         let next = row_limits.next_top;
-        let next_above = later_above.unwrap_or(Above::Row);
-        let (mut cells, ranges, mut carried, end) = {
+        let end = {
             let here = shape.part_slots(index, above);
             let slots = &*here;
-            let border = Shape::top_part(slots);
-            // A row that keeps no line here is laid out again where it moves to.
-            let trial = self.output.start_trial();
-            let fills = self.part_fills();
-            let (cells, ranges, carried) =
-                self.split_cells(slots, merges, (top + border, row_limits));
-            let splits = keeps_lines(&cells);
-            self.output.end_trial(trial, splits);
-            if !splits {
-                self.back_to_row_mark(&mark);
-                return false;
-            }
             let min_end = (top + Self::minimum(shape, index)).min(limit);
             let end = cells
                 .iter()
@@ -270,14 +394,14 @@ impl Layout<'_> {
                 (top, end),
                 (above, PartEnd::PageFoot),
             );
-            (cells, ranges, carried, end)
+            end
         };
         // The records of the lines that go on on the next column or page get its index there.
         // The records that the page's end adds, such as those of its footnotes, stay on the page.
         let rows = mark.lines..self.output.placed.len();
         self.end_turned_regions(shape, merges, end);
         self.next_column();
-        self.realign_and_clear_continuation(shape);
+        self.realign_and_clear_continuation(shape, cont_height);
         let dx = self.device.snap(shape.grid.left_edge() - start_left);
         move_items_by(&mut carried, dx, Length::ZERO);
         self.place_split_records(rows, &cells, dx);
@@ -286,6 +410,7 @@ impl Layout<'_> {
             let slots = &*here;
             self.carry_region_records(merges, slots, next, dx);
             self.headers(shape, index);
+            self.merge_split_next_notes(&mut cells);
             let top = self.y;
             let fills = self.part_fills();
             let placed = self.place_carried_cells(slots, merges, (&ranges, carried));
@@ -309,6 +434,149 @@ impl Layout<'_> {
             &mut cells,
             (top, end, fills),
         );
+        self.finish_split_row(
+            shape,
+            (index, later_above, next_above),
+            (top, end, fills),
+            (mark.lines, merges),
+        );
+        true
+    }
+
+    /// Runs [`Self::split_cells`] for row `index`, retrying with tighter per-part line caps when
+    /// a legacy (`mode < 15`) footnote overflow occurs on any part.
+    fn split_cells_with_fn_caps(
+        &mut self,
+        shape: &mut Shape,
+        (index, top, above): (usize, Length, Above),
+        (mark, merges): (&crate::layout::columns::RowMark, &Merges),
+        row_limits: &mut PartLimits,
+    ) -> SplitPass {
+        loop {
+            let trial = self.output.start_trial();
+            let fills = self.part_fills();
+            let (cells, ranges, carried) = {
+                let here = shape.part_slots(index, above);
+                let slots = &*here;
+                let border = Shape::top_part(slots);
+                self.split_cells(slots, merges, (top + border, row_limits))
+            };
+            if let Some((step, cap)) = next_legacy_fn_cap(&cells, &row_limits.fn_caps) {
+                self.output.end_trial(trial, false);
+                self.back_to_row_mark(mark);
+                row_limits.set_cap(step, cap);
+                continue;
+            }
+            return SplitPass {
+                trial,
+                fills,
+                cells,
+                ranges,
+                carried,
+            };
+        }
+    }
+
+    /// Runs [`Self::split_cells`] for row `index`, re-laying out the continuation part below an
+    /// earlier-pass floating-table wrap on the next page when the continuation's combined height
+    /// collides with that wrap. Returns `None` if no line stays on this page.
+    fn split_cells_clearing_floating(
+        &mut self,
+        shape: &mut Shape,
+        (index, top, above): (usize, Length, Above),
+        (mark, merges, next_top_base): (&crate::layout::columns::RowMark, &Merges, Length),
+        row_limits: &mut PartLimits,
+    ) -> Option<SplitTrial> {
+        let SplitPass {
+            trial,
+            fills,
+            cells,
+            ranges,
+            carried,
+        } = self.split_cells_with_fn_caps(shape, (index, top, above), (mark, merges), row_limits);
+        let part_height = {
+            let here = shape.part_slots(index, above);
+            let slots = &*here;
+            let next_end = cells
+                .iter()
+                .zip(slots)
+                .filter(|(_, slot)| !(slot.merged_below && flows(slot, merges)))
+                .map(|(cell, _)| cell.next_end)
+                .max()
+                .unwrap_or(row_limits.next_top);
+            (next_end - next_top_base).max(Length::ZERO)
+        };
+        if !keeps_lines(&cells) {
+            self.output.end_trial(trial, false);
+            self.back_to_row_mark(mark);
+            return None;
+        }
+        let (next_page, same_page) = self.area_after(1);
+        let cleared = (!same_page)
+            .then(|| {
+                self.split_floating_continuation_top(
+                    shape,
+                    index,
+                    next_page,
+                    next_top_base,
+                    part_height,
+                )
+            })
+            .flatten();
+        let Some((cleared_y, cont_height)) = cleared else {
+            self.output.end_trial(trial, true);
+            return Some(SplitTrial {
+                cells,
+                ranges,
+                carried,
+                fills,
+                cont_height: Length::ZERO,
+            });
+        };
+        if cleared_y <= next_top_base {
+            self.output.end_trial(trial, true);
+            return Some(SplitTrial {
+                cells,
+                ranges,
+                carried,
+                fills,
+                cont_height,
+            });
+        }
+        self.output.end_trial(trial, false);
+        self.back_to_row_mark(mark);
+        row_limits.next_top += cleared_y - next_top_base;
+        row_limits.fn_caps.retain(|&(step, _)| step == 0);
+        let SplitPass {
+            trial: trial2,
+            fills: fills2,
+            cells: cells2,
+            ranges: ranges2,
+            carried: carried2,
+        } = self.split_cells_with_fn_caps(shape, (index, top, above), (mark, merges), row_limits);
+        let splits = keeps_lines(&cells2);
+        self.output.end_trial(trial2, splits);
+        if !splits {
+            self.back_to_row_mark(mark);
+            return None;
+        }
+        Some(SplitTrial {
+            cells: cells2,
+            ranges: ranges2,
+            carried: carried2,
+            fills: fills2,
+            cont_height,
+        })
+    }
+
+    /// Closes the last part of a split row on its final page: borders, fills, outline, and cursor.
+    fn finish_split_row(
+        &mut self,
+        shape: &Shape,
+        (index, later_above, next_above): (usize, Option<Above>, Above),
+        (top, end, fills): (Length, Length, Option<FillsEntry>),
+        (from, merges): (usize, &mut Merges),
+    ) {
         let end = end.max(top + Self::minimum(shape, index));
         let last = index + 1 == shape.grid.table.rows.len();
         let next_slots = Self::next_page_slots(shape, index, later_above);
@@ -322,12 +590,11 @@ impl Layout<'_> {
             &next_slots,
             fills,
             (top, end),
-            (mark.lines, |_, _: &PlacedLine| true),
+            (from, |_, _: &PlacedLine| true),
         );
         let part = (next_above, PartEnd::RowEnd);
         let end = self.part_outline(shape, (index, &next_slots), (top, end), part);
         self.move_to(end);
-        true
     }
 
     /// Computes the per-page limits and continuation edge style for splitting row `index`.
@@ -338,6 +605,7 @@ impl Layout<'_> {
         merges: &Merges,
         (next_top, wrap_tops): (Length, Option<[Length; 3]>),
         headers: Length,
+        defer_first_notes: bool,
     ) -> (PartLimits, Option<Above>) {
         let foot_room = shape.split_foot_room(index);
         let limit = self.body_end() - foot_room;
@@ -353,12 +621,17 @@ impl Layout<'_> {
             bottom_inset: foot_room,
             base_step: 0,
             wrap_tops,
+            base_notes: self.notes_height(),
+            defer_first_notes,
+            band_span: None,
+            keep_first_line: false,
+            fn_caps: Vec::new(),
         };
         (limits, later_above)
     }
 
     /// The slots of row `index` for its continuation parts on pages after the first.
-    fn next_page_slots<'a, 't>(
+    pub(super) fn next_page_slots<'a, 't>(
         shape: &'a Shape<'t>,
         index: usize,
         later_above: Option<Above>,
@@ -504,8 +777,13 @@ impl Layout<'_> {
         let limit = self.body_end() - shape.split_foot_room(index);
         let next = self.next_area_top() + border;
         // The test asks only about the first break, so the later pages have no limit.
-        let limits = PartLimits::fixed(limit, next, NO_LIMIT);
-        let (cells, _, _) = self.split_cells(slots, merges, (top + border, limits));
+        let mut limits = PartLimits::fixed(limit, next, NO_LIMIT, self.notes_height());
+        let (mut cells, _, _) = self.split_cells(slots, merges, (top + border, &limits));
+        if let Some((0, cap)) = next_legacy_fn_cap(&cells, &limits.fn_caps) {
+            self.rewind(&mark);
+            limits.set_cap(0, cap);
+            (cells, _, _) = self.split_cells(slots, merges, (top + border, &limits));
+        }
         self.rewind(&mark);
         keeps_lines(&cells)
     }
@@ -561,10 +839,29 @@ impl Layout<'_> {
         }
     }
 
-    /// Lowest bottom of a line for part `step` of a fragment with `limits`.
+    /// Lowest bottom of a line for part `step` of a fragment with `limits`, accounting for
+    /// footnotes placed on the current part.
     fn fragment_limit_at(&self, limits: &PartLimits, step: usize) -> Length {
         if step == 0 {
-            return limits.limit;
+            if limits.defer_first_notes {
+                return limits.limit;
+            }
+            return limits
+                .limit
+                .saturating_sub(self.notes_height() - limits.base_notes);
+        }
+        if limits.later_limit == NO_LIMIT {
+            return NO_LIMIT;
+        }
+        self.area_bottom_at(limits.base_step + step)
+            .saturating_sub(limits.bottom_inset)
+            .saturating_sub(self.notes_height())
+    }
+
+    /// Raw bottom of the body area for part `step` without deducting any footnotes.
+    fn fragment_raw_limit_at(&self, limits: &PartLimits, step: usize) -> Length {
+        if step == 0 {
+            return limits.limit + limits.base_notes;
         }
         if limits.later_limit == NO_LIMIT {
             return NO_LIMIT;
@@ -584,6 +881,11 @@ impl Layout<'_> {
             bottom_inset: holder.limits.bottom_inset,
             base_step: holder.limits.base_step + step,
             wrap_tops: holder.limits.wrap_tops,
+            base_notes: self.notes_height(),
+            defer_first_notes: holder.limits.defer_first_notes && step == 0,
+            band_span: holder.limits.band_span,
+            keep_first_line: holder.limits.keep_first_line && step == 0,
+            fn_caps: Vec::new(),
         }
     }
 
@@ -638,7 +940,7 @@ impl Layout<'_> {
                 );
             }
             self.next_column();
-            self.realign_and_clear_continuation(shape);
+            self.realign_and_clear_continuation(shape, Length::ZERO);
             let dx = self.device.snap(shape.grid.left_edge() - start_left);
             self.headers(shape, index);
             top = self.y;
@@ -651,6 +953,14 @@ impl Layout<'_> {
         (top, end, fills)
     }
 
+    /// Merges the carried next-page footnotes of `cells` into the current page's notes.
+    pub(super) fn merge_split_next_notes(&mut self, cells: &mut [SplitCell]) {
+        for cell in cells {
+            let notes = std::mem::take(&mut cell.next_notes);
+            self.merge_page_notes(notes);
+        }
+    }
+
     /// Puts the part `part` of a cell on this page, shifted right by `dx`, with the records of
     /// its lines, and gives its bottom, or the row's `top` when the cell ended on a page before.
     fn later_part(&mut self, cell: &mut SplitCell, part: usize, top: Length, dx: Length) -> Length {
@@ -658,10 +968,12 @@ impl Layout<'_> {
             items,
             records,
             bottom,
+            notes,
         }) = cell.later.get_mut(part)
         else {
             return top;
         };
+        let notes = std::mem::take(notes);
         move_items_by(items, dx, Length::ZERO);
         self.items.append(items);
         let page = self.output.pages.len();
@@ -677,7 +989,9 @@ impl Layout<'_> {
                 line.move_right(dx);
             }
         }
-        *bottom
+        let bottom = *bottom;
+        self.merge_page_notes(notes);
+        bottom
     }
 
     /// Lays out the cells of a row that splits, as [`Self::split_cell`] does, and gives the
@@ -688,7 +1002,7 @@ impl Layout<'_> {
         &mut self,
         slots: &[Slot],
         merges: &Merges,
-        (top, limits): (Length, PartLimits),
+        (top, limits): (Length, &PartLimits),
     ) -> (Vec<SplitCell>, Vec<Range<usize>>, Vec<Item>) {
         let mut carried = Vec::new();
         let mut cells = Vec::new();
@@ -729,7 +1043,7 @@ impl Layout<'_> {
     pub(super) fn split_cell(
         &mut self,
         slot: &Slot,
-        (top, row_limits): (Length, PartLimits),
+        (top, row_limits): (Length, &PartLimits),
         carried: &mut Vec<Item>,
         moved_on: bool,
     ) -> SplitCell {
@@ -742,9 +1056,22 @@ impl Layout<'_> {
             bottom_inset: row_limits.bottom_inset + slot.margins.bottom,
             base_step: row_limits.base_step,
             wrap_tops: row_limits.wrap_tops,
+            base_notes: row_limits.base_notes,
+            defer_first_notes: row_limits.defer_first_notes,
+            band_span: (!slot.floating).then_some((slot.left, slot.right)),
+            keep_first_line: row_limits.keep_first_line,
+            fn_caps: row_limits.cell_fn_caps(slot.margins.bottom),
         };
         let (first, drawn) = (self.items.len(), self.items.count());
         let (bottom, fragment) = self.fragment_content(slot, top, limits, moved_on);
+        let fn_overflow = fragment
+            .fn_overflow
+            .map(|(s, y)| (s, y + slot.margins.bottom));
+        let fn_note_floors = fragment
+            .fn_note_floors
+            .into_iter()
+            .map(|(s, y)| (s, y + slot.margins.bottom))
+            .collect();
         // The first part goes to the next page, and the others to the pages after it.
         let mut parts = fragment.parts.into_iter();
         let next_part = parts.next().unwrap_or_default();
@@ -761,8 +1088,11 @@ impl Layout<'_> {
                     keeps: fragment.kept > 0 || stop.items.saturating_sub(fragment.drawn) > drawn,
                     continues: true,
                     page_part: (!slot.merged_below).then_some((first..self.items.len(), end)),
+                    next_notes: next_part.notes,
                     later: parts.collect(),
                     carried_from: next_part.records.start,
+                    fn_overflow,
+                    fn_note_floors,
                 }
             }
             None => SplitCell {
@@ -771,8 +1101,11 @@ impl Layout<'_> {
                 keeps: true,
                 continues: false,
                 page_part: (!slot.merged_below).then_some((first..self.items.len(), bottom)),
+                next_notes: PageNotes::default(),
                 later: Vec::new(),
                 carried_from: 0,
+                fn_overflow,
+                fn_note_floors,
             },
         }
     }
@@ -788,24 +1121,59 @@ impl Layout<'_> {
         (limit, base): (Length, Length),
         moved_on: bool,
     ) -> (super::rows::CellBottom, Option<Carried>) {
-        let limits = PartLimits::fixed(
-            limit - slot.margins.bottom,
+        self.region_content_with(slot, top, (limit, base), (moved_on, false))
+    }
+
+    /// Re-fragments a vertically merged region at the bottom `row_bottom` of the last row on this
+    /// page without deducting bottom cell margin at the internal row boundary and while keeping at
+    /// least the first line on this page unless widow control moves it.
+    pub(super) fn recut_region_content(
+        &mut self,
+        slot: &Slot,
+        top: Length,
+        (row_bottom, base): (Length, Length),
+    ) -> (super::rows::CellBottom, Option<Carried>) {
+        self.region_content_with(slot, top, (row_bottom, base), (false, true))
+    }
+
+    fn region_content_with(
+        &mut self,
+        slot: &Slot,
+        top: Length,
+        (limit, base): (Length, Length),
+        (moved_on, internal_cut): (bool, bool),
+    ) -> (super::rows::CellBottom, Option<Carried>) {
+        let first_limit = if internal_cut {
+            limit
+        } else {
+            limit - slot.margins.bottom
+        };
+        let mut limits = PartLimits::fixed(
+            first_limit,
             base + slot.margins.top,
             NO_LIMIT,
+            self.notes_height(),
         );
+        limits.keep_first_line = internal_cut;
         let records = self.output.placed.len();
         let (bottom, mut fragment) = self.fragment_content_bottom(slot, top, limits, moved_on);
         let Some(stop) = fragment.stop else {
             return (bottom, None);
         };
         // The region's content has no later limit, so the part that goes on is its last.
+        let last_part = fragment.parts.pop().unwrap_or_default();
         let part = Carried {
-            items: fragment.parts.pop().unwrap_or_default().items,
+            items: last_part.items,
             base,
             bottom: bottom.row,
             records: records..self.output.placed.len(),
+            notes: last_part.notes,
         };
-        let stop_bottom = stop.y + slot.margins.bottom;
+        let stop_bottom = if internal_cut {
+            stop.y
+        } else {
+            stop.y + slot.margins.bottom
+        };
         (
             super::rows::CellBottom {
                 row: stop_bottom,
@@ -827,7 +1195,15 @@ impl Layout<'_> {
         self.fragment = Some(Fragment::new(limits));
         let bottom = self.content(slot, top, moved_on);
         let Some(mut fragment) = self.fragment.take() else {
-            return (bottom, Fragment::new(limits));
+            return (
+                bottom,
+                Fragment::new(PartLimits::fixed(
+                    Length::ZERO,
+                    Length::ZERO,
+                    NO_LIMIT,
+                    Length::ZERO,
+                )),
+            );
         };
         if fragment.stop.is_some() {
             for part in &mut fragment.parts {
@@ -835,10 +1211,15 @@ impl Layout<'_> {
             }
             let items =
                 std::mem::replace(&mut self.items, std::mem::take(&mut fragment.page_items));
+            let notes = std::mem::replace(
+                &mut self.page_notes,
+                std::mem::take(&mut fragment.page_notes),
+            );
             fragment.parts.push(Part {
                 items: items.into_items(),
                 records: fragment.part_start..self.output.placed.len(),
                 bottom: bottom.row,
+                notes,
             });
         }
         (bottom, fragment)
@@ -876,6 +1257,14 @@ impl Layout<'_> {
         }
     }
 
+    /// Whether the active fragment ignores and defers footnotes on its current part (step 0 of
+    /// a mode-15+ forced-split whole row).
+    pub(in crate::layout) fn fragment_defers_notes(&self) -> bool {
+        self.fragment
+            .as_ref()
+            .is_some_and(|f| f.step() == 0 && f.limits.defer_first_notes)
+    }
+
     /// The lowest bottom of a line in the part being filled of the cell of a row that splits,
     /// for widow control there: the limit of this page while the cell has not yet moved on to
     /// the next page, and on a target that asks, the limit of the later pages once it has.
@@ -883,7 +1272,7 @@ impl Layout<'_> {
         let fragment = self.fragment.as_ref()?;
         let step = fragment.step();
         if step == 0 {
-            return Some(fragment.limits.limit);
+            return Some(self.fragment_limit_at(&fragment.limits, 0));
         }
         let later = self.fragment_limit_at(&fragment.limits, step);
         decisions::later_part_limit(&self.context.quirks, later).filter(|&later| later != NO_LIMIT)
@@ -896,10 +1285,16 @@ impl Layout<'_> {
     }
 
     /// Moves the rest of a cell to the next page while its row splits, as for a line below
-    /// the limit.
+    /// the limit. A forced break (widow control or `w:keepLines`) always moves even line 0.
     pub(in crate::layout) fn carry_rest(&mut self) {
-        if let Some(limit) = self.carry_limit() {
-            self.carry_line(limit + Length::from_units(1));
+        let Some((step, limits)) = self.fragment.as_ref().map(|f| (f.step(), f.limits.clone()))
+        else {
+            return;
+        };
+        if step == 0 {
+            self.advance_fragment_part(&limits, 0);
+        } else if self.carry_limit().is_some() && self.y > self.fragment_top_at(&limits, step) {
+            self.advance_fragment_part(&limits, step);
         }
     }
 
@@ -951,17 +1346,50 @@ impl Layout<'_> {
         self.items.is_empty() && holder.stop.is_some()
     }
 
-    /// Ends the part of the cell `holder` that is being filled, between two rows of a table in
-    /// the cell or inside one, as [`Self::carry_line`] ends it at a line. `records` is the
-    /// number of line records that belong to the parts so far.
-    pub(super) fn end_part(&mut self, holder: &mut Fragment, records: usize) {
-        let next_top = self.fragment_top_at(&holder.limits, holder.step() + 1);
-        if holder.stop.is_none() {
-            holder.stop_here(self.y, &mut self.items, records);
-        } else {
-            holder.end_later_part(self.y, &mut self.items, records);
+    /// Closes the active part of `fragment` at `records`, saves its footnotes alongside its
+    /// items, and initializes `self.page_notes` for the next part (carrying a split footnote's
+    /// rest when one split on the ended part, or carrying part 0's deferred footnotes onto
+    /// part 1 when `defer_first_notes` is set).
+    fn finish_fragment_part(&mut self, fragment: &mut Fragment, records: usize) {
+        if fragment.stop.is_none() && fragment.limits.defer_first_notes {
+            fragment.stop_here(self.y, &mut self.items, PageNotes::default(), records);
+            return;
         }
-        self.move_to_part(next_top, Length::ZERO);
+        let ended_notes = std::mem::take(&mut self.page_notes);
+        let split_part = ended_notes.part;
+        let carried = ended_notes.carried();
+        if fragment.stop.is_none() {
+            fragment.stop_here(self.y, &mut self.items, ended_notes, records);
+        } else {
+            fragment.end_later_part(self.y, &mut self.items, ended_notes, records);
+        }
+        if let Some(part) = split_part {
+            self.carry_note_rest(part, &carried);
+        }
+    }
+
+    /// Advances the active `self.fragment` from part `step` to `step + 1`, keeping the line's
+    /// own space before at the top of the new part.
+    fn advance_fragment_part(&mut self, limits: &PartLimits, step: usize) {
+        let records = self.output.placed.len();
+        let before = self.own_space_before;
+        let next_top = self.fragment_top_at(limits, step + 1);
+        if let Some(mut fragment) = self.fragment.take() {
+            self.finish_fragment_part(&mut fragment, records);
+            self.fragment = Some(fragment);
+        }
+        self.move_to_part(next_top, before, limits, step + 1);
+    }
+
+    /// Ends the part of the cell `holder` that is being filled, between two rows of a table in
+    /// the cell or inside one, as [`Self::carry_line_with_notes`] ends it at a line. `records` is
+    /// the number of line records that belong to the parts so far.
+    pub(super) fn end_part(&mut self, holder: &mut Fragment, records: usize) {
+        let limits = holder.limits.clone();
+        let next_step = holder.step() + 1;
+        let next_top = self.fragment_top_at(&limits, next_step);
+        self.finish_fragment_part(holder, records);
+        self.move_to_part(next_top, Length::ZERO, &limits, next_step);
     }
 
     /// The top of the content of the cell's part that the layout fills now, once a line of a
@@ -972,50 +1400,195 @@ impl Layout<'_> {
         (step > 0).then(|| self.fragment_top_at(&fragment.limits, step))
     }
 
-    /// Moves the rest of a cell to the next page when its row splits and a line of the cell
-    /// ends below the limit. The first line of a paragraph keeps the paragraph's own space
-    /// before above it at the top of the part.
-    pub(in crate::layout) fn carry_line(&mut self, line_bottom: Length) {
-        let records = self.output.placed.len();
-        let before = self.own_space_before;
-        let Some((step, limits)) = self.fragment.as_ref().map(|f| (f.step(), f.limits)) else {
+    /// Places a line inside a splitting cell's fragment, keeping its footnotes on the part
+    /// where the line lands and splitting the last footnote when part of it fits.
+    pub(in crate::layout) fn carry_line_with_notes(
+        &mut self,
+        line: &Line,
+        size: &LineBox,
+        after: Length,
+    ) {
+        let Some((step, limits, note_split, kept)) = self
+            .fragment
+            .as_ref()
+            .map(|f| (f.step(), f.limits.clone(), f.note_split, f.kept))
+        else {
             return;
         };
-        if step > 0 {
-            let cur_limit = self.fragment_limit_at(&limits, step);
-            let cur_top = self.fragment_top_at(&limits, step);
-            // A line below the foot of a later page starts the part for the page after it.
-            // The first line of a part stays, whatever its height.
-            if line_bottom > cur_limit && self.y > cur_top {
-                let next_top = self.fragment_top_at(&limits, step + 1);
-                if let Some(fragment) = self.fragment.as_mut() {
-                    fragment.end_later_part(self.y, &mut self.items, records);
-                }
-                self.move_to_part(next_top, before);
-            }
+        let cur_limit = self.fragment_limit_at(&limits, step);
+        let can_leave = self.fragment_can_leave(&limits, step, note_split, kept);
+        if note_split && can_leave {
+            self.advance_and_add_fragment_notes(line, size, after, &limits, step);
             return;
         }
-        if line_bottom <= limits.limit {
-            if let Some(fragment) = self.fragment.as_mut() {
+        let line_bottom = self.y + size.height + after;
+        let (notes, room) = self.new_notes(line);
+        let slack = self.note_trailing_slack(&notes);
+        let defer = step == 0 && limits.defer_first_notes;
+        let fit_bottom = if defer {
+            line_bottom
+        } else {
+            line_bottom + room - slack
+        };
+        let fits_cap = limits.cap_for(step).is_none_or(|cap| line_bottom <= cap);
+        if fits_cap && fit_bottom <= cur_limit {
+            self.keep_fragment_line(step, notes, (room, slack, size.height, line_bottom));
+            return;
+        }
+        if fits_cap
+            && !defer
+            && self.try_split_fragment_note((step, cur_limit), (&notes, room), (line_bottom, size))
+        {
+            return;
+        }
+        if !can_leave {
+            self.keep_fragment_line(step, notes, (room, slack, size.height, line_bottom));
+            return;
+        }
+        if fits_cap && !defer && !notes.is_empty() {
+            self.maybe_record_legacy_fn_overflow(&limits, step, line_bottom);
+        }
+        self.advance_and_add_fragment_notes(line, size, after, &limits, step);
+    }
+
+    /// Whether a line on part `step` may move to the next part instead of staying on this part.
+    fn fragment_can_leave(
+        &self,
+        limits: &PartLimits,
+        step: usize,
+        note_split: bool,
+        kept: usize,
+    ) -> bool {
+        if step == 0 {
+            !(limits.keep_first_line && kept == 0)
+        } else {
+            note_split || self.y > self.fragment_top_at(limits, step)
+        }
+    }
+
+    /// Records a legacy (`mode < 15`) footnote overflow when a line with footnotes overflows its
+    /// part with footnotes yet its own bottom fits above the raw page bottom.
+    fn maybe_record_legacy_fn_overflow(
+        &mut self,
+        limits: &PartLimits,
+        step: usize,
+        line_bottom: Length,
+    ) {
+        if self.uses_modern_floating_layout() {
+            return;
+        }
+        if line_bottom <= self.fragment_raw_limit_at(limits, step)
+            && let Some(fragment) = self.fragment.as_mut()
+        {
+            fragment.record_fn_overflow(step, self.y);
+        }
+    }
+
+    /// Records a line that fits on the current fragment part together with its footnotes.
+    fn keep_fragment_line(
+        &mut self,
+        step: usize,
+        notes: Vec<NoteNumber>,
+        (room, slack, height, line_bottom): (Length, Length, Length, Length),
+    ) {
+        if let Some(fragment) = self.fragment.as_mut() {
+            if step == 0 {
                 fragment.kept += 1;
             }
+            if !notes.is_empty() {
+                fragment.record_note_floor(step, line_bottom);
+            }
+        }
+        self.add_notes(notes, room);
+        self.record_note_slack(self.y + height, slack);
+    }
+
+    /// Attempts to keep a line on the current fragment part by splitting its last footnote.
+    fn try_split_fragment_note(
+        &mut self,
+        (step, cur_limit): (usize, Length),
+        (notes, room): (&[NoteNumber], Length),
+        (line_bottom, size): (Length, &LineBox),
+    ) -> bool {
+        if room <= Length::ZERO || line_bottom > cur_limit {
+            return false;
+        }
+        let Some((with_part, part)) = self.split_part_for_limit(notes, line_bottom, cur_limit)
+        else {
+            return false;
+        };
+        if let Some(fragment) = self.fragment.as_mut() {
+            if step == 0 {
+                fragment.kept += 1;
+            }
+            fragment.note_split = true;
+            fragment.record_note_floor(step, line_bottom);
+        }
+        self.keep_part(part);
+        self.add_notes(notes.to_vec(), with_part);
+        self.record_note_slack(self.y + size.height, part.slack);
+        true
+    }
+
+    /// Moves a fragment line to the next part and attaches its footnotes on that new part
+    /// (splitting the last footnote there if it still overflows a fresh page).
+    fn advance_and_add_fragment_notes(
+        &mut self,
+        line: &Line,
+        size: &LineBox,
+        after: Length,
+        limits: &PartLimits,
+        step: usize,
+    ) {
+        self.advance_fragment_part(limits, step);
+        let (notes, room) = self.new_notes(line);
+        let new_limit = self.fragment_limit_at(limits, step + 1);
+        let line_bottom = self.y + size.height + after;
+        let slack = self.note_trailing_slack(&notes);
+        if line_bottom + room - slack > new_limit
+            && self.try_split_fragment_note(
+                (step + 1, new_limit),
+                (&notes, room),
+                (line_bottom, size),
+            )
+        {
             return;
         }
-        let next_top = self.fragment_top_at(&limits, 1);
-        if let Some(fragment) = self.fragment.as_mut() {
-            fragment.stop_here(self.y, &mut self.items, records);
+        if !notes.is_empty()
+            && let Some(fragment) = self.fragment.as_mut()
+        {
+            fragment.record_note_floor(step + 1, line_bottom);
         }
-        self.move_to_part(next_top, before);
+        self.add_notes(notes, room);
+        self.record_note_slack(self.y + size.height, slack);
     }
 
     /// Moves the cursor to `top`, the text top of a cell's part on a later page in a row that
     /// splits, and then down by `before`, the space before of the line that starts the part.
     /// That text top, a length of whole twips from the page's top, starts the cursor's twips
     /// rest, as the text top of a cell that carries no rest does. The bands and the boxes of the
-    /// page that the cell leaves keep no line of the part out.
-    fn move_to_part(&mut self, top: Length, before: Length) {
+    /// page that the cell leaves keep no line of the part out, while an inline table cell picks
+    /// up the continuation page's own outer wrap bands overlapping its horizontal span.
+    fn move_to_part(&mut self, top: Length, before: Length, limits: &PartLimits, next_step: usize) {
         self.bands.clear();
         self.squares.clear();
+        if let Some((left, right)) = limits.band_span {
+            let ncols = self.columns.len().max(1);
+            let total = self.column_index + limits.base_step + next_step;
+            let page = self.output.pages.len() + total / ncols;
+            let orig_left = self
+                .columns
+                .get(self.column_index)
+                .map_or(Length::ZERO, |c| c.0);
+            let next_left = self.columns.get(total % ncols).map_or(orig_left, |c| c.0);
+            let shift = next_left - orig_left;
+            let (bands, _) = self.wraps_for_page(page);
+            self.bands.extend(
+                bands
+                    .into_iter()
+                    .filter(|b| b.right > left + shift && b.left < right + shift),
+            );
+        }
         self.move_to(top);
         // quirk: TwipLengthUnit::Nearest4096ths (src/quirks.rs)
         self.start_twips(top);
@@ -1031,19 +1604,51 @@ pub(super) fn keeps_lines(cells: &[SplitCell]) -> bool {
     cells.iter().any(|cell| cell.continues) && cells.iter().all(|cell| cell.keeps)
 }
 
+/// Computes the next tighter per-part line-bottom cap `(step, cap)` from legacy (`mode < 15`)
+/// footnote overflows across `cells`, clamped so it never cuts above a line that already
+/// committed a footnote on that part.
+fn next_legacy_fn_cap(cells: &[SplitCell], caps: &[(usize, Length)]) -> Option<(usize, Length)> {
+    let step = cells
+        .iter()
+        .filter_map(|cell| cell.fn_overflow.map(|(step, _)| step))
+        .min()?;
+    let min_top = cells
+        .iter()
+        .filter_map(|cell| cell.fn_overflow.filter(|&(s, _)| s == step).map(|(_, y)| y))
+        .min()?;
+    let max_floor = cells
+        .iter()
+        .flat_map(|cell| &cell.fn_note_floors)
+        .filter(|&&(s, _)| s == step)
+        .map(|&(_, y)| y)
+        .max()
+        .unwrap_or(Length::ZERO);
+    let new_cap = (min_top - Length::from_units(Length::UNITS_PER_TWIP)).max(max_floor);
+    let existing = caps.iter().find_map(|&(s, cap)| (s == step).then_some(cap));
+    (new_cap < min_top && existing.is_none_or(|old| new_cap < old)).then_some((step, new_cap))
+}
+
 /// The part of a cell of a row that splits that continues `open`, a region whose content goes
 /// on on the next page: that content goes to `carried`, below `next`. On this page the cell
 /// reaches down to the region's content.
 fn region_part(slot: &Slot, open: &Open, next: Length, carried: &mut Vec<Item>) -> SplitCell {
+    let close_margin = if slot.merged_below {
+        Length::ZERO
+    } else {
+        slot.margins.bottom
+    };
     let Some(part) = &open.carried else {
         return SplitCell {
-            end: open.bottom,
+            end: open.bottom + close_margin,
             next_end: next + slot.margins.top + slot.margins.bottom,
             keeps: true,
             continues: false,
             page_part: None,
+            next_notes: PageNotes::default(),
             later: Vec::new(),
             carried_from: 0,
+            fn_overflow: None,
+            fn_note_floors: Vec::new(),
         };
     };
     let dy = next - part.base;
@@ -1052,12 +1657,15 @@ fn region_part(slot: &Slot, open: &Open, next: Length, carried: &mut Vec<Item>) 
     carried.extend(items);
     SplitCell {
         end: open.bottom,
-        next_end: part.bottom + dy,
+        next_end: part.bottom + dy + close_margin,
         keeps: true,
         continues: true,
         page_part: None,
+        next_notes: part.notes.clone(),
         later: Vec::new(),
         carried_from: 0,
+        fn_overflow: None,
+        fn_note_floors: Vec::new(),
     }
 }
 

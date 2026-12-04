@@ -1,0 +1,17 @@
+== human: exit 0
+-- stdout
+no finding
+-- stderr
+next: foffice read $DIR/valid.docx
+== agent: exit 0
+-- stdout
+severity	kind	part	at	message
+-- stderr
+next: foffice read $DIR/valid.docx
+== json: exit 0
+-- stdout
+{"error_count":0,"file":"$DIR/valid.docx","findings":[],"warning_count":0}
+-- stderr
+== quiet: exit 0
+-- stdout
+-- stderr

@@ -252,3 +252,39 @@ fn tests_a_chain_only_at_its_first_block() {
     let body = kept("a") + &kept("b") + &table("", &[2000], &rows) + &kept("y") + &p("z");
     assert_eq!(pages(&body, NORMAL, "abyz"), [0, 0, 0, 1]);
 }
+
+#[test]
+fn oversized_kept_row_moves_whole_in_mode_15_only() {
+    // A kept paragraph at the top of page 0 followed by a kept row taller than the page:
+    // in mode 15 the kept row does not split on a non-empty page and moves to page 1 (then splits
+    // across pages 1 and 2); in mode 14 the already-chained kept row splits on page 0.
+    let tall = kept("c") + &p("r").repeat(70);
+    let body = kept("a") + &table("", &[2000], &[("", &[&tall])]) + &p("z");
+    let m15 = lay_out(&body, NORMAL, Some(15));
+    assert_eq!(
+        (find(&m15, 'a').0, find(&m15, 'c').0, find(&m15, 'z').0),
+        (0, 1, 2)
+    );
+    let m14 = lay_out(&body, NORMAL, Some(14));
+    assert_eq!(
+        (find(&m14, 'a').0, find(&m14, 'c').0, find(&m14, 'z').0),
+        (0, 0, 1)
+    );
+    // A mode-15 w:tblHeader row without w:keepNext also moves whole off a non-empty page.
+    let hdr_tall = p("c") + &p("r").repeat(70);
+    let hdr_body = kept("a")
+        + &table(
+            "",
+            &[2000],
+            &[("<w:tblHeader/>", &[&hdr_tall]), ("", &[&p("z")])],
+        );
+    let hdr_m15 = lay_out(&hdr_body, NORMAL, Some(15));
+    assert_eq!(
+        (
+            find(&hdr_m15, 'a').0,
+            find(&hdr_m15, 'c').0,
+            find(&hdr_m15, 'z').0
+        ),
+        (0, 1, 2)
+    );
+}

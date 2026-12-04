@@ -1,12 +1,34 @@
 //! Endnotes, which follow the text at the end of the document.
 
-use crate::body::{NoteId, NoteMark};
+use f_office_units::Length;
+
+use crate::body::{Block, NoteId, NoteMark};
 use crate::note_setup::NoteLabel;
 
-use super::Layout;
+use super::notes::NumberedNote;
+use super::output::PassOutput;
+use super::{Layout, Story, StoryKind, StoryNumbers, decisions};
 
 #[cfg(test)]
 mod tests;
+
+/// State of the listed endnote `continuationNotice` while laying out endnotes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EndnoteNotice {
+    /// Required bottom-of-page room of the listed endnote continuation notice (`Length::ZERO`
+    /// when no listed continuation notice exists).
+    pub(super) active: Length,
+    /// Room reserved on the current page (`active` when remaining endnotes overflow the
+    /// current page, `Length::ZERO` on the final endnote page).
+    pub(super) room: Length,
+    /// Index in `output.endnotes` of the endnote currently being laid out.
+    pub(super) index: usize,
+    /// Whether at least one endnote line has been placed on the current page.
+    pub(super) has_line: bool,
+    /// Set when a page break happens so the next endnote re-evaluates whether the remaining
+    /// notes fit on the new page without a continuation notice.
+    pub(super) recheck_next: bool,
+}
 
 impl Layout<'_> {
     /// The label of an endnote: of the referenced one, numbered at its first reference as the
@@ -29,6 +51,138 @@ impl Layout<'_> {
         label
     }
 
+    /// Required bottom-of-page room of the endnote `continuationNotice` story when `endnotes.xml`
+    /// defines one and `word/settings.xml` lists its ID under `<w:endnotePr>`.
+    fn active_endnote_notice_room(&self) -> Length {
+        let Some(id) = self.context.endnotes.continuation_notice_id else {
+            return Length::ZERO;
+        };
+        let blocks = &self.context.endnotes.continuation_notice;
+        if blocks.is_empty() || !self.settings.listed_endnotes.contains(id) {
+            return Length::ZERO;
+        }
+        self.measure_endnote_notice(blocks)
+    }
+
+    /// Whether all `remaining` endnotes fit on the current page from `self.y` without reserving
+    /// continuation-notice room.
+    pub(super) fn endnotes_fit_on_page(&self, remaining: &[NumberedNote]) -> bool {
+        let limit = self.page_bottom() - self.notes_height();
+        let mut section = self.section;
+        section.line_numbers = None;
+        section.right_to_left = false;
+        section.top = self.y;
+        section.height = super::pages::ENDLESS_STORY_HEIGHT;
+        section.bottom = Length::ZERO;
+        let mut layout = Layout::story(
+            (self.stories, self.stories),
+            &section,
+            0,
+            self.shaper.fork(),
+            self.numbering
+                .with_counters(self.numbering.counters().clone()),
+        );
+        layout.output = PassOutput::for_story();
+        layout.previous.clone_from(&self.previous);
+        layout.after_break = self.after_break;
+        layout.y_rest = self.y_rest;
+        for (offset, note) in remaining.iter().enumerate() {
+            let Some(blocks) = self.context.endnotes.by_id.get(&note.id) else {
+                continue;
+            };
+            layout.endnote = Some(note.label);
+            layout.blocks(blocks);
+            let is_last = offset + 1 == remaining.len();
+            let end = if is_last && matches!(blocks.last(), Some(Block::Paragraph(_))) {
+                layout.last_line_text_end
+            } else {
+                layout.y
+            };
+            if end > limit {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Refreshes the reserved continuation-notice room on the current page for the remaining
+    /// endnotes starting at `start`.
+    pub(super) fn refresh_endnote_notice_room(&mut self, start: usize) {
+        if self.endnote_notice.active == Length::ZERO {
+            self.endnote_notice.room = Length::ZERO;
+            return;
+        }
+        let notes = self.output.endnotes.clone();
+        let remaining = notes.get(start..).unwrap_or(&[]);
+        self.endnote_notice.room = if self.endnotes_fit_on_page(remaining) {
+            Length::ZERO
+        } else {
+            self.endnote_notice.active
+        };
+    }
+
+    /// Places the listed endnote `continuationNotice` at the foot of a continuing endnote page.
+    pub(super) fn place_endnote_continuation_notice(&mut self) {
+        if self.endnote.is_none()
+            || !self.endnote_notice.has_line
+            || self.endnote_notice.room == Length::ZERO
+        {
+            return;
+        }
+        let own = if self.columns.len() > 1 {
+            Length::ZERO
+        } else {
+            self.own_space_before
+        };
+        let trailing_after = self.previous.as_ref().map_or(Length::ZERO, |p| p.after);
+        let top = self.y - own + trailing_after;
+        let blocks = self.context.endnotes.continuation_notice.clone();
+        let section = self.section;
+        let story = Story {
+            kind: StoryKind::EndnoteContinuationNotice,
+            numbers: StoryNumbers::PAGE_ONE,
+        };
+        let (items, _, lines) = self.placed_story(&section, &blocks, top, story);
+        self.items.extend(items);
+        self.output.placed.extend(lines);
+    }
+
+    /// Whether the first endnote may start below the separator that ends at `below`: where the
+    /// target keeps the separator with the first endnote ([`decisions::kept_note_start`]),
+    /// whether the lines of its first paragraph that may stand at the foot of a page fit there,
+    /// and otherwise always. An endnote that starts with a table is not checked.
+    fn first_endnote_fits(&mut self, below: Length) -> bool {
+        let context = self.context;
+        let Some(note) = self
+            .output
+            .endnotes
+            .first()
+            .map(|note| (note.id, note.label))
+        else {
+            return true;
+        };
+        let start = context
+            .endnotes
+            .by_id
+            .get(&note.0)
+            .and_then(|blocks| match blocks.first() {
+                Some(Block::Paragraph(paragraph)) => Some(paragraph),
+                _ => None,
+            });
+        let Some(paragraph) = start.and_then(|p| decisions::kept_note_start(&context.quirks, p))
+        else {
+            return true;
+        };
+        // The check resolves the paragraph once more, so the list counters go back after it.
+        let numbering = self.numbering.clone();
+        self.endnote = Some(note.1);
+        let resolved = self.resolve(paragraph);
+        let fits = self.first_lines_fit(paragraph, &resolved, below);
+        self.endnote = None;
+        self.numbering = numbering;
+        fits
+    }
+
     /// Lays out the separator and then each referenced endnote after the text.
     ///
     /// Paragraph spacing does not collapse across the body-to-separator or
@@ -36,21 +190,57 @@ impl Layout<'_> {
     /// above the separator, the separator's leading space before is dropped from Word 2013 on
     /// (and kept in earlier modes), and the separator's trailing space after stays above the
     /// first endnote's space before.
+    ///
+    /// In compatibility mode 15+ after a multi-column final section, the body columns are
+    /// balanced above the endnotes, the separator starts in column 0 below the longest balanced
+    /// body column (or on a new page when the separator and first endnote do not fit), and the
+    /// endnote paragraphs balance across the section's columns below the separator.
     pub(super) fn endnotes_flow(&mut self) {
         if self.output.endnotes.is_empty() {
             return;
         }
+        let balance_columns = self.uses_modern_floating_layout() && self.columns.len() > 1;
         self.section_previous = None;
         if let Some(previous) = self.previous.take() {
             self.advance_space(previous.after);
         }
-        let separator = self.context.endnotes.separator.clone();
         self.output.story_parts.current = super::StoryPart::Endnotes;
+        self.place_endnote_separator(balance_columns);
+        let active = self.active_endnote_notice_room();
+        self.endnote_notice = EndnoteNotice {
+            active,
+            ..EndnoteNotice::default()
+        };
+        let notes = self.output.endnotes.clone();
+        if balance_columns {
+            self.balanced_endnotes(&notes);
+        } else {
+            self.flow_endnotes_from(&notes, (0, super::columns::BlockStart::default()));
+        }
+        self.endnote = None;
+        self.endnote_notice = EndnoteNotice::default();
+        self.output.story_parts.current = super::StoryPart::Own;
+    }
+
+    /// Places the endnote separator (resetting columns below balanced body columns when
+    /// `balance_columns` is set) and prepares column tops for the endnote paragraphs below it.
+    fn place_endnote_separator(&mut self, balance_columns: bool) {
+        if balance_columns {
+            self.paint_column_separators();
+            self.clip_column_pictures();
+            self.first_column();
+        }
+        let separator = self.context.endnotes.separator.clone();
         let drop_before = self.after_break || self.drops_leading_break_space();
         if !separator.is_empty() && !self.page_has_no_line() {
             let height = self.measure_endnote_separator(&separator, drop_before);
-            if self.y + height > self.body_end() {
-                self.next_column();
+            let below = self.y + height;
+            if below > self.body_end() || !self.first_endnote_fits(below) {
+                if balance_columns {
+                    self.new_page();
+                } else {
+                    self.next_column();
+                }
             }
         }
         self.after_break = drop_before;
@@ -59,15 +249,38 @@ impl Layout<'_> {
             self.advance_space(previous.after);
         }
         self.after_break = false;
-        let notes = self.output.endnotes.clone();
-        for note in &notes {
+        if balance_columns {
+            self.first_column();
+        }
+    }
+
+    /// Lays out `notes` starting at `(start_note, first_block)`.
+    pub(super) fn flow_endnotes_from(
+        &mut self,
+        notes: &[super::notes::NumberedNote],
+        start: (usize, super::columns::BlockStart),
+    ) {
+        let (start_note, first_block) = start;
+        self.endnote_notice.recheck_next = false;
+        self.refresh_endnote_notice_room(start_note);
+        for (index, note) in notes.iter().enumerate().skip(start_note) {
             let Some(blocks) = self.context.endnotes.by_id.get(&note.id).cloned() else {
                 continue;
             };
+            self.endnote_notice.index = index;
+            if self.endnote_notice.recheck_next {
+                self.endnote_notice.recheck_next = false;
+                self.refresh_endnote_notice_room(index);
+            }
+            self.note_endnote_index(index);
             self.endnote = Some(note.label);
-            self.blocks(&blocks);
+            let block_start = if index == start_note {
+                first_block
+            } else {
+                super::columns::BlockStart::default()
+            };
+            self.blocks_from(&blocks, block_start);
         }
         self.endnote = None;
-        self.output.story_parts.current = super::StoryPart::Own;
     }
 }

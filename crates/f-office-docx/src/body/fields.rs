@@ -11,8 +11,8 @@ use super::field_code::{
 };
 use super::links::{Hyperlink, LinkMark};
 use super::{
-    Block, CodePart, CodeRun, Content, DateField, DocProperty, FileNameField, IfField, NumberRef,
-    PageRef, Run, StyleRef, TextCase, paragraphs_mut,
+    Block, CodePart, CodeRun, Content, DateField, DocProperty, DropDownMark, FileNameField,
+    IfField, NumberRef, PageRef, Run, StyleRef, TextCase, paragraphs_mut,
 };
 use crate::params::{MAX_FIELD_DEPTH, TEXT_BUFFER_MARK_LENGTH};
 use crate::props::{CodeFormat, RunProps};
@@ -375,54 +375,18 @@ pub(super) fn resolve_fields(reader: &mut PartReader, blocks: &mut [Block], upda
         saved_date: reader.saved_date_picture(),
         ..Fields::default()
     };
-    for (index, run) in paragraphs
-        .iter_mut()
-        .flat_map(|p| p.runs.iter_mut())
-        .enumerate()
-    {
-        fields.run = index;
-        let content = std::mem::take(&mut run.content);
-        // A simple field (`w:fldSimple`) has no run of its code: its marker holds the code
-        // and the separator together. Outside a header or footer its result keeps the
-        // direction of its own run.
-        let simple = simple_field_start(run, &content);
-        fields.run_rtl = (!simple).then(|| run.props.rtl.unwrap_or(false));
-        fields.result_rtl = None;
-        let codes = content
-            .iter()
-            .any(|item| matches!(item, Content::FieldCode(_)));
-        fields.run_code = (!simple && codes).then(|| CodeRun {
-            style: run.style.clone(),
-            props: run.props.clone(),
-        });
-        fields.result_format = None;
-        // The marks and the code of the fields leave the run's content but stay in Word's text,
-        // and so does the stored result that a computed value replaces.
-        run.buffer_only.characters += crate::buffers::field_characters(&content);
-        let before = fields.open_marks();
-        for item in content {
-            fields.push(item, &mut run.content);
+    let mut index = 0usize;
+    for paragraph in &mut paragraphs {
+        for run in &mut paragraph.runs {
+            resolve_run(&mut fields, index, run);
+            index += 1;
         }
-        run.links.append(&mut fields.links);
-        let after = fields.open_marks();
-        run.buffer_only.open += after;
-        run.buffer_only.held += before.min(after);
-        run.buffer_only.characters += std::mem::take(&mut fields.stored_characters);
-        // A run that shows a page number or page count that Word computes has the direction
-        // of `Updates::result_direction`.
-        if fields.result_rtl.is_some() {
-            run.props.field_rtl = fields.result_rtl;
+        // A paragraph mark that falls inside an open field's code (between `begin` and `separate`
+        // or `end`) is hidden with the field code.
+        if fields.in_code() {
+            paragraph.props.mark.hidden = Some(true);
+            paragraph.props.internal.set_field_code_mark();
         }
-        if std::mem::take(&mut fields.form_text) {
-            run.props.form_text = Some(true);
-        }
-        // A run that shows a page number or page count keeps the format of the field's code run,
-        // which layout gives it where the target says so.
-        run.code_format = fields
-            .result_format
-            .take()
-            .map(Box::new)
-            .or(run.code_format.take());
     }
     // The run that shows a check box keeps the format of the field's code run too, which is
     // known only after that run: layout gives it to the box where the target says so.
@@ -445,6 +409,53 @@ pub(super) fn resolve_fields(reader: &mut PartReader, blocks: &mut [Block], upda
         }
     }
     reader.limit_reached_times(Limit::FieldDepth, fields.too_deep);
+}
+
+/// Resolves all field markers and content inside a single run, updating `fields`.
+fn resolve_run(fields: &mut Fields, index: usize, run: &mut Run) {
+    fields.run = index;
+    let content = std::mem::take(&mut run.content);
+    // A simple field (`w:fldSimple`) has no run of its code: its marker holds the code
+    // and the separator together. Outside a header or footer its result keeps the
+    // direction of its own run.
+    let simple = simple_field_start(run, &content);
+    fields.run_rtl = (!simple).then(|| run.props.rtl.unwrap_or(false));
+    fields.result_rtl = None;
+    let codes = content
+        .iter()
+        .any(|item| matches!(item, Content::FieldCode(_)));
+    fields.run_code = (!simple && codes).then(|| CodeRun {
+        style: run.style.clone(),
+        props: run.props.clone(),
+    });
+    fields.result_format = None;
+    // The marks and the code of the fields leave the run's content but stay in Word's text,
+    // and so does the stored result that a computed value replaces.
+    run.buffer_only.characters += crate::buffers::field_characters(&content);
+    let before = fields.open_marks();
+    for item in content {
+        fields.push(item, &mut run.content);
+    }
+    run.links.append(&mut fields.links);
+    let after = fields.open_marks();
+    run.buffer_only.open += after;
+    run.buffer_only.held += before.min(after);
+    run.buffer_only.characters += std::mem::take(&mut fields.stored_characters);
+    // A run that shows a page number or page count that Word computes has the direction
+    // of `Updates::result_direction`.
+    if fields.result_rtl.is_some() {
+        run.props.field_rtl = fields.result_rtl;
+    }
+    if std::mem::take(&mut fields.form_text) {
+        run.props.form_text = Some(true);
+    }
+    // A run that shows a page number or page count keeps the format of the field's code run,
+    // which layout gives it where the target says so.
+    run.code_format = fields
+        .result_format
+        .take()
+        .map(Box::new)
+        .or(run.code_format.take());
 }
 
 /// Whether `run`, with its `content`, is the marker that the reader of runs writes for the start
@@ -623,6 +634,11 @@ impl Field {
         field_code::kind(&self.code).is_some_and(|kind| kind.eq_ignore_ascii_case(FORM_TEXT))
     }
 
+    /// Whether the field is a drop-down form field (`FORMDROPDOWN`).
+    fn is_form_drop_down(&self) -> bool {
+        field_code::kind(&self.code).is_some_and(|kind| kind.eq_ignore_ascii_case(FORM_DROP_DOWN))
+    }
+
     /// The format that the computed `value` of the field takes from its code run: for a page
     /// number, page count, `STYLEREF` or `FILENAME` field, when the code has no
     /// `\* MERGEFORMAT`. Word for Windows lays out and draws the value with the size, face,
@@ -666,8 +682,7 @@ impl Field {
         bookmarks: &BTreeSet<String>,
     ) -> Option<Content> {
         if let Some(entry) = self.drop_down.take()
-            && field_code::kind(&self.code)
-                .is_some_and(|kind| kind.eq_ignore_ascii_case(FORM_DROP_DOWN))
+            && self.is_form_drop_down()
         {
             return Some(Content::Text(entry));
         }
@@ -915,7 +930,13 @@ impl Fields {
                 linked = true;
             }
         }
-        out.push(value);
+        if field.is_form_drop_down() && matches!(value, Content::Text(_)) {
+            out.push(Content::DropDownMark(DropDownMark::Start));
+            out.push(value);
+            out.push(Content::DropDownMark(DropDownMark::End));
+        } else {
+            out.push(value);
+        }
         linked
     }
 
@@ -987,7 +1008,13 @@ impl Fields {
             let direction = updates.result_direction(&value, field.code_rtl);
             self.result_rtl = direction.or(self.result_rtl);
             self.result_format = field.value_format(&value).or(self.result_format.take());
-            out.push(*value);
+            if field.is_form_drop_down() && matches!(*value, Content::Text(_)) {
+                out.push(Content::DropDownMark(DropDownMark::Start));
+                out.push(*value);
+                out.push(Content::DropDownMark(DropDownMark::End));
+            } else {
+                out.push(*value);
+            }
         }
     }
 

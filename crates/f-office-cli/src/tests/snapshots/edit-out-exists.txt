@@ -1,0 +1,16 @@
+== human: exit 7
+-- stdout
+-- stderr
+error[output-exists]: $DIR/edited-human.docx exists: pass --overwrite to overwrite it, or choose another --out
+== agent: exit 7
+-- stdout
+-- stderr
+error[output-exists]: $DIR/edited-agent.docx exists: pass --overwrite to overwrite it, or choose another --out
+== json: exit 7
+-- stdout
+-- stderr
+{"code":7,"error":"output-exists","message":"$DIR/edited-json.docx exists: pass --overwrite to overwrite it, or choose another --out"}
+== quiet: exit 7
+-- stdout
+-- stderr
+error[output-exists]: $DIR/edited-quiet.docx exists: pass --overwrite to overwrite it, or choose another --out

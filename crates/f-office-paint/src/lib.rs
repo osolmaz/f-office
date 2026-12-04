@@ -227,8 +227,9 @@ pub enum GroupPlaces {
     Cell,
     /// The page's items whose every point the writer places, such as the pictures of an art
     /// border: as for [`Self::Page`], and it also moves the points of the group's clip and of
-    /// the paths that the group holds by its offsets, as it moves a filled rectangle's edges,
-    /// and writes them with its digits, without holding them on steps.
+    /// the paths that the group holds, and the edges of its upright pictures, by its offsets, as
+    /// it moves a filled rectangle's edges, and writes them with its digits, without holding
+    /// them on steps.
     Points,
     /// Filled rectangles that the writer fills and strokes with an outline `width` wide, such
     /// as the rectangles of an art border's pictures: the writer places each edge at its own
@@ -1473,14 +1474,29 @@ fn page_entry(
     Some(Binary32::nearest(numerator, denominator))
 }
 
-/// Moves a filled rectangle's left and right edges by the writer's horizontal offset `across`
-/// of each edge's place, on a page `width` wide.
-fn offset_rect(rect: &mut Rect, across: Offset, width: Length) {
-    let right = rect.x.units() + rect.width.units();
-    let left = rect.x.units() + across.of(rect.x.units(), width.units());
-    let right = right + across.of(right, width.units());
-    rect.x = Length::from_units(left);
-    rect.width = Length::from_units(right - left);
+/// A box's left edge, top edge, width and height, `(x, y, wide, tall)`, with each edge moved by
+/// the writer's horizontal offset `across` or vertical offset `down` of its place, on a page
+/// `width` by `height`.
+fn offset_box(
+    (x, y, wide, tall): (Length, Length, Length, Length),
+    (across, down): (Offset, Offset),
+    (width, height): (Length, Length),
+) -> (Length, Length, Length, Length) {
+    let moved = |place: i64, offset: Offset, side: Length| place + offset.of(place, side.units());
+    let (left, right) = (
+        moved(x.units(), across, width),
+        moved(x.units() + wide.units(), across, width),
+    );
+    let (top, bottom) = (
+        moved(y.units(), down, height),
+        moved(y.units() + tall.units(), down, height),
+    );
+    (
+        Length::from_units(left),
+        Length::from_units(top),
+        Length::from_units(right - left),
+        Length::from_units(bottom - top),
+    )
 }
 
 /// A number as a fraction: its numerator and its denominator, which is positive.
@@ -2257,9 +2273,9 @@ impl Writer {
 
     /// Moves the filled rectangles of a page by the writer's horizontal and vertical offsets,
     /// its glyphs' baselines by the vertical one, and the points of a table cell's clip
-    /// ([`GroupPlaces::Cell`]) and of a group whose every point the writer places
-    /// ([`GroupPlaces::Points`]) as a rectangle's edges, and each edge of a stroked rectangle
-    /// ([`GroupPlaces::Stroked`]) at its own place.
+    /// ([`GroupPlaces::Cell`]) and the points and the upright pictures' edges of a group whose
+    /// every point the writer places ([`GroupPlaces::Points`]) as a rectangle's edges, and each
+    /// edge of a stroked rectangle ([`GroupPlaces::Stroked`]) at its own place.
     fn offset_items(&self, page: &mut Page) {
         let (width, height) = (page.width, page.height);
         let (across, down_offset) = self.page_offsets(width, height, page.orientation);
@@ -2272,12 +2288,11 @@ impl Writer {
         };
         offset_all(&mut page.items, &|item| match item {
             Item::Rect(rect) => {
-                offset_rect(rect, across, width);
-                let bottom = Length::from_units(rect.y.units() + rect.height.units());
-                let top = down(rect.y);
-                let bottom = down(bottom);
-                rect.y = top;
-                rect.height = Length::from_units(bottom.units() - top.units());
+                (rect.x, rect.y, rect.width, rect.height) = offset_box(
+                    (rect.x, rect.y, rect.width, rect.height),
+                    (across, down_offset),
+                    (width, height),
+                );
             }
             Item::Glyphs(run) => {
                 for glyph in &mut run.glyphs {
@@ -2290,6 +2305,7 @@ impl Writer {
             }
             Item::Group(group) if group.places == GroupPlaces::Points => {
                 group.points_mut().for_each(place);
+                place_pictures(&mut group.items, (across, down_offset), (width, height));
             }
             Item::Group(group) if matches!(group.places, GroupPlaces::Stroked { .. }) => {
                 place_edges(&mut group.items, (across, down_offset), (width, height));
@@ -2367,6 +2383,20 @@ fn offset_all(items: &mut [Item], place: &dyn Fn(&mut Item)) {
             offset_all(group.placed_items(), place);
         }
         place(item);
+    }
+}
+
+/// Moves the edges of each upright picture of the `items` of a group whose every point the
+/// writer places ([`GroupPlaces::Points`]) as a filled rectangle's edges, by the writer's offsets
+/// across and down, `offsets`, on a page of the size `page`.
+fn place_pictures(items: &mut [Item], offsets: (Offset, Offset), page: (Length, Length)) {
+    for item in items {
+        if let Item::Image(image) = item
+            && image.turn.is_none()
+        {
+            (image.x, image.y, image.width, image.height) =
+                offset_box((image.x, image.y, image.width, image.height), offsets, page);
+        }
     }
 }
 
@@ -4286,6 +4316,78 @@ mod tests {
         assert_eq!(clip.map(|clip| clip.commands), Some(edges));
         let (kept, _) = items(&list.pages[1]);
         assert_eq!(kept[1], path);
+    }
+
+    #[test]
+    fn moves_the_upright_pictures_of_a_group_of_points_as_a_rectangles_edges() {
+        use super::{Group, GroupPlaces, Image, ImageItem, Item, Rect, Rgb};
+        // A picture and a filled rectangle with the same edges, in a group whose every point
+        // the writer places: the picture moves with the rectangle. A picture of the page, and
+        // one in a group of the page's items, keep their places.
+        let offset = WriterOffset::EveryPage(Offset::Share {
+            share: 2,
+            bias: 0,
+            step: 10,
+        });
+        let writer = Writer::new(Length::from_units(10))
+            .unwrap()
+            .with_horizontal_offset(offset)
+            .with_vertical_offset(offset);
+        let u = Length::from_units;
+        let (x, y, width, height) = (u(300), u(900), u(200), u(400));
+        let picture = ImageItem {
+            x,
+            y,
+            width,
+            height,
+            clip: None,
+            turn: None,
+            image: Image::new(vec![0]),
+        };
+        let fill = Item::Rect(Rect {
+            x,
+            y,
+            width,
+            height,
+            color: Rgb::BLACK,
+        });
+        let group = |places| {
+            Item::Group(Group {
+                items: vec![Item::Image(picture.clone()), fill.clone()],
+                clip: None,
+                places,
+            })
+        };
+        let mut list = DisplayList {
+            pages: vec![Page {
+                width: u(1000),
+                height: u(2000),
+                items: vec![
+                    group(GroupPlaces::Points),
+                    group(GroupPlaces::Page),
+                    Item::Image(picture.clone()),
+                ],
+                ..sample_page()
+            }],
+        };
+        writer.finish(&mut list);
+        let items = &list.pages[0].items;
+        let Item::Group(placed) = &items[0] else {
+            unreachable!("the page holds a group first")
+        };
+        let [Item::Image(moved), Item::Rect(rect)] = placed.items.as_slice() else {
+            unreachable!("the group holds a picture and a rectangle")
+        };
+        assert_ne!((rect.x, rect.y), (x, y));
+        assert_eq!(
+            (moved.x, moved.y, moved.width, moved.height),
+            (rect.x, rect.y, rect.width, rect.height)
+        );
+        let Item::Group(page_group) = &items[1] else {
+            unreachable!("the page holds a group second")
+        };
+        assert_eq!(page_group.items[0], Item::Image(picture.clone()));
+        assert_eq!(items[2], Item::Image(picture));
     }
 
     /// The writer offset of a Letter page of Word for Windows across: 4.72515 steps over the

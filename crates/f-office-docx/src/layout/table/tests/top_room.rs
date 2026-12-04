@@ -260,3 +260,160 @@ fn includes_bottom_border_space_below_the_last_row() {
     let list_none = lay_out(&body_none, NORMAL, None);
     assert_eq!(at(&list_none, 'e').1, base(1440 + 200 + 120));
 }
+
+#[test]
+fn vmerge_uses_closing_row_bottom_margin_for_height() {
+    let tc_bot = |vm: &str, bot: u32, content: &str| {
+        format!(
+            r#"<w:tcPr>{vm}<w:tcMar><w:top w:w="0" w:type="dxa"/><w:bottom w:w="{bot}" w:type="dxa"/></w:tcMar></w:tcPr>{content}"#
+        )
+    };
+    let three = format!("{}{}{}", p("a"), p("b"), p("c"));
+    // Starting row sibling has 200 twips bottom margin, closing row has 0 -> no extra 200 twips.
+    let body1 = table(
+        "",
+        &[1000, 1000],
+        &[
+            (
+                "",
+                &[
+                    &tc_bot(r#"<w:vMerge w:val="restart"/>"#, 0, &three),
+                    &tc_bot("", 200, &p("x")),
+                ],
+            ),
+            (
+                "",
+                &[&tc_bot("<w:vMerge/>", 0, "<w:p/>"), &tc_bot("", 0, &p("y"))],
+            ),
+        ],
+    ) + &p("z");
+    assert_eq!(
+        at(&lay_out(&body1, NORMAL, Some(15)), 'z').1,
+        base(1440 + 600)
+    );
+
+    // Starting row has 0 bottom margin, closing row sibling has 200 twips -> adds 200 twips.
+    let body2 = table(
+        "",
+        &[1000, 1000],
+        &[
+            (
+                "",
+                &[
+                    &tc_bot(r#"<w:vMerge w:val="restart"/>"#, 0, &three),
+                    &tc_bot("", 0, &p("x")),
+                ],
+            ),
+            (
+                "",
+                &[
+                    &tc_bot("<w:vMerge/>", 0, "<w:p/>"),
+                    &tc_bot("", 200, &p("y")),
+                ],
+            ),
+        ],
+    ) + &p("z");
+    assert_eq!(
+        at(&lay_out(&body2, NORMAL, Some(15)), 'z').1,
+        base(1440 + 800)
+    );
+}
+
+#[test]
+fn vmerge_uses_closing_row_bottom_margin_for_bottom_alignment() {
+    let tc_bot = |extra: &str, bot: u32, content: &str| {
+        format!(
+            r#"<w:tcPr>{extra}<w:tcMar><w:top w:w="0" w:type="dxa"/><w:bottom w:w="{bot}" w:type="dxa"/></w:tcMar></w:tcPr>{content}"#
+        )
+    };
+    let three = format!("{}{}{}", p("1"), p("2"), p("3"));
+    let start_pad = table(
+        "",
+        &[1000, 1000],
+        &[
+            (
+                "",
+                &[
+                    &tc_bot(
+                        r#"<w:vMerge w:val="restart"/><w:vAlign w:val="bottom"/>"#,
+                        0,
+                        &p("m"),
+                    ),
+                    &tc_bot("", 240, &p("x")),
+                ],
+            ),
+            (
+                "",
+                &[&tc_bot("<w:vMerge/>", 0, "<w:p/>"), &tc_bot("", 0, &three)],
+            ),
+        ],
+    );
+    let list1 = lay_out(&start_pad, NORMAL, Some(15));
+    assert_eq!(at(&list1, 'm').1, at(&list1, '3').1);
+
+    let close_pad = table(
+        "",
+        &[1000, 1000],
+        &[
+            (
+                "",
+                &[
+                    &tc_bot(
+                        r#"<w:vMerge w:val="restart"/><w:vAlign w:val="bottom"/>"#,
+                        0,
+                        &p("m"),
+                    ),
+                    &tc_bot("", 0, &p("x")),
+                ],
+            ),
+            (
+                "",
+                &[
+                    &tc_bot("<w:vMerge/>", 0, "<w:p/>"),
+                    &tc_bot("", 240, &three),
+                ],
+            ),
+        ],
+    );
+    let list2 = lay_out(&close_pad, NORMAL, Some(15));
+    assert_eq!(at(&list2, 'm').1, at(&list2, '3').1);
+}
+
+#[test]
+fn table_style_tcmar_beats_tbl_cell_mar_and_yields_to_direct_tcmar() {
+    let styles = format!(
+        r#"{NORMAL}<w:style w:type="table" w:styleId="Pad">
+          <w:tcPr><w:tcMar><w:top w:w="300" w:type="dxa"/><w:bottom w:w="300" w:type="dxa"/></w:tcMar></w:tcPr>
+          <w:tblStylePr w:type="firstRow"><w:tcPr><w:tcMar><w:top w:w="400" w:type="dxa"/></w:tcMar></w:tcPr></w:tblStylePr>
+        </w:style>"#
+    );
+    let props = r#"<w:tblStyle w:val="Pad"/><w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/></w:tblCellMar><w:tblLook w:val="0020" w:firstRow="1"/>"#;
+    let body = table(
+        props,
+        &[2000],
+        &[
+            ("", &[&cell("", "a")]),
+            ("", &[&cell("", "b")]),
+            (
+                "",
+                &[&format!(
+                    r#"<w:tcPr><w:tcMar><w:top w:w="100" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/></w:tcMar></w:tcPr>{}"#,
+                    p("c")
+                )],
+            ),
+        ],
+    ) + &p("z");
+    let list = lay_out(&body, &styles, Some(15));
+    // Row 0 takes firstRow top=400 and style bottom=300; row 1 takes style top/bottom=300 over
+    // direct tblCellMar=100; row 2's direct tcMar=100 overrides style tcMar=300.
+    assert_eq!(at(&list, 'a').1, base(1440 + 400));
+    assert_eq!(at(&list, 'b').1, base(1440 + 400 + 200 + 300 + 300));
+    assert_eq!(
+        at(&list, 'c').1,
+        base(1440 + 400 + 200 + 300 + 300 + 200 + 300 + 100)
+    );
+    assert_eq!(
+        at(&list, 'z').1,
+        base(1440 + 400 + 200 + 300 + 300 + 200 + 300 + 100 + 200 + 100)
+    );
+}

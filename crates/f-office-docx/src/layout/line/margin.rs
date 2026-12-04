@@ -30,9 +30,13 @@ impl Layout<'_> {
         if self.column.cell.is_some() || flags.suppress_line_numbers {
             return;
         }
-        // The paragraph that ends a section before a new page has no number and does not
-        // count when it holds nothing. With a space, it counts.
-        if flags.section_end && line.placed.is_empty() {
+        // An empty paragraph that ends a section before a new page has no number and does not
+        // count when preceded by another paragraph in the same section (or by a table in modes
+        // that drop the line after a table). When it is the only block of its section, or follows
+        // a table in a mode that keeps that line, it counts and draws a number. With a space, it
+        // counts.
+        if flags.section_end && !props.internal.section_end_line_number() && line.placed.is_empty()
+        {
             return;
         }
         let page = self.output.pages.len();
@@ -92,10 +96,11 @@ impl Layout<'_> {
             space_extra: Length::ZERO,
             space_rest: Length::ZERO,
             counted_shares: None,
-            mark_shrink: Length::ZERO,
+            mark_shrink: super::shift::MarkShrink::None,
             mark_sides: super::shift::MarkSides::BlankHalf,
             end_share: super::shift::EndMarkShare::default(),
-            gap_extra: Length::ZERO,
+            auto_space: super::shift::AutoSpaceSpread::default(),
+            gap_extra: super::shift::GapExtra::default(),
             narrowing: None,
             drop: Length::ZERO,
             anchor_bottom: None,

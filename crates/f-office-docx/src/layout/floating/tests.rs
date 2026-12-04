@@ -1525,6 +1525,42 @@ fn empty_header_lines_wrap_in_mode_15_and_stay_before_mode_15() {
 }
 
 #[test]
+fn empty_lines_in_header_table_cells_wrap_before_mode_15() {
+    use crate::layout::testing::{NORMAL, lay_out_with_header};
+    let body = "<w:p><w:r><w:t>z</w:t></w:r></w:p>";
+    let box_shape = AnchoredShape {
+        across: ("column", 0),
+        down: ("paragraph", 10 * 12_700),
+        size: (88 * 12_700, 55 * 12_700),
+        wrap: r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+        outline: None,
+        text: None,
+    };
+    let cell_header = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="7360"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="1200"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p><w:r>{}</w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="7360" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#,
+        box_shape.drawing()
+    );
+    let m15 = find(
+        &lay_out_with_header(body, NORMAL, Some(15), Some(&cell_header)),
+        'z',
+    )
+    .2;
+    let m14 = find(
+        &lay_out_with_header(body, NORMAL, Some(14), Some(&cell_header)),
+        'z',
+    )
+    .2;
+    let m12 = find(
+        &lay_out_with_header(body, NORMAL, Some(12), Some(&cell_header)),
+        'z',
+    )
+    .2;
+    // Empty paragraphs inside a header table cell wrap below the in-cell drawing in every mode.
+    assert_eq!(m14, m15);
+    assert_eq!(m12, m15);
+}
+
+#[test]
 fn clears_stacked_square_and_band_wraps_iteratively() {
     let pt = 12_700;
     let shape = |y_pt: i64, w_pt: i64, h_pt: i64, wrap: &'static str| AnchoredShape {
@@ -1897,4 +1933,562 @@ fn draws_pic_sppr_solid_and_group_fill_behind_picture() {
         has_fill,
         "expected inherited #4F81BD group fill behind grouped pic:pic"
     );
+}
+
+fn shape_y_span(page: &f_office_paint::Page) -> ((Length, Length), Vec<Length>) {
+    let mut rect: Option<(Length, Length)> = None;
+    let mut baselines = Vec::new();
+    for item in page.painted() {
+        match item {
+            f_office_paint::Painted::Rect(r) if rect.is_none() => rect = Some((r.y, r.height)),
+            f_office_paint::Painted::Path(p) if rect.is_none() => {
+                let ys = p.commands.iter().filter_map(|cmd| match *cmd {
+                    f_office_paint::PathCommand::MoveTo(pt)
+                    | f_office_paint::PathCommand::LineTo(pt) => Some(pt.y),
+                    _ => None,
+                });
+                let min_y = ys.clone().min().unwrap();
+                let max_y = ys.max().unwrap();
+                rect = Some((min_y, max_y - min_y));
+            }
+            f_office_paint::Painted::Glyphs(run) => {
+                if let Some(g) = run.glyphs.first() {
+                    baselines.push(g.y);
+                }
+            }
+            _ => {}
+        }
+    }
+    (rect.expect("shape fill rect"), baselines)
+}
+
+fn run_autofit_box(
+    cy: i64,
+    (tins, bins): (i64, i64),
+    lines: usize,
+    autofit: &str,
+    align: &str,
+    anchor: &str,
+) -> ((Length, Length), Vec<Length>) {
+    let paras = r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>L</w:t></w:r></w:p>"#
+        .repeat(lines);
+    let body = format!(
+        concat!(
+            r#"<w:p><w:r><w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+            r#"distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">"#,
+            r#"<wp:simplePos x="0" y="0"/>"#,
+            r#"<wp:positionH relativeFrom="page"><wp:align>center</wp:align></wp:positionH>"#,
+            r#"<wp:positionV relativeFrom="page"><wp:align>{align}</wp:align></wp:positionV>"#,
+            r#"<wp:extent cx="2540000" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>"#,
+            r#"<wp:docPr id="1" name="TB"/><wp:cNvGraphicFramePr/>"#,
+            r#"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+            r#"<a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+            r#"<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+            r#"<wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2540000" cy="{cy}"/></a:xfrm>"#,
+            r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="D9E1F2"/></a:solidFill><a:ln><a:noFill/></a:ln></wps:spPr>"#,
+            r#"<wps:txbx><w:txbxContent>{paras}</w:txbxContent></wps:txbx>"#,
+            r#"<wps:bodyPr wrap="none" lIns="0" tIns="{tins}" rIns="0" bIns="{bins}" anchor="{anchor}">{autofit}</wps:bodyPr>"#,
+            r#"</wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#,
+        ),
+        cy = cy,
+        tins = tins,
+        bins = bins,
+        paras = paras,
+        autofit = autofit,
+        align = align,
+        anchor = anchor,
+    );
+    let pass = crate::layout::testing::passes_mode(&body, Some(15));
+    shape_y_span(&pass.list.pages()[0])
+}
+
+#[test]
+fn autofit_textbox_vertical_align_uses_fitted_height() {
+    let page_h = Length::from_points(792).unwrap();
+    let (cy60, ins15) = (60 * 12_700, 15 * 12_700);
+
+    // Shrinking auto-fit box with align="bottom" lands at the bottom of the page regardless of anchor.
+    let ((y_fit_box, h_fit_box), y_fit_b) =
+        run_autofit_box(cy60, (0, ins15), 1, "<a:spAutoFit/>", "bottom", "b");
+    let (_, y_fit_t) = run_autofit_box(cy60, (0, ins15), 1, "<a:spAutoFit/>", "bottom", "t");
+    assert_eq!(y_fit_box + h_fit_box, page_h);
+    assert!(h_fit_box < Length::from_points(60).unwrap());
+    assert_eq!(y_fit_b, y_fit_t);
+
+    // Fixed-height noAutofit control with anchor="t" keeps declared 60 pt height.
+    let ((_, h_nofit), y_nofit) =
+        run_autofit_box(cy60, (0, ins15), 1, "<a:noAutofit/>", "bottom", "t");
+    assert_eq!(h_nofit, Length::from_points(60).unwrap());
+    assert!(y_fit_b[0] > y_nofit[0]);
+
+    // Center-aligned auto-fit box centers its fitted height on the page.
+    let ((y_ctr, h_ctr), _) = run_autofit_box(cy60, (0, ins15), 1, "<a:spAutoFit/>", "center", "t");
+    assert_eq!(
+        (h_ctr, y_ctr),
+        (h_fit_box, (page_h - h_ctr).div_toward_zero(2))
+    );
+}
+
+#[test]
+fn autofit_textbox_grow_and_inset_cap_vertical_align() {
+    let page_h = Length::from_points(792).unwrap();
+    let (cy60, cy20, cy10) = (60 * 12_700, 20 * 12_700, 10 * 12_700);
+    let (ins15, ins8) = (15 * 12_700, 8 * 12_700);
+
+    // Growing auto-fit box (bIns <= cy) lands flush at the bottom with the last line matching 1-line box.
+    let (_, y_one) = run_autofit_box(cy60, (0, ins15), 1, "<a:spAutoFit/>", "bottom", "t");
+    let ((y_grow, h_grow), y_grow_lines) =
+        run_autofit_box(cy20, (0, ins15), 3, "<a:spAutoFit/>", "bottom", "t");
+    assert_eq!(y_grow + h_grow, page_h);
+    assert_eq!((y_grow_lines.len(), y_grow_lines[2]), (3, y_one[0]));
+
+    // When tIns + bIns > cy (16 pt > 10 pt), vertical inset contribution caps at cy (5 pt shorter than bIns=15).
+    let ((y_clamped, h_clamped), _) =
+        run_autofit_box(cy10, (ins8, ins8), 3, "<a:spAutoFit/>", "bottom", "t");
+    assert_eq!(
+        (y_clamped + h_clamped, h_grow - h_clamped),
+        (page_h, Length::from_points(5).unwrap())
+    );
+}
+
+#[test]
+fn negative_indents_do_not_create_wrap_strips_outside_column() {
+    let run = |cx: i64, ph: &str, (ind_l, ind_r): (i64, i64)| {
+        let body = format!(
+            concat!(
+                r#"<w:p><w:pPr><w:ind w:left="{ind_l}" w:right="{ind_r}"/></w:pPr>"#,
+                r#"<w:r><w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+                r#"distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">"#,
+                r#"<wp:simplePos x="0" y="0"/>{ph}"#,
+                r#"<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>"#,
+                r#"<wp:extent cx="{cx}" cy="508000"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#,
+                r#"<wp:wrapSquare wrapText="bothSides"/><wp:docPr id="1" name="S"/><wp:cNvGraphicFramePr/>"#,
+                r#"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+                r#"<a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+                r#"<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+                r#"<wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="508000"/></a:xfrm>"#,
+                r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:bodyPr/></wps:wsp>"#,
+                r#"</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r><w:r><w:t>X</w:t></w:r></w:p>"#,
+            ),
+            cx = cx,
+            ph = ph,
+            ind_l = ind_l,
+            ind_r = ind_r,
+        );
+        let pass = crate::layout::testing::passes_mode(&body, Some(15));
+        let (_, x, y) = find_all(&pass.list, 'X')[0];
+        (x, y)
+    };
+    let full = 5_943_600; // 468 pt = full Letter margin width
+    let ph_left = r#"<wp:positionH relativeFrom="margin"><wp:align>left</wp:align></wp:positionH>"#;
+    let ph_right =
+        r#"<wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH>"#;
+
+    // Full-column wrap pushes text below the drawing even with -54 pt right or left indent,
+    // while a partial-column wrap on the right keeps room inside the column and preserves -54 pt left indent.
+    let (_, y_neg_r) = run(full, ph_left, (0, -1080));
+    let (_, y_neg_l) = run(full, ph_left, (-1080, 0));
+    let (x_partial_l, y_partial_l) = run(2_540_000, ph_right, (-1080, 0));
+    assert!(y_neg_r > y_partial_l && y_neg_l > y_partial_l);
+    assert!(x_partial_l < Length::from_points(72).unwrap().units());
+}
+
+#[test]
+fn keeps_sizerelv_effect_top_offset_when_spautofit_overrides_height() {
+    let run = |rel_v: &str| {
+        let body = format!(
+            concat!(
+                r#"<w:p><w:r><w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+                r#"xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing" "#,
+                r#"distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">"#,
+                r#"<wp:simplePos x="0" y="0"/>"#,
+                r#"<wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>"#,
+                r#"<wp:positionV relativeFrom="paragraph"><wp:posOffset>203200</wp:posOffset></wp:positionV>"#,
+                r#"<wp:extent cx="2286000" cy="1016000"/><wp:effectExtent l="63500" t="63500" r="63500" b="63500"/>"#,
+                r#"<wp:wrapTopAndBottom/><wp:docPr id="1" name="B"/><wp:cNvGraphicFramePr/>"#,
+                r#"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+                r#"<a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+                r#"<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+                r#"<wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2286000" cy="1016000"/></a:xfrm>"#,
+                r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr>"#,
+                r#"<wps:txbx><w:txbxContent><w:p><w:r><w:t>B</w:t></w:r></w:p></w:txbxContent></wps:txbx>"#,
+                r#"<wps:bodyPr lIns="91440" tIns="45720" rIns="91440" bIns="45720" anchor="t"><a:spAutoFit/></wps:bodyPr></wps:wsp>"#,
+                r#"</a:graphicData></a:graphic>{rel_v}</wp:anchor></w:drawing></w:r><w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>Z</w:t></w:r></w:p>"#,
+            ),
+            rel_v = rel_v,
+        );
+        let pass = crate::layout::testing::passes_mode(&body, Some(15));
+        (find(&pass.list, 'B').2, find(&pass.list, 'Z').2)
+    };
+    let five_pt = du(5 * 20);
+    let (b_none, z_none) = run("");
+    let (b_zero, z_zero) = run(
+        r#"<wp14:sizeRelV relativeFrom="margin"><wp14:pctHeight>0</wp14:pctHeight></wp14:sizeRelV>"#,
+    );
+    let (b_rel, z_rel) = run(
+        r#"<wp14:sizeRelV relativeFrom="margin"><wp14:pctHeight>20000</wp14:pctHeight></wp14:sizeRelV>"#,
+    );
+    assert_eq!((b_zero, z_zero), (b_none, z_none));
+    assert_eq!(b_rel - b_none, five_pt);
+    assert_eq!(z_rel - z_none, five_pt);
+}
+
+#[test]
+fn shape_layout_like_ww8_suppresses_vml_stroke_wrap_padding_before_mode_15() {
+    let run = |mode: u32, ww8: bool, pict: &str| {
+        let body_xml = format!(
+            concat!(
+                r#"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                r#"xmlns:v="urn:schemas-microsoft-com:vml" "#,
+                r#"xmlns:w10="urn:schemas-microsoft-com:office:word">"#,
+                r#"<w:p><w:r><w:t>A</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:spacing w:before="200"/></w:pPr><w:r><w:pict>{pict}</w:pict></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Z</w:t></w:r></w:p>"#,
+                r#"</w:body>"#,
+            ),
+            pict = pict,
+        );
+        let doc = crate::layout::testing::parse(&body_xml);
+        let mode_rules =
+            crate::mode::ModeRules::of(crate::mode::CompatibilityMode::read(Some(i64::from(mode))));
+        let mut reader = crate::reader::PartReader::new(&doc);
+        let body = crate::body::Body::read(
+            &mut reader,
+            doc.root().unwrap(),
+            (crate::reader::settings::ReaderSettings::base(), mode_rules),
+        );
+        let styles_doc = crate::layout::testing::parse(&format!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault/><w:pPrDefault/></w:docDefaults>{NORMAL}</w:styles>"#
+        ));
+        let styles = Styles::read(
+            &mut crate::reader::PartReader::new(&styles_doc),
+            styles_doc.root().unwrap(),
+        );
+        let settings = Settings {
+            mode_rules,
+            shape_layout_like_ww8: if ww8 {
+                crate::styles::ShapeLayoutLikeWw8::On
+            } else {
+                crate::styles::ShapeLayoutLikeWw8::Off
+            },
+            ..Settings::default()
+        };
+        let theme = Theme::default();
+        let table = FontTable::default();
+        let sections =
+            crate::layout::testing::sections_of(&body, &crate::layout::Stories::default());
+        let context = base_context(&styles, &settings);
+        let stories = context.for_stories();
+        let list = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&Fake, &theme, &table, &ShaperSettings::base()),
+        )
+        .run_with_wraps(&body)
+        .list;
+        find(&list, 'Z').2
+    };
+    let line = r#"<v:line style="position:absolute" from="0pt,20pt" to="400pt,20pt" strokeweight="2.52pt"><w10:wrap type="topAndBottom"/></v:line>"#;
+    let rect = r#"<v:rect style="position:absolute;margin-top:20pt;width:400pt;height:20pt" strokeweight="4pt"><w10:wrap type="topAndBottom"/></v:rect>"#;
+    let rect_unstroked = r#"<v:rect style="position:absolute;margin-top:20pt;width:400pt;height:20pt" stroked="f"><w10:wrap type="topAndBottom"/></v:rect>"#;
+
+    // Mode 14 + shapeLayoutLikeWW8 skips stroke padding (matching unstroked v:rect) and skips zero-height v:line wrap.
+    assert_eq!(run(14, true, rect), run(14, false, rect_unstroked));
+    assert!(run(14, false, rect) > run(14, true, rect));
+    assert!(run(14, true, line) < run(14, false, line));
+    // Mode 15 ignores shapeLayoutLikeWW8 and keeps the stroked pixel-grid wrap padding.
+    assert_eq!(run(15, true, line), run(15, false, line));
+    assert_eq!(run(15, true, rect), run(15, false, rect));
+}
+
+fn exact_box_drawing(down: (&str, i64), size: (i64, i64), wrap: &str, label: &str) -> String {
+    const EMU_PER_PT: i64 = 12_700;
+    let blocks = format!(
+        r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>{label}</w:t></w:r></w:p>"#
+    );
+    AnchoredShape {
+        across: ("margin", 0),
+        down: (down.0, down.1 * EMU_PER_PT),
+        size: (size.0 * EMU_PER_PT, size.1 * EMU_PER_PT),
+        wrap,
+        outline: None,
+        text: Some(ShapeText {
+            blocks: &blocks,
+            body: r#"<wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/>"#,
+        }),
+    }
+    .drawing()
+}
+
+fn exact_para(extra: &str, text: &str) -> String {
+    format!(
+        r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/></w:pPr>{extra}<w:r><w:t>{text}</w:t></w:r></w:p>"#
+    )
+}
+
+fn stacked_full_width_boxes() -> String {
+    format!(
+        "<w:r>{}</w:r><w:r>{}</w:r><w:r>{}</w:r>",
+        exact_box_drawing(("paragraph", 0), (468, 210), SQUARE_WRAP, "B"),
+        exact_box_drawing(("paragraph", 205), (468, 210), SQUARE_WRAP, "C"),
+        exact_box_drawing(("paragraph", 410), (468, 215), SQUARE_WRAP, "D"),
+    )
+}
+
+#[test]
+fn wrap_pushed_anchor_paragraph_moves_with_own_drawings_across_modes() {
+    use crate::layout::testing::passes_mode;
+    let stacked = stacked_full_width_boxes();
+    let stacked_body = format!(
+        "{}{}{}",
+        exact_para("", "A"),
+        exact_para(&stacked, "E"),
+        exact_para("", "Z"),
+    );
+    for mode in [12, 14, 15] {
+        let pass = passes_mode(&stacked_body, Some(mode));
+        let pages = (
+            find(&pass.list, 'A').0,
+            find(&pass.list, 'B').0,
+            find(&pass.list, 'E').0,
+            find(&pass.list, 'Z').0,
+        );
+        assert_eq!(pages, (0, 1, 1, 2), "mode {mode}");
+    }
+
+    let tb = format!(
+        "<w:r>{}</w:r>",
+        exact_box_drawing(("paragraph", 0), (100, 625), "<wp:wrapTopAndBottom/>", "B")
+    );
+    let page_sq = format!(
+        "<w:r>{}</w:r>",
+        exact_box_drawing(("page", 84), (468, 625), SQUARE_WRAP, "B")
+    );
+    for wrap in [tb, page_sq] {
+        let body = format!(
+            "{}{}{}",
+            exact_para("", "A"),
+            exact_para(&wrap, ""),
+            exact_para("", "Z"),
+        );
+        let pass = passes_mode(&body, Some(15));
+        let pages = (
+            find(&pass.list, 'A').0,
+            find(&pass.list, 'B').0,
+            find(&pass.list, 'Z').0,
+        );
+        assert_eq!(pages, (0, 1, 2));
+    }
+}
+
+#[test]
+fn wrap_pushed_anchor_paragraph_moves_with_earlier_wraps_and_keep_next() {
+    use crate::layout::testing::passes_mode;
+    let blocker = format!(
+        "<w:r>{}</w:r>",
+        exact_box_drawing(("paragraph", 15), (468, 625), SQUARE_WRAP, "B")
+    );
+    let pair = format!(
+        "<w:r>{}</w:r><w:r>{}</w:r>",
+        exact_box_drawing(("paragraph", 20), (100, 50), SQUARE_WRAP, "C"),
+        exact_box_drawing(("paragraph", 100), (100, 50), "<wp:wrapNone/>", "D"),
+    );
+    let earlier_body = format!(
+        "{}{}{}",
+        exact_para(&blocker, "A"),
+        exact_para(&pair, "E"),
+        exact_para("", "Z"),
+    );
+    for mode in [14, 15] {
+        let pass = passes_mode(&earlier_body, Some(mode));
+        let pages = (
+            find(&pass.list, 'A').0,
+            find(&pass.list, 'B').0,
+            find(&pass.list, 'C').0,
+            find(&pass.list, 'D').0,
+            find(&pass.list, 'E').0,
+        );
+        assert_eq!(pages, (0, 0, 1, 1, 1), "mode {mode}");
+    }
+
+    let kept = r#"<w:p><w:pPr><w:keepNext/><w:spacing w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>K</w:t></w:r></w:p>"#;
+    let stacked = stacked_full_width_boxes();
+    let keep_body = format!(
+        "{}{kept}{}{}",
+        exact_para("", "A"),
+        exact_para(&stacked, ""),
+        exact_para("", "Z"),
+    );
+    let keep_pass = passes_mode(&keep_body, Some(15));
+    let pages = (
+        find(&keep_pass.list, 'A').0,
+        find(&keep_pass.list, 'K').0,
+        find(&keep_pass.list, 'B').0,
+        find(&keep_pass.list, 'Z').0,
+    );
+    assert_eq!(pages, (0, 1, 2, 3));
+}
+
+#[test]
+fn first_anchor_paragraph_on_empty_page_stays_with_its_drawings() {
+    use crate::layout::testing::passes_mode;
+    let blocker = format!(
+        "<w:r>{}</w:r>",
+        exact_box_drawing(("paragraph", 0), (468, 640), SQUARE_WRAP, "B")
+    );
+    let body = format!(
+        r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/></w:pPr>{blocker}<w:r><w:t>A</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>Z</w:t></w:r></w:p>"#
+    );
+    for mode in [14, 15] {
+        let pass = passes_mode(&body, Some(mode));
+        assert_eq!(
+            (
+                find(&pass.list, 'A').0,
+                find(&pass.list, 'B').0,
+                find(&pass.list, 'Z').0,
+            ),
+            (0, 0, 1),
+            "mode {mode}",
+        );
+    }
+}
+
+fn split_para_with_anchor_on_line(anchor_line: usize, rel_v: &str) -> String {
+    let drawing = exact_box_drawing((rel_v, 40), (150, 140), SQUARE_WRAP, "B");
+    let mut runs = String::new();
+    for i in 0..7usize {
+        let ch = char::from(b'1' + u8::try_from(i).unwrap_or(0));
+        if i == anchor_line {
+            let _ = std::fmt::Write::write_fmt(
+                &mut runs,
+                format_args!("<w:r>{drawing}</w:r><w:r><w:t>{ch}</w:t></w:r>"),
+            );
+        } else {
+            let _ =
+                std::fmt::Write::write_fmt(&mut runs, format_args!("<w:r><w:t>{ch}</w:t></w:r>"));
+        }
+        if i < 6 {
+            runs.push_str("<w:r><w:br/></w:r>");
+        }
+    }
+    format!(r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/></w:pPr>{runs}</w:p>"#)
+}
+
+#[test]
+fn later_line_overflowing_anchor_splits_at_anchor_line_instead_of_moving_whole_paragraph() {
+    use crate::layout::testing::{on_base_with, passes_mode_on};
+    let lay = |body: &str| {
+        passes_mode_on(body, Some(15), || {
+            on_base_with(|p| p.with_variant(crate::quirks::FromLine::LineTop))
+        })
+    };
+    let mut fillers = String::new();
+    for _ in 0..50 {
+        fillers.push_str(
+            r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>F</w:t></w:r></w:p>"#,
+        );
+    }
+    let after = exact_para("", "Z");
+
+    // Anchor on line 7 (naturally on page 2): lines 1..4 stay on page 1, box lands on page 2.
+    let late_body = format!(
+        "{fillers}{}{after}",
+        split_para_with_anchor_on_line(6, "paragraph")
+    );
+    let late = lay(&late_body);
+    let late_pages = (
+        find(&late.list, '1').0,
+        find(&late.list, '4').0,
+        find(&late.list, '5').0,
+        find(&late.list, 'B').0,
+    );
+    assert_eq!(late_pages, (0, 0, 1, 1));
+
+    // Anchor on line 3 (still on page 1): lines 1..2 stay on page 1, line 3+ and box move to page 2.
+    for rel_v in ["paragraph", "line"] {
+        let mid_body = format!(
+            "{fillers}{}{after}",
+            split_para_with_anchor_on_line(2, rel_v)
+        );
+        let mid = lay(&mid_body);
+        let mid_pages = (
+            find(&mid.list, '1').0,
+            find(&mid.list, '2').0,
+            find(&mid.list, '3').0,
+            find(&mid.list, 'B').0,
+        );
+        assert_eq!(mid_pages, (0, 0, 1, 1), "rel_v={rel_v}");
+    }
+
+    // Anchor on line 1: whole paragraph moves to page 2 with its box.
+    let first_body = format!(
+        "{fillers}{}{after}",
+        split_para_with_anchor_on_line(0, "paragraph")
+    );
+    let first = lay(&first_body);
+    assert_eq!((find(&first.list, '1').0, find(&first.list, 'B').0), (1, 1));
+}
+
+#[test]
+fn wraps_outside_column_do_not_affect_line_stepping_side_choice_or_bands() {
+    use crate::layout::testing::{on_base_with, passes_mode_on};
+    let lay = |body: &str| {
+        passes_mode_on(body, Some(15), || {
+            on_base_with(|p| p.with_variant(crate::quirks::BlockedLines::LineSteps))
+        })
+    };
+    let cols2 = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="2" w:space="720"/></w:sectPr>"#;
+    let box_xml = |x_emu: i64, y_emu: i64, cx_emu: i64, cy_emu: i64, wrap: &str| {
+        format!(
+            concat!(
+                r#"<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">"#,
+                r#"<wp:simplePos x="0" y="0"/>"#,
+                r#"<wp:positionH relativeFrom="page"><wp:posOffset>{x_emu}</wp:posOffset></wp:positionH>"#,
+                r#"<wp:positionV relativeFrom="paragraph"><wp:posOffset>{y_emu}</wp:posOffset></wp:positionV>"#,
+                r#"<wp:extent cx="{cx_emu}" cy="{cy_emu}"/>"#,
+                r#"<wp:effectExtent l="0" t="0" r="0" b="0"/>{wrap}<wp:docPr id="1" name="B"/><wp:cNvGraphicFramePr/>"#,
+                r#"</wp:anchor></w:drawing></w:r>"#,
+            ),
+            x_emu = x_emu,
+            y_emu = y_emu,
+            cx_emu = cx_emu,
+            cy_emu = cy_emu,
+            wrap = wrap,
+        )
+    };
+    let line10 =
+        r#"<w:pPr><w:spacing w:before="0" w:after="0" w:line="200" w:lineRule="exact"/></w:pPr>"#;
+
+    // A wrapSquare in column 2 ending off-phase must not perturb line-stepping below a
+    // full-column wrapThrough in column 1.
+    let col2_sq = box_xml(
+        4_318_000,
+        171_450,
+        2_032_000,
+        762_000,
+        r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+    );
+    let col1_wt = box_xml(1_016_000, 127_000, 2_540_000, 1_447_800, THROUGH);
+    let base_wt = lay(&format!(
+        "<w:p>{line10}{col1_wt}<w:r><w:t>A</w:t></w:r></w:p><w:p>{line10}<w:r><w:t>Z</w:t></w:r></w:p>{cols2}"
+    ));
+    let with_c2 = lay(&format!(
+        "<w:p>{line10}{col2_sq}{col1_wt}<w:r><w:t>A</w:t></w:r></w:p><w:p>{line10}<w:r><w:t>Z</w:t></w:r></w:p>{cols2}"
+    ));
+    assert_eq!(find(&with_c2.list, 'Z').2, find(&base_wt.list, 'Z').2);
+
+    // A wrapTopAndBottom or wrapSquare(right) in column 2 must not push column 1 down.
+    let plain = lay(&format!(
+        "<w:p>{line10}<w:r><w:t>A</w:t></w:r></w:p><w:p>{line10}<w:r><w:t>Z</w:t></w:r></w:p>{cols2}"
+    ));
+    for wrap in [
+        "<wp:wrapTopAndBottom/>",
+        r#"<wp:wrapSquare wrapText="right"/>"#,
+    ] {
+        let c2 = box_xml(4_318_000, 127_000, 2_032_000, 1_016_000, wrap);
+        let res = lay(&format!(
+            "<w:p>{line10}{c2}<w:r><w:t>A</w:t></w:r></w:p><w:p>{line10}<w:r><w:t>Z</w:t></w:r></w:p>{cols2}"
+        ));
+        assert_eq!(find(&res.list, 'Z').2, find(&plain.list, 'Z').2, "{wrap}");
+    }
 }

@@ -9,13 +9,17 @@ use super::Entry;
 use crate::props::{Border, DashStyle};
 
 /// What the border line list keeps of a line beside its place: the dashes that it is to be
-/// drawn with, and the side of a cell's border whose lines it is among, as a number that all
-/// the lines of that side share and the side's border. A line that the list takes as it is,
-/// such as a piece of a line cut at its junctions, has neither.
+/// drawn with, the side of a cell's border whose lines it is among, as a number that all the
+/// lines of that side share and the side's border, and whether it closes a table or its part on
+/// a page, as a cell's bottom border below the last row of either, where the target may start
+/// its dashes early: below a row of cells from left to right that no merged region comes down
+/// into or goes on from. A line that the list takes
+/// as it is, such as a piece of a line cut at its junctions, has none of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::layout) struct LineMark {
     pub(in crate::layout) dash: Option<DashStyle>,
     pub(in crate::layout) side: Option<(usize, Border)>,
+    pub(in crate::layout) closing: bool,
 }
 
 /// The border line list: the places in the items being filled of the table border lines that

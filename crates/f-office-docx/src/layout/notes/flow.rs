@@ -157,6 +157,7 @@ mod tests {
             .map(|kept| Break {
                 lines: kept,
                 height: LINE * i64::try_from(kept).unwrap_or(0),
+                after: Length::ZERO,
                 rest: LINE * i64::try_from(lines - kept).unwrap_or(0),
             })
             .collect();

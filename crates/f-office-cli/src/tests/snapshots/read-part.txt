@@ -1,0 +1,19 @@
+== human: exit 0
+-- stdout
+<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Carlito" w:hAnsi="Carlito"/></w:rPr><w:t xml:space="preserve">Second page</w:t></w:r></w:p>
+-- stderr
+next: foffice edit $DIR/doc.docx EDITS.json --out OUT.docx  # with {"op": "replace", "part": "word/document.xml", "at": "w:document/w:body/w:p[3]", "expect": ..., "value": ...}
+== agent: exit 0
+-- stdout
+part	path	xml
+word/document.xml	w:document/w:body/w:p[3]	<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Carlito" w:hAnsi="Carlito"/></w:rPr><w:t xml:space="preserve">Second page</w:t></w:r></w:p>
+-- stderr
+next: foffice edit $DIR/doc.docx EDITS.json --out OUT.docx  # with {"op": "replace", "part": "word/document.xml", "at": "w:document/w:body/w:p[3]", "expect": ..., "value": ...}
+== json: exit 0
+-- stdout
+{"at":"w:document/w:body/w:p[3]","nodes":[{"path":"w:document/w:body/w:p[3]","xml":"<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Carlito\" w:hAnsi=\"Carlito\"/></w:rPr><w:t xml:space=\"preserve\">Second page</w:t></w:r></w:p>"}],"part":"word/document.xml"}
+-- stderr
+== quiet: exit 0
+-- stdout
+w:document/w:body/w:p[3]
+-- stderr

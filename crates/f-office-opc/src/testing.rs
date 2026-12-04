@@ -16,6 +16,13 @@ pub const RELATIONSHIPS: &str =
 /// The namespace of a relationships part (ECMA-376 Part 2).
 pub const PACKAGE_RELATIONSHIPS: &str = crate::RELATIONSHIPS_NS;
 
+/// The name of the content types part.
+pub const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
+
+/// The content of a content types part that gives every relationships part and every XML part
+/// a content type by its extension.
+pub const CONTENT_TYPES: &str = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+
 /// The parts of a package and the relationships of each part, which [`Builder::zip`] zips with
 /// a relationships part for each part that has relationships.
 #[derive(Debug, Default)]

@@ -268,6 +268,56 @@ fn add_east_asian_leading_splits(
     firsts.extend(extra);
 }
 
+/// Non-default-`eastAsia` sub-run bucket for Unicode blocks that Word segments into separate
+/// text objects whenever the run's resolved `w:eastAsia` font is not `Times New Roman`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtendedBlock {
+    Normal,
+    IpaExtensions,
+    CyrillicSupplement,
+    PhoneticExtensions,
+    LatinExtAdditional,
+    GreekExtended,
+}
+
+/// The sub-run bucket of `ch` under a non-default `w:eastAsia` font, or `None` for characters
+/// that stay with the preceding bucket (such as Latin Extended-C).
+const fn extended_block(ch: char) -> Option<ExtendedBlock> {
+    match ch {
+        '\u{0250}'..='\u{02AF}' => Some(ExtendedBlock::IpaExtensions),
+        '\u{0500}'..='\u{052F}' => Some(ExtendedBlock::CyrillicSupplement),
+        '\u{1D00}'..='\u{1DBF}' => Some(ExtendedBlock::PhoneticExtensions),
+        '\u{1E00}'..='\u{1EFF}' => Some(ExtendedBlock::LatinExtAdditional),
+        '\u{1F00}'..='\u{1FFF}' => Some(ExtendedBlock::GreekExtended),
+        '\u{2C60}'..='\u{2C7F}' => None,
+        _ => Some(ExtendedBlock::Normal),
+    }
+}
+
+/// Adds run-start splits at transitions into, out of, or between Unicode extended blocks
+/// (`U+0250..=U+02AF`, `U+0500..=U+052F`, `U+1D00..=U+1DBF`, `U+1E00..=U+1EFF`,
+/// `U+1F00..=U+1FFF`) in runs whose resolved `w:eastAsia` font is not Word's default
+/// (`Times New Roman`).
+fn add_east_asian_block_splits(pieces: &[Piece], start: usize, firsts: &mut Vec<usize>) {
+    let mut prev: Option<ExtendedBlock> = None;
+    let mut extra = Vec::new();
+    for (index, piece) in pieces.iter().enumerate().skip(start) {
+        let Piece::Glyph(glyph) = piece else {
+            prev = None;
+            continue;
+        };
+        if let Some(block) = extended_block(glyph.ch) {
+            if let Some(was) = prev
+                && was != block
+            {
+                extra.push(index);
+            }
+            prev = Some(block);
+        }
+    }
+    firsts.extend(extra);
+}
+
 impl Pending {
     /// Adds the text `text` of the run `run`, which draws with the same properties, and which
     /// is `first` when the text starts the run. Runs with the same properties, revision IDs and
@@ -518,6 +568,7 @@ const fn is_space_transparent(piece: &Piece) -> bool {
             | Piece::Endnote(_)
             | Piece::NoteMarkEnd(_)
             | Piece::EndnoteMarkEnd(_)
+            | Piece::DropDownEnd(_)
             | Piece::Comment(_)
             | Piece::Anchor(_)
             | Piece::Strut(_)
@@ -529,6 +580,7 @@ const fn is_space_leader_break(piece: &Piece) -> bool {
     matches!(
         piece,
         Piece::Tab(_)
+            | Piece::LabelTab(_)
             | Piece::PositionTab(..)
             | Piece::LineBreak(_)
             | Piece::PageBreak
@@ -541,11 +593,20 @@ const fn is_space_leader_break(piece: &Piece) -> bool {
 /// that `w:balanceSingleByteDoubleByteWidth` balances when the document's `w:docDefaults` enables
 /// space balancing:
 ///
+/// A space position returned by [`balanced_spaces`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BalancedSpace {
+    pub(super) index: usize,
+    /// Whether this is an isolated single plain space strictly between two East Asian characters.
+    pub(super) between_east_asian: bool,
+}
+
+/// The balanced spaces of `pieces` under `w:balanceSingleByteDoubleByteWidth`:
 /// - Any run of two or more plain spaces (or plain spaces mixed with no-break spaces).
 /// - A single plain space at the start of the paragraph, immediately after a line/page/column
 ///   break or tab, or adjacent to an East Asian character.
 /// - A run of two or more no-break spaces immediately preceded by a non-East-Asian character.
-pub(super) fn balanced_spaces(pieces: &[Piece]) -> Vec<usize> {
+pub(super) fn balanced_spaces(pieces: &[Piece]) -> Vec<BalancedSpace> {
     let glyph_at = |at: usize| match pieces.get(at) {
         Some(Piece::Glyph(glyph)) if !glyph.part => Some(glyph),
         _ => None,
@@ -579,16 +640,19 @@ pub(super) fn balanced_spaces(pieces: &[Piece]) -> Vec<usize> {
         };
         let after_start_or_break = prev_piece.is_none_or(is_space_leader_break);
         let has_plain = (start..end).any(|at| glyph_at(at).is_some_and(is_plain));
+        let prev_ea = prev_glyph.is_some_and(is_east_asian);
+        let next_ea = next_glyph.is_some_and(is_east_asian);
         let balanced = if has_plain {
-            end - start >= 2
-                || after_start_or_break
-                || prev_glyph.is_some_and(is_east_asian)
-                || next_glyph.is_some_and(is_east_asian)
+            end - start >= 2 || after_start_or_break || prev_ea || next_ea
         } else {
             end - start >= 2 && prev_glyph.is_some_and(|g| !is_east_asian(g))
         };
         if balanced {
-            found.extend(start..end);
+            let between_east_asian = end - start == 1 && has_plain && prev_ea && next_ea;
+            found.extend((start..end).map(|index| BalancedSpace {
+                index,
+                between_east_asian,
+            }));
         }
         start = end;
     }
@@ -723,6 +787,7 @@ fn draws_text(content: &Content) -> bool {
         | Content::FieldBegin
         | Content::FieldLock
         | Content::DropDown(_)
+        | Content::DropDownMark(_)
         | Content::FieldCode(_)
         | Content::FieldSeparate
         | Content::FieldEnd
@@ -840,6 +905,25 @@ impl Layout<'_> {
                 .paragraph_style_sets_alignment(paragraph.props.style.as_deref())
         {
             props.alignment = Some(region_align);
+        }
+        // Before mode 15 without `overrideTableStyleFontSizeAndJustification=1`, a direct
+        // `w:pPr/w:rPr/w:sz` matching `w:docDefaults` inside a table cell yields to `Normal`'s
+        // font size when neither the table style nor a derived paragraph style sets its own `w:sz`.
+        if self.settings.table_style_override == crate::styles::TableStyleOverride::Off
+            && self.settings.mode_rules.drops_table_mark_default_size()
+            && let Some(cell_style) = self.column.cell.as_deref()
+            && cell_style.run.size.is_none()
+            && !self.styles.template_run_defaults()
+            && let Some(default_size) = self.styles.default_run().size
+            && props.mark.size == Some(default_size)
+            && !self
+                .styles
+                .paragraph_style_overrides_normal_size(paragraph.props.style.as_deref())
+        {
+            props.mark.size = None;
+            if props.mark.size_cs == Some(default_size) {
+                props.mark.size_cs = None;
+            }
         }
         decisions::take_border_sides(&self.context.quirks, &mut props);
         self.device.read_paragraph_borders(&mut props);
@@ -1026,19 +1110,23 @@ impl Layout<'_> {
         paragraph: &Paragraph,
         resolved: &Resolved,
     ) -> (Vec<Line>, Option<FaceIndex>, RunFeatures) {
-        self.prepare_with(paragraph, resolved, None)
+        let (lines, mark_face, features, _) =
+            self.prepare_with(paragraph, resolved, self.drops_leading_break_space());
+        (lines, mark_face, features)
     }
 
-    /// As [`Self::prepare`], clearing `cell_before`'s space before when a leading page or column
-    /// break in a table cell is ignored in a mode that drops space before after a page break.
+    /// As [`Self::prepare`], also returning whether a leading page or column break in a table
+    /// cell was ignored in a mode that drops leading space before, list label, and first-line
+    /// indent (`drops_cell_lead`).
     pub(super) fn prepare_with(
         &mut self,
         paragraph: &Paragraph,
         resolved: &Resolved,
-        cell_before: Option<&mut ParaProps>,
-    ) -> (Vec<Line>, Option<FaceIndex>, RunFeatures) {
-        let (pieces, mark_face, features) = self.paragraph_pieces(paragraph, resolved, cell_before);
-        let frame = self.frame(resolved);
+        drops_cell_lead: bool,
+    ) -> (Vec<Line>, Option<FaceIndex>, RunFeatures, bool) {
+        let (pieces, mark_face, features, dropped_lead) =
+            self.paragraph_pieces(paragraph, resolved, drops_cell_lead);
+        let frame = self.frame_with(resolved, dropped_lead);
         let mut lines = break_lines(&pieces, &frame);
         if resolved.props.flags().continuous_break_end
             && self.column.cell.is_none()
@@ -1046,26 +1134,177 @@ impl Layout<'_> {
         {
             super::paragraph::drop_trailing_empty_break_line(&mut lines);
         }
-        (lines, mark_face, features)
+        (lines, mark_face, features, dropped_lead)
     }
 
-    /// The width that a paragraph needs at the least: its widest word, with its left indent
-    /// (or the first line's start, when that lies further right) and its right indent.
-    pub(super) fn least_width(&mut self, paragraph: &Paragraph, resolved: &Resolved) -> Length {
-        let (pieces, ..) = self.paragraph_pieces(paragraph, resolved, None);
-        let frame = self.frame(resolved);
-        let right = resolved.props.indent_right.unwrap_or(Length::ZERO);
-        crate::lines::widest_word(&pieces, &frame)
-            + frame.start.max(frame.first_start).max(Length::ZERO)
-            + right.max(Length::ZERO)
+    /// The width that a paragraph needs at the least: its widest word with its line's start
+    /// indent (`first_start` for the first word, `start` for later words) and right indent.
+    /// In compatibility mode 15+ (`aligns_table_edge`), negative right indents are ignored; in
+    /// earlier modes, negative right indents reduce the cell's right margin and list paragraphs
+    /// add their hanging indent. Returns `None` for an empty paragraph.
+    pub(super) fn least_width(
+        &mut self,
+        paragraph: &Paragraph,
+        resolved: &Resolved,
+        margin_left: Length,
+        margin_right: Length,
+    ) -> Option<Length> {
+        let (pieces, _, _, dropped_lead) =
+            self.paragraph_pieces(paragraph, resolved, self.drops_leading_break_space());
+        let mut frame = self.frame_with(resolved, dropped_lead);
+        let pre_m15 = !self.settings.mode_rules.aligns_table_edge();
+        // Before mode 15, Word measures a list paragraph's first body word at
+        // `first_start + start` (bullet indent + hanging tab stop) and wrapped lines at
+        // `first_start`.
+        let pre_m15_list_tab =
+            if pre_m15 && resolved.label.is_some() && frame.start > frame.first_start {
+                let tab = frame.start;
+                frame.start = frame.first_start;
+                tab
+            } else {
+                Length::ZERO
+            };
+        if pre_m15
+            && resolved.label.is_none()
+            && resolved.props.alignment == Some(Alignment::Center)
+            && frame.start > frame.first_start
+        {
+            frame.start = frame.first_start;
+        }
+        let raw_right = resolved.props.indent_right.unwrap_or(Length::ZERO);
+        let right = if pre_m15 {
+            raw_right.max(-(margin_left + margin_right))
+        } else {
+            raw_right.max(Length::ZERO)
+        };
+        let mut widest =
+            crate::lines::widest_word_with_indents(&pieces, &frame, right, pre_m15_list_tab);
+        for run in &paragraph.runs {
+            for content in &run.content {
+                if let Content::Floating(drawing) = content
+                    && !drawing.behind
+                    && drawing.wrap.is_some()
+                    && drawing.width > Length::ZERO
+                    && (drawing.center_grid == crate::floating::CenterGrid::WholeTwip
+                        || (drawing.cell_layout == crate::floating::CellLayout::InCell
+                            && matches!(
+                                drawing.h.from,
+                                crate::floating::Relative::Column
+                                    | crate::floating::Relative::Paragraph
+                                    | crate::floating::Relative::Line
+                            )))
+                {
+                    let w = drawing.width + drawing.effect.left + drawing.effect.right;
+                    widest = Some(widest.map_or(w, |cur| cur.max(w)));
+                }
+            }
+        }
+        widest
+    }
+
+    /// Horizontal width contribution of a paragraph in a turned (`btLr`/`tbRl`) cell: one single
+    /// line height (maximum across the paragraph mark and its runs) scaled by its line spacing
+    /// and Word's turned-cell line-height factor, plus its before/after paragraph spacing.
+    pub(super) fn turned_cell_width(
+        &mut self,
+        paragraph: &Paragraph,
+        resolved: &Resolved,
+    ) -> Length {
+        let dir = if resolved.props.bidi.unwrap_or(false) {
+            ParagraphDirection::RightToLeft
+        } else {
+            ParagraphDirection::LeftToRight
+        };
+        let face_line_height = |this: &mut Self, props: &RunProps| -> Length {
+            let face = this.mark_face_of(props, dir);
+            face.and_then(|idx| this.shaper.faces().get(idx))
+                .map(crate::text::Face::line_height)
+                .filter(|h| *h > Length::ZERO)
+                .or_else(|| props.size.and_then(Length::from_half_points))
+                .unwrap_or(Length::ZERO)
+        };
+        let mark = self.mark_props(&resolved.run, &resolved.props);
+        let mut single = face_line_height(self, &mark);
+        for run in &paragraph.runs {
+            let props = self.run_props(run, &resolved.run);
+            single = single.max(face_line_height(self, &props));
+        }
+        let line_h = match resolved.props.line {
+            Some(crate::props::LineSpacing::Auto(n)) if n > 0 => {
+                let units = div_round_i128(
+                    i128::from(single.units()) * i128::from(n),
+                    i128::from(f_office_units::scale::LINE),
+                );
+                i64::try_from(units).map_or(single, Length::from_units)
+            }
+            Some(crate::props::LineSpacing::Exact(h)) => h,
+            Some(crate::props::LineSpacing::AtLeast(h)) => single.max(h),
+            _ => single,
+        };
+        let (scale_num, scale_den) = crate::params::TURNED_CELL_LINE_HEIGHT_SCALE;
+        let scaled_h = i64::try_from(div_round_i128(
+            i128::from(line_h.units()) * i128::from(scale_num),
+            i128::from(scale_den),
+        ))
+        .map_or(line_h, Length::from_units);
+        let before = resolved.props.space_before().max(Length::ZERO);
+        let after = resolved.props.space_after().max(Length::ZERO);
+        scaled_h + before + after
+    }
+
+    /// Unbroken line width of a paragraph inside a table cell for autofit sizing. Unlike
+    /// [`Self::unbroken_width`] (for textboxes), an empty or space-only paragraph contributes zero
+    /// rather than a pilcrow (`¶`) or space advance, negative left indents beyond `margin_left`
+    /// reduce the line width, and negative right indents are ignored.
+    pub(super) fn cell_unbroken_width(
+        &mut self,
+        paragraph: &Paragraph,
+        resolved: &Resolved,
+        margin_left: Length,
+    ) -> Length {
+        let (pieces, _, _, dropped_lead) =
+            self.paragraph_pieces(paragraph, resolved, self.drops_leading_break_space());
+        if pieces.is_empty() || crate::lines::is_empty_list_pieces(&pieces) {
+            return Length::ZERO;
+        }
+        let mut frame = self.frame_with(resolved, dropped_lead);
+        let unbounded = Length::from_units(Length::FILE_LIMIT);
+        frame.first_width += unbounded;
+        frame.width += unbounded;
+        frame.area_width += unbounded;
+        let right = resolved
+            .props
+            .indent_right
+            .unwrap_or(Length::ZERO)
+            .max(Length::ZERO);
+        break_lines(&pieces, &frame)
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                let start = if index == 0 {
+                    frame.first_start
+                } else {
+                    frame.start
+                };
+                let line_width = if line.written() > 0 {
+                    line.fit_width()
+                } else {
+                    return Length::ZERO;
+                };
+                let start_adj = (start + margin_left).min(start.max(Length::ZERO));
+                (line_width + start_adj + right).max(Length::ZERO)
+            })
+            .max()
+            .unwrap_or(Length::ZERO)
     }
 
     /// The width of a paragraph's widest line where only its own breaks end its lines, as in a
     /// text body that does not wrap, with its indents. An empty line measures the pilcrow (`¶`)
     /// in the paragraph mark's font, and a line of spaces alone keeps its first space's advance.
     pub(super) fn unbroken_width(&mut self, paragraph: &Paragraph, resolved: &Resolved) -> Length {
-        let (pieces, ..) = self.paragraph_pieces(paragraph, resolved, None);
-        let mut frame = self.frame(resolved);
+        let (pieces, _, _, dropped_lead) =
+            self.paragraph_pieces(paragraph, resolved, self.drops_leading_break_space());
+        let mut frame = self.frame_with(resolved, dropped_lead);
         let unbounded = Length::from_units(Length::FILE_LIMIT);
         frame.first_width += unbounded;
         frame.width += unbounded;
@@ -1130,8 +1369,8 @@ impl Layout<'_> {
         &mut self,
         paragraph: &Paragraph,
         resolved: &Resolved,
-        cell_before: Option<&mut ParaProps>,
-    ) -> (Vec<Piece>, Option<FaceIndex>, RunFeatures) {
+        drops_cell_lead: bool,
+    ) -> (Vec<Piece>, Option<FaceIndex>, RunFeatures, bool) {
         let base_run = &resolved.run;
         let mark = self.mark_props(base_run, &resolved.props);
         let right_to_left = resolved.props.bidi.unwrap_or(false);
@@ -1147,9 +1386,13 @@ impl Layout<'_> {
         if let Some(label) = resolved.label.as_ref() {
             // The label of a run-on paragraph takes the mark of its lead.
             let label_mark = resolved.label_mark().unwrap_or(&mark);
+            let has_first_indent = resolved
+                .props
+                .indent_first
+                .is_some_and(|first| first != Length::ZERO);
             self.measure_label(
                 label,
-                (label_mark, behind, right_to_left),
+                (label_mark, behind, right_to_left, has_first_indent),
                 (&mut pieces, &mut features),
             );
         }
@@ -1183,12 +1426,22 @@ impl Layout<'_> {
         if let (Some(rules), Some(runs)) = (rules, runs) {
             pieces = hyphen_points::with_points(pieces, offset, &runs, rules);
         }
+        let mut dropped_lead = false;
         if self.column.cell.is_some() {
-            decisions::cell_breaks(&self.context.quirks, &mut pieces, offset, cell_before);
+            let on_leading = drops_cell_lead.then_some(|| dropped_lead = true);
+            decisions::cell_breaks(&self.context.quirks, &mut pieces, offset, on_leading);
         }
-        let breaking = decisions::line_breaking(&self.context.quirks, self.settings.mode_rules);
-        label_after_page_breaks(&mut pieces, offset, breaking.leading_breaks);
-        (pieces, mark_face, features)
+        if !dropped_lead {
+            let breaking = decisions::line_breaking(&self.context.quirks, self.settings.mode_rules);
+            let starts_with_hidden = paragraph_starts_with_hidden(paragraph);
+            label_after_page_breaks(
+                &mut pieces,
+                offset,
+                breaking.leading_breaks,
+                starts_with_hidden,
+            );
+        }
+        (pieces, mark_face, features, dropped_lead)
     }
 
     /// Adds Word's space of a quarter em between an East Asian character and a digit
@@ -1352,24 +1605,40 @@ impl Layout<'_> {
 
     /// The indents, tab stops and space shrinking of a paragraph's lines in the column.
     pub(super) fn frame(&self, resolved: &Resolved) -> Frame {
+        self.frame_with(resolved, false)
+    }
+
+    /// As [`Self::frame`], omitting the first-line/hanging indent and list-label shift when
+    /// `dropped_lead` is true (an ignored leading page or column break in a table cell in mode
+    /// 15+).
+    pub(super) fn frame_with(&self, resolved: &Resolved, dropped_lead: bool) -> Frame {
         let props = &resolved.props;
         let column = self.column.width;
         // The left indent of a hanging indent is one more tab stop. In a list paragraph of a
         // document that turns that off, in a compatibility mode that still reads the
         // setting, the indent comes after the custom stops.
-        let indent_last = resolved.label.is_some()
+        let indent_last = !dropped_lead
+            && resolved.label.is_some()
             && !self.settings.indent_is_numbering_tab_stop
             && self.settings.mode_rules.reads_numbering_indent_setting();
         let left = props.indent_left.unwrap_or(Length::ZERO);
         let right = props.indent_right.unwrap_or(Length::ZERO) + self.grid_right_indent(props);
         // A label that ends or is centered at the start of the first line starts before it.
-        let first = props.indent_first.unwrap_or(Length::ZERO) - resolved.label_shift;
+        let first = if dropped_lead {
+            Length::ZERO
+        } else {
+            props.indent_first.unwrap_or(Length::ZERO) - resolved.label_shift
+        };
         // The first line of a run-on paragraph can take the indents of its lead.
         let opening = resolved.first_line_props().unwrap_or(props);
         let opening_left = opening.indent_left.unwrap_or(Length::ZERO);
         let opening_right =
             opening.indent_right.unwrap_or(Length::ZERO) + self.grid_right_indent(opening);
-        let opening_first = opening.indent_first.unwrap_or(Length::ZERO) - resolved.label_shift;
+        let opening_first = if dropped_lead {
+            Length::ZERO
+        } else {
+            opening.indent_first.unwrap_or(Length::ZERO) - resolved.label_shift
+        };
         let overflow_punct = self.overflow_punct(props);
         Frame {
             first_width: column - opening_left - opening_right - opening_first,
@@ -1377,17 +1646,7 @@ impl Layout<'_> {
             area_width: column,
             first_start: opening_left + opening_first,
             start: left,
-            tabs: {
-                let indent = (first < Length::ZERO).then_some(left);
-                let mut tabs = Tabs::new(props.tab_stops(), self.settings.default_tab_stop, indent);
-                if indent_last {
-                    tabs = tabs.with_indent_after_custom_stops();
-                }
-                if self.settings.mode_rules.truncates_negative_default_tabs() {
-                    tabs = tabs.with_truncated_negative_default_tabs();
-                }
-                tabs
-            },
+            tabs: self.paragraph_tabs(props, (first < Length::ZERO).then_some(left), indent_last),
             // A justified line whose joints after a seen take kashidas takes one more word by
             // shrinking its spaces as another justified line does, but the stretch per gap that
             // it would need without the word spreads over its letter joints too.
@@ -1416,7 +1675,24 @@ impl Layout<'_> {
                 overflow_punct,
             ),
             joined_spaces: self.settings.mode_rules.joins_space_runs(),
-            breaking: decisions::line_breaking(&self.context.quirks, self.settings.mode_rules),
+            breaking: crate::lines::LineBreaking {
+                page_break_mark: if self.settings.keeps_split_page_break_mark() {
+                    crate::lines::PageBreakMark::Kept
+                } else {
+                    crate::lines::PageBreakMark::Dropped
+                },
+                dash_break: if !self.uses_width_share_mode()
+                    && self.settings.punctuation == crate::styles::Punctuation::Compressed
+                    && self
+                        .shaper
+                        .names_east_asian_default(self.styles.default_run())
+                {
+                    crate::lines::DashBreak::HyphenAndEnDash
+                } else {
+                    crate::lines::DashBreak::All
+                },
+                ..decisions::line_breaking(&self.context.quirks, self.settings.mode_rules)
+            },
             limits_past_end: self.settings.mode_rules.limits_text_past_the_line_end(),
             punctuation: self.line_punctuation(props),
             // The zone holds only in the older compatibility modes.
@@ -1435,6 +1711,29 @@ impl Layout<'_> {
         }
     }
 
+    /// Builds the paragraph's tab stops with the target's default-tab quantization and mode rules.
+    fn paragraph_tabs(&self, props: &ParaProps, indent: Option<Length>, indent_last: bool) -> Tabs {
+        let default_tab = self.settings.default_tab_stop;
+        let mut tabs = Tabs::new(props.tab_stops(), default_tab, indent);
+        if default_tab.units() > 0
+            && default_tab.units() % Length::UNITS_PER_TWIP == 0
+            && let Some(parts) = self
+                .device
+                .twip_parts(default_tab.units() / Length::UNITS_PER_TWIP)
+            && parts > 0
+        {
+            // quirk: TwipLengthUnit::Nearest4096ths (src/quirks.rs)
+            tabs = tabs.with_default_parts(parts);
+        }
+        if indent_last {
+            tabs = tabs.with_indent_after_custom_stops();
+        }
+        if self.settings.mode_rules.truncates_negative_default_tabs() {
+            tabs = tabs.with_truncated_negative_default_tabs();
+        }
+        tabs
+    }
+
     /// Punctuation compression settings for a paragraph's lines: justified blank-half shrinking
     /// under `compressPunctuation` (on lines of every alignment, capped for the whole line and
     /// without the ratio rule, where [`decisions::shrinks_marks_of_every_line`] says so), plus
@@ -1442,7 +1741,7 @@ impl Layout<'_> {
     /// blank-half trimming in compatibility modes before `TRAILING_PUNCTUATION_TRIM_MODE`
     /// regardless of alignment.
     fn line_punctuation(&self, props: &ParaProps) -> Option<crate::lines::Compression> {
-        if self.settings.punctuation != crate::styles::Punctuation::Compressed {
+        if !self.compresses_punctuation() {
             return None;
         }
         let justified = props.alignment.is_some_and(Alignment::justified);
@@ -1498,6 +1797,7 @@ impl Layout<'_> {
         }
         let active = self.column.cell.is_none()
             && !flags.bidi
+            && self.settings.alt_kinsoku == crate::styles::AltKinsoku::Standard
             && self
                 .shaper
                 .names_east_asian_default(self.styles.default_run())
@@ -1560,6 +1860,7 @@ impl Layout<'_> {
         } else {
             CharBreak::CjkNonHangul
         };
+        let hyphen_no_start = self.uses_width_share_mode();
         match (run_script, self.settings.east_asian_script) {
             (Some(EastAsianScript::Korean), _) => break_words
                 .then(|| sets(EastAsianScript::Korean).with_char_break(CharBreak::FullWidth)),
@@ -1575,6 +1876,7 @@ impl Layout<'_> {
                     .with_char_break(CharBreak::Any)
             }),
         }
+        .map(|kinsoku| kinsoku.with_hyphen_no_start(hyphen_no_start))
     }
 
     /// Measures a list label with the paragraph mark's properties and the level's run
@@ -1586,7 +1888,7 @@ impl Layout<'_> {
     fn measure_label(
         &mut self,
         label: &Label,
-        (mark, behind, right_to_left): (&RunProps, Option<[u8; 3]>, bool),
+        (mark, behind, right_to_left, has_first_indent): (&RunProps, Option<[u8; 3]>, bool, bool),
         (pieces, features): (&mut Vec<Piece>, &mut RunFeatures),
     ) {
         let mut props = self.list_label_props(label, mark, right_to_left);
@@ -1652,15 +1954,18 @@ impl Layout<'_> {
             width
         };
         match label.suffix {
-            // The tab after a label has no underline.
+            // The tab after a label has no underline. An empty label with no first-line/hanging
+            // indent emits no tab stop jump.
             Suffix::Tab => {
-                let plain = RunProps {
-                    underline: Some(Underline::None),
-                    ..props.clone()
-                };
-                pieces.push(Piece::Tab(self.shaper.face(&plain, true)));
+                if label.picture || !label.text.is_empty() || has_first_indent {
+                    let plain = RunProps {
+                        underline: Some(Underline::None),
+                        ..props.clone()
+                    };
+                    pieces.push(Piece::LabelTab(self.shaper.face(&plain, true)));
+                }
             }
-            Suffix::Space => self.measure_content(&Content::Text(" ".to_owned()), &props, pieces),
+            Suffix::Space => pieces.push(self.label_space_gap(&props)),
             Suffix::Nothing => {}
             // The text starts the legacy indent after the start of the label, and at least
             // the legacy space after its end, without a tab.
@@ -1677,6 +1982,33 @@ impl Layout<'_> {
         }
         if props.snap_to_grid.unwrap_or(true) {
             self.char_grid(pieces, &[]);
+        }
+    }
+
+    /// The gap of a space list-label suffix (`<w:suff w:val="space"/>`): Word draws the suffix
+    /// space in Arial at the label's size, bold, and italic, and snaps the following body text to
+    /// the nearest whole device dot as after a label tab or legacy gap.
+    fn label_space_gap(&mut self, props: &RunProps) -> Piece {
+        let arial = crate::props::FontRef::Name("Arial".to_owned());
+        let space_props = RunProps {
+            font_ascii: Some(arial.clone()),
+            font_hansi: Some(arial.clone()),
+            font_east_asia: Some(Box::new(arial.clone())),
+            font_cs: Some(Box::new(arial)),
+            ..props.clone()
+        };
+        let mut space_glyphs = Vec::new();
+        self.shaper.measure(&space_props, " ", &mut space_glyphs);
+        let width: Length = space_glyphs.iter().map(|g| g.advance).sum();
+        Piece::Object {
+            width,
+            height: Length::ZERO,
+            raised: Length::ZERO,
+            picture: None,
+            drawing: None,
+            underlined: false,
+            run_face: None,
+            joins_before: false,
         }
     }
 
@@ -1787,10 +2119,8 @@ impl Layout<'_> {
         let mut grown = Grown::default();
         let mut structures = OpenStructures::default();
         // The index of the next floating drawing, in the order of the paragraph's content.
-        let mut drawings = 0;
-        // The pieces before this index have the index of their run.
-        let mut named = 0;
-        let mut index = 0;
+        let (mut drawings, mut named, mut index) = (0, 0, 0);
+        let mut drop_down_start = None;
         let mut off_grid = Vec::new();
         for (place, run) in paragraph.runs.iter().enumerate() {
             index = u32::try_from(place).unwrap_or(u32::MAX);
@@ -1832,6 +2162,14 @@ impl Layout<'_> {
                     ) => {
                         joined.field_mark |=
                             decisions::starts_text_object(&self.context.quirks, content);
+                    }
+                    (Content::DropDownMark(mark), _) => {
+                        self.measure_drop_down_mark(
+                            *mark,
+                            &mut drop_down_start,
+                            (&mut pending, &mut pieces),
+                        );
+                        first = true;
                     }
                     (Content::Stack(mark), _) => {
                         self.measure_pending(pending.take(), &mut pieces);
@@ -1887,6 +2225,28 @@ impl Layout<'_> {
         (pieces, off_grid)
     }
 
+    /// Flushes any pending text at a `FORMDROPDOWN` entry boundary, recording where its glyphs
+    /// start and appending [`Piece::DropDownEnd`] with their count at the end.
+    fn measure_drop_down_mark(
+        &mut self,
+        mark: crate::body::DropDownMark,
+        start: &mut Option<usize>,
+        (pending, pieces): (&mut Option<Pending>, &mut Vec<Piece>),
+    ) {
+        self.measure_pending(pending.take(), pieces);
+        match mark {
+            crate::body::DropDownMark::Start => *start = Some(pieces.len()),
+            crate::body::DropDownMark::End => {
+                if let Some(begin) = start.take() {
+                    let count = u16::try_from(pieces.len().saturating_sub(begin)).unwrap_or(0);
+                    if count > 0 {
+                        pieces.push(Piece::DropDownEnd(count));
+                    }
+                }
+            }
+        }
+    }
+
     /// Ends the text that waits for the next run before a content that is not text, and measures
     /// the content. A bookmark's start ends nothing on a target that measures the text on both
     /// sides of it as one.
@@ -1914,19 +2274,43 @@ impl Layout<'_> {
         }
         match decisions::space_balance(
             &self.context.quirks,
-            self.settings.full_width_spacing,
+            self.settings,
             self.shaper
                 .east_asian_default_kind(self.styles.default_run()),
             self.styles.default_run().font_east_asia.is_some(),
             self.east_asian_text == super::BodyEastAsian::Present,
-            self.shaper.balances_spaces(),
+            (self.shaper.balances_spaces(), self.uses_width_share_mode()),
         ) {
             decisions::SpaceBalance::None => {}
-            decisions::SpaceBalance::ConsecutiveAndLeading => {
-                self.balance_spaces_at(pieces, &balanced_spaces(pieces), true);
+            decisions::SpaceBalance::ConsecutiveAndLeading { width_share_mode } => {
+                Self::apply_balanced_spaces(pieces, |glyph, between_ea| {
+                    let mark_unwidened = !width_share_mode || between_ea;
+                    self.shaper.balance_space_width(glyph, true, mark_unwidened);
+                });
+            }
+            decisions::SpaceBalance::PreMode15Native => {
+                Self::apply_balanced_spaces(pieces, |glyph, _| {
+                    self.shaper.balance_native_east_asian_space(glyph);
+                });
             }
             decisions::SpaceBalance::BesideEastAsian => {
-                self.balance_spaces_at(pieces, &spaces_beside_east_asian(pieces), false);
+                for at in spaces_beside_east_asian(pieces) {
+                    if let Some(Piece::Glyph(glyph)) = pieces.get_mut(at) {
+                        self.shaper.balance_space(glyph);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies `balance` to every glyph selected by [`balanced_spaces`].
+    fn apply_balanced_spaces(
+        pieces: &mut [Piece],
+        balance: impl Fn(&mut crate::text::Glyph, bool),
+    ) {
+        for entry in balanced_spaces(pieces) {
+            if let Some(Piece::Glyph(glyph)) = pieces.get_mut(entry.index) {
+                balance(glyph, entry.between_east_asian);
             }
         }
     }
@@ -1940,19 +2324,6 @@ impl Layout<'_> {
                 && glyph.space == SpaceKind::Free
             {
                 self.shaper.balance_space(glyph);
-            }
-        }
-    }
-
-    /// Balances the glyphs at `indices` in `pieces`, using average-width fallback when `use_avg`.
-    fn balance_spaces_at(&self, pieces: &mut [Piece], indices: &[usize], use_avg: bool) {
-        for &at in indices {
-            if let Some(Piece::Glyph(glyph)) = pieces.get_mut(at) {
-                if use_avg {
-                    self.shaper.balance_space_width(glyph, true);
-                } else {
-                    self.shaper.balance_space(glyph);
-                }
             }
         }
     }
@@ -2040,8 +2411,14 @@ impl Layout<'_> {
         }
         if self.shaper.has_non_default_east_asia(&props) {
             add_east_asian_leading_splits(pieces, &mut firsts, starts_at_run_head);
+            add_east_asian_block_splits(pieces, start, &mut firsts);
         }
-        mark_glyphs(pieces, &firsts, |glyph| glyph.starts_run = true);
+        mark_glyphs(pieces, &firsts, |glyph| {
+            glyph.starts_run = true;
+            if self.shaper.keeps_own_no_break_space_width(glyph) {
+                self.shaper.restore_own_space_width(glyph);
+            }
+        });
         name_joined_runs(pieces, &run_firsts);
         mark_glyphs(pieces, &buffer_firsts, |glyph| {
             glyph.place.starts_buffer = true;
@@ -2280,6 +2657,7 @@ impl Layout<'_> {
             | Content::FieldBegin
             | Content::FieldLock
             | Content::DropDown(_)
+            | Content::DropDownMark(_)
             | Content::FieldCode(_)
             | Content::FieldSeparate
             | Content::FieldEnd => {}
@@ -2673,10 +3051,32 @@ fn symbol_label_style(props: &mut RunProps, level: &RunProps) {
     }
 }
 
+/// Whether a paragraph has content that would show (ignoring run-level hiding, such as a
+/// vanished text run) before its first page break.
+fn paragraph_starts_with_hidden(paragraph: &Paragraph) -> bool {
+    paragraph
+        .runs
+        .iter()
+        .flat_map(|run| &run.content)
+        .find_map(|content| match content {
+            Content::PageBreak => Some(false),
+            content if !super::paragraph::shows_nothing(content, false) => Some(true),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// Moves the list label, the first `label` of a paragraph's `pieces`, after the page breaks
 /// that start the paragraph's own pieces and that `breaks` puts before its first line, when
 /// something other than page breaks follows them: the label goes on the paragraph's first line.
-fn label_after_page_breaks(pieces: &mut [Piece], label: usize, breaks: LeadingBreaks) {
+/// When the paragraph holds only page breaks (and no hidden content precedes the first break),
+/// the label is dropped while the list counter keeps its step.
+fn label_after_page_breaks(
+    pieces: &mut Vec<Piece>,
+    label: usize,
+    breaks: LeadingBreaks,
+    starts_with_hidden: bool,
+) {
     let leading = pieces
         .get(label..)
         .unwrap_or_default()
@@ -2684,12 +3084,15 @@ fn label_after_page_breaks(pieces: &mut [Piece], label: usize, breaks: LeadingBr
         .take_while(|piece| matches!(piece, Piece::PageBreak))
         .count();
     let before = breaks.before_first_line(leading);
-    if label > 0
-        && before > 0
-        && label + leading < pieces.len()
-        && let Some(lead) = pieces.get_mut(..label + before)
-    {
-        lead.rotate_right(before);
+    if label == 0 || before == 0 {
+        return;
+    }
+    if label + leading < pieces.len() {
+        if let Some(lead) = pieces.get_mut(..label + before) {
+            lead.rotate_right(before);
+        }
+    } else if !starts_with_hidden {
+        pieces.drain(..label);
     }
 }
 
@@ -2706,8 +3109,8 @@ mod tests {
         use crate::lines::{LeadingBreaks, Piece};
         use crate::text::{FaceIndex, Glyph};
         let glyph = |ch| Piece::Glyph(Glyph::plain(FaceIndex::nth(0), ch));
-        let moved = |mut pieces: Vec<Piece>, label, breaks| {
-            super::label_after_page_breaks(&mut pieces, label, breaks);
+        let moved = |mut pieces: Vec<Piece>, label, breaks, starts_with_hidden| {
+            super::label_after_page_breaks(&mut pieces, label, breaks, starts_with_hidden);
             pieces
         };
         let label = [glyph('1'), Piece::Tab(None)];
@@ -2719,23 +3122,48 @@ mod tests {
         let mut all = vec![page, page];
         all.extend(label);
         all.push(text);
-        assert_eq!(moved(pieces.clone(), 2, LeadingBreaks::All), all);
+        assert_eq!(moved(pieces.clone(), 2, LeadingBreaks::All, false), all);
         let mut first = vec![page];
         first.extend(label);
         first.extend([page, text]);
-        assert_eq!(moved(pieces.clone(), 2, LeadingBreaks::First), first);
-        assert_eq!(moved(pieces.clone(), 2, LeadingBreaks::None), pieces);
-        // Without text after the breaks, without a label, or with text before the break, the
-        // pieces stay as they are.
+        assert_eq!(moved(pieces.clone(), 2, LeadingBreaks::First, false), first);
+        assert_eq!(moved(pieces.clone(), 2, LeadingBreaks::None, false), pieces);
+        // Without a label, or with text before the break, the pieces stay as they are.
         for (pieces, label) in [
-            (vec![label[0], label[1], page], 2),
-            (vec![label[0], label[1], page, page], 2),
             (vec![page, text], 0),
             (vec![label[0], label[1], text, page, text], 2),
         ] {
             for breaks in [LeadingBreaks::First, LeadingBreaks::All] {
-                assert_eq!(moved(pieces.clone(), label, breaks), pieces);
+                assert_eq!(moved(pieces.clone(), label, breaks, false), pieces);
             }
+        }
+    }
+
+    #[test]
+    fn drops_a_list_label_on_page_break_only_pieces() {
+        use crate::lines::{LeadingBreaks, Piece};
+        use crate::text::{FaceIndex, Glyph};
+        let label = [
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), '1')),
+            Piece::Tab(None),
+        ];
+        let page = Piece::PageBreak;
+        let moved = |mut pieces: Vec<Piece>, breaks, starts_with_hidden| {
+            super::label_after_page_breaks(&mut pieces, 2, breaks, starts_with_hidden);
+            pieces
+        };
+        for (only_breaks, expected) in [
+            (vec![label[0], label[1], page], vec![page]),
+            (vec![label[0], label[1], page, page], vec![page, page]),
+        ] {
+            for breaks in [LeadingBreaks::First, LeadingBreaks::All] {
+                assert_eq!(moved(only_breaks.clone(), breaks, false), expected);
+                assert_eq!(moved(only_breaks.clone(), breaks, true), only_breaks);
+            }
+            assert_eq!(
+                moved(only_breaks.clone(), LeadingBreaks::None, false),
+                only_breaks
+            );
         }
     }
 
@@ -3164,49 +3592,49 @@ mod tests {
         assert_eq!(*a0 - *a1, pitch.div_toward_zero(2));
     }
 
+    fn measure_ea_run_splits(text: &str, east_asia: bool) -> Vec<(bool, u32)> {
+        let ea = if east_asia {
+            r#" w:eastAsia="Calibri""#
+        } else {
+            ""
+        };
+        let xml = format!(
+            r#"<w:hdr xmlns:w="{W}"><w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri"{ea}/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:p></w:hdr>"#
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let blocks = read_story(&mut PartReader::new(&doc), doc.root().unwrap());
+        let Block::Paragraph(paragraph) = &blocks[0] else {
+            panic!("no paragraph");
+        };
+        let (styles, settings) = (Styles::default(), Settings::default());
+        let (theme, table) = (Theme::default(), FontTable::default());
+        let context = base_context(&styles, &settings);
+        let shaper = ShaperSettings::of(&settings, &context.quirks, context.device.dot_size());
+        let stories = context.for_stories();
+        let sections = Sections::one(SectionLayout::plain(&Section::default(), blocks.len()));
+        let mut layout = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&Fake, &theme, &table, &shaper),
+        );
+        layout
+            .measure(
+                paragraph,
+                &RunProps::default(),
+                None,
+                &mut super::RunFeatures::default(),
+            )
+            .into_iter()
+            .filter_map(|p| match p {
+                Piece::Glyph(g) => Some((g.starts_run, g.place.in_run)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn east_asian_run_splits_after_leading_general_punctuation_space() {
         type Case = (&'static str, bool, &'static [(bool, u32)]);
-        let run = |text: &str, east_asia: bool| {
-            let ea = if east_asia {
-                r#" w:eastAsia="Calibri""#
-            } else {
-                ""
-            };
-            let xml = format!(
-                r#"<w:hdr xmlns:w="{W}"><w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri"{ea}/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:p></w:hdr>"#
-            );
-            let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
-            let blocks = read_story(&mut PartReader::new(&doc), doc.root().unwrap());
-            let Block::Paragraph(paragraph) = &blocks[0] else {
-                panic!("no paragraph");
-            };
-            let (styles, settings) = (Styles::default(), Settings::default());
-            let (theme, table) = (Theme::default(), FontTable::default());
-            let context = base_context(&styles, &settings);
-            let shaper = ShaperSettings::of(&settings, &context.quirks, context.device.dot_size());
-            let stories = context.for_stories();
-            let sections = Sections::one(SectionLayout::plain(&Section::default(), blocks.len()));
-            let mut layout = Layout::new(
-                (&context, &stories),
-                &sections,
-                Shaper::new(&Fake, &theme, &table, &shaper),
-            );
-            layout
-                .measure(
-                    paragraph,
-                    &RunProps::default(),
-                    None,
-                    &mut super::RunFeatures::default(),
-                )
-                .into_iter()
-                .filter_map(|p| match p {
-                    Piece::Glyph(g) => Some((g.starts_run, g.place.in_run)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-
         let cases: [Case; 10] = [
             ("\u{202F}A", true, &[(true, 0), (true, 0)]),
             (
@@ -3240,7 +3668,58 @@ mod tests {
             ("a\u{25BA}b", true, &[(true, 0), (false, 1), (false, 2)]),
         ];
         for (text, east_asia, expected) in cases {
-            assert_eq!(run(text, east_asia), expected, "{text:?} ea={east_asia}");
+            assert_eq!(
+                measure_ea_run_splits(text, east_asia),
+                expected,
+                "{text:?} ea={east_asia}"
+            );
+        }
+    }
+
+    #[test]
+    fn east_asian_run_splits_at_extended_unicode_blocks() {
+        type Case = (&'static str, bool, &'static [(bool, u32)]);
+        let cases: [Case; 9] = [
+            ("a\u{1EA4}b", true, &[(true, 0), (true, 0), (true, 0)]),
+            ("a\u{1EA4}b", false, &[(true, 0), (false, 1), (false, 2)]),
+            (
+                "a\u{1EA4}\u{1EE4}b",
+                true,
+                &[(true, 0), (true, 0), (false, 1), (true, 0)],
+            ),
+            (
+                "\u{1EA4}\u{1F00}\u{1D00}\u{0259}\u{0500}",
+                true,
+                &[(true, 0), (true, 0), (true, 0), (true, 0), (true, 0)],
+            ),
+            (
+                "\u{1EA4} \u{1EE4}",
+                true,
+                &[(true, 0), (true, 0), (true, 0)],
+            ),
+            (
+                "\u{0110}\u{1EA4}\u{0102}",
+                true,
+                &[(true, 0), (true, 0), (true, 0)],
+            ),
+            (
+                "a\u{0110}\u{01A1}\u{0219}b",
+                true,
+                &[(true, 0), (false, 1), (false, 2), (false, 3), (false, 4)],
+            ),
+            ("a\u{2C60}b", true, &[(true, 0), (false, 1), (false, 2)]),
+            (
+                "\u{1D00}\u{2C60}b",
+                true,
+                &[(true, 0), (false, 1), (true, 0)],
+            ),
+        ];
+        for (text, east_asia, expected) in cases {
+            assert_eq!(
+                measure_ea_run_splits(text, east_asia),
+                expected,
+                "{text:?} ea={east_asia}"
+            );
         }
     }
 
@@ -3260,7 +3739,10 @@ mod tests {
         }
         fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
             match char::from_u32(glyph) {
-                Some('\u{2116}' | '\u{300C}' | '\u{FF08}' | '\u{FF09}' | '\u{6F22}') => Some(1000),
+                Some(
+                    '\u{2116}' | '\u{201C}' | '\u{201D}' | '\u{3001}' | '\u{3002}' | '\u{300C}'
+                    | '\u{FF08}' | '\u{FF09}' | '\u{6F22}',
+                ) => Some(1000),
                 _ => Fake.advance(font, glyph),
             }
         }
@@ -3343,6 +3825,34 @@ mod tests {
             grid_p[3].punctuation_half.full_em(grid_p[3].advance),
             full_em
         );
+    }
+
+    #[test]
+    fn curly_quote_punctuation_kerning_requires_east_asian_side_and_full_width() {
+        let em = f_office_units::Length::from_points(12).unwrap();
+        let half = em.div_toward_zero(2);
+        let hinted = format!(
+            concat!(
+                r#"<w:hdr xmlns:w="{W}"><w:p><w:r><w:rPr>"#,
+                r#"<w:rFonts w:ascii="MS Mincho" w:eastAsia="MS Mincho" w:hAnsi="MS Mincho" w:hint="eastAsia"/>"#,
+                r#"<w:kern w:val="2"/><w:sz w:val="24"/>"#,
+                r#"<w:lang w:val="en-US" w:eastAsia="ja-JP"/></w:rPr>"#,
+                r#"<w:t>、“”“。”、‘</w:t></w:r></w:p></w:hdr>"#,
+            ),
+            W = W
+        );
+        let unhinted = hinted.replace(r#" w:hint="eastAsia""#, "");
+        let glyphs_hinted = measure_char_grid_glyphs(&hinted, None);
+        // Full-width curly quotes (`“`, `”`) on the East Asian side kern by half an em;
+        // narrow `‘` (advance == em/2 in EastAsianWidthFonts) does not.
+        assert_eq!(glyphs_hinted[0].advance, half);
+        assert_eq!(glyphs_hinted[2].advance, half);
+        assert_eq!(glyphs_hinted[4].advance, half);
+        assert_eq!(glyphs_hinted[6].advance, em);
+        let glyphs_unhinted = measure_char_grid_glyphs(&unhinted, None);
+        assert_eq!(glyphs_unhinted[0].advance, em);
+        assert_eq!(glyphs_unhinted[2].advance, em);
+        assert_eq!(glyphs_unhinted[4].advance, em);
     }
 
     #[test]

@@ -74,18 +74,23 @@ impl Layout<'_> {
     }
 
     /// The weight of the outline of `drawing` where it takes the room of its outline: an
-    /// empty VML rectangle with an anchor lock (`VmlObjectSize::TakesAnchorStrokeRoom`), or
-    /// each empty VML rectangle, oval and rounded rectangle (`TakesStrokeRoom`), whose outline
-    /// is wider than nothing.
+    /// empty VML rectangle or custom path with an anchor lock (`VmlObjectSize::TakesAnchorStrokeRoom`),
+    /// or each empty VML rectangle, oval, rounded rectangle, and custom path (`TakesStrokeRoom`),
+    /// whose outline is wider than nothing.
     fn stroke_weight(&self, drawing: &InlineDrawing) -> Option<Length> {
         let quirks = &self.context.quirks;
         let drawing = decisions::anchor_stroke_room(quirks, drawing)?;
         let look = drawing.shape.look.as_ref()?;
         let shape = match decisions::outline_stroke_room(quirks, &look.geometry) {
             // A VML shape other than a horizontal rule drops on its line.
-            Some(Geometry::Rect | Geometry::Ellipse | Geometry::RoundRect(_)) => drawing.drops,
+            Some(
+                Geometry::Rect | Geometry::Ellipse | Geometry::RoundRect(_) | Geometry::Custom(_),
+            ) => drawing.drops,
             Some(_) => false,
-            None => drawing.anchor_locked && look.geometry == Geometry::Rect,
+            None => {
+                drawing.anchor_locked
+                    && matches!(look.geometry, Geometry::Rect | Geometry::Custom(_))
+            }
         };
         if !shape || !drawing.shape.blocks.is_empty() {
             return None;
@@ -230,5 +235,17 @@ mod tests {
         assert_eq!(locked.lines[0].height, stroked.lines[0].height);
         let lower = shape_top(&locked.list) - shape_top(&stroked.list);
         assert!((lower - points(150)).abs() <= dot, "{lower}");
+        // An inline VML custom path (such as a zero-axis coordsize rule) reserves the same
+        // outline room as a rectangle.
+        let custom_body = r#"<w:p><w:pPr><w:spacing w:line="240" w:after="0"/></w:pPr><w:r><w:pict xmlns:v="urn:schemas-microsoft-com:vml" xmlns:w10="urn:schemas-microsoft-com:office:word"><v:shape style="width:100pt;height:30pt" coordorigin="0,0" coordsize="2000,0" path="m0,0r2000,e" filled="f" strokeweight="2.4pt"><w10:anchorlock/></v:shape></w:pict></w:r><w:r><w:t>b</w:t></w:r></w:p>"#;
+        let custom = pass_with(
+            custom_body,
+            (NORMAL, Some(15)),
+            None,
+            Numbering::default(),
+            on_base_with(|p| p.with_variant(VmlObjectSize::TakesStrokeRoom)),
+        );
+        assert_eq!(custom.lines[0].height, locked.lines[0].height);
+        assert_eq!(find(&custom.list, 'b').1, find(&locked.list, 'b').1);
     }
 }

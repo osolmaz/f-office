@@ -16,6 +16,7 @@ use crate::floating::{
     Floating, InsetEdge, PageArea, Position, Relative, Room, TextAnchor, TextPath, TextTurn, Wrap,
     WrapSides,
 };
+use crate::grid::Rounding;
 use crate::lines::Line;
 use crate::params::NARROWEST_WRAP;
 use crate::props::Align;
@@ -66,6 +67,103 @@ impl Layout<'_> {
         }
     }
 
+    /// Indices of floating drawings in `paragraph` that wait for the line holding their anchor
+    /// mark on one of `lines` after the first: those recorded in `later`, those placed from their
+    /// line, and wrapped drawings whose placement from `top` would overflow the current page.
+    fn waiting_drawings(
+        &mut self,
+        paragraph: &Paragraph,
+        (top, lines): (Length, &[Line]),
+        later: &[usize],
+    ) -> Vec<usize> {
+        let can_defer = !self.page_has_no_line();
+        let marks: Vec<usize> = lines.iter().skip(1).flat_map(anchor_marks).collect();
+        marks
+            .into_iter()
+            .filter(|&index| {
+                later.contains(&index)
+                    || floatings(paragraph).nth(index).is_some_and(|drawing| {
+                        self.waits_for_line(drawing)
+                            || (can_defer && self.single_drawing_overflows_page(drawing, top))
+                    })
+            })
+            .collect()
+    }
+
+    /// Forecasts the wrap bands and boxes that `paragraph`'s non-waiting wrapped floating drawings
+    /// would add on the current page when placed from `top`, without mutating page items, wrap
+    /// state, or floating ordinals.
+    pub(super) fn forecast_paragraph_wraps(
+        &mut self,
+        paragraph: &Paragraph,
+        (top, lines, props, mark): (
+            Length,
+            &[Line],
+            &crate::props::ParaProps,
+            Option<crate::text::FaceIndex>,
+        ),
+        later: &[usize],
+    ) -> (Vec<super::Band>, Vec<Square>) {
+        if floatings(paragraph).all(|drawing| drawing.wrap.is_none()) {
+            return (Vec::new(), Vec::new());
+        }
+        let waiting = self.waiting_drawings(paragraph, (top, lines), later);
+        let para_order = self.output.found.legacy_para_seq + 1;
+        let column_shift =
+            self.legacy_column_wrap_edge(lines.first(), lines.len() == 1, props, mark, para_order);
+        let saved_notes = self.output.margin_notes.len();
+        let mut upward_offset = 0usize;
+        let (mut bands, mut squares) = (Vec::new(), Vec::new());
+        for (index, drawing) in floatings(paragraph).enumerate() {
+            if waiting.contains(&index) || drawing.wrap.is_none() {
+                continue;
+            }
+            if let Some(shape) =
+                self.forecast_one_wrap(drawing, (top, column_shift), &mut upward_offset)
+            {
+                match shape {
+                    super::UpwardShape::Band(band) => bands.push(band),
+                    super::UpwardShape::Square(square) => squares.push(square),
+                }
+            }
+        }
+        self.output.margin_notes.truncate(saved_notes);
+        (bands, squares)
+    }
+
+    /// Forecasts the wrap shape of one wrapped body drawing at `paragraph` without mutating layout
+    /// wrap state or `body_floatings`.
+    fn forecast_one_wrap(
+        &mut self,
+        drawing: &Floating,
+        (paragraph, column_shift): (Length, Length),
+        upward_offset: &mut usize,
+    ) -> Option<super::UpwardShape> {
+        let pinned = if drawing.v.from.follows_text() {
+            let ordinal = self.body_floatings + *upward_offset;
+            *upward_offset += 1;
+            let page = self.output.pages.len();
+            let earlier = self
+                .story_earlier_wraps
+                .as_deref()
+                .unwrap_or(&self.context.earlier.wraps);
+            earlier
+                .upward
+                .iter()
+                .find(|u| u.ordinal == ordinal && u.page == page)
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(pinned) = pinned {
+            return Some(pinned.wrap);
+        }
+        let (size, x, y, _, _) = self.floating_geometry(drawing, paragraph, column_shift);
+        let height = self.drawn_height(drawing, size, (x, y));
+        self.floating_wrap_shape(drawing, (x, y, size, height), None)
+            .map(|(_, shape)| shape)
+    }
+
     /// Lays out the floating drawings that a paragraph anchors, with the paragraph's top at
     /// `top`, but those that wait for the line of their anchor mark on one of its `lines` after
     /// the first: each drawing placed down from its line on a target that counts from the line's
@@ -86,38 +184,27 @@ impl Layout<'_> {
         let para_order = self.output.found.next_legacy_para();
         let column_shift =
             self.legacy_column_wrap_edge(lines.first(), lines.len() == 1, props, mark, para_order);
-        let drawings: Vec<usize> = lines
-            .iter()
-            .skip(1)
-            .flat_map(anchor_marks)
-            .filter(|&index| {
-                later.contains(&index)
-                    || floatings(paragraph)
-                        .nth(index)
-                        .is_some_and(|drawing| self.waits_for_line(drawing))
-            })
-            .collect();
+        let drawings = self.waiting_drawings(paragraph, (top, lines), later);
+        let mut placed_any = false;
         for (index, drawing) in floatings(paragraph).enumerate() {
             if !drawings.contains(&index) {
                 self.place_floating(drawing, top, para_order, column_shift);
+                placed_any = true;
             }
         }
         Waiting {
             top,
             drawings,
-            later: later.to_vec(),
-            part: (self.output.pages.len(), top),
+            placed_any,
+            part: ((self.output.pages.len(), self.column_index), top),
             para_order,
         }
     }
 
     /// Lays out the drawings of `waiting` whose anchor mark the line of `lines` with the index
-    /// `index` holds, and takes them out of `waiting`. A drawing placed down from its line
-    /// counts from the line's top at the cursor, or from the paragraph's top on the first line.
-    /// A drawing placed down from its paragraph counts from the top of the paragraph's part on
-    /// the page of its line: the paragraph's top on the paragraph's first page, else the top of
-    /// the paragraph's first line on that page. A line that is broken again keeps its marks, so
-    /// the loop of the paragraph's lines meets each mark.
+    /// `index` holds, and takes them out of `waiting`. When any such drawing overflows the current
+    /// page from its origin on a non-empty page, breaks to the next column or page first so the
+    /// anchor line and its drawing stay together, returning whether it broke.
     pub(super) fn floating_on_line(
         &mut self,
         paragraph: &Paragraph,
@@ -128,10 +215,19 @@ impl Layout<'_> {
             Option<crate::text::FaceIndex>,
         ),
         waiting: &mut Waiting,
-    ) {
+    ) -> bool {
         let Some(line) = lines.get(index).filter(|_| !waiting.drawings.is_empty()) else {
-            return;
+            return false;
         };
+        let here = (self.output.pages.len(), self.column_index);
+        if waiting.part.0 != here {
+            waiting.part = (here, self.y);
+        }
+        let broke = self.waiting_line_overflows(paragraph, (line, index), waiting);
+        if broke {
+            self.own_space_before = self.leave_column(self.own_space_before);
+            waiting.part = ((self.output.pages.len(), self.column_index), self.y);
+        }
         let column_shift = self.legacy_column_wrap_edge(
             Some(line),
             index + 1 == lines.len(),
@@ -139,25 +235,47 @@ impl Layout<'_> {
             mark,
             waiting.para_order,
         );
-        let page = self.output.pages.len();
-        if waiting.part.0 != page {
-            waiting.part = (page, self.y);
-        }
         let top = if index == 0 { waiting.top } else { self.y };
         for mark in anchor_marks(line) {
             let Some(at) = waiting.drawings.iter().position(|&wait| wait == mark) else {
                 continue;
             };
             waiting.drawings.swap_remove(at);
-            let from = if waiting.later.contains(&mark) {
-                waiting.part.1
-            } else {
-                top
-            };
             if let Some(drawing) = floatings(paragraph).nth(mark) {
+                let from = if drawing.v.from == Relative::Paragraph {
+                    waiting.part.1
+                } else {
+                    top
+                };
                 self.place_floating(drawing, from, waiting.para_order, column_shift);
             }
         }
+        broke
+    }
+
+    /// Whether any waiting drawing anchored on `line` at `index` overflows the current page from
+    /// its vertical origin on a non-empty page.
+    fn waiting_line_overflows(
+        &mut self,
+        paragraph: &Paragraph,
+        (line, index): (&Line, usize),
+        waiting: &Waiting,
+    ) -> bool {
+        if self.page_has_no_line() {
+            return false;
+        }
+        let top = if index == 0 { waiting.top } else { self.y };
+        anchor_marks(line).any(|mark| {
+            waiting.drawings.contains(&mark)
+                && floatings(paragraph).nth(mark).is_some_and(|drawing| {
+                    let from = if drawing.v.from == Relative::Paragraph {
+                        waiting.part.1
+                    } else {
+                        top
+                    };
+                    self.single_drawing_overflows_page(drawing, from)
+                })
+        })
     }
 
     /// Whether a drawing waits for the line that holds its anchor: it is placed down from its
@@ -288,25 +406,33 @@ impl Layout<'_> {
         self.cell_top.is_some() && self.filled_part().is_none_or(|part| part == 0)
     }
 
-    fn place_floating(
+    /// Resolves a floating drawing's fitted size, clamped `(x, y)` corner, page height, and
+    /// whether it was positioned from a table cell's text top.
+    fn floating_geometry(
         &mut self,
         drawing: &Floating,
         paragraph: Length,
-        para_order: usize,
         column_shift: Length,
-    ) {
+    ) -> (Size, Length, Length, Length, bool) {
         let s = self.section;
         // A drawing in a story, such as a header, counts from the page that the story is on;
         // there a drawing without wrapping also ends the margins above the page's footnotes,
         // and one that wraps the text does not.
-        let (p, notes) = match self.page {
-            Some(page) if drawing.wrap.is_none() => (page, self.story_notes),
-            Some(page) => (page, Length::ZERO),
-            None => self.body_margins(drawing),
+        let (p, notes, section_bottom) = match self.page {
+            Some(page) if drawing.wrap.is_none() => (page, self.story_notes, self.story_margins.1),
+            Some(page) => (page, Length::ZERO, self.story_margins.1),
+            None => {
+                let (frame, notes) = self.body_margins(drawing);
+                (frame, notes, s.bottom)
+            }
         };
         let horizontal = areas(s.width, s.left, s.right);
         let vertical = areas(p.height, p.top, p.bottom + notes);
-        let (size, inset) = sized(drawing, &horizontal, &vertical);
+        let size_vertical = Areas {
+            end_margin: (p.height - section_bottom, p.height),
+            ..vertical
+        };
+        let (size, inset) = sized(drawing, &horizontal, &size_vertical);
         let size = self.fitted(drawing, size);
         let Edges {
             left,
@@ -331,9 +457,14 @@ impl Layout<'_> {
             },
             None => vertical,
         };
+        let place_height = if place_down.align.is_some() {
+            self.drawn_height(drawing, size, (x, Length::ZERO))
+        } else {
+            size.height
+        };
         let y = place(
             place_down,
-            (size.height, top, bottom),
+            (place_height, top, bottom),
             inset.1,
             &down,
             paragraph,
@@ -351,19 +482,31 @@ impl Layout<'_> {
         let (x, y) = self.in_cell(drawing, (x, y), size.width);
         let x = self.within_page_width(drawing, x, size, s.width);
         let y = self.below_top_margin(drawing, y, size, paragraph);
+        (size, x, y, p.height, cell_top.is_some())
+    }
+
+    fn place_floating(
+        &mut self,
+        drawing: &Floating,
+        paragraph: Length,
+        para_order: usize,
+        column_shift: Length,
+    ) {
+        let (size, x, y, page_height, from_cell) =
+            self.floating_geometry(drawing, paragraph, column_shift);
         let (upward, pinned) = self.upward_wrap_slot(drawing);
         let y = pinned.as_ref().map_or(y, |p| p.y);
         // A text box that fits its text keeps the text out of its side and extends its cell down
         // to the bottom of the fitted box.
         let height = self.drawn_height(drawing, size, (x, y));
-        self.lower_cell_floor(drawing, y + height, cell_top.is_some());
+        self.lower_cell_floor(drawing, y + height, from_cell);
         self.record_floating_wrap(
             drawing,
             (x, y, size, height, paragraph),
             (upward, pinned),
             para_order,
         );
-        self.show_floating((drawing, size), (x, y), (s.width, p.height));
+        self.show_floating((drawing, size), (x, y), (self.section.width, page_height));
     }
 
     /// Whether this layout is filling a header or footer story.
@@ -416,48 +559,23 @@ impl Layout<'_> {
         (None, None)
     }
 
-    /// Records the wrap band or box of `drawing`, reusing an upward-wrap already loaded at the
-    /// start of the page/cell when `pinned` is present, and noting any paragraph- or line-anchored
-    /// wrap whose top reaches above its anchor (`paragraph`) for the next pass.
-    fn record_floating_wrap(
-        &mut self,
+    /// Builds the wrap band or box for a wrapped `drawing` placed at `(x, y)` with `size` and
+    /// drawn `height`, returning its wrap top and shape when the drawing produces a wrap.
+    fn floating_wrap_shape(
+        &self,
         drawing: &Floating,
-        (x, y, size, height, paragraph): (Length, Length, Size, Length, Length),
-        (upward, pinned): (Option<(bool, usize)>, Option<super::UpwardWrap>),
-        para_order: usize,
-    ) {
-        if let Some(pinned) = pinned {
-            if matches!(upward, Some((false, _))) {
-                self.output.found.upward.push(pinned);
-            }
-            return;
-        }
-        // A drawing placed from the page or its margins lies where it lies whatever the text
-        // before its anchor does, so a later pass keeps that text out of its wrap too.
-        let body = self.column.cell.is_none() && self.story.is_none() && self.page.is_none();
-        let early = early_wrap(drawing) && self.column.cell.is_none();
-        let page = (self.output.pages.len(), early);
-        let earlier = self
-            .story_earlier_wraps
-            .as_deref()
-            .unwrap_or(&self.context.earlier.wraps);
+        (x, y, size, height): (Length, Length, Size, Length),
+        anchor_order: Option<usize>,
+    ) -> Option<(Length, super::UpwardShape)> {
         let band_height = decisions::band_height(&self.context.quirks, height);
-        let (shape, new_early) = match drawing.wrap {
+        match drawing.wrap {
             Some(Wrap::TopAndBottom { above, below }) => {
-                let band = super::Band {
-                    top: y - above,
-                    bottom: y + band_height + below,
-                    left: x,
-                    right: x + size.width,
-                };
-                let new_early = keep_wrap(
-                    page,
-                    band,
-                    &mut self.bands,
-                    &mut self.output.found.bands,
-                    &earlier.bands,
-                );
-                (Some((band.top, super::UpwardShape::Band(band))), new_early)
+                let band = self.top_and_bottom_band(
+                    drawing,
+                    (x, y, size.width, band_height),
+                    (above, below),
+                )?;
+                Some((band.top, super::UpwardShape::Band(band)))
             }
             Some(Wrap::Beside {
                 distances,
@@ -502,21 +620,57 @@ impl Layout<'_> {
                     narrowest: NARROWEST_WRAP,
                     start_past: StartPastWrap::FirstLineIndent,
                     table: false,
-                    anchor_order: body.then_some(para_order),
+                    anchor_order,
                 };
-                let new_early = keep_wrap(
-                    page,
-                    square.clone(),
-                    &mut self.squares,
-                    &mut self.output.found.squares,
-                    &earlier.squares,
-                );
-                (
-                    Some((square.top, super::UpwardShape::Square(square))),
-                    new_early,
-                )
+                Some((square.top, super::UpwardShape::Square(square)))
             }
-            None => (None, false),
+            None => None,
+        }
+    }
+
+    /// Records the wrap band or box of `drawing`, reusing an upward-wrap already loaded at the
+    /// start of the page/cell when `pinned` is present, and noting any paragraph- or line-anchored
+    /// wrap whose top reaches above its anchor (`paragraph`) for the next pass.
+    fn record_floating_wrap(
+        &mut self,
+        drawing: &Floating,
+        (x, y, size, height, paragraph): (Length, Length, Size, Length, Length),
+        (upward, pinned): (Option<(bool, usize)>, Option<super::UpwardWrap>),
+        para_order: usize,
+    ) {
+        if let Some(pinned) = pinned {
+            if matches!(upward, Some((false, _))) {
+                self.output.found.upward.push(pinned);
+            }
+            return;
+        }
+        // A drawing placed from the page or its margins lies where it lies whatever the text
+        // before its anchor does, so a later pass keeps that text out of its wrap too.
+        let body = self.column.cell.is_none() && self.story.is_none() && self.page.is_none();
+        let early = early_wrap(drawing) && self.column.cell.is_none();
+        let page = (self.output.pages.len(), early);
+        let earlier = self
+            .story_earlier_wraps
+            .as_deref()
+            .unwrap_or(&self.context.earlier.wraps);
+        let shape =
+            self.floating_wrap_shape(drawing, (x, y, size, height), body.then_some(para_order));
+        let new_early = match &shape {
+            Some((_, super::UpwardShape::Band(band))) => keep_wrap(
+                page,
+                *band,
+                &mut self.bands,
+                &mut self.output.found.bands,
+                &earlier.bands,
+            ),
+            Some((_, super::UpwardShape::Square(square))) => keep_wrap(
+                page,
+                square.clone(),
+                &mut self.squares,
+                &mut self.output.found.squares,
+                &earlier.squares,
+            ),
+            None => false,
         };
         let legacy_body = body && !self.uses_modern_floating_layout();
         if new_early && legacy_body {
@@ -678,25 +832,27 @@ impl Layout<'_> {
 
     /// Lowers the bottoms that a table cell's content reaches down to, while a cell is laid
     /// out, to the bottom `bottom` of a drawing that is placed from its paragraph, or from the
-    /// cell's top (`from_cell`): the bottom of the drawings that wrap text, and that of all of
-    /// them.
+    /// cell's top (`from_cell`): the bottom of the drawings that wrap text (extending row height;
+    /// including bottom wrap/effect distance in modern layout), and that of all of them (for
+    /// center/bottom vertical alignment, always including bottom wrap/effect distance).
     fn lower_cell_floor(&mut self, drawing: &Floating, bottom: Length, from_cell: bool) {
         if !drawing.v.from.follows_text() && !from_cell {
             return;
         }
-        let wraps = drawing.wrap.is_some();
-        let wrap_below = if self.uses_modern_floating_layout() {
-            match drawing.wrap {
-                Some(Wrap::TopAndBottom { below, .. }) => below,
-                Some(Wrap::Beside { distances, .. }) => distances.bottom,
-                None => Length::ZERO,
-            }
-        } else {
-            Length::ZERO
+        let wrap_below = match drawing.wrap {
+            Some(Wrap::TopAndBottom { below, .. }) => below + drawing.vml_wrap_pad.1,
+            Some(Wrap::Beside { distances, .. }) => distances.bottom,
+            None => drawing.effect.bottom,
+        };
+        let align_bottom = bottom + wrap_below;
+        let row_bottom = match drawing.wrap {
+            Some(_) if self.uses_modern_floating_layout() => Some(align_bottom),
+            Some(_) => Some(bottom),
+            None => None,
         };
         self.cell_floor = self
             .cell_floor
-            .map(|floor| floor.lowered(bottom + wrap_below, wraps));
+            .map(|floor| floor.lowered_by(row_bottom, align_bottom));
     }
 
     /// The margins from which a floating drawing of the body places itself down the page, and
@@ -717,12 +873,15 @@ impl Layout<'_> {
             return (s, Length::ZERO);
         }
         let index = self.output.pages.len();
-        let notes = self
-            .context
-            .earlier
-            .note_heights
-            .of(index)
-            .unwrap_or_else(|| self.notes_height());
+        let notes = if self.uses_modern_floating_layout() {
+            self.context
+                .earlier
+                .note_heights
+                .of(index)
+                .unwrap_or_else(|| self.notes_height())
+        } else {
+            Length::ZERO
+        };
         let margins = BodyArea {
             top: s.top,
             end: s.height - s.bottom,
@@ -778,21 +937,47 @@ impl Layout<'_> {
         self.settings.mode_rules.keeps_drawings_below_top_margin()
     }
 
-    /// Whether any wrapped floating drawing anchored to `paragraph` (placed from its paragraph or
-    /// line, excluding `later` anchors that belong to a later page) would overflow the vertical
-    /// bottom limit at `paragraph_top` and require clamping above `paragraph_top`, pushing the
-    /// anchor paragraph and its drawing to the next page. In mode 15+ any such overflow pushes;
-    /// in mode 14 and earlier it pushes when the clamped wrap blocks the column horizontally
-    /// (`wrapTopAndBottom` or a column-wide `wrapSquare`/`wrapTight`/`wrapThrough`).
-    pub(super) fn floating_overflows_page(
-        &mut self,
-        paragraph: &Paragraph,
-        paragraph_top: Length,
-    ) -> bool {
-        if self.page.is_some() || self.column.cell.is_some() || self.story.is_some() {
+    /// Whether this document emulates Word 97 floating shape wrapping (`w:shapeLayoutLikeWW8`
+    /// in compatibility modes below 15).
+    fn uses_ww8_shape_layout(&self) -> bool {
+        self.settings.shape_layout_like_ww8 == crate::styles::ShapeLayoutLikeWw8::On
+            && !self.uses_modern_floating_layout()
+    }
+
+    /// Computes the wrap band of a `Wrap::TopAndBottom` floating drawing, adding stroked VML
+    /// pixel-grid padding unless Word 97 shape layout (`w:shapeLayoutLikeWW8` before mode 15) is
+    /// active, and returning `None` for an empty band under Word 97 shape layout.
+    fn top_and_bottom_band(
+        &self,
+        drawing: &Floating,
+        (x, y, width, band_height): (Length, Length, Length, Length),
+        (above, below): (Length, Length),
+    ) -> Option<super::Band> {
+        let ww8 = self.uses_ww8_shape_layout();
+        let (pad_top, pad_bottom) = if ww8 {
+            (Length::ZERO, Length::ZERO)
+        } else {
+            drawing.vml_wrap_pad
+        };
+        let band = super::Band {
+            top: y - above - pad_top,
+            bottom: y + band_height + below + pad_bottom,
+            left: x,
+            right: x + width,
+        };
+        (!ww8 || band.bottom > band.top).then_some(band)
+    }
+
+    /// Whether one wrapped paragraph-following `drawing` overflows the current page from `origin`.
+    fn single_drawing_overflows_page(&mut self, drawing: &Floating, origin: Length) -> bool {
+        if self.page.is_some()
+            || self.column.cell.is_some()
+            || self.story.is_some()
+            || drawing.wrap.is_none()
+            || !drawing.v.from.follows_text()
+        {
             return false;
         }
-        let later = self.context.earlier.later_anchors.of(paragraph.id);
         let page = self.output.pages.len();
         let modern = self.uses_modern_floating_layout();
         let bottom_limit = if modern {
@@ -801,16 +986,49 @@ impl Layout<'_> {
             self.section.height
         };
         let horizontal = areas(self.section.width, self.section.left, self.section.right);
-        floatings(paragraph).enumerate().any(|(index, drawing)| {
-            !later.contains(&index)
-                && self.drawing_overflows_page(
-                    drawing,
-                    paragraph_top,
-                    bottom_limit,
-                    modern,
-                    &horizontal,
-                )
-        })
+        let saved_notes = self.output.margin_notes.len();
+        let over = self.drawing_overflows_page(drawing, origin, bottom_limit, modern, &horizontal);
+        self.output.margin_notes.truncate(saved_notes);
+        over
+    }
+
+    /// Whether any wrapped floating drawing anchored on the first line of `paragraph` (placed from
+    /// its paragraph or line, excluding `later` anchors and drawings anchored on lines after the
+    /// first) would overflow the vertical bottom limit at `paragraph_top` and require clamping
+    /// above `paragraph_top`, pushing the anchor paragraph and its drawing to the next page.
+    pub(super) fn floating_overflows_page(
+        &mut self,
+        paragraph: &Paragraph,
+        resolved: &super::Resolved,
+        lines: Option<&[Line]>,
+        paragraph_top: Length,
+    ) -> bool {
+        if self.page.is_some() || self.column.cell.is_some() || self.story.is_some() {
+            return false;
+        }
+        let later = self.context.earlier.later_anchors.of(paragraph.id);
+        let overflowing: Vec<usize> = floatings(paragraph)
+            .enumerate()
+            .filter_map(|(index, drawing)| {
+                (!later.contains(&index)
+                    && self.single_drawing_overflows_page(drawing, paragraph_top))
+                .then_some(index)
+            })
+            .collect();
+        if overflowing.is_empty() {
+            return false;
+        }
+        let prepared;
+        let lines = if let Some(lines) = lines {
+            lines
+        } else {
+            prepared = self
+                .prepare_with(paragraph, resolved, self.drops_leading_break_space())
+                .0;
+            &prepared
+        };
+        let on_later_line: Vec<usize> = lines.iter().skip(1).flat_map(anchor_marks).collect();
+        overflowing.iter().any(|idx| !on_later_line.contains(idx))
     }
 
     /// Whether one wrapped paragraph-following `drawing` overflows `bottom_limit` and forces its
@@ -1090,7 +1308,7 @@ impl Layout<'_> {
         if drawing.anchor != TextAnchor::Top || drawing.fits_text {
             let end = self.text_end(drawing, &section, text_top);
             if drawing.fits_text {
-                height = end + bottom - y;
+                height = fitted_box_height(end, y, insets, size.height);
             }
             // Text in the middle or at the bottom of its box moves down by half the room
             // below it, or by all of it. Text taller than a text box stays at the top, and
@@ -1143,7 +1361,8 @@ impl Layout<'_> {
                 .any(|&(top, bottom)| (top..bottom).contains(&at))
         };
         let shown = without_hidden(text, &on_hidden);
-        let mut text = self.cut_text(drawing, shown, (x, size.width), (y + top, text_bottom));
+        let (mut text, empty_clip) =
+            self.cut_text(drawing, shown, (x, size.width), (y + top, text_bottom));
         if let Some(turn) = shape_text_turn(drawing) {
             let centre = (
                 x + size.width.div_toward_zero(2),
@@ -1159,7 +1378,7 @@ impl Layout<'_> {
         self.output.placed.extend(
             lines
                 .into_iter()
-                .filter(|line| !hidden.contains(&band(line))),
+                .filter(|line| !empty_clip && !hidden.contains(&band(line))),
         );
         items
     }
@@ -1212,7 +1431,12 @@ impl Layout<'_> {
         }
         let insets = self.text_insets(drawing, size);
         let (section, text_top) = self.text_section(drawing, (size, insets), (x, y));
-        self.text_end(drawing, &section, text_top) + insets.bottom - y
+        fitted_box_height(
+            self.text_end(drawing, &section, text_top),
+            y,
+            insets,
+            size.height,
+        )
     }
 
     /// The shape and the text of a text box whose body turns its text by `turn` ([`DOWN`] or
@@ -1273,7 +1497,8 @@ impl Layout<'_> {
             turn_item(item, ((section.left, y), origin), turn, true);
         }
         let along = (y + insets.top, y + size.height - insets.bottom);
-        items.extend(self.cut_text(drawing, text, (x, size.width), along));
+        let (cut, _) = self.cut_text(drawing, text, (x, size.width), along);
+        items.extend(cut);
         items
     }
 
@@ -1354,59 +1579,55 @@ impl Layout<'_> {
         }
     }
 
+    /// The clip rectangle of a text box's text inside its outline and vertical insets, or `None`
+    /// when the rectangle is empty on the device's dot grid.
+    fn text_box_clip_rect(
+        &self,
+        drawing: &Floating,
+        (left, width): (Length, Length),
+        (top, bottom): (Length, Length),
+    ) -> Option<GroupClip> {
+        let half_outline = drawing
+            .look
+            .as_ref()
+            .and_then(|look| look.inset_line_width(&self.shaper.theme().shapes))
+            .map_or(Length::ZERO, |width| width.div_toward_zero(2));
+        let clip_left = left + half_outline;
+        let clip_right = left + width - half_outline;
+        let non_empty = self.device.count(clip_right, Rounding::HalfDown)
+            > self.device.count(clip_left, Rounding::HalfDown)
+            && self.device.count(bottom, Rounding::HalfDown)
+                > self.device.count(top, Rounding::HalfDown);
+        non_empty.then(|| GroupClip::rect(clip_left, top, clip_right - clip_left, bottom - top))
+    }
+
     /// The items of a text box's `text`, on a target that cuts them at the box's clip: inside
     /// the inner edges of the box's outline, from `left` across `width`, and inside its text
     /// area's `top` and `bottom`. Each run of glyph runs, filled rectangles and cell-clip groups
     /// goes into a group of the page's items under the clip, which the writer places as it places
     /// the page's other text; paths, pictures and other groups stay uncut in their original paint
-    /// order (so a text shadow stays under its text). On another target, or for the text of a
-    /// SmartArt box, the text stays as it is.
+    /// order (so a text shadow stays under its text). When the clip rectangle is empty on the
+    /// device's dot grid, the clipped items are omitted and the returned flag is `true`. On
+    /// another target, or for the text of a SmartArt box, the text stays as it is.
     fn cut_text(
         &self,
         drawing: &Floating,
         text: Vec<Item>,
         (left, width): (Length, Length),
         (top, bottom): (Length, Length),
-    ) -> Vec<Item> {
+    ) -> (Vec<Item>, bool) {
         if drawing.room != Room::TextBox {
-            return text;
+            return (text, false);
         }
-        decisions::outline_clip(&self.context.quirks, text, |text| {
-            let half_outline = drawing
-                .look
-                .as_ref()
-                .and_then(|look| look.inset_line_width(&self.shaper.theme().shapes))
-                .map_or(Length::ZERO, |width| width.div_toward_zero(2));
-            let clip = GroupClip::rect(
-                left + half_outline,
-                top,
-                width - half_outline - half_outline,
-                bottom - top,
-            );
-            let mut out = Vec::new();
-            let mut cut = Vec::new();
-            for item in text {
-                let clipped = match &item {
-                    Item::Glyphs(_) | Item::Rect(_) => true,
-                    Item::Group(group) => group.places == GroupPlaces::Cell,
-                    Item::Path(_) | Item::Gradient(_) | Item::Image(_) => false,
-                };
-                if clipped {
-                    cut.push(item);
-                } else {
-                    if !cut.is_empty() {
-                        out.push(Item::Group(Group::of_page(
-                            std::mem::take(&mut cut),
-                            clip.clone(),
-                        )));
-                    }
-                    out.push(item);
-                }
-            }
-            if !cut.is_empty() {
-                out.push(Item::Group(Group::of_page(cut, clip)));
-            }
-            out
+        decisions::outline_clip(&self.context.quirks, (text, false), |(text, _)| {
+            let Some(clip) = self.text_box_clip_rect(drawing, (left, width), (top, bottom)) else {
+                let kept = text
+                    .into_iter()
+                    .filter(|item| !is_box_clipped(item))
+                    .collect();
+                return (kept, true);
+            };
+            (wrap_box_clipped(text, clip), false)
         })
     }
 
@@ -1725,13 +1946,24 @@ pub(super) struct Waiting {
     top: Length,
     /// The indexes of the drawings, in the order of the paragraph's content.
     drawings: Vec<usize>,
-    /// The indexes of the drawings placed down from the paragraph that wait for the page of
-    /// their anchor.
-    later: Vec<usize>,
-    /// The page that the paragraph's part being laid out stands on, and its top there.
-    part: (usize, Length),
+    /// Whether at least one drawing of the paragraph was placed before its line loop started.
+    placed_any: bool,
+    /// The `(page, column)` that the paragraph's part being laid out stands on, and its top there.
+    part: ((usize, usize), Length),
     /// The paragraph order allocated for legacy reflow pinning.
     para_order: usize,
+}
+
+impl Waiting {
+    /// Whether the paragraph has already placed at least one drawing on the current page.
+    pub(super) const fn has_placed(&self) -> bool {
+        self.placed_any
+    }
+
+    /// Whether `line` holds the anchor mark of any drawing still waiting in `self`.
+    pub(super) fn holds_waiting(&self, line: &Line) -> bool {
+        !self.drawings.is_empty() && anchor_marks(line).any(|mark| self.drawings.contains(&mark))
+    }
 }
 
 /// The height of the footnotes of each page of a layout pass (**Note heights**), which the
@@ -2080,6 +2312,8 @@ impl Layout<'_> {
         kept: Length,
         before_order: Option<usize>,
     ) -> Option<Beside> {
+        let column_left = self.column.left;
+        let column_right = column_left + self.column.width;
         let (meeting, across): (Vec<&Square>, Vec<(Length, Length)>) = self
             .squares
             .iter()
@@ -2093,12 +2327,16 @@ impl Layout<'_> {
                     (span.top - span.before, span.top + span.band + span.after)
                 };
                 (span_top < s.bottom && span_bottom > s.top)
-                    .then(|| s.across((span_top, span_bottom)).map(|edges| (s, edges)))
+                    .then(|| {
+                        s.across((span_top, span_bottom))
+                            .filter(|&(edge_left, edge_right)| {
+                                edge_left < column_right && edge_right > column_left
+                            })
+                            .map(|edges| (s, edges))
+                    })
                     .flatten()
             })
             .unzip();
-        let column_left = self.column.left;
-        let column_right = column_left + self.column.width;
         let left = column_left + start;
         let right = left + width;
         let quirks = &self.context.quirks;
@@ -2112,11 +2350,9 @@ impl Layout<'_> {
                 )
             })
             .min()?;
-        // Subtract wraps from the unindented column span (widened when negative indents reach
-        // outside the column) so the minimum-strip check tests column room beside each wrap.
-        let span_left = column_left.min(left);
-        let span_right = column_right.max(right);
-        let mut pieces = vec![(span_left, span_right)];
+        // Subtract wraps from the unindented column span so negative indents cannot create free
+        // strips outside the column margins when wraps cover the column.
+        let mut pieces = vec![(column_left, column_right)];
         for &(square_left, square_right) in &across {
             pieces = pieces
                 .into_iter()
@@ -2135,9 +2371,14 @@ impl Layout<'_> {
         };
         let modern = self.uses_modern_floating_layout();
         let place = |(a, b): (Length, Length)| -> Option<NarrowedPiece> {
-            let edge = (a > left).then(|| a - column_left);
+            let edge = (a > left.max(column_left)).then(|| a - column_left);
             let from = edge.map_or(start, |edge| edge + past(a));
-            let raw_width = b.min(right) - (column_left + from);
+            let piece_right = if b == column_right {
+                right
+            } else {
+                b.min(right)
+            };
+            let raw_width = piece_right - (column_left + from);
             if modern && raw_width <= Length::ZERO {
                 return None;
             }
@@ -2376,10 +2617,45 @@ fn sized(drawing: &Floating, horizontal: &Areas, vertical: &Areas) -> (Size, (Le
         inset.0 = effect.left;
     }
     if let Some(height) = drawing.relative_height.and_then(|h| span(h, vertical)) {
-        size.height = height - effect.top - effect.bottom;
+        if !drawing.fits_text {
+            size.height = height - effect.top - effect.bottom;
+        }
         inset.1 = effect.top;
     }
     (size, inset)
+}
+
+/// Whether `item` is cut by a text box's clip rectangle: glyph runs, filled rectangles and
+/// table-cell clip groups.
+fn is_box_clipped(item: &Item) -> bool {
+    match item {
+        Item::Glyphs(_) | Item::Rect(_) => true,
+        Item::Group(group) => group.places == GroupPlaces::Cell,
+        Item::Path(_) | Item::Gradient(_) | Item::Image(_) => false,
+    }
+}
+
+/// Groups contiguous clipped items of `text` under `clip`, keeping uncut items in paint order.
+fn wrap_box_clipped(text: Vec<Item>, clip: GroupClip) -> Vec<Item> {
+    let mut out = Vec::new();
+    let mut cut = Vec::new();
+    for item in text {
+        if is_box_clipped(&item) {
+            cut.push(item);
+        } else {
+            if !cut.is_empty() {
+                out.push(Item::Group(Group::of_page(
+                    std::mem::take(&mut cut),
+                    clip.clone(),
+                )));
+            }
+            out.push(item);
+        }
+    }
+    if !cut.is_empty() {
+        out.push(Item::Group(Group::of_page(cut, clip)));
+    }
+    out
 }
 
 /// The items of a text box's `text` without the glyph runs and the filled rectangles that
@@ -2523,6 +2799,20 @@ fn shape_text_turn(drawing: &Floating) -> Option<Turn> {
         })
         .flatten()
         .and_then(|quarters| crate::picture::turn(quarters, [false, false]))
+}
+
+/// Fitted height of an `a:spAutoFit` text box whose text ends at `text_end` inside a box starting
+/// at `y` with `insets` and declared height `declared`: equals `text_end + bottom - y` when the
+/// vertical insets fit in `declared`, and caps the inset contribution at `declared` when
+/// `top + bottom > declared`.
+fn fitted_box_height(
+    text_end: Length,
+    y: Length,
+    insets: Edges<Length>,
+    declared: Length,
+) -> Length {
+    let excess = (insets.top + insets.bottom - declared).max(Length::ZERO);
+    text_end + insets.bottom - y - excess
 }
 
 #[cfg(test)]

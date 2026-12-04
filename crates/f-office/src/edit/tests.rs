@@ -1,24 +1,27 @@
-//! Tests of the raw edit on small generated packages, and of named edits next to raw edits in
-//! one list (the named edits' own tests are in `f_office_docx::named_edits`).
+//! Tests of [`super::apply`] and [`super::node_texts`] on small generated packages: operations on
+//! nodes by their paths, the limits of a list, the warnings, and operations by address next to
+//! operations by path in one list (the patch's own tests are in `f_office_docx::patch`).
 
 use f_office_docx::testing::{self, MAIN, WordParts as _};
 use f_office_opc::{Limits, Package};
 use f_office_xml::Error as XmlError;
 
 use super::{
-    Edit, EditError, EditFault, EditLimits, NamedEdit, NamedFault, Path, PathError, Place, XmlEdit,
-    element_xml,
+    At, Comment, EditError, EditFault, EditLimits, Inline, Operation, PatchFault, Path, PathError,
+    Payload, Position, Verb, node_texts,
 };
 use crate::test_fonts::carlito;
-use crate::{Document, Options, TextBlock, TextBlockKind, Warned, Warning};
+use crate::{Document, Options, Target, TextBlock, TextBlockKind, Warned, Warning};
 
-/// [`super::apply`] of a list without named edits, which needs no text blocks: the new file's
+/// [`super::apply`] of a list without addresses, which needs no text blocks: the new file's
 /// bytes.
-fn apply(docx: &[u8], edits: &[Edit], limits: &EditLimits) -> Result<Warned<Vec<u8>>, EditError> {
-    super::apply(docx, &[], edits, limits).map(|edited| {
-        assert_eq!(edited.value.expected, None);
-        edited.map(|value| value.docx)
-    })
+fn apply(
+    docx: &[u8],
+    operations: &[Operation],
+    limits: &EditLimits,
+) -> Result<Warned<Vec<u8>>, EditError> {
+    super::apply(docx, &[], operations, Target::default(), limits)
+        .map(|edited| edited.map(|value| value.docx))
 }
 
 /// The body of the test document: three paragraphs, the second of them in a table's cell.
@@ -28,22 +31,46 @@ fn docx() -> Vec<u8> {
     testing::docx(BODY).plain_styles().zip().unwrap()
 }
 
-fn raw(part: &str, at: &str, expect: &str, xml: &str) -> Edit {
-    Edit::Xml(XmlEdit {
-        part: part.to_owned(),
-        at: at.parse().unwrap(),
-        expect: expect.to_owned(),
-        xml: xml.to_owned(),
-    })
+/// The target `at`: an address when it has the form of one, else a path.
+fn target(at: &str) -> At {
+    match at.parse() {
+        Ok(address) if !at.contains(':') => At::Address(address),
+        _ => At::Path(at.parse().unwrap()),
+    }
 }
 
-fn body(at: &str, expect: &str, xml: &str) -> Edit {
-    raw("word/document.xml", at, expect, xml)
+/// A replace of the node at `at` of `part`, which must be `expect`, with `value`.
+fn replace(part: &str, at: &str, expect: &str, value: &str) -> Operation {
+    let mut operation = Operation::new(Verb::Replace);
+    operation.part = Some(part.to_owned());
+    operation.at = Some(target(at));
+    operation.expect = Some(expect.to_owned());
+    operation.payload = Some(Payload::Value(value.to_owned()));
+    operation
 }
 
-fn fault(docx: &[u8], edits: &[Edit]) -> (Option<usize>, EditFault) {
-    let EditError { edit, fault } = apply(docx, edits, &EditLimits::default()).unwrap_err();
+/// A replace of the node at `at` of the main document part, which must be `expect`, with
+/// `value`, or a remove of it when `value` is empty.
+fn body(at: &str, expect: &str, value: &str) -> Operation {
+    if value.is_empty() {
+        let mut operation = Operation::new(Verb::Remove);
+        operation.at = Some(target(at));
+        operation.expect = Some(expect.to_owned());
+        operation
+    } else {
+        let mut operation = replace("word/document.xml", at, expect, value);
+        operation.part = None;
+        operation
+    }
+}
+
+fn fault(docx: &[u8], operations: &[Operation]) -> (Option<usize>, EditFault) {
+    let EditError { edit, fault } = apply(docx, operations, &EditLimits::default()).unwrap_err();
     (edit, fault)
+}
+
+fn patch_fault(fault: PatchFault) -> EditFault {
+    EditFault::Patch(fault)
 }
 
 fn part(docx: &[u8], name: &str) -> Vec<u8> {
@@ -54,6 +81,13 @@ fn part(docx: &[u8], name: &str) -> Vec<u8> {
         .to_vec()
 }
 
+/// The text of the one node of `part` of `docx` at the path `at`.
+fn read(docx: &[u8], part: &str, at: &str) -> Result<String, EditError> {
+    let found = node_texts(docx, part, &at.parse().unwrap(), &EditLimits::default())?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    Ok(found.into_iter().map(|node| node.text).collect())
+}
+
 const SECOND: &str = r#"<w:p w:rsidR="00AB"><w:r><w:t xml:space="preserve">two </w:t></w:r></w:p>"#;
 
 #[test]
@@ -62,7 +96,7 @@ fn replaces_one_element_and_keeps_every_other_byte() {
     let edited = apply(
         &original,
         &[body(
-            "w:body/w:p[2]",
+            "w:document/w:body/w:p[2]",
             SECOND,
             "<w:p><w:r><w:t>new</w:t></w:r></w:p>",
         )],
@@ -87,28 +121,40 @@ fn replaces_one_element_and_keeps_every_other_byte() {
 }
 
 #[test]
-fn counts_a_position_among_the_siblings_of_the_steps_name_only() {
+fn reads_a_node_by_its_position_among_the_siblings_of_the_steps_name_only() {
     let original = docx();
     // The table between the two paragraphs does not count: w:p[2] is the paragraph after it.
     assert_eq!(
-        element_xml(
-            &original,
-            "/WORD/document.xml",
-            &"w:body/w:p[2]".parse().unwrap(),
-            &EditLimits::default()
-        )
-        .unwrap(),
+        read(&original, "/WORD/document.xml", "w:document/w:body/w:p[2]").unwrap(),
         SECOND
     );
-    let cell = "w:body/w:tbl/w:tr/w:tc/w:p";
-    let xml = element_xml(
-        &original,
-        "word/document.xml",
-        &cell.parse().unwrap(),
-        &EditLimits::default(),
-    )
-    .unwrap();
-    assert_eq!(xml, "<w:p><w:r><w:t>cell</w:t></w:r></w:p>");
+    assert_eq!(
+        read(
+            &original,
+            "word/document.xml",
+            "w:document/w:body/w:tbl/w:tr/w:tc/w:p"
+        )
+        .unwrap(),
+        "<w:p><w:r><w:t>cell</w:t></w:r></w:p>"
+    );
+    assert_eq!(
+        read(
+            &original,
+            "word/document.xml",
+            "w:document/w:body/w:p[2]/@w:rsidR"
+        )
+        .unwrap(),
+        "00AB"
+    );
+    assert_eq!(
+        read(
+            &original,
+            "word/document.xml",
+            "w:document/w:body/w:p[2]/w:r/w:t/text()"
+        )
+        .unwrap(),
+        "two "
+    );
 }
 
 #[test]
@@ -121,27 +167,23 @@ fn finds_an_element_by_an_attribute_and_by_the_uri_of_another_prefix() {
         .part("word/styles.xml", styles)
         .zip()
         .unwrap();
-    let lookup = r#"w:style[@w:styleId="Heading1"]/w:name"#;
     // The path's prefix w resolves with the root's declarations, which name the URI s.
-    let found = element_xml(
-        &original,
-        "word/styles.xml",
-        &lookup.parse().unwrap(),
-        &EditLimits::default(),
-    );
     assert_eq!(
-        found,
+        read(
+            &original,
+            "word/styles.xml",
+            r#"w:styles/w:style[@w:styleId="Heading1"]/w:name"#
+        ),
         Err(EditError {
             edit: None,
-            fault: EditFault::UndeclaredPathPrefix("w".to_owned())
+            fault: patch_fault(PatchFault::UndeclaredPathPrefix("w".to_owned()))
         })
     );
-    let lookup = r#"s:style[@s:styleId="Heading1"]/s:name"#;
     let edited = apply(
         &original,
-        &[raw(
+        &[replace(
             "word/styles.xml",
-            lookup,
+            r#"s:styles/s:style[@s:styleId="Heading1"]/s:name"#,
             &format!(r#"<w:name xmlns:w="{MAIN}" w:val='heading 1' />"#),
             r#"<s:name s:val="Title"/>"#,
         )],
@@ -156,22 +198,27 @@ fn finds_an_element_by_an_attribute_and_by_the_uri_of_another_prefix() {
 fn says_which_step_matches_no_element_or_too_many() {
     let original = docx();
     assert_eq!(
-        fault(&original, &[body("w:body/w:p", SECOND, "")]),
-        (Some(0), EditFault::Ambiguous { step: 2, count: 2 })
-    );
-    assert_eq!(
-        fault(&original, &[body("w:body/w:p[3]", SECOND, "")]),
-        (Some(0), EditFault::NoElement { step: 2 })
-    );
-    assert_eq!(
-        fault(&original, &[body("w:body/w:sectPr", SECOND, "")]),
-        (Some(0), EditFault::NoElement { step: 2 })
-    );
-    assert_eq!(
-        fault(&original, &[raw("word/missing.xml", "w:a", "<w:a/>", "")]),
+        fault(&original, &[body("w:document/w:body/w:p", SECOND, "")]),
         (
             Some(0),
-            EditFault::NoSuchPart("word/missing.xml".to_owned())
+            patch_fault(PatchFault::Ambiguous { step: 3, count: 2 })
+        )
+    );
+    assert_eq!(
+        fault(&original, &[body("w:document/w:body/w:p[3]", SECOND, "")]),
+        (Some(0), patch_fault(PatchFault::NoMatch { step: 3 }))
+    );
+    assert_eq!(
+        fault(&original, &[body("w:document/w:body/w:sectPr", SECOND, "")]),
+        (Some(0), patch_fault(PatchFault::NoMatch { step: 3 }))
+    );
+    let mut missing = body("w:a", "<w:a/>", "");
+    missing.part = Some("word/missing.xml".to_owned());
+    assert_eq!(
+        fault(&original, &[missing]),
+        (
+            Some(0),
+            patch_fault(PatchFault::NoSuchPart("word/missing.xml".to_owned()))
         )
     );
 }
@@ -185,19 +232,23 @@ fn compares_expect_by_namespace_and_text_exactly() {
     assert!(
         apply(
             &original,
-            &[body("w:body/w:p[2]", &format!("\n  {respelled}\n"), "")],
+            &[body(
+                "w:document/w:body/w:p[2]",
+                &format!("\n  {respelled}\n"),
+                ""
+            )],
             &EditLimits::default()
         )
         .is_ok()
     );
     let trimmed = r#"<w:p w:rsidR="00AB"><w:r><w:t xml:space="preserve">two</w:t></w:r></w:p>"#;
     assert_eq!(
-        fault(&original, &[body("w:body/w:p[2]", trimmed, "")]),
-        (Some(0), EditFault::ExpectDiffers)
+        fault(&original, &[body("w:document/w:body/w:p[2]", trimmed, "")]),
+        (Some(0), patch_fault(PatchFault::ExpectDiffers))
     );
     assert_eq!(
-        fault(&original, &[body("w:body/w:p[2]", "text", "")]),
-        (Some(0), EditFault::ExpectNotOneElement)
+        fault(&original, &[body("w:document/w:body/w:p[2]", "text", "")]),
+        (Some(0), patch_fault(PatchFault::ExpectNotOneElement))
     );
 }
 
@@ -205,17 +256,22 @@ fn compares_expect_by_namespace_and_text_exactly() {
 fn refuses_new_xml_with_a_prefix_that_its_place_does_not_declare() {
     let original = docx();
     assert_eq!(
-        fault(&original, &[body("w:body/w:p[2]", SECOND, "<w14:p/>")]),
+        fault(
+            &original,
+            &[body("w:document/w:body/w:p[2]", SECOND, "<w14:p/>")]
+        ),
         (
             Some(0),
-            EditFault::XmlNotValid(XmlError::UndeclaredPrefix("w14".to_owned()))
+            patch_fault(PatchFault::XmlNotValid(XmlError::UndeclaredPrefix(
+                "w14".to_owned()
+            )))
         )
     );
-    let declared = r#"<w14:p xmlns:w14="urn:w14"/>"#;
+    let declared = r#"<w14:p xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"/>"#;
     assert!(
         apply(
             &original,
-            &[body("w:body/w:p[2]", SECOND, declared)],
+            &[body("w:document/w:body/w:p[2]", SECOND, declared)],
             &EditLimits::default()
         )
         .is_ok()
@@ -223,28 +279,28 @@ fn refuses_new_xml_with_a_prefix_that_its_place_does_not_declare() {
 }
 
 #[test]
-fn refuses_two_edits_of_one_element_or_of_an_element_and_its_child() {
+fn refuses_two_operations_on_one_element_or_on_an_element_and_its_child() {
     let original = docx();
     let run = r#"<w:r><w:t xml:space="preserve">two </w:t></w:r>"#;
     assert_eq!(
         fault(
             &original,
             &[
-                body("w:body/w:p[2]", SECOND, ""),
-                body("w:body/w:p[2]/w:r", run, "")
+                body("w:document/w:body/w:p[2]", SECOND, ""),
+                body("w:document/w:body/w:p[2]/w:r", run, "")
             ]
         ),
-        (Some(1), EditFault::Overlap { other: 0 })
+        (Some(1), patch_fault(PatchFault::Overlap { other: 0 }))
     );
     assert_eq!(
         fault(
             &original,
             &[
-                body("w:body/w:p[2]", SECOND, ""),
-                body("w:body/w:p[2]", SECOND, "<w:p/>")
+                body("w:document/w:body/w:p[2]", SECOND, ""),
+                body("w:document/w:body/w:p[2]", SECOND, "<w:p/>")
             ]
         ),
-        (Some(1), EditFault::Overlap { other: 0 })
+        (Some(1), patch_fault(PatchFault::Overlap { other: 0 }))
     );
 }
 
@@ -254,21 +310,32 @@ fn keeps_to_the_limits_of_a_list() {
     let small = EditLimits {
         max_edits: 1,
         max_xml_bytes: 8,
+        max_file_bytes: 2,
         ..EditLimits::default()
     };
-    let edit = body("w:body/w:p[2]", SECOND, "");
+    let operation = body("w:document/w:body/w:p[2]", SECOND, "");
     assert_eq!(
-        apply(&original, &[edit.clone(), edit.clone()], &small),
+        apply(&original, &[operation.clone(), operation.clone()], &small),
         Err(EditError {
             edit: None,
             fault: EditFault::TooManyEdits { limit: 1 }
         })
     );
     assert_eq!(
-        apply(&original, &[edit], &small),
+        apply(&original, &[operation], &small),
         Err(EditError {
             edit: Some(0),
             fault: EditFault::XmlTooLarge { limit: 8 }
+        })
+    );
+    let mut file = Operation::new(Verb::Add);
+    file.part = Some("word/media/a.bin".to_owned());
+    file.payload = Some(Payload::File(b"abc".to_vec()));
+    assert_eq!(
+        apply(&original, &[file], &small),
+        Err(EditError {
+            edit: Some(0),
+            fault: EditFault::FileTooLarge { limit: 2 }
         })
     );
 }
@@ -277,14 +344,14 @@ fn keeps_to_the_limits_of_a_list() {
 const FIRST: &str = "<w:p><w:r><w:t>one</w:t></w:r></w:p>";
 
 #[test]
-fn makes_each_edit_of_a_list_on_the_file_as_it_was_before_the_list() {
+fn makes_each_operation_of_a_list_on_the_file_as_it_was_before_the_list() {
     let original = docx();
-    // w:p[2] names the second paragraph of the original, also after the first is deleted.
-    let edits = [
-        body("w:body/w:p[1]", FIRST, ""),
-        body("w:body/w:p[2]", SECOND, "<w:p/><w:p/>"),
+    // w:p[2] names the second paragraph of the original, also after the first is removed.
+    let operations = [
+        body("w:document/w:body/w:p[1]", FIRST, ""),
+        body("w:document/w:body/w:p[2]", SECOND, "<w:p/><w:p/>"),
     ];
-    let edited = apply(&original, &edits, &EditLimits::default()).unwrap();
+    let edited = apply(&original, &operations, &EditLimits::default()).unwrap();
     let before = String::from_utf8(part(&original, "word/document.xml")).unwrap();
     let after = String::from_utf8(part(&edited.value, "word/document.xml")).unwrap();
     assert_eq!(
@@ -301,25 +368,25 @@ fn refuses_new_xml_that_parses_alone_but_not_in_its_part() {
     let mut limits = EditLimits::default();
     limits.package.xml.max_depth = 10;
     let deep = format!("{}{}", "<w:p>".repeat(9), "</w:p>".repeat(9));
-    let edits = [body("w:body/w:p[2]", SECOND, &deep)];
+    let operations = [body("w:document/w:body/w:p[2]", SECOND, &deep)];
     assert_eq!(
-        apply(&original, &edits, &limits),
+        apply(&original, &operations, &limits),
         Err(EditError {
             edit: Some(0),
-            fault: EditFault::PartBroken(XmlError::TooDeep)
+            fault: patch_fault(PatchFault::PartBroken(XmlError::TooDeep))
         })
     );
 }
 
 #[test]
-fn warns_that_an_edit_of_a_signed_package_breaks_its_signature() {
+fn warns_that_an_operation_on_a_signed_package_breaks_its_signature() {
     let original = testing::docx(BODY)
         .part("_xmlsignatures/sig1.xml", "<Signature/>")
         .zip()
         .unwrap();
     let edited = apply(
         &original,
-        &[body("w:body/w:p[2]", SECOND, "")],
+        &[body("w:document/w:body/w:p[2]", SECOND, "")],
         &EditLimits::default(),
     )
     .unwrap();
@@ -329,145 +396,161 @@ fn warns_that_an_edit_of_a_signed_package_breaks_its_signature() {
 
 #[test]
 fn reads_a_path_with_a_slash_and_a_bracket_in_a_quoted_value() {
-    let path: Path = "w:style[@w:styleId='a/b]c']/w:name".parse().unwrap();
-    assert_eq!(path.len(), 2);
-    assert_eq!(path.to_string(), "w:style[@w:styleId='a/b]c']/w:name");
+    for text in [
+        "w:styles/w:style[@w:styleId='a/b]c']/w:name",
+        "w:document//w:tbl//w:p[2]/@w:rsidR",
+    ] {
+        assert_eq!(text.parse::<Path>().unwrap().to_string(), text);
+    }
 }
 
 #[test]
 fn refuses_text_that_is_no_path() {
-    assert_eq!("".parse::<Path>(), Err(PathError::Empty));
-    assert_eq!("/w:body".parse::<Path>(), Err(PathError::LeadingSlash));
-    assert_eq!(
-        "w:body//w:p".parse::<Path>(),
-        Err(PathError::Name { step: 2 })
-    );
-    assert_eq!(
-        "w:body/w:p[0]".parse::<Path>(),
-        Err(PathError::Zero { step: 2 })
-    );
-    assert_eq!("w:p[x]".parse::<Path>(), Err(PathError::Test { step: 1 }));
-    assert_eq!(
-        "w:p[@w:a='b\"]".parse::<Path>(),
-        Err(PathError::Test { step: 1 })
-    );
+    let cases = [
+        ("", PathError::Empty),
+        ("/w:body", PathError::LeadingSlash),
+        ("@w:val", PathError::NoElement),
+        ("text()", PathError::NoElement),
+        ("w:body///w:p", PathError::Name { step: 2 }),
+        ("w:body//", PathError::Name { step: 2 }),
+        ("w:body//@w:val", PathError::Name { step: 2 }),
+        ("w:body/w:p[0]", PathError::Zero { step: 2 }),
+        ("w:p[x]", PathError::Test { step: 1 }),
+        ("w:p[@w:a='b\"]", PathError::Test { step: 1 }),
+        ("w:p/@w:a/w:r", PathError::NotLast { step: 2 }),
+    ];
+    for (text, error) in cases {
+        assert_eq!(text.parse::<Path>(), Err(error), "{text}");
+    }
 }
 
 #[cfg(feature = "json")]
 mod json {
     use f_office_paint::ImageFormat;
     use f_office_units::Length;
+    use serde_json::Value;
 
-    use super::super::json::EntryFault;
-    use super::super::{EditLimits, ImageError, ListContext, ListError, parse};
+    use super::super::json::{EntryFault, FIELDS, Field, FieldType};
+    use super::super::{
+        EditLimits, ImageError, ListContext, ListError, NewRelationship, list_schema, parse,
+    };
     use super::*;
 
-    #[test]
-    fn reads_a_raw_edit_from_json_and_refuses_what_is_no_edit() {
-        let list = r#"[{"op": "xml", "part": "word/document.xml", "at": "w:body/w:p[2]", "expect": "<w:p/>", "xml": ""}]"#;
-        let limits = EditLimits::default();
-        assert_eq!(
-            parse(list.as_bytes(), &limits, &ListContext::default()).unwrap(),
-            [body("w:body/w:p[2]", "<w:p/>", "")]
-        );
-        let entry = |json: &str, index: usize| match parse(
-            json.as_bytes(),
-            &limits,
-            &ListContext::default(),
-        ) {
-            Err(ListError::Entry {
-                index: found,
-                fault,
-            }) if found == index => fault,
+    /// The fault of the first entry of `json`, read with `context`.
+    fn entry_with(json: &str, context: &ListContext<'_>) -> EntryFault {
+        match parse(json.as_bytes(), &EditLimits::default(), context) {
+            Err(ListError::Entry { index: 0, fault }) => fault,
             other => panic!("{other:?}"),
-        };
-        assert_eq!(entry("[1]", 0), EntryFault::NotAnObject);
+        }
+    }
+
+    /// The fault of the first entry of `json`, read without a context.
+    fn entry(json: &str) -> EntryFault {
+        entry_with(json, &ListContext::default())
+    }
+
+    #[test]
+    fn reads_operations_on_nodes_ranges_and_parts_from_json() {
+        let list = r#"[
+            {"op": "remove", "at": "w:document/w:body/w:p[2]", "expect": "<w:p/>"},
+            {"op": "replace", "at": "p2", "text": "30 days", "value": "45 days"},
+            {"op": "add", "at": "t1/r1/c1/p1", "pos": "after", "value": "<w:p/>"},
+            {"op": "replace", "part": "word/styles.xml", "at": "w:styles/w:style[@w:styleId='Quote']/w:name/@w:val", "value": "Quote 2"},
+            {"op": "add", "part": "word/header1.xml", "value": "<w:hdr/>", "rel": {"from": "word/document.xml", "id": "rIdH1"}}
+        ]"#;
+        let operations = parse(
+            list.as_bytes(),
+            &EditLimits::default(),
+            &ListContext::default(),
+        )
+        .unwrap();
         assert_eq!(
-            entry(r#"[{"op": "move"}]"#, 0),
-            EntryFault::UnknownOperation("move".to_owned())
+            operations[0],
+            body("w:document/w:body/w:p[2]", "<w:p/>", "")
         );
+        let mut text = Operation::new(Verb::Replace);
+        text.at = Some(target("p2"));
+        text.text = Some("30 days".to_owned());
+        text.payload = Some(Payload::Value("45 days".to_owned()));
+        assert_eq!(operations[1], text);
         assert_eq!(
-            entry(
-                r#"[{"op": "xml", "part": "a", "at": "b", "expect": "c"}]"#,
-                0
-            ),
-            EntryFault::Field("xml")
+            (&operations[2].at, operations[2].pos),
+            (&Some(target("t1/r1/c1/p1")), Some(Position::After))
+        );
+        assert!(matches!(operations[3].at, Some(At::Path(_))));
+        assert_eq!(
+            (&operations[4].at, &operations[4].rel),
+            (
+                &None,
+                &Some(NewRelationship::new(
+                    "word/document.xml".to_owned(),
+                    "rIdH1".to_owned()
+                ))
+            )
         );
     }
 
     #[test]
-    fn reads_the_named_edits_from_json() {
-        let list = r#"[
-            {"op": "replace", "at": "p2", "find": "30 days", "with": "45 days"},
-            {"op": "insert-after", "at": "t1/r1/c1/p1", "text": "new"},
-            {"op": "insert-before", "at": "t1", "text": "", "style": "Heading1"},
-            {"op": "delete", "at": "t1/r2"},
-            {"op": "style", "at": "p1", "style": "heading 1"}
-        ]"#;
-        let at = |text: &str| text.parse().unwrap();
-        assert_eq!(
-            parse(
-                list.as_bytes(),
-                &EditLimits::default(),
-                &ListContext::default()
-            )
-            .unwrap(),
-            [
-                named(NamedEdit::Replace {
-                    at: at("p2"),
-                    find: "30 days".to_owned(),
-                    with: "45 days".to_owned(),
-                }),
-                insert("t1/r1/c1/p1", Place::After, "new"),
-                named(NamedEdit::Insert {
-                    at: at("t1"),
-                    place: Place::Before,
-                    text: String::new(),
-                    style: Some("Heading1".to_owned()),
-                }),
-                named(NamedEdit::Delete { at: at("t1/r2") }),
-                named(NamedEdit::Style {
-                    at: at("p1"),
-                    style: "heading 1".to_owned(),
-                }),
-            ]
-        );
-        let limits = EditLimits::default();
-        let entry = |json: &str| match parse(json.as_bytes(), &limits, &ListContext::default()) {
-            Err(ListError::Entry { index: 0, fault }) => fault,
-            other => panic!("{other:?}"),
-        };
+    fn refuses_what_is_no_operation() {
+        let cases = [
+            ("[1]", EntryFault::NotAnObject { field: None }),
+            (r#"[{"at": "p1"}]"#, EntryFault::NoOperation),
+            (
+                r#"[{"op": "move"}]"#,
+                EntryFault::UnknownOperation("move".to_owned()),
+            ),
+            (
+                r#"[{"op": "add", "at": "p1", "pos": "inside"}]"#,
+                EntryFault::Position("inside".to_owned()),
+            ),
+            (
+                r#"[{"op": "add", "at": "p1", "value": "a", "comment": {"value": "b"}}]"#,
+                EntryFault::TwoPayloads,
+            ),
+            (
+                r#"[{"op": "remove", "at": "/w:body"}]"#,
+                EntryFault::Path(PathError::LeadingSlash),
+            ),
+            (
+                r#"[{"op": "remove", "at": "p1", "expected": ""}]"#,
+                EntryFault::UnknownField {
+                    object: None,
+                    field: "expected".to_owned(),
+                },
+            ),
+            (
+                r#"[{"op": "add", "at": "p1", "comment": {"value": "a", "text": "b"}}]"#,
+                EntryFault::UnknownField {
+                    object: Some("comment"),
+                    field: "text".to_owned(),
+                },
+            ),
+            (
+                r#"[{"op": "add", "at": "p1", "comment": "a"}]"#,
+                EntryFault::NotAnObject {
+                    field: Some("comment"),
+                },
+            ),
+            (
+                r#"[{"op": "add", "at": "p1", "value": 1}]"#,
+                EntryFault::Field {
+                    object: None,
+                    field: "value",
+                },
+            ),
+        ];
+        for (json, fault) in cases {
+            assert_eq!(entry(json), fault, "{json}");
+        }
         assert!(matches!(
-            entry(r#"[{"op": "delete", "at": "w:body/w:p"}]"#),
+            entry(r#"[{"op": "remove", "at": "p0"}]"#),
             EntryFault::Address(_)
         ));
-        assert_eq!(
-            entry(r#"[{"op": "insert-after", "at": "p1", "text": "a", "style": 1}]"#),
-            EntryFault::Field("style")
-        );
-        assert_eq!(
-            entry(r#"[{"op": "delete", "at": "p1", "find": "a"}]"#),
-            EntryFault::UnknownField("find".to_owned())
-        );
     }
 
     #[test]
-    fn refuses_unknown_fields_paths_and_lists_beyond_the_limit() {
+    fn refuses_lists_that_are_no_list_or_beyond_the_limit() {
         let limits = EditLimits::default();
-        let entry = |json: &str| match parse(json.as_bytes(), &limits, &ListContext::default()) {
-            Err(ListError::Entry { index: 0, fault }) => fault,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(
-            entry(
-                r#"[{"op": "xml", "part": "a", "at": "b", "expect": "c", "xml": "", "expected": ""}]"#
-            ),
-            EntryFault::UnknownField("expected".to_owned())
-        );
-        assert_eq!(
-            entry(r#"[{"op": "xml", "part": "a", "at": "/b", "expect": "c", "xml": ""}]"#),
-            EntryFault::Path(PathError::LeadingSlash)
-        );
         assert_eq!(
             parse(b"{}", &limits, &ListContext::default()),
             Err(ListError::NotAList)
@@ -487,14 +570,12 @@ mod json {
     }
 
     #[test]
-    fn reads_the_edits_of_cells_comments_and_images_from_json() {
+    fn reads_comments_pictures_and_files_from_json() {
         let list = r#"[
-            {"op": "set-text", "at": "t1/r2/c1", "text": "45"},
-            {"op": "insert-row-after", "at": "t1/r2", "cells": ["Total", "45"]},
-            {"op": "insert-row-before", "at": "t1/r1"},
-            {"op": "comment", "at": "p2", "text": "Check.", "find": "30 days"},
-            {"op": "comment", "at": "p3", "text": "Fine.", "author": "Reviewer"},
-            {"op": "insert-image-after", "at": "p1", "image": "chart.png", "alt": "A chart", "width": "2in"}
+            {"op": "add", "at": "p2", "text": "30 days", "comment": {"value": "Check."}},
+            {"op": "add", "at": "p3", "comment": {"author": "Reviewer", "initials": "R", "date": "2026-12-04T10:00:00Z", "value": "Fine."}},
+            {"op": "add", "at": "p1", "pos": "after", "inline": {"file": "chart.png", "descr": "A chart", "cx": "2in"}},
+            {"op": "add", "part": "word/media/logo.png", "file": "chart.png"}
         ]"#;
         let png = png_file(192, 96);
         let read = |path: &str| {
@@ -503,105 +584,344 @@ mod json {
         };
         let context = ListContext {
             author: Some("Editor"),
-            read_image: &read,
+            read_file: &read,
         };
-        let at = |text: &str| text.parse().unwrap();
-        let edits = parse(list.as_bytes(), &EditLimits::default(), &context).unwrap();
+        let operations = parse(list.as_bytes(), &EditLimits::default(), &context).unwrap();
         assert_eq!(
-            edits[..5],
-            [
-                named(NamedEdit::SetText {
-                    at: at("t1/r2/c1"),
-                    text: "45".to_owned(),
-                }),
-                named(NamedEdit::InsertRow {
-                    at: at("t1/r2"),
-                    place: Place::After,
-                    cells: vec!["Total".to_owned(), "45".to_owned()],
-                }),
-                named(NamedEdit::InsertRow {
-                    at: at("t1/r1"),
-                    place: Place::Before,
-                    cells: Vec::new(),
-                }),
-                named(NamedEdit::Comment {
-                    at: at("p2"),
-                    text: "Check.".to_owned(),
-                    find: Some("30 days".to_owned()),
-                    author: "Editor".to_owned(),
-                }),
-                named(NamedEdit::Comment {
-                    at: at("p3"),
-                    text: "Fine.".to_owned(),
-                    find: None,
-                    author: "Reviewer".to_owned(),
-                }),
-            ]
+            operations[0].payload,
+            Some(Payload::Comment(Comment::new(
+                "Editor".to_owned(),
+                "Check.".to_owned()
+            )))
         );
-        let Edit::Named(NamedEdit::InsertImage {
-            image, alt, size, ..
-        }) = &edits[5]
+        let mut reviewed = Comment::new("Reviewer".to_owned(), "Fine.".to_owned());
+        reviewed.initials = Some("R".to_owned());
+        reviewed.date = Some("2026-12-04T10:00:00Z".to_owned());
+        assert_eq!(operations[1].payload, Some(Payload::Comment(reviewed)));
+        let Some(Payload::Inline(Inline {
+            file,
+            descr,
+            cx,
+            cy,
+            ..
+        })) = &operations[2].payload
         else {
-            panic!("{:?}", edits[5]);
+            panic!("{:?}", operations[2]);
         };
-        assert_eq!((alt.as_str(), image.data()), ("A chart", png.as_slice()));
-        assert_eq!(size.0, Length::from_emus(2 * 914_400));
-        assert_eq!(size.1, None);
+        assert_eq!((descr.as_str(), file.data()), ("A chart", png.as_slice()));
+        assert_eq!((*cx, *cy), (Length::from_emus(2 * 914_400), None));
+        assert_eq!(operations[3].payload, Some(Payload::File(png.clone())));
     }
 
     #[test]
-    fn refuses_comments_without_an_author_and_images_that_do_not_read() {
-        let limits = EditLimits::default();
-        let entry = |json: &str| match parse(json.as_bytes(), &limits, &ListContext::default()) {
-            Err(ListError::Entry { index: 0, fault }) => fault,
-            other => panic!("{other:?}"),
-        };
+    fn refuses_comments_without_an_author_and_files_that_do_not_read() {
         assert_eq!(
-            entry(r#"[{"op": "comment", "at": "p1", "text": "a"}]"#),
+            entry(r#"[{"op": "add", "at": "p1", "comment": {"value": "a"}}]"#),
             EntryFault::NoAuthor
         );
         assert_eq!(
-            entry(r#"[{"op": "insert-row-after", "at": "t1/r1", "cells": "a"}]"#),
-            EntryFault::Cells
-        );
-        assert_eq!(
-            entry(r#"[{"op": "insert-row-after", "at": "t1/r1", "cells": [1]}]"#),
-            EntryFault::Cells
-        );
-        assert_eq!(
             entry(
-                r#"[{"op": "insert-image-after", "at": "p1", "image": "a.png", "alt": "a", "width": "12"}]"#
+                r#"[{"op": "add", "at": "p1", "pos": "after", "inline": {"file": "a.png", "descr": "a", "cx": "12px"}}]"#
             ),
-            EntryFault::Length("width")
+            EntryFault::Length("cx")
         );
         assert!(matches!(
-            entry(r#"[{"op": "insert-image-after", "at": "p1", "image": "a.png", "alt": "a"}]"#),
-            EntryFault::ImageFile(_)
+            entry(
+                r#"[{"op": "add", "at": "p1", "pos": "after", "inline": {"file": "a.png", "descr": "a"}}]"#
+            ),
+            EntryFault::File {
+                field: "inline.file",
+                ..
+            }
         ));
         assert_eq!(
-            entry(r#"[{"op": "insert-image-after", "at": "p1", "image": "a.png"}]"#),
-            EntryFault::Field("alt")
+            entry(r#"[{"op": "add", "at": "p1", "pos": "after", "inline": {"file": "a.png"}}]"#),
+            EntryFault::Field {
+                object: Some("inline"),
+                field: "descr"
+            }
+        );
+        let large = |_: &str| Ok(vec![0; 3]);
+        let small = EditLimits {
+            max_file_bytes: 2,
+            ..EditLimits::default()
+        };
+        assert_eq!(
+            parse(
+                br#"[{"op": "add", "part": "word/media/a.bin", "file": "a.bin"}]"#,
+                &small,
+                &ListContext {
+                    author: None,
+                    read_file: &large,
+                }
+            ),
+            Err(ListError::Entry {
+                index: 0,
+                fault: EntryFault::FileTooLarge { limit: 2 }
+            })
         );
     }
 
     #[test]
-    fn refuses_an_image_file_by_its_first_bytes() {
-        let limits = EditLimits::default();
+    fn refuses_a_picture_file_by_its_first_bytes() {
         let gif = |_: &str| Ok(b"GIF89a....".to_vec());
         let context = ListContext {
             author: None,
-            read_image: &gif,
+            read_file: &gif,
         };
         assert_eq!(
-            parse(
-                br#"[{"op": "insert-image-after", "at": "p1", "image": "a.gif", "alt": "a"}]"#,
-                &limits,
+            entry_with(
+                r#"[{"op": "add", "at": "p1", "pos": "after", "inline": {"file": "a.gif", "descr": "a"}}]"#,
                 &context
             ),
-            Err(ListError::Entry {
-                index: 0,
-                fault: EntryFault::Image(ImageError::Format(ImageFormat::Gif)),
+            EntryFault::Image(ImageError::Format(ImageFormat::Gif))
+        );
+    }
+
+    /// An edit list in which each field of the table, and of each object in it, stands in at
+    /// least one entry, and each entry has one payload at most.
+    const EVERY_FIELD: &str = r#"[
+        {"op": "replace", "part": "word/document.xml", "at": "p2", "text": "30 days", "value": "45 days"},
+        {"op": "remove", "at": "w:document/w:body/w:p[2]", "expect": "<w:p/>"},
+        {"op": "add", "at": "p2", "pos": "after", "inline": {"file": "chart.png", "descr": "A chart", "cx": "8cm", "cy": "4cm"}},
+        {"op": "add", "at": "p2", "text": "45 days", "comment": {"author": "Reviewer", "initials": "R", "date": "2026-12-04T10:00:00Z", "value": "Check."}},
+        {"op": "add", "part": "word/media/logo.png", "file": "chart.png", "rel": {"from": "word/document.xml", "id": "rIdLogo"}}
+    ]"#;
+
+    /// The keywords of JSON Schema that the edit list's schema uses, which [`matches_schema`]
+    /// reads.
+    const KEYWORDS: [&str; 9] = [
+        "$schema",
+        "title",
+        "description",
+        "type",
+        "items",
+        "enum",
+        "properties",
+        "required",
+        "additionalProperties",
+    ];
+
+    /// Whether `value` matches `schema`, which uses only the keywords of [`KEYWORDS`].
+    fn matches_schema(value: &Value, schema: &Value) -> bool {
+        let schema = schema.as_object().unwrap();
+        for keyword in schema.keys() {
+            assert!(KEYWORDS.contains(&keyword.as_str()), "{keyword}");
+        }
+        if schema
+            .get("enum")
+            .is_some_and(|words| !words.as_array().unwrap().contains(value))
+        {
+            return false;
+        }
+        let typed = match schema.get("type").map(|kind| kind.as_str().unwrap()) {
+            None => true,
+            Some("string") => value.is_string(),
+            Some("array") => value.is_array(),
+            Some("object") => value.is_object(),
+            Some(other) => panic!("the type {other}"),
+        };
+        if !typed {
+            return false;
+        }
+        if let Some(items) = schema.get("items")
+            && !value
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| matches_schema(item, items))
+        {
+            return false;
+        }
+        let Some(properties) = schema.get("properties") else {
+            return true;
+        };
+        let properties = properties.as_object().unwrap();
+        let fields = value.as_object().unwrap();
+        let required = schema.get("required").unwrap().as_array().unwrap();
+        assert_eq!(
+            schema.get("additionalProperties"),
+            Some(&Value::Bool(false))
+        );
+        required
+            .iter()
+            .all(|name| fields.contains_key(name.as_str().unwrap()))
+            && fields.iter().all(|(name, field)| {
+                properties
+                    .get(name)
+                    .is_some_and(|it| matches_schema(field, it))
             })
+    }
+
+    /// The context of [`EVERY_FIELD`]: an author, and a PNG file for each file.
+    fn with_context<T>(then: impl FnOnce(&ListContext<'_>) -> T) -> T {
+        let png = png_file(192, 96);
+        let read = |_: &str| Ok(png.clone());
+        then(&ListContext {
+            author: Some("Editor"),
+            read_file: &read,
+        })
+    }
+
+    /// Checks the schema of an object of `fields` against the table.
+    fn check_object(fields: &[Field], schema: &Value) {
+        let properties = schema["properties"].as_object().unwrap();
+        assert_eq!(properties.len(), fields.len());
+        let required: Vec<&str> = fields
+            .iter()
+            .filter(|field| field.required)
+            .map(|field| field.name)
+            .collect();
+        assert_eq!(schema["required"], serde_json::json!(required));
+        assert_eq!(schema["additionalProperties"], Value::Bool(false));
+        for field in fields {
+            check_field(field, &properties[field.name]);
+        }
+    }
+
+    /// Checks the schema `property` of the field `field` against the table.
+    fn check_field(field: &Field, property: &Value) {
+        assert!(!field.meaning.is_empty(), "{}", field.name);
+        assert_eq!(property["description"], field.meaning, "{}", field.name);
+        match field.value {
+            FieldType::Text => assert_eq!(property["type"], "string", "{}", field.name),
+            FieldType::Word(words) => {
+                assert_eq!(property["enum"], serde_json::json!(words), "{}", field.name);
+            }
+            FieldType::Object(inner) => {
+                assert_eq!(property["type"], "object", "{}", field.name);
+                check_object(inner, property);
+            }
+        }
+    }
+
+    /// The names of the fields of `fields`, and of the objects in them as `object.field`.
+    fn field_names(fields: &[Field], object: Option<&str>) -> Vec<String> {
+        fields
+            .iter()
+            .flat_map(|field| {
+                let name = object.map_or_else(
+                    || field.name.to_owned(),
+                    |object| format!("{object}.{}", field.name),
+                );
+                let inner = match field.value {
+                    FieldType::Object(inner) => field_names(inner, Some(field.name)),
+                    FieldType::Text | FieldType::Word(_) => Vec::new(),
+                };
+                std::iter::once(name).chain(inner)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_schema_has_each_field_of_the_table() {
+        let schema = list_schema();
+        assert_eq!(
+            schema["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert_eq!(schema["type"], "array");
+        assert!(
+            schema["description"]
+                .as_str()
+                .is_some_and(|it| !it.is_empty())
+        );
+        check_object(FIELDS, &schema["items"]);
+        let mut names = field_names(FIELDS, None);
+        let count = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), count);
+    }
+
+    #[test]
+    fn a_list_with_every_field_parses_and_matches_the_schema() {
+        let list: Value = serde_json::from_str(EVERY_FIELD).unwrap();
+        let entries = list.as_array().unwrap();
+        for name in field_names(FIELDS, None) {
+            let has = entries.iter().any(|entry| {
+                let mut value = Some(entry);
+                for step in name.split('.') {
+                    value = value.and_then(|it| it.get(step));
+                }
+                value.is_some()
+            });
+            assert!(has, "{name}");
+        }
+        let operations =
+            with_context(|context| parse(EVERY_FIELD.as_bytes(), &EditLimits::default(), context))
+                .unwrap();
+        assert_eq!(operations.len(), entries.len());
+        assert!(matches_schema(&list, &list_schema()));
+    }
+
+    #[test]
+    fn the_parser_and_the_schema_refuse_and_take_the_same_entries() {
+        let list: Value = serde_json::from_str(EVERY_FIELD).unwrap();
+        let schema = list_schema();
+        for entry in list.as_array().unwrap() {
+            check_changes(&schema, entry, &[], FIELDS);
+        }
+    }
+
+    /// Whether the parser and `schema` take the list of the one entry `entry`.
+    fn both(schema: &Value, entry: Value) -> (bool, bool) {
+        let list = Value::Array(vec![entry]);
+        let parsed = with_context(|context| {
+            parse(
+                &serde_json::to_vec(&list).unwrap(),
+                &EditLimits::default(),
+                context,
+            )
+        });
+        (parsed.is_ok(), matches_schema(&list, schema))
+    }
+
+    /// The value at `place` of `value`, a list of field names.
+    fn at_place<'v>(value: &'v mut Value, place: &[&str]) -> &'v mut Value {
+        place.iter().fold(value, |value, step| &mut value[*step])
+    }
+
+    /// Checks that the parser and `schema` refuse and take the same changes of the object at
+    /// `place` of `entry`, whose fields are `fields`: without each field, with a number for
+    /// it, and with one more field.
+    fn check_changes(schema: &Value, entry: &Value, place: &[&str], fields: &[Field]) {
+        let object = place.iter().fold(entry, |value, step| &value[*step]);
+        for (name, value) in object.as_object().unwrap() {
+            let inner_place = [place, &[name.as_str()]].concat();
+            let label = inner_place.join(".");
+            let field = fields.iter().find(|field| field.name == name).unwrap();
+            let mut without = entry.clone();
+            at_place(&mut without, place)
+                .as_object_mut()
+                .unwrap()
+                .remove(name);
+            let kept = !field.required;
+            assert_eq!(both(schema, without), (kept, kept), "{label}");
+            let mut number = entry.clone();
+            *at_place(&mut number, &inner_place) = Value::from(1);
+            assert_eq!(both(schema, number), (false, false), "{label}");
+            if value.is_object() {
+                let FieldType::Object(inner) = field.value else {
+                    panic!("{label}");
+                };
+                check_changes(schema, entry, &inner_place, inner);
+            }
+        }
+        let mut other = entry.clone();
+        at_place(&mut other, place)["other"] = Value::from("a");
+        assert_eq!(both(schema, other), (false, false), "{place:?} and other");
+    }
+
+    #[test]
+    fn names_the_verbs_in_its_messages() {
+        assert_eq!(
+            EntryFault::NoOperation.to_string(),
+            "the edit has no \"op\" text: give one of add, replace, remove"
+        );
+        assert_eq!(
+            EntryFault::UnknownOperation("move".to_owned()).to_string(),
+            "move is not a verb: give one of add, replace, remove"
         );
     }
 }
@@ -626,10 +946,6 @@ fn texts(blocks: &[TextBlock]) -> Vec<String> {
         .collect()
 }
 
-fn named(edit: NamedEdit) -> Edit {
-    Edit::Named(edit)
-}
-
 /// A PNG file of `width` by `height` pixels without a resolution.
 fn png_file(width: u32, height: u32) -> Vec<u8> {
     let mut png = Vec::new();
@@ -639,109 +955,134 @@ fn png_file(width: u32, height: u32) -> Vec<u8> {
     png
 }
 
-fn insert(at: &str, place: Place, text: &str) -> Edit {
-    named(NamedEdit::Insert {
-        at: at.parse().unwrap(),
-        place,
-        text: text.to_owned(),
-        style: None,
-    })
+/// A replace of the range `text` of the paragraph at `address` with `value`.
+fn replace_text(address: &str, text: &str, value: &str) -> Operation {
+    let mut operation = Operation::new(Verb::Replace);
+    operation.at = Some(target(address));
+    operation.text = Some(text.to_owned());
+    operation.payload = Some(Payload::Value(value.to_owned()));
+    operation
 }
 
 #[test]
-fn makes_named_edits_with_raw_edits_of_another_part_and_gives_the_blocks_to_check() {
+fn changes_ranges_of_text_with_an_operation_on_another_part_and_gives_the_blocks_to_check() {
     let original = docx();
     let blocks = blocks_of(&original);
-    let edits = [
-        raw(
+    let operations = [
+        replace(
             "word/styles.xml",
-            "w:docDefaults/w:pPrDefault",
+            "w:styles/w:docDefaults/w:pPrDefault",
             "<w:pPrDefault/>",
             "<w:pPrDefault/>",
         ),
-        named(NamedEdit::Replace {
-            at: "p2".parse().unwrap(),
-            find: "two".to_owned(),
-            with: "2".to_owned(),
-        }),
-        insert("t1", Place::Before, "above"),
-        named(NamedEdit::Delete {
-            at: "p1".parse().unwrap(),
-        }),
+        replace_text("t1/r1/c1/p1", "cell", "box"),
+        replace_text("p2", "two", "2"),
     ];
-    let edited = super::apply(&original, &blocks, &edits, &EditLimits::default()).unwrap();
+    let edited = super::apply(
+        &original,
+        &blocks,
+        &operations,
+        Target::default(),
+        &EditLimits::default(),
+    )
+    .unwrap();
     let after = blocks_of(&edited.value.docx);
-    assert_eq!(texts(&after), ["above", "cell", "2 "]);
+    assert_eq!(texts(&after), ["one", "box", "2 "]);
     let expected = edited.value.expected.unwrap();
     assert_eq!(expected.compare(&after), Ok(()));
     assert!(expected.compare(&blocks).is_err());
 }
 
 #[test]
-fn a_raw_edit_of_the_main_part_leaves_the_blocks_unchecked_and_keeps_the_order_of_a_new_paragraph()
-{
+fn an_operation_on_the_main_part_as_xml_leaves_the_blocks_unchecked() {
     let original = docx();
     let blocks = blocks_of(&original);
-    let edits = [
-        body(
-            "w:body/w:p[2]",
-            SECOND,
-            "<w:p><w:r><w:t>new</w:t></w:r></w:p>",
-        ),
-        insert("p2", Place::Before, "before"),
-    ];
-    let edited = super::apply(&original, &blocks, &edits, &EditLimits::default()).unwrap();
+    let mut before = Operation::new(Verb::Add);
+    before.at = Some(target("p2"));
+    before.pos = Some(Position::Before);
+    before.payload = Some(Payload::Value(
+        "<w:p><w:r><w:t>before</w:t></w:r></w:p>".to_owned(),
+    ));
+    let operations = [before, replace_text("p1", "one", "1")];
+    let edited = super::apply(
+        &original,
+        &blocks,
+        &operations,
+        Target::default(),
+        &EditLimits::default(),
+    )
+    .unwrap();
     assert_eq!(edited.value.expected, None);
     assert_eq!(
         texts(&blocks_of(&edited.value.docx)),
-        ["one", "cell", "before", "new"]
+        ["1", "cell", "before", "two "]
     );
 }
 
 #[test]
-fn refuses_a_named_edit_inside_an_element_that_a_raw_edit_replaces() {
+fn refuses_a_range_of_text_inside_an_element_that_another_operation_replaces() {
     let original = docx();
     let blocks = blocks_of(&original);
-    let edits = [
-        body("w:body/w:p[2]", SECOND, "<w:p/>"),
-        named(NamedEdit::Replace {
-            at: "p2".parse().unwrap(),
-            find: "two".to_owned(),
-            with: "2".to_owned(),
-        }),
+    let operations = [
+        body("w:document/w:body/w:p[2]", SECOND, "<w:p/>"),
+        replace_text("p2", "two", "2"),
     ];
-    let EditError { edit, fault } =
-        super::apply(&original, &blocks, &edits, &EditLimits::default()).unwrap_err();
-    assert_eq!((edit, fault), (Some(1), EditFault::Overlap { other: 0 }));
-    let EditError { edit, fault } =
-        super::apply(&original, &[], &edits[1..], &EditLimits::default()).unwrap_err();
+    let EditError { edit, fault } = super::apply(
+        &original,
+        &blocks,
+        &operations,
+        Target::default(),
+        &EditLimits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (edit, fault),
+        (Some(1), patch_fault(PatchFault::Overlap { other: 0 }))
+    );
+    let EditError { edit, fault } = super::apply(
+        &original,
+        &[],
+        &operations[1..],
+        Target::default(),
+        &EditLimits::default(),
+    )
+    .unwrap_err();
     assert_eq!(edit, Some(0));
     assert!(
-        matches!(fault, EditFault::Named(NamedFault::NoBlock(_))),
+        matches!(fault, EditFault::Patch(PatchFault::NoBlock(_))),
         "{fault:?}"
     );
 }
 
 #[test]
-fn refuses_a_named_edit_of_a_header_a_note_or_a_text_box() {
+fn refuses_an_address_of_a_header_a_note_or_a_text_box() {
     let original = docx();
     let blocks = blocks_of(&original);
     for at in ["h1/p1", "n2/p1", "p1/b1/p1"] {
-        let edits = [named(NamedEdit::Delete {
-            at: at.parse().unwrap(),
-        })];
-        let EditError { fault, .. } =
-            super::apply(&original, &blocks, &edits, &EditLimits::default()).unwrap_err();
-        let EditFault::Named(NamedFault::OutsideBody(refused)) = &fault else {
+        let mut operation = Operation::new(Verb::Remove);
+        operation.at = Some(At::Address(at.parse().unwrap()));
+        operation.expect = Some("<w:p/>".to_owned());
+        let EditError { fault, .. } = super::apply(
+            &original,
+            &blocks,
+            &[operation],
+            Target::default(),
+            &EditLimits::default(),
+        )
+        .unwrap_err();
+        let EditFault::Patch(PatchFault::OutsideBody(refused)) = &fault else {
             panic!("{at}: {fault:?}");
         };
         assert_eq!(refused.to_string(), at);
-        assert!(fault.to_string().contains("use a raw edit"), "{fault}");
+        assert!(
+            fault.to_string().contains("give its part and a path"),
+            "{fault}"
+        );
     }
 }
 
 #[test]
-fn makes_a_comment_an_image_and_a_row_with_the_parts_that_they_change_and_add() {
+fn adds_a_comment_and_a_picture_with_the_parts_that_they_change_and_add() {
     let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
     let original = testing::docx(BODY)
         .plain_styles()
@@ -750,29 +1091,27 @@ fn makes_a_comment_an_image_and_a_row_with_the_parts_that_they_change_and_add() 
         .unwrap();
     let blocks = blocks_of(&original);
     let image = super::image_file(png_file(192, 96), &EditLimits::default()).unwrap();
-    let edits = [
-        named(NamedEdit::Comment {
-            at: "p2".parse().unwrap(),
-            text: "Why?".to_owned(),
-            find: Some("two".to_owned()),
-            author: "Ann".to_owned(),
-        }),
-        named(NamedEdit::InsertImage {
-            at: "p1".parse().unwrap(),
-            place: Place::After,
-            image,
-            alt: "A chart".to_owned(),
-            size: (None, None),
-        }),
-        named(NamedEdit::InsertRow {
-            at: "t1/r1".parse().unwrap(),
-            place: Place::After,
-            cells: vec!["row".to_owned()],
-        }),
-    ];
-    let edited = super::apply(&original, &blocks, &edits, &EditLimits::default()).unwrap();
+    let mut comment = Operation::new(Verb::Add);
+    comment.at = Some(target("p2"));
+    comment.text = Some("two".to_owned());
+    comment.payload = Some(Payload::Comment(Comment::new(
+        "Ann".to_owned(),
+        "Why?".to_owned(),
+    )));
+    let mut picture = Operation::new(Verb::Add);
+    picture.at = Some(target("p1"));
+    picture.pos = Some(Position::After);
+    picture.payload = Some(Payload::Inline(Inline::new(image, "A chart".to_owned())));
+    let edited = super::apply(
+        &original,
+        &blocks,
+        &[comment, picture],
+        Target::default(),
+        &EditLimits::default(),
+    )
+    .unwrap();
     let after = blocks_of(&edited.value.docx);
-    assert_eq!(texts(&after), ["one", "{PICTURE}", "cell", "row", "two "]);
+    assert_eq!(texts(&after), ["one", "{PICTURE}", "cell", "two "]);
     assert_eq!(edited.value.expected.unwrap().compare(&after), Ok(()));
     let package = Package::open(&edited.value.docx, &Limits::default()).unwrap();
     let mut names: Vec<&str> = package.part_names().collect();
@@ -802,15 +1141,171 @@ fn makes_a_comment_an_image_and_a_row_with_the_parts_that_they_change_and_add() 
 }
 
 #[test]
-fn says_that_the_note_of_a_deleted_reference_stays() {
-    let body = r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:p><w:r><w:t>end</w:t></w:r></w:p>"#;
-    let original = testing::docx(body).plain_styles().zip().unwrap();
-    let blocks = blocks_of(&original);
-    let edits = [named(NamedEdit::Delete {
-        at: "p1".parse().unwrap(),
-    })];
-    let edited = super::apply(&original, &blocks, &edits, &EditLimits::default()).unwrap();
+fn says_that_the_note_of_a_removed_reference_stays() {
+    let noted = r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#;
+    let original = testing::docx(&format!("{noted}<w:p><w:r><w:t>end</w:t></w:r></w:p>"))
+        .plain_styles()
+        .zip()
+        .unwrap();
+    let edited = apply(
+        &original,
+        &[body("w:document/w:body/w:p[1]", noted, "")],
+        &EditLimits::default(),
+    )
+    .unwrap();
     let warnings: Vec<&Warning> = edited.warnings.iter().map(|(warning, _)| warning).collect();
     assert_eq!(warnings, [&Warning::NoteKept]);
     assert_eq!(Warning::NoteKept.kind(), "note-kept");
+}
+
+/// A paragraph with the reference of the comment 9, which no comments part holds: an error of
+/// the package check.
+const DANGLING: &str = r#"<w:p><w:r><w:commentReference w:id="9"/></w:r></w:p>"#;
+
+#[test]
+fn refuses_a_list_that_adds_an_error_of_the_package_check_but_not_one_that_adds_a_warning() {
+    let original = docx();
+    let (edit, fault) = fault(
+        &original,
+        &[body("w:document/w:body/w:p[2]", SECOND, DANGLING)],
+    );
+    assert_eq!(edit, None);
+    let EditFault::AddsErrors(findings) = &fault else {
+        panic!("{fault:?}");
+    };
+    let kinds: Vec<(&str, &str)> = findings
+        .iter()
+        .map(|finding| (finding.kind.name(), finding.part.as_str()))
+        .collect();
+    assert_eq!(kinds, [("no-such-comment", "word/document.xml")]);
+    let message = fault.to_string();
+    assert!(
+        message.starts_with(
+            "the edits add errors that the package check finds: error[no-such-comment] word/document.xml w:document/w:body/w:p[2]/w:r/w:commentReference: "
+        ) && message.ends_with(": change the operations so that they add none"),
+        "{message}"
+    );
+    let styled = r#"<w:p><w:pPr><w:pStyle w:val="Missing"/></w:pPr></w:p>"#;
+    let made = apply(
+        &original,
+        &[body("w:document/w:body/w:p[2]", SECOND, styled)],
+        &EditLimits::default(),
+    );
+    assert!(made.is_ok(), "{made:?}");
+}
+
+#[test]
+fn refuses_a_list_that_adds_a_fault_of_the_schemas() {
+    // Word does not open a file whose justification has a value that its type lacks.
+    let original = docx();
+    let unknown = r#"<w:p><w:pPr><w:jc w:val="middle"/></w:pPr></w:p>"#;
+    let (edit, fault) = fault(
+        &original,
+        &[body("w:document/w:body/w:p[2]", SECOND, unknown)],
+    );
+    assert_eq!(edit, None);
+    let EditFault::AddsErrors(findings) = &fault else {
+        panic!("{fault:?}");
+    };
+    let found: Vec<(&str, Option<&str>, Option<&str>)> = (findings.iter())
+        .map(|f| (f.kind.name(), f.path.as_deref(), f.subject.as_deref()))
+        .collect();
+    let path = Some("w:document/w:body/w:p[2]/w:pPr/w:jc");
+    assert_eq!(found, [("value-invalid", path, Some("w:jc/@w:val"))]);
+}
+
+#[test]
+fn refuses_a_list_whose_raw_edit_and_new_picture_both_add_a_content_type_of_its_extension() {
+    // Word does not open a file whose content types give the extension png two defaults: the
+    // raw edit adds one, and the picture adds one, since the file before the list has none.
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+    let original = testing::docx(BODY)
+        .plain_styles()
+        .part("[Content_Types].xml", types)
+        .zip()
+        .unwrap();
+    let mut default = Operation::new(Verb::Add);
+    default.part = Some("[Content_Types].xml".to_owned());
+    default.at = Some(target("Types/Default[2]"));
+    default.pos = Some(Position::After);
+    default.payload = Some(Payload::Value(
+        r#"<Default xmlns="http://schemas.openxmlformats.org/package/2006/content-types" Extension="png" ContentType="image/png"/>"#.to_owned(),
+    ));
+    let image = super::image_file(png_file(8, 8), &EditLimits::default()).unwrap();
+    let mut picture = Operation::new(Verb::Add);
+    picture.at = Some(target("p1"));
+    picture.pos = Some(Position::After);
+    picture.payload = Some(Payload::Inline(Inline::new(image, "A seal".to_owned())));
+    let blocks = blocks_of(&original);
+    let EditError { edit, fault } = super::apply(
+        &original,
+        &blocks,
+        &[default, picture],
+        Target::default(),
+        &EditLimits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(edit, None);
+    let EditFault::AddsErrors(findings) = &fault else {
+        panic!("{fault:?}");
+    };
+    let found: Vec<(&str, &str, Option<&str>)> = (findings.iter())
+        .map(|f| (f.kind.name(), f.part.as_str(), f.path.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        [(
+            "duplicate-content-type",
+            "[Content_Types].xml",
+            Some("Types/Default[4]")
+        )]
+    );
+}
+
+#[test]
+fn makes_a_list_that_adds_only_a_fault_that_files_which_word_opens_have() {
+    // Files that Word opens and prints have `w:pStyle` after another child of `w:pPr`, so that
+    // fault is a warning, and an edit may add it.
+    let original = docx();
+    let misplaced = r#"<w:p><w:pPr><w:jc w:val="center"/><w:pStyle w:val="Normal"/></w:pPr></w:p>"#;
+    let made = apply(
+        &original,
+        &[body("w:document/w:body/w:p[2]", SECOND, misplaced)],
+        &EditLimits::default(),
+    );
+    assert!(made.is_ok(), "{made:?}");
+}
+
+#[test]
+fn makes_a_list_in_a_file_with_an_old_error_when_it_adds_no_error_of_its_kind_and_part() {
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+    let original = testing::docx(&format!("{DANGLING}{BODY}"))
+        .plain_styles()
+        .part("[Content_Types].xml", types)
+        .zip()
+        .unwrap();
+    let mut paragraph = Operation::new(Verb::Add);
+    paragraph.at = Some(target("w:document/w:body/w:p[1]"));
+    paragraph.pos = Some(Position::After);
+    paragraph.payload = Some(Payload::Value(
+        "<w:p><w:r><w:t>new</w:t></w:r></w:p>".to_owned(),
+    ));
+    let made = apply(&original, &[paragraph], &EditLimits::default());
+    assert!(made.is_ok(), "{made:?}");
+    // The comment adds the comments part, which changes the message of the old finding, from a
+    // document without a comments part to a part without the comment, but not its kind or part.
+    let mut comment = Operation::new(Verb::Add);
+    comment.at = Some(target("p2"));
+    comment.payload = Some(Payload::Comment(Comment::new(
+        "Ann".to_owned(),
+        "Why?".to_owned(),
+    )));
+    let made = super::apply(
+        &original,
+        &blocks_of(&original),
+        &[comment],
+        Target::default(),
+        &EditLimits::default(),
+    );
+    assert!(made.is_ok(), "{made:?}");
 }

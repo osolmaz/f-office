@@ -1,0 +1,36 @@
+== human: exit 0
+-- stdout
+w:document/w:body/w:p[1]/w:r/w:t/text()
+Title
+w:document/w:body/w:p[2]/w:r/w:t[1]/text()
+Fees
+w:document/w:body/w:p[2]/w:r/w:t[2]/text()
+a\b
+w:document/w:body/w:p[3]/w:r/w:t/text()
+Second page
+w:document/w:body/w:tbl/w:tr/w:tc/w:p/w:r/w:t/text()
+In a cell
+-- stderr
+next: foffice edit $DIR/doc.docx EDITS.json --out OUT.docx  # with {"op": "replace", "part": "word/document.xml", "at": "w:document/w:body/w:p[1]/w:r/w:t/text()", "expect": ..., "value": ...}
+== agent: exit 0
+-- stdout
+part	path	xml
+word/document.xml	w:document/w:body/w:p[1]/w:r/w:t/text()	Title
+word/document.xml	w:document/w:body/w:p[2]/w:r/w:t[1]/text()	Fees
+word/document.xml	w:document/w:body/w:p[2]/w:r/w:t[2]/text()	a\\b
+word/document.xml	w:document/w:body/w:p[3]/w:r/w:t/text()	Second page
+word/document.xml	w:document/w:body/w:tbl/w:tr/w:tc/w:p/w:r/w:t/text()	In a cell
+-- stderr
+next: foffice edit $DIR/doc.docx EDITS.json --out OUT.docx  # with {"op": "replace", "part": "word/document.xml", "at": "w:document/w:body/w:p[1]/w:r/w:t/text()", "expect": ..., "value": ...}
+== json: exit 0
+-- stdout
+{"at":"w:document//w:t/text()","nodes":[{"path":"w:document/w:body/w:p[1]/w:r/w:t/text()","xml":"Title"},{"path":"w:document/w:body/w:p[2]/w:r/w:t[1]/text()","xml":"Fees"},{"path":"w:document/w:body/w:p[2]/w:r/w:t[2]/text()","xml":"a\\b"},{"path":"w:document/w:body/w:p[3]/w:r/w:t/text()","xml":"Second page"},{"path":"w:document/w:body/w:tbl/w:tr/w:tc/w:p/w:r/w:t/text()","xml":"In a cell"}],"part":"word/document.xml"}
+-- stderr
+== quiet: exit 0
+-- stdout
+w:document/w:body/w:p[1]/w:r/w:t/text()
+w:document/w:body/w:p[2]/w:r/w:t[1]/text()
+w:document/w:body/w:p[2]/w:r/w:t[2]/text()
+w:document/w:body/w:p[3]/w:r/w:t/text()
+w:document/w:body/w:tbl/w:tr/w:tc/w:p/w:r/w:t/text()
+-- stderr

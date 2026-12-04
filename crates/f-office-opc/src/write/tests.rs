@@ -5,8 +5,36 @@
 
 use std::io::Cursor;
 
-use super::{LayoutFault, PartChange, WriteError, write_package};
+use super::{LayoutFault, PartChange, WriteError, write_new_package, write_package};
 use crate::{Limits, Package, testing};
+
+#[test]
+fn writes_a_new_package_of_its_parts_in_order_with_the_same_bytes_each_time() {
+    let new = [
+        ("[Content_Types].xml", &b"<Types/>"[..]),
+        ("word/document.xml", &b"<document/>"[..]),
+    ];
+    let limits = Limits::default();
+    let written = write_new_package(&new, &limits).unwrap();
+    assert_eq!(write_new_package(&new, &limits), Ok(written.clone()));
+    let read: Vec<(String, Vec<u8>)> = new
+        .iter()
+        .map(|(name, data)| ((*name).to_owned(), data.to_vec()))
+        .collect();
+    assert_eq!(parts(&written), read);
+    let mut archive = zip::ZipArchive::new(Cursor::new(&written)).unwrap();
+    for index in 0..new.len() {
+        let entry = archive.by_index_raw(index).unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+        let date = entry.last_modified().unwrap();
+        assert_eq!((date.year(), date.month(), date.day()), (1980, 1, 1));
+    }
+    assert_eq!(write_new_package(&[], &limits).unwrap().len(), 22);
+    assert_eq!(
+        write_new_package(&[("a.xml", b"x"), ("/A.XML", b"y")], &limits),
+        Err(WriteError::ChangedTwice("/A.XML".to_owned()))
+    );
+}
 
 /// An entry of a ZIP file made by hand, stored as it is.
 #[derive(Clone, Copy)]
@@ -293,6 +321,40 @@ fn adds_a_part_after_the_last_entry_and_changes_no_other() {
     let added = archive.by_name("word/added.xml").unwrap();
     let date = added.last_modified().unwrap();
     assert_eq!((date.year(), date.month(), date.day()), (1980, 1, 1));
+}
+
+#[test]
+fn removes_a_part_and_keeps_the_bytes_of_the_others() {
+    let original = hand_made();
+    let changes = [PartChange::Remove {
+        name: "/Word/M\u{e9}dia.xml",
+    }];
+    let saved = write_package(&original, &changes, &Limits::default()).unwrap();
+    let before = parts(&original);
+    let after = parts(&saved);
+    assert_eq!(after.len(), before.len() - 1);
+    assert!(after.iter().all(|(name, _)| name != "word/m\u{e9}dia.xml"));
+    assert!(after.iter().all(|part| before.contains(part)));
+    // The first entry and the bytes between the entries stay; the removed entry's bytes go.
+    assert_eq!(saved.get(..FIRST_ENTRY), original.get(..FIRST_ENTRY));
+    assert!(holds(&saved, b"gap"));
+    assert!(!holds(&saved, b"<media/>"));
+    assert!(holds(&saved, b"package comment"));
+}
+
+#[test]
+fn refuses_to_remove_a_part_that_the_package_does_not_hold() {
+    let original = hand_made();
+    assert_eq!(
+        write_package(
+            &original,
+            &[PartChange::Remove {
+                name: "word/missing.xml"
+            }],
+            &Limits::default()
+        ),
+        Err(WriteError::NoSuchPart("word/missing.xml".to_owned()))
+    );
 }
 
 /// The size of the central directory of a ZIP file without ZIP64 and with a comment of 15

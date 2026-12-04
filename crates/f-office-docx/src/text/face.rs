@@ -69,6 +69,8 @@ pub struct Face {
     /// Whether the run carries an active character border (`w:rPr/w:bdr` with a visible line
     /// style or `w:frame="1"`), so each space starts its own PDF text object.
     pub(crate) border: RunBorder,
+    /// Vertical room added above and below a non-blank run by its character border (`w:rPr/w:bdr`).
+    pub(crate) border_room: Length,
     /// Which unit balanced spaces and East Asian auto-space use for this face.
     pub(crate) balance_width: BalanceWidth,
     /// How the face stands in for the one that the run asks for.
@@ -384,6 +386,28 @@ impl Face {
         self.shifted_descent() + self.shadow_room.below
     }
 
+    /// The part of the line above the baseline that a non-whitespace run needs, including its
+    /// character border room (`w:rPr/w:bdr`).
+    #[must_use]
+    pub(crate) fn bordered_ascent(&self) -> Length {
+        if self.border_room > Length::ZERO {
+            self.raised_ascent().max(Length::ZERO) + self.border_room
+        } else {
+            self.raised_ascent()
+        }
+    }
+
+    /// The part of the line below the baseline that a non-whitespace run needs, including its
+    /// character border room (`w:rPr/w:bdr`).
+    #[must_use]
+    pub(crate) fn bordered_descent(&self) -> Length {
+        if self.border_room > Length::ZERO {
+            self.raised_descent().max(Length::ZERO) + self.border_room
+        } else {
+            self.raised_descent()
+        }
+    }
+
     /// The part of the line above the baseline that the run needs, raised or lowered with
     /// its text, without the room of its shadow.
     #[must_use]
@@ -549,6 +573,16 @@ pub enum SpaceKind {
     /// A space widened under `w:balanceSingleByteDoubleByteWidth`: a line may break at it and
     /// strip or hang it at line end, but a justified line neither stretches nor shrinks it.
     Balanced,
+    /// A native half-em East Asian space under mode 15+ `w:balanceSingleByteDoubleByteWidth`
+    /// that is not isolated between two East Asian characters: a line may break at it and strip
+    /// or hang it at line end, and a justified line stretches it when expanding (`spread > 0`),
+    /// but never shrinks it during line breaking or on overfull lines.
+    BalancedStretch,
+    /// A native half-em East Asian space before mode 15 under `w:useFELayout` without
+    /// `w:balanceSingleByteDoubleByteWidth`: a line may break at it and strip or hang it at line
+    /// end, and an overfull justified line or line break may shrink it, but positive justified
+    /// expansion (`spread > 0`) spreads it with full-width gaps rather than Phase-1 spaces.
+    BalancedShrink,
 }
 
 /// What the shaper left out of a run's text right before a glyph's character, in reading

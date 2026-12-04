@@ -2119,6 +2119,77 @@ pub const ART_PICTURES_REACH_LIMIT: i32 = 4 * ART_PICTURE_UNIT;
 /// - status: measured
 pub const ART_PICTURE_EXTRA_DOTS: i64 = 1;
 
+/// How wide the band of a page border's side of `wave` is across the side, on a target that
+/// draws its pieces (`PicturePageBorders::Pieces`), at every width but
+/// [`WIDE_WAVE_PIECE_EIGHTHS`].
+///
+/// - unit: device dots
+/// - status: measured
+pub const WAVE_PIECE_BAND_DOTS: i64 = 25;
+
+/// How long each full piece of a page border's side of `wave` is along the side, on a target
+/// that draws its pieces, at every width but [`WIDE_WAVE_PIECE_EIGHTHS`].
+///
+/// - unit: device dots
+/// - status: measured
+pub const WAVE_PIECE_TILE_DOTS: i64 = 50;
+
+/// The width (`w:sz`) at which a page border's side of `wave` has a band and pieces of its own,
+/// on a target that draws its pieces: 1.5 pt.
+///
+/// - unit: eighths of a point
+/// - status: measured
+pub const WIDE_WAVE_PIECE_EIGHTHS: u32 = 12;
+
+/// How wide the band of a page border's side of `wave` is at [`WIDE_WAVE_PIECE_EIGHTHS`].
+///
+/// - unit: device dots
+/// - status: measured
+pub const WIDE_WAVE_PIECE_BAND_DOTS: i64 = 31;
+
+/// How long each full piece of a page border's side of `wave` is at
+/// [`WIDE_WAVE_PIECE_EIGHTHS`].
+///
+/// - unit: device dots
+/// - status: measured
+pub const WIDE_WAVE_PIECE_TILE_DOTS: i64 = 62;
+
+/// How wide the band of a page border's side of `doubleWave` is across the side, on a target
+/// that draws its pieces, at every width.
+///
+/// - unit: device dots
+/// - status: measured
+pub const DOUBLE_WAVE_PIECE_BAND_DOTS: i64 = 43;
+
+/// How long each full piece of a page border's side of `doubleWave` is along the side, on a
+/// target that draws its pieces, at every width.
+///
+/// - unit: device dots
+/// - status: measured
+pub const DOUBLE_WAVE_PIECE_TILE_DOTS: i64 = 43;
+
+/// How wide the band of a page border's side of `dashDotStroked` is across the side, on a
+/// target that draws its pieces, at every width.
+///
+/// - unit: device dots
+/// - status: measured
+pub const DASH_DOT_STROKED_PIECE_BAND_DOTS: i64 = 25;
+
+/// How long each full piece of a page border's side of `dashDotStroked` is along the side, on
+/// a target that draws its pieces, at every width.
+///
+/// - unit: device dots
+/// - status: measured
+pub const DASH_DOT_STROKED_PIECE_TILE_DOTS: i64 = 48;
+
+/// How many times a target that draws the pieces of a page border's side
+/// (`PicturePageBorders::Pieces`) draws the picture of each corner square, one on the other, which
+/// darkens the edges of its strokes.
+///
+/// - unit: pictures
+/// - status: measured
+pub const PIECE_CORNER_DRAWINGS: usize = 2;
+
 /// The thin lines of the compound borders with a large gap, such as `thinThickLargeGap`, at
 /// every width, on a target that draws their lines (`LargeGapBorders::Parts`): 0.75 pt.
 ///
@@ -2161,6 +2232,22 @@ pub const DOT_DASH_BORDER_DASHES: [i64; 4] = [3, 1, 1, 1];
 /// - unit: line widths
 /// - status: measured
 pub const DOT_DOT_DASH_BORDER_DASHES: [i64; 6] = [3, 1, 1, 1, 1, 1];
+
+/// The dashes and the gaps of a `dashSmallGap` border, in widths of its line: a dash four widths
+/// long, then a gap of one width.
+///
+/// - unit: line widths
+/// - status: measured
+pub const SMALL_GAP_BORDER_DASHES: [i64; 2] = [4, 1];
+
+/// How much further left a dashed line below a table's last row starts its pieces where no line
+/// down meets them, and the squares at its passes, than the lines between rows, on a target that
+/// starts them so (`ClosingDashStart::Early`): 0.72 pt at every width of the line, every cell
+/// margin, size of the cells' text, rows' height and table indent.
+///
+/// - unit: half-EMU
+/// - status: measured
+pub const CLOSING_DASH_LEAD: Length = point_parts(72, PERCENT);
 
 /// The outer and the inner band of a side of a 3-D border style (`threeDEmboss`,
 /// `threeDEngrave`), which lie on both sides of its line: 0.75 pt each for a line narrower than
@@ -2807,6 +2894,14 @@ pub const VML_WRAP_DISTANCE: Length = points(9);
 /// - status: specified
 pub const VML_ARC_SIZE: i64 = 20_000;
 
+/// The default corner adjust value of the built-in VML rounded rectangle preset shape type
+/// (`_x0000_t2`, `msosptRoundRectangle`): 3,600 in the 21,600 coordinate space, one sixth of
+/// the shorter side (MS-ODRAW 2.4.2).
+///
+/// - unit: VML coordinates
+/// - status: specified
+pub const VML_ROUND_RECT_TYPE_ADJUST: i64 = 3_600;
+
 /// The default `coordsize` of a VML group (`v:group`) across and down when `coordsize` gives
 /// none (ECMA-376 Part 4, 14.1.2.7).
 ///
@@ -3126,6 +3221,18 @@ pub const NOTE_WHOLE_ROOM_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 /// - status: measured
 pub const NOTE_NARROW_CONTINUATION_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 
+/// The compatibility mode of Word 2013, from which every footnote of a line starts on the
+/// line's page: the line stays only when all its new footnotes but the last have room whole,
+/// and the last has room whole or up to an allowed break. Below it, and without a mode, the
+/// line stays when its first new footnote has room whole or up to an allowed break. The
+/// footnotes take the room in the order of their references: the first one without room whole
+/// keeps its lines up to its last allowed break with room, or none of them, and goes on to the
+/// next page with every footnote of the line after it, below the continuation separator.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const NOTES_OF_LINE_TOGETHER_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
 /// The compatibility mode of Word 2013, from which `w:cantSplit` does not keep a row whole in
 /// a table with `w:tblpPr`. In mode 14 the row moves whole, as in a table without `w:tblpPr`.
 ///
@@ -3184,6 +3291,15 @@ pub const KEPT_SPLIT_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 /// - unit: compatibility mode
 /// - status: specified
 pub const PAGE_BREAK_SPACE_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
+/// The compatibility mode of Word 2013, from which Word ignores `w:splitPgBreakAndParaMark`.
+/// Before this mode (and when no compatibility mode is set), `w:splitPgBreakAndParaMark` keeps
+/// the trailing empty paragraph-mark line after a page break at the end of a paragraph, placing
+/// that line at the top of the next page.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const SPLIT_MARK_IGNORED_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 
 /// The compatibility mode of Word 2013, from which a drop cap is no link of a chain of
 /// paragraphs that are kept with the next one, and goes to the next page with the paragraph
@@ -3274,6 +3390,15 @@ pub const FRAME_PIECE_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 /// - unit: compatibility mode
 /// - status: measured
 pub const GRID_RIGHT_INDENT_STOP_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
+/// The compatibility mode from which a direct `w:pPr/w:rPr/w:sz` matching `w:docDefaults` inside
+/// a table cell keeps its font size even when `overrideTableStyleFontSizeAndJustification` is
+/// unset. Before it, without that compatibility setting, the paragraph mark yields to `Normal`'s
+/// font size when neither the table style nor a derived paragraph style sets its own `w:sz`.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const TABLE_MARK_DEFAULT_SIZE_STOP_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 
 /// The narrowest piece of a line beside a frame, between a margin and the frame's distance as
 /// the frame lies on the page, that takes text before [`FRAME_PIECE_MODE`]: an inch, on either
@@ -3692,6 +3817,44 @@ pub const UNSET_SIDE_MARGIN: Length = twips(10);
 /// - status: measured
 /// - targets: all
 pub const FLOATING_UNBORDERED_RIGHT_HALF: Length = twips(15);
+
+/// Minimum content width of any table cell in Word for Windows during autofit column sizing:
+/// 6 twips, independent of font size, margins, borders, or compatibility mode.
+///
+/// - unit: half-EMU
+/// - status: measured
+/// - targets: all
+pub const MIN_TABLE_CELL_CONTENT: Length = twips(6);
+
+/// Word's 16-bit signed twip cap (`i16::MAX` = 32,767 twips) on unbroken paragraph width during
+/// autofit column sizing.
+///
+/// - unit: half-EMU
+/// - status: measured
+/// - targets: all
+pub const MAX_TABLE_UNBROKEN_CONTENT: Length = twips(32_767);
+
+/// Scale factor (`41 / 40`) applied to the single-line height of a paragraph inside a turned
+/// (`btLr`/`tbRl`) table cell during autofit width measurement.
+///
+/// - unit: ratio
+/// - status: measured
+/// - targets: all
+pub const TURNED_CELL_LINE_HEIGHT_SCALE: (i64, i64) = (41, 40);
+
+/// Maximum twip discrepancy between a fixed-layout table's saved `w:tblGrid` sum and its explicit
+/// `w:tblW` (from outer half-border rounding) for which the saved grid is kept directly.
+///
+/// - unit: twips
+/// - status: derived
+pub const FIXED_TABLE_GRID_TOLERANCE: i64 = 16;
+
+/// Maximum nesting depth visited when recursively measuring nested tables for autofit column
+/// sizing.
+///
+/// - unit: nesting levels
+/// - status: limit
+pub const MAX_NESTED_TABLE_MEASURE_DEPTH: usize = 8;
 
 // Notes.
 

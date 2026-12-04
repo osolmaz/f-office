@@ -114,7 +114,11 @@ impl Layout<'_> {
         let mut joined = Vec::new();
         let mut first = None;
         for (index, &lead) in leads.iter().enumerate() {
-            if lead {
+            if lead
+                || (first.is_some()
+                    && super::paragraph_at(paragraphs, resolved, index)
+                        .is_some_and(|(paragraph, r)| self.is_empty_hidden_mark(paragraph, r)))
+            {
                 first.get_or_insert(index);
                 continue;
             }
@@ -128,19 +132,32 @@ impl Layout<'_> {
     }
 
     /// Whether the paragraph at `index` is a run-on lead: it shows something and its mark is
-    /// hidden, the paragraph after it shows more than spaces, and neither is in a frame.
+    /// hidden, the paragraph after it (skipping empty paragraphs whose marks are hidden) shows
+    /// more than spaces, and neither is in a frame.
     fn runs_on_next(&self, paragraphs: &[&Paragraph], resolved: &[Resolved], index: usize) -> bool {
-        let (Some((lead, lead_resolved)), Some((next, next_resolved))) = (
-            super::paragraph_at(paragraphs, resolved, index),
-            super::paragraph_at(paragraphs, resolved, index + 1),
-        ) else {
+        let Some((lead, lead_resolved)) = super::paragraph_at(paragraphs, resolved, index) else {
             return false;
         };
-        self.mark_hidden(lead_resolved)
-            && !self.runs_show_nothing(lead, lead_resolved, false)
-            && !self.runs_show_nothing(next, next_resolved, true)
-            && lead_resolved.props.frame.is_none()
-            && next_resolved.props.frame.is_none()
+        if !self.mark_hidden(lead_resolved)
+            || self.runs_show_nothing(lead, lead_resolved, false)
+            || lead_resolved.props.frame.is_some()
+        {
+            return false;
+        }
+        let mut next_index = index + 1;
+        while let Some((mid, mid_resolved)) = super::paragraph_at(paragraphs, resolved, next_index)
+        {
+            if self.is_empty_hidden_mark(mid, mid_resolved) {
+                next_index += 1;
+            } else {
+                break;
+            }
+        }
+        let Some((next, next_resolved)) = super::paragraph_at(paragraphs, resolved, next_index)
+        else {
+            return false;
+        };
+        !self.runs_show_nothing(next, next_resolved, true) && next_resolved.props.frame.is_none()
     }
 
     /// Joins the run-on leads at `first..index` to the paragraph at `index`, and gives the
@@ -181,18 +198,25 @@ impl Layout<'_> {
         whole.before_lines = lead_props.before_lines;
         whole.before_auto = lead_props.before_auto;
         whole.page_break_before = lead_props.page_break_before;
-        let mut opening = whole.clone();
-        opening.indent_left = lead_props.indent_left;
-        opening.indent_right = lead_props.indent_right;
-        opening.indent_first = lead_props.indent_first;
-        opening.alignment = lead_props.alignment;
-        opening.kashidas = lead_props.kashidas;
-        opening.tabs = lead_props.tabs;
-        let (props, first_line) = if self.settings.mode_rules.lead_sets_every_line() {
-            (opening, None)
+        // A paragraph mark hidden inside a field code joins onto the following paragraph while
+        // keeping the following paragraph's indentation, alignment, and tab stops. A vanished
+        // style-separator mark takes those from the lead paragraph instead.
+        let (props, first_line) = if lead_props.flags().field_code_mark {
+            (whole, None)
         } else {
-            let differs = opening != whole;
-            (whole, differs.then_some(opening))
+            let mut opening = whole.clone();
+            opening.indent_left = lead_props.indent_left;
+            opening.indent_right = lead_props.indent_right;
+            opening.indent_first = lead_props.indent_first;
+            opening.alignment = lead_props.alignment;
+            opening.kashidas = lead_props.kashidas;
+            opening.tabs = lead_props.tabs;
+            if self.settings.mode_rules.lead_sets_every_line() {
+                (opening, None)
+            } else {
+                let differs = opening != whole;
+                (whole, differs.then_some(opening))
+            }
         };
         own.props = props;
         own.label = lead_label;

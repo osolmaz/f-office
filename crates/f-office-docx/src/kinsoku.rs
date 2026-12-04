@@ -36,6 +36,9 @@ pub struct Kinsoku {
     /// Whether `w:kinsoku` is enabled so per-run East Asian languages enforce their `no_start` and
     /// `no_end` sets.
     restricted: bool,
+    /// Whether `no_start` also forbids breaking immediately after a hyphen or dash (compatibility
+    /// modes from 15 onward).
+    hyphen_respects_no_start: bool,
 }
 
 impl Kinsoku {
@@ -48,6 +51,7 @@ impl Kinsoku {
         hanging: "",
         char_break: CharBreak::CjkNonHangul,
         restricted: false,
+        hyphen_respects_no_start: false,
     };
 
     /// The default sets of a script's language.
@@ -60,6 +64,7 @@ impl Kinsoku {
                 hanging: "!%),.:;>?]}¢°·ˇ’”‰′″℃∶、。〃〉》」』】〕〗〞﹚﹜﹞！＂％＇），：；？］｝￠",
                 char_break: CharBreak::CjkNonHangul,
                 restricted: true,
+                hyphen_respects_no_start: false,
             },
             EastAsianScript::Traditional => Self {
                 no_start: "!),.:;?]}¢·–—’”•‥…‧′╴、。〉》」』】〕〞︰︱︳︴︶︸︺︼︾﹀﹂﹄﹏﹐﹑﹒﹔﹕﹖﹗﹚﹜﹞！），．：；？］｜｝､",
@@ -67,6 +72,7 @@ impl Kinsoku {
                 hanging: "!),.:;?]}’”′、。〉》」』】〕〞﹚﹜﹞！），．：；？］｝",
                 char_break: CharBreak::CjkNonHangul,
                 restricted: true,
+                hyphen_respects_no_start: false,
             },
             EastAsianScript::Japanese => Self {
                 no_start: "!%),.:;?]}¢°’”‰′″℃、。々〉》」』】〕゛゜ゝゞ・ヽヾ！％），．：；？］｝｡｣､･ﾞﾟ￠",
@@ -74,6 +80,7 @@ impl Kinsoku {
                 hanging: ",.’”、。」』】），．］｝｡､",
                 char_break: CharBreak::CjkNonHangul,
                 restricted: true,
+                hyphen_respects_no_start: false,
             },
             EastAsianScript::Korean => Self {
                 no_start: "!%),.:;?]}¢°’”′″℃〉》」』】〕！％），．：；？］｝￠",
@@ -81,6 +88,7 @@ impl Kinsoku {
                 hanging: "!%),.:;?]}¢°’”′″℃〉》」』】〕！％），．：；？］｝￠",
                 char_break: CharBreak::CjkNonHangul,
                 restricted: true,
+                hyphen_respects_no_start: false,
             },
         }
     }
@@ -114,6 +122,26 @@ impl Kinsoku {
     #[must_use]
     pub const fn with_restricted(self, restricted: bool) -> Self {
         Self { restricted, ..self }
+    }
+
+    /// Whether `no_start` also prevents breaking immediately after a hyphen or dash.
+    #[must_use]
+    pub const fn with_hyphen_no_start(self, hyphen_respects_no_start: bool) -> Self {
+        Self {
+            hyphen_respects_no_start,
+            ..self
+        }
+    }
+
+    /// Whether breaking immediately after a hyphen or dash before `ch` is forbidden by `no_start`.
+    #[must_use]
+    pub fn blocks_hyphen_before(
+        self,
+        before: Option<EastAsianLanguage>,
+        after: Option<EastAsianLanguage>,
+        ch: char,
+    ) -> bool {
+        self.hyphen_respects_no_start && self.for_pair(before, after).no_start.contains(ch)
     }
 
     /// Resolves `no_end` for the preceding glyph and `no_start` for the following glyph using each
@@ -287,5 +315,22 @@ mod tests {
             '、',
             Some(Kinsoku::FREE.for_pair(ea_cn, ea_cn))
         ));
+    }
+
+    #[test]
+    fn hyphen_no_start_blocks_only_when_enabled_and_in_no_start() {
+        use crate::props::EastAsianLanguage;
+        let cn_m15 = Kinsoku::of(EastAsianScript::Simplified).with_hyphen_no_start(true);
+        let cn_m14 = Kinsoku::of(EastAsianScript::Simplified).with_hyphen_no_start(false);
+        let free_m15 = Kinsoku::FREE.with_hyphen_no_start(true);
+        let non_ea = Some(EastAsianLanguage::NonEastAsian);
+        for ch in ['，', '）', '。', ')'] {
+            assert!(cn_m15.blocks_hyphen_before(None, None, ch));
+            assert!(!cn_m14.blocks_hyphen_before(None, None, ch));
+            assert!(!free_m15.blocks_hyphen_before(None, None, ch));
+            assert!(!cn_m15.blocks_hyphen_before(None, non_ea, ch));
+        }
+        assert!(!cn_m15.blocks_hyphen_before(None, None, '9'));
+        assert!(!cn_m15.blocks_hyphen_before(None, None, 'a'));
     }
 }

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use f_office_paint::{Item, Point, Rect, Rgb};
 use f_office_units::{Edges, Length};
 
-use super::{Gaps, Shape, Sides, Slot, TopPart, width};
+use super::{ClosingStart, Gaps, Shape, Sides, Slot, TopPart, width};
 use crate::grid::{Device, Rounding};
 use crate::layout::dashes::{Direction, along, drawn_piece, span};
 use crate::layout::line::height::{BoxTop, SpaceBefore, row_line_dot};
@@ -621,12 +621,27 @@ impl Layout<'_> {
     }
 
     /// Draws the bottom border of a cell below `y`, from the left edge of the line on the left
-    /// of the cell to the right edge of the line on its right.
+    /// of the cell to the right edge of the line on its right, as a line that closes the table
+    /// or its part on a page, whose dashes start early where the target does unless the cell's
+    /// row runs from right to left or a merged region comes down into it or goes on below it
+    /// (`Slot::closing_start`).
     pub(super) fn bottom_line(&mut self, slot: &Slot, y: Length) {
+        self.cell_bottom_line(slot, y, slot.closing_start == ClosingStart::Lead);
+    }
+
+    /// Draws the bottom border of a cell below `y` as [`Self::bottom_line`] does, as a line
+    /// inside the table, below a cell that no cell of the next row lies under.
+    pub(super) fn inner_bottom_line(&mut self, slot: &Slot, y: Length) {
+        self.cell_bottom_line(slot, y, false);
+    }
+
+    /// Draws the bottom border of a cell below `y`, marked as a line that closes the table or
+    /// its part on a page where `closing` says so.
+    fn cell_bottom_line(&mut self, slot: &Slot, y: Length, closing: bool) {
         if let Some(border) = slot.borders.bottom {
             let number = self.items.len();
             for line in self.bottom_rects(slot, border, y) {
-                self.push_line((border, number), line);
+                self.push_marked_line((border, number), line, closing);
             }
         }
     }
@@ -881,14 +896,16 @@ impl Layout<'_> {
             return Vec::new();
         };
         let (horizontal, vertical) = by_direction(lines, (from, down));
+        let lead = decisions::closing_dash_lead(&self.context.quirks);
         let cell_cuts = decisions::cell_dash_cuts(&self.context.quirks, ())
-            .map_or_else(Vec::new, |()| cell_cuts(&horizontal, &vertical));
+            .map_or_else(Vec::new, |()| cell_cuts(&horizontal, &vertical, lead));
         let horizontal = joined(horizontal);
         let drawn = drawn_once(&vertical);
         let squares = junctions(&horizontal, &drawn, above);
         let joints = self.nested_joints(&horizontal, &drawn, above);
         let order = SquareOrder::of(&squares);
-        let dashed_order = SquareOrder::of(&[squares.as_slice(), &cell_cuts].concat());
+        let rooms: Vec<Junction> = cell_cuts.iter().map(|cell_cut| cell_cut.room).collect();
+        let dashed_order = SquareOrder::of(&[squares.as_slice(), &rooms].concat());
         // The items of the page before the row's lines, for the limit of the dashes.
         let held = self.items.count_before(from);
         let mut pieces: Vec<(Edges<Length>, Rgb)> = Vec::new();
@@ -905,6 +922,7 @@ impl Layout<'_> {
                     .into_iter()
                     .filter(|&piece| joints::keeps(&joints, side, piece));
                 for piece in kept {
+                    let piece = started(piece, (line, direction), (&cell_cuts, lead));
                     let (drawn, limited) =
                         drawn_piece(piece, line.dash, direction, held + pieces.len());
                     whole |= limited;
@@ -918,7 +936,12 @@ impl Layout<'_> {
                 limit: crate::warnings::Limit::DashedItems,
             });
         }
-        for square in &squares {
+        // The junction squares, and the square of each cut at a cell, which has no sides and
+        // keeps its line's color.
+        for square in squares
+            .iter()
+            .chain(cell_cuts.iter().map(|cell_cut| &cell_cut.square))
+        {
             if let Some(color) = joints::square_color(&joints, square) {
                 pieces.extend(std::iter::repeat_n((square.edges, color), square.count));
             }
@@ -950,11 +973,24 @@ impl Layout<'_> {
     /// the lines that one side of a cell's border draws together, which the joints of the
     /// lines read ([`joints`]).
     fn push_line(&mut self, (border, number): (Border, usize), line: Rect) {
+        self.push_marked_line((border, number), line, false);
+    }
+
+    /// Adds one filled rectangle of a border once, as [`Self::push_line`] does, marked as a
+    /// line that closes a table or its part on a page where `closing` says so.
+    fn push_marked_line(&mut self, (border, number): (Border, usize), line: Rect, closing: bool) {
         let line = Item::Rect(line);
         if !self.items.holds_line(&line) {
             let dash = decisions::table_dash(&self.context.quirks, border.dash);
             let side = Some((number, border));
-            self.items.push_line(line, LineMark { dash, side });
+            self.items.push_line(
+                line,
+                LineMark {
+                    dash,
+                    side,
+                    closing,
+                },
+            );
         }
     }
 }
@@ -1186,14 +1222,25 @@ fn whole_parts(start: Length, parts: &[Length]) -> Vec<LinePart> {
         .collect()
 }
 
-/// A drawn line: its edges, its color, the dashes that it is to be drawn with, and the number
-/// and border of the side of a cell's border whose lines it is among, if any.
+/// A drawn line: its edges, its color, the dashes that it is to be drawn with, the number and
+/// border of the side of a cell's border whose lines it is among, if any, and whether it closes
+/// a table or its part on a page ([`LineMark`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DrawnLine {
     edges: Edges<Length>,
     color: Rgb,
     dash: Option<DashStyle>,
     side: Option<(usize, Border)>,
+    closing: bool,
+}
+
+/// A cut of a dashed line across where it passes from one cell to the next ([`cell_cuts`]): the
+/// room that [`cut`] cuts the line at, and the square drawn for it, at whose end the piece after
+/// the pass starts ([`started`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CellCut {
+    room: Junction,
+    square: Junction,
 }
 
 /// A junction square: its edges, its color, how many times it is drawn, and the numbers of the
@@ -1237,12 +1284,17 @@ fn drawn_lines<'i>(
     items
         .map(|(at, item)| match item {
             Item::Rect(r) => {
-                let LineMark { dash, side } = mark(at);
+                let LineMark {
+                    dash,
+                    side,
+                    closing,
+                } = mark(at);
                 Some(DrawnLine {
                     edges: Edges::placed(r.x, r.y, r.width, r.height)?,
                     color: r.color,
                     dash,
                     side,
+                    closing,
                 })
             }
             _ => None,
@@ -1259,7 +1311,8 @@ fn joined(mut lines: Vec<DrawnLine>) -> Vec<DrawnLine> {
         let b = line.edges;
         match out.last_mut() {
             Some(last)
-                if (last.color, last.dash) == (line.color, line.dash)
+                if (last.color, last.dash, last.closing)
+                    == (line.color, line.dash, line.closing)
                     && (last.edges.top, last.edges.bottom) == (b.top, b.bottom)
                     && b.left <= last.edges.right =>
             {
@@ -1345,10 +1398,16 @@ fn lift(
 /// The cuts of the dashed lines across `horizontal`, as the cells of a row draw them, where one
 /// cell's line passes on into the next cell's with no line of `vertical` down between them:
 /// for each such pass, a room that starts at the next cell's line and is as long as the line is
-/// wide, drawn no times, which [`cut`] cuts the lines at. A pass is also where the next cell's
-/// line starts after the line before it ends, by less than the line is wide, as the rounded
-/// ends of two cells' lines can leave.
-fn cell_cuts(horizontal: &[DrawnLine], vertical: &[DrawnLine]) -> Vec<Junction> {
+/// wide, which [`cut`] cuts the lines at, and the square drawn once for it in the line's color:
+/// the room itself, or on a line that closes a table or its part on a page, the room `lead`
+/// further left where the target draws it so. A pass is also where the next cell's line starts
+/// after the line before it ends, by less than the line is wide, as the rounded ends of two
+/// cells' lines can leave.
+fn cell_cuts(
+    horizontal: &[DrawnLine],
+    vertical: &[DrawnLine],
+    lead: Option<Length>,
+) -> Vec<CellCut> {
     let mut lines: Vec<DrawnLine> = horizontal
         .iter()
         .copied()
@@ -1379,14 +1438,49 @@ fn cell_cuts(horizontal: &[DrawnLine], vertical: &[DrawnLine]) -> Vec<Junction> 
                     && v.top < room.bottom
                     && v.bottom > room.top
             });
-            (continues && !crossed).then_some(Junction {
+            let room = Junction {
                 edges: room,
                 color: after.color,
-                count: 0,
+                count: 1,
                 sides: (None, None),
-            })
+            };
+            let shift = lead.filter(|_| after.closing).unwrap_or(Length::ZERO);
+            let square = Junction {
+                edges: Edges {
+                    left: room.edges.left - shift,
+                    right: room.edges.right - shift,
+                    ..room.edges
+                },
+                ..room
+            };
+            (continues && !crossed).then_some(CellCut { room, square })
         })
         .collect()
+}
+
+/// Where the piece `piece` of `line`, which runs in `direction`, starts. A piece of a dashed line
+/// across that starts after the room of a cut at a pass `cuts` starts at the end of the cut's
+/// square, and one that starts at the own end of a line that closes a table or its part on a
+/// page starts `lead` further left, where the target starts it so. Every other piece starts
+/// where it is cut.
+fn started(
+    piece: Edges<Length>,
+    (line, direction): (&DrawnLine, Direction),
+    (cuts, lead): (&[CellCut], Option<Length>),
+) -> Edges<Length> {
+    if line.dash.is_none() || direction != Direction::Across {
+        return piece;
+    }
+    let after_cut = cuts.iter().find(|cell_cut| {
+        let room = cell_cut.room.edges;
+        (room.right, room.top, room.bottom) == (piece.left, piece.top, piece.bottom)
+    });
+    let left = match (after_cut, lead) {
+        (Some(cell_cut), _) => cell_cut.square.edges.right,
+        (None, Some(lead)) if line.closing && piece.left == line.edges.left => piece.left - lead,
+        (None, _) => piece.left,
+    };
+    Edges { left, ..piece }
 }
 
 /// The squares where horizontal and vertical lines meet, each with the number of times Word

@@ -233,6 +233,93 @@ fn keeps_the_width_of_a_no_break_space_that_starts_a_text_object() {
 }
 
 #[test]
+fn keeps_own_no_break_space_width_at_run_start_under_east_asian_defaults() {
+    use crate::body::Body;
+    use crate::layout::testing::{base_context, parse, sections_of};
+    use crate::layout::{Layout, Stories};
+    use crate::ns::W;
+    use crate::quirks::FixedSpaceWidths;
+    use crate::reader::PartReader;
+    use crate::styles::{FontTable, Settings, Styles, Theme};
+    use crate::text::{Shaper, ShaperSettings};
+    use f_office_fonts::{FamilyName, FontId};
+
+    /// A font whose plain space (400) and no-break space (700) have distinct advances.
+    struct WideNbsp;
+    impl crate::Fonts for WideNbsp {
+        fn face(&self, _: &FamilyName, _: bool, _: bool) -> Option<crate::ChosenFace> {
+            Some(crate::ChosenFace {
+                font: FontId::from_index(0),
+                metrics: crate::FaceMetrics {
+                    units_per_em: 1000,
+                    hhea_ascender: 800,
+                    hhea_descender: -200,
+                    ..crate::FaceMetrics::default()
+                },
+                stands_in: false,
+                synthetic_bold: false,
+                synthetic_italic: false,
+            })
+        }
+        fn glyph(&self, _: FontId, ch: char) -> Option<u32> {
+            Some(ch as u32)
+        }
+        fn advance(&self, _: FontId, glyph: u32) -> Option<u16> {
+            Some(match char::from_u32(glyph) {
+                Some(' ') => 400,
+                Some('\u{00A0}') => 700,
+                _ => 500,
+            })
+        }
+    }
+
+    let gap = |runs: &str, styles_xml: &str| {
+        let bdoc = parse(&format!(
+            r#"<w:body xmlns:w="{W}"><w:p>{runs}</w:p></w:body>"#
+        ));
+        let body = Body::read(
+            &mut PartReader::new(&bdoc),
+            bdoc.root().unwrap(),
+            (
+                crate::reader::settings::ReaderSettings::base(),
+                crate::mode::ModeRules::default(),
+            ),
+        );
+        let sdoc = parse(&format!(
+            r#"<w:styles xmlns:w="{W}">{styles_xml}</w:styles>"#
+        ));
+        let styles = Styles::read(&mut PartReader::new(&sdoc), sdoc.root().unwrap());
+        let settings = Settings::default();
+        let profile = crate::profile::Profile::base().with_variant(FixedSpaceWidths::DashWidths);
+        let quirks = profile.quirks();
+        let mut context = base_context(&styles, &settings);
+        context.quirks = quirks;
+        let stories = context.for_stories();
+        let shaper = ShaperSettings::of(&settings, &quirks, context.device.dot_size());
+        let sections = sections_of(&body, &Stories::default());
+        let pass = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&WideNbsp, &Theme::default(), &FontTable::default(), &shaper),
+        )
+        .run_with_wraps(&body);
+        find(&pass.list, 'b').1 - find(&pass.list, 'a').1
+    };
+
+    let ea_defaults = run_defaults(r#"<w:rFonts w:eastAsiaTheme="minorEastAsia"/>"#);
+    let latin_defaults = run_defaults(r#"<w:rFonts w:eastAsia="Fake Sans"/>"#);
+    let mid_run = r#"<w:r><w:t xml:space="preserve">a&#xA0;b</w:t></w:r>"#;
+    let new_run = r#"<w:r><w:t>a</w:t></w:r><w:r w:rsidR="00100001"><w:t xml:space="preserve">&#xA0;b</w:t></w:r>"#;
+
+    // Without East Asian run defaults, both mid-run and run-start U+00A0 use U+0020 width.
+    assert_eq!(gap(new_run, &latin_defaults), gap(mid_run, &latin_defaults));
+    // With East Asian run defaults, mid-run U+00A0 uses U+0020 width while run-start U+00A0
+    // keeps its own wider glyph advance.
+    assert_eq!(gap(mid_run, &ea_defaults), gap(mid_run, &latin_defaults));
+    assert!(gap(new_run, &ea_defaults) > gap(mid_run, &ea_defaults));
+}
+
+#[test]
 fn puts_a_multiple_of_single_spacing_in_that_many_steps_of_a_line_grid() {
     // Double spacing on a grid of 18 pt fills two steps, 36 pt, where the fake font's single
     // line of 10 pt needs one. The single line lies in its middle: 13 pt below the top, and

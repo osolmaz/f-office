@@ -179,9 +179,9 @@ fn refuses_images_that_exist_and_pages_past_both_files() {
         "{}",
         again.stderr
     );
-    has(&again.stderr, "pass --force");
-    let forced: Vec<&str> = args.iter().copied().chain(["--force"]).collect();
-    assert_eq!(foffice(&forced).code, PAGES_DIFFER);
+    has(&again.stderr, "pass --overwrite");
+    let overwritten: Vec<&str> = args.iter().copied().chain(["--overwrite"]).collect();
+    assert_eq!(foffice(&overwritten).code, PAGES_DIFFER);
     let past = foffice(&["diff", text(&old), text(&new), "--pages", "4"]);
     assert_eq!(
         past.code,

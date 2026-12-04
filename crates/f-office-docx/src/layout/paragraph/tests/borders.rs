@@ -799,3 +799,115 @@ fn pre_mode_15_shaded_and_bordered_paragraphs_omit_512_char_piece_splits() {
         1
     );
 }
+
+#[test]
+fn character_border_expands_non_blank_line_ascent_and_descent() {
+    let ys = |body: &str| {
+        let list = lay_out(body, NORMAL, Some(15));
+        (at(&list, 'A').1, at(&list, 'B').1, at(&list, 'C').1)
+    };
+    let single_plain = ys(&format!("{}{}{}", p("A"), p("B"), p("C")));
+    // At 300 dpi (25 dots per 6 pt), a 6 pt character border (`sz=48`) adds 25 dots above and
+    // 25 dots below under single spacing, shifting B by +25 and C by +50.
+    let single_bordered = ys(&format!(
+        r#"{}<w:p><w:r><w:rPr><w:bdr w:val="single" w:sz="48" w:space="0"/></w:rPr><w:t>B</w:t></w:r></w:p>{}"#,
+        p("A"),
+        p("C"),
+    ));
+    assert_eq!(single_bordered.0, single_plain.0);
+    assert_eq!(single_bordered.1 - single_plain.1, 25);
+    assert_eq!(single_bordered.2 - single_plain.2, 50);
+    // Under 1.5x spacing (`line=360`), B stays shifted by +25 dots while C shifts by +75 dots.
+    let sp = r#"<w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr>"#;
+    let mult_plain = ys(&format!(
+        r"<w:p>{sp}<w:r><w:t>A</w:t></w:r></w:p><w:p>{sp}<w:r><w:t>B</w:t></w:r></w:p><w:p>{sp}<w:r><w:t>C</w:t></w:r></w:p>"
+    ));
+    let mult_bordered = ys(&format!(
+        r#"<w:p>{sp}<w:r><w:t>A</w:t></w:r></w:p><w:p>{sp}<w:r><w:rPr><w:bdr w:val="single" w:sz="48" w:space="0"/></w:rPr><w:t>B</w:t></w:r></w:p><w:p>{sp}<w:r><w:t>C</w:t></w:r></w:p>"#
+    ));
+    assert_eq!(mult_bordered.1 - mult_plain.1, 25);
+    assert_eq!(mult_bordered.2 - mult_plain.2, 75);
+    // An empty paragraph carrying pPr/rPr/bdr adds zero room.
+    let empty_plain = lay_out(&format!("{}<w:p/>{}", p("A"), p("C")), NORMAL, Some(15));
+    let empty_bdr = lay_out(
+        &format!(
+            r#"{}<w:p><w:pPr><w:rPr><w:bdr w:val="single" w:sz="48" w:space="0"/></w:rPr></w:pPr></w:p>{}"#,
+            p("A"),
+            p("C"),
+        ),
+        NORMAL,
+        Some(15),
+    );
+    assert_eq!(at(&empty_bdr, 'C').1, at(&empty_plain, 'C').1);
+    // Whitespace glyphs (including U+00A0 non-breaking space) add zero character border room.
+    let nbsp_bdr = ys(&format!(
+        r#"{}<w:p><w:r><w:t>B</w:t></w:r><w:r><w:rPr><w:bdr w:val="single" w:sz="48" w:space="0"/></w:rPr><w:t>&#160;</w:t></w:r></w:p>{}"#,
+        p("A"),
+        p("C"),
+    ));
+    assert_eq!(nbsp_bdr, single_plain);
+}
+
+#[test]
+fn underline_words_splits_text_objects_at_spaces() {
+    use crate::grid::ObjectStart;
+    use crate::quirks::UnderlineForms;
+
+    let run = |u_val: &str| {
+        format!(
+            r#"<w:p><w:r><w:rPr><w:u w:val="{u_val}"/><w:sz w:val="28"/></w:rPr><w:t xml:space="preserve">alpha beta  gamma</w:t></w:r></w:p>"#
+        )
+    };
+    let count = |u_val: &str, mode: Option<u32>| {
+        let (device, quirks) =
+            crate::layout::testing::target_at(600, |p| p.with_variant(UnderlineForms::ByKind));
+        let shaper =
+            crate::text::ShaperSettings::base_with(|p| p.with_variant(UnderlineForms::ByKind));
+        let fonts = (&crate::layout::testing::Fake as &dyn crate::Fonts, shaper);
+        let pass = crate::layout::testing::pass_on(
+            &run(u_val),
+            (NORMAL, mode),
+            None,
+            Numbering::default(),
+            (device, quirks, crate::EarlierPass::default()),
+            &fonts,
+        );
+        pass.lines
+            .iter()
+            .flat_map(|line| &line.drawn)
+            .filter(|glyph| glyph.object_start == Some(ObjectStart::Alone))
+            .count()
+    };
+    for mode in [Some(14), Some(15)] {
+        assert_eq!(count("words", mode), 2);
+        for other in ["single", "double", "none"] {
+            assert_eq!(count(other, mode), 0);
+        }
+    }
+}
+
+#[test]
+fn paragraph_border_shadow_doubles_vertical_room() {
+    let ys = |shadow: &str| {
+        let body = format!(
+            concat!(
+                r#"<w:p><w:r><w:t>A</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pBdr>"#,
+                r#"<w:top w:val="single" w:sz="24" w:space="1"{shadow}/>"#,
+                r#"<w:bottom w:val="single" w:sz="24" w:space="1"{shadow}/>"#,
+                r#"</w:pBdr></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>C</w:t></w:r></w:p>"#,
+            ),
+            shadow = shadow,
+        );
+        let list = lay_out(&body, NORMAL, Some(15));
+        (at(&list, 'A').1, at(&list, 'B').1, at(&list, 'C').1)
+    };
+    let plain = ys("");
+    let shadowed = ys(r#" w:shadow="1""#);
+    // At 300 dpi (0.24 pt per dot), a 3 pt border (`sz=24`) with `w:shadow="1"` adds 3 pt
+    // (12.5 -> 12/13 dots) above B and 3 pt below B (25 dots = 6 pt total at C).
+    assert_eq!(shadowed.0, plain.0);
+    assert!(shadowed.1 > plain.1 + 11 && shadowed.1 <= plain.1 + 13);
+    assert_eq!(shadowed.2 - plain.2, 25);
+}

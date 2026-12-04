@@ -6,9 +6,16 @@ use f_office_docx::testing::{self, WordParts as _};
 
 use super::{AGENT_VARIABLES, Environment, ErrorKind, run};
 
+mod check;
 mod diff;
 mod edit;
+#[cfg(feature = "mcp")]
+mod isomorphism;
+#[cfg(feature = "mcp")]
+mod mcp;
+mod new;
 mod skill;
+mod snapshots;
 
 /// The folder of the test fonts, which holds Carlito: the build's `F_OFFICE_UNIT_TEST_FONTS`.
 const TEST_FONTS: &str = env!(
@@ -40,6 +47,18 @@ fn two_pages() -> String {
 /// Writes a DOCX file of the body `body` into `folder` as `name` and returns its path.
 fn write_docx(folder: &Path, name: &str, body: &str) -> PathBuf {
     let bytes = testing::docx(body).plain_styles().zip().unwrap();
+    let path = folder.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// Writes a DOCX file of the body `body` into `folder` as `name`, with a content types part, so
+/// that its package has no fault that `foffice check` finds, and returns its path.
+fn write_checked_docx(folder: &Path, name: &str, body: &str) -> PathBuf {
+    let bytes = (testing::docx(body).plain_styles())
+        .part(testing::CONTENT_TYPES_PART, testing::CONTENT_TYPES)
+        .zip()
+        .unwrap();
     let path = folder.join(name);
     std::fs::write(&path, bytes).unwrap();
     path
@@ -94,12 +113,12 @@ fn read_two_pages(format: &str) -> Ran {
 fn reads_the_blocks_as_tab_separated_values_with_pages_from_1() {
     let agent = read_two_pages("agent");
     let expected = [
-        "address\tkind\tpages\tstyle\ttext",
-        "p1\tparagraph\t1\tHeading1\tTitle",
-        "p2\tparagraph\t1\t\tFees\\ta\\\\b",
-        "p3\tparagraph\t2\t\tSecond page",
-        "t1\ttable\t2\t\t1 rows",
-        "t1/r1/c1/p1\tparagraph\t2\t\tIn a cell",
+        "address\tpath\tkind\tpages\tstyle\ttext",
+        "p1\tw:document/w:body/w:p[1]\tparagraph\t1\tHeading1\tTitle",
+        "p2\tw:document/w:body/w:p[2]\tparagraph\t1\t\tFees\\ta\\\\b",
+        "p3\tw:document/w:body/w:p[3]\tparagraph\t2\t\tSecond page",
+        "t1\tw:document/w:body/w:tbl\ttable\t2\t\t1 rows",
+        "t1/r1/c1/p1\tw:document/w:body/w:tbl/w:tr/w:tc/w:p\tparagraph\t2\t\tIn a cell",
     ];
     assert_eq!(agent.stdout.lines().collect::<Vec<_>>(), expected);
     has(&agent.stderr, "next: foffice convert ");
@@ -155,6 +174,54 @@ fn reads_the_blocks_as_one_json_value() {
 }
 
 #[test]
+fn gives_the_path_of_each_block_that_read_with_part_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cell = paragraph("", "In a cell");
+    let table = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>"#
+    );
+    let (first, control, last) = (
+        paragraph("", "First"),
+        paragraph("", "In a content control"),
+        paragraph("", "Last"),
+    );
+    let body = format!("{first}{table}<w:sdt><w:sdtContent>{control}</w:sdtContent></w:sdt>{last}");
+    let file = write_docx(dir.path(), "doc.docx", &body);
+    let ran = foffice(&["read", text(&file), "--format", "json"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    let paths: Vec<&str> = (value["blocks"].as_array().unwrap().iter())
+        .map(|block| block["path"].as_str().unwrap())
+        .collect();
+    let elements = [
+        ("w:document/w:body/w:p[1]", &first),
+        ("w:document/w:body/w:tbl", &table),
+        ("w:document/w:body/w:tbl/w:tr/w:tc/w:p", &cell),
+        ("w:document/w:body/w:sdt/w:sdtContent/w:p", &control),
+        ("w:document/w:body/w:p[2]", &last),
+    ];
+    assert_eq!(paths, elements.map(|(path, _)| path));
+    let read = |path: &str, format: &str| {
+        let part = [
+            "--part",
+            "word/document.xml",
+            "--at",
+            path,
+            "--format",
+            format,
+        ];
+        let ran = foffice(&[&["read", text(&file)][..], &part].concat());
+        assert_eq!(ran.code, 0, "{path}: {}", ran.stderr);
+        ran.stdout
+    };
+    for (path, xml) in elements {
+        assert_eq!(read(path, "human"), format!("{xml}\n"), "{path}");
+        // The names of the quiet form are the nodes' own paths: the same path again.
+        assert_eq!(read(path, "quiet"), format!("{path}\n"));
+    }
+}
+
+#[test]
 fn reads_the_blocks_at_an_address_and_names_the_fix_of_one_that_is_not_there() {
     let dir = tempfile::tempdir().unwrap();
     let file = write_docx(dir.path(), "doc.docx", &two_pages());
@@ -176,7 +243,7 @@ fn reads_the_blocks_at_an_address_and_names_the_fix_of_one_that_is_not_there() {
 }
 
 #[test]
-fn writes_a_pdf_file_once_and_again_only_with_force() {
+fn writes_a_pdf_file_once_and_again_only_with_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let file = write_docx(dir.path(), "doc.docx", &two_pages());
     let outdir = dir.path().join("out");
@@ -198,12 +265,12 @@ fn writes_a_pdf_file_once_and_again_only_with_force() {
 
     let again = foffice(&args);
     assert_eq!(again.code, ErrorKind::OutputExists.code());
-    has(&again.stderr, "pass --force");
+    has(&again.stderr, "pass --overwrite");
 
-    let mut forced = args.to_vec();
-    forced.push("--force");
-    let forced = foffice(&forced);
-    assert_eq!(forced.code, 0, "{}", forced.stderr);
+    let mut overwritten = args.to_vec();
+    overwritten.push("--overwrite");
+    let overwritten = foffice(&overwritten);
+    assert_eq!(overwritten.code, 0, "{}", overwritten.stderr);
     // The same file gives the same bytes.
     assert_eq!(std::fs::read(&pdf).unwrap(), bytes);
 }
@@ -243,7 +310,7 @@ fn writes_the_page_images_of_the_pages_asked_for() {
         "24",
         "--outdir",
         text(&outdir),
-        "--force",
+        "--overwrite",
         "--format",
         "json",
     ]);
@@ -470,7 +537,7 @@ fn chooses_agent_output_when_an_agent_runs_it() {
     );
     assert_eq!(
         ran.stdout.lines().next(),
-        Some("address\tkind\tpages\tstyle\ttext")
+        Some("address\tpath\tkind\tpages\tstyle\ttext")
     );
     // --format chooses another.
     let human = run_with(
@@ -512,7 +579,7 @@ fn names_each_agent_variable_in_the_help() {
 
 #[test]
 fn ends_the_help_of_each_command_with_examples() {
-    for command in ["convert", "read", "edit", "diff", "skill"] {
+    for command in ["convert", "read", "edit", "check", "diff", "skill"] {
         let sub = run_with(&Environment::empty(), &[command, "--help"]);
         assert_eq!(sub.code, 0);
         has(&sub.stdout, "Examples:\n  foffice ");
@@ -816,7 +883,13 @@ fn finds_the_users_font_folders_before_the_systems() {
 
 #[test]
 fn escapes_text_and_quotes_shell_words() {
-    use super::output::{escaped, pages_text, shell_word};
+    use super::args::PageRange;
+    use super::output::{escaped, shell_word};
+    let pages_text = |indices: Option<&std::ops::RangeInclusive<usize>>| {
+        indices
+            .and_then(PageRange::of_indices)
+            .map_or_else(String::new, |pages| pages.to_string())
+    };
     assert_eq!(escaped("a\tb\nc\rd\\e"), "a\\tb\\nc\\rd\\\\e");
     assert_eq!(escaped("plain"), "plain");
     assert_eq!(shell_word(Path::new("dir/a-1.docx")), "dir/a-1.docx");

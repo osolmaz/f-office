@@ -748,14 +748,22 @@ impl<'a> Painter<'a> {
         self.context.reset_paint_transform();
     }
 
-    /// Fills a rectangle inside the rectangle clips that hold it. A rectangle that
-    /// [`paint::fill_shows`] does not pass paints nothing, as in a PDF that the writer makes.
+    /// Fills a rectangle inside the rectangle clips that hold it, unless their overlap [`holds`]
+    /// it. A rectangle that [`paint::fill_shows`] does not pass paints nothing, as in a PDF that
+    /// the writer makes.
     fn fill_rect(&mut self, rect: &Rect) {
         if !paint::fill_shows(rect.width, rect.height) {
             return;
         }
         let area = self.pixel_rect(rect.x, rect.y, rect.width, rect.height);
-        let area = self.rect_clip().map_or(area, |clip| area.intersect(clip));
+        let room = self.pixels(CLIP_ROOM);
+        let area = self.rect_clip().map_or(area, |clip| {
+            if holds(clip, area, room) {
+                area
+            } else {
+                area.intersect(clip)
+            }
+        });
         if area.is_zero_area() {
             return;
         }

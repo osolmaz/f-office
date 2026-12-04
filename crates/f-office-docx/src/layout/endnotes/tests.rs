@@ -155,3 +155,302 @@ fn keeps_separator_space_before_on_next_page_in_mode_14_and_drops_it_in_mode_15(
     assert_eq!(x14.0, 1);
     assert_eq!(x14.2 - x15.2, dots(360));
 }
+
+fn continuation_notice_list(note_lines: usize, list_notice: bool) -> DisplayList {
+    let body = r#"<w:p><w:r><w:t>a</w:t></w:r><w:r><w:endnoteReference w:id="2"/></w:r></w:p>"#;
+    let sep = r#"<w:endnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:endnote>"#;
+    let csep = r#"<w:endnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:endnote>"#;
+    let notice = r#"<w:endnote w:type="continuationNotice" w:id="1"><w:p><w:pPr><w:spacing w:before="200" w:after="200" w:line="200" w:lineRule="exact"/></w:pPr><w:r><w:t>C</w:t></w:r></w:p></w:endnote>"#;
+    let note = format!(
+        r#"<w:endnote w:id="2">{}</w:endnote>"#,
+        p("e").repeat(note_lines)
+    );
+    let notes = format!("{sep}{csep}{notice}{note}");
+    let listed = if list_notice {
+        r#"<w:endnotePr><w:endnote w:id="-1"/><w:endnote w:id="0"/><w:endnote w:id="1"/></w:endnotePr>"#
+    } else {
+        r#"<w:endnotePr><w:endnote w:id="-1"/><w:endnote w:id="0"/></w:endnotePr>"#
+    };
+    let bytes = docx(body)
+        .plain_styles()
+        .word_part("t0", "endnotes", "endnotes.xml", "endnotes", &notes)
+        .word_part("t1", "settings", "settings.xml", "settings", listed)
+        .zip()
+        .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    crate::layout_with_fonts(
+        &package,
+        (&Fake, &crate::ArtPictures::new()),
+        &crate::Options::base(),
+    )
+    .unwrap()
+    .value
+    .list
+}
+
+#[test]
+fn reserves_and_draws_listed_endnote_continuation_notice_on_continuing_pages() {
+    // 64 lines fit on page 1 (1 body + 1 separator + 62 endnote lines). When 70 endnote lines
+    // overflow page 1 and settings.xml lists the continuationNotice (before=200 + line=200 =
+    // 400 twips = 2 lines, trailing after=200 excluded), page 1 keeps 60 endnote lines and draws
+    // 'C' on page 1 below them (not on page 2).
+    let listed = continuation_notice_list(70, true);
+    let on_p1 = find_all(&listed, 'e').iter().filter(|g| g.0 == 0).count();
+    let notices = find_all(&listed, 'C');
+    assert_eq!((on_p1, notices.len(), notices[0].0), (60, 1, 0));
+}
+
+#[test]
+fn omits_unlisted_or_final_page_endnote_continuation_notice() {
+    // Without settings.xml listing w:id="1", the notice is ignored and page 1 keeps all 62 lines.
+    let unlisted = continuation_notice_list(70, false);
+    let unlisted_p1 = find_all(&unlisted, 'e').iter().filter(|g| g.0 == 0).count();
+    assert_eq!((unlisted_p1, find_all(&unlisted, 'C').len()), (62, 0));
+
+    // When all 62 endnote lines fit on page 1 without the notice, the final page omits the notice
+    // and keeps all 62 lines on page 1.
+    let fits = continuation_notice_list(62, true);
+    assert_eq!(
+        (
+            fits.pages().len(),
+            find_all(&fits, 'e').len(),
+            find_all(&fits, 'C').len()
+        ),
+        (1, 62, 0)
+    );
+}
+
+/// Lays out `lines` body paragraphs, the first of which references endnote 1, with a separator
+/// and a continuation separator of one exact line of 240 twips each and endnote 1 of one exact
+/// line of 240 twips, in mode 15, with the quirk `EndnoteSeparatorKeep` at `variant`. Gives
+/// the widths of the rules on the first two pages, in dots.
+fn separator_rules(lines: usize, variant: &str) -> (Vec<i64>, Vec<i64>) {
+    let exact =
+        r#"<w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr>"#;
+    let notes = format!(
+        concat!(
+            r#"<w:endnote w:type="separator" w:id="-1"><w:p>{exact}<w:r><w:separator/></w:r></w:p></w:endnote>"#,
+            r#"<w:endnote w:type="continuationSeparator" w:id="0"><w:p>{exact}<w:r><w:continuationSeparator/></w:r></w:p></w:endnote>"#,
+            r#"<w:endnote w:id="1"><w:p>{exact}<w:r><w:t>x</w:t></w:r></w:p></w:endnote>"#,
+        ),
+        exact = exact,
+    );
+    let first = r#"<w:p><w:r><w:t>a</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p>"#;
+    let body = format!("{first}{}", p("b").repeat(lines - 1));
+    let settings = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>"#;
+    let bytes = docx(&body)
+        .plain_styles()
+        .word_part("t0", "endnotes", "endnotes.xml", "endnotes", &notes)
+        .word_part("t1", "settings", "settings.xml", "settings", settings)
+        .zip()
+        .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let options = crate::Options {
+        overrides: crate::profile::Overrides::default().with_quirk("EndnoteSeparatorKeep", variant),
+        ..crate::Options::base()
+    };
+    let list = crate::layout_with_fonts(&package, (&Fake, &crate::ArtPictures::new()), &options)
+        .unwrap()
+        .value
+        .list;
+    let widths = |page: usize| -> Vec<i64> {
+        if page < list.pages().len() {
+            rects(&list, page).iter().map(|r| r.2).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    (widths(0), widths(1))
+}
+
+#[test]
+fn moves_the_separator_with_the_first_endnote_on_a_target_that_keeps_them_together() {
+    // 63 body lines of 200 twips leave 360 twips: the separator of 240 twips fits and the
+    // endnote's line of 240 twips below it does not. A rule of 2 inches is 600 dots.
+    let short = vec![600];
+    let (first, second) = separator_rules(63, "Alone");
+    assert_eq!(first, short);
+    assert_eq!(second.len(), 1);
+    assert!(second[0] > 600, "{second:?}");
+    // The separator goes to the next page with the endnote, under its own short rule.
+    assert_eq!(
+        separator_rules(63, "WithFirstLines"),
+        (Vec::new(), short.clone())
+    );
+    // 62 lines leave 560 twips, room for the separator and the line, and both targets keep
+    // the separator on the first page.
+    for variant in ["Alone", "WithFirstLines"] {
+        assert_eq!(separator_rules(62, variant), (short.clone(), Vec::new()));
+    }
+}
+
+/// Lays out a two-paragraph body with `Auto(360)` (1.5x) line spacing where paragraph 1 carries
+/// `first_runs` (`10 pt` paragraph mark, `Fake` single line = 200 twips at `10 pt`, 400 twips at
+/// `20 pt`) and paragraph 2 holds a single `10 pt` marker `'z'`, and returns the vertical gap from
+/// paragraph 1's top margin to `'z'`'s baseline in 300-dpi dots.
+fn multiple_spaced_note_ref_gap(mode: Option<u32>, first_runs: &str, footnote: bool) -> i64 {
+    let body = format!(
+        concat!(
+            r#"<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr>{runs}</w:p>"#,
+            r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>z</w:t></w:r></w:p>"#,
+        ),
+        runs = first_runs,
+    );
+    let mut builder = docx(&body).plain_styles();
+    builder = if footnote {
+        builder.word_part(
+            "t0",
+            "footnotes",
+            "footnotes.xml",
+            "footnotes",
+            r#"<w:footnote w:id="1"><w:p><w:r><w:t>n</w:t></w:r></w:p></w:footnote>"#,
+        )
+    } else {
+        builder.word_part(
+            "t0",
+            "endnotes",
+            "endnotes.xml",
+            "endnotes",
+            r#"<w:endnote w:id="1"><w:p><w:r><w:t>n</w:t></w:r></w:p></w:endnote>"#,
+        )
+    };
+    if let Some(mode) = mode {
+        let settings = format!(
+            r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>"#
+        );
+        builder = builder.word_part("t1", "settings", "settings.xml", "settings", &settings);
+    }
+    let bytes = builder.zip().unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout_with_fonts(
+        &package,
+        (&Fake, &crate::ArtPictures::new()),
+        &crate::Options::base(),
+    )
+    .unwrap()
+    .value
+    .list;
+    find_all(&list, 'z')[0].2
+}
+
+#[test]
+fn adds_tall_note_reference_height_unscaled_before_mode_15() {
+    // At 10 pt Fake has ascent 160 / descent 40 twips (single = 200 twips); at 20 pt it has
+    // ascent 320 / descent 80 twips (single = 400 twips). Under 1.5x (Auto 360):
+    // - Scaled (mode 15): p1 height = 1.5 * 400 = 600 twips.
+    // - Unscaled note ref (modes < 15): 1.5 * 200 + rise (160) + drop (40) = 500 twips.
+    let endnote_with_text = concat!(
+        r#"<w:r><w:t>a</w:t></w:r>"#,
+        r#"<w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:endnoteReference w:id="1"/></w:r>"#,
+    );
+    let footnote_with_text = concat!(
+        r#"<w:r><w:t>a</w:t></w:r>"#,
+        r#"<w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:footnoteReference w:id="1"/></w:r>"#,
+    );
+    let endnote_alone =
+        r#"<w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:endnoteReference w:id="1"/></w:r>"#;
+
+    for (runs, footnote) in [
+        (endnote_with_text, false),
+        (footnote_with_text, true),
+        (endnote_alone, false),
+    ] {
+        assert_eq!(
+            multiple_spaced_note_ref_gap(Some(15), runs, footnote),
+            base(1440 + 600)
+        );
+        assert_eq!(
+            multiple_spaced_note_ref_gap(Some(14), runs, footnote),
+            base(1440 + 500)
+        );
+        assert_eq!(
+            multiple_spaced_note_ref_gap(None, runs, footnote),
+            base(1440 + 500)
+        );
+    }
+}
+
+/// Lays out a multi-column final section with 6 single-line paragraphs (`a`..`f`) and the given
+/// endnote paragraphs under `mode`, returning `(x, y)` in 300-dpi dots for each requested marker.
+fn multi_column_endnotes(
+    mode: u32,
+    cols: u32,
+    endnote_paras: &[&str],
+    markers: &[char],
+) -> Vec<(i64, i64)> {
+    use std::fmt::Write as _;
+
+    let mut body = String::from(
+        r#"<w:p><w:r><w:t>a</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p>"#,
+    );
+    for ch in ['b', 'c', 'd', 'e', 'f'] {
+        let _ = write!(body, "<w:p><w:r><w:t>{ch}</w:t></w:r></w:p>");
+    }
+    let _ = write!(
+        body,
+        r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="{cols}" w:space="720"/></w:sectPr>"#
+    );
+    let mut notes = String::from(
+        r#"<w:endnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:endnote><w:endnote w:id="1">"#,
+    );
+    for para in endnote_paras {
+        let _ = write!(notes, "<w:p><w:r><w:t>{para}</w:t></w:r></w:p>");
+    }
+    notes.push_str("</w:endnote>");
+    let settings = format!(
+        r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>"#
+    );
+    let bytes = docx(&body)
+        .plain_styles()
+        .word_part("t0", "endnotes", "endnotes.xml", "endnotes", &notes)
+        .word_part("t1", "settings", "settings.xml", "settings", &settings)
+        .zip()
+        .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout_with_fonts(
+        &package,
+        (&Fake, &crate::ArtPictures::new()),
+        &crate::Options::base(),
+    )
+    .unwrap()
+    .value
+    .list;
+    markers
+        .iter()
+        .map(|&ch| {
+            let hit = find_all(&list, ch)[0];
+            (hit.1, hit.2)
+        })
+        .collect()
+}
+
+#[test]
+fn balances_multi_column_body_and_endnotes_in_mode_15_only() {
+    // Mode 15 balances 6 body lines 3+3 (`a..c` in col 1, `d..f` in col 2), places the separator
+    // in col 1 below them, and balances the 4 endnote paragraphs 2+2 (`p,q` in col 1, `r,s` in
+    // col 2) level below the separator.
+    let m15 = multi_column_endnotes(15, 2, &["p", "q", "r", "s"], &['a', 'd', 'p', 'r']);
+    assert_eq!(
+        (m15[0].1, m15[2].0, m15[3].0, m15[2].1),
+        (m15[1].1, m15[0].0, m15[1].0, m15[3].1)
+    );
+    assert!(m15[1].0 > m15[0].0 && m15[2].1 > m15[0].1);
+
+    // Mode 14 leaves both body and endnotes unbalanced in col 1.
+    let m14 = multi_column_endnotes(14, 2, &["p", "q", "r", "s"], &['a', 'd', 'p', 'r']);
+    assert_eq!(
+        (m14[1].0, m14[2].0, m14[3].0),
+        (m14[0].0, m14[0].0, m14[0].0)
+    );
+    assert!(m14[3].1 > m14[2].1);
+}
+
+#[test]
+fn three_column_two_line_endnote_stays_in_first_column() {
+    // Three columns with a single 2-line widow-controlled endnote paragraph must not skip col 1
+    // when the initial mean height is smaller than one line.
+    let long = format!("{} y", "x".repeat(26));
+    let pts = multi_column_endnotes(15, 3, &[&long], &['a', 'x', 'y']);
+    assert_eq!((pts[1].0, pts[2].0), (pts[0].0, pts[0].0));
+    assert!(pts[2].1 > pts[1].1);
+}

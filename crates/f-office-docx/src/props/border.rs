@@ -29,6 +29,9 @@ pub struct Border {
     /// The dashes of the side's style, which a target may draw the line with: `None` for a
     /// solid style, and for a side that is read without its dashes, such as a page border's.
     pub dash: Option<DashStyle>,
+    /// Whether the side carries a shadow (`w:shadow="1"`): doubles the side's vertical layout
+    /// room and draws a solid black shadow beside the bottom and right sides.
+    pub(crate) shadow: bool,
 }
 
 /// The lines of a border and the gaps between them across its width, from its top or left
@@ -106,7 +109,26 @@ impl Border {
             color,
             parts,
             dash: None,
+            shadow: false,
         }
+    }
+
+    /// The extra room that a shadow (`w:shadow="1"`) adds beside this border: equal to its
+    /// width when shadowed, and zero otherwise.
+    #[must_use]
+    pub(crate) fn shadow_width(self) -> Length {
+        if self.shadow {
+            self.width
+        } else {
+            Length::ZERO
+        }
+    }
+
+    /// The total room across the border and its shadow (`w:shadow="1"`): twice its width when
+    /// shadowed, and its width otherwise.
+    #[must_use]
+    pub(crate) fn total_width(self) -> Length {
+        self.width + self.shadow_width()
     }
 
     /// A side of `w:val="none"` with `space` between the text and where a line would stand: it
@@ -127,6 +149,7 @@ impl Border {
     pub fn in_whole_twips(self) -> Self {
         Self {
             dash: self.dash,
+            shadow: self.shadow,
             ..Self::new(self.parts.in_whole_twips(), self.space, self.color)
         }
     }
@@ -180,6 +203,13 @@ impl Border {
             && self.parts.style.unturned() == other.parts.style.unturned()
     }
 
+    /// Whether the side has the same line style as `other`, its lines and gaps across its width
+    /// formed alike, whatever their dashes, width and color.
+    #[must_use]
+    pub(crate) fn same_line_style(&self, other: &Border) -> bool {
+        self.parts.style == other.parts.style
+    }
+
     /// The lines of a border whose lines touch, from its top or left edge, each `thick(t)` thick
     /// for its thickness `t` and starting where the one before it ends.
     pub(crate) fn touching_lines(&self, thick: impl Fn(Length) -> Length) -> Vec<(Length, Length)> {
@@ -216,6 +246,7 @@ impl Border {
         if self.touches() {
             Self {
                 dash: self.dash,
+                shadow: self.shadow,
                 ..Self::new(BorderParts::single(self.parts.line), self.space, self.color)
             }
         } else {
@@ -283,7 +314,8 @@ pub(crate) enum Relief {
 }
 
 /// A dash style of `ST_Border` that a target can stroke as a dashed line (ECMA-376 Part 1,
-/// 17.18.2): its dashes and gaps along the line, from a dash at the line's start.
+/// 17.18.2): its dashes and gaps along the line, which a target lays from a dash at the line's
+/// start or fixes to the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DashStyle {
     /// `dotted`: dots as long as the line is wide, with gaps as long.
@@ -294,6 +326,8 @@ pub enum DashStyle {
     DotDash,
     /// `dotDotDash`: a dash and two dots, each followed by a gap.
     DotDotDash,
+    /// `dashSmallGap`: dashes four widths long, with gaps of one width.
+    SmallGap,
 }
 
 impl DashStyle {
@@ -306,16 +340,18 @@ impl DashStyle {
             Self::Dashed => &params::DASHED_BORDER_DASHES,
             Self::DotDash => &params::DOT_DASH_BORDER_DASHES,
             Self::DotDotDash => &params::DOT_DOT_DASH_BORDER_DASHES,
+            Self::SmallGap => &params::SMALL_GAP_BORDER_DASHES,
         }
     }
 }
 
 /// The dash styles of `ST_Border`, by name; every other style has no dashes.
-const DASHED_LINES: [Case<DashStyle>; 4] = [
+const DASHED_LINES: [Case<DashStyle>; 5] = [
     own("dotted", DashStyle::Dotted),
     own("dashed", DashStyle::Dashed),
     own("dotDash", DashStyle::DotDash),
     own("dotDotDash", DashStyle::DotDotDash),
+    own("dashSmallGap", DashStyle::SmallGap),
 ];
 
 /// The dashes of the styles of `ST_Border` that have them.
@@ -543,6 +579,67 @@ impl ArtStyle {
     }
 }
 
+/// A style of `ST_Border` that a target can draw on a page border's side as a row of pieces,
+/// small pictures of the side's color with masks of one bit a pixel
+/// ([`BorderStyles::draws_pieces`](crate::reader::settings::BorderStyles::draws_pieces)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum PieceStyle {
+    /// `wave`: one wave.
+    Wave,
+    /// `doubleWave`: two waves.
+    DoubleWave,
+    /// `dashDotStroked`: slanted strokes of a dash and a dot.
+    DashDotStroked,
+}
+
+impl PieceStyle {
+    /// The styles with their names, as the schema spells them.
+    const NAMES: [(Self, &'static str); 3] = [
+        (Self::Wave, "wave"),
+        (Self::DoubleWave, "doubleWave"),
+        (Self::DashDotStroked, "dashDotStroked"),
+    ];
+
+    /// The style of the name `name`, as the schema spells it, or `None` for any other text.
+    #[must_use]
+    pub fn of_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .find(|(_, own)| *own == name)
+            .map(|&(style, _)| style)
+    }
+
+    /// The name of the style, as the schema spells it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|(style, _)| *style == self)
+            .map_or("", |&(_, name)| name)
+    }
+
+    /// The band of a side of the style `eighths` eighths of a point wide (`w:sz`) across the
+    /// side, and the length of each full piece along it, in device dots.
+    pub(crate) const fn band_and_tile(self, eighths: u32) -> (i64, i64) {
+        match self {
+            Self::Wave if eighths == params::WIDE_WAVE_PIECE_EIGHTHS => (
+                params::WIDE_WAVE_PIECE_BAND_DOTS,
+                params::WIDE_WAVE_PIECE_TILE_DOTS,
+            ),
+            Self::Wave => (params::WAVE_PIECE_BAND_DOTS, params::WAVE_PIECE_TILE_DOTS),
+            Self::DoubleWave => (
+                params::DOUBLE_WAVE_PIECE_BAND_DOTS,
+                params::DOUBLE_WAVE_PIECE_TILE_DOTS,
+            ),
+            Self::DashDotStroked => (
+                params::DASH_DOT_STROKED_PIECE_BAND_DOTS,
+                params::DASH_DOT_STROKED_PIECE_TILE_DOTS,
+            ),
+        }
+    }
+}
+
 /// The line styles of `ST_Border` that F-Office draws as their own lines. A target may draw
 /// the large gap styles as one line
 /// ([`BorderStyles::drawn`](crate::reader::settings::BorderStyles::drawn)).
@@ -590,7 +687,7 @@ pub(crate) const BORDER_LINE: &Values<LineStyle> =
 /// lines are 1.5 pt and 0.75 pt and its gaps the line. From the top or the left, the lines of a
 /// compound style are in the reverse order of its name: the thick line of `thinThickSmallGap`
 /// is on top.
-fn border_parts(style: LineStyle, line: Length) -> BorderParts {
+pub(super) fn border_parts(style: LineStyle, line: Length) -> BorderParts {
     // The thin line, the thick line and the gap of a gap style.
     let gap = |gap: Gap| match gap {
         Gap::Small => {
@@ -831,9 +928,14 @@ pub(super) fn read_borders(reader: &mut PartReader, node: NodeId) -> (Borders, N
     }
     let mut named = |name, edge: bool| {
         let side = doc.child(node, W, name)?;
+        let shadow = doc
+            .attribute(side, Some(W), "shadow")
+            .and_then(crate::on_off::read)
+            == Some(true);
         let line = read_border(reader, side)
             .map(|border| Border {
                 dash: dash_of(doc, side),
+                shadow,
                 ..border
             })
             .or_else(|| edge.then(|| read_none(reader, side))?);

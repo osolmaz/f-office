@@ -58,6 +58,7 @@ fn plain_face(metrics: crate::FaceMetrics, size: Length, line_height: LineHeight
         ligatures: false,
         scale: None,
         border: super::face::RunBorder::None,
+        border_room: Length::ZERO,
         balance_width: crate::text::BalanceWidth::AverageWidth,
         standing: super::Standing::default(),
     }
@@ -814,9 +815,13 @@ fn draws_east_asian_glyphs_that_the_font_lacks_with_the_fallback_fonts() {
             .map(|g| shaper.faces[g.face.0].font.index())
             .collect::<Vec<_>>()
     };
-    // MS Mincho comes first, and without it Microsoft JhengHei.
-    let all = LatinFirst(&["Latin", "Microsoft JhengHei", "MS Mincho"]);
-    assert_eq!(drawn(&all), [0, 2]);
+    // MS Mincho comes first, then Yu Gothic, then Microsoft JhengHei.
+    let all = LatinFirst(&["Latin", "Microsoft JhengHei", "Yu Gothic", "MS Mincho"]);
+    assert_eq!(drawn(&all), [0, 3]);
+    assert_eq!(
+        drawn(&LatinFirst(&["Latin", "Microsoft JhengHei", "Yu Gothic"])),
+        [0, 2]
+    );
     assert_eq!(drawn(&LatinFirst(&["Latin", "Microsoft JhengHei"])), [0, 1]);
 }
 
@@ -1429,6 +1434,166 @@ fn draws_a_missing_font_by_the_theme_where_the_target_does() {
     }
 }
 
+fn assert_missing_font_picks(
+    installed: &'static [&'static str],
+    entries_xml: &str,
+    cases: &[(crate::quirks::MissingFontFallback, &str, u32)],
+) {
+    use crate::ns::W;
+    use crate::props::FontRef;
+    use f_office_xml::{Document, Limits};
+
+    let fonts = Only(installed);
+    let xml = format!(r#"<w:fonts xmlns:w="{W}">{entries_xml}</w:fonts>"#);
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let table = crate::styles::FontTable::read(&doc, doc.root().unwrap());
+    let theme = crate::styles::Theme::default();
+    for &(fallback, name, expected) in cases {
+        let props = RunProps {
+            font_ascii: Some(FontRef::Name(name.into())),
+            ..RunProps::default()
+        };
+        let settings = super::ShaperSettings::base_with(|p| p.with_variant(fallback));
+        let mut shaper = super::Shaper::new(&fonts, &theme, &table, &settings);
+        let face = shaper.face(&props, true).unwrap();
+        assert_eq!(
+            shaper.faces[face.0].font.index(),
+            expected,
+            "{fallback:?} {name}"
+        );
+    }
+}
+
+#[test]
+fn draws_a_missing_symbol_charset_font_by_its_font_table_entry_on_by_font_table() {
+    use crate::quirks::MissingFontFallback::{ByFontTable, ByTheme};
+
+    // ByFontTable maps OpenSymbol/StarSymbol -> Segoe UI Symbol (3), roman or pictorial PANOSE
+    // -> Symbol (4), absent/00 PANOSE -> Wingdings (5), Latin PANOSE -> Calibri (2), while an
+    // installed w:altName wins (Georgia = 6). ByTheme keeps Cambria (1) without a theme.
+    assert_missing_font_picks(
+        &[
+            "Times New Roman",
+            "Cambria",
+            "Calibri",
+            "Segoe UI Symbol",
+            "Symbol",
+            "Wingdings",
+            "Georgia",
+        ],
+        concat!(
+            r#"<w:font w:name="OpenSymbol"><w:altName w:val="Arial Unicode MS"/><w:charset w:val="01"/><w:family w:val="auto"/></w:font>"#,
+            r#"<w:font w:name="OpenSymbol"><w:altName w:val="Arial Unicode MS"/><w:charset w:val="02"/><w:family w:val="auto"/></w:font>"#,
+            r#"<w:font w:name="StarSymbol"><w:charset w:val="02"/><w:family w:val="roman"/></w:font>"#,
+            r#"<w:font w:name="SymRoman"><w:charset w:val="02"/><w:family w:val="roman"/></w:font>"#,
+            r#"<w:font w:name="SymAuto"><w:charset w:val="02"/><w:family w:val="auto"/></w:font>"#,
+            r#"<w:font w:name="SymPict"><w:panose1 w:val="05000000000000000000"/><w:charset w:val="02"/><w:family w:val="auto"/></w:font>"#,
+            r#"<w:font w:name="SymLatin"><w:panose1 w:val="020F0502020204030204"/><w:charset w:val="02"/><w:family w:val="auto"/></w:font>"#,
+            r#"<w:font w:name="SymAlt"><w:altName w:val="Georgia"/><w:charset w:val="02"/><w:family w:val="auto"/></w:font>"#,
+        ),
+        &[
+            (ByFontTable, "OpenSymbol", 3),
+            (ByFontTable, "StarSymbol", 3),
+            (ByFontTable, "SymRoman", 4),
+            (ByFontTable, "SymAuto", 5),
+            (ByFontTable, "SymPict", 4),
+            (ByFontTable, "SymLatin", 2),
+            (ByFontTable, "SymAlt", 6),
+            (ByTheme, "OpenSymbol", 1),
+            (ByTheme, "SymAuto", 1),
+        ],
+    );
+}
+
+#[test]
+fn draws_a_missing_non_wgl4_arabic_or_hebrew_font_by_script_for_latin_on_by_font_table() {
+    use crate::quirks::MissingFontFallback::{ByFontTable, ByTheme};
+
+    assert_missing_font_picks(
+        &[
+            "Times New Roman",
+            "Cambria",
+            "Calibri",
+            "Arial",
+            "Sakkal Majalla",
+        ],
+        concat!(
+            r#"<w:font w:name="ArAuto"><w:charset w:val="00"/><w:family w:val="auto"/><w:sig w:csb0="000000D3"/></w:font>"#,
+            r#"<w:font w:name="ArRoman"><w:charset w:val="00"/><w:family w:val="roman"/><w:sig w:csb0="000000D3"/></w:font>"#,
+            r#"<w:font w:name="HebRoman"><w:charset w:val="00"/><w:family w:val="roman"/><w:sig w:csb0="00000020"/></w:font>"#,
+            r#"<w:font w:name="ArCharset"><w:charset w:val="B2"/><w:family w:val="auto"/></w:font>"#,
+            r#"<w:font w:name="Wgl4Auto"><w:charset w:val="00"/><w:family w:val="auto"/><w:sig w:csb0="000000DF"/></w:font>"#,
+            r#"<w:font w:name="Wgl4Roman"><w:charset w:val="00"/><w:family w:val="roman"/><w:sig w:csb0="000001FF"/></w:font>"#,
+        ),
+        &[
+            (ByFontTable, "ArAuto", 3),
+            (ByFontTable, "ArRoman", 4),
+            (ByFontTable, "HebRoman", 0),
+            (ByFontTable, "ArCharset", 3),
+            (ByFontTable, "Wgl4Auto", 2),
+            (ByFontTable, "Wgl4Roman", 1),
+            (ByTheme, "ArAuto", 1),
+        ],
+    );
+}
+
+#[test]
+fn draws_a_missing_classic_prefix_or_vietnamese_thai_font_on_by_font_table() {
+    use crate::quirks::MissingFontFallback::{ByFontTable, ByTheme};
+
+    assert_missing_font_picks(
+        &[
+            "Times New Roman",
+            "Cambria",
+            "Calibri",
+            "Arial",
+            "Courier New",
+            "Palatino Linotype",
+            "Candara",
+            "Georgia",
+            "Wingdings",
+            "Angsana New",
+            "Browallia New",
+        ],
+        concat!(
+            r#"<w:font w:name="TimesLT"><w:charset w:val="BA"/><w:family w:val="roman"/></w:font>"#,
+            r#"<w:font w:name="timeszzz"><w:charset w:val="00"/><w:family w:val="swiss"/></w:font>"#,
+            r#"<w:font w:name="MyTimes"><w:charset w:val="00"/><w:family w:val="swiss"/></w:font>"#,
+            r#"<w:font w:name="HelvLT"><w:charset w:val="00"/><w:family w:val="roman"/></w:font>"#,
+            r#"<w:font w:name="CourierLT"><w:charset w:val="00"/><w:family w:val="roman"/></w:font>"#,
+            r#"<w:font w:name="Palatino"><w:charset w:val="00"/><w:family w:val="swiss"/></w:font>"#,
+            r#"<w:font w:name="CG OmegaLT"><w:charset w:val="00"/><w:family w:val="roman"/></w:font>"#,
+            r#"<w:font w:name="TimesAlt"><w:altName w:val="Georgia"/><w:charset w:val="00"/><w:family w:val="swiss"/></w:font>"#,
+            r#"<w:font w:name="TimesSym"><w:charset w:val="02"/><w:family w:val="auto"/></w:font>"#,
+            r#"<w:font w:name="TimesAr"><w:charset w:val="B2"/><w:family w:val="auto"/></w:font>"#,
+            r#"<w:font w:name="TimesVn"><w:charset w:val="A3"/><w:family w:val="roman"/></w:font>"#,
+            r#"<w:font w:name="VnCsb"><w:charset w:val="00"/><w:family w:val="roman"/><w:sig w:csb0="00000101"/></w:font>"#,
+            r#"<w:font w:name="TimesTh"><w:charset w:val="DE"/><w:family w:val="roman"/></w:font>"#,
+            r#"<w:font w:name="ThAuto"><w:charset w:val="DE"/><w:family w:val="auto"/></w:font>"#,
+            r#"<w:font w:name="ThCsb"><w:charset w:val="00"/><w:family w:val="roman"/><w:sig w:csb0="00010000"/></w:font>"#,
+        ),
+        &[
+            (ByFontTable, "TimesLT", 0),
+            (ByFontTable, "timeszzz", 0),
+            (ByFontTable, "TimesNoEntry", 0),
+            (ByFontTable, "MyTimes", 2),
+            (ByFontTable, "HelvLT", 3),
+            (ByFontTable, "CourierLT", 4),
+            (ByFontTable, "Palatino", 5),
+            (ByFontTable, "CG OmegaLT", 6),
+            (ByFontTable, "TimesAlt", 7),
+            (ByFontTable, "TimesSym", 8),
+            (ByFontTable, "TimesAr", 3),
+            (ByFontTable, "TimesVn", 3),
+            (ByFontTable, "VnCsb", 1),
+            (ByFontTable, "TimesTh", 9),
+            (ByFontTable, "ThAuto", 10),
+            (ByFontTable, "ThCsb", 9),
+            (ByTheme, "TimesLT", 1),
+        ],
+    );
+}
+
 /// The fonts of each glyph of `text` in a run in the font `name`, among Times New Roman,
 /// Cambria, Calibri, Arial and Cambria Math, by a font table whose entries give
 /// `Times New Roman CYR` and `Missing CYR` the Cyrillic character set, `Times New Roman CE`
@@ -1470,10 +1635,14 @@ fn suffixed_faces(names: crate::quirks::SuffixedFontNames, name: &str, text: &st
         font_hansi: font,
         ..RunProps::default()
     };
-    let settings = super::ShaperSettings::base_with(|p| {
-        p.with_variant(crate::quirks::MissingFontFallback::ByFontTable)
-            .with_variant(names)
-    });
+    let fallback = match names {
+        crate::quirks::SuffixedFontNames::DrawBase => {
+            crate::quirks::MissingFontFallback::ByFontTable
+        }
+        crate::quirks::SuffixedFontNames::Missing => crate::quirks::MissingFontFallback::ByTheme,
+    };
+    let settings =
+        super::ShaperSettings::base_with(|p| p.with_variant(fallback).with_variant(names));
     let mut shaper = super::Shaper::new(&fonts, &theme, &table, &settings);
     let mut glyphs = Vec::new();
     shaper.measure(&props, text, &mut glyphs);
@@ -1713,6 +1882,57 @@ fn applies_opentype_figure_forms_and_switches_stepping_when_enabled() {
         [u32::from('1'), u32::from('2')]
     );
     assert!(!off.faces().get(off_glyphs[0].face).unwrap().ligatures);
+}
+
+#[test]
+fn open_type_run_features_enable_open_type_steps_only_when_open_type_figures_on() {
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let check = |props: &RunProps, open_type_figures| {
+        let mut shaper = super::Shaper::new(
+            &Joining,
+            &theme,
+            &table,
+            &super::ShaperSettings {
+                open_type_figures,
+                ..super::ShaperSettings::base()
+            },
+        );
+        let mut glyphs = Vec::new();
+        shaper.measure(props, "ab", &mut glyphs);
+        shaper.faces().get(glyphs[0].face).unwrap().ligatures
+    };
+    let base = RunProps {
+        font_ascii: Some(crate::props::FontRef::Name("Any".into())),
+        ..RunProps::default()
+    };
+    let with_flags = |configure: fn(&mut crate::props::OpenTypeFlags)| {
+        let mut flags = crate::props::OpenTypeFlags::default();
+        configure(&mut flags);
+        RunProps {
+            open_type_flags: flags,
+            ..base.clone()
+        }
+    };
+    for configure in [
+        (|f| f.set_contextual_alternates(true)) as fn(&mut crate::props::OpenTypeFlags),
+        |f| f.set_stylistic_sets(true),
+        |f| f.set_open_type_ligatures(true),
+    ] {
+        let props = with_flags(configure);
+        assert!(check(&props, crate::styles::OpenTypeFigures::On));
+        assert!(!check(&props, crate::styles::OpenTypeFigures::Off));
+    }
+    for configure in [
+        (|f| f.set_contextual_alternates(false)) as fn(&mut crate::props::OpenTypeFlags),
+        |f| f.set_stylistic_sets(false),
+        |f| f.set_open_type_ligatures(false),
+    ] {
+        let props = with_flags(configure);
+        assert!(!check(&props, crate::styles::OpenTypeFigures::On));
+    }
 }
 
 #[test]
@@ -4547,6 +4767,38 @@ fn kerns_by_the_kern_table_before_mode_15_where_the_target_does() {
     }
 }
 
+#[test]
+fn open_type_features_suppress_legacy_kern_fallback_in_open_type_regimes() {
+    use crate::mode::{CompatibilityMode, ModeRules};
+    use crate::quirks::KerningTableRead::{FaceSource, KernTableBeforeMode};
+    // `TwoTables` defaults `kerning_source` to `KerningSource::KernTable` (legacy-kern face).
+    let units = |read, mode, open_type, ligatures| {
+        let theme = crate::styles::Theme::default();
+        let table = crate::styles::FontTable::default();
+        let rules = ModeRules::of(CompatibilityMode::read(mode));
+        let settings = super::ShaperSettings {
+            mode_rules: rules.with_open_type_features(open_type),
+            ..super::ShaperSettings::base_with(|p| p.with_variant(read))
+        };
+        let shaper = super::Shaper::new(&TwoTables, &theme, &table, &settings);
+        let mut face = plain_face(
+            crate::FaceMetrics::default(),
+            Length::from_units(1000),
+            LineHeight::TakesHheaLine,
+        );
+        face.ligatures = ligatures;
+        shaper.kerning_units(&face, ('A', 1), ('V', 2))
+    };
+    // In Mode 15 or Mode 14 + enableOpenTypeFeatures, active OpenType features suppress legacy
+    // `kern`-table fallback under `KernTableBeforeMode`, while Mode 14 without it keeps kerning.
+    assert_eq!(units(KernTableBeforeMode, Some(15), false, false), -20);
+    assert_eq!(units(KernTableBeforeMode, Some(15), false, true), 0);
+    assert_eq!(units(KernTableBeforeMode, Some(14), true, false), -20);
+    assert_eq!(units(KernTableBeforeMode, Some(14), true, true), 0);
+    assert_eq!(units(KernTableBeforeMode, Some(14), false, true), -50);
+    assert_eq!(units(FaceSource, Some(15), false, true), -20);
+}
+
 /// Two families of four faces each, as the fonts of [`Joining`] with an index of their own:
 /// font `4 * family + 2 * italic + bold`. The upright faces hold Hebrew and Arabic letters;
 /// the italic faces of "Serif" hold Hebrew letters but no Arabic letter, and those of "Sans"
@@ -5029,6 +5281,50 @@ fn lays_out_no_break_space_with_plain_space_width_where_the_target_does() {
 }
 
 #[test]
+fn keeps_own_no_break_space_width_when_starting_a_run_under_east_asian_defaults() {
+    use crate::quirks::FixedSpaceWidths;
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let settings =
+        super::ShaperSettings::base_with(|p| p.with_variant(FixedSpaceWidths::DashWidths));
+    let mut shaper = super::Shaper::new(&Dashes, &theme, &table, &settings);
+    let mut glyphs = Vec::new();
+    shaper.measure(&RunProps::default(), "\u{00A0} ", &mut glyphs);
+    let (space_id, space_advance) = (glyphs[1].id, glyphs[1].advance);
+    let nbsp_id = glyphs[0].id;
+
+    // Only a run-starting U+00A0 under East Asian run defaults keeps its own glyph id.
+    for (ea_default, starts_run, expected_own) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        shaper.set_east_asian_default(ea_default);
+        glyphs[0].starts_run = starts_run;
+        let expected_id = if expected_own { nbsp_id } else { space_id };
+        assert_eq!(
+            (
+                shaper.keeps_own_no_break_space_width(&glyphs[0]),
+                shaper.width_glyph(&glyphs[0]),
+            ),
+            (expected_own, expected_id)
+        );
+    }
+
+    shaper.restore_own_space_width(&mut glyphs[0]);
+    assert_eq!(
+        (
+            glyphs[0].advance != space_advance,
+            shaper.own_advance(&glyphs[0]),
+        ),
+        (true, Some(glyphs[0].advance))
+    );
+}
+
+#[test]
 fn resolves_an_east_asian_theme_font_without_typeface_by_the_language_of_the_variant() {
     use crate::props::{EastAsianScript, FontRef};
     use crate::quirks::ThemeEastAsian;
@@ -5299,6 +5595,7 @@ fn east_asian_stand_in_rounds_line_room_whole_line_and_bold_unit_on_target_em_gr
         },
         scale: None,
         border: super::RunBorder::default(),
+        border_room: Length::ZERO,
         balance_width: crate::text::BalanceWidth::AverageWidth,
     };
 
@@ -5464,4 +5761,41 @@ fn charset_80_overrides_family_substitute_for_latin_while_ansi_uses_family_subst
         tried_sjis.iter().any(|f| f == "Yu Gothic"),
         "{tried_sjis:?}"
     );
+}
+
+#[test]
+fn lacks_punctuation_half_gates_curly_quotes_and_script_brackets() {
+    use super::{FontSide, lacks_punctuation_half};
+    use crate::props::{EastAsianLanguage, EastAsianScript};
+
+    let em = Length::from_points(12).unwrap();
+    let narrow = Length::from_points(5).unwrap();
+    let (ea, hi) = (FontSide::EastAsian, FontSide::HighAnsi);
+    let (cn, ja, tw) = (
+        Some(EastAsianScript::Simplified),
+        Some(EastAsianScript::Japanese),
+        Some(EastAsianScript::Traditional),
+    );
+    let non_ea = Some(EastAsianLanguage::NonEastAsian);
+    let cases = [
+        ('‘', ea, em, None, cn, false),
+        ('’', ea, em, None, ja, false),
+        ('“', ea, em, None, tw, true),
+        ('”', ea, em, non_ea, None, true),
+        ('“', hi, em, None, cn, true),
+        ('”', ea, narrow, None, cn, true),
+        ('〖', ea, em, None, cn, false),
+        ('〗', ea, em, None, ja, true),
+        ('〗', ea, em, None, tw, true),
+        ('〝', ea, em, None, tw, false),
+        ('〞', ea, em, None, cn, true),
+        ('〞', ea, em, None, ja, true),
+    ];
+    for (ch, side, adv, lang, script, want) in cases {
+        assert_eq!(
+            lacks_punctuation_half((ch, side, adv), lang, script, em),
+            want,
+            "{ch:?} {side:?} {script:?}"
+        );
+    }
 }

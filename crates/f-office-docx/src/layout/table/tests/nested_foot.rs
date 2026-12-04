@@ -9,13 +9,19 @@ use crate::layout::testing::{NORMAL, on_base_with, p, pass_with, table};
 use crate::numbering::Numbering;
 use crate::quirks::NestedPartFoot;
 
-/// Table borders single and black: the bottom line `bottom` eighths of a point wide, every
-/// other line 4.
-fn borders(bottom: u32) -> String {
-    let line = |size: u32| format!(r#"w:val="single" w:sz="{size}" w:space="0" w:color="000000""#);
-    let (thin, wide) = (line(4), line(bottom));
+/// Table borders single and black: the top line `top` and the bottom line `bottom` eighths of a
+/// point wide, every other line 4; a width of 0 is `nil`.
+pub(super) fn borders(top: u32, bottom: u32) -> String {
+    let line = |size: u32| {
+        if size == 0 {
+            r#"w:val="nil""#.to_owned()
+        } else {
+            format!(r#"w:val="single" w:sz="{size}" w:space="0" w:color="000000""#)
+        }
+    };
+    let (thin, top, bottom) = (line(4), line(top), line(bottom));
     format!(
-        "<w:tblBorders><w:top {thin}/><w:left {thin}/><w:bottom {wide}/><w:right {thin}/><w:insideH {thin}/><w:insideV {thin}/></w:tblBorders>"
+        "<w:tblBorders><w:top {top}/><w:left {thin}/><w:bottom {bottom}/><w:right {thin}/><w:insideH {thin}/><w:insideV {thin}/></w:tblBorders>"
     )
 }
 
@@ -27,8 +33,8 @@ fn foot_lines(variant: NestedPartFoot) -> ((i64, i64), i64) {
     let line = p("x");
     let cells = [line.as_str()];
     let rows: Vec<(&str, &[&str])> = vec![("<w:cantSplit/>", &cells[..]); 80];
-    let inner = table(&borders(12), &[1800], &rows) + "<w:p/>";
-    let body = table(&borders(4), &[2000, 1000], &[("", &[&inner, &p("c")])]);
+    let inner = table(&borders(4, 12), &[1800], &rows) + "<w:p/>";
+    let body = table(&borders(4, 4), &[2000, 1000], &[("", &[&inner, &p("c")])]);
     let target = on_base_with(|profile| profile.with_variant(variant));
     let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
     let across: Vec<_> = list.pages()[0]

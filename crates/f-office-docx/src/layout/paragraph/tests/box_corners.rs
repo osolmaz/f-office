@@ -470,3 +470,31 @@ fn runs_a_single_line_over_dotted_sides_where_the_target_does() {
         .min();
     assert_eq!(side_first, Some(top.1 + top.3), "{drawn:?}");
 }
+
+#[test]
+fn draws_black_shadow_below_bottom_and_right_of_right_border() {
+    let side = |name: &str| {
+        format!(r#"<w:{name} w:val="single" w:sz="12" w:space="1" w:color="FF0000" w:shadow="1"/>"#)
+    };
+    let sides = [side("top"), side("left"), side("bottom"), side("right")].concat();
+    let drawn = painted(&boxed_list(&sides, BoxCorners::Nested));
+    let black = (0, 0, 0);
+    let red = (255, 0, 0);
+    let black_rects: Vec<_> = drawn.iter().filter(|r| r.4 == black).copied().collect();
+    let red_rects: Vec<_> = drawn.iter().filter(|r| r.4 == red).copied().collect();
+    assert!(!red_rects.is_empty(), "expected red border lines");
+    // Bottom shadow + right shadow + bottom-right corner pieces (4 black rects).
+    assert_eq!(black_rects.len(), 4, "{black_rects:?}");
+    let bottom_red_end = red_rects.iter().map(|r| r.1 + r.3).max().unwrap();
+    let right_red_end = red_rects.iter().map(|r| r.0 + r.2).max().unwrap();
+    assert!(
+        black_rects
+            .iter()
+            .any(|r| r.1 == bottom_red_end && r.2 > 100),
+        "expected black shadow bar directly below bottom border: {black_rects:?}"
+    );
+    assert!(
+        black_rects.iter().any(|r| r.0 == right_red_end && r.3 > 10),
+        "expected black shadow bar directly right of right border: {black_rects:?}"
+    );
+}

@@ -817,3 +817,42 @@ fn gives_no_front_point_in_a_pie() {
         None
     );
 }
+
+#[test]
+fn draws_a_stencil_in_its_color_where_its_pixels_are_inked() {
+    let inked = [
+        true, false, false, true, true, false, true, true, false, false, false, true,
+    ];
+    let picture = Picture {
+        width: 4,
+        height: 3,
+        scene: Scene::Stencil(Stencil::new([31, 78, 121], inked.to_vec())),
+    };
+    let bytes = picture.encode();
+    assert_eq!(bytes::read(&bytes), Some(picture));
+    let drawn = draw(&bytes, u64::MAX).unwrap();
+    let alphas: Vec<bool> = drawn
+        .pixels
+        .chunks(4)
+        .map(|pixel| pixel[3] == 255)
+        .collect();
+    assert_eq!(alphas, inked);
+    assert!(
+        drawn
+            .pixels
+            .chunks(4)
+            .all(|pixel| pixel[..3] == [31, 78, 121])
+    );
+}
+
+#[test]
+fn refuses_a_stencil_whose_bits_are_short_of_its_pixels() {
+    let picture = Picture {
+        width: 4,
+        height: 3,
+        scene: Scene::Stencil(Stencil::new([0, 0, 0], vec![true; 12])),
+    };
+    let mut bytes = picture.encode();
+    bytes.pop();
+    assert_eq!(bytes::read(&bytes), None);
+}

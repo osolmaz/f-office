@@ -25,7 +25,12 @@ pkg-fmt = "zip"
 workspace = true
 
 [features]
-default = ["open-fonts"]
+default = ["open-fonts", "mcp"]
+# The MCP server, `foffice mcp`.
+mcp = ["dep:rmcp", "dep:tokio", "dep:schemars", "dep:base64"]
+# What only F-Office's own tools use, with no promise: the instructions and the tool list of the
+# MCP server as JSON.
+development = ["mcp"]
 # Preview non-Windows targets (`word-mac`, `word-web`); off by default.
 preview-targets = ["f-office/preview-targets"]
 # The open fonts, compiled in, which draw Arial, Arial Narrow, Arial Black, Times New Roman,
@@ -34,16 +39,23 @@ preview-targets = ["f-office/preview-targets"]
 open-fonts = ["f-office-fonts/arimo-cf", "f-office-fonts/tinos-cf", "f-office-fonts/celeborn-cf", "f-office-fonts/caladea-cf", "f-office-fonts/intos-cf", "f-office-fonts/intos-display-cf", "f-office-fonts/curunir-cf", "f-office-fonts/gelasio-cf", "f-office-fonts/arimo-narrow-cf", "f-office-fonts/arimo-black-cf", "f-office-fonts/caladea-math-cf", "f-office-fonts/sindar-cf", "f-office-fonts/comic-relief-cf", "f-office-fonts/noto-symbols-cf"]
 
 [dependencies]
+base64 = { version = "0.23.1", optional = true }
 # No color: the help and the errors are plain text for every reader.
 clap = { version = "4.6.7", default-features = false, features = ["derive", "error-context", "help", "std", "string", "suggestions", "usage"] }
-f-office = { version = "0.3.1", path = "../f-office", features = ["json"] }
-f-office-fonts = { version = "0.3.1", path = "../f-office-fonts" }
-f-office-raster = { version = "0.3.1", path = "../f-office-raster" }
+f-office = { version = "0.4.0", path = "../f-office", features = ["json"] }
+f-office-fonts = { version = "0.4.0", path = "../f-office-fonts" }
+f-office-raster = { version = "0.4.0", path = "../f-office-raster" }
 png = "0.18.1"
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "macros", "transport-io"], optional = true }
+schemars = { version = "1.2.3", optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tokio = { version = "1", default-features = false, features = ["rt", "io-std", "sync", "macros", "time"], optional = true }
 # The configuration files and the values of --set are TOML.
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
 f-office-docx = { path = "../f-office-docx", features = ["testing"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["client", "macros", "server", "transport-io"] }
 tempfile = "3.27.0"
+tokio = { version = "1", default-features = false, features = ["io-std", "io-util", "macros", "rt", "sync", "time"] }

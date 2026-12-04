@@ -287,8 +287,20 @@ fn cuts_a_shaded_footnote_over_two_pages_at_the_items_of_its_lines() {
 /// 24 pt from the page, laid out for the target `target`: x, y, width and height in hundredths
 /// of a point, and the gray of the color.
 fn page_border_rects(borders: &str, target: crate::Target) -> Vec<([i64; 4], u8)> {
+    border_rects_in(([1440; 4], "page"), borders, target)
+}
+
+/// The rectangles of the first page of a Letter document whose margins are `margins` (top,
+/// right, bottom and left, in twips) and whose page borders `borders` count from `offset_from`,
+/// laid out for the target `target`, as [`page_border_rects`] gives them.
+fn border_rects_in(
+    (margins, offset_from): ([u32; 4], &str),
+    borders: &str,
+    target: crate::Target,
+) -> Vec<([i64; 4], u8)> {
+    let [top, right, bottom, left] = margins;
     let section = format!(
-        r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:pgBorders w:offsetFrom="page">{borders}</w:pgBorders>"#
+        r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="{top}" w:right="{right}" w:bottom="{bottom}" w:left="{left}" w:header="720" w:footer="720" w:gutter="0"/><w:pgBorders w:offsetFrom="{offset_from}">{borders}</w:pgBorders>"#
     );
     let bytes = package(&p("a"), &p("h"), &section);
     let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
@@ -360,6 +372,48 @@ fn nests_the_side_bands_of_a_three_d_page_border_below_the_top_bands() {
     assert!(rects.contains(&([2688, 2760, 72, 73680], 0)));
 }
 
+/// The least left edge of the rectangles `rects`, in hundredths of a point.
+fn least_left(rects: &[([i64; 4], u8)]) -> i64 {
+    rects.iter().map(|([x, ..], _)| *x).min().unwrap()
+}
+
+/// The four sides of a single page border 0.5 pt wide, `space` points from the page or the text.
+fn single_sides(space: u32) -> String {
+    ["top", "left", "bottom", "right"]
+        .map(|side| {
+            format!(r#"<w:{side} w:val="single" w:sz="4" w:space="{space}" w:color="000000"/>"#)
+        })
+        .concat()
+}
+
+/// A target that puts a page border's outer edges on its dots of 0.12 pt with the space from
+/// the page rounded down and the margins in fixed-point points.
+fn floor_edges_target() -> crate::Target {
+    target_where(|quirks| {
+        quirks.page_border_edges == crate::quirks::PageBorderEdges::FloorAndFixedPoint
+    })
+}
+
+#[test]
+fn rounds_a_page_borders_space_from_the_page_down_to_whole_dots() {
+    let rects = border_rects_in(([1440; 4], "page"), &single_sides(2), floor_edges_target());
+    // A space of 2 pt is 16.67 dots of 0.12 pt: dot 16 rounded down, where the nearest is 17.
+    assert_eq!(least_left(&rects), 192);
+}
+
+#[test]
+fn takes_a_margin_on_a_half_dot_to_the_dot_of_its_fixed_point_points() {
+    let rects = border_rects_in(
+        ([1440, 1440, 1440, 1638], "text"),
+        &single_sides(3),
+        floor_edges_target(),
+    );
+    // A left margin of 1,638 twips is 682.5 dots, which fixed-point points take to dot 682;
+    // less the space of 25 dots and the line of 4, the outer edge lies on dot 653, where the
+    // nearest dot of the exact place, 653.5, is 654.
+    assert_eq!(least_left(&rects), 7836);
+}
+
 /// A target that joins the corners of a page border by the kind of its sides and rounds page
 /// border lines down.
 fn nesting_target() -> crate::Target {
@@ -420,6 +474,40 @@ fn runs_the_top_and_the_bottom_over_a_side_of_other_lines() {
             .any(|([x, y, _, h], _)| *x == 2400 && *y == 2400 && *h > 70000),
         "{crossed:?}"
     );
+}
+
+/// The rectangles of a page border whose top and bottom are of the style `across` and whose
+/// left and right are of the style `down`, each at 3 pt, on a target that draws sides of pieces.
+fn mixed_side_rects(across: &str, down: &str) -> Vec<([i64; 4], u8)> {
+    let pieces = target_where(|quirks| {
+        quirks.picture_page_borders == crate::quirks::PicturePageBorders::Pieces
+    });
+    let sides = ["top", "left", "bottom", "right"]
+        .map(|side| {
+            let style = if side == "top" || side == "bottom" {
+                across
+            } else {
+                down
+            };
+            format!(r#"<w:{side} w:val="{style}" w:sz="24" w:space="24" w:color="000000"/>"#)
+        })
+        .concat();
+    page_border_rects(&sides, pieces)
+}
+
+#[test]
+fn stops_a_line_side_down_at_the_inner_edge_of_a_side_of_pieces_across() {
+    // The band of doubleWave is 43 dots, 5.16 pt: the left and the right line start at the
+    // top band's inner edge, 29.16 pt, and end at the bottom band's, 762.84 pt.
+    let rects = mixed_side_rects("doubleWave", "single");
+    for rect in [[2400, 2916, 300, 73368], [58500, 2916, 300, 73368]] {
+        assert!(rects.contains(&(rect, 0)), "{rect:?} in {rects:?}");
+    }
+    // A line side across runs over the sides of pieces down to their outer edges.
+    let rects = mixed_side_rects("single", "doubleWave");
+    for rect in [[2400, 2400, 56400, 300], [2400, 76500, 56400, 300]] {
+        assert!(rects.contains(&(rect, 0)), "{rect:?} in {rects:?}");
+    }
 }
 
 #[test]
@@ -518,8 +606,15 @@ fn paints_the_gaps_of_a_page_border_white_from_the_outer_edge_in() {
 
 /// The top in half-EMUs of a shape centered on the margins with `wrap`, in the header or in
 /// the body, before a paragraph that does or does not refer to a footnote of eight lines,
-/// where the margins of a drawing count from `area`.
-fn centered_shape_top(in_header: bool, wrap: &str, with_note: bool, area: &str) -> i64 {
+/// where the margins of a drawing count from `area` in compatibility mode `mode`.
+fn centered_shape_top(
+    in_header: bool,
+    wrap: &str,
+    with_note: bool,
+    area: &str,
+    mode: u32,
+    extra_header_lines: usize,
+) -> i64 {
     use crate::layout::testing::{AnchoredShape, shape_top};
     use crate::testing::Replaced as _;
     let shape = AnchoredShape {
@@ -535,19 +630,36 @@ fn centered_shape_top(in_header: bool, wrap: &str, with_note: bool, area: &str) 
         "<wp:align>center</wp:align></wp:positionV>",
     );
     let drawing = format!("<w:p><w:r>{drawing}</w:r></w:p>");
+    let extra: String = (0..extra_header_lines)
+        .map(|_| "<w:p><w:r><w:t>h</w:t></w:r></w:p>")
+        .collect();
     let reference = if with_note {
         r#"<w:r><w:footnoteReference w:id="1"/></w:r>"#
     } else {
         ""
     };
     let text = format!("<w:p><w:r><w:t>a</w:t></w:r>{reference}</w:p>");
+    let settings = format!(
+        r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>"#
+    );
     let mut parts = if in_header {
-        docx(&format!("{text}<w:sectPr>{HEADER_REFERENCE}</w:sectPr>"))
-            .word_part("h1", "header", "h1.xml", "hdr", &drawing)
+        docx(&format!("{text}<w:sectPr>{HEADER_REFERENCE}</w:sectPr>")).word_part(
+            "h1",
+            "header",
+            "h1.xml",
+            "hdr",
+            &format!("{drawing}{extra}"),
+        )
+    } else if extra_header_lines > 0 {
+        docx(&format!(
+            "{drawing}{text}<w:sectPr>{HEADER_REFERENCE}</w:sectPr>"
+        ))
+        .word_part("h1", "header", "h1.xml", "hdr", &extra)
     } else {
         docx(&format!("{drawing}{text}"))
     }
-    .plain_styles();
+    .plain_styles()
+    .word_part("s0", "settings", "settings.xml", "settings", &settings);
     if with_note {
         let lines: Vec<String> = ('b'..='i').map(|ch| format!("<w:t>{ch}</w:t>")).collect();
         let note = format!(
@@ -573,11 +685,13 @@ fn centered_shape_top(in_header: bool, wrap: &str, with_note: bool, area: &str) 
 fn keeps_a_header_drawing_without_wrapping_above_the_footnotes_where_the_body_area_counts() {
     use crate::layout::testing::SQUARE_WRAP;
     // A shape of the header on a page whose footnote takes the body's end up. Where the area of
-    // the body counts, a shape without wrapping centers above the footnotes and lies higher
-    // than on a page without them; a shape that wraps the text keeps its place, as both do
-    // where the section's margins count.
-    let top =
-        |wrap: &str, with_note: bool, area: &str| centered_shape_top(true, wrap, with_note, area);
+    // the body counts in mode 15+, a shape without wrapping centers above the footnotes and lies
+    // higher than on a page without them; a shape that wraps the text keeps its place, as both do
+    // where the section's margins count, in mode 14, or when a tall header pushes past the top
+    // margin.
+    let top = |wrap: &str, with_note: bool, area: &str| {
+        centered_shape_top(true, wrap, with_note, area, 15, 0)
+    };
     let unwrapped = "<wp:wrapNone/>";
     for area in ["SectionMargins", "BodyArea"] {
         assert_eq!(top(SQUARE_WRAP, true, area), top(SQUARE_WRAP, false, area));
@@ -587,17 +701,29 @@ fn keeps_a_header_drawing_without_wrapping_above_the_footnotes_where_the_body_ar
         top(unwrapped, false, "SectionMargins")
     );
     assert!(top(unwrapped, true, "BodyArea") < top(unwrapped, false, "BodyArea"));
+    // Below compatibility mode 15, footnotes do not shrink the margin area.
+    assert_eq!(
+        centered_shape_top(true, unwrapped, true, "BodyArea", 14, 0),
+        centered_shape_top(true, unwrapped, false, "BodyArea", 14, 0)
+    );
+    // In mode 15, a tall header pushing past the top margin suppresses footnote push for header
+    // and footer drawings.
+    assert_eq!(
+        centered_shape_top(true, unwrapped, true, "BodyArea", 15, 8),
+        centered_shape_top(true, unwrapped, false, "BodyArea", 15, 8)
+    );
 }
 
 #[test]
 fn keeps_a_body_drawing_above_the_footnotes_found_on_its_page_where_the_body_area_counts() {
     use crate::layout::testing::SQUARE_WRAP;
     // A shape of the body, anchored before the reference of a footnote on the same page. Where
-    // the area of the body counts, it centers above the footnotes, which only the pass after
-    // the first knows when the shape is placed, with or without wrapping; where the section's
-    // margins count, it keeps its place.
-    let top =
-        |wrap: &str, with_note: bool, area: &str| centered_shape_top(false, wrap, with_note, area);
+    // the area of the body counts in mode 15+, it centers above the footnotes, which only the
+    // pass after the first knows when the shape is placed, with or without wrapping, even under
+    // a tall header; below mode 15 or where the section's margins count, it keeps its place.
+    let top = |wrap: &str, with_note: bool, area: &str| {
+        centered_shape_top(false, wrap, with_note, area, 15, 0)
+    };
     let unwrapped = "<wp:wrapNone/>";
     for wrap in [unwrapped, SQUARE_WRAP] {
         assert_eq!(
@@ -609,6 +735,14 @@ fn keeps_a_body_drawing_above_the_footnotes_found_on_its_page_where_the_body_are
     assert_eq!(
         top(unwrapped, true, "BodyArea"),
         top(SQUARE_WRAP, true, "BodyArea")
+    );
+    assert_eq!(
+        centered_shape_top(false, unwrapped, true, "BodyArea", 14, 0),
+        centered_shape_top(false, unwrapped, false, "BodyArea", 14, 0)
+    );
+    assert!(
+        centered_shape_top(false, unwrapped, true, "BodyArea", 15, 8)
+            < centered_shape_top(false, unwrapped, false, "BodyArea", 15, 8)
     );
 }
 
@@ -955,4 +1089,74 @@ fn draws_no_art_side_without_its_picture_or_on_a_target_that_does_not_draw_art()
         "{:?}",
         page.warnings
     );
+}
+
+fn pushed_header_wrap_list(top_mar: i32, body: &str, area: &str) -> DisplayList {
+    let shape = crate::layout::testing::AnchoredShape {
+        across: ("margin", 0),
+        down: ("margin", -24 * 12_700),
+        size: (468 * 12_700, 60 * 12_700),
+        wrap: "<wp:wrapTopAndBottom/>",
+        outline: None,
+        text: None,
+    };
+    let header = format!("<w:p><w:r>{}</w:r></w:p>", shape.drawing());
+    let sect = format!(
+        r#"<w:sectPr>{HEADER_REFERENCE}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="{top_mar}" w:right="1440" w:bottom="1440" w:left="1440" w:header="1440" w:footer="720"/></w:sectPr>"#
+    );
+    let settings = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>"#;
+    let bytes = docx(&format!("{body}{sect}"))
+        .word_part("h1", "header", "h1.xml", "hdr", &header)
+        .plain_styles()
+        .word_part("s0", "settings", "settings.xml", "settings", settings)
+        .zip()
+        .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let options = crate::Options {
+        overrides: crate::profile::Overrides::default().with_quirk("StoryMarginArea", area),
+        ..crate::Options::base()
+    };
+    crate::layout(&package, (&Fake, &crate::ArtPictures::new()), &options)
+        .unwrap()
+        .value
+}
+
+#[test]
+fn header_floating_wraps_use_pushed_body_area_when_body_area_counts() {
+    let body = "<w:p><w:r><w:t>a</w:t></w:r></w:p>";
+    let section_y = find(&pushed_header_wrap_list(720, body, "SectionMargins"), 'a').2;
+    let body_y = find(&pushed_header_wrap_list(720, body, "BodyArea"), 'a').2;
+    let fixed_y = find(&pushed_header_wrap_list(-720, body, "BodyArea"), 'a').2;
+    // With top=36 pt and header=72 pt, the single-line header pushes body_top to 82 pt.
+    // Under BodyArea, the margin-relative wrap (-24 pt, 60 pt tall) reaches 36 pt (150 dots)
+    // below body_top and pushes 'a' down by 150 dots.
+    assert_eq!(body_y - section_y, 150);
+    // Fixed top margin (-720 twips) is not pushed, so the wrap stays above body_top.
+    assert!(fixed_y < section_y);
+}
+
+#[test]
+fn continuation_table_row_below_header_wrap_keeps_page_top_border() {
+    // 25 rows of 600 twips span two pages; thick outer top border (sz=48 = 6 pt) vs thin
+    // insideH (sz=4 = 0.5 pt). Page 2's first row clears the pushed header wrap and must still
+    // start a new page part with the 6 pt outer top border, matching page 1's first row.
+    let row = |ch: char| {
+        format!(
+            r#"<w:tr><w:trPr><w:trHeight w:val="600" w:hRule="atLeast"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="9360" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>{ch}</w:t></w:r></w:p></w:tc></w:tr>"#
+        )
+    };
+    let rows: String = (0..25)
+        .map(|i| row(if i == 0 { 'a' } else { 'b' }))
+        .collect();
+    let tbl = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="48" w:space="0" w:color="000000"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="000000"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="000000"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="9360"/></w:tblGrid>{rows}</w:tbl>"#
+    );
+    let list = pushed_header_wrap_list(720, &tbl, "BodyArea");
+    let p1_first = find(&list, 'a');
+    let p2_first = find_all(&list, 'b')
+        .into_iter()
+        .find(|g| g.0 == 1)
+        .expect("table continues onto page 2");
+    assert_eq!(p1_first.0, 0);
+    assert_eq!(p2_first.2, p1_first.2);
 }

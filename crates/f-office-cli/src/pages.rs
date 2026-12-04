@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use f_office::Page;
 
 use crate::args::PageRange;
-use crate::failure::{ErrorKind, Failure};
+use crate::failure::{Choice, ErrorKind, Failure, Piece, text};
 
 /// The pages of `pages`, from 1, or every page of a document of `count` pages.
 ///
@@ -29,12 +29,15 @@ pub(crate) fn page_span(
 
 /// The failure of the page `page` past the last page of a document of `count` pages.
 pub(crate) fn out_of_range(page: usize, count: usize) -> Failure {
-    Failure::new(
+    Failure::of(
         ErrorKind::PageOutOfRange,
-        format!(
-            "page {page} is past the last page: the document has {count} pages, so --pages takes \
-             pages from 1 to {count}"
-        ),
+        vec![
+            text(format!(
+                "page {page} is past the last page: the document has {count} pages, so "
+            )),
+            Piece::Choice(Choice::Pages),
+            text(format!(" takes pages from 1 to {count}")),
+        ],
     )
 }
 
@@ -84,23 +87,9 @@ impl PageChanges {
         }
     }
 
-    /// Whether no page differs.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.changed.is_empty() && self.added.is_empty() && self.removed.is_empty()
-    }
-
     /// The first and the last page of the second layout that changed or was added, if any.
     pub(crate) fn span(&self) -> Option<(usize, usize)> {
         let pages = self.changed.iter().chain(&self.added);
         Some((*pages.clone().min()?, *pages.max()?))
-    }
-}
-
-/// The pages from `first` to `last`, each from 1, as `--pages` takes them: `3` or `2-4`.
-pub(crate) fn pages_word(first: usize, last: usize) -> String {
-    if first == last {
-        first.to_string()
-    } else {
-        format!("{first}-{last}")
     }
 }

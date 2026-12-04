@@ -514,6 +514,11 @@ value = "Parts"
 [quirks.ArtPageBorders]
 value = "Pictures"
 
+# A page border's side of wave, doubleWave or dashDotStroked is a row of pieces, small pictures
+# of the side's color with masks of one bit a pixel, in a band of a fixed width.
+[quirks.PicturePageBorders]
+value = "Pieces"
+
 # A page border's line is rounded down to whole dots.
 [quirks.PageBorderLines]
 value = "Down"
@@ -900,6 +905,12 @@ value = "MovesWhole"
 # that a table of the body draws at a page's foot, and the cell's part ends below that line.
 [quirks.NestedPartFoot]
 value = "BelowLine"
+
+# A row of a table in a cell that starts the cell's part on a later page, whole or as a later
+# part of a row that splits, takes the table's top line or its cells' own top lines, with their
+# room, as a row that starts a page does, also below the outer table's line there.
+[quirks.NestedPartTop]
+value = "TableTop"
 
 # A floating table of the body breaks at the body's end as a table in the flow does; its rest
 # starts at the top of the next page's body, and the paragraphs after it go on on its last
@@ -1387,19 +1398,6 @@ value = "CellWidths"
 [quirks.SpacedTableBreaks]
 value = "AroundPagePart"
 
-# The columns of a table of automatic layout whose saved grid disagrees with its cells take the
-# cells' widths in twips when each cell's widest word, with the paragraph indents and the cell
-# margins, fits the columns that it spans, no cell holds a table, and the widths fit the room from the table's start to the text column's
-# right edge, less half the last cell's right line from mode 15, and with its right margin before.
-[quirks.AutofitGrid]
-value = "FittingCells"
-
-# The columns of a table of automatic layout whose saved grid is wider than its room keep their
-# least widths and share the rest of the room in proportion to their asked widths less their
-# least widths.
-[quirks.WideGrid]
-value = "LeastAndRest"
-
 # Before compatibility mode 15, under w:docGrid w:type="linesAndChars", w:adjustRightInd (on by
 # default) adds the column width's remainder modulo the character-grid step (Normal font size plus
 # w:charSpace) to the right indent of top-level body paragraphs.
@@ -1604,6 +1602,32 @@ value = "Nested"
 # lines nest at the joint, and of two that differ the side that runs on is over.
 [quirks.TableJoints]
 value = "Nested"
+
+# Of two lines of one width where two cells meet, a solid side over a dashed one, and of one
+# style the darker color.
+[quirks.CellLineTies]
+value = "SolidThenDarker"
+
+# The endnotes' separator goes to the next page with the first endnote when the first lines
+# of the endnote do not fit below it.
+[quirks.EndnoteSeparatorKeep]
+value = "WithFirstLines"
+
+# A dashed line below a table's last row starts its pieces, where no line down meets them, and
+# the squares at its passes 0.72 pt further left than the lines between rows.
+[quirks.ClosingDashStart]
+value = "Early"
+
+# A line of `dashSmallGap` is drawn as dashes of four widths and gaps of one width, fixed to the
+# page, and a paragraph border's line across has a square at each end.
+[quirks.SmallGapBorders]
+value = "PageDashes"
+
+# A page border's outer edge measured from the page lies its space from the page's edge, rounded
+# down to whole dots; measured from the text, the margin's edge and the space go to dots through
+# fixed-point points, as a line's start does, and the side's width lies outside that dot.
+[quirks.PageBorderEdges]
+value = "FloorAndFixedPoint"
 
 # The inks of every JPEG picture of four components, CMYK or YCCK, with or without a
 # profile, convert through the ink table; the profile and its header's intent change nothing.
@@ -1826,3 +1850,72 @@ value = "TwipCorners"
 # shrink by the rest.
 [quirks.MarkShrinkBefore15]
 value = "EveryLine"
+
+# What Word for Windows does with a file that has a fault of the package check, when it opens
+# the file without repair. Word refuses a part that is not XML, a
+# part in the folder `word` without a content type, a relationship to a comments part or a main
+# document that the package lacks, a relationship ID that two relationships share, an element
+# of a namespace that is neither known nor ignorable, an undeclared prefix in `mc:Ignorable`, an
+# `mc:AlternateContent` out of its form, a reference to a relationship that is missing or of
+# another type, and a comment reference to a comment that the comments part lacks. It opens a
+# file whose children stand in another order, lack or repeat a child, hold text, have an
+# attribute that their type does not declare, or name a style, a list, a comment range end, a
+# drawing ID or a bookmark ID amiss. The subjects that the base profile counts in files that
+# Word opens, such as a part in the folder `[trash]` without a content type, come before these
+# kinds.
+[open_outcomes.kinds]
+not-xml = "refuses"
+no-content-type = "refuses"
+duplicate-content-type = "refuses"
+target-missing = "refuses"
+duplicate-relationship-id = "refuses"
+child-order = "opens"
+child-missing = "opens"
+child-repeated = "opens"
+text-unexpected = "opens"
+attribute-unknown = "opens"
+namespace-unknown = "refuses"
+prefix-undeclared = "refuses"
+alternate-content = "refuses"
+no-such-style = "opens"
+no-such-numbering = "opens"
+no-such-comment = "refuses"
+comment-range-unpaired = "opens"
+no-such-relationship = "refuses"
+relationship-type-mismatch = "refuses"
+duplicate-drawing-id = "opens"
+duplicate-bookmark-id = "opens"
+
+# A table cell or a table row that holds nothing but its properties.
+[open_outcomes.subjects.child-missing]
+"w:tc/w:p" = "refuses"
+"w:tr/w:tc" = "refuses"
+
+# A run directly in the body, a text element directly in a paragraph and a paragraph in a run
+# make Word refuse the file; a justification in run properties and a setting of an older
+# edition it passes over.
+[open_outcomes.subjects.child-unexpected]
+"w:body/w:r" = "refuses"
+"w:p/w:t" = "refuses"
+"w:r/w:p" = "refuses"
+"w:rPr/w:jc" = "opens"
+"w:settings/w:uiCompat97To2003" = "opens"
+
+[open_outcomes.subjects.attribute-missing]
+"w:jc/@w:val" = "refuses"
+"w:numId/@w:val" = "refuses"
+"w:shd/@w:val" = "opens"
+"w:comment/@w:author" = "opens"
+
+# A justification that its type lacks makes Word refuse the file; a font size or a color that
+# does not parse, a width with a fraction, a negative space before, an on/off value that is not
+# one, the complex script hint and a date that is not a date it reads with a default.
+[open_outcomes.subjects.value-invalid]
+"w:jc/@w:val" = "refuses"
+"w:sz/@w:val" = "opens"
+"w:tblW/@w:w" = "opens"
+"w:spacing/@w:before" = "opens"
+"w:color/@w:val" = "opens"
+"w:b/@w:val" = "opens"
+"w:rFonts/@w:hint" = "opens"
+"w:comment/@w:date" = "opens"

@@ -8,8 +8,8 @@ use super::{CellFloor, Sides, align, band, heavier, row_height};
 use crate::body::Sections;
 use crate::grid::DOT;
 use crate::layout::testing::{
-    Fake, NORMAL, SINGLE, at, base, base_context, du, find, find_all, indented, lay_out,
-    on_base_with, p, pass_on, pass_with, pass_with_header, rects, table, x_du,
+    Fake, NORMAL, SINGLE, at, autofit_table, base, base_context, du, find, find_all, indented,
+    lay_out, on_base, on_base_with, p, pass_on, pass_with, pass_with_header, rects, table, x_du,
 };
 use crate::layout::{EarlierPass, Layout, SectionLayout};
 use crate::numbering::Numbering;
@@ -31,6 +31,7 @@ mod floating_tops;
 mod keeps;
 mod line_fills;
 mod nested_foot;
+mod nested_top;
 mod own_shading;
 mod pages;
 mod spaced_breaks;
@@ -908,6 +909,51 @@ fn picks_the_wider_line() {
     assert_eq!(heavier(None, None), None);
 }
 
+/// The colors of the filled boxes of the first page of `body` with the quirk `ties`, in the
+/// order drawn, as red, green and blue.
+fn tie_colors(body: &str, ties: crate::quirks::CellLineTies) -> Vec<(u8, u8, u8)> {
+    let target = on_base_with(|p| p.with_variant(ties));
+    let list = pass_with(body, (NORMAL, None), None, Numbering::default(), target).list;
+    list.pages()[0]
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Rect(r) => Some((r.color.r, r.color.g, r.color.b)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn draws_the_darker_of_two_equal_lines_where_cells_meet_on_a_target_that_does() {
+    // Every side of the tables is nil but the sides where their two cells meet: black on the
+    // upper or left cell and light blue on the lower or right cell, each 0.5 pt. Under
+    // `OwnSide` the lower cell's light blue is drawn between the rows, and the right cell's
+    // light blue lies over the left cell's black between the cells; under `SolidThenDarker`
+    // only black is drawn.
+    let nil = r#"<w:tblBorders><w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/><w:insideH w:val="nil"/><w:insideV w:val="nil"/></w:tblBorders>"#;
+    let cell = |side: &str, color: &str| {
+        format!(
+            r#"<w:tcPr><w:tcBorders><w:{side} {SINGLE} w:color="{color}"/></w:tcBorders></w:tcPr>{}"#,
+            p("a")
+        )
+    };
+    let (upper, lower) = (cell("bottom", "000000"), cell("top", "45B0E1"));
+    let (left, right) = (cell("right", "000000"), cell("left", "45B0E1"));
+    let rows: [(&str, &[&str]); 2] = [("", &[&upper]), ("", &[&lower])];
+    let across = table(nil, &[3000], &rows);
+    let row: [(&str, &[&str]); 1] = [("", &[&left, &right])];
+    let down = table(nil, &[1500, 1500], &row);
+    let blue = (0x45, 0xB0, 0xE1);
+    for body in [across, down] {
+        let own = tie_colors(&body, crate::quirks::CellLineTies::OwnSide);
+        assert_eq!(own.last(), Some(&blue), "{own:?}");
+        let darker = tie_colors(&body, crate::quirks::CellLineTies::SolidThenDarker);
+        assert!(!darker.is_empty(), "{darker:?}");
+        assert!(darker.iter().all(|c| *c == (0, 0, 0)), "{darker:?}");
+    }
+}
+
 #[test]
 fn moves_content_down_for_its_alignment() {
     let shifts = [
@@ -1143,6 +1189,56 @@ fn leaves_out_the_hidden_end_of_cell_mark() {
         p("b")
     ));
     assert_eq!(two, shown);
+}
+
+#[test]
+fn keeps_numbered_empty_paragraph_in_hidemark_cell() {
+    use crate::layout::testing::{on_base, parse, pass_with};
+    use crate::ns::W;
+    use crate::reader::PartReader;
+    let num_doc = parse(&format!(
+        r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="-"/></w:lvl></w:abstractNum><w:abstractNum w:abstractNumId="2"><w:lvl w:ilvl="0"><w:numFmt w:val="none"/><w:lvlText w:val=""/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="2"/></w:num></w:numbering>"#
+    ));
+    let styles = format!(
+        r#"{NORMAL}<w:style w:type="paragraph" w:styleId="MyBullet"><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr></w:style>"#
+    );
+    let after = |cell: &str| {
+        let mut reader = PartReader::new(&num_doc);
+        let numbering = Numbering::read(
+            &mut reader,
+            num_doc.root().unwrap(),
+            crate::reader::settings::ReaderSettings::base(),
+        );
+        let body = table("", &[2000], &[("", &[cell])]) + &p("z");
+        let list = pass_with(&body, (&styles, Some(15)), None, numbering, on_base()).list;
+        find(&list, 'z').2
+    };
+    let hidden = after(&format!("<w:tcPr><w:hideMark/></w:tcPr>{}<w:p/>", p("a")));
+    let direct = after(&format!(
+        r#"<w:tcPr><w:hideMark/></w:tcPr>{}<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr></w:p>"#,
+        p("a")
+    ));
+    let inherited = after(&format!(
+        r#"<w:tcPr><w:hideMark/></w:tcPr>{}<w:p><w:pPr><w:pStyle w:val="MyBullet"/></w:pPr></w:p>"#,
+        p("a")
+    ));
+    let canceled = after(&format!(
+        r#"<w:tcPr><w:hideMark/></w:tcPr>{}<w:p><w:pPr><w:pStyle w:val="MyBullet"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr></w:pPr></w:p>"#,
+        p("a")
+    ));
+    let none_fmt = after(&format!(
+        r#"<w:tcPr><w:hideMark/></w:tcPr>{}<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr></w:p>"#,
+        p("a")
+    ));
+    assert!(direct > hidden && inherited == direct && none_fmt == direct);
+    assert_eq!(canceled, hidden);
+    // A trailing empty numbered paragraph directly after a nested table still collapses.
+    let nested = table("", &[1000], &[("", &[&p("n")])]);
+    let nested_plain = after(&format!("{nested}<w:p/>"));
+    let nested_bullet = after(&format!(
+        r#"{nested}<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr></w:p>"#
+    ));
+    assert_eq!(nested_bullet, nested_plain);
 }
 
 #[test]
@@ -2793,7 +2889,7 @@ fn spaced_column_step(props: &str, columns: crate::quirks::SpacedColumns) -> i64
         )
     };
     let (a, b) = (cell("a"), cell("b"));
-    let body = table(&props, &[2000, 2000], &[("", &[&a, &b])]);
+    let body = autofit_table(&props, &[2000, 2000], &[("", &[&a, &b])]);
     let target = on_base_with(|p| p.with_variant(columns));
     let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
     find(&list, 'b').1 - find(&list, 'a').1
@@ -2811,27 +2907,22 @@ fn widens_a_spaced_column_to_its_cells_width_and_spacing_under_cell_widths() {
 }
 
 #[test]
-fn keeps_the_grid_columns_of_a_spaced_table_of_automatic_layout_under_cell_widths() {
-    // Without a fixed layout the columns fit their content in Word, and `CellWidths` keeps the
-    // grid.
+fn widens_a_spaced_autofit_column_to_its_cells_width_and_spacing_under_cell_widths() {
+    // Under unified autofit solving, `CellWidths` adds the same 3-spacing allowance to an
+    // explicit `tcW` column of a spaced autofit table.
     let grid = spaced_column_step("", crate::quirks::SpacedColumns::Grid);
     let widths = spaced_column_step("", crate::quirks::SpacedColumns::CellWidths);
-    assert_eq!(widths, grid);
+    assert_eq!(widths - grid, 50 * 3048);
 }
 
 /// The step from the text of the first to the text of the second of two cells of 3,000 twips,
-/// on the saved grid `grid`, in a table with the properties `props`, under the quirk `columns`.
-fn autofit_column_step(props: &str, grid: &[i64], columns: crate::quirks::AutofitGrid) -> i64 {
-    autofit_step_after("a", props, grid, columns)
+/// on the saved grid `grid`, in a table with the properties `props`.
+fn autofit_column_step(props: &str, grid: &[i64]) -> i64 {
+    autofit_step_after("a", props, grid)
 }
 
 /// [`autofit_column_step`] with the first cell's text `first`, which starts with "a".
-fn autofit_step_after(
-    first: &str,
-    props: &str,
-    grid: &[i64],
-    columns: crate::quirks::AutofitGrid,
-) -> i64 {
+fn autofit_step_after(first: &str, props: &str, grid: &[i64]) -> i64 {
     let cell = |text: &str| {
         format!(
             r#"<w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr>{}"#,
@@ -2839,59 +2930,46 @@ fn autofit_step_after(
         )
     };
     let (a, b) = (cell(first), cell("b"));
-    let body = table(props, grid, &[("", &[&a, &b])]);
-    let target = on_base_with(|p| p.with_variant(columns));
-    let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+    let body = autofit_table(props, grid, &[("", &[&a, &b])]);
+    let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), on_base()).list;
     find(&list, 'b').1 - find(&list, 'a').1
 }
 
 #[test]
-fn takes_the_cells_widths_of_an_autofit_table_whose_grid_disagrees_under_fitting_cells() {
-    // The grid of 1,500 twips a column disagrees with the cells of 3,000, which fit the text
-    // column: under `FittingCells` the second text starts 1,500 twips, 625 dots, further right,
-    // within the one dot of the device grid.
-    use crate::quirks::AutofitGrid::{FittingCells, Saved};
-    let saved = autofit_column_step("", &[1500, 1500], Saved);
-    let cells = autofit_column_step("", &[1500, 1500], FittingCells);
-    assert!((cells - saved - 625 * 3048).abs() <= 3048);
+fn takes_the_cells_widths_of_an_autofit_table_regardless_of_saved_grid() {
+    // An autofit table whose saved grid (1,500 twips) disagrees with its cells (3,000 twips)
+    // solves from the cells' widths; fixed layout keeps the saved grid.
+    let fixed = autofit_column_step(r#"<w:tblLayout w:type="fixed"/>"#, &[1500, 1500]);
+    let autofit = autofit_column_step("", &[1500, 1500]);
+    assert!((autofit - fixed - 625 * 3048).abs() <= 3048);
+    // Scrambling the saved grid changes nothing for an autofit table.
+    assert_eq!(autofit, autofit_column_step("", &[500, 4000]));
 }
 
 #[test]
-fn keeps_the_saved_grid_of_a_fixed_wide_or_unfitting_table_under_fitting_cells() {
-    // A fixed layout, a preferred width, and an indent that leaves the cells no room keep the
-    // grid.
-    use crate::quirks::AutofitGrid::{FittingCells, Saved};
-    let fixed = r#"<w:tblLayout w:type="fixed"/>"#;
-    let width = r#"<w:tblW w:w="5000" w:type="dxa"/>"#;
-    let indent = r#"<w:tblInd w:w="4000" w:type="dxa"/>"#;
-    for props in [fixed, width, indent] {
-        let saved = autofit_column_step(props, &[1500, 1500], Saved);
-        assert_eq!(
-            autofit_column_step(props, &[1500, 1500], FittingCells),
-            saved
-        );
-    }
+fn autofit_respects_explicit_tbl_w_and_indented_room() {
+    // Explicit tblW=5000 scales two equal 3000-twip cells down to 2500 twips each;
+    // a 4000-twip indent reduces the room so the 6000-twip cells shrink to fit the room.
+    let natural = autofit_column_step("", &[1500, 1500]);
+    let scaled_w = autofit_column_step(r#"<w:tblW w:w="5000" w:type="dxa"/>"#, &[1500, 1500]);
+    assert!((scaled_w - 2500 * Length::UNITS_PER_TWIP).abs() <= 3048);
+    let indented = autofit_column_step(r#"<w:tblInd w:w="4000" w:type="dxa"/>"#, &[1500, 1500]);
+    assert!(indented < natural, "{indented} vs {natural}");
 }
 
 #[test]
-fn keeps_the_saved_grid_where_a_word_is_wider_than_its_cell_under_fitting_cells() {
-    // A word of 60 letters, wider than the first cell of 3,000 twips, is a least width that the
-    // cell does not hold: Word widened that column for it, so the saved grid stays.
-    use crate::quirks::AutofitGrid::{FittingCells, Saved};
-    let word = "a".repeat(60);
-    let saved = autofit_step_after(&word, "", &[1500, 1500], Saved);
-    assert_eq!(
-        autofit_step_after(&word, "", &[1500, 1500], FittingCells),
-        saved
-    );
+fn autofit_widens_column_when_unbroken_word_exceeds_cell_width() {
+    // A 60-letter word in column 0 exceeds its 3,000-twip tcW, widening column 0 beyond 3,000.
+    let short = autofit_step_after("a", "", &[1500, 1500]);
+    let long = autofit_step_after(&"a".repeat(60), "", &[1500, 1500]);
+    assert!(long > short, "{long} vs {short}");
 }
 
 #[test]
-fn keeps_the_saved_grid_where_a_cell_over_both_columns_holds_a_wider_word_under_fitting_cells() {
-    // A word of 140 letters in a cell over both columns is wider than the two cells of 3,000
-    // twips together, so the saved grid stays; a short word there lets the cells' widths in.
-    use crate::quirks::AutofitGrid::{FittingCells, Saved};
-    let step = |letters: usize, columns| {
+fn autofit_propagates_spanned_word_wider_than_combined_cells() {
+    // A word of 140 letters in a 2-column spanned cell exceeds the combined 6,000 twips of
+    // both columns and widens them proportionally; a 4-letter word leaves them at 3,000 twips.
+    let step = |letters: usize| {
         let cell = |text: &str| {
             format!(
                 r#"<w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr>{}"#,
@@ -2903,13 +2981,11 @@ fn keeps_the_saved_grid_where_a_cell_over_both_columns_holds_a_wider_word_under_
             p(&"x".repeat(letters))
         );
         let (a, b) = (cell("a"), cell("b"));
-        let body = table("", &[1500, 1500], &[("", &[&spanned]), ("", &[&a, &b])]);
-        let target = on_base_with(|p| p.with_variant(columns));
-        let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+        let body = autofit_table("", &[1500, 1500], &[("", &[&spanned]), ("", &[&a, &b])]);
+        let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), on_base()).list;
         find(&list, 'b').1 - find(&list, 'a').1
     };
-    assert_eq!(step(140, FittingCells), step(140, Saved));
-    assert_ne!(step(4, FittingCells), step(4, Saved));
+    assert!(step(140) > step(4), "{} vs {}", step(140), step(4));
 }
 
 #[test]
@@ -3112,6 +3188,64 @@ fn drops_space_before_on_leading_cell_break_in_mode_15_only() {
     for (mode, valign, c1, c2, expected) in cases {
         assert_eq!(delta(mode, valign, c1, c2), expected);
     }
+}
+
+#[test]
+fn drops_list_label_and_first_indent_on_leading_cell_break_in_mode_15_only() {
+    use crate::layout::testing::find_all;
+    use crate::quirks::CellBreak;
+
+    let num_xml = concat!(
+        r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0">"#,
+        r#"<w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>"#,
+        r#"<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>"#,
+        r#"<w:rPr><w:sz w:val="36"/></w:rPr>"#,
+        r#"</w:lvl></w:abstractNum>"#,
+        r#"<w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+    );
+    let num_doc =
+        f_office_xml::Document::parse(num_xml.as_bytes(), &f_office_xml::Limits::default())
+            .unwrap();
+    let numbering = Numbering::read(
+        &mut crate::reader::PartReader::new(&num_doc),
+        num_doc.root().unwrap(),
+        crate::ReaderSettings::base(),
+    );
+    let target = on_base_with(|p| p.with_variant(CellBreak::Ignored));
+    let run = |mode: u32, cell: &str| {
+        let body = format!(
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="6000"/></w:tblGrid><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>"#
+        );
+        pass_with(&body, (NORMAL, Some(mode)), None, numbering.clone(), target).list
+    };
+
+    // Mode 15 leading page break in a numbered cell drops label "1." (and its taller height)
+    // while still incrementing the list counter so the next item gets "2.".
+    let p_num_br = concat!(
+        r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>"#,
+        r#"<w:r><w:br w:type="page"/><w:t>a</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>"#,
+        r#"<w:r><w:t>b</w:t></w:r></w:p>"#,
+    );
+    let m15 = run(15, p_num_br);
+    let m14 = run(14, p_num_br);
+    assert_eq!(
+        (
+            find_all(&m15, '1').len(),
+            find_all(&m15, '2').len(),
+            find_all(&m14, '1').len(),
+        ),
+        (0, 1, 1)
+    );
+    // Dropping the 18 pt label lowers the first line's height in mode 15 relative to mode 14.
+    assert!(find(&m15, 'b').2 < find(&m14, 'b').2);
+
+    // Mode 15 leading page break clears firstLine and hanging indents on plain paragraphs.
+    let plain_fl = r#"<w:p><w:pPr><w:ind w:firstLine="720"/></w:pPr><w:r><w:br w:type="page"/><w:t>a</w:t></w:r></w:p>"#;
+    let plain_hg = r#"<w:p><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr><w:r><w:br w:type="page"/><w:t>a</w:t></w:r></w:p>"#;
+    assert!(find(&run(15, plain_fl), 'a').1 < find(&run(14, plain_fl), 'a').1);
+    assert!(find(&run(15, plain_hg), 'a').1 > find(&run(14, plain_hg), 'a').1);
 }
 
 #[test]
@@ -3324,14 +3458,8 @@ fn realigns_inline_table_across_mirrored_pages_and_columns() {
 
 /// The step in twips from the text of the first to the text of the second cell of a table of
 /// automatic layout in mode 15 in a text column of 9,360 twips, whose cells ask for `cells` twips
-/// on a saved grid `grid`, holding the texts `first` and "b", under the quirk `wide`.
-fn wide_grid_step(
-    props: &str,
-    first: &str,
-    cells: [i64; 2],
-    grid: [i64; 2],
-    wide: crate::quirks::WideGrid,
-) -> i64 {
+/// on a saved grid `grid`, holding the texts `first` and "b".
+fn autofit_room_step(props: &str, first: &str, cells: [i64; 2], grid: [i64; 2]) -> i64 {
     let section = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#;
     let cell = |width: i64, text: &str| {
         format!(
@@ -3340,65 +3468,46 @@ fn wide_grid_step(
         )
     };
     let (a, b) = (cell(cells[0], first), cell(cells[1], "b"));
-    let body = table(props, &grid, &[("", &[&a, &b])]) + section;
-    let target = on_base_with(|p| p.with_variant(wide));
+    let body = autofit_table(props, &grid, &[("", &[&a, &b])]) + section;
     let list = pass_with(
         &body,
         (NORMAL, Some(15)),
         None,
         Numbering::default(),
-        target,
+        on_base(),
     )
     .list;
     (find(&list, 'b').1 - find(&list, 'a').1) / Length::UNITS_PER_TWIP
 }
 
 #[test]
-fn narrows_a_grid_wider_than_its_room_to_the_room_under_least_and_rest() {
-    // Cells of 9,000 and 3,000 twips on the same grid ask for 12,000 twips in a room of 9,360:
-    // under `LeastAndRest` each column keeps its least width, one letter and the cell margins,
-    // and the columns share the rest in proportion to 9,000 and 3,000 less those, so that the
-    // first column is about 7,000 twips wide. The saved grid keeps 9,000.
-    use crate::quirks::WideGrid::{LeastAndRest, Saved};
-    assert_eq!(
-        wide_grid_step("", "a", [9000, 3000], [9000, 3000], Saved),
-        9000
-    );
-    let narrowed = wide_grid_step("", "a", [9000, 3000], [9000, 3000], LeastAndRest);
+fn narrows_wide_autofit_cells_to_room_preserving_minimum_widths() {
+    // Cells of 9,000 and 3,000 twips ask for 12,000 twips in a room of 9,360: each column keeps
+    // its least width and shares the rest proportionally to `asked - min`, putting column 0 near
+    // 7,000 twips regardless of the saved grid.
+    let narrowed = autofit_room_step("", "a", [9000, 3000], [9000, 3000]);
     assert!((6950..=7030).contains(&narrowed), "{narrowed}");
-    // A long word in the first cell raises its least width, so the first column keeps more.
-    let long = wide_grid_step(
-        "",
-        &"a".repeat(40),
-        [9000, 3000],
-        [9000, 3000],
-        LeastAndRest,
+    assert_eq!(
+        narrowed,
+        autofit_room_step("", "a", [9000, 3000], [3000, 3000])
     );
+    // A long word in the first cell raises its least width, so the first column keeps more.
+    let long = autofit_room_step("", &"a".repeat(40), [9000, 3000], [9000, 3000]);
     assert!(long > narrowed, "{long} {narrowed}");
 }
 
 #[test]
-fn keeps_a_grid_that_fits_its_room_or_whose_least_widths_do_not_under_least_and_rest() {
-    // A grid of 6,000 twips fits the room, and a word of 200 letters is wider than the room:
-    // both keep the saved grid.
-    use crate::quirks::WideGrid::{LeastAndRest, Saved};
-    for (first, cells, grid) in [
-        ("a", [9000, 3000], [3000, 3000]),
-        (&*"a".repeat(200), [9000, 3000], [9000, 3000]),
-    ] {
-        assert_eq!(
-            wide_grid_step("", first, cells, grid, LeastAndRest),
-            wide_grid_step("", first, cells, grid, Saved)
-        );
-    }
+fn scales_overflow_min_width_proportionally_to_room() {
+    // A 200-letter word in column 0 exceeds the 9,360-twip room; column 0 takes nearly all of
+    // the room while column 1 keeps its padding + scaled content.
+    let step = autofit_room_step("", &"a".repeat(200), [9000, 3000], [9000, 3000]);
+    assert!(step > 8500 && step < 9360, "{step}");
 }
 
 #[test]
-fn keeps_a_grid_as_wide_as_the_text_column_with_thick_lines_under_least_and_rest() {
-    // A right-to-left table whose grid fills the text column of 9,360 twips exactly, with outer
-    // and inside lines of 1.5 pt: its room less half its lines and its leading shift is a little
-    // narrower than the column, but the grid stays within the column, so it keeps its grid.
-    use crate::quirks::WideGrid::{LeastAndRest, Saved};
+fn narrows_full_width_rtl_table_with_thick_borders_to_mode_15_room() {
+    // An RTL autofit table in mode 15 whose cells ask for 4,680 + 4,680 = 9,360 twips with 1.5 pt
+    // outer borders narrows to `9360 - ceil(15) - ceil(15) = 9330` (4,665 each).
     let line =
         |side: &str| format!(r#"<w:{side} w:val="single" w:sz="12" w:space="0" w:color="auto"/>"#);
     let props = format!(
@@ -3407,10 +3516,8 @@ fn keeps_a_grid_as_wide_as_the_text_column_with_thick_lines_under_least_and_rest
         line("right"),
         line("insideV")
     );
-    assert_eq!(
-        wide_grid_step(&props, "a", [4680, 4680], [4680, 4680], LeastAndRest),
-        wide_grid_step(&props, "a", [4680, 4680], [4680, 4680], Saved)
-    );
+    let step = autofit_room_step(&props, "a", [4680, 4680], [4680, 4680]);
+    assert!((step.abs() - 4665).abs() <= 2, "{step}");
 }
 
 fn cell_nested_wrap_doc(
@@ -3528,4 +3635,198 @@ fn cell_floor_uses_fitted_autofit_height_and_modern_bottom_distance() {
         find(&autofit, 'r').2,
         find(&fixed, 'r').2
     );
+}
+
+fn cell_effect_doc(
+    valign: &str,
+    wrap: &str,
+    eff_b_emu: i64,
+    dist_b_emu: i64,
+    tall: bool,
+) -> String {
+    let va = if valign.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<w:vAlign w:val="{valign}"/>"#)
+    };
+    let tr_h = if tall {
+        r#"<w:trPr><w:trHeight w:val="1600" w:hRule="atLeast"/></w:trPr>"#
+    } else {
+        ""
+    };
+    let drawing = format!(
+        r#"<w:r><w:drawing><wp:anchor distT="0" distB="{dist_b_emu}" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>101600</wp:posOffset></wp:positionV><wp:extent cx="635000" cy="508000"/><wp:effectExtent l="0" t="0" r="0" b="{eff_b_emu}"/>{wrap}<wp:docPr id="1" name="s"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="635000" cy="508000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"#
+    );
+    format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid><w:tr>{tr_h}<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/>{va}</w:tcPr><w:p>{drawing}<w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>r</w:t></w:r></w:p>"#
+    )
+}
+
+#[test]
+fn cell_floor_includes_effect_extent_and_wrap_bottom_for_vertical_alignment() {
+    let none = "<wp:wrapNone/>";
+    let sq = r#"<wp:wrapSquare wrapText="bothSides"/>"#;
+    // 12 pt = 152,400 EMU = 50 dots at 300 dpi (half = 6 pt = 25 dots).
+    let twelve = 152_400;
+
+    // wrapNone + effectExtent.b = 12 pt shifts centered cell up by 6 pt (25 dots) and
+    // bottom-aligned cell up by 12 pt (50 dots) in modes 14 and 15, without growing row height.
+    for mode in [14, 15] {
+        let ctr_0 = lay_out(
+            &cell_effect_doc("center", none, 0, 0, true),
+            SINGLE,
+            Some(mode),
+        );
+        let ctr_12 = lay_out(
+            &cell_effect_doc("center", none, twelve, 0, true),
+            SINGLE,
+            Some(mode),
+        );
+        assert_eq!(
+            (
+                find(&ctr_0, 'a').2 - find(&ctr_12, 'a').2,
+                find(&ctr_0, 'r').2
+            ),
+            (25, find(&ctr_12, 'r').2),
+            "m{mode}"
+        );
+    }
+    let bot_0 = lay_out(
+        &cell_effect_doc("bottom", none, 0, 0, true),
+        SINGLE,
+        Some(15),
+    );
+    let bot_12 = lay_out(
+        &cell_effect_doc("bottom", none, twelve, 0, true),
+        SINGLE,
+        Some(15),
+    );
+    assert_eq!(find(&bot_0, 'a').2 - find(&bot_12, 'a').2, 50);
+
+    // In mode 14, wrapSquare effectExtent.b (12 pt) and distB (12 pt) still count in vAlign
+    // centering (25 dots each), while NOT extending row height in top-aligned rows.
+    let sq_m14_0 = lay_out(&cell_effect_doc("center", sq, 0, 0, true), SINGLE, Some(14));
+    let sq_m14_eff = lay_out(
+        &cell_effect_doc("center", sq, twelve, 0, true),
+        SINGLE,
+        Some(14),
+    );
+    let sq_m14_dist = lay_out(
+        &cell_effect_doc("center", sq, 0, twelve, true),
+        SINGLE,
+        Some(14),
+    );
+    let row_m14_0 = lay_out(&cell_effect_doc("", sq, 0, 0, false), SINGLE, Some(14));
+    let row_m14_both = lay_out(
+        &cell_effect_doc("", sq, twelve, twelve, false),
+        SINGLE,
+        Some(14),
+    );
+    assert_eq!(
+        (
+            find(&sq_m14_0, 'a').2 - find(&sq_m14_eff, 'a').2,
+            find(&sq_m14_0, 'a').2 - find(&sq_m14_dist, 'a').2,
+            find(&row_m14_0, 'r').2,
+        ),
+        (25, 25, find(&row_m14_both, 'r').2)
+    );
+}
+
+#[test]
+fn table_cell_empty_mark_matching_doc_defaults_yields_to_normal_before_mode_15() {
+    use crate::body::Body;
+    use crate::layout::testing::{Fake, base_context, on_base, parse, sections_of, table};
+    use crate::layout::{Context, Layout, Stories};
+    use crate::quirks::BodyFieldResults;
+    use crate::reader::PartReader;
+    use crate::reader::settings::ReaderSettings;
+    use crate::styles::{FontTable, Settings, Styles, Theme};
+    use crate::text::{Shaper, ShaperSettings};
+
+    let styles_xml = format!(
+        r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>
+        <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:sz w:val="36"/></w:rPr></w:style>
+        <w:style w:type="paragraph" w:styleId="StyleA"><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="28"/></w:rPr></w:style>
+        <w:style w:type="paragraph" w:styleId="StyleB"><w:basedOn w:val="Normal"/></w:style>
+        {NORMAL}
+        <w:style w:type="table" w:styleId="CustomTbl"><w:basedOn w:val="TableNormal"/><w:rPr><w:sz w:val="30"/></w:rPr></w:style>
+        </w:styles>"#
+    );
+    let styles_doc = parse(&styles_xml);
+    let styles = Styles::read(
+        &mut PartReader::new(&styles_doc),
+        styles_doc.root().unwrap(),
+    );
+    let make_doc = |tbl_style: &str, p_style: &str, empty_sz: u32| {
+        let p_sty = if p_style.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<w:pStyle w:val="{p_style}"/>"#)
+        };
+        let r1 = format!(
+            r#"<w:p><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>a</w:t></w:r></w:p><w:p><w:pPr>{p_sty}<w:rPr><w:sz w:val="{empty_sz}"/></w:rPr></w:pPr></w:p>"#
+        );
+        let r2 = r#"<w:p><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>b</w:t></w:r></w:p>"#;
+        let tp = format!(r#"<w:tblStyle w:val="{tbl_style}"/><w:tblW w:w="4000" w:type="dxa"/>"#);
+        table(&tp, &[4000], &[("", &[&r1]), ("", &[r2])])
+    };
+    let gap = |body_xml: &str, settings_inner: &str| {
+        let s_xml = format!(
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{settings_inner}</w:settings>"#
+        );
+        let s_doc = parse(&s_xml);
+        let settings = Settings::read(&mut PartReader::new(&s_doc), s_doc.root().unwrap());
+        let (device, quirks) = on_base();
+        let b_xml = format!(
+            r#"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{body_xml}</w:body>"#
+        );
+        let b_doc = parse(&b_xml);
+        let body = Body::read(
+            &mut PartReader::new(&b_doc),
+            b_doc.root().unwrap(),
+            (
+                ReaderSettings::of(&quirks).with_body_results(BodyFieldResults::ComputesFields),
+                settings.mode_rules,
+            ),
+        );
+        let headers = Stories::default();
+        let sections = sections_of(&body, &headers);
+        let context = Context {
+            device,
+            quirks,
+            ..base_context(&styles, &settings)
+        };
+        let stories = context.for_stories();
+        let (theme, table_fonts) = (Theme::default(), FontTable::default());
+        let shaper = ShaperSettings::of(&settings, &quirks, device.dot_size());
+        let list = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&Fake, &theme, &table_fonts, &shaper),
+        )
+        .run_with_wraps(&body)
+        .list;
+        find(&list, 'b').2 - find(&list, 'a').2
+    };
+    let s14 = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="14"/></w:compat>"#;
+    let s14_ovr = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="14"/><w:compatSetting w:name="overrideTableStyleFontSizeAndJustification" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/></w:compat>"#;
+    let s15 = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>"#;
+
+    let base_doc = make_doc("TableNormal", "", 22);
+    let m14 = gap(&base_doc, s14);
+    let m14_ovr = gap(&base_doc, s14_ovr);
+    let m15 = gap(&base_doc, s15);
+    assert!(
+        m14 > m15,
+        "mode 14 without override yields to Normal: {m14} vs {m15}"
+    );
+    assert_eq!(
+        m14_ovr, m15,
+        "overrideTableStyleFontSizeAndJustification=1 keeps direct sz"
+    );
+    assert_eq!(gap(&make_doc("TableNormal", "StyleB", 22), s14), m14);
+    assert_eq!(gap(&make_doc("TableNormal", "StyleA", 22), s14), m15);
+    assert_eq!(gap(&make_doc("CustomTbl", "", 22), s14), m15);
+    assert!(gap(&make_doc("TableNormal", "", 20), s14) < m15);
 }
