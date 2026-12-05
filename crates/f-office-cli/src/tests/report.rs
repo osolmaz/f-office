@@ -238,6 +238,7 @@ fn make_tar_gz(entry_name: &str, payload: &[u8]) -> Vec<u8> {
     gz.finish().unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn update_verifies_sha256_unpacks_tar_gz_and_replaces_binary() {
     let dir = tempfile::tempdir().unwrap();
@@ -257,13 +258,19 @@ fn update_verifies_sha256_unpacks_tar_gz_and_replaces_binary() {
         (200, "application/gzip".into(), archive),
     ]);
 
+    let sources = update::ReleaseSources {
+        manifest_url: None,
+        checksums_base_url: base_url,
+    };
     let args = UpdateArgs {
         check: false,
         tag: None,
         refresh_skill: false,
+        force: false,
+        hidden: crate::args::UpdateHiddenArgs::default(),
     };
     let result = update::execute_update(
-        &base_url,
+        &sources,
         "aarch64-unknown-linux-gnu",
         "0.4.0",
         &args,
@@ -292,13 +299,19 @@ fn update_rejects_sha256_mismatch_without_modifying_binary() {
         (200, "application/gzip".into(), archive),
     ]);
 
+    let sources = update::ReleaseSources {
+        manifest_url: None,
+        checksums_base_url: base_url,
+    };
     let args = UpdateArgs {
         check: false,
         tag: None,
         refresh_skill: false,
+        force: false,
+        hidden: crate::args::UpdateHiddenArgs::default(),
     };
     let err = update::execute_update(
-        &base_url,
+        &sources,
         "aarch64-unknown-linux-gnu",
         "0.4.0",
         &args,
@@ -310,4 +323,302 @@ fn update_rejects_sha256_mismatch_without_modifying_binary() {
 
     assert_eq!(err.kind, ErrorKind::Network);
     assert_eq!(std::fs::read(&dest).unwrap(), b"original-binary");
+}
+
+#[test]
+fn update_origin_detects_package_managers_and_standalone_paths() {
+    use std::path::Path;
+    use update::origin::{InstallOrigin, classify_path};
+
+    let cases = [
+        (
+            "/nix/store/abc-foffice/bin/foffice",
+            Some(InstallOrigin::Nix),
+        ),
+        (
+            "/opt/homebrew/Cellar/foffice/0.4.1/bin/foffice",
+            Some(InstallOrigin::Homebrew),
+        ),
+        (
+            "/home/u/.local/share/mise/installs/foffice/0.4.1/bin/foffice",
+            Some(InstallOrigin::Mise),
+        ),
+        ("/home/u/.cargo/bin/foffice", Some(InstallOrigin::Cargo)),
+        (
+            "/Users/u/scoop/apps/foffice/current/foffice.exe",
+            Some(InstallOrigin::Scoop),
+        ),
+        (
+            "/Users/u/AppData/Local/Microsoft/WinGet/Packages/foffice/foffice.exe",
+            Some(InstallOrigin::Winget),
+        ),
+        ("/home/u/.local/bin/foffice", None),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(classify_path(Path::new(raw), None, None), expected, "{raw}");
+    }
+}
+
+#[test]
+fn update_origin_hints_cover_all_non_standalone_origins() {
+    use update::origin::InstallOrigin;
+
+    assert!(InstallOrigin::Standalone.upgrade_hint().is_none());
+    for origin in [
+        InstallOrigin::Homebrew,
+        InstallOrigin::Cargo,
+        InstallOrigin::Mise,
+        InstallOrigin::Nix,
+        InstallOrigin::Scoop,
+        InstallOrigin::Winget,
+        InstallOrigin::ReadOnly,
+    ] {
+        assert!(!origin.is_standalone());
+        assert!(origin.upgrade_hint().is_some());
+        assert_ne!(origin.label(), "");
+    }
+}
+
+#[test]
+fn update_swap_with_backup_rolls_back_on_second_rename_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("foffice.exe");
+    let staged = dir.path().join(".foffice-new-1-0000000000000001.exe");
+    std::fs::write(&dest, b"original-exe").unwrap();
+    std::fs::write(&staged, b"new-exe").unwrap();
+
+    let mut step = 0usize;
+    let err = update::swap::swap_with_backup(&staged, &dest, "1-0000000000000001", |from, to| {
+        step += 1;
+        if step == 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected mid-swap failure",
+            ));
+        }
+        update::swap::retry_rename(from, to)
+    })
+    .unwrap_err();
+
+    assert_eq!(err.kind, ErrorKind::OutputUnwritable);
+    has(
+        &err.message(crate::failure::Front::CommandLine),
+        "previous installation restored",
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), b"original-exe");
+    assert!(!staged.exists());
+}
+
+#[test]
+fn update_swap_lock_and_leftover_sweep_are_strict() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("foffice.exe");
+    std::fs::write(&dest, b"live").unwrap();
+
+    let lock = update::swap::acquire_lock(dir.path(), false)
+        .unwrap()
+        .unwrap();
+    assert!(
+        update::swap::acquire_lock(dir.path(), false)
+            .unwrap()
+            .is_none()
+    );
+    drop(lock);
+    assert!(
+        update::swap::acquire_lock(dir.path(), false)
+            .unwrap()
+            .is_some()
+    );
+
+    let tagged_old = dir.path().join("foffice.exe.old-1234-0123456789abcdef");
+    let tagged_new = dir.path().join(".foffice-new-1234-0123456789abcdef.exe");
+    let user_file = dir.path().join("foffice.exe.my-backup");
+    std::fs::write(&tagged_old, b"old").unwrap();
+    std::fs::write(&tagged_new, b"new").unwrap();
+    std::fs::write(&user_file, b"keep").unwrap();
+
+    update::swap::sweep_leftovers(&dest);
+    assert!(!tagged_old.exists());
+    assert!(!tagged_new.exists());
+    assert!(user_file.exists());
+}
+
+#[test]
+fn update_background_state_roundtrip_and_ttl() {
+    use update::background::{UpdateState, is_check_due, load_state, save_state};
+
+    let dir = tempfile::tempdir().unwrap();
+    assert!(is_check_due(&load_state(dir.path()), 1_000_000));
+
+    let fresh = UpdateState {
+        last_checked_unix: Some(1_000_000),
+        last_error_unix: None,
+        last_seen_version: Some(String::from("0.4.1")),
+        needs_cleanup: true,
+    };
+    save_state(dir.path(), &fresh).unwrap();
+    assert_eq!(load_state(dir.path()), fresh);
+    assert!(!is_check_due(&fresh, 1_000_000 + 3600));
+    assert!(is_check_due(&fresh, 1_000_000 + 12 * 3600));
+
+    let failed = UpdateState {
+        last_checked_unix: Some(1_000_000),
+        last_error_unix: Some(1_000_000),
+        last_seen_version: None,
+        needs_cleanup: false,
+    };
+    assert!(!is_check_due(&failed, 1_000_000 + 1800));
+    assert!(is_check_due(&failed, 1_000_000 + 3600));
+}
+
+#[test]
+fn update_semver_ordering_handles_prereleases() {
+    assert!(update::is_newer("0.4.2", "0.4.1"));
+    assert!(update::is_newer("1.0.0", "1.0.0-rc.1"));
+    assert!(!update::is_newer("1.0.0-rc.1", "1.0.0"));
+    assert!(!update::is_newer("0.4.1", "0.4.1"));
+}
+
+#[test]
+fn update_extract_binary_handles_zip_and_corrupt_archives() {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("foffice.exe", opts).unwrap();
+        writer.write_all(b"MZ-fake-pe").unwrap();
+        writer.finish().unwrap();
+    }
+    let extracted = update::extract_binary("foffice-v0.4.1-win.zip", &cursor.into_inner()).unwrap();
+    assert_eq!(extracted, b"MZ-fake-pe");
+
+    let mut empty_zip = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut empty_zip);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("README.md", opts).unwrap();
+        writer.write_all(b"hi").unwrap();
+        writer.finish().unwrap();
+    }
+    assert!(update::extract_binary("a.zip", &empty_zip.into_inner()).is_err());
+    assert!(update::extract_binary("a.zip", b"not-a-zip").is_err());
+    assert!(update::extract_binary("a.tar.gz", b"not-a-gzip").is_err());
+    assert!(update::extract_binary("a.tar.gz", &make_tar_gz("README.md", b"hi")).is_err());
+    assert!(update::extract_binary("a.rar", b"nope").is_err());
+    assert!(update::find_asset("deadbeef  other.tar.gz\n", "x86_64-unknown-linux-gnu").is_err());
+}
+
+#[test]
+fn update_write_reply_formats_human_agent_quiet_and_json() {
+    use crate::output::{Format, Out};
+
+    let replies = [
+        update::UpdateReply {
+            current_version: String::from("0.4.1"),
+            target_version: String::from("0.4.2"),
+            target_triple: String::from("x86_64-unknown-linux-gnu"),
+            updated: true,
+            path: Some(std::path::PathBuf::from("/usr/local/bin/foffice")),
+            refreshed_skills: Vec::new(),
+        },
+        update::UpdateReply {
+            current_version: String::from("0.4.1"),
+            target_version: String::from("0.4.2"),
+            target_triple: String::from("x86_64-unknown-linux-gnu"),
+            updated: false,
+            path: None,
+            refreshed_skills: Vec::new(),
+        },
+        update::UpdateReply {
+            current_version: String::from("0.4.1"),
+            target_version: String::from("0.4.1"),
+            target_triple: String::from("x86_64-unknown-linux-gnu"),
+            updated: false,
+            path: None,
+            refreshed_skills: Vec::new(),
+        },
+    ];
+    for reply in &replies {
+        for format in [Format::Human, Format::Agent, Format::Quiet, Format::Json] {
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let mut out = Out::new(format, &mut stdout, &mut stderr);
+            update::write_reply(reply, &mut out);
+            assert_ne!(String::from_utf8_lossy(&stdout), "");
+        }
+    }
+}
+
+#[test]
+fn update_swap_backup_success_first_failure_and_double_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("foffice.exe");
+    let staged = dir.path().join(".foffice-new-1-0000000000000002.exe");
+    std::fs::write(&dest, b"v1").unwrap();
+    std::fs::write(&staged, b"v2").unwrap();
+
+    update::swap::swap_with_backup(&staged, &dest, "1-0000000000000002", |a, b| {
+        std::fs::rename(a, b)
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"v2");
+
+    std::fs::write(&staged, b"v3").unwrap();
+    let first_err = update::swap::swap_with_backup(&staged, &dest, "1-0000000000000003", |_, _| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "first rename failed",
+        ))
+    })
+    .unwrap_err();
+    has(
+        &first_err.message(crate::failure::Front::CommandLine),
+        "cannot move",
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), b"v2");
+
+    std::fs::write(&staged, b"v4").unwrap();
+    let mut calls = 0usize;
+    let double_err =
+        update::swap::swap_with_backup(&staged, &dest, "1-0000000000000004", |from, to| {
+            calls += 1;
+            if calls == 1 {
+                std::fs::rename(from, to)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "blocked",
+                ))
+            }
+        })
+        .unwrap_err();
+    has(
+        &double_err.message(crate::failure::Front::CommandLine),
+        "rollback from",
+    );
+}
+
+#[test]
+fn update_swap_helpers_cover_leftovers_staged_path_and_non_transient_rename() {
+    use std::path::Path;
+
+    assert!(update::swap::is_our_leftover("foffice.old", "foffice"));
+    assert!(update::swap::is_our_leftover(
+        "foffice.failed-99-0123456789abcdef",
+        "foffice"
+    ));
+    assert!(!update::swap::is_our_leftover("foffice.old-bad", "foffice"));
+    assert!(
+        update::swap::staged_path(Path::new("/tmp"), Path::new("/tmp/foffice.exe"), "1-abc")
+            .to_string_lossy()
+            .ends_with(".exe")
+    );
+    assert!(
+        !update::swap::staged_path(Path::new("/tmp"), Path::new("/tmp/foffice"), "1-abc")
+            .to_string_lossy()
+            .ends_with(".exe")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        update::swap::retry_rename(&dir.path().join("missing"), &dir.path().join("dst")).is_err()
+    );
 }

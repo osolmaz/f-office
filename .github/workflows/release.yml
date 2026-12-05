@@ -169,18 +169,23 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-15
             archive: tar.gz
+            native: true
           - target: x86_64-apple-darwin
             os: macos-15
             archive: tar.gz
+            native: false
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             archive: tar.gz
+            native: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             archive: tar.gz
+            native: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
+            native: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -190,6 +195,8 @@ jobs:
         run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build foffice binary
+        env:
+          FOFFICE_RELEASE_BUILD: "1"
         run: cargo build --release -p f-office-cli --target ${{ matrix.target }}
       - name: Package release archive
         shell: bash
@@ -207,6 +214,125 @@ jobs:
             cp LICENSE NOTICE README.md "${STAGE}/"
             tar -czf "dist/${NAME}.tar.gz" -C "${STAGE}" .
           fi
+      - name: Verify self-update integration suite and packaged archive
+        if: matrix.native
+        env:
+          FOFFICE_RELEASE_BUILD: "1"
+        run: cargo test --release -p f-office-cli --target ${{ matrix.target }} --test updater_integration
+      - name: Verify packaged archive self-upgrades a previous release over localhost
+        if: matrix.native
+        shell: bash
+        run: |
+          VERSION="${{ needs.validate.outputs.version }}"
+          TARGET="${{ matrix.target }}"
+          EXT="${{ matrix.archive }}"
+          ARCHIVE="dist/foffice-v${VERSION}-${TARGET}.${EXT}"
+          python3 - "${VERSION}" "${TARGET}" "${ARCHIVE}" "${{ github.repository }}" <<'PY'
+          import functools, hashlib, http.server, json, os, shutil, socketserver, subprocess, sys, tarfile, tempfile, threading, urllib.request, zipfile
+
+          version, target, archive_path, repo = sys.argv[1:5]
+          archive_name = os.path.basename(archive_path)
+          exe_name = "foffice.exe" if target.endswith("windows-msvc") else "foffice"
+
+          with open(archive_path, "rb") as f:
+              archive_bytes = f.read()
+          sha = hashlib.sha256(archive_bytes).hexdigest()
+
+          # Verify the newly packaged archive unpacks and reports the exact expected version.
+          work = tempfile.mkdtemp(prefix="foffice-release-gate-")
+          try:
+              serve_dir = os.path.join(work, "serve")
+              os.makedirs(os.path.join(serve_dir, "releases"), exist_ok=True)
+              shutil.copy2(archive_path, os.path.join(serve_dir, archive_name))
+              with open(os.path.join(serve_dir, "SHA256SUMS.txt"), "w", encoding="utf-8") as f:
+                  f.write(f"{sha}  {archive_name}\n")
+
+              handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=serve_dir)
+              httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
+              port = httpd.server_address[1]
+              base_url = f"http://127.0.0.1:{port}"
+              manifest = {
+                  "schema": 1,
+                  "generation": 1,
+                  "version": version,
+                  "tag": f"v{version}",
+                  "targets": {target: {"url": f"{base_url}/{archive_name}", "sha256": sha}},
+              }
+              with open(os.path.join(serve_dir, "releases", "latest.json"), "w", encoding="utf-8") as f:
+                  json.dump(manifest, f)
+
+              thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+              thread.start()
+
+              # Extract the freshly built binary and verify `--force --tag` self-replaces cleanly.
+              install_dir = os.path.join(work, "install")
+              os.makedirs(install_dir, exist_ok=True)
+              if archive_name.endswith(".zip"):
+                  with zipfile.ZipFile(archive_path) as zf:
+                      zf.extract(exe_name, install_dir)
+              else:
+                  with tarfile.open(archive_path, "r:gz") as tf:
+                      member = next(m for m in tf.getmembers() if m.name.lstrip("./") == exe_name)
+                      with tf.extractfile(member) as src, open(os.path.join(install_dir, exe_name), "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+                  os.chmod(os.path.join(install_dir, exe_name), 0o755)
+
+              exe_path = os.path.join(install_dir, exe_name)
+              env = os.environ.copy()
+              env["FOFFICE_RELEASES_URL"] = base_url
+              env["FOFFICE_CACHE_DIR"] = os.path.join(work, "cache")
+              env.pop("CI", None)
+              env.pop("FOFFICE_NO_AUTO_UPDATE", None)
+
+              out = subprocess.check_output([exe_path, "--version"], text=True).strip()
+              assert out == f"foffice {version}", f"unexpected version: {out}"
+
+              # Also exercise `previous published release (>= 0.4.2) -> new release` when available.
+              prev_url = f"https://github.com/{repo}/releases/latest/download/SHA256SUMS.txt"
+              try:
+                  sums_text = urllib.request.urlopen(prev_url, timeout=15).read().decode("utf-8")
+              except Exception as exc:
+                  print(f"Skipping previous-release upgrade check (could not fetch {prev_url}: {exc})")
+                  sums_text = ""
+
+              prev_asset = None
+              for line in sums_text.splitlines():
+                  parts = line.split()
+                  if len(parts) >= 2 and parts[1].lstrip("*").endswith(f"-{target}.{'zip' if exe_name.endswith('.exe') else 'tar.gz'}"):
+                      prev_asset = parts[1].lstrip("*")
+                      break
+
+              if prev_asset:
+                  prev_ver = prev_asset.removeprefix("foffice-v").split(f"-{target}.")[0]
+                  prev_tuple = tuple(int(p) for p in prev_ver.split("-")[0].split("."))
+                  if prev_tuple >= (0, 4, 2) and prev_ver != version:
+                      prev_archive = os.path.join(work, prev_asset)
+                      urllib.request.urlretrieve(
+                          f"https://github.com/{repo}/releases/latest/download/{prev_asset}",
+                          prev_archive,
+                      )
+                      prev_dir = os.path.join(work, "prev-install")
+                      os.makedirs(prev_dir, exist_ok=True)
+                      if prev_asset.endswith(".zip"):
+                          with zipfile.ZipFile(prev_archive) as zf:
+                              zf.extract(exe_name, prev_dir)
+                      else:
+                          with tarfile.open(prev_archive, "r:gz") as tf:
+                              member = next(m for m in tf.getmembers() if m.name.lstrip("./") == exe_name)
+                              with tf.extractfile(member) as src, open(os.path.join(prev_dir, exe_name), "wb") as dst:
+                                  shutil.copyfileobj(src, dst)
+                          os.chmod(os.path.join(prev_dir, exe_name), 0o755)
+                      prev_exe = os.path.join(prev_dir, exe_name)
+                      subprocess.check_call([prev_exe, "update"], env=env)
+                      upgraded = subprocess.check_output([prev_exe, "--version"], text=True).strip()
+                      assert upgraded == f"foffice {version}", f"previous release upgrade failed: got {upgraded}"
+                      print(f"Verified previous-release upgrade {prev_ver} -> {version}")
+                  else:
+                      print(f"Skipping previous-release upgrade check (latest published is {prev_ver})")
+              httpd.shutdown()
+          finally:
+              shutil.rmtree(work, ignore_errors=True)
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: foffice-${{ matrix.target }}

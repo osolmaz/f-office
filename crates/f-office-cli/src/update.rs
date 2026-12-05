@@ -1,22 +1,83 @@
-//! `foffice update`: checks GitHub Releases for a newer prebuilt `foffice` binary, verifies the
-//! SHA-256 digest against `SHA256SUMS.txt`, unpacks the binary, and atomically replaces the
-//! running executable.
+//! `foffice update`: checks `https://f-office.org/releases/latest.json` (with automatic fallback
+//! to GitHub Releases `SHA256SUMS.txt`), verifies SHA-256 and pre-swap execution, and swaps the
+//! binary atomically across Unix and Windows.
 
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::args::UpdateArgs;
+use crate::args::{UpdateArgs, UpdateHiddenArgs};
 use crate::context::Context;
 use crate::failure::{ErrorKind, Failure};
 use crate::http;
 use crate::output::{Format, Out, escaped};
 use crate::skill;
 
+pub(crate) mod background;
+pub(crate) mod origin;
+pub(crate) mod swap;
+
+pub(crate) use background::maybe_trigger_background_update;
+
+/// Protocol generation of this `foffice` binary. Background auto-updates stay within the same
+/// generation so a future daemon protocol change never ambushes an active session.
+pub(crate) const CURRENT_GENERATION: u32 = 1;
+
 /// GitHub repository hosting official `foffice` release archives.
 const REPO: &str = "osolmaz/f-office";
+
+/// Default hosted manifest URL served by `f-office.org`.
+const DEFAULT_MANIFEST_URL: &str = "https://f-office.org/releases/latest.json";
+
+/// Supported manifest schema version.
+const SUPPORTED_SCHEMA: u32 = 1;
+
+/// Hosted JSON manifest returned by `GET /releases/latest.json`.
+#[derive(Debug, Deserialize)]
+struct ReleaseManifest {
+    schema: u32,
+    generation: u32,
+    version: String,
+    #[serde(default)]
+    min_updater_version: Option<String>,
+    targets: BTreeMap<String, ManifestTarget>,
+}
+
+/// One platform target inside [`ReleaseManifest`].
+#[derive(Debug, Deserialize)]
+struct ManifestTarget {
+    url: String,
+    sha256: String,
+}
+
+/// Resolved release target ready for version/generation checks and download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedRelease {
+    /// Target version string without leading `v`.
+    pub(crate) version: String,
+    /// Protocol generation advertised by the release.
+    pub(crate) generation: u32,
+    /// Minimum updater version required to self-update automatically.
+    pub(crate) min_updater_version: Option<String>,
+    /// Archive download URL.
+    pub(crate) download_url: String,
+    /// Archive filename (used to pick `.tar.gz` vs `.zip` extraction).
+    pub(crate) filename: String,
+    /// Expected lowercase 64-character hex SHA-256 digest.
+    pub(crate) sha256: String,
+}
+
+/// Endpoint configuration for fetching release metadata (parameterized for tests).
+#[derive(Debug, Clone)]
+pub(crate) struct ReleaseSources {
+    /// Optional primary JSON manifest URL (`latest.json`).
+    pub(crate) manifest_url: Option<String>,
+    /// Fallback (or explicit-tag) base URL hosting `SHA256SUMS.txt` and archives.
+    pub(crate) checksums_base_url: String,
+}
 
 /// Reply of `foffice update`.
 #[derive(Debug, Serialize)]
@@ -42,37 +103,123 @@ pub(crate) struct ReleaseAsset {
     pub(crate) version: String,
 }
 
-/// Runs `foffice update`.
+/// Runs `foffice update` (interactive or silent `--background`).
 ///
 /// # Errors
 ///
-/// When this platform has no prebuilt release target, the download or SHA-256 check fails, or the
-/// executable cannot be replaced.
+/// In foreground mode, returns an error when this platform has no release target, install origin
+/// belongs to a package manager, manifest/download/SHA-256/pre-swap checks fail, or replacement
+/// fails. In `--background` mode, all errors fail open silently and exit 0.
 pub(crate) fn run(args: &UpdateArgs, context: &Context, out: &mut Out<'_>) -> Result<(), Failure> {
+    if args.hidden.background {
+        run_background(context.user_agent());
+        return Ok(());
+    }
     let target = current_target()?;
-    let base_url = release_base_url(args.tag.as_deref());
-    let exe_path = std::env::current_exe().map_err(|error| {
-        Failure::new(
-            ErrorKind::OutputUnwritable,
-            format!("cannot locate current foffice executable: {error}"),
-        )
-    })?;
+    let sources = resolve_sources(args.tag.as_deref());
+    let exe_path = current_exe_path()?;
     let reply = execute_update(
-        &base_url,
+        &sources,
         target,
         env!("CARGO_PKG_VERSION"),
         args,
         &exe_path,
         context.user_agent(),
     )?;
+    background::record_outcome(true, Some(&reply.target_version), reply.updated);
     write_reply(&reply, out);
     Ok(())
 }
 
-/// Core update routine, parameterized over `base_url`, `target`, `current_version`, and `dest` so
-/// unit tests can exercise it against a local HTTP server and temp binary path.
+fn run_background(user_agent: &str) {
+    let Ok(target) = current_target() else {
+        return;
+    };
+    let Ok(exe_path) = current_exe_path() else {
+        return;
+    };
+    let sources = resolve_sources(None);
+    let args = UpdateArgs {
+        check: false,
+        tag: None,
+        refresh_skill: false,
+        force: false,
+        hidden: UpdateHiddenArgs { background: true },
+    };
+    match execute_update(
+        &sources,
+        target,
+        env!("CARGO_PKG_VERSION"),
+        &args,
+        &exe_path,
+        user_agent,
+    ) {
+        Ok(reply) => {
+            background::record_outcome(true, Some(&reply.target_version), reply.updated);
+        }
+        Err(_) => {
+            background::record_outcome(false, None, false);
+        }
+    }
+}
+
+fn current_exe_path() -> Result<PathBuf, Failure> {
+    std::env::current_exe().map_err(|error| {
+        Failure::new(
+            ErrorKind::OutputUnwritable,
+            format!("cannot locate current foffice executable: {error}"),
+        )
+    })
+}
+
+fn resolve_sources(tag: Option<&str>) -> ReleaseSources {
+    let override_base = std::env::var("FOFFICE_RELEASES_URL")
+        .ok()
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty());
+    let fallback_override = std::env::var("FOFFICE_FALLBACK_RELEASES_URL")
+        .ok()
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty());
+
+    if let Some(raw_tag) = tag {
+        let normalized = normalize_tag(raw_tag);
+        let checksums_base_url = match override_base {
+            Some(base) => format!("{base}/{normalized}"),
+            None => format!("https://github.com/{REPO}/releases/download/{normalized}"),
+        };
+        return ReleaseSources {
+            manifest_url: None,
+            checksums_base_url,
+        };
+    }
+
+    let manifest_url = Some(match &override_base {
+        Some(base) => format!("{base}/releases/latest.json"),
+        None => DEFAULT_MANIFEST_URL.to_owned(),
+    });
+    let checksums_base_url = fallback_override.unwrap_or_else(|| match override_base {
+        Some(base) => base,
+        None => format!("https://github.com/{REPO}/releases/latest/download"),
+    });
+    ReleaseSources {
+        manifest_url,
+        checksums_base_url,
+    }
+}
+
+fn normalize_tag(raw: &str) -> String {
+    if raw.starts_with('v') {
+        raw.to_owned()
+    } else {
+        format!("v{raw}")
+    }
+}
+
+/// Core update routine, parameterized over `sources`, `target`, `current_version`, and `dest` so
+/// unit and integration tests can exercise every path against a local HTTP server.
 pub(crate) fn execute_update(
-    base_url: &str,
+    sources: &ReleaseSources,
     target: &str,
     current_version: &str,
     args: &UpdateArgs,
@@ -80,31 +227,18 @@ pub(crate) fn execute_update(
     user_agent: &str,
 ) -> Result<UpdateReply, Failure> {
     let agent = http::agent();
-    let sums = fetch_text(&agent, &format!("{base_url}/SHA256SUMS.txt"), user_agent)?;
-    let asset = find_asset(&sums, target)?;
-    let needs_install = args.tag.is_some() || is_newer(&asset.version, current_version);
-
-    if args.check || !needs_install {
-        return Ok(UpdateReply {
-            current_version: current_version.to_owned(),
-            target_version: asset.version,
-            target_triple: target.to_owned(),
-            updated: false,
-            path: None,
-            refreshed_skills: Vec::new(),
-        });
+    let release = fetch_release(&agent, sources, target, user_agent)?;
+    if let Some(early) = check_update_policy(&release, target, current_version, args, dest)? {
+        return Ok(early);
     }
 
-    let archive = fetch_bytes(
-        &agent,
-        &format!("{base_url}/{}", asset.filename),
-        user_agent,
-    )?;
-    verify_sha256(&asset.filename, &archive, &asset.sha256)?;
-    let binary = extract_binary(&asset.filename, &archive)?;
-    replace_executable(dest, &binary)?;
+    let archive = fetch_bytes(&agent, &release.download_url, user_agent)?;
+    verify_sha256(&release.filename, &archive, &release.sha256)?;
+    let binary = extract_binary(&release.filename, &archive)?;
+    let outcome = swap::swap_in(dest, &binary, &release.version, !args.hidden.background)?;
+    let updated = outcome == swap::SwapOutcome::Swapped;
 
-    let refreshed_skills = if args.refresh_skill {
+    let refreshed_skills = if updated && args.refresh_skill {
         skill::refresh_installed()?
     } else {
         Vec::new()
@@ -112,11 +246,192 @@ pub(crate) fn execute_update(
 
     Ok(UpdateReply {
         current_version: current_version.to_owned(),
-        target_version: asset.version,
+        target_version: release.version,
         target_triple: target.to_owned(),
-        updated: true,
-        path: Some(dest.to_path_buf()),
+        updated,
+        path: updated.then(|| dest.to_path_buf()),
         refreshed_skills,
+    })
+}
+
+fn check_update_policy(
+    release: &ResolvedRelease,
+    target: &str,
+    current_version: &str,
+    args: &UpdateArgs,
+    dest: &Path,
+) -> Result<Option<UpdateReply>, Failure> {
+    let skip_reply = || UpdateReply {
+        current_version: current_version.to_owned(),
+        target_version: release.version.clone(),
+        target_triple: target.to_owned(),
+        updated: false,
+        path: None,
+        refreshed_skills: Vec::new(),
+    };
+
+    if let Some(min_ver) = &release.min_updater_version
+        && is_newer(min_ver, current_version)
+    {
+        if args.hidden.background {
+            return Ok(Some(skip_reply()));
+        }
+        return Err(min_updater_error(min_ver, current_version));
+    }
+
+    if release.generation != CURRENT_GENERATION && !args.force {
+        if args.hidden.background {
+            return Ok(Some(skip_reply()));
+        }
+        return Err(generation_mismatch_error(release));
+    }
+
+    let needs_install = should_install(release, current_version, args)?;
+    if args.check || !needs_install {
+        return Ok(Some(skip_reply()));
+    }
+
+    check_install_origin(dest, args.hidden.background)?;
+    if args.hidden.background && !origin::detect(dest).is_standalone() {
+        return Ok(Some(skip_reply()));
+    }
+    Ok(None)
+}
+
+fn should_install(
+    release: &ResolvedRelease,
+    current_version: &str,
+    args: &UpdateArgs,
+) -> Result<bool, Failure> {
+    if args.tag.is_some() {
+        if is_newer(current_version, &release.version) && !args.force {
+            return Err(Failure::new(
+                ErrorKind::Usage,
+                format!(
+                    "foffice {} is older than installed {}: pass --force to downgrade",
+                    release.version, current_version
+                ),
+            ));
+        }
+        return Ok(release.version != current_version || args.force);
+    }
+    Ok(is_newer(&release.version, current_version))
+}
+
+fn check_install_origin(dest: &Path, background: bool) -> Result<(), Failure> {
+    let detected = origin::detect(dest);
+    if detected.is_standalone() || background {
+        return Ok(());
+    }
+    let hint = detected.upgrade_hint().unwrap_or("reinstall foffice");
+    Err(Failure::new(
+        ErrorKind::OutputUnwritable,
+        format!(
+            "self-update is disabled because {} is managed by {}: run `{hint}`",
+            dest.display(),
+            detected.label()
+        ),
+    ))
+}
+
+fn min_updater_error(min_ver: &str, current_version: &str) -> Failure {
+    let reinstall = if cfg!(windows) {
+        "irm https://f-office.org/install.ps1 | iex"
+    } else {
+        "curl -LsSf https://f-office.org/install.sh | sh"
+    };
+    Failure::new(
+        ErrorKind::Network,
+        format!(
+            "foffice {current_version} is too old to self-update (requires >= {min_ver}); reinstall with `{reinstall}`"
+        ),
+    )
+}
+
+fn generation_mismatch_error(release: &ResolvedRelease) -> Failure {
+    Failure::new(
+        ErrorKind::Usage,
+        format!(
+            "foffice {} uses release generation {} (this binary is generation {}): pass --force to install across generations",
+            release.version, release.generation, CURRENT_GENERATION
+        ),
+    )
+}
+
+fn fetch_release(
+    agent: &ureq::Agent,
+    sources: &ReleaseSources,
+    target: &str,
+    user_agent: &str,
+) -> Result<ResolvedRelease, Failure> {
+    if let Some(manifest_url) = &sources.manifest_url
+        && let Ok(resolved) = fetch_manifest_release(agent, manifest_url, target, user_agent)
+    {
+        return Ok(resolved);
+    }
+    fetch_checksums_release(agent, &sources.checksums_base_url, target, user_agent)
+}
+
+fn fetch_manifest_release(
+    agent: &ureq::Agent,
+    manifest_url: &str,
+    target: &str,
+    user_agent: &str,
+) -> Result<ResolvedRelease, Failure> {
+    let text = fetch_text(agent, manifest_url, user_agent)?;
+    let manifest: ReleaseManifest = serde_json::from_str(&text).map_err(|error| {
+        Failure::new(
+            ErrorKind::Network,
+            format!("{manifest_url}: invalid release manifest JSON: {error}"),
+        )
+    })?;
+    if manifest.schema != SUPPORTED_SCHEMA {
+        return Err(Failure::new(
+            ErrorKind::Network,
+            format!(
+                "{manifest_url}: unsupported manifest schema {}",
+                manifest.schema
+            ),
+        ));
+    }
+    let entry = manifest.targets.get(target).ok_or_else(|| {
+        Failure::new(
+            ErrorKind::Network,
+            format!("{manifest_url}: no release entry for {target}"),
+        )
+    })?;
+    let filename = entry
+        .url
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("foffice-archive")
+        .to_owned();
+    Ok(ResolvedRelease {
+        version: manifest.version,
+        generation: manifest.generation,
+        min_updater_version: manifest.min_updater_version,
+        download_url: entry.url.clone(),
+        filename,
+        sha256: entry.sha256.to_ascii_lowercase(),
+    })
+}
+
+fn fetch_checksums_release(
+    agent: &ureq::Agent,
+    base_url: &str,
+    target: &str,
+    user_agent: &str,
+) -> Result<ResolvedRelease, Failure> {
+    let sums = fetch_text(agent, &format!("{base_url}/SHA256SUMS.txt"), user_agent)?;
+    let asset = find_asset(&sums, target)?;
+    Ok(ResolvedRelease {
+        version: asset.version,
+        generation: CURRENT_GENERATION,
+        min_updater_version: None,
+        download_url: format!("{base_url}/{}", asset.filename),
+        filename: asset.filename,
+        sha256: asset.sha256,
     })
 }
 
@@ -134,21 +449,6 @@ pub(crate) fn current_target() -> Result<&'static str, Failure> {
                 "no prebuilt release binary for {arch}-{os}: install via cargo install f-office-cli"
             ),
         )),
-    }
-}
-
-/// Base GitHub Releases download URL for `latest` or an explicit `version` tag.
-fn release_base_url(version: Option<&str>) -> String {
-    match version {
-        Some(raw) => {
-            let tag = if raw.starts_with('v') {
-                raw.to_owned()
-            } else {
-                format!("v{raw}")
-            };
-            format!("https://github.com/{REPO}/releases/download/{tag}")
-        }
-        None => format!("https://github.com/{REPO}/releases/latest/download"),
     }
 }
 
@@ -183,23 +483,33 @@ pub(crate) fn find_asset(sums: &str, target: &str) -> Result<ReleaseAsset, Failu
     ))
 }
 
-/// Simple numeric semver comparison (`candidate > current`).
+/// Semver comparison (`candidate > current`), treating a stable release as newer than a
+/// prerelease of the same `(major, minor, patch)`.
 #[must_use]
 pub(crate) fn is_newer(candidate: &str, current: &str) -> bool {
-    parse_semver(candidate) > parse_semver(current)
+    let (ca, pa) = parse_semver(candidate);
+    let (cb, pb) = parse_semver(current);
+    match ca.cmp(&cb) {
+        std::cmp::Ordering::Equal => match (pa, pb) {
+            (None, Some(_)) => true,
+            (Some(a), Some(b)) => a > b,
+            _ => false,
+        },
+        order => order.is_gt(),
+    }
 }
 
-fn parse_semver(version: &str) -> (u64, u64, u64) {
-    let core = version
-        .trim_start_matches('v')
-        .split(['-', '+'])
-        .next()
-        .unwrap_or("");
+fn parse_semver(version: &str) -> ((u64, u64, u64), Option<&str>) {
+    let trimmed = version.trim_start_matches('v');
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, pre) = without_build
+        .split_once('-')
+        .map_or((without_build, None), |(c, p)| (c, Some(p)));
     let mut parts = core.split('.');
     let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    (major, minor, patch)
+    ((major, minor, patch), pre)
 }
 
 /// Verifies `bytes` against `expected_sha`.
@@ -325,66 +635,6 @@ fn tar_header_size(header: &[u8]) -> Result<usize, Failure> {
     })
 }
 
-/// Atomically replaces `dest` with `binary`.
-fn replace_executable(dest: &Path, binary: &[u8]) -> Result<(), Failure> {
-    let parent = dest.parent().ok_or_else(|| {
-        Failure::new(
-            ErrorKind::OutputUnwritable,
-            format!("{}: executable has no parent folder", dest.display()),
-        )
-    })?;
-    let temp = parent.join(format!(".foffice-update-{}.tmp", std::process::id()));
-    std::fs::write(&temp, binary).map_err(|error| {
-        Failure::new(
-            ErrorKind::OutputUnwritable,
-            format!("{}: cannot write updated binary: {error}", temp.display()),
-        )
-    })?;
-    set_executable_mode(&temp)?;
-    rename_in_place(&temp, dest)
-}
-
-#[cfg(unix)]
-fn set_executable_mode(path: &Path) -> Result<(), Failure> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).map_err(|error| {
-        let _ = std::fs::remove_file(path);
-        Failure::new(
-            ErrorKind::OutputUnwritable,
-            format!("{}: cannot mark executable: {error}", path.display()),
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn set_executable_mode(_path: &Path) -> Result<(), Failure> {
-    Ok(())
-}
-
-fn rename_in_place(temp: &Path, dest: &Path) -> Result<(), Failure> {
-    #[cfg(windows)]
-    {
-        let backup = dest.with_extension("exe.old");
-        let _ = std::fs::remove_file(&backup);
-        if dest.exists() {
-            std::fs::rename(dest, &backup).map_err(|error| {
-                let _ = std::fs::remove_file(temp);
-                Failure::new(
-                    ErrorKind::OutputUnwritable,
-                    format!("{}: cannot move existing binary: {error}", dest.display()),
-                )
-            })?;
-        }
-    }
-    std::fs::rename(temp, dest).map_err(|error| {
-        let _ = std::fs::remove_file(temp);
-        Failure::new(
-            ErrorKind::OutputUnwritable,
-            format!("{}: cannot replace binary: {error}", dest.display()),
-        )
-    })
-}
-
 fn fetch_text(agent: &ureq::Agent, url: &str, user_agent: &str) -> Result<String, Failure> {
     let bytes = fetch_bytes(agent, url, user_agent)?;
     String::from_utf8(bytes).map_err(|error| {
@@ -416,7 +666,7 @@ fn fetch_bytes(agent: &ureq::Agent, url: &str, user_agent: &str) -> Result<Vec<u
         .map_err(|error| http::network_error(&format!("reading {url}"), &error))
 }
 
-fn write_reply(reply: &UpdateReply, out: &mut Out<'_>) {
+pub(crate) fn write_reply(reply: &UpdateReply, out: &mut Out<'_>) {
     match out.format {
         Format::Json => {
             if let Ok(value) = serde_json::to_value(reply) {

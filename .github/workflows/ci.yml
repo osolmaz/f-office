@@ -44,6 +44,20 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test -p f-office-docs --features datagen
 
+  updater-cross-platform:
+    name: Updater integration tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure Rust toolchain from rust-toolchain.toml
+        run: rustc --version && cargo --version
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p f-office-cli --test updater_integration
+
   wasm-and-npm:
     name: WebAssembly and @f-office npm packages
     runs-on: ubuntu-24.04

@@ -48,7 +48,9 @@ irm https://f-office.org/install.ps1 | iex
 ```
 
 Fallback when Cargo is preferred: `cargo binstall f-office-cli` or
-`cargo install f-office-cli`. Update an existing install with `foffice update`.
+`cargo install f-office-cli`. Standalone release installs check for updates in
+the background every 12 hours (set `FOFFICE_NO_AUTO_UPDATE=1` to disable) and
+can also be updated manually with `foffice update`.
 
 Install the matching agent skill into the repo (or globally with `--global`):
 

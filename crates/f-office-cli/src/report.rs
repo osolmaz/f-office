@@ -195,10 +195,10 @@ fn read_checked_file(path: &Path, magic: &[u8], kind: &str) -> Result<Vec<u8>, F
 /// Attempts a local layout pass to record page count and target diagnostics; never blocks reporting
 /// a valid ZIP DOCX that fails to open locally.
 fn inspect_locally(file: &Path, context: &Context, notes: &mut dyn Notes) -> LocalInspect {
-    let target = context.layered().ok().map_or_else(
-        || String::from("word-win"),
-        |l| l.configuration.target.unwrap_or_default().to_string(),
-    );
+    let target = (context.layered().ok())
+        .and_then(|layered| layered.configuration.target)
+        .unwrap_or_default()
+        .to_string();
     match document::open(file, context, notes) {
         Ok(opened) => LocalInspect {
             page_count: opened.pages().len(),

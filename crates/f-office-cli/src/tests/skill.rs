@@ -20,7 +20,9 @@ fn section<'s>(skill: &'s str, heading: &str) -> &'s str {
 /// Checks that `part` has a line for each argument and option of `args` but `--help` and
 /// `--version`.
 fn lists<'a>(part: &str, args: impl Iterator<Item = &'a Arg>) {
-    for arg in args.filter(|arg| !matches!(arg.get_long(), Some("help" | "version"))) {
+    for arg in
+        args.filter(|arg| !arg.is_hide_set() && !matches!(arg.get_long(), Some("help" | "version")))
+    {
         has(part, &format!("- `{}`", typed(arg)));
     }
 }

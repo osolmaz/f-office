@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-05
+
+### Added
+
+- **Cross-platform self-auto-update (`foffice`)**: Standalone release binaries check `https://f-office.org/releases/latest.json` (with automatic fallback to GitHub Releases `SHA256SUMS.txt`) once every 12 hours in a detached background process, verify SHA-256 and execute `<staged> --version` before touching the live binary, serialize under a sibling lockfile, roll back Windows swaps on failure, respect `FOFFICE_NO_AUTO_UPDATE=1` and `CI=true`, and refuse to overwrite Homebrew, Cargo, mise, Nix, Scoop, Winget, or read-only installs. Adds `--force` for downgrades or generation crossings and real-binary integration tests across Linux, macOS, and Windows.
+
 ## [0.4.1] - 2026-12-05
 
 ### Added
@@ -125,7 +131,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - CLI commands `foffice convert` (PDF and PNG), `foffice read` (paragraph/table addresses and page spans), `foffice edit` (atomic JSON edit lists), and `foffice diff` (cropped changed regions), bundling metric-compatible open fonts from Compatifont (`OFL-1.1`).
 - Prebuilt binaries for macOS (`aarch64`, `x86_64`), Linux (`x86_64`, `aarch64`), and Windows (`x86_64`) with `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/osolmaz/f-office/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/osolmaz/f-office/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/osolmaz/f-office/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/osolmaz/f-office/compare/v0.3.0...v0.3.1

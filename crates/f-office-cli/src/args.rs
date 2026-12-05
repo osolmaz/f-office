@@ -327,8 +327,11 @@ Examples:
 
 /// The text after the help of `foffice update`.
 const UPDATE_AFTER_HELP: &str = "\
-Downloads the latest prebuilt foffice archive and SHA256SUMS.txt from GitHub Releases, verifies
-the SHA-256 digest before unpacking, and replaces the current executable atomically.
+Checks https://f-office.org/releases/latest.json (falling back to GitHub Releases SHA256SUMS.txt),
+verifies SHA-256 and runs the staged binary's --version check before replacing the live executable
+under a sibling lockfile. Standalone release installs also check in the background every 12 hours;
+set FOFFICE_NO_AUTO_UPDATE=1 (or CI=true) to disable automatic background updates. Package-manager
+installations (Homebrew, Cargo, mise, Nix, Scoop, Winget) are never modified in place.
 
 Examples:
   foffice update --check
@@ -602,6 +605,20 @@ pub(crate) struct UpdateArgs {
     /// Overwrite any existing installed foffice SKILL.md files after updating.
     #[arg(long)]
     pub(crate) refresh_skill: bool,
+    /// Allow downgrades or crossing a release protocol generation boundary.
+    #[arg(long)]
+    pub(crate) force: bool,
+    /// Internal hidden options used by detached background auto-updates.
+    #[command(flatten)]
+    pub(crate) hidden: UpdateHiddenArgs,
+}
+
+/// Internal hidden options of `foffice update`.
+#[derive(Debug, Default, Args)]
+pub(crate) struct UpdateHiddenArgs {
+    /// Internal silent mode used by detached background auto-updates.
+    #[arg(long, hide = true)]
+    pub(crate) background: bool,
 }
 
 /// The arguments of `foffice check`.

@@ -141,6 +141,7 @@ pub fn run(
             return args::report_parse_error(&error, args::wants_json(&args), stdout, stderr);
         }
     };
+    update::maybe_trigger_background_update(&cli.command);
     let format = cli.format(environment);
     let mut out = output::Out::new(format, stdout, stderr);
     let done = |result: Result<(), failure::Failure>| result.map(|()| 0);
