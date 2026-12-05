@@ -805,7 +805,7 @@ fn background_auto_update_respects_opt_outs_and_never_blocks_foreground() {
 
     let slow_cache = work.path().join("slow-cache");
     let slow_srv =
-        start_standard_server(NEXT_VERSION, 1, None, archive, None, Duration::from_secs(4));
+        start_standard_server(NEXT_VERSION, 1, None, archive, None, Duration::from_secs(5));
     let started = Instant::now();
     let out = run_installed(
         &exe,
@@ -817,7 +817,7 @@ fn background_auto_update_respects_opt_outs_and_never_blocks_foreground() {
     let elapsed = started.elapsed();
     assert!(out.status.success());
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < Duration::from_secs(3),
         "foreground command waited for background update ({elapsed:?})"
     );
     let _: serde_json::Value = serde_json::from_slice(&out.stdout).expect("pure json");

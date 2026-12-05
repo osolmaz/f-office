@@ -185,6 +185,7 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+#[cfg(not(windows))]
 fn spawn_detached_update(exe: &Path) {
     let mut cmd = Command::new(exe);
     cmd.args(["update", "--background"])
@@ -195,17 +196,40 @@ fn spawn_detached_update(exe: &Path) {
     let _ = cmd.spawn();
 }
 
+/// Launches `foffice update --background` via PowerShell `Start-Process` on Windows so the
+/// detached child does not inherit the foreground process's stdout/stderr pipe handles (which
+/// would otherwise make callers like `Command::output()` wait for the background download).
+#[cfg(windows)]
+fn spawn_detached_update(exe: &Path) {
+    use std::os::windows::process::CommandExt as _;
+    let escaped = exe.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Start-Process -WindowStyle Hidden -FilePath '{escaped}' -ArgumentList 'update','--background'"
+    );
+    let powershell = std::env::var_os("SystemRoot").map_or_else(
+        || PathBuf::from("powershell.exe"),
+        |root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        },
+    );
+    let _ = Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // DETACHED_PROCESS (0x0000_0008) | CREATE_NO_WINDOW (0x0800_0000)
+        .creation_flags(0x0800_0008)
+        .spawn();
+}
+
 #[cfg(unix)]
 fn configure_detached(cmd: &mut Command) {
     use std::os::unix::process::CommandExt as _;
     cmd.process_group(0);
-}
-
-#[cfg(windows)]
-fn configure_detached(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt as _;
-    // DETACHED_PROCESS (0x0000_0008) | CREATE_NO_WINDOW (0x0800_0000)
-    cmd.creation_flags(0x0800_0008);
 }
 
 #[cfg(not(any(unix, windows)))]
