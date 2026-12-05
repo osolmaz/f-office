@@ -125,7 +125,8 @@ pub(crate) fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
+/// The path in the environment variable `name`, when it is set and not empty.
+pub(super) fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)

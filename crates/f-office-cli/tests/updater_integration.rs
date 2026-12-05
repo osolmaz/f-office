@@ -835,6 +835,23 @@ fn background_auto_update_swaps_silently_for_next_invocation() {
     let archive = package_archive(host_target_triple(), &fixtures().valid_v9);
     let server = start_standard_server(NEXT_VERSION, 1, None, archive, None, Duration::ZERO);
 
+    if cfg!(windows) {
+        // Piped Windows invocations skip spawning a background child until Rust stabilizes
+        // CommandExt::inherit_handles(false); exercise the background updater path directly.
+        let out = run_installed(
+            &exe,
+            &["update", "--background"],
+            &server.base_url,
+            &cache_dir,
+            &[],
+        );
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty(), "background update must be silent");
+        assert!(out.stderr.is_empty(), "background update must be silent");
+        assert_eq!(binary_version(&exe), format!("foffice {NEXT_VERSION}"));
+        return;
+    }
+
     let out = run_installed(
         &exe,
         &["config", "--format", "json"],

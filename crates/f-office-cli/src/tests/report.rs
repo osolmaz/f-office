@@ -496,14 +496,14 @@ fn update_extract_binary_handles_zip_and_corrupt_archives() {
     {
         let mut writer = zip::ZipWriter::new(&mut empty_zip);
         let opts = zip::write::SimpleFileOptions::default();
-        writer.start_file("README.md", opts).unwrap();
+        writer.start_file("notes.txt", opts).unwrap();
         writer.write_all(b"hi").unwrap();
         writer.finish().unwrap();
     }
     assert!(update::extract_binary("a.zip", &empty_zip.into_inner()).is_err());
     assert!(update::extract_binary("a.zip", b"not-a-zip").is_err());
     assert!(update::extract_binary("a.tar.gz", b"not-a-gzip").is_err());
-    assert!(update::extract_binary("a.tar.gz", &make_tar_gz("README.md", b"hi")).is_err());
+    assert!(update::extract_binary("a.tar.gz", &make_tar_gz("notes.txt", b"hi")).is_err());
     assert!(update::extract_binary("a.rar", b"nope").is_err());
     assert!(update::find_asset("deadbeef  other.tar.gz\n", "x86_64-unknown-linux-gnu").is_err());
 }

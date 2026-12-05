@@ -42,7 +42,10 @@ pub(crate) struct UpdateState {
 ///
 /// Always fails open silently: never prints to stdout or stderr and never interrupts the caller.
 pub(crate) fn maybe_trigger_background_update(command: &args::Command) {
-    if !command_allows_auto_update(command) || !is_auto_update_enabled() {
+    if !command_allows_auto_update(command)
+        || !is_auto_update_enabled()
+        || !stdio_safe_for_background_spawn()
+    {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -136,26 +139,20 @@ pub(crate) const fn is_check_due(state: &UpdateState, now: u64) -> bool {
 /// Windows).
 #[must_use]
 pub(crate) fn cache_dir() -> Option<PathBuf> {
-    if let Some(override_dir) = non_empty_env("FOFFICE_CACHE_DIR") {
+    if let Some(override_dir) = origin::env_path("FOFFICE_CACHE_DIR") {
         return Some(override_dir);
     }
     #[cfg(windows)]
     {
-        non_empty_env("LOCALAPPDATA").map(|dir| dir.join("foffice"))
+        origin::env_path("LOCALAPPDATA").map(|dir| dir.join("foffice"))
     }
     #[cfg(not(windows))]
     {
-        if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
+        if let Some(xdg) = origin::env_path("XDG_CACHE_HOME") {
             return Some(xdg.join("foffice"));
         }
-        non_empty_env("HOME").map(|home| home.join(".cache").join("foffice"))
+        origin::env_path("HOME").map(|home| home.join(".cache").join("foffice"))
     }
-}
-
-fn non_empty_env(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
 }
 
 pub(crate) fn load_state(dir: &Path) -> UpdateState {
@@ -185,7 +182,22 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// On Windows, stable safe Rust's `Command::spawn` passes `bInheritHandles = TRUE` until
+/// `CommandExt::inherit_handles` stabilizes (rust-lang/rust#146407). When a caller pipes stdout or
+/// stderr (e.g. an AI agent or `Command::output()`), a detached child would inherit those pipe
+/// write-ends and hold the caller open until the background download ends. Interactive Windows
+/// terminals have no pipes and trigger background updates normally.
+#[cfg(windows)]
+fn stdio_safe_for_background_spawn() -> bool {
+    use std::io::IsTerminal as _;
+    std::io::stdout().is_terminal() && std::io::stderr().is_terminal()
+}
+
 #[cfg(not(windows))]
+const fn stdio_safe_for_background_spawn() -> bool {
+    true
+}
+
 fn spawn_detached_update(exe: &Path) {
     let mut cmd = Command::new(exe);
     cmd.args(["update", "--background"])
@@ -196,46 +208,17 @@ fn spawn_detached_update(exe: &Path) {
     let _ = cmd.spawn();
 }
 
-/// Launches `foffice update --background` via `.NET ProcessStartInfo` (`UseShellExecute = true`,
-/// `WindowStyle = Hidden`) in Windows PowerShell so `ShellExecuteExW` starts the child with
-/// `bInheritHandles = FALSE` (never holding the foreground caller's stdout/stderr pipes) while
-/// inheriting the process environment. The executable path travels via `FOFFICE_BG_EXE` so no
-/// shell quoting or escaping is needed.
-#[cfg(windows)]
-fn spawn_detached_update(exe: &Path) {
-    use std::os::windows::process::CommandExt as _;
-    const SCRIPT: &str = "$p = New-Object System.Diagnostics.ProcessStartInfo; \
-        $p.FileName = $env:FOFFICE_BG_EXE; \
-        $p.Arguments = 'update --background'; \
-        $p.UseShellExecute = $true; \
-        $p.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden; \
-        Remove-Item Env:FOFFICE_BG_EXE; \
-        [void][System.Diagnostics.Process]::Start($p)";
-    let powershell = std::env::var_os("SystemRoot").map_or_else(
-        || PathBuf::from("powershell.exe"),
-        |root| {
-            PathBuf::from(root)
-                .join("System32")
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe")
-        },
-    );
-    let _ = Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .env("FOFFICE_BG_EXE", exe)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        // CREATE_NO_WINDOW (0x0800_0000); never combine with DETACHED_PROCESS.
-        .creation_flags(0x0800_0000)
-        .spawn();
-}
-
 #[cfg(unix)]
 fn configure_detached(cmd: &mut Command) {
     use std::os::unix::process::CommandExt as _;
     cmd.process_group(0);
+}
+
+#[cfg(windows)]
+fn configure_detached(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt as _;
+    // CREATE_NO_WINDOW (0x0800_0000) | CREATE_NEW_PROCESS_GROUP (0x0000_0200).
+    cmd.creation_flags(0x0800_0200);
 }
 
 #[cfg(not(any(unix, windows)))]
