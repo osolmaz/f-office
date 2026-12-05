@@ -196,22 +196,21 @@ fn spawn_detached_update(exe: &Path) {
     let _ = cmd.spawn();
 }
 
-/// Launches `foffice update --background` via `.NET ProcessStartInfo` (`UseShellExecute = false`,
-/// `CreateNoWindow = true`, no redirected stdio) in Windows PowerShell so `CreateProcessW` runs
-/// with `bInheritHandles = FALSE` (never holding the foreground caller's stdout/stderr pipes)
-/// while inheriting the full process environment.
+/// Launches `foffice update --background` via `.NET ProcessStartInfo` (`UseShellExecute = true`,
+/// `WindowStyle = Hidden`) in Windows PowerShell so `ShellExecuteExW` starts the child with
+/// `bInheritHandles = FALSE` (never holding the foreground caller's stdout/stderr pipes) while
+/// inheriting the process environment. The executable path travels via `FOFFICE_BG_EXE` so no
+/// shell quoting or escaping is needed.
 #[cfg(windows)]
 fn spawn_detached_update(exe: &Path) {
     use std::os::windows::process::CommandExt as _;
-    let escaped = exe.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$p = New-Object System.Diagnostics.ProcessStartInfo; \
-         $p.FileName = '{escaped}'; \
-         $p.Arguments = 'update --background'; \
-         $p.UseShellExecute = $false; \
-         $p.CreateNoWindow = $true; \
-         [void][System.Diagnostics.Process]::Start($p)"
-    );
+    const SCRIPT: &str = "$p = New-Object System.Diagnostics.ProcessStartInfo; \
+        $p.FileName = $env:FOFFICE_BG_EXE; \
+        $p.Arguments = 'update --background'; \
+        $p.UseShellExecute = $true; \
+        $p.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden; \
+        Remove-Item Env:FOFFICE_BG_EXE; \
+        [void][System.Diagnostics.Process]::Start($p)";
     let powershell = std::env::var_os("SystemRoot").map_or_else(
         || PathBuf::from("powershell.exe"),
         |root| {
@@ -223,7 +222,8 @@ fn spawn_detached_update(exe: &Path) {
         },
     );
     let _ = Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("FOFFICE_BG_EXE", exe)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
