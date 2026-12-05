@@ -235,6 +235,9 @@ fn spawn_accept_loop(
 }
 
 fn handle_conn(mut stream: TcpStream, routes: &HashMap<String, MockReply>, requests: &AtomicUsize) {
+    // Winsock inherits non-blocking mode from the listener; switch accepted sockets back to
+    // blocking before reading the HTTP request.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = [0u8; 4096];
     let Ok(n) = stream.read(&mut buf) else {

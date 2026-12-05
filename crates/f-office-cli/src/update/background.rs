@@ -196,15 +196,21 @@ fn spawn_detached_update(exe: &Path) {
     let _ = cmd.spawn();
 }
 
-/// Launches `foffice update --background` via PowerShell `Start-Process` on Windows so the
-/// detached child does not inherit the foreground process's stdout/stderr pipe handles (which
-/// would otherwise make callers like `Command::output()` wait for the background download).
+/// Launches `foffice update --background` via `.NET ProcessStartInfo` (`UseShellExecute = false`,
+/// `CreateNoWindow = true`, no redirected stdio) in Windows PowerShell so `CreateProcessW` runs
+/// with `bInheritHandles = FALSE` (never holding the foreground caller's stdout/stderr pipes)
+/// while inheriting the full process environment.
 #[cfg(windows)]
 fn spawn_detached_update(exe: &Path) {
     use std::os::windows::process::CommandExt as _;
     let escaped = exe.to_string_lossy().replace('\'', "''");
     let script = format!(
-        "Start-Process -WindowStyle Hidden -FilePath '{escaped}' -ArgumentList 'update','--background'"
+        "$p = New-Object System.Diagnostics.ProcessStartInfo; \
+         $p.FileName = '{escaped}'; \
+         $p.Arguments = 'update --background'; \
+         $p.UseShellExecute = $false; \
+         $p.CreateNoWindow = $true; \
+         [void][System.Diagnostics.Process]::Start($p)"
     );
     let powershell = std::env::var_os("SystemRoot").map_or_else(
         || PathBuf::from("powershell.exe"),
@@ -221,8 +227,8 @@ fn spawn_detached_update(exe: &Path) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // DETACHED_PROCESS (0x0000_0008) | CREATE_NO_WINDOW (0x0800_0000)
-        .creation_flags(0x0800_0008)
+        // CREATE_NO_WINDOW (0x0800_0000); never combine with DETACHED_PROCESS.
+        .creation_flags(0x0800_0000)
         .spawn();
 }
 
