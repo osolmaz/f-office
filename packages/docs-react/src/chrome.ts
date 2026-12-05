@@ -7,8 +7,8 @@ import {
 } from "@f-office/docs/chrome";
 import type { Theme } from "./theme.js";
 
-/** Dialogs opened from the menu bar. */
-export type DialogKind = "shortcuts" | "about" | "advanced";
+/** Dialogs opened from the menu bar or fidelity popover. */
+export type DialogKind = "shortcuts" | "about" | "advanced" | "report-fidelity";
 
 /** Currently visible dialog: a menu dialog, or a file-open error message. */
 export type ShownDialog = DialogKind | { readonly problem: string };

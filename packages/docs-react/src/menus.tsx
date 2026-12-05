@@ -263,7 +263,13 @@ function ViewMenu(
  * Can be rendered inside {@link DocsHeader} or inside any host-provided custom header.
  */
 export function DocsMenuBar({ className }: { className?: string }) {
-  const { state, calls, setFidelityOpen } = useDocs();
+  const {
+    state,
+    calls,
+    setFidelityOpen,
+    reportFidelityEnabled,
+    openReportDialog,
+  } = useDocs();
   const chosen = useRef<(() => void) | null>(null);
   const choice: Choice = {
     choose: (command) => {
@@ -292,6 +298,19 @@ export function DocsMenuBar({ className }: { className?: string }) {
       <Menu title="Help" calls={calls} choice={choice}>
         <Item id="shortcuts" {...props} />
         <Item id="about" {...props} />
+        {reportFidelityEnabled && (
+          <>
+            <MenubarSeparator />
+            <MenubarItem
+              disabled={state.name === null}
+              onSelect={() => {
+                choice.choose(openReportDialog);
+              }}
+            >
+              Compare with Word…
+            </MenubarItem>
+          </>
+        )}
       </Menu>
     </Menubar>
   );

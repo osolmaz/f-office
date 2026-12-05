@@ -2574,6 +2574,11 @@ pub(super) struct Size {
 }
 
 impl Size {
+    /// A size `width` across and `height` down.
+    pub(super) const fn new(width: Length, height: Length) -> Self {
+        Self { width, height }
+    }
+
     /// The size of the drawing's own extent.
     pub(super) const fn of(drawing: &Floating) -> Self {
         Self {

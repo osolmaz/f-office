@@ -114,6 +114,9 @@ struct Origin {
     /// The exact bottom of the single line's room for an outlined VML rectangle with an
     /// anchor lock, before multiple spacing adds room below it.
     anchor_bottom: Option<Length>,
+    /// The bottom of the single line's room on a line that holds a horizontal rule, in whole
+    /// dots, which the rule stands on (`Layout::horizontal_rule`).
+    rule_bottom: Option<Length>,
     /// Where the paragraph's part on the line's page starts in its text, from which Word
     /// counts the pieces of the text again.
     text_from: u32,
@@ -1104,6 +1107,7 @@ impl Layout<'_> {
             narrowing,
             drop: self.shape_drop(line, rule, &size),
             anchor_bottom: self.anchor_bottom(line, rule, &size),
+            rule_bottom: self.rule_bottom(line, rule, &size, (base, self.y + unrounded_offset)),
             text_from: self.text_from(line),
             mark: place.last,
             right_to_left: props.flags().bidi.then(|| self.right_to_left_shift(left)),

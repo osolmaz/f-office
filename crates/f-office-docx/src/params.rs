@@ -2944,6 +2944,41 @@ pub const VML_ANCHOR_DOTS_PER_INCH: i64 = 96;
 /// - status: measured
 pub const VML_ROOM_PIXELS_PER_INCH: i64 = 96;
 
+/// The share of its room that a horizontal rule without `o:hrpct` takes: the whole room, in
+/// tenths of a percent, whatever width its style writes.
+///
+/// - unit: tenths of a percent
+/// - status: measured
+pub const HORIZONTAL_RULE_WHOLE_SHARE: i64 = 1_000;
+
+/// The room that a horizontal rule keeps on its line above it and below it. The rule's line
+/// is at least the rule's height and twice this room high, and the rule's bottom stands this
+/// room, in whole dots of the device, above the bottom of its line, also in whole dots.
+///
+/// - unit: points
+/// - status: measured
+pub const HORIZONTAL_RULE_MARGIN: Length = point_parts(5, 2);
+
+/// The width of each side of the engraved edge of a standard horizontal rule, painted inside
+/// the rule's box after its fill and its line.
+///
+/// - unit: points
+/// - status: measured
+pub const HORIZONTAL_RULE_EDGE: Length = point_parts(24, 100);
+
+/// The color of the top and the left side of the engraved edge of a standard horizontal rule.
+///
+/// - unit: 8-bit sRGB channels
+/// - status: measured
+pub const HORIZONTAL_RULE_DARK_EDGE: [u8; 3] = [160, 160, 160];
+
+/// The color of the bottom and the right side of the engraved edge of a standard horizontal
+/// rule.
+///
+/// - unit: 8-bit sRGB channels
+/// - status: measured
+pub const HORIZONTAL_RULE_LIGHT_EDGE: [u8; 3] = [227, 227, 227];
+
 /// The pixels of an image without a density of its own in an inch, for the natural size of an
 /// inline VML picture under `VmlPictureRoom::NaturalScale`.
 ///

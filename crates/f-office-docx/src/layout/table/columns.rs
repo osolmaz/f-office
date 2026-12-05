@@ -209,9 +209,8 @@ fn distribute_twips(total_twips: i64, weights: &[i64]) -> Vec<i64> {
 }
 
 /// Distributes `total_twips` across `weights` in whole twips using floor division plus `+1`
-/// left-to-right for any remainder, matching Word's all-percent column normalization when
-/// `sum(pct) < 5000`.
-fn distribute_twips_lr(total_twips: i64, weights: &[i64]) -> Vec<i64> {
+/// right-to-left for any remainder, matching Word's all-percent widening when `sum(pct) < 5000`.
+fn distribute_twips_rl(total_twips: i64, weights: &[i64]) -> Vec<i64> {
     distribute_twips_with(total_twips, weights, true)
 }
 
@@ -225,9 +224,9 @@ fn distribute_equal(total_twips: i64, n: usize) -> Vec<i64> {
         .collect()
 }
 
-/// Shared whole-twip proportional distribution with either Hamilton (`left_to_right = false`) or
-/// left-to-right (`left_to_right = true`) remainder allocation.
-fn distribute_twips_with(total_twips: i64, weights: &[i64], left_to_right: bool) -> Vec<i64> {
+/// Shared whole-twip proportional distribution with either Hamilton (`right_to_left = false`) or
+/// right-to-left (`right_to_left = true`) remainder allocation.
+fn distribute_twips_with(total_twips: i64, weights: &[i64], right_to_left: bool) -> Vec<i64> {
     let n = weights.len();
     if n == 0 {
         return Vec::new();
@@ -247,7 +246,7 @@ fn distribute_twips_with(total_twips: i64, weights: &[i64], left_to_right: bool)
         assigned += q;
     }
     let extra = (total_twips - assigned).max(0);
-    allocate_remainder(&mut out, weights, &mut rems, extra, left_to_right);
+    allocate_remainder(&mut out, weights, &mut rems, extra, right_to_left);
     out
 }
 
@@ -256,10 +255,10 @@ fn allocate_remainder(
     weights: &[i64],
     rems: &mut [(i128, usize)],
     mut extra: i64,
-    left_to_right: bool,
+    right_to_left: bool,
 ) {
-    if left_to_right {
-        for (v, &w) in out.iter_mut().zip(weights) {
+    if right_to_left {
+        for (v, &w) in out.iter_mut().zip(weights).rev() {
             if extra <= 0 {
                 break;
             }
@@ -1092,23 +1091,26 @@ fn assign_percent_widths(scanned: &mut ScannedTable, target: Length, all_pct: bo
 fn assign_all_percent_widths(scanned: &mut ScannedTable, table_twips: i64) {
     let ncols = scanned.specs.len();
     let pcts: Vec<i64> = scanned.raw_pct.iter().map(|p| p.unwrap_or(0)).collect();
-    if pcts.iter().copied().sum::<i64>() < FULL_PERCENT {
-        let twips_vec = distribute_twips_lr(table_twips.max(0), &pcts);
-        for (j, ((spec, pct), twips)) in scanned
-            .specs
-            .iter_mut()
-            .zip(pcts)
-            .zip(twips_vec)
-            .enumerate()
-        {
-            if let Some(len) = Length::from_twips(twips) {
-                spec.asked = AskedWidth::Percent {
-                    fiftieths: pct,
-                    width: len + spacing_for_column(j, ncols, scanned.spacing),
-                };
+    let sum_pct: i64 = pcts.iter().copied().sum();
+    if sum_pct > 0 && sum_pct < FULL_PERCENT {
+        let clamped_sum: i64 = pcts
+            .iter()
+            .map(|&p| div_round(table_twips.saturating_mul(p), FULL_PERCENT))
+            .sum();
+        if table_twips - clamped_sum > i64::try_from(ncols).unwrap_or(0) {
+            let parts = distribute_twips_rl(table_twips, &pcts);
+            for (j, ((spec, pct), part)) in
+                scanned.specs.iter_mut().zip(pcts).zip(parts).enumerate()
+            {
+                if let Some(len) = Length::from_twips(part) {
+                    spec.asked = AskedWidth::Percent {
+                        fiftieths: pct,
+                        width: len + spacing_for_column(j, ncols, scanned.spacing),
+                    };
+                }
             }
+            return;
         }
-        return;
     }
     let mut remaining = FULL_PERCENT;
     for (j, (spec, pct)) in scanned.specs.iter_mut().zip(pcts).enumerate() {
@@ -1187,9 +1189,44 @@ fn propagate_span_widths(
         {
             continue;
         }
-        apply_span_width_distribution(&mut scanned.specs, sc, span_w);
+        distribute_span_unknowns_only(&mut scanned.specs, sc, span_w);
     }
+    widen_known_spans_narrowest_first(scanned, all_pct_resolved, preferred);
     pre_pct
+}
+
+fn widen_known_spans_narrowest_first(
+    scanned: &mut ScannedTable,
+    all_pct_resolved: bool,
+    preferred: Option<Length>,
+) {
+    let mut widen_order: Vec<usize> = (0..scanned.multi_spans.len()).collect();
+    widen_order.sort_by_key(|&i| {
+        scanned
+            .multi_spans
+            .get(i)
+            .map_or((0, 0), |s| (s.end - s.first, s.first))
+    });
+    for idx in widen_order {
+        let Some(&sc) = scanned.multi_spans.get(idx) else {
+            continue;
+        };
+        if all_pct_resolved && sc.dxa.is_none() {
+            continue;
+        }
+        let Some(span_w) = sc.resolved_width(scanned.specs.len(), scanned.spacing, preferred)
+        else {
+            continue;
+        };
+        let slice = scanned.specs.get(sc.first..sc.end).unwrap_or(&[]);
+        if slice.iter().any(|s| s.asked.is_auto()) {
+            continue;
+        }
+        let known_sum: Length = slice.iter().filter_map(|s| s.asked.explicit()).sum();
+        if span_w > known_sum {
+            widen_span_last_column(&mut scanned.specs, sc, span_w - known_sum);
+        }
+    }
 }
 
 fn merge_phantom_dxa(specs: &mut [ColumnSpec], phantom_dxa: &[Option<Length>]) {
@@ -1328,7 +1365,7 @@ fn deduce_single_unknown_width(
     false
 }
 
-fn apply_span_width_distribution(specs: &mut [ColumnSpec], sc: SpanConstraint, span_w: Length) {
+fn distribute_span_unknowns_only(specs: &mut [ColumnSpec], sc: SpanConstraint, span_w: Length) {
     let slice = specs.get(sc.first..sc.end).unwrap_or(&[]);
     let unknowns: Vec<usize> = slice
         .iter()
@@ -1338,8 +1375,6 @@ fn apply_span_width_distribution(specs: &mut [ColumnSpec], sc: SpanConstraint, s
     let known_sum: Length = slice.iter().filter_map(|s| s.asked.explicit()).sum();
     if !unknowns.is_empty() && span_w > known_sum {
         distribute_span_over_unknowns(specs, sc, span_w, known_sum, &unknowns);
-    } else if unknowns.is_empty() && span_w > known_sum {
-        widen_span_last_column(specs, sc, span_w - known_sum);
     }
 }
 
@@ -1449,16 +1484,7 @@ fn propagate_span_bounds(
         propagate_one_span_max(specs, *sc);
     }
     let raw_mins: Vec<Length> = specs.iter().map(|s| s.min).collect();
-    let span_min_cap = if preferred.is_none_or(|p| p <= room) {
-        room.max(preferred.unwrap_or(Length::ZERO))
-    } else {
-        Length::ZERO
-    };
-    let best_spans = dedup_multi_spans(multi_spans);
-    for sc in best_spans {
-        propagate_one_span_min(specs, &raw_mins, sc, span_min_cap);
-    }
-    for spec in specs {
+    for spec in specs.iter_mut() {
         if spec.min == Length::ZERO
             && let Some(e) = spec.asked.explicit()
             && e > Length::ZERO
@@ -1466,22 +1492,14 @@ fn propagate_span_bounds(
             spec.min = MIN_TABLE_CELL_CONTENT.min(e);
         }
     }
-}
-
-fn dedup_multi_spans(multi_spans: &[SpanConstraint]) -> Vec<SpanConstraint> {
-    let mut best_spans: Vec<SpanConstraint> = Vec::new();
+    let span_min_cap = if preferred.is_none_or(|p| p <= room) {
+        room.max(preferred.unwrap_or(Length::ZERO))
+    } else {
+        Length::ZERO
+    };
     for &sc in multi_spans {
-        if let Some(prev) = best_spans
-            .iter_mut()
-            .find(|p| p.first == sc.first && p.end == sc.end)
-        {
-            prev.min = prev.min.max(sc.min);
-            prev.max = prev.max.max(sc.max);
-        } else {
-            best_spans.push(sc);
-        }
+        propagate_one_span_min(specs, &raw_mins, sc, span_min_cap);
     }
-    best_spans
 }
 
 fn propagate_one_span_max(specs: &mut [ColumnSpec], sc: SpanConstraint) {
@@ -1539,9 +1557,10 @@ fn propagate_one_span_min(
     let cur_asked: Length = slice.iter().map(ColumnSpec::span_asked).sum();
     let all_have_single_min =
         raw_slice.len() == slice.len() && raw_slice.iter().all(|&m| m > Length::ZERO);
+    let any_has_single_min = raw_slice.iter().any(|&m| m > Length::ZERO);
     let all_pct = slice.iter().all(|s| s.asked.is_pct());
 
-    if !all_pct && sc.min > cur_asked && all_have_single_min {
+    if !all_pct && sc.min > cur_asked && any_has_single_min {
         let weights: Vec<i64> = slice
             .iter()
             .map(|s| round_twip(s.span_asked() + s.min).max(0))
@@ -1568,19 +1587,109 @@ fn propagate_one_span_min(
             .iter()
             .map(|spec| spec.asked.percent_fiftieths().unwrap_or(0).max(0))
             .collect();
-        apply_weighted_span_min(mut_slice, eff_min, &weights);
+        apply_weighted_span_min_ceil(mut_slice, eff_min, &weights);
         return;
     }
     let use_min_weights = !all_pct && all_have_single_min;
-    let remaining = absorb_span_min_into_slack(mut_slice, eff_min - cur_min, use_min_weights);
+    let remaining = if !all_pct && !all_have_single_min {
+        absorb_span_min_sequential(mut_slice, eff_min - cur_min)
+    } else {
+        absorb_span_min_into_slack(mut_slice, eff_min - cur_min, use_min_weights)
+    };
     if remaining > Length::ZERO {
         distribute_span_min_overflow(mut_slice, &orig_min, remaining);
     }
 }
 
+fn absorb_span_min_sequential(slice: &mut [ColumnSpec], mut deficit: Length) -> Length {
+    let active: Vec<usize> = slice
+        .iter()
+        .enumerate()
+        .filter_map(|(k, s)| (s.span_asked() > s.min).then_some(k))
+        .collect();
+    let weight_sum: Length = active
+        .iter()
+        .filter_map(|&k| slice.get(k).map(|s| s.span_asked() + s.min))
+        .sum();
+    if weight_sum <= Length::ZERO {
+        return deficit;
+    }
+    for &k in &active {
+        if deficit <= Length::ZERO {
+            break;
+        }
+        let Some(spec) = slice.get_mut(k) else {
+            continue;
+        };
+        let a = spec.span_asked();
+        let w = a + spec.min;
+        let slack = (a - spec.min).max(Length::ZERO);
+        let add = share(deficit, w, weight_sum)
+            .unwrap_or(Length::ZERO)
+            .min(slack);
+        if add > Length::ZERO {
+            spec.min += add;
+            spec.max = spec.max.max(spec.min);
+            deficit -= add;
+        }
+    }
+    absorb_slack_equal(slice, deficit)
+}
+
+fn absorb_slack_equal(slice: &mut [ColumnSpec], mut deficit: Length) -> Length {
+    while deficit > Length::ZERO {
+        let active: Vec<usize> = slice
+            .iter()
+            .enumerate()
+            .filter_map(|(k, s)| (s.span_asked() > s.min).then_some(k))
+            .collect();
+        if active.is_empty() {
+            break;
+        }
+        let parts = distribute_equal(round_twip(deficit).max(0), active.len());
+        let mut taken = Length::ZERO;
+        for (&k, part_t) in active.iter().zip(parts) {
+            let Some(spec) = slice.get_mut(k) else {
+                continue;
+            };
+            let slack = (spec.span_asked() - spec.min).max(Length::ZERO);
+            let want = Length::from_twips(part_t).unwrap_or(Length::ZERO);
+            let add = want.min(slack).min(deficit - taken);
+            if add > Length::ZERO {
+                spec.min += add;
+                spec.max = spec.max.max(spec.min);
+                taken += add;
+            }
+        }
+        if taken == Length::ZERO {
+            return absorb_slack_fallback(slice, &active, deficit);
+        }
+        deficit -= taken;
+    }
+    deficit
+}
+
 fn apply_weighted_span_min(slice: &mut [ColumnSpec], total: Length, weights: &[i64]) {
     let parts = distribute_twips(round_twip(total).max(0), weights);
     for (spec, part_t) in slice.iter_mut().zip(parts) {
+        if let Some(part) = Length::from_twips(part_t) {
+            spec.min = spec.min.max(part);
+            spec.max = spec.max.max(spec.min);
+        }
+    }
+}
+
+fn apply_weighted_span_min_ceil(slice: &mut [ColumnSpec], total: Length, weights: &[i64]) {
+    let w_sum: i64 = weights.iter().copied().filter(|&w| w > 0).sum();
+    let total_t = round_twip(total).max(0);
+    if w_sum <= 0 {
+        return;
+    }
+    for (spec, &w) in slice.iter_mut().zip(weights) {
+        if w <= 0 {
+            continue;
+        }
+        let part_t = (total_t * w + w_sum - 1) / w_sum;
         if let Some(part) = Length::from_twips(part_t) {
             spec.min = spec.min.max(part);
             spec.max = spec.max.max(spec.min);
@@ -2316,5 +2425,204 @@ mod tests {
         ];
         let out = fit_autofit_columns(&mut specs, Some(tw(8000)), tw(9360), false);
         assert_eq!(out, vec![tw(2000), tw(6000)]);
+    }
+
+    #[test]
+    fn distribute_twips_rl_assigns_remainders_right_to_left() {
+        assert_eq!(
+            distribute_twips_rl(10820, &[1650, 1650, 1650]),
+            vec![3606, 3607, 3607]
+        );
+        assert_eq!(
+            distribute_twips_rl(9352, &[1650, 1650, 1650]),
+            vec![3117, 3117, 3118]
+        );
+        assert_eq!(
+            distribute_twips_rl(9380, &[1000, 2000, 1950]),
+            vec![1894, 3790, 3696]
+        );
+        assert_eq!(distribute_twips_rl(8504, &[50, 50]), vec![4252, 4252]);
+    }
+
+    #[test]
+    fn absorb_span_min_sequential_biases_leading_column_and_splits_rest_equally() {
+        let mut specs = vec![
+            ColumnSpec {
+                asked: AskedWidth::Fixed {
+                    width: tw(201),
+                    from_span: false,
+                },
+                ..ColumnSpec::default()
+            },
+            ColumnSpec {
+                asked: AskedWidth::Fixed {
+                    width: tw(2389),
+                    from_span: false,
+                },
+                ..ColumnSpec::default()
+            },
+        ];
+        let rem = absorb_span_min_sequential(&mut specs, tw(1592));
+        assert_eq!(rem, Length::ZERO);
+        assert_eq!(specs[0].min + specs[1].min, tw(1592));
+        // First column receives more than pure proportional share (124 twips) because the
+        // sequential pass subtracts from deficit in place and splits the remainder equally.
+        assert!(specs[0].min > tw(170) && specs[0].min < tw(195));
+    }
+
+    #[test]
+    fn propagate_span_bounds_weights_overflow_with_partial_single_min_in_row_order() {
+        let mut specs = vec![
+            ColumnSpec {
+                min: tw(222),
+                max: tw(222),
+                asked: AskedWidth::Fixed {
+                    width: tw(407),
+                    from_span: false,
+                },
+                ..ColumnSpec::default()
+            },
+            ColumnSpec {
+                asked: AskedWidth::Fixed {
+                    width: tw(861),
+                    from_span: false,
+                },
+                ..ColumnSpec::default()
+            },
+        ];
+        let spans = vec![
+            SpanConstraint {
+                first: 0,
+                end: 2,
+                dxa: Some(tw(1268)),
+                pct: None,
+                min: tw(1150),
+                max: tw(1150),
+            },
+            SpanConstraint {
+                first: 0,
+                end: 2,
+                dxa: Some(tw(1268)),
+                pct: None,
+                min: tw(1396),
+                max: tw(1396),
+            },
+        ];
+        propagate_span_bounds(&mut specs, &spans, None, None, tw(9000));
+        assert_eq!(specs[0].min + specs[1].min, tw(1396));
+        assert!(specs[0].min < tw(520) && specs[1].min > tw(876));
+    }
+
+    #[test]
+    fn widen_known_spans_narrowest_first_avoids_double_widening_outer_span() {
+        let mut scanned = ScannedTable {
+            specs: vec![
+                ColumnSpec {
+                    asked: AskedWidth::Fixed {
+                        width: tw(1000),
+                        from_span: false,
+                    },
+                    ..ColumnSpec::default()
+                },
+                ColumnSpec {
+                    asked: AskedWidth::Fixed {
+                        width: tw(1000),
+                        from_span: false,
+                    },
+                    ..ColumnSpec::default()
+                },
+                ColumnSpec {
+                    asked: AskedWidth::Fixed {
+                        width: tw(1000),
+                        from_span: false,
+                    },
+                    ..ColumnSpec::default()
+                },
+            ],
+            raw_dxa: vec![None; 3],
+            phantom_dxa: vec![None; 3],
+            raw_pct: vec![None; 3],
+            multi_spans: vec![
+                // Outer 3-col span appears before inner 2-col span; both ask for +1 twip.
+                SpanConstraint {
+                    first: 0,
+                    end: 3,
+                    dxa: Some(tw(3001)),
+                    pct: None,
+                    min: Length::ZERO,
+                    max: Length::ZERO,
+                },
+                SpanConstraint {
+                    first: 0,
+                    end: 2,
+                    dxa: Some(tw(2001)),
+                    pct: None,
+                    min: Length::ZERO,
+                    max: Length::ZERO,
+                },
+            ],
+            spacing: None,
+        };
+        widen_known_spans_narrowest_first(&mut scanned, false, None);
+        // Inner span widens col 1 to 1001, which already satisfies outer span (3001).
+        assert_eq!(scanned.specs[0].asked.explicit(), Some(tw(1000)));
+        assert_eq!(scanned.specs[1].asked.explicit(), Some(tw(1001)));
+        assert_eq!(scanned.specs[2].asked.explicit(), Some(tw(1000)));
+    }
+
+    #[test]
+    fn apply_weighted_span_min_ceil_rounds_up_each_percent_column_share() {
+        let mut specs = vec![
+            ColumnSpec {
+                asked: AskedWidth::Percent {
+                    fiftieths: 435,
+                    width: tw(833),
+                },
+                ..ColumnSpec::default()
+            },
+            ColumnSpec {
+                asked: AskedWidth::Percent {
+                    fiftieths: 26,
+                    width: tw(50),
+                },
+                ..ColumnSpec::default()
+            },
+        ];
+        apply_weighted_span_min_ceil(&mut specs, tw(898), &[435, 26]);
+        assert_eq!(specs[0].min, tw(848));
+        assert_eq!(specs[1].min, tw(51));
+    }
+
+    #[test]
+    fn propagate_span_bounds_seeds_span_only_content_floor_before_span_min() {
+        let mut specs = vec![
+            ColumnSpec {
+                asked: AskedWidth::Fixed {
+                    width: tw(201),
+                    from_span: true,
+                },
+                ..ColumnSpec::default()
+            },
+            ColumnSpec {
+                asked: AskedWidth::Fixed {
+                    width: tw(2389),
+                    from_span: true,
+                },
+                ..ColumnSpec::default()
+            },
+        ];
+        let spans = vec![SpanConstraint {
+            first: 0,
+            end: 2,
+            dxa: Some(tw(2590)),
+            pct: None,
+            min: tw(1582),
+            max: tw(2300),
+        }];
+        propagate_span_bounds(&mut specs, &spans, None, None, tw(9352));
+        assert_eq!(specs[0].min + specs[1].min, tw(1582));
+        // Seeding the 6-twip content floor before sequential absorption gives the narrow
+        // span-only column a higher share than starting from 0.
+        assert!(specs[0].min >= tw(185));
     }
 }

@@ -189,7 +189,13 @@ function fidelitySummary(report: FidelityReport): string {
  * Document Fidelity popover with full details.
  */
 export function DocsFidelityPill({ className }: { className?: string }) {
-  const { state, fidelityOpen, setFidelityOpen } = useDocs();
+  const {
+    state,
+    fidelityOpen,
+    setFidelityOpen,
+    reportFidelityEnabled,
+    openReportDialog,
+  } = useDocs();
   const report = state.fidelity;
   if (state.name === null || report === null) {
     return null;
@@ -350,6 +356,20 @@ export function DocsFidelityPill({ className }: { className?: string }) {
             </section>
           )}
         </div>
+        {reportFidelityEnabled && (
+          <div className="mt-4 flex items-center justify-between gap-2 border-t border-border pt-3">
+            <span className="text-xs text-muted-foreground">
+              Looks different from Word?
+            </span>
+            <button
+              type="button"
+              onClick={openReportDialog}
+              className="rounded-md border border-border px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              Compare with Word…
+            </button>
+          </div>
+        )}
       </PopoverContent>
     </Popover>
   );

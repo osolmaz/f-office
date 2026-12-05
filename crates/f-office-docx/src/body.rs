@@ -623,11 +623,51 @@ pub struct InlineDrawing {
     /// Whether the drawing is a VML shape other than a horizontal rule, which stands lower on
     /// a line of multiple spacing that holds no text.
     pub drops: bool,
+    /// The horizontal rule that the drawing is (`o:hr`), which takes its size and its place
+    /// from its paragraph and its line; `None` for every other drawing.
+    pub rule: Option<HorizontalRule>,
     /// Whether the inline VML shape has `w10:anchorlock`.
     pub anchor_locked: bool,
     /// The height of the DrawingML extent (`wp:extent cy`) when the size comes from one, a part
     /// of `height` that a target may take in whole twips; a VML shape has none.
     pub extent: Option<Length>,
+}
+
+/// A horizontal rule: an inline VML shape with `o:hr`. It stands on a line of its own, takes
+/// the room between its paragraph's indents, and draws its shape at the width that `width`
+/// gives, at the place that `align` gives in that room, its own height high.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HorizontalRule {
+    /// How wide the rule is drawn.
+    pub width: RuleWidth,
+    /// Where the rule stands in its room (`o:hralign`), at the left when it is missing.
+    pub align: RuleAlign,
+    /// The height of the rule, as its style writes it.
+    pub height: Length,
+    /// Whether the rule has the engraved edge of a standard rule: `o:hrstd` on and
+    /// `o:hrnoshade` off.
+    pub engraved: bool,
+}
+
+/// How wide a horizontal rule is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleWidth {
+    /// A share of the width between the paragraph's indents in the column of its page, in
+    /// tenths of a percent (`o:hrpct` above 0, or the whole width when it is missing).
+    Share(i64),
+    /// The width that the rule's style writes (`o:hrpct="0"`).
+    Written(Length),
+}
+
+/// Where a horizontal rule stands in its room (`o:hralign`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleAlign {
+    /// At the left edge of the room.
+    Left,
+    /// In the middle of the room.
+    Center,
+    /// At the right edge of the room.
+    Right,
 }
 
 #[cfg(test)]
@@ -641,6 +681,7 @@ impl InlineDrawing {
             top: Length::ZERO,
             shape,
             drops: false,
+            rule: None,
             anchor_locked: false,
             extent: None,
         }

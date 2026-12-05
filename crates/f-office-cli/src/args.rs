@@ -34,7 +34,8 @@ Pages count from 1 in every option and output of foffice.
 Output (--format):
   human   readable lines; the default when no agent runs the command
   agent   tab-separated values with a header line, nothing cut; the default when one of the
-          variables CLAUDECODE, CLAUDE_CODE, CODEX_SANDBOX, GEMINI_CLI or AI_AGENT is set
+          variables CLAUDECODE, CLAUDE_CODE, CODEX_SANDBOX, CURSOR_AGENT, OPENCODE,
+          PI_CODING_AGENT, WINDSURF_AGENT, GEMINI_CLI or AI_AGENT is set
   json    one JSON value on stdout; warnings and errors as JSON lines on stderr
   quiet   only the names: one address or one written file on each line; no hints or warnings
   Data goes to stdout. Hints, warnings and errors go to stderr. In the text of human and agent
@@ -71,6 +72,7 @@ Exit codes:
   14  edit-not-made: an edit does not fit the file, or the edited file does not open in F-Office
   15  limit-exceeded: a call asks for more than a named limit, such as --dpi above 600
   16  path-not-allowed: a path lies outside the folders of --allow
+  17  network: a network request, Fidelity Check reply, or release download failed
 
 Configuration:
   The configuration is the setup of Word's machine that changes its pages: the target, the
@@ -90,8 +92,10 @@ Examples:
   foffice edit report.docx edits.json --out report-2.docx
   foffice check report-2.docx
   foffice diff report.docx report-2.docx --pages 2-3
+  foffice report report.docx --pages 2 --note \"Table wraps early\" --wait
   foffice config --config my-office.toml
-  foffice skill --outdir .agents/skills";
+  foffice skill --outdir .agents/skills
+  foffice update --check";
 
 /// The text after the help of `foffice new`.
 const NEW_AFTER_HELP: &str = "\
@@ -298,23 +302,47 @@ Examples:
 /// The text after the help of `foffice skill`.
 const SKILL_AFTER_HELP: &str = "\
 The skill is a SKILL.md file for agents that load skills from a folder, made from the commands
-of this foffice: each command with its usage, its arguments and its options, its notes and
-examples, then the addresses, the output, the fonts and the exit codes. It always agrees with
-the binary that prints it, so make it again after an update.
+of this foffice: a compact command index and common workflows, followed by each command with its
+usage, arguments, options, notes and examples, then addresses, output, fonts and exit codes. It
+always agrees with the binary that prints it, so run it again (or pass --refresh-skill to
+foffice update) after an update.
 
 Examples:
   foffice skill
   foffice skill --outdir .agents/skills
-  foffice skill --outdir .claude/skills --overwrite";
+  foffice skill --global --force
+  foffice skill --claude --overwrite";
+
+/// The text after the help of `foffice report`.
+const REPORT_AFTER_HELP: &str = "\
+Uploads FILE to Fidelity Check (https://f-office.org/check) to compare its rendered pages against
+Microsoft Word. Files stay private by default (--access private) and auto-delete after 30 days
+with instant deletion via the returned manage URL or token. Agents must ask the user for explicit
+approval before calling this command.
+
+Examples:
+  foffice report contract.docx --pages 2-3 --note \"Table wraps one line early\"
+  foffice report contract.docx --access public-link --wait
+  foffice report contract.docx --reference-pdf word-export.pdf --format json";
+
+/// The text after the help of `foffice update`.
+const UPDATE_AFTER_HELP: &str = "\
+Downloads the latest prebuilt foffice archive and SHA256SUMS.txt from GitHub Releases, verifies
+the SHA-256 digest before unpacking, and replaces the current executable atomically.
+
+Examples:
+  foffice update --check
+  foffice update
+  foffice update --tag v0.4.0 --refresh-skill";
 
 /// The text after the help of `foffice mcp`.
 #[cfg(feature = "mcp")]
 const MCP_AFTER_HELP: &str = "\
 The server speaks MCP on stdin and stdout, one JSON-RPC message on each line, and writes its start
-errors and the warnings of its fonts to stderr. Its tools are new, read, edit, check, diff and
-convert, the commands of foffice with the same names and arguments; diff and convert give their
-images in their results when a call names no output folder. The global options apply to every
-call: the target, the configuration, the fonts and the --allow folders, which limit the files
+errors and the warnings of its fonts to stderr. Its tools are new, read, edit, check, diff,
+convert and report, the commands of foffice with the same names and arguments; diff and convert
+give their images in their results when a call names no output folder. The global options apply to
+every call: the target, the configuration, the fonts and the --allow folders, which limit the files
 that the calls read and write. --format does not apply.
 
 Examples:
@@ -435,6 +463,12 @@ pub(crate) enum Command {
     /// folder of skills.
     #[command(after_help = SKILL_AFTER_HELP)]
     Skill(SkillArgs),
+    /// Uploads a DOCX file to Fidelity Check to compare its pages against Microsoft Word.
+    #[command(after_help = REPORT_AFTER_HELP)]
+    Report(ReportArgs),
+    /// Updates the local foffice binary from official SHA-256 verified GitHub Releases.
+    #[command(after_help = UPDATE_AFTER_HELP)]
+    Update(UpdateArgs),
     /// Serves the commands as tools of the Model Context Protocol (MCP) on stdin and stdout,
     /// until stdin ends.
     #[cfg(feature = "mcp")]
@@ -489,12 +523,85 @@ impl From<PageSize> for f_office::PageSize {
 #[derive(Debug, Args)]
 pub(crate) struct SkillArgs {
     /// The folder of skills, such as .agents/skills or .claude/skills, to write foffice/SKILL.md
-    /// into. Without it, the skill goes to stdout.
-    #[arg(long, value_name = "DIR")]
+    /// into. Without --outdir, --global, or --claude, the skill goes to stdout.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["global", "claude"])]
     pub(crate) outdir: Option<PathBuf>,
+    /// Install into the user's global skills folder (~/.agents/skills, or ~/.claude/skills with
+    /// --claude).
+    #[arg(long)]
+    pub(crate) global: bool,
+    /// Install into the Claude Code skills folder (.claude/skills, or ~/.claude/skills with
+    /// --global).
+    #[arg(long)]
+    pub(crate) claude: bool,
     /// Overwrite foffice/SKILL.md when it exists.
-    #[arg(long, requires = "outdir")]
+    #[arg(long, visible_alias = "force")]
     pub(crate) overwrite: bool,
+}
+
+/// Visibility mode for `foffice report`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+#[cfg_attr(
+    feature = "mcp",
+    derive(serde::Deserialize, schemars::JsonSchema),
+    serde(rename_all = "kebab-case")
+)]
+pub(crate) enum ReportAccess {
+    /// Private check accessible only with the returned manage token.
+    #[default]
+    Private,
+    /// Public shareable link showing rendered page images (never the .docx file).
+    PublicLink,
+}
+
+impl ReportAccess {
+    /// The value sent in the `access_mode` field of `POST /api/checks`.
+    #[must_use]
+    pub(crate) const fn api_value(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::PublicLink => "public_link",
+        }
+    }
+}
+
+/// The arguments of `foffice report`.
+#[derive(Debug, Args)]
+pub(crate) struct ReportArgs {
+    /// The DOCX file to upload to Fidelity Check.
+    pub(crate) file: PathBuf,
+    /// Pages where the layout looks different, such as `2` or `2-4`.
+    #[arg(long, value_name = "PAGES")]
+    pub(crate) pages: Option<String>,
+    /// Short note describing what differs from Microsoft Word.
+    #[arg(long, value_name = "TEXT")]
+    pub(crate) note: Option<String>,
+    /// Visibility of the created check (`private` by default, or `public-link`).
+    #[arg(long, value_enum, default_value_t = ReportAccess::Private)]
+    pub(crate) access: ReportAccess,
+    /// Optional Word-exported PDF to use as the reference instead of waiting for the Word worker.
+    #[arg(long, value_name = "PDF")]
+    pub(crate) reference_pdf: Option<PathBuf>,
+    /// Poll Fidelity Check until Microsoft Word finishes rendering or times out.
+    #[arg(long)]
+    pub(crate) wait: bool,
+    /// Fidelity Check base URL (default `https://f-office.org`).
+    #[arg(long, value_name = "URL", default_value = crate::report::DEFAULT_ENDPOINT)]
+    pub(crate) endpoint: String,
+}
+
+/// The arguments of `foffice update`.
+#[derive(Debug, Args)]
+pub(crate) struct UpdateArgs {
+    /// Check whether a newer release is available without modifying the binary.
+    #[arg(long)]
+    pub(crate) check: bool,
+    /// Install a specific release tag (such as `v0.4.0`) instead of the latest release.
+    #[arg(long, value_name = "TAG")]
+    pub(crate) tag: Option<String>,
+    /// Overwrite any existing installed foffice SKILL.md files after updating.
+    #[arg(long)]
+    pub(crate) refresh_skill: bool,
 }
 
 /// The arguments of `foffice check`.

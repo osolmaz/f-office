@@ -779,6 +779,11 @@ value = "FontDescent"
 [quirks.ObjectLineMultiple]
 value = "ObjectRun"
 
+# A horizontal rule takes its share of the width between its paragraph's indents on a line of
+# its own, and a standard rule paints its engraved edge.
+[quirks.HorizontalRuleRoom]
+value = "OwnLine"
+
 # Multiple spacing scales the single line without the shifts of raised and lowered runs, and
 # their room comes once.
 [quirks.RaisedRunSpacing]

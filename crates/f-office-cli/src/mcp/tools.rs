@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::{Answer, ImageLabel, MAX_TEXT_REPLY_BYTES, Server, output_schema};
-use crate::args::{OutputKind, PageRange, PageSize, ReadArgs};
+use crate::args::{OutputKind, PageRange, PageSize, ReadArgs, ReportAccess};
 use crate::check::{self, CheckReply, CheckRequest};
 use crate::context::Context;
 use crate::convert::{self, ConvertReply, ConvertRequest, DEFAULT_DPI, MAX_IMAGE_DPI, WrittenFile};
@@ -25,6 +25,7 @@ use crate::failure::{Choice, ErrorKind, Failure, Piece, text};
 use crate::limits::check_dpi;
 use crate::new::{self, NewReply, NewRequest};
 use crate::read::{self, ReadReply, ReadRequest};
+use crate::report::{self, DEFAULT_ENDPOINT, ReportReply, ReportRequest};
 
 /// The most region images that one result of `diff` carries.
 pub(crate) const MAX_REGION_IMAGES: usize = 20;
@@ -466,6 +467,57 @@ fn convert(
     Ok(Answer::of(converted.done, blocks)?.with_images(images))
 }
 
+/// Default Fidelity Check endpoint for MCP `report` calls.
+fn default_report_endpoint() -> String {
+    String::from(DEFAULT_ENDPOINT)
+}
+
+/// The arguments of `report`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReportArguments {
+    /// The DOCX file to upload to Fidelity Check.
+    file: PathBuf,
+    /// Pages where the layout looks different, such as `2` or `2-4`.
+    pages: Option<String>,
+    /// Short note describing what differs from Microsoft Word.
+    note: Option<String>,
+    /// Visibility of the created check (`private` by default, or `public-link`).
+    #[serde(default)]
+    access: ReportAccess,
+    /// Optional Word-exported PDF to use as the reference instead of waiting for the Word worker.
+    reference_pdf: Option<PathBuf>,
+    /// Poll Fidelity Check until Microsoft Word finishes rendering or times out.
+    #[serde(default)]
+    wait: bool,
+    /// Fidelity Check base URL (default `https://f-office.org`).
+    #[serde(default = "default_report_endpoint")]
+    endpoint: String,
+}
+
+/// Runs `report` for an MCP call.
+fn report(
+    arguments: &ReportArguments,
+    context: &Context,
+    notes: &mut dyn crate::output::Notes,
+) -> Result<Answer, Failure> {
+    let request = ReportRequest {
+        file: absolute(&arguments.file)?,
+        pages: arguments.pages.clone(),
+        note: arguments.note.clone(),
+        access: arguments.access,
+        reference_pdf: arguments
+            .reference_pdf
+            .as_deref()
+            .map(absolute)
+            .transpose()?,
+        wait: arguments.wait,
+        endpoint: arguments.endpoint.clone(),
+    };
+    let done = report::execute(&request, context, notes)?;
+    Answer::of(done, Vec::new())
+}
+
 #[tool_router(vis = "pub(super)")]
 impl Server {
     /// Makes a blank DOCX file: one empty paragraph on a page of the size and margins that it
@@ -616,6 +668,32 @@ impl Server {
     ) -> Result<CallToolResult, ErrorData> {
         self.call(request, move |context, notes| {
             convert(&arguments, context, notes)
+        })
+        .await
+    }
+
+    /// Uploads a DOCX file to the external Fidelity Check service to compare its rendered pages
+    /// against Microsoft Word. Defaults to private visibility (auto-deletes after 30 days with
+    /// instant erase). Only call this tool after the user explicitly asks to submit or approves
+    /// uploading that file.
+    #[tool(
+        name = "report",
+        title = "Report a Word layout mismatch to Fidelity Check",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        ),
+        output_schema = output_schema::<ReportReply>()
+    )]
+    async fn report_fidelity(
+        &self,
+        Parameters(arguments): Parameters<ReportArguments>,
+        request: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(request, move |context, notes| {
+            report(&arguments, context, notes)
         })
         .await
     }

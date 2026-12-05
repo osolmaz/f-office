@@ -47,6 +47,8 @@ pub enum ErrorKind {
     LimitExceeded,
     /// A path lies outside the folders of `--allow`.
     PathNotAllowed,
+    /// A network request, remote service reply, or downloaded release check failed.
+    Network,
 }
 
 impl ErrorKind {
@@ -67,6 +69,7 @@ impl ErrorKind {
         Self::EditNotMade,
         Self::LimitExceeded,
         Self::PathNotAllowed,
+        Self::Network,
     ];
 
     /// The exit code, from 2: 1 is the answer of `foffice diff` that a page differs
@@ -90,6 +93,7 @@ impl ErrorKind {
             Self::EditNotMade => 14,
             Self::LimitExceeded => 15,
             Self::PathNotAllowed => 16,
+            Self::Network => 17,
         }
     }
 
@@ -112,6 +116,7 @@ impl ErrorKind {
             Self::EditNotMade => "edit-not-made",
             Self::LimitExceeded => "limit-exceeded",
             Self::PathNotAllowed => "path-not-allowed",
+            Self::Network => "network",
         }
     }
 }

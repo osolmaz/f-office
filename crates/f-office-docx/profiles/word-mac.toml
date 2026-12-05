@@ -339,6 +339,10 @@ value = "None"
 [quirks.ObjectLineMultiple]
 value = "Mark"
 
+# A horizontal rule is the inline shape that its style writes.
+[quirks.HorizontalRuleRoom]
+value = "AsWritten"
+
 # Multiple spacing scales the room that raised and lowered runs add to the single line.
 [quirks.RaisedRunSpacing]
 value = "Scaled"

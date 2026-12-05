@@ -99,6 +99,7 @@ pub(super) fn read_inline(
         top,
         shape: floating,
         drops: true,
+        rule: None,
         anchor_locked,
         extent: None,
     })))

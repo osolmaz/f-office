@@ -616,9 +616,10 @@ impl Layout<'_> {
     ) {
         let resolved = self.resolve(paragraph);
         if turned {
-            let w = self.turned_cell_width(paragraph, &resolved);
-            bounds.turned_max = Some(bounds.turned_max.map_or(w, |c| c.max(w)));
-            bounds.turned_sum += w;
+            if let Some(w) = self.turned_cell_width(paragraph, &resolved) {
+                bounds.turned_max = Some(bounds.turned_max.map_or(w, |c| c.max(w)));
+                bounds.turned_sum += w;
+            }
         } else {
             if let Some(w) = self.least_width(paragraph, &resolved, margin_left, margin_right) {
                 bounds.min = Some(bounds.min.map_or(w, |c| c.max(w)));

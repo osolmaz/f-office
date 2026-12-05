@@ -953,7 +953,7 @@ impl Layout<'_> {
             // endnote, finds the same value before and after it.
             number_context: _,
             hyphen_runs: _,
-            paragraph_bidi: _,
+            measured: _,
             table_number: _,
             table_prev_style: _,
             pre_wrap_column_end: _,

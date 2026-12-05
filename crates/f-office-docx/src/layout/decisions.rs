@@ -45,15 +45,15 @@ use crate::quirks::{
     CheckBoxSide, ColumnEdgeHalves, ComputedFieldDecorations, ComputedFieldFormat, ControlObjects,
     EastAsianUnderline, EdgeShares, EmfFrameSpan, ExactRowMargin, FaceRoomSpacing,
     FixedAutoSpacing, FloatingTableBreaks, FloatingTableLeft, FloatingTableTop, GrownDelimiters,
-    HyperlinkObjects, LabelAloneRise, LaterPartWidows, LeaderEnds, LeaderSteps, LeadingPageBreak,
-    LeftStopPastEnd, ListLabelDescent, MarkFace, MergedCellFill, MergedCellLines, MergedTopRoom,
-    MetafileTopAscent, MixedRunNumbers, NestedRowMinimum, NoBreakSpaceShare, NoteReferenceBreak,
-    ObjectAscent, ObjectLineMultiple, PageBorderCorners, PageBorderGaps, PagePartJunctions,
-    ParagraphBorderDashes, ParagraphPartFrames, PictureLinePlace, PictureShadows, Quirks,
-    RaisedRunSpacing, RemovedTextObjects, RowBelowHeaders, RowEndBorders, RowLineRoom,
-    ShapeShadows, SoftBreakLine, SpacedColumns, SpacedTableBreaks, SplitMergeAlign, SplitRowFills,
-    StretchedSpaceShare, StyleRegionBorders, TurnedLineRoom, TurnedPicture, UnderlinedObjectRoom,
-    VmlObjectSize, VmlPictureRoom, WrapEdgeDot, ZeroRevision,
+    HorizontalRuleRoom, HyperlinkObjects, LabelAloneRise, LaterPartWidows, LeaderEnds, LeaderSteps,
+    LeadingPageBreak, LeftStopPastEnd, ListLabelDescent, MarkFace, MergedCellFill, MergedCellLines,
+    MergedTopRoom, MetafileTopAscent, MixedRunNumbers, NestedRowMinimum, NoBreakSpaceShare,
+    NoteReferenceBreak, ObjectAscent, ObjectLineMultiple, PageBorderCorners, PageBorderGaps,
+    PagePartJunctions, ParagraphBorderDashes, ParagraphPartFrames, PictureLinePlace,
+    PictureShadows, Quirks, RaisedRunSpacing, RemovedTextObjects, RowBelowHeaders, RowEndBorders,
+    RowLineRoom, ShapeShadows, SoftBreakLine, SpacedColumns, SpacedTableBreaks, SplitMergeAlign,
+    SplitRowFills, StretchedSpaceShare, StyleRegionBorders, TurnedLineRoom, TurnedPicture,
+    UnderlinedObjectRoom, VmlObjectSize, VmlPictureRoom, WrapEdgeDot, ZeroRevision,
 };
 use crate::quirks::{
     BandHeight, BetweenBorders, BlockedLines, BorderSides, BottomBorderSpaceAfter, BoxCorners,
@@ -375,6 +375,17 @@ pub(in crate::layout) fn underlined_object_room(quirks: &Quirks) -> bool {
         // quirk: UnderlinedObjectRoom::FontDescent (src/quirks.rs)
         UnderlinedObjectRoom::FontDescent => true,
     }
+}
+
+/// Evaluates `value`, a horizontal rule's drawing on a line of its own, where the rule takes
+/// its share of its room on a line of its own (`HorizontalRuleRoom::OwnLine`), and returns
+/// `None` where it is the inline shape that its style writes (`HorizontalRuleRoom::AsWritten`).
+pub(in crate::layout) fn rule_on_own_line<T>(
+    quirks: &Quirks,
+    value: impl FnOnce() -> T,
+) -> Option<T> {
+    // quirk: HorizontalRuleRoom::OwnLine (src/quirks.rs)
+    matches!(quirks.horizontal_rule_room, HorizontalRuleRoom::OwnLine).then(value)
 }
 
 /// Evaluates `value` where the quirk sizes inline object lines and their multiple spacing by

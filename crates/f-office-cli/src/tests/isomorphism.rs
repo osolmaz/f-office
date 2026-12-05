@@ -16,7 +16,7 @@ use crate::args::{Cli, PageRange};
 use crate::mcp;
 
 /// The commands without a tool, each with why.
-const COMMANDS_WITHOUT_TOOL: [(&str, &str); 4] = [
+const COMMANDS_WITHOUT_TOOL: [(&str, &str); 5] = [
     (
         "config",
         "it prints the configuration of one process, which the server takes at its start",
@@ -24,6 +24,10 @@ const COMMANDS_WITHOUT_TOOL: [(&str, &str); 4] = [
     (
         "skill",
         "it makes the skill of the command line, which a client of the server does not load",
+    ),
+    (
+        "update",
+        "it downloads and replaces the local foffice binary",
     ),
     ("mcp", "it starts the server itself"),
     (

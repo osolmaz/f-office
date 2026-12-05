@@ -809,6 +809,7 @@ fn read_inline(reader: &mut PartReader, drawing: NodeId) -> Option<Content> {
             top,
             shape,
             drops: false,
+            rule: None,
             anchor_locked: false,
             extent: Some(cy),
         });

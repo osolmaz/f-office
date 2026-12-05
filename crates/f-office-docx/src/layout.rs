@@ -1398,9 +1398,9 @@ pub struct Layout<'a> {
     /// The measured texts whose words may take automatic hyphenation points, while a paragraph
     /// that the document's automatic hyphenation applies to is measured; else `None`.
     hyphen_runs: Option<Vec<measure::HyphenRun>>,
-    /// Whether the paragraph currently being measured is right to left (`w:bidi`), saved and
+    /// What the measuring of runs takes from the paragraph currently being measured, saved and
     /// restored around nested text-box paragraphs.
-    paragraph_bidi: measure::ParagraphDirection,
+    measured: measure::MeasuredParagraph,
     /// The boxes of the page being filled that text flows beside.
     squares: Vec<floating::Square>,
     /// The boxes of the frames of the body on the page being filled.
@@ -1751,7 +1751,7 @@ impl<'a> Layout<'a> {
             number_context: None,
             bands: Vec::new(),
             hyphen_runs: None,
-            paragraph_bidi: measure::ParagraphDirection::LeftToRight,
+            measured: measure::MeasuredParagraph::default(),
             squares: Vec::new(),
             frame_boxes: Vec::new(),
             frame_places: Vec::new(),

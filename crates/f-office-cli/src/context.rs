@@ -13,6 +13,7 @@ use crate::Environment;
 use crate::configuration::{self, Layered};
 use crate::failure::{ErrorKind, Failure};
 use crate::fonts;
+use crate::http;
 use crate::output::Notes;
 
 /// The global options of `foffice`: the target, the layers of the configuration and the font
@@ -50,6 +51,8 @@ pub(crate) struct Context {
     pub(crate) limits: EditLimits,
     /// The `--allow` folders, each resolved through its links.
     allowed: Vec<PathBuf>,
+    /// The HTTP `User-Agent` value identifying `foffice` and any detected agent harness.
+    user_agent: String,
 }
 
 // The MCP server shares one context between the threads of its calls.
@@ -90,7 +93,14 @@ impl Context {
             fonts: OnceLock::new(),
             limits: EditLimits::default(),
             allowed,
+            user_agent: http::user_agent(environment.agent_name.as_deref()),
         })
+    }
+
+    /// The HTTP `User-Agent` header value for outbound requests.
+    #[must_use]
+    pub(crate) fn user_agent(&self) -> &str {
+        &self.user_agent
     }
 
     /// Checks that the call may read or write `path`: that it lies in an `--allow` folder, when

@@ -1,8 +1,11 @@
-//! The lines that a line draws of its own: a note separator's rule, the bars of fractions and
-//! radicals, a check box, and a tab's fill, underline and line through.
+//! The lines that a line draws of its own: a note separator's rule, a horizontal rule, the bars
+//! of fractions and radicals, a check box, and a tab's fill, underline and line through.
 
-use f_office_paint::{FillRule, Item, PathCommand, PathItem, Point, Rect};
+use f_office_paint::{FillRule, Item, PathCommand, PathItem, Point, Rect, Rgb};
 use f_office_units::Length;
+
+use crate::body::{HorizontalRule, InlineDrawing};
+use crate::layout::floating::Size;
 
 use crate::grid::{Device, LineRounding, Rounding};
 use crate::layout::measure::bar_edges;
@@ -13,6 +16,35 @@ use crate::props::{Strike, Underline};
 use crate::text::{Face, FaceIndex};
 
 impl Layout<'_> {
+    /// Draws the horizontal rule `rule`, the shape of `drawing`, in its room from `x`: from its
+    /// place in the room ([`InlineDrawing::left`]) at its width, with its bottom
+    /// `HORIZONTAL_RULE_MARGIN` above `bottom`, the bottom of its line's room, each in whole
+    /// dots, and its top its height above that, in whole dots. Each edge goes to the nearest
+    /// twip. A standard rule then paints its engraved edge inside its box, its height in whole
+    /// dots high. No cell clip cuts a rule in a table cell: it keeps its place among the items,
+    /// as a floating drawing behind the text does.
+    pub(super) fn horizontal_rule(
+        &mut self,
+        drawing: &InlineDrawing,
+        rule: HorizontalRule,
+        x: Length,
+        bottom: Length,
+    ) {
+        let device = self.device;
+        let bottom = device.snap(bottom) - device.snap(params::HORIZONTAL_RULE_MARGIN);
+        let height = device.snap(rule.height);
+        let twip = |length: Length| length.nearest_whole(Length::UNITS_PER_TWIP);
+        let left = twip(x + drawing.left);
+        let right = twip(x + drawing.left + drawing.shape.width);
+        let (top, bottom) = (twip(bottom - height), twip(bottom));
+        let size = Size::new(right - left, bottom - top);
+        let mut items = self.draw_sized((&drawing.shape, size), left, top);
+        if rule.engraved {
+            items.extend(engraved_edge((left, right), (bottom - height, bottom)));
+        }
+        self.items.push_drawing(items, false);
+    }
+
     /// Draws a piece that paints lines of its own: a note separator's rule, a fraction's bar, a
     /// radical's or a bar structure's bar, or a check box.
     pub(super) fn draw_lines_of(&mut self, piece: Piece, x: Length, baseline: Length) {
@@ -433,6 +465,41 @@ fn span_line(
         height: thickness,
         color: face.color,
     }
+}
+
+/// The engraved edge of a standard horizontal rule inside the box from `left` to `right` and
+/// from `top` to `bottom`: sides `HORIZONTAL_RULE_EDGE` wide, dark along the top and the left,
+/// light along the right and the bottom, the top over the corners at the top and the bottom
+/// over the corners at the bottom, painted last.
+fn engraved_edge(
+    (left, right): (Length, Length),
+    (top, bottom): (Length, Length),
+) -> impl Iterator<Item = Item> {
+    let edge = params::HORIZONTAL_RULE_EDGE;
+    let [dark, light] = [
+        params::HORIZONTAL_RULE_DARK_EDGE,
+        params::HORIZONTAL_RULE_LIGHT_EDGE,
+    ]
+    .map(|[r, g, b]| Rgb { r, g, b });
+    let across = right - left;
+    let side = bottom - top - edge - edge;
+    [
+        (left, top, across, edge, dark),
+        (left, top + edge, edge, side, dark),
+        (right - edge, top + edge, edge, side, light),
+        (left, bottom - edge, across, edge, light),
+    ]
+    .into_iter()
+    .filter(|&(_, _, width, height, _)| width > Length::ZERO && height > Length::ZERO)
+    .map(|(x, y, width, height, color)| {
+        Item::Rect(Rect {
+            x,
+            y,
+            width,
+            height,
+            color,
+        })
+    })
 }
 
 #[cfg(test)]

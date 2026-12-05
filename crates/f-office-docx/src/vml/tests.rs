@@ -1,8 +1,8 @@
 use super::{
     ACROSS, ALIGN_ACROSS, ALIGN_DOWN, DOWN, FILL_TYPE, FLIP, LAYOUT_FLOW, POSITION,
-    RELATIVE_ACROSS, RELATIVE_DOWN, WRAP_SIDE, WRAP_TYPE, read,
+    RELATIVE_ACROSS, RELATIVE_DOWN, RULE_ALIGN, WRAP_SIDE, WRAP_TYPE, read,
 };
-use crate::body::Content;
+use crate::body::{Content, HorizontalRule, RuleAlign, RuleWidth};
 use crate::enumerations::assert_names;
 use crate::floating::{Floating, PageArea, Position, Relative, Wrap, WrapSides};
 use crate::ns::{O, R, V, W, W10};
@@ -485,6 +485,55 @@ fn reads_the_anchor_lock_of_an_inline_shape() {
         panic!("no anchored drawing");
     };
     assert!(drawing.anchor_locked);
+}
+
+#[test]
+fn reads_a_horizontal_rule_with_its_share_its_place_and_its_edge() {
+    let rule = |shape: &str| {
+        let doc = parse(shape);
+        let Some(Content::Drawing(drawing)) =
+            read_inline_shape(&mut PartReader::new(&doc), doc.root().unwrap())
+        else {
+            panic!("no rule");
+        };
+        drawing.rule.expect("a horizontal rule")
+    };
+    let height = css::length("1.5pt").unwrap();
+    // Without `o:hrpct` the rule takes the whole room, whatever width its style writes, and
+    // without `o:hralign` it stands at the left; a rule needs no width.
+    assert_eq!(
+        rule(r#"<v:rect style="height:1.5pt" o:hr="t"/>"#),
+        HorizontalRule {
+            width: RuleWidth::Share(1_000),
+            align: RuleAlign::Left,
+            height,
+            engraved: false,
+        }
+    );
+    // Pandoc's rule: a standard rule at the center.
+    let pandoc =
+        rule(r#"<v:rect style="width:0;height:1.5pt" o:hralign="center" o:hrstd="t" o:hr="t"/>"#);
+    assert_eq!(
+        (pandoc.width, pandoc.align, pandoc.engraved),
+        (RuleWidth::Share(1_000), RuleAlign::Center, true)
+    );
+    // A share in tenths of a percent, to the nearest tenth; 0 takes the written width.
+    let shares = [("250", 250), ("333.5", 334), ("333.4", 333), (".6", 1)].map(|(text, _)| {
+        rule(&format!(
+            r#"<v:rect style="width:200pt;height:1.5pt" o:hrpct="{text}" o:hralign="right" o:hr="t"/>"#
+        ))
+        .width
+    });
+    assert_eq!(shares, [250, 334, 333, 1].map(RuleWidth::Share));
+    assert_eq!(
+        rule(r#"<v:rect style="width:200pt;height:1.5pt" o:hrpct="0" o:hr="t"/>"#).width,
+        RuleWidth::Written(css::length("200pt").unwrap())
+    );
+    // `o:hrnoshade` leaves out the edge of a standard rule.
+    assert!(
+        !rule(r#"<v:rect style="height:1.5pt" o:hrstd="t" o:hrnoshade="t" o:hr="true"/>"#).engraved
+    );
+    assert_names(RULE_ALIGN, "left right center");
 }
 
 #[test]

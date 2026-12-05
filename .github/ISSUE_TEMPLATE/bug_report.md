@@ -9,10 +9,14 @@ labels: bug
 
 Describe what you expected and what F-Office produced instead.
 
-## Minimal synthetic reproducer
+## Fidelity Check link or minimal synthetic reproducer
 
-Please **do not attach confidential, private, or third-party copyrighted DOCX files**.
-Attach or paste a minimal hand-written DOCX (or XML snippet) that reproduces the issue.
+If this is a Word layout or pagination mismatch, run a [Fidelity Check](https://f-office.org/check) (or `foffice report <file> --access public-link`) and paste the public check link below:
+
+- Fidelity Check URL (optional):
+
+Please **do not attach confidential, private, or third-party copyrighted DOCX files** to GitHub issues.
+For other bugs, attach or paste a minimal hand-written DOCX (or XML snippet) that reproduces the issue.
 
 ## Environment
 

@@ -775,6 +775,9 @@ impl Layout<'_> {
         } = self.collect_line_faces(line, only_blanks);
         let alone = text.is_empty();
         let object_faces = self.object_run_faces(&sizing);
+        // A horizontal rule ends its line, and the paragraph mark sizes the rule's line only
+        // when it stands on it.
+        let mark = mark.filter(|_| last || !self.holds_horizontal_rule(line));
         self.fill_empty_line_faces(
             line,
             &sizing,

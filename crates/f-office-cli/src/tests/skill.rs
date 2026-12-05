@@ -37,7 +37,7 @@ fn holds_each_command_argument_and_option_of_the_tree() {
     );
     let names: Vec<String> = commands(&root).map(heading).collect();
     let mut expected = vec![
-        "new", "convert", "read", "edit", "check", "diff", "config", "skill",
+        "new", "convert", "read", "edit", "check", "diff", "config", "skill", "report", "update",
     ];
     if cfg!(feature = "mcp") {
         expected.push("mcp");
@@ -66,7 +66,10 @@ fn starts_with_its_front_matter_and_keeps_the_notes_of_the_help() {
         "{}",
         ran.stdout
     );
-    has(&ran.stdout, "or compares a DOCX file.\"\n---\n\n# foffice ");
+    has(&ran.stdout, "against Microsoft Word.\"\n---\n\n# foffice ");
+    has(&ran.stdout, "\n## Quick command index\n");
+    has(&ran.stdout, "| `foffice report` |");
+    has(&ran.stdout, "\n## Common workflows\n");
     let new = section(&ran.stdout, "foffice new");
     has(
         new,
@@ -116,6 +119,8 @@ fn writes_the_skill_into_a_folder_once_and_again_only_with_overwrite() {
     has(&again.stderr, "pass --overwrite");
     let overwritten = foffice(&["skill", "--outdir", text(&skills), "--overwrite"]);
     assert_eq!(overwritten.code, 0, "{}", overwritten.stderr);
+    let forced = foffice(&["skill", "--outdir", text(&skills), "--force"]);
+    assert_eq!(forced.code, 0, "{}", forced.stderr);
     let alone = foffice(&["skill", "--overwrite"]);
     assert_eq!(alone.code, ErrorKind::Usage.code(), "{}", alone.stderr);
 }

@@ -21,16 +21,18 @@ use f_office_vml::shape_type::{self, COORDINATES, TextRect};
 use f_office_xml::enumeration::{Values, another, own};
 use f_office_xml::{Document, NodeId};
 
-use crate::body::{Content, InlineDrawing, read_story};
+use crate::body::{Content, HorizontalRule, InlineDrawing, RuleAlign, RuleWidth, read_story};
 use crate::enumerations::style_place;
 use crate::floating::{
     CenterGrid, Floating, InsetEdge, PageArea, Position, Relative, Room, TextAnchor, TextFlow,
     TextPath, VmlShadow, Wrap, WrapSides,
 };
 use crate::ns::{self, O, R, V, W, W10};
+use crate::on_off::vml_true_false;
 use crate::params::{
-    VML_ARC_SIZE, VML_ROOM_PIXELS_PER_INCH, VML_ROUND_RECT_TYPE_ADJUST, VML_SHADOW_COLOR,
-    VML_SHADOW_OFFSET, VML_STROKE_WEIGHT, VML_TEXT_BOX_INSETS, VML_WRAP_DISTANCE,
+    HORIZONTAL_RULE_WHOLE_SHARE, VML_ARC_SIZE, VML_ROOM_PIXELS_PER_INCH,
+    VML_ROUND_RECT_TYPE_ADJUST, VML_SHADOW_COLOR, VML_SHADOW_OFFSET, VML_STROKE_WEIGHT,
+    VML_TEXT_BOX_INSETS, VML_WRAP_DISTANCE,
 };
 use crate::picture::{Picture, VML_IMAGE, any_turn, embedded_image, scale_to_original, turn};
 use crate::props::Align;
@@ -244,19 +246,24 @@ fn is_line(doc: &Document, shape: NodeId) -> bool {
 /// Reads a shape `shape` without a picture in its text line, whose CSS `style` gives its size.
 /// A shape whose `v:imagedata` names no image is one without a picture ([`image_data`]). It
 /// takes room on the line as an inline picture does, and Word draws it there with its fill,
-/// its line and its text box. A shape without a CSS width or height is left out with a
-/// warning, and anything else gives `None`.
+/// its line and its text box. A horizontal rule (`o:hr`) takes its room and its width from its
+/// paragraph instead ([`horizontal_rule`]), and needs no CSS width. A shape without a CSS
+/// width or height is left out with a warning, and anything else gives `None`.
 fn read_inline_shape(reader: &mut PartReader, shape: NodeId, style: &Style) -> Option<Content> {
     let doc = reader.doc;
     if image_data(doc, shape).is_some() {
         return None;
     }
-    let (Some(width), Some(height)) = (size(style, "width"), size(style, "height")) else {
+    let rule = doc
+        .attribute(shape, Some(O), "hr")
+        .and_then(vml_true_false)
+        .unwrap_or(false);
+    let width = size(style, "width").or_else(|| rule.then_some(Length::ZERO));
+    let (Some(width), Some(height)) = (width, size(style, "height")) else {
         reader.drawing_skipped(Drawing::Shape, Reason::Unsupported);
         return None;
     };
     let anchor_locked = doc.child(shape, W10, "anchorlock").is_some();
-    let rule = doc.attribute(shape, Some(O), "hr") == Some("t");
     let kind = if rule {
         InlineVmlKind::HorizontalRule
     } else if outlined(doc, shape) {
@@ -288,10 +295,71 @@ fn read_inline_shape(reader: &mut PartReader, shape: NodeId, style: &Style) -> O
         top: Length::ZERO,
         shape: floating,
         drops: !rule,
+        rule: rule.then(|| horizontal_rule(reader, shape, (width, height))),
         anchor_locked,
         extent: None,
     })))
 }
+
+/// The horizontal rule of the shape `shape` (`o:hr`), whose style writes the size `width` by
+/// `height`. `o:hrpct` gives its width in tenths of a percent of its room: the whole room when
+/// it is missing, and the written width when it is 0. `o:hralign` gives its place in the room,
+/// the left when it is missing, and `o:hrstd` without `o:hrnoshade` gives it the engraved edge
+/// of a standard rule.
+fn horizontal_rule(
+    reader: &mut PartReader,
+    shape: NodeId,
+    (width, height): (Length, Length),
+) -> HorizontalRule {
+    let width = match reader.or_missing_in(shape, (Some(O), "hrpct"), rule_share) {
+        Some(0) => RuleWidth::Written(width),
+        Some(tenths) => RuleWidth::Share(tenths),
+        None => RuleWidth::Share(HORIZONTAL_RULE_WHOLE_SHARE),
+    };
+    let align = reader
+        .enumeration_in(shape, (Some(O), "hralign"), RULE_ALIGN)
+        .unwrap_or(RuleAlign::Left);
+    let doc = reader.doc;
+    let on = |name| {
+        doc.attribute(shape, Some(O), name)
+            .and_then(vml_true_false)
+            .unwrap_or(false)
+    };
+    HorizontalRule {
+        width,
+        align,
+        height,
+        engraved: on("hrstd") && !on("hrnoshade"),
+    }
+}
+
+/// The share of a horizontal rule's room that `o:hrpct` gives (an `xsd:float` in tenths of a
+/// percent), to the nearest whole tenth, a half up; text that is no number of at least 0 does
+/// not read.
+fn rule_share(value: &str) -> Option<i64> {
+    let (whole, fraction) = value.trim().split_once('.').unwrap_or((value.trim(), ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let whole = if whole.is_empty() {
+        0
+    } else {
+        whole.parse::<u32>().ok()?
+    };
+    let first = fraction.chars().next();
+    if !fraction.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let up = first.is_some_and(|c| c >= '5');
+    Some(i64::from(whole) + i64::from(up))
+}
+
+/// The places of a horizontal rule in its room (`ST_HrAlign` of `o:hralign`, ECMA-376 Part 4).
+const RULE_ALIGN: &Values<RuleAlign> = &Values::new(&[
+    own("left", RuleAlign::Left),
+    own("right", RuleAlign::Right),
+    own("center", RuleAlign::Center),
+]);
 
 /// Reads VML's `o:allowincell` attribute: defaults to [`crate::floating::CellLayout::InCell`]
 /// unless explicitly `"f"`, `"false"`, or `"0"`.

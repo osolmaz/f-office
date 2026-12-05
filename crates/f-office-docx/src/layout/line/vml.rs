@@ -7,7 +7,7 @@ use f_office_units::scale::LINE;
 
 use crate::body::InlineDrawing;
 use crate::layout::{Layout, decisions};
-use crate::lines::{DrawingIndex, Line};
+use crate::lines::{DrawingIndex, Line, Piece};
 use crate::params;
 use crate::props::LineSpacing;
 
@@ -29,12 +29,49 @@ impl Layout<'_> {
         rule: LineSpacing,
         size: &LineBox,
     ) -> Option<Length> {
-        self.anchor_line(line, rule).then(|| {
-            self.y
-                + size.ascent
-                + size.descent
-                + self.object_excess(line, rule, size.ascent, size.descent)
+        self.anchor_line(line, rule)
+            .then(|| self.single_bottom(line, rule, size))
+    }
+
+    /// The bottom of the single line's room on a line that holds a horizontal rule, before
+    /// multiple spacing, in whole dots: the line's `baseline` as it is drawn, in whole dots, and
+    /// the room below its `exact` baseline, to the nearest dot.
+    pub(super) fn rule_bottom(
+        &self,
+        line: &Line,
+        rule: LineSpacing,
+        size: &LineBox,
+        (baseline, exact): (Length, Length),
+    ) -> Option<Length> {
+        self.holds_horizontal_rule(line).then(|| {
+            baseline
+                + self
+                    .device
+                    .snap(self.single_bottom(line, rule, size) - exact)
         })
+    }
+
+    /// Whether `line` holds a horizontal rule, which then stands alone on it.
+    pub(super) fn holds_horizontal_rule(&self, line: &Line) -> bool {
+        line.placed.iter().any(|p| match p.piece {
+            Piece::Object {
+                drawing: Some(index),
+                ..
+            } => self
+                .output
+                .drawing(index)
+                .is_some_and(|drawing| drawing.rule.is_some()),
+            _ => false,
+        })
+    }
+
+    /// The exact bottom of the single line's room: its single height and the room by which
+    /// its tallest object passes it, before multiple spacing adds room below it.
+    fn single_bottom(&self, line: &Line, rule: LineSpacing, size: &LineBox) -> Length {
+        self.y
+            + size.ascent
+            + size.descent
+            + self.object_excess(line, rule, size.ascent, size.descent)
     }
 
     /// Whether an outlined VML shape is placed from the bottom of its outline's room on this

@@ -44,6 +44,18 @@ export {
   type Slots,
 } from "./keep.js";
 export {
+  DEFAULT_F_OFFICE_VERSION,
+  DEFAULT_FIDELITY_ENDPOINT,
+  resolveReportFidelity,
+  submitFidelityCheck,
+  type FidelityAccessMode,
+  type ReportFidelityContext,
+  type ReportFidelityOptions,
+  type ReportFidelityProp,
+  type ReportFidelityResult,
+  type ResolvedReportFidelity,
+} from "./report-fidelity.js";
+export {
   applyTheme,
   DEFAULT_THEME_STORAGE_KEY,
   loadTheme,

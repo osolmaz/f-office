@@ -29,6 +29,7 @@ mod edit;
 mod failure;
 mod files;
 mod fonts;
+mod http;
 mod limits;
 #[cfg(feature = "mcp")]
 mod mcp;
@@ -38,7 +39,9 @@ mod output;
 #[cfg(feature = "mcp")]
 mod pages;
 mod read;
+mod report;
 mod skill;
+mod update;
 
 pub use check::FILE_HAS_ERRORS;
 pub use diff::PAGES_DIFFER;
@@ -55,19 +58,40 @@ pub struct Environment {
     /// Whether an environment variable of [`AGENT_VARIABLES`] is set and not empty. The output
     /// format is then [`Format::Agent`] unless `--format` chooses another.
     pub agent: bool,
+    /// Normalized name of the detected coding-agent harness (such as `"claude-code"`, `"codex"`,
+    /// `"cursor"`, `"opencode"`, `"pi"`, or `"gemini-cli"`), sent in outbound `User-Agent` headers.
+    pub agent_name: Option<String>,
     /// The font folders of the system, in the order in which their fonts are added after those
     /// of `--fonts`. A folder that does not exist is passed over.
     pub system_fonts: Vec<PathBuf>,
 }
 
 /// The environment variables that show that an agent runs the command.
-pub const AGENT_VARIABLES: [&str; 5] = [
+pub const AGENT_VARIABLES: [&str; 9] = [
     "CLAUDECODE",
     "CLAUDE_CODE",
     "CODEX_SANDBOX",
+    "CURSOR_AGENT",
+    "OPENCODE",
+    "PI_CODING_AGENT",
+    "WINDSURF_AGENT",
     "GEMINI_CLI",
     "AI_AGENT",
 ];
+
+/// Maps a variable of [`AGENT_VARIABLES`] to its normalized harness identifier.
+fn harness_name(var_name: &str) -> &'static str {
+    match var_name {
+        "CLAUDECODE" | "CLAUDE_CODE" => "claude-code",
+        "CODEX_SANDBOX" => "codex",
+        "CURSOR_AGENT" => "cursor",
+        "OPENCODE" => "opencode",
+        "PI_CODING_AGENT" => "pi",
+        "WINDSURF_AGENT" => "windsurf",
+        "GEMINI_CLI" => "gemini-cli",
+        _ => "ai-agent",
+    }
+}
 
 impl Environment {
     /// The environment of this process.
@@ -80,8 +104,13 @@ impl Environment {
     /// `None` when it is not set: a variable with an empty value counts as not set.
     fn of_variables(var: &dyn Fn(&str) -> Option<OsString>) -> Self {
         let var = |name: &str| var(name).filter(|value| !value.is_empty());
+        let agent_name = AGENT_VARIABLES
+            .iter()
+            .find(|name| var(name).is_some())
+            .map(|name| harness_name(name).to_owned());
         Self {
-            agent: AGENT_VARIABLES.iter().any(|name| var(name).is_some()),
+            agent: agent_name.is_some(),
+            agent_name,
             system_fonts: fonts::system_folders(&var),
         }
     }
@@ -133,6 +162,8 @@ pub fn run(
             .map(|differs| if differs { PAGES_DIFFER } else { 0 }),
         args::Command::Config => done(config::run(&context, &mut out)),
         args::Command::Skill(skill) => done(skill::run(skill, &mut out)),
+        args::Command::Report(report) => done(report::run(report, &context, &mut out)),
+        args::Command::Update(update) => done(update::run(update, &context, &mut out)),
         #[cfg(feature = "mcp")]
         args::Command::Mcp => mcp::serve(&cli, context, &mut out),
     };

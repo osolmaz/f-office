@@ -89,6 +89,23 @@ export function EmbeddedDoc({ file }: { file: File }) {
 }
 ```
 
+## In-app Word comparison (`reportFidelity`)
+
+`<DocsApp />` and `<DocsProvider>` include an opt-in **Compare with Word…** dialog inside the Document Fidelity popover and the **Help** menu. Nothing leaves the browser until the user confirms submission, and third-party embeds default to `private` visibility (30-day auto-delete with instant erase):
+
+```tsx
+// Hide reporting controls in air-gapped or enterprise deployments
+<DocsApp reportFidelity={false} />
+
+// Or route reports to your own handler or custom endpoint
+<DocsApp
+  reportFidelity={{
+    defaultAccessMode: "private",
+    onReport: async (ctx) => myUpload(ctx.name, ctx.bytes, ctx.note),
+  }}
+/>
+```
+
 ## License
 
 Licensed under `MIT`.

@@ -1028,6 +1028,11 @@ impl Layout<'_> {
         let Some(drawing) = self.output.drawing(index).cloned() else {
             return;
         };
+        if let Some(rule) = drawing.rule {
+            let bottom = origin.rule_bottom.unwrap_or(origin.baseline);
+            self.horizontal_rule(&drawing, rule, x, bottom);
+            return;
+        }
         let drop = if drawing.drops {
             origin.drop
         } else {
@@ -4057,6 +4062,7 @@ mod tests {
             narrowing: None,
             drop: Length::ZERO,
             anchor_bottom: None,
+            rule_bottom: None,
             text_from: 0,
             mark: false,
             right_to_left: Some(Length::ZERO),

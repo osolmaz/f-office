@@ -42,6 +42,11 @@ import {
 } from "@f-office/docs/chrome";
 import type { ChromeCalls, ChromeState, ShownDialog } from "./chrome.js";
 import { browserSlots, Keeper, type Kept } from "./keep.js";
+import {
+  resolveReportFidelity,
+  type ReportFidelityProp,
+  type ResolvedReportFidelity,
+} from "./report-fidelity.js";
 import { DEFAULT_THEME_STORAGE_KEY, type Theme } from "./theme.js";
 import { cn } from "./ui/utils.js";
 import { PortalThemeContext } from "./ui/portal-theme.js";
@@ -119,6 +124,12 @@ export type DocsProviderProps = {
   initialFile?: File;
   /** Optional initial same-origin document URL to fetch and open on mount. */
   initialUrl?: string;
+  /**
+   * Controls in-app "Compare with Word…" / Fidelity Check reporting.
+   * Defaults to `true` (private visibility by default). Pass `false` to hide reporting controls,
+   * or pass options / a custom `onReport` callback.
+   */
+  reportFidelity?: ReportFidelityProp;
   className?: string;
 };
 
@@ -136,6 +147,8 @@ export type DocsContextValue = {
   readonly setFidelityOpen: (open: boolean) => void;
   readonly fidelityBannerDismissed: boolean;
   readonly dismissFidelityBanner: () => void;
+  readonly reportFidelityEnabled: boolean;
+  readonly openReportDialog: () => void;
 };
 
 /** Internal wiring shared between {@link DocsProvider} and {@link DocsCanvas}. */
@@ -145,6 +158,7 @@ export type DocsInternalValue = {
   readonly generation: number;
   readonly menu: MenuRequest | null;
   readonly moduleUrls: Partial<ViewerFiles> | undefined;
+  readonly reportFidelity: ResolvedReportFidelity | null;
   readonly attachElement: (element: FOfficeDocsElement | null) => () => void;
 };
 
@@ -193,6 +207,7 @@ export function DocsProvider({
   readUrlParams = true,
   initialFile,
   initialUrl,
+  reportFidelity: reportFidelityProp,
   className,
 }: DocsProviderProps) {
   defineFOfficeDocsElement();
@@ -452,6 +467,19 @@ export function DocsProvider({
     setDismissedBannerScope(fidelityScope);
   }, [fidelityScope]);
 
+  const resolvedReportFidelity = useMemo(
+    () => resolveReportFidelity(reportFidelityProp),
+    [reportFidelityProp],
+  );
+
+  const openReportDialog = useCallback(() => {
+    if (resolvedReportFidelity === null || file === null) {
+      return;
+    }
+    setFidelityOpenState({ scope: fidelityScope, open: false });
+    setDialog("report-fidelity");
+  }, [resolvedReportFidelity, file, fidelityScope]);
+
   const calls = useMemo<ChromeCalls>(
     () => ({
       run,
@@ -521,6 +549,8 @@ export function DocsProvider({
         setFidelityOpen,
         fidelityBannerDismissed,
         dismissFidelityBanner,
+        reportFidelityEnabled: resolvedReportFidelity !== null,
+        openReportDialog,
       },
       internal: {
         file,
@@ -528,6 +558,7 @@ export function DocsProvider({
         generation,
         menu,
         moduleUrls,
+        reportFidelity: resolvedReportFidelity,
         attachElement,
       },
     }),
@@ -543,6 +574,8 @@ export function DocsProvider({
       setFidelityOpen,
       fidelityBannerDismissed,
       dismissFidelityBanner,
+      resolvedReportFidelity,
+      openReportDialog,
       file,
       dragging,
       generation,

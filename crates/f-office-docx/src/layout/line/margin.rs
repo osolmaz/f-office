@@ -104,6 +104,7 @@ impl Layout<'_> {
             narrowing: None,
             drop: Length::ZERO,
             anchor_bottom: None,
+            rule_bottom: None,
             text_from: 0,
             mark: false,
             right_to_left: None,

@@ -143,7 +143,10 @@ async fn lists_the_tools_with_their_hints_and_object_schemas() {
     let instructions = info.instructions.clone().unwrap();
     let tools = client.list_tools(None).await.unwrap();
     let names: Vec<&str> = tools.tools.iter().map(|tool| &*tool.name).collect();
-    assert_eq!(names, ["check", "convert", "diff", "edit", "new", "read"]);
+    assert_eq!(
+        names,
+        ["check", "convert", "diff", "edit", "new", "read", "report"]
+    );
     for name in names {
         assert!(
             instructions.contains(name),

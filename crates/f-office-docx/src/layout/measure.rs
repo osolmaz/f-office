@@ -33,6 +33,14 @@ use crate::warnings::Feature;
 use super::decisions::{self, RevisionReading};
 use super::{Layout, Resolved, Within};
 
+/// What the measuring of a paragraph's runs takes from the paragraph: its direction, for the
+/// faces of its manual line breaks, and the room of a horizontal rule in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MeasuredParagraph {
+    direction: ParagraphDirection,
+    rule_room: RuleRoom,
+}
+
 /// The direction of the paragraph currently being measured, used for manual line break faces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ParagraphDirection {
@@ -56,6 +64,7 @@ mod border_boxes;
 mod gap_minimums;
 mod group_chrs;
 mod grown_delimiters;
+mod horizontal_rules;
 mod hyphen_points;
 mod limits;
 mod matrices;
@@ -67,6 +76,7 @@ mod structures;
 use gap_minimums::Stacked;
 pub(super) use gap_minimums::bar_edges;
 use grown_delimiters::Grown;
+use horizontal_rules::RuleRoom;
 pub(super) use hyphen_points::HyphenRun;
 use hyphen_points::WordRules;
 use structures::{OpenStructures, last_italic_correction};
@@ -1124,8 +1134,12 @@ impl Layout<'_> {
         resolved: &Resolved,
         drops_cell_lead: bool,
     ) -> (Vec<Line>, Option<FaceIndex>, RunFeatures, bool) {
-        let (pieces, mark_face, features, dropped_lead) =
-            self.paragraph_pieces(paragraph, resolved, drops_cell_lead);
+        let (pieces, mark_face, features, dropped_lead) = self.paragraph_pieces(
+            paragraph,
+            resolved,
+            drops_cell_lead,
+            self.rule_room_of(&resolved.props),
+        );
         let frame = self.frame_with(resolved, dropped_lead);
         let mut lines = break_lines(&pieces, &frame);
         if resolved.props.flags().continuous_break_end
@@ -1141,7 +1155,8 @@ impl Layout<'_> {
     /// indent (`first_start` for the first word, `start` for later words) and right indent.
     /// In compatibility mode 15+ (`aligns_table_edge`), negative right indents are ignored; in
     /// earlier modes, negative right indents reduce the cell's right margin and list paragraphs
-    /// add their hanging indent. Returns `None` for an empty paragraph.
+    /// add their hanging indent. Returns `None` for an empty paragraph. A horizontal rule has no
+    /// room yet ([`RuleRoom::Open`]).
     pub(super) fn least_width(
         &mut self,
         paragraph: &Paragraph,
@@ -1149,8 +1164,12 @@ impl Layout<'_> {
         margin_left: Length,
         margin_right: Length,
     ) -> Option<Length> {
-        let (pieces, _, _, dropped_lead) =
-            self.paragraph_pieces(paragraph, resolved, self.drops_leading_break_space());
+        let (pieces, _, _, dropped_lead) = self.paragraph_pieces(
+            paragraph,
+            resolved,
+            self.drops_leading_break_space(),
+            RuleRoom::Open,
+        );
         let mut frame = self.frame_with(resolved, dropped_lead);
         let pre_m15 = !self.settings.mode_rules.aligns_table_edge();
         // Before mode 15, Word measures a list paragraph's first body word at
@@ -1205,11 +1224,22 @@ impl Layout<'_> {
     /// Horizontal width contribution of a paragraph in a turned (`btLr`/`tbRl`) cell: one single
     /// line height (maximum across the paragraph mark and its runs) scaled by its line spacing
     /// and Word's turned-cell line-height factor, plus its before/after paragraph spacing.
+    /// Returns `None` for an empty paragraph, which Word sizes as a normal empty cell. A
+    /// horizontal rule has no room yet ([`RuleRoom::Open`]).
     pub(super) fn turned_cell_width(
         &mut self,
         paragraph: &Paragraph,
         resolved: &Resolved,
-    ) -> Length {
+    ) -> Option<Length> {
+        let (pieces, _, _, _) = self.paragraph_pieces(
+            paragraph,
+            resolved,
+            self.drops_leading_break_space(),
+            RuleRoom::Open,
+        );
+        if pieces.is_empty() || crate::lines::is_empty_list_pieces(&pieces) {
+            return None;
+        }
         let dir = if resolved.props.bidi.unwrap_or(false) {
             ParagraphDirection::RightToLeft
         } else {
@@ -1249,21 +1279,26 @@ impl Layout<'_> {
         .map_or(line_h, Length::from_units);
         let before = resolved.props.space_before().max(Length::ZERO);
         let after = resolved.props.space_after().max(Length::ZERO);
-        scaled_h + before + after
+        Some(scaled_h + before + after)
     }
 
     /// Unbroken line width of a paragraph inside a table cell for autofit sizing. Unlike
     /// [`Self::unbroken_width`] (for textboxes), an empty or space-only paragraph contributes zero
     /// rather than a pilcrow (`¶`) or space advance, negative left indents beyond `margin_left`
-    /// reduce the line width, and negative right indents are ignored.
+    /// reduce the line width, and negative right indents are ignored. A horizontal rule has no
+    /// room yet ([`RuleRoom::Open`]).
     pub(super) fn cell_unbroken_width(
         &mut self,
         paragraph: &Paragraph,
         resolved: &Resolved,
         margin_left: Length,
     ) -> Length {
-        let (pieces, _, _, dropped_lead) =
-            self.paragraph_pieces(paragraph, resolved, self.drops_leading_break_space());
+        let (pieces, _, _, dropped_lead) = self.paragraph_pieces(
+            paragraph,
+            resolved,
+            self.drops_leading_break_space(),
+            RuleRoom::Open,
+        );
         if pieces.is_empty() || crate::lines::is_empty_list_pieces(&pieces) {
             return Length::ZERO;
         }
@@ -1302,8 +1337,12 @@ impl Layout<'_> {
     /// text body that does not wrap, with its indents. An empty line measures the pilcrow (`¶`)
     /// in the paragraph mark's font, and a line of spaces alone keeps its first space's advance.
     pub(super) fn unbroken_width(&mut self, paragraph: &Paragraph, resolved: &Resolved) -> Length {
-        let (pieces, _, _, dropped_lead) =
-            self.paragraph_pieces(paragraph, resolved, self.drops_leading_break_space());
+        let (pieces, _, _, dropped_lead) = self.paragraph_pieces(
+            paragraph,
+            resolved,
+            self.drops_leading_break_space(),
+            self.rule_room_of(&resolved.props),
+        );
         let mut frame = self.frame_with(resolved, dropped_lead);
         let unbounded = Length::from_units(Length::FILE_LIMIT);
         frame.first_width += unbounded;
@@ -1364,12 +1403,13 @@ impl Layout<'_> {
 
     /// Measures a paragraph into its pieces, with its list label, and returns them with the
     /// face of its paragraph mark and the features that its runs and its label that draw text
-    /// show.
+    /// show. A horizontal rule of the paragraph takes the room `rule_room`.
     fn paragraph_pieces(
         &mut self,
         paragraph: &Paragraph,
         resolved: &Resolved,
         drops_cell_lead: bool,
+        rule_room: RuleRoom,
     ) -> (Vec<Piece>, Option<FaceIndex>, RunFeatures, bool) {
         let base_run = &resolved.run;
         let mark = self.mark_props(base_run, &resolved.props);
@@ -1401,7 +1441,11 @@ impl Layout<'_> {
         let rules = self.word_rules(&resolved.props);
         // A paragraph inside this one, such as one of a text box, keeps its own runs.
         let outer = std::mem::replace(&mut self.hyphen_runs, rules.map(|_| Vec::new()));
-        let outer_bidi = std::mem::replace(&mut self.paragraph_bidi, direction);
+        let measured = MeasuredParagraph {
+            direction,
+            rule_room,
+        };
+        let outer_measured = std::mem::replace(&mut self.measured, measured);
         let offset = pieces.len();
         let word_wrap_off =
             self.east_asian_word_wrap_off(&resolved.props, resolved.run.east_asian_script());
@@ -1418,7 +1462,7 @@ impl Layout<'_> {
         if word_wrap_off {
             fix_unicode_spaces(pieces.get_mut(offset..).unwrap_or_default());
         }
-        self.paragraph_bidi = outer_bidi;
+        self.measured = outer_measured;
         let runs = std::mem::replace(&mut self.hyphen_runs, outer);
         self.number_context = previous;
         self.auto_space(&mut pieces, resolved, &off_grid);
@@ -2549,6 +2593,23 @@ impl Layout<'_> {
         props: &RunProps,
         pieces: &mut Vec<Piece>,
     ) {
+        // A horizontal rule takes its room and its width from its paragraph, or on a target
+        // that draws it as the shape that its style writes, is that shape.
+        let sized = match drawing.rule {
+            None => None,
+            Some(rule) => match decisions::rule_on_own_line(&self.context.quirks, || {
+                self.sized_rule(drawing, rule)
+            }) {
+                // A rule with a share gives the cell whose content a table measures no width.
+                Some(None) => return,
+                Some(sized) => sized,
+                None => Some(Rc::new(InlineDrawing {
+                    rule: None,
+                    ..(**drawing).clone()
+                })),
+            },
+        };
+        let drawing = sized.as_ref().unwrap_or(drawing);
         let index = self.output.add_drawing(Rc::clone(drawing));
         // An outlined VML shape can take the room of its outline instead of its size.
         let (width, height) = self
@@ -2581,11 +2642,11 @@ impl Layout<'_> {
                 self.measure_rule(self.continuation_rule_width(), props, pieces);
             }
             Content::LineBreak => {
-                let face = self.mark_face_of(props, self.paragraph_bidi);
+                let face = self.mark_face_of(props, self.measured.direction);
                 pieces.push(Piece::LineBreak(face));
             }
             Content::ClearingBreak => {
-                let face = self.mark_face_of(props, self.paragraph_bidi);
+                let face = self.mark_face_of(props, self.measured.direction);
                 pieces.push(Piece::LineBreak(face));
                 pieces.push(Piece::Clear);
             }
@@ -2834,7 +2895,7 @@ impl Layout<'_> {
             match rest[end..].chars().next() {
                 Some('\t') => pieces.push(Piece::Tab(self.shaper.face(props, true))),
                 Some('\n') => {
-                    let face = self.mark_face_of(props, self.paragraph_bidi);
+                    let face = self.mark_face_of(props, self.measured.direction);
                     pieces.push(Piece::LineBreak(face));
                 }
                 _ => break,

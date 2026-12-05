@@ -6,7 +6,11 @@
 <p align="center">
   A drop-in replacement for Microsoft Word, for the agentic era.
   <br />
-  <a href="https://f-office.org/docs">Live demo (f-office.org/docs)</a>
+  <a href="https://f-office.org/docs">Live demo</a>
+  ·
+  <a href="https://f-office.org/check">Fidelity Check</a>
+  ·
+  <a href="#quick-setup-tell-your-agent-about-f-office">Agent setup</a>
   ·
   <a href="#install-foffice-cli">CLI</a>
   ·
@@ -15,6 +19,8 @@
   <a href="#use-from-javascript--typescript-f-officecore-and-f-officedocs">JavaScript / Browser</a>
   ·
   <a href="#roadmap-and-status">Roadmap</a>
+  ·
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 F-Office is a Rust layout, rendering, and editing engine for DOCX documents, built for AI agents and applications that need every page to break the way Microsoft Word breaks it.
@@ -25,18 +31,49 @@ Microsoft Word lays out documents using Windows and Office fonts that are absent
 
 Currently supports **F-Office Docs** (Word for Windows `word-win` DOCX files), with **F-Office Sheets** (`@f-office/sheets`, XLSX) and **F-Office Slides** (`@f-office/slides`, PPTX) planned next. The F stands for Free. Any other reading is on you.
 
-## Install `foffice` (CLI)
+## Quick setup: tell your agent about F-Office
 
-From crates.io:
+Copy this block into your coding agent to set up or integrate F-Office in your repository.
 
-```sh
-cargo install f-office-cli
+```text
+Set up F-Office for this project (CLI, MCP, web viewer, or Rust crate).
+
+Attention agent: start with this file before changing files:
+https://raw.githubusercontent.com/osolmaz/f-office/main/AGENT_ENTRYPOINT.md
+
+Follow it exactly. Ask before uploading any file to Fidelity Check.
 ```
 
-Or pre-built binaries with `cargo-binstall` (or from [GitHub Releases](https://github.com/osolmaz/f-office/releases)):
+## Install `foffice` (CLI)
+
+Standalone binary installer (no Rust toolchain required, SHA-256 verified):
+
+```sh
+# macOS / Linux
+curl -LsSf https://f-office.org/install.sh | sh
+```
+
+```powershell
+# Windows PowerShell
+irm https://f-office.org/install.ps1 | iex
+```
+
+Or install with Cargo / `cargo-binstall` (or download from [GitHub Releases](https://github.com/osolmaz/f-office/releases)):
 
 ```sh
 cargo binstall f-office-cli
+# or compile from crates.io:
+cargo install f-office-cli
+```
+
+Install the agent skill or run the MCP server:
+
+```sh
+# Install SKILL.md for Claude Code, Codex, Cursor, OpenCode, or Pi
+foffice skill --outdir .agents/skills
+
+# Or register as an MCP server
+claude mcp add foffice -- foffice mcp --allow .
 ```
 
 ### Quick CLI examples
@@ -70,7 +107,7 @@ Add `f-office` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-f-office = "0.2"
+f-office = "0.4"
 ```
 
 ```rust
@@ -130,6 +167,16 @@ npm install @f-office/docs-react @f-office/docs @f-office/core react react-dom
 ```
 
 See [`packages/core/README.md`](packages/core/README.md) for the headless WASM engine and Web Worker API, [`packages/docs/README.md`](packages/docs/README.md) for the framework-free `<f-office-docs>` Web Component, and [`packages/docs-react/README.md`](packages/docs-react/README.md) for the React 19 components and composable Docs UI.
+
+## Reporting Word layout mismatches
+
+If a DOCX page looks different from Microsoft Word, you can compare it directly against Microsoft Word and share a Fidelity Check report instead of attaching files to GitHub issues:
+
+- **Web:** drop the `.docx` on [f-office.org/check](https://f-office.org/check).
+- **In-app viewer:** open the Document Fidelity indicator (or **Help → Compare with Word…**) inside `@f-office/docs-react`.
+- **CLI / agents:** run `foffice report document.docx --pages 2 --note "Table wraps early" --wait` (or call the isomorphic MCP `report` tool after user approval).
+
+Uploaded files auto-delete after 30 days and can be erased immediately at any time.
 
 ## Roadmap and status
 

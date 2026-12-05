@@ -2448,6 +2448,30 @@ pub enum ObjectLineMultiple {
 }
 quirk!(ObjectLineMultiple: Mark, ObjectRun);
 
+/// How a horizontal rule, an inline VML rectangle with `o:hr`, is laid out and drawn: as the
+/// inline shape that its style writes, or on a line of its own at its share of the width
+/// between its paragraph's indents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HorizontalRuleRoom {
+    /// The rule is an inline shape of the size that its style writes, at its place in its line,
+    /// with its fill and line. This is F-Office's layout before the rule.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    AsWritten,
+    /// The rule takes its share (`o:hrpct`, the whole without it) of the width between its
+    /// paragraph's indents in the page's column, or its written width with `o:hrpct="0"`, in
+    /// whole dots, placed by `o:hralign` in its room on a line of its own, with its height and
+    /// a margin above and below it on its line and its bottom the margin above the line's
+    /// bottom; a standard rule paints an engraved edge, and no cell clip cuts the rule. Below
+    /// compatibility mode 15 the paragraph mark sizes the rule's line only when it stands on it.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    OwnLine,
+}
+quirk!(HorizontalRuleRoom: AsWritten, OwnLine);
+
 /// What automatic multiple spacing above single spacing does with the room that runs raised or
 /// lowered by `w:position` add to a line's single line: how much taller the line's single line
 /// is with the runs' shifts than without them.
@@ -7396,6 +7420,8 @@ pub struct Quirks {
     pub(crate) underlined_object_room: UnderlinedObjectRoom,
     /// See [`ObjectLineMultiple`].
     pub(crate) object_line_multiple: ObjectLineMultiple,
+    /// See [`HorizontalRuleRoom`].
+    pub(crate) horizontal_rule_room: HorizontalRuleRoom,
     /// See [`RaisedRunSpacing`].
     pub(crate) raised_run_spacing: RaisedRunSpacing,
     /// See [`FaceRoomSpacing`].
@@ -7889,7 +7915,7 @@ pub struct Quirks {
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 310] = [
+pub const NAMES: [&str; 311] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -7955,6 +7981,7 @@ pub const NAMES: [&str; 310] = [
     ObjectAscent::NAME,
     UnderlinedObjectRoom::NAME,
     ObjectLineMultiple::NAME,
+    HorizontalRuleRoom::NAME,
     RaisedRunSpacing::NAME,
     FaceRoomSpacing::NAME,
     MarkFace::NAME,
@@ -8310,6 +8337,7 @@ impl Quirks {
             object_ascent: one(variant)?,
             underlined_object_room: one(variant)?,
             object_line_multiple: one(variant)?,
+            horizontal_rule_room: one(variant)?,
             raised_run_spacing: one(variant)?,
             face_room_spacing: one(variant)?,
             mark_face: one(variant)?,
@@ -8633,6 +8661,7 @@ impl Quirks {
             chosen(self.object_ascent),
             chosen(self.underlined_object_room),
             chosen(self.object_line_multiple),
+            chosen(self.horizontal_rule_room),
             chosen(self.raised_run_spacing),
             chosen(self.face_room_spacing),
             chosen(self.mark_face),
