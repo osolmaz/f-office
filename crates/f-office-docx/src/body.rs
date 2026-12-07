@@ -1680,6 +1680,9 @@ fn keep_section_ends(
         }
         let keeps_spaces = settings.keeps_end_spaces(part.section.columns.count);
         let keeps_line = keeps_spaces && keeps_after_table;
+        if settings.keeps_end_spaces(1) && !keeps_after_table {
+            paragraph.props.internal.set_continuous_page_break_end();
+        }
         if keeps_spaces && !keeps_line {
             paragraph.props.internal.set_continuous_break_end();
         }

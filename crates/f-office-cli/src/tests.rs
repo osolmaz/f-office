@@ -7,6 +7,7 @@ use f_office_docx::testing::{self, WordParts as _};
 use super::{AGENT_VARIABLES, Environment, ErrorKind, run};
 
 mod check;
+mod convert_batch;
 mod diff;
 mod edit;
 #[cfg(feature = "mcp")]

@@ -922,6 +922,10 @@ pub(in crate::layout) enum GapSpreadMode {
     /// Distributed alignment (`w:jc="distribute"`): every inner non-label character gap (excluding
     /// ligature parts and intra-word cursive Arabic letter joins), including both sides of spaces.
     AllInner,
+    /// Thai distributed alignment (`w:jc="thaiDistribute"`): every inner non-label cluster gap
+    /// (excluding ligature parts, zero-advance combining marks, and intra-word cursive Arabic
+    /// letter joins), including both sides of spaces.
+    ThaiDistribute,
 }
 
 /// Whether the adjacent pieces `left` and `right` belong to the same `w:fitText` span.
@@ -952,19 +956,28 @@ pub(in crate::layout) fn spread_gap_in(line: &Line, index: usize, mode: GapSprea
                 line.placed.get(index).map(|p| p.piece),
                 Some(Piece::Glyph(g)) if g.part
             );
-            let is_arabic = |i: usize| {
-                matches!(
-                    line.placed.get(i).map(|p| p.piece),
-                    Some(Piece::Glyph(g))
-                        if f_office_fonts::ShapedScript::of(g.ch)
-                            == Some(f_office_fonts::ShapedScript::Arabic)
-                )
-            };
-            !is_part && !is_arabic(index - 1) && !is_arabic(index)
+            !is_part && !is_arabic_piece(line, index - 1) && !is_arabic_piece(line, index)
+        }
+        GapSpreadMode::ThaiDistribute => {
+            let attached = matches!(
+                line.placed.get(index).map(|p| p.piece),
+                Some(Piece::Glyph(g)) if g.part || g.advance == Length::ZERO
+            );
+            !attached && !is_arabic_piece(line, index - 1) && !is_arabic_piece(line, index)
         }
         GapSpreadMode::EastAsian => spread_gap(line, index, false),
         GapSpreadMode::EastAsianWithSpaces => spread_gap(line, index, true),
     }
+}
+
+/// Whether the piece at `index` of `line` is an Arabic-script glyph.
+fn is_arabic_piece(line: &Line, index: usize) -> bool {
+    matches!(
+        line.placed.get(index).map(|p| p.piece),
+        Some(Piece::Glyph(g))
+            if f_office_fonts::ShapedScript::of(g.ch)
+                == Some(f_office_fonts::ShapedScript::Arabic)
+    )
 }
 
 /// Extra per-gap width added in Phase 3 of East Asian justified-line or distributed expansion.
@@ -1126,6 +1139,38 @@ pub(in crate::layout) fn distribute_gap_spread(
         pre_mode15_space_cap,
         legacy_kerning,
     )
+}
+
+/// Whether `line` contains at least one Thai-block glyph.
+pub(in crate::layout) fn has_thai_glyph(line: &Line) -> bool {
+    line.placed.iter().any(|placed| {
+        matches!(
+            placed.piece,
+            Piece::Glyph(g) if CharacterClass::Thai.contains(g.ch)
+        )
+    })
+}
+
+/// Thai distributed-alignment (`w:jc="thaiDistribute"`) expansion of `spread` (> 0) on a line
+/// containing Thai text: spreads the full free room evenly across all inner non-mark cluster gaps
+/// (including both sides of spaces) without a space-only Phase-1 cap.
+pub(in crate::layout) fn thai_distribute_gap_spread(
+    line: &Line,
+    spread: Length,
+) -> (Length, Option<Length>) {
+    if spread <= Length::ZERO {
+        return (Length::ZERO, None);
+    }
+    let gaps = i64::try_from(
+        (0..line.placed.len())
+            .filter(|&index| spread_gap_in(line, index, GapSpreadMode::ThaiDistribute))
+            .count(),
+    )
+    .unwrap_or(0);
+    if gaps == 0 {
+        return (Length::ZERO, None);
+    }
+    (spread.div_toward_zero(gaps), Some(Length::ZERO))
 }
 
 /// East Asian justified-line three-phase expansion of `spread` (> 0).

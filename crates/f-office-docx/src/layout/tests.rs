@@ -2830,6 +2830,31 @@ fn distribute_gap_spread_covers_all_inner_gaps_and_skips_arabic() {
 }
 
 #[test]
+fn thai_distribute_spreads_across_clusters_and_skips_zero_advance_marks() {
+    use super::line::shift::{has_thai_glyph, thai_distribute_gap_spread};
+    let u = Length::from_units;
+
+    // Pure Latin has no Thai glyphs.
+    assert!(!has_thai_glyph(&line_of("Hello world")));
+
+    // Thai line with a zero-advance combining mark: `ก` `้` (adv=0) `า` `ข` -> 2 cluster gaps.
+    let mut thai = line_of("ก้ า");
+    if let Piece::Glyph(g) = &mut thai.placed[1].piece {
+        g.advance = Length::ZERO;
+    }
+    thai.placed[1].advance = Length::ZERO;
+    assert!(has_thai_glyph(&thai));
+    // Pieces: ก (0), ้ (1, mark), ' ' (2), า (3) -> gaps before ' ' and before า = 2 gaps.
+    assert_eq!(
+        thai_distribute_gap_spread(&thai, u(20)),
+        (u(10), Some(Length::ZERO))
+    );
+    assert!(!spread_gap_in(&thai, 1, GapSpreadMode::ThaiDistribute));
+    assert!(spread_gap_in(&thai, 2, GapSpreadMode::ThaiDistribute));
+    assert!(spread_gap_in(&thai, 3, GapSpreadMode::ThaiDistribute));
+}
+
+#[test]
 fn balanced_stretch_and_shrink_follow_spread_sign() {
     let u = Length::from_units;
     let space_line = |kind| {

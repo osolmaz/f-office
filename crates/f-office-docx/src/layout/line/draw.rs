@@ -4175,6 +4175,7 @@ mod tests {
             trailing_italic: crate::text::TrailingItalic::Pending,
             run_border: None,
             fit_text: None,
+            shaped_break: crate::text::ShapedBreak::None,
         }
     }
 

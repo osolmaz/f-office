@@ -157,6 +157,42 @@ const SCRIPT_SPECS: &[ScriptSpec] = &[
         ranges: &[('\u{0F00}', '\u{0F1F}'), ('\u{0F35}', '\u{0FBC}')],
         excluded: &[],
     },
+    ScriptSpec {
+        script: ShapedScript::Thai,
+        harfrust: Script::THAI,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: true,
+        ranges: &[('\u{0E01}', '\u{0E3A}'), ('\u{0E40}', '\u{0E5B}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Lao,
+        harfrust: Script::LAO,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: true,
+        ranges: &[('\u{0E81}', '\u{0EDF}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Khmer,
+        harfrust: Script::KHMER,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: true,
+        ranges: &[('\u{1780}', '\u{17FF}'), ('\u{19E0}', '\u{19FF}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Myanmar,
+        harfrust: Script::MYANMAR,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: true,
+        ranges: &[
+            ('\u{1000}', '\u{109F}'),
+            ('\u{A9E0}', '\u{A9FF}'),
+            ('\u{AA60}', '\u{AA7F}'),
+        ],
+        excluded: &[],
+    },
 ];
 
 fn in_ranges(ch: char, ranges: &[(char, char)]) -> bool {
@@ -212,6 +248,14 @@ pub enum ShapedScript {
     Sinhala,
     /// The Tibetan script.
     Tibetan,
+    /// The Thai script.
+    Thai,
+    /// The Lao script.
+    Lao,
+    /// The Khmer script.
+    Khmer,
+    /// The Myanmar (Burmese) script.
+    Myanmar,
     /// Latin, Cyrillic, or Greek base characters followed by combining diacritical marks.
     Latin,
 }
@@ -354,7 +398,10 @@ impl FontDb {
         buffer.set_script(Some(request.script.script()));
         buffer.set_language(request.language.and_then(Language::new));
         let disable_kern = [Feature::new(Tag::new(b"kern"), 0, ..)];
-        let options = if matches!(request.script, ShapedScript::Hebrew | ShapedScript::Latin) {
+        let options = if matches!(
+            request.script,
+            ShapedScript::Hebrew | ShapedScript::Latin | ShapedScript::Thai | ShapedScript::Lao
+        ) {
             ShapeOptions::new().features(&disable_kern)
         } else {
             ShapeOptions::new()
@@ -450,11 +497,24 @@ mod tests {
             ('മ', ShapedScript::Malayalam, ShapeDirection::LeftToRight),
             ('ස', ShapedScript::Sinhala, ShapeDirection::LeftToRight),
             ('བ', ShapedScript::Tibetan, ShapeDirection::LeftToRight),
+            ('ก', ShapedScript::Thai, ShapeDirection::LeftToRight),
+            ('ກ', ShapedScript::Lao, ShapeDirection::LeftToRight),
+            ('ក', ShapedScript::Khmer, ShapeDirection::LeftToRight),
+            ('က', ShapedScript::Myanmar, ShapeDirection::LeftToRight),
         ];
         for (ch, script, dir) in samples {
             assert_eq!(ShapedScript::of(ch), Some(script), "{ch:?}");
             assert_eq!(script.direction(), dir, "{script:?}");
+            let needs_dict = matches!(
+                script,
+                ShapedScript::Thai
+                    | ShapedScript::Lao
+                    | ShapedScript::Khmer
+                    | ShapedScript::Myanmar
+            );
+            assert_eq!(script.needs_dictionary_breaks(), needs_dict, "{script:?}");
         }
+        assert_eq!(ShapedScript::of('\u{0E3F}'), None);
     }
 
     #[test]

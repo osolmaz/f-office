@@ -1631,6 +1631,7 @@ impl Layout<'_> {
     fn line_at_break(
         &mut self,
         line: &Line,
+        next: Option<&Line>,
         props: &ParaProps,
         (mark, carries, run_script): (
             Option<FaceIndex>,
@@ -1660,7 +1661,7 @@ impl Layout<'_> {
         if no_room {
             self.next_column();
         } else {
-            let spaced = self.written_end_spaces(line, props, run_script);
+            let spaced = self.written_end_spaces(line, next, props, run_script);
             self.line(
                 &self.with_kashidas(&spaced, props, place),
                 props,
@@ -1797,6 +1798,7 @@ impl Layout<'_> {
             ) else {
                 continue;
             };
+            let end_trim = (dropped_end, self.drops_continuous_page_break(&props));
             // The paragraph's first line, which may come after leading page breaks.
             let first = index == Line::first_index(&lines, frame.breaking.leading_breaks);
             let (bidi, line_props) = (props.flags().bidi, resolved.line_props(&props, first));
@@ -1812,10 +1814,10 @@ impl Layout<'_> {
                 (&props, mark_face),
                 (&mut widows, stays || continues, paragraph.id),
             ) {
-                trim_rebroken_end(&mut lines, &mut narrow, dropped_end);
+                trim_rebroken_end(&mut lines, &mut narrow, end_trim);
                 continue;
             }
-            trim_rebroken_end(&mut lines, &mut narrow, dropped_end);
+            trim_rebroken_end(&mut lines, &mut narrow, end_trim);
             let Some(line) = lines.get(index) else {
                 self.pre_wrap_column_end = None;
                 break;
@@ -1842,7 +1844,7 @@ impl Layout<'_> {
                 &mut from,
             );
             continues = self.go_on_beside(&mut lines, &mut narrow, index, &frame, (top, page));
-            trim_rebroken_end(&mut lines, &mut narrow, dropped_end);
+            trim_rebroken_end(&mut lines, &mut narrow, end_trim);
             if index == 0 && !held {
                 self.note_bookmarks(paragraph, resolved);
             }
@@ -1884,7 +1886,11 @@ impl Layout<'_> {
             (&mut *lines, &mut *narrow, index),
             resolved,
         );
-        trim_rebroken_end(lines, narrow, dropped_end);
+        trim_rebroken_end(
+            lines,
+            narrow,
+            (dropped_end, self.drops_continuous_page_break(props)),
+        );
         if self.continue_widow_in_column(
             lines,
             index,
@@ -2033,7 +2039,13 @@ impl Layout<'_> {
         let carries = !anchors || !anchors_before_column_break(paragraph);
         let placed = self.output.placed.len();
         let run_script = resolved.run.east_asian_script();
-        self.line_at_break(line, line_props, (mark_face, carries, run_script), place);
+        self.line_at_break(
+            line,
+            lines.get(index + 1),
+            line_props,
+            (mark_face, carries, run_script),
+            place,
+        );
         if let Some(placed) = self.output.placed.get(placed) {
             pages.note(paragraph, line, placed.page);
         }
@@ -2225,6 +2237,14 @@ impl Layout<'_> {
         if lines.len() == 1 {
             self.note_bookmarks(paragraph, resolved);
         }
+    }
+
+    /// Whether a body paragraph drops a trailing page break on its last line at a continuous
+    /// section end before compatibility mode 15.
+    fn drops_continuous_page_break(&self, props: &ParaProps) -> bool {
+        self.column.cell.is_none()
+            && self.story.is_none()
+            && props.internal.continuous_page_break_end()
     }
 
     /// Notes when a continuous section-end paragraph dropped its trailing empty line after a
@@ -4241,11 +4261,30 @@ pub(super) fn drop_trailing_empty_break_line(lines: &mut Vec<Line>) -> bool {
     has_break
 }
 
-/// Keeps a dropped trailing empty line after a line break absent after re-breaking lines for
-/// floating wraps or a column width change.
-fn trim_rebroken_end(lines: &mut Vec<Line>, narrow: &mut Narrowed, dropped_end: bool) {
+/// Clears a trailing `LineEnd::PageBreak` on the last line of a paragraph that ends a section
+/// before a continuous same-page section in compatibility modes below 15 without
+/// `w:splitPgBreakAndParaMark`. Earlier page breaks in the same paragraph stay intact.
+pub(super) fn clear_trailing_continuous_page_break(lines: &mut [Line]) {
+    if let Some(last) = lines.last_mut()
+        && last.end == LineEnd::PageBreak
+    {
+        last.end = LineEnd::Wrap;
+    }
+}
+
+/// Keeps a dropped trailing empty line after a line break absent and any trailing continuous
+/// section-end page break cleared after re-breaking lines for floating wraps or a column width
+/// change.
+fn trim_rebroken_end(
+    lines: &mut Vec<Line>,
+    narrow: &mut Narrowed,
+    (dropped_end, drop_page_break): (bool, bool),
+) {
     if dropped_end && drop_trailing_empty_break_line(lines) {
         narrow.truncate(lines.len());
+    }
+    if drop_page_break {
+        clear_trailing_continuous_page_break(lines);
     }
 }
 

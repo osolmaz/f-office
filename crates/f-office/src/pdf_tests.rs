@@ -223,3 +223,146 @@ fn incremental_open_and_font_needs_use_embedded_odttf_fonts() {
     assert_eq!(doc.value.fidelity().level, FidelityLevel::Exact);
     assert!(doc.value.write_pdf().is_ok());
 }
+
+#[test]
+fn writes_docx_hyperlinks_bookmarks_and_heading_outlines_into_pdf() {
+    use f_office_docx::testing::RELATIONSHIPS;
+    use hayro::hayro_syntax::object::dict::keys::{
+        A, ANNOTS, COUNT, D, FIRST, LAST, OUTLINES, S, SUBTYPE, TITLE, URI,
+    };
+    use hayro::hayro_syntax::object::{Array, Dict, Name as PdfName, Object, String as PdfStr};
+
+    let body = format!(
+        r#"<w:p xmlns:r="{RELATIONSHIPS}"><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r>{CARLITO_RUN}<w:t>Chapter 1</w:t></w:r></w:p><w:p xmlns:r="{RELATIONSHIPS}"><w:r>{CARLITO_RUN}<w:t xml:space="preserve">Visit </w:t></w:r><w:hyperlink r:id="rIdWeb" w:anchor="intro"><w:r>{CARLITO_RUN}<w:t>F-Office</w:t></w:r></w:hyperlink><w:r>{CARLITO_RUN}<w:t xml:space="preserve"> or jump to </w:t></w:r><w:hyperlink w:anchor="TargetSection"><w:r>{CARLITO_RUN}<w:t>Section 2</w:t></w:r></w:hyperlink></w:p><w:p xmlns:r="{RELATIONSHIPS}"><w:pPr><w:pageBreakBefore/><w:outlineLvl w:val="1"/></w:pPr><w:bookmarkStart w:id="1" w:name="TargetSection"/><w:r>{CARLITO_RUN}<w:t>Section 2 — Details</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p><w:sectPr><w:pgSz w:w="6000" w:h="4000"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr>"#
+    );
+    let file = testing::docx(&body)
+        .external_relationship(
+            "word/document.xml",
+            "rIdWeb",
+            "hyperlink",
+            "https://f-office.org/word-to-pdf",
+        )
+        .plain_styles()
+        .zip()
+        .unwrap();
+
+    let fonts = carlito();
+    let doc = Document::open(&file, &fonts, &Options::base())
+        .unwrap()
+        .value;
+    assert_eq!(doc.page_count(), 2);
+
+    let pdf_bytes = doc.write_pdf().unwrap().value;
+    let mut streamed = Vec::new();
+    doc.write_pdf_to(&mut streamed).unwrap();
+    assert_eq!(pdf_bytes, streamed);
+
+    let parsed = Pdf::new(pdf_bytes).unwrap();
+    let pages = parsed.pages();
+    let dicts: Vec<Dict<'_>> = pages[0]
+        .raw()
+        .get::<Array<'_>>(ANNOTS)
+        .unwrap()
+        .iter::<Dict<'_>>()
+        .collect();
+    let uri_action = dicts[0].get::<Dict<'_>>(A).unwrap();
+    let goto_action = dicts[1].get::<Dict<'_>>(A).unwrap();
+    let dest_len = goto_action
+        .get::<Array<'_>>(D)
+        .unwrap()
+        .iter::<Object<'_>>()
+        .count();
+
+    assert_eq!(
+        (
+            pages.len(),
+            dicts.len(),
+            dicts[0].get::<PdfName<'_>>(SUBTYPE).unwrap().as_str(),
+            uri_action.get::<PdfName<'_>>(S).unwrap().as_str(),
+            uri_action.get::<PdfStr<'_>>(URI).unwrap().as_ref(),
+            dicts[1].get::<PdfName<'_>>(SUBTYPE).unwrap().as_str(),
+            goto_action.get::<PdfName<'_>>(S).unwrap().as_str(),
+            dest_len,
+        ),
+        (
+            2,
+            2,
+            "Link",
+            "URI",
+            b"https://f-office.org/word-to-pdf#intro".as_slice(),
+            "Link",
+            "GoTo",
+            5,
+        )
+    );
+
+    let xref = parsed.xref();
+    let root = xref.get::<Dict<'_>>(xref.root_id()).unwrap();
+    let outlines = root.get::<Dict<'_>>(OUTLINES).unwrap();
+    let chapter = outlines.get::<Dict<'_>>(FIRST).unwrap();
+    let section = chapter.get::<Dict<'_>>(LAST).unwrap();
+    assert_eq!(
+        (
+            outlines.get::<i32>(COUNT).unwrap(),
+            chapter.get::<PdfStr<'_>>(TITLE).unwrap().as_ref(),
+            section
+                .get::<PdfStr<'_>>(TITLE)
+                .unwrap()
+                .starts_with(&[0xFE, 0xFF]),
+        ),
+        (2, b"Chapter 1".as_slice(), true)
+    );
+}
+
+#[test]
+fn converts_dotx_and_docm_packages_to_deterministic_pdfs() {
+    let body = format!(
+        r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r>{CARLITO_RUN}<w:t>Template and Macro Check</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="6000" w:h="4000"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr>"#
+    );
+    let fonts = carlito();
+    let content_types = |main_ct: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{main_ct}"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"#
+        )
+    };
+
+    let dotx = testing::docx(&body)
+        .plain_styles()
+        .part(
+            "[Content_Types].xml",
+            content_types(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+            )
+            .into_bytes(),
+        )
+        .zip()
+        .unwrap();
+    let docm = testing::docx(&body)
+        .plain_styles()
+        .part(
+            "[Content_Types].xml",
+            content_types("application/vnd.ms-word.document.macroEnabled.main+xml").into_bytes(),
+        )
+        .part(
+            "word/vbaProject.bin",
+            vec![0xD0, 0xCF, 0x11, 0xE0, 0x00, 0x00],
+        )
+        .zip()
+        .unwrap();
+
+    let dotx_doc = Document::open(&dotx, &fonts, &Options::base())
+        .unwrap()
+        .value;
+    let docm_doc = Document::open(&docm, &fonts, &Options::base())
+        .unwrap()
+        .value;
+    let dotx_pdf = dotx_doc.write_pdf().unwrap().value;
+    let docm_pdf = docm_doc.write_pdf().unwrap().value;
+
+    assert!(dotx_pdf.starts_with(b"%PDF-1.7"));
+    assert_eq!(
+        dotx_pdf, docm_pdf,
+        ".dotx and .docm with identical content must produce identical PDFs"
+    );
+    assert_eq!(Pdf::new(dotx_pdf).unwrap().pages().len(), 1);
+}

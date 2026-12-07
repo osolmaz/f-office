@@ -15,6 +15,7 @@ mod fidelity;
 mod incremental;
 mod outline;
 pub mod package_check;
+mod pdf_nav;
 mod pictures;
 mod redline;
 mod review;
@@ -529,8 +530,8 @@ impl Document {
         self.text_map.story(story)
     }
 
-    /// Writes the pages as a PDF file, with the fonts subset and embedded, and with the warnings
-    /// of the PDF writer.
+    /// Writes the pages as a PDF file, with the fonts subset and embedded, clickable link
+    /// annotations, document outlines (bookmarks), and the warnings of the PDF writer.
     ///
     /// Each page becomes one PDF page of the same size, with every glyph at its laid out position
     /// and with its text, so that a viewer can search and copy it. The same document and fonts
@@ -540,21 +541,24 @@ impl Document {
     ///
     /// Returns an error when the pages cannot be written as PDF.
     pub fn write_pdf(&self) -> Result<Warned<Vec<u8>>, Error> {
-        let pdf =
-            f_office_docx::timing::span("pdf", || f_office_pdf::write_pdf(&self.list, &self.fonts))
-                .map_err(Error::Pdf)?;
+        let navigation = pdf_nav::build(self);
+        let pdf = f_office_docx::timing::span("pdf", || {
+            f_office_pdf::write_pdf_with_navigation(&self.list, &self.fonts, &navigation)
+        })
+        .map_err(Error::Pdf)?;
         Ok(Warned::new(pdf.value, pdf.warnings.map(Warning::Pdf)))
     }
 
     /// Streams the pages directly as a PDF 1.7 document into `writer` without buffering the
-    /// complete PDF bytes in memory.
+    /// complete PDF bytes in memory, including clickable link annotations and document outlines.
     ///
     /// # Errors
     ///
     /// Returns an error when the pages cannot be written as PDF or when writing to `writer` fails.
     pub fn write_pdf_to<W: std::io::Write>(&self, writer: &mut W) -> Result<Warned<()>, Error> {
+        let navigation = pdf_nav::build(self);
         let pdf = f_office_docx::timing::span("pdf", || {
-            f_office_pdf::write_pdf_to(&self.list, &self.fonts, writer)
+            f_office_pdf::write_pdf_with_navigation_to(&self.list, &self.fonts, &navigation, writer)
         })
         .map_err(Error::Pdf)?;
         Ok(Warned::new((), pdf.warnings.map(Warning::Pdf)))

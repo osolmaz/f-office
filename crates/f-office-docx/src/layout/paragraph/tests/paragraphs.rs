@@ -5942,6 +5942,50 @@ fn opposite_direction_trailing_spaces_keep_run_level_on_hard_ended_lines_only() 
 }
 
 #[test]
+fn wrapped_rtl_letter_end_spaces_kept_before_mode_15_beside_ltr_only() {
+    use crate::quirks::RightToLeftEndSpace::{ParagraphLevel, RunLevelBesideLeftToRight};
+    let line_x = |body: &str, mode: Option<u32>, variant, ch: char| {
+        let (device, mut quirks) = testing::on_base();
+        quirks.right_to_left_end_space = variant;
+        let pass = testing::pass_with(
+            &format!("{body}{LETTER_ONE_INCH_SECT}"),
+            ("", mode),
+            None,
+            Numbering::default(),
+            (device, quirks),
+        );
+        find(&pass.list, ch).1
+    };
+
+    // Long Hebrew sequence in a run without w:rtl, prefixed with `-` (level-0 piece) so line 1
+    // wraps between Hebrew words. Modes 12 and 14 keep the trailing wrap space beside `-`
+    // (moving the first Hebrew word right by one space), while mode 15 and ParagraphLevel drop it.
+    let heb = "\u{05D0}\u{05D1}\u{05D2}\u{05D3} ".repeat(24) + "\u{05D4}\u{05D5}";
+    let prefixed = format!(r#"<w:p><w:r><w:t xml:space="preserve">-{heb}</w:t></w:r></w:p>"#);
+    let m12_x = line_x(&prefixed, Some(12), RunLevelBesideLeftToRight, '\u{05D0}');
+    let m14_x = line_x(&prefixed, Some(14), RunLevelBesideLeftToRight, '\u{05D0}');
+    let m15_x = line_x(&prefixed, Some(15), RunLevelBesideLeftToRight, '\u{05D0}');
+    let para_x = line_x(&prefixed, Some(12), ParagraphLevel, '\u{05D0}');
+    assert_eq!(m12_x, m14_x);
+    assert!(m12_x > m15_x);
+    assert_eq!(m15_x, para_x);
+
+    // Without a level-0 piece, the wrapped trailing space lands at visual index 0 and is not kept.
+    let bare = format!(r#"<w:p><w:r><w:t xml:space="preserve">{heb}</w:t></w:r></w:p>"#);
+    assert_eq!(
+        line_x(&bare, Some(12), RunLevelBesideLeftToRight, '\u{05D0}'),
+        line_x(&bare, Some(15), RunLevelBesideLeftToRight, '\u{05D0}')
+    );
+
+    // Hard breaks (<w:br/>) and paragraph ends without w:rtl drop trailing spaces in all modes.
+    let br = r#"<w:p><w:r><w:t xml:space="preserve">-&#x05D0;&#x05D1; </w:t></w:r><w:r><w:br/></w:r><w:r><w:t>&#x05D2;&#x05D3;</w:t></w:r></w:p>"#;
+    assert_eq!(
+        line_x(br, Some(12), RunLevelBesideLeftToRight, '\u{05D0}'),
+        line_x(br, Some(15), RunLevelBesideLeftToRight, '\u{05D0}')
+    );
+}
+
+#[test]
 fn strips_trailing_en_em_quarter_and_ideographic_spaces_when_aligning() {
     let first_x = |body: &str, ch: char| {
         let pass = testing::pass_with(
@@ -6297,4 +6341,51 @@ fn auto_line_spacing_page_fit_includes_below_text_drop() {
     assert_eq!(page_of_x(240, just_above), 0);
     assert_eq!(page_of_x(276, just_below), 1);
     assert_eq!(page_of_x(276, just_above), 0);
+}
+
+#[test]
+fn continuous_section_end_drops_trailing_page_break_before_mode_15() {
+    use crate::quirks::ContinuousSectionEnd::KeepsSpacesWithoutLine;
+
+    let sect = |kind: &str, cols: u32| {
+        format!(
+            r#"<w:sectPr><w:type w:val="{kind}"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="{cols}" w:space="720"/></w:sectPr>"#
+        )
+    };
+    let target = testing::on_base_with(|p| p.with_variant(KeepsSpacesWithoutLine));
+    let place = |mode: Option<u32>, s0: &str, p2: &str, s1: &str| {
+        let body = format!(
+            "<w:p><w:r><w:t>B</w:t></w:r></w:p><w:p><w:pPr>{s0}</w:pPr>{p2}</w:p><w:p><w:r><w:t>A</w:t></w:r></w:p>{s1}"
+        );
+        let pass = testing::pass_with(&body, ("", mode), None, Numbering::default(), target);
+        let a = find(&pass.list, 'A');
+        (a.0, a.2)
+    };
+    let br = r#"<w:r><w:br w:type="page"/></w:r>"#;
+    let c1 = sect("continuous", 1);
+    let c2 = sect("continuous", 2);
+    let np = sect("nextPage", 1);
+    let m14_lone = place(Some(14), &c1, br, &c1);
+    let m12_lone = place(Some(12), &c1, br, &c1);
+    let m15_lone = place(Some(15), &c1, br, &c1);
+    let m14_text_before = place(Some(14), &c1, &format!("<w:r><w:t>M</w:t></w:r>{br}"), &c1);
+    let m14_text_after = place(Some(14), &c1, &format!("{br}<w:r><w:t>M</w:t></w:r>"), &c1);
+    let m14_two_breaks = place(Some(14), &c1, &format!("{br}{br}"), &c1);
+    let m14_next_page = place(Some(14), &c1, br, &np);
+    let m14_two_col = place(Some(14), &c2, br, &c1);
+    assert_eq!(
+        (
+            m14_lone.0,
+            m12_lone.0,
+            m15_lone.0,
+            m14_text_before.0,
+            m14_text_after.0,
+            m14_two_breaks.0,
+            m14_next_page.0,
+            m14_two_col.0,
+        ),
+        (0, 0, 1, 0, 1, 1, 1, 0)
+    );
+    assert!(m14_two_breaks.1 > m15_lone.1);
+    assert!(m14_two_col.1 < m14_lone.1);
 }

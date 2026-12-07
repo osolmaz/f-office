@@ -280,6 +280,10 @@ pub struct Line {
     /// those that keep the right-to-left level of their runs in a left-to-right paragraph.
     /// Layout sets it when it places the line; 0 for every other line.
     pub written_end_spaces: usize,
+    /// Whether this wrapped line of a left-to-right paragraph continues into a right-to-left
+    /// letter on the next line in a mode before `RTL_WRAP_SPACE_DROP_MODE`, so UAX #9 resolves
+    /// trailing neutrals and kept wrap spaces with a following right-to-left letter.
+    pub wraps_into_rtl_letter: bool,
     /// Per-line display alignment override for an equation standing alone on a `w:br`-delimited
     /// line inside a mixed paragraph.
     pub(crate) display_align: Option<DisplayLineAlign>,
@@ -2505,20 +2509,26 @@ impl Breaker<'_> {
     /// there gets no empty line after it.
     fn place_split(&mut self, word: &[Piece]) -> usize {
         let mut placed = 0;
-        for piece in word {
-            let a = advance(piece);
-            let end_gap = match piece {
-                Piece::Glyph(g) => g.trailing_auto_space,
+        while placed < word.len() {
+            let end = cluster_end(word, placed);
+            let cluster = word.get(placed..end).unwrap_or_default();
+            let cluster_adv: Length = cluster.iter().map(advance).sum();
+            let cluster_counted: Length = cluster.iter().map(counted).sum();
+            let end_gap = match cluster.last() {
+                Some(Piece::Glyph(g)) => g.trailing_auto_space,
                 _ => Length::ZERO,
             };
-            let pad = border_extra(self.active_border, std::slice::from_ref(piece));
+            let pad = border_extra(self.active_border, cluster);
             if placed > 0
-                && self.x + self.counted + a + pad - end_gap + counted(piece) > self.width()
+                && self.x + self.counted + cluster_adv + pad - end_gap + cluster_counted
+                    > self.width()
             {
                 break;
             }
-            self.push(*piece, a);
-            placed += 1;
+            for piece in cluster {
+                self.push(*piece, advance(piece));
+            }
+            placed = end;
         }
         if placed < word.len() {
             self.finish(LineEnd::Split);
@@ -2876,8 +2886,23 @@ fn ends_word_after(
     {
         return false;
     }
+    if next.shaped_break == crate::text::ShapedBreak::Before {
+        return true;
+    }
     let kinsoku = kinsoku.map(|k| k.for_pair(before.east_asian_language, next.east_asian_language));
     breaks_between(before.ch, next.ch, kinsoku)
+}
+
+/// Exclusive end index of the atomic shaped cluster starting at `start` inside `word`.
+fn cluster_end(word: &[Piece], start: usize) -> usize {
+    let mut end = start + 1;
+    while matches!(
+        word.get(end),
+        Some(Piece::Glyph(g)) if g.shaped_break == crate::text::ShapedBreak::Continuation
+    ) {
+        end += 1;
+    }
+    end
 }
 
 /// Whether a character is a place where a word may break with a hyphen that shows only at the
@@ -4402,6 +4427,33 @@ mod tests {
         assert_eq!(
             break_lines(&glyphs("ab cd"), &frame(30))[0].end,
             LineEnd::Wrap
+        );
+    }
+
+    #[test]
+    fn honors_shaped_word_breaks_and_keeps_clusters_atomic() {
+        // Explicit `ShapedBreak::Before` splits at word boundaries without spaces.
+        let mut words = glyphs("abcdef");
+        if let Piece::Glyph(g) = &mut words[2] {
+            g.shaped_break = crate::text::ShapedBreak::Before;
+        }
+        if let Piece::Glyph(g) = &mut words[4] {
+            g.shaped_break = crate::text::ShapedBreak::Before;
+        }
+        assert_eq!(
+            texts(&break_lines(&words, &frame(35))),
+            vec!["ab", "cd", "ef"]
+        );
+
+        // `ShapedBreak::Continuation` keeps a multi-glyph cluster atomic under overflow splitting.
+        let mut clustered = glyphs("abcde");
+        if let Piece::Glyph(g) = &mut clustered[3] {
+            g.shaped_break = crate::text::ShapedBreak::Continuation;
+        }
+        // Width 30 fits "ab" + "c" (30), but "cd" is an atomic 20-unit cluster so "cd" moves whole.
+        assert_eq!(
+            texts(&break_lines(&clustered, &frame(30))),
+            vec!["ab", "cde"]
         );
     }
 

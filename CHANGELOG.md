@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-07
+
+### Added
+
+- **PDF clickable hyperlinks and document outlines (`f-office-pdf`, `f-office`)**: Emits clickable `/URI` and internal `/GoTo` link annotations plus hierarchical `/Outlines` bookmark trees from DOCX hyperlinks and heading styles.
+
+### Fixed
+
+- **Lean WebAssembly bundle (`f-office-docs`, `f-office-wasm`, `f-office-hyphenate`)**: Disables default `extended-hyphenation` propagation through `f-office-docs` into `f-office-wasm` and moves German (`hyph-de-1996.tex`) into `extended-languages` (keeping English, French, and Spanish embedded and all 14 extended languages lazy-loadable in WASM while enabled by default on native builds), reducing optimized `f_office_wasm_bg.wasm` by ~1.0 MiB and unblocking `@f-office/*` npm publishing.
+- **Continuous section-end trailing page breaks (`f-office-docx`)**: Drops a trailing page break on the final line of a paragraph ending a section before a continuous section prior to compatibility mode 15.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added
@@ -155,7 +166,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - CLI commands `foffice convert` (PDF and PNG), `foffice read` (paragraph/table addresses and page spans), `foffice edit` (atomic JSON edit lists), and `foffice diff` (cropped changed regions), bundling metric-compatible open fonts from Compatifont (`OFL-1.1`).
 - Prebuilt binaries for macOS (`aarch64`, `x86_64`), Linux (`x86_64`, `aarch64`), and Windows (`x86_64`) with `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/osolmaz/f-office/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/osolmaz/f-office/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/osolmaz/f-office/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/osolmaz/f-office/compare/v0.4.0...v0.4.1

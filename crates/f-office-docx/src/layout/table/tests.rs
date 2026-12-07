@@ -4028,3 +4028,38 @@ fn table_shading_handles_styles_patterns_vmerge_and_grid_before() {
         12
     );
 }
+
+#[test]
+fn grid_span_nowrap_widens_percent_and_auto_spans_but_not_explicit_dxa() {
+    let text = "A1 word word word word word word word word word Z9";
+    let wrapped = |tbl_w: &str, r1: &str, r2: &str| {
+        let body = format!(
+            "<w:tbl><w:tblPr>{tbl_w}</w:tblPr><w:tblGrid><w:gridCol w:w=\"1500\"/><w:gridCol w:w=\"1500\"/><w:gridCol w:w=\"3000\"/></w:tblGrid><w:tr>{r1}</w:tr><w:tr>{r2}</w:tr></w:tbl><w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\"/></w:sectPr>"
+        );
+        let list = lay_out(&body, "", Some(15));
+        find(&list, 'Z').2 > find(&list, '1').2
+    };
+    let r1_pct = r#"<w:tc><w:tcPr><w:tcW w:w="1250" w:type="pct"/></w:tcPr><w:p><w:r><w:t>H</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="1250" w:type="pct"/></w:tcPr><w:p><w:r><w:t>I</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="2500" w:type="pct"/></w:tcPr><w:p><w:r><w:t>J</w:t></w:r></w:p></w:tc>"#;
+    let r2_pct_nw = format!(
+        r#"<w:tc><w:tcPr><w:tcW w:w="2500" w:type="pct"/><w:gridSpan w:val="2"/><w:noWrap/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="2500" w:type="pct"/></w:tcPr><w:p><w:r><w:t>E</w:t></w:r></w:p></w:tc>"#
+    );
+    let r2_pct_wrap = format!(
+        r#"<w:tc><w:tcPr><w:tcW w:w="2500" w:type="pct"/><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="2500" w:type="pct"/></w:tcPr><w:p><w:r><w:t>E</w:t></w:r></w:p></w:tc>"#
+    );
+    let r1_dxa = r#"<w:tc><w:tcPr><w:tcW w:w="1500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>H</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="1500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>I</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>J</w:t></w:r></w:p></w:tc>"#;
+    let r2_dxa_nw = format!(
+        r#"<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/><w:gridSpan w:val="2"/><w:noWrap/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>E</w:t></w:r></w:p></w:tc>"#
+    );
+    let r2_auto_nw = format!(
+        r#"<w:tc><w:tcPr><w:gridSpan w:val="2"/><w:noWrap/></w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>E</w:t></w:r></w:p></w:tc>"#
+    );
+    assert_eq!(
+        (
+            wrapped(r#"<w:tblW w:w="5000" w:type="pct"/>"#, r1_pct, &r2_pct_nw),
+            wrapped(r#"<w:tblW w:w="5000" w:type="pct"/>"#, r1_pct, &r2_pct_wrap),
+            wrapped(r#"<w:tblW w:w="0" w:type="auto"/>"#, r1_dxa, &r2_dxa_nw),
+            wrapped(r#"<w:tblW w:w="6000" w:type="dxa"/>"#, r1_dxa, &r2_auto_nw),
+        ),
+        (false, true, true, false)
+    );
+}

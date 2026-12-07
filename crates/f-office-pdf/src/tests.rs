@@ -2168,3 +2168,192 @@ fn places_multi_glyph_clusters_of_a_diagonal_run_at_their_own_half_emus() {
         );
     }
 }
+
+#[test]
+fn writes_external_and_internal_link_annotations_deterministically() {
+    use hayro::hayro_syntax::object::dict::keys::{A, ANNOTS, BORDER, D, RECT, S, SUBTYPE, URI};
+    use hayro::hayro_syntax::object::{Dict, Name as PdfName, Object, String as PdfStr};
+
+    use super::{
+        PdfDestination, PdfLink, PdfLinkTarget, PdfNavigation, PdfRect, write_pdf_with_navigation,
+    };
+
+    let fonts = FontDb::new();
+    let list = DisplayList::new(vec![page(200, 300, vec![]), page(200, 300, vec![])]);
+    let nav = PdfNavigation::new(
+        vec![
+            PdfLink::new(
+                0,
+                PdfRect::new(pt(20), pt(40), pt(80), pt(12)),
+                PdfLinkTarget::Uri("https://f-office.org/docs".to_owned()),
+            ),
+            PdfLink::new(
+                0,
+                PdfRect::new(pt(20), pt(60), pt(70), pt(12)),
+                PdfLinkTarget::Destination(PdfDestination::new(1, Some(pt(15)), Some(pt(50)))),
+            ),
+            PdfLink::new(
+                5,
+                PdfRect::new(pt(10), pt(10), pt(10), pt(10)),
+                PdfLinkTarget::Uri("https://ignored.invalid".to_owned()),
+            ),
+            PdfLink::new(
+                0,
+                PdfRect::new(pt(10), pt(10), Length::ZERO, pt(10)),
+                PdfLinkTarget::Uri("https://zero-width.invalid".to_owned()),
+            ),
+        ],
+        Vec::new(),
+    );
+
+    let first = write_pdf_with_navigation(&list, &fonts, &nav)
+        .unwrap()
+        .value;
+    let second = write_pdf_with_navigation(&list, &fonts, &nav)
+        .unwrap()
+        .value;
+    assert_eq!(first, second);
+
+    let parsed = Pdf::new(first).unwrap();
+    let pages = parsed.pages();
+    let annots: Vec<Dict<'_>> = pages[0]
+        .raw()
+        .get::<Array<'_>>(ANNOTS)
+        .unwrap()
+        .iter::<Dict<'_>>()
+        .collect();
+    let ext = &annots[0];
+    let ext_action = ext.get::<Dict<'_>>(A).unwrap();
+    let goto = annots[1].get::<Dict<'_>>(A).unwrap();
+    let dest_objs: Vec<Object<'_>> = goto
+        .get::<Array<'_>>(D)
+        .unwrap()
+        .iter::<Object<'_>>()
+        .collect();
+
+    assert_eq!(
+        (
+            annots.len(),
+            pages[1].raw().get::<Array<'_>>(ANNOTS).is_none(),
+            ext.get::<PdfName<'_>>(SUBTYPE).unwrap().as_str(),
+            ext.get::<Array<'_>>(BORDER)
+                .unwrap()
+                .iter::<f32>()
+                .collect::<Vec<_>>(),
+            ext.get::<Array<'_>>(RECT)
+                .unwrap()
+                .iter::<f32>()
+                .collect::<Vec<_>>(),
+            ext_action.get::<PdfName<'_>>(S).unwrap().as_str(),
+            ext_action.get::<PdfStr<'_>>(URI).unwrap().as_ref(),
+            goto.get::<PdfName<'_>>(S).unwrap().as_str(),
+            dest_objs.len(),
+            matches!(dest_objs[4], Object::Null(_)),
+        ),
+        (
+            2,
+            true,
+            "Link",
+            vec![0.0, 0.0, 0.0],
+            vec![20.0, 248.0, 100.0, 260.0],
+            "URI",
+            b"https://f-office.org/docs".as_slice(),
+            "GoTo",
+            5,
+            true,
+        )
+    );
+}
+
+#[test]
+fn writes_hierarchical_outlines_deterministically() {
+    use hayro::hayro_syntax::object::dict::keys::{
+        COUNT, DEST, FIRST, LAST, NEXT, OUTLINES, PARENT, PREV, TITLE,
+    };
+    use hayro::hayro_syntax::object::{Dict, String as PdfStr};
+
+    use super::{PdfDestination, PdfNavigation, PdfOutlineItem, write_pdf_with_navigation};
+
+    let fonts = FontDb::new();
+    let list = DisplayList::new(vec![page(200, 300, vec![]), page(200, 300, vec![])]);
+    let nav = PdfNavigation::new(
+        Vec::new(),
+        vec![
+            PdfOutlineItem::new(
+                0,
+                "Introduction".to_owned(),
+                PdfDestination::new(0, Some(pt(20)), Some(pt(24))),
+            ),
+            PdfOutlineItem::new(
+                2,
+                "Skipped Level — Überblick".to_owned(),
+                PdfDestination::new(0, Some(pt(20)), Some(pt(100))),
+            ),
+            PdfOutlineItem::new(
+                0,
+                "Appendix".to_owned(),
+                PdfDestination::new(1, None, Some(pt(30))),
+            ),
+        ],
+    );
+
+    let first = write_pdf_with_navigation(&list, &fonts, &nav)
+        .unwrap()
+        .value;
+    let second = write_pdf_with_navigation(&list, &fonts, &nav)
+        .unwrap()
+        .value;
+    assert_eq!(first, second);
+
+    let parsed = Pdf::new(first).unwrap();
+    let xref = parsed.xref();
+    let root = xref.get::<Dict<'_>>(xref.root_id()).unwrap();
+    let outlines_ref = root.get_ref(OUTLINES).unwrap();
+    let outlines = root.get::<Dict<'_>>(OUTLINES).unwrap();
+    let first_ref = outlines.get_ref(FIRST).unwrap();
+    let last_ref = outlines.get_ref(LAST).unwrap();
+    let first_item = outlines.get::<Dict<'_>>(FIRST).unwrap();
+    let last_item = outlines.get::<Dict<'_>>(LAST).unwrap();
+    let child = first_item.get::<Dict<'_>>(FIRST).unwrap();
+
+    assert_eq!(
+        (
+            outlines.get::<i32>(COUNT).unwrap(),
+            first_item.get::<PdfStr<'_>>(TITLE).unwrap().as_ref(),
+            first_item.get::<i32>(COUNT).unwrap(),
+            first_item.get_ref(PARENT),
+            first_item.get_ref(NEXT),
+            first_item.get_ref(PREV),
+        ),
+        (
+            3,
+            b"Introduction".as_slice(),
+            1,
+            Some(outlines_ref),
+            Some(last_ref),
+            None,
+        )
+    );
+    assert!(first_item.get::<Array<'_>>(DEST).is_some());
+    assert_eq!(
+        (
+            child.get_ref(PARENT),
+            child
+                .get::<PdfStr<'_>>(TITLE)
+                .unwrap()
+                .starts_with(&[0xFE, 0xFF]),
+            last_item.get::<PdfStr<'_>>(TITLE).unwrap().as_ref(),
+            last_item.get_ref(PARENT),
+            last_item.get_ref(PREV),
+            last_item.get_ref(NEXT),
+        ),
+        (
+            Some(first_ref),
+            true,
+            b"Appendix".as_slice(),
+            Some(outlines_ref),
+            Some(first_ref),
+            None,
+        )
+    );
+}

@@ -26,6 +26,7 @@ mod config;
 mod configuration;
 mod context;
 mod convert;
+mod convert_batch;
 mod detach;
 mod diff;
 mod document;

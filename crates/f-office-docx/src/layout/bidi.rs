@@ -353,15 +353,18 @@ fn embedding(before: Option<&Piece>, here: &Piece) -> Option<char> {
 
 /// The text of a line for the algorithm in a paragraph that is right to left when `rtl`,
 /// and for each of its characters the piece that it stands for; none for a mark that parts
-/// two neighbours ([`parted`]) and for an embedding character ([`embedding`]).
+/// two neighbours ([`parted`]), for an embedding character ([`embedding`]), and for a
+/// trailing right-to-left mark when `followed_by_rtl` says a right-to-left letter opens the
+/// next wrapped line.
 fn ordering(
     all: &[crate::lines::Placed],
     rtl: bool,
     units: &[bool],
+    followed_by_rtl: bool,
 ) -> (String, Vec<Option<usize>>) {
     let stands = stands(all, units);
     let mut text = String::new();
-    let mut pieces = Vec::with_capacity(all.len());
+    let mut pieces = Vec::with_capacity(all.len() + usize::from(followed_by_rtl));
     let mut before: Option<(&Piece, Stand)> = None;
     let mut arabic = false;
     for (index, (placed, &stand)) in all.iter().zip(&stands).enumerate() {
@@ -396,6 +399,10 @@ fn ordering(
         text.push(ch);
         pieces.push(Some(index));
         before = Some(here);
+    }
+    if followed_by_rtl {
+        text.push('\u{200F}');
+        pieces.push(None);
     }
     (text, pieces)
 }
@@ -469,6 +476,72 @@ pub(in crate::layout) fn end_space_runs(
         .map(move |p| run_rtl(&p.piece) == Some(want))
 }
 
+/// Whether `line` holds any right-to-left letter (UAX 9 class R or AL).
+pub(in crate::layout) fn holds_rtl_letter(line: &Line) -> bool {
+    holds_right_to_left_letter(&line.placed)
+}
+
+/// Whether the first visible piece of `line` is a glyph whose character is a right-to-left
+/// letter (UAX 9 class R or AL).
+pub(in crate::layout) fn starts_with_rtl_letter(line: &Line) -> bool {
+    line.placed
+        .iter()
+        .find_map(|p| match p.piece {
+            Piece::Glyph(g) => Some(right_to_left(g.ch)),
+            Piece::Tab(_)
+            | Piece::LabelTab(_)
+            | Piece::PositionTab(..)
+            | Piece::Object { .. }
+            | Piece::Rule { .. }
+            | Piece::CheckBox { .. } => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// How many trailing spaces at the end of a wrapped `line` in a left-to-right paragraph
+/// resolve to an odd (right-to-left) level and land strictly inside the line (after at least
+/// one level-0 piece) when UAX #9 resolves the line's tail as followed by a right-to-left
+/// letter on the next line.
+pub(in crate::layout) fn wrapped_rtl_letter_end_spaces(line: &Line, units: bool) -> usize {
+    let spaces = end_spaces(line);
+    let content_end = line.placed.len().saturating_sub(spaces);
+    if spaces == 0 || content_end == 0 || !holds_right_to_left_letter(&line.placed) {
+        return 0;
+    }
+    let units = if units {
+        left_units(&line.placed)
+    } else {
+        vec![false; line.placed.len()]
+    };
+    let (text, stood) = ordering(&line.placed, false, &units, true);
+    let info = BidiInfo::new(&text, Some(Level::ltr()));
+    let Some(paragraph) = info.paragraphs.first() else {
+        return 0;
+    };
+    let levels = info.reordered_levels_per_char(paragraph, 0..text.len());
+    let mut piece_levels = vec![0u8; line.placed.len()];
+    for (at, &piece) in stood.iter().enumerate() {
+        if let Some(index) = piece
+            && let Some(slot) = piece_levels.get_mut(index)
+        {
+            *slot = levels.get(at).map_or(0, Level::number);
+        }
+    }
+    if !piece_levels
+        .get(..content_end)
+        .is_some_and(|before| before.contains(&0))
+    {
+        return 0;
+    }
+    piece_levels
+        .get(content_end..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|&&level| level % 2 == 1)
+        .count()
+}
+
 /// For each of `pieces`, whether it takes the mirrored glyph that its run gives a bracket
 /// (`Glyph::unit_mirror`): where it lies in a left-to-right unit (`units`) and resolves right to
 /// left (`visual`, each piece with its direction); empty for a line without a unit.
@@ -521,7 +594,7 @@ fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Ve
     };
     // A character without a direction of its own takes one from its run, in a paragraph of
     // either direction.
-    let (text, stood) = ordering(pieces, rtl, &units);
+    let (text, stood) = ordering(pieces, rtl, &units, !rtl && line.wraps_into_rtl_letter);
     let base = if rtl { Level::rtl() } else { Level::ltr() };
     let info = BidiInfo::new(&text, Some(base));
     let Some(paragraph) = info.paragraphs.first() else {
@@ -596,6 +669,7 @@ fn reorder(line: &Line, rtl: bool, units: bool) -> (Cow<'_, Line>, Vec<bool>, Ve
         Cow::Owned(Line {
             placed,
             written_end_spaces: 0,
+            wraps_into_rtl_letter: false,
             ..line.clone()
         }),
         directions,
@@ -614,7 +688,7 @@ mod tests {
 
     /// The text of a line for the algorithm.
     fn ordering_text(placed: &[Placed]) -> String {
-        super::ordering(placed, true, &vec![false; placed.len()]).0
+        super::ordering(placed, true, &vec![false; placed.len()], false).0
     }
 
     /// A line of glyphs 10 wide each, in logical order.
@@ -1151,5 +1225,52 @@ mod tests {
             ordering_text(&mixed.placed),
             "\u{200E}\u{200E}\u{200E}\u{200E}x\u{200E}\u{200E}\u{200E}\u{200E}\u{FFFC}\u{200E}\u{200E}\u{200F}\u{200E}"
         );
+    }
+
+    #[test]
+    fn keeps_wrapped_rtl_letter_end_spaces_beside_level_zero_pieces() {
+        // Leading `-`, digits, `(`, Latin, or middle Latin put a level-0 piece before the
+        // wrapped RTL tail, so the trailing spaces (and trailing comma) resolve RTL and sit
+        // strictly inside the visual line.
+        for (input, expected_kept, expected_visual) in [
+            ("-\u{0627}\u{0628} ", 1, "- \u{0628}\u{0627}"),
+            ("-\u{0627}\u{0628}  ", 2, "-  \u{0628}\u{0627}"),
+            ("-\u{0627}\u{0628}, ", 1, "- ,\u{0628}\u{0627}"),
+            ("123 \u{0627}\u{0628} ", 1, "123  \u{0628}\u{0627}"),
+            ("(\u{0627}\u{0628} ", 1, "( \u{0628}\u{0627}"),
+            (
+                "\u{0627}\u{0628} ab \u{0629}\u{062A} ",
+                1,
+                "\u{0628}\u{0627} ab  \u{062A}\u{0629}",
+            ),
+            ("-\u{05D0}\u{05D1} ", 1, "- \u{05D1}\u{05D0}"),
+        ] {
+            let mut l = line(input);
+            assert_eq!(
+                super::wrapped_rtl_letter_end_spaces(&l, true),
+                expected_kept,
+                "kept count for {input:?}"
+            );
+            l.written_end_spaces = expected_kept;
+            l.wraps_into_rtl_letter = true;
+            let v = visual(&l, false, true);
+            assert_eq!(shown(&v.line), expected_visual, "visual for {input:?}");
+            assert_eq!(v.written, l.placed.len(), "written for {input:?}");
+        }
+
+        // All-RTL lines, embedded Arabic numbers after AL (level 2 inside level 1), and lines
+        // ending in Latin keep 0 wrapped end spaces.
+        for input in [
+            "\u{0627}\u{0628} \u{0629}\u{062A} ",
+            "\u{0627}\u{0628} 123 \u{0629}\u{062A} ",
+            "\u{0627}\u{0628} abc ",
+        ] {
+            let l = line(input);
+            assert_eq!(
+                super::wrapped_rtl_letter_end_spaces(&l, true),
+                0,
+                "expected 0 kept spaces for {input:?}"
+            );
+        }
     }
 }

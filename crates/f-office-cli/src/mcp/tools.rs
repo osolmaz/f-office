@@ -287,17 +287,19 @@ pub(crate) enum ConvertTo {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConvertArguments {
-    /// The DOCX file.
+    /// The DOCX file, or a folder containing Word files (.docx, .dotx, .docm).
     file: PathBuf,
     /// What to write.
     to: ConvertTo,
-    /// The PDF file to write. Only with to "pdf".
+    /// The PDF file to write. Only with to "pdf" and a single input file.
     out: Option<PathBuf>,
     /// The folder of the output files, made when it does not exist. The files are named after
     /// the DOCX file: report.pdf, or report-1.png, report-2.png and so on. Without out and
     /// outdir, the result carries the page images, at most 8, and no file is written; to "pdf"
     /// needs one of them.
     outdir: Option<PathBuf>,
+    /// Maximum number of files to convert in parallel when `file` is a folder.
+    jobs: Option<NonZeroUsize>,
     /// The pages of the page images. Only with to "png". Without it, every page.
     pages: Option<Pages>,
     /// The resolution of the page images, in pixels per inch, at most 600, or 200 when the
@@ -648,11 +650,44 @@ fn convert(
         ConvertTo::Pdf => OutputKind::Pdf,
         ConvertTo::Png => OutputKind::Png,
     };
+    let input = absolute(&arguments.file)?;
+    if input.is_dir() {
+        let Some(outdir) = outdir.as_deref() else {
+            return Err(Failure::of(
+                ErrorKind::Usage,
+                vec![
+                    text("converting a folder writes files: give "),
+                    Piece::Choice(Choice::Outdir),
+                ],
+            ));
+        };
+        let options = crate::convert_batch::BatchOptions {
+            inputs: std::slice::from_ref(&input),
+            to,
+            outdir,
+            has_out: out.is_some(),
+            jobs: arguments.jobs,
+            pages: range(arguments.pages)?,
+            dpi: arguments.dpi,
+            markup_mode: arguments.markup_mode,
+            overwrite: arguments.overwrite,
+        };
+        let reply = crate::convert_batch::execute_batch(&options, context, notes)?;
+        let blocks = reply
+            .files
+            .iter()
+            .map(|file| match file {
+                WrittenFile::Pdf { path, .. } => file_link(path, "application/pdf"),
+                WrittenFile::Page { path, .. } => file_link(path, "image/png"),
+            })
+            .collect();
+        return Answer::of(crate::Done { reply, next: None }, blocks);
+    }
     if let (Some(out), OutputKind::Pdf) = (&out, to) {
         check_extension(out, "pdf")?;
     }
     let request = ConvertRequest {
-        file: absolute(&arguments.file)?,
+        file: input,
         to,
         out,
         outdir,

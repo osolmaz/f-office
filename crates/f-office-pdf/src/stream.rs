@@ -55,14 +55,18 @@ impl<'w, W: Write> StreamPdf<'w, W> {
     }
 
     /// Finishes the PDF by writing the `/Catalog`, cross-reference table, and trailer.
-    pub(crate) fn finish(mut self, pages_ref: Ref) -> Result<(), Error> {
+    pub(crate) fn finish(mut self, pages_ref: Ref, outlines_ref: Option<Ref>) -> Result<(), Error> {
         let catalog_ref = self.alloc();
         let mut chunk = Chunk::new();
-        chunk
-            .indirect(catalog_ref)
-            .dict()
-            .pair(pdf_writer::Name(b"Type"), pdf_writer::Name(b"Catalog"))
-            .pair(pdf_writer::Name(b"Pages"), pages_ref);
+        {
+            let mut catalog = chunk.indirect(catalog_ref).dict();
+            catalog
+                .pair(pdf_writer::Name(b"Type"), pdf_writer::Name(b"Catalog"))
+                .pair(pdf_writer::Name(b"Pages"), pages_ref);
+            if let Some(outlines) = outlines_ref {
+                catalog.pair(pdf_writer::Name(b"Outlines"), outlines);
+            }
+        }
         self.emit(catalog_ref, &chunk)?;
 
         let xref_offset = self.offset;

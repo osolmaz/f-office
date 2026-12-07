@@ -77,6 +77,7 @@ impl Layout<'_> {
             anchors: Vec::new(),
             hyphen: None,
             written_end_spaces: 0,
+            wraps_into_rtl_letter: false,
             display_align: None,
         };
         let left = self.device.snap(self.column.left);

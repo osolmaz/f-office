@@ -581,7 +581,39 @@ pub struct Profile {
     /// Configured proofing languages for automatic hyphenation, or none to use the target
     /// profile's default language set.
     proofing_languages: Option<Vec<f_office_hyphenate::Language>>,
+    /// Southeast Asian scripts enabled for dictionary/LSTM line breaking via `proofing_languages`.
+    sea_line_break: crate::text::SeaLineBreak,
     merged: Arc<Merged>,
+}
+
+/// Parses configured BCP-47 `proofing_languages` into hyphenation languages and enabled Southeast
+/// Asian dictionary/LSTM line-break scripts.
+fn parse_proofing_languages(
+    tags: Option<&std::collections::BTreeSet<String>>,
+) -> Result<
+    (
+        Option<Vec<f_office_hyphenate::Language>>,
+        crate::text::SeaLineBreak,
+    ),
+    Error,
+> {
+    let Some(tags) = tags else {
+        return Ok((None, crate::text::SeaLineBreak::NONE));
+    };
+    let mut langs = Vec::new();
+    let mut sea = crate::text::SeaLineBreak::NONE;
+    for tag in tags {
+        if tag.trim().is_empty() {
+            return Err(Error::Value("proofing_languages"));
+        }
+        if let Some(lang) = f_office_hyphenate::Language::of_tag(tag)
+            && !langs.contains(&lang)
+        {
+            langs.push(lang);
+        }
+        sea.add_tag(tag);
+    }
+    Ok((Some(langs), sea))
 }
 
 impl Profile {
@@ -711,23 +743,8 @@ impl Profile {
         if zone_minutes.is_some_and(|minutes| !in_a_day(minutes)) {
             return Err(Error::Value("zone_minutes"));
         }
-        let proofing_languages = match own.configuration.proofing_languages.as_ref() {
-            Some(tags) => {
-                let mut langs = Vec::new();
-                for tag in tags {
-                    if tag.trim().is_empty() {
-                        return Err(Error::Value("proofing_languages"));
-                    }
-                    if let Some(lang) = f_office_hyphenate::Language::of_tag(tag)
-                        && !langs.contains(&lang)
-                    {
-                        langs.push(lang);
-                    }
-                }
-                Some(langs)
-            }
-            None => None,
-        };
+        let (proofing_languages, sea_line_break) =
+            parse_proofing_languages(own.configuration.proofing_languages.as_ref())?;
         let environment_name = own
             .fonts
             .environment
@@ -756,6 +773,7 @@ impl Profile {
             symbol_fonts,
             zone_minutes,
             proofing_languages,
+            sea_line_break,
             target,
             configuration,
             overrides,
@@ -829,6 +847,12 @@ impl Profile {
     #[must_use]
     pub(crate) fn proofing_languages(&self) -> Option<&[f_office_hyphenate::Language]> {
         self.proofing_languages.as_deref()
+    }
+
+    /// Southeast Asian scripts enabled for dictionary/LSTM line breaking.
+    #[must_use]
+    pub(crate) const fn sea_line_break(&self) -> crate::text::SeaLineBreak {
+        self.sea_line_break
     }
 
     /// The variant that the profile takes of each quirk, as the quirk's name and the variant's

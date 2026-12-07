@@ -623,6 +623,7 @@ impl Glyph {
             trailing_italic: TrailingItalic::Pending,
             run_border: None,
             fit_text: None,
+            shaped_break: ShapedBreak::None,
         }
     }
 }
@@ -802,6 +803,78 @@ pub struct Glyph {
     /// Per-paragraph fitted-span group identifier (`w:rPr/w:fitText`), preventing line breaks,
     /// hyphenation, and justification stretch inside a fitted span.
     pub(crate) fit_text: Option<NonZeroU16>,
+    /// Line-break and cluster-boundary hint emitted during complex-script shaping.
+    pub(crate) shaped_break: ShapedBreak,
+}
+
+/// Line-break and cluster-boundary role of a glyph produced by complex-script shaping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ShapedBreak {
+    /// Ordinary glyph with no special shaped break hint.
+    #[default]
+    None,
+    /// Word-boundary break opportunity before this glyph (from dictionary/LSTM segmentation of
+    /// scripts without inter-word spaces).
+    Before,
+    /// Non-initial glyph of a multi-glyph shaped cluster; overflow word splitting keeps it
+    /// attached to the preceding glyph of its cluster.
+    Continuation,
+}
+
+/// Whether dictionary/LSTM word-boundary line breaking is enabled for one Southeast Asian script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SeaBreakState {
+    #[default]
+    Off,
+    On,
+}
+
+/// Southeast Asian scripts enabled for dictionary/LSTM word-boundary line breaking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SeaLineBreak {
+    thai: SeaBreakState,
+    lao: SeaBreakState,
+    khmer: SeaBreakState,
+    myanmar: SeaBreakState,
+}
+
+impl SeaLineBreak {
+    /// No Southeast Asian word-boundary line breaking enabled.
+    pub(crate) const NONE: Self = Self {
+        thai: SeaBreakState::Off,
+        lao: SeaBreakState::Off,
+        khmer: SeaBreakState::Off,
+        myanmar: SeaBreakState::Off,
+    };
+
+    /// Enables the Southeast Asian script corresponding to BCP-47 tag `tag`, if any.
+    pub(crate) fn add_tag(&mut self, tag: &str) {
+        let primary = tag.trim().split(['-', '_']).next().unwrap_or("");
+        if primary.eq_ignore_ascii_case("th") {
+            self.thai = SeaBreakState::On;
+        } else if primary.eq_ignore_ascii_case("lo") {
+            self.lao = SeaBreakState::On;
+        } else if primary.eq_ignore_ascii_case("km") {
+            self.khmer = SeaBreakState::On;
+        } else if primary.eq_ignore_ascii_case("my") {
+            self.myanmar = SeaBreakState::On;
+        }
+    }
+
+    /// Whether `script` should emit dictionary/LSTM line-break opportunities.
+    #[must_use]
+    pub(crate) const fn allows(self, script: f_office_fonts::ShapedScript) -> bool {
+        matches!(
+            match script {
+                f_office_fonts::ShapedScript::Thai => self.thai,
+                f_office_fonts::ShapedScript::Lao => self.lao,
+                f_office_fonts::ShapedScript::Khmer => self.khmer,
+                f_office_fonts::ShapedScript::Myanmar => self.myanmar,
+                _ => SeaBreakState::Off,
+            },
+            SeaBreakState::On
+        )
+    }
 }
 
 /// Whether a math glyph's trailing italic correction has already been applied to its advance.

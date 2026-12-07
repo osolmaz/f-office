@@ -4867,6 +4867,7 @@ fn kern_test_glyph(ch: char, id: u32, side: super::FontSide) -> super::Glyph {
         trailing_italic: super::face::TrailingItalic::Pending,
         run_border: None,
         fit_text: None,
+        shaped_break: super::ShapedBreak::None,
     }
 }
 
@@ -6055,4 +6056,56 @@ fn shaped_stretches_groups_hebrew_indic_zwj_and_combining_marks_without_slowing_
         stretches_of("a e\u{0301} E\u{0302}\u{0323} z"),
         vec![(2..4, ShapedScript::Latin), (5..8, ShapedScript::Latin),]
     );
+
+    // Southeast Asian scripts group into their respective dictionary-break scripts.
+    assert_eq!(
+        stretches_of("ภาษาไทย ພາສາລາວ ភាសាខ្មែរ မြန်မာ"),
+        vec![
+            (0..7, ShapedScript::Thai),
+            (8..15, ShapedScript::Lao),
+            (16..25, ShapedScript::Khmer),
+            (26..32, ShapedScript::Myanmar),
+        ]
+    );
+}
+
+#[test]
+fn sea_line_breaks_segment_enabled_scripts_only() {
+    use super::{SeaLineBreak, ShapedScript, sea_line_breaks};
+
+    let mut thai_only = SeaLineBreak::NONE;
+    thai_only.add_tag("th-TH");
+    let thai = "ประเทศไทยมีภาษาไทย";
+    let empty: Vec<usize> = Vec::new();
+    assert_eq!(
+        sea_line_breaks(ShapedScript::Thai, SeaLineBreak::NONE, thai),
+        empty
+    );
+    assert_eq!(
+        sea_line_breaks(ShapedScript::Latin, thai_only, "hello world"),
+        empty
+    );
+
+    #[cfg(feature = "sea-line-break")]
+    {
+        let mut all_sea = thai_only;
+        for tag in ["lo-LA", "km-KH", "my-MM"] {
+            all_sea.add_tag(tag);
+        }
+        let samples = [
+            (ShapedScript::Thai, thai_only, thai),
+            (ShapedScript::Lao, all_sea, "ພາສາລາວເປັນພາສາປະຈຳຊາດ"),
+            (ShapedScript::Khmer, all_sea, "ភាសាខ្មែរគឺជាភាសាផ្លូវការ"),
+            (ShapedScript::Myanmar, all_sea, "မြန်မာဘာသာစကားသည်မြန်မာနိုင်ငံ"),
+        ];
+        for (script, enabled, sample) in samples {
+            let breaks = sea_line_breaks(script, enabled, sample);
+            assert_ne!(breaks, empty, "{script:?}");
+            assert!(breaks.iter().all(|&b| sample.is_char_boundary(b)));
+        }
+        assert_eq!(
+            sea_line_breaks(ShapedScript::Lao, thai_only, "ພາສາລາວເປັນພາສາປະຈຳຊາດ"),
+            empty
+        );
+    }
 }

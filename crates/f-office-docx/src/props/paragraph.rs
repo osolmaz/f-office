@@ -373,6 +373,9 @@ impl InternalFlags {
     /// Paragraph holds only display equations (without a list label); on natural page overflow,
     /// Word keeps its own space before above the previous paragraph's space after at the page top.
     const DISPLAY_EQUATION: u8 = Self::CENTER_GROUP << 1;
+    /// Paragraph ends a section before a continuous same-page section in compatibility modes
+    /// below 15, where a trailing page break on its last line does not start a new page.
+    const CONTINUOUS_PAGE_BREAK_END: u8 = Self::DISPLAY_EQUATION << 1;
 
     pub(crate) const fn continuous_break_end(self) -> bool {
         self.0 & Self::CONTINUOUS_BREAK_END != 0
@@ -398,6 +401,10 @@ impl InternalFlags {
         self.0 & Self::DISPLAY_EQUATION != 0
     }
 
+    pub(crate) const fn continuous_page_break_end(self) -> bool {
+        self.0 & Self::CONTINUOUS_PAGE_BREAK_END != 0
+    }
+
     pub(crate) const fn set_continuous_break_end(&mut self) {
         self.0 |= Self::CONTINUOUS_BREAK_END;
     }
@@ -420,6 +427,10 @@ impl InternalFlags {
 
     pub(crate) const fn set_display_equation(&mut self) {
         self.0 |= Self::DISPLAY_EQUATION;
+    }
+
+    pub(crate) const fn set_continuous_page_break_end(&mut self) {
+        self.0 |= Self::CONTINUOUS_PAGE_BREAK_END;
     }
 
     const fn overlay(&mut self, other: Self) {

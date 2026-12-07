@@ -1422,11 +1422,13 @@ impl Layout<'_> {
         );
         let frame = self.frame_with(resolved, dropped_lead);
         let mut lines = break_lines(&pieces, &frame);
-        if resolved.props.flags().continuous_break_end
-            && self.column.cell.is_none()
-            && self.story.is_none()
-        {
-            super::paragraph::drop_trailing_empty_break_line(&mut lines);
+        if self.column.cell.is_none() && self.story.is_none() {
+            if resolved.props.flags().continuous_break_end {
+                super::paragraph::drop_trailing_empty_break_line(&mut lines);
+            }
+            if resolved.props.internal.continuous_page_break_end() {
+                super::paragraph::clear_trailing_continuous_page_break(&mut lines);
+            }
         }
         (lines, mark_face, features, dropped_lead)
     }

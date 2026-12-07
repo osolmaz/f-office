@@ -98,6 +98,8 @@ pub struct ShaperSettings {
     /// One dot of the target's layout device, to which the edges of a superscript or
     /// subscript round and at whose pixels per em the shaper reads a font's pixel heights.
     pub dot: crate::grid::Dot,
+    /// Southeast Asian scripts enabled for dictionary/LSTM line breaking.
+    pub(crate) sea_line_break: super::face::SeaLineBreak,
 }
 
 impl ShaperSettings {
@@ -117,7 +119,18 @@ impl ShaperSettings {
             mode_rules: settings.mode_rules,
             quirks: *quirks,
             dot,
+            sea_line_break: super::face::SeaLineBreak::NONE,
         }
+    }
+
+    /// Returns a copy with Southeast Asian word-boundary line breaking configured.
+    #[must_use]
+    pub(crate) const fn with_sea_line_break(
+        mut self,
+        sea_line_break: super::face::SeaLineBreak,
+    ) -> Self {
+        self.sea_line_break = sea_line_break;
+        self
     }
 
     /// The settings of a shaper for a document with the default settings on the base target,

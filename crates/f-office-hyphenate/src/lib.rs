@@ -10,7 +10,7 @@
 //!
 //! The patterns are files of the hyph-utf8 project under permissive licences (MIT, LPPL, BSD, or
 //! FSF All-Permissive), each with its copyright and licence notice in the crate's folder `data`.
-//! English, French, Spanish, and German (reformed orthography) are always embedded; the remaining
+//! English, French, and Spanish are always embedded; German and the remaining
 //! languages are embedded when the default `extended-languages` feature is enabled and can
 //! otherwise be loaded on demand with [`load_patterns`]. The word lists (`words-en.txt`,
 //! `words-fr.txt`, `words-es.txt`) hold the points that Word for Windows gives words of general
@@ -255,11 +255,6 @@ impl Language {
                 extra_exceptions: "",
                 word_list: include_str!("../data/words-es.txt"),
             }),
-            Self::German => Some(EmbeddedSources {
-                patterns: include_str!("../data/hyph-de-1996.tex"),
-                extra_exceptions: "",
-                word_list: "",
-            }),
             _ => None,
         }
     }
@@ -275,6 +270,7 @@ impl Language {
             }
         }
         match self {
+            Self::German => Some(plain(include_str!("../data/hyph-de-1996.tex"))),
             Self::GermanSwiss => Some(plain(include_str!("../data/hyph-de-ch-1901.tex"))),
             Self::Italian => Some(plain(include_str!("../data/hyph-it.tex"))),
             Self::Portuguese => Some(plain(include_str!("../data/hyph-pt.tex"))),
@@ -532,6 +528,7 @@ mod tests {
             (Language::English, "hyphenation"),
             (Language::French, "constitutionnel"),
             (Language::Spanish, "internacional"),
+            #[cfg(feature = "extended-languages")]
             (Language::German, "Donaudampfschifffahrt"),
             #[cfg(feature = "extended-languages")]
             (Language::GermanSwiss, "Strassenbahn"),

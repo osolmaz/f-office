@@ -533,7 +533,8 @@ impl IncrementalLayout {
         };
         let stories = context.for_stories();
         let shaper_settings =
-            ShaperSettings::of(&parsed.settings, &parsed.quirks, parsed.device.dot_size());
+            ShaperSettings::of(&parsed.settings, &parsed.quirks, parsed.device.dot_size())
+                .with_sea_line_break(self.prepared.profile.sea_line_break());
         let mut layout = if let Some(state) = self.state.take() {
             Layout::from_state(
                 (&context, &stories),

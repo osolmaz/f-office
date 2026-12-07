@@ -17,6 +17,7 @@
 
 mod fonts;
 mod images;
+mod navigation;
 mod outline_font;
 mod page;
 mod stream;
@@ -33,6 +34,9 @@ use pdf_writer::Chunk;
 
 use crate::fonts::UsedFonts;
 use crate::images::EmittedImages;
+pub use crate::navigation::{
+    PdfDestination, PdfLink, PdfLinkTarget, PdfNavigation, PdfOutlineItem, PdfRect,
+};
 use crate::page::DocState;
 use crate::stream::StreamPdf;
 
@@ -135,8 +139,24 @@ pub type Warned<T> = f_office_warnings::Warned<T, Warning>;
 /// run names a font or a glyph that `fonts` does not hold, when a glyph's text range is not in
 /// its run's text, or when a font cannot be subsetted or written.
 pub fn write_pdf(list: &DisplayList, fonts: &FontDb) -> Result<Warned<Vec<u8>>, Error> {
+    write_pdf_with_navigation(list, fonts, &PdfNavigation::default())
+}
+
+/// Writes a display list as a PDF file into a `Vec<u8>` together with clickable link annotations
+/// and document outline entries, returning the bytes with any warnings.
+///
+/// # Errors
+///
+/// Returns an error when the list has no page, when a page size is not positive, when a glyph
+/// run names a font or a glyph that `fonts` does not hold, when a glyph's text range is not in
+/// its run's text, or when a font cannot be subsetted or written.
+pub fn write_pdf_with_navigation(
+    list: &DisplayList,
+    fonts: &FontDb,
+    navigation: &PdfNavigation,
+) -> Result<Warned<Vec<u8>>, Error> {
     let mut out = Vec::new();
-    let warned = write_pdf_to(list, fonts, &mut out)?;
+    let warned = write_pdf_with_navigation_to(list, fonts, navigation, &mut out)?;
     Ok(Warned::new(out, warned.warnings))
 }
 
@@ -153,11 +173,41 @@ pub fn write_pdf_to<W: Write>(
     fonts: &FontDb,
     writer: &mut W,
 ) -> Result<Warned<()>, Error> {
-    if list.pages().is_empty() {
+    write_pdf_with_navigation_to(list, fonts, &PdfNavigation::default(), writer)
+}
+
+/// Streams a display list directly as a PDF 1.7 document into `writer` together with clickable
+/// link annotations (`/Annots`) and a hierarchical document outline (`/Outlines`).
+///
+/// # Errors
+///
+/// Returns an error when the list has no page, when a page size is not positive, when a glyph
+/// run names a font or a glyph that `fonts` does not hold, when a glyph's text range is not in
+/// its run's text, when a font cannot be subsetted, or when writing to `writer` fails.
+pub fn write_pdf_with_navigation_to<W: Write>(
+    list: &DisplayList,
+    fonts: &FontDb,
+    navigation: &PdfNavigation,
+    writer: &mut W,
+) -> Result<Warned<()>, Error> {
+    let pages = list.pages();
+    if pages.is_empty() {
         return Err(Error::NoPages);
     }
     let mut pdf = StreamPdf::start(writer)?;
     let pages_ref = pdf.alloc();
+    // Pre-allocate every page Ref up front so forward internal link annotations can reference
+    // later pages while still streaming each page immediately.
+    let page_refs: Vec<pdf_writer::Ref> = (0..pages.len()).map(|_| pdf.alloc()).collect();
+    let page_heights: Vec<Length> = pages.iter().map(paint::Page::height).collect();
+
+    let mut links_by_page: Vec<Vec<&PdfLink>> = vec![Vec::new(); pages.len()];
+    for link in &navigation.links {
+        if let Some(bucket) = links_by_page.get_mut(link.page) {
+            bucket.push(link);
+        }
+    }
+
     let mut state = DocState {
         pdf,
         fonts: UsedFonts::new(fonts),
@@ -165,17 +215,30 @@ pub fn write_pdf_to<W: Write>(
         ext_gstates: HashMap::new(),
         warnings: Warnings::new(),
     };
-    let mut page_refs = Vec::with_capacity(list.pages().len());
-    for page in list.pages() {
-        page_refs.push(page::write_page(page, pages_ref, &mut state)?);
+    for ((page, &leaf_ref), page_links) in pages.iter().zip(&page_refs).zip(links_by_page.iter()) {
+        page::write_page(
+            page,
+            leaf_ref,
+            pages_ref,
+            page_links,
+            &page_refs,
+            &page_heights,
+            &mut state,
+        )?;
     }
     state.fonts.emit_all(&mut state.pdf)?;
+    let outlines_ref = navigation::emit_outlines(
+        &navigation.outlines,
+        &page_refs,
+        &page_heights,
+        &mut state.pdf,
+    )?;
     let mut pages_chunk = Chunk::new();
     let count = i32::try_from(page_refs.len())
         .map_err(|_| Error::Write("too many pages for PDF".into()))?;
     pages_chunk.pages(pages_ref).kids(page_refs).count(count);
     state.pdf.emit(pages_ref, &pages_chunk)?;
-    state.pdf.finish(pages_ref)?;
+    state.pdf.finish(pages_ref, outlines_ref)?;
     Ok(Warned::new((), state.warnings))
 }
 

@@ -254,6 +254,14 @@ impl ModeRules {
         !self.holds_from(params::NO_BREAK_SHARE_MODE)
     }
 
+    /// Whether wrapped trailing spaces between right-to-left letters in runs without `w:rtl`
+    /// keep their right-to-left level beside left-to-right text (below
+    /// `RTL_WRAP_SPACE_DROP_MODE`).
+    #[must_use]
+    pub fn keeps_wrapped_rtl_letter_spaces(self) -> bool {
+        !self.holds_from(params::RTL_WRAP_SPACE_DROP_MODE)
+    }
+
     /// Whether a drawing in the body that text wraps around, placed from its paragraph, stays
     /// below the top margin (`MARGIN_KEEPING_MODE`).
     #[must_use]

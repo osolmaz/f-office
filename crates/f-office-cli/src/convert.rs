@@ -54,10 +54,10 @@ pub(crate) struct ConvertRequest {
 }
 
 impl ConvertRequest {
-    /// The request of the arguments `args`.
-    pub(crate) fn of_args(args: &ConvertArgs) -> Self {
+    /// The request for one input file from `args`.
+    pub(crate) fn of_single(file: PathBuf, args: &ConvertArgs) -> Self {
         Self {
-            file: args.file.clone(),
+            file,
             to: args.to,
             out: args.out.clone(),
             outdir: Some(args.outdir.clone()),
@@ -132,12 +132,66 @@ pub(crate) enum WrittenFile {
 ///
 /// # Errors
 ///
-/// When [`execute`] fails.
+/// When [`execute`] or batch conversion fails.
 pub(crate) fn run(args: &ConvertArgs, context: &Context, out: &mut Out<'_>) -> Result<(), Failure> {
-    let Converted { done, .. } = execute(&ConvertRequest::of_args(args), context, out)?;
-    print(&done.reply, out);
-    if let Some(next) = &done.next {
-        out.next(next.command_line());
+    if let [single] = args.file.as_slice()
+        && !single.is_dir()
+    {
+        let Converted { done, .. } = execute(
+            &ConvertRequest::of_single(single.clone(), args),
+            context,
+            out,
+        )?;
+        print(&done.reply, out);
+        if let Some(next) = &done.next {
+            out.next(next.command_line());
+        }
+        return Ok(());
+    }
+    crate::convert_batch::run_batch(args, context, out)
+}
+
+/// Validates `--to` against `--pages`, `--dpi`, and `--out`.
+pub(crate) fn validate_output_options(
+    to: OutputKind,
+    pages: Option<PageRange>,
+    dpi: Option<NonZeroU32>,
+    has_out: bool,
+) -> Result<(), Failure> {
+    if to == OutputKind::Pdf && pages.is_some() {
+        return Err(Failure::of(
+            ErrorKind::Usage,
+            vec![
+                Piece::Choice(Choice::Pages),
+                text(" chooses page images, and a PDF file holds every page: use "),
+                Piece::Choice(Choice::ToPng),
+                text(", or leave out "),
+                Piece::Choice(Choice::Pages),
+            ],
+        ));
+    }
+    if to == OutputKind::Pdf && dpi.is_some() {
+        return Err(Failure::of(
+            ErrorKind::Usage,
+            vec![
+                Piece::Choice(Choice::Dpi),
+                text(" is the resolution of page images, and a PDF file has none: use "),
+                Piece::Choice(Choice::ToPng),
+                text(", or leave out "),
+                Piece::Choice(Choice::Dpi),
+            ],
+        ));
+    }
+    if to == OutputKind::Png && has_out {
+        return Err(Failure::of(
+            ErrorKind::Usage,
+            vec![
+                Piece::Choice(Choice::Out),
+                text(" names one PDF file: use "),
+                Piece::Choice(Choice::Outdir),
+                text(" DIR for PNG page images"),
+            ],
+        ));
     }
     Ok(())
 }
@@ -157,41 +211,12 @@ pub(crate) fn execute(
     context: &Context,
     notes: &mut dyn Notes,
 ) -> Result<Converted, Failure> {
-    if request.to == OutputKind::Pdf && request.pages.is_some() {
-        return Err(Failure::of(
-            ErrorKind::Usage,
-            vec![
-                Piece::Choice(Choice::Pages),
-                text(" chooses page images, and a PDF file holds every page: use "),
-                Piece::Choice(Choice::ToPng),
-                text(", or leave out "),
-                Piece::Choice(Choice::Pages),
-            ],
-        ));
-    }
-    if request.to == OutputKind::Pdf && request.dpi.is_some() {
-        return Err(Failure::of(
-            ErrorKind::Usage,
-            vec![
-                Piece::Choice(Choice::Dpi),
-                text(" is the resolution of page images, and a PDF file has none: use "),
-                Piece::Choice(Choice::ToPng),
-                text(", or leave out "),
-                Piece::Choice(Choice::Dpi),
-            ],
-        ));
-    }
-    if request.to == OutputKind::Png && request.out.is_some() {
-        return Err(Failure::of(
-            ErrorKind::Usage,
-            vec![
-                Piece::Choice(Choice::Out),
-                text(" names one PDF file: use "),
-                Piece::Choice(Choice::Outdir),
-                text(" DIR for PNG page images"),
-            ],
-        ));
-    }
+    validate_output_options(
+        request.to,
+        request.pages,
+        request.dpi,
+        request.out.is_some(),
+    )?;
     let outdir = match (&request.outdir, &request.out) {
         (Some(outdir), _) => outdir.clone(),
         (None, Some(out)) => folder_of(out),
@@ -339,7 +364,7 @@ fn check_image_pages(total: usize) -> Result<(), Failure> {
 
 /// Writes the PDF file of `document` to `request.out`, or to `STEM.pdf` in `outdir`, with the
 /// warnings of the writer on `notes`.
-fn write_pdf(
+pub(crate) fn write_pdf(
     document: &Document,
     request: &ConvertRequest,
     outdir: &Path,
@@ -388,7 +413,7 @@ fn write_pdf(
 /// Renders and streams each requested page image directly to disk in `outdir` without buffering
 /// all PNG files in memory, checking existing files up front so `--overwrite` rules remain
 /// atomic.
-fn write_page_images(
+pub(crate) fn write_page_images(
     document: &Document,
     request: &ConvertRequest,
     outdir: &Path,
@@ -434,7 +459,7 @@ fn write_page_images(
 }
 
 /// Writes the reply in the format of `out`.
-fn print(reply: &ConvertReply, out: &mut Out<'_>) {
+pub(crate) fn print(reply: &ConvertReply, out: &mut Out<'_>) {
     match out.format {
         Format::Json => out.reply(reply),
         Format::Quiet => {

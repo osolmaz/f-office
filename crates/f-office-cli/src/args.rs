@@ -115,12 +115,14 @@ Examples:
 /// The text after the help of `foffice convert`.
 const CONVERT_AFTER_HELP: &str = "\
 A PDF file holds every page, and its name is the input's name with .pdf unless --out names the
-file. Page images are PNG files, one for each page, named NAME-N.png with the page's number from
-1, padded with zeros to the digits of the last page. No file is written when one of them exists,
-unless --overwrite.
+file. Pass several files or folders to convert a batch into --outdir in parallel (--jobs N),
+preserving folder structure and skipping temporary ~$ lock files. Page images are PNG files, one
+for each page, named NAME-N.png with the page's number from 1, padded with zeros to the digits of
+the last page. No file is written when one of them exists, unless --overwrite.
 
 Examples:
   foffice convert report.docx --to pdf --outdir out
+  foffice convert a.docx b.docx reports/ --to pdf --outdir out --jobs 4
   foffice convert report.docx --to pdf --out out/report.pdf --markup all-markup
   foffice convert report.docx --to png --pages 3
   foffice convert report.docx --to png --pages 2-4 --dpi 150 --outdir pages --overwrite";
@@ -890,17 +892,23 @@ impl From<MarkupArg> for f_office::MarkupMode {
 /// The arguments of `foffice convert`.
 #[derive(Debug, Args)]
 pub(crate) struct ConvertArgs {
-    /// The DOCX file.
-    pub(crate) file: PathBuf,
+    /// One or more Word files (.docx, .dotx, .docm) or folders containing them.
+    #[arg(required = true, num_args = 1.., value_name = "FILE")]
+    pub(crate) file: Vec<PathBuf>,
     /// What to write: a PDF file or PNG page images.
     #[arg(long, value_enum)]
     pub(crate) to: OutputKind,
     /// The folder of the output files, which is made when it does not exist.
     #[arg(long, value_name = "DIR", default_value = ".")]
     pub(crate) outdir: PathBuf,
-    /// The PDF file to write directly, instead of NAME.pdf in --outdir. Valid only with --to pdf.
+    /// The PDF file to write directly, instead of NAME.pdf in --outdir. Valid only with a single
+    /// input file and --to pdf.
     #[arg(long, value_name = "FILE", conflicts_with = "outdir")]
     pub(crate) out: Option<PathBuf>,
+    /// Maximum number of files to convert in parallel for batch inputs. Defaults to available CPU
+    /// parallelism when converting multiple files or a folder.
+    #[arg(short = 'j', long, value_name = "N")]
+    pub(crate) jobs: Option<NonZeroUsize>,
     /// The pages of the page images, one page or a range from 1, such as 3 or 2-4. Without it,
     /// every page.
     #[arg(long, value_name = "PAGES")]

@@ -962,7 +962,8 @@ fn lay_out_parsed(
         now,
         file_name,
     } = parsed;
-    let shaper_settings = text::ShaperSettings::of(&settings, &quirks, device.dot_size());
+    let shaper_settings = text::ShaperSettings::of(&settings, &quirks, device.dot_size())
+        .with_sea_line_break(profile.sea_line_break());
     let shaper = Shaper::new(fonts, &theme, &table, &shaper_settings);
     let html_divs = web_settings::HtmlDivs::of_part(package, web_part, (&paragraph_ids, reader));
     let context = Context {

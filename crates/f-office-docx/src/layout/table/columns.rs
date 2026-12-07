@@ -778,12 +778,17 @@ fn record_cell(
         return;
     }
     let (dxa, pct) = split_span_preferred(span.cell.width, row_rem_pct, true);
+    let min = if span.cell.no_wrap && dxa.is_none() {
+        c_max
+    } else {
+        c_min
+    };
     scanned.multi_spans.push(SpanConstraint {
         first: span.first,
         end,
         dxa,
         pct,
-        min: c_min,
+        min,
         max: c_max,
     });
 }

@@ -327,7 +327,10 @@ pub use bar::BarLengths;
 use decisions::Invisible;
 pub(crate) use decisions::StandInLines;
 pub use decisions::{ShaperSettings, SingleLine};
-pub(crate) use face::{BackgroundSource, BalanceWidth, RunBorder, RunBorderIndex, TrailingItalic};
+pub(crate) use face::{
+    BackgroundSource, BalanceWidth, RunBorder, RunBorderIndex, SeaLineBreak, ShapedBreak,
+    TrailingItalic,
+};
 pub(crate) use script::complex_script as is_complex_script;
 
 /// Whether `glyph` is a variation selector's, which the shaper writes only for one that opens
@@ -559,6 +562,39 @@ fn retain_shaped_stretches(stretches: &mut Vec<Stretch>, chars: &[char]) {
                     )
                 })
     });
+}
+
+/// Line-break role for the glyph at `index` inside a shaped cluster, given whether a
+/// dictionary/LSTM word boundary falls immediately before the cluster (`has_break`).
+const fn cluster_break_role(index: usize, has_break: bool) -> ShapedBreak {
+    if index > 0 {
+        ShapedBreak::Continuation
+    } else if has_break {
+        ShapedBreak::Before
+    } else {
+        ShapedBreak::None
+    }
+}
+
+/// Sorted inner byte offsets where a Southeast Asian stretch may break across lines, using the
+/// ICU4X LSTM line segmenter exclusively when `script.needs_dictionary_breaks()` is enabled.
+#[cfg(feature = "sea-line-break")]
+fn sea_line_breaks(script: ShapedScript, enabled: SeaLineBreak, text: &str) -> Vec<usize> {
+    if !script.needs_dictionary_breaks() || !enabled.allows(script) {
+        return Vec::new();
+    }
+    let segmenter =
+        icu_segmenter::LineSegmenter::new_lstm(icu_segmenter::options::LineBreakOptions::default());
+    segmenter
+        .segment_str(text)
+        .filter(|&offset| offset > 0 && offset < text.len())
+        .collect()
+}
+
+/// Stub returning no dictionary breaks when built without the `sea-line-break` feature.
+#[cfg(not(feature = "sea-line-break"))]
+const fn sea_line_breaks(_script: ShapedScript, _enabled: SeaLineBreak, _text: &str) -> Vec<usize> {
+    Vec::new()
 }
 
 /// Extends the trailing stretch to include `index` when it immediately precedes `index`.
@@ -2150,7 +2186,13 @@ impl<'a> Shaper<'a> {
             language: None,
         };
         match self.fonts.shape(font, &request) {
-            Ok(glyphs) => self.push_shaped(face, (&text, &glyphs), math, (out, format_characters)),
+            Ok(glyphs) => self.push_shaped(
+                face,
+                stretch.script,
+                (&text, &glyphs),
+                math,
+                (out, format_characters),
+            ),
             Err(cause) => {
                 self.notes.get_mut().unshaped.insert((font, cause));
                 for &ch in letters {
@@ -2198,11 +2240,13 @@ impl<'a> Shaper<'a> {
     fn push_shaped(
         &mut self,
         face: FaceIndex,
+        script: ShapedScript,
         (text, glyphs): (&str, &[ShapedGlyph]),
         math: bool,
         (out, format_characters): (&mut Vec<Glyph>, &mut FormatCharacters),
     ) {
         let settings = self.settings;
+        let breaks = sea_line_breaks(script, settings.sea_line_break, text);
         let mut at = 0;
         while let Some(first) = glyphs.get(at) {
             let rest = glyphs.get(at..).unwrap_or_default();
@@ -2216,6 +2260,7 @@ impl<'a> Shaper<'a> {
                 .unwrap_or_default()
                 .chars()
                 .collect();
+            let has_break = breaks.binary_search(&first.cluster).is_ok();
             let mut whole = false;
             for (index, shaped) in rest.iter().take(len).enumerate() {
                 let ch = group.get(index).or(group.last()).copied();
@@ -2231,21 +2276,37 @@ impl<'a> Shaper<'a> {
                     None
                 };
                 whole = len == 1 && written.is_some();
-                out.extend(self.shaped_glyph(face, written.unwrap_or(ch), shaped));
+                if let Some(mut glyph) = self.shaped_glyph(face, written.unwrap_or(ch), shaped) {
+                    glyph.shaped_break = cluster_break_role(index, has_break);
+                    out.push(glyph);
+                }
             }
             let parts = if whole { group.len() } else { len };
-            for &ch in group.iter().skip(parts) {
-                format_characters.note(Some(ch), out.len());
-                if settings.leaves_out(ch, math) {
-                    continue;
-                }
-                if let Some(mut part) = self.glyph(face, ch) {
-                    part.part = true;
-                    part.advance = Length::ZERO;
-                    out.push(part);
-                }
-            }
+            self.push_shaped_parts(face, &group, parts, math, (out, format_characters));
             at += len.max(1);
+        }
+    }
+
+    /// Emits zero-advance ligature continuation parts for trailing characters of a shaped cluster.
+    fn push_shaped_parts(
+        &mut self,
+        face: FaceIndex,
+        group: &[char],
+        parts: usize,
+        math: bool,
+        (out, format_characters): (&mut Vec<Glyph>, &mut FormatCharacters),
+    ) {
+        for &ch in group.iter().skip(parts) {
+            format_characters.note(Some(ch), out.len());
+            if self.settings.leaves_out(ch, math) {
+                continue;
+            }
+            if let Some(mut part) = self.glyph(face, ch) {
+                part.part = true;
+                part.advance = Length::ZERO;
+                part.shaped_break = ShapedBreak::Continuation;
+                out.push(part);
+            }
         }
     }
 
@@ -2286,6 +2347,7 @@ impl<'a> Shaper<'a> {
             trailing_italic: face::TrailingItalic::Pending,
             run_border: None,
             fit_text: None,
+            shaped_break: ShapedBreak::None,
         };
         let glyph_units = self.fonts.advance(f.font, shaped.glyph).unwrap_or(0);
         let advance =
@@ -3167,6 +3229,7 @@ impl<'a> Shaper<'a> {
             trailing_italic: face::TrailingItalic::Pending,
             run_border: None,
             fit_text: None,
+            shaped_break: ShapedBreak::None,
         })
     }
 

@@ -34,8 +34,8 @@ use super::TwipsRest;
 use shift::{
     AutoSpaceSpread, CenteredEnd, CountedShares, EndMarkShare, GapSpreadMode, MarkShrink,
     MarkSides, Shift, centered_end_mode15, compressed_marks_and_auto_space, distribute_gap_spread,
-    east_asian_gap_spread, end_mark_blank, end_mark_share, has_centered_end_mark,
-    inner_shrink_capacity, widen_end_mark_room,
+    east_asian_gap_spread, end_mark_blank, end_mark_share, has_centered_end_mark, has_thai_glyph,
+    inner_shrink_capacity, thai_distribute_gap_spread, widen_end_mark_room,
 };
 
 /// Where a line goes across the column: its start and width from the column edge, whether it is
@@ -534,6 +534,9 @@ impl Layout<'_> {
                 ..EastAsianSteps::default()
             };
         }
+        if let Some(steps) = Self::thai_distribute_steps(line, props, shift.spread) {
+            return steps;
+        }
         let has_balanced_shrink = line.placed.iter().any(|p| {
             matches!(
                 p.piece,
@@ -563,6 +566,30 @@ impl Layout<'_> {
             };
         }
         EastAsianSteps::default()
+    }
+
+    /// Computes cluster-gap distribution steps for `w:jc="thaiDistribute"` when `line` contains
+    /// Thai text and has positive free room (`spread > 0`).
+    fn thai_distribute_steps(
+        line: &Line,
+        props: &ParaProps,
+        spread: Length,
+    ) -> Option<EastAsianSteps> {
+        if props.alignment != Some(Alignment::ThaiDistribute)
+            || spread <= Length::ZERO
+            || !has_thai_glyph(line)
+        {
+            return None;
+        }
+        let (width, space_spread) = thai_distribute_gap_spread(line, spread);
+        Some(EastAsianSteps {
+            gap_extra: shift::GapExtra {
+                width,
+                mode: GapSpreadMode::ThaiDistribute,
+            },
+            space_spread,
+            ..EastAsianSteps::default()
+        })
     }
 
     /// The pre-mode-15 Phase-1 expansion cap of stretched spaces on `line`: each stretched space
@@ -1034,12 +1061,15 @@ impl Layout<'_> {
 
     /// `line` with the spaces at its end that count as its written text in a paragraph of the
     /// properties `props` and East Asian script `run_script`: all trailing spaces on a hard-ended
-    /// line under non-Korean East Asian `w:wordWrap w:val="0"`, and opposite-direction trailing
-    /// spaces that the target keeps at their runs' level ([`decisions::kept_end_spaces`]). The
-    /// line measures, aligns and justifies kept spaces with its other written pieces.
+    /// line under non-Korean East Asian `w:wordWrap w:val="0"`, opposite-direction trailing
+    /// spaces that the target keeps at their runs' level ([`decisions::kept_end_spaces`]), and
+    /// below `RTL_WRAP_SPACE_DROP_MODE` wrapped trailing spaces between right-to-left letters
+    /// in runs without `w:rtl` beside left-to-right text. The line measures, aligns and
+    /// justifies kept spaces with its other written pieces.
     pub(super) fn written_end_spaces<'l>(
         &self,
         line: &'l Line,
+        next: Option<&Line>,
         props: &ParaProps,
         run_script: Option<crate::props::EastAsianScript>,
     ) -> Cow<'l, Line> {
@@ -1066,12 +1096,27 @@ impl Layout<'_> {
             },
             super::bidi::end_space_runs(line, !bidi),
         );
-        match word_wrap_kept.max(bidi_kept) {
-            0 => Cow::Borrowed(line),
-            kept => Cow::Owned(Line {
+        let wraps_into_rtl_letter = decisions::end_space_fit(&self.context.quirks, bidi)
+            == crate::lines::EndSpaceFit::WithRightToLeftSpaces
+            && self.settings.mode_rules.keeps_wrapped_rtl_letter_spaces()
+            && line.wrapped.is_some()
+            && super::bidi::holds_rtl_letter(line)
+            && next.is_some_and(super::bidi::starts_with_rtl_letter);
+        let wrapped_rtl_kept = if wraps_into_rtl_letter {
+            let units = decisions::mixed_run_units(&self.context.quirks);
+            super::bidi::wrapped_rtl_letter_end_spaces(line, units)
+        } else {
+            0
+        };
+        let kept = word_wrap_kept.max(bidi_kept).max(wrapped_rtl_kept);
+        if kept == 0 && !wraps_into_rtl_letter {
+            Cow::Borrowed(line)
+        } else {
+            Cow::Owned(Line {
                 written_end_spaces: kept,
+                wraps_into_rtl_letter,
                 ..line.clone()
-            }),
+            })
         }
     }
 

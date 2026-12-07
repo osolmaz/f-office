@@ -13,6 +13,7 @@ use pdf_writer::{Chunk, Content, Filter, Finish, Name, Rect, Ref, Str};
 
 use crate::fonts::UsedFonts;
 use crate::images::EmittedImages;
+use crate::navigation::{PdfLink, emit_page_links};
 use crate::stream::{StreamPdf, deflate};
 use crate::{
     Anchor, Error, FillAnchor, SideStart, Warning, Warnings, clip_commands, decimal, points,
@@ -119,12 +120,17 @@ impl PageBounds {
     }
 }
 
-/// Streams one [`Page`] straight to `state.pdf` and returns its allocated PDF page `Ref`.
+/// Streams one [`Page`] straight to `state.pdf` using its pre-allocated `leaf_ref`, emitting
+/// any link annotations targeting the page.
 pub(crate) fn write_page<W: Write>(
     page: &Page,
+    leaf_ref: Ref,
     pages_ref: Ref,
+    page_links: &[&PdfLink],
+    page_refs: &[Ref],
+    page_heights: &[Length],
     state: &mut DocState<'_, '_, W>,
-) -> Result<Ref, Error> {
+) -> Result<(), Error> {
     let width = points(page.width());
     let height = points(page.height());
     if !(width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite()) {
@@ -160,8 +166,16 @@ pub(crate) fn write_page<W: Write>(
     stream_chunk.stream(content_ref, &page_stream_bytes);
     state.pdf.emit(content_ref, &stream_chunk)?;
 
+    // Emit clickable link annotations for this page (if any).
+    let annot_refs = emit_page_links(
+        page_links,
+        page.height(),
+        page_refs,
+        page_heights,
+        &mut state.pdf,
+    )?;
+
     // Emit the Page dictionary immediately.
-    let leaf_ref = state.pdf.alloc();
     let mut dict_chunk = Chunk::new();
     let mut entry = dict_chunk.page(leaf_ref);
     entry
@@ -169,9 +183,12 @@ pub(crate) fn write_page<W: Write>(
         .media_box(Rect::new(0.0, 0.0, width, height))
         .contents(content_ref);
     entry.resources().x_objects().pair(Name(b"Fm0"), form_ref);
+    if !annot_refs.is_empty() {
+        entry.annotations(annot_refs);
+    }
     entry.finish();
     state.pdf.emit(leaf_ref, &dict_chunk)?;
-    Ok(leaf_ref)
+    Ok(())
 }
 
 fn write_resources(mut res: pdf_writer::writers::Resources<'_>, table: &PageResources) {
