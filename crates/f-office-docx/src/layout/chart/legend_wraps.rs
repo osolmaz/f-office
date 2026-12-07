@@ -79,7 +79,7 @@ impl Layout<'_> {
         let keys = entry_keys((&counts, &widest), (side, lines), place, edges)?;
         let default_down = lines.value_baseline()?;
         let has_entry_styles = !chart.legend_text.entries.is_empty();
-        let mut items = Vec::new();
+        let mut items = self.legend_box_items(chart, edges);
         for ((entry, name), (left, middle)) in entries.into_iter().zip(names).zip(keys) {
             self.push_legend_key(
                 chart,
@@ -102,7 +102,7 @@ impl Layout<'_> {
             );
             let mut baseline = middle + down;
             for line in name {
-                items.push(line.item(left + lead, baseline, color)?);
+                line.push_items(left + lead, baseline, color, &mut items)?;
                 baseline += lines.single_line;
             }
         }

@@ -491,6 +491,9 @@ pub struct SectionPart {
     /// What it sets for its footnotes and endnotes (`w:footnotePr`, `w:endnotePr`), which
     /// stands over the settings.
     pub notes: ByNoteKind<NoteProps>,
+    /// Whether this section suppresses endnote placement (`w:noEndnote`), deferring its endnotes
+    /// to a later section when endnotes are placed at the end of sections.
+    pub no_endnote: bool,
 }
 
 /// The borders around the pages of a section (`w:pgBorders`).
@@ -683,6 +686,7 @@ pub(super) fn read_section_part(reader: &mut PartReader, node: NodeId, end: usiz
             .child(node, W, "pgBorders")
             .and_then(|b| read_page_borders(reader, b)),
         notes: ByNoteKind::read(reader, node),
+        no_endnote: flag(doc, node, "noEndnote"),
     }
 }
 

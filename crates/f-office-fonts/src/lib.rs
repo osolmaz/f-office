@@ -13,6 +13,7 @@
 #![deny(clippy::float_arithmetic)]
 
 mod bilevel;
+mod color;
 pub mod environment;
 mod face;
 mod family_name;
@@ -42,6 +43,11 @@ pub use compatifont::Description;
 pub use f_office_truetype::plain_device_width;
 use skrifa::font::{Font, Format};
 
+pub use crate::color::{
+    ColorBitmap, ColorGlyph, ColorGradientStop, ColorLayer, ColorPaint, ColorRgba, ColorSource,
+    ColorTransform, ColorVectorLayer, FIXED_ONE, MAX_COLOR_BITMAP_BYTES, MAX_COLOR_DEPTH,
+    MAX_COLOR_LAYERS, MAX_COLOR_PATHS, MAX_COLOR_STOPS,
+};
 use crate::face::{Face, FaceDescription};
 pub use crate::face::{FaceClassification, FaceInfo, version_number};
 pub use crate::family_name::FamilyName;

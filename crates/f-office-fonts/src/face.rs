@@ -125,16 +125,17 @@ pub(crate) struct FaceDescription {
     metrics: FontMetrics,
     style_group: FamilyName,
     style_group_names: Vec<String>,
+    has_color: bool,
 }
 
 impl FaceDescription {
     /// Reads the description of the face of `font`, or fails when it lacks a table that the
     /// database needs ([`FontMetrics::read`] and `hmtx`).
     pub(crate) fn read(font: &Font) -> Result<Self, FontError> {
-        let metrics = FontMetrics::read(font.tables())?;
-        font.tables()
-            .hmtx()
-            .map_err(|_| FontError::BadTable("hmtx"))?;
+        let tables = font.tables();
+        let metrics = FontMetrics::read(tables)?;
+        tables.hmtx().map_err(|_| FontError::BadTable("hmtx"))?;
+        let has_color = tables.colr().is_ok() || tables.cbdt().is_ok() || tables.sbix().is_ok();
         let info = FaceInfo::read(font);
         let names = font.names();
         let style_group = preferred_name(&names, &[NameId::FAMILY_NAME]);
@@ -143,7 +144,17 @@ impl FaceDescription {
             metrics,
             style_group: FamilyName::new(style_group.unwrap_or_default()),
             style_group_names: all_names(&names, &[NameId::FAMILY_NAME]),
+            has_color,
         })
+    }
+
+    /// Records whether the face carries OpenType color tables (`COLR`, `CBDT`, or `sbix`),
+    /// used when a folder scan inspects only the table directory without loading color table
+    /// payloads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_color(mut self, has_color: bool) -> Self {
+        self.has_color = has_color;
+        self
     }
 }
 
@@ -164,6 +175,8 @@ pub(crate) struct Face {
     pub(crate) index: u32,
     /// Where the face came from.
     pub(crate) origin: FaceOrigin,
+    /// Whether the face contains OpenType color tables (`COLR`, `CBDT`, or `sbix`).
+    pub(crate) has_color: bool,
     /// The scaler of the face, made from its file's font at the first read, or `None` when the
     /// file did not load. A read of a glyph then reaches the font in one step, not through the
     /// file.
@@ -206,6 +219,7 @@ impl Face {
             metrics,
             style_group,
             style_group_names,
+            has_color,
         } = description;
         Self {
             info,
@@ -215,6 +229,7 @@ impl Face {
             source,
             index,
             origin,
+            has_color,
             scaler: OnceLock::new(),
             ligatures: OnceLock::new(),
             kern_lookups: OnceLock::new(),

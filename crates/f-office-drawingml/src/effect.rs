@@ -104,6 +104,44 @@ impl OuterShadow {
     }
 }
 
+/// An inner shadow of a shape or picture (`a:innerShdw`, ECMA-376 Part 1, 20.1.8.40) that a
+/// layout can draw: casts the shape's exterior moved inward by its distance in its direction,
+/// blurred by its radius, clipped to the shape's interior, and painted in its color.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InnerShadow {
+    /// The radius of its blur (`blurRad`), 0 for a sharp inner shadow.
+    pub blur: Length,
+    /// How far the shadow shifts inward (`dist`).
+    pub distance: Length,
+    /// The direction of the shadow, in 60,000ths of a degree clockwise from the right (`dir`).
+    pub direction: i64,
+    /// Its color, with its alpha.
+    color: DrawColor,
+}
+
+impl InnerShadow {
+    /// Resolves the inner shadow's inward offset and its color and opacity in `theme`'s colors,
+    /// or `None` when `theme` does not give its color.
+    #[must_use]
+    pub fn resolve(&self, theme: &ShapeTheme) -> Option<(ShadowOffset, ShadowColor)> {
+        let (rgb, opacity) = self.color.resolve(&theme.colors)?;
+        Some((
+            ShadowOffset::of(self.distance, self.direction),
+            ShadowColor { rgb, opacity },
+        ))
+    }
+
+    /// Returns this inner shadow with its offset direction rotated clockwise by `rotation` (in
+    /// 60,000ths of a degree) so it turns with its shape.
+    pub(crate) fn rotated_by(mut self, rotation: i64) -> Self {
+        if rotation != 0 {
+            self.direction = (self.direction + rotation).rem_euclid(FULL_TURN);
+        }
+        self
+    }
+}
+
 /// A glow around a shape or picture (`a:glow`, ECMA-376 Part 1, 20.1.8.32) that a layout can
 /// draw: its positive radius and its color with alpha.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,62 +328,43 @@ fn reflection_of(
     }))
 }
 
-/// The drawable outer shadow, glow (`a:glow`), and reflection (`a:reflection`) of a shape's
-/// properties `props`, warning in `warnings` of every other unsupported effect or 3-D look.
-pub(crate) fn shape_effects_of(
-    doc: &Document,
-    props: NodeId,
-    warnings: &mut Warnings<Warning>,
-) -> (Option<OuterShadow>, Option<Glow>, Option<Reflection>) {
-    let list = doc.child(props, A, "effectLst");
-    let shadow = list
-        .and_then(|list| doc.child(list, A, "outerShdw"))
-        .and_then(|node| outer_shadow(doc, node, warnings).map(|shadow| (node, shadow)));
-    let glow = list
-        .and_then(|list| doc.child(list, A, "glow"))
-        .and_then(|node| glow_of(doc, node, warnings).map(|glow| (node, glow)));
-    let reflection = list
-        .and_then(|list| doc.child(list, A, "reflection"))
-        .and_then(|node| reflection_of(doc, node, warnings).map(|refl| (node, refl)));
-    let mut drawn = Vec::new();
-    if let Some((node, _)) = &shadow {
-        drawn.push(*node);
-    }
-    if let Some((node, _)) = &glow {
-        drawn.push(*node);
-    }
-    if let Some((node, _)) = &reflection {
-        drawn.push(*node);
-    }
-    for feature in features(doc, props, &drawn, warnings) {
-        warnings.push(Warning::FeatureNotSupported { feature });
-    }
-    (
-        shadow.map(|(_, shadow)| shadow),
-        glow.and_then(|(_, glow)| glow.into_option()),
-        reflection.and_then(|(_, refl)| refl.into_option()),
-    )
+/// The drawable effects read from a shape's properties (`spPr`).
+#[derive(Default)]
+pub(crate) struct ShapeEffects {
+    pub(crate) outer_shadow: Option<OuterShadow>,
+    pub(crate) inner_shadow: Option<InnerShadow>,
+    pub(crate) glow: Option<Glow>,
+    pub(crate) reflection: Option<Reflection>,
 }
 
-/// The drawable outer shadow, soft-edge radius (`a:softEdge`), glow (`a:glow`), and reflection
-/// (`a:reflection`) of a picture's properties `props` (`pic:spPr`), warning in `warnings` of every
-/// other unsupported effect or 3-D look. A soft edge or glow with `rad="0"`, or a reflection with
-/// zero opacity, clears the warning and returns `None`.
-pub(crate) fn picture_effects_of(
+/// The drawable effects read from a picture's properties (`pic:spPr`).
+#[derive(Default)]
+pub(crate) struct PictureEffects {
+    pub(crate) outer_shadow: Option<OuterShadow>,
+    pub(crate) inner_shadow: Option<InnerShadow>,
+    pub(crate) soft_edge: Option<Length>,
+    pub(crate) glow: Option<Glow>,
+    pub(crate) reflection: Option<Reflection>,
+}
+
+/// Reads the drawable effects of `props`, optionally including `a:softEdge` (for pictures),
+/// and warns in `warnings` of every other unsupported effect or 3-D look.
+fn read_effects(
     doc: &Document,
     props: NodeId,
+    with_soft_edge: bool,
     warnings: &mut Warnings<Warning>,
-) -> (
-    Option<OuterShadow>,
-    Option<Length>,
-    Option<Glow>,
-    Option<Reflection>,
-) {
+) -> PictureEffects {
     let list = doc.child(props, A, "effectLst");
     let shadow = list
         .and_then(|list| doc.child(list, A, "outerShdw"))
         .and_then(|node| outer_shadow(doc, node, warnings).map(|shadow| (node, shadow)));
-    let soft_edge = list
+    let inner = list
+        .and_then(|list| doc.child(list, A, "innerShdw"))
+        .and_then(|node| inner_shadow(doc, node, warnings).map(|shadow| (node, shadow)));
+    let soft_edge = with_soft_edge
+        .then_some(list)
+        .flatten()
         .and_then(|list| doc.child(list, A, "softEdge"))
         .and_then(|node| {
             let rad = emus_of(doc, node, "rad", warnings).unwrap_or(Length::ZERO);
@@ -357,29 +376,56 @@ pub(crate) fn picture_effects_of(
     let reflection = list
         .and_then(|list| doc.child(list, A, "reflection"))
         .and_then(|node| reflection_of(doc, node, warnings).map(|refl| (node, refl)));
-    let mut drawn = Vec::new();
-    if let Some((node, _)) = &shadow {
-        drawn.push(*node);
-    }
-    if let Some((node, _)) = &soft_edge {
-        drawn.push(*node);
-    }
-    if let Some((node, _)) = &glow {
-        drawn.push(*node);
-    }
-    if let Some((node, _)) = &reflection {
-        drawn.push(*node);
-    }
+    let drawn: Vec<NodeId> = [
+        shadow.as_ref().map(|(n, _)| *n),
+        inner.as_ref().map(|(n, _)| *n),
+        soft_edge.as_ref().map(|(n, _)| *n),
+        glow.as_ref().map(|(n, _)| *n),
+        reflection.as_ref().map(|(n, _)| *n),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     for feature in features(doc, props, &drawn, warnings) {
         warnings.push(Warning::FeatureNotSupported { feature });
     }
-    let radius = soft_edge.and_then(|(_, rad)| (rad > Length::ZERO).then_some(rad));
-    (
-        shadow.map(|(_, shadow)| shadow),
-        radius,
-        glow.and_then(|(_, glow)| glow.into_option()),
-        reflection.and_then(|(_, refl)| refl.into_option()),
-    )
+    PictureEffects {
+        outer_shadow: shadow.map(|(_, shadow)| shadow),
+        inner_shadow: inner.map(|(_, shadow)| shadow),
+        soft_edge: soft_edge.and_then(|(_, rad)| (rad > Length::ZERO).then_some(rad)),
+        glow: glow.and_then(|(_, glow)| glow.into_option()),
+        reflection: reflection.and_then(|(_, refl)| refl.into_option()),
+    }
+}
+
+/// The drawable outer shadow, inner shadow (`a:innerShdw`), glow (`a:glow`), and reflection
+/// (`a:reflection`) of a shape's properties `props`, warning in `warnings` of every other
+/// unsupported effect or 3-D look.
+pub(crate) fn shape_effects_of(
+    doc: &Document,
+    props: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> ShapeEffects {
+    let effects = read_effects(doc, props, false, warnings);
+    ShapeEffects {
+        outer_shadow: effects.outer_shadow,
+        inner_shadow: effects.inner_shadow,
+        glow: effects.glow,
+        reflection: effects.reflection,
+    }
+}
+
+/// The drawable outer shadow, inner shadow (`a:innerShdw`), soft-edge radius (`a:softEdge`),
+/// glow (`a:glow`), and reflection (`a:reflection`) of a picture's properties `props`
+/// (`pic:spPr`), warning in `warnings` of every other unsupported effect or 3-D look. A soft
+/// edge or glow with `rad="0"`, or a reflection with zero opacity, clears the warning and
+/// returns `None`.
+pub(crate) fn picture_effects_of(
+    doc: &Document,
+    props: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> PictureEffects {
+    read_effects(doc, props, true, warnings)
 }
 
 /// An outer shadow defined in a theme's effect style (`a:effectStyle/a:effectLst/a:outerShdw`),
@@ -445,6 +491,27 @@ fn outer_shadow_geometry(
         .attribute(node, None, "rotWithShape")
         .is_none_or(crate::boolean);
     Some((blur, distance, direction, turns_with_shape))
+}
+
+/// The inner shadow of `node` (`a:innerShdw`), or `None` when a layout cannot draw it: when
+/// its blur, distance, or direction is negative, or it gives no color.
+fn inner_shadow(
+    doc: &Document,
+    node: NodeId,
+    warnings: &mut Warnings<Warning>,
+) -> Option<InnerShadow> {
+    let direction = integer_of(doc, node, "dir", warnings).unwrap_or(0);
+    let blur = emus_of(doc, node, "blurRad", warnings).unwrap_or(Length::ZERO);
+    let distance = emus_of(doc, node, "dist", warnings).unwrap_or(Length::ZERO);
+    if direction < 0 || blur < Length::ZERO || distance < Length::ZERO {
+        return None;
+    }
+    Some(InnerShadow {
+        blur,
+        distance,
+        direction,
+        color: DrawColor::read(doc, node, warnings)?,
+    })
 }
 
 /// The outer shadow of `node` (`a:outerShdw`), or `None` when a layout cannot draw it: when it

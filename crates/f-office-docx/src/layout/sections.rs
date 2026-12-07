@@ -52,23 +52,38 @@ impl Layout<'_> {
             let end = end.clamp(begin, blocks.len());
             let part = blocks.get(begin..end).unwrap_or_default();
             // Columns before a continuous section break on the same page share their text evenly;
-            // in compatibility mode 15+, a multi-column final section also balances before endnotes.
+            // in compatibility mode 15+, a multi-column section flushing endnotes also balances
+            // before its endnotes.
             let continuous = self.continues_on_same_page(index + 1);
             let final_section = index + 1 == self.sections.count();
+            let flushes_endnotes = self.flushes_section_endnotes(index, final_section);
+            let (body_part, trailing_empty_end, suppress_break) =
+                Self::section_end_split(part, flushes_endnotes, final_section, continuous);
             self.section_end_paragraph = match part.last() {
                 Some(Block::Paragraph(paragraph)) if !final_section => {
                     Some((paragraph.id, continuous))
                 }
                 _ => None,
             };
-            if let Some(kind) = self.section_balance_kind(final_section, continuous) {
-                self.balanced_blocks(part, kind);
+            self.suppress_trailing_page_break = suppress_break;
+            if let Some(kind) = self.section_balance_kind(flushes_endnotes, continuous) {
+                self.balanced_blocks(body_part, kind);
+                self.finish_section_tail(
+                    part,
+                    body_part.len(),
+                    trailing_empty_end,
+                    (flushes_endnotes, final_section, continuous, false),
+                );
             } else {
-                self.blocks(part);
+                self.blocks(body_part);
                 self.section_top = super::columns::SectionTop::Placed;
-                if continuous && matches!(blocks.get(end), Some(Block::Paragraph(_))) {
-                    self.hidden_section_end(part);
-                }
+                let next_is_para = matches!(blocks.get(end), Some(Block::Paragraph(_)));
+                self.finish_section_tail(
+                    part,
+                    body_part.len(),
+                    trailing_empty_end,
+                    (flushes_endnotes, final_section, continuous, next_is_para),
+                );
             }
             begin = end;
         }

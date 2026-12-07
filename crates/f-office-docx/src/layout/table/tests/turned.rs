@@ -411,3 +411,237 @@ fn gives_an_upright_picture_of_a_turned_cell_its_height_along_the_line() {
         "{in_frame_across} {upright_across}"
     );
 }
+
+#[test]
+fn includes_cell_end_after_spacing_in_turned_cell_alignment() {
+    let point = Length::UNITS_PER_POINT;
+    let styles = r#"
+        <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+        <w:style w:type="paragraph" w:styleId="Ctx">
+            <w:name w:val="Ctx"/>
+            <w:basedOn w:val="Normal"/>
+            <w:pPr><w:spacing w:after="240" w:line="240" w:lineRule="auto"/><w:contextualSpacing/></w:pPr>
+        </w:style>
+    "#;
+    let tbl_props = r#"<w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar>"#;
+    let make_body = |direction: &str, align: &str, para: &str, next_para: &str| {
+        let c1 = format!(
+            r#"<w:tcPr><w:textDirection w:val="{direction}"/><w:vAlign w:val="{align}"/></w:tcPr>{para}"#
+        );
+        table(
+            tbl_props,
+            &[1500, 1500],
+            &[(
+                r#"<w:trHeight w:val="1200" w:hRule="exact"/>"#,
+                &[&c1, next_para],
+            )],
+        )
+    };
+    let on = crate::profile::Profile::of(crate::Target::default()).unwrap();
+    let target = (on.device(), on.quirks());
+    let run_x = |body: &str, mode: u32| {
+        let list = pass_with(
+            body,
+            (styles, Some(mode)),
+            None,
+            Numbering::default(),
+            target,
+        )
+        .list;
+        find(&list, 'a').1
+    };
+    let plain = r#"<w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#;
+    let after12 = r#"<w:p><w:pPr><w:spacing w:after="240"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#;
+    let auto = r#"<w:p><w:pPr><w:spacing w:after="0" w:afterAutospacing="1"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#;
+    let ctx = r#"<w:p><w:pPr><w:pStyle w:val="Ctx"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#;
+    let ctx_next = r#"<w:p><w:pPr><w:pStyle w:val="Ctx"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p>"#;
+    let plain_next = "<w:p><w:r><w:t>b</w:t></w:r></w:p>";
+
+    for mode in [12, 15] {
+        for (direction, sign) in [("btLr", -1_i64), ("tbRl", 1_i64)] {
+            for (align, shift_pts) in [("top", 0_i64), ("center", 6_i64), ("bottom", 12_i64)] {
+                let x0 = run_x(&make_body(direction, align, plain, plain_next), mode);
+                let xa = run_x(&make_body(direction, align, after12, plain_next), mode);
+                let expected = sign * shift_pts * point;
+                assert!(
+                    ((xa - x0) - expected).abs() <= DOT,
+                    "mode={mode} {direction} {align}: xa-x0={} expected={expected}",
+                    xa - x0
+                );
+                // Automatic space after is dropped at turned cell end under HTML auto spacing.
+                let x_auto = run_x(&make_body(direction, align, auto, plain_next), mode);
+                assert_eq!(x_auto, x0, "mode={mode} {direction} {align} auto");
+                // Contextual spacing drops space after when the next cell shares the same style.
+                let x_ctx = run_x(&make_body(direction, align, ctx, ctx_next), mode);
+                assert_eq!(x_ctx, x0, "mode={mode} {direction} {align} ctx");
+            }
+        }
+    }
+}
+
+#[test]
+fn drops_far_side_margin_beyond_half_border_in_pre_mode_15_turned_cells() {
+    let point = Length::UNITS_PER_POINT;
+    let on = crate::profile::Profile::of(crate::Target::default()).unwrap();
+    let target = (on.device(), on.quirks());
+
+    let make_body = |direction: &str,
+                     align: &str,
+                     left: i64,
+                     right: i64,
+                     border_sz: u32,
+                     spacing: Option<u32>| {
+        let bdr = if border_sz == 0 {
+            r#"<w:tblBorders><w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders>"#.to_string()
+        } else {
+            format!(
+                r#"<w:tblBorders><w:top w:val="single" w:sz="{border_sz}"/><w:left w:val="single" w:sz="{border_sz}"/><w:bottom w:val="single" w:sz="{border_sz}"/><w:right w:val="single" w:sz="{border_sz}"/><w:insideH w:val="single" w:sz="{border_sz}"/><w:insideV w:val="single" w:sz="{border_sz}"/></w:tblBorders>"#
+            )
+        };
+        let sp =
+            spacing.map_or_default(|w| format!(r#"<w:tblCellSpacing w:w="{w}" w:type="dxa"/>"#));
+        let props = format!(
+            r#"{sp}{bdr}<w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar>"#
+        );
+        let cell = format!(
+            r#"<w:tcPr><w:tcMar><w:left w:w="{left}" w:type="dxa"/><w:right w:w="{right}" w:type="dxa"/></w:tcMar><w:textDirection w:val="{direction}"/><w:vAlign w:val="{align}"/></w:tcPr><w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#
+        );
+        table(
+            &props,
+            &[1600],
+            &[(r#"<w:trHeight w:val="1200" w:hRule="exact"/>"#, &[&cell])],
+        )
+    };
+    let run_x = |body: &str, mode: Option<u32>| {
+        let list = pass_with(body, (NORMAL, mode), None, Numbering::default(), target).list;
+        find(&list, 'a').1
+    };
+
+    // Thick 6 pt borders (half = 3 pt), L = 10 pt (200 dxa), R = 20 pt (400 dxa):
+    // In modes < 15, btLr gains (20 - 3) = 17 pt on the far side; tbRl gains (10 - 3) = 7 pt.
+    // Note: pre-mode-15 also shifts the whole table left by half the left border (3 pt).
+    let table_shift = -3 * point;
+    let half_pt = point / 2;
+    for mode in [None, Some(12), Some(14)] {
+        for (direction, align, expected_extra_half_pts) in [
+            ("btLr", "top", 0_i64),
+            ("btLr", "center", 17),
+            ("btLr", "bottom", 34),
+            ("tbRl", "top", 0),
+            ("tbRl", "center", -7),
+            ("tbRl", "bottom", -14),
+            ("tbRlV", "top", 0),
+            ("tbRlV", "center", -7),
+            ("tbRlV", "bottom", -14),
+        ] {
+            let body = make_body(direction, align, 200, 400, 48, None);
+            let x15 = run_x(&body, Some(15));
+            let x_old = run_x(&body, mode);
+            let expected = table_shift + expected_extra_half_pts * half_pt;
+            assert!(
+                ((x_old - x15) - expected).abs() <= DOT,
+                "mode={mode:?} {direction} {align}: dx={} expected={expected}",
+                x_old - x15
+            );
+        }
+    }
+
+    // Zero borders: full far-side margin (20 pt for btLr, 10 pt for tbRl).
+    for (direction, align, expected_pts) in
+        [("btLr", "bottom", 20_i64), ("tbRl", "bottom", -10_i64)]
+    {
+        let body = make_body(direction, align, 200, 400, 0, None);
+        let x15 = run_x(&body, Some(15));
+        let x14 = run_x(&body, Some(14));
+        assert!(
+            ((x14 - x15) - expected_pts * point).abs() <= DOT,
+            "no-border {direction} {align}: dx={}",
+            x14 - x15
+        );
+    }
+
+    // Spaced table (tblCellSpacing=120, border=0.5 pt): full far-side margin returned.
+    for (direction, align, expected_pts) in
+        [("btLr", "bottom", 20_i64), ("tbRl", "bottom", -10_i64)]
+    {
+        let body = make_body(direction, align, 200, 400, 4, Some(120));
+        let x15 = run_x(&body, Some(15));
+        let x14 = run_x(&body, Some(14));
+        let expected = -point / 4 + expected_pts * point; // -0.25 pt table shift + full far margin
+        assert!(
+            ((x14 - x15) - expected).abs() <= DOT,
+            "spaced {direction} {align}: dx={} expected={expected}",
+            x14 - x15
+        );
+    }
+}
+
+fn ea_vertical_table(direction: &str) -> String {
+    let start = format!(
+        r#"<w:tcPr><w:vMerge w:val="restart"/><w:textDirection w:val="{direction}"/></w:tcPr>{}"#,
+        p("A\u{65E5}\u{672C}B")
+    );
+    let cont = "<w:tcPr><w:vMerge/></w:tcPr><w:p/>";
+    let rows: &[(&str, &[&str])] = &[
+        (r#"<w:trHeight w:val="360"/>"#, &[&start, &p("Row 1")]),
+        (r#"<w:trHeight w:val="1017"/>"#, &[cont, &p("Row 2")]),
+    ];
+    table("", &[579, 4000], rows) + &p("z")
+}
+
+#[test]
+fn stands_east_asian_glyphs_upright_in_tbrlv_and_rlv_cells() {
+    use crate::layout::table::DOWN;
+    let upright = f_office_paint::Turn {
+        xx: f_office_paint::Turn::SCALE,
+        yx: 0,
+        xy: 0,
+        yy: f_office_paint::Turn::SCALE,
+    };
+    let tbrlv = lay_out(&ea_vertical_table("tbRlV"), NORMAL, None);
+    let tbrl = lay_out(&ea_vertical_table("tbRl"), NORMAL, None);
+    assert_eq!(tbrlv, lay_out(&ea_vertical_table("rlV"), NORMAL, None));
+    assert_eq!(
+        (
+            run_of(&tbrlv, '\u{65E5}').turn,
+            run_of(&tbrlv, 'A').turn,
+            run_of(&tbrlv, 'B').turn,
+            find(&tbrlv, 'A'),
+            find(&tbrlv, 'B'),
+        ),
+        (
+            Some(upright),
+            Some(DOWN),
+            Some(DOWN),
+            find(&tbrl, 'A'),
+            find(&tbrl, 'B'),
+        )
+    );
+    let ((_, x1, y1), (_, x2, y2), (_, pen_x, pen_y)) = (
+        find(&tbrlv, '\u{65E5}'),
+        find(&tbrlv, '\u{672C}'),
+        find(&tbrl, '\u{65E5}'),
+    );
+    assert!(x1 == x2 && y2 > y1 && x1 < pen_x && y1 > pen_y);
+}
+
+#[test]
+fn turns_rl_cells_as_tbrl_without_expanding_row_height() {
+    use crate::layout::table::DOWN;
+    let tbrl = lay_out(&ea_vertical_table("tbRl"), NORMAL, None);
+    let tbrlv = lay_out(&ea_vertical_table("tbRlV"), NORMAL, None);
+    assert_eq!(tbrl, lay_out(&ea_vertical_table("rl"), NORMAL, None));
+    assert_eq!(run_of(&tbrl, '\u{65E5}').turn, Some(DOWN));
+    let plain = table(
+        "",
+        &[579, 4000],
+        &[
+            (r#"<w:trHeight w:val="360"/>"#, &[&p(""), &p("Row 1")]),
+            (r#"<w:trHeight w:val="1017"/>"#, &[&p(""), &p("Row 2")]),
+        ],
+    ) + &p("z");
+    assert_eq!(
+        find(&tbrlv, 'z').2,
+        find(&lay_out(&plain, NORMAL, None), 'z').2
+    );
+}

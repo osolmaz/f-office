@@ -4,6 +4,7 @@
 
 use f_office_drawingml::color::{DrawColor, on_white};
 use f_office_drawingml::gradient::LinearGradient;
+use f_office_drawingml::shape::ShapeLook;
 use f_office_drawingml::theme::ShapeTheme;
 use f_office_paint::{
     FillRule, Group, GroupClip, Item, PathCommand, PathItem, Point, Rect, Rgb, stroke,
@@ -22,13 +23,13 @@ use crate::chart::{
 };
 use crate::grid::{Device, Rounding};
 use crate::params::{
-    CHART_AXIS_HEADROOM, CHART_AXIS_LABEL_ROOM, CHART_AXIS_STEP_LIMIT, CHART_AXIS_STEPS,
-    CHART_AXIS_UNITS, CHART_BOTTOM, CHART_BOTTOM_PER_SIZE, CHART_DATA_TABLE_BOTTOM,
-    CHART_DATA_TABLE_LEFT, CHART_DATA_TABLE_MANUAL_LEFT, CHART_LINES_BAND_ASCENT_PARTS,
-    CHART_LINES_BOTTOM, CHART_LINES_CATEGORY_TOP_PARTS, CHART_LINES_LABEL_GAP_LINE,
-    CHART_LINES_LABEL_START, CHART_LINES_LEGEND_PAD, CHART_LINES_LEGEND_ROOM,
-    CHART_LINES_OUTER_GAP, CHART_LINES_TITLE_LABEL_TOP, CHART_LINES_UNTITLED_LABEL_TOP,
-    CHART_LINES_UNTITLED_TOP, CHART_LINES_VALUE_BASELINE_DESCENTS,
+    CHART_AXIS_HEADROOM, CHART_AXIS_LABEL_ROOM, CHART_AXIS_NONZERO_RATIO, CHART_AXIS_STEP_LIMIT,
+    CHART_AXIS_STEPS, CHART_AXIS_UNITS, CHART_BOTTOM, CHART_BOTTOM_PER_SIZE,
+    CHART_DATA_TABLE_BOTTOM, CHART_DATA_TABLE_LEFT, CHART_DATA_TABLE_MANUAL_LEFT,
+    CHART_LINES_BAND_ASCENT_PARTS, CHART_LINES_BOTTOM, CHART_LINES_CATEGORY_TOP_PARTS,
+    CHART_LINES_LABEL_GAP_LINE, CHART_LINES_LABEL_START, CHART_LINES_LEGEND_PAD,
+    CHART_LINES_LEGEND_ROOM, CHART_LINES_OUTER_GAP, CHART_LINES_TITLE_LABEL_TOP,
+    CHART_LINES_UNTITLED_LABEL_TOP, CHART_LINES_UNTITLED_TOP, CHART_LINES_VALUE_BASELINE_DESCENTS,
     CHART_LINES_VALUE_BASELINE_PARTS, CHART_PATTERN_CELL, CHART_PLOT_RIGHT,
     CHART_STYLE_LINE_STYLES, CHART_STYLE_MARKER_BASE, CHART_STYLE_MARKER_LINES,
     CHART_TITLE_LABEL_TOP, CHART_TITLE_TOP, CHART_TURNED_LABEL_LEFT, CHART_VALUE_LABEL_GAP,
@@ -100,6 +101,31 @@ fn steps_for(need: i128, exponent: i32, unit: Decimal) -> Option<i64> {
         .checked_mul(i128::from(THOUSANDTHS))?
         .checked_mul(ten_power(unit.exponent, low)?)?;
     i64::try_from(numerator.checked_add(denominator - 1)? / denominator).ok()
+}
+
+/// Significant digits retained when aligning chart decimals of widely separated exponents into
+/// `i128` (`18`, matching `i64::MAX.ilog10()`, exceeding IEEE-754 `f64` precision while leaving
+/// ample `i128` headroom for axis bounds, headroom, and length products).
+pub(super) const DECIMAL_SCALE_PRECISION: i32 = i64::MAX.ilog10().cast_signed();
+
+/// Order of magnitude (`floor(log10(|value|))`) of a non-zero [`Decimal`].
+pub(super) fn decimal_top_power(value: Decimal) -> i32 {
+    let digits = i32::try_from(value.digits.unsigned_abs().ilog10()).unwrap_or(0);
+    value.exponent.saturating_add(digits)
+}
+
+/// Scales `value` to `10^low` units, preserving its sign and truncating digits below `10^low`.
+pub(super) fn scale_decimal_to(value: Decimal, low: i32) -> Option<i128> {
+    if value.digits == 0 {
+        return Some(0);
+    }
+    if value.exponent >= low {
+        return i128::from(value.digits).checked_mul(ten_power(value.exponent, low)?);
+    }
+    let Some(divisor) = ten_power(low, value.exponent) else {
+        return Some(0);
+    };
+    Some(i128::from(value.digits) / divisor)
 }
 
 /// 10^(`exponent` − `low`): the factor that brings a decimal of `exponent` to the lower
@@ -191,7 +217,12 @@ impl ValueAxis {
         if chart.secondary_axis.is_some() {
             let clamp_unit = matches!(chart.group.stacking(), Some(BarStacking::PercentStacked));
             let bar_vals = axis_bar_values(chart, stacked_bars)?;
-            return Self::over_with(bar_vals.into_iter(), chart.scale, most, clamp_unit);
+            return Self::over_with(
+                bar_vals.into_iter(),
+                chart.scale,
+                most,
+                (clamp_unit, !stacked_bars),
+            );
         }
         let stacked_lines = is_stacked(chart.group.line_stacking());
         if !stacked_bars && !stacked_lines {
@@ -201,7 +232,7 @@ impl ValueAxis {
             .contains(&Some(BarStacking::PercentStacked));
         let mut combined = axis_bar_values(chart, stacked_bars)?;
         combined.extend(axis_line_values(chart, stacked_lines)?);
-        Self::over_with(combined.into_iter(), chart.scale, most, clamp_unit)
+        Self::over_with(combined.into_iter(), chart.scale, most, (clamp_unit, false))
     }
 
     /// Computes the secondary right value axis over `chart`'s line series.
@@ -215,7 +246,7 @@ impl ValueAxis {
             Some(BarStacking::PercentStacked)
         );
         let vals = axis_line_values(chart, stacked)?;
-        Self::over_with(vals.into_iter(), sec.scale, most, clamp_unit)
+        Self::over_with(vals.into_iter(), sec.scale, most, (clamp_unit, !stacked))
     }
 
     /// The axis of [`Self::with_most`] over `values`, with what the axis sets `set`.
@@ -224,18 +255,19 @@ impl ValueAxis {
         set: SetScale,
         most: i64,
     ) -> Option<Self> {
-        Self::over_with(values, set, most, false)
+        Self::over_with(values, set, most, (false, true))
     }
 
     /// The axis of [`Self::over`], clamping automatic headroom to `[-1, 1]` when `clamp_unit`
-    /// is set (100%-stacked charts).
+    /// is set (100%-stacked charts), and allowing a non-zero automatic inner bound when
+    /// `allow_nonzero` is set (unstacked charts).
     fn over_with(
         values: impl Iterator<Item = Decimal> + Clone,
         set: SetScale,
         most: i64,
-        clamp_unit: bool,
+        (clamp_unit, allow_nonzero): (bool, bool),
     ) -> Option<Self> {
-        let needs = AxisNeeds::of(values, set, (clamp_unit, true))?;
+        let needs = AxisNeeds::of(values, set, (clamp_unit, true, allow_nonzero))?;
         Self::of_needs(&needs, most)
     }
 
@@ -250,7 +282,7 @@ impl ValueAxis {
             Some(BarStacking::Stacked | BarStacking::PercentStacked)
         );
         let vals = axis_bar_values(chart, stacked)?;
-        let needs = AxisNeeds::of(vals.into_iter(), chart.scale, (false, false))?;
+        let needs = AxisNeeds::of(vals.into_iter(), chart.scale, (false, false, false))?;
         Self::of_needs(&needs, most)
     }
 
@@ -477,6 +509,88 @@ fn bar_paint_item(
     }
 }
 
+/// Appends four non-overlapping axis-aligned rectangles stroking `rect`'s perimeter centered on
+/// its edges at `width` in `color`.
+pub(super) fn push_rect_outline(
+    rect: Edges<Length>,
+    color: Rgb,
+    width: Length,
+    items: &mut Vec<Item>,
+) {
+    if width <= Length::ZERO || rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let half = width.div_toward_zero(2);
+    let other_half = width - half;
+    let outer_left = rect.left - half;
+    let outer_width = (rect.right + other_half) - outer_left;
+    items.push(Item::Rect(Rect {
+        x: outer_left,
+        y: rect.top - half,
+        width: outer_width,
+        height: width,
+        color,
+    }));
+    items.push(Item::Rect(Rect {
+        x: outer_left,
+        y: rect.bottom - half,
+        width: outer_width,
+        height: width,
+        color,
+    }));
+    let inner_top = rect.top + other_half;
+    let inner_height = (rect.bottom - half) - inner_top;
+    if inner_height > Length::ZERO {
+        items.push(Item::Rect(Rect {
+            x: outer_left,
+            y: inner_top,
+            width,
+            height: inner_height,
+            color,
+        }));
+        items.push(Item::Rect(Rect {
+            x: rect.right - half,
+            y: inner_top,
+            width,
+            height: inner_height,
+            color,
+        }));
+    }
+}
+
+/// Appends the solid fill of `look` across `rect` when `look` carries a resolvable fill.
+pub(super) fn push_box_fill(
+    look: &ShapeLook,
+    rect: Edges<Length>,
+    theme: &ShapeTheme,
+    items: &mut Vec<Item>,
+) {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    if let Some((rgb, opacity)) = look.fill(theme) {
+        items.push(Item::Rect(Rect {
+            x: rect.left,
+            y: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+            color: on_white(rgb, opacity),
+        }));
+    }
+}
+
+/// Appends the centered perimeter stroke of `look` around `rect` when `look` carries a line.
+pub(super) fn push_box_border(
+    look: &ShapeLook,
+    rect: Edges<Length>,
+    theme: &ShapeTheme,
+    items: &mut Vec<Item>,
+) {
+    if let Some((rgb, opacity, width)) = look.line(theme) {
+        push_rect_outline(rect, on_white(rgb, opacity), width, items);
+    }
+}
+
 /// Paints `pattern` inside `rect` using its exact Word 8x8 bitmap at `CHART_PATTERN_CELL`
 /// (`0.75 pt` per bit, `6.0 pt` tile period) aligned to the page origin `(0, 0)`.
 pub(super) fn pattern_item(rect: &Rect, pattern: &PatternFill, theme: &ShapeTheme) -> Option<Item> {
@@ -597,35 +711,49 @@ impl AxisNeeds {
     fn of(
         values: impl Iterator<Item = Decimal> + Clone,
         set: SetScale,
-        (clamp_unit, headroom): (bool, bool),
+        (clamp_unit, headroom, allow_nonzero): (bool, bool, bool),
     ) -> Option<Self> {
-        let min_exp = values
+        let all = values
             .clone()
             .chain(set.min)
             .chain(set.max)
-            .chain(set.major_unit)
-            .map(|d| d.exponent)
-            .min()?;
-        let base_exp = if clamp_unit { min_exp.min(0) } else { min_exp };
+            .chain(set.major_unit);
+        let min_exp = all.clone().map(|d| d.exponent).min()?;
+        let max_top = all
+            .filter(|d| d.digits != 0)
+            .map(decimal_top_power)
+            .chain(clamp_unit.then_some(0))
+            .max();
+        let clamped_min = max_top.map_or(min_exp, |top| {
+            min_exp.max(top.saturating_sub(DECIMAL_SCALE_PRECISION))
+        });
+        let base_exp = if clamp_unit {
+            clamped_min.min(0)
+        } else {
+            clamped_min
+        };
         let exponent = base_exp.checked_sub_unsigned(HEADROOM_PLACES)?;
-        let count = |d: Decimal| i128::from(d.digits).checked_mul(ten_power(d.exponent, exponent)?);
+        let count = |d: Decimal| scale_decimal_to(d, exponent);
         let counts = values.map(count).collect::<Option<Vec<_>>>()?;
         let (least, most) = (*counts.iter().min()?, *counts.iter().max()?);
+        let set_count = |d: Option<Decimal>| d.map_or(Some(None), |d| count(d).map(Some));
+        let set_min = set_count(set.min)?;
+        let set_max = set_count(set.max)?;
+        let set_unit = set_count(set.major_unit)?;
         let (low, high) = if headroom {
-            need_bounds(least, most, (exponent, clamp_unit))?
+            need_bounds(
+                (least, most),
+                (set_min, set_max),
+                (exponent, clamp_unit, allow_nonzero),
+            )?
         } else {
             (least.min(0), most.max(0))
         };
-        let set_count = |d: Option<Decimal>| d.map_or(Some(None), |d| count(d).map(Some));
         Some(Self {
             exponent,
             low,
             high,
-            set: [
-                set_count(set.min)?,
-                set_count(set.max)?,
-                set_count(set.major_unit)?,
-            ],
+            set: [set_min, set_max, set_unit],
         })
     }
 
@@ -705,13 +833,56 @@ fn headroom(span: i128) -> Option<i128> {
     Some(span.checked_mul(i128::from(CHART_AXIS_HEADROOM - THOUSANDTHS))? / i128::from(THOUSANDTHS))
 }
 
-/// Automatic `(low, high)` bounds with headroom, optionally clamped to `[-1, 1]` at `exponent`.
-fn need_bounds(
-    least: i128,
-    most: i128,
-    (exponent, clamp_unit): (i32, bool),
+/// Whether positive `(inner, outer)` strictly exceeds [`CHART_AXIS_NONZERO_RATIO`] (`5/6`).
+fn exceeds_nonzero_ratio(inner: i128, outer: i128) -> Option<bool> {
+    let [num, den] = CHART_AXIS_NONZERO_RATIO.map(i128::from);
+    Some(inner > 0 && outer > inner && inner.checked_mul(den)? > outer.checked_mul(num)?)
+}
+
+/// Computes positive non-zero `(low_need, high_need)` when `least / eff_most > 5/6`:
+/// `least - (eff_most - least) / 2` and `most + headroom(most - least)`.
+fn nonzero_positive_bounds((least, most): (i128, i128), eff_most: i128) -> Option<(i128, i128)> {
+    let low = least.checked_sub(eff_most.checked_sub(least)?.div_euclid(2))?;
+    let high = most.checked_add(headroom(most.checked_sub(least)?)?)?;
+    Some((low, high))
+}
+
+/// Computes automatic `(low, high)` bounds with headroom before optional `[-1, 1]` clamping.
+fn raw_need_bounds(
+    (least, most): (i128, i128),
+    (set_min, set_max): (Option<i128>, Option<i128>),
+    allow_nonzero: bool,
 ) -> Option<(i128, i128)> {
-    let (low, high) = (low_need(least, most)?, high_need(most, least)?);
+    let eff_most = set_max.unwrap_or(most);
+    if allow_nonzero && set_min.is_none() && exceeds_nonzero_ratio(least, eff_most)? {
+        return nonzero_positive_bounds((least, most), eff_most);
+    }
+    let eff_least = set_min.unwrap_or(least);
+    if allow_nonzero
+        && set_max.is_none()
+        && exceeds_nonzero_ratio(most.checked_neg()?, eff_least.checked_neg()?)?
+    {
+        let (high_neg, low_neg) = nonzero_positive_bounds(
+            (most.checked_neg()?, least.checked_neg()?),
+            eff_least.checked_neg()?,
+        )?;
+        return Some((low_neg.checked_neg()?, high_neg.checked_neg()?));
+    }
+    Some((
+        low_need(least, set_max.unwrap_or_else(|| most.max(0)))?,
+        high_need(most, set_min.unwrap_or_else(|| least.min(0)))?,
+    ))
+}
+
+/// Automatic `(low, high)` bounds with headroom, applying [`CHART_AXIS_NONZERO_RATIO`] (`5/6`) on
+/// unstacked single-sign data (`allow_nonzero`) and explicit-bound headroom (`set_min` / `set_max`),
+/// optionally clamped to `[-1, 1]` at `exponent`.
+fn need_bounds(
+    data: (i128, i128),
+    explicit: (Option<i128>, Option<i128>),
+    (exponent, clamp_unit, allow_nonzero): (i32, bool, bool),
+) -> Option<(i128, i128)> {
+    let (low, high) = raw_need_bounds(data, explicit, allow_nonzero)?;
     if !clamp_unit {
         return Some((low, high));
     }
@@ -719,23 +890,21 @@ fn need_bounds(
     Some((low.max(-one), high.min(one)))
 }
 
-/// The highest value that an axis must reach for values up to `most` and down to `least`: the
-/// largest value and its headroom over its distance from the smallest value or zero, and zero
-/// when no value is above zero.
-fn high_need(most: i128, least: i128) -> Option<i128> {
+/// The highest value that an axis must reach for values up to `most` above `base_low`: the
+/// largest value and its headroom over `most - base_low`, and zero when no value is above zero.
+fn high_need(most: i128, base_low: i128) -> Option<i128> {
     if most > 0 {
-        most.checked_add(headroom(most.checked_sub(least.min(0))?)?)
+        most.checked_add(headroom(most.checked_sub(base_low)?.max(0))?)
     } else {
         Some(0)
     }
 }
 
-/// The lowest value that an axis must reach for values down to `least` and up to `most`: the
-/// smallest value less its headroom over its distance from the largest value or zero, and zero
-/// when no value is below zero.
-fn low_need(least: i128, most: i128) -> Option<i128> {
+/// The lowest value that an axis must reach for values down to `least` below `base_high`: the
+/// smallest value less its headroom over `base_high - least`, and zero when no value is below zero.
+fn low_need(least: i128, base_high: i128) -> Option<i128> {
     if least < 0 {
-        least.checked_sub(headroom(most.max(0).checked_sub(least)?)?)
+        least.checked_sub(headroom(base_high.checked_sub(least)?.max(0))?)
     } else {
         Some(0)
     }
@@ -793,9 +962,18 @@ fn axis_line_values(chart: &Columns, stacked: bool) -> Option<Vec<Decimal>> {
 
 /// `a` + `b`, with as many of its highest digits as a decimal holds ([`within_digits`]).
 pub(super) fn sum(a: Decimal, b: Decimal) -> Option<Decimal> {
-    let low = a.exponent.min(b.exponent);
-    let wide = |d: Decimal| i128::from(d.digits).checked_mul(ten_power(d.exponent, low)?);
-    let total = wide(a)?.checked_add(wide(b)?)?;
+    if a.digits == 0 {
+        return Some(b.normalized());
+    }
+    if b.digits == 0 {
+        return Some(a.normalized());
+    }
+    let max_top = decimal_top_power(a).max(decimal_top_power(b));
+    let low = a
+        .exponent
+        .min(b.exponent)
+        .max(max_top.saturating_sub(DECIMAL_SCALE_PRECISION));
+    let total = scale_decimal_to(a, low)?.checked_add(scale_decimal_to(b, low)?)?;
     let (digits, exponent) = within_digits(total, low)?;
     Some(Decimal { digits, exponent }.normalized())
 }
@@ -836,11 +1014,27 @@ fn negated(value: Decimal) -> Option<Decimal> {
 /// `value` × `length` / `whole` for two decimals, rounded toward zero. The product of the
 /// decimals counts in `i128`, beyond the range of a length.
 pub(super) fn share(length: Length, value: Decimal, whole: Decimal) -> Option<Length> {
-    let low = value.exponent.min(whole.exponent);
-    let numerator = i128::from(length.units())
-        .checked_mul(i128::from(value.digits))?
-        .checked_mul(ten_power(value.exponent, low)?)?;
-    let denominator = i128::from(whole.digits).checked_mul(ten_power(whole.exponent, low)?)?;
+    if whole.digits == 0 {
+        return None;
+    }
+    if value.digits == 0 || length == Length::ZERO {
+        return Some(Length::ZERO);
+    }
+    let len_digits = i32::try_from(length.units().unsigned_abs().ilog10()).unwrap_or(0) + 1;
+    let val_top = decimal_top_power(value);
+    let whole_top = decimal_top_power(whole);
+    if val_top.saturating_add(len_digits) < whole_top {
+        return Some(Length::ZERO);
+    }
+    let max_top = val_top.max(whole_top);
+    let prec =
+        (i128::MAX.ilog10().cast_signed() - len_digits - 2).clamp(1, DECIMAL_SCALE_PRECISION);
+    let low = value
+        .exponent
+        .min(whole.exponent)
+        .max(max_top.saturating_sub(prec));
+    let numerator = i128::from(length.units()).checked_mul(scale_decimal_to(value, low)?)?;
+    let denominator = scale_decimal_to(whole, low)?;
     i64::try_from(numerator.checked_div(denominator)?)
         .ok()
         .map(Length::from_units)
@@ -1453,7 +1647,9 @@ impl Layout<'_> {
             return None;
         }
         let up = BarDirection::Up;
-        let mut items = self.gridlines(chart, (&axis, up), plot);
+        let mut items = self.plot_area_fill(chart, plot);
+        items.extend(self.gridlines(chart, (&axis, up), plot));
+        items.extend(self.plot_area_border(chart, plot));
         let crossing = self.place(&axis, up.values(plot), axis.crossing)?;
         let (group, data_labels) = self.group_and_axes(
             chart,
@@ -1554,6 +1750,7 @@ impl Layout<'_> {
             ),
             ChartGroup::Columns { .. }
             | ChartGroup::Lines { .. }
+            | ChartGroup::Areas { .. }
             | ChartGroup::Scatter { .. }
             | ChartGroup::Combo { .. } => SpecialLayout::Standard,
         }
@@ -1601,6 +1798,26 @@ impl Layout<'_> {
                 let context = self.context;
                 let data_labels = decisions::chart_data_labels(&context.quirks, || {
                     self.line_data_labels(chart, looks, axis, (plot, frame))
+                });
+                Some((items, data_labels))
+            }
+            ChartGroup::Areas {
+                stacking,
+                mid_cat,
+                outlines,
+                drop_lines,
+            } => {
+                let areas = self.areas(
+                    chart,
+                    (axis, plot, crossing),
+                    (*stacking, *mid_cat, outlines, drop_lines.as_deref()),
+                )?;
+                items.extend(areas);
+                items.extend(self.value_axis(chart, (axis, BarDirection::Up), plot));
+                items.extend(axis_line);
+                let context = self.context;
+                let data_labels = decisions::chart_data_labels(&context.quirks, || {
+                    self.area_data_labels(chart, axis, (plot, frame), (*stacking, *mid_cat))
                 });
                 Some((items, data_labels))
             }
@@ -1672,9 +1889,10 @@ impl Layout<'_> {
                 plot.right = right;
                 Some(Across::Values(x_axis, x_values))
             }
-            ChartGroup::Columns { .. } | ChartGroup::Lines { .. } | ChartGroup::Combo { .. } => {
-                Some(Across::Bands)
-            }
+            ChartGroup::Columns { .. }
+            | ChartGroup::Lines { .. }
+            | ChartGroup::Areas { .. }
+            | ChartGroup::Combo { .. } => Some(Across::Bands),
             // Horizontal bars, 3-D columns, pies, and doughnuts have their own layouts.
             ChartGroup::Bars { .. }
             | ChartGroup::Columns3D { .. }
@@ -1871,9 +2089,16 @@ impl Layout<'_> {
             None => None,
         };
         if let PlotPlace::Manual(layout) = chart.plot_place {
-            let labels = labels.or_else(|| layout.inner.then_some(Length::ZERO))?;
+            let left_labels = labels;
+            let labels = left_labels.or_else(|| layout.inner.then_some(Length::ZERO))?;
             let plot = manual_plot(layout, frame, labels, sides)?;
-            return self.clamp_manual_data_table(chart, layout.inner, plot, frame);
+            return self.clamp_manual_inner(
+                chart,
+                layout.inner,
+                plot,
+                (left_labels, right_room, labels_below, sides),
+                frame,
+            );
         }
         let title_room = self.title_room(chart, sides.left, frame)?;
         let (value_title, category_title) = self.axis_title_rooms(chart)?;
@@ -1900,25 +2125,53 @@ impl Layout<'_> {
         self.with_legend(chart, lines, plot, frame)
     }
 
-    /// Shifts a manual `inner` plot box rightward (preserving its width) when a data table's stub
-    /// would otherwise cross inside `frame.left + CHART_DATA_TABLE_MANUAL_LEFT`.
-    fn clamp_manual_data_table(
+    /// Clamps a manual `inner` plot box inside `frame` so left/right value labels, a data-table
+    /// stub, top value labels, and bottom category labels do not cross the chart frame boundary.
+    /// Shifts the box first to preserve its manual width and height, shrinking a side only when
+    /// the clamped bounds leave less room than the requested span.
+    fn clamp_manual_inner(
         &mut self,
         chart: &Columns,
         inner: bool,
-        mut plot: Edges<Length>,
+        plot: Edges<Length>,
+        (left_labels, right_room, labels_below, sides): (
+            Option<Length>,
+            Option<Length>,
+            bool,
+            SideLines,
+        ),
         frame: Edges<Length>,
     ) -> Option<Edges<Length>> {
-        if inner && let Some(table) = chart.data_table.as_deref() {
-            let metrics = self.data_table_metrics(chart, table)?;
-            let min_left = frame.left + CHART_DATA_TABLE_MANUAL_LEFT + metrics.stub_width;
-            if plot.left < min_left {
-                let shift = min_left - plot.left;
-                plot.left += shift;
-                plot.right += shift;
-            }
+        if !inner {
+            return Some(plot);
         }
-        Some(plot)
+        let mut min_left =
+            left_labels.map_or(frame.left, |w| frame.left + CHART_LINES_OUTER_GAP + w);
+        if let Some(table) = chart.data_table.as_deref() {
+            let metrics = self.data_table_metrics(chart, table)?;
+            min_left = min_left.max(frame.left + CHART_DATA_TABLE_MANUAL_LEFT + metrics.stub_width);
+        }
+        let max_right = right_room.map_or(frame.right, |room| {
+            frame.right - CHART_LINES_OUTER_GAP - room
+        });
+        let min_top = if left_labels.is_some() {
+            frame.top + sides.left.line.div_toward_zero(2)
+        } else {
+            frame.top
+        };
+        let max_bottom = if labels_below && chart.data_table.is_none() {
+            frame.bottom - (CHART_LINES_OUTER_GAP + sides.below.band() + sides.below.top_part())
+        } else {
+            frame.bottom
+        };
+        let (left, right) = clamp_span((plot.left, plot.right), (min_left, max_right))?;
+        let (top, bottom) = clamp_span((plot.top, plot.bottom), (min_top, max_bottom))?;
+        Some(Edges {
+            left,
+            top,
+            right,
+            bottom,
+        })
     }
 
     /// Computes `(plot_left, plot_right, bottom_room)` below the plot area for a data table,
@@ -1979,6 +2232,9 @@ impl Layout<'_> {
         });
         let right_shrink = if has_right_axis {
             Length::ZERO
+        } else if chart.group.is_mid_cat() {
+            self.mid_cat_right_overhang(chart, layout.as_ref(), below)
+                .unwrap_or(Length::ZERO)
         } else {
             let count = chart
                 .category_names
@@ -2251,7 +2507,9 @@ impl Layout<'_> {
     /// from the category axis at `crossing` to its value; a stacked or 100%-stacked bar runs
     /// between its cumulative endpoints ([`bars::stacked_segments`]). A bar in a color has its
     /// value endpoints and its edges along the run on the layout device; a bar of a gradient has
-    /// them at their exact places, with the gradient over its own box.
+    /// them at their exact places, with the gradient over its own box. When any bar series carries
+    /// an explicit `<c:ser><c:spPr><a:ln>` outline, each series paints its filled bars and then
+    /// its centered bar outlines, clipped to [`Self::lines_clip`].
     fn bars(
         &self,
         chart: &Columns,
@@ -2267,40 +2525,98 @@ impl Layout<'_> {
             return Vec::new();
         };
         let mut items = Vec::new();
+        let mut any_outlined = false;
         for (index, one) in (0_i64..).zip(chart.bar_series()) {
-            for (category, value) in (0_i64..).zip(&one.values) {
-                let (Some(value), Some(paint)) = (*value, bar_paint(&one.fill, category, theme))
-                else {
-                    continue;
-                };
-                if let Some(item) = self.bar_item(
-                    (&clusters, &spans),
-                    (axis, direction, plot, crossing),
-                    (index, category, value),
-                    (paint, theme),
-                ) {
-                    items.push(item);
-                }
-            }
+            let outline = usize::try_from(index)
+                .ok()
+                .and_then(|slot| chart.series_outlines.get(slot))
+                .and_then(|look| look.as_ref())
+                .and_then(|look| look.line(theme));
+            any_outlined |= self.push_series_bars(
+                (&clusters, &spans),
+                (axis, direction, plot, crossing),
+                (index, one, outline),
+                theme,
+                &mut items,
+            );
         }
-        items
+        if any_outlined {
+            vec![Item::Group(Group {
+                clip: Some(self.lines_clip(plot)),
+                items,
+                places: f_office_paint::GroupPlaces::Own,
+            })]
+        } else {
+            items
+        }
     }
 
-    /// One bar item of series `index` at `category`, or `None` when empty or out of bounds.
-    fn bar_item(
+    /// Appends one bar series' filled bars and optional centered outlines to `items`; returns
+    /// whether any outline was emitted.
+    fn push_series_bars(
+        &self,
+        (clusters, spans): (&Clusters, &bars::BarSpans),
+        (axis, direction, plot, crossing): (&ValueAxis, BarDirection, Edges<Length>, Length),
+        (index, one, outline): (
+            i64,
+            &crate::chart::Series,
+            Option<(Rgb, f_office_paint::Opacity, Length)>,
+        ),
+        theme: &ShapeTheme,
+        items: &mut Vec<Item>,
+    ) -> bool {
+        let mut series_outlines = Vec::new();
+        for (category, value) in (0_i64..).zip(&one.values) {
+            let Some(value) = *value else {
+                continue;
+            };
+            let paint = bar_paint(&one.fill, category, theme);
+            if paint.is_none() && outline.is_none() {
+                continue;
+            }
+            let exact = matches!(paint, Some(BarPaint::Gradient(_)));
+            let Some((run, values)) = self.bar_bounds(
+                (clusters, spans),
+                (axis, direction, plot, crossing),
+                (index, category, value),
+                exact,
+            ) else {
+                continue;
+            };
+            if let Some(paint) = paint
+                && let Some(item) = bar_paint_item(direction, run, values, (paint, theme))
+            {
+                items.push(item);
+            }
+            if let Some((rgb, opacity, width)) = outline {
+                let rect = direction.rect(run, values, Rgb::WHITE);
+                let edges = Edges {
+                    left: rect.x,
+                    top: rect.y,
+                    right: rect.x + rect.width,
+                    bottom: rect.y + rect.height,
+                };
+                push_rect_outline(edges, on_white(rgb, opacity), width, &mut series_outlines);
+            }
+        }
+        let drew_outline = !series_outlines.is_empty();
+        items.extend(series_outlines);
+        drew_outline
+    }
+
+    /// The `(run, values)` bounds of one bar of series `index` at `category`, or `None` when empty
+    /// or out of bounds. When `exact` is true (gradient fill), coordinates stay unsnapped.
+    fn bar_bounds(
         &self,
         (clusters, spans): (&Clusters, &bars::BarSpans),
         (axis, direction, plot, crossing): (&ValueAxis, BarDirection, Edges<Length>, Length),
         (index, category, value): (i64, i64, Decimal),
-        (paint, theme): (BarPaint<'_>, &ShapeTheme),
-    ) -> Option<Item> {
+        exact: bool,
+    ) -> Option<((Length, Length), (Length, Length))> {
         let start = clusters.start((category, index))?;
         let (from_val, to_val) = spans.endpoints((index, category), (axis.crossing, value))?;
         let span = direction.values(plot);
-        let snap = |at: Length| match paint {
-            BarPaint::Color(_) | BarPaint::Pattern(_) => self.device.snap(at),
-            BarPaint::Gradient(_) => at,
-        };
+        let snap = |at: Length| if exact { at } else { self.device.snap(at) };
         let from_px = if from_val == axis.crossing {
             crossing
         } else {
@@ -2312,9 +2628,7 @@ impl Layout<'_> {
             (snap(first), snap(last)),
             (from_px.min(to_px), from_px.max(to_px)),
         );
-        (run.1 > run.0 && values.1 > values.0)
-            .then(|| bar_paint_item(direction, run, values, (paint, theme)))
-            .flatten()
+        (run.1 > run.0 && values.1 > values.0).then_some((run, values))
     }
 
     /// The line of each series in the plot area, in the width of its look with round caps and
@@ -2537,6 +2851,25 @@ impl Layout<'_> {
                 ))
             }
         }
+    }
+
+    /// The `<c:plotArea><c:spPr>` fill across `plot`, painted before gridlines.
+    pub(super) fn plot_area_fill(&self, chart: &Columns, plot: Edges<Length>) -> Vec<Item> {
+        let mut items = Vec::new();
+        if let Some(look) = &chart.plot_area_look {
+            push_box_fill(look, plot, &self.shaper.theme().shapes, &mut items);
+        }
+        items
+    }
+
+    /// The `<c:plotArea><c:spPr>` border centered on `plot`, painted after gridlines and before
+    /// series bars, lines, or areas.
+    pub(super) fn plot_area_border(&self, chart: &Columns, plot: Edges<Length>) -> Vec<Item> {
+        let mut items = Vec::new();
+        if let Some(look) = &chart.plot_area_look {
+            push_box_border(look, plot, &self.shaper.theme().shapes, &mut items);
+        }
+        items
     }
 
     /// The value axis' major gridlines in the plot area `plot` across its run, one at each
@@ -2818,6 +3151,28 @@ impl Layout<'_> {
     }
 }
 
+/// Clamps `[start, end]` into `[min_start, max_end]`, shifting the interval first to preserve
+/// its span and shrinking it only when the span exceeds `max_end - min_start`.
+fn clamp_span(
+    (mut start, mut end): (Length, Length),
+    (min_start, max_end): (Length, Length),
+) -> Option<(Length, Length)> {
+    if max_end <= min_start {
+        return None;
+    }
+    if end > max_end {
+        let shift = end - max_end;
+        start -= shift;
+        end = max_end;
+    }
+    if start < min_start {
+        let shift = min_start - start;
+        start = min_start;
+        end = (end + shift).min(max_end);
+    }
+    (end > start).then_some((start, end))
+}
+
 /// The plot area of a manual layout in the edge mode: its box as parts of the frame's width
 /// and height from its top left corner (ECMA-376 Part 1, 21.2.2.95), which is the plot area
 /// itself when the layout is `inner`. When it is `outer`, the box holds the plot area
@@ -2920,6 +3275,7 @@ fn chart_props(chart: &Columns, size: i64) -> RunProps {
     }
 }
 
+mod areas;
 mod bars;
 mod categories;
 mod columns_3d;

@@ -307,10 +307,10 @@ impl RevisionReading {
         Self(zero)
     }
 
-    /// The revision IDs of a run, the session that added it, the one that last formatted it
-    /// and the accepted insertion that held it, as the writer reads them: with an ID of zero as
-    /// an ID, or as none (`ZeroRevision::NoId`).
-    pub(in crate::layout) fn read(self, revisions: [Option<u32>; 3]) -> [Option<u32>; 3] {
+    /// The revision IDs of a run, the session that added it, the one that last formatted it, the
+    /// one that deleted it, and the accepted insertion that held it, as the writer reads them:
+    /// with an ID of zero as an ID, or as none (`ZeroRevision::NoId`).
+    pub(in crate::layout) fn read(self, revisions: [Option<u32>; 4]) -> [Option<u32>; 4] {
         // quirk: ZeroRevision (src/quirks.rs)
         self.0.read(revisions)
     }
@@ -1748,12 +1748,11 @@ pub(in crate::layout) fn chart_units(quirks: &Quirks, chart: &Columns) -> ChartU
 }
 
 /// Whether the items of the chart `shown`, laid out in the display units of its value axes,
-/// hold the label of each unit that it shows: under `ChartUnitLabel::TopOfAxis`, the label of the
-/// value axis in a form that F-Office draws ([`Columns::unit_label`]) becomes the chart's value
-/// axis title, which stands at the top of the axis, on an automatic plot area of a chart without
-/// a value axis title and whose secondary axis shows no label
-/// ([`Columns::label_units_at_top`]); under `Unknown`, and in every other form, the labels are
-/// left out. A chart that shows no label holds every one.
+/// hold the label of each unit that it shows: under `ChartUnitLabel::TopOfAxis`, enables
+/// drawing every supported display unit label ([`Columns::unit_label`] on the primary left value
+/// axis and [`crate::chart::SecondaryValueAxis::unit_label`] on a secondary right value axis, alone or beside
+/// an axis title) on an automatic plot area ([`Columns::label_units_at_top`]); under `Unknown`,
+/// and in every other form, the labels are left out. A chart that shows no label holds every one.
 pub(in crate::layout) fn chart_unit_label(quirks: &Quirks, shown: &mut Columns) -> bool {
     if !shown.shows_unit_label() {
         return true;
@@ -2193,16 +2192,20 @@ pub(in crate::layout) struct AutoSpace {
 
 /// The space that `w:autoSpaceDE` or `w:autoSpaceDN` adds to the first glyph of an East Asian /
 /// Latin or East Asian / digit pair for a face of `size` and `metrics` under `quirks`, where
-/// `char_pitch` is the active `w:docGrid/@w:charSpace` pitch (zero when off-grid) and `balanced`
-/// is whether `w:balanceSingleByteDoubleByteWidth` is set.
+/// `extra_pitch` is the sum of any active `w:docGrid/@w:charSpace` pitch and the run's full-cell
+/// `w:spacing` pitch (`2 * w:spacing` when `w:balanceSingleByteDoubleByteWidth` is set, else
+/// `w:spacing`), and `balanced` is whether `w:balanceSingleByteDoubleByteWidth` is set with a
+/// half-em balance unit.
 pub(in crate::layout) fn east_asian_auto_space(
     quirks: &Quirks,
     size: Length,
-    char_pitch: Length,
+    extra_pitch: Length,
     metrics: &crate::FaceMetrics,
     balanced: bool,
 ) -> AutoSpace {
-    let quarter = (size + char_pitch).div_toward_zero(crate::params::EAST_ASIAN_SPACING_PARTS);
+    let quarter = (size + extra_pitch)
+        .max(Length::ZERO)
+        .div_toward_zero(crate::params::EAST_ASIAN_SPACING_PARTS);
     // quirk: EastAsianAutoSpace (src/quirks.rs)
     match quirks.east_asian_auto_space {
         crate::quirks::EastAsianAutoSpace::QuarterEm => AutoSpace {
@@ -2216,8 +2219,9 @@ pub(in crate::layout) fn east_asian_auto_space(
                     i64::from(metrics.average_width) * size.units(),
                     em,
                 ));
-                scaled.div_toward_zero(2)
-                    + char_pitch.div_toward_zero(crate::params::EAST_ASIAN_SPACING_PARTS)
+                (scaled.div_toward_zero(2)
+                    + extra_pitch.div_toward_zero(crate::params::EAST_ASIAN_SPACING_PARTS))
+                .max(Length::ZERO)
             } else {
                 quarter
             };

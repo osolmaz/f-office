@@ -6,7 +6,6 @@ use f_office_units::scale::PERCENT;
 
 use super::{Glyph, OPERATOR_BREAK_SPACE, ShaperSettings, SpaceKind};
 use crate::FaceMetrics;
-use crate::character_class::CharacterClass;
 use crate::grid::{Dot, Rounding};
 use crate::props::{
     Color, MathScript, MathStep, MathStyle, OutlineColor, RunProps, TextOutline, VerticalAlign,
@@ -405,24 +404,26 @@ pub(super) fn scale(glyphs: &mut [Glyph], percent: Option<i64>) {
     }
 }
 
-/// Adds a run's character spacing to the advance of each of its glyphs, and, where the shaper's
-/// `settings` keep it apart from the glyph's own width
-/// ([`ShaperSettings::spacing_on_its_own`]), to the spacing that the glyph carries for the
-/// device's steps. Condensed spacing never reduces a glyph's advance below zero. A later part of
-/// a ligature takes none: the ligature's glyph takes the spacing once for all its characters.
-/// With [`FullWidthSpacing::Twice`], the document's setting, the spacing goes to each half cell,
-/// so a full-width character, which fills two, takes it twice.
-pub(super) fn spread(glyphs: &mut [Glyph], spacing: Option<Length>, settings: &ShaperSettings) {
+/// Adds a run's character spacing to the advance of each of its glyphs, records the raw run
+/// spacing on each glyph, and, where the shaper's `settings` keep it apart from the glyph's own
+/// width ([`ShaperSettings::spacing_on_its_own`]), adds it to the spacing that the glyph carries
+/// for the device's steps. Condensed spacing never reduces a glyph's advance below zero. A later
+/// part of a ligature takes none: the ligature's glyph takes the spacing once for all its
+/// characters. With [`FullWidthSpacing::Twice`], the document's setting, the spacing goes to each
+/// half cell, so a full-width cell (as determined by `is_full_width`) takes it twice.
+pub(super) fn spread(
+    glyphs: &mut [Glyph],
+    spacing: Option<Length>,
+    settings: &ShaperSettings,
+    is_full_width: impl Fn(&Glyph) -> bool,
+) {
     let Some(spacing) = spacing.filter(|s| *s != Length::ZERO) else {
         return;
     };
+    let twice = settings.full_width_spacing == FullWidthSpacing::Twice;
     for glyph in glyphs.iter_mut().filter(|g| !g.part) {
-        let twice = settings.full_width_spacing == FullWidthSpacing::Twice;
-        let cells = if twice && CharacterClass::FullWidthCell.contains(glyph.ch) {
-            2
-        } else {
-            1
-        };
+        glyph.run_spacing = spacing;
+        let cells = if twice && is_full_width(glyph) { 2 } else { 1 };
         let delta = (spacing * cells).max(-glyph.advance);
         glyph.advance += delta;
         if let Some(own) = settings.spacing_on_its_own(delta) {

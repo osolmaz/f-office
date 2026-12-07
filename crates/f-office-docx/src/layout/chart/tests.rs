@@ -164,7 +164,7 @@ type AxisCase = (
 #[test]
 fn scales_the_value_axis_below_zero_and_as_the_axis_sets_it() {
     let auto = [None; 3];
-    let cases: [AxisCase; 10] = [
+    let cases: [AxisCase; 11] = [
         (&["4.3", "2.5", "5"], auto, ["0", "6", "1", "0"]),
         // A cache that writes a value with 17 digits counts the ends below the digits of a
         // decimal.
@@ -190,7 +190,8 @@ fn scales_the_value_axis_below_zero_and_as_the_axis_sets_it() {
             [Some("1"), None, None],
             ["1", "5.5", "0.5", "1"],
         ),
-        (&["4.3", "5"], [None, None, Some("2")], ["0", "6", "2", "0"]),
+        (&["2.5", "5"], [None, None, Some("2")], ["0", "6", "2", "0"]),
+        (&["4.3", "5"], [None, None, Some("2")], ["2", "6", "2", "2"]),
         (
             &["4.3", "-2.5", "5"],
             [Some("-4"), None, Some("1")],
@@ -1209,8 +1210,9 @@ fn labelled_columns(first: Decimal, (top, bottom): (Length, Length)) -> Columns 
     let mut chart = drawn_text_columns();
     for series in &mut chart.series {
         series.values[0] = Some(first);
-        series.labels = SeriesLabels::Values(DataLabelText {
+        series.labels = SeriesLabels::Values(Box::new(DataLabelText {
             position: crate::chart::DataLabelPosition::Default,
+            turn: crate::chart::DataLabelTurn::None,
             size: 18,
             font: FontRef::MinorLatin,
             bold: false,
@@ -1225,8 +1227,9 @@ fn labelled_columns(first: Decimal, (top, bottom): (Length, Length)) -> Columns 
             format: LabelFormat::all_digits(),
             parts: crate::chart::DataLabelParts::default(),
             show_default: true,
+            point_formats: Vec::new(),
             point_overrides: Vec::new(),
-        });
+        }));
     }
     chart
 }
@@ -2478,8 +2481,9 @@ fn centers_the_data_labels_of_horizontal_bars_on_their_bars_and_keeps_the_gap_be
             overlap: -27,
             stacking: crate::chart::BarStacking::Clustered,
         });
-        chart.series[0].labels = SeriesLabels::Values(DataLabelText {
+        chart.series[0].labels = SeriesLabels::Values(Box::new(DataLabelText {
             position: crate::chart::DataLabelPosition::Default,
+            turn: crate::chart::DataLabelTurn::None,
             size: 18,
             font: FontRef::MinorLatin,
             bold: false,
@@ -2489,8 +2493,9 @@ fn centers_the_data_labels_of_horizontal_bars_on_their_bars_and_keeps_the_gap_be
             format: LabelFormat::all_digits(),
             parts: crate::chart::DataLabelParts::default(),
             show_default: true,
+            point_formats: Vec::new(),
             point_overrides: Vec::new(),
-        });
+        }));
         let (runs, all) = data_label_runs(&chart, ChartDataLabels::OuterEnd, "1");
         assert_eq!(all, Some(true));
         runs[0]
@@ -2989,9 +2994,7 @@ fn draws_a_3d_pie_as_one_picture_of_its_plot_area() {
         },
     ];
     let angles = [(-5_400_000, 12_600_000), (7_200_000, 9_000_000)];
-    let Item::Image(picture) = super::pie::PiePicture::of(plot, view, &angles, &colors, &[0, 0])
-        .unwrap()
-        .item()
+    let Item::Image(picture) = plain_pie_picture(plot, view, &angles, &colors, &[0, 0]).item()
     else {
         panic!("no picture");
     };
@@ -3033,9 +3036,7 @@ fn shrinks_the_picture_of_a_3d_pie_whose_labels_may_stand_outside() {
         middle(plot.top, plot.bottom)
     ));
     // Word draws this pie with labels at the outer end in 990 by 552 pixels.
-    let Item::Image(picture) = super::pie::PiePicture::of(shrunk, view, &angles, &colors, &[0])
-        .unwrap()
-        .item()
+    let Item::Image(picture) = plain_pie_picture(shrunk, view, &angles, &colors, &[0]).item()
     else {
         panic!("no picture");
     };
@@ -3183,7 +3184,7 @@ fn centers_the_labels_of_a_3d_pie_on_its_top_face() {
     };
     let angles = [(-5_400_000, 21_600_000)];
     let colors = [Rgb { r: 0, g: 0, b: 0 }];
-    let picture = super::pie::PiePicture::of(plot, view, &angles, &colors, &[0]).unwrap();
+    let picture = plain_pie_picture(plot, view, &angles, &colors, &[0]);
     let at = |degrees: i64| picture.label_center(degrees * 60_000, 0).unwrap();
     let (right, near, left, far) = (at(0), at(90), at(180), at(270));
     let middle = points(300);
@@ -3217,8 +3218,8 @@ fn shifts_a_3d_pie_label_center_outward_when_its_slice_is_pulled_out() {
             b: 100,
         },
     ];
-    let plain = super::pie::PiePicture::of(plot, view, &angles, &colors, &[0, 0]).unwrap();
-    let pulled = super::pie::PiePicture::of(plot, view, &angles, &colors, &[25, 0]).unwrap();
+    let plain = plain_pie_picture(plot, view, &angles, &colors, &[0, 0]);
+    let pulled = plain_pie_picture(plot, view, &angles, &colors, &[25, 0]);
     assert!(pulled.label_center(0, 25).unwrap().x > plain.label_center(0, 0).unwrap().x);
     assert!(pulled.label_center(0, 0).unwrap().x < plain.label_center(0, 0).unwrap().x);
 }
@@ -3238,7 +3239,7 @@ fn places_3d_pie_labels_at_inner_end_and_outer_end() {
     };
     let angles = [(-5_400_000, 21_600_000)];
     let colors = [Rgb { r: 0, g: 0, b: 0 }];
-    let picture = super::pie::PiePicture::of(plot, view, &angles, &colors, &[0]).unwrap();
+    let picture = plain_pie_picture(plot, view, &angles, &colors, &[0]);
     let size = (points(18), points(10));
     let at = |place, degrees: i64| picture.label_box_center(place, degrees * 60_000, 0, size);
     let center_right = at(PieLabelPlace::Center, 0).unwrap();
@@ -3646,7 +3647,10 @@ fn a_part_of_a_ligature_draws_no_glyph_of_a_chart_text() {
             .chart_text(&props, "\u{0644}\u{0627}\u{064A}")
             .unwrap();
         assert_eq!(text.width(), points(15));
-        let Some(Item::Glyphs(run)) = text.item(Length::ZERO, Length::ZERO, Rgb::default()) else {
+        let items = text
+            .into_items(Length::ZERO, Length::ZERO, Rgb::default())
+            .unwrap();
+        let [Item::Glyphs(run)] = items.as_slice() else {
             panic!("a chart text draws a glyph run");
         };
         let glyphs: Vec<(u32, &str, Length)> = run
@@ -4354,8 +4358,9 @@ fn applies_explicit_scatter_x_scale_and_keeps_unclamped_clipped_slope() {
 fn places_bar_inside_and_line_data_labels_with_marker_clearance() {
     use crate::chart::{DataLabelPosition, LineForm, LineLook, Marker, MarkerSymbol};
     let make_labels = |position| {
-        SeriesLabels::Values(DataLabelText {
+        SeriesLabels::Values(Box::new(DataLabelText {
             position,
+            turn: crate::chart::DataLabelTurn::None,
             size: 18,
             font: FontRef::MinorLatin,
             bold: false,
@@ -4370,8 +4375,9 @@ fn places_bar_inside_and_line_data_labels_with_marker_clearance() {
             format: LabelFormat::all_digits(),
             parts: crate::chart::DataLabelParts::default(),
             show_default: true,
+            point_formats: Vec::new(),
             point_overrides: Vec::new(),
-        })
+        }))
     };
     // Clustered column inEnd < ctr < inBase vertically (increasing y downward).
     let col_y = |pos| {
@@ -4561,9 +4567,10 @@ fn stacks_lines_algebraically_treats_blanks_as_zero_and_reverses_side_legend() {
 fn lays_out_combo_secondary_right_axis_with_independent_scale_and_right_legend() {
     let chart = combo_with_secondary_title(Some(LegendPlace::Right), None);
 
-    // Primary axis scales only over bar series (0..50), independent of line values (2..9).
+    // Primary axis scales only over bar series (40..45 -> 37..46 under 5/6 rule), independent of
+    // line values (2..9 -> 0..10).
     let primary = super::ValueAxis::of(&chart).unwrap();
-    assert_eq!(primary.high, decimal("50"));
+    assert_eq!((primary.low, primary.high), (decimal("37"), decimal("46")));
 
     // Right-axis labels are left-aligned at the same x and sit to the left of the right legend.
     let (items, _) = font_line_items(&chart);
@@ -4611,8 +4618,9 @@ fn formats_pie_hamilton_percents_and_two_line_default_separator() {
         fill: SeriesFill::Color(DrawColor::rgb(Rgb::default())),
         values: [5, 1, 2, 3].map(|v| Some(decimal(&v.to_string()))).to_vec(),
         name: Some("Share".into()),
-        labels: SeriesLabels::Values(DataLabelText {
+        labels: SeriesLabels::Values(Box::new(DataLabelText {
             position: DataLabelPosition::Center,
+            turn: crate::chart::DataLabelTurn::None,
             size: 18,
             font: FontRef::MinorLatin,
             bold: false,
@@ -4634,8 +4642,9 @@ fn formats_pie_hamilton_percents_and_two_line_default_separator() {
                 separator: None,
             },
             show_default: true,
+            point_formats: Vec::new(),
             point_overrides: Vec::new(),
-        }),
+        })),
     }];
     let (items, _) = font_line_items(&chart);
     let runs = runs_of(&items);
@@ -4656,6 +4665,7 @@ fn outside_end_values_text() -> DataLabelText {
 
     DataLabelText {
         position: DataLabelPosition::OutsideEnd,
+        turn: crate::chart::DataLabelTurn::None,
         size: 18,
         font: FontRef::MinorLatin,
         bold: false,
@@ -4677,6 +4687,7 @@ fn outside_end_values_text() -> DataLabelText {
             separator: None,
         },
         show_default: true,
+        point_formats: Vec::new(),
         point_overrides: Vec::new(),
     }
 }
@@ -4724,7 +4735,7 @@ fn applies_per_point_delete_rich_text_and_manual_layout_offsets() {
             .map(|v| Some(decimal(&v.to_string())))
             .to_vec(),
         name: Some("S".into()),
-        labels: SeriesLabels::Values(base_text),
+        labels: SeriesLabels::Values(Box::new(base_text)),
     }];
     let render = |chart: &Columns| {
         let mut out = None;
@@ -4749,7 +4760,7 @@ fn applies_per_point_delete_rich_text_and_manual_layout_offsets() {
     let base_runs = runs_of(&base_items);
     let base_x0 = base_runs.iter().find(|(t, _, _)| *t == "11").unwrap().1;
 
-    chart.series[0].labels = SeriesLabels::Values(with_overrides);
+    chart.series[0].labels = SeriesLabels::Values(Box::new(with_overrides));
     let items = render(&chart);
     let runs = runs_of(&items);
     let texts: Vec<&str> = runs.iter().map(|(t, _, _)| *t).collect();
@@ -5114,6 +5125,8 @@ fn draws_wrapped_category_labels_below_manual_inner_plot_areas() {
         ..plot
     };
     let span = plot.right - plot.left;
+    let mut wrapped_with_legend = wrapped.clone();
+    wrapped_with_legend.legend = Some(LegendPlace::Bottom);
     let mut results = None;
     with_layout_on(
         |p| p.with_variant(ChartPlotArea::FontLines),
@@ -5121,24 +5134,40 @@ fn draws_wrapped_category_labels_below_manual_inner_plot_areas() {
             let lines = layout.label_lines(&wrapped).unwrap();
             let wrap_form = layout.below_form(&wrapped, span, frame);
             let outer_form = layout.below_form(&outer_wrapped, span, frame);
-            let wrap_drawn = layout
-                .category_labels(&wrapped, (plot, plot.bottom, frame), lines)
-                .is_some();
-            let low_drawn = layout
-                .category_labels(&wrapped_low, (low_plot, low_plot.bottom, frame), lines)
-                .is_some();
-            results = Some((wrap_form, outer_form, wrap_drawn, low_drawn));
+            let wrap_items = layout.category_labels(&wrapped, (plot, plot.bottom, frame), lines);
+            let legend_plot = Edges {
+                bottom: points(200),
+                ..plot
+            };
+            let legend_items = layout.category_labels(
+                &wrapped_with_legend,
+                (legend_plot, legend_plot.bottom, frame),
+                lines,
+            );
+            let low_items =
+                layout.category_labels(&wrapped_low, (low_plot, low_plot.bottom, frame), lines);
+            results = Some((wrap_form, outer_form, wrap_items, legend_items, low_items));
         },
     );
-    let (wrap_form, outer_form, wrap_drawn, low_drawn) = results.unwrap();
+    let (wrap_form, outer_form, wrap_items, legend_items, low_items) = results.unwrap();
     let wrapped_multi = matches!(
         wrap_form,
         Some(ref layout)
             if matches!(layout.form, CategoryForm::Upright(ref rows) if rows.iter().any(|r| r.len() >= 2))
     );
+    let wrap_runs = runs_of(wrap_items.as_deref().unwrap());
+    let legend_runs = runs_of(legend_items.as_deref().unwrap());
+    let low_runs = runs_of(low_items.as_deref().unwrap());
     assert_eq!(
-        (wrapped_multi, outer_form.is_none(), wrap_drawn, low_drawn),
-        (true, true, true, false)
+        (
+            wrapped_multi,
+            outer_form.is_none(),
+            wrap_runs.len() > wrap_cats.len(),
+            legend_runs.len() > wrap_cats.len(),
+            low_runs.len(),
+            low_runs.iter().all(|(_, _, y)| *y == low_runs[0].2),
+        ),
+        (true, true, true, true, wrap_cats.len(), true)
     );
 }
 
@@ -5543,6 +5572,7 @@ fn divides_each_series_by_the_display_units_of_its_own_axis() {
         labels_hidden: false,
         display_units: Some(units_of("1E3")),
         title: None,
+        unit_label: None,
     }));
     let divided = chart.in_display_units().unwrap();
     let values = |chart: &Columns, index: usize| chart.series[index].values.clone();
@@ -5642,8 +5672,7 @@ fn label_rows_of(name: &str, wrap: crate::quirks::ChartLabelWrap) -> Vec<(String
                 .data_label_lines(&props, labels, &point, points(432))
                 .unwrap();
             for (text, _) in lines.into_iter().flatten() {
-                let characters = text.glyphs.iter().map(|(_, c)| c.as_str()).collect();
-                rows.push((characters, text.width()));
+                rows.push((text.plain_text(), text.width()));
             }
         },
     );
@@ -5764,6 +5793,7 @@ fn pie_value_label(position: crate::chart::DataLabelPosition) -> DataLabelText {
     let (side_ins, end_ins) = crate::params::CHART_DATA_LABEL_INSETS;
     DataLabelText {
         position,
+        turn: crate::chart::DataLabelTurn::None,
         size: 20,
         font: FontRef::MinorLatin,
         bold: false,
@@ -5785,6 +5815,7 @@ fn pie_value_label(position: crate::chart::DataLabelPosition) -> DataLabelText {
             separator: None,
         },
         show_default: true,
+        point_formats: Vec::new(),
         point_overrides: Vec::new(),
     }
 }
@@ -5815,7 +5846,7 @@ fn lay_out_pie_labels(
         name: None,
         fill: SeriesFill::Points(fills.clone()),
         values: vals.iter().map(|v| Some(decimal(&v.to_string()))).collect(),
-        labels: SeriesLabels::Values(labels),
+        labels: SeriesLabels::Values(Box::new(labels)),
     }];
     chart.group = ChartGroup::Pie {
         first_angle: 0,
@@ -5928,7 +5959,7 @@ fn places_3d_pie_outer_end_at_equator_on_bottom_silhouette_rim() {
     };
     let angles = [(-5_400_000, 21_600_000)];
     let colors = [Rgb { r: 0, g: 0, b: 0 }];
-    let picture = super::pie::PiePicture::of(plot, view, &angles, &colors, &[0]).unwrap();
+    let picture = plain_pie_picture(plot, view, &angles, &colors, &[0]);
     let size = (points(18), points(10));
     let inner_left = picture
         .label_box_center(PieLabelPlace::InnerEnd, 180 * 60_000, 0, size)
@@ -6038,7 +6069,7 @@ fn lay_out_3d_column_labels(
     let mut lbl = pie_value_label(DataLabelPosition::Default);
     lbl.parts.legend_key = legend_key;
     lbl.point_overrides = overrides;
-    chart.series[1].labels = SeriesLabels::Values(lbl);
+    chart.series[1].labels = SeriesLabels::Values(Box::new(lbl));
     let mut out = None;
     with_layout_on(
         |p| p.with_variant(ChartPlotArea::FontLines).with_variant(quirk),
@@ -6386,6 +6417,7 @@ fn combo_with_secondary_title(
         labels_hidden: false,
         display_units: None,
         title,
+        unit_label: None,
     }));
     chart
 }
@@ -6883,8 +6915,10 @@ fn lays_out_stacked_3d_columns_with_reversed_side_legend_centered_labels_walls_a
     chart.series.truncate(2);
     chart.categories = 2;
     chart.category_names = Some(vec!["Q1".into(), "Q2".into()]);
-    chart.series[0].labels = SeriesLabels::Values(pie_value_label(DataLabelPosition::Default));
-    chart.series[1].labels = SeriesLabels::Values(pie_value_label(DataLabelPosition::Default));
+    chart.series[0].labels =
+        SeriesLabels::Values(Box::new(pie_value_label(DataLabelPosition::Default)));
+    chart.series[1].labels =
+        SeriesLabels::Values(Box::new(pie_value_label(DataLabelPosition::Default)));
     let frame = Edges {
         left: Length::ZERO,
         top: Length::ZERO,
@@ -7202,4 +7236,1269 @@ fn wraps_and_truncates_vertical_category_labels_on_manual_and_auto_plots() {
         .collect();
     assert_eq!(dense_texts.len(), 35);
     assert!(dense_texts.iter().all(|t| t.ends_with('\u{2026}')));
+}
+
+fn area_test_chart(
+    stacking: crate::chart::BarStacking,
+    mid_cat: bool,
+    with_extras: bool,
+) -> Columns {
+    use crate::chart::{LegendPlace, SeriesLabels};
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let blue = Rgb {
+        r: 0x44,
+        g: 0x72,
+        b: 0xC4,
+    };
+    let orange = Rgb {
+        r: 0xED,
+        g: 0x7D,
+        b: 0x31,
+    };
+    let drop_gray = Rgb {
+        r: 0x59,
+        g: 0x59,
+        b: 0x59,
+    };
+    let outline_navy = Rgb {
+        r: 0x1F,
+        g: 0x4E,
+        b: 0x79,
+    };
+    let mut chart = three_reds(ChartGroup::Areas {
+        stacking,
+        mid_cat,
+        outlines: if with_extras {
+            vec![
+                Some(ShapeLook::plain(
+                    Geometry::Line,
+                    None,
+                    Some((outline_navy, points(2))),
+                )),
+                None,
+            ]
+        } else {
+            vec![None, None]
+        },
+        drop_lines: with_extras.then(|| {
+            Box::new(ShapeLook::plain(
+                Geometry::Line,
+                None,
+                Some((drop_gray, points(1))),
+            ))
+        }),
+    });
+    chart.categories = 3;
+    chart.category_names = Some(vec!["Jan".into(), "Feb".into(), "MarchLong".into()]);
+    chart.legend = Some(LegendPlace::Bottom);
+    chart.series = vec![
+        Series {
+            name: Some("Alpha".into()),
+            fill: SeriesFill::Color(DrawColor::rgb(blue)),
+            values: vec![
+                Some(decimal("20")),
+                Some(decimal("40")),
+                Some(decimal("30")),
+            ],
+            labels: SeriesLabels::Hidden,
+        },
+        Series {
+            name: Some("Beta".into()),
+            fill: SeriesFill::Color(DrawColor::rgb(orange)),
+            values: vec![
+                Some(decimal("10")),
+                Some(decimal("20")),
+                Some(decimal("15")),
+            ],
+            labels: SeriesLabels::Hidden,
+        },
+    ];
+    chart
+}
+
+fn max_path_x_in(items: &[Item], color: Rgb) -> Length {
+    use f_office_paint::PathCommand;
+    items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Group(g) => g.items.as_slice(),
+            other => std::slice::from_ref(other),
+        })
+        .filter_map(|item| match item {
+            Item::Path(p) if p.color == color => Some(&p.commands),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|cmd| match cmd {
+            PathCommand::MoveTo(pt) | PathCommand::LineTo(pt) => Some(pt.x),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(Length::ZERO)
+}
+
+#[test]
+fn draws_area_chart_mid_cat_between_outlines_and_drop_lines() {
+    use crate::chart::BarStacking;
+
+    let blue = Rgb {
+        r: 0x44,
+        g: 0x72,
+        b: 0xC4,
+    };
+    let orange = Rgb {
+        r: 0xED,
+        g: 0x7D,
+        b: 0x31,
+    };
+    let drop_gray = Rgb {
+        r: 0x59,
+        g: 0x59,
+        b: 0x59,
+    };
+    let outline_navy = Rgb {
+        r: 0x1F,
+        g: 0x4E,
+        b: 0x79,
+    };
+
+    let (mid_items, _) = font_line_items(&area_test_chart(BarStacking::Clustered, true, true));
+    let (bet_items, _) = font_line_items(&area_test_chart(BarStacking::Clustered, false, false));
+    assert!(max_path_x_in(&mid_items, blue) > max_path_x_in(&bet_items, blue));
+
+    let area_group = mid_items
+        .iter()
+        .find_map(|item| match item {
+            Item::Group(g) if g.clip.is_some() => Some(g),
+            _ => None,
+        })
+        .expect("clipped area group");
+    assert!(
+        area_group
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Path(p) if p.color == outline_navy))
+    );
+    let drop_count = area_group
+        .items
+        .iter()
+        .filter(|i| matches!(i, Item::Rect(r) if r.color == drop_gray))
+        .count();
+    assert_eq!(drop_count, 3);
+
+    let blue_keys = mid_items
+        .iter()
+        .filter(|i| matches!(i, Item::Rect(r) if r.color == blue && r.width == r.height))
+        .count();
+    let orange_keys = mid_items
+        .iter()
+        .filter(|i| matches!(i, Item::Rect(r) if r.color == orange && r.width == r.height))
+        .count();
+    assert_eq!((blue_keys, orange_keys), (1, 1));
+}
+
+#[test]
+fn draws_stacked_and_percent_area_charts_with_data_labels() {
+    use crate::chart::{
+        BarStacking, DataLabelParts, DataLabelPosition, DataLabelText, LabelFormat, SeriesLabels,
+    };
+
+    let mut stacked = area_test_chart(BarStacking::Stacked, true, false);
+    for series in &mut stacked.series {
+        series.labels = SeriesLabels::Values(Box::new(DataLabelText {
+            position: DataLabelPosition::Default,
+            turn: crate::chart::DataLabelTurn::None,
+            size: 18,
+            font: FontRef::MinorLatin,
+            bold: false,
+            italic: false,
+            fill: None,
+            insets: Edges {
+                left: Length::ZERO,
+                top: Length::ZERO,
+                right: Length::ZERO,
+                bottom: Length::ZERO,
+            },
+            format: LabelFormat::all_digits(),
+            parts: DataLabelParts::default(),
+            show_default: true,
+            point_formats: Vec::new(),
+            point_overrides: Vec::new(),
+        }));
+    }
+    let mut stacked_items = Vec::new();
+    with_layout_on(
+        |p| {
+            p.with_variant(ChartPlotArea::FontLines)
+                .with_variant(ChartDataLabels::OuterEnd)
+        },
+        |layout| {
+            let frame = Edges {
+                left: Length::ZERO,
+                top: Length::ZERO,
+                right: points(432),
+                bottom: points(252),
+            };
+            let (items, _) = layout.columns(&stacked, frame).unwrap();
+            stacked_items = items;
+        },
+    );
+    let texts: Vec<&str> = stacked_items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Glyphs(run) => Some(run.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    for expected in ["20", "40", "30", "10", "15"] {
+        assert!(texts.contains(&expected), "missing data label {expected}");
+    }
+
+    let mut pct = area_test_chart(BarStacking::PercentStacked, true, false);
+    pct.value_format = LabelFormat::code("0%", crate::NumberSeparators::new('.', ',').unwrap());
+    let (pct_items, _) = font_line_items(&pct);
+    assert!(
+        pct_items
+            .iter()
+            .any(|i| matches!(i, Item::Glyphs(run) if run.text == "100%"))
+    );
+}
+
+#[test]
+fn scales_nonzero_auto_bounds_and_explicit_bound_headroom() {
+    use crate::chart::BarStacking;
+    let auto = [None; 3];
+    let cases: [AxisCase; 11] = [
+        // 5/6 threshold boundary on positive data: <= 5/6 stays at 0, > 5/6 moves above 0.
+        (&["83.33", "100"], auto, ["0", "120", "20", "0"]),
+        (&["83.34", "100"], auto, ["75", "105", "5", "75"]),
+        (&["88", "100"], auto, ["82", "102", "2", "82"]),
+        (&["90", "100"], auto, ["84", "102", "2", "84"]),
+        (&["95", "100"], auto, ["92", "101", "1", "92"]),
+        (
+            &["85.11", "85.40", "85.26"],
+            auto,
+            ["84.95", "85.45", "0.05", "84.95"],
+        ),
+        (&["92.14", "96.43", "97.02"], auto, ["89", "98", "1", "89"]),
+        // All-negative 5/6 symmetry.
+        (&["-100", "-84"], auto, ["-105", "-75", "5", "-75"]),
+        (&["-100", "-83"], auto, ["-120", "0", "20", "0"]),
+        // Explicit c:min headroom uses (most - set_min), and explicit c:max joins the 5/6 check.
+        (
+            &["60.6", "87.3"],
+            [Some("50"), None, None],
+            ["50", "90", "5", "50"],
+        ),
+        (
+            &["80", "88.4"],
+            [Some("50"), None, None],
+            ["50", "95", "5", "50"],
+        ),
+    ];
+    for (values, set, expected) in cases {
+        assert_eq!(
+            axis_of(values, set),
+            expected.map(str::to_owned),
+            "{values:?} {set:?}"
+        );
+    }
+    assert_eq!(
+        axis_of(&["84", "90"], [None, Some("100"), None]),
+        ["75", "100", "5", "75"].map(str::to_owned)
+    );
+
+    // Stacked charts always stay anchored at 0 even when cumulative totals exceed 5/6.
+    let mut stacked = three_reds(ChartGroup::Columns {
+        gap: 150,
+        overlap: 100,
+        stacking: BarStacking::Stacked,
+    });
+    stacked.categories = 2;
+    stacked.series = vec![
+        Series {
+            name: Some("S1".into()),
+            fill: SeriesFill::Color(DrawColor::rgb(Rgb::BLACK)),
+            values: vec![Some(decimal("50")), Some(decimal("52"))],
+            labels: crate::chart::SeriesLabels::Hidden,
+        },
+        Series {
+            name: Some("S2".into()),
+            fill: SeriesFill::Color(DrawColor::rgb(Rgb::BLACK)),
+            values: vec![Some(decimal("40")), Some(decimal("42"))],
+            labels: crate::chart::SeriesLabels::Hidden,
+        },
+    ];
+    let axis = ValueAxis::of(&stacked).unwrap();
+    assert_eq!(
+        [axis.low, axis.high, axis.unit, axis.crossing].map(all_digits),
+        ["0", "100", "10", "0"].map(str::to_owned)
+    );
+}
+
+/// Fixture chart with plot area `spPr`, legend box `spPr`, and series 0 bar outline.
+fn element_looks_chart() -> (Columns, [Rgb; 6]) {
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let colors = [
+        Rgb {
+            r: 0xF2,
+            g: 0xF2,
+            b: 0xF2,
+        }, // plot_bg
+        Rgb {
+            r: 0x22,
+            g: 0x44,
+            b: 0x66,
+        }, // plot_border
+        Rgb {
+            r: 0x83,
+            g: 0x3C,
+            b: 0x0C,
+        }, // bar_outline
+        Rgb {
+            r: 0xFF,
+            g: 0xF2,
+            b: 0xCC,
+        }, // legend_bg
+        Rgb {
+            r: 0xBF,
+            g: 0x90,
+            b: 0x00,
+        }, // legend_border
+        Rgb {
+            r: 0xD9,
+            g: 0xD9,
+            b: 0xD9,
+        }, // grid_rgb
+    ];
+    let line = |rgb, emus| Some((rgb, Length::from_emus(emus).unwrap()));
+    let mut chart = drawn_text_columns();
+    chart.gridlines = Some(ShapeLook::plain(
+        Geometry::Line,
+        None,
+        line(colors[5], 9_525),
+    ));
+    chart.plot_area_look = Some(Box::new(ShapeLook::plain(
+        Geometry::Rect,
+        Some(colors[0]),
+        line(colors[1], 12_700),
+    )));
+    chart.legend_box_look = Some(Box::new(ShapeLook::plain(
+        Geometry::Rect,
+        Some(colors[3]),
+        line(colors[4], 12_700),
+    )));
+    chart.series_outlines = vec![
+        Some(ShapeLook::plain(
+            Geometry::Rect,
+            None,
+            line(colors[2], 12_700),
+        )),
+        None,
+    ];
+    (chart, colors)
+}
+
+#[test]
+fn paints_plot_area_sppr_bar_outlines_and_legend_box_in_word_z_order() {
+    let (
+        chart,
+        [
+            plot_bg,
+            plot_border,
+            bar_outline,
+            legend_bg,
+            legend_border,
+            grid_rgb,
+        ],
+    ) = element_looks_chart();
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let mut painted = None;
+    with_layout_on(
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| painted = layout.columns(&chart, frame),
+    );
+    let (items, drawn) = painted.unwrap();
+    assert!(drawn.axes_and_legend);
+
+    let rect_idx = |color| {
+        items
+            .iter()
+            .position(|it| matches!(it, Item::Rect(r) if r.color == color))
+            .unwrap()
+    };
+    let idx_bars = items
+        .iter()
+        .position(|it| matches!(it, Item::Group(g) if g.clip.is_some()))
+        .unwrap();
+    let order = [
+        rect_idx(plot_bg),
+        rect_idx(grid_rgb),
+        rect_idx(plot_border),
+        idx_bars,
+        rect_idx(legend_bg),
+        rect_idx(legend_border),
+        rect_idx(bar_outline),
+    ];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+
+    let Item::Group(bars_group) = &items[idx_bars] else {
+        unreachable!();
+    };
+    let bar_outline_rects = bars_group
+        .items
+        .iter()
+        .filter(|it| matches!(it, Item::Rect(r) if r.color == bar_outline))
+        .count();
+    assert!(bar_outline_rects >= 4);
+}
+
+#[test]
+fn paints_legend_box_sppr_at_every_automatic_position() {
+    let (mut chart, [_, _, _, legend_bg, legend_border, _]) = element_looks_chart();
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    for place in [
+        LegendPlace::Bottom,
+        LegendPlace::Top,
+        LegendPlace::Right,
+        LegendPlace::Left,
+        LegendPlace::TopRight,
+    ] {
+        chart.legend = Some(place);
+        let mut out = None;
+        with_layout_on(
+            |p| p.with_variant(ChartPlotArea::FontLines),
+            |layout| out = layout.columns(&chart, frame),
+        );
+        let (items, _) = out.unwrap();
+        let has = |color| {
+            items
+                .iter()
+                .any(|it| matches!(it, Item::Rect(r) if r.color == color))
+        };
+        assert_eq!(
+            (has(legend_bg), has(legend_border)),
+            (true, true),
+            "{place:?}"
+        );
+    }
+}
+
+#[test]
+fn formats_bar_data_labels_with_per_point_format_overrides() {
+    let separators = crate::NumberSeparators::new('.', ',').unwrap();
+    let mut chart = labelled_columns(decimal("2.085"), (Length::ZERO, Length::ZERO));
+    chart.legend = None;
+    chart.series[0].values = vec![Some(decimal("2.085")), Some(decimal("559.924"))];
+    chart.series[1].labels = crate::chart::SeriesLabels::Hidden;
+    let SeriesLabels::Values(labels) = &mut chart.series[0].labels else {
+        panic!("expected value labels");
+    };
+    labels.point_formats = vec![(1, crate::chart::LabelFormat::code("0", separators).unwrap())];
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let mut out = None;
+    with_layout_on(
+        |p| {
+            p.with_variant(ChartPlotArea::FontLines)
+                .with_variant(ChartDataLabels::OuterEnd)
+        },
+        |layout| out = layout.columns(&chart, frame),
+    );
+    let (items, drawn) = out.unwrap();
+    assert!(drawn.data_labels);
+    let texts: Vec<String> = items
+        .into_iter()
+        .filter_map(|it| match it {
+            Item::Glyphs(run) => Some(run.text),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "2.085"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "560"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "559.924"), "{texts:?}");
+}
+
+#[test]
+fn shapes_and_paints_multiface_chart_text_continuously_upright_and_turned() {
+    use super::categories::UPWARD;
+    use super::labels::{ChartText, ChartTextRun};
+    use f_office_fonts::FontId;
+
+    let make = || ChartText {
+        runs: vec![
+            ChartTextRun {
+                font: FontId::from_index(1),
+                size: points(9),
+                glyphs: vec![(10, "A".into())],
+                advances: vec![points(6)],
+            },
+            ChartTextRun {
+                font: FontId::from_index(2),
+                size: points(9),
+                glyphs: vec![(20, "\u{4E2D}".into())],
+                advances: vec![points(9)],
+            },
+        ],
+        lead: points(2),
+        trail: Length::ZERO,
+    };
+    let text = make();
+    assert_eq!(text.width(), points(17));
+
+    // Upright multi-face text emits one GlyphRun per face with continuous x advance.
+    let items = text.into_items(points(10), points(50), Rgb::BLACK).unwrap();
+    let [Item::Glyphs(r0), Item::Glyphs(r1)] = items.as_slice() else {
+        panic!("expected two face runs: {items:?}");
+    };
+    assert_eq!(
+        (
+            r0.font,
+            r0.glyphs[0].x,
+            r0.glyphs[0].y,
+            r1.font,
+            r1.glyphs[0].x,
+            r1.glyphs[0].y,
+        ),
+        (
+            FontId::from_index(1),
+            points(12),
+            points(50),
+            FontId::from_index(2),
+            points(18),
+            points(50),
+        )
+    );
+
+    // Rotated multi-face text advances `reached` continuously across face boundaries.
+    let turned = make()
+        .into_turned_items((points(30), points(100)), (UPWARD, Rgb::BLACK), |reached| {
+            Some((Length::ZERO, -reached))
+        })
+        .unwrap();
+    let [Item::Glyphs(t0), Item::Glyphs(t1)] = turned.as_slice() else {
+        panic!("expected two turned face runs: {turned:?}");
+    };
+    assert_eq!(
+        (t0.font, t0.glyphs[0].y, t1.font, t1.glyphs[0].y),
+        (
+            FontId::from_index(1),
+            points(98),
+            FontId::from_index(2),
+            points(92)
+        )
+    );
+}
+
+fn clamped_manual_inner_plot(
+    frame: Edges<Length>,
+    edges: crate::chart::LayoutBox,
+    positive_only: bool,
+) -> (Edges<Length>, Length, SideLines) {
+    use crate::chart::{PlotLayout, PlotPlace};
+
+    let mut chart = drawn_text_columns();
+    chart.title = None;
+    chart.legend = None;
+    chart.series[0].values = if positive_only {
+        vec![
+            Some(decimal("10")),
+            Some(decimal("25")),
+            Some(decimal("40")),
+        ]
+    } else {
+        vec![
+            Some(decimal("-3000")),
+            Some(decimal("2000")),
+            Some(decimal("5000")),
+        ]
+    };
+    chart.plot_place = PlotPlace::Manual(PlotLayout { inner: true, edges });
+    let mut out = None;
+    with_layout_on(
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| {
+            let (axis, _, plot) = layout
+                .font_line_axes_and_plot(&chart, frame)
+                .expect("clamped manual inner plot");
+            let lines = layout.label_lines(&chart).unwrap();
+            let sides = layout.plot_side_lines(&chart, lines).unwrap();
+            let widest = layout.widest_label(&chart, &axis).unwrap();
+            out = Some((plot, widest + sides.left.label_gap().unwrap(), sides));
+        },
+    );
+    out.unwrap()
+}
+
+#[test]
+fn clamps_manual_inner_plot_area_into_frame_preserving_span_until_collision() {
+    use crate::chart::LayoutBox;
+    use crate::params::CHART_LINES_OUTER_GAP;
+
+    let frame = Edges {
+        left: points(72),
+        top: points(85),
+        right: points(504),
+        bottom: points(337),
+    };
+    let box_of = |x: &str, y: &str, w: &str, h: &str| LayoutBox {
+        x: decimal(x),
+        y: decimal(y),
+        w: decimal(w),
+        h: decimal(h),
+    };
+
+    let ctrl_box = box_of("0.15", "0.10", "0.75", "0.70");
+    let (ctrl_plot, labels, sides) = clamped_manual_inner_plot(frame, ctrl_box, false);
+    assert_eq!(ctrl_plot, layout_edges(frame, ctrl_box).unwrap());
+
+    let left_box = box_of("0.01", "0.10", "0.80", "0.70");
+    let (left_plot, _, _) = clamped_manual_inner_plot(frame, left_box, false);
+    let min_left = frame.left + CHART_LINES_OUTER_GAP + labels;
+    let raw_left = layout_edges(frame, left_box).unwrap();
+    let (collide_plot, _, _) =
+        clamped_manual_inner_plot(frame, box_of("0.02", "0.10", "0.95", "0.70"), false);
+    assert_eq!(
+        (
+            left_plot.left,
+            left_plot.right - left_plot.left,
+            collide_plot.left,
+            collide_plot.right,
+        ),
+        (
+            min_left,
+            raw_left.right - raw_left.left,
+            min_left,
+            frame.right
+        )
+    );
+
+    let right_box = box_of("0.20", "0.10", "0.82", "0.70");
+    let (right_plot, _, _) = clamped_manual_inner_plot(frame, right_box, false);
+    let raw_right = layout_edges(frame, right_box).unwrap();
+    let (tall_plot, _, _) =
+        clamped_manual_inner_plot(frame, box_of("0.15", "0.005", "0.70", "0.95"), true);
+    assert_eq!(
+        (
+            right_plot.right,
+            right_plot.right - right_plot.left,
+            tall_plot.top,
+            tall_plot.bottom,
+        ),
+        (
+            frame.right,
+            raw_right.right - raw_right.left,
+            frame.top + sides.left.line.div_toward_zero(2),
+            frame.bottom - (CHART_LINES_OUTER_GAP + sides.below.band() + sides.below.top_part()),
+        )
+    );
+}
+
+#[test]
+fn widens_horizontal_bar_left_wrap_cap_when_value_axis_is_deleted() {
+    use crate::chart::{BarStacking, ChartGroup};
+    use crate::params::{CHART_LINES_LABEL_START, CHART_PLOT_RIGHT};
+    use crate::quirks::ChartHorizontalBars;
+
+    let frame = Edges {
+        left: points(72),
+        top: points(85),
+        right: points(504),
+        bottom: points(337),
+    };
+    let mut shown = drawn_text_columns();
+    shown.group = ChartGroup::Bars {
+        gap: 150,
+        overlap: 0,
+        stacking: BarStacking::Clustered,
+    };
+    shown.title = None;
+    shown.legend = None;
+    let mut deleted = shown.clone();
+    deleted.axis_forms.value_deleted = true;
+
+    with_layout_on(
+        |p| {
+            p.with_variant(ChartPlotArea::FontLines)
+                .with_variant(ChartHorizontalBars::Turned)
+        },
+        |layout| {
+            let lines = layout.label_lines(&shown).unwrap();
+            let gap = lines.label_gap().unwrap();
+            let cap_shown = layout.horizontal_label_cap(&shown, None, frame).unwrap();
+            let cap_deleted = layout.horizontal_label_cap(&deleted, None, frame).unwrap();
+            let half = (frame.right - frame.left).div_toward_zero(2);
+            assert_eq!(
+                (cap_shown, cap_deleted),
+                (
+                    half - CHART_LINES_LABEL_START - gap,
+                    half - CHART_PLOT_RIGHT
+                )
+            );
+            assert!(cap_deleted > cap_shown);
+        },
+    );
+}
+
+#[test]
+fn places_left_axis_title_after_non_overlay_left_legend() {
+    use crate::chart::{AxisTitle, AxisTitles, LegendPlace, TitleAlong, TitleText};
+    use crate::params::CHART_VALUE_TITLE_LEFT;
+
+    let frame = Edges {
+        left: points(72),
+        top: points(85),
+        right: points(504),
+        bottom: points(337),
+    };
+    let make_chart = |overlay| {
+        let mut chart = drawn_text_columns();
+        chart.title = None;
+        chart.legend = Some(LegendPlace::Left);
+        chart.legend_overlay = overlay;
+        chart.axis_titles = AxisTitles::Drawn {
+            value: Some(Box::new(AxisTitle {
+                size: 20,
+                text: TitleText {
+                    lines: vec!["Revenue".to_owned()],
+                    font: chart.font.clone(),
+                    bold: false,
+                    italic: false,
+                    fill: None,
+                    styled_lines: None,
+                },
+                corner: None,
+                along: TitleAlong::Middle,
+                overlay: false,
+            })),
+            category: None,
+        };
+        chart
+    };
+    let non_overlay = make_chart(false);
+    let overlay = make_chart(true);
+
+    with_layout_on(
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| {
+            let axis = ValueAxis::of(&non_overlay).unwrap();
+            let leg_lines = layout.legend_lines(&non_overlay).unwrap();
+            let side = layout.side_legend(&non_overlay, leg_lines).unwrap();
+
+            let (left_non_overlay, _) = layout
+                .left_axis_title_anchor(
+                    &non_overlay,
+                    None,
+                    (&axis, frame, frame),
+                    (points(30), points(12)),
+                )
+                .unwrap();
+            let (left_overlay, _) = layout
+                .left_axis_title_anchor(
+                    &overlay,
+                    None,
+                    (&axis, frame, frame),
+                    (points(30), points(12)),
+                )
+                .unwrap();
+            assert_eq!(left_overlay, frame.left + CHART_VALUE_TITLE_LEFT);
+            assert_eq!(left_non_overlay, frame.left + side + CHART_VALUE_TITLE_LEFT);
+        },
+    );
+}
+
+#[test]
+fn paints_3d_column_data_table_on_front_and_reverses_stacked_rows() {
+    use crate::chart::{ColumnView, DataTable, DataTableBorders, WallLook};
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let border_rgb = Rgb {
+        r: 0x86,
+        g: 0x86,
+        b: 0x86,
+    };
+    let make = |stacking| {
+        let mut chart = three_reds(ChartGroup::Columns3D {
+            gap: 150,
+            gap_depth: 150,
+            stacking,
+            view: ColumnView {
+                tilt: 15,
+                turn: 20,
+                depth: 100,
+                height_percent: None,
+            },
+            walls: Box::new([
+                WallLook::default(),
+                WallLook::default(),
+                WallLook::default(),
+            ]),
+        });
+        chart.legend = None;
+        chart.title = None;
+        chart.category_names = Some(vec!["Q1".into(), "Q2".into()]);
+        chart.series.truncate(2);
+        chart.series[0].name = Some("Alpha".into());
+        chart.series[1].name = Some("Beta".into());
+        chart.data_table = Some(Box::new(DataTable {
+            borders: DataTableBorders {
+                horz: true,
+                vert: true,
+                outline: true,
+            },
+            keys: true,
+            border: ShapeLook::plain(Geometry::Line, None, Some((border_rgb, points(1)))),
+            text_size: 20,
+            text_font: crate::props::FontRef::MinorLatin,
+            text_fill: None,
+            bold: false,
+            italic: false,
+        }));
+        chart
+    };
+    let render = |chart: &Columns| {
+        let mut out = None;
+        with_layout_on(
+            |p| {
+                p.with_variant(ChartPlotArea::FontLines)
+                    .with_variant(crate::quirks::ChartColumns3D::Picture)
+            },
+            |layout| {
+                let frame = Edges {
+                    left: Length::ZERO,
+                    top: Length::ZERO,
+                    right: points(432),
+                    bottom: points(252),
+                };
+                out = layout.columns(chart, frame);
+            },
+        );
+        out.unwrap()
+    };
+
+    let (clustered_items, clustered_drawn) = render(&make(BarStacking::Clustered));
+    let (stacked_items, stacked_drawn) = render(&make(BarStacking::Stacked));
+    let borders: usize = clustered_items
+        .iter()
+        .filter(|item| matches!(item, Item::Rect(rect) if rect.color == border_rgb))
+        .count();
+    let y_of = |items: &[Item], name: &str| {
+        runs_of(items)
+            .into_iter()
+            .find(|(text, _, _)| *text == name)
+            .map(|(_, _, y)| y)
+            .unwrap()
+    };
+    // 3-D omits the top horizontal border (7 border rects instead of 8 for 2x2 table),
+    // draws Alpha above Beta when clustered, and reverses to Beta above Alpha when stacked.
+    assert!(clustered_drawn.axes_and_legend);
+    assert!(stacked_drawn.axes_and_legend);
+    assert_eq!(borders, 7);
+    assert!(y_of(&clustered_items, "Alpha") < y_of(&clustered_items, "Beta"));
+    assert!(y_of(&stacked_items, "Beta") < y_of(&stacked_items, "Alpha"));
+}
+
+#[test]
+fn handles_widely_separated_decimal_exponents_without_i128_overflow() {
+    let tiny = decimal("-2.9902139269342621E-33");
+    let big = decimal("8.456497361030959");
+    let low = decimal("-8.377176389004656");
+
+    // Axis scaling with a 1e-33 residual alongside O(10) values does not overflow i128.
+    let mut chart = three_reds(ChartGroup::Columns {
+        gap: 150,
+        overlap: 0,
+        stacking: BarStacking::Clustered,
+    });
+    chart.series.truncate(1);
+    chart.series[0].values = vec![Some(big), Some(tiny), Some(low)];
+    chart.categories = 3;
+    let axis = ValueAxis::of(&chart).expect("value axis should not overflow on 1e-33 residual");
+    assert_eq!(
+        (axis.low, axis.high, axis.unit),
+        (decimal("-10"), decimal("10"), decimal("2"))
+    );
+
+    // sum() and share() handle extreme exponent gaps without overflowing.
+    assert_eq!(super::sum(decimal("10"), tiny), Some(decimal("10")));
+    assert_eq!(
+        super::share(points(200), tiny, decimal("20")),
+        Some(Length::ZERO)
+    );
+    assert_eq!(
+        super::share(points(200), decimal("5"), decimal("20")),
+        Some(points(50))
+    );
+
+    // 100%-stacked bars tolerate a 1e-33 residual alongside O(1) values.
+    let mut pct = three_reds(ChartGroup::Columns {
+        gap: 150,
+        overlap: 100,
+        stacking: BarStacking::PercentStacked,
+    });
+    pct.series[0].values = vec![Some(decimal("5"))];
+    pct.series[1].values = vec![Some(decimal("5"))];
+    pct.series[2].values = vec![Some(decimal("1E-33"))];
+    pct.categories = 1;
+    let segs = super::bars::stacked_segments(&pct)
+        .expect("percent-stacked bars should not overflow on 1e-33 residual");
+    assert_eq!(segs.get(0, 0), Some((decimal("0"), decimal("0.5"))));
+    assert_eq!(segs.get(1, 0), Some((decimal("0.5"), decimal("1"))));
+}
+
+/// Renders a 2-bar (positive + negative) column chart with turned data labels and returns its
+/// rotated glyph runs.
+fn rotated_column_label_runs(
+    turn: crate::chart::DataLabelTurn,
+    position: crate::chart::DataLabelPosition,
+) -> Vec<f_office_paint::GlyphRun> {
+    use crate::chart::SeriesLabels;
+
+    let mut chart = three_reds(ChartGroup::Columns {
+        gap: 150,
+        overlap: 0,
+        stacking: BarStacking::Clustered,
+    });
+    chart.series.truncate(1);
+    chart.series[0].values = vec![Some(decimal("890")), Some(decimal("-320.5"))];
+    chart.categories = 2;
+    chart.category_names = Some(vec!["Q1".into(), "Q2".into()]);
+    let mut lbl = outside_end_values_text();
+    lbl.position = position;
+    lbl.turn = turn;
+    chart.series[0].labels = SeriesLabels::Values(Box::new(lbl));
+
+    let frame = Edges {
+        left: points(72),
+        top: points(85),
+        right: points(504),
+        bottom: points(337),
+    };
+    let mut out = Vec::new();
+    with_layout_on(
+        |p| {
+            p.with_variant(ChartPlotArea::FontLines)
+                .with_variant(ChartDataLabels::OuterEnd)
+        },
+        |layout| {
+            let (items, drawn) = layout.columns(&chart, frame).unwrap();
+            assert!(drawn.data_labels);
+            out = items
+                .into_iter()
+                .filter_map(|item| match item {
+                    Item::Glyphs(run) if run.turn.is_some() => Some(run),
+                    _ => None,
+                })
+                .collect();
+        },
+    );
+    out
+}
+
+#[test]
+fn places_upward_and_downward_rotated_column_data_labels_and_clamps_to_frame() {
+    use crate::chart::{DataLabelPosition, DataLabelTurn};
+
+    let up_out = rotated_column_label_runs(DataLabelTurn::Upward, DataLabelPosition::OutsideEnd);
+    let down_out =
+        rotated_column_label_runs(DataLabelTurn::Downward, DataLabelPosition::OutsideEnd);
+    assert_eq!(
+        (
+            up_out.len(),
+            down_out.len(),
+            up_out[0].turn,
+            down_out[0].turn
+        ),
+        (
+            2,
+            2,
+            Some(super::categories::UPWARD),
+            Some(super::categories::DOWNWARD)
+        )
+    );
+    assert_eq!(
+        (
+            up_out[0].glyphs[0].y > up_out[0].glyphs.last().unwrap().y,
+            down_out[0].glyphs[0].y < down_out[0].glyphs.last().unwrap().y,
+            up_out[0].glyphs[0].x > down_out[0].glyphs[0].x,
+            up_out[1].glyphs[0].y <= points(337),
+            down_out[1].glyphs.last().unwrap().y <= points(337),
+        ),
+        (true, true, true, true, true)
+    );
+    for pos in [
+        DataLabelPosition::Center,
+        DataLabelPosition::InsideEnd,
+        DataLabelPosition::InsideBase,
+    ] {
+        let runs = rotated_column_label_runs(DataLabelTurn::Upward, pos);
+        assert_eq!(runs.len(), 2, "expected 2 rotated labels for {pos:?}");
+    }
+}
+
+/// Builds an unoutlined 3-D `PiePicture` for layout unit tests.
+fn plain_pie_picture(
+    plot: Edges<Length>,
+    view: crate::chart::PieView,
+    angles: &[(i64, i64)],
+    colors: &[Rgb],
+    explosions: &[u32],
+) -> super::pie::PiePicture {
+    let strokes = vec![crate::layout::decisions::SliceStroke::None; colors.len()];
+    super::pie::PiePicture::of(plot, view, angles, (colors, &strokes), explosions).unwrap()
+}
+
+#[test]
+fn draws_3d_pie_slice_outlines_under_round_joins_and_skips_under_unknown() {
+    use crate::chart::{LineJoin, PieExplosion, PieLabelPlace, PieView, SliceOutline};
+    use crate::quirks::ChartSliceOutline;
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let mut chart = three_reds(ChartGroup::Pie {
+        first_angle: 0,
+        view: Some(PieView {
+            tilt: 30,
+            field_of_view: 0,
+        }),
+        fills: vec![
+            DrawColor::rgb(Rgb {
+                r: 68,
+                g: 114,
+                b: 196,
+            }),
+            DrawColor::rgb(Rgb {
+                r: 237,
+                g: 125,
+                b: 49,
+            }),
+        ],
+        outlines: vec![
+            Some(SliceOutline {
+                look: ShapeLook::plain(Geometry::Line, None, Some((Rgb::WHITE, points(2)))),
+                join: LineJoin::Unwritten,
+                solid_fill: true,
+                dashed: false,
+            }),
+            None,
+        ],
+        labels: PieLabelPlace::Center,
+        explosion: PieExplosion {
+            series: 0,
+            slices: vec![0, 0],
+        },
+    });
+    chart.series.truncate(1);
+    chart.series[0].values = vec![Some(decimal("60")), Some(decimal("40"))];
+    chart.categories = 2;
+    chart.category_names = Some(vec!["A".into(), "B".into()]);
+
+    let run = |mode: ChartSliceOutline| {
+        let mut res = None;
+        with_layout_on(
+            |p| p.with_variant(ChartPlotArea::FontLines).with_variant(mode),
+            |layout| {
+                let frame = Edges {
+                    left: Length::ZERO,
+                    top: Length::ZERO,
+                    right: points(432),
+                    bottom: points(252),
+                };
+                res = layout.columns(&chart, frame);
+            },
+        );
+        let (items, drawn) = res.unwrap();
+        let bytes = items
+            .into_iter()
+            .find_map(|item| match item {
+                Item::Image(img) => Some(img.image.data),
+                _ => None,
+            })
+            .unwrap();
+        let raw = bytes.bytes().unwrap();
+        let rgba = f_office_effects::draw(&raw, u64::MAX).unwrap();
+        let white_px = rgba
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px == [255, 255, 255, 255])
+            .count();
+        (drawn.slice_outlines, white_px)
+    };
+
+    let (ok, white_drawn) = run(ChartSliceOutline::RoundJoins);
+    let (ok_unk, white_unk) = run(ChartSliceOutline::Unknown);
+    assert_eq!((ok, ok_unk, white_unk), (true, false, 0));
+    assert!(
+        white_drawn > 500,
+        "expected white 3-D outline pixels, got {white_drawn}"
+    );
+}
+
+#[test]
+fn skips_and_truncates_dense_horizontal_bar_category_labels() {
+    let make_bars = |cats: Vec<String>, skip: Option<u32>| {
+        let count = cats.len();
+        let mut chart = Columns {
+            group: ChartGroup::Bars {
+                stacking: BarStacking::Clustered,
+                gap: 150,
+                overlap: 0,
+            },
+            categories: count,
+            category_names: Some(cats),
+            title: None,
+            legend: None,
+            axis_forms: AxisForms {
+                category_label_skip: skip,
+                ..AxisForms::default()
+            },
+            ..columns(150, 0)
+        };
+        chart.series.truncate(1);
+        chart.series[0].values = (0..count)
+            .map(|i| Some(decimal(&format!("{}", 10 + i))))
+            .collect();
+        chart
+    };
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(98),
+    };
+    let row_cats = |n: usize| -> Vec<String> { (1..=n).map(|i| format!("Row {i:02}")).collect() };
+    let mut blank_first = row_cats(8);
+    blank_first[0].clear();
+    let long_eight = (1..=8)
+        .map(|i| {
+            format!("Category {i:02} descriptive long multi-word label forcing wrap across lines")
+        })
+        .collect();
+
+    let drawn_left = |chart: &Columns| {
+        let mut res = None;
+        with_layout_on(
+            |p| {
+                p.with_variant(ChartPlotArea::FontLines)
+                    .with_variant(crate::quirks::ChartHorizontalBars::Turned)
+            },
+            |layout| res = layout.columns(chart, frame),
+        );
+        let (items, drawn) = res.unwrap();
+        let texts: Vec<String> = runs_of(&items)
+            .into_iter()
+            .filter(|(t, _, _)| t.starts_with("Row ") || t.starts_with("Category "))
+            .map(|(t, _, _)| t.to_owned())
+            .collect();
+        (drawn.axes_and_legend, texts)
+    };
+
+    let (ok8, labels8) = drawn_left(&make_bars(row_cats(8), None));
+    let (ok30, labels30) = drawn_left(&make_bars(row_cats(30), None));
+    let (ok_blank, labels_blank) = drawn_left(&make_bars(blank_first, None));
+    let (ok_skip, labels_skip) = drawn_left(&make_bars(row_cats(6), Some(2)));
+    let (ok_long, labels_long) = drawn_left(&make_bars(long_eight, None));
+    assert!(ok8 && ok30 && ok_blank && ok_skip && ok_long);
+    assert_eq!(labels8, ["Row 01", "Row 03", "Row 05", "Row 07"]);
+    assert_eq!(
+        labels30,
+        ["Row 01", "Row 06", "Row 11", "Row 16", "Row 21", "Row 26"]
+    );
+    assert_eq!(labels_blank.len(), 7);
+    assert_eq!(labels_skip, ["Row 01", "Row 03", "Row 05"]);
+    assert_eq!(labels_long.len(), 4);
+    assert!(labels_long.iter().all(|s| s.ends_with('\u{2026}')));
+}
+
+#[test]
+fn draws_coexisting_primary_and_secondary_display_unit_labels() {
+    use crate::chart::{AxisTitle, AxisTitles, TitleAlong, TitleText};
+    use crate::quirks::ChartUnitLabel;
+    let make_label = |text: &str, along: TitleAlong| {
+        Box::new(AxisTitle {
+            size: 20,
+            text: TitleText {
+                lines: vec![text.to_owned()],
+                font: crate::props::FontRef::MinorLatin,
+                bold: false,
+                italic: false,
+                fill: None,
+                styled_lines: None,
+            },
+            corner: None,
+            along,
+            overlay: false,
+        })
+    };
+    let mut chart =
+        combo_with_secondary_title(None, Some(secondary_title(&["Unit Count"], true, None)));
+    chart.axis_titles = AxisTitles::Drawn {
+        value: Some(make_label("Total Sales", TitleAlong::Middle)),
+        category: None,
+    };
+    chart.display_units = Some(DisplayUnits {
+        unit: decimal("1000000000"),
+        label: true,
+    });
+    chart.unit_label = Some(make_label("Billions", TitleAlong::BelowTop));
+    if let Some(sec) = chart.secondary_axis.as_deref_mut() {
+        sec.display_units = Some(DisplayUnits {
+            unit: decimal("1000000"),
+            label: true,
+        });
+        sec.unit_label = Some(make_label("Millions", TitleAlong::BelowTop));
+    }
+    chart.series[0].values = vec![Some(decimal("120000000000")), Some(decimal("240000000000"))];
+    chart.series[1].values = vec![Some(decimal("40000000")), Some(decimal("65000000"))];
+
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(480),
+        bottom: points(300),
+    };
+    let mut res = None;
+    with_layout_on(
+        |p| {
+            p.with_variant(ChartPlotArea::FontLines)
+                .with_variant(crate::quirks::ChartDisplayUnits::Divided)
+                .with_variant(ChartUnitLabel::TopOfAxis)
+        },
+        |layout| res = layout.columns(&chart, frame),
+    );
+    let (items, drawn) = res.unwrap();
+    assert!(drawn.units.labels && drawn.axes_and_legend);
+    let runs = runs_of(&items);
+    let find_x = |needle: &str| {
+        runs.iter()
+            .find(|(t, _, _)| *t == needle)
+            .map(|(_, x, y)| (*x, *y))
+            .unwrap()
+    };
+    let (left_title_x, left_title_y) = find_x("Total Sales");
+    let (left_unit_x, left_unit_y) = find_x("Billions");
+    let (right_unit_x, right_unit_y) = find_x("Millions");
+    let (right_title_x, right_title_y) = find_x("Unit Count");
+    // Primary unit label stands right of primary title; secondary unit label stands left of secondary title.
+    assert!(left_title_x < left_unit_x);
+    assert!(right_unit_x < right_title_x);
+    // Both unit labels stand near the top of the axis (above the centered axis titles).
+    assert!(left_unit_y < left_title_y && right_unit_y < right_title_y);
 }

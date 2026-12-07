@@ -698,24 +698,27 @@ pub enum TextDirection {
     /// left to right (`btLr`).
     BottomToTop,
     /// Turned a quarter to the right: the text reads from top to bottom, and the lines stack
-    /// from right to left (`tbRl`).
+    /// from right to left (`tbRl`, `rl`).
     TopToBottom,
+    /// Turned a quarter to the right with East Asian glyphs standing upright: the text reads from
+    /// top to bottom, and the lines stack from right to left (`tbRlV`, `rlV`).
+    EastAsianTopToBottom,
 }
 
 /// `ST_TextDirection` of a cell, with the names of ECMA-376 first edition beside those of the
-/// Strict schema: the directions other than upright, `btLr` and `tbRl` are drawn upright, and so
-/// are `lr` and `rl`, the Strict names of `btLr` and `tbRl`.
+/// Strict schema: the directions other than upright, `btLr`, `tbRl`, `rl`, `tbRlV` and `rlV` are
+/// drawn upright.
 pub(crate) const TEXT_DIRECTION: &Values<TextDirection> = &Values::new(&[
     own("lrTb", TextDirection::Upright),
     own("tb", TextDirection::Upright),
     own("btLr", TextDirection::BottomToTop),
     own("tbRl", TextDirection::TopToBottom),
+    own("rl", TextDirection::TopToBottom),
+    own("tbRlV", TextDirection::EastAsianTopToBottom),
+    own("rlV", TextDirection::EastAsianTopToBottom),
     another("lr", TextDirection::Upright),
-    another("rl", TextDirection::Upright),
     another("lrTbV", TextDirection::Upright),
     another("tbV", TextDirection::Upright),
-    another("tbRlV", TextDirection::Upright),
-    another("rlV", TextDirection::Upright),
     another("tbLrV", TextDirection::Upright),
     another("lrV", TextDirection::Upright),
 ]);

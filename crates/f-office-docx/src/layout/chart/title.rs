@@ -62,7 +62,12 @@ impl Layout<'_> {
         for shaped in lines {
             if let Some(shaped) = shaped {
                 let width = shaped.width();
-                items.push(shaped.item(middle - width.div_toward_zero(2), baseline, color)?);
+                shaped.push_items(
+                    middle - width.div_toward_zero(2),
+                    baseline,
+                    color,
+                    &mut items,
+                )?;
             }
             baseline += line;
         }
@@ -92,7 +97,8 @@ impl Layout<'_> {
             let mut cursor = middle - line.width.div_toward_zero(2);
             for run in line.runs {
                 let width = run.text.width();
-                items.push(run.text.item(cursor, baseline, run.color)?);
+                run.text
+                    .push_items(cursor, baseline, run.color, &mut items)?;
                 cursor += width;
             }
             box_top += line.height;
@@ -100,21 +106,28 @@ impl Layout<'_> {
         Some(items)
     }
 
-    /// The rooms that the chart's axis titles take from the plot area, at its left and at its
-    /// bottom: each the sum of its lines' single-line heights (including empty paragraphs) plus
-    /// [`CHART_AXIS_TITLE_GAP`], or nothing without the title. Manual-layout axis titles still
-    /// reserve this room from an automatic plot area.
+    /// The rooms that the chart's axis titles (and any enabled primary left display unit label)
+    /// take from the plot area, at its left and at its bottom: each the sum of its lines'
+    /// single-line heights (including empty paragraphs) plus [`CHART_AXIS_TITLE_GAP`], or nothing
+    /// without the title. Manual-layout axis titles and unit labels still reserve this room from
+    /// an automatic plot area.
     pub(super) fn axis_title_rooms(&mut self, chart: &Columns) -> Option<(Length, Length)> {
         let (left, bottom) = chart.axis_titles.sides(&chart.group)?;
-        let mut room = |title: Option<&AxisTitle>| {
-            title
-                .filter(|title| !title.overlay)
-                .map_or(Some(Length::ZERO), |title| {
-                    let block = self.axis_title_block_height(title)?;
-                    Some(block + CHART_AXIS_TITLE_GAP)
-                })
+        let mut left_room = self.single_axis_title_room(left)?;
+        if chart.draw_unit_labels
+            && let Some(unit) = chart.unit_label.as_deref()
+        {
+            left_room += self.axis_title_block_height(unit)? + CHART_AXIS_TITLE_GAP;
+        }
+        Some((left_room, self.single_axis_title_room(bottom)?))
+    }
+
+    /// Room reserved by one optional non-overlaid axis title (`block_height + gap`, or zero).
+    fn single_axis_title_room(&mut self, title: Option<&AxisTitle>) -> Option<Length> {
+        let Some(title) = title.filter(|title| !title.overlay) else {
+            return Some(Length::ZERO);
         };
-        Some((room(left)?, room(bottom)?))
+        Some(self.axis_title_block_height(title)? + CHART_AXIS_TITLE_GAP)
     }
 
     /// Total line-box stack height of an axis title (`N * single_line` for uniform titles, or the
@@ -131,22 +144,24 @@ impl Layout<'_> {
         single.checked_mul(count)
     }
 
-    /// The room that the chart's secondary right value-axis title takes from `plot.right`: the
-    /// sum of its lines' heights plus [`CHART_AXIS_TITLE_GAP`], or zero without one.
+    /// The room that the chart's secondary right value-axis title and any enabled display unit
+    /// label take from `plot.right`: the sum of each element's lines' heights plus
+    /// [`CHART_AXIS_TITLE_GAP`], or zero without either.
     pub(super) fn secondary_axis_title_room(&mut self, chart: &Columns) -> Option<Length> {
-        let Some(sec_title) = chart
-            .secondary_axis
-            .as_deref()
-            .and_then(|sec| sec.title.as_ref())
-            .filter(|sec| !sec.title.overlay)
-        else {
+        let Some(sec) = chart.secondary_axis.as_deref() else {
             return Some(Length::ZERO);
         };
-        Some(self.axis_title_block_height(&sec_title.title)? + CHART_AXIS_TITLE_GAP)
+        let mut room = self.single_axis_title_room(sec.title.as_ref().map(|t| &t.title))?;
+        if chart.draw_unit_labels
+            && let Some(unit) = sec.unit_label.as_deref()
+        {
+            room += self.axis_title_block_height(unit)? + CHART_AXIS_TITLE_GAP;
+        }
+        Some(room)
     }
 
-    /// The items of the secondary right value-axis title beside `plot` in `frame`, reading upward
-    /// (`-90°`) or downward (`+90°`), or empty without one.
+    /// The items of the secondary right value-axis title and any enabled display unit label
+    /// beside `plot` in `frame`, or empty without either.
     pub(super) fn secondary_axis_title_items(
         &mut self,
         chart: &Columns,
@@ -154,26 +169,56 @@ impl Layout<'_> {
         plot: Edges<Length>,
         frame: Edges<Length>,
     ) -> Option<Vec<Item>> {
-        let Some(sec_title) = chart
-            .secondary_axis
-            .as_deref()
-            .and_then(|sec| sec.title.as_ref())
-        else {
+        let Some(sec) = chart.secondary_axis.as_deref() else {
             return Some(Vec::new());
         };
-        let lines = self.axis_title_all_lines(&sec_title.title)?;
+        let mut items = Vec::new();
+        if let Some(sec_title) = sec.title.as_ref() {
+            items.extend(self.paint_secondary_vertical_title(
+                chart,
+                (&sec_title.title, sec_title.upward, Length::ZERO),
+                (secondary, plot, frame),
+            )?);
+        }
+        if chart.draw_unit_labels
+            && let Some(unit) = sec.unit_label.as_deref()
+        {
+            let inset = self.single_axis_title_room(sec.title.as_ref().map(|t| &t.title))?;
+            items.extend(self.paint_secondary_vertical_title(
+                chart,
+                (unit, true, inset),
+                (secondary, plot, frame),
+            )?);
+        }
+        Some(items)
+    }
+
+    /// Paints one secondary right vertical title or display unit label, shifted inward by `inset`
+    /// when positioned automatically.
+    fn paint_secondary_vertical_title(
+        &mut self,
+        chart: &Columns,
+        (title, upward, inset): (&AxisTitle, bool, Length),
+        (secondary, plot, frame): (Option<&ValueAxis>, Edges<Length>, Edges<Length>),
+    ) -> Option<Vec<Item>> {
+        let lines = self.axis_title_all_lines(title)?;
         let (max_width, block) = styled_block_size(&lines)?;
         let (box_left, corner_top) = self.right_axis_title_anchor(
             chart,
-            sec_title.title.corner,
+            title.corner,
             (secondary, plot, frame),
             (max_width, block),
         )?;
+        let placed_left = if corner_top.is_some() {
+            box_left
+        } else {
+            box_left - inset
+        };
         paint_vertical_axis_title(
             lines,
-            (box_left, block, max_width),
+            (placed_left, block, max_width),
             (plot, corner_top),
-            sec_title.upward,
+            (upward, title.along),
         )
     }
 
@@ -266,9 +311,20 @@ impl Layout<'_> {
         frame: Edges<Length>,
     ) -> Option<Vec<Item>> {
         let (left, bottom) = chart.axis_titles.sides(&chart.group)?;
-        let mut items = Vec::with_capacity(2);
+        let mut items = Vec::new();
         if let Some(title) = left {
-            items.extend(self.left_axis_title_items(chart, title, (axis, plot), frame)?);
+            items.extend(self.left_axis_title_items(
+                chart,
+                (title, Length::ZERO),
+                (axis, plot),
+                frame,
+            )?);
+        }
+        if chart.draw_unit_labels
+            && let Some(unit) = chart.unit_label.as_deref()
+        {
+            let inset = self.single_axis_title_room(left)?;
+            items.extend(self.left_axis_title_items(chart, (unit, inset), (axis, plot), frame)?);
         }
         if let Some(title) = bottom {
             items.extend(self.bottom_axis_title_items(chart, title, (axis, plot), frame)?);
@@ -277,19 +333,25 @@ impl Layout<'_> {
     }
 
     /// The upward-rotated items of the left axis title `title`: at its manual layout corner
-    /// (the `-90°` transpose of [`corner_place`]), at [`CHART_VALUE_TITLE_LEFT`] on an automatic
-    /// plot area, or beside the left tick labels on a manual plot area; along the plot area's
-    /// side as its place along says ([`TitleAlong`]). Each further line advances rightward by
-    /// `single_line`; empty lines keep their slot and draw nothing.
+    /// (the `-90°` transpose of [`corner_place`]), at [`CHART_VALUE_TITLE_LEFT`] plus `inset` on
+    /// an automatic plot area, or beside the left tick labels on a manual plot area; along the
+    /// plot area's side as its place along says ([`TitleAlong`]). Each further line advances
+    /// rightward by `single_line`; empty lines keep their slot and draw nothing.
     fn left_axis_title_items(
         &mut self,
         chart: &Columns,
-        title: &AxisTitle,
+        (title, inset): (&AxisTitle, Length),
         (axis, plot): (&ValueAxis, Edges<Length>),
         frame: Edges<Length>,
     ) -> Option<Vec<Item>> {
         if let Some(styled) = title.text.styled_lines.as_deref() {
-            return self.styled_left_axis_title_items(chart, title, styled, (axis, plot), frame);
+            return self.styled_left_axis_title_items(
+                chart,
+                (title, inset),
+                styled,
+                (axis, plot),
+                frame,
+            );
         }
         let (shaped_lines, lines, color) = self.axis_title_lines(title)?;
         let (max_width, block, _) = title_block_size(&shaped_lines, lines.single_line)?;
@@ -299,17 +361,23 @@ impl Layout<'_> {
             (axis, plot, frame),
             (max_width, block),
         )?;
+        let placed_left = if corner_top.is_some() {
+            box_left
+        } else {
+            box_left + inset
+        };
         let mut items = Vec::with_capacity(shaped_lines.len());
-        let mut baseline_x = box_left + lines.single_top;
+        let mut baseline_x = placed_left + lines.single_top;
         for shaped in shaped_lines {
             if let Some(shaped) = shaped {
                 let along =
                     left_title_along(title.along, plot, corner_top, (max_width, shaped.width()));
-                items.push(shaped.turned_item(
+                shaped.push_turned_items(
                     (baseline_x, along),
                     (UPWARD, color),
                     |reached| Some((Length::ZERO, -reached)),
-                )?);
+                    &mut items,
+                )?;
             }
             baseline_x += lines.single_line;
         }
@@ -320,19 +388,24 @@ impl Layout<'_> {
     fn styled_left_axis_title_items(
         &mut self,
         chart: &Columns,
-        title: &AxisTitle,
+        (title, inset): (&AxisTitle, Length),
         paragraphs: &[TitleParagraph],
         (axis, plot): (&ValueAxis, Edges<Length>),
         frame: Edges<Length>,
     ) -> Option<Vec<Item>> {
         let lines = self.styled_axis_title_lines(title, paragraphs)?;
         let (max_width, block) = styled_block_size(&lines)?;
-        let (mut box_x, corner_top) = self.left_axis_title_anchor(
+        let (box_left, corner_top) = self.left_axis_title_anchor(
             chart,
             title.corner,
             (axis, plot, frame),
             (max_width, block),
         )?;
+        let mut box_x = if corner_top.is_some() {
+            box_left
+        } else {
+            box_left + inset
+        };
         let mut items = Vec::with_capacity(lines.len());
         for line in lines {
             let baseline_x = box_x + line.height - line.descent;
@@ -340,11 +413,12 @@ impl Layout<'_> {
                 left_title_along(title.along, plot, corner_top, (max_width, line.width));
             for run in line.runs {
                 let width = run.text.width();
-                items.push(run.text.turned_item(
+                run.text.push_turned_items(
                     (baseline_x, cursor_y),
                     (UPWARD, run.color),
                     |reached| Some((Length::ZERO, -reached)),
-                )?);
+                    &mut items,
+                )?;
                 cursor_y -= width;
             }
             box_x += line.height;
@@ -353,7 +427,7 @@ impl Layout<'_> {
     }
 
     /// Computes `(box_left, manual_box_top)` for a left upward axis title.
-    fn left_axis_title_anchor(
+    pub(super) fn left_axis_title_anchor(
         &mut self,
         chart: &Columns,
         corner: Option<LayoutCorner>,
@@ -372,7 +446,16 @@ impl Layout<'_> {
             return None;
         }
         let box_left = match chart.plot_place {
-            PlotPlace::Automatic => frame.left + CHART_VALUE_TITLE_LEFT,
+            PlotPlace::Automatic => {
+                let left_legend =
+                    if !chart.legend_overlay && chart.legend == Some(LegendPlace::Left) {
+                        let leg_lines = self.legend_lines(chart)?;
+                        self.side_legend(chart, leg_lines)?
+                    } else {
+                        Length::ZERO
+                    };
+                frame.left + left_legend + CHART_VALUE_TITLE_LEFT
+            }
             PlotPlace::Manual(_) => {
                 let labels = self.left_labels_room(chart, axis)?;
                 (plot.left - labels) - (block + CHART_AXIS_TITLE_GAP)
@@ -412,7 +495,7 @@ impl Layout<'_> {
             if let Some(shaped) = shaped {
                 let width = shaped.width();
                 let start = bottom_title_start(plot, corner_left, (max_width, width));
-                items.push(shaped.item(start, baseline, color)?);
+                shaped.push_items(start, baseline, color, &mut items)?;
             }
             baseline += lines.single_line;
         }
@@ -442,7 +525,8 @@ impl Layout<'_> {
             let mut cursor_x = bottom_title_start(plot, corner_left, (max_width, line.width));
             for run in line.runs {
                 let width = run.text.width();
-                items.push(run.text.item(cursor_x, baseline, run.color)?);
+                run.text
+                    .push_items(cursor_x, baseline, run.color, &mut items)?;
                 cursor_x += width;
             }
             box_y += line.height;
@@ -925,10 +1009,10 @@ fn paint_vertical_axis_title(
     lines: Vec<StyledTitleLine>,
     (box_left, block, max_width): (Length, Length, Length),
     (plot, corner_top): (Edges<Length>, Option<Length>),
-    upward: bool,
+    (upward, along): (bool, TitleAlong),
 ) -> Option<Vec<Item>> {
     if upward {
-        paint_upward_axis_title(lines, (box_left, max_width), (plot, corner_top))
+        paint_upward_axis_title(lines, (box_left, max_width), (plot, corner_top), along)
     } else {
         paint_downward_axis_title(lines, (box_left + block, max_width), (plot, corner_top))
     }
@@ -939,23 +1023,20 @@ fn paint_upward_axis_title(
     lines: Vec<StyledTitleLine>,
     (mut box_x, max_width): (Length, Length),
     (plot, corner_top): (Edges<Length>, Option<Length>),
+    along: TitleAlong,
 ) -> Option<Vec<Item>> {
     let mut items = Vec::with_capacity(lines.len());
     for line in lines {
         let baseline_x = box_x + line.height - line.descent;
-        let mut cursor_y = left_title_along(
-            TitleAlong::Middle,
-            plot,
-            corner_top,
-            (max_width, line.width),
-        );
+        let mut cursor_y = left_title_along(along, plot, corner_top, (max_width, line.width));
         for run in line.runs {
             let width = run.text.width();
-            items.push(run.text.turned_item(
+            run.text.push_turned_items(
                 (baseline_x, cursor_y),
                 (UPWARD, run.color),
                 |reached| Some((Length::ZERO, -reached)),
-            )?);
+                &mut items,
+            )?;
             cursor_y -= width;
         }
         box_x += line.height;
@@ -980,11 +1061,12 @@ fn paint_downward_axis_title(
         };
         for run in line.runs {
             let width = run.text.width();
-            items.push(run.text.turned_item(
+            run.text.push_turned_items(
                 (baseline_x, cursor_y),
                 (DOWNWARD, run.color),
                 |reached| Some((Length::ZERO, reached)),
-            )?);
+                &mut items,
+            )?;
             cursor_y += width;
         }
         box_x -= line.height;

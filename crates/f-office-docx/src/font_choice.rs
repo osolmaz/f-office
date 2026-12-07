@@ -270,6 +270,22 @@ impl Fonts for FontChoice<'_> {
         }
     }
 
+    fn has_color_glyphs(&self, font: FontId) -> bool {
+        self.symbol_face(font).is_none() && self.db.has_color_glyphs(font)
+    }
+
+    fn color_glyph(
+        &self,
+        font: FontId,
+        glyph: u32,
+        ppem: u16,
+    ) -> Option<f_office_fonts::ColorGlyph> {
+        self.symbol_face(font)
+            .is_none()
+            .then(|| self.db.color_glyph(font, glyph, ppem))
+            .flatten()
+    }
+
     fn files_not_read(&self) -> Vec<FileNotRead> {
         self.not_read.borrow().iter().cloned().collect()
     }

@@ -337,6 +337,41 @@ impl ThemeBidiScript {
     }
 }
 
+/// Maps a `w:themeFontLang w:val` language tag to the ISO 15924 script tag Word looks up in
+/// `theme1.xml`'s `<a:font script="..."/>` before falling back to `<a:latin>` for `majorHAnsi`
+/// and `minorHAnsi`. Returns `None` for standard Latin-script languages and empty/`x-none` tags.
+#[must_use]
+pub(crate) fn theme_latin_script(lang: &str) -> Option<&'static str> {
+    if let Some(ea) = EastAsianScript::of(lang) {
+        return Some(ea.theme_name());
+    }
+    if let Some(ThemeBidiScript::Complex(tag, _)) = ThemeBidiScript::of(lang) {
+        return Some(tag);
+    }
+    let trimmed = lang.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("x-none") {
+        return None;
+    }
+    let primary = trimmed
+        .split('-')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "ka" => Some("Geor"),
+        "hy" => Some("Armn"),
+        "el" => Some("Grek"),
+        "ru" | "uk" | "bg" | "be" | "mk" | "kk" | "ky" | "tg" | "sr" => Some("Cyrl"),
+        "mn" => Some("Mong"),
+        "my" => Some("Mymr"),
+        "jv" => Some("Java"),
+        "chr" => Some("Cher"),
+        "iu" => Some("Cans"),
+        "ii" => Some("Yiii"),
+        _ => None,
+    }
+}
+
 /// The theme script of an East Asian language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EastAsianScript {

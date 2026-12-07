@@ -100,14 +100,14 @@ impl Layout<'_> {
         let spacing = (plot.right - plot.left).div_toward_zero(axis.steps.max(1));
         let color = self.label_color(chart.category_label_fill.as_ref());
         let props = chart_props(chart, size);
-        axis.labels()
-            .map(|value| {
-                let at = axis.along((plot.left, plot.right), value)?;
-                self.value_label(&props, (format, value), color, |room| {
-                    (room <= spacing).then(|| (at - room.div_toward_zero(2), baseline))
-                })
-            })
-            .collect()
+        let mut items = Vec::new();
+        for value in axis.labels() {
+            let at = axis.along((plot.left, plot.right), value)?;
+            items.extend(self.value_label(&props, (format, value), color, |room| {
+                (room <= spacing).then(|| (at - room.div_toward_zero(2), baseline))
+            })?);
+        }
+        Some(items)
     }
 }
 

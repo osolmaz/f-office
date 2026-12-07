@@ -1,9 +1,10 @@
-//! Endnotes, which follow the text at the end of the document.
+//! Endnotes, which follow the text at the end of a section (`w:pos="sectEnd"`) or at the end
+//! of the document (`w:pos="docEnd"`).
 
 use f_office_units::Length;
 
-use crate::body::{Block, NoteId, NoteMark};
-use crate::note_setup::NoteLabel;
+use crate::body::{Block, NoteId, NoteMark, Paragraph, ParagraphId};
+use crate::note_setup::{NoteLabel, NotePosition};
 
 use super::notes::NumberedNote;
 use super::output::PassOutput;
@@ -105,14 +106,38 @@ impl Layout<'_> {
         true
     }
 
+    /// Whether any referenced endnotes are waiting to be placed.
+    pub(super) fn has_pending_endnotes(&self) -> bool {
+        self.output.flushed_endnotes < self.output.endnotes.len()
+    }
+
+    /// Referenced endnotes not yet flushed at an earlier section end.
+    pub(super) fn pending_endnotes(&self) -> &[NumberedNote] {
+        self.output
+            .endnotes
+            .get(self.output.flushed_endnotes..)
+            .unwrap_or(&[])
+    }
+
+    /// Whether section `index` flushes pending endnotes at its end: always for the final
+    /// section (even with `<w:noEndnote/>`), and for earlier sections when `word/settings.xml`
+    /// sets `w:endnotePr/w:pos="sectEnd"` and the section does not set `<w:noEndnote/>`.
+    pub(super) fn flushes_section_endnotes(&self, index: usize, final_section: bool) -> bool {
+        if final_section {
+            return true;
+        }
+        self.settings.notes.endnotes.position == NotePosition::SectionEnd
+            && !self.sections.get(index).is_some_and(|s| s.no_endnote)
+    }
+
     /// Refreshes the reserved continuation-notice room on the current page for the remaining
-    /// endnotes starting at `start`.
+    /// endnotes starting at `start` within the current pending endnote batch.
     pub(super) fn refresh_endnote_notice_room(&mut self, start: usize) {
         if self.endnote_notice.active == Length::ZERO {
             self.endnote_notice.room = Length::ZERO;
             return;
         }
-        let notes = self.output.endnotes.clone();
+        let notes = self.pending_endnotes().to_vec();
         let remaining = notes.get(start..).unwrap_or(&[]);
         self.endnote_notice.room = if self.endnotes_fit_on_page(remaining) {
             Length::ZERO
@@ -154,8 +179,7 @@ impl Layout<'_> {
     fn first_endnote_fits(&mut self, below: Length) -> bool {
         let context = self.context;
         let Some(note) = self
-            .output
-            .endnotes
+            .pending_endnotes()
             .first()
             .map(|note| (note.id, note.label))
         else {
@@ -183,6 +207,87 @@ impl Layout<'_> {
         fits
     }
 
+    /// Splits off a trailing empty section-end paragraph before a non-continuous section break
+    /// when the section may flush endnotes at its end: if the section produces pending endnotes,
+    /// Word omits that empty paragraph's height above the endnote separator (while preserving its
+    /// `after` spacing for the following section's `before` collapse) and suppresses a trailing
+    /// explicit page break on the paragraph directly before it.
+    pub(super) fn section_end_split(
+        part: &[Block],
+        flushes_endnotes: bool,
+        final_section: bool,
+        continuous: bool,
+    ) -> (&[Block], Option<&Paragraph>, Option<ParagraphId>) {
+        if !final_section
+            && flushes_endnotes
+            && !continuous
+            && part.len() >= 2
+            && let Some((Block::Paragraph(last), prefix)) = part.split_last()
+            && last.props.section_end == Some(true)
+        {
+            let suppress_break = match prefix.last() {
+                Some(Block::Paragraph(prev)) => Some(prev.id),
+                _ => None,
+            };
+            return (prefix, Some(last), suppress_break);
+        }
+        (part, None, None)
+    }
+
+    /// Flushes pending endnotes at the end of a non-final section (`w:pos="sectEnd"`).
+    ///
+    /// Before a non-continuous section break, the following section's `space_before` collapses
+    /// against this section's last body paragraph (including a skipped empty section-end
+    /// paragraph) rather than against the last endnote. Before a continuous section break on the
+    /// same page, the last endnote's trailing `after` spacing stays above the continuous section
+    /// without collapsing with the next section's `before` spacing.
+    pub(super) fn endnotes_flow_section(
+        &mut self,
+        continuous: bool,
+        trailing_empty_end: Option<&Paragraph>,
+    ) {
+        let body_previous = if let Some(end_para) = trailing_empty_end {
+            let numbering = self.numbering.clone();
+            let resolved = self.resolve(end_para);
+            self.numbering = numbering;
+            Some(super::Previous::of(&resolved.props))
+        } else {
+            self.previous.clone()
+        };
+        self.endnotes_flow();
+        if continuous {
+            if let Some(previous) = self.previous.take() {
+                self.advance_space(previous.after);
+            }
+        } else {
+            self.previous = body_previous;
+        }
+    }
+
+    /// Finalizes a section's endnotes or its deferred trailing empty section-end paragraph and
+    /// optional continuous section-end spacing after the section's main blocks have laid out.
+    pub(super) fn finish_section_tail(
+        &mut self,
+        part: &[Block],
+        tail_offset: usize,
+        trailing_empty_end: Option<&Paragraph>,
+        (flushes_endnotes, final_section, continuous, next_is_para): (bool, bool, bool, bool),
+    ) {
+        self.suppress_trailing_page_break = None;
+        if !final_section && flushes_endnotes && self.has_pending_endnotes() {
+            self.endnotes_flow_section(continuous, trailing_empty_end);
+            return;
+        }
+        if trailing_empty_end.is_some()
+            && let Some(tail) = part.get(tail_offset..)
+        {
+            self.blocks(tail);
+        }
+        if continuous && next_is_para {
+            self.hidden_section_end(part);
+        }
+    }
+
     /// Lays out the separator and then each referenced endnote after the text.
     ///
     /// Paragraph spacing does not collapse across the body-to-separator or
@@ -196,7 +301,7 @@ impl Layout<'_> {
     /// body column (or on a new page when the separator and first endnote do not fit), and the
     /// endnote paragraphs balance across the section's columns below the separator.
     pub(super) fn endnotes_flow(&mut self) {
-        if self.output.endnotes.is_empty() {
+        if !self.has_pending_endnotes() {
             return;
         }
         let balance_columns = self.uses_modern_floating_layout() && self.columns.len() > 1;
@@ -211,12 +316,13 @@ impl Layout<'_> {
             active,
             ..EndnoteNotice::default()
         };
-        let notes = self.output.endnotes.clone();
+        let notes = self.pending_endnotes().to_vec();
         if balance_columns {
             self.balanced_endnotes(&notes);
         } else {
             self.flow_endnotes_from(&notes, (0, super::columns::BlockStart::default()));
         }
+        self.output.flushed_endnotes = self.output.endnotes.len();
         self.endnote = None;
         self.endnote_notice = EndnoteNotice::default();
         self.output.story_parts.current = super::StoryPart::Own;
@@ -244,7 +350,17 @@ impl Layout<'_> {
             }
         }
         self.after_break = drop_before;
+        let saved_grid = (
+            self.section.line_pitch.take(),
+            self.section.spacing_line_pitch.take(),
+            self.section.char_pitch.take(),
+        );
         self.blocks(&separator);
+        (
+            self.section.line_pitch,
+            self.section.spacing_line_pitch,
+            self.section.char_pitch,
+        ) = saved_grid;
         if let Some(previous) = self.previous.take() {
             self.advance_space(previous.after);
         }

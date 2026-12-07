@@ -886,7 +886,7 @@ impl Layout<'_> {
             Within::TurnedFrame(_, turn, _) => {
                 decisions::upright_picture(&self.context.quirks, turn)
             }
-            Within::Page | Within::Cell(_) => None,
+            Within::Page | Within::Cell(..) => None,
         };
         // A picture in a text box or frame clips immediately to the box's text area; in a table
         // cell, `CellClips` clips it to the device-snapped cell box; elsewhere it clips to its
@@ -1461,7 +1461,13 @@ impl Layout<'_> {
                         .into_iter()
                         .map(Item::Glyphs),
                 ),
-                _ => self.items.push(Item::Glyphs(glyphs)),
+                _ => self
+                    .items
+                    .extend(super::color_emoji::expand_color_glyph_run(
+                        self.shaper.fonts(),
+                        &face,
+                        glyphs,
+                    )),
             }
         }
     }
@@ -2893,7 +2899,11 @@ struct SteppedBidi {
 
 /// Places the reading-order `stepped` slots of a bidi stretch into `out` in visual order,
 /// walking from `end` leftward by each glyph's stepped slot width (`next_at - at`, using
-/// `tail_end` after the reading-order last glyph). Right-to-left glyphs sit at
+/// `tail_end` after the reading-order last glyph). When `excess_dots` is non-zero (from a
+/// justified right-to-left line whose shifted start exceeds the one-dot tolerance around its far
+/// edge), each of the `|excess_dots|` advancing reading-order slots immediately preceding the
+/// final advancing slot adjusts its width by `-sign(excess_dots)` device dot so zero-advance
+/// combining marks move together with their base glyph. Right-to-left glyphs sit at
 /// `slot_right - own` (or `slot_left - 1 dot` for pre-Mode-15 breaking dashes); embedded
 /// left-to-right glyphs sit at `slot_left`.
 fn place_stepped_stretch(
@@ -2901,17 +2911,40 @@ fn place_stepped_stretch(
     stepped: &[SteppedBidi],
     visual_to_stepped: &[usize],
     (end, tail_end): (Length, Length),
+    excess_dots: i64,
     out: &mut RightToLeftPlaces,
 ) {
+    let slot_width_of = |idx: usize| -> Length {
+        let Some(entry) = stepped.get(idx) else {
+            return Length::ZERO;
+        };
+        let next_at = stepped.get(idx + 1).map_or(tail_end, |next| next.at);
+        next_at - entry.at
+    };
+    let adjust_count = usize::try_from(excess_dots.unsigned_abs()).unwrap_or(0);
+    let mut adjust_from = stepped.len();
+    let mut adjust_end = 0;
+    if adjust_count > 0 {
+        let mut advancing = (0..stepped.len())
+            .rev()
+            .filter(|&i| slot_width_of(i) > Length::ZERO);
+        if let Some(last_adv) = advancing.next() {
+            adjust_end = last_adv;
+            if let Some(first_adv) = advancing.take(adjust_count).last() {
+                adjust_from = first_adv;
+            }
+        }
+    }
+    let adjust_step = -device.dots(excess_dots.signum());
     let mut right = end;
     for &stepped_idx in visual_to_stepped.iter().rev() {
         let Some(&entry) = stepped.get(stepped_idx) else {
             continue;
         };
-        let next_at = stepped
-            .get(stepped_idx + 1)
-            .map_or(tail_end, |next| next.at);
-        let slot_width = next_at - entry.at;
+        let mut slot_width = slot_width_of(stepped_idx);
+        if stepped_idx >= adjust_from && stepped_idx < adjust_end && slot_width > Length::ZERO {
+            slot_width += adjust_step;
+        }
         let left = right - slot_width;
         let place = if entry.is_rtl {
             device.right_to_left_place(
@@ -2962,6 +2995,9 @@ struct EdgeGlyphs {
     glyph_x_scale: Option<(i64, i64)>,
     /// Whole-dot `WordPerfect` narrowing subtracted from stepped places after `EdgeSteps`.
     narrowing: Option<super::shift::Narrowing>,
+    /// Whole-dot excess beyond the one-dot tolerance at the far edge of a justified
+    /// right-to-left line, taken once by the line's leftmost bidi stretch.
+    rtl_end_excess: i64,
 }
 
 impl EdgeGlyphs {
@@ -2980,6 +3016,7 @@ impl EdgeGlyphs {
             .aligns_on_dots()
             .then_some(origin.narrowing)
             .flatten();
+        edge_steps.rtl_end_excess = origin.rtl_end_excess;
         edge_steps.edge.hands_on_start(origin.starts_at_indent);
         if origin.steps_alone {
             // A limit and a segment as long as the longest length of a file: no glyph of the
@@ -3375,7 +3412,15 @@ impl EdgeGlyphs {
             After::Mark => last + width,
             After::Glyph(..) | After::Other => end,
         };
-        place_stepped_stretch(device, &stepped, &visual_to_stepped, (end, tail_end), out);
+        let excess_dots = std::mem::take(&mut self.rtl_end_excess);
+        place_stepped_stretch(
+            device,
+            &stepped,
+            &visual_to_stepped,
+            (end, tail_end),
+            excess_dots,
+            out,
+        );
     }
 
     /// What the edge check found at the glyph that comes next, and where its steps start
@@ -4154,9 +4199,11 @@ mod tests {
             advance: Length::from_units(100),
             offset: (Length::ZERO, Length::ZERO),
             spacing: Length::ZERO,
+            run_spacing: Length::ZERO,
             kerning: Length::ZERO,
             auto_space: Length::ZERO,
             trailing_auto_space: Length::ZERO,
+            ea_space_shrink: Length::ZERO,
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
             written: None,
@@ -4176,6 +4223,7 @@ mod tests {
             run_border: None,
             fit_text: None,
             shaped_break: crate::text::ShapedBreak::None,
+            gap_island: crate::text::GapIsland::None,
         }
     }
 
@@ -4444,6 +4492,7 @@ mod tests {
             starts_at_indent: false,
             segment_rest: Length::ZERO,
             steps_alone: false,
+            rtl_end_excess: 0,
         };
         let stretches: Vec<i64> = exact_places(&visual_line, order, &origin, &[], true)
             .into_iter()
@@ -4651,6 +4700,7 @@ mod tests {
             &stepped,
             &visual_to_stepped,
             (dot * 205, dot * 205),
+            0,
             &mut places,
         );
         // RTL1 at 0, space at 40, DIG0 at 65, DIG1 at 115, RTL0 at 165.
@@ -4759,6 +4809,7 @@ mod tests {
             starts_at_indent: false,
             segment_rest: Length::ZERO,
             steps_alone: false,
+            rtl_end_excess: 0,
         };
         let excesses = super::counted_share_excesses(&visual_line, order, &origin);
         // Visual index 3 is logical 1 (1st space in reading order), visual index 1 is logical 3
@@ -4895,6 +4946,7 @@ mod tests {
             starts_at_indent: false,
             segment_rest: Length::ZERO,
             steps_alone: false,
+            rtl_end_excess: 0,
         };
         let logical = [0, 1, 2];
         let rtl = [false; 3];
@@ -5008,6 +5060,7 @@ mod tests {
             starts_at_indent: false,
             segment_rest: Length::ZERO,
             steps_alone: false,
+            rtl_end_excess: 0,
         };
         let logical = [0, 1, 2, 3, 4];
         let rtl = [false; 5];
@@ -5028,6 +5081,162 @@ mod tests {
                 (adv * 2 + shrink, shrink),
                 (adv * 3 + shrink * 2, auto_delta),
                 (adv * 4 + auto + shrink * 2 + auto_delta, Length::ZERO),
+            ]
+        );
+    }
+
+    #[test]
+    fn place_stepped_stretch_absorbs_rtl_end_excess_in_trailing_slots() {
+        use super::{RightToLeftPlaces, SteppedBidi, place_stepped_stretch};
+        use crate::grid::Device;
+
+        let device = Device::per_inch(600).unwrap();
+        let dot = device.dots(1);
+        let adv = dot * 10;
+        let rtl_entry = |piece: usize, step: i64| SteppedBidi {
+            piece,
+            is_rtl: true,
+            at: adv * step,
+            own: adv,
+            legacy_dash: false,
+        };
+        // Four RTL glyphs in visual order [0, 1, 2, 3], reading order [3, 2, 1, 0].
+        let stepped = [
+            rtl_entry(3, 0),
+            rtl_entry(2, 1),
+            rtl_entry(1, 2),
+            rtl_entry(0, 3),
+        ];
+        let visual_to_stepped = [3, 2, 1, 0];
+        let end = adv * 4;
+
+        let run = |excess: i64| -> Vec<Length> {
+            let mut out = RightToLeftPlaces::of(4);
+            place_stepped_stretch(
+                &device,
+                &stepped,
+                &visual_to_stepped,
+                (end, end),
+                excess,
+                &mut out,
+            );
+            (0..4).map(|i| out.place(i).unwrap()).collect()
+        };
+
+        let base = run(0);
+        assert_eq!(base, vec![Length::ZERO, adv, adv * 2, adv * 3]);
+        // +1 dot excess: only the reading-order last glyph ([0] visually) moves +1 dot right.
+        assert_eq!(run(1), vec![dot, adv, adv * 2, adv * 3]);
+        // -1 dot excess: only [0] moves -1 dot left.
+        assert_eq!(run(-1), vec![-dot, adv, adv * 2, adv * 3]);
+        // +2 dots excess: last two slots shrink by 1 dot each -> [0] +2 dots, [1] +1 dot.
+        assert_eq!(run(2), vec![dot * 2, adv + dot, adv * 2, adv * 3]);
+
+        // Embedded LTR run ("123") at the visual left end: reading order [3(RTL), 0('1'), 1('2'), 2('3')].
+        let mixed = [
+            rtl_entry(3, 0),
+            SteppedBidi {
+                piece: 0,
+                is_rtl: false,
+                at: adv,
+                own: adv,
+                legacy_dash: false,
+            },
+            SteppedBidi {
+                piece: 1,
+                is_rtl: false,
+                at: adv * 2,
+                own: adv,
+                legacy_dash: false,
+            },
+            SteppedBidi {
+                piece: 2,
+                is_rtl: false,
+                at: adv * 3,
+                own: adv,
+                legacy_dash: false,
+            },
+        ];
+        let mixed_v2s = [1, 2, 3, 0];
+        let run_mixed = |excess: i64| -> Vec<Length> {
+            let mut out = RightToLeftPlaces::of(4);
+            place_stepped_stretch(&device, &mixed, &mixed_v2s, (end, end), excess, &mut out);
+            (0..4).map(|i| out.place(i).unwrap()).collect()
+        };
+        let mixed_base = run_mixed(0);
+        // +1 dot excess shrinks '2'->'3' slot: '3' stays fixed, '1' and '2' move +1 dot right.
+        assert_eq!(
+            run_mixed(1),
+            vec![
+                mixed_base[0] + dot,
+                mixed_base[1] + dot,
+                mixed_base[2],
+                mixed_base[3]
+            ]
+        );
+        // +2 dots excess shrinks both '1'->'2' and '2'->'3': '3' +0, '2' +1 dot, '1' +2 dots.
+        assert_eq!(
+            run_mixed(2),
+            vec![
+                mixed_base[0] + dot * 2,
+                mixed_base[1] + dot,
+                mixed_base[2],
+                mixed_base[3]
+            ]
+        );
+    }
+
+    #[test]
+    fn place_stepped_stretch_moves_trailing_zero_advance_combining_marks_with_base() {
+        use super::{RightToLeftPlaces, SteppedBidi, place_stepped_stretch};
+        use crate::grid::Device;
+
+        let device = Device::per_inch(600).unwrap();
+        let dot = device.dots(1);
+        let adv = dot * 10;
+        let rtl_entry = |piece: usize, step: i64| SteppedBidi {
+            piece,
+            is_rtl: true,
+            at: adv * step,
+            own: adv,
+            legacy_dash: false,
+        };
+        // Trailing zero-advance combining mark after the final RTL base letter: reading order
+        // [3(base0), 2(base1), 1(base2), 0(mark on base2)]. Both base2 and its mark move +1 dot.
+        let voweled = [
+            rtl_entry(3, 0),
+            rtl_entry(2, 1),
+            rtl_entry(1, 2),
+            SteppedBidi {
+                piece: 0,
+                is_rtl: true,
+                at: adv * 3,
+                own: Length::ZERO,
+                legacy_dash: false,
+            },
+        ];
+        let voweled_v2s = [3, 2, 1, 0];
+        let voweled_end = adv * 3;
+        let run_voweled = |excess: i64| -> Vec<Length> {
+            let mut out = RightToLeftPlaces::of(4);
+            place_stepped_stretch(
+                &device,
+                &voweled,
+                &voweled_v2s,
+                (voweled_end, voweled_end),
+                excess,
+                &mut out,
+            );
+            (0..4).map(|i| out.place(i).unwrap()).collect()
+        };
+        let voweled_base = run_voweled(0);
+        assert_eq!(
+            run_voweled(1),
+            vec![
+                voweled_base[0] + dot,
+                voweled_base[1] + dot,
+                voweled_base[2],
+                voweled_base[3],
             ]
         );
     }

@@ -13,7 +13,7 @@ use crate::configuration::NumberSeparators;
 use crate::params::{
     CHART_AXIS_GENERAL_CHARACTERS, CHART_DIGIT_GROUP, CHART_EXPONENT_DIGITS, CHART_FORMAT_RED,
     CHART_FORMAT_SECTIONS, CHART_GENERAL_CHARACTERS, CHART_NUMBER_SECTIONS,
-    CHART_SIGNIFICANT_DIGITS,
+    CHART_SIGNIFICANT_DIGITS, HOURS_PER_DAY, MINUTES_PER_HOUR,
 };
 
 /// How a chart's labels write their values.
@@ -29,6 +29,8 @@ enum Form {
     General(NumberSeparators, LabelPlace),
     /// A format code with up to three sections.
     Code(Arc<Code>),
+    /// A clock or elapsed time format (`h:mm`, `hh:mm`, `h:mm:ss`, `[h]:mm`, etc.).
+    Time(TimeFormat),
 }
 
 /// The text of a label in its number format: its pieces, and the color that the format's
@@ -101,14 +103,17 @@ impl LabelFormat {
 
     /// The format of the code `code` with the machine's separators `separators`, or `None`
     /// when the code holds a part that F-Office does not write: more than four sections, a
-    /// condition, a bracket other than `[Red]` or a currency-locale `[$<sym>-<lcid>]`, a
-    /// fraction, a date or time, a text placeholder (`@`), an engineering exponent, a
-    /// character that the code does not quote, or no code at all. A fourth section, for
-    /// text, is left out.
+    /// condition, a bracket other than `[Red]`, elapsed-hour `[h]`/`[hh]`, or a currency-locale
+    /// `[$<sym>-<lcid>]`, a fraction, a date, a text placeholder (`@`), an engineering exponent,
+    /// a character that the code does not quote, or no code at all. A fourth section, for text,
+    /// is left out.
     #[must_use]
     pub(crate) fn code(code: &str, separators: NumberSeparators) -> Option<Self> {
         if code.is_empty() {
             return None;
+        }
+        if let Some(time) = TimeFormat::parse(code) {
+            return Some(Self(Form::Time(time)));
         }
         let texts = sections(code)?;
         let sections = texts
@@ -131,6 +136,7 @@ impl LabelFormat {
             Form::AllDigits => all_digits(value),
             Form::General(separators, place) => general(value, (*separators, *place))?,
             Form::Code(code) => return code.write(value),
+            Form::Time(time) => return time.write(value),
         };
         Some(WrittenLabel {
             pieces: vec![LabelPiece::Text(text)],
@@ -163,7 +169,7 @@ impl Code {
             ([above, ..], _) => (above, false),
             ([], _) => return None,
         };
-        let number = match section.number {
+        let number = match section.number.as_ref() {
             Some(digits) => {
                 let shown = Decimal {
                     digits: value.digits.checked_abs()?,
@@ -216,13 +222,26 @@ struct Section {
     scale: i32,
 }
 
+/// Outcome of inspecting a possible literal or escaped space inside `Stage::Whole(0, _)`.
+#[derive(Clone, Copy)]
+enum SpaceStep {
+    /// Consumed the token and transitioned to the given stage.
+    Next(Stage),
+    /// Token was not a space or backslash; handle it normally.
+    Pass,
+    /// Invalid syntax or overflow.
+    Invalid,
+}
+
 /// Where the reading of a section stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
     /// Before the number.
     Before,
-    /// In the number's whole part, with the commas read since its last digit placeholder.
-    Whole(i32),
+    /// In the number's whole part: commas read since its last digit placeholder, and literal
+    /// spaces read since its last digit placeholder (which become embedded digit-group spaces if
+    /// another whole placeholder follows, or trailing literals otherwise).
+    Whole(i32, u32),
     /// In the number's decimals, after the point, with the commas read since its last digit
     /// placeholder.
     Decimals(i32),
@@ -237,9 +256,9 @@ impl Stage {
     /// comma outside it.
     fn comma(self) -> Option<Self> {
         match self {
-            Self::Whole(commas) => Some(Self::Whole(commas.checked_add(1)?)),
+            Self::Whole(commas, 0) => Some(Self::Whole(commas.checked_add(1)?, 0)),
             Self::Decimals(commas) => Some(Self::Decimals(commas.checked_add(1)?)),
-            Self::Before | Self::Exponent | Self::After => None,
+            Self::Before | Self::Whole(_, _) | Self::Exponent | Self::After => None,
         }
     }
 }
@@ -258,9 +277,26 @@ impl Section {
         if digits.exponent.is_some_and(|exp| exp.digits == 0) {
             return None;
         }
+        if let Stage::Whole(_, spaces) = stage {
+            section.flush_whole_spaces(spaces);
+        }
         section.end(stage)?;
-        section.number = (stage != Stage::Before).then_some(digits);
+        if stage != Stage::Before {
+            for pos in &mut digits.whole_spaces {
+                *pos = digits.whole_places.checked_sub(*pos)?;
+            }
+            section.number = Some(digits);
+        }
         Some(section)
+    }
+
+    /// Appends `spaces` deferred literal spaces to `self.after`.
+    fn flush_whole_spaces(&mut self, spaces: u32) {
+        if let Ok(count) = usize::try_from(spaces)
+            && count > 0
+        {
+            self.after.push(LabelPiece::Text(" ".repeat(count)));
+        }
     }
 
     /// Reads one token starting at `ch` in `stage` and returns the next stage.
@@ -271,6 +307,17 @@ impl Section {
         chars: &mut std::str::Chars<'_>,
         stage: Stage,
     ) -> Option<Stage> {
+        if let Stage::Whole(0, spaces) = stage {
+            match self.whole_space_step(ch, chars, spaces) {
+                SpaceStep::Next(next) => return Some(next),
+                SpaceStep::Invalid => return None,
+                SpaceStep::Pass if spaces > 0 && !matches!(ch, '0' | '#' | '?') => {
+                    self.flush_whole_spaces(spaces);
+                    return self.step(digits, ch, chars, Stage::After);
+                }
+                SpaceStep::Pass => {}
+            }
+        }
         match ch {
             '0' | '#' | '?' => digits.placeholder(ch, stage),
             '.' => digits.point(stage),
@@ -281,6 +328,34 @@ impl Section {
             '%' => self.percent(stage),
             _ => self.literal(literal(ch, chars)?, stage),
         }
+    }
+
+    /// Handles a literal or escaped space inside the whole part (`Stage::Whole(0, spaces)`).
+    fn whole_space_step(
+        &mut self,
+        ch: char,
+        chars: &mut std::str::Chars<'_>,
+        spaces: u32,
+    ) -> SpaceStep {
+        if ch == ' ' {
+            return spaces
+                .checked_add(1)
+                .map_or(SpaceStep::Invalid, |n| SpaceStep::Next(Stage::Whole(0, n)));
+        }
+        if ch != '\\' {
+            return SpaceStep::Pass;
+        }
+        let Some(escaped) = chars.next() else {
+            return SpaceStep::Invalid;
+        };
+        if escaped == ' ' {
+            return spaces
+                .checked_add(1)
+                .map_or(SpaceStep::Invalid, |n| SpaceStep::Next(Stage::Whole(0, n)));
+        }
+        self.flush_whole_spaces(spaces);
+        self.after.push(LabelPiece::Text(escaped.to_string()));
+        SpaceStep::Next(Stage::After)
     }
 
     /// Takes a repeating fill `*<ch>` read at `stage`, which writes no characters in chart
@@ -316,7 +391,7 @@ impl Section {
     /// Ends the number at `stage`: each comma after its last digit placeholder drops a group
     /// of [`CHART_DIGIT_GROUP`] digits, scaling the value down by a thousand.
     fn end(&mut self, stage: Stage) -> Option<()> {
-        if let Stage::Whole(commas) | Stage::Decimals(commas) = stage {
+        if let Stage::Whole(commas, _) | Stage::Decimals(commas) = stage {
             let group = i32::try_from(CHART_DIGIT_GROUP).ok()?;
             self.scale = self.scale.checked_sub(commas.checked_mul(group)?)?;
         }
@@ -414,7 +489,7 @@ struct Exponent {
 }
 
 /// The digit placeholders of a section's number.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Digits {
     /// The placeholders of the whole part.
     whole_places: u32,
@@ -425,6 +500,9 @@ struct Digits {
     whole_pad: u32,
     /// Whether the whole part writes its digits in groups (`,` between its placeholders).
     grouped: bool,
+    /// Positions (counted in digits from the right of the whole part) where embedded literal
+    /// spaces (`\ ` or `' '`) appear between whole placeholders.
+    whole_spaces: Vec<u32>,
     /// Whether the number writes the decimal separator.
     point: bool,
     /// The decimals that it writes always: its placeholders after the point up to the last
@@ -444,18 +522,18 @@ impl Digits {
     /// stage after it, or `None` for a placeholder after the number.
     fn placeholder(&mut self, ch: char, stage: Stage) -> Option<Stage> {
         match stage {
-            Stage::Before => self.whole_placeholder(ch, 0),
-            Stage::Whole(commas) => self.whole_placeholder(ch, commas),
+            Stage::Before => self.whole_placeholder(ch, 0, 0),
+            Stage::Whole(commas, spaces) => self.whole_placeholder(ch, commas, spaces),
             Stage::Decimals(0) => self.decimal_placeholder(ch),
             Stage::Exponent => self.exponent_placeholder(ch),
             Stage::Decimals(_) | Stage::After => None,
         }
     }
 
-    /// Takes the digit placeholder `ch` of the whole part, read after `commas` commas since the
-    /// last one: a comma between placeholders groups the digits.
-    fn whole_placeholder(&mut self, ch: char, commas: i32) -> Option<Stage> {
-        self.grouped |= commas > 0;
+    /// Takes the digit placeholder `ch` of the whole part, read after `commas` commas and
+    /// `spaces` literal spaces since the last one.
+    fn whole_placeholder(&mut self, ch: char, commas: i32, spaces: u32) -> Option<Stage> {
+        self.record_whole_separator(commas, spaces)?;
         self.whole_places = self.whole_places.checked_add(1)?;
         if ch == '0' || self.whole > 0 {
             self.whole = self.whole.checked_add(1)?;
@@ -463,7 +541,27 @@ impl Digits {
         if ch == '0' || ch == '?' || self.whole_pad > 0 {
             self.whole_pad = self.whole_pad.checked_add(1)?;
         }
-        Some(Stage::Whole(0))
+        Some(Stage::Whole(0, 0))
+    }
+
+    /// Records a comma-grouping separator or embedded literal spaces before the next whole
+    /// placeholder, failing closed if both styles are mixed in the same section.
+    fn record_whole_separator(&mut self, commas: i32, spaces: u32) -> Option<()> {
+        if spaces > 0 {
+            if self.grouped || commas > 0 {
+                return None;
+            }
+            for _ in 0..spaces {
+                self.whole_spaces.push(self.whole_places);
+            }
+        }
+        if commas > 0 {
+            if !self.whole_spaces.is_empty() {
+                return None;
+            }
+            self.grouped = true;
+        }
+        Some(())
     }
 
     /// Takes the digit placeholder `ch` of the fractional part.
@@ -494,8 +592,13 @@ impl Digits {
         rest: &mut std::str::Chars<'_>,
         stage: Stage,
     ) -> Option<Stage> {
-        let valid_stage = matches!(stage, Stage::Whole(0) | Stage::Decimals(0));
-        if !valid_stage || self.whole_places != 1 || self.grouped || self.decimal_pad > 0 {
+        let valid_stage = matches!(stage, Stage::Whole(0, 0) | Stage::Decimals(0));
+        if !valid_stage
+            || self.whole_places != 1
+            || self.grouped
+            || !self.whole_spaces.is_empty()
+            || self.decimal_pad > 0
+        {
             return None;
         }
         let always_plus = match rest.next()? {
@@ -515,11 +618,11 @@ impl Digits {
     /// second point or a point after the number.
     fn point(&mut self, stage: Stage) -> Option<Stage> {
         match stage {
-            Stage::Before | Stage::Whole(0) => {
+            Stage::Before | Stage::Whole(0, 0) => {
                 self.point = true;
                 Some(Stage::Decimals(0))
             }
-            Stage::Whole(_) | Stage::Decimals(_) | Stage::Exponent | Stage::After => None,
+            Stage::Whole(_, _) | Stage::Decimals(_) | Stage::Exponent | Stage::After => None,
         }
     }
 
@@ -528,7 +631,7 @@ impl Digits {
     /// omitted `?` placeholders, the group separator between groups of [`CHART_DIGIT_GROUP`]
     /// digits of a grouped whole part, and the decimal separator or scientific exponent where
     /// the format writes it.
-    fn write(self, value: Decimal, separators: NumberSeparators) -> Option<Vec<LabelPiece>> {
+    fn write(&self, value: Decimal, separators: NumberSeparators) -> Option<Vec<LabelPiece>> {
         if let Some(exp) = self.exponent {
             return self.write_scientific(value, separators, exp);
         }
@@ -544,7 +647,7 @@ impl Digits {
     /// Formats `value`, at or above zero, in fixed/grouped decimal form, returning its text
     /// along with the counts of leading and trailing `?` space blanks.
     fn format_decimal(
-        self,
+        &self,
         value: Decimal,
         separators: NumberSeparators,
     ) -> Option<(String, usize, usize)> {
@@ -564,6 +667,8 @@ impl Digits {
         text.push_str(shown);
         if self.grouped {
             text = grouped(&text, separators.group());
+        } else if !self.whole_spaces.is_empty() {
+            text = with_whole_spaces(&text, &self.whole_spaces);
         }
         if self.point {
             text.push(separators.decimal());
@@ -577,7 +682,7 @@ impl Digits {
 
     /// Formats `value`, at or above zero, in scientific notation (`0.00E+00`).
     fn write_scientific(
-        self,
+        &self,
         value: Decimal,
         separators: NumberSeparators,
         exp: Exponent,
@@ -629,6 +734,161 @@ fn grouped(digits: &str, separator: char) -> String {
         out.push(ch);
     }
     out
+}
+
+/// `digits` with literal spaces inserted at each declared right-indexed digit position in
+/// `from_right` (positions at or above `digits.len()` stand as leading spaces before the digits,
+/// matching Excel's literal-space placement inside whole-part placeholders).
+fn with_whole_spaces(digits: &str, from_right: &[u32]) -> String {
+    let count = digits.len();
+    let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+    let mut out = String::with_capacity(count + from_right.len());
+    for &pos in from_right {
+        if pos >= count_u32 {
+            out.push(' ');
+        }
+    }
+    for (at, ch) in digits.chars().enumerate() {
+        if at > 0 {
+            let remaining = u32::try_from(count - at).unwrap_or(0);
+            for &pos in from_right {
+                if pos == remaining {
+                    out.push(' ');
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Clock or elapsed spreadsheet time format (`h:mm`, `hh:mm`, `h:mm:ss`, `[h]:mm`, etc.).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimeFormat {
+    /// Whether hours accumulate past 24 (`[h]` / `[hh]`) instead of wrapping modulo 24.
+    elapsed: bool,
+    /// Whether hours are zero-padded to two digits (`hh` / `[hh]`).
+    pad_hours: bool,
+    /// Whether minutes are zero-padded to two digits (`mm`).
+    pad_minutes: bool,
+    /// Optional seconds component (`Some(true)` for `ss`, `Some(false)` for `s`).
+    seconds: Option<bool>,
+    /// Optional `[Red]` section color.
+    color: Option<Rgb>,
+}
+
+impl TimeFormat {
+    /// Parses a pure clock or elapsed time format code (optionally prefixed with `[Red]`).
+    fn parse(code: &str) -> Option<Self> {
+        let (color, rest) =
+            strip_red_prefix(code).map_or((None, code), |after| (Some(CHART_FORMAT_RED), after));
+        let mut parts = rest.split(':');
+        let (elapsed, pad_hours) = parse_hour_unit(parts.next()?)?;
+        let pad_minutes = parse_time_unit(parts.next()?, "m", "mm")?;
+        let seconds = match parts.next() {
+            Some(tok) => Some(parse_time_unit(tok, "s", "ss")?),
+            None => None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            elapsed,
+            pad_hours,
+            pad_minutes,
+            seconds,
+            color,
+        })
+    }
+
+    /// Formats a non-negative day fraction `value` as clock or elapsed time, rounding to the
+    /// nearest second before splitting hours, minutes, and seconds.
+    fn write(self, value: Decimal) -> Option<WrittenLabel> {
+        let total_secs = rounded_day_seconds(value)?;
+        let per_unit = u64::from(MINUTES_PER_HOUR);
+        let total_mins = total_secs / per_unit;
+        let secs = total_secs % per_unit;
+        let raw_hours = total_mins / per_unit;
+        let mins = total_mins % per_unit;
+        let hours = if self.elapsed {
+            raw_hours
+        } else {
+            raw_hours % u64::from(HOURS_PER_DAY)
+        };
+        let mut out = String::new();
+        push_time_part(&mut out, hours, self.pad_hours);
+        out.push(':');
+        push_time_part(&mut out, mins, self.pad_minutes);
+        if let Some(pad_secs) = self.seconds {
+            out.push(':');
+            push_time_part(&mut out, secs, pad_secs);
+        }
+        Some(WrittenLabel {
+            pieces: vec![LabelPiece::Text(out)],
+            color: self.color,
+        })
+    }
+}
+
+/// Strips a leading case-insensitive `[Red]` token from `code`.
+fn strip_red_prefix(code: &str) -> Option<&str> {
+    let rest = code.strip_prefix('[')?;
+    let (token, after) = rest.split_once(']')?;
+    token.eq_ignore_ascii_case("Red").then_some(after)
+}
+
+/// Parses an hour token (`h`, `hh`, `[h]`, or `[hh]`), returning `(elapsed, padded)`.
+fn parse_hour_unit(token: &str) -> Option<(bool, bool)> {
+    let (elapsed, inner) = token
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .map_or((false, token), |inner| (true, inner));
+    let padded = parse_time_unit(inner, "h", "hh")?;
+    Some((elapsed, padded))
+}
+
+/// Parses a single- or double-letter time unit token (`h`/`hh`, `m`/`mm`, or `s`/`ss`).
+fn parse_time_unit(token: &str, single: &str, double: &str) -> Option<bool> {
+    if token.eq_ignore_ascii_case(double) {
+        Some(true)
+    } else if token.eq_ignore_ascii_case(single) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Appends `value` to `out`, zero-padded to two digits when `padded` is true.
+fn push_time_part(out: &mut String, value: u64, padded: bool) {
+    use std::fmt::Write as _;
+    if padded {
+        let _ = write!(out, "{value:02}");
+    } else {
+        let _ = write!(out, "{value}");
+    }
+}
+
+/// Converts a non-negative day fraction `value` to total whole seconds, rounded half away from
+/// zero after rounding to [`CHART_SIGNIFICANT_DIGITS`].
+fn rounded_day_seconds(value: Decimal) -> Option<u64> {
+    if value.digits < 0 {
+        return None;
+    }
+    let value = significant(value, CHART_SIGNIFICANT_DIGITS)?;
+    let secs_per_day =
+        i128::from(HOURS_PER_DAY) * i128::from(MINUTES_PER_HOUR) * i128::from(MINUTES_PER_HOUR);
+    let scaled = i128::from(value.digits).checked_mul(secs_per_day)?;
+    if value.exponent >= 0 {
+        let pow = i128::from(TENTHS).checked_pow(u32::try_from(value.exponent).ok()?)?;
+        return u64::try_from(scaled.checked_mul(pow)?).ok();
+    }
+    let drop = u32::try_from(-value.exponent).ok()?;
+    let Some(power) = i128::from(TENTHS).checked_pow(drop) else {
+        return Some(0);
+    };
+    let rest = scaled % power;
+    let rounded = (scaled / power) + i128::from(rest.checked_mul(2)? >= power);
+    u64::try_from(rounded).ok()
 }
 
 /// The whole digits and exactly `decimals` decimal digits of `value`, at or above zero, whose

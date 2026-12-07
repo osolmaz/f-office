@@ -250,6 +250,25 @@ fn draws_a_separator_rule_whose_strikeout_rounds_to_no_dot_one_dot_thick() {
     }
 }
 
+#[test]
+fn note_separators_ignore_section_line_pitch() {
+    let paragraph = r#"<w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:separator/></w:r></w:p>"#;
+    with_notes(notes_of(paragraph), |layout, kept| {
+        let (_, natural_end) = layout.separator(Separator::Normal, Length::ZERO);
+        let natural_height = kept.separator_height(Separator::Normal);
+        assert_eq!(natural_end, natural_height);
+
+        let pitch = Length::from_units(40 * Length::UNITS_PER_POINT);
+        layout.section.line_pitch = Some(pitch);
+        kept.section.line_pitch = Some(pitch);
+        let (_, grid_end) = layout.separator(Separator::Normal, Length::ZERO);
+        let grid_height = kept.separator_height(Separator::Normal);
+        assert_eq!(grid_end, natural_end);
+        assert_eq!(grid_height, natural_height);
+        assert!(grid_height < pitch);
+    });
+}
+
 /// The count of the warnings of note marks that show 1 which a layout gives for a text box, or
 /// a frame when `frame`, whose one paragraph holds the element `mark`: a layout of a footnote
 /// when `in_footnote`, and of an endnote when `in_endnote`.

@@ -153,11 +153,15 @@ fn print(reply: &RedlineReply, out: &mut Out<'_>) {
             ));
         }
         Format::Human => {
+            let p = out.palette();
             out.data(format_args!(
-                "wrote {}  {} revisions  {} pages",
-                reply.file.display(),
-                reply.revisions,
-                reply.pages
+                "{} {}  {}",
+                p.success("wrote"),
+                p.success(reply.file.display()),
+                p.dim(format_args!(
+                    "{} revisions  {} pages",
+                    reply.revisions, reply.pages
+                ))
             ));
         }
     }

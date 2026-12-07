@@ -17,6 +17,7 @@ use crate::params;
 use crate::props::{
     Alignment, BidiFallback, Color, EastAsianScript, FontRef, HtmlAutoSpacing, LineSpacing,
     ListRef, ParaProps, RunProps, ThemeBidiScript, UNDERLINE, Underline, read_shading,
+    theme_latin_script,
 };
 use crate::reader::PartReader;
 use crate::table::{
@@ -835,6 +836,25 @@ impl Theme {
             .or_else(|| Self::script_font(scripts, script?.theme_name()))
     }
 
+    /// The family name that a `minorHAnsi` or `majorHAnsi` reference stands for under the
+    /// document's `w:themeFontLang w:val` script: checks `a:font script="..."` first and falls
+    /// back to `a:latin` (or the template default when no theme part is present).
+    #[must_use]
+    pub(crate) fn latin_family<'a>(
+        &'a self,
+        font: &'a FontRef,
+        script: Option<&str>,
+    ) -> Option<&'a str> {
+        let scripts = match font {
+            FontRef::MinorLatin => &self.scripts.minor,
+            FontRef::MajorLatin => &self.scripts.major,
+            _ => return None,
+        };
+        script
+            .and_then(|tag| Self::script_font(scripts, tag))
+            .or_else(|| self.family(font))
+    }
+
     /// The family name that a `minorBidi` or `majorBidi` reference stands for under the document's
     /// `w:themeFontLang w:bidi` script.
     ///
@@ -1379,12 +1399,17 @@ pub struct Settings {
     pub east_asian_script: Option<EastAsianScript>,
     /// How `w:themeFontLang w:bidi` resolves `minorBidi` and `majorBidi` theme fonts.
     pub(crate) bidi_theme_script: Option<ThemeBidiScript>,
+    /// ISO 15924 script tag from `w:themeFontLang w:val` for resolving `minorHAnsi`/`majorHAnsi`.
+    pub(crate) latin_theme_script: Option<&'static str>,
     /// Whether OpenType figure features (`w14:numSpacing`, `w14:numForm`) are enabled.
     pub(crate) open_type_figures: OpenTypeFigures,
     /// Whether kerned runs close up pairs of punctuation marks.
     pub punctuation_kerning: PunctuationKerning,
     /// What justified lines do with the blank halves of punctuation marks.
     pub punctuation: Punctuation,
+    /// Raw `w:characterSpacingControl` compression state (`compressPunctuation` or
+    /// `compressPunctuationAndJapaneseKana`), independent of `w:useFELayout`.
+    pub character_spacing: Punctuation,
     /// Whether justified lines without spaces spread their room over the gaps between glyphs.
     pub gap_spread: GapSpread,
     /// How much of its run's character spacing a full-width character takes.
@@ -1694,6 +1719,18 @@ pub enum Punctuation {
     Compressed,
 }
 
+impl Punctuation {
+    /// Returns [`Self::Compressed`] when `compressed` holds, else [`Self::Kept`].
+    #[must_use]
+    pub const fn of(compressed: bool) -> Self {
+        if compressed {
+            Self::Compressed
+        } else {
+            Self::Kept
+        }
+    }
+}
+
 /// What a justified line without spaces does with the room that it has left.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GapSpread {
@@ -1794,9 +1831,11 @@ impl Default for Settings {
             listed_endnotes: ListedSpecialNotes::default(),
             east_asian_script: None,
             bidi_theme_script: None,
+            latin_theme_script: None,
             open_type_figures: OpenTypeFigures::Off,
             punctuation_kerning: PunctuationKerning::Off,
             punctuation: Punctuation::Kept,
+            character_spacing: Punctuation::Kept,
             gap_spread: GapSpread::Kept,
             full_width_spacing: FullWidthSpacing::Once,
             space_balance: SpaceBalance::Own,
@@ -1923,10 +1962,8 @@ impl Settings {
             .child(root, W, "characterSpacingControl")
             .and_then(|node| reader.enumeration(node, "val", CHARACTER_SPACING))
             .unwrap_or(false);
-        let theme_lang = |attr| {
-            doc.child(root, W, "themeFontLang")
-                .and_then(|node| doc.attribute(node, Some(W), attr))
-        };
+        let (east_asian_script, bidi_theme_script, latin_theme_script) =
+            read_theme_langs(doc, root);
         Self {
             default_tab_stop,
             mode_rules,
@@ -1940,8 +1977,9 @@ impl Settings {
             listed_footnotes: ListedSpecialNotes::read(reader, root, "footnotePr", "footnote"),
             listed_endnotes: ListedSpecialNotes::read(reader, root, "endnotePr", "endnote"),
             template_styles: TemplateStyles::read(doc, root),
-            east_asian_script: theme_lang("eastAsia").and_then(EastAsianScript::of),
-            bidi_theme_script: theme_lang("bidi").and_then(ThemeBidiScript::of),
+            east_asian_script,
+            bidi_theme_script,
+            latin_theme_script,
             open_type_figures,
             punctuation_kerning: if use_fe_layout
                 && !on_off::child_off_only_for_0_or_false(doc, root, "noPunctuationKerning")
@@ -1950,11 +1988,8 @@ impl Settings {
             } else {
                 PunctuationKerning::Off
             },
-            punctuation: if use_fe_layout && compressed {
-                Punctuation::Compressed
-            } else {
-                Punctuation::Kept
-            },
+            punctuation: Punctuation::of(use_fe_layout && compressed),
+            character_spacing: Punctuation::of(compressed),
             gap_spread: GapSpread::of(use_fe_layout),
             full_width_spacing: if compat_on("balanceSingleByteDoubleByteWidth") {
                 FullWidthSpacing::Twice
@@ -1985,6 +2020,25 @@ impl Settings {
             align_tables_row_by_row: CompatFlag::of(compat_on("alignTablesRowByRow")),
         }
     }
+}
+
+fn read_theme_langs(
+    doc: &Document,
+    root: NodeId,
+) -> (
+    Option<EastAsianScript>,
+    Option<ThemeBidiScript>,
+    Option<&'static str>,
+) {
+    let attr = |name| {
+        doc.child(root, W, "themeFontLang")
+            .and_then(|node| doc.attribute(node, Some(W), name))
+    };
+    (
+        attr("eastAsia").and_then(EastAsianScript::of),
+        attr("bidi").and_then(ThemeBidiScript::of),
+        attr("val").and_then(theme_latin_script),
+    )
 }
 
 fn read_compat_flag(
@@ -2612,6 +2666,64 @@ mod tests {
                 "{lang}"
             );
         }
+    }
+
+    #[test]
+    fn resolves_latin_theme_fonts_by_theme_font_lang_val_script() {
+        use super::theme_latin_script;
+        let xml = format!(
+            concat!(
+                r#"<a:theme xmlns:a="{}"><a:themeElements><a:fontScheme>"#,
+                r#"<a:majorFont><a:latin typeface="Calibri Light"/>"#,
+                r#"<a:font script="Viet" typeface="Times New Roman"/>"#,
+                r#"<a:font script="Geor" typeface="Sylfaen"/>"#,
+                r#"<a:font script="Armn" typeface="Arial"/>"#,
+                r#"<a:font script="Hans" typeface="DengXian Light"/>"#,
+                r#"<a:font script="Cyrl" typeface="Georgia"/>"#,
+                r#"<a:font script="Grek" typeface="Georgia"/>"#,
+                r#"</a:majorFont><a:minorFont><a:latin typeface="Calibri"/>"#,
+                r#"<a:font script="Viet" typeface="Arial"/>"#,
+                "</a:minorFont></a:fontScheme></a:themeElements></a:theme>",
+            ),
+            A,
+        );
+        let doc = parse(&xml);
+        let theme = Theme::read(&mut PartReader::new(&doc), doc.root().unwrap());
+        let cases = [
+            (FontRef::MajorLatin, Some("vi-VN"), Some("Times New Roman")),
+            (FontRef::MinorLatin, Some("vi-VN"), Some("Arial")),
+            (FontRef::MajorLatin, Some("ka-GE"), Some("Sylfaen")),
+            (FontRef::MajorLatin, Some("hy-AM"), Some("Arial")),
+            (FontRef::MajorLatin, Some("zh-CN"), Some("DengXian Light")),
+            (FontRef::MajorLatin, Some("ru-RU"), Some("Georgia")),
+            (FontRef::MajorLatin, Some("el-GR"), Some("Georgia")),
+            (FontRef::MinorLatin, Some("ru-RU"), Some("Calibri")),
+            (FontRef::MajorLatin, Some("en-US"), Some("Calibri Light")),
+            (FontRef::MajorLatin, None, Some("Calibri Light")),
+        ];
+        for (slot, lang, expected) in cases {
+            assert_eq!(
+                theme.latin_family(&slot, lang.and_then(theme_latin_script)),
+                expected,
+                "{slot:?} {lang:?}"
+            );
+        }
+        // Without a theme part, `latin_family` falls back to template defaults just like `family`.
+        let no_theme = Theme {
+            template: super::MinorMajor {
+                minor: Some("Aptos"),
+                major: Some("Aptos Display"),
+            },
+            ..Theme::default()
+        };
+        assert_eq!(
+            no_theme.latin_family(&FontRef::MinorLatin, None),
+            Some("Aptos")
+        );
+        assert_eq!(
+            no_theme.latin_family(&FontRef::MajorLatin, theme_latin_script("vi-VN")),
+            Some("Aptos Display")
+        );
     }
 
     #[test]

@@ -1089,6 +1089,8 @@ pub enum ImageFormat {
     Emf,
     /// Windows Metafile (WMF), defined by MS-WMF.
     Wmf,
+    /// Scalable Vector Graphics (SVG 1.1 / SVG 2).
+    Svg,
     /// An effect picture that a layout made: what a part of a page that Word draws as one
     /// picture of pixels shows, such as the plot area of a 3-D chart, which the output stage
     /// draws into pixels. No file of a document is in this format: [`ImageFormat::detect`]
@@ -1132,6 +1134,7 @@ impl std::fmt::Display for ImageFormat {
             Self::Tiff => "TIFF",
             Self::Emf => "EMF",
             Self::Wmf => "WMF",
+            Self::Svg => "SVG",
             Self::EffectPicture => "effect picture",
             Self::Unknown => "unknown",
         })
@@ -1146,25 +1149,75 @@ impl ImageFormat {
         const EMR_HEADER: [u8; 4] = [1, 0, 0, 0];
         /// The `" EMF"` signature at byte 40 of the EMF header record.
         const EMF_SIGNATURE: &[u8] = b" EMF";
-        let starts = |signature: &[u8]| data.starts_with(signature);
-        if starts(b"\x89PNG\r\n\x1a\n") {
-            Self::Png
-        } else if starts(&[0xFF, 0xD8, 0xFF]) {
-            Self::Jpeg
-        } else if starts(b"GIF87a") || starts(b"GIF89a") {
-            Self::Gif
-        } else if starts(b"BM") {
-            Self::Bmp
-        } else if starts(b"II*\0") || starts(b"MM\0*") {
-            Self::Tiff
-        } else if starts(&EMR_HEADER) && data.get(40..44) == Some(EMF_SIGNATURE) {
+        const PREFIXES: &[(&[u8], ImageFormat)] = &[
+            (b"\x89PNG\r\n\x1a\n", ImageFormat::Png),
+            (&[0xFF, 0xD8, 0xFF], ImageFormat::Jpeg),
+            (b"GIF87a", ImageFormat::Gif),
+            (b"GIF89a", ImageFormat::Gif),
+            (b"BM", ImageFormat::Bmp),
+            (b"II*\0", ImageFormat::Tiff),
+            (b"MM\0*", ImageFormat::Tiff),
+        ];
+        if let Some(&(_, format)) = PREFIXES.iter().find(|(sig, _)| data.starts_with(sig)) {
+            return format;
+        }
+        if data.starts_with(&EMR_HEADER) && data.get(40..44) == Some(EMF_SIGNATURE) {
             Self::Emf
         } else if is_wmf(data) {
             Self::Wmf
+        } else if is_svg(data) {
+            Self::Svg
         } else {
             Self::Unknown
         }
     }
+}
+
+/// Whether `data` begins with an SVG root element (`<svg`), allowing a UTF-8 BOM, whitespace,
+/// XML processing instructions (`<?...?>`), comments (`<!--...-->`), and `<!DOCTYPE ...>` within
+/// the leading 1 KiB.
+fn is_svg(data: &[u8]) -> bool {
+    let prefix = data.get(..data.len().min(1024)).unwrap_or(data);
+    let mut rest = prefix.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(prefix);
+    loop {
+        while let Some((&b, tail)) = rest.split_first() {
+            if b.is_ascii_whitespace() {
+                rest = tail;
+            } else {
+                break;
+            }
+        }
+        if let Some(after) = rest.strip_prefix(b"<?") {
+            let Some(end) = after.windows(2).position(|w| w == b"?>") else {
+                return false;
+            };
+            rest = after.get(end + 2..).unwrap_or_default();
+        } else if let Some(after) = rest.strip_prefix(b"<!--") {
+            let Some(end) = after.windows(3).position(|w| w == b"-->") else {
+                return false;
+            };
+            rest = after.get(end + 3..).unwrap_or_default();
+        } else if let Some(after) = rest
+            .strip_prefix(b"<!DOCTYPE")
+            .or_else(|| rest.strip_prefix(b"<!doctype"))
+        {
+            let Some(end) = after.iter().position(|&b| b == b'>') else {
+                return false;
+            };
+            rest = after.get(end + 1..).unwrap_or_default();
+        } else {
+            break;
+        }
+    }
+    let Some(after) = rest
+        .strip_prefix(b"<svg")
+        .or_else(|| rest.strip_prefix(b"<SVG"))
+    else {
+        return false;
+    };
+    after
+        .first()
+        .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
 }
 
 /// Whether the data starts a WMF file: either the placeable header's key (MS-WMF 2.3.2.3), or a

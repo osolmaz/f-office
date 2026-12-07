@@ -613,14 +613,14 @@ impl<'a> Additions<'a> {
         })
     }
 
-    /// Adds the picture file of the operation `edit`, with its relationship and its content
-    /// type, and gives the relationship's ID, the ID of its drawing and the file's name.
+    /// Adds the picture file(s) of the operation `edit`, with their relationships and content
+    /// types, returning `(primary_rId, optional_svg_rId, drawing_id, display_file_name)`.
     pub(super) fn picture(
         &mut self,
         edit: usize,
         main: &Document,
         image: &ImageFile,
-    ) -> Result<(String, u64, String), PatchFault> {
+    ) -> Result<(String, Option<String>, u64, String), PatchFault> {
         let (extension, content_type) = image.extension_and_type();
         let name = self.unused_name("media/image", &format!(".{extension}"));
         let source = self.main.to_owned();
@@ -641,7 +641,20 @@ impl<'a> Additions<'a> {
             name,
             data: image.data().to_vec(),
         });
-        Ok((id, drawing, file))
+        let svg_id = if let Some(svg_bytes) = image.svg_data() {
+            let svg_name = self.unused_name("media/image", ".svg");
+            let svg_rel = self.relationship(edit, &source, IMAGE, &svg_name, None)?;
+            self.default_type(edit, &svg_name, "image/svg+xml");
+            self.pictures.push(NewPart {
+                edit,
+                name: svg_name,
+                data: svg_bytes.to_vec(),
+            });
+            Some(svg_rel)
+        } else {
+            None
+        };
+        Ok((id, svg_id, drawing, file))
     }
 
     /// One more than the largest drawing ID (`wp:docPr`) of the main document part `main` and

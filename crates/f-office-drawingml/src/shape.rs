@@ -14,7 +14,7 @@ use f_office_xml::{Document, NodeId};
 use crate::color::{DrawColor, SchemeColors};
 use crate::custom::{self, CustomGeometry, OutOfRange, Place};
 use crate::dash::{DashStyle, LineDash, MAX_DASHES, ReadDash, read_cap, read_dash};
-use crate::effect::{Glow, OuterShadow, Reflection};
+use crate::effect::{Glow, InnerShadow, OuterShadow, Reflection};
 use crate::gradient::{
     EffectGradientKind, PathGradientKind, ResolvedEffectGradient, ResolvedEffectGradientKind,
     ShapeFillGradient, linear_axis,
@@ -418,6 +418,8 @@ pub struct ShapeLook {
     effect_ref: Option<(usize, Option<DrawColor>)>,
     /// Its own outer shadow that a layout can draw.
     shadow: Option<OuterShadow>,
+    /// Its own inner shadow (`a:innerShdw`) that a layout can draw.
+    inner_shadow: Option<InnerShadow>,
     /// Its own glow (`a:glow`) that a layout can draw.
     glow: Option<Glow>,
     /// Its own reflection (`a:reflection`) that a layout can draw.
@@ -490,8 +492,7 @@ impl ShapeLook {
         (bg, whole): (Option<NodeId>, Option<NodeId>),
         warnings: &mut Warnings<Warning>,
     ) -> Self {
-        let (shadow, glow, reflection) =
-            whole.map_or_default(|w| shape_effects(doc, w, false, warnings));
+        let effects = whole.map_or_default(|w| shape_effects(doc, w, false, warnings));
         let compound = whole
             .and_then(|w| doc.child(w, A, "ln"))
             .and_then(|ln| enumeration(doc, ln, "cmpd", (COMPOUND, warnings)))
@@ -516,9 +517,10 @@ impl ShapeLook {
             rotation: 0,
             styles: [None; 5],
             effect_ref: None,
-            shadow,
-            glow,
-            reflection,
+            shadow: effects.outer_shadow,
+            inner_shadow: effects.inner_shadow,
+            glow: effects.glow,
+            reflection: effects.reflection,
         }
     }
 
@@ -552,9 +554,13 @@ impl ShapeLook {
         let area = geometry != Geometry::Line;
         let flip = [flag("flipH"), flag("flipV")];
         let flipped = flip != [false; 2];
-        let (raw_shadow, glow, reflection) =
-            props.map_or_default(|props| shape_effects(doc, props, flipped, warnings));
-        let shadow = raw_shadow.map(|shadow| shadow.rotated_by(rotation));
+        let effects = props.map_or_default(|props| shape_effects(doc, props, flipped, warnings));
+        let shadow = effects
+            .outer_shadow
+            .map(|shadow| shadow.rotated_by(rotation));
+        let inner_shadow = effects
+            .inner_shadow
+            .map(|shadow| shadow.rotated_by(rotation));
         let compound = props
             .and_then(|p| doc.child(p, A, "ln"))
             .and_then(|ln| enumeration(doc, ln, "cmpd", (COMPOUND, warnings)))
@@ -602,8 +608,9 @@ impl ShapeLook {
             styles: [fill_style, line_style, dash_style, ends_style, effect_style],
             effect_ref,
             shadow,
-            glow,
-            reflection,
+            inner_shadow,
+            glow: effects.glow,
+            reflection: effects.reflection,
         }
     }
 
@@ -612,6 +619,14 @@ impl ShapeLook {
     #[must_use]
     pub const fn shadow(&self) -> Option<&OuterShadow> {
         self.shadow.as_ref()
+    }
+
+    /// The shape's own inner shadow (`a:innerShdw`) that a layout can draw ([`InnerShadow`]), of
+    /// which the reader gave no warning: a caller that does not draw it warns of
+    /// [`Feature::Shadow`].
+    #[must_use]
+    pub const fn inner_shadow(&self) -> Option<&InnerShadow> {
+        self.inner_shadow.as_ref()
     }
 
     /// The shape's own glow (`a:glow`) that a layout can draw ([`Glow`]), of which the reader
@@ -659,8 +674,14 @@ impl ShapeLook {
             })
     }
 
+    /// The shape's clockwise rotation normalized to `0..FULL_TURN`, in 60,000ths of a degree.
+    #[must_use]
+    pub const fn rotation(&self) -> i64 {
+        self.rotation.rem_euclid(FULL_TURN)
+    }
+
     /// The whole quarter turns of the shape's rotation, clockwise from 0 to 3, or `None` for
-    /// another angle, which [`ShapeLook::items`] does not draw ([`quarter_turns`]).
+    /// another angle ([`quarter_turns`]).
     #[must_use]
     pub fn quarter_turns(&self) -> Option<i64> {
         quarter_turns(self.rotation)
@@ -672,13 +693,21 @@ impl ShapeLook {
         self.flip
     }
 
+    /// Clockwise rotation, in 60,000ths of a degree (`0..FULL_TURN`), by which a shape's text
+    /// turns about its box center when it rotates with the shape: the shape's own rotation, plus
+    /// a half turn when mirrored vertically (`flipV`), whose text turns rather than mirroring.
+    #[must_use]
+    pub const fn text_rotation(&self) -> i64 {
+        let mirrored_down = if self.flip[1] { FULL_TURN / 2 } else { 0 };
+        (self.rotation + mirrored_down).rem_euclid(FULL_TURN)
+    }
+
     /// The whole quarter turns, clockwise from 0 to 3, by which Word turns the text of the
     /// shape about its box's centre: those of its rotation, and a half turn more for a shape
     /// mirrored down, whose text Word does not mirror but turns; `None` for another angle.
     #[must_use]
     pub fn text_quarter_turns(&self) -> Option<i64> {
-        let mirrored_down = if self.flip[1] { FULL_TURN / 2 } else { 0 };
-        quarter_turns(self.rotation + mirrored_down)
+        quarter_turns(self.text_rotation())
     }
 
     /// A shape whose line is the theme's line style `index`, counting from 1, in `color` in
@@ -711,6 +740,7 @@ impl ShapeLook {
             styles: [None; 5],
             effect_ref: None,
             shadow: None,
+            inner_shadow: None,
             glow: None,
             reflection: None,
         }
@@ -739,6 +769,7 @@ impl ShapeLook {
             styles: [None; 5],
             effect_ref: None,
             shadow: None,
+            inner_shadow: None,
             glow: None,
             reflection: None,
         }
@@ -764,6 +795,25 @@ impl ShapeLook {
     pub fn rotated_by(self, rotation: i64) -> Self {
         Self {
             rotation: (self.rotation + rotation).rem_euclid(FULL_TURN),
+            inner_shadow: self.inner_shadow.map(|s| s.rotated_by(rotation)),
+            ..self
+        }
+    }
+
+    /// Composes an outer rigid 2-D isometry (mirror horizontally first if `flip_h`, then rotate
+    /// clockwise by `rotation` in 60,000ths of a degree) onto this shape's own flip and rotation.
+    #[must_use]
+    pub fn compose_outer_isometry(self, rotation: i64, flip_h: bool) -> Self {
+        let signed = if flip_h {
+            -self.rotation
+        } else {
+            self.rotation
+        };
+        let combined = (signed + rotation).rem_euclid(FULL_TURN);
+        Self {
+            flip: [self.flip[0] ^ flip_h, self.flip[1]],
+            rotation: combined,
+            inner_shadow: self.inner_shadow.map(|s| s.rotated_by(rotation)),
             ..self
         }
     }
@@ -788,17 +838,7 @@ impl ShapeLook {
             [-1, 0] => 2,
             _ => 3,
         };
-        let signed = if flip_h {
-            -self.rotation
-        } else {
-            self.rotation
-        };
-        let rotation = (signed + quarters * QUARTER_TURN).rem_euclid(FULL_TURN);
-        Self {
-            flip: [self.flip[0] ^ flip_h, self.flip[1]],
-            rotation,
-            ..self
-        }
+        self.compose_outer_isometry(quarters * QUARTER_TURN, flip_h)
     }
 
     /// The fill color and its opacity, if the shape is filled.
@@ -1894,18 +1934,18 @@ impl PictureLine {
     }
 }
 
-/// The outer shadow and glow of the properties `props` of a shape that a layout can draw
-/// ([`effect::shape_effects_of`]), keeping the shadow only where it stays fixed on the page
-/// (`!rotWithShape` or not `turned`). A shadow that turns and flips with a turned or flipped
-/// shape is not drawn, with a warning in `warnings`.
+/// The outer shadow, inner shadow, glow, and reflection of the properties `props` of a shape
+/// that a layout can draw ([`effect::shape_effects_of`]), keeping the outer shadow and
+/// reflection only where they stay fixed on the page (`!rotWithShape` or not `turned`). An inner
+/// shadow has no `rotWithShape` and stays fixed in page coordinates regardless of `turned`.
 fn shape_effects(
     doc: &Document,
     props: NodeId,
     turned: bool,
     warnings: &mut Warnings<Warning>,
-) -> (Option<OuterShadow>, Option<Glow>, Option<Reflection>) {
-    let (raw_shadow, glow, raw_reflection) = effect::shape_effects_of(doc, props, warnings);
-    let shadow = raw_shadow.filter(|shadow| {
+) -> effect::ShapeEffects {
+    let mut effects = effect::shape_effects_of(doc, props, warnings);
+    effects.outer_shadow = effects.outer_shadow.filter(|shadow| {
         let fixed = !shadow.turns_with_shape() || !turned;
         if !fixed {
             warnings.push(Warning::FeatureNotSupported {
@@ -1914,7 +1954,7 @@ fn shape_effects(
         }
         fixed
     });
-    let reflection = raw_reflection.filter(|reflection| {
+    effects.reflection = effects.reflection.filter(|reflection| {
         let fixed = !reflection.turns_with_shape() || !turned;
         if !fixed {
             warnings.push(Warning::FeatureNotSupported {
@@ -1923,11 +1963,12 @@ fn shape_effects(
         }
         fixed
     });
-    (shadow, glow, reflection)
+    effects
 }
 
 /// What F-Office can draw of the properties of a picture (`pic:spPr`): its outline geometry, the
-/// line around it, its own outer shadow, its soft-edge radius, its glow, and its reflection.
+/// line around it, its own outer shadow, its own inner shadow, its soft-edge radius, its glow,
+/// and its reflection.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PictureLook {
@@ -1938,6 +1979,10 @@ pub struct PictureLook {
     /// The picture's own outer shadow that a layout can draw ([`OuterShadow`]), of which the
     /// reader does not warn: a layout that does not draw it warns of [`Feature::Shadow`].
     pub shadow: Option<OuterShadow>,
+    /// The picture's own inner shadow (`a:innerShdw`) that a layout can draw ([`InnerShadow`]),
+    /// of which the reader does not warn: a layout that does not draw it warns of
+    /// [`Feature::Shadow`].
+    pub inner_shadow: Option<InnerShadow>,
     /// The soft-edge radius (`a:softEdge/@rad`) when above zero, of which the reader does not
     /// warn: a layout that cannot draw it warns of [`Feature::SoftEdge`].
     pub soft_edge: Option<Length>,
@@ -1991,17 +2036,18 @@ pub fn picture_properties(
     let geometry = picture_geometry(doc, props, warnings);
     // The reader of the picture warns of a rotation that does not read; any rotation but 0
     // turns the picture here.
-    let turned = doc.child(props, A, "xfrm").is_some_and(|xfrm| {
-        let flag = |name| doc.attribute(xfrm, None, name).is_some_and(crate::boolean);
-        flag("flipH")
-            || flag("flipV")
-            || doc
-                .attribute(xfrm, None, "rot")
-                .is_some_and(|rot| rot.trim().parse::<i64>() != Ok(0))
-    });
-    let (raw_shadow, soft_edge, glow, raw_reflection) =
-        effect::picture_effects_of(doc, props, warnings);
-    let shadow = raw_shadow.filter(|shadow| {
+    let rotation = doc
+        .child(props, A, "xfrm")
+        .and_then(|xfrm| doc.attribute(xfrm, None, "rot"))
+        .and_then(|rot| rot.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    let turned = rotation != 0
+        || doc.child(props, A, "xfrm").is_some_and(|xfrm| {
+            let flag = |name| doc.attribute(xfrm, None, name).is_some_and(crate::boolean);
+            flag("flipH") || flag("flipV")
+        });
+    let effects = effect::picture_effects_of(doc, props, warnings);
+    let shadow = effects.outer_shadow.filter(|shadow| {
         let fixed = !shadow.turns_with_shape() || !turned;
         if !fixed {
             warnings.push(Warning::FeatureNotSupported {
@@ -2010,7 +2056,7 @@ pub fn picture_properties(
         }
         fixed
     });
-    let reflection = raw_reflection.filter(|reflection| {
+    let reflection = effects.reflection.filter(|reflection| {
         let fixed = !reflection.turns_with_shape() || !turned;
         if !fixed {
             warnings.push(Warning::FeatureNotSupported {
@@ -2033,8 +2079,9 @@ pub fn picture_properties(
         geometry,
         line,
         shadow,
-        soft_edge,
-        glow,
+        inner_shadow: effects.inner_shadow.map(|s| s.rotated_by(rotation)),
+        soft_edge: effects.soft_edge,
+        glow: effects.glow,
         reflection,
     }
 }

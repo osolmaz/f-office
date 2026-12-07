@@ -146,7 +146,11 @@ impl Layout<'_> {
         };
         let (labels, mut all) = self.shown_value_labels(chart, axis, lowered, value_lines);
         items.extend(labels);
-        if !chart.axis_forms.category_hidden {
+        if let Some(table) = chart.data_table.as_deref() {
+            let painted = self.paint_data_table(chart, table, front, frame);
+            all &= painted.is_some();
+            items.extend(painted.into_iter().flatten());
+        } else if !chart.axis_forms.category_hidden {
             let anchor = front.bottom + CHART_COLUMN_3D_CATEGORY_DROP;
             let categories = self.category_labels(chart, (front, anchor, frame), lines);
             all &= categories.is_some();
@@ -257,15 +261,15 @@ impl Layout<'_> {
                             BarDirection::Up,
                             (anchor_x, Length::ZERO),
                             anchor_y,
-                            (max_width, line_count),
+                            (max_width, line_count, labels.turn),
                             (labels.insets, lines),
                         )
                     } else {
                         data_label_place(
                             BarDirection::Up,
                             (anchor_x, Length::ZERO),
-                            (anchor_y, true),
-                            (max_width, line_count),
+                            (anchor_y, true, frame),
+                            (max_width, line_count, labels.turn),
                             (labels.insets, lines),
                         )
                     }

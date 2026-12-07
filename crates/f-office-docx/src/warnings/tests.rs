@@ -2356,28 +2356,15 @@ fn warns_of_each_section_whose_footnotes_stand_off_the_page_bottom_in_a_noted_do
 }
 
 #[test]
-fn warns_of_each_section_whose_endnotes_stand_at_its_end_in_a_noted_document() {
-    use crate::warnings::Feature;
+fn does_not_warn_of_section_end_endnotes_now_that_they_are_supported() {
     let endnotes = |pos: &str| format!(r#"<w:endnotePr><w:pos w:val="{pos}"/></w:endnotePr>"#);
     let section_end = endnotes("sectEnd");
-    let warning = Warning::FeatureNotSupported {
-        part: Name::new(DOCUMENT),
-        feature: Feature::EndnotePosition,
-    };
-    assert_eq!(
-        note_position_warnings(("", &section_end), "", true),
-        vec![(warning.clone(), 1)]
-    );
-    assert_eq!(
-        note_position_warnings(("", ""), &section_end, true),
-        vec![(warning.clone(), 2)]
-    );
-    // The last section's own place stands over the settings', and only the first section's
-    // place is the end of its section.
     let document_end = endnotes("docEnd");
+    assert_eq!(note_position_warnings(("", &section_end), "", true), vec![]);
+    assert_eq!(note_position_warnings(("", ""), &section_end, true), vec![]);
     assert_eq!(
         note_position_warnings(("", &document_end), &section_end, true),
-        vec![(warning, 1)]
+        vec![]
     );
     assert_eq!(
         note_position_warnings(("", ""), &section_end, false),
@@ -2647,8 +2634,7 @@ fn warns_once_for_each_turned_text_box_with_its_part() {
 }
 
 #[test]
-fn warns_once_for_a_text_box_whose_shape_and_body_both_turn_its_text() {
-    use crate::warnings::Feature;
+fn turns_rotated_and_vertical_text_boxes_without_warning() {
     let content = format!("<w:txbxContent><w:p><w:r><w:t>{TEXT}</w:t></w:r></w:p></w:txbxContent>");
     let shape = |xfrm: &str, body: &str| {
         in_run(&format!(
@@ -2656,23 +2642,18 @@ fn warns_once_for_a_text_box_whose_shape_and_body_both_turn_its_text() {
         ))
     };
     let warnings = |body: &str| feature_and_value_warnings(body, "");
-    let warned = warned_once(DOCUMENT, Feature::TurnedTextBox);
-    // Once for a box whose shape and body both turn its text.
-    for rot in ["5400000", "10800000", "-5400000", "27000000"] {
-        let both = shape(&format!(r#"rot="{rot}""#), r#"vert="vert""#);
-        assert_eq!(warnings(&both), vec![warned.clone()], "{rot}");
-    }
-    // A non-quarter-turn shape with a text box warns of a turned text box unless `upright` is set.
-    assert_eq!(
-        warnings(&shape(r#"rot="2700000""#, "")),
-        vec![warned.clone()]
-    );
-    // No warning for a box whose text turns with its shape, which F-Office turns, a box that
-    // keeps its text upright, or a box turned by whole turns.
+    // Quarter turns, arbitrary angles, flips, upright overrides, and combined vert + rot all lay
+    // out without warning.
     for (xfrm, body) in [
         (r#"rot="5400000""#, ""),
         (r#"rot="-5400000""#, ""),
         (r#"rot="27000000""#, ""),
+        (r#"rot="2700000""#, ""),
+        (r#"rot="1800000" flipV="1""#, ""),
+        (r#"rot="5400000""#, r#"vert="vert""#),
+        (r#"rot="10800000""#, r#"vert="vert270""#),
+        (r#"rot="1800000""#, r#"vert="vert""#),
+        (r#"rot="1800000""#, r#"vert="eaVert""#),
         (r#"rot="5400000""#, r#"upright="1""#),
         (r#"rot="10800000""#, r#"upright="true""#),
         (r#"rot="21600000""#, ""),
@@ -3071,20 +3052,16 @@ fn group_transform_warned(
 }
 
 #[test]
-fn warns_once_for_each_group_with_a_turn_or_flip_of_its_own() {
+fn draws_rotated_and_flipped_groups_without_warning_and_warns_on_sheared_inner_turn() {
     use crate::warnings::GroupTransform;
     let shape = group_shape();
     let warnings = |xfrm: &str| feature_and_value_warnings(&floating_group(xfrm, &shape), "");
-    // Non-quarter-turn group rotations warn once; flips and whole quarter turns are drawn.
-    for xfrm in [r#"rot="2700000""#, r#"rot="1200000" flipH="1""#] {
-        assert_eq!(
-            warnings(xfrm),
-            vec![group_transform_warned(GroupTransform::Turn, 1)],
-            "{xfrm}"
-        );
-    }
+    // Top-level group flips, quarter turns, and arbitrary rotations all draw without warning.
     for xfrm in [
         r#"rot="0""#,
+        r#"rot="2700000""#,
+        r#"rot="1200000" flipH="1""#,
+        r#"rot="1800000" flipV="1""#,
         r#"rot="5400000""#,
         r#"rot="-10800000""#,
         r#"rot="16200000" flipH="1""#,
@@ -3096,27 +3073,27 @@ fn warns_once_for_each_group_with_a_turn_or_flip_of_its_own() {
     ] {
         assert_eq!(warnings(xfrm), vec![], "{xfrm}");
     }
+    // An inner group with a non-quarter rotation inside a non-uniformly scaled outer group would
+    // introduce shear, so it warns once and keeps its flips upright.
+    let sheared = in_run(&format!(
+        r#"<w:drawing><wp:anchor xmlns:wp="{WP}" xmlns:a="{A}"><wp:extent cx="914400" cy="457200"/><wp:wrapNone/><a:graphic><a:graphicData><wpg:wgp xmlns:wpg="{WPG}"><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/><a:chOff x="0" y="0"/><a:chExt cx="100" cy="100"/></a:xfrm></wpg:grpSpPr>{}</wpg:wgp></a:graphicData></a:graphic></wp:anchor></w:drawing>"#,
+        inner_group(r#"rot="2700000""#),
+    ));
+    assert_eq!(
+        feature_and_value_warnings(&sheared, ""),
+        vec![group_transform_warned(GroupTransform::Turn, 1)]
+    );
 }
 
 #[test]
-fn warns_of_the_transform_of_an_inner_group_and_counts_a_turn_that_does_not_read_as_none() {
-    use crate::warnings::GroupTransform;
+fn draws_uniformly_scaled_nested_group_turns_and_counts_invalid_rot_as_missing() {
     let slanted = r#"rot="2700000""#;
     let warnings =
         |xfrm: &str| feature_and_value_warnings(&floating_group(xfrm, &inner_group(slanted)), "");
-    // Each group warns of its own non-quarter turn once; a flip on the outer group does not warn.
-    assert_eq!(
-        warnings(""),
-        vec![group_transform_warned(GroupTransform::Turn, 1)]
-    );
-    assert_eq!(
-        warnings(slanted),
-        vec![group_transform_warned(GroupTransform::Turn, 2)]
-    );
-    assert_eq!(
-        warnings(r#"flipV="1""#),
-        vec![group_transform_warned(GroupTransform::Turn, 1)]
-    );
+    // Uniformly scaled outer groups compose cleanly with arbitrary inner rotations.
+    assert_eq!(warnings(""), vec![]);
+    assert_eq!(warnings(slanted), vec![]);
+    assert_eq!(warnings(r#"flipV="1""#), vec![]);
     // A turn that does not read counts as missing, with its own warning and none of the
     // group's transform.
     let unread = testing::docx(&floating_group(r#"rot="ninety""#, &group_shape()))

@@ -736,6 +736,13 @@ fn radial_part(
             data_table: None,
             display_units: None,
             unit_label: None,
+            draw_unit_labels: false,
+            plot_area_look: None,
+            legend_box_look: style_look
+                .then_some(legend.box_look)
+                .flatten()
+                .map(Box::new),
+            series_outlines: Vec::new(),
         },
     };
     Ok(Warned::new(part, warnings))

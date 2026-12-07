@@ -681,6 +681,7 @@ pub(super) fn sections_of(body: &Body, headers: &Stories) -> Sections<SectionLay
             notes: part.notes.over(crate::note_setup::ByNoteKind::DEFAULT),
             footnotes_beneath_text: part.notes.footnotes.position
                 == Some(crate::note_setup::NotePosition::BeneathText),
+            no_endnote: part.no_endnote,
         })
     });
     sections.unwrap()

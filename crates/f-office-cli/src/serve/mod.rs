@@ -175,7 +175,8 @@ pub(crate) fn run_open(
     if !args.no_browser
         && let Err(err) = open_in_browser(&browser_url)
     {
-        out.data(format!("warning: {err}"));
+        let p = out.palette();
+        out.data(format!("{} {err}", p.warning("warning:")));
     }
 
     let reply = OpenCommandReply {
@@ -191,8 +192,17 @@ pub(crate) fn run_open(
     } else if out.format == Format::Quiet {
         out.data(&record.url);
     } else {
-        out.data(format!("F-Office workspace: {}", record.url));
-        out.data(format!("MCP endpoint:       {}", record.mcp_url));
+        let p = out.palette();
+        out.data(format!(
+            "{} {}",
+            p.dim("F-Office workspace:"),
+            p.success(&record.url)
+        ));
+        out.data(format!(
+            "{} {}",
+            p.dim("MCP endpoint:      "),
+            p.accent(&record.mcp_url)
+        ));
     }
     Ok(())
 }
@@ -488,10 +498,18 @@ fn announce_server(out: &mut Out<'_>, url: &str, mcp_url: &str, session: &str) {
     } else if out.format == Format::Quiet {
         out.data(url);
     } else {
+        let p = out.palette();
         out.data(format!(
-            "F-Office live server listening on {url} (session: {session})"
+            "{} {} {}",
+            p.bold("F-Office live server listening on"),
+            p.success(url),
+            p.dim(format_args!("(session: {session})"))
         ));
-        out.data(format!("Streamable HTTP MCP endpoint:      {mcp_url}"));
+        out.data(format!(
+            "{} {}",
+            p.dim("Streamable HTTP MCP endpoint:     "),
+            p.accent(mcp_url)
+        ));
     }
 }
 

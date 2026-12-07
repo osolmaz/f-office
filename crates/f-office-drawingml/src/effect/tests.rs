@@ -247,7 +247,7 @@ fn parse_shape_reflection(props: &str) -> (Option<super::Reflection>, Vec<Featur
     )
     .unwrap();
     let mut warnings = Warnings::new();
-    let (_, _, refl) = super::shape_effects_of(&doc, doc.root().unwrap(), &mut warnings);
+    let refl = super::shape_effects_of(&doc, doc.root().unwrap(), &mut warnings).reflection;
     let features = warnings
         .iter()
         .map(|(w, _)| match w {
@@ -298,5 +298,63 @@ fn warns_on_unsupported_reflection() {
     ] {
         let got = parse_shape_reflection(&format!("<a:effectLst>{xml}</a:effectLst>"));
         assert_eq!(got, (None, vec![Feature::Reflection]), "{xml}");
+    }
+}
+
+fn parse_shape_inner_shadow(props: &str) -> (Option<super::InnerShadow>, Vec<Feature>) {
+    let doc = Document::parse(
+        format!(r#"<a:spPr xmlns:a="{A}">{props}</a:spPr>"#).as_bytes(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let mut warnings = Warnings::new();
+    let inner = super::shape_effects_of(&doc, doc.root().unwrap(), &mut warnings).inner_shadow;
+    let features = warnings
+        .iter()
+        .map(|(w, _)| match w {
+            Warning::FeatureNotSupported { feature } => *feature,
+            other => panic!("{other}"),
+        })
+        .collect();
+    (inner, features)
+}
+
+#[test]
+fn reads_supported_inner_shadow() {
+    let (inner, features) = parse_shape_inner_shadow(
+        r#"<a:effectLst><a:innerShdw blurRad="63500" dist="50800" dir="5400000"><a:srgbClr val="000000"><a:alpha val="50000"/></a:srgbClr></a:innerShdw></a:effectLst>"#,
+    );
+    assert_eq!(features, []);
+    let inner = inner.unwrap();
+    let (offset, color) = inner.resolve(&crate::theme::ShapeTheme::default()).unwrap();
+    assert_eq!(
+        (
+            inner.blur,
+            inner.distance,
+            inner.direction,
+            offset,
+            color.opacity.share()
+        ),
+        (
+            Length::from_emus(63_500).unwrap(),
+            Length::from_emus(50_800).unwrap(),
+            5_400_000,
+            ShadowOffset {
+                across: Length::ZERO,
+                down: Length::from_emus(50_800).unwrap(),
+            },
+            50_000,
+        )
+    );
+}
+
+#[test]
+fn warns_on_invalid_inner_shadow() {
+    for xml in [
+        r#"<a:innerShdw blurRad="63500"/>"#,
+        r#"<a:innerShdw dir="-1"><a:prstClr val="black"/></a:innerShdw>"#,
+    ] {
+        let got = parse_shape_inner_shadow(&format!("<a:effectLst>{xml}</a:effectLst>"));
+        assert_eq!(got, (None, vec![Feature::Shadow]), "{xml}");
     }
 }

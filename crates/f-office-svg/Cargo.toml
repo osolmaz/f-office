@@ -1,0 +1,18 @@
+[package]
+name = "f-office-svg"
+description = "Vector SVG lowering into display list items and text runs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+f-office-paint = { version = "0.5.2", path = "../f-office-paint" }
+f-office-units = { version = "0.5.2", path = "../f-office-units" }
+usvg = { version = "0.50", default-features = false, features = ["svgz"] }

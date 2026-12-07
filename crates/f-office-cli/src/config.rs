@@ -70,18 +70,19 @@ fn human(entries: &[Entry], out: &mut Out<'_>) {
         .map(|value| value.chars().count())
         .max()
         .unwrap_or(0);
+    let p = out.palette();
     for (entry, value) in entries.iter().zip(&values) {
         let layer = entry.layer.to_string();
+        let key_text = format!("{:key_width$}", escaped(&entry.key));
+        let key = p.accent(key_text);
         let line = match &entry.profile {
             Some(own) => format!(
-                "{:key_width$}  {value:value_width$}  {layer}  (profile: {})",
-                escaped(&entry.key),
-                escaped(&value_text(own))
+                "{key}  {}  {}  {}",
+                p.bold(format_args!("{value:value_width$}")),
+                p.dim(layer),
+                p.dim(format_args!("(profile: {})", escaped(&value_text(own))))
             ),
-            None => format!(
-                "{:key_width$}  {value:value_width$}  {layer}",
-                escaped(&entry.key)
-            ),
+            None => format!("{key}  {value:value_width$}  {}", p.dim(layer)),
         };
         out.data(line.trim_end());
     }

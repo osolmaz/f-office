@@ -1218,6 +1218,40 @@ fn east_asian_auto_space_uses_average_width_half_for_non_east_asian_faces() {
 }
 
 #[test]
+fn east_asian_auto_space_applies_negative_extra_pitch_and_clamps_at_zero() {
+    use crate::layout::decisions::east_asian_auto_space;
+    use crate::quirks::EastAsianAutoSpace;
+    let size = Length::from_points(12).unwrap();
+    let metrics = crate::FaceMetrics {
+        units_per_em: 2048,
+        average_width: 821,
+        east_asian: false,
+        ..crate::FaceMetrics::default()
+    };
+    let win_quirks = crate::profile::Profile::base()
+        .with_variant(EastAsianAutoSpace::AverageWidthHalf)
+        .quirks();
+    let neg_pitch = -Length::from_points(2).unwrap();
+    let condensed = east_asian_auto_space(&win_quirks, size, neg_pitch, &metrics, true);
+    let expected_condensed = (size + neg_pitch).div_toward_zero(4);
+    assert_eq!(
+        (condensed.advance, condensed.extra),
+        (expected_condensed, expected_condensed)
+    );
+    let clamped = east_asian_auto_space(
+        &win_quirks,
+        size,
+        -Length::from_points(20).unwrap(),
+        &metrics,
+        true,
+    );
+    assert_eq!(
+        (clamped.advance, clamped.extra),
+        (Length::ZERO, Length::ZERO)
+    );
+}
+
+#[test]
 fn keeps_trailing_spaces_and_balances_all_spaces_under_east_asian_word_wrap_off() {
     use crate::body::Body;
     use crate::layout::testing::{Fake, base_context, parse, sections_of};

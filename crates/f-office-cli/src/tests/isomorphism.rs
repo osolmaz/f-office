@@ -47,10 +47,14 @@ const COMMANDS_WITHOUT_TOOL: [(&str, &str); 8] = [
 
 /// The options of the command line that no tool takes, each with why: the global options,
 /// which the server takes once, at its start, for every call.
-const OPTIONS_WITHOUT_PARAMETER: [(&str, &str); 7] = [
+const OPTIONS_WITHOUT_PARAMETER: [(&str, &str); 8] = [
     (
         "format",
         "the output of the command line; a tool's result is always JSON, with its blocks",
+    ),
+    (
+        "color",
+        "terminal ANSI color for human-mode command-line output; a tool's result is always plain JSON",
     ),
     (
         "target",

@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-08
+
+### Added
+
+- **Compatifont 0.3.0 open fonts (`f-office-fonts`, `@f-office/core`, `@f-office/docs`, `@f-office/convert`)**: Upgrades Compatifont to `0.3.0` (`compatifont-fonts 0.2.0`, `https://cdn.compatifont.com/v0.3.0`), adding bundled and CDN-loadable open replacements **Plumeria CF** (Leelawadee UI — Thai, Lao, Khmer), **Tulkas CF** (Tahoma — Latin, Greek, Cyrillic, Arabic, Hebrew, looped Thai), and **Varda CF** (Verdana).
+
+### Fixed
+
+- **Thai justification (`f-office-docx`)**: Counts trailing combining-mark gap slots under `thaiDistribute` so wrapped Thai lines distribute slack evenly without shifting trailing marks.
+- **East Asian spacing and layout (`f-office-docx`)**: Unifies East Asian full-width character spacing (`w:spacing`), East Asian/Latin auto-spacing pitch (`autoSpaceDE`/`autoSpaceDN`), and East Asian punctuation space balancing; shrinks spaces under `compressPunctuation` prior to compatibility mode 15; excludes footnote and endnote separators from section document grids.
+- **Right-to-left and table layout (`f-office-docx`)**: Absorbs far-edge excess dots on justified right-to-left lines, splits table-cell left margins by half of the cell's own border width, aligns rectangular wrap polygons to twip corners, and preserves PDF text object boundaries after unbroken soft hyphens.
+- **Native charts (`f-office-docx`, `f-office-effects`)**: Renders `-90°`/`+90°` rotated chart data labels, 3-D pie slice outlines (`<a:ln>`), dense horizontal bar category auto-skip and ellipsis truncation, explicit `<a:br/>` line breaks in chart and axis titles, coexisting primary and secondary display unit labels, and upright category label wrapping below manual plot areas.
+
 ## [0.5.1] - 2026-12-07
 
 ### Added
@@ -166,7 +179,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - CLI commands `foffice convert` (PDF and PNG), `foffice read` (paragraph/table addresses and page spans), `foffice edit` (atomic JSON edit lists), and `foffice diff` (cropped changed regions), bundling metric-compatible open fonts from Compatifont (`OFL-1.1`).
 - Prebuilt binaries for macOS (`aarch64`, `x86_64`), Linux (`x86_64`, `aarch64`), and Windows (`x86_64`) with `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/osolmaz/f-office/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/osolmaz/f-office/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/osolmaz/f-office/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/osolmaz/f-office/compare/v0.4.1...v0.4.2

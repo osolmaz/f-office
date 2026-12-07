@@ -1,8 +1,8 @@
 //! The open fonts of Compatifont that the build carries, each behind its own feature (`arimo-cf`,
 //! `arimo-narrow-cf`, `arimo-black-cf`, `tinos-cf`, `celeborn-cf`, `caladea-cf`, `caladea-math-cf`,
 //! `intos-cf`, `intos-display-cf`, `curunir-cf`, `gelasio-cf`, `sindar-cf`, `comic-relief-cf`,
-//! `noto-symbols-cf`), and their addition to a font database after the caller's own fonts, with
-//! their descriptions.
+//! `noto-symbols-cf`, `tulkas-cf`, `varda-cf`, `plumeria-cf`), and their addition to a font
+//! database after the caller's own fonts, with their descriptions.
 
 use std::fmt;
 

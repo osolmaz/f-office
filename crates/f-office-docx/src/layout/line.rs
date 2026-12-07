@@ -19,6 +19,7 @@ use super::notes::Foot;
 mod aligned;
 mod aligned_tabs;
 pub(super) mod centered;
+mod color_emoji;
 pub(super) mod draw;
 pub(super) mod height;
 mod kashida;
@@ -148,6 +149,11 @@ struct Origin {
     /// Whether each glyph lies one step of the glyph before after it ([`Layout::alone_width`])
     /// and no edge check moves it, as a line number's digits do (`DeviceAdvance`).
     steps_alone: bool,
+    /// Whole-dot excess beyond the one-dot tolerance between a justified right-to-left line's
+    /// far edge ([`crate::grid::Device::right_to_left_far_edge`]) and its shifted start `x`,
+    /// absorbed one dot per slot into the trailing reading-order slots of the line's leftmost
+    /// bidi stretch under `RightToLeftJustifiedLine::EndsAtEdge`.
+    rtl_end_excess: i64,
 }
 
 /// The top of a line of `height` at `y` in the horizontal column span `(column_left, column_right)`
@@ -345,12 +351,9 @@ impl Layout<'_> {
     }
 
     /// The text-piece length for a paragraph with `props`, or `None` when pre-mode-15 paragraph
-    /// shading (`w:shd`) or visible borders (`w:pBdr`) omit piece splits.
+    /// shading (`w:shd`) or a non-zero paragraph border descriptor (`w:pBdr`) omit piece splits.
     fn piece_length(&self, props: &ParaProps) -> Option<usize> {
-        let shaded_or_bordered = props.shading.is_some()
-            || props
-                .borders()
-                .is_some_and(crate::props::Borders::has_visible_side);
+        let shaded_or_bordered = props.shading.is_some() || props.has_border_descriptor();
         self.settings
             .mode_rules
             .text_piece_length(shaded_or_bordered)
@@ -375,6 +378,22 @@ impl Layout<'_> {
                 .shaper
                 .names_east_asian_default(self.styles.default_run())
             && self.east_asian_punctuation_script() != Some(EastAsianScript::Korean)
+    }
+
+    /// Whether shrinkable spaces shrink down to a quarter of their scaled face size on every
+    /// alignment under pre-mode-15 `compressPunctuation` (or `compressPunctuationAndJapaneseKana`):
+    /// active whenever `w:characterSpacingControl` is compressed, `w:docDefaults` names an East
+    /// Asian font, and `MarkShrinkBefore15::EveryLine` applies (before mode 15), regardless of
+    /// `w:useFELayout` or East Asian script (including Korean).
+    pub(super) fn compresses_spaces_every_line(&self) -> bool {
+        self.settings.character_spacing == crate::styles::Punctuation::Compressed
+            && self
+                .shaper
+                .names_east_asian_default(self.styles.default_run())
+            && decisions::shrinks_marks_of_every_line(
+                &self.context.quirks,
+                self.settings.mode_rules,
+            )
     }
 
     /// Which sides of the document's compressed marks give up their share: in Traditional
@@ -478,6 +497,7 @@ impl Layout<'_> {
         let shrink_mode =
             decisions::punctuation_shrink(&self.context.quirks, self.settings.mode_rules);
         let every_line = compressed && shrink_mode == decisions::PunctuationShrink::EveryLine;
+        let spaces_every_line = self.compresses_spaces_every_line();
         let past = if compressed
             && !line.hung
             && shrink_mode != decisions::PunctuationShrink::JustifiedOnly
@@ -492,19 +512,19 @@ impl Layout<'_> {
             CenteredEnd::Shares
         };
         let justified = props.alignment.is_some_and(Alignment::justified);
-        let space_cap = self.overfull_space_cap(line, every_line, justified);
+        let space_cap = self.overfull_space_cap(line, every_line || spaces_every_line, justified);
         if !line.hung && !justified {
-            if !every_line {
-                return EastAsianSteps::default();
+            if every_line {
+                return self.overfull_end_mark_steps(
+                    line,
+                    props,
+                    free,
+                    past,
+                    (end, true, false),
+                    space_cap,
+                );
             }
-            return self.overfull_end_mark_steps(
-                line,
-                props,
-                free,
-                past,
-                (end, true, false),
-                space_cap,
-            );
+            return Self::overfull_space_only_steps(spaces_every_line, free, space_cap);
         }
         if compressed && shift.spread < Length::ZERO {
             let spread_as_justified = !(every_line && last);
@@ -516,6 +536,9 @@ impl Layout<'_> {
                 (end, every_line, spread_as_justified),
                 space_cap,
             );
+        }
+        if spaces_every_line && shift.spread < Length::ZERO {
+            return Self::overfull_space_only_steps(true, shift.spread, space_cap);
         }
         if props.is_distributed() && shift.spread > Length::ZERO {
             let pre_mode15_cap =
@@ -537,15 +560,17 @@ impl Layout<'_> {
         if let Some(steps) = Self::thai_distribute_steps(line, props, shift.spread) {
             return steps;
         }
-        let has_balanced_shrink = line.placed.iter().any(|p| {
+        let has_ea_spread_trigger = line.placed.iter().any(|p| {
             matches!(
                 p.piece,
-                Piece::Glyph(g) if g.space == crate::text::SpaceKind::BalancedShrink
+                Piece::Glyph(g)
+                    if g.space == crate::text::SpaceKind::BalancedShrink
+                        || g.gap_island != crate::text::GapIsland::None
             )
         });
         if self.settings.gap_spread == crate::styles::GapSpread::Spread
             || line.hung
-            || has_balanced_shrink
+            || has_ea_spread_trigger
         {
             let pre_mode15_cap =
                 (!self.uses_width_share_mode()).then(|| self.pre_mode15_space_spread_cap(line));
@@ -566,6 +591,23 @@ impl Layout<'_> {
             };
         }
         EastAsianSteps::default()
+    }
+
+    /// Space-only shrink steps when pre-mode-15 `compressPunctuation` space shrinking applies
+    /// without punctuation compression (e.g. Korean or without `w:useFELayout`).
+    fn overfull_space_only_steps(
+        active: bool,
+        deficit: Length,
+        space_cap: Length,
+    ) -> EastAsianSteps {
+        if active && deficit < Length::ZERO && -deficit <= space_cap {
+            EastAsianSteps {
+                space_spread: Some(deficit),
+                ..EastAsianSteps::default()
+            }
+        } else {
+            EastAsianSteps::default()
+        }
     }
 
     /// Computes cluster-gap distribution steps for `w:jc="thaiDistribute"` when `line` contains
@@ -640,11 +682,12 @@ impl Layout<'_> {
                 .enumerate()
                 .filter(|&(index, p)| is_shrinkable(&p.piece, index))
                 .filter_map(|(_, p)| match p.piece {
-                    Piece::Glyph(g) => {
-                        let size = self.shaper.faces().get(g.face)?.size;
-                        let floor = size.div_toward_zero(params::EAST_ASIAN_SPACING_PARTS);
-                        Some((p.advance - floor).max(Length::ZERO))
-                    }
+                    Piece::Glyph(g) => Some(
+                        self.shaper
+                            .faces()
+                            .get(g.face)?
+                            .pre_mode15_space_shrink(p.advance),
+                    ),
                     _ => None,
                 })
                 .sum();
@@ -1035,10 +1078,12 @@ impl Layout<'_> {
         // a table cell never starts a page itself.
         let paginate = self.column.cell.is_none();
         // The empty paragraph that ends a section before a new page stays on its page.
-        // So does a page break that starts a paragraph which goes on after the break.
+        // So do a leading page break followed by text and an empty column-break line, which
+        // execute their break on the current page/column rather than overflowing first.
         let stays = place.stays_on_page
             || props.flags().section_end
-            || line.starts_with_page_break(place.index, place.last);
+            || line.starts_with_page_break(place.index, place.last)
+            || line.holds_only_column_break();
         // The paragraph's own space before above its first line, which a new column or page
         // leaves out.
         let moves = !self.page_has_no_line() && paginate && !stays;
@@ -1151,7 +1196,10 @@ impl Layout<'_> {
         self.centered_middle = self.centered_line(line, props).map(|c| c.middle);
         self.text_piece_length = self.piece_length(props);
         self.aligned_parts = None;
-        let drawn = self.emit_aligned(line, origin, align, place.width);
+        let has_kashida = props
+            .kashidas
+            .is_some_and(|k| k != crate::props::Kashidas::None);
+        let drawn = self.emit_aligned(line, origin, align, (place.width, has_kashida));
         self.text_piece_length = None;
         self.centered_middle = None;
         drawn
@@ -1211,6 +1259,7 @@ impl Layout<'_> {
             starts_at_indent: alignment.starts_at_indent(),
             segment_rest: Length::ZERO,
             steps_alone: false,
+            rtl_end_excess: 0,
         };
         let (free_space, free_rounding_thousandths) =
             self.free_space_and_rounding(line, &shift, origin.space_extra);
@@ -1373,7 +1422,7 @@ pub(super) fn needed_room(size: &height::LineBox, after: Length, notes: Length) 
 /// The face of a piece that sizes its line, if any.
 fn face_of(piece: &Piece) -> Option<FaceIndex> {
     match piece {
-        Piece::Glyph(g) => (g.sizing == LineSizing::ByFace).then_some(g.face),
+        Piece::Glyph(g) => (g.sizing != LineSizing::Nothing).then_some(g.face),
         Piece::Rule { face, .. } | Piece::CheckBox { face, .. } | Piece::Strut(face) => Some(*face),
         Piece::Tab(face) | Piece::LabelTab(face) | Piece::PositionTab(face, _) => *face,
         Piece::LineBreak(_)

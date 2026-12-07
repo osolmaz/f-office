@@ -63,22 +63,13 @@ pub(super) struct WrapRules {
 
 impl WrapRules {
     /// Column/line automatic category labels and data labels: break at `'\n'` and spaces, keep
-    /// empty tokens, preserve trailing spaces on single-line labels, and report [`WrapOutcome::Wider`]
-    /// when a non-empty word exceeds the limit.
+    /// space runs, preserve trailing spaces on single-line labels, and report
+    /// [`WrapOutcome::Wider`] when a non-empty word exceeds the limit.
     pub(super) const CATEGORY_OR_DATA: Self = Self {
         breaks: BreakMode::NewlinesAndSpaces,
         empty_tokens: EmptyTokens::Keep,
         whole_fit: WholeFit::Tokenize,
         overwide: Overwide::Fail,
-    };
-
-    /// Explicit `rot="0"` column/line category labels: break at `'\n'` and spaces, skip empty
-    /// tokens, and keep any single over-wide word intact on its own line.
-    pub(super) const FORCED_UPRIGHT: Self = Self {
-        breaks: BreakMode::NewlinesAndSpaces,
-        empty_tokens: EmptyTokens::Skip,
-        whole_fit: WholeFit::Tokenize,
-        overwide: Overwide::Keep,
     };
 
     /// Horizontal bar left-edge category labels: fast-fit whole text, break at spaces and after
@@ -128,6 +119,199 @@ pub(super) enum WrapOutcome {
     Wider,
 }
 
+/// One wrapped line of a space-preserving category label together with its trimmed width,
+/// trailing/break space count, and whether an explicit `'\n'` ended its paragraph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SpacedLine {
+    /// Line text without trailing spaces.
+    pub text: String,
+    /// Measured width of [`Self::text`].
+    pub width: Length,
+    /// Number of ASCII spaces following this line (break spaces on a soft wrap, or trailing
+    /// spaces at the end of a paragraph).
+    pub trail_spaces: usize,
+    /// Whether an explicit `'\n'` immediately followed this line's paragraph.
+    pub newline_after: bool,
+}
+
+/// Outcome of [`wrap_spaced_paragraphs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SpacedWrap {
+    /// Wrapped lines across all paragraphs of the label.
+    Lines(Vec<SpacedLine>),
+    /// A non-empty word exceeded the limit under [`Overwide::Fail`].
+    Wider,
+}
+
+/// Wraps `text` paragraph by paragraph on `'\n'` and ASCII space runs (preserving consecutive
+/// internal spaces when testing line fit without spawning blank lines when a space run alone
+/// exceeds `limit`). Returns `None` only when `measure` fails.
+pub(super) fn wrap_spaced_paragraphs(
+    text: &str,
+    limit: Length,
+    overwide: Overwide,
+    mut measure: impl FnMut(&str) -> Option<Length>,
+) -> Option<SpacedWrap> {
+    let paras: Vec<&str> = text.split('\n').collect();
+    let last_para = paras.len().saturating_sub(1);
+    let mut out = Vec::new();
+    for (idx, para) in paras.into_iter().enumerate() {
+        let clean = para.trim_end_matches('\r');
+        let newline_after = idx < last_para;
+        if !pack_space_runs(
+            clean,
+            limit,
+            overwide,
+            newline_after,
+            &mut measure,
+            &mut out,
+        )? {
+            return Some(SpacedWrap::Wider);
+        }
+    }
+    Some(SpacedWrap::Lines(out))
+}
+
+/// Leftward centering shift when a category label ends with a trailing ASCII space: Word centers
+/// each line on its trimmed width relative to the widest trimmed line, then centers the outer
+/// bounding box (including trailing/break spaces on every line, plus half an em for an explicit
+/// newline after trailing spaces) on the category middle.
+pub(super) fn trailing_space_shift(
+    text: &str,
+    lines: &[SpacedLine],
+    space_w: Length,
+    em_w: Length,
+) -> Option<Length> {
+    if !text.ends_with(' ') || lines.is_empty() {
+        return Some(Length::ZERO);
+    }
+    let max_trimmed = lines.iter().map(|l| l.width).max().unwrap_or(Length::ZERO);
+    let half_max = max_trimmed.div_toward_zero(2);
+    let mut box_right = half_max;
+    for line in lines {
+        let trail = space_w.checked_mul(i64::try_from(line.trail_spaces).ok()?)?;
+        let nl_extra = if line.newline_after && line.trail_spaces > 0 {
+            em_w.div_toward_zero(2)
+        } else {
+            Length::ZERO
+        };
+        let right = line.width.div_toward_zero(2) + trail + nl_extra;
+        box_right = box_right.max(right);
+    }
+    Some((box_right - half_max).max(Length::ZERO).div_toward_zero(2))
+}
+
+/// Non-empty paragraph split into leading spaces, words with their preceding space counts, and
+/// trailing spaces.
+struct SpaceRuns<'a> {
+    leading: usize,
+    words: Vec<(&'a str, usize)>,
+    trailing: usize,
+}
+
+/// Splits `para` into [`SpaceRuns`], or `None` when `para` is empty or contains only ASCII spaces.
+fn split_space_runs(para: &str) -> Option<SpaceRuns<'_>> {
+    let trimmed_start = para.trim_start_matches(' ');
+    if trimmed_start.is_empty() {
+        return None;
+    }
+    let leading = para.len() - trimmed_start.len();
+    let mut words = Vec::new();
+    let mut rest = trimmed_start;
+    let mut spaces_before = 0;
+    while !rest.is_empty() {
+        let word_end = rest.find(' ').unwrap_or(rest.len());
+        let (word, after_word) = rest.split_at(word_end);
+        words.push((word, spaces_before));
+        let next = after_word.trim_start_matches(' ');
+        spaces_before = after_word.len() - next.len();
+        rest = next;
+    }
+    Some(SpaceRuns {
+        leading,
+        words,
+        trailing: spaces_before,
+    })
+}
+
+/// Packs one paragraph's space-separated words into `out`; returns `Some(false)` when an over-wide
+/// word fails under [`Overwide::Fail`].
+fn pack_space_runs(
+    para: &str,
+    limit: Length,
+    overwide: Overwide,
+    newline_after: bool,
+    measure: &mut impl FnMut(&str) -> Option<Length>,
+    out: &mut Vec<SpacedLine>,
+) -> Option<bool> {
+    let Some(SpaceRuns {
+        leading,
+        words,
+        trailing,
+    }) = split_space_runs(para)
+    else {
+        out.push(SpacedLine {
+            text: String::new(),
+            width: Length::ZERO,
+            trail_spaces: para.len(),
+            newline_after,
+        });
+        return Some(true);
+    };
+    let start_idx = out.len();
+    for (word_idx, (word, spaces)) in words.into_iter().enumerate() {
+        if word_idx > 0 && try_append_spaced(out.last_mut(), word, spaces, limit, measure)? {
+            continue;
+        }
+        if out.len() > start_idx
+            && let Some(prev) = out.last_mut()
+        {
+            prev.trail_spaces = spaces;
+        }
+        let text = if word_idx == 0 && leading > 0 {
+            format!("{}{word}", " ".repeat(leading))
+        } else {
+            word.to_owned()
+        };
+        let width = measure(&text)?;
+        if overwide == Overwide::Fail && width > limit {
+            return Some(false);
+        }
+        out.push(SpacedLine {
+            text,
+            width,
+            trail_spaces: 0,
+            newline_after: false,
+        });
+    }
+    if let Some(last) = out.last_mut() {
+        last.trail_spaces = trailing;
+        last.newline_after = newline_after;
+    }
+    Some(true)
+}
+
+/// Tries to append `spaces` spaces and `word` onto `last` if it stays within `limit`.
+fn try_append_spaced(
+    last: Option<&mut SpacedLine>,
+    word: &str,
+    spaces: usize,
+    limit: Length,
+    measure: &mut impl FnMut(&str) -> Option<Length>,
+) -> Option<bool> {
+    let Some(last) = last else {
+        return Some(false);
+    };
+    let joined = format!("{}{}{word}", last.text, " ".repeat(spaces));
+    let width = measure(&joined)?;
+    if width <= limit {
+        last.text = joined;
+        last.width = width;
+        return Some(true);
+    }
+    Some(false)
+}
+
 /// Wraps plain-text `text` into lines whose `measure` is at most `limit` under `rules`, returning
 /// the lines together with their widest measured width so callers never re-measure them. Returns
 /// `None` only when `measure` fails.
@@ -152,42 +336,28 @@ pub(super) fn wrap_text(
             }));
         }
     }
-    if rules.breaks == BreakMode::NewlinesAndSpaces && text.contains('\n') {
-        return wrap_paragraphs(text, limit, rules, &mut measure);
-    }
-    let single = if rules.breaks == BreakMode::NewlinesAndSpaces
-        && rules.empty_tokens == EmptyTokens::Skip
-    {
-        text.trim_end_matches('\r')
-    } else {
-        text
-    };
-    pack_paragraph(single, limit, rules, &mut measure)
-}
-
-/// Wraps `text` paragraph by paragraph on embedded `'\n'` breaks under `rules`.
-fn wrap_paragraphs(
-    text: &str,
-    limit: Length,
-    rules: WrapRules,
-    measure: &mut impl FnMut(&str) -> Option<Length>,
-) -> Option<WrapOutcome> {
-    let mut lines = Vec::new();
-    let mut widest = Length::ZERO;
-    for para in text.split('\n') {
-        let trimmed = match rules.empty_tokens {
-            EmptyTokens::Keep => para.trim_end_matches(['\r', ' ']),
-            EmptyTokens::Skip => para.trim_end_matches('\r'),
+    if rules.breaks == BreakMode::NewlinesAndSpaces {
+        let SpacedWrap::Lines(mut spaced) =
+            wrap_spaced_paragraphs(text, limit, rules.overwide, &mut measure)?
+        else {
+            return Some(WrapOutcome::Wider);
         };
-        match pack_paragraph(trimmed, limit, rules, measure)? {
-            WrapOutcome::Lines(part) => {
-                widest = widest.max(part.widest);
-                lines.extend(part.lines);
+        if !text.contains('\n')
+            && let [only] = spaced.as_mut_slice()
+            && only.trail_spaces > 0
+        {
+            let with_trail = format!("{}{}", only.text, " ".repeat(only.trail_spaces));
+            let w = measure(&with_trail)?;
+            if w <= limit {
+                only.text = with_trail;
+                only.width = w;
             }
-            WrapOutcome::Wider => return Some(WrapOutcome::Wider),
         }
+        let widest = spaced.iter().map(|l| l.width).max().unwrap_or(Length::ZERO);
+        let lines = spaced.into_iter().map(|l| l.text).collect();
+        return Some(WrapOutcome::Lines(WrappedLines { lines, widest }));
     }
-    Some(WrapOutcome::Lines(WrappedLines { lines, widest }))
+    pack_paragraph(text, limit, rules, &mut measure)
 }
 
 /// Splits one paragraph into `(piece, space_before)` tokens according to `rules`.
@@ -462,23 +632,57 @@ mod tests {
     }
 
     #[test]
-    fn wraps_forced_upright_keeping_overwide_and_skipping_empty_words() {
+    fn wraps_spaced_paragraphs_and_computes_trailing_space_shift() {
+        let SpacedWrap::Lines(wrapped) = wrap_spaced_paragraphs(
+            "Superwide  ok\r\nNext  line",
+            pt(6),
+            Overwide::Keep,
+            chars_pt,
+        )
+        .unwrap() else {
+            panic!("expected wrapped lines");
+        };
+        let texts: Vec<&str> = wrapped.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["Superwide", "ok", "Next", "line"]);
+
+        // Consecutive spaces exceed the limit and wrap cleanly without spawning blank lines.
+        let SpacedWrap::Lines(no_trail) =
+            wrap_spaced_paragraphs("VI                  2020", pt(10), Overwide::Keep, chars_pt)
+                .unwrap()
+        else {
+            panic!("expected 2 lines");
+        };
         assert_eq!(
-            wrap_text(
-                "Superwide  ok\r\nNext  line",
-                pt(6),
-                WrapRules::FORCED_UPRIGHT,
-                chars_pt,
+            (
+                no_trail.len(),
+                no_trail[0].text.as_str(),
+                no_trail[0].trail_spaces,
+                no_trail[1].text.as_str(),
+                trailing_space_shift("VI                  2020", &no_trail, pt(1), pt(4)),
             ),
-            Some(WrapOutcome::Lines(WrappedLines {
-                lines: vec![
-                    "Superwide".into(),
-                    "ok".into(),
-                    "Next".into(),
-                    "line".into()
-                ],
-                widest: pt(9),
-            }))
+            (2, "VI", 18, "2020", Some(Length::ZERO))
+        );
+
+        // Trailing space activates bounding-box shift using every line's trailing/break spaces.
+        let SpacedWrap::Lines(with_trail) =
+            wrap_spaced_paragraphs("I            2022 ", pt(10), Overwide::Keep, chars_pt).unwrap()
+        else {
+            panic!("expected 2 lines");
+        };
+        // line0: width=1, trail=12 -> right = 0.5 + 12 = 12.5; max_trimmed=4 -> half_max=2;
+        // shift = (12.5 - 2) / 2 = 5.25 (integer div_toward_zero on exact lengths).
+        let shift = trailing_space_shift("I            2022 ", &with_trail, pt(2), pt(8)).unwrap();
+        assert_eq!(
+            (
+                with_trail[0].trail_spaces,
+                with_trail[1].trail_spaces,
+                shift,
+            ),
+            (
+                12,
+                1,
+                (pt(1).div_toward_zero(2) + pt(24) - pt(2)).div_toward_zero(2)
+            )
         );
     }
 

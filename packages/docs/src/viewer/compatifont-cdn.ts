@@ -3,7 +3,7 @@ import { candidates, createBufferCache, type FontSource } from "./fonts.js";
 import type { FontNeed } from "./protocol.js";
 
 /** Default immutable Compatifont CDN release base URL used by public builds. */
-export const DEFAULT_COMPATIFONT_CDN = "https://cdn.compatifont.com/v0.2.2";
+export const DEFAULT_COMPATIFONT_CDN = "https://cdn.compatifont.com/v0.3.0";
 
 const cdnFileSchema = z.object({
   filename: z.string(),

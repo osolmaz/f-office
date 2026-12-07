@@ -321,26 +321,33 @@ fn draws_the_unit_label_as_the_value_axis_title_only_where_the_target_draws_it()
     }));
     chart.unit_label = Some(unit_label());
     let mut left_out = chart.clone();
-    assert!(!chart_unit_label(&unknown, &mut left_out));
-    assert_eq!(left_out, chart);
     let mut drawn = chart.clone();
-    assert!(chart_unit_label(&top, &mut drawn));
-    let label = AxisTitles::Drawn {
+    let mut titled = chart.clone();
+    titled.axis_titles = AxisTitles::Drawn {
         value: Some(unit_label()),
         category: None,
     };
-    assert_eq!((drawn.axis_titles, drawn.unit_label), (label.clone(), None));
-    // A value axis title of its own keeps its place, and the label is left out.
-    let mut titled = chart.clone();
-    titled.axis_titles = label;
-    assert!(!chart_unit_label(&top, &mut titled.clone()));
-    // A label in a form that F-Office does not draw is left out.
     let mut other = chart.clone();
     other.unit_label = None;
-    assert!(!chart_unit_label(&top, &mut other));
-    // A chart that shows no label holds every label that it shows.
     let mut plain = chart_with_units(None);
-    assert!(chart_unit_label(&unknown, &mut plain));
+    assert_eq!(
+        (
+            chart_unit_label(&unknown, &mut left_out),
+            left_out.draw_unit_labels,
+            chart_unit_label(&top, &mut drawn),
+            drawn.draw_unit_labels,
+            chart_unit_label(&top, &mut titled),
+            titled.draw_unit_labels,
+            chart_unit_label(&top, &mut other),
+            other.draw_unit_labels,
+            chart_unit_label(&unknown, &mut plain),
+            plain.draw_unit_labels,
+        ),
+        (
+            false, false, true, true, true, true, false, false, true, false
+        )
+    );
+    assert_eq!(drawn.unit_label, Some(unit_label()));
 }
 
 #[test]

@@ -495,3 +495,78 @@ fn removes_a_part_with_its_content_type_and_the_relationships_to_it() {
         )
     );
 }
+
+#[test]
+fn adds_an_inline_svg_in_word_dual_form_and_lays_out_vectors_with_png_fallback() {
+    fn count_leaves(items: &[f_office_paint::Item], paths: &mut usize, images: &mut usize) {
+        for item in items {
+            match item {
+                f_office_paint::Item::Path(_) => *paths += 1,
+                f_office_paint::Item::Image(_) => *images += 1,
+                f_office_paint::Item::Group(group) => count_leaves(&group.items, paths, images),
+                _ => {}
+            }
+        }
+    }
+
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
+        <rect x="0" y="0" width="100" height="100" fill="#1A73E8"/>
+        <circle cx="50" cy="50" r="30" fill="#188038"/>
+    </svg>"##;
+    let fallback_png = b"\x89PNG\r\n\x1a\nfallback".to_vec();
+    let image =
+        ImageFile::new_svg(svg.to_vec(), fallback_png.clone(), (inches(2), inches(2))).unwrap();
+    let mut op = at(Verb::Add, address("p1"));
+    op.pos = Some(Position::After);
+    op.payload = Some(Payload::Inline(Inline::new(image, "Diagram".to_owned())));
+    let file = File::new(&p("one"));
+    let (bytes, _) = file.edited_file(&[op]);
+    assert!(has_part(&bytes, "word/media/image1.png"));
+    assert!(has_part(&bytes, "word/media/image1.svg"));
+    let types = part_text(&bytes, "[Content_Types].xml");
+    assert!(
+        types.contains(r#"Extension="svg" ContentType="image/svg+xml""#),
+        "{types}"
+    );
+    let main = part_text(&bytes, "word/document.xml");
+    assert!(main.contains("asvg:svgBlip"), "{main}");
+    let rels = part_text(&bytes, "word/_rels/document.xml.rels");
+    assert!(
+        rels.contains("media/image1.png") && rels.contains("media/image1.svg"),
+        "{rels}"
+    );
+
+    let pkg = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let fonts = f_office_fonts::FontDb::new();
+    let art = crate::ArtPictures::default();
+    let list = crate::layout_lines(&pkg, (&fonts, &art), &crate::Options::default())
+        .unwrap()
+        .value
+        .list;
+    let (mut paths, mut images) = (0, 0);
+    count_leaves(list.pages()[0].items(), &mut paths, &mut images);
+    assert_eq!((paths, images), (2, 0));
+
+    // When the SVG uses an unsupported filter, layout falls back cleanly to the paired PNG.
+    let filtered = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+        <defs><filter id="b"><feGaussianBlur stdDeviation="3"/></filter></defs>
+        <circle cx="50" cy="50" r="30" fill="#1A73E8" filter="url(#b)"/>
+    </svg>"##;
+    let fallback_img =
+        ImageFile::new_svg(filtered.to_vec(), fallback_png, (inches(2), inches(2))).unwrap();
+    let mut op2 = at(Verb::Add, address("p1"));
+    op2.pos = Some(Position::After);
+    op2.payload = Some(Payload::Inline(Inline::new(
+        fallback_img,
+        "Filtered".to_owned(),
+    )));
+    let (bytes2, _) = file.edited_file(&[op2]);
+    let pkg2 = f_office_opc::Package::open(&bytes2, &f_office_opc::Limits::default()).unwrap();
+    let list2 = crate::layout_lines(&pkg2, (&fonts, &art), &crate::Options::default())
+        .unwrap()
+        .value
+        .list;
+    let (mut paths2, mut images2) = (0, 0);
+    count_leaves(list2.pages()[0].items(), &mut paths2, &mut images2);
+    assert_eq!((paths2, images2), (0, 1));
+}

@@ -5,8 +5,8 @@
 
 use crate::samples::PLACES;
 use crate::{
-    AlphaChannel, DrawError, FillRule, MaskFormat, MaskSource, PictureMask, Place, SUBPIXELS,
-    Segment, Shadow, WHOLE,
+    AlphaChannel, DrawError, FillRule, InnerShadow, MaskFormat, MaskSource, PictureMask, Place,
+    SUBPIXELS, Segment, Shadow, WHOLE,
 };
 
 /// The most straight edges that the outlines of a shadow may make.
@@ -57,16 +57,7 @@ where
     if !(0.0..=MOST_BLUR_PIXELS).contains(&sigma) || !(0.0..=MOST_BLUR_PIXELS).contains(&dilate) {
         return Err(DrawError::Unfit);
     }
-    let mut room = MOST_EDGES;
-    let mut outlines = Vec::with_capacity(shadow.outlines.len());
-    for outline in &shadow.outlines {
-        let stroke = pixels(outline.stroke.0);
-        if !(0.0..=MOST_STROKE_PIXELS).contains(&stroke) {
-            return Err(DrawError::Unfit);
-        }
-        let edges = edges(&outline.segments, &mut room).ok_or(DrawError::Limit)?;
-        outlines.push((edges, outline.rule, stroke / 2.0));
-    }
+    let outlines = prepare_outlines(&shadow.outlines)?;
     let mask = shadow
         .mask
         .as_ref()
@@ -87,11 +78,52 @@ where
         .collect())
 }
 
-/// Rasterizes `outlines` to 8-sample coverage in `0.0..=1.0` over `(columns, rows)`.
-pub(crate) fn rasterize_outlines(
-    (columns, rows): (usize, usize),
+/// The RGBA pixels of an inner shadow (`a:innerShdw`) in a picture of `(width, height)`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "sigma is bounded by MOST_BLUR_PIXELS and pad is small"
+)]
+pub(crate) fn draw_inner(
+    (width, height): (u32, u32),
+    inner: &InnerShadow,
+    max_bytes: u64,
+) -> Result<Vec<u8>, DrawError> {
+    let columns = usize::try_from(width).map_err(|_| DrawError::Limit)?;
+    let rows = usize::try_from(height).map_err(|_| DrawError::Limit)?;
+    let sigma = pixels(inner.blur.0);
+    let (dx, dy) = (pixels(inner.offset.x.0), pixels(inner.offset.y.0));
+    if !(0.0..=MOST_BLUR_PIXELS).contains(&sigma) || !dx.is_finite() || !dy.is_finite() {
+        return Err(DrawError::Unfit);
+    }
+    let outlines = prepare_outlines(&inner.outlines)?;
+    let pad = if sigma > 0.0 {
+        (BLUR_REACH * sigma).ceil() as usize
+    } else {
+        0
+    };
+    let padded = padded_size((columns, rows), pad, max_bytes)?;
+    let shape_cover = covers((columns, rows), &outlines, None);
+    let shifted = shift_outlines(&outlines, (pad as f64 - dx, pad as f64 - dy));
+    let mut exterior = covers(padded, &shifted, None);
+    for cover in &mut exterior {
+        *cover = 1.0 - *cover;
+    }
+    let blurred = blur_cropped(&exterior, (columns, rows), pad, sigma);
+    let opacity = u64::from(inner.opacity.0.min(WHOLE));
+    let [red, green, blue] = inner.color;
+    Ok(shape_cover
+        .into_iter()
+        .zip(blurred)
+        .flat_map(|(clip, shadow)| [red, green, blue, alpha(clip * shadow, opacity)])
+        .collect())
+}
+
+/// Validates and flattens `outlines` into straight edges, fill rules, and half-stroke radii.
+fn prepare_outlines(
     outlines: &[crate::Outline],
-) -> Result<Vec<f64>, DrawError> {
+) -> Result<Vec<(Vec<Edge>, FillRule, f64)>, DrawError> {
     let mut room = MOST_EDGES;
     let mut prepared = Vec::with_capacity(outlines.len());
     for outline in outlines {
@@ -102,6 +134,96 @@ pub(crate) fn rasterize_outlines(
         let segments = edges(&outline.segments, &mut room).ok_or(DrawError::Limit)?;
         prepared.push((segments, outline.rule, stroke / 2.0));
     }
+    Ok(prepared)
+}
+
+/// Computes the padded raster dimensions `(columns + 2*pad, rows + 2*pad)` within `max_bytes`.
+fn padded_size(
+    (columns, rows): (usize, usize),
+    pad: usize,
+    max_bytes: u64,
+) -> Result<(usize, usize), DrawError> {
+    let extra = pad.checked_mul(2).ok_or(DrawError::Limit)?;
+    let padded_cols = columns.checked_add(extra).ok_or(DrawError::Limit)?;
+    let padded_rows = rows.checked_add(extra).ok_or(DrawError::Limit)?;
+    let pixels = u64::try_from(padded_cols)
+        .ok()
+        .and_then(|c| c.checked_mul(u64::try_from(padded_rows).ok()?))
+        .ok_or(DrawError::Limit)?;
+    if pixels.saturating_mul(crate::samples::RGBA) > max_bytes {
+        return Err(DrawError::Limit);
+    }
+    Ok((padded_cols, padded_rows))
+}
+
+/// Translates every edge endpoint of `outlines` by `(tx, ty)`.
+fn shift_outlines(
+    outlines: &[(Vec<Edge>, FillRule, f64)],
+    (tx, ty): (f64, f64),
+) -> Vec<(Vec<Edge>, FillRule, f64)> {
+    outlines
+        .iter()
+        .map(|(edges, rule, radius)| {
+            let moved = edges
+                .iter()
+                .map(|&((x0, y0), (x1, y1))| ((x0 + tx, y0 + ty), (x1 + tx, y1 + ty)))
+                .collect();
+            (moved, *rule, *radius)
+        })
+        .collect()
+}
+
+/// Blurs a padded `(columns + 2*pad) × (rows + 2*pad)` field with Gaussian standard deviation
+/// `sigma` and returns the cropped `(columns × rows)` interior.
+fn blur_cropped(
+    padded: &[f64],
+    (columns, rows): (usize, usize),
+    pad: usize,
+    sigma: f64,
+) -> Vec<f64> {
+    if sigma <= 0.0 || pad == 0 {
+        return padded.to_vec();
+    }
+    let padded_cols = columns + 2 * pad;
+    let padded_rows = rows + 2 * pad;
+    let kernel = weights(sigma, pad, pad);
+    let w0 = kernel.first().copied().unwrap_or(1.0);
+    let mut across = vec![0.0_f64; padded_rows * columns];
+    for (row, out_row) in across.chunks_mut(columns.max(1)).enumerate() {
+        let base = row * padded_cols;
+        for (col, cell) in out_row.iter_mut().enumerate() {
+            let center = base + col + pad;
+            let mut sum = w0 * padded.get(center).copied().unwrap_or(1.0);
+            for (d, &w) in kernel.iter().enumerate().skip(1) {
+                let left = padded.get(center - d).copied().unwrap_or(1.0);
+                let right = padded.get(center + d).copied().unwrap_or(1.0);
+                sum += w * (left + right);
+            }
+            *cell = sum;
+        }
+    }
+    let mut out = vec![0.0_f64; rows * columns];
+    for (row, out_row) in out.chunks_mut(columns.max(1)).enumerate() {
+        let py = row + pad;
+        for (col, cell) in out_row.iter_mut().enumerate() {
+            let mut sum = w0 * across.get(py * columns + col).copied().unwrap_or(1.0);
+            for (d, &w) in kernel.iter().enumerate().skip(1) {
+                let up = across.get((py - d) * columns + col).copied().unwrap_or(1.0);
+                let down = across.get((py + d) * columns + col).copied().unwrap_or(1.0);
+                sum += w * (up + down);
+            }
+            *cell = sum;
+        }
+    }
+    out
+}
+
+/// Rasterizes `outlines` to 8-sample coverage in `0.0..=1.0` over `(columns, rows)`.
+pub(crate) fn rasterize_outlines(
+    (columns, rows): (usize, usize),
+    outlines: &[crate::Outline],
+) -> Result<Vec<f64>, DrawError> {
+    let prepared = prepare_outlines(outlines)?;
     Ok(covers((columns, rows), &prepared, None))
 }
 

@@ -130,7 +130,11 @@ fn report(path: &Path, out: &mut Out<'_>) {
             out.data("path");
             out.data(escaped(&path.to_string_lossy()));
         }
-        Format::Human | Format::Quiet => out.data(path.display()),
+        Format::Quiet => out.data(path.display()),
+        Format::Human => {
+            let p = out.palette();
+            out.data(p.success(path.display()));
+        }
     }
 }
 
@@ -148,7 +152,7 @@ fn skill(mut root: Command) -> String {
     for command in commands(&root) {
         text.push_str(&section(command));
     }
-    if let Some(notes) = root.get_after_help() {
+    if let Some(notes) = root.get_after_long_help().or_else(|| root.get_after_help()) {
         let _ = write!(text, "\n## Notes of every command\n\n{}", fenced(notes));
     }
     text

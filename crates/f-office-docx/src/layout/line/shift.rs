@@ -851,9 +851,64 @@ fn labeled_glyph(line: &Line, index: usize) -> bool {
     )
 }
 
+/// Whether the piece at `index` of `line` is a non-label East Asian gap-spread island glyph
+/// (such as an auto-numbered footnote or endnote mark under an East Asian default font).
+fn ea_gap_island(line: &Line, index: usize) -> bool {
+    matches!(
+        line.placed.get(index).map(|p| p.piece),
+        Some(Piece::Glyph(g)) if !g.label && g.gap_island != crate::text::GapIsland::None
+    )
+}
+
+/// Index of the last piece before `index` that is not a zero-width transparent marker.
+fn prev_non_transparent_index(line: &Line, index: usize) -> Option<usize> {
+    (0..index).rev().find(|&i| {
+        line.placed
+            .get(i)
+            .is_some_and(|p| !crate::layout::measure::is_space_transparent(&p.piece))
+    })
+}
+
+/// Whether the piece at `index` of `line` stretches on positive justified expansion.
+fn is_stretched(line: &Line, index: usize) -> bool {
+    line.placed.get(index).is_some_and(|p| stretches(&p.piece))
+}
+
+/// Whether the gap at `index` lies at the outer boundary of an East Asian gap-spread island:
+/// entering an island from a non-island piece (gap placed at the island's first glyph), or
+/// leaving an island to a non-island visible piece (gap placed immediately after the island's
+/// last glyph so it attaches to that glyph's stretch even when a zero-width `Piece::Note` /
+/// `Piece::Endnote` follows).
+fn island_gap_before(line: &Line, index: usize, include_spaces: bool) -> bool {
+    if ea_gap_island(line, index)
+        && let Some(prev) = prev_non_transparent_index(line, index)
+        && !labeled_glyph(line, prev)
+        && !ea_gap_island(line, prev)
+        && (include_spaces || !is_stretched(line, prev))
+    {
+        return true;
+    }
+    if index > 0
+        && ea_gap_island(line, index - 1)
+        && let Some(next) = (index..line.placed.len()).find(|&i| {
+            line.placed
+                .get(i)
+                .is_some_and(|p| !crate::layout::measure::is_space_transparent(&p.piece))
+        })
+        && line.last_visible().is_some_and(|v| next <= v)
+        && !labeled_glyph(line, next)
+        && !ea_gap_island(line, next)
+        && (include_spaces || !is_stretched(line, next))
+    {
+        return true;
+    }
+    false
+}
+
 /// Whether the gap before the piece at `index` of `line` takes a share of the room of a
 /// justified line without spaces (or in Phase 3 spillover past stretched spaces): it is an inner
-/// gap ([`inner_piece`]), neither side belongs to a list label, and either side is full-width or
+/// gap ([`inner_piece`]), neither side belongs to a list label, and either side is full-width,
+/// it lies at the outer boundary of an East Asian gap-spread island ([`island_gap_before`]), or
 /// the preceding piece is a balanced East Asian space ([`crate::text::SpaceKind::Balanced`] /
 /// [`crate::text::SpaceKind::BalancedShrink`]). When `include_spaces` is false (mode 15+), gaps
 /// adjacent to stretched spaces ([`stretches`]) are excluded because stretched spaces receive
@@ -877,31 +932,42 @@ pub(in crate::layout) fn spread_gap(line: &Line, index: usize, include_spaces: b
                 )
         )
     };
-    let stretched = |i: usize| line.placed.get(i).is_some_and(|p| stretches(&p.piece));
     if !inner_piece(line, index) || labeled_glyph(line, index - 1) || labeled_glyph(line, index) {
         return false;
     }
+    // When a zero-width transparent marker (such as `Piece::Note`) sits directly between an
+    // island glyph and a full-width glyph (`[1]永`), the leaving-island gap was already counted
+    // at the transparent marker (`index - 1`); do not count a second gap at `index`.
+    let already_counted_after_island = line
+        .placed
+        .get(index - 1)
+        .is_some_and(|p| crate::layout::measure::is_space_transparent(&p.piece))
+        && prev_non_transparent_index(line, index).is_some_and(|prev| ea_gap_island(line, prev));
+    let full_width_at = |i: usize| !already_counted_after_island && full_width(i);
     if include_spaces {
         full_width(index - 1)
-            || full_width(index)
+            || full_width_at(index)
+            || island_gap_before(line, index, true)
             || balanced_space(index - 1)
-            || stretched(index - 1)
+            || is_stretched(line, index - 1)
     } else {
-        !stretched(index - 1)
-            && !stretched(index)
-            && (full_width(index - 1) || full_width(index) || balanced_space(index - 1))
+        (!is_stretched(line, index - 1)
+            && !is_stretched(line, index)
+            && (full_width(index - 1) || full_width_at(index) || balanced_space(index - 1)))
+            || island_gap_before(line, index, false)
     }
 }
 
-/// Whether `line` contains any non-label full-width glyph or balanced East Asian space that
-/// enables East Asian gap spread on a justified line with spaces.
+/// Whether `line` contains any non-label full-width glyph, East Asian gap-spread island, or
+/// balanced East Asian space that enables East Asian gap spread on a justified line with spaces.
 fn has_east_asian_spread_piece(line: &Line) -> bool {
     line.placed.iter().enumerate().any(|(i, p)| {
         !labeled_glyph(line, i)
             && matches!(
                 p.piece,
                 Piece::Glyph(g)
-                    if CharacterClass::FullWidthCell.contains(g.ch)
+                    if g.gap_island != crate::text::GapIsland::None
+                        || CharacterClass::FullWidthCell.contains(g.ch)
                         || matches!(
                             g.space,
                             crate::text::SpaceKind::Balanced
@@ -1152,8 +1218,11 @@ pub(in crate::layout) fn has_thai_glyph(line: &Line) -> bool {
 }
 
 /// Thai distributed-alignment (`w:jc="thaiDistribute"`) expansion of `spread` (> 0) on a line
-/// containing Thai text: spreads the full free room evenly across all inner non-mark cluster gaps
-/// (including both sides of spaces) without a space-only Phase-1 cap.
+/// containing Thai text: spreads the full free room across the inner non-mark cluster gaps
+/// (including both sides of spaces) without a space-only Phase-1 cap. When the line's last
+/// visible glyph is a zero-advance combining mark attached to the final base glyph (such as
+/// `ร`+`์` or `ต`+`ิ`), Word counts one extra gap slot for that trailing cluster, so the divisor
+/// includes it while only the inner gaps before the final base receive expansion.
 pub(in crate::layout) fn thai_distribute_gap_spread(
     line: &Line,
     spread: Length,
@@ -1161,7 +1230,7 @@ pub(in crate::layout) fn thai_distribute_gap_spread(
     if spread <= Length::ZERO {
         return (Length::ZERO, None);
     }
-    let gaps = i64::try_from(
+    let mut gaps = i64::try_from(
         (0..line.placed.len())
             .filter(|&index| spread_gap_in(line, index, GapSpreadMode::ThaiDistribute))
             .count(),
@@ -1169,6 +1238,14 @@ pub(in crate::layout) fn thai_distribute_gap_spread(
     .unwrap_or(0);
     if gaps == 0 {
         return (Length::ZERO, None);
+    }
+    if line.last_visible().is_some_and(|last| {
+        matches!(
+            line.placed.get(last).map(|p| p.piece),
+            Some(Piece::Glyph(g)) if !g.label && !g.part && g.advance == Length::ZERO
+        )
+    }) {
+        gaps += 1;
     }
     (spread.div_toward_zero(gaps), Some(Length::ZERO))
 }

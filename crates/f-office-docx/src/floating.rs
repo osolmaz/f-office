@@ -1,6 +1,7 @@
 //! Floating drawings (`wp:anchor`) that hold a text box (`wps:txbx`), a picture, or a drawing
 //! group (`wpg:wgp`) of them.
 
+use f_office_units::scale::{FULL_TURN, QUARTER_TURN};
 use f_office_units::{Edges, Length, lowest_terms};
 use f_office_vml::shape_type::TextRect;
 use f_office_warnings::Name;
@@ -17,6 +18,7 @@ use f_office_drawingml::Feature;
 use f_office_drawingml::color::{DrawColor, percentage};
 use f_office_drawingml::shape::{
     GroupFill, ShapeLook, TextRect as PresetTextRect, picture_fill, quarter_turns, text_rect,
+    turned_clockwise,
 };
 
 /// What a floating position is measured from (`relativeFrom`): an area of the page, as a
@@ -177,17 +179,31 @@ pub enum TextTurn {
     /// Upright, across the box.
     #[default]
     Upright,
+    /// Upright across a rotated shape with `upright="1"` whose rotation rounds to an odd quarter
+    /// turn (`1` for 90 degrees clockwise or `3` for 270 degrees clockwise), swapping the text
+    /// rectangle and insets about the box center.
+    UprightSwapped(i64),
     /// Turned by its body, a quarter turn clockwise: laid out in a frame as long as the box is
-    /// high, whose lines run down the page and stack from the box's right side.
-    Down,
-    /// Turned by its body, a quarter turn counterclockwise: the lines run up the page and stack
-    /// from the box's left side.
-    Up,
+    /// high, whose lines run down the box and stack from its right side; also rotated with the
+    /// shape when `with_shape` is true.
+    Down {
+        /// Whether the shape's own rotation turns the laid-out vertical text box.
+        with_shape: bool,
+    },
+    /// Turned by its body, a quarter turn counterclockwise: the lines run up the box and stack
+    /// from its left side; also rotated with the shape when `with_shape` is true.
+    Up {
+        /// Whether the shape's own rotation turns the laid-out vertical text box.
+        with_shape: bool,
+    },
     /// Turned by its body as `Down`, with each glyph of a character of the East Asian font side
-    /// upright on the page.
-    EastAsianDown,
-    /// Turned with its shape: laid out upright in the box before the shape's quarter turns, and
-    /// turned with the shape about the box's centre.
+    /// upright in the box; also rotated with the shape when `with_shape` is true.
+    EastAsianDown {
+        /// Whether the shape's own rotation turns the laid-out vertical text box.
+        with_shape: bool,
+    },
+    /// Turned with its shape: laid out upright in the box before the shape's rotation, and
+    /// turned with the shape about the box's center.
     WithShape,
 }
 
@@ -278,6 +294,10 @@ pub struct Floating {
     /// axes, in order, in 21,600ths of the drawing's width and height from its top left corner;
     /// none for another wrap.
     pub outline: Vec<(i64, i64)>,
+    /// The bounding box `(left, top, right, bottom)` of a tight or through wrap's polygon in
+    /// 21,600ths of the drawing's width and height from its top left corner, for both
+    /// rectangular and non-rectangular polygons; `None` when the wrap has no valid polygon.
+    pub(crate) polygon_bounds: Option<Edges<i64>>,
     /// How far effects such as a shadow reach out of the edges of the box (`wp:effectExtent`).
     pub effect: Edges<Length>,
     /// The text boxes and pictures of a drawing group, each with its offset from the group's
@@ -396,6 +416,7 @@ impl Floating {
             picture: None,
             wrap: None,
             outline: Vec::new(),
+            polygon_bounds: None,
             effect: Edges::default(),
             parts: Vec::new(),
             look: None,
@@ -546,7 +567,7 @@ pub(crate) fn read_anchor(reader: &mut PartReader, drawing: NodeId) -> Option<Fl
         raw_width.toward_zero_whole(twip),
         raw_height.toward_zero_whole(twip),
     );
-    let (wrap, outline) = read_wrap(reader, anchor, (width, height), effects);
+    let parsed = read_wrap(reader, anchor, (width, height), effects);
     // The shown branches of the anchor's alternate content, taken once for both axes, so that
     // each choice that F-Office passes over warns once.
     let shown: Vec<NodeId> = doc
@@ -559,8 +580,9 @@ pub(crate) fn read_anchor(reader: &mut PartReader, drawing: NodeId) -> Option<Fl
         v: position(reader, (anchor, &shown), ("positionV", ALIGN_V)),
         width,
         height,
-        wrap,
-        outline,
+        wrap: parsed.wrap,
+        outline: parsed.outline,
+        polygon_bounds: parsed.polygon_bounds,
         effect: effects,
         relative_width: relative_size(reader, anchor, "sizeRelH", "pctWidth"),
         relative_height: relative_size(reader, anchor, "sizeRelV", "pctHeight"),
@@ -714,16 +736,25 @@ fn skip_graphic(reader: &mut PartReader, data: NodeId) {
     }
 }
 
+/// Parsed wrap element of an anchored DrawingML drawing, with its non-rectangular outline
+/// points and raw bounding box in 21,600ths of the drawing size.
+struct ParsedWrap {
+    wrap: Option<Wrap>,
+    outline: Vec<(i64, i64)>,
+    polygon_bounds: Option<Edges<i64>>,
+}
+
 /// Reads the wrap of an anchored drawing of `size` whose effects reach `effects` out of its
 /// edges, with the points of a tight or through wrap's polygon that is not a rectangle along
-/// the axes. The schema allows one wrap element; of a file with more, a square wrap wins,
-/// then a tight or through wrap, then a top and bottom wrap.
+/// the axes, and the raw bounds in 21,600ths of any valid tight or through wrap polygon. The
+/// schema allows one wrap element; of a file with more, a square wrap wins, then a tight or
+/// through wrap, then a top and bottom wrap.
 fn read_wrap(
     reader: &mut PartReader,
     anchor: NodeId,
     size: (Length, Length),
     effects: Edges<Length>,
-) -> (Option<Wrap>, Vec<(i64, i64)>) {
+) -> ParsedWrap {
     let doc = reader.doc;
     // Top and bottom wrap and square wrap keep the text away from the box of the drawing with
     // its effect extent, such as a shadow, and the wrap distances around that.
@@ -754,10 +785,24 @@ fn read_wrap(
             sides: Some(wrap_sides(reader, square)),
             polygon: None,
         };
-        return (Some(wrap), Vec::new());
+        return ParsedWrap {
+            wrap: Some(wrap),
+            outline: Vec::new(),
+            polygon_bounds: None,
+        };
     }
     if let Some(tight) = tight {
-        let bounds = fills_its_bounds(&outline);
+        let polygon_bounds = (!outline.is_empty() && insets.is_some()).then(|| {
+            let ((left, right), (top, bottom)) =
+                (bounds(&outline, |p| p.0), bounds(&outline, |p| p.1));
+            Edges {
+                left,
+                top,
+                right,
+                bottom,
+            }
+        });
+        let is_rect = fills_its_bounds(&outline);
         let wrap = Wrap::Beside {
             distances,
             sides: Some(wrap_sides(reader, tight)),
@@ -765,12 +810,16 @@ fn read_wrap(
         };
         // The outline of a polygon that is not its bounds, and none of one that reads as no
         // polygon.
-        let outline = if bounds || insets.is_none() {
+        let outline = if is_rect || insets.is_none() {
             Vec::new()
         } else {
             outline
         };
-        return (Some(wrap), outline);
+        return ParsedWrap {
+            wrap: Some(wrap),
+            outline,
+            polygon_bounds,
+        };
     }
     let wrap = doc
         .child(anchor, WP, "wrapTopAndBottom")
@@ -778,7 +827,11 @@ fn read_wrap(
             above: boxed.top,
             below: boxed.bottom,
         });
-    (wrap, Vec::new())
+    ParsedWrap {
+        wrap,
+        outline: Vec::new(),
+        polygon_bounds: None,
+    }
 }
 
 /// The sides that the text of a DrawingML wrap flows on (`wrapText`), both when it names none.
@@ -846,12 +899,12 @@ fn polygon_points(reader: &mut PartReader, wrap: NodeId) -> Vec<(i64, i64)> {
 /// Reads the orthogonal transform (`flipH`, `flipV`, and quarter-turn `rot`) from an anchor's
 /// graphic (`a:graphic/a:graphicData/*/(spPr|grpSpPr)/a:xfrm`). Non-orthogonal rotations keep any
 /// flip without rotating the polygon.
-fn graphic_polygon_ortho(doc: &Document, anchor: NodeId) -> Ortho {
+fn graphic_polygon_ortho(doc: &Document, anchor: NodeId) -> Isometry {
     let Some(data) = doc
         .child(anchor, A, "graphic")
         .and_then(|g| doc.child(g, A, "graphicData"))
     else {
-        return Ortho::IDENTITY;
+        return Isometry::IDENTITY;
     };
     let Some(xfrm) = doc.child_elements(data).find_map(|item| {
         ["grpSpPr", "spPr"]
@@ -859,7 +912,7 @@ fn graphic_polygon_ortho(doc: &Document, anchor: NodeId) -> Ortho {
             .find_map(|name| shape_child(doc, item, name).or_else(|| doc.child(item, PIC, name)))
             .and_then(|props| doc.child(props, A, "xfrm"))
     }) else {
-        return Ortho::IDENTITY;
+        return Isometry::IDENTITY;
     };
     let flip = ["flipH", "flipV"].map(|name| {
         doc.attribute(xfrm, None, name)
@@ -870,20 +923,22 @@ fn graphic_polygon_ortho(doc: &Document, anchor: NodeId) -> Ortho {
         .and_then(f_office_drawingml::integer)
         .unwrap_or(0);
     let quarters = quarter_turns(rotation).unwrap_or(0);
-    Ortho::from_xfrm(quarters, flip)
+    Isometry::from_xfrm(quarters * QUARTER_TURN, flip)
 }
 
 /// Transforms `wp:wrapPolygon` coordinates in `0..=WRAP_POLYGON_WHOLE` space by `ortho` around
 /// the polygon's center (`WRAP_POLYGON_WHOLE / 2`).
-fn transform_polygon(points: Vec<(i64, i64)>, ortho: Ortho) -> Vec<(i64, i64)> {
-    if ortho == Ortho::IDENTITY {
+fn transform_polygon(points: Vec<(i64, i64)>, ortho: Isometry) -> Vec<(i64, i64)> {
+    if ortho == Isometry::IDENTITY {
         return points;
     }
     let half = i128::from(crate::params::WRAP_POLYGON_WHOLE / 2);
     points
         .into_iter()
         .map(|(x, y)| {
-            let [dx, dy] = ortho.apply([i128::from(x) - half, i128::from(y) - half]);
+            let Some([dx, dy]) = ortho.apply([i128::from(x) - half, i128::from(y) - half]) else {
+                return (x, y);
+            };
             let tx = i64::try_from(half + dx).unwrap_or(x);
             let ty = i64::try_from(half + dy).unwrap_or(y);
             (tx, ty)
@@ -1044,8 +1099,8 @@ fn resolve_group_fill(
 /// group's top left corner.
 fn read_group(reader: &mut PartReader, group: NodeId, floating: &mut Floating) {
     let t = xfrm(reader, group);
-    let ortho = read_group_ortho(reader, group);
-    let Some(map) = Map::root(&t, ortho) else {
+    let isometry = read_group_isometry(reader, group, true);
+    let Some(map) = Map::root(&t, isometry) else {
         reader.drawing_skipped(Drawing::Shape, Reason::OutOfRange);
         return;
     };
@@ -1122,15 +1177,15 @@ fn read_picture_fill(reader: &mut PartReader, props: NodeId, floating: &mut Floa
 
 /// Reads the look of a shape (`wps:wsp`) and its text box, if it has one, into `floating`.
 fn read_shape(reader: &mut PartReader, shape: NodeId, floating: &mut Floating) {
-    read_shape_with_ortho(reader, shape, Ortho::IDENTITY, None, floating);
+    read_shape_with_isometry(reader, shape, Isometry::IDENTITY, None, floating);
 }
 
-/// Reads a shape (`wps:wsp`), composing an outer group transform `ortho` onto its look and
+/// Reads a shape (`wps:wsp`), composing an outer group transform `isometry` onto its look and
 /// picture fill before computing its text box turn.
-fn read_shape_with_ortho(
+fn read_shape_with_isometry(
     reader: &mut PartReader,
     shape: NodeId,
-    ortho: Ortho,
+    isometry: Isometry,
     group_fill: Option<GroupFill>,
     floating: &mut Floating,
 ) {
@@ -1141,7 +1196,7 @@ fn read_shape_with_ortho(
         Some(gf) => ShapeLook::read_in_group(doc, (props, style), gf, reader.drawing_warnings()),
         None => ShapeLook::read(doc, (props, style), reader.drawing_warnings()),
     };
-    floating.look = Some(look.compose_outer(ortho.0));
+    floating.look = Some(look.compose_outer_isometry(isometry.rotation, isometry.flip_h));
     floating.text_color = style
         .and_then(|s| doc.child(s, A, "fontRef"))
         .and_then(|f| DrawColor::read(doc, f, reader.drawing_warnings()))
@@ -1150,7 +1205,7 @@ fn read_shape_with_ortho(
     if let Some(props) = props {
         read_picture_fill(reader, props, floating);
         if let Some(picture) = floating.picture.as_mut() {
-            picture.compose_outer_turn(ortho.0);
+            picture.compose_outer_isometry(isometry.rotation, isometry.flip_h);
         }
     }
     let Some(content) = shape_child(doc, shape, "txbx").and_then(|t| ns::text_box_content(doc, t))
@@ -1177,34 +1232,37 @@ fn read_shape_with_ortho(
     }
 }
 
-/// How Word turns the text of a shape's text box, whose body is `body` and whose look is
-/// `look`: in a shape that is not turned, the body's `vert` turns it down or up the box, with the
-/// East Asian characters of `eaVert` upright; a shape
-/// turned by whole quarter turns other than none (ECMA-376 Part 1, 20.1.7.6) turns its text with
-/// it, unless the body keeps the text upright (`upright`, Part 1, 21.1.2.1.1), and a shape
-/// mirrored down turns it by a half turn more ([`ShapeLook::text_quarter_turns`]). A body that turns
-/// its text in another form, or in a turned shape, is laid out upright with the warning of a
-/// turned text box. The text of a shape
-/// turned by another angle is warned of with the shape's turn.
+/// How the text of a shape's text box turns, given its body `body` and look `look`: `vert`
+/// (`vert`, `vert270`, `eaVert`) turns the text within the shape's unrotated frame, and the
+/// shape's rotation (plus 180 degrees when `flipV` is set) turns the result about the box center
+/// unless `upright` keeps the text level. When `upright` keeps horizontal text level inside a
+/// shape whose rotation rounds to an odd quarter turn, the text box dimensions and insets swap
+/// about the box center. Unsupported vertical forms (`wordArtVert`, `mongolianVert`,
+/// `wordArtVertRtl`) lay out upright with [`crate::Feature::TurnedTextBox`].
 fn text_turn(reader: &mut PartReader, body: Option<NodeId>, look: Option<&ShapeLook>) -> TextTurn {
     let doc = reader.doc;
     let flow = body.and_then(|body| reader.enumeration_in(body, (None, "vert"), TEXT_VERTICAL));
     let upright = body
         .and_then(|body| doc.attribute(body, None, "upright"))
         .is_some_and(f_office_drawingml::boolean);
-    if look.is_some_and(|look| look.quarter_turns().is_none()) && !upright {
-        reader.feature_not_supported(crate::Feature::TurnedTextBox);
-        return TextTurn::Upright;
-    }
-    let quarters = look.and_then(ShapeLook::text_quarter_turns).unwrap_or(0);
-    match (flow.unwrap_or(TextFlow::Across), quarters) {
-        (TextFlow::Across, 0) => TextTurn::Upright,
-        (TextFlow::Across, _) if upright => TextTurn::Upright,
-        (TextFlow::Across, _) => TextTurn::WithShape,
-        (TextFlow::Down, 0) => TextTurn::Down,
-        (TextFlow::Up, 0) => TextTurn::Up,
-        (TextFlow::EastAsianDown, 0) => TextTurn::EastAsianDown,
-        (TextFlow::Down | TextFlow::Up | TextFlow::EastAsianDown | TextFlow::Turned, _) => {
+    let shape_rot = look.map_or(0, ShapeLook::text_rotation);
+    let with_shape = !upright && shape_rot != 0;
+    match flow.unwrap_or(TextFlow::Across) {
+        TextFlow::Across if with_shape => TextTurn::WithShape,
+        TextFlow::Across if upright => {
+            let raw_rot = look.map_or(0, ShapeLook::rotation);
+            let nearest_q = (raw_rot + QUARTER_TURN / 2).rem_euclid(FULL_TURN) / QUARTER_TURN;
+            if nearest_q % 2 == 1 {
+                TextTurn::UprightSwapped(nearest_q)
+            } else {
+                TextTurn::Upright
+            }
+        }
+        TextFlow::Across => TextTurn::Upright,
+        TextFlow::Down => TextTurn::Down { with_shape },
+        TextFlow::Up => TextTurn::Up { with_shape },
+        TextFlow::EastAsianDown => TextTurn::EastAsianDown { with_shape },
+        TextFlow::Turned => {
             reader.feature_not_supported(crate::Feature::TurnedTextBox);
             TextTurn::Upright
         }
@@ -1237,51 +1295,63 @@ pub(crate) fn body_insets(
 /// kept in its lowest terms, which gives the same places, so that the terms of nested groups do
 /// not grow when a group's child range equals its box; a place or a fraction that does not fit
 /// gives `None`.
-/// An axis-aligned orthogonal 2D transform (element of D4), with entries in `-1..=1`, mapping a
-/// local scaled offset `(dx, dy)` to `(m[0][0]*dx + m[0][1]*dy, m[1][0]*dx + m[1][1]*dy)`.
+/// A rigid 2-D orthogonal transform (element of O(2)), represented uniquely as a horizontal flip
+/// applied first when `flip_h` is true, followed by a clockwise rotation of `rotation` in
+/// 60,000ths of a degree (`0..FULL_TURN`) in y-down space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Ortho([[i32; 2]; 2]);
+struct Isometry {
+    rotation: i64,
+    flip_h: bool,
+}
 
-impl Ortho {
-    const IDENTITY: Self = Self([[1, 0], [0, 1]]);
+impl Isometry {
+    const IDENTITY: Self = Self {
+        rotation: 0,
+        flip_h: false,
+    };
 
-    /// Flip in local space first, then rotate clockwise by `quarters` (`0..=3`) in y-down space.
-    fn from_xfrm(quarters: i64, [flip_h, flip_v]: [bool; 2]) -> Self {
-        let rot = match quarters {
-            0 => Self([[1, 0], [0, 1]]),
-            1 => Self([[0, -1], [1, 0]]),
-            2 => Self([[-1, 0], [0, -1]]),
-            _ => Self([[0, 1], [-1, 0]]),
-        };
-        let sx = if flip_h { -1 } else { 1 };
-        let sy = if flip_v { -1 } else { 1 };
-        rot.compose(Self([[sx, 0], [0, sy]]))
+    /// Mirror in local space (`flipH`, `flipV`) first, then rotate clockwise by `rotation`.
+    const fn from_xfrm(rotation: i64, [flip_h, flip_v]: [bool; 2]) -> Self {
+        let half = if flip_v { FULL_TURN / 2 } else { 0 };
+        Self {
+            rotation: (rotation + half).rem_euclid(FULL_TURN),
+            flip_h: flip_h ^ flip_v,
+        }
     }
 
     const fn compose(self, inner: Self) -> Self {
-        let (a, b) = (self.0, inner.0);
-        Self([
-            [
-                a[0][0] * b[0][0] + a[0][1] * b[1][0],
-                a[0][0] * b[0][1] + a[0][1] * b[1][1],
-            ],
-            [
-                a[1][0] * b[0][0] + a[1][1] * b[1][0],
-                a[1][0] * b[0][1] + a[1][1] * b[1][1],
-            ],
-        ])
+        let signed = if self.flip_h {
+            -inner.rotation
+        } else {
+            inner.rotation
+        };
+        Self {
+            rotation: (self.rotation + signed).rem_euclid(FULL_TURN),
+            flip_h: self.flip_h ^ inner.flip_h,
+        }
     }
 
-    fn apply(self, [x, y]: [i128; 2]) -> [i128; 2] {
-        [
-            i128::from(self.0[0][0]) * x + i128::from(self.0[0][1]) * y,
-            i128::from(self.0[1][0]) * x + i128::from(self.0[1][1]) * y,
-        ]
+    fn apply(self, [x, y]: [i128; 2]) -> Option<[i128; 2]> {
+        let x = if self.flip_h { x.checked_neg()? } else { x };
+        if let Some(quarters) = quarter_turns(self.rotation) {
+            return Some(match quarters {
+                0 => [x, y],
+                1 => [y.checked_neg()?, x],
+                2 => [x.checked_neg()?, y.checked_neg()?],
+                _ => [y, x.checked_neg()?],
+            });
+        }
+        let [rx, ry] = turned_clockwise(
+            [i64::try_from(x).ok()?, i64::try_from(y).ok()?],
+            [0, 0],
+            self.rotation,
+        )?;
+        Some([i128::from(rx), i128::from(ry)])
     }
 }
 
 /// Rational positive scale factor `num / den` for one axis of a group.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Scale {
     num: i128,
     den: i128,
@@ -1308,7 +1378,7 @@ impl Scale {
 }
 
 /// The affine map from a group's child coordinates to EMUs from the outermost group's corner,
-/// including group flips and quarter-turn rotations.
+/// including group flips and arbitrary-angle rotations.
 #[derive(Clone, Copy, Debug)]
 struct Map {
     /// Doubled center `[2 * cx, 2 * cy]` of this group in outermost-group EMUs.
@@ -1317,8 +1387,8 @@ struct Map {
     child_center2: [i128; 2],
     /// Rational scale from child coordinates to local EMUs along each axis.
     scale: [Scale; 2],
-    /// Accumulated D4 orthogonal transform from local scaled axes to outermost-group axes.
-    ortho: Ortho,
+    /// Accumulated O(2) rigid transform from local scaled axes to outermost-group axes.
+    isometry: Isometry,
 }
 
 fn doubled_center(off: [i64; 2], ext: [i64; 2]) -> Option<[i128; 2]> {
@@ -1337,10 +1407,10 @@ impl Map {
         center_out2: [0, 0],
         child_center2: [0, 0],
         scale: [Scale::ONE, Scale::ONE],
-        ortho: Ortho::IDENTITY,
+        isometry: Isometry::IDENTITY,
     };
 
-    fn root(t: &Xfrm, ortho: Ortho) -> Option<Self> {
+    fn root(t: &Xfrm, isometry: Isometry) -> Option<Self> {
         Some(Self {
             center_out2: [i128::from(t.ext[0]), i128::from(t.ext[1])],
             child_center2: doubled_center(t.child_off, t.child_ext)?,
@@ -1348,8 +1418,12 @@ impl Map {
                 Scale::new(i128::from(t.ext[0]), i128::from(t.child_ext[0].max(1))),
                 Scale::new(i128::from(t.ext[1]), i128::from(t.child_ext[1].max(1))),
             ],
-            ortho,
+            isometry,
         })
+    }
+
+    fn uniform_scale(self) -> bool {
+        self.scale[0] == self.scale[1]
     }
 
     fn mapped_center2(self, off: [i64; 2], ext: [i64; 2]) -> Option<[i128; 2]> {
@@ -1357,7 +1431,7 @@ impl Map {
         let across = local[0].checked_sub(self.child_center2[0])?;
         let down = local[1].checked_sub(self.child_center2[1])?;
         let scaled = [self.scale[0].scale(across)?, self.scale[1].scale(down)?];
-        let rotated = self.ortho.apply(scaled);
+        let rotated = self.isometry.apply(scaled)?;
         Some([
             self.center_out2[0].checked_add(rotated[0])?,
             self.center_out2[1].checked_add(rotated[1])?,
@@ -1380,9 +1454,9 @@ impl Map {
         ))
     }
 
-    /// The map of a nested group inside this one with transform `t` and orthogonal transform
-    /// `inner_ortho`, or `None` when it does not fit.
-    fn inner(self, t: &Xfrm, inner_ortho: Ortho) -> Option<Self> {
+    /// The map of a nested group inside this one with transform `t` and rigid transform
+    /// `inner_isometry`, or `None` when it does not fit.
+    fn inner(self, t: &Xfrm, inner_isometry: Isometry) -> Option<Self> {
         Some(Self {
             center_out2: self.mapped_center2(t.off, t.ext)?,
             child_center2: doubled_center(t.child_off, t.child_ext)?,
@@ -1390,7 +1464,7 @@ impl Map {
                 self.scale[0].compose(t.ext[0], t.child_ext[0])?,
                 self.scale[1].compose(t.ext[1], t.child_ext[1])?,
             ],
-            ortho: self.ortho.compose(inner_ortho),
+            isometry: self.isometry.compose(inner_isometry),
         })
     }
 }
@@ -1450,58 +1524,71 @@ fn group_parts(
 ) {
     let doc = reader.doc;
     for child in doc.child_elements(group) {
-        let t = xfrm(reader, child);
-        // A part whose place, size or map does not fit is left out with a warning.
-        if is_shape_element(doc, child, "grpSp") || is_shape_element(doc, child, "wgp") {
-            let inner_ortho = read_group_ortho(reader, child);
-            let inner_box = map
-                .place(&t)
-                .and_then(|([l, tp], [w, h])| Edges::placed(l, tp, w, h))
-                .unwrap_or_default();
-            let inner_fill = resolve_group_fill(doc, child, inner_box, inherited_fill);
-            match map.inner(&t, inner_ortho) {
-                Some(inner) => group_parts(reader, child, inner, Some(inner_fill), parts),
-                None => reader.drawing_skipped(Drawing::Shape, Reason::OutOfRange),
-            }
-            continue;
+        read_group_child(reader, child, map, inherited_fill, parts);
+    }
+}
+
+/// Reads a single child element of a drawing group (`grpSp`, `wgp`, `wsp`, `pic`, or other) into
+/// `parts` under `map`.
+fn read_group_child(
+    reader: &mut PartReader,
+    child: NodeId,
+    map: Map,
+    inherited_fill: Option<GroupFill>,
+    parts: &mut Vec<(Length, Length, Floating)>,
+) {
+    let doc = reader.doc;
+    let t = xfrm(reader, child);
+    if is_shape_element(doc, child, "grpSp") || is_shape_element(doc, child, "wgp") {
+        let inner_isometry = read_group_isometry(reader, child, map.uniform_scale());
+        let inner_box = map
+            .place(&t)
+            .and_then(|([l, tp], [w, h])| Edges::placed(l, tp, w, h))
+            .unwrap_or_default();
+        let inner_fill = resolve_group_fill(doc, child, inner_box, inherited_fill);
+        match map.inner(&t, inner_isometry) {
+            Some(inner) => group_parts(reader, child, inner, Some(inner_fill), parts),
+            None => reader.drawing_skipped(Drawing::Shape, Reason::OutOfRange),
         }
-        let kind = if is_shape_element(doc, child, "wsp") {
-            Drawing::Shape
-        } else if doc.is(child, PIC, "pic") {
-            Drawing::Picture
-        } else {
-            group_other(reader, child, &t, map, parts);
-            continue;
-        };
-        let Some(([left, top], [width, height])) = map.place(&t) else {
-            reader.drawing_skipped(kind, Reason::OutOfRange);
-            continue;
-        };
-        let mut part = Floating {
-            width,
-            height,
-            ..Floating::in_part(reader.part())
-        };
-        let child_fill = inherited_fill.map(|gf| GroupFill {
-            props: gf.props,
-            frame: Edges {
-                left: gf.frame.left - left,
-                top: gf.frame.top - top,
-                right: gf.frame.right - left,
-                bottom: gf.frame.bottom - top,
-            },
-        });
-        if kind == Drawing::Shape {
-            read_shape_with_ortho(reader, child, map.ortho, child_fill, &mut part);
-            parts.push((left, top, part));
-        } else {
-            let frame = Edges::sized(part.width, part.height);
-            if let Some(mut picture) = Picture::from_pic_in_group(reader, child, frame, child_fill)
-            {
-                picture.compose_outer_turn(map.ortho.0);
-                part.picture = Some(picture);
-                parts.push((left, top, part));
+        return;
+    }
+    let kind = if is_shape_element(doc, child, "wsp") {
+        Drawing::Shape
+    } else if doc.is(child, PIC, "pic") {
+        Drawing::Picture
+    } else {
+        group_other(reader, child, &t, map, parts);
+        return;
+    };
+    let Some(([left, top], [width, height])) = map.place(&t) else {
+        reader.drawing_skipped(kind, Reason::OutOfRange);
+        return;
+    };
+    let mut part = Floating {
+        width,
+        height,
+        ..Floating::in_part(reader.part())
+    };
+    let child_fill = inherited_fill.map(|gf| GroupFill {
+        props: gf.props,
+        frame: Edges {
+            left: gf.frame.left - left,
+            top: gf.frame.top - top,
+            right: gf.frame.right - left,
+            bottom: gf.frame.bottom - top,
+        },
+    });
+    if kind == Drawing::Shape {
+        read_shape_with_isometry(reader, child, map.isometry, child_fill, &mut part);
+        parts.push((left, top, part));
+    } else {
+        let frame = Edges::sized(part.width, part.height);
+        if let Some(mut picture) = Picture::from_pic_in_group(reader, child, frame, child_fill) {
+            if !picture.compose_outer_isometry(map.isometry.rotation, map.isometry.flip_h) {
+                reader.drawingml_feature_not_supported(Feature::Turn);
             }
+            part.picture = Some(picture);
+            parts.push((left, top, part));
         }
     }
 }
@@ -1541,29 +1628,34 @@ fn group_other(
     parts.push((left, top, part));
 }
 
-/// Reads the orthogonal group transform (`flipH`, `flipV`, and whole quarter-turn `rot`) of
-/// `group`'s `wpg:grpSpPr/a:xfrm`. Warns on [`crate::Feature::GroupTransform`] when `rot` is not a
-/// whole quarter turn (drawn upright while keeping any flip). A `rot` that does not read counts
-/// as missing, with a warning.
-fn read_group_ortho(reader: &mut PartReader, group: NodeId) -> Ortho {
+/// Reads the rigid 2-D group transform (`flipH`, `flipV`, and `rot`) of `group`'s
+/// `wpg:grpSpPr/a:xfrm`. When `allow_arbitrary_rotation` is false (an inner group nested inside a
+/// non-uniformly scaled outer group, where a non-quarter rotation would introduce shear), warns on
+/// [`crate::Feature::GroupTransform`] and drops the non-quarter rotation while keeping any flip.
+/// A `rot` that does not read counts as missing, with a warning.
+fn read_group_isometry(
+    reader: &mut PartReader,
+    group: NodeId,
+    allow_arbitrary_rotation: bool,
+) -> Isometry {
     let doc = reader.doc;
     let Some(xfrm) =
         shape_child(doc, group, "grpSpPr").and_then(|props| doc.child(props, A, "xfrm"))
     else {
-        return Ortho::IDENTITY;
+        return Isometry::IDENTITY;
     };
-    let rotation = reader
+    let mut rotation = reader
         .or_missing_in(xfrm, (None, "rot"), f_office_drawingml::integer)
         .unwrap_or(0);
     let flip = ["flipH", "flipV"].map(|name| {
         doc.attribute(xfrm, None, name)
             .is_some_and(f_office_drawingml::boolean)
     });
-    let quarters = quarter_turns(rotation).unwrap_or_else(|| {
+    if !allow_arbitrary_rotation && quarter_turns(rotation).is_none() {
         reader.feature_not_supported(crate::Feature::GroupTransform(GroupTransform::Turn));
-        0
-    });
-    Ortho::from_xfrm(quarters, flip)
+        rotation = 0;
+    }
+    Isometry::from_xfrm(rotation, flip)
 }
 
 /// Keeps the warning that the child `child` of a drawing group, which [`group_parts`] does not
@@ -2559,11 +2651,12 @@ mod tests {
     #[test]
     fn composes_group_flips_and_quarter_turns_on_children_and_nested_groups() {
         // flipH composed with (rot=90 * flipV) cancels the two reflections to pure rot=90.
-        let flip_h = super::Ortho::from_xfrm(0, [true, false]);
-        let inner = super::Ortho::from_xfrm(1, [false, true]);
+        let q = f_office_units::scale::QUARTER_TURN;
+        let flip_h = super::Isometry::from_xfrm(0, [true, false]);
+        let inner = super::Isometry::from_xfrm(q, [false, true]);
         assert_eq!(
             flip_h.compose(inner),
-            super::Ortho::from_xfrm(1, [false, false])
+            super::Isometry::from_xfrm(q, [false, false])
         );
         // A 120x60 pt group rotated 90 deg CW rotates a child rect at (6, 6, 26, 20) to center
         // (74, -11) with unrotated box (61, -21, 26, 20) and 90 deg CW look rotation.
@@ -2710,5 +2803,63 @@ mod tests {
         let mut warnings = crate::Warnings::default();
         reader.finish(&mut warnings);
         assert!(warnings.iter().next().is_none());
+    }
+
+    #[test]
+    fn reads_arbitrary_rotated_text_box_modes() {
+        use super::TextTurn;
+        let shape_box = |xfrm: &str, body_attrs: &str| {
+            anchor(&format!(
+                r#"<wp:anchor><wp:extent cx="1828800" cy="914400"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm {xfrm}><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/></a:xfrm><a:prstGeom prst="rect"/></wps:spPr><wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx><wps:bodyPr {body_attrs}/></wps:wsp></a:graphicData></a:graphic></wp:anchor>"#
+            ))
+            .text_turn
+        };
+        assert_eq!(
+            [
+                shape_box(r#"rot="1800000""#, ""),
+                shape_box(r#"rot="1800000""#, r#"upright="1""#),
+                shape_box(r#"rot="2700000""#, r#"upright="1""#),
+                shape_box(r#"rot="1800000""#, r#"vert="vert""#),
+                shape_box(r#"rot="1800000""#, r#"vert="vert" upright="1""#),
+                shape_box(r#"rot="10800000""#, r#"vert="vert270""#),
+            ],
+            [
+                TextTurn::WithShape,
+                TextTurn::Upright,
+                TextTurn::UprightSwapped(1),
+                TextTurn::Down { with_shape: true },
+                TextTurn::Down { with_shape: false },
+                TextTurn::Up { with_shape: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn composes_nested_arbitrary_angle_drawing_groups() {
+        use super::TextTurn;
+        let deg = 60_000_i64;
+        let nested = anchor(&format!(
+            concat!(
+                r#"<wp:anchor><wp:extent cx="914400" cy="914400"/><a:graphic><a:graphicData><wpg:wgp>"#,
+                r#"<wpg:grpSpPr><a:xfrm rot="{r20}"><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/><a:chOff x="0" y="0"/><a:chExt cx="914400" cy="914400"/></a:xfrm></wpg:grpSpPr>"#,
+                r#"<wpg:grpSp><wpg:grpSpPr><a:xfrm rot="{r25}"><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/><a:chOff x="0" y="0"/><a:chExt cx="914400" cy="914400"/></a:xfrm></wpg:grpSpPr>"#,
+                r#"<wps:wsp><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="457200" cy="457200"/></a:xfrm><a:prstGeom prst="rect"/></wps:spPr><wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>"#,
+                r#"</wpg:grpSp></wpg:wgp></a:graphicData></a:graphic></wp:anchor>"#,
+            ),
+            r20 = 20 * deg,
+            r25 = 25 * deg,
+        ));
+        assert_eq!(nested.parts.len(), 1);
+        let child = &nested.parts[0].2;
+        assert_eq!(
+            (
+                child
+                    .look
+                    .as_ref()
+                    .map(f_office_drawingml::shape::ShapeLook::rotation),
+                child.text_turn
+            ),
+            (Some(45 * deg), TextTurn::WithShape)
+        );
     }
 }

@@ -74,6 +74,7 @@ pub(crate) struct LayoutState {
     column_ends: Vec<Length>,
     pre_wrap_column_end: Option<Length>,
     section_end_paragraph: Option<(ParagraphId, bool)>,
+    suppress_trailing_page_break: Option<ParagraphId>,
     balance: Option<columns::Balance>,
     section_top: columns::SectionTop,
     page_marks: Option<columns::PageMarks>,
@@ -191,6 +192,7 @@ impl<'a> Layout<'a> {
             column_ends: self.column_ends,
             pre_wrap_column_end: self.pre_wrap_column_end,
             section_end_paragraph: self.section_end_paragraph,
+            suppress_trailing_page_break: self.suppress_trailing_page_break,
             balance: self.balance,
             section_top: self.section_top,
             page_marks: self.page_marks,
@@ -300,6 +302,7 @@ impl<'a> Layout<'a> {
             column_ends: state.column_ends,
             pre_wrap_column_end: state.pre_wrap_column_end,
             section_end_paragraph: state.section_end_paragraph,
+            suppress_trailing_page_break: state.suppress_trailing_page_break,
             balance: state.balance,
             section_top: state.section_top,
             page_marks: state.page_marks,
@@ -447,23 +450,41 @@ impl<'a> Layout<'a> {
         let end = raw_end.clamp(cursor.section_begin, blocks.len());
         let part = blocks.get(cursor.section_begin..end).unwrap_or_default();
         let continuous = self.continues_on_same_page(index + 1);
+        let final_section = index + 1 == self.sections.count();
+        let flushes_endnotes = self.flushes_section_endnotes(index, final_section);
+        let (body_part, trailing_empty_end, suppress_break) =
+            Self::section_end_split(part, flushes_endnotes, final_section, continuous);
 
         if !cursor.section_entered
-            && self.enter_section(index, start, part, continuous, cursor, processed)
+            && self.enter_section(
+                index,
+                start,
+                (part, body_part, trailing_empty_end, suppress_break),
+                continuous,
+                cursor,
+                processed,
+            )
         {
             cursor.section_begin = end;
             cursor.section_index += 1;
             return true;
         }
 
-        if !self.step_section_chunks(part, cursor, stop_pages, max_blocks, processed) {
+        if !self.step_section_chunks(body_part, cursor, stop_pages, max_blocks, processed) {
             return false;
         }
 
         self.leave_blocks();
         self.section_top = super::columns::SectionTop::Placed;
-        if continuous && matches!(blocks.get(end), Some(Block::Paragraph(_))) {
-            self.hidden_section_end(part);
+        let next_is_para = matches!(blocks.get(end), Some(Block::Paragraph(_)));
+        self.finish_section_tail(
+            part,
+            body_part.len(),
+            trailing_empty_end,
+            (flushes_endnotes, final_section, continuous, next_is_para),
+        );
+        if trailing_empty_end.is_some() {
+            cursor.blocks_done += 1;
         }
         cursor.section_begin = end;
         cursor.section_index += 1;
@@ -478,7 +499,12 @@ impl<'a> Layout<'a> {
         &mut self,
         index: usize,
         start: SectionStart,
-        part: &[Block],
+        (part, body_part, trailing_empty_end, suppress_break): (
+            &[Block],
+            &[Block],
+            Option<&crate::body::Paragraph>,
+            Option<ParagraphId>,
+        ),
         continuous: bool,
         cursor: &mut BodyCursor,
         processed: &mut usize,
@@ -487,12 +513,20 @@ impl<'a> Layout<'a> {
             self.start_section(index, start);
         }
         let final_section = index + 1 == self.sections.count();
+        let flushes_endnotes = self.flushes_section_endnotes(index, final_section);
         self.section_end_paragraph = match part.last() {
             Some(Block::Paragraph(paragraph)) if !final_section => Some((paragraph.id, continuous)),
             _ => None,
         };
-        if let Some(kind) = self.section_balance_kind(final_section, continuous) {
-            self.balanced_blocks(part, kind);
+        self.suppress_trailing_page_break = suppress_break;
+        if let Some(kind) = self.section_balance_kind(flushes_endnotes, continuous) {
+            self.balanced_blocks(body_part, kind);
+            self.finish_section_tail(
+                part,
+                body_part.len(),
+                trailing_empty_end,
+                (flushes_endnotes, final_section, continuous, false),
+            );
             cursor.blocks_done += part.len();
             *processed += part.len().max(1);
             cursor.section_entered = false;

@@ -808,7 +808,10 @@ fn prepare_groups<'a, W: Write>(
                 y: upright_g.y,
             });
         }
-        let use_actual_text = any_actual && !group_text.is_empty();
+        // Empty-text glyph groups (such as stacked COLR v0 color emoji layers after layer 0)
+        // wrap in `/ActualText <FEFF>` so PDF text extraction yields `""` rather than U+FFFD or a
+        // reused CID's `/ToUnicode` text.
+        let use_actual_text = any_actual || group_text.is_empty();
         out.push(PreparedGroup {
             glyphs,
             text: group_text,

@@ -740,25 +740,36 @@ pub(crate) fn write_reply(reply: &UpdateReply, out: &mut Out<'_>) {
             ));
         }
         Format::Human => {
+            let p = out.palette();
             if reply.updated {
                 out.data(format!(
-                    "Updated foffice {} -> {} ({})",
+                    "{} foffice {} -> {} {}",
+                    p.success("Updated"),
                     reply.current_version,
-                    reply.target_version,
-                    reply
-                        .path
-                        .as_deref()
-                        .map_or_else(|| String::from("foffice"), |p| p.display().to_string())
+                    p.success(&reply.target_version),
+                    p.dim(format_args!(
+                        "({})",
+                        reply
+                            .path
+                            .as_deref()
+                            .map_or_else(|| String::from("foffice"), |p| p.display().to_string())
+                    ))
                 ));
             } else if reply.update_available {
                 out.data(format!(
-                    "Update available: foffice {} -> {} (run `foffice update` to install)",
-                    reply.current_version, reply.target_version
+                    "{} foffice {} -> {} {}",
+                    p.warning("Update available:"),
+                    reply.current_version,
+                    p.bold(&reply.target_version),
+                    p.dim("(run `foffice update` to install)")
                 ));
             } else {
                 out.data(format!(
-                    "foffice {} is already up to date",
-                    reply.current_version
+                    "{}",
+                    p.success(format_args!(
+                        "foffice {} is already up to date",
+                        reply.current_version
+                    ))
                 ));
             }
         }

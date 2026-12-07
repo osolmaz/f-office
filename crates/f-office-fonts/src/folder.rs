@@ -34,6 +34,9 @@ const DESCRIPTION_TABLES: [Tag; 6] = [
     Tag::new(b"name"),
 ];
 
+/// Table tags whose non-empty presence marks a face as carrying OpenType color glyphs.
+const COLOR_TABLES: [Tag; 3] = [Tag::new(b"COLR"), Tag::new(b"CBDT"), Tag::new(b"sbix")];
+
 /// The first four bytes of a font collection.
 const COLLECTION_TAG: &[u8] = b"ttcf";
 
@@ -245,9 +248,12 @@ fn read_descriptions(
     let mut tables = HashMap::new();
     let mut descriptions = Vec::new();
     for records in &directories {
+        let has_color = records
+            .iter()
+            .any(|(tag, _, len)| *len > 0 && COLOR_TABLES.contains(tag));
         let font = start.description_font(records, &mut tables)?;
         match font.as_ref().map(FaceDescription::read) {
-            Some(Ok(description)) => descriptions.push(description),
+            Some(Ok(description)) => descriptions.push(description.with_color(has_color)),
             Some(Err(error)) => return Ok(Err(error)),
             None => return Ok(Err(FontError::NotAFont)),
         }

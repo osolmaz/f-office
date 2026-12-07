@@ -41,7 +41,7 @@ assert.equal(typeof FOfficeDocsElement, "function");
 assert.equal(typeof defineFOfficeDocsElement, "function");
 assert.equal(typeof fontFetcherToSource, "function");
 assert.equal(typeof compatifontCdnSource, "function");
-assert.equal(DEFAULT_COMPATIFONT_CDN, "https://cdn.compatifont.com/v0.2.2");
+assert.equal(DEFAULT_COMPATIFONT_CDN, "https://cdn.compatifont.com/v0.3.0");
 assert.equal(typeof chromeMod.COMMANDS, "object");
 assert.equal(typeof chromeMod.readZoom, "function");
 assert.equal(typeof chromeMod.printTarget, "function");

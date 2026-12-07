@@ -215,3 +215,75 @@ fn writes_every_digit_of_general_where_the_target_does_not_write_formats() {
     let written = general.write(value("0.30000000000000004")).unwrap();
     assert_eq!(shown(&written), "0.30000000000000004");
 }
+
+#[test]
+fn writes_clock_and_elapsed_time_formats() {
+    let dot = NumberSeparators::new('.', ',').unwrap();
+    let cases = [
+        ("h:mm", "0", "0:00"),
+        ("h:mm", "0.15208333333333332", "3:39"),
+        ("h:mm", "0.15277777777777776", "3:40"),
+        ("h:mm", "0.5", "12:00"),
+        // Rounds to nearest second then truncates minutes (23:59:30 -> 23:59).
+        ("h:mm", "0.9996527777777778", "23:59"),
+        ("h:mm", "1.125", "3:00"),
+        ("hh:mm", "0.041666666666666664", "01:00"),
+        ("hh:mm", "0.1", "02:24"),
+        ("h:mm:ss", "0.15243055555555556", "3:39:30"),
+        ("hh:mm:ss", "1.25", "06:00:00"),
+        ("[h]:mm", "0.15243055555555556", "3:39"),
+        ("[h]:mm", "1.25", "30:00"),
+        ("[hh]:mm:ss", "0.041666666666666664", "01:00:00"),
+        ("H:MM", "0.5", "12:00"),
+    ];
+    for (code, raw, expected) in cases {
+        let format = LabelFormat::code(code, dot).unwrap();
+        let written = format.write(value(raw)).unwrap();
+        assert_eq!(shown(&written), expected, "{code} on {raw}");
+    }
+    let red = LabelFormat::code("[Red]h:mm", dot).unwrap();
+    let written = red.write(value("0.5")).unwrap();
+    assert_eq!(
+        (shown(&written).as_str(), written.color),
+        ("12:00", Some(CHART_FORMAT_RED))
+    );
+    // Negative day fractions and date-like codes fail closed.
+    assert!(
+        LabelFormat::code("h:mm", dot)
+            .unwrap()
+            .write(value("-0.1"))
+            .is_none()
+    );
+    assert!(LabelFormat::code("yyyy-mm-dd", dot).is_none());
+    assert!(LabelFormat::code("h:mm AM/PM", dot).is_none());
+}
+
+#[test]
+fn writes_embedded_space_whole_placeholders() {
+    let dot = NumberSeparators::new('.', ',').unwrap();
+    let cases = [
+        (r"#\ ##0.0", "0", " 0.0"),
+        (r"#\ ##0.0", "0.4", " 0.4"),
+        (r"#\ ##0.0", "184.6", " 184.6"),
+        (r"#\ ##0.0", "1059.9", "1 059.9"),
+        (r"#\ ##0.0", "1234567.8", "1234 567.8"),
+        (r"#\ ###\ ###.0", "0", "  .0"),
+        (r"#\ ###\ ###.0", "0.4", "  .4"),
+        (r"#\ ###\ ###.0", "143.4", "  143.4"),
+        (r"#\ ###\ ###.0", "1365.1", " 1 365.1"),
+        (r"#\ ###\ ###.0", "1234567.8", "1 234 567.8"),
+        ("# ##0.0", "-1059.9", "-1 059.9"),
+        ("# ##0.0", "42.5", " 42.5"),
+        ("# ##0.0", "1059.9", "1 059.9"),
+        // Trailing space after the whole part stays a suffix, not an embedded whole space.
+        (r#"0 "kg""#, "5", "5 kg"),
+    ];
+    for (code, raw, expected) in cases {
+        let format = LabelFormat::code(code, dot).unwrap();
+        let written = format.write(value(raw)).unwrap();
+        assert_eq!(shown(&written), expected, "{code} on {raw}");
+    }
+    // Mixing comma grouping with embedded spaces fails closed.
+    assert!(LabelFormat::code(r"#,##\ 0.0", dot).is_none());
+    assert!(LabelFormat::code(r"#\ ##,0.0", dot).is_none());
+}

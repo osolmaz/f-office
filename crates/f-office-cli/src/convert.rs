@@ -483,13 +483,22 @@ pub(crate) fn print(reply: &ConvertReply, out: &mut Out<'_>) {
             }
         }
         Format::Human => {
+            let p = out.palette();
             for file in &reply.files {
                 match file {
                     WrittenFile::Page { path, page } => {
-                        out.data(format_args!("{}  page {page}", path.display()));
+                        out.data(format_args!(
+                            "{}  {}",
+                            p.success(path.display()),
+                            p.dim(format_args!("page {page}"))
+                        ));
                     }
                     WrittenFile::Pdf { path, pages } => {
-                        out.data(format_args!("{}  {pages} pages", path.display()));
+                        out.data(format_args!(
+                            "{}  {}",
+                            p.success(path.display()),
+                            p.dim(format_args!("{pages} pages"))
+                        ));
                     }
                 }
             }

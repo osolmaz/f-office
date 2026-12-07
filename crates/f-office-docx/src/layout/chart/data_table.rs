@@ -11,7 +11,9 @@ use f_office_units::{Edges, Length};
 
 use super::LabelLines;
 use super::legend::{KeyFill, Keys};
-use crate::chart::{Columns, DataTable, LabelFormat, LegendPlace, PlotPlace, Series};
+use crate::chart::{
+    BarStacking, ChartGroup, Columns, DataTable, LabelFormat, LegendPlace, PlotPlace, Series,
+};
 use crate::layout::Layout;
 use crate::params::{
     CHART_DATA_TABLE_KEY_OFFSET, CHART_DATA_TABLE_LEFT, CHART_DATA_TABLE_MID_SHIFT,
@@ -106,7 +108,8 @@ impl Layout<'_> {
         frame: Edges<Length>,
     ) -> Option<Vec<Item>> {
         let metrics = self.data_table_metrics(chart, table)?;
-        let stub_left = if chart.plot_place == PlotPlace::Automatic {
+        let is_3d = matches!(chart.group, ChartGroup::Columns3D { .. });
+        let stub_left = if !is_3d && chart.plot_place == PlotPlace::Automatic {
             let left_legend = if !chart.legend_overlay && chart.legend == Some(LegendPlace::Left) {
                 let legend_lines = self.legend_lines(chart)?;
                 self.side_legend(chart, legend_lines)?
@@ -125,6 +128,7 @@ impl Layout<'_> {
             table,
             &metrics,
             (plot, stub_left, first_row_top, table_bottom),
+            !is_3d,
             &mut items,
         )?;
         self.push_data_table_header(chart, table, &metrics, plot, &mut items)?;
@@ -145,16 +149,17 @@ impl Layout<'_> {
         table: &DataTable,
         metrics: &DataTableMetrics,
         (plot, stub_left, first_row_top, table_bottom): (Edges<Length>, Length, Length, Length),
+        draw_top: bool,
         items: &mut Vec<Item>,
     ) -> Option<()> {
         let border = &table.border;
         if table.borders.outline {
-            items.extend(self.chart_rule(border, (plot.left, plot.right), plot.bottom));
-            items.extend(self.chart_rule(border, (stub_left, plot.right), first_row_top));
-            items.extend(self.chart_rule(border, (stub_left, plot.right), table_bottom));
-            items.extend(self.chart_upright(border, (first_row_top, table_bottom), stub_left));
-            items.extend(self.chart_upright(border, (plot.bottom, table_bottom), plot.left));
-            items.extend(self.chart_upright(border, (plot.bottom, table_bottom), plot.right));
+            self.push_data_table_outline(
+                border,
+                draw_top,
+                (plot, stub_left, first_row_top, table_bottom),
+                items,
+            );
         }
         if table.borders.horz {
             for index in 1..chart.series.len() {
@@ -176,6 +181,24 @@ impl Layout<'_> {
         Some(())
     }
 
+    /// Appends the outer boundary plus header/series and stub/data dividers of a data table.
+    fn push_data_table_outline(
+        &self,
+        border: &f_office_drawingml::shape::ShapeLook,
+        draw_top: bool,
+        (plot, stub_left, first_row_top, table_bottom): (Edges<Length>, Length, Length, Length),
+        items: &mut Vec<Item>,
+    ) {
+        if draw_top {
+            items.extend(self.chart_rule(border, (plot.left, plot.right), plot.bottom));
+        }
+        items.extend(self.chart_rule(border, (stub_left, plot.right), first_row_top));
+        items.extend(self.chart_rule(border, (stub_left, plot.right), table_bottom));
+        items.extend(self.chart_upright(border, (first_row_top, table_bottom), stub_left));
+        items.extend(self.chart_upright(border, (plot.bottom, table_bottom), plot.left));
+        items.extend(self.chart_upright(border, (plot.bottom, table_bottom), plot.right));
+    }
+
     /// Appends centered category names along the header row of `table`.
     fn push_data_table_header(
         &mut self,
@@ -191,9 +214,13 @@ impl Layout<'_> {
         }
         let props = data_table_props(table);
         let color = self.label_color(table.text_fill.as_ref());
-        let baseline = plot.bottom
-            + metrics.header_height.div_toward_zero(2)
-            + metrics.lines.value_baseline()?;
+        let baseline = if matches!(chart.group, ChartGroup::Columns3D { .. }) {
+            plot.bottom + metrics.lines.top + metrics.lines.top_part()
+        } else {
+            plot.bottom
+                + metrics.header_height.div_toward_zero(2)
+                + metrics.lines.value_baseline()?
+        };
         for cat in 0..chart.categories {
             let text = category_header_text(chart, cat);
             if text.is_empty() {
@@ -202,7 +229,7 @@ impl Layout<'_> {
             let shaped = self.chart_text(&props, &text)?;
             let half_width = shaped.width().div_toward_zero(2);
             let center = band_center((plot.left, plot.right), count, cat)?;
-            items.push(shaped.item(center - half_width, baseline, color)?);
+            shaped.push_items(center - half_width, baseline, color, items)?;
         }
         Some(())
     }
@@ -227,8 +254,20 @@ impl Layout<'_> {
             span: (plot.left, plot.right),
             categories: i64::try_from(chart.categories).ok()?,
         };
-        for (index, one) in chart.series.iter().enumerate() {
-            let top = first_row_top + metrics.row_height.checked_mul(i64::try_from(index).ok()?)?;
+        let reverse = matches!(
+            chart.group,
+            ChartGroup::Columns3D {
+                stacking: BarStacking::Stacked | BarStacking::PercentStacked,
+                ..
+            }
+        );
+        let order: Vec<(usize, &Series)> = if reverse {
+            chart.series.iter().enumerate().rev().collect()
+        } else {
+            chart.series.iter().enumerate().collect()
+        };
+        for (row, (index, one)) in order.into_iter().enumerate() {
+            let top = first_row_top + metrics.row_height.checked_mul(i64::try_from(row).ok()?)?;
             self.push_data_table_row(chart, (table, metrics, &ctx), (index, one, top), items)?;
         }
         Some(())
@@ -258,7 +297,7 @@ impl Layout<'_> {
             && !name.is_empty()
         {
             let shaped = self.chart_text(&ctx.props, name)?;
-            items.push(shaped.item(ctx.name_x, key_mid + ctx.down, ctx.color)?);
+            shaped.push_items(ctx.name_x, key_mid + ctx.down, ctx.color, items)?;
         }
         self.push_data_table_cells(one, ctx, row_mid + ctx.down, items)
     }
@@ -281,7 +320,12 @@ impl Layout<'_> {
             let (shaped, own) = self.written_text(&ctx.props, (ctx.format, value))?;
             let half_width = shaped.width().div_toward_zero(2);
             let center = band_center(ctx.span, ctx.categories, cat)?;
-            items.push(shaped.item(center - half_width, baseline, own.unwrap_or(ctx.color))?);
+            shaped.push_items(
+                center - half_width,
+                baseline,
+                own.unwrap_or(ctx.color),
+                items,
+            )?;
         }
         Some(())
     }

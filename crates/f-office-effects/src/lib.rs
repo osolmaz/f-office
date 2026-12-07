@@ -101,6 +101,8 @@ pub enum Scene {
     Pie(Pie),
     /// The shadow of a shape.
     Shadow(Shadow),
+    /// An inner shadow of a shape or picture (`a:innerShdw`).
+    InnerShadow(InnerShadow),
     /// A raster picture feathered around its edges (`a:softEdge`).
     SoftEdge(SoftEdge),
     /// A shape gradient fill (path gradient or translucent linear gradient).
@@ -545,6 +547,8 @@ pub struct Slice {
     /// How far the slice is pulled out along its bisector, as a percentage of its radius
     /// (`c:explosion`); `0` for an unexploded slice.
     pub explosion: u32,
+    /// Optional flat-colored edge outline `(width, color)` in picture pixels, or `None` for none.
+    pub outline: Option<(PixelLength, [u8; 3])>,
 }
 
 /// The shadow of a shape or a picture: the places that any of its outlines or its picture mask
@@ -567,6 +571,47 @@ pub struct Shadow {
     pub color: [u8; 3],
     /// The opacity where the outlines or mask cover all of a pixel's samples, at most one whole.
     pub opacity: Share,
+}
+
+/// An inner shadow of a shape or picture (`a:innerShdw`): rasterizes the inverted shifted
+/// `outlines`, blurs with a Gaussian of standard deviation `blur`, clips to the unshifted
+/// `outlines`, and paints in `color` at `opacity`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InnerShadow {
+    /// The unshifted interior outlines in effect-picture pixels.
+    pub outlines: Vec<Outline>,
+    /// The shadow offset `(dx, dy)` in effect-picture pixels: the interior cutout shifts by
+    /// `(-dx, -dy)` so the shadow enters from the `(+dx, +dy)` edges.
+    pub offset: Place,
+    /// The standard deviation of the Gaussian blur in effect-picture pixels;
+    /// [`PixelLength::ZERO`] for a sharp inner shadow.
+    pub blur: PixelLength,
+    /// The color: red, green, and blue.
+    pub color: [u8; 3],
+    /// The opacity at full shadow cover, at most one whole.
+    pub opacity: Share,
+}
+
+impl InnerShadow {
+    /// An inner shadow of `outlines`, shifted by `offset`, blurred by `blur`, painted in `color`
+    /// at `opacity`.
+    #[must_use]
+    pub const fn new(
+        outlines: Vec<Outline>,
+        offset: Place,
+        blur: PixelLength,
+        color: [u8; 3],
+        opacity: Share,
+    ) -> Self {
+        Self {
+            outlines,
+            offset,
+            blur,
+            color,
+            opacity,
+        }
+    }
 }
 
 /// The format of a raster file carried by a [`PictureMask`].
@@ -707,6 +752,7 @@ impl Picture {
                 pie::top_point((self.width, self.height), pie, angle, reach, explosion)
             }
             Scene::Shadow(_)
+            | Scene::InnerShadow(_)
             | Scene::SoftEdge(_)
             | Scene::Gradient(_)
             | Scene::Reflection(_)
@@ -723,6 +769,7 @@ impl Picture {
         match &self.scene {
             Scene::Pie(pie) => pie::rim_point((self.width, self.height), pie, angle, explosion),
             Scene::Shadow(_)
+            | Scene::InnerShadow(_)
             | Scene::SoftEdge(_)
             | Scene::Gradient(_)
             | Scene::Reflection(_)
@@ -743,6 +790,7 @@ impl Picture {
             }
             Scene::Pie(_)
             | Scene::Shadow(_)
+            | Scene::InnerShadow(_)
             | Scene::SoftEdge(_)
             | Scene::Gradient(_)
             | Scene::Reflection(_)
@@ -820,6 +868,7 @@ where
             samples::draw((width, height), &triangles)
         }
         Scene::Shadow(shadow) => shadow::draw((width, height), shadow, remaining, decode_alpha)?,
+        Scene::InnerShadow(inner) => shadow::draw_inner((width, height), inner, max_bytes)?,
         Scene::SoftEdge(_) => return Err(DrawError::Unfit),
         Scene::Gradient(gradient) => gradient::draw((width, height), gradient)?,
         Scene::Reflection(reflection) => reflection::draw((width, height), reflection)?,
@@ -876,6 +925,7 @@ where
                 })
             })?
         }
+        Scene::InnerShadow(inner) => shadow::draw_inner((width, height), inner, max_bytes)?,
         Scene::SoftEdge(soft_edge) => {
             soft_edge::draw((width, height), soft_edge, remaining, decode_rgba)?
         }

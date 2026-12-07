@@ -14,7 +14,7 @@
 #![cfg_attr(not(feature = "serve"), allow(dead_code))]
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal as _, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,6 +22,7 @@ use clap::Parser as _;
 
 mod args;
 mod check;
+mod color;
 mod config;
 mod configuration;
 mod context;
@@ -73,6 +74,14 @@ pub struct Environment {
     /// The font folders of the system, in the order in which their fonts are added after those
     /// of `--fonts`. A folder that does not exist is passed over.
     pub system_fonts: Vec<PathBuf>,
+    /// Whether `stdout` is connected to an interactive terminal.
+    pub stdout_is_tty: bool,
+    /// Whether `stderr` is connected to an interactive terminal.
+    pub stderr_is_tty: bool,
+    /// Environment-level color override derived from `NO_COLOR`, `TERM`, `CLICOLOR_FORCE`, and
+    /// `CLICOLOR`: `Some(false)` suppresses color, `Some(true)` forces it, and `None` defers to
+    /// terminal detection.
+    pub color_override: Option<bool>,
 }
 
 /// The environment variables that show that an agent runs the command.
@@ -106,12 +115,16 @@ impl Environment {
     /// The environment of this process.
     #[must_use]
     pub fn of_process() -> Self {
-        Self::of_variables(&|name| std::env::var_os(name))
+        let mut env = Self::of_variables(&|name| std::env::var_os(name));
+        env.stdout_is_tty = std::io::stdout().is_terminal();
+        env.stderr_is_tty = std::io::stderr().is_terminal();
+        env
     }
 
     /// The environment that the variables of `var` give, which returns a variable's value or
     /// `None` when it is not set: a variable with an empty value counts as not set.
     fn of_variables(var: &dyn Fn(&str) -> Option<OsString>) -> Self {
+        let color_override = color::env_override(var);
         let var = |name: &str| var(name).filter(|value| !value.is_empty());
         let agent_name = AGENT_VARIABLES
             .iter()
@@ -121,6 +134,9 @@ impl Environment {
             agent: agent_name.is_some(),
             agent_name,
             system_fonts: fonts::system_folders(&var),
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+            color_override,
         }
     }
 
@@ -147,12 +163,23 @@ pub fn run(
     let cli = match args::Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(error) => {
-            return args::report_parse_error(&error, args::wants_json(&args), stdout, stderr);
+            return args::report_parse_error(&error, &args, environment, stdout, stderr);
         }
     };
     update::maybe_trigger_background_update(&cli.command);
     let format = cli.format(environment);
-    let mut out = output::Out::new(format, stdout, stderr);
+    let (color_stdout, color_stderr) =
+        if format == Format::Human && !matches!(cli.command, args::Command::Skill(_)) {
+            (
+                cli.color
+                    .enabled(environment.stdout_is_tty, environment.color_override),
+                cli.color
+                    .enabled(environment.stderr_is_tty, environment.color_override),
+            )
+        } else {
+            (false, false)
+        };
+    let mut out = output::Out::new(format, stdout, stderr).with_color(color_stdout, color_stderr);
     let done = |result: Result<(), failure::Failure>| result.map(|()| 0);
     let context = match context::Context::new(cli.global_options(), environment) {
         Ok(context) => context,

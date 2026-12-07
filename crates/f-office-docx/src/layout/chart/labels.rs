@@ -13,15 +13,16 @@ use f_office_paint::{Glyph, GlyphRun, Item, Rgb};
 use f_office_units::{Edges, Length};
 
 use super::bars::{BarSpans, stacked_line_values};
+use super::categories;
 use super::legend::{KeyFill, filled_key_item};
 use super::wrap::{WrapOutcome, WrapRules, wrap_text};
 use super::{
     Across, BarDirection, Clusters, LabelLines, ONE, ValueAxis, chart_props, marker_size, share,
 };
 use crate::chart::{
-    Columns, DataLabelPosition, DataLabelText, Decimal, LabelFormat, LabelPiece, LineLook,
-    PointLabelLayout, PointLabelOverride, RichLabelParagraph, RichLabelPart, SecondaryValueAxis,
-    SeriesLabels,
+    Columns, DataLabelPosition, DataLabelText, DataLabelTurn, Decimal, LabelFormat, LabelPiece,
+    LineLook, PointLabelLayout, PointLabelOverride, RichLabelParagraph, RichLabelPart,
+    SecondaryValueAxis, SeriesLabels,
 };
 use crate::layout::{Layout, decisions};
 use crate::params::{
@@ -90,9 +91,7 @@ impl Layout<'_> {
         if chart.axis_forms.value_deleted {
             return (Vec::new(), true);
         }
-        let labels = self.value_labels(chart, axis, plot, lines);
-        let all = labels.len() == axis.labels().count();
-        (labels, all)
+        self.value_labels(chart, axis, plot, lines)
     }
 
     /// Left-aligned labels of a combination chart's secondary right value axis, starting one label
@@ -116,16 +115,21 @@ impl Layout<'_> {
         };
         let color = self.label_color(sec.label_fill.as_ref());
         let x = plot.right + gap;
-        let labels: Vec<Item> = axis
-            .labels()
-            .filter_map(|value| {
-                let (shaped, own) = self.written_text(&props, (&sec.format, value))?;
-                let y = axis.along((plot.bottom, plot.top), value)?;
-                shaped.item(x, y + down, own.unwrap_or(color))
-            })
-            .collect();
-        let all = labels.len() == axis.labels().count();
-        (labels, all)
+        let mut items = Vec::new();
+        let mut drawn = 0_usize;
+        let mut total = 0_usize;
+        for value in axis.labels() {
+            total += 1;
+            if let Some((shaped, own)) = self.written_text(&props, (&sec.format, value))
+                && let Some(y) = axis.along((plot.bottom, plot.top), value)
+                && shaped
+                    .push_items(x, y + down, own.unwrap_or(color), &mut items)
+                    .is_some()
+            {
+                drawn += 1;
+            }
+        }
+        (items, drawn == total)
     }
 
     /// One label for each value of the axis' labels, in the chart's label format
@@ -139,25 +143,33 @@ impl Layout<'_> {
         axis: &ValueAxis,
         plot: Edges<Length>,
         lines: LabelLines,
-    ) -> Vec<Item> {
+    ) -> (Vec<Item>, bool) {
         let (Some(gap), Some(down), Some(format)) = (
             lines.label_gap(),
             lines.value_baseline(),
             chart.value_format.as_ref(),
         ) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let end = plot.left - gap;
         let color = self.label_color(chart.value_label_fill.as_ref());
         let props = chart_props(chart, chart.value_label_size);
-        axis.labels()
-            .filter_map(|value| {
-                let at = axis.along((plot.bottom, plot.top), value)?;
-                self.value_label(&props, (format, value), color, |room| {
-                    Some((end - room, at + down))
-                })
-            })
-            .collect()
+        let mut items = Vec::new();
+        let mut drawn = 0_usize;
+        let mut total = 0_usize;
+        for value in axis.labels() {
+            total += 1;
+            if let Some(at) = axis.along((plot.bottom, plot.top), value)
+                && let Some(label_items) =
+                    self.value_label(&props, (format, value), color, |room| {
+                        Some((end - room, at + down))
+                    })
+            {
+                items.extend(label_items);
+                drawn += 1;
+            }
+        }
+        (items, drawn == total)
     }
 
     /// Shapes one resolved data label, computes its automatic place through `auto_place`,
@@ -173,7 +185,13 @@ impl Layout<'_> {
     ) -> Option<()> {
         let label = self.shaped_label((labels, point), (frame.right - frame.left, key_fill))?;
         let placed = auto_place(label.width(), label.line_count, label.lines)?;
-        let place = apply_point_layout(placed, layout, frame, (labels.insets, label.lines))?;
+        let place = apply_point_layout(
+            placed,
+            layout,
+            frame,
+            (label.width(), label.line_count, label.turn),
+            (labels.insets, label.lines),
+        )?;
         label.push(items, place, &self.shaper.theme().shapes)
     }
 
@@ -194,6 +212,7 @@ impl Layout<'_> {
         Some(ShapedLabel {
             line_count: i64::try_from(shaped.len()).ok()?,
             key: LabelKey::shown(labels, key_fill, lines)?,
+            turn: labels.turn,
             shaped,
             lines,
             color,
@@ -248,10 +267,10 @@ impl Layout<'_> {
                     (layout, frame),
                     |max_width, line_count, lines| {
                         bar_data_label_place(
-                            (axis, direction, plot),
+                            (axis, direction, plot, frame),
                             (start, half),
                             (&spans, index, category, value),
-                            (labels.position, max_width, line_count),
+                            (labels.position, labels.turn, max_width, line_count),
                             (labels.insets, lines),
                         )
                     },
@@ -313,7 +332,7 @@ impl Layout<'_> {
                     |max_width, line_count, lines| {
                         line_data_label_place(
                             (x, y),
-                            (labels.position, clearance),
+                            (labels.position, labels.turn, clearance),
                             (max_width, line_count),
                             (labels.insets, lines),
                         )
@@ -343,9 +362,10 @@ impl Layout<'_> {
             return self.shape_rich_label_lines(props, (labels, point, rich), wrap);
         }
         if labels.parts.is_value_only() {
-            return Some(vec![Some(
-                self.written_text(props, (&labels.format, point.value))?,
-            )]);
+            return Some(vec![Some(self.written_text(
+                props,
+                (labels.format_for(point.category_index), point.value),
+            )?)]);
         }
         let (joined, own_color) = format_label_parts(labels, point)?;
         let mut shaped = Vec::new();
@@ -413,7 +433,7 @@ impl Layout<'_> {
             .map_or(Rgb::BLACK, |(rgb, alpha)| on_white(rgb, alpha))
     }
 
-    /// The glyph run of a label's `text` in the chart's font at the label size, drawn at the
+    /// The glyph run(s) of a label's `text` in the chart's font at the label size, drawn at the
     /// size on the device ([`Self::chart_text`]); `place` gives, from its width, where the first
     /// glyph starts and the baseline, or `None` when the label is not drawn.
     pub(super) fn chart_label(
@@ -422,10 +442,10 @@ impl Layout<'_> {
         text: &str,
         color: Rgb,
         place: impl FnOnce(Length) -> Option<(Length, Length)>,
-    ) -> Option<Item> {
+    ) -> Option<Vec<Item>> {
         let shaped = self.chart_text(&chart_props(chart, chart.label_size), text)?;
         let (x, baseline) = place(shaped.width())?;
-        shaped.item(x, baseline, color)
+        shaped.into_items(x, baseline, color)
     }
 
     /// The label of `value` in the label format `format` in the look `props`, placed by
@@ -437,18 +457,17 @@ impl Layout<'_> {
         (format, value): (&LabelFormat, Decimal),
         color: Rgb,
         place: impl FnOnce(Length) -> Option<(Length, Length)>,
-    ) -> Option<Item> {
+    ) -> Option<Vec<Item>> {
         let (shaped, own) = self.written_text(props, (format, value))?;
         let (x, baseline) = place(shaped.room())?;
-        shaped.item(x, baseline, own.unwrap_or(color))
+        shaped.into_items(x, baseline, own.unwrap_or(color))
     }
 
     /// The text of `value` in the label format `format` in the look `props`, as
     /// [`LabelFormat::write`] writes it: its text pieces in one chart text, each blank as wide
     /// as a space, whatever its character, before the text, between its pieces or after it
     /// (its trail), with the color that the format's section names, if any. `None` when the
-    /// format does not write the value, or when the text has no glyphs or needs more than one
-    /// face.
+    /// format does not write the value, or when the text has no glyphs.
     pub(super) fn written_text(
         &mut self,
         props: &RunProps,
@@ -466,7 +485,7 @@ impl Layout<'_> {
                     next.lead = blank;
                     blank = Length::ZERO;
                     text = Some(match text {
-                        Some(before) => before.joined(next)?,
+                        Some(before) => before.joined(next),
                         None => next,
                     });
                 }
@@ -477,35 +496,52 @@ impl Layout<'_> {
         Some((text, written.color))
     }
 
-    /// A chart text in the look `props`: its glyphs step by their advances in the font at the
-    /// size in the markup, not at the drawn size. A part of a ligature draws nothing and takes
-    /// no room: its character follows the character of the glyph before it in that glyph's
-    /// text. `None` when the text has no glyphs or needs more than one face.
+    /// A chart text in the look `props`: its glyphs step by their advances in their font face at
+    /// the size in the markup, not at the drawn size, grouped into contiguous runs by `(font,
+    /// size)`. A part of a ligature draws nothing and takes no room: its character follows the
+    /// character of the glyph before it in that glyph's text. `None` when the text has no glyphs.
     pub(super) fn chart_text(&mut self, props: &RunProps, text: &str) -> Option<ChartText> {
         let mut measured = Vec::new();
         self.shaper.measure(props, text, &mut measured);
-        let first = measured.first()?.face;
-        if measured.iter().any(|glyph| glyph.face != first) {
+        if measured.is_empty() {
             return None;
         }
-        let face = *self.shaper.faces().get(first)?;
-        let per_em = i64::from(face.metrics.units_per_em.max(1));
-        let (mut glyphs, mut advances) = (Vec::<(u32, String)>::new(), Vec::new());
+        let mut runs: Vec<ChartTextRun> = Vec::with_capacity(1);
         for glyph in &measured {
-            if let Some((_, text)) = glyphs.last_mut().filter(|_| glyph.part) {
-                text.push(glyph.ch);
+            let face = *self.shaper.faces().get(glyph.face)?;
+            let size = self.device.snap(face.size);
+            if glyph.part
+                && let Some(run) = runs
+                    .last_mut()
+                    .filter(|r| (r.font, r.size) == (face.font, size))
+                && let Some((_, chars)) = run.glyphs.last_mut()
+            {
+                chars.push(glyph.ch);
                 continue;
             }
+            let per_em = i64::from(face.metrics.units_per_em.max(1));
             let units = self.shaper.font_advance(face.font, glyph.id)?;
-            let advance = face.size.checked_mul(i64::from(units))?;
-            advances.push(advance.div_toward_zero(per_em));
-            glyphs.push((glyph.id, glyph.ch.to_string()));
+            let advance = face
+                .size
+                .checked_mul(i64::from(units))?
+                .div_toward_zero(per_em);
+            if runs
+                .last()
+                .is_none_or(|r| (r.font, r.size) != (face.font, size))
+            {
+                runs.push(ChartTextRun {
+                    font: face.font,
+                    size,
+                    glyphs: Vec::new(),
+                    advances: Vec::new(),
+                });
+            }
+            let run = runs.last_mut()?;
+            run.glyphs.push((glyph.id, glyph.ch.to_string()));
+            run.advances.push(advance);
         }
         Some(ChartText {
-            font: face.font,
-            size: self.device.snap(face.size),
-            glyphs,
-            advances,
+            runs,
             lead: Length::ZERO,
             trail: Length::ZERO,
         })
@@ -558,25 +594,35 @@ pub(super) fn resolve_point_label(
 }
 
 /// Applies a per-point manual layout (`Offset` or `Edge`) in chart-frame fractions to the
-/// automatic `(box_x, top_baseline)` text anchor.
+/// automatic text anchor `placed`.
 pub(super) fn apply_point_layout(
-    (box_x, top_baseline): (Length, Length),
+    placed: (Length, Length),
     layout: PointLabelLayout,
     frame: Edges<Length>,
+    (width, line_count, turn): (Length, i64, DataLabelTurn),
     (insets, lines): (Edges<Length>, LabelLines),
 ) -> Option<(Length, Length)> {
     let frame_w = frame.right - frame.left;
     let frame_h = frame.bottom - frame.top;
     match layout {
-        PointLabelLayout::Automatic => Some((box_x, top_baseline)),
+        PointLabelLayout::Automatic => Some(placed),
         PointLabelLayout::Offset { dx, dy } => Some((
-            box_x + share(frame_w, dx, ONE)?,
-            top_baseline + share(frame_h, dy, ONE)?,
+            placed.0 + share(frame_w, dx, ONE)?,
+            placed.1 + share(frame_h, dy, ONE)?,
         )),
-        PointLabelLayout::Edge { x, y } => Some((
-            frame.left + share(frame_w, x, ONE)? + insets.left,
-            frame.top + share(frame_h, y, ONE)? + insets.top + lines.single_top,
-        )),
+        PointLabelLayout::Edge { x, y } => {
+            let box_size = label_box_size((width, line_count), (insets, lines), turn)?;
+            let top_left = (
+                frame.left + share(frame_w, x, ONE)?,
+                frame.top + share(frame_h, y, ONE)?,
+            );
+            Some(turned_box_origin(
+                top_left,
+                box_size,
+                (width, insets, lines),
+                turn,
+            ))
+        }
     }
 }
 
@@ -625,7 +671,8 @@ fn format_label_parts(
         pieces.push(cat);
     }
     if parts_cfg.show_val {
-        let (val_text, color) = written_plain_text(&labels.format, point.value)?;
+        let (val_text, color) =
+            written_plain_text(labels.format_for(point.category_index), point.value)?;
         own_color = color;
         pieces.push(val_text);
     }
@@ -648,7 +695,8 @@ fn expand_rich_paragraph(
         match part {
             RichLabelPart::Text(literal) => text.push_str(literal),
             RichLabelPart::Value => {
-                let (val_text, color) = written_plain_text(&labels.format, point.value)?;
+                let (val_text, color) =
+                    written_plain_text(labels.format_for(point.category_index), point.value)?;
                 own_color = color;
                 text.push_str(&val_text);
             }
@@ -671,7 +719,7 @@ fn expand_rich_paragraph(
 pub(super) type LabelLine = Option<(ChartText, Option<Rgb>)>;
 
 /// A data label's text shaped into its lines, with the lines of its face, its color, its widest
-/// line and its legend key ([`Layout::shaped_label`]).
+/// line, its legend key, and its quarter-turn orientation ([`Layout::shaped_label`]).
 pub(super) struct ShapedLabel<'a> {
     /// Each line's text (or `None` for an empty paragraph line), with its own color where it has one.
     shaped: Vec<LabelLine>,
@@ -685,6 +733,8 @@ pub(super) struct ShapedLabel<'a> {
     pub(super) line_count: i64,
     /// The legend key left of the text.
     key: LabelKey<'a>,
+    /// Quarter-turn orientation of the label's text box.
+    pub(super) turn: DataLabelTurn,
 }
 
 impl ShapedLabel<'_> {
@@ -693,8 +743,7 @@ impl ShapedLabel<'_> {
         self.key.width() + self.max_width
     }
 
-    /// Appends the key and the lines of the label, painted against `theme`, whose line starts
-    /// at `place`'s first part and whose first baseline lies at its second.
+    /// Appends the key and the lines of the label, painted against `theme`, placed at `place`.
     pub(super) fn push(
         self,
         items: &mut Vec<Item>,
@@ -705,49 +754,189 @@ impl ShapedLabel<'_> {
             items,
             self.shaped,
             place,
-            (self.max_width, self.lines),
+            (self.max_width, self.lines, self.turn),
             (self.color, self.key, theme),
         )
     }
 }
 
-/// Emits the label's legend key `key` at the line's start `box_x`, painted against `theme`
-/// ([`LabelKey::push`]), and one glyph run per non-empty line in `shaped`, horizontally centered
-/// inside `max_width` from the key's width right of `box_x`, stepping downward by the single line
-/// of `lines` from `top_baseline`.
+/// Emits the label's legend key `key` and one glyph run per non-empty line in `shaped`: for
+/// upright labels (`DataLabelTurn::None`), horizontally centered inside `max_width` from the
+/// key's width right of `place.0` and stepping downward by `lines.single_line` from `place.1`;
+/// for quarter-turned labels (`Upward` / `Downward`), rotated 90 degrees counterclockwise or
+/// clockwise by [`push_turned_label_lines`].
 fn push_label_lines(
     items: &mut Vec<Item>,
     shaped: Vec<LabelLine>,
-    (box_x, top_baseline): (Length, Length),
-    (max_width, lines): (Length, LabelLines),
+    place: (Length, Length),
+    (max_width, lines, turn): (Length, LabelLines, DataLabelTurn),
     (color, key, theme): (Rgb, LabelKey<'_>, &ShapeTheme),
 ) -> Option<()> {
-    key.push(items, (box_x, top_baseline), (lines, theme))?;
-    let text_x = box_x + key.width();
+    if turn != DataLabelTurn::None {
+        return push_turned_label_lines(
+            items,
+            shaped,
+            place,
+            (max_width, lines, turn),
+            (color, key),
+        );
+    }
+    key.push(items, place, (lines, theme))?;
+    let text_x = place.0 + key.width();
     for (line_idx, slot) in (0_i64..).zip(shaped) {
         let Some((text, own)) = slot else {
             continue;
         };
         let x = text_x + (max_width - text.width()).div_toward_zero(2);
-        let baseline = top_baseline + lines.single_line.checked_mul(line_idx)?;
-        items.push(text.item(x, baseline, own.unwrap_or(color))?);
+        let baseline = place.1 + lines.single_line.checked_mul(line_idx)?;
+        text.push_items(x, baseline, own.unwrap_or(color), items)?;
     }
     Some(())
+}
+
+/// Emits one rotated glyph run per non-empty line of a `-90°` (`Upward`) or `+90°` (`Downward`)
+/// data label anchored at `place = (first_baseline_x, start_y)`. Returns `None` if a rotated label
+/// also requests a legend key.
+fn push_turned_label_lines(
+    items: &mut Vec<Item>,
+    shaped: Vec<LabelLine>,
+    (first_x, start_y): (Length, Length),
+    (max_width, lines, turn): (Length, LabelLines, DataLabelTurn),
+    (color, key): (Rgb, LabelKey<'_>),
+) -> Option<()> {
+    if !matches!(key.fill, KeyFill::None) {
+        return None;
+    }
+    let (glyph_turn, along_sign, across_sign) = match turn {
+        DataLabelTurn::Upward => (categories::UPWARD, -1_i64, 1_i64),
+        DataLabelTurn::Downward => (categories::DOWNWARD, 1_i64, -1_i64),
+        DataLabelTurn::None => return None,
+    };
+    for (line_idx, slot) in (0_i64..).zip(shaped) {
+        let Some((text, own)) = slot else {
+            continue;
+        };
+        let x = first_x
+            + lines
+                .single_line
+                .checked_mul(line_idx.checked_mul(across_sign)?)?;
+        let center_shift = (max_width - text.width())
+            .div_toward_zero(2)
+            .checked_mul(along_sign)?;
+        let y = start_y + center_shift;
+        text.push_turned_items(
+            (x, y),
+            (glyph_turn, own.unwrap_or(color)),
+            |reached| Some((Length::ZERO, reached.checked_mul(along_sign)?)),
+            items,
+        )?;
+    }
+    Some(())
+}
+
+/// Screen-space `(box_w, box_h)` of a data label's text box around text of width `width` and
+/// `line_count` lines with insets `insets`: unrotated `(along, across)` for upright text, swapped
+/// `(across, along)` for quarter-turned (`Upward` / `Downward`) text.
+pub(super) fn label_box_size(
+    (width, line_count): (Length, i64),
+    (insets, lines): (Edges<Length>, LabelLines),
+    turn: DataLabelTurn,
+) -> Option<(Length, Length)> {
+    let along = insets.left + width + insets.right;
+    let across = insets.top + lines.single_line.checked_mul(line_count)? + insets.bottom;
+    Some(match turn {
+        DataLabelTurn::None => (along, across),
+        DataLabelTurn::Upward | DataLabelTurn::Downward => (across, along),
+    })
+}
+
+/// First-line text origin inside a screen-space text box whose top-left corner is `(box_left,
+/// box_top)` and whose size is `(box_w, box_h)`:
+/// - `None`: `(box_left + insets.left, box_top + insets.top + lines.single_top)`
+/// - `Upward` (`-90°`): local `+y` points right and text starts at the bottom inset (`insets.left`),
+///   giving `(box_left + insets.top + lines.single_top, box_top + insets.right + width)`.
+/// - `Downward` (`+90°`): local `+y` points left and text starts at the top inset (`insets.left`),
+///   giving `(box_left + box_w - insets.top - lines.single_top, box_top + insets.left)`.
+pub(super) fn turned_box_origin(
+    (box_left, box_top): (Length, Length),
+    (box_w, _box_h): (Length, Length),
+    (width, insets, lines): (Length, Edges<Length>, LabelLines),
+    turn: DataLabelTurn,
+) -> (Length, Length) {
+    match turn {
+        DataLabelTurn::None => (
+            box_left + insets.left,
+            box_top + insets.top + lines.single_top,
+        ),
+        DataLabelTurn::Upward => (
+            box_left + insets.top + lines.single_top,
+            box_top + insets.right + width,
+        ),
+        DataLabelTurn::Downward => (
+            box_left + box_w - insets.top - lines.single_top,
+            box_top + insets.left,
+        ),
+    }
+}
+
+/// Recovers the screen-space top-left `(box_left, box_top)` of a text box of `(box_w, box_h)` from
+/// its first-line text origin `origin` (inverse of [`turned_box_origin`]).
+pub(super) fn turned_box_top_left(
+    (origin_x, origin_y): (Length, Length),
+    (box_w, _box_h): (Length, Length),
+    (width, insets, lines): (Length, Edges<Length>, LabelLines),
+    turn: DataLabelTurn,
+) -> (Length, Length) {
+    match turn {
+        DataLabelTurn::None => (
+            origin_x - insets.left,
+            origin_y - insets.top - lines.single_top,
+        ),
+        DataLabelTurn::Upward => (
+            origin_x - insets.top - lines.single_top,
+            origin_y - insets.right - width,
+        ),
+        DataLabelTurn::Downward => (
+            origin_x - box_w + insets.top + lines.single_top,
+            origin_y - insets.left,
+        ),
+    }
+}
+
+/// Places a data label centered on `(x, y)` inside its `insets` text box.
+pub(super) fn centered_label_place(
+    (x, y): (Length, Length),
+    (width, line_count, turn): (Length, i64, DataLabelTurn),
+    (insets, lines): (Edges<Length>, LabelLines),
+) -> Option<(Length, Length)> {
+    let (box_w, box_h) = label_box_size((width, line_count), (insets, lines), turn)?;
+    let top_left = (x - box_w.div_toward_zero(2), y - box_h.div_toward_zero(2));
+    Some(turned_box_origin(
+        top_left,
+        (box_w, box_h),
+        (width, insets, lines),
+        turn,
+    ))
 }
 
 /// Places one line point's data label relative to `(x, y)` at `position` (`Default` = `Right`).
 fn line_data_label_place(
     (x, y): (Length, Length),
-    (position, clearance): (DataLabelPosition, Length),
+    (position, turn, clearance): (DataLabelPosition, DataLabelTurn, Length),
     (width, line_count): (Length, i64),
     (insets, lines): (Edges<Length>, LabelLines),
 ) -> Option<(Length, Length)> {
-    let text_height = lines.single_line.checked_mul(line_count)?;
+    if turn != DataLabelTurn::None {
+        return turned_line_data_label_place(
+            (x, y),
+            (position, turn, clearance),
+            (width, line_count),
+            (insets, lines),
+        );
+    }
+    let (center_x, center_y) =
+        centered_label_place((x, y), (width, line_count, turn), (insets, lines))?;
     let extra_height = lines.single_line.checked_mul(line_count - 1)?;
-    let x_room = insets.left + width + insets.right;
-    let y_room = insets.top + text_height + insets.bottom;
-    let center_x = x - x_room.div_toward_zero(2) + insets.left;
-    let center_y = y - y_room.div_toward_zero(2) + insets.top + lines.single_top;
     let place = match position {
         DataLabelPosition::Center => (center_x, center_y),
         DataLabelPosition::Right | DataLabelPosition::Default => {
@@ -764,13 +953,39 @@ fn line_data_label_place(
     Some(place)
 }
 
+/// Places a quarter-turned line data label relative to `(x, y)` using its swapped screen-space box.
+fn turned_line_data_label_place(
+    (x, y): (Length, Length),
+    (position, turn, clearance): (DataLabelPosition, DataLabelTurn, Length),
+    (width, line_count): (Length, i64),
+    (insets, lines): (Edges<Length>, LabelLines),
+) -> Option<(Length, Length)> {
+    let (box_w, box_h) = label_box_size((width, line_count), (insets, lines), turn)?;
+    let top_left = match position {
+        DataLabelPosition::Center => (x - box_w.div_toward_zero(2), y - box_h.div_toward_zero(2)),
+        DataLabelPosition::Right | DataLabelPosition::Default => {
+            (x + clearance, y - box_h.div_toward_zero(2))
+        }
+        DataLabelPosition::Left => (x - clearance - box_w, y - box_h.div_toward_zero(2)),
+        DataLabelPosition::Top => (x - box_w.div_toward_zero(2), y - clearance - box_h),
+        DataLabelPosition::Bottom => (x - box_w.div_toward_zero(2), y + clearance),
+        _ => return None,
+    };
+    Some(turned_box_origin(
+        top_left,
+        (box_w, box_h),
+        (width, insets, lines),
+        turn,
+    ))
+}
+
 /// Places one bar's data label at `position` (`Default` resolves to `OutsideEnd` for clustered
 /// bars and `Center` for stacked/100%-stacked bars).
 fn bar_data_label_place(
-    (axis, direction, plot): (&ValueAxis, BarDirection, Edges<Length>),
+    (axis, direction, plot, frame): (&ValueAxis, BarDirection, Edges<Length>, Edges<Length>),
     bar_run: (Length, Length),
     (spans, series, category, value): (&BarSpans, i64, i64, Decimal),
-    (position, width, line_count): (DataLabelPosition, Length, i64),
+    (position, turn, width, line_count): (DataLabelPosition, DataLabelTurn, Length, i64),
     box_look: (Edges<Length>, LabelLines),
 ) -> Option<(Length, Length)> {
     let (from, to, resolved) = match spans {
@@ -804,27 +1019,33 @@ fn bar_data_label_place(
         DataLabelPosition::OutsideEnd => data_label_place(
             direction,
             bar_run,
-            (to_px, beyond),
-            (width, line_count),
+            (to_px, beyond, frame),
+            (width, line_count, turn),
             box_look,
         )?,
         DataLabelPosition::InsideEnd => data_label_place(
             direction,
             bar_run,
-            (to_px, !beyond),
-            (width, line_count),
+            (to_px, !beyond, frame),
+            (width, line_count, turn),
             box_look,
         )?,
         DataLabelPosition::InsideBase => data_label_place(
             direction,
             bar_run,
-            (from_px, beyond),
-            (width, line_count),
+            (from_px, beyond, frame),
+            (width, line_count, turn),
             box_look,
         )?,
         DataLabelPosition::Center => {
             let value_mid = from_px + (to_px - from_px).div_toward_zero(2);
-            centered_data_label_place(direction, bar_run, value_mid, (width, line_count), box_look)?
+            centered_data_label_place(
+                direction,
+                bar_run,
+                value_mid,
+                (width, line_count, turn),
+                box_look,
+            )?
         }
         _ => return None,
     };
@@ -838,19 +1059,14 @@ pub(super) fn centered_data_label_place(
     direction: BarDirection,
     (start, half): (Length, Length),
     value_mid: Length,
-    (width, line_count): (Length, i64),
-    (insets, lines): (Edges<Length>, LabelLines),
+    (width, line_count, turn): (Length, i64, DataLabelTurn),
+    box_look: (Edges<Length>, LabelLines),
 ) -> Option<(Length, Length)> {
-    let (mid_x, mid_y) = match direction {
+    let mid = match direction {
         BarDirection::Up => (start + half, value_mid),
         BarDirection::Right => (value_mid, start - half),
     };
-    let x_room = insets.left + width + insets.right;
-    let y_room = insets.top + lines.single_line.checked_mul(line_count)? + insets.bottom;
-    Some((
-        mid_x - x_room.div_toward_zero(2) + insets.left,
-        mid_y - y_room.div_toward_zero(2) + insets.top + lines.single_top,
-    ))
+    centered_label_place(mid, (width, line_count, turn), box_look)
 }
 
 /// Where the text of a bar's data label starts and where its baseline lies, for a bar that
@@ -859,23 +1075,31 @@ pub(super) fn centered_data_label_place(
 /// `beyond`: for a text `width` wide in a text box with the insets `insets` and of a face with
 /// the lines `lines`.
 ///
-/// For bars that run up, the box is centered on the bar. Above a bar at or above the axis'
-/// crossing, the baseline lies [`CHART_DATA_LABEL_GAP`], the box's top inset and the face's win
-/// descent above the bar's end; below a bar under it, the gap, the box's top inset and the
-/// ascent of the face's single line below the bar's end. The bottom inset does not move a
+/// For upright bars that run up, the box is centered on the bar. Above a bar at or above the
+/// axis' crossing, the baseline lies [`CHART_DATA_LABEL_GAP`], the box's top inset and the face's
+/// win descent above the bar's end; below a bar under it, the gap, the box's top inset and the
+/// ascent of the face's single line below the bar's end. The bottom inset does not move an upright
 /// label.
 ///
-/// For bars that run right, right of a bar at or right of the axis' crossing, the text starts
-/// the gap and the box's left inset beyond the bar's end; left of a bar below it, the text ends
-/// the gap and the box's right inset before the bar's end. Up and down, the box of the insets
-/// and the face's single line is centered on the bar.
+/// For quarter-turned (`Upward` / `Downward`) bars, the box swaps its screen width and height so
+/// the text box stands [`CHART_DATA_LABEL_GAP`] outside the bar end, centered across the bar and
+/// clamped inside `frame`.
 pub(super) fn data_label_place(
     direction: BarDirection,
     (start, half): (Length, Length),
-    (end, beyond): (Length, bool),
-    (width, line_count): (Length, i64),
+    (end, beyond, frame): (Length, bool, Edges<Length>),
+    (width, line_count, turn): (Length, i64, DataLabelTurn),
     (insets, lines): (Edges<Length>, LabelLines),
 ) -> Option<(Length, Length)> {
+    if turn != DataLabelTurn::None {
+        return turned_bar_data_label_place(
+            direction,
+            (start, half),
+            (end, beyond, frame),
+            (width, line_count, turn),
+            (insets, lines),
+        );
+    }
     let place = match direction {
         BarDirection::Up => {
             let room = insets.left + width + insets.right;
@@ -903,6 +1127,48 @@ pub(super) fn data_label_place(
         }
     };
     Some(place)
+}
+
+/// Places a quarter-turned (`Upward` / `Downward`) bar data label at [`CHART_DATA_LABEL_GAP`]
+/// beyond `end`, centered across the bar and clamped within `frame`.
+fn turned_bar_data_label_place(
+    direction: BarDirection,
+    (start, half): (Length, Length),
+    (end, beyond, frame): (Length, bool, Edges<Length>),
+    (width, line_count, turn): (Length, i64, DataLabelTurn),
+    (insets, lines): (Edges<Length>, LabelLines),
+) -> Option<(Length, Length)> {
+    let (box_w, box_h) = label_box_size((width, line_count), (insets, lines), turn)?;
+    let (raw_left, raw_top) = match direction {
+        BarDirection::Up => {
+            let box_left = start + half - box_w.div_toward_zero(2);
+            let box_top = if beyond {
+                end - CHART_DATA_LABEL_GAP - box_h
+            } else {
+                end + CHART_DATA_LABEL_GAP
+            };
+            (box_left, box_top)
+        }
+        BarDirection::Right => {
+            let box_left = if beyond {
+                end + CHART_DATA_LABEL_GAP
+            } else {
+                end - CHART_DATA_LABEL_GAP - box_w
+            };
+            let box_top = (start - half) - box_h.div_toward_zero(2);
+            (box_left, box_top)
+        }
+    };
+    let top_left = (
+        raw_left.clamp(frame.left, (frame.right - box_w).max(frame.left)),
+        raw_top.clamp(frame.top, (frame.bottom - box_h).max(frame.top)),
+    );
+    Some(turned_box_origin(
+        top_left,
+        (box_w, box_h),
+        (width, insets, lines),
+        turn,
+    ))
 }
 
 /// The legend key that a data label shows left of its text (`c:showLegendKey`): a square of the
@@ -983,11 +1249,11 @@ impl<'a> LabelKey<'a> {
     }
 }
 
-/// A chart text shaped in one face ([`Layout::chart_text`]).
-pub(super) struct ChartText {
+/// One contiguous glyph run inside a [`ChartText`] shaped in a single font face.
+pub(super) struct ChartTextRun {
     /// The face's font.
     pub(super) font: FontId,
-    /// The size that the text is drawn at, on the device.
+    /// The size that the run is drawn at, on the device.
     pub(super) size: Length,
     /// Each glyph and the characters it draws: its own, and those of the parts of a ligature
     /// after it.
@@ -995,18 +1261,29 @@ pub(super) struct ChartText {
     /// Each glyph's advance at the size in the markup, with the blanks of a label format after
     /// it.
     pub(super) advances: Vec<Length>,
+}
+
+/// A chart text shaped in one or more font faces ([`Layout::chart_text`]).
+pub(super) struct ChartText {
+    /// Contiguous face runs in visual order (one run for single-face text).
+    pub(super) runs: Vec<ChartTextRun>,
     /// The blank before the first glyph: the blanks of a label format before its text.
     pub(super) lead: Length,
     /// The blank after the last glyph: the blanks of a label format after its text, which a
     /// value label's room counts and a data label's width does not.
-    trail: Length,
+    pub(super) trail: Length,
 }
 
 impl ChartText {
     /// The blank before the first glyph and the sum of the advances: the width by which a
     /// data label is placed, without its trail.
     pub(super) fn width(&self) -> Length {
-        self.lead + self.advances.iter().copied().sum()
+        self.lead
+            + self
+                .runs
+                .iter()
+                .flat_map(|run| run.advances.iter().copied())
+                .sum()
     }
 
     /// The width and the blank after the last glyph: the room by which a value label of an axis
@@ -1015,71 +1292,101 @@ impl ChartText {
         self.width() + self.trail
     }
 
-    /// The text without its glyphs and blanks, in its face and size: no width and nothing to
-    /// draw.
+    /// The text without its glyphs and blanks: no width and nothing to draw.
     pub(super) fn without_glyphs(mut self) -> Self {
-        self.glyphs.clear();
-        self.advances.clear();
+        self.runs.clear();
         self.lead = Length::ZERO;
         self.trail = Length::ZERO;
         self
     }
 
     /// Whether the text has no glyphs.
-    pub(super) const fn is_empty(&self) -> bool {
-        self.glyphs.is_empty()
+    pub(super) fn is_empty(&self) -> bool {
+        self.runs.iter().all(|run| run.glyphs.is_empty())
+    }
+
+    /// Concatenated plain characters across all runs (used by unit tests).
+    #[cfg(test)]
+    pub(super) fn plain_text(&self) -> String {
+        self.runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|(_, s)| s.as_str()))
+            .collect()
     }
 
     /// The text with a blank `width` wide after its last glyph.
     fn with_blank_after(mut self, width: Length) -> Self {
-        match self.advances.last_mut() {
+        match self.runs.last_mut().and_then(|run| run.advances.last_mut()) {
             Some(last) => *last += width,
             None => self.lead += width,
         }
         self
     }
 
-    /// The text followed by `next`, with `next`'s blank before it, or `None` when `next` is
-    /// in another face.
-    fn joined(self, next: Self) -> Option<Self> {
-        if (self.font, self.size) != (next.font, next.size) {
-            return None;
-        }
+    /// The text followed by `next`, with `next`'s blank before it, merging adjacent runs that
+    /// share the same font and size.
+    fn joined(self, next: Self) -> Self {
         let mut joined = self.with_blank_after(next.lead);
-        joined.glyphs.extend(next.glyphs);
-        joined.advances.extend(next.advances);
-        Some(joined)
+        for run in next.runs {
+            if let Some(last) = joined
+                .runs
+                .last_mut()
+                .filter(|r| (r.font, r.size) == (run.font, run.size))
+            {
+                last.glyphs.extend(run.glyphs);
+                last.advances.extend(run.advances);
+            } else {
+                joined.runs.push(run);
+            }
+        }
+        joined
     }
 
-    /// The glyph run of the text with its blank before it at `x`, on the baseline `baseline`,
-    /// in `color`.
-    pub(super) fn item(self, mut x: Length, baseline: Length, color: Rgb) -> Option<Item> {
+    /// Appends one [`Item::Glyphs`] per contiguous face run of the text starting at `x` (plus
+    /// `self.lead`) on `baseline` in `color`.
+    pub(super) fn push_items(
+        self,
+        mut x: Length,
+        baseline: Length,
+        color: Rgb,
+        items: &mut Vec<Item>,
+    ) -> Option<()> {
         x += self.lead;
-        let mut shown = String::new();
-        let mut glyphs = Vec::with_capacity(self.glyphs.len());
-        for ((id, text), advance) in self.glyphs.into_iter().zip(self.advances) {
-            let text_start = u32::try_from(shown.len()).ok()?;
-            shown.push_str(&text);
-            glyphs.push(Glyph {
-                id,
-                x,
-                y: baseline,
-                text_start,
-                text_end: u32::try_from(shown.len()).ok()?,
-            });
-            x += advance;
+        for run in self.runs {
+            let mut shown = String::new();
+            let mut glyphs = Vec::with_capacity(run.glyphs.len());
+            for ((id, text), advance) in run.glyphs.into_iter().zip(run.advances) {
+                let text_start = u32::try_from(shown.len()).ok()?;
+                shown.push_str(&text);
+                glyphs.push(Glyph {
+                    id,
+                    x,
+                    y: baseline,
+                    text_start,
+                    text_end: u32::try_from(shown.len()).ok()?,
+                });
+                x += advance;
+            }
+            items.push(Item::Glyphs(GlyphRun {
+                font: run.font,
+                size: run.size,
+                color,
+                text: shown,
+                glyphs,
+                outline: None,
+                filled: true,
+                effect: false,
+                turn: None,
+            }));
         }
-        Some(Item::Glyphs(GlyphRun {
-            font: self.font,
-            size: self.size,
-            color,
-            text: shown,
-            glyphs,
-            outline: None,
-            filled: true,
-            effect: false,
-            turn: None,
-        }))
+        Some(())
+    }
+
+    /// Returns the glyph run item(s) of the text at `x`, on `baseline`, in `color`.
+    pub(super) fn into_items(self, x: Length, baseline: Length, color: Rgb) -> Option<Vec<Item>> {
+        let mut items = Vec::with_capacity(self.runs.len());
+        self.push_items(x, baseline, color, &mut items)?;
+        Some(items)
     }
 }
 

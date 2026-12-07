@@ -43,11 +43,11 @@ impl fmt::Display for ImageError {
                 "the image file is larger than {limit} bytes: save it smaller"
             ),
             Self::Format(ImageFormat::Unknown) => f.write_str(
-                "the image file is of no known format by its first bytes, and inline takes only PNG and JPEG files: convert it to PNG",
+                "the image file is of no known format by its first bytes, and inline takes only PNG, JPEG, and SVG files: convert it to PNG",
             ),
             Self::Format(format) => write!(
                 f,
-                "the image file is a {format} file by its first bytes, and inline takes only PNG and JPEG files: convert it to PNG"
+                "the image file is a {format} file by its first bytes, and inline takes only PNG, JPEG, and SVG files: convert it to PNG"
             ),
             Self::Header => {
                 f.write_str("the image file's header does not read: save the image again")
@@ -75,6 +75,9 @@ pub fn image_file(data: Vec<u8>, limits: &EditLimits) -> Result<ImageFile, Image
         });
     }
     let format = ImageFormat::detect(&data);
+    if format == ImageFormat::Svg {
+        return svg_image_file(data);
+    }
     let header = match format {
         ImageFormat::Png => png_header(&data),
         ImageFormat::Jpeg => jpeg_header(&data),
@@ -83,6 +86,72 @@ pub fn image_file(data: Vec<u8>, limits: &EditLimits) -> Result<ImageFile, Image
     .ok_or(ImageError::Header)?;
     let size = own_size(&header).ok_or(ImageError::Size)?;
     ImageFile::new(format, data, size).ok_or(ImageError::Size)
+}
+
+/// Validates an SVG file, measures its natural viewport size at 96 DPI, and renders a bounded
+/// PNG fallback so Word's dual-blip (`a:blip` PNG + `asvg:svgBlip` SVG) opens cleanly everywhere.
+fn svg_image_file(data: Vec<u8>) -> Result<ImageFile, ImageError> {
+    const FALLBACK_DPI: u32 = 192;
+    const MAX_FALLBACK_SIDE: u32 = 2048;
+
+    let info = f_office_svg::inspect(&data).map_err(|_| ImageError::Header)?;
+    let (w_px, h_px) = info.pixels_rounded();
+    let header = ImageHeader {
+        pixels: (
+            usize::try_from(w_px).ok().ok_or(ImageError::Size)?,
+            usize::try_from(h_px).ok().ok_or(ImageError::Size)?,
+        ),
+        density: None,
+    };
+    let size = own_size(&header).ok_or(ImageError::Size)?;
+    let frame = f_office_svg::Frame {
+        x: Length::ZERO,
+        y: Length::ZERO,
+        width: size.0,
+        height: size.1,
+    };
+    let drawings = f_office_svg::play(&data, frame, &f_office_svg::PlayOptions::new())
+        .map_err(|_| ImageError::Header)?;
+    let items = flatten_svg_items(drawings);
+    let page =
+        f_office_paint::Page::new(size.0, size.1, f_office_paint::Orientation::Portrait, items);
+    let max_side_px = w_px.max(h_px).max(1);
+    let dpi = if max_side_px.saturating_mul(FALLBACK_DPI / PIXELS_PER_INCH) > MAX_FALLBACK_SIDE {
+        (MAX_FALLBACK_SIDE.saturating_mul(PIXELS_PER_INCH) / max_side_px).max(1)
+    } else {
+        FALLBACK_DPI
+    };
+    let fonts = f_office_fonts::FontDb::new();
+    let rendered =
+        f_office_raster::render_page(&page, &fonts, dpi).map_err(|_| ImageError::Size)?;
+    let pixmap = rendered.value;
+    let img = image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.data().to_vec())
+        .ok_or(ImageError::Size)?;
+    let mut png_bytes = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png_bytes, image::ImageFormat::Png)
+        .map_err(|_| ImageError::Size)?;
+    ImageFile::new_svg(data, png_bytes.into_inner(), size).ok_or(ImageError::Size)
+}
+
+fn flatten_svg_items(drawings: Vec<f_office_svg::Drawing>) -> Vec<f_office_paint::Item> {
+    let mut out = Vec::with_capacity(drawings.len());
+    for drawing in drawings {
+        match drawing {
+            f_office_svg::Drawing::Item(item) => out.push(item),
+            f_office_svg::Drawing::Clipped(clipped) => {
+                let items = flatten_svg_items(clipped.drawings);
+                if !items.is_empty() {
+                    out.push(f_office_paint::Item::Group(f_office_paint::Group {
+                        items,
+                        clip: Some(clipped.clip),
+                        places: f_office_paint::GroupPlaces::Own,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The width and the height of the image of `header` at its resolution.
@@ -182,6 +251,27 @@ mod tests {
         assert_eq!(
             image_file(png(1, 1, None), &limits),
             Err(ImageError::TooLarge { limit: 10 })
+        );
+    }
+
+    #[test]
+    fn svg_file_builds_dual_svg_and_png_fallback_at_96_dpi() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 96" width="192" height="96">
+            <rect x="0" y="0" width="192" height="96" fill="#1A73E8"/>
+            <circle cx="96" cy="48" r="32" fill="#188038"/>
+        </svg>"##;
+        let image = image_file(svg.to_vec(), &EditLimits::default()).unwrap();
+        assert_eq!(image.format(), ImageFormat::Svg);
+        assert_eq!(image.svg_data(), Some(svg.as_slice()));
+        assert_eq!(image.size(), (inches(2_000), inches(1_000)));
+        assert_eq!(ImageFormat::detect(image.data()), ImageFormat::Png);
+
+        assert_eq!(
+            image_file(
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect".to_vec(),
+                &EditLimits::default()
+            ),
+            Err(ImageError::Header)
         );
     }
 }

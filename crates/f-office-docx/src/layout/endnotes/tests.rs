@@ -321,15 +321,7 @@ fn multiple_spaced_note_ref_gap(mode: Option<u32>, first_runs: &str, footnote: b
         builder = builder.word_part("t1", "settings", "settings.xml", "settings", &settings);
     }
     let bytes = builder.zip().unwrap();
-    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
-    let list = crate::layout_with_fonts(
-        &package,
-        (&Fake, &crate::ArtPictures::new()),
-        &crate::Options::base(),
-    )
-    .unwrap()
-    .value
-    .list;
+    let list = layout_bytes(&bytes);
     find_all(&list, 'z')[0].2
 }
 
@@ -400,21 +392,7 @@ fn multi_column_endnotes(
     let settings = format!(
         r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>"#
     );
-    let bytes = docx(&body)
-        .plain_styles()
-        .word_part("t0", "endnotes", "endnotes.xml", "endnotes", &notes)
-        .word_part("t1", "settings", "settings.xml", "settings", &settings)
-        .zip()
-        .unwrap();
-    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
-    let list = crate::layout_with_fonts(
-        &package,
-        (&Fake, &crate::ArtPictures::new()),
-        &crate::Options::base(),
-    )
-    .unwrap()
-    .value
-    .list;
+    let list = layout_endnote_doc(&body, &notes, &settings);
     markers
         .iter()
         .map(|&ch| {
@@ -453,4 +431,186 @@ fn three_column_two_line_endnote_stays_in_first_column() {
     let pts = multi_column_endnotes(15, 3, &[&long], &['a', 'x', 'y']);
     assert_eq!((pts[1].0, pts[2].0), (pts[0].0, pts[0].0));
     assert!(pts[2].1 > pts[1].1);
+}
+
+fn layout_bytes(bytes: &[u8]) -> f_office_paint::DisplayList {
+    let package = f_office_opc::Package::open(bytes, &f_office_opc::Limits::default()).unwrap();
+    crate::layout_with_fonts(
+        &package,
+        (&Fake, &crate::ArtPictures::new()),
+        &crate::Options::base(),
+    )
+    .unwrap()
+    .value
+    .list
+}
+
+/// Lays out a document with `body`, `endnotes`, and `settings` and returns the display list.
+fn layout_endnote_doc(body: &str, endnotes: &str, settings: &str) -> f_office_paint::DisplayList {
+    let bytes = docx(body)
+        .plain_styles()
+        .word_part("t0", "endnotes", "endnotes.xml", "endnotes", endnotes)
+        .word_part("t1", "settings", "settings.xml", "settings", settings)
+        .zip()
+        .unwrap();
+    layout_bytes(&bytes)
+}
+
+#[test]
+fn places_endnotes_at_section_end_and_honors_no_endnote_deferral() {
+    let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+    let notes = concat!(
+        r#"<w:endnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:endnote>"#,
+        r#"<w:endnote w:id="1"><w:p><w:r><w:t>p</w:t></w:r></w:p></w:endnote>"#,
+        r#"<w:endnote w:id="2"><w:p><w:r><w:t>q</w:t></w:r></w:p></w:endnote>"#,
+    );
+    let sect_end = r#"<w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr>"#;
+    let s1 = |extra: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:sectPr>{extra}{page}</w:sectPr></w:pPr><w:r><w:t>a</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p>"#
+        )
+    };
+    let tail = |extra: &str, text: &str, en: &str| {
+        format!(
+            r#"<w:p><w:r><w:t>{text}</w:t></w:r>{en}</w:p><w:sectPr>{extra}<w:type w:val="nextPage"/>{page}</w:sectPr>"#
+        )
+    };
+    let ref2 = r#"<w:r><w:endnoteReference w:id="2"/></w:r>"#;
+
+    // Basic sectEnd: S1 note `p` stays on page 0; S2 note `q` stays on page 1.
+    let list = layout_endnote_doc(
+        &format!("{}{}", s1(""), tail("", "b", ref2)),
+        notes,
+        sect_end,
+    );
+    assert_eq!(
+        (
+            list.pages().len(),
+            find_all(&list, 'p')[0].0,
+            find_all(&list, 'q')[0].0
+        ),
+        (2, 0, 1)
+    );
+
+    // `<w:noEndnote/>` on S1 defers `p` to S2; S3 without notes stays empty of notes.
+    let mid = format!(
+        r#"<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/>{page}</w:sectPr></w:pPr><w:r><w:t>b</w:t></w:r>{ref2}</w:p>"#
+    );
+    let list = layout_endnote_doc(
+        &format!("{}{mid}{}", s1("<w:noEndnote/>"), tail("", "c", "")),
+        notes,
+        sect_end,
+    );
+    assert_eq!(
+        (
+            list.pages().len(),
+            find_all(&list, 'p')[0].0,
+            find_all(&list, 'q')[0].0
+        ),
+        (3, 1, 1)
+    );
+
+    // Final section still flushes deferred endnotes even when it also sets `<w:noEndnote/>`.
+    let list = layout_endnote_doc(
+        &format!(
+            "{}{}",
+            s1("<w:noEndnote/>"),
+            tail("<w:noEndnote/>", "b", "")
+        ),
+        notes,
+        sect_end,
+    );
+    assert_eq!((list.pages().len(), find_all(&list, 'p')[0].0), (2, 1));
+
+    // `settings.xml` governs `sectEnd` vs `docEnd`; section-level `endnotePr/pos` does not override.
+    let list = layout_endnote_doc(
+        &format!("{}{}", s1(sect_end), tail("", "b", ref2)),
+        notes,
+        "",
+    );
+    assert_eq!(
+        (find_all(&list, 'p')[0].0, find_all(&list, 'q')[0].0),
+        (1, 1)
+    );
+}
+
+const SECT_END_PAGE: &str = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+const SECT_END_NOTE_WITH_AFTER: &str = concat!(
+    r#"<w:endnote w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:separator/></w:r></w:p></w:endnote>"#,
+    r#"<w:endnote w:id="1"><w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact" w:after="240"/></w:pPr><w:r><w:t>p</w:t></w:r></w:p></w:endnote>"#,
+);
+const SECT_END_SETTINGS_15: &str = concat!(
+    r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>"#,
+    r#"<w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr>"#,
+);
+
+#[test]
+fn skips_empty_section_end_paragraph_and_preserves_body_spacing_across_section_endnotes() {
+    let page = SECT_END_PAGE;
+    let notes = SECT_END_NOTE_WITH_AFTER;
+    let sect_end = SECT_END_SETTINGS_15;
+
+    // Empty section-end paragraph adds 0 height above separator while its `after="240"` still
+    // collapses S2's `before="240"` on page 2.
+    let body = format!(
+        concat!(
+            r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact" w:after="0"/></w:pPr><w:r><w:t>a</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:spacing w:line="320" w:lineRule="atLeast" w:after="240"/><w:sectPr>{page}</w:sectPr></w:pPr></w:p>"#,
+            r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact" w:before="240"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:type w:val="nextPage"/>{page}</w:sectPr>"#,
+        ),
+        page = page
+    );
+    let list = layout_endnote_doc(&body, notes, sect_end);
+    assert_eq!(list.pages().len(), 2);
+    // `a` and `b` both sit at the top of their respective pages (0 pt before `b`).
+    assert_eq!(find_all(&list, 'a')[0].2, find_all(&list, 'b')[0].2);
+    // `p` sits two 240-twip lines below `a` (separator + note, 0 height for empty sectPr para).
+    assert_eq!(
+        find_all(&list, 'p')[0].2 - find_all(&list, 'a')[0].2,
+        480 * 300 / 1440
+    );
+}
+
+#[test]
+fn preserves_continuous_endnote_spacing_and_keeps_trailing_page_break_section_endnotes() {
+    let page = SECT_END_PAGE;
+    let notes = SECT_END_NOTE_WITH_AFTER;
+    let sect_end = SECT_END_SETTINGS_15;
+
+    // Before a continuous section break, endnotes appear inline and `endnote.after` + `next.before`
+    // do not collapse.
+    let cont = format!(
+        concat!(
+            r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact" w:after="0"/><w:sectPr>{page}</w:sectPr></w:pPr><w:r><w:t>a</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact" w:before="240"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:type w:val="continuous"/>{page}</w:sectPr>"#,
+        ),
+        page = page
+    );
+    let list = layout_endnote_doc(&cont, notes, sect_end);
+    assert_eq!(list.pages().len(), 1);
+    let (ya, yp, yb) = (
+        find_all(&list, 'a')[0].2,
+        find_all(&list, 'p')[0].2,
+        find_all(&list, 'b')[0].2,
+    );
+    assert_eq!(yp - ya, 480 * 300 / 1440);
+    // `p` line (240 twips) + `en1.after` (240 twips) + `b.before` (240 twips) = 720 twips (150 dots).
+    assert_eq!(yb - yp, 720 * 300 / 1440);
+
+    // Trailing explicit page break before empty section-end paragraph keeps S1 endnotes on page 0.
+    let trailing_br = format!(
+        concat!(
+            r#"<w:p><w:r><w:t>a</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r><w:r><w:br w:type="page"/></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr>{page}</w:sectPr></w:pPr></w:p>"#,
+            r#"<w:p><w:r><w:t>b</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:type w:val="nextPage"/>{page}</w:sectPr>"#,
+        ),
+        page = page
+    );
+    let list = layout_endnote_doc(&trailing_br, notes, sect_end);
+    assert_eq!(list.pages().len(), 2);
+    assert_eq!(find_all(&list, 'p')[0].0, 0);
+    assert_eq!(find_all(&list, 'b')[0].0, 1);
 }

@@ -1359,7 +1359,7 @@ impl Layout<'_> {
     /// The effective paragraph style ID of the paragraph immediately after `slot` in document
     /// stream order: the first paragraph of the next cell in the same row, or the row-end mark
     /// (the default paragraph style) after the row's last cell.
-    fn cell_next_style<'s>(&'s self, slot: &Slot<'s>) -> Option<&'s str> {
+    pub(super) fn cell_next_style<'s>(&'s self, slot: &Slot<'s>) -> Option<&'s str> {
         slot.next_cell.map_or_else(
             || self.styles.default_paragraph_style(),
             |next| first_paragraph_style(&next.blocks, self.styles),

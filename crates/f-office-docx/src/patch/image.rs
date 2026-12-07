@@ -7,11 +7,13 @@ use f_office_units::{Length, div_round_i128};
 use super::PatchFault;
 use super::build::escaped;
 
-/// A PNG or a JPEG file that the typed payload `inline` inserts, with its size at its own resolution.
+/// A PNG, JPEG, or dual-form SVG+PNG file that the typed payload `inline` inserts, with its size
+/// at its own resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageFile {
     format: PictureFormat,
     data: Vec<u8>,
+    svg: Option<Vec<u8>>,
     size: (Length, Length),
 }
 
@@ -20,6 +22,7 @@ pub struct ImageFile {
 enum PictureFormat {
     Png,
     Jpeg,
+    Svg,
 }
 
 impl ImageFile {
@@ -33,7 +36,27 @@ impl ImageFile {
             ImageFormat::Jpeg => PictureFormat::Jpeg,
             _ => return None,
         };
-        (in_file(size.0) && in_file(size.1)).then_some(Self { format, data, size })
+        (in_file(size.0) && in_file(size.1)).then_some(Self {
+            format,
+            data,
+            svg: None,
+            size,
+        })
+    }
+
+    /// A dual-form SVG image holding both the vector `svg` bytes (for `asvg:svgBlip`) and a
+    /// matching `fallback_png` (for `a:blip`), with natural `size`.
+    #[must_use]
+    pub fn new_svg(svg: Vec<u8>, fallback_png: Vec<u8>, size: (Length, Length)) -> Option<Self> {
+        if svg.is_empty() || fallback_png.is_empty() || !in_file(size.0) || !in_file(size.1) {
+            return None;
+        }
+        Some(Self {
+            format: PictureFormat::Svg,
+            data: fallback_png,
+            svg: Some(svg),
+            size,
+        })
     }
 
     /// The file's format.
@@ -42,13 +65,20 @@ impl ImageFile {
         match self.format {
             PictureFormat::Png => ImageFormat::Png,
             PictureFormat::Jpeg => ImageFormat::Jpeg,
+            PictureFormat::Svg => ImageFormat::Svg,
         }
     }
 
-    /// The file's bytes.
+    /// The primary `a:blip` file bytes (PNG/JPEG, or the paired PNG fallback for an SVG).
     #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// The vector SVG bytes paired with a dual-form SVG image, or `None` for raster images.
+    #[must_use]
+    pub fn svg_data(&self) -> Option<&[u8]> {
+        self.svg.as_deref()
     }
 
     /// The width and the height of the image at its own resolution.
@@ -57,10 +87,10 @@ impl ImageFile {
         self.size
     }
 
-    /// The extension of the file's part and its content type.
+    /// The extension of the primary `a:blip` part and its content type.
     pub(super) const fn extension_and_type(&self) -> (&'static str, &'static str) {
         match self.format {
-            PictureFormat::Png => ("png", "image/png"),
+            PictureFormat::Png | PictureFormat::Svg => ("png", "image/png"),
             PictureFormat::Jpeg => ("jpeg", "image/jpeg"),
         }
     }
@@ -120,11 +150,12 @@ pub(super) struct DrawingNamespaces {
     pub(super) r: &'static str,
 }
 
-/// What a drawing shows: its ID, the ID of the relationship of its file, the file's name, the
-/// text that describes it, and its size.
+/// What a drawing shows: its ID, the ID of the relationship of its file, optional paired SVG
+/// relationship ID (`asvg:svgBlip`), the file's name, the text that describes it, and its size.
 pub(super) struct Drawing<'d> {
     pub(super) id: u64,
     pub(super) relationship: &'d str,
+    pub(super) svg_relationship: Option<&'d str>,
     pub(super) file: &'d str,
     pub(super) alt: &'d str,
     pub(super) size: (Length, Length),
@@ -139,13 +170,24 @@ pub(super) fn drawing(w: &str, namespaces: &DrawingNamespaces, drawing: &Drawing
     let alt = escaped(drawing.alt);
     let file = escaped(drawing.file);
     let relationship = escaped(drawing.relationship);
+    let blip = match drawing.svg_relationship {
+        Some(svg_rel) => {
+            let svg_rel = escaped(svg_rel);
+            let asvg = crate::ns::ASVG;
+            let uri = crate::ns::SVG_BLIP_URI;
+            format!(
+                r#"<a:blip r:embed="{relationship}"><a:extLst><a:ext uri="{uri}"><asvg:svgBlip xmlns:asvg="{asvg}" r:embed="{svg_rel}"/></a:ext></a:extLst></a:blip>"#
+            )
+        }
+        None => format!(r#"<a:blip r:embed="{relationship}"/>"#),
+    };
     format!(
         concat!(
             r#"<{w}:drawing><wp:inline distT="0" distB="0" distL="0" distR="0" xmlns:wp="{wp}" xmlns:a="{a}" xmlns:pic="{pic}" xmlns:r="{r}">"#,
             r#"<wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="Picture {id}" descr="{alt}"/>"#,
             r#"<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>"#,
             r#"<a:graphic><a:graphicData uri="{pic}"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="{file}" descr="{alt}"/><pic:cNvPicPr/></pic:nvPicPr>"#,
-            r#"<pic:blipFill><a:blip r:embed="{relationship}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"#,
+            r#"<pic:blipFill>{blip}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>"#,
             r#"<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>"#,
             r#"</pic:pic></a:graphicData></a:graphic></wp:inline></{w}:drawing>"#
         ),
@@ -159,6 +201,6 @@ pub(super) fn drawing(w: &str, namespaces: &DrawingNamespaces, drawing: &Drawing
         id = id,
         alt = alt,
         file = file,
-        relationship = relationship,
+        blip = blip,
     )
 }

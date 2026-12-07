@@ -113,6 +113,7 @@ impl Layout<'_> {
             starts_at_indent: false,
             segment_rest: Length::ZERO,
             steps_alone,
+            rtl_end_excess: 0,
         };
         // The numbers of empty paragraphs on the page that a page break began do not keep a
         // section from starting on it.

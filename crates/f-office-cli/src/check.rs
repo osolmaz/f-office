@@ -172,24 +172,38 @@ fn print(reply: &CheckReply, out: &mut Out<'_>) {
 /// Writes the counts, then each finding on two lines: its severity, kind and place, then its
 /// message.
 fn print_human(reply: &CheckReply, out: &mut Out<'_>) {
+    let p = out.palette();
     if reply.findings.is_empty() {
-        out.data("no finding");
+        out.data(p.success("no finding"));
         return;
     }
-    out.data(format_args!(
-        "errors: {}, warnings: {}",
-        reply.error_count, reply.warning_count
-    ));
+    let errors_text = format!("errors: {}", reply.error_count);
+    let errors_summary = if reply.error_count > 0 {
+        p.error(errors_text)
+    } else {
+        p.success(errors_text)
+    };
+    let warnings_text = format!("warnings: {}", reply.warning_count);
+    let warnings_summary = if reply.warning_count > 0 {
+        p.warning(warnings_text)
+    } else {
+        p.dim(warnings_text)
+    };
+    out.data(format_args!("{errors_summary}, {warnings_summary}"));
     for line in &reply.findings {
+        let severity = if line.severity == "error" {
+            p.error(line.severity)
+        } else {
+            p.warning(line.severity)
+        };
         let at = line
             .at
             .as_deref()
             .map_or_else(String::new, |at| format!(" {}", escaped(at)));
         out.data(format_args!(
-            "{} {} in {}{at}",
-            line.severity,
-            line.kind,
-            escaped(&line.part)
+            "{severity} {} {}",
+            p.bold(line.kind),
+            p.dim(format_args!("in {}{at}", escaped(&line.part)))
         ));
         out.data(format_args!("  {}", escaped(&line.message)));
     }

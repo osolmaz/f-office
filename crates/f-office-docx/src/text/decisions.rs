@@ -89,6 +89,8 @@ pub struct ShaperSettings {
     pub east_asian_script: Option<EastAsianScript>,
     /// How `w:themeFontLang w:bidi` resolves `minorBidi` and `majorBidi` theme fonts.
     pub(crate) bidi_theme_script: Option<ThemeBidiScript>,
+    /// ISO 15924 script tag from `w:themeFontLang w:val` for resolving `minorHAnsi`/`majorHAnsi`.
+    pub(crate) latin_theme_script: Option<&'static str>,
     /// The rules of the document's compatibility mode where they reach the shaper: the steps
     /// of a kerned run (`KernedDeviceWidths::in_run`).
     pub mode_rules: crate::mode::ModeRules,
@@ -116,6 +118,7 @@ impl ShaperSettings {
             space_balance: settings.space_balance,
             east_asian_script: settings.east_asian_script,
             bidi_theme_script: settings.bidi_theme_script,
+            latin_theme_script: settings.latin_theme_script,
             mode_rules: settings.mode_rules,
             quirks: *quirks,
             dot,
@@ -361,21 +364,22 @@ impl ShaperSettings {
         kerned.map(|run| self.kerned_steps(run, ch)) == Some(KernedDeviceWidths::Nearest)
     }
 
-    /// The table that a pair of glyphs `(left, right)` in a kerned run reads, by the target's
-    /// variant in the document's mode (`KerningTableRead::for_pair`), or `None` where the target
-    /// suppresses kerning across either character or skips legacy `kern`-table fallback when
-    /// OpenType features are active (`open_type_legacy_face`).
+    /// The table that a pair of glyphs `(left, right)` with size matches `sizes`
+    /// (`(same_drawn, same_nominal)`) in a kerned run reads, by the target's variant in the
+    /// document's mode (`KerningTableRead::for_pair`), or `None` where the target suppresses
+    /// kerning across either character, rejects the size match, or skips legacy `kern`-table
+    /// fallback when OpenType features are active (`open_type_legacy_face`).
     pub(crate) fn kerning_table(
         self,
-        left: char,
-        right: char,
+        (left, right): (char, char),
+        sizes: (bool, bool),
         open_type_legacy_face: bool,
     ) -> Option<crate::KerningTable> {
         // quirk: KerningTableRead (src/quirks.rs), whose variant the document's mode takes.
         self.quirks.kerning_table_read.for_pair(
             self.mode_rules,
-            self.shown_char(left),
-            self.shown_char(right),
+            (self.shown_char(left), self.shown_char(right)),
+            sizes,
             open_type_legacy_face,
         )
     }

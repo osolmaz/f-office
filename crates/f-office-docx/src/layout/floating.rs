@@ -22,7 +22,7 @@ use crate::params::NARROWEST_WRAP;
 use crate::props::Align;
 
 use super::output::BodyArea;
-use super::table::{DOWN, UP, turn_item};
+use super::table::{DOWN, TurnedImages, UP, turn_item};
 use super::{Layout, PlacedLine, TurnedGlyphs, decisions, text_path};
 
 impl Layout<'_> {
@@ -599,20 +599,35 @@ impl Layout<'_> {
                 let below = y + band_height + distances.bottom;
                 // A polygon that is not a rectangle keeps the lines out of its outline on each
                 // line's band where the target follows the outline.
+                let grid = decisions::polygon_grid(&self.context.quirks);
                 let outline = Some(&drawing.outline)
                     .filter(|points| !points.is_empty())
                     .and_then(|points| decisions::wrap_outline(&self.context.quirks, points))
                     .map(|points| {
-                        let grid = decisions::polygon_grid(&self.context.quirks);
                         Outline::on_page(points, (x, y), (size.width, size.height), grid)
                             .with_distances(distances)
                     });
+                let (top, bottom, left, right) = match (drawing.polygon_bounds, grid) {
+                    (Some(bounds), Some(_)) => (
+                        y - distances.top + scale_polygon_coord(bounds.top, band_height, grid),
+                        y + scale_polygon_coord(bounds.bottom, band_height, grid)
+                            + distances.bottom,
+                        x - distances.left + scale_polygon_coord(bounds.left, size.width, grid),
+                        x + scale_polygon_coord(bounds.right, size.width, grid) + distances.right,
+                    ),
+                    _ => (
+                        y - distances.top + polygon.top,
+                        below - polygon.bottom,
+                        x - distances.left + polygon.left,
+                        x + size.width + distances.right - polygon.right,
+                    ),
+                };
                 let square = Square {
-                    top: y - distances.top + polygon.top,
-                    bottom: below - polygon.bottom,
-                    left: x - distances.left + polygon.left,
-                    right: x + size.width + distances.right - polygon.right,
-                    below: below.max(below - polygon.bottom),
+                    top,
+                    bottom,
+                    left,
+                    right,
+                    below: below.max(bottom),
                     sides,
                     line_steps,
                     polygon: has_polygon,
@@ -744,7 +759,7 @@ impl Layout<'_> {
         }
         // The lines are measured in the text box's own story, as the box lays them out.
         let section = decisions::text_box_section(&self.context.quirks, self.section);
-        let story = self.text_box_story(drawing, None, None);
+        let story = self.text_box_story(drawing, None, None, false);
         let widest = self.layout_without_warnings(|layout| {
             let mut inner = layout.story_layout(&section, &[], Length::ZERO, story);
             drawing
@@ -778,6 +793,7 @@ impl Layout<'_> {
         drawing: &Floating,
         turn: Option<(Turn, TurnedGlyphs)>,
         inside: Option<Edges<Length>>,
+        in_group: bool,
     ) -> super::Story {
         super::Story {
             kind: super::StoryKind::TextBox {
@@ -785,6 +801,7 @@ impl Layout<'_> {
                 turn,
                 box_text: drawing.box_text,
                 inside,
+                in_group,
             },
             numbers: self.inner_numbers(),
         }
@@ -1296,60 +1313,39 @@ impl Layout<'_> {
         in_group: bool,
     ) -> Vec<Item> {
         if let Some(turn) = body_turn(drawing.text_turn) {
-            return self.turned_text_box((drawing, size), (x, y), turn);
+            return self.turned_text_box((drawing, size), (x, y), turn, in_group);
         }
         let s = self.section;
-        let insets = self.text_insets(drawing, size);
+        let ((tx, ty), tsize, insets) = self.text_box_frame(drawing, (x, y), size);
         let Edges { top, bottom, .. } = insets;
-        let (section, mut text_top) = self.text_section(drawing, (size, insets), (x, y));
+        let (section, mut text_top) = self.text_section(drawing, (tsize, insets), (tx, ty));
         let paragraphs = crate::body::all_paragraphs(&drawing.blocks);
         self.warn_of_box_note_marks(paragraphs.iter().copied(), false, drawing.part.as_str());
-        let mut height = size.height;
-        if drawing.anchor != TextAnchor::Top || drawing.fits_text {
-            let end = self.text_end(drawing, &section, text_top);
-            if drawing.fits_text {
-                height = fitted_box_height(end, y, insets, size.height);
-            }
-            // Text in the middle or at the bottom of its box moves down by half the room
-            // below it, or by all of it. Text taller than a text box stays at the top, and
-            // text taller than a SmartArt box moves up.
-            let room = y + height - bottom - end;
-            let room = match drawing.room {
-                Room::TextBox => room.max(Length::ZERO),
-                Room::Shape => room,
-            };
-            text_top += match drawing.anchor {
-                TextAnchor::Top => Length::ZERO,
-                TextAnchor::Center => room.div_toward_zero(2),
-                TextAnchor::Bottom => room,
-            };
-        }
-        let mut items = self.shape_items(drawing, (x, y), size.with_height(height));
+        let (height, shape_height, anchor_shift) =
+            self.text_box_vertical(drawing, (&section, text_top), (ty, size, tsize), insets);
+        text_top += anchor_shift;
+        let mut items = self.shape_items(drawing, (x, y), size.with_height(shape_height));
         // A shape with a picture fill shows its text over the picture.
         if let Some(picture) = &drawing.picture {
             items.extend(self.picture_items(picture, x, y));
         }
-        let area = self.text_area(drawing, (x, y), size, height);
-        let story = self.text_box_story(drawing, None, area);
+        let area = self.text_area_with_insets(drawing, (tx, ty), tsize, height, insets);
+        let story = self.text_box_story(drawing, None, area, in_group);
         let drops = drops_last_line(drawing, in_group);
         let device = self.device;
         let quirks = &self.context.quirks;
         let drop = |lines: &[PlacedLine]| {
             if drops {
-                decisions::box_last_line_drop(quirks, &device, lines, (y, height, bottom))
+                decisions::box_last_line_drop(quirks, &device, lines, (ty, height, bottom))
             } else {
                 Length::ZERO
             }
         };
         let (text, _, lines) =
             self.placed_story_dropping_last(&section, &drawing.blocks, text_top, story, drop);
-        // A target that leaves out objects outside the page also leaves out the text of a box
-        // that reaches into the page when the box's text area ends above the page, and each
-        // line that starts at or below the page's bottom, with the glyphs and the rectangles on
-        // them.
         let page_height = self.page.unwrap_or(s).height;
         let band = |line: &PlacedLine| (line.top, line.top + line.height);
-        let text_bottom = y + height - bottom;
+        let text_bottom = ty + height - bottom;
         let hidden: Vec<(Length, Length)> = lines
             .iter()
             .map(band)
@@ -1362,15 +1358,8 @@ impl Layout<'_> {
         };
         let shown = without_hidden(text, &on_hidden);
         let (mut text, empty_clip) =
-            self.cut_text(drawing, shown, (x, size.width), (y + top, text_bottom));
-        if let Some(turn) = shape_text_turn(drawing) {
-            let centre = (
-                x + size.width.div_toward_zero(2),
-                y + height.div_toward_zero(2),
-            );
-            for item in &mut text {
-                turn_item(item, (centre, centre), turn, true);
-            }
+            self.cut_text(drawing, shown, (tx, tsize.width), (ty + top, text_bottom));
+        if apply_shape_turn(drawing, (x, y), size.with_height(shape_height), &mut text) {
             items.extend(text);
             return items;
         }
@@ -1381,6 +1370,64 @@ impl Layout<'_> {
                 .filter(|line| !empty_clip && !hidden.contains(&band(line))),
         );
         items
+    }
+
+    /// Resolves the text-layout origin, size, and insets for a horizontal text box, swapping
+    /// dimensions and rotating insets about the box center when `TextTurn::UprightSwapped`.
+    fn text_box_frame(
+        &self,
+        drawing: &Floating,
+        (x, y): (Length, Length),
+        size: Size,
+    ) -> ((Length, Length), Size, Edges<Length>) {
+        let raw_insets = self.text_insets(drawing, size);
+        let TextTurn::UprightSwapped(quarters) = drawing.text_turn else {
+            return ((x, y), size, raw_insets);
+        };
+        let cx = x + size.width.div_toward_zero(2);
+        let cy = y + size.height.div_toward_zero(2);
+        let swapped = Size::new(size.height, size.width);
+        (
+            (
+                cx - swapped.width.div_toward_zero(2),
+                cy - swapped.height.div_toward_zero(2),
+            ),
+            swapped,
+            rotated_edges(raw_insets, quarters),
+        )
+    }
+
+    /// Resolves `(text_height, shape_height, anchor_shift)` for a horizontal text box.
+    fn text_box_vertical(
+        &mut self,
+        drawing: &Floating,
+        (section, text_top): (&Section, Length),
+        (ty, size, tsize): (Length, Size, Size),
+        insets: Edges<Length>,
+    ) -> (Length, Length, Length) {
+        let mut height = tsize.height;
+        let mut shape_height = size.height;
+        if drawing.anchor == TextAnchor::Top && !drawing.fits_text {
+            return (height, shape_height, Length::ZERO);
+        }
+        let end = self.text_end(drawing, section, text_top);
+        if drawing.fits_text {
+            height = fitted_box_height(end, ty, insets, tsize.height);
+            if !matches!(drawing.text_turn, TextTurn::UprightSwapped(_)) {
+                shape_height = height;
+            }
+        }
+        let room = ty + height - insets.bottom - end;
+        let room = match drawing.room {
+            Room::TextBox => room.max(Length::ZERO),
+            Room::Shape => room,
+        };
+        let shift = match drawing.anchor {
+            TextAnchor::Top => Length::ZERO,
+            TextAnchor::Center => room.div_toward_zero(2),
+            TextAnchor::Bottom => room,
+        };
+        (height, shape_height, shift)
     }
 
     /// The section that the text of the text box `drawing` lies in, between the insets
@@ -1404,7 +1451,7 @@ impl Layout<'_> {
     /// below the space after its last paragraph in a text box, and at its last line in a
     /// SmartArt box.
     fn text_end(&mut self, drawing: &Floating, section: &Section, text_top: Length) -> Length {
-        let story = self.text_box_story(drawing, None, None);
+        let story = self.text_box_story(drawing, None, None, false);
         self.layout_without_warnings(|layout| {
             if drawing.room == Room::TextBox {
                 layout.story_end(section, &drawing.blocks, text_top, story)
@@ -1452,6 +1499,7 @@ impl Layout<'_> {
         (drawing, size): (&Floating, Size),
         (x, y): (Length, Length),
         (turn, glyphs): (Turn, TurnedGlyphs),
+        in_group: bool,
     ) -> Vec<Item> {
         let insets = self.text_insets(drawing, size);
         let (start, end, first, last) = if turn == DOWN {
@@ -1465,7 +1513,7 @@ impl Layout<'_> {
         section.left = y + start;
         section.width = section.left + (size.height - start - end).max(Length::ZERO);
         section.right = Length::ZERO;
-        let story = self.text_box_story(drawing, Some((turn, glyphs)), None);
+        let story = self.text_box_story(drawing, Some((turn, glyphs)), None, in_group);
         let paragraphs = crate::body::all_paragraphs(&drawing.blocks);
         self.warn_of_box_note_marks(paragraphs.iter().copied(), false, drawing.part.as_str());
         let mut text_top = y;
@@ -1494,26 +1542,32 @@ impl Layout<'_> {
             (x + first, y + size.height - start)
         };
         for item in &mut text {
-            turn_item(item, ((section.left, y), origin), turn, true);
+            turn_item(
+                item,
+                ((section.left, y), origin),
+                turn,
+                TurnedImages::MoveUpright,
+            );
         }
         let along = (y + insets.top, y + size.height - insets.bottom);
-        let (cut, _) = self.cut_text(drawing, text, (x, size.width), along);
+        let (mut cut, _) = self.cut_text(drawing, text, (x, size.width), along);
+        apply_shape_turn(drawing, (x, y), size, &mut cut);
         items.extend(cut);
         items
     }
 
     /// The text area of a text box with its box of `size`, whose top left corner is at `x` and
-    /// `y`, and which is `height` high once its height is known: inside its insets
-    /// ([`Self::text_insets`]) on every side, from where its text starts down to where it ends.
-    /// `None` for the text of a SmartArt graphic's shape.
-    fn text_area(
+    /// `y`, and which is `height` high once its height is known, using precomputed `insets`:
+    /// inside `insets` on every side, from where its text starts down to where it ends. `None`
+    /// for the text of a SmartArt graphic's shape.
+    fn text_area_with_insets(
         &self,
         drawing: &Floating,
         (x, y): (Length, Length),
         size: Size,
         height: Length,
+        insets: Edges<Length>,
     ) -> Option<Edges<Length>> {
-        let insets = self.text_insets(drawing, size);
         (drawing.box_text == crate::floating::BoxText::Paragraphs).then(|| Edges {
             left: x + insets.left,
             top: self.text_origin(drawing, y) + insets.top,
@@ -1721,38 +1775,90 @@ impl Layout<'_> {
                 self.skip_out_of_range(crate::Drawing::Shape, drawing);
                 Vec::new()
             });
+        let has_fill = fill.is_some() || matches!(items.first(), Some(Item::Gradient(_)));
         let mut drawn = Vec::new();
         let glow_radius = look.glow().map_or(Length::ZERO, |glow| glow.radius);
         self.cast_shape_shadow(drawing, look, (&items, &mut drawn), glow_radius);
-        let theme = &self.shaper.theme().shapes;
-        if let Some(glow) = look.glow() {
-            let cast = decisions::shape_shadow(&self.context.quirks, || {
-                let color = glow.color(theme)?;
-                super::shadow::glow_items(glow.radius, color, &items)
-            })
-            .flatten();
-            if let Some(glow_items) = cast {
-                drawn.extend(glow_items);
-            } else {
-                self.output.warnings.push(crate::Warning::DrawingMl {
-                    part: drawing.part.clone(),
-                    warning: DrawingMlWarning::FeatureNotSupported {
-                        feature: DrawingMlFeature::Glow,
-                    },
-                });
-            }
-        }
+        self.cast_shape_glow(drawing, look, (&items, &mut drawn));
         if let Some(reflection) = look.reflection() {
             drawn.extend(self.shape_reflection(*reflection, &items, &drawing.part));
         }
+        let inner_target = if has_fill {
+            items.get(..1).unwrap_or(&[])
+        } else {
+            &items
+        };
+        let inner_shadow = self.shape_inner_shadow(drawing, look, inner_target);
         if let (Some(gradient), Some(first)) = (effect_gradient.as_ref(), items.first_mut())
             && let Item::Path(fill_path) = first
             && let Some(picture) = super::shadow::effect_gradient_item(gradient, fill_path)
         {
             *first = picture;
         }
-        drawn.extend(items);
+        if has_fill && let Some(inner) = inner_shadow {
+            let mut rest = items.into_iter();
+            drawn.extend(rest.next());
+            drawn.push(inner);
+            drawn.extend(rest);
+        } else {
+            drawn.extend(items);
+            drawn.extend(inner_shadow);
+        }
         drawn
+    }
+
+    /// Draws a shape's own `a:glow` into `drawn`, or warns with [`DrawingMlFeature::Glow`].
+    fn cast_shape_glow(
+        &mut self,
+        drawing: &Floating,
+        look: &ShapeLook,
+        (items, drawn): (&[Item], &mut Vec<Item>),
+    ) {
+        let Some(glow) = look.glow() else {
+            return;
+        };
+        let theme = &self.shaper.theme().shapes;
+        let cast = decisions::shape_shadow(&self.context.quirks, || {
+            let color = glow.color(theme)?;
+            super::shadow::glow_items(glow.radius, color, items)
+        })
+        .flatten();
+        if let Some(glow_items) = cast {
+            drawn.extend(glow_items);
+        } else {
+            self.output.warnings.push(crate::Warning::DrawingMl {
+                part: drawing.part.clone(),
+                warning: DrawingMlWarning::FeatureNotSupported {
+                    feature: DrawingMlFeature::Glow,
+                },
+            });
+        }
+    }
+
+    /// Renders a shape's own `a:innerShdw` over `target`, or warns with
+    /// [`DrawingMlFeature::Shadow`].
+    fn shape_inner_shadow(
+        &mut self,
+        drawing: &Floating,
+        look: &ShapeLook,
+        target: &[Item],
+    ) -> Option<Item> {
+        let inner = look.inner_shadow()?;
+        let theme = &self.shaper.theme().shapes;
+        let cast = decisions::shape_shadow(&self.context.quirks, || {
+            let (offset, color) = inner.resolve(theme)?;
+            super::shadow::inner_shadow_item(inner.blur, offset, color, target)
+        })
+        .flatten();
+        if cast.is_none() {
+            self.output.warnings.push(crate::Warning::DrawingMl {
+                part: drawing.part.clone(),
+                warning: DrawingMlWarning::FeatureNotSupported {
+                    feature: DrawingMlFeature::Shadow,
+                },
+            });
+        }
+        cast
     }
 
     /// Renders a shape's own `a:reflection`, or warns with [`DrawingMlFeature::Reflection`].
@@ -2141,6 +2247,22 @@ pub(super) struct Outline {
     distances: Edges<Length>,
 }
 
+/// Scales a wrap-polygon coordinate `value` (in 21,600ths of `side`) to a layout length.
+/// With a positive `grid` in half-EMUs (`PolygonPlace::TwipCorners`), `side` is first cut
+/// toward zero to whole multiples of `grid` and the scaled coordinate is cut toward zero to a
+/// whole multiple of `grid`; without `grid`, the exact share of `side` is taken toward zero.
+fn scale_polygon_coord(value: i64, side: Length, grid: Option<i64>) -> Length {
+    let whole = i128::from(crate::params::WRAP_POLYGON_WHOLE);
+    let share = match grid.filter(|&g| g > 0) {
+        Some(g) => {
+            let steps = i128::from(side.units() / g);
+            i128::from(value) * steps / whole * i128::from(g)
+        }
+        None => i128::from(value) * i128::from(side.units()) / whole,
+    };
+    Length::from_units(i64::try_from(share).unwrap_or_default())
+}
+
 impl Outline {
     /// The outline of the polygon `points`, in 21,600ths of a drawing of `size` whose top left
     /// corner lies at `corner` on the page, without wrap distances. With a `grid` in half-EMUs,
@@ -2153,20 +2275,14 @@ impl Outline {
         size: (Length, Length),
         grid: Option<i64>,
     ) -> Self {
-        let whole = i128::from(crate::params::WRAP_POLYGON_WHOLE);
-        let scale = |value: i64, side: Length| {
-            let share = match grid.filter(|&g| g > 0) {
-                Some(g) => {
-                    let steps = i128::from(side.units() / g);
-                    i128::from(value) * steps / whole * i128::from(g)
-                }
-                None => i128::from(value) * i128::from(side.units()) / whole,
-            };
-            Length::from_units(i64::try_from(share).unwrap_or_default())
-        };
         let points = points
             .iter()
-            .map(|&(x, y)| (corner.0 + scale(x, size.0), corner.1 + scale(y, size.1)))
+            .map(|&(x, y)| {
+                (
+                    corner.0 + scale_polygon_coord(x, size.0, grid),
+                    corner.1 + scale_polygon_coord(y, size.1, grid),
+                )
+            })
             .collect();
         Self {
             points,
@@ -2781,29 +2897,79 @@ fn visual_size(drawing: &Floating, size: Size) -> Option<(Length, Length)> {
     }
 }
 
-/// The turn of the frame of a text box whose body turns its text, with how its glyphs lie on the
-/// page, or `None` for upright text and for text that turns with its shape.
-const fn body_turn(turn: TextTurn) -> Option<(Turn, TurnedGlyphs)> {
-    match turn {
-        TextTurn::Down => Some((DOWN, TurnedGlyphs::WithLine)),
-        TextTurn::Up => Some((UP, TurnedGlyphs::WithLine)),
-        TextTurn::EastAsianDown => Some((DOWN, TurnedGlyphs::EastAsianUpright)),
-        TextTurn::Upright | TextTurn::WithShape => None,
+/// Rotates `edges` clockwise by `quarters` (`1` for 90 degrees clockwise, `3` for 270 degrees).
+const fn rotated_edges(edges: Edges<Length>, quarters: i64) -> Edges<Length> {
+    if quarters == 1 {
+        Edges {
+            left: edges.bottom,
+            top: edges.left,
+            right: edges.top,
+            bottom: edges.right,
+        }
+    } else {
+        Edges {
+            left: edges.top,
+            top: edges.right,
+            right: edges.bottom,
+            bottom: edges.left,
+        }
     }
 }
 
-/// The turn of a shape's text that turns with the shape by quarter turns, about the box's
-/// centre, or `None` for text that does not turn with it.
+/// The turn of the frame of a text box whose body turns its text, with how its glyphs lie on the
+/// page, or `None` for upright text and for text that turns only with its shape.
+const fn body_turn(turn: TextTurn) -> Option<(Turn, TurnedGlyphs)> {
+    match turn {
+        TextTurn::Down { .. } => Some((DOWN, TurnedGlyphs::WithLine)),
+        TextTurn::Up { .. } => Some((UP, TurnedGlyphs::WithLine)),
+        TextTurn::EastAsianDown { .. } => Some((DOWN, TurnedGlyphs::EastAsianUpright)),
+        TextTurn::Upright | TextTurn::UprightSwapped(_) | TextTurn::WithShape => None,
+    }
+}
+
+/// Rotates `items` about the center of the box `(x, y, size)` when `drawing` turns its text with
+/// its shape, returning whether a rotation was applied.
+fn apply_shape_turn(
+    drawing: &Floating,
+    (x, y): (Length, Length),
+    size: Size,
+    items: &mut [Item],
+) -> bool {
+    let Some(turn) = shape_text_turn(drawing) else {
+        return false;
+    };
+    let centre = (
+        x + size.width.div_toward_zero(2),
+        y + size.height.div_toward_zero(2),
+    );
+    for item in items {
+        turn_item(item, (centre, centre), turn, TurnedImages::TurnWithFrame);
+    }
+    true
+}
+
+/// The turn of a shape's text that turns with the shape about the box's center, or `None` for
+/// text that does not turn with it.
 fn shape_text_turn(drawing: &Floating) -> Option<Turn> {
-    (drawing.text_turn == TextTurn::WithShape)
-        .then(|| {
-            drawing
-                .look
-                .as_ref()
-                .and_then(ShapeLook::text_quarter_turns)
-        })
-        .flatten()
-        .and_then(|quarters| crate::picture::turn(quarters, [false, false]))
+    let turns = matches!(
+        drawing.text_turn,
+        TextTurn::WithShape
+            | TextTurn::Down { with_shape: true }
+            | TextTurn::Up { with_shape: true }
+            | TextTurn::EastAsianDown { with_shape: true }
+    );
+    if !turns {
+        return None;
+    }
+    let rotation = drawing.look.as_ref()?.text_rotation();
+    if rotation == 0 {
+        return None;
+    }
+    if let Some(quarters) = f_office_drawingml::shape::quarter_turns(rotation) {
+        crate::picture::turn(quarters, [false, false])
+    } else {
+        crate::picture::any_turn(rotation, [false, false])
+    }
 }
 
 /// Fitted height of an `a:spAutoFit` text box whose text ends at `text_end` inside a box starting

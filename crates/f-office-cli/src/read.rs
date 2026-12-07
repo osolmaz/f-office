@@ -455,8 +455,9 @@ fn print(reply: &ReadReply, out: &mut Out<'_>) {
         (ReadReply::Nodes(reply), Format::Human) => match reply.nodes.as_slice() {
             [one] => out.data(&one.xml),
             many => {
+                let p = out.palette();
                 for node in many {
-                    out.data(node.path.as_deref().unwrap_or("-"));
+                    out.data(p.dim(node.path.as_deref().unwrap_or("-")));
                     out.data(&node.xml);
                 }
             }
@@ -639,26 +640,37 @@ fn print_review_agent(review: &ReviewReply, out: &mut Out<'_>) {
 }
 
 fn print_review_human(review: &ReviewReply, out: &mut Out<'_>) {
+    let p = out.palette();
     if let Some(revisions) = &review.revisions {
         for rev in revisions {
             let at = rev.address.as_deref().unwrap_or("-");
+            let kind = match rev.kind {
+                "ins" | "insertion" => p.success(rev.kind),
+                "del" | "deletion" => p.error(rev.kind),
+                _ => p.warning(rev.kind),
+            };
             out.data(format_args!(
-                "revision:{}  {}  {}  {at}  {}",
-                rev.id,
-                rev.kind,
-                escaped(&rev.author),
+                "{}  {kind}  {}  {}  {}",
+                p.accent(format_args!("revision:{}", rev.id)),
+                p.dim(escaped(&rev.author)),
+                p.dim(at),
                 escaped(&rev.text)
             ));
         }
     }
     if let Some(comments) = &review.comments {
         for comment in comments {
-            let state = if comment.resolved { "resolved" } else { "open" };
+            let state = if comment.resolved {
+                p.success("resolved")
+            } else {
+                p.warning("open")
+            };
             let at = comment.anchor_address.as_deref().unwrap_or("-");
             out.data(format_args!(
-                "comment:{}  {state}  {}  {at}  {}",
-                comment.id,
-                escaped(&comment.author),
+                "{}  {state}  {}  {}  {}",
+                p.accent(format_args!("comment:{}", comment.id)),
+                p.dim(escaped(&comment.author)),
+                p.dim(at),
                 escaped(&comment.text)
             ));
         }
@@ -739,6 +751,7 @@ fn human(blocks: &[Block], out: &mut Out<'_>) {
     let path = width(|row| row.path.chars().count()).max("-".len());
     let pages = width(|row| row.pages.chars().count()).max("page".len());
     let style = width(|row| row.style.chars().count());
+    let p = out.palette();
     for row in &rows {
         let page = if row.pages.is_empty() {
             "-"
@@ -747,13 +760,16 @@ fn human(blocks: &[Block], out: &mut Out<'_>) {
         };
         let at = if row.path.is_empty() { "-" } else { &row.path };
         let text = if row.kind == "table" {
-            format!("[table, {}]", row.text)
+            p.dim(format!("[table, {}]", row.text)).to_string()
         } else {
             row.text.to_string()
         };
         out.data(format_args!(
-            "{:address$}  {at:path$}  {:>pages$}  {:style$}  {text}",
-            row.address, page, row.style
+            "{}  {}  {}  {}  {text}",
+            p.accent(format_args!("{:address$}", row.address)),
+            p.dim(format_args!("{at:path$}")),
+            p.dim(format_args!("{page:>pages$}")),
+            p.dim(format_args!("{:style$}", row.style))
         ));
     }
 }

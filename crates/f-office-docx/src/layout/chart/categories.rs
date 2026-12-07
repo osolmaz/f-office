@@ -12,7 +12,10 @@ use f_office_paint::{Glyph, GlyphRun, Item, Rgb, Turn};
 use f_office_units::{Edges, Length};
 
 use super::labels::ChartText;
-use super::wrap::{WrapOutcome, WrapRules, WrappedLines, truncate_with_ellipsis, wrap_text};
+use super::wrap::{
+    Overwide, SpacedWrap, WrapOutcome, WrapRules, WrappedLines, trailing_space_shift,
+    truncate_with_ellipsis, wrap_spaced_paragraphs, wrap_text,
+};
 use super::{LabelLines, chart_props, layout_edges};
 use crate::chart::{CategoryLevels, CategoryRotation, ChartGroup, Columns, PlotPlace};
 use crate::layout::Layout;
@@ -27,6 +30,8 @@ pub(super) struct CategoryLayout {
     pub(super) skip: usize,
     /// Widest drawn upright line width (`Length::ZERO` when turned).
     pub(super) widest_upright: Length,
+    /// Per-category leftward centering shift for upright labels ending in trailing ASCII spaces.
+    pub(super) upright_shifts: Vec<Length>,
 }
 
 impl CategoryLayout {
@@ -56,6 +61,14 @@ impl CategoryLayout {
             CategoryForm::Vertical(_) | CategoryForm::VerticalWrapped(..) => Some(Length::ZERO),
         }
     }
+}
+
+/// Outcome of wrapping upright category labels at a candidate slot width.
+enum UprightWrap {
+    /// Every label wrapped cleanly into [`CategoryLayout`].
+    Fit(CategoryLayout),
+    /// A non-empty word exceeded the slot under [`Overwide::Fail`].
+    Wider,
 }
 
 /// How Word sets a chart's category labels in their category width.
@@ -129,6 +142,24 @@ impl CategoryForm {
     }
 }
 
+/// Single-line unwrapped upright rows for every drawn non-empty category (`idx % skip == 0`),
+/// used when multi-line wrapped upright labels exceed the room below a manual `inner` plot area.
+fn single_line_upright(names: &[String], skip: usize) -> CategoryForm {
+    let step = skip.max(1);
+    let rows = names
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| {
+            if idx % step == 0 && !name.is_empty() {
+                vec![name.trim_end_matches(' ').to_owned()]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    CategoryForm::Upright(rows)
+}
+
 /// Smallest integer skip `k >= 1` such that `k * width >= line`, or `None` when `width <= 0`.
 fn auto_skip(width: Length, line: Length) -> Option<usize> {
     let w = width.units();
@@ -160,6 +191,41 @@ enum VerticalCap {
 }
 
 impl Layout<'_> {
+    /// Right overhang past `plot.right` for a `midCat` axis (such as `ChartGroup::Areas`) where
+    /// the last category label is centered on `plot.right`: half of the last drawn upright label's
+    /// widest wrapped line, or `diagonal(lines.line)` for diagonal labels.
+    pub(super) fn mid_cat_right_overhang(
+        &mut self,
+        chart: &Columns,
+        layout: Option<&CategoryLayout>,
+        lines: LabelLines,
+    ) -> Option<Length> {
+        let layout = layout?;
+        let names = chart.category_names.as_ref()?;
+        if names.is_empty() {
+            return Some(Length::ZERO);
+        }
+        let last_idx = names.len() - 1;
+        if last_idx % layout.skip.max(1) != 0 {
+            return Some(Length::ZERO);
+        }
+        match &layout.form {
+            CategoryForm::Upright(rows) => {
+                let last_rows = rows.get(last_idx)?;
+                let props = chart_props(chart, chart.label_size);
+                let mut widest = Length::ZERO;
+                for row in last_rows {
+                    widest = widest.max(self.chart_text(&props, row)?.width());
+                }
+                Some(widest.div_toward_zero(2))
+            }
+            CategoryForm::Diagonal(_) => diagonal(lines.line),
+            CategoryForm::Vertical(_) | CategoryForm::VerticalWrapped(..) => {
+                Some(lines.line.div_toward_zero(2))
+            }
+        }
+    }
+
     /// The form and skip interval of the category labels of `chart` below a plot area `span` wide
     /// in `frame` ([`Self::category_form`] in the category width, the span over the number of
     /// categories). `None` for horizontal bars and scatter charts, whose labels below are
@@ -189,6 +255,7 @@ impl Layout<'_> {
             ChartGroup::Columns { .. }
             | ChartGroup::Columns3D { .. }
             | ChartGroup::Lines { .. }
+            | ChartGroup::Areas { .. }
             | ChartGroup::Combo { .. },
             Some(names),
         ) = (&chart.group, &chart.category_names)
@@ -196,7 +263,12 @@ impl Layout<'_> {
             return None;
         };
         let lines = self.label_lines(chart)?;
-        let width = span.div_toward_zero(i64::try_from(names.len()).ok()?.max(1));
+        let slots = if chart.group.is_mid_cat() && names.len() > 1 {
+            i64::try_from(names.len() - 1).ok()?.max(1)
+        } else {
+            i64::try_from(names.len()).ok()?.max(1)
+        };
+        let width = span.div_toward_zero(slots);
         let layout = self.category_form(chart, width, lines.line)?;
         if matches!(layout.form, CategoryForm::Upright(_)) {
             return Some(layout);
@@ -386,36 +458,12 @@ impl Layout<'_> {
         line: Length,
         explicit_skip: Option<usize>,
     ) -> Option<CategoryLayout> {
-        let names = chart.category_names.as_ref()?;
         let base_skip = explicit_skip.unwrap_or(1);
         let slot = width.checked_mul(i64::try_from(base_skip).ok()?)?;
-        let props = chart_props(chart, chart.label_size);
-        let mut rows = Vec::with_capacity(names.len());
-        let mut widest_upright = Length::ZERO;
-        for (idx, name) in names.iter().enumerate() {
-            if idx % base_skip != 0 || name.is_empty() {
-                rows.push(Vec::new());
-                continue;
-            }
-            match wrap_text(name, slot, WrapRules::CATEGORY_OR_DATA, |text| {
-                self.chart_text(&props, text).map(|shaped| shaped.width())
-            })? {
-                WrapOutcome::Lines(wrapped) => {
-                    widest_upright = widest_upright.max(wrapped.widest);
-                    rows.push(wrapped.lines);
-                }
-                WrapOutcome::Wider => {
-                    return self.auto_turned_layout(chart, width, line, explicit_skip);
-                }
-            }
+        match self.wrap_upright_rows(chart, slot, base_skip, Overwide::Fail)? {
+            UprightWrap::Fit(layout) => Some(layout),
+            UprightWrap::Wider => self.auto_turned_layout(chart, width, line, explicit_skip),
         }
-        (allows_multiline_or_turned(chart) || rows.iter().all(|lines| lines.len() <= 1)).then_some(
-            CategoryLayout {
-                form: CategoryForm::Upright(rows),
-                skip: base_skip,
-                widest_upright,
-            },
-        )
     }
 
     /// Turned fallback for automatic category labels when a word overflows its upright slot.
@@ -439,44 +487,70 @@ impl Layout<'_> {
             form,
             skip,
             widest_upright: Length::ZERO,
+            upright_shifts: Vec::new(),
         })
     }
 
     /// Explicit horizontal (`rot="0"`) category layout: keeps every drawn label upright (wrapping
-    /// at `\n` and spaces when wider than `skip * width`, keeping single wide words intact).
+    /// at `\n` and space runs when wider than `skip * width`, keeping single wide words intact).
     fn forced_upright_layout(
         &mut self,
         chart: &Columns,
         width: Length,
         skip: usize,
     ) -> Option<CategoryLayout> {
-        let names = chart.category_names.as_ref()?;
         let slot = width.checked_mul(i64::try_from(skip).ok()?)?;
+        match self.wrap_upright_rows(chart, slot, skip, Overwide::Keep)? {
+            UprightWrap::Fit(layout) => Some(layout),
+            UprightWrap::Wider => None,
+        }
+    }
+
+    /// Wraps upright category labels at `skip` under `overwide`. Returns [`UprightWrap::Wider`]
+    /// when a word exceeds `slot` under [`Overwide::Fail`], or `None` when text shaping or
+    /// placement fails.
+    fn wrap_upright_rows(
+        &mut self,
+        chart: &Columns,
+        slot: Length,
+        skip: usize,
+        overwide: Overwide,
+    ) -> Option<UprightWrap> {
+        let names = chart.category_names.as_ref()?;
         let props = chart_props(chart, chart.label_size);
+        let space_w = self.chart_text(&props, " ")?.width();
+        let em_w = Length::from_half_points(chart.label_size)?;
         let mut rows = Vec::with_capacity(names.len());
+        let mut shifts = Vec::with_capacity(names.len());
         let mut widest_upright = Length::ZERO;
         for (idx, name) in names.iter().enumerate() {
             if idx % skip != 0 || name.is_empty() {
                 rows.push(Vec::new());
+                shifts.push(Length::ZERO);
                 continue;
             }
-            let WrapOutcome::Lines(wrapped) =
-                wrap_text(name, slot, WrapRules::FORCED_UPRIGHT, |text| {
-                    self.chart_text(&props, text).map(|shaped| shaped.width())
-                })?
+            let SpacedWrap::Lines(spaced) = wrap_spaced_paragraphs(name, slot, overwide, |text| {
+                self.chart_text(&props, text).map(|shaped| shaped.width())
+            })?
             else {
-                return None;
+                return Some(UprightWrap::Wider);
             };
-            widest_upright = widest_upright.max(wrapped.widest);
-            rows.push(wrapped.lines);
+            let shift = trailing_space_shift(name, &spaced, space_w, em_w)?;
+            for line in &spaced {
+                widest_upright = widest_upright.max(line.width);
+            }
+            rows.push(spaced.into_iter().map(|l| l.text).collect());
+            shifts.push(shift);
         }
-        (allows_multiline_or_turned(chart) || rows.iter().all(|lines| lines.len() <= 1)).then_some(
-            CategoryLayout {
-                form: CategoryForm::Upright(rows),
-                skip,
-                widest_upright,
-            },
-        )
+        if !(allows_multiline_or_turned(chart) || rows.iter().all(|lines| lines.len() <= 1)) {
+            return None;
+        }
+        Some(UprightWrap::Fit(CategoryLayout {
+            form: CategoryForm::Upright(rows),
+            skip,
+            widest_upright,
+            upright_shifts: shifts,
+        }))
     }
 
     /// Explicit diagonal (`rot="-2700000"`) or vertical (`rot="-5400000"`) category layout.
@@ -506,6 +580,7 @@ impl Layout<'_> {
             form,
             skip,
             widest_upright: Length::ZERO,
+            upright_shifts: Vec::new(),
         })
     }
 
@@ -565,9 +640,7 @@ impl Layout<'_> {
             return self.flattened_category_labels(chart, levels, (plot, anchor), (color, lines));
         }
         let layout = self.below_form_at(chart, span, frame, Some(anchor))?;
-        if !self.manual_below_fits(chart, &layout.form, (anchor, frame), lines)? {
-            return None;
-        }
+        let layout = self.fit_manual_below_layout(chart, names, layout, (anchor, frame), lines)?;
         let step = layout.skip.max(1);
         let mut items = Vec::new();
         for (idx, name) in names
@@ -576,9 +649,13 @@ impl Layout<'_> {
             .filter(|(idx, name)| idx % step == 0 && !name.is_empty())
         {
             let index = i64::try_from(idx).ok()?;
-            let share = span.checked_mul(index.checked_mul(2)? + 1)?;
-            let middle = plot.left + share.div_toward_zero(count * 2);
-            let place = (middle, anchor, lines);
+            let middle = super::areas::category_x(plot, count, index, chart.group.is_mid_cat())?;
+            let shift = layout
+                .upright_shifts
+                .get(idx)
+                .copied()
+                .unwrap_or(Length::ZERO);
+            let place = (middle - shift, anchor, lines);
             items.extend(self.category_items(chart, (&layout.form, index, name), color, place)?);
         }
         self.paint_outer_category_levels(
@@ -616,7 +693,7 @@ impl Layout<'_> {
                     .div_toward_zero(count * 2);
             for (row, text) in (0_i64..).zip(cat_rows) {
                 let down = first_baseline + lines.single_line.checked_mul(row)?;
-                items.push(self.chart_label(chart, text, color, |width| {
+                items.extend(self.chart_label(chart, text, color, |width| {
                     Some((middle - width.div_toward_zero(2), down))
                 })?);
             }
@@ -673,7 +750,7 @@ impl Layout<'_> {
                     + span
                         .checked_mul(start_i64 + end_i64)?
                         .div_toward_zero(count_i64 * 2);
-                items.push(self.chart_label(chart, text, color, |width| {
+                items.extend(self.chart_label(chart, text, color, |width| {
                     Some((middle - width.div_toward_zero(2), baseline))
                 })?);
             }
@@ -710,6 +787,30 @@ impl Layout<'_> {
 
     /// Whether multi-line or turned category labels fit below `anchor` inside `frame` for a
     /// manual inner plot area (otherwise Word truncates turned labels with an ellipsis).
+    /// Fits `layout` inside the room below `anchor` for a manual `inner` plot area: unwraps
+    /// upright multi-line labels onto a single line when they exceed `frame.bottom - anchor`, and
+    /// returns `None` when turned diagonal labels do not fit.
+    fn fit_manual_below_layout(
+        &mut self,
+        chart: &Columns,
+        names: &[String],
+        mut layout: CategoryLayout,
+        (anchor, frame): (Length, Edges<Length>),
+        lines: LabelLines,
+    ) -> Option<CategoryLayout> {
+        if self.manual_below_fits(chart, &layout.form, (anchor, frame), lines)? {
+            return Some(layout);
+        }
+        if !matches!(layout.form, CategoryForm::Upright(_)) {
+            return None;
+        }
+        layout.form = single_line_upright(names, layout.skip);
+        layout.upright_shifts.clear();
+        Some(layout)
+    }
+
+    /// Whether multi-line upright or turned diagonal category labels fit below `anchor` inside
+    /// `frame` for a manual `inner` plot area.
     fn manual_below_fits(
         &mut self,
         chart: &Columns,
@@ -717,21 +818,37 @@ impl Layout<'_> {
         (anchor, frame): (Length, Edges<Length>),
         lines: LabelLines,
     ) -> Option<bool> {
-        if !matches!(chart.plot_place, PlotPlace::Manual(layout) if layout.inner) {
-            return Some(true);
-        }
-        if matches!(
-            form,
-            CategoryForm::Vertical(_) | CategoryForm::VerticalWrapped(..)
-        ) {
+        if !matches!(chart.plot_place, PlotPlace::Manual(layout) if layout.inner)
+            || matches!(
+                form,
+                CategoryForm::Vertical(_) | CategoryForm::VerticalWrapped(..)
+            )
+        {
             return Some(true);
         }
         let extra = form.room(lines)?;
         if extra <= Length::ZERO {
             return Some(true);
         }
-        let room = self.below_base(chart)? + extra + self.legend_bottom(chart, lines, frame)?;
+        let room = self.manual_below_room(chart, form, extra, (lines, frame))?;
         Some(room <= frame.bottom - anchor)
+    }
+
+    /// Vertical room required below a manual `inner` plot area for `form`: upright wrapped labels
+    /// measure against `frame.bottom` regardless of any bottom legend; turned diagonal labels keep
+    /// the bottom-legend offset.
+    fn manual_below_room(
+        &mut self,
+        chart: &Columns,
+        form: &CategoryForm,
+        extra: Length,
+        (lines, frame): (LabelLines, Edges<Length>),
+    ) -> Option<Length> {
+        let base = self.below_base(chart)? + extra;
+        match form {
+            CategoryForm::Upright(_) => Some(base - lines.legend_room()?),
+            _ => Some(base + self.legend_bottom(chart, lines, frame)?),
+        }
     }
 
     /// The items of the label `name` of the category `index` in the form `form`, in `color`,
@@ -749,18 +866,12 @@ impl Layout<'_> {
                 let baseline = bottom + lines.category_baseline()?;
                 self.upright_category(chart, rows, color, (middle, baseline, lines))
             }
-            CategoryForm::Diagonal(_) => Some(vec![self.turned_category(
-                chart,
-                name,
-                color,
-                (middle, bottom, lines),
-            )?]),
-            CategoryForm::Vertical(_) => Some(vec![self.vertical_category(
-                chart,
-                name,
-                color,
-                (middle, bottom, lines),
-            )?]),
+            CategoryForm::Diagonal(_) => {
+                self.turned_category(chart, name, color, (middle, bottom, lines))
+            }
+            CategoryForm::Vertical(_) => {
+                self.vertical_category(chart, name, color, (middle, bottom, lines))
+            }
             CategoryForm::VerticalWrapped(_, rows) => {
                 let rows = rows.get(usize::try_from(index).ok()?)?;
                 self.vertical_category_stack(chart, rows, color, (middle, bottom, lines))
@@ -781,7 +892,7 @@ impl Layout<'_> {
         let mut items = Vec::with_capacity(rows.len());
         for (row, text) in (0_i64..).zip(rows) {
             let down = baseline + lines.line.checked_mul(row)?;
-            items.push(self.chart_label(chart, text, color, |width| {
+            items.extend(self.chart_label(chart, text, color, |width| {
                 Some((middle - width.div_toward_zero(2), down))
             })?);
         }
@@ -799,7 +910,7 @@ impl Layout<'_> {
         name: &str,
         color: Rgb,
         (middle, bottom, lines): (Length, Length, LabelLines),
-    ) -> Option<Item> {
+    ) -> Option<Vec<Item>> {
         let shaped = self.chart_text(&chart_props(chart, chart.label_size), name)?;
         let half = lines.line.div_toward_zero(2);
         let end_middle = bottom + lines.category_baseline()? - lines.top + diagonal(half)?;
@@ -817,7 +928,7 @@ impl Layout<'_> {
             xy: part,
             yy: part,
         };
-        shaped.turned_item(start, (turn, color), |reached| {
+        shaped.into_turned_items(start, (turn, color), |reached| {
             diagonal(reached).map(|step| (step, -step))
         })
     }
@@ -832,14 +943,14 @@ impl Layout<'_> {
         name: &str,
         color: Rgb,
         (middle, bottom, lines): (Length, Length, LabelLines),
-    ) -> Option<Item> {
+    ) -> Option<Vec<Item>> {
         let shaped = self.chart_text(&chart_props(chart, chart.label_size), name)?;
         let half = lines.line.div_toward_zero(2);
         let start = (
             middle + lines.top - half,
             bottom + lines.category_baseline()? - lines.top + shaped.width(),
         );
-        shaped.turned_item(start, (UPWARD, color), |reached| {
+        shaped.into_turned_items(start, (UPWARD, color), |reached| {
             Some((Length::ZERO, -reached))
         })
     }
@@ -874,9 +985,12 @@ impl Layout<'_> {
                     .checked_mul(row.checked_mul(2)? - (count - 1))?
                     .div_toward_zero(2);
             let y = top + (rows.widest + pre_width).div_toward_zero(2);
-            items.push(shaped.turned_item((x, y), (UPWARD, color), |reached| {
-                Some((Length::ZERO, -reached))
-            })?);
+            shaped.push_turned_items(
+                (x, y),
+                (UPWARD, color),
+                |reached| Some((Length::ZERO, -reached)),
+                &mut items,
+            )?;
         }
         Some(items)
     }
@@ -899,42 +1013,58 @@ pub(super) const DOWNWARD: Turn = Turn {
 };
 
 impl ChartText {
-    /// The glyph run of the text under `turn`, in `color`, its first glyph's origin at `start`
-    /// and each next glyph's moved by `step` of the advances before it along the turned baseline.
-    pub(super) fn turned_item(
+    /// Appends one rotated [`Item::Glyphs`] per contiguous face run of the text under `turn`, in
+    /// `color`, its first glyph's origin at `(x, y)` and each next glyph's moved by `step` of the
+    /// advances before it along the turned baseline.
+    pub(super) fn push_turned_items(
         self,
         (x, y): (Length, Length),
         (turn, color): (Turn, Rgb),
         mut step: impl FnMut(Length) -> Option<(Length, Length)>,
-    ) -> Option<Item> {
-        let (font, size) = (self.font, self.size);
-        let mut shown = String::new();
-        let mut glyphs = Vec::with_capacity(self.glyphs.len());
+        items: &mut Vec<Item>,
+    ) -> Option<()> {
         let mut reached = self.lead;
-        for ((id, text), advance) in self.glyphs.into_iter().zip(self.advances) {
-            let (across, down) = step(reached)?;
-            let text_start = u32::try_from(shown.len()).ok()?;
-            shown.push_str(&text);
-            glyphs.push(Glyph {
-                id,
-                x: x + across,
-                y: y + down,
-                text_start,
-                text_end: u32::try_from(shown.len()).ok()?,
-            });
-            reached += advance;
+        for run in self.runs {
+            let mut shown = String::new();
+            let mut glyphs = Vec::with_capacity(run.glyphs.len());
+            for ((id, text), advance) in run.glyphs.into_iter().zip(run.advances) {
+                let (across, down) = step(reached)?;
+                let text_start = u32::try_from(shown.len()).ok()?;
+                shown.push_str(&text);
+                glyphs.push(Glyph {
+                    id,
+                    x: x + across,
+                    y: y + down,
+                    text_start,
+                    text_end: u32::try_from(shown.len()).ok()?,
+                });
+                reached += advance;
+            }
+            items.push(Item::Glyphs(GlyphRun {
+                font: run.font,
+                size: run.size,
+                color,
+                text: shown,
+                glyphs,
+                outline: None,
+                filled: true,
+                effect: false,
+                turn: Some(turn),
+            }));
         }
-        Some(Item::Glyphs(GlyphRun {
-            font,
-            size,
-            color,
-            text: shown,
-            glyphs,
-            outline: None,
-            filled: true,
-            effect: false,
-            turn: Some(turn),
-        }))
+        Some(())
+    }
+
+    /// Returns the rotated glyph run item(s) of the text under `turn`, in `color`.
+    pub(super) fn into_turned_items(
+        self,
+        start: (Length, Length),
+        (turn, color): (Turn, Rgb),
+        step: impl FnMut(Length) -> Option<(Length, Length)>,
+    ) -> Option<Vec<Item>> {
+        let mut items = Vec::with_capacity(self.runs.len());
+        self.push_turned_items(start, (turn, color), step, &mut items)?;
+        Some(items)
     }
 }
 

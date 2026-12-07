@@ -165,6 +165,7 @@ pub(super) struct RowMark {
     bookmark_numbers: usize,
     page_notes: super::notes::PageNotes,
     endnotes: usize,
+    flushed_endnotes: usize,
     note_numbers: usize,
 }
 
@@ -195,6 +196,7 @@ impl OutputMark {
             styled: _,
             chapter_number: _,
             endnotes: _,
+            flushed_endnotes: _,
             found: _,
             found_later: _,
             found_bookmarks: _,
@@ -496,10 +498,10 @@ impl Layout<'_> {
     /// the lines before that paragraph stay in the first column, and the pages before stay as
     /// they fill.
     /// Whether the current section's multi-column blocks balance before a continuous section break
-    /// or, in compatibility mode 15+, before endnotes at the end of the document.
+    /// or, in compatibility mode 15+, before endnotes flushed at the end of this section.
     pub(super) fn section_balance_kind(
         &self,
-        final_section: bool,
+        flushes_endnotes: bool,
         continuous: bool,
     ) -> Option<BalanceKind> {
         if self.columns.len() <= 1 {
@@ -507,7 +509,7 @@ impl Layout<'_> {
         }
         if continuous {
             Some(BalanceKind::Continuous)
-        } else if final_section && self.uses_modern_floating_layout() {
+        } else if flushes_endnotes && self.uses_modern_floating_layout() {
             Some(BalanceKind::BeforeEndnotes)
         } else {
             None
@@ -523,7 +525,7 @@ impl Layout<'_> {
         }
         self.plain_blocks(blocks, BlockStart::default(), kind);
         let marks = self.page_marks.take();
-        if count < 2 || (kind == BalanceKind::BeforeEndnotes && self.output.endnotes.is_empty()) {
+        if count < 2 || (kind == BalanceKind::BeforeEndnotes && !self.has_pending_endnotes()) {
             return;
         }
         let page = self.output.pages.len();
@@ -946,6 +948,7 @@ impl Layout<'_> {
             story_page: _,
             columns: _,
             section_end_paragraph: _,
+            suppress_trailing_page_break: _,
             page_from_break: _,
             section_index: _,
             section_first_page: _,
@@ -1146,6 +1149,7 @@ impl Layout<'_> {
             bookmark_numbers: self.output.found_numbers.count(),
             page_notes: self.page_notes.clone(),
             endnotes: self.output.endnotes.len(),
+            flushed_endnotes: self.output.flushed_endnotes,
             note_numbers: self.output.notes.count(),
         }
     }
@@ -1174,6 +1178,7 @@ impl Layout<'_> {
             bookmark_numbers,
             page_notes,
             endnotes,
+            flushed_endnotes,
             note_numbers,
         } = mark;
         // A fill that went under an earlier row's content after the mark lies before the
@@ -1198,6 +1203,7 @@ impl Layout<'_> {
         self.output.found_numbers.take_back(*bookmark_numbers);
         self.page_notes.clone_from(page_notes);
         self.output.endnotes.truncate(*endnotes);
+        self.output.flushed_endnotes = *flushed_endnotes;
         self.output.notes.take_back(*note_numbers);
     }
 }

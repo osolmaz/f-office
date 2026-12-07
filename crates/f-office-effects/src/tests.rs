@@ -20,6 +20,7 @@ fn picture() -> Picture {
                 swing: Angle(swing),
                 color,
                 explosion: 0,
+                outline: None,
             };
             start += swing;
             slice
@@ -927,4 +928,127 @@ fn draws_stacked_columns_with_zero_cap_walls_and_box_shares_in() {
     assert_eq!(sample(120, 120), [237, 125, 49, 255]);
     // Zero-height segment's flat top cap paints orange top tone [181, 95, 37] over the blue column.
     assert_eq!(sample(270, 110), [181, 95, 37, 255]);
+}
+
+fn rect_outline(x0: i64, y0: i64, x1: i64, y1: i64) -> Outline {
+    Outline {
+        segments: vec![
+            Segment::MoveTo(Place {
+                x: PixelLength(x0 * SUBPIXELS),
+                y: PixelLength(y0 * SUBPIXELS),
+            }),
+            Segment::LineTo(Place {
+                x: PixelLength(x1 * SUBPIXELS),
+                y: PixelLength(y0 * SUBPIXELS),
+            }),
+            Segment::LineTo(Place {
+                x: PixelLength(x1 * SUBPIXELS),
+                y: PixelLength(y1 * SUBPIXELS),
+            }),
+            Segment::LineTo(Place {
+                x: PixelLength(x0 * SUBPIXELS),
+                y: PixelLength(y1 * SUBPIXELS),
+            }),
+            Segment::Close,
+        ],
+        rule: FillRule::NonZero,
+        stroke: PixelLength::ZERO,
+    }
+}
+
+#[test]
+fn inner_shadow_round_trips_and_draws_sharp_band() {
+    let sharp = Picture {
+        width: 24,
+        height: 24,
+        scene: Scene::InnerShadow(InnerShadow::new(
+            vec![rect_outline(4, 4, 20, 20)],
+            Place {
+                x: PixelLength(4 * SUBPIXELS),
+                y: PixelLength(4 * SUBPIXELS),
+            },
+            PixelLength::ZERO,
+            [10, 20, 30],
+            Share::ratio(50_000, 100_000).unwrap(),
+        )),
+    };
+    let bytes = sharp.encode();
+    assert_eq!(bytes::read(&bytes), Some(sharp));
+    let rgba = draw(&bytes, u64::MAX).unwrap();
+    let alpha_at = |x: u32, y: u32| rgba.pixels[((y * rgba.width + x) * 4 + 3) as usize];
+    assert_eq!(alpha_at(1, 1), 0);
+    assert_eq!(alpha_at(22, 22), 0);
+    assert_eq!(alpha_at(6, 6), 0);
+    assert_eq!(alpha_at(18, 10), 128);
+    assert_eq!(alpha_at(10, 18), 128);
+}
+
+#[test]
+fn inner_shadow_blurs_interior_and_enforces_byte_limit() {
+    let blurred = Picture {
+        width: 24,
+        height: 24,
+        scene: Scene::InnerShadow(InnerShadow::new(
+            vec![rect_outline(4, 4, 20, 20)],
+            Place {
+                x: PixelLength::ZERO,
+                y: PixelLength(3 * SUBPIXELS),
+            },
+            PixelLength(2 * SUBPIXELS),
+            [0, 0, 0],
+            Share::ratio(100_000, 100_000).unwrap(),
+        )),
+    };
+    let blur_rgba = draw(&blurred.encode(), u64::MAX).unwrap();
+    let blur_a = |x: u32, y: u32| blur_rgba.pixels[((y * blur_rgba.width + x) * 4 + 3) as usize];
+    assert_eq!(blur_a(12, 2), 0);
+    assert_eq!(blur_a(12, 22), 0);
+    assert!(blur_a(12, 19) > blur_a(12, 16));
+    assert!(blur_a(12, 16) > blur_a(12, 10));
+
+    let huge_blur = Picture {
+        width: 4,
+        height: 4,
+        scene: Scene::InnerShadow(InnerShadow::new(
+            vec![rect_outline(0, 0, 4, 4)],
+            Place {
+                x: PixelLength::ZERO,
+                y: PixelLength::ZERO,
+            },
+            PixelLength(500 * SUBPIXELS),
+            [0, 0, 0],
+            Share::ratio(100_000, 100_000).unwrap(),
+        )),
+    };
+    assert_eq!(draw(&huge_blur.encode(), 4_096), Err(DrawError::Limit));
+}
+
+#[test]
+fn encodes_and_draws_3d_pie_slice_outlines() {
+    let mut outlined = picture();
+    let Scene::Pie(pie) = &mut outlined.scene else {
+        panic!("expected Pie");
+    };
+    pie.slices[0].outline = Some((PixelLength(2 * SUBPIXELS), [255, 0, 0]));
+    pie.slices[2].outline = Some((PixelLength(2 * SUBPIXELS), [255, 255, 255]));
+    pie.slices[2].explosion = 20;
+
+    let bytes = outlined.encode();
+    let decoded = bytes::read(&bytes).expect("outlined pie should round-trip");
+    assert_eq!(decoded, outlined);
+
+    let rgba = draw(&bytes, u64::MAX).expect("outlined pie should draw");
+    let count_rgb = |target: [u8; 3]| {
+        rgba.pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] == 255 && px[..3] == target)
+            .count()
+    };
+    assert!(count_rgb([255, 0, 0]) > 500, "red outline pixels missing");
+    assert!(
+        count_rgb([255, 255, 255]) > 200,
+        "white outline pixels missing"
+    );
 }

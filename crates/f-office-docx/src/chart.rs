@@ -220,6 +220,16 @@ pub struct Columns {
     /// out as an automatic value axis title that stands at the top of the axis
     /// ([`TitleAlong::BelowTop`]), or `None`.
     pub unit_label: Option<Box<AxisTitle>>,
+    /// Whether the target's `ChartUnitLabel` quirk enabled drawing the chart's display unit
+    /// labels ([`Self::unit_label`] and [`SecondaryValueAxis::unit_label`]).
+    pub draw_unit_labels: bool,
+    /// Plot area fill and border (`c:spPr` of `c:plotArea`), drawn under `ChartStyleLook::StyleTwo`.
+    pub plot_area_look: Option<Box<ShapeLook>>,
+    /// Legend box fill and border (`c:spPr` of `c:legend`), drawn under `ChartStyleLook::StyleTwo`.
+    pub legend_box_look: Option<Box<ShapeLook>>,
+    /// Optional explicit `<c:ser><c:spPr><a:ln>` outline for each bar/column series, in series
+    /// order, drawn under `ChartStyleLook::StyleTwo`.
+    pub series_outlines: Vec<Option<ShapeLook>>,
 }
 
 impl Columns {
@@ -246,28 +256,33 @@ impl Columns {
             )
     }
 
-    /// Puts the unit label of the value axis ([`Columns::unit_label`]) in as the chart's value
-    /// axis title, on an automatic plot area of a chart without a value axis title whose
-    /// secondary axis shows no unit label; whether it did.
+    /// Enables drawing the parsed display unit labels ([`Columns::unit_label`] and
+    /// [`SecondaryValueAxis::unit_label`]) on an automatic plot area when every value axis that
+    /// shows a unit label has one in a supported form; returns whether every shown unit label
+    /// will be drawn.
     pub(crate) fn label_units_at_top(&mut self) -> bool {
-        let secondary_label = self
+        if self.plot_place != PlotPlace::Automatic {
+            return false;
+        }
+        let primary_shows = self.display_units.is_some_and(|units| units.label);
+        let secondary_shows = self
             .secondary_axis
             .as_ref()
             .and_then(|axis| axis.display_units)
             .is_some_and(|units| units.label);
-        if secondary_label || self.plot_place != PlotPlace::Automatic {
+        let primary_ok = !primary_shows
+            || (matches!(self.axis_titles, AxisTitles::Drawn { .. })
+                && !matches!(self.group, ChartGroup::Bars { .. })
+                && self.unit_label.is_some());
+        let secondary_ok = !secondary_shows
+            || self
+                .secondary_axis
+                .as_ref()
+                .is_some_and(|axis| axis.unit_label.is_some());
+        if !(primary_ok && secondary_ok) {
             return false;
         }
-        let AxisTitles::Drawn { value, .. } = &mut self.axis_titles else {
-            return false;
-        };
-        if value.is_some() {
-            return false;
-        }
-        let Some(label) = self.unit_label.take() else {
-            return false;
-        };
-        *value = Some(label);
+        self.draw_unit_labels = primary_shows || secondary_shows;
         true
     }
 
@@ -377,6 +392,9 @@ pub struct SecondaryValueAxis {
     pub display_units: Option<DisplayUnits>,
     /// The title of the secondary right value axis (`c:title`), when drawn.
     pub title: Option<SecondaryAxisTitle>,
+    /// The display unit label of the secondary right value axis (`c:dispUnitsLbl`), when parsed
+    /// in a supported form.
+    pub unit_label: Option<Box<AxisTitle>>,
 }
 
 /// The title of a secondary right value axis (`c:valAx` at `axPos="r"`), with its reading
@@ -608,6 +626,21 @@ pub enum ChartGroup {
         /// Drop lines and high-low lines, when present (`c:dropLines`, `c:hiLowLines`).
         extras: Option<Box<LineExtras>>,
     },
+    /// 2-D areas (`c:areaChart` with `standard`, `stacked`, or `percentStacked` grouping): each
+    /// series a filled polygon closed against the category-axis crossing (or stacked onto the
+    /// previous series), with optional per-series outlines and drop lines.
+    Areas {
+        /// How the area series stack (`Clustered` for standard unstacked, `Stacked`, or
+        /// `PercentStacked`).
+        stacking: BarStacking,
+        /// Whether categories sit at tick edges (`midCat`, Word's default for area charts) or at
+        /// band centers (`between`).
+        mid_cat: bool,
+        /// Optional explicit outline stroke (`c:spPr/a:ln`) for each series, in series order.
+        outlines: Vec<Option<ShapeLook>>,
+        /// Drop lines, when present (`c:dropLines`).
+        drop_lines: Option<Box<ShapeLook>>,
+    },
     /// Scatter points of lines and markers (`c:scatterChart` with
     /// `c:scatterStyle val="lineMarker"`, or `smoothMarker` on a target that draws smooth lines):
     /// each series' points at their x values across and
@@ -700,6 +733,7 @@ impl ChartGroup {
             | Self::Bars { .. }
             | Self::Columns3D { .. }
             | Self::Lines { .. }
+            | Self::Areas { .. }
             | Self::Pie { .. }
             | Self::Doughnut { .. }
             | Self::Combo { .. } => true,
@@ -716,17 +750,18 @@ impl ChartGroup {
             | Self::Columns3D { stacking, .. }
             | Self::Combo { stacking, .. } => Some(stacking),
             Self::Lines { .. }
+            | Self::Areas { .. }
             | Self::Scatter { .. }
             | Self::Pie { .. }
             | Self::Doughnut { .. } => None,
         }
     }
 
-    /// How a line or combination group stacks its line series (`Clustered` for standard unstacked,
-    /// `Stacked`, or `PercentStacked`), or `None` for another chart group.
+    /// How a line, area, or combination group stacks its line/area series (`Clustered` for
+    /// standard unstacked, `Stacked`, or `PercentStacked`), or `None` for another chart group.
     pub(crate) const fn line_stacking(&self) -> Option<BarStacking> {
         match *self {
-            Self::Lines { stacking, .. } => Some(stacking),
+            Self::Lines { stacking, .. } | Self::Areas { stacking, .. } => Some(stacking),
             Self::Combo { line_stacking, .. } => Some(line_stacking),
             Self::Columns { .. }
             | Self::Bars { .. }
@@ -735,6 +770,11 @@ impl ChartGroup {
             | Self::Pie { .. }
             | Self::Doughnut { .. } => None,
         }
+    }
+
+    /// Whether category points lie at tick edges (`midCat`) rather than band centers (`between`).
+    pub(crate) const fn is_mid_cat(&self) -> bool {
+        matches!(*self, Self::Areas { mid_cat: true, .. })
     }
 }
 
@@ -1078,18 +1118,21 @@ impl Columns {
             }
             ChartGroup::Combo { bar_count, .. } => self.series.get(..bar_count).unwrap_or_default(),
             ChartGroup::Lines { .. }
+            | ChartGroup::Areas { .. }
             | ChartGroup::Scatter { .. }
             | ChartGroup::Pie { .. }
             | ChartGroup::Doughnut { .. } => &[],
         }
     }
 
-    /// The line series of this chart: all series for `Lines`/`Scatter`, the trailing series
-    /// after `bar_count` for `Combo`, and empty otherwise.
+    /// The line or area series of this chart: all series for `Lines`/`Areas`/`Scatter`, the
+    /// trailing series after `bar_count` for `Combo`, and empty otherwise.
     #[must_use]
     pub(crate) fn line_series(&self) -> &[Series] {
         match self.group {
-            ChartGroup::Lines { .. } | ChartGroup::Scatter { .. } => &self.series,
+            ChartGroup::Lines { .. } | ChartGroup::Areas { .. } | ChartGroup::Scatter { .. } => {
+                &self.series
+            }
             ChartGroup::Combo { bar_count, .. } => self.series.get(bar_count..).unwrap_or_default(),
             ChartGroup::Columns { .. }
             | ChartGroup::Bars { .. }
@@ -1107,9 +1150,10 @@ impl Columns {
         let other_group = match self.group {
             ChartGroup::Scatter { .. } => ChartReason::Scatter,
             ChartGroup::Bars { .. } => ChartReason::HorizontalBars,
-            ChartGroup::Pie { .. } | ChartGroup::Doughnut { .. } | ChartGroup::Columns3D { .. } => {
-                ChartReason::OtherGroup
-            }
+            ChartGroup::Pie { .. }
+            | ChartGroup::Doughnut { .. }
+            | ChartGroup::Columns3D { .. }
+            | ChartGroup::Areas { .. } => ChartReason::OtherGroup,
             ChartGroup::Combo { .. } => ChartReason::NotOneGroup,
             ChartGroup::Columns {
                 stacking: BarStacking::Stacked | BarStacking::PercentStacked,
@@ -1151,14 +1195,12 @@ impl Columns {
     }
 
     /// Whether the rule of the labels' font lines draws the chart's axis titles: a chart without
-    /// one, or one whose titles the target draws ([`AxisTitles::Drawn`]) without a legend at the
-    /// left and without an unknown plot area layout.
+    /// one, or one whose titles the target draws ([`AxisTitles::Drawn`]) without an unknown plot
+    /// area layout.
     fn draws_axis_titles(&self) -> bool {
         match self.axis_titles {
             AxisTitles::Drawn { .. } if self.axis_titles == AxisTitles::NONE => true,
-            AxisTitles::Drawn { .. } => {
-                self.plot_place != PlotPlace::Other && self.legend != Some(LegendPlace::Left)
-            }
+            AxisTitles::Drawn { .. } => self.plot_place != PlotPlace::Other,
             AxisTitles::Other => false,
         }
     }
@@ -1464,6 +1506,7 @@ enum MarkupPointLabel {
 /// Unresolved per-point `<c:dLbl>` properties.
 struct MarkupPointSpec {
     position: DataLabelPosition,
+    turn: DataLabelTurn,
     size: Option<i64>,
     font: Option<FontRef>,
     fill: Box<Look<Option<DrawColor>>>,
@@ -1543,6 +1586,8 @@ enum LabelMarkup {
         bubble_size: bool,
         /// Where they stand.
         position: DataLabelPosition,
+        /// Quarter-turn orientation from `<c:txPr><a:bodyPr rot="..." vert="..."/>`.
+        turn: DataLabelTurn,
         /// The size that their text sets, in half-points.
         size: Option<i64>,
         /// The font that their text sets.
@@ -1559,6 +1604,8 @@ enum LabelMarkup {
         source_format: FormatCode,
         /// Which text parts and separator to show, plus own non-source-linked format code.
         parts: Box<MarkupLabelParts>,
+        /// Sparse per-point `<c:pt formatCode="...">` overrides when series labels are source-linked.
+        point_formats: Vec<(usize, FormatCode)>,
         /// Sparse per-point overrides (`(point_index, override)`).
         point_overrides: Vec<(usize, MarkupPointLabel)>,
     },
@@ -1596,6 +1643,7 @@ impl LabelMarkup {
                 show_default,
                 bubble_size,
                 position,
+                turn,
                 size,
                 font,
                 fill,
@@ -1604,6 +1652,7 @@ impl LabelMarkup {
                 format,
                 source_format,
                 parts,
+                point_formats,
                 point_overrides,
             } => {
                 if show_default && !drawn_at.contains(&position) {
@@ -1635,11 +1684,20 @@ impl LabelMarkup {
                 ) else {
                     return SeriesLabels::Other;
                 };
+                let Some(resolved_formats) = resolve_point_formats(
+                    point_formats,
+                    &resolved_points,
+                    show_default && show_val,
+                    rules,
+                ) else {
+                    return SeriesLabels::Other;
+                };
                 let fill = *fill;
                 warnings.extend(fill.warnings, std::convert::identity);
                 let (bold, italic) = emphasis.drawn(text.bold);
-                SeriesLabels::Values(DataLabelText {
+                SeriesLabels::Values(Box::new(DataLabelText {
                     position,
+                    turn,
                     size: text.size(size),
                     font: text.font(font),
                     bold,
@@ -1647,6 +1705,7 @@ impl LabelMarkup {
                     fill: fill.value,
                     insets,
                     format: val_format,
+                    point_formats: resolved_formats,
                     parts: DataLabelParts {
                         legend_key,
                         show_ser_name: show_ser,
@@ -1657,7 +1716,7 @@ impl LabelMarkup {
                     },
                     show_default,
                     point_overrides: resolved_points,
-                })
+                }))
             }
         }
     }
@@ -1811,6 +1870,7 @@ fn resolve_point_overrides(
                     PointLabelOverride::Custom(Box::new(PointLabelSpec {
                         label: DataLabelText {
                             position: effective_pos,
+                            turn: spec.turn,
                             size: text.size(spec.size),
                             font: text.font(spec.font),
                             bold,
@@ -1818,6 +1878,7 @@ fn resolve_point_overrides(
                             fill: fill.value,
                             insets: spec.insets,
                             format: val_format,
+                            point_formats: Vec::new(),
                             parts: DataLabelParts {
                                 legend_key,
                                 show_ser_name: show_ser,
@@ -1990,13 +2051,36 @@ fn push_rich_text(parts: &mut Vec<RichLabelPart>, text: &str) {
     }
 }
 
+/// Resolves per-point `<c:pt formatCode="...">` overrides for points drawn by series-level
+/// value labels (skipping points already overridden or deleted in `overrides`).
+fn resolve_point_formats(
+    point_formats: Vec<(usize, FormatCode)>,
+    overrides: &[(usize, PointLabelOverride)],
+    active: bool,
+    rules: PlotRules,
+) -> Option<Vec<(usize, LabelFormat)>> {
+    if !active || point_formats.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut resolved = Vec::with_capacity(point_formats.len());
+    for (idx, code) in point_formats {
+        if overrides.iter().any(|(i, _)| *i == idx) {
+            continue;
+        }
+        resolved.push((idx, code.decided(rules, LabelPlace::Data)?));
+    }
+    Some(resolved)
+}
+
 /// Series-level `<c:dLbls>` defaults inherited by `<c:dLbl>` overrides when omitted.
 struct SeriesLabelDefaults<'a> {
     format: &'a FormatCode,
     source_format: &'a FormatCode,
+    point_formats: &'a [(usize, FormatCode)],
     own_format: Option<&'a FormatCode>,
     separator: Option<&'a str>,
     emphasis: Emphasis,
+    turn: DataLabelTurn,
     size: Option<i64>,
     font: Option<&'a FontRef>,
     insets: Edges<Length>,
@@ -2055,7 +2139,22 @@ fn read_point_label(
         return Some((idx, MarkupPointLabel::Deleted));
     }
     let own_format = own_num_fmt(doc, point);
-    let format = own_format.clone().unwrap_or_else(|| series.format.clone());
+    let explicitly_linked = doc.child(point, C, "numFmt").is_some_and(|n| {
+        doc.attribute(n, None, "sourceLinked")
+            .is_some_and(f_office_drawingml::boolean)
+    });
+    let pt_source = series
+        .point_formats
+        .iter()
+        .find(|(i, _)| *i == idx)
+        .map_or(series.source_format, |(_, code)| code);
+    let format = own_format.clone().unwrap_or_else(|| {
+        if explicitly_linked || series.own_format.is_none() {
+            pt_source.clone()
+        } else {
+            series.format.clone()
+        }
+    });
     let separator = doc
         .child(point, C, "separator")
         .map(|sep| doc.text_content(sep))
@@ -2063,6 +2162,7 @@ fn read_point_label(
     let body = doc
         .child(point, C, "txPr")
         .and_then(|text| doc.child(text, A, "bodyPr"));
+    let turn = DataLabelTurn::of_point(doc, point, body, series.turn);
     let insets = if body.is_some() {
         body_insets(reader, body, CHART_DATA_LABEL_INSETS)
     } else {
@@ -2078,12 +2178,13 @@ fn read_point_label(
         idx,
         MarkupPointLabel::Custom(Box::new(MarkupPointSpec {
             position,
+            turn,
             size: text_size(reader, point).or(series.size),
             font: text_font(doc, point).or_else(|| series.font.cloned()),
             fill: Box::new(fill),
             insets,
             format,
-            source_format: series.source_format.clone(),
+            source_format: pt_source.clone(),
             parts: MarkupLabelParts {
                 legend_key,
                 show_ser_name,
@@ -2117,6 +2218,7 @@ fn label_markup(
     reader: &mut PartReader,
     labels: Option<NodeId>,
     source: &FormatCode,
+    point_formats: &[(usize, FormatCode)],
 ) -> LabelMarkup {
     let doc = reader.doc;
     let Some(labels) = labels else {
@@ -2155,6 +2257,7 @@ fn label_markup(
     let body = doc
         .child(labels, C, "txPr")
         .and_then(|text| doc.child(text, A, "bodyPr"));
+    let turn = DataLabelTurn::of_body(doc, body).unwrap_or_default();
     let size = text_size(reader, labels);
     let font = text_font(doc, labels);
     let insets = body_insets(reader, body, CHART_DATA_LABEL_INSETS);
@@ -2162,9 +2265,11 @@ fn label_markup(
     let defaults = SeriesLabelDefaults {
         format: &format,
         source_format: source,
+        point_formats,
         own_format: own_format.as_ref(),
         separator: separator.as_deref(),
         emphasis,
+        turn,
         size,
         font: font.as_ref(),
         insets,
@@ -2177,10 +2282,16 @@ fn label_markup(
         };
         point_overrides.push(entry);
     }
+    let linked_point_formats = if own_format.is_none() {
+        point_formats.to_vec()
+    } else {
+        Vec::new()
+    };
     LabelMarkup::Values {
         show_default,
         bubble_size: show_bubble,
         position,
+        turn,
         size,
         font,
         fill: Box::new(text_fill(doc, labels)),
@@ -2201,6 +2312,7 @@ fn label_markup(
             separator,
             own_format,
         }),
+        point_formats: linked_point_formats,
         point_overrides,
     }
 }
@@ -2699,7 +2811,7 @@ pub enum SeriesLabels {
     /// Its values alone, at the default position or the outer end of its bars
     /// (`c:dLblPos val="outEnd"`), in General: the form that F-Office draws where the target's
     /// quirk `ChartDataLabels` says so.
-    Values(DataLabelText),
+    Values(Box<DataLabelText>),
     /// Data labels in another form, which F-Office does not draw: other parts of a label's text,
     /// a label of one point (`c:dLbl`), another position or number format, or a legend key.
     Other,
@@ -2884,12 +2996,61 @@ pub struct PointLabelSpec {
     pub layout: PointLabelLayout,
 }
 
+/// Quarter-turn orientation of a data label's text (`rot` or `vert` of `<c:txPr><a:bodyPr>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DataLabelTurn {
+    /// Upright horizontal text (default, `rot="0"`, or `vert="horz"`).
+    #[default]
+    None,
+    /// Turned 90 degrees counterclockwise (`rot="-5400000"` or `vert="vert270"`), reading upward.
+    Upward,
+    /// Turned 90 degrees clockwise (`rot="5400000"` or `vert="vert"`), reading downward.
+    Downward,
+}
+
+impl DataLabelTurn {
+    /// Reads the quarter-turn orientation of a data label text body `body` (`<a:bodyPr>`),
+    /// returning `None` when `body` is absent or sets neither `vert` nor a recognized `rot`.
+    fn of_body(doc: &Document, body: Option<NodeId>) -> Option<Self> {
+        let body = body?;
+        match doc.attribute(body, None, "vert") {
+            Some("vert270") => return Some(Self::Upward),
+            Some("vert") => return Some(Self::Downward),
+            Some("horz") | None => {}
+            Some(_) => return Some(Self::None),
+        }
+        match doc
+            .attribute(body, None, "rot")
+            .and_then(f_office_drawingml::integer)
+        {
+            Some(TITLE_UPWARD_TURN) => Some(Self::Upward),
+            Some(TITLE_DOWNWARD_TURN) => Some(Self::Downward),
+            Some(0) => Some(Self::None),
+            Some(_) | None => None,
+        }
+    }
+
+    /// Reads a per-point `<c:dLbl>` turn from its `<c:txPr><a:bodyPr>` or `<c:tx><c:rich><a:bodyPr>`,
+    /// falling back to `fallback` when neither sets a turn.
+    fn of_point(doc: &Document, point: NodeId, body: Option<NodeId>, fallback: Self) -> Self {
+        let rich_body = doc
+            .child(point, C, "tx")
+            .and_then(|tx| doc.child(tx, C, "rich"))
+            .and_then(|rich| doc.child(rich, A, "bodyPr"));
+        Self::of_body(doc, body)
+            .or_else(|| Self::of_body(doc, rich_body))
+            .unwrap_or(fallback)
+    }
+}
+
 /// What the data labels that show a series' values set of their text: their own `a:defRPr`, else
 /// the chart text's ([`ChartText`]), and the insets of their text box.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataLabelText {
     /// Where the labels stand (`c:dLblPos`).
     pub position: DataLabelPosition,
+    /// Quarter-turn orientation (`rot` or `vert` of `<c:txPr><a:bodyPr>`).
+    pub turn: DataLabelTurn,
     /// The size, in half-points.
     pub size: i64,
     /// The font.
@@ -2906,12 +3067,26 @@ pub struct DataLabelText {
     /// The label format in which they write their values: their own `c:numFmt`, else that of
     /// the series' cache.
     pub format: LabelFormat,
+    /// Sparse per-point `<c:pt formatCode="...">` overrides for source-linked series value labels.
+    pub point_formats: Vec<(usize, LabelFormat)>,
     /// Which text parts and separator to display.
     pub parts: DataLabelParts,
     /// Whether points without an entry in `point_overrides` draw the series-level label.
     pub show_default: bool,
     /// Sparse per-point `<c:dLbl>` overrides indexed by point index (`c:idx`).
     pub point_overrides: Vec<(usize, PointLabelOverride)>,
+}
+
+impl DataLabelText {
+    /// Returns the effective value format for point `index` (per-point `<c:pt formatCode>` when
+    /// source-linked and present, else the series-level `self.format`).
+    #[must_use]
+    pub(crate) fn format_for(&self, index: usize) -> &LabelFormat {
+        self.point_formats
+            .iter()
+            .find(|(idx, _)| *idx == index)
+            .map_or(&self.format, |(_, format)| format)
+    }
 }
 
 /// A number as Word writes it in a cache (`c:v`): `digits` × 10^`exponent`.
@@ -3147,6 +3322,8 @@ struct ChartModel {
     blanks: BlankPoints,
     /// The chart area's fill and line (`c:spPr` of `c:chartSpace`).
     area: ElementLook,
+    /// Optional plot area fill and border (`c:spPr` of `c:plotArea`).
+    plot_area_look: Option<ShapeLook>,
     /// Normalized Office chart style (`1..=48`, with omitted style defaulting to `2` and
     /// Office 2010 `c14:style` `101..=148` mapped by subtracting 100) plus whether the part
     /// writes only a non-2 Office 2007 `c:style` without `c14:style` (`legacy_lines`), in which
@@ -3716,12 +3893,27 @@ enum Group {
     Bars(Bars),
     /// A line chart (`c:lineChart`).
     Lines(Lines),
+    /// A 2-D area chart (`c:areaChart`).
+    Areas(Areas),
     /// A scatter chart (`c:scatterChart`).
     Scatter(Scatter),
     /// A pie chart (`c:pieChart`).
     Pie(pie::PieGroup),
     /// A doughnut chart (`c:doughnutChart`).
     Doughnut(pie::DoughnutGroup),
+}
+
+/// A 2-D area chart (`c:areaChart`, ECMA-376 Part 1, 21.2.2.4).
+struct Areas {
+    /// How the series stack (`standard` -> `Clustered`, `stacked`, `percentStacked`), `None` for
+    /// another grouping value.
+    grouping: Option<BarStacking>,
+    /// Optional `<c:dropLines>` look.
+    drop_lines: Option<ElementLook>,
+    /// The series in document order.
+    series: Vec<ChartSeries>,
+    /// Per-series explicit `<c:spPr><a:ln>` outline look, in series order.
+    outlines: Vec<ElementLook>,
 }
 
 /// A scatter chart (`c:scatterChart`, ECMA-376 Part 1, 21.2.2.161).
@@ -4066,6 +4258,8 @@ struct ChartSeries {
     no_fill: bool,
     /// Per-point `<c:dPt>` fills read from bar/column series.
     point_fills: Vec<pie::PointFill>,
+    /// Optional explicit `<c:spPr><a:ln>` outline for bar/column series.
+    outline: Option<ShapeLook>,
     /// Its name, as [`series_name`] reads it.
     name: Option<String>,
     /// Its cached values (`c:numCache` of `c:val`), as [`cached_values`] reads them.
@@ -4073,10 +4267,27 @@ struct ChartSeries {
     /// The format code of its cached values (`c:formatCode` of the cache), General without
     /// one.
     format: FormatCode,
+    /// Sparse per-point `<c:pt formatCode="...">` overrides differing from `format`.
+    point_formats: Vec<(usize, FormatCode)>,
     /// The categories of its points, as [`category_texts`] reads them.
     categories: CategoryCache,
     /// Its data labels, as [`label_markup`] reads them.
     labels: LabelMarkup,
+}
+
+impl ChartSeries {
+    /// Effective source format for a source-linked value axis: the first non-blank point's
+    /// `<c:pt formatCode="...">` override when present, else the cache header `self.format`.
+    fn axis_format(&self) -> &FormatCode {
+        let first_idx = match &self.values {
+            CachedValues::Points(points) => points.iter().position(Option::is_some).unwrap_or(0),
+            CachedValues::Uncached | CachedValues::Unread => 0,
+        };
+        self.point_formats
+            .iter()
+            .find(|(idx, _)| *idx == first_idx)
+            .map_or(&self.format, |(_, code)| code)
+    }
 }
 
 /// The categories read from a series' `<c:cat>` element.
@@ -4187,6 +4398,9 @@ struct Axis {
     unit_label: Option<OwnTitle>,
     /// Whether `<c:noMultiLvlLbl val="1"/>` flattens multi-level category labels on a category axis.
     no_multi_lvl_lbl: bool,
+    /// `<c:crossBetween>` on a value axis: `Some(true)` for `"midCat"`, `Some(false)` for
+    /// `"between"`, `None` when omitted.
+    cross_between: Option<bool>,
 }
 
 impl Axis {
@@ -4553,6 +4767,8 @@ struct Legend {
     layout: Option<ManualLayout>,
     /// Whether `<c:overlay>` lays the legend over the plot area without reserving plot room.
     overlay: bool,
+    /// Optional legend box fill and border (`c:spPr` of `c:legend`).
+    box_look: Option<ShapeLook>,
 }
 
 impl Legend {
@@ -4641,19 +4857,10 @@ impl ChartModel {
             .into_iter()
             .map(|(node, kind)| Axis::read(reader, node, kind))
             .collect();
-        let legend = doc.child(chart, C, "legend").map(|legend| Legend {
-            position: val_case(reader, legend, "legendPos", LEGEND_POSITION)
-                .unwrap_or(LegendPosition::Right),
-            label_size: text_size(reader, legend),
-            font: text_font(doc, legend),
-            fill: text_fill(doc, legend),
-            text: LegendText::read(reader, legend),
-            layout: doc
-                .child(legend, C, "layout")
-                .and_then(|layout| doc.child(layout, C, "manualLayout"))
-                .map(|manual| ManualLayout::read(reader, manual)),
-            overlay: Flag::of(doc, legend, "overlay").reads_on(reader.missing_chart_flags(), false),
-        });
+        let legend = doc
+            .child(chart, C, "legend")
+            .map(|node| read_legend_markup(reader, node));
+        let plot_area_look = read_box_sppr(doc, plot);
         let area_props = doc.child(space, C, "spPr");
         let mut warnings = Warnings::new();
         let area = ShapeLook::read(doc, (area_props, None), &mut warnings);
@@ -4696,7 +4903,33 @@ impl ChartModel {
                 .map(|table| DataTableMarkup::read(reader, table)),
             blanks: BlankPoints::read(doc, chart),
             area,
+            plot_area_look,
         })
+    }
+}
+
+/// Reads an element's optional `<c:spPr>` fill and line without emitting chart warnings.
+fn read_box_sppr(doc: &Document, parent: NodeId) -> Option<ShapeLook> {
+    doc.child(parent, C, "spPr")
+        .map(|p| columns_area(ShapeLook::read(doc, (Some(p), None), &mut Warnings::new())))
+}
+
+/// Reads a `<c:legend>` element's placement, text style, manual layout, and box `<c:spPr>`.
+fn read_legend_markup(reader: &mut PartReader, legend: NodeId) -> Legend {
+    let doc = reader.doc;
+    Legend {
+        position: val_case(reader, legend, "legendPos", LEGEND_POSITION)
+            .unwrap_or(LegendPosition::Right),
+        label_size: text_size(reader, legend),
+        font: text_font(doc, legend),
+        fill: text_fill(doc, legend),
+        text: LegendText::read(reader, legend),
+        layout: doc
+            .child(legend, C, "layout")
+            .and_then(|layout| doc.child(layout, C, "manualLayout"))
+            .map(|manual| ManualLayout::read(reader, manual)),
+        overlay: Flag::of(doc, legend, "overlay").reads_on(reader.missing_chart_flags(), false),
+        box_look: read_box_sppr(doc, legend),
     }
 }
 
@@ -4716,15 +4949,7 @@ impl Group {
             .collect();
         let group_labels = doc.child(node, C, "dLbls");
         if doc.is(node, C, "lineChart") {
-            let grouping = match doc
-                .child(node, C, "grouping")
-                .and_then(|grouping| doc.attribute(grouping, None, "val"))
-            {
-                None | Some("standard") => Some(BarStacking::Clustered),
-                Some("stacked") => Some(BarStacking::Stacked),
-                Some("percentStacked") => Some(BarStacking::PercentStacked),
-                Some(_) => None,
-            };
+            let grouping = line_or_area_grouping(doc, node);
             let extras = LineExtrasMarkup::read(doc, node);
             let shows_markers =
                 Flag::of(doc, node, "marker").reads_on(reader.missing_chart_flags(), false);
@@ -4744,6 +4969,13 @@ impl Group {
                 settings,
                 ax_ids: axis_ids_of(doc, node),
             }));
+        }
+        if doc.is(node, C, "areaChart") {
+            return Ok(Self::Areas(Areas::read(
+                reader,
+                node,
+                (series, group_labels),
+            )));
         }
         if doc.is(node, C, "scatterChart") {
             return Ok(Self::Scatter(Scatter::read(
@@ -4963,7 +5195,20 @@ impl ChartSeries {
             .and_then(|patt| PatternFill::read(doc, patt, &mut warnings));
         let index = read_value(reader, ser, "idx", point_number);
         let format = cache_format(doc, ser, values);
-        let labels = label_markup(reader, doc.child(ser, C, "dLbls").or(group_labels), &format);
+        let point_formats = cache_point_formats(doc, ser, values, &format);
+        let labels = label_markup(
+            reader,
+            doc.child(ser, C, "dLbls").or(group_labels),
+            &format,
+            &point_formats,
+        );
+        let outline = doc
+            .child(ser, C, "spPr")
+            .filter(|&props| {
+                doc.child(props, A, "ln")
+                    .is_some_and(|ln| doc.child(ln, A, "noFill").is_none())
+            })
+            .map(|props| ShapeLook::read_line(doc, Some(props), &mut Warnings::new()));
         Self {
             index,
             fill: Warned::new(fill, warnings),
@@ -4972,9 +5217,11 @@ impl ChartSeries {
             fill_written,
             no_fill,
             point_fills: Vec::new(),
+            outline,
             name: series_name(doc, ser),
             values: cached_values(reader, ser, values),
             format,
+            point_formats,
             categories: category_texts(reader, ser),
             labels,
         }
@@ -5486,6 +5733,14 @@ impl Axis {
             unit_label: unit_label.flatten(),
             no_multi_lvl_lbl: Flag::of(doc, node, "noMultiLvlLbl")
                 .reads_on(reader.missing_chart_flags(), false),
+            cross_between: doc
+                .child(node, C, "crossBetween")
+                .and_then(|child| doc.attribute(child, None, "val"))
+                .and_then(|v| match v {
+                    "midCat" => Some(true),
+                    "between" => Some(false),
+                    _ => None,
+                }),
         }
     }
 }
@@ -5595,9 +5850,11 @@ impl Part {
             &mut warnings,
         )?;
         omit_uncached_series(&mut group, &mut drawn_series, rules)?;
-        let (category_axis, value_axis, secondary_val_axis, axis_text) =
-            drawn_axes(chart.axes, &chart.text, (&group, &line_ax_ids, rules))?;
-        set_scatter_x_scale(&mut group, &category_axis);
+        let (category_axis, value_axis, secondary_val_axis, axis_text) = drawn_axes(
+            chart.axes,
+            (&mut group, &line_ax_ids, &drawn_series),
+            (&chart.text, rules),
+        )?;
         let legend = drawn_legend(chart.legend, &chart.text);
         group_limits(x_format.as_ref(), &category_axis)?;
         let secondary_axis = build_secondary_axis(
@@ -5611,27 +5868,17 @@ impl Part {
         let category_crossing =
             category_crossing(&group, (category_axis.crosses, value_axis.crosses), rules);
         let value_format = value_format(&group, &value_axis, &drawn_series, rules);
-        let first_categories = first_categories(&group, &drawn_series);
-        let series = drawn_series_of(
-            drawn_series,
-            vary_by_category,
-            ((&group, chart.blanks), rules, &chart.text, style_palette),
+        let resolved = resolve_series_table(
+            (drawn_series, vary_by_category),
+            (&group, &category_axis, chart.blanks, chart.data_table),
+            (rules, plot_place, &chart.text, style_palette, style),
             &mut warnings,
         )?;
-        let (categories, data_table) = resolve_categories_and_data_table(
-            &series,
-            chart.data_table,
-            (rules, plot_place, &group, &chart.text, style),
-            &mut warnings,
-        )?;
-        let (category_names, category_levels) =
-            category_names_and_levels(first_categories, &category_axis, categories, rules);
         extend_warnings(
             &mut warnings,
             [legend.fill.warnings, axis_text.titles.warnings],
         );
-        let scale = value_axis.set_scale();
-        let display_units = value_axis.display_units;
+        let (scale, display_units) = (value_axis.set_scale(), value_axis.display_units);
         let (lines, category_label_fill, value_label_fill) = drawn_lines(
             chart.area,
             (category_axis, value_axis),
@@ -5641,9 +5888,12 @@ impl Part {
         let part = Self {
             area: lines.area,
             columns: Columns {
-                other_labels: series.iter().any(|s| s.labels == SeriesLabels::Other),
-                series,
-                categories,
+                other_labels: resolved
+                    .series
+                    .iter()
+                    .any(|s| s.labels == SeriesLabels::Other),
+                series: resolved.series,
+                categories: resolved.categories,
                 group,
                 title,
                 legend: legend.place,
@@ -5662,8 +5912,8 @@ impl Part {
                 category_crossing,
                 axis_titles: axis_text.titles.value,
                 value_format,
-                category_names,
-                category_levels,
+                category_names: resolved.category_names,
+                category_levels: resolved.category_levels,
                 value_label_fill,
                 category_label_fill,
                 legend_font: legend.font,
@@ -5671,13 +5921,97 @@ impl Part {
                 legend_text: legend.text,
                 axis_forms: axis_text.forms,
                 secondary_axis,
-                data_table,
+                data_table: resolved.data_table,
                 display_units,
                 unit_label: axis_text.unit_label,
+                draw_unit_labels: false,
+                plot_area_look: box_look_when(axis_lines, chart.plot_area_look),
+                legend_box_look: box_look_when(axis_lines, legend.box_look),
+                series_outlines: resolved.series_outlines,
             },
         };
         Ok(Warned::new(part, warnings))
     }
+}
+
+/// Drawn series, outlines, category names/levels, and optional data table for [`Part::of`].
+struct ResolvedSeries {
+    series: Vec<Series>,
+    series_outlines: Vec<Option<ShapeLook>>,
+    categories: usize,
+    data_table: Option<Box<DataTable>>,
+    category_names: Option<Vec<String>>,
+    category_levels: Option<CategoryLevels>,
+}
+
+/// Resolves drawn series, bar outlines, category labels, and optional data table for a chart part.
+fn resolve_series_table(
+    (mut drawn_series, vary_by_category): (Vec<ChartSeries>, bool),
+    (group, category_axis, blanks, data_table_markup): (
+        &ChartGroup,
+        &Axis,
+        BlankPoints,
+        Option<DataTableMarkup>,
+    ),
+    (rules, plot_place, text, style_palette, style): (
+        PlotRules,
+        PlotPlace,
+        &ChartText,
+        Option<StylePalette>,
+        StyleLineMode,
+    ),
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Result<ResolvedSeries, ChartReason> {
+    let first_categories = first_categories(group, &drawn_series);
+    let series_outlines = bar_series_outlines(group, &mut drawn_series, rules);
+    let series = drawn_series_of(
+        drawn_series,
+        vary_by_category,
+        ((group, blanks), rules, text, style_palette),
+        warnings,
+    )?;
+    let (categories, data_table) = resolve_categories_and_data_table(
+        &series,
+        data_table_markup,
+        (rules, plot_place, group, text, style),
+        warnings,
+    )?;
+    let (category_names, category_levels) =
+        category_names_and_levels(first_categories, category_axis, categories, rules);
+    Ok(ResolvedSeries {
+        series,
+        series_outlines,
+        categories,
+        data_table,
+        category_names,
+        category_levels,
+    })
+}
+
+/// Boxes an optional chart element `<c:spPr>` look when style looks are enabled.
+fn box_look_when(enabled: bool, look: Option<ShapeLook>) -> Option<Box<ShapeLook>> {
+    enabled.then_some(look).flatten().map(Box::new)
+}
+
+/// Extracts per-series bar/column `<c:ser><c:spPr><a:ln>` outlines under `ChartStyleLook::StyleTwo`.
+fn bar_series_outlines(
+    group: &ChartGroup,
+    series: &mut [ChartSeries],
+    rules: PlotRules,
+) -> Vec<Option<ShapeLook>> {
+    if !rules.draws_style_look() {
+        return Vec::new();
+    }
+    let count = match group {
+        ChartGroup::Columns { .. } | ChartGroup::Bars { .. } => series.len(),
+        ChartGroup::Combo { bar_count, .. } => (*bar_count).min(series.len()),
+        _ => return Vec::new(),
+    };
+    series
+        .iter_mut()
+        .take(count)
+        .map(|one| one.outline.take())
+        .collect()
 }
 
 /// Resolves style-look flags, palettes, and line mode for `style` under `rules`.
@@ -5721,7 +6055,11 @@ fn resolve_categories_and_data_table(
         )
         && matches!(
             group,
-            ChartGroup::Columns { .. } | ChartGroup::Lines { .. } | ChartGroup::Combo { .. }
+            ChartGroup::Columns { .. }
+                | ChartGroup::Columns3D { .. }
+                | ChartGroup::Lines { .. }
+                | ChartGroup::Areas { .. }
+                | ChartGroup::Combo { .. }
         );
     let unequal = rules.draws_blank_points()
         && !matches!(
@@ -5914,6 +6252,8 @@ struct DrawnLegend {
     layout: LegendBox,
     /// Whether the legend overlays the plot area without reserving room.
     overlay: bool,
+    /// Optional legend box fill and border (`c:spPr` of `c:legend`).
+    box_look: Option<ShapeLook>,
 }
 
 /// The group of a drawn case with its series ([`drawn_group`]).
@@ -5968,6 +6308,9 @@ fn drawn_group(
                 x_format: None,
                 line_ax_ids: Vec::new(),
             });
+        }
+        Ok([Group::Areas(areas)]) => {
+            return drawn_areas(areas, style_palette, rules, warnings);
         }
         Ok([Group::Scatter(scatter)]) => {
             if !rules.draws_scatter() {
@@ -6039,6 +6382,104 @@ fn drawn_group(
         group,
         series,
         vary_by_category,
+        x_format: None,
+        line_ax_ids: Vec::new(),
+    })
+}
+
+/// Reads `<c:grouping val="..."/>` of a line or area chart group (`standard` default).
+fn line_or_area_grouping(doc: &Document, node: NodeId) -> Option<BarStacking> {
+    match doc
+        .child(node, C, "grouping")
+        .and_then(|grouping| doc.attribute(grouping, None, "val"))
+    {
+        None | Some("standard") => Some(BarStacking::Clustered),
+        Some("stacked") => Some(BarStacking::Stacked),
+        Some("percentStacked") => Some(BarStacking::PercentStacked),
+        Some(_) => None,
+    }
+}
+
+impl Areas {
+    /// Reads a 2-D `<c:areaChart>` group from `node`.
+    fn read(
+        reader: &mut PartReader,
+        node: NodeId,
+        (series, group_labels): (Vec<NodeId>, Option<NodeId>),
+    ) -> Self {
+        let doc = reader.doc;
+        let grouping = line_or_area_grouping(doc, node);
+        let drop_lines = doc
+            .child(node, C, "dropLines")
+            .map(|drop| line_look(doc, drop));
+        let outlines = series.iter().map(|&ser| line_look(doc, ser)).collect();
+        let series = series
+            .into_iter()
+            .map(|ser| {
+                ChartSeries::read(reader, (ser, group_labels), |_, props| Some(props), "val")
+            })
+            .collect();
+        Self {
+            grouping,
+            drop_lines,
+            series,
+            outlines,
+        }
+    }
+}
+
+/// Applies resolved axis properties onto `group` (`Scatter` x-scale and `Areas` `crossBetween`).
+fn apply_group_axis_settings(group: &mut ChartGroup, category_axis: &Axis, value_axis: &Axis) {
+    set_scatter_x_scale(group, category_axis);
+    if let ChartGroup::Areas { mid_cat, .. } = group {
+        *mid_cat = value_axis.cross_between.unwrap_or(true);
+    }
+}
+
+/// Resolves a 2-D `<c:areaChart>` group under `rules` and `style_palette`, failing closed on
+/// targets without the style look or with unknown grouping.
+fn drawn_areas(
+    areas: Areas,
+    style_palette: Option<StylePalette>,
+    rules: PlotRules,
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Result<DrawnGroup, ChartReason> {
+    if !rules.draws_style_look() {
+        return Err(ChartReason::OtherGroup);
+    }
+    let stacking = rules.bar_stacking(areas.grouping)?;
+    let mut series = areas.series;
+    if let Some(palette) = style_palette {
+        let count = series.len();
+        for (index, one) in series.iter_mut().enumerate() {
+            if !one.fill_written {
+                let color =
+                    style_color_for(palette, index, count).ok_or(ChartReason::StyleColors)?;
+                one.fill = Warned::new(Some(color), Warnings::new());
+            }
+        }
+    }
+    let mut outlines = Vec::with_capacity(areas.outlines.len());
+    for outline in areas.outlines {
+        let written = outline.written;
+        let resolved = outline.drawn(StyleLineMode::None, (Geometry::Line, None));
+        extend_warnings(warnings, [resolved.warnings]);
+        outlines.push(written.then_some(resolved.value));
+    }
+    let drop_lines = areas.drop_lines.map(|drop| {
+        let resolved = drop.drawn(StyleLineMode::Tinted, (Geometry::Line, None));
+        extend_warnings(warnings, [resolved.warnings]);
+        Box::new(resolved.value)
+    });
+    Ok(DrawnGroup {
+        group: ChartGroup::Areas {
+            stacking,
+            mid_cat: true,
+            outlines,
+            drop_lines,
+        },
+        series,
+        vary_by_category: false,
         x_format: None,
         line_ax_ids: Vec::new(),
     })
@@ -6157,6 +6598,10 @@ fn retain_group_looks(group: &mut ChartGroup, keep: &[bool]) -> Result<(), Chart
         ChartGroup::Lines { looks, .. } => {
             let mut it = keep.iter().copied();
             looks.retain(|_| it.next().unwrap_or(false));
+        }
+        ChartGroup::Areas { outlines, .. } => {
+            let mut it = keep.iter().copied();
+            outlines.retain(|_| it.next().unwrap_or(false));
         }
         ChartGroup::Combo {
             bar_count, looks, ..
@@ -6280,9 +6725,10 @@ fn drawn_series_of(
     ) in series.into_iter().enumerate()
     {
         let is_bar = match group {
-            ChartGroup::Columns { .. } | ChartGroup::Bars { .. } | ChartGroup::Columns3D { .. } => {
-                true
-            }
+            ChartGroup::Columns { .. }
+            | ChartGroup::Bars { .. }
+            | ChartGroup::Columns3D { .. }
+            | ChartGroup::Areas { .. } => true,
             ChartGroup::Combo { bar_count, .. } => series_index < *bar_count,
             ChartGroup::Lines { .. }
             | ChartGroup::Scatter { .. }
@@ -6323,7 +6769,10 @@ fn drawn_series_of(
 /// Data label positions supported for a series in `group` (`is_bar` distinguishes bar series
 /// from line series in a combo chart).
 const fn drawn_label_positions(group: &ChartGroup, is_bar: bool) -> &'static [DataLabelPosition] {
-    if matches!(group, ChartGroup::Columns3D { .. }) {
+    if matches!(
+        group,
+        ChartGroup::Columns3D { .. } | ChartGroup::Areas { .. }
+    ) {
         &[DataLabelPosition::Default]
     } else if is_bar {
         match group.stacking() {
@@ -6351,6 +6800,7 @@ fn drawn_legend(legend: Option<Legend>, text: &ChartText) -> DrawnLegend {
             text: LegendText::default(),
             layout: LegendBox::Automatic,
             overlay: false,
+            box_look: None,
         };
     };
     DrawnLegend {
@@ -6364,6 +6814,7 @@ fn drawn_legend(legend: Option<Legend>, text: &ChartText) -> DrawnLegend {
             .as_ref()
             .map_or(LegendBox::Automatic, ManualLayout::legend_box),
         overlay: legend.overlay,
+        box_look: legend.box_look,
     }
 }
 
@@ -6392,23 +6843,38 @@ struct AxisText {
 /// of a drawn case: not one category axis and one value axis, or for a scatter group not its x
 /// axis and its value axis ([`x_and_y`]), an axis that the target does not draw in its form, or
 /// a scale of the value axis that F-Office does not draw.
+/// Whether the first drawn series carries string or multi-level string categories (for text-mode
+/// `<c:dateAx>` resolution).
+fn has_text_categories(series: &[ChartSeries]) -> bool {
+    series.first().is_some_and(|s| {
+        matches!(
+            s.categories,
+            CategoryCache::Strings(_) | CategoryCache::MultiLevel(_)
+        )
+    })
+}
+
 fn drawn_axes(
     axes: Vec<Axis>,
-    text: &ChartText,
-    (group, line_ax_ids, rules): (&ChartGroup, &[String], PlotRules),
+    (group, line_ax_ids, series): (&mut ChartGroup, &[String], &[ChartSeries]),
+    (text, rules): (&ChartText, PlotRules),
 ) -> Result<(Axis, Axis, Option<Axis>, AxisText), ChartReason> {
+    let text_categories = has_text_categories(series);
     let (mut category_axis, mut value_axis, secondary_axis) = match group {
         ChartGroup::Scatter { .. } => {
             let (x, y) = x_and_y(axes)?;
             (x, y, None)
         }
-        ChartGroup::Combo { .. } if axes.len() > 2 => combo_secondary_axes(axes, line_ax_ids)?,
+        ChartGroup::Combo { .. } if axes.len() > 2 => {
+            combo_secondary_axes(axes, line_ax_ids, text_categories)?
+        }
         ChartGroup::Columns { .. }
         | ChartGroup::Bars { .. }
         | ChartGroup::Columns3D { .. }
         | ChartGroup::Lines { .. }
+        | ChartGroup::Areas { .. }
         | ChartGroup::Combo { .. } => {
-            let (cat, val) = category_and_value(axes).ok_or(ChartReason::Axes)?;
+            let (cat, val) = category_and_value(axes, text_categories).ok_or(ChartReason::Axes)?;
             (cat, val, None)
         }
         // Pies and doughnuts have no axes and their own drawn cases.
@@ -6435,6 +6901,7 @@ fn drawn_axes(
             ChartGroup::Columns { .. }
                 | ChartGroup::Bars { .. }
                 | ChartGroup::Lines { .. }
+                | ChartGroup::Areas { .. }
                 | ChartGroup::Scatter { .. }
                 | ChartGroup::Combo { .. }
         );
@@ -6460,6 +6927,7 @@ fn drawn_axes(
         titles: Warned::new(titles, warnings),
         unit_label,
     };
+    apply_group_axis_settings(group, &category_axis, &value_axis);
     Ok((category_axis, value_axis, secondary_axis, axis_text))
 }
 
@@ -6497,29 +6965,28 @@ fn check_value_scale(axis: &Axis) -> Result<(), ChartReason> {
 }
 
 /// Resolves the 4 axes of a combination chart with a secondary right value axis: primary
-/// `(catAx b, valAx l)` for the column group, plus secondary `(deleted catAx b/t, valAx r)`
-/// referenced by `line_ax_ids`.
+/// `(catAx/dateAx b, valAx l)` for the column group, plus secondary `(deleted catAx/dateAx b/t,
+/// valAx r)` referenced by `line_ax_ids`.
 fn combo_secondary_axes(
     axes: Vec<Axis>,
     line_ax_ids: &[String],
+    text_categories: bool,
 ) -> Result<(Axis, Axis, Option<Axis>), ChartReason> {
     let (mut pri_cat, mut pri_val, mut sec_cat, mut sec_val) = (None, None, None, None);
     for axis in axes {
-        match (axis.kind, axis.place, axis.deleted) {
-            (AxisKind::Category, Some(AxisPlace::Bottom), false) if pri_cat.is_none() => {
-                pri_cat = Some(axis);
+        if is_text_category_axis(&axis, text_categories) {
+            match (axis.place, axis.deleted) {
+                (Some(AxisPlace::Bottom), false) if pri_cat.is_none() => pri_cat = Some(axis),
+                (Some(AxisPlace::Bottom | AxisPlace::Top), true) if sec_cat.is_none() => {
+                    sec_cat = Some(axis);
+                }
+                _ => return Err(ChartReason::Axes),
             }
-            (AxisKind::Category, Some(AxisPlace::Bottom | AxisPlace::Top), true)
-                if sec_cat.is_none() =>
-            {
-                sec_cat = Some(axis);
-            }
-            (AxisKind::Value, Some(AxisPlace::Left), _) if pri_val.is_none() => {
-                pri_val = Some(axis);
-            }
-            (AxisKind::Value, Some(AxisPlace::Right), _) if sec_val.is_none() => {
-                sec_val = Some(axis);
-            }
+            continue;
+        }
+        match (axis.kind, axis.place) {
+            (AxisKind::Value, Some(AxisPlace::Left)) if pri_val.is_none() => pri_val = Some(axis),
+            (AxisKind::Value, Some(AxisPlace::Right)) if sec_val.is_none() => sec_val = Some(axis),
             _ => return Err(ChartReason::Axes),
         }
     }
@@ -6586,6 +7053,13 @@ fn build_secondary_axis(
                 .ok_or(ChartReason::AxisTitle)?,
         ),
     };
+    let unit_label = if rules.draws_axis_titles() && !sec.deleted {
+        sec.unit_label
+            .and_then(|label| label.unit_label(text, warnings))
+            .map(Box::new)
+    } else {
+        None
+    };
     warnings.extend(sec.label_fill.warnings, std::convert::identity);
     Ok(Some(Box::new(SecondaryValueAxis {
         scale,
@@ -6597,6 +7071,7 @@ fn build_secondary_axis(
         labels_hidden,
         display_units: sec.display_units,
         title,
+        unit_label,
     })))
 }
 
@@ -6638,6 +7113,7 @@ fn axis_forms(
                     | ChartGroup::Bars { .. }
                     | ChartGroup::Columns3D { .. }
                     | ChartGroup::Lines { .. }
+                    | ChartGroup::Areas { .. }
                     | ChartGroup::Combo { .. }
             )
             && rules.draws_low_labels(),
@@ -6689,15 +7165,34 @@ fn x_and_y(axes: Vec<Axis>) -> Result<(Axis, Axis), ChartReason> {
     Ok((x, y))
 }
 
-/// The one category axis and the one value axis of `axes`, or `None` when it has another
-/// number of either.
-fn category_and_value(axes: Vec<Axis>) -> Option<(Axis, Axis)> {
+/// Whether `axis` acts as a text category axis: `<c:catAx>` always, or an unscaled `minMax`
+/// `<c:dateAx>` when the chart's series carry string or multi-level string categories
+/// (`text_categories`).
+fn is_text_category_axis(axis: &Axis, text_categories: bool) -> bool {
+    match axis.kind {
+        AxisKind::Category => true,
+        AxisKind::Date => {
+            text_categories
+                && axis.scaling.min.is_none()
+                && axis.scaling.max.is_none()
+                && axis.scaling.log_base.is_none()
+                && axis.scaling.orientation == Orientation::MinMax
+        }
+        AxisKind::Value | AxisKind::Series => false,
+    }
+}
+
+/// The one category axis (`catAx`, or text-category `dateAx`) and the one value axis of `axes`,
+/// or `None` when it has another number of either.
+fn category_and_value(axes: Vec<Axis>, text_categories: bool) -> Option<(Axis, Axis)> {
     let (mut category, mut value) = (None, None);
     for axis in axes {
-        let slot = match axis.kind {
-            AxisKind::Category => &mut category,
-            AxisKind::Value => &mut value,
-            AxisKind::Date | AxisKind::Series => continue,
+        let slot = if is_text_category_axis(&axis, text_categories) {
+            &mut category
+        } else if axis.kind == AxisKind::Value {
+            &mut value
+        } else {
+            continue;
         };
         if slot.replace(axis).is_some() {
             return None;
@@ -6790,12 +7285,10 @@ fn value_format(
     let percent_format = percent_default
         .then(|| FormatCode("0%".to_owned()).decided(rules, place))
         .flatten();
-    match series.first() {
+    match series.first().map(ChartSeries::axis_format) {
         None => percent_format.or_else(|| FormatCode::general().decided(rules, place)),
-        Some(first) if first.format.is_general() => {
-            percent_format.or_else(|| first.format.decided(rules, place))
-        }
-        Some(first) => first.format.decided(rules, place),
+        Some(first) if first.is_general() => percent_format.or_else(|| first.decided(rules, place)),
+        Some(first) => first.decided(rules, place),
     }
 }
 
@@ -6829,6 +7322,33 @@ fn cache_format(doc: &Document, ser: NodeId, values: &str) -> FormatCode {
         .map_or_else(FormatCode::general, |code| {
             FormatCode(doc.text_content(code).trim_matches(['\r', '\n']).to_owned())
         })
+}
+
+/// Sparse per-point `<c:pt idx="..." formatCode="...">` overrides inside a series' `<c:numCache>`
+/// whose format code is non-empty and differs from the cache header `base`.
+fn cache_point_formats(
+    doc: &Document,
+    ser: NodeId,
+    values: &str,
+    base: &FormatCode,
+) -> Vec<(usize, FormatCode)> {
+    let Some(cache) = doc
+        .child(ser, C, values)
+        .and_then(|val| doc.child(val, C, "numRef"))
+        .and_then(|num| doc.child(num, C, "numCache"))
+    else {
+        return Vec::new();
+    };
+    doc.child_elements(cache)
+        .filter(|&n| doc.is(n, C, "pt"))
+        .filter_map(|pt| {
+            let idx = doc.attribute(pt, None, "idx").and_then(point_number)?;
+            let code = doc
+                .attribute(pt, None, "formatCode")?
+                .trim_matches(['\r', '\n']);
+            (!code.is_empty() && code != base.0).then(|| (idx, FormatCode(code.to_owned())))
+        })
+        .collect()
 }
 
 /// The cached values of a series (`c:numCache` of its child `values`, such as `c:val`), as
@@ -7311,11 +7831,11 @@ fn shown_title(reader: &mut PartReader, node: NodeId, placeholder: OwnText) -> O
 
 /// The text of each line of the chart's own title `node` whose rich text has `paragraphs` and
 /// whose own text properties write `own_default`: each paragraph's runs (splitting embedded
-/// newlines into separate lines), or the cached text of its reference (`c:strRef`). Returns
-/// [`OwnText::Lines`] when all runs share uniform resolved properties, [`OwnText::Styled`] when
-/// runs differ in size, bold, italic, font, or fill, and `None` for a title that F-Office does
-/// not draw (one without text of its own, or one whose rich text holds a line break element or
-/// a field).
+/// newlines and `<a:br/>` line-break elements into separate lines), or the cached text of its
+/// reference (`c:strRef`). Returns [`OwnText::Lines`] when all runs share uniform resolved
+/// properties, [`OwnText::Styled`] when runs differ in size, bold, italic, font, or fill, and
+/// `None` for a title that F-Office does not draw (one without text of its own, or one whose
+/// rich text holds an unsupported element such as a field).
 fn title_lines(
     reader: &mut PartReader,
     node: NodeId,
@@ -7372,8 +7892,9 @@ fn lines_are_uniform(lines: &[RawTitleLine]) -> bool {
 }
 
 /// Reads the runs of title paragraph `paragraph` (inheriting `paragraph`'s `defRPr` and
-/// `own_default`), splitting embedded `\n` into separate [`RawTitleLine`]s, or returns `None`
-/// when `paragraph` holds something other than runs and paragraph properties.
+/// `own_default`), splitting embedded `\n` and `<a:br/>` elements into separate
+/// [`RawTitleLine`]s, or returns `None` when `paragraph` holds something other than runs, line
+/// breaks, and paragraph properties.
 fn read_paragraph_runs(
     reader: &mut PartReader,
     paragraph: NodeId,
@@ -7402,6 +7923,21 @@ fn read_paragraph_runs(
                 .child(child, A, "t")
                 .map_or_default(|t| doc.text_content(t));
             push_split_run(&text, &props, default_size, &mut current, out);
+        } else if doc.is(child, A, "br") {
+            let br_size = doc
+                .child(child, A, "rPr")
+                .and_then(|props| TitleProps::read(reader, props, &mut warnings).size)
+                .or(default_size);
+            if current.runs.is_empty() && current.default_size.is_none() {
+                current.default_size = br_size;
+            }
+            out.push(std::mem::replace(
+                &mut current,
+                RawTitleLine {
+                    runs: Vec::new(),
+                    default_size: br_size,
+                },
+            ));
         } else if !(doc.is(child, A, "pPr") || doc.is(child, A, "endParaRPr")) {
             return None;
         }
@@ -7492,6 +8028,10 @@ impl Columns {
             data_table: None,
             display_units: None,
             unit_label: None,
+            draw_unit_labels: false,
+            plot_area_look: None,
+            legend_box_look: None,
+            series_outlines: Vec::new(),
         }
     }
 }

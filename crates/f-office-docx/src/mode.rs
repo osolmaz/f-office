@@ -210,6 +210,13 @@ impl ModeRules {
         self.level == TableLevel::Nested || self.holds_from(params::EDGE_ALIGNED_MODE)
     }
 
+    /// Whether turned table cells (`btLr` / `tbRl`) keep their far-side cell margin when aligning
+    /// content across the cell (`TURNED_FAR_MARGIN_MODE`).
+    #[must_use]
+    pub fn keeps_turned_far_margin(self) -> bool {
+        self.holds_from(params::TURNED_FAR_MARGIN_MODE)
+    }
+
     /// Whether justified lines shrink their spaces (`COMPRESSING_MODE`).
     #[must_use]
     pub fn shrinks_justified_spaces(self) -> bool {

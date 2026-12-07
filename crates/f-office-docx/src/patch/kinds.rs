@@ -112,6 +112,7 @@ pub(super) fn of_file(data: &[u8]) -> Option<Kind> {
         ImageFormat::Tiff => "image/tiff",
         ImageFormat::Emf => "image/x-emf",
         ImageFormat::Wmf => "image/x-wmf",
+        ImageFormat::Svg => "image/svg+xml",
         _ => return None,
     };
     Some(Kind {

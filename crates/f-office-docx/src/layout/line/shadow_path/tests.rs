@@ -5,7 +5,7 @@ use f_office_units::Length;
 
 use super::{DevicePlace, at, item};
 use crate::text::{DrawnShadow, Face, ShadowForm};
-use crate::{ChosenFace, FaceMetrics, FamilyName, Fonts, OutlineCommand, OutlineError};
+use crate::{ChosenFace, FamilyName, Fonts, OutlineCommand, OutlineError};
 
 /// A font whose glyph 1 is a square of 500 units from the origin up and right, whose glyph 2
 /// has no outline, and whose em is 1,000 units.
@@ -47,41 +47,7 @@ fn units(value: i64) -> Length {
 }
 
 fn face() -> Face {
-    Face {
-        font: f_office_fonts::FontId::from_index(0),
-        metrics: FaceMetrics {
-            units_per_em: 1_000,
-            ..FaceMetrics::default()
-        },
-        size: units(10_000),
-        line_size: units(10_000),
-        single_line: crate::text::SingleLine::of(crate::quirks::LineHeight::TakesHheaLine),
-        color: Rgb::BLACK,
-        lines: crate::text::RunLines::default(),
-        background: None,
-        background_source: crate::text::BackgroundSource::Shading,
-        rise: Length::ZERO,
-        raised: Length::ZERO,
-        math: crate::text::MathFace::default(),
-        outline: None,
-        text_fill: crate::text::DrawnTextFill::Solid,
-        effect: false,
-        shadow_room: crate::text::ShadowRoom::default(),
-        shadow: None,
-        glow: None,
-        reflection: None,
-        relief: None,
-        kerned: false,
-        east_asian_script: None,
-        ligatures: false,
-        scale: None,
-        border: crate::text::RunBorder::None,
-        border_room: Length::ZERO,
-        border_spec: None,
-        balance_width: crate::text::BalanceWidth::AverageWidth,
-        math_symbol: None,
-        standing: crate::text::Standing::default(),
-    }
+    Face::for_tests(units(10_000))
 }
 
 fn point(x: i64, y: i64) -> Point {

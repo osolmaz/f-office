@@ -54,6 +54,8 @@ pub(super) struct PassOutput {
     pub(super) drawings: Vec<Rc<InlineDrawing>>,
     /// The endnotes in the order of their first references.
     pub(super) endnotes: Vec<super::notes::NumberedNote>,
+    /// Number of leading entries in [`Self::endnotes`] already flushed at earlier section ends.
+    pub(super) flushed_endnotes: usize,
     /// The wraps of the drawings placed from a page or its margins in this pass.
     pub(super) found: PageWraps,
     /// The later anchors found in this pass ([`super::LaterAnchors`]), each by its paragraph

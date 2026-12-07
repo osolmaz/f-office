@@ -207,6 +207,15 @@ pub const NO_BREAK_SHARE_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 /// - status: measured
 pub const RTL_WRAP_SPACE_DROP_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 
+/// The lowest compatibility mode in which Word keeps the far-side cell margin (the right margin
+/// for `btLr` and the left margin for `tbRl`) when aligning turned table-cell content across the
+/// cell. In earlier modes, the far-side margin beyond half the far-side border width (or the full
+/// far-side margin in spaced tables) is added back to the alignment room.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const TURNED_FAR_MARGIN_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
 /// The lowest compatibility mode in which a justified line of a paragraph aligned `lowKashida`
 /// no longer lengthens one joint of each of its last words that can take a kashida, where the
 /// quirk `KashidaJustification` says so: from it, the line lengthens its joints after a seen,
@@ -392,6 +401,14 @@ pub const CHART_AXIS_UNITS: [i64; 3] = [1, 2, 5];
 /// - unit: thousandths of the largest value
 /// - status: measured
 pub const CHART_AXIS_HEADROOM: i64 = 1_050;
+
+/// Ratio `[numerator, denominator]` (`5/6`) above which an unstacked automatic value axis whose
+/// values all share a sign moves its inner bound away from zero (`least - span / 2` for positive
+/// data, `most + span / 2` for negative data) instead of anchoring at zero.
+///
+/// - unit: ratio `[numerator, denominator]`
+/// - status: measured
+pub const CHART_AXIS_NONZERO_RATIO: [i64; 2] = [5, 6];
 
 /// The most major units from zero to the top of a value axis' automatic scale.
 ///

@@ -402,6 +402,16 @@ impl Line {
         self.placed.is_empty() && self.end == LineEnd::PageBreak
     }
 
+    /// Whether the line holds no visible pieces (at most sizing struts) and ends at a column break.
+    #[must_use]
+    pub fn holds_only_column_break(&self) -> bool {
+        self.end == LineEnd::ColumnBreak
+            && self
+                .placed
+                .iter()
+                .all(|placed| matches!(placed.piece, Piece::Strut(_)))
+    }
+
     /// The index of the first line of a paragraph broken into `lines`: 0, or, when the
     /// paragraph holds more than page breaks, the count of the leading page breaks that
     /// `breaks` puts before its first line: the first of them or all of them.
@@ -675,12 +685,26 @@ pub struct Frame {
     /// How far the blank halves of the punctuation on a justified line of East Asian text may
     /// shrink so that more text fits, or `None` where punctuation keeps its width.
     pub punctuation: Option<Compression>,
+    /// Whether shrinkable spaces shrink down to a quarter of their scaled face size on every
+    /// alignment under pre-mode-15 `compressPunctuation` (or `compressPunctuationAndJapaneseKana`).
+    pub ea_space_shrink: EastAsianSpaceShrink,
     /// How a line may end at an automatic hyphenation point ([`AUTOMATIC_HYPHEN`]), or `None`
     /// where the paragraph's words have none.
     pub hyphenation: Option<Hyphenation>,
     /// What line breaking does when a trailing mark of [`Kinsoku::hangs`] overflows a line whose
     /// preceding pieces fit (`w:overflowPunct`).
     pub overflow_punct: OverflowPunct,
+}
+
+/// Whether pre-mode-15 `compressPunctuation` shrinks spaces down to a quarter of their scaled
+/// face size on every alignment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EastAsianSpaceShrink {
+    /// No pre-mode-15 East Asian space shrinking.
+    #[default]
+    Off,
+    /// Shrink each shrinkable space down to `scaled_face_size / 4` on every alignment.
+    QuarterFace,
 }
 
 /// What line breaking does when a trailing mark of [`Kinsoku::hangs`] overflows a line whose
@@ -986,14 +1010,12 @@ pub enum ShrinkCap {
 
 impl ShrinkCap {
     /// The most that a line may run past its width for `word` in all, when `mark_em` is the em
-    /// of the line's widest mark: under [`ShrinkCap::Line`], half the word's em, or the width of
-    /// the word up to its last piece that is not a space less the word's lead when that is more,
-    /// so that the word starts at least its lead before the width. The word's em is the full em
-    /// of its first full-width character, or `mark_em` when it has none. The lead is nothing when
-    /// the word's first character is a mark that keeps its blank half and that the script of its
-    /// run lets hang ([`hangs_in_its_script`]), half its em when it is another full-width
-    /// character, and its whole advance when it is another character, such as a digit.
-    fn reach(self, word: &[Piece], mark_em: Length) -> Option<Length> {
+    /// of the line's widest mark and `prev_half` is half the advance of the piece placed
+    /// immediately before `word` (with no intervening space): under [`ShrinkCap::Line`], a single
+    /// non-hanging glyph reaches at most `prev_half` (capped at its width), or half the word's em
+    /// when `prev_half` is `None`; otherwise half the word's em or `width - lead` when that is
+    /// more.
+    fn reach(self, word: &[Piece], mark_em: Length, prev_half: Option<Length>) -> Option<Length> {
         let end = word.iter().rposition(|piece| !is_trailing_space(piece))?;
         let pieces = word.get(..=end)?;
         match self {
@@ -1031,16 +1053,16 @@ impl ShrinkCap {
                     _ => Length::ZERO,
                 };
                 let width: Length = pieces.iter().map(advance).sum::<Length>() - last_auto;
+                if pieces.len() == 1
+                    && lead > Length::ZERO
+                    && let Some(prev_half) = prev_half
+                {
+                    return Some(prev_half.min(width));
+                }
                 Some(half.max(width - lead))
             }
             Self::EachHalf => None,
         }
-    }
-
-    /// Whether an opening mark that starts a line gives up its blank half: under
-    /// [`ShrinkCap::EachHalf`] only.
-    const fn line_start_opens(self) -> bool {
-        matches!(self, Self::EachHalf)
     }
 
     /// The pieces of `word` whose blank halves count: all of them, or under [`ShrinkCap::Line`]
@@ -1264,6 +1286,22 @@ impl Compression {
         };
         punct_part + auto_part
     }
+}
+
+/// Summed pre-mode-15 space-shrink room of non-breaking spaces (`SpaceKind::NoBreak`) inside
+/// `word` before its trailing spaces.
+fn word_nbsp_shrink(word: &[Piece]) -> Length {
+    let Some(end) = word.iter().rposition(|piece| !is_trailing_space(piece)) else {
+        return Length::ZERO;
+    };
+    word.get(..=end)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::Glyph(g) if g.space == SpaceKind::NoBreak => Some(g.ea_space_shrink),
+            _ => None,
+        })
+        .sum()
 }
 
 /// Whether `g` carries a compressible East Asian automatic space: Korean (`ko-KR`) runs do not
@@ -1516,6 +1554,7 @@ fn break_pieces(pieces: &[Piece], frame: &Frame) -> Vec<Line> {
         blank: Halves::default(),
         auto_space: Length::ZERO,
         auto_space_count: 0,
+        ea_space_shrink: Length::ZERO,
         line_em: Length::ZERO,
         hyphen_lines: 0,
         ends_at_point: false,
@@ -1586,6 +1625,9 @@ struct Breaker<'a> {
     auto_space: Length,
     /// Number of non-zero East Asian automatic space gaps contributing to [`Self::auto_space`].
     auto_space_count: usize,
+    /// Summed pre-mode-15 `compressPunctuation` space-shrink room placed after the last tab and
+    /// first non-space piece.
+    ea_space_shrink: Length,
     /// Widest full-width character em placed on the line after the last tab, used as a fallback
     /// for [`ShrinkCap::reach`] when the line has compressible automatic spaces but no punctuation
     /// marks.
@@ -1677,6 +1719,7 @@ impl Breaker<'_> {
         self.blank = Halves::default();
         self.auto_space = Length::ZERO;
         self.auto_space_count = 0;
+        self.ea_space_shrink = Length::ZERO;
         self.line_em = Length::ZERO;
         self.hyphen_lines = if std::mem::take(&mut self.ends_at_point) {
             self.hyphen_lines + 1
@@ -1926,7 +1969,7 @@ impl Breaker<'_> {
         // Spaces that follow a word stay on its line, even one that runs past its width
         // because its spaces shrink (or, from compatibility mode 15, because an inline object
         // overflowed the line), so that no wrapped line starts with them.
-        let room = self.shrink.max(
+        let room = self.shrink.max(self.ea_space_shrink).max(
             self.frame
                 .shrink
                 .of_natural(self.first_line_indent() + self.x)
@@ -2233,11 +2276,34 @@ impl Breaker<'_> {
     }
 
     /// How far the line may run past its width for `word`, which stands at `place` in its
-    /// paragraph, because its punctuation, `word`'s own included, shrinks.
+    /// paragraph, because its punctuation, automatic spaces, or pre-mode-15 shrinkable spaces
+    /// shrink.
     fn punctuation_over(&self, word: &[Piece], place: WordPlace) -> Length {
-        let Some(compression) = self.frame.punctuation else {
-            return Length::ZERO;
+        let ea_space_cap = if self.frame.ea_space_shrink == EastAsianSpaceShrink::QuarterFace {
+            self.ea_space_shrink + word_nbsp_shrink(word)
+        } else {
+            Length::ZERO
         };
+        let Some(compression) = self.frame.punctuation else {
+            return if ea_space_cap > Length::ZERO {
+                self.line_cap_reach(word, Length::ZERO)
+                    .map_or(ea_space_cap, |reach| ea_space_cap.min(reach))
+            } else {
+                Length::ZERO
+            };
+        };
+        self.compression_over(compression, word, place, ea_space_cap)
+    }
+
+    /// Computes compression budget for `word` under active `compression`, adding `ea_space_cap`
+    /// and applying the pre-mode-15 reach limit under [`ShrinkCap::Line`].
+    fn compression_over(
+        &self,
+        compression: Compression,
+        word: &[Piece],
+        place: WordPlace,
+        ea_space_cap: Length,
+    ) -> Length {
         let (rest, trimmed) = match trailing_closing_half(word, compression.trailing_trim) {
             Some((last, half)) => (word.get(..last).unwrap_or(&[]), half),
             None => (
@@ -2257,22 +2323,7 @@ impl Breaker<'_> {
         let (word_auto, word_auto_count) = word_auto_space(word, compression.cap);
         let auto_long = self.auto_space + word_auto;
         let auto_long_count = self.auto_space_count + word_auto_count;
-        let line_em = if self.line_em > Length::ZERO {
-            self.line_em
-        } else {
-            word.iter()
-                .filter_map(|piece| match piece {
-                    Piece::Glyph(g) if !g.label && CharacterClass::FullWidthCell.contains(g.ch) => {
-                        Some(
-                            g.punctuation_half
-                                .full_em(g.advance - g.trailing_auto_space),
-                        )
-                    }
-                    _ => None,
-                })
-                .max()
-                .unwrap_or(Length::ZERO)
-        };
+        let line_em = self.compression_line_em(word);
         let reach_em = if halves.em > Length::ZERO {
             halves.em
         } else if auto_long > Length::ZERO {
@@ -2293,11 +2344,69 @@ impl Breaker<'_> {
             self.stretch(),
         );
         let cap = halves.total_em.div_toward_zero(2) + auto_long.div_toward_zero(2);
-        let over = trimmed + (compressed + centered_quarter).min(cap);
-        compression
-            .cap
-            .reach(word, reach_em)
-            .map_or(over, |reach| over.min(reach))
+        let mut over = trimmed + (compressed + centered_quarter).min(cap);
+        if compression.cap == ShrinkCap::Line {
+            over += ea_space_cap;
+            self.line_cap_reach(word, reach_em)
+                .map_or(over, |reach| over.min(reach))
+        } else {
+            over
+        }
+    }
+
+    /// Widest full-width character em on the line or in `word`, used as a fallback reach em.
+    fn compression_line_em(&self, word: &[Piece]) -> Length {
+        if self.line_em > Length::ZERO {
+            return self.line_em;
+        }
+        word.iter()
+            .filter_map(|piece| match piece {
+                Piece::Glyph(g) if !g.label && CharacterClass::FullWidthCell.contains(g.ch) => {
+                    Some(
+                        g.punctuation_half
+                            .full_em(g.advance - g.trailing_auto_space),
+                    )
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(Length::ZERO)
+    }
+
+    /// Pre-mode-15 (`ShrinkCap::Line`) reach cap for `word` after the pieces already placed on the
+    /// line: when trailing space(s) precede `word`, the line before those spaces must fit within
+    /// the line width (`trailing_spaces + visible_word_width`); otherwise [`ShrinkCap::Line`] uses
+    /// half the preceding piece's advance for a single non-hanging glyph.
+    fn line_cap_reach(&self, word: &[Piece], reach_em: Length) -> Option<Length> {
+        let trailing_spaces: Length = self
+            .line
+            .placed
+            .iter()
+            .rev()
+            .take_while(|p| is_trailing_space(&p.piece))
+            .map(|p| p.advance)
+            .sum();
+        if trailing_spaces > Length::ZERO {
+            let end = word.iter().rposition(|piece| !is_trailing_space(piece))?;
+            let pieces = word.get(..=end)?;
+            let last_auto = match pieces.last() {
+                Some(Piece::Glyph(g)) => g.trailing_auto_space,
+                _ => Length::ZERO,
+            };
+            let visible: Length = pieces.iter().map(advance).sum::<Length>() - last_auto;
+            return Some(trailing_spaces + visible);
+        }
+        let prev_half = self
+            .line
+            .placed
+            .iter()
+            .rev()
+            .find(|p| p.advance > Length::ZERO)
+            .and_then(|p| match p.piece {
+                Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..) => None,
+                _ => Some(p.advance.div_toward_zero(2)),
+            });
+        ShrinkCap::Line.reach(word, reach_em, prev_half)
     }
 
     /// The trailing East Asian automatic space on the last placed piece of the current line,
@@ -2613,21 +2722,41 @@ impl Breaker<'_> {
             self.blank = Halves::default();
             self.auto_space = Length::ZERO;
             self.auto_space_count = 0;
+            self.ea_space_shrink = Length::ZERO;
         } else if !is_space(&piece) {
+            self.record_ea_space_shrink(piece);
             self.stretching = true;
             if let Piece::Glyph(g) = piece {
                 self.record_glyph_spacing(g);
             }
-        } else if self.stretching && stretches_plain(&piece) {
-            self.shrink += self.frame.shrink.of(advance);
-            self.spaces += advance;
-            self.space_count += 1;
+        } else if self.stretching {
+            self.record_stretched_space(piece, advance);
         }
         self.counted += counted(&piece);
         if self.blank_counts(&piece) {
             let marks = self.frame.punctuation.map_or(BlankMarks::All, |c| c.marks);
             self.blank = self.blank.and(Halves::of(&[piece], marks));
         }
+    }
+
+    /// Accumulates `ea_space_shrink` for an interior shrinkable space piece (plain or NBSP).
+    fn record_ea_space_shrink(&mut self, piece: Piece) {
+        if self.stretching
+            && shrinks_space(&piece)
+            && let Piece::Glyph(g) = piece
+        {
+            self.ea_space_shrink += g.ea_space_shrink;
+        }
+    }
+
+    /// Accumulates stretched-space and pre-mode-15 space-shrink totals for an interior space piece.
+    fn record_stretched_space(&mut self, piece: Piece, advance: Length) {
+        if stretches_plain(&piece) {
+            self.shrink += self.frame.shrink.of(advance);
+            self.spaces += advance;
+            self.space_count += 1;
+        }
+        self.record_ea_space_shrink(piece);
     }
 
     /// Records the full-width em and compressible East Asian automatic space of a placed glyph.
@@ -2645,7 +2774,8 @@ impl Breaker<'_> {
     }
 
     /// Whether the blank half of `piece`, the piece just placed, counts on this line: an opening
-    /// mark that starts the line counts only where the shrink cap lets it.
+    /// mark that starts the line (including after leading ASCII spaces) never gives up its blank
+    /// half.
     fn blank_counts(&self, piece: &Piece) -> bool {
         let opens_line = matches!(piece, Piece::Glyph(g) if opening_mark(g.ch))
             && self
@@ -2655,9 +2785,7 @@ impl Breaker<'_> {
                 .rev()
                 .skip(1)
                 .all(|p| is_space(&p.piece));
-        self.frame
-            .punctuation
-            .is_none_or(|c| !opens_line || c.cap.line_start_opens())
+        !opens_line
     }
 }
 
@@ -2875,15 +3003,7 @@ fn ends_word_after(
     let Some(Piece::Glyph(next)) = next else {
         return false;
     };
-    if is_trailing_space_char(next.ch)
-        && matches!(
-            next.space,
-            SpaceKind::Free
-                | SpaceKind::Balanced
-                | SpaceKind::BalancedStretch
-                | SpaceKind::BalancedShrink
-        )
-    {
+    if is_trailing_space_char(next.ch) && next.space.is_breakable() {
         return false;
     }
     if next.shaped_break == crate::text::ShapedBreak::Before {
@@ -3048,7 +3168,10 @@ fn close_line_borders(line: &mut Line) {
 
 /// Shows a soft hyphen at the end of a line as a hyphen-minus with its width, and an automatic
 /// hyphenation point there as [`LINE_END_HYPHEN`], and records which the line shows; and drops
-/// those inside the line, which show nothing.
+/// those inside the line, which show nothing. An unbroken soft hyphen (`w:softHyphen`) inside the
+/// line marks the next glyph in reading order with [`crate::text::LeftOutBefore::FormatCharacter`]
+/// so targets under `FormatCharacterObjects::StartsObject` start a new PDF text object there
+/// without restarting device steps.
 fn settle_soft_hyphens(line: &mut Line, wrapped: bool) {
     if wrapped
         && let Some(last) = line.placed.last_mut()
@@ -3065,8 +3188,28 @@ fn settle_soft_hyphens(line: &mut Line, wrapped: bool) {
         last.advance = g.advance;
         line.hyphen = Some(hyphen);
     }
-    line.placed
-        .retain(|p| !matches!(p.piece, Piece::Glyph(g) if is_hyphen_point(g.ch)));
+    let mut after_soft_hyphen = false;
+    line.placed.retain_mut(|p| match &mut p.piece {
+        Piece::Glyph(g) if is_hyphen_point(g.ch) => {
+            if g.ch == SOFT_HYPHEN {
+                after_soft_hyphen = true;
+            }
+            false
+        }
+        Piece::Glyph(g) => {
+            if after_soft_hyphen {
+                g.left_out_before = crate::text::LeftOutBefore::FormatCharacter;
+                after_soft_hyphen = false;
+            }
+            true
+        }
+        _ => {
+            if p.advance != Length::ZERO {
+                after_soft_hyphen = false;
+            }
+            true
+        }
+    });
 }
 
 /// Whether the segment after a tab, up to the next tab or break, contains any right-to-left
@@ -3423,35 +3566,15 @@ const fn is_trailing_space_char(ch: char) -> bool {
 pub fn is_trailing_space(piece: &Piece) -> bool {
     matches!(
         piece,
-        Piece::Glyph(g)
-            if is_trailing_space_char(g.ch)
-                && matches!(
-                    g.space,
-                    SpaceKind::Free
-                        | SpaceKind::Balanced
-                        | SpaceKind::BalancedStretch
-                        | SpaceKind::BalancedShrink
-                )
+        Piece::Glyph(g) if is_trailing_space_char(g.ch) && g.space.is_breakable()
     )
 }
 
 /// Whether a piece is a plain space glyph that a line may break at: not an equation, assembly,
-/// or fixed space ([`SpaceKind::Free`], [`SpaceKind::Balanced`], [`SpaceKind::BalancedStretch`],
-/// or [`SpaceKind::BalancedShrink`]).
+/// or fixed space ([`SpaceKind::is_breakable`]).
 #[must_use]
 pub fn is_space(piece: &Piece) -> bool {
-    matches!(
-        piece,
-        Piece::Glyph(g)
-            if g.ch == ' '
-                && matches!(
-                    g.space,
-                    SpaceKind::Free
-                        | SpaceKind::Balanced
-                        | SpaceKind::BalancedStretch
-                        | SpaceKind::BalancedShrink
-                )
-    )
+    matches!(piece, Piece::Glyph(g) if g.ch == ' ' && g.space.is_breakable())
 }
 
 /// Whether a piece is a plain space glyph that a justified line may shrink during line breaking
@@ -3669,6 +3792,7 @@ mod tests {
             breaking: LineBreaking::default(),
             limits_past_end: true,
             punctuation: None,
+            ea_space_shrink: super::EastAsianSpaceShrink::Off,
             hyphenation: None,
             overflow_punct: super::OverflowPunct::Off,
         }
@@ -4044,6 +4168,40 @@ mod tests {
             [Some(EndHyphen::Soft), None]
         );
         assert_eq!(hyphens("aa\u{E0AD}", 60), [None]);
+    }
+
+    #[test]
+    fn marks_glyph_after_unbroken_soft_hyphen_for_text_object_start() {
+        let marks_of = |text: &str, width| {
+            let lines = break_lines(&glyphs(text), &frame(width));
+            lines[0]
+                .placed
+                .iter()
+                .filter_map(|p| match p.piece {
+                    Piece::Glyph(g) => Some((
+                        g.ch,
+                        g.left_out_before == crate::text::LeftOutBefore::FormatCharacter,
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // An unbroken soft hyphen (SOFT_HYPHEN) marks the next glyph in reading order; consecutive
+        // soft hyphens coalesce onto that same glyph.
+        assert_eq!(
+            marks_of("ab\u{E0AD}cd", 100),
+            vec![('a', false), ('b', false), ('c', true), ('d', false)]
+        );
+        assert_eq!(
+            marks_of("ab\u{E0AD}\u{E0AD}cd", 100),
+            vec![('a', false), ('b', false), ('c', true), ('d', false)]
+        );
+        // An automatic hyphenation point (AUTOMATIC_HYPHEN) does not mark the next glyph.
+        let auto = format!("ab{AUTOMATIC_HYPHEN}cd");
+        assert_eq!(
+            marks_of(&auto, 100),
+            vec![('a', false), ('b', false), ('c', false), ('d', false)]
+        );
     }
 
     #[test]
@@ -5148,7 +5306,7 @@ mod tests {
         // half of (em + autoSpace).
         let single_cjk = [glyph('永', 1_200, 300)];
         assert_eq!(
-            super::ShrinkCap::Line.reach(&single_cjk, u(1_200)),
+            super::ShrinkCap::Line.reach(&single_cjk, u(1_200), None),
             Some(u(600))
         );
         // A multi-character digit word carrying trailing autoSpace before CJK excludes that
@@ -5160,7 +5318,7 @@ mod tests {
             glyph('3', 700, 300),
         ];
         assert_eq!(
-            super::ShrinkCap::Line.reach(&digits, u(1_200)),
+            super::ShrinkCap::Line.reach(&digits, u(1_200), None),
             Some(u(1_700))
         );
     }
@@ -5425,6 +5583,42 @@ mod tests {
     }
 
     #[test]
+    fn opening_mark_at_line_start_gives_up_nothing_under_each_half() {
+        let f = |width| Frame {
+            kinsoku: Some(crate::kinsoku::Kinsoku::FREE),
+            punctuation: Some(super::Compression {
+                ratio: 32,
+                marks: super::BlankMarks::All,
+                trailing_trim: super::TrailingTrim::None,
+                cap: super::ShrinkCap::EachHalf,
+            }),
+            ..frame(width)
+        };
+        // Leading opening mark (and after leading ASCII spaces) gives up nothing in mode 15+.
+        let leading = glyphs("「永永永永永永永永永");
+        assert_eq!(
+            texts(&break_lines(&leading, &f(99))),
+            ["「永永永永永永永永", "永"]
+        );
+        let after_spaces = glyphs("  「永永永永永永永");
+        assert_eq!(
+            texts(&break_lines(&after_spaces, &f(99))),
+            ["  「永永永永永永", "永"]
+        );
+        // After an ideographic space (U+3000) or inside the line, the opening mark compresses.
+        let after_ideo = glyphs("\u{3000}「永永永永永永永永");
+        assert_eq!(
+            texts(&break_lines(&after_ideo, &f(99))),
+            ["\u{3000}「永永永永永永永永"]
+        );
+        let inner = glyphs("永永「永永永永永永永");
+        assert_eq!(
+            texts(&break_lines(&inner, &f(99))),
+            ["永永「永永永永永永永"]
+        );
+    }
+
+    #[test]
     fn under_the_line_cap_a_traditional_centered_mark_gives_its_half_at_the_paragraphs_end_only() {
         let frame = traditional_line_cap_frame;
         // Two inner commas give 10. The full stop that ends the paragraph gives its half, 5, and
@@ -5607,21 +5801,122 @@ mod tests {
     }
 
     #[test]
-    fn under_the_line_cap_a_last_ideograph_reaches_half_its_own_em_past_a_wider_mark() {
+    fn under_the_line_cap_a_last_ideograph_reaches_half_its_preceding_glyph_past_a_wider_mark() {
         let frame = line_cap_frame;
-        // The comma is 16 wide, so its half gives 8, but the last ideograph of 10 runs past the
-        // width by at most half its own em, 5.
-        let mut pieces = glyphs("永永永永永永永永、永");
-        if let Some(Piece::Glyph(mark)) = pieces.get_mut(8) {
+        // The comma earlier on the line is 16 wide (half = 8), while the glyph immediately before
+        // the last ideograph is 10 wide (half = 5), so the last ideograph runs past by at most 5.
+        let mut pieces = glyphs("永永、永永永永永永永");
+        if let Some(Piece::Glyph(mark)) = pieces.get_mut(2) {
             mark.advance = Length::from_units(16);
         }
         assert_eq!(
             texts(&break_lines(&pieces, &frame(101))),
-            ["永永永永永永永永、永"]
+            ["永永、永永永永永永永"]
         );
         assert_eq!(
             texts(&break_lines(&pieces, &frame(100))),
-            ["永永永永永永永永、", "永"]
+            ["永永、永永永永永永", "永"]
+        );
+    }
+
+    #[test]
+    fn pre_mode15_ea_space_shrink_respects_trailing_space_and_prev_half_reach() {
+        let u = Length::from_units;
+        let ch = |c: char, adv: i64, shrink: i64, space: SpaceKind| {
+            Piece::Glyph(Glyph {
+                advance: u(adv),
+                ea_space_shrink: u(shrink),
+                space,
+                ..Glyph::plain(FaceIndex::nth(0), c)
+            })
+        };
+        let ea_frame = |width: i64| Frame {
+            ea_space_shrink: super::EastAsianSpaceShrink::QuarterFace,
+            ..line_cap_frame(width)
+        };
+        // Leading spaces do not shrink; two interior Free spaces (300 each = 600) keep "YYYY"
+        // (2400) up to 600 overrun when preceded by a space, and wrap at 700 overrun.
+        let lead_and_inner = vec![
+            ch(' ', 600, 300, SpaceKind::Free),
+            ch(' ', 600, 300, SpaceKind::Free),
+            ch('A', 600, 0, SpaceKind::Free),
+            ch(' ', 600, 300, SpaceKind::Free),
+            ch('B', 600, 0, SpaceKind::Free),
+            ch(' ', 600, 300, SpaceKind::Free),
+            ch('Y', 600, 0, SpaceKind::Free),
+            ch('Y', 600, 0, SpaceKind::Free),
+            ch('Y', 600, 0, SpaceKind::Free),
+            ch('Y', 600, 0, SpaceKind::Free),
+        ];
+        // Natural width = 6000; 2 interior spaces = 600 shrink.
+        assert_eq!(
+            texts(&break_lines(&lead_and_inner, &ea_frame(5_400))),
+            ["  A B YYYY"]
+        );
+        assert_eq!(
+            texts(&break_lines(&lead_and_inner, &ea_frame(5_300))),
+            ["  A B ", "YYYY"]
+        );
+
+        // Single CJK glyph after a 600-wide Latin glyph reaches at most prev_half = 300 even when
+        // 4 interior spaces offer 1200 shrink.
+        let latin_before_cjk = vec![
+            ch('a', 600, 0, SpaceKind::Free),
+            ch(' ', 600, 300, SpaceKind::Free),
+            ch('b', 600, 0, SpaceKind::Free),
+            ch(' ', 600, 300, SpaceKind::Free),
+            ch('c', 600, 0, SpaceKind::Free),
+            ch(' ', 600, 300, SpaceKind::Free),
+            ch('d', 600, 0, SpaceKind::Free),
+            ch(' ', 600, 300, SpaceKind::Free),
+            ch('e', 600, 0, SpaceKind::Free),
+            ch('永', 1_600, 0, SpaceKind::Free),
+        ];
+        // Natural width = 7000; prev_half(e) = 300 -> keeps at 6700, wraps at 6600.
+        assert_eq!(
+            texts(&break_lines(&latin_before_cjk, &ea_frame(6_700))),
+            ["a b c d e永"]
+        );
+        assert_eq!(
+            texts(&break_lines(&latin_before_cjk, &ea_frame(6_600))),
+            ["a b c d e", "永"]
+        );
+
+        // Word preceded by a space keeps up to trailing_spaces + visible:
+        // "a b Y" = 3000; x before trailing space = 1800, space = 600, Y = 600 -> keeps at 1800,
+        // wraps at 1799 even if space_cap could cover more.
+        let space_before_short = vec![
+            ch('a', 600, 0, SpaceKind::Free),
+            ch(' ', 600, 400, SpaceKind::Free),
+            ch('b', 600, 0, SpaceKind::Free),
+            ch(' ', 600, 400, SpaceKind::Free),
+            ch('c', 600, 0, SpaceKind::Free),
+            ch(' ', 600, 400, SpaceKind::Free),
+            ch('d', 600, 0, SpaceKind::Free),
+            ch(' ', 600, 400, SpaceKind::Free),
+            ch('Y', 600, 0, SpaceKind::Free),
+        ];
+        // Natural = 5400, x_before_space = 4200, S + W = 1200, space_cap = 1600.
+        assert_eq!(
+            texts(&break_lines(&space_before_short, &ea_frame(4_200))),
+            ["a b c d Y"]
+        );
+        assert_eq!(
+            texts(&break_lines(&space_before_short, &ea_frame(4_150))),
+            ["a b c d ", "Y"]
+        );
+
+        // Space shrink works without punctuation compression (Korean / no useFELayout)
+        // and resets after a tab.
+        let spaces_only_frame = Frame {
+            punctuation: None,
+            ea_space_shrink: super::EastAsianSpaceShrink::QuarterFace,
+            kinsoku: Some(crate::kinsoku::Kinsoku::FREE),
+            ..frame(5_400)
+        };
+        assert_eq!(
+            texts(&break_lines(&lead_and_inner, &spaces_only_frame)),
+            ["  A B YYYY"]
         );
     }
 

@@ -5,7 +5,7 @@ use super::{Slot, align};
 use crate::grid::TextObject;
 use crate::layout::{CellPlace, Column, Layout, LineTurn, TurnedGlyphs, Within, decisions};
 use crate::table::{TextDirection, VerticalAlign};
-use f_office_paint::{Item, PathCommand, Turn};
+use f_office_paint::{FillRule, Item, PathCommand, PathItem, Point, Turn};
 use f_office_units::Length;
 
 /// The turn of the text that reads from bottom to top: a step along a line goes up the page,
@@ -42,10 +42,11 @@ impl Layout<'_> {
     /// records of the turned lines keep the places of the frame, with the frame's turn onto the
     /// page.
     pub(super) fn turned_content(&mut self, slot: &Slot, (top, bottom): (Length, Length)) {
-        let turn = match slot.cell.direction {
+        let (turn, glyphs) = match slot.cell.direction {
             TextDirection::Upright => return,
-            TextDirection::BottomToTop => UP,
-            TextDirection::TopToBottom => DOWN,
+            TextDirection::BottomToTop => (UP, TurnedGlyphs::WithLine),
+            TextDirection::TopToBottom => (DOWN, TurnedGlyphs::WithLine),
+            TextDirection::EastAsianTopToBottom => (DOWN, TurnedGlyphs::EastAsianUpright),
         };
         let upright = slot.column(&self.context.quirks);
         let (left, across) = (upright.left, upright.width);
@@ -62,7 +63,7 @@ impl Layout<'_> {
             &mut self.column,
             Column {
                 width: along,
-                within: Within::TurnedFrame(dots, turn, TurnedGlyphs::WithLine),
+                within: Within::TurnedFrame(dots, turn, glyphs),
                 origin,
                 cell_box: None,
                 ..upright.clone()
@@ -95,9 +96,15 @@ impl Layout<'_> {
         self.cell_prev_style = outer_prev_style;
         self.cell_start = outer_start;
         self.column = outer_column;
-        self.previous = None;
-        let used = self.y - frame_top;
-        let down = align(slot.align(), across - used);
+        let previous = self.previous.take();
+        let next_style = self.cell_next_style(slot);
+        let after = previous
+            .filter(|p| p.keeps_after_at_cell_end(&self.context.quirks))
+            .filter(|p| !p.drops_after_before(next_style))
+            .map_or(Length::ZERO, |p| p.after);
+        let used = self.y - frame_top + after;
+        let room = across + self.turned_far_margin_extra(slot, turn);
+        let down = align(slot.align(), room - used);
         // The frame's top side lies at the cell's text start for text that reads up, and at
         // its text end for text that reads down; its start lies at the cell's bottom or top.
         let origin = if turn == UP {
@@ -106,13 +113,13 @@ impl Layout<'_> {
             (left + across, row_top)
         };
         let from = (left, frame_top - down);
+        let images = if decisions::upright_picture(&self.context.quirks, ()).is_some() {
+            TurnedImages::MoveUpright
+        } else {
+            TurnedImages::KeepPlace
+        };
         for item in self.items.items_mut_from(start) {
-            turn_item(
-                item,
-                (from, origin),
-                turn,
-                decisions::upright_picture(&self.context.quirks, ()).is_some(),
-            );
+            turn_item(item, (from, origin), turn, images);
         }
         // Lines on the page's dots take the place across that the writer writes for a text
         // object's start there.
@@ -125,6 +132,27 @@ impl Layout<'_> {
         let placed = self.output.placed.get_mut(lines..).unwrap_or_default();
         for line in placed {
             line.text.turn = Some(turn_frame(line.text.turn, (from, origin), turn));
+        }
+    }
+
+    /// Extra room across a turned cell on its far side (the right side for `btLr`, the left side
+    /// for `tbRl`) in compatibility modes before `TURNED_FAR_MARGIN_MODE`, where Word omits the
+    /// far-side cell margin beyond half the far-side border width (or the full far-side margin in
+    /// spaced tables).
+    fn turned_far_margin_extra(&self, slot: &Slot, turn: Turn) -> Length {
+        if self.context.settings.mode_rules.keeps_turned_far_margin() {
+            return Length::ZERO;
+        }
+        let (margin, border) = if turn == UP {
+            (slot.margins.right, slot.borders.right)
+        } else {
+            (slot.margins.left, slot.borders.left)
+        };
+        if slot.gaps.is_some() {
+            margin
+        } else {
+            let half_line = super::width(border).div_toward_zero(2);
+            (margin - half_line).max(Length::ZERO)
         }
     }
 
@@ -143,7 +171,7 @@ impl Layout<'_> {
     /// line exactly half a dot past a whole dot takes the dot that the sum gives; none for other
     /// frames, and none where the device does not sum the side in fixed point.
     fn turned_side_rest(&self, upright: &Column, dots: bool) -> i64 {
-        let Within::Cell(parts) = upright.within else {
+        let Within::Cell(parts, _) = upright.within else {
             return 0;
         };
         let inner = parts.inner;
@@ -195,11 +223,15 @@ fn turn_point(
     ((fx, fy), (tx, ty)): Places,
     turn: Turn,
 ) -> (Length, Length) {
-    let scale = i64::from(Turn::SCALE);
-    let (dx, dy) = (x - fx, y - fy);
+    let scale = i128::from(Turn::SCALE);
+    let (dx, dy) = (i128::from((x - fx).units()), i128::from((y - fy).units()));
+    let rx =
+        f_office_units::div_round_i128(dx * i128::from(turn.xx) + dy * i128::from(turn.xy), scale);
+    let ry =
+        f_office_units::div_round_i128(dx * i128::from(turn.yx) + dy * i128::from(turn.yy), scale);
     (
-        tx + (dx * i64::from(turn.xx) + dy * i64::from(turn.xy)).div_toward_zero(scale),
-        ty + (dx * i64::from(turn.yx) + dy * i64::from(turn.yy)).div_toward_zero(scale),
+        tx + Length::from_units(i64::try_from(rx).unwrap_or(0)),
+        ty + Length::from_units(i64::try_from(ry).unwrap_or(0)),
     )
 }
 
@@ -238,7 +270,10 @@ fn turn_frame(own: Option<LineTurn>, places: Places, turn: Turn) -> LineTurn {
 pub(in crate::layout) fn after(turn: Turn, own: Turn) -> Turn {
     let scale = i64::from(Turn::SCALE);
     let entry = |a: i32, b: i32, c: i32, d: i32| {
-        let value = (i64::from(a) * i64::from(b) + i64::from(c) * i64::from(d)) / scale;
+        let value = f_office_units::div_round(
+            i64::from(a) * i64::from(b) + i64::from(c) * i64::from(d),
+            scale,
+        );
         i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX })
     };
     Turn {
@@ -249,31 +284,35 @@ pub(in crate::layout) fn after(turn: Turn, own: Turn) -> Turn {
     }
 }
 
+/// How [`turn_item`] handles inline images inside a turned frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layout) enum TurnedImages {
+    /// Leave the image where the upright frame drew it.
+    KeepPlace,
+    /// Move the image's center with the frame while keeping the image upright.
+    MoveUpright,
+    /// Move the image's center and rotate the image with the frame.
+    TurnWithFrame,
+}
+
+/// Whether `turn` is axis-aligned (an orthogonal multiple of 90 degrees).
+const fn is_quarter_turn(turn: Turn) -> bool {
+    (turn.xx == 0 && turn.yy == 0) || (turn.xy == 0 && turn.yx == 0)
+}
+
 /// Turns an item of the upright frame onto the page: each glyph's origin and the glyph itself,
-/// a rectangle's corners, the points of a path, of a gradient and its axis and of a group's
-/// clip. A picture stays
-/// upright: where it stays upright on the page (`upright`) its centre moves with the frame, else
-/// it stays where it is.
-pub(in crate::layout) fn turn_item(item: &mut Item, places: Places, turn: Turn, upright: bool) {
-    let place = |x: Length, y: Length| turn_point((x, y), places, turn);
+/// a rectangle's corners (converted to a filled quadrilateral path for non-quarter angles), the
+/// points of a path, of a gradient and its axis, and of a group's clip. Inline images are handled
+/// according to `images`.
+pub(in crate::layout) fn turn_item(
+    item: &mut Item,
+    places: Places,
+    turn: Turn,
+    images: TurnedImages,
+) {
     match item {
-        Item::Glyphs(run) => {
-            for glyph in &mut run.glyphs {
-                (glyph.x, glyph.y) = place(glyph.x, glyph.y);
-            }
-            // A glyph that the run already draws with a factor of its own, such as a scaled
-            // run's, takes that first.
-            run.turn = Some(run.turn.map_or(turn, |own| after(turn, own)));
-        }
-        Item::Rect(rect) => {
-            let (a, b) = (
-                place(rect.x, rect.y),
-                place(rect.x + rect.width, rect.y + rect.height),
-            );
-            let (left, right) = (a.0.min(b.0), a.0.max(b.0));
-            let (upper, lower) = (a.1.min(b.1), a.1.max(b.1));
-            (rect.x, rect.y, rect.width, rect.height) = (left, upper, right - left, lower - upper);
-        }
+        Item::Glyphs(run) => turn_glyph_run(run, places, turn),
+        Item::Rect(_) => turn_rect(item, places, turn),
         Item::Path(path) => {
             let outline = path.commands.iter_mut().flat_map(PathCommand::points_mut);
             turn_points(outline, places, turn);
@@ -286,33 +325,89 @@ pub(in crate::layout) fn turn_item(item: &mut Item, places: Places, turn: Turn, 
                 .flat_map(PathCommand::points_mut);
             turn_points(outline.chain(axis), places, turn);
         }
-        Item::Image(image) if upright => {
-            // The picture stays upright: its box keeps its size, and its centre moves as a
-            // point of the frame does, with its clip.
-            let (half_width, half_height) = (
-                image.width.div_toward_zero(2),
-                image.height.div_toward_zero(2),
-            );
-            let centre = place(image.x + half_width, image.y + half_height);
-            let (dx, dy) = (
-                centre.0 - half_width - image.x,
-                centre.1 - half_height - image.y,
-            );
-            (image.x, image.y) = (image.x + dx, image.y + dy);
-            if let Some(clip) = &mut image.clip {
-                (clip.x, clip.y) = (clip.x + dx, clip.y + dy);
-            }
-        }
-        Item::Image(_) => {}
+        Item::Image(image) => turn_image(image, places, turn, images),
         Item::Group(group) => {
-            for item in &mut group.items {
-                turn_item(item, places, turn, upright);
+            for child in &mut group.items {
+                turn_item(child, places, turn, images);
             }
             let clip = group.clip.iter_mut().flat_map(|clip| &mut clip.commands);
-            for point in clip.flat_map(PathCommand::points_mut) {
-                (point.x, point.y) = place(point.x, point.y);
-            }
+            turn_points(clip.flat_map(PathCommand::points_mut), places, turn);
         }
+    }
+}
+
+/// Turns every glyph origin and matrix in `run` by `turn` about `places`.
+fn turn_glyph_run(run: &mut f_office_paint::GlyphRun, places: Places, turn: Turn) {
+    for glyph in &mut run.glyphs {
+        (glyph.x, glyph.y) = turn_point((glyph.x, glyph.y), places, turn);
+    }
+    // A glyph that the run already draws with a factor of its own, such as a scaled run's,
+    // takes that first.
+    run.turn = Some(run.turn.map_or(turn, |own| after(turn, own)));
+    if !is_quarter_turn(turn) {
+        run.effect = true;
+    }
+}
+
+/// Turns a filled rectangle item by `turn`, keeping it as `Item::Rect` for quarter turns and
+/// converting it to a 4-vertex filled `Item::Path` for arbitrary angles.
+fn turn_rect(item: &mut Item, places: Places, turn: Turn) {
+    let Item::Rect(rect) = item else {
+        return;
+    };
+    let place = |x: Length, y: Length| turn_point((x, y), places, turn);
+    if is_quarter_turn(turn) {
+        let (a, b) = (
+            place(rect.x, rect.y),
+            place(rect.x + rect.width, rect.y + rect.height),
+        );
+        let (left, right) = (a.0.min(b.0), a.0.max(b.0));
+        let (upper, lower) = (a.1.min(b.1), a.1.max(b.1));
+        (rect.x, rect.y, rect.width, rect.height) = (left, upper, right - left, lower - upper);
+        return;
+    }
+    let p0 = place(rect.x, rect.y);
+    let p1 = place(rect.x + rect.width, rect.y);
+    let p2 = place(rect.x + rect.width, rect.y + rect.height);
+    let p3 = place(rect.x, rect.y + rect.height);
+    *item = Item::Path(PathItem {
+        commands: vec![
+            PathCommand::MoveTo(Point { x: p0.0, y: p0.1 }),
+            PathCommand::LineTo(Point { x: p1.0, y: p1.1 }),
+            PathCommand::LineTo(Point { x: p2.0, y: p2.1 }),
+            PathCommand::LineTo(Point { x: p3.0, y: p3.1 }),
+            PathCommand::Close,
+        ],
+        color: rect.color,
+        fill_rule: FillRule::NonZero,
+    });
+}
+
+/// Moves and optionally rotates an inline image item according to `images`.
+fn turn_image(
+    image: &mut f_office_paint::ImageItem,
+    places: Places,
+    turn: Turn,
+    images: TurnedImages,
+) {
+    if images == TurnedImages::KeepPlace {
+        return;
+    }
+    let (half_width, half_height) = (
+        image.width.div_toward_zero(2),
+        image.height.div_toward_zero(2),
+    );
+    let centre = turn_point((image.x + half_width, image.y + half_height), places, turn);
+    let (dx, dy) = (
+        centre.0 - half_width - image.x,
+        centre.1 - half_height - image.y,
+    );
+    (image.x, image.y) = (image.x + dx, image.y + dy);
+    if let Some(clip) = &mut image.clip {
+        (clip.x, clip.y) = (clip.x + dx, clip.y + dy);
+    }
+    if images == TurnedImages::TurnWithFrame {
+        image.turn = Some(image.turn.map_or(turn, |own| after(turn, own)));
     }
 }
 
@@ -321,7 +416,7 @@ mod tests {
     use f_office_paint::{Clip, Image, ImageItem, Item};
     use f_office_units::Length;
 
-    use super::{DOWN, UP, turn_item, turn_point};
+    use super::{DOWN, TurnedImages, UP, turn_item, turn_point};
 
     /// A length of `points` points.
     fn pt(points: i64) -> Length {
@@ -352,7 +447,7 @@ mod tests {
         let places = ((pt(100), pt(150)), (pt(300), pt(500)));
         for turn in [UP, DOWN] {
             let mut item = picture();
-            turn_item(&mut item, places, turn, true);
+            turn_item(&mut item, places, turn, TurnedImages::MoveUpright);
             let Item::Image(image) = item else {
                 panic!("not a picture");
             };
@@ -374,7 +469,93 @@ mod tests {
     fn leaves_a_picture_where_the_frame_drew_it() {
         let places = ((pt(100), pt(150)), (pt(300), pt(500)));
         let mut item = picture();
-        turn_item(&mut item, places, UP, false);
+        turn_item(&mut item, places, UP, TurnedImages::KeepPlace);
         assert_eq!(item, picture());
+    }
+
+    #[test]
+    fn rotates_rect_to_quad_path_and_turns_picture_for_arbitrary_angle() {
+        use f_office_paint::{PathCommand, Rect, Rgb};
+
+        let turn30 = crate::picture::any_turn(30 * 60_000, [false, false]).unwrap();
+        let centre = (pt(120), pt(210));
+        let mut rect_item = Item::Rect(Rect {
+            x: pt(100),
+            y: pt(200),
+            width: pt(40),
+            height: pt(20),
+            color: Rgb::BLACK,
+        });
+        turn_item(
+            &mut rect_item,
+            (centre, centre),
+            turn30,
+            TurnedImages::TurnWithFrame,
+        );
+        let Item::Path(path) = rect_item else {
+            panic!("expected arbitrary-angle rect to become a path");
+        };
+        assert_eq!(path.commands.len(), 5);
+        assert!(matches!(
+            (path.commands.first(), path.commands.last()),
+            (Some(PathCommand::MoveTo(_)), Some(PathCommand::Close))
+        ));
+
+        let mut img_item = picture();
+        turn_item(
+            &mut img_item,
+            (centre, centre),
+            turn30,
+            TurnedImages::TurnWithFrame,
+        );
+        let Item::Image(img) = img_item else {
+            panic!("not an image");
+        };
+        assert_eq!(img.turn, Some(turn30));
+    }
+
+    #[test]
+    fn marks_non_quarter_turned_glyph_runs_as_effects() {
+        use f_office_paint::{GlyphRun, Rgb, Turn};
+
+        let turn30 = crate::picture::any_turn(30 * 60_000, [false, false]).unwrap();
+        let turn90 = Turn {
+            xx: 0,
+            yx: Turn::SCALE,
+            xy: -Turn::SCALE,
+            yy: 0,
+        };
+        let centre = (pt(120), pt(210));
+        let run_effect = |turn: Turn| {
+            let mut item = Item::Glyphs(GlyphRun {
+                font: f_office_fonts::FontId::from_index(0),
+                size: pt(10),
+                color: Rgb::BLACK,
+                text: "A".to_owned(),
+                glyphs: vec![f_office_paint::Glyph {
+                    id: 1,
+                    x: pt(120),
+                    y: pt(210),
+                    text_start: 0,
+                    text_end: 1,
+                }],
+                outline: None,
+                filled: true,
+                effect: false,
+                turn: None,
+            });
+            turn_item(
+                &mut item,
+                (centre, centre),
+                turn,
+                TurnedImages::TurnWithFrame,
+            );
+            let Item::Glyphs(run) = item else {
+                panic!("not glyphs");
+            };
+            (run.effect, run.turn)
+        };
+        assert_eq!(run_effect(turn30), (true, Some(turn30)));
+        assert_eq!(run_effect(turn90), (false, Some(turn90)));
     }
 }

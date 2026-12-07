@@ -2043,7 +2043,8 @@ impl<'p, 'o> Planner<'p, 'o> {
                 .and_then(|reader| first_column_width(reader, section))
         });
         let size = image::drawn_size(&inline.file, (inline.cx, inline.cy), column)?;
-        let (relationship, id, file) = self.additions.picture(index, main.doc, &inline.file)?;
+        let (relationship, svg_relationship, id, file) =
+            self.additions.picture(index, main.doc, &inline.file)?;
         let namespaces = DrawingNamespaces {
             wp: self.additions.namespace(WP),
             a: self.additions.namespace(A),
@@ -2053,6 +2054,7 @@ impl<'p, 'o> Planner<'p, 'o> {
         let drawing = Drawing {
             id,
             relationship: &relationship,
+            svg_relationship: svg_relationship.as_deref(),
             file: &file,
             alt: &inline.descr,
             size,

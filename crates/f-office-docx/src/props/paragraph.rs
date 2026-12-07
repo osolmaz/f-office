@@ -604,6 +604,20 @@ impl ParaProps {
         self.borders.as_deref().copied()
     }
 
+    /// Whether the paragraph has a non-zero border descriptor (`w:pBdr` with any visible side,
+    /// `w:val="nil"`, or `w:val="none"` with `w:space > 0`), which suppresses pre-mode-15
+    /// 512-character text-piece splits.
+    #[must_use]
+    pub fn has_border_descriptor(&self) -> bool {
+        self.borders
+            .as_deref()
+            .is_some_and(|b| b.has_visible_side())
+            || self
+                .named_sides
+                .as_deref()
+                .is_some_and(|sides| sides.has_non_zero_side())
+    }
+
     /// Takes the paragraph's borders side by side, each side from the nearest level of the
     /// cascade that names it ([`NamedSides::borders`]), in place of the whole `w:pBdr` of the
     /// nearest level that has one, for a target whose paragraphs take them so

@@ -174,6 +174,31 @@ impl Camera {
         (x, z * cos + y * sin, y * cos - z * sin)
     }
 
+    /// Screen-space half-width in pixels and 3-D depth bias (in pie radii) for an edge outline of
+    /// nominal width `width_px` pixels at projected `depth`.
+    pub(crate) fn outline_half_and_bias(&self, width_px: f64, depth: f64) -> (f64, f64) {
+        let base_half = width_px / 2.0;
+        match self.projection {
+            Projection::Perspective { focal, distance } => {
+                let half = if depth > 0.0 {
+                    base_half * distance / depth
+                } else {
+                    base_half
+                };
+                let bias = if focal > 0.0 {
+                    base_half * distance / focal
+                } else {
+                    0.0
+                };
+                (half, bias)
+            }
+            Projection::Orthographic { scale, .. } => {
+                let bias = if scale > 0.0 { base_half / scale } else { 0.0 };
+                (base_half, bias)
+            }
+        }
+    }
+
     /// The nearest distance at which every point of the pie lies in front of the camera.
     fn nearest_outside(&self) -> f64 {
         let (sin, cos) = self.tilt;

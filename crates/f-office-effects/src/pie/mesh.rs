@@ -3,8 +3,8 @@
 //! is cut into steps of at most [`STEP`], each step of the wall with its own light.
 
 use super::camera::Camera;
-use crate::samples::Triangle;
-use crate::{DEGREE, Pie, Slice, trig};
+use crate::samples::{Projected, Triangle};
+use crate::{DEGREE, Pie, SUBPIXELS, Slice, trig};
 
 /// The widest step of a slice's rim.
 const STEP: i64 = DEGREE;
@@ -97,6 +97,151 @@ fn slice_triangles(slice: &Slice, camera: &Camera, out: &mut Vec<Triangle>) {
             });
         }
     }
+    if let Some((width, color)) = slice.outline
+        && width.0 > 0
+    {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "outline width in subpixels fits comfortably in f64 mantissa"
+        )]
+        let width_px = width.0 as f64 / SUBPIXELS as f64;
+        let geom = SliceOutlineGeom {
+            rim: &rim,
+            center,
+            origin: (ox, oy),
+            radius: r,
+            z_span: (bottom, top),
+            has_cuts: swing < FULL_TURN,
+        };
+        slice_outlines(&geom, (width_px, color), camera, out);
+    }
+}
+
+/// Projected geometry inputs for drawing a 3-D slice's edge outlines.
+struct SliceOutlineGeom<'a> {
+    rim: &'a [(f64, f64)],
+    center: (Projected, Projected),
+    origin: (f64, f64),
+    radius: f64,
+    z_span: (f64, f64),
+    has_cuts: bool,
+}
+
+/// Adds flat-colored depth-buffered 3-D edge ribbons around `geom`'s top rim, bottom rim, outer
+/// wall silhouette generators, and (when `geom.has_cuts`) radial top/bottom edges and vertical
+/// corners.
+fn slice_outlines(
+    geom: &SliceOutlineGeom<'_>,
+    (width_px, color): (f64, [u8; 3]),
+    camera: &Camera,
+    out: &mut Vec<Triangle>,
+) {
+    let (ox, oy) = geom.origin;
+    let (bottom, top) = geom.z_span;
+    let r = geom.radius;
+    let low: Vec<Projected> = geom
+        .rim
+        .iter()
+        .map(|&(x, y)| camera.project((ox + r * x, oy + r * y, bottom)))
+        .collect();
+    let high: Vec<Projected> = geom
+        .rim
+        .iter()
+        .map(|&(x, y)| camera.project((ox + r * x, oy + r * y, top)))
+        .collect();
+    let mut front = Vec::with_capacity(geom.rim.len().saturating_sub(1));
+    for (lo, hi) in low.windows(2).zip(high.windows(2)) {
+        let (&[lo0, lo1], &[hi0, hi1]) = (lo, hi) else {
+            continue;
+        };
+        push_edge((hi0, hi1), width_px, color, camera, out);
+        push_edge((lo0, lo1), width_px, color, camera, out);
+        let cross = (hi0.x - lo0.x) * (lo1.y - lo0.y) - (hi0.y - lo0.y) * (lo1.x - lo0.x);
+        front.push(cross < 0.0);
+    }
+    for ((pair, &lo), &hi) in front
+        .windows(2)
+        .zip(low.iter().skip(1))
+        .zip(high.iter().skip(1))
+    {
+        if let &[prev, next] = pair
+            && prev != next
+        {
+            push_edge((lo, hi), width_px, color, camera, out);
+        }
+    }
+    if !geom.has_cuts
+        && let (Some(&first), Some(&last), Some(&lo0), Some(&hi0)) =
+            (front.first(), front.last(), low.first(), high.first())
+        && first != last
+    {
+        push_edge((lo0, hi0), width_px, color, camera, out);
+    }
+    if geom.has_cuts
+        && let (Some(&lo0), Some(&hi0), Some(&lo1), Some(&hi1)) =
+            (low.first(), high.first(), low.last(), high.last())
+    {
+        for edge in [
+            (geom.center.1, hi0),
+            (geom.center.1, hi1),
+            (geom.center.0, lo0),
+            (geom.center.0, lo1),
+            (lo0, hi0),
+            (lo1, hi1),
+            (geom.center.0, geom.center.1),
+        ] {
+            push_edge(edge, width_px, color, camera, out);
+        }
+    }
+}
+
+/// Appends one depth-biased screen-space ribbon quad (two triangles) of `color` along `(a, b)`.
+fn push_edge(
+    (a, b): (Projected, Projected),
+    width_px: f64,
+    color: [u8; 3],
+    camera: &Camera,
+    out: &mut Vec<Triangle>,
+) {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len = dx.hypot(dy);
+    if len == 0.0 {
+        return;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let (nx, ny) = (-uy, ux);
+    let (ha, ba) = camera.outline_half_and_bias(width_px, a.depth);
+    let (hb, bb) = camera.outline_half_and_bias(width_px, b.depth);
+    let da = (a.depth - ba).max(a.depth * 0.5);
+    let db = (b.depth - bb).max(b.depth * 0.5);
+    let a0 = Projected {
+        x: a.x - ux * ha - nx * ha,
+        y: a.y - uy * ha - ny * ha,
+        depth: da,
+    };
+    let a1 = Projected {
+        x: a.x - ux * ha + nx * ha,
+        y: a.y - uy * ha + ny * ha,
+        depth: da,
+    };
+    let b0 = Projected {
+        x: b.x + ux * hb - nx * hb,
+        y: b.y + uy * hb - ny * hb,
+        depth: db,
+    };
+    let b1 = Projected {
+        x: b.x + ux * hb + nx * hb,
+        y: b.y + uy * hb + ny * hb,
+        depth: db,
+    };
+    out.push(Triangle {
+        corners: [a0, b0, b1],
+        color,
+    });
+    out.push(Triangle {
+        corners: [a0, b1, a1],
+        color,
+    });
 }
 
 /// The share of its color that a face keeps whose outward normal in the camera's space is

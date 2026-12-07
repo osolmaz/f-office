@@ -600,6 +600,56 @@ fn cuts_a_polygon_corner_left_of_its_drawing_toward_zero_to_whole_twips() {
     assert_eq!(left.units(), 100 * point - 22 * twip);
 }
 
+#[test]
+fn puts_a_rectangular_wrap_polygon_on_whole_twip_corners() {
+    // A rectangular tight wrap on a drawing 2,161 twips (1,372,235 EMU) wide with a polygon
+    // right edge at 21,590 of 21,600: exact scaling places the right edge at 2,160.0 twips
+    // (1,440 + 2,160 = 3,600 twips = 180.00 pt, or 1,500 dots at 600 dpi, shifted by a -258 twip
+    // offset to 2,582 twips = 1,075.83 dots -> 1,076 dots), while `PolygonPlace::TwipCorners`
+    // truncates `21,590 * 2,161 / 21,600` to 2,159 whole twips (2,581 twips = 1,075.42 dots ->
+    // 1,075 dots). A fractional-twip width (1,458,978 EMU = 2,297.60 twips) with right=21,684
+    // likewise truncates `floor(2,297.60) * 21,684 / 21,600` to 2,305 whole twips.
+    let start_x = |place: PolygonPlace, pos_x_emu: i64, cx_emu: i64, right_poly: i64| {
+        let wrap = format!(
+            r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="-300" y="0"/><wp:lineTo x="-300" y="21600"/><wp:lineTo x="{right_poly}" y="21600"/><wp:lineTo x="{right_poly}" y="0"/><wp:lineTo x="-300" y="0"/></wp:wrapPolygon></wp:wrapTight>"#
+        );
+        let shape = AnchoredShape {
+            across: ("column", pos_x_emu),
+            down: ("paragraph", 0),
+            size: (cx_emu, 914_400),
+            wrap: &wrap,
+            outline: None,
+            text: None,
+        };
+        let body = format!(
+            "<w:p>{EXACT_18}<w:r>{}</w:r><w:r><w:t>x</w:t></w:r></w:p>",
+            shape.drawing()
+        );
+        let target = on_base_with(|p| p.with_variant(place));
+        let pass = pass_with(&body, (NORMAL, None), None, Numbering::default(), target);
+        find(&pass.list, 'x').1
+    };
+    let twip = Length::UNITS_PER_TWIP;
+    // Column left is 1,440 twips (72 pt) and `distR = 0` on `AnchoredShape`.
+    // Case 1: `pos_x = -258` twips (`-163,830` EMU), `cx = 2,161` twips (`1,372,235` EMU),
+    // `poly_right = 21,590`: `Exact` places the right edge at `1,440 - 258 + 2,160 = 3,342`
+    // twips (1 twip right of `TwipCorners` at `3,341` twips).
+    let narrow_exact = start_x(PolygonPlace::Exact, -163_830, 1_372_235, 21_590);
+    let narrow_twip = start_x(PolygonPlace::TwipCorners, -163_830, 1_372_235, 21_590);
+    assert_eq!(narrow_twip, 3_341 * twip);
+    assert_eq!(narrow_exact - narrow_twip, twip);
+
+    // Case 2: fractional-twip width `cx = 1,458,978` EMU (`2,297.60` twips, read as `2,297`
+    // twips on `on_base_with`), `pos_x = -25` twips, `poly_right = 21,684`: `TwipCorners`
+    // truncates `2,297 * 21,684 / 21,600` to `2,305` twips (`3,720` twips total), while `Exact`
+    // keeps the fractional share (`+1,184` half-EMUs = `+0.93` twips).
+    let wide_exact = start_x(PolygonPlace::Exact, -15_935, 1_458_978, 21_684);
+    let wide_twip = start_x(PolygonPlace::TwipCorners, -15_935, 1_458_978, 21_684);
+    assert_eq!(wide_twip, 3_720 * twip);
+    assert!(wide_exact > wide_twip);
+    assert!(wide_exact - wide_twip < twip);
+}
+
 /// A through wrap on the drawing's left side only, whose polygon's left edge runs from its top
 /// left corner to two thirds of the way across its bottom.
 const THROUGH_LEFT_SLANT: &str = r#"<wp:wrapThrough wrapText="left"><wp:wrapPolygon edited="1"><wp:start x="0" y="0"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="14400" y="21600"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapThrough>"#;

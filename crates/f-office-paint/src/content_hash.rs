@@ -401,6 +401,7 @@ pub const fn image_format_tag(format: ImageFormat) -> u8 {
         ImageFormat::Wmf => 6,
         ImageFormat::EffectPicture => 7,
         ImageFormat::Unknown => 8,
+        ImageFormat::Svg => 9,
     }
 }
 

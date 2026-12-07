@@ -7,6 +7,7 @@ use f_office_docx::testing::{self, WordParts as _};
 use super::{AGENT_VARIABLES, Environment, ErrorKind, run};
 
 mod check;
+mod color;
 mod convert_batch;
 mod diff;
 mod edit;
@@ -477,6 +478,9 @@ fn draws_the_families_of_the_open_fonts_with_them_where_the_folders_lack_them() 
         ("Arial Black", "Arimo Black CF"),
         ("Segoe UI", "Sindar CF"),
         ("Comic Sans MS", "Comic Relief CF"),
+        ("Tahoma", "Tulkas CF"),
+        ("Verdana", "Varda CF"),
+        ("Leelawadee UI", "Plumeria CF"),
     ];
     let body: String = drawn.iter().map(|(asked, _)| run(asked)).collect();
     let file = write_docx(dir.path(), "doc.docx", &body);

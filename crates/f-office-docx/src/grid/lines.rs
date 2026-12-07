@@ -100,6 +100,27 @@ impl Device {
         self.aligned_edge((start, width), column)
     }
 
+    /// The dot of the far (visual left) edge of the space of a justified right-to-left line whose
+    /// start at its indent lies on the dot `start`, in a space `width` wide, in a column whose
+    /// exact left edge is `column_left`: under `RightToLeftLineEdge::FromColumnRight`, the dot of
+    /// the `column`'s right edge less the dot of the far edge's distance from it
+    /// (`column.inset + width`); else, and without a column, `start`.
+    #[must_use]
+    pub fn right_to_left_far_edge(
+        self,
+        (start, width): (Length, Length),
+        column: Option<ColumnEdges>,
+        column_left: Length,
+    ) -> Length {
+        if let Some(column) = column
+            && let Some((right, reach)) =
+                self.right_to_left_snapped(column_left + column.width, column.inset + width)
+        {
+            return right - reach;
+        }
+        start
+    }
+
     /// How far a last right-to-left line's exact start shifts when its `inset` from the column's
     /// right edge snaps on its own under `RightToLeftLineEdge::FromColumnRight`, zero under
     /// `AsAligned`.
@@ -142,5 +163,54 @@ mod tests {
         let mut plain = device;
         plain.quirks.right_to_left_line_edge = RightToLeftLineEdge::AsAligned;
         assert_eq!(plain.right_to_left_inset_shift(inset_726), Length::ZERO);
+    }
+
+    #[test]
+    fn right_to_left_far_edge_snaps_from_column_right() {
+        use crate::grid::ColumnEdges;
+
+        let mut device = Device::per_inch(600).unwrap();
+        device.quirks.right_to_left_line_edge = RightToLeftLineEdge::FromColumnRight;
+        device.quirks.line_start_halves = LineStartHalves::FixedPoint;
+        let dot = device.dots(1);
+        let ml = Length::from_twips(1440).unwrap();
+
+        // A4 (colW = 9026 twips, colR = 10466 -> 4361d), ind_l = 0, ind_r = 241:
+        // snap(ml + ind_r) = 700d, whereas snap(colR) - snap(colW - ind_r) = 4361 - 3660 = 701d.
+        let col_a4 = ColumnEdges {
+            left: device.snap(ml),
+            width: Length::from_twips(9026).unwrap(),
+            inset: Length::ZERO,
+        };
+        let w_a4 = Length::from_twips(9026 - 241).unwrap();
+        let start_a4 = device.snap(ml + Length::from_twips(241).unwrap());
+        assert_eq!(start_a4, dot * 700);
+        assert_eq!(
+            device.right_to_left_far_edge((start_a4, w_a4), Some(col_a4), ml),
+            dot * 701
+        );
+
+        // pgW = 11907 (colW = 9027 twips, colR = 10467 -> 4361d), ind_l = 0, ind_r = 244:
+        // snap(ml + ind_r) = 702d, whereas snap(colR) - snap(colW - ind_r) = 4361 - 3660 = 701d.
+        let col_11907 = ColumnEdges {
+            left: device.snap(ml),
+            width: Length::from_twips(9027).unwrap(),
+            inset: Length::ZERO,
+        };
+        let w_11907 = Length::from_twips(9027 - 244).unwrap();
+        let start_11907 = device.snap(ml + Length::from_twips(244).unwrap());
+        assert_eq!(start_11907, dot * 702);
+        assert_eq!(
+            device.right_to_left_far_edge((start_11907, w_11907), Some(col_11907), ml),
+            dot * 701
+        );
+
+        // Under AsAligned, the far edge falls back to `start`.
+        let mut plain = device;
+        plain.quirks.right_to_left_line_edge = RightToLeftLineEdge::AsAligned;
+        assert_eq!(
+            plain.right_to_left_far_edge((start_a4, w_a4), Some(col_a4), ml),
+            start_a4
+        );
     }
 }

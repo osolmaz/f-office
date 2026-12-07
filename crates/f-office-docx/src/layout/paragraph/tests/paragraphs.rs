@@ -1348,6 +1348,53 @@ fn leaves_out_column_break_space_before_at_page_top_in_mode_15() {
 }
 
 #[test]
+fn empty_column_break_at_page_or_column_bottom_breaks_once_without_blank_overflow() {
+    let sect_one = r#"<w:sectPr><w:pgSz w:w="12240" w:h="5000"/><w:pgMar w:top="1000" w:right="1440" w:bottom="1000" w:left="1440"/></w:sectPr>"#;
+    let sect_two = r#"<w:sectPr><w:pgSz w:w="12240" w:h="5000"/><w:pgMar w:top="1000" w:right="1440" w:bottom="1000" w:left="1440"/><w:cols w:num="2" w:space="720"/></w:sectPr>"#;
+    let line = r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>L</w:t></w:r></w:p>"#;
+    // 12 exact 240-twip lines = 2880 twips out of 3000 twips body height, leaving 6 pt (< 1 line).
+    let filler = line.repeat(12);
+    let leading = r#"<w:p><w:r><w:br w:type="column"/></w:r><w:r><w:t>Z</w:t></w:r></w:p>"#;
+    let standalone =
+        r#"<w:p><w:r><w:br w:type="column"/></w:r></w:p><w:p><w:r><w:t>Z</w:t></w:r></w:p>"#;
+    let layout = |body: &str, mode: Option<u32>| {
+        testing::pass_with(
+            body,
+            (NORMAL, mode),
+            None,
+            Numbering::default(),
+            testing::on_base_with(Clone::clone),
+        )
+        .list
+    };
+    for (mode, tail) in [
+        (None, leading),
+        (None, standalone),
+        (Some(15), leading),
+        (Some(15), standalone),
+    ] {
+        let list = layout(&format!("{filler}{tail}{sect_one}"), mode);
+        assert_eq!((list.pages().len(), find(&list, 'Z').0), (2, 1));
+    }
+    for mode in [None, Some(15)] {
+        let list = layout(&format!("{filler}{leading}{sect_two}"), mode);
+        let (page, x, _) = find(&list, 'Z');
+        assert_eq!((list.pages().len(), page), (1, 0));
+        assert!(x > 250 * Length::UNITS_PER_POINT);
+    }
+    let kept = format!(
+        "{}{}",
+        line.repeat(11),
+        r#"<w:p><w:pPr><w:keepNext/><w:spacing w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>K</w:t></w:r></w:p>"#,
+    );
+    let list = layout(&format!("{kept}{leading}{sect_one}"), None);
+    assert_eq!(
+        (list.pages().len(), find(&list, 'K').0, find(&list, 'Z').0),
+        (2, 0, 1)
+    );
+}
+
+#[test]
 fn starts_unbalanced_continuous_columns_level_below_preceding_space_after() {
     let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
     let s1 = format!(
@@ -5983,6 +6030,45 @@ fn wrapped_rtl_letter_end_spaces_kept_before_mode_15_beside_ltr_only() {
         line_x(br, Some(12), RunLevelBesideLeftToRight, '\u{05D0}'),
         line_x(br, Some(15), RunLevelBesideLeftToRight, '\u{05D0}')
     );
+}
+
+#[test]
+fn space_before_combining_mark_stays_fixed_on_justified_and_wrapped_lines() {
+    let pass_of = |body: &str| {
+        testing::pass_with(
+            &format!("{body}{LETTER_ONE_INCH_SECT}"),
+            ("", Some(15)),
+            None,
+            Numbering::default(),
+            testing::on_base(),
+        )
+    };
+
+    // Justified line with `A A \u{0301}C ...` keeps the space before U+0301 at its natural width
+    // (narrower than the stretched space between A and A), both in one run and across runs.
+    let tail = " word ".repeat(14) + "extraordinarilylongwordthatwraps";
+    let same_run = format!(
+        r#"<w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t xml:space="preserve">A B &#x0301;C{tail}</w:t></w:r></w:p>"#
+    );
+    let cross_run = format!(
+        r#"<w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t xml:space="preserve">A B </w:t></w:r><w:r><w:t xml:space="preserve">&#x0301;C{tail}</w:t></w:r></w:p>"#
+    );
+    let control = format!(
+        r#"<w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t xml:space="preserve">A B&#x0301; C{tail}</w:t></w:r></w:p>"#
+    );
+    let same = pass_of(&same_run);
+    let cross = pass_of(&cross_run);
+    let ctrl = pass_of(&control);
+    let gap_ab = find(&same.list, 'B').1 - find(&same.list, 'A').1;
+    let gap_b_mark = find(&same.list, '\u{0301}').1 - find(&same.list, 'B').1;
+    assert!(gap_b_mark < gap_ab);
+    assert_eq!(find(&same.list, 'C').1, find(&cross.list, 'C').1);
+    assert!(find(&ctrl.list, 'C').1 > find(&same.list, 'C').1);
+
+    // Trailing `space + combining mark` is not stripped on right-aligned lines.
+    let marked_end = r#"<w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:t xml:space="preserve">Alpha &#x0301;</w:t></w:r></w:p>"#;
+    let clean_end = r#"<w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:t>Alpha</w:t></w:r></w:p>"#;
+    assert!(find(&pass_of(marked_end).list, 'A').1 < find(&pass_of(clean_end).list, 'A').1);
 }
 
 #[test]

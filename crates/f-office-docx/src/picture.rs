@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 
 use f_office_drawingml::Feature;
 use f_office_drawingml::color::percentage;
-use f_office_drawingml::effect::{Glow, OuterShadow, Reflection, picture_effects};
+use f_office_drawingml::effect::{Glow, InnerShadow, OuterShadow, Reflection, picture_effects};
 use f_office_drawingml::shape::{
     Geometry, GroupFill, PictureLine, ShapeLook, picture_clip_path, picture_properties,
     turned_clockwise,
@@ -20,13 +20,20 @@ use f_office_warnings::Name;
 use f_office_xml::NodeId;
 
 use crate::body::{Block, DrawingMut, visit_drawings};
-use crate::ns::{A, O, PIC, R};
+use crate::ns::{A, ASVG, O, PIC, R, SVG_BLIP_URI};
 use crate::reader::PartReader;
 use crate::warnings::{Drawing, Reason};
 
 mod natural;
 
 pub(crate) use natural::{bullet_natural_size, scale_to_original};
+
+/// Whether a package media part path carries an `.svg` or `.svgz` file extension.
+pub(crate) fn is_svg_part(path: &str) -> bool {
+    path.rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
+}
 
 /// A picture of an inline drawing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +42,11 @@ pub struct Picture {
     pub embed: String,
     /// The image, once the relationships of the part that holds the picture resolve `embed`.
     pub image: Option<Image>,
+    /// Optional SVG relationship ID (`a:blip/a:extLst/a:ext/asvg:svgBlip r:embed`) paired with
+    /// the fallback raster image in `embed`.
+    pub svg_embed: Option<String>,
+    /// The SVG image, once the part's relationships resolve `svg_embed`.
+    pub svg_image: Option<Image>,
     /// The picture's alpha multiplier (`a:alphaModFix`).
     pub opacity: Opacity,
     /// Color effects applied to decoded pixels (`a:grayscl`, `a:lum`, `a:biLevel`, `a:duotone`,
@@ -58,6 +70,8 @@ pub struct Picture {
     pub line: Option<Box<PictureLine>>,
     /// The picture's own outer shadow (`a:outerShdw` of `pic:spPr`) that a layout can draw.
     pub shadow: Option<Box<PictureShadow>>,
+    /// The picture's own inner shadow (`a:innerShdw` of `pic:spPr`) that a layout can draw.
+    pub(crate) inner_shadow: Option<Box<PictureInnerShadow>>,
     /// The picture's soft-edge effect (`a:softEdge` of `pic:spPr`) when its radius is above zero.
     pub soft_edge: Option<Box<PictureSoftEdge>>,
     /// The picture's own glow (`a:glow` of `pic:spPr`) that a layout can draw.
@@ -90,6 +104,16 @@ pub struct PictureShadow {
     pub shadow: OuterShadow,
     /// The part that holds the picture.
     pub part: Name,
+}
+
+/// The inner shadow of a picture (`a:innerShdw`), with the part that holds the picture, which a
+/// layout that does not draw the shadow names in its warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PictureInnerShadow {
+    /// The inner shadow.
+    pub(crate) shadow: InnerShadow,
+    /// The part that holds the picture.
+    pub(crate) part: Name,
 }
 
 /// The soft edge of a picture (`a:softEdge`), with the part that holds the picture, which a
@@ -281,6 +305,12 @@ impl Picture {
                 part: Name::new(reader.part()),
             })
         });
+        let inner_shadow = look.inner_shadow.map(|shadow| {
+            Box::new(PictureInnerShadow {
+                shadow,
+                part: Name::new(reader.part()),
+            })
+        });
         let soft_edge = look.soft_edge.map(|radius| {
             Box::new(PictureSoftEdge {
                 radius,
@@ -307,10 +337,13 @@ impl Picture {
             reader.drawingml_feature_not_supported(Feature::Turn);
             return None;
         }
+        let svg_embed = svg_blip_embed(doc, blip);
         Some(Self {
+            svg_embed,
             turn,
             line: look.line.map(Box::new),
             shadow,
+            inner_shadow,
             soft_edge,
             glow,
             reflection,
@@ -322,37 +355,24 @@ impl Picture {
         })
     }
 
-    /// Composes an outer axis-aligned orthogonal group transform `matrix` (entries in `-1..=1`)
-    /// on the left of this picture's own `turn`.
-    pub(crate) fn compose_outer_turn(&mut self, matrix: [[i32; 2]; 2]) {
-        if matrix == [[1, 0], [0, 1]] {
-            return;
+    /// Composes an outer rigid 2-D isometry (mirror horizontally first if `flip_h`, then rotate
+    /// clockwise by `rotation` in 60,000ths of a degree) on the left of this picture's own `turn`
+    /// and background fill look. Returns `false` when the picture is cropped and the resulting
+    /// turn is not a whole quarter turn (or overflows).
+    pub(crate) fn compose_outer_isometry(&mut self, rotation: i64, flip_h: bool) -> bool {
+        if rotation == 0 && !flip_h {
+            return true;
         }
         if let Some(fill) = self.fill.take() {
-            self.fill = Some(Box::new(fill.compose_outer(matrix)));
+            self.fill = Some(Box::new(fill.compose_outer_isometry(rotation, flip_h)));
         }
-        let identity = Turn {
-            xx: Turn::SCALE,
-            yx: 0,
-            xy: 0,
-            yy: Turn::SCALE,
+        let outer = if let Some(quarters) = f_office_drawingml::shape::quarter_turns(rotation) {
+            turn(quarters, [flip_h, false])
+        } else {
+            any_turn(rotation, [flip_h, false])
         };
-        let cur = self.turn.unwrap_or(identity);
-        let next = Turn {
-            xx: matrix[0][0] * cur.xx + matrix[0][1] * cur.yx,
-            yx: matrix[1][0] * cur.xx + matrix[1][1] * cur.yx,
-            xy: matrix[0][0] * cur.xy + matrix[0][1] * cur.yy,
-            yy: matrix[1][0] * cur.xy + matrix[1][1] * cur.yy,
-        };
-        self.turn = (next != identity).then_some(next);
-    }
-
-    /// Composes an outer clockwise rotation `rotation` (in 60,000ths of a degree) on the left of
-    /// this picture's own `turn`. Returns `false` when the picture is cropped and the resulting
-    /// turn is not a whole quarter turn (or overflows).
-    pub(crate) fn compose_outer_rotation(&mut self, rotation: i64) -> bool {
-        let Some(outer) = any_turn(rotation, [false, false]) else {
-            return false;
+        let Some(outer) = outer else {
+            return true;
         };
         let identity = Turn {
             xx: Turn::SCALE,
@@ -384,6 +404,13 @@ impl Picture {
         true
     }
 
+    /// Composes an outer clockwise rotation `rotation` (in 60,000ths of a degree) on the left of
+    /// this picture's own `turn`. Returns `false` when the picture is cropped and the resulting
+    /// turn is not a whole quarter turn (or overflows).
+    pub(crate) fn compose_outer_rotation(&mut self, rotation: i64) -> bool {
+        self.compose_outer_isometry(rotation, false)
+    }
+
     /// A picture of the image part `embed` in `frame`, the box of the picture in its drawing's
     /// box, with the parts `crop` of the image cut off: opaque, in its colors, upright, and
     /// with no image until the relationships resolve `embed`.
@@ -391,6 +418,8 @@ impl Picture {
         Self {
             embed: embed.to_owned(),
             image: None,
+            svg_embed: None,
+            svg_image: None,
             opacity: Opacity::FULL,
             color: ImageColor::Original,
             left: frame.left,
@@ -401,6 +430,7 @@ impl Picture {
             turn: None,
             line: None,
             shadow: None,
+            inner_shadow: None,
             soft_edge: None,
             glow: None,
             reflection: None,
@@ -412,9 +442,11 @@ impl Picture {
         }
     }
 
-    /// The picture with the alpha (`a:alphaModFix`) and color effects of its `a:blip`.
+    /// The picture with the alpha (`a:alphaModFix`), color effects, and optional `asvg:svgBlip`
+    /// relationship of its `a:blip`.
     fn with_blip(self, reader: &mut PartReader, blip: NodeId) -> Self {
         Self {
+            svg_embed: svg_blip_embed(reader.doc, blip),
             opacity: opacity(reader, blip),
             color: read_picture_color(reader, blip),
             ..self
@@ -954,14 +986,38 @@ pub fn attach_images(blocks: &mut [Block], mut find: impl FnMut(&str) -> Option<
     visit_drawings(blocks, &mut |drawing| match drawing {
         DrawingMut::Object { picture, room } => {
             picture.image = find(&picture.embed);
+            picture.svg_image = picture.svg_embed.as_deref().and_then(&mut find);
             natural::scale_to_image(picture, room);
         }
         DrawingMut::Floating(floating) => {
             if let Some(picture) = floating.picture.as_mut() {
                 picture.image = find(&picture.embed);
+                picture.svg_image = picture.svg_embed.as_deref().and_then(&mut find);
             }
         }
     });
+}
+
+/// Reads `<asvg:svgBlip r:embed="..."/>` from `a:blip/a:extLst/a:ext`, when present.
+fn svg_blip_embed(doc: &f_office_xml::Document, blip: NodeId) -> Option<String> {
+    let ext_lst = doc.child(blip, A, "extLst")?;
+    for ext in doc.child_elements(ext_lst) {
+        if !doc.is(ext, A, "ext") {
+            continue;
+        }
+        if let Some(uri) = doc.attribute(ext, None, "uri")
+            && !uri.eq_ignore_ascii_case(SVG_BLIP_URI)
+        {
+            continue;
+        }
+        if let Some(svg_blip) = doc.child(ext, ASVG, "svgBlip")
+            && let Some(rid) = doc.attribute(svg_blip, Some(R), "embed")
+            && !rid.is_empty()
+        {
+            return Some(rid.to_owned());
+        }
+    }
+    None
 }
 
 /// The step `dx` right and `dy` down turned by a row of a turn, `[across, down]`, the entries

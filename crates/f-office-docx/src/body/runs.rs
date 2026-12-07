@@ -800,7 +800,12 @@ fn read_run_inner(reader: &mut PartReader, node: NodeId) -> Vec<Run> {
         .attribute(node, Some(crate::ns::NOTE), "change")
         .and_then(|value| value.parse().ok());
     let mut run = Run {
-        revisions: [revision("rsidR"), revision("rsidRPr"), change],
+        revisions: [
+            revision("rsidR"),
+            revision("rsidRPr"),
+            revision("rsidDel"),
+            change,
+        ],
         starts_buffer: false,
         ..Run::default()
     };

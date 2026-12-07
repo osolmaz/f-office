@@ -491,8 +491,8 @@ pub enum BookmarkText {
 }
 quirk!(BookmarkText: Splits, Joins);
 
-/// How the writer reads a revision ID of zero (`w:rsidR` or `w:rsidRPr` of `00000000`) when it
-/// decides whether a run continues the text object of the run before it.
+/// How the writer reads a revision ID of zero (`w:rsidR`, `w:rsidRPr`, or `w:rsidDel` of
+/// `00000000`) when it decides whether a run continues the text object of the run before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZeroRevision {
     /// An ID of zero is an ID like any other: a run with it beside a run without that ID starts
@@ -512,16 +512,19 @@ pub enum ZeroRevision {
 quirk!(ZeroRevision: AnId, NoId);
 
 impl ZeroRevision {
-    /// The revision IDs of a run, the session that added it, the one that last formatted it and
-    /// the accepted insertion that held it, as the writer compares them with those of the run
-    /// before.
+    /// The revision IDs of a run, the session that added it, the one that last formatted it, the
+    /// one that deleted it, and the accepted insertion that held it, as the writer compares them
+    /// with those of the run before.
     #[must_use]
-    pub fn read(self, [added, formatted, insertion]: [Option<u32>; 3]) -> [Option<u32>; 3] {
+    pub fn read(
+        self,
+        [added, formatted, deleted, insertion]: [Option<u32>; 4],
+    ) -> [Option<u32>; 4] {
         match self {
-            Self::AnId => [added, formatted, insertion],
+            Self::AnId => [added, formatted, deleted, insertion],
             Self::NoId => {
                 let id = |revision: Option<u32>| revision.filter(|&value| value != 0);
-                [id(added), id(formatted), insertion]
+                [id(added), id(formatted), id(deleted), insertion]
             }
         }
     }
@@ -3282,22 +3285,26 @@ quirk!(KerningTableRead: FaceSource, KernTableBeforeMode);
 impl KerningTableRead {
     /// The table that a pair of shown characters `(left, right)` in a kerned run reads in a
     /// document of the mode rules `rules`, or `None` when the target suppresses pair kerning
-    /// across either character or skips legacy `kern`-table fallback (`open_type_legacy_face`)
-    /// in an OpenType regime.
+    /// across either character, skips legacy `kern`-table fallback (`open_type_legacy_face`) in
+    /// an OpenType regime, or rejects the pair's size match (`same_drawn` under `FaceSource` and
+    /// OpenType regimes; `same_nominal` — equal nominal size and baseline shift — in
+    /// `OpenTypeKerning::Legacy`, so `w:smallCaps` full-size and 4/5-size glyphs kern with each
+    /// other while superscripts, subscripts, shifted runs, and mismatched nominal sizes do not).
     #[must_use]
     pub fn for_pair(
         self,
         rules: crate::mode::ModeRules,
-        left: char,
-        right: char,
+        (left, right): (char, char),
+        (same_drawn, same_nominal): (bool, bool),
         open_type_legacy_face: bool,
     ) -> Option<crate::KerningTable> {
         use crate::mode::OpenTypeKerning;
         match self {
-            Self::FaceSource => Some(crate::KerningTable::FaceSource),
+            Self::FaceSource => same_drawn.then_some(crate::KerningTable::FaceSource),
             Self::KernTableBeforeMode => match rules.open_type_kerning() {
-                OpenTypeKerning::Legacy => Some(crate::KerningTable::KernTable),
-                regime => (!open_type_legacy_face
+                OpenTypeKerning::Legacy => same_nominal.then_some(crate::KerningTable::KernTable),
+                regime => (same_drawn
+                    && !open_type_legacy_face
                     && !regime.is_legacy_object(left)
                     && !regime.is_legacy_object(right))
                 .then_some(crate::KerningTable::FaceSource),

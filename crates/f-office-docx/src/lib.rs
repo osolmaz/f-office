@@ -358,6 +358,22 @@ pub trait Fonts {
         let _ = (font, request);
         Err(ShapeFailure::NoShaper)
     }
+    /// Whether `font` contains OpenType color glyph tables (`COLR`, `CBDT`, or `sbix`).
+    fn has_color_glyphs(&self, font: FontId) -> bool {
+        let _ = font;
+        false
+    }
+    /// Returns the OpenType color glyph representation of `glyph` in `font` at `ppem` pixels per
+    /// em, or `None` when the glyph is monochrome or unsupported.
+    fn color_glyph(
+        &self,
+        font: FontId,
+        glyph: u32,
+        ppem: u16,
+    ) -> Option<f_office_fonts::ColorGlyph> {
+        let _ = (self.has_color_glyphs(font), glyph, ppem);
+        None
+    }
     /// Returns the font files that did not load when the caller chose one of their faces, so
     /// that those faces counted as missing, for the layout's warnings. A caller whose faces
     /// always load keeps this default.
@@ -1452,6 +1468,7 @@ fn build_sections(
             notes: part.notes.over(settings.notes),
             footnotes_beneath_text: part.notes.footnotes.position
                 == Some(NotePosition::BeneathText),
+            no_endnote: part.no_endnote,
         })
     })
 }
@@ -1469,13 +1486,11 @@ fn stories_refer_to_styles(sections: &Sections<SectionLayout>) -> bool {
         .any(|s| stories(&s.headers) || stories(&s.footers))
 }
 
-/// Warns once for each section whose footnotes stand elsewhere than at the bottom of the page,
-/// when the document holds footnotes, and once for each section whose endnotes stand at the
-/// end of the section, when it holds endnotes: F-Office places footnotes at the bottom of the
-/// page and endnotes after the text at the end of the document.
+/// Warns once for each section whose footnotes stand elsewhere than at the bottom of the page
+/// or beneath text, when the document holds footnotes.
 fn warn_of_note_positions(
     sections: &Sections<SectionLayout>,
-    (notes, endnotes): (&body::Notes, &body::Notes),
+    (notes, _endnotes): (&body::Notes, &body::Notes),
     main: &str,
     warnings: &mut Warnings,
 ) {
@@ -1493,10 +1508,6 @@ fn warn_of_note_positions(
             )
         {
             warn(Feature::FootnotePosition);
-        }
-        if !endnotes.by_id.is_empty() && section.notes.endnotes.position == NotePosition::SectionEnd
-        {
-            warn(Feature::EndnotePosition);
         }
     }
 }
@@ -1618,7 +1629,10 @@ fn images<'a>(
                     .read_part_prefix(&rel.target, params::IMAGE_FORMAT_PREFIX_BYTES)
                     .ok()
                     .flatten()?;
-                let format = ImageFormat::detect(&prefix);
+                let mut format = ImageFormat::detect(&prefix);
+                if format == ImageFormat::Unknown && picture::is_svg_part(&rel.target) {
+                    format = ImageFormat::Svg;
+                }
                 if matches!(format, ImageFormat::Emf | ImageFormat::Wmf) {
                     let data = package.read_part(&rel.target).ok().flatten()?;
                     let image = Image {

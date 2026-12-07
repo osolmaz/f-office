@@ -97,7 +97,11 @@ pub(crate) fn execute(
 fn print(reply: &NewReply, out: &mut Out<'_>) {
     match out.format {
         Format::Json => out.reply(reply),
-        Format::Quiet | Format::Human => out.data(reply.file.display()),
+        Format::Quiet => out.data(reply.file.display()),
+        Format::Human => {
+            let p = out.palette();
+            out.data(p.success(reply.file.display()));
+        }
         Format::Agent => {
             out.data("path");
             out.data(escaped(&reply.file.to_string_lossy()));

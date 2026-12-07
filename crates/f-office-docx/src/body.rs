@@ -929,8 +929,9 @@ pub struct Run {
     /// The content in order.
     pub content: Vec<Content>,
     /// The revision IDs of the `w:r` element: the session that added it (`w:rsidR`), the one
-    /// that last formatted it (`w:rsidRPr`), and the accepted insertion that held it, if any.
-    pub revisions: [Option<u32>; 3],
+    /// that last formatted it (`w:rsidRPr`), the one that deleted it (`w:rsidDel`), and the
+    /// accepted insertion that held it, if any.
+    pub revisions: [Option<u32>; 4],
     /// Whether the run starts a text buffer (`crate::buffers::mark`).
     pub starts_buffer: bool,
     /// The characters of Word's text that the run holds before its content and that no page

@@ -53,6 +53,9 @@ const MISSING_WITHOUT_THEME: FamilyName = FamilyName::from_static("Cambria");
 /// symbol character set (`w:charset="02"`).
 const MISSING_UNICODE_SYMBOL: FamilyName = FamilyName::from_static("Segoe UI Symbol");
 
+/// The color emoji fallback family for emoji clusters when the run's face lacks color glyphs.
+const EMOJI_FALLBACK: FamilyName = FamilyName::from_static("Segoe UI Emoji");
+
 /// The font that Word draws on Windows for a missing `roman` font with symbol character set
 /// (`w:charset="02"`).
 const MISSING_SYMBOL_ROMAN: FamilyName = FamilyName::from_static("Symbol");
@@ -328,8 +331,8 @@ use decisions::Invisible;
 pub(crate) use decisions::StandInLines;
 pub use decisions::{ShaperSettings, SingleLine};
 pub(crate) use face::{
-    BackgroundSource, BalanceWidth, RunBorder, RunBorderIndex, SeaLineBreak, ShapedBreak,
-    TrailingItalic,
+    BackgroundSource, BalanceWidth, ColorEmojiMode, GapIsland, RunBorder, RunBorderIndex,
+    SeaLineBreak, ShapedBreak, TrailingItalic,
 };
 pub(crate) use script::complex_script as is_complex_script;
 
@@ -519,31 +522,146 @@ fn shaped_stretches(
 ) -> Vec<Stretch> {
     let mut stretches: Vec<Stretch> = Vec::new();
     let mut pending_neutral: Option<usize> = None;
-    for (index, &ch) in chars.iter().enumerate() {
+    let mut index = 0;
+    while let Some(&ch) = chars.get(index) {
+        if allow_combining && let Some(end) = emoji_sequence_end(chars, index) {
+            pending_neutral = None;
+            stretches.push(Stretch {
+                range: index..end,
+                script: ShapedScript::Emoji,
+            });
+            index = end;
+            continue;
+        }
         if matches!(ch, '\u{200C}' | '\u{200D}') && extend_adjacent(&mut stretches, index) {
+            index += 1;
             continue;
         }
         if allow_combining && is_combining_mark(ch) {
             pending_neutral = None;
             extend_combining_mark(&mut stretches, index);
+            index += 1;
             continue;
         }
         if let Some(script) = ShapedScript::of(ch) {
-            let start = if script == ShapedScript::Arabic {
-                pending_neutral.take().unwrap_or(index)
-            } else {
-                pending_neutral = None;
-                index
-            };
-            push_stretch(&mut stretches, start, index, script);
+            push_script_stretch(&mut stretches, &mut pending_neutral, index, script);
         } else if is_arabic_shaped_neutral(ch) && arabic_neutral(ch) {
             handle_arabic_neutral(&mut stretches, &mut pending_neutral, index);
         } else {
             pending_neutral = None;
         }
+        index += 1;
     }
     retain_shaped_stretches(&mut stretches, chars);
     stretches
+}
+
+/// Pushes one character of `script` into `stretches`, attaching any preceding neutral prefix
+/// when `script` is Arabic.
+fn push_script_stretch(
+    stretches: &mut Vec<Stretch>,
+    pending_neutral: &mut Option<usize>,
+    index: usize,
+    script: ShapedScript,
+) {
+    let start = if script == ShapedScript::Arabic {
+        pending_neutral.take().unwrap_or(index)
+    } else {
+        *pending_neutral = None;
+        index
+    };
+    push_stretch(stretches, start, index, script);
+}
+
+/// Exclusive end index of an emoji sequence starting at `start` (ZWJ sequences, Fitzpatrick
+/// skin-tone modifiers, regional indicator flag pairs, keycaps, `FE0F` emoji presentation
+/// sequences, and supplementary pictographs), or `None` for non-emoji text.
+fn emoji_sequence_end(chars: &[char], start: usize) -> Option<usize> {
+    let ch = *chars.get(start)?;
+    // Regional indicator flag pair (e.g. 🇺🇸, 🇯🇵).
+    if is_regional_indicator(ch) {
+        let next = chars.get(start + 1).copied();
+        return Some(if next.is_some_and(is_regional_indicator) {
+            start + 2
+        } else {
+            start + 1
+        });
+    }
+    // Keycap sequence: `[0-9#*]` + optional `FE0F` + `20E3`.
+    if let Some(end) = keycap_end(chars, start, ch) {
+        return Some(end);
+    }
+    let supplementary = is_supplementary_emoji(ch);
+    let bmp_emoji = !supplementary && crate::character_class::is_emoji_above_latin_1(ch);
+    if !supplementary && !bmp_emoji {
+        return None;
+    }
+    let end = extend_emoji_cluster(chars, start + 1);
+    // Standalone BMP symbols without FE0F/ZWJ/modifier stay on their native/symbol font path.
+    if bmp_emoji && end == start + 1 {
+        return None;
+    }
+    Some(end)
+}
+
+/// Exclusive end index of a keycap sequence (`[0-9#*] [FE0F]? 20E3`) starting at `start`.
+fn keycap_end(chars: &[char], start: usize, ch: char) -> Option<usize> {
+    if !matches!(ch, '0'..='9' | '#' | '*') {
+        return None;
+    }
+    let mut cursor = start + 1;
+    if chars.get(cursor) == Some(&'\u{FE0F}') {
+        cursor += 1;
+    }
+    (chars.get(cursor) == Some(&'\u{20E3}')).then_some(cursor + 1)
+}
+
+/// Advances past emoji modifiers (`FE0F`, Fitzpatrick skin tones, subdivision tag characters,
+/// and `ZWJ` + joined emoji segments) starting at `cursor`.
+fn extend_emoji_cluster(chars: &[char], mut cursor: usize) -> usize {
+    loop {
+        if chars.get(cursor) == Some(&'\u{FE0F}') {
+            cursor += 1;
+        }
+        if chars
+            .get(cursor)
+            .copied()
+            .is_some_and(is_skin_tone_modifier)
+        {
+            cursor += 1;
+        }
+        while chars
+            .get(cursor)
+            .copied()
+            .is_some_and(|c| matches!(c, '\u{E0020}'..='\u{E007F}'))
+        {
+            cursor += 1;
+        }
+        if chars.get(cursor) == Some(&'\u{200D}')
+            && let Some(&after) = chars.get(cursor + 1)
+            && is_emoji_join_target(after)
+        {
+            cursor += 2;
+            continue;
+        }
+        return cursor;
+    }
+}
+
+const fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch, '\u{1F1E6}'..='\u{1F1FF}')
+}
+
+const fn is_skin_tone_modifier(ch: char) -> bool {
+    matches!(ch, '\u{1F3FB}'..='\u{1F3FF}')
+}
+
+const fn is_supplementary_emoji(ch: char) -> bool {
+    matches!(ch, '\u{1F000}'..='\u{1FAFF}')
+}
+
+fn is_emoji_join_target(ch: char) -> bool {
+    is_supplementary_emoji(ch) || crate::character_class::is_emoji_above_latin_1(ch)
 }
 
 /// Drops unpointed Hebrew stretches that contain no marks, presentation forms, or joiners so
@@ -1125,10 +1243,11 @@ impl<'a> Shaper<'a> {
     }
 
     /// Gives a balanced space either half an em (when `use_average_width` is false, or the face
-    /// uses the East Asian balance unit) or the face's scaled `OS/2` `xAvgCharWidth`. The space
-    /// keeps its own width for the PDF writer, as a kerned glyph does. When `use_average_width` is
-    /// true, marks the space [`SpaceKind::Balanced`] if balancing widened it
-    /// (`target > glyph.advance`) or `mark_unwidened` is true.
+    /// uses the East Asian balance unit) or the face's scaled `OS/2` `xAvgCharWidth`, plus its
+    /// run's character spacing (twice the spacing when `w:balanceSingleByteDoubleByteWidth` is
+    /// set). The space keeps its own width for the PDF writer, as a kerned glyph does. When
+    /// `use_average_width` is true, marks the space [`SpaceKind::Balanced`] if balancing widened
+    /// it (`target > unspaced`) or `mark_unwidened` is true.
     pub(crate) fn balance_space_width(
         &self,
         glyph: &mut Glyph,
@@ -1145,8 +1264,26 @@ impl<'a> Shaper<'a> {
         } else {
             face.size.div_toward_zero(2)
         };
-        let widened = target > glyph.advance;
-        self.kern_glyph(glyph, target - glyph.advance);
+        let unspaced = if glyph.run_spacing == Length::ZERO {
+            glyph.advance
+        } else {
+            face.scale(i64::from(self.advance_units(face.font, glyph.ch, glyph.id)))
+        };
+        let widened = target > unspaced;
+        let final_advance = if glyph.run_spacing == Length::ZERO {
+            target
+        } else {
+            let cells =
+                if self.settings.full_width_spacing == crate::styles::FullWidthSpacing::Twice {
+                    2
+                } else {
+                    1
+                };
+            let delta = (glyph.run_spacing * cells).max(-target);
+            glyph.spacing = Length::ZERO;
+            target + delta
+        };
+        self.kern_glyph(glyph, final_advance - glyph.advance);
         if use_average_width && glyph.space == SpaceKind::Free {
             glyph.space = if widened || mark_unwidened {
                 SpaceKind::Balanced
@@ -1154,6 +1291,21 @@ impl<'a> Shaper<'a> {
                 SpaceKind::BalancedStretch
             };
         }
+    }
+
+    /// Whether `glyph` occupies a full East Asian cell based on its character class and unscaled
+    /// font-unit advance: true for [`CharacterClass::FullWidthCell`], and true for non-Latin-1
+    /// glyphs routed to the East Asian font side whose font advance equals one em (`units_per_em`).
+    pub(crate) fn is_full_width_cell(&self, glyph: &Glyph) -> bool {
+        if CharacterClass::FullWidthCell.contains(glyph.ch) {
+            return true;
+        }
+        glyph.ch > '\u{00FF}'
+            && glyph.side == FontSide::EastAsian
+            && self.faces().get(glyph.face).is_some_and(|face| {
+                let em = face.metrics.units_per_em;
+                em > 0 && self.advance_units(face.font, glyph.ch, glyph.id) == em
+            })
     }
 
     /// Under pre-mode-15 `w:useFELayout` without `w:balanceSingleByteDoubleByteWidth`, marks
@@ -1629,6 +1781,7 @@ impl<'a> Shaper<'a> {
             math_symbol: (props.math == Some(true))
                 .then(|| self.symbol_font(props))
                 .flatten(),
+            color_emoji: face::ColorEmojiMode::Color,
             standing: Standing {
                 synthetic_bold: chosen.synthetic_bold,
                 synthetic_italic: chosen.synthetic_italic,
@@ -1691,6 +1844,14 @@ impl<'a> Shaper<'a> {
         face.lines.under_color = props.underline_color.and_then(crate::props::Color::rgb);
         face.text_fill = text_fill;
         face.outline = drawn_outline;
+        face.color_emoji = if matches!(props.color, None | Some(crate::props::Color::Auto))
+            && face.text_fill == DrawnTextFill::Solid
+            && face.outline.is_none()
+        {
+            face::ColorEmojiMode::Color
+        } else {
+            face::ColorEmojiMode::Monochrome
+        };
         face.shadow_room = self.settings.shadow_room(
             (
                 props.shadow,
@@ -2057,7 +2218,9 @@ impl<'a> Shaper<'a> {
             }
         }
         self.scale_glyphs(measured, props.scale);
-        spread(measured, props.spacing, &self.settings);
+        spread(measured, props.spacing, &self.settings, |glyph| {
+            self.is_full_width_cell(glyph)
+        });
     }
 
     /// Scales glyph advances by `percent` (`w:w`): under `ScaledSteps::NominalSum`, scales each
@@ -2157,7 +2320,8 @@ impl<'a> Shaper<'a> {
         let settings = self.settings;
         let math = props.math == Some(true);
         let Some(&lead) = letters.iter().find(|&&ch| {
-            (stretch.script == ShapedScript::Latin || ShapedScript::of(ch) == Some(stretch.script))
+            (matches!(stretch.script, ShapedScript::Latin | ShapedScript::Emoji)
+                || ShapedScript::of(ch) == Some(stretch.script))
                 && !settings.leaves_out(ch, math)
         }) else {
             format_characters.note_all(letters, out.len());
@@ -2168,13 +2332,7 @@ impl<'a> Shaper<'a> {
             self.note_not_drawn(props, slot);
             return;
         };
-        let face = settings
-            .block_substitute(|| {
-                (!self.has_glyph(face, lead))
-                    .then(|| self.block_substitute(face, slot, props, lead))
-                    .flatten()
-            })
-            .unwrap_or(face);
+        let face = self.stretch_face(face, stretch.script, slot, props, lead);
         let Some(font) = self.faces().get(face).map(|f| f.font) else {
             return;
         };
@@ -2203,6 +2361,39 @@ impl<'a> Shaper<'a> {
                 }
             }
         }
+    }
+
+    /// Resolves the face for a shaped stretch, preferring `EMOJI_FALLBACK` (`Segoe UI Emoji`)
+    /// when shaping an emoji cluster whose current face carries no OpenType color tables.
+    fn stretch_face(
+        &mut self,
+        face: FaceIndex,
+        script: ShapedScript,
+        slot: FaceSlot,
+        props: &RunProps,
+        lead: char,
+    ) -> FaceIndex {
+        if script == ShapedScript::Emoji {
+            let has_color = self
+                .faces()
+                .get(face)
+                .is_some_and(|f| self.fonts.has_color_glyphs(f.font));
+            if !has_color || !self.has_glyph(face, lead) {
+                let mut missed = Vec::new();
+                if let Some(emoji_face) =
+                    self.substitute_face(&EMOJI_FALLBACK, slot, props, lead, &mut missed)
+                {
+                    return emoji_face;
+                }
+            }
+        }
+        self.settings
+            .block_substitute(|| {
+                (!self.has_glyph(face, lead))
+                    .then(|| self.block_substitute(face, slot, props, lead))
+                    .flatten()
+            })
+            .unwrap_or(face)
     }
 
     /// The lowest code point of the Arabic blocks that the font maps to the glyph `id`, or
@@ -2261,30 +2452,91 @@ impl<'a> Shaper<'a> {
                 .chars()
                 .collect();
             let has_break = breaks.binary_search(&first.cluster).is_ok();
-            let mut whole = false;
-            for (index, shaped) in rest.iter().take(len).enumerate() {
-                let ch = group.get(index).or(group.last()).copied();
-                format_characters.note(ch, out.len());
-                let Some(ch) = ch.filter(|&ch| !settings.leaves_out(ch, math)) else {
-                    continue;
-                };
-                let written = if settings.writes_lowest_mapped_character()
-                    && ShapedScript::of(ch) == Some(ShapedScript::Arabic)
-                {
-                    self.written_char(face, shaped.glyph)
-                } else {
-                    None
-                };
-                whole = len == 1 && written.is_some();
-                if let Some(mut glyph) = self.shaped_glyph(face, written.unwrap_or(ch), shaped) {
-                    glyph.shaped_break = cluster_break_role(index, has_break);
-                    out.push(glyph);
-                }
+            if script == ShapedScript::Emoji {
+                self.push_shaped_emoji(
+                    face,
+                    (&group, rest.get(..len).unwrap_or_default()),
+                    (has_break, math),
+                    (out, format_characters),
+                );
+            } else {
+                self.push_shaped_script(
+                    face,
+                    (&group, rest.get(..len).unwrap_or_default()),
+                    (has_break, math),
+                    (out, format_characters),
+                );
             }
-            let parts = if whole { group.len() } else { len };
-            self.push_shaped_parts(face, &group, parts, math, (out, format_characters));
             at += len.max(1);
         }
+    }
+
+    /// Emits all shaped output glyphs of an emoji cluster mapped across its visible characters.
+    fn push_shaped_emoji(
+        &mut self,
+        face: FaceIndex,
+        (group, cluster_glyphs): (&[char], &[ShapedGlyph]),
+        (has_break, math): (bool, bool),
+        (out, format_characters): (&mut Vec<Glyph>, &mut FormatCharacters),
+    ) {
+        let settings = self.settings;
+        let visible: Vec<char> = group
+            .iter()
+            .copied()
+            .filter(|&ch| !settings.leaves_out(ch, math))
+            .collect();
+        let Some(&fallback) = visible.last() else {
+            format_characters.note_all(group, out.len());
+            return;
+        };
+        for (index, shaped) in cluster_glyphs.iter().enumerate() {
+            let ch = visible.get(index).copied().unwrap_or(fallback);
+            if let Some(mut glyph) = self.shaped_glyph(face, ch, shaped) {
+                glyph.shaped_break = cluster_break_role(index, has_break);
+                out.push(glyph);
+            }
+        }
+        self.push_shaped_parts(
+            face,
+            &visible,
+            cluster_glyphs.len(),
+            math,
+            (out, format_characters),
+        );
+    }
+
+    /// Emits shaped output glyphs for one non-emoji complex-script cluster.
+    fn push_shaped_script(
+        &mut self,
+        face: FaceIndex,
+        (group, cluster_glyphs): (&[char], &[ShapedGlyph]),
+        (has_break, math): (bool, bool),
+        (out, format_characters): (&mut Vec<Glyph>, &mut FormatCharacters),
+    ) {
+        let settings = self.settings;
+        let len = cluster_glyphs.len();
+        let mut whole = false;
+        for (index, shaped) in cluster_glyphs.iter().enumerate() {
+            let ch = group.get(index).or(group.last()).copied();
+            format_characters.note(ch, out.len());
+            let Some(ch) = ch.filter(|&ch| !settings.leaves_out(ch, math)) else {
+                continue;
+            };
+            let written = if settings.writes_lowest_mapped_character()
+                && ShapedScript::of(ch) == Some(ShapedScript::Arabic)
+            {
+                self.written_char(face, shaped.glyph)
+            } else {
+                None
+            };
+            whole = len == 1 && written.is_some();
+            if let Some(mut glyph) = self.shaped_glyph(face, written.unwrap_or(ch), shaped) {
+                glyph.shaped_break = cluster_break_role(index, has_break);
+                out.push(glyph);
+            }
+        }
+        let parts = if whole { group.len() } else { len };
+        self.push_shaped_parts(face, group, parts, math, (out, format_characters));
     }
 
     /// Emits zero-advance ligature continuation parts for trailing characters of a shaped cluster.
@@ -2326,9 +2578,11 @@ impl<'a> Shaper<'a> {
                 f.scale(i64::from(shaped.offset.1)),
             ),
             spacing: Length::ZERO,
+            run_spacing: Length::ZERO,
             kerning: Length::ZERO,
             auto_space: Length::ZERO,
             trailing_auto_space: Length::ZERO,
+            ea_space_shrink: Length::ZERO,
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
             written: self.written_width(f, shaped.glyph),
@@ -2348,6 +2602,7 @@ impl<'a> Shaper<'a> {
             run_border: None,
             fit_text: None,
             shaped_break: ShapedBreak::None,
+            gap_island: face::GapIsland::None,
         };
         let glyph_units = self.fonts.advance(f.font, shaped.glyph).unwrap_or(0);
         let advance =
@@ -2684,15 +2939,15 @@ impl<'a> Shaper<'a> {
     }
 
     /// Kerns the last glyph of one run with the first glyph of the next run, when both runs
-    /// are kerned and at the same size (font pair kerning only when both draw the same font;
-    /// East Asian punctuation kerning also across fallback faces of the same size).
+    /// are kerned (font pair kerning when both draw the same font; East Asian punctuation
+    /// kerning also across fallback faces of the same drawn size).
     pub fn kern_across(&self, left: &mut Glyph, right: &mut Glyph) {
         let (Some(l), Some(r)) = (self.faces().get(left.face), self.faces().get(right.face)) else {
             return;
         };
-        if l.kerned && r.kerned && l.size == r.size && !right.part {
+        if l.kerned && r.kerned && !right.part {
             if l.font == r.font {
-                let units = self.kerning_units(l, left, right);
+                let units = self.kerning_units((l, r), left, right);
                 self.kern_pair(left, l.scale(i64::from(units)));
             }
             self.punctuation_kerning(left, right);
@@ -2780,35 +3035,51 @@ impl<'a> Shaper<'a> {
             && self.fonts.advance(face.font, left.id) == Some(face.metrics.units_per_em)
     }
 
-    /// The kerning of a pair of glyphs of `face` in font units, from the table that the target
-    /// reads in the document's mode and compatibility settings, or 0 where the target suppresses
-    /// kerning across either glyph's character, across an East Asian font-side boundary, on a
-    /// full-width East Asian glyph without OpenType ligatures, or skips legacy `kern`-table
-    /// fallback when OpenType features are active on the run.
-    fn kerning_units(&self, face: &Face, left: &Glyph, right: &Glyph) -> i32 {
-        let suppress_open_type = (face.ligatures
-            && self.fonts.kerning_source(face.font) == f_office_fonts::KerningSource::KernTable)
-            || self.skips_east_asian_pair_kerning(face, left, right);
-        let Some(table) = self
-            .settings
-            .kerning_table(left.ch, right.ch, suppress_open_type)
+    /// The kerning of a pair of glyphs with faces `(left_face, right_face)` in font units, from
+    /// the table that the target reads in the document's mode and compatibility settings, or 0
+    /// where the target suppresses kerning across either glyph's character, rejects their size
+    /// match, crosses an East Asian font-side boundary, follows a full-width East Asian glyph
+    /// without OpenType ligatures, or skips legacy `kern`-table fallback when OpenType features
+    /// are active on the run.
+    fn kerning_units(
+        &self,
+        (left_face, right_face): (&Face, &Face),
+        left: &Glyph,
+        right: &Glyph,
+    ) -> i32 {
+        let suppress_open_type = (left_face.ligatures
+            && self.fonts.kerning_source(left_face.font)
+                == f_office_fonts::KerningSource::KernTable)
+            || self.skips_east_asian_pair_kerning(left_face, left, right);
+        let sizes = (
+            left_face.size == right_face.size,
+            left_face.line_size == right_face.line_size && left_face.rise == right_face.rise,
+        );
+        let Some(table) =
+            self.settings
+                .kerning_table((left.ch, right.ch), sizes, suppress_open_type)
         else {
             return 0;
         };
-        self.fonts.kerning(face.font, left.id, right.id, table)
+        self.fonts.kerning(left_face.font, left.id, right.id, table)
     }
 
-    /// The font-table pair kerning between two glyphs, or 0 when they are in different faces.
+    /// The font-table pair kerning between two glyphs, or 0 when they draw different fonts or
+    /// belong to a shaped script.
     fn pair_kerning(&self, left: &Glyph, right: &Glyph) -> Length {
-        self.faces()
-            .get(left.face)
-            .filter(|_| left.face == right.face)
+        let faces = self.faces();
+        let (Some(l), Some(r)) = (faces.get(left.face), faces.get(right.face)) else {
+            return Length::ZERO;
+        };
+        if l.font != r.font
             // The layout tables kerned the glyphs of a shaped script already.
-            .filter(|_| ShapedScript::of(left.ch).is_none() && ShapedScript::of(right.ch).is_none())
-            .map_or(Length::ZERO, |face| {
-                let units = self.kerning_units(face, left, right);
-                face.scale(i64::from(units))
-            })
+            || ShapedScript::of(left.ch).is_some()
+            || ShapedScript::of(right.ch).is_some()
+        {
+            return Length::ZERO;
+        }
+        let units = self.kerning_units((l, r), left, right);
+        l.scale(i64::from(units))
     }
 
     /// Applies East Asian punctuation kerning to a pair of same-size glyphs, closing the blank
@@ -3208,9 +3479,11 @@ impl<'a> Shaper<'a> {
             advance,
             offset: (Length::ZERO, Length::ZERO),
             spacing: Length::ZERO,
+            run_spacing: Length::ZERO,
             kerning: Length::ZERO,
             auto_space: Length::ZERO,
             trailing_auto_space: Length::ZERO,
+            ea_space_shrink: Length::ZERO,
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
             written,
@@ -3230,6 +3503,7 @@ impl<'a> Shaper<'a> {
             run_border: None,
             fit_text: None,
             shaped_break: ShapedBreak::None,
+            gap_island: face::GapIsland::None,
         })
     }
 
@@ -3685,7 +3959,8 @@ impl<'a> Shaper<'a> {
                 _ => EastAsianDefault::ThemeSlot,
             };
         }
-        let Some(written) = self.theme_family(slot, defaults.east_asian_script()) else {
+        let Some(written) = self.default_east_asian_family(slot, defaults.east_asian_script())
+        else {
             return if matches!(slot, FontRef::Name(_)) {
                 EastAsianDefault::None
             } else {
@@ -3703,6 +3978,19 @@ impl<'a> Shaper<'a> {
             EastAsianDefault::LiteralNonEastAsianCharset
         } else {
             EastAsianDefault::LiteralEastAsian
+        }
+    }
+
+    /// Resolves `slot` for `w:docDefaults`'s East Asian font slot, ignoring `w:themeFontLang
+    /// w:val` script overrides on `minorHAnsi` / `majorHAnsi`.
+    fn default_east_asian_family<'s>(
+        &'s self,
+        slot: &'s FontRef,
+        run: Option<EastAsianScript>,
+    ) -> Option<&'s str> {
+        match slot {
+            FontRef::MinorLatin | FontRef::MajorLatin => self.theme.family(slot),
+            _ => self.theme_family(slot, run),
         }
     }
 
@@ -3770,6 +4058,11 @@ impl<'a> Shaper<'a> {
         font: &'s FontRef,
         run: Option<EastAsianScript>,
     ) -> Option<&'s str> {
+        if matches!(font, FontRef::MinorLatin | FontRef::MajorLatin) {
+            return self
+                .theme
+                .latin_family(font, self.settings.latin_theme_script);
+        }
         if matches!(font, FontRef::MinorBidi | FontRef::MajorBidi) {
             return self
                 .theme

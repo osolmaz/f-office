@@ -2357,3 +2357,55 @@ fn writes_hierarchical_outlines_deterministically() {
         )
     );
 }
+
+#[test]
+fn empty_text_glyph_layer_wraps_in_empty_actual_text() {
+    let (fonts, font) = carlito().unwrap();
+    let gid = fonts.glyph_id(font, 'A').unwrap();
+    let layer0 = Item::Glyphs(GlyphRun {
+        font,
+        size: Length::from_units(12 * POINT),
+        color: RED,
+        text: "A".to_owned(),
+        glyphs: vec![Glyph {
+            id: gid,
+            x: Length::from_units(72 * POINT),
+            y: Length::from_units(100 * POINT),
+            text_start: 0,
+            text_end: 1,
+        }],
+        outline: None,
+        filled: true,
+        effect: false,
+        turn: None,
+    });
+    let layer1 = Item::Glyphs(GlyphRun {
+        font,
+        size: Length::from_units(12 * POINT),
+        color: Rgb { r: 0, g: 0, b: 255 },
+        text: String::new(),
+        glyphs: vec![Glyph {
+            id: gid,
+            x: Length::from_units(72 * POINT),
+            y: Length::from_units(100 * POINT),
+            text_start: 0,
+            text_end: 0,
+        }],
+        outline: None,
+        filled: true,
+        effect: false,
+        turn: None,
+    });
+    let list = DisplayList::new(vec![page(300, 200, vec![layer0, layer1])]);
+    let pdf = write_pdf(&list, &fonts).unwrap();
+    let key = b"/ActualText";
+    let spans: usize = Pdf::new(pdf)
+        .unwrap()
+        .objects()
+        .into_iter()
+        .filter_map(hayro::hayro_syntax::object::Object::into_stream)
+        .filter_map(|stream| stream.decoded().ok())
+        .map(|content| content.windows(key.len()).filter(|w| w == key).count())
+        .sum();
+    assert_eq!(spans, 1);
+}

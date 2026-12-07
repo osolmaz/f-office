@@ -138,6 +138,9 @@ fn finds_the_families_that_draw_a_family_in_its_place() {
         ("Segoe UI", Some("Sindar CF")),
         ("Comic Sans MS", Some("Comic Relief CF")),
         ("Cambria Math", Some("Caladea Math CF")),
+        ("Tahoma", Some("Tulkas CF")),
+        ("Verdana", Some("Varda CF")),
+        ("Leelawadee UI", Some("Plumeria CF")),
     ] {
         let drawn = choice.drawn_with(family);
         assert_eq!(drawn.first().map(String::as_str), first, "{family}");
@@ -1557,7 +1560,7 @@ fn lays_out_a_missing_symbol_font_with_its_stand_in_and_draws_it_with_its_drawin
 
 /// Office families with the open font of the build that carries the layout of each, and the
 /// PostScript name of Word's regular file of the family.
-const OPEN_FONTS_OF_FAMILIES: [(&str, &str, &str); 10] = [
+const OPEN_FONTS_OF_FAMILIES: [(&str, &str, &str); 13] = [
     ("Cambria", "Caladea CF", "Cambria"),
     ("Cambria Math", "Caladea Math CF", "CambriaMath"),
     ("Aptos", "Intos CF", "Aptos"),
@@ -1568,6 +1571,9 @@ const OPEN_FONTS_OF_FAMILIES: [(&str, &str, &str); 10] = [
     ("Georgia", "Gelasio CF", "Georgia"),
     ("Segoe UI", "Sindar CF", "SegoeUI"),
     ("Comic Sans MS", "Comic Relief CF", "ComicSansMS"),
+    ("Tahoma", "Tulkas CF", "Tahoma"),
+    ("Verdana", "Varda CF", "Verdana"),
+    ("Leelawadee UI", "Plumeria CF", "LeelawadeeUI"),
 ];
 
 /// The family of `font` in `db`.

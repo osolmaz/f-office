@@ -163,7 +163,11 @@ fn source(
         ImageFormat::Gif => image::ImageFormat::Gif,
         ImageFormat::Bmp => image::ImageFormat::Bmp,
         ImageFormat::Tiff => image::ImageFormat::Tiff,
-        ImageFormat::Emf | ImageFormat::Wmf | ImageFormat::EffectPicture | ImageFormat::Unknown => {
+        ImageFormat::Emf
+        | ImageFormat::Wmf
+        | ImageFormat::Svg
+        | ImageFormat::EffectPicture
+        | ImageFormat::Unknown => {
             return Err(ImageFault::Format);
         }
     };
@@ -231,6 +235,7 @@ mod tests {
                     swing: Angle::from_sixty_thousandths(21_600_000),
                     color: [200, 40, 40],
                     explosion: 0,
+                    outline: None,
                 }],
             }),
         }

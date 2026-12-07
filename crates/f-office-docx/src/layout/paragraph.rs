@@ -1234,14 +1234,13 @@ impl Layout<'_> {
         if self.floating_overflows_page(paragraph, r, Some(&lines), y - space_before) {
             return None;
         }
-        // A paragraph that starts with a leading page break followed by text stays on the current
-        // page and ends the keep chain at that break, matching `leave_before_line_wrap` and
-        // `line_page` so `keepNext` neither pulls a preceding kept paragraph onto the next page
-        // nor overflows before executing its own break.
-        if lines
-            .first()
-            .is_some_and(|line| line.starts_with_page_break(0, lines.len() == 1))
-        {
+        // A paragraph that starts with a leading page break followed by text, or an empty column
+        // break, stays on the current page/column and ends the keep chain at that break, matching
+        // `leave_before_line_wrap` and `line_page` so `keepNext` neither pulls a preceding kept
+        // paragraph onto the next page nor overflows before executing its own break.
+        if lines.first().is_some_and(|line| {
+            line.starts_with_page_break(0, lines.len() == 1) || line.holds_only_column_break()
+        }) {
             return Some((y, true));
         }
         let may_split = !whole && splits_kept(r, lines.len());
@@ -1640,11 +1639,7 @@ impl Layout<'_> {
         ),
         place: LinePlace,
     ) {
-        let only_break = line.end == LineEnd::ColumnBreak
-            && line
-                .placed
-                .iter()
-                .all(|placed| matches!(placed.piece, Piece::Strut(_)));
+        let only_break = line.holds_only_column_break();
         let leads = only_break && place.index == 0 && !place.last;
         let no_room = only_break
             && self.column.cell.is_none()
@@ -1790,15 +1785,15 @@ impl Layout<'_> {
         let mut continues = false;
         // Whether the line before stood beside a drop cap in the text.
         let mut beside_drop_cap = false;
+        let end_trim = self.paragraph_end_trim(dropped_end, &props, paragraph.id);
         while index < lines.len() {
             let Some(stays) = self.prepare_line_column(
-                (&mut lines, &mut narrow, index, dropped_end),
+                (&mut lines, &mut narrow, index, end_trim),
                 (&mut column_width, &mut frame, resolved, &props, mark_face),
                 (&mut widows, &waiting, later),
             ) else {
                 continue;
             };
-            let end_trim = (dropped_end, self.drops_continuous_page_break(&props));
             // The paragraph's first line, which may come after leading page breaks.
             let first = index == Line::first_index(&lines, frame.breaking.leading_breaks);
             let (bidi, line_props) = (props.flags().bidi, resolved.line_props(&props, first));
@@ -1864,7 +1859,7 @@ impl Layout<'_> {
     /// column or page so the caller re-runs the line loop there, or `Some(stays)` otherwise.
     fn prepare_line_column(
         &mut self,
-        (lines, narrow, index, dropped_end): (&mut Vec<Line>, &mut Narrowed, usize, bool),
+        (lines, narrow, index, end_trim): (&mut Vec<Line>, &mut Narrowed, usize, (bool, bool)),
         (column_width, frame, resolved, props, mark_face): (
             &mut Length,
             &mut Frame,
@@ -1886,11 +1881,7 @@ impl Layout<'_> {
             (&mut *lines, &mut *narrow, index),
             resolved,
         );
-        trim_rebroken_end(
-            lines,
-            narrow,
-            (dropped_end, self.drops_continuous_page_break(props)),
-        );
+        trim_rebroken_end(lines, narrow, end_trim);
         if self.continue_widow_in_column(
             lines,
             index,
@@ -1974,6 +1965,7 @@ impl Layout<'_> {
             !waiting.has_placed() || holds_later(line, later) || waiting.holds_waiting(line);
         let overflowed = !stays
             && !line.starts_with_page_break(index, last)
+            && !line.holds_only_column_break()
             && can_leave
             && self.leaves_page(line, props, (mark_face, index, last));
         if overflowed {
@@ -2239,12 +2231,31 @@ impl Layout<'_> {
         }
     }
 
+    /// Returns `(dropped_end, drop_page_break)` for trimming re-broken lines of `paragraph_id`.
+    fn paragraph_end_trim(
+        &self,
+        dropped_end: bool,
+        props: &ParaProps,
+        paragraph_id: crate::body::ParagraphId,
+    ) -> (bool, bool) {
+        (
+            dropped_end,
+            self.drops_continuous_page_break(props, paragraph_id),
+        )
+    }
+
     /// Whether a body paragraph drops a trailing page break on its last line at a continuous
-    /// section end before compatibility mode 15.
-    fn drops_continuous_page_break(&self, props: &ParaProps) -> bool {
+    /// section end before compatibility mode 15, or before a skipped empty section-end paragraph
+    /// when flushing section-end endnotes.
+    fn drops_continuous_page_break(
+        &self,
+        props: &ParaProps,
+        paragraph_id: crate::body::ParagraphId,
+    ) -> bool {
         self.column.cell.is_none()
             && self.story.is_none()
-            && props.internal.continuous_page_break_end()
+            && (props.internal.continuous_page_break_end()
+                || self.suppress_trailing_page_break == Some(paragraph_id))
     }
 
     /// Notes when a continuous section-end paragraph dropped its trailing empty line after a
@@ -2668,6 +2679,7 @@ impl Layout<'_> {
             && line.placed.is_empty();
         if stays
             || line.starts_with_page_break(0, last)
+            || line.holds_only_column_break()
             || self.skips_continuous_end_wrap(paragraph, lines, 0)
         {
             return None;

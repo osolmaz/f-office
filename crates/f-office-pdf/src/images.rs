@@ -54,7 +54,7 @@ fn emit_image<W: Write>(
         return Ok(Err(ImageFault::Data));
     };
     match format {
-        ImageFormat::Emf | ImageFormat::Wmf | ImageFormat::Unknown => {
+        ImageFormat::Emf | ImageFormat::Wmf | ImageFormat::Svg | ImageFormat::Unknown => {
             return Ok(Err(ImageFault::Format));
         }
         ImageFormat::Gif | ImageFormat::Bmp | ImageFormat::Tiff | ImageFormat::EffectPicture => {

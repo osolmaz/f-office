@@ -414,25 +414,28 @@ fn print(reply: &EditReply, out: &mut Out<'_>) {
             ));
         }
         Format::Human => {
+            let p = out.palette();
             match &reply.file {
                 Some(path) => out.data(format_args!(
-                    "wrote {}  {} edits",
-                    path.display(),
-                    reply.edits
+                    "{} {}  {}",
+                    p.success("wrote"),
+                    p.success(path.display()),
+                    p.dim(format_args!("{} edits", reply.edits))
                 )),
                 None => out.data(format_args!(
-                    "dry run: {} edits made, nothing written",
+                    "{} {} edits made, nothing written",
+                    p.warning("dry run:"),
                     reply.edits
                 )),
             }
-            out.data(format_args!("pages: {before} before, {after} after"));
-            for (name, pages) in [
-                ("changed", &reply.changed),
-                ("added", &reply.added),
-                ("removed", &reply.removed),
+            out.data(p.dim(format_args!("pages: {before} before, {after} after")));
+            for (pages, label) in [
+                (&reply.changed, p.warning("changed pages:")),
+                (&reply.added, p.success("added pages:")),
+                (&reply.removed, p.error("removed pages:")),
             ] {
                 if !pages.is_empty() {
-                    out.data(format_args!("{name} pages: {}", list(pages)));
+                    out.data(format_args!("{label} {}", list(pages)));
                 }
             }
         }

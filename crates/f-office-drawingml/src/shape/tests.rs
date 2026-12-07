@@ -1472,3 +1472,41 @@ fn inherits_group_box_gradient_from_group_fill() {
     assert_eq!(grad.start.x, pt(60));
     assert_eq!(grad.end.x, pt(260));
 }
+
+#[test]
+fn computes_arbitrary_text_rotation_with_flips() {
+    let deg = 60_000_i64;
+    let r30 = ShapeLook::plain(Geometry::Rect, None, None).turned(30 * deg);
+    let actual = [
+        r30.rotation(),
+        r30.text_rotation(),
+        r30.clone().flipped([true, false]).text_rotation(),
+        r30.clone().flipped([false, true]).text_rotation(),
+        r30.flipped([true, true]).text_rotation(),
+    ];
+    assert_eq!(actual, [30 * deg, 30 * deg, 30 * deg, 210 * deg, 210 * deg]);
+}
+
+#[test]
+fn composes_outer_isometry_with_rotation_and_flips() {
+    let deg = 60_000_i64;
+    let base = ShapeLook::plain(Geometry::Rect, None, None);
+    let plain = base
+        .clone()
+        .turned(90 * deg)
+        .compose_outer_isometry(30 * deg, false);
+    let flip_h = base
+        .clone()
+        .turned(15 * deg)
+        .compose_outer_isometry(45 * deg, true);
+    let flip_v = base.compose_outer_isometry(210 * deg, true);
+    let summary = |l: &ShapeLook| (l.rotation(), l.flips(), l.text_rotation());
+    assert_eq!(
+        [summary(&plain), summary(&flip_h), summary(&flip_v)],
+        [
+            (120 * deg, [false, false], 120 * deg),
+            (30 * deg, [true, false], 30 * deg),
+            (210 * deg, [true, false], 210 * deg),
+        ]
+    );
+}

@@ -7,7 +7,7 @@
 
 use f_office_drawingml::color::{DrawColor, on_white};
 use f_office_drawingml::custom::circle_arc;
-use f_office_effects::{Angle, Picture, Pie, Scene, Share, Slice};
+use f_office_effects::{Angle, Picture, Pie, PixelLength, Scene, Share, Slice};
 use f_office_paint::Rgb;
 use f_office_paint::{
     Image, ImageColor, ImageFormat, ImageItem, InkConversion, Item, Opacity, PathCommand, Point,
@@ -18,14 +18,17 @@ use f_office_units::{Edges, Length};
 
 use super::bars::{SHARE_EXPONENT, SHARE_SCALE};
 use super::labels::{
-    LabelPoint, apply_point_layout, category_name_at, resolve_point_label, written_plain_text,
+    LabelPoint, apply_point_layout, category_name_at, label_box_size, resolve_point_label,
+    turned_box_origin, turned_box_top_left, written_plain_text,
 };
 use super::legend::KeyFill;
-use super::{DrawnParts, LabelLines, UnitParts, layout_edges, path, ten_power};
+use super::{
+    DrawnParts, LabelLines, UnitParts, decimal_top_power, layout_edges, path, scale_decimal_to,
+};
 use crate::chart::{
-    Columns, DataLabelPosition, Decimal, LabelFormat, LegendPlace, PercentMode, PieExplosion,
-    PieLabelPlace, PieView, PlotPlace, PointLabelLayout, Series, SeriesFill, SeriesLabels,
-    SliceOutline, Title,
+    Columns, DataLabelPosition, DataLabelTurn, Decimal, LabelFormat, LegendPlace, PercentMode,
+    PieExplosion, PieLabelPlace, PieView, PlotPlace, PointLabelLayout, Series, SeriesFill,
+    SeriesLabels, SliceOutline, Title,
 };
 use crate::layout::Layout;
 use crate::layout::decisions::{self, SliceStroke};
@@ -64,12 +67,7 @@ impl Layout<'_> {
         let angles = slice_angles(&series.values, first_angle)?;
         let colors = self.slice_colors(fills)?;
         let strokes = self.slice_strokes(outlines);
-        // A 3-D pie draws no outline, and a flat pie those of its slices that the target strokes.
-        let slice_outlines = if view.is_some() {
-            strokes.iter().all(|stroke| *stroke == SliceStroke::None)
-        } else {
-            !strokes.contains(&SliceStroke::LeftOut)
-        };
+        let slice_outlines = !strokes.contains(&SliceStroke::LeftOut);
         let mut items = Vec::with_capacity(angles.len() * 2 + strokes.len() + 2);
         let shrinks = place.outside() && chart.plot_place == PlotPlace::Automatic;
         let labels = if let Some(view) = view {
@@ -77,7 +75,7 @@ impl Layout<'_> {
                 picture_plot(plot, shrinks)?,
                 view,
                 &angles,
-                &colors,
+                (&colors, &strokes),
                 &explosion.slices,
             )?;
             items.push(picture.item());
@@ -292,9 +290,9 @@ impl Layout<'_> {
             let label =
                 self.shaped_label((labels, &point), (frame.right - frame.left, key_fill))?;
             let lines = label.lines;
-            let room = insets.left + label.width() + insets.right;
-            let height =
-                insets.top + lines.single_line.checked_mul(label.line_count)? + insets.bottom;
+            let width = label.width();
+            let (room, height) =
+                label_box_size((width, label.line_count), (insets, lines), labels.turn)?;
             let eff = pie_place_of(labels.position).unwrap_or(series_place);
             let moved_best_fit =
                 eff == PieLabelPlace::BestFit && layout != PointLabelLayout::Automatic;
@@ -304,13 +302,30 @@ impl Layout<'_> {
                 eff
             };
             let middle = box_center(start + swing / 2, pull, (room, height), anchor)?;
-            let auto_place = (
-                middle.x - room.div_toward_zero(2) + insets.left,
-                middle.y - height.div_toward_zero(2) + insets.top + lines.single_top,
+            let auto_place = turned_box_origin(
+                (
+                    middle.x - room.div_toward_zero(2),
+                    middle.y - height.div_toward_zero(2),
+                ),
+                (room, height),
+                (width, insets, lines),
+                labels.turn,
             );
-            let placed = apply_point_layout(auto_place, layout, frame, (insets, lines))?;
+            let placed = apply_point_layout(
+                auto_place,
+                layout,
+                frame,
+                (width, label.line_count, labels.turn),
+                (insets, lines),
+            )?;
             let place = if moved_best_fit {
-                clamp_label_to_frame(placed, (room, height), frame, (insets, lines))
+                clamp_label_to_frame(
+                    placed,
+                    (room, height),
+                    frame,
+                    (width, insets, lines),
+                    labels.turn,
+                )
             } else {
                 placed
             };
@@ -320,22 +335,23 @@ impl Layout<'_> {
     }
 }
 
-/// Clamps a moved pie label's `(text_x, first_baseline)` anchor so that its text box of
-/// `(room, height)` stays inside `frame`.
+/// Clamps a moved pie label's text anchor so that its text box of `(room, height)` stays inside
+/// `frame`.
 fn clamp_label_to_frame(
-    (text_x, first_baseline): (Length, Length),
+    origin: (Length, Length),
     (room, height): (Length, Length),
     frame: Edges<Length>,
-    (insets, lines): (Edges<Length>, LabelLines),
+    look: (Length, Edges<Length>, LabelLines),
+    turn: DataLabelTurn,
 ) -> (Length, Length) {
-    let box_left = text_x - insets.left;
-    let box_top = first_baseline - insets.top - lines.single_top;
+    let (box_left, box_top) = turned_box_top_left(origin, (room, height), look, turn);
     let max_left = (frame.right - room).max(frame.left);
     let max_top = (frame.bottom - height).max(frame.top);
-    (
-        box_left.clamp(frame.left, max_left) + insets.left,
-        box_top.clamp(frame.top, max_top) + insets.top + lines.single_top,
-    )
+    let clamped = (
+        box_left.clamp(frame.left, max_left),
+        box_top.clamp(frame.top, max_top),
+    );
+    turned_box_origin(clamped, (room, height), look, turn)
 }
 
 /// The slices of a pie whose data labels [`Layout::pie_labels`] draws.
@@ -431,10 +447,7 @@ fn scaled_slice_totals(values: &[Option<Decimal>]) -> Option<(Vec<Option<i128>>,
         .iter()
         .flatten()
         .filter(|value| value.digits != 0)
-        .map(|value| {
-            let digits = i32::try_from(value.digits.unsigned_abs().ilog10()).unwrap_or(0);
-            value.exponent.saturating_add(digits)
-        })
+        .map(|value| decimal_top_power(*value))
         .max()?;
     let low = min_exp.max(max_top.saturating_sub(PIE_SCALE_PRECISION));
     let scaled: Vec<Option<i128>> = values
@@ -449,20 +462,6 @@ fn scaled_slice_totals(values: &[Option<Decimal>]) -> Option<(Vec<Option<i128>>,
         .flatten()
         .try_fold(0_i128, |sum, &value| sum.checked_add(value.checked_abs()?))?;
     (total > 0).then_some((scaled, total))
-}
-
-/// Scales `value` to `10^low` units, preserving its sign and truncating digits below `10^low`.
-fn scale_decimal_to(value: Decimal, low: i32) -> Option<i128> {
-    if value.digits == 0 {
-        return Some(0);
-    }
-    if value.exponent >= low {
-        return i128::from(value.digits).checked_mul(ten_power(value.exponent, low)?);
-    }
-    let Some(divisor) = ten_power(low, value.exponent) else {
-        return Some(0);
-    };
-    Some(i128::from(value.digits) / divisor)
 }
 
 /// Formats each non-blank slice's exact signed fractional share independently using `fmt`.
@@ -702,7 +701,7 @@ impl PiePicture {
         plot: Edges<Length>,
         view: PieView,
         angles: &[(i64, i64)],
-        colors: &[Rgb],
+        (colors, strokes): (&[Rgb], &[SliceStroke]),
         explosions: &[u32],
     ) -> Option<Self> {
         let pixels = |side: Length| {
@@ -717,15 +716,26 @@ impl PiePicture {
         let slices = angles
             .iter()
             .zip(colors)
+            .zip(strokes)
             .zip(explosions)
-            .filter(|(((_, swing), _), _)| *swing != 0)
-            .map(|((&(start, swing), color), &explosion)| Slice {
-                start: Angle::from_sixty_thousandths(start),
-                swing: Angle::from_sixty_thousandths(swing),
-                color: [color.r, color.g, color.b],
-                explosion,
+            .filter(|((((_, swing), _), _), _)| *swing != 0)
+            .map(|(((&(start, swing), color), &stroke), &explosion)| {
+                let outline = match stroke {
+                    SliceStroke::Round { color, width } => Some((
+                        PixelLength::ratio(width.units(), Length::UNITS_PER_POINT)?,
+                        [color.r, color.g, color.b],
+                    )),
+                    SliceStroke::None | SliceStroke::LeftOut => None,
+                };
+                Some(Slice {
+                    start: Angle::from_sixty_thousandths(start),
+                    swing: Angle::from_sixty_thousandths(swing),
+                    color: [color.r, color.g, color.b],
+                    explosion,
+                    outline,
+                })
             })
-            .collect();
+            .collect::<Option<Vec<_>>>()?;
         let scene = Scene::Pie(Pie {
             tilt: Angle::from_sixty_thousandths(view.tilt.checked_mul(DEGREE)?),
             angle_of_view: Angle::from_sixty_thousandths(view.field_of_view.checked_mul(DEGREE)?),

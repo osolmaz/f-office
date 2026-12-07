@@ -8,9 +8,9 @@
 
 use crate::{
     Angle, ColoredLayer, Column, ColumnChart, FillRule, Gradient, GradientKind, GradientStop,
-    MaskFormat, MaskSource, Outline, Picture, PictureMask, Pie, PixelLength, Place, Reflection,
-    ReflectionContent, Scene, Segment, Shadow, Share, Slice, SoftEdge, SoftEdgeBorder, Stencil,
-    SurfaceReflection, WallLine,
+    InnerShadow, MaskFormat, MaskSource, Outline, Picture, PictureMask, Pie, PixelLength, Place,
+    Reflection, ReflectionContent, Scene, Segment, Shadow, Share, Slice, SoftEdge, SoftEdgeBorder,
+    Stencil, SurfaceReflection, WallLine,
 };
 
 /// The first bytes of a picture.
@@ -36,6 +36,10 @@ const SURFACE_REFLECTION: u8 = 6;
 const COLUMNS: u8 = 7;
 /// The kind of a stencil's scene.
 const STENCIL: u8 = 8;
+/// The kind of an inner shadow's scene.
+const INNER_SHADOW: u8 = 9;
+/// Maximum serialized outlines in an inner shadow scene.
+const MAX_INNER_SHADOW_OUTLINES: u32 = 4_096;
 /// The kind of a picture content inside a surface reflection.
 const CONTENT_PICTURE: u8 = 0;
 /// The kind of colored vector layers inside a surface reflection.
@@ -83,6 +87,7 @@ pub(crate) fn write(picture: &Picture) -> Vec<u8> {
     match &picture.scene {
         Scene::Pie(pie) => write_pie(pie, &mut out),
         Scene::Shadow(shadow) => write_shadow(shadow, &mut out),
+        Scene::InnerShadow(inner) => write_inner_shadow(inner, &mut out),
         Scene::SoftEdge(soft_edge) => write_soft_edge(soft_edge, &mut out),
         Scene::Gradient(gradient) => write_gradient(gradient, &mut out),
         Scene::Reflection(reflection) => write_reflection(reflection, &mut out),
@@ -180,6 +185,20 @@ fn write_shadow(shadow: &Shadow, out: &mut Vec<u8>) {
     write_mask(shadow.mask.as_ref(), out);
 }
 
+/// The kind and the values of `inner`, added to `out`.
+fn write_inner_shadow(inner: &InnerShadow, out: &mut Vec<u8>) {
+    out.push(INNER_SHADOW);
+    out.extend(inner.blur.0.to_le_bytes());
+    out.extend(inner.offset.x.0.to_le_bytes());
+    out.extend(inner.offset.y.0.to_le_bytes());
+    out.extend(inner.color);
+    out.extend(inner.opacity.0.to_le_bytes());
+    out.extend(count(inner.outlines.len()));
+    for outline in &inner.outlines {
+        write_outline(outline, out);
+    }
+}
+
 /// One outline's rule, stroke width, and segments, added to `out`.
 fn write_outline(outline: &Outline, out: &mut Vec<u8>) {
     let rule = RULES.iter().find(|(_, rule)| *rule == outline.rule);
@@ -251,6 +270,14 @@ fn write_pie(pie: &Pie, out: &mut Vec<u8>) {
         out.extend(slice.swing.0.to_le_bytes());
         out.extend(slice.color);
         out.extend(slice.explosion.to_le_bytes());
+        match slice.outline {
+            Some((width, color)) => {
+                out.push(1);
+                out.extend(width.0.to_le_bytes());
+                out.extend(color);
+            }
+            None => out.push(0),
+        }
     }
 }
 
@@ -419,6 +446,7 @@ pub(crate) fn read(data: &[u8]) -> Option<Picture> {
     let scene = match input.take::<1>()? {
         [PIE] => Scene::Pie(read_pie(&mut input)?),
         [SHADOW] => Scene::Shadow(read_shadow(&mut input)?),
+        [INNER_SHADOW] => Scene::InnerShadow(read_inner_shadow(&mut input)?),
         [SOFT_EDGE] => Scene::SoftEdge(read_soft_edge(&mut input)?),
         [GRADIENT] => Scene::Gradient(read_gradient(&mut input)?),
         [REFLECTION] => Scene::Reflection(read_reflection(&mut input)?),
@@ -457,12 +485,7 @@ fn read_pie(input: &mut Input) -> Option<Pie> {
     let count = input.u32()?;
     let mut slices = Vec::new();
     for _ in 0..count {
-        slices.push(Slice {
-            start: Angle(input.i64()?),
-            swing: Angle(input.i64()?),
-            color: input.take::<3>()?,
-            explosion: input.u32()?,
-        });
+        slices.push(read_slice(input)?);
     }
     Some(Pie {
         tilt: Angle(tilt?),
@@ -470,6 +493,26 @@ fn read_pie(input: &mut Input) -> Option<Pie> {
         thickness: Share(thickness?),
         margin: Share(margin?),
         slices,
+    })
+}
+
+/// Reads one 3-D pie [`Slice`] from `input`.
+fn read_slice(input: &mut Input) -> Option<Slice> {
+    let start = Angle(input.i64()?);
+    let swing = Angle(input.i64()?);
+    let color = input.take::<3>()?;
+    let explosion = input.u32()?;
+    let outline = match input.take::<1>()? {
+        [0] => None,
+        [1] => Some((PixelLength(input.i64()?), input.take::<3>()?)),
+        _ => return None,
+    };
+    Some(Slice {
+        start,
+        swing,
+        color,
+        explosion,
+        outline,
     })
 }
 
@@ -660,6 +703,28 @@ fn read_shadow(input: &mut Input) -> Option<Shadow> {
         mask,
         blur,
         dilate,
+        color,
+        opacity,
+    })
+}
+
+/// The values of an inner shadow from `input`.
+fn read_inner_shadow(input: &mut Input) -> Option<InnerShadow> {
+    let blur = PixelLength(input.i64()?);
+    let offset = read_place(input)?;
+    let color = input.take::<3>()?;
+    let opacity = Share(input.u32()?);
+    let outline_count = input.u32()?;
+    if outline_count > MAX_INNER_SHADOW_OUTLINES {
+        return None;
+    }
+    let outlines = (0..outline_count)
+        .map(|_| read_outline(input))
+        .collect::<Option<Vec<_>>>()?;
+    Some(InnerShadow {
+        outlines,
+        offset,
+        blur,
         color,
         opacity,
     })

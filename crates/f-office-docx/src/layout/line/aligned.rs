@@ -3,7 +3,7 @@
 use f_office_units::Length;
 
 use super::Origin;
-use crate::grid::ColumnEdges;
+use crate::grid::{ColumnEdges, Rounding};
 use crate::layout::{Layout, Within, decisions};
 use crate::lines::{Line, Piece};
 use crate::params;
@@ -11,27 +11,34 @@ use crate::props::Alignment;
 
 impl Layout<'_> {
     /// The dot of the column's left edge. The text edge of a table cell is the sum of the page
-    /// column's edge, the cell's edge past it and the cell's left margin, as
-    /// `Device::parts_dot` adds them; in a centered table that keeps its outer edge in
-    /// fixed-point points, the sum of that edge, the text edge's distance from it less the
-    /// margin, and the margin (`Device::parts_dot_from`). A later column of the page whose edge goes by its parts
+    /// column's edge, the cell's edge past it, the whole-twip half of the cell's own left border,
+    /// and the rest of the cell's left margin inside that half, as `Device::parts_dot` adds them;
+    /// in a centered table that keeps its outer edge in fixed-point points, the sum of that edge,
+    /// the text edge's distance from it less the margin, that border half, and the margin's rest
+    /// (`Device::parts_dot_from`). A later column of the page whose edge goes by its parts
     /// ([`Self::column_parts`]) is the sum of those parts. Another column of the page and a
     /// turned cell take the dot of their edge as one length, with the halves of
     /// `Device::line_start`: an edge of 1,134 twips, 472.5 dots, lies on dot 472 where that
     /// quirk is fixed point.
     pub(in crate::layout) fn column_dot(&self) -> Length {
         match self.column.within {
-            Within::Cell(parts) => {
+            Within::Cell(parts, border_half) => {
                 let inner = parts.inner;
+                let rest = inner - border_half;
                 // quirk: CenteredTablePlace::FixedPointHalf (src/quirks.rs)
                 if let Some(outer) = parts.outer {
-                    return self
-                        .device
-                        .parts_dot_from(outer, [self.column.left - inner - outer.exact, inner]);
+                    return self.device.parts_dot_from(
+                        outer,
+                        [self.column.left - inner - outer.exact, border_half, rest],
+                    );
                 }
                 let origin = self.column.origin;
-                self.device
-                    .parts_dot([origin, self.column.left - inner - origin, inner])
+                self.device.parts_dot([
+                    origin,
+                    self.column.left - inner - origin,
+                    border_half,
+                    rest,
+                ])
             }
             Within::Page => match self.column_parts() {
                 Some(parts) => self.device.parts_dot(parts),
@@ -78,15 +85,20 @@ impl Layout<'_> {
     }
 
     /// Draws `line` from the start that [`Self::aligned_start`] gives it, and returns what
-    /// lies before each glyph that it draws, with the glyph's character spacing.
+    /// lies before each glyph that it draws, with the glyph's character spacing. Kashida-justified
+    /// paragraphs (`has_kashida`) keep zero `rtl_end_excess` so synthetic tatweel slots are not
+    /// collapsed onto adjacent tatweels.
     pub(super) fn emit_aligned(
         &mut self,
         line: &Line,
         origin: &Origin,
         moved: (Alignment, Length),
-        width: Length,
+        (width, has_kashida): (Length, bool),
     ) -> super::draw::DrawnSteps {
-        let origin = self.aligned_start(line, origin, moved, width);
+        let mut origin = self.aligned_start(line, origin, moved, width);
+        if has_kashida {
+            origin.rtl_end_excess = 0;
+        }
         let origin = self.narrowed_origin(line, &origin, width);
         self.emit_visual(line, &origin).0
     }
@@ -323,10 +335,20 @@ impl Layout<'_> {
         } else {
             origin.right_to_left
         };
+        let rtl_end_excess = if ends_at_edge && shift.is_some() {
+            let far_edge =
+                self.device
+                    .right_to_left_far_edge((start, width), column, self.column.left);
+            let past = self.device.count(far_edge - x, Rounding::HalfUp);
+            past - past.signum()
+        } else {
+            0
+        };
         Origin {
             x,
             right_to_left,
             segment_rest: shift.map_or(Length::ZERO, |_| segment_rest),
+            rtl_end_excess,
             ..*origin
         }
     }

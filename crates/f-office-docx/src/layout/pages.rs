@@ -316,7 +316,7 @@ impl<'a> Layout<'a> {
     /// items and the position where its room ends, below the space after it that the target
     /// keeps ([`Layout::separator_after`]).
     pub(super) fn separator(&mut self, separator: Separator, top: Length) -> (Vec<Item>, Length) {
-        let section = self.note_section();
+        let section = self.separator_section();
         let context = self.context;
         let blocks = separator.blocks(&context.notes);
         let mut layout = self.story_layout(&section, blocks, top, note_separator(separator));
@@ -328,7 +328,12 @@ impl<'a> Layout<'a> {
     /// the endnotes go on to, and moves the cursor below it and the space after its last
     /// paragraph.
     fn endnote_continuation(&mut self) {
-        let section = self.section;
+        let section = Section {
+            line_pitch: None,
+            spacing_line_pitch: None,
+            char_pitch: None,
+            ..self.section
+        };
         let context = self.context;
         let blocks = Separator::Continuation.blocks(&context.endnotes);
         let story = Story {
@@ -718,6 +723,9 @@ impl<'a> Layout<'a> {
     /// space before when `drop_before` is set.
     pub(super) fn measure_endnote_separator(&self, blocks: &[Block], drop_before: bool) -> Length {
         let mut section = self.section;
+        section.line_pitch = None;
+        section.spacing_line_pitch = None;
+        section.char_pitch = None;
         section.line_numbers = None;
         section.right_to_left = false;
         section.top = Length::ZERO;

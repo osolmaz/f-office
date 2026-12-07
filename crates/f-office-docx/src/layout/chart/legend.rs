@@ -13,6 +13,7 @@
 
 use f_office_drawingml::color::{DrawColor, on_white};
 use f_office_drawingml::gradient::LinearGradient;
+use f_office_drawingml::shape::ShapeLook;
 use f_office_drawingml::theme::ShapeTheme;
 use f_office_paint::{Item, Point, Rect, Rgb};
 use f_office_units::scale::THOUSANDTHS;
@@ -23,11 +24,11 @@ use super::labels::ChartText;
 use super::legend_wraps::{shown_rows, wraps};
 use super::{
     Across, LabelLines, ValueAxis, layout_edges, legend_entry_props, line_commands, line_width,
-    marker_items, marker_size, path, pattern_item,
+    marker_items, marker_size, path, pattern_item, push_box_border, push_box_fill,
 };
 use crate::chart::{
-    BarPointFill, ChartGroup, Columns, LegendBox, LegendEntryStyle, LegendPlace, LineLook, Marker,
-    PatternFill, SeriesFill,
+    BarPointFill, BarStacking, ChartGroup, Columns, LegendBox, LegendEntryStyle, LegendPlace,
+    LineLook, Marker, PatternFill, SeriesFill,
 };
 use crate::layout::Layout;
 use crate::params::{
@@ -71,6 +72,7 @@ impl Keys {
             ChartGroup::Columns { .. }
             | ChartGroup::Bars { .. }
             | ChartGroup::Columns3D { .. }
+            | ChartGroup::Areas { .. }
             | ChartGroup::Pie { .. }
             | ChartGroup::Doughnut { .. } => Self::Squares,
         }
@@ -195,20 +197,89 @@ impl Layout<'_> {
         }
         let side = lines.of_line(CHART_LEGEND_KEY)?;
         let kind = Keys::of(chart);
-        let keys = match chart.legend_box {
+        let (keys, box_rect) = match chart.legend_box {
             LegendBox::Automatic => {
-                self.automatic_keys(chart, (place, &names), (kind, side, lines), (plot, frame))?
+                let keys = self.automatic_keys(
+                    chart,
+                    (place, &names),
+                    (kind, side, lines),
+                    (plot, frame),
+                )?;
+                let rect = chart.legend_box_look.as_ref().and_then(|_| {
+                    self.automatic_legend_box(chart, (place, &names), (kind, side, lines), frame)
+                });
+                (keys, rect)
             }
             LegendBox::Manual(layout) => {
                 let edges = layout_edges(frame, layout)?;
                 if wraps(&names, (kind, side), edges) {
                     return self.wrapped_legend(chart, place, (kind, side, lines), edges);
                 }
-                boxed_keys(&names, place, (kind, side, lines), edges)?
+                (
+                    boxed_keys(&names, place, (kind, side, lines), edges)?,
+                    Some(edges),
+                )
             }
             LegendBox::Other => return None,
         };
-        self.legend_items(chart, names, &keys, (kind, side, lines))
+        let mut items = box_rect.map_or_default(|rect| self.legend_box_items(chart, rect));
+        items.extend(self.legend_items(chart, names, &keys, (kind, side, lines))?);
+        Some(items)
+    }
+
+    /// The `<c:legend><c:spPr>` fill and border across `rect`, painted behind legend entries.
+    pub(super) fn legend_box_items(&self, chart: &Columns, rect: Edges<Length>) -> Vec<Item> {
+        let mut items = Vec::new();
+        if let Some(look) = &chart.legend_box_look {
+            let theme = &self.shaper.theme().shapes;
+            push_box_fill(look, rect, theme, &mut items);
+            push_box_border(look, rect, theme, &mut items);
+        }
+        items
+    }
+
+    /// Bounding box of an automatic legend at `place`, used to paint `<c:legend><c:spPr>`.
+    fn automatic_legend_box(
+        &mut self,
+        chart: &Columns,
+        (place, names): (LegendPlace, &[ChartText]),
+        (kind, side, lines): (Keys, Length, LabelLines),
+        frame: Edges<Length>,
+    ) -> Option<Edges<Length>> {
+        let area_top = self.legend_area_top(chart, frame)?;
+        let step = row_step(lines)?;
+        match place {
+            LegendPlace::Bottom | LegendPlace::Top => {
+                horizontal_legend_box(names, (kind, side, step), (frame, area_top), place)
+            }
+            LegendPlace::Right | LegendPlace::Left | LegendPlace::TopRight => {
+                let rows = i64::try_from(names.len()).ok()?;
+                let height = step.checked_mul(rows)?;
+                let width = self.side_legend(chart, lines)? - CHART_LEGEND_ROW_PAD;
+                let (left, right) = if place == LegendPlace::Left {
+                    (
+                        frame.left + CHART_LEGEND_ROW_PAD,
+                        frame.left + CHART_LEGEND_ROW_PAD + width,
+                    )
+                } else {
+                    (
+                        frame.right - CHART_LEGEND_ROW_PAD - width,
+                        frame.right - CHART_LEGEND_ROW_PAD,
+                    )
+                };
+                let top = if place == LegendPlace::TopRight {
+                    area_top + CHART_LEGEND_ROW_PAD
+                } else {
+                    area_top + (frame.bottom - area_top - height).div_toward_zero(2)
+                };
+                Some(Edges {
+                    left,
+                    top,
+                    right,
+                    bottom: top + height,
+                })
+            }
+        }
     }
 
     /// Number of rows that an automatic bottom or top legend occupies in `frame` (`1` when all
@@ -355,7 +426,7 @@ impl Layout<'_> {
                         .and_then(|s| s.fill.as_ref())
                         .or(chart.legend_fill.as_ref()),
                 );
-                items.push(name.item(left + lead, middle + down, color)?);
+                name.push_items(left + lead, middle + down, color, &mut items)?;
             }
         }
         Some(items)
@@ -414,6 +485,15 @@ impl Layout<'_> {
         if !matches!(fill, KeyFill::None) {
             items.push(filled_key_item(fill, (left, top), (side, side), theme)?);
         }
+        if let Some(outline) = legend_series_outline(chart, index) {
+            let rect = Edges {
+                left,
+                top,
+                right: left + side,
+                bottom: top + side,
+            };
+            push_box_border(outline, rect, theme, items);
+        }
         Some(())
     }
 
@@ -441,18 +521,23 @@ impl Layout<'_> {
                 items,
             ),
             KeyEntry::WideBar => {
+                let width = Length::from_units(
+                    area.units()
+                        .checked_mul(CHART_LINE_KEY_STROKE.units())?
+                        .checked_div(CHART_LINE_KEY_AREA.units())?,
+                );
+                let x = center - width.div_toward_zero(2);
                 if !matches!(fill, KeyFill::None) {
-                    let width = Length::from_units(
-                        area.units()
-                            .checked_mul(CHART_LINE_KEY_STROKE.units())?
-                            .checked_div(CHART_LINE_KEY_AREA.units())?,
-                    );
-                    items.push(filled_key_item(
-                        fill,
-                        (center - width.div_toward_zero(2), top),
-                        (width, side),
-                        theme,
-                    )?);
+                    items.push(filled_key_item(fill, (x, top), (width, side), theme)?);
+                }
+                if let Some(outline) = legend_series_outline(chart, index) {
+                    let rect = Edges {
+                        left: x,
+                        top,
+                        right: x + width,
+                        bottom: top + side,
+                    };
+                    push_box_border(outline, rect, theme, items);
                 }
                 Some(())
             }
@@ -539,6 +624,77 @@ impl Layout<'_> {
         }
         Some(items)
     }
+}
+
+/// Explicit series outline (`<c:ser><c:spPr><a:ln>`) for legend entry `index`, matching the
+/// series ordering of [`legend_order`].
+fn legend_series_outline(chart: &Columns, index: usize) -> Option<&ShapeLook> {
+    let reversed = reverses_line_legend(chart)
+        || matches!(
+            chart.group,
+            ChartGroup::Bars {
+                stacking: BarStacking::Clustered,
+                ..
+            }
+        );
+    let outlines = match &chart.group {
+        ChartGroup::Areas { outlines, .. } => outlines.as_slice(),
+        _ => chart.series_outlines.as_slice(),
+    };
+    if category_legend_fills(chart).is_some() {
+        return outlines.first()?.as_ref();
+    }
+    let slot = if reversed {
+        outlines.len().checked_sub(1 + index)?
+    } else {
+        index
+    };
+    outlines.get(slot)?.as_ref()
+}
+
+/// Bounding box of an automatic top or bottom legend in `frame` with `step` row pitch.
+fn horizontal_legend_box(
+    names: &[ChartText],
+    (kind, side, step): (Keys, Length, Length),
+    (frame, area_top): (Edges<Length>, Length),
+    place: LegendPlace,
+) -> Option<Edges<Length>> {
+    let room = frame.right - frame.left;
+    let cap = room
+        .checked_mul(CHART_LEGEND_ROW_CAP)?
+        .div_toward_zero(THOUSANDTHS);
+    let (width, rows) = match horizontal_grid(names, (kind, side), frame)? {
+        HorizontalLayout::SingleRow => {
+            let mut entries = Length::ZERO;
+            for name in names {
+                let entry = name.width() + kind.row_room(side)?;
+                entries += entry
+                    .checked_mul(CHART_LEGEND_ENTRY_FACTOR)?
+                    .div_toward_zero(THOUSANDTHS);
+            }
+            (entries.min(cap), 1_i64)
+        }
+        HorizontalLayout::Grid(grid) => {
+            let cols = i64::try_from(grid.cols).ok()?;
+            let rows = i64::try_from(grid.rows).ok()?;
+            (grid.col_width.checked_mul(cols)?.min(room), rows)
+        }
+    };
+    let height = step.checked_mul(rows)?;
+    let left = frame.left + (room - width).div_toward_zero(2);
+    let (top, bottom) = if place == LegendPlace::Bottom {
+        let bottom = frame.bottom - CHART_LEGEND_ROW_PAD;
+        (bottom - height, bottom)
+    } else {
+        let top = area_top + CHART_LEGEND_ROW_PAD;
+        (top, top + height)
+    };
+    Some(Edges {
+        left,
+        top,
+        right: left + width,
+        bottom,
+    })
 }
 
 /// What a line-area legend entry draws: a line stroke (with optional marker), or a wide bar
@@ -703,6 +859,7 @@ fn category_legend_fills(chart: &Columns) -> Option<Vec<KeyFill<'_>>> {
         | ChartGroup::Bars { .. }
         | ChartGroup::Columns3D { .. }
         | ChartGroup::Lines { .. }
+        | ChartGroup::Areas { .. }
         | ChartGroup::Scatter { .. }
         | ChartGroup::Combo { .. } => {}
     }

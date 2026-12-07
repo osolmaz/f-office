@@ -14,12 +14,25 @@ use f_office::{Address, Length, Target};
 use serde::Serialize;
 
 use crate::Environment;
+use crate::color::{ColorChoice, clap_styles};
 use crate::context::GlobalOptions;
 use crate::failure::{ErrorKind, Failure};
 use crate::output::Format;
 
-/// The text after the help of `foffice`: the exit codes, the addresses and the examples.
-const MAIN_AFTER_HELP: &str = "\
+/// Concise examples shown after bare `foffice` and `foffice -h`.
+const MAIN_AFTER_SHORT_HELP: &str = "\
+Examples:
+  foffice convert report.docx --to pdf --outdir out
+  foffice read report.docx
+  foffice diff v1.docx v2.docx --pages 1-3
+  foffice open report.docx
+  foffice check report.docx
+
+Run `foffice --help` for addresses, output formats, fonts, and exit codes,
+or `foffice <COMMAND> --help` for command details.";
+
+/// Detailed reference shown after `foffice --help` and included in `foffice skill`.
+const MAIN_AFTER_LONG_HELP: &str = "\
 Addresses:
   An address names a paragraph or a table of the body. Each number counts from 1 among the
   paragraphs (p), the tables (t), the rows (r) or the cells (c) of one place:
@@ -42,13 +55,19 @@ Output (--format):
   output, a backslash is written \\\\, a tab \\t, a line break \\n and a carriage return \\r, so
   that each block takes one line.
 
+Color (--color):
+  auto    color on interactive terminals; honors NO_COLOR, CLICOLOR, and CLICOLOR_FORCE (default)
+  always  force ANSI color in human output and help, even when piped
+  never   disable all ANSI escape sequences
+  Machine formats (--format agent, json, quiet) and `foffice skill` output never emit ANSI escapes.
+
 Fonts:
   The pages are Word's pages only with the target's fonts. foffice adds the fonts of each
   --fonts folder first, then those of the system's font folders, with their subfolders; links
   to folders are not followed. Then it adds the open fonts where the folders lack them, which
   draw Arial, Arial Narrow, Arial Black, Times New Roman, Calibri, Cambria, Cambria Math, Aptos,
-  Aptos Display, Courier New, Georgia, Segoe UI and Comic Sans MS with their widths, and the symbol
-  fonts with their widths and other symbols. Each font that
+  Aptos Display, Courier New, Georgia, Segoe UI, Comic Sans MS, Tahoma, Verdana and Leelawadee UI
+  with their widths, and the symbol fonts with their widths and other symbols. Each font that
   the document asks for and another font draws gives a warning (font-substituted), and so does
   each font file that does not load.
 
@@ -407,47 +426,70 @@ Examples:
   foffice link --session work
   foffice link --format json";
 
-/// `foffice`: Word's pages and text of a DOCX file, for agents and people.
+/// `foffice`: the Swiss Army knife for DOCX files.
 #[derive(Debug, Parser)]
 #[command(
     name = "foffice",
     version,
-    about = "Makes blank DOCX files, converts DOCX files to PDF files or page images with Word's \
-             pages, prints their text with addresses, edits them, checks them for faults, and \
-             shows where two files' pages differ.",
-    after_help = MAIN_AFTER_HELP,
+    styles = clap_styles(),
+    about = "The Swiss Army knife for DOCX files — a fast, Word-accurate drop-in replacement for \
+             converting, reading, editing, checking, and visually diffing Word documents.",
+    after_help = MAIN_AFTER_SHORT_HELP,
+    after_long_help = MAIN_AFTER_LONG_HELP,
     propagate_version = true
 )]
 pub(crate) struct Cli {
     /// The command.
     #[command(subcommand)]
     pub(crate) command: Command,
-    /// The output: human, agent, json or quiet. Without it, agent when the environment shows
-    /// an agent, and human otherwise.
+    /// The output: human, agent, json or quiet.
+    ///
+    /// Without it, agent when the environment shows an agent, and human otherwise.
     #[arg(long, value_enum, global = true)]
     format: Option<Format>,
-    /// The product whose pages to reproduce, when the --config file and --set name none.
-    /// Without any of them, the default target.
+    /// When to use ANSI color: auto, always or never.
+    ///
+    /// Defaults to auto (interactive terminals only), honoring `NO_COLOR`, `CLICOLOR`, and
+    /// `CLICOLOR_FORCE`. Machine formats (`--format agent`, `json`, `quiet`) and `foffice skill`
+    /// never emit ANSI escape sequences.
+    #[arg(
+        long,
+        value_enum,
+        global = true,
+        default_value_t = ColorChoice::Auto,
+        value_name = "WHEN"
+    )]
+    pub(crate) color: ColorChoice,
+    /// Word target profile whose pages to reproduce.
+    ///
+    /// Used when the --config file and --set name none; without any of them, uses the default
+    /// target.
     #[arg(long, global = true, value_name = "ID", value_parser = target_parser())]
     pub(crate) target: Option<Target>,
-    /// A configuration file in TOML, with the keys that foffice config --help lists. Its values
-    /// change those of the target's profile and of --target.
+    /// Configuration file in TOML (`foffice config --help` lists keys).
+    ///
+    /// Its values override the target's profile and --target.
     #[arg(long = "config", global = true, value_name = "FILE")]
     pub(crate) config: Option<PathBuf>,
-    /// One key of the configuration and its value, such as `printer.dots_per_inch=1200`, over the
-    /// target's profile, --target and the --config file. Give it more than once for more keys; a
-    /// later one wins.
+    /// Override one configuration key (`KEY=VALUE`, repeatable).
+    ///
+    /// Applies over the target's profile, --target, and --config (such as
+    /// `printer.dots_per_inch=1200`). Give it more than once for more keys; a later one wins.
     #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
     pub(crate) set: Vec<String>,
-    /// A folder of font files to add before the system's font folders, with its subfolders.
-    /// Give it more than once for more folders, in the order of their choice.
+    /// Font folder to search before system fonts (repeatable).
+    ///
+    /// Adds the font files of each folder and its subfolders in order before the system's font
+    /// folders.
     #[arg(long = "fonts", global = true, value_name = "DIR")]
     pub(crate) fonts: Vec<PathBuf>,
-    /// Add only the fonts of the --fonts folders, not those of the system.
+    /// Use only `--fonts` folders and bundled open fonts, skipping system fonts.
     #[arg(long, global = true)]
     pub(crate) no_system_fonts: bool,
-    /// A folder that the command may read and write files in. Give it more than once for more
-    /// folders. Without it, any path that the user can reach.
+    /// Restrict file reads and writes to this folder (repeatable).
+    ///
+    /// Give it more than once for more folders. Without it, any path that the user can reach is
+    /// allowed.
     #[arg(long, global = true, value_name = "DIR")]
     pub(crate) allow: Vec<PathBuf>,
 }
@@ -489,62 +531,93 @@ impl Cli {
 /// A command of `foffice`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Makes a blank DOCX file: one empty paragraph on a page of the size and margins that it
-    /// is given, with the styles, the lists and the settings that a new document starts from.
+    /// Create a blank DOCX file
+    ///
+    /// Makes a blank DOCX file: one empty paragraph on a page of the size and margins that it is
+    /// given, with the styles, the lists and the settings that a new document starts from.
     #[command(after_help = NEW_AFTER_HELP)]
     New(NewArgs),
-    /// Converts a DOCX file to a PDF file, or to a PNG image for each page.
+    /// Convert DOCX files to PDF or PNG page images
+    ///
+    /// Converts one or more DOCX files to PDF files, or to a PNG image for each page, with
+    /// Word-accurate layout.
     #[command(after_help = CONVERT_AFTER_HELP)]
     Convert(ConvertArgs),
-    /// Prints the paragraphs and tables of the body with their addresses, pages, styles and
-    /// text, or the XML of one element of a part.
+    /// Read document paragraphs, tables, addresses, or raw XML
+    ///
+    /// Prints the paragraphs and tables of the body with their addresses, pages, styles and text,
+    /// or the XML of one element of a part.
     #[command(after_help = READ_AFTER_HELP)]
     Read(ReadArgs),
+    /// Apply atomic JSON patch edits to a DOCX file
+    ///
     /// Makes the edits of an edit list, all or none, and prints the pages that changed.
     #[command(after_help = EDIT_AFTER_HELP)]
     Edit(EditArgs),
-    /// Computes a tracked-change redline DOCX comparing two DOCX files.
+    /// Generate a tracked-change redline comparing two DOCX files
+    ///
+    /// Computes a deterministic tracked-change redline DOCX comparing two DOCX files.
     #[command(after_help = REDLINE_AFTER_HELP)]
     Redline(RedlineArgs),
+    /// Validate a DOCX package, OOXML schemas, and references
+    ///
     /// Prints the faults of the package of a DOCX file, of the XML of its parts against the
     /// schemas and of the references between and inside its parts, each with its part, the path
     /// of its element and its fix.
     #[command(after_help = CHECK_AFTER_HELP)]
     Check(CheckArgs),
+    /// Visually diff two DOCX files and render changed regions
+    ///
     /// Prints the pages that differ between two DOCX files, and draws an image of each changed
     /// region of a changed page.
     #[command(after_help = DIFF_AFTER_HELP)]
     Diff(DiffArgs),
+    /// Show active layout configuration and layer overrides
+    ///
     /// Prints each value of the configuration, with where it comes from: the target's profile,
     /// --target, the --config file or a --set.
     #[command(after_help = CONFIG_AFTER_HELP)]
     Config,
-    /// Prints the skill of foffice for agents, made from its commands, or writes it into a
-    /// folder of skills.
+    /// Print or install the agent SKILL.md for foffice
+    ///
+    /// Prints the skill of foffice for agents, made from its commands, or writes it into a folder
+    /// of skills.
     #[command(after_help = SKILL_AFTER_HELP)]
     Skill(SkillArgs),
+    /// Submit a Word layout comparison report
+    ///
     /// Uploads a DOCX file to Fidelity Check to compare its pages against Microsoft Word.
     #[command(after_help = REPORT_AFTER_HELP)]
     Report(ReportArgs),
+    /// Check for or install foffice updates
+    ///
     /// Updates the local foffice binary from official SHA-256 verified GitHub Releases.
     #[command(after_help = UPDATE_AFTER_HELP)]
     Update(UpdateArgs),
+    /// Start the stdio MCP server for coding agents
+    ///
     /// Serves the commands as tools of the Model Context Protocol (MCP) on stdin and stdout,
     /// until stdin ends. When a compatible `foffice serve` is running for the session, bridges
     /// transparently to its live `/mcp` endpoint unless `--standalone` is passed.
     #[cfg(feature = "mcp")]
     #[command(after_help = MCP_AFTER_HELP)]
     Mcp(McpArgs),
+    /// Start the live browser workspace and HTTP MCP server
+    ///
     /// Runs the local live F-Office workspace server with native rendering, SSE live sync, and
     /// Streamable HTTP MCP.
     #[cfg(feature = "serve")]
     #[command(after_help = SERVE_AFTER_HELP)]
     Serve(ServeArgs),
+    /// Open DOCX files or folders in the live browser workspace
+    ///
     /// Opens DOCX files or folders in the live F-Office workspace, reusing or starting a session
     /// server automatically.
     #[cfg(feature = "serve")]
     #[command(after_help = OPEN_AFTER_HELP)]
     Open(OpenArgs),
+    /// Print a single-use browser pairing URL for a live session
+    ///
     /// Prints a single-use browser pairing link for an already-running `foffice serve` session.
     #[cfg(feature = "serve")]
     #[command(after_help = LINK_AFTER_HELP)]
@@ -1092,36 +1165,54 @@ impl fmt::Display for PageRange {
 
 /// Writes the help, the version or the usage error of a parse that did not give arguments, and
 /// returns the exit code: 0 for the help and the version, which go to `stdout`, and the code of
-/// [`ErrorKind::Usage`] for an error, which goes to `stderr`. When `json` is set, a usage error
-/// is written as a JSON line matching [`crate::output::Out::error`].
+/// [`ErrorKind::Usage`] for an error, which goes to `stderr`. When `--format json` is set, a
+/// usage error is written as a JSON line matching [`crate::output::Out::error`].
 pub(crate) fn report_parse_error(
     error: &clap::Error,
-    json: bool,
+    args: &[std::ffi::OsString],
+    environment: &Environment,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    let text = error.render().to_string();
+    let format = requested_format(args).unwrap_or(if environment.agent {
+        Format::Agent
+    } else {
+        Format::Human
+    });
+    let color = requested_color(args).unwrap_or(ColorChoice::Auto);
+    let render = |is_tty: bool| {
+        if format == Format::Human && color.enabled(is_tty, environment.color_override) {
+            error.render().ansi().to_string()
+        } else {
+            error.render().to_string()
+        }
+    };
     if error.use_stderr() {
-        if json {
+        if format == Format::Json {
+            let plain = error.render().to_string();
             let line = serde_json::json!({
                 "error": ErrorKind::Usage.name(),
                 "code": ErrorKind::Usage.code(),
-                "message": text.trim_end(),
+                "message": plain.trim_end(),
             });
             let _ = writeln!(stderr, "{line}");
         } else {
+            let text = render(environment.stderr_is_tty);
             // A failed write to stderr leaves nothing else to tell.
             let _ = stderr.write_all(text.as_bytes());
         }
         ErrorKind::Usage.code()
     } else {
+        let text = render(environment.stdout_is_tty);
         let _ = stdout.write_all(text.as_bytes());
         0
     }
 }
 
-/// Whether raw command-line arguments ask for `--format json` before argument parsing succeeds.
-pub(crate) fn wants_json(args: &[std::ffi::OsString]) -> bool {
+/// Scans raw command-line arguments for the last value of `--<flag>` before `--`.
+fn raw_flag_value<'a>(args: &'a [std::ffi::OsString], flag: &str) -> Option<&'a str> {
+    let prefix = format!("{flag}=");
+    let mut found = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let Some(text) = arg.to_str() else {
@@ -1130,14 +1221,34 @@ pub(crate) fn wants_json(args: &[std::ffi::OsString]) -> bool {
         if text == "--" {
             break;
         }
-        if text == "--format=json" {
-            return true;
-        }
-        if text == "--format" && iter.next().and_then(|next| next.to_str()) == Some("json") {
-            return true;
+        if let Some(value) = text.strip_prefix(&prefix) {
+            found = Some(value);
+        } else if text == flag {
+            found = iter.next().and_then(|next| next.to_str());
         }
     }
-    false
+    found
+}
+
+/// Parses `--format <VALUE>` from raw command-line arguments before clap finishes parsing.
+fn requested_format(args: &[std::ffi::OsString]) -> Option<Format> {
+    match raw_flag_value(args, "--format")? {
+        "human" => Some(Format::Human),
+        "agent" => Some(Format::Agent),
+        "json" => Some(Format::Json),
+        "quiet" => Some(Format::Quiet),
+        _ => None,
+    }
+}
+
+/// Parses `--color <WHEN>` from raw command-line arguments before clap finishes parsing.
+fn requested_color(args: &[std::ffi::OsString]) -> Option<ColorChoice> {
+    match raw_flag_value(args, "--color")? {
+        "auto" => Some(ColorChoice::Auto),
+        "always" => Some(ColorChoice::Always),
+        "never" => Some(ColorChoice::Never),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

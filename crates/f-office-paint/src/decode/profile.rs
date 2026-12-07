@@ -30,6 +30,7 @@ pub fn without_profile(data: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
         | ImageFormat::Tiff
         | ImageFormat::Emf
         | ImageFormat::Wmf
+        | ImageFormat::Svg
         | ImageFormat::EffectPicture
         | ImageFormat::Unknown => return None,
     };

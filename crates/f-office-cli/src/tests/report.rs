@@ -157,7 +157,7 @@ fn report_uploads_multipart_form_with_agent_user_agent_and_polls_when_wait_is_se
     let env = Environment {
         agent: true,
         agent_name: Some(String::from("cursor")),
-        system_fonts: Vec::new(),
+        ..Environment::empty()
     };
     let ran = run_with(
         &env,

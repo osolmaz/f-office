@@ -31,6 +31,7 @@ mod piece_borders;
 mod sections;
 mod shadow;
 mod style_refs;
+mod svg;
 mod table;
 #[cfg(test)]
 mod testing;
@@ -201,6 +202,8 @@ pub struct SectionLayout {
     pub notes: ByNoteKind<NoteSetup>,
     /// Whether the section's own `w:sectPr/w:footnotePr` sets `w:pos="beneathText"`.
     pub(crate) footnotes_beneath_text: bool,
+    /// Whether the section suppresses endnote placement (`w:sectPr/w:noEndnote`).
+    pub(crate) no_endnote: bool,
 }
 
 impl SectionLayout {
@@ -220,6 +223,7 @@ impl SectionLayout {
             borders: None,
             notes: ByNoteKind::DEFAULT,
             footnotes_beneath_text: false,
+            no_endnote: false,
         }
     }
 }
@@ -1021,6 +1025,8 @@ enum StoryKind {
         /// measured, for the text of a SmartArt graphic's shape, and for text turned onto the
         /// page.
         inside: Option<f_office_units::Edges<Length>>,
+        /// Whether this text box belongs to a DrawingML group shape (`wpg:wgp`).
+        in_group: bool,
     },
     /// The text of a comment balloon.
     Balloon,
@@ -1444,6 +1450,10 @@ pub struct Layout<'a> {
     /// not reach the line between the columns, and before a continuous section its empty last
     /// line stays at its flow position without wrapping around floats.
     section_end_paragraph: Option<(ParagraphId, bool)>,
+    /// Body paragraph immediately before a skipped empty section-end paragraph in a section that
+    /// flushes endnotes before a non-continuous section break: a trailing explicit page break on
+    /// its last line stays on the current page so the section's endnotes follow on that page.
+    suppress_trailing_page_break: Option<ParagraphId>,
     /// While the columns of a section are balanced, how far down they may go.
     balance: Option<columns::Balance>,
     /// Whether the next paragraph is the first one of a section whose columns are balanced.
@@ -1603,6 +1613,16 @@ fn section_device(context: &Context<'_>, section: &Section) -> crate::grid::Devi
         .with_page(section.width, section.height, section.orientation)
 }
 
+/// The initial column areas and active first column for `section`.
+fn initial_columns(
+    section: &Section,
+    quirks: &crate::quirks::Quirks,
+) -> (Vec<(Length, Length)>, Column) {
+    let columns = columns::areas(section, quirks);
+    let (left, width) = columns.first().copied().unwrap_or_default();
+    (columns, Column::page(left, width))
+}
+
 /// Whether the document body contains East Asian text shaped with an East Asian font.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BodyEastAsian {
@@ -1618,10 +1638,11 @@ pub(crate) enum BodyEastAsian {
 enum Within {
     /// The page, or a story such as a header or a note.
     Page,
-    /// An upright table cell, with the parts of the column's left edge: the table's leftmost
+    /// An upright table cell, with the parts of the column's left edge (the table's leftmost
     /// grid line, the cell's grid line, and the part that lies inside the cell's edge, the
-    /// cell's left margin.
-    Cell(CellEdgeParts),
+    /// cell's left margin) and the whole-twip half of the cell's own left border that splits
+    /// that inner margin when summing the edge in fixed point.
+    Cell(CellEdgeParts, Length),
     /// The frame of a turned cell, or of a text box whose body turns its text, whose lines run
     /// along the page's other axis, with whether its lines lie on the page's dots across the
     /// page, else on the frame's, the turn that takes the frame onto the page, and how its
@@ -1645,7 +1666,7 @@ impl Within {
     /// The parts of the column's left edge in an upright table cell, or none outside one.
     const fn cell_edge(self) -> Option<CellEdgeParts> {
         match self {
-            Self::Cell(parts) => Some(parts),
+            Self::Cell(parts, _) => Some(parts),
             Self::Page | Self::TurnedFrame(..) => None,
         }
     }
@@ -1723,8 +1744,7 @@ impl<'a> Layout<'a> {
         numbering: Numbering,
     ) -> Self {
         let section = sections.first().section;
-        let columns = columns::areas(&section, &context.quirks);
-        let (left, width) = columns.first().copied().unwrap_or_default();
+        let (columns, column) = initial_columns(&section, &context.quirks);
         Self {
             context,
             stories,
@@ -1767,13 +1787,14 @@ impl<'a> Layout<'a> {
             line_floor: None,
             behind: Vec::new(),
             front: Vec::new(),
-            column: Column::page(left, width),
+            column,
             columns,
             column_index: 0,
             column_top: section.top,
             column_ends: Vec::new(),
             pre_wrap_column_end: None,
             section_end_paragraph: None,
+            suppress_trailing_page_break: None,
             balance: None,
             section_top: columns::SectionTop::Placed,
             page_marks: None,

@@ -84,8 +84,21 @@ pub struct Face {
     /// The symbol font of a `w:sym` run inside an equation (`props.math == Some(true)`), which
     /// draws in its symbol font without triggering italic correction on a preceding slanted glyph.
     pub(crate) math_symbol: Option<super::SymbolFont>,
+    /// Whether color-font glyphs (`COLR`/`CPAL`, `CBDT`/`CBLC`, `sbix`) render in color or fall
+    /// back to monochrome outlines in [`Self::color`].
+    pub(crate) color_emoji: ColorEmojiMode,
     /// How the face stands in for the one that the run asks for.
     pub standing: Standing,
+}
+
+/// Whether OpenType color glyphs render in color or as monochrome outlines for a [`Face`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ColorEmojiMode {
+    /// Render OpenType color layers/bitmaps (default/automatic run color).
+    #[default]
+    Color,
+    /// Render monochrome outlines in the run's explicit fill/outline color.
+    Monochrome,
 }
 
 /// Source of [`Face::background`]: run shading (`w:rPr/w:shd`) or run highlight (`w:highlight`).
@@ -365,6 +378,26 @@ impl Face {
         self.scale_to(font_units, self.size)
     }
 
+    /// How much a shrinkable space of advance `advance` in this face may shrink under pre-mode-15
+    /// `compressPunctuation`: down to a quarter of its horizontally scaled (`w:w`) face size.
+    #[must_use]
+    pub(crate) fn pre_mode15_space_shrink(&self, advance: Length) -> Length {
+        let scaled_size = match self.scale {
+            Some(percent) if percent > 0 && percent != f_office_units::scale::PERCENT => {
+                Length::from_units(
+                    i64::try_from(
+                        i128::from(self.size.units()) * i128::from(percent)
+                            / i128::from(f_office_units::scale::PERCENT),
+                    )
+                    .unwrap_or(self.size.units()),
+                )
+            }
+            _ => self.size,
+        };
+        let floor = scaled_size.div_toward_zero(crate::params::EAST_ASIAN_SPACING_PARTS);
+        (advance - floor).max(Length::ZERO)
+    }
+
     fn scale_to(&self, font_units: i64, size: Length) -> Length {
         let em = i64::from(self.metrics.units_per_em.max(1));
         Length::from_units(div_round(font_units * size.units(), em))
@@ -602,9 +635,11 @@ impl Glyph {
             advance: Length::from_units(10),
             offset: (Length::ZERO, Length::ZERO),
             spacing: Length::ZERO,
+            run_spacing: Length::ZERO,
             kerning: Length::ZERO,
             auto_space: Length::ZERO,
             trailing_auto_space: Length::ZERO,
+            ea_space_shrink: Length::ZERO,
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
             written: None,
@@ -624,6 +659,7 @@ impl Glyph {
             run_border: None,
             fit_text: None,
             shaped_break: ShapedBreak::None,
+            gap_island: GapIsland::None,
         }
     }
 }
@@ -681,6 +717,26 @@ pub enum SpaceKind {
     /// without `w:balanceSingleByteDoubleByteWidth`, or an ordinary space immediately beside an
     /// inline equation (`m:oMath`) in a document with an East Asian default font.
     BalancedShrink,
+    /// A plain space immediately before or after an auto-numbered footnote/endnote mark in a
+    /// document with an East Asian default font: a line may break at it and strip or hang it at
+    /// line end, and a justified line neither stretches nor shrinks it, while the adjacent mark
+    /// itself receives its own Phase-3 East Asian gap shares on each side.
+    InlineEdge,
+}
+
+impl SpaceKind {
+    /// Whether a line may break at and strip/hang a space of this kind.
+    #[must_use]
+    pub(crate) const fn is_breakable(self) -> bool {
+        matches!(
+            self,
+            Self::Free
+                | Self::Balanced
+                | Self::BalancedStretch
+                | Self::BalancedShrink
+                | Self::InlineEdge
+        )
+    }
 }
 
 /// What the shaper left out of a run's text right before a glyph's character, in reading
@@ -700,6 +756,9 @@ pub enum LineSizing {
     /// It sizes its line by its face.
     #[default]
     ByFace,
+    /// Sizes the line by its face metrics without expanding ascent/descent for its character
+    /// border (a contiguous same-face bordered run that starts with leading whitespace).
+    ByFaceNoBorderRoom,
     /// It sizes no line: an en or em space that its slot's face lacks and a substitute face
     /// draws.
     Nothing,
@@ -726,6 +785,9 @@ pub struct Glyph {
     ///
     /// quirk: `DeviceAdvance` (src/quirks.rs)
     pub spacing: Length,
+    /// The run's written character spacing (`w:spacing`), at the nominal size, before any
+    /// full-width doubling or device rounding; zero when the run sets no character spacing.
+    pub run_spacing: Length,
     /// The pair kerning with the next glyph that `advance` holds, at the nominal size, which the
     /// device steps in whole dots on its own where the target steps the kerned run so; else
     /// zero.
@@ -741,6 +803,9 @@ pub struct Glyph {
     /// The East Asian / Latin or digit auto-space (`w:autoSpaceDE` / `w:autoSpaceDN`) added to
     /// `advance` after this glyph, which is dropped when a line ends at this glyph.
     pub trailing_auto_space: Length,
+    /// Space-shrink room under pre-mode-15 `compressPunctuation`: `(advance - scaled_size / 4).max(0)`
+    /// for shrinkable spaces when active, else zero.
+    pub ea_space_shrink: Length,
     /// The section character-grid pitch (`w:docGrid/@w:charSpace`) that `advance` holds, which
     /// the device steps in whole dots truncated toward zero on its own under
     /// `DeviceAdvance::ExtrasOnTheirOwn`; else zero.
@@ -805,6 +870,21 @@ pub struct Glyph {
     pub(crate) fit_text: Option<NonZeroU16>,
     /// Line-break and cluster-boundary hint emitted during complex-script shaping.
     pub(crate) shaped_break: ShapedBreak,
+    /// Whether this glyph belongs to an inline East Asian gap-spread island (such as an
+    /// auto-numbered footnote or endnote mark under an East Asian default font) whose outer
+    /// boundaries receive Phase-3 East Asian gap spread on justified lines.
+    pub(crate) gap_island: GapIsland,
+}
+
+/// Whether a glyph belongs to an inline East Asian gap-spread island whose outer boundaries
+/// receive Phase-3 East Asian gap spread on justified lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GapIsland {
+    /// Ordinary glyph.
+    #[default]
+    None,
+    /// Glyph of an auto-numbered footnote or endnote mark under an East Asian default font.
+    NoteMark,
 }
 
 /// Line-break and cluster-boundary role of a glyph produced by complex-script shaping.
@@ -1002,5 +1082,48 @@ impl TextPlace {
         };
         let count = in_chunk.min(in_local);
         count > 0 && count % length.max(1) == 0
+    }
+}
+
+#[cfg(test)]
+impl Face {
+    /// Constructs a minimal [`Face`] with `size` and `units_per_em = 1_000` for unit tests.
+    pub(crate) fn for_tests(size: Length) -> Self {
+        Self {
+            font: FontId::from_index(0),
+            metrics: FaceMetrics {
+                units_per_em: 1_000,
+                ..FaceMetrics::default()
+            },
+            size,
+            line_size: size,
+            single_line: SingleLine::of(crate::quirks::LineHeight::TakesHheaLine),
+            color: Rgb::BLACK,
+            lines: RunLines::default(),
+            background: None,
+            background_source: BackgroundSource::Shading,
+            rise: Length::ZERO,
+            raised: Length::ZERO,
+            math: MathFace::default(),
+            outline: None,
+            text_fill: DrawnTextFill::Solid,
+            effect: false,
+            shadow_room: ShadowRoom::default(),
+            shadow: None,
+            glow: None,
+            reflection: None,
+            relief: None,
+            kerned: false,
+            east_asian_script: None,
+            ligatures: false,
+            scale: None,
+            border: RunBorder::None,
+            border_room: Length::ZERO,
+            border_spec: None,
+            balance_width: BalanceWidth::AverageWidth,
+            math_symbol: None,
+            color_emoji: ColorEmojiMode::Color,
+            standing: Standing::default(),
+        }
     }
 }

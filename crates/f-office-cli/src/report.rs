@@ -463,17 +463,38 @@ fn write_agent_reply(reply: &ReportReply, out: &mut Out<'_>) {
 }
 
 fn write_human_reply(reply: &ReportReply, out: &mut Out<'_>) {
-    out.data(format!("Check ID:     {}", reply.id));
-    out.data(format!("Access:       {}", reply.access_mode));
-    out.data(format!("Status:       {}", reply.status));
-    out.data(format!("View URL:     {}", reply.view_url));
-    out.data(format!("Manage URL:   {}", reply.manage_url));
-    out.data(format!("Manage token: {}", reply.manage_token));
-    out.data(format!("SHA-256:      {}", reply.document_sha256));
+    let p = out.palette();
+    out.data(format!("{} {}", p.dim("Check ID:    "), p.bold(&reply.id)));
+    out.data(format!("{} {}", p.dim("Access:      "), reply.access_mode));
+    out.data(format!(
+        "{} {}",
+        p.dim("Status:      "),
+        p.accent(&reply.status)
+    ));
+    out.data(format!(
+        "{} {}",
+        p.dim("View URL:    "),
+        p.success(&reply.view_url)
+    ));
+    out.data(format!(
+        "{} {}",
+        p.dim("Manage URL:  "),
+        p.accent(&reply.manage_url)
+    ));
+    out.data(format!("{} {}", p.dim("Manage token:"), reply.manage_token));
+    out.data(format!(
+        "{} {}",
+        p.dim("SHA-256:     "),
+        p.dim(&reply.document_sha256)
+    ));
     if let Some(score) = reply.ink_similarity {
-        out.data(format!("Ink match:    {:.2}%", score * 100.0));
+        out.data(format!(
+            "{} {}",
+            p.dim("Ink match:   "),
+            p.success(format_args!("{:.2}%", score * 100.0))
+        ));
     }
     if let Some(word) = &reply.word_producer {
-        out.data(format!("Word version: {word}"));
+        out.data(format!("{} {word}", p.dim("Word version:")));
     }
 }

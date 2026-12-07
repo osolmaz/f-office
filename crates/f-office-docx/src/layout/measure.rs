@@ -4,7 +4,7 @@
 use std::num::NonZeroU32;
 use std::rc::Rc;
 
-use f_office_paint::{Image, ImageColor, Opacity};
+use f_office_paint::Image;
 use f_office_units::{Edges, Length, div_round_i128};
 
 use crate::body::{
@@ -180,7 +180,7 @@ struct Pending {
     /// writer takes a hyperlink as a field.
     field_mark: bool,
     /// The revision IDs of the last run, as the writer reads them.
-    revisions: [Option<u32>; 3],
+    revisions: [Option<u32>; 4],
     /// How the writer reads the revision IDs.
     reading: RevisionReading,
     /// The run record of the last run.
@@ -206,7 +206,7 @@ struct Pending {
 /// count for immediately following text in the same text buffer.
 struct TabPrefix {
     props: RunProps,
-    revisions: [Option<u32>; 3],
+    revisions: [Option<u32>; 4],
     record: RunRecord,
 }
 
@@ -359,6 +359,32 @@ fn mark_glyphs(pieces: &mut [Piece], indexes: &[usize], mark: impl Fn(&mut crate
         if let Some(Piece::Glyph(glyph)) = pieces.get_mut(index) {
             mark(glyph);
         }
+    }
+}
+
+/// Whether a non-glyph piece leaves an active character-bordered run uninterrupted.
+const fn is_border_transparent(piece: &Piece) -> bool {
+    matches!(
+        piece,
+        Piece::Note(_, _)
+            | Piece::Endnote(_)
+            | Piece::NoteMarkEnd(_)
+            | Piece::EndnoteMarkEnd(_)
+            | Piece::DropDownEnd(_)
+            | Piece::Comment(_)
+            | Piece::Strut(_)
+            | Piece::Clear
+    )
+}
+
+/// Script sub-run bucket for character-border vertical-room grouping: `2` for complex-script
+/// characters in a non-complex run, `1` for `FontSide::EastAsian` under a non-default
+/// `w:eastAsia` font, and `0` otherwise.
+fn border_run_bucket(glyph: &crate::text::Glyph, split_east_asia: bool, all_complex: bool) -> u8 {
+    if !all_complex && crate::text::is_complex_script(glyph.ch) {
+        2
+    } else {
+        u8::from(split_east_asia && glyph.side == crate::text::FontSide::EastAsian)
     }
 }
 
@@ -541,7 +567,7 @@ impl Pending {
             joins: Vec::new(),
             buffer_starts: Vec::new(),
             field_mark: false,
-            revisions: [None; 3],
+            revisions: [None; 4],
             reading: RevisionReading::AS_WRITTEN,
             record: RunRecord::default(),
             classes: Vec::new(),
@@ -722,9 +748,52 @@ pub(super) fn stack(
     }
 }
 
+/// Returns the `(first, end)` glyph spans of all auto-numbered footnote and endnote references
+/// and own marks in `pieces`.
+fn note_mark_ranges(pieces: &[Piece]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for (end, piece) in pieces.iter().enumerate() {
+        let count = match *piece {
+            Piece::Note(_, count)
+            | Piece::Endnote(count)
+            | Piece::NoteMarkEnd(count)
+            | Piece::EndnoteMarkEnd(count)
+                if count > 0 =>
+            {
+                usize::from(count)
+            }
+            _ => continue,
+        };
+        if let Some(first) = end.checked_sub(count)
+            && matches!(pieces.get(first), Some(Piece::Glyph(_)))
+        {
+            ranges.push((first, end));
+        }
+    }
+    ranges
+}
+
+/// Marks the glyphs of one auto-numbered note-mark span `(first, end)` as
+/// [`crate::text::GapIsland::NoteMark`] and pushes its immediately preceding and following
+/// non-transparent piece indices onto `adjacent`.
+fn mark_note_mark_range(
+    pieces: &mut [Piece],
+    (first, end): (usize, usize),
+    adjacent: &mut Vec<usize>,
+) {
+    for piece in pieces.get_mut(first..end).into_iter().flatten() {
+        if let Piece::Glyph(glyph) = piece {
+            glyph.gap_island = crate::text::GapIsland::NoteMark;
+        }
+    }
+    let non_transparent = |at: &usize| pieces.get(*at).is_some_and(|p| !is_space_transparent(p));
+    adjacent.extend((0..first).rev().find(non_transparent));
+    adjacent.extend((end + 1..pieces.len()).find(non_transparent));
+}
+
 /// Whether `piece` is a zero-width metadata marker that neither starts a line/tab nor separates
-/// adjacent characters when checking balanced spaces.
-const fn is_space_transparent(piece: &Piece) -> bool {
+/// adjacent characters when checking balanced spaces or East Asian gap-spread islands.
+pub(in crate::layout) const fn is_space_transparent(piece: &Piece) -> bool {
     matches!(
         piece,
         Piece::Note(_, _)
@@ -774,6 +843,22 @@ pub(super) fn balanced_spaces(pieces: &[Piece]) -> Vec<BalancedSpace> {
     balanced_spaces_with_fields(pieces, &[])
 }
 
+/// Returns the non-part glyph at `at` in `pieces`, if any.
+fn non_part_glyph(pieces: &[Piece], at: usize) -> Option<&crate::text::Glyph> {
+    match pieces.get(at) {
+        Some(Piece::Glyph(glyph)) if !glyph.part => Some(glyph),
+        _ => None,
+    }
+}
+
+/// Whether `glyph` acts as an East Asian neighbor for space balancing: any character in
+/// [`CharacterClass::EastAsianFont`], or any non-PUA glyph routed to the East Asian font side.
+fn is_east_asian_balance_neighbor(glyph: &crate::text::Glyph) -> bool {
+    CharacterClass::EastAsianFont.contains(glyph.ch)
+        || (glyph.side == crate::text::FontSide::EastAsian
+            && !('\u{E000}'..='\u{F8FF}').contains(&glyph.ch))
+}
+
 /// The balanced spaces of `pieces` under `w:balanceSingleByteDoubleByteWidth`:
 /// - Any run of two or more plain spaces (or plain spaces mixed with no-break spaces) in LTR runs.
 /// - A single plain space in an LTR run at the start of the paragraph, immediately after a
@@ -791,10 +876,6 @@ pub(super) fn balanced_spaces_with_fields(
     pieces: &[Piece],
     page_fields: &[std::ops::Range<usize>],
 ) -> Vec<BalancedSpace> {
-    let glyph_at = |at: usize| match pieces.get(at) {
-        Some(Piece::Glyph(glyph)) if !glyph.part => Some(glyph),
-        _ => None,
-    };
     let is_plain = |g: &crate::text::Glyph| {
         g.ch == ' '
             && g.space == SpaceKind::Free
@@ -803,19 +884,18 @@ pub(super) fn balanced_spaces_with_fields(
     let is_space_like = |g: &crate::text::Glyph| {
         is_plain(g) || (g.ch == '\u{00A0}' && g.direction == crate::text::RunDirection::LeftToRight)
     };
-    let is_east_asian = |g: &crate::text::Glyph| CharacterClass::EastAsianFont.contains(g.ch);
     let in_page_field =
         |at: Option<usize>| at.is_some_and(|i| page_fields.iter().any(|range| range.contains(&i)));
 
     let mut found = Vec::new();
     let mut start = 0;
     while start < pieces.len() {
-        if !glyph_at(start).is_some_and(is_space_like) {
+        if !non_part_glyph(pieces, start).is_some_and(is_space_like) {
             start += 1;
             continue;
         }
         let end = (start..pieces.len())
-            .find(|&at| !glyph_at(at).is_some_and(is_space_like))
+            .find(|&at| !non_part_glyph(pieces, at).is_some_and(is_space_like))
             .unwrap_or(pieces.len());
         let prev_idx = (0..start)
             .rev()
@@ -839,9 +919,9 @@ pub(super) fn balanced_spaces_with_fields(
                 Piece::LineBreak(_) | Piece::PageBreak | Piece::ColumnBreak | Piece::Clear
             )
         });
-        let has_plain = (start..end).any(|at| glyph_at(at).is_some_and(is_plain));
-        let prev_ea = prev_glyph.is_some_and(is_east_asian);
-        let next_ea = next_glyph.is_some_and(is_east_asian);
+        let has_plain = (start..end).any(|at| non_part_glyph(pieces, at).is_some_and(is_plain));
+        let prev_ea = prev_glyph.is_some_and(is_east_asian_balance_neighbor);
+        let next_ea = next_glyph.is_some_and(is_east_asian_balance_neighbor);
         let balanced = if has_plain {
             end - start >= 2
                 || after_start_or_break
@@ -851,7 +931,7 @@ pub(super) fn balanced_spaces_with_fields(
                 || in_page_field(next_idx)
         } else {
             (end - start >= 2 || before_end_or_break)
-                && prev_glyph.is_some_and(|g| !is_east_asian(g))
+                && prev_glyph.is_some_and(|g| !is_east_asian_balance_neighbor(g))
         };
         if balanced {
             let between_east_asian = end - start == 1 && has_plain && prev_ea && next_ea;
@@ -894,23 +974,19 @@ fn push_balanced_span(
 /// Asian character, or among spaces next to one. A piece other than a glyph, such as a tab,
 /// keeps spaces apart from the text beyond it.
 pub(super) fn spaces_beside_east_asian(pieces: &[Piece]) -> Vec<usize> {
-    let char_at = |at: usize| match pieces.get(at) {
-        Some(Piece::Glyph(glyph)) if !glyph.part => Some(glyph.ch),
-        _ => None,
-    };
     let east = |at: Option<usize>| {
-        at.and_then(char_at)
-            .is_some_and(|ch| CharacterClass::EastAsianFont.contains(ch))
+        at.and_then(|i| non_part_glyph(pieces, i))
+            .is_some_and(is_east_asian_balance_neighbor)
     };
     let mut found = Vec::new();
     let mut start = 0;
     while start < pieces.len() {
-        if char_at(start) != Some(' ') {
+        if non_part_glyph(pieces, start).map(|g| g.ch) != Some(' ') {
             start += 1;
             continue;
         }
         let end = (start..pieces.len())
-            .find(|&at| char_at(at) != Some(' '))
+            .find(|&at| non_part_glyph(pieces, at).map(|g| g.ch) != Some(' '))
             .unwrap_or(pieces.len());
         if east(start.checked_sub(1)) || east(Some(end)) {
             found.extend(start..end);
@@ -928,6 +1004,29 @@ fn fix_unicode_spaces(pieces: &mut [Piece]) {
         if let Piece::Glyph(glyph) = piece
             && matches!(glyph.ch, '\u{2002}' | '\u{2003}' | '\u{2005}' | '\u{3000}')
             && glyph.space == SpaceKind::Free
+        {
+            glyph.space = SpaceKind::Fixed;
+        }
+    }
+}
+
+/// Marks any plain space (`U+0020`) immediately followed by a combining diacritical mark
+/// ([`f_office_fonts::is_combining_mark`]) as [`SpaceKind::Fixed`]: the mark attaches to the
+/// space as a spacing cluster, so the space neither stretches nor shrinks on justified lines,
+/// keeps its width at line end, and stays attached across line wraps.
+fn fix_combining_mark_spaces(pieces: &mut [Piece]) {
+    for index in 1..pieces.len() {
+        let followed_by_mark = matches!(
+            pieces.get(index),
+            Some(Piece::Glyph(next)) if f_office_fonts::is_combining_mark(next.ch)
+        );
+        if followed_by_mark
+            && let Some(Piece::Glyph(glyph)) = pieces.get_mut(index - 1)
+            && glyph.ch == ' '
+            && matches!(
+                glyph.space,
+                SpaceKind::Free | SpaceKind::BalancedStretch | SpaceKind::BalancedShrink
+            )
         {
             glyph.space = SpaceKind::Fixed;
         }
@@ -1426,7 +1525,9 @@ impl Layout<'_> {
             if resolved.props.flags().continuous_break_end {
                 super::paragraph::drop_trailing_empty_break_line(&mut lines);
             }
-            if resolved.props.internal.continuous_page_break_end() {
+            if resolved.props.internal.continuous_page_break_end()
+                || self.suppress_trailing_page_break == Some(paragraph.id)
+            {
                 super::paragraph::clear_trailing_continuous_page_break(&mut lines);
             }
         }
@@ -1744,6 +1845,7 @@ impl Layout<'_> {
         if word_wrap_off {
             fix_unicode_spaces(pieces.get_mut(offset..).unwrap_or_default());
         }
+        fix_combining_mark_spaces(pieces.get_mut(offset..).unwrap_or_default());
         self.measured = outer_measured;
         let runs = std::mem::replace(&mut self.hyphen_runs, outer);
         self.number_context = previous;
@@ -1812,11 +1914,16 @@ impl Layout<'_> {
                 .char_pitch
                 .filter(|_| !a.place.run.is_some_and(|run| off_grid.contains(&run)))
                 .unwrap_or(Length::ZERO);
+            let spacing_pitch = if balanced {
+                a.run_spacing * 2
+            } else {
+                a.run_spacing
+            };
             let space = self.shaper.faces().get(a.face).map_or_default(|f| {
                 decisions::east_asian_auto_space(
                     &self.context.quirks,
                     f.size,
-                    char_pitch,
+                    char_pitch + spacing_pitch,
                     &f.metrics,
                     balanced && f.balance_width == crate::text::BalanceWidth::HalfEm,
                 )
@@ -1887,19 +1994,7 @@ impl Layout<'_> {
     /// an em, true for [`CharacterClass::FullWidthCell`], and true for non-Latin-1 glyphs routed
     /// to the East Asian font side whose unspaced advance equals exactly one em (`face.size`).
     fn is_full_grid_cell(&self, glyph: &crate::text::Glyph) -> bool {
-        if glyph.punctuation_half.is_shortened() {
-            return false;
-        }
-        if CharacterClass::FullWidthCell.contains(glyph.ch) {
-            return true;
-        }
-        glyph.ch > '\u{00FF}'
-            && glyph.side == crate::text::FontSide::EastAsian
-            && self
-                .shaper
-                .faces()
-                .get(glyph.face)
-                .is_some_and(|face| glyph.advance - glyph.spacing == face.size)
+        !glyph.punctuation_half.is_shortened() && self.shaper.is_full_width_cell(glyph)
     }
 
     /// Which automatic hyphenation points the words of a paragraph with the properties `props`
@@ -2032,6 +2127,11 @@ impl Layout<'_> {
             },
             limits_past_end: self.settings.mode_rules.limits_text_past_the_line_end(),
             punctuation: self.line_punctuation(props),
+            ea_space_shrink: if self.compresses_spaces_every_line() {
+                crate::lines::EastAsianSpaceShrink::QuarterFace
+            } else {
+                crate::lines::EastAsianSpaceShrink::Off
+            },
             // The zone holds only in the older compatibility modes.
             hyphenation: self
                 .word_rules(props)
@@ -2245,27 +2345,16 @@ impl Layout<'_> {
                 && let Some((width, height)) =
                     self.picture_bullet_size(image, label.bullet_size, &props)
             {
-                self.output.pictures.push(Picture {
-                    embed: String::new(),
-                    image: Some(image.clone()),
-                    opacity: Opacity::FULL,
-                    color: ImageColor::default(),
+                let frame = Edges {
                     left: Length::ZERO,
                     top: Length::ZERO,
-                    width,
-                    height,
-                    crop: Edges::default(),
-                    turn: None,
-                    line: None,
-                    shadow: None,
-                    soft_edge: None,
-                    glow: None,
-                    reflection: None,
-                    geometry: f_office_drawingml::shape::Geometry::Rect,
-                    scale_steps: None,
+                    right: width,
+                    bottom: height,
+                };
+                self.output.pictures.push(Picture {
+                    image: Some(image.clone()),
                     on_device_dots: true,
-                    from_vml: false,
-                    fill: None,
+                    ..Picture::new("", frame, Edges::default())
                 });
                 pieces.push(Piece::Object {
                     width,
@@ -2327,6 +2416,7 @@ impl Layout<'_> {
             self.char_grid(pieces, &[]);
         }
         self.attach_run_borders(pieces);
+        self.mark_leading_whitespace_border_runs(&props, pieces, None);
     }
 
     /// The gap of a space list-label suffix (`<w:suff w:val="space"/>`): Word draws the suffix
@@ -2692,10 +2782,124 @@ impl Layout<'_> {
             .names_east_asian_default(self.styles.default_run())
         {
             equation_edges.apply(pieces);
+            self.mark_note_mark_islands(pieces);
         }
         self.char_grid(pieces, off_grid);
         self.attach_run_borders(pieces);
+        self.mark_pre_mode15_space_shrink(pieces);
         place_in_paragraph(pieces);
+    }
+
+    /// Populates [`crate::text::Glyph::ea_space_shrink`] on shrinkable spaces when pre-mode-15
+    /// `compressPunctuation` space shrinking is active.
+    fn mark_pre_mode15_space_shrink(&self, pieces: &mut [Piece]) {
+        if !self.compresses_spaces_every_line() {
+            return;
+        }
+        for piece in pieces {
+            if crate::lines::shrinks_space(piece)
+                && let Piece::Glyph(glyph) = piece
+                && let Some(face) = self.shaper.faces().get(glyph.face)
+            {
+                glyph.ea_space_shrink = face.pre_mode15_space_shrink(glyph.advance);
+            }
+        }
+    }
+
+    /// Marks glyphs of auto-numbered footnote/endnote references and own marks as East Asian
+    /// gap-spread islands ([`crate::text::GapIsland::NoteMark`]) and converts any immediately
+    /// adjacent ordinary plain LTR spaces into [`SpaceKind::InlineEdge`] (widening them first when
+    /// `w:balanceSingleByteDoubleByteWidth` is active) when `w:docDefaults` names an East Asian
+    /// default font.
+    fn mark_note_mark_islands(&self, pieces: &mut [Piece]) {
+        let ranges = note_mark_ranges(pieces);
+        if ranges.is_empty() {
+            return;
+        }
+        let widen = matches!(
+            self.space_balance_mode(),
+            decisions::SpaceBalance::ConsecutiveAndLeading { .. }
+        );
+        let mut adjacent_spaces = Vec::new();
+        for range in ranges {
+            mark_note_mark_range(pieces, range, &mut adjacent_spaces);
+        }
+        for at in adjacent_spaces {
+            self.mark_inline_edge_space(pieces, at, widen);
+        }
+    }
+
+    /// Converts an ordinary plain LTR space at `at` into [`SpaceKind::InlineEdge`], widening it
+    /// first when `widen` is set (`w:balanceSingleByteDoubleByteWidth`).
+    fn mark_inline_edge_space(&self, pieces: &mut [Piece], at: usize, widen: bool) {
+        if let Some(Piece::Glyph(glyph)) = pieces.get_mut(at)
+            && glyph.ch == ' '
+            && !glyph.label
+            && glyph.direction == crate::text::RunDirection::LeftToRight
+            && matches!(glyph.space, SpaceKind::Free | SpaceKind::BalancedStretch)
+        {
+            if widen {
+                self.shaper.balance_space_width(glyph, true, true);
+            }
+            glyph.space = SpaceKind::InlineEdge;
+        }
+    }
+
+    /// Marks glyphs of any character-bordered sub-run that begins with ordinary whitespace
+    /// (anything with `char::is_whitespace()` except `SpaceKind::Fixed` form blanks) as
+    /// [`crate::text::LineSizing::ByFaceNoBorderRoom`], so the sub-run keeps its font metrics and
+    /// drawn border box without expanding line ascent/descent across any lines it spans.
+    ///
+    /// Sub-runs split at `glyph.starts_run` (any change in run properties, `RunRecord` such as
+    /// `w:noProof`, revision IDs such as `w:rsidR`, text buffers, or non-default East Asian
+    /// leading/block splits), at transitions into or out of complex scripts when `!all_complex`,
+    /// and at transitions into or out of `FontSide::EastAsian` when `split_east_asia` holds.
+    fn mark_leading_whitespace_border_runs(
+        &self,
+        props: &RunProps,
+        pieces: &mut [Piece],
+        split_east_asia: Option<bool>,
+    ) {
+        if props
+            .border
+            .as_deref()
+            .is_none_or(|b| b.vertical_room() <= Length::ZERO)
+        {
+            return;
+        }
+        let split_east_asia =
+            split_east_asia.unwrap_or_else(|| self.shaper.has_non_default_east_asia(props));
+        let all_complex = props.uses_complex_formatting();
+        let faces = self.shaper.faces();
+        let mut active: Option<(u8, bool)> = None;
+        for piece in pieces {
+            let Piece::Glyph(g) = piece else {
+                if !is_border_transparent(piece) {
+                    active = None;
+                }
+                continue;
+            };
+            if faces
+                .get(g.face)
+                .is_none_or(|f| f.border_room <= Length::ZERO)
+            {
+                active = None;
+                continue;
+            }
+            let bucket = border_run_bucket(g, split_east_asia, all_complex);
+            let visible = g.sizing == crate::text::LineSizing::ByFace
+                && (!g.ch.is_whitespace() || g.space == crate::text::SpaceKind::Fixed);
+            let counts = match active {
+                Some((prev_bucket, prev)) if !g.starts_run && prev_bucket == bucket => prev,
+                _ => {
+                    active = Some((bucket, visible));
+                    visible
+                }
+            };
+            if !counts && g.sizing == crate::text::LineSizing::ByFace {
+                g.sizing = crate::text::LineSizing::ByFaceNoBorderRoom;
+            }
+        }
     }
 
     /// Attaches `(RunBorderIndex, horizontal_pad)` to every glyph whose face carries a character
@@ -2770,6 +2974,19 @@ impl Layout<'_> {
         }
     }
 
+    /// Resolves how spaces in this document are balanced under [`decisions::space_balance`].
+    fn space_balance_mode(&self) -> decisions::SpaceBalance {
+        decisions::space_balance(
+            &self.context.quirks,
+            self.settings,
+            self.shaper
+                .east_asian_default_kind(self.styles.default_run()),
+            self.styles.default_run().font_east_asia.is_some(),
+            self.east_asian_text == super::BodyEastAsian::Present,
+            (self.shaper.balances_spaces(), self.uses_width_share_mode()),
+        )
+    }
+
     /// Gives the spaces of a paragraph's `pieces` their balanced advance when the document's
     /// settings say so: every plain space when `all_spaces` (non-Korean East Asian
     /// `w:wordWrap w:val="0"` with `w:balanceSingleByteDoubleByteWidth`), balanced spaces under
@@ -2785,15 +3002,7 @@ impl Layout<'_> {
             self.balance_all_plain_spaces(pieces);
             return;
         }
-        match decisions::space_balance(
-            &self.context.quirks,
-            self.settings,
-            self.shaper
-                .east_asian_default_kind(self.styles.default_run()),
-            self.styles.default_run().font_east_asia.is_some(),
-            self.east_asian_text == super::BodyEastAsian::Present,
-            (self.shaper.balances_spaces(), self.uses_width_share_mode()),
-        ) {
+        match self.space_balance_mode() {
             decisions::SpaceBalance::None => {}
             decisions::SpaceBalance::ConsecutiveAndLeading { width_share_mode } => {
                 Self::apply_balanced_spaces(pieces, page_fields, |glyph, between_ea| {
@@ -2931,7 +3140,8 @@ impl Layout<'_> {
         if props.field_rtl.is_none() {
             set_classes(pieces, &classes);
         }
-        if self.shaper.has_non_default_east_asia(&props) {
+        let split_east_asia = self.shaper.has_non_default_east_asia(&props);
+        if split_east_asia {
             add_east_asian_leading_splits(pieces, &mut firsts, starts_at_run_head);
             add_east_asian_block_splits(pieces, start, &mut firsts);
         }
@@ -2941,6 +3151,9 @@ impl Layout<'_> {
                 self.shaper.restore_own_space_width(glyph);
             }
         });
+        if let Some(slice) = pieces.get_mut(start..) {
+            self.mark_leading_whitespace_border_runs(&props, slice, Some(split_east_asia));
+        }
         name_joined_runs(pieces, &run_firsts);
         mark_glyphs(pieces, &buffer_firsts, |glyph| {
             glyph.place.starts_buffer = true;
@@ -3069,7 +3282,7 @@ impl Layout<'_> {
         // height along the line and its width across it.
         let upright = match self.column.within {
             Within::TurnedFrame(..) => decisions::upright_picture(&self.context.quirks, picture),
-            Within::Page | Within::Cell(_) => None,
+            Within::Page | Within::Cell(..) => None,
         };
         let (width, height, extent) = if upright.flatten().is_some() {
             (height, width, extent.map(|_| width))
@@ -4095,26 +4308,83 @@ mod tests {
     fn reads_a_revision_id_of_zero_as_the_quirk_says() {
         let without = Run::default();
         let zero = Run {
-            revisions: [Some(0), Some(0), None],
+            revisions: [Some(0), Some(0), Some(0), None],
             ..Run::default()
         };
         let other = Run {
-            revisions: [Some(0x00A1_1111), None, None],
+            revisions: [Some(0x00A1_1111), None, None, None],
+            ..Run::default()
+        };
+        let deleted = Run {
+            revisions: [Some(0x00A1_1111), None, Some(0x0040_2F3A), None],
             ..Run::default()
         };
         // A run whose IDs are zero continues the text of a run without IDs only where zero is no
-        // ID; a nonzero ID starts a text object either way.
+        // ID; a nonzero ID (including w:rsidDel) starts a text object either way.
         let cases: [(crate::quirks::ZeroRevision, &[usize]); 2] = [
-            (crate::quirks::ZeroRevision::AnId, &[2, 4]),
-            (crate::quirks::ZeroRevision::NoId, &[4]),
+            (crate::quirks::ZeroRevision::AnId, &[2, 4, 6]),
+            (crate::quirks::ZeroRevision::NoId, &[4, 6]),
         ];
         for (zero_revision, starts) in cases {
             let mut pending = Pending::new(&RunProps::default(), "ab", (&without, 0))
                 .reading(super::RevisionReading::with(zero_revision));
             pending.join("cd", &zero, true);
             pending.join("ef", &other, true);
+            pending.join("gh", &deleted, true);
+            pending.join("ij", &deleted, true);
             assert_eq!(pending.starts, starts);
         }
+    }
+
+    #[test]
+    fn starts_a_text_object_where_rsid_del_changes() {
+        let paragraph = concat!(
+            r#"<w:p>"#,
+            r#"<w:r w:rsidR="00112233"><w:t>ab</w:t></w:r>"#,
+            r#"<w:r w:rsidR="00112233" w:rsidDel="00402F3A"><w:t>cd</w:t></w:r>"#,
+            r#"<w:r w:rsidR="00112233" w:rsidDel="00402F3A"><w:t>ef</w:t></w:r>"#,
+            r#"<w:r w:rsidR="00112233" w:rsidDel="008D7C6C"><w:t>gh</w:t></w:r>"#,
+            r#"<w:r w:rsidR="00112233"><w:t>ij</w:t></w:r>"#,
+            r#"<w:r w:rsidR="00112233" w:rsidDel="00000000"><w:t>kl</w:t></w:r>"#,
+            r#"</w:p>"#,
+        );
+        let starts = |zero| glyph_starts_with(paragraph, |p| p.with_variant(zero));
+        // Distinct w:rsidDel starts a new text object and resets in_run; equal w:rsidDel joins;
+        // w:rsidDel="00000000" beside absent w:rsidDel joins under ZeroRevision::NoId.
+        assert_eq!(
+            starts(crate::quirks::ZeroRevision::NoId),
+            [
+                (true, 0),
+                (false, 1),
+                (true, 0),
+                (false, 1),
+                (false, 2),
+                (false, 3),
+                (true, 0),
+                (false, 1),
+                (true, 0),
+                (false, 1),
+                (false, 2),
+                (false, 3),
+            ]
+        );
+        assert_eq!(
+            starts(crate::quirks::ZeroRevision::AnId),
+            [
+                (true, 0),
+                (false, 1),
+                (true, 0),
+                (false, 1),
+                (false, 2),
+                (false, 3),
+                (true, 0),
+                (false, 1),
+                (true, 0),
+                (false, 1),
+                (true, 0),
+                (false, 1),
+            ]
+        );
     }
 
     #[test]
@@ -4657,6 +4927,151 @@ mod tests {
             (4, true, true)
         );
         assert_eq!(marks, [('N', 1), ('M', 1), ('N', 0)]);
+    }
+
+    struct NarrowSpaceFonts;
+    impl crate::Fonts for NarrowSpaceFonts {
+        fn face(
+            &self,
+            family: &f_office_fonts::FamilyName,
+            bold: bool,
+            italic: bool,
+        ) -> Option<crate::ChosenFace> {
+            Fake.face(family, bold, italic)
+        }
+        fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+            Fake.glyph(font, ch)
+        }
+        fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+            if glyph == u32::from(' ') {
+                Some(250)
+            } else {
+                Fake.advance(font, glyph)
+            }
+        }
+    }
+
+    fn measure_note_mark_case(
+        paragraph: &crate::body::Paragraph,
+        ea_attr: &str,
+        balance: bool,
+    ) -> Vec<(
+        char,
+        crate::text::SpaceKind,
+        crate::text::GapIsland,
+        f_office_units::Length,
+    )> {
+        let styles_xml = format!(
+            concat!(
+                r#"<w:styles xmlns:w="{W}">"#,
+                r#"<w:docDefaults><w:rPrDefault><w:rPr>"#,
+                r#"<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" {ea_attr}/>"#,
+                r#"<w:sz w:val="22"/>"#,
+                r#"</w:rPr></w:rPrDefault></w:docDefaults></w:styles>"#,
+            ),
+            W = W,
+            ea_attr = ea_attr
+        );
+        let sp = Document::parse(styles_xml.as_bytes(), &Limits::default()).unwrap();
+        let styles = Styles::read(&mut PartReader::new(&sp), sp.root().unwrap());
+        let mut settings = Settings::default();
+        if balance {
+            settings.full_width_spacing = crate::styles::FullWidthSpacing::Twice;
+        }
+        let (theme, table) = (Theme::default(), FontTable::default());
+        let mut context = base_context(&styles, &settings);
+        context.quirks.east_asian_auto_space = crate::quirks::EastAsianAutoSpace::AverageWidthHalf;
+        let shaper = ShaperSettings::of(&settings, &context.quirks, context.device.dot_size());
+        let stories = context.for_stories();
+        let section = Section::default();
+        let sections = Sections::one(SectionLayout::plain(&section, 1));
+        let mut layout = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&NarrowSpaceFonts, &theme, &table, &shaper),
+        );
+        layout
+            .measure(
+                paragraph,
+                styles.default_run(),
+                None,
+                &mut super::RunFeatures::default(),
+            )
+            .into_iter()
+            .filter_map(|p| match p {
+                Piece::Glyph(g) => Some((g.ch, g.space, g.gap_island, g.advance)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn east_asian_default_marks_auto_note_marks_as_gap_islands_and_edges() {
+        use crate::text::{GapIsland, SpaceKind};
+
+        let para_xml = format!(
+            concat!(
+                r#"<w:hdr xmlns:w="{W}"><w:p>"#,
+                r#"<w:r><w:t xml:space="preserve">a </w:t></w:r>"#,
+                r#"<w:r><w:footnoteReference w:id="1"/></w:r>"#,
+                r#"<w:r><w:t xml:space="preserve"> b </w:t></w:r>"#,
+                r#"<w:r><w:footnoteReference w:customMarkFollows="1" w:id="2"/><w:t>*</w:t></w:r>"#,
+                r#"<w:r><w:t xml:space="preserve"> c</w:t></w:r>"#,
+                r#"</w:p></w:hdr>"#,
+            ),
+            W = W
+        );
+        let parsed = Document::parse(para_xml.as_bytes(), &Limits::default()).unwrap();
+        let blocks =
+            crate::body::read_blocks(&mut PartReader::new(&parsed), parsed.root().unwrap());
+        let Block::Paragraph(paragraph) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+
+        let ea_plain = measure_note_mark_case(paragraph, r#"w:eastAsia="Fake Mincho""#, false);
+        let ea_bal = measure_note_mark_case(paragraph, r#"w:eastAsia="Fake Mincho""#, true);
+        let latin = measure_note_mark_case(paragraph, r#"w:eastAsia="Calibri""#, false);
+
+        assert_eq!(
+            (
+                ea_plain[1].1,
+                ea_plain[2].2,
+                ea_plain[3].1,
+                ea_plain[5].1,
+                ea_plain[6].2,
+                ea_plain[7].1,
+            ),
+            (
+                SpaceKind::InlineEdge,
+                GapIsland::NoteMark,
+                SpaceKind::InlineEdge,
+                SpaceKind::Free,
+                GapIsland::None,
+                SpaceKind::Free,
+            )
+        );
+        assert_eq!(
+            (
+                ea_bal[1].1,
+                ea_bal[3].1,
+                ea_bal[1].3 > ea_plain[1].3,
+                ea_bal[3].3 > ea_plain[3].3,
+                latin
+                    .iter()
+                    .all(|&(_, _, island, _)| island == GapIsland::None),
+                latin[1].1,
+                latin[3].1,
+            ),
+            (
+                SpaceKind::InlineEdge,
+                SpaceKind::InlineEdge,
+                true,
+                true,
+                true,
+                SpaceKind::Free,
+                SpaceKind::Free,
+            )
+        );
     }
 
     fn measure_run_places(

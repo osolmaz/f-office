@@ -289,3 +289,73 @@ fn casts_alpha_masked_picture_shadows_and_warns_for_metafiles_or_other_targets()
         assert_eq!(effect_pictures, 0);
     }
 }
+
+#[test]
+fn inner_shadow_paints_over_picture_and_under_border_and_handles_shapes() {
+    use crate::picture::PictureInnerShadow;
+    use crate::quirks::PictureShadows;
+    use f_office_drawingml::shape::picture_properties;
+    use f_office_warnings::{Name, Warnings};
+    use f_office_xml::{Document, Limits};
+
+    let rect = Item::Rect(Rect {
+        x: hundredths(7_200),
+        y: hundredths(10_800),
+        width: hundredths(14_400),
+        height: hundredths(9_000),
+        color: Rgb {
+            r: 0xE8,
+            g: 0xF0,
+            b: 0xFE,
+        },
+    });
+    let item = inner_shadow_item(
+        hundredths(600),
+        offset(),
+        ShadowColor {
+            rgb: Rgb::BLACK,
+            opacity: Opacity::clamped(50_000),
+        },
+        &[rect],
+    )
+    .unwrap();
+    let Item::Image(img) = item else {
+        panic!("expected effect picture");
+    };
+    assert_eq!(img.image.format, ImageFormat::EffectPicture);
+    assert_eq!(
+        (img.x, img.y, img.width, img.height),
+        (
+            hundredths(7_200),
+            hundredths(10_800),
+            hundredths(14_400),
+            hundredths(9_000),
+        )
+    );
+
+    let xml = format!(
+        r#"<a:spPr xmlns:a="{}"><a:effectLst><a:innerShdw blurRad="63500" dist="50800" dir="5400000"><a:srgbClr val="000000"><a:alpha val="60000"/></a:srgbClr></a:innerShdw></a:effectLst></a:spPr>"#,
+        crate::ns::A
+    );
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let mut warnings = Warnings::new();
+    let look = picture_properties(&doc, doc.root().unwrap(), &mut warnings);
+    assert!(warnings.is_empty());
+
+    let mut picture = shadowed_picture(png_header(2), Edges::default());
+    picture.shadow = None;
+    picture.inner_shadow = Some(Box::new(PictureInnerShadow {
+        shadow: look.inner_shadow.unwrap(),
+        part: Name::new("word/document.xml"),
+    }));
+    let (items, warned) = laid_picture(PictureShadows::Frame, &picture);
+    assert!(!warned);
+    let [Item::Image(pic), Item::Image(inner), Item::Path(_border)] = items.as_slice() else {
+        panic!("expected picture, inner shadow, then border: {items:?}");
+    };
+    assert_eq!(pic.image.format, ImageFormat::Png);
+    assert_eq!(inner.image.format, ImageFormat::EffectPicture);
+
+    let (_, warned_unknown) = laid_picture(PictureShadows::Unknown, &picture);
+    assert!(warned_unknown);
+}

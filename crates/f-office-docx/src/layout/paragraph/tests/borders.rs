@@ -801,6 +801,83 @@ fn pre_mode_15_shaded_and_bordered_paragraphs_omit_512_char_piece_splits() {
 }
 
 #[test]
+fn pre_mode_15_nil_and_spacer_borders_omit_512_char_piece_splits() {
+    use crate::grid::ObjectStart;
+
+    let words: String = (1..=145)
+        .map(|n| format!("k{n:03}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let run = format!(
+        r#"<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="20"/></w:rPr><w:t>{words}</w:t></w:r>"#
+    );
+    let cases = [
+        ("m14 empty pBdr", r"<w:pBdr/>", Some(14), 1),
+        (
+            "m14 none space=6 bdr",
+            r#"<w:pBdr><w:bottom w:val="none" w:space="6"/></w:pBdr>"#,
+            Some(14),
+            0,
+        ),
+        (
+            "m14 nil top bdr",
+            r#"<w:pBdr><w:top w:val="nil"/></w:pBdr>"#,
+            Some(14),
+            0,
+        ),
+        (
+            "m14 nil bottom bdr",
+            r#"<w:pBdr><w:bottom w:val="nil"/></w:pBdr>"#,
+            Some(14),
+            0,
+        ),
+        (
+            "m14 nil left bdr",
+            r#"<w:pBdr><w:left w:val="nil"/></w:pBdr>"#,
+            Some(14),
+            0,
+        ),
+        (
+            "m14 nil right bdr",
+            r#"<w:pBdr><w:right w:val="nil"/></w:pBdr>"#,
+            Some(14),
+            0,
+        ),
+        (
+            "m14 nil between bdr",
+            r#"<w:pBdr><w:between w:val="nil"/></w:pBdr>"#,
+            Some(14),
+            0,
+        ),
+        (
+            "m14 nil bar bdr",
+            r#"<w:pBdr><w:bar w:val="nil"/></w:pBdr>"#,
+            Some(14),
+            0,
+        ),
+        (
+            "m12 nil bottom bdr",
+            r#"<w:pBdr><w:bottom w:val="nil"/></w:pBdr>"#,
+            Some(12),
+            0,
+        ),
+        (
+            "m15 nil bottom bdr",
+            r#"<w:pBdr><w:bottom w:val="nil"/></w:pBdr>"#,
+            Some(15),
+            2,
+        ),
+    ];
+    for (label, ppr, mode, expected) in cases {
+        assert_eq!(
+            count_object_starts(ppr, mode, &run, ObjectStart::Piece),
+            expected,
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn character_border_expands_non_blank_line_ascent_and_descent() {
     let ys = |body: &str| {
         let list = lay_out(body, NORMAL, Some(15));

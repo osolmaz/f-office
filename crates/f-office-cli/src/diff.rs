@@ -482,29 +482,44 @@ fn print_agent(reply: &DiffReply, out: &mut Out<'_>) {
 }
 
 fn print_human(reply: &DiffReply, out: &mut Out<'_>) {
+    let p = out.palette();
     let (before, after) = (reply.pages_before, reply.pages_after);
-    out.data(format_args!("pages: {before} before, {after} after"));
+    out.data(p.dim(format_args!("pages: {before} before, {after} after")));
     if reply.changed.is_empty() && reply.added.is_empty() && reply.removed.is_empty() {
-        out.data("no page differs");
+        out.data(p.success("no page differs"));
     }
     for &page in &reply.changed {
         let count = reply.regions_of(page).count();
-        out.data(format_args!("page {page} changed, regions: {count}"));
+        out.data(format_args!(
+            "page {page} {}, {}",
+            p.warning("changed"),
+            p.dim(format_args!("regions: {count}"))
+        ));
         for region in reply.regions_of(page) {
             let [x0, y0, x1, y1] = region.points;
             let image = region.image.as_ref().map_or_else(
-                || format!("no image: past --max-regions {}", reply.max_regions),
-                |path| path.display().to_string(),
+                || {
+                    p.warning(format_args!(
+                        "no image: past --max-regions {}",
+                        reply.max_regions
+                    ))
+                    .to_string()
+                },
+                |path| p.success(path.display()).to_string(),
             );
             out.data(format_args!(
-                "  region {}: {x0:.1} {y0:.1} {x1:.1} {y1:.1} pt  {image}",
-                region.number
+                "  {} {}  {image}",
+                p.dim(format_args!("region {}:", region.number)),
+                p.dim(format_args!("{x0:.1} {y0:.1} {x1:.1} {y1:.1} pt"))
             ));
         }
     }
-    for (state, pages) in [("added", &reply.added), ("removed", &reply.removed)] {
+    for (pages, badge) in [
+        (&reply.added, p.success("added")),
+        (&reply.removed, p.error("removed")),
+    ] {
         for page in pages {
-            out.data(format_args!("page {page} {state}"));
+            out.data(format_args!("page {page} {badge}"));
         }
     }
 }

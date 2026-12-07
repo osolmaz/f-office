@@ -81,7 +81,7 @@ impl ByClass {
 }
 
 /// The table of substitute faces of the target that chooses them by block.
-const ROWS: [Row; 7] = [
+const ROWS: [Row; 8] = [
     // Hangul syllables, jamo and compatibility jamo.
     Row {
         blocks: &[
@@ -157,6 +157,12 @@ const ROWS: [Row; 7] = [
         blocks: &[('\u{2600}', '\u{26FF}'), ('\u{2700}', '\u{27BF}')],
         own: &[],
         by_class: ByClass::all("Segoe UI Symbol"),
+    },
+    // Supplementary Emoji, Pictographs, Emoticons, Transport, and Regional Indicator Symbols.
+    Row {
+        blocks: &[('\u{1F000}', '\u{1FAFF}')],
+        own: &[],
+        by_class: ByClass::all("Segoe UI Emoji"),
     },
 ];
 

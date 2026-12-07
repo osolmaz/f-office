@@ -9,9 +9,10 @@ use f_office_drawingml::effect::{Reflection as DrawingMlReflection, ShadowColor,
 use f_office_drawingml::gradient::{ResolvedEffectGradient, ResolvedEffectGradientKind};
 use f_office_effects::{
     ColoredLayer, FillRule as ShadowRule, Gradient as EffectGradient,
-    GradientKind as EffectGradientKind, GradientStop as EffectGradientStop, MaskFormat, MaskSource,
-    Outline, Picture, PictureMask, PixelLength, Place, Reflection as EffectReflection,
-    ReflectionContent, Scene, Segment, Shadow, Share, SoftEdge, SoftEdgeBorder, SurfaceReflection,
+    GradientKind as EffectGradientKind, GradientStop as EffectGradientStop,
+    InnerShadow as EffectInnerShadow, MaskFormat, MaskSource, Outline, Picture, PictureMask,
+    PixelLength, Place, Reflection as EffectReflection, ReflectionContent, Scene, Segment, Shadow,
+    Share, SoftEdge, SoftEdgeBorder, SurfaceReflection,
 };
 use f_office_paint::{
     FillRule, Image, ImageColor, ImageFormat, ImageItem, InkConversion, Item, Opacity, PathCommand,
@@ -111,6 +112,73 @@ pub(super) fn glow_items(radius: Length, color: ShadowColor, items: &[Item]) -> 
     )?])
 }
 
+/// The effect picture ([`Scene::InnerShadow`]) of an inner shadow (`a:innerShdw`) of blur radius
+/// `blur` and inward offset `offset` in `color`, clipped to the filled outlines of `items`.
+pub(super) fn inner_shadow_item(
+    blur: Length,
+    offset: ShadowOffset,
+    ShadowColor { rgb, opacity }: ShadowColor,
+    items: &[Item],
+) -> Option<Item> {
+    if opacity.share() <= 0 {
+        return None;
+    }
+    let filled_outlines: Vec<Filled> = items.iter().filter_map(filled).collect();
+    if filled_outlines.is_empty() {
+        return None;
+    }
+    let frame = bounds(&filled_outlines)?;
+    let (width, height, inch_units) = inner_shadow_grid(frame, blur)?;
+    let place = frame_placer(frame, (width, height));
+    let refs: Vec<(&[PathCommand], FillRule, Length)> = filled_outlines
+        .iter()
+        .map(|(commands, rule)| (commands.as_slice(), *rule, Length::ZERO))
+        .collect();
+    let outlines = build_outlines(&refs, inch_units, &place)?;
+    let offset_px = Place {
+        x: axis_pixel(offset.across, Length::ZERO, frame.width(), width)?,
+        y: axis_pixel(offset.down, Length::ZERO, frame.height(), height)?,
+    };
+    let sigma = blur_sigma(blur, inch_units)?;
+    let picture = Picture {
+        width,
+        height,
+        scene: Scene::InnerShadow(EffectInnerShadow::new(
+            outlines,
+            offset_px,
+            sigma,
+            [rgb.r, rgb.g, rgb.b],
+            Share::ratio(opacity.share(), DRAWING_WHOLE)?,
+        )),
+    };
+    Some(effect_image_item(frame, &picture))
+}
+
+/// Computes bounded `(width, height, inch_units)` for an inner shadow over `frame` with `blur`
+/// at [`SHADOW_PIXELS_PER_INCH`], scaling down only if the blur-padded grid exceeds
+/// [`GRADIENT_MAX_SIDE`].
+fn inner_shadow_grid(frame: Edges<Length>, blur: Length) -> Option<(u32, u32, i64)> {
+    if frame.width() <= Length::ZERO || frame.height() <= Length::ZERO {
+        return None;
+    }
+    let per_inch = i128::from(SHADOW_PIXELS_PER_INCH);
+    let unit_inch = i128::from(Length::UNITS_PER_INCH);
+    let raw_w = div_round_i128(i128::from(frame.width().units()) * per_inch, unit_inch).max(1);
+    let raw_h = div_round_i128(i128::from(frame.height().units()) * per_inch, unit_inch).max(1);
+    let raw_pad = div_round_i128(i128::from(blur.units().max(0)) * per_inch, unit_inch);
+    let raw_span = (raw_w + 2 * raw_pad).max(raw_h + 2 * raw_pad);
+    let parts = ((raw_span + GRADIENT_MAX_SIDE - 1) / GRADIENT_MAX_SIDE).max(1);
+    let inch = unit_inch * parts;
+    let width =
+        u32::try_from(div_round_i128(i128::from(frame.width().units()) * per_inch, inch).max(1))
+            .ok()?;
+    let height =
+        u32::try_from(div_round_i128(i128::from(frame.height().units()) * per_inch, inch).max(1))
+            .ok()?;
+    let inch_units = i64::try_from(inch).ok()?;
+    Some((width, height, inch_units))
+}
+
 /// Renders a path or translucent shape gradient fill as an effect picture ([`Scene::Gradient`])
 /// masked to `fill`'s closed path.
 pub(super) fn effect_gradient_item(
@@ -119,12 +187,7 @@ pub(super) fn effect_gradient_item(
 ) -> Option<Item> {
     let frame = bounds(&[(fill.commands.clone(), fill.fill_rule)])?;
     let (width, height) = gradient_picture_size(frame)?;
-    let place = |pt: Point| {
-        Some(Place {
-            x: axis_pixel(pt.x, frame.left, frame.width(), width)?,
-            y: axis_pixel(pt.y, frame.top, frame.height(), height)?,
-        })
-    };
+    let place = frame_placer(frame, (width, height));
     let outline = Outline {
         segments: segments(&fill.commands, &place)?,
         rule: match fill.fill_rule {
@@ -189,6 +252,19 @@ fn gradient_picture_size(frame: Edges<Length>) -> Option<(u32, u32)> {
 fn axis_pixel(coord: Length, origin: Length, span: Length, count: u32) -> Option<PixelLength> {
     let delta = coord.units().checked_sub(origin.units())?;
     PixelLength::ratio(delta.checked_mul(i64::from(count))?, span.units())
+}
+
+/// Returns a mapper from page points inside `frame` to effect-picture pixels on `(width, height)`.
+fn frame_placer(
+    frame: Edges<Length>,
+    (width, height): (u32, u32),
+) -> impl Fn(Point) -> Option<Place> {
+    move |pt: Point| {
+        Some(Place {
+            x: axis_pixel(pt.x, frame.left, frame.width(), width)?,
+            y: axis_pixel(pt.y, frame.top, frame.height(), height)?,
+        })
+    }
 }
 
 /// Maps a page-space [`ResolvedEffectGradientKind`] into effect-picture pixel coordinates.

@@ -834,8 +834,12 @@ impl Borders {
 pub enum NamedSide {
     /// The side with its line, or a top or bottom [none border](Border::none).
     Line(Border),
-    /// The side without a line, such as one of `nil`: it draws none and hides the side that a
-    /// level below names.
+    /// The side with `w:val="nil"`: draws no line and hides any side from a lower level, while
+    /// keeping a non-zero border descriptor that suppresses pre-mode-15 512-character text-piece
+    /// splits.
+    Nil,
+    /// The side without a line or non-zero descriptor (such as `w:val="none"` with zero space):
+    /// draws none, hides any side from a lower level, and clears the border descriptor to zero.
     Hidden,
 }
 
@@ -845,9 +849,27 @@ impl NamedSide {
     pub fn line(side: Option<Self>) -> Option<Border> {
         match side {
             Some(Self::Line(border)) => Some(border),
-            Some(Self::Hidden) | None => None,
+            Some(Self::Nil | Self::Hidden) | None => None,
         }
     }
+
+    /// Whether the side holds a non-zero Word border descriptor (`Line` including `none` spacer
+    /// borders with `w:space > 0`, or `Nil`).
+    #[must_use]
+    const fn has_descriptor(side: Option<Self>) -> bool {
+        matches!(side, Some(Self::Line(_) | Self::Nil))
+    }
+}
+
+/// The state of a paragraph's `w:bar` border in one level of the cascade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedBar {
+    /// A visible bar border style.
+    Line,
+    /// `w:val="nil"`: not drawn, but keeps a non-zero border descriptor.
+    Nil,
+    /// `w:val="none"` or unreadable: clears any bar border from a lower level.
+    Hidden,
 }
 
 /// The sides of a paragraph's border by name, `w:top`, `w:bottom`, `w:left`, `w:right`,
@@ -865,8 +887,8 @@ pub struct NamedSides {
     pub right: Option<NamedSide>,
     /// The side between two paragraphs of a group.
     pub between: Option<NamedSide>,
-    /// Whether `w:bar` names a visible bar border (`Some(true)`) or hides it (`Some(false)`).
-    pub bar: Option<bool>,
+    /// The bar border (`w:bar`), if named at this level.
+    pub bar: Option<NamedBar>,
 }
 
 impl NamedSides {
@@ -896,8 +918,8 @@ impl NamedSides {
         }
     }
 
-    /// The borders that the sides draw: a hidden side, and a side that no level names, draws
-    /// none.
+    /// The borders that the sides draw: a hidden or nil side, and a side that no level names,
+    /// draws none.
     #[must_use]
     pub fn borders(self) -> Borders {
         Borders {
@@ -906,24 +928,47 @@ impl NamedSides {
             left: NamedSide::line(self.left),
             right: NamedSide::line(self.right),
             between: NamedSide::line(self.between),
-            bar: self.bar.unwrap_or(false),
+            bar: matches!(self.bar, Some(NamedBar::Line)),
         }
+    }
+
+    /// Whether any resolved side holds a non-zero Word border descriptor (visible line, `w:val="nil"`,
+    /// or `w:val="none"` with `w:space > 0`), which suppresses pre-mode-15 512-character text-piece
+    /// splits.
+    #[must_use]
+    pub const fn has_non_zero_side(self) -> bool {
+        matches!(self.bar, Some(NamedBar::Line | NamedBar::Nil))
+            || NamedSide::has_descriptor(self.top)
+            || NamedSide::has_descriptor(self.bottom)
+            || NamedSide::has_descriptor(self.left)
+            || NamedSide::has_descriptor(self.right)
+            || NamedSide::has_descriptor(self.between)
     }
 }
 
 /// Reads the top, bottom, left and right sides of `w:pBdr`, as the borders of the level
 /// ([`Borders`]) and as the sides that it names ([`NamedSides`]). A top or bottom side of
 /// `w:val="none"` with a space above 0 reads as a [none border](Border::none), which the layout
-/// keeps or drops by its target; one of `nil`, or without a space, is no border. The borders
-/// take `w:start` and `w:end` for a left and a right side without a line; the named sides do
-/// not. It reads the side between the paragraphs of a group (`w:between`), which the layout
-/// draws or drops by its target. Each side keeps the dashes of its style ([`Border::dash`]),
-/// which a target may draw it with. A bar border (`w:bar`) is not drawn, with a warning when it
-/// has a line ([`has_line`]), and is recorded on [`Borders::bar`].
+/// keeps or drops by its target; one of `nil` reads as [`NamedSide::Nil`] and draws no border;
+/// one of `none` without a space is [`NamedSide::Hidden`]. The borders take `w:start` and `w:end`
+/// for a left and a right side without a line; the named sides do not. It reads the side between
+/// the paragraphs of a group (`w:between`), which the layout draws or drops by its target. Each
+/// side keeps the dashes of its style ([`Border::dash`]), which a target may draw it with. A bar
+/// border (`w:bar`) is not drawn, with a warning when it has a line ([`has_line`]), and is
+/// recorded on [`Borders::bar`] and [`NamedSides::bar`].
 pub(super) fn read_borders(reader: &mut PartReader, node: NodeId) -> (Borders, NamedSides) {
     let doc = reader.doc;
-    let bar = doc.child(node, W, "bar").map(|side| has_line(doc, side));
-    if bar == Some(true) {
+    let is_nil = |side: NodeId| doc.attribute(side, Some(W), "val") == Some("nil");
+    let bar = doc.child(node, W, "bar").map(|side| {
+        if has_line(doc, side) {
+            NamedBar::Line
+        } else if is_nil(side) {
+            NamedBar::Nil
+        } else {
+            NamedBar::Hidden
+        }
+    });
+    if bar == Some(NamedBar::Line) {
         reader.feature_not_supported(Feature::BarBorder);
     }
     let mut named = |name, edge: bool| {
@@ -939,7 +984,11 @@ pub(super) fn read_borders(reader: &mut PartReader, node: NodeId) -> (Borders, N
                 ..border
             })
             .or_else(|| edge.then(|| read_none(reader, side))?);
-        Some(line.map_or(NamedSide::Hidden, NamedSide::Line))
+        Some(match line {
+            Some(border) => NamedSide::Line(border),
+            None if is_nil(side) => NamedSide::Nil,
+            None => NamedSide::Hidden,
+        })
     };
     let left = named("left", false);
     let left_start = NamedSide::line(left).or_else(|| NamedSide::line(named("start", false)));
@@ -1051,8 +1100,8 @@ pub(crate) fn read_border_as(
 #[cfg(test)]
 mod tests {
     use super::{
-        Border, BorderParts, Borders, Color, Gap, LineStyle, NamedSide, NamedSides, Relief,
-        border_parts,
+        Border, BorderParts, Borders, Color, Gap, LineStyle, NamedBar, NamedSide, NamedSides,
+        Relief, border_parts,
     };
     use f_office_paint::Rgb;
     use f_office_units::Length;
@@ -1234,6 +1283,70 @@ mod tests {
             },
         ] {
             assert!(borders.has_visible_side(), "{borders:?}");
+        }
+    }
+
+    #[test]
+    fn non_zero_side_detects_visible_nil_and_spacer_none_sides() {
+        let single = Border::new(
+            border_parts(LineStyle::Single, Length::from_eighth_points(4).unwrap()),
+            Length::ZERO,
+            Color::Auto,
+        );
+        let spacer = Border::none(Length::from_points(6).unwrap());
+        assert!(!NamedSides::default().has_non_zero_side());
+        let hidden = NamedSides {
+            top: Some(NamedSide::Hidden),
+            bottom: Some(NamedSide::Hidden),
+            left: Some(NamedSide::Hidden),
+            right: Some(NamedSide::Hidden),
+            between: Some(NamedSide::Hidden),
+            bar: Some(NamedBar::Hidden),
+        };
+        assert!(!hidden.has_non_zero_side());
+        for sides in [
+            NamedSides {
+                top: Some(NamedSide::Line(single)),
+                ..NamedSides::default()
+            },
+            NamedSides {
+                bottom: Some(NamedSide::Line(spacer)),
+                ..NamedSides::default()
+            },
+            NamedSides {
+                top: Some(NamedSide::Nil),
+                ..NamedSides::default()
+            },
+            NamedSides {
+                bottom: Some(NamedSide::Nil),
+                ..NamedSides::default()
+            },
+            NamedSides {
+                left: Some(NamedSide::Nil),
+                ..NamedSides::default()
+            },
+            NamedSides {
+                right: Some(NamedSide::Nil),
+                ..NamedSides::default()
+            },
+            NamedSides {
+                between: Some(NamedSide::Nil),
+                ..NamedSides::default()
+            },
+            NamedSides {
+                bar: Some(NamedBar::Nil),
+                ..NamedSides::default()
+            },
+            NamedSides {
+                bar: Some(NamedBar::Line),
+                ..NamedSides::default()
+            },
+        ] {
+            assert!(sides.has_non_zero_side(), "{sides:?}");
+            // Overlaying Hidden on the same side clears the descriptor back to zero.
+            let mut cleared = sides;
+            cleared.apply(&hidden);
+            assert!(!cleared.has_non_zero_side(), "after clear: {cleared:?}");
         }
     }
 }

@@ -70,7 +70,7 @@ fn starts_with_its_front_matter_and_keeps_the_notes_of_the_help() {
     let ran = foffice(&["skill"]);
     assert!(
         ran.stdout
-            .starts_with("---\nname: foffice\ndescription: \"Makes blank DOCX files, converts"),
+            .starts_with("---\nname: foffice\ndescription: \"The Swiss Army knife for DOCX files"),
         "{}",
         ran.stdout
     );

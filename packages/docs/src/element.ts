@@ -50,7 +50,7 @@ export function fontFetcherToSource(fetcher: FontFetcher): FontSource {
  * and the unified `@f-office/core` WebAssembly module.
  *
  * Defaults to `chrome="none"`, `module="@f-office/core"`, lazy bundled word-break dictionaries,
- * and verified Compatifont CDN fonts (`https://cdn.compatifont.com/v0.2.2`) when no explicit font
+ * and verified Compatifont CDN fonts (`https://cdn.compatifont.com/v0.3.0`) when no explicit font
  * source is provided.
  */
 export class FOfficeDocsElement extends FOfficeViewer {

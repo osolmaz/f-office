@@ -345,6 +345,18 @@ impl<'a> Layout<'a> {
         }
     }
 
+    /// The section for laying out a footnote separator: the note section without the section's
+    /// document grid (`line_pitch`, `spacing_line_pitch`, `char_pitch`), since Word lays out note
+    /// separators off the document grid even when the section has `w:docGrid`.
+    pub(super) fn separator_section(&self) -> Section {
+        Section {
+            line_pitch: None,
+            spacing_line_pitch: None,
+            char_pitch: None,
+            ..self.note_section()
+        }
+    }
+
     /// The section as a section of one column: the text column `index`.
     fn column_section(&self, index: usize) -> Section {
         let mut section = self.section;
@@ -731,7 +743,7 @@ impl<'a> Layout<'a> {
     /// and its warnings as those of a layout of the separator, which count once
     /// ([`super::StoryKind::key`]).
     fn separator_height(&mut self, separator: Separator) -> Length {
-        let section = self.note_section();
+        let section = self.separator_section();
         let inputs = self.story_inputs(&section);
         if let Some((kept, height)) = self.output.notes.separators.get(&separator)
             && *kept == inputs

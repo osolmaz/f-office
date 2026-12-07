@@ -94,6 +94,7 @@ pub(crate) fn bullet_natural_size(image: &Image) -> Option<(Length, Length)> {
         | ImageFormat::Jpeg
         | ImageFormat::Emf
         | ImageFormat::Wmf
+        | ImageFormat::Svg
         | ImageFormat::EffectPicture
         | ImageFormat::Unknown => return None,
     };
@@ -112,6 +113,13 @@ fn natural_size(image: &Image) -> Option<(Length, Length)> {
             full.then(|| png_header(bytes)).flatten()
         })?,
         ImageFormat::Jpeg => parse_header(image, jpeg_header)?,
+        ImageFormat::Svg => {
+            let bytes = image.load_bytes()?;
+            let (w_px, h_px) = f_office_svg::inspect(&bytes).ok()?.pixels_rounded();
+            let w = usize::try_from(w_px).ok()?;
+            let h = usize::try_from(h_px).ok()?;
+            return Some((pixel_side(w, None)?, pixel_side(h, None)?));
+        }
         ImageFormat::Emf => {
             let bytes = image.load_bytes()?;
             let (across, down) = f_office_emf::frame_size(&bytes)?;

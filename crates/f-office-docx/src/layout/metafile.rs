@@ -104,6 +104,7 @@ impl Layout<'_> {
         let bounds = picture.drawn_bounds(x, top);
         let mut body = self.picture_fill(picture, x, top);
         body.extend(image);
+        body.extend(self.picture_inner_shadow(picture, (x, top)));
         let start = items.len();
         match cut.zip(bounds) {
             Some((cut, bounds)) => items.extend(clipped_to(body, bounds, cut)),
@@ -227,6 +228,33 @@ impl Layout<'_> {
         })
     }
 
+    /// The effect picture of a picture's own inner shadow (`a:innerShdw`) drawn over the picture
+    /// and under its border line, or `None` with a warning when it cannot be drawn.
+    fn picture_inner_shadow(
+        &mut self,
+        picture: &Picture,
+        (x, top): (Length, Length),
+    ) -> Option<Item> {
+        let inner = picture.inner_shadow.as_deref()?;
+        let theme = &self.shaper.theme().shapes;
+        let cast = decisions::picture_shadow(&self.context.quirks, || {
+            picture.image.as_ref()?;
+            let (offset, color) = inner.shadow.resolve(theme)?;
+            let frame = picture_inner_frame(picture, (x, top))?;
+            super::shadow::inner_shadow_item(inner.shadow.blur, offset, color, &[frame])
+        })
+        .flatten();
+        if cast.is_none() {
+            self.output.warnings.push(crate::Warning::DrawingMl {
+                part: inner.part.clone(),
+                warning: DrawingMlWarning::FeatureNotSupported {
+                    feature: DrawingMlFeature::Shadow,
+                },
+            });
+        }
+        cast
+    }
+
     /// The items of a picture's own glow (`a:glow`) where the target draws picture shadows
     /// ([`decisions::picture_shadow`]). Metafile pictures and glows that cast nothing are left
     /// out with a warning.
@@ -338,6 +366,9 @@ impl Layout<'_> {
     /// not reach. The group shows nothing outside the box that the picture shows, inside its
     /// crop.
     fn picture_image(&mut self, picture: &Picture, x: Length, top: Length) -> Vec<Item> {
+        if let Some(svg_items) = self.svg_picture_items(picture, x, top) {
+            return svg_items;
+        }
         let metafile = picture
             .image
             .as_ref()
@@ -657,9 +688,11 @@ fn mask_format(format: ImageFormat) -> Option<MaskFormat> {
         ImageFormat::Gif => Some(MaskFormat::Gif),
         ImageFormat::Bmp => Some(MaskFormat::Bmp),
         ImageFormat::Tiff => Some(MaskFormat::Tiff),
-        ImageFormat::Emf | ImageFormat::Wmf | ImageFormat::EffectPicture | ImageFormat::Unknown => {
-            None
-        }
+        ImageFormat::Emf
+        | ImageFormat::Wmf
+        | ImageFormat::Svg
+        | ImageFormat::EffectPicture
+        | ImageFormat::Unknown => None,
     }
 }
 
@@ -854,6 +887,44 @@ pub(super) fn clip_item_to(item: &mut Item, bounds: Edges<Length>, cut: PictureC
     });
     let taken = std::mem::replace(item, placeholder);
     *item = clip_one_item(taken, bounds, cut);
+}
+
+/// The closed turned outline of a picture (its clip path or turned shown rectangle) used as
+/// the interior boundary of an inner shadow (`a:innerShdw`).
+fn picture_inner_frame(picture: &Picture, (x, top): (Length, Length)) -> Option<Item> {
+    if let Some((commands, fill_rule)) = picture.clip_path(x, top) {
+        return Some(Item::Path(PathItem {
+            commands,
+            fill_rule,
+            color: Rgb::default(),
+        }));
+    }
+    let shown = picture.shown(x, top)?;
+    let mut commands = vec![
+        PathCommand::MoveTo(Point {
+            x: shown.left,
+            y: shown.top,
+        }),
+        PathCommand::LineTo(Point {
+            x: shown.right,
+            y: shown.top,
+        }),
+        PathCommand::LineTo(Point {
+            x: shown.right,
+            y: shown.bottom,
+        }),
+        PathCommand::LineTo(Point {
+            x: shown.left,
+            y: shown.bottom,
+        }),
+        PathCommand::Close,
+    ];
+    picture.turn_commands(x, top, &mut commands)?;
+    Some(Item::Path(PathItem {
+        commands,
+        fill_rule: FillRule::NonZero,
+        color: Rgb::default(),
+    }))
 }
 
 /// The opaque outline item(s) of a picture (its clip path or covered rectangle) plus its

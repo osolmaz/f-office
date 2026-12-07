@@ -31,6 +31,17 @@ const LATIN_SPEC: ScriptSpec = ScriptSpec {
     excluded: &[],
 };
 
+/// Specification for emoji sequences (ZWJ ligatures, Fitzpatrick modifiers, regional flags,
+/// keycaps, and variation-selector-16 clusters), grouped explicitly by callers.
+const EMOJI_SPEC: ScriptSpec = ScriptSpec {
+    script: ShapedScript::Emoji,
+    harfrust: Script::COMMON,
+    direction: ShapeDirection::LeftToRight,
+    needs_dictionary_breaks: false,
+    ranges: &[],
+    excluded: &[],
+};
+
 /// Declarative table of all complex scripts routed through OpenType layout tables.
 const SCRIPT_SPECS: &[ScriptSpec] = &[
     ScriptSpec {
@@ -258,10 +269,16 @@ pub enum ShapedScript {
     Myanmar,
     /// Latin, Cyrillic, or Greek base characters followed by combining diacritical marks.
     Latin,
+    /// Emoji clusters (ZWJ sequences, Fitzpatrick modifiers, regional indicator flags, keycaps,
+    /// and emoji presentation sequences).
+    Emoji,
 }
 
 impl ShapedScript {
     fn spec(self) -> &'static ScriptSpec {
+        if self == Self::Emoji {
+            return &EMOJI_SPEC;
+        }
         SCRIPT_SPECS
             .iter()
             .find(|spec| spec.script == self)

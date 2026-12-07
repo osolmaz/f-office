@@ -2221,6 +2221,36 @@ fn balanced_spaces_matches_consecutive_leading_break_cjk_and_nbsp_rules() {
 }
 
 #[test]
+fn balanced_spaces_includes_east_asian_side_punctuation_and_excludes_pua() {
+    // Spaces next to East Asian-side punctuation/symbols (e.g. —, □, “, · with FontSide::EastAsian)
+    // balance, while the same codepoints on the Latin side and PUA symbols do not.
+    let ea_punct = |ch: char, side: crate::text::FontSide| -> Vec<usize> {
+        let mut g = Glyph::plain(FaceIndex::nth(0), ch);
+        g.side = side;
+        let pieces = vec![
+            Piece::Glyph(g),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), ' ')),
+            Piece::Glyph(Glyph::plain(FaceIndex::nth(0), '2')),
+        ];
+        balanced_spaces(&pieces)
+            .into_iter()
+            .map(|s| s.index)
+            .collect()
+    };
+    for ch in ['—', '□', '“', '”', '…', '①', '·'] {
+        assert_eq!(ea_punct(ch, crate::text::FontSide::EastAsian), vec![1]);
+        assert_eq!(
+            ea_punct(ch, crate::text::FontSide::Other),
+            Vec::<usize>::new()
+        );
+    }
+    assert_eq!(
+        ea_punct('\u{F0A3}', crate::text::FontSide::EastAsian),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
 fn balanced_spaces_skips_run_leading_no_break_spaces() {
     let balanced_idx = |runs: &[&str]| -> Vec<usize> {
         let pieces: Vec<Piece> = runs
@@ -2855,6 +2885,50 @@ fn thai_distribute_spreads_across_clusters_and_skips_zero_advance_marks() {
 }
 
 #[test]
+fn thai_distribute_trailing_combining_mark_counts_extra_gap_slot() {
+    use super::line::shift::thai_distribute_gap_spread;
+    let u = Length::from_units;
+
+    // When the final visible glyph is a zero-advance combining mark (e.g. `ต` + `ิ`), Word counts
+    // one extra gap slot in the divisor while keeping expansion on the inner cluster gaps only.
+    let mut trailing_mark = line_of("กขติ");
+    if let Piece::Glyph(g) = &mut trailing_mark.placed[3].piece {
+        g.advance = Length::ZERO;
+    }
+    trailing_mark.placed[3].advance = Length::ZERO;
+    assert_eq!(
+        thai_distribute_gap_spread(&trailing_mark, u(30)),
+        (u(10), Some(Length::ZERO))
+    );
+    assert!(spread_gap_in(
+        &trailing_mark,
+        1,
+        GapSpreadMode::ThaiDistribute
+    ));
+    assert!(spread_gap_in(
+        &trailing_mark,
+        2,
+        GapSpreadMode::ThaiDistribute
+    ));
+    assert!(!spread_gap_in(
+        &trailing_mark,
+        3,
+        GapSpreadMode::ThaiDistribute
+    ));
+
+    // A single base glyph followed by a trailing combining mark still has no inner cluster gaps.
+    let mut single_cluster = line_of("ติ");
+    if let Piece::Glyph(g) = &mut single_cluster.placed[1].piece {
+        g.advance = Length::ZERO;
+    }
+    single_cluster.placed[1].advance = Length::ZERO;
+    assert_eq!(
+        thai_distribute_gap_spread(&single_cluster, u(30)),
+        (Length::ZERO, None)
+    );
+}
+
+#[test]
 fn balanced_stretch_and_shrink_follow_spread_sign() {
     let u = Length::from_units;
     let space_line = |kind| {
@@ -2889,6 +2963,114 @@ fn balanced_stretch_and_shrink_follow_spread_sign() {
             Length::ZERO,
             u(-10),
         )
+    );
+}
+
+#[test]
+fn east_asian_gap_spread_handles_note_mark_islands_and_inline_edge_spaces() {
+    use crate::lines::{Line, Piece, Placed};
+    use crate::text::{FaceIndex, GapIsland, Glyph, SpaceKind};
+
+    let u = Length::from_units;
+    let adv = u(20);
+    let glyph = |ch: char, space: SpaceKind, island: GapIsland| {
+        let mut g = Glyph::plain(FaceIndex::nth(0), ch);
+        g.advance = adv;
+        g.space = space;
+        g.gap_island = island;
+        Piece::Glyph(g)
+    };
+    let make_line = |pieces: Vec<Piece>| {
+        let mut x = Length::ZERO;
+        let placed = pieces
+            .into_iter()
+            .map(|piece| {
+                let a = if matches!(piece, Piece::Glyph(_)) {
+                    adv
+                } else {
+                    Length::ZERO
+                };
+                let p = Placed {
+                    piece,
+                    x,
+                    advance: a,
+                    leader: None,
+                    tab: None,
+                };
+                x += a;
+                p
+            })
+            .collect();
+        Line {
+            placed,
+            end: crate::lines::LineEnd::Wrap,
+            ..Line::default()
+        }
+    };
+    let gap_indices = |line: &Line, mode: GapSpreadMode| -> Vec<usize> {
+        (0..line.placed.len())
+            .filter(|&i| spread_gap_in(line, i, mode))
+            .collect()
+    };
+
+    // Touching non-space glyphs: a[1]. -> 2 Phase-3 gaps (before '1' and at Endnote marker).
+    let touching = make_line(vec![
+        glyph('a', SpaceKind::Free, GapIsland::None),
+        glyph(' ', SpaceKind::Free, GapIsland::None),
+        glyph('b', SpaceKind::Free, GapIsland::None),
+        glyph('1', SpaceKind::Free, GapIsland::NoteMark),
+        Piece::Endnote(1),
+        glyph('.', SpaceKind::Free, GapIsland::None),
+    ]);
+    // Adjacent note marks: a[1][2]. -> still 2 outer gaps (no gap between '1' and '2').
+    let adjacent = make_line(vec![
+        glyph('a', SpaceKind::Free, GapIsland::None),
+        glyph('1', SpaceKind::Free, GapIsland::NoteMark),
+        Piece::Endnote(1),
+        glyph('2', SpaceKind::Free, GapIsland::NoteMark),
+        Piece::Endnote(1),
+        glyph('.', SpaceKind::Free, GapIsland::None),
+    ]);
+    // Space-flanked mark: a ' '(InlineEdge) [1] ' '(InlineEdge) b -> 2 gaps, no duplicate after
+    // the trailing InlineEdge space, and InlineEdge neither stretches nor shrinks.
+    let flanked = make_line(vec![
+        glyph('a', SpaceKind::Free, GapIsland::None),
+        glyph(' ', SpaceKind::InlineEdge, GapIsland::None),
+        glyph('1', SpaceKind::Free, GapIsland::NoteMark),
+        Piece::Endnote(1),
+        glyph(' ', SpaceKind::InlineEdge, GapIsland::None),
+        glyph('b', SpaceKind::Free, GapIsland::None),
+    ]);
+    // Note mark immediately before CJK glyph: [1]永 -> 1 gap (at Endnote marker, not duplicated at 永).
+    let before_cjk = make_line(vec![
+        glyph('1', SpaceKind::Free, GapIsland::NoteMark),
+        Piece::Endnote(1),
+        glyph('永', SpaceKind::Free, GapIsland::None),
+    ]);
+
+    assert_eq!(
+        (
+            gap_indices(&touching, GapSpreadMode::EastAsian),
+            east_asian_gap_spread(&touching, u(40), None, |_| Length::ZERO),
+            gap_indices(&adjacent, GapSpreadMode::EastAsian),
+            gap_indices(&before_cjk, GapSpreadMode::EastAsian),
+        ),
+        (
+            vec![3, 4],
+            (AutoSpaceSpread::default(), u(10), Some(u(20))),
+            vec![1, 4],
+            vec![1],
+        )
+    );
+    assert_eq!(
+        (
+            crate::lines::stretches(&flanked.placed[1].piece),
+            crate::lines::shrinks_space(&flanked.placed[1].piece),
+            crate::lines::is_space(&flanked.placed[1].piece),
+            gap_indices(&flanked, GapSpreadMode::EastAsian),
+            gap_indices(&flanked, GapSpreadMode::EastAsianWithSpaces),
+        ),
+        (false, false, true, vec![2, 3], vec![2, 3])
     );
 }
 
@@ -4888,4 +5070,110 @@ fn mixed_paragraph_bare_omath_after_br_centers_while_cr_stays_left() {
         *x_bare > x_a + Length::UNITS_PER_POINT * 20 && (x_after_cr - x_b).abs() <= tol,
         "bare oMath after w:br should center while oMathPara after w:cr stays left: {xs:?}"
     );
+}
+
+fn measure_run_border_step(mid_runs: &str) -> (Length, Length) {
+    let ppr =
+        r#"<w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>"#;
+    let body = format!(
+        concat!(
+            r#"<w:p>{ppr}<w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>A</w:t></w:r></w:p>"#,
+            r#"<w:p>{ppr}{mid}</w:p>"#,
+            r#"<w:p>{ppr}<w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>C</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+        ),
+        ppr = ppr,
+        mid = mid_runs,
+    );
+    let bytes = crate::testing::docx(&body).zip().unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout(
+        &package,
+        (&super::testing::Fake, &crate::ArtPictures::new()),
+        &crate::Options::default(),
+    )
+    .unwrap()
+    .value;
+    let ys: Vec<Length> = list.pages()[0]
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            f_office_paint::Item::Glyphs(g) => g.glyphs.first().map(|gl| gl.y),
+            _ => None,
+        })
+        .fold(Vec::new(), |mut acc, y| {
+            if acc.last().copied() != Some(y) {
+                acc.push(y);
+            }
+            acc
+        });
+    assert_eq!(ys.len(), 3, "expected 3 lines, got {ys:?}");
+    (ys[1] - ys[0], ys[2] - ys[1])
+}
+
+#[test]
+fn leading_whitespace_character_bordered_runs_add_zero_line_height() {
+    let bdr = r#"<w:bdr w:val="single" w:sz="24" w:space="0" w:color="auto"/>"#;
+    let plain_step =
+        measure_run_border_step(r#"<w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>x</w:t></w:r>"#);
+    let expanded = measure_run_border_step(&format!(
+        r#"<w:r><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t xml:space="preserve">x </w:t></w:r>"#
+    ));
+    assert!(expanded.0 > plain_step.0 && expanded.1 > plain_step.1);
+    for text in ["  x ", " x", "\u{00A0}x", "\u{3000}x", " Hello World"] {
+        let step = measure_run_border_step(&format!(
+            r#"<w:r><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#
+        ));
+        assert_eq!(
+            step, plain_step,
+            "leading whitespace {text:?} should add 0 pt"
+        );
+    }
+    let same_rpr = measure_run_border_step(&format!(
+        r#"<w:r><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:r><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t>x</w:t></w:r>"#
+    ));
+    assert_eq!(same_rpr, plain_step);
+    let default_ea_joined = measure_run_border_step(&format!(
+        r#"<w:r><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t xml:space="preserve"> 漢字</w:t></w:r>"#
+    ));
+    assert_eq!(default_ea_joined, plain_step);
+    let ideo = '\u{3000}';
+    let ea_same_side = measure_run_border_step(&format!(
+        r#"<w:r><w:rPr><w:rFonts w:ascii="SimSun" w:hAnsi="SimSun" w:eastAsia="SimSun"/><w:sz w:val="24"/>{bdr}</w:rPr><w:t xml:space="preserve">{ideo}漢字</w:t></w:r>"#
+    ));
+    assert_eq!(ea_same_side, plain_step);
+}
+
+#[test]
+fn leading_whitespace_character_bordered_runs_split_at_run_boundaries() {
+    let bdr = r#"<w:bdr w:val="single" w:sz="24" w:space="0" w:color="auto"/>"#;
+    let expanded = measure_run_border_step(&format!(
+        r#"<w:r><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t xml:space="preserve">x </w:t></w:r>"#
+    ));
+    let cases = [
+        format!(
+            r#"<w:r><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:r><w:rPr><w:b/><w:sz w:val="24"/>{bdr}</w:rPr><w:t>x</w:t></w:r>"#
+        ),
+        format!(
+            r#"<w:r><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:tab/></w:r><w:r><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t>x</w:t></w:r>"#
+        ),
+        format!(
+            r#"<w:r><w:rPr><w:sz w:val="24"/><w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/>{bdr}</w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:r><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t>x</w:t></w:r>"#
+        ),
+        format!(
+            r#"<w:r><w:rPr><w:sz w:val="24"/><w:lang w:val="en-US"/>{bdr}</w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:r><w:rPr><w:sz w:val="24"/><w:lang w:val="fr-FR"/>{bdr}</w:rPr><w:t>x</w:t></w:r>"#
+        ),
+        format!(
+            r#"<w:r><w:rPr><w:sz w:val="24"/><w:noProof/>{bdr}</w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:r><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t>x</w:t></w:r>"#
+        ),
+        format!(
+            r#"<w:r w:rsidR="00112233"><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:r w:rsidR="00445566"><w:rPr><w:sz w:val="24"/>{bdr}</w:rPr><w:t>x</w:t></w:r>"#
+        ),
+        format!(
+            r#"<w:r><w:rPr><w:rFonts w:ascii="SimSun" w:hAnsi="SimSun" w:eastAsia="SimSun"/><w:sz w:val="24"/>{bdr}</w:rPr><w:t xml:space="preserve"> 漢字</w:t></w:r>"#
+        ),
+    ];
+    for xml in &cases {
+        assert_eq!(measure_run_border_step(xml), expanded);
+    }
 }

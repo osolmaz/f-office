@@ -46,7 +46,7 @@ enum Paging {
     ByTop,
 }
 pub(super) use split::Fragment;
-pub(super) use turned::{DOWN, UP, after, turn_item};
+pub(super) use turned::{DOWN, TurnedImages, UP, after, turn_item};
 
 /// Four values, one for each side of a cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -301,14 +301,25 @@ impl Slot<'_> {
             ),
         };
         let cell_box = Some((box_left, (box_right - box_left).max(Length::ZERO)));
+        let border_half = if self.gaps.is_none() {
+            width(self.own_borders.left)
+                .div_toward_zero(2)
+                .toward_zero_whole(Length::UNITS_PER_TWIP)
+                .min(room.inner)
+        } else {
+            Length::ZERO
+        };
         Column {
             left: room.left,
-            within: Within::Cell(CellEdgeParts {
-                table: self.edge,
-                grid: self.left,
-                inner: room.inner,
-                outer: self.outer_place,
-            }),
+            within: Within::Cell(
+                CellEdgeParts {
+                    table: self.edge,
+                    grid: self.left,
+                    inner: room.inner,
+                    outer: self.outer_place,
+                },
+                border_half,
+            ),
             origin: Length::ZERO,
             width: room.width,
             // The style's shading becomes the cell's own fill, which the text of the cell

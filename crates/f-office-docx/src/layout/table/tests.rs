@@ -4063,3 +4063,87 @@ fn grid_span_nowrap_widens_percent_and_auto_spans_but_not_explicit_dxa() {
         (false, true, true, false)
     );
 }
+
+#[test]
+fn splits_cell_left_margin_by_own_border_half_in_fixed_point() {
+    let target = crate::layout::testing::target_at(600, |p| {
+        p.with_variant(crate::quirks::LineStartHalves::FixedPoint)
+            .with_variant(crate::quirks::BorderWidthUnit::WholeTwips)
+            .with_variant(crate::quirks::CenteredTablePlace::FixedPointHalf)
+    });
+    let dot_of = |body: &str, glyph: char| {
+        let list = pass_with(body, (NORMAL, Some(15)), None, Numbering::default(), target).list;
+        target.0.count(
+            Length::from_units(find(&list, glyph).1),
+            crate::grid::Rounding::HalfUp,
+        )
+    };
+    let make_doc = |pg_w: i64,
+                    left_mar: i64,
+                    c0_w: i64,
+                    c1_w: i64,
+                    cell_mar: i64,
+                    tbl_extra: &str,
+                    c0_right: &str,
+                    c1_left: &str| {
+        format!(
+            concat!(
+                r#"<w:tbl><w:tblPr>{tbl_extra}<w:tblLayout w:type="fixed"/>"#,
+                r#"<w:tblCellMar><w:left w:w="{cell_mar}" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar>"#,
+                r#"</w:tblPr><w:tblGrid><w:gridCol w:w="{c0_w}"/><w:gridCol w:w="{c1_w}"/></w:tblGrid>"#,
+                r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="{c0_w}" w:type="dxa"/><w:tcBorders><w:left w:val="nil"/>{c0_right}</w:tcBorders></w:tcPr>{p0}</w:tc>"#,
+                r#"<w:tc><w:tcPr><w:tcW w:w="{c1_w}" w:type="dxa"/><w:tcBorders>{c1_left}</w:tcBorders></w:tcPr>{p1}</w:tc></w:tr></w:tbl>"#,
+                r#"<w:sectPr><w:pgSz w:w="{pg_w}" w:h="15840"/><w:pgMar w:top="720" w:right="1440" w:bottom="720" w:left="{left_mar}"/></w:sectPr>"#,
+            ),
+            tbl_extra = tbl_extra,
+            cell_mar = cell_mar,
+            c0_w = c0_w,
+            c1_w = c1_w,
+            c0_right = c0_right,
+            c1_left = c1_left,
+            pg_w = pg_w,
+            left_mar = left_mar,
+            p0 = p("L"),
+            p1 = p("R"),
+        )
+    };
+    let left_b = |val: &str, sz: i64| format!(r#"<w:left w:val="{val}" w:sz="{sz}"/>"#);
+    let right_b = |sz: i64| format!(r#"<w:right w:val="single" w:sz="{sz}"/>"#);
+    let ind0 = r#"<w:tblInd w:w="0" w:type="dxa"/>"#;
+
+    // O=1440, E=2478, M=108 -> tot=4026 twips (1677.5 dots): 3-part sum is below exact (1677).
+    // Own left border sz=4 (h=5) stays 1677, even when neighbor right border is sz=18;
+    // own left border sz=18 (h=22) or double sz=2 (total 15, h=7) moves up to 1678.
+    // O=1441, E=2484, M=101 -> tot=4026 twips: 3-part sum is above exact (1678).
+    // Single sz=3 (WholeTwips 7 -> h=3) and double sz=1 (WholeTwips 3*2=6 -> h=3) flip down to 1677.
+    // Centered table (FixedPointHalf): outer=2953, c0=965, M=108 -> tot=4026.
+    let ctr = r#"<w:tblW w:w="6000" w:type="dxa"/><w:jc w:val="center"/>"#;
+    let cases = [
+        (12240, 1440, 2478, 2400, 108, ind0, 4, "single", 4, 1677),
+        (12240, 1440, 2478, 2400, 108, ind0, 18, "single", 4, 1677),
+        (12240, 1440, 2478, 2400, 108, ind0, 4, "single", 18, 1678),
+        (12240, 1440, 2478, 2400, 108, ind0, 4, "double", 2, 1678),
+        (12240, 1441, 2484, 2400, 101, ind0, 4, "single", 4, 1678),
+        (12240, 1441, 2484, 2400, 101, ind0, 4, "single", 3, 1677),
+        (12240, 1441, 2484, 2400, 101, ind0, 4, "double", 1, 1677),
+        (11906, 1440, 965, 5035, 108, ctr, 4, "single", 4, 1677),
+        (11906, 1440, 965, 5035, 108, ctr, 4, "single", 18, 1678),
+    ];
+    for (pg_w, mar, c0, c1, cell_mar, extra, r_sz, l_val, l_sz, expected) in cases {
+        let doc = make_doc(
+            pg_w,
+            mar,
+            c0,
+            c1,
+            cell_mar,
+            extra,
+            &right_b(r_sz),
+            &left_b(l_val, l_sz),
+        );
+        assert_eq!(
+            dot_of(&doc, 'R'),
+            expected,
+            "{l_val} sz={l_sz} M={cell_mar}"
+        );
+    }
+}
