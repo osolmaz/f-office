@@ -19,7 +19,7 @@ use crate::Environment;
 use crate::args::OutputKind;
 use crate::context::{Context, GlobalOptions};
 use crate::convert::{self, ConvertRequest};
-use crate::mcp::Server;
+use crate::mcp::{DocumentTool, Server, ToolAccess};
 use crate::output::Notes;
 
 /// A client of a server that runs in this process.
@@ -145,7 +145,9 @@ async fn lists_the_tools_with_their_hints_and_object_schemas() {
     let names: Vec<&str> = tools.tools.iter().map(|tool| &*tool.name).collect();
     assert_eq!(
         names,
-        ["check", "convert", "diff", "edit", "new", "read", "report"]
+        [
+            "check", "convert", "diff", "edit", "new", "read", "redline", "report"
+        ]
     );
     for name in names {
         assert!(
@@ -666,6 +668,7 @@ fn a_cancelled_call_leaves_no_file() {
         outdir: Some(outdir.clone()),
         pages: None,
         dpi: None,
+        markup_mode: crate::args::MarkupArg::NoMarkup,
         overwrite: false,
     };
     let mut notes = CancelAfterFirstPage::default();
@@ -698,7 +701,13 @@ fn fails_at_its_start_for_a_person_when_a_font_folder_cannot_be_read() {
     };
     let ran = run_with(
         &agent,
-        &["mcp", "--fonts", text(&missing), "--no-system-fonts"],
+        &[
+            "mcp",
+            "--standalone",
+            "--fonts",
+            text(&missing),
+            "--no-system-fonts",
+        ],
     );
     assert_eq!(
         ran.code,
@@ -712,4 +721,97 @@ fn fails_at_its_start_for_a_person_when_a_font_folder_cannot_be_read() {
         "{}",
         ran.stderr
     );
+}
+
+#[test]
+fn each_tool_of_the_server_says_what_it_does_to_its_file() {
+    let mut listed: Vec<String> = (crate::mcp::tools().iter())
+        .map(|tool| tool.name.to_string())
+        .collect();
+    listed.sort();
+    let mut known: Vec<&str> = DocumentTool::ALL.iter().map(|tool| tool.name()).collect();
+    known.sort_unstable();
+    assert_eq!(listed, known);
+}
+
+/// What a call of the tool `tool` with `arguments`, a JSON object, does to its file.
+fn access(tool: &str, arguments: Value) -> Result<ToolAccess, serde_json::Error> {
+    let Value::Object(arguments) = arguments else {
+        panic!("the arguments of a tool are an object");
+    };
+    DocumentTool::named(tool).unwrap().access(&arguments)
+}
+
+/// A call that writes `target`, with the block addresses `addresses`.
+fn writes(target: &str, dry_run: bool, addresses: &[&str]) -> ToolAccess {
+    ToolAccess::Writes {
+        target: PathBuf::from(target),
+        dry_run,
+        addresses: addresses
+            .iter()
+            .map(|&address| address.to_owned())
+            .collect(),
+    }
+}
+
+#[test]
+fn new_and_edit_write_their_file_and_name_each_edited_block_once() {
+    let edits = json!([
+        {"op": "replace", "at": "p2", "text": "a"},
+        {"op": "remove", "at": "p2"},
+        {"op": "add", "at": "w:document/w:body/w:p[1]", "xml": "<w:p/>"},
+        {"op": "remove", "at": "t1/r2"},
+    ]);
+    let cases = [
+        (
+            "edit",
+            json!({"file": "a.docx", "edits": edits, "out": "b.docx"}),
+            writes("b.docx", false, &["p2", "t1/r2"]),
+        ),
+        (
+            "edit",
+            json!({"file": "a.docx", "edits": [], "dry_run": true}),
+            writes("a.docx", true, &[]),
+        ),
+        (
+            "new",
+            json!({"file": "n.docx"}),
+            writes("n.docx", false, &[]),
+        ),
+    ];
+    for (tool, arguments, expected) in cases {
+        assert_eq!(access(tool, arguments).unwrap(), expected, "{tool}");
+    }
+}
+
+#[test]
+fn the_other_tools_read_their_file_and_diff_names_none() {
+    let read = |file: &str| ToolAccess::ReadOnly {
+        file: Some(PathBuf::from(file)),
+    };
+    let cases = [
+        ("read", json!({"file": "a.docx"}), read("a.docx")),
+        ("check", json!({"file": "a.docx"}), read("a.docx")),
+        ("report", json!({"file": "a.docx"}), read("a.docx")),
+        (
+            "convert",
+            json!({"file": "a.docx", "to": "pdf"}),
+            read("a.docx"),
+        ),
+        (
+            "diff",
+            json!({"before": "a.docx", "after": "b.docx"}),
+            ToolAccess::ReadOnly { file: None },
+        ),
+    ];
+    for (tool, arguments, expected) in cases {
+        assert_eq!(access(tool, arguments).unwrap(), expected, "{tool}");
+    }
+}
+
+#[test]
+fn arguments_that_the_tool_refuses_give_no_access() {
+    assert!(access("edit", json!({"file": "a.docx"})).is_err());
+    assert!(access("new", json!({"file": "a.docx", "unknown": 1})).is_err());
+    assert!(DocumentTool::named("workspace_state").is_none());
 }

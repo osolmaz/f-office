@@ -87,7 +87,57 @@ impl Layout<'_> {
         width: Length,
     ) -> super::draw::DrawnSteps {
         let origin = self.aligned_start(line, origin, moved, width);
+        let origin = self.narrowed_origin(line, &origin, width);
         self.emit_visual(line, &origin).0
+    }
+
+    /// Recomputes `WordPerfect` narrowing dot counts from the line's actual stepped end on a
+    /// whole-dot device (`AlignedEnds::OnDots`) so narrowing subtracts the stepped overrun in
+    /// whole dots without perturbing the line's own device steps or segment restarts.
+    fn narrowed_origin(&mut self, line: &Line, origin: &Origin, width: Length) -> Origin {
+        let Some(narrowing) = origin.narrowing else {
+            return *origin;
+        };
+        if !self.device.aligns_on_dots()
+            || origin.right_to_left.is_some()
+            || line.placed.iter().any(|placed| {
+                matches!(
+                    placed.piece,
+                    Piece::Object {
+                        drawing: Some(_),
+                        ..
+                    }
+                )
+            })
+        {
+            return *origin;
+        }
+        let drawn = self.items.len();
+        let (_, end) = self.emit_visual(
+            line,
+            &Origin {
+                narrowing: None,
+                ..*origin
+            },
+        );
+        self.items.cut(drawn);
+        let Some(end) = end else {
+            return *origin;
+        };
+        let start = self.device.snap(origin.x);
+        let edge = self
+            .device
+            .aligned_edge((start, width), self.column_edges(origin, width));
+        let dot = self.device.dots(1);
+        let dots = if dot > Length::ZERO {
+            ((end - edge).units() / dot.units()).max(0)
+        } else {
+            0
+        };
+        Origin {
+            narrowing: (dots > 0).then(|| narrowing.with_dots(dots)),
+            ..*origin
+        }
     }
 
     /// The edges of the column of a line that starts at `origin` in a space `width` wide, a
@@ -121,6 +171,40 @@ impl Layout<'_> {
             .right_to_left_center((start, edge), line.width())
     }
 
+    /// `origin` for a right-aligned last line of a right-to-left paragraph, snapping its right
+    /// edge's inset from the column's right edge under `RightToLeftLineEdge::FromColumnRight`.
+    fn right_to_left_last_start(&self, line: &Line, origin: &Origin, width: Length) -> Origin {
+        if line.width() <= width
+            && self.device.aligns_on_dots()
+            && self.device.starts_right_to_left_on_dots()
+            && let Some(column) = self.column_edges(origin, width)
+        {
+            return Origin {
+                x: origin.x + self.device.right_to_left_inset_shift(column.inset),
+                ..*origin
+            };
+        }
+        *origin
+    }
+
+    /// Horizontal shift from the line's start dot for an aligned line whose stepped end is `end`
+    /// in a space ending at `edge`.
+    fn aligned_shift(
+        &self,
+        (centered, ends_at_edge, steps_alone): (bool, bool, bool),
+        end: Option<Length>,
+        edge: Length,
+    ) -> Option<Length> {
+        let end = end?;
+        if ends_at_edge {
+            Some(edge - end)
+        } else if steps_alone && centered {
+            self.device.right_to_left_center_shift(end, edge)
+        } else {
+            self.device.aligned_shift(centered, end, edge)
+        }
+    }
+
     /// `origin` with the start of `line`, which `alignment` moved `offset` right of its start at
     /// its indent to `origin`, in a space `width` wide. A centered or a right-aligned line of
     /// a target with the quirk `AlignedEnds::OnDots` takes its glyph places from the
@@ -152,10 +236,8 @@ impl Layout<'_> {
         let centered = alignment == Alignment::Center;
         let moves = centered || alignment == Alignment::End;
         let right_to_left = origin.right_to_left.is_some();
-        let whole_dots = right_to_left
-            && !centered
-            && !origin.mark
-            && self.device.starts_right_to_left_on_dots();
+        let whole_dots =
+            right_to_left && !origin.mark && self.device.starts_right_to_left_on_dots();
         let ends_at_edge = right_to_left
             && origin.space_extra != Length::ZERO
             && self.device.ends_right_to_left_at_edge();
@@ -178,6 +260,9 @@ impl Layout<'_> {
                 x: x.unwrap_or(origin.x),
                 ..*origin
             };
+        }
+        if right_to_left && alignment == Alignment::End && origin.mark && !ends_at_edge && !boxed {
+            return self.right_to_left_last_start(line, origin, width);
         }
         if !(moves || ends_at_edge)
             || boxed
@@ -231,13 +316,9 @@ impl Layout<'_> {
                 width,
             });
         }
-        let shift = if ends_at_edge {
-            end.map(|end| edge - end)
-        } else {
-            end.and_then(|end| self.device.aligned_shift(centered, end, edge))
-        };
+        let shift = self.aligned_shift((centered, ends_at_edge, steps_alone), end, edge);
         let x = shift.map_or(origin.x, |shift| start + shift);
-        let right_to_left = if steps_alone {
+        let right_to_left = if steps_alone && shift.is_some() {
             Some(self.device.dots(params::RIGHT_TO_LEFT_LINE_DOTS))
         } else {
             origin.right_to_left

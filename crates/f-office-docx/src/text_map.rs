@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::ops::Range;
 
 use f_office_units::Length;
 
@@ -428,6 +429,121 @@ impl TextMap {
         }
         read
     }
+
+    /// Bounding boxes on laid-out pages for the paragraph (or table row) at `address`, optionally
+    /// narrowed to the first occurrence of `needle` inside each matching paragraph's text.
+    pub(crate) fn address_boxes(
+        &self,
+        address: &Address,
+        needle: Option<&str>,
+    ) -> Vec<crate::revisions::PageBox> {
+        let mut boxes = Vec::new();
+        for lines in self.lines_matching_prefix(address.steps()) {
+            collect_paragraph_boxes(&lines, needle, &mut boxes);
+        }
+        boxes
+    }
+
+    fn lines_matching_prefix(
+        &self,
+        prefix: &[crate::text_blocks::AddressStep],
+    ) -> Vec<Vec<&CompactLine>> {
+        let mut by_para: Vec<(ParagraphId, Vec<&CompactLine>)> = Vec::new();
+        for line in &self.lines {
+            if !self
+                .addresses
+                .get(&line.paragraph)
+                .is_some_and(|addr| addr.steps().starts_with(prefix))
+            {
+                continue;
+            }
+            if let Some((_, list)) = by_para.iter_mut().find(|(id, _)| *id == line.paragraph) {
+                list.push(line);
+            } else {
+                by_para.push((line.paragraph, vec![line]));
+            }
+        }
+        by_para.into_iter().map(|(_, list)| list).collect()
+    }
+}
+
+fn collect_paragraph_boxes(
+    lines: &[&CompactLine],
+    needle: Option<&str>,
+    boxes: &mut Vec<crate::revisions::PageBox>,
+) {
+    let mut full = String::new();
+    let mut offsets = Vec::with_capacity(lines.len());
+    for line in lines {
+        offsets.push(full.len());
+        full.push_str(&line.text.text);
+    }
+    let match_range = needle.and_then(|n| {
+        let start = full.find(n)?;
+        Some(start..start + n.len())
+    });
+    for (line, &line_start) in lines.iter().zip(&offsets) {
+        if let Some(found) = line_box_for_range(line, line_start, match_range.as_ref()) {
+            boxes.push(found);
+        }
+    }
+}
+
+fn line_box_for_range(
+    line: &CompactLine,
+    line_start: usize,
+    match_range: Option<&Range<usize>>,
+) -> Option<crate::revisions::PageBox> {
+    let line_end = line_start + line.text.text.len();
+    if let Some(range) = match_range {
+        if range.end <= line_start || range.start >= line_end {
+            return None;
+        }
+        let local_start = range.start.saturating_sub(line_start);
+        let local_end = range.end.min(line_end).saturating_sub(line_start);
+        if let Some((x, right)) = cluster_x_bounds(&line.text.clusters, local_start, local_end) {
+            return Some(crate::revisions::PageBox::new(
+                line.page,
+                x,
+                line.top,
+                (right - x).max(Length::ZERO),
+                line.height,
+            ));
+        }
+    }
+    let x = line.text.left;
+    let right = line
+        .text
+        .clusters
+        .iter()
+        .map(|c| c.right)
+        .max()
+        .unwrap_or(x);
+    Some(crate::revisions::PageBox::new(
+        line.page,
+        x,
+        line.top,
+        (right - x).max(Length::ZERO),
+        line.height,
+    ))
+}
+
+fn cluster_x_bounds(
+    clusters: &[TextCluster],
+    local_start: usize,
+    local_end: usize,
+) -> Option<(Length, Length)> {
+    let mut min_x: Option<Length> = None;
+    let mut max_x: Option<Length> = None;
+    for cluster in clusters {
+        let c_start = usize::try_from(cluster.start).unwrap_or(usize::MAX);
+        let c_end = usize::try_from(cluster.end).unwrap_or(usize::MAX);
+        if c_end > local_start && c_start < local_end {
+            min_x = Some(min_x.map_or(cluster.left, |m| m.min(cluster.left)));
+            max_x = Some(max_x.map_or(cluster.right, |m| m.max(cluster.right)));
+        }
+    }
+    Some((min_x?, max_x?))
 }
 
 /// The paragraphs and the text lines of one story, each line with the compact line that it is

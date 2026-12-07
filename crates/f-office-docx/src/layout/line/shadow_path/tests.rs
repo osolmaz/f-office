@@ -59,6 +59,7 @@ fn face() -> Face {
         color: Rgb::BLACK,
         lines: crate::text::RunLines::default(),
         background: None,
+        background_source: crate::text::BackgroundSource::Shading,
         rise: Length::ZERO,
         raised: Length::ZERO,
         math: crate::text::MathFace::default(),
@@ -76,7 +77,9 @@ fn face() -> Face {
         scale: None,
         border: crate::text::RunBorder::None,
         border_room: Length::ZERO,
+        border_spec: None,
         balance_width: crate::text::BalanceWidth::AverageWidth,
+        math_symbol: None,
         standing: crate::text::Standing::default(),
     }
 }

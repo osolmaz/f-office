@@ -911,3 +911,219 @@ fn paragraph_border_shadow_doubles_vertical_room() {
     assert!(shadowed.1 > plain.1 + 11 && shadowed.1 <= plain.1 + 13);
     assert_eq!(shadowed.2 - plain.2, 25);
 }
+
+fn run_border_glyph_x(list: &f_office_paint::DisplayList, ch: char) -> f_office_units::Length {
+    list.pages()[0]
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            Item::Glyphs(g) => g
+                .glyphs
+                .iter()
+                .zip(g.text.chars())
+                .find_map(|(gl, c)| (c == ch).then_some(gl.x)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn run_border_rects(list: &f_office_paint::DisplayList) -> Vec<f_office_paint::Rect> {
+    list.pages()[0]
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Rect(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn inline_run_border_adds_horizontal_padding_and_draws_four_sided_box() {
+    use f_office_paint::Rgb;
+    use f_office_units::Length;
+
+    let run = |bdr: &str, text: &str| {
+        format!(r#"<w:r><w:rPr>{bdr}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#)
+    };
+    let run_pass = |bdr: &str| {
+        let body = format!(
+            "<w:p>{}{}{}</w:p>",
+            run("", "A"),
+            run(bdr, "B"),
+            run("", "C")
+        );
+        let target = crate::layout::testing::target_at(600, Clone::clone);
+        pass_with(
+            &body,
+            (NORMAL, Some(15)),
+            None,
+            Numbering::default(),
+            target,
+        )
+    };
+    let plain = run_pass("");
+    let dot = Length::from_units(12 * Length::UNITS_PER_POINT / 100);
+    let cases = [
+        (
+            r#"<w:bdr w:val="single" w:sz="8" w:space="2" w:color="1F4E79"/>"#,
+            24,
+            12,
+        ),
+        (
+            r#"<w:bdr w:val="none" w:sz="24" w:space="4" w:color="auto"/>"#,
+            33,
+            0,
+        ),
+        (
+            r#"<w:bdr w:val="single" w:sz="0" w:space="0" w:color="auto"/>"#,
+            0,
+            12,
+        ),
+        (
+            r#"<w:bdr w:val="single" w:sz="8" w:space="0" w:shadow="1"/>"#,
+            16,
+            16,
+        ),
+    ];
+    for (bdr, pad_dots, rect_count) in cases {
+        let pass = run_pass(bdr);
+        assert_eq!(
+            run_border_glyph_x(&pass.list, 'B') - run_border_glyph_x(&plain.list, 'B'),
+            dot * pad_dots,
+            "{bdr}"
+        );
+        assert_eq!(
+            run_border_glyph_x(&pass.list, 'C') - run_border_glyph_x(&plain.list, 'C'),
+            dot * (pad_dots * 2),
+            "{bdr}"
+        );
+        assert_eq!(run_border_rects(&pass.list).len(), rect_count, "{bdr}");
+    }
+    let colored = run_pass(r#"<w:bdr w:val="single" w:sz="8" w:space="2" w:color="1F4E79"/>"#);
+    let navy = Rgb {
+        r: 0x1F,
+        g: 0x4E,
+        b: 0x79,
+    };
+    assert!(
+        run_border_rects(&colored.list)
+            .iter()
+            .all(|r| r.color == navy)
+    );
+}
+
+#[test]
+fn inline_run_border_merges_matching_runs_splits_distinct_and_wraps_per_line() {
+    let b1 = r#"<w:bdr w:val="single" w:sz="8" w:space="0" w:color="000000"/>"#;
+    let b2 = r#"<w:bdr w:val="single" w:sz="8" w:space="0" w:color="FF0000"/>"#;
+    let run = |rpr: &str, text: &str| {
+        format!(r#"<w:r><w:rPr>{rpr}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#)
+    };
+    let count_rects = |body: &str| {
+        let target = crate::layout::testing::target_at(600, Clone::clone);
+        let pass = pass_with(body, (NORMAL, Some(15)), None, Numbering::default(), target);
+        pass.list.pages()[0]
+            .items()
+            .iter()
+            .filter(|item| matches!(item, Item::Rect(_)))
+            .count()
+    };
+    // Contiguous runs with identical `w:bdr` merge across bold/color changes into ONE 12-rect box.
+    let merged = format!(
+        "<w:p>{}{}</w:p>",
+        run(b1, "Hello "),
+        run(&format!("{b1}<w:b/><w:color w:val=\"FF0000\"/>"), "World")
+    );
+    assert_eq!(count_rects(&merged), 12);
+
+    // Different `w:bdr` color splits into TWO 12-rect boxes (24 rects total).
+    let split = format!("<w:p>{}{}</w:p>", run(b1, "Left"), run(b2, "Right"));
+    assert_eq!(count_rects(&split), 24);
+
+    // An unbordered space between matching bordered runs splits into TWO 12-rect boxes.
+    let gapped = format!(
+        "<w:p>{}{}{}</w:p>",
+        run(b1, "Left"),
+        run("", " "),
+        run(b1, "Right")
+    );
+    assert_eq!(count_rects(&gapped), 24);
+
+    // A narrow paragraph wrapping a single bordered run onto 2 lines draws 2 closed boxes (24 rects).
+    let wrapped = format!(
+        r#"<w:p><w:pPr><w:ind w:right="8200"/></w:pPr>{}</w:p>"#,
+        run(b1, "Alpha beta gamma delta")
+    );
+    let target = crate::layout::testing::target_at(600, Clone::clone);
+    let pass = pass_with(
+        &wrapped,
+        (NORMAL, Some(15)),
+        None,
+        Numbering::default(),
+        target,
+    );
+    assert!(pass.lines.len() >= 2, "expected wrapped lines");
+    let rect_count = pass.list.pages()[0]
+        .items()
+        .iter()
+        .filter(|item| matches!(item, Item::Rect(_)))
+        .count();
+    assert_eq!(rect_count, pass.lines.len() * 12);
+}
+
+#[test]
+fn inline_run_border_insets_shading_but_keeps_highlight_full_height_under_border() {
+    use f_office_paint::Rgb;
+    use f_office_units::Length;
+
+    let bdr = r#"<w:bdr w:val="single" w:sz="8" w:space="2" w:color="000000"/>"#;
+    let body = format!(
+        concat!(
+            r#"<w:p>"#,
+            r#"<w:r><w:rPr>{bdr}<w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/></w:rPr><w:t>Shd</w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> </w:t></w:r>"#,
+            r#"<w:r><w:rPr>{bdr}<w:highlight w:val="yellow"/></w:rPr><w:t>Hl</w:t></w:r>"#,
+            r#"</w:p>"#,
+        ),
+        bdr = bdr
+    );
+    let target = crate::layout::testing::target_at(600, Clone::clone);
+    let pass = pass_with(
+        &body,
+        (NORMAL, Some(15)),
+        None,
+        Numbering::default(),
+        target,
+    );
+    let yellow = Rgb {
+        r: 255,
+        g: 255,
+        b: 0,
+    };
+    let yellows: Vec<&f_office_paint::Rect> = pass.list.pages()[0]
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Rect(r) if r.color == yellow => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(yellows.len(), 2);
+    // Shading (`yellows[0]`) is inset by 2 * pad (2 * 24 dots = 48 dots = 5.76 pt) relative to
+    // highlight (`yellows[1]`).
+    let dot = Length::from_units(12 * Length::UNITS_PER_POINT / 100);
+    assert_eq!(yellows[1].height - yellows[0].height, dot * 48);
+    // Border rectangles paint AFTER both background fills (on top of shading and highlight).
+    let last_yellow_idx = pass.list.pages()[0]
+        .items()
+        .iter()
+        .rposition(|item| matches!(item, Item::Rect(r) if r.color == yellow))
+        .unwrap();
+    let last_black_idx = pass.list.pages()[0]
+        .items()
+        .iter()
+        .rposition(|item| matches!(item, Item::Rect(r) if r.color == Rgb::BLACK))
+        .unwrap();
+    assert!(last_black_idx > last_yellow_idx);
+}

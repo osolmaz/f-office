@@ -653,8 +653,6 @@ fn warns_of_the_fills_and_effects_of_text_that_draw_something_it_does_not_draw()
 #[test]
 fn warns_of_the_run_properties_that_show_what_it_does_not_draw() {
     let effect = "text-effect-not-supported";
-    let border = "text-border-not-supported";
-    let fit = "fit-text-not-supported";
     let east_asian = "east-asian-layout-not-supported";
     let cases = [
         // An outline, shadow, emboss or imprint that is on, and each of them off.
@@ -669,20 +667,20 @@ fn warns_of_the_run_properties_that_show_what_it_does_not_draw() {
         // A double strike that is on; one that is off, and a single strike, are drawn.
         ("<w:dstrike/>", vec!["double-strike-not-supported"]),
         (r#"<w:dstrike w:val="0"/><w:strike/>"#, vec![]),
-        // A border of a line, also of a style that borders draw as another; none and nil.
+        // Inline character borders are drawn (no unsupported warning).
         (
             r#"<w:bdr w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
-            vec![border],
+            vec![],
         ),
-        (r#"<w:bdr w:val="dashDotStroked" w:sz="24"/>"#, vec![border]),
+        (r#"<w:bdr w:val="dashDotStroked" w:sz="24"/>"#, vec![]),
         (
             r#"<w:bdr w:val="none" w:sz="0" w:space="0" w:color="auto"/>"#,
             vec![],
         ),
         (r#"<w:bdr w:val="nil"/>"#, vec![]),
-        // A width to fit the text into, also as a universal measure, and none.
-        (r#"<w:fitText w:val="1440" w:id="1"/>"#, vec![fit]),
-        (r#"<w:fitText w:val="2.5cm" w:id="1"/>"#, vec![fit]),
+        // Run fit-to-width is supported (no unsupported warning).
+        (r#"<w:fitText w:val="1440" w:id="1"/>"#, vec![]),
+        (r#"<w:fitText w:val="2.5cm" w:id="1"/>"#, vec![]),
         (r#"<w:fitText w:val="0" w:id="1"/>"#, vec![]),
         // An emphasis mark, and none.
         (r#"<w:em w:val="dot"/>"#, vec![east_asian]),
@@ -916,6 +914,75 @@ fn reads_each_kind_of_underline_and_text_as_missing() {
 }
 
 #[test]
+fn reads_underline_color_and_theme_tints() {
+    use super::Underline;
+    let theme = Document::parse(
+        format!(
+            r#"<a:clrScheme xmlns:a="{}"><a:accent1><a:srgbClr val="4472C4"/></a:accent1></a:clrScheme>"#,
+            crate::ns::A
+        )
+        .as_bytes(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let scheme = f_office_drawingml::color::SchemeColors::read(
+        &theme,
+        theme.root().unwrap(),
+        &mut f_office_warnings::Warnings::new(),
+    );
+    let read_u = |attrs: &str| {
+        let doc = parse(&format!("<w:u {attrs}/>"));
+        let mut reader = PartReader::new(&doc).with_scheme(scheme);
+        let props = RunProps::read(&mut reader, doc.root().unwrap());
+        (props.underline, props.underline_color)
+    };
+    let actual = [
+        r#"w:val="single" w:color="FF0000""#,
+        r#"w:val="single" w:color="auto""#,
+        r#"w:val="single" w:themeColor="accent1" w:themeTint="99""#,
+        r#"w:val="single" w:themeColor="accent1" w:themeShade="BF""#,
+    ]
+    .map(read_u);
+    assert_eq!(
+        actual,
+        [
+            (Some(Underline::Single), Some(parse_color("FF0000"))),
+            (Some(Underline::Single), Some(Color::Auto)),
+            (Some(Underline::Single), Some(parse_color("8EAADB"))),
+            (Some(Underline::Single), Some(parse_color("2F5496"))),
+        ]
+    );
+}
+
+#[test]
+fn cascades_underline_color_independently_of_kind() {
+    use super::Underline;
+    let read = |xml: &str| {
+        let doc = parse(xml);
+        RunProps::read(&mut PartReader::new(&doc), doc.root().unwrap())
+    };
+    let mut style = read(r#"<w:u w:val="single"/>"#);
+    // Color-only <w:u w:color="FF0000"/> keeps the inherited underline kind.
+    style.apply(&read(r#"<w:u w:color="FF0000"/>"#));
+    assert_eq!(
+        (style.underline, style.underline_color),
+        (Some(Underline::Single), Some(parse_color("FF0000")))
+    );
+    // Style-only <w:u w:val="double"/> keeps the inherited underline color.
+    style.apply(&read(r#"<w:u w:val="double"/>"#));
+    assert_eq!(
+        (style.underline, style.underline_color),
+        (Some(Underline::Double), Some(parse_color("FF0000")))
+    );
+    // Color-only <w:u w:color="auto"/> resets color to Auto while keeping the inherited kind.
+    style.apply(&read(r#"<w:u w:color="auto"/>"#));
+    assert_eq!(
+        (style.underline, style.underline_color),
+        (Some(Underline::Double), Some(Color::Auto))
+    );
+}
+
+#[test]
 fn reads_a_double_strike_as_two_lines_and_the_later_strike_property_wins() {
     use super::Strike;
     let strike = |xml: &str| {
@@ -1026,6 +1093,37 @@ fn keeps_the_kashidas_of_the_alignment() {
         ..ParaProps::default()
     });
     assert_eq!(props.kashidas, Some(Kashidas::None));
+}
+
+#[test]
+fn keeps_distribute_of_the_alignment() {
+    let read = |value: &str| {
+        let doc = parse(&format!(r#"<w:jc w:val="{value}"/>"#));
+        let mut reader = PartReader::new(&doc);
+        let props = ParaProps::read(&mut reader, doc.root().unwrap());
+        (
+            props.is_distributed(),
+            reader.unsupported_values().is_empty(),
+        )
+    };
+    assert_eq!(
+        ["distribute", "both", "left", "numTab"].map(read),
+        [(true, true), (false, true), (false, true), (false, false)]
+    );
+    // A paragraph's own `both` clears a style's `distribute`, while an unset alignment keeps it.
+    let mut kept = ParaProps {
+        alignment: Some(Alignment::Both),
+        distribute: Some(true),
+        ..ParaProps::default()
+    };
+    kept.apply(&ParaProps::default());
+    assert!(kept.is_distributed());
+    kept.apply(&ParaProps {
+        alignment: Some(Alignment::Both),
+        distribute: Some(false),
+        ..ParaProps::default()
+    });
+    assert!(!kept.is_distributed());
 }
 
 #[test]
@@ -1558,6 +1656,38 @@ fn makes_no_stop_and_no_clear_of_a_bar_tab_and_warns_that_its_line_is_not_drawn(
         doc.root().unwrap(),
     ));
     assert_eq!(twips(&props), [2835]);
+}
+
+#[test]
+fn detects_a_sole_decimal_tab_mark_counting_bars_and_ignoring_clears() {
+    let read = |xml: &str| {
+        let doc = parse(xml);
+        ParaProps::read(&mut PartReader::new(&doc), doc.root().unwrap())
+    };
+    assert!(
+        read(r#"<w:tabs><w:tab w:val="decimal" w:pos="1440"/></w:tabs>"#).has_sole_decimal_tab()
+    );
+    assert!(
+        read(r#"<w:tabs><w:tab w:val="clear" w:pos="4320"/><w:tab w:val="decimal" w:pos="1440"/></w:tabs>"#)
+            .has_sole_decimal_tab()
+    );
+    assert!(!read(r#"<w:tabs><w:tab w:val="left" w:pos="1440"/></w:tabs>"#).has_sole_decimal_tab());
+    assert!(
+        !read(r#"<w:tabs><w:tab w:val="bar" w:pos="720"/><w:tab w:val="decimal" w:pos="1440"/></w:tabs>"#)
+            .has_sole_decimal_tab()
+    );
+    assert!(
+        !read(r#"<w:tabs><w:tab w:val="decimal" w:pos="1080"/><w:tab w:val="decimal" w:pos="2160"/></w:tabs>"#)
+            .has_sole_decimal_tab()
+    );
+    // Clearing inherited stops so only one decimal stop remains enables the sole-decimal check.
+    let mut inherited = read(
+        r#"<w:tabs><w:tab w:val="center" w:pos="4320"/><w:tab w:val="right" w:pos="8640"/></w:tabs>"#,
+    );
+    inherited.apply(&read(
+        r#"<w:tabs><w:tab w:val="clear" w:pos="4320"/><w:tab w:val="clear" w:pos="8640"/><w:tab w:val="decimal" w:pos="720"/></w:tabs>"#,
+    ));
+    assert!(inherited.has_sole_decimal_tab());
 }
 
 #[test]
@@ -2173,7 +2303,7 @@ fn run_border_marks_active_for_visible_or_framed_bdr() {
         .unwrap();
         let mut reader = PartReader::new(&doc);
         let props = RunProps::read(&mut reader, doc.root().unwrap());
-        (props.bordered, props.border_room_length())
+        (props.is_bordered(), props.border_room_length())
     };
     let eighths = |n| Some(Length::from_eighth_points(n).unwrap());
     assert_eq!(

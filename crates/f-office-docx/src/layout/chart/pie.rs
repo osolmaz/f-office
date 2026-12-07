@@ -21,10 +21,11 @@ use super::labels::{
     LabelPoint, apply_point_layout, category_name_at, resolve_point_label, written_plain_text,
 };
 use super::legend::KeyFill;
-use super::{DrawnParts, UnitParts, layout_edges, path, ten_power};
+use super::{DrawnParts, LabelLines, UnitParts, layout_edges, path, ten_power};
 use crate::chart::{
     Columns, DataLabelPosition, Decimal, LabelFormat, LegendPlace, PercentMode, PieExplosion,
-    PieLabelPlace, PieView, PlotPlace, Series, SeriesFill, SeriesLabels, SliceOutline, Title,
+    PieLabelPlace, PieView, PlotPlace, PointLabelLayout, Series, SeriesFill, SeriesLabels,
+    SliceOutline, Title,
 };
 use crate::layout::Layout;
 use crate::layout::decisions::{self, SliceStroke};
@@ -43,9 +44,9 @@ impl Layout<'_> {
     /// The items of the pie `chart`, whose first slice starts at `first_angle` degrees and
     /// whose slices take `fills` in the points' order, seen in `view` for a 3-D pie, with its
     /// data labels at `place` and its slice pull-outs `explosion`, and the text it draws, or
-    /// `None` when it has a manual layout or no room, or a value below 0, whose slice these
-    /// rules do not place. A 3-D pie draws its data labels at the center alone
-    /// ([`PiePicture::label_center`]).
+    /// `None` when it has no room, an unsupported manual layout mode, or a value below 0, whose
+    /// slice these rules do not place. Automatic layouts shrink the pie when `place.outside()`;
+    /// manual layouts keep the full box (`PlotPlace::Manual`) for 2-D and 3-D pies alike.
     pub(super) fn pie(
         &mut self,
         chart: &Columns,
@@ -58,7 +59,7 @@ impl Layout<'_> {
         explosion: &PieExplosion,
         frame: Edges<Length>,
     ) -> Option<(Vec<Item>, DrawnParts)> {
-        let (plot, legend_plot) = self.pie_plot(chart, frame, view.is_some())?;
+        let (plot, legend_plot) = self.pie_plot(chart, frame)?;
         let series = chart.series.first()?;
         let angles = slice_angles(&series.values, first_angle)?;
         let colors = self.slice_colors(fills)?;
@@ -70,8 +71,8 @@ impl Layout<'_> {
             !strokes.contains(&SliceStroke::LeftOut)
         };
         let mut items = Vec::with_capacity(angles.len() * 2 + strokes.len() + 2);
+        let shrinks = place.outside() && chart.plot_place == PlotPlace::Automatic;
         let labels = if let Some(view) = view {
-            let shrinks = place.outside() && chart.plot_place == PlotPlace::Automatic;
             let picture = PiePicture::of(
                 picture_plot(plot, shrinks)?,
                 view,
@@ -84,13 +85,11 @@ impl Layout<'_> {
                 chart,
                 series,
                 (PieSlices::of(&angles, &explosion.slices, fills), frame),
-                |bisector, pull, size, pos| {
-                    let eff = pie_place_of(pos).unwrap_or(place);
-                    picture.label_box_center(eff, bisector, pull, size)
-                },
+                PieLabelPlace::BestFit,
+                |bisector, pull, size, eff| picture.label_box_center(eff, bisector, pull, size),
             )
         } else {
-            let (center, base_radius) = circle_of(plot, place.outside())?;
+            let (center, base_radius) = circle_of(plot, shrinks)?;
             let radius = exploded_radius(base_radius, explosion.series)?;
             items.extend(pie_slices(
                 (center, radius),
@@ -102,8 +101,8 @@ impl Layout<'_> {
                 chart,
                 series,
                 (PieSlices::of(&angles, &explosion.slices, fills), frame),
-                |bisector, pull, size, pos| {
-                    let eff = pie_place_of(pos).unwrap_or(place);
+                PieLabelPlace::BestFit,
+                |bisector, pull, size, eff| {
                     let apex = slice_center(center, radius, bisector, pull)?;
                     box_center(eff, (apex, radius), bisector, size)
                 },
@@ -145,7 +144,7 @@ impl Layout<'_> {
         (first_angle, hole_size): (i64, u32),
         frame: Edges<Length>,
     ) -> Option<(Vec<Item>, DrawnParts)> {
-        let (plot, legend_plot) = self.pie_plot(chart, frame, true)?;
+        let (plot, legend_plot) = self.pie_plot(chart, frame)?;
         let shrinks = chart.plot_place == PlotPlace::Automatic
             && chart
                 .series
@@ -173,6 +172,7 @@ impl Layout<'_> {
                 chart,
                 series,
                 (PieSlices::of(&angles, &zeros, fills), frame),
+                PieLabelPlace::Center,
                 |bisector, _, _, _| Some(circle_arc(center, r_mid, [bisector, 0])?.0),
             );
             if let Some(drawn) = drawn {
@@ -228,23 +228,28 @@ impl Layout<'_> {
     /// The data labels `labels` of a pie's `values` on their slices `slices`: none when
     /// they are hidden; else each label's text, at the labels' size and font in a text box with
     /// their insets and the face's single line, after the legend key in its slice's fill where
-    /// the label shows it ([`Layout::shaped_label`]), stands with the box's center where `box_center` puts
-    /// it for its slice's bisector, pull-out, and the box's size, and its baseline the single
-    /// line's ascent below the box's top inset. `None` when the labels show more than the
-    /// values, a label is not drawn, or a value of 0 has a label, whose place these rules do
-    /// not know.
+    /// the label shows it ([`Layout::shaped_label`]), stands with the box's center where
+    /// `box_center` puts it for its slice's bisector, pull-out, box size, and effective radial
+    /// place, and its baseline the single line's ascent below the box's top inset. A point whose
+    /// effective place is [`PieLabelPlace::BestFit`] and that carries a manual layout
+    /// (`PointLabelLayout::Offset` or `PointLabelLayout::Edge`) anchors at
+    /// [`PieLabelPlace::OuterEnd`] before applying the manual layout and clamping the text box
+    /// inside `frame`; an unmoved `BestFit` point returns `None`. Zero-swing slices (`0`) place
+    /// their label at `start` when shown and are skipped cleanly when deleted.
     fn pie_labels(
         &mut self,
         chart: &Columns,
         series: &Series,
         (slices, frame): (PieSlices<'_>, Edges<Length>),
-        box_center: impl Fn(i64, u32, (Length, Length), DataLabelPosition) -> Option<Point>,
+        default_place: PieLabelPlace,
+        box_center: impl Fn(i64, u32, (Length, Length), PieLabelPlace) -> Option<Point>,
     ) -> Option<Vec<Item>> {
         let series_labels = match &series.labels {
             SeriesLabels::Hidden => return Some(Vec::new()),
             SeriesLabels::Values(labels) => labels,
             SeriesLabels::Other => return None,
         };
+        let series_place = pie_place_of(series_labels.position).unwrap_or(default_place);
         let integer_percents = slice_percents(&series.values, None);
         let series_fmt_percents = match &series_labels.parts.percent {
             PercentMode::Format(fmt) => slice_percents(&series.values, Some(fmt)),
@@ -261,9 +266,6 @@ impl Layout<'_> {
             let Some(value) = *value else {
                 continue;
             };
-            if swing == 0 {
-                return None;
-            }
             let Some((labels, rich_lines, layout)) = resolve_point_label(series_labels, idx) else {
                 continue;
             };
@@ -293,16 +295,47 @@ impl Layout<'_> {
             let room = insets.left + label.width() + insets.right;
             let height =
                 insets.top + lines.single_line.checked_mul(label.line_count)? + insets.bottom;
-            let middle = box_center(start + swing / 2, pull, (room, height), labels.position)?;
+            let eff = pie_place_of(labels.position).unwrap_or(series_place);
+            let moved_best_fit =
+                eff == PieLabelPlace::BestFit && layout != PointLabelLayout::Automatic;
+            let anchor = if moved_best_fit {
+                PieLabelPlace::OuterEnd
+            } else {
+                eff
+            };
+            let middle = box_center(start + swing / 2, pull, (room, height), anchor)?;
             let auto_place = (
                 middle.x - room.div_toward_zero(2) + insets.left,
                 middle.y - height.div_toward_zero(2) + insets.top + lines.single_top,
             );
-            let place = apply_point_layout(auto_place, layout, frame, (insets, lines))?;
+            let placed = apply_point_layout(auto_place, layout, frame, (insets, lines))?;
+            let place = if moved_best_fit {
+                clamp_label_to_frame(placed, (room, height), frame, (insets, lines))
+            } else {
+                placed
+            };
             label.push(&mut items, place, &self.shaper.theme().shapes)?;
         }
         Some(items)
     }
+}
+
+/// Clamps a moved pie label's `(text_x, first_baseline)` anchor so that its text box of
+/// `(room, height)` stays inside `frame`.
+fn clamp_label_to_frame(
+    (text_x, first_baseline): (Length, Length),
+    (room, height): (Length, Length),
+    frame: Edges<Length>,
+    (insets, lines): (Edges<Length>, LabelLines),
+) -> (Length, Length) {
+    let box_left = text_x - insets.left;
+    let box_top = first_baseline - insets.top - lines.single_top;
+    let max_left = (frame.right - room).max(frame.left);
+    let max_top = (frame.bottom - height).max(frame.top);
+    (
+        box_left.clamp(frame.left, max_left) + insets.left,
+        box_top.clamp(frame.top, max_top) + insets.top + lines.single_top,
+    )
 }
 
 /// The slices of a pie whose data labels [`Layout::pie_labels`] draws.
@@ -334,6 +367,7 @@ const fn pie_place_of(position: DataLabelPosition) -> Option<PieLabelPlace> {
         DataLabelPosition::Center => Some(PieLabelPlace::Center),
         DataLabelPosition::InsideEnd => Some(PieLabelPlace::InnerEnd),
         DataLabelPosition::OutsideEnd => Some(PieLabelPlace::OuterEnd),
+        DataLabelPosition::BestFit => Some(PieLabelPlace::BestFit),
         _ => None,
     }
 }
@@ -370,7 +404,7 @@ fn slice_percent_at(
 /// `None` (default or `"0%"`), uses exact integer percentages with largest-remainder (Hamilton)
 /// rounding so non-blank slices sum to 100%. When `percent_format` is `Some(fmt)` (such as
 /// `"0.0%"`), formats each slice's exact share independently through `fmt`.
-fn slice_percents(
+pub(super) fn slice_percents(
     values: &[Option<Decimal>],
     percent_format: Option<&LabelFormat>,
 ) -> Option<Vec<Option<String>>> {
@@ -381,39 +415,75 @@ fn slice_percents(
     }
 }
 
-/// Scales non-blank non-negative slice values to a common integer exponent and returns their sum.
+/// Maximum decimal span below the largest non-zero slice's leading digit kept when scaling pie
+/// values to a common `i128` denominator: derived from `i128::MAX` less the decimal digits of
+/// `SHARE_SCALE` and `FULL_TURN` (`38 - 9 - 7 = 22` significant digits, exceeding IEEE-754 `f64`
+/// precision while leaving headroom for multiplying by `FULL_TURN * 2` and `SHARE_SCALE`).
+const PIE_SCALE_PRECISION: i32 = i128::MAX.ilog10().cast_signed()
+    - SHARE_SCALE.ilog10().cast_signed()
+    - FULL_TURN.ilog10().cast_signed();
+
+/// Scales non-blank slice values to a common integer exponent while preserving their signs, and
+/// returns the signed scaled values alongside the sum of their absolute magnitudes (`total > 0`).
 fn scaled_slice_totals(values: &[Option<Decimal>]) -> Option<(Vec<Option<i128>>, i128)> {
-    let low = values.iter().flatten().map(|value| value.exponent).min()?;
+    let min_exp = values.iter().flatten().map(|value| value.exponent).min()?;
+    let max_top = values
+        .iter()
+        .flatten()
+        .filter(|value| value.digits != 0)
+        .map(|value| {
+            let digits = i32::try_from(value.digits.unsigned_abs().ilog10()).unwrap_or(0);
+            value.exponent.saturating_add(digits)
+        })
+        .max()?;
+    let low = min_exp.max(max_top.saturating_sub(PIE_SCALE_PRECISION));
     let scaled: Vec<Option<i128>> = values
         .iter()
         .map(|value| match value {
             None => Some(None),
-            Some(value) => i128::from(value.digits)
-                .checked_mul(ten_power(value.exponent, low)?)
-                .filter(|digits| *digits >= 0)
-                .map(Some),
+            Some(value) => Some(Some(scale_decimal_to(*value, low)?)),
         })
         .collect::<Option<Vec<_>>>()?;
     let total = scaled
         .iter()
         .flatten()
-        .try_fold(0_i128, |sum, &value| sum.checked_add(value))?;
+        .try_fold(0_i128, |sum, &value| sum.checked_add(value.checked_abs()?))?;
     (total > 0).then_some((scaled, total))
 }
 
-/// Formats each non-blank slice's exact fractional share independently using `fmt`.
+/// Scales `value` to `10^low` units, preserving its sign and truncating digits below `10^low`.
+fn scale_decimal_to(value: Decimal, low: i32) -> Option<i128> {
+    if value.digits == 0 {
+        return Some(0);
+    }
+    if value.exponent >= low {
+        return i128::from(value.digits).checked_mul(ten_power(value.exponent, low)?);
+    }
+    let Some(divisor) = ten_power(low, value.exponent) else {
+        return Some(0);
+    };
+    Some(i128::from(value.digits) / divisor)
+}
+
+/// Formats each non-blank slice's exact signed fractional share independently using `fmt`.
 fn slice_formatted_percents(
     scaled: &[Option<i128>],
     total: i128,
     fmt: &LabelFormat,
 ) -> Option<Vec<Option<String>>> {
+    let half = total / 2;
     scaled
         .iter()
         .map(|&entry| {
             let Some(value) = entry else {
                 return Some(None);
             };
-            let rounded = (value.checked_mul(SHARE_SCALE)? + total / 2) / total;
+            let numerator = value.checked_mul(SHARE_SCALE)?;
+            let rounded = if numerator >= 0 {
+                (numerator.checked_add(half)?) / total
+            } else {
+                (numerator.checked_sub(half)?) / total
+            };
             let share = Decimal {
                 digits: i64::try_from(rounded).ok()?,
                 exponent: SHARE_EXPONENT,
@@ -423,11 +493,11 @@ fn slice_formatted_percents(
         .collect()
 }
 
-/// Formats each non-blank slice's share as an integer percentage (`"{n}%"`) using
-/// largest-remainder (Hamilton) rounding so the slices sum to 100%.
+/// Formats each non-blank slice's share as a signed integer percentage (`"{n}%"` or `"-{n}%"`)
+/// using largest-remainder (Hamilton) rounding on absolute shares so magnitudes sum to 100%.
 fn slice_hamilton_percents(scaled: &[Option<i128>], total: i128) -> Option<Vec<Option<String>>> {
     let percent_i128 = i128::from(PERCENT);
-    let mut floors: Vec<Option<i128>> = Vec::with_capacity(scaled.len());
+    let mut floors: Vec<Option<(bool, i128)>> = Vec::with_capacity(scaled.len());
     let mut remainders: Vec<(usize, i128)> = Vec::new();
     let mut sum_floors = 0_i128;
     for (idx, &entry) in scaled.iter().enumerate() {
@@ -435,23 +505,31 @@ fn slice_hamilton_percents(scaled: &[Option<i128>], total: i128) -> Option<Vec<O
             floors.push(None);
             continue;
         };
-        let numerator = value.checked_mul(percent_i128)?;
+        let numerator = value.checked_abs()?.checked_mul(percent_i128)?;
         let floor = numerator / total;
         sum_floors = sum_floors.checked_add(floor)?;
-        floors.push(Some(floor));
+        floors.push(Some((value < 0, floor)));
         remainders.push((idx, numerator % total));
     }
     let shortfall = usize::try_from(percent_i128.checked_sub(sum_floors)?).ok()?;
     remainders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     for &(idx, _) in remainders.iter().take(shortfall) {
-        if let Some(slot) = floors.get_mut(idx).and_then(Option::as_mut) {
-            *slot += 1;
+        if let Some((_, pct)) = floors.get_mut(idx).and_then(Option::as_mut) {
+            *pct += 1;
         }
     }
     Some(
         floors
             .into_iter()
-            .map(|slot| slot.map(|pct| format!("{pct}%")))
+            .map(|slot| {
+                slot.map(|(neg, pct)| {
+                    if neg && pct > 0 {
+                        format!("-{pct}%")
+                    } else {
+                        format!("{pct}%")
+                    }
+                })
+            })
             .collect(),
     )
 }
@@ -948,20 +1026,18 @@ pub(super) fn inside_labels_radius(largest: Length) -> Option<Length> {
 
 impl Layout<'_> {
     /// The plot area of a pie or doughnut in `frame`, and the plot area of its automatic layout
-    /// ([`Self::automatic_pie_plot`]), beside which its legend stands. When `manual_layout` is
-    /// true (3-D pies and doughnuts), a manual layout uses the layout's box, inner or outer alike;
-    /// otherwise a manual layout returns `None`.
+    /// ([`Self::automatic_pie_plot`]), beside which its legend stands. A manual edge-mode layout
+    /// uses the layout's box, inner or outer alike, for 2-D pies, 3-D pies, and doughnuts.
     pub(super) fn pie_plot(
         &mut self,
         chart: &Columns,
         frame: Edges<Length>,
-        manual_layout: bool,
     ) -> Option<(Edges<Length>, Edges<Length>)> {
         let automatic = self.automatic_pie_plot(chart, frame)?;
         let plot = match chart.plot_place {
             PlotPlace::Automatic => automatic,
-            PlotPlace::Manual(layout) if manual_layout => layout_edges(frame, layout.edges)?,
-            PlotPlace::Manual(_) | PlotPlace::Other => return None,
+            PlotPlace::Manual(layout) => layout_edges(frame, layout.edges)?,
+            PlotPlace::Other => return None,
         };
         Some((plot, automatic))
     }
@@ -976,7 +1052,7 @@ impl Layout<'_> {
         chart: &Columns,
         frame: Edges<Length>,
     ) -> Option<Edges<Length>> {
-        let top = match &chart.title {
+        let top = match chart.title.as_ref().filter(|title| !title.overlay) {
             Some(title) => self.pie_title_room(title, frame)?,
             None => CHART_LINES_UNTITLED_TOP,
         };
@@ -989,6 +1065,9 @@ impl Layout<'_> {
         let Some(place) = chart.legend else {
             return Some(plot);
         };
+        if chart.legend_overlay {
+            return Some(plot);
+        }
         let lines = self.legend_lines(chart)?;
         match place {
             LegendPlace::Bottom => {
@@ -997,6 +1076,12 @@ impl Layout<'_> {
             LegendPlace::Top => plot.top += self.horizontal_legend_room(chart, lines, frame)?,
             LegendPlace::Left => plot.left += self.side_legend(chart, lines)?,
             LegendPlace::Right => plot.right -= self.side_legend(chart, lines)?,
+            LegendPlace::TopRight => {
+                let (top_room, bottom_pad) = self.top_right_legend_room(chart, lines)?;
+                plot.right -= self.side_legend(chart, lines)?;
+                plot.top += top_room;
+                plot.bottom -= bottom_pad;
+            }
         }
         Some(plot)
     }
@@ -1004,47 +1089,36 @@ impl Layout<'_> {
     /// The room of the title `title` above a pie's plot area: its lines in its own face at its
     /// size and [`CHART_TITLE_TOP`].
     fn pie_title_room(&mut self, title: &Title, frame: Edges<Length>) -> Option<Length> {
-        let props = RunProps {
-            font_ascii: Some(title.font.clone()),
-            font_hansi: Some(title.font.clone()),
-            size: Some(title.size),
-            ..RunProps::default()
-        };
-        let line = self.line_of(&props)?;
-        Some(line.checked_mul(self.title_line_count(title, frame)?)? + CHART_TITLE_TOP)
+        let font = title.font.clone();
+        let height = self.title_block_height(title, frame, |layout, sz| {
+            let props = RunProps {
+                font_ascii: Some(font.clone()),
+                font_hansi: Some(font.clone()),
+                exact_size: Some(sz),
+                ..RunProps::default()
+            };
+            layout.line_of(&props)
+        })?;
+        Some(height + CHART_TITLE_TOP)
     }
 }
 
 /// The start and the swing of each point's slice, in 60,000ths of a degree clockwise from the
 /// right: the first starts `first_angle` degrees clockwise from the top, each starts where the
 /// one before ends, a blank point (`None`) has no swing, and the ends lie at the running sums'
-/// shares of a turn, rounded. `None` when a value is below 0, the values sum to 0, or a sum
-/// leaves an `i128`.
+/// shares of a turn, rounded, using each value's absolute magnitude (`|v| / sum(|v|)`). `None`
+/// when all values are zero or a sum leaves an `i128`.
 pub(super) fn slice_angles(
     values: &[Option<Decimal>],
     first_angle: i64,
 ) -> Option<Vec<(i64, i64)>> {
-    let low = values.iter().flatten().map(|value| value.exponent).min()?;
-    let scaled = values
-        .iter()
-        .map(|value| match value {
-            None => Some(0_i128),
-            Some(value) => i128::from(value.digits)
-                .checked_mul(ten_power(value.exponent, low)?)
-                .filter(|digits| *digits >= 0),
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let total = scaled
-        .iter()
-        .try_fold(0_i128, |sum, &value| sum.checked_add(value))?;
-    if total == 0 {
-        return None;
-    }
+    let (scaled, total) = scaled_slice_totals(values)?;
     let first = first_angle.checked_mul(DEGREE)? - QUARTER_TURN;
     let (mut sum, mut start) = (0_i128, first);
     let mut angles = Vec::with_capacity(scaled.len());
-    for value in scaled {
-        sum = sum.checked_add(value)?;
+    for entry in scaled {
+        let magnitude = entry.map_or(Some(0_i128), i128::checked_abs)?;
+        sum = sum.checked_add(magnitude)?;
         let end = first + i64::try_from(rounded_share(sum, total)?).ok()?;
         angles.push((start, end - start));
         start = end;

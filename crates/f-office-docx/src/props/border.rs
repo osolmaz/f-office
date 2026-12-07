@@ -16,7 +16,7 @@ use shades::relief_shades;
 mod shades;
 
 /// One side of a paragraph border.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Border {
     /// The width of the border: of all its lines and the gaps between them.
     pub width: Length,
@@ -36,7 +36,7 @@ pub struct Border {
 
 /// The lines of a border and the gaps between them across its width, from its top or left
 /// edge: a line, a gap, a line and so on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BorderParts {
     /// The size of each part: at most three lines and the two gaps between them.
     sizes: [Length; 5],
@@ -257,7 +257,7 @@ impl Border {
 
 /// The gaps of a compound border style: 0.75 pt for a small gap, half the line for a medium
 /// one, and the line itself for a large one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Gap {
     /// `SmallGap`.
     Small,
@@ -268,7 +268,7 @@ pub(crate) enum Gap {
 }
 
 /// The lines of a border style as F-Office draws it (ECMA-376 Part 1, 17.18.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum LineStyle {
     /// No line (`nil`, `none`).
     None,
@@ -305,7 +305,7 @@ impl LineStyle {
 
 /// Which shade of a 3-D border style comes first on the page, read left to right or top to
 /// bottom, on every side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Relief {
     /// `threeDEmboss`: the light band first, then the middle and the dark one.
     Emboss,
@@ -1021,7 +1021,7 @@ pub(crate) fn read_table_border(reader: &mut PartReader, side: NodeId) -> Option
 
 /// The dashes of the style of the border side `side`, such as `w:top`: `None` for a style
 /// without dashes.
-fn dash_of(doc: &Document, side: NodeId) -> Option<DashStyle> {
+pub(super) fn dash_of(doc: &Document, side: NodeId) -> Option<DashStyle> {
     doc.attribute(side, Some(W), "val")
         .and_then(|name| BORDER_DASH.find(name))
         .map(|(dash, _, _)| *dash)

@@ -8,7 +8,7 @@
 //! target's defaults, which the target's profile holds, and a value that a caller leaves out is
 //! not set.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::str::FromStr;
@@ -40,6 +40,10 @@ pub struct Configuration {
     /// The decimal and the group separator of the numbers of Word's machine, such as `".,"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number_separators: Option<NumberSeparators>,
+    /// Installed proofing languages whose words automatic hyphenation may break (BCP-47 tags
+    /// such as `"en"`, `"de"`, `"it"`). When unset, the target profile's default set applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proofing_languages: Option<BTreeSet<String>>,
     /// The fonts of Word's machine and of this computer.
     #[serde(default, skip_serializing_if = "is_default")]
     pub fonts: Fonts,
@@ -273,12 +277,13 @@ type Keys = Vec<String>;
 
 /// The keys of the configuration in the order of its fields: each the path of a value, or of a
 /// table of values by family name, such as `fonts.installed`.
-const KEYS: [&str; 7] = [
+const KEYS: [&str; 8] = [
     "target",
     "printer.dots_per_inch",
     "printer.page_offset",
     "zone_minutes",
     "number_separators",
+    "proofing_languages",
     "fonts.installed",
     "fonts.use",
 ];

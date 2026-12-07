@@ -376,6 +376,28 @@ impl Styles {
             // forward `w:basedOn` link whose target has not yet appeared in `styles.xml`.
             .filter(|base| !has_table_props || self.by_id.contains_key(*base))
             .map(str::to_owned);
+        let name = doc
+            .child(node, W, "name")
+            .and_then(|n| doc.attribute(n, Some(W), "val"));
+        let mut table = doc
+            .child(node, W, "tblPr")
+            .map_or_default(|t| TableProps::read(reader, t));
+        // Word's immutable built-in `Normal Table` style (`sti = 11`, non-custom table style named
+        // "Normal Table" or "Table Normal") always carries 108-twip side margins and 0 indent.
+        let is_custom = doc
+            .attribute(node, Some(W), "customStyle")
+            .is_some_and(on_off::on_only_for_1_or_true);
+        if kind == StyleKind::Table
+            && !is_custom
+            && name.is_some_and(|n| {
+                n.eq_ignore_ascii_case("normal table") || n.eq_ignore_ascii_case("table normal")
+            })
+        {
+            let side = Some(params::NORMAL_TABLE_SIDE_MARGIN);
+            table.margins.left = side;
+            table.margins.right = side;
+            table.indent.get_or_insert(Length::ZERO);
+        }
         let style = Style {
             kind,
             // `RunProps::read` reads this `w:u` again through the part's reader and keeps the
@@ -396,9 +418,7 @@ impl Styles {
             run: doc
                 .child(node, W, "rPr")
                 .map_or_default(|r| RunProps::read(reader, r)),
-            table: doc
-                .child(node, W, "tblPr")
-                .map_or_default(|t| TableProps::read(reader, t)),
+            table,
             shading: cell_shading(reader, node),
             align: cell_align(reader, node),
             cell_margins: cell_margins(reader, node),
@@ -412,9 +432,6 @@ impl Styles {
                 .collect(),
         };
         self.by_id.insert(id.to_owned(), style);
-        let name = doc
-            .child(node, W, "name")
-            .and_then(|n| doc.attribute(n, Some(W), "val"));
         if let Some(name) = name {
             self.names.insert(name.to_lowercase(), id.to_owned());
             let aliases = doc
@@ -1127,14 +1144,20 @@ enum EntryCharset {
     EastAsian(EastAsianCharset),
     /// The character set of a suffixed font name.
     Suffix(SuffixCharset),
+    /// Any other explicit `w:charset` (such as `00` ANSI or `B2` Arabic).
+    Other,
 }
 
 impl EntryCharset {
-    /// The character set of a `w:charset` value, or `None` for a set that no rule reads.
+    /// The character set of a `w:charset` value.
     fn of(value: &str) -> Option<Self> {
-        EastAsianCharset::of(value)
-            .map(Self::EastAsian)
-            .or_else(|| SuffixCharset::of(value).map(Self::Suffix))
+        let _ = numbers::hex(value)?;
+        Some(
+            EastAsianCharset::of(value)
+                .map(Self::EastAsian)
+                .or_else(|| SuffixCharset::of(value).map(Self::Suffix))
+                .unwrap_or(Self::Other),
+        )
     }
 }
 
@@ -1269,7 +1292,18 @@ impl FontTable {
     pub fn east_asian_charset(&self, name: &FamilyName) -> Option<EastAsianCharset> {
         match self.charsets.get(name) {
             Some(EntryCharset::EastAsian(set)) => Some(*set),
-            Some(EntryCharset::Suffix(_)) | None => None,
+            Some(EntryCharset::Suffix(_) | EntryCharset::Other) | None => None,
+        }
+    }
+
+    /// Whether the font table's entry for `name` explicitly declares an East Asian `w:charset`
+    /// (`Some(true)`), a non-East-Asian `w:charset` (`Some(false)`), or no `w:charset` (`None`).
+    #[must_use]
+    pub(crate) fn declares_east_asian_charset(&self, name: &FamilyName) -> Option<bool> {
+        match self.charsets.get(name) {
+            Some(EntryCharset::EastAsian(_)) => Some(true),
+            Some(EntryCharset::Suffix(_) | EntryCharset::Other) => Some(false),
+            None => None,
         }
     }
 
@@ -1278,7 +1312,7 @@ impl FontTable {
     pub fn suffix_charset(&self, name: &FamilyName) -> Option<SuffixCharset> {
         match self.charsets.get(name) {
             Some(EntryCharset::Suffix(set)) => Some(*set),
-            Some(EntryCharset::EastAsian(_)) | None => None,
+            Some(EntryCharset::EastAsian(_) | EntryCharset::Other) | None => None,
         }
     }
 
@@ -1336,8 +1370,10 @@ pub struct Settings {
     pub side_margins: SideMargins,
     /// Which separator stands above the footnotes of a page.
     pub footnote_separators: NoteSeparators,
+    /// Special footnote IDs listed under `<w:settings><w:footnotePr><w:footnote w:id="..."/>`.
+    pub(crate) listed_footnotes: ListedSpecialNotes,
     /// Special endnote IDs listed under `<w:settings><w:endnotePr><w:endnote w:id="..."/>`.
-    pub(crate) listed_endnotes: ListedEndnotes,
+    pub(crate) listed_endnotes: ListedSpecialNotes,
     /// The script of the document's East Asian language (`w:themeFontLang w:eastAsia`), for
     /// text whose run properties name none.
     pub east_asian_script: Option<EastAsianScript>,
@@ -1376,16 +1412,38 @@ pub struct Settings {
     pub(crate) small_frac: crate::props::SmallFractions,
     /// Whether `w:compat/w:spaceForUL` is set, which shifts the alignment box of exact lines
     /// under `w:textAlignment`.
-    pub(crate) space_for_ul: SpaceForUl,
+    pub(crate) space_for_ul: CompatFlag,
     /// Whether `w:compat/w:splitPgBreakAndParaMark` is set, which keeps the trailing paragraph
     /// mark on its own line at the top of the next page below `SPLIT_MARK_IGNORED_MODE`.
-    pub(crate) split_page_break_mark: SplitPageBreakMark,
+    pub(crate) split_page_break_mark: CompatFlag,
     /// Whether `w:compat/w:useAltKinsokuLineBreakRules` is set (ECMA-376 Part 1, 17.15.3.57),
     /// which disables hanging punctuation (`w:overflowPunct`).
     pub(crate) alt_kinsoku: AltKinsoku,
     /// Whether `w:compat/w:shapeLayoutLikeWW8` is set (ECMA-376 Part 4, 2.15.3.41), which
     /// emulates Word 97 floating shape wrapping in compatibility modes below 15.
     pub(crate) shape_layout_like_ww8: ShapeLayoutLikeWw8,
+    /// Whether `w:compat/w:wrapTrailSpaces` is set (ECMA-376 Part 4, 14.8.3.67), which wraps
+    /// extra trailing spaces past the line width onto the next line below compatibility mode 15.
+    pub(crate) wrap_trail_spaces: CompatFlag,
+    /// Whether `w:compat/w:alignTablesRowByRow` is set (ECMA-376 Part 4, 14.8.3.2), which aligns
+    /// each row's actual cell span independently of `w:gridBefore` and `w:gridAfter`.
+    pub(crate) align_tables_row_by_row: CompatFlag,
+}
+
+/// Whether a binary compatibility flag under `w:compat` is set in `word/settings.xml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CompatFlag {
+    /// Option absent or off.
+    #[default]
+    Off,
+    /// Option set.
+    On,
+}
+
+impl CompatFlag {
+    const fn of(set: bool) -> Self {
+        if set { Self::On } else { Self::Off }
+    }
 }
 
 /// Whether `w:compat/w:shapeLayoutLikeWW8` is set in `word/settings.xml`.
@@ -1432,39 +1490,12 @@ impl AltKinsoku {
     }
 }
 
-/// Whether `w:compat/w:splitPgBreakAndParaMark` is set in `word/settings.xml`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SplitPageBreakMark {
-    /// Option absent or off.
-    #[default]
-    Off,
-    /// Option set.
-    On,
-}
-
 impl Settings {
     /// Whether a paragraph ending with a page break keeps an empty trailing line for its mark
     /// at the top of the next page (`w:splitPgBreakAndParaMark` below `SPLIT_MARK_IGNORED_MODE`).
     #[must_use]
     pub(crate) fn keeps_split_page_break_mark(&self) -> bool {
-        self.split_page_break_mark == SplitPageBreakMark::On
-            && self.mode_rules.splits_page_break_mark()
-    }
-}
-
-/// Whether `w:compat/w:spaceForUL` is set in `word/settings.xml`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SpaceForUl {
-    /// Option absent or off.
-    #[default]
-    Off,
-    /// Option set.
-    On,
-}
-
-impl SpaceForUl {
-    const fn of(set: bool) -> Self {
-        if set { Self::On } else { Self::Off }
+        self.split_page_break_mark == CompatFlag::On && self.mode_rules.splits_page_break_mark()
     }
 }
 
@@ -1491,22 +1522,22 @@ pub enum Capitals {
     Kept,
 }
 
-/// Special endnote IDs listed under `<w:settings><w:endnotePr><w:endnote w:id="..."/>`.
+/// Special footnote or endnote IDs listed under `<w:settings>` (`<w:footnotePr>` or `<w:endnotePr>`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ListedEndnotes {
+pub(crate) struct ListedSpecialNotes {
     ids: [Option<crate::body::NoteId>; 4],
 }
 
-impl ListedEndnotes {
-    fn read(reader: &mut PartReader, root: NodeId) -> Self {
+impl ListedSpecialNotes {
+    fn read(reader: &mut PartReader, root: NodeId, pr_name: &str, item_name: &str) -> Self {
         let doc = reader.doc;
         let mut ids = [None; 4];
-        let Some(pr) = doc.child(root, W, "endnotePr") else {
+        let Some(pr) = doc.child(root, W, pr_name) else {
             return Self { ids };
         };
         for (slot, id) in ids.iter_mut().zip(
             doc.child_elements(pr)
-                .filter(|node| doc.is(*node, W, "endnote"))
+                .filter(|node| doc.is(*node, W, item_name))
                 .filter_map(|node| crate::body::NoteId::read(reader, node)),
         ) {
             *slot = Some(id);
@@ -1759,7 +1790,8 @@ impl Default for Settings {
             gutter_at_top: false,
             side_margins: SideMargins::Section,
             footnote_separators: NoteSeparators::Own,
-            listed_endnotes: ListedEndnotes::default(),
+            listed_footnotes: ListedSpecialNotes::default(),
+            listed_endnotes: ListedSpecialNotes::default(),
             east_asian_script: None,
             bidi_theme_script: None,
             open_type_figures: OpenTypeFigures::Off,
@@ -1776,10 +1808,12 @@ impl Default for Settings {
             hyphenation: None,
             page_color: None,
             small_frac: crate::props::SmallFractions::Off,
-            space_for_ul: SpaceForUl::Off,
-            split_page_break_mark: SplitPageBreakMark::Off,
+            space_for_ul: CompatFlag::Off,
+            split_page_break_mark: CompatFlag::Off,
             alt_kinsoku: AltKinsoku::Standard,
             shape_layout_like_ww8: ShapeLayoutLikeWw8::Off,
+            wrap_trail_spaces: CompatFlag::Off,
+            align_tables_row_by_row: CompatFlag::Off,
         }
     }
 }
@@ -1903,7 +1937,8 @@ impl Settings {
             gutter_at_top: on_off::child_off_only_for_0_or_false(doc, root, "gutterAtTop"),
             side_margins: SideMargins::read(doc, root),
             footnote_separators: NoteSeparators::read(doc, root),
-            listed_endnotes: ListedEndnotes::read(reader, root),
+            listed_footnotes: ListedSpecialNotes::read(reader, root, "footnotePr", "footnote"),
+            listed_endnotes: ListedSpecialNotes::read(reader, root, "endnotePr", "endnote"),
             template_styles: TemplateStyles::read(doc, root),
             east_asian_script: theme_lang("eastAsia").and_then(EastAsianScript::of),
             bidi_theme_script: theme_lang("bidi").and_then(ThemeBidiScript::of),
@@ -1942,14 +1977,12 @@ impl Settings {
             hyphenation,
             page_color: None,
             small_frac: small_fractions(doc, root),
-            space_for_ul: SpaceForUl::of(compat_on("spaceForUL")),
-            split_page_break_mark: if compat_on("splitPgBreakAndParaMark") {
-                SplitPageBreakMark::On
-            } else {
-                SplitPageBreakMark::Off
-            },
+            space_for_ul: CompatFlag::of(compat_on("spaceForUL")),
+            split_page_break_mark: CompatFlag::of(compat_on("splitPgBreakAndParaMark")),
             alt_kinsoku: AltKinsoku::of(compat_on("useAltKinsokuLineBreakRules")),
             shape_layout_like_ww8: ShapeLayoutLikeWw8::read(doc, compat),
+            wrap_trail_spaces: CompatFlag::of(compat_on("wrapTrailSpaces")),
+            align_tables_row_by_row: CompatFlag::of(compat_on("alignTablesRowByRow")),
         }
     }
 }
@@ -2362,6 +2395,33 @@ mod tests {
     }
 
     #[test]
+    fn builtin_normal_table_enforces_108_twip_side_margins_and_zero_indent() {
+        let xml = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:style w:type="table" w:default="1" w:styleId="BareBuiltIn"><w:name w:val="Normal Table"/></w:style>
+          <w:style w:type="table" w:styleId="OverriddenBuiltIn"><w:name w:val="Table Normal"/><w:tblPr><w:tblCellMar><w:left w:w="200" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>
+          <w:style w:type="table" w:customStyle="1" w:styleId="CustomSameName"><w:name w:val="Table Normal"/><w:tblPr><w:tblCellMar><w:left w:w="200" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>
+          <w:style w:type="table" w:customStyle="1" w:styleId="CustomBare"><w:name w:val="Normal Table"/></w:style>
+          <w:style w:type="table" w:styleId="TableNormal"><w:name w:val="Completely Other"/></w:style>
+        </w:styles>"#;
+        let doc = parse(xml);
+        let styles = Styles::read(&mut PartReader::new(&doc), doc.root().unwrap());
+        let side = Length::from_twips(108);
+        let check = |id, expected| {
+            let tbl = styles.table(id).table;
+            assert_eq!((tbl.margins.left, tbl.margins.right, tbl.indent), expected);
+        };
+        check(None, (side, side, Some(Length::ZERO)));
+        check(Some("BareBuiltIn"), (side, side, Some(Length::ZERO)));
+        check(Some("OverriddenBuiltIn"), (side, side, Some(Length::ZERO)));
+        check(
+            Some("CustomSameName"),
+            (Length::from_twips(200), None, None),
+        );
+        check(Some("CustomBare"), (None, None, None));
+        check(Some("TableNormal"), (None, None, None));
+    }
+
+    #[test]
     fn merges_the_regions_of_a_table_style_chain() {
         let doc = parse(TABLE_STYLES);
         let styles = Styles::read(&mut PartReader::new(&doc), doc.root().unwrap());
@@ -2592,6 +2652,38 @@ mod tests {
         let other = FamilyName::new("Other");
         assert_eq!(table.alternate(&other), None);
         assert_eq!(table.east_asian_charset(&other), None);
+    }
+
+    #[test]
+    fn declares_east_asian_charset_distinguishes_east_asian_other_and_absent() {
+        let doc = parse(&format!(
+            concat!(
+                r#"<w:fonts xmlns:w="{W}">"#,
+                r#"<w:font w:name="Yu Mincho"><w:charset w:val="80"/></w:font>"#,
+                r#"<w:font w:name="SimSun"><w:charset w:val="00"/></w:font>"#,
+                r#"<w:font w:name="Cyrillic"><w:charset w:val="CC"/></w:font>"#,
+                r#"<w:font w:name="Plain"/>"#,
+                r#"</w:fonts>"#,
+            ),
+            W = W,
+        ));
+        let table = super::FontTable::read(&doc, doc.root().unwrap());
+        assert_eq!(
+            table.declares_east_asian_charset(&FamilyName::new("Yu Mincho")),
+            Some(true)
+        );
+        assert_eq!(
+            table.declares_east_asian_charset(&FamilyName::new("SimSun")),
+            Some(false)
+        );
+        assert_eq!(
+            table.declares_east_asian_charset(&FamilyName::new("Cyrillic")),
+            Some(false)
+        );
+        assert_eq!(
+            table.declares_east_asian_charset(&FamilyName::new("Plain")),
+            None
+        );
     }
 
     #[test]
@@ -3089,5 +3181,37 @@ mod tests {
             read("<w:shapeLayoutLikeWW8/>"),
             super::ShapeLayoutLikeWw8::On
         );
+    }
+
+    #[test]
+    fn reads_wrap_trail_spaces_compat_flag() {
+        let read = |compat: &str| {
+            let doc = parse(&format!(
+                r#"<w:settings xmlns:w="{W}"><w:compat>{compat}</w:compat></w:settings>"#
+            ));
+            Settings::read(&mut PartReader::new(&doc), doc.root().unwrap()).wrap_trail_spaces
+        };
+        assert_eq!(read(""), super::CompatFlag::Off);
+        assert_eq!(
+            read(r#"<w:wrapTrailSpaces w:val="0"/>"#),
+            super::CompatFlag::Off
+        );
+        assert_eq!(read("<w:wrapTrailSpaces/>"), super::CompatFlag::On);
+    }
+
+    #[test]
+    fn reads_align_tables_row_by_row_compat_flag() {
+        let read = |compat: &str| {
+            let doc = parse(&format!(
+                r#"<w:settings xmlns:w="{W}"><w:compat>{compat}</w:compat></w:settings>"#
+            ));
+            Settings::read(&mut PartReader::new(&doc), doc.root().unwrap()).align_tables_row_by_row
+        };
+        assert_eq!(read(""), super::CompatFlag::Off);
+        assert_eq!(
+            read(r#"<w:alignTablesRowByRow w:val="0"/>"#),
+            super::CompatFlag::Off
+        );
+        assert_eq!(read("<w:alignTablesRowByRow/>"), super::CompatFlag::On);
     }
 }

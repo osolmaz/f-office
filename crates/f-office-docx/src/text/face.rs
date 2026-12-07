@@ -1,5 +1,7 @@
 //! Faces at their sizes, and the glyphs measured with them.
 
+use std::num::NonZeroU16;
+
 use f_office_fonts::FontId;
 use f_office_paint::{Opacity, Outline, Rgb};
 use f_office_units::Length;
@@ -29,6 +31,9 @@ pub struct Face {
     pub lines: RunLines,
     /// The fill behind the run's text: its highlight, or else its shading.
     pub background: Option<Rgb>,
+    /// Whether [`Self::background`] came from `w:highlight` or `w:rPr/w:shd`: shading insets
+    /// vertically inside an inline character border, while highlight keeps the full line band.
+    pub(crate) background_source: BackgroundSource,
     /// How far the baseline of a superscript, or of raised text, moves up (positive) or down
     /// (negative).
     pub rise: Length,
@@ -71,10 +76,26 @@ pub struct Face {
     pub(crate) border: RunBorder,
     /// Vertical room added above and below a non-blank run by its character border (`w:rPr/w:bdr`).
     pub(crate) border_room: Length,
+    /// Interned character border specification in [`super::Shaper::run_border`], when set to a
+    /// visible border or `w:val="none"` with positive `w:space`.
+    pub(crate) border_spec: Option<RunBorderIndex>,
     /// Which unit balanced spaces and East Asian auto-space use for this face.
     pub(crate) balance_width: BalanceWidth,
+    /// The symbol font of a `w:sym` run inside an equation (`props.math == Some(true)`), which
+    /// draws in its symbol font without triggering italic correction on a preceding slanted glyph.
+    pub(crate) math_symbol: Option<super::SymbolFont>,
     /// How the face stands in for the one that the run asks for.
     pub standing: Standing,
+}
+
+/// Source of [`Face::background`]: run shading (`w:rPr/w:shd`) or run highlight (`w:highlight`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum BackgroundSource {
+    /// Run shading (`w:rPr/w:shd`), or no background.
+    #[default]
+    Shading,
+    /// Run highlight (`w:highlight`).
+    Highlight,
 }
 
 /// Which width unit balanced spaces and East Asian auto-space use for a [`Face`].
@@ -86,6 +107,23 @@ pub(crate) enum BalanceWidth {
     /// Half-em (and quarter-em auto-space) East Asian unit (the face itself is East Asian or the
     /// run's resolved East Asian font is an East Asian face).
     HalfEm,
+}
+
+/// Index of an interned inline character border (`w:rPr/w:bdr`) in [`super::Shaper`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RunBorderIndex(NonZeroU16);
+
+impl RunBorderIndex {
+    /// Creates an index for slot `slot` (0-based), returning `None` if it exceeds `u16::MAX - 1`.
+    pub(crate) fn from_slot(slot: usize) -> Option<Self> {
+        let one_based = u16::try_from(slot.checked_add(1)?).ok()?;
+        NonZeroU16::new(one_based).map(Self)
+    }
+
+    /// The 0-based slot in [`super::Shaper`].
+    pub(crate) const fn slot(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
 }
 
 /// Whether a run carries an active character border (`w:rPr/w:bdr` with a visible line style or
@@ -205,9 +243,21 @@ pub struct DrawnReflection {
     pub outline_width: Length,
 }
 
+/// Whether a run is math text inside an equation (`m:oMath`, excluding `m:nor` normal text).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MathRole {
+    /// Outside an equation, or normal text (`m:nor`) inside one.
+    #[default]
+    Plain,
+    /// A math run inside an equation.
+    Equation,
+}
+
 /// Where a run lies in an equation, as far as its line and its drawing need.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MathFace {
+    /// Whether the run is math text inside an equation (`m:oMath`, excluding `m:nor` normal text).
+    pub role: MathRole,
     /// Whether the run lies in a part of a stacked fraction, or in a limit over or under an
     /// n-ary operator. Such a run takes its line at its own size, and the room that it needs
     /// above the line's text comes on top of the line, unscaled by multiple spacing.
@@ -223,6 +273,23 @@ pub struct MathFace {
     /// Whether the run is the text of a phantom that is not shown, which takes its room in the
     /// line and draws nothing.
     pub phantom: bool,
+}
+
+impl MathFace {
+    /// Whether the run is math text inside an equation (`m:oMath`, excluding `m:nor`).
+    pub fn is_equation(self) -> bool {
+        self.role == MathRole::Equation
+    }
+
+    /// Whether the run belongs to a vertically positioned equation structure (fraction, script,
+    /// large operator, ink-sized math element, or phantom) rather than a flat baseline math run.
+    pub fn has_structure(self) -> bool {
+        self.in_fraction
+            || self.large
+            || self.script_level.is_some()
+            || self.room != MathRoom::Lines
+            || self.phantom
+    }
 }
 
 /// How a line gives a run of an equation its room.
@@ -274,6 +341,8 @@ pub struct Standing {
 pub struct RunLines {
     /// The kind of line under the text, in the form that the target draws.
     pub under: Underline,
+    /// Explicit underline color (`w:u w:color` / `w:themeColor`), or `None` to use [`Face::color`].
+    pub under_color: Option<Rgb>,
     /// The line through the text, in the form that the target draws.
     pub through: Strike,
     /// A bar in the margin beside each of the run's lines, which marks a tracked change.
@@ -281,6 +350,15 @@ pub struct RunLines {
 }
 
 impl Face {
+    /// The color in which this face's underline paints: its explicit underline color when set,
+    /// else its text color.
+    #[must_use]
+    pub const fn underline_color(&self) -> Rgb {
+        match self.lines.under_color {
+            Some(color) => color,
+            None => self.color,
+        }
+    }
     /// Scales a value in font units to the nominal size.
     #[must_use]
     pub fn scale(&self, font_units: i64) -> Length {
@@ -340,6 +418,20 @@ impl Face {
     #[must_use]
     pub(crate) fn win_descent(&self) -> Length {
         self.scale(i64::from(self.metrics.descent))
+    }
+
+    /// The top of the face's win line at its unscaled line size (`face.line_size`), which equals
+    /// [`Self::win_top`] for non-script runs and preserves the base run size for super/subscripts.
+    #[must_use]
+    pub(crate) fn line_win_top(&self) -> Length {
+        self.scale_to(i64::from(self.metrics.script_top), self.line_size)
+    }
+
+    /// The descent of the face's win line at its unscaled line size (`face.line_size`), without
+    /// the East Asian single-line room.
+    #[must_use]
+    pub(crate) fn line_win_descent(&self) -> Length {
+        self.scale_to(i64::from(self.metrics.descent), self.line_size)
     }
 
     /// The face's ascent and descent at the line size, as [`Self::ascent`] and
@@ -513,6 +605,7 @@ impl Glyph {
             kerning: Length::ZERO,
             auto_space: Length::ZERO,
             trailing_auto_space: Length::ZERO,
+            grid_pitch: Length::ZERO,
             counted: Length::ZERO,
             written: None,
             part: false,
@@ -527,6 +620,9 @@ impl Glyph {
             punctuation_half: PunctuationHalf::Open,
             east_asian_language: None,
             unit_mirror: None,
+            trailing_italic: TrailingItalic::Pending,
+            run_border: None,
+            fit_text: None,
         }
     }
 }
@@ -578,10 +674,11 @@ pub enum SpaceKind {
     /// or hang it at line end, and a justified line stretches it when expanding (`spread > 0`),
     /// but never shrinks it during line breaking or on overfull lines.
     BalancedStretch,
-    /// A native half-em East Asian space before mode 15 under `w:useFELayout` without
-    /// `w:balanceSingleByteDoubleByteWidth`: a line may break at it and strip or hang it at line
-    /// end, and an overfull justified line or line break may shrink it, but positive justified
-    /// expansion (`spread > 0`) spreads it with full-width gaps rather than Phase-1 spaces.
+    /// A space that shrinks on overfull justified lines and during line breaking, but on positive
+    /// justified expansion (`spread > 0`) shares Phase-3 full-width gap spread rather than Phase-1
+    /// space stretch: a native half-em East Asian space before mode 15 under `w:useFELayout`
+    /// without `w:balanceSingleByteDoubleByteWidth`, or an ordinary space immediately beside an
+    /// inline equation (`m:oMath`) in a document with an East Asian default font.
     BalancedShrink,
 }
 
@@ -643,6 +740,12 @@ pub struct Glyph {
     /// The East Asian / Latin or digit auto-space (`w:autoSpaceDE` / `w:autoSpaceDN`) added to
     /// `advance` after this glyph, which is dropped when a line ends at this glyph.
     pub trailing_auto_space: Length,
+    /// The section character-grid pitch (`w:docGrid/@w:charSpace`) that `advance` holds, which
+    /// the device steps in whole dots truncated toward zero on its own under
+    /// `DeviceAdvance::ExtrasOnTheirOwn`; else zero.
+    ///
+    /// quirk: `DeviceAdvance` (src/quirks.rs)
+    pub grid_pitch: Length,
     /// What line breaking counts beside `advance` when it tests whether the glyph fits, at the
     /// nominal size: one font unit of a synthetic bold face, the font size over its units per
     /// em, a space too, except a later part of a ligature, on a target that counts it; else
@@ -688,6 +791,27 @@ pub struct Glyph {
     ///
     /// quirk: `MixedRunNumbers::UnitOrder` (src/quirks.rs)
     pub unit_mirror: Option<MirroredGlyph>,
+    /// Whether this glyph has already received its trailing `MathItalicsCorrectionInfo` advance
+    /// (at the end of a math script), so cross-run and enclosing-structure passes do not add it
+    /// a second time.
+    pub(crate) trailing_italic: TrailingItalic,
+    /// Inline character border identity and dot-snapped per-side horizontal padding (`pad`) for
+    /// line breaking and edge padding, populated after shaping when the glyph's face carries
+    /// [`Face::border_spec`].
+    pub(crate) run_border: Option<(RunBorderIndex, Length)>,
+    /// Per-paragraph fitted-span group identifier (`w:rPr/w:fitText`), preventing line breaks,
+    /// hyphenation, and justification stretch inside a fitted span.
+    pub(crate) fit_text: Option<NonZeroU16>,
+}
+
+/// Whether a math glyph's trailing italic correction has already been applied to its advance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TrailingItalic {
+    /// Not yet applied; cross-run and structure passes may apply it.
+    #[default]
+    Pending,
+    /// Already applied by script layout; do not apply again.
+    Applied,
 }
 
 /// The mirrored glyph that a bracket takes in place of its own.
@@ -762,6 +886,9 @@ impl PunctuationHalf {
 pub struct TextPlace {
     /// From the start of its run.
     pub in_run: u32,
+    /// From the start of its font-side span within the run (resets on font-side changes under
+    /// `FontSideChange::StartsObject`, without moving 512-character chunk boundaries).
+    pub in_side: u32,
     /// From the start of its paragraph.
     pub in_paragraph: u32,
     /// Whether the character starts a run that starts a text buffer. Only the trace of the test
@@ -774,10 +901,33 @@ pub struct TextPlace {
 
 impl TextPlace {
     /// Whether the character starts a piece of `length` characters, when the paragraph's part
-    /// on the page starts at `from` in the paragraph.
+    /// on the page starts at `page_from` and its part in the current column or below a drop cap
+    /// on the same page starts at `part_from`.
+    ///
+    /// Word keeps 512-character chunk boundaries (`OLD_MODE_TEXT_PIECE_LENGTH`) counted from
+    /// the start of the run or from `page_from`, and restarts `length`-character piece counting
+    /// at each 512-character boundary as well as at `part_from` and at font-side transitions
+    /// (`in_side`) within a chunk.
     #[must_use]
-    pub fn starts_piece(self, from: u32, length: usize) -> bool {
-        let count = self.in_run.min(self.in_paragraph.saturating_sub(from));
-        count > 0 && usize::try_from(count).is_ok_and(|c| c % length.max(1) == 0)
+    pub fn starts_piece(self, (page_from, part_from): (u32, u32), length: usize) -> bool {
+        let on_page = self.in_run.min(self.in_paragraph.saturating_sub(page_from));
+        let Ok(on_page) = usize::try_from(on_page) else {
+            return false;
+        };
+        if on_page == 0 {
+            return false;
+        }
+        let in_chunk = on_page % crate::params::OLD_MODE_TEXT_PIECE_LENGTH.max(1);
+        if in_chunk == 0 {
+            return true;
+        }
+        let in_local = self
+            .in_side
+            .min(self.in_paragraph.saturating_sub(part_from));
+        let Ok(in_local) = usize::try_from(in_local) else {
+            return false;
+        };
+        let count = in_chunk.min(in_local);
+        count > 0 && count % length.max(1) == 0
     }
 }

@@ -705,9 +705,11 @@ fn chart_without_series() -> Chart {
             Some(Title {
                 lines: 0,
                 size: 28,
+                exact_size: None,
                 font: crate::props::FontRef::MinorLatin,
                 text: None,
                 corner: None,
+                overlay: false,
             }),
         ))),
     }
@@ -905,6 +907,47 @@ fn cuts_half_a_text_box_outline_to_whole_twips_at_its_right_text_edge() {
             - right_x(12_700, BoxOutlineLeft::ExactHalf),
         0
     );
+    // Fractional-twip outlines round half-outline to the nearest whole twip with exact half
+    // twips rounding down: 4.5 twips (5715 EMU) -> 4 twips, 4.75/4.8 twips (6032/6096 EMU) -> 5
+    // twips, 5.5 twips (6985 EMU) -> 5 twips, 5.75 twips (7302 EMU) -> 6 twips.
+    let (_, quirks) = on_base_with(|p| p.with_variant(BoxOutlineLeft::WholeTwipsHalf));
+    let twip = Length::UNITS_PER_TWIP;
+    for (outline_emu, expected_twips) in [
+        (5_080, 4),
+        (5_715, 4),
+        (6_032, 5),
+        (6_096, 5),
+        (6_985, 5),
+        (7_302, 6),
+        (9_525, 7),
+    ] {
+        let half = Length::from_units(outline_emu);
+        assert_eq!(
+            crate::layout::decisions::box_outline_left(&quirks, half),
+            Length::from_units(expected_twips * twip),
+            "outline_emu={outline_emu}"
+        );
+    }
+}
+
+#[test]
+fn inline_drawing_keeps_exact_line_start_at_margin_and_text_cursor_after_text() {
+    let inline_box = |prefix: &str, left_margin_twips: i64, ind_twips: i64| -> i64 {
+        let body = format!(
+            r#"<w:p><w:pPr><w:ind w:left="{ind_twips}"/></w:pPr>{prefix}<w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="1270000" cy="254000"/><wp:effectExtent l="9525" t="0" r="0" b="0"/><wp:docPr id="2" name="B"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="254000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="6096"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>a</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"><a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="{left_margin_twips}"/></w:sectPr>"#
+        );
+        let target = on_base_with(|p| p.with_variant(BoxOutlineLeft::WholeTwipsHalf));
+        let list = pass_with(&body, ("", None), None, Numbering::default(), target).list;
+        find(&list, 'a').1
+    };
+    // At line start, pgMar 740 (308.333 dots, grid_shift +0.333) + ind 133 + effectExtent 15 +
+    // half-outline 5 = 893 twips = 372.083 dots -> dot 372 (1_133_856 half-EMUs).
+    assert_eq!(inline_box("", 740, 133), 372 * 3_048);
+    // After preceding text on pgMar 743 (309.583 dots, snapped to 310), the inline drawing
+    // continues from the stepped text cursor rather than subtracting grid_shift (-0.417 dots).
+    let after = inline_box(r#"<w:r><w:t xml:space="preserve">XX </w:t></w:r>"#, 743, 0);
+    let at_start_743 = inline_box("", 743, 0);
+    assert!(after > at_start_743);
 }
 
 /// The x and the baseline in whole device dots of the first glyph of the line "a" of a VML text box placed

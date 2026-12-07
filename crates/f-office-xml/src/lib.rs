@@ -569,6 +569,50 @@ impl Document {
         }
     }
 
+    /// Removes every attribute whose resolved namespace URI equals `namespace` from every element
+    /// in the document, ensuring internal annotation namespaces cannot be forged by parsed input
+    /// XML.
+    pub fn strip_namespace_attributes(&mut self, namespace: &str) {
+        let Some(ns_idx) = self.namespaces.iter().position(|uri| uri == namespace) else {
+            return;
+        };
+        let Ok(ns_u32) = u32::try_from(ns_idx) else {
+            return;
+        };
+        let target = Some(NamespaceId(ns_u32));
+        for node in &mut self.nodes {
+            let ArenaKind::Element { attrs, .. } = &mut node.kind else {
+                continue;
+            };
+            let bounds = attrs.bounds();
+            let has_match = self
+                .attrs
+                .get(bounds.clone())
+                .is_some_and(|slice| slice.iter().any(|attr| attr.namespace == target));
+            if !has_match {
+                continue;
+            }
+            let new_start = u32::try_from(self.attrs.len()).unwrap_or(u32::MAX);
+            let mut kept = 0usize;
+            for idx in bounds {
+                if let Some(&attr) = self.attrs.get(idx)
+                    && attr.namespace != target
+                {
+                    self.attrs.push(attr);
+                    kept += 1;
+                }
+            }
+            *attrs = if kept == 0 {
+                SliceRange::EMPTY
+            } else {
+                SliceRange {
+                    start: new_start,
+                    len: u32::try_from(kept).unwrap_or(u32::MAX),
+                }
+            };
+        }
+    }
+
     /// Returns the namespace prefixes that the part uses on an element or an attribute without
     /// a declaration in scope, which XML's namespaces forbid, each once in the order of its
     /// first use. `xml` and `xmlns` need no declaration. Such a name keeps its prefix and has

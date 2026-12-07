@@ -106,6 +106,19 @@ fn write_stencil(stencil: &Stencil, out: &mut Vec<u8>) {
     }
 }
 
+/// Appends one wall surface (`fill` and optional `(width, color)` `border`) to `out`.
+fn write_wall(wall: crate::WallSurface, out: &mut Vec<u8>) {
+    let flags = u8::from(wall.fill.is_some()) | (u8::from(wall.border.is_some()) << 1);
+    out.push(flags);
+    if let Some(fill) = wall.fill {
+        out.extend(fill);
+    }
+    if let Some((width, color)) = wall.border {
+        out.extend(width.0.to_le_bytes());
+        out.extend(color);
+    }
+}
+
 /// The kind and the values of the column chart `chart`, added to `out`.
 fn write_columns(chart: &ColumnChart, out: &mut Vec<u8>) {
     out.push(COLUMNS);
@@ -121,6 +134,9 @@ fn write_columns(chart: &ColumnChart, out: &mut Vec<u8>) {
     ] {
         out.extend(length.0.to_le_bytes());
     }
+    for wall in chart.walls {
+        write_wall(wall, out);
+    }
     out.extend(count(chart.gridlines.len()));
     for line in &chart.gridlines {
         out.extend(line.height.0.to_le_bytes());
@@ -132,6 +148,7 @@ fn write_columns(chart: &ColumnChart, out: &mut Vec<u8>) {
         for length in [
             column.left,
             column.right,
+            column.bottom,
             column.height,
             column.front,
             column.back,
@@ -456,6 +473,25 @@ fn read_pie(input: &mut Input) -> Option<Pie> {
     })
 }
 
+/// Reads one wall surface from `input`.
+fn read_wall(input: &mut Input) -> Option<crate::WallSurface> {
+    let flags = input.take::<1>()?[0];
+    if flags & !0b11 != 0 {
+        return None;
+    }
+    let fill = if flags & 1 != 0 {
+        Some(input.take::<3>()?)
+    } else {
+        None
+    };
+    let border = if flags & 2 != 0 {
+        Some((PixelLength(input.i64()?), input.take::<3>()?))
+    } else {
+        None
+    };
+    Some(crate::WallSurface::new(fill, border))
+}
+
 /// The values of a column chart from `input`.
 fn read_columns(input: &mut Input) -> Option<ColumnChart> {
     let tilt = Angle(input.i64()?);
@@ -468,6 +504,7 @@ fn read_columns(input: &mut Input) -> Option<ColumnChart> {
         floor_depth?,
         (margin?, room?),
     );
+    chart.walls = [read_wall(input)?, read_wall(input)?, read_wall(input)?];
     chart.gridlines = (0..input.u32()?)
         .map(|_| {
             Some(WallLine::new(
@@ -479,14 +516,12 @@ fn read_columns(input: &mut Input) -> Option<ColumnChart> {
         .collect::<Option<_>>()?;
     chart.columns = (0..input.u32()?)
         .map(|_| {
-            let [left, right, height, front, back] = [(); 5].map(|()| input.i64().map(PixelLength));
+            let [left, right, bottom, height, front, back] =
+                [(); 6].map(|()| input.i64().map(PixelLength));
             let colors = [input.take::<3>()?, input.take::<3>()?, input.take::<3>()?];
-            Some(Column::new(
-                (left?, right?),
-                height?,
-                (front?, back?),
-                colors,
-            ))
+            Some(
+                Column::new((left?, right?), height?, (front?, back?), colors).with_bottom(bottom?),
+            )
         })
         .collect::<Option<_>>()?;
     Some(chart)

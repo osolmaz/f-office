@@ -3,7 +3,7 @@
 //! another, with margins and borders that Word adds to the paragraphs that name them
 //! (`w:divId`, 17.3.1.10).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use f_office_opc::Package;
@@ -18,17 +18,28 @@ use crate::reader::PartReader;
 use crate::reader::settings::ReaderSettings;
 use crate::{Error, Warnings};
 
-/// The margins of a div (`w:marLeft`, `w:marRight`, `w:marTop` and `w:marBottom`, 17.15.2.21
-/// to 17.15.2.24).
-const MARGINS: [&str; 4] = ["marLeft", "marRight", "marTop", "marBottom"];
-
 /// The sides of a div's borders (`w:divBdr`, 17.15.2.7).
 const SIDES: [&str; 4] = ["top", "left", "bottom", "right"];
 
-/// The divs of a document that change their paragraphs: those with a margin other than 0 or a
-/// border line, and every div inside one. Word adds the margins and borders of a div and of the
-/// divs around it to its paragraphs; F-Office lays the paragraphs out without them, and the layout
-/// warns of each paragraph of such a div.
+/// One HTML div entry (`w:div`) in `word/webSettings.xml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DivBox {
+    parent: Option<i64>,
+    left: Length,
+    right: Length,
+    top: Length,
+    bottom: Length,
+    has_border: bool,
+}
+
+/// Result of parsing `word/webSettings.xml` into its div table and warnings.
+pub(crate) type DivRead = Result<(BTreeMap<i64, DivBox>, Warnings), Error>;
+
+/// The HTML divs of a document (`w:divs` of `word/webSettings.xml`). Word adds a div's horizontal
+/// margins (`w:marLeft`, `w:marRight`) and those of its enclosing divs to each paragraph that
+/// names it, collapses entered `w:marTop` / exited `w:marBottom` with paragraph spacing at div
+/// boundaries, and draws `w:divBdr` borders around the div; F-Office applies the margins and warns
+/// on each paragraph of a div with borders.
 ///
 /// The divs are read from the web settings part on the first question about a div, as the
 /// package reads a relationships part on its first use. Few paragraphs name a div, and a
@@ -40,13 +51,13 @@ pub struct HtmlDivs<'p> {
     /// document's source of paragraph IDs and its reader's settings, which every part reader
     /// takes.
     part: Option<(&'p Package, String, &'p ParagraphIds, ReaderSettings)>,
-    /// The divs that shape their paragraphs, with the warnings of the part's values, once a
+    /// The parsed divs indexed by `w:id`, with the warnings of the part's values, once a
     /// question has read the part.
-    read: OnceLock<Result<(BTreeSet<i64>, Warnings), Error>>,
+    read: OnceLock<DivRead>,
 }
 
 /// Cached result of lazily reading `webSettings.xml`, preserved across incremental steps.
-pub(crate) type HtmlDivsCache = Option<Result<(BTreeSet<i64>, Warnings), Error>>;
+pub(crate) type HtmlDivsCache = Option<DivRead>;
 
 impl<'p> HtmlDivs<'p> {
     /// Rehydrates lazy web-settings state from a previously cached read result.
@@ -95,20 +106,69 @@ impl<'p> HtmlDivs<'p> {
         }
     }
 
-    /// Whether the div `id`, or a div around it, has a margin other than 0 or a border line.
+    /// The cumulative `(marLeft, marRight)` of div `id` and all enclosing `w:divsChild` ancestors.
     #[must_use]
-    pub fn shapes(&self, id: i64) -> bool {
-        self.read()
-            .as_ref()
-            .is_ok_and(|(shaping, _)| shaping.contains(&id))
+    pub(crate) fn indents(&self, id: i64) -> (Length, Length) {
+        let Ok((divs, _)) = self.read() else {
+            return (Length::ZERO, Length::ZERO);
+        };
+        ancestors(divs, id)
+            .into_iter()
+            .fold((Length::ZERO, Length::ZERO), |(left, right), (_, div)| {
+                (left + div.left, right + div.right)
+            })
     }
 
-    /// The divs that shape their paragraphs, read on the first call.
-    fn read(&self) -> &Result<(BTreeSet<i64>, Warnings), Error> {
+    /// The collapsed `w:marTop` of all divs entered when moving from `prev` to `cur`.
+    #[must_use]
+    pub(crate) fn entered_top(&self, prev: Option<i64>, cur: i64) -> Length {
+        if prev == Some(cur) {
+            return Length::ZERO;
+        }
+        let Ok((divs, _)) = self.read() else {
+            return Length::ZERO;
+        };
+        let prev_ancestors = prev.map_or_default(|id| ancestors(divs, id));
+        ancestors(divs, cur)
+            .into_iter()
+            .filter(|&(id, _)| !prev_ancestors.iter().any(|&(seen, _)| seen == id))
+            .map(|(_, div)| div.top.max(Length::ZERO))
+            .max()
+            .unwrap_or(Length::ZERO)
+    }
+
+    /// The collapsed `w:marBottom` of all divs exited when moving from `cur` to `next`.
+    #[must_use]
+    pub(crate) fn exited_bottom(&self, cur: i64, next: Option<i64>) -> Length {
+        if next == Some(cur) {
+            return Length::ZERO;
+        }
+        let Ok((divs, _)) = self.read() else {
+            return Length::ZERO;
+        };
+        let next_ancestors = next.map_or_default(|id| ancestors(divs, id));
+        ancestors(divs, cur)
+            .into_iter()
+            .filter(|&(id, _)| !next_ancestors.iter().any(|&(seen, _)| seen == id))
+            .map(|(_, div)| div.bottom.max(Length::ZERO))
+            .max()
+            .unwrap_or(Length::ZERO)
+    }
+
+    /// Whether the div `id`, or a div around it, has a border line (`w:divBdr`).
+    #[must_use]
+    pub(crate) fn has_border(&self, id: i64) -> bool {
+        self.read()
+            .as_ref()
+            .is_ok_and(|(divs, _)| ancestors(divs, id).iter().any(|(_, div)| div.has_border))
+    }
+
+    /// The parsed divs, read on the first call.
+    fn read(&self) -> &DivRead {
         self.read.get_or_init(|| {
             let mut warnings = Warnings::new();
             let Some((package, name, ids, settings)) = &self.part else {
-                return Ok((BTreeSet::new(), warnings));
+                return Ok((BTreeMap::new(), warnings));
             };
             let role = (Role::WebSettings, Some(name.clone()));
             let mut reading = parts::Reading {
@@ -120,7 +180,7 @@ impl<'p> HtmlDivs<'p> {
                 styles: None,
                 small_frac: crate::props::SmallFractions::Off,
             };
-            parts::read(package, role, &mut reading, shaping).map(|divs| (divs, warnings))
+            parts::read(package, role, &mut reading, read_divs).map(|divs| (divs, warnings))
         })
     }
 
@@ -138,92 +198,153 @@ impl<'p> HtmlDivs<'p> {
     }
 }
 
-/// The IDs of the divs that shape their paragraphs, from the root element `w:webSettings`: each
-/// div list (`w:divs`, and `w:divsChild` inside a div) with whether a div around it shapes it.
-/// It walks the lists with a stack, so that the depth of the part's divs takes no depth of
-/// calls; the part's parse limits the depth.
-fn shaping(reader: &mut PartReader, root: NodeId) -> BTreeSet<i64> {
+/// Walks the ancestor chain of `start` (`start`, its parent, ...), stopping on missing IDs or
+/// duplicate-ID cycles.
+fn ancestors(divs: &BTreeMap<i64, DivBox>, start: i64) -> Vec<(i64, DivBox)> {
+    let mut chain = Vec::new();
+    let mut current = Some(start);
+    while let Some(id) = current {
+        if chain.iter().any(|&(seen, _)| seen == id) {
+            break;
+        }
+        let Some(&div) = divs.get(&id) else {
+            break;
+        };
+        chain.push((id, div));
+        current = div.parent;
+    }
+    chain
+}
+
+/// Reads all `w:div` elements under `w:webSettings/w:divs` (and nested `w:divsChild` lists)
+/// iteratively using a stack so deeply nested divs take no call-stack depth.
+fn read_divs(reader: &mut PartReader, root: NodeId) -> BTreeMap<i64, DivBox> {
     let doc = reader.doc;
-    let mut shaping = BTreeSet::new();
-    let mut lists: Vec<(NodeId, bool)> = doc
+    let mut divs = BTreeMap::new();
+    let mut lists: Vec<(NodeId, Option<i64>)> = doc
         .child(root, W, "divs")
-        .map(|list| (list, false))
+        .map(|list| (list, None))
         .into_iter()
         .collect();
-    while let Some((list, outer)) = lists.pop() {
+    while let Some((list, parent)) = lists.pop() {
         for div in doc
             .child_elements(list)
             .filter(|&div| doc.is(div, W, "div"))
         {
-            let shapes = outer || own_shape(reader, div);
-            if shapes && let Some(id) = reader.number(div, "id", numbers::ANY) {
-                shaping.insert(id);
+            let box_ = read_div(reader, div, parent);
+            let id = reader.number(div, "id", numbers::ANY);
+            if let Some(id) = id {
+                divs.insert(id, box_);
             }
             if let Some(inner) = doc.child(div, W, "divsChild") {
-                lists.push((inner, shapes));
+                lists.push((inner, id.or(parent)));
             }
         }
     }
-    shaping
+    divs
 }
 
-/// Whether a div has a margin other than 0, or a border side with a line.
-fn own_shape(reader: &mut PartReader, div: NodeId) -> bool {
+/// Reads the margins and border presence of a single `w:div` element.
+fn read_div(reader: &mut PartReader, div: NodeId, parent: Option<i64>) -> DivBox {
     let doc = reader.doc;
-    let margin = MARGINS.iter().any(|&name| {
+    let margin = |reader: &mut PartReader, name: &str| {
         doc.child(div, W, name)
-            .and_then(|margin| reader.twips(margin, "val"))
-            .is_some_and(|length| length != Length::ZERO)
-    });
-    let border = doc.child(div, W, "divBdr").is_some_and(|borders| {
+            .and_then(|node| reader.twips(node, "val"))
+            .unwrap_or(Length::ZERO)
+    };
+    let left = margin(reader, "marLeft");
+    let right = margin(reader, "marRight");
+    let top = margin(reader, "marTop");
+    let bottom = margin(reader, "marBottom");
+    let has_border = doc.child(div, W, "divBdr").is_some_and(|borders| {
         SIDES.iter().any(|&name| {
             doc.child(borders, W, name)
                 .and_then(|side| crate::props::read_border(reader, side))
                 .is_some()
         })
     });
-    margin || border
+    DivBox {
+        parent,
+        left,
+        right,
+        top,
+        bottom,
+        has_border,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
 
+    use f_office_units::Length;
     use f_office_xml::{Document, Limits};
 
-    use super::{HtmlDivs, shaping};
+    use super::{DivBox, HtmlDivs, read_divs};
     use crate::ns::W;
     use crate::reader::PartReader;
 
-    fn divs(inner: &str) -> BTreeSet<i64> {
+    fn parse(inner: &str) -> HtmlDivs<'static> {
         let xml =
             format!(r#"<w:webSettings xmlns:w="{W}"><w:divs>{inner}</w:divs></w:webSettings>"#);
         let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
         let mut reader = PartReader::new(&doc);
-        shaping(&mut reader, doc.root().unwrap())
+        let divs: BTreeMap<i64, DivBox> = read_divs(&mut reader, doc.root().unwrap());
+        let html = HtmlDivs::none();
+        let _ = html.read.set(Ok((divs, crate::Warnings::new())));
+        html
     }
 
     #[test]
-    fn a_div_with_a_margin_or_a_border_line_shapes_its_paragraphs_and_its_inner_divs() {
-        let read = divs(concat!(
-            r#"<w:div w:id="1"><w:marLeft w:val="0"/><w:marTop w:val="0"/>"#,
-            r#"<w:divBdr><w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:divBdr>"#,
-            r#"<w:divsChild><w:div w:id="2"><w:marLeft w:val="480"/>"#,
-            r#"<w:divsChild><w:div w:id="3"/></w:divsChild></w:div></w:divsChild></w:div>"#,
-            r#"<w:div w:id="4"><w:marTop w:val="250"/></w:div>"#,
-            r#"<w:div w:id="5"><w:divBdr><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:divBdr></w:div>"#,
-            r#"<w:div w:id="6"/>"#,
+    fn nested_divs_accumulate_indents_and_collapse_vertical_margins() {
+        let divs = parse(concat!(
+            r#"<w:div w:id="1"><w:marLeft w:val="240"/><w:marRight w:val="120"/>"#,
+            r#"<w:marTop w:val="200"/><w:marBottom w:val="180"/>"#,
+            r#"<w:divsChild><w:div w:id="2"><w:marLeft w:val="360"/><w:marTop w:val="160"/>"#,
+            r#"<w:marBottom w:val="220"/></w:div></w:divsChild></w:div>"#,
         ));
-        // The div of no margin and no line, and the one without them, shape nothing; the
-        // div inside a div with a margin shapes its paragraphs with the outer margin.
-        assert_eq!(read, BTreeSet::from([2, 3, 4, 5]));
+        let twips = |n| Length::from_twips(n).unwrap();
+        assert_eq!(divs.indents(2), (twips(600), twips(120)));
+        assert_eq!(
+            (
+                divs.entered_top(None, 2),
+                divs.entered_top(Some(1), 2),
+                divs.entered_top(Some(2), 2),
+            ),
+            (twips(200), twips(160), Length::ZERO)
+        );
+        assert_eq!(
+            (
+                divs.exited_bottom(2, None),
+                divs.exited_bottom(2, Some(1)),
+                divs.exited_bottom(1, Some(2)),
+            ),
+            (twips(220), twips(220), Length::ZERO)
+        );
     }
 
     #[test]
-    fn no_web_settings_part_shapes_no_paragraph_and_gives_no_warning() {
+    fn div_borders_propagate_to_inner_divs() {
+        let divs = parse(concat!(
+            r#"<w:div w:id="1"><w:marLeft w:val="240"/>"#,
+            r#"<w:divBdr><w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:divBdr></w:div>"#,
+            r#"<w:div w:id="3"><w:divBdr><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:divBdr>"#,
+            r#"<w:divsChild><w:div w:id="4"/></w:divsChild></w:div>"#,
+        ));
+        assert_eq!(
+            (divs.has_border(1), divs.has_border(3), divs.has_border(4)),
+            (false, true, true)
+        );
+    }
+
+    #[test]
+    fn no_web_settings_part_gives_zero_margins_no_border_and_no_warning() {
         let none = HtmlDivs::none();
-        assert!(!none.shapes(1));
+        assert_eq!(none.indents(1), (Length::ZERO, Length::ZERO));
+        assert_eq!(none.entered_top(None, 1), Length::ZERO);
+        assert_eq!(none.exited_bottom(1, None), Length::ZERO);
+        assert!(!none.has_border(1));
         assert!(none.finish().unwrap().is_empty());
-        assert!(divs("").is_empty());
+        assert_eq!(parse("").indents(1), (Length::ZERO, Length::ZERO));
     }
 }

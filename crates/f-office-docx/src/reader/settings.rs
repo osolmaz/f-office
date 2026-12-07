@@ -66,6 +66,7 @@ pub(crate) struct ReaderSettings {
     automatic_hyphenation: AutomaticHyphenation,
     continuous_section_end: ContinuousSectionEnd,
     markup: Markup,
+    markup_mode: Option<crate::revisions::MarkupMode>,
     list_levels: ListLevels,
     plot_rules: PlotRules,
     own_separator_spacing: OwnSeparatorSpacing,
@@ -109,6 +110,7 @@ impl ReaderSettings {
             automatic_hyphenation: quirks.automatic_hyphenation,
             continuous_section_end: quirks.continuous_section_end,
             markup: quirks.markup,
+            markup_mode: None,
             list_levels: ListLevels::of(quirks),
             plot_rules: PlotRules::of(quirks),
             own_separator_spacing: quirks.own_separator_spacing,
@@ -396,19 +398,40 @@ impl ReaderSettings {
         self.continuous_section_end == ContinuousSectionEnd::KeepsSpacesWithoutLine && columns <= 1
     }
 
-    /// Whether the target prints a document's comments: under `Markup::PrintsMarkupArea`, and
-    /// not under `PrintsNoMarkup`, which reads no comments.
-    pub(crate) fn prints_comments(self) -> bool {
-        // quirk: Markup (src/quirks.rs)
-        self.markup == Markup::PrintsMarkupArea
+    /// Overrides the effective markup display mode for this layout pass.
+    pub(crate) const fn with_markup_mode(mut self, mode: crate::revisions::MarkupMode) -> Self {
+        self.markup_mode = Some(mode);
+        self
     }
 
-    /// Accepts every tracked change of the part `doc` on a target that prints without markup
-    /// (`Markup::PrintsNoMarkup`), before the part is read (`crate::revisions::accept`).
+    /// Resolves the active [`crate::revisions::MarkupMode`], defaulting to the target profile's `Markup` quirk
+    /// when not explicitly overridden.
+    pub(crate) fn effective_markup_mode(self) -> crate::revisions::MarkupMode {
+        if let Some(mode) = self.markup_mode {
+            return mode;
+        }
+        // quirk: Markup (src/quirks.rs)
+        if self.markup == Markup::PrintsMarkupArea {
+            crate::revisions::MarkupMode::AllMarkup
+        } else {
+            crate::revisions::MarkupMode::NoMarkup
+        }
+    }
+
+    /// Whether the layout prints comments in balloons (`MarkupMode::AllMarkup`).
+    pub(crate) fn prints_comments(self) -> bool {
+        self.effective_markup_mode() == crate::revisions::MarkupMode::AllMarkup
+    }
+
+    /// Projects tracked changes of `doc` according to the active [`crate::revisions::MarkupMode`] before reading.
     pub(crate) fn accept_revisions(self, doc: &mut Document) {
-        // quirk: Markup::PrintsNoMarkup (src/quirks.rs)
-        if self.markup == Markup::PrintsNoMarkup {
-            crate::revisions::accept(doc, self);
+        match self.effective_markup_mode() {
+            crate::revisions::MarkupMode::NoMarkup => crate::revisions::accept(doc, self),
+            crate::revisions::MarkupMode::SimpleMarkup => {
+                crate::revisions::accept_simple(doc, self);
+            }
+            crate::revisions::MarkupMode::Original => crate::revisions::reject(doc),
+            crate::revisions::MarkupMode::AllMarkup => {}
         }
     }
 

@@ -1,9 +1,11 @@
 //! The output files of `foffice convert` and `foffice diff`: PNG images, and the rule that no
-//! file is written when one of them exists, unless `--overwrite`.
+//! file is written when one of them exists, unless `--overwrite`. Also the file writes and reads
+//! of the whole command: the atomic write through a temporary file, and the read of a source up
+//! to a limit.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -288,10 +290,31 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8], choice: Choice) -> Result<(),
     {
         std::fs::create_dir_all(folder).map_err(&unwritable)?;
     }
+    write_atomic(path, bytes, FileAccess::Default).map_err(unwritable)
+}
+
+/// Who may read a file that [`write_atomic`] writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileAccess {
+    /// The rights that the system gives a new file of this process.
+    Default,
+    /// The owner only (mode `0600` on Unix), for a file that holds a secret, such as a token.
+    OwnerOnly,
+}
+
+/// Writes `bytes` to the file `path` through a new temporary file in its folder, which is synced
+/// to the disk and renamed to `path`, so that `path` holds the old bytes or the new bytes and
+/// never a part of them. The folder must exist. When a step fails, the temporary file is removed.
+///
+/// # Errors
+///
+/// When the temporary file cannot be made, written or synced, or cannot be renamed to `path`.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], access: FileAccess) -> std::io::Result<()> {
     let temporary = temporary_path(path);
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    restrict(&mut options, access);
+    let written = options
         .open(&temporary)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -302,7 +325,50 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8], choice: Choice) -> Result<(),
         // The temporary file may not exist; a failure to remove it changes nothing to report.
         let _ = std::fs::remove_file(&temporary);
     }
-    written.map_err(unwritable)
+    written
+}
+
+#[cfg(unix)]
+fn restrict(options: &mut OpenOptions, access: FileAccess) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if access == FileAccess::OwnerOnly {
+        options.mode(0o600);
+    }
+}
+
+/// Outside Unix, the folders of `foffice` are the user's own, so a file needs no mode.
+#[cfg(not(unix))]
+const fn restrict(_options: &mut OpenOptions, _access: FileAccess) {}
+
+/// Why [`read_bounded`] gave no bytes.
+#[derive(Debug)]
+pub(crate) enum BoundedReadError {
+    /// The source holds more bytes than the limit.
+    TooLarge,
+    /// The source cannot be read.
+    Read(std::io::Error),
+}
+
+/// Reads every byte of `source`, which may hold at most `limit_bytes`. It reads at most one byte
+/// more than the limit, so a larger source costs no more memory than the limit.
+///
+/// # Errors
+///
+/// [`BoundedReadError::TooLarge`] when `source` holds more than `limit_bytes`, and
+/// [`BoundedReadError::Read`] when it cannot be read.
+pub(crate) fn read_bounded(
+    source: impl Read,
+    limit_bytes: u64,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let mut bytes = Vec::new();
+    source
+        .take(limit_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Read)?;
+    if u64::try_from(bytes.len()).map_or(true, |length| length > limit_bytes) {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(bytes)
 }
 
 /// The temporary files of this process so far, which makes each temporary name new.
@@ -386,7 +452,10 @@ mod tests {
     use f_office_docx::testing::WordParts as _;
     use f_office_raster::Rasterizer;
 
-    use super::{write_banded_png, write_pixmap_png};
+    use super::{
+        BoundedReadError, FileAccess, read_bounded, write_atomic, write_banded_png,
+        write_pixmap_png,
+    };
 
     fn decode_rgba(path: &std::path::Path) -> Vec<u8> {
         let decoder = png::Decoder::new(std::io::BufReader::new(File::open(path).unwrap()));
@@ -429,5 +498,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decode_rgba(&banded_path), decode_rgba(&single_path));
+    }
+
+    /// The names of the entries of `folder`, sorted.
+    fn entries(folder: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn writes_a_file_atomically_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        write_atomic(&path, b"old", FileAccess::Default).unwrap();
+        write_atomic(&path, b"new", FileAccess::Default).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(entries(dir.path()), ["state.json"]);
+    }
+
+    #[test]
+    fn removes_the_temporary_file_when_the_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file cannot take the name of a folder that holds a file.
+        let path = dir.path().join("taken");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"x").unwrap();
+        assert!(write_atomic(&path, b"new", FileAccess::Default).is_err());
+        assert_eq!(entries(dir.path()), ["taken"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gives_a_file_of_the_owner_only_mode_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.json");
+        write_atomic(&path, b"{}", FileAccess::OwnerOnly).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn reads_a_source_up_to_its_limit_and_refuses_one_byte_more() {
+        assert_eq!(read_bounded(&b""[..], 4).unwrap(), b"");
+        assert_eq!(read_bounded(&b"four"[..], 4).unwrap(), b"four");
+        assert!(matches!(
+            read_bounded(&b"fives"[..], 4),
+            Err(BoundedReadError::TooLarge)
+        ));
+        // An endless source costs the limit and one byte.
+        assert!(matches!(
+            read_bounded(std::io::repeat(0), 1024),
+            Err(BoundedReadError::TooLarge)
+        ));
     }
 }

@@ -15,6 +15,7 @@ import {
   type FOfficeDocsElement,
   type FontSource,
   type HighlightItem,
+  type MarkupMode,
   type OpenProgress,
   type ZoomSetting,
 } from "@f-office/docs";
@@ -43,6 +44,8 @@ export type FOfficeDocsProps = {
   fontSource?: FontSource | null;
   /** Optional lazy per-page highlights (search hits, comments, notes). */
   highlights?: readonly HighlightItem[];
+  /** Optional Word markup rendering mode (`"no-markup"` by default). */
+  markupMode?: MarkupMode;
   /** Optional custom URLs for self-hosted WASM/glue/dictionaries. */
   moduleUrls?: Partial<ViewerFiles>;
   className?: string;
@@ -88,6 +91,7 @@ export function FOfficeDocs({
   outlineOpen,
   fontSource,
   highlights,
+  markupMode,
   moduleUrls,
   className,
   style,
@@ -149,6 +153,9 @@ export function FOfficeDocs({
     }
     if (highlights !== undefined) {
       el.setDocsHighlights(highlights);
+    }
+    if (markupMode !== undefined) {
+      void el.setMarkupMode(markupMode).catch(() => undefined);
     }
   });
 
@@ -225,6 +232,12 @@ export function FOfficeDocs({
     if (!el || highlights === undefined) return;
     el.setDocsHighlights(highlights);
   }, [highlights]);
+
+  useEffect(() => {
+    const el = elementRef.current;
+    if (!el || markupMode === undefined) return;
+    void el.setMarkupMode(markupMode).catch(() => undefined);
+  }, [markupMode]);
 
   useEffect(() => {
     const el = elementRef.current;

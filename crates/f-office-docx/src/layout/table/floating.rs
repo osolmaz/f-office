@@ -58,22 +58,23 @@ impl Layout<'_> {
             && self.story.is_none()
             && self.fragment.is_none()
             && decisions::floating_breaks(&self.context.quirks, || ()).is_some();
-        let cell_upward = outer.cell.is_some()
+        let in_body = outer.cell.is_none() && self.story.is_none() && self.page.is_none();
+        let upward_table = (outer.cell.is_some() || in_body)
             && place.vertical == Anchor::Text
             && place.y < Length::ZERO
             && self.fragment.is_none();
-        if no_side_room && !floats_above && !cell_upward {
+        if no_side_room && !floats_above && !upward_table {
             self.table_in_flow(&mut shape, (column, outer), (place.y, below));
             return;
         }
-        let (cell_ordinal, pinned_top) = self.cell_table_upward_slot(cell_upward);
+        let (upward_slot, pinned) = self.table_upward_slot(upward_table, outer.cell.is_some());
         // A floating table in a cell of a row that splits stays in one part of the row: its
         // cells start side by side, so their lines do not tell where a page is full.
         let held = self.hold_parts();
-        let previous = self.previous.take();
-        if let Some(prev) = &previous {
-            self.advance_space(prev.after);
-        }
+        // Any floating table consumes the space after the paragraph before it into the flow
+        // (unless contextual spacing removes it before the first cell paragraph) so the following
+        // paragraph keeps its own space before and does not collapse spacing across the table.
+        let table_prev = self.advance_before_table(table);
         if no_side_room {
             self.after_break = false;
             self.place_column_top();
@@ -86,14 +87,8 @@ impl Layout<'_> {
             (flow, outer.cell.is_some()),
             (outer_left, x, start),
             (x - before, x + total + after),
-            (no_side_room, pinned_top),
+            (no_side_room, pinned.as_ref().map(|u| u.y)),
         );
-        // Any floating table consumes the space after the paragraph before it into the flow so
-        // the following paragraph keeps its own space before and does not collapse spacing or
-        // contextual spacing across the table.
-        let table_prev = previous
-            .as_ref()
-            .map_or_else(|| self.cell_prev_style.clone(), |p| p.style.clone());
         let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
         let (start_page, end_top, bottom, broke, start_part_bottom) =
             self.placed_rows(&mut shape, (top, flow), outer, place);
@@ -108,9 +103,37 @@ impl Layout<'_> {
             (flow, top, bottom),
             (x - before, x + total + after),
             (above, below, start_bottom, end_top),
-            (cell_ordinal, pinned_top.is_some()),
+            (upward_slot, pinned),
         );
         self.release_parts(held);
+    }
+
+    /// Consumes the preceding paragraph's space-after before `table` (unless contextual spacing
+    /// removes it against the first paragraph of the first cell) and returns the preceding style
+    /// for `table_prev_style`.
+    pub(super) fn advance_before_table(&mut self, table: &Table) -> Option<String> {
+        let prev = self.previous.take();
+        if let Some(previous) = &prev {
+            let first = table
+                .rows
+                .first()
+                .and_then(|r| r.cells.first())
+                .and_then(|c| c.blocks.first());
+            let drops = match first {
+                Some(crate::body::Block::Paragraph(p)) => {
+                    let props = self.styles.paragraph_properties_without_list_level(
+                        &p.props,
+                        self.column.cell.as_deref(),
+                    );
+                    previous.drops_after_before(props.style.as_deref())
+                }
+                _ => false,
+            };
+            if !drops {
+                self.advance_space(previous.after);
+            }
+        }
+        prev.map_or_else(|| self.cell_prev_style.clone(), |p| p.style)
     }
 
     /// Computes the vertical top of a floating table, reusing `pinned_top` during pass 2 of a
@@ -146,14 +169,15 @@ impl Layout<'_> {
     }
 
     /// Records the wrap box of a floating table (or advances below a broken full-width table),
-    /// and queues a cell upward-wrap pass when a negative-`tblpY` cell table rises above `flow`.
+    /// and queues an upward-wrap pass when a negative-`tblpY` text-anchored floating table in the
+    /// body or a table cell rises above `flow`.
     fn finish_floating_table_wrap(
         &mut self,
         (start_page, early, broke, no_side_room): (usize, bool, bool, bool),
         (flow, top, bottom): (Length, Length, Length),
         span: (Length, Length),
         (above, below, start_bottom, end_top): (Length, Length, Length, Length),
-        (cell_ordinal, is_pinned): (Option<usize>, bool),
+        (upward_slot, pinned): (Option<(bool, usize)>, Option<crate::layout::UpwardWrap>),
     ) {
         if no_side_room && broke {
             // A broken full-width table starts at the top of its final column/page, leaving no
@@ -161,7 +185,10 @@ impl Layout<'_> {
             self.move_to(bottom + below);
             return;
         }
-        if is_pinned {
+        if let Some(pinned) = pinned {
+            if matches!(upward_slot, Some((false, _))) {
+                self.output.found.upward.push(pinned);
+            }
             return;
         }
         // The text flows on both sides of a floating table where there is room, and above it
@@ -172,15 +199,20 @@ impl Layout<'_> {
             (top - above, start_bottom + below),
             (end_top - above, bottom + below),
         );
-        if let Some(ordinal) = cell_ordinal
+        if let Some((in_cell, ordinal)) = upward_slot
             && end_square.top < flow
         {
-            self.cell_upward_found.push(crate::layout::UpwardWrap {
+            let entry = crate::layout::UpwardWrap {
                 page: start_page,
                 ordinal,
                 y: top,
                 wrap: crate::layout::UpwardShape::Square(end_square),
-            });
+            };
+            if in_cell {
+                self.cell_upward_found.push(entry);
+            } else if !broke && flow > self.column_top {
+                self.output.found.upward.push(entry);
+            }
         }
     }
 
@@ -207,20 +239,38 @@ impl Layout<'_> {
         }
     }
 
-    /// Allocates a cell upward-wrap slot for a negative-`tblpY` text-anchored floating table
-    /// inside a cell and returns its pinned pass-1 top when replaying pass 2.
-    fn cell_table_upward_slot(&mut self, active: bool) -> (Option<usize>, Option<Length>) {
+    /// Allocates an upward-wrap slot for a negative-`tblpY` text-anchored floating table in the
+    /// body or inside a cell and returns its pinned pass-1 placement when replaying pass 2.
+    fn table_upward_slot(
+        &mut self,
+        active: bool,
+        in_cell: bool,
+    ) -> (Option<(bool, usize)>, Option<crate::layout::UpwardWrap>) {
         if !active {
             return (None, None);
         }
-        let ordinal = self.cell_floatings;
-        self.cell_floatings += 1;
-        let pinned_top = self
-            .cell_upward_earlier
+        if in_cell {
+            let ordinal = self.cell_floatings;
+            self.cell_floatings += 1;
+            let pinned = self
+                .cell_upward_earlier
+                .iter()
+                .find(|u| u.ordinal == ordinal)
+                .cloned();
+            return (Some((true, ordinal)), pinned);
+        }
+        let ordinal = self.body_floatings;
+        self.body_floatings += 1;
+        let page = self.output.pages.len();
+        let pinned = self
+            .context
+            .earlier
+            .wraps
+            .upward
             .iter()
-            .find(|u| u.ordinal == ordinal)
-            .map(|u| u.y);
-        (Some(ordinal), pinned_top)
+            .find(|u| u.ordinal == ordinal && u.page == page)
+            .cloned();
+        (Some((false, ordinal)), pinned)
     }
 
     /// Advances to a new page when an earlier pass found that a page- or margin-anchored floating
@@ -366,13 +416,8 @@ impl Layout<'_> {
         (y, below): (Length, Length),
     ) {
         self.after_break = false;
-        let prev_before_table = self.previous.take();
-        if let Some(previous) = &prev_before_table {
-            self.y += previous.after;
-        }
+        let table_prev = self.advance_before_table(shape.grid.table);
         self.place_column_top();
-        let table_prev =
-            prev_before_table.map_or_else(|| self.cell_prev_style.clone(), |p| p.style);
         let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
         self.y += y;
         let paging = if outer.cell.is_none() {

@@ -91,7 +91,7 @@ const DEGRADED_REPORT: FidelityReport = {
       label: "Approximated styles or features",
       count: 3,
       degraded: false,
-      details: [{ label: "Table-level shading", count: 3 }],
+      details: [{ label: "Text border", count: 3 }],
     },
   ],
 };
@@ -225,7 +225,7 @@ describe("Document Fidelity UI", () => {
     const notesSection = within(popover).getByLabelText("Other render notes");
     expect(notesSection.textContent).toContain("Skipped charts");
     expect(notesSection.textContent).toContain("2");
-    expect(notesSection.textContent).toContain("Table-level shading");
+    expect(notesSection.textContent).toContain("Text border");
     expect(notesSection.textContent).toContain("3");
     expect(notesSection.textContent).not.toContain(
       "Approximated styles or features",
@@ -356,12 +356,12 @@ describe("Document Fidelity UI", () => {
           label: "Approximated styles or features",
           count: 3,
           degraded: false,
-          details: [{ label: "Table-level shading", count: 3 }],
+          details: [{ label: "Text border", count: 3 }],
         },
       ],
     });
     expect(multiPopover.textContent).toContain(
-      "Table-level shading was approximated — layout may differ slightly.",
+      "Text border was approximated — layout may differ slightly.",
     );
 
     // Missing glyphs only -> "Missing glyphs" label

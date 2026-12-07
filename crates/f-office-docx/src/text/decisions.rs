@@ -773,6 +773,7 @@ impl ShaperSettings {
         };
         RunLines {
             under,
+            under_color: None,
             through,
             change_bar,
         }

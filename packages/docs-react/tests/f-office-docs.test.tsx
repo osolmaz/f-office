@@ -455,6 +455,9 @@ describe("<DocsProvider> composable custom header", () => {
     await user.keyboard("{Escape}");
 
     await user.click(screen.getByRole("button", { name: "Theme: Dark" }));
+    await user.click(
+      await screen.findByRole("menuitemradio", { name: "System" }),
+    );
     expect(onThemeChange).toHaveBeenCalledWith("system");
   });
 

@@ -7,14 +7,15 @@ use super::line::height::{
     text_baseline, text_below_object, text_end, twips_rest,
 };
 use super::line::shift::{
-    AutoSpaceSpread, CenteredEnd, MarkShrink, MarkSides, Shift, SpaceShares, aligned_as_last,
-    centered_end_mode15, compressed_marks, compressed_marks_and_auto_space, east_asian_gap_spread,
-    end_mark_blank, end_mark_share, inner_mark_shrink_before, inner_shrink_capacity, shift,
-    spread_over_gaps, widen_end_mark_room,
+    AutoSpaceSpread, CenteredEnd, GapSpreadMode, MarkShrink, MarkSides, Shift, SpaceShares,
+    aligned_as_last, centered_end_mode15, compressed_marks, compressed_marks_and_auto_space,
+    distribute_gap_spread, east_asian_gap_spread, end_mark_blank, end_mark_share,
+    inner_mark_shrink_before, inner_shrink_capacity, shift, spread_gap_in, spread_over_gaps,
+    widen_end_mark_room,
 };
 use super::measure::{
-    JUSTIFIED_SHRINK, WORD_PERFECT_SHRINK, balanced_spaces, place_in_paragraph, shrink,
-    spaces_beside_east_asian,
+    JUSTIFIED_SHRINK, WORD_PERFECT_SHRINK, balanced_spaces, balanced_spaces_with_fields,
+    place_in_paragraph, shrink, spaces_beside_east_asian,
 };
 use super::paragraph::{Previous, gap, holds_glyph_besides_ascii_space};
 use super::testing::plain_line_box;
@@ -1785,7 +1786,8 @@ fn a_tab_to_a_left_stop_past_the_line_end_takes_the_target_s_choice_from_mode_15
     let to_line_end = |target, value| {
         let quirks = crate::layout::testing::on_base_with(|p| p.with_variant(target)).1;
         let rules = ModeRules::of(CompatibilityMode::read(value));
-        super::decisions::line_breaking(&quirks, rules).left_stops_to_line_end
+        super::decisions::line_breaking(&quirks, rules, crate::styles::CompatFlag::Off)
+            .left_stops_to_line_end
     };
     for value in [Some(15), Some(16)] {
         assert!(to_line_end(LeftStopPastEnd::ToLineEnd, value));
@@ -1794,6 +1796,29 @@ fn a_tab_to_a_left_stop_past_the_line_end_takes_the_target_s_choice_from_mode_15
         assert!(!to_line_end(LeftStopPastEnd::ToLineEnd, value));
     }
     assert!(!to_line_end(LeftStopPastEnd::ToStop, Some(15)));
+    let quirks = crate::layout::testing::on_base().1;
+    let trail = |value, flag| {
+        super::decisions::line_breaking(
+            &quirks,
+            ModeRules::of(CompatibilityMode::read(value)),
+            flag,
+        )
+        .trail_spaces
+    };
+    assert_eq!(
+        (
+            trail(None, crate::styles::CompatFlag::On),
+            trail(Some(14), crate::styles::CompatFlag::On),
+            trail(Some(15), crate::styles::CompatFlag::On),
+            trail(Some(14), crate::styles::CompatFlag::Off),
+        ),
+        (
+            crate::lines::TrailSpaces::Wrap,
+            crate::lines::TrailSpaces::Wrap,
+            crate::lines::TrailSpaces::Hang,
+            crate::lines::TrailSpaces::Hang,
+        )
+    );
 }
 
 #[test]
@@ -2122,7 +2147,7 @@ fn keeps_latin_spaces_and_spaces_beyond_a_tab() {
 
 #[test]
 fn balanced_spaces_matches_consecutive_leading_break_cjk_and_nbsp_rules() {
-    let cases: [(&str, &[(usize, bool)]); 14] = [
+    let cases: [(&str, &[(usize, bool)]); 19] = [
         ("A B", &[]),
         ("A  B", &[(1, false), (2, false)]),
         (" A", &[(0, false)]),
@@ -2133,6 +2158,11 @@ fn balanced_spaces_matches_consecutive_leading_break_cjk_and_nbsp_rules() {
         ("文 字", &[(1, true)]),
         ("文  字", &[(1, false), (2, false)]),
         ("A\u{00A0}B", &[]),
+        ("A\u{00A0}", &[(1, false)]),
+        ("A\u{00A0}\nB", &[(1, false)]),
+        ("A\u{00A0}\tB", &[]),
+        ("\u{00A0}", &[]),
+        ("文\u{00A0}", &[]),
         ("A\u{00A0}\u{00A0}B", &[(1, false), (2, false)]),
         ("\u{00A0}\u{00A0}B", &[]),
         ("文\u{00A0}\u{00A0}字", &[]),
@@ -2154,6 +2184,17 @@ fn balanced_spaces_matches_consecutive_leading_break_cjk_and_nbsp_rules() {
         assert_eq!(got, expected, "case {text:?}");
     }
 
+    // Spaces in right-to-left (`w:rtl`) runs are not balanced.
+    let rtl_pieces: Vec<Piece> = "A  B"
+        .chars()
+        .map(|ch| {
+            let mut g = Glyph::plain(FaceIndex::nth(0), ch);
+            g.direction = crate::text::RunDirection::of(true, None);
+            Piece::Glyph(g)
+        })
+        .collect();
+    assert_eq!(balanced_spaces(&rtl_pieces), Vec::new());
+
     // Ligature continuations (`part: true`) and zero-width anchors do not act as line starts.
     let mut lig = Glyph::plain(FaceIndex::nth(0), 'i');
     lig.part = true;
@@ -2165,6 +2206,101 @@ fn balanced_spaces_matches_consecutive_leading_break_cjk_and_nbsp_rules() {
         Piece::Glyph(Glyph::plain(FaceIndex::nth(0), 'x')),
     ];
     assert_eq!(balanced_spaces(&pieces), Vec::new());
+
+    // Single plain spaces immediately adjacent to dynamic page-number fields (`PAGE`/`NUMPAGES`)
+    // balance on both sides, while ordinary spaces elsewhere in the same paragraph do not.
+    let hdr_pieces: Vec<Piece> = "a b 1 of 2 c"
+        .chars()
+        .map(|ch| Piece::Glyph(Glyph::plain(FaceIndex::nth(0), ch)))
+        .collect();
+    let hdr_got: Vec<usize> = balanced_spaces_with_fields(&hdr_pieces, &[4..5, 9..10])
+        .into_iter()
+        .map(|s| s.index)
+        .collect();
+    assert_eq!(hdr_got, vec![3, 5, 8, 10]);
+}
+
+#[test]
+fn balanced_spaces_skips_run_leading_no_break_spaces() {
+    let balanced_idx = |runs: &[&str]| -> Vec<usize> {
+        let pieces: Vec<Piece> = runs
+            .iter()
+            .flat_map(|run| {
+                run.chars().enumerate().map(|(i, ch)| {
+                    let mut g = Glyph::plain(FaceIndex::nth(0), ch);
+                    g.starts_run = i == 0;
+                    Piece::Glyph(g)
+                })
+            })
+            .collect();
+        balanced_spaces(&pieces)
+            .into_iter()
+            .map(|s| s.index)
+            .collect()
+    };
+    let cases: [(&[&str], &[usize]); 12] = [
+        (&["AA", "\u{00A0}\u{00A0}\u{00A0}"], &[]),
+        (&["AA", "\u{00A0}\u{00A0}", "BB"], &[]),
+        (&["A", "A\u{00A0}\u{00A0}"], &[2, 3]),
+        (&["AA\u{00A0}\u{00A0}", "\u{00A0}\u{00A0}\u{00A0}"], &[2, 3]),
+        (&["AA\u{00A0}", "\u{00A0}", "BB"], &[2]),
+        (&["AA ", "\u{00A0}\u{00A0}", "BB"], &[2]),
+        (&["AA", "\u{00A0}\u{00A0} ", "BB"], &[4]),
+        (&["AA", " \u{00A0}\u{00A0}", "BB"], &[2, 3, 4]),
+        (&["AA", "\u{00A0} \u{00A0}", "BB"], &[3, 4]),
+        (&["AA", "  ", "BB"], &[2, 3]),
+        (&["AA ", " ", "BB"], &[2, 3]),
+        (&["AA", "\u{00A0}\u{00A0}", "\u{00A0}\u{00A0}", "BB"], &[]),
+    ];
+    for (runs, expected) in cases {
+        assert_eq!(balanced_idx(runs), expected, "runs {runs:?}");
+    }
+}
+
+#[test]
+fn space_balance_gates_literal_non_east_asian_charset_on_cjk_text() {
+    let mut quirks = crate::profile::Profile::base().quirks();
+    quirks.east_asian_auto_space = crate::quirks::EastAsianAutoSpace::AverageWidthHalf;
+    let settings = crate::styles::Settings {
+        full_width_spacing: crate::styles::FullWidthSpacing::Twice,
+        ..crate::styles::Settings::default()
+    };
+    let active = super::decisions::SpaceBalance::ConsecutiveAndLeading {
+        width_share_mode: true,
+    };
+    assert_eq!(
+        super::decisions::space_balance(
+            &quirks,
+            &settings,
+            crate::text::EastAsianDefault::LiteralEastAsian,
+            true,
+            false,
+            (false, true),
+        ),
+        active
+    );
+    assert_eq!(
+        super::decisions::space_balance(
+            &quirks,
+            &settings,
+            crate::text::EastAsianDefault::LiteralNonEastAsianCharset,
+            true,
+            false,
+            (false, true),
+        ),
+        super::decisions::SpaceBalance::None
+    );
+    assert_eq!(
+        super::decisions::space_balance(
+            &quirks,
+            &settings,
+            crate::text::EastAsianDefault::LiteralNonEastAsianCharset,
+            true,
+            true,
+            (false, true),
+        ),
+        active
+    );
 }
 
 /// A line of `text` whose characters are 10 wide.
@@ -2187,12 +2323,13 @@ fn line_of(text: &str) -> Line {
 
 #[test]
 fn tells_the_lines_that_hold_a_glyph_besides_white_space_or_besides_the_ascii_space() {
-    // (text, a glyph besides white space, a glyph besides the ASCII space): they differ on a
-    // line of only no-break, ideographic or other Unicode spaces.
+    // (text, a glyph besides white space, a glyph besides the ASCII space): no-break space
+    // (`U+00A0`) counts as a glyph for both, while ideographic and other Unicode spaces only count
+    // as besides the ASCII space.
     let cases = [
         ("", false, false),
         ("   ", false, false),
-        ("\u{00A0}\u{00A0}", false, true),
+        ("\u{00A0}\u{00A0}", true, true),
         ("\u{3000}", false, true),
         (" \u{2003} ", false, true),
         (" a ", true, true),
@@ -2645,6 +2782,50 @@ fn east_asian_gap_spread_counts_consecutive_balanced_spaces() {
     assert_eq!(
         (gap_free15, sp_free15, gap_free14, sp_free14),
         (u(3), Some(u(16)), u(3), Some(u(10)))
+    );
+}
+
+#[test]
+fn distribute_gap_spread_covers_all_inner_gaps_and_skips_arabic() {
+    let u = Length::from_units;
+    // Single Latin word: 3 inner character gaps (`A|B`, `B|C`, `C|D`), no spaces.
+    let word = line_of("ABCD");
+    assert_eq!(
+        distribute_gap_spread(&word, u(30), None, |_| Length::ZERO),
+        (AutoSpaceSpread::default(), u(10), None)
+    );
+    // Multi-word Latin (`ab cd`): 1 space (width 10, half-cap 5) + 4 inner gaps including both
+    // sides of the space (`a|b`, `b| `, ` |c`, `c|d`).
+    let words = line_of("ab cd");
+    // Spread fitting within Phase-1 space cap stays completely in the space.
+    assert_eq!(
+        distribute_gap_spread(&words, u(5), None, |_| Length::ZERO),
+        (AutoSpaceSpread::default(), Length::ZERO, None)
+    );
+    // Beyond cap: mode 15+ caps space at 5 and spreads 20 across all 4 gaps (5 each);
+    // pre-mode-15 caps space at supplied cap 10 and spreads 16 across all 4 gaps (4 each).
+    assert_eq!(
+        (
+            distribute_gap_spread(&words, u(25), None, |_| Length::ZERO),
+            distribute_gap_spread(&words, u(26), Some(u(10)), |_| Length::ZERO),
+        ),
+        (
+            (AutoSpaceSpread::default(), u(5), Some(u(5))),
+            (AutoSpaceSpread::default(), u(4), Some(u(10))),
+        )
+    );
+    // Arabic cursive joins and gaps adjacent to Arabic glyphs are excluded from AllInner so room
+    // stays on the space rather than splitting Arabic letters.
+    let arabic = line_of("مرحبا بكم");
+    let arabic_gaps = (0..arabic.placed.len())
+        .filter(|&i| spread_gap_in(&arabic, i, GapSpreadMode::AllInner))
+        .count();
+    assert_eq!(
+        (
+            arabic_gaps,
+            distribute_gap_spread(&arabic, u(100), None, |_| Length::ZERO)
+        ),
+        (0, (AutoSpaceSpread::default(), Length::ZERO, None))
     );
 }
 
@@ -4040,6 +4221,95 @@ fn inline_object_alone_on_document_grid_handles_multiple_and_at_least() {
 }
 
 #[test]
+fn short_inline_object_alone_under_at_least_takes_minimum_or_object_height() {
+    use super::testing::{NORMAL, find, lay_out};
+    use crate::ns::{A, WP, WPS};
+    let drawing = |cy_emu: i64| {
+        format!(
+            r#"<w:r><w:drawing><wp:inline xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="127000" cy="{cy_emu}"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        )
+    };
+    let gap = |spacing: &str, middle: &str, mode: Option<u32>| {
+        let body = format!(
+            concat!(
+                r#"<w:p><w:r><w:t>A</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" {spacing}/></w:pPr>{middle}</w:p>"#,
+                r#"<w:p><w:r><w:t>B</w:t></w:r></w:p>"#,
+            ),
+            spacing = spacing,
+            middle = middle,
+        );
+        let list = lay_out(&body, NORMAL, mode);
+        find(&list, 'B').2 - find(&list, 'A').2
+    };
+    let short = drawing(63_500); // 5 pt, shorter than 12 pt Fake font single line
+    let zero_min = r#"w:line="0" w:lineRule="atLeast""#;
+    let mid_min = r#"w:line="160" w:lineRule="atLeast""#;
+    let tall_min = r#"w:line="400" w:lineRule="atLeast""#;
+    for mode in [Some(15), None] {
+        // Under auto, the short inline object takes the font single line; under atLeast,
+        // it takes max(min, object_height) while an empty or text paragraph keeps single.
+        let auto_gap = gap(r#"w:line="240" w:lineRule="auto""#, &short, mode);
+        let zero_obj = gap(zero_min, &short, mode);
+        let mid_obj = gap(mid_min, &short, mode);
+        let tall_obj = gap(tall_min, &short, mode);
+        let zero_empty = gap(zero_min, "", mode);
+        let zero_text = gap(zero_min, "<w:r><w:t>x</w:t></w:r>", mode);
+        assert_eq!(zero_empty, auto_gap);
+        assert_eq!(zero_text, auto_gap);
+        assert!(zero_obj < auto_gap, "{zero_obj} vs {auto_gap}");
+        assert!(mid_obj > zero_obj && mid_obj < auto_gap);
+        assert!(tall_obj > auto_gap);
+    }
+}
+
+#[test]
+fn trailing_spaces_after_overflowing_inline_object_stay_on_line_from_mode_15() {
+    use super::testing::{NORMAL, find, on_base_with, pass_with};
+    use crate::ns::{A, WP, WPS};
+    use crate::numbering::Numbering;
+    use crate::quirks::ObjectLineMultiple;
+    let row_gap = |tail: &str, mode: Option<u32>| {
+        // 301 pt wide x 7 pt tall inline drawing inside a 300 pt (6000 dxa) cell.
+        let rect = format!(
+            r#"<w:drawing><wp:inline xmlns:wp="{WP}" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="3822700" cy="88900"/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"#
+        );
+        let tail_run = if tail.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<w:r><w:t xml:space="preserve">{tail}</w:t></w:r>"#)
+        };
+        let body = format!(
+            concat!(
+                r#"<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/><w:tblLayout w:type="fixed"/>"#,
+                r#"<w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr>"#,
+                r#"<w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="6000"/></w:tblGrid>"#,
+                r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:tcPr><w:tcW w:w="6000" w:type="dxa"/></w:tcPr><w:p><w:r>{rect}</w:r>{tail_run}</w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:p><w:r><w:t>B</w:t></w:r></w:p>"#,
+            ),
+            rect = rect,
+            tail_run = tail_run,
+        );
+        let target = on_base_with(|profile| profile.with_variant(ObjectLineMultiple::ObjectRun));
+        let list = pass_with(&body, (NORMAL, mode), None, Numbering::default(), target).list;
+        find(&list, 'B').2 - find(&list, 'A').2
+    };
+    // Mode 15: trailing spaces stay on line 1 (same height as object alone), while text wraps.
+    let alone_15 = row_gap("", Some(15));
+    assert_eq!(row_gap(" ", Some(15)), alone_15);
+    assert_eq!(row_gap("   ", Some(15)), alone_15);
+    let text_15 = row_gap("x", Some(15));
+    assert!(text_15 > alone_15);
+    // Before mode 15: trailing spaces wrap onto line 2, and the soft-wrapped object-only first
+    // line takes the object's own height (7 pt) rather than the font's single line (12 pt).
+    let space_old = row_gap(" ", None);
+    let text_old = row_gap("x", None);
+    assert_eq!(space_old, text_old);
+    assert!(space_old > alone_15 && space_old < text_15);
+}
+
+#[test]
 fn wmf_picture_clips_to_its_shown_box() {
     let mut recs = Vec::new();
     let push_rec = |buf: &mut Vec<u8>, fn_code: u16, params: &[i16]| {
@@ -4218,4 +4488,379 @@ fn places_tall_inline_picture_under_short_multiple_spacing() {
     near(base_low_next - half_low_next, 60);
     near(base_low_y - half_low_y, 30);
     near(half_low_bot - half_low_y, 60);
+}
+
+fn collect_glyph_starts(items: &[f_office_paint::Item], out: &mut Vec<(Length, Length)>) {
+    for item in items {
+        match item {
+            f_office_paint::Item::Glyphs(run) => {
+                if let Some(g) = run.glyphs.first() {
+                    out.push((g.x, g.y));
+                }
+            }
+            f_office_paint::Item::Group(group) => collect_glyph_starts(&group.items, out),
+            _ => {}
+        }
+    }
+}
+
+fn floating_table_case(
+    ctxt: bool,
+    cell_style: &str,
+    tblp_y: i32,
+    width: u32,
+) -> Vec<(Length, Length)> {
+    let styles = r#"
+        <w:docDefaults>
+            <w:pPrDefault><w:pPr>
+                <w:spacing w:after="160" w:line="240" w:lineRule="auto"/>
+            </w:pPr></w:pPrDefault>
+        </w:docDefaults>
+        <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+            <w:name w:val="Normal"/>
+        </w:style>
+        <w:style w:type="paragraph" w:styleId="Heading1">
+            <w:name w:val="heading 1"/>
+            <w:basedOn w:val="Normal"/>
+        </w:style>
+    "#;
+    let cx = if ctxt { "<w:contextualSpacing/>" } else { "" };
+    let cs = if cell_style == "Normal" {
+        String::new()
+    } else {
+        format!(r#"<w:pStyle w:val="{cell_style}"/>"#)
+    };
+    let body = format!(
+        r#"
+        <w:p><w:pPr>{cx}</w:pPr><w:r><w:t>A</w:t></w:r></w:p>
+        <w:tbl>
+            <w:tblPr>
+                <w:tblpPr w:leftFromText="141" w:rightFromText="141"
+                          w:vertAnchor="text" w:horzAnchor="margin"
+                          w:tblpX="0" w:tblpY="{tblp_y}"/>
+                <w:tblW w:w="{width}" w:type="dxa"/>
+            </w:tblPr>
+            <w:tblGrid><w:gridCol w:w="{width}"/></w:tblGrid>
+            <w:tr><w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>
+                <w:p><w:pPr>{cs}{cx}</w:pPr><w:r><w:t>T</w:t></w:r></w:p>
+            </w:tc></w:tr>
+        </w:tbl>
+        <w:p><w:pPr>{cx}</w:pPr><w:r><w:t>B</w:t></w:r></w:p>
+        <w:sectPr>
+            <w:pgSz w:w="11906" w:h="16838"/>
+            <w:pgMar w:top="1440" w:right="1153" w:bottom="1440" w:left="1153"/>
+        </w:sectPr>"#
+    );
+    let bytes = crate::testing::WordParts::word_part(
+        crate::testing::docx(&body),
+        "styles",
+        "styles",
+        "styles.xml",
+        "styles",
+        styles,
+    )
+    .zip()
+    .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout(
+        &package,
+        (&super::testing::Fake, &crate::ArtPictures::new()),
+        &crate::Options::default(),
+    )
+    .unwrap()
+    .value;
+    let mut out = Vec::new();
+    collect_glyph_starts(list.pages()[0].items(), &mut out);
+    out
+}
+
+#[test]
+fn floating_table_contextual_spacing_and_body_upward_wrap() {
+    // Contextual spacing drops the 8 pt after-space before a floating table whose first cell
+    // shares the preceding style, and keeps it when the first cell has a different style.
+    let kept = floating_table_case(false, "Normal", 0, 9600);
+    let dropped = floating_table_case(true, "Normal", 0, 9600);
+    let diff_cell = floating_table_case(true, "Heading1", 0, 9600);
+    assert_eq!((kept.len(), dropped.len(), diff_cell.len()), (3, 3, 3));
+    let pt = |n: i64| Length::from_units(n * Length::UNITS_PER_POINT);
+    assert!(
+        (kept[1].1 - dropped[1].1 - pt(8)).units().abs() < Length::UNITS_PER_POINT / 2,
+        "matching first cell should drop 8 pt after-space: kept={kept:?}, dropped={dropped:?}"
+    );
+    assert_eq!(diff_cell[1].1, kept[1].1);
+
+    // A full-width body text-anchored floating table with negative tblpY overlapping paragraph A
+    // stays pinned above and pushes paragraph A below the table.
+    let upward = floating_table_case(true, "Normal", -52, 9600);
+    assert_eq!(upward.len(), 3);
+    assert!(upward[1].1 < upward[0].1 && upward[0].1 < upward[2].1);
+
+    // A narrow negative-tblpY body table wraps A beside it to the right.
+    let narrow = floating_table_case(true, "Normal", -52, 4000);
+    assert_eq!(narrow.len(), 3);
+    assert!(narrow[0].0 > narrow[1].0 + pt(150));
+}
+
+fn justified_math_line_gaps(ea_attr: &str) -> Vec<i64> {
+    let styles = format!(
+        r#"
+        <w:docDefaults>
+            <w:rPrDefault><w:rPr>
+                <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" {ea_attr}/>
+                <w:sz w:val="22"/><w:szCs w:val="22"/>
+            </w:rPr></w:rPrDefault>
+        </w:docDefaults>
+        <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+            <w:name w:val="Normal"/>
+        </w:style>"#
+    );
+    let body = r#"
+        <w:p>
+            <w:pPr><w:jc w:val="both"/></w:pPr>
+            <w:r><w:t xml:space="preserve">aa bb </w:t></w:r>
+            <m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+                <m:r><m:t>x</m:t></m:r>
+            </m:oMath>
+            <w:r><w:t xml:space="preserve"> cc dd eeeeeeeeeeeeeeeeee</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+            <w:pgSz w:w="4200" w:h="15840"/>
+            <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+        </w:sectPr>"#;
+    let settings = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>"#;
+    let bytes = crate::testing::WordParts::word_part(
+        crate::testing::WordParts::word_part(
+            crate::testing::docx(body),
+            "styles",
+            "styles",
+            "styles.xml",
+            "styles",
+            &styles,
+        ),
+        "settings",
+        "settings",
+        "settings.xml",
+        "settings",
+        settings,
+    )
+    .zip()
+    .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout(
+        &package,
+        (&super::testing::Fake, &crate::ArtPictures::new()),
+        &crate::Options::default(),
+    )
+    .unwrap()
+    .value;
+    let mut first_y = None;
+    let mut xs = Vec::new();
+    for item in list.pages()[0].items() {
+        if let f_office_paint::Item::Glyphs(run) = item {
+            for gl in &run.glyphs {
+                let y = *first_y.get_or_insert(gl.y);
+                if (gl.y - y).units().abs() < Length::UNITS_PER_POINT {
+                    xs.push(gl.x.units());
+                }
+            }
+        }
+    }
+    xs.windows(2).map(|w| w[1] - w[0]).collect()
+}
+
+#[test]
+fn east_asian_default_defers_spaces_beside_inline_equation_to_phase_3() {
+    // Line 1 carries "aa bb x cc dd"; pick the 4 inter-word gaps (> 200_000 half-EMUs) and
+    // compare the 2 gaps surrounding 'x' against the 2 outer word gaps.
+    let latin = justified_math_line_gaps(r#"w:eastAsia="Times New Roman""#);
+    let ea_attr = format!(r#"w:eastAsia="{}""#, super::testing::EAST_ASIAN_FAKE);
+    let east_asian = justified_math_line_gaps(&ea_attr);
+    assert_eq!(latin.len(), east_asian.len());
+    let word_gaps =
+        |gaps: &[i64]| -> Vec<i64> { gaps.iter().copied().filter(|&g| g > 200_000).collect() };
+    let lg = word_gaps(&latin);
+    let eg = word_gaps(&east_asian);
+    assert_eq!((lg.len(), eg.len()), (4, 4), "latin={lg:?}, ea={eg:?}");
+    // Latin default: all 4 spaces stretch equally (outer == inner beside equation).
+    assert!(
+        (lg[0] - lg[1]).abs() < Length::UNITS_PER_POINT / 2
+            && (lg[3] - lg[2]).abs() < Length::UNITS_PER_POINT / 2,
+        "latin default should stretch all spaces equally: {lg:?}"
+    );
+    // East Asian default: spaces beside the inline equation skip Phase 1 and trail outer spaces.
+    assert!(
+        eg[0] > eg[1] + Length::UNITS_PER_POINT / 2 && eg[3] > eg[2] + Length::UNITS_PER_POINT / 2,
+        "East Asian default should leave math-adjacent spaces narrower than outer spaces: {eg:?}"
+    );
+}
+
+#[test]
+fn html_div_margins_indent_and_collapse_at_div_boundaries() {
+    use crate::testing::WordParts;
+    let web = concat!(
+        r#"<w:divs>"#,
+        r#"<w:div w:id="1"><w:marLeft w:val="240"/><w:marTop w:val="240"/><w:marBottom w:val="360"/>"#,
+        r#"<w:divsChild><w:div w:id="2"><w:marLeft w:val="360"/><w:marTop w:val="160"/>"#,
+        r#"<w:marBottom w:val="160"/></w:div></w:divsChild></w:div>"#,
+        r#"</w:divs>"#,
+    );
+    let body = concat!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="160" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:divId w:val="1"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:divId w:val="1"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:divId w:val="2"/><w:ind w:left="120"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>"#,
+    );
+    let bytes = crate::testing::docx(body)
+        .plain_styles()
+        .word_part("w1", "webSettings", "webSettings.xml", "webSettings", web)
+        .zip()
+        .unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout(
+        &package,
+        (&super::testing::Fake, &crate::ArtPictures::new()),
+        &crate::Options::default(),
+    )
+    .unwrap()
+    .value;
+    let pts: Vec<(i64, i64)> = list.pages()[0]
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            f_office_paint::Item::Glyphs(run) => {
+                run.glyphs.first().map(|g| (g.x.units(), g.y.units()))
+            }
+            _ => None,
+        })
+        .collect();
+    let [(ax, ay), (bx, by), (cx, cy), (dx, dy), (ex, ey)] = pts.as_slice() else {
+        panic!("expected 5 lines, got {pts:?}");
+    };
+    let pt = |n| Length::from_points(n).unwrap().units();
+    let checks = [
+        // Horizontal indents: div 1 adds 12 pt; div 2 inside div 1 + ind left 6 pt adds 36 pt.
+        (bx - ax, pt(12)),
+        (cx - ax, pt(12)),
+        (dx - ax, pt(36)),
+        (ex - ax, pt(0)),
+        // Vertical steps (12 pt exact line height):
+        // A->B: max(after 8pt, div1 top 12pt) = 12pt -> 24pt; B->C: same div -> 12pt;
+        // C->D: enter div2 top 8pt -> 20pt; D->E: exit div2(8pt)+div1(18pt) -> max 18pt -> 30pt.
+        (by - ay, pt(24)),
+        (cy - by, pt(12)),
+        (dy - cy, pt(20)),
+        (ey - dy, pt(30)),
+    ];
+    assert!(
+        checks
+            .iter()
+            .all(|&(actual, expected)| (actual - expected).abs() < Length::UNITS_PER_TWIP),
+        "unexpected div layout steps: {checks:?}"
+    );
+}
+
+#[test]
+fn center_group_display_math_aligns_broken_lines_to_widest_line_left_edge() {
+    use crate::testing::WordParts;
+    let body = concat!(
+        r#"<w:p><m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath>"#,
+        r#"<m:r><m:t>a</m:t></m:r><m:r><w:br/></m:r><m:r><m:t>aaaa</m:t></m:r>"#,
+        r#"</m:oMath></m:oMathPara></w:p>"#,
+    );
+    let bytes = crate::testing::docx(body).plain_styles().zip().unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout(
+        &package,
+        (&super::testing::Fake, &crate::ArtPictures::new()),
+        &crate::Options::default(),
+    )
+    .unwrap()
+    .value;
+    let xs: Vec<i64> = list.pages()[0]
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            f_office_paint::Item::Glyphs(run) => run.glyphs.first().map(|g| g.x.units()),
+            _ => None,
+        })
+        .collect();
+    let [x1, x2] = xs.as_slice() else {
+        panic!("expected 2 display lines, got {xs:?}");
+    };
+    // Both lines start at the centered left edge of the wider second line (not independently centered).
+    assert!(
+        (x1 - x2).abs() <= Length::UNITS_PER_POINT / 4,
+        "centerGroup lines diverged: x1={x1}, x2={x2}"
+    );
+}
+
+fn first_glyph_xs(body: &str) -> Vec<i64> {
+    use crate::testing::WordParts;
+    let bytes = crate::testing::docx(body).plain_styles().zip().unwrap();
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout(
+        &package,
+        (&super::testing::Fake, &crate::ArtPictures::new()),
+        &crate::Options::default(),
+    )
+    .unwrap()
+    .value;
+    list.pages()[0]
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            f_office_paint::Item::Glyphs(run) => run.glyphs.first().map(|g| g.x.units()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn mixed_paragraph_br_isolated_equations_take_display_alignment_and_center_group() {
+    let m = r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#;
+    // Text + w:br + two oMathPara (centerGroup) + internal trailing w:br + text:
+    let body = format!(
+        concat!(
+            "<w:p><w:r><w:t>Intro</w:t></w:r><w:r><w:br/></w:r>",
+            "<m:oMathPara {m}><m:oMath><m:r><m:t>aaaa</m:t></m:r><m:r><w:br/></m:r></m:oMath>",
+            "<m:oMath><m:r><m:t>a</m:t></m:r><m:r><w:br/></m:r></m:oMath></m:oMathPara>",
+            "<w:r><w:t>After</w:t></w:r></w:p>",
+        ),
+        m = m
+    );
+    let xs = first_glyph_xs(&body);
+    let [x_intro, x_eq1, x_eq2, x_after] = xs.as_slice() else {
+        panic!("expected 4 lines, got {xs:?}");
+    };
+    let tol = Length::UNITS_PER_POINT / 4;
+    assert!(
+        (x_intro - x_after).abs() <= tol
+            && *x_eq1 > x_intro + Length::UNITS_PER_POINT * 20
+            && (x_eq1 - x_eq2).abs() <= tol,
+        "unexpected mixed-paragraph xs: {xs:?}"
+    );
+}
+
+#[test]
+fn mixed_paragraph_bare_omath_after_br_centers_while_cr_stays_left() {
+    let m = r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#;
+    let body = format!(
+        concat!(
+            "<w:p><w:r><w:t>A</w:t></w:r><w:r><w:br/></w:r>",
+            "<m:oMath {m}><m:r><m:t>x</m:t></m:r></m:oMath></w:p>",
+            "<w:p><w:r><w:t>B</w:t></w:r><w:r><w:cr/></w:r>",
+            "<m:oMathPara {m}><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath></m:oMathPara></w:p>",
+        ),
+        m = m
+    );
+    let xs = first_glyph_xs(&body);
+    let [x_a, x_bare, x_b, x_after_cr] = xs.as_slice() else {
+        panic!("expected 4 lines, got {xs:?}");
+    };
+    let tol = Length::UNITS_PER_POINT / 4;
+    assert!(
+        *x_bare > x_a + Length::UNITS_PER_POINT * 20 && (x_after_cr - x_b).abs() <= tol,
+        "bare oMath after w:br should center while oMathPara after w:cr stays left: {xs:?}"
+    );
 }

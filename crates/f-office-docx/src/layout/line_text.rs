@@ -261,9 +261,11 @@ fn piece_char(piece: &Piece) -> Option<char> {
         | Piece::DropDownEnd(_)
         | Piece::Comment(_)
         | Piece::Anchor(_)
+        | Piece::DisplayLine(_)
         | Piece::Strut(_)
         | Piece::Clear
         | Piece::Rule { .. }
+        | Piece::BorderPad(_)
         | Piece::Shift(_)
         | Piece::Advance(_)
         | Piece::Bar { .. }

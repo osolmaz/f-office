@@ -1,0 +1,621 @@
+//! Shared line-wrapping helpers for chart labels (category labels, data labels, legend entries,
+//! and chart / axis titles).
+
+use f_office_units::Length;
+
+/// How [`wrap_text`] handles an unbreakable token wider than the line limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Overwide {
+    /// Fail the wrap with [`WrapOutcome::Wider`] (used when over-wide upright labels fall back to
+    /// turned labels or stay unwrapped).
+    Fail,
+    /// Keep the over-wide token intact on its own line.
+    Keep,
+    /// Break the over-wide token between characters into maximal fitting pieces (at least one
+    /// character each), letting subsequent tokens append onto the last piece.
+    SplitChars,
+}
+
+/// Where [`wrap_text`] splits a label into breakable pieces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BreakMode {
+    /// Break at ASCII spaces only.
+    Spaces,
+    /// Break at ASCII spaces and after internal ASCII hyphens (`'-'` with bytes on both sides).
+    SpacesAndHyphens,
+    /// Split on embedded `'\n'` paragraphs first (stripping trailing `'\r'`, and trailing `' '`
+    /// when keeping empty tokens), then break at ASCII spaces.
+    NewlinesAndSpaces,
+}
+
+/// Whether [`wrap_text`] keeps empty tokens from consecutive, leading, or trailing spaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EmptyTokens {
+    /// Keep empty tokens (preserving consecutive/trailing spaces on single-line labels).
+    Keep,
+    /// Skip empty tokens.
+    Skip,
+}
+
+/// Fast-path handling before tokenizing a label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WholeFit {
+    /// Always tokenize and pack.
+    Tokenize,
+    /// Return the full text unchanged when it already fits within the limit.
+    KeepIfFits,
+    /// Return an empty line list for `""`, and otherwise keep the full text when it fits.
+    EmptyNoneOrKeepIfFits,
+}
+
+/// Wrapping rules for plain-text chart labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WrapRules {
+    /// Break opportunities (`'\n'`, `' '`, internal `'-'`).
+    pub breaks: BreakMode,
+    /// Empty-token handling between spaces.
+    pub empty_tokens: EmptyTokens,
+    /// Fast-path whole-label fit and empty-input handling.
+    pub whole_fit: WholeFit,
+    /// Policy for a single unbreakable token wider than the line limit.
+    pub overwide: Overwide,
+}
+
+impl WrapRules {
+    /// Column/line automatic category labels and data labels: break at `'\n'` and spaces, keep
+    /// empty tokens, preserve trailing spaces on single-line labels, and report [`WrapOutcome::Wider`]
+    /// when a non-empty word exceeds the limit.
+    pub(super) const CATEGORY_OR_DATA: Self = Self {
+        breaks: BreakMode::NewlinesAndSpaces,
+        empty_tokens: EmptyTokens::Keep,
+        whole_fit: WholeFit::Tokenize,
+        overwide: Overwide::Fail,
+    };
+
+    /// Explicit `rot="0"` column/line category labels: break at `'\n'` and spaces, skip empty
+    /// tokens, and keep any single over-wide word intact on its own line.
+    pub(super) const FORCED_UPRIGHT: Self = Self {
+        breaks: BreakMode::NewlinesAndSpaces,
+        empty_tokens: EmptyTokens::Skip,
+        whole_fit: WholeFit::Tokenize,
+        overwide: Overwide::Keep,
+    };
+
+    /// Horizontal bar left-edge category labels: fast-fit whole text, break at spaces and after
+    /// internal hyphens (`'-'`), return no lines for empty text, and keep over-wide tokens intact.
+    pub(super) const LEFT_CATEGORY: Self = Self {
+        breaks: BreakMode::SpacesAndHyphens,
+        empty_tokens: EmptyTokens::Keep,
+        whole_fit: WholeFit::EmptyNoneOrKeepIfFits,
+        overwide: Overwide::Keep,
+    };
+
+    /// Wrapped legend entry names: fast-fit whole text, break at spaces, skip empty tokens, and
+    /// split over-wide words between characters.
+    pub(super) const LEGEND_NAME: Self = Self {
+        breaks: BreakMode::Spaces,
+        empty_tokens: EmptyTokens::Skip,
+        whole_fit: WholeFit::KeepIfFits,
+        overwide: Overwide::SplitChars,
+    };
+
+    /// Vertical (`-90°`) category labels: fast-fit whole text, break at spaces and after internal
+    /// hyphens (`'-'`), return no lines for empty text, and split over-wide tokens between
+    /// characters.
+    pub(super) const VERTICAL_CATEGORY: Self = Self {
+        breaks: BreakMode::SpacesAndHyphens,
+        empty_tokens: EmptyTokens::Keep,
+        whole_fit: WholeFit::EmptyNoneOrKeepIfFits,
+        overwide: Overwide::SplitChars,
+    };
+}
+
+/// Wrapped lines of one label together with the widest measured line width.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WrappedLines {
+    /// Wrapped line strings, in top-to-bottom order.
+    pub lines: Vec<String>,
+    /// Widest measured width among [`Self::lines`] (`Length::ZERO` when empty).
+    pub widest: Length,
+}
+
+/// Outcome of [`wrap_text`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WrapOutcome {
+    /// Wrapped lines and their widest measured width.
+    Lines(WrappedLines),
+    /// A token alone exceeded the limit under [`Overwide::Fail`].
+    Wider,
+}
+
+/// Wraps plain-text `text` into lines whose `measure` is at most `limit` under `rules`, returning
+/// the lines together with their widest measured width so callers never re-measure them. Returns
+/// `None` only when `measure` fails.
+pub(super) fn wrap_text(
+    text: &str,
+    limit: Length,
+    rules: WrapRules,
+    mut measure: impl FnMut(&str) -> Option<Length>,
+) -> Option<WrapOutcome> {
+    if rules.whole_fit == WholeFit::EmptyNoneOrKeepIfFits && text.is_empty() {
+        return Some(WrapOutcome::Lines(WrappedLines::default()));
+    }
+    if matches!(
+        rules.whole_fit,
+        WholeFit::KeepIfFits | WholeFit::EmptyNoneOrKeepIfFits
+    ) {
+        let whole = measure(text)?;
+        if whole <= limit {
+            return Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec![text.to_owned()],
+                widest: whole,
+            }));
+        }
+    }
+    if rules.breaks == BreakMode::NewlinesAndSpaces && text.contains('\n') {
+        return wrap_paragraphs(text, limit, rules, &mut measure);
+    }
+    let single = if rules.breaks == BreakMode::NewlinesAndSpaces
+        && rules.empty_tokens == EmptyTokens::Skip
+    {
+        text.trim_end_matches('\r')
+    } else {
+        text
+    };
+    pack_paragraph(single, limit, rules, &mut measure)
+}
+
+/// Wraps `text` paragraph by paragraph on embedded `'\n'` breaks under `rules`.
+fn wrap_paragraphs(
+    text: &str,
+    limit: Length,
+    rules: WrapRules,
+    measure: &mut impl FnMut(&str) -> Option<Length>,
+) -> Option<WrapOutcome> {
+    let mut lines = Vec::new();
+    let mut widest = Length::ZERO;
+    for para in text.split('\n') {
+        let trimmed = match rules.empty_tokens {
+            EmptyTokens::Keep => para.trim_end_matches(['\r', ' ']),
+            EmptyTokens::Skip => para.trim_end_matches('\r'),
+        };
+        match pack_paragraph(trimmed, limit, rules, measure)? {
+            WrapOutcome::Lines(part) => {
+                widest = widest.max(part.widest);
+                lines.extend(part.lines);
+            }
+            WrapOutcome::Wider => return Some(WrapOutcome::Wider),
+        }
+    }
+    Some(WrapOutcome::Lines(WrappedLines { lines, widest }))
+}
+
+/// Splits one paragraph into `(piece, space_before)` tokens according to `rules`.
+fn paragraph_tokens(para: &str, rules: WrapRules) -> Vec<(&str, bool)> {
+    let mut tokens = Vec::new();
+    for (word_idx, word) in para.split(' ').enumerate() {
+        if rules.empty_tokens == EmptyTokens::Skip && word.is_empty() {
+            continue;
+        }
+        if rules.breaks != BreakMode::SpacesAndHyphens {
+            tokens.push((word, true));
+            continue;
+        }
+        let mut rest = word;
+        let mut space_before = word_idx > 0;
+        while let Some(pos) = rest.find('-') {
+            if pos > 0 && pos + 1 < rest.len() {
+                let (head, tail) = rest.split_at(pos + 1);
+                tokens.push((head, space_before));
+                rest = tail;
+                space_before = false;
+            } else {
+                break;
+            }
+        }
+        tokens.push((rest, space_before));
+    }
+    tokens
+}
+
+/// Greedily packs one paragraph's tokens into lines of width at most `limit`.
+fn pack_paragraph(
+    para: &str,
+    limit: Length,
+    rules: WrapRules,
+    measure: &mut impl FnMut(&str) -> Option<Length>,
+) -> Option<WrapOutcome> {
+    let mut rows: Vec<(String, Length)> = Vec::new();
+    for (piece, space_before) in paragraph_tokens(para, rules) {
+        if try_append(&mut rows, piece, space_before, limit, measure)? {
+            continue;
+        }
+        let piece_w = if piece.is_empty() {
+            Length::ZERO
+        } else {
+            measure(piece)?
+        };
+        match rules.overwide {
+            Overwide::Fail => {
+                if !piece.is_empty() && piece_w > limit {
+                    return Some(WrapOutcome::Wider);
+                }
+                rows.push((piece.to_owned(), piece_w));
+            }
+            Overwide::Keep => rows.push((piece.to_owned(), piece_w)),
+            Overwide::SplitChars if piece_w <= limit => rows.push((piece.to_owned(), piece_w)),
+            Overwide::SplitChars => {
+                rows.extend(split_overwide_chars(piece, limit, measure)?);
+            }
+        }
+    }
+    let widest = rows.iter().map(|(_, w)| *w).max().unwrap_or(Length::ZERO);
+    let lines = rows.into_iter().map(|(line, _)| line).collect();
+    Some(WrapOutcome::Lines(WrappedLines { lines, widest }))
+}
+
+/// Attempts to append `piece` onto the last line in `rows` if it still fits within `limit`.
+fn try_append(
+    rows: &mut [(String, Length)],
+    piece: &str,
+    space_before: bool,
+    limit: Length,
+    measure: &mut impl FnMut(&str) -> Option<Length>,
+) -> Option<bool> {
+    let Some((last, last_w)) = rows.last_mut() else {
+        return Some(false);
+    };
+    let joined = if space_before {
+        format!("{last} {piece}")
+    } else {
+        format!("{last}{piece}")
+    };
+    let joined_w = measure(&joined)?;
+    if joined_w <= limit {
+        *last = joined;
+        *last_w = joined_w;
+        return Some(true);
+    }
+    Some(false)
+}
+
+/// Breaks an over-wide token `word` between characters into maximal pieces of width at most
+/// `limit` (at least one character each), returning each piece with its measured width.
+fn split_overwide_chars(
+    word: &str,
+    limit: Length,
+    measure: &mut impl FnMut(&str) -> Option<Length>,
+) -> Option<Vec<(String, Length)>> {
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    let mut piece_w = Length::ZERO;
+    for character in word.chars() {
+        let mut longer = piece.clone();
+        longer.push(character);
+        let longer_w = measure(&longer)?;
+        if !piece.is_empty() && longer_w > limit {
+            let single = character.to_string();
+            let single_w = measure(&single)?;
+            pieces.push((std::mem::replace(&mut piece, single), piece_w));
+            piece_w = single_w;
+        } else {
+            piece = longer;
+            piece_w = longer_w;
+        }
+    }
+    pieces.push((piece, piece_w));
+    Some(pieces)
+}
+
+/// Truncates `wrapped` to at most `max_lines` lines, appending `'\u{2026}'` to the last kept
+/// line and updating [`WrappedLines::widest`] to the widest pre-ellipsis line width. Fits the
+/// ellipsis within `limit` by dropping whole trailing space- or hyphen-separated tokens first,
+/// falling back to character trimming only when a single token plus ellipsis still exceeds
+/// `limit`. Does nothing if `wrapped.lines.len() <= max_lines`.
+pub(super) fn truncate_with_ellipsis(
+    wrapped: &mut WrappedLines,
+    max_lines: usize,
+    limit: Length,
+    mut measure: impl FnMut(&str) -> Option<Length>,
+) -> Option<()> {
+    if wrapped.lines.len() <= max_lines || max_lines == 0 {
+        return Some(());
+    }
+    wrapped.lines.truncate(max_lines);
+    if let Some(last) = wrapped.lines.last_mut() {
+        let mut base = last.trim_end_matches(' ').to_owned();
+        loop {
+            let candidate = format!("{base}\u{2026}");
+            if base.is_empty() || measure(&candidate)? <= limit {
+                *last = candidate;
+                break;
+            }
+            if let Some(shorter) = drop_last_token(&base) {
+                base = shorter.to_owned();
+            } else {
+                base.pop();
+            }
+        }
+    }
+    let mut widest = Length::ZERO;
+    for line in &wrapped.lines {
+        let bare = line.strip_suffix('\u{2026}').unwrap_or(line);
+        if !bare.is_empty() {
+            widest = widest.max(measure(bare)?);
+        }
+    }
+    wrapped.widest = widest;
+    Some(())
+}
+
+/// Drops the last space- or internal-hyphen-separated token from `text` (preserving a hyphen
+/// before the dropped suffix), or returns `None` when `text` is a single unbreakable token.
+fn drop_last_token(text: &str) -> Option<&str> {
+    let trimmed = text.trim_end_matches(' ');
+    let bytes = trimmed.as_bytes();
+    for (i, &byte) in bytes.iter().enumerate().skip(1).rev() {
+        if byte == b' ' {
+            return trimmed.get(..i).map(|head| head.trim_end_matches(' '));
+        }
+        if byte == b'-' && i + 1 < bytes.len() {
+            return trimmed.get(..=i);
+        }
+    }
+    None
+}
+
+/// Returns `(start, end)` byte ranges of every non-`' '` word in `text`.
+fn word_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while bytes.get(i) == Some(&b' ') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes.get(i) != Some(&b' ') {
+            i += 1;
+        }
+        if start < i {
+            spans.push((start, i));
+        }
+    }
+    spans
+}
+
+/// Greedily packs ASCII-space-delimited words of `text` into lines whose `measure(start, end)` is
+/// at most `limit`, preserving leading spaces on the first line and consecutive spaces between
+/// words on the same line. Returns `(line_start, line_end, next_word_start)` byte indices for each
+/// line, or `None` if `text` has no words, `measure` fails, or any single word exceeds `limit`.
+pub(super) fn wrap_word_spans(
+    text: &str,
+    limit: Length,
+    mut measure: impl FnMut(usize, usize) -> Option<Length>,
+) -> Option<Vec<(usize, usize, Option<usize>)>> {
+    let spans = word_spans(text);
+    if spans.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < spans.len() {
+        let line_start = if start == 0 { 0 } else { spans.get(start)?.0 };
+        let mut end = start;
+        let mut line_end = spans.get(end)?.1;
+        if measure(line_start, line_end)? > limit {
+            return None;
+        }
+        while let Some(&(_, next_end)) = spans.get(end + 1) {
+            if measure(line_start, next_end)? > limit {
+                break;
+            }
+            line_end = next_end;
+            end += 1;
+        }
+        let next_start = spans.get(end + 1).map(|&(s, _)| s);
+        lines.push((line_start, line_end, next_start));
+        start = end + 1;
+    }
+    Some(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt(count: i64) -> Length {
+        Length::from_points(count).unwrap_or(Length::ZERO)
+    }
+
+    fn chars_pt(text: &str) -> Option<Length> {
+        Length::from_points(i64::try_from(text.chars().count()).ok()?)
+    }
+
+    #[test]
+    fn wraps_category_and_data_labels_with_newlines_and_overwide_failure() {
+        assert_eq!(
+            wrap_text(
+                "Alpha Beta\nGamma  ",
+                pt(10),
+                WrapRules::CATEGORY_OR_DATA,
+                chars_pt
+            ),
+            Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec!["Alpha Beta".into(), "Gamma".into()],
+                widest: pt(10),
+            }))
+        );
+        // Single-line trailing space is preserved when it fits.
+        assert_eq!(
+            wrap_text("Q1 ", pt(4), WrapRules::CATEGORY_OR_DATA, chars_pt),
+            Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec!["Q1 ".into()],
+                widest: pt(3),
+            }))
+        );
+        // Word wider than box triggers Overwide::Fail.
+        assert_eq!(
+            wrap_text("Longword ok", pt(4), WrapRules::CATEGORY_OR_DATA, chars_pt),
+            Some(WrapOutcome::Wider)
+        );
+    }
+
+    #[test]
+    fn wraps_forced_upright_keeping_overwide_and_skipping_empty_words() {
+        assert_eq!(
+            wrap_text(
+                "Superwide  ok\r\nNext  line",
+                pt(6),
+                WrapRules::FORCED_UPRIGHT,
+                chars_pt,
+            ),
+            Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec![
+                    "Superwide".into(),
+                    "ok".into(),
+                    "Next".into(),
+                    "line".into()
+                ],
+                widest: pt(9),
+            }))
+        );
+    }
+
+    #[test]
+    fn wraps_left_category_at_spaces_and_internal_hyphens() {
+        assert_eq!(
+            wrap_text("", pt(6), WrapRules::LEFT_CATEGORY, chars_pt),
+            Some(WrapOutcome::Lines(WrappedLines::default()))
+        );
+        assert_eq!(
+            wrap_text(
+                "Alpha-Beta-Gamma",
+                pt(11),
+                WrapRules::LEFT_CATEGORY,
+                chars_pt
+            ),
+            Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec!["Alpha-Beta-".into(), "Gamma".into()],
+                widest: pt(11),
+            }))
+        );
+        // Leading/trailing hyphen is not an internal break; overwide piece stays intact.
+        assert_eq!(
+            wrap_text("-LongToken-", pt(5), WrapRules::LEFT_CATEGORY, chars_pt),
+            Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec!["-LongToken-".into()],
+                widest: pt(11),
+            }))
+        );
+    }
+
+    #[test]
+    fn wraps_legend_names_with_fast_fit_and_character_splitting() {
+        assert_eq!(
+            wrap_text("North  Coast", pt(12), WrapRules::LEGEND_NAME, chars_pt),
+            Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec!["North  Coast".into()],
+                widest: pt(12),
+            }))
+        );
+        assert_eq!(
+            wrap_text("Southern Ex", pt(6), WrapRules::LEGEND_NAME, chars_pt),
+            Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec!["Southe".into(), "rn Ex".into()],
+                widest: pt(6),
+            }))
+        );
+        assert_eq!(
+            wrap_text("Ab", Length::ZERO, WrapRules::LEGEND_NAME, chars_pt),
+            Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec!["A".into(), "b".into()],
+                widest: pt(1),
+            }))
+        );
+    }
+
+    #[test]
+    fn wraps_title_word_spans_preserving_leading_and_internal_spaces() {
+        let text = "  Foo  Bar Baz";
+        let spans = wrap_word_spans(text, pt(10), |s, e| chars_pt(&text[s..e])).unwrap();
+        let pieces: Vec<&str> = spans.iter().map(|&(s, e, _)| &text[s..e]).collect();
+        assert_eq!(pieces, vec!["  Foo  Bar", "Baz"]);
+        assert_eq!(spans[0].2, Some(11));
+        assert_eq!(spans[1].2, None);
+        assert_eq!(
+            wrap_word_spans("Overwide ok", pt(4), |s, e| chars_pt(&"Overwide ok"[s..e])),
+            None
+        );
+    }
+
+    #[test]
+    fn wraps_vertical_category_at_spaces_hyphens_and_chars() {
+        assert_eq!(
+            wrap_text("", pt(8), WrapRules::VERTICAL_CATEGORY, chars_pt),
+            Some(WrapOutcome::Lines(WrappedLines::default()))
+        );
+        assert_eq!(
+            wrap_text(
+                "Tanger-Tetouan-Al Hoceima",
+                pt(17),
+                WrapRules::VERTICAL_CATEGORY,
+                chars_pt
+            ),
+            Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec!["Tanger-Tetouan-Al".into(), "Hoceima".into()],
+                widest: pt(17),
+            }))
+        );
+        assert_eq!(
+            wrap_text(
+                "Superlongunbreakableword",
+                pt(10),
+                WrapRules::VERTICAL_CATEGORY,
+                chars_pt
+            ),
+            Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec!["Superlongu".into(), "nbreakable".into(), "word".into()],
+                widest: pt(10),
+            }))
+        );
+    }
+
+    #[test]
+    fn truncates_with_ellipsis_at_word_hyphen_and_char_boundaries() {
+        // Fits on max_lines without truncation: untouched.
+        let mut fits = WrappedLines {
+            lines: vec!["Alpha".into(), "Beta".into()],
+            widest: pt(5),
+        };
+        truncate_with_ellipsis(&mut fits, 2, pt(10), chars_pt).unwrap();
+        assert_eq!(fits.lines, vec!["Alpha", "Beta"]);
+
+        // Word-boundary trim so pre-ellipsis + '…' stays <= limit, widest ignores '…'.
+        let mut word_trim = WrappedLines {
+            lines: vec!["2 Regional Transport".into(), "Event".into()],
+            widest: pt(20),
+        };
+        truncate_with_ellipsis(&mut word_trim, 1, pt(20), chars_pt).unwrap();
+        assert_eq!(word_trim.lines, vec!["2 Regional\u{2026}"]);
+        assert_eq!(word_trim.widest, pt(10));
+
+        // Trailing hyphen is dropped with its word, internal hyphen is kept.
+        let mut hyphen_trim = WrappedLines {
+            lines: vec!["Alpha-Beta-Gamma".into(), "Delta".into()],
+            widest: pt(16),
+        };
+        truncate_with_ellipsis(&mut hyphen_trim, 1, pt(16), chars_pt).unwrap();
+        assert_eq!(hyphen_trim.lines, vec!["Alpha-Beta-\u{2026}"]);
+        assert_eq!(hyphen_trim.widest, pt(11));
+
+        // Single overwide token falls back to character trimming.
+        let mut char_trim = WrappedLines {
+            lines: vec!["Superlong".into(), "tail".into()],
+            widest: pt(9),
+        };
+        truncate_with_ellipsis(&mut char_trim, 1, pt(6), chars_pt).unwrap();
+        assert_eq!(char_trim.lines, vec!["Super\u{2026}"]);
+        assert_eq!(char_trim.widest, pt(5));
+    }
+}

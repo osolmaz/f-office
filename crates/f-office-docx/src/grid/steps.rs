@@ -198,6 +198,9 @@ pub struct EdgeSteps {
     /// What the edge check counts beside the next glyph's share of a justified line's free
     /// space, when the glyph is a stretched space ([`Self::with_counted_share`]).
     share: Option<Exact>,
+    /// What [`Self::counted_share`] returned for the glyph placed last, so the step out of a
+    /// stretched space rounds the same counted share to whole dots as the space's own step.
+    before_share: Exact,
     /// Whether the edge check still counts the shares that [`Self::with_counted_share`] gives.
     share_count: ShareCount,
     /// What rounding to whole half-EMUs took from the advances of the current segment's
@@ -209,6 +212,9 @@ pub struct EdgeSteps {
     /// Active `FORMDROPDOWN` inline span being stepped by pure device widths without mutating
     /// the surrounding line's edge-check state.
     drop_down: Option<DropDownSpan>,
+    /// Leading shift (`<= 0`) of the next glyph (e.g., compressed opening punctuation mark),
+    /// stepped in whole dots apart from its unshrunk box start `x - leading_shift`.
+    leading_shift: Length,
 }
 
 /// Accumulated state of a `FORMDROPDOWN` form field's entry while its glyphs are being placed.
@@ -355,7 +361,7 @@ impl EdgeSteps {
     /// What the glyph after the last one placed would add in whole dots on its own for the
     /// extra of [`Self::after_extra`]: the share of a stretched space with which the steps end.
     pub fn pending_extra(&self, device: &Device) -> Length {
-        extra_dots(device, self.extra)
+        extra_dots(device, self.extra, self.before_share)
     }
 
     /// Says that the next glyph carries the character spacing `spacing`, which the edge check
@@ -400,6 +406,12 @@ impl EdgeSteps {
     /// own edge check counts in whole dots on its own.
     pub fn with_extra(&mut self, extra: GlyphExtra) {
         self.stretched = extra;
+    }
+
+    /// Says that the next glyph carries a leading compression shift `shift` (`<= 0`), so its
+    /// unshrunk box starts at `x - shift` and its drawn position shifts by `share_dots(shift)`.
+    pub const fn with_leading_shift(&mut self, shift: Length) {
+        self.leading_shift = shift;
     }
 
     /// Says whether the line's first glyph hands its dot less its exact place on to the glyph
@@ -567,6 +579,7 @@ impl EdgeSteps {
     pub const fn tab(&mut self) {
         self.previous = None;
         self.share_count = self.share_count.restarted();
+        self.before_share = Exact::ZERO;
         self.segment = None;
     }
 
@@ -586,6 +599,7 @@ impl EdgeSteps {
     pub fn gap(&mut self, device: &Device) {
         self.previous = None;
         self.share_count = self.share_count.restarted();
+        self.before_share = Exact::ZERO;
         self.nudge = Length::ZERO;
         self.segment = rule(device).after_gap(self.segment);
     }
@@ -615,6 +629,26 @@ impl EdgeSteps {
                 self.anchor.1 += width;
             }
             self.at_nearest_exact();
+        } else {
+            self.gap(device);
+        }
+    }
+
+    /// Continues across an inline character border pad of whole-dot width `width`, shifting the
+    /// active segment, edge-check anchor, and previous glyph endpoint by `width` so stepping after
+    /// the border edge preserves the exact glyph phase of the preceding text.
+    pub fn after_border_pad(&mut self, device: &Device, width: Length) {
+        if rule(device).continues_after_inline_object() {
+            if let Some(segment) = &mut self.segment {
+                segment.first += width;
+                segment.counted += width;
+                self.anchor.0 += width;
+                self.anchor.1 += width;
+            }
+            if let Some((prev_x, prev_at)) = &mut self.previous {
+                *prev_x += width;
+                *prev_at += width;
+            }
         } else {
             self.gap(device);
         }
@@ -773,6 +807,35 @@ impl EdgeSteps {
         Some(self.place_drop_down(device, bias, next_place, (x, advance)))
     }
 
+    /// Advances or skips segment tracking and accumulates segment rounding/share for the next
+    /// glyph. Note-mark glyphs (`NoteRefStart` / `NoteMarkStep`) do not trigger segment restarts
+    /// or add rounding to the surrounding segment; [`Self::place_note_mark`] advances the active
+    /// segment by `(advance, device_width)` directly.
+    fn segment_step(
+        &mut self,
+        device: &Device,
+        (x, advance): (Length, Length),
+        segment: Length,
+    ) -> (Option<Restart>, Length, Exact, Exact) {
+        if matches!(
+            self.next_place,
+            NextPlace::NoteRefStart | NextPlace::NoteMarkStep
+        ) {
+            let first = self.segment.map_or(x, |s| s.first);
+            let _ = std::mem::take(&mut self.spacing);
+            let _ = std::mem::take(&mut self.counted_extra);
+            let rounding = std::mem::take(&mut self.rounding);
+            let share = self.counted_share();
+            return (None, first, rounding, share);
+        }
+        let (restarted, first, own_excess) = self.next_segment(device, (x, advance), segment);
+        let advance_rounding = std::mem::take(&mut self.rounding);
+        self.segment_rounding = self.segment_rounding.plus(advance_rounding);
+        let share = self.counted_share();
+        self.segment_share = self.segment_share.plus(share);
+        (restarted, first, advance_rounding.plus(own_excess), share)
+    }
+
     /// Places an ordinary (non-`FORMDROPDOWN`) glyph at exact place `x` with advance `advance`.
     fn place_regular(
         &mut self,
@@ -786,7 +849,15 @@ impl EdgeSteps {
         // (`Restart::carried`). A centered or a right-aligned line of this target starts on
         // a dot (`Device::aligned_shift`), so its first glyph has nothing to hand on.
         let starts_line = self.segment.is_none() && self.line_hands_on;
-        let (restarted, first, own_excess) = self.next_segment(device, (x, advance), segment);
+        let lead = std::mem::take(&mut self.leading_shift);
+        let lead_dots = if lead == Length::ZERO {
+            Length::ZERO
+        } else {
+            share_dots(device, lead, Exact::ZERO)
+        };
+        let x_box = x - lead;
+        let (restarted, first, rounding, share) =
+            self.segment_step(device, (x_box, advance + lead), segment);
         // A distance at the drawn size.
         let scale = self.scale;
         let at_drawn_size = move |distance: Length| drawn_distance(scale, distance);
@@ -805,14 +876,8 @@ impl EdgeSteps {
         let without_bias = std::mem::take(&mut self.without_bias);
         let before_without_bias = std::mem::replace(&mut self.before_without_bias, without_bias);
         let unbiased = |without: bool| if without { Length::ZERO } else { bias };
-        let advance_rounding = std::mem::take(&mut self.rounding);
-        self.segment_rounding = self.segment_rounding.plus(advance_rounding);
-        let rounding = advance_rounding.plus(own_excess);
-        // What the edge check counts in the glyph's exact advance: its rounding, and the excess
-        // of a stretched space in the steps' first count.
-        let share = self.counted_share();
-        self.segment_share = self.segment_share.plus(share);
         let counted = rounding.plus(share);
+        let before_share = std::mem::replace(&mut self.before_share, share);
         let extra = std::mem::take(&mut self.extra);
         let stretched = std::mem::take(&mut self.stretched);
         let widens = std::mem::take(&mut self.measured).map_or(Length::ZERO, |(width, alone)| {
@@ -833,40 +898,21 @@ impl EdgeSteps {
         // The own step of a glyph with an extra is its width's step and its extra in
         // whole dots, as the step to the glyph after it counts them.
         let own = step_with(advance - stretched.length(), unbiased(without_bias))
-            + extra_dots(device, stretched);
+            + extra_dots(device, stretched, share);
         let at = match self.previous {
-            None => {
-                let exact = restarted.map_or(x, |restart| restart.place);
-                let carried = restarted.and_then(|restart| restart.carried);
-                let nudge = if restarted.is_none() {
-                    nudge
-                } else {
-                    Length::ZERO
-                };
-                let start_place = exact + carried.unwrap_or(Length::ZERO) + nudge;
-                // A glyph whose counted place was rounded up onto a half dot lies below it, and
-                // goes to the dot below: one half-EMU less moves only a place on a half dot.
-                let at = if restarted.is_some_and(|restart| restart.rounded_up) {
-                    device.snap(start_place - Length::from_units(1))
-                } else {
-                    device.snap(start_place)
-                };
-                self.start_place = Some(start_place);
-                if carried.is_some() || starts_line {
-                    self.start = at - exact;
-                }
-                self.shift = at - tied_place(device, first, x);
-                self.set_first_anchor(next_place, (x, at), (advance, own + widens), counted);
-                self.checked = None;
-                at
-            }
+            None => self.place_segment_start(
+                device,
+                (restarted, starts_line, next_place),
+                (first, x_box, nudge, lead_dots),
+                (advance + lead, own + widens + lead_dots, counted),
+            ),
             Some((exact, drawn)) => {
-                let justified = extra_dots(device, extra);
+                let justified = extra_dots(device, extra, before_share);
                 let out = device.snap(
-                    drawn_distance(out_scale, x - exact - extra.length())
+                    drawn_distance(out_scale, x_box - exact - extra.length())
                         + unbiased(before_without_bias),
                 );
-                let at = drawn + out + justified + widened + overhang;
+                let at = drawn + out + justified + widened + overhang + lead_dots;
                 match next_place {
                     NextPlace::Restepped => self.restepped(device, first, (x, at), counted),
                     NextPlace::NoteRefStart | NextPlace::NoteMarkStep => {
@@ -891,6 +937,46 @@ impl EdgeSteps {
         };
         self.previous = Some((x, at));
         at
+    }
+
+    /// Places a glyph that starts a run of steps (first glyph, after a tab/gap, or segment
+    /// restart) at its box start `x_box`, anchoring the segment there and shifting the drawn
+    /// position by `lead_dots`.
+    fn place_segment_start(
+        &mut self,
+        device: &Device,
+        (restarted, starts_line, next_place): (Option<Restart>, bool, NextPlace),
+        (first, x_box, nudge, lead_dots): (Length, Length, Length, Length),
+        (advance, device_width, counted): (Length, Length, Exact),
+    ) -> Length {
+        let exact = restarted.map_or(x_box, |restart| restart.place);
+        let carried = restarted.and_then(|restart| restart.carried);
+        let nudge = if restarted.is_none() {
+            nudge
+        } else {
+            Length::ZERO
+        };
+        let start_place = exact + carried.unwrap_or(Length::ZERO) + nudge;
+        // A glyph whose counted place was rounded up onto a half dot lies below it, and goes to
+        // the dot below: one half-EMU less moves only a place on a half dot.
+        let at_box = if restarted.is_some_and(|restart| restart.rounded_up) {
+            device.snap(start_place - Length::from_units(1))
+        } else {
+            device.snap(start_place)
+        };
+        self.start_place = Some(start_place);
+        if carried.is_some() || starts_line {
+            self.start = at_box - exact;
+        }
+        self.shift = at_box - tied_place(device, first, x_box);
+        self.set_first_anchor(
+            next_place,
+            (x_box, at_box),
+            (advance, device_width),
+            counted,
+        );
+        self.checked = None;
+        at_box + lead_dots
     }
 
     /// Sets the anchor and drift for the first glyph of a run of steps; a note mark glyph
@@ -930,6 +1016,10 @@ impl EdgeSteps {
         } else {
             at
         };
+        if let Some(segment) = &mut self.segment {
+            segment.first += advance;
+            segment.counted += device_width;
+        }
         self.anchor.0 += advance;
         self.anchor.1 += device_width;
         self.start_place = None;
@@ -956,8 +1046,10 @@ impl EdgeSteps {
         let _ = std::mem::take(&mut self.short_ease);
         let nudge = std::mem::take(&mut self.nudge);
         let _ = std::mem::take(&mut self.share);
+        self.before_share = Exact::ZERO;
         let _ = std::mem::take(&mut self.spacing);
         let _ = std::mem::take(&mut self.counted_extra);
+        let _ = std::mem::take(&mut self.leading_shift);
         self.checked = None;
         self.start_place = None;
         let step_bias = if without_bias { Length::ZERO } else { bias };
@@ -1153,27 +1245,45 @@ fn exact_restart_place(
 /// A glyph's extra `extra` in whole dots of `device`, as the device steps it apart from the
 /// glyph's width: a justified space's share at the scale of the edge check's exact places
 /// ([`Device::exact_scale`]) to the nearest dot, a half dot up, a character spacing alone
-/// as the quirk `DeviceAdvance` says, and a share with a spacing summed or each on its own as it
-/// says.
-fn extra_dots(device: &Device, extra: GlyphExtra) -> Length {
-    match extra {
-        GlyphExtra::Justified(length) => share_dots(device, length),
+/// as the quirk `DeviceAdvance` says, a share with a spacing summed or each on its own as it
+/// says, and any section character-grid pitch truncated toward zero.
+fn extra_dots(device: &Device, extra: GlyphExtra, share_excess: Exact) -> Length {
+    let base = match (extra.share != Length::ZERO, extra.spacing != Length::ZERO) {
+        (false, false) => Length::ZERO,
+        (true, false) => share_dots(device, extra.share, share_excess),
+        (false, true) => spacing_dots(device, extra.spacing),
         // quirk: DeviceAdvance (src/quirks.rs)
-        GlyphExtra::SpacedShare { share, spacing } => match device.quirks.device_advance {
-            crate::quirks::DeviceAdvance::ExactAdvances => share_dots(device, share + spacing),
+        (true, true) => match device.quirks.device_advance {
+            crate::quirks::DeviceAdvance::ExactAdvances => {
+                share_dots(device, extra.share + extra.spacing, share_excess)
+            }
             crate::quirks::DeviceAdvance::ExtrasOnTheirOwn => {
-                share_dots(device, share) + spacing_dots(device, spacing)
+                share_dots(device, extra.share, share_excess) + spacing_dots(device, extra.spacing)
             }
         },
-        GlyphExtra::Spacing(length) => spacing_dots(device, length),
+    };
+    if extra.grid_pitch == Length::ZERO {
+        base
+    } else {
+        base + device.dots(device.count(extra.grid_pitch, Rounding::TowardZero))
     }
 }
 
-/// A justified space's share `length` at the edge check's scale, to the nearest dot of
-/// `device`, a half dot up.
-fn share_dots(device: &Device, length: Length) -> Length {
-    let (numerator, denominator) = device.exact_scale();
-    device.snap((length * numerator).div_round(denominator))
+/// A justified space's share `length` (with any counted-share `excess` under
+/// `EdgeShares::ExactFree`) at the edge check's scale, to the nearest dot of `device`, a half dot
+/// up. When `excess` is non-zero, rounds the scaled rational directly to whole dots so intermediate
+/// half-EMU rounding cannot flip a share just below half a dot onto the dot above.
+fn share_dots(device: &Device, length: Length, excess: Exact) -> Length {
+    let scale = device.exact_scale();
+    if excess == Exact::ZERO {
+        device.snap((length * scale.0).div_round(scale.1))
+    } else {
+        let (numerator, denominator) = excess.counted(length, scale);
+        device.count_exact(numerator, denominator).map_or_else(
+            || device.snap((length * scale.0).div_round(scale.1)),
+            |dots| device.dots(dots),
+        )
+    }
 }
 
 /// A character spacing `length` alone, to whole dots of `device` as the quirk `DeviceAdvance`
@@ -1187,58 +1297,68 @@ fn spacing_dots(device: &Device, length: Length) -> Length {
 }
 
 /// What a glyph's extra holds, which the steps add in whole dots apart from the glyph's width
-/// ([`EdgeSteps::after_extra`], [`EdgeSteps::with_extra`]): the two round apart. The length is
-/// negative when the extra narrows the glyph.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GlyphExtra {
-    /// A run's character spacing alone, which steps on its own.
-    Spacing(Length),
+/// ([`EdgeSteps::after_extra`], [`EdgeSteps::with_extra`]): the glyph's width and its extras
+/// round apart. Lengths are negative when the extra narrows the glyph.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlyphExtra {
     /// A justified space's share of the line's free space.
-    Justified(Length),
-    /// A justified space's share of the line's free space and the character spacing that the
-    /// space carries, which round together or apart as the quirk `DeviceAdvance` says.
-    SpacedShare {
-        /// The share.
-        share: Length,
-        /// The space's character spacing.
-        spacing: Length,
-    },
+    share: Length,
+    /// A run's character spacing, kerning, or East Asian auto-space stepped on its own.
+    spacing: Length,
+    /// A section character-grid pitch (`w:docGrid/@w:charSpace`) stepped on its own, truncated
+    /// toward zero to whole dots.
+    grid_pitch: Length,
 }
 
 impl GlyphExtra {
     /// No extra.
-    pub const NONE: Self = Self::Spacing(Length::ZERO);
+    pub const NONE: Self = Self {
+        share: Length::ZERO,
+        spacing: Length::ZERO,
+        grid_pitch: Length::ZERO,
+    };
+
+    /// A run's character spacing alone, which steps on its own.
+    #[must_use]
+    pub const fn spacing(spacing: Length) -> Self {
+        Self {
+            spacing,
+            ..Self::NONE
+        }
+    }
+
+    /// A justified space's share of the line's free space.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn justified(share: Length) -> Self {
+        Self {
+            share,
+            ..Self::NONE
+        }
+    }
 
     /// The extra of a glyph that carries the share `stretch` of a justified line's free space
-    /// and the character spacing `spacing`: a justified share when `stretch` is not zero, with
-    /// the spacing beside it when that is not zero either.
+    /// and the character spacing `spacing`.
     #[must_use]
-    pub fn of(stretch: Length, spacing: Length) -> Self {
-        if stretch == Length::ZERO {
-            Self::Spacing(spacing)
-        } else if spacing == Length::ZERO {
-            Self::Justified(stretch)
-        } else {
-            Self::SpacedShare {
-                share: stretch,
-                spacing,
-            }
+    pub const fn of(share: Length, spacing: Length) -> Self {
+        Self {
+            share,
+            spacing,
+            grid_pitch: Length::ZERO,
         }
+    }
+
+    /// Attaches a section character-grid pitch (`w:docGrid/@w:charSpace`) stepped on its own.
+    #[must_use]
+    pub const fn with_grid_pitch(mut self, grid_pitch: Length) -> Self {
+        self.grid_pitch = grid_pitch;
+        self
     }
 
     /// The length of the extra.
     #[must_use]
     pub fn length(self) -> Length {
-        match self {
-            Self::Spacing(length) | Self::Justified(length) => length,
-            Self::SpacedShare { share, spacing } => share + spacing,
-        }
-    }
-}
-
-impl Default for GlyphExtra {
-    fn default() -> Self {
-        Self::NONE
+        self.share + self.spacing + self.grid_pitch
     }
 }
 
@@ -1785,7 +1905,7 @@ pub(in crate::grid) mod tests {
             edge.place(&device, numbers, u(2_863_912), u(120_104));
             edge.place(&device, numbers, u(2_984_016), u(51_681) + extra);
             if justified {
-                edge.after_extra(GlyphExtra::Justified(extra));
+                edge.after_extra(GlyphExtra::justified(extra));
             }
             edge.place(&device, numbers, u(3_050_731), u(76_572))
         };
@@ -1835,10 +1955,10 @@ pub(in crate::grid) mod tests {
             let mut edge = EdgeSteps::default();
             (0..3)
                 .map(|k| {
-                    edge.with_extra(GlyphExtra::Spacing(spacing));
+                    edge.with_extra(GlyphExtra::spacing(spacing));
                     edge.with_character_spacing(spacing);
                     let at = edge.place(device, NUMBERS_AT_600_DPI, advance * k, advance);
-                    edge.after_extra(GlyphExtra::Spacing(spacing));
+                    edge.after_extra(GlyphExtra::spacing(spacing));
                     at
                 })
                 .collect()
@@ -1971,11 +2091,11 @@ pub(in crate::grid) mod tests {
         let place = |extra: bool| {
             let mut edge = EdgeSteps::default();
             if extra {
-                edge.with_extra(GlyphExtra::Spacing(spacing));
+                edge.with_extra(GlyphExtra::spacing(spacing));
             }
             edge.place(&device, numbers, Length::ZERO, width + spacing);
             if extra {
-                edge.after_extra(GlyphExtra::Spacing(spacing));
+                edge.after_extra(GlyphExtra::spacing(spacing));
             }
             edge.place(&device, numbers, width + spacing, width)
         };
@@ -1999,7 +2119,7 @@ pub(in crate::grid) mod tests {
                 edge.place(&device, numbers, u(k * 66_040), u(66_040));
             }
             if stretched {
-                edge.with_extra(GlyphExtra::Justified(u(15_240)));
+                edge.with_extra(GlyphExtra::justified(u(15_240)));
             }
             edge.place(&device, numbers, u(2 * 66_040), u(30_480))
         };
@@ -2024,7 +2144,7 @@ pub(in crate::grid) mod tests {
             edge.after_extra(extra);
             edge.place(device, numbers, width + extra.length(), width)
         };
-        let spacing = |units: i64| GlyphExtra::Spacing(Length::from_units(units));
+        let spacing = |units: i64| GlyphExtra::spacing(Length::from_units(units));
         let up = device(DeviceAdvance::ExactAdvances);
         let away = device(DeviceAdvance::ExtrasOnTheirOwn);
         let dot = up.dots(1);
@@ -2033,7 +2153,7 @@ pub(in crate::grid) mod tests {
         assert_eq!(place(&away, spacing(-15_875)), dot * 7);
         assert_eq!(place(&up, spacing(15_875)), dot * 13);
         assert_eq!(place(&away, spacing(15_875)), dot * 13);
-        let share = GlyphExtra::Justified(Length::from_units(-15_875));
+        let share = GlyphExtra::justified(Length::from_units(-15_875));
         assert_eq!(place(&up, share), dot * 8);
         assert_eq!(place(&away, share), dot * 8);
     }
@@ -2103,6 +2223,58 @@ pub(in crate::grid) mod tests {
         // move because the mark advanced the anchor by its device width.
         let after = edge.place(&device, numbers, x, dot * 10);
         assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn note_mark_advances_segment_by_device_width_without_restarting() {
+        // A footnote reference mark mid-segment must exclude its own width from the segment
+        // length (segment.first += advance) and advance segment.counted by its snapped device
+        // width without adding its rounding to segment_rounding, so the subsequent segment
+        // restart shifts past the mark and stays aligned with the edge-check anchor.
+        let base = Device::per_inch_with(600, |p| {
+            p.with_variant(crate::quirks::GlyphSegments::FromRestart)
+                .with_variant(crate::quirks::RestartCount::EdgeCheckPlaces)
+                .with_variant(crate::quirks::NoteMarkPlace::NearestExact)
+                .with_variant(GlyphEdgeCheck::Exact)
+        });
+        let dot = base.dots(1);
+        let segment = dot * 100;
+        let numbers = (Length::ZERO, Length::from_units(4_572), segment);
+        let device = base.with_advances(crate::grid::Advances::RightEdge {
+            bias: Length::ZERO,
+            limit: Length::from_units(4_572),
+            segment,
+            point_steps: None,
+            start: f_office_paint::WriterOffset::NONE,
+        });
+        let u = Length::from_units;
+        let mut edge = EdgeSteps::default();
+        // Start line at dot 10 with a 60-dot glyph.
+        let mut x = dot * 10;
+        edge.place(&device, numbers, x, dot * 60);
+        x += dot * 60;
+        // Two-digit note mark whose glyphs each advance 10.45 dots (31,852 units) and snap to
+        // 10 dots (losing 0.90 dots total relative to exact x).
+        let mark_adv = u(31_852);
+        edge.at_note_ref_start(&device);
+        edge.place(&device, numbers, x, mark_adv);
+        x += mark_adv;
+        edge.at_note_mark_step(&device);
+        edge.place(&device, numbers, x, mark_adv);
+        x += mark_adv;
+        // Next glyph (35 dots) reaches 60 + 35 = 95 dots of non-mark text (< 100-dot segment),
+        // even though total exact distance from line start is 115.90 dots (> 100): must NOT
+        // trigger a segment restart.
+        let mid = edge.place(&device, numbers, x, dot * 35);
+        assert!(!edge.started());
+        assert_eq!(mid, dot * 90);
+        x += dot * 35;
+        // Next glyph (15 dots) reaches 60 + 35 + 15 = 110 dots (>= 100-dot segment) and restarts
+        // at dot 125 (10 + 60 + 20 + 35), carrying the mark's 20-dot device width rather than
+        // its 20.90-dot exact width.
+        let restarted = edge.place(&device, numbers, x, dot * 15);
+        assert!(edge.started());
+        assert_eq!(restarted, dot * 125);
     }
 
     #[test]
@@ -2225,5 +2397,134 @@ pub(in crate::grid) mod tests {
             .map(|w| (w[1] - w[0]).units() / dot.units())
             .collect();
         assert_eq!(steps, [47, 47, 47, 47, 47, 47, 47, 47, 48, 47]);
+    }
+
+    #[test]
+    fn steps_character_grid_pitch_truncated_toward_zero_on_its_own() {
+        // Under 600 DPI (1 dot = 3,048 half-EMUs), a glyph of 10 dots with a section character-grid
+        // pitch steps its own width and the grid pitch apart, with the grid pitch truncated toward
+        // zero: +2.9 dots steps as +2 dots (12 total), -2.9 dots steps as -2 dots (8 total), and
+        // -0.9 dots steps as 0 dots (10 total). Combined with a +2.5-dot character spacing under
+        // `DeviceAdvance::ExtrasOnTheirOwn`, +2.5 rounds away from zero to +3 while -1.9 grid pitch
+        // truncates toward zero to -1 (+2 total, 12 dots).
+        let device =
+            Device::per_inch_with(600, |p| p.with_variant(DeviceAdvance::ExtrasOnTheirOwn));
+        let dot = device.dots(1);
+        let numbers = (Length::ZERO, Length::from_units(4_572), dot * 1_024);
+        let width = dot * 10;
+        let place = |extra: GlyphExtra| {
+            let mut edge = EdgeSteps::default();
+            edge.with_extra(extra);
+            edge.place(&device, numbers, Length::ZERO, width + extra.length());
+            edge.after_extra(extra);
+            edge.place(&device, numbers, width + extra.length(), width)
+        };
+        let pitch = |units: i64| GlyphExtra::NONE.with_grid_pitch(Length::from_units(units));
+        // +2.9 dots (8,839 half-EMUs) -> +2 dots; -2.9 dots -> -2 dots; -0.9 dots -> 0 dots.
+        assert_eq!(place(pitch(8_839)), dot * 12);
+        assert_eq!(place(pitch(-8_839)), dot * 8);
+        assert_eq!(place(pitch(-2_743)), dot * 10);
+        // Combined +2.5-dot spacing (+3) and -1.9-dot grid pitch (-1) -> +2 dots.
+        let combined = GlyphExtra::spacing(Length::from_units(7_620))
+            .with_grid_pitch(Length::from_units(-5_791));
+        assert_eq!(place(combined), dot * 12);
+    }
+
+    #[test]
+    fn leading_shift_anchors_segment_start_at_unshrunk_box_and_carries_residual() {
+        let base = Device::per_inch_with(600, |p| {
+            p.with_variant(crate::quirks::GlyphSegments::FromRestart)
+                .with_variant(GlyphEdgeCheck::Exact)
+        });
+        let dot = base.dots(1);
+        let segment = dot * 100;
+        let numbers = (Length::ZERO, Length::from_units(4_572), segment);
+        let device = base.with_advances(crate::grid::Advances::RightEdge {
+            bias: numbers.0,
+            limit: numbers.1,
+            segment,
+            point_steps: None,
+            start: f_office_paint::WriterOffset::NONE,
+        });
+        // Glyph 0 starts at 0 with advance 105 dots so glyph 1 triggers a segment restart.
+        // Glyph 1 carries a leading shrink of -3.607 dots (-10,995 half-EMUs, snapping to -4 dots
+        // = -12,192, residual -1,197): its segment anchors at the unshrunk box start (105 dots),
+        // draws at 105 - 4 = 101 dots, and the following glyph inherits the -1,197 residual.
+        let adv = dot * 105;
+        let lead = Length::from_units(-10_995);
+        let mut edge = EdgeSteps::default();
+        assert_eq!(
+            edge.place(&device, numbers, Length::ZERO, adv),
+            Length::ZERO
+        );
+        edge.with_leading_shift(lead);
+        let at1 = edge.place(&device, numbers, adv + lead, dot * 20);
+        assert_eq!(at1, dot * 101);
+        // Following glyph of exact advance 20.4 dots (62,179 half-EMUs, stepping 20 dots, -1,219
+        // own error): total drift = -1,197 (from lead) - 1,219 - 1,219 = -3,635 > -4,572 -> no move.
+        // With a wider glyph (19 dots against 20.4), the offset is -1,197 - 4,267 = -5,464:
+        let next_adv = Length::from_units(20 * dot.units() + 1_219);
+        edge.with_device_width(Some((19, next_adv)));
+        let at2 = edge.place(&device, numbers, adv + lead + dot * 20, next_adv);
+        // Without the -1,197 residual from lead, edge would be -4,267 (no move -> 121 dots);
+        // with the -1,197 residual, edge is -5,464 <= -4,572 -> moves +1 dot to 122 dots.
+        assert_eq!(at2, dot * 122);
+    }
+
+    #[test]
+    fn steps_stretched_space_by_counted_share_without_half_emu_double_rounding() {
+        // At 600 DPI with point_steps = 1024, exact_scale is 12801/12800 (8534/1024 dots/pt).
+        // A line with flat per_space = 28,954 half-EMUs rounds to 10 dots on its own
+        // (28,954 * 12801 / 12800 = 28,956 = 9.5 dots -> 10 dots), while counted share
+        // 4,669/4,096 pt is 9.499847 dots (< 9.5 -> 9 dots) even though its scaled half-EMU
+        // value (28,955.533) would round to 28,956 = 9.5 dots if rounded to half-EMUs first.
+        // Conversely, per_space = 47,237 half-EMUs rounds to 15 dots on its own, while counted
+        // share 7,618/4,096 pt is 15.500072 dots (> 15.5 -> 16 dots).
+        let base = Device::per_inch_with(600, |p| {
+            p.with_variant(DeviceAdvance::ExtrasOnTheirOwn)
+                .with_variant(GlyphEdgeCheck::Exact)
+        });
+        let dot = base.dots(1);
+        let segment = dot * 1_024;
+        let numbers = (Length::ZERO, Length::from_units(4_572), segment);
+        let device = base.with_advances(crate::grid::Advances::RightEdge {
+            bias: numbers.0,
+            limit: numbers.1,
+            segment,
+            point_steps: std::num::NonZeroU32::new(1_024),
+            start: f_office_paint::WriterOffset::NONE,
+        });
+        let space_w = dot * 25;
+        let step_with_parts = |per_space: i64, parts: i128| {
+            let mut edge = EdgeSteps::default();
+            let extra = GlyphExtra::justified(Length::from_units(per_space));
+            let excess = (parts * 25_400 - i128::from(per_space) * 4_096, 4_096);
+            edge.with_extra(extra);
+            edge.with_counted_share(Some(excess));
+            edge.place(
+                &device,
+                numbers,
+                Length::ZERO,
+                space_w + Length::from_units(per_space),
+            );
+            edge.after_extra(extra);
+            let pending = edge.pending_extra(&device);
+            let next = edge.place(
+                &device,
+                numbers,
+                space_w + Length::from_units(per_space),
+                dot * 20,
+            );
+            (pending.units() / dot.units(), next.units() / dot.units())
+        };
+        // 4,670/4,096 pt -> 10 dots (35 total); 4,669/4,096 pt -> 9 dots (34 total).
+        assert_eq!(step_with_parts(28_954, 4_670), (10, 35));
+        assert_eq!(step_with_parts(28_954, 4_669), (9, 34));
+        // 7,617/4,096 pt -> 15 dots (40 total); 7,618/4,096 pt -> 16 dots (41 total).
+        assert_eq!(step_with_parts(47_237, 7_617), (15, 40));
+        assert_eq!(step_with_parts(47_237, 7_618), (16, 41));
+        // Negative shares: -245/4,096 pt -> 0 dots (25 total); -246/4,096 pt -> -1 dot (24 total).
+        assert_eq!(step_with_parts(-1_524, -245), (0, 25));
+        assert_eq!(step_with_parts(-1_524, -246), (-1, 24));
     }
 }

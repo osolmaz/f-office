@@ -9,6 +9,7 @@ const EXTERNAL = [
   "react/jsx-runtime",
   "react/jsx-dev-runtime",
   "@f-office/docs",
+  "@f-office/docs/backend",
   "@f-office/docs/chrome",
   "@f-office/docs/element",
   "@f-office/docs/worker",
@@ -29,6 +30,7 @@ export default defineConfig({
     lib: {
       entry: {
         index: fileURLToPath(new URL("./src/index.ts", import.meta.url)),
+        http: fileURLToPath(new URL("./src/http.ts", import.meta.url)),
         styles: fileURLToPath(new URL("./src/styles.css", import.meta.url)),
       },
       formats: ["es"],

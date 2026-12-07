@@ -73,6 +73,7 @@ pub struct Session {
     renderer: Renderer,
     words: Words,
     progressive_draft: bool,
+    markup_mode: f_office::MarkupMode,
     staged: Option<f_office::PreparedDocument>,
     staged_input: Option<(OpenInput, Option<String>)>,
     open: Option<Open>,
@@ -145,6 +146,44 @@ impl Session {
         }
     }
 
+    /// Sets the active markup display mode (`no-markup`, `simple-markup`, `all-markup`, or
+    /// `original`) and re-lays out any open document in place while preserving scroll state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `mode` is unknown or re-layout fails.
+    pub fn set_markup_mode(&mut self, mode: &str) -> Result<(), Error> {
+        let parsed = crate::review::parse_markup_mode(mode)?;
+        self.markup_mode = parsed;
+        self.relayout_open()
+    }
+
+    /// Returns the tracked revisions of the open document as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotOpen`] when no document is open.
+    pub fn revisions(&self) -> Result<String, Error> {
+        let open = self.open.as_ref().ok_or(Error::NotOpen)?;
+        Ok(crate::review::revisions_json(open.document.revisions()).to_string())
+    }
+
+    /// Returns the comments of the open document as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotOpen`] when no document is open.
+    pub fn comments(&self) -> Result<String, Error> {
+        let open = self.open.as_ref().ok_or(Error::NotOpen)?;
+        Ok(crate::review::comments_json(open.document.comments()).to_string())
+    }
+
+    fn session_options(&self, target: Option<&str>) -> Result<f_office::Options, Error> {
+        let mut opts = options(target)?;
+        opts.markup_mode = self.markup_mode;
+        Ok(opts)
+    }
+
     /// Adds the faces of a font file and returns how many it holds. When a document is already
     /// open, re-lays it out with the updated font set so its pages and [`Session::fidelity`]
     /// reflect the newly added faces immediately.
@@ -162,7 +201,7 @@ impl Session {
         let Some((input, target)) = self.open.as_ref().and_then(|open| open.input.clone()) else {
             return Ok(());
         };
-        let opts = options(target.as_deref())?;
+        let opts = self.session_options(target.as_deref())?;
         let document = match input {
             OpenInput::Bytes(bytes) => self.renderer.open_docx(&bytes, &opts)?,
             OpenInput::Source(source) => self.renderer.open_docx_source(source, &opts)?,
@@ -207,7 +246,9 @@ impl Session {
     ///
     /// Returns an error when no target has the ID or the file cannot be opened.
     pub fn open(&mut self, docx: &[u8], target: Option<&str>) -> Result<String, Error> {
-        let document = self.renderer.open_docx(docx, &options(target)?)?;
+        let document = self
+            .renderer
+            .open_docx(docx, &self.session_options(target)?)?;
         let input = (OpenInput::Bytes(Arc::from(docx)), target.map(str::to_owned));
         Ok(self.finish_open_with(document, None, None, Some(input)))
     }
@@ -225,7 +266,7 @@ impl Session {
     ) -> Result<String, Error> {
         let document = self
             .renderer
-            .open_docx_source(Arc::clone(&source), &options(target)?)?;
+            .open_docx_source(Arc::clone(&source), &self.session_options(target)?)?;
         let input = (OpenInput::Source(source), target.map(str::to_owned));
         Ok(self.finish_open_with(document, None, None, Some(input)))
     }
@@ -237,7 +278,7 @@ impl Session {
     ///
     /// Returns an error when no target has the ID or the file cannot be opened.
     pub fn stage_docx(&mut self, docx: &[u8], target: Option<&str>) -> Result<String, Error> {
-        let prepared = f_office::PreparedDocument::open(docx, &options(target)?)
+        let prepared = f_office::PreparedDocument::open(docx, &self.session_options(target)?)
             .map_err(crate::Error::Docx)?;
         let input = (OpenInput::Bytes(Arc::from(docx)), target.map(str::to_owned));
         Ok(self.store_staged(prepared, input))
@@ -255,9 +296,11 @@ impl Session {
         source: Arc<dyn RandomAccessRead>,
         target: Option<&str>,
     ) -> Result<String, Error> {
-        let prepared =
-            f_office::PreparedDocument::open_source(Arc::clone(&source), &options(target)?)
-                .map_err(crate::Error::Docx)?;
+        let prepared = f_office::PreparedDocument::open_source(
+            Arc::clone(&source),
+            &self.session_options(target)?,
+        )
+        .map_err(crate::Error::Docx)?;
         let input = (OpenInput::Source(source), target.map(str::to_owned));
         Ok(self.store_staged(prepared, input))
     }
@@ -479,8 +522,7 @@ impl Session {
     /// Returns an error when no document is open.
     pub fn go_to_heading(&mut self, index: usize) -> Result<(), Error> {
         let open = self.open.as_mut().ok_or(Error::NotOpen)?;
-        let page =
-            (open.viewer.outline().get(index)).and_then(|entry| usize::try_from(entry.page).ok());
+        let page = (open.viewer.outline().get(index)).map(|entry| entry.page);
         open.give_text(page);
         open.viewer.go_to_heading(index);
         Ok(())

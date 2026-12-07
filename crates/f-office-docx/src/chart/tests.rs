@@ -186,6 +186,7 @@ fn reads_a_line_chart_with_its_lines_width_and_the_colors_of_its_lines() {
         ChartGroup::Lines {
             looks: vec![plain.clone(), plain],
             stacking: super::BarStacking::Clustered,
+            extras: None,
         }
     );
     assert_eq!(columns.series.len(), 2);
@@ -459,14 +460,73 @@ fn reads_whether_a_legend_is_bold_italic_or_has_entries_of_its_own() {
         LegendText {
             bold: true,
             italic: true,
-            own_entries: false
+            entries: Vec::new(),
+            unsupported_entries: false,
         }
     );
     let entries = default.replaced(
         r#"<c:legendPos val="b"/>"#,
         r#"<c:legendPos val="b"/><c:legendEntry><c:idx val="0"/><c:delete val="1"/></c:legendEntry>"#,
     );
-    assert!(read_text(&entries).own_entries);
+    let parsed = read_text(&entries);
+    assert!(!parsed.unsupported_entries);
+    assert_eq!(
+        parsed.entries,
+        vec![super::LegendEntry {
+            index: 0,
+            deleted: true,
+            style: None,
+        }]
+    );
+    let unknown_child = default.replaced(
+        r#"<c:legendPos val="b"/>"#,
+        r#"<c:legendPos val="b"/><c:legendEntry><c:idx val="0"/><c:bogus/></c:legendEntry>"#,
+    );
+    assert!(read_text(&unknown_child).unsupported_entries);
+}
+
+#[test]
+fn reads_legend_entry_txpr_and_delete_overrides() {
+    let default = default_chart("b", TITLE);
+    let styled = default.replaced(
+        r#"<c:legendPos val="b"/>"#,
+        concat!(
+            r#"<c:legendPos val="b"/>"#,
+            r#"<c:legendEntry><c:idx val="1"/><c:delete val="0"/></c:legendEntry>"#,
+            r#"<c:legendEntry><c:idx val="0"/><c:txPr><a:bodyPr/><a:lstStyle/>"#,
+            r#"<a:p><a:pPr><a:defRPr sz="1200" b="1" i="0"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill>"#,
+            r#"<a:latin typeface="Arial"/></a:defRPr></a:pPr><a:endParaRPr/></a:p></c:txPr></c:legendEntry>"#,
+        ),
+    );
+    let doc = parse(&styled);
+    let parsed_styled = read(&mut PartReader::new(&doc), doc.root().unwrap())
+        .unwrap()
+        .columns
+        .legend_text;
+    assert!(!parsed_styled.unsupported_entries);
+    assert_eq!(
+        parsed_styled.entries,
+        vec![
+            super::LegendEntry {
+                index: 1,
+                deleted: false,
+                style: None,
+            },
+            super::LegendEntry {
+                index: 0,
+                deleted: false,
+                style: Some(super::LegendEntryStyle {
+                    size: Some(24),
+                    bold: Some(true),
+                    italic: Some(false),
+                    fill: Some(f_office_drawingml::color::DrawColor::rgb(
+                        f_office_paint::Rgb { r: 192, g: 0, b: 0 }
+                    )),
+                    font: Some(crate::props::FontRef::of_typeface("Arial")),
+                }),
+            },
+        ]
+    );
 }
 
 #[test]
@@ -662,6 +722,7 @@ fn shown(lines: &[&str], bold: bool) -> super::TitleText {
         bold,
         italic: false,
         fill: None,
+        styled_lines: None,
     }
 }
 
@@ -681,9 +742,11 @@ fn reads_the_text_of_a_title_where_the_target_draws_it() {
         Ok(Some(Title {
             lines: 2,
             size: 40,
+            exact_size: None,
             font: crate::props::FontRef::MinorLatin,
             text: Some(shown(&["A", "B c"], false)),
             corner: None,
+            overlay: false,
         }))
     );
     // A run's size and bold come before the default's; the earlier reading keeps no text.
@@ -810,45 +873,75 @@ fn reads_the_corner_of_a_titles_manual_layout_in_the_edge_mode() {
 #[test]
 fn keeps_no_text_of_a_title_that_it_does_not_draw() {
     use crate::quirks::ChartTitleText;
-    use crate::reader::settings::PlotRules;
     let title = read_title;
-    // A manual layout in the factor mode, a line break and runs of two sizes keep their room
-    // and draw no text.
-    let manual = rich_title(
-        "",
-        r#" sz="1400""#,
-        "",
-        &["A"],
-    )
-    .replaced("<c:tx>", r#"<c:layout><c:manualLayout><c:x val="0.1"/><c:y val="0"/></c:manualLayout></c:layout><c:tx>"#);
-    let broken = rich_title("", r#" sz="1400""#, "", &["A"]).replaced("</a:r>", "</a:r><a:br/>");
-    let sizes = rich_title("", "", r#" sz="1400""#, &["A"]).replaced(
-        "</a:r>",
-        r#"</a:r><a:r><a:rPr sz="1600"/><a:t>B</a:t></a:r>"#,
+    // A manual layout in the factor mode and a line break keep their room and draw no text.
+    let manual = rich_title("", r#" sz="1400""#, "", &["A"]).replaced(
+        "<c:tx>",
+        r#"<c:layout><c:manualLayout><c:x val="0.1"/><c:y val="0"/></c:manualLayout></c:layout><c:tx>"#,
     );
-    for xml in [manual, broken, sizes] {
+    let broken = rich_title("", r#" sz="1400""#, "", &["A"]).replaced("</a:r>", "</a:r><a:br/>");
+    for xml in [manual, broken] {
         assert_eq!(
             title(&xml, ChartTitleText::Drawn).map(|t| t.map(|t| (t.size, t.text))),
             Ok(Some((28, None))),
             "{xml}"
         );
     }
-    // A chart whose text writes a size, and a title that writes none: not known.
-    let plain = rich_title("", "", "", &["A"]);
-    let doc = default_chart("b", &plain).replaced(
-        "<c:spPr><a:solidFill><a:schemeClr val=\"bg1\"/>",
-        &format!(
-            "{}<c:spPr><a:solidFill><a:schemeClr val=\"bg1\"/>",
-            text(1200)
-        ),
+    // Runs of two sizes keep their styled per-run properties.
+    let sizes = rich_title("", "", r#" sz="1400""#, &["A"]).replaced(
+        "</a:r>",
+        r#"</a:r><a:r><a:rPr sz="1600"/><a:t>B</a:t></a:r>"#,
     );
-    let doc = parse(&doc);
-    let rules =
-        PlotRules::with_area(ChartPlotArea::FontLines).with_title_text(ChartTitleText::Drawn);
+    let mixed = title(&sizes, ChartTitleText::Drawn)
+        .unwrap()
+        .unwrap()
+        .text
+        .unwrap();
+    assert_eq!(mixed.lines, ["AB"]);
+    let styled = mixed.styled_lines.unwrap();
+    assert_eq!(styled.len(), 1);
     assert_eq!(
-        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).err(),
-        Some(ChartReason::UnknownTitle)
+        styled[0]
+            .runs
+            .iter()
+            .map(|r| (r.text.as_str(), r.size))
+            .collect::<Vec<_>>(),
+        [("A", 28), ("B", 32)]
     );
+}
+
+#[test]
+fn scales_unsized_title_to_one_point_two_times_chart_space_size() {
+    use crate::quirks::ChartTitleText;
+    use crate::reader::settings::PlotRules;
+    // A chart whose text writes a size `S`, and a title that writes none: `1.2 * S` under
+    // `ChartTitleText::Drawn` (including fractional hundredths of a point like `sz="825"` -> 9.90 pt),
+    // and `UnknownTitle` under `ChartTitleText::Unknown`.
+    let plain = rich_title("", "", "", &["A"]);
+    for (sz, expected_units) in [(1200, 1440 * 254), (825, 990 * 254), (800, 960 * 254)] {
+        let xml = default_chart("b", &plain).replaced(
+            "<c:spPr><a:solidFill><a:schemeClr val=\"bg1\"/>",
+            &format!(
+                "{}<c:spPr><a:solidFill><a:schemeClr val=\"bg1\"/>",
+                text(sz)
+            ),
+        );
+        let doc = parse(&xml);
+        let drawn =
+            PlotRules::with_area(ChartPlotArea::FontLines).with_title_text(ChartTitleText::Drawn);
+        let got = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), drawn)
+            .unwrap()
+            .columns
+            .title
+            .unwrap();
+        assert_eq!(got.size_length().units(), expected_units, "sz={sz}");
+        let unknown = PlotRules::with_area(ChartPlotArea::FontLines);
+        assert_eq!(
+            super::read(&mut PartReader::new(&doc), doc.root().unwrap(), unknown).err(),
+            Some(ChartReason::UnknownTitle),
+            "sz={sz} under Unknown"
+        );
+    }
 }
 
 #[test]
@@ -1368,8 +1461,8 @@ fn draws_the_titles_values_and_scales_on_font_lines() {
     let empty =
         r#"<c:scaling><c:orientation val="minMax"/><c:max val="1"/><c:min val="1"/></c:scaling>"#;
     assert_rules(vec![
-        // A deleted automatic title shows no title; a title of its own with a deleted
-        // automatic title is not known.
+        // A deleted automatic title hides an omitted title, while an explicit `<c:title>`
+        // still renders regardless of `<c:autoTitleDeleted val="1"/>`.
         (
             "untitled",
             default_chart("b", "").replaced_all(r#"<c:autoTitleDeleted val="0"/>"#, deleted),
@@ -1378,7 +1471,7 @@ fn draws_the_titles_values_and_scales_on_font_lines() {
         (
             "title and deleted title",
             default.replaced_all(r#"<c:autoTitleDeleted val="0"/>"#, deleted),
-            [NOT_DRAWN, NOT_DRAWN],
+            [DEFAULT_RULE, LINE_RULE],
         ),
         (
             "negative",
@@ -2809,13 +2902,21 @@ fn reads_clustered_3d_columns_of_box_shape_seen_with_right_angle_axes() {
         tilt: 15,
         turn: 20,
         depth: 100,
+        height_percent: None,
     };
+    let plain_walls = Box::new([
+        super::WallLook::default(),
+        super::WallLook::default(),
+        super::WallLook::default(),
+    ]);
     assert_eq!(
         picture(&xml),
         Ok(ChartGroup::Columns3D {
             gap: 219,
             gap_depth: 80,
+            stacking: super::BarStacking::Clustered,
             view,
+            walls: plain_walls.clone(),
         })
     );
     // Without a gap depth, a shape or a depth, the defaults: 150, a box and 100.
@@ -2826,7 +2927,9 @@ fn reads_clustered_3d_columns_of_box_shape_seen_with_right_angle_axes() {
         Ok(ChartGroup::Columns3D {
             gap: 219,
             gap_depth: 150,
+            stacking: super::BarStacking::Clustered,
             view,
+            walls: plain_walls,
         })
     );
     // Not on a target that draws no 3-D columns, and not in the forms that it has not measured.
@@ -2836,6 +2939,10 @@ fn reads_clustered_3d_columns_of_box_shape_seen_with_right_angle_axes() {
         (r#"<c:rAngAx val="1"/>"#, r#"<c:rAngAx val="0"/>"#),
         (r#"<c:rotX val="15"/>"#, r#"<c:rotX val="-15"/>"#),
         (r#"<c:rotY val="20"/>"#, r#"<c:rotY val="200"/>"#),
+        (
+            r#"<c:rAngAx val="1"/>"#,
+            r#"<c:rAngAx val="1"/><c:hPercent val="600"/>"#,
+        ),
         (r#"<c:shape val="box"/>"#, r#"<c:shape val="cylinder"/>"#),
         (
             r#"<c:grouping val="clustered"/>"#,
@@ -2844,12 +2951,13 @@ fn reads_clustered_3d_columns_of_box_shape_seen_with_right_angle_axes() {
         (r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#),
         (
             "<c:sideWall><c:thickness val=\"0\"/></c:sideWall>",
-            r#"<c:sideWall><c:spPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></c:spPr></c:sideWall>"#,
+            r"<c:sideWall><c:spPr><a:gradFill><a:gsLst/></a:gradFill></c:spPr></c:sideWall>",
         ),
         (
             r"<a:ln><a:noFill/></a:ln>",
-            r#"<a:ln><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln>"#,
+            r#"<a:ln><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:prstDash val="dash"/></a:ln>"#,
         ),
+        (r"<a:ln><a:noFill/></a:ln>", r#"<a:ln w="9525"/>"#),
     ] {
         assert_eq!(picture(&xml.replaced(old, new)), other, "{new}");
     }
@@ -3334,11 +3442,12 @@ fn reads_where_the_data_labels_of_a_pie_stand() {
         let written = format!(r#"<c:dLblPos val="{position}"/>"#);
         assert_eq!(read(&written, "showVal"), (place, true, false));
     }
-    // At the default position and the best fit the circle is smaller and they are not drawn.
+    // At the default position and the best fit the circle is smaller; the reader passes them
+    // through so moved points can draw in layout while unmoved points fail closed in layout.
     for position in ["", r#"<c:dLblPos val="bestFit"/>"#] {
         assert_eq!(
             read(position, "showVal"),
-            (PieLabelPlace::BestFit, false, true)
+            (PieLabelPlace::BestFit, true, false)
         );
     }
     // Percentages at the center keep the largest circle and are drawn.
@@ -3490,12 +3599,7 @@ fn draws_axis_titles_of_one_line_at_the_automatic_place_where_the_target_does() 
             "vertical",
             axis_title(r#"<a:bodyPr vert="vert"/>"#, run, "Amount"),
         ),
-        ("two lines", value_title.replaced("</a:p>", "</a:p><a:p/>")),
         ("empty", axis_title(UPWARD_BODY, run, "")),
-        (
-            "overlay",
-            value_title.replaced(r#"<c:overlay val="0"/>"#, r#"<c:overlay val="1"/>"#),
-        ),
         (
             "no text",
             r#"<c:title><c:overlay val="0"/></c:title>"#.to_owned(),
@@ -3504,6 +3608,28 @@ fn draws_axis_titles_of_one_line_at_the_automatic_place_where_the_target_does() 
         let xml = with(&default, "<c:valAx>", &title);
         assert_eq!(axis_titles_under(&xml, BesidePlot), Ok(None), "{name}");
     }
+}
+
+#[test]
+fn reads_overlay_axis_title_with_flag_and_text() {
+    use crate::quirks::ChartAxisTitles::BesidePlot;
+    let default = default_chart("b", TITLE);
+    let value_title = axis_title(UPWARD_BODY, r#"sz="1000" b="0""#, "Amount");
+    let overlay_xml = with(
+        &default,
+        "<c:valAx>",
+        &value_title.replaced(r#"<c:overlay val="0"/>"#, r#"<c:overlay val="1"/>"#),
+    );
+    let doc = parse(&overlay_xml);
+    let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_axis_titles(BesidePlot);
+    let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+    let crate::chart::AxisTitles::Drawn { value, .. } = part.columns.axis_titles else {
+        panic!("expected drawn overlay axis title");
+    };
+    let value = value.unwrap();
+    assert!(value.overlay);
+    assert_eq!(value.text.lines, ["Amount"]);
 }
 
 #[test]
@@ -3612,15 +3738,13 @@ fn reads_blank_points_and_categories_as_displayed() {
             ]
         );
     }
-    // `span` and a series without a cache are not drawn yet.
+    // `span` is not drawn yet, while a series without a cache is omitted.
     assert_eq!(
         read_blanks(&as_span, AsDisplayed),
         Err(ChartReason::SeriesValues)
     );
-    assert_eq!(
-        read_blanks(&with_uncached, AsDisplayed),
-        Err(ChartReason::SeriesValues)
-    );
+    let omitted = read_blanks(&with_uncached, AsDisplayed).unwrap();
+    assert_eq!(omitted.series.len(), 1);
 }
 
 #[test]
@@ -4010,6 +4134,39 @@ fn reads_stacked_and_percent_stacked_lines_under_stacked_bars_quirk() {
     assert_eq!(text, "50%");
 }
 
+fn combo_secondary_xml(
+    line_val_id: &str,
+    sec_cat_del: &str,
+    sec_val_del: &str,
+    sec_val_extra: &str,
+) -> String {
+    format!(
+        r#"<c:chartSpace xmlns:c="{C}" xmlns:a="{A}"><c:chart><c:autoTitleDeleted val="1"/><c:plotArea>
+        <c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>
+          <c:ser><c:idx val="0"/><c:order val="0"/>
+            <c:spPr><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></c:spPr>
+            <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strCache></c:strRef></c:cat>
+            <c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>40</c:v></c:pt><c:pt idx="1"><c:v>25</c:v></c:pt></c:numCache></c:numRef></c:val>
+          </c:ser>
+          <c:axId val="1"/><c:axId val="2"/>
+        </c:barChart>
+        <c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>
+          <c:ser><c:idx val="1"/><c:order val="1"/>
+            <c:spPr><a:ln w="28575" cap="rnd"><a:solidFill><a:srgbClr val="ED7D31"/></a:solidFill><a:round/></a:ln></c:spPr>
+            <c:marker><c:symbol val="none"/></c:marker>
+            <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strCache></c:strRef></c:cat>
+            <c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>0.2</c:v></c:pt><c:pt idx="1"><c:v>0.8</c:v></c:pt></c:numCache></c:numRef></c:val>
+          </c:ser>
+          <c:axId val="3"/><c:axId val="{line_val_id}"/>
+        </c:lineChart>
+        <c:catAx><c:axId val="1"/><c:scaling/><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx>
+        <c:valAx><c:axId val="2"/><c:scaling/><c:delete val="0"/><c:axPos val="l"/><c:numFmt formatCode="General" sourceLinked="1"/><c:crossAx val="1"/></c:valAx>
+        <c:valAx><c:axId val="4"/><c:scaling><c:min val="0"/><c:max val="1"/></c:scaling><c:delete val="{sec_val_del}"/><c:axPos val="r"/>{sec_val_extra}<c:crossAx val="3"/><c:crosses val="max"/></c:valAx>
+        <c:catAx><c:axId val="3"/><c:scaling/><c:delete val="{sec_cat_del}"/><c:axPos val="t"/><c:crossAx val="4"/></c:catAx>
+        </c:plotArea></c:chart></c:chartSpace>"#
+    )
+}
+
 #[test]
 fn reads_combo_chart_with_secondary_right_value_axis() {
     use crate::quirks::{ChartComboCharts, ChartLabelFormats, ChartStyleLook};
@@ -4021,30 +4178,11 @@ fn reads_combo_chart_with_secondary_right_value_axis() {
         .with_label_formats(ChartLabelFormats::Codes, Some(separators));
 
     let make = |line_val_id: &str, sec_cat_del: &str| {
-        format!(
-            r#"<c:chartSpace xmlns:c="{C}" xmlns:a="{A}"><c:chart><c:autoTitleDeleted val="1"/><c:plotArea>
-            <c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>
-              <c:ser><c:idx val="0"/><c:order val="0"/>
-                <c:spPr><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></c:spPr>
-                <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strCache></c:strRef></c:cat>
-                <c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>40</c:v></c:pt><c:pt idx="1"><c:v>25</c:v></c:pt></c:numCache></c:numRef></c:val>
-              </c:ser>
-              <c:axId val="1"/><c:axId val="2"/>
-            </c:barChart>
-            <c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>
-              <c:ser><c:idx val="1"/><c:order val="1"/>
-                <c:spPr><a:ln w="28575" cap="rnd"><a:solidFill><a:srgbClr val="ED7D31"/></a:solidFill><a:round/></a:ln></c:spPr>
-                <c:marker><c:symbol val="none"/></c:marker>
-                <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strCache></c:strRef></c:cat>
-                <c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>0.2</c:v></c:pt><c:pt idx="1"><c:v>0.8</c:v></c:pt></c:numCache></c:numRef></c:val>
-              </c:ser>
-              <c:axId val="3"/><c:axId val="{line_val_id}"/>
-            </c:lineChart>
-            <c:catAx><c:axId val="1"/><c:scaling/><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx>
-            <c:valAx><c:axId val="2"/><c:scaling/><c:delete val="0"/><c:axPos val="l"/><c:numFmt formatCode="General" sourceLinked="1"/><c:crossAx val="1"/></c:valAx>
-            <c:valAx><c:axId val="4"/><c:scaling><c:min val="0"/><c:max val="1"/></c:scaling><c:delete val="0"/><c:axPos val="r"/><c:numFmt formatCode="0%" sourceLinked="0"/><c:majorTickMark val="out"/><c:crossAx val="3"/><c:crosses val="max"/></c:valAx>
-            <c:catAx><c:axId val="3"/><c:scaling/><c:delete val="{sec_cat_del}"/><c:axPos val="t"/><c:crossAx val="4"/></c:catAx>
-            </c:plotArea></c:chart></c:chartSpace>"#
+        combo_secondary_xml(
+            line_val_id,
+            sec_cat_del,
+            "0",
+            r#"<c:numFmt formatCode="0%" sourceLinked="0"/><c:majorTickMark val="out"/>"#,
         )
     };
 
@@ -4196,7 +4334,8 @@ fn reads_per_point_data_label_overrides() {
                     "center"
                 }
                 PointLabelOverride::Custom(spec)
-                    if spec.rich_lines.as_deref() == Some(&["Top".to_owned()]) =>
+                    if spec.rich_lines.as_deref()
+                        == Some(&[super::RichLabelParagraph::literal("Top")]) =>
                 {
                     "rich"
                 }
@@ -4730,7 +4869,7 @@ fn reads_bar_point_fills_nofill_bars_and_hidden_line_series_in_style_look() {
             1,
         );
     let part = read(&bars).unwrap();
-    let expected = Some(DrawColor::rgb(Rgb {
+    let expected = super::BarPointFill::Color(DrawColor::rgb(Rgb {
         r: 0xED,
         g: 0x7D,
         b: 0x31,
@@ -4738,9 +4877,12 @@ fn reads_bar_point_fills_nofill_bars_and_hidden_line_series_in_style_look() {
     assert!(matches!(
         &part.columns.series[0].fill,
         SeriesFill::BarPoints {
-            base: Some(_),
-            points
-        } if points.len() == 2 && points[1] == expected
+            base,
+            points,
+            ..
+        } if matches!(base.as_ref(), super::BarPointFill::Color(_))
+            && points.len() == 2
+            && points[1] == expected
     ));
     assert_eq!(part.columns.series[1].fill, SeriesFill::None);
 
@@ -4952,4 +5094,936 @@ fn divides_a_value_by_a_display_unit_exactly_or_to_seventeen_digits() {
     assert_eq!(quotient("-1", "3"), Some(decimal("-0.33333333333333333")));
     assert_eq!(quotient("5", "0"), None);
     assert_eq!(quotient("1E340", "1E-20"), None);
+}
+
+#[test]
+fn parses_dynamic_fields_and_empty_paragraphs_in_point_rich_text_and_rejects_unknown_fields() {
+    use super::{PointLabelOverride, RichLabelParagraph, RichLabelPart};
+
+    let rich = concat!(
+        r#"<c:dLbl><c:idx val="0"/><c:tx><c:rich><a:bodyPr/><a:lstStyle/>"#,
+        r#"<a:p><a:fld id="{1}" type="VALUE"><a:t>[VALUE]</a:t></a:fld>"#,
+        r#"<a:r><a:t>%</a:t></a:r><a:br/><a:fld id="{2}" type="CATEGORYNAME"><a:t>[CAT]</a:t></a:fld></a:p>"#,
+        r#"<a:p><a:endParaRPr/></a:p>"#,
+        r#"</c:rich></c:tx><c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbl>"#,
+    );
+    let SeriesLabels::Values(labels) = &pie_with_point_labels(rich).columns.series[0].labels else {
+        panic!("expected dynamic rich-text label to parse");
+    };
+    let Some((_, PointLabelOverride::Custom(spec))) = labels.point_overrides.first() else {
+        panic!("expected point override");
+    };
+    assert_eq!(
+        spec.rich_lines.as_deref(),
+        Some(
+            &[
+                RichLabelParagraph {
+                    parts: vec![
+                        RichLabelPart::Value,
+                        RichLabelPart::Text("%\n".to_owned()),
+                        RichLabelPart::CategoryName,
+                    ],
+                },
+                RichLabelParagraph { parts: Vec::new() },
+            ][..]
+        )
+    );
+
+    let unknown_fld = concat!(
+        r#"<c:dLbl><c:idx val="0"/><c:tx><c:rich><a:bodyPr/><a:lstStyle/>"#,
+        r#"<a:p><a:fld id="{1}" type="CELLRANGE"><a:t>[CELLRANGE]</a:t></a:fld></a:p>"#,
+        r#"</c:rich></c:tx><c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbl>"#,
+    );
+    assert!(matches!(
+        pie_with_point_labels(unknown_fld).columns.series[0].labels,
+        SeriesLabels::Other
+    ));
+}
+
+#[test]
+fn reads_3d_column_default_data_labels_and_rejects_explicit_dlblpos() {
+    use crate::quirks::ChartColumns3D;
+    let read_labels = |pos_xml: &str| {
+        let dlbls = format!(
+            r#"<c:dLbls>{pos_xml}<c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbls>"#
+        );
+        let xml = columns_3d_chart(RIGHT_ANGLE_VIEW, "", "").replacen(
+            "<c:val>",
+            &format!("{dlbls}<c:val>"),
+            1,
+        );
+        let doc = parse(&xml);
+        super::read(
+            &mut PartReader::new(&doc),
+            doc.root().unwrap(),
+            crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+                .with_columns_3d(ChartColumns3D::Picture),
+        )
+        .unwrap()
+        .columns
+        .series[0]
+            .labels
+            .clone()
+    };
+    assert!(matches!(read_labels(""), SeriesLabels::Values(_)));
+    assert!(matches!(
+        read_labels(r#"<c:dLblPos val="outEnd"/>"#),
+        SeriesLabels::Other
+    ));
+    assert!(matches!(
+        read_labels(r#"<c:dLblPos val="ctr"/>"#),
+        SeriesLabels::Other
+    ));
+}
+
+fn uncached_test_series(idx: usize, name: &str, cached: bool, cats: &[&str]) -> String {
+    use std::fmt::Write as _;
+    let mut cat_pts = String::new();
+    for (i, c) in cats.iter().enumerate() {
+        let _ = write!(cat_pts, r#"<c:pt idx="{i}"><c:v>{c}</c:v></c:pt>"#);
+    }
+    let val = if cached {
+        r#"<c:val><c:numRef><c:f>Sheet1!$B$2:$B$3</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>3</c:v></c:pt><c:pt idx="1"><c:v>5</c:v></c:pt></c:numCache></c:numRef></c:val>"#
+    } else {
+        "<c:val><c:numRef><c:f>Sheet1!$C$2:$C$3</c:f></c:numRef></c:val>"
+    };
+    format!(
+        r#"<c:ser><c:idx val="{idx}"/><c:order val="{idx}"/><c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>{name}</c:v></c:pt></c:strCache></c:strRef></c:tx><c:cat><c:strRef><c:f>Sheet1!$A$2:$A$3</c:f><c:strCache><c:ptCount val="{n}"/>{cat_pts}</c:strCache></c:strRef></c:cat>{val}</c:ser>"#,
+        n = cats.len(),
+    )
+}
+
+fn uncached_test_chart(body: &str) -> String {
+    format!(
+        r#"<c:chartSpace xmlns:c="{C}" xmlns:a="{A}"><c:style val="2"/><c:chart><c:autoTitleDeleted val="1"/><c:plotArea>{body}<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:tickLblPos val="nextTo"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:tickLblPos val="nextTo"/><c:crossAx val="1"/></c:valAx></c:plotArea><c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend><c:dispBlanksAs val="gap"/></c:chart></c:chartSpace>"#
+    )
+}
+
+#[test]
+fn omits_uncached_series_and_keeps_original_style_palette_slots() {
+    use crate::quirks::{ChartBlankPoints, ChartStyleLook};
+    use crate::reader::settings::PlotRules;
+    use f_office_drawingml::color::{DrawColor, SchemeSlot};
+
+    let rules = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_style_look(ChartStyleLook::StyleTwo)
+        .with_blank_points(ChartBlankPoints::AsDisplayed);
+
+    // Middle series uncached: omitted while preserving Accent1 & Accent3 (skipping Accent2).
+    let mid = uncached_test_chart(&format!(
+        r#"<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>{}{}{}<c:axId val="1"/><c:axId val="2"/></c:barChart>"#,
+        uncached_test_series(0, "S1", true, &["A", "B"]),
+        uncached_test_series(1, "S2", false, &["A", "B"]),
+        uncached_test_series(2, "S3", true, &["A", "B"]),
+    ));
+    let doc = parse(&mid);
+    let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+    let names: Vec<_> = part
+        .columns
+        .series
+        .iter()
+        .map(|s| s.name.as_deref())
+        .collect();
+    assert_eq!(names, vec![Some("S1"), Some("S3")]);
+    assert_eq!(
+        part.columns.series[0].fill,
+        SeriesFill::Color(DrawColor::scheme(SchemeSlot::Accent1))
+    );
+    assert_eq!(
+        part.columns.series[1].fill,
+        SeriesFill::Color(DrawColor::scheme(SchemeSlot::Accent3))
+    );
+
+    // Leading series uncached: categories are read from the first surviving series.
+    let lead = uncached_test_chart(&format!(
+        r#"<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>{}{}<c:axId val="1"/><c:axId val="2"/></c:barChart>"#,
+        uncached_test_series(0, "Empty", false, &["X", "Y"]),
+        uncached_test_series(1, "Live", true, &["C1", "C2"]),
+    ));
+    let doc = parse(&lead);
+    let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+    assert_eq!(part.columns.series.len(), 1);
+    assert_eq!(part.columns.series[0].name.as_deref(), Some("Live"));
+    assert_eq!(
+        part.columns.category_names,
+        Some(vec!["C1".to_owned(), "C2".to_owned()])
+    );
+}
+
+#[test]
+fn omits_uncached_line_series_and_fails_closed_without_surviving_series() {
+    use crate::quirks::{ChartBlankPoints, ChartStyleLook};
+    use crate::reader::settings::PlotRules;
+
+    let rules = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_style_look(ChartStyleLook::StyleTwo)
+        .with_blank_points(ChartBlankPoints::AsDisplayed);
+
+    // Line chart: keeps `looks` aligned with surviving series.
+    let line_ser = |idx: usize, name: &str, cached: bool| {
+        uncached_test_series(idx, name, cached, &["A", "B"]).replacen(
+            "<c:cat>",
+            r#"<c:marker><c:symbol val="none"/></c:marker><c:cat>"#,
+            1,
+        )
+    };
+    let line = uncached_test_chart(&format!(
+        r#"<c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>{}{}{}<c:marker val="0"/><c:axId val="1"/><c:axId val="2"/></c:lineChart>"#,
+        line_ser(0, "L1", true),
+        line_ser(1, "L2", false),
+        line_ser(2, "L3", true),
+    ));
+    let doc = parse(&line);
+    let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+    assert_eq!(part.columns.series.len(), 2);
+    let super::ChartGroup::Lines { looks, .. } = &part.columns.group else {
+        panic!("expected line group");
+    };
+    assert_eq!(looks.len(), 2);
+
+    // Fails closed when every series is uncached or when blank points are Unknown.
+    let all_uncached = uncached_test_chart(&format!(
+        r#"<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>{}<c:axId val="1"/><c:axId val="2"/></c:barChart>"#,
+        uncached_test_series(0, "S1", false, &["A", "B"]),
+    ));
+    let doc = parse(&all_uncached);
+    assert_eq!(
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap_err(),
+        ChartReason::SeriesValues
+    );
+    let doc = parse(&line);
+    let unknown_rules = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_style_look(ChartStyleLook::StyleTwo)
+        .with_blank_points(ChartBlankPoints::Unknown);
+    assert_eq!(
+        super::read(
+            &mut PartReader::new(&doc),
+            doc.root().unwrap(),
+            unknown_rules
+        )
+        .unwrap_err(),
+        ChartReason::SeriesValues
+    );
+}
+
+#[test]
+fn reads_multiline_and_trailing_empty_axis_titles() {
+    use crate::quirks::ChartAxisTitles;
+    use crate::reader::settings::PlotRules;
+
+    let rules = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_axis_titles(ChartAxisTitles::BesidePlot);
+    let read_val_title = |paragraphs: &str| {
+        let title = format!(
+            r#"<c:title><c:tx><c:rich><a:bodyPr rot="-5400000" vert="horz"/><a:lstStyle/>{paragraphs}</c:rich></c:tx><c:overlay val="0"/></c:title>"#
+        );
+        let xml = default_chart("b", TITLE)
+            .replaced(
+                r#"<c:valAx><c:delete val="0"/>"#,
+                r#"<c:valAx><c:delete val="0"/><c:axPos val="l"/>"#,
+            )
+            .replaced("</c:valAx>", &format!("{title}</c:valAx>"));
+        let doc = parse(&xml);
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+            .map(|part| part.columns.axis_titles)
+    };
+
+    let two_lines = read_val_title(
+        "<a:p><a:r><a:t>Amount</a:t></a:r></a:p><a:p><a:r><a:t>(USD)</a:t></a:r></a:p>",
+    )
+    .unwrap();
+    let super::AxisTitles::Drawn {
+        value: Some(title), ..
+    } = two_lines
+    else {
+        panic!("expected drawn multi-line value axis title");
+    };
+    assert_eq!(title.text.lines, vec!["Amount", "(USD)"]);
+
+    let trailing_empty =
+        read_val_title("<a:p><a:r><a:t>No.</a:t></a:r></a:p><a:p><a:endParaRPr/></a:p>").unwrap();
+    let super::AxisTitles::Drawn {
+        value: Some(title), ..
+    } = trailing_empty
+    else {
+        panic!("expected drawn trailing-empty value axis title");
+    };
+    assert_eq!(title.text.lines, vec!["No.", ""]);
+
+    // All-empty axis titles fail closed as AxisTitles::Other.
+    assert_eq!(
+        read_val_title("<a:p><a:endParaRPr/></a:p><a:p><a:endParaRPr/></a:p>"),
+        Ok(super::AxisTitles::Other)
+    );
+}
+
+#[test]
+fn reads_top_right_legend_and_legend_overlay() {
+    use crate::quirks::ChartPlotArea::{DefaultChart, FontLines};
+    use crate::reader::settings::PlotRules;
+
+    let named_tr = |overlay: &str| {
+        default_chart("tr", TITLE)
+            .replaced(
+                r#"<c:legendPos val="tr"/>"#,
+                &format!(r#"<c:legendPos val="tr"/><c:overlay val="{overlay}"/>"#),
+            )
+            .replace(
+                "<c:val>",
+                r#"<c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>S1</c:v></c:pt></c:strCache></c:strRef></c:tx><c:val>"#,
+            )
+    };
+    let tr_xml = named_tr("1");
+    let doc = parse(&tr_xml);
+    let part = super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        PlotRules::with_area(FontLines),
+    )
+    .unwrap();
+    assert_eq!(part.columns.legend, Some(super::LegendPlace::TopRight));
+    assert!(part.columns.legend_overlay);
+    assert_eq!(
+        part.columns.font_lines_rule(),
+        Ok(super::PlotRule::FontLines)
+    );
+    assert_eq!(
+        part.columns.default_chart_rule(),
+        Err(ChartReason::LegendTopRight)
+    );
+    assert_eq!(
+        PlotRules::with_area(DefaultChart).rule(&part.columns),
+        Err(ChartReason::LegendTopRight)
+    );
+
+    let ov0_xml = named_tr("0");
+    let doc0 = parse(&ov0_xml);
+    let part0 = super::read(
+        &mut PartReader::new(&doc0),
+        doc0.root().unwrap(),
+        PlotRules::with_area(FontLines),
+    )
+    .unwrap();
+    assert_eq!(part0.columns.legend, Some(super::LegendPlace::TopRight));
+    assert!(!part0.columns.legend_overlay);
+}
+
+#[test]
+fn reads_title_resolved_runs_and_embedded_newlines() {
+    use crate::quirks::ChartTitleText;
+    use crate::reader::settings::PlotRules;
+
+    let rules =
+        PlotRules::with_area(ChartPlotArea::FontLines).with_title_text(ChartTitleText::Drawn);
+
+    // Paragraph defRPr inherited by p[0] r[0] matches p[1] r[0]'s explicit props.
+    let inherited = concat!(
+        "<c:title><c:tx><c:rich><a:bodyPr/>",
+        r#"<a:p><a:pPr><a:defRPr sz="1400" b="0"><a:solidFill><a:srgbClr val="112233"/></a:solidFill><a:latin typeface="Calibri"/></a:defRPr></a:pPr><a:r><a:rPr lang="en-US"/><a:t>First</a:t></a:r></a:p>"#,
+        r#"<a:p><a:r><a:rPr lang="en-US" sz="1400" b="0"><a:solidFill><a:srgbClr val="112233"/></a:solidFill><a:latin typeface="Calibri"/></a:rPr><a:t>Second</a:t></a:r></a:p>"#,
+        "</c:rich></c:tx></c:title>",
+    );
+    let doc = parse(&default_chart("b", inherited));
+    let title = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+        .unwrap()
+        .columns
+        .title
+        .unwrap();
+    assert_eq!(title.lines, 2);
+    let text = title.text.unwrap();
+    assert_eq!(text.lines, ["First", "Second"]);
+    assert!(!text.bold);
+
+    // Literal newline inside <a:t> splits into separate lines and updates title.lines.
+    let newline = rich_title("", r#" sz="1400" b="0""#, "", &["One&#10;Two"]);
+    let doc = parse(&default_chart("b", &newline));
+    let title = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+        .unwrap()
+        .columns
+        .title
+        .unwrap();
+    assert_eq!(title.lines, 2);
+    assert_eq!(title.text.unwrap().lines, ["One", "Two"]);
+}
+
+#[test]
+fn inherits_chart_space_bold_on_titles_and_axis_titles() {
+    use crate::quirks::{ChartAxisTitles, ChartTitleText};
+    use crate::reader::settings::PlotRules;
+
+    let rules = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_title_text(ChartTitleText::Drawn)
+        .with_axis_titles(ChartAxisTitles::BesidePlot);
+    let no_bold_title = rich_title("", r#" sz="1400""#, "", &["Title"]);
+    let no_bold_axis = axis_title(UPWARD_BODY, r#"sz="1000""#, "Amount");
+    for (space_b, expected_bold) in [("0", false), ("1", true)] {
+        let space_txpr = format!(
+            r#"<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr b="{space_b}"/></a:pPr><a:endParaRPr/></a:p></c:txPr>"#
+        );
+        let xml = with(
+            &default_chart("b", &no_bold_title),
+            "<c:valAx>",
+            &no_bold_axis,
+        )
+        .replaced(
+            "<c:spPr><a:solidFill><a:schemeClr val=\"bg1\"/>",
+            &format!("{space_txpr}<c:spPr><a:solidFill><a:schemeClr val=\"bg1\"/>"),
+        );
+        let doc = parse(&xml);
+        let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+        assert_eq!(
+            part.columns.title.unwrap().text.unwrap().bold,
+            expected_bold,
+            "chart title bold for chartSpace b={space_b}"
+        );
+        let super::AxisTitles::Drawn {
+            value: Some(val_title),
+            ..
+        } = part.columns.axis_titles
+        else {
+            panic!("expected drawn value axis title for chartSpace b={space_b}");
+        };
+        assert_eq!(
+            val_title.text.bold, expected_bold,
+            "axis title bold for chartSpace b={space_b}"
+        );
+    }
+}
+
+#[test]
+fn reads_mixed_format_chart_and_axis_title_runs() {
+    use crate::quirks::{ChartAxisTitles, ChartTitleText};
+    use crate::reader::settings::PlotRules;
+
+    let rules = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_title_text(ChartTitleText::Drawn)
+        .with_axis_titles(ChartAxisTitles::BesidePlot);
+
+    let mixed_chart = concat!(
+        "<c:title><c:tx><c:rich><a:bodyPr/>",
+        r#"<a:p><a:r><a:rPr sz="1400" b="1"/><a:t>Head</a:t></a:r><a:r><a:rPr sz="1800" b="1"/><a:t> </a:t></a:r><a:r><a:rPr sz="1400" b="0"/><a:t>tail</a:t></a:r></a:p>"#,
+        r#"<a:p><a:r><a:rPr sz="1000" b="0" i="1"/><a:t>Sub</a:t></a:r></a:p>"#,
+        "</c:rich></c:tx></c:title>",
+    );
+    let mixed_axis = concat!(
+        r#"<c:title><c:tx><c:rich><a:bodyPr rot="-5400000"/>"#,
+        r#"<a:p><a:pPr><a:defRPr sz="1000" b="0"/></a:pPr><a:r><a:rPr b="1"/><a:t>Sales</a:t></a:r><a:r><a:rPr/><a:t> (US$)</a:t></a:r></a:p>"#,
+        "</c:rich></c:tx></c:title>",
+    );
+    let xml = with(&default_chart("b", mixed_chart), "<c:valAx>", mixed_axis);
+    let doc = parse(&xml);
+    let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+
+    let ctitle = part.columns.title.unwrap();
+    assert_eq!(ctitle.lines, 2);
+    let ctext = ctitle.text.unwrap();
+    assert_eq!(ctext.lines, ["Head tail", "Sub"]);
+    let paras = ctext.styled_lines.unwrap();
+    assert_eq!(paras.len(), 2);
+    assert_eq!(
+        paras[0]
+            .runs
+            .iter()
+            .map(|r| (r.text.as_str(), r.size, r.bold))
+            .collect::<Vec<_>>(),
+        [("Head", 28, true), (" ", 36, true), ("tail", 28, false)]
+    );
+    assert_eq!(
+        (
+            paras[1].runs[0].text.as_str(),
+            paras[1].runs[0].size,
+            paras[1].runs[0].italic
+        ),
+        ("Sub", 20, true)
+    );
+
+    let super::AxisTitles::Drawn {
+        value: Some(val_title),
+        ..
+    } = part.columns.axis_titles
+    else {
+        panic!("expected drawn mixed-run value axis title");
+    };
+    assert_eq!(val_title.text.lines, ["Sales (US$)"]);
+    let ax_runs = &val_title.text.styled_lines.unwrap()[0].runs;
+    assert_eq!(
+        ax_runs
+            .iter()
+            .map(|r| (r.text.as_str(), r.size, r.bold))
+            .collect::<Vec<_>>(),
+        [("Sales", 20, true), (" (US$)", 20, false)]
+    );
+}
+
+#[test]
+fn reads_secondary_value_axis_title_upward_downward_and_default() {
+    use crate::quirks::{ChartAxisTitles, ChartComboCharts};
+    use crate::reader::settings::PlotRules;
+
+    let combo_xml =
+        |sec_del: &str, title_xml: &str| combo_secondary_xml("4", "1", sec_del, title_xml);
+    let rich = |body_pr: &str| {
+        format!(
+            r#"<c:title><c:tx><c:rich>{body_pr}<a:p><a:r><a:rPr sz="1000" b="0"/><a:t>Employees</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>"#
+        )
+    };
+    let base = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_combo_charts(ChartComboCharts::SharedAxes);
+    let beside = base.with_axis_titles(ChartAxisTitles::BesidePlot);
+    let read_sec = |xml: &str, rules: PlotRules| {
+        let doc = parse(xml);
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+    };
+
+    for (body_pr, expected_upward) in [
+        (r#"<a:bodyPr rot="-5400000"/>"#, true),
+        ("<a:bodyPr/>", true),
+        (r#"<a:bodyPr rot="5400000"/>"#, false),
+    ] {
+        let part = read_sec(&combo_xml("0", &rich(body_pr)), beside).unwrap();
+        let sec = part
+            .columns
+            .secondary_axis
+            .unwrap()
+            .title
+            .expect("secondary axis title");
+        assert_eq!(sec.upward, expected_upward, "body_pr={body_pr}");
+        assert_eq!(sec.title.text.lines, ["Employees"]);
+    }
+
+    // Fail closed when target quirk is Unknown, secondary axis is deleted, or rotation is upright.
+    let upward_xml = combo_xml("0", &rich(r#"<a:bodyPr rot="-5400000"/>"#));
+    assert_eq!(
+        read_sec(&upward_xml, base).err(),
+        Some(ChartReason::AxisTitle)
+    );
+    assert_eq!(
+        read_sec(
+            &combo_xml("1", &rich(r#"<a:bodyPr rot="-5400000"/>"#)),
+            beside
+        )
+        .err(),
+        Some(ChartReason::AxisTitle)
+    );
+    assert_eq!(
+        read_sec(&combo_xml("0", &rich(r#"<a:bodyPr rot="0"/>"#)), beside).err(),
+        Some(ChartReason::AxisTitle)
+    );
+}
+
+#[test]
+fn reads_multilevel_categories_and_resolves_spans_boundaries_and_flattened_rows() {
+    use crate::quirks::ChartBlankPoints;
+    use crate::reader::settings::PlotRules;
+
+    let read_ml = |lvls: &str, no_ml: &str, rules: PlotRules| {
+        let xml = format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <c:chart><c:autoTitleDeleted val="1"/><c:plotArea>
+                <c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>
+                  <c:ser><c:idx val="0"/><c:order val="0"/>
+                    <c:spPr><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></c:spPr>
+                    <c:cat><c:multiLvlStrRef><c:multiLvlStrCache><c:ptCount val="6"/>{lvls}</c:multiLvlStrCache></c:multiLvlStrRef></c:cat>
+                    <c:val><c:numRef><c:numCache><c:ptCount val="6"/>
+                      <c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt>
+                      <c:pt idx="2"><c:v>30</c:v></c:pt><c:pt idx="3"><c:v>40</c:v></c:pt>
+                      <c:pt idx="4"><c:v>50</c:v></c:pt><c:pt idx="5"><c:v>60</c:v></c:pt>
+                    </c:numCache></c:numRef></c:val>
+                  </c:ser>
+                  <c:axId val="1"/><c:axId val="2"/>
+                </c:barChart>
+                <c:catAx><c:axId val="1"/><c:scaling/><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/>{no_ml}</c:catAx>
+                <c:valAx><c:axId val="2"/><c:scaling/><c:delete val="0"/><c:axPos val="l"/><c:crossAx val="1"/></c:valAx>
+              </c:plotArea></c:chart>
+            </c:chartSpace>"#
+        );
+        let doc = parse(&xml);
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+            .unwrap()
+            .columns
+    };
+    let two_lvls = concat!(
+        r#"<c:lvl><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt><c:pt idx="2"><c:v>C</c:v></c:pt><c:pt idx="3"><c:v>D</c:v></c:pt><c:pt idx="4"><c:v>E</c:v></c:pt><c:pt idx="5"><c:v>F</c:v></c:pt></c:lvl>"#,
+        r#"<c:lvl><c:pt idx="0"><c:v>West</c:v></c:pt><c:pt idx="1"><c:v>North</c:v></c:pt><c:pt idx="3"><c:v>South</c:v></c:pt></c:lvl>"#,
+    );
+    let win = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_blank_points(ChartBlankPoints::AsDisplayed);
+    let cols = read_ml(two_lvls, r#"<c:noMultiLvlLbl val="0"/>"#, win);
+    let levels = cols.category_levels.expect("two-level hierarchy");
+    let flat = read_ml(two_lvls, r#"<c:noMultiLvlLbl val="1"/>"#, win)
+        .category_levels
+        .expect("flattened levels");
+    let one_lvl =
+        r#"<c:lvl><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt></c:lvl>"#;
+    let plain = read_ml(one_lvl, "", win);
+    let other = read_ml(two_lvls, "", PlotRules::with_area(ChartPlotArea::FontLines));
+
+    assert_eq!(
+        (
+            cols.category_names.as_deref(),
+            levels.flattened,
+            flat.flattened,
+            plain.category_levels.is_none(),
+            other.category_levels.is_none(),
+        ),
+        (
+            Some(
+                &[
+                    "A".into(),
+                    "B".into(),
+                    "C".into(),
+                    "D".into(),
+                    "E".into(),
+                    "F".into()
+                ][..]
+            ),
+            false,
+            true,
+            true,
+            true,
+        )
+    );
+    assert_eq!(
+        levels.spans(1, 6),
+        vec![(0, 1, "West"), (1, 3, "North"), (3, 6, "South")]
+    );
+    assert_eq!(
+        (0..=6)
+            .map(|e| levels.boundary_depth(e, 6))
+            .collect::<Vec<_>>(),
+        vec![Some(1), Some(1), None, Some(1), None, None, Some(1)]
+    );
+    assert_eq!(
+        levels.flattened_rows(6),
+        vec![
+            vec!["A", "West"],
+            vec!["B", "North"],
+            vec!["C "],
+            vec!["D", "South"],
+            vec!["E "],
+            vec!["F "],
+        ]
+    );
+}
+
+#[test]
+fn reads_bar_pattern_fills_defaults_dpt_overrides_and_rejects_unmeasured_presets() {
+    use super::{BarPointFill, PatternPreset};
+    use crate::quirks::{ChartBlankPoints, ChartStyleLook};
+    use crate::reader::settings::PlotRules;
+    use f_office_drawingml::color::DrawColor;
+
+    let xml = |sp_pr: &str, dpt: &str| {
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <c:chart><c:autoTitleDeleted val="1"/><c:plotArea>
+                <c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>
+                  <c:ser><c:idx val="0"/><c:order val="0"/>{sp_pr}{dpt}
+                    <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt></c:strCache></c:strRef></c:cat>
+                    <c:val><c:numRef><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numCache></c:numRef></c:val>
+                  </c:ser>
+                  <c:axId val="1"/><c:axId val="2"/>
+                </c:barChart>
+                <c:catAx><c:axId val="1"/><c:scaling/><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx>
+                <c:valAx><c:axId val="2"/><c:scaling/><c:delete val="0"/><c:axPos val="l"/><c:crossAx val="1"/></c:valAx>
+              </c:plotArea></c:chart>
+            </c:chartSpace>"#
+        )
+    };
+    let read_pf = |sp_pr: &str, dpt: &str, rules: PlotRules| {
+        let doc = parse(&xml(sp_pr, dpt));
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+    };
+    let win = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_blank_points(ChartBlankPoints::AsDisplayed)
+        .with_style_look(ChartStyleLook::StyleTwo);
+
+    // Series-level pattern with omitted bgClr defaults bg to white.
+    let patt_no_bg = r#"<c:spPr><a:pattFill prst="dkUpDiag"><a:fgClr><a:srgbClr val="C00000"/></a:fgClr></a:pattFill></c:spPr>"#;
+    let SeriesFill::Pattern(patt) = read_pf(patt_no_bg, "", win).unwrap().columns.series[0]
+        .fill
+        .clone()
+    else {
+        panic!("expected SeriesFill::Pattern");
+    };
+    assert_eq!(
+        (patt.preset, patt.bg),
+        (
+            PatternPreset::DkUpDiag,
+            DrawColor::rgb(f_office_paint::Rgb::WHITE)
+        )
+    );
+
+    // Mixed series pattern + solid dPt override resolves into BarPoints with vary_legend on single series.
+    let dpt = r#"<c:dPt><c:idx val="1"/><c:spPr><a:solidFill><a:srgbClr val="0070C0"/></a:solidFill></c:spPr></c:dPt>"#;
+    let SeriesFill::BarPoints {
+        base,
+        points,
+        vary_legend,
+    } = read_pf(patt_no_bg, dpt, win).unwrap().columns.series[0]
+        .fill
+        .clone()
+    else {
+        panic!("expected SeriesFill::BarPoints");
+    };
+    assert!(
+        vary_legend
+            && matches!(*base, BarPointFill::Pattern(_))
+            && matches!(points[0], BarPointFill::Pattern(_))
+            && matches!(points[1], BarPointFill::Color(_))
+    );
+
+    // Unmeasured preset and non-blank-points target fail closed.
+    let unknown = r#"<c:spPr><a:pattFill prst="zigZag"><a:fgClr><a:srgbClr val="000000"/></a:fgClr></a:pattFill></c:spPr>"#;
+    assert_eq!(
+        read_pf(unknown, "", win).err(),
+        Some(ChartReason::SeriesFill)
+    );
+    assert_eq!(
+        read_pf(
+            patt_no_bg,
+            "",
+            PlotRules::with_area(ChartPlotArea::FontLines)
+        )
+        .err(),
+        Some(ChartReason::SeriesFill)
+    );
+}
+
+#[test]
+fn reads_stacked_and_percent_stacked_3d_columns_with_percent_format_and_low_labels() {
+    use crate::quirks::{ChartColumns3D, ChartLabelFormats, ChartLowLabels, ChartStackedBars};
+    use crate::reader::settings::PlotRules;
+    let separators = crate::NumberSeparators::new('.', ',').unwrap();
+    let rules = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_columns_3d(ChartColumns3D::Picture)
+        .with_stacked_bars(ChartStackedBars::Stacked)
+        .with_low_labels(ChartLowLabels::BelowPlot)
+        .with_label_formats(ChartLabelFormats::Codes, Some(separators));
+    let make = |grouping: &str, cat_extra: &str| {
+        columns_3d_chart(RIGHT_ANGLE_VIEW, "", "")
+            .replaced(
+                r#"<c:grouping val="clustered"/>"#,
+                &format!(r#"<c:grouping val="{grouping}"/>"#),
+            )
+            .replaced("</c:catAx>", &format!("{cat_extra}</c:catAx>"))
+    };
+
+    // Stacked 3-D columns require ChartStackedBars::Stacked.
+    let stacked_xml = make("stacked", r#"<c:tickLblPos val="low"/>"#);
+    let doc = parse(&stacked_xml);
+    let stacked = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).unwrap();
+    assert!(matches!(
+        stacked.columns.group,
+        ChartGroup::Columns3D {
+            stacking: super::BarStacking::Stacked,
+            ..
+        }
+    ));
+    assert!(stacked.columns.axis_forms.low_labels);
+    let without_stacked = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_columns_3d(ChartColumns3D::Picture)
+        .with_low_labels(ChartLowLabels::BelowPlot);
+    assert_eq!(
+        super::read(
+            &mut PartReader::new(&doc),
+            doc.root().unwrap(),
+            without_stacked
+        ),
+        Err(ChartReason::OtherGroup)
+    );
+
+    // Percent-stacked 3-D columns default omitted/General value axis format to "0%".
+    let pct_xml = make("percentStacked", "");
+    let pct_doc = parse(&pct_xml);
+    let pct = super::read(
+        &mut PartReader::new(&pct_doc),
+        pct_doc.root().unwrap(),
+        rules,
+    )
+    .unwrap();
+    assert!(matches!(
+        pct.columns.group,
+        ChartGroup::Columns3D {
+            stacking: super::BarStacking::PercentStacked,
+            ..
+        }
+    ));
+    let written = pct
+        .columns
+        .value_format
+        .as_ref()
+        .unwrap()
+        .write(super::Decimal {
+            digits: 1,
+            exponent: 0,
+        })
+        .unwrap();
+    let text: String = written
+        .pieces
+        .iter()
+        .filter_map(|p| match p {
+            super::LabelPiece::Text(t) => Some(t.as_str()),
+            super::LabelPiece::Blank(_) => None,
+        })
+        .collect();
+    assert_eq!(text, "100%");
+}
+
+#[test]
+fn reads_3d_column_solid_walls_and_h_percent() {
+    use crate::quirks::ChartColumns3D;
+    use crate::reader::settings::PlotRules;
+    let rules =
+        PlotRules::with_area(ChartPlotArea::FontLines).with_columns_3d(ChartColumns3D::Picture);
+    let view = RIGHT_ANGLE_VIEW.replaced(
+        r#"<c:rAngAx val="1"/>"#,
+        r#"<c:rAngAx val="1"/><c:hPercent val="48"/>"#,
+    );
+    let walls = r#"<c:sideWall><c:spPr><a:solidFill><a:srgbClr val="C0C0C0"/></a:solidFill><a:ln w="9525"><a:solidFill><a:srgbClr val="808080"/></a:solidFill></a:ln></c:spPr></c:sideWall>"#;
+    let xml = columns_3d_chart(&view, "", walls);
+    let doc = parse(&xml);
+    let ChartGroup::Columns3D {
+        view,
+        walls: parsed_walls,
+        ..
+    } = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+        .unwrap()
+        .columns
+        .group
+    else {
+        panic!("expected Columns3D with solid wall and hPercent");
+    };
+    assert_eq!(view.height_percent, Some(48));
+    assert!(parsed_walls[1].fill.is_some() && parsed_walls[1].line.is_some());
+}
+
+#[test]
+fn reads_line_drop_and_hi_low_lines_under_style_look() {
+    use crate::quirks::ChartStyleLook;
+    use crate::reader::settings::PlotRules;
+    use f_office_drawingml::color::{DrawColor, SchemeSlot};
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+    use f_office_drawingml::theme::ShapeTheme;
+    use f_office_paint::Rgb;
+    use f_office_units::Length;
+
+    let style_rules =
+        PlotRules::with_area(ChartPlotArea::FontLines).with_style_look(ChartStyleLook::StyleTwo);
+    let read_extras = |extra: &str| {
+        let xml = line_chart().replaced("</c:lineChart>", &format!("{extra}</c:lineChart>"));
+        let doc = parse(&xml);
+        let part =
+            super::read(&mut PartReader::new(&doc), doc.root().unwrap(), style_rules).unwrap();
+        let ChartGroup::Lines { extras, .. } = part.columns.group else {
+            panic!("expected line group");
+        };
+        extras.expect("expected line extras")
+    };
+
+    // Bare <c:dropLines/> and <c:hiLowLines/> resolve to the theme's first line style in Dark1.
+    let bare = read_extras("<c:dropLines/><c:hiLowLines/>");
+    let expected_bare = ShapeLook::in_line_style(
+        Geometry::Line,
+        None,
+        (DrawColor::scheme(SchemeSlot::Dark1), 1),
+    );
+    assert_eq!(bare.drop_lines, Some(expected_bare.clone()));
+    assert_eq!(bare.hi_low_lines, Some(expected_bare));
+
+    // Custom solid stroke and explicit noFill both read cleanly.
+    let custom = read_extras(
+        r#"<c:dropLines><c:spPr><a:ln w="19050"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill></a:ln></c:spPr></c:dropLines><c:hiLowLines><c:spPr><a:ln><a:noFill/></a:ln></c:spPr></c:hiLowLines>"#,
+    );
+    let theme = ShapeTheme::default();
+    let (rgb, _, width) = custom
+        .drop_lines
+        .as_ref()
+        .and_then(|l| l.line(&theme))
+        .expect("custom drop line stroke");
+    assert_eq!(
+        rgb,
+        Rgb {
+            r: 0xC0,
+            g: 0,
+            b: 0
+        }
+    );
+    assert_eq!(width, Length::from_emus(19_050).unwrap());
+    assert_eq!(
+        custom.hi_low_lines.as_ref().and_then(|l| l.line(&theme)),
+        None
+    );
+}
+
+#[test]
+fn rejects_unsupported_line_extras() {
+    use crate::quirks::ChartStyleLook;
+    use crate::reader::settings::PlotRules;
+
+    let style_rules =
+        PlotRules::with_area(ChartPlotArea::FontLines).with_style_look(ChartStyleLook::StyleTwo);
+    let read_err = |extra: &str, rules: PlotRules| {
+        let xml = line_chart().replaced("</c:lineChart>", &format!("{extra}</c:lineChart>"));
+        let doc = parse(&xml);
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules).err()
+    };
+
+    for extra in [
+        "<c:upDownBars/>",
+        r#"<c:dropLines><c:spPr><a:ln w="12700"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:prstDash val="dash"/></a:ln></c:spPr></c:dropLines>"#,
+        r#"<c:hiLowLines><c:spPr><a:ln w="12700" cmpd="dbl"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></c:spPr></c:hiLowLines>"#,
+        r#"<c:dropLines><c:spPr><a:ln w="12700"><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="000000"/></a:gs><a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs></a:gsLst></a:gradFill></a:ln></c:spPr></c:dropLines>"#,
+    ] {
+        assert_eq!(read_err(extra, style_rules), Some(ChartReason::LineExtras));
+    }
+    assert_eq!(
+        read_err(
+            "<c:hiLowLines/>",
+            PlotRules::with_area(ChartPlotArea::FontLines)
+        ),
+        Some(ChartReason::LineExtras)
+    );
+}
+
+#[test]
+fn reads_unequal_series_lengths_under_blank_points_and_rejects_without() {
+    use crate::quirks::ChartBlankPoints;
+    use crate::reader::settings::PlotRules;
+
+    let xml = line_chart().replaced(
+        r#"<c:ptCount val="2"/><c:pt idx="0"><c:v>4.3</c:v></c:pt><c:pt idx="1"><c:v>2.5</c:v></c:pt>"#,
+        r#"<c:ptCount val="1"/><c:pt idx="0"><c:v>4.3</c:v></c:pt>"#,
+    );
+    let doc = parse(&xml);
+
+    let without_blanks = PlotRules::with_area(ChartPlotArea::FontLines);
+    assert_eq!(
+        super::read(
+            &mut PartReader::new(&doc),
+            doc.root().unwrap(),
+            without_blanks
+        )
+        .err(),
+        Some(ChartReason::SeriesLengths)
+    );
+
+    let with_blanks = PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_blank_points(ChartBlankPoints::AsDisplayed);
+    let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), with_blanks).unwrap();
+    assert_eq!(part.columns.categories, 2);
+    assert_eq!(part.columns.series[0].values.len(), 1);
+    assert_eq!(part.columns.series[1].values.len(), 2);
+
+    // Even under dispBlanksAs="zero", trailing missing points past a series' ptCount stay absent.
+    let zero_xml = xml.replaced("</c:chart>", r#"<c:dispBlanksAs val="zero"/></c:chart>"#);
+    let zero_doc = parse(&zero_xml);
+    let zero_part = super::read(
+        &mut PartReader::new(&zero_doc),
+        zero_doc.root().unwrap(),
+        with_blanks,
+    )
+    .unwrap();
+    assert_eq!(zero_part.columns.categories, 2);
+    assert_eq!(zero_part.columns.series[0].values.len(), 1);
 }

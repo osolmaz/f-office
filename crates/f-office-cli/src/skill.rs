@@ -12,6 +12,7 @@ use crate::args::{Cli, SkillArgs};
 use crate::failure::{ErrorKind, Failure};
 use crate::files::{self, Written};
 use crate::output::{Format, Out, escaped};
+use crate::paths::Folders;
 
 /// The skill's name: the first field of its front matter, and its folder in a folder of skills.
 const NAME: &str = "foffice";
@@ -98,10 +99,7 @@ fn resolve_outdir(args: &SkillArgs) -> Result<Option<PathBuf>, Failure> {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    Folders::of_process().home()
 }
 
 fn write_skill(outdir: &Path, bytes: Vec<u8>, overwrite: bool) -> Result<PathBuf, Failure> {

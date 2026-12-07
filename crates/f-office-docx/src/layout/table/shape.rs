@@ -106,6 +106,9 @@ pub(super) struct TableGrid<'t> {
     pub(super) table_rules: TableRules,
     /// The layout device, which draws the cells' side lines.
     pub(super) device: crate::grid::Device,
+    /// Whether `w:compat/w:alignTablesRowByRow` aligns each row's actual cell span independently
+    /// of `w:gridBefore` and `w:gridAfter`.
+    pub(super) align_rows: bool,
     /// The cells of each row with the grid columns that they cover.
     pub(super) spans: Vec<Vec<Span<'t>>>,
 }
@@ -166,6 +169,8 @@ pub(super) struct Context {
     pub(super) table_rules: TableRules,
     /// Whether the section runs from right to left (`w:bidi`).
     pub(super) right_to_left: bool,
+    /// Whether `w:compat/w:alignTablesRowByRow` aligns each row independently.
+    pub(super) align_rows: bool,
 }
 
 /// Resolved cell style and horizontal margins needed to measure cell content before column
@@ -207,6 +212,7 @@ pub(super) fn cell_styles_and_margins(
         outer_place: None,
         table_rules: context.table_rules,
         device: context.device,
+        align_rows: false,
         spans: table.rows.iter().map(row_spans).collect(),
     };
     grid.spans
@@ -390,6 +396,7 @@ impl<'t> TableGrid<'t> {
             device,
             table_rules,
             right_to_left,
+            align_rows,
         }: Context,
         content: &[Vec<CellContent>],
     ) -> Self {
@@ -409,6 +416,7 @@ impl<'t> TableGrid<'t> {
             outer_place: None,
             table_rules,
             device,
+            align_rows,
             spans: table.rows.iter().map(row_spans).collect(),
         };
         // A nested table takes the rule from mode 15 in every mode.
@@ -423,6 +431,7 @@ impl<'t> TableGrid<'t> {
                 device,
                 table_rules,
                 right_to_left,
+                align_rows,
             },
         );
         grid
@@ -525,7 +534,10 @@ impl<'t> TableGrid<'t> {
                 left + width - total + self.align_shift(crate::props::Align::End, false, rules)
             }
             Some(TableAlignment::Start) | None => {
-                let indent = self.props.indent.unwrap_or(Length::ZERO);
+                let mut indent = self.props.indent.unwrap_or(Length::ZERO);
+                if column.cell.is_some() {
+                    indent = indent.max(Length::ZERO);
+                }
                 left + indent + self.indent_shift(rules)
             }
         }
@@ -565,18 +577,40 @@ impl<'t> TableGrid<'t> {
     ) -> Length {
         use crate::props::Align;
         let half_left = width(first.borders.left).div_toward_zero(2);
-        let half_right = if let Some(border) = last.borders.right {
-            border.width.div_toward_zero(2)
-        } else if floating && self.row_borders(0).right != Some(Side::Nil) {
-            crate::params::FLOATING_UNBORDERED_RIGHT_HALF
+        let half_right = if floating {
+            self.floating_max_half_right()
         } else {
-            Length::ZERO
+            width(last.borders.right).div_toward_zero(2)
         };
         match align {
             Align::Start | Align::Inside => half_left,
             Align::Center => (half_left - half_right).div_toward_zero(2),
             Align::End | Align::Outside => -half_right,
         }
+    }
+
+    /// Maximum right-edge overhang across all rows of an aligned LTR floating table from mode 15:
+    /// each row's last cell contributes half its drawn right border width, or
+    /// `FLOATING_UNBORDERED_RIGHT_HALF` (15 twips) when that cell has no drawn right border and
+    /// either the row's table-level right border is not `nil` or the cell sets `w:tcBorders/w:right`.
+    fn floating_max_half_right(&self) -> Length {
+        (0..self.table.rows.len())
+            .filter_map(|row| {
+                let last = *self.spans(row).last()?;
+                let drawn = self.own_borders(row, last, PageEdges::default()).right;
+                let half = if let Some(border) = drawn {
+                    border.width.div_toward_zero(2)
+                } else if self.row_borders(row).right != Some(Side::Nil)
+                    || last.cell.borders.right.is_some()
+                {
+                    crate::params::FLOATING_UNBORDERED_RIGHT_HALF
+                } else {
+                    Length::ZERO
+                };
+                Some(half)
+            })
+            .max()
+            .unwrap_or(Length::ZERO)
     }
 
     /// Border shift for an RTL aligned inline or floating table from mode 15 on.
@@ -866,9 +900,33 @@ impl<'t> TableGrid<'t> {
         }
     }
 
+    /// Horizontal shift applied to `row`'s cells under `w:compat/w:alignTablesRowByRow`,
+    /// aligning the row's actual cell span independently of `w:gridBefore` / `w:gridAfter`.
+    /// Works identically in LTR (`lines` increasing) and RTL (`lines` mirrored/decreasing).
+    fn row_shift(&self, row: usize) -> Length {
+        if !self.align_rows
+            || self.table.props.placement.is_some()
+            || self.lines.len() <= self.columns
+        {
+            return Length::ZERO;
+        }
+        let spans = self.spans(row);
+        let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+            return Length::ZERO;
+        };
+        let before = self.line(first.first) - self.line(0);
+        let after = self.line(self.columns) - self.line(last.end);
+        match self.props.alignment {
+            Some(TableAlignment::Center) => (after - before).div_toward_zero(2),
+            Some(TableAlignment::End) => after,
+            Some(TableAlignment::Start) | None => Length::ZERO,
+        }
+    }
+
     /// Builds the slots of a row that stands at the page's edges `edges`.
     pub(super) fn build_slots(&self, row: usize, edges: PageEdges) -> Vec<Slot<'t>> {
         let spans = self.spans(row);
+        let shift = self.row_shift(row);
         let own: Vec<Sides<Option<Border>>> = spans
             .iter()
             .map(|span| self.own_borders(row, *span, edges))
@@ -912,9 +970,9 @@ impl<'t> TableGrid<'t> {
                     floating: self.table.props.placement.is_some(),
                     merged_below: self.merge_joins(row, span.first),
                     closing_start,
-                    left: self.line(span.first),
-                    right: self.line(span.end),
-                    edge: self.left_edge(),
+                    left: self.line(span.first) + shift,
+                    right: self.line(span.end) + shift,
+                    edge: self.left_edge() + shift,
                     rounding: self.rounding,
                     twip_rest: self.twip_rest,
                     halves_away_from: self.halves_away_from,
@@ -1287,10 +1345,12 @@ impl<'t> TableGrid<'t> {
         let Some(above) = row.checked_sub(1) else {
             return Vec::new();
         };
+        let shift = self.row_shift(row);
         let cells = self.spans(above);
-        if cells
-            .iter()
-            .any(|cell| cell.first <= span.first && span.end <= cell.end)
+        if shift != self.row_shift(above)
+            || cells
+                .iter()
+                .any(|cell| cell.first <= span.first && span.end <= cell.end)
         {
             return Vec::new();
         }
@@ -1339,8 +1399,8 @@ impl<'t> TableGrid<'t> {
                 };
             if let Some(border) = drawn_line(&self.table_rules, own, bottom) {
                 parts.push(TopPart {
-                    left: self.line(first),
-                    right: self.line(end),
+                    left: self.line(first) + shift,
+                    right: self.line(end) + shift,
                     sides,
                     border,
                 });
@@ -1614,5 +1674,16 @@ impl<'t> TableGrid<'t> {
             bottom: line(borders.bottom),
             right: line(borders.right),
         }
+    }
+
+    /// The fill color of the table's cell-spacing gutters on `row`, from `w:tblPrEx/w:shd` over
+    /// the resolved table `w:tblPr/w:shd` (direct over table style).
+    pub(super) fn table_shading(&self, row: usize) -> Option<f_office_paint::Rgb> {
+        let row_shading = self
+            .table
+            .rows
+            .get(row)
+            .and_then(|row| row.exceptions.shading);
+        row_shading.or(self.props.shading)?.color()?.rgb()
     }
 }

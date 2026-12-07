@@ -794,6 +794,43 @@ fn keeps_a_centered_page_with_a_footnote_at_the_top_where_the_target_does() {
     }
 }
 
+#[test]
+fn centers_a_page_that_breaks_at_a_table_row() {
+    let layout = |align: &str, mid: &str| {
+        let lead = "<w:p><w:r><w:t>a</w:t></w:r></w:p>".repeat(3);
+        let sect = format!(
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="2120"/><w:pgMar w:top="400" w:right="720" w:bottom="400" w:left="720"/><w:vAlign w:val="{align}"/></w:sectPr>"#
+        );
+        let body = format!("{lead}{mid}<w:p><w:r><w:t>z</w:t></w:r></w:p>{sect}");
+        let bytes = docx(&body).plain_styles().zip().unwrap();
+        let package =
+            f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+        let list = crate::layout(
+            &package,
+            (&Fake, &crate::ArtPictures::new()),
+            &crate::Options::base(),
+        )
+        .unwrap()
+        .value;
+        assert_eq!(list.pages().len(), 2);
+        find(&list, 'a').2
+    };
+    let table_split = concat!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblLayout w:type="fixed"/>"#,
+        r#"<w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr>"#,
+        r#"<w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>"#,
+        r#"<w:p/><w:p/><w:p/><w:p/></w:tc></w:tr></w:tbl>"#
+    );
+    let table_whole = concat!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/><w:tblLayout w:type="fixed"/>"#,
+        r#"<w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr>"#,
+        r#"<w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:trPr><w:cantSplit/></w:trPr>"#,
+        r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p/><w:p/><w:p/><w:p/></w:tc></w:tr></w:tbl>"#
+    );
+    assert!(layout("center", table_split) > layout("top", table_split));
+    assert!(layout("center", table_whole) > layout("top", table_whole));
+}
+
 /// The box of a path in hundredths of a point, with its fill color.
 type PathBox = ([i64; 4], f_office_paint::Rgb);
 

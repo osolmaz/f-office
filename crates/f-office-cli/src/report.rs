@@ -13,6 +13,7 @@ use crate::args::{ReportAccess, ReportArgs};
 use crate::context::Context;
 use crate::document;
 use crate::failure::{ErrorKind, Failure};
+use crate::files::{self, BoundedReadError};
 use crate::http::{self, Multipart};
 use crate::output::{Format, Notes, Out, escaped};
 
@@ -20,7 +21,7 @@ use crate::output::{Format, Notes, Out, escaped};
 pub(crate) const DEFAULT_ENDPOINT: &str = "https://f-office.org";
 
 /// Maximum file upload size accepted by Fidelity Check (25 MiB).
-const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Maximum time to poll when `--wait` is set.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -160,8 +161,9 @@ pub(crate) fn execute(
 }
 
 /// Validates and reads an input file within the 25 MiB Fidelity Check upload limit.
+/// It reads at most one byte more than the limit, so a larger file costs no more memory.
 fn read_checked_file(path: &Path, magic: &[u8], kind: &str) -> Result<Vec<u8>, Failure> {
-    let bytes = std::fs::read(path).map_err(|error| {
+    let unreadable = |error: std::io::Error| {
         Failure::new(
             ErrorKind::InputUnreadable,
             format!(
@@ -169,16 +171,23 @@ fn read_checked_file(path: &Path, magic: &[u8], kind: &str) -> Result<Vec<u8>, F
                 path.display()
             ),
         )
-    })?;
-    if bytes.is_empty() || bytes.len() > MAX_UPLOAD_BYTES {
-        return Err(Failure::new(
+    };
+    let size_failure = |size: &str| {
+        Failure::new(
             ErrorKind::LimitExceeded,
             format!(
-                "{}: {kind} must be between 1 byte and 25 MiB (got {} bytes)",
-                path.display(),
-                bytes.len()
+                "{}: {kind} must be between 1 byte and 25 MiB (got {size})",
+                path.display()
             ),
-        ));
+        )
+    };
+    let file = std::fs::File::open(path).map_err(unreadable)?;
+    let bytes = files::read_bounded(file, MAX_UPLOAD_BYTES).map_err(|error| match error {
+        BoundedReadError::TooLarge => size_failure("more than 25 MiB"),
+        BoundedReadError::Read(error) => unreadable(error),
+    })?;
+    if bytes.is_empty() {
+        return Err(size_failure("0 bytes"));
     }
     if !bytes.starts_with(magic) {
         return Err(Failure::new(

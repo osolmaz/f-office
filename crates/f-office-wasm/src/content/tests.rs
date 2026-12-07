@@ -336,11 +336,8 @@ fn lists_the_headings_with_their_levels_text_and_first_pages() {
     let document = with_carlito()
         .open_docx(&docx(&body), &Options::default())
         .unwrap();
-    let entry = |level, text: &str, page, address: &str| OutlineEntry {
-        level,
-        text: text.to_owned(),
-        page,
-        address: address.parse().unwrap(),
+    let entry = |level, text: &str, page, address: &str| {
+        OutlineEntry::new(level, text.to_owned(), page, address.parse().unwrap())
     };
     assert_eq!(
         document.outline(),

@@ -622,6 +622,35 @@ impl JsSession {
         self.0.draw(page, dpi).map(JsDrawing).map_err(js)
     }
 
+    /// Sets the markup display mode (`no-markup`, `simple-markup`, `all-markup`, or `original`)
+    /// and re-lays out any open document in place.
+    ///
+    /// # Errors
+    ///
+    /// Throws when `mode` is unknown or re-layout fails.
+    #[wasm_bindgen(js_name = setMarkupMode)]
+    pub fn set_markup_mode(&mut self, mode: &str) -> Result<(), JsError> {
+        self.0.set_markup_mode(mode).map_err(js)
+    }
+
+    /// Returns the tracked revisions of the open document as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Throws when no document is open.
+    pub fn revisions(&self) -> Result<String, JsError> {
+        self.0.revisions().map_err(js)
+    }
+
+    /// Returns the comments of the open document as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Throws when no document is open.
+    pub fn comments(&self) -> Result<String, JsError> {
+        self.0.comments().map_err(js)
+    }
+
     /// Draws a page at a resolution for the browser's own Print, without counting the
     /// drawing as the shell's.
     ///

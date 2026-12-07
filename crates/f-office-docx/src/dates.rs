@@ -5,8 +5,9 @@ use std::fmt::Write as _;
 
 use crate::params::{
     DAYS_PER_WEEK, FULL_NAME_LETTERS, HOURS_PER_DAY, HOURS_PER_HALF_DAY, LEAP_YEAR_CYCLES, MARCH,
-    MAX_DAY_OF_MONTH, MAX_SECONDS_PER_MINUTE, MINUTES_PER_HOUR, MONTH_DAYS, MONTHS_PER_YEAR,
-    SHORT_NAME_LETTERS, WEEKDAY_SHIFTS, YEAR_DIGITS, YEARS_PER_CENTURY,
+    MAX_DAY_OF_MONTH, MAX_SECONDS_PER_MINUTE, MAX_XSD_TZ_OFFSET_HOURS, MINUTES_PER_HOUR,
+    MONTH_DAYS, MONTHS_PER_YEAR, SHORT_NAME_LETTERS, WEEKDAY_SHIFTS, YEAR_DIGITS,
+    YEARS_PER_CENTURY,
 };
 
 /// The picture item of the half of the day in capitals; `am/pm` writes it in small letters.
@@ -92,6 +93,103 @@ fn iso_date(text: &str) -> Option<(i32, u8, u8)> {
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
     ))
+}
+
+/// Returns whether `value` is a valid OOXML `w:date` (`xsd:dateTime`) timestamp:
+/// `YYYY-MM-DDThh:mm:ss(.s+)?(Z|[+-]hh:mm)?`.
+pub(crate) fn is_valid_xsd_datetime(value: &str) -> bool {
+    let Some((date_part, rest)) = value.split_once('T') else {
+        return false;
+    };
+    if !is_valid_xsd_date(date_part) {
+        return false;
+    }
+    let Some((time_part, tz_part)) = split_xsd_timezone(rest) else {
+        return false;
+    };
+    is_valid_xsd_time(time_part) && is_valid_xsd_tz(tz_part)
+}
+
+fn parse_exact_digits<T: std::str::FromStr>(s: &str, len: usize) -> Option<T> {
+    (s.len() == len && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+fn is_valid_xsd_date(date: &str) -> bool {
+    let mut parts = date.split('-');
+    let (Some(y), Some(m), Some(d), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Some(year), Some(month), Some(day)) = (
+        parse_exact_digits::<i32>(y, YEAR_DIGITS),
+        parse_exact_digits::<u8>(m, 2),
+        parse_exact_digits::<u8>(d, 2),
+    ) else {
+        return false;
+    };
+    year > 0
+        && (1..=MONTHS_PER_YEAR).contains(&month)
+        && day >= 1
+        && day <= days_in_month(year, month)
+}
+
+fn split_xsd_timezone(rest: &str) -> Option<(&str, &str)> {
+    if let Some(time) = rest.strip_suffix('Z') {
+        return Some((time, "Z"));
+    }
+    if let Some(pos) = rest.rfind(['+', '-']) {
+        return Some((rest.get(..pos)?, rest.get(pos..)?));
+    }
+    Some((rest, ""))
+}
+
+fn is_valid_xsd_time(time: &str) -> bool {
+    let hms = match time.split_once('.') {
+        Some((hms, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            hms
+        }
+        None => time,
+    };
+    let mut parts = hms.split(':');
+    let (Some(h), Some(m), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Some(hour), Some(minute), Some(second)) = (
+        parse_exact_digits::<u8>(h, 2),
+        parse_exact_digits::<u8>(m, 2),
+        parse_exact_digits::<u8>(s, 2),
+    ) else {
+        return false;
+    };
+    hour < HOURS_PER_DAY && minute < MINUTES_PER_HOUR && second < MINUTES_PER_HOUR
+}
+
+fn is_valid_xsd_tz(tz: &str) -> bool {
+    if tz.is_empty() || tz == "Z" {
+        return true;
+    }
+    let Some(offset) = tz.strip_prefix(['+', '-']) else {
+        return false;
+    };
+    let Some((h, m)) = offset.split_once(':') else {
+        return false;
+    };
+    let (Some(hh), Some(mm)) = (
+        parse_exact_digits::<u8>(h, 2),
+        parse_exact_digits::<u8>(m, 2),
+    ) else {
+        return false;
+    };
+    (hh < MAX_XSD_TZ_OFFSET_HOURS && mm < MINUTES_PER_HOUR)
+        || (hh == MAX_XSD_TZ_OFFSET_HOURS && mm == 0)
 }
 
 /// The picture of a `DATE` field without a `\@` switch.

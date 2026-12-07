@@ -9,7 +9,7 @@ use std::ops::Range;
 use f_office_units::Length;
 
 use super::gap_minimums;
-use super::structures::ending_glyph;
+use super::structures::{close_italic_box, ending_glyph};
 use crate::body::{BarSide, ScriptMark, ScriptSide};
 use crate::grid::Device;
 use crate::lines::Piece;
@@ -29,24 +29,26 @@ pub(in crate::layout) struct OpenScripts {
     base: Option<usize>,
     held: Length,
     stacked: bool,
-    followed: bool,
     script: Option<(ScriptSide, usize)>,
     subscript: Option<Range<usize>>,
+    superscript: Option<Range<usize>>,
     base_box: Option<(Range<usize>, bool)>,
+    pre_base: Option<(usize, bool)>,
     limits: Option<Drops>,
 }
 
 impl OpenScripts {
     /// The scripts of a base that ends in `base`, before the first of them.
-    fn new(base: Option<usize>, stacked: bool, followed: bool) -> Self {
+    fn new(base: Option<usize>, stacked: bool) -> Self {
         Self {
             base,
             held: Length::ZERO,
             stacked,
-            followed,
             script: None,
             subscript: None,
+            superscript: None,
             base_box: None,
+            pre_base: None,
             limits: None,
         }
     }
@@ -82,22 +84,23 @@ pub(in crate::layout) fn mark(
 ) {
     match mark {
         ScriptMark::BoxStart { delimited } => {
-            let mut scripts = OpenScripts::new(None, false, false);
+            close_italic_box(shaper, pieces);
+            let mut scripts = OpenScripts::new(None, false);
             scripts.base_box = Some((pieces.len()..pieces.len(), delimited));
             open.push(scripts);
         }
         ScriptMark::Base {
             stacked,
-            followed,
+            followed: _,
             boxed,
         } => {
-            end_base(shaper, (open, pieces), (stacked, followed, boxed), props);
+            end_base(shaper, (open, pieces), (stacked, boxed), props);
             if let (Some(scripts), Some(ended)) = (open.last_mut(), ended) {
-                on_bar(pieces, scripts, ended);
+                on_bar(shaper, (pieces, scripts), ended, props);
             }
         }
         ScriptMark::Operator { stacked, drops } => {
-            let mut scripts = OpenScripts::new(ending_glyph(pieces), stacked, false);
+            let mut scripts = OpenScripts::new(ending_glyph(pieces), stacked);
             scripts.limits = Some(if drops { Drops::Ink } else { Drops::Apart });
             open.push(scripts);
         }
@@ -115,6 +118,76 @@ pub(in crate::layout) fn mark(
             }
         }
         ScriptMark::After => after(shaper, (open, pieces), props),
+        ScriptMark::PreStart => {
+            close_italic_box(shaper, pieces);
+            start_pre(shaper, (open, pieces), props);
+        }
+        ScriptMark::PreBase { boxed, delimited } => {
+            mark_pre_base((open, pieces.len()), boxed, delimited);
+        }
+        ScriptMark::PreEnd => end_pre((shaper, device), (open, pieces), props),
+    }
+}
+
+/// Starts a pre-sub-superscript (`m:sPre`): reserves `SpaceAfterScript` before the pre-scripts
+/// and opens a stacked script entry that moves `m:sub` and `m:sup` apart.
+fn start_pre(
+    shaper: &mut Shaper,
+    (open, pieces): (&mut Vec<OpenScripts>, &mut Vec<Piece>),
+    props: &RunProps,
+) {
+    if let Some(space) = shaper
+        .face(props, true)
+        .map(|face| shaper.space_after_script(face))
+    {
+        pieces.push(Piece::Shift(space));
+    }
+    let mut scripts = OpenScripts::new(None, true);
+    scripts.limits = Some(Drops::Apart);
+    open.push(scripts);
+}
+
+/// Records the start of a boxed `m:sPre` base so [`end_pre`] can clear the pre-scripts from it.
+fn mark_pre_base((open, start): (&mut [OpenScripts], usize), boxed: bool, delimited: bool) {
+    if boxed && let Some(scripts) = open.last_mut() {
+        scripts.pre_base = Some((start, delimited));
+    }
+}
+
+/// Shifts pre-scripts away from a boxed `m:sPre` base once the base has been measured.
+fn end_pre(
+    (shaper, device): (&mut Shaper, Device),
+    (open, pieces): (&mut Vec<OpenScripts>, &mut [Piece]),
+    props: &RunProps,
+) {
+    let Some(scripts) = open.pop() else {
+        return;
+    };
+    let Some((base_start, delimited)) = scripts.pre_base else {
+        return;
+    };
+    let grown = ending_glyph(pieces.get(base_start..).unwrap_or(&[]))
+        .and_then(|offset| pieces.get(base_start + offset))
+        .is_some_and(
+            |piece| matches!(piece, Piece::Glyph(glyph) if shaper.draws_grown_glyph(glyph)),
+        );
+    if delimited && !grown {
+        return;
+    }
+    let drops = shaper
+        .face(props, true)
+        .and_then(|face| shaper.limit_drops(face));
+    let extent = gap_minimums::boxed(shaper, &device, pieces.get(base_start..).unwrap_or(&[]));
+    let (Some(drops), Some(extent)) = (drops, extent) else {
+        return;
+    };
+    for (side, range) in [
+        (ScriptSide::Sub, scripts.subscript.clone()),
+        (ScriptSide::Sup, scripts.superscript.clone()),
+    ] {
+        if let Some(part) = range.and_then(|r| pieces.get_mut(r)) {
+            keep_clear((shaper, device), part, side, (extent, drops));
+        }
     }
 }
 
@@ -138,24 +211,25 @@ fn after(
     }
 }
 
-/// Opens the scripts of a base whose end has come, the last of `pieces`, which are `stacked`
-/// and `followed`. A base that may be a box (`boxed`) ends the scripts that its start opened,
-/// whose box then runs to the base's end; a base that ends in delimiters is a box only when its
-/// last glyph, the closing delimiter, draws a grown glyph ([`Shaper::draws_grown_glyph`]). A
-/// base whose last glyph stands on the structure's baseline at another size than the structure's
-/// control size (`props`) is also a box around that glyph.
+/// Opens the scripts of a base whose end has come, the last of `pieces`, which are `stacked`. A
+/// base that may be a box (`boxed`) ends the scripts that its start opened, whose box then runs
+/// to the base's end; a base that ends in delimiters is a box only when its last glyph, the
+/// closing delimiter, draws a grown glyph ([`Shaper::draws_grown_glyph`]). A base whose last
+/// glyph stands on the structure's baseline at another size than the structure's control size
+/// (`props`) is also a box around that glyph.
 fn end_base(
     shaper: &mut Shaper,
     (open, pieces): (&mut Vec<OpenScripts>, &[Piece]),
-    (stacked, followed, boxed): (bool, bool, bool),
+    (stacked, boxed): (bool, bool),
     props: &RunProps,
 ) {
-    let base = ending_glyph(pieces);
-    let grown = match base.and_then(|at| pieces.get(at)) {
+    let raw_base = ending_glyph(pieces);
+    let grown = match raw_base.and_then(|at| pieces.get(at)) {
         Some(Piece::Glyph(glyph)) => shaper.draws_grown_glyph(glyph),
         _ => false,
     };
-    let sized = sized_base_box(shaper, pieces, base, props);
+    let sized = sized_base_box(shaper, pieces, raw_base, props);
+    let base = raw_base.filter(|&at| on_structure_baseline(shaper, pieces, at, props));
     if let Some(scripts) = open.last_mut().filter(|_| boxed) {
         *scripts = OpenScripts {
             base_box: scripts
@@ -164,13 +238,37 @@ fn end_base(
                 .filter(|(_, delimited)| !delimited || grown)
                 .map(|(r, delimited)| (r.start..pieces.len(), *delimited))
                 .or(sized),
-            ..OpenScripts::new(base, stacked, followed)
+            ..OpenScripts::new(base, stacked)
         };
     } else {
-        let mut scripts = OpenScripts::new(base, stacked, followed);
+        let mut scripts = OpenScripts::new(base, stacked);
         scripts.base_box = sized;
         open.push(scripts);
     }
+}
+
+/// Whether the glyph piece at `at` stands on the structure's control baseline (not shifted as a
+/// nested subscript or superscript), so an outer script may corner-kern against it.
+fn on_structure_baseline(
+    shaper: &mut Shaper,
+    pieces: &[Piece],
+    at: usize,
+    props: &RunProps,
+) -> bool {
+    let Some(Piece::Glyph(glyph)) = pieces.get(at) else {
+        return false;
+    };
+    let Some(glyph_rise) = shaper.faces().get(glyph.face).map(|face| face.rise) else {
+        return false;
+    };
+    let Some(ctrl_rise) = shaper
+        .face(props, true)
+        .and_then(|face| shaper.faces().get(face))
+        .map(|face| face.rise)
+    else {
+        return true;
+    };
+    glyph_rise == ctrl_rise
 }
 
 /// The single-glyph box of a script base's last glyph when it stands on the structure's baseline
@@ -242,8 +340,9 @@ fn end_superscript(
     props: &RunProps,
 ) {
     let superscript = start..pieces.len();
+    scripts.superscript = Some(superscript.clone());
     let attached = scripts.limits.is_none();
-    if let Some(subscript) = scripts.subscript.take() {
+    if let Some(subscript) = scripts.subscript.clone() {
         let both = [
             (ScriptSide::Sub, subscript.clone()),
             (ScriptSide::Sup, superscript.clone()),
@@ -275,9 +374,8 @@ fn end_attached(
     }
 }
 
-/// Ends the script whose end has come: its last glyph takes its italic correction when a glyph
-/// of the same equation follows the scripts, and the script starts by the base's last glyph and
-/// the script's first glyph.
+/// Ends the script whose end has come: its last glyph takes its italic correction at the
+/// script's size, and the script starts by the base's last glyph and the script's first glyph.
 fn end_script(
     (shaper, device): (&Shaper, Device),
     pieces: &mut [Piece],
@@ -286,18 +384,7 @@ fn end_script(
     let Some((side, start)) = scripts.script.take() else {
         return;
     };
-    if scripts.followed {
-        let last = pieces
-            .get(start..)
-            .and_then(ending_glyph)
-            .map(|at| start + at);
-        if let Some(Piece::Glyph(glyph)) = last.and_then(|at| pieces.get_mut(at)) {
-            let italic = shaper
-                .glyph_italic_correction(glyph)
-                .unwrap_or(Length::ZERO);
-            shaper.widen_glyph(glyph, italic);
-        }
-    }
+    close_italic_box(shaper, pieces.get_mut(start..).unwrap_or(&mut []));
     let script = (side, start..pieces.len());
     let Some(lead) = lead_of((shaper, device), pieces, scripts, script) else {
         give_back(pieces, scripts, (side, start));
@@ -378,7 +465,12 @@ fn add_lead(
 /// italic correction that the shift holds is the structure's own, which a subscript gives back
 /// ([`give_back`]). An underbar leaves its base's last glyph to the scripts, which start from
 /// the end of that glyph's advance, as on the glyph alone.
-fn on_bar(pieces: &mut [Piece], scripts: &mut OpenScripts, (at, side): (usize, BarSide)) {
+fn on_bar(
+    shaper: &mut Shaper,
+    (pieces, scripts): (&mut [Piece], &mut OpenScripts),
+    (at, side): (usize, BarSide),
+    props: &RunProps,
+) {
     let Some(Piece::Shift(held)) = pieces.get_mut(at) else {
         return;
     };
@@ -386,7 +478,10 @@ fn on_bar(pieces: &mut [Piece], scripts: &mut OpenScripts, (at, side): (usize, B
         BarSide::Top => scripts.held = *held,
         BarSide::Bottom => {
             *held = Length::ZERO;
-            scripts.base = pieces.get(..at).and_then(ending_glyph);
+            scripts.base = pieces
+                .get(..at)
+                .and_then(ending_glyph)
+                .filter(|&idx| on_structure_baseline(shaper, pieces, idx, props));
         }
     }
 }

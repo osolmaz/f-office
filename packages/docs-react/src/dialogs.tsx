@@ -1,7 +1,6 @@
 import { useState, type SyntheticEvent } from "react";
 import { commandIsCmd, shortcutRows, TARGETS } from "@f-office/docs/chrome";
-import logoDark from "./assets/logo-mark-dark.svg";
-import logo from "./assets/logo-mark.svg";
+import { DocsWordmark } from "./brand.js";
 import { useDocs, useDocsInternal } from "./docs-provider.js";
 import {
   submitFidelityCheck,
@@ -17,23 +16,7 @@ import {
   DialogTitle,
 } from "./ui/dialog.js";
 
-/** The F-Office mark with the wordmark beside it, switching automatically with theme. */
-export function DocsWordmark({ className }: { className: string }) {
-  return (
-    <>
-      <img
-        src={logo}
-        alt="F-Office"
-        className={`f-office-logo-light ${className}`}
-      />
-      <img
-        src={logoDark}
-        alt="F-Office"
-        className={`f-office-logo-dark ${className}`}
-      />
-    </>
-  );
-}
+export { DocsWordmark } from "./brand.js";
 
 function Shortcuts() {
   const mac = commandIsCmd(navigator.userAgent);

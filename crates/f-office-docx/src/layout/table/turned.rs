@@ -57,13 +57,17 @@ impl Layout<'_> {
         let (start, lines) = (self.items.len(), self.output.placed.len());
         // The frame keeps the edge of the page's column, from which the cells after it take
         // their text edges.
-        self.column = Column {
-            width: along,
-            within: Within::TurnedFrame(dots, turn, TurnedGlyphs::WithLine),
-            origin: self.column.origin,
-            cell_box: None,
-            ..upright.clone()
-        };
+        let origin = self.column.origin;
+        let outer_column = std::mem::replace(
+            &mut self.column,
+            Column {
+                width: along,
+                within: Within::TurnedFrame(dots, turn, TurnedGlyphs::WithLine),
+                origin,
+                cell_box: None,
+                ..upright.clone()
+            },
+        );
         self.move_to(frame_top);
         // The frame's top carries the side on which the fixed-point sum of the cell's text side
         // lies, so that a line's place exactly half a dot past a whole dot rounds as that sum.
@@ -90,6 +94,7 @@ impl Layout<'_> {
         self.cell_place = outer_place;
         self.cell_prev_style = outer_prev_style;
         self.cell_start = outer_start;
+        self.column = outer_column;
         self.previous = None;
         let used = self.y - frame_top;
         let down = align(slot.align(), across - used);

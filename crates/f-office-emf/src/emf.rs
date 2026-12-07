@@ -139,6 +139,9 @@ pub fn play(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
 /// returning what it draws with the warnings of what it left out.
 #[must_use]
 pub fn play_with_span(file: &[u8], frame: Frame, span: FrameSpan) -> Option<Warned<Vec<Drawing>>> {
+    if let Some(played) = crate::emfplus::try_play(file, frame) {
+        return Some(played);
+    }
     let mut list = records(file);
     let first = list.next()?;
     let mut header = header(&first)?;
@@ -200,7 +203,7 @@ pub fn frame_size(file: &[u8]) -> Option<(Length, Length)> {
 }
 
 /// The device and frame of the header record.
-fn header(record: &Record<'_>) -> Option<Header> {
+pub(crate) fn header(record: &Record<'_>) -> Option<Header> {
     if record.kind() != codes::EMR_HEADER || record.u32(40)? != codes::ENHMETA_SIGNATURE {
         return None;
     }

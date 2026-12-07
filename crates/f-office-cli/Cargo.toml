@@ -25,9 +25,21 @@ pkg-fmt = "zip"
 workspace = true
 
 [features]
-default = ["open-fonts", "mcp"]
+default = ["open-fonts", "mcp", "serve"]
 # The MCP server, `foffice mcp`.
 mcp = ["dep:rmcp", "dep:tokio", "dep:schemars", "dep:base64"]
+# The local live server, `foffice serve` and `foffice open`.
+serve = [
+    "mcp",
+    "dep:axum",
+    "dep:getrandom",
+    "dep:tokio-stream",
+    "dep:tokio-util",
+    "rmcp/transport-streamable-http-server",
+    "tokio/net",
+    "tokio/rt-multi-thread",
+    "tokio/signal",
+]
 # What only F-Office's own tools use, with no promise: the instructions and the tool list of the
 # MCP server as JSON.
 development = ["mcp"]
@@ -39,13 +51,15 @@ preview-targets = ["f-office/preview-targets"]
 open-fonts = ["f-office-fonts/arimo-cf", "f-office-fonts/tinos-cf", "f-office-fonts/celeborn-cf", "f-office-fonts/caladea-cf", "f-office-fonts/intos-cf", "f-office-fonts/intos-display-cf", "f-office-fonts/curunir-cf", "f-office-fonts/gelasio-cf", "f-office-fonts/arimo-narrow-cf", "f-office-fonts/arimo-black-cf", "f-office-fonts/caladea-math-cf", "f-office-fonts/sindar-cf", "f-office-fonts/comic-relief-cf", "f-office-fonts/noto-symbols-cf"]
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"], optional = true }
 base64 = { version = "0.23.1", optional = true }
 # No color: the help and the errors are plain text for every reader.
 clap = { version = "4.6.7", default-features = false, features = ["derive", "error-context", "help", "std", "string", "suggestions", "usage"] }
-f-office = { version = "0.4.2", path = "../f-office", features = ["json"] }
-f-office-fonts = { version = "0.4.2", path = "../f-office-fonts" }
-f-office-raster = { version = "0.4.2", path = "../f-office-raster" }
+f-office = { version = "0.5.0", path = "../f-office", features = ["json"] }
+f-office-fonts = { version = "0.5.0", path = "../f-office-fonts" }
+f-office-raster = { version = "0.5.0", path = "../f-office-raster" }
 flate2 = "1.1.10"
+getrandom = { version = "0.4", optional = true }
 png = "0.18.1"
 rmcp = { version = "3.12.1", default-features = false, features = ["server", "macros", "transport-io"], optional = true }
 schemars = { version = "1.2.3", optional = true }
@@ -53,6 +67,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 tokio = { version = "1", default-features = false, features = ["rt", "io-std", "sync", "macros", "time"], optional = true }
+tokio-stream = { version = "0.1", default-features = false, features = ["sync"], optional = true }
+tokio-util = { version = "0.7", default-features = false, optional = true }
 # The configuration files and the values of --set are TOML.
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
 ureq = { version = "3.5.2", default-features = false, features = ["native-tls-no-default", "json"] }

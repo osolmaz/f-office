@@ -16,29 +16,36 @@
 
 mod build;
 mod comment;
+mod comments_ops;
 mod expected;
+mod fields;
 mod image;
 mod kinds;
 mod names;
 mod node;
 mod parts;
 mod path;
+mod review;
+mod revisions;
 mod styles;
 #[cfg(test)]
 mod tests;
 mod text;
+mod toc;
 mod tree;
 
 pub use expected::{ExpectedBlocks, Mismatch};
+pub use fields::{FieldRefreshPlan, FieldRefreshReport, plan_field_refresh};
 pub use image::ImageFile;
 pub use names::ElementPaths;
 pub use path::{Path, PathError};
+pub use toc::{TocRefreshPlan, plan_toc_refresh};
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
-use f_office_opc::{Package, PartChange};
+use f_office_opc::{Limits, Package, PartChange};
 use f_office_units::Length;
 use f_office_xml::{Document, Error as XmlError, Limits as XmlLimits, NodeId};
 
@@ -98,7 +105,8 @@ impl Operation {
     }
 }
 
-/// The verb of a patch operation, after XML Patch (RFC 5261).
+/// The verb of a patch operation, after XML Patch (RFC 5261), plus review actions for tracked
+/// changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Verb {
@@ -109,6 +117,10 @@ pub enum Verb {
     Replace,
     /// Removes a node, a range of text or a part.
     Remove,
+    /// Accepts a tracked revision (`At::Revision`) or all tracked revisions (`At::AllRevisions`).
+    Accept,
+    /// Rejects a tracked revision (`At::Revision`) or all tracked revisions (`At::AllRevisions`).
+    Reject,
 }
 
 impl Verb {
@@ -119,6 +131,85 @@ impl Verb {
             Self::Add => "add",
             Self::Replace => "replace",
             Self::Remove => "remove",
+            Self::Accept => "accept",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+/// Orthogonal tracked-change authoring settings layered over `Add`, `Replace`, and `Remove`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TrackChanges {
+    /// Author recorded on `w:author` (must be non-empty).
+    pub author: String,
+    /// Optional ISO-8601 UTC timestamp recorded on `w:date`, e.g. `2026-12-07T09:00:00Z`.
+    pub date: Option<String>,
+    /// When true, ensures `<w:trackRevisions/>` is present in `word/settings.xml`.
+    pub enable_in_settings: bool,
+}
+
+impl TrackChanges {
+    /// Creates tracked-change settings for `author` without a date and without modifying
+    /// `word/settings.xml`.
+    #[must_use]
+    pub const fn new(author: String) -> Self {
+        Self {
+            author,
+            date: None,
+            enable_in_settings: false,
+        }
+    }
+}
+
+/// The limits of an edit list. Start from [`EditLimits::default`] and set the limits that
+/// differ, so that a new limit breaks no caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EditLimits {
+    /// The largest edit list that the JSON parser reads, in bytes.
+    pub max_list_bytes: usize,
+    /// The most operations of one list.
+    pub max_edits: usize,
+    /// The largest `value`, `expect` or `text` of one operation, in bytes.
+    pub max_xml_bytes: usize,
+    /// The largest file of one operation, a part's bytes or a picture, in bytes.
+    pub max_file_bytes: usize,
+    /// The limits of the package and of its XML parts.
+    pub package: Limits,
+}
+
+impl Default for EditLimits {
+    fn default() -> Self {
+        Self {
+            max_list_bytes: crate::params::DEFAULT_EDIT_MAX_LIST_BYTES,
+            max_edits: crate::params::DEFAULT_EDIT_MAX_EDITS,
+            max_xml_bytes: crate::params::DEFAULT_EDIT_MAX_XML_BYTES,
+            max_file_bytes: crate::params::DEFAULT_EDIT_MAX_FILE_BYTES,
+            package: Limits::default(),
+        }
+    }
+}
+
+/// Options for planning and applying edits: orthogonal tracked-change authoring settings and
+/// size limits. Start from [`EditOptions::default`] so new fields break no caller.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EditOptions {
+    /// When `Some`, content edits (`Add`, `Replace`, `Remove`) emit OOXML tracked changes.
+    /// When `None`, edits apply directly.
+    pub track_changes: Option<TrackChanges>,
+    /// Size and count limits for the edit list and package.
+    pub limits: EditLimits,
+}
+
+impl EditOptions {
+    /// Creates edit options with `limits` and direct (non-tracked) authoring.
+    #[must_use]
+    pub const fn with_limits(limits: EditLimits) -> Self {
+        Self {
+            track_changes: None,
+            limits,
         }
     }
 }
@@ -150,7 +241,7 @@ impl Position {
     }
 }
 
-/// The node that an operation names in its part.
+/// The node or review target that an operation names in its part.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum At {
@@ -159,6 +250,12 @@ pub enum At {
     Address(Address),
     /// A node of the part by its path.
     Path(Path),
+    /// A tracked revision in the part by its `w:id` (`revision:<id>`).
+    Revision(String),
+    /// Every tracked revision in the part (`revisions`).
+    AllRevisions,
+    /// A comment in the comments part by its `w:id` (`comment:<id>`).
+    Comment(String),
 }
 
 impl fmt::Display for At {
@@ -166,6 +263,9 @@ impl fmt::Display for At {
         match self {
             Self::Address(address) => address.fmt(f),
             Self::Path(path) => path.fmt(f),
+            Self::Revision(id) => write!(f, "revision:{id}"),
+            Self::AllRevisions => f.write_str("revisions"),
+            Self::Comment(id) => write!(f, "comment:{id}"),
         }
     }
 }
@@ -179,10 +279,12 @@ pub enum Payload {
     Value(String),
     /// The bytes of a binary part, such as a picture.
     File(Vec<u8>),
-    /// A comment (`w:comment`) on a paragraph or on a range of its text.
+    /// A comment (`w:comment`) on a paragraph or on a range of its text, or a reply on `At::Comment`.
     Comment(Comment),
     /// A picture in line with the text (`wp:inline`).
     Inline(Inline),
+    /// Whether a comment thread is marked resolved (`w15:done` in `word/commentsExtended.xml`).
+    Resolved(bool),
 }
 
 /// The typed payload `comment`: a comment of the comments part (ECMA-376 Part 1, 17.13.4.2),
@@ -361,6 +463,17 @@ pub enum ShapeFault {
     RelNotTaken,
     /// An `add` names the text of an element (`text()`), which `replace` sets.
     AddToText,
+    /// An `accept` or `reject` operation needs `at` set to `revision:<id>` or `revisions`, and
+    /// conversely those targets only go with `accept` or `reject`.
+    ReviewTarget,
+    /// An `accept` or `reject` operation does not take `text`, `pos`, `payload`, `expect`, or
+    /// `rel`.
+    ReviewFields,
+    /// `comment:<id>` only goes with `add` (`comment` reply), `replace` (`resolved`), or `remove`,
+    /// and `resolved` only goes with `replace` and `at` set to `comment:<id>`.
+    CommentTarget,
+    /// A `comment:<id>` operation does not take `part`, `text`, `pos`, `expect`, or `rel`.
+    CommentFields,
 }
 
 impl fmt::Display for ShapeFault {
@@ -397,6 +510,18 @@ impl fmt::Display for ShapeFault {
             Self::RelNotTaken => "rel is for an add of a whole part: remove it",
             Self::AddToText => {
                 "add does not take text(): set the text with replace, or add XML to the element"
+            }
+            Self::ReviewTarget => {
+                "accept and reject require at set to revision:<id> or revisions"
+            }
+            Self::ReviewFields => {
+                "accept and reject take only at and optional part: remove other fields"
+            }
+            Self::CommentTarget => {
+                "comment:<id> supports add with comment, replace with resolved, or remove"
+            }
+            Self::CommentFields => {
+                "comment:<id> operations take no part, text, pos, expect, or rel: remove them"
             }
         })
     }
@@ -439,9 +564,6 @@ pub enum PatchFault {
     },
     /// An address stands with a part other than the main document part.
     AddressOutsideMain,
-    /// The main document part holds tracked changes, which a range of text, a comment and a
-    /// picture do not handle.
-    TrackedChanges,
     /// The file has no block at the address.
     NoBlock(Address),
     /// The address names an element of a header, a footer, a note or a text box.
@@ -494,8 +616,10 @@ pub enum PatchFault {
     /// The new XML of a typed payload does not parse at its place, such as for a prefix that
     /// the copied properties use and that is declared on the block itself.
     NewXml(XmlError),
-    /// The comment has no author.
+    /// The comment or tracked change has no author.
     EmptyAuthor,
+    /// A tracked-change or comment `date` is not a valid `xsd:dateTime` (ISO-8601 date-time).
+    InvalidDate(String),
     /// The picture has no text that describes it.
     EmptyDescr,
     /// The width or the height of the picture's drawing is not more than zero, or lies beyond
@@ -509,6 +633,15 @@ pub enum PatchFault {
         part: String,
         /// Why it does not read.
         why: String,
+    },
+    /// No tracked revision with this `w:id` exists in the part.
+    NoRevision(String),
+    /// No comment with this `w:id` exists in the comments part.
+    NoComment(String),
+    /// Tracked revision nesting depth exceeded the safety limit.
+    TrackChangesDepth {
+        /// Maximum nesting depth allowed.
+        limit: usize,
     },
 }
 
@@ -675,9 +808,6 @@ impl fmt::Display for PatchFault {
             Self::AddressOutsideMain => f.write_str(
                 "an address names a block of the main document part: give a path in the other part",
             ),
-            Self::TrackedChanges => f.write_str(
-                "the main document holds tracked changes, which a range of text, a comment and a picture do not handle: accept or reject them in Word, or change the XML",
-            ),
             Self::NoBlock(at) => write!(f, "the file has no block at {at}"),
             Self::OutsideBody(at) => write!(
                 f,
@@ -731,7 +861,11 @@ impl fmt::Display for PatchFault {
                 "the new XML does not parse at its place, because the copied properties use a prefix that the block itself declares: change the XML",
             ),
             Self::EmptyAuthor => f.write_str(
-                "a comment needs an author: supply a default author or an author field in the comment",
+                "a comment or tracked change needs an author: supply a non-empty author",
+            ),
+            Self::InvalidDate(value) => write!(
+                f,
+                "invalid date '{value}': expected an ISO-8601 xsd:dateTime timestamp such as 2026-12-07T09:00:00Z"
             ),
             Self::EmptyDescr => f.write_str(
                 "a picture needs a text that describes it: give a descr that is not empty",
@@ -741,6 +875,11 @@ impl fmt::Display for PatchFault {
             ),
             Self::NoFreeId(kind) => write!(f, "the file uses the largest {kind} ID: change the XML"),
             Self::Part { part, why } => write!(f, "the part {part} does not read: {why}"),
+            Self::NoRevision(id) => write!(f, "the part holds no tracked revision with id {id}"),
+            Self::NoComment(id) => write!(f, "the comments part holds no comment with id {id}"),
+            Self::TrackChangesDepth { limit } => {
+                write!(f, "tracked revision nesting depth exceeds {limit}")
+            }
         }
     }
 }
@@ -758,30 +897,6 @@ impl std::error::Error for PatchFault {
         }
     }
 }
-
-/// The elements of tracked changes in WordprocessingML (ECMA-376 Part 1, 17.13.5).
-const TRACKED: [&str; 20] = [
-    "ins",
-    "del",
-    "moveFrom",
-    "moveTo",
-    "moveFromRangeStart",
-    "moveToRangeStart",
-    "pPrChange",
-    "rPrChange",
-    "sectPrChange",
-    "tblPrChange",
-    "tblPrExChange",
-    "trPrChange",
-    "tcPrChange",
-    "tblGridChange",
-    "numberingChange",
-    "cellIns",
-    "cellDel",
-    "cellMerge",
-    "customXmlInsRangeStart",
-    "customXmlDelRangeStart",
-];
 
 /// New bytes in place of a range of a part's bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -856,6 +971,21 @@ enum Shape<'o> {
         pos: Position,
         inline: &'o Inline,
     },
+    /// Accept or reject one revision or all revisions in a part.
+    Review {
+        part: Option<&'o str>,
+        target_id: Option<&'o str>,
+        accept: bool,
+    },
+    /// Reply to an existing comment thread (`Add` on `At::Comment`).
+    CommentReply {
+        parent_id: &'o str,
+        comment: &'o Comment,
+    },
+    /// Resolve or reopen an existing comment (`Replace` on `At::Comment` with `Payload::Resolved`).
+    CommentResolve { id: &'o str, resolved: bool },
+    /// Delete an existing comment and its descendant replies (`Remove` on `At::Comment`).
+    CommentRemove { id: &'o str },
 }
 
 impl Shape<'_> {
@@ -863,11 +993,15 @@ impl Shape<'_> {
     /// in it.
     fn named_part(&self) -> Option<&str> {
         match self {
-            Self::Part { .. } => None,
+            Self::Part { .. }
+            | Self::CommentReply { .. }
+            | Self::CommentResolve { .. }
+            | Self::CommentRemove { .. } => None,
             Self::Node { part, .. }
             | Self::Text { part, .. }
             | Self::Comment { part, .. }
-            | Self::Inline { part, .. } => *part,
+            | Self::Inline { part, .. }
+            | Self::Review { part, .. } => *part,
         }
     }
 }
@@ -917,9 +1051,20 @@ enum TextShape<'o> {
 
 /// The form of `operation`, or the fault of its fields.
 fn shape(operation: &Operation) -> Result<Shape<'_>, ShapeFault> {
+    if matches!(operation.verb, Verb::Accept | Verb::Reject) {
+        return review_shape(operation);
+    }
+    if matches!(operation.at, Some(At::Comment(_)))
+        || matches!(operation.payload, Some(Payload::Resolved(_)))
+    {
+        return comment_target_shape(operation);
+    }
     let Some(at) = &operation.at else {
         return part_shape(operation);
     };
+    if matches!(at, At::Revision(_) | At::AllRevisions) {
+        return Err(ShapeFault::ReviewTarget);
+    }
     if operation.rel.is_some() {
         return Err(ShapeFault::RelNotTaken);
     }
@@ -927,6 +1072,7 @@ fn shape(operation: &Operation) -> Result<Shape<'_>, ShapeFault> {
         Some(Payload::File(_)) => return Err(ShapeFault::FileNotForNode),
         Some(Payload::Comment(comment)) => return comment_shape(operation, at, comment),
         Some(Payload::Inline(inline)) => return inline_shape(operation, at, inline),
+        Some(Payload::Resolved(_)) => return Err(ShapeFault::CommentTarget),
         Some(Payload::Value(value)) => Some(value.as_str()),
         None => None,
     };
@@ -937,6 +1083,60 @@ fn shape(operation: &Operation) -> Result<Shape<'_>, ShapeFault> {
         Some(text) => text_shape(operation, at, text, value),
         None => node_shape(operation, at, value),
     }
+}
+
+/// The form of an operation targeting `At::Comment(id)` or carrying `Payload::Resolved`.
+fn comment_target_shape(operation: &Operation) -> Result<Shape<'_>, ShapeFault> {
+    if operation.part.is_some()
+        || operation.text.is_some()
+        || operation.pos.is_some()
+        || operation.expect.is_some()
+        || operation.rel.is_some()
+    {
+        return Err(ShapeFault::CommentFields);
+    }
+    let Some(At::Comment(id)) = operation.at.as_ref() else {
+        return Err(ShapeFault::CommentTarget);
+    };
+    if id.is_empty() {
+        return Err(ShapeFault::CommentTarget);
+    }
+    match (operation.verb, operation.payload.as_ref()) {
+        (Verb::Add, Some(Payload::Comment(comment))) => Ok(Shape::CommentReply {
+            parent_id: id,
+            comment,
+        }),
+        (Verb::Replace, Some(Payload::Resolved(resolved))) => Ok(Shape::CommentResolve {
+            id,
+            resolved: *resolved,
+        }),
+        (Verb::Remove, None) => Ok(Shape::CommentRemove { id }),
+        (Verb::Remove, Some(_)) => Err(ShapeFault::ContentOnRemove),
+        (Verb::Add | Verb::Replace, None) => Err(ShapeFault::NoContent),
+        _ => Err(ShapeFault::CommentTarget),
+    }
+}
+
+/// The form of a `Verb::Accept` or `Verb::Reject` operation.
+fn review_shape(operation: &Operation) -> Result<Shape<'_>, ShapeFault> {
+    if operation.text.is_some()
+        || operation.pos.is_some()
+        || operation.payload.is_some()
+        || operation.expect.is_some()
+        || operation.rel.is_some()
+    {
+        return Err(ShapeFault::ReviewFields);
+    }
+    let target_id = match operation.at.as_ref() {
+        Some(At::Revision(id)) if !id.is_empty() => Some(id.as_str()),
+        Some(At::AllRevisions) => None,
+        _ => return Err(ShapeFault::ReviewTarget),
+    };
+    Ok(Shape::Review {
+        part: operation.part.as_deref(),
+        target_id,
+        accept: operation.verb == Verb::Accept,
+    })
 }
 
 /// The form of `operation` on a whole part, which has no `at`.
@@ -963,6 +1163,7 @@ fn part_shape(operation: &Operation) -> Result<Shape<'_>, ShapeFault> {
         (Verb::Remove, None) => PartShape::Remove,
         (Verb::Remove, Some(_)) => return Err(ShapeFault::ContentOnRemove),
         (Verb::Add | Verb::Replace, None) => return Err(ShapeFault::NoContent),
+        (Verb::Accept | Verb::Reject, _) => return Err(ShapeFault::ReviewTarget),
     };
     Ok(Shape::Part { name, change })
 }
@@ -972,7 +1173,9 @@ fn part_content(payload: Option<&Payload>) -> Result<Option<Content<'_>>, ShapeF
     match payload {
         Some(Payload::Value(xml)) => Ok(Some(Content::Xml(xml))),
         Some(Payload::File(data)) => Ok(Some(Content::File(data))),
-        Some(Payload::Comment(_) | Payload::Inline(_)) => Err(ShapeFault::TypedPayload),
+        Some(Payload::Comment(_) | Payload::Inline(_) | Payload::Resolved(_)) => {
+            Err(ShapeFault::TypedPayload)
+        }
         None => Ok(None),
     }
 }
@@ -1042,6 +1245,7 @@ fn text_shape<'o>(
         (Verb::Remove, None, _) => TextShape::Remove,
         (Verb::Remove, Some(_), _) => return Err(ShapeFault::ContentOnRemove),
         (Verb::Add | Verb::Replace, None, _) => return Err(ShapeFault::NoContent),
+        (Verb::Accept | Verb::Reject, _, _) => return Err(ShapeFault::ReviewTarget),
     };
     Ok(Shape::Text {
         part: operation.part.as_deref(),
@@ -1068,6 +1272,7 @@ fn node_shape<'o>(
         (Verb::Remove, None) => NodeShape::Remove { expect },
         (Verb::Remove, Some(_)) => return Err(ShapeFault::ContentOnRemove),
         (Verb::Add | Verb::Replace, None) => return Err(ShapeFault::NoContent),
+        (Verb::Accept | Verb::Reject, _) => return Err(ShapeFault::ReviewTarget),
     };
     Ok(Shape::Node {
         part: operation.part.as_deref(),
@@ -1076,9 +1281,18 @@ fn node_shape<'o>(
     })
 }
 
+/// Maps a [`PatchFault`] into a [`PatchError`] attributed to operation `edit`.
+pub(super) fn at_edit(edit: usize) -> impl Fn(PatchFault) -> PatchError + Copy {
+    move |fault| PatchError {
+        edit: Some(edit),
+        fault,
+    }
+}
+
 /// Plans the operations `operations` of a list on the DOCX package `package`, whose text
-/// blocks are `blocks` (the [`TextBlock`]s of a layout of it), and gives the new bytes of each
-/// part that they change.
+/// blocks are `blocks` (the [`TextBlock`]s of a layout of it), with `options` (including optional
+/// tracked-change authoring and XML limits), and gives the new bytes of each part that they
+/// change.
 ///
 /// # Errors
 ///
@@ -1087,19 +1301,15 @@ pub fn plan(
     package: &Package,
     blocks: &[TextBlock],
     operations: &[Operation],
-    limits: &XmlLimits,
+    options: &EditOptions,
 ) -> Result<Plan, PatchError> {
+    let track_changes = options.track_changes.as_ref();
+    let limits = &options.limits.package.xml;
     let whole = |fault| PatchError { edit: None, fault };
-    let shapes = operations
-        .iter()
-        .enumerate()
-        .map(|(index, operation)| {
-            shape(operation).map_err(|fault| PatchError {
-                edit: Some(index),
-                fault: PatchFault::Shape(fault),
-            })
-        })
-        .collect::<Result<Vec<Shape<'_>>, PatchError>>()?;
+    if let Some(track) = track_changes {
+        validate_track_changes(track).map_err(whole)?;
+    }
+    let shapes = parse_shapes(operations)?;
     let main_name = package
         .main_document()
         .map_err(|error| whole(PatchFault::MainPart(error.to_string())))?;
@@ -1108,29 +1318,17 @@ pub fn plan(
             "the package has no part {main_name}"
         )))
     })?;
-    let main_doc = Document::parse_with_aliases(main_bytes, limits, ns::STRICT_ALIASES)
-        .map_err(|error| whole(PatchFault::MainPart(error.to_string())));
-    let main_doc = match main_doc {
+    let main_doc = match Document::parse_with_aliases(main_bytes, limits, ns::STRICT_ALIASES) {
         Ok(doc) => Some(doc),
-        Err(error) if needs_main(&shapes) => return Err(error),
+        Err(error) if needs_main(&shapes) => {
+            return Err(whole(PatchFault::MainPart(error.to_string())));
+        }
         Err(_) => None,
     };
     let main = main_doc
         .as_ref()
         .map(|doc| Tree::new(main_bytes, doc, blocks));
-    let mut documents: BTreeMap<String, Result<(&[u8], Document), PatchFault>> = BTreeMap::new();
-    for part in shapes.iter().filter_map(Shape::named_part) {
-        let Some(held) = package.part_name(part) else {
-            continue;
-        };
-        if held != main_name && !documents.contains_key(held) {
-            let parsed = package
-                .part(held)
-                .ok_or_else(|| PatchFault::NoSuchPart(held.to_owned()))
-                .and_then(|bytes| Ok((bytes, parse_part(bytes, limits)?)));
-            documents.insert(held.to_owned(), parsed);
-        }
-    }
+    let documents = parse_extra_parts(package, &main_name, &shapes, limits);
     let trees: BTreeMap<String, Result<Tree<'_>, PatchFault>> = documents
         .iter()
         .map(|(name, parsed)| {
@@ -1146,6 +1344,7 @@ pub fn plan(
         package,
         limits,
         blocks,
+        track_changes,
         main_name: &main_name,
         main: main.as_ref(),
         reader: main_doc
@@ -1161,32 +1360,97 @@ pub fn plan(
         main_changed: false,
         notes_kept: false,
     };
-    for (index, shape) in shapes.iter().enumerate() {
-        if let Shape::Part { name, change } = shape {
-            planner
-                .part(index, name, change)
-                .map_err(|fault| PatchError {
-                    edit: Some(index),
-                    fault,
-                })?;
-        }
+    if track_changes.is_some_and(|track| track.enable_in_settings) {
+        planner.additions.enable_track_revisions(0).map_err(whole)?;
     }
-    for (index, shape) in shapes.iter().enumerate() {
-        planner.add(index, shape).map_err(|fault| PatchError {
-            edit: Some(index),
-            fault,
-        })?;
-    }
+    planner.apply_shapes(&shapes)?;
     planner.finish()
 }
 
+fn validate_track_changes(track: &TrackChanges) -> Result<(), PatchFault> {
+    if track.author.trim().is_empty() {
+        return Err(PatchFault::EmptyAuthor);
+    }
+    text::check_characters(&track.author, false)?;
+    if let Some(date) = &track.date {
+        validate_xsd_datetime(date)?;
+    }
+    Ok(())
+}
+
+fn validate_comment_fields(comment: &Comment) -> Result<(), PatchFault> {
+    if comment.author.trim().is_empty() {
+        return Err(PatchFault::EmptyAuthor);
+    }
+    for field in [Some(&comment.author), comment.initials.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        text::check_characters(field, false)?;
+    }
+    if let Some(date) = &comment.date {
+        validate_xsd_datetime(date)?;
+    }
+    text::check_characters(&comment.value, true)?;
+    Ok(())
+}
+
+/// Validates an OOXML `w:date` (`xsd:dateTime`) timestamp via [`crate::dates::is_valid_xsd_datetime`].
+fn validate_xsd_datetime(value: &str) -> Result<(), PatchFault> {
+    if !crate::dates::is_valid_xsd_datetime(value) {
+        return Err(PatchFault::InvalidDate(value.to_owned()));
+    }
+    Ok(())
+}
+
+fn parse_shapes(operations: &[Operation]) -> Result<Vec<Shape<'_>>, PatchError> {
+    operations
+        .iter()
+        .enumerate()
+        .map(|(index, operation)| {
+            shape(operation).map_err(|fault| PatchError {
+                edit: Some(index),
+                fault: PatchFault::Shape(fault),
+            })
+        })
+        .collect()
+}
+
+fn parse_extra_parts<'p>(
+    package: &'p Package,
+    main_name: &str,
+    shapes: &[Shape<'_>],
+    limits: &XmlLimits,
+) -> BTreeMap<String, Result<(&'p [u8], Document), PatchFault>> {
+    let mut documents = BTreeMap::new();
+    for part in shapes.iter().filter_map(Shape::named_part) {
+        let Some(held) = package.part_name(part) else {
+            continue;
+        };
+        if held != main_name && !documents.contains_key(held) {
+            let parsed = package
+                .part(held)
+                .ok_or_else(|| PatchFault::NoSuchPart(held.to_owned()))
+                .and_then(|bytes| Ok((bytes, parse_part(bytes, limits)?)));
+            documents.insert(held.to_owned(), parsed);
+        }
+    }
+    documents
+}
+
 /// Whether one of `shapes` reads the main document part's tree: every one but a whole part
-/// and a node of another part named by a path.
+/// and a node or review of another part.
 fn needs_main(shapes: &[Shape<'_>]) -> bool {
     shapes.iter().any(|shape| match shape {
         Shape::Part { .. } => false,
         Shape::Node { part, at, .. } => part.is_none() || matches!(at, At::Address(_)),
-        Shape::Text { .. } | Shape::Comment { .. } | Shape::Inline { .. } => true,
+        Shape::Review { part, .. } => part.is_none(),
+        Shape::Text { .. }
+        | Shape::Comment { .. }
+        | Shape::Inline { .. }
+        | Shape::CommentReply { .. }
+        | Shape::CommentResolve { .. }
+        | Shape::CommentRemove { .. } => true,
     })
 }
 
@@ -1293,6 +1557,7 @@ struct Planner<'p, 'o> {
     package: &'p Package,
     limits: &'p XmlLimits,
     blocks: &'p [TextBlock],
+    track_changes: Option<&'o TrackChanges>,
     main_name: &'p str,
     /// The main document part's tree, when it parses.
     main: Option<&'p Tree<'p>>,
@@ -1316,6 +1581,32 @@ struct Planner<'p, 'o> {
 }
 
 impl<'p, 'o> Planner<'p, 'o> {
+    fn w_id_source<'a>(
+        &'a mut self,
+        main_doc: &'a Document,
+        extra: Option<&'a Document>,
+    ) -> impl FnMut() -> Result<i64, PatchFault> + 'a {
+        move || self.additions.next_w_id(main_doc, extra)
+    }
+
+    fn apply_shapes(&mut self, shapes: &'o [Shape<'o>]) -> Result<(), PatchError> {
+        for (index, shape) in shapes.iter().enumerate() {
+            if let Shape::Part { name, change } = shape {
+                self.part(index, name, change).map_err(|fault| PatchError {
+                    edit: Some(index),
+                    fault,
+                })?;
+            }
+        }
+        for (index, shape) in shapes.iter().enumerate() {
+            self.add(index, shape).map_err(|fault| PatchError {
+                edit: Some(index),
+                fault,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Plans the whole part `name` of the operation `index`.
     fn part(&mut self, index: usize, name: &str, change: &PartShape<'o>) -> Result<(), PatchFault> {
         match change {
@@ -1424,7 +1715,82 @@ impl<'p, 'o> Planner<'p, 'o> {
                 pos,
                 inline,
             } => self.inline(index, (*part, at), *pos, inline),
+            Shape::Review {
+                part,
+                target_id,
+                accept,
+            } => self.review(index, *part, *target_id, *accept),
+            Shape::CommentReply { parent_id, comment } => {
+                self.reply_comment(index, parent_id, comment)
+            }
+            Shape::CommentResolve { id, resolved } => self.resolve_comment(index, id, *resolved),
+            Shape::CommentRemove { id } => self.remove_comment(index, id),
         }
+    }
+
+    /// Plans a reply to existing comment `parent_id`.
+    fn reply_comment(
+        &mut self,
+        index: usize,
+        parent_id: &str,
+        comment: &Comment,
+    ) -> Result<(), PatchFault> {
+        validate_comment_fields(comment)?;
+        let main = self.main()?;
+        let reply_id = self
+            .additions
+            .reply_comment(index, main.doc, parent_id, comment)?;
+        let splices = comments_ops::reply_anchor_splices(main, index, parent_id, reply_id)?;
+        if !splices.is_empty() {
+            self.main_changed = true;
+            self.splices
+                .extend(splices.into_iter().map(|s| (self.main_name.to_owned(), s)));
+        }
+        Ok(())
+    }
+
+    /// Plans resolving or reopening existing comment `id`.
+    fn resolve_comment(
+        &mut self,
+        index: usize,
+        id: &str,
+        resolved: bool,
+    ) -> Result<(), PatchFault> {
+        let main = self.main()?;
+        self.additions
+            .resolve_comment(index, main.doc, id, resolved)
+    }
+
+    /// Plans cascading deletion of existing comment `id` and all its replies.
+    fn remove_comment(&mut self, index: usize, id: &str) -> Result<(), PatchFault> {
+        let deleted_ids = self.additions.delete_comment(index, id)?;
+        let main = self.main()?;
+        let splices = comments_ops::delete_main_splices(main, index, &deleted_ids);
+        if !splices.is_empty() {
+            self.main_changed = true;
+            self.splices
+                .extend(splices.into_iter().map(|s| (self.main_name.to_owned(), s)));
+        }
+        Ok(())
+    }
+
+    /// Plans an accept or reject review action on one revision or all revisions of `part`.
+    fn review(
+        &mut self,
+        index: usize,
+        part: Option<&str>,
+        target_id: Option<&str>,
+        accept: bool,
+    ) -> Result<(), PatchFault> {
+        let name = self.part_of(part)?;
+        let tree = self.tree(&name)?;
+        let splices = review::review_splices(tree, index, target_id, accept)?;
+        if name == self.main_name {
+            self.main_changed = true;
+        }
+        self.splices
+            .extend(splices.into_iter().map(|splice| (name.clone(), splice)));
+        Ok(())
     }
 
     /// The main document part's tree.
@@ -1464,9 +1830,31 @@ impl<'p, 'o> Planner<'p, 'o> {
                 }
             }
             At::Path(path) => path.select(self.tree(&name)?.doc)?,
+            At::Revision(_) | At::AllRevisions => {
+                return Err(PatchFault::Shape(ShapeFault::ReviewTarget));
+            }
+            At::Comment(_) => {
+                return Err(PatchFault::Shape(ShapeFault::CommentTarget));
+            }
         };
         let tree = self.tree(&name)?;
-        let splices = node::splices(tree, index, &selected, change, self.limits)?;
+        let splices = if let Some(track) = self.track_changes {
+            let main_doc = self.main()?.doc;
+            let extra = (!is_main).then_some(tree.doc);
+            let limits = self.limits;
+            let mut next_id = self.w_id_source(main_doc, extra);
+            revisions::tracked_node_splices(
+                tree,
+                index,
+                &selected,
+                change,
+                track,
+                limits,
+                &mut next_id,
+            )?
+        } else {
+            node::splices(tree, index, &selected, change, self.limits)?
+        };
         if is_main {
             self.main_changed = true;
             if let (
@@ -1544,15 +1932,18 @@ impl<'p, 'o> Planner<'p, 'o> {
                     });
                 }
             },
+            At::Revision(_) | At::AllRevisions => {
+                return Err(PatchFault::Shape(ShapeFault::ReviewTarget));
+            }
+            At::Comment(_) => {
+                return Err(PatchFault::Shape(ShapeFault::CommentTarget));
+            }
         };
         let tree = self.tree(&name)?;
         if !tree.doc.is(node, W, "p") {
             return Err(PatchFault::WrongKind {
                 needs: "a paragraph",
             });
-        }
-        if holds_tracked_changes(tree.doc) {
-            return Err(PatchFault::TrackedChanges);
         }
         Ok((name, node))
     }
@@ -1612,20 +2003,7 @@ impl<'p, 'o> Planner<'p, 'o> {
         text: Option<&str>,
         comment: &Comment,
     ) -> Result<(), PatchFault> {
-        if comment.author.trim().is_empty() {
-            return Err(PatchFault::EmptyAuthor);
-        }
-        for field in [
-            Some(&comment.author),
-            comment.initials.as_ref(),
-            comment.date.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            text::check_characters(field, false)?;
-        }
-        text::check_characters(&comment.value, true)?;
+        validate_comment_fields(comment)?;
         if text.is_some_and(str::is_empty) {
             return Err(PatchFault::Text(TextFault::Empty));
         }
@@ -1714,9 +2092,6 @@ impl<'p, 'o> Planner<'p, 'o> {
             });
         }
         let main = self.main()?;
-        if holds_tracked_changes(main.doc) {
-            return Err(PatchFault::TrackedChanges);
-        }
         let node = match at {
             At::Address(address) => self.address_node(address)?.0,
             At::Path(path) => match path.select(main.doc)? {
@@ -1727,6 +2102,12 @@ impl<'p, 'o> Planner<'p, 'o> {
                     });
                 }
             },
+            At::Revision(_) | At::AllRevisions => {
+                return Err(PatchFault::Shape(ShapeFault::ReviewTarget));
+            }
+            At::Comment(_) => {
+                return Err(PatchFault::Shape(ShapeFault::CommentTarget));
+            }
         };
         let inside = matches!(pos, Position::Prepend | Position::Append);
         if main.doc.is(node, W, "p") || (!inside && main.doc.is(node, W, "tbl")) {
@@ -1752,7 +2133,13 @@ impl<'p, 'o> Planner<'p, 'o> {
     ) -> Result<(), PatchFault> {
         let main = self.main()?;
         let w = build::prefix(main.doc, node)?;
-        let run = format!("<{w}:r>{}</{w}:r>", picture(&w));
+        let run = if let Some(track) = self.track_changes {
+            let id = self.additions.next_w_id(main.doc, None)?;
+            let attrs = revisions::track_attrs(&w, id, track);
+            format!("<{w}:ins {attrs}><{w}:r>{}</{w}:r></{w}:ins>", picture(&w))
+        } else {
+            format!("<{w}:r>{}</{w}:r>", picture(&w))
+        };
         build::check_content(main, node, &run)?;
         let (range, xml) = if pos == Position::Prepend {
             build::insert_after_properties(main, node, &run)
@@ -1780,7 +2167,22 @@ impl<'p, 'o> Planner<'p, 'o> {
         }
         let styles = self.styles.as_ref().ok_or(PatchFault::NoPrefix)?;
         let built = build::paragraph(main, styles, (node, main.doc.is(node, W, "p")), picture)?;
-        build::check_fragment(main, node, &built.xml)?;
+        let xml = if let Some(track) = self.track_changes {
+            let scope = main
+                .parent(node)
+                .map_or_else(Vec::new, |p| main.doc.namespaces_in_scope(p));
+            let mut next_id = || self.additions.next_w_id(main.doc, None);
+            revisions::wrap_inserted_paragraph_xml(
+                &built.xml,
+                &scope,
+                track,
+                self.limits,
+                &mut next_id,
+            )?
+        } else {
+            built.xml
+        };
+        build::check_fragment(main, node, &xml)?;
         let span = main.span(node);
         let (point, side) = if pos == Position::Before {
             (span.start, Side::Before)
@@ -1792,7 +2194,7 @@ impl<'p, 'o> Planner<'p, 'o> {
             Splice {
                 edit: index,
                 range: point..point,
-                xml: built.xml,
+                xml,
                 side,
             },
         ));
@@ -1851,7 +2253,20 @@ impl<'p, 'o> Planner<'p, 'o> {
                 edit: cuts.first().map(|cut| cut.edit),
                 fault,
             })?;
-            let splices = text::splices(tree, paragraph, &cuts)?;
+            let splices = if let Some(track) = self.track_changes {
+                let main_doc = self
+                    .main()
+                    .map_err(|fault| PatchError {
+                        edit: cuts.first().map(|cut| cut.edit),
+                        fault,
+                    })?
+                    .doc;
+                let extra = (name != self.main_name).then_some(tree.doc);
+                let mut next_id = self.w_id_source(main_doc, extra);
+                revisions::tracked_text_splices(tree, paragraph, &cuts, track, &mut next_id)?
+            } else {
+                text::splices(tree, paragraph, &cuts)?
+            };
             self.splices
                 .extend(splices.into_iter().map(|splice| (name.clone(), splice)));
             if let Some(at) = self.block_address(&name, paragraph) {
@@ -2016,19 +2431,4 @@ fn spliced(
         });
     }
     Ok(out)
-}
-
-/// Whether the part holds an element of a tracked change.
-fn holds_tracked_changes(doc: &Document) -> bool {
-    let Ok(root) = doc.root() else {
-        return false;
-    };
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if TRACKED.iter().any(|local| doc.is(node, W, local)) {
-            return true;
-        }
-        stack.extend(doc.child_elements(node));
-    }
-    false
 }

@@ -352,7 +352,7 @@ fn hinted_symbol(ch: char) -> bool {
 
 /// Whether a character belongs to a complex script, which takes the complex script font:
 /// Hebrew, Arabic and the scripts near them, the scripts of India, and Thai.
-pub(super) fn complex_script(ch: char) -> bool {
+pub(crate) fn complex_script(ch: char) -> bool {
     matches!(
         ch,
         '\u{0590}'..='\u{08FF}'

@@ -3830,3 +3830,201 @@ fn table_cell_empty_mark_matching_doc_defaults_yields_to_normal_before_mode_15()
     assert_eq!(gap(&make_doc("CustomTbl", "", 22), s14), m15);
     assert!(gap(&make_doc("TableNormal", "", 20), s14) < m15);
 }
+
+#[test]
+fn autofit_layout_ignores_cached_grid_and_auto_tcw() {
+    let make_body = |grid_a: &str, grid_b: &str, auto_tcw: &str| {
+        format!(
+            concat!(
+                r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr>"#,
+                r#"<w:tblGrid>{grid_a}</w:tblGrid>"#,
+                r#"<w:tr><w:tc><w:tcPr>{auto_tcw}</w:tcPr>{p1}</w:tc>"#,
+                r#"<w:tc><w:tcPr>{auto_tcw}</w:tcPr>{p2}</w:tc>"#,
+                r#"<w:tc><w:tcPr>{auto_tcw}</w:tcPr>{p3}</w:tc></w:tr>"#,
+                r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="2200" w:type="dxa"/></w:tcPr>{p4}</w:tc>"#,
+                r#"<w:tc><w:tcPr><w:gridSpan w:val="2"/>{auto_tcw}</w:tcPr>{p5}</w:tc></w:tr></w:tbl>"#,
+                r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/></w:tblPr>"#,
+                r#"<w:tblGrid>{grid_b}</w:tblGrid>"#,
+                r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="1500" w:type="pct"/></w:tcPr>{p6}</w:tc>"#,
+                r#"<w:tc><w:tcPr><w:tcW w:w="3500" w:type="pct"/></w:tcPr>{p7}</w:tc></w:tr></w:tbl>"#,
+            ),
+            grid_a = grid_a,
+            grid_b = grid_b,
+            auto_tcw = auto_tcw,
+            p1 = p("A"),
+            p2 = p("longer text cell with several words"),
+            p3 = p("Z"),
+            p4 = p("Fixed"),
+            p5 = p("Merged span text across two columns"),
+            p6 = p("Left"),
+            p7 = p("Right percentage column content"),
+        )
+    };
+    let original = make_body(
+        r#"<w:gridCol w:w="1200"/><w:gridCol w:w="5400"/><w:gridCol w:w="1100"/>"#,
+        r#"<w:gridCol w:w="2808"/><w:gridCol w:w="6552"/>"#,
+        r#"<w:tcW w:w="0" w:type="auto"/>"#,
+    );
+    let scrambled = make_body(
+        r#"<w:gridCol w:w="1980"/><w:gridCol w:w="1980"/><w:gridCol w:w="1980"/>"#,
+        r#"<w:gridCol w:w="1980"/><w:gridCol w:w="1980"/>"#,
+        "",
+    );
+    for mode in [Some(12), Some(14), Some(15)] {
+        assert_eq!(
+            lay_out(&original, NORMAL, mode),
+            lay_out(&scrambled, NORMAL, mode),
+            "autofit display list differed in mode {mode:?} when tblGrid/auto tcW changed"
+        );
+    }
+}
+
+#[test]
+fn fixed_layout_preserves_grid_widths() {
+    let make_fixed = |g0: u32, g1: u32| {
+        format!(
+            concat!(
+                r#"<w:tbl><w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr>"#,
+                r#"<w:tblGrid><w:gridCol w:w="{g0}"/><w:gridCol w:w="{g1}"/></w:tblGrid>"#,
+                r#"<w:tr><w:tc>{p1}</w:tc><w:tc>{p2}</w:tc></w:tr></w:tbl>"#,
+            ),
+            g0 = g0,
+            g1 = g1,
+            p1 = p("a"),
+            p2 = p("b"),
+        )
+    };
+    let wide_first = lay_out(&make_fixed(4000, 2000), NORMAL, Some(15));
+    let narrow_first = lay_out(&make_fixed(1500, 4500), NORMAL, Some(15));
+    assert!(x_du(find(&wide_first, 'b').1) > x_du(find(&narrow_first, 'b').1));
+}
+
+fn count_rect_color(list: &DisplayList, rgb: Rgb) -> usize {
+    list.pages()[0]
+        .items()
+        .iter()
+        .filter(|item| matches!(item, Item::Rect(rect) if rect.color == rgb))
+        .count()
+}
+
+fn spaced_two_col_table(shd: &str, rows: &str) -> String {
+    format!(
+        concat!(
+            r#"<w:tbl><w:tblPr><w:tblCellSpacing w:w="60" w:type="dxa"/>{shd}</w:tblPr>"#,
+            r#"<w:tblGrid><w:gridCol w:w="2400"/><w:gridCol w:w="2400"/></w:tblGrid>{rows}</w:tbl>"#,
+        ),
+        shd = shd,
+        rows = rows,
+    )
+}
+
+#[test]
+fn table_shading_paints_only_positive_cell_spacing_gutters() {
+    let orange = Rgb::from_hex("FFE0B2").unwrap();
+    let green = Rgb::from_hex("C8E6C9").unwrap();
+    let orange_shd = r#"<w:shd w:val="clear" w:color="auto" w:fill="FFE0B2"/>"#;
+    let first_row = format!(
+        "<w:tr><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr>",
+        p("A"),
+        p("B")
+    );
+
+    // Without tblCellSpacing (or with tblCellSpacing=0), w:tblPr/w:shd draws nothing.
+    for spacing in ["", r#"<w:tblCellSpacing w:w="0" w:type="dxa"/>"#] {
+        let body = format!(
+            r#"<w:tbl><w:tblPr>{spacing}{orange_shd}</w:tblPr><w:tblGrid><w:gridCol w:w="2400"/><w:gridCol w:w="2400"/></w:tblGrid>{first_row}</w:tbl>"#
+        );
+        assert_eq!(
+            count_rect_color(&lay_out(&body, NORMAL, Some(15)), orange),
+            0,
+            "spacing={spacing}"
+        );
+    }
+
+    // With positive tblCellSpacing, each cell gets 4 surrounding gutter rects; tblPrEx overrides
+    // per row and fill="auto" clears that row.
+    let spaced = spaced_two_col_table(
+        orange_shd,
+        &format!(
+            concat!(
+                "{first_row}",
+                r#"<w:tr><w:tblPrEx><w:shd w:val="clear" w:color="auto" w:fill="C8E6C9"/></w:tblPrEx><w:tc>{c}</w:tc><w:tc>{d}</w:tc></w:tr>"#,
+                r#"<w:tr><w:tblPrEx><w:shd w:val="clear" w:color="auto" w:fill="auto"/></w:tblPrEx><w:tc>{e}</w:tc><w:tc>{f}</w:tc></w:tr>"#,
+            ),
+            first_row = first_row,
+            c = p("C"),
+            d = p("D"),
+            e = p("E"),
+            f = p("F"),
+        ),
+    );
+    let list = lay_out(&spaced, NORMAL, Some(15));
+    assert_eq!(count_rect_color(&list, orange), 8);
+    assert_eq!(count_rect_color(&list, green), 8);
+}
+
+#[test]
+fn table_shading_handles_styles_patterns_vmerge_and_grid_before() {
+    let orange = Rgb::from_hex("FFE0B2").unwrap();
+    let green = Rgb::from_hex("C8E6C9").unwrap();
+    let style_green = Rgb::from_hex("E2EFDA").unwrap();
+    let mixed_pct25 = Rgb::from_hex("BFBF40").unwrap();
+    let styles = format!(
+        r#"{NORMAL}<w:style w:type="table" w:styleId="ShadedTbl"><w:name w:val="ShadedTbl"/><w:tblPr><w:shd w:val="clear" w:color="auto" w:fill="E2EFDA"/></w:tblPr></w:style>"#
+    );
+
+    // Table style tblPr/shd inherits into gutters; direct fill="auto" and val="nil" clear it.
+    let style_body = |direct_shd: &str| {
+        format!(
+            r#"<w:tbl><w:tblPr><w:tblStyle w:val="ShadedTbl"/><w:tblCellSpacing w:w="60" w:type="dxa"/>{direct_shd}</w:tblPr><w:tblGrid><w:gridCol w:w="2400"/></w:tblGrid><w:tr><w:tc>{a}</w:tc></w:tr></w:tbl>"#,
+            a = p("A"),
+        )
+    };
+    assert_eq!(
+        count_rect_color(&lay_out(&style_body(""), &styles, Some(15)), style_green),
+        4
+    );
+    for clear in [
+        r#"<w:shd w:val="clear" w:color="auto" w:fill="auto"/>"#,
+        r#"<w:shd w:val="nil"/>"#,
+    ] {
+        assert_eq!(
+            count_rect_color(&lay_out(&style_body(clear), &styles, Some(15)), style_green),
+            0,
+            "clear={clear}"
+        );
+    }
+
+    // Pattern fills mix foreground/background in gutters, and vMerge omits inner seam gutters.
+    let pattern_and_vmerge = spaced_two_col_table(
+        r#"<w:shd w:val="pct25" w:color="0000FF" w:fill="FFFF00"/>"#,
+        &format!(
+            concat!(
+                r#"<w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>{a}</w:tc><w:tc>{b}</w:tc></w:tr>"#,
+                r#"<w:tr><w:tblPrEx><w:shd w:val="clear" w:color="auto" w:fill="C8E6C9"/></w:tblPrEx><w:tc><w:tcPr><w:vMerge/></w:tcPr>{c}</w:tc><w:tc>{d}</w:tc></w:tr>"#,
+            ),
+            a = p("M"),
+            b = p("B"),
+            c = p(""),
+            d = p("D"),
+        ),
+    );
+    let list = lay_out(&pattern_and_vmerge, &styles, Some(15));
+    assert_eq!(count_rect_color(&list, mixed_pct25), 7);
+    assert_eq!(count_rect_color(&list, green), 7);
+
+    // gridBefore empty slots get no gutter shading.
+    let grid_before = spaced_two_col_table(
+        r#"<w:shd w:val="clear" w:color="auto" w:fill="FFE0B2"/>"#,
+        &format!(
+            r#"<w:tr><w:tc>{a}</w:tc><w:tc>{b}</w:tc></w:tr><w:tr><w:trPr><w:gridBefore w:val="1"/><w:wBefore w:w="2400" w:type="dxa"/></w:trPr><w:tc>{c}</w:tc></w:tr>"#,
+            a = p("A"),
+            b = p("B"),
+            c = p("C"),
+        ),
+    );
+    assert_eq!(
+        count_rect_color(&lay_out(&grid_before, &styles, Some(15)), orange),
+        12
+    );
+}

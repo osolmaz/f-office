@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use f_office::edit::{
     self, At, EditError, EditFault, ExpectedBlocks, ListContext, Operation, PatchFault,
+    TrackChanges,
 };
 use f_office::{Document, TextBlock, Warned, Warning, Warnings};
 use serde::Serialize;
@@ -29,6 +30,10 @@ const STDIN: &str = "-";
 
 /// What `edit` is asked for.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors EditArgs/EditArguments boolean flags directly"
+)]
 pub(crate) struct EditRequest {
     /// The DOCX file.
     pub(crate) file: PathBuf,
@@ -40,8 +45,16 @@ pub(crate) struct EditRequest {
     pub(crate) dry_run: bool,
     /// Whether to write over `out` when it exists.
     pub(crate) overwrite: bool,
-    /// The author of each comment of the list that names none.
+    /// The author of tracked changes and of each comment of the list that names none.
     pub(crate) author: Option<String>,
+    /// Whether to record content edits as tracked revisions (`w:ins` / `w:del`).
+    pub(crate) track_changes: bool,
+    /// Optional ISO 8601 UTC timestamp for tracked revisions.
+    pub(crate) date: Option<String>,
+    /// Whether to ensure `<w:trackRevisions/>` is enabled in `word/settings.xml`.
+    pub(crate) enable_track_revisions: bool,
+    /// Whether to recalculate cached `=` formula and `SEQ` field results after edits.
+    pub(crate) refresh_fields: bool,
 }
 
 impl EditRequest {
@@ -54,6 +67,10 @@ impl EditRequest {
             dry_run: args.dry_run,
             overwrite: args.overwrite,
             author: args.author.clone(),
+            track_changes: args.track_changes,
+            date: args.date.clone(),
+            enable_track_revisions: args.enable_track_revisions,
+            refresh_fields: args.refresh_fields,
         }
     }
 }
@@ -98,6 +115,9 @@ pub(crate) struct EditReply {
     pub(crate) added: Vec<usize>,
     /// The pages, from 1, that the edits removed.
     pub(crate) removed: Vec<usize>,
+    /// Number of cached fields (`=` formulas and `SEQ`) updated when `--refresh-fields` was set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) refreshed_fields: Option<usize>,
 }
 
 /// Runs `foffice edit`.
@@ -135,16 +155,39 @@ pub(crate) fn execute(
     check_paths(request, context, target)?;
     let bytes = document::read(&request.file)?;
     let limits = context.limits;
-    let edits = parse_list(request, context)?;
+    let parsed = parse_list(request, context)?;
     let layered = context.layered()?;
     let fonts = context.fonts(notes)?;
     let before = document::lay_out(&bytes, fonts, layered);
-    let blocks = blocks_before(&before, &edits)?;
+    let blocks = blocks_before(&before, &parsed.operations)?;
     let word = layered.configuration.target.unwrap_or_default();
-    let edited = edit::apply(&bytes, blocks, &edits, word, &limits)
+    let mut edit_options = edit::EditOptions::with_limits(limits);
+    edit_options.track_changes = resolve_track_changes(request, parsed.track_changes)?;
+    let edited = edit::apply(&bytes, blocks, &parsed.operations, word, &edit_options)
         .map_err(|error| failure_of_edit(&request.file, &error))?;
+    let mut final_docx = edited.value.docx;
+    let mut expected = edited.value.expected;
+    let mut edit_warnings = edited.warnings;
+    let refreshed_fields = if request.refresh_fields {
+        let mut refresh_opts = f_office::Options::default();
+        refresh_opts.configuration = layered.configuration.clone();
+        refresh_opts.limits = limits.package;
+        let refreshed = Document::refresh_fields(&final_docx, fonts, &refresh_opts)
+            .map_err(|error| failure_of_edit(&request.file, &error))?;
+        let count = refreshed.value.report.total_updated();
+        if count > 0 {
+            final_docx = refreshed.value.docx;
+            expected = None;
+        }
+        for (warning, _) in refreshed.warnings {
+            edit_warnings.push(warning);
+        }
+        Some(count)
+    } else {
+        None
+    };
     let before = before.ok();
-    let after = document::lay_out(&edited.value.docx, fonts, layered).map_err(|error| {
+    let after = document::lay_out(&final_docx, fonts, layered).map_err(|error| {
         Failure::new(
             ErrorKind::EditNotMade,
             format!(
@@ -153,21 +196,17 @@ pub(crate) fn execute(
             ),
         )
     })?;
-    check_blocks(edited.value.expected.as_ref(), after.value.text_blocks())?;
+    check_blocks(expected.as_ref(), after.value.text_blocks())?;
     let old_pages = before
         .as_ref()
         .map_or(&[][..], |opened| opened.value.pages());
     let changes = PageChanges::between(old_pages, after.value.pages());
     let old_warnings = before.as_ref().map(|opened| &opened.warnings);
-    notes.warnings(&new_warnings(
-        &edited.warnings,
-        &after.warnings,
-        old_warnings,
-    ));
+    notes.warnings(&new_warnings(&edit_warnings, &after.warnings, old_warnings));
     let replaces_file = target.is_some_and(|path| same_file(&request.file, path));
     if let Some(path) = target {
         stop_if_cancelled(notes)?;
-        write_new(path, &edited.value.docx, Choice::Out)?;
+        write_new(path, &final_docx, Choice::Out)?;
     }
     let before_kept = before.is_some() && !replaces_file;
     let next = Some(next(request, target, before_kept, &changes));
@@ -175,15 +214,54 @@ pub(crate) fn execute(
         reply: EditReply {
             file: target.map(Path::to_path_buf),
             written: target.is_some(),
-            edits: edits.len(),
+            edits: parsed.operations.len(),
             pages_before: old_pages.len(),
             pages_after: after.value.pages().len(),
             changed: changes.changed,
             added: changes.added,
             removed: changes.removed,
+            refreshed_fields,
         },
         next,
     })
+}
+
+/// Merges CLI/MCP tracking flags with any `track_changes` header in the edit list.
+fn resolve_track_changes(
+    request: &EditRequest,
+    from_list: Option<TrackChanges>,
+) -> Result<Option<TrackChanges>, Failure> {
+    if request.track_changes {
+        let author = request
+            .author
+            .clone()
+            .or_else(|| from_list.as_ref().map(|track| track.author.clone()))
+            .ok_or_else(|| {
+                Failure::new(
+                    ErrorKind::Usage,
+                    "--track-changes requires --author NAME (or track_changes.author in the edit list)",
+                )
+            })?;
+        let mut track = TrackChanges::new(author);
+        track.date = request
+            .date
+            .clone()
+            .or_else(|| from_list.as_ref().and_then(|item| item.date.clone()));
+        track.enable_in_settings = request.enable_track_revisions
+            || from_list
+                .as_ref()
+                .is_some_and(|item| item.enable_in_settings);
+        return Ok(Some(track));
+    }
+    Ok(from_list.map(|mut track| {
+        if let Some(date) = &request.date {
+            track.date = Some(date.clone());
+        }
+        if request.enable_track_revisions {
+            track.enable_in_settings = true;
+        }
+        track
+    }))
 }
 
 /// Whether the paths `file` and `out` name the same file that exists, so that writing `out`
@@ -385,7 +463,7 @@ fn check_paths(
 
 /// The operations of the request's list, with the files that they name read through the
 /// `--allow` check.
-fn parse_list(request: &EditRequest, context: &Context) -> Result<Vec<Operation>, Failure> {
+fn parse_list(request: &EditRequest, context: &Context) -> Result<edit::ParsedList, Failure> {
     let limits = context.limits;
     let list = match &request.list {
         ListInput::File(path) => read_list(path, limits.max_list_bytes)?,

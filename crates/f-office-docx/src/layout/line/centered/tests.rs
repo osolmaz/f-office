@@ -83,18 +83,117 @@ fn a_list_label_counts_for_the_top_and_its_descent_stays_out() {
 }
 
 #[test]
-fn leaves_other_alignments_and_spacings_on_one_baseline() {
+fn leaves_auto_and_baseline_on_one_baseline() {
     let exact = r#"w:line="480" w:lineRule="exact""#;
     let multiple = r#"w:line="360" w:lineRule="auto""#;
     for body in [
-        paragraph("top", SINGLE, "", &[("a", 20), ("b", 40)]),
+        paragraph("auto", SINGLE, "", &[("a", 20), ("b", 40)]),
         paragraph("baseline", SINGLE, "", &[("a", 20), ("b", 40)]),
         paragraph("baseline", exact, "", &[("a", 20), ("b", 40)]),
-        paragraph("center", multiple, "", &[("a", 20), ("b", 40)]),
+        paragraph("auto", multiple, "", &[("a", 20), ("b", 40)]),
     ] {
         let moved = lay_out(&body, "", CenteredLine::MiddlesShared);
         assert_eq!(find(&moved, 'a').2, find(&moved, 'b').2, "{body}");
     }
+}
+
+#[test]
+fn aligns_top_center_and_bottom_across_single_multiple_and_at_least_spacings() {
+    let multiple = r#"w:line="360" w:lineRule="auto""#;
+    let at_least = r#"w:line="640" w:lineRule="atLeast""#;
+    // Fake font at 300 dpi (0.24 pt/dot):
+    // 10 pt (42 pels): ascent = 34 dots, descent = 8 dots, mid = 13 dots, bottom = 4 dots
+    // 20 pt (83 pels): ascent = 66 dots, descent = 17 dots, mid = 25 dots, bottom = 8 dots
+    for spacing in [SINGLE, multiple, at_least] {
+        let top = lay_out(
+            &paragraph("top", spacing, "", &[("a", 20), ("b", 40)]),
+            "",
+            CenteredLine::MiddlesShared,
+        );
+        assert_eq!(find(&top, 'a').2 - find(&top, 'b').2, -32, "{spacing}");
+
+        let center = lay_out(
+            &paragraph("center", spacing, "", &[("a", 20), ("b", 40)]),
+            "",
+            CenteredLine::MiddlesShared,
+        );
+        assert_eq!(
+            find(&center, 'a').2 - find(&center, 'b').2,
+            -12,
+            "{spacing}"
+        );
+
+        let bottom = lay_out(
+            &paragraph("bottom", spacing, "", &[("a", 20), ("b", 40)]),
+            "",
+            CenteredLine::MiddlesShared,
+        );
+        assert_eq!(find(&bottom, 'a').2 - find(&bottom, 'b').2, 4, "{spacing}");
+    }
+}
+
+#[test]
+fn exact_bottom_shifts_up_by_half_descent_regardless_of_space_for_ul() {
+    let exact = r#"w:line="400" w:lineRule="exact""#;
+    // 12 pt Fake at 300 dpi: pels = 50, win_descent = 10 dots, floor(10/2) = 5 dots = 1.2 pt.
+    let body = paragraph("bottom", exact, "", &[("a", 24)])
+        + &paragraph("baseline", exact, "", &[("r", 24)]);
+    let still = lay_out(&body, "", CenteredLine::OnBaseline);
+    let without_ul = lay_out(&body, "", CenteredLine::MiddlesShared);
+    let with_ul = lay_out_with_space_for_ul(&body);
+    assert_eq!(find(&without_ul, 'a').2 - find(&still, 'a').2, -5);
+    assert_eq!(find(&with_ul, 'a').2 - find(&still, 'a').2, -5);
+    assert_eq!(find(&without_ul, 'r').2, find(&still, 'r').2);
+    assert_eq!(find(&with_ul, 'r').2, find(&still, 'r').2);
+}
+
+#[test]
+fn bottom_anchor_matches_latin_half_and_east_asian_three_quarters() {
+    for (descent, expected) in [(15, 7), (18, 9), (22, 11), (25, 12), (37, 18), (46, 23)] {
+        assert_eq!(super::bottom_anchor(descent, false), expected);
+    }
+    for (descent, expected) in [
+        (9, 7),
+        (12, 9),
+        (14, 11),
+        (16, 12),
+        (17, 13),
+        (19, 14),
+        (23, 17),
+        (28, 21),
+        (34, 26),
+        (35, 26),
+        (51, 38),
+    ] {
+        assert_eq!(super::bottom_anchor(descent, true), expected);
+    }
+}
+
+#[test]
+fn raised_and_superscript_runs_keep_their_rise_on_aligned_lines() {
+    let body = format!(
+        concat!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" {single}/><w:textAlignment w:val="center"/></w:pPr>"#,
+            r#"<w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>a</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:sz w:val="24"/><w:position w:val="6"/></w:rPr><w:t>r</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:sz w:val="24"/><w:vertAlign w:val="superscript"/></w:rPr><w:t>s</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>b</w:t></w:r></w:p>"#,
+        ),
+        single = SINGLE,
+    );
+    let still = lay_out(&body, "", CenteredLine::OnBaseline);
+    let moved = lay_out(&body, "", CenteredLine::MiddlesShared);
+    // The 12 pt run 'a' moves up by 10 dots relative to 20 pt 'b'; raised 'r' and superscript 's'
+    // shift by the same 10 dots so their rise above 'a' stays identical to the baseline layout.
+    assert_eq!(find(&moved, 'a').2 - find(&moved, 'b').2, -10);
+    assert_eq!(
+        find(&moved, 'r').2 - find(&moved, 'a').2,
+        find(&still, 'r').2 - find(&still, 'a').2,
+    );
+    assert_eq!(
+        find(&moved, 's').2 - find(&moved, 'a').2,
+        find(&still, 's').2 - find(&still, 'a').2,
+    );
 }
 
 #[test]
@@ -299,6 +398,59 @@ fn uses_vdmx_pixel_heights_for_exact_single_and_at_least_centered_lines() {
         baseline(&vdmx_list, 'e') - baseline(&fake_list, 'e'),
         -3 * dot
     );
+}
+
+#[test]
+fn math_baseline_runs_stay_locked_to_fractions_under_text_alignment() {
+    use crate::ns::M;
+    let frac = format!(
+        r#"<m:oMath xmlns:m="{M}"><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>-</m:t></m:r><m:f><m:num><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>1</m:t></m:r></m:num><m:den><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>2</m:t></m:r></m:den></m:f></m:oMath>"#
+    );
+    let flat = format!(
+        r#"<m:oMath xmlns:m="{M}"><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>x</m:t></m:r></m:oMath>"#
+    );
+    let para = |align: &str, inner: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" {SINGLE}/><w:textAlignment w:val="{align}"/></w:pPr>{inner}</w:p>"#
+        )
+    };
+    let text_prefix = r#"<w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t>T</w:t></w:r>"#;
+    let tall_prefix = r#"<w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>B</w:t></w:r>"#;
+
+    let base_list = lay_out(
+        &para("baseline", &format!("{text_prefix}{frac}")),
+        "",
+        CenteredLine::MiddlesShared,
+    );
+    let top_list = lay_out(
+        &para("top", &format!("{text_prefix}{frac}")),
+        "",
+        CenteredLine::MiddlesShared,
+    );
+    // Minus sign stays locked to the fraction baseline while plain text shifts up under top.
+    assert_eq!(
+        (
+            baseline(&top_list, '\u{2212}') - baseline(&top_list, '1'),
+            baseline(&top_list, 'T') < baseline(&base_list, 'T'),
+        ),
+        (
+            baseline(&base_list, '\u{2212}') - baseline(&base_list, '1'),
+            true,
+        )
+    );
+
+    // Flat inline math without structures still aligns to taller text on the line.
+    let flat_base = lay_out(
+        &para("baseline", &format!("{tall_prefix}{flat}")),
+        "",
+        CenteredLine::MiddlesShared,
+    );
+    let flat_top = lay_out(
+        &para("top", &format!("{tall_prefix}{flat}")),
+        "",
+        CenteredLine::MiddlesShared,
+    );
+    assert!(baseline(&flat_top, 'x') < baseline(&flat_base, 'x'));
 }
 
 /// The baseline of the first glyph of `ch` in `list`, in half-EMUs.

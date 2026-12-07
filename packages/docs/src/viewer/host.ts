@@ -1,3 +1,4 @@
+import type { MarkupMode } from "@f-office/core";
 import {
   fidelityReportSchema,
   fontNeedsSchema,
@@ -100,6 +101,7 @@ export class Host {
   #sessionId = 0;
   #docx: Uint8Array | Blob | null = null;
   #target: string | null = null;
+  #markupMode: MarkupMode = "no-markup";
   #drawingSession: number | null = null;
   #layoutPending = false;
   #pageCount = 0;
@@ -167,6 +169,27 @@ export class Host {
       this.#update();
     } else if (message.kind === "close") {
       this.#close(reqId);
+    } else if (message.kind === "markup-mode") {
+      this.#markupMode = message.mode;
+      if (!this.#session) {
+        this.#post({
+          kind: "markup-mode",
+          mode: message.mode,
+          ...(reqId !== undefined ? { reqId } : {}),
+        });
+        return;
+      }
+      this.#failed.clear();
+      this.#asked = [];
+      const reply = this.#view(message);
+      if (reply?.post) {
+        const post =
+          reqId !== undefined && isExportKind(reply.post.kind)
+            ? { ...reply.post, reqId }
+            : reply.post;
+        this.#post(post, reply.transfer);
+      }
+      this.#update();
     } else {
       if (!this.#session) {
         if (isExportKind(message.kind)) {
@@ -303,6 +326,9 @@ export class Host {
     const session = staged ?? this.#engine.session();
     if (this.#engine.progressiveDraft) {
       session.setProgressiveDraft?.(true);
+    }
+    if (this.#markupMode !== "no-markup") {
+      session.setMarkupMode?.(this.#markupMode);
     }
     if (this.#dictionaries.state === "held") {
       session.addDictionaries(this.#dictionaries.blob);
@@ -663,8 +689,15 @@ export class Host {
 
 function isExportKind(
   kind: ToWorker["kind"] | FromWorker["kind"],
-): kind is "pdf" | "text" | "markdown" {
-  return kind === "pdf" || kind === "text" || kind === "markdown";
+): kind is "pdf" | "text" | "markdown" | "markup-mode" | "revisions" | "comments" {
+  return (
+    kind === "pdf" ||
+    kind === "text" ||
+    kind === "markdown" ||
+    kind === "markup-mode" ||
+    kind === "revisions" ||
+    kind === "comments"
+  );
 }
 
 function key(request: Frame["draw"][number]): string {

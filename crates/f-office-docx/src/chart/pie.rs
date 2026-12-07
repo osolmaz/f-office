@@ -11,11 +11,11 @@ use f_office_warnings::{Warned, Warnings};
 use f_office_xml::NodeId;
 
 use super::{
-    AxisTitles, ChartGroup, ChartModel, ChartReason, ChartSeries, Columns, DataLabelPosition,
-    DrawingMlWarning, DrawnLines, ElementLook, FILLS, Flag, Group, LabelMarkup, LineJoin, Look,
-    Part, PieLabelPlace, PlotRules, Series, SeriesFill, SetScale, SliceOutline, StyleLineMode,
-    StylePalette, categories_of, category_names, drawn_legend, drawn_title, plot_place, read_value,
-    style_color_for,
+    AxisTitles, BarPointFill, ChartGroup, ChartModel, ChartReason, ChartSeries, Columns,
+    DataLabelPosition, DrawingMlWarning, DrawnLines, ElementLook, FILLS, Flag, Group, LabelMarkup,
+    LineJoin, Look, Part, PatternFill, PieLabelPlace, PlotRules, Series, SeriesFill, SetScale,
+    SliceOutline, StyleLineMode, StylePalette, categories_of, category_names, drawn_legend,
+    drawn_title, plot_place, read_value, style_color_for,
 };
 use crate::ns::{A, C};
 use crate::params::{
@@ -165,6 +165,8 @@ pub(super) struct PointFill {
     index: usize,
     /// Its solid fill (`a:solidFill` of its `c:spPr`).
     fill: Look<Option<DrawColor>>,
+    /// Its preset pattern fill (`a:pattFill` of its `c:spPr`), when it has no solid fill.
+    pattern: Option<PatternFill>,
     /// Whether its properties name a fill of any kind, such as `a:solidFill`, `a:gradFill` or
     /// `a:noFill`; a slice whose point and series name none takes its chart style's color.
     written: bool,
@@ -328,8 +330,11 @@ impl DoughnutGroup {
     }
 }
 
-/// The positions at which a pie draws its data labels.
-const PIE_LABEL_POSITIONS: [DataLabelPosition; 3] = [
+/// The positions at which a pie accepts data labels into layout (`Default` and `BestFit` are
+/// placed when moved by a per-point manual layout; unmoved `BestFit` labels fail closed in layout).
+const PIE_LABEL_POSITIONS: [DataLabelPosition; 5] = [
+    DataLabelPosition::Default,
+    DataLabelPosition::BestFit,
     DataLabelPosition::Center,
     DataLabelPosition::InsideEnd,
     DataLabelPosition::OutsideEnd,
@@ -412,7 +417,7 @@ pub(super) fn point_fills_of(reader: &mut PartReader, ser: NodeId) -> Vec<PointF
     points_of(reader, ser).fills
 }
 
-/// The own solid fill of the point `point` at `index` (`c:dPt`).
+/// The own solid or pattern fill of the point `point` at `index` (`c:dPt`).
 fn point_fill(doc: &f_office_xml::Document, point: NodeId, index: usize) -> PointFill {
     let mut warnings = Warnings::new();
     let props = doc.child(point, C, "spPr");
@@ -421,10 +426,15 @@ fn point_fill(doc: &f_office_xml::Document, point: NodeId, index: usize) -> Poin
     let fill = props
         .and_then(|props| doc.child(props, A, "solidFill"))
         .and_then(|solid| DrawColor::read(doc, solid, &mut warnings));
+    let pattern = props
+        .filter(|_| fill.is_none())
+        .and_then(|props| doc.child(props, A, "pattFill"))
+        .and_then(|patt| PatternFill::read(doc, patt, &mut warnings));
     let no_fill = props.is_some_and(|props| doc.child(props, A, "noFill").is_some());
     PointFill {
         index,
         fill: Warned::new(fill, warnings),
+        pattern,
         written,
         no_fill,
     }
@@ -671,8 +681,8 @@ fn radial_part(
     (style_look, rules): (bool, PlotRules),
     mut warnings: Warnings<DrawingMlWarning>,
 ) -> Result<Look<Part>, ChartReason> {
-    let categories = categories_of(&series, frame.data_table)?;
-    let legend = drawn_legend(frame.legend, &frame.text)?;
+    let categories = categories_of(&series, false, frame.data_table)?;
+    let legend = drawn_legend(frame.legend, &frame.text);
     let label_size = legend.size;
     let title = drawn_title(frame.title, rules, &frame.text, &mut warnings)?;
     let plot_place = plot_place(frame.plot_layout.as_ref());
@@ -699,6 +709,7 @@ fn radial_part(
             title,
             legend: legend.place,
             legend_box: legend.layout,
+            legend_overlay: legend.overlay,
             label_size,
             legend_size: label_size,
             value_label_size: label_size,
@@ -713,6 +724,7 @@ fn radial_part(
             axis_titles: AxisTitles::NONE,
             value_format: None,
             category_names: category_names(first_categories, None, categories, rules),
+            category_levels: None,
             value_label_fill: None,
             category_label_fill: None,
             legend_font: legend.font,
@@ -800,14 +812,17 @@ pub(super) fn slice_fills(
         .collect()
 }
 
-/// Whether `point_fills` carries at least one drawn solid/`noFill` override within `0..count`
-/// (or covers every point in `0..count` when `require_all` is true).
+/// Whether `point_fills` carries at least one drawn solid/pattern/`noFill` override within
+/// `0..count` (or covers every point in `0..count` when `require_all` is true).
 pub(super) fn has_bar_point_override(
     point_fills: &[PointFill],
     count: usize,
     require_all: bool,
+    allow_patterns: bool,
 ) -> bool {
-    let drawn = |p: &PointFill| p.fill.value.is_some() || p.no_fill;
+    let drawn = |p: &PointFill| {
+        p.fill.value.is_some() || p.no_fill || (allow_patterns && p.pattern.is_some())
+    };
     if require_all {
         count > 0 && (0..count).all(|i| point_fills.iter().any(|p| p.index == i && drawn(p)))
     } else {
@@ -815,49 +830,77 @@ pub(super) fn has_bar_point_override(
     }
 }
 
-/// Resolves per-point `c:dPt` fills for a bar/column series of `count` points with base solid
-/// fill `own` (or `base_no_fill`), returning `SeriesFill::Points` for a single-series bar chart
-/// when every point has a solid color (so its legend lists categories), or
+/// Resolves per-point `c:dPt` fills for a bar/column series of `count` points with base solid or
+/// pattern fill (`own`, `base_pattern`, `base_no_fill`), returning `SeriesFill::Points` for a
+/// single-series bar chart when every point has a solid color (so its legend lists categories), or
 /// `SeriesFill::BarPoints` otherwise.
 pub(super) fn resolve_bar_point_fills(
     own: Look<Option<DrawColor>>,
+    base_pattern: Option<PatternFill>,
     base_no_fill: bool,
     mut point_fills: Vec<PointFill>,
-    (count, single_series): (usize, bool),
+    (count, single_series, allow_patterns): (usize, bool, bool),
     warnings: &mut Warnings<DrawingMlWarning>,
 ) -> Result<SeriesFill, ChartReason> {
     warnings.extend(own.warnings, std::convert::identity);
-    let base = own.value;
-    let mut resolved = Vec::with_capacity(count);
-    let fallback = |base: &Option<DrawColor>| match (base, base_no_fill) {
-        (Some(c), _) => Ok(Some(c.clone())),
-        (None, true) => Ok(None),
-        (None, false) => Err(ChartReason::SeriesFill),
+    let base = match (own.value, base_pattern, base_no_fill) {
+        (Some(c), _, _) => Some(BarPointFill::Color(c)),
+        (None, Some(p), _) => Some(BarPointFill::Pattern(p)),
+        (None, None, true) => Some(BarPointFill::None),
+        (None, None, false) => None,
     };
+    let mut resolved = Vec::with_capacity(count);
     for index in 0..count {
         let point = point_fills
             .iter()
             .position(|p| p.index == index)
             .map(|at| point_fills.swap_remove(at));
-        let color = match point {
-            Some(p) => {
-                warnings.extend(p.fill.warnings, std::convert::identity);
-                match p.fill.value {
-                    Some(c) => Some(c),
-                    None if p.no_fill => None,
-                    None => fallback(&base)?,
-                }
-            }
-            None => fallback(&base)?,
-        };
-        resolved.push(color);
+        let item = resolve_one_bar_point(point, base.as_ref(), allow_patterns, warnings)?;
+        resolved.push(item);
     }
-    if single_series && resolved.iter().all(Option::is_some) {
-        Ok(SeriesFill::Points(resolved.into_iter().flatten().collect()))
-    } else {
-        Ok(SeriesFill::BarPoints {
-            base,
-            points: resolved,
-        })
+    if single_series
+        && resolved
+            .iter()
+            .all(|fill| matches!(fill, BarPointFill::Color(_)))
+    {
+        let colors = resolved
+            .into_iter()
+            .filter_map(|fill| match fill {
+                BarPointFill::Color(c) => Some(c),
+                BarPointFill::Pattern(_) | BarPointFill::None => None,
+            })
+            .collect();
+        return Ok(SeriesFill::Points(colors));
+    }
+    let vary_legend = single_series
+        && resolved
+            .iter()
+            .all(|fill| !matches!(fill, BarPointFill::None));
+    Ok(SeriesFill::BarPoints {
+        base: Box::new(base.unwrap_or(BarPointFill::None)),
+        points: resolved,
+        vary_legend,
+    })
+}
+
+/// Resolves a single `c:dPt` entry against the series `base` fill.
+fn resolve_one_bar_point(
+    point: Option<PointFill>,
+    base: Option<&BarPointFill>,
+    allow_patterns: bool,
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Result<BarPointFill, ChartReason> {
+    let fallback = || base.cloned().ok_or(ChartReason::SeriesFill);
+    match point {
+        Some(p) => {
+            warnings.extend(p.fill.warnings, std::convert::identity);
+            match (p.fill.value, p.pattern) {
+                (Some(c), _) => Ok(BarPointFill::Color(c)),
+                (None, Some(patt)) if allow_patterns => Ok(BarPointFill::Pattern(patt)),
+                (None, _) if p.no_fill => Ok(BarPointFill::None),
+                (None, _) => fallback(),
+            }
+        }
+        None => fallback(),
     }
 }

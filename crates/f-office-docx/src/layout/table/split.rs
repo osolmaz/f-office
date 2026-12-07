@@ -339,11 +339,15 @@ impl Layout<'_> {
         let top = row_top.at;
         let start_left = shape.grid.left_edge();
         let mark = self.row_mark();
+        let saved_y = (self.y, self.y_rest, self.twips_here());
         let next_start = self.split_continuation_start(shape);
         self.move_to(next_start.0);
         // The header rows are laid out here only to measure them, and again on the next page.
         let headers = self.headers(shape, index);
         self.back_to_row_mark(&mark);
+        self.move_to(saved_y.0);
+        self.y_rest = saved_y.1;
+        self.set_twips(saved_y.2);
         let above = self.page_edges(index, merges).above;
         let (mut row_limits, later_above) =
             self.split_row_limits(shape, index, merges, next_start, headers, defer_first_notes);
@@ -400,6 +404,7 @@ impl Layout<'_> {
         // The records that the page's end adds, such as those of its footnotes, stay on the page.
         let rows = mark.lines..self.output.placed.len();
         self.end_turned_regions(shape, merges, end);
+        self.move_to(end);
         self.next_column();
         self.realign_and_clear_continuation(shape, cont_height);
         let dx = self.device.snap(shape.grid.left_edge() - start_left);
@@ -939,6 +944,7 @@ impl Layout<'_> {
                     (above, PartEnd::PageFoot),
                 );
             }
+            self.move_to(end);
             self.next_column();
             self.realign_and_clear_continuation(shape, Length::ZERO);
             let dx = self.device.snap(shape.grid.left_edge() - start_left);
@@ -1004,6 +1010,13 @@ impl Layout<'_> {
         merges: &Merges,
         (top, limits): (Length, &PartLimits),
     ) -> (Vec<SplitCell>, Vec<Range<usize>>, Vec<Item>) {
+        let (y, y_rest, y_twips, column, previous) = (
+            self.y,
+            self.y_rest,
+            self.twips_here(),
+            self.column.clone(),
+            self.previous.clone(),
+        );
         let mut carried = Vec::new();
         let mut cells = Vec::new();
         let mut ranges = Vec::new();
@@ -1020,6 +1033,8 @@ impl Layout<'_> {
             });
             ranges.push(from..carried.len());
         }
+        (self.y, self.y_rest, self.column, self.previous) = (y, y_rest, column, previous);
+        self.set_twips(y_twips);
         (cells, ranges, carried)
     }
 

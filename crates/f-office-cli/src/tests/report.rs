@@ -208,6 +208,28 @@ fn report_maps_http_errors_to_network_exit_code_and_enforces_allow() {
     has(&failed.stderr, "Daily submission limit reached.");
 }
 
+#[test]
+fn report_refuses_an_empty_file_and_a_file_above_25_mib_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty.docx");
+    std::fs::write(&empty, b"").unwrap();
+    let large = dir.path().join("large.docx");
+    std::fs::File::create(&large)
+        .unwrap()
+        .set_len(25 * 1024 * 1024 + 1)
+        .unwrap();
+    // No server answers here: a request would fail with the code of a network error.
+    let endpoint = "http://127.0.0.1:9";
+
+    let refused = foffice(&["report", text(&empty), "--endpoint", endpoint]);
+    assert_eq!(refused.code, ErrorKind::LimitExceeded.code());
+    has(&refused.stderr, "(got 0 bytes)");
+
+    let refused = foffice(&["report", text(&large), "--endpoint", endpoint]);
+    assert_eq!(refused.code, ErrorKind::LimitExceeded.code());
+    has(&refused.stderr, "(got more than 25 MiB)");
+}
+
 /// Builds a tiny valid ustar `.tar.gz` archive containing `./foffice` with `payload`.
 fn make_tar_gz(entry_name: &str, payload: &[u8]) -> Vec<u8> {
     let mut tar = Vec::new();
@@ -472,14 +494,6 @@ fn update_background_state_roundtrip_and_ttl() {
 }
 
 #[test]
-fn update_semver_ordering_handles_prereleases() {
-    assert!(update::is_newer("0.4.2", "0.4.1"));
-    assert!(update::is_newer("1.0.0", "1.0.0-rc.1"));
-    assert!(!update::is_newer("1.0.0-rc.1", "1.0.0"));
-    assert!(!update::is_newer("0.4.1", "0.4.1"));
-}
-
-#[test]
 fn update_extract_binary_handles_zip_and_corrupt_archives() {
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
@@ -509,6 +523,33 @@ fn update_extract_binary_handles_zip_and_corrupt_archives() {
 }
 
 #[test]
+fn update_extract_binary_refuses_an_archive_above_its_unpack_limit() {
+    let mut big_zip = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut big_zip);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("foffice.exe", opts).unwrap();
+        writer.write_all(&[0; 2048]).unwrap();
+        writer.finish().unwrap();
+    }
+    let big_zip = big_zip.into_inner();
+    let big_tar_gz = make_tar_gz("./foffice", &[0; 2048]);
+    for (name, archive) in [("a.zip", &big_zip), ("a.tar.gz", &big_tar_gz)] {
+        assert_eq!(
+            update::extract_binary_with_limit(name, archive, 8192).unwrap(),
+            [0; 2048]
+        );
+        let refused = update::extract_binary_with_limit(name, archive, 1024).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("unpacks to more than 1024 bytes"),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
 fn update_write_reply_formats_human_agent_quiet_and_json() {
     use crate::output::{Format, Out};
 
@@ -520,6 +561,7 @@ fn update_write_reply_formats_human_agent_quiet_and_json() {
             updated: true,
             path: Some(std::path::PathBuf::from("/usr/local/bin/foffice")),
             refreshed_skills: Vec::new(),
+            update_available: true,
         },
         update::UpdateReply {
             current_version: String::from("0.4.1"),
@@ -528,6 +570,7 @@ fn update_write_reply_formats_human_agent_quiet_and_json() {
             updated: false,
             path: None,
             refreshed_skills: Vec::new(),
+            update_available: true,
         },
         update::UpdateReply {
             current_version: String::from("0.4.1"),
@@ -536,6 +579,7 @@ fn update_write_reply_formats_human_agent_quiet_and_json() {
             updated: false,
             path: None,
             refreshed_skills: Vec::new(),
+            update_available: false,
         },
     ];
     for reply in &replies {

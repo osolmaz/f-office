@@ -320,6 +320,44 @@ fn leaves_an_automatic_hyphen_out_of_the_text() {
 }
 
 #[test]
+fn hyphenates_configured_proofing_languages_beyond_default_set() {
+    let words = "Donaudampfschifffahrtsgesellschaft Verantwortungsbewusstsein \
+                 Rechtsschutzversicherungsgesellschaften Aufmerksamkeitsdefizit \
+                 Geschwindigkeitsbegrenzung Zusammengehoerigkeitsgefuehl";
+    let body = format!(
+        r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:lang w:val="de-DE"/></w:rPr><w:t>{words}</w:t></w:r></w:p><w:sectPr>{SECTION}</w:sectPr>"#
+    );
+    let docx = docx(&body, &[], "<w:autoHyphenation/>");
+
+    // Default target configuration keeps German unhyphenated.
+    let default_opts = Options::default();
+    let default_doc = Document::open(&docx, &carlito(), &default_opts)
+        .unwrap()
+        .value;
+    let default_auto = (0..default_doc.page_count())
+        .flat_map(|page| default_doc.text_map(page))
+        .filter(|line| line.hyphen == Some(EndHyphen::Automatic))
+        .count();
+    assert_eq!(default_auto, 0);
+
+    // Adding de-DE to configuration.proofing_languages enables German hyphenation.
+    let mut configured = Options::default();
+    configured.configuration.proofing_languages = Some(["de-DE".to_owned()].into());
+    let german_doc = Document::open(&docx, &carlito(), &configured)
+        .unwrap()
+        .value;
+    let german_lines: Vec<TextLine> = (0..german_doc.page_count())
+        .flat_map(|page| german_doc.text_map(page))
+        .collect();
+    let german_auto = german_lines
+        .iter()
+        .filter(|line| line.hyphen == Some(EndHyphen::Automatic))
+        .count();
+    assert_ne!(german_auto, 0, "{german_lines:?}");
+    assert_eq!(story(&german_doc, TextStory::Body), [words]);
+}
+
+#[test]
 fn places_an_empty_line_where_it_starts_after_its_alignment() {
     let empty =
         |alignment: &str| format!(r#"<w:p><w:pPr><w:jc w:val="{alignment}"/></w:pPr></w:p>"#);

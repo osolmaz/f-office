@@ -32,10 +32,10 @@ use height::{FromBottom, LineBox, REST_PARTS, SpaceBefore, twips_rest};
 
 use super::TwipsRest;
 use shift::{
-    AutoSpaceSpread, CenteredEnd, CountedShares, EndMarkShare, MarkShrink, MarkSides, Shift,
-    aligned_as_last, centered_end_mode15, compressed_marks_and_auto_space, east_asian_gap_spread,
-    end_mark_blank, end_mark_share, has_centered_end_mark, inner_shrink_capacity,
-    widen_end_mark_room,
+    AutoSpaceSpread, CenteredEnd, CountedShares, EndMarkShare, GapSpreadMode, MarkShrink,
+    MarkSides, Shift, centered_end_mode15, compressed_marks_and_auto_space, distribute_gap_spread,
+    east_asian_gap_spread, end_mark_blank, end_mark_share, has_centered_end_mark,
+    inner_shrink_capacity, widen_end_mark_room,
 };
 
 /// Where a line goes across the column: its start and width from the column edge, whether it is
@@ -53,10 +53,15 @@ pub(super) struct LinePlace {
     pub(super) width: Length,
     pub(super) index: usize,
     pub(super) last: bool,
+    /// Whether the next line of the paragraph holds a horizontal rule (`o:hr="t"`), which stands
+    /// on a line of its own and ends this line as a paragraph's last line for justification.
+    pub(super) before_rule: bool,
     /// Whether this line is the first line of an anchor paragraph that started on an empty page
     /// and therefore must stay on that page with its anchored drawings even if wraps pushed it
     /// past the body foot.
     pub(super) stays_on_page: bool,
+    /// Widest line width of a `centerGroup` display-math group, when this line belongs to one.
+    pub(super) center_group_width: Option<Length>,
     pub(super) paragraph: crate::body::ParagraphId,
 }
 
@@ -84,7 +89,7 @@ struct Origin {
     /// The exact baseline, before the page rounds it, on which inline pictures stand.
     unrounded_baseline: Length,
     /// How far right of `x` the line starts before its left edge lands on the device grid,
-    /// which inline pictures keep.
+    /// which inline pictures and inline drawings keep.
     grid_shift: Length,
     /// On a justified line, what each space that it stretches or shrinks adds to its width.
     space_extra: Length,
@@ -117,9 +122,13 @@ struct Origin {
     /// The bottom of the single line's room on a line that holds a horizontal rule, in whole
     /// dots, which the rule stands on (`Layout::horizontal_rule`).
     rule_bottom: Option<Length>,
-    /// Where the paragraph's part on the line's page starts in its text, from which Word
-    /// counts the pieces of the text again.
-    text_from: u32,
+    /// The unified top and bottom of a line's run highlights and run shading, in whole dots
+    /// around the unrounded baseline; `None` when a line has no box metrics (such as a line
+    /// number).
+    highlight_band: Option<(Length, Length)>,
+    /// Where the paragraph's part on the line's page (`page_from`) and in its current column or
+    /// below a drop cap on the same page (`part_from`) start in its text, in UTF-16 code units.
+    text_from: (u32, u32),
     /// Whether the line ends its paragraph, so that the paragraph mark follows its last text
     /// in reading order.
     mark: bool,
@@ -247,14 +256,22 @@ impl Layout<'_> {
     fn counted_shares(
         &self,
         line: &Line,
+        place: LinePlace,
         shift: &Shift,
         shares: (shift::SpaceShares, MarkShrink),
     ) -> Option<CountedShares> {
         decisions::counted_edge_shares(&self.context.quirks, || {
+            let mut lost = self.free_rounding(line);
+            if line.width() + shift.spread == place.width {
+                let (w_lost, w_per) =
+                    width_parts_rounding(self.column.width, place.start, place.width);
+                lost =
+                    f_office_units::lowest_terms(lost.0 * w_per + w_lost * lost.1, lost.1 * w_per);
+            }
             shift.counted_shares(
                 line,
                 shares,
-                self.free_rounding(line),
+                lost,
                 self.settings.mode_rules.share_rounding(),
             )
         })
@@ -312,13 +329,17 @@ impl Layout<'_> {
         }
     }
 
-    /// Where the paragraph's part on the page or column of `line` starts in its text, from which
-    /// Word counts the pieces of the text again: at the first glyph of the paragraph's first
-    /// line there.
-    fn text_from(&mut self, line: &Line) -> u32 {
-        let area = (self.output.pages.len(), self.column_index);
-        if self.text_part.0 != area {
-            self.text_part = (area, first_text_place(line));
+    /// Where the paragraph's part on the page and in the column of `line` start in its text
+    /// (`(page_from, part_from)`): at the first glyph of the paragraph's first line on the page,
+    /// and within that page at the first glyph of the paragraph's first line in a later column.
+    fn text_from(&mut self, line: &Line) -> (u32, u32) {
+        let page = self.output.pages.len();
+        let area = (page, self.column_index);
+        if self.text_part.0.0 != page {
+            let from = first_text_place(line);
+            self.text_part = (area, (from, from));
+        } else if self.text_part.0.1 != self.column_index {
+            self.text_part = (area, (self.text_part.1.0, first_text_place(line)));
         }
         self.text_part.1
     }
@@ -496,19 +517,47 @@ impl Layout<'_> {
                 space_cap,
             );
         }
-        if self.settings.gap_spread == crate::styles::GapSpread::Spread || line.hung {
+        if props.is_distributed() && shift.spread > Length::ZERO {
             let pre_mode15_cap =
                 (!self.uses_width_share_mode()).then(|| self.pre_mode15_space_spread_cap(line));
             let (auto_space, width, space_spread) =
-                east_asian_gap_spread(line, shift.spread, pre_mode15_cap, |piece| {
+                distribute_gap_spread(line, shift.spread, pre_mode15_cap, |piece| {
                     self.legacy_space_kerning(piece)
                 });
             return EastAsianSteps {
                 auto_space,
                 gap_extra: shift::GapExtra {
                     width,
-                    include_spaces: pre_mode15_cap.is_some(),
+                    mode: GapSpreadMode::AllInner,
                 },
+                space_spread,
+                ..EastAsianSteps::default()
+            };
+        }
+        let has_balanced_shrink = line.placed.iter().any(|p| {
+            matches!(
+                p.piece,
+                Piece::Glyph(g) if g.space == crate::text::SpaceKind::BalancedShrink
+            )
+        });
+        if self.settings.gap_spread == crate::styles::GapSpread::Spread
+            || line.hung
+            || has_balanced_shrink
+        {
+            let pre_mode15_cap =
+                (!self.uses_width_share_mode()).then(|| self.pre_mode15_space_spread_cap(line));
+            let (auto_space, width, space_spread) =
+                east_asian_gap_spread(line, shift.spread, pre_mode15_cap, |piece| {
+                    self.legacy_space_kerning(piece)
+                });
+            let mode = if pre_mode15_cap.is_some() {
+                GapSpreadMode::EastAsianWithSpaces
+            } else {
+                GapSpreadMode::EastAsian
+            };
+            return EastAsianSteps {
+                auto_space,
+                gap_extra: shift::GapExtra { width, mode },
                 space_spread,
                 ..EastAsianSteps::default()
             };
@@ -666,12 +715,14 @@ impl Layout<'_> {
                     east_asian_gap_spread(line, room, pre_mode15_cap, |piece| {
                         self.legacy_space_kerning(piece)
                     });
+                let mode = if pre_mode15_cap.is_some() {
+                    GapSpreadMode::EastAsianWithSpaces
+                } else {
+                    GapSpreadMode::EastAsian
+                };
                 return EastAsianSteps {
                     auto_space,
-                    gap_extra: shift::GapExtra {
-                        width,
-                        include_spaces: pre_mode15_cap.is_some(),
-                    },
+                    gap_extra: shift::GapExtra { width, mode },
                     space_spread: Some(space_spread.unwrap_or(room)),
                     ..EastAsianSteps::default()
                 };
@@ -1084,10 +1135,10 @@ impl Layout<'_> {
         // past it, with the halves of `Device::line_start` (`Self::column_dot`); a line at a
         // drawing's wrap edge can count from that edge's own dot (`Self::line_edge`).
         let (left, from) = self.line_edge(&place, props);
-        let last = aligned_as_last(line, place.last, self.settings, &self.context.quirks);
+        let last = self.line_aligned_as_last(line, place);
         let ea = self.punctuation_steps(line, props, &shift, place.width - line.width(), last);
         let (shift, shares, narrowing) = self.narrowed_shift(line, props, shift, ea);
-        let counted_shares = self.counted_shares(line, &shift, (shares, ea.mark_shrink));
+        let counted_shares = self.counted_shares(line, place, &shift, (shares, ea.mark_shrink));
         let origin = &Origin {
             x: left + self.device.first_line_start(from, own) + shift.offset,
             edge: left,
@@ -1108,6 +1159,7 @@ impl Layout<'_> {
             drop: self.shape_drop(line, rule, &size),
             anchor_bottom: self.anchor_bottom(line, rule, &size),
             rule_bottom: self.rule_bottom(line, rule, &size, (base, self.y + unrounded_offset)),
+            highlight_band: Some(self.line_highlight_band(line, &size, self.y + unrounded_offset)),
             text_from: self.text_from(line),
             mark: place.last,
             right_to_left: props.flags().bidi.then(|| self.right_to_left_shift(left)),
@@ -1162,15 +1214,44 @@ impl Layout<'_> {
         });
         self.note_comments(line, self.y);
         self.line_number(props, line, base);
-        self.line_change_bar(
-            line,
-            props,
-            (mark, place.last),
-            (before, size.height),
-            paginate,
-        );
+        let bar_args = ((mark, place.last), (before, size.height));
+        self.line_change_bar(line, props, bar_args.0, bar_args.1, paginate);
         self.advance_line(&size);
         self.break_after_line(line, (paginate, place.last));
+    }
+
+    /// The unified `(top, bottom)` vertical band for run highlights (`w:highlight`) and run
+    /// shading (`w:rPr/w:shd`) on `line`, in whole device dots around `unrounded_baseline`.
+    /// Covers the line's full text ascent (including non-rule inline objects) and descent.
+    fn line_highlight_band(
+        &self,
+        line: &Line,
+        size: &height::LineBox,
+        unrounded_baseline: Length,
+    ) -> (Length, Length) {
+        let object_ascent = line
+            .placed
+            .iter()
+            .filter_map(|placed| match placed.piece {
+                Piece::Object {
+                    height,
+                    raised,
+                    drawing,
+                    ..
+                } if drawing
+                    .is_none_or(|i| self.output.drawing(i).is_none_or(|d| d.rule.is_none())) =>
+                {
+                    Some(height + raised)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(Length::ZERO);
+        let ascent = size.ascent.max(object_ascent);
+        (
+            self.device.snap(unrounded_baseline - ascent),
+            self.device.snap(unrounded_baseline + size.descent),
+        )
     }
 
     /// The change bar beside a line whose box is `height` high below the paragraph's own space
@@ -1253,6 +1334,7 @@ fn face_of(piece: &Piece) -> Option<FaceIndex> {
         Piece::LineBreak(_)
         | Piece::PageBreak
         | Piece::ColumnBreak
+        | Piece::BorderPad(_)
         | Piece::Shift(_)
         | Piece::Advance(_)
         | Piece::Bar { .. }
@@ -1266,17 +1348,72 @@ fn face_of(piece: &Piece) -> Option<FaceIndex> {
         | Piece::DropDownEnd(_)
         | Piece::Comment(_)
         | Piece::Anchor(_)
+        | Piece::DisplayLine(_)
         | Piece::Clear => None,
     }
 }
 
 /// Where the first glyph of `line` lies in its paragraph's text, or 0 for a line without one.
+/// When a tab precedes that glyph on `line` and the glyph continues the tab's text piece
+/// (`in_run == 1`), the line's text part starts at the tab (`in_paragraph - 1`).
 pub(super) fn first_text_place(line: &Line) -> u32 {
-    line.placed
-        .iter()
-        .find_map(|p| match p.piece {
-            Piece::Glyph(glyph) => Some(glyph.place.in_paragraph),
-            _ => None,
-        })
-        .unwrap_or(0)
+    let mut saw_tab = false;
+    for placed in &line.placed {
+        match placed.piece {
+            Piece::Tab(_) => saw_tab = true,
+            Piece::Glyph(glyph) => {
+                return if saw_tab && glyph.place.in_run == 1 {
+                    glyph.place.in_paragraph.saturating_sub(1)
+                } else {
+                    glyph.place.in_paragraph
+                };
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
+/// What rounding `column`, `start` (left indent), and the remaining right indent
+/// `column - start - width` each to whole `1/4,096 pt` (`params::SHARE_PARTS_PER_POINT`, half away
+/// from zero) takes from `width`, as a numerator over a positive denominator in half-EMUs:
+/// subtracting this from `width` yields the line's available width in whole `1/4,096 pt` parts as
+/// Word computes it for [`CountedShares`].
+fn width_parts_rounding(column: Length, start: Length, width: Length) -> (i128, i128) {
+    let parts = i128::from(params::SHARE_PARTS_PER_POINT);
+    let whole = i128::from(Length::UNITS_PER_POINT);
+    let round_parts = |length: Length| {
+        let num = i128::from(length.units()) * parts;
+        (2 * num + num.signum() * whole) / (2 * whole)
+    };
+    let right = column - start - width;
+    let rounded = round_parts(column) - round_parts(start) - round_parts(right);
+    f_office_units::lowest_terms(i128::from(width.units()) * parts - rounded * whole, parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounds_column_and_indents_separately_to_share_parts() {
+        let twips = |n: i64| Length::from_units(n * Length::UNITS_PER_TWIP);
+        let parts = i128::from(params::SHARE_PARTS_PER_POINT);
+        let whole = i128::from(Length::UNITS_PER_POINT);
+        let available_parts = |col: i64, start: i64, width: i64| {
+            let (lost, per) = width_parts_rounding(twips(col), twips(start), twips(width));
+            let exact = i128::from(twips(width).units()) * per - lost;
+            assert_eq!((exact * parts) % (per * whole), 0);
+            (exact * parts) / (per * whole)
+        };
+        // Net width 7,463 twips = 1,528,422.4 parts of 1/4,096 pt:
+        // col=9,027 (.6 -> +0.4) minus left=1,564 (.2 -> -0.2) rounds to 1,528,423 (+0.6).
+        assert_eq!(available_parts(9_027, 1_564, 7_463), 1_528_423);
+        // Same net width with col=9,027 (.6), left=1,562 (.6), right=2 (.6) rounds to 1,528,422.
+        assert_eq!(available_parts(9_027, 1_562, 7_463), 1_528_422);
+        // Same net width with col=9,360 (.0), left=1,897 (.6), right=0 rounds to 1,528,422.
+        assert_eq!(available_parts(9_360, 1_897, 7_463), 1_528_422);
+        // Same net width with col=9,360 (.0), left=1,894 (.2), right=3 (.4) rounds to 1,528,423.
+        assert_eq!(available_parts(9_360, 1_894, 7_463), 1_528_423);
+    }
 }

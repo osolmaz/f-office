@@ -16,16 +16,19 @@ mod bindings;
 mod content;
 mod docs_bindings;
 mod document;
+mod review;
 mod search;
 mod session;
 mod source;
 
 pub use crate::bindings::{
-    JsDocument, JsFontNeed, JsOutlineEntry, JsRenderer, JsSearchMatch, JsTextRun, PageImage,
+    JsDocument, JsEditResult, JsFontNeed, JsOutlineEntry, JsRenderer, JsSearchMatch, JsTextRun,
+    PageImage, apply_edits, redline,
 };
 pub use crate::content::{FontNeed, OutlineEntry, RunGlyph, TextRun};
 pub use crate::docs_bindings::{JsDrawing, JsSession};
-pub use crate::document::{Document, Error, Renderer, options, options_at};
+pub use crate::document::{Document, Error, Renderer, options, options_at, options_with_markup};
+pub use crate::review::{EditedDocx, comments_json, parse_markup_mode, revisions_json};
 pub use crate::search::{PageRect, SearchMatch, SearchOptions, SearchRange};
 pub use crate::session::{
     Drawing, Session, SessionError, down, fidelity_json, frame_json, handled_json,

@@ -5,7 +5,7 @@ use f_office_units::{Length, count_factor};
 
 use crate::character_class::CharacterClass;
 use crate::kinsoku::{Kinsoku, breaks_between};
-use crate::props::{EastAsianLanguage, EastAsianScript};
+use crate::props::{DisplayLineAlign, EastAsianLanguage, EastAsianScript};
 
 use crate::props::{TabKind, TabStop};
 use crate::tabs::Tabs;
@@ -58,6 +58,10 @@ pub enum Piece {
     /// the mark. [`break_lines`] takes the marks out before it breaks the other pieces, so that
     /// they change no line, and gives each to its line's [`Line::anchors`].
     Anchor(usize),
+    /// A zero-width mark attaching a per-line display equation alignment to its line segment.
+    /// [`break_lines`] strips it alongside [`Self::Anchor`] before breaking and sets
+    /// [`Line::display_align`] on the line(s) of that break segment.
+    DisplayLine(DisplayLineAlign),
     /// A mark without width that draws nothing and sizes its line with this face, such as the
     /// reference mark in a comment's text.
     Strut(FaceIndex),
@@ -79,6 +83,9 @@ pub enum Piece {
         /// Its advance: the single line height of the face.
         width: Length,
     },
+    /// Horizontal padding (`border_width + space`) emitted at the start or end of a contiguous
+    /// inline character border span on a line.
+    BorderPad(Length),
     /// A move of the pieces after it by a length, back when negative, which draws nothing and
     /// keeps the line from breaking there: the places of the parts of a stacked fraction.
     Shift(Length),
@@ -259,10 +266,6 @@ pub struct Line {
     /// For a line that ends before a word that does not fit, the decision that moved it to
     /// the next line.
     pub wrapped: Option<Fit>,
-    /// Whether the word that did not fit ends with a punctuation mark that Word lets stand
-    /// past the end of this line, and fits without it: Word keeps the word on this line and
-    /// hangs the mark, where F-Office, which hangs no mark, moves the word.
-    pub would_hang: bool,
     /// Whether this line keeps its final word with a trailing punctuation mark hanging past the
     /// right margin (`w:overflowPunct`), so the line justifies its text before the hanging mark
     /// to the right edge and ends immediately after the mark.
@@ -277,6 +280,9 @@ pub struct Line {
     /// those that keep the right-to-left level of their runs in a left-to-right paragraph.
     /// Layout sets it when it places the line; 0 for every other line.
     pub written_end_spaces: usize,
+    /// Per-line display alignment override for an equation standing alone on a `w:br`-delimited
+    /// line inside a mixed paragraph.
+    pub(crate) display_align: Option<DisplayLineAlign>,
 }
 
 /// A hyphen that a line shows at its end where a word breaks, which the text does not hold.
@@ -358,6 +364,9 @@ impl Line {
     pub fn pieces(lines: &[Self]) -> Vec<Piece> {
         let mut pieces = Vec::new();
         for line in lines {
+            if let Some(align) = line.display_align {
+                pieces.push(Piece::DisplayLine(align));
+            }
             let mut marks = line.anchors.iter().peekable();
             for (index, placed) in line.placed.iter().enumerate() {
                 while let Some(mark) = marks.next_if(|mark| mark.at <= index) {
@@ -674,11 +683,9 @@ pub struct Frame {
 /// preceding pieces fit (`w:overflowPunct`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverflowPunct {
-    /// Disabled (`w:overflowPunct w:val="0"`): neither hang nor warn.
-    Off,
-    /// Wrap the word and record [`Line::would_hang`] so layout can warn.
+    /// Disabled: wrap the word instead of hanging the trailing mark.
     #[default]
-    Warn,
+    Off,
     /// Keep the word on the line with its trailing mark hanging past the right margin
     /// ([`Line::hung`]).
     Hang,
@@ -756,6 +763,34 @@ pub struct LineBreaking {
     pub page_break_mark: PageBreakMark,
     /// Which dashes allow a line break immediately after them inside a word.
     pub dash_break: DashBreak,
+    /// What line breaking does with trailing spaces after an inline object that already overflowed
+    /// the line width.
+    pub overflow_object_spaces: OverflowObjectSpaces,
+    /// What line breaking does with extra trailing spaces past the line width
+    /// (`w:wrapTrailSpaces` below compatibility mode 15).
+    pub trail_spaces: TrailSpaces,
+}
+
+/// What line breaking does with trailing spaces past the line width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrailSpaces {
+    /// Hang all trailing spaces past the line end (`w:wrapTrailSpaces` absent or mode 15+).
+    #[default]
+    Hang,
+    /// Keep the first trailing space after a word on its line and wrap subsequent trailing spaces
+    /// past the line width onto the next line (`w:wrapTrailSpaces` before mode 15).
+    Wrap,
+}
+
+/// What line breaking does with trailing spaces after an inline object that already overflowed
+/// the line width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverflowObjectSpaces {
+    /// Wrap trailing spaces onto a continuation line (before compatibility mode 15).
+    #[default]
+    Wrap,
+    /// Keep trailing spaces on the overflowing object's line (compatibility mode 15 and later).
+    Keep,
 }
 
 /// Which dashes allow a line break immediately after them inside a non-East-Asian word.
@@ -1348,45 +1383,61 @@ impl Shrink {
 /// piece after it, or to the last line.
 #[must_use]
 pub fn break_lines(pieces: &[Piece], frame: &Frame) -> Vec<Line> {
-    if !pieces.iter().any(|piece| matches!(piece, Piece::Anchor(_))) {
+    if !pieces
+        .iter()
+        .any(|piece| matches!(piece, Piece::Anchor(_) | Piece::DisplayLine(_)))
+    {
         return break_pieces(pieces, frame);
     }
     let mut marks = Vec::new();
+    let mut display_marks = Vec::new();
     let mut rest = Vec::with_capacity(pieces.len());
     for piece in pieces {
         match piece {
             Piece::Anchor(drawing) => marks.push((rest.len(), *drawing)),
+            Piece::DisplayLine(align) => display_marks.push((rest.len(), *align)),
             other => rest.push(*other),
         }
     }
     let mut lines = break_pieces(&rest, frame);
-    give_marks(&mut lines, &rest, &marks);
+    give_marks(&mut lines, &rest, &marks, &display_marks);
     lines
 }
 
-/// Gives each anchor mark of `marks`, the index in `pieces` of the piece that it stands before
-/// and the index of its drawing, to the line of `lines`, broken from `pieces`, that holds that
-/// piece. A line holds its placed pieces, the soft hyphens that it drops between them and the
-/// break that ends it; a mark after every piece goes to the last line.
-fn give_marks(lines: &mut [Line], pieces: &[Piece], marks: &[(usize, usize)]) {
+/// Gives each anchor mark of `marks` and each per-line display-equation mark of `display_marks`
+/// (the index in `pieces` of the piece that it stands before) to the line(s) of `lines`, broken
+/// from `pieces`, that hold that piece. A line holds its placed pieces, the soft hyphens that it
+/// drops between them and the break that ends it; a mark after every piece goes to the last line.
+fn give_marks(
+    lines: &mut [Line],
+    pieces: &[Piece],
+    marks: &[(usize, usize)],
+    display_marks: &[(usize, DisplayLineAlign)],
+) {
     let mut next = 0;
     // For each line, the index in `pieces` of each placed piece and the index after its end.
     let mut spans: Vec<(Vec<usize>, usize)> = Vec::with_capacity(lines.len());
     for line in lines.iter() {
-        let mut find = |found: &dyn Fn(&Piece) -> bool| {
-            while pieces.get(next).is_some_and(|piece| !found(piece)) {
-                next += 1;
+        let find = |next: &mut usize, found: &dyn Fn(&Piece) -> bool| {
+            while pieces.get(*next).is_some_and(|piece| !found(piece)) {
+                *next += 1;
             }
-            next += 1;
-            next - 1
+            *next += 1;
+            *next - 1
         };
         let placed = line
             .placed
             .iter()
-            .map(|placed| find(&|piece| same_piece(piece, &placed.piece)))
+            .map(|placed| {
+                if matches!(placed.piece, Piece::BorderPad(_)) {
+                    next
+                } else {
+                    find(&mut next, &|piece| same_piece(piece, &placed.piece))
+                }
+            })
             .collect();
         if line.end != LineEnd::Wrap && line.end != LineEnd::Split {
-            find(&|piece| {
+            find(&mut next, &|piece| {
                 matches!(
                     piece,
                     Piece::LineBreak(_) | Piece::PageBreak | Piece::ColumnBreak
@@ -1405,6 +1456,27 @@ fn give_marks(lines: &mut [Line], pieces: &[Piece], marks: &[(usize, usize)]) {
         });
         if let Some(line) = lines.get_mut(index) {
             line.anchors.push(LineAnchor { at, drawing });
+        }
+    }
+    give_display_marks(lines, &spans, display_marks);
+}
+
+fn give_display_marks(
+    lines: &mut [Line],
+    spans: &[(Vec<usize>, usize)],
+    display_marks: &[(usize, DisplayLineAlign)],
+) {
+    for &(before, align) in display_marks {
+        let mut index = spans
+            .iter()
+            .position(|(_, end)| *end > before)
+            .unwrap_or(spans.len().saturating_sub(1));
+        while let Some(line) = lines.get_mut(index) {
+            line.display_align = Some(align);
+            if !matches!(line.end, LineEnd::Wrap | LineEnd::Split) {
+                break;
+            }
+            index += 1;
         }
     }
 }
@@ -1443,6 +1515,8 @@ fn break_pieces(pieces: &[Piece], frame: &Frame) -> Vec<Line> {
         line_em: Length::ZERO,
         hyphen_lines: 0,
         ends_at_point: false,
+        implicit_decimal: ImplicitDecimal::Pending,
+        active_border: None,
     };
     let mut i = 0;
     while i < pieces.len() {
@@ -1461,9 +1535,22 @@ fn break_pieces(pieces: &[Piece], frame: &Frame) -> Vec<Line> {
     {
         settle_soft_hyphens(&mut breaker.line, false);
         strip_trailing_auto_space(&mut breaker.line);
+        close_line_borders(&mut breaker.line);
         breaker.lines.push(breaker.line);
     }
     breaker.lines
+}
+
+/// Per-line state of a table cell's implicit decimal tab stop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ImplicitDecimal {
+    /// Not yet attempted on this line.
+    #[default]
+    Pending,
+    /// Placed at the start of this line; no explicit tab has followed it yet.
+    Active,
+    /// Already attempted and either skipped or superseded by an explicit tab.
+    Done,
 }
 
 struct Breaker<'a> {
@@ -1503,6 +1590,10 @@ struct Breaker<'a> {
     hyphen_lines: usize,
     /// Whether the line ends at an automatic hyphenation point.
     ends_at_point: bool,
+    /// Per-line state of a table cell's implicit decimal tab stop.
+    implicit_decimal: ImplicitDecimal,
+    /// Currently open inline character border span on this line, if any.
+    active_border: Option<(crate::text::RunBorderIndex, Length)>,
 }
 
 impl Breaker<'_> {
@@ -1521,9 +1612,11 @@ impl Breaker<'_> {
                 i + 1
             }
             Some(piece @ (Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..))) => {
-                if matches!(piece, Piece::Tab(_) | Piece::LabelTab(_))
-                    && self.stop_past_end(matches!(piece, Piece::LabelTab(_)))
-                {
+                self.close_active_border();
+                if matches!(piece, Piece::Tab(_)) {
+                    self.try_implicit_decimal(pieces, i);
+                }
+                if matches!(piece, Piece::Tab(_)) && self.stop_past_end() {
                     self.finish(LineEnd::Wrap);
                 }
                 self.place_tab(*piece, pieces.get(i + 1..).unwrap_or(&[]));
@@ -1544,6 +1637,7 @@ impl Breaker<'_> {
             }
             Some(
                 Piece::Glyph(_)
+                | Piece::BorderPad(_)
                 | Piece::Shift(_)
                 | Piece::Advance(_)
                 | Piece::Bar { .. }
@@ -1552,9 +1646,12 @@ impl Breaker<'_> {
                 | Piece::Object { .. }
                 | Piece::Rule { .. }
                 | Piece::CheckBox { .. },
-            ) => self.place_word(pieces, i),
-            // `break_lines` has taken the anchor marks out.
-            Some(Piece::Anchor(_)) | None => i + 1,
+            ) => {
+                self.try_implicit_decimal(pieces, i);
+                self.place_word(pieces, i)
+            }
+            // `break_lines` has taken the anchor and display-line marks out.
+            Some(Piece::Anchor(_) | Piece::DisplayLine(_)) | None => i + 1,
         }
     }
 
@@ -1562,6 +1659,7 @@ impl Breaker<'_> {
         let mut line = std::mem::take(&mut self.line);
         settle_soft_hyphens(&mut line, false);
         strip_trailing_auto_space(&mut line);
+        close_line_borders(&mut line);
         line.end = end;
         self.lines.push(line);
         self.x = Length::ZERO;
@@ -1581,6 +1679,8 @@ impl Breaker<'_> {
         } else {
             0
         };
+        self.implicit_decimal = ImplicitDecimal::Pending;
+        self.active_border = None;
     }
 
     fn width(&self) -> Length {
@@ -1599,6 +1699,18 @@ impl Breaker<'_> {
         }
     }
 
+    /// The positive first-line indent (`first_start - start`) on the paragraph's first line, or
+    /// zero on later lines (and on hanging indents). Under `w:wpJustification`, Word measures a
+    /// first line's natural width from the paragraph's left indent (`start`), so the first-line
+    /// indent counts in the natural width for the `WORDPERFECT_LINE_SHRINK` limit.
+    fn first_line_indent(&self) -> Length {
+        if self.on_first_line() {
+            (self.frame.first_start - self.frame.start).max(Length::ZERO)
+        } else {
+            Length::ZERO
+        }
+    }
+
     /// Whether the line that the breaker fills is the paragraph's first: the first line of all,
     /// or, where the frame starts the first line after leading page breaks
     /// ([`LineBreaking::leading_breaks`]), the line after the first of them or after all of
@@ -1612,15 +1724,56 @@ impl Breaker<'_> {
         self.lines.len() == before && self.lines.iter().all(Line::holds_only_page_break)
     }
 
+    /// Whether `absolute` is sitting right at the cell's implicit decimal stop before any
+    /// explicit tab has been placed on the line.
+    fn is_at_implicit_decimal(&self, absolute: Length) -> bool {
+        self.implicit_decimal == ImplicitDecimal::Active
+            && self
+                .frame
+                .tabs
+                .implicit_decimal_stop()
+                .is_some_and(|stop| stop.position == absolute)
+    }
+
+    /// Places the implicit zero-leader decimal tab at the start of a line inside a table cell
+    /// whose sole tab mark is a decimal stop.
+    fn try_implicit_decimal(&mut self, pieces: &[Piece], i: usize) {
+        if self.implicit_decimal != ImplicitDecimal::Pending {
+            return;
+        }
+        self.implicit_decimal = ImplicitDecimal::Done;
+        let Some(stop) = self.frame.tabs.implicit_decimal_stop() else {
+            return;
+        };
+        let absolute = self.start() + self.x;
+        let end = self.start() + self.width();
+        let after = pieces.get(i..).unwrap_or(&[]);
+        let (advance, room) = self.tab_advance(stop, absolute, end, after);
+        if advance <= Length::ZERO {
+            return;
+        }
+        self.room = room;
+        self.push(Piece::Tab(None), advance);
+        if let Some(placed) = self.line.placed.last_mut() {
+            placed.leader = None;
+            placed.tab = Some(TabKind::Decimal);
+        }
+        self.implicit_decimal = ImplicitDecimal::Active;
+    }
+
     /// Whether a tab here would move from inside the line to a stop past its end, on a line
     /// that holds something: a default stop, or a custom left stop, not the hanging indent,
     /// where the frame's [`LineBreaking::left_stops_to_line_end`] says so. Such a tab starts the next line, and so does a tab after
     /// spaces that have run past the end. A line that already runs past its end, after a custom
     /// stop there, keeps its tabs.
-    fn stop_past_end(&self, inclusive: bool) -> bool {
+    fn stop_past_end(&self) -> bool {
         let absolute = self.start() + self.x;
         let end = self.start() + self.width();
-        let (stop, default) = self.frame.tabs.next_stop_from(absolute, inclusive);
+        let at_implicit = self.is_at_implicit_decimal(absolute);
+        let (stop, default) = self
+            .frame
+            .tabs
+            .next_stop_for_tab(absolute, false, at_implicit);
         let past = if absolute <= end {
             stop.position > end
         } else {
@@ -1634,9 +1787,7 @@ impl Breaker<'_> {
     /// end that the frame's [`LineBreaking::left_stops_to_line_end`] sends to the line's end, a stop of the same kind
     /// and leader at the line's end.
     fn stop_or_line_end(&self, piece: &Piece, stop: TabStop, end: Length) -> TabStop {
-        if matches!(piece, Piece::Tab(_) | Piece::LabelTab(_))
-            && stop.position > end
-            && self.left_stop_to_line_end(stop)
+        if matches!(piece, Piece::Tab(_)) && stop.position > end && self.left_stop_to_line_end(stop)
         {
             TabStop {
                 position: end,
@@ -1656,24 +1807,31 @@ impl Breaker<'_> {
             && self.frame.breaking.left_stops_to_line_end
     }
 
-    fn place_tab(&mut self, piece: Piece, after: &[Piece]) {
-        let absolute = self.start() + self.x;
-        // A positional tab goes to its own stop, whatever the tab stops of the paragraph.
-        let stop = match piece {
-            Piece::PositionTab(_, stop) => stop,
-            Piece::LabelTab(_) => self.frame.tabs.next_stop_from(absolute, true).0,
-            _ => self.frame.tabs.next(absolute),
-        };
-        let end = self.start() + self.width();
-        let stop = self.stop_or_line_end(&piece, stop, end);
+    /// Computes the advance and updated overrun room for a tab moving from `absolute` to `stop`
+    /// on a line ending at `end`, given the pieces `after` the tab.
+    fn tab_advance(
+        &self,
+        stop: TabStop,
+        absolute: Length,
+        end: Length,
+        after: &[Piece],
+    ) -> (Length, Length) {
         let gap = stop.position - absolute;
         // The line may run on up to a stop that lies past its end, which lets the text after a
         // right, center or decimal stop line up there.
-        self.room = self.room.max(stop.position - end);
+        let mut room = self.room.max(stop.position - end);
         let at_stop = match stop.kind {
             TabKind::Right => gap - following_width(after, None),
             TabKind::Center => gap - following_width(after, None).div_toward_zero(2),
-            TabKind::Decimal => gap - following_width(after, Some('.')),
+            TabKind::Decimal => {
+                let before = following_width(after, Some('.'));
+                let offset = if self.frame.tabs.is_right_to_left() && !segment_has_rtl(after) {
+                    following_width(after, None) - before
+                } else {
+                    before
+                };
+                gap - offset
+            }
             TabKind::Left => gap,
         };
         // quirk: AlignedTabOverrun (src/quirks.rs)
@@ -1689,7 +1847,7 @@ impl Breaker<'_> {
                 let width = following_width(after, None);
                 if stop.position >= end && !self.frame.limits_past_end {
                     let advance = at_stop.max(Length::ZERO);
-                    self.room = self.room.max(absolute + advance + width - end);
+                    room = room.max(absolute + advance + width - end);
                     advance
                 } else {
                     let limit = if stop.position > end && stop.position <= self.frame.area_width {
@@ -1698,13 +1856,37 @@ impl Breaker<'_> {
                         end
                     };
                     let advance = at_stop.min(limit - absolute - width).max(Length::ZERO);
-                    self.room = self.room.max((absolute + advance + width).min(limit) - end);
+                    room = room.max((absolute + advance + width).min(limit) - end);
                     advance
                 }
             }
             _ => at_stop,
         };
-        self.push(piece, advance.max(Length::ZERO));
+        (advance.max(Length::ZERO), room)
+    }
+
+    fn place_tab(&mut self, piece: Piece, after: &[Piece]) {
+        let absolute = self.start() + self.x;
+        let at_implicit = matches!(piece, Piece::Tab(_)) && self.is_at_implicit_decimal(absolute);
+        if self.implicit_decimal == ImplicitDecimal::Active {
+            self.implicit_decimal = ImplicitDecimal::Done;
+        }
+        // A positional tab goes to its own stop, whatever the tab stops of the paragraph.
+        let stop = match piece {
+            Piece::PositionTab(_, stop) => stop,
+            Piece::LabelTab(_) => self.frame.tabs.next_stop_from(absolute, true).0,
+            _ => {
+                self.frame
+                    .tabs
+                    .next_stop_for_tab(absolute, false, at_implicit)
+                    .0
+            }
+        };
+        let end = self.start() + self.width();
+        let stop = self.stop_or_line_end(&piece, stop, end);
+        let (advance, room) = self.tab_advance(stop, absolute, end, after);
+        self.room = room;
+        self.push(piece, advance);
         if let Some(placed) = self.line.placed.last_mut() {
             placed.leader = stop.leader;
             placed.tab = Some(stop.kind);
@@ -1714,9 +1896,15 @@ impl Breaker<'_> {
     fn place_word(&mut self, pieces: &[Piece], i: usize) -> usize {
         let end = word_end(pieces, i, self.frame);
         let word = pieces.get(i..end).unwrap_or(&[]);
-        let (_, visible) = widths(word);
+        let (full, visible) = widths(word);
         let ends = self.fitted_end_spaces(word, pieces.get(end));
-        let visible = visible + ends.width;
+        let wrapping_extra_space = self.is_wrapping_extra_space(word);
+        let border_pad = border_extra(self.active_border, word);
+        let visible = if wrapping_extra_space {
+            full
+        } else {
+            visible + ends.width
+        } + border_pad;
         if self.thai != ThaiText::OnLine {
             self.thai = if word.iter().any(is_thai) {
                 ThaiText::InWord
@@ -1732,12 +1920,27 @@ impl Breaker<'_> {
         let place = WordPlace::of(ends_paragraph, self.frame.overflow_punct);
         let fit = self.fit_ending(visible, self.punctuation_over(word, place), ends);
         // Spaces that follow a word stay on its line, even one that runs past its width
-        // because its spaces shrink, so that no wrapped line starts with them.
-        let room = self
-            .shrink
-            .max(self.frame.shrink.of_natural(self.x).unwrap_or(Length::ZERO));
-        let spaces =
-            !self.line.hung && word.iter().all(is_trailing_space) && self.x <= self.width() + room;
+        // because its spaces shrink (or, from compatibility mode 15, because an inline object
+        // overflowed the line), so that no wrapped line starts with them.
+        let room = self.shrink.max(
+            self.frame
+                .shrink
+                .of_natural(self.first_line_indent() + self.x)
+                .unwrap_or(Length::ZERO),
+        );
+        let after_overflowing_object = self.frame.breaking.overflow_object_spaces
+            == OverflowObjectSpaces::Keep
+            && self
+                .line
+                .placed
+                .iter()
+                .rev()
+                .find(|p| !is_trailing_space(&p.piece))
+                .is_some_and(|p| matches!(p.piece, Piece::Object { .. }));
+        let spaces = !self.line.hung
+            && !wrapping_extra_space
+            && word.iter().all(is_trailing_space)
+            && (self.x <= self.width() + room || after_overflowing_object);
         let overflows = self.line.hung || fit.end > fit.width + fit.over;
         if overflows && !spaces && self.place_hanging_word(word, visible, ends_paragraph) {
             return end;
@@ -1749,7 +1952,7 @@ impl Breaker<'_> {
         {
             return i + self.place_to_point(word, point, fit);
         }
-        if overflows && !spaces && self.should_split_after_tab(word) {
+        if overflows && !spaces && !Self::has_fit_text(word) && self.should_split_after_tab(word) {
             return i + self.place_split(word);
         }
         if overflows
@@ -1761,6 +1964,7 @@ impl Breaker<'_> {
         }
         if self.x + visible > self.width() + self.trailing_trim_over(word)
             && self.line.placed.is_empty()
+            && !Self::has_fit_text(word)
         {
             return i + self.place_split(word);
         }
@@ -1769,6 +1973,25 @@ impl Breaker<'_> {
             self.push(*piece, advance(piece));
         }
         end
+    }
+
+    /// Whether `word` contains any glyph belonging to a `w:fitText` span, which stays atomic even
+    /// when wider than the line.
+    fn has_fit_text(word: &[Piece]) -> bool {
+        word.iter()
+            .any(|p| matches!(p, Piece::Glyph(g) if g.fit_text.is_some()))
+    }
+
+    /// Whether `word` is an extra trailing space (after a trailing space already placed on the
+    /// current line) that must be tested against the line width under [`TrailSpaces::Wrap`].
+    fn is_wrapping_extra_space(&self, word: &[Piece]) -> bool {
+        self.frame.breaking.trail_spaces == TrailSpaces::Wrap
+            && word.iter().all(is_trailing_space)
+            && self
+                .line
+                .placed
+                .last()
+                .is_some_and(|p| is_trailing_space(&p.piece))
     }
 
     /// The spaces at the end of `word` that count in its fit ([`Frame::end_space_fit`]).
@@ -1906,13 +2129,11 @@ impl Breaker<'_> {
         let (Some(Piece::Glyph(mark)), Some(rest)) = (word.get(last), word.get(..last)) else {
             return None;
         };
-        let hangs = match (self.frame.overflow_punct, mark.east_asian_language) {
+        let hangs = match mark.east_asian_language {
             _ if ends_paragraph && self.shrinks_instead_of_hanging(mark) => false,
-            (_, Some(EastAsianLanguage::NonEastAsian)) => false,
-            (OverflowPunct::Hang, Some(EastAsianLanguage::Script(script))) => {
-                Kinsoku::of(script).hangs(mark.ch)
-            }
-            _ => self.frame.kinsoku.is_some_and(|k| k.hangs(mark.ch)),
+            Some(EastAsianLanguage::NonEastAsian) => false,
+            Some(EastAsianLanguage::Script(script)) => Kinsoku::of(script).hangs(mark.ch),
+            None => self.frame.kinsoku.is_some_and(|k| k.hangs(mark.ch)),
         };
         hangs.then_some(rest)
     }
@@ -2142,7 +2363,7 @@ impl Breaker<'_> {
         } else {
             self.frame
                 .shrink
-                .of_natural(end)
+                .of_natural(self.first_line_indent() + end)
                 .unwrap_or_else(|| self.shrink_over(&last, (space, word), last_space_count, ends))
         };
         Fit {
@@ -2223,29 +2444,33 @@ impl Breaker<'_> {
         let tab = self.take_trailing_tab();
         settle_soft_hyphens(&mut self.line, tab.is_none());
         self.line.wrapped = Some(fit);
-        // A word after a tab that goes to the next line with it is left out: the line's end
-        // is no longer the word's start.
-        self.line.would_hang =
-            !self.line.hung && tab.is_none() && self.fits_before_hang(word, ends_paragraph);
+        let _ = (word, ends_paragraph);
         self.finish(LineEnd::Wrap);
         if let Some(tab) = tab {
+            if matches!(tab, Piece::Tab(_)) {
+                self.try_implicit_decimal(&[], 0);
+            }
             self.place_tab(tab, pieces.get(i..).unwrap_or(&[]));
+        } else {
+            self.try_implicit_decimal(pieces, i);
         }
         tab.is_some() && self.room == Length::ZERO
     }
 
     /// Whether the line holds only a single tab and the first piece of `word` still fits after
-    /// it, so an overflowing word splits in place after the tab instead of leaving the tab alone
-    /// on its line. When even the first piece would overflow (for instance an inline picture or a
-    /// glyph past a near-margin stop), the tab stays alone and `word` starts the next line.
+    /// it, or ends with a list label's [`Piece::LabelTab`], so an overflowing word splits in
+    /// place after the tab instead of wrapping to the next line.
     fn should_split_after_tab(&self, word: &[Piece]) -> bool {
+        if matches!(
+            self.line.placed.last().map(|p| &p.piece),
+            Some(Piece::LabelTab(_))
+        ) {
+            return true;
+        }
         let [only] = self.line.placed.as_slice() else {
             return false;
         };
-        if !matches!(
-            only.piece,
-            Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..)
-        ) {
+        if !matches!(only.piece, Piece::Tab(_) | Piece::PositionTab(..)) {
             return false;
         }
         let Some(first) = word.first() else {
@@ -2263,7 +2488,7 @@ impl Breaker<'_> {
         if self.line.placed.len() >= 2
             && matches!(
                 self.line.placed.last().map(|p| &p.piece),
-                Some(Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..))
+                Some(Piece::Tab(_) | Piece::PositionTab(..))
             )
         {
             let tab = self.line.placed.pop()?;
@@ -2286,7 +2511,10 @@ impl Breaker<'_> {
                 Piece::Glyph(g) => g.trailing_auto_space,
                 _ => Length::ZERO,
             };
-            if placed > 0 && self.x + self.counted + a - end_gap + counted(piece) > self.width() {
+            let pad = border_extra(self.active_border, std::slice::from_ref(piece));
+            if placed > 0
+                && self.x + self.counted + a + pad - end_gap + counted(piece) > self.width()
+            {
                 break;
             }
             self.push(*piece, a);
@@ -2298,7 +2526,58 @@ impl Breaker<'_> {
         placed
     }
 
+    /// Closes any currently open inline character border span on this line by emitting its
+    /// trailing [`Piece::BorderPad`].
+    fn close_active_border(&mut self) {
+        if let Some((_, pad)) = self.active_border.take()
+            && pad > Length::ZERO
+        {
+            self.push_border_pad(pad);
+        }
+    }
+
+    /// Appends a [`Piece::BorderPad`] of `pad` to the current line without altering stretch state.
+    fn push_border_pad(&mut self, pad: Length) {
+        self.line.placed.push(Placed {
+            piece: Piece::BorderPad(pad),
+            x: self.x,
+            advance: pad,
+            leader: None,
+            tab: None,
+        });
+        self.x += pad;
+    }
+
+    /// Emits border-edge padding when transitioning between inline character borders before `piece`.
+    fn transition_border(&mut self, piece: Piece) {
+        let next = match piece {
+            Piece::Glyph(g) => g.run_border,
+            Piece::Tab(_)
+            | Piece::LabelTab(_)
+            | Piece::PositionTab(..)
+            | Piece::Object { .. }
+            | Piece::CheckBox { .. }
+            | Piece::Rule { .. } => None,
+            _ => return,
+        };
+        if self.active_border == next {
+            return;
+        }
+        if let Some((_, old_pad)) = self.active_border
+            && old_pad > Length::ZERO
+        {
+            self.push_border_pad(old_pad);
+        }
+        if let Some((_, new_pad)) = next
+            && new_pad > Length::ZERO
+        {
+            self.push_border_pad(new_pad);
+        }
+        self.active_border = next;
+    }
+
     fn push(&mut self, piece: Piece, advance: Length) {
+        self.transition_border(piece);
         self.line.placed.push(Placed {
             piece,
             x: self.x,
@@ -2402,7 +2681,8 @@ fn word_end_with(pieces: &[Piece], i: usize, frame: &Frame, break_auto_hyphen: b
             // The parts of a stacked fraction stay on one line, and a note's own mark with the
             // text after it.
             Some(
-                Piece::Shift(_)
+                Piece::BorderPad(_)
+                | Piece::Shift(_)
                 | Piece::Bar { .. }
                 | Piece::Vinculum { .. }
                 | Piece::Diagonal { .. }
@@ -2436,7 +2716,23 @@ fn word_end_with(pieces: &[Piece], i: usize, frame: &Frame, break_auto_hyphen: b
             _ => break,
         }
     }
-    spaces_end(pieces, j).max(i + 1)
+    trailing_spaces_end(pieces, i, j, frame.breaking.trail_spaces)
+}
+
+/// The end of trailing spaces starting at `j` after a word starting at `i`. Under
+/// [`TrailSpaces::Wrap`], attaches at most one trailing space so subsequent spaces are tested
+/// individually against the line width.
+fn trailing_spaces_end(pieces: &[Piece], i: usize, j: usize, mode: TrailSpaces) -> usize {
+    match mode {
+        TrailSpaces::Hang => spaces_end(pieces, j).max(i + 1),
+        TrailSpaces::Wrap => {
+            if pieces.get(j).is_some_and(is_trailing_space) {
+                j + 1
+            } else {
+                j.max(i + 1)
+            }
+        }
+    }
 }
 
 /// Whether `pieces` belongs to an empty list paragraph (contains a [`Piece::LabelTab`] with no
@@ -2541,6 +2837,12 @@ fn ends_word_after(
     kinsoku: Option<Kinsoku>,
     dash_break: DashBreak,
 ) -> bool {
+    if let Some(Piece::Glyph(next_glyph)) = next
+        && before.fit_text.is_some()
+        && before.fit_text == next_glyph.fit_text
+    {
+        return false;
+    }
     if before.ch == SOFT_HYPHEN {
         return true;
     }
@@ -2624,6 +2926,101 @@ fn strip_trailing_auto_space(line: &mut Line) {
     }
 }
 
+/// Extra horizontal width that inline character borders add when placing `word`'s visible pieces
+/// after a line whose open border is `active`, including the closing right pad if `word`'s last
+/// visible piece leaves a border open.
+fn border_extra(active: Option<(crate::text::RunBorderIndex, Length)>, word: &[Piece]) -> Length {
+    if active.is_none()
+        && !word
+            .iter()
+            .any(|p| matches!(p, Piece::Glyph(g) if g.run_border.is_some()))
+    {
+        return Length::ZERO;
+    }
+    let visible_len = word
+        .iter()
+        .rposition(|p| !is_trailing_space(p))
+        .map_or(0, |last| last + 1);
+    let mut cur = active;
+    let mut extra = Length::ZERO;
+    for piece in word.get(..visible_len).unwrap_or(&[]) {
+        let next = match piece {
+            Piece::Glyph(g) => g.run_border,
+            Piece::Object { .. } | Piece::CheckBox { .. } | Piece::Rule { .. } => None,
+            _ => continue,
+        };
+        if next != cur {
+            if let Some((_, old_pad)) = cur {
+                extra += old_pad;
+            }
+            if let Some((_, new_pad)) = next {
+                extra += new_pad;
+            }
+            cur = next;
+        }
+    }
+    if let Some((_, close_pad)) = cur {
+        extra += close_pad;
+    }
+    extra
+}
+
+/// Finalizes inline character border padding at the end of a completed line: strips any orphan
+/// border pad preceding only wrap-end trailing spaces, and emits the closing right pad immediately
+/// after the last written bordered glyph (shifting any trailing spaces after it).
+fn close_line_borders(line: &mut Line) {
+    let has_border = line.placed.iter().any(|p| {
+        matches!(p.piece, Piece::BorderPad(_))
+            || matches!(p.piece, Piece::Glyph(g) if g.run_border.is_some())
+    });
+    if !has_border {
+        return;
+    }
+    let Some(last_written) = line
+        .placed
+        .iter()
+        .rposition(|p| !is_trailing_space(&p.piece) && !matches!(p.piece, Piece::BorderPad(_)))
+    else {
+        line.placed
+            .retain(|p| !matches!(p.piece, Piece::BorderPad(_)));
+        return;
+    };
+    let after = last_written + 1;
+    let trailing_border = match line.placed.get(last_written).map(|p| &p.piece) {
+        Some(Piece::Glyph(g)) => g.run_border.filter(|(_, pad)| *pad > Length::ZERO),
+        _ => None,
+    };
+    let mut removed_width = Length::ZERO;
+    let mut idx = after;
+    while let Some(placed) = line.placed.get_mut(idx) {
+        if let Piece::BorderPad(w) = placed.piece {
+            removed_width += w;
+            line.placed.remove(idx);
+        } else {
+            placed.x -= removed_width;
+            idx += 1;
+        }
+    }
+    if let Some((_, pad)) = trailing_border
+        && let Some(last) = line.placed.get(last_written)
+    {
+        let pad_x = last.x + last.advance;
+        line.placed.insert(
+            after,
+            Placed {
+                piece: Piece::BorderPad(pad),
+                x: pad_x,
+                advance: pad,
+                leader: None,
+                tab: None,
+            },
+        );
+        for placed in line.placed.get_mut(after + 1..).unwrap_or(&mut []) {
+            placed.x += pad;
+        }
+    }
+}
+
 /// Shows a soft hyphen at the end of a line as a hyphen-minus with its width, and an automatic
 /// hyphenation point there as [`LINE_END_HYPHEN`], and records which the line shows; and drops
 /// those inside the line, which show nothing.
@@ -2647,17 +3044,53 @@ fn settle_soft_hyphens(line: &mut Line, wrapped: bool) {
         .retain(|p| !matches!(p.piece, Piece::Glyph(g) if is_hyphen_point(g.ch)));
 }
 
+/// Whether the segment after a tab, up to the next tab or break, contains any right-to-left
+/// glyph.
+fn segment_has_rtl(after: &[Piece]) -> bool {
+    for piece in after {
+        match piece {
+            Piece::Glyph(glyph) if right_to_left(glyph.ch) => return true,
+            Piece::Tab(_)
+            | Piece::LabelTab(_)
+            | Piece::PositionTab(..)
+            | Piece::LineBreak(_)
+            | Piece::PageBreak
+            | Piece::ColumnBreak
+            | Piece::Strut(_)
+            | Piece::Clear => break,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Advances decimal-tab prefix scanning across `ch`, returning `true` when the decimal stop
+/// aligns directly before `ch`: at `.`, or at the first character after an ASCII digit that is
+/// neither an ASCII digit nor a thousands-grouping comma `,`.
+pub(crate) fn decimal_stops_before(ch: char, seen_digit: &mut bool) -> bool {
+    if ch == '.' {
+        return true;
+    }
+    if ch.is_ascii_digit() {
+        *seen_digit = true;
+        return false;
+    }
+    *seen_digit && ch != ','
+}
+
 /// The width of the text and inline objects after a tab, up to the next tab or break and without
 /// trailing spaces, with what the fit test counts beside the advances ([`counted`]). With a
-/// decimal character, the width stops before its first occurrence.
+/// decimal character, the width stops at the first decimal point or first non-digit, non-comma
+/// character following a digit ([`decimal_stops_before`]).
 pub(crate) fn following_width(after: &[Piece], decimal: Option<char>) -> Length {
     let mut total = Length::ZERO;
     let mut visible = Length::ZERO;
+    let mut seen_digit = false;
     for piece in after {
         match piece {
             Piece::Glyph(glyph) => {
-                if Some(glyph.ch) == decimal {
-                    return total;
+                if decimal.is_some() && decimal_stops_before(glyph.ch, &mut seen_digit) {
+                    return visible;
                 }
                 total += glyph.advance + glyph.counted;
                 if !is_trailing_space(piece) {
@@ -2670,7 +3103,7 @@ pub(crate) fn following_width(after: &[Piece], decimal: Option<char>) -> Length 
                 total += *width;
                 visible = total;
             }
-            Piece::Shift(delta) | Piece::Advance(delta) => {
+            Piece::Shift(delta) | Piece::Advance(delta) | Piece::BorderPad(delta) => {
                 total += *delta;
                 if *delta != Length::ZERO {
                     visible = total;
@@ -2685,7 +3118,8 @@ pub(crate) fn following_width(after: &[Piece], decimal: Option<char>) -> Length 
             | Piece::EndnoteMarkEnd(_)
             | Piece::DropDownEnd(_)
             | Piece::Comment(_)
-            | Piece::Anchor(_) => {}
+            | Piece::Anchor(_)
+            | Piece::DisplayLine(_) => {}
             Piece::Tab(_)
             | Piece::LabelTab(_)
             | Piece::PositionTab(..)
@@ -2696,7 +3130,7 @@ pub(crate) fn following_width(after: &[Piece], decimal: Option<char>) -> Length 
             | Piece::Clear => break,
         }
     }
-    if decimal.is_some() { total } else { visible }
+    visible
 }
 
 /// What the fit test counts beside the advance of `piece`: a glyph's [`Glyph::counted`], and
@@ -2712,7 +3146,7 @@ pub(crate) const fn advance(piece: &Piece) -> Length {
     match piece {
         Piece::Glyph(g) if is_hyphen_point(g.ch) => Length::ZERO,
         Piece::Glyph(g) => g.advance,
-        Piece::Shift(length) | Piece::Advance(length) => *length,
+        Piece::Shift(length) | Piece::Advance(length) | Piece::BorderPad(length) => *length,
         Piece::Object { width, .. } | Piece::Rule { width, .. } | Piece::CheckBox { width, .. } => {
             *width
         }
@@ -2732,6 +3166,7 @@ pub(crate) const fn advance(piece: &Piece) -> Length {
         | Piece::DropDownEnd(_)
         | Piece::Comment(_)
         | Piece::Anchor(_)
+        | Piece::DisplayLine(_)
         | Piece::Strut(_)
         | Piece::Clear => Length::ZERO,
     }
@@ -3210,7 +3645,7 @@ mod tests {
             limits_past_end: true,
             punctuation: None,
             hyphenation: None,
-            overflow_punct: super::OverflowPunct::Warn,
+            overflow_punct: super::OverflowPunct::Off,
         }
     }
 
@@ -3399,44 +3834,48 @@ mod tests {
     }
 
     #[test]
-    fn marks_a_line_before_a_word_that_fits_without_its_hanging_mark() {
+    fn hangs_or_wraps_a_word_that_fits_without_its_hanging_mark() {
         use crate::kinsoku::Kinsoku;
         use crate::props::EastAsianScript;
         let simplified = Kinsoku::of(EastAsianScript::Simplified);
-        let with = |kinsoku: Kinsoku| Frame {
+        let with = |kinsoku: Kinsoku, overflow_punct: super::OverflowPunct| Frame {
             kinsoku: Some(kinsoku),
+            overflow_punct,
             ..frame(40)
         };
-        let hangs = |text: &str, kinsoku: Kinsoku| {
-            let lines = break_lines(&glyphs(text), &with(kinsoku));
+        let run = |text: &str, kinsoku: Kinsoku, overflow_punct: super::OverflowPunct| {
+            let lines = break_lines(&glyphs(text), &with(kinsoku, overflow_punct));
             (
                 texts(&lines),
-                lines.iter().map(|l| l.would_hang).collect::<Vec<_>>(),
+                lines.iter().map(|l| l.hung).collect::<Vec<_>>(),
             )
         };
-        // Four glyphs of 10 units fill the line, and "，" may not start the next: "四" goes
-        // with it, where Word keeps "四" and hangs the mark. A Latin word in parentheses keeps
-        // its closing parenthesis, which Word hangs too.
         let lines = |a: &[&str]| a.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        // With hanging off, four glyphs of 10 units fill the line and "，" pulls "四" to the next
+        // line; with hanging on, "四，" stays on the first line with `hung = true`.
         assert_eq!(
-            hangs("一二三四，五", simplified),
-            (lines(&["一二三", "四，五"]), vec![true, false])
+            run("一二三四，五", simplified, super::OverflowPunct::Off),
+            (lines(&["一二三", "四，五"]), vec![false, false])
         );
         assert_eq!(
-            hangs("一(ab)", simplified),
-            (lines(&["一", "(ab)"]), vec![true, false])
+            run("一二三四，五", simplified, super::OverflowPunct::Hang),
+            (lines(&["一二三四，", "五"]), vec![true, false])
         );
-        // No hang: with `w:overflowPunct` off; before a mark that cannot start a line but is
-        // not of the list, "…"; where the character before the mark does not fit either; and
-        // with kinsoku off, where the mark starts the next line.
-        let no = |text: &str, kinsoku: Kinsoku| {
-            let (_, hung) = hangs(text, kinsoku);
+        assert_eq!(
+            run("一(ab)", simplified, super::OverflowPunct::Hang),
+            (lines(&["一(ab)"]), vec![true])
+        );
+        // No hang: with `without_hanging()`, before a non-hanging mark "…", where the character
+        // before the mark does not fit, and with kinsoku off.
+        for (text, kinsoku) in [
+            ("一二三四，五", simplified.without_hanging()),
+            ("一二三四…五", simplified),
+            ("一二三四五，", simplified),
+            ("一二三四，五", Kinsoku::FREE),
+        ] {
+            let (_, hung) = run(text, kinsoku, super::OverflowPunct::Hang);
             assert!(hung.iter().all(|hang| !hang), "{text}");
-        };
-        no("一二三四，五", simplified.without_hanging());
-        no("一二三四…五", simplified);
-        no("一二三四五，", simplified);
-        no("一二三四，五", Kinsoku::FREE);
+        }
     }
 
     #[test]
@@ -5429,7 +5868,6 @@ mod tests {
             let lines = break_lines(&glyphs(text), &f);
             assert_eq!(texts(&lines), want_texts, "{text}");
             assert_eq!(lines.first().is_some_and(|l| l.hung), want_hung, "{text}");
-            assert!(lines.iter().all(|l| !l.would_hang), "{text}");
         }
     }
 
@@ -5745,6 +6183,250 @@ mod tests {
         assert_eq!(
             texts(&break_lines(&glyphs("aaab-)cc"), &frame(60))),
             ["aaab-", ")cc"]
+        );
+    }
+
+    #[test]
+    fn decimal_following_width_stops_at_dot_or_first_non_digit_non_comma_after_digits() {
+        // Each test glyph has advance 10 units.
+        let cases = [
+            ("12.34", 20),
+            ("12  ", 20),
+            ("12  .34", 20),
+            ("5 or less", 10),
+            ("1 234.5", 10),
+            ("1 000", 10),
+            ("(12) 34", 30),
+            ("12,34", 50),
+            ("12-34", 20),
+            ("12\u{00A0}345.6", 20),
+            ("12a 34.5", 20),
+            ("12a", 20),
+            ("12%", 20),
+            ("alpha beta", 100),
+            ("alpha beta.gamma", 100),
+            ("alpha 12.34", 80),
+            ("$ 12.34", 40),
+            ("$ 12", 40),
+            ("  1 234.5", 30),
+            (".56", 0),
+        ];
+        for (text, want) in cases {
+            assert_eq!(
+                following_width(&glyphs(text), Some('.')).units(),
+                want,
+                "{text:?}"
+            );
+        }
+    }
+
+    fn implicit_decimal_frame(stop_pos: i64, width: i64, default_tab: i64, rtl: bool) -> Frame {
+        let stop = TabStop {
+            position: Length::from_units(stop_pos),
+            kind: TabKind::Decimal,
+            leader: Some('.'),
+        };
+        let mut tabs =
+            Tabs::new([stop], Length::from_units(default_tab), None).with_implicit_decimal();
+        if rtl {
+            tabs = tabs.with_right_to_left();
+        }
+        Frame {
+            tabs,
+            breaking: LineBreaking {
+                ends_aligned_text: true,
+                ..LineBreaking::default()
+            },
+            ..frame(width)
+        }
+    }
+
+    #[test]
+    fn implicit_decimal_tab_aligns_plain_wrapped_broken_and_rtl_lines() {
+        let f = implicit_decimal_frame(100, 200, 70, false);
+        let lines = break_lines(&glyphs("12.34"), &f);
+        assert_eq!(
+            (
+                lines.len(),
+                lines[0].placed[0].advance.units(),
+                lines[0].placed[0].leader,
+                lines[0].placed[0].tab
+            ),
+            (1, 80, None, Some(TabKind::Decimal))
+        );
+        // Wrapped line 2 also gets the implicit decimal tab, while overflowing line 1 gets none.
+        let wrapped = break_lines(
+            &glyphs("alpha beta gamma 12.34"),
+            &implicit_decimal_frame(100, 180, 70, false),
+        );
+        assert_eq!(wrapped.len(), 2);
+        assert!(!matches!(wrapped[0].placed[0].piece, Piece::Tab(_)));
+        assert_eq!(wrapped[1].placed[0].advance.units(), 80);
+        // Manual line break resets implicit decimal alignment for the second line.
+        let mut br = glyphs("12.34");
+        br.push(Piece::LineBreak(None));
+        br.extend(glyphs("5.6"));
+        let br_lines = break_lines(&br, &f);
+        assert_eq!(
+            (
+                br_lines[0].placed[0].advance.units(),
+                br_lines[1].placed[0].advance.units()
+            ),
+            (80, 90)
+        );
+        // RTL cell with LTR number subtracts the suffix ".34" (30 units) from 100 -> advance 70.
+        let rtl_lines = break_lines(
+            &glyphs("12.34"),
+            &implicit_decimal_frame(100, 200, 70, true),
+        );
+        assert_eq!(rtl_lines[0].placed[0].advance.units(), 70);
+    }
+
+    #[test]
+    fn implicit_decimal_tab_handles_explicit_tab_at_and_off_default_multiples() {
+        let mut at_mult = glyphs("A");
+        at_mult.push(Piece::Tab(None));
+        at_mult.extend(glyphs("12.34"));
+        let first_digit_x = |stop_pos| {
+            break_lines(&at_mult, &implicit_decimal_frame(stop_pos, 300, 70, false))[0]
+                .placed
+                .iter()
+                .find(|p| matches!(p.piece, Piece::Glyph(g) if g.ch == '1'))
+                .unwrap()
+                .x
+                .units()
+        };
+        assert_eq!((first_digit_x(140), first_digit_x(100)), (140, 140));
+    }
+
+    #[test]
+    fn wrap_trail_spaces_keeps_first_and_wraps_extra_spaces() {
+        let wrap_frame = Frame {
+            breaking: LineBreaking {
+                trail_spaces: super::TrailSpaces::Wrap,
+                ..LineBreaking::default()
+            },
+            ..frame(55)
+        };
+        // 5-char word (50) + 1st space (60 > 55) stays on line 1; 2nd & 3rd spaces wrap onto line 2.
+        let lines = break_lines(&glyphs("aaaaa   b"), &wrap_frame);
+        let hang = break_lines(&glyphs("aaaaa   b"), &frame(55));
+        let eol = break_lines(&glyphs("aaaaa  "), &wrap_frame);
+        assert_eq!(
+            (
+                lines.len(),
+                lines[0].placed.len(),
+                lines[1].placed[0].x.units(),
+                lines[1].placed[2].x.units(),
+                hang.len(),
+                matches!(hang[1].placed[0].piece, Piece::Glyph(g) if g.ch == 'b'),
+                eol.len(),
+                eol[1].placed.len(),
+            ),
+            (2, 6, 0, 20, 2, true, 2, 1)
+        );
+    }
+
+    #[test]
+    fn wp_justification_counts_first_line_indent_only() {
+        let wp = Shrink {
+            natural: (3, 80),
+            ..Shrink::default()
+        };
+        let twips = |n: i64| Length::from_units(n * Length::UNITS_PER_TWIP);
+        let pieces: Vec<Piece> = format!("{} {}", "a".repeat(45), "b".repeat(6))
+            .chars()
+            .map(|ch| {
+                let mut g = Glyph::plain(FaceIndex::nth(0), ch);
+                g.advance = twips(144);
+                Piece::Glyph(g)
+            })
+            .collect();
+        // 50-char width (7200 twips), 52-char text (7488 twips): without first-line indent,
+        // 7488 * 77/80 = 7207 > 7200 (wraps); with firstLine = 2160 twips, (2160 + 7488) * 3/80
+        // = 362 twips so 7200 + 362 >= 7488 (fits on one line).
+        let first_indented = Frame {
+            first_start: twips(2160),
+            first_width: twips(7200),
+            start: Length::ZERO,
+            width: twips(9360),
+            shrink: wp,
+            ..frame(9360 * Length::UNITS_PER_TWIP)
+        };
+        let left_indented = Frame {
+            first_start: twips(2160),
+            first_width: twips(7200),
+            start: twips(2160),
+            width: twips(7200),
+            shrink: wp,
+            ..frame(7200 * Length::UNITS_PER_TWIP)
+        };
+        assert_eq!(break_lines(&pieces, &first_indented).len(), 1);
+        assert_eq!(break_lines(&pieces, &left_indented).len(), 2);
+    }
+
+    #[test]
+    fn label_tab_keeps_first_word_on_first_line_and_honors_stops_past_end() {
+        let twips = |n: i64| Length::from_units(n * Length::UNITS_PER_TWIP);
+        let glyph = |ch: char, adv: i64, label: bool| {
+            let mut g = Glyph::plain(FaceIndex::nth(0), ch);
+            g.advance = twips(adv);
+            g.label = label;
+            Piece::Glyph(g)
+        };
+        let label_item = |text: &str| {
+            let mut pieces = vec![
+                glyph('1', 120, true),
+                glyph('.', 80, true),
+                Piece::LabelTab(None),
+            ];
+            pieces.extend(text.chars().map(|ch| glyph(ch, 120, false)));
+            pieces
+        };
+        let lines_of = |text: &str, f: &Frame| -> (Vec<String>, Length) {
+            let lines = break_lines(&label_item(text), f);
+            let texts = lines
+                .iter()
+                .map(|line| {
+                    line.placed
+                        .iter()
+                        .filter_map(|p| match p.piece {
+                            Piece::Glyph(g) => Some(g.ch),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            (texts, lines[0].placed[3].x)
+        };
+
+        let narrow = Frame {
+            tabs: Tabs::new([], twips(720), None),
+            ..frame(782 * Length::UNITS_PER_TWIP)
+        };
+        let mut custom = narrow.clone();
+        custom.tabs = Tabs::new(
+            [TabStop {
+                position: twips(1000),
+                kind: TabKind::Left,
+                leader: None,
+            }],
+            twips(720),
+            None,
+        );
+        custom.breaking.left_stops_to_line_end = true;
+
+        assert_eq!(
+            (
+                lines_of("a", &narrow),
+                lines_of("foo bar", &narrow),
+                lines_of("a", &custom),
+            ),
+            (
+                (vec!["1.a".into()], twips(720)),
+                (vec!["1.f".into(), "oo bar".into()], twips(720)),
+                (vec!["1.a".into()], twips(1000)),
+            )
         );
     }
 }

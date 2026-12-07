@@ -2,7 +2,7 @@
 //! of fractions and radicals, a check box, and a tab's fill, underline and line through.
 
 use f_office_paint::{FillRule, Item, PathCommand, PathItem, Point, Rect, Rgb};
-use f_office_units::Length;
+use f_office_units::{Length, div_round_i128, saturated};
 
 use crate::body::{HorizontalRule, InlineDrawing};
 use crate::layout::floating::Size;
@@ -230,34 +230,375 @@ impl Layout<'_> {
         }
     }
 
-    /// Draws the fill, the underline and the line through of a tab's own run across the tab's
-    /// width, also at the end of a line.
+    /// Records the fill and underline and draws the line through of a tab's own run across the
+    /// tab's width, also at the end of a line.
     pub(super) fn tab_marks(
         &mut self,
         index: FaceIndex,
         (x, width): (Length, Length),
-        baseline: Length,
+        (baseline, band): (Length, Option<(Length, Length)>),
+        marks: &mut LineMarks,
     ) {
         let Some(face) = self.shaper.faces().get(index).copied() else {
+            marks.break_all();
             return;
         };
         if width <= Length::ZERO {
             return;
         }
-        if let Some(color) = face.background {
-            self.items.push(Item::Rect(Rect {
-                x,
-                y: baseline - face.ascent(),
-                width,
-                height: face.ascent() + face.descent(),
-                color,
-            }));
+        let span = (x, x + width);
+        let fill_band = band.unwrap_or((baseline - face.ascent(), baseline + face.descent()));
+        marks.push_background(face.background, span, fill_band);
+        // A tab has no word under it, so an underline of words leaves it out and breaks spans.
+        if matches!(face.lines.under, Underline::None | Underline::Words) {
+            marks.break_underline();
+        } else {
+            let single = self.single_underline(index, &face);
+            marks.push_underline(UnderlineSeg {
+                kind: face.lines.under,
+                color: face.underline_color(),
+                span,
+                baseline,
+                single,
+                rise: self.device.shift_dots(face.rise),
+            });
         }
-        // A tab has no word under it, so an underline of words leaves it out.
-        let single = self.single_underline(index, &face);
-        let rects = run_lines(&self.device, &face, single, ((x, x + width), &[]), baseline);
-        self.items.extend(rects.into_iter().map(Item::Rect));
+        let strikes = strike_lines(&self.device, &face, span, baseline);
+        self.items.extend(strikes.into_iter().map(Item::Rect));
     }
+}
+
+/// One segment of an underline span collected in visual order across a line's runs, tabs, and
+/// inline objects.
+#[derive(Clone, Copy)]
+pub(super) struct UnderlineSeg {
+    pub(super) kind: Underline,
+    pub(super) color: Rgb,
+    pub(super) span: (Length, Length),
+    pub(super) baseline: Length,
+    pub(super) single: (Length, Length),
+    /// Device-snapped upward baseline shift (`device.shift_dots(face.rise)`): positive for
+    /// superscript/raised text, negative for subscript/lowered text, zero on the line baseline.
+    pub(super) rise: Length,
+}
+
+#[derive(Clone, Copy)]
+enum UnderlineItem {
+    Seg(UnderlineSeg),
+    Break,
+}
+
+#[derive(Clone, Copy)]
+struct BgSpan {
+    span: (Length, Length),
+    band: (Length, Length),
+    color: Rgb,
+}
+
+#[derive(Clone, Copy)]
+enum BackgroundItem {
+    Span(BgSpan),
+    Break,
+}
+
+/// One segment of a contiguous inline character border span on a visual line.
+#[derive(Clone, Copy)]
+pub(super) struct RunBorderSeg {
+    pub(super) id: crate::text::RunBorderIndex,
+    pub(super) border: crate::props::Border,
+    pub(super) span: (Length, Length),
+    pub(super) top: Length,
+    pub(super) bottom: Length,
+    pub(super) clamp: Option<(Length, Length)>,
+}
+
+#[derive(Clone, Copy)]
+enum RunBorderItem {
+    Seg(RunBorderSeg),
+    Break,
+}
+
+/// A merged closed outer box `(left, top, right, bottom)` for an inline character border span.
+#[derive(Clone, Copy)]
+pub(super) struct RunBorderBox {
+    pub(super) border: crate::props::Border,
+    pub(super) bounds: (Length, Length, Length, Length),
+}
+
+/// Deferred line-level run backgrounds, underlines, and inline character borders collected while
+/// emitting a line.
+///
+/// Run highlights (`w:highlight`) and run shading (`w:rPr/w:shd`) paint across the line's unified
+/// vertical band before all glyphs and inline objects on the line; contiguous same-color runs
+/// merge into a single rectangle. Underlines unify across contiguous non-lowered (`rise >= 0`)
+/// runs, tabs, and inline objects of the same underline style and baseline (and across contiguous
+/// lowered segments sharing the same negative `rise`): within each group, only segments at the
+/// group's lowest rise contribute to the width-weighted average `(above, thickness)`, placed at
+/// `baseline - min_rise`, splitting rectangles only where the underline color changes. Contiguous
+/// runs sharing the same resolved character border (`w:rPr/w:bdr`) merge into a single closed box
+/// painted over backgrounds and text.
+#[derive(Default)]
+pub(super) struct LineMarks {
+    bg_fills: Option<crate::layout::page_items::FillsEntry>,
+    backgrounds: Vec<BackgroundItem>,
+    underlines: Vec<UnderlineItem>,
+    run_borders: Vec<RunBorderItem>,
+}
+
+impl LineMarks {
+    pub(super) fn open(items: &mut crate::layout::page_items::PageItems, has_bg: bool) -> Self {
+        Self {
+            bg_fills: has_bg.then(|| items.open_fills()),
+            backgrounds: Vec::new(),
+            underlines: Vec::new(),
+            run_borders: Vec::new(),
+        }
+    }
+
+    pub(super) fn flush(
+        &mut self,
+        device: &Device,
+        items: &mut crate::layout::page_items::PageItems,
+    ) -> Vec<RunBorderBox> {
+        if let Some(entry) = self.bg_fills.take() {
+            let bgs = self.take_backgrounds(device);
+            items.put_fills(entry, bgs);
+        }
+        items.extend(self.take_underlines(device));
+        self.take_run_borders(device)
+    }
+    pub(super) fn push_background(
+        &mut self,
+        color: Option<Rgb>,
+        span: (Length, Length),
+        band: (Length, Length),
+    ) {
+        if let Some(color) = color
+            && span.1 > span.0
+            && band.1 > band.0
+        {
+            self.backgrounds
+                .push(BackgroundItem::Span(BgSpan { span, band, color }));
+        } else {
+            self.backgrounds.push(BackgroundItem::Break);
+        }
+    }
+
+    pub(super) fn push_underline(&mut self, seg: UnderlineSeg) {
+        if seg.span.1 > seg.span.0 {
+            self.underlines.push(UnderlineItem::Seg(seg));
+        }
+    }
+
+    pub(super) fn break_underline(&mut self) {
+        self.underlines.push(UnderlineItem::Break);
+    }
+
+    pub(super) fn push_run_border(&mut self, seg: RunBorderSeg) {
+        if seg.span.1 > seg.span.0 && !seg.border.is_none() {
+            self.run_borders.push(RunBorderItem::Seg(seg));
+        } else {
+            self.run_borders.push(RunBorderItem::Break);
+        }
+    }
+
+    pub(super) fn break_run_border(&mut self) {
+        self.run_borders.push(RunBorderItem::Break);
+    }
+
+    pub(super) fn break_all(&mut self) {
+        self.backgrounds.push(BackgroundItem::Break);
+        self.underlines.push(UnderlineItem::Break);
+        self.run_borders.push(RunBorderItem::Break);
+    }
+
+    /// Emits merged run-background rectangles snapped horizontally to the device grid.
+    pub(super) fn take_backgrounds(&mut self, device: &Device) -> Vec<Item> {
+        let mut rects = Vec::new();
+        let mut current: Option<BgSpan> = None;
+        for item in self.backgrounds.drain(..) {
+            match item {
+                BackgroundItem::Span(next) => match &mut current {
+                    Some(cur) if cur.band == next.band && cur.color == next.color => {
+                        cur.span.0 = cur.span.0.min(next.span.0);
+                        cur.span.1 = cur.span.1.max(next.span.1);
+                    }
+                    _ => {
+                        push_bg_rect(&mut rects, device, current.take());
+                        current = Some(next);
+                    }
+                },
+                BackgroundItem::Break => push_bg_rect(&mut rects, device, current.take()),
+            }
+        }
+        push_bg_rect(&mut rects, device, current);
+        rects
+    }
+
+    /// Emits unified underline rectangles for every contiguous same-style, same-baseline span.
+    pub(super) fn take_underlines(&mut self, device: &Device) -> Vec<Item> {
+        let mut rects = Vec::new();
+        let mut group: Vec<UnderlineSeg> = Vec::new();
+        for item in self.underlines.drain(..) {
+            match item {
+                UnderlineItem::Seg(seg) => {
+                    let joins = group.last().is_some_and(|prev| {
+                        prev.kind == seg.kind
+                            && prev.baseline == seg.baseline
+                            && ((prev.rise >= Length::ZERO && seg.rise >= Length::ZERO)
+                                || prev.rise == seg.rise)
+                    });
+                    if !joins && !group.is_empty() {
+                        flush_underline_group(device, &group, &mut rects);
+                        group.clear();
+                    }
+                    group.push(seg);
+                }
+                UnderlineItem::Break => {
+                    flush_underline_group(device, &group, &mut rects);
+                    group.clear();
+                }
+            }
+        }
+        flush_underline_group(device, &group, &mut rects);
+        rects.into_iter().map(Item::Rect).collect()
+    }
+
+    /// Merges contiguous same-border segments into closed outer boxes.
+    fn take_run_borders(&mut self, device: &Device) -> Vec<RunBorderBox> {
+        let mut boxes = Vec::new();
+        let mut current: Option<RunBorderSeg> = None;
+        for item in self.run_borders.drain(..) {
+            match item {
+                RunBorderItem::Seg(next) => match &mut current {
+                    Some(cur) if cur.id == next.id => {
+                        cur.span.0 = cur.span.0.min(next.span.0);
+                        cur.span.1 = cur.span.1.max(next.span.1);
+                        cur.top = cur.top.min(next.top);
+                        cur.bottom = cur.bottom.max(next.bottom);
+                    }
+                    _ => {
+                        push_run_border_box(&mut boxes, device, current.take());
+                        current = Some(next);
+                    }
+                },
+                RunBorderItem::Break => push_run_border_box(&mut boxes, device, current.take()),
+            }
+        }
+        push_run_border_box(&mut boxes, device, current);
+        boxes
+    }
+}
+
+fn push_run_border_box(
+    out: &mut Vec<RunBorderBox>,
+    device: &Device,
+    pending: Option<RunBorderSeg>,
+) {
+    let Some(seg) = pending else {
+        return;
+    };
+    let pad = crate::layout::paragraph::box_corners::run_border_pad(device, seg.border);
+    let left = device.snap(seg.span.0) - pad;
+    let right = device.snap(seg.span.1) + pad;
+    let mut top = device.snap(seg.top) - pad;
+    let mut bottom = device.snap(seg.bottom) + pad;
+    if let Some((line_top, line_bottom)) = seg.clamp {
+        top = top.max(line_top);
+        bottom = bottom.min(line_bottom);
+    }
+    if right > left && bottom > top {
+        out.push(RunBorderBox {
+            border: seg.border,
+            bounds: (left, top, right, bottom),
+        });
+    }
+}
+
+fn push_bg_rect(out: &mut Vec<Item>, device: &Device, pending: Option<BgSpan>) {
+    let Some(BgSpan {
+        span: (start, end),
+        band: (top, bottom),
+        color,
+    }) = pending
+    else {
+        return;
+    };
+    let (left, right) = (device.snap(start), device.snap(end));
+    if right > left && bottom > top {
+        out.push(Item::Rect(Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+            color,
+        }));
+    }
+}
+
+/// Computes the lowest rise and width-weighted `(above, thickness)` of a contiguous underline
+/// group, weighting only segments at the group's lowest rise (`min_rise`) when any have positive
+/// width.
+fn unified_single(device: &Device, group: &[UnderlineSeg]) -> (Length, (Length, Length)) {
+    let Some((first, rest)) = group.split_first() else {
+        return (Length::ZERO, (Length::ZERO, Length::ZERO));
+    };
+    if rest.is_empty() {
+        return (first.rise, first.single);
+    }
+    let min_rise = group
+        .iter()
+        .filter(|s| s.span.1 > s.span.0)
+        .map(|s| s.rise)
+        .min()
+        .unwrap_or(first.rise);
+    let (mut sum_w, mut sum_above, mut sum_thick) = (0_i128, 0_i128, 0_i128);
+    for seg in group {
+        if seg.rise != min_rise {
+            continue;
+        }
+        let w = i128::from((seg.span.1 - seg.span.0).units());
+        sum_w += w;
+        sum_above += w * i128::from(seg.single.0.units());
+        sum_thick += w * i128::from(seg.single.1.units());
+    }
+    if sum_w <= 0 {
+        return (min_rise, first.single);
+    }
+    let above = Length::from_units(saturated(div_round_i128(sum_above, sum_w)));
+    let thick = Length::from_units(saturated(div_round_i128(sum_thick, sum_w)));
+    (
+        min_rise,
+        (
+            device.snap(above),
+            device.line_thickness(thick, LineRounding::Nearest),
+        ),
+    )
+}
+
+/// Emits underlines for one contiguous same-style, same-baseline `group`, sharing one unified
+/// `(above, thickness)` at `baseline - min_rise` across the whole group and merging contiguous
+/// same-color sub-spans.
+fn flush_underline_group(device: &Device, group: &[UnderlineSeg], out: &mut Vec<Rect>) {
+    let Some((first, rest)) = group.split_first() else {
+        return;
+    };
+    let (min_rise, single) = unified_single(device, group);
+    let kind = first.kind;
+    let baseline = first.baseline - min_rise;
+    let mut color = first.color;
+    let mut span = first.span;
+    for seg in rest {
+        if seg.color == color {
+            span.0 = span.0.min(seg.span.0);
+            span.1 = span.1.max(seg.span.1);
+        } else {
+            out.extend(underline_lines(device, kind, color, single, span, baseline));
+            color = seg.color;
+            span = seg.span;
+        }
+    }
+    out.extend(underline_lines(device, kind, color, single, span, baseline));
 }
 
 impl Layout<'_> {
@@ -287,35 +628,28 @@ impl Layout<'_> {
     }
 }
 
-/// The rectangles of the lines of a run of `face` over `span` on `baseline`: its underline,
-/// then its line through, each in the form of its kind. `single` holds the top above the
-/// baseline and the thickness of its single underline in whole dots
-/// ([`Layout::single_underline`]), from which the other kinds take their forms. `words` holds
-/// the span of each word of the run, under which an underline of words draws.
-pub(super) fn run_lines(
+/// The rectangles of an underline of `kind` and `color` over `span` on `baseline`, derived from
+/// its single-underline `(above, thickness)` in whole dots.
+pub(super) fn underline_lines(
     device: &Device,
-    face: &Face,
+    kind: Underline,
+    color: Rgb,
     single: (Length, Length),
-    (span, words): ((Length, Length), &[(Length, Length)]),
+    span: (Length, Length),
     baseline: Length,
 ) -> Vec<Rect> {
-    let metrics = face.metrics;
-    let single = span_line(device, face, (span, baseline), single);
+    let single = span_rect(device, color, (span, baseline), single);
     let mut rects = Vec::new();
     // quirk: UnderlineForms (src/quirks.rs), which gives the kinds that reach here.
-    match face.lines.under {
+    match kind {
         Underline::None => {}
-        Underline::Single | Underline::Wave | Underline::WavyHeavy | Underline::WavyDouble => {
+        Underline::Single
+        | Underline::Words
+        | Underline::Wave
+        | Underline::WavyHeavy
+        | Underline::WavyDouble => {
             rects.push(single);
         }
-        Underline::Words => rects.extend(words.iter().map(|&(start, end)| {
-            let (start, end) = (device.snap(start), device.snap(end));
-            Rect {
-                x: start,
-                width: end - start,
-                ..single
-            }
-        })),
         Underline::Double => {
             let (upper, lower) = double_lines(device, &single, baseline);
             rects.extend([upper, lower]);
@@ -331,28 +665,40 @@ pub(super) fn run_lines(
             rects.extend(dashed(device, &band, span, pattern));
         }
     }
-    if face.lines.through.is_on() {
-        let place = font_line(
-            device,
-            face,
-            (metrics.strikeout_position, metrics.strikeout_thickness),
-        );
-        let line = span_line(device, face, (span, baseline), place);
-        match face.lines.through {
-            Strike::Double => rects.extend([
-                Rect {
-                    y: line.y - line.height,
-                    ..line
-                },
-                Rect {
-                    y: line.y + line.height,
-                    ..line
-                },
-            ]),
-            Strike::Single | Strike::None => rects.push(line),
-        }
-    }
     rects
+}
+
+/// The strikethrough rectangles of a run of `face` over `span` on `baseline`.
+pub(super) fn strike_lines(
+    device: &Device,
+    face: &Face,
+    span: (Length, Length),
+    baseline: Length,
+) -> Vec<Rect> {
+    if !face.lines.through.is_on() {
+        return Vec::new();
+    }
+    let metrics = face.metrics;
+    let place = font_line(
+        device,
+        face,
+        (metrics.strikeout_position, metrics.strikeout_thickness),
+    );
+    let own = baseline - device.shift_dots(face.rise);
+    let line = span_rect(device, face.color, (span, own), place);
+    match face.lines.through {
+        Strike::Double => vec![
+            Rect {
+                y: line.y - line.height,
+                ..line
+            },
+            Rect {
+                y: line.y + line.height,
+                ..line
+            },
+        ],
+        Strike::Single | Strike::None => vec![line],
+    }
 }
 
 /// The two lines of a double underline, from the single underline `single` of the same run on
@@ -447,12 +793,12 @@ fn font_line(device: &Device, face: &Face, (position, thickness): (i16, i16)) ->
     )
 }
 
-/// A line of `face` from `start` to `end` whose top lies `above` the baseline and which is
+/// A line of `color` from `start` to `end` whose top lies `above` the baseline and which is
 /// `thickness` thick, both in whole dots. Word puts the line's ends on the nearest device dots
 /// of the page.
-fn span_line(
+fn span_rect(
     device: &Device,
-    face: &Face,
+    color: Rgb,
     ((start, end), baseline): ((Length, Length), Length),
     (above, thickness): (Length, Length),
 ) -> Rect {
@@ -463,7 +809,7 @@ fn span_line(
         y: top,
         width: end - start,
         height: thickness,
-        color: face.color,
+        color,
     }
 }
 

@@ -6,7 +6,7 @@
 use f_office_units::Length;
 
 use super::gap_minimums;
-use super::structures::last_italic_correction;
+use super::structures::{close_italic_box, last_italic_correction};
 use crate::body::{BarSide, BorderBoxFlags, MathBoxMark};
 use crate::grid::{Device, LineRounding};
 use crate::lines::{Piece, advance};
@@ -66,6 +66,11 @@ pub(in crate::layout) fn mark(
             }
         }
         MathBoxMark::OpEmuEnd => {}
+        MathBoxMark::BoxEdge => {
+            if props.hidden != Some(true) {
+                close_italic_box(shaper, pieces);
+            }
+        }
     }
 }
 

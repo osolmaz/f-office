@@ -362,6 +362,8 @@ pub(super) fn base_context<'a>(styles: &'a Styles, settings: &'a Settings) -> Co
         earlier: EarlierPass::default(),
         deleted_cell_label: crate::body::TEST_PARAGRAPH_IDS.next(),
         art: &NO_ART,
+        markup_mode: crate::revisions::MarkupMode::NoMarkup,
+        proofing_languages: None,
     }
 }
 

@@ -362,6 +362,15 @@ fn laid_out_footnotes(
     body_xml: &str,
     footnotes_xml: &str,
 ) -> f_office_paint::DisplayList {
+    laid_out_footnotes_with_notice(mode, body_xml, footnotes_xml, false)
+}
+
+fn laid_out_footnotes_with_notice(
+    mode: u32,
+    body_xml: &str,
+    footnotes_xml: &str,
+    list_notice: bool,
+) -> f_office_paint::DisplayList {
     use crate::layout::testing::Fake;
     use crate::testing::{WordParts, docx};
 
@@ -374,12 +383,18 @@ fn laid_out_footnotes(
         r#"</w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"#,
     );
     let notes = format!("{sep}{footnotes_xml}");
+    let notice_ref = if list_notice {
+        r#"<w:footnote w:id="1"/>"#
+    } else {
+        ""
+    };
     let settings = format!(
         concat!(
-            r#"<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>"#,
+            r#"<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/>{notice_ref}</w:footnotePr>"#,
             r#"<w:compat><w:compatSetting w:name="compatibilityMode" "#,
             r#"w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>"#,
         ),
+        notice_ref = notice_ref,
         mode = mode,
     );
     let sect = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#;
@@ -695,4 +710,58 @@ fn carried_footnotes_follow_the_rest_at_the_foot_of_the_next_page() {
     assert_eq!(q.len(), 2);
     assert_eq!(q[1] - q[0], step);
     assert_eq!(z, vec![q[1] + step]);
+}
+
+/// Lays out a body with a footnote of `note_lines` exact 240-twip lines (and `room` twips below
+/// the reference line) with a `continuationNotice` of `notice_body`, optionally listed under
+/// `settings.xml` `<w:footnotePr>`.
+fn footnote_notice_list(
+    room: u32,
+    note_lines: usize,
+    notice_body: &str,
+    list_notice: bool,
+) -> f_office_paint::DisplayList {
+    let exact = r#"<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/>"#;
+    let body = ref_body(12960 - 480 - room, "").replace(r#"w:id="1""#, r#"w:id="2""#);
+    let note_ps =
+        format!("<w:p><w:pPr>{exact}</w:pPr><w:r><w:t>q</w:t></w:r></w:p>").repeat(note_lines);
+    let footnotes = format!(
+        r#"<w:footnote w:type="continuationNotice" w:id="1">{notice_body}</w:footnote><w:footnote w:id="2">{note_ps}</w:footnote>"#
+    );
+    laid_out_footnotes_with_notice(15, &body, &footnotes, list_notice)
+}
+
+#[test]
+fn listed_footnote_continuation_notice_reserves_full_height_and_draws_on_split() {
+    use crate::layout::testing::find_all;
+    // Notice takes before=240 + line=240 + after=240 = 720 twips (3 lines of 240 twips).
+    // Room = 1440 twips = separator (240) + 5 lines without notice, or separator (240) + 2 lines + notice (720).
+    let notice = r#"<w:p><w:pPr><w:spacing w:before="240" w:after="240" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>C</w:t></w:r></w:p>"#;
+    let listed = footnote_notice_list(1440, 8, notice, true);
+    let p1_q = find_all(&listed, 'q')
+        .into_iter()
+        .filter(|g| g.0 == 0)
+        .count();
+    let c_pages: Vec<usize> = find_all(&listed, 'C').into_iter().map(|g| g.0).collect();
+    assert_eq!((p1_q, c_pages), (2, vec![0]));
+}
+
+#[test]
+fn omits_unlisted_or_unsplit_footnote_continuation_notice() {
+    use crate::layout::testing::find_all;
+    let notice = r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>C</w:t></w:r></w:p>"#;
+    let unlisted = footnote_notice_list(1440, 8, notice, false);
+    let unsplit = footnote_notice_list(1440, 5, notice, true);
+    assert_eq!(
+        (
+            find_all(&unlisted, 'q')
+                .into_iter()
+                .filter(|g| g.0 == 0)
+                .count(),
+            find_all(&unlisted, 'C').len(),
+            unsplit.pages().len(),
+            find_all(&unsplit, 'C').len(),
+        ),
+        (5, 0, 1, 0)
+    );
 }

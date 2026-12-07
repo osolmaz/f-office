@@ -180,7 +180,11 @@ fn columns(matrix: &OpenMatrix, widths: &[Length], size: Length) -> (Vec<Length>
             *column = (*column).max(*width);
         }
     }
-    let gap = size;
+    let gap = if matrix.settings.aligned {
+        Length::ZERO
+    } else {
+        size
+    };
     let mut starts = Vec::with_capacity(count);
     let mut x = Length::ZERO;
     for width in &columns {
@@ -306,6 +310,7 @@ mod tests {
                 base: crate::body::MatrixBase::Center,
                 rows: RowSpacing::Single,
                 column_width: pt(8),
+                aligned: false,
             },
             face: None,
             leading: None,

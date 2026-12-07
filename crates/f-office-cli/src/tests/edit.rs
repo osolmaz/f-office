@@ -397,3 +397,94 @@ fn comments_by_the_author_of_the_command_and_adds_a_picture_by_its_first_bytes()
         "the image file is a GIF file by its first bytes",
     );
 }
+
+#[test]
+fn edit_refresh_fields_updates_table_sum_and_seq_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = concat!(
+        r#"<w:tbl>"#,
+        r#"<w:tr><w:tc><w:p><w:r><w:t>10</w:t></w:r></w:p></w:tc></w:tr>"#,
+        r#"<w:tr><w:tc><w:p><w:r><w:t>20</w:t></w:r></w:p></w:tc></w:tr>"#,
+        r#"<w:tr><w:tc><w:p>"#,
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText xml:space="preserve"> =SUM(ABOVE) </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:t>30</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        r#"</w:p></w:tc></w:tr>"#,
+        r#"</w:tbl>"#,
+        r#"<w:p><w:r><w:t xml:space="preserve">Figure </w:t></w:r><w:fldSimple w:instr=" SEQ Fig "><w:r><w:t>9</w:t></w:r></w:fldSimple></w:p>"#,
+    );
+    let file = super::write_checked_docx(dir.path(), "invoice.docx", body);
+    let edits = dir.path().join("edits.json");
+    std::fs::write(
+        &edits,
+        r#"[{"op": "replace", "at": "w:document/w:body/w:tbl[1]/w:tr[2]/w:tc[1]/w:p[1]/w:r[1]/w:t[1]", "expect": "<w:t>20</w:t>", "value": "<w:t>45</w:t>"}]"#,
+    )
+    .unwrap();
+    let out = dir.path().join("updated.docx");
+    let ran = foffice(&[
+        "edit",
+        text(&file),
+        text(&edits),
+        "--refresh-fields",
+        "--format",
+        "json",
+        "--out",
+        text(&out),
+    ]);
+    assert_eq!(ran.code, 0, "stderr: {}", ran.stderr);
+    let reply: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(reply["written"], true);
+    assert_eq!(reply["refreshed_fields"], 2);
+
+    let read = foffice(&["read", text(&out)]);
+    assert_eq!(read.code, 0, "stderr: {}", read.stderr);
+    has(&read.stdout, "55");
+    has(&read.stdout, "Figure 1");
+}
+
+#[test]
+fn edit_refresh_fields_rebuilds_toc_after_adding_heading_on_new_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = concat!(
+        r#"<w:p>"#,
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:t>Stale TOC</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        r#"</w:p>"#,
+        r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Chapter 1</w:t></w:r></w:p>"#,
+    );
+    let file = super::write_checked_docx(dir.path(), "report.docx", body);
+    let edits = dir.path().join("add_ch2.json");
+    std::fs::write(
+        &edits,
+        r#"[
+            {"op": "add", "at": "w:document/w:body/w:p[2]", "pos": "after", "value": "<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>"},
+            {"op": "add", "at": "w:document/w:body/w:p[2]", "pos": "after", "value": "<w:p><w:pPr><w:outlineLvl w:val=\"0\"/></w:pPr><w:r><w:t>Chapter 2</w:t></w:r></w:p>"}
+        ]"#,
+    )
+    .unwrap();
+    let out = dir.path().join("report_updated.docx");
+    let ran = foffice(&[
+        "edit",
+        text(&file),
+        text(&edits),
+        "--refresh-fields",
+        "--format",
+        "json",
+        "--out",
+        text(&out),
+    ]);
+    assert_eq!(ran.code, 0, "stderr: {}", ran.stderr);
+    let reply: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(reply["written"], true);
+    assert_eq!(reply["refreshed_fields"], 1);
+
+    let read = foffice(&["read", text(&out)]);
+    assert_eq!(read.code, 0, "stderr: {}", read.stderr);
+    has(&read.stdout, r"Chapter 1\t1");
+    has(&read.stdout, r"Chapter 2\t2");
+}

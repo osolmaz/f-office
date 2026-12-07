@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use f_office::edit;
-use f_office::{Address, TextBlock, TextBlockKind};
+use f_office::{Address, CommentInfo, MarkupMode, PageBox, Revision, TextBlock, TextBlockKind};
 use serde::Serialize;
 
 use crate::Done;
@@ -25,6 +25,10 @@ pub(crate) struct ReadRequest {
     pub(crate) at: Option<ReadAt>,
     /// Only the blocks with a line on these pages.
     pub(crate) pages: Option<PageRange>,
+    /// Print tracked revisions of the document.
+    pub(crate) revisions: bool,
+    /// Print threaded comments of the document.
+    pub(crate) comments: bool,
 }
 
 impl ReadRequest {
@@ -38,12 +42,14 @@ impl ReadRequest {
             file: args.file.clone(),
             at: args.at()?,
             pages: args.pages,
+            revisions: args.revisions,
+            comments: args.comments,
         })
     }
 }
 
-/// The reply of `read` (**Command reply**): the blocks, or the nodes of a part that a path
-/// matches.
+/// The reply of `read` (**Command reply**): the blocks, the nodes of a part that a path
+/// matches, or the tracked revisions and comments of the document.
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 #[serde(untagged)]
@@ -52,6 +58,96 @@ pub(crate) enum ReadReply {
     Blocks(BlocksReply),
     /// The nodes of a part that a path matches.
     Nodes(NodesReply),
+    /// The tracked revisions and/or threaded comments of the document.
+    Review(ReviewReply),
+}
+
+/// Tracked revisions and/or threaded comments of a document.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub(crate) struct ReviewReply {
+    /// The pages of the document under `AllMarkup`.
+    pub(crate) page_count: usize,
+    /// Tracked revisions when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) revisions: Option<Vec<RevisionItem>>,
+    /// Threaded comments when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) comments: Option<Vec<CommentItem>>,
+}
+
+/// One bounding box on a laid-out page, with 1-based page number and coordinates in points.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub(crate) struct BoxItem {
+    /// Page number, from 1.
+    pub(crate) page: usize,
+    /// Left edge in points.
+    pub(crate) left_pt: f64,
+    /// Top edge in points.
+    pub(crate) top_pt: f64,
+    /// Width in points.
+    pub(crate) width_pt: f64,
+    /// Height in points.
+    pub(crate) height_pt: f64,
+}
+
+impl BoxItem {
+    fn of(page_box: &PageBox) -> Self {
+        Self {
+            page: page_box.page + 1,
+            left_pt: page_box.x.points_f64(),
+            top_pt: page_box.y.points_f64(),
+            width_pt: page_box.width.points_f64(),
+            height_pt: page_box.height.points_f64(),
+        }
+    }
+}
+
+/// One tracked revision returned by `read --revisions`.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub(crate) struct RevisionItem {
+    /// Revision identifier (`w:id`).
+    pub(crate) id: String,
+    /// Kind of revision (`insert`, `delete`, `move-from`, `move-to`, etc.).
+    pub(crate) kind: &'static str,
+    /// Revision author.
+    pub(crate) author: String,
+    /// Optional ISO 8601 timestamp.
+    pub(crate) date: Option<String>,
+    /// Body block address when inside the main body.
+    pub(crate) address: Option<String>,
+    /// Plain text inserted, deleted, or affected.
+    pub(crate) text: String,
+    /// Bounding boxes on laid-out pages.
+    pub(crate) boxes: Vec<BoxItem>,
+}
+
+/// One threaded comment returned by `read --comments`.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub(crate) struct CommentItem {
+    /// Comment identifier (`w:id`).
+    pub(crate) id: String,
+    /// Parent comment ID when this comment is a reply.
+    pub(crate) parent_id: Option<String>,
+    /// Comment author.
+    pub(crate) author: String,
+    /// Optional author initials.
+    pub(crate) initials: Option<String>,
+    /// Optional ISO 8601 timestamp.
+    pub(crate) date: Option<String>,
+    /// Plain text of the comment.
+    pub(crate) text: String,
+    /// Whether the comment thread is marked resolved.
+    pub(crate) resolved: bool,
+    /// Body address of the anchored paragraph, if any.
+    pub(crate) anchor_address: Option<String>,
+    /// Plain text inside the comment anchor range, if any.
+    pub(crate) anchor_text: Option<String>,
+    /// Bounding boxes on laid-out pages.
+    pub(crate) boxes: Vec<BoxItem>,
 }
 
 /// The blocks of the body, with the document's page count.
@@ -223,6 +319,12 @@ pub(crate) fn execute(
 ) -> Result<Done<ReadReply>, Failure> {
     context.check_allowed(&request.file)?;
     if let Some(ReadAt::Nodes { part, path }) = &request.at {
+        if request.revisions || request.comments {
+            return Err(Failure::new(
+                ErrorKind::Usage,
+                "--revisions and --comments inspect the body review model and cannot be combined with --part",
+            ));
+        }
         if request.pages.is_some() {
             return Err(Failure::of(
                 ErrorKind::Usage,
@@ -236,6 +338,9 @@ pub(crate) fn execute(
             ));
         }
         return nodes(&request.file, (part, path), context);
+    }
+    if request.revisions || request.comments {
+        return read_review(request, context, notes);
     }
     let document = document::open(&request.file, context, notes)?;
     let all = document.text_blocks();
@@ -372,6 +477,191 @@ fn print(reply: &ReadReply, out: &mut Out<'_>) {
             }
         }
         (ReadReply::Blocks(blocks), Format::Human) => human(&blocks.blocks, out),
+        (ReadReply::Review(review), format) => print_review(review, format, out),
+    }
+}
+
+/// Reads tracked revisions and/or threaded comments of `request.file`.
+fn read_review(
+    request: &ReadRequest,
+    context: &Context,
+    notes: &mut dyn Notes,
+) -> Result<Done<ReadReply>, Failure> {
+    let document =
+        document::open_with_markup(&request.file, MarkupMode::AllMarkup, context, notes)?;
+    let filter_at = match &request.at {
+        Some(ReadAt::Block(at)) => Some(at),
+        _ => None,
+    };
+    let page_filter = request
+        .pages
+        .map(|pages| page_span(Some(pages), document.page_count()))
+        .transpose()?;
+    let revisions = request.revisions.then(|| {
+        document
+            .revisions()
+            .iter()
+            .filter(|rev| {
+                matches_review_filters(
+                    rev.address.as_ref(),
+                    &rev.boxes,
+                    filter_at,
+                    page_filter.as_ref(),
+                )
+            })
+            .map(revision_item)
+            .collect()
+    });
+    let comments = request.comments.then(|| {
+        document
+            .comments()
+            .iter()
+            .filter(|c| {
+                matches_review_filters(
+                    c.anchor_address.as_ref(),
+                    &c.boxes,
+                    filter_at,
+                    page_filter.as_ref(),
+                )
+            })
+            .map(comment_item)
+            .collect()
+    });
+    Ok(Done {
+        reply: ReadReply::Review(ReviewReply {
+            page_count: document.page_count(),
+            revisions,
+            comments,
+        }),
+        next: None,
+    })
+}
+
+fn matches_review_filters(
+    address: Option<&Address>,
+    boxes: &[PageBox],
+    filter_at: Option<&Address>,
+    page_filter: Option<&std::ops::RangeInclusive<usize>>,
+) -> bool {
+    if let Some(at) = filter_at
+        && !address.is_some_and(|addr| holds(at, addr))
+    {
+        return false;
+    }
+    if let Some(span) = page_filter {
+        let (first, last) = (span.start().saturating_sub(1), span.end().saturating_sub(1));
+        if !boxes.iter().any(|b| b.page >= first && b.page <= last) {
+            return false;
+        }
+    }
+    true
+}
+
+fn revision_item(rev: &Revision) -> RevisionItem {
+    RevisionItem {
+        id: rev.id.clone(),
+        kind: rev.kind.name(),
+        author: rev.author.clone(),
+        date: rev.date.clone(),
+        address: rev.address.as_ref().map(ToString::to_string),
+        text: rev.text.clone(),
+        boxes: rev.boxes.iter().map(BoxItem::of).collect(),
+    }
+}
+
+fn comment_item(comment: &CommentInfo) -> CommentItem {
+    CommentItem {
+        id: comment.id.clone(),
+        parent_id: comment.parent_id.clone(),
+        author: comment.author.clone(),
+        initials: comment.initials.clone(),
+        date: comment.date.clone(),
+        text: comment.text.clone(),
+        resolved: comment.resolved,
+        anchor_address: comment.anchor_address.as_ref().map(ToString::to_string),
+        anchor_text: comment.anchor_text.clone(),
+        boxes: comment.boxes.iter().map(BoxItem::of).collect(),
+    }
+}
+
+fn print_review(review: &ReviewReply, format: Format, out: &mut Out<'_>) {
+    match format {
+        Format::Json => out.reply(review),
+        Format::Quiet => print_review_quiet(review, out),
+        Format::Agent => print_review_agent(review, out),
+        Format::Human => print_review_human(review, out),
+    }
+}
+
+fn print_review_quiet(review: &ReviewReply, out: &mut Out<'_>) {
+    if let Some(revisions) = &review.revisions {
+        for rev in revisions {
+            out.data(format_args!("revision:{}", rev.id));
+        }
+    }
+    if let Some(comments) = &review.comments {
+        for comment in comments {
+            out.data(format_args!("comment:{}", comment.id));
+        }
+    }
+}
+
+fn print_review_agent(review: &ReviewReply, out: &mut Out<'_>) {
+    if let Some(revisions) = &review.revisions {
+        out.data("id\tkind\tauthor\tdate\taddress\ttext");
+        for rev in revisions {
+            out.data(format_args!(
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                escaped(&rev.id),
+                rev.kind,
+                escaped(&rev.author),
+                escaped(rev.date.as_deref().unwrap_or("")),
+                escaped(rev.address.as_deref().unwrap_or("")),
+                escaped(&rev.text)
+            ));
+        }
+    }
+    if let Some(comments) = &review.comments {
+        out.data("id\tparent_id\tauthor\tresolved\tanchor_address\tanchor_text\ttext");
+        for comment in comments {
+            out.data(format_args!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                escaped(&comment.id),
+                escaped(comment.parent_id.as_deref().unwrap_or("")),
+                escaped(&comment.author),
+                comment.resolved,
+                escaped(comment.anchor_address.as_deref().unwrap_or("")),
+                escaped(comment.anchor_text.as_deref().unwrap_or("")),
+                escaped(&comment.text)
+            ));
+        }
+    }
+}
+
+fn print_review_human(review: &ReviewReply, out: &mut Out<'_>) {
+    if let Some(revisions) = &review.revisions {
+        for rev in revisions {
+            let at = rev.address.as_deref().unwrap_or("-");
+            out.data(format_args!(
+                "revision:{}  {}  {}  {at}  {}",
+                rev.id,
+                rev.kind,
+                escaped(&rev.author),
+                escaped(&rev.text)
+            ));
+        }
+    }
+    if let Some(comments) = &review.comments {
+        for comment in comments {
+            let state = if comment.resolved { "resolved" } else { "open" };
+            let at = comment.anchor_address.as_deref().unwrap_or("-");
+            out.data(format_args!(
+                "comment:{}  {state}  {}  {at}  {}",
+                comment.id,
+                escaped(&comment.author),
+                escaped(&comment.text)
+            ));
+        }
     }
 }
 

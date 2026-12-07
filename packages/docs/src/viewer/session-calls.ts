@@ -2,6 +2,7 @@
  * The calls of the WebAssembly module's session that the viewer's worker makes, and the call of
  * each message of the element that changes the view of the open document.
  */
+import type { CommentInfo, Revision } from "@f-office/core";
 import {
   handledSchema,
   linkSchema,
@@ -92,6 +93,9 @@ export type Session = {
   writePdfTo?: (onChunk: (chunk: Uint8Array) => void) => void;
   plainText?: () => string;
   markdown?: () => string;
+  setMarkupMode?: (mode: string) => void;
+  revisions?: () => string;
+  comments?: () => string;
   printPage: (page: number, dpi: number) => Drawing;
   free?: () => void;
 };
@@ -217,6 +221,24 @@ export const VIEW_CALLS: {
   }),
   markdown: (session) => ({
     post: { kind: "markdown", markdown: session.markdown?.() ?? "" },
+    frame: false,
+  }),
+  "markup-mode": (session, { mode }) => {
+    session.setMarkupMode?.(mode);
+    return { post: { kind: "markup-mode", mode } };
+  },
+  revisions: (session) => ({
+    post: {
+      kind: "revisions",
+      revisions: JSON.parse(session.revisions?.() ?? "[]") as Revision[],
+    },
+    frame: false,
+  }),
+  comments: (session) => ({
+    post: {
+      kind: "comments",
+      comments: JSON.parse(session.comments?.() ?? "[]") as CommentInfo[],
+    },
     frame: false,
   }),
   // The host starts the print copies itself.

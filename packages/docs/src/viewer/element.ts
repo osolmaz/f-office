@@ -1,3 +1,4 @@
+import type { CommentInfo, MarkupMode, Revision } from "@f-office/core";
 import { isAnswer, WorkerChannel, type WorkerLike } from "./channel.js";
 import { takeKey, type ElementCommands } from "./element-keys.js";
 import { moduleUrls } from "./files.js";
@@ -405,6 +406,29 @@ export class FOfficeViewer extends BaseElement {
   async markdown(): Promise<string> {
     const answer = await this.#askStatus("markdown", "Exporting Markdown…");
     return answer.kind === "markdown" ? answer.markdown : "";
+  }
+
+  /** Switches the markup display mode in the active worker, preserving scroll position. */
+  async setMarkupMode(mode: MarkupMode): Promise<void> {
+    if (!this.#opened) {
+      this.#channel.post({ kind: "markup-mode", mode });
+      return;
+    }
+    await this.#channel.ask("markup-mode", { kind: "markup-mode", mode });
+  }
+
+  /** Returns tracked revisions of the open document with visible page boxes in points. */
+  async revisions(): Promise<Revision[]> {
+    if (!this.#opened) return [];
+    const answer = await this.#channel.ask("revisions", { kind: "revisions" });
+    return answer.kind === "revisions" ? answer.revisions : [];
+  }
+
+  /** Returns threaded comments of the open document with resolved state and anchor boxes. */
+  async comments(): Promise<CommentInfo[]> {
+    if (!this.#opened) return [];
+    const answer = await this.#channel.ask("comments", { kind: "comments" });
+    return answer.kind === "comments" ? answer.comments : [];
   }
 
   /** Scrolls to a page, counted from 0. */

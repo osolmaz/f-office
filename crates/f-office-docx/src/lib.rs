@@ -16,6 +16,7 @@ pub mod configuration;
 mod dates;
 mod embedded_fonts;
 mod enumerations;
+pub mod fields_eval;
 mod floating;
 mod font_choice;
 mod grid;
@@ -97,6 +98,50 @@ use crate::pass_loop::{PassDecision, PassLoop};
 use crate::reader::settings::ReaderSettings;
 use crate::styles::{FontTable, Settings, Styles, Theme};
 use crate::text::Shaper;
+
+/// Why [`load_hyphenation_language`] could not install hyphenation patterns for a language tag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HyphenationLoadError {
+    /// The BCP-47 language tag is not one of the languages supported by `f-office-hyphenate`.
+    UnsupportedLanguage(String),
+    /// The pattern blob was rejected (too large or empty).
+    InvalidPatterns(String),
+}
+
+impl fmt::Display for HyphenationLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedLanguage(tag) => {
+                write!(f, "unsupported hyphenation language tag: {tag:?}")
+            }
+            Self::InvalidPatterns(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for HyphenationLoadError {}
+
+/// Installs a `hyph-utf8` `.tex` hyphenation pattern blob at runtime for the language named by
+/// BCP-47 `tag` (such as `"de-CH"`, `"it"`, `"ru"`).
+///
+/// Returns `Ok(true)` if the patterns were newly loaded, or `Ok(false)` if patterns for that
+/// language are already embedded or loaded.
+///
+/// # Errors
+///
+/// Returns [`HyphenationLoadError::UnsupportedLanguage`] when `tag` maps to no supported language,
+/// or [`HyphenationLoadError::InvalidPatterns`] when `patterns_tex` exceeds the size limit or
+/// contains no `\patterns{...}` entries.
+pub fn load_hyphenation_language(
+    tag: &str,
+    patterns_tex: &str,
+) -> Result<bool, HyphenationLoadError> {
+    let language = f_office_hyphenate::Language::of_tag(tag)
+        .ok_or_else(|| HyphenationLoadError::UnsupportedLanguage(tag.to_owned()))?;
+    f_office_hyphenate::load_patterns(language, patterns_tex)
+        .map_err(|err| HyphenationLoadError::InvalidPatterns(err.to_string()))
+}
 
 /// The font metrics that layout needs, in font units.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -575,6 +620,7 @@ pub use art_pictures::{
 };
 pub use body::ParagraphId;
 pub use body::links::LinkTarget;
+pub use comments::CommentInfo;
 pub use configuration::{
     Configuration, NumberSeparators, NumberSeparatorsError, PageOffset, PageOffsetError, Printer,
     Target,
@@ -589,6 +635,7 @@ pub use layout::{
 };
 pub use lines::{EndHyphen, Fit, Step};
 pub use props::{Alignment, LineSpacing};
+pub use revisions::{MarkupMode, PageBox, Revision, RevisionKind};
 pub use text_blocks::{Address, AddressError, AddressStep, TextBlock, TextBlockKind};
 pub use text_map::{StoryBookmark, StoryLink, StoryParagraph, TextLine, TextMap, TextStory};
 pub use warnings::{
@@ -623,6 +670,9 @@ pub struct Options {
     /// adjustments, for a tool that measures those places. `false`, the default, draws the
     /// writer's places, as every page that the suite compares does.
     pub device_places: bool,
+    /// How tracked changes and comments are displayed during layout (defaults to
+    /// [`MarkupMode::NoMarkup`]).
+    pub markup_mode: MarkupMode,
 }
 
 /// Lays out a DOCX package into pages with the fonts `fonts` and the pictures of the art page
@@ -664,6 +714,10 @@ pub struct LaidOut {
     /// Shallow snapshot of the font database (including any document-embedded fonts) that
     /// produced `list`, so PDF writers and rasterizers always match its `FontId`s.
     pub fonts: f_office_fonts::FontDb,
+    /// Tracked revisions collected from the document before layout projection.
+    pub revisions: Vec<Revision>,
+    /// Comments collected from `comments.xml`, `commentsExtended.xml`, and `document.xml` anchors.
+    pub comments: Vec<CommentInfo>,
 }
 
 /// The first warnings of a package's layout: one for each entry that the package skips as
@@ -736,6 +790,7 @@ pub(crate) struct ParsedDocx {
     pub(crate) quirks: quirks::Quirks,
     pub(crate) device: grid::Device,
     pub(crate) zone_minutes: i32,
+    pub(crate) proofing_languages: Option<Vec<f_office_hyphenate::Language>>,
     pub(crate) main: String,
     pub(crate) web_part: Option<String>,
     pub(crate) paragraph_ids: ParagraphIds,
@@ -750,6 +805,8 @@ pub(crate) struct ParsedDocx {
     pub(crate) notes: Rc<body::Notes>,
     pub(crate) endnotes: Rc<body::Notes>,
     pub(crate) comments: Rc<comments::Comments>,
+    pub(crate) revisions: Vec<revisions::RawRevision>,
+    pub(crate) raw_comments: Vec<comments::RawComment>,
     pub(crate) body: Body,
     pub(crate) sections: Sections<SectionLayout>,
     pub(crate) warnings: Warnings,
@@ -768,6 +825,7 @@ impl ParsedDocx {
         // The one source of paragraph IDs of the document, which every part reader takes.
         let paragraph_ids = ParagraphIds::default();
         let (quirks, device, reader, zone_minutes) = quirks_and_device(profile)?;
+        let reader = reader.with_markup_mode(options.markup_mode);
         let device = device.with_device_places(options.device_places);
         let main = package.main_document().map_err(Error::Package)?;
         let relationships = parts::relationships(package, &main, &mut warnings)?;
@@ -799,6 +857,8 @@ impl ParsedDocx {
             notes,
             endnotes,
             comments,
+            revisions,
+            raw_comments,
             mut body,
         } = read_main_document(
             package,
@@ -829,27 +889,23 @@ impl ParsedDocx {
         );
         let sections = build_sections(&body.sections, &mut stories, &settings, reading.warnings)?;
         warn_of_note_positions(&sections, (&notes, &endnotes), &main, reading.warnings);
-        let web_part = related(ns::REL_WEB_SETTINGS);
         let embedded_fonts = match related(ns::REL_FONT_TABLE) {
-            Some(font_table_part) => embedded_fonts::load(
-                package,
-                &font_table_part,
-                table.embedded_refs(),
-                reading.warnings,
-            )?,
+            Some(part) => {
+                embedded_fonts::load(package, &part, table.embedded_refs(), reading.warnings)?
+            }
             None => None,
         };
         let properties = Arc::new(read_custom_properties(package, &mut reading)?);
-        let deleted_cell_label = paragraph_ids.next();
         Ok(Self {
             reader,
             quirks,
             device,
             zone_minutes,
+            proofing_languages: profile.proofing_languages().map(<[_]>::to_vec),
             main,
-            web_part,
+            web_part: related(ns::REL_WEB_SETTINGS),
+            deleted_cell_label: paragraph_ids.next(),
             paragraph_ids,
-            deleted_cell_label,
             properties,
             settings,
             styles,
@@ -860,6 +916,8 @@ impl ParsedDocx {
             notes: Rc::new(notes),
             endnotes: Rc::new(endnotes),
             comments: Rc::new(comments),
+            revisions,
+            raw_comments,
             body,
             sections,
             warnings,
@@ -881,6 +939,7 @@ fn lay_out_parsed(
         quirks,
         device,
         zone_minutes,
+        proofing_languages,
         main,
         web_part,
         paragraph_ids,
@@ -895,6 +954,8 @@ fn lay_out_parsed(
         notes,
         endnotes,
         comments,
+        revisions,
+        raw_comments,
         body,
         sections,
         warnings,
@@ -922,17 +983,21 @@ fn lay_out_parsed(
         earlier: EarlierPass::default(),
         deleted_cell_label,
         art,
+        markup_mode: reader.effective_markup_mode(),
+        proofing_languages: proofing_languages.as_deref(),
     };
     let paragraphs = text_addresses::story_paragraphs(
         &body.blocks,
         &sections,
         (&context.notes, &context.endnotes),
     );
+    let markup_mode = reader.effective_markup_mode();
     let pass = run_passes(context, (&sections, shaper), &body);
     LaidOut::of(
         pass,
         (&body, &styles, paragraphs),
         (html_divs, fonts, profile.writer()),
+        (revisions, raw_comments, markup_mode),
         warnings,
     )
 }
@@ -954,6 +1019,11 @@ impl LaidOut {
             &dyn Fonts,
             f_office_paint::Writer,
         ),
+        (raw_revisions, raw_comments, markup_mode): (
+            Vec<revisions::RawRevision>,
+            Vec<comments::RawComment>,
+            MarkupMode,
+        ),
         mut warnings: Warnings,
     ) -> Result<Warned<Self>, Error> {
         // Each pass has its own warnings, and only those of the pass that gives the pages count.
@@ -966,15 +1036,25 @@ impl LaidOut {
         let (lines, turned) = text_map::turned_apart(pass.lines);
         let toc = body.table_of_contents.as_ref();
         let text_blocks = text_blocks::text_blocks(&body.blocks, &lines, (styles, toc));
+        let text_map = TextMap::new(paragraphs, &lines, turned);
+        let revisions = revisions::resolve(raw_revisions, &text_blocks, &text_map, markup_mode);
+        let comments = comments::resolve(raw_comments, &text_blocks, &text_map);
+        let list = if markup_mode == MarkupMode::AllMarkup {
+            layout::markup::paint_comment_highlights(pass.list, &comments)
+        } else {
+            pass.list
+        };
         let laid_out = Self {
             text_blocks,
-            text_map: TextMap::new(paragraphs, &lines, turned),
-            list: pass.list,
+            text_map,
+            list,
             lines,
             tables: pass.tables,
             writer,
             font_records,
             fonts: f_office_fonts::FontDb::default(),
+            revisions,
+            comments,
         };
         Ok(Warned::new(laid_out, warnings))
     }
@@ -989,6 +1069,7 @@ impl Default for Options {
             #[cfg(any(test, feature = "development"))]
             overrides: profile::Overrides::default(),
             device_places: false,
+            markup_mode: MarkupMode::NoMarkup,
         }
     }
 }
@@ -999,6 +1080,7 @@ impl Options {
     pub(crate) fn base() -> Self {
         Self {
             configuration: Configuration::of(Target::base()),
+            markup_mode: MarkupMode::AllMarkup,
             ..Self::default()
         }
     }
@@ -1092,6 +1174,8 @@ struct LoadedMain {
     notes: body::Notes,
     endnotes: body::Notes,
     comments: comments::Comments,
+    revisions: Vec<revisions::RawRevision>,
+    raw_comments: Vec<comments::RawComment>,
     body: Body,
 }
 
@@ -1125,6 +1209,7 @@ fn read_main_document(
         && !streamed.has_revisions
         && !streamed.has_cross_block_features
         && !has_vml_shapetype
+        && related(ns::REL_COMMENTS).is_none()
     {
         return read_main_streamed(
             package,
@@ -1193,6 +1278,8 @@ fn read_main_streamed(
         notes,
         endnotes,
         comments,
+        revisions: Vec::new(),
+        raw_comments: Vec::new(),
         body,
     })
 }
@@ -1207,7 +1294,7 @@ fn read_main_dom(
     reader: ReaderSettings,
     reading: &mut Reading<'_>,
 ) -> Result<LoadedMain, Error> {
-    let (mut doc, root) = parts::parse_text_bytes(
+    let (mut doc, root, revisions) = parts::parse_text_bytes_with_revisions(
         package,
         (Role::Main, main),
         main_bytes,
@@ -1218,7 +1305,7 @@ fn read_main_dom(
     let page_color = props::read_page_color(&doc, root);
     let (settings, styles, theme, table, numbering) =
         read_main_parts(package, image_loader, related, page_color, reading)?;
-    let (notes, endnotes, comments, body) = {
+    let (notes, endnotes, comments, raw_comments, body) = {
         let mut sub = Reading {
             warnings: reading.warnings,
             ids: reading.ids,
@@ -1237,6 +1324,12 @@ fn read_main_dom(
             &mut sub,
         )?;
         let body_node = doc.child(root, ns::W, "body").ok_or(Error::NoBody)?;
+        let raw_comments = comments::collect(
+            package,
+            related,
+            Some((&doc, body_node)),
+            &package.limits().xml,
+        );
         let comments = read_comments(
             package,
             image_loader,
@@ -1248,7 +1341,7 @@ fn read_main_dom(
         let body = parts::read_with(&doc, (main, body_node), &mut sub, |part, node| {
             Body::read(part, node, (reader, settings.mode_rules))
         });
-        (notes, endnotes, comments, body)
+        (notes, endnotes, comments, raw_comments, body)
     };
     drop(doc);
     Ok(LoadedMain {
@@ -1260,6 +1353,8 @@ fn read_main_dom(
         notes,
         endnotes,
         comments,
+        revisions,
+        raw_comments,
         body,
     })
 }

@@ -777,11 +777,24 @@ impl AutomaticHyphenation {
     /// target keeps the words of that language whole.
     #[must_use]
     pub fn language(self, tag: &str) -> Option<f_office_hyphenate::Language> {
+        self.language_with_proofing(None, tag)
+    }
+
+    /// The hyphenation language of `tag`, using configured `proofing` languages when present
+    /// instead of the target's default language set.
+    #[must_use]
+    pub(crate) fn language_with_proofing(
+        self,
+        proofing: Option<&[f_office_hyphenate::Language]>,
+        tag: &str,
+    ) -> Option<f_office_hyphenate::Language> {
         use f_office_hyphenate::Language;
         match self {
             Self::Off => None,
-            Self::EnglishFrenchSpanish => Language::of_tag(tag)
-                .filter(|l| matches!(l, Language::English | Language::French | Language::Spanish)),
+            Self::EnglishFrenchSpanish => Language::of_tag(tag).filter(|l| match proofing {
+                Some(installed) => installed.contains(l),
+                None => matches!(l, Language::English | Language::French | Language::Spanish),
+            }),
         }
     }
 }

@@ -939,6 +939,23 @@ impl Device {
         }
     }
 
+    /// How far right a centered right-to-left line moves from its start dot when its stepped text
+    /// ends at `end` in a space whose right edge lies at `edge`, under
+    /// `RightToLeftCenteredLine::OnDots`: its right end moves left by half the free whole dots,
+    /// rounded down (zero when `end >= edge`). `None` under `Exact` or when aligned lines do not
+    /// start on dots.
+    #[must_use]
+    pub fn right_to_left_center_shift(self, end: Length, edge: Length) -> Option<Length> {
+        // quirk: RightToLeftCenteredLine (src/quirks.rs)
+        match self.quirks.right_to_left_centered_line {
+            crate::quirks::RightToLeftCenteredLine::Exact => None,
+            crate::quirks::RightToLeftCenteredLine::OnDots => {
+                let moved = self.aligned_shift(true, end, edge)?;
+                Some((edge - end).max(Length::ZERO) - moved)
+            }
+        }
+    }
+
     /// The exact left edge of a centered line that ends its right-to-left paragraph, `written`
     /// wide, whose space's left edge lies on the dot `start` and right edge on the dot `edge`:
     /// where its right end lies on `edge`, moved left by half the free whole dots, rounded
@@ -951,14 +968,10 @@ impl Device {
         (start, edge): (Length, Length),
         written: Length,
     ) -> Option<Length> {
-        // quirk: RightToLeftCenteredLine (src/quirks.rs)
-        match self.quirks.right_to_left_centered_line {
-            crate::quirks::RightToLeftCenteredLine::Exact => None,
-            crate::quirks::RightToLeftCenteredLine::OnDots => {
-                let moved = self.aligned_shift(true, start, edge - self.snap(written))?;
-                Some(edge - moved - written)
-            }
-        }
+        let end = edge - self.snap(written);
+        let shift = self.right_to_left_center_shift(start, end)?;
+        let moved = (end - start).max(Length::ZERO) - shift;
+        Some(edge - moved - written)
     }
 
     /// A length from a page's or a column's edge, `start`, as the length that rounds to its
@@ -1853,10 +1866,10 @@ impl AfterAlone {
 }
 
 /// Where the PDF writer starts a text object, from whose first glyph [`TextObject`] draws
-/// again: at each run of the document, at a dash, a no-break/en/em space, or a non-Latin-1 emoji
-/// character and at the glyph after it, after the spaces that start an object, after
-/// [`params::TEXT_OBJECT_GLYPHS`] glyphs, and on a target with `FontSideChange::StartsObject` at
-/// a change of font side.
+/// again: at each run of the document, at a dash, a no-break/en/em/ideographic space, or a
+/// non-Latin-1 emoji character and at the glyph after it, after the spaces that start an object,
+/// after [`params::TEXT_OBJECT_GLYPHS`] glyphs, and on a target with
+/// `FontSideChange::StartsObject` at a change of font side.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextObjects {
     /// Why the next glyph starts an object whatever it is: a piece of the line that is not a
@@ -2004,7 +2017,8 @@ impl TextObjects {
 }
 
 /// Whether the writer draws a run of identical `ch` glyphs in a text object of its own: a dash
-/// (hyphen-minus, non-breaking hyphen, en dash, or em dash), a no-break space, or an en/em space.
+/// (hyphen-minus, non-breaking hyphen, en dash, or em dash), a no-break space, an en/em space, or
+/// an ideographic space (`U+3000`).
 const fn alone(ch: char) -> bool {
     matches!(
         ch,
@@ -2014,6 +2028,7 @@ const fn alone(ch: char) -> bool {
             | '\u{a0}'
             | '\u{2002}'
             | '\u{2003}'
+            | '\u{3000}'
     )
 }
 
@@ -2446,6 +2461,21 @@ mod tests {
             Some(dot * 166 - wide)
         );
         assert_eq!(exact.right_to_left_center(space, narrow), None);
+        // Stepped centered shift: even free dots (70) -> 35; odd free dots (69) -> 35 (right end
+        // moves 34 left, rounded down); overrun -> None; Exact -> None.
+        assert_eq!(
+            device.right_to_left_center_shift(dot * 130, dot * 200),
+            Some(dot * 35)
+        );
+        assert_eq!(
+            device.right_to_left_center_shift(dot * 131, dot * 200),
+            Some(dot * 35)
+        );
+        assert_eq!(
+            device.right_to_left_center_shift(dot * 201, dot * 200),
+            Some(Length::ZERO)
+        );
+        assert_eq!(exact.right_to_left_center_shift(dot * 130, dot * 200), None);
     }
 
     #[test]
@@ -3393,8 +3423,8 @@ mod tests {
             ("a-\u{2013}\u{2014}b", &[true, true, true, true, true]),
             // Consecutive identical special spaces join; distinct special spaces split.
             (
-                "a\u{a0}\u{a0}\u{2002}\u{2003}b",
-                &[true, true, false, true, true, true],
+                "a\u{a0}\u{a0}\u{2002}\u{2003}\u{3000}\u{3000}b",
+                &[true, true, false, true, true, true, false, true],
             ),
             // Non-breaking hyphen joins copies of itself and splits from ASCII hyphen-minus.
             (

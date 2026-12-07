@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 use super::image::{ImageError, image_file};
 use super::{
     At, Comment, EditLimits, Inline, NewRelationship, Operation, Path, PathError, Payload,
-    Position, Verb,
+    Position, TrackChanges, Verb,
 };
 use crate::{Address, AddressError};
 
@@ -29,6 +29,8 @@ use crate::{Address, AddressError};
 pub(super) enum FieldType {
     /// A text: a JSON string.
     Text,
+    /// A JSON boolean.
+    Bool,
     /// One of these words: a JSON string.
     Word(&'static [&'static str]),
     /// An object of these fields.
@@ -49,10 +51,22 @@ pub(super) struct Field {
 }
 
 /// The verbs, in the order in which a message names them.
-const VERBS: [Verb; 3] = [Verb::Add, Verb::Replace, Verb::Remove];
+const VERBS: [Verb; 5] = [
+    Verb::Add,
+    Verb::Replace,
+    Verb::Remove,
+    Verb::Accept,
+    Verb::Reject,
+];
 
 /// The names of the verbs.
-const VERB_NAMES: &[&str] = &[Verb::Add.name(), Verb::Replace.name(), Verb::Remove.name()];
+const VERB_NAMES: &[&str] = &[
+    Verb::Add.name(),
+    Verb::Replace.name(),
+    Verb::Remove.name(),
+    Verb::Accept.name(),
+    Verb::Reject.name(),
+];
 
 /// The positions of an `add`.
 const POSITIONS: [Position; 4] = [
@@ -76,7 +90,7 @@ pub(super) const FIELDS: &[Field] = &[
         name: "op",
         value: FieldType::Word(VERB_NAMES),
         required: true,
-        meaning: "The verb, after XML Patch (RFC 5261): add puts new content next to or inside an element, an attribute, text next to a range of text, a typed payload or a part; replace replaces a node, a range of text or a part; remove removes one.",
+        meaning: "The verb, after XML Patch (RFC 5261): add puts new content next to or inside an element, an attribute, text next to a range of text, a typed payload or a part; replace replaces a node, a range of text or a part; remove removes one; accept and reject resolve tracked revisions.",
     },
     Field {
         name: "part",
@@ -88,7 +102,7 @@ pub(super) const FIELDS: &[Field] = &[
         name: "at",
         value: FieldType::Text,
         required: false,
-        meaning: "The node: the address of a block of the body, such as p12, t2/r4 or t2/r4/c1/p1, or a path in the part from its root element, such as w:document/w:body/w:p[3]/w:pPr/w:jc/@w:val, whose steps are element names with an optional [N] from 1 or [@name='value'], after / for a child or // for an element at any depth, and whose last step may be @name for an attribute or text() for an element's text. Each step must match exactly one element. Copy it from read.",
+        meaning: "The node or review target: the address of a block of the body, such as p12, t2/r4 or t2/r4/c1/p1, a path in the part from its root element, such as w:document/w:body/w:p[3]/w:pPr/w:jc/@w:val, revision:<id> / revisions for accept and reject, or comment:<id> for comment reply, resolve and delete.",
     },
     Field {
         name: "text",
@@ -118,7 +132,13 @@ pub(super) const FIELDS: &[Field] = &[
         name: "comment",
         value: FieldType::Object(COMMENT_FIELDS),
         required: false,
-        meaning: "A typed payload in place of value: a comment (w:comment) on the paragraph at at, or on its range of text; add only.",
+        meaning: "A typed payload in place of value: a comment (w:comment) on the paragraph at at, on its range of text, or a reply when at is comment:<id>; add only.",
+    },
+    Field {
+        name: "resolved",
+        value: FieldType::Bool,
+        required: false,
+        meaning: "A typed payload in place of value: sets whether the comment thread at comment:<id> is resolved (w15:done); replace only.",
     },
     Field {
         name: "inline",
@@ -212,6 +232,28 @@ const REL_FIELDS: &[Field] = &[
     },
 ];
 
+/// The fields of `track_changes` in the object form of an edit list.
+const TRACK_CHANGES_FIELDS: &[Field] = &[
+    Field {
+        name: "author",
+        value: FieldType::Text,
+        required: false,
+        meaning: "The author recorded on tracked changes; without it, the default author supplied by the caller.",
+    },
+    Field {
+        name: "date",
+        value: FieldType::Text,
+        required: false,
+        meaning: "Optional ISO-8601 UTC timestamp recorded on tracked changes, such as 2026-12-07T09:00:00Z.",
+    },
+    Field {
+        name: "enable_in_settings",
+        value: FieldType::Bool,
+        required: false,
+        meaning: "When true, ensures <w:trackRevisions/> is present in word/settings.xml.",
+    },
+];
+
 /// The title of an edit list's JSON Schema.
 const LIST_TITLE: &str = "Edit list";
 
@@ -224,6 +266,27 @@ const LIST_MEANING: &str = "The patch of a DOCX file after XML Patch (RFC 5261):
 /// and by the plan of the list, such as an `at` that names no node.
 #[must_use]
 pub fn list_schema() -> Value {
+    let array_schema = object([
+        ("type", Value::from("array")),
+        ("items", object_schema(FIELDS, None)),
+    ]);
+    let mut envelope_props = Map::new();
+    envelope_props.insert(
+        "track_changes".to_owned(),
+        object_schema(
+            TRACK_CHANGES_FIELDS,
+            Some("Optional tracked-change authoring settings applied to all content edits in the list."),
+        ),
+    );
+    envelope_props.insert("edits".to_owned(), array_schema.clone());
+    let mut envelope_schema = Map::new();
+    envelope_schema.insert("type".to_owned(), Value::from("object"));
+    envelope_schema.insert("properties".to_owned(), Value::Object(envelope_props));
+    envelope_schema.insert(
+        "required".to_owned(),
+        Value::Array(vec![Value::from("edits")]),
+    );
+    envelope_schema.insert("additionalProperties".to_owned(), Value::Bool(false));
     object([
         (
             "$schema",
@@ -231,8 +294,10 @@ pub fn list_schema() -> Value {
         ),
         ("title", Value::from(LIST_TITLE)),
         ("description", Value::from(LIST_MEANING)),
-        ("type", Value::from("array")),
-        ("items", object_schema(FIELDS, None)),
+        (
+            "oneOf",
+            Value::Array(vec![array_schema, Value::Object(envelope_schema)]),
+        ),
     ])
 }
 
@@ -264,6 +329,10 @@ impl Field {
         match self.value {
             FieldType::Text => object([
                 ("type", Value::from("string")),
+                ("description", Value::from(self.meaning)),
+            ]),
+            FieldType::Bool => object([
+                ("type", Value::from("boolean")),
                 ("description", Value::from(self.meaning)),
             ]),
             FieldType::Word(words) => object([
@@ -494,7 +563,7 @@ impl fmt::Display for EntryFault {
                 Words(POSITION_NAMES)
             ),
             Self::TwoPayloads => f.write_str(
-                "the edit has more than one of value, file, comment and inline: give one",
+                "the edit has more than one of value, file, comment, inline and resolved: give one",
             ),
             Self::NoAuthor => f.write_str(
                 "a comment needs an author: supply a default author or an \"author\" field in the comment",
@@ -512,10 +581,21 @@ impl fmt::Display for EntryFault {
     }
 }
 
+/// A parsed JSON edit list: optional tracked-change authoring settings and the operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParsedList {
+    /// Tracked-change settings from the top-level `"track_changes"` object, when present.
+    pub track_changes: Option<TrackChanges>,
+    /// The parsed operations in order.
+    pub operations: Vec<Operation>,
+}
+
 /// The JSON type of the field `field` of `object`, for a message.
 fn field_type(object: Option<&str>, field: &str) -> &'static str {
     let fields = match object {
         None => FIELDS,
+        Some("track_changes") => TRACK_CHANGES_FIELDS,
         Some(object) => FIELDS
             .iter()
             .find_map(|known| match known.value {
@@ -530,23 +610,25 @@ fn field_type(object: Option<&str>, field: &str) -> &'static str {
         .map(|known| known.value)
     {
         Some(FieldType::Object(_)) => "an object",
+        Some(FieldType::Bool) => "a boolean",
         Some(FieldType::Text | FieldType::Word(_)) | None => "a text",
     }
 }
 
 impl std::error::Error for ListError {}
 
-/// Reads the edit list `json`, with the author and the files of `context`.
+/// Reads the edit list `json` in either its array form (`[ ... ]`) or object form
+/// (`{ "track_changes": { ... }, "edits": [ ... ] }`), with the author and the files of `context`.
 ///
 /// # Errors
 ///
-/// Returns [`ListError`] for a list beyond `limits`, for bytes that are not a JSON list, and for
-/// an entry that is not an operation, with its index.
+/// Returns [`ListError`] for a list beyond `limits`, for bytes that are not a valid JSON edit
+/// list, or for an invalid operation entry with its index.
 pub fn parse(
     json: &[u8],
     limits: &EditLimits,
     context: &ListContext<'_>,
-) -> Result<Vec<Operation>, ListError> {
+) -> Result<ParsedList, ListError> {
     if json.len() > limits.max_list_bytes {
         return Err(ListError::TooLarge {
             limit: limits.max_list_bytes,
@@ -554,21 +636,76 @@ pub fn parse(
     }
     let value: Value =
         serde_json::from_slice(json).map_err(|error| ListError::Json(error.to_string()))?;
-    let Value::Array(entries) = value else {
-        return Err(ListError::NotAList);
+    let (track_changes, entries) = match value {
+        Value::Array(entries) => (None, entries),
+        Value::Object(mut obj) => {
+            if let Some(unknown) = obj
+                .keys()
+                .find(|k| !matches!(k.as_str(), "track_changes" | "edits"))
+            {
+                return Err(ListError::Entry {
+                    index: 0,
+                    fault: EntryFault::UnknownField {
+                        object: None,
+                        field: unknown.clone(),
+                    },
+                });
+            }
+            let track_changes = match obj.remove("track_changes") {
+                None => None,
+                Some(Value::Object(tc)) => Some(
+                    parse_track_changes(&tc, context)
+                        .map_err(|fault| ListError::Entry { index: 0, fault })?,
+                ),
+                Some(_) => {
+                    return Err(ListError::Entry {
+                        index: 0,
+                        fault: EntryFault::NotAnObject {
+                            field: Some("track_changes"),
+                        },
+                    });
+                }
+            };
+            let Some(Value::Array(entries)) = obj.remove("edits") else {
+                return Err(ListError::NotAList);
+            };
+            (track_changes, entries)
+        }
+        _ => return Err(ListError::NotAList),
     };
     if entries.len() > limits.max_edits {
         return Err(ListError::TooManyEdits {
             limit: limits.max_edits,
         });
     }
-    entries
+    let operations = entries
         .iter()
         .enumerate()
         .map(|(index, entry)| {
             operation(entry, limits, context).map_err(|fault| ListError::Entry { index, fault })
         })
-        .collect()
+        .collect::<Result<Vec<Operation>, ListError>>()?;
+    Ok(ParsedList {
+        track_changes,
+        operations,
+    })
+}
+
+/// Parses a `"track_changes"` object from the envelope form of an edit list.
+fn parse_track_changes(
+    fields: &Map<String, Value>,
+    context: &ListContext<'_>,
+) -> Result<TrackChanges, EntryFault> {
+    let object = Some("track_changes");
+    known_fields(fields, TRACK_CHANGES_FIELDS, object)?;
+    let author = optional_text(fields, "author", object)?
+        .or(context.author)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(EntryFault::NoAuthor)?;
+    let mut tc = TrackChanges::new(author.to_owned());
+    tc.date = optional_text(fields, "date", object)?.map(str::to_owned);
+    tc.enable_in_settings = optional_bool(fields, "enable_in_settings", object)?.unwrap_or(false);
+    Ok(tc)
 }
 
 /// The operation of one entry.
@@ -610,30 +747,57 @@ fn operation(
             ))
         })
         .transpose()?;
-    let payloads = ["value", "file", "comment", "inline"]
+    let payloads = ["value", "file", "comment", "inline", "resolved"]
         .iter()
         .filter(|field| fields.contains_key(**field))
         .count();
     if payloads > 1 {
         return Err(EntryFault::TwoPayloads);
     }
-    operation.payload = if let Some(value) = optional_text(fields, "value", None)? {
-        Some(Payload::Value(value.to_owned()))
-    } else if let Some(file) = optional_text(fields, "file", None)? {
-        Some(Payload::File(read_file(file, "file", limits, context)?))
-    } else if let Some(comment_fields) = optional_object(fields, "comment", COMMENT_FIELDS)? {
-        Some(Payload::Comment(comment(comment_fields, context)?))
-    } else if let Some(inline_fields) = optional_object(fields, "inline", INLINE_FIELDS)? {
-        Some(Payload::Inline(inline(inline_fields, limits, context)?))
-    } else {
-        None
-    };
+    operation.payload = parse_payload(fields, limits, context)?;
     Ok(operation)
 }
 
-/// The node of an `at`: an address when it has the form of one, else a path.
+fn parse_payload(
+    fields: &Map<String, Value>,
+    limits: &EditLimits,
+    context: &ListContext<'_>,
+) -> Result<Option<Payload>, EntryFault> {
+    if let Some(value) = optional_text(fields, "value", None)? {
+        Ok(Some(Payload::Value(value.to_owned())))
+    } else if let Some(file) = optional_text(fields, "file", None)? {
+        Ok(Some(Payload::File(read_file(
+            file, "file", limits, context,
+        )?)))
+    } else if let Some(comment_fields) = optional_object(fields, "comment", COMMENT_FIELDS)? {
+        Ok(Some(Payload::Comment(comment(comment_fields, context)?)))
+    } else if let Some(inline_fields) = optional_object(fields, "inline", INLINE_FIELDS)? {
+        Ok(Some(Payload::Inline(inline(
+            inline_fields,
+            limits,
+            context,
+        )?)))
+    } else if let Some(resolved) = optional_bool(fields, "resolved", None)? {
+        Ok(Some(Payload::Resolved(resolved)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// The node or review target of an `at`: `revisions`, `revision:<id>`, `comment:<id>`,
+/// an address when it has the form of one, else a path.
 fn at(value: &str) -> Result<At, EntryFault> {
-    if looks_like_address(value) {
+    if value == "revisions" {
+        Ok(At::AllRevisions)
+    } else if let Some(id) = value.strip_prefix("revision:")
+        && !id.is_empty()
+    {
+        Ok(At::Revision(id.to_owned()))
+    } else if let Some(id) = value.strip_prefix("comment:")
+        && !id.is_empty()
+    {
+        Ok(At::Comment(id.to_owned()))
+    } else if looks_like_address(value) {
         value
             .parse::<Address>()
             .map(At::Address)
@@ -662,6 +826,7 @@ fn comment(fields: &Map<String, Value>, context: &ListContext<'_>) -> Result<Com
     let object = Some("comment");
     let author = optional_text(fields, "author", object)?
         .or(context.author)
+        .filter(|value| !value.trim().is_empty())
         .ok_or(EntryFault::NoAuthor)?;
     let mut comment = Comment::new(author.to_owned(), text(fields, "value", object)?.to_owned());
     comment.initials = optional_text(fields, "initials", object)?.map(str::to_owned);
@@ -755,6 +920,23 @@ fn optional_object<'v>(
     };
     known_fields(object, known, Some(name))?;
     Ok(Some(object))
+}
+
+/// The boolean of the field `name` of `object`, if it has it.
+fn optional_bool(
+    fields: &Map<String, Value>,
+    name: &'static str,
+    object: Option<&'static str>,
+) -> Result<Option<bool>, EntryFault> {
+    fields
+        .get(name)
+        .map(|value| {
+            value.as_bool().ok_or(EntryFault::Field {
+                object,
+                field: name,
+            })
+        })
+        .transpose()
 }
 
 /// The text of the field `name` of `object`, if it has it.

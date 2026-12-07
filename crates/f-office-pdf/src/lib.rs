@@ -407,7 +407,7 @@ pub(crate) fn upright_start(
     turn: paint::Turn,
     anchor: Anchor,
     origin: &paint::Glyph,
-) -> (f32, f32) {
+) -> (f64, f64) {
     let [xx, yx, xy, yy] = [turn.xx, turn.yx, turn.xy, turn.yy].map(i64::from);
     let (dx, dy) = (
         (origin.x - anchor.x).points_f64(),
@@ -415,13 +415,13 @@ pub(crate) fn upright_start(
     );
     let determinant = xx * yy - xy * yx;
     if determinant == 0 {
-        return (to_f32(dx), to_f32(dy));
+        return (dx, dy);
     }
     let [xx, yx, xy, yy, determinant] = [xx, yx, xy, yy, determinant].map(exact_count);
     let scale = f64::from(paint::Turn::SCALE);
     (
-        to_f32((yy * dx - xy * dy) * scale / determinant),
-        to_f32((xx * dy - yx * dx) * scale / determinant),
+        (yy * dx - xy * dy) * scale / determinant,
+        (xx * dy - yx * dx) * scale / determinant,
     )
 }
 

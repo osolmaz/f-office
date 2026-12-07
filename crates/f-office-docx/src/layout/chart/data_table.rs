@@ -107,7 +107,7 @@ impl Layout<'_> {
     ) -> Option<Vec<Item>> {
         let metrics = self.data_table_metrics(chart, table)?;
         let stub_left = if chart.plot_place == PlotPlace::Automatic {
-            let left_legend = if chart.legend == Some(LegendPlace::Left) {
+            let left_legend = if !chart.legend_overlay && chart.legend == Some(LegendPlace::Left) {
                 let legend_lines = self.legend_lines(chart)?;
                 self.side_legend(chart, legend_lines)?
             } else {

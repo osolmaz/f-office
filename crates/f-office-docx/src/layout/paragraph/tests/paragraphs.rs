@@ -2868,13 +2868,13 @@ fn ends_the_underline_of_a_run_at_a_tab_of_another_run() {
     // Two lines, one under each text, and none under the tab between them.
     let split = lines(&body);
     assert_eq!(split.len(), 2, "{split:?}");
-    // An underlined tab draws its own line, which joins the two.
+    // An underlined tab merges with the two underlined runs into one continuous underline.
     let joined = lines(&body.replace(
         "<w:r><w:tab/></w:r>",
         &format!("<w:r>{underlined}<w:tab/></w:r>"),
     ));
-    assert_eq!(joined.len(), 3, "{joined:?}");
-    assert!(joined.iter().sum::<i64>() > split.iter().sum::<i64>());
+    assert_eq!(joined.len(), 1, "{joined:?}");
+    assert!(joined[0] > split.iter().sum::<i64>());
 }
 
 #[test]
@@ -3547,6 +3547,49 @@ fn a_centered_right_to_left_paragraph_puts_only_its_last_line_on_dots() {
 }
 
 #[test]
+fn rtl_character_spacing_stays_outside_own_span_and_steps_separately() {
+    // Two start-aligned right-to-left Hebrew lines in 12 pt: one with w:spacing="0" and one with
+    // w:spacing="-25" (-1.25 pt = -10.417 dots at 600 DPI). The first glyph in reading order
+    // (visually rightmost) must stay anchored at the right margin rather than shifting by
+    // -snap(spacing), and each reading-order step between glyphs must separate the glyph's own
+    // advance from w:spacing via `GlyphExtra`.
+    let make_para = |spacing: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:bidi/></w:pPr><w:r><w:rPr><w:rtl/>{spacing}<w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>&#x05D0;&#x05D1;&#x05D2;&#x05D0;&#x05D1;&#x05D2;</w:t></w:r></w:p>"#
+        )
+    };
+    let package = letter_page(&(make_para("") + &make_para(r#"<w:spacing w:val="-25"/>"#)));
+    let targets = right_to_left_whole_dots_targets();
+    assert_ne!(targets, []);
+    for (target, dot) in targets {
+        let lines = letter_lines(&package, target, &HEBREW);
+        assert_eq!(lines.len(), 2, "{target}");
+        let (plain, spaced) = (&lines[0], &lines[1]);
+        assert_eq!(plain.len(), 6, "{target}");
+        assert_eq!(spaced.len(), 6, "{target}");
+        // Rightmost glyph (reading-order first) keeps its margin anchor when w:spacing changes:
+        // previously `own` included `glyph.spacing`, shifting it by +10 dots (+1.20 pt).
+        let right_diff = (spaced[5] - plain[5]).abs();
+        assert!(
+            right_diff <= dot,
+            "{target}: rightmost glyph shifted by {} dots (plain={}, spaced={})",
+            right_diff / dot,
+            plain[5],
+            spaced[5]
+        );
+        // Each adjacent step in the spaced line shrinks by ~10 dots (-1.25 pt) compared with the
+        // plain line.
+        let plain_span = plain[5] - plain[0];
+        let spaced_span = spaced[5] - spaced[0];
+        let shrink_dots = (plain_span - spaced_span) / dot;
+        assert!(
+            (48..=54).contains(&shrink_dots),
+            "{target}: expected ~52 dots shrink across 5 steps, got {shrink_dots}"
+        );
+    }
+}
+
+#[test]
 fn the_spaces_that_start_a_start_aligned_right_to_left_line_keep_their_room() {
     // A start-aligned right-to-left paragraph of two lines at 9.5 pt that starts with two
     // spaces. They lie at the right end of its first line, which moves by the free whole dots
@@ -4127,6 +4170,32 @@ fn moves_the_scripts_of_one_base_apart_by_halves_of_the_shortfall_of_their_gap()
     let drop = sub - base - dots(pt(10), 418, 2048);
     let rise = base - sup - dots(pt(10), 750, 2048);
     assert!(drop > 0 && (drop - rise).abs() <= 2, "{drop} {rise}");
+}
+
+#[test]
+fn inline_fraction_bar_face_contributes_to_multiple_line_spacing() {
+    let math = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+    let sz40 = r#"<w:rPr><w:sz w:val="40"/><w:szCs w:val="40"/></w:rPr>"#;
+    let frac = format!(
+        "<m:f><m:fPr><m:ctrlPr>{sz40}</m:ctrlPr></m:fPr><m:num><m:r>{sz40}<m:t>a</m:t></m:r></m:num><m:den><m:r>{sz40}<m:t>b</m:t></m:r></m:den></m:f>"
+    );
+    let step = |line: i64| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:line="{line}" w:lineRule="auto"/></w:pPr><w:r><w:t>A</w:t></w:r><m:oMath xmlns:m="{math}">{frac}</m:oMath></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p>"#
+        );
+        let list = lay_out(&body, "", None);
+        find(&list, 'B').2 - find(&list, 'A').2
+    };
+    let single = step(240);
+    let one_and_half = step(360);
+    // At 1.5x multiple spacing, the 20 pt fraction bar face adds 0.5x of a 20 pt line (~10+ pt),
+    // significantly more than 0.5x of the 10 pt text run (~5-6 pt).
+    let pt = |points: i64| f_office_units::div_round(points * Length::UNITS_PER_POINT, DOT);
+    assert!(
+        one_and_half - single > pt(9),
+        "expected >9 pt extra for 20 pt fraction at 1.5x, got {} dots",
+        one_and_half - single
+    );
 }
 
 #[test]

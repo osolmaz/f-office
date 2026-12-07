@@ -19,7 +19,7 @@ mod if_fields;
 mod incremental_state;
 mod line;
 mod line_text;
-mod markup;
+pub(crate) mod markup;
 mod measure;
 mod metafile;
 mod notes;
@@ -112,6 +112,11 @@ pub struct Context<'a> {
     pub deleted_cell_label: ParagraphId,
     /// The pictures of the art page borders that the caller gives.
     pub art: &'a crate::ArtPictures,
+    /// Active markup display mode for this layout pass.
+    pub markup_mode: crate::revisions::MarkupMode,
+    /// Configured proofing languages for automatic hyphenation, or `None` to use the target's
+    /// default language set.
+    pub proofing_languages: Option<&'a [f_office_hyphenate::Language]>,
 }
 
 impl Context<'_> {
@@ -988,6 +993,8 @@ enum StoryKind {
     /// A separator of the footnotes: above a page's footnotes, or above the part of a
     /// footnote that goes on.
     NoteSeparator(notes::Separator),
+    /// The continuation notice at the foot of a footnote area that continues onto the next page.
+    FootnoteContinuationNotice,
     /// The endnotes' continuation separator, at the top of a page that the endnotes go on to.
     EndnoteContinuation,
     /// The continuation notice at the foot of an endnote page that continues onto the next page.
@@ -1047,7 +1054,8 @@ impl StoryKind {
             }
             Self::Footnote { id } => Some(output::StoryKey::Footnote(*id)),
             Self::NoteSeparator(separator) => Some(output::StoryKey::Separator(*separator)),
-            Self::EndnoteContinuation
+            Self::FootnoteContinuationNotice
+            | Self::EndnoteContinuation
             | Self::EndnoteContinuationNotice
             | Self::Frame { .. }
             | Self::TextBox { .. }
@@ -1084,7 +1092,7 @@ impl StoryKind {
         match self {
             Self::Header { .. } => Some(LineStory::Header),
             Self::Footer { .. } => Some(LineStory::Footer),
-            Self::Footnote { .. } => Some(LineStory::Footnote),
+            Self::Footnote { .. } | Self::FootnoteContinuationNotice => Some(LineStory::Footnote),
             Self::TextBox { .. } => Some(LineStory::TextBox),
             Self::Frame { .. } | Self::EndnoteContinuationNotice => Some(LineStory::Body),
             Self::NoteSeparator(_) | Self::EndnoteContinuation | Self::Balloon => None,
@@ -1559,10 +1567,10 @@ pub struct Layout<'a> {
     /// The page and the index in its items of the change bar beside the last line of the
     /// paragraph being laid out, which reaches down past the paragraph's bottom border.
     last_bar: Option<(usize, usize)>,
-    /// The page and the column of the paragraph being laid out, and where its part there
-    /// starts in its text, in UTF-16 code units: Word counts the pieces of the text again from
-    /// the paragraph's first character on each page.
-    text_part: ((usize, usize), u32),
+    /// The page and column of the paragraph being laid out, and where its part on that page
+    /// (`page_from`) and in that column or below a drop cap (`part_from`) start in its text,
+    /// in UTF-16 code units.
+    text_part: ((usize, usize), (u32, u32)),
     /// The text-piece length for the line currently being drawn, or `None` when pre-mode-15
     /// paragraph shading (`w:shd`) or visible borders (`w:pBdr`) omit piece splits.
     text_piece_length: Option<usize>,
@@ -1803,7 +1811,7 @@ impl<'a> Layout<'a> {
             open_frame: None,
             new_page_space: NewPageSpace::Goes,
             last_bar: None,
-            text_part: ((0, 0), 0),
+            text_part: ((0, 0), (0, 0)),
             text_piece_length: None,
             section_index: SectionIndex::FIRST,
             section_first_page: 0,
@@ -1822,11 +1830,15 @@ impl<'a> Layout<'a> {
         let needs_ea_scan = self.settings.full_width_spacing
             == crate::styles::FullWidthSpacing::Twice
             || self.settings.gap_spread == crate::styles::GapSpread::Spread;
+        let default_kind = self
+            .shaper
+            .east_asian_default_kind(self.styles.default_run());
         let has_ea = needs_ea_scan
-            && self
-                .shaper
-                .east_asian_default_kind(self.styles.default_run())
-                == crate::text::EastAsianDefault::LiteralEastAsian
+            && matches!(
+                default_kind,
+                crate::text::EastAsianDefault::LiteralEastAsian
+                    | crate::text::EastAsianDefault::LiteralNonEastAsianCharset
+            )
             && self.blocks_have_east_asian_text(&body.blocks);
         self.east_asian_text = if has_ea {
             BodyEastAsian::Present

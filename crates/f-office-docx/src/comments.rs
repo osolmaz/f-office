@@ -1,12 +1,70 @@
 //! Comments (`word/comments.xml`), which Word prints in balloons beside the page.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
-use f_office_xml::{Document, NodeId};
+use f_office_opc::Package;
+use f_office_xml::{Document, Limits as XmlLimits, NodeId};
 
 use crate::body::{Block, read_story};
-use crate::ns::{W, W14, W15};
+use crate::ns::{self, W, W14, W15};
+use crate::params::MAX_COLLECTED_COMMENTS;
 use crate::reader::PartReader;
+use crate::revisions::PageBox;
+use crate::text_blocks::{Address, TextBlock};
+use crate::text_map::TextMap;
+
+/// One comment exposed through the public review inspection API (`Document::comments()`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CommentInfo {
+    /// The comment's `w:id` attribute.
+    pub id: String,
+    /// The parent comment's `w:id` when this comment is a reply (`commentsExtended.xml`).
+    pub parent_id: Option<String>,
+    /// The comment author (`w:author`).
+    pub author: String,
+    /// Optional author initials (`w:initials`).
+    pub initials: Option<String>,
+    /// Optional ISO 8601 timestamp (`w:date`).
+    pub date: Option<String>,
+    /// Plain text of the comment's paragraphs, joined by `\n`.
+    pub text: String,
+    /// Whether the comment thread is marked resolved (`w15:done="1"` in `commentsExtended.xml`).
+    pub resolved: bool,
+    /// Body address of the anchored paragraph, when anchored in the main body.
+    pub anchor_address: Option<Address>,
+    /// Plain text inside the comment range (`w:commentRangeStart`..`w:commentRangeEnd`), if any.
+    pub anchor_text: Option<String>,
+    /// Bounding boxes on laid-out pages covering the anchored text.
+    pub boxes: Vec<PageBox>,
+}
+
+/// Extended metadata of one comment from `word/commentsExtended.xml` (`w15:commentEx`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommentExEntry {
+    /// The comment's `w14:paraId` of its last paragraph.
+    pub para_id: String,
+    /// The parent comment's `w14:paraId` (`w15:paraIdParent`), when this comment is a reply.
+    pub parent_para_id: Option<String>,
+    /// Whether the comment is marked resolved (`w15:done="1"` or `"true"`).
+    pub resolved: bool,
+}
+
+/// Pre-layout comment record collected from `comments.xml`, `commentsExtended.xml`, and
+/// `document.xml` anchors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawComment {
+    id: String,
+    parent_id: Option<String>,
+    author: String,
+    initials: Option<String>,
+    date: Option<String>,
+    text: String,
+    resolved: bool,
+    anchor_paragraph_span: Option<Range<usize>>,
+    anchor_text: Option<String>,
+}
 
 /// One comment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -157,15 +215,316 @@ fn walk_marks(doc: &Document, node: NodeId, seen: &mut Option<Seen>, out: &mut H
     }
 }
 
-/// Reads the part that links replies (`w15:commentsEx`): the parent paragraph ID of each
-/// comment's last paragraph ID.
-pub fn read_parents(doc: &Document, root: NodeId) -> HashMap<String, String> {
+/// Reads the extended comment entries (`w15:commentsEx`): parent links and resolved flags keyed
+/// by `w15:paraId`.
+pub fn read_extended(doc: &Document, root: NodeId) -> HashMap<String, CommentExEntry> {
     doc.child_elements(root)
         .filter(|n| doc.is(*n, W15, "commentEx"))
         .filter_map(|n| {
-            let id = doc.attribute(n, Some(W15), "paraId")?;
-            let parent = doc.attribute(n, Some(W15), "paraIdParent")?;
-            Some((id.to_owned(), parent.to_owned()))
+            let para_id = doc.attribute(n, Some(W15), "paraId")?.to_owned();
+            let parent_para_id = doc
+                .attribute(n, Some(W15), "paraIdParent")
+                .map(str::to_owned);
+            let resolved = doc
+                .attribute(n, Some(W15), "done")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            Some((
+                para_id.clone(),
+                CommentExEntry {
+                    para_id,
+                    parent_para_id,
+                    resolved,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Reads the part that links replies (`w15:commentsEx`): the parent paragraph ID of each
+/// comment's last paragraph ID.
+pub fn read_parents(doc: &Document, root: NodeId) -> HashMap<String, String> {
+    read_extended(doc, root)
+        .into_iter()
+        .filter_map(|(id, entry)| entry.parent_para_id.map(|parent| (id, parent)))
+        .collect()
+}
+
+/// Anchor location and highlighted text of one comment inside `word/document.xml`.
+#[derive(Default)]
+struct CommentAnchor {
+    paragraph_span: Option<Range<usize>>,
+    text: String,
+}
+
+/// Collects raw comments for inspection without emitting layout warnings.
+pub(crate) fn collect(
+    package: &Package,
+    related: &dyn Fn(&str) -> Option<String>,
+    main_doc: Option<(&Document, NodeId)>,
+    xml_limits: &XmlLimits,
+) -> Vec<RawComment> {
+    let Some(comments_target) = related(ns::REL_COMMENTS) else {
+        return Vec::new();
+    };
+    let Some(comments_bytes) = package.part(&comments_target) else {
+        return Vec::new();
+    };
+    let Ok(comments_doc) =
+        Document::parse_with_aliases(comments_bytes, xml_limits, ns::STRICT_ALIASES)
+    else {
+        return Vec::new();
+    };
+    let Ok(comments_root) = comments_doc.root() else {
+        return Vec::new();
+    };
+    let extended = read_extended_part(package, related, xml_limits);
+    let anchors = main_doc.map_or_default(|(doc, body)| collect_anchors(doc, body));
+    build_raw_comments(&comments_doc, comments_root, &extended, &anchors)
+}
+
+fn read_extended_part(
+    package: &Package,
+    related: &dyn Fn(&str) -> Option<String>,
+    xml_limits: &XmlLimits,
+) -> HashMap<String, CommentExEntry> {
+    let Some(target) = related(ns::REL_COMMENTS_EXTENDED) else {
+        return HashMap::new();
+    };
+    let Some(bytes) = package.part(&target) else {
+        return HashMap::new();
+    };
+    let Ok(doc) = Document::parse_with_aliases(bytes, xml_limits, ns::STRICT_ALIASES) else {
+        return HashMap::new();
+    };
+    let Ok(root) = doc.root() else {
+        return HashMap::new();
+    };
+    read_extended(&doc, root)
+}
+
+fn build_raw_comments(
+    doc: &Document,
+    root: NodeId,
+    extended: &HashMap<String, CommentExEntry>,
+    anchors: &HashMap<String, CommentAnchor>,
+) -> Vec<RawComment> {
+    let mut para_to_id: HashMap<String, String> = HashMap::new();
+    let mut parsed = Vec::new();
+    for node in doc
+        .child_elements(root)
+        .filter(|&n| doc.is(n, W, "comment"))
+        .take(MAX_COLLECTED_COMMENTS)
+    {
+        let Some(id) = doc.attribute(node, Some(W), "id").map(str::to_owned) else {
+            continue;
+        };
+        let para_id = last_comment_para_id(doc, node);
+        if let Some(ref pid) = para_id {
+            para_to_id.insert(pid.clone(), id.clone());
+        }
+        parsed.push((id, node, para_id));
+    }
+    parsed
+        .into_iter()
+        .map(|(id, node, para_id)| {
+            let ex = para_id.as_ref().and_then(|pid| extended.get(pid));
+            let parent_id = ex
+                .and_then(|e| e.parent_para_id.as_ref())
+                .and_then(|pp| para_to_id.get(pp))
+                .cloned();
+            let resolved = ex.is_some_and(|e| e.resolved);
+            let anchor = anchors.get(&id);
+            let anchor_text = anchor
+                .map(|a| a.text.as_str())
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            RawComment {
+                id,
+                parent_id,
+                author: doc
+                    .attribute(node, Some(W), "author")
+                    .unwrap_or("")
+                    .to_owned(),
+                initials: doc.attribute(node, Some(W), "initials").map(str::to_owned),
+                date: doc.attribute(node, Some(W), "date").map(str::to_owned),
+                text: comment_plain_text(doc, node),
+                resolved,
+                anchor_paragraph_span: anchor.and_then(|a| a.paragraph_span.clone()),
+                anchor_text,
+            }
+        })
+        .collect()
+}
+
+fn last_comment_para_id(doc: &Document, comment: NodeId) -> Option<String> {
+    doc.child_elements(comment)
+        .filter(|&n| doc.is(n, W, "p"))
+        .last()
+        .and_then(|p| doc.attribute(p, Some(W14), "paraId"))
+        .map(str::to_owned)
+}
+
+fn comment_plain_text(doc: &Document, comment: NodeId) -> String {
+    let mut paragraphs = Vec::new();
+    for para in doc.child_elements(comment).filter(|&n| doc.is(n, W, "p")) {
+        let mut line = String::new();
+        collect_para_text(doc, para, &mut line);
+        paragraphs.push(line);
+    }
+    paragraphs.join("\n")
+}
+
+fn collect_para_text(doc: &Document, node: NodeId, out: &mut String) {
+    for child in doc.child_elements(node) {
+        if doc.is(child, W, "t") {
+            out.push_str(&doc.text_content(child));
+        } else if doc.is(child, W, "tab") || doc.is(child, W, "ptab") {
+            out.push('\t');
+        } else if doc.is(child, W, "br") || doc.is(child, W, "cr") {
+            out.push('\n');
+        } else if !doc.is(child, W, "rPr") && !doc.is(child, W, "pPr") && !doc.is(child, W, "del") {
+            collect_para_text(doc, child, out);
+        }
+    }
+}
+
+/// Walks `body` collecting each comment's anchor paragraph byte span and highlighted text.
+fn collect_anchors(doc: &Document, body: NodeId) -> HashMap<String, CommentAnchor> {
+    let mut anchors: HashMap<String, CommentAnchor> = HashMap::new();
+    let mut open: Vec<String> = Vec::new();
+    walk_anchors(doc, body, None, &mut open, &mut anchors);
+    anchors
+}
+
+fn walk_anchors(
+    doc: &Document,
+    node: NodeId,
+    enclosing_p: Option<&Range<usize>>,
+    open: &mut Vec<String>,
+    anchors: &mut HashMap<String, CommentAnchor>,
+) {
+    for child in doc.child_elements(node) {
+        let own_p = doc
+            .is(child, W, "p")
+            .then(|| doc.span(child).ok())
+            .flatten();
+        let current_p = own_p.as_ref().or(enclosing_p);
+        if handle_anchor_mark(doc, child, current_p, open, anchors)
+            || append_anchor_leaf(doc, child, open, anchors)
+        {
+            continue;
+        }
+        if !doc.is(child, W, "del") && !doc.is(child, W, "moveFrom") {
+            walk_anchors(doc, child, current_p, open, anchors);
+        }
+    }
+}
+
+fn handle_anchor_mark(
+    doc: &Document,
+    child: NodeId,
+    current_p: Option<&Range<usize>>,
+    open: &mut Vec<String>,
+    anchors: &mut HashMap<String, CommentAnchor>,
+) -> bool {
+    if doc.is(child, W, "commentRangeStart") {
+        if let Some(id) = doc.attribute(child, Some(W), "id") {
+            record_anchor_start(id, current_p, open, anchors);
+        }
+        return true;
+    }
+    if doc.is(child, W, "commentRangeEnd") {
+        if let Some(id) = doc.attribute(child, Some(W), "id") {
+            open.retain(|active| active != id);
+        }
+        return true;
+    }
+    if doc.is(child, W, "commentReference") {
+        if let Some(id) = doc.attribute(child, Some(W), "id") {
+            let entry = anchors.entry(id.to_owned()).or_default();
+            if entry.paragraph_span.is_none() {
+                entry.paragraph_span = current_p.cloned();
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn record_anchor_start(
+    id: &str,
+    current_p: Option<&Range<usize>>,
+    open: &mut Vec<String>,
+    anchors: &mut HashMap<String, CommentAnchor>,
+) {
+    let entry = anchors.entry(id.to_owned()).or_default();
+    if entry.paragraph_span.is_none() {
+        entry.paragraph_span = current_p.cloned();
+    }
+    if !open.iter().any(|existing| existing == id) {
+        open.push(id.to_owned());
+    }
+}
+
+fn append_anchor_leaf(
+    doc: &Document,
+    node: NodeId,
+    open: &[String],
+    anchors: &mut HashMap<String, CommentAnchor>,
+) -> bool {
+    let chunk = if doc.is(node, W, "t") {
+        Some(doc.text_content(node))
+    } else if doc.is(node, W, "tab") || doc.is(node, W, "ptab") {
+        Some("\t".to_owned())
+    } else if doc.is(node, W, "br") || doc.is(node, W, "cr") {
+        Some("\n".to_owned())
+    } else {
+        None
+    };
+    let Some(text) = chunk else {
+        return false;
+    };
+    for id in open {
+        if let Some(entry) = anchors.get_mut(id) {
+            entry.text.push_str(&text);
+        }
+    }
+    true
+}
+
+/// Resolves collected [`RawComment`] records against laid-out `blocks` and `text_map`.
+pub(crate) fn resolve(
+    raw: Vec<RawComment>,
+    blocks: &[TextBlock],
+    text_map: &TextMap,
+) -> Vec<CommentInfo> {
+    let mut by_span: HashMap<Range<usize>, &Address> = HashMap::with_capacity(blocks.len());
+    for block in blocks {
+        if let Some(span) = &block.source {
+            by_span.insert(span.clone(), &block.address);
+        }
+    }
+    raw.into_iter()
+        .map(|item| {
+            let anchor_address = item
+                .anchor_paragraph_span
+                .as_ref()
+                .and_then(|span| by_span.get(span).copied().cloned());
+            let boxes = anchor_address
+                .as_ref()
+                .map_or_default(|addr| text_map.address_boxes(addr, item.anchor_text.as_deref()));
+            CommentInfo {
+                id: item.id,
+                parent_id: item.parent_id,
+                author: item.author,
+                initials: item.initials,
+                date: item.date,
+                text: item.text,
+                resolved: item.resolved,
+                anchor_address,
+                anchor_text: item.anchor_text,
+                boxes,
+            }
         })
         .collect()
 }

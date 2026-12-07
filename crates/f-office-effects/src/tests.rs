@@ -856,3 +856,75 @@ fn refuses_a_stencil_whose_bits_are_short_of_its_pixels() {
     bytes.pop();
     assert_eq!(bytes::read(&bytes), None);
 }
+
+#[test]
+fn draws_stacked_columns_with_zero_cap_walls_and_box_shares_in() {
+    let px = |v: i64| PixelLength::ratio(v, 1).unwrap();
+    let deg = |d: i64| Angle::from_sixty_thousandths(d * 60_000);
+    let mut chart = ColumnChart::new(
+        (deg(15), deg(20)),
+        (px(400), px(200)),
+        px(100),
+        (px(6), px(13)),
+    );
+    chart.walls = [
+        WallSurface::new(Some([146, 146, 146]), Some((px(2), [128, 128, 128]))),
+        WallSurface::new(Some([123, 123, 123]), Some((px(2), [128, 128, 128]))),
+        WallSurface::new(Some([192, 192, 192]), Some((px(2), [128, 128, 128]))),
+    ];
+    chart.columns = vec![
+        Column::new(
+            (px(80), px(160)),
+            px(80),
+            (px(25), px(75)),
+            [[68, 114, 196], [52, 87, 149], [44, 73, 125]],
+        ),
+        Column::new(
+            (px(80), px(160)),
+            px(60),
+            (px(25), px(75)),
+            [[237, 125, 49], [181, 95, 37], [152, 80, 31]],
+        )
+        .with_bottom(px(80)),
+        // Zero-height segment paints its flat top cap over the lower segment.
+        Column::new(
+            (px(220), px(300)),
+            px(100),
+            (px(25), px(75)),
+            [[68, 114, 196], [52, 87, 149], [44, 73, 125]],
+        ),
+        Column::new(
+            (px(220), px(300)),
+            PixelLength::ZERO,
+            (px(25), px(75)),
+            [[237, 125, 49], [181, 95, 37], [152, 80, 31]],
+        )
+        .with_bottom(px(100)),
+    ];
+    let (w_share, h_share) = chart.box_shares_in((px(400), px(400))).unwrap();
+    assert_eq!(w_share.hundred_thousandths(), 100_000);
+    assert!(h_share.hundred_thousandths() < 100_000);
+
+    let picture = Picture {
+        width: 400,
+        height: 240,
+        scene: Scene::Columns(chart),
+    };
+    let bytes = picture.encode();
+    assert_eq!(bytes::read(&bytes), Some(picture.clone()));
+    let drawn = draw(&bytes, u64::MAX).unwrap();
+    let sample = |x: i64, y: i64| {
+        pixel_at(
+            &drawn.pixels,
+            drawn.width,
+            front_place(&picture, (x * 2, y * 2)),
+        )
+    };
+    // Back wall fill right of columns (x=360, y=150) has back wall color [192, 192, 192].
+    assert_eq!(sample(360, 150), [192, 192, 192, 255]);
+    // Lower stacked segment front (x=120, y=40) has blue, upper segment front (x=120, y=120) has orange.
+    assert_eq!(sample(120, 40), [68, 114, 196, 255]);
+    assert_eq!(sample(120, 120), [237, 125, 49, 255]);
+    // Zero-height segment's flat top cap paints orange top tone [181, 95, 37] over the blue column.
+    assert_eq!(sample(270, 110), [181, 95, 37, 255]);
+}

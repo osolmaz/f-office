@@ -191,7 +191,7 @@ F-Office is early work (`0.x`), and its public API may evolve before `1.0`.
 |  5  | Comments and tracked changes                                                     |   ⚠️   |
 |  6  | East Asian text layout                                                           |   ⚠️   |
 |  7  | Drop-in `<f-office-docs>` Web Component (`@f-office/docs`)                       |   ✅   |
-|  8  | Other suite products (F-Office Sheets / XLSX, F-Office Slides / PPTX)            |   ❌   |
+|  8  | Other suite products (F-Office Sheets / XLSX, F-Office Slides / PPTX)            | <abbr title="Because the author does not have AI psychosis and chooses quality over quantity">Not a priority</abbr> |
 
 ## License
 

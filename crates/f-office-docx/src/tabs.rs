@@ -5,6 +5,26 @@ use f_office_units::{Length, div_round_i128, saturated};
 use crate::params;
 use crate::props::{TabKind, TabStop};
 
+/// Whether a paragraph's sole decimal tab stop fires implicitly on each line (table cells).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DecimalTabMode {
+    /// Only explicit `<w:tab/>` runs align to stops.
+    #[default]
+    ExplicitOnly,
+    /// Table-cell paragraph whose sole non-clear tab mark is a decimal stop.
+    ImplicitCell,
+}
+
+/// Paragraph reading direction for decimal-tab alignment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TabDirection {
+    /// Left-to-right paragraph (`w:bidi` unset or false).
+    #[default]
+    LeftToRight,
+    /// Right-to-left paragraph (`w:bidi` true).
+    RightToLeft,
+}
+
 /// The tab stops of one paragraph, measured from the left edge of the text column (or from
 /// `origin` when a left floating wrap shifts custom and default tab stops before mode 15).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +36,8 @@ pub struct Tabs {
     origin: Length,
     indent_after_custom: bool,
     truncates_negative_default: bool,
+    decimal_mode: DecimalTabMode,
+    direction: TabDirection,
 }
 
 impl Tabs {
@@ -35,6 +57,8 @@ impl Tabs {
             origin: Length::ZERO,
             indent_after_custom: false,
             truncates_negative_default: false,
+            decimal_mode: DecimalTabMode::ExplicitOnly,
+            direction: TabDirection::LeftToRight,
         }
     }
 
@@ -122,6 +146,68 @@ impl Tabs {
         self
     }
 
+    /// Enables implicit decimal tab alignment at the start of every line (table-cell paragraph
+    /// whose sole tab mark is a decimal stop).
+    #[must_use]
+    pub(crate) const fn with_implicit_decimal(mut self) -> Self {
+        self.decimal_mode = DecimalTabMode::ImplicitCell;
+        self
+    }
+
+    /// Marks the paragraph as right-to-left (`w:bidi`) so decimal tabs align LTR numeric
+    /// segments against the stop from the right edge.
+    #[must_use]
+    pub(crate) const fn with_right_to_left(mut self) -> Self {
+        self.direction = TabDirection::RightToLeft;
+        self
+    }
+
+    /// Whether the paragraph is right-to-left (`w:bidi`).
+    #[must_use]
+    pub(crate) const fn is_right_to_left(&self) -> bool {
+        matches!(self.direction, TabDirection::RightToLeft)
+    }
+
+    /// The implicit decimal stop (without leader, adjusted for any shifted origin) when this
+    /// paragraph has implicit cell decimal alignment enabled.
+    #[must_use]
+    pub(crate) fn implicit_decimal_stop(&self) -> Option<TabStop> {
+        if self.decimal_mode != DecimalTabMode::ImplicitCell {
+            return None;
+        }
+        let [stop] = self.stops.as_slice() else {
+            return None;
+        };
+        (stop.kind == TabKind::Decimal).then(|| TabStop {
+            leader: None,
+            ..self.placed_custom(*stop)
+        })
+    }
+
+    /// The stop for an explicit `<w:tab/>` at `from`, treating an exact default tab stop as
+    /// zero-advance when `at_implicit_decimal` is true (Word keeps an explicit tab at the stop
+    /// when the implicit decimal stop lies on a default tab multiple, while advancing to the next
+    /// default stop otherwise).
+    #[must_use]
+    pub(crate) fn next_stop_for_tab(
+        &self,
+        from: Length,
+        inclusive: bool,
+        at_implicit_decimal: bool,
+    ) -> (TabStop, bool) {
+        if at_implicit_decimal && self.is_default_stop(from) {
+            return (
+                TabStop {
+                    position: from,
+                    kind: TabKind::Left,
+                    leader: None,
+                },
+                true,
+            );
+        }
+        self.next_stop_from(from, inclusive)
+    }
+
     /// Measures custom and default tab stops from `origin` (leaving the column-relative hanging
     /// indent stop unshifted) when a left floating wrap narrows a line before compatibility mode
     /// 15.
@@ -133,6 +219,22 @@ impl Tabs {
         TabStop {
             position: stop.position + self.origin,
             ..stop
+        }
+    }
+
+    fn is_default_stop(&self, from: Length) -> bool {
+        let rel = from - self.origin;
+        if let Some(parts) = self.default_parts.filter(|&p| p > 0) {
+            let per_point = i128::from(params::HEIGHT_PARTS_PER_POINT);
+            let step_scaled = i128::from(parts) * i128::from(Length::UNITS_PER_POINT);
+            let rel_scaled = i128::from(rel.units()) * per_point;
+            let steps = rel_scaled.div_euclid(step_scaled);
+            let units = div_round_i128(steps * step_scaled, per_point);
+            units == i128::from(rel.units())
+        } else if self.default > Length::ZERO {
+            rel.units().rem_euclid(self.default.units()) == 0
+        } else {
+            false
         }
     }
 
@@ -356,5 +458,50 @@ mod tests {
             .next(Length::from_units(850 * 15 * Length::UNITS_PER_TWIP + 6000))
             .position;
         assert_eq!(stop_851.units(), 851 * 15 * Length::UNITS_PER_TWIP);
+    }
+
+    #[test]
+    fn implicit_decimal_stop_strips_leader_and_handles_explicit_tab_at_default_multiple() {
+        let dec = TabStop {
+            position: Length::from_units(1440),
+            kind: TabKind::Decimal,
+            leader: Some('.'),
+        };
+        let mut tabs = Tabs::new([dec], Length::from_units(720), None).with_implicit_decimal();
+        assert_eq!(
+            tabs.implicit_decimal_stop(),
+            Some(TabStop {
+                position: Length::from_units(1440),
+                kind: TabKind::Decimal,
+                leader: None,
+            })
+        );
+        // At an exact default multiple right after the implicit decimal stop, an explicit tab
+        // stays at that position (advance 0); without `at_implicit_decimal` it advances to 2160.
+        assert_eq!(
+            tabs.next_stop_for_tab(Length::from_units(1440), false, true),
+            (stop(1440, TabKind::Left), true)
+        );
+        assert_eq!(
+            tabs.next_stop_for_tab(Length::from_units(1440), false, false),
+            (stop(2160, TabKind::Left), true)
+        );
+        // At a non-default-multiple decimal stop (1000), an explicit tab advances to 1440.
+        let non_mult = Tabs::new(
+            [stop(1000, TabKind::Decimal)],
+            Length::from_units(720),
+            None,
+        )
+        .with_implicit_decimal();
+        assert_eq!(
+            non_mult.next_stop_for_tab(Length::from_units(1000), false, true),
+            (stop(1440, TabKind::Left), true)
+        );
+        // Origin shifts apply to the implicit decimal stop too.
+        tabs.shift_origin(Length::from_units(100));
+        assert_eq!(
+            tabs.implicit_decimal_stop().map(|s| s.position.units()),
+            Some(1540)
+        );
     }
 }

@@ -39,10 +39,16 @@ fn holds_each_command_argument_and_option_of_the_tree() {
     );
     let names: Vec<String> = commands(&root).map(heading).collect();
     let mut expected = vec![
-        "new", "convert", "read", "edit", "check", "diff", "config", "skill", "report", "update",
+        "new", "convert", "read", "edit", "redline", "check", "diff", "config", "skill", "report",
+        "update",
     ];
     if cfg!(feature = "mcp") {
         expected.push("mcp");
+    }
+    if cfg!(feature = "serve") {
+        expected.push("serve");
+        expected.push("open");
+        expected.push("link");
     }
     let expected: Vec<String> = (expected.into_iter())
         .map(|name| format!("foffice {name}"))

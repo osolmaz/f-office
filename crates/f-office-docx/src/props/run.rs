@@ -1,7 +1,5 @@
 //! Run properties (`w:rPr`): fonts, sizes, character formats and text effects.
 
-use std::num::NonZeroU32;
-
 use f_office_drawingml::color::{ColorNames, DrawColor};
 use f_office_drawingml::gradient::LinearGradient;
 use f_office_units::Length;
@@ -9,8 +7,8 @@ use f_office_units::scale::DRAWING_WHOLE;
 use f_office_xml::NodeId;
 use f_office_xml::enumeration::{Case, Values, another, own};
 
-use super::border::{BORDER_LINE, LineStyle};
-use super::color::{HIGHLIGHT, parse_color, read_text_color};
+use super::border::{BORDER_LINE, Border, LineStyle};
+use super::color::{HIGHLIGHT, parse_color, read_text_color, read_underline_color};
 use super::{Color, SetIn, overlay, read_shading};
 use crate::ns::{W, W14};
 use crate::on_off::{self, off_also_for_none};
@@ -62,10 +60,15 @@ pub struct RunProps {
     pub italic: Option<bool>,
     /// Font size in half-points.
     pub size: Option<i64>,
+    /// Exact font size when finer than half-points (e.g. chart titles scaled by `1.2 * S`).
+    pub(crate) exact_size: Option<Length>,
     /// Text color.
     pub color: Option<Color>,
     /// The underline (`w:u`): its kind, or [`Underline::None`].
     pub underline: Option<Underline>,
+    /// The underline color (`w:u w:color`, `w:themeColor`, `w:themeTint`, `w:themeShade`).
+    /// Cascades independently of [`Self::underline`]; [`Color::Auto`] uses the run's text color.
+    pub underline_color: Option<Color>,
     /// The line through the text: a single one (`w:strike`), a double one (`w:dstrike`), or
     /// none.
     pub strike: Option<Strike>,
@@ -177,16 +180,24 @@ pub struct RunProps {
     /// Whether the text of the run uses the document character grid (`w:rPr/w:snapToGrid`);
     /// `None` means on.
     pub snap_to_grid: Option<bool>,
-    /// Whether the run carries an active character border (`w:rPr/w:bdr` with a line style other
-    /// than `none`/`nil` or with `w:frame="1"`), under which Word for Windows writes each space
-    /// as its own PDF text object.
-    pub(crate) bordered: Option<bool>,
-    /// Vertical room added above and below a non-blank run by its character border (`w:rPr/w:bdr`),
-    /// stored as `half_emus + 1` in 4 bytes so [`RunProps`] stays compact.
-    pub(crate) border_room: Option<NonZeroU32>,
+    /// Inline character border (`w:rPr/w:bdr`), when explicitly set at this cascade level.
+    pub(crate) border: Option<Box<RunBorderSpec>>,
+    /// Run fit-to-width (`w:rPr/w:fitText`), when explicitly set at this cascade level.
+    pub(crate) fit_text: Option<FitText>,
     /// The properties that show a feature that F-Office does not draw, which the layout warns
     /// of where the run draws text.
     pub unsupported: UnsupportedProperties,
+}
+
+/// A target width that a run (or adjacent runs sharing [`Self::id`]) fits into (`w:rPr/w:fitText`,
+/// ECMA-376 Part 1, 17.3.2.14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FitText {
+    /// The target width (`w:val`). Zero disables an inherited fit-to-width.
+    pub(crate) width: Length,
+    /// Grouping identifier (`w:id`), defaulting to `0` when omitted; adjacent runs with the same
+    /// identifier fit together into the first run's width.
+    pub(crate) id: i64,
 }
 
 /// The class of a bidi language (`w:lang w:bidi`) for the order of a number in a sequence
@@ -593,6 +604,10 @@ pub enum MathStep {
     Numerator,
     /// The denominator of a stacked fraction (`m:den`).
     Denominator,
+    /// The top of a barless stacked fraction (`m:f` with `m:type="noBar"`).
+    StackTop,
+    /// The bottom of a barless stacked fraction (`m:f` with `m:type="noBar"`).
+    StackBottom,
     /// The degree of a radical (`m:deg`), in script-script style at any depth, which the
     /// layout raises once the root sign is chosen.
     Degree,
@@ -664,8 +679,20 @@ impl MathStyle {
                 | MathStep::Limit { .. },
                 _,
             )
-            | (MathStep::Numerator | MathStep::Denominator, Self::Text) => Self::Script,
-            (MathStep::Numerator | MathStep::Denominator, Self::Display) => Self::Text,
+            | (
+                MathStep::Numerator
+                | MathStep::Denominator
+                | MathStep::StackTop
+                | MathStep::StackBottom,
+                Self::Text,
+            ) => Self::Script,
+            (
+                MathStep::Numerator
+                | MathStep::Denominator
+                | MathStep::StackTop
+                | MathStep::StackBottom,
+                Self::Display,
+            ) => Self::Text,
         }
     }
 }
@@ -720,6 +747,8 @@ pub struct MathScript {
     /// Whether the run lies in a structure of the equation, such as a fraction or a delimiter,
     /// with the size that the control properties of the outermost such structure give.
     outermost: OutermostStructure,
+    /// Additional script-level reductions from `<m:argPr><m:argSz m:val="-1"|"-2"/>`.
+    arg_sz_drop: u8,
 }
 
 /// Whether a part of an equation lies in a structure, and the size in half-points that the
@@ -921,14 +950,21 @@ impl MathScript {
         self
     }
 
-    /// The outermost style before any step of this script.
+    /// The outermost style before any step of this script, reduced by any negative `m:argSz`.
     #[must_use]
     pub(crate) fn outermost_style(self) -> MathStyle {
-        if matches!(self.mode, EquationMode::Display) {
+        let mut style = if matches!(self.mode, EquationMode::Display) {
             MathStyle::Display
         } else {
             MathStyle::Text
+        };
+        for _ in 0..self.arg_sz_drop {
+            style = match style {
+                MathStyle::Display | MathStyle::Text => MathStyle::Script,
+                MathStyle::Script | MathStyle::ScriptScript => MathStyle::ScriptScript,
+            };
         }
+        style
     }
 
     /// Sets whether display fractions step down in size (`m:smallFrac`).
@@ -938,6 +974,19 @@ impl MathScript {
         self
     }
 
+    /// Steps the script style down by `drop` additional levels from negative `m:argSz`.
+    #[must_use]
+    pub(crate) const fn with_arg_sz_drop(mut self, drop: u8) -> Self {
+        self.arg_sz_drop = self.arg_sz_drop.saturating_add(drop);
+        self
+    }
+
+    /// Whether this script carries any step or negative `m:argSz` size reduction.
+    #[must_use]
+    pub(crate) fn is_scaled(self) -> bool {
+        self.depth() > 0 || self.arg_sz_drop > 0
+    }
+
     /// The style one step in for this equation: in a display without `m:smallFrac`, stacked
     /// fractions step `Display` to `Text` and keep `Text`, `Script` and `ScriptScript` at their
     /// own size; inline or under `m:smallFrac`, every step follows [`MathStyle::inside`].
@@ -945,7 +994,13 @@ impl MathScript {
     pub(crate) fn step_style(self, style: MathStyle, step: MathStep) -> MathStyle {
         if self.is_display()
             && self.small_frac == SmallFractions::Off
-            && matches!(step, MathStep::Numerator | MathStep::Denominator)
+            && matches!(
+                step,
+                MathStep::Numerator
+                    | MathStep::Denominator
+                    | MathStep::StackTop
+                    | MathStep::StackBottom
+            )
         {
             match style {
                 MathStyle::Display => MathStyle::Text,
@@ -956,8 +1011,8 @@ impl MathScript {
         }
     }
 
-    /// The style of the run's part: display or text style at the outermost level, and the
-    /// style that each step in gives.
+    /// The style of the run's part: display or text style at the outermost level (including any
+    /// negative `m:argSz` reduction), and the style that each step in gives.
     #[must_use]
     pub fn style(self) -> MathStyle {
         self.steps().fold(self.outermost_style(), |style, step| {
@@ -1136,8 +1191,10 @@ impl RunProps {
             bold,
             italic,
             size,
+            exact_size,
             color,
             underline,
+            underline_color,
             strike,
             changed,
             shading,
@@ -1181,15 +1238,20 @@ impl RunProps {
             bidi_script,
             bidi_class,
             snap_to_grid,
-            bordered,
-            border_room,
+            border,
+            fit_text,
         );
+    }
+
+    /// Whether the run carries an active character border (visible style or `w:frame="1"`), when
+    /// explicitly set.
+    pub(crate) fn is_bordered(&self) -> Option<bool> {
+        self.border.as_deref().map(|spec| spec.active)
     }
 
     /// The vertical room added above and below a non-blank run by its character border, when set.
     pub(crate) fn border_room_length(&self) -> Option<Length> {
-        self.border_room
-            .map(|room| Length::from_units(i64::from(room.get() - 1)))
+        self.border.as_deref().map(RunBorderSpec::vertical_room)
     }
 
     /// The resolved East Asian script of this run's `w:lang w:eastAsia`, or `None` when unset or
@@ -1321,11 +1383,18 @@ impl RunProps {
         } else {
             other.snap_to_grid
         };
+        let fit = |props: &Self| props.fit_text.filter(|ft| ft.width > Length::ZERO);
+        let fit_text = if fit(self) == fit(other) {
+            self.fit_text
+        } else {
+            other.fit_text
+        };
         if self.bidi_class == other.bidi_class
             && self.unsupported == other.unsupported
             && other.math == math
             && other.east_asian_hint == east_asian_hint
             && other.snap_to_grid == snap_to_grid
+            && other.fit_text == fit_text
         {
             return self == other;
         }
@@ -1335,6 +1404,7 @@ impl RunProps {
             math,
             east_asian_hint,
             snap_to_grid,
+            fit_text,
             ..other.clone()
         };
         *self == measured_alike
@@ -1403,10 +1473,9 @@ impl RunProps {
             "rtl" => self.rtl = Some(off_also_for_none(doc, child)),
             "cs" => self.complex = Some(off_also_for_none(doc, child)),
             "bdr" => {
-                let (bordered, room) = read_run_border(reader, child);
-                self.bordered = Some(bordered);
-                self.border_room = room;
+                self.border = Some(Box::new(read_run_border(reader, child)));
             }
+            "fitText" => self.fit_text = read_fit_text(reader, child),
             "lang" => {
                 if let Some(lang) = doc.attribute(child, Some(W), "eastAsia") {
                     self.east_asian_language = Some(EastAsianLanguage::of(lang));
@@ -1423,7 +1492,7 @@ impl RunProps {
             "smallCaps" => self.small_caps = Some(off_also_for_none(doc, child)),
             "sz" => self.size = reader.font_size(child, "val"),
             "color" => self.color = read_text_color(reader, child),
-            "u" => self.underline = reader.enumeration(child, "val", UNDERLINE),
+            "u" => self.read_underline(reader, child),
             "strike" => {
                 self.strike = Some(Strike::of(Strike::Single, off_also_for_none(doc, child)));
             }
@@ -1454,6 +1523,17 @@ impl RunProps {
             local if doc.is(child, W14, local) => self.read_word_2010(reader, child, local),
             local if doc.is(child, W, local) => self.read_legacy_effect(reader, child, local),
             _ => {}
+        }
+    }
+
+    /// Reads the underline kind (`w:val`) and color (`w:color`, `w:themeColor`, `w:themeTint`,
+    /// `w:themeShade`) of a `w:u` element independently so omitted attributes inherit on overlay.
+    fn read_underline(&mut self, reader: &mut PartReader, child: NodeId) {
+        if let Some(under) = reader.enumeration(child, "val", UNDERLINE) {
+            self.underline = Some(under);
+        }
+        if let Some(color) = read_underline_color(reader, child) {
+            self.underline_color = Some(color);
         }
     }
 
@@ -1739,9 +1819,8 @@ const EMPHASIS_MARKS: [&str; 4] = ["dot", "comma", "circle", "underDot"];
 /// The unsupported property of the run property `node`, a WordprocessingML element of the name
 /// `local`, if it is one, and whether it shows its feature: an outline, a shadow, an emboss or
 /// an imprint that is on (ECMA-376 Part 1, 17.3.2.23, 17.3.2.31, 17.3.2.13, 17.3.2.18), a
-/// double strike that is on (17.3.2.9), a border of a line style other than none (17.3.2.4), a
-/// width to fit the text into above 0 (17.3.2.14), an emphasis mark (17.3.2.12), and two lines
-/// in one or text turned in its line (17.3.2.10).
+/// double strike that is on (17.3.2.9), an emphasis mark (17.3.2.12), and two lines in one or
+/// text turned in its line (17.3.2.10).
 fn unsupported_property(
     reader: &mut PartReader,
     node: NodeId,
@@ -1756,18 +1835,6 @@ fn unsupported_property(
         "emboss" => (UnsupportedProperty::Emboss, on()),
         "imprint" => (UnsupportedProperty::Imprint, on()),
         "dstrike" => (UnsupportedProperty::DoubleStrike, on()),
-        "bdr" => (
-            UnsupportedProperty::Border,
-            value()
-                .and_then(|name| BORDER_LINE.find(name))
-                .is_some_and(|(style, ..)| *style != LineStyle::None),
-        ),
-        "fitText" => (
-            UnsupportedProperty::FitText,
-            reader
-                .twips(node, "val")
-                .is_some_and(|width| width > Length::ZERO),
-        ),
         "em" => (
             UnsupportedProperty::Emphasis,
             value().is_some_and(|mark| EMPHASIS_MARKS.contains(&mark)),
@@ -1963,10 +2030,6 @@ pub enum UnsupportedProperty {
     /// A double strike (`w:dstrike`), which F-Office draws as a single strike on a target
     /// whose quirk `UnderlineForms` is `AllSingle`.
     DoubleStrike,
-    /// A border around the text (`w:bdr`).
-    Border,
-    /// A width that the text is fitted into (`w:fitText`).
-    FitText,
     /// An emphasis mark (`w:em`).
     Emphasis,
     /// Two lines in one or text turned in its line (`w:eastAsianLayout`).
@@ -1982,14 +2045,12 @@ pub enum UnsupportedProperty {
 impl UnsupportedProperty {
     /// Every unsupported property, which the tests read each of.
     #[cfg(test)]
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 14] = [
         Self::Outline,
         Self::Shadow,
         Self::Emboss,
         Self::Imprint,
         Self::DoubleStrike,
-        Self::Border,
-        Self::FitText,
         Self::Emphasis,
         Self::EastAsianLayout,
         Self::Effect(TextEffect::Glow),
@@ -2009,8 +2070,6 @@ impl UnsupportedProperty {
                 Feature::TextEffect
             }
             Self::DoubleStrike => Feature::DoubleStrike,
-            Self::Border => Feature::TextBorder,
-            Self::FitText => Feature::FitText,
             Self::Emphasis | Self::EastAsianLayout => Feature::EastAsianLayout,
             Self::TextFill => Feature::TextFill,
             Self::TextOutlineFill => Feature::TextOutlineFill,
@@ -2205,38 +2264,70 @@ fn transparency(reader: &mut PartReader, node: NodeId) -> Option<i64> {
     )
 }
 
-/// Reads a character border (`w:rPr/w:bdr`), returning whether it is active (a visible line style
-/// or `w:frame="1"`) and the vertical room it adds above and below a non-blank run (encoded as
-/// `half_emus + 1`).
-fn read_run_border(reader: &mut PartReader, node: NodeId) -> (bool, Option<NonZeroU32>) {
+/// Parsed inline character border (`w:rPr/w:bdr`): the resolved border (when a visible line style
+/// or `w:val="none"` with positive `w:space` is present) and whether it is active for PDF space
+/// splitting (visible line style or `w:frame="1"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RunBorderSpec {
+    /// Resolved border for layout padding and box drawing; `None` for `w:val="nil"` or
+    /// `w:val="none"` with zero `w:space`.
+    pub(crate) border: Option<Border>,
+    /// Whether spaces inside the run split into separate PDF text objects (visible style or
+    /// `w:frame="1"`).
+    pub(crate) active: bool,
+}
+
+impl RunBorderSpec {
+    /// Vertical room added above and below a non-blank run by this character border.
+    pub(crate) fn vertical_room(&self) -> Length {
+        self.border
+            .map_or(Length::ZERO, |border| border.total_width() + border.space)
+    }
+}
+
+/// Reads a `w:rPr/w:fitText` element (`w:val` twips measure and optional `w:id`).
+fn read_fit_text(reader: &mut PartReader, node: NodeId) -> Option<FitText> {
+    let width = reader.twips(node, "val")?;
+    let id = reader
+        .doc
+        .attribute(node, Some(W), "id")
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    Some(FitText { width, id })
+}
+
+/// Reads a character border (`w:rPr/w:bdr`).
+fn read_run_border(reader: &mut PartReader, node: NodeId) -> RunBorderSpec {
     let doc = reader.doc;
     let val = doc.attribute(node, Some(W), "val");
     let style = val
         .and_then(|name| BORDER_LINE.find(name))
-        .map(|(style, ..)| *style);
+        .map(|(style, ..)| reader.border_styles().drawn(*style));
     let visible = style.is_some_and(|s| s != LineStyle::None);
     let frame = doc.attribute(node, Some(W), "frame").and_then(on_off::read) == Some(true);
     let space = Length::from_points(reader.whole_number(node, "space").unwrap_or(0))
         .unwrap_or(Length::ZERO);
-    let room = match style {
+    let border = match style {
         Some(style) if style != LineStyle::None => {
             let line = Length::from_eighth_points(reader.whole_number(node, "sz").unwrap_or(0))
                 .unwrap_or(Length::ZERO);
-            let width: Length = super::border::border_parts(style, line)
-                .sizes()
-                .iter()
-                .copied()
-                .sum();
+            let color = read_underline_color(reader, node).unwrap_or(Color::Auto);
+            let dash = super::border::dash_of(doc, node);
             let shadow = doc
                 .attribute(node, Some(W), "shadow")
                 .and_then(on_off::read)
                 == Some(true);
-            let drawn = if shadow { width * 2 } else { width };
-            drawn + space
+            Some(Border {
+                dash,
+                shadow,
+                ..Border::new(super::border::border_parts(style, line), space, color)
+            })
         }
-        _ if val == Some("none") => space,
-        _ => Length::ZERO,
+        _ if val == Some("none") && space > Length::ZERO => Some(Border::none(space)),
+        _ => None,
     };
-    let units = u32::try_from(room.units().max(0)).unwrap_or(u32::MAX);
-    (visible || frame, NonZeroU32::new(units.saturating_add(1)))
+    RunBorderSpec {
+        border,
+        active: visible || frame,
+    }
 }

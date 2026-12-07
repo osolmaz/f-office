@@ -391,13 +391,11 @@ impl Layout<'_> {
         } = self.line_metrics(line, mark, depth);
         let (ascent, descent, whole_single) =
             self.turned_room((ascent, descent, whole_single), size);
-        // On a centered line whose pieces' middles lie on one line, the line ends at the lowest
-        // win bottom of its text, which no whole single line gives.
+        // On an aligned line (`w:textAlignment`), `top` may push above-win-top room past the
+        // unaligned top, and vertical shifts may pull the deepest non-label bottom upward.
         // quirk: CenteredLine::MiddlesShared (src/quirks.rs)
-        let (descent, whole_single) = self
-            .centered_line(line, props)
-            .and_then(|centered| centered.descent)
-            .map_or((descent, whole_single), |descent| (descent, None));
+        let (ascent, descent, whole_single) =
+            self.apply_centered_metrics(line, props, (ascent, descent, whole_single));
         let (ascent, rise, whole_single, lifted) =
             self.object_rise(line, rule, (ascent, descent), (rise, whole_single));
         let text = ascent + descent;
@@ -433,31 +431,19 @@ impl Layout<'_> {
             (ascent, descent, rise, excess, drop, spaced),
             (&mut height, &mut text_height, &mut baseline),
         );
-        if let LineSpacing::Auto(n) = rule
-            && n < LINE
-            && excess > Length::ZERO
-        {
-            (height, baseline) =
-                self.short_multiple_object_box(line, rule, (text, descent), (excess, depth), n);
-        } else {
-            // Below a taller object on the baseline, the descent of the line's text stays in the
-            // line, and the part of a multiple spacing above single spacing comes below it. A line
-            // with no text but spaces keeps the object's height.
-            if let LineSpacing::Auto(n) = rule
-                && excess > Length::ZERO
-                && holds_glyph_besides_white_space(line)
-            {
-                height = height.max(text_below_object(n, (ascent, descent), baseline));
-            }
-            // A line that holds a tall inline object alone keeps the room that Word reserves below
-            // the object: the multiple-spacing room (scaled by the object run's line in mode 15+,
-            // omitted on a soft-wrapped non-last line before mode 15), and an underline's.
-            height =
-                self.object_alone_room(line, mark.1, rule, (descent, excess), (height, baseline));
-            // An object of a lowered run reaches its lowering below the baseline, and the line
-            // holds it below its text's descent, with the part of a multiple spacing above single
-            // spacing below it.
-            height = reaching_below(height, baseline, (depth, above_single(rule, text - lifted)));
+        (height, baseline) = self.adjust_object_box(
+            line,
+            (rule, mark.1),
+            (ascent, descent, excess, depth, lifted),
+            (height, baseline),
+        );
+        if let Some(short) = self.at_least_short_object_line_box(
+            line,
+            props,
+            (rule, border, spaced, mark.1, smartart_tall),
+            (ascent, descent, depth),
+        ) {
+            return short;
         }
         let (height, baseline, grid_ties) = self.on_grid(
             line,
@@ -775,9 +761,15 @@ impl Layout<'_> {
         } = self.collect_line_faces(line, only_blanks);
         let alone = text.is_empty();
         let object_faces = self.object_run_faces(&sizing);
-        // A horizontal rule ends its line, and the paragraph mark sizes the rule's line only
-        // when it stands on it.
-        let mark = mark.filter(|_| last || !self.holds_horizontal_rule(line));
+        // A horizontal rule or a soft-wrapped non-last object-only line ends before the
+        // paragraph mark, so the mark sizes such a line only when it stands on it.
+        let object_only_wrap = matches!(line.end, LineEnd::Wrap | LineEnd::Split)
+            && !line.placed.is_empty()
+            && line
+                .placed
+                .iter()
+                .all(|p| matches!(p.piece, Piece::Object { .. }));
+        let mark = mark.filter(|_| last || !(self.holds_horizontal_rule(line) || object_only_wrap));
         self.fill_empty_line_faces(
             line,
             &sizing,
@@ -888,7 +880,7 @@ impl Layout<'_> {
                 continue;
             }
             sizing.push(placed);
-            let Some(face) = face_of(&placed.piece).filter(|i| !self.inked(*i)) else {
+            let Some(face) = self.line_face(&placed.piece) else {
                 continue;
             };
             faces.push(face);
@@ -916,6 +908,25 @@ impl Layout<'_> {
             text,
             note_faces,
         }
+    }
+
+    /// The non-inked face that `piece` contributes to a line's font height, including an
+    /// outermost unraised fraction bar (`Piece::Bar`) so multiple spacing scales the equation's
+    /// full-size math face even though every run inside the fraction takes ink room.
+    fn line_face(&self, piece: &Piece) -> Option<FaceIndex> {
+        let face = match piece {
+            Piece::Bar { face, .. }
+                if self
+                    .shaper
+                    .faces()
+                    .get(*face)
+                    .is_some_and(|f| !f.math.in_fraction && f.rise == Length::ZERO) =>
+            {
+                Some(*face)
+            }
+            _ => face_of(piece),
+        };
+        face.filter(|i| !self.inked(*i))
     }
 
     /// Maximum bordered ascent and descent contributed by non-whitespace drawn glyphs on `line`:
@@ -1608,6 +1619,7 @@ impl Layout<'_> {
                     | Piece::NoteMarkEnd(_)
                     | Piece::EndnoteMarkEnd(_)
                     | Piece::DropDownEnd(_)
+                    | Piece::BorderPad(_)
                     | Piece::Shift(_)
                     | Piece::Advance(_)
                     | Piece::Bar { .. }
@@ -1757,6 +1769,94 @@ impl Layout<'_> {
             let (base, form) = placed_baseline_and_form(&self.device, at, size, rounding, rests);
             (base, form, size.baseline)
         }
+    }
+
+    /// Adjusts `(height, baseline)` for inline objects: short multiple spacing below single,
+    /// descent and multiple spacing below a tall object, object-alone room, and lowered-run depth.
+    fn adjust_object_box(
+        &self,
+        line: &Line,
+        (rule, last): (LineSpacing, bool),
+        (ascent, descent, excess, depth, lifted): (Length, Length, Length, Length, Length),
+        (mut height, baseline): (Length, Length),
+    ) -> (Length, Length) {
+        let text = ascent + descent;
+        if let LineSpacing::Auto(n) = rule
+            && n < LINE
+            && excess > Length::ZERO
+        {
+            return self.short_multiple_object_box(line, rule, (text, descent), (excess, depth), n);
+        }
+        // Below a taller object on the baseline, the descent of the line's text stays in the
+        // line, and the part of a multiple spacing above single spacing comes below it. A line
+        // with no text but spaces keeps the object's height.
+        if let LineSpacing::Auto(n) = rule
+            && excess > Length::ZERO
+            && holds_glyph_besides_white_space(line)
+        {
+            height = height.max(text_below_object(n, (ascent, descent), baseline));
+        }
+        // A line that holds a tall inline object alone keeps the room that Word reserves below
+        // the object: the multiple-spacing room (scaled by the object run's line in mode 15+,
+        // omitted on a soft-wrapped non-last line before mode 15), and an underline's.
+        height = self.object_alone_room(line, last, rule, (descent, excess), (height, baseline));
+        // An object of a lowered run reaches its lowering below the baseline, and the line
+        // holds it below its text's descent, with the part of a multiple spacing above single
+        // spacing below it.
+        height = reaching_below(height, baseline, (depth, above_single(rule, text - lifted)));
+        (height, baseline)
+    }
+
+    /// Full [`LineBox`] of a line under `LineSpacing::AtLeast(min)` holding only inline objects
+    /// (no non-space glyphs, struts, rules, or math) whose combined height is shorter than the
+    /// font's single line: Word sizes such lines to `min.max(object_height)` without enforcing
+    /// the run or paragraph-mark font height.
+    fn at_least_short_object_line_box(
+        &self,
+        line: &Line,
+        props: &ParaProps,
+        (rule, border, spaced, last, smartart_tall): (LineSpacing, Length, bool, bool, bool),
+        (ascent, descent, depth): (Length, Length, Length),
+    ) -> Option<LineBox> {
+        let LineSpacing::AtLeast(min) = rule else {
+            return None;
+        };
+        if self.grid_pitch.is_some()
+            || self.smartart_text()
+            || !Self::holds_only_objects_and_space(line)
+        {
+            return None;
+        }
+        let above = self
+            .tallest_real_object_room(line, rule)
+            .filter(|&room| room > Length::ZERO)?;
+        let below = if self.object_alone_no_descent(line, rule) {
+            depth
+        } else {
+            depth.max(descent)
+        };
+        let total = above + below;
+        if total >= ascent + descent {
+            return None;
+        }
+        let height = min.max(total);
+        Some(LineBox {
+            ascent,
+            descent,
+            height,
+            text_height: height,
+            baseline: height - below,
+            text_bottom: height + self.foot_border_room(last),
+            single: false,
+            from_bottom: FromBottom::No,
+            multiple: false,
+            after: self.box_after(props, border, !smartart_tall && spaced),
+            top_room: self.held_borders.top,
+            rest: 0,
+            twips: height_twips(&self.device, height, 0),
+            centered: self.centered_face(line, props, Length::ZERO),
+            grid_ties: None,
+        })
     }
 
     /// The baseline offset from the line's top for a short non-underlined inline object standing
@@ -2798,10 +2898,16 @@ pub(super) fn is_blank(placed: &Placed) -> bool {
 /// It differs from `paragraph::holds_glyph_besides_ascii_space`, which the free pieces beside
 /// a drawing ask, on a line of only white space with a space other than U+0020, such as a
 /// no-break, ideographic or em space.
+/// Whether `line` holds any glyph other than collapsible white space (ASCII space, Unicode
+/// breaking spaces such as en/em/ideographic space); no-break space (`U+00A0`) counts as a
+/// non-whitespace glyph that keeps font descent beside a tall inline object.
 pub(in crate::layout) fn holds_glyph_besides_white_space(line: &Line) -> bool {
-    line.placed
-        .iter()
-        .any(|p| matches!(p.piece, Piece::Glyph(g) if !g.ch.is_whitespace()))
+    line.placed.iter().any(|p| {
+        matches!(
+            p.piece,
+            Piece::Glyph(g) if !g.ch.is_whitespace() || g.ch == '\u{00A0}'
+        )
+    })
 }
 
 #[cfg(test)]

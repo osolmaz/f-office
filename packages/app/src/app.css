@@ -1,0 +1,100 @@
+/* Shared tokens, Tailwind theme mappings, light/dark rules, logo toggles, and text-layer rules live in @f-office/docs-react. */
+@import "tailwindcss";
+@import "@f-office/docs-react/tokens.css";
+@source "../../docs-react/src";
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+body {
+  background: light-dark(#f7f8fc, #141416);
+  color-scheme: light dark;
+}
+
+.f-office-docs-root {
+  -webkit-font-smoothing: antialiased;
+}
+
+/* A tree row shows the focus ring on its own line, not around its open subtree. */
+.f-office-tree-item {
+  outline: none;
+}
+
+.f-office-tree-item:focus-visible > .f-office-tree-row {
+  outline: 2px solid var(--f-office-ring);
+  outline-offset: -2px;
+}
+
+@keyframes f-office-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes f-office-ring {
+  0% {
+    box-shadow: 0 0 0 0 var(--f-office-agent-line);
+  }
+  100% {
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+
+@keyframes f-office-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes f-office-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes f-office-arrive {
+  from {
+    background-color: var(--f-office-agent-soft);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+
+.animate-breathe {
+  animation: f-office-breathe 1.6s ease-in-out infinite;
+}
+
+.animate-ring-pulse {
+  animation: f-office-ring 1.2s ease-out infinite;
+}
+
+.animate-rise-in {
+  animation: f-office-rise-in 180ms ease-out;
+}
+
+.animate-fade-in {
+  animation: f-office-fade-in 150ms ease-out;
+}
+
+.animate-arrive {
+  animation: f-office-arrive 900ms ease-out;
+}

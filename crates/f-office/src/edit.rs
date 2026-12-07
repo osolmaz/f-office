@@ -18,14 +18,15 @@ mod json;
 mod tests;
 
 pub use f_office_docx::patch::{
-    At, Comment, ExpectedBlocks, ImageFile, Inline, Mismatch, NewRelationship, NodeText, Operation,
-    PatchFault, Path, PathError, Payload, Position, ShapeFault, TextFault, Verb, WholePartFault,
+    At, Comment, EditLimits, EditOptions, ExpectedBlocks, FieldRefreshReport, ImageFile, Inline,
+    Mismatch, NewRelationship, NodeText, Operation, PatchFault, Path, PathError, Payload, Position,
+    ShapeFault, TextFault, TrackChanges, Verb, WholePartFault,
 };
 pub use image::{ImageError, image_file};
 #[cfg(feature = "json")]
-pub use json::{EntryFault, ListContext, ListError, list_schema, parse};
+pub use json::{EntryFault, ListContext, ListError, ParsedList, list_schema, parse};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use f_office_docx::patch::{self, PatchError};
@@ -34,7 +35,44 @@ use f_office_opc::{Limits, Package, Relationship, WriteError, write_package};
 use f_office_docx::package_check::PackageCheck;
 
 use crate::package_check::{Finding, FindingKind, Severity};
-use crate::{ConfigurationError, Target, TextBlock, Warned, Warning, Warnings};
+use crate::{
+    ConfigurationError, Document, FontDatabase, NumberSeparators, Options, Target, TextBlock,
+    TextStory, Warned, Warning, Warnings,
+};
+
+/// Maximum number of layout-and-rewrite iterations for fixed-point TOC/TOF page convergence.
+const MAX_TOC_PASSES: usize = 3;
+
+/// Options for [`refresh_fields`]: package/XML limits and locale number separators.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RefreshFieldsOptions {
+    /// Package and XML safety limits.
+    pub limits: Limits,
+    /// Decimal and grouping separators used for parsing and formatting formula numbers.
+    pub separators: NumberSeparators,
+}
+
+impl RefreshFieldsOptions {
+    /// Creates options with explicit `limits` and optional locale `separators`.
+    #[must_use]
+    pub fn new(limits: Limits, separators: Option<NumberSeparators>) -> Self {
+        Self {
+            limits,
+            separators: separators.unwrap_or_default(),
+        }
+    }
+}
+
+/// Output of [`refresh_fields`]: the updated DOCX bytes and counts of refreshed fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RefreshedFields {
+    /// The updated DOCX bytes (identical to input bytes when no field changed).
+    pub docx: Vec<u8>,
+    /// Counts of refreshed formulas, `SEQ` fields, and formula diagnostics.
+    pub report: FieldRefreshReport,
+}
 
 /// What [`apply`] makes: the new file, and the text blocks that it must have.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,35 +85,6 @@ pub struct Edited {
     /// block in a way that F-Office knows, or when one changes the main document part's XML,
     /// whose effect on the blocks F-Office does not know.
     pub expected: Option<ExpectedBlocks>,
-}
-
-/// The limits of an edit list. Start from [`EditLimits::default`] and set the limits that
-/// differ, so that a new limit breaks no caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct EditLimits {
-    /// The largest edit list that [`parse`] reads, in bytes.
-    pub max_list_bytes: usize,
-    /// The most operations of one list.
-    pub max_edits: usize,
-    /// The largest `value`, `expect` or `text` of one operation, in bytes.
-    pub max_xml_bytes: usize,
-    /// The largest file of one operation, a part's bytes or a picture, in bytes.
-    pub max_file_bytes: usize,
-    /// The limits of the package and of its XML parts.
-    pub package: Limits,
-}
-
-impl Default for EditLimits {
-    fn default() -> Self {
-        Self {
-            max_list_bytes: 16 << 20,
-            max_edits: 10_000,
-            max_xml_bytes: 4 << 20,
-            max_file_bytes: 32 << 20,
-            package: Limits::default(),
-        }
-    }
 }
 
 /// Why an edit list could not be made: the fault, with the index of the operation that has it,
@@ -220,8 +229,9 @@ pub fn apply(
     blocks: &[TextBlock],
     operations: &[Operation],
     target: Target,
-    limits: &EditLimits,
+    options: &EditOptions,
 ) -> Result<Warned<Edited>, EditError> {
+    let limits = &options.limits;
     if operations.len() > limits.max_edits {
         return Err(whole(EditFault::TooManyEdits {
             limit: limits.max_edits,
@@ -235,7 +245,7 @@ pub fn apply(
     }
     let package =
         Package::open(docx, &limits.package).map_err(|error| whole(EditFault::Package(error)))?;
-    let plan = patch::plan(&package, blocks, operations, &limits.package.xml).map_err(
+    let plan = patch::plan(&package, blocks, operations, options).map_err(
         |PatchError { edit, fault, .. }| EditError {
             edit,
             fault: EditFault::Patch(fault),
@@ -266,6 +276,181 @@ pub fn apply(
         },
         warnings,
     ))
+}
+
+/// Opt-in edit-time recalculation of cached `=` formula and `SEQ` field results in `docx`.
+///
+/// Default [`Document::open`](crate::Document::open) read and render never overwrites cached field
+/// results. This function explicitly updates cached result runs in place, preserving `<w:rPr>`
+/// run formatting, locked fields (`w:fldLock="true"`), and every untouched part byte-for-byte.
+///
+/// # Errors
+///
+/// Returns [`EditError`] when the DOCX package or XML parts cannot be opened within `options.limits`,
+/// when writing the updated package fails, or when the refresh would add package-check errors.
+pub fn refresh_fields(
+    docx: &[u8],
+    target: Target,
+    options: &RefreshFieldsOptions,
+) -> Result<Warned<RefreshedFields>, EditError> {
+    refresh_fields_inner(docx, target, options, None)
+}
+
+/// Opt-in edit-time recalculation of cached `=` formulas, `SEQ` counters, and two-pass `TOC`/`TOF`
+/// entries with laid-out `PAGEREF` page numbers (capped at 3 fixed-point layout iterations).
+///
+/// # Errors
+///
+/// Returns [`EditError`] when the DOCX package or XML parts cannot be opened within `options.limits`,
+/// when writing the updated package fails, or when the refresh would add package-check errors.
+pub fn refresh_fields_with_fonts(
+    docx: &[u8],
+    fonts: &FontDatabase,
+    options: &Options,
+) -> Result<Warned<RefreshedFields>, EditError> {
+    let target = options.configuration.target.unwrap_or_default();
+    let refresh_opts =
+        RefreshFieldsOptions::new(options.limits, options.configuration.number_separators);
+    refresh_fields_inner(docx, target, &refresh_opts, Some((fonts, options)))
+}
+
+fn refresh_fields_inner(
+    docx: &[u8],
+    target: Target,
+    options: &RefreshFieldsOptions,
+    layout: Option<(&FontDatabase, &Options)>,
+) -> Result<Warned<RefreshedFields>, EditError> {
+    let initial_package =
+        Package::open(docx, &options.limits).map_err(|error| whole(EditFault::Package(error)))?;
+    let was_signed = signed(&initial_package);
+
+    let mut current = docx.to_vec();
+    let field_plan =
+        patch::plan_field_refresh(&initial_package, options.separators, &options.limits.xml)
+            .map_err(|fault| whole(EditFault::Patch(fault)))?;
+    let mut report = field_plan.report;
+    if !field_plan.is_empty() {
+        current = write_package(&current, &field_plan.part_changes(), &options.limits)
+            .map_err(|error| whole(EditFault::Write(error)))?;
+    }
+
+    report.updated_tocs = run_toc_passes(&mut current, &options.limits, layout)?;
+
+    if current == docx {
+        return Ok(Warned::new(
+            RefreshedFields {
+                docx: current,
+                report,
+            },
+            Warnings::new(),
+        ));
+    }
+    let check = PackageCheck::of(target).map_err(|error| whole(EditFault::Configuration(error)))?;
+    let added = added_errors(check, (docx, &current), &options.limits)?;
+    if !added.is_empty() {
+        return Err(whole(EditFault::AddsErrors(added)));
+    }
+    let mut warnings = Warnings::new();
+    if was_signed {
+        warnings.push(Warning::SignatureBroken);
+    }
+    Ok(Warned::new(
+        RefreshedFields {
+            docx: current,
+            report,
+        },
+        warnings,
+    ))
+}
+
+fn run_toc_passes(
+    current: &mut Vec<u8>,
+    limits: &Limits,
+    layout: Option<(&FontDatabase, &Options)>,
+) -> Result<usize, EditError> {
+    let before_toc = current.clone();
+    let seed_pages = layout
+        .and_then(|(fonts, open_opts)| Document::open(current, fonts, open_opts).ok())
+        .map_or_default(|opened| collect_bookmark_pages(&opened.value));
+
+    let pkg = Package::open(current, limits).map_err(|error| whole(EditFault::Package(error)))?;
+    let pass1 = patch::plan_toc_refresh(&pkg, &seed_pages, &limits.xml)
+        .map_err(|fault| whole(EditFault::Patch(fault)))?;
+    if pass1.toc_count == 0 {
+        return Ok(0);
+    }
+    let mut updated_tocs = pass1.updated_tocs;
+    if !pass1.is_empty() {
+        *current = write_package(current, &pass1.part_changes(), limits)
+            .map_err(|error| whole(EditFault::Write(error)))?;
+    }
+
+    let Some((fonts, open_opts)) = layout else {
+        return Ok(updated_tocs);
+    };
+
+    let mut prev_pages = seed_pages;
+    for _ in 0..MAX_TOC_PASSES {
+        let Ok(opened) = Document::open(current, fonts, open_opts) else {
+            break;
+        };
+        let page_map = collect_bookmark_pages(&opened.value);
+        let pkg =
+            Package::open(current, limits).map_err(|error| whole(EditFault::Package(error)))?;
+        let next_plan = patch::plan_toc_refresh(&pkg, &page_map, &limits.xml)
+            .map_err(|fault| whole(EditFault::Patch(fault)))?;
+        if next_plan.is_empty() {
+            break;
+        }
+        updated_tocs = updated_tocs.max(next_plan.updated_tocs);
+        *current = write_package(current, &next_plan.part_changes(), limits)
+            .map_err(|error| whole(EditFault::Write(error)))?;
+        if page_map == prev_pages {
+            break;
+        }
+        prev_pages = page_map;
+    }
+    if *current == before_toc {
+        return Ok(0);
+    }
+    Ok(updated_tocs)
+}
+
+fn collect_bookmark_pages(doc: &Document) -> BTreeMap<String, usize> {
+    let mut para_first_page: HashMap<usize, usize> = HashMap::new();
+    for page_idx in 0..doc.page_count() {
+        for line in doc.text_map(page_idx) {
+            if line.story == TextStory::Body {
+                para_first_page
+                    .entry(line.paragraph)
+                    .or_insert(page_idx + 1);
+            }
+        }
+    }
+    let mut block_first_page: HashMap<&crate::Address, usize> = HashMap::new();
+    for block in doc.text_blocks() {
+        if let Some(range) = &block.page_indices {
+            block_first_page
+                .entry(&block.address)
+                .or_insert(*range.start() + 1);
+        }
+    }
+    let mut pages = BTreeMap::new();
+    for (idx, para) in doc.story_text(TextStory::Body).into_iter().enumerate() {
+        let page = para_first_page
+            .get(&idx)
+            .copied()
+            .or_else(|| {
+                para.address
+                    .as_ref()
+                    .and_then(|addr| block_first_page.get(addr).copied())
+            })
+            .unwrap_or(1);
+        for bm in para.bookmarks {
+            pages.entry(bm.name).or_insert(page);
+        }
+    }
+    pages
 }
 
 /// The errors of the package check `check` of the new file `after` of each kind, part and

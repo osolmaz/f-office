@@ -21,6 +21,7 @@ use crate::command::{
     fill_mode, honour, kept, map_mode, mix_mode, pen, sourceless, text_align, text_background,
     window_extent,
 };
+use crate::emf::{self, FrameSpan};
 use crate::geometry::{Part, Point, Rectangle, Size};
 use crate::map::{Header, MapMode, Mapping, units_f64};
 use crate::player::Player;
@@ -88,6 +89,18 @@ const MM_PER_INCH: f64 = 25.4;
 /// `None`. Which records are left out depends on the file only, not on the frame.
 #[must_use]
 pub fn play_wmf(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
+    play_wmf_with_span(file, frame, FrameSpan::Frame)
+}
+
+/// Plays a WMF file into `frame`, playing an embedded EMF stream carried in
+/// `META_ESCAPE_ENHANCED_METAFILE` (`WMFC`, MS-WMF 2.3.6.2) with `emf_span` when one is present,
+/// or falling back to the WMF records otherwise.
+#[must_use]
+pub fn play_wmf_with_span(
+    file: &[u8],
+    frame: Frame,
+    emf_span: FrameSpan,
+) -> Option<Warned<Vec<Drawing>>> {
     // The file read as one record, for the fields of its headers.
     let whole = Record {
         record_type: RecordType::Wmf(0),
@@ -99,6 +112,23 @@ pub fn play_wmf(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
     if !matches!(whole.u16(start)?, 1 | 2) || whole.u16(start + 2)? != 9 {
         return None;
     }
+    let wmf_stream = file.get(start..)?;
+    let body = file.get(start + 18..)?;
+    if let Some(embedded) = extract_wmfc_emf(wmf_stream, body)
+        && let Some(played) = emf::play_with_span(&embedded, frame, emf_span)
+    {
+        return Some(played);
+    }
+    play_wmf_body(&whole, placeable, body, frame)
+}
+
+/// Plays the native WMF records in `body` into `frame` after `META_HEADER` validation.
+fn play_wmf_body(
+    whole: &Record<'_>,
+    placeable: bool,
+    body: &[u8],
+    frame: Frame,
+) -> Option<Warned<Vec<Drawing>>> {
     let pixel = units_f64(PIXEL);
     let (width, height) = (
         units_f64(frame.width) / pixel,
@@ -116,7 +146,7 @@ pub fn play_wmf(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
     };
     let mut natural_size = None;
     if placeable {
-        let p = placeable_header(&whole)?;
+        let p = placeable_header(whole)?;
         mapping.window_origin = p.origin;
         mapping.window_extent = p.extent;
         natural_size = p.natural_size;
@@ -133,12 +163,79 @@ pub fn play_wmf(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
     };
     let mut player = Player::new(header, frame, mapping);
     let mut ended = false;
-    for record in records(file.get(start + 18..)?) {
+    for record in records(body) {
         ended = record.kind() == codes::META_EOF;
         let decoded = decode(&record, player.warnings());
         player.play(record.record_type, decoded);
     }
     Some(player.finish(ended))
+}
+
+/// Extracts an embedded EMF carried across `META_ESCAPE_ENHANCED_METAFILE` (`WMFC`,
+/// MS-WMF 2.3.6.2) comment chunks in a WMF record stream when the MS-WMF 16-bit word checksum
+/// over `wmf_stream` (starting at `META_HEADER`, excluding any placeable header) sums to 0.
+fn extract_wmfc_emf(wmf_stream: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut expected_total: Option<usize> = None;
+    let mut expected_chunks: Option<u32> = None;
+    let mut seen_chunks = 0_u32;
+    for record in records(body) {
+        let Some((chunk, total, count)) = wmfc_chunk(&record) else {
+            if seen_chunks > 0 {
+                break;
+            }
+            continue;
+        };
+        if seen_chunks == 0 {
+            if total == 0 || total > body.len() || count == 0 {
+                return None;
+            }
+            // MS-WMF 2.3.6.2: the sum of all 16-bit words of the WMF (excluding the placeable
+            // header) must be 0 mod 65536 for the embedded EMF to be valid.
+            let word_sum = wmf_stream
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .fold(0_u16, |acc, pair| {
+                    acc.wrapping_add(u16::from_le_bytes(*pair))
+                });
+            if word_sum != 0 {
+                return None;
+            }
+            expected_total = Some(total);
+            expected_chunks = Some(count);
+            out.reserve(total);
+        } else if expected_total != Some(total) || expected_chunks != Some(count) {
+            return None;
+        }
+        out.extend_from_slice(chunk);
+        seen_chunks += 1;
+        if Some(seen_chunks) == expected_chunks {
+            break;
+        }
+    }
+    (seen_chunks > 0 && Some(seen_chunks) == expected_chunks && Some(out.len()) == expected_total)
+        .then_some(out)
+}
+
+/// Parses one `META_ESCAPE_ENHANCED_METAFILE` (`WMFC`, MS-WMF 2.3.6.2) record chunk, returning
+/// `(payload_bytes, total_emf_size, total_chunk_count)`.
+fn wmfc_chunk<'a>(record: &Record<'a>) -> Option<(&'a [u8], usize, u32)> {
+    if record.kind() != codes::META_ESCAPE || record.u16(6) != Some(codes::MFCOMMENT) {
+        return None;
+    }
+    if record.bytes.get(10..14) != Some(b"WMFC") {
+        return None;
+    }
+    if record.u32(14) != Some(1) || record.u32(18) != Some(0x0001_0000) || record.u32(24) != Some(0)
+    {
+        return None;
+    }
+    let count = record.u32(28)?;
+    let chunk_size = usize::try_from(record.u32(32)?).ok()?;
+    let total = usize::try_from(record.u32(40)?).ok()?;
+    let chunk = record.bytes.get(44..44_usize.checked_add(chunk_size)?)?;
+    Some((chunk, total, count))
 }
 
 /// Fields read from a WMF Aldus placeable header.

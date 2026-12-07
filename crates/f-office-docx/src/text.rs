@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use f_office_fonts::{
     FamilyName, FontId, OutlineError, ShapeFailure, ShapeRequest, ShapedGlyph, ShapedScript,
+    is_combining_mark,
 };
 use f_office_units::Length;
 
@@ -143,8 +144,13 @@ pub(crate) enum EastAsianDefault {
     None,
     /// An East Asian theme slot (`minorEastAsia` or `majorEastAsia`).
     ThemeSlot,
-    /// An explicit East Asian family name (such as `Yu Mincho` or `Malgun Gothic`).
+    /// An explicit East Asian family name (such as `SimSun` or `Yu Mincho`) whose font table entry
+    /// either omits `w:charset` or declares an East Asian `w:charset`.
     LiteralEastAsian,
+    /// An explicit East Asian family name whose font table entry declares a non-East-Asian
+    /// `w:charset` (such as `00` ANSI): activates space balancing only when the body holds East
+    /// Asian text.
+    LiteralNonEastAsianCharset,
 }
 
 /// The script by which a shaper resolves an East Asian theme font with an empty typeface.
@@ -321,7 +327,8 @@ pub use bar::BarLengths;
 use decisions::Invisible;
 pub(crate) use decisions::StandInLines;
 pub use decisions::{ShaperSettings, SingleLine};
-pub(crate) use face::{BalanceWidth, RunBorder};
+pub(crate) use face::{BackgroundSource, BalanceWidth, RunBorder, RunBorderIndex, TrailingItalic};
+pub(crate) use script::complex_script as is_complex_script;
 
 /// Whether `glyph` is a variation selector's, which the shaper writes only for one that opens
 /// its run where the target joins a selector to the character before it: the face's missing
@@ -498,11 +505,26 @@ fn push_stretch(stretches: &mut Vec<Stretch>, start: usize, index: usize, script
 /// The stretches of a text whose characters have a shaped script: each is as long as the
 /// characters of one script go on without another character between them. For Arabic, neutral
 /// spaces and non-mirrored punctuation that satisfy `arabic_neutral` stay inside adjacent
-/// Arabic stretches so OpenType `GPOS`/`GSUB` lookups across word boundaries apply.
-fn shaped_stretches(chars: &[char], mut arabic_neutral: impl FnMut(char) -> bool) -> Vec<Stretch> {
+/// Arabic stretches so OpenType `GPOS`/`GSUB` lookups across word boundaries apply. Zero-width
+/// joiners/non-joiners inherit an immediately preceding shaped script so Indic/Arabic conjuncts
+/// stay unbroken, and combining diacritical marks attach to a preceding unshaped base character
+/// as a [`ShapedScript::Latin`] cluster without slowing plain ASCII runs.
+fn shaped_stretches(
+    chars: &[char],
+    allow_combining: bool,
+    mut arabic_neutral: impl FnMut(char) -> bool,
+) -> Vec<Stretch> {
     let mut stretches: Vec<Stretch> = Vec::new();
     let mut pending_neutral: Option<usize> = None;
     for (index, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '\u{200C}' | '\u{200D}') && extend_adjacent(&mut stretches, index) {
+            continue;
+        }
+        if allow_combining && is_combining_mark(ch) {
+            pending_neutral = None;
+            extend_combining_mark(&mut stretches, index);
+            continue;
+        }
         if let Some(script) = ShapedScript::of(ch) {
             let start = if script == ShapedScript::Arabic {
                 pending_neutral.take().unwrap_or(index)
@@ -512,19 +534,70 @@ fn shaped_stretches(chars: &[char], mut arabic_neutral: impl FnMut(char) -> bool
             };
             push_stretch(&mut stretches, start, index, script);
         } else if is_arabic_shaped_neutral(ch) && arabic_neutral(ch) {
-            match stretches.last_mut() {
-                Some(last) if last.range.end == index && last.script == ShapedScript::Arabic => {
-                    last.range.end = index + 1;
-                }
-                _ => {
-                    pending_neutral.get_or_insert(index);
-                }
-            }
+            handle_arabic_neutral(&mut stretches, &mut pending_neutral, index);
         } else {
             pending_neutral = None;
         }
     }
+    retain_shaped_stretches(&mut stretches, chars);
     stretches
+}
+
+/// Drops unpointed Hebrew stretches that contain no marks, presentation forms, or joiners so
+/// non-joining Hebrew letters stay on the fast cmap + `w:kern` path.
+fn retain_shaped_stretches(stretches: &mut Vec<Stretch>, chars: &[char]) {
+    stretches.retain(|stretch| {
+        stretch.script != ShapedScript::Hebrew
+            || chars
+                .get(stretch.range.clone())
+                .unwrap_or_default()
+                .iter()
+                .any(|&ch| {
+                    matches!(
+                        ch,
+                        '\u{0591}'..='\u{05C7}' | '\u{FB1D}'..='\u{FB4F}' | '\u{200C}' | '\u{200D}'
+                    )
+                })
+    });
+}
+
+/// Extends the trailing stretch to include `index` when it immediately precedes `index`.
+fn extend_adjacent(stretches: &mut [Stretch], index: usize) -> bool {
+    if let Some(last) = stretches.last_mut()
+        && last.range.end == index
+    {
+        last.range.end = index + 1;
+        true
+    } else {
+        false
+    }
+}
+
+/// Extends an immediately preceding Arabic stretch across a neutral space/punctuation, or marks
+/// `pending_neutral` if a following Arabic character may absorb it.
+fn handle_arabic_neutral(
+    stretches: &mut [Stretch],
+    pending_neutral: &mut Option<usize>,
+    index: usize,
+) {
+    if let Some(last) = stretches.last_mut()
+        && last.range.end == index
+        && last.script == ShapedScript::Arabic
+    {
+        last.range.end = index + 1;
+    } else {
+        pending_neutral.get_or_insert(index);
+    }
+}
+
+/// Extends an immediately preceding stretch across a combining diacritical mark, or groups the
+/// preceding unshaped base character with this mark into a [`ShapedScript::Latin`] stretch.
+fn extend_combining_mark(stretches: &mut Vec<Stretch>, index: usize) {
+    if extend_adjacent(stretches, index) {
+        return;
+    }
+    let start = index.saturating_sub(1);
+    push_stretch(stretches, start, index, ShapedScript::Latin);
 }
 
 #[cfg(test)]
@@ -626,6 +699,8 @@ pub struct Shaper<'a> {
     face_indices: std::collections::HashMap<Face, FaceIndex>,
     /// Interned Word 2010 linear gradient text fills referenced by [`DrawnTextFill::Gradient`].
     text_gradients: Vec<f_office_drawingml::gradient::LinearGradient>,
+    /// Interned inline character borders (`w:rPr/w:bdr`) referenced by [`Face::border_spec`].
+    run_borders: Vec<crate::props::Border>,
     /// What the shaper drew in another way than the runs ask, for the warnings of the
     /// layout. A fork starts with none, and the layout that uses it gives them back to the
     /// shaper that it forked from ([`Self::add_notes`]). A cell, since the measures of ink
@@ -651,6 +726,7 @@ pub(crate) struct ShaperState {
     faces: Vec<Face>,
     face_indices: std::collections::HashMap<Face, FaceIndex>,
     text_gradients: Vec<f_office_drawingml::gradient::LinearGradient>,
+    run_borders: Vec<crate::props::Border>,
     notes: FontNotes,
     written_chars: std::collections::HashMap<(FontId, u32), Option<char>>,
     own_faces: std::collections::HashSet<FontId>,
@@ -666,6 +742,7 @@ impl<'a> Shaper<'a> {
             faces: self.faces,
             face_indices: self.face_indices,
             text_gradients: self.text_gradients,
+            run_borders: self.run_borders,
             notes: self.notes.into_inner(),
             written_chars: self.written_chars,
             own_faces: self.own_faces,
@@ -690,6 +767,7 @@ impl<'a> Shaper<'a> {
             faces: state.faces,
             face_indices: state.face_indices,
             text_gradients: state.text_gradients,
+            run_borders: state.run_borders,
             notes: std::cell::RefCell::new(state.notes),
             written_chars: state.written_chars,
             own_faces: state.own_faces,
@@ -769,6 +847,7 @@ impl<'a> Shaper<'a> {
             faces: Vec::new(),
             face_indices: std::collections::HashMap::new(),
             text_gradients: Vec::new(),
+            run_borders: Vec::new(),
             notes: std::cell::RefCell::default(),
             written_chars: std::collections::HashMap::new(),
             own_faces: std::collections::HashSet::new(),
@@ -1218,6 +1297,33 @@ impl<'a> Shaper<'a> {
         self.intern(&moved)
     }
 
+    /// The shaper's layout settings.
+    #[must_use]
+    pub(crate) const fn settings(&self) -> ShaperSettings {
+        self.settings
+    }
+
+    /// The face `face` with horizontal character scale `percent` (`w:fitText` compression).
+    pub(crate) fn scaled_face(&mut self, face: FaceIndex, percent: Option<i64>) -> FaceIndex {
+        let Some(mut scaled) = self.faces().get(face).copied() else {
+            return face;
+        };
+        scaled.scale = percent;
+        self.intern(&scaled)
+    }
+
+    /// Records the glyph's unscaled font width in `glyph.written` before horizontal scaling or
+    /// fitted character spacing modifies its advance.
+    pub(crate) fn record_own_width(&self, glyph: &mut Glyph) {
+        self.keep_own_width(glyph);
+    }
+
+    /// Applies `w:w`-style horizontal advance scaling (`percent` in 1..100) to a single glyph
+    /// whose `glyph.face` already carries `scale = Some(percent)`.
+    pub(crate) fn scale_single_glyph(&self, glyph: &mut Glyph, percent: i64) {
+        self.scale_glyphs(std::slice::from_mut(glyph), Some(percent));
+    }
+
     /// The document's theme.
     #[must_use]
     pub fn theme(&self) -> &'a Theme {
@@ -1230,6 +1336,27 @@ impl<'a> Shaper<'a> {
         index: usize,
     ) -> Option<&f_office_drawingml::gradient::LinearGradient> {
         self.text_gradients.get(index)
+    }
+
+    /// Whether any face shaped so far carries an interned inline character border.
+    pub(crate) fn has_run_borders(&self) -> bool {
+        !self.run_borders.is_empty()
+    }
+
+    /// The interned inline character border (`w:rPr/w:bdr`) at `index`, if any.
+    pub(crate) fn run_border(&self, index: RunBorderIndex) -> Option<crate::props::Border> {
+        self.run_borders.get(index.slot()).copied()
+    }
+
+    /// Interns `border` and returns its deduplicated [`RunBorderIndex`].
+    fn intern_run_border(&mut self, border: crate::props::Border) -> Option<RunBorderIndex> {
+        if let Some(slot) = self.run_borders.iter().position(|b| *b == border) {
+            return RunBorderIndex::from_slot(slot);
+        }
+        let slot = self.run_borders.len();
+        let index = RunBorderIndex::from_slot(slot)?;
+        self.run_borders.push(border);
+        Some(index)
     }
 
     /// Resolves `props.text_fill` against the document theme into `(color, text_fill)`.
@@ -1441,20 +1568,10 @@ impl<'a> Shaper<'a> {
                 props.changed.unwrap_or(false),
             ),
             background: background(props),
+            background_source: face::BackgroundSource::Shading,
             rise,
             raised,
-            math: MathFace {
-                in_fraction,
-                large: props
-                    .math_script
-                    .is_some_and(crate::props::MathScript::is_large),
-                script_level: props
-                    .math_script
-                    .filter(|script| script.shifted_at(props.drawn_half_points()))
-                    .and_then(|script| script.style().script_level()),
-                room: self.math_room(props, in_fraction, math_font, math_em),
-                phantom: props.phantom.unwrap_or(false),
-            },
+            math: self.math_face(props, in_fraction, math_font, math_em),
             outline: None,
             text_fill: DrawnTextFill::Solid,
             effect: props.effect.unwrap_or(false),
@@ -1469,13 +1586,13 @@ impl<'a> Shaper<'a> {
                 .or(self.settings.east_asian_script),
             ligatures: self.open_type_steps(props),
             scale: props.scale,
-            border: if props.bordered.unwrap_or(false) {
-                face::RunBorder::Active
-            } else {
-                face::RunBorder::None
-            },
-            border_room: props.border_room_length().unwrap_or(Length::ZERO),
+            border: face::RunBorder::None,
+            border_room: Length::ZERO,
+            border_spec: None,
             balance_width: self.face_balance_width(&chosen.metrics, props),
+            math_symbol: (props.math == Some(true))
+                .then(|| self.symbol_font(props))
+                .flatten(),
             standing: Standing {
                 synthetic_bold: chosen.synthetic_bold,
                 synthetic_italic: chosen.synthetic_italic,
@@ -1484,6 +1601,22 @@ impl<'a> Shaper<'a> {
         };
         self.apply_face_effects(&mut face, props);
         Some(self.intern(&face))
+    }
+
+    /// Resolves and interns the inline character border state of `props` for a [`Face`].
+    fn face_run_border(&mut self, props: &RunProps) -> (RunBorder, Length, Option<RunBorderIndex>) {
+        let active = if props.is_bordered().unwrap_or(false) {
+            RunBorder::Active
+        } else {
+            RunBorder::None
+        };
+        let room = props.border_room_length().unwrap_or(Length::ZERO);
+        let spec = props
+            .border
+            .as_deref()
+            .and_then(|spec| spec.border)
+            .and_then(|border| self.intern_run_border(border));
+        (active, room, spec)
     }
 
     /// Resolves and writes color, text fill, outline, shadow room, and drawn text effects onto
@@ -1510,6 +1643,16 @@ impl<'a> Shaper<'a> {
             }
         }
         face.color = color;
+        face.background_source = if props.highlight.and_then(crate::props::Color::rgb).is_some() {
+            face::BackgroundSource::Highlight
+        } else {
+            face::BackgroundSource::Shading
+        };
+        let (border, border_room, border_spec) = self.face_run_border(props);
+        face.border = border;
+        face.border_room = border_room;
+        face.border_spec = border_spec;
+        face.lines.under_color = props.underline_color.and_then(crate::props::Color::rgb);
         face.text_fill = text_fill;
         face.outline = drawn_outline;
         face.shadow_room = self.settings.shadow_room(
@@ -1686,7 +1829,8 @@ impl<'a> Shaper<'a> {
             props,
             small_caps || props.math == Some(true) || symbol_font.is_some(),
         );
-        let stretches = shaped_stretches(&chars, |ch| {
+        let allow_combining = !(caps || small_caps || symbol_font.is_some());
+        let stretches = shaped_stretches(&chars, allow_combining, |ch| {
             let Some(face) = arabic_face else {
                 return false;
             };
@@ -1870,7 +2014,8 @@ impl<'a> Shaper<'a> {
         let scaled = props
             .scale
             .is_some_and(|percent| percent != f_office_units::scale::PERCENT);
-        if scaled || self.settings.spacing_on_its_own(spaced) == Some(true) {
+        let fitted = props.fit_text.is_some_and(|ft| ft.width > Length::ZERO);
+        if scaled || fitted || self.settings.spacing_on_its_own(spaced) == Some(true) {
             for glyph in measured.iter_mut() {
                 self.keep_own_width(glyph);
             }
@@ -1976,7 +2121,8 @@ impl<'a> Shaper<'a> {
         let settings = self.settings;
         let math = props.math == Some(true);
         let Some(&lead) = letters.iter().find(|&&ch| {
-            ShapedScript::of(ch) == Some(stretch.script) && !settings.leaves_out(ch, math)
+            (stretch.script == ShapedScript::Latin || ShapedScript::of(ch) == Some(stretch.script))
+                && !settings.leaves_out(ch, math)
         }) else {
             format_characters.note_all(letters, out.len());
             return;
@@ -2078,7 +2224,7 @@ impl<'a> Shaper<'a> {
                     continue;
                 };
                 let written = if settings.writes_lowest_mapped_character()
-                    && ShapedScript::of(ch).is_some()
+                    && ShapedScript::of(ch) == Some(ShapedScript::Arabic)
                 {
                     self.written_char(face, shaped.glyph)
                 } else {
@@ -2122,6 +2268,7 @@ impl<'a> Shaper<'a> {
             kerning: Length::ZERO,
             auto_space: Length::ZERO,
             trailing_auto_space: Length::ZERO,
+            grid_pitch: Length::ZERO,
             counted: Length::ZERO,
             written: self.written_width(f, shaped.glyph),
             part: false,
@@ -2136,6 +2283,9 @@ impl<'a> Shaper<'a> {
             punctuation_half: PunctuationHalf::Open,
             east_asian_language: None,
             unit_mirror: None,
+            trailing_italic: face::TrailingItalic::Pending,
+            run_border: None,
+            fit_text: None,
         };
         let glyph_units = self.fonts.advance(f.font, shaped.glyph).unwrap_or(0);
         let advance =
@@ -2305,15 +2455,18 @@ impl<'a> Shaper<'a> {
         }
     }
 
-    /// Gives the spaces that stand around the operators of a math run their widths in shares
-    /// of their face's em, rounded to half-EMUs: the space of a binary operator its share, and
-    /// the hair space that a relation's space adds the rest of the relation's share, in place
-    /// of the advances of the font's characters that stand for them.
+    /// Gives the spaces that stand around the operators and clauses of a math run their widths in
+    /// shares of their face's em, rounded to half-EMUs: the space of a binary operator its share,
+    /// the hair space that a relation's space adds the rest of the relation's share, and en/em
+    /// quads their half-em and full-em widths, in place of the advances of the font's characters
+    /// that stand for them.
     fn size_operator_spaces(&self, glyphs: &mut [Glyph]) {
         for glyph in glyphs.iter_mut() {
             let (part, whole) = match glyph.ch {
                 crate::math::OPERATOR_SPACE => crate::params::MATH_OPERATOR_SPACE,
                 crate::math::HAIR_SPACE => crate::params::MATH_RELATION_SPACE_EXTRA,
+                crate::math::EN_QUAD => (1, 2),
+                crate::math::EM_QUAD => (1, 1),
                 _ => continue,
             };
             if let Some(face) = self.faces().get(glyph.face) {
@@ -2424,6 +2577,20 @@ impl<'a> Shaper<'a> {
         glyph.advance += adjust;
     }
 
+    /// Adds a section character-grid pitch (`w:docGrid/@w:charSpace`) to `glyph`: under
+    /// `DeviceAdvance::ExtrasOnTheirOwn`, preserves the glyph's own written width and records
+    /// `added` in `glyph.grid_pitch` so the device steps it on its own, truncated toward zero.
+    pub(crate) fn add_grid_pitch(&self, glyph: &mut Glyph, added: Length) {
+        if added == Length::ZERO {
+            return;
+        }
+        if let Some(grid_pitch) = self.settings.spacing_on_its_own(added) {
+            self.keep_own_width(glyph);
+            glyph.grid_pitch = grid_pitch;
+        }
+        glyph.advance += added;
+    }
+
     /// Gives a glyph without a written width of the target's its own advance, rounded to whole
     /// thousandths of an em, as its written width, before kerning or character spacing changes
     /// the advance: the PDF writer writes the font's width of the glyph and puts the change
@@ -2463,7 +2630,7 @@ impl<'a> Shaper<'a> {
         };
         if l.kerned && r.kerned && l.size == r.size && !right.part {
             if l.font == r.font {
-                let units = self.kerning_units(l, (left.ch, left.id), (right.ch, right.id));
+                let units = self.kerning_units(l, left, right);
                 self.kern_pair(left, l.scale(i64::from(units)));
             }
             self.punctuation_kerning(left, right);
@@ -2475,10 +2642,13 @@ impl<'a> Shaper<'a> {
     /// one of another font, such as the text after an equation. Two slanted glyphs keep their
     /// advances, and so does a glyph before one of its own font at another size, a script's.
     pub fn correct_italic(&self, left: &mut Glyph, right: &Glyph) {
+        if left.trailing_italic == face::TrailingItalic::Applied {
+            return;
+        }
         let (Some(l), Some(r)) = (self.faces().get(left.face), self.faces().get(right.face)) else {
             return;
         };
-        if (l.font == r.font && l.size != r.size) || right.part {
+        if (l.font == r.font && l.size != r.size) || right.part || r.math_symbol.is_some() {
             return;
         }
         let Some(correction) = self.glyph_italic_correction(left) else {
@@ -2533,20 +2703,37 @@ impl<'a> Shaper<'a> {
         )
     }
 
+    /// Whether `left` and `right` in `face` skip OpenType pair kerning because they cross the
+    /// East Asian font-side boundary or because `left` is a full-width East Asian glyph
+    /// (`advance == units_per_em`) in a run without OpenType ligatures (`w14:ligatures`).
+    fn skips_east_asian_pair_kerning(&self, face: &Face, left: &Glyph, right: &Glyph) -> bool {
+        let left_ea = left.side == FontSide::EastAsian;
+        let right_ea = right.side == FontSide::EastAsian;
+        if left_ea != right_ea {
+            return true;
+        }
+        left_ea
+            && !face.ligatures
+            && face.metrics.units_per_em > 0
+            && self.fonts.advance(face.font, left.id) == Some(face.metrics.units_per_em)
+    }
+
     /// The kerning of a pair of glyphs of `face` in font units, from the table that the target
     /// reads in the document's mode and compatibility settings, or 0 where the target suppresses
-    /// kerning across either glyph's character or skips legacy `kern`-table fallback when OpenType
-    /// features are active on the run.
-    fn kerning_units(&self, face: &Face, left: (char, u32), right: (char, u32)) -> i32 {
-        let open_type_legacy_face = face.ligatures
-            && self.fonts.kerning_source(face.font) == f_office_fonts::KerningSource::KernTable;
+    /// kerning across either glyph's character, across an East Asian font-side boundary, on a
+    /// full-width East Asian glyph without OpenType ligatures, or skips legacy `kern`-table
+    /// fallback when OpenType features are active on the run.
+    fn kerning_units(&self, face: &Face, left: &Glyph, right: &Glyph) -> i32 {
+        let suppress_open_type = (face.ligatures
+            && self.fonts.kerning_source(face.font) == f_office_fonts::KerningSource::KernTable)
+            || self.skips_east_asian_pair_kerning(face, left, right);
         let Some(table) = self
             .settings
-            .kerning_table(left.0, right.0, open_type_legacy_face)
+            .kerning_table(left.ch, right.ch, suppress_open_type)
         else {
             return 0;
         };
-        self.fonts.kerning(face.font, left.1, right.1, table)
+        self.fonts.kerning(face.font, left.id, right.id, table)
     }
 
     /// The font-table pair kerning between two glyphs, or 0 when they are in different faces.
@@ -2557,7 +2744,7 @@ impl<'a> Shaper<'a> {
             // The layout tables kerned the glyphs of a shaped script already.
             .filter(|_| ShapedScript::of(left.ch).is_none() && ShapedScript::of(right.ch).is_none())
             .map_or(Length::ZERO, |face| {
-                let units = self.kerning_units(face, (left.ch, left.id), (right.ch, right.id));
+                let units = self.kerning_units(face, left, right);
                 face.scale(i64::from(units))
             })
     }
@@ -2603,9 +2790,7 @@ impl<'a> Shaper<'a> {
     /// The side that a run's East Asian hint gives the characters of Latin-1, the Latin letters
     /// outside it and Greek Extended, or `None` for a run without the hint.
     fn hinted_latin(&self, props: &RunProps) -> Option<HintedLatin> {
-        if !props.east_asian_hint.unwrap_or(false) {
-            return None;
-        }
+        self.hinted_set(props)?;
         Some(self.settings.hinted_latin(|| {
             let charset = self
                 .asked_family(props.font_east_asia.as_deref(), props)
@@ -2703,11 +2888,14 @@ impl<'a> Shaper<'a> {
                 FaceSlot::Ascii | FaceSlot::Other | FaceSlot::SmallAscii | FaceSlot::SmallOther
             )
         {
-            return Some(if ch.is_alphanumeric() && self.has_glyph(face, ch) {
-                face
-            } else {
-                math_face
-            });
+            let symbol_pua = ('\u{F000}'..='\u{F0FF}').contains(&ch);
+            return Some(
+                if (ch.is_alphanumeric() || symbol_pua) && self.has_glyph(face, ch) {
+                    face
+                } else {
+                    math_face
+                },
+            );
         }
         let settings = self.settings;
         if slot == FaceSlot::EastAsian
@@ -2961,6 +3149,7 @@ impl<'a> Shaper<'a> {
             kerning: Length::ZERO,
             auto_space: Length::ZERO,
             trailing_auto_space: Length::ZERO,
+            grid_pitch: Length::ZERO,
             counted: Length::ZERO,
             written,
             part: false,
@@ -2975,6 +3164,9 @@ impl<'a> Shaper<'a> {
             punctuation_half: PunctuationHalf::Open,
             east_asian_language: None,
             unit_mirror: None,
+            trailing_italic: face::TrailingItalic::Pending,
+            run_border: None,
+            fit_text: None,
         })
     }
 
@@ -3054,6 +3246,27 @@ impl<'a> Shaper<'a> {
         Some((size * axis).div_round(axis_em) - middle)
     }
 
+    /// Builds the equation metadata for a resolved run face.
+    fn math_face(&self, props: &RunProps, in_fraction: bool, font: FontId, em: i64) -> MathFace {
+        MathFace {
+            role: if props.math == Some(true) {
+                face::MathRole::Equation
+            } else {
+                face::MathRole::Plain
+            },
+            in_fraction,
+            large: props
+                .math_script
+                .is_some_and(crate::props::MathScript::is_large),
+            script_level: props
+                .math_script
+                .filter(|script| script.shifted_at(props.drawn_half_points()))
+                .and_then(|script| script.style().script_level()),
+            room: self.math_room(props, in_fraction, font, em),
+            phantom: props.phantom.unwrap_or(false),
+        }
+    }
+
     /// How the line gives a run its room: a display's n-ary operator drawn with the larger
     /// variant of its glyph, a run in a limit over or under it, a part of a fraction
     /// (`in_fraction`) of an inline equation, and on a target whose quirk variant is
@@ -3081,9 +3294,16 @@ impl<'a> Shaper<'a> {
     /// The `MathLeading` of the math font `font`, with `em` units per em, at the size of the
     /// equation of a run with `props`; none for a font without a `MATH` table.
     fn math_leading(&self, props: &RunProps, font: FontId, em: i64) -> Option<Length> {
+        let size = props
+            .math_script
+            .and_then(|script| script.steps_with_control_sizes().next())
+            .and_then(|(_, size)| size)
+            .filter(|half_points| *half_points > 0)
+            .and_then(Length::from_half_points)
+            .unwrap_or_else(|| full_size(props));
         self.fonts
             .math_limits(font)
-            .map(|limits| (full_size(props) * i64::from(limits.math_leading)).div_round(em))
+            .map(|limits| (size * i64::from(limits.math_leading)).div_round(em))
     }
 
     /// The `MathLeading` of the math font of a run with `props` at the size of its equation;
@@ -3156,6 +3376,96 @@ impl<'a> Shaper<'a> {
         grown.math.room = MathRoom::Ink { leading };
         self.draw_variant(glyph, (f, grown), id);
         sub_formula
+    }
+
+    /// Grows an n-ary operator `glyph` (`m:nary` with `m:grow` on) to cover the ink `(low, high)`
+    /// of its element, returning the grown glyph's ink bounds, limit shifts, and italic correction
+    /// when a taller vertical variant is chosen.
+    pub fn grow_nary_operator(
+        &mut self,
+        glyph: &mut Glyph,
+        props: &RunProps,
+        (low, high): (Length, Length),
+        display: bool,
+    ) -> Option<GrownNary> {
+        let base_face = self
+            .face(props, true)
+            .and_then(|i| self.faces().get(i).copied())?;
+        let old_face = self.faces().get(glyph.face).copied()?;
+        let base = self.fonts.glyph(base_face.font, glyph.ch)?;
+        let limits = self.fonts.math_limits(base_face.font)?;
+        let em = i64::from(base_face.metrics.units_per_em.max(1));
+        let base_y = self.settings.dot.snap(base_face.rise);
+        let min_h = if display {
+            limits.display_operator_min_height
+        } else {
+            0
+        };
+        let variant = self.covering_vertical_variant(&base_face, base, min_h, (low, high))?;
+        if variant == base || variant == glyph.id {
+            return None;
+        }
+        let leading = self
+            .math_leading(props, base_face.font, em)
+            .unwrap_or(Length::ZERO);
+        let mut drawn = base_face;
+        drawn.raised = drawn.rise;
+        drawn.math.room = MathRoom::Ink { leading };
+        self.draw_variant(glyph, (old_face, drawn), variant);
+        let (v_low, v_high) = self.font_ink(base_face.font, variant)?;
+        let italic_correction = self
+            .fonts
+            .italic_correction(base_face.font, variant)
+            .map_or(Length::ZERO, |u| base_face.scale(i64::from(u)));
+        Some(GrownNary {
+            low: base_y + base_face.scale(i64::from(v_low)),
+            high: base_y + base_face.scale(i64::from(v_high)),
+            upper_rise: base_face.scale(i64::from(limits.upper_limit_baseline_rise_min)),
+            lower_drop: base_face.scale(i64::from(limits.lower_limit_baseline_drop_min)),
+            sup_drop: base_face.scale(i64::from(limits.superscript_baseline_drop_max)),
+            sub_drop: base_face.scale(i64::from(limits.subscript_baseline_drop_min)),
+            italic_correction,
+        })
+    }
+
+    /// Smallest vertical variant of `base` (at least `min_height` font units tall) whose ink at
+    /// `face`'s baseline covers `(low, high)` within the font's limit-gap tolerance, or the
+    /// tallest variant if none covers both bounds.
+    fn covering_vertical_variant(
+        &self,
+        face: &Face,
+        base: u32,
+        min_height: i32,
+        (low, high): (Length, Length),
+    ) -> Option<u32> {
+        let base_y = self.settings.dot.snap(face.rise);
+        let (low_slack, high_slack) =
+            self.fonts
+                .math_limit_gaps(face.font)
+                .map_or((Length::ZERO, Length::ZERO), |g| {
+                    (
+                        face.scale(i64::from(g.lower_limit_gap_min)),
+                        face.scale(i64::from(g.upper_limit_gap_min)),
+                    )
+                });
+        let mut least = min_height;
+        let mut previous = None;
+        loop {
+            let (variant, reached) = self.fonts.vertical_variant(face.font, base, least)?;
+            if !reached || previous == Some(variant) {
+                return Some(variant);
+            }
+            let Some((v_low, v_high)) = self.font_ink(face.font, variant) else {
+                return Some(variant);
+            };
+            if base_y + face.scale(i64::from(v_low)) - low_slack <= low
+                && base_y + face.scale(i64::from(v_high)) + high_slack >= high
+            {
+                return Some(variant);
+            }
+            previous = Some(variant);
+            least = least.max(v_high.saturating_sub(v_low)).saturating_add(2);
+        }
     }
 
     /// The horizontal and vertical gaps of a skewed fraction at the size of `face`, from the
@@ -3319,10 +3629,17 @@ impl<'a> Shaper<'a> {
                 EastAsianDefault::ThemeSlot
             };
         };
-        if self.is_east_asian_family(written) {
-            EastAsianDefault::LiteralEastAsian
+        if !self.is_east_asian_family(written) {
+            return EastAsianDefault::None;
+        }
+        if self
+            .table
+            .declares_east_asian_charset(&FamilyName::new(written))
+            == Some(false)
+        {
+            EastAsianDefault::LiteralNonEastAsianCharset
         } else {
-            EastAsianDefault::None
+            EastAsianDefault::LiteralEastAsian
         }
     }
 
@@ -3696,6 +4013,25 @@ impl<'a> Shaper<'a> {
 /// The least height that a variant of a growing delimiter at `size` must reach around content
 /// whose ink needs `need`: the larger of `need` times `params::MATH_DELIMITER_SHARE` and `need`
 /// less `params::MATH_DELIMITER_SHORTFALL`.
+/// Metrics of a grown n-ary operator variant chosen by [`Shaper::grow_nary_operator`].
+#[derive(Clone, Copy, Debug)]
+pub struct GrownNary {
+    /// Bottom of the grown operator's ink, above the line's baseline.
+    pub low: Length,
+    /// Top of the grown operator's ink, above the line's baseline.
+    pub high: Length,
+    /// `UpperLimitBaselineRiseMin` at the operator's size.
+    pub upper_rise: Length,
+    /// `LowerLimitBaselineDropMin` at the operator's size.
+    pub lower_drop: Length,
+    /// `SuperscriptBaselineDropMax` at the operator's size.
+    pub sup_drop: Length,
+    /// `SubscriptBaselineDropMin` at the operator's size.
+    pub sub_drop: Length,
+    /// Italic correction of the grown operator variant at the operator's size.
+    pub italic_correction: Length,
+}
+
 fn least_height(size: Length, need: Length) -> Length {
     let (shortfall, shortfall_em) = crate::params::MATH_DELIMITER_SHORTFALL;
     let (share, share_of) = crate::params::MATH_DELIMITER_SHARE;

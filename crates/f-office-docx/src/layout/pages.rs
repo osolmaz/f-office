@@ -357,6 +357,23 @@ impl<'a> Layout<'a> {
         self.story_from(inputs, blocks, (Length::ZERO, 0), note_separator(separator))
     }
 
+    /// Lays out the footnote `continuationNotice` story from 0 with `inputs` and returns its full
+    /// height including trailing non-automatic space after its last paragraph.
+    pub(super) fn measure_footnote_notice(&self, inputs: &StoryInputs) -> Length {
+        let blocks = &self.context.notes.continuation_notice;
+        let story = Story {
+            kind: StoryKind::FootnoteContinuationNotice,
+            numbers: StoryNumbers::PAGE_ONE,
+        };
+        let layout = self.story_from(inputs, blocks, (Length::ZERO, 0), story);
+        let after = layout
+            .previous
+            .as_ref()
+            .filter(|last| !last.after_auto)
+            .map_or(Length::ZERO, |last| last.after);
+        layout.y + after
+    }
+
     /// Lays out a footnote, whose `w:footnoteRef` marks show its number, with the margins of
     /// `section`, and gives the records of its lines too.
     pub(super) fn placed_note(

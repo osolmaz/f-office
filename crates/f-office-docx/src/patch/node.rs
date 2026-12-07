@@ -122,6 +122,17 @@ fn parses_at(
 
 /// Checks that the element `node` equals `expect` by namespace: the same names by their
 /// namespace URI, the same attributes in any order and the same text, exactly.
+pub(super) fn check_expect_element(
+    doc: &Document,
+    node: NodeId,
+    expect: Option<&str>,
+    limits: &XmlLimits,
+) -> Result<(), PatchFault> {
+    expect_element(doc, node, expect, limits)
+}
+
+/// Checks that the element `node` equals `expect` by namespace: the same names by their
+/// namespace URI, the same attributes in any order and the same text, exactly.
 fn expect_element(
     doc: &Document,
     node: NodeId,

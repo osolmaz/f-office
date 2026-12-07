@@ -14,7 +14,7 @@
 use f_office_drawingml::color::{DrawColor, on_white};
 use f_office_drawingml::gradient::LinearGradient;
 use f_office_drawingml::theme::ShapeTheme;
-use f_office_paint::{Item, Point, Rect};
+use f_office_paint::{Item, Point, Rect, Rgb};
 use f_office_units::scale::THOUSANDTHS;
 use f_office_units::{Edges, Length};
 
@@ -22,10 +22,13 @@ use super::bars::{legend_order, reverses_line_legend};
 use super::labels::ChartText;
 use super::legend_wraps::{shown_rows, wraps};
 use super::{
-    Across, LabelLines, ValueAxis, layout_edges, legend_props, line_commands, line_width,
-    marker_items, marker_size, path,
+    Across, LabelLines, ValueAxis, layout_edges, legend_entry_props, line_commands, line_width,
+    marker_items, marker_size, path, pattern_item,
 };
-use crate::chart::{ChartGroup, Columns, LegendBox, LegendPlace, LineLook, Marker, SeriesFill};
+use crate::chart::{
+    BarPointFill, ChartGroup, Columns, LegendBox, LegendEntryStyle, LegendPlace, LineLook, Marker,
+    PatternFill, SeriesFill,
+};
 use crate::layout::Layout;
 use crate::params::{
     CHART_LEGEND_AREA_TITLE, CHART_LEGEND_BOX_COLUMN_KEY, CHART_LEGEND_BOX_ENTRY,
@@ -140,6 +143,9 @@ impl Layout<'_> {
         let axis_titles = self
             .axis_title_items(chart, (axis, plot), frame)
             .map(|titles| items.extend(titles));
+        let secondary_title = self
+            .secondary_axis_title_items(chart, secondary, plot, frame)
+            .map(|titles| items.extend(titles));
         let data_table = chart.data_table.as_deref().map_or(Some(()), |table| {
             self.paint_data_table(chart, table, plot, frame)
                 .map(|drawn| items.extend(drawn))
@@ -148,35 +154,45 @@ impl Layout<'_> {
             self.chart_legend(chart, legend_plot, frame)
                 .map(|legend| items.extend(legend))
         });
-        all && title.is_some() && axis_titles.is_some() && data_table.is_some() && legend.is_some()
+        all && title.is_some()
+            && axis_titles.is_some()
+            && secondary_title.is_some()
+            && data_table.is_some()
+            && legend.is_some()
     }
 
     /// The keys and names of the chart's legend, or `None` when these rules do not draw it: a
     /// legend at the left without a manual layout, one in another font than the labels', one
-    /// with entries of its own ([`crate::chart::LegendText::own_entries`]), a series without a
-    /// name, a row that goes on more than one line ([`row_keys`]), rows taller than the
-    /// legend's area, or a manual layout in another mode than the edge mode. A box shows the
-    /// first rows of its entries that its height holds ([`boxed_keys`]). A box narrower than the widest entry
-    /// ([`wraps`]) takes one column with the names broken into lines ([`Self::wrapped_legend`]).
-    /// The legend's
-    /// lines are those of its face ([`Self::legend_lines`]). A square key has a side of
-    /// [`CHART_LEGEND_KEY`] of the legend's line, and the places of the entries are the left
-    /// edges and middles of such squares; a line key stands in its area there ([`Keys`]). Each
-    /// name starts [`CHART_LEGEND_NAME_INSET`] before the end of its key's area, at the
-    /// legend's size, with its baseline as far below the key's middle as a value label's lies
-    /// below its value ([`LabelLines::value_baseline`]).
+    /// with unsupported `<c:legendEntry>` forms (`unsupported_entries`) or with every entry
+    /// deleted, a series without a name, a row that goes on more than one line ([`row_keys`]),
+    /// rows taller than the legend's area, or a manual layout in another mode than the edge mode.
+    /// A box shows the first rows of its entries that its height holds ([`boxed_keys`]). A box
+    /// narrower than the widest entry ([`wraps`]) takes one column with the names broken into
+    /// lines ([`Self::wrapped_legend`]). The legend's lines are those of its face
+    /// ([`Self::legend_lines`]). A square key has a side of [`CHART_LEGEND_KEY`] of the legend's
+    /// line, and the places of the entries are the left edges and middles of such squares; a line
+    /// key stands in its area there ([`Keys`]). Each name starts [`CHART_LEGEND_NAME_INSET`]
+    /// before the end of its key's area, at its entry's size, with its baseline as far below the
+    /// key's middle as a value label's lies below its value ([`LabelLines::value_baseline`]).
     pub(super) fn chart_legend(
         &mut self,
         chart: &Columns,
         plot: Edges<Length>,
         frame: Edges<Length>,
     ) -> Option<Vec<Item>> {
-        if chart.legend_text.own_entries {
+        if chart.legend_text.unsupported_entries {
             return None;
         }
         let place = chart.legend?;
         let lines = self.legend_lines(chart)?;
         let names = self.legend_names(chart)?;
+        if names.is_empty() {
+            return matches!(
+                (place, chart.legend_box),
+                (LegendPlace::Bottom | LegendPlace::Top, _) | (_, LegendBox::Manual(_))
+            )
+            .then_some(Vec::new());
+        }
         let side = lines.of_line(CHART_LEGEND_KEY)?;
         let kind = Keys::of(chart);
         let keys = match chart.legend_box {
@@ -204,6 +220,9 @@ impl Layout<'_> {
         frame: Edges<Length>,
     ) -> Option<usize> {
         let names = self.legend_names(chart)?;
+        if names.is_empty() {
+            return Some(0);
+        }
         let side = lines.of_line(CHART_LEGEND_KEY)?;
         let kind = Keys::of(chart);
         Some(match horizontal_grid(&names, (kind, side), frame)? {
@@ -212,10 +231,23 @@ impl Layout<'_> {
         })
     }
 
+    /// Returns `(top_inset, bottom_inset)` reserved by a non-overlaid top-right (`tr`) legend:
+    /// `rows * row_step` from the plot top and `CHART_LEGEND_ROW_PAD` from the plot bottom.
+    pub(super) fn top_right_legend_room(
+        &mut self,
+        chart: &Columns,
+        lines: LabelLines,
+    ) -> Option<(Length, Length)> {
+        let rows = i64::try_from(self.legend_names(chart)?.len()).ok()?;
+        let top_room = row_step(lines)?.checked_mul(rows)?;
+        Some((top_room, CHART_LEGEND_ROW_PAD))
+    }
+
     /// The left edge and the middle of each key of a legend at `place` without a manual layout,
-    /// whose names are `names`: at the right beside the plot area or at the left beside the frame
-    /// ([`side_keys`]), and at the bottom or the top in one or more rows ([`horizontal_keys`]) at
-    /// the frame's bottom or the top of the legend's area ([`Self::legend_area_top`]).
+    /// whose names are `names`: at the right beside the plot area, at the top-right corner, or at
+    /// the left beside the frame ([`side_keys`], [`top_right_keys`]), and at the bottom or the top
+    /// in one or more rows ([`horizontal_keys`]) at the frame's bottom or the top of the legend's
+    /// area ([`Self::legend_area_top`]).
     fn automatic_keys(
         &mut self,
         chart: &Columns,
@@ -225,13 +257,24 @@ impl Layout<'_> {
     ) -> Option<Vec<(Length, Length)>> {
         let area_top = self.legend_area_top(chart, frame)?;
         let keys = (kind, side, lines);
+        let right_anchor = |this: &mut Self| -> Option<Length> {
+            let edge = if chart.legend_overlay {
+                plot.right - this.side_legend(chart, lines)?
+            } else {
+                plot.right
+            };
+            Some(edge + CHART_LEGEND_SIDE_START + side.div_toward_zero(2))
+        };
         match place {
             LegendPlace::Right => side_keys(
                 names.len(),
                 (side, lines),
                 (area_top, frame.bottom),
-                plot.right + CHART_LEGEND_SIDE_START + side.div_toward_zero(2),
+                right_anchor(self)?,
             ),
+            LegendPlace::TopRight => {
+                top_right_keys(names.len(), lines, area_top, right_anchor(self)?)
+            }
             LegendPlace::Left => side_keys(
                 names.len(),
                 (side, lines),
@@ -243,19 +286,21 @@ impl Layout<'_> {
         }
     }
 
-    /// The name of each entry ([`legend_entries`]), shaped in the legend's face at the labels'
-    /// size, or `None` when one has no name. A category's empty name (a blank point of the
-    /// names, or a category beyond their count) gives a name without glyphs, whose entry shows
-    /// its key alone.
+    /// The name of each surviving entry ([`legend_entries`]), shaped in its face (applying any
+    /// per-entry `<c:legendEntry><c:txPr>` override), or `None` when one has no name. A
+    /// category's empty name (a blank point of the names, or a category beyond their count) gives
+    /// a name without glyphs, whose entry shows its key alone.
     fn legend_names(&mut self, chart: &Columns) -> Option<Vec<ChartText>> {
-        let props = legend_props(chart);
         let categories = category_legend_fills(chart).is_some();
         legend_entries(chart)
             .into_iter()
-            .map(|(name, _)| match name? {
-                // A category without a name lists its key alone.
-                "" if categories => self.chart_text(&props, "0").map(ChartText::without_glyphs),
-                name => self.chart_text(&props, name),
+            .map(|entry| {
+                let props = legend_entry_props(chart, entry.style);
+                match entry.name? {
+                    // A category without a name lists its key alone.
+                    "" if categories => self.chart_text(&props, "0").map(ChartText::without_glyphs),
+                    name => self.chart_text(&props, name),
+                }
             })
             .collect()
     }
@@ -263,42 +308,53 @@ impl Layout<'_> {
     /// The top of the legend's area: the frame's top, below a title its lines
     /// ([`Self::title_line_count`]) and [`CHART_LEGEND_AREA_TITLE`].
     fn legend_area_top(&mut self, chart: &Columns, frame: Edges<Length>) -> Option<Length> {
-        let Some(title) = &chart.title else {
+        let Some(title) = chart.title.as_ref().filter(|title| !title.overlay) else {
             return Some(frame.top);
         };
-        let lines = self.title_line_count(title, frame)?;
-        let title_lines = self.chart_line(chart, title.size)?.checked_mul(lines)?;
+        let title_lines =
+            self.title_block_height(title, frame, |layout, sz| layout.chart_line_at(chart, sz))?;
         Some(frame.top + title_lines + CHART_LEGEND_AREA_TITLE)
     }
 
-    /// Each entry's key at its place ([`legend_entries`]), with its name after it
+    /// Each surviving entry's key at its place ([`legend_entries`]), with its name after it
     /// ([`Keys::lead`]): a square, a line chart's line key ([`Self::line_key`]), or a combination
-    /// chart's wide bar key.
+    /// chart's wide bar key. Uses each entry's original display index (`raw_index`) for line/marker
+    /// key lookup and each entry's overridden color and baseline when `<c:legendEntry>` specifies
+    /// `<c:txPr>`.
     fn legend_items(
-        &self,
+        &mut self,
         chart: &Columns,
         names: Vec<ChartText>,
         keys: &[(Length, Length)],
         (kind, side, lines): (Keys, Length, LabelLines),
     ) -> Option<Vec<Item>> {
         let lead = kind.lead(side);
-        let down = lines.value_baseline()?;
-        let color = self.label_color(chart.legend_fill.as_ref());
+        let default_down = lines.value_baseline()?;
+        let has_entry_styles = !chart.legend_text.entries.is_empty();
         let mut items = Vec::with_capacity(keys.len() * 2);
-        for (index, (((_, fill), name), &(left, middle))) in legend_entries(chart)
-            .into_iter()
-            .zip(names)
-            .zip(keys)
-            .enumerate()
+        for ((entry, name), &(left, middle)) in
+            legend_entries(chart).into_iter().zip(names).zip(keys)
         {
             self.push_legend_key(
                 chart,
-                (index, fill),
+                (entry.raw_index, entry.fill),
                 (left, middle),
                 (kind, side, lines.size),
                 &mut items,
             )?;
             if !name.is_empty() {
+                let down = if has_entry_styles {
+                    self.lines_of(&legend_entry_props(chart, entry.style))?
+                        .value_baseline()?
+                } else {
+                    default_down
+                };
+                let color = self.label_color(
+                    entry
+                        .style
+                        .and_then(|s| s.fill.as_ref())
+                        .or(chart.legend_fill.as_ref()),
+                );
                 items.push(name.item(left + lead, middle + down, color)?);
             }
         }
@@ -519,7 +575,7 @@ fn line_key_entry(chart: &Columns, index: usize) -> Option<KeyEntry<'_>> {
     }
 }
 
-/// A filled rectangle or gradient legend key of `(width, height)` at `(x, y)`.
+/// A filled rectangle, gradient, or pattern legend key of `(width, height)` at `(x, y)`.
 pub(super) fn filled_key_item(
     fill: KeyFill<'_>,
     (x, y): (Length, Length),
@@ -547,6 +603,17 @@ pub(super) fn filled_key_item(
             );
             Some(Item::Gradient(gradient.item(corners, &theme.colors)?))
         }
+        KeyFill::Pattern(pattern) => pattern_item(
+            &Rect {
+                x,
+                y,
+                width,
+                height,
+                color: Rgb::WHITE,
+            },
+            pattern,
+            theme,
+        ),
         KeyFill::None => None,
     }
 }
@@ -566,61 +633,68 @@ fn key_marker_cap(size: Length) -> Option<Length> {
     ))
 }
 
-/// What paints the key of a legend entry: a color, the gradient of a bar series, or no swatch.
+/// What paints the key of a legend entry: a color, gradient, pattern, or no swatch.
 #[derive(Clone, Copy)]
 pub(super) enum KeyFill<'a> {
     /// A pie slice's fill, or a series' color.
     Color(&'a DrawColor),
     /// A bar series' gradient, over the key's own box.
     Gradient(&'a LinearGradient),
+    /// A bar series' or point's preset pattern fill (`<a:pattFill>`).
+    Pattern(&'a PatternFill),
     /// Transparent / no fill (`a:noFill`), keeping the legend entry's text without a swatch.
     None,
 }
 
 impl<'a> KeyFill<'a> {
+    /// Converts a [`BarPointFill`] into a [`KeyFill`].
+    const fn of_bar_point(fill: &'a BarPointFill) -> Self {
+        match fill {
+            BarPointFill::Color(color) => Self::Color(color),
+            BarPointFill::Pattern(pattern) => Self::Pattern(pattern),
+            BarPointFill::None => Self::None,
+        }
+    }
+
     /// The legend key paint for a series fill, or `None` when per-point fills have none.
     pub(super) fn of(fill: &'a SeriesFill) -> Option<Self> {
         match fill {
             SeriesFill::Color(color) => Some(Self::Color(color)),
             SeriesFill::Gradient(gradient) => Some(Self::Gradient(gradient)),
+            SeriesFill::Pattern(pattern) => Some(Self::Pattern(pattern)),
             SeriesFill::None => Some(Self::None),
             SeriesFill::Points(colors) => colors.first().map(Self::Color),
-            SeriesFill::BarPoints { base, .. } => {
-                Some(base.as_ref().map_or(Self::None, Self::Color))
-            }
+            SeriesFill::BarPoints { base, .. } => Some(Self::of_bar_point(base)),
         }
     }
 
     /// The key paint of the point of category `category` of a series of the fill `fill`, as its
-    /// bar paints it: its own color, or the series' color or gradient, or no swatch where the
-    /// bar has no fill. `None` when the series holds no fill for the point.
+    /// bar paints it: its own color or pattern, or the series' color, gradient, or pattern, or no
+    /// swatch where the bar has no fill. `None` when the series holds no fill for the point.
     pub(super) fn of_point(fill: &'a SeriesFill, category: usize) -> Option<Self> {
         match fill {
             SeriesFill::Color(color) => Some(Self::Color(color)),
             SeriesFill::Gradient(gradient) => Some(Self::Gradient(gradient)),
+            SeriesFill::Pattern(pattern) => Some(Self::Pattern(pattern)),
             SeriesFill::None => Some(Self::None),
             SeriesFill::Points(colors) => colors.get(category).map(Self::Color),
-            SeriesFill::BarPoints { points, .. } => Some(
-                points
-                    .get(category)?
-                    .as_ref()
-                    .map_or(Self::None, Self::Color),
-            ),
+            SeriesFill::BarPoints { points, .. } => Some(Self::of_bar_point(points.get(category)?)),
         }
     }
 }
 
 /// The per-category legend fills when the legend names categories rather than series: a pie's
 /// slice fills, a doughnut's first-ring slice fills, or a single-series bar/column chart whose
-/// bars vary color by category.
-fn category_legend_fills(chart: &Columns) -> Option<&[DrawColor]> {
+/// bars vary color/pattern by category.
+fn category_legend_fills(chart: &Columns) -> Option<Vec<KeyFill<'_>>> {
     match &chart.group {
-        ChartGroup::Pie { fills, .. } => return Some(fills),
+        ChartGroup::Pie { fills, .. } => return Some(fills.iter().map(KeyFill::Color).collect()),
         ChartGroup::Doughnut { .. } => {
             return chart.series.first().and_then(|series| match &series.fill {
-                SeriesFill::Points(fills) => Some(fills.as_slice()),
+                SeriesFill::Points(fills) => Some(fills.iter().map(KeyFill::Color).collect()),
                 SeriesFill::Color(_)
                 | SeriesFill::Gradient(_)
+                | SeriesFill::Pattern(_)
                 | SeriesFill::None
                 | SeriesFill::BarPoints { .. } => None,
             });
@@ -634,30 +708,69 @@ fn category_legend_fills(chart: &Columns) -> Option<&[DrawColor]> {
     }
     match chart.series.as_slice() {
         [one] => match &one.fill {
-            SeriesFill::Points(fills) => Some(fills),
+            SeriesFill::Points(fills) => Some(fills.iter().map(KeyFill::Color).collect()),
+            SeriesFill::BarPoints {
+                points,
+                vary_legend: true,
+                ..
+            } => Some(points.iter().map(KeyFill::of_bar_point).collect()),
             SeriesFill::Color(_)
             | SeriesFill::Gradient(_)
+            | SeriesFill::Pattern(_)
             | SeriesFill::None
-            | SeriesFill::BarPoints { .. } => None,
+            | SeriesFill::BarPoints {
+                vary_legend: false, ..
+            } => None,
         },
         _ => None,
     }
 }
 
-/// The name and the fill of each entry of the chart's legend, in its order: a pie's points or
-/// a varied single-series bar chart's categories, named by their categories in their fills, and
-/// every other chart's series in the legend's order ([`legend_order`]).
-pub(super) fn legend_entries(chart: &Columns) -> Vec<(Option<&str>, KeyFill<'_>)> {
-    if let Some(fills) = category_legend_fills(chart) {
+/// One surviving entry of a chart's legend after applying `<c:legendEntry>` deletions and
+/// `<c:txPr>` style overrides.
+#[derive(Clone, Copy)]
+pub(super) struct ShownLegendEntry<'a> {
+    /// 0-based index in the unfiltered legend display order (used for `line_key_entry`).
+    pub(super) raw_index: usize,
+    /// Display name of the series or category.
+    pub(super) name: Option<&'a str>,
+    /// Key swatch/marker fill.
+    pub(super) fill: KeyFill<'a>,
+    /// Per-entry `<c:txPr>` override, if any.
+    pub(super) style: Option<&'a LegendEntryStyle>,
+}
+
+/// The surviving entries of the chart's legend, in its display order: a pie's points or a varied
+/// single-series bar chart's categories named by their categories in their fills, and every other
+/// chart's series in the legend's order ([`legend_order`]), with `<c:legendEntry>` deletions
+/// removed and per-entry `<c:txPr>` style overrides attached.
+pub(super) fn legend_entries(chart: &Columns) -> Vec<ShownLegendEntry<'_>> {
+    let raw: Vec<(Option<&str>, KeyFill<'_>)> = if let Some(fills) = category_legend_fills(chart) {
         let names = chart.category_names.as_deref().unwrap_or_default();
-        return (0..fills.len())
+        (0..fills.len())
             .zip(fills)
-            .map(|(index, fill)| (names.get(index).map(String::as_str), KeyFill::Color(fill)))
-            .collect();
-    }
-    legend_order(chart)
-        .into_iter()
-        .filter_map(|series| Some((series.name.as_deref(), KeyFill::of(&series.fill)?)))
+            .map(|(index, fill)| (names.get(index).map(String::as_str), fill))
+            .collect()
+    } else {
+        legend_order(chart)
+            .into_iter()
+            .filter_map(|series| Some((series.name.as_deref(), KeyFill::of(&series.fill)?)))
+            .collect()
+    };
+    raw.into_iter()
+        .enumerate()
+        .filter_map(|(raw_index, (name, fill))| {
+            let override_entry = chart.legend_text.entry(raw_index);
+            if override_entry.is_some_and(|e| e.deleted) {
+                return None;
+            }
+            Some(ShownLegendEntry {
+                raw_index,
+                name,
+                fill,
+                style: override_entry.and_then(|e| e.style.as_ref()),
+            })
+        })
         .collect()
 }
 
@@ -679,6 +792,22 @@ fn side_keys(
         return None;
     }
     let first = top + (height - span).div_toward_zero(2);
+    (0..rows)
+        .map(|row| Some((left, first + step.checked_mul(row)?)))
+        .collect()
+}
+
+/// The left edge and middle of each key of an automatic top-right (`tr`) legend: `rows` entries
+/// stacked downward from `area_top + CHART_LEGEND_ROW_PAD + step / 2` at `left`.
+fn top_right_keys(
+    rows: usize,
+    lines: LabelLines,
+    area_top: Length,
+    left: Length,
+) -> Option<Vec<(Length, Length)>> {
+    let step = row_step(lines)?;
+    let rows = i64::try_from(rows).ok()?;
+    let first = area_top + CHART_LEGEND_ROW_PAD + step.div_toward_zero(2);
     (0..rows)
         .map(|row| Some((left, first + step.checked_mul(row)?)))
         .collect()
@@ -830,7 +959,9 @@ pub(super) fn centered_key(
         LegendPlace::Top | LegendPlace::Bottom => {
             (widest + CHART_LEGEND_BOX_ENTRY, CHART_LEGEND_BOX_ROW_KEY)
         }
-        LegendPlace::Left | LegendPlace::Right => (widest, CHART_LEGEND_BOX_COLUMN_KEY),
+        LegendPlace::Left | LegendPlace::Right | LegendPlace::TopRight => {
+            (widest, CHART_LEGEND_BOX_COLUMN_KEY)
+        }
     };
     (column - centered + side.div_toward_zero(2)).div_toward_zero(2) + key
 }

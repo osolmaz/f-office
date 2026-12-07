@@ -13,8 +13,12 @@ pub mod edit;
 mod export;
 mod fidelity;
 mod incremental;
+mod outline;
 pub mod package_check;
 mod pictures;
+mod redline;
+mod review;
+mod search;
 #[cfg(any(test, feature = "development"))]
 pub mod suite;
 
@@ -25,6 +29,10 @@ pub use fidelity::{
     OmissionDetail, OmissionKind,
 };
 pub use incremental::{LayoutContinuation, LayoutProgress, PreparedDocument};
+pub use outline::OutlineEntry;
+pub use redline::redline;
+pub use review::{CommentInfo, MarkupMode, PageBox, Revision, RevisionKind};
+pub use search::{MatchBox, SearchOptions, SearchQuery, TextMatch};
 
 #[cfg(any(test, feature = "development"))]
 use f_office_docx::PlacedLine;
@@ -38,13 +46,15 @@ pub use f_office_docx::configuration;
 /// Why a target's ID names no target, or the configuration or the target's profile does not
 /// read: the error of `Target::from_str` and of [`Error::Configuration`].
 pub use f_office_docx::configuration::Error as ConfigurationError;
+/// Opt-in Word field formula evaluation (`=`, numeric picture switches, and table grids).
+pub use f_office_docx::fields_eval;
 pub use f_office_docx::{
     ART_PICTURES_BYTE_LIMIT, ART_PICTURES_CLIP_DEPTH_LIMIT, ART_PICTURES_COMMAND_LIMIT,
     ART_PICTURES_REACH_LIMIT, ART_PICTURES_SHAPE_LIMIT, ART_PICTURES_SIZE_LIMIT, Address,
     AddressError, AddressStep, ArtPictures, ArtPicturesError, ArtPicturesFault, CellPlace,
-    Configuration, DateTime, EndHyphen, LineTextEnd, LineTurn, LinkTarget, NumberSeparators,
-    NumberSeparatorsError, StoryBookmark, StoryLink, StoryParagraph, Target, TextBlock,
-    TextBlockKind, TextCluster, TextLine, TextStory,
+    Configuration, DateTime, EndHyphen, HyphenationLoadError, LineTextEnd, LineTurn, LinkTarget,
+    NumberSeparators, NumberSeparatorsError, StoryBookmark, StoryLink, StoryParagraph, Target,
+    TextBlock, TextBlockKind, TextCluster, TextLine, TextStory, load_hyphenation_language,
 };
 pub use f_office_fonts::FontDb as FontDatabase;
 pub use f_office_opc::{Limits, RandomAccessRead, XmlLimits};
@@ -231,6 +241,9 @@ pub struct Options {
     /// relationships stop the document ([`Error::Docx`]), and another part is skipped with a
     /// warning.
     pub limits: Limits,
+    /// How tracked changes and comments are displayed during layout (defaults to
+    /// [`MarkupMode::NoMarkup`]).
+    pub markup_mode: MarkupMode,
 }
 
 impl Default for Options {
@@ -242,6 +255,7 @@ impl Default for Options {
             #[cfg(any(test, feature = "development"))]
             overrides: f_office_docx::profile::Overrides::default(),
             limits: Limits::default(),
+            markup_mode: MarkupMode::NoMarkup,
         }
     }
 }
@@ -253,6 +267,7 @@ impl Options {
     pub(crate) fn base() -> Self {
         Self {
             configuration: Configuration::of(Target::base()),
+            markup_mode: MarkupMode::AllMarkup,
             ..Self::default()
         }
     }
@@ -264,6 +279,7 @@ impl Options {
         layout.now = self.now;
         layout.file_name.clone_from(&self.file_name);
         layout.configuration = self.configuration.clone();
+        layout.markup_mode = self.markup_mode;
         #[cfg(any(test, feature = "development"))]
         {
             layout.overrides = self.overrides.clone();
@@ -285,6 +301,8 @@ pub struct Document {
     tables: Vec<f_office_docx::TableColumns>,
     text_blocks: Vec<TextBlock>,
     text_map: TextMap,
+    revisions: Vec<Revision>,
+    comments: Vec<CommentInfo>,
     fidelity: FidelityReport,
     fonts: FontDb,
 }
@@ -469,6 +487,21 @@ impl Document {
         &self.text_blocks
     }
 
+    /// Tracked revisions collected from the document before layout projection, each with its
+    /// revision identifier, kind, author, date, body address, plain text, and laid-out page boxes
+    /// where visible.
+    #[must_use]
+    pub fn revisions(&self) -> &[Revision] {
+        &self.revisions
+    }
+
+    /// Comments collected from `word/comments.xml`, `word/commentsExtended.xml`, and main-body
+    /// comment anchors, including parent thread links, resolution status, and laid-out page boxes.
+    #[must_use]
+    pub fn comments(&self) -> &[CommentInfo] {
+        &self.comments
+    }
+
     /// The text map of the page at `index`, counted from 0 (**Text map**): its lines in reading
     /// order, the header first, then the body, the endnotes, the frames, the text boxes, the
     /// footnotes and the footer.
@@ -525,6 +558,23 @@ impl Document {
         })
         .map_err(Error::Pdf)?;
         Ok(Warned::new((), pdf.warnings.map(Warning::Pdf)))
+    }
+
+    /// Explicitly refreshes cached `=` formulas, `SEQ` counters, and two-pass `TOC`/`TOF` fields
+    /// (with laid-out `PAGEREF` page numbers, capped at 3 fixed-point iterations) in `docx`.
+    ///
+    /// Unlike [`Document::open`], which keeps cached field results untouched for 100% read/render
+    /// purity, this opt-in helper rewrites cached field results in place for edit workflows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`edit::EditError`] when the package cannot be opened, refreshed, or written.
+    pub fn refresh_fields(
+        docx: &[u8],
+        fonts: &FontDatabase,
+        options: &Options,
+    ) -> Result<Warned<edit::RefreshedFields>, edit::EditError> {
+        edit::refresh_fields_with_fonts(docx, fonts, options)
     }
 }
 

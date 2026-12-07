@@ -380,16 +380,36 @@ pub struct ColumnChart {
     pub margin: PixelLength,
     /// The room beyond the floor's depth, at the right and at the top, for a sine of one.
     pub room: PixelLength,
+    /// The floor, left side wall, and back wall surfaces (`[floor, side_wall, back_wall]`).
+    pub walls: [WallSurface; 3],
     /// The gridlines on the walls.
     pub gridlines: Vec<WallLine>,
     /// The columns, in the order in which they are drawn, each over those before it.
     pub columns: Vec<Column>,
 }
 
+/// The fill and border stroke of a 3-D chart wall or floor (`c:floor`, `c:sideWall`, `c:backWall`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WallSurface {
+    /// The wall's shaded fill color, or `None` for no fill.
+    pub fill: Option<[u8; 3]>,
+    /// The border stroke `(width, color)`, or `None` for no border.
+    pub border: Option<(PixelLength, [u8; 3])>,
+}
+
+impl WallSurface {
+    /// A wall surface with optional `fill` and optional `(width, color)` `border`.
+    #[must_use]
+    pub const fn new(fill: Option<[u8; 3]>, border: Option<(PixelLength, [u8; 3])>) -> Self {
+        Self { fill, border }
+    }
+}
+
 impl ColumnChart {
     /// A chart seen at `tilt` and `turn`, whose front is `front` wide and high, whose floor is
     /// `floor_depth` deep, and whose figure has `margin` at each side and `room` beyond the
-    /// floor's depth, without gridlines or columns.
+    /// floor's depth, without wall fills, gridlines, or columns.
     #[must_use]
     pub const fn new(
         (tilt, turn): (Angle, Angle),
@@ -405,6 +425,7 @@ impl ColumnChart {
             floor_depth,
             margin,
             room,
+            walls: [WallSurface::new(None, None); 3],
             gridlines: Vec::new(),
             columns: Vec::new(),
         }
@@ -415,7 +436,15 @@ impl ColumnChart {
     /// has no width or height.
     #[must_use]
     pub fn box_shares(&self) -> Option<(Share, Share)> {
-        columns::box_shares(self)
+        columns::box_shares_in(self, (self.front_width, self.front_height))
+    }
+
+    /// The box of the figure with its margins, scaled to the largest size that fits inside
+    /// `bounds` (`(width, height)`): its width and height as shares of `bounds`. `None` when
+    /// the front or `bounds` has no width or height.
+    #[must_use]
+    pub fn box_shares_in(&self, bounds: (PixelLength, PixelLength)) -> Option<(Share, Share)> {
+        columns::box_shares_in(self, bounds)
     }
 }
 
@@ -452,7 +481,9 @@ pub struct Column {
     pub left: PixelLength,
     /// The right edge of its front, from the floor's left edge.
     pub right: PixelLength,
-    /// Its height above the floor.
+    /// The height of its base above the floor (`PixelLength::ZERO` for floor-standing columns).
+    pub bottom: PixelLength,
+    /// Its height above `bottom`.
     pub height: PixelLength,
     /// The depth of its front, from the floor's front edge.
     pub front: PixelLength,
@@ -463,8 +494,8 @@ pub struct Column {
 }
 
 impl Column {
-    /// A column from `left` to `right` across, `height` high, from the depth `front` to `back`,
-    /// with the colors of its front, its top and its right side.
+    /// A column from `left` to `right` across, `height` high from the floor, from the depth
+    /// `front` to `back`, with the colors of its front, its top and its right side.
     #[must_use]
     pub const fn new(
         (left, right): (PixelLength, PixelLength),
@@ -475,11 +506,19 @@ impl Column {
         Self {
             left,
             right,
+            bottom: PixelLength::ZERO,
             height,
             front,
             back,
             colors,
         }
+    }
+
+    /// Returns this column with its base raised to `bottom` above the floor.
+    #[must_use]
+    pub const fn with_bottom(mut self, bottom: PixelLength) -> Self {
+        self.bottom = bottom;
+        self
     }
 }
 

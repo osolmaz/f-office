@@ -73,11 +73,11 @@ impl Layout<'_> {
             end: LineEnd::Wrap,
             kept: None,
             wrapped: None,
-            would_hang: false,
             hung: false,
             anchors: Vec::new(),
             hyphen: None,
             written_end_spaces: 0,
+            display_align: None,
         };
         let left = self.device.snap(self.column.left);
         let (x, steps_alone) =
@@ -105,7 +105,8 @@ impl Layout<'_> {
             drop: Length::ZERO,
             anchor_bottom: None,
             rule_bottom: None,
-            text_from: 0,
+            highlight_band: None,
+            text_from: (0, 0),
             mark: false,
             right_to_left: None,
             starts_at_indent: false,

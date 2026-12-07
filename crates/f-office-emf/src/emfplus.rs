@@ -1,0 +1,687 @@
+//! MS-EMFPLUS metafile playback inside `EMR_COMMENT("EMF+")` streams.
+//!
+//! When an EMF file carries an `EmfPlusHeader` and at least one EMF+ vector drawing record, and
+//! every EMF+ object and record in the stream is supported here, [`try_play`] plays the EMF+
+//! stream onto the inclusive `+1` reference-device-pixel canvas that Word for Windows uses for
+//! EMF+. If any unsupported EMF+ record or object appears (including `EmfPlusGetDC`,
+//! `DrawImage`, `DrawImagePoints`, text, or non-solid brushes), or if the file contains no EMF+
+//! drawing records (such as state-only dual files), [`try_play`] returns `None` so
+//! `emf::play_with_span` falls back cleanly to GDI.
+
+mod draw;
+mod objects;
+mod read;
+
+use std::collections::HashMap;
+
+use f_office_paint::{FillRule, GroupClip, PathCommand};
+
+use crate::codes;
+use crate::geometry::Point;
+use crate::map::{Affine, Header, device_place, units};
+use crate::player::MAX_SAVED_STATES;
+use crate::read::records;
+use crate::{Clipped, Drawing, Frame, Warned, Warnings};
+
+use draw::{
+    EpFigure, UNIT_PIXEL, closed_commands, ellipse_figure, fill_figures, hairline_units,
+    path_to_figures, rect_figure, stroke_figures, unit_to_device,
+};
+use objects::{EpBrush, EpObject, EpRegion, parse_object};
+use read::{Argb, ContinuationBuf, Cursor, EpRecord, EpRect, parse_comment_records};
+
+/// Maximum number of stacked clip outlines kept in EMF+ graphics state.
+const MAX_CLIP_OUTLINES: usize = 64;
+
+/// Maximum count of rects/points in a single EMF+ draw record.
+const MAX_DRAW_COUNT: usize = 65_536;
+
+/// EMF+ record type codes (MS-EMFPLUS 2.1.1.1 `RecordType`).
+const REC_HEADER: u16 = 0x4001;
+const REC_EOF: u16 = 0x4002;
+const REC_COMMENT: u16 = 0x4003;
+const REC_OBJECT: u16 = 0x4008;
+const REC_CLEAR: u16 = 0x4009;
+const REC_FILL_RECTS: u16 = 0x400A;
+const REC_DRAW_RECTS: u16 = 0x400B;
+const REC_FILL_POLYGON: u16 = 0x400C;
+const REC_DRAW_LINES: u16 = 0x400D;
+const REC_FILL_ELLIPSE: u16 = 0x400E;
+const REC_DRAW_ELLIPSE: u16 = 0x400F;
+const REC_FILL_PATH: u16 = 0x4014;
+const REC_DRAW_PATH: u16 = 0x4015;
+const REC_SET_TEXT_RENDERING_HINT: u16 = 0x401D;
+const REC_SET_ANTI_ALIAS_MODE: u16 = 0x401E;
+const REC_SET_TEXT_CONTRAST: u16 = 0x401F;
+const REC_SET_INTERPOLATION_MODE: u16 = 0x4020;
+const REC_SET_PIXEL_OFFSET_MODE: u16 = 0x4021;
+const REC_SET_COMPOSITING_MODE: u16 = 0x4022;
+const REC_SET_COMPOSITING_QUALITY: u16 = 0x4023;
+const REC_SET_RENDERING_ORIGIN: u16 = 0x4024;
+const REC_SAVE: u16 = 0x4025;
+const REC_RESTORE: u16 = 0x4026;
+const REC_SET_WORLD_TRANSFORM: u16 = 0x402A;
+const REC_RESET_WORLD_TRANSFORM: u16 = 0x402B;
+const REC_MULTIPLY_WORLD_TRANSFORM: u16 = 0x402C;
+const REC_TRANSLATE_WORLD_TRANSFORM: u16 = 0x402D;
+const REC_SCALE_WORLD_TRANSFORM: u16 = 0x402E;
+const REC_ROTATE_WORLD_TRANSFORM: u16 = 0x402F;
+const REC_SET_PAGE_TRANSFORM: u16 = 0x4030;
+const REC_RESET_CLIP: u16 = 0x4031;
+const REC_SET_CLIP_RECT: u16 = 0x4032;
+const REC_SET_CLIP_PATH: u16 = 0x4033;
+const REC_SET_CLIP_REGION: u16 = 0x4034;
+const REC_OFFSET_CLIP: u16 = 0x4035;
+
+/// EMF+ clip combine modes (MS-EMFPLUS 2.1.1.4 `CombineMode`).
+const COMBINE_REPLACE: u16 = 0;
+const COMBINE_INTERSECT: u16 = 1;
+const COMBINE_UNION: u16 = 2;
+
+/// Attempts to play an EMF file's EMF+ stream into `frame`.
+///
+/// Returns `None` if the file has no EMF+ header, no EMF+ drawing records, or any unsupported
+/// EMF+ record or object, allowing the caller to fall back to plain GDI playback.
+pub(crate) fn try_play(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
+    let mut list = records(file);
+    let first = list.next()?;
+    let mut ep_header = crate::emf::header(&first)?;
+    // Word maps EMF+ onto an inclusive +1 reference-device-pixel canvas.
+    ep_header.frame.right += 1.0;
+    ep_header.frame.bottom += 1.0;
+
+    let mut ep = EpPlayer::new(ep_header, frame);
+    for record in list {
+        if !ep.step_outer(&record)? {
+            break;
+        }
+    }
+    ep.finish()
+}
+
+/// Saved EMF+ graphics state for `EmfPlusSave` / `EmfPlusRestore`.
+#[derive(Clone, Debug)]
+struct EpState {
+    world: Affine,
+    page_unit: u32,
+    page_scale: f64,
+    clip: Vec<GroupClip>,
+    clip_empty: bool,
+}
+
+impl Default for EpState {
+    fn default() -> Self {
+        Self {
+            world: Affine::IDENTITY,
+            page_unit: UNIT_PIXEL,
+            page_scale: 1.0,
+            clip: Vec::new(),
+            clip_empty: false,
+        }
+    }
+}
+
+/// Stateful pure-vector EMF+ player.
+struct EpPlayer {
+    header: Header,
+    frame: Frame,
+    dpi: (f64, f64),
+    state: EpState,
+    saved: Vec<(u32, EpState)>,
+    objects: HashMap<u8, EpObject>,
+    continuation: ContinuationBuf,
+    has_ep_header: bool,
+    has_ep_draw: bool,
+    out: Vec<Drawing>,
+    run: Vec<Drawing>,
+    run_clip: Vec<GroupClip>,
+}
+
+impl EpPlayer {
+    fn new(header: Header, frame: Frame) -> Self {
+        let dpi = (header.pixels_per_mm.0 * 25.4, header.pixels_per_mm.1 * 25.4);
+        Self {
+            header,
+            frame,
+            dpi,
+            state: EpState::default(),
+            saved: Vec::new(),
+            objects: HashMap::new(),
+            continuation: ContinuationBuf::default(),
+            has_ep_header: false,
+            has_ep_draw: false,
+            out: Vec::new(),
+            run: Vec::new(),
+            run_clip: Vec::new(),
+        }
+    }
+
+    /// Processes one outer EMF record; returns `Some(false)` on `EMR_EOF`, `Some(true)` to
+    /// continue, or `None` to fail closed to GDI.
+    fn step_outer(&mut self, record: &crate::read::Record<'_>) -> Option<bool> {
+        let kind = record.kind();
+        if kind == codes::EMR_COMMENT && record.bytes.get(12..16) == Some(b"EMF+") {
+            let ep_records = parse_comment_records(record.bytes.get(16..)?)?;
+            for ep_rec in ep_records {
+                self.play_record(ep_rec)?;
+            }
+        } else if kind == codes::EMR_EOF {
+            return Some(false);
+        }
+        Some(true)
+    }
+
+    fn finish(mut self) -> Option<Warned<Vec<Drawing>>> {
+        if !self.has_ep_header || !self.has_ep_draw || self.continuation.is_pending() {
+            return None;
+        }
+        self.end_run();
+        Some(Warned::new(self.out, Warnings::new()))
+    }
+
+    /// Transform from reference-device pixels to page display-list units.
+    fn device_to_page(&self) -> Affine {
+        device_place(&self.header, self.frame)
+    }
+
+    /// Transform from EMF+ world coordinates to page display-list units.
+    fn world_to_page(&self) -> Option<Affine> {
+        let (ux, uy) = unit_to_device(self.state.page_unit, self.dpi)?;
+        let sx = ux * self.state.page_scale;
+        let sy = uy * self.state.page_scale;
+        let page = Affine([sx, 0.0, 0.0, sy, 0.0, 0.0]);
+        Some(self.state.world.then(page).then(self.device_to_page()))
+    }
+
+    /// Dispatches one decoded EMF+ record; returns `None` on any unsupported record or error.
+    fn play_record(&mut self, rec: EpRecord<'_>) -> Option<()> {
+        match rec.kind {
+            REC_HEADER => self.rec_header(rec.data),
+            REC_EOF
+            | REC_COMMENT
+            | REC_SET_TEXT_RENDERING_HINT
+            | REC_SET_ANTI_ALIAS_MODE
+            | REC_SET_TEXT_CONTRAST
+            | REC_SET_INTERPOLATION_MODE
+            | REC_SET_PIXEL_OFFSET_MODE
+            | REC_SET_COMPOSITING_MODE
+            | REC_SET_COMPOSITING_QUALITY
+            | REC_SET_RENDERING_ORIGIN => Some(()),
+            REC_OBJECT => self.rec_object(rec.flags, rec.data),
+            REC_SAVE | REC_RESTORE => self.play_state(rec),
+            REC_SET_WORLD_TRANSFORM
+            | REC_RESET_WORLD_TRANSFORM
+            | REC_MULTIPLY_WORLD_TRANSFORM
+            | REC_TRANSLATE_WORLD_TRANSFORM
+            | REC_SCALE_WORLD_TRANSFORM
+            | REC_ROTATE_WORLD_TRANSFORM
+            | REC_SET_PAGE_TRANSFORM => self.play_transform(rec),
+            REC_RESET_CLIP | REC_SET_CLIP_RECT | REC_SET_CLIP_PATH | REC_SET_CLIP_REGION
+            | REC_OFFSET_CLIP => self.play_clip(rec),
+            REC_CLEAR | REC_FILL_RECTS | REC_DRAW_RECTS | REC_FILL_POLYGON | REC_DRAW_LINES
+            | REC_FILL_ELLIPSE | REC_DRAW_ELLIPSE | REC_FILL_PATH | REC_DRAW_PATH => {
+                self.play_draw(rec)
+            }
+            _ => None,
+        }
+    }
+
+    fn rec_header(&mut self, data: &[u8]) -> Option<()> {
+        let mut cursor = Cursor::new(data);
+        let _version = cursor.u32()?;
+        let _flags = cursor.u32()?;
+        let dpi_x = cursor.u32()?;
+        let dpi_y = cursor.u32()?;
+        if dpi_x > 0 && dpi_y > 0 {
+            self.dpi = (f64::from(dpi_x), f64::from(dpi_y));
+        }
+        self.has_ep_header = true;
+        Some(())
+    }
+
+    fn rec_object(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        let id = u8::try_from(flags & 0x00FF).ok()?;
+        let object_type = u8::try_from((flags >> 8) & 0x007F).ok()?;
+        if flags & 0x8000 != 0 {
+            let completed = self.continuation.push(id, object_type, data).ok()?;
+            if let Some(done) = completed {
+                let obj = parse_object(done.object_type, &done.data)?;
+                self.objects.insert(done.id, obj);
+            }
+            return Some(());
+        }
+        if self.continuation.is_pending() {
+            return None;
+        }
+        let obj = parse_object(object_type, data)?;
+        self.objects.insert(id, obj);
+        Some(())
+    }
+
+    fn play_state(&mut self, rec: EpRecord<'_>) -> Option<()> {
+        let mut cursor = Cursor::new(rec.data);
+        let id = cursor.u32()?;
+        match rec.kind {
+            REC_SAVE => {
+                if self.saved.len() >= MAX_SAVED_STATES {
+                    return None;
+                }
+                self.saved.push((id, self.state.clone()));
+                Some(())
+            }
+            REC_RESTORE => {
+                let pos = self
+                    .saved
+                    .iter()
+                    .rposition(|(saved_id, _)| *saved_id == id)?;
+                let (_, restored) = self.saved.get(pos)?.clone();
+                self.saved.truncate(pos);
+                self.state = restored;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn play_transform(&mut self, rec: EpRecord<'_>) -> Option<()> {
+        let mut cursor = Cursor::new(rec.data);
+        let post = rec.flags & 0x2000 != 0;
+        match rec.kind {
+            REC_SET_WORLD_TRANSFORM => self.state.world = cursor.matrix()?,
+            REC_RESET_WORLD_TRANSFORM => self.state.world = Affine::IDENTITY,
+            REC_MULTIPLY_WORLD_TRANSFORM => {
+                let m = cursor.matrix()?;
+                self.apply_world_matrix(m, post);
+            }
+            REC_TRANSLATE_WORLD_TRANSFORM => {
+                let (dx, dy) = (cursor.f32()?, cursor.f32()?);
+                self.apply_world_matrix(Affine([1.0, 0.0, 0.0, 1.0, dx, dy]), post);
+            }
+            REC_SCALE_WORLD_TRANSFORM => {
+                let (sx, sy) = (cursor.f32()?, cursor.f32()?);
+                self.apply_world_matrix(Affine([sx, 0.0, 0.0, sy, 0.0, 0.0]), post);
+            }
+            REC_ROTATE_WORLD_TRANSFORM => {
+                let rad = cursor.f32()?.to_radians();
+                let (sin, cos) = rad.sin_cos();
+                self.apply_world_matrix(Affine([cos, sin, -sin, cos, 0.0, 0.0]), post);
+            }
+            REC_SET_PAGE_TRANSFORM => {
+                let unit = u32::from(rec.flags & 0x00FF);
+                let scale = cursor.f32()?;
+                if scale <= 0.0 || unit_to_device(unit, self.dpi).is_none() {
+                    return None;
+                }
+                self.state.page_unit = unit;
+                self.state.page_scale = scale;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn apply_world_matrix(&mut self, m: Affine, post: bool) {
+        self.state.world = if post {
+            self.state.world.then(m)
+        } else {
+            m.then(self.state.world)
+        };
+    }
+
+    fn play_clip(&mut self, rec: EpRecord<'_>) -> Option<()> {
+        let mode = (rec.flags >> 8) & 0x0F;
+        match rec.kind {
+            REC_RESET_CLIP => {
+                self.state.clip.clear();
+                self.state.clip_empty = false;
+                Some(())
+            }
+            REC_SET_CLIP_RECT => {
+                let mut cursor = Cursor::new(rec.data);
+                let rect = cursor.rect_f()?;
+                let operand = if rect.w == 0.0 || rect.h == 0.0 {
+                    ClipOperand::Empty
+                } else {
+                    let fig = rect_figure(rect, self.world_to_page()?);
+                    clip_operand(closed_commands(&[fig])?, FillRule::NonZero)
+                };
+                self.combine_clip(mode, operand)
+            }
+            REC_SET_CLIP_PATH => {
+                let path_id = u8::try_from(rec.flags & 0x00FF).ok()?;
+                let EpObject::Path(path) = self.objects.get(&path_id)?.clone() else {
+                    return None;
+                };
+                let figs = path_to_figures(&path, self.world_to_page()?)?;
+                let operand = clip_operand(closed_commands(&figs)?, path_fill_rule(path.winding));
+                self.combine_clip(mode, operand)
+            }
+            REC_SET_CLIP_REGION => self.rec_clip_region(rec.flags, mode),
+            REC_OFFSET_CLIP => self.rec_offset_clip(rec.data),
+            _ => None,
+        }
+    }
+
+    fn rec_clip_region(&mut self, flags: u16, mode: u16) -> Option<()> {
+        let region_id = u8::try_from(flags & 0x00FF).ok()?;
+        let EpObject::Region(region) = self.objects.get(&region_id)?.clone() else {
+            return None;
+        };
+        let operand = match region {
+            EpRegion::Infinite => ClipOperand::Infinite,
+            EpRegion::Empty => ClipOperand::Empty,
+            EpRegion::Rect(rect) if rect.w == 0.0 || rect.h == 0.0 => ClipOperand::Empty,
+            EpRegion::Rect(rect) => {
+                let fig = rect_figure(rect, self.world_to_page()?);
+                clip_operand(closed_commands(&[fig])?, FillRule::NonZero)
+            }
+            EpRegion::Path(path) => {
+                let figs = path_to_figures(&path, self.world_to_page()?)?;
+                clip_operand(closed_commands(&figs)?, path_fill_rule(path.winding))
+            }
+        };
+        self.combine_clip(mode, operand)
+    }
+
+    fn combine_clip(&mut self, mode: u16, operand: ClipOperand) -> Option<()> {
+        match (mode, operand) {
+            (COMBINE_REPLACE, ClipOperand::Infinite) => {
+                self.state.clip.clear();
+                self.state.clip_empty = false;
+            }
+            (COMBINE_REPLACE, ClipOperand::Empty) => {
+                self.state.clip.clear();
+                self.state.clip_empty = true;
+            }
+            (COMBINE_REPLACE, ClipOperand::Outline(clip)) => {
+                self.state.clip = vec![clip];
+                self.state.clip_empty = false;
+            }
+            (COMBINE_INTERSECT, ClipOperand::Infinite) => {}
+            (COMBINE_INTERSECT, ClipOperand::Empty) => {
+                self.state.clip_empty = true;
+            }
+            (COMBINE_INTERSECT, ClipOperand::Outline(clip)) => {
+                if !self.state.clip_empty {
+                    if self.state.clip.len() >= MAX_CLIP_OUTLINES {
+                        return None;
+                    }
+                    self.state.clip.push(clip);
+                }
+            }
+            (COMBINE_UNION, _) if !self.state.clip_empty && self.state.clip.is_empty() => {}
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn rec_offset_clip(&mut self, data: &[u8]) -> Option<()> {
+        let mut cursor = Cursor::new(data);
+        let (dx, dy) = (cursor.f32()?, cursor.f32()?);
+        let (ux, uy) = self.world_to_page()?.vector((dx, dy));
+        let (ox, oy) = (units(ux)?, units(uy)?);
+        for clip in &mut self.state.clip {
+            for pt in clip.commands.iter_mut().flat_map(PathCommand::points_mut) {
+                pt.x = f_office_units::Length::from_units(pt.x.units().checked_add(ox)?);
+                pt.y = f_office_units::Length::from_units(pt.y.units().checked_add(oy)?);
+            }
+        }
+        Some(())
+    }
+
+    fn play_draw(&mut self, rec: EpRecord<'_>) -> Option<()> {
+        self.has_ep_draw = true;
+        match rec.kind {
+            REC_CLEAR => self.rec_clear(rec.data),
+            REC_FILL_RECTS => self.rec_fill_rects(rec.flags, rec.data),
+            REC_DRAW_RECTS => self.rec_draw_rects(rec.flags, rec.data),
+            REC_FILL_POLYGON => self.rec_fill_polygon(rec.flags, rec.data),
+            REC_DRAW_LINES => self.rec_draw_lines(rec.flags, rec.data),
+            REC_FILL_ELLIPSE => self.rec_fill_ellipse(rec.flags, rec.data),
+            REC_DRAW_ELLIPSE => self.rec_draw_ellipse(rec.flags, rec.data),
+            REC_FILL_PATH => self.rec_fill_path(rec.flags, rec.data),
+            REC_DRAW_PATH => self.rec_draw_path(rec.flags, rec.data),
+            _ => None,
+        }
+    }
+
+    fn resolve_brush(&self, flags: u16, brush_word: u32) -> Option<Argb> {
+        if flags & 0x8000 != 0 {
+            return Some(Argb::from_u32(brush_word));
+        }
+        let id = u8::try_from(brush_word & 0xFF).ok()?;
+        let EpObject::Brush(EpBrush::Solid(color)) = self.objects.get(&id)? else {
+            return None;
+        };
+        Some(*color)
+    }
+
+    fn resolve_pen(&self, pen_word: u32) -> Option<objects::EpPen> {
+        let id = u8::try_from(pen_word & 0xFF).ok()?;
+        let EpObject::Pen(pen) = self.objects.get(&id)? else {
+            return None;
+        };
+        Some(pen.clone())
+    }
+
+    fn rec_clear(&mut self, data: &[u8]) -> Option<()> {
+        let mut cursor = Cursor::new(data);
+        let color = cursor.argb()?;
+        let r = self.header.frame;
+        let rect = EpRect {
+            x: r.left,
+            y: r.top,
+            w: r.right - r.left,
+            h: r.bottom - r.top,
+        };
+        let fig = rect_figure(rect, self.device_to_page());
+        let drawings = fill_figures(&[fig], color, FillRule::NonZero)?;
+        self.push_clipped(drawings);
+        Some(())
+    }
+
+    fn rec_fill_rects(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        let mut cursor = Cursor::new(data);
+        let color = self.resolve_brush(flags, cursor.u32()?)?;
+        let count = usize::try_from(cursor.u32()?).ok()?;
+        if count > MAX_DRAW_COUNT {
+            return None;
+        }
+        let transform = self.world_to_page()?;
+        let mut figs = Vec::with_capacity(count.min(256));
+        for _ in 0..count {
+            let rect = read_rect(&mut cursor, flags)?;
+            figs.push(rect_figure(rect, transform));
+        }
+        let drawings = fill_figures(&figs, color, FillRule::NonZero)?;
+        self.push_clipped(drawings);
+        Some(())
+    }
+
+    fn rec_draw_rects(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        let pen = self.resolve_pen(u32::from(flags))?;
+        let mut cursor = Cursor::new(data);
+        let count = usize::try_from(cursor.u32()?).ok()?;
+        if count > MAX_DRAW_COUNT {
+            return None;
+        }
+        let transform = self.world_to_page()?;
+        let mut figs = Vec::with_capacity(count.min(256));
+        for _ in 0..count {
+            let rect = read_rect(&mut cursor, flags)?;
+            figs.push(rect_figure(rect, transform));
+        }
+        let drawings = self.stroke_with_pen(&figs, &pen, transform)?;
+        self.push_clipped(drawings);
+        Some(())
+    }
+
+    fn rec_fill_polygon(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        let mut cursor = Cursor::new(data);
+        let color = self.resolve_brush(flags, cursor.u32()?)?;
+        let count = usize::try_from(cursor.u32()?).ok()?;
+        if count > MAX_DRAW_COUNT {
+            return None;
+        }
+        let transform = self.world_to_page()?;
+        let points: Vec<Point> = cursor
+            .points(count, flags)?
+            .into_iter()
+            .map(|p| transform.apply(p))
+            .collect();
+        let fig = EpFigure {
+            points,
+            closed: true,
+        };
+        let drawings = fill_figures(&[fig], color, FillRule::EvenOdd)?;
+        self.push_clipped(drawings);
+        Some(())
+    }
+
+    fn rec_draw_lines(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        let pen = self.resolve_pen(u32::from(flags))?;
+        let mut cursor = Cursor::new(data);
+        let count = usize::try_from(cursor.u32()?).ok()?;
+        if count > MAX_DRAW_COUNT {
+            return None;
+        }
+        let transform = self.world_to_page()?;
+        let points: Vec<Point> = cursor
+            .points(count, flags)?
+            .into_iter()
+            .map(|p| transform.apply(p))
+            .collect();
+        let fig = EpFigure {
+            points,
+            closed: flags & 0x2000 != 0,
+        };
+        let drawings = self.stroke_with_pen(&[fig], &pen, transform)?;
+        self.push_clipped(drawings);
+        Some(())
+    }
+
+    fn rec_fill_ellipse(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        let mut cursor = Cursor::new(data);
+        let color = self.resolve_brush(flags, cursor.u32()?)?;
+        let rect = read_rect(&mut cursor, flags)?;
+        let fig = ellipse_figure(rect, self.world_to_page()?)?;
+        let drawings = fill_figures(&[fig], color, FillRule::NonZero)?;
+        self.push_clipped(drawings);
+        Some(())
+    }
+
+    fn rec_draw_ellipse(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        let pen = self.resolve_pen(u32::from(flags))?;
+        let mut cursor = Cursor::new(data);
+        let rect = read_rect(&mut cursor, flags)?;
+        let transform = self.world_to_page()?;
+        let fig = ellipse_figure(rect, transform)?;
+        let drawings = self.stroke_with_pen(&[fig], &pen, transform)?;
+        self.push_clipped(drawings);
+        Some(())
+    }
+
+    fn rec_fill_path(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        let path_id = u8::try_from(flags & 0x00FF).ok()?;
+        let mut cursor = Cursor::new(data);
+        let color = self.resolve_brush(flags, cursor.u32()?)?;
+        let EpObject::Path(path) = self.objects.get(&path_id)?.clone() else {
+            return None;
+        };
+        let figs = path_to_figures(&path, self.world_to_page()?)?;
+        let drawings = fill_figures(&figs, color, path_fill_rule(path.winding))?;
+        self.push_clipped(drawings);
+        Some(())
+    }
+
+    fn rec_draw_path(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        let path_id = u8::try_from(flags & 0x00FF).ok()?;
+        let mut cursor = Cursor::new(data);
+        let pen = self.resolve_pen(cursor.u32()?)?;
+        let EpObject::Path(path) = self.objects.get(&path_id)?.clone() else {
+            return None;
+        };
+        let transform = self.world_to_page()?;
+        let figs = path_to_figures(&path, transform)?;
+        let drawings = self.stroke_with_pen(&figs, &pen, transform)?;
+        self.push_clipped(drawings);
+        Some(())
+    }
+
+    fn stroke_with_pen(
+        &self,
+        figs: &[EpFigure],
+        pen: &objects::EpPen,
+        world_to_page: Affine,
+    ) -> Option<Vec<Drawing>> {
+        stroke_figures(
+            figs,
+            pen,
+            world_to_page,
+            self.device_to_page(),
+            self.dpi,
+            hairline_units(self.frame, self.header.natural_size),
+        )
+    }
+
+    fn push_clipped(&mut self, drawings: Vec<Drawing>) {
+        if drawings.is_empty() || self.state.clip_empty {
+            return;
+        }
+        if self.state.clip != self.run_clip {
+            self.end_run();
+            self.run_clip = self.state.clip.clone();
+        }
+        self.run.extend(drawings);
+    }
+
+    fn end_run(&mut self) {
+        let run = std::mem::take(&mut self.run);
+        if run.is_empty() {
+            return;
+        }
+        let wrapped = self.run_clip.iter().rev().fold(run, |inner, clip| {
+            vec![Drawing::Clipped(Clipped {
+                clip: clip.clone(),
+                drawings: inner,
+            })]
+        });
+        self.out.extend(wrapped);
+    }
+}
+
+enum ClipOperand {
+    Infinite,
+    Empty,
+    Outline(GroupClip),
+}
+
+fn clip_operand(commands: Vec<PathCommand>, fill_rule: FillRule) -> ClipOperand {
+    if f_office_paint::fill_commands(&commands).is_empty() {
+        ClipOperand::Empty
+    } else {
+        ClipOperand::Outline(GroupClip {
+            commands,
+            fill_rule,
+        })
+    }
+}
+
+fn read_rect(cursor: &mut Cursor<'_>, flags: u16) -> Option<EpRect> {
+    if flags & 0x4000 != 0 {
+        cursor.rect_i16()
+    } else {
+        cursor.rect_f()
+    }
+}
+
+const fn path_fill_rule(winding: bool) -> FillRule {
+    if winding {
+        FillRule::NonZero
+    } else {
+        FillRule::EvenOdd
+    }
+}
+
+#[cfg(test)]
+mod tests;

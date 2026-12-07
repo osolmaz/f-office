@@ -177,10 +177,8 @@ mod tests {
 
     #[test]
     fn a_file_beyond_the_limit_is_refused() {
-        let limits = EditLimits {
-            max_file_bytes: 10,
-            ..EditLimits::default()
-        };
+        let mut limits = EditLimits::default();
+        limits.max_file_bytes = 10;
         assert_eq!(
             image_file(png(1, 1, None), &limits),
             Err(ImageError::TooLarge { limit: 10 })

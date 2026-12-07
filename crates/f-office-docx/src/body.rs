@@ -11,7 +11,8 @@ pub(crate) mod toc;
 
 pub(crate) use drawings::{DrawingMut, visit_drawings};
 pub(crate) use runs::{
-    ElementText, FIELD_CHAR, FieldChar, RunWrapper, author_color, read_text_element, read_wrapped,
+    ElementText, FIELD_CHAR, FieldChar, RunWrapper, author_color, mark_change, read_break,
+    read_symbol_char, read_text_element,
 };
 pub(crate) use section::first_column_width;
 
@@ -190,6 +191,9 @@ pub enum Content {
     /// A place in a lower- or upper-limit structure of an equation (`m:limLow` or `m:limUpp`):
     /// its start with its side, the start of its limit, or its end.
     MathLimit(LimitMark),
+    /// A place in a growing n-ary operator of an equation (`m:nary` with `m:grow` on): its start,
+    /// operator glyph, limit boundaries, element start, or end.
+    MathNary(NaryMark),
     /// A place in a grouping character structure of an equation (`m:groupChr`): its start with
     /// its placement, the start of its grouping character, or its end.
     GroupChr(GroupChrMark),
@@ -237,6 +241,9 @@ pub enum StackMark {
     /// lower limit, starts the italic correction of that glyph left of the second, and the
     /// stack ends where the part that ends later ends.
     StartBeside(char),
+    /// The start of a right-aligned stack of two parts, as for the pre-scripts of `m:sPre`:
+    /// both parts end at the end of the wider one.
+    StartRight,
     /// The end of the first part, such as a numerator, and the start of the second.
     Middle,
     /// The end of the stack.
@@ -349,6 +356,33 @@ pub enum SlashMark {
     /// The end of the fraction slash glyph, right before the denominator.
     Denominator,
     /// The end of the fraction, after its denominator.
+    End,
+}
+
+/// A place in a growing n-ary operator (`m:nary` with `m:grow` on), as [`crate::math`] reads
+/// it: once the element is measured, the layout chooses the operator's vertical variant and
+/// shifts its limits accordingly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NaryMark {
+    /// Start of the growing n-ary operator.
+    Start {
+        /// Whether the operator is at display level (minimum `DisplayOperatorMinHeight`).
+        display: bool,
+        /// Whether its limits are stacked over and under it rather than beside it.
+        over_and_under: bool,
+    },
+    /// Immediately before the n-ary operator's own glyph.
+    Operator,
+    /// Start of the lower (`upper = false`) or upper (`upper = true`) limit.
+    LimitStart {
+        /// Whether this is the upper limit (`m:sup`).
+        upper: bool,
+    },
+    /// End of the current limit.
+    LimitEnd,
+    /// Start of the n-ary operator's element (`m:e`), after the operator, limits, and space.
+    Element,
+    /// End of the growing n-ary operator, after its element (`m:e`).
     End,
 }
 
@@ -465,6 +499,9 @@ pub enum MathBoxMark {
     /// The end of an operator-emulator box (`m:box` with `m:opEmu`), marking a non-operand so
     /// a following sign or operator treats it as an operator rather than an operand.
     OpEmuEnd,
+    /// A zero-width math structure-box boundary (`m:box`, `m:sSub`/`m:sSup`/`m:sSubSup` base
+    /// entry) where a preceding slanted math glyph receives its `MATH` italic correction.
+    BoxEdge,
 }
 
 /// A place in a matrix of an equation (`m:m`), as [`crate::math`] reads it: the layout puts
@@ -481,7 +518,8 @@ pub enum MatrixMark {
     End,
 }
 
-/// The settings of a matrix of an equation (`m:mPr`) that place its cells.
+/// The settings of a matrix of an equation (`m:mPr`) or equation array (`m:eqArrPr`) that place
+/// its cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MatrixSettings {
     /// Which row stands on the baseline of the line (`m:baseJc`).
@@ -490,6 +528,9 @@ pub struct MatrixSettings {
     pub rows: RowSpacing,
     /// The least width of a column (`m:cSp`).
     pub column_width: Length,
+    /// Whether columns touch with no inter-column gap (`m:eqArr` `&` alignment columns) rather
+    /// than standing an em apart (`m:m` matrices).
+    pub aligned: bool,
 }
 
 /// Where a matrix of an equation stands on its line (`m:baseJc`).
@@ -573,6 +614,19 @@ pub enum ScriptMark {
     Start(ScriptSide),
     /// The end of a script.
     End,
+    /// The start of a pre-sub-superscript (`m:sPre`), before its right-aligned script stack:
+    /// leaves `SpaceAfterScript` before the pre-scripts.
+    PreStart,
+    /// The start of the base (`m:e`) of a pre-sub-superscript (`m:sPre`), right after its
+    /// pre-script stack.
+    PreBase {
+        /// Whether the base is a box whose vertical extent pushes the pre-scripts apart.
+        boxed: bool,
+        /// Whether the base is a box only when its closing delimiter draws a grown glyph.
+        delimited: bool,
+    },
+    /// The end of a pre-sub-superscript (`m:sPre`), after its base (`m:e`).
+    PreEnd,
     /// The end of the scripts.
     After,
 }
@@ -893,6 +947,9 @@ pub struct Run {
     /// The hyperlinks whose text starts or ends at the run, in order (**Link mark**). Only the
     /// text map reads them; layout does not.
     pub links: Vec<links::LinkMark>,
+    /// Per-line display alignment when this run belongs to an equation standing alone on a
+    /// `w:br`-delimited line inside a mixed paragraph.
+    pub(crate) display_align: Option<crate::props::DisplayLineAlign>,
 }
 
 impl Run {
@@ -1076,6 +1133,7 @@ impl Run {
             record: self.record.clone(),
             code_format: None,
             links: Vec::new(),
+            display_align: self.display_align,
         }
     }
 }
@@ -1136,6 +1194,10 @@ impl Paragraph {
 
 /// A paragraph or a table.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Paragraph is slightly larger than Table after shrinking TableProps"
+)]
 pub enum Block {
     /// A paragraph.
     Paragraph(Paragraph),
@@ -1291,7 +1353,7 @@ impl Body {
             let Some(slice) = main_bytes.get(range.clone()) else {
                 continue;
             };
-            let frag = Document::parse_fragment_with_aliases_at(
+            let mut frag = Document::parse_fragment_with_aliases_at(
                 slice,
                 &streamed.in_scope,
                 crate::ns::STRICT_ALIASES,
@@ -1299,6 +1361,8 @@ impl Body {
                 xml_limits,
             )
             .map_err(crate::Error::Xml)?;
+            frag.document_mut()
+                .strip_namespace_attributes(crate::ns::NOTE);
             for prefix in frag.document().undeclared_prefixes() {
                 if seen_undeclared.insert(prefix.clone()) {
                     crate::parts::undeclared_prefixes(
@@ -1707,6 +1771,7 @@ fn is_empty_paragraph(paragraph: &Paragraph) -> bool {
             | Content::MathBar(_)
             | Content::MathSlash(_)
             | Content::MathLimit(_)
+            | Content::MathNary(_)
             | Content::GroupChr(_)
             | Content::MathBox(_)
             | Content::Scripts(_)

@@ -10,6 +10,13 @@ export type TargetId = "word-win" | (string & {});
 /** Resource limit preset when opening a DOCX file. */
 export type LimitProfile = "default" | "mobile";
 
+/** How tracked changes and comments are displayed during layout. */
+export type MarkupMode =
+  | "no-markup"
+  | "simple-markup"
+  | "all-markup"
+  | "original";
+
 /** Options when opening a DOCX file. */
 export interface OpenOptions {
   /** Word target whose layout to reproduce. Defaults to `"word-win"`. */
@@ -24,6 +31,11 @@ export interface OpenOptions {
    * memory-constrained browser tabs to fail gracefully before exhausting tab memory.
    */
   limits?: LimitProfile;
+  /**
+   * Markup display mode for tracked changes and comments.
+   * Defaults to `"no-markup"`.
+   */
+  markupMode?: MarkupMode;
 }
 
 /** A rectangular pixel tile on a rasterized page, in whole pixels at the requested DPI. */
@@ -155,3 +167,126 @@ export interface ByteSource {
 
 /** Callback invoked with each streamed chunk of PDF bytes by `Document.writePdfTo()`. */
 export type PdfChunkCallback = (chunk: Uint8Array) => void;
+
+/** Kind of a tracked revision collected from a DOCX document. */
+export type RevisionKind =
+  | "insert"
+  | "delete"
+  | "move-from"
+  | "move-to"
+  | "paragraph-delete"
+  | "paragraph-insert"
+  | "row-insert"
+  | "row-delete"
+  | "format-change"
+  | "other";
+
+/** Bounding rectangle on a specific zero-based page, in typographic points (1/72 inch). */
+export interface RevisionBox extends PageRect {
+  /** Zero-based index of the page containing this rectangle. */
+  page: number;
+}
+
+/** A tracked revision inspected from an open `Document`. */
+export interface Revision {
+  /** Revision identifier (`w:id`). */
+  id: string;
+  /** Kind of tracked change. */
+  kind: RevisionKind;
+  /** Author recorded on `w:author`. */
+  author: string;
+  /** Optional ISO 8601 timestamp recorded on `w:date`. */
+  date: string | null;
+  /** Body block address (for example `"p12"`), or `null` outside the body. */
+  address: string | null;
+  /** Plain text inserted, deleted, or affected. */
+  text: string;
+  /** Laid-out bounding boxes on visible pages (empty when hidden under the active markup mode). */
+  boxes: RevisionBox[];
+}
+
+/** A comment (root or threaded reply) inspected from an open `Document`. */
+export interface CommentInfo {
+  /** Comment identifier (`w:id`). */
+  id: string;
+  /** Parent comment identifier when this comment is a reply, or `null` for a root thread. */
+  parentId: string | null;
+  /** Comment author (`w:author`). */
+  author: string;
+  /** Optional author initials (`w:initials`). */
+  initials: string | null;
+  /** Optional ISO 8601 timestamp (`w:date`). */
+  date: string | null;
+  /** Plain text of the comment's paragraphs joined by `\n`. */
+  text: string;
+  /** Whether the comment thread is marked resolved (`w15:done="1"`). */
+  resolved: boolean;
+  /** Body address of the anchored paragraph, or `null` when unanchored in the body. */
+  anchorAddress: string | null;
+  /** Plain text inside the comment's anchor range, if any. */
+  anchorText: string | null;
+  /** Laid-out bounding boxes covering the anchored text. */
+  boxes: RevisionBox[];
+}
+
+/** Tracked-changes authoring options passed to `applyEdits()` or `redline()`. */
+export interface TrackChangesOptions {
+  /** Author attributed to generated `w:ins` / `w:del` / `*PrChange` elements. */
+  author: string;
+  /** Optional ISO 8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`). */
+  date?: string;
+  /** When `true`, ensures `<w:trackRevisions/>` is present in `word/settings.xml`. */
+  enableInSettings?: boolean;
+}
+
+/** Comment payload attached to an `add` edit operation. */
+export interface CommentPayload {
+  /** Author name (defaults to `ApplyEditsOptions.author` when omitted). */
+  author?: string;
+  /** Optional author initials. */
+  initials?: string;
+  /** Optional ISO 8601 UTC timestamp. */
+  date?: string;
+  /** Plain text of the comment. */
+  value: string;
+}
+
+/** Patch operation after RFC 5261 XML Patch plus review verbs (`accept` / `reject`). */
+export interface EditOperation {
+  op: "add" | "replace" | "remove" | "accept" | "reject";
+  part?: string;
+  at?: string;
+  text?: string;
+  pos?: "before" | "after" | "prepend" | "append";
+  value?: string;
+  expect?: string;
+  comment?: CommentPayload;
+  resolved?: boolean;
+  rel?: { from: string; id: string };
+}
+
+/** Envelope form for an edit list combining optional `track_changes` with `edits`. */
+export interface EditListEnvelope {
+  track_changes?: {
+    author: string;
+    date?: string;
+    enable_in_settings?: boolean;
+  };
+  edits: EditOperation[];
+}
+
+/** Options passed to `applyEdits()`. */
+export interface ApplyEditsOptions {
+  /** Default author for comments that omit `comment.author`. */
+  author?: string;
+  /** Record content mutations as tracked changes (`w:ins` / `w:del`). */
+  trackChanges?: TrackChangesOptions;
+}
+
+/** Result returned by `applyEdits()` and `redline()`. */
+export interface EditResult {
+  /** Updated DOCX package bytes. */
+  docx: Uint8Array;
+  /** Distinct warning messages emitted while patching. */
+  warnings: string[];
+}

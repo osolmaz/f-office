@@ -14,6 +14,7 @@ mod isomorphism;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod new;
+mod redlining;
 mod report;
 mod skill;
 mod snapshots;

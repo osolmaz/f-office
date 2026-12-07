@@ -10,13 +10,37 @@ export type WorkerLike = {
 /** A message of the worker that answers an ask. */
 export type Answer = Extract<
   FromWorker,
-  { kind: "ready" | "needs" | "opened" | "closed" | "pdf" | "text" | "markdown" }
+  {
+    kind:
+      | "ready"
+      | "needs"
+      | "opened"
+      | "closed"
+      | "pdf"
+      | "text"
+      | "markdown"
+      | "markup-mode"
+      | "revisions"
+      | "comments";
+  }
 >;
 
 /** A message to the worker that carries a correlation request ID. */
 export type AskMessage = Extract<
   ToWorker,
-  { kind: "init" | "needs" | "open" | "close" | "pdf" | "text" | "markdown" }
+  {
+    kind:
+      | "init"
+      | "needs"
+      | "open"
+      | "close"
+      | "pdf"
+      | "text"
+      | "markdown"
+      | "markup-mode"
+      | "revisions"
+      | "comments";
+  }
 >;
 
 const ANSWER_KINDS: ReadonlySet<FromWorker["kind"]> = new Set<Answer["kind"]>([
@@ -27,6 +51,9 @@ const ANSWER_KINDS: ReadonlySet<FromWorker["kind"]> = new Set<Answer["kind"]>([
   "pdf",
   "text",
   "markdown",
+  "markup-mode",
+  "revisions",
+  "comments",
 ]);
 
 /** Answer kinds tied to the currently open document that a new open or close supersedes. */
@@ -36,6 +63,9 @@ const DOCUMENT_SCOPED_KINDS: ReadonlySet<Answer["kind"]> = new Set<Answer["kind"
   "pdf",
   "text",
   "markdown",
+  "markup-mode",
+  "revisions",
+  "comments",
 ]);
 
 /** Whether `message` answers an ask. */

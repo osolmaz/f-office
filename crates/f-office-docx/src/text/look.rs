@@ -172,10 +172,17 @@ pub(super) fn size_and_rise(
 ) -> (Length, Length) {
     let full = full_size(props);
     let small = scale.size(full);
+    // Word ignores `w:vertAlign` on math runs (`props.math == Some(true)`), keeping it only on
+    // normal text (`m:nor`, `Some(false)`) and non-math runs (`None`).
+    let vertical = if props.math == Some(true) {
+        None
+    } else {
+        props.vertical
+    };
     // A superscript rises by the size that it loses, but no higher than its font raises
     // superscripts, and a subscript drops by a quarter of that size.
     let lost = full - small;
-    let rise = match (props.vertical, how) {
+    let rise = match (vertical, how) {
         (Some(VerticalAlign::Superscript), ScriptMove::LostSize(cap)) => {
             cap.map_or(lost, |cap| lost.min(cap))
         }
@@ -209,7 +216,7 @@ pub(super) fn size_and_rise(
         }
         (Some(VerticalAlign::Baseline) | None, _) => Length::ZERO,
     };
-    let size = match props.vertical {
+    let size = match vertical {
         Some(VerticalAlign::Superscript | VerticalAlign::Subscript) => small,
         Some(VerticalAlign::Baseline) | None => full,
     };
@@ -274,7 +281,7 @@ impl MathStyle {
 /// the size of its base, from the operator's glyph and the math font, or else as a superscript or a
 /// subscript. The size of a step's base comes from the size of its structure's control properties
 /// when they give one, and else from the run's own size. A superscript in a fraction's denominator,
-/// at any depth, rises by the cramped shift, unless it stands beside a subscript, and so does a
+/// at any depth (including one beside a subscript), rises by the cramped shift, and so does a
 /// superscript in the element of a radical. A delimiter of
 /// `m:d` and an n-ary operator inside a line move further by the shift that `axis` gives for its character at its size, which puts the
 /// middle of its glyph's ink on the math axis. The sum rounds to the nearest dot. Raised text
@@ -300,6 +307,8 @@ pub(super) fn math_size_and_rise(
             step,
             MathStep::Numerator
                 | MathStep::Denominator
+                | MathStep::StackTop
+                | MathStep::StackBottom
                 | MathStep::UpperLimit(_)
                 | MathStep::LowerLimit(_)
         );
@@ -314,7 +323,7 @@ pub(super) fn math_size_and_rise(
         rise += limit(step, base).unwrap_or_else(|| (base * units).div_round(em) * sign);
         cramped |= matches!(
             step,
-            MathStep::Denominator | MathStep::Limit { lower: true }
+            MathStep::Denominator | MathStep::StackBottom | MathStep::Limit { lower: true }
         );
         style = script.step_style(style, step);
     }
@@ -332,19 +341,25 @@ pub(super) fn math_size_and_rise(
 /// The shift fraction and direction (`+1` up, `-1` down) of one `MathStep`.
 const fn step_shift(step: MathStep, display: bool, cramped: bool) -> ((i64, i64), i64) {
     match step {
-        MathStep::Superscript if cramped => (crate::params::MATH_SUPERSCRIPT_SHIFT_UP_CRAMPED, 1),
+        MathStep::Superscript | MathStep::SuperscriptBesideSubscript if cramped => {
+            (crate::params::MATH_SUPERSCRIPT_SHIFT_UP_CRAMPED, 1)
+        }
         MathStep::Superscript | MathStep::SuperscriptBesideSubscript | MathStep::UpperLimit(_) => {
             (crate::params::MATH_SUPERSCRIPT_SHIFT_UP, 1)
         }
         MathStep::Subscript | MathStep::LowerLimit(_) => {
             (crate::params::MATH_SUBSCRIPT_SHIFT_DOWN, -1)
         }
-        MathStep::Numerator if display => (crate::params::MATH_NUMERATOR_DISPLAY_SHIFT_UP, 1),
+        MathStep::Numerator | MathStep::StackTop if display => {
+            (crate::params::MATH_NUMERATOR_DISPLAY_SHIFT_UP, 1)
+        }
         MathStep::Numerator => (crate::params::MATH_NUMERATOR_SHIFT_UP, 1),
-        MathStep::Denominator if display => {
+        MathStep::StackTop => (crate::params::MATH_STACK_TOP_SHIFT_UP, 1),
+        MathStep::Denominator | MathStep::StackBottom if display => {
             (crate::params::MATH_DENOMINATOR_DISPLAY_SHIFT_DOWN, -1)
         }
         MathStep::Denominator => (crate::params::MATH_DENOMINATOR_SHIFT_DOWN, -1),
+        MathStep::StackBottom => (crate::params::MATH_STACK_BOTTOM_SHIFT_DOWN, -1),
         // The layout raises a radical's degree or a limit structure's limit once measured.
         MathStep::Degree | MathStep::Limit { .. } => ((0, 1), 1),
     }
@@ -460,7 +475,9 @@ pub(super) fn math_ink_below(props: &RunProps, in_fraction: bool) -> bool {
 /// The run's font size before any superscript or subscript reduction. The reader bounds a
 /// run's size by [`crate::params::MAX_FONT_SIZE`], so the size is always a length.
 pub(super) fn full_size(props: &RunProps) -> Length {
-    Length::from_half_points(props.drawn_half_points()).unwrap_or(Length::ZERO)
+    props.exact_size.unwrap_or_else(|| {
+        Length::from_half_points(props.drawn_half_points()).unwrap_or(Length::ZERO)
+    })
 }
 
 /// The color of a run's text: automatic, or none, is black.

@@ -1108,3 +1108,64 @@ fn pre_mode_15_floating_table_above_flow_caps_starting_page_rows() {
         "leading text stays above T1 on page 1 and trailing text sits below T2 on page 2"
     );
 }
+
+#[test]
+fn aligned_floating_table_uses_max_right_border_overhang_across_all_rows() {
+    use crate::layout::testing::x_du;
+    let side = |tag: &str, sz: u32| {
+        if sz == 0 {
+            format!(r#"<w:{tag} w:val="nil"/>"#)
+        } else {
+            format!(r#"<w:{tag} w:val="single" w:sz="{sz}"/>"#)
+        }
+    };
+    let build = |spec: Option<&str>, tbl_r: u32, r1_l: u32, r1_r: u32| {
+        let pos = spec.map_or_else(
+            || r#"<w:jc w:val="center"/>"#.to_owned(),
+            |s| format!(r#"<w:tblpPr w:vertAnchor="margin" w:horzAnchor="margin" w:tblpXSpec="{s}" w:tblpY="400"/>"#),
+        );
+        let row = |ch: char, l: u32, r: u32| {
+            format!(
+                r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/><w:tcBorders>{}{}</w:tcBorders></w:tcPr><w:p><w:r><w:t>{ch}</w:t></w:r></w:p></w:tc></w:tr>"#,
+                side("left", l),
+                side("right", r),
+            )
+        };
+        format!(
+            r#"<w:tbl><w:tblPr>{pos}<w:tblW w:w="4000" w:type="dxa"/><w:tblBorders>{}{}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>{}{}</w:tbl>"#,
+            side("left", 4),
+            side("right", tbl_r),
+            row('a', 4, 4),
+            row('b', r1_l, r1_r),
+        )
+    };
+    let x_of = |spec, tbl_r, r1_l, r1_r, mode| {
+        let list = lay_out(&build(spec, tbl_r, r1_l, r1_r), NORMAL, Some(mode));
+        x_du(find(&list, 'a').1)
+    };
+    let base_ctr = x_of(Some("center"), 4, 4, 4, 15);
+    let base_rgt = x_of(Some("right"), 4, 4, 4, 15);
+    let base_inl = x_of(None, 4, 4, 4, 15);
+    // Later row right=nil adds 15-twip reserve (vs row 0's 5 twips) -> -5 twips centered, -10 right.
+    assert!(
+        x_of(Some("center"), 4, 4, 0, 15) < base_ctr
+            && x_of(Some("center"), 0, 4, 0, 15) < base_ctr
+            && x_of(Some("right"), 4, 4, 0, 15) < base_rgt
+            && x_of(Some("center"), 4, 4, 24, 15) < x_of(Some("center"), 4, 4, 0, 15)
+    );
+    // Later-row left border, inline centered tables, and mode 14 floating tables stay unchanged.
+    assert_eq!(
+        (
+            x_of(Some("center"), 4, 24, 4, 15),
+            x_of(None, 4, 4, 0, 15),
+            x_of(None, 4, 4, 24, 15),
+            x_of(Some("center"), 4, 4, 0, 14),
+        ),
+        (
+            base_ctr,
+            base_inl,
+            base_inl,
+            x_of(Some("center"), 4, 4, 4, 14),
+        )
+    );
+}

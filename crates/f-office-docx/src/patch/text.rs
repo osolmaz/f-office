@@ -33,18 +33,52 @@ const NO_TEXT: [&str; 10] = [
 /// hyperlink's edge would split the link.
 const CONTAINERS: [&str; 5] = ["hyperlink", "sdt", "smartTag", "fldSimple", "customXml"];
 
-/// The elements of a paragraph whose content is no text of it: properties.
-const PROPERTIES: [&str; 4] = ["pPr", "rPr", "sdtPr", "sdtEndPr"];
+/// The elements of a paragraph whose content is no text of it: properties and revision history
+/// records, plus deleted/moved-away subtrees that are absent from accepted text.
+const SKIPPED: [&str; 18] = [
+    "pPr",
+    "rPr",
+    "sdtPr",
+    "sdtEndPr",
+    "del",
+    "moveFrom",
+    "rPrChange",
+    "pPrChange",
+    "sectPrChange",
+    "tblPrChange",
+    "tblPrExChange",
+    "tblGridChange",
+    "trPrChange",
+    "tcPrChange",
+    "numberingChange",
+    "cellIns",
+    "cellDel",
+    "cellMerge",
+];
 
-/// One `w:t` element of a paragraph, with its read text, raw boundaries, and the containers that
-/// hold it.
-struct Piece {
-    node: NodeId,
+/// Enclosing insertion wrapper (`w:ins` or `w:moveTo`) for a live text piece.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InsContext {
+    pub(super) node: NodeId,
+    pub(super) id: String,
+    pub(super) author: String,
+    pub(super) date: Option<String>,
+    pub(super) local: &'static str,
+}
+
+/// One `w:t` element of a paragraph, with its read text, raw boundaries, enclosing run,
+/// enclosing insertion wrapper (if any), and the containers that hold it.
+pub(super) struct Piece {
+    pub(super) node: NodeId,
+    /// Enclosing `w:r` element, if present.
+    pub(super) run: Option<NodeId>,
+    /// Enclosing `w:ins` or `w:moveTo` element, if present.
+    pub(super) enclosing_ins: Option<InsContext>,
     /// Where its read text starts in the paragraph's text, in bytes.
-    start: usize,
-    elem: ElementText,
+    pub(super) start: usize,
+    pub(super) elem: ElementText,
     /// The containers that hold it, from the outermost.
-    containers: Vec<NodeId>,
+    pub(super) containers: Vec<NodeId>,
 }
 
 /// An element that a match may not cross, where it stands in the paragraph's text.
@@ -56,11 +90,11 @@ struct Stop {
     element: &'static str,
 }
 
-/// The text of a paragraph as the replaces see it.
+/// The text of a paragraph as the replaces see it (accepted-text projection).
 #[derive(Default)]
-struct Walk {
-    text: String,
-    pieces: Vec<Piece>,
+pub(super) struct Walk {
+    pub(super) text: String,
+    pub(super) pieces: Vec<Piece>,
     stops: Vec<Stop>,
     /// Whether the paragraph holds an equation, whose text the walk leaves out: the text block
     /// shows it as the reader reads the math, such as a matrix's entries one after the other,
@@ -70,10 +104,10 @@ struct Walk {
 
 impl Walk {
     /// The walk of the paragraph `paragraph`.
-    fn of(main: &Tree<'_>, paragraph: NodeId) -> Self {
+    pub(super) fn of(main: &Tree<'_>, paragraph: NodeId) -> Self {
         let mut walk = Self::default();
         let preserve = main.preserve_space(paragraph);
-        walk.visit(main.doc, paragraph, preserve, &mut Vec::new());
+        walk.visit(main.doc, paragraph, preserve, None, None, &mut Vec::new());
         walk
     }
 
@@ -82,6 +116,8 @@ impl Walk {
         doc: &Document,
         node: NodeId,
         preserve: bool,
+        run: Option<NodeId>,
+        ins: Option<&InsContext>,
         containers: &mut Vec<NodeId>,
     ) {
         let preserve = match doc.attribute(node, Some(XML), "space") {
@@ -89,7 +125,7 @@ impl Walk {
             None => preserve,
         };
         for child in doc.child_elements(node) {
-            self.visit_element(doc, child, preserve, containers);
+            self.visit_element(doc, child, preserve, run, ins, containers);
         }
     }
 
@@ -98,34 +134,69 @@ impl Walk {
         doc: &Document,
         node: NodeId,
         preserve: bool,
+        run: Option<NodeId>,
+        ins: Option<&InsContext>,
         containers: &mut Vec<NodeId>,
     ) {
-        let local = doc.element(node).map_or("", |element| element.name.local);
         if doc.is(node, W, "t") {
-            self.push_text(doc, node, preserve, containers);
-        } else if let Some((element, character)) =
+            self.push_text(doc, node, preserve, run, ins, containers);
+            return;
+        }
+        if self.visit_leaf_or_skip(doc, node) {
+            return;
+        }
+        if doc.is(node, W, "ins") || doc.is(node, W, "moveTo") {
+            let ctx = ins_context(doc, node);
+            self.visit(doc, node, preserve, run, Some(&ctx), containers);
+        } else if doc.is(node, W, "r") {
+            self.visit(doc, node, preserve, Some(node), ins, containers);
+        } else {
+            let local = doc.element(node).map_or("", |element| element.name.local);
+            let is_container = CONTAINERS.contains(&local) && doc.is(node, W, local);
+            if is_container {
+                containers.push(node);
+            }
+            self.visit(doc, node, preserve, run, ins, containers);
+            if is_container {
+                containers.pop();
+            }
+        }
+    }
+
+    /// Handles leaf stop elements and skipped elements, returning `true` if handled.
+    fn visit_leaf_or_skip(&mut self, doc: &Document, node: NodeId) -> bool {
+        if let Some((element, character)) =
             ONE_CHARACTER.iter().find(|(name, _)| doc.is(node, W, name))
         {
             self.stop(element, character.len_utf8());
             self.text.push(*character);
-        } else if let Some(element) = NO_TEXT.iter().find(|name| doc.is(node, W, name)) {
+            return true;
+        }
+        if let Some(element) = NO_TEXT.iter().find(|name| doc.is(node, W, name)) {
             self.stop(element, 0);
-        } else if doc.is(node, M, "oMath") || doc.is(node, M, "oMathPara") {
+            return true;
+        }
+        if doc.is(node, M, "oMath") || doc.is(node, M, "oMathPara") {
             self.equations = true;
             self.stop("oMath", 0);
-        } else if is_other_story(doc, node) {
-            self.stop("w:drawing", 0);
-        } else if PROPERTIES.iter().any(|name| doc.is(node, W, name)) {
-        } else if CONTAINERS.contains(&local) && doc.is(node, W, local) {
-            containers.push(node);
-            self.visit(doc, node, preserve, containers);
-            containers.pop();
-        } else {
-            self.visit(doc, node, preserve, containers);
+            return true;
         }
+        if is_other_story(doc, node) {
+            self.stop("w:drawing", 0);
+            return true;
+        }
+        SKIPPED.iter().any(|name| doc.is(node, W, name))
     }
 
-    fn push_text(&mut self, doc: &Document, node: NodeId, preserve: bool, containers: &[NodeId]) {
+    fn push_text(
+        &mut self,
+        doc: &Document,
+        node: NodeId,
+        preserve: bool,
+        run: Option<NodeId>,
+        ins: Option<&InsContext>,
+        containers: &[NodeId],
+    ) {
         let elem = read_text_element(doc, node, preserve);
         let start = self.text.len();
         if elem.preserve {
@@ -140,6 +211,8 @@ impl Walk {
         self.text.push_str(&elem.text);
         self.pieces.push(Piece {
             node,
+            run,
+            enclosing_ins: ins.cloned(),
             start,
             elem,
             containers: containers.to_vec(),
@@ -156,7 +229,7 @@ impl Walk {
     }
 
     /// The range of the one match of `find`.
-    fn find(&self, find: &str) -> Result<Range<usize>, PatchFault> {
+    pub(super) fn find(&self, find: &str) -> Result<Range<usize>, PatchFault> {
         let starts: Vec<usize> = self.text.match_indices(find).map(|(at, _)| at).collect();
         match starts.as_slice() {
             [] if self.equations => Err(PatchFault::Text(TextFault::NotFoundOutsideEquations)),
@@ -167,7 +240,7 @@ impl Walk {
     }
 
     /// Checks that the match `range` crosses no stop and no container's edge.
-    fn check(&self, range: &Range<usize>, doc: &Document) -> Result<(), PatchFault> {
+    pub(super) fn check(&self, range: &Range<usize>, doc: &Document) -> Result<(), PatchFault> {
         let crossed = self.stops.iter().find(|stop| {
             if stop.width == 0 {
                 range.start < stop.at && stop.at < range.end
@@ -204,12 +277,12 @@ impl Walk {
     }
 
     /// The index of the first piece whose text the match `range` touches.
-    fn first_touched(&self, range: &Range<usize>) -> Option<usize> {
+    pub(super) fn first_touched(&self, range: &Range<usize>) -> Option<usize> {
         self.pieces.iter().position(|piece| touches(piece, range))
     }
 
     /// The index of the last piece whose text the match `range` touches.
-    fn last_touched(&self, range: &Range<usize>) -> Option<usize> {
+    pub(super) fn last_touched(&self, range: &Range<usize>) -> Option<usize> {
         self.pieces.iter().rposition(|piece| touches(piece, range))
     }
 
@@ -218,6 +291,24 @@ impl Walk {
         self.pieces
             .iter()
             .filter(move |piece| touches(piece, range))
+    }
+}
+
+/// Builds an [`InsContext`] for a `<w:ins>` or `<w:moveTo>` element.
+fn ins_context(doc: &Document, node: NodeId) -> InsContext {
+    InsContext {
+        node,
+        id: doc.attribute(node, Some(W), "id").unwrap_or("").to_owned(),
+        author: doc
+            .attribute(node, Some(W), "author")
+            .unwrap_or("")
+            .to_owned(),
+        date: doc.attribute(node, Some(W), "date").map(str::to_owned),
+        local: if doc.is(node, W, "ins") {
+            "ins"
+        } else {
+            "moveTo"
+        },
     }
 }
 
@@ -315,47 +406,40 @@ pub(super) struct TextCut<'o> {
     pub(super) change: TextShape<'o>,
 }
 
-/// A cut where it stands in the paragraph's text: the range that it replaces, empty for an
-/// addition, the index of the piece whose `w:t` takes its new text, its operation and its new
-/// text.
-struct Placed<'o> {
-    range: Range<usize>,
-    piece: usize,
-    edit: usize,
-    with: &'o str,
+/// A cut where it stands in the paragraph's text: the range that it replaces (empty for an
+/// addition), the index of the first and last touched pieces, the tie-breaking order at one point,
+/// its operation index, and its new text.
+pub(super) struct Placed<'o> {
+    pub(super) range: Range<usize>,
+    pub(super) piece: usize,
+    pub(super) last_piece: usize,
+    pub(super) order: u8,
+    pub(super) edit: usize,
+    pub(super) with: &'o str,
 }
 
-/// The splices of the operations `cuts` on ranges of the text of the paragraph `paragraph`:
-/// each range's `w:t` elements written again with the new text in the `w:t` where the range
-/// starts, or for an addition after a range, where it ends.
-pub(super) fn splices(
-    main: &Tree<'_>,
-    paragraph: NodeId,
-    cuts: &[TextCut<'_>],
-) -> Result<Vec<Splice>, PatchError> {
-    let doc = main.doc;
-    let at = |edit: usize| {
-        move |fault| PatchError {
-            edit: Some(edit),
-            fault,
-        }
-    };
-    let walk = Walk::of(main, paragraph);
-    let mut placed: Vec<Placed<'_>> = Vec::new();
+/// Validates and places `cuts` against `walk`, checking stops, containers, and overlaps.
+pub(super) fn place_cuts<'o>(
+    walk: &Walk,
+    doc: &Document,
+    cuts: &[TextCut<'o>],
+) -> Result<Vec<Placed<'o>>, PatchError> {
+    let mut placed: Vec<Placed<'o>> = Vec::new();
     for cut in cuts {
-        let range = walk.find(cut.text).map_err(at(cut.edit))?;
-        walk.check(&range, doc).map_err(at(cut.edit))?;
+        let range = walk.find(cut.text).map_err(super::at_edit(cut.edit))?;
+        walk.check(&range, doc).map_err(super::at_edit(cut.edit))?;
         let first = walk.first_touched(&range);
         let last = walk.last_touched(&range);
-        let (range, piece, with) = match cut.change {
-            TextShape::Replace(with) => (range, first, with),
-            TextShape::Remove => (range, first, ""),
-            TextShape::Before(with) => (range.start..range.start, first, with),
-            TextShape::After(with) => (range.end..range.end, last, with),
+        let (range, piece, last_piece, order, with) = match cut.change {
+            TextShape::Replace(with) => (range, first, last, 2, with),
+            TextShape::Remove => (range, first, last, 2, ""),
+            TextShape::Before(with) => (range.start..range.start, first, first, 1, with),
+            TextShape::After(with) => (range.end..range.end, last, last, 0, with),
         };
         let piece = piece
             .ok_or(PatchFault::Text(TextFault::NotFound))
-            .map_err(at(cut.edit))?;
+            .map_err(super::at_edit(cut.edit))?;
+        let last_piece = last_piece.unwrap_or(piece);
         let clash = placed.iter().find(|other| {
             let overlap = other.range.start < range.end && range.start < other.range.end;
             let inside =
@@ -373,13 +457,29 @@ pub(super) fn splices(
         placed.push(Placed {
             range,
             piece,
+            last_piece,
+            order,
             edit: cut.edit,
             with,
         });
     }
-    placed.sort_by_key(|cut| (cut.range.start, !cut.range.is_empty(), cut.edit));
+    placed.sort_by_key(|cut| (cut.range.start, cut.order, cut.edit));
+    Ok(placed)
+}
+
+/// The splices of the operations `cuts` on ranges of the text of the paragraph `paragraph`:
+/// each range's `w:t` elements written again with the new text in the `w:t` where the range
+/// starts, or for an addition after a range, where it ends.
+pub(super) fn splices(
+    main: &Tree<'_>,
+    paragraph: NodeId,
+    cuts: &[TextCut<'_>],
+) -> Result<Vec<Splice>, PatchError> {
+    let doc = main.doc;
+    let walk = Walk::of(main, paragraph);
+    let placed = place_cuts(&walk, doc, cuts)?;
     let first_edit = cuts.first().map_or(0, |cut| cut.edit);
-    let w = prefix(doc, paragraph).map_err(at(first_edit))?;
+    let w = prefix(doc, paragraph).map_err(super::at_edit(first_edit))?;
     let mut splices = Vec::new();
     for (index, piece) in walk.pieces.iter().enumerate() {
         let end = piece.start + piece.elem.text.len();

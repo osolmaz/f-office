@@ -4,7 +4,7 @@ import type { FidelityReport, FontMode } from "@f-office/docs";
 export const DEFAULT_FIDELITY_ENDPOINT = "https://f-office.org/api/checks";
 
 /** Default F-Office version reported alongside in-app submissions. */
-export const DEFAULT_F_OFFICE_VERSION = "0.4.2";
+export const DEFAULT_F_OFFICE_VERSION = "0.5.0";
 
 /** Visibility mode for a Fidelity Check submission. */
 export type FidelityAccessMode = "private" | "public_link";

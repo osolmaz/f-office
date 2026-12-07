@@ -7,8 +7,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use f_office::{
-    Address, ArtPictures, ArtPicturesError, Configuration, ConfigurationError, DateTime, Options,
-    RandomAccessRead, StoryParagraph, Target, TextLine, TextStory,
+    Address, ArtPictures, ArtPicturesError, CommentInfo, Configuration, ConfigurationError,
+    DateTime, HyphenationLoadError, Options, RandomAccessRead, Revision, StoryParagraph, Target,
+    TextLine, TextStory,
 };
 use f_office_fonts::{FontDb, FontError};
 use f_office_paint::Page;
@@ -28,6 +29,8 @@ pub enum Error {
     Font(FontError),
     /// The art pictures could not be added.
     Art(ArtPicturesError),
+    /// A hyphenation language pattern blob could not be loaded.
+    Hyphenation(HyphenationLoadError),
     /// No target has the ID that the caller gave.
     Target(ConfigurationError),
     /// The DOCX file could not be opened.
@@ -46,6 +49,12 @@ pub enum Error {
     Pdf(f_office::Error),
     /// The date and time that the caller gave is not written as `YYYY-MM-DDTHH:MM:SSZ`.
     Time(String),
+    /// The markup mode name is not one of `no-markup`, `simple-markup`, `all-markup` or `original`.
+    MarkupMode(String),
+    /// Applying an edit list failed.
+    Edit(String),
+    /// Computing a redline diff failed.
+    Redline(String),
     /// Another call is using the fonts. JavaScript calls never overlap, so this happens only
     /// when Rust code holds a document's fonts while it calls the renderer.
     Busy,
@@ -56,6 +65,7 @@ impl fmt::Display for Error {
         match self {
             Self::Font(_) => f.write_str("cannot add the font"),
             Self::Art(_) => f.write_str("cannot add the art pictures"),
+            Self::Hyphenation(_) => f.write_str("cannot load the hyphenation language"),
             Self::Target(_) => f.write_str("cannot lay out for the target"),
             Self::Docx(_) => f.write_str("cannot open the DOCX file"),
             Self::NoPage { index, count } => write!(
@@ -65,6 +75,12 @@ impl fmt::Display for Error {
             Self::Raster(_) => f.write_str("cannot draw the page"),
             Self::Pdf(_) => f.write_str("cannot write the PDF"),
             Self::Time(text) => write!(f, "cannot read the date and time {text:?}"),
+            Self::MarkupMode(mode) => write!(
+                f,
+                "unknown markup mode {mode:?}: use no-markup, simple-markup, all-markup or original"
+            ),
+            Self::Edit(message) => write!(f, "cannot apply edits: {message}"),
+            Self::Redline(message) => write!(f, "cannot redline documents: {message}"),
             Self::Busy => f.write_str("the fonts are in use by another call"),
         }
     }
@@ -77,10 +93,16 @@ impl std::error::Error for Error {
         match self {
             Self::Font(error) => Some(error),
             Self::Art(error) => Some(error),
+            Self::Hyphenation(error) => Some(error),
             Self::Target(error) => Some(error),
             Self::Docx(error) | Self::Pdf(error) => Some(error),
             Self::Raster(error) => Some(error),
-            Self::NoPage { .. } | Self::Time(_) | Self::Busy => None,
+            Self::NoPage { .. }
+            | Self::Time(_)
+            | Self::MarkupMode(_)
+            | Self::Edit(_)
+            | Self::Redline(_)
+            | Self::Busy => None,
         }
     }
 }
@@ -126,6 +148,20 @@ impl Renderer {
     pub fn add_art_pictures(&mut self, data: &[u8]) -> Result<u32, Error> {
         let added = self.art.add(data).map_err(Error::Art)?;
         Ok(count(added))
+    }
+
+    /// Loads a `hyph-utf8` `.tex` hyphenation pattern blob at runtime for the language named by
+    /// BCP-47 `tag` (such as `"it"`, `"nl"`, `"ru"`).
+    ///
+    /// Returns `Ok(true)` if the patterns were newly loaded, or `Ok(false)` if that language is
+    /// already available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Hyphenation`] when `tag` is unsupported or `patterns_tex` is too large or
+    /// contains no `\patterns{...}` entries.
+    pub fn load_hyphenation_language(&self, tag: &str, patterns_tex: &str) -> Result<bool, Error> {
+        f_office::load_hyphenation_language(tag, patterns_tex).map_err(Error::Hyphenation)
     }
 
     /// Lays out a DOCX file into pages for the target of `options`, with the fonts and the art
@@ -425,13 +461,27 @@ impl Document {
         Ok(content::text_runs(page, self.laid_out.fonts()))
     }
 
+    /// Returns the tracked revisions collected from the document, with laid-out page boxes where
+    /// visible under the active markup mode.
+    #[must_use]
+    pub fn revisions(&self) -> &[Revision] {
+        self.laid_out.revisions()
+    }
+
+    /// Returns the comments collected from the document, with thread links, resolved state, and
+    /// laid-out anchor page boxes.
+    #[must_use]
+    pub fn comments(&self) -> &[CommentInfo] {
+        self.laid_out.comments()
+    }
+
     /// Returns the headings of the body in the order of the document, each with its level, its
     /// text and its first page: the paragraphs that the body's table of contents lists, at the
     /// level that it gives them, or, when it lists none, the paragraphs whose own properties or
     /// styles give them an outline level.
     #[must_use]
     pub fn outline(&self) -> Vec<OutlineEntry> {
-        content::outline(self.laid_out.text_blocks())
+        self.laid_out.outline()
     }
 
     /// Returns the first page, counted from 0, of the body paragraph at `address`: of its own
@@ -533,6 +583,24 @@ pub fn options_at(target: Option<&str>, now: Option<&str>) -> Result<Options, Er
     if let Some(text) = now {
         let time = DateTime::parse_utc(text).ok_or_else(|| Error::Time(text.to_owned()))?;
         options.now = Some(time);
+    }
+    Ok(options)
+}
+
+/// The options of [`options_at`] with an optional markup display mode (`no-markup`,
+/// `simple-markup`, `all-markup`, or `original`).
+///
+/// # Errors
+///
+/// Returns an error when `target`, `now`, or `markup_mode` is invalid.
+pub fn options_with_markup(
+    target: Option<&str>,
+    now: Option<&str>,
+    markup_mode: Option<&str>,
+) -> Result<Options, Error> {
+    let mut options = options_at(target, now)?;
+    if let Some(mode) = markup_mode {
+        options.markup_mode = crate::review::parse_markup_mode(mode)?;
     }
     Ok(options)
 }

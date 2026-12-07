@@ -93,7 +93,8 @@ pub(crate) fn xml(
     (name, bytes): (&str, &[u8]),
     warnings: &mut Warnings,
 ) -> Result<(Document, NodeId), f_office_xml::Error> {
-    let doc = Document::parse_with_aliases(bytes, &package.limits().xml, ns::STRICT_ALIASES)?;
+    let mut doc = Document::parse_with_aliases(bytes, &package.limits().xml, ns::STRICT_ALIASES)?;
+    doc.strip_namespace_attributes(ns::NOTE);
     let root = doc.root()?;
     undeclared_prefixes(name, doc.undeclared_prefixes(), warnings);
     Ok((doc, root))
@@ -109,15 +110,15 @@ pub(crate) fn undeclared_prefixes(name: &str, prefixes: &[String], warnings: &mu
     }
 }
 
-/// Parses already-read `bytes` of a part that holds text, with tracked revisions accepted
-/// according to `settings`.
-pub(crate) fn parse_text_bytes(
+/// Parses already-read `bytes` of a part that holds text, collecting raw tracked revisions
+/// before accepting revisions according to `settings`.
+pub(crate) fn parse_text_bytes_with_revisions(
     package: &Package,
     (role, name): (Role, &str),
     bytes: &[u8],
     settings: ReaderSettings,
     warnings: &mut Warnings,
-) -> Result<Option<(Document, NodeId)>, Error> {
+) -> Result<Option<(Document, NodeId, Vec<crate::revisions::RawRevision>)>, Error> {
     let mut read = match (xml(package, (name, bytes), warnings), role.when_bad()) {
         (Ok(read), _) => Some(read),
         (Err(error), WhenBad::Stops) => return Err(Error::Xml(error)),
@@ -129,10 +130,12 @@ pub(crate) fn parse_text_bytes(
             None
         }
     };
-    if let Some((doc, _)) = &mut read {
-        settings.accept_revisions(doc);
-    }
-    Ok(read)
+    let Some((doc, root)) = &mut read else {
+        return Ok(None);
+    };
+    let raw_revisions = crate::revisions::collect(doc, *root);
+    settings.accept_revisions(doc);
+    Ok(read.map(|(doc, root)| (doc, root, raw_revisions)))
 }
 
 /// The part `name` of the package, parsed, with its root element: `None` when the package has

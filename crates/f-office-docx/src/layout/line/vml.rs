@@ -44,15 +44,17 @@ impl Layout<'_> {
         (baseline, exact): (Length, Length),
     ) -> Option<Length> {
         self.holds_horizontal_rule(line).then(|| {
-            baseline
-                + self
-                    .device
-                    .snap(self.single_bottom(line, rule, size) - exact)
+            let bottom = if matches!(rule, LineSpacing::AtLeast(_)) {
+                self.y + size.height
+            } else {
+                self.single_bottom(line, rule, size)
+            };
+            baseline + self.device.snap(bottom - exact)
         })
     }
 
     /// Whether `line` holds a horizontal rule, which then stands alone on it.
-    pub(super) fn holds_horizontal_rule(&self, line: &Line) -> bool {
+    pub(in crate::layout) fn holds_horizontal_rule(&self, line: &Line) -> bool {
         line.placed.iter().any(|p| match p.piece {
             Piece::Object {
                 drawing: Some(index),

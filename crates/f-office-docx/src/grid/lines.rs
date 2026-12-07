@@ -66,6 +66,19 @@ impl Device {
         }
     }
 
+    /// Snaps `right` and `inset` on their own under `RightToLeftLineEdge::FromColumnRight`, or
+    /// returns `None` under `AsAligned`.
+    fn right_to_left_snapped(self, right: Length, inset: Length) -> Option<(Length, Length)> {
+        // quirk: RightToLeftLineEdge::FromColumnRight (src/quirks.rs)
+        match self.quirks.right_to_left_line_edge {
+            RightToLeftLineEdge::FromColumnRight => Some((
+                self.snap(self.line_start(right)),
+                self.snap(self.line_start(inset)),
+            )),
+            RightToLeftLineEdge::AsAligned => None,
+        }
+    }
+
     /// The dot of the right edge of the space of a start-aligned right-to-left line whose start
     /// at its indent lies on the dot `start`, in a space `width` wide, in a column whose exact
     /// left edge is `column_left`: under `RightToLeftLineEdge::FromColumnRight`, the dot of the
@@ -78,13 +91,56 @@ impl Device {
         column: Option<ColumnEdges>,
         column_left: Length,
     ) -> Length {
-        // quirk: RightToLeftLineEdge::FromColumnRight (src/quirks.rs)
-        match (self.quirks.right_to_left_line_edge, column) {
-            (RightToLeftLineEdge::FromColumnRight, Some(column)) => {
-                let right = column_left + column.width;
-                self.snap(self.line_start(right)) - self.snap(self.line_start(column.inset))
-            }
-            _ => self.aligned_edge((start, width), column),
+        if let Some(column) = column
+            && let Some((right, inset)) =
+                self.right_to_left_snapped(column_left + column.width, column.inset)
+        {
+            return right - inset;
         }
+        self.aligned_edge((start, width), column)
+    }
+
+    /// How far a last right-to-left line's exact start shifts when its `inset` from the column's
+    /// right edge snaps on its own under `RightToLeftLineEdge::FromColumnRight`, zero under
+    /// `AsAligned`.
+    #[must_use]
+    pub fn right_to_left_inset_shift(self, inset: Length) -> Length {
+        self.right_to_left_snapped(Length::ZERO, inset)
+            .map_or(Length::ZERO, |(_, snapped)| inset - snapped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use f_office_units::Length;
+
+    use crate::grid::Device;
+    use crate::quirks::{LineStartHalves, RightToLeftLineEdge};
+
+    #[test]
+    fn snaps_right_to_left_last_line_inset_under_from_column_right() {
+        let mut device = Device::per_inch(600).unwrap();
+        device.quirks.right_to_left_line_edge = RightToLeftLineEdge::FromColumnRight;
+        device.quirks.line_start_halves = LineStartHalves::FixedPoint;
+        let dot = device.dots(1);
+
+        // Zero inset produces zero shift.
+        assert_eq!(device.right_to_left_inset_shift(Length::ZERO), Length::ZERO);
+        // 721 twips = 300.417 dots -> snaps down to 300 dots, shifting +0.417 dots right.
+        let inset_721 = Length::from_twips(721).unwrap();
+        assert_eq!(
+            device.right_to_left_inset_shift(inset_721),
+            inset_721 - dot * 300
+        );
+        // 726 twips = 302.5 dots -> fixed-point points snap to 303 dots, shifting -0.5 dots.
+        let inset_726 = Length::from_twips(726).unwrap();
+        assert_eq!(
+            device.right_to_left_inset_shift(inset_726),
+            inset_726 - dot * 303
+        );
+        // Under AsAligned, the inset does not snap separately.
+        let mut plain = device;
+        plain.quirks.right_to_left_line_edge = RightToLeftLineEdge::AsAligned;
+        assert_eq!(plain.right_to_left_inset_shift(inset_726), Length::ZERO);
     }
 }

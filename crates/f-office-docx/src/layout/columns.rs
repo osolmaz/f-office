@@ -831,7 +831,11 @@ impl Layout<'_> {
     /// Records the mark of the active section-level paragraph when it moved whole onto a fresh
     /// page before any of its lines were placed on the old page (via `w:pageBreakBefore`, keep
     /// breaks, widow/orphan control, or overflow).
-    pub(super) fn note_moved_paragraph_start(&mut self, drop_space: bool) {
+    pub(super) fn note_moved_paragraph_start(
+        &mut self,
+        drop_space: bool,
+        section_previous: Option<super::Previous>,
+    ) {
         let page = self.output.pages.len();
         if !self.page_is_empty() || self.column_index != 0 {
             return;
@@ -863,6 +867,9 @@ impl Layout<'_> {
         if drop_space {
             mark.previous = None;
             mark.after_break = true;
+        } else if let Some(previous) = section_previous {
+            mark.previous = None;
+            mark.row.section_previous = Some(previous);
         }
         if let Some(marks) = self.page_marks.as_mut() {
             marks.first = Some((page, note_index, BlockStart { chunk, paragraph }, mark));

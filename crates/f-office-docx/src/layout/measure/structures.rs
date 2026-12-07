@@ -7,6 +7,7 @@ use super::border_boxes::{self, OpenBorderBox};
 use super::group_chrs::{self, OpenGroupChr};
 use super::limits::{self, OpenLimit};
 use super::matrices::{self, OpenMatrix};
+use super::nary::{self, OpenNary};
 use super::radicals::{self, OpenRadical};
 use super::scripts::{self, OpenScripts};
 use super::slashes::{self, OpenSlash};
@@ -26,6 +27,7 @@ pub(in crate::layout) struct OpenStructures {
     bars: Vec<OpenBar>,
     slashes: Vec<OpenSlash>,
     limits: Vec<OpenLimit>,
+    naries: Vec<OpenNary>,
     group_chrs: Vec<OpenGroupChr>,
     border_boxes: Vec<OpenBorderBox>,
     matrices: Vec<OpenMatrix>,
@@ -61,6 +63,9 @@ impl OpenStructures {
             Content::MathLimit(mark) => {
                 limits::mark(at, (&mut self.limits, pieces), *mark, props);
             }
+            Content::MathNary(mark) => {
+                nary::mark(at, (&mut self.naries, pieces), *mark, props);
+            }
             Content::GroupChr(mark) => {
                 group_chrs::mark(at, (&mut self.group_chrs, pieces), *mark, props);
             }
@@ -91,8 +96,26 @@ pub(super) fn ending_glyph(span: &[Piece]) -> Option<usize> {
 /// The italic correction of the glyph that ends `span` ([`ending_glyph`]), or zero.
 pub(super) fn last_italic_correction(shaper: &Shaper, span: &[Piece]) -> Length {
     match ending_glyph(span).and_then(|at| span.get(at)) {
-        Some(Piece::Glyph(glyph)) => shaper.glyph_italic_correction(glyph).unwrap_or_default(),
+        Some(Piece::Glyph(glyph))
+            if glyph.trailing_italic != crate::text::TrailingItalic::Applied =>
+        {
+            shaper.glyph_italic_correction(glyph).unwrap_or_default()
+        }
         _ => Length::ZERO,
+    }
+}
+
+/// Applies the `MATH` italic correction of the glyph ending `pieces` (unless already applied)
+/// when entering or leaving a math structure box.
+pub(super) fn close_italic_box(shaper: &Shaper, pieces: &mut [Piece]) {
+    if let Some(Piece::Glyph(glyph)) = ending_glyph(pieces).and_then(|at| pieces.get_mut(at))
+        && glyph.trailing_italic != crate::text::TrailingItalic::Applied
+    {
+        let italic = shaper.glyph_italic_correction(glyph).unwrap_or_default();
+        if italic != Length::ZERO {
+            shaper.widen_glyph(glyph, italic);
+            glyph.trailing_italic = crate::text::TrailingItalic::Applied;
+        }
     }
 }
 

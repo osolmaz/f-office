@@ -12,6 +12,7 @@ use f_office_raster::{Pixmap, Warned};
 use js_sys::{Function, Uint8ClampedArray};
 use wasm_bindgen::prelude::*;
 
+use crate::review::EditedDocx;
 use crate::source::{ChunkCallbackWriter, JsRandomAccessSource};
 use crate::{
     Document, Error, FontNeed, OutlineEntry, Renderer, SearchMatch, SearchOptions, TextRun,
@@ -62,6 +63,24 @@ impl JsRenderer {
         self.0.add_art_pictures(data).map_err(|error| js(&error))
     }
 
+    /// Loads a `hyph-utf8` `.tex` hyphenation pattern blob on demand for the language named by
+    /// BCP-47 `tag` (such as `"it"`, `"nl"`, `"ru"`), returning `true` if newly loaded or `false`
+    /// if already available.
+    ///
+    /// # Errors
+    ///
+    /// Throws when `tag` is unsupported or `patterns_tex` is too large or contains no patterns.
+    #[wasm_bindgen(js_name = loadHyphenationLanguage)]
+    pub fn load_hyphenation_language(
+        &self,
+        tag: &str,
+        patterns_tex: &str,
+    ) -> Result<bool, JsError> {
+        self.0
+            .load_hyphenation_language(tag, patterns_tex)
+            .map_err(|error| js(&error))
+    }
+
     /// Lays out a DOCX file into pages with the fonts added so far, for the Word product whose
     /// pages to reproduce: the target whose ID `target` gives, or the base target without one.
     /// `now`, written as `YYYY-MM-DDTHH:MM:SSZ` with the digits of the local clock, is the date
@@ -81,11 +100,16 @@ impl JsRenderer {
         docx: &[u8],
         target: Option<String>,
         now: Option<String>,
+        markup_mode: Option<String>,
     ) -> Result<JsDocument, JsError> {
-        crate::document::options_at(target.as_deref(), now.as_deref())
-            .and_then(|options| self.0.open_docx(docx, &options))
-            .map(JsDocument)
-            .map_err(|error| js(&error))
+        crate::document::options_with_markup(
+            target.as_deref(),
+            now.as_deref(),
+            markup_mode.as_deref(),
+        )
+        .and_then(|options| self.0.open_docx(docx, &options))
+        .map(JsDocument)
+        .map_err(|error| js(&error))
     }
 
     /// Lays out a DOCX file into pages using constrained mobile/browser resource limits
@@ -106,14 +130,19 @@ impl JsRenderer {
         docx: &[u8],
         target: Option<String>,
         now: Option<String>,
+        markup_mode: Option<String>,
     ) -> Result<JsDocument, JsError> {
-        crate::document::options_at(target.as_deref(), now.as_deref())
-            .and_then(|mut options| {
-                options.limits = f_office::Limits::mobile();
-                self.0.open_docx(docx, &options)
-            })
-            .map(JsDocument)
-            .map_err(|error| js(&error))
+        crate::document::options_with_markup(
+            target.as_deref(),
+            now.as_deref(),
+            markup_mode.as_deref(),
+        )
+        .and_then(|mut options| {
+            options.limits = f_office::Limits::mobile();
+            self.0.open_docx(docx, &options)
+        })
+        .map(JsDocument)
+        .map_err(|error| js(&error))
     }
 
     /// Returns the fonts that the text of a DOCX file asks for, for the target whose ID
@@ -155,18 +184,23 @@ impl JsRenderer {
         target: Option<String>,
         now: Option<String>,
         mobile: Option<bool>,
+        markup_mode: Option<String>,
     ) -> Result<JsDocument, JsError> {
         let len = js_byte_length(byte_length)?;
         let source = Arc::new(JsRandomAccessSource::new(len, read_at));
-        crate::document::options_at(target.as_deref(), now.as_deref())
-            .and_then(|mut options| {
-                if mobile == Some(true) {
-                    options.limits = f_office::Limits::mobile();
-                }
-                self.0.open_docx_source(source, &options)
-            })
-            .map(JsDocument)
-            .map_err(|error| js(&error))
+        crate::document::options_with_markup(
+            target.as_deref(),
+            now.as_deref(),
+            markup_mode.as_deref(),
+        )
+        .and_then(|mut options| {
+            if mobile == Some(true) {
+                options.limits = f_office::Limits::mobile();
+            }
+            self.0.open_docx_source(source, &options)
+        })
+        .map(JsDocument)
+        .map_err(|error| js(&error))
     }
 
     /// Returns the fonts that a DOCX file asks for, reading lazily from a JavaScript random-access
@@ -288,6 +322,18 @@ impl JsDocument {
             .map_err(|error| js(&error))
     }
 
+    /// Returns the tracked revisions of the document as JSON.
+    #[must_use]
+    pub fn revisions(&self) -> String {
+        crate::review::revisions_json(self.0.revisions()).to_string()
+    }
+
+    /// Returns the threaded comments of the document as JSON.
+    #[must_use]
+    pub fn comments(&self) -> String {
+        crate::review::comments_json(self.0.comments()).to_string()
+    }
+
     /// Returns the headings of the body in the order of the document.
     #[must_use]
     pub fn outline(&self) -> Vec<JsOutlineEntry> {
@@ -371,6 +417,17 @@ impl JsDocument {
             .map_err(|error| js(&error))
     }
 
+    /// Exports the laid-out pages as a PDF file respecting the active markup mode (alias of
+    /// `writePdf`).
+    ///
+    /// # Errors
+    ///
+    /// Throws when the pages cannot be written as PDF.
+    #[wasm_bindgen(js_name = exportPdf)]
+    pub fn export_pdf(&self) -> Result<Vec<u8>, JsError> {
+        self.write_pdf()
+    }
+
     /// Streams the laid-out pages as PDF 1.7 chunks into `onChunk(chunk: Uint8Array)` without
     /// buffering the complete PDF in WebAssembly linear memory, returning distinct PDF warnings.
     ///
@@ -391,6 +448,90 @@ impl JsDocument {
             })
             .map_err(|error| js(&error))
     }
+}
+
+/// Result of `applyEdits` or `redline`: updated DOCX bytes and distinct warnings.
+#[wasm_bindgen(js_name = EditResult)]
+#[derive(Debug)]
+pub struct JsEditResult(EditedDocx);
+
+#[wasm_bindgen(js_class = EditResult)]
+impl JsEditResult {
+    /// Returns the updated DOCX package bytes.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn docx(&self) -> Vec<u8> {
+        self.0.docx.clone()
+    }
+
+    /// Consumes and returns the updated DOCX bytes without cloning inside WebAssembly.
+    #[wasm_bindgen(js_name = takeDocx)]
+    #[must_use]
+    pub fn take_docx(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0.docx)
+    }
+
+    /// Distinct warning messages emitted while patching.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        self.0.warnings.clone()
+    }
+}
+
+/// Applies an atomic JSON edit list (direct, tracked, accept/reject, or comment operations) to a
+/// DOCX package and returns the updated DOCX bytes and warnings.
+///
+/// # Errors
+///
+/// Throws when the JSON edit list or tracked-changes options cannot be parsed or an operation
+/// fails.
+#[wasm_bindgen(js_name = applyEdits)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "wasm-bindgen gives optional JavaScript strings only as owned Strings"
+)]
+pub fn apply_edits(
+    docx: &[u8],
+    edits_json: &str,
+    author: Option<String>,
+    track_changes_json: Option<String>,
+) -> Result<JsEditResult, JsError> {
+    crate::review::apply_edits(
+        docx,
+        edits_json,
+        author.as_deref(),
+        track_changes_json.as_deref(),
+    )
+    .map(JsEditResult)
+    .map_err(|error| js(&error))
+}
+
+/// Computes a deterministic tracked-change redline DOCX from `originalDocx` to `revisedDocx`.
+///
+/// # Errors
+///
+/// Throws when either DOCX package cannot be read or diffing fails.
+#[wasm_bindgen]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "wasm-bindgen gives optional JavaScript strings only as owned Strings"
+)]
+pub fn redline(
+    original_docx: &[u8],
+    revised_docx: &[u8],
+    author: &str,
+    date: Option<String>,
+    enable_in_settings: Option<bool>,
+) -> Result<JsEditResult, JsError> {
+    crate::review::redline(
+        original_docx,
+        revised_docx,
+        author,
+        date.as_deref(),
+        enable_in_settings.unwrap_or(false),
+    )
+    .map(JsEditResult)
+    .map_err(|error| js(&error))
 }
 
 /// Converts a non-negative finite JS integer byte length to `u64`.
@@ -583,7 +724,7 @@ impl JsOutlineEntry {
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn page(&self) -> u32 {
-        self.0.page
+        u32::try_from(self.0.page).unwrap_or(u32::MAX)
     }
 
     /// The address of its paragraph in the body, such as `p12`.
@@ -668,7 +809,9 @@ mod tests {
     fn wraps_the_rust_api() {
         let mut renderer = JsRenderer::new();
         assert_eq!(renderer.add_font(CARLITO).unwrap(), 1);
-        let document = renderer.open_docx(&docx(TWO_PAGES), None, None).unwrap();
+        let document = renderer
+            .open_docx(&docx(TWO_PAGES), None, None, None)
+            .unwrap();
         assert_eq!(document.page_count(), 2);
         assert_eq!(document.page_width(1, 144).unwrap(), 400);
         assert_eq!(document.page_height(1, 144).unwrap(), 600);
@@ -684,7 +827,9 @@ mod tests {
     fn gives_the_pixels_in_gray() {
         let mut renderer = JsRenderer::new();
         renderer.add_font(CARLITO).unwrap();
-        let document = renderer.open_docx(&docx(TWO_PAGES), None, None).unwrap();
+        let document = renderer
+            .open_docx(&docx(TWO_PAGES), None, None, None)
+            .unwrap();
         let image = document.render_page(0, 96).unwrap();
         let gray = image.gray();
         let luma: Vec<u8> = image
@@ -706,7 +851,9 @@ mod tests {
     fn wraps_the_viewer_api() {
         let mut renderer = JsRenderer::new();
         renderer.add_font(CARLITO).unwrap();
-        let document = renderer.open_docx(&docx(TWO_PAGES), None, None).unwrap();
+        let document = renderer
+            .open_docx(&docx(TWO_PAGES), None, None, None)
+            .unwrap();
         assert_eq!(document.page_sizes().len(), 4);
         let runs = document.text_runs(1).unwrap();
         let texts: Vec<String> = runs.iter().map(JsTextRun::text).collect();
@@ -723,7 +870,9 @@ mod tests {
     fn exposes_targets_font_needs_and_pdf_export() {
         let mut renderer = JsRenderer::new();
         renderer.add_font(CARLITO).unwrap();
-        let document = renderer.open_docx(&docx(TWO_PAGES), None, None).unwrap();
+        let document = renderer
+            .open_docx(&docx(TWO_PAGES), None, None, None)
+            .unwrap();
         assert!(document.font_needs().is_empty());
         let pdf = document.write_pdf().unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
@@ -740,7 +889,7 @@ mod tests {
         let mut renderer = JsRenderer::new();
         renderer.add_font(CARLITO).unwrap();
         let mobile = renderer
-            .open_docx_mobile(&docx(TWO_PAGES), None, None)
+            .open_docx_mobile(&docx(TWO_PAGES), None, None, None)
             .unwrap();
         assert_eq!(mobile.page_count(), 2);
         let tile = mobile.render_region(0, 10, 10, 40, 40, 96).unwrap();
@@ -752,7 +901,9 @@ mod tests {
     fn searches_across_pages() {
         let mut renderer = JsRenderer::new();
         renderer.add_font(CARLITO).unwrap();
-        let document = renderer.open_docx(&docx(TWO_PAGES), None, None).unwrap();
+        let document = renderer
+            .open_docx(&docx(TWO_PAGES), None, None, None)
+            .unwrap();
 
         let hits = document.search("two", None, None, None);
         assert_eq!(hits.len(), 1);
@@ -770,7 +921,9 @@ mod tests {
     fn search_respects_options() {
         let mut renderer = JsRenderer::new();
         renderer.add_font(CARLITO).unwrap();
-        let document = renderer.open_docx(&docx(TWO_PAGES), None, None).unwrap();
+        let document = renderer
+            .open_docx(&docx(TWO_PAGES), None, None, None)
+            .unwrap();
 
         assert!(document.search("two", Some(true), None, None).is_empty());
         assert_eq!(document.search("Two", Some(true), None, None).len(), 1);
@@ -788,7 +941,7 @@ mod tests {
         renderer.add_font(CARLITO).unwrap();
         for target in Target::all() {
             let id = target.to_string();
-            let named = renderer.open_docx(&docx(TWO_PAGES), Some(id.clone()), None);
+            let named = renderer.open_docx(&docx(TWO_PAGES), Some(id.clone()), None, None);
             let options = crate::document::options(Some(&id)).unwrap();
             let own = renderer.0.open_docx(&docx(TWO_PAGES), &options).unwrap();
             let pages = named.map(|document| document.page_count()).ok();

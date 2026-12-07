@@ -299,4 +299,51 @@ mod tests {
         );
         assert_eq!(edges(""), Vec::<[u8; 3]>::new());
     }
+
+    #[test]
+    fn justified_line_before_a_horizontal_rule_is_aligned_as_last_unlike_a_plain_shape() {
+        // A justified line immediately before an inline VML horizontal rule (`o:hr="t"`) aligns
+        // as a last line (unstretched), both with and without text after the rule, and in RTL
+        // paragraphs. A plain overflowing inline VML rectangle without `o:hr="t"` still justifies
+        // its preceding line.
+        let both = r#"<w:jc w:val="both"/>"#;
+        let hr = r#"<w:pict xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><v:rect style="width:0;height:1.5pt" o:hralign="center" o:hrstd="t" o:hr="t"/></w:pict>"#;
+        let plain_wide = r##"<w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:rect style="width:453.6pt;height:6pt" fillcolor="#cccccc" stroked="f"/></w:pict>"##;
+        let para = |props: &str, before: &str, obj: &str, after: &str| {
+            format!(
+                r#"<w:p><w:pPr>{props}</w:pPr><w:r><w:t xml:space="preserve">{before}</w:t>{obj}<w:t>{after}</w:t></w:r></w:p>"#
+            )
+        };
+        let plain_left = own_line(&para("", "aa b", "", ""));
+        let hr_both = own_line(&para(both, "aa b", hr, ""));
+        let hr_both_after = own_line(&para(both, "aa b", hr, "cc"));
+        assert_eq!(find(&hr_both, 'b').1, find(&plain_left, 'b').1);
+        assert_eq!(find(&hr_both_after, 'b').1, find(&plain_left, 'b').1);
+
+        // In a two-line justified paragraph before a horizontal rule, the wrapped first line still
+        // justifies while the second line immediately before the rule does not.
+        let first_line = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen ";
+        let multiline_hr = own_line(&para(both, &format!("{first_line}aa z"), hr, ""));
+        let multiline_plain = own_line(&para(both, &format!("{first_line}aa z"), "", ""));
+        assert_eq!(find(&multiline_hr, 'z').1, find(&multiline_plain, 'z').1);
+
+        // Control: an ordinary wide VML rectangle without `o:hr="t"` still justifies the line
+        // before it.
+        let wide_both = own_line(&para(both, "aa b c", plain_wide, ""));
+        assert!(find(&wide_both, 'b').1 > find(&plain_left, 'b').1 + pt(100).units());
+
+        // Control: a manual line break (`<w:br/>`) before a horizontal rule still justifies when
+        // `w:doNotExpandShiftReturn` is off.
+        let br_hr = own_line(&format!(
+            "<w:p><w:pPr>{both}</w:pPr><w:r><w:t>aa b</w:t><w:br/>{hr}</w:r></w:p>"
+        ));
+        assert!(find(&br_hr, 'b').1 > find(&plain_left, 'b').1 + pt(100).units());
+
+        // Right-to-left justified line before a horizontal rule aligns to the right edge without
+        // stretching its spaces.
+        let rtl_both = r#"<w:bidi/><w:jc w:val="both"/>"#;
+        let rtl_hr = own_line(&para(rtl_both, "aa b", hr, ""));
+        let rtl_last = own_line(&para(rtl_both, "aa b", "", ""));
+        assert_eq!(find(&rtl_hr, 'b').1, find(&rtl_last, 'b').1);
+    }
 }

@@ -7,13 +7,13 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use super::{origin, swap};
-use crate::args;
+use crate::files::{self, FileAccess};
+use crate::paths::Folders;
+use crate::{args, detach, unix_now_secs};
 
 /// Minimum interval between successful background update checks (12 hours).
 const SUCCESS_TTL_SECS: u64 = 12 * 60 * 60;
@@ -44,7 +44,7 @@ pub(crate) struct UpdateState {
 pub(crate) fn maybe_trigger_background_update(command: &args::Command) {
     if !command_allows_auto_update(command)
         || !is_auto_update_enabled()
-        || !stdio_safe_for_background_spawn()
+        || detach::would_hold_caller_pipe()
     {
         return;
     }
@@ -63,7 +63,7 @@ pub(crate) fn maybe_trigger_background_update(command: &args::Command) {
         state.needs_cleanup = false;
         let _ = save_state(&dir, &state);
     }
-    let now = unix_now();
+    let now = unix_now_secs();
     if !is_check_due(&state, now) {
         return;
     }
@@ -77,7 +77,7 @@ pub(crate) fn record_outcome(succeeded: bool, version: Option<&str>, updated: bo
     let Some(dir) = cache_dir() else {
         return;
     };
-    let now = unix_now();
+    let now = unix_now_secs();
     let mut state = load_state(&dir);
     state.last_checked_unix = Some(now);
     state.last_error_unix = if succeeded { None } else { Some(now) };
@@ -94,7 +94,9 @@ fn command_allows_auto_update(command: &args::Command) -> bool {
     match command {
         args::Command::Update(_) => false,
         #[cfg(feature = "mcp")]
-        args::Command::Mcp => false,
+        args::Command::Mcp(_) => false,
+        #[cfg(feature = "serve")]
+        args::Command::Serve(_) => false,
         _ => true,
     }
 }
@@ -135,24 +137,9 @@ pub(crate) const fn is_check_due(state: &UpdateState, now: u64) -> bool {
     }
 }
 
-/// Resolves the `foffice` cache folder (`FOFFICE_CACHE_DIR`, XDG/HOME on Unix, `LOCALAPPDATA` on
-/// Windows).
-#[must_use]
-pub(crate) fn cache_dir() -> Option<PathBuf> {
-    if let Some(override_dir) = origin::env_path("FOFFICE_CACHE_DIR") {
-        return Some(override_dir);
-    }
-    #[cfg(windows)]
-    {
-        origin::env_path("LOCALAPPDATA").map(|dir| dir.join("foffice"))
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg) = origin::env_path("XDG_CACHE_HOME") {
-            return Some(xdg.join("foffice"));
-        }
-        origin::env_path("HOME").map(|home| home.join(".cache").join("foffice"))
-    }
+/// The cache folder of `foffice`, which holds `update-state.json`.
+fn cache_dir() -> Option<PathBuf> {
+    Folders::of_process().cache()
 }
 
 pub(crate) fn load_state(dir: &Path) -> UpdateState {
@@ -166,60 +153,11 @@ pub(crate) fn load_state(dir: &Path) -> UpdateState {
 pub(crate) fn save_state(dir: &Path, state: &UpdateState) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
-    let tmp = dir.join(format!(".{STATE_FILENAME}.{}.tmp", swap::unique_tag()));
-    fs::write(&tmp, bytes)?;
-    let dest = dir.join(STATE_FILENAME);
-    if let Err(error) = fs::rename(&tmp, &dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-/// On Windows, stable safe Rust's `Command::spawn` passes `bInheritHandles = TRUE` until
-/// `CommandExt::inherit_handles` stabilizes (rust-lang/rust#146407). When a caller pipes stdout or
-/// stderr (e.g. an AI agent or `Command::output()`), a detached child would inherit those pipe
-/// write-ends and hold the caller open until the background download ends. Interactive Windows
-/// terminals have no pipes and trigger background updates normally.
-#[cfg(windows)]
-fn stdio_safe_for_background_spawn() -> bool {
-    use std::io::IsTerminal as _;
-    std::io::stdout().is_terminal() && std::io::stderr().is_terminal()
-}
-
-#[cfg(not(windows))]
-const fn stdio_safe_for_background_spawn() -> bool {
-    true
+    files::write_atomic(&dir.join(STATE_FILENAME), &bytes, FileAccess::Default)
 }
 
 fn spawn_detached_update(exe: &Path) {
-    let mut cmd = Command::new(exe);
-    cmd.args(["update", "--background"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    configure_detached(&mut cmd);
-    let _ = cmd.spawn();
+    // A background check never interrupts the caller's command; a check that does not start
+    // waits for the next interval.
+    let _ = detach::spawn_detached(exe, ["update", "--background"]);
 }
-
-#[cfg(unix)]
-fn configure_detached(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    cmd.process_group(0);
-}
-
-#[cfg(windows)]
-fn configure_detached(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt as _;
-    // CREATE_NO_WINDOW (0x0800_0000) | CREATE_NEW_PROCESS_GROUP (0x0000_0200).
-    cmd.creation_flags(0x0800_0200);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn configure_detached(_cmd: &mut Command) {}

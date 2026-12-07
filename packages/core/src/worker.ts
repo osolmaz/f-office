@@ -1,23 +1,32 @@
 import {
+  applyEdits,
   createBlobSource,
   createOpfsSource,
   Document,
   init,
   type OpfsSyncAccessHandle,
+  redline,
   Renderer,
   wasmMemoryBytes,
 } from "./browser.js";
 import type {
+  ApplyEditsOptions,
+  CommentInfo,
+  EditListEnvelope,
+  EditOperation,
+  EditResult,
   FontNeed,
   OpenOptions,
   OutlineEntry,
   PageSizePoints,
   PixelRegion,
   RenderedPageData,
+  Revision,
   SearchMatch,
   SearchOptions,
   TargetId,
   TextRun,
+  TrackChangesOptions,
   WasmInitSource,
 } from "./types.js";
 
@@ -42,8 +51,23 @@ type WorkerPayload =
       dpi: number;
     }
   | { op: "writePdf"; docId: number }
+  | { op: "exportPdf"; docId: number }
   | { op: "writePdfBlob"; docId: number }
   | { op: "textRuns"; docId: number; page: number }
+  | { op: "revisions"; docId: number }
+  | { op: "comments"; docId: number }
+  | {
+      op: "applyEdits";
+      docx: Uint8Array;
+      edits: EditOperation[] | EditListEnvelope;
+      options?: ApplyEditsOptions;
+    }
+  | {
+      op: "redline";
+      originalDocx: Uint8Array;
+      revisedDocx: Uint8Array;
+      options: TrackChangesOptions;
+    }
   | { op: "search"; docId: number; query: string; options?: SearchOptions }
   | { op: "memoryBytes" }
   | { op: "dispose" };
@@ -88,9 +112,27 @@ export interface WorkerRendererClient {
     dpi: number,
   ): Promise<RenderedPageData>;
   writePdf(docId: number): Promise<Uint8Array>;
+  /** Exports all laid-out pages as a PDF respecting the document's active `markupMode`. */
+  exportPdf(docId: number): Promise<Uint8Array>;
   /** Streams PDF chunks out of WASM directly into a `Blob` without a contiguous WASM buffer. */
   writePdfBlob(docId: number): Promise<Blob>;
   textRuns(docId: number, page: number): Promise<TextRun[]>;
+  /** Returns tracked revisions of `docId` with laid-out page boxes in points. */
+  revisions(docId: number): Promise<Revision[]>;
+  /** Returns threaded comments of `docId` with resolved state and anchor page boxes. */
+  comments(docId: number): Promise<CommentInfo[]>;
+  /** Applies an atomic edit list (direct, tracked, accept/reject, or comments) in the worker. */
+  applyEdits(
+    docx: Uint8Array,
+    edits: EditOperation[] | EditListEnvelope,
+    options?: ApplyEditsOptions,
+  ): Promise<EditResult>;
+  /** Computes a deterministic tracked-change redline DOCX from `originalDocx` to `revisedDocx`. */
+  redline(
+    originalDocx: Uint8Array,
+    revisedDocx: Uint8Array,
+    options: TrackChangesOptions,
+  ): Promise<EditResult>;
   /** Searches all stories of the document over the compact text map without rendering pages. */
   search(
     docId: number,
@@ -202,8 +244,19 @@ export function createWorkerRenderer(worker: Worker): WorkerRendererClient {
     renderRegion: (docId, page, region, dpi) =>
       call<RenderedPageData>({ op: "renderRegion", docId, page, region, dpi }),
     writePdf: (docId) => call<Uint8Array>({ op: "writePdf", docId }),
+    exportPdf: (docId) => call<Uint8Array>({ op: "exportPdf", docId }),
     writePdfBlob: (docId) => call<Blob>({ op: "writePdfBlob", docId }),
     textRuns: (docId, page) => call<TextRun[]>({ op: "textRuns", docId, page }),
+    revisions: (docId) => call<Revision[]>({ op: "revisions", docId }),
+    comments: (docId) => call<CommentInfo[]>({ op: "comments", docId }),
+    applyEdits: (docx, edits, options) =>
+      call<EditResult>(
+        options === undefined
+          ? { op: "applyEdits", docx, edits }
+          : { op: "applyEdits", docx, edits, options },
+      ),
+    redline: (originalDocx, revisedDocx, options) =>
+      call<EditResult>({ op: "redline", originalDocx, revisedDocx, options }),
     search: (docId, query, options) =>
       call<SearchMatch[]>(
         options === undefined
@@ -280,8 +333,14 @@ export function createRecyclableWorkerRenderer(
     renderRegion: (docId, page, region, dpi) =>
       inner.renderRegion(docId, page, region, dpi),
     writePdf: (docId) => inner.writePdf(docId),
+    exportPdf: (docId) => inner.exportPdf(docId),
     writePdfBlob: (docId) => inner.writePdfBlob(docId),
     textRuns: (docId, page) => inner.textRuns(docId, page),
+    revisions: (docId) => inner.revisions(docId),
+    comments: (docId) => inner.comments(docId),
+    applyEdits: (docx, edits, editOpts) => inner.applyEdits(docx, edits, editOpts),
+    redline: (originalDocx, revisedDocx, redlineOpts) =>
+      inner.redline(originalDocx, revisedDocx, redlineOpts),
     search: (docId, query, searchOpts) => inner.search(docId, query, searchOpts),
     memoryBytes: () => inner.memoryBytes(),
     closeDocx: async (docId) => {
@@ -452,8 +511,12 @@ if (
         case "memoryBytes":
           value = wasmMemoryBytes();
           break;
-        case "writePdf": {
-          const pdf = requireDoc(req.docId).writePdf();
+        case "writePdf":
+        case "exportPdf": {
+          const pdf =
+            req.op === "exportPdf"
+              ? requireDoc(req.docId).exportPdf()
+              : requireDoc(req.docId).writePdf();
           value = pdf;
           transfer = [pdf.buffer];
           break;
@@ -469,6 +532,24 @@ if (
         case "textRuns":
           value = requireDoc(req.docId).textRuns(req.page);
           break;
+        case "revisions":
+          value = requireDoc(req.docId).revisions();
+          break;
+        case "comments":
+          value = requireDoc(req.docId).comments();
+          break;
+        case "applyEdits": {
+          const res = applyEdits(req.docx, req.edits, req.options);
+          value = res;
+          transfer = [res.docx.buffer];
+          break;
+        }
+        case "redline": {
+          const res = redline(req.originalDocx, req.revisedDocx, req.options);
+          value = res;
+          transfer = [res.docx.buffer];
+          break;
+        }
         case "search":
           value = requireDoc(req.docId).search(req.query, req.options);
           break;

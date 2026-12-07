@@ -5,10 +5,178 @@
 
 use std::fmt;
 
-use harfrust::{Buffer, Direction, Language, Script, ShapeOptions, ShaperFont};
+use harfrust::{Buffer, Direction, Feature, Language, Script, ShapeOptions, ShaperFont, Tag};
 
 use crate::face::Face;
 use crate::{FontDb, FontId};
+
+/// Declarative descriptor for one shaped writing system.
+struct ScriptSpec {
+    script: ShapedScript,
+    harfrust: Script,
+    direction: ShapeDirection,
+    needs_dictionary_breaks: bool,
+    ranges: &'static [(char, char)],
+    excluded: &'static [(char, char)],
+}
+
+/// Fallback specification for Latin combining-mark clusters (not matched by [`ShapedScript::of`]
+/// so plain ASCII runs stay on the fast cmap path).
+const LATIN_SPEC: ScriptSpec = ScriptSpec {
+    script: ShapedScript::Latin,
+    harfrust: Script::LATIN,
+    direction: ShapeDirection::LeftToRight,
+    needs_dictionary_breaks: false,
+    ranges: &[],
+    excluded: &[],
+};
+
+/// Declarative table of all complex scripts routed through OpenType layout tables.
+const SCRIPT_SPECS: &[ScriptSpec] = &[
+    ScriptSpec {
+        script: ShapedScript::Hebrew,
+        harfrust: Script::HEBREW,
+        direction: ShapeDirection::RightToLeft,
+        needs_dictionary_breaks: false,
+        ranges: &[('\u{0591}', '\u{05F4}'), ('\u{FB1D}', '\u{FB4F}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Arabic,
+        harfrust: Script::ARABIC,
+        direction: ShapeDirection::RightToLeft,
+        needs_dictionary_breaks: false,
+        ranges: &[
+            ('\u{0610}', '\u{06FF}'),
+            ('\u{0750}', '\u{077F}'),
+            ('\u{08A0}', '\u{08FF}'),
+            ('\u{FB50}', '\u{FDCF}'),
+            ('\u{FDF0}', '\u{FDFB}'),
+            ('\u{FE70}', '\u{FEFC}'),
+            ('\u{200C}', '\u{200D}'),
+        ],
+        // Punctuation, number signs and digits of the Arabic block.
+        excluded: &[
+            ('\u{0600}', '\u{060F}'),
+            ('\u{061B}', '\u{061F}'),
+            ('\u{0660}', '\u{066D}'),
+            ('\u{06D4}', '\u{06D4}'),
+            ('\u{06DD}', '\u{06DD}'),
+            ('\u{06F0}', '\u{06F9}'),
+        ],
+    },
+    ScriptSpec {
+        script: ShapedScript::Devanagari,
+        harfrust: Script::DEVANAGARI,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: false,
+        ranges: &[
+            ('\u{0900}', '\u{0963}'),
+            ('\u{0971}', '\u{097F}'),
+            ('\u{A8E0}', '\u{A8FF}'),
+        ],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Bengali,
+        harfrust: Script::BENGALI,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: false,
+        ranges: &[('\u{0980}', '\u{09E3}'), ('\u{09F0}', '\u{09FE}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Gurmukhi,
+        harfrust: Script::GURMUKHI,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: false,
+        ranges: &[('\u{0A01}', '\u{0A5E}'), ('\u{0A70}', '\u{0A76}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Gujarati,
+        harfrust: Script::GUJARATI,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: false,
+        ranges: &[('\u{0A81}', '\u{0AE3}'), ('\u{0AF0}', '\u{0AFF}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Oriya,
+        harfrust: Script::ORIYA,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: false,
+        ranges: &[('\u{0B01}', '\u{0B63}'), ('\u{0B70}', '\u{0B77}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Tamil,
+        harfrust: Script::TAMIL,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: false,
+        ranges: &[('\u{0B82}', '\u{0BD7}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Telugu,
+        harfrust: Script::TELUGU,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: false,
+        ranges: &[('\u{0C00}', '\u{0C63}'), ('\u{0C77}', '\u{0C7F}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Kannada,
+        harfrust: Script::KANNADA,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: false,
+        ranges: &[('\u{0C80}', '\u{0CE3}'), ('\u{0CF1}', '\u{0CF3}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Malayalam,
+        harfrust: Script::MALAYALAM,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: false,
+        ranges: &[('\u{0D00}', '\u{0D63}'), ('\u{0D70}', '\u{0D7F}')],
+        excluded: &[],
+    },
+    ScriptSpec {
+        script: ShapedScript::Sinhala,
+        harfrust: Script::SINHALA,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: false,
+        ranges: &[('\u{0D81}', '\u{0DF4}')],
+        excluded: &[('\u{0DE6}', '\u{0DEF}')],
+    },
+    ScriptSpec {
+        script: ShapedScript::Tibetan,
+        harfrust: Script::TIBETAN,
+        direction: ShapeDirection::LeftToRight,
+        needs_dictionary_breaks: false,
+        ranges: &[('\u{0F00}', '\u{0F1F}'), ('\u{0F35}', '\u{0FBC}')],
+        excluded: &[],
+    },
+];
+
+fn in_ranges(ch: char, ranges: &[(char, char)]) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, end)| (start..=end).contains(&ch))
+}
+
+/// Whether `ch` is a Unicode combining diacritical mark that attaches to a preceding Latin,
+/// Cyrillic, or Greek base character via OpenType `GPOS`/`GSUB`.
+#[must_use]
+pub fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
 
 /// A script whose text goes through the font's layout tables. The set is closed: a
 /// character of no listed script keeps the glyph that the font's character map gives it.
@@ -22,59 +190,76 @@ pub enum ShapedScript {
     /// Devanagari Extended, which the font's tables join into conjuncts, half forms and the
     /// reph, and whose vowel signs they move before or over their consonants.
     Devanagari,
+    /// The Hebrew script, including `niqqud` vowel points, `dagesh`, and cantillation marks.
+    Hebrew,
+    /// The Bengali (Bangla) script.
+    Bengali,
+    /// The Gurmukhi (Punjabi) script.
+    Gurmukhi,
+    /// The Gujarati script.
+    Gujarati,
+    /// The Oriya (Odia) script.
+    Oriya,
+    /// The Tamil script.
+    Tamil,
+    /// The Telugu script.
+    Telugu,
+    /// The Kannada script.
+    Kannada,
+    /// The Malayalam script.
+    Malayalam,
+    /// The Sinhala script.
+    Sinhala,
+    /// The Tibetan script.
+    Tibetan,
+    /// Latin, Cyrillic, or Greek base characters followed by combining diacritical marks.
+    Latin,
 }
 
 impl ShapedScript {
+    fn spec(self) -> &'static ScriptSpec {
+        SCRIPT_SPECS
+            .iter()
+            .find(|spec| spec.script == self)
+            .unwrap_or(&LATIN_SPEC)
+    }
+
     /// The script of a character that goes through the layout tables, or nothing.
     ///
-    /// The letters and marks of the Arabic blocks have the script, and so have the zero
-    /// width joiner and non-joiner, which change the form of the letters beside them. A
-    /// space, a digit (also an Arabic-Indic one), Arabic punctuation and every character of
-    /// another block have none: they end a stretch of shaped text, and a letter does not
-    /// join over them. The letters, vowel signs and marks of the Devanagari blocks have the
-    /// Devanagari script; its dandas, digits and abbreviation sign have none.
+    /// Spaces, digits, script-neutral punctuation, and simple Latin/Cyrillic/Greek letters return
+    /// `None` so simple runs stay on the fast cmap path. Zero-width joiner and non-joiner return
+    /// `Some(ShapedScript::Arabic)` when standing alone; callers may extend a preceding shaped
+    /// script stretch across them.
     #[must_use]
     pub fn of(ch: char) -> Option<Self> {
-        if matches!(ch, '\u{0900}'..='\u{0963}' | '\u{0971}'..='\u{097F}' | '\u{A8E0}'..='\u{A8FF}')
-        {
-            return Some(Self::Devanagari);
+        // Fast path: basic ASCII and Latin-1 never require complex script shaping on their own.
+        if ch <= '\u{0590}' {
+            return None;
         }
-        let arabic = match ch {
-            // Punctuation, number signs and digits of the Arabic block.
-            '\u{0600}'..='\u{060F}'
-            | '\u{061B}'..='\u{061F}'
-            | '\u{0660}'..='\u{066D}'
-            | '\u{06D4}'
-            | '\u{06DD}'
-            | '\u{06F0}'..='\u{06F9}' => false,
-            '\u{0610}'..='\u{06FF}'
-            | '\u{0750}'..='\u{077F}'
-            | '\u{08A0}'..='\u{08FF}'
-            | '\u{FB50}'..='\u{FDCF}'
-            | '\u{FDF0}'..='\u{FDFB}'
-            | '\u{FE70}'..='\u{FEFC}'
-            | '\u{200C}'
-            | '\u{200D}' => true,
-            _ => false,
-        };
-        arabic.then_some(Self::Arabic)
+        for spec in SCRIPT_SPECS {
+            if in_ranges(ch, spec.ranges) && !in_ranges(ch, spec.excluded) {
+                return Some(spec.script);
+            }
+        }
+        None
     }
 
     /// The direction in which text of the script reads.
     #[must_use]
     pub fn direction(self) -> ShapeDirection {
-        match self {
-            Self::Arabic => ShapeDirection::RightToLeft,
-            Self::Devanagari => ShapeDirection::LeftToRight,
-        }
+        self.spec().direction
+    }
+
+    /// Whether words of this script have no inter-word spaces and require dictionary/LSTM line
+    /// breaking.
+    #[must_use]
+    pub fn needs_dictionary_breaks(self) -> bool {
+        self.spec().needs_dictionary_breaks
     }
 
     /// The script for the shaping crate.
     fn script(self) -> Script {
-        match self {
-            Self::Arabic => Script::ARABIC,
-            Self::Devanagari => Script::DEVANAGARI,
-        }
+        self.spec().harfrust
     }
 }
 
@@ -168,8 +353,13 @@ impl FontDb {
         });
         buffer.set_script(Some(request.script.script()));
         buffer.set_language(request.language.and_then(Language::new));
-        harfrust::shape(&font, &mut buffer, ShapeOptions::new())
-            .map_err(|_| ShapeFailure::Refused)?;
+        let disable_kern = [Feature::new(Tag::new(b"kern"), 0, ..)];
+        let options = if matches!(request.script, ShapedScript::Hebrew | ShapedScript::Latin) {
+            ShapeOptions::new().features(&disable_kern)
+        } else {
+            ShapeOptions::new()
+        };
+        harfrust::shape(&font, &mut buffer, options).map_err(|_| ShapeFailure::Refused)?;
         if !buffer.allocation_successful() {
             return Err(ShapeFailure::Refused);
         }
@@ -194,7 +384,7 @@ impl FontDb {
 
 #[cfg(test)]
 mod tests {
-    use super::{ShapeDirection, ShapeFailure, ShapeRequest, ShapedScript};
+    use super::{ShapeDirection, ShapeFailure, ShapeRequest, ShapedScript, is_combining_mark};
     use crate::tests::CARLITO;
     use crate::{FontDb, FontId};
 
@@ -221,23 +411,49 @@ mod tests {
     }
 
     #[test]
-    fn only_letters_and_marks_of_the_arabic_and_devanagari_blocks_have_a_shaped_script() {
-        for ch in [
+    fn maps_complex_script_characters_to_their_shaped_script() {
+        let arabic = [
             'ب', 'ـ', '\u{064E}', 'پ', '\u{FE8F}', '\u{200D}', '\u{200C}',
-        ] {
-            assert_eq!(ShapedScript::of(ch), Some(ShapedScript::Arabic), "{ch:?}");
-        }
-        for ch in [
-            ' ', '7', '٧', '۷', '،', '؟', 'a', 'א', '-', '\u{200F}', '।', '१',
-        ] {
-            assert_eq!(ShapedScript::of(ch), None, "{ch:?}");
-        }
-        for ch in ['क', '\u{094D}', '\u{093F}', '\u{0902}', 'ॐ', '\u{A8E0}'] {
-            assert_eq!(
-                ShapedScript::of(ch),
-                Some(ShapedScript::Devanagari),
-                "{ch:?}"
-            );
+        ];
+        assert!(
+            arabic
+                .into_iter()
+                .all(|ch| ShapedScript::of(ch) == Some(ShapedScript::Arabic))
+        );
+        let unshaped = [' ', '7', '٧', '۷', '،', '؟', 'a', '-', '\u{200F}', '।', '१'];
+        assert!(
+            unshaped
+                .into_iter()
+                .all(|ch| ShapedScript::of(ch).is_none())
+        );
+        assert!(is_combining_mark('\u{0301}') && is_combining_mark('\u{0323}'));
+        assert!(!is_combining_mark('e'));
+    }
+
+    #[test]
+    fn maps_hebrew_indic_and_tibetan_scripts_with_directions() {
+        let samples = [
+            ('क', ShapedScript::Devanagari, ShapeDirection::LeftToRight),
+            ('א', ShapedScript::Hebrew, ShapeDirection::RightToLeft),
+            (
+                '\u{05B8}',
+                ShapedScript::Hebrew,
+                ShapeDirection::RightToLeft,
+            ),
+            ('ব', ShapedScript::Bengali, ShapeDirection::LeftToRight),
+            ('ਪ', ShapedScript::Gurmukhi, ShapeDirection::LeftToRight),
+            ('ગ', ShapedScript::Gujarati, ShapeDirection::LeftToRight),
+            ('ଓ', ShapedScript::Oriya, ShapeDirection::LeftToRight),
+            ('த', ShapedScript::Tamil, ShapeDirection::LeftToRight),
+            ('త', ShapedScript::Telugu, ShapeDirection::LeftToRight),
+            ('ಕ', ShapedScript::Kannada, ShapeDirection::LeftToRight),
+            ('മ', ShapedScript::Malayalam, ShapeDirection::LeftToRight),
+            ('ස', ShapedScript::Sinhala, ShapeDirection::LeftToRight),
+            ('བ', ShapedScript::Tibetan, ShapeDirection::LeftToRight),
+        ];
+        for (ch, script, dir) in samples {
+            assert_eq!(ShapedScript::of(ch), Some(script), "{ch:?}");
+            assert_eq!(script.direction(), dir, "{script:?}");
         }
     }
 

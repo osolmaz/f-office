@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use f_office::{Document, FontDatabase, Options, Warned};
+use f_office::{Document, FontDatabase, MarkupMode, Options, Warned};
 
 use crate::configuration::Layered;
 use crate::context::Context;
@@ -22,10 +22,26 @@ pub(crate) fn open(
     context: &Context,
     notes: &mut dyn Notes,
 ) -> Result<Document, Failure> {
+    open_with_markup(file, MarkupMode::NoMarkup, context, notes)
+}
+
+/// Reads `file`, loads the fonts of the context and lays the document out for its target under
+/// `markup_mode`, with the warnings of the fonts and of the layout on `notes`.
+///
+/// # Errors
+///
+/// When the configuration does not read, the file cannot be read, the fonts do not load, or the
+/// document does not open.
+pub(crate) fn open_with_markup(
+    file: &Path,
+    markup_mode: MarkupMode,
+    context: &Context,
+    notes: &mut dyn Notes,
+) -> Result<Document, Failure> {
     let layered = context.layered()?;
     check_readable(file)?;
     let fonts = context.fonts(notes)?;
-    let opened = lay_out_file(file, fonts, layered)
+    let opened = lay_out_file_with_markup(file, fonts, layered, markup_mode)
         .map_err(|error| Failure::of_document(file, &error, layered))?;
     notes.warnings(&opened.warnings);
     Ok(opened.value)
@@ -84,6 +100,24 @@ pub(crate) fn lay_out(
     Document::open(bytes, fonts, &options)
 }
 
+/// Opens `file` lazily from disk and lays it out with `fonts`, `layered`, and `markup_mode`,
+/// avoiding loading the entire DOCX archive into memory.
+///
+/// # Errors
+///
+/// When the document does not open.
+pub(crate) fn lay_out_file_with_markup(
+    file: &Path,
+    fonts: &FontDatabase,
+    layered: &Layered,
+    markup_mode: MarkupMode,
+) -> Result<Warned<Document>, f_office::Error> {
+    let mut options = Options::default();
+    options.configuration = layered.configuration.clone();
+    options.markup_mode = markup_mode;
+    Document::open_file(file, fonts, &options)
+}
+
 /// Opens `file` lazily from disk and lays it out with `fonts` and the configuration `layered`,
 /// avoiding loading the entire DOCX archive into memory.
 ///
@@ -95,7 +129,5 @@ pub(crate) fn lay_out_file(
     fonts: &FontDatabase,
     layered: &Layered,
 ) -> Result<Warned<Document>, f_office::Error> {
-    let mut options = Options::default();
-    options.configuration = layered.configuration.clone();
-    Document::open_file(file, fonts, &options)
+    lay_out_file_with_markup(file, fonts, layered, MarkupMode::NoMarkup)
 }

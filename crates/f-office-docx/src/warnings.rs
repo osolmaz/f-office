@@ -310,13 +310,6 @@ pub enum Feature {
     /// `UnderlineForms` is `AllSingle` draws it as a single strike. One warning for each
     /// paragraph whose text shows it, for each part that sets it.
     DoubleStrike,
-    /// A border around a run's text of a line style other than none (`w:bdr`): the text is
-    /// drawn without it. One warning for each paragraph whose text shows it, for each part that sets it.
-    TextBorder,
-    /// A width that a run's text or a cell's text is fitted into (`w:fitText` above 0,
-    /// `w:tcFitText` on): the text keeps its own spacing. One warning for each paragraph whose
-    /// text shows it, and one for each table with such cells, for each part that sets it.
-    FitText,
     /// An emphasis mark of a run's text (`w:em` other than `none`), or two lines in one or text
     /// turned in its line (`w:eastAsianLayout` with `w:combine` or `w:vert` on): the text is
     /// laid out in its line without them. One warning for each paragraph whose text shows it, for each part that sets it.
@@ -325,11 +318,6 @@ pub enum Feature {
     /// target whose configuration hyphenates no language: no word is hyphenated at the end of a
     /// line.
     AutoHyphenation,
-    /// A shading of a whole table that gives a fill or a pattern (`w:shd` of `w:tblPr`, also in a
-    /// table style, or of a row's `w:tblPrEx`, which takes the table's place in the row): only
-    /// the shading of the cells is drawn. One warning for each table, for each part that sets
-    /// the shading of one of its rows; a table style that no table uses gives none.
-    TableShading,
     /// A section's text direction other than upright from left to right (`w:textDirection` of
     /// `w:sectPr` other than `lrTb` and `tb`): the section's text is laid out upright.
     SectionTextDirection,
@@ -347,12 +335,6 @@ pub enum Feature {
     /// line stands on one baseline. One warning for each paragraph that holds such a line; a
     /// line of one height gives none.
     TextAlignment,
-    /// Hanging punctuation (`w:overflowPunct`, on by default): a punctuation mark of East
-    /// Asian text, of its language's list in [MS-OI29500] 2.1.52, that does not fit at the end
-    /// of a line goes to the next line with the text before it, where Word lets it stand past
-    /// the end of the line. One warning for each paragraph that holds such a line, with the part
-    /// that sets `w:overflowPunct`, or the main document's where no layer sets it.
-    HangingPunctuation,
     /// A paragraph's text direction that turns its text (`w:textDirection` of `w:pPr` other
     /// than `lrTb` and `tb`), in a frame, where Word turns the paragraph ([MS-OI29500] 2.1.63):
     /// the paragraph is laid out upright. One warning for each such paragraph, a paragraph of a
@@ -391,9 +373,9 @@ pub enum Feature {
     /// its table's: the row's cells keep the table's spacing. One warning for each such row, with
     /// the part that holds the table.
     RowCellSpacing,
-    /// A paragraph of an HTML div (`w:divId`) that has, or lies in a div that has, a margin
-    /// other than 0 or a border line (`w:div` of the web settings part): the paragraph is laid
-    /// out without them. One warning for each such paragraph.
+    /// A paragraph of an HTML div (`w:divId`) that has, or lies in a div that has, a border line
+    /// (`w:divBdr` of `w:div` in the web settings part): the border is left out while div margins
+    /// are applied. One warning for each such paragraph.
     HtmlDiv,
     /// A drawing group's own turn or flip (its **group transform**: `rot`, `flipH` and `flipV` of
     /// the `a:xfrm` of `wpg:grpSpPr`), which says what is not drawn: the group's parts and their
@@ -487,7 +469,7 @@ impl GroupTransform {
 impl Feature {
     /// Every feature, in the order of their declaration, each kind once: a feature that says
     /// what is not drawn takes its first value, such as [`GroupTransform::Turn`].
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 42] = [
         Self::VmlGeometry,
         Self::VmlRotation,
         Self::VmlPictureColors,
@@ -497,16 +479,12 @@ impl Feature {
         Self::TextOutlineFill,
         Self::MathStructure,
         Self::DoubleStrike,
-        Self::TextBorder,
-        Self::FitText,
         Self::EastAsianLayout,
         Self::AutoHyphenation,
-        Self::TableShading,
         Self::SectionTextDirection,
         Self::FootnotePosition,
         Self::EndnotePosition,
         Self::TextAlignment,
-        Self::HangingPunctuation,
         Self::ParagraphTextDirection,
         Self::TurnedTextBox,
         Self::MirrorIndents,
@@ -549,16 +527,12 @@ impl Feature {
             Self::TextOutlineFill => "text-outline-fill-not-supported",
             Self::MathStructure => "math-structure-not-supported",
             Self::DoubleStrike => "double-strike-not-supported",
-            Self::TextBorder => "text-border-not-supported",
-            Self::FitText => "fit-text-not-supported",
             Self::EastAsianLayout => "east-asian-layout-not-supported",
             Self::AutoHyphenation => "auto-hyphenation-not-supported",
-            Self::TableShading => "table-shading-not-supported",
             Self::SectionTextDirection => "section-text-direction-not-supported",
             Self::FootnotePosition => "footnote-position-not-supported",
             Self::EndnotePosition => "endnote-position-not-supported",
             Self::TextAlignment => "text-alignment-not-supported",
-            Self::HangingPunctuation => "hanging-punctuation-not-supported",
             Self::ParagraphTextDirection => "paragraph-text-direction-not-supported",
             Self::TurnedTextBox => "turned-text-box-not-supported",
             Self::MirrorIndents => "mirror-indents-not-supported",
@@ -634,12 +608,6 @@ impl fmt::Display for Feature {
                 "a double strike through text is not supported on a target that does not draw \
                  its own form, and it is drawn as a single strike"
             }
-            Self::TextBorder => {
-                "a border around text is not supported, and the text is drawn without it"
-            }
-            Self::FitText => {
-                "text fitted into a width is not supported, and the text keeps its own spacing"
-            }
             Self::EastAsianLayout => {
                 "an emphasis mark, two lines in one or text turned in its line is not supported, \
                  and the text is laid out in its line without them"
@@ -647,10 +615,6 @@ impl fmt::Display for Feature {
             Self::AutoHyphenation => {
                 "automatic hyphenation is not supported, and no word is hyphenated at the end of a \
                  line"
-            }
-            Self::TableShading => {
-                "the shading of a whole table is not supported, and only the shading of its cells \
-                 is drawn"
             }
             Self::SectionTextDirection => {
                 "a section's vertical text direction is not supported, and its text is laid out \
@@ -667,10 +631,6 @@ impl fmt::Display for Feature {
             Self::TextAlignment => {
                 "a paragraph's text alignment at the top, the middle or the bottom of its lines is \
                  not supported, and the pieces of a line of two heights stand on one baseline"
-            }
-            Self::HangingPunctuation => {
-                "hanging punctuation is not supported, and a mark that does not fit at the end of \
-                 a line goes to the next line with the text before it"
             }
             Self::ParagraphTextDirection => {
                 "a vertical text direction of a paragraph in a frame is not supported, and the \
@@ -697,9 +657,7 @@ impl fmt::Display for Feature {
             Self::RowCellSpacing => {
                 "a row's own cell spacing is not supported, and it takes its table's"
             }
-            Self::HtmlDiv => {
-                "an HTML div with margins or borders is not supported, and they are left out"
-            }
+            Self::HtmlDiv => "an HTML div with borders is not supported, and they are left out",
             Self::GroupTransform(GroupTransform::Turn) => {
                 "a turn of a drawing group is not supported, and its parts are drawn upright"
             }

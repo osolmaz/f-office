@@ -10,7 +10,7 @@ use f_office::Document;
 use serde::Serialize;
 
 use crate::Done;
-use crate::args::{ConvertArgs, OutputKind, PageRange};
+use crate::args::{ConvertArgs, MarkupArg, OutputKind, PageRange};
 use crate::context::Context;
 use crate::document;
 use crate::failure::{Choice, ErrorKind, Failure, Piece, text};
@@ -47,6 +47,8 @@ pub(crate) struct ConvertRequest {
     pub(crate) pages: Option<PageRange>,
     /// The resolution of the page images, in pixels per inch, when the call names one.
     pub(crate) dpi: Option<NonZeroU32>,
+    /// Markup display mode for tracked changes and comments.
+    pub(crate) markup_mode: MarkupArg,
     /// Whether to write over output files that exist.
     pub(crate) overwrite: bool,
 }
@@ -61,6 +63,7 @@ impl ConvertRequest {
             outdir: Some(args.outdir.clone()),
             pages: args.pages,
             dpi: args.dpi,
+            markup_mode: args.markup_mode,
             overwrite: args.overwrite,
         }
     }
@@ -199,7 +202,8 @@ pub(crate) fn execute(
     }
     context.check_allowed(&request.file)?;
     context.check_allowed(request.out.as_deref().unwrap_or(&outdir))?;
-    let document = document::open(&request.file, context, notes)?;
+    let document =
+        document::open_with_markup(&request.file, request.markup_mode.into(), context, notes)?;
     let stem = stem(&request.file);
     let files = match request.to {
         OutputKind::Pdf => write_pdf(&document, request, &outdir, &stem, context, notes)?,
@@ -255,7 +259,8 @@ fn draw_into_result(
         check_image_pages(pages.last().get() - pages.first().get() + 1)?;
     }
     context.check_allowed(&request.file)?;
-    let document = document::open(&request.file, context, notes)?;
+    let document =
+        document::open_with_markup(&request.file, request.markup_mode.into(), context, notes)?;
     let count = document.page_count();
     let span = page_span(request.pages, count)?;
     let total = span.clone().count();

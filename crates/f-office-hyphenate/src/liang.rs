@@ -26,25 +26,33 @@ impl Patterns {
     /// exceptions, words with a hyphen at each point, from `\hyphenation{...}`. A `%` starts a
     /// comment that runs to the end of its line.
     pub(crate) fn read(text: &str) -> Self {
+        Self::read_with_exceptions(text, "")
+    }
+
+    /// Reads the patterns and exceptions of `text` and overlays any `\hyphenation{...}` exceptions
+    /// from `extra_exceptions` (used by languages such as Norwegian Bokmål and Nynorsk that share
+    /// a common base pattern file).
+    pub(crate) fn read_with_exceptions(text: &str, extra_exceptions: &str) -> Self {
         let mut patterns = Self::default();
         for pattern in group(text, "patterns") {
             let (letters, digits) = split_pattern(pattern);
             patterns.longest = patterns.longest.max(letters.chars().count());
             patterns.values.insert(letters.into(), digits.into());
         }
-        for word in group(text, "hyphenation") {
-            let (letters, points) = split_marked(word, '-');
-            patterns
-                .exceptions
-                .insert(letters.to_lowercase().into(), points.into());
+        for source in [text, extra_exceptions] {
+            for word in group(source, "hyphenation") {
+                let (letters, points) = split_marked(word, '-');
+                patterns
+                    .exceptions
+                    .insert(letters.to_lowercase().into(), points.into());
+            }
         }
         patterns
     }
 
-    /// Whether the file gave any pattern.
-    #[cfg(test)]
-    pub(crate) fn has_patterns(&self) -> bool {
-        !self.values.is_empty()
+    /// Whether the file gave no patterns at all.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty()
     }
 
     /// The points of `word`, a word of lowercase letters, as the numbers of letters before them,

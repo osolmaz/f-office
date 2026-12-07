@@ -6,18 +6,66 @@ export {
   type DocsContextValue,
   type DocsProviderProps,
 } from "./docs-provider.js";
+export {
+  PageHud,
+  ZoomHud,
+  type PageHudProps,
+  type ZoomHudProps,
+} from "./page-zoom-hud.js";
 export { DocsDialogs, DocsWordmark } from "./dialogs.js";
 export { FOfficeDocs, type FOfficeDocsProps } from "./f-office-docs.js";
-export { DocsFidelityPill } from "./fidelity.js";
+export {
+  DocsFidelityPill,
+  FidelityPill,
+  type FidelityPillProps,
+} from "./fidelity.js";
+export {
+  numericZoomOptions,
+  PageControls,
+  ThemeButton,
+  type NumericZoomOption,
+  type PageControlsProps,
+  type ThemeButtonProps,
+} from "./controls.js";
 export {
   DocsHeader,
   DocsMark,
+  DocsMarkupModeSwitcher,
   DocsOpenButton,
   DocsOutlineButton,
   DocsPageControls,
+  DocsReviewButton,
   DocsThemeButton,
   DocsTitle,
 } from "./header.js";
+export {
+  MarkupModeSwitcher,
+  type MarkupModeSwitcherProps,
+} from "./markup-mode-switcher.js";
+export { ReviewSidebar, type ReviewSidebarProps } from "./review-sidebar.js";
+export {
+  acceptAllRevisionsOp,
+  acceptRevisionOp,
+  applyReviewOperations,
+  buildCommentThreads,
+  collectReviewAuthors,
+  deleteCommentOp,
+  groupReviewItems,
+  highlightForBox,
+  MARKUP_MODE_OPTIONS,
+  markupModeLabel,
+  rejectAllRevisionsOp,
+  rejectRevisionOp,
+  replyCommentOp,
+  revisionKindLabel,
+  toggleResolveCommentOp,
+  type CommentThread,
+  type MarkupModeOption,
+  type ReviewFilter,
+  type ReviewKindFilter,
+  type ReviewPageGroup,
+} from "./review-actions.js";
+export type { DocsReviewState, ReviewOptions } from "./use-docs-review.js";
 export { DocsMenuBar } from "./menus.js";
 export { DocsStart } from "./start.js";
 export {

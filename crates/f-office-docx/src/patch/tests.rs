@@ -2,14 +2,16 @@
 //! nodes, ranges of text and whole parts, the faults of each, and the check after on the blocks
 //! that the body reader reads from the new main document part.
 
+mod comments;
 mod parts;
+mod revisions;
 
 use f_office_opc::{Limits, Package, write_package};
 use f_office_xml::{Document, Limits as XmlLimits};
 
 use super::{
-    At, ExpectedBlocks, NewRelationship, Operation, PatchError, PatchFault, Path, Payload, Plan,
-    Position, ShapeFault, TextFault, Verb, node_texts, plan,
+    At, EditOptions, ExpectedBlocks, NewRelationship, Operation, PatchError, PatchFault, Path,
+    Payload, Plan, Position, ShapeFault, TextFault, TrackChanges, Verb, node_texts, plan,
 };
 use crate::body::Body;
 use crate::ns::{self, W};
@@ -56,8 +58,21 @@ impl File {
             &self.package(),
             &self.blocks,
             operations,
-            &XmlLimits::default(),
+            &EditOptions::default(),
         )
+    }
+
+    /// The plan of `operations` with tracked changes enabled.
+    fn plan_tracked(
+        &self,
+        operations: &[Operation],
+        track: TrackChanges,
+    ) -> Result<Plan, PatchError> {
+        let options = EditOptions {
+            track_changes: Some(track),
+            ..EditOptions::default()
+        };
+        plan(&self.package(), &self.blocks, operations, &options)
     }
 
     /// The fault of `operations`, with its operation.
@@ -113,18 +128,17 @@ fn part_text(bytes: &[u8], name: &str) -> String {
 fn blocks_of(bytes: &[u8]) -> Vec<TextBlock> {
     let package = Package::open(bytes, &Limits::default()).unwrap();
     let main = package.part(DOCUMENT).unwrap();
-    let doc =
+    let mut doc =
         Document::parse_with_aliases(main, &XmlLimits::default(), ns::STRICT_ALIASES).unwrap();
+    let settings = crate::reader::settings::ReaderSettings::base()
+        .with_body_results(BodyFieldResults::ComputesFields)
+        .with_section_ends(crate::quirks::ContinuousSectionEnd::OnlyBlockKeepsLine);
+    crate::revisions::accept(&mut doc, settings);
     let body = doc.child(doc.root().unwrap(), W, "body").unwrap();
     let read = Body::read(
         &mut PartReader::new(&doc),
         body,
-        (
-            crate::reader::settings::ReaderSettings::base()
-                .with_body_results(BodyFieldResults::ComputesFields)
-                .with_section_ends(crate::quirks::ContinuousSectionEnd::OnlyBlockKeepsLine),
-            crate::mode::ModeRules::default(),
-        ),
+        (settings, crate::mode::ModeRules::default()),
     );
     text_blocks(
         &read.blocks,
@@ -831,13 +845,12 @@ fn takes_the_fields_that_fit_its_verb_and_its_target() {
 }
 
 #[test]
-fn refuses_a_range_of_text_in_a_file_with_tracked_changes_but_not_a_node() {
+fn edits_a_range_of_text_in_a_file_with_tracked_changes() {
     let tracked = r#"<w:p><w:ins w:id="1" w:author="a"><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#;
     let file = File::new(tracked);
-    assert_eq!(
-        file.fault(&[replace_text("p1", "x", "y")]),
-        (Some(0), PatchFault::TrackedChanges)
-    );
+    let (xml, blocks) = file.edited(&[replace_text("p1", "x", "y")]);
+    assert!(xml.contains("<w:t>y</w:t>"), "{xml}");
+    assert_eq!(blocks.len(), 1);
     let (xml, _) = file.edited(&[replace_node(
         path("w:document/w:body/w:p/w:ins/w:r/w:t/text()"),
         Some("x"),

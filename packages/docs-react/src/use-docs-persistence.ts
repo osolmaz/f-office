@@ -16,6 +16,7 @@ export type UseDocsPersistenceResult = {
   setNote: (note: string | null) => void;
   generation: number;
   openFile: (picked: File | undefined) => void;
+  replaceBytes: (bytes: ArrayBuffer) => void;
   closeFile: () => void;
 };
 
@@ -105,6 +106,23 @@ export function useDocsPersistence({
     [readUrlParams, take],
   );
 
+  const replaceBytes = useCallback(
+    (bytes: ArrayBuffer) => {
+      setFile((current) => {
+        if (!current) {
+          return current;
+        }
+        if (keeper) {
+          void keeper.keep(current.name, bytes).then((result) => {
+            setNote(KEEP_NOTES[result]);
+          });
+        }
+        return { ...current, bytes };
+      });
+    },
+    [keeper],
+  );
+
   const closeFile = useCallback(() => {
     if (readUrlParams) {
       urlFile.dropFileParameter();
@@ -115,5 +133,5 @@ export function useDocsPersistence({
     setGeneration((count) => count + 1);
   }, [keeper, readUrlParams]);
 
-  return { file, note, setNote, generation, openFile, closeFile };
+  return { file, note, setNote, generation, openFile, replaceBytes, closeFile };
 }

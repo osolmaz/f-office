@@ -1,4 +1,31 @@
+export {
+  applyEdits,
+  init,
+  redline,
+  type ApplyEditsOptions,
+  type CommentInfo,
+  type CommentPayload,
+  type EditListEnvelope,
+  type EditOperation,
+  type EditResult,
+  type MarkupMode,
+  type Revision,
+  type RevisionBox,
+  type RevisionKind,
+  type TrackChangesOptions,
+  type WasmInitSource,
+} from "@f-office/core";
 export { createFOfficeDocs, FOfficeDocs } from "./docs.js";
+export {
+  LocalHttpDocumentBackend,
+  type BackendDocMeta,
+  type BackendLineBox,
+  type BackendPageSize,
+  type BackendPageWords,
+  type BackendSearchHit,
+  type DocumentBackend,
+  type DocumentBackendCapabilities,
+} from "./backend.js";
 export {
   defineFOfficeDocsElement,
   DOCS_TAG_NAME,

@@ -50,11 +50,11 @@ fn underlines_an_underlined_tab_across_its_space() {
         })
         .collect();
     spans.sort_unstable();
-    // The glyph's underline ends where the tab starts, 5 pt later, and the tab's underline
-    // runs on to the stop at 2 inches from the margin, each end on its nearest device dot.
-    let glyph = f_office_units::div_round(x + 100 * Length::UNITS_PER_TWIP, DOT) * DOT;
+    // The glyph and its following underlined tab merge into one continuous underline running
+    // from the glyph's start to the tab stop at 2 inches from the margin, each end on its
+    // nearest device dot.
     let stop = 1440 * Length::UNITS_PER_TWIP + 2880 * Length::UNITS_PER_TWIP;
-    assert_eq!(spans, vec![(x, glyph), (glyph, stop)]);
+    assert_eq!(spans, vec![(x, stop)]);
 }
 
 #[test]
@@ -1378,4 +1378,529 @@ fn balances_consecutive_and_leading_spaces_by_average_width_under_east_asian_the
     // Single leading space takes xAvgCharWidth (4 pt), shifting 'a' right by 4 pt.
     let leading = measure(r#"<w:p><w:r><w:t xml:space="preserve"> ab</w:t></w:r></w:p>"#);
     assert_eq!(leading.0 - single.0, pt(4));
+}
+
+fn page_rect_items(list: &f_office_paint::DisplayList) -> Vec<f_office_paint::Rect> {
+    list.pages()[0]
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Rect(rect) => Some(rect.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn styled_run(rpr: &str, text: &str) -> String {
+    format!(r#"<w:r><w:rPr>{rpr}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#)
+}
+
+fn inline_box_run(rpr: &str, cx: i64, cy: i64) -> String {
+    format!(
+        r#"<w:r><w:rPr>{rpr}</w:rPr><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="1" name="box"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"/></wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+    )
+}
+
+#[test]
+fn unifies_multi_run_underlines_by_width_weighted_average() {
+    let u = r#"<w:u w:val="single"/>"#;
+    let small = format!(r#"<w:sz w:val="20"/>{u}"#);
+    let large = format!(r#"<w:sz w:val="40"/>{u}"#);
+    let body = format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(&small, "aaaa"),
+        styled_run(&large, "bbbb"),
+    );
+    let merged = page_rect_items(&lay_out(&body, NORMAL, None));
+    assert_eq!(merged.len(), 1);
+    let alone_small = page_rect_items(&lay_out(
+        &format!("<w:p>{}</w:p>", styled_run(&small, "aaaa")),
+        NORMAL,
+        None,
+    ))[0]
+        .clone();
+    let alone_large = page_rect_items(&lay_out(
+        &format!("<w:p>{}</w:p>", styled_run(&large, "bbbb")),
+        NORMAL,
+        None,
+    ))[0]
+        .clone();
+    assert!(merged[0].height > alone_small.height && merged[0].height < alone_large.height);
+    assert!(merged[0].width > alone_small.width + alone_large.width - Length::from_units(DOT * 2));
+
+    // Different underline colors share the unified vertical band and split only at the color edge.
+    let red_blue = format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(&format!(r#"<w:color w:val="FF0000"/>{small}"#), "aaaa"),
+        styled_run(&format!(r#"<w:color w:val="0000FF"/>{large}"#), "bbbb"),
+    );
+    let colored = page_rect_items(&lay_out(&red_blue, NORMAL, None));
+    assert_eq!(colored.len(), 2);
+    assert_eq!(colored[0].y, colored[1].y);
+    assert_eq!(colored[0].height, colored[1].height);
+    assert_ne!(colored[0].color, colored[1].color);
+}
+
+#[test]
+fn superscript_does_not_dilute_underline_and_gaps_or_style_changes_split_spans() {
+    let u = r#"<w:u w:val="single"/>"#;
+    let large = format!(r#"<w:sz w:val="40"/>{u}"#);
+    let sup = format!(r#"<w:sz w:val="20"/><w:vertAlign w:val="superscript"/>{u}"#);
+    let with_sup = format!(
+        "<w:p>{}{}{}</w:p>",
+        styled_run(&large, "Base"),
+        styled_run(&sup, "sup"),
+        styled_run(&large, "Text"),
+    );
+    let plain_large = format!("<w:p>{}</w:p>", styled_run(&large, "BaseText"));
+    let sup_rects = page_rect_items(&lay_out(&with_sup, NORMAL, None));
+    let ref_rect = page_rect_items(&lay_out(&plain_large, NORMAL, None))[0].clone();
+    assert_eq!(sup_rects.len(), 1);
+    assert_eq!(sup_rects[0].height, ref_rect.height);
+
+    // An un-underlined run between underlined runs breaks the span into two distinct heights.
+    let gap_body = format!(
+        "<w:p>{}{}{}</w:p>",
+        styled_run(&format!(r#"<w:sz w:val="20"/>{u}"#), "aa"),
+        styled_run(r#"<w:sz w:val="20"/>"#, " "),
+        styled_run(&large, "bb"),
+    );
+    let split = page_rect_items(&lay_out(&gap_body, NORMAL, None));
+    assert_eq!(split.len(), 2);
+    assert!(split[0].height < split[1].height);
+
+    // A style change (single -> double) breaks the span under UnderlineForms::ByKind.
+    let style_body = format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(&format!(r#"<w:sz w:val="20"/>{u}"#), "aa"),
+        styled_run(r#"<w:sz w:val="40"/><w:u w:val="double"/>"#, "bb"),
+    );
+    let (device, quirks) = crate::layout::testing::target_at(600, |p| {
+        p.with_variant(crate::quirks::UnderlineForms::ByKind)
+    });
+    let shaper = crate::text::ShaperSettings::base_with(|p| {
+        p.with_variant(crate::quirks::UnderlineForms::ByKind)
+    });
+    let fonts = (&crate::layout::testing::Fake as &dyn crate::Fonts, shaper);
+    let style_pass = crate::layout::testing::pass_on(
+        &style_body,
+        (NORMAL, Some(15)),
+        None,
+        Numbering::default(),
+        (device, quirks, crate::EarlierPass::default()),
+        &fonts,
+    );
+    assert_eq!(page_rect_items(&style_pass.list).len(), 3);
+
+    // Under Underline::Words, spaces break words while adjacent runs without a space merge.
+    let words_body = format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(r#"<w:sz w:val="20"/><w:u w:val="words"/>"#, "a b"),
+        styled_run(r#"<w:sz w:val="40"/><w:u w:val="words"/>"#, "c"),
+    );
+    let words_pass = crate::layout::testing::pass_on(
+        &words_body,
+        (NORMAL, Some(15)),
+        None,
+        Numbering::default(),
+        (device, quirks, crate::EarlierPass::default()),
+        &fonts,
+    );
+    assert_eq!(page_rect_items(&words_pass.list).len(), 2);
+}
+
+#[test]
+fn underlines_inline_objects_and_breaks_at_ununderlined_objects() {
+    let u = r#"<w:u w:val="single"/>"#;
+    let underlined_box = inline_box_run(&format!(r#"<w:sz w:val="20"/>{u}"#), 914_400, 228_600);
+    let plain_box = inline_box_run(r#"<w:sz w:val="20"/>"#, 914_400, 228_600);
+
+    // Standalone underlined inline drawing emits an underline rect across its width.
+    let standalone = page_rect_items(&lay_out(
+        &format!("<w:p>{underlined_box}</w:p>"),
+        NORMAL,
+        None,
+    ));
+    assert_eq!(standalone.len(), 1);
+    assert!(standalone[0].width >= Length::from_points(70).unwrap());
+
+    // Underlined inline drawing merges with adjacent underlined text into one span.
+    let merged_body = format!(
+        "<w:p>{}{}</w:p>",
+        underlined_box,
+        styled_run(&format!(r#"<w:sz w:val="40"/>{u}"#), "Hi"),
+    );
+    let merged = page_rect_items(&lay_out(&merged_body, NORMAL, None));
+    assert_eq!(merged.len(), 1);
+    assert!(merged[0].width > standalone[0].width);
+
+    // Un-underlined inline drawing breaks two underlined runs into two separate rects.
+    let broken_body = format!(
+        "<w:p>{}{}{}</w:p>",
+        styled_run(&format!(r#"<w:sz w:val="20"/>{u}"#), "a"),
+        plain_box,
+        styled_run(&format!(r#"<w:sz w:val="20"/>{u}"#), "b"),
+    );
+    assert_eq!(
+        page_rect_items(&lay_out(&broken_body, NORMAL, None)).len(),
+        2
+    );
+}
+
+#[test]
+fn unifies_run_highlights_and_shading_to_line_band_while_keeping_strike_per_run() {
+    let hl_y = r#"<w:highlight w:val="yellow"/>"#;
+    let shd_y = r#"<w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/>"#;
+
+    // A 10pt highlighted run beside an un-highlighted 20pt run fills the 20pt line band.
+    let small_only = format!(
+        "<w:p>{}</w:p>",
+        styled_run(&format!(r#"<w:sz w:val="20"/>{hl_y}"#), "a")
+    );
+    let with_tall = format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(&format!(r#"<w:sz w:val="20"/>{hl_y}"#), "a"),
+        styled_run(r#"<w:sz w:val="40"/>"#, "B"),
+    );
+    let h_small = page_rect_items(&lay_out(&small_only, NORMAL, None))[0].height;
+    let h_tall = page_rect_items(&lay_out(&with_tall, NORMAL, None))[0].height;
+    assert!(h_tall > h_small);
+
+    // Contiguous same-color highlighted runs merge into one rect painted before all glyphs.
+    let merged_hl = format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(&format!(r#"<w:sz w:val="20"/>{hl_y}"#), "a"),
+        styled_run(&format!(r#"<w:sz w:val="40"/>{hl_y}"#), "B"),
+    );
+    let hl_list = lay_out(&merged_hl, NORMAL, None);
+    let items = hl_list.pages()[0].items();
+    let rect_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| matches!(item, Item::Rect(_)).then_some(i))
+        .collect();
+    let first_glyph = items
+        .iter()
+        .position(|item| matches!(item, Item::Glyphs(_)))
+        .unwrap();
+    assert_eq!(rect_indices.len(), 1);
+    assert!(rect_indices[0] < first_glyph);
+
+    // Run shading (w:rPr/w:shd) also fills the line band across mixed sizes.
+    let shd_tall = format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(&format!(r#"<w:sz w:val="20"/>{shd_y}"#), "a"),
+        styled_run(r#"<w:sz w:val="40"/>"#, "B"),
+    );
+    assert_eq!(
+        page_rect_items(&lay_out(&shd_tall, NORMAL, None))[0].height,
+        h_tall
+    );
+
+    // Strikethrough stays strictly per-run (two distinct heights and y positions).
+    let strike = format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(r#"<w:sz w:val="20"/><w:strike/>"#, "aa"),
+        styled_run(r#"<w:sz w:val="40"/><w:strike/>"#, "BB"),
+    );
+    let strikes = page_rect_items(&lay_out(&strike, NORMAL, None));
+    assert_eq!(strikes.len(), 2);
+    assert!(strikes[0].height < strikes[1].height);
+    assert_ne!(strikes[0].y, strikes[1].y);
+}
+
+#[test]
+fn paints_explicit_underline_color_and_merges_by_underline_color() {
+    let red = f_office_paint::Rgb { r: 255, g: 0, b: 0 };
+    let blue = f_office_paint::Rgb { r: 0, g: 0, b: 255 };
+    let rects = |body: &str| page_rect_items(&lay_out(body, NORMAL, None));
+
+    // Explicit w:u w:color overrides text color; w:color="auto" follows text color.
+    let explicit = rects(&format!(
+        "<w:p>{}</w:p>",
+        styled_run(
+            r#"<w:color w:val="000000"/><w:u w:val="single" w:color="FF0000"/>"#,
+            "red"
+        )
+    ));
+    let auto = rects(&format!(
+        "<w:p>{}</w:p>",
+        styled_run(
+            r#"<w:color w:val="0000FF"/><w:u w:val="single" w:color="auto"/>"#,
+            "blue"
+        )
+    ));
+    assert_eq!(
+        (explicit.len(), explicit[0].color, auto.len(), auto[0].color),
+        (1, red, 1, blue)
+    );
+
+    // Different text colors with the same explicit underline color merge into one bar.
+    let merged = rects(&format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(
+            r#"<w:sz w:val="20"/><w:color w:val="000000"/><w:u w:val="single" w:color="FF0000"/>"#,
+            "aa"
+        ),
+        styled_run(
+            r#"<w:sz w:val="40"/><w:color w:val="008000"/><w:u w:val="single" w:color="FF0000"/>"#,
+            "BB"
+        ),
+    ));
+    assert_eq!((merged.len(), merged[0].color), (1, red));
+
+    // Same text color with different underline colors splits rects while sharing y and thickness.
+    let split = rects(&format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(
+            r#"<w:sz w:val="20"/><w:color w:val="000000"/><w:u w:val="single" w:color="FF0000"/>"#,
+            "aa"
+        ),
+        styled_run(
+            r#"<w:sz w:val="40"/><w:color w:val="000000"/><w:u w:val="single" w:color="0000FF"/>"#,
+            "BB"
+        ),
+    ));
+    assert_eq!(
+        (
+            split.len(),
+            split[0].color,
+            split[1].color,
+            split[0].y,
+            split[0].height
+        ),
+        (2, red, blue, split[1].y, split[1].height)
+    );
+}
+
+#[test]
+fn shifts_standalone_underlines_and_strikethroughs_with_vertical_rise() {
+    let base_u = r#"<w:sz w:val="24"/><w:u w:val="single"/>"#;
+    let base_s = r#"<w:sz w:val="24"/><w:strike/>"#;
+    let cases = [
+        (
+            base_u,
+            r#"<w:sz w:val="24"/><w:vertAlign w:val="superscript"/><w:u w:val="single"/>"#,
+            true,
+        ),
+        (
+            base_u,
+            r#"<w:sz w:val="24"/><w:vertAlign w:val="subscript"/><w:u w:val="single"/>"#,
+            false,
+        ),
+        (
+            base_u,
+            r#"<w:sz w:val="24"/><w:position w:val="10"/><w:u w:val="single"/>"#,
+            true,
+        ),
+        (
+            base_u,
+            r#"<w:sz w:val="24"/><w:position w:val="-10"/><w:u w:val="single"/>"#,
+            false,
+        ),
+        (
+            base_s,
+            r#"<w:sz w:val="24"/><w:position w:val="10"/><w:strike/>"#,
+            true,
+        ),
+        (
+            base_s,
+            r#"<w:sz w:val="24"/><w:position w:val="-10"/><w:strike/>"#,
+            false,
+        ),
+    ];
+    for (reference, shifted, higher) in cases {
+        let body = format!(
+            "<w:p>{}{}{}</w:p>",
+            styled_run(reference, "Ref"),
+            styled_run(r#"<w:sz w:val="24"/>"#, " "),
+            styled_run(shifted, "x")
+        );
+        let rects = page_rect_items(&lay_out(&body, NORMAL, None));
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[1].y < rects[0].y, higher);
+    }
+}
+
+#[test]
+fn groups_non_lowered_underlines_by_min_rise_and_splits_lowered_runs() {
+    let baseline = r#"<w:sz w:val="24"/><w:u w:val="single"/>"#;
+    let superscript =
+        r#"<w:sz w:val="24"/><w:vertAlign w:val="superscript"/><w:u w:val="single"/>"#;
+    let subscript = r#"<w:sz w:val="24"/><w:vertAlign w:val="subscript"/><w:u w:val="single"/>"#;
+    let lowered = r#"<w:sz w:val="24"/><w:position w:val="-10"/><w:u w:val="single"/>"#;
+    let rects = |body: &str| page_rect_items(&lay_out(body, NORMAL, None));
+
+    let baseline_y = rects(&format!("<w:p>{}</w:p>", styled_run(baseline, "ab")))[0].y;
+    let merged_base = rects(&format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(baseline, "Base "),
+        styled_run(superscript, "1")
+    ));
+    let merged_raised = rects(&format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(
+            r#"<w:sz w:val="40"/><w:vertAlign w:val="superscript"/><w:u w:val="single"/>"#,
+            "BIG"
+        ),
+        styled_run(
+            r#"<w:sz w:val="20"/><w:vertAlign w:val="superscript"/><w:u w:val="single"/>"#,
+            "small"
+        )
+    ));
+    assert_eq!(
+        (merged_base.len(), merged_base[0].y, merged_raised.len()),
+        (1, baseline_y, 1)
+    );
+
+    // Lowered runs split from unshifted and from superscript runs.
+    let split_sub = rects(&format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(baseline, "Base "),
+        styled_run(subscript, "sub")
+    ));
+    let split_pair = rects(&format!(
+        "<w:p>{}{}</w:p>",
+        styled_run(superscript, "sup"),
+        styled_run(subscript, "sub")
+    ));
+    let split_low = rects(&format!(
+        "<w:p>{}{}{}</w:p>",
+        styled_run(baseline, "Base "),
+        styled_run(lowered, "LOW"),
+        styled_run(baseline, " End")
+    ));
+    assert_eq!(
+        (split_sub.len(), split_pair.len(), split_low.len()),
+        (2, 2, 3)
+    );
+    assert!(split_pair[0].y < split_pair[1].y);
+    assert!(split_low[1].y > split_low[0].y && split_low[0].y == split_low[2].y);
+}
+
+fn fit_text_glyph_xs(body: &str) -> Vec<(char, i64, Option<i32>)> {
+    use f_office_paint::Item;
+    let list = lay_out(body, NORMAL, None);
+    let mut out = Vec::new();
+    for item in list.pages()[0].items() {
+        if let Item::Glyphs(run) = item {
+            let sx = run.turn.map(|t| t.xx);
+            for g in &run.glyphs {
+                let ch = run
+                    .glyph_text(g)
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or('\0');
+                out.push((ch, g.x.units(), sx));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn fit_text_expands_and_compresses_runs_and_single_chars() {
+    let pt = |v: i64| v * 25_400;
+
+    // 1. Expansion: "abc" (15 pt) fitted to 72 pt -> inner gaps expand equally to x0 + 72 pt.
+    let exp = fit_text_glyph_xs(
+        r#"<w:p><w:r><w:rPr><w:fitText w:val="1440" w:id="1"/></w:rPr><w:t>abc</w:t></w:r><w:r><w:t>|</w:t></w:r></w:p>"#,
+    );
+    assert_eq!((exp.len(), exp[3].1 - exp[0].1), (4, pt(72)));
+    assert_eq!(exp[1].1 - exp[0].1, exp[2].1 - exp[1].1);
+    assert!(exp[0].2.is_none());
+
+    // 2. Single-character expand and compress stay unscaled at left edge with advance == target.
+    let one_exp = fit_text_glyph_xs(
+        r#"<w:p><w:r><w:rPr><w:fitText w:val="720" w:id="2"/></w:rPr><w:t>x</w:t></w:r><w:r><w:t>|</w:t></w:r></w:p>"#,
+    );
+    let one_cmp = fit_text_glyph_xs(
+        r#"<w:p><w:r><w:rPr><w:fitText w:val="40" w:id="3"/></w:rPr><w:t>x</w:t></w:r><w:r><w:t>|</w:t></w:r></w:p>"#,
+    );
+    assert_eq!(
+        (
+            one_exp[1].1 - one_exp[0].1,
+            one_exp[0].2,
+            one_cmp[1].1 - one_cmp[0].1,
+            one_cmp[0].2
+        ),
+        (pt(36), None, pt(2), None)
+    );
+
+    // 3. Compression: "abcdefgh" (40 pt) fitted to 20 pt (50%) compresses total width to 20 pt.
+    let cmp = fit_text_glyph_xs(
+        r#"<w:p><w:r><w:rPr><w:fitText w:val="400" w:id="4"/></w:rPr><w:t>abcdefgh</w:t></w:r><w:r><w:t>|</w:t></w:r></w:p>"#,
+    );
+    assert_eq!((cmp.len(), cmp[8].1 - cmp[0].1), (9, pt(20)));
+}
+
+#[test]
+fn fit_text_groups_by_id_overrides_spacing_and_stays_atomic() {
+    use f_office_paint::Item;
+    let pt = |v: i64| v * 25_400;
+
+    // Shared w:id merges adjacent runs using first run's width; distinct w:id stays separate.
+    let shared = fit_text_glyph_xs(
+        r#"<w:p><w:r><w:rPr><w:fitText w:val="1440" w:id="9"/></w:rPr><w:t>ab</w:t></w:r><w:r><w:rPr><w:b/><w:fitText w:val="2880" w:id="9"/></w:rPr><w:t>cd</w:t></w:r><w:r><w:t>|</w:t></w:r></w:p>"#,
+    );
+    let distinct = fit_text_glyph_xs(
+        r#"<w:p><w:r><w:rPr><w:fitText w:val="720" w:id="10"/></w:rPr><w:t>ab</w:t></w:r><w:r><w:rPr><w:fitText w:val="720" w:id="11"/></w:rPr><w:t>cd</w:t></w:r><w:r><w:t>|</w:t></w:r></w:p>"#,
+    );
+    assert_eq!(
+        (
+            shared[4].1 - shared[0].1,
+            distinct[2].1 - distinct[0].1,
+            distinct[4].1 - distinct[2].1
+        ),
+        (pt(72), pt(36), pt(36))
+    );
+
+    // w:val="0" disables fitText; active fitText overrides w:spacing.
+    let zero = fit_text_glyph_xs(
+        r#"<w:p><w:r><w:rPr><w:fitText w:val="0" w:id="12"/></w:rPr><w:t>abc</w:t></w:r><w:r><w:t>|</w:t></w:r></w:p>"#,
+    );
+    let override_sp = fit_text_glyph_xs(
+        r#"<w:p><w:r><w:rPr><w:spacing w:val="100"/><w:fitText w:val="1440" w:id="13"/></w:rPr><w:t>abc</w:t></w:r><w:r><w:t>|</w:t></w:r></w:p>"#,
+    );
+    assert_eq!(
+        (zero[3].1 - zero[0].1, override_sp[3].1 - override_sp[0].1),
+        (pt(15), pt(72))
+    );
+
+    // Overflowing w:fitText with internal spaces stays atomic on one line without splitting.
+    let wide = lay_out(
+        r#"<w:p><w:r><w:rPr><w:fitText w:val="12000" w:id="14"/></w:rPr><w:t>a b c</w:t></w:r><w:r><w:t> |</w:t></w:r></w:p>"#,
+        NORMAL,
+        None,
+    );
+    let ys: Vec<i64> = wide.pages()[0]
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Glyphs(run) => Some(run.glyphs.iter().map(|g| g.y.units()).collect::<Vec<_>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(ys.len() >= 5 && ys[..5].iter().all(|&y| y == ys[0]));
+}
+
+#[test]
+fn fit_text_preserves_prefitted_scale_spacing_and_stops_at_tab() {
+    let pt = |v: i64| v * 25_400;
+
+    // Pre-fitted Word-saved span: 4 chars * 5 pt = 20 pt; w:w="80" (4 pt/char) + w:spacing="60"
+    // (3 pt) on first 3 chars = 4*4 + 3*3 = 25 pt == w:fitText w:val="500" (25 pt) -> preserved.
+    let prefitted = fit_text_glyph_xs(
+        r#"<w:p><w:r><w:rPr><w:w w:val="80"/><w:spacing w:val="60"/><w:fitText w:val="500" w:id="20"/></w:rPr><w:t>abc</w:t></w:r><w:r><w:rPr><w:w w:val="80"/><w:fitText w:val="500" w:id="20"/></w:rPr><w:t>d</w:t></w:r><w:r><w:t>|</w:t></w:r></w:p>"#,
+    );
+    assert_eq!(prefitted[1].1 - prefitted[0].1, pt(7));
+    assert_eq!(prefitted[4].1 - prefitted[0].1, pt(25));
+
+    // A <w:tab/> inside a w:fitText run terminates the fitted span and leaves text after the tab
+    // unfitted at its natural glyph width.
+    let tabbed = fit_text_glyph_xs(
+        r#"<w:p><w:r><w:rPr><w:fitText w:val="1440" w:id="21"/></w:rPr><w:t>ab</w:t><w:tab/><w:t>cd</w:t></w:r><w:r><w:t>|</w:t></w:r></w:p>"#,
+    );
+    assert_eq!(tabbed[1].1 - tabbed[0].1, pt(67));
+    assert_eq!(tabbed[3].1 - tabbed[2].1, pt(5));
 }

@@ -89,7 +89,9 @@ Examples:
   foffice read report.docx
   foffice read report.docx --at t2 --format json
   foffice read report.docx --part word/document.xml --at 'w:document/w:body/w:p[3]'
-  foffice edit report.docx edits.json --out report-2.docx
+  foffice read report.docx --revisions --comments --format json
+  foffice edit report.docx edits.json --track-changes --author \"Ann\" --out report-2.docx
+  foffice redline v1.docx v2.docx --author \"Ann\" --out redline.docx
   foffice check report-2.docx
   foffice diff report.docx report-2.docx --pages 2-3
   foffice report report.docx --pages 2 --note \"Table wraps early\" --wait
@@ -119,7 +121,7 @@ unless --overwrite.
 
 Examples:
   foffice convert report.docx --to pdf --outdir out
-  foffice convert report.docx --to pdf --out out/report.pdf
+  foffice convert report.docx --to pdf --out out/report.pdf --markup all-markup
   foffice convert report.docx --to png --pages 3
   foffice convert report.docx --to png --pages 2-4 --dpi 150 --outdir pages --overwrite";
 
@@ -145,7 +147,8 @@ Examples:
   foffice read report.docx --at t2/r4 --format agent
   foffice read report.docx --format json --fonts fonts --no-system-fonts
   foffice read report.docx --part word/styles.xml --at \"w:styles/w:style[@w:styleId='Heading1']\"
-  foffice read report.docx --part word/document.xml --at w:document//w:drawing --format agent";
+  foffice read report.docx --part word/document.xml --at w:document//w:drawing --format agent
+  foffice read report.docx --revisions --comments --format json";
 
 /// The text after the help of `foffice edit`.
 const EDIT_AFTER_HELP: &str = "\
@@ -188,9 +191,10 @@ A range of text across a tab, a break, a field code or an equation, or across th
 hyperlink, a content control or a field, is an error, and new text takes the formatting of the
 run that it joins. An expect equals the node by namespace: names by their URI, attributes in
 any order, text exactly. An operation that changes a node conflicts with every other operation
-on it or inside it; several adds at one place keep the order of the list. A file with tracked
-changes takes no range of text, comment or picture. A remove of a part also removes its
-content type and the relationships to it.
+on it or inside it; several adds at one place keep the order of the list. Pass --track-changes
+with --author to record content edits as tracked revisions (w:ins/w:del), and use op \"accept\" or
+\"reject\" with at \"revision:<id>\" or \"revisions\", or \"comment:<id>\" to reply, resolve or delete
+comments. A remove of a part also removes its content type and the relationships to it.
 
 After the edits, foffice lays out the new file and prints the pages whose display list changed,
 the pages added and removed, and each new warning. When the new file has more errors of the
@@ -204,6 +208,16 @@ Examples:
   foffice edit report.docx edits.json --dry-run
   foffice edit report.docx edits.json --out report-2.docx
   foffice edit report.docx - --out report.docx --overwrite < edits.json";
+
+/// The text after the help of `foffice redline`.
+const REDLINE_AFTER_HELP: &str = "\
+Computes a deterministic tracked-change redline DOCX from ORIGINAL to REVISED, preserving all
+untouched parts of ORIGINAL (styles, headers, footers, numbering, images, themes) byte-for-byte.
+Emits word-level w:ins/w:del revisions attributed to --author.
+
+Examples:
+  foffice redline v1.docx v2.docx --author \"Alice\" --out redline.docx
+  foffice redline v1.docx v2.docx --author \"Alice\" --enable-track-revisions --out redline.docx --overwrite";
 
 /// The text after the help of `foffice check`.
 const CHECK_AFTER_HELP: &str = "\
@@ -353,6 +367,44 @@ Examples:
   foffice mcp --allow ~/documents --fonts ~/fonts
   claude mcp add foffice -- foffice mcp --allow .";
 
+/// The text after the help of `foffice serve`.
+#[cfg(feature = "serve")]
+const SERVE_AFTER_HELP: &str = "\
+Starts the local live F-Office workspace and Streamable HTTP MCP server on 127.0.0.1 (port 4190,
+falling back to an ephemeral port). Renders DOCX pages natively with local OS fonts, streams live
+updates to browsers via SSE (RFC 6902 JSON Patch), and exposes /mcp protected by the session's
+0600 bearer token. Binding to a non-loopback address requires at least one --allow directory.
+
+Examples:
+  foffice serve
+  foffice serve contract.docx ./docs
+  foffice serve --port 4190 --no-open
+  foffice serve --session work --idle-exit 30m";
+
+/// The text after the help of `foffice open`.
+#[cfg(feature = "serve")]
+const OPEN_AFTER_HELP: &str = "\
+Opens one or more DOCX files or folders in the live F-Office workspace. Reuses an already running
+foffice serve for the same --session (default \"default\"), or spawns one in the background with
+--idle-exit 30m, then launches the workspace in your default browser.
+
+Examples:
+  foffice open report.docx
+  foffice open report.docx appendix.docx ./contracts
+  foffice open report.docx --no-browser --format json";
+
+/// The text after the help of `foffice link`.
+#[cfg(feature = "serve")]
+const LINK_AFTER_HELP: &str = "\
+Mints and prints a single-use browser pairing URL (#bootstrap=...) for an already-running
+foffice serve session. Once opened, the browser receives a durable HttpOnly session cookie that
+survives server restarts and reboots (until expired or revoked via --reset-sessions).
+
+Examples:
+  foffice link
+  foffice link --session work
+  foffice link --format json";
+
 /// `foffice`: Word's pages and text of a DOCX file, for agents and people.
 #[derive(Debug, Parser)]
 #[command(
@@ -421,7 +473,7 @@ impl Cli {
     pub(crate) fn format(&self, environment: &Environment) -> Format {
         // The MCP server writes its start output for a person, whatever runs it.
         #[cfg(feature = "mcp")]
-        if matches!(self.command, Command::Mcp) {
+        if matches!(self.command, Command::Mcp(_)) {
             return Format::Human;
         }
         self.format.unwrap_or(if environment.agent {
@@ -449,6 +501,9 @@ pub(crate) enum Command {
     /// Makes the edits of an edit list, all or none, and prints the pages that changed.
     #[command(after_help = EDIT_AFTER_HELP)]
     Edit(EditArgs),
+    /// Computes a tracked-change redline DOCX comparing two DOCX files.
+    #[command(after_help = REDLINE_AFTER_HELP)]
+    Redline(RedlineArgs),
     /// Prints the faults of the package of a DOCX file, of the XML of its parts against the
     /// schemas and of the references between and inside its parts, each with its part, the path
     /// of its element and its fix.
@@ -473,10 +528,92 @@ pub(crate) enum Command {
     #[command(after_help = UPDATE_AFTER_HELP)]
     Update(UpdateArgs),
     /// Serves the commands as tools of the Model Context Protocol (MCP) on stdin and stdout,
-    /// until stdin ends.
+    /// until stdin ends. When a compatible `foffice serve` is running for the session, bridges
+    /// transparently to its live `/mcp` endpoint unless `--standalone` is passed.
     #[cfg(feature = "mcp")]
     #[command(after_help = MCP_AFTER_HELP)]
-    Mcp,
+    Mcp(McpArgs),
+    /// Runs the local live F-Office workspace server with native rendering, SSE live sync, and
+    /// Streamable HTTP MCP.
+    #[cfg(feature = "serve")]
+    #[command(after_help = SERVE_AFTER_HELP)]
+    Serve(ServeArgs),
+    /// Opens DOCX files or folders in the live F-Office workspace, reusing or starting a session
+    /// server automatically.
+    #[cfg(feature = "serve")]
+    #[command(after_help = OPEN_AFTER_HELP)]
+    Open(OpenArgs),
+    /// Prints a single-use browser pairing link for an already-running `foffice serve` session.
+    #[cfg(feature = "serve")]
+    #[command(after_help = LINK_AFTER_HELP)]
+    Link(LinkArgs),
+}
+
+/// The arguments of `foffice mcp`.
+#[cfg(feature = "mcp")]
+#[derive(Debug, Default, Args)]
+pub(crate) struct McpArgs {
+    /// Named session to bridge to when a live `foffice serve` is running (default `"default"`).
+    #[arg(long, value_name = "NAME")]
+    pub(crate) session: Option<String>,
+    /// Always run standalone on stdin/stdout instead of bridging to a running `foffice serve`.
+    #[arg(long)]
+    pub(crate) standalone: bool,
+}
+
+/// The arguments of `foffice serve`.
+#[cfg(feature = "serve")]
+#[derive(Debug, Args)]
+pub(crate) struct ServeArgs {
+    /// Optional DOCX files to open as tabs or directories to mount in the workspace rail.
+    pub(crate) targets: Vec<PathBuf>,
+    /// IP address to bind (default `127.0.0.1`). Non-loopback binds require `--allow`.
+    #[arg(long, value_name = "IP", default_value = "127.0.0.1")]
+    pub(crate) bind: String,
+    /// TCP port to listen on (defaults to 4190, falling back to an ephemeral port).
+    #[arg(long, value_name = "PORT")]
+    pub(crate) port: Option<u16>,
+    /// Named session for server discovery (overrides `FOFFICE_SESSION`; default `"default"`).
+    #[arg(long, value_name = "NAME")]
+    pub(crate) session: Option<String>,
+    /// Do not open the workspace URL in the default browser on startup.
+    #[arg(long)]
+    pub(crate) no_open: bool,
+    /// Automatically exit after this idle duration with zero active browsers (e.g. `30m`, `0` disables).
+    #[arg(long, value_name = "DURATION", default_value = "0")]
+    pub(crate) idle_exit: String,
+    /// Revoke all previously authorized browser sessions for this named session on startup.
+    #[arg(long)]
+    pub(crate) reset_sessions: bool,
+    /// Keep browser sessions in memory only (do not persist across restarts or reboots).
+    #[arg(long)]
+    pub(crate) ephemeral: bool,
+}
+
+/// The arguments of `foffice link`.
+#[cfg(feature = "serve")]
+#[derive(Debug, Default, Args)]
+pub(crate) struct LinkArgs {
+    /// Named session to mint a browser pairing link for (overrides `FOFFICE_SESSION`; default `"default"`).
+    #[arg(long, value_name = "NAME")]
+    pub(crate) session: Option<String>,
+}
+
+/// The arguments of `foffice open`.
+#[cfg(feature = "serve")]
+#[derive(Debug, Args)]
+pub(crate) struct OpenArgs {
+    /// DOCX files to open as tabs or directories to mount in the workspace rail.
+    pub(crate) targets: Vec<PathBuf>,
+    /// Named session to reuse or spawn (overrides `FOFFICE_SESSION`; default `"default"`).
+    #[arg(long, value_name = "NAME")]
+    pub(crate) session: Option<String>,
+    /// Preferred TCP port when starting a new server.
+    #[arg(long, value_name = "PORT")]
+    pub(crate) port: Option<u16>,
+    /// Do not launch the default browser (useful for scripts or headless verification).
+    #[arg(long)]
+    pub(crate) no_browser: bool,
 }
 
 /// The arguments of `foffice new`.
@@ -657,6 +794,10 @@ pub(crate) struct DiffArgs {
 
 /// The arguments of `foffice edit`.
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each boolean corresponds to an independent CLI flag"
+)]
 pub(crate) struct EditArgs {
     /// The DOCX file.
     pub(crate) file: PathBuf,
@@ -671,9 +812,79 @@ pub(crate) struct EditArgs {
     /// Overwrite --out when it exists.
     #[arg(long)]
     pub(crate) overwrite: bool,
-    /// The author of each comment of the list that names none.
+    /// The author of tracked changes and of each comment of the list that names none.
     #[arg(long, value_name = "NAME")]
     pub(crate) author: Option<String>,
+    /// Record content edits as tracked revisions (w:ins / w:del). Requires --author (or
+    /// `track_changes.author` in the edit list).
+    #[arg(long)]
+    pub(crate) track_changes: bool,
+    /// ISO 8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) for tracked revisions.
+    #[arg(long, value_name = "ISO")]
+    pub(crate) date: Option<String>,
+    /// Ensure `<w:trackRevisions/>` is enabled in `word/settings.xml`.
+    #[arg(long)]
+    pub(crate) enable_track_revisions: bool,
+    /// Recalculate cached `=` formula and `SEQ` field results after applying edits.
+    #[arg(long)]
+    pub(crate) refresh_fields: bool,
+}
+
+/// The arguments of `foffice redline`.
+#[derive(Debug, Args)]
+pub(crate) struct RedlineArgs {
+    /// Original baseline DOCX file.
+    pub(crate) original: PathBuf,
+    /// Revised target DOCX file.
+    pub(crate) revised: PathBuf,
+    /// Output redlined DOCX file, in a folder that is made when it does not exist.
+    #[arg(long, value_name = "OUT")]
+    pub(crate) out: PathBuf,
+    /// Author attributed to the generated tracked changes.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) author: String,
+    /// Optional ISO 8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) for generated tracked changes.
+    #[arg(long, value_name = "ISO")]
+    pub(crate) date: Option<String>,
+    /// Ensure `<w:trackRevisions/>` is enabled in `word/settings.xml`.
+    #[arg(long)]
+    pub(crate) enable_track_revisions: bool,
+    /// Overwrite --out when it exists.
+    #[arg(long)]
+    pub(crate) overwrite: bool,
+}
+
+/// Markup display mode for `foffice convert`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+#[cfg_attr(
+    feature = "mcp",
+    derive(serde::Deserialize, schemars::JsonSchema),
+    serde(rename_all = "kebab-case")
+)]
+pub(crate) enum MarkupArg {
+    /// Accepted final text without revision ink, change bars, or comment balloons.
+    #[default]
+    #[value(alias = "none")]
+    NoMarkup,
+    /// Accepted final text with vertical margin change bars on edited lines.
+    #[value(alias = "simple")]
+    SimpleMarkup,
+    /// Inline tracked insertions and deletions with author colors, change bars, and balloons.
+    #[value(alias = "all")]
+    AllMarkup,
+    /// Original document text before tracked changes.
+    Original,
+}
+
+impl From<MarkupArg> for f_office::MarkupMode {
+    fn from(mode: MarkupArg) -> Self {
+        match mode {
+            MarkupArg::NoMarkup => Self::NoMarkup,
+            MarkupArg::SimpleMarkup => Self::SimpleMarkup,
+            MarkupArg::AllMarkup => Self::AllMarkup,
+            MarkupArg::Original => Self::Original,
+        }
+    }
 }
 
 /// The arguments of `foffice convert`.
@@ -698,6 +909,10 @@ pub(crate) struct ConvertArgs {
     /// Valid only with --to png.
     #[arg(long, value_name = "DPI")]
     pub(crate) dpi: Option<NonZeroU32>,
+    /// Markup display mode: no-markup (none), simple-markup (simple), all-markup (all), or
+    /// original.
+    #[arg(long = "markup-mode", visible_alias = "markup", value_enum, default_value_t = MarkupArg::NoMarkup)]
+    pub(crate) markup_mode: MarkupArg,
     /// Overwrite output files that exist.
     #[arg(long)]
     pub(crate) overwrite: bool,
@@ -731,6 +946,14 @@ pub(crate) struct ReadArgs {
     /// or 2-4. Not with --part.
     #[arg(long, value_name = "PAGES")]
     pub(crate) pages: Option<PageRange>,
+    /// Print tracked revisions of the document (with IDs, kinds, authors, dates, addresses, text,
+    /// and page boxes). Not with --part.
+    #[arg(long)]
+    pub(crate) revisions: bool,
+    /// Print threaded comments of the document (with IDs, parent links, authors, resolved state,
+    /// anchor text, and page boxes). Not with --part.
+    #[arg(long)]
+    pub(crate) comments: bool,
 }
 
 /// What `foffice read --at` names: a block of the body, or, with `--part`, the nodes of a part

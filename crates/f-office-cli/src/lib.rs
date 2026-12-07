@@ -8,12 +8,15 @@
 //! pages with `f-office-raster` and loads fonts with `f-office-fonts`. Data goes to the output
 //! that [`run`] takes as `stdout`; hints, warnings and errors go to `stderr`.
 
-// Without the MCP server, the parts that only it uses, such as its spelling of a fix, stay unused.
-#![cfg_attr(not(feature = "mcp"), allow(dead_code))]
+// Without the live server, the parts that only it or the MCP server uses, such as the MCP server's
+// spelling of a fix, the access of a document tool or the state folder, stay unused. The build
+// with every feature still finds the code that no build uses.
+#![cfg_attr(not(feature = "serve"), allow(dead_code))]
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser as _;
 
@@ -23,6 +26,7 @@ mod config;
 mod configuration;
 mod context;
 mod convert;
+mod detach;
 mod diff;
 mod document;
 mod edit;
@@ -38,8 +42,12 @@ mod next;
 mod output;
 #[cfg(feature = "mcp")]
 mod pages;
+mod paths;
 mod read;
+mod redline;
 mod report;
+#[cfg(feature = "serve")]
+mod serve;
 mod skill;
 mod update;
 
@@ -157,6 +165,7 @@ pub fn run(
         args::Command::Convert(convert) => done(convert::run(convert, &context, &mut out)),
         args::Command::Read(read) => done(read::run(read, &context, &mut out)),
         args::Command::Edit(edit) => done(edit::run(edit, &context, &mut out)),
+        args::Command::Redline(redline) => done(redline::run(redline, &context, &mut out)),
         args::Command::Check(check) => check::run(check, &context, &mut out)
             .map(|errors| if errors { FILE_HAS_ERRORS } else { 0 }),
         args::Command::Diff(diff) => diff::run(diff, &context, &mut out)
@@ -166,7 +175,13 @@ pub fn run(
         args::Command::Report(report) => done(report::run(report, &context, &mut out)),
         args::Command::Update(update) => done(update::run(update, &context, &mut out)),
         #[cfg(feature = "mcp")]
-        args::Command::Mcp => mcp::serve(&cli, context, &mut out),
+        args::Command::Mcp(mcp_args) => mcp::serve(&cli, mcp_args, context, &mut out),
+        #[cfg(feature = "serve")]
+        args::Command::Serve(serve_args) => done(serve::run_serve(serve_args, context, &mut out)),
+        #[cfg(feature = "serve")]
+        args::Command::Open(open_args) => done(serve::run_open(open_args, &context, &mut out)),
+        #[cfg(feature = "serve")]
+        args::Command::Link(link_args) => done(serve::run_link(link_args, &mut out)),
     };
     match result {
         Ok(code) => code,
@@ -185,6 +200,13 @@ pub(crate) struct Done<R> {
     pub(crate) reply: R,
     /// The next step, if the reply suggests one.
     pub(crate) next: Option<next::Next>,
+}
+
+/// Current UTC Unix timestamp in whole seconds, clamped to `0` before the Unix epoch.
+pub(crate) fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

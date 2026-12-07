@@ -28,7 +28,7 @@ use super::{Layout, Resolved, Rest, StoryKind, floating};
 use crate::params::BORDER_REACH;
 use crate::params::WIDOW_LINES;
 
-mod box_corners;
+pub(in crate::layout) mod box_corners;
 mod part_frames;
 mod run_on;
 
@@ -805,6 +805,37 @@ pub(super) struct ParagraphChunkState {
 }
 
 impl Layout<'_> {
+    /// Applies vertical HTML `w:div` margins (`w:marTop` on div entry, `w:marBottom` on div exit)
+    /// across a contiguous paragraph slice, collapsing them with each paragraph's own spacing.
+    pub(super) fn apply_div_vertical_margins(&self, resolved: &mut [Resolved]) {
+        if !resolved.iter().any(|r| r.props.div.is_some()) {
+            return;
+        }
+        let divs: Vec<Option<i64>> = resolved
+            .iter()
+            .map(|r| r.props.div.as_ref().map(|d| d.value))
+            .collect();
+        for (index, item) in resolved.iter_mut().enumerate() {
+            let Some(cur) = divs.get(index).copied().flatten() else {
+                continue;
+            };
+            let prev = index
+                .checked_sub(1)
+                .and_then(|i| divs.get(i).copied().flatten());
+            let next = divs.get(index + 1).copied().flatten();
+            let top = self.context.html_divs.entered_top(prev, cur);
+            if top > Length::ZERO && top >= item.props.space_before() {
+                item.props.before = Some(top);
+                item.props.before_auto = Some(false);
+            }
+            let bottom = self.context.html_divs.exited_bottom(cur, next);
+            if bottom > Length::ZERO && bottom >= item.props.space_after() {
+                item.props.after = Some(bottom);
+                item.props.after_auto = Some(false);
+            }
+        }
+    }
+
     /// Prepares a contiguous paragraph chunk for incremental stepping via [`Self::flow_step`].
     pub(super) fn begin_paragraph_chunk(
         &mut self,
@@ -817,6 +848,7 @@ impl Layout<'_> {
             .keeps_page_marks()
             .then(|| (self.numbering.clone(), self.table_chain));
         let mut resolved: Vec<Resolved> = paragraphs.iter().map(|p| self.resolve(p)).collect();
+        self.apply_div_vertical_margins(&mut resolved);
         self.join_hidden_mark_borders(paragraphs, &mut resolved);
         let joined = self.join_run_ons(paragraphs, &mut resolved);
         let after_kept_row = std::mem::take(&mut self.table_chain) == super::TableChain::GoesOn;
@@ -941,7 +973,7 @@ impl Layout<'_> {
             return;
         };
         self.page_start(paragraph, resolved_paragraph, with_frame);
-        self.note_moved_paragraph_start(false);
+        self.note_moved_paragraph_start(false, None);
         let chained = index
             .checked_sub(1)
             .and_then(|before| state.resolved.get(before))
@@ -960,7 +992,7 @@ impl Layout<'_> {
                 .section_previous
                 .as_ref()
                 .is_some_and(|p| p.next_space == NewPageSpace::Stays);
-            self.note_moved_paragraph_start(!stays);
+            self.note_moved_paragraph_start(!stays, None);
             if !stays {
                 self.advance_space(-resolved_paragraph.props.space_before());
             }
@@ -1202,6 +1234,16 @@ impl Layout<'_> {
         if self.floating_overflows_page(paragraph, r, Some(&lines), y - space_before) {
             return None;
         }
+        // A paragraph that starts with a leading page break followed by text stays on the current
+        // page and ends the keep chain at that break, matching `leave_before_line_wrap` and
+        // `line_page` so `keepNext` neither pulls a preceding kept paragraph onto the next page
+        // nor overflows before executing its own break.
+        if lines
+            .first()
+            .is_some_and(|line| line.starts_with_page_break(0, lines.len() == 1))
+        {
+            return Some((y, true));
+        }
         let may_split = !whole && splits_kept(r, lines.len());
         let frame = self.frame(r);
         let dropped = next.is_some_and(|next| drops_after(&Previous::of(&r.props), &next.props));
@@ -1223,23 +1265,8 @@ impl Layout<'_> {
         let needed = page_break.map_or(needed, |at| at + 1);
         let first_line = Line::first_index(&lines, frame.breaking.leading_breaks);
         let (bands_len, squares_len) = (self.bands.len(), self.squares.len());
-        let has_own_bands = if self.column.cell.is_none()
-            && self.story.is_none()
-            && !self.skips_continuous_end_wrap(paragraph.id, &lines, 0)
-        {
-            let later = self.context.earlier.later_anchors.of(paragraph.id);
-            let (own_bands, own_squares) = self.forecast_paragraph_wraps(
-                paragraph,
-                (y - space_before, &lines, &r.props, mark),
-                &later,
-            );
-            let has_bands = !own_bands.is_empty();
-            self.bands.extend(own_bands);
-            self.squares.extend(own_squares);
-            has_bands
-        } else {
-            false
-        };
+        let has_own_bands =
+            self.push_link_wraps(paragraph, &lines, (y - space_before, &r.props, mark));
         let check_bands = self.uses_modern_floating_layout() || has_own_bands;
         let mut outcome = None;
         let mut fit_all = true;
@@ -1271,6 +1298,27 @@ impl Layout<'_> {
         // fit, and its first lines end the chain.
         let splits = may_split && self.settings.mode_rules.splits_kept_paragraphs();
         Some((y, page_break.is_some() || splits))
+    }
+
+    fn push_link_wraps(
+        &mut self,
+        paragraph: &Paragraph,
+        lines: &[Line],
+        (top, props, mark): (Length, &ParaProps, Option<FaceIndex>),
+    ) -> bool {
+        if self.column.cell.is_some()
+            || self.story.is_some()
+            || self.skips_continuous_end_wrap(paragraph.id, lines, 0)
+        {
+            return false;
+        }
+        let later = self.context.earlier.later_anchors.of(paragraph.id);
+        let (own_bands, own_squares) =
+            self.forecast_paragraph_wraps(paragraph, (top, lines, props, mark), &later);
+        let has_bands = !own_bands.is_empty();
+        self.bands.extend(own_bands);
+        self.squares.extend(own_squares);
+        has_bands
     }
 
     /// The frame of the paragraph at `index` and the end of the run of paragraphs that share
@@ -1526,20 +1574,27 @@ impl Layout<'_> {
     }
 
     /// Places the space before of a paragraph that starts here, sets its own space before and
-    /// what that space does at the top of a new page, and gives the place where it starts.
-    fn paragraph_top(&mut self, props: &ParaProps) -> Length {
+    /// what that space does at the top of a new page, and gives the place where it starts plus
+    /// the previous paragraph state to preserve on a moved-paragraph mark when a display equation
+    /// keeps its own space before on natural page overflow.
+    fn paragraph_top(&mut self, props: &ParaProps) -> (Length, Option<Previous>) {
         let start = self.y;
         // After a continuous section end, the space after of the paragraph before it is
         // placed already, and the rest of this paragraph's space before stays above it at the
         // top of the next page too.
-        let new_page_space = self
+        let section_space = self
             .section_previous
             .as_ref()
             .map_or(NewPageSpace::Goes, |p| p.next_space);
-        let after = match new_page_space {
+        let after = match section_space {
             NewPageSpace::Goes => gap_parts(self.previous.as_ref(), props).after,
             NewPageSpace::Stays => Length::ZERO,
         };
+        let keep_display_space = props.internal.display_equation()
+            && self.column.cell.is_none()
+            && !self.after_break
+            && section_space == NewPageSpace::Goes;
+        let overflow_previous = keep_display_space.then(|| self.previous.clone()).flatten();
         let alone_break = self.alone_break.take().filter(|_| self.after_break);
         self.space_before(props);
         self.previous = None;
@@ -1552,8 +1607,12 @@ impl Layout<'_> {
         if let Some(alone) = alone_break.filter(|_| self.column.cell.is_none()) {
             self.first_space_before = gap_parts(Some(&alone), props).own();
         }
-        self.new_page_space = new_page_space;
-        start
+        self.new_page_space = if keep_display_space {
+            NewPageSpace::Stays
+        } else {
+            section_space
+        };
+        (start, overflow_previous)
     }
 
     /// Sets the own space before of the paragraph being laid out, `before`, and the space that
@@ -1689,7 +1748,7 @@ impl Layout<'_> {
         let dropped_end = self.start_trailing_break_end(&props, &lines);
         let mut frame = self.frame_with(resolved, dropped_lead);
         let mut column_width = self.column.width;
-        let start = self.paragraph_top(&props);
+        let (start, mut overflow_previous) = self.paragraph_top(&props);
         let anchors = anchors_drawings(paragraph, later);
         let mut pages = AnchorPages::default();
         let (top, bottom, between) = self.border_lines(
@@ -1721,7 +1780,7 @@ impl Layout<'_> {
             (fills, start, paragraph, anchors, later),
         );
         let mut widows = self.widow_start(&lines, &frame, &props, mark_face);
-        self.text_part = ((self.output.pages.len(), self.column_index), 0);
+        self.text_part = ((self.output.pages.len(), self.column_index), (0, 0));
         let mut lines = lines;
         // The start and width of the lines that a drawing beside them narrows.
         let mut narrow: Narrowed = vec![None; lines.len()];
@@ -1765,17 +1824,16 @@ impl Layout<'_> {
             beside_drop_cap = self.lines_under_drop_cap(line, piece.is_some(), beside_drop_cap);
             let (top, page, held) = self.draw_paragraph_line(
                 (paragraph, resolved, line_props),
-                (line, &frame, piece, now.normal),
+                (&lines, &frame, piece, now.normal),
                 (
                     index,
-                    lines.len(),
                     first,
                     bidi,
                     mark_face,
                     anchors,
                     first_on_empty_page && anchors && index == 0,
                 ),
-                (&mut pages, &mut widows),
+                (&mut pages, &mut widows, &mut overflow_previous),
             );
             self.open_box_after_break(
                 (&mut after_break, index),
@@ -1923,14 +1981,13 @@ impl Layout<'_> {
     fn draw_paragraph_line(
         &mut self,
         (paragraph, resolved, line_props): (&Paragraph, &Resolved, &ParaProps),
-        (line, frame, piece, normal): (
-            &Line,
+        (lines, frame, piece, normal): (
+            &[Line],
             &Frame,
             Option<floating::NarrowedPiece>,
             (Length, Length),
         ),
-        (index, count, first, bidi, mark_face, anchors, stays_on_page): (
-            usize,
+        (index, first, bidi, mark_face, anchors, stays_on_page): (
             usize,
             bool,
             bool,
@@ -1938,18 +1995,36 @@ impl Layout<'_> {
             bool,
             bool,
         ),
-        (pages, widows): (&mut AnchorPages, &mut WidowBreak),
+        (pages, widows, overflow_previous): (
+            &mut AnchorPages,
+            &mut WidowBreak,
+            &mut Option<Previous>,
+        ),
     ) -> (Length, usize, bool) {
+        let Some(line) = lines.get(index) else {
+            return (self.y, self.output.pages.len(), false);
+        };
+        let before_rule = lines
+            .get(index + 1)
+            .is_some_and(|next| self.holds_horizontal_rule(next));
         let place = line_place(
             frame,
             (piece, normal),
-            ((index, count, paragraph.id), first),
-            (bidi, stays_on_page),
+            ((index, lines.len(), paragraph.id), first),
+            (
+                bidi,
+                stays_on_page,
+                before_rule,
+                center_group_width(lines, index, line_props),
+            ),
         );
         let held = place.last && self.holds_page_break(line);
         if index == 0 {
             if !anchors {
-                self.note_moved_paragraph_start(self.new_page_space == NewPageSpace::Goes);
+                self.note_moved_paragraph_start(
+                    self.new_page_space == NewPageSpace::Goes,
+                    overflow_previous.take(),
+                );
             }
             self.clear_active_paragraph_mark();
         }
@@ -2235,7 +2310,6 @@ impl Layout<'_> {
     /// that its runs that draw text show, `runs`: once for each feature and part.
     fn warn_of_paragraph_features(&mut self, lines: &[Line], props: &ParaProps, runs: RunFeatures) {
         self.warn_of_text_alignment(lines, props);
-        self.warn_of_hanging_punctuation(lines, props);
         self.warn_of_text_direction(props);
         self.warn_of_paragraph_settings(props);
         for (feature, part) in runs {
@@ -2259,10 +2333,10 @@ impl Layout<'_> {
             .story
             .as_ref()
             .is_some_and(|story| matches!(story.kind, super::StoryKind::TextBox { .. }));
-        let shapes = props
+        let bordered_div = props
             .div
             .as_ref()
-            .filter(|div| self.context.html_divs.shapes(div.value));
+            .filter(|div| self.context.html_divs.has_border(div.value));
         let features = [
             (
                 flags.mirror_indents && indent(props.indent_left) != indent(props.indent_right),
@@ -2292,9 +2366,9 @@ impl Layout<'_> {
                 props.tight_wrap.as_ref().map(|set| set.part.as_str()),
             ),
             (
-                shapes.is_some(),
+                bordered_div.is_some(),
                 crate::Feature::HtmlDiv,
-                shapes.map(|set| set.part.as_str()),
+                bordered_div.map(|set| set.part.as_str()),
             ),
         ];
         for (_, feature, part) in features.into_iter().filter(|(acts, ..)| *acts) {
@@ -2324,19 +2398,6 @@ impl Layout<'_> {
             .any(|line| self.holds_two_heights(line) && self.centered_line(line, props).is_none())
         {
             self.warn_of_feature(crate::Feature::TextAlignment, set.part.as_str());
-        }
-    }
-
-    /// Warns once for the paragraph when a line ends before a word that Word keeps on it by
-    /// letting the word's last mark stand past the end of the line, as `w:overflowPunct` asks
-    /// by default: F-Office hangs no mark and moves the word.
-    /// The warning names the part that
-    /// sets `w:overflowPunct`, or the main document's where no layer sets it.
-    fn warn_of_hanging_punctuation(&mut self, lines: &[Line], props: &ParaProps) {
-        if lines.iter().any(|line| line.would_hang) {
-            let part =
-                self.setting_part(props.overflow_punct.as_ref().map(|set| set.part.as_str()));
-            self.warn_of_feature(crate::Feature::HangingPunctuation, part);
         }
     }
 
@@ -3410,20 +3471,7 @@ impl Layout<'_> {
     /// dots, a line or a gap at least one dot. The lines of a border whose lines touch have no
     /// gaps between them ([`Border::touches`]).
     fn drawn_parts(&self, border: Border) -> Vec<Length> {
-        let touches = border.touches();
-        border
-            .parts
-            .sizes()
-            .iter()
-            .enumerate()
-            .map(|(index, size)| {
-                if touches && index % 2 == 1 {
-                    Length::ZERO
-                } else {
-                    self.border_thickness(*size)
-                }
-            })
-            .collect()
+        box_corners::drawn_parts_of(&self.device, border)
     }
 
     /// The thickness of a paragraph border's line as drawn: rounded down to whole device dots,
@@ -4060,7 +4108,7 @@ fn line_place(
     frame: &Frame,
     (narrowed, normal): (Option<floating::NarrowedPiece>, (Length, Length)),
     ((index, count, paragraph), first): ((usize, usize, crate::body::ParagraphId), bool),
-    (bidi, stays_on_page): (bool, bool),
+    (bidi, stays_on_page, before_rule, center_group_width): (bool, bool, bool, Option<Length>),
 ) -> LinePlace {
     let (start, width) = narrowed.map_or(normal, |piece| (piece.start, piece.width));
     let edge = narrowed.and_then(|piece| piece.edge);
@@ -4076,9 +4124,39 @@ fn line_place(
         width,
         index,
         last: index + 1 == count,
+        before_rule,
         stays_on_page,
+        center_group_width,
         paragraph,
     }
+}
+
+fn is_center_group_line(line: &Line, props: &ParaProps) -> bool {
+    line.display_align == Some(crate::props::DisplayLineAlign::CenterGroup)
+        || (line.display_align.is_none() && props.internal.center_group())
+}
+
+/// Widest line width in the contiguous `centerGroup` display-math line group containing `index`,
+/// bounded by non-`centerGroup` lines or page/column breaks, or `None` when the line is not
+/// `centerGroup`-justified.
+fn center_group_width(lines: &[Line], index: usize, props: &ParaProps) -> Option<Length> {
+    let line = lines.get(index)?;
+    let in_group = |l: &Line| {
+        is_center_group_line(l, props)
+            && !matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak)
+    };
+    if !in_group(line) {
+        return None;
+    }
+    let start = lines
+        .get(..index)
+        .and_then(|head| head.iter().rposition(|l| !in_group(l)))
+        .map_or(0, |at| at + 1);
+    let end = lines
+        .get(index..)
+        .and_then(|tail| tail.iter().position(|l| !in_group(l)))
+        .map_or(lines.len(), |off| index + off);
+    lines.get(start..end)?.iter().map(Line::width).max()
 }
 
 /// The part of a line's start `normal` from the column edge that the line keeps past the wrap

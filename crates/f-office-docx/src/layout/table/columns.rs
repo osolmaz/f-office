@@ -550,6 +550,7 @@ pub(super) fn intrinsic_table_bounds(
         outer_place: None,
         table_rules: context.table_rules,
         device: context.device,
+        align_rows: false,
         spans: table.rows.iter().map(row_spans).collect(),
     };
     let rules = context.rules.for_table(true);
@@ -2112,7 +2113,12 @@ impl TableGrid<'_> {
         let grid_sum: Length = self.table.grid.iter().copied().sum();
         let table_t = round_twip(table);
         let grid_t = round_twip(grid_sum);
-        if grid_sum > Length::ZERO && (grid_t - table_t).abs() <= FIXED_TABLE_GRID_TOLERANCE {
+        let tolerance = if matches!(self.props.width, Some(PreferredWidth::Length(_))) {
+            0
+        } else {
+            FIXED_TABLE_GRID_TOLERANCE
+        };
+        if grid_sum > Length::ZERO && (grid_t - table_t).abs() <= tolerance {
             return self.table.grid.clone();
         }
         if let Some(scaled) = self.scaled_percent_columns(self.columns, table) {
@@ -2139,10 +2145,46 @@ impl TableGrid<'_> {
         let total: Length = base.iter().copied().sum();
         if total > Length::ZERO && total != table {
             let weights: Vec<i64> = base.iter().map(|w| round_twip(*w).max(0)).collect();
-            twips_to_lengths(distribute_twips(table_t.max(0), &weights))
+            let pads = self.fixed_column_pads();
+            twips_to_lengths(scale_fixed_twips(&weights, &pads, table_t.max(0)))
         } else {
             base
         }
+    }
+
+    /// Horizontal cell margins (left + right, in whole twips) for each column of a fixed table,
+    /// used as the non-shrinking padding floor when scaling fixed columns down to `w:tblW`.
+    fn fixed_column_pads(&self) -> Vec<i64> {
+        let unset_side = (!self.style.resolved)
+            .then(|| self.table_rules.unset_side_margin())
+            .flatten();
+        let default_pad = round_twip(
+            self.props
+                .margins
+                .left
+                .or(unset_side)
+                .unwrap_or(Length::ZERO)
+                + self
+                    .props
+                    .margins
+                    .right
+                    .or(unset_side)
+                    .unwrap_or(Length::ZERO),
+        )
+        .max(0);
+        let mut pads = vec![None; self.columns];
+        for (row_idx, row) in self.spans.iter().enumerate() {
+            for &span in row {
+                if span.end - span.first == 1
+                    && let Some(slot) = pads.get_mut(span.first)
+                    && slot.is_none()
+                {
+                    let m = self.own_margins(row_idx, span);
+                    *slot = Some(round_twip(m.left + m.right).max(0));
+                }
+            }
+        }
+        pads.into_iter().map(|p| p.unwrap_or(default_pad)).collect()
     }
 
     /// Fixed-layout fallback when `w:tblW` is absent or `auto`: takes `w:tblGrid` (or the first
@@ -2225,6 +2267,9 @@ impl TableGrid<'_> {
         let (first, end) = (slots.first()?, slots.last()?);
         let indent = match self.props.alignment {
             Some(TableAlignment::End) => Length::ZERO,
+            _ if column.cell.is_some() => {
+                self.props.indent.unwrap_or(Length::ZERO).max(Length::ZERO)
+            }
             _ => self.props.indent.unwrap_or(Length::ZERO),
         };
         if self.right_to_left() {
@@ -2349,6 +2394,57 @@ fn fill_missing_columns(widths: &mut [Length], table: Length) {
     }
 }
 
+/// Scales fixed-table column widths `weights` (in whole twips) to `target` using half-away-from-
+/// zero proportional rounding (`div_round_i128`) and assigning any rounding residual to column 0.
+/// When shrinking (`target < sum`), distributes the reduction proportionally to each column's
+/// content width (`weight - pad`) so horizontal cell margins are preserved.
+fn scale_fixed_twips(weights: &[i64], pads: &[i64], target: i64) -> Vec<i64> {
+    let sum: i64 = weights.iter().sum();
+    if weights.is_empty() || sum <= 0 || sum == target {
+        return weights.to_vec();
+    }
+    let delta = target - sum;
+    let content: Vec<i64> = if delta < 0 {
+        weights
+            .iter()
+            .zip(pads)
+            .map(|(&w, &p)| (w - p).max(0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let content_sum: i64 = content.iter().sum();
+    let mut out: Vec<i64> = if delta < 0 && content_sum > 0 {
+        weights
+            .iter()
+            .zip(&content)
+            .map(|(&w, &c)| {
+                w + i64::try_from(f_office_units::div_round_i128(
+                    i128::from(c) * i128::from(delta),
+                    i128::from(content_sum),
+                ))
+                .unwrap_or(0)
+            })
+            .collect()
+    } else {
+        weights
+            .iter()
+            .map(|&w| {
+                i64::try_from(f_office_units::div_round_i128(
+                    i128::from(w) * i128::from(target),
+                    i128::from(sum),
+                ))
+                .unwrap_or(w)
+            })
+            .collect()
+    };
+    let assigned: i64 = out.iter().sum();
+    if let Some(first) = out.first_mut() {
+        *first = (*first + target - assigned).max(0);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2362,6 +2458,36 @@ mod tests {
         assert_eq!(distribute_twips(100, &[1, 1, 1]), vec![34, 33, 33]);
         assert_eq!(distribute_twips(100, &[1, 2, 1]), vec![25, 50, 25]);
         assert_eq!(distribute_twips(10, &[1, 2, 3]), vec![2, 3, 5]);
+    }
+
+    #[test]
+    fn scales_fixed_table_twips_with_first_column_residual() {
+        let pads = [216; 4];
+        // +1 twip when no column reaches 0.5 goes to column 0 even when column 0 is narrowest.
+        assert_eq!(
+            scale_fixed_twips(&[601, 3000, 2004, 1404], &pads, 7010),
+            vec![602, 3000, 2004, 1404]
+        );
+        // +2 twips rounds columns 1 and 2 up, leaving 0 residual for column 0.
+        assert_eq!(
+            scale_fixed_twips(&[601, 3000, 2004, 1404], &pads, 7011),
+            vec![601, 3001, 2005, 1404]
+        );
+        // +3 twips across four near-equal columns rounds all 4 up, so -1 residual hits column 0.
+        assert_eq!(
+            scale_fixed_twips(&[1501, 1500, 1500, 1500], &pads, 6004),
+            vec![1501, 1501, 1501, 1501]
+        );
+        // Shrinking distributes proportionally to content width (weight - pad) with residual on col 0.
+        assert_eq!(
+            scale_fixed_twips(&[602, 3000, 2004, 1404], &pads, 7000),
+            vec![602, 2995, 2001, 1402]
+        );
+        // Large widening (+100 twips) scales total widths without subtracting padding.
+        assert_eq!(
+            scale_fixed_twips(&[601, 3000, 2004, 1404], &pads, 7109),
+            vec![609, 3043, 2033, 1424]
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use f_office_units::Length;
 
 use super::LinePlace;
-use super::shift::{aligned_as_last, line_alignment, stretched_spaces};
+use super::shift::{line_alignment, stretched_spaces};
 use crate::grid::Rounding;
 use crate::layout::decisions::KashidaJoints;
 use crate::layout::{Layout, decisions};
@@ -57,7 +57,7 @@ impl Layout<'_> {
         else {
             return Cow::Borrowed(line);
         };
-        let last = aligned_as_last(line, place.last, self.settings, &self.context.quirks);
+        let last = self.line_aligned_as_last(line, place);
         if line_alignment(props, last) != Alignment::Both {
             return Cow::Borrowed(line);
         }

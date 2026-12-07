@@ -37,6 +37,16 @@ impl NumberSeparators {
     }
 }
 
+impl Default for NumberSeparators {
+    /// Standard US/English separators: `.` decimal and `,` group.
+    fn default() -> Self {
+        Self {
+            decimal: '.',
+            group: ',',
+        }
+    }
+}
+
 impl FromStr for NumberSeparators {
     type Err = NumberSeparatorsError;
 

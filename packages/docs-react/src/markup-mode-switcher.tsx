@@ -1,0 +1,101 @@
+import { CheckIcon, ChevronDownIcon, EyeIcon } from "lucide-react";
+import { useState } from "react";
+import type { MarkupMode } from "@f-office/docs";
+import { MARKUP_MODE_OPTIONS, markupModeLabel } from "./review-actions.js";
+import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover.js";
+import { cn } from "./ui/utils.js";
+
+export interface MarkupModeSwitcherProps {
+  readonly value: MarkupMode;
+  readonly onChange: (mode: MarkupMode) => void;
+  readonly disabled?: boolean;
+  readonly className?: string;
+}
+
+/**
+ * Toolbar dropdown switching between Word's four markup views:
+ * `No Markup`, `Simple Markup`, `All Markup`, and `Original`.
+ */
+export function MarkupModeSwitcher({
+  value,
+  onChange,
+  disabled = false,
+  className,
+}: MarkupModeSwitcherProps) {
+  const [open, setOpen] = useState(false);
+  const currentLabel = markupModeLabel(value);
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          disabled={disabled}
+          aria-label={`Markup mode: ${currentLabel}`}
+          aria-haspopup="menu"
+          className={cn(
+            "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-border bg-transparent px-2.5 text-sm text-foreground transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50",
+            open && "bg-accent",
+            className,
+          )}
+        >
+          <EyeIcon
+            className="size-4 shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <span>{currentLabel}</span>
+          <ChevronDownIcon
+            className="size-3.5 shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="end" sideOffset={8} className="w-64 p-1">
+        <div
+          role="menu"
+          aria-label="Markup mode"
+          className="flex flex-col gap-0.5"
+        >
+          {MARKUP_MODE_OPTIONS.map((option) => {
+            const active = value === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="menuitemradio"
+                aria-checked={active}
+                onClick={() => {
+                  onChange(option.value);
+                  setOpen(false);
+                }}
+                className={cn(
+                  "flex w-full items-start gap-2 rounded-md px-2.5 py-1.5 text-left transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none",
+                  active
+                    ? "text-popover-foreground"
+                    : "text-muted-foreground hover:text-popover-foreground",
+                )}
+              >
+                <div className="min-w-0 flex-1">
+                  <div
+                    className={cn("text-sm leading-5", active && "font-medium")}
+                  >
+                    {option.label}
+                  </div>
+                  <div className="text-xs leading-4 text-muted-foreground">
+                    {option.description}
+                  </div>
+                </div>
+                {active ? (
+                  <CheckIcon
+                    className="mt-0.5 size-4 shrink-0 text-primary"
+                    aria-hidden="true"
+                  />
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}

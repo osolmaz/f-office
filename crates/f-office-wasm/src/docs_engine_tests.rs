@@ -123,6 +123,24 @@ fn copies_wrapped_lines_without_a_break_at_each_wrap() {
     assert_eq!(viewer.selected_text(), &LONG[..second.start as usize]);
 }
 
+/// The viewer's search, the search of the WebAssembly interface and the engine's search find the
+/// same matches: with full case folding, and across the wrap of a paragraph.
+#[test]
+fn finds_what_the_engine_finds_with_full_case_folding_and_across_a_wrap() {
+    let text = body(&format!("{}{}", para(LONG), para("Über über")), "");
+    let document = laid_out(&docx(&text).zip().unwrap());
+    let lines = document.text_map(0).unwrap();
+    assert!(lines.len() >= 3 && lines[1].paragraph == 0, "{lines:?}");
+    let wrap = lines[1].start as usize;
+    let mut viewer = viewer_of(&document);
+    for query in ["über", &LONG[wrap - 6..wrap + 5]] {
+        let found = document.search(query, crate::SearchOptions::default());
+        assert_eq!(viewer.find(query), found.len(), "{query:?}");
+        assert!(!found.is_empty(), "{query:?}");
+    }
+    assert_eq!(viewer.find("ÜBER"), 2);
+}
+
 #[test]
 fn hits_the_line_of_the_column_under_the_point() {
     let column_break =
@@ -316,13 +334,15 @@ fn shown_at(document: &Document, viewer: &mut Viewer, index: usize) -> f64 {
     let paragraph = (document.story_text(TextStory::Body).iter())
         .position(|paragraph| paragraph.address.as_ref() == Some(&entry.address))
         .unwrap();
-    let lines = document.text_map(entry.page).unwrap();
+    let lines = document
+        .text_map(u32::try_from(entry.page).unwrap())
+        .unwrap();
     let line = lines
         .iter()
         .find(|line| line.paragraph == paragraph)
         .unwrap();
     let frame = viewer.frame();
-    let page = entry.page as usize;
+    let page = entry.page;
     let place = frame
         .pages
         .iter()
@@ -335,7 +355,7 @@ fn shown_at(document: &Document, viewer: &mut Viewer, index: usize) -> f64 {
 #[test]
 fn goes_to_the_line_of_each_heading_and_names_it_at_once() {
     let (document, mut viewer) = headings();
-    let pages: Vec<(String, u32)> = (document.outline().into_iter())
+    let pages: Vec<(String, usize)> = (document.outline().into_iter())
         .map(|entry| (entry.text, entry.page))
         .collect();
     let expected = [

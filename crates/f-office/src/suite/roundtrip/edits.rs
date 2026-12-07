@@ -11,8 +11,8 @@ use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder as _};
 
 use crate::edit::{
-    self, At, Comment, EditFault, EditLimits, Edited, Inline, Operation, PatchFault, Payload,
-    Position, TextFault, Verb, WholePartFault,
+    self, At, Comment, EditFault, EditLimits, EditOptions, Edited, Inline, Operation, PatchFault,
+    Payload, Position, TextFault, TrackChanges, Verb, WholePartFault,
 };
 use crate::{
     Address, Document, Error, FontDatabase, Options, TextBlock, TextBlockKind, Warned, Warning,
@@ -244,16 +244,46 @@ pub fn edits(
     fonts: &FontDatabase,
     options: &Options,
 ) -> Result<Vec<(Case, EditOutcome)>, Error> {
+    edits_with_mode(docx, fonts, options, false)
+}
+
+/// Lays out `docx` for its text blocks, makes the operation of each case alone on it with
+/// tracked changes enabled (and `enable_in_settings: true`), lays out each new file, and checks
+/// `AcceptAll` and `RejectAll` round-trip text invariants.
+///
+/// # Errors
+///
+/// Returns the error of the layout of `docx`.
+pub fn edits_tracked(
+    docx: &[u8],
+    fonts: &FontDatabase,
+    options: &Options,
+) -> Result<Vec<(Case, EditOutcome)>, Error> {
+    edits_with_mode(docx, fonts, options, true)
+}
+
+fn edits_with_mode(
+    docx: &[u8],
+    fonts: &FontDatabase,
+    options: &Options,
+    track_changes: bool,
+) -> Result<Vec<(Case, EditOutcome)>, Error> {
     let before = Document::open(docx, fonts, options)?;
     let blocks = before.value.text_blocks();
     Ok(Case::ALL
         .into_iter()
         .map(|case| {
-            let outcome = case
-                .operation(docx, blocks)
-                .map_or(EditOutcome::NoAddress, |operation| {
-                    check(docx, blocks, (case, operation), (fonts, options))
-                });
+            let outcome =
+                case.operation(docx, blocks)
+                    .map_or(EditOutcome::NoAddress, |operation| {
+                        check(
+                            docx,
+                            blocks,
+                            (case, operation),
+                            (fonts, options),
+                            track_changes,
+                        )
+                    });
             (case, outcome)
         })
         .collect())
@@ -266,36 +296,125 @@ fn check(
     blocks: &[TextBlock],
     (case, operation): (Case, Operation),
     (fonts, options): (&FontDatabase, &Options),
+    track_changes: bool,
 ) -> EditOutcome {
     let target = options.configuration.target.unwrap_or_default();
-    match edit::apply(docx, blocks, &[operation], target, &EditLimits::default()) {
+    let mut edit_options = EditOptions::default();
+    if track_changes {
+        let mut tc = TrackChanges::new("Edit check".to_owned());
+        tc.date = Some("2026-12-07T00:00:00Z".to_owned());
+        tc.enable_in_settings = true;
+        edit_options.track_changes = Some(tc);
+    }
+    match edit::apply(docx, blocks, &[operation], target, &edit_options) {
         Err(error) => EditOutcome::Refused(fault_kind(&error.fault)),
-        Ok(edited) => EditOutcome::Made(made(docx, case, &edited, (fonts, options))),
+        Ok(edited) => EditOutcome::Made(made(
+            docx,
+            blocks,
+            case,
+            &edited,
+            (fonts, options),
+            track_changes,
+        )),
     }
 }
 
 /// What the new file of a made operation of `case` gives.
 fn made(
     docx: &[u8],
+    before_blocks: &[TextBlock],
     case: Case,
     edited: &Warned<Edited>,
     (fonts, options): (&FontDatabase, &Options),
+    track_changes: bool,
 ) -> Made {
     let after = Document::open(&edited.value.docx, fonts, options).ok();
-    let blocks_confirmed = edited.value.expected.as_ref().map(|expected| {
+    let mut blocks_confirmed = edited.value.expected.as_ref().map(|expected| {
         after
             .as_ref()
             .is_some_and(|after| expected.compare(after.value.text_blocks()).is_ok())
     });
+    if track_changes && let Some(ref after_doc) = after {
+        // Verify AcceptAll preserves the exact accepted text blocks and RejectAll restores the
+        // original accepted text blocks (on documents that started without pre-existing revisions).
+        let target = options.configuration.target.unwrap_or_default();
+        let accept_op = {
+            let mut op = Operation::new(Verb::Accept);
+            op.at = Some(At::AllRevisions);
+            op
+        };
+        let accept_matches = edit::apply(
+            &edited.value.docx,
+            after_doc.value.text_blocks(),
+            &[accept_op],
+            target,
+            &EditOptions::default(),
+        )
+        .ok()
+        .and_then(|acc| Document::open(&acc.value.docx, fonts, options).ok())
+        .is_some_and(|acc_doc| {
+            block_texts(acc_doc.value.text_blocks()) == block_texts(after_doc.value.text_blocks())
+        });
+        let reject_matches = if before_blocks_clean(docx) {
+            let reject_op = {
+                let mut op = Operation::new(Verb::Reject);
+                op.at = Some(At::AllRevisions);
+                op
+            };
+            edit::apply(
+                &edited.value.docx,
+                after_doc.value.text_blocks(),
+                &[reject_op],
+                target,
+                &EditOptions::default(),
+            )
+            .ok()
+            .and_then(|rej| Document::open(&rej.value.docx, fonts, options).ok())
+            .is_some_and(|rej_doc| {
+                block_texts(rej_doc.value.text_blocks()) == block_texts(before_blocks)
+            })
+        } else {
+            true
+        };
+        if !accept_matches || !reject_matches {
+            blocks_confirmed = Some(false);
+        }
+    }
     Made {
         lays_out: after.is_some(),
         blocks_confirmed,
-        other_parts_kept: other_parts_kept(case, docx, &edited.value.docx),
+        other_parts_kept: other_parts_kept(case, docx, &edited.value.docx, track_changes),
         note_kept: edited
             .warnings
             .iter()
             .any(|(warning, _)| *warning == Warning::NoteKept),
     }
+}
+
+fn block_texts(blocks: &[TextBlock]) -> Vec<&str> {
+    blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            TextBlockKind::Paragraph { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn before_blocks_clean(docx: &[u8]) -> bool {
+    let Ok(pkg) = Package::open(docx, &Limits::default()) else {
+        return false;
+    };
+    let Ok(main) = pkg.main_document() else {
+        return false;
+    };
+    let Some(bytes) = pkg.part(&main) else {
+        return false;
+    };
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    !s.contains(":ins") && !s.contains(":del") && !s.contains("PrChange") && !s.contains(":move")
 }
 
 /// Whether `after` opens with every part of `before`, by name, and with the bytes of each part
@@ -304,7 +423,7 @@ fn made(
 /// main part's relationships part (or add it, when the file had none), the content types part
 /// and, for a comment, the part that the main part's comments relationship names; a comment
 /// adds that part when the file had none, and a picture adds its image part.
-fn other_parts_kept(case: Case, before: &[u8], after: &[u8]) -> bool {
+fn other_parts_kept(case: Case, before: &[u8], after: &[u8], track_changes: bool) -> bool {
     let limits = Limits::default();
     let (Ok(before), Ok(after)) = (
         Package::open(before, &limits),
@@ -317,11 +436,35 @@ fn other_parts_kept(case: Case, before: &[u8], after: &[u8]) -> bool {
     };
     let mut changed = vec![main.clone()];
     let mut added = 0;
+    let relationships = relationships_part(&main);
+    let mut touches_rels_and_ct = false;
     if case.adds_parts() {
-        let relationships = relationships_part(&main);
-        added = 1 + usize::from(before.part(&relationships).is_none());
+        added += 1;
+        touches_rels_and_ct = true;
+        changed.extend(related_part(&after, &main, "/comments"));
+        if matches!(case, Case::Comment | Case::CommentText) {
+            let comments_ex = related_part(&after, &main, "/commentsExtended");
+            if let Some(ref ex) = comments_ex
+                && before.part(ex).is_none()
+            {
+                added += 1;
+            }
+            changed.extend(comments_ex);
+        }
+    }
+    if track_changes {
+        let settings = related_part(&after, &main, "/settings");
+        if let Some(ref s) = settings
+            && before.part(s).is_none()
+        {
+            added += 1;
+            touches_rels_and_ct = true;
+        }
+        changed.extend(settings);
+    }
+    if touches_rels_and_ct {
+        added += usize::from(before.part(&relationships).is_none());
         changed.extend([relationships, CONTENT_TYPES.to_owned()]);
-        changed.extend(comments_part(&after, &main));
     }
     let is_changed = |name: &str| changed.iter().any(|part| part.eq_ignore_ascii_case(name));
     after.part_names().count() <= before.part_names().count() + added
@@ -331,15 +474,14 @@ fn other_parts_kept(case: Case, before: &[u8], after: &[u8]) -> bool {
         })
 }
 
-/// The name of the part that the comments relationship of the main document part `main` of
-/// `package` names, if it has one.
-fn comments_part(package: &Package, main: &str) -> Option<String> {
+/// The name of the part that the relationship of `main` ending with `suffix` names, if any.
+fn related_part(package: &Package, main: &str, suffix: &str) -> Option<String> {
     package
         .relationships(main)
         .ok()?
         .relationships
         .iter()
-        .find(|relationship| !relationship.external && relationship.rel_type.ends_with("/comments"))
+        .find(|relationship| !relationship.external && relationship.rel_type.ends_with(suffix))
         .map(|relationship| relationship.target.clone())
 }
 
@@ -446,7 +588,6 @@ fn patch_kind(fault: &PatchFault) -> String {
         PatchFault::NoMatch { .. } => "no-match",
         PatchFault::Ambiguous { .. } => "ambiguous",
         PatchFault::AddressOutsideMain => "address-outside-main",
-        PatchFault::TrackedChanges => "tracked-changes",
         PatchFault::NoBlock(_) => "no-block",
         PatchFault::OutsideBody(_) => "outside-body",
         PatchFault::WrongKind { .. } => "wrong-kind",
@@ -465,6 +606,7 @@ fn patch_kind(fault: &PatchFault) -> String {
         PatchFault::BadCharacter(_) => "bad-character",
         PatchFault::NewXml(_) => "new-xml",
         PatchFault::EmptyAuthor => "empty-author",
+        PatchFault::InvalidDate(_) => "invalid-date",
         PatchFault::EmptyDescr => "empty-descr",
         PatchFault::ImageSize => "image-size",
         PatchFault::NoFreeId(_) => "no-free-id",

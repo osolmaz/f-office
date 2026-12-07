@@ -205,6 +205,27 @@ fn ends_a_chain_at_a_page_break_in_a_kept_paragraph() {
 }
 
 #[test]
+fn leading_page_break_near_page_foot_ends_keep_next_chain_without_blank_page() {
+    // Fill page 1 so 12 pt remains (less than a 30 pt spaced paragraph), then test:
+    // 1) a keepNext paragraph starting with a leading page break + text,
+    // 2) a keepNext paragraph followed by a paragraph starting with a leading page break + text.
+    let spaced = r#"<w:spacing w:before="240" w:after="60" w:line="360" w:lineRule="exact"/>"#;
+    let body_lead = filler(62)
+        + &format!(
+            r#"<w:p><w:pPr><w:keepNext/>{spaced}</w:pPr><w:r><w:br w:type="page"/></w:r><w:r><w:t>h</w:t></w:r></w:p>"#
+        )
+        + &p("b");
+    assert_eq!(pages(&body_lead, NORMAL, "hb"), [1, 1]);
+
+    let body_prev = filler(62)
+        + &kept("k")
+        + &format!(
+            r#"<w:p><w:pPr>{spaced}</w:pPr><w:r><w:br w:type="page"/></w:r><w:r><w:t>n</w:t></w:r></w:p>"#
+        );
+    assert_eq!(pages(&body_prev, NORMAL, "kn"), [0, 1]);
+}
+
+#[test]
 fn splits_page_break_and_paragraph_mark_before_word_2013_mode() {
     use crate::body::Body;
     use crate::layout::testing::{Fake, base_context, parse, sections_of};
@@ -496,4 +517,38 @@ fn drops_list_label_on_page_break_only_paragraphs() {
     );
     let kept = pass_with(&hid_before, (NORMAL, Some(15)), None, numbering, after).list;
     assert_eq!(find_all(&kept, '2').len(), 1);
+}
+
+#[test]
+fn keeps_display_equation_own_space_before_on_natural_page_overflow() {
+    let m_ns = r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#;
+    // 64 lines of 200 twips fit on a page. 63 filler lines plus a paragraph with after=120 (6 pt)
+    // leave no room for a following paragraph with before=360 (18 pt).
+    let prev = r#"<w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#;
+    let disp = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="360" w:after="120"/></w:pPr><m:oMathPara {m_ns}><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></m:oMathPara></w:p>"#
+    );
+    let plain = r#"<w:p><w:pPr><w:spacing w:before="360" w:after="120"/></w:pPr><w:r><w:t>X</w:t></w:r></w:p>"#;
+    let inline = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="360" w:after="120"/></w:pPr><w:r><w:t>I</w:t></w:r><m:oMath {m_ns}><m:r><m:t>x</m:t></m:r></m:oMath></w:p>"#
+    );
+    for mode in [Some(12), Some(15)] {
+        let disp_list = lay_out(&(filler(63) + prev + &disp), NORMAL, mode);
+        let plain_list = lay_out(&(filler(63) + prev + plain), NORMAL, mode);
+        let inline_list = lay_out(&(filler(63) + prev + &inline), NORMAL, mode);
+        let eq = find(&disp_list, '\u{1D465}');
+        let pl = find(&plain_list, 'X');
+        let inl = find(&inline_list, 'I');
+        assert_eq!((eq.0, pl.0, inl.0), (1, 1, 1));
+        // 18 pt - 6 pt = 12 pt = 50 device dots of 0.24 pt kept on the display equation only.
+        assert_eq!(eq.2 - pl.2, 50, "mode={mode:?}");
+        assert_eq!(inl.2, pl.2, "mode={mode:?}");
+    }
+    // With prev after=0, the full 18 pt = 75 device dots stay above the display equation.
+    let zero_after = lay_out(&(filler(64) + &disp), NORMAL, Some(15));
+    let plain_zero = lay_out(&(filler(64) + plain), NORMAL, Some(15));
+    assert_eq!(
+        find(&zero_after, '\u{1D465}').2 - find(&plain_zero, 'X').2,
+        75
+    );
 }

@@ -12,13 +12,13 @@ pub(super) enum OperatorClass {
     Sign,
 }
 
-/// The class of the character `ch`, if it is an operator. The ASCII hyphen and asterisk, which
-/// Word shows as the minus sign and the asterisk operator, count as those. Word gives the ASCII
-/// slash and backslash, the function application and the invisible times no space, and the
-/// midline ellipsis (`⋯`) a thin space, so they count as no operator.
+/// The class of the character `ch`, if it is an operator. The ASCII hyphen, en/em dashes and
+/// asterisk, which Word shows as the minus sign and the asterisk operator, count as those. Word
+/// gives the ASCII slash, backslash and invisible times no operator space, and the function
+/// application (`\u{2061}`) and midline ellipsis (`⋯`) a thin space, so they count as no operator.
 pub(super) fn operator_class(ch: char) -> Option<OperatorClass> {
     match ch {
-        '-' => Some(OperatorClass::Sign),
+        '-' | '\u{2013}' | '\u{2014}' => Some(OperatorClass::Sign),
         '*' => Some(OperatorClass::Binary),
         '/' | '\\' | '\u{2061}' | '\u{2062}' | '\u{22EF}' => None,
         _ => CLASSES

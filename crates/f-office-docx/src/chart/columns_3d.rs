@@ -1,20 +1,36 @@
 //! The 3-D bar groups of a chart part (`c:bar3DChart`, ECMA-376 Part 1, 21.2.2.15): what a 3-D
-//! group adds to a bar group as the part writes it, and the drawn case of clustered columns of
-//! box shape seen with right-angle axes that a target whose plot rules draw them
-//! ([`PlotRules::draws_columns_3d`]) draws.
+//! group adds to a bar group as the part writes it, and the drawn cases of clustered, stacked, and
+//! 100%-stacked columns of box shape seen with right-angle axes that a target whose plot rules
+//! draw them ([`PlotRules::draws_columns_3d`]) draws.
 
-use f_office_units::scale::{DEGREE, QUARTER_TURN};
+use f_office_drawingml::color::DrawColor;
+use f_office_drawingml::shape::ShapeLook;
+use f_office_units::scale::{DEGREE, PERCENT, QUARTER_TURN};
+use f_office_warnings::Warnings;
 use f_office_xml::{Document, NodeId};
 
-use super::{BarDirection, BarGrouping, ChartGroup, ChartReason, Flag, PlotRules, read_value};
+use super::{
+    BarDirection, BarGrouping, BarStacking, ChartGroup, ChartReason, Flag, PlotRules, read_value,
+};
 use crate::ns::{A, C};
 use crate::params::{
-    CHART_DEPTH_PERCENT, CHART_DEPTH_PERCENTS, CHART_GAP_DEPTH, CHART_LARGEST_GAP,
+    CHART_DEPTH_PERCENT, CHART_DEPTH_PERCENTS, CHART_GAP_DEPTH, CHART_HEIGHT_PERCENTS,
+    CHART_LARGEST_GAP,
 };
 use crate::reader::PartReader;
 
 /// The largest tilt and turn of a drawn 3-D column chart's view, in degrees: a quarter turn.
 const LARGEST_ANGLE: i64 = QUARTER_TURN / DEGREE;
+
+/// The fill and solid outline of one 3-D chart wall (`c:floor`, `c:sideWall`, or `c:backWall`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WallLook {
+    /// Solid fill color of the wall, or `None` when unfilled or `a:noFill`.
+    pub(crate) fill: Option<DrawColor>,
+    /// Solid outline of the wall, read as a line shape (`a:ln`), or `None` when omitted or
+    /// `a:noFill`.
+    pub(crate) line: Option<ShapeLook>,
+}
 
 /// What a 3-D bar group adds to a bar group, with the chart's view and walls.
 pub(super) struct Solid {
@@ -27,8 +43,10 @@ pub(super) struct Solid {
     /// The chart's view, `None` when it is not one of right-angle axes with a tilt and a
     /// turn from 0 to a quarter turn.
     view: Option<ColumnView>,
-    /// Whether the floor and the walls have no fill and no line of their own.
-    plain_walls: bool,
+    /// The floor, side wall, and back wall looks (`[floor, sideWall, backWall]`), or `None` when
+    /// any wall writes an unsupported fill or line kind (gradient, pattern, picture, dashed, or
+    /// compound stroke).
+    walls: Option<Box<[WallLook; 3]>>,
 }
 
 /// The view of a 3-D column chart with right-angle axes (`c:view3D` with `c:rAngAx` on).
@@ -41,15 +59,18 @@ pub(crate) struct ColumnView {
     /// The depth of a column as a percentage of its width (`c:depthPercent`),
     /// [`CHART_DEPTH_PERCENT`] when it does not read.
     pub(crate) depth: i64,
+    /// The front height of the 3-D walls as a percentage of the front width (`c:hPercent`), or
+    /// `None` when `c:hPercent` is omitted (auto-sized to the plot box height).
+    pub(crate) height_percent: Option<i64>,
 }
 
 impl Solid {
     /// Reads what the 3-D bar group `node` adds, with the chart's view `view` (`c:view3D`) and
-    /// whether its floor and walls are plain (`plain_walls`, [`plain_walls`]).
+    /// walls `walls` (`read_walls`).
     pub(super) fn read(
         reader: &mut PartReader,
         node: NodeId,
-        (view, plain_walls): (Option<NodeId>, bool),
+        (view, walls): (Option<NodeId>, Option<[WallLook; 3]>),
     ) -> Self {
         let doc = reader.doc;
         let box_shape = |at: NodeId| {
@@ -68,31 +89,39 @@ impl Solid {
             gap_depth,
             boxes,
             view: view.and_then(|view| ColumnView::read(reader, view)),
-            plain_walls,
+            walls: walls.map(Box::new),
         }
     }
 
-    /// The drawn group of these clustered columns of `direction` and `grouping`, with the gap
-    /// width `gap` and no overlap (`overlap`), on a target that draws 3-D columns (`rules`), or
-    /// why it is not one: [`ChartReason::OtherGroup`] for another form.
+    /// The drawn group of these 3-D columns of `direction` and `grouping`, with the gap width
+    /// `gap` and overlap `overlap`, on a target that draws 3-D columns (`rules`), or why it is
+    /// not one: [`ChartReason::OtherGroup`] for another form.
     pub(super) fn drawn(
         &self,
         (direction, grouping): (BarDirection, BarGrouping),
         (gap, overlap): (i64, i64),
         rules: PlotRules,
     ) -> Result<ChartGroup, ChartReason> {
-        let drawn = rules.draws_columns_3d()
-            && direction == BarDirection::Vertical
-            && grouping == BarGrouping::Clustered
-            && overlap == 0
-            && self.boxes
-            && self.plain_walls;
+        let raw_stacking = match grouping {
+            BarGrouping::Clustered if overlap == 0 => Some(BarStacking::Clustered),
+            BarGrouping::Stacked if overlap == 0 || overlap == PERCENT => {
+                Some(BarStacking::Stacked)
+            }
+            BarGrouping::PercentStacked if overlap == 0 || overlap == PERCENT => {
+                Some(BarStacking::PercentStacked)
+            }
+            _ => None,
+        };
+        let stacking = raw_stacking.and_then(|s| rules.bar_stacking(Some(s)).ok());
+        let drawn = rules.draws_columns_3d() && direction == BarDirection::Vertical && self.boxes;
         // quirk: ChartColumns3D::Picture (src/quirks.rs)
-        match self.view {
-            Some(view) if drawn => Ok(ChartGroup::Columns3D {
+        match (self.view, stacking, &self.walls) {
+            (Some(view), Some(stacking), Some(walls)) if drawn => Ok(ChartGroup::Columns3D {
                 gap,
                 gap_depth: self.gap_depth,
+                stacking,
                 view,
+                walls: walls.clone(),
             }),
             _ => Err(ChartReason::OtherGroup),
         }
@@ -100,8 +129,8 @@ impl Solid {
 }
 
 impl ColumnView {
-    /// Reads the view `node`, or `None` when its axes are not at right angles or its tilt or
-    /// turn lies outside 0 to a quarter turn.
+    /// Reads the view `node`, or `None` when its axes are not at right angles, its tilt or turn
+    /// lies outside 0 to a quarter turn, or its `depthPercent` / `hPercent` is out of range.
     fn read(reader: &mut PartReader, node: NodeId) -> Option<Self> {
         if !Flag::of(reader.doc, node, "rAngAx").is_on() {
             return None;
@@ -116,34 +145,78 @@ impl ColumnView {
             f_office_drawingml::chart_percent,
         )
         .unwrap_or(CHART_DEPTH_PERCENT);
+        let height_percent = if reader.doc.child(node, C, "hPercent").is_some() {
+            let hp = read_value(reader, node, "hPercent", f_office_drawingml::chart_percent)?;
+            (CHART_HEIGHT_PERCENTS.0..=CHART_HEIGHT_PERCENTS.1)
+                .contains(&hp)
+                .then_some(hp)?;
+            Some(hp)
+        } else {
+            None
+        };
         let within = |value: i64| (0..=LARGEST_ANGLE).contains(&value);
         (within(tilt)
             && within(turn)
             && (CHART_DEPTH_PERCENTS.0..=CHART_DEPTH_PERCENTS.1).contains(&depth))
-        .then_some(Self { tilt, turn, depth })
+        .then_some(Self {
+            tilt,
+            turn,
+            depth,
+            height_percent,
+        })
     }
 }
 
-/// Whether the floor and the walls of the chart `chart` (`c:floor`, `c:sideWall` and
-/// `c:backWall`) have no fill and no line of their own: each not written, without shape
-/// properties, or with properties that write no fill but `a:noFill` and whose line is not
-/// written or is `a:noFill`.
-pub(super) fn plain_walls(doc: &Document, chart: NodeId) -> bool {
-    let fills = |at: NodeId| {
-        doc.child_elements(at).any(|n| {
-            ["solidFill", "gradFill", "pattFill", "blipFill", "grpFill"]
-                .iter()
-                .any(|name| doc.is(n, A, name))
-        })
+/// Reads the floor and walls of `chart` (`c:floor`, `c:sideWall`, and `c:backWall`) as solid
+/// fills and solid outlines, returning `None` when any wall writes an unsupported fill or line
+/// kind (gradient, pattern, picture, group fill, non-solid dash, compound line, or a line
+/// without an explicit solid fill or `a:noFill`).
+pub(super) fn read_walls(doc: &Document, chart: NodeId) -> Option<[WallLook; 3]> {
+    Some([
+        read_wall(doc, chart, "floor")?,
+        read_wall(doc, chart, "sideWall")?,
+        read_wall(doc, chart, "backWall")?,
+    ])
+}
+
+/// Reads one 3-D wall child (`name`) of `chart`, or `None` if it uses an unsupported fill or line.
+fn read_wall(doc: &Document, chart: NodeId, name: &str) -> Option<WallLook> {
+    let Some(props) = doc
+        .child(chart, C, name)
+        .and_then(|wall| doc.child(wall, C, "spPr"))
+    else {
+        return Some(WallLook::default());
     };
-    ["floor", "sideWall", "backWall"].iter().all(|name| {
-        doc.child(chart, C, name)
-            .and_then(|wall| doc.child(wall, C, "spPr"))
-            .is_none_or(|props| {
-                !fills(props)
-                    && doc
-                        .child(props, A, "ln")
-                        .is_none_or(|line| doc.child(line, A, "noFill").is_some())
-            })
-    })
+    let unsupported_fill = doc.child_elements(props).any(|n| {
+        ["gradFill", "pattFill", "blipFill", "grpFill"]
+            .iter()
+            .any(|kind| doc.is(n, A, kind))
+    });
+    if unsupported_fill {
+        return None;
+    }
+    let fill = match doc.child(props, A, "solidFill") {
+        Some(solid) => Some(DrawColor::read(doc, solid, &mut Warnings::new())?),
+        None => None,
+    };
+    let line = match doc.child(props, A, "ln") {
+        None => None,
+        Some(ln) if doc.child(ln, A, "noFill").is_some() => None,
+        Some(ln) => {
+            let unsupported_line = doc.child(ln, A, "solidFill").is_none()
+                || doc.child(ln, A, "gradFill").is_some()
+                || doc.child(ln, A, "pattFill").is_some()
+                || doc.child(ln, A, "custDash").is_some()
+                || doc
+                    .child(ln, A, "prstDash")
+                    .and_then(|d| doc.attribute(d, None, "val"))
+                    .is_some_and(|v| v != "solid")
+                || doc.attribute(ln, None, "cmpd").is_some_and(|v| v != "sng");
+            if unsupported_line {
+                return None;
+            }
+            Some(ShapeLook::read_line(doc, Some(props), &mut Warnings::new()))
+        }
+    };
+    Some(WallLook { fill, line })
 }

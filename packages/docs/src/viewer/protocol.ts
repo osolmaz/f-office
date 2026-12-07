@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { CommentInfo, MarkupMode, Revision } from "@f-office/core";
 
 /** A box in CSS pixels of the scroll area. */
 export const rectSchema = z.object({
@@ -328,6 +329,9 @@ export type ToWorker =
   | { kind: "pdf"; reqId?: number }
   | { kind: "text"; reqId?: number }
   | { kind: "markdown"; reqId?: number }
+  | { kind: "markup-mode"; reqId?: number; mode: MarkupMode }
+  | { kind: "revisions"; reqId?: number }
+  | { kind: "comments"; reqId?: number }
   | { kind: "print-copies"; pages: number; limit?: number }
   | { kind: "highlights"; items: readonly HighlightItem[] }
   | { kind: "clear-highlights"; highlightKind?: string }
@@ -361,6 +365,9 @@ export type FromWorker =
   | { kind: "pdf"; reqId?: number; bytes: ArrayBuffer }
   | { kind: "text"; reqId?: number; text: string }
   | { kind: "markdown"; reqId?: number; markdown: string }
+  | { kind: "markup-mode"; reqId?: number; mode: MarkupMode }
+  | { kind: "revisions"; reqId?: number; revisions: Revision[] }
+  | { kind: "comments"; reqId?: number; comments: CommentInfo[] }
   | {
       kind: "print-copy";
       page: number;

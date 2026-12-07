@@ -22,6 +22,13 @@ impl Fragment {
         &self.document
     }
 
+    /// Mutable access to the document holding the fragment's nodes (for example, to strip
+    /// internal annotation namespaces before reading).
+    #[must_use]
+    pub const fn document_mut(&mut self) -> &mut Document {
+        &mut self.document
+    }
+
     /// The fragment's nodes at its top, in order: its elements, text, comments and processing
     /// instructions.
     #[must_use]

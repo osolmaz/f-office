@@ -136,3 +136,92 @@ fn a_defined_table_style_leaves_unset_side_margins_at_zero_under_default_sides()
         (4000 - 100) * f_office_units::Length::UNITS_PER_TWIP
     );
 }
+
+#[test]
+fn nested_table_clamps_negative_indent_to_zero_while_honoring_positive_and_top_level() {
+    let target = on_base_with(Clone::clone);
+    let inner_table = |ind: i32| {
+        let props = format!(
+            r#"<w:tblInd w:w="{ind}" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar>"#
+        );
+        table(&props, &[3000], &[("", &[&p("n")])])
+    };
+    let outer_props = r#"<w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar>"#;
+    let first_x = |body: &str, mode: u32| {
+        let pass = pass_with(body, ("", Some(mode)), None, Numbering::default(), target);
+        x_du(find_all(&pass.list, 'n')[0].1)
+    };
+    for mode in [14, 15] {
+        // Top-level tables honor negative indents.
+        let top_zero = first_x(&inner_table(0), mode);
+        let top_neg = first_x(&inner_table(-120), mode);
+        assert_eq!(top_zero - top_neg, du(120), "top-level mode {mode}");
+
+        // Nested tables clamp negative indents to 0, while keeping positive indents.
+        let nest = |ind: i32| {
+            let cell = inner_table(ind) + "<w:p/>";
+            table(outer_props, &[5000], &[("", &[&cell])])
+        };
+        let nest_zero = first_x(&nest(0), mode);
+        let nest_neg = first_x(&nest(-120), mode);
+        let nest_pos = first_x(&nest(144), mode);
+        assert_eq!(nest_neg, nest_zero, "nested negative mode {mode}");
+        assert_eq!(nest_pos - nest_zero, du(144), "nested positive mode {mode}");
+    }
+}
+
+#[test]
+fn align_tables_row_by_row_aligns_centered_and_right_rows_by_own_cells() {
+    use crate::layout::testing::Fake;
+    use crate::testing::{WordParts, docx};
+
+    let layout_x = |body: &str, align_rows: bool, ch: char| {
+        let compat = if align_rows {
+            "<w:compat><w:alignTablesRowByRow/></w:compat>"
+        } else {
+            "<w:compat/>"
+        };
+        let bytes = docx(body)
+            .plain_styles()
+            .word_part("s", "settings", "settings.xml", "settings", compat)
+            .zip()
+            .unwrap();
+        let pkg = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+        let out = crate::layout_with_fonts(
+            &pkg,
+            (&Fake, &crate::ArtPictures::new()),
+            &crate::Options::base(),
+        )
+        .unwrap()
+        .value;
+        x_du(find_all(&out.list, ch)[0].1)
+    };
+
+    let make_table = |jc: &str, bidi: bool| {
+        let bidi_xml = if bidi { "<w:bidiVisual/>" } else { "" };
+        format!(
+            r#"<w:tbl><w:tblPr>{bidi_xml}<w:jc w:val="{jc}"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="960"/><w:gridCol w:w="960"/><w:gridCol w:w="960"/><w:gridCol w:w="960"/></w:tblGrid><w:tr><w:trPr><w:gridBefore w:val="1"/><w:wBefore w:w="960" w:type="dxa"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="3"/><w:tcW w:w="2880" w:type="dxa"/></w:tcPr>{}</w:tc></w:tr><w:tr><w:trPr><w:gridAfter w:val="1"/><w:wAfter w:w="960" w:type="dxa"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="3"/><w:tcW w:w="2880" w:type="dxa"/></w:tcPr>{}</w:tc></w:tr></w:tbl>"#,
+            p("a"),
+            p("b"),
+        )
+    };
+
+    for (jc, bidi, shift_a, shift_b) in [
+        ("center", false, -480_i64, 480_i64),
+        ("right", false, 0_i64, 960_i64),
+        ("center", true, 480_i64, -480_i64),
+        ("left", false, 0_i64, 0_i64),
+    ] {
+        let body = make_table(jc, bidi);
+        assert_eq!(
+            layout_x(&body, true, 'a') - layout_x(&body, false, 'a'),
+            du(shift_a),
+            "row a jc={jc} bidi={bidi}"
+        );
+        assert_eq!(
+            layout_x(&body, true, 'b') - layout_x(&body, false, 'b'),
+            du(shift_b),
+            "row b jc={jc} bidi={bidi}"
+        );
+    }
+}

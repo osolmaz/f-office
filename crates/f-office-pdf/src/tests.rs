@@ -2105,3 +2105,66 @@ fn streams_objects_incrementally_to_writer_matching_write_pdf() {
     assert_eq!(sink.flushes, 1);
     assert_eq!(sink.buf, write_pdf(&list, &fonts).unwrap());
 }
+
+/// Multi-glyph clusters in a 45-degree turned run must come back at each glyph's exact half-EMU
+/// rather than losing half-EMUs to integer truncation in the inverse transform.
+#[test]
+fn places_multi_glyph_clusters_of_a_diagonal_run_at_their_own_half_emus() {
+    let (fonts, font) = carlito().unwrap();
+    let part = 707_107_i32;
+    let turn45 = paint::Turn {
+        xx: part,
+        yx: -part,
+        xy: part,
+        yy: part,
+    };
+    let mut items = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..40_i64 {
+        let mut item = run(
+            &fonts,
+            font,
+            "ab",
+            pt(9),
+            Rgb::BLACK,
+            Placement::at(
+                (80 + i * 11) * POINT + i * 317,
+                (120 + (i % 10) * 37) * POINT + i * 521,
+            ),
+        );
+        if let Item::Glyphs(glyphs) = &mut item {
+            glyphs.turn = Some(turn45);
+            let first = glyphs.glyphs[0].clone();
+            for (idx, glyph) in glyphs.glyphs.iter_mut().enumerate() {
+                let along = if idx == 0 { 0 } else { 5_000 + i * 317 };
+                let step = i64::try_from(
+                    i128::from(along) * i128::from(part) / i128::from(paint::Turn::SCALE),
+                )
+                .unwrap();
+                glyph.x = Length::from_units(first.x.units() + step);
+                glyph.y = Length::from_units(first.y.units() - step);
+                glyph.text_start = 0;
+                glyph.text_end = 2;
+                expected.push((glyph.x.units(), glyph.y.units()));
+            }
+        }
+        items.push(item);
+    }
+    let list = DisplayList::new(vec![Page::new(
+        pt(612),
+        pt(792),
+        Orientation::Portrait,
+        items,
+    )]);
+    let pdf = write_pdf(&list, &fonts).unwrap();
+    let page = &read(&pdf)[0];
+    assert_eq!(page.shown.len(), expected.len());
+    for (shown, (x, y)) in page.shown.iter().zip(expected) {
+        assert!(
+            reads_as(shown.x, x) && reads_as(shown.y, y),
+            "expected ({x}, {y}) half-EMUs, got ({}, {})",
+            shown.x * per_point(),
+            shown.y * per_point(),
+        );
+    }
+}

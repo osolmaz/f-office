@@ -13,8 +13,8 @@ use crate::numbers;
 use crate::on_off;
 use crate::params::{MAX_GRID_COLUMNS, TABLE_LOOK_BITS};
 use crate::props::{
-    ANCHOR, Align, Anchor, Border, CellShading, SetIn, X_ALIGN, XAlign, Y_ALIGN, YAlign, overlay,
-    read_cell_shading, read_table_border, shows_shading,
+    ANCHOR, Align, Anchor, Border, CellShading, Color, X_ALIGN, XAlign, Y_ALIGN, YAlign, overlay,
+    read_cell_shading, read_shading, read_table_border,
 };
 use crate::reader::{PartReader, val};
 use crate::source_span::SourceSpan;
@@ -409,10 +409,34 @@ pub struct TableProps {
     /// Whether the cells run from right to left (`w:bidiVisual`), the first one at the right
     /// (ECMA-376 Part 1, 17.4.1).
     pub right_to_left: Option<bool>,
-    /// Whether the shading of the whole table gives a fill or a pattern (`w:shd`), with the
-    /// part that sets it. F-Office draws only the shading of the cells, and the layout warns
-    /// of the table's.
-    pub shading: Option<SetIn<bool>>,
+    /// The shading of the whole table (`w:shd`), drawn in the cell-spacing gutters when
+    /// `w:tblCellSpacing` is positive.
+    pub shading: Option<TableShading>,
+}
+
+/// A resolved whole-table shading entry (`w:tblPr/w:shd` or `w:tblPrEx/w:shd`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableShading {
+    /// Explicitly cleared (`w:fill="auto"` or `w:val="nil"`), overriding any table-style fill.
+    Clear,
+    /// A solid or pattern-mixed gutter color.
+    Fill(Color),
+}
+
+impl TableShading {
+    /// Converts a parsed `w:shd` color into a [`TableShading`] entry.
+    pub(crate) fn of(color: Option<Color>) -> Self {
+        color.map_or(Self::Clear, Self::Fill)
+    }
+
+    /// The fill color when this entry paints one.
+    #[must_use]
+    pub const fn color(self) -> Option<Color> {
+        match self {
+            Self::Clear => None,
+            Self::Fill(color) => Some(color),
+        }
+    }
 }
 
 /// A preferred width of a table or a cell (`w:tblW`, `w:tcW`).
@@ -485,15 +509,15 @@ impl TableProps {
     }
 
     /// Whether a table of these properties is laid out as a table of the properties `other`:
-    /// the properties are the same, but for the shading of the whole table, which F-Office
-    /// does not draw.
+    /// the properties are the same, but for the shading of the whole table, which affects only
+    /// cell-spacing gutter fills and not geometry.
     #[must_use]
     pub fn lays_out_as(&self, other: &Self) -> bool {
         if self.shading == other.shading {
             return self == other;
         }
         let same_shading = Self {
-            shading: self.shading.clone(),
+            shading: self.shading,
             ..other.clone()
         };
         *self == same_shading
@@ -521,7 +545,7 @@ impl TableProps {
                 "tblpPr" => props.placement = Some(TablePlacement::read(reader, child)),
                 "bidiVisual" => props.right_to_left = Some(on_off::element(doc, child, W)),
                 "tblCellSpacing" => props.cell_spacing = cell_spacing(reader, child),
-                "shd" => props.shading = Some(SetIn::read(shows_shading(doc, child), reader)),
+                "shd" => props.shading = Some(TableShading::of(read_shading(reader, child))),
                 _ => {}
             }
         }
@@ -730,8 +754,8 @@ pub struct Cell {
     pub deletion: Option<CellDeletion>,
     /// Whether the cell's end-of-cell mark takes no room in the row (`w:hideMark`).
     pub hide_mark: bool,
-    /// Whether the cell's text is fitted into its width (`w:tcFitText`), which F-Office does
-    /// not do; the layout warns of it.
+    /// Whether `w:tcFitText` is set on the cell (used as an autofit grid floor on auto-width
+    /// cells; Word does not apply extra glyph scaling or spacing during layout from `w:tcFitText`).
     pub fit_text: bool,
     /// Whether autofit treats the cell's text and explicit width as unshrinkable (`w:noWrap`).
     pub(crate) no_wrap: bool,
@@ -1124,8 +1148,8 @@ mod tests {
         let plain = table(r#"<w:tblPr><w:jc w:val="center"/></w:tblPr>"#);
         let right = table(r#"<w:tblPr><w:jc w:val="right"/></w:tblPr>"#);
         assert_eq!(
-            shaded.props.shading.as_ref().map(|set| set.value),
-            Some(true)
+            shaded.props.shading,
+            Some(super::TableShading::Fill(Color::Rgb([0xD9, 0xD9, 0xD9])))
         );
         assert_ne!(shaded.props, plain.props);
         assert!(shaded.props.lays_out_as(&plain.props) && plain.props.lays_out_as(&shaded.props));

@@ -1352,8 +1352,9 @@ fn warns_of_each_whole_drawing_that_it_does_not_draw_with_its_part_and_holds_no_
         )
     };
     let group = format!(
-        r#"<wpg:wgp xmlns:wpg="{WPG}" xmlns:mc="{MC}" xmlns:w14="{W14}"><wpg:grpSpPr/>{}{}{ink}<mc:AlternateContent><mc:Choice Requires="w14">{ink}</mc:Choice><mc:Fallback><pic:pic/></mc:Fallback></mc:AlternateContent></wpg:wgp>"#,
+        r#"<wpg:wgp xmlns:wpg="{WPG}" xmlns:mc="{MC}" xmlns:w14="{W14}"><wpg:grpSpPr/>{}{}{}{ink}<mc:AlternateContent><mc:Choice Requires="w14">{ink}</mc:Choice><mc:Fallback><pic:pic/></mc:Fallback></mc:AlternateContent></wpg:wgp>"#,
         frame(r#"<c:chart r:id="chart"/>"#),
+        frame(&chart_ex),
         frame(r#"<dgm:relIds r:dm="data"/>"#),
     );
     let floating_image = r#"<v:shape style="position:absolute;width:10pt;height:10pt"><v:imagedata o:href="picture.png"/></v:shape>"#;
@@ -1380,9 +1381,9 @@ fn warns_of_each_whole_drawing_that_it_does_not_draw_with_its_part_and_holds_no_
     .concat();
     let (_, warnings) = laid_out(&body, &pict(second_vml_shape));
     let want = vec![
-        // A floating chart whose part the package lacks, as an inline one, and a chart of
-        // Office 2016 floating and inline, and a group's chart.
-        (skipped(Drawing::Chart, DOCUMENT, Reason::Unlinked), 1),
+        // A floating chart and a grouped DrawingML chart whose part the package lacks, an Office
+        // 2016 chart floating and inline, and an Office 2016 chart in a group.
+        (skipped(Drawing::Chart, DOCUMENT, Reason::Unlinked), 2),
         (
             skipped(
                 Drawing::Chart,
@@ -1809,9 +1810,9 @@ fn warns_of_the_run_and_cell_properties_that_it_does_not_draw_with_their_part_an
     let body = [
         run("<w:shadow/>"),
         run("<w:dstrike/>"),
-        run(r#"<w:bdr w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#),
         run(r#"<w:em w:val="dot"/>"#),
-        // A strike, and a border of no line, give no warning.
+        // A strike, inline character borders, and cell/run fitText (supported) give no warning.
+        run(r#"<w:bdr w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#),
         run(r#"<w:strike/><w:bdr w:val="nil"/>"#),
         format!(
             r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/><w:tcFitText/></w:tcPr><w:p><w:r><w:t>{TEXT}</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#
@@ -1827,10 +1828,7 @@ fn warns_of_the_run_and_cell_properties_that_it_does_not_draw_with_their_part_an
     let want = vec![
         (feature(DOCUMENT, Feature::TextEffect), 1),
         (feature(DOCUMENT, Feature::DoubleStrike), 1),
-        (feature(DOCUMENT, Feature::TextBorder), 1),
         (feature(DOCUMENT, Feature::EastAsianLayout), 1),
-        (feature(DOCUMENT, Feature::FitText), 1),
-        (feature("word/h1.xml", Feature::FitText), 1),
     ];
     assert_warnings_hold_no_text(&warnings, &want);
 }
@@ -2001,8 +1999,6 @@ fn warns_of_each_unsupported_run_property_with_its_feature() {
         UnsupportedProperty::Emboss => "<w:emboss/>".to_owned(),
         UnsupportedProperty::Imprint => "<w:imprint/>".to_owned(),
         UnsupportedProperty::DoubleStrike => "<w:dstrike/>".to_owned(),
-        UnsupportedProperty::Border => r#"<w:bdr w:val="single" w:sz="4"/>"#.to_owned(),
-        UnsupportedProperty::FitText => r#"<w:fitText w:val="1440" w:id="1"/>"#.to_owned(),
         UnsupportedProperty::Emphasis => r#"<w:em w:val="dot"/>"#.to_owned(),
         UnsupportedProperty::EastAsianLayout => {
             r#"<w:eastAsianLayout w:id="1" w:combine="1"/>"#.to_owned()
@@ -2045,8 +2041,7 @@ fn warns_of_each_unsupported_run_property_with_its_feature() {
 }
 
 #[test]
-fn warns_of_fitted_cells_once_for_each_table_and_part() {
-    use crate::warnings::Feature;
+fn fitted_cells_emit_no_unsupported_warning() {
     let fitted = |fit: &str| {
         format!(
             r#"<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/>{fit}</w:tcPr><w:p><w:r><w:t>{TEXT}</w:t></w:r></w:p></w:tc>"#
@@ -2058,14 +2053,7 @@ fn warns_of_fitted_cells_once_for_each_table_and_part() {
         )
     };
     let two_fitted = table(&fitted("<w:tcFitText/>").repeat(2));
-    assert_eq!(
-        run_feature_warnings(&two_fitted, "", ""),
-        vec![warned_once(DOCUMENT, Feature::FitText)]
-    );
-    assert_eq!(
-        run_feature_warnings(&two_fitted.repeat(2), "", ""),
-        vec![(warned_once(DOCUMENT, Feature::FitText).0, 2)]
-    );
+    assert_eq!(run_feature_warnings(&two_fitted, "", ""), vec![]);
     let unfitted = table(&fitted(r#"<w:tcFitText w:val="0"/>"#).repeat(2));
     assert_eq!(run_feature_warnings(&unfitted, "", ""), vec![]);
 }
@@ -2182,8 +2170,7 @@ fn warned_once(part: &str, feature: crate::warnings::Feature) -> (Warning, u32) 
 }
 
 #[test]
-fn warns_of_a_whole_table_shading_with_its_part_and_no_value_warning() {
-    use crate::warnings::Feature;
+fn table_shading_gives_no_feature_warning_and_warns_only_of_unsupported_patterns() {
     let table = |shading: &str, row_shading: &str| {
         format!(
             r#"<w:tbl><w:tblPr><w:tblStyle w:val="Shaded"/>{shading}</w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tblPrEx>{row_shading}</w:tblPrEx><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>{TEXT}</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#
@@ -2192,25 +2179,14 @@ fn warns_of_a_whole_table_shading_with_its_part_and_no_value_warning() {
     let fill = r#"<w:shd w:val="clear" w:color="auto" w:fill="D9D9D9"/>"#;
     let pattern = r#"<w:shd w:val="pct20" w:color="auto" w:fill="auto"/>"#;
     let stripes = r#"<w:shd w:val="horzStripe" w:color="FF0000" w:fill="auto"/>"#;
-    let shaded = warned_once(DOCUMENT, Feature::TableShading);
-    assert_eq!(
-        feature_and_value_warnings(&table(fill, ""), ""),
-        vec![shaded.clone()]
-    );
-    assert_eq!(
-        feature_and_value_warnings(&table("", pattern), ""),
-        vec![shaded.clone()]
-    );
-    // A pattern of stripes, which a cell's shading draws as its fill alone with a warning of
-    // its value, warns of the table's shading only, once for the table and its part: the
-    // row's shading takes the place of the table's in the row.
-    assert_eq!(
-        feature_and_value_warnings(&table(stripes, stripes), ""),
-        vec![shaded.clone()]
-    );
-    assert_eq!(
-        feature_and_value_warnings(&table("", ""), fill),
-        vec![warned_once("word/styles.xml", Feature::TableShading)]
+    assert_eq!(feature_and_value_warnings(&table(fill, ""), ""), vec![]);
+    assert_eq!(feature_and_value_warnings(&table("", pattern), ""), vec![]);
+    assert_eq!(feature_and_value_warnings(&table("", ""), fill), vec![]);
+    // A pattern of stripes warns of its value, just like cell shading.
+    assert!(
+        feature_and_value_warnings(&table(stripes, ""), "")
+            .iter()
+            .any(|(w, _)| matches!(w, Warning::ValueNotSupported { .. }))
     );
     // No fill and no pattern give no warning.
     for none in [
@@ -2483,48 +2459,22 @@ fn warns_once_for_each_paragraph_aligned_off_the_baseline_with_a_line_of_two_hei
 }
 
 #[test]
-fn warns_once_for_each_paragraph_where_word_would_hang_a_mark() {
-    use crate::warnings::Feature;
+fn does_not_warn_of_hanging_punctuation_where_word_does_not_hang() {
     // Each glyph of the test font is 5 pt wide at 10 pt, and the column is 52 pt wide, so a
-    // line holds ten characters. The default paragraph style gives the text a Chinese language.
+    // line holds ten characters. Without an East Asian default font (Times New Roman here), or
+    // inside a table cell, or with `w:overflowPunct` off, Word wraps without hanging and F-Office
+    // emits no hanging-punctuation warning.
     let normal = r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="Times New Roman" w:cs="Times New Roman"/><w:lang w:eastAsia="zh-CN"/></w:rPr></w:style>"#;
     let page = r#"<w:sectPr><w:pgSz w:w="2880" w:h="2880"/><w:pgMar w:top="360" w:right="360" w:bottom="360" w:left="1480" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr>"#;
     let paragraph = |props: &str, text: &str| {
         format!("<w:p><w:pPr>{props}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
     };
     let warnings = |body: &str| warnings_with_style(&format!("{body}{page}"), normal);
-    // Ten ideographs fill the line, and the comma after them may not start the next line: the
-    // tenth goes to the next line with it, where Word keeps it and hangs the comma. One
-    // warning for each such paragraph.
     let full = "一二三四五六七八九十，";
-    assert_eq!(
-        warnings(&paragraph("", full)),
-        vec![warned_once(DOCUMENT, Feature::HangingPunctuation)]
-    );
-    assert_eq!(
-        warnings(&[paragraph("", full), paragraph("", full)].concat()),
-        vec![(warned_once(DOCUMENT, Feature::HangingPunctuation).0, 2)]
-    );
-    // The warning names the part that sets `w:overflowPunct`: the main document's where no
-    // layer sets it, as above, else the layer's, here the default paragraph style's, and the
-    // paragraph's own over its style's.
-    let hanging_style = normal.replace("<w:rPr>", "<w:pPr><w:overflowPunct/></w:pPr><w:rPr>");
-    let in_style = |props: &str| {
-        warnings_with_style(&format!("{}{page}", paragraph(props, full)), &hanging_style)
-    };
-    assert_eq!(
-        in_style(""),
-        vec![warned_once("word/styles.xml", Feature::HangingPunctuation)]
-    );
-    assert_eq!(
-        in_style("<w:overflowPunct/>"),
-        vec![warned_once(DOCUMENT, Feature::HangingPunctuation)]
-    );
-    // No warning with `w:overflowPunct` off, and none where no mark of the list follows the
-    // full line: an ideograph, which may start the next line, or "…", which may not but does
-    // not hang.
     let off = r#"<w:overflowPunct w:val="0"/>"#;
     for (props, text) in [
+        ("", full),
+        ("<w:overflowPunct/>", full),
         (off, full),
         ("", "一二三四五六七八九十一"),
         ("", "一二三四五六七八九十…"),
@@ -2927,12 +2877,13 @@ fn warns_once_for_each_row_whose_own_alignment_or_cell_spacing_would_move_it() {
 }
 
 #[test]
-fn warns_once_for_each_paragraph_of_an_html_div_with_margins_or_borders() {
+fn warns_once_for_each_paragraph_of_an_html_div_with_borders() {
     use crate::warnings::Feature;
     let web = concat!(
         r#"<w:divs><w:div w:id="1"><w:marLeft w:val="0"/><w:divsChild>"#,
         r#"<w:div w:id="2"><w:marLeft w:val="480"/></w:div></w:divsChild></w:div>"#,
-        r#"<w:div w:id="3"><w:divBdr><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:divBdr></w:div>"#,
+        r#"<w:div w:id="3"><w:divBdr><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:divBdr>"#,
+        r#"<w:divsChild><w:div w:id="4"/></w:divsChild></w:div>"#,
         r#"</w:divs>"#
     );
     let warnings = |body: &str, web: Option<&str>| {
@@ -2946,14 +2897,17 @@ fn warns_once_for_each_paragraph_of_an_html_div_with_margins_or_borders() {
             .collect::<Vec<_>>()
     };
     let div = |id: &str| paragraph_with(&format!(r#"<w:divId w:val="{id}"/>"#));
+    // Margin-only divs (2) are applied and do not warn; bordered divs (3) and their children (4) warn.
     assert_eq!(
-        warnings(&[div("2"), div("3"), div("2")].concat(), Some(web)),
-        vec![(warned_once(DOCUMENT, Feature::HtmlDiv).0, 3)]
+        warnings(&[div("2"), div("3"), div("4")].concat(), Some(web)),
+        vec![(warned_once(DOCUMENT, Feature::HtmlDiv).0, 2)]
     );
-    // None for a div of no margin and no line, for a div that the part lacks, and for a
-    // document without a web settings part.
-    assert_eq!(warnings(&[div("1"), div("9")].concat(), Some(web)), vec![]);
-    assert_eq!(warnings(&div("2"), None), vec![]);
+    // None for a div of no line, for a margin-only div, for a missing div, or without webSettings.
+    assert_eq!(
+        warnings(&[div("1"), div("2"), div("9")].concat(), Some(web)),
+        vec![]
+    );
+    assert_eq!(warnings(&div("3"), None), vec![]);
 }
 
 #[test]
@@ -2999,43 +2953,39 @@ const fn feature_place_in_all(feature: crate::warnings::Feature) -> usize {
         Feature::TextOutlineFill => 6,
         Feature::MathStructure => 7,
         Feature::DoubleStrike => 8,
-        Feature::TextBorder => 9,
-        Feature::FitText => 10,
-        Feature::EastAsianLayout => 11,
-        Feature::AutoHyphenation => 12,
-        Feature::TableShading => 13,
-        Feature::SectionTextDirection => 14,
-        Feature::FootnotePosition => 15,
-        Feature::EndnotePosition => 16,
-        Feature::TextAlignment => 17,
-        Feature::HangingPunctuation => 18,
-        Feature::ParagraphTextDirection => 19,
-        Feature::TurnedTextBox => 20,
-        Feature::MirrorIndents => 21,
-        Feature::GridRightIndent => 22,
-        Feature::FrameOverlap => 23,
-        Feature::TextBoxTightWrap => 24,
-        Feature::RowAlignment => 25,
-        Feature::RowCellSpacing => 26,
-        Feature::HtmlDiv => 27,
-        Feature::GroupTransform(_) => 28,
-        Feature::SymbolExtension => 29,
-        Feature::AlternateChoice => 30,
-        Feature::BidirectionalEmbedding => 31,
-        Feature::Ruby => 32,
-        Feature::PageNumberElement => 33,
-        Feature::DateBlock => 34,
-        Feature::BetweenBorder => 35,
-        Feature::BarBorder => 36,
-        Feature::MathElement => 37,
-        Feature::ChartLabels => 38,
-        Feature::PictureBullet => 39,
-        Feature::NoteMarkInBox => 40,
-        Feature::DataLabels => 41,
-        Feature::SliceOutline => 42,
-        Feature::DisplayUnits => 43,
-        Feature::DisplayUnitLabel => 44,
-        Feature::ContinuationNotice => 45,
+        Feature::EastAsianLayout => 9,
+        Feature::AutoHyphenation => 10,
+        Feature::SectionTextDirection => 11,
+        Feature::FootnotePosition => 12,
+        Feature::EndnotePosition => 13,
+        Feature::TextAlignment => 14,
+        Feature::ParagraphTextDirection => 15,
+        Feature::TurnedTextBox => 16,
+        Feature::MirrorIndents => 17,
+        Feature::GridRightIndent => 18,
+        Feature::FrameOverlap => 19,
+        Feature::TextBoxTightWrap => 20,
+        Feature::RowAlignment => 21,
+        Feature::RowCellSpacing => 22,
+        Feature::HtmlDiv => 23,
+        Feature::GroupTransform(_) => 24,
+        Feature::SymbolExtension => 25,
+        Feature::AlternateChoice => 26,
+        Feature::BidirectionalEmbedding => 27,
+        Feature::Ruby => 28,
+        Feature::PageNumberElement => 29,
+        Feature::DateBlock => 30,
+        Feature::BetweenBorder => 31,
+        Feature::BarBorder => 32,
+        Feature::MathElement => 33,
+        Feature::ChartLabels => 34,
+        Feature::PictureBullet => 35,
+        Feature::NoteMarkInBox => 36,
+        Feature::DataLabels => 37,
+        Feature::SliceOutline => 38,
+        Feature::DisplayUnits => 39,
+        Feature::DisplayUnitLabel => 40,
+        Feature::ContinuationNotice => 41,
     }
 }
 

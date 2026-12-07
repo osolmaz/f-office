@@ -1,12 +1,13 @@
 {
   "name": "@f-office/docs-react",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "React 19 components and composable Google Docs-style UI for F-Office Docs (<FOfficeDocs />, <DocsProvider>, <DocsApp />).",
   "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@10.20.0",
   "sideEffects": [
-    "./dist/styles.css"
+    "./dist/styles.css",
+    "./dist/tokens.css"
   ],
   "repository": {
     "type": "git",
@@ -33,7 +34,12 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./styles.css": "./dist/styles.css"
+    "./http": {
+      "types": "./dist/http.d.ts",
+      "default": "./dist/http.js"
+    },
+    "./styles.css": "./dist/styles.css",
+    "./tokens.css": "./dist/tokens.css"
   },
   "files": [
     "dist",
@@ -42,7 +48,7 @@
     "NOTICE"
   ],
   "dependencies": {
-    "@f-office/docs": "^0.4.1",
+    "@f-office/docs": "^0.5.0",
     "clsx": "^2.1.1",
     "lucide-react": "^1.61.0",
     "radix-ui": "^1.8.1",

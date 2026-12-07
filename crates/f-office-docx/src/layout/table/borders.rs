@@ -575,25 +575,146 @@ impl Layout<'_> {
         if let Some(border) = opening {
             self.border_rect(border, Point { x: x0, y: top }, x1 - x0, Direction::Across);
         }
-        let mut end = match end {
+        let closing_top = match end {
+            OutlineEnd::Row | OutlineEnd::Page(_) => bottom,
+            OutlineEnd::Table => bottom + spacing,
+        };
+        let mut end_y = match end {
             OutlineEnd::Row => bottom,
-            OutlineEnd::Table => {
-                self.closing_line((x0, x1), bottom + spacing, lines.bottom, on_dots)
-            }
-            OutlineEnd::Page(line) => self.closing_line((x0, x1), bottom, line, on_dots),
+            OutlineEnd::Table => self.closing_line((x0, x1), closing_top, lines.bottom, on_dots),
+            OutlineEnd::Page(line) => self.closing_line((x0, x1), closing_top, line, on_dots),
         };
         if on_dots {
-            end = device.snap(end);
+            end_y = device.snap(end_y);
         }
+        self.table_gutters(
+            shape,
+            (index, slots, spacing),
+            (top, bottom, closing_top),
+            (opening, lines.left, lines.right, end),
+        );
         for (border, x) in [(lines.left, first.left), (lines.right, last.right)] {
             if let Some(border) = border {
                 let start = x - border.width.div_toward_zero(2);
                 self.border_rect(
                     border,
                     Point { x: start, y: top },
-                    end - top,
+                    end_y - top,
                     Direction::Down,
                 );
+            }
+        }
+    }
+
+    /// Paints the cell-spacing gutters around each real cell of row `index` when `spacing` is
+    /// positive and the row has a table-level shading fill, strictly inside the table's outer
+    /// borders and outside each cell's own border box.
+    fn table_gutters(
+        &mut self,
+        shape: &Shape,
+        (index, slots, spacing): (usize, &[Slot], Length),
+        (top, bottom, closing_top): (Length, Length, Length),
+        (opening, table_left, table_right, end): (
+            Option<Border>,
+            Option<Border>,
+            Option<Border>,
+            OutlineEnd,
+        ),
+    ) {
+        let Some(color) = (spacing > Length::ZERO && bottom > top)
+            .then(|| shape.grid.table_shading(index))
+            .flatten()
+        else {
+            return;
+        };
+        let device = self.device;
+        let sy0 = opening.map_or_else(|| device.snap(top), |b| border_drawn_end(&device, b, top));
+        let sy1 = device.snap(closing_top);
+        if sy1 <= sy0 {
+            return;
+        }
+        let content_bottom = bottom - Shape::bottoms(slots);
+        let min_left = slots.iter().map(|s| s.left).min().unwrap_or(Length::ZERO);
+        let max_right = slots.iter().map(|s| s.right).max().unwrap_or(Length::ZERO);
+        let outer_left = table_left.map_or_else(
+            || device.snap(min_left),
+            |b| border_drawn_end(&device, b, min_left - b.width.div_toward_zero(2)),
+        );
+        let outer_right = table_right.map_or_else(
+            || device.snap(max_right),
+            |b| device.snap(max_right - b.width.div_toward_zero(2)),
+        );
+        let band = GutterBand {
+            top,
+            content_bottom,
+            sy0,
+            sy1,
+            min_left,
+            max_right,
+            outer_left,
+            outer_right,
+            row_continues: matches!(end, OutlineEnd::Row),
+            color,
+        };
+        for slot in slots {
+            self.cell_gutters(slot, band);
+        }
+    }
+
+    /// Paints the up to four non-overlapping cell-spacing gutter rectangles around one `slot`.
+    fn cell_gutters(&mut self, slot: &Slot, band: GutterBand) {
+        let Some(gaps) = slot.gaps else {
+            return;
+        };
+        let device = self.device;
+        let place = self.cell_box_place(slot, gaps, (band.top, band.content_bottom));
+        let sx0 = if slot.left == band.min_left {
+            band.outer_left
+        } else {
+            device.snap(slot.left)
+        };
+        let sx1 = if slot.right == band.max_right {
+            band.outer_right
+        } else {
+            device.snap(slot.right)
+        };
+        let bx0 = device.snap(place.left);
+        let bx1 = slot.borders.right.map_or_else(
+            || device.snap(place.right),
+            |b| border_drawn_end(&device, b, place.right_line),
+        );
+        let by0 = device.snap(place.top);
+        let by1 = slot.borders.bottom.map_or_else(
+            || device.snap(place.bottom),
+            |b| border_drawn_end(&device, b, place.bottom_line),
+        );
+        let open_above = slot.joined_above();
+        let open_below = slot.merged_below && band.row_continues;
+        let vy0 = if open_above {
+            band.sy0
+        } else {
+            by0.clamp(band.sy0, band.sy1)
+        };
+        let vy1 = if open_below {
+            band.sy1
+        } else {
+            by1.clamp(vy0, band.sy1)
+        };
+        let rects = [
+            (!open_above).then_some((sx0, band.sy0, sx1, vy0)),
+            (!open_below).then_some((sx0, vy1, sx1, band.sy1)),
+            Some((sx0, vy0, bx0.min(sx1), vy1)),
+            Some((bx1.max(sx0), vy0, sx1, vy1)),
+        ];
+        for (x0, y0, x1, y1) in rects.into_iter().flatten() {
+            if x1 > x0 && y1 > y0 {
+                self.items.push(Item::Rect(Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                    color: band.color,
+                }));
             }
         }
     }
@@ -1595,6 +1716,31 @@ fn cut(b: Edges<Length>, squares: &SquareOrder, direction: Direction) -> Vec<Edg
         .into_iter()
         .map(|span| along(b, span, direction))
         .collect()
+}
+
+/// The row-level geometry shared by the cell-spacing gutters of one row.
+#[derive(Clone, Copy)]
+struct GutterBand {
+    top: Length,
+    content_bottom: Length,
+    sy0: Length,
+    sy1: Length,
+    min_left: Length,
+    max_right: Length,
+    outer_left: Length,
+    outer_right: Length,
+    row_continues: bool,
+    color: Rgb,
+}
+
+/// The far edge on `device` of the lines of `border` drawn starting at `start`.
+fn border_drawn_end(device: &Device, border: Border, start: Length) -> Length {
+    border
+        .lines()
+        .into_iter()
+        .map(|(offset, thick)| device.snap(start + offset) + device.table_line_thickness(thick))
+        .max()
+        .unwrap_or_else(|| device.snap(start))
 }
 
 /// Where the lines of a cell's own box lie: the box's outer edges, and the left edge of its

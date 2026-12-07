@@ -111,7 +111,7 @@ pub(crate) struct LayoutState {
     open_frame: Option<PartFrame>,
     new_page_space: NewPageSpace,
     last_bar: Option<(usize, usize)>,
-    text_part: ((usize, usize), u32),
+    text_part: ((usize, usize), (u32, u32)),
     text_piece_length: Option<usize>,
     section_index: SectionIndex,
     section_first_page: usize,

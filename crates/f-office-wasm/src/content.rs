@@ -1,9 +1,10 @@
 //! What a viewer reads from a document besides its drawn pages: the fonts that its text asks
-//! for, the text runs of a page and the outline of its headings.
+//! for, the text runs of a page and the first page of a paragraph. The outline of its headings
+//! comes from the engine ([`f_office::Document::outline`]).
 
 use std::ops::Range;
 
-use f_office::{Address, Page, TextBlock, TextBlockKind, Warning, Warnings};
+use f_office::{Address, Page, TextBlock, Warning, Warnings};
 use f_office_fonts::FontDb;
 use f_office_paint::{GlyphRun, Painted};
 
@@ -143,36 +144,7 @@ fn text_run(run: &GlyphRun, fonts: &FontDb) -> Option<TextRun> {
     })
 }
 
-pub use f_office_docs::OutlineEntry;
-
-/// The headings of `blocks` in the order of the document, each with a line on a page and a text
-/// that is not empty: the paragraphs that the body's table of contents lists, at the level that
-/// it gives them ([`TextBlock::toc_level`]), or, when it lists none, the paragraphs with an
-/// outline level.
-pub(crate) fn outline(blocks: &[TextBlock]) -> Vec<OutlineEntry> {
-    let by_toc = blocks.iter().any(|block| block.toc_level.is_some());
-    blocks
-        .iter()
-        .filter_map(|block| {
-            let level = if by_toc {
-                block.toc_level
-            } else {
-                block.outline_level
-            }?;
-            let TextBlockKind::Paragraph { text, .. } = &block.kind else {
-                return None;
-            };
-            let text = text.replace(['\t', '\n'], " ").trim().to_owned();
-            let page = *block.page_indices.as_ref()?.start();
-            (!text.is_empty()).then(|| OutlineEntry {
-                level,
-                text,
-                page: u32::try_from(page).unwrap_or(u32::MAX),
-                address: block.address.clone(),
-            })
-        })
-        .collect()
-}
+pub use f_office::OutlineEntry;
 
 /// The first page of the block of `blocks` whose address is the longest start of `address`,
 /// among those on a page.

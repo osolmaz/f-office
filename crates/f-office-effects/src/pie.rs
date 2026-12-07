@@ -42,7 +42,7 @@ pub(crate) fn rim_point(
     let camera = camera::Camera::fitted(size, pie)?;
     let (sin, _) = trig::sin_cos(angle.0);
     let radius = (1.0 + f64::from(explosion) / 100.0) * camera.slice_radius;
-    let z = if sin > 0.0 {
+    let z = if sin >= 0.0 {
         camera.z_bottom
     } else {
         camera.z_top

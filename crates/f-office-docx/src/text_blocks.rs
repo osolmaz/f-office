@@ -129,14 +129,16 @@ impl Address {
 
     /// The address of a block of a story or a cell that holds the steps of `self`, the block
     /// itself named by `step`.
-    pub(crate) fn then(&self, step: AddressStep) -> Self {
+    #[must_use]
+    pub fn then(&self, step: AddressStep) -> Self {
         let mut steps = self.steps.clone();
         steps.push(step);
         Self { steps }
     }
 
     /// The address of the block `step` of the body.
-    pub(crate) fn top(step: AddressStep) -> Self {
+    #[must_use]
+    pub fn top(step: AddressStep) -> Self {
         Self { steps: vec![step] }
     }
 
@@ -718,6 +720,7 @@ fn paragraph_text(paragraph: &Paragraph) -> String {
             | Content::MathBar(_)
             | Content::MathSlash(_)
             | Content::MathLimit(_)
+            | Content::MathNary(_)
             | Content::GroupChr(_)
             | Content::MathBox(_)
             | Content::Scripts(_)

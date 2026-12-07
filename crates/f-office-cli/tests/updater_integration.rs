@@ -580,7 +580,6 @@ fn falls_back_to_sha256sums_when_latest_json_fails_or_is_invalid() {
     let target = host_target_triple();
     let filename = archive_filename(NEXT_VERSION, target);
     let archive = package_archive(target, &fixtures().valid_v9);
-    let sha = sha256_hex(&archive);
 
     for bad_primary in [
         MockReply::Static {
@@ -600,28 +599,7 @@ fn falls_back_to_sha256sums_when_latest_json_fails_or_is_invalid() {
         let install_dir = work.path().join("bin");
         let cache_dir = work.path().join("cache");
         let (exe, _orig) = install_real_foffice(&install_dir);
-
-        let mut routes = HashMap::new();
-        routes.insert("/releases/latest.json".to_owned(), bad_primary);
-        routes.insert(
-            "/SHA256SUMS.txt".to_owned(),
-            MockReply::Static {
-                status: 200,
-                content_type: "text/plain",
-                body: format!("{sha}  {filename}\n").into_bytes(),
-                delay: Duration::ZERO,
-            },
-        );
-        routes.insert(
-            format!("/{filename}"),
-            MockReply::Static {
-                status: 200,
-                content_type: "application/octet-stream",
-                body: archive.clone(),
-                delay: Duration::ZERO,
-            },
-        );
-        let server = MockReleaseServer::start(routes);
+        let server = MockReleaseServer::start(sha256sums_routes(bad_primary, &filename, &archive));
 
         let out = run_installed(&exe, &["update"], &server.base_url, &cache_dir, &[]);
         assert!(
@@ -631,6 +609,70 @@ fn falls_back_to_sha256sums_when_latest_json_fails_or_is_invalid() {
         );
         assert_eq!(binary_version(&exe), format!("foffice {NEXT_VERSION}"));
     }
+}
+
+/// The routes of a server whose manifest answers `primary`, and whose `SHA256SUMS.txt` names
+/// `archive` as `filename`.
+fn sha256sums_routes(
+    primary: MockReply,
+    filename: &str,
+    archive: &[u8],
+) -> HashMap<String, MockReply> {
+    let sha = sha256_hex(archive);
+    let mut routes = HashMap::new();
+    routes.insert("/releases/latest.json".to_owned(), primary);
+    routes.insert(
+        "/SHA256SUMS.txt".to_owned(),
+        MockReply::Static {
+            status: 200,
+            content_type: "text/plain",
+            body: format!("{sha}  {filename}\n").into_bytes(),
+            delay: Duration::ZERO,
+        },
+    );
+    routes.insert(
+        format!("/{filename}"),
+        MockReply::Static {
+            status: 200,
+            content_type: "application/octet-stream",
+            body: archive.to_vec(),
+            delay: Duration::ZERO,
+        },
+    );
+    routes
+}
+
+#[test]
+fn background_update_installs_nothing_when_only_sha256sums_answers() {
+    let target = host_target_triple();
+    let filename = archive_filename(NEXT_VERSION, target);
+    let archive = package_archive(target, &fixtures().valid_v9);
+    let work = tempfile::tempdir().expect("work dir");
+    let install_dir = work.path().join("bin");
+    let cache_dir = work.path().join("cache");
+    let (exe, original_bytes) = install_real_foffice(&install_dir);
+    let unavailable = MockReply::Static {
+        status: 502,
+        content_type: "text/plain",
+        body: b"bad gateway".to_vec(),
+        delay: Duration::ZERO,
+    };
+    let server = MockReleaseServer::start(sha256sums_routes(unavailable, &filename, &archive));
+
+    let background = run_installed(
+        &exe,
+        &["update", "--background"],
+        &server.base_url,
+        &cache_dir,
+        &[],
+    );
+    assert!(background.status.success());
+    assert_eq!(fs::read(&exe).expect("read"), original_bytes);
+    // The check counts as failed, so the next one comes after the short wait of a failure.
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(cache_dir.join("update-state.json")).expect("state"))
+            .expect("state JSON");
+    assert!(state["last_error_unix"].is_u64(), "{state}");
 }
 
 #[test]
@@ -885,7 +927,13 @@ fn background_auto_update_skips_mcp_and_throttles_within_ttl() {
     let server = start_standard_server(NEXT_VERSION, 1, None, archive, None, Duration::ZERO);
 
     // `foffice mcp` with immediate EOF on stdin must never trigger background update checks.
-    let mcp = run_installed(&exe, &["mcp"], &server.base_url, &cache_dir, &[]);
+    let mcp = run_installed(
+        &exe,
+        &["mcp", "--standalone"],
+        &server.base_url,
+        &cache_dir,
+        &[],
+    );
     let _ = mcp.status;
     thread::sleep(Duration::from_millis(200));
     assert_eq!(server.request_count(), 0);

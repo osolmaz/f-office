@@ -66,6 +66,19 @@ impl PreparedDocx {
         self.parsed.body.blocks.len()
     }
 
+    /// Returns the document's body text blocks without running page layout (page spans are `None`).
+    #[must_use]
+    pub fn text_blocks(&self) -> Vec<TextBlock> {
+        crate::text_blocks::text_blocks(
+            &self.parsed.body.blocks,
+            &[],
+            (
+                &self.parsed.styles,
+                self.parsed.body.table_of_contents.as_ref(),
+            ),
+        )
+    }
+
     /// Quickly scans the parsed document for `(asked, tried)` font needs without running a dummy
     /// full-document layout pass.
     ///
@@ -359,6 +372,7 @@ fn scan_run_item(
         | Content::MathBar(_)
         | Content::MathSlash(_)
         | Content::MathLimit(_)
+        | Content::MathNary(_)
         | Content::GroupChr(_)
         | Content::MathBox(_)
         | Content::Scripts(_) => (false, true),
@@ -514,6 +528,8 @@ impl IncrementalLayout {
             earlier: std::mem::take(&mut self.earlier),
             deleted_cell_label: parsed.deleted_cell_label,
             art,
+            markup_mode: parsed.reader.effective_markup_mode(),
+            proofing_languages: parsed.proofing_languages.as_deref(),
         };
         let stories = context.for_stories();
         let shaper_settings =
@@ -693,12 +709,16 @@ impl IncrementalLayout {
             (&parsed.paragraph_ids, parsed.reader),
             html_divs_cache,
         );
+        let raw_revisions = std::mem::take(&mut parsed.revisions);
+        let raw_comments = std::mem::take(&mut parsed.raw_comments);
+        let markup_mode = parsed.reader.effective_markup_mode();
         let laid_out = {
             let font_choice = FontChoice::of(&effective, &self.prepared.profile);
             let laid_out = LaidOut::of(
                 taken,
                 (&parsed.body, &parsed.styles, paragraphs),
                 (html_divs, &font_choice, self.prepared.profile.writer()),
+                (raw_revisions, raw_comments, markup_mode),
                 warnings,
             )?;
             laid_out.map(|lo| LaidOut {

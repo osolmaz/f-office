@@ -61,6 +61,7 @@ impl ParagraphDirection {
 mod accents;
 mod bars;
 mod border_boxes;
+mod fit_text;
 mod gap_minimums;
 mod group_chrs;
 mod grown_delimiters;
@@ -68,6 +69,7 @@ mod horizontal_rules;
 mod hyphen_points;
 mod limits;
 mod matrices;
+mod nary;
 mod radicals;
 mod scripts;
 mod slashes;
@@ -195,6 +197,57 @@ struct Pending {
     /// Whether the first text of this pending batch began at the head of its `<w:r>` (false
     /// after an in-run tab or line break).
     starts_at_run_head: bool,
+    /// Initial UTF-16 offset into the current text piece (`1` when continuing immediately after a
+    /// `w:tab` with matching properties, revision IDs, and run record in the same text buffer).
+    in_run_start: u32,
+}
+
+/// The run identity of a preceding tab (`w:tab`) whose 1 UTF-16 code unit starts the text-piece
+/// count for immediately following text in the same text buffer.
+struct TabPrefix {
+    props: RunProps,
+    revisions: [Option<u32>; 3],
+    record: RunRecord,
+}
+
+impl TabPrefix {
+    /// Whether text in `run` with resolved `props` continues this tab's text piece at offset 1.
+    fn matches(&self, props: &RunProps, run: &Run, reading: RevisionReading) -> bool {
+        !run.starts_buffer
+            && self.props.joins(props)
+            && self.revisions == reading.read(run.revisions)
+            && self.record == run.record
+    }
+
+    /// Updates `slot` after measuring a `content` item of `run` with resolved `props`.
+    fn update(
+        slot: &mut Option<Self>,
+        content: &Content,
+        props: &RunProps,
+        run: &Run,
+        quirks: &crate::quirks::Quirks,
+    ) {
+        match content {
+            Content::Text(_) => *slot = None,
+            Content::Tab => {
+                *slot = Some(Self {
+                    props: props.clone(),
+                    revisions: RevisionReading::of(quirks).read(run.revisions),
+                    record: run.record.clone(),
+                });
+            }
+            Content::FieldMark
+            | Content::HyperlinkEdge
+            | Content::ControlEdge
+            | Content::RemovedEdge => {
+                if decisions::starts_text_object(quirks, content) {
+                    *slot = None;
+                }
+            }
+            _ if decisions::ends_text(quirks, content) => *slot = None,
+            _ => {}
+        }
+    }
 }
 
 /// Gives the glyphs of joined text the indexes of their runs: `firsts` holds the index of the
@@ -228,6 +281,75 @@ fn name_runs(pieces: &mut [Piece], from: usize, run: u32) {
         {
             glyph.place.run = Some(run);
         }
+    }
+}
+
+/// Script/font-side class tracked by [`SideSpanState`] for mode-15 256-char sub-piece restarts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanSide {
+    Open,
+    Other,
+    HighAnsi,
+    Complex,
+}
+
+impl From<crate::text::FontSide> for SpanSide {
+    fn from(side: crate::text::FontSide) -> Self {
+        match side {
+            crate::text::FontSide::Open => Self::Open,
+            // East Asian sub-pieces do not reset here.
+            crate::text::FontSide::Other | crate::text::FontSide::EastAsian => Self::Other,
+            crate::text::FontSide::HighAnsi => Self::HighAnsi,
+        }
+    }
+}
+
+/// Tracks font-side, complex-script, and non-Latin-1 emoji transitions within a run for mode-15
+/// 256-char sub-piece restarts (`TextPlace::in_side`).
+struct SideSpanState {
+    splits_sides: bool,
+    prev_side: SpanSide,
+    prev_emoji: bool,
+}
+
+impl SideSpanState {
+    const fn new(device: &crate::grid::Device) -> Self {
+        Self {
+            splits_sides: !matches!(
+                device.writer_side(crate::text::FontSide::Other),
+                crate::text::FontSide::Open
+            ),
+            prev_side: SpanSide::Open,
+            prev_emoji: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.prev_side = SpanSide::Open;
+        self.prev_emoji = false;
+    }
+
+    /// Advances over `glyph` and returns whether `in_side` restarts at `glyph`.
+    fn step(&mut self, glyph: &crate::text::Glyph, all_complex: bool) -> bool {
+        if !self.splits_sides {
+            return false;
+        }
+        let side = if !all_complex && crate::text::is_complex_script(glyph.ch) {
+            SpanSide::Complex
+        } else if glyph.ch == ' ' && !all_complex {
+            SpanSide::Other
+        } else {
+            SpanSide::from(glyph.side)
+        };
+        let emoji = crate::character_class::is_emoji_above_latin_1(glyph.ch);
+        let side_changed =
+            side != SpanSide::Open && self.prev_side != SpanSide::Open && side != self.prev_side;
+        let restart = emoji || self.prev_emoji || side_changed;
+        if !emoji && side != SpanSide::Open {
+            self.prev_side = side;
+        }
+        self.prev_emoji = emoji;
+        restart
     }
 }
 
@@ -401,6 +523,14 @@ impl Pending {
         }
     }
 
+    /// Sets the initial UTF-16 offset into the current text piece (`1` after a matching `w:tab`).
+    fn with_in_run_start(self, in_run_start: u32) -> Self {
+        Self {
+            in_run_start,
+            ..self
+        }
+    }
+
     /// The text `text` with the properties `props`, which no other text joins: the value
     /// of a field that layout computes.
     fn alone(props: &RunProps, text: String) -> Self {
@@ -418,6 +548,7 @@ impl Pending {
             class: props.bidi_class,
             runs: Vec::new(),
             starts_at_run_head: true,
+            in_run_start: 0,
         }
     }
 }
@@ -439,7 +570,8 @@ fn set_classes(pieces: &mut [Piece], classes: &[(usize, Option<BidiLanguageClass
 fn utf16_length(piece: &Piece) -> u32 {
     match piece {
         Piece::Glyph(glyph) => u32::try_from(glyph.ch.len_utf16()).unwrap_or(1),
-        Piece::Shift(_)
+        Piece::BorderPad(_)
+        | Piece::Shift(_)
         | Piece::Advance(_)
         | Piece::Bar { .. }
         | Piece::Vinculum { .. }
@@ -448,15 +580,23 @@ fn utf16_length(piece: &Piece) -> u32 {
     }
 }
 
+/// How a stack of two parts aligns the narrower part within the wider part's width.
+#[derive(Clone, Copy)]
+enum StackAlign {
+    Left,
+    Center,
+    Right,
+}
+
 /// A stack whose end is still to come: the index of its bar, if it has one, with the gap
 /// minimum that its parts keep from it, of the shift before its first part, and of the shift
-/// before its second part, whether it centers the narrower part, and how far its first part
+/// before its second part, how it aligns the narrower part, and how far its first part
 /// starts left of its second, in half-EMUs.
 pub(super) struct OpenStack {
     bar: Option<(usize, GapMinimum)>,
     first: usize,
     second: Option<usize>,
-    centered: bool,
+    align: StackAlign,
     lead: Length,
 }
 
@@ -494,7 +634,11 @@ pub(super) fn stack(
                 bar,
                 first: pieces.len(),
                 second: None,
-                centered,
+                align: if centered {
+                    StackAlign::Center
+                } else {
+                    StackAlign::Left
+                },
                 lead: Length::ZERO,
             });
             pieces.push(Piece::Shift(Length::ZERO));
@@ -505,8 +649,19 @@ pub(super) fn stack(
                 bar: None,
                 first: pieces.len(),
                 second: None,
-                centered: false,
+                align: StackAlign::Left,
                 lead,
+            });
+            pieces.push(Piece::Shift(Length::ZERO));
+            None
+        }
+        StackMark::StartRight => {
+            open.push(OpenStack {
+                bar: None,
+                first: pieces.len(),
+                second: None,
+                align: StackAlign::Right,
+                lead: Length::ZERO,
             });
             pieces.push(Piece::Shift(Length::ZERO));
             None
@@ -532,12 +687,10 @@ pub(super) fn stack(
             let (first, first_past) = width(stack.first + 1..middle);
             let (second, second_past) = width((middle + 1).min(end)..end);
             let wide = (first + first_past).max(second + second_past);
-            let before = |part: Length| {
-                if stack.centered {
-                    (wide - part).div_toward_zero(2)
-                } else {
-                    Length::ZERO
-                }
+            let before = |part: Length| match stack.align {
+                StackAlign::Left => Length::ZERO,
+                StackAlign::Center => (wide - part).div_toward_zero(2),
+                StackAlign::Right => wide - part,
             };
             let (before_first, before_second) = (
                 before(first + first_past) - stack.lead,
@@ -581,7 +734,16 @@ const fn is_space_transparent(piece: &Piece) -> bool {
             | Piece::DropDownEnd(_)
             | Piece::Comment(_)
             | Piece::Anchor(_)
+            | Piece::DisplayLine(_)
             | Piece::Strut(_)
+    )
+}
+
+/// Whether `content` ends the current `w:br`-delimited line segment.
+const fn is_line_segment_break(content: &Content) -> bool {
+    matches!(
+        content,
+        Content::LineBreak | Content::ClearingBreak | Content::PageBreak | Content::ColumnBreak
     )
 }
 
@@ -599,11 +761,7 @@ const fn is_space_leader_break(piece: &Piece) -> bool {
     )
 }
 
-/// The indexes of the spaces (U+0020) and no-break spaces (U+00A0) of a paragraph's `pieces`
-/// that `w:balanceSingleByteDoubleByteWidth` balances when the document's `w:docDefaults` enables
-/// space balancing:
-///
-/// A space position returned by [`balanced_spaces`].
+/// A space position returned by [`balanced_spaces_with_fields`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BalancedSpace {
     pub(super) index: usize,
@@ -611,19 +769,43 @@ pub(super) struct BalancedSpace {
     pub(super) between_east_asian: bool,
 }
 
-/// The balanced spaces of `pieces` under `w:balanceSingleByteDoubleByteWidth`:
-/// - Any run of two or more plain spaces (or plain spaces mixed with no-break spaces).
-/// - A single plain space at the start of the paragraph, immediately after a line/page/column
-///   break or tab, or adjacent to an East Asian character.
-/// - A run of two or more no-break spaces immediately preceded by a non-East-Asian character.
+#[cfg(test)]
 pub(super) fn balanced_spaces(pieces: &[Piece]) -> Vec<BalancedSpace> {
+    balanced_spaces_with_fields(pieces, &[])
+}
+
+/// The balanced spaces of `pieces` under `w:balanceSingleByteDoubleByteWidth`:
+/// - Any run of two or more plain spaces (or plain spaces mixed with no-break spaces) in LTR runs.
+/// - A single plain space in an LTR run at the start of the paragraph, immediately after a
+///   line/page/column break or tab, adjacent to an East Asian character, or adjacent to any piece
+///   index inside `page_fields` (dynamic `Content::PageNumber` / `Content::PageCount` fields in
+///   headers or footers).
+/// - A run of two or more no-break spaces, or a single no-break space at paragraph end or before a
+///   line/page/column break, in an LTR run immediately preceded by a non-East-Asian character.
+/// - A contiguous prefix of no-break spaces (`U+00A0`) at the start of a run (`starts_run == true`,
+///   e.g. after a `w:rsidR`/`w:rsidRPr` or `w:rPr` boundary) is not balanced, even inside a
+///   qualifying space run; once a non-no-break-space glyph (such as a plain space) appears in that
+///   run, subsequent no-break spaces in the same run balance normally.
+/// - Spaces in right-to-left (`w:rtl`) runs are not balanced.
+pub(super) fn balanced_spaces_with_fields(
+    pieces: &[Piece],
+    page_fields: &[std::ops::Range<usize>],
+) -> Vec<BalancedSpace> {
     let glyph_at = |at: usize| match pieces.get(at) {
         Some(Piece::Glyph(glyph)) if !glyph.part => Some(glyph),
         _ => None,
     };
-    let is_plain = |g: &crate::text::Glyph| g.ch == ' ' && g.space == SpaceKind::Free;
-    let is_space_like = |g: &crate::text::Glyph| is_plain(g) || g.ch == '\u{00A0}';
+    let is_plain = |g: &crate::text::Glyph| {
+        g.ch == ' '
+            && g.space == SpaceKind::Free
+            && g.direction == crate::text::RunDirection::LeftToRight
+    };
+    let is_space_like = |g: &crate::text::Glyph| {
+        is_plain(g) || (g.ch == '\u{00A0}' && g.direction == crate::text::RunDirection::LeftToRight)
+    };
     let is_east_asian = |g: &crate::text::Glyph| CharacterClass::EastAsianFont.contains(g.ch);
+    let in_page_field =
+        |at: Option<usize>| at.is_some_and(|i| page_fields.iter().any(|range| range.contains(&i)));
 
     let mut found = Vec::new();
     let mut start = 0;
@@ -635,11 +817,13 @@ pub(super) fn balanced_spaces(pieces: &[Piece]) -> Vec<BalancedSpace> {
         let end = (start..pieces.len())
             .find(|&at| !glyph_at(at).is_some_and(is_space_like))
             .unwrap_or(pieces.len());
-        let prev_piece = (0..start)
+        let prev_idx = (0..start)
             .rev()
-            .find_map(|at| pieces.get(at).filter(|p| !is_space_transparent(p)));
-        let next_piece =
-            (end..pieces.len()).find_map(|at| pieces.get(at).filter(|p| !is_space_transparent(p)));
+            .find(|&at| pieces.get(at).is_some_and(|p| !is_space_transparent(p)));
+        let next_idx = (end..pieces.len())
+            .find(|&at| pieces.get(at).is_some_and(|p| !is_space_transparent(p)));
+        let prev_piece = prev_idx.and_then(|at| pieces.get(at));
+        let next_piece = next_idx.and_then(|at| pieces.get(at));
         let prev_glyph = match prev_piece {
             Some(Piece::Glyph(g)) => Some(g),
             _ => None,
@@ -649,24 +833,61 @@ pub(super) fn balanced_spaces(pieces: &[Piece]) -> Vec<BalancedSpace> {
             _ => None,
         };
         let after_start_or_break = prev_piece.is_none_or(is_space_leader_break);
+        let before_end_or_break = next_piece.is_none_or(|piece| {
+            matches!(
+                piece,
+                Piece::LineBreak(_) | Piece::PageBreak | Piece::ColumnBreak | Piece::Clear
+            )
+        });
         let has_plain = (start..end).any(|at| glyph_at(at).is_some_and(is_plain));
         let prev_ea = prev_glyph.is_some_and(is_east_asian);
         let next_ea = next_glyph.is_some_and(is_east_asian);
         let balanced = if has_plain {
-            end - start >= 2 || after_start_or_break || prev_ea || next_ea
+            end - start >= 2
+                || after_start_or_break
+                || prev_ea
+                || next_ea
+                || in_page_field(prev_idx)
+                || in_page_field(next_idx)
         } else {
-            end - start >= 2 && prev_glyph.is_some_and(|g| !is_east_asian(g))
+            (end - start >= 2 || before_end_or_break)
+                && prev_glyph.is_some_and(|g| !is_east_asian(g))
         };
         if balanced {
             let between_east_asian = end - start == 1 && has_plain && prev_ea && next_ea;
-            found.extend((start..end).map(|index| BalancedSpace {
-                index,
-                between_east_asian,
-            }));
+            push_balanced_span(pieces, start..end, between_east_asian, &mut found);
         }
         start = end;
     }
     found
+}
+
+/// Appends the qualifying indices of a balanced space span `range` to `found`, skipping any
+/// contiguous prefix of no-break spaces (`U+00A0`) at the start of a run (`starts_run == true`).
+fn push_balanced_span(
+    pieces: &[Piece],
+    range: std::ops::Range<usize>,
+    between_east_asian: bool,
+    found: &mut Vec<BalancedSpace>,
+) {
+    let mut run_leading_nbsp = false;
+    for index in range {
+        let Some(Piece::Glyph(glyph)) = pieces.get(index) else {
+            continue;
+        };
+        if glyph.ch == '\u{00A0}' {
+            run_leading_nbsp |= glyph.starts_run;
+            if run_leading_nbsp {
+                continue;
+            }
+        } else {
+            run_leading_nbsp = false;
+        }
+        found.push(BalancedSpace {
+            index,
+            between_east_asian,
+        });
+    }
 }
 
 /// The indexes of the spaces (U+0020) of a paragraph's `pieces` that stand next to an East
@@ -709,6 +930,48 @@ fn fix_unicode_spaces(pieces: &mut [Piece]) {
             && glyph.space == SpaceKind::Free
         {
             glyph.space = SpaceKind::Fixed;
+        }
+    }
+}
+
+/// Whether `content` is a math structure boundary handled by [`OpenStructures`].
+const fn is_math_structure(content: &Content) -> bool {
+    matches!(
+        content,
+        Content::Radical(_)
+            | Content::Accent(_)
+            | Content::MathBar(_)
+            | Content::MathSlash(_)
+            | Content::MathLimit(_)
+            | Content::MathNary(_)
+            | Content::GroupChr(_)
+            | Content::MathBox(_)
+            | Content::Matrix(_)
+            | Content::Scripts(_)
+    )
+}
+
+/// Tracks the piece slots immediately before and after each inline equation (`m:oMath`) in a
+/// paragraph so adjacent ordinary spaces can be marked [`SpaceKind::BalancedShrink`] when the
+/// document has an East Asian default font.
+#[derive(Default)]
+struct EquationEdges {
+    inside: bool,
+    slots: Vec<usize>,
+}
+
+impl EquationEdges {
+    /// Marks ordinary spaces immediately before or after an inline equation as
+    /// [`SpaceKind::BalancedShrink`] so justified lines expand them in Phase 3 rather than Phase 1.
+    fn apply(&self, pieces: &mut [Piece]) {
+        for &at in &self.slots {
+            if let Some(Piece::Glyph(glyph)) = pieces.get_mut(at)
+                && glyph.ch == ' '
+                && !glyph.label
+                && matches!(glyph.space, SpaceKind::Free | SpaceKind::BalancedStretch)
+            {
+                glyph.space = SpaceKind::BalancedShrink;
+            }
         }
     }
 }
@@ -818,6 +1081,7 @@ fn draws_text(content: &Content) -> bool {
         | Content::MathBar(_)
         | Content::MathSlash(_)
         | Content::MathLimit(_)
+        | Content::MathNary(_)
         | Content::GroupChr(_)
         | Content::MathBox(_)
         | Content::Scripts(_)
@@ -953,6 +1217,7 @@ impl Layout<'_> {
             .spacing_line_pitch
             .unwrap_or(params::SPACING_LINE_UNIT);
         props.resolve_line_spacing(line_unit);
+        self.apply_div_indents(&mut props);
         let label_shift = label
             .as_ref()
             .map_or(Length::ZERO, |label| self.label_shift(label, &run, &props));
@@ -962,6 +1227,21 @@ impl Layout<'_> {
             label,
             label_shift,
             run_on: super::paragraph::RunOn::Alone,
+        }
+    }
+
+    /// Adds cumulative horizontal HTML `w:div` margins (`w:marLeft`, `w:marRight`) from
+    /// `word/webSettings.xml` to a paragraph's left and right indents.
+    fn apply_div_indents(&self, props: &mut ParaProps) {
+        let Some(div) = &props.div else {
+            return;
+        };
+        let (left, right) = self.context.html_divs.indents(div.value);
+        if left != Length::ZERO {
+            props.indent_left = Some(props.indent_left.unwrap_or(Length::ZERO) + left);
+        }
+        if right != Length::ZERO {
+            props.indent_right = Some(props.indent_right.unwrap_or(Length::ZERO) + right);
         }
     }
 
@@ -1451,7 +1731,7 @@ impl Layout<'_> {
             self.east_asian_word_wrap_off(&resolved.props, resolved.run.east_asian_script());
         let word_wrap_off_balance = word_wrap_off
             && self.settings.full_width_spacing == crate::styles::FullWidthSpacing::Twice;
-        let (measured, off_grid) = self.measure_with_off_grid(
+        let (measured, off_grid, fit_runs) = self.measure_with_off_grid(
             paragraph,
             (base_run, resolved.lead_bases()),
             behind,
@@ -1466,6 +1746,7 @@ impl Layout<'_> {
         let runs = std::mem::replace(&mut self.hyphen_runs, outer);
         self.number_context = previous;
         self.auto_space(&mut pieces, resolved, &off_grid);
+        fit_text::apply(&mut self.shaper, &mut pieces, offset, &fit_runs);
         self.stretching_no_break_spaces(pieces.get_mut(offset..).unwrap_or_default());
         if let (Some(rules), Some(runs)) = (rules, runs) {
             pieces = hyphen_points::with_points(pieces, offset, &runs, rules);
@@ -1476,7 +1757,11 @@ impl Layout<'_> {
             decisions::cell_breaks(&self.context.quirks, &mut pieces, offset, on_leading);
         }
         if !dropped_lead {
-            let breaking = decisions::line_breaking(&self.context.quirks, self.settings.mode_rules);
+            let breaking = decisions::line_breaking(
+                &self.context.quirks,
+                self.settings.mode_rules,
+                self.settings.wrap_trail_spaces,
+            );
             let starts_with_hidden = paragraph_starts_with_hidden(paragraph);
             label_after_page_breaks(
                 &mut pieces,
@@ -1584,20 +1869,21 @@ impl Layout<'_> {
             if let Piece::Glyph(glyph) = piece
                 && !glyph.place.run.is_some_and(|run| off_grid.contains(&run))
             {
-                if self.is_full_grid_cell(glyph) {
-                    glyph.advance += pitch;
+                let added = if self.is_full_grid_cell(glyph) {
+                    pitch
                 } else {
-                    glyph.advance += pitch.div_toward_zero(2);
                     glyph.punctuation_half.add_grid_pitch(pitch);
-                }
+                    pitch.div_toward_zero(2)
+                };
+                self.shaper.add_grid_pitch(glyph, added);
             }
         }
     }
 
     /// Whether `glyph` occupies a full character-grid cell (`w:docGrid/@w:charSpace`) rather than
     /// a half cell: false if East Asian punctuation kerning already shortened its advance to half
-    /// an em, true for [`CharacterClass::FullWidthCell`], and true for glyphs routed to the East
-    /// Asian font side whose unspaced advance exceeds half an em.
+    /// an em, true for [`CharacterClass::FullWidthCell`], and true for non-Latin-1 glyphs routed
+    /// to the East Asian font side whose unspaced advance equals exactly one em (`face.size`).
     fn is_full_grid_cell(&self, glyph: &crate::text::Glyph) -> bool {
         if glyph.punctuation_half.is_shortened() {
             return false;
@@ -1605,12 +1891,13 @@ impl Layout<'_> {
         if CharacterClass::FullWidthCell.contains(glyph.ch) {
             return true;
         }
-        glyph.side == crate::text::FontSide::EastAsian
+        glyph.ch > '\u{00FF}'
+            && glyph.side == crate::text::FontSide::EastAsian
             && self
                 .shaper
                 .faces()
                 .get(glyph.face)
-                .is_some_and(|face| glyph.advance - glyph.spacing > face.size.div_toward_zero(2))
+                .is_some_and(|face| glyph.advance - glyph.spacing == face.size)
     }
 
     /// Which automatic hyphenation points the words of a paragraph with the properties `props`
@@ -1735,7 +2022,11 @@ impl Layout<'_> {
                 } else {
                     crate::lines::DashBreak::All
                 },
-                ..decisions::line_breaking(&self.context.quirks, self.settings.mode_rules)
+                ..decisions::line_breaking(
+                    &self.context.quirks,
+                    self.settings.mode_rules,
+                    self.settings.wrap_trail_spaces,
+                )
             },
             limits_past_end: self.settings.mode_rules.limits_text_past_the_line_end(),
             punctuation: self.line_punctuation(props),
@@ -1774,6 +2065,12 @@ impl Layout<'_> {
         }
         if self.settings.mode_rules.truncates_negative_default_tabs() {
             tabs = tabs.with_truncated_negative_default_tabs();
+        }
+        if self.column.cell.is_some() && props.has_sole_decimal_tab() {
+            tabs = tabs.with_implicit_decimal();
+        }
+        if props.flags().bidi {
+            tabs = tabs.with_right_to_left();
         }
         tabs
     }
@@ -1853,7 +2150,7 @@ impl Layout<'_> {
         if active {
             crate::lines::OverflowPunct::Hang
         } else {
-            crate::lines::OverflowPunct::Warn
+            crate::lines::OverflowPunct::Off
         }
     }
 
@@ -2027,6 +2324,7 @@ impl Layout<'_> {
         if props.snap_to_grid.unwrap_or(true) {
             self.char_grid(pieces, &[]);
         }
+        self.attach_run_borders(pieces);
     }
 
     /// The gap of a space list-label suffix (`<w:suff w:val="space"/>`): Word draws the suffix
@@ -2074,9 +2372,12 @@ impl Layout<'_> {
     ) {
         let face = self.shaper.face(props, true);
         let lead = match (mark, face) {
-            (StackMark::StartBeside(operator), Some(face)) => {
-                self.shaper.italic_correction(face, operator)
-            }
+            (StackMark::StartBeside(operator), Some(face)) => structures::ending_glyph(pieces)
+                .and_then(|at| match pieces.get(at) {
+                    Some(Piece::Glyph(glyph)) => self.shaper.glyph_italic_correction(glyph),
+                    _ => None,
+                })
+                .unwrap_or_else(|| self.shaper.italic_correction(face, operator)),
             _ => Length::ZERO,
         };
         let correction = |part: &[Piece]| last_italic_correction(&self.shaper, part);
@@ -2156,7 +2457,7 @@ impl Layout<'_> {
         behind: Option<[u8; 3]>,
         word_wrap_off_balance: bool,
         features: &mut RunFeatures,
-    ) -> (Vec<Piece>, Vec<u32>) {
+    ) -> (Vec<Piece>, Vec<u32>, Vec<fit_text::FitRun>) {
         let mut pieces = Vec::new();
         let mut pending: Option<Pending> = None;
         let mut stacks = Vec::new();
@@ -2166,34 +2467,38 @@ impl Layout<'_> {
         let (mut drawings, mut named, mut index) = (0, 0, 0);
         let mut drop_down_start = None;
         let mut off_grid = Vec::new();
+        let mut fit_runs = Vec::new();
+        let mut equation_edges = EquationEdges::default();
+        let mut tab_prefix: Option<TabPrefix> = None;
+        let mut page_fields = Vec::new();
+        let mut line_display_emitted: Option<crate::props::DisplayLineAlign> = None;
         for (place, run) in paragraph.runs.iter().enumerate() {
             index = u32::try_from(place).unwrap_or(u32::MAX);
             // The runs of a run-on lead start from the run properties of its paragraph style.
             let base = super::paragraph::run_base(base_run, lead_bases, place);
             let mut props = self.run_props(run, base);
+            fit_text::record_run(&mut fit_runs, index, &props);
+            self.step_equation_edge(
+                &mut equation_edges,
+                props.math.is_some(),
+                (&mut pending, &mut tab_prefix, &mut pieces),
+            );
             record_off_grid(&mut off_grid, index, &props);
             automatic_color(&mut props, (behind, self.story_text_color()));
             self.drawn_effects(&mut props);
             features.add(&props, || run.content.iter().any(draws_text));
             let mut first = true;
             for content in &run.content {
+                self.step_display_line(
+                    (content, run.display_align),
+                    (&mut line_display_emitted, &mut pending, &mut pieces),
+                );
                 match (content, &mut pending) {
-                    // Runs whose bidi languages have different classes join their letters.
-                    (Content::Text(text), Some(joined)) if joined.props.joins(&props) => {
-                        joined.start_class(props.bidi_class);
-                        if first {
-                            joined.start_run(index);
-                        }
-                        joined.join(text, run, first);
-                    }
-                    (Content::Text(text), _) => {
-                        self.measure_pending(pending.take(), &mut pieces);
-                        pending = Some(
-                            Pending::new(&props, text, (run, index))
-                                .at_run_head(first)
-                                .reading(RevisionReading::of(&self.context.quirks)),
-                        );
-                    }
+                    (Content::Text(text), _) => self.push_pending_text(
+                        text,
+                        (&props, run, index, first),
+                        (&mut pending, &mut tab_prefix, &mut pieces),
+                    ),
                     // A field mark, and on some targets the edge of a hyperlink, of a content
                     // control or of removed text, starts a text object at the text after it;
                     // the text on both sides is still one text.
@@ -2222,18 +2527,7 @@ impl Layout<'_> {
                     (Content::Grown(mark), _) => {
                         self.measure_grown(*mark, &props, (&mut pending, &mut grown, &mut pieces));
                     }
-                    (
-                        Content::Radical(_)
-                        | Content::Accent(_)
-                        | Content::MathBar(_)
-                        | Content::MathSlash(_)
-                        | Content::MathLimit(_)
-                        | Content::GroupChr(_)
-                        | Content::MathBox(_)
-                        | Content::Matrix(_)
-                        | Content::Scripts(_),
-                        _,
-                    ) => {
+                    (content, _) if is_math_structure(content) => {
                         self.measure_pending(pending.take(), &mut pieces);
                         structures.mark(
                             (&mut self.shaper, self.device),
@@ -2242,31 +2536,182 @@ impl Layout<'_> {
                             &props,
                         );
                     }
-                    // A drawing that waits for the line of its anchor leaves a mark there, so
-                    // that the line that holds the mark places it, and so does a drawing placed
-                    // down from its paragraph, whose layout finds the page of its anchor by the
-                    // mark. A drawing with no piece before it lies on the first line, which
-                    // counts from the paragraph's top as the paragraph does, and leaves none.
                     (Content::Floating(drawing), _) => {
-                        self.measure_pending(pending.take(), &mut pieces);
-                        if !pieces.is_empty() && self.marks_anchor(drawing) {
-                            pieces.push(Piece::Anchor(drawings));
-                        }
-                        drawings += 1;
+                        self.measure_floating_anchor(
+                            drawing,
+                            &mut drawings,
+                            (&mut pending, &mut pieces),
+                        );
                     }
-                    _ => self.measure_other(content, &props, (&mut pending, &mut pieces)),
+                    _ => self.measure_other(
+                        content,
+                        &props,
+                        (&mut pending, &mut pieces, &mut page_fields),
+                    ),
                 }
+                TabPrefix::update(&mut tab_prefix, content, &props, run, &self.context.quirks);
                 first &= !matches!(content, Content::Text(_));
                 name_runs(&mut pieces, named, index);
                 named = pieces.len();
             }
         }
-        self.measure_pending(pending, &mut pieces);
-        name_runs(&mut pieces, named, index);
-        self.balance_spaces(&mut pieces, word_wrap_off_balance);
-        self.char_grid(&mut pieces, &off_grid);
-        place_in_paragraph(&mut pieces);
-        (pieces, off_grid)
+        self.finish_measured_pieces(
+            pending,
+            &mut pieces,
+            (named, index),
+            word_wrap_off_balance,
+            (&equation_edges, &off_grid, &page_fields),
+        );
+        (pieces, off_grid, fit_runs)
+    }
+
+    /// Joins `text` onto `pending` when its properties match, or flushes `pending` and starts a
+    /// new batch (starting its text-piece count at `1` when continuing a matching preceding tab).
+    fn push_pending_text(
+        &mut self,
+        text: &str,
+        (props, run, index, first): (&RunProps, &Run, u32, bool),
+        (pending, tab_prefix, pieces): (
+            &mut Option<Pending>,
+            &mut Option<TabPrefix>,
+            &mut Vec<Piece>,
+        ),
+    ) {
+        // Runs whose bidi languages have different classes join their letters.
+        if let Some(joined) = pending.as_mut().filter(|joined| joined.props.joins(props)) {
+            *tab_prefix = None;
+            joined.start_class(props.bidi_class);
+            if first {
+                joined.start_run(index);
+            }
+            joined.join(text, run, first);
+            return;
+        }
+        let reading = RevisionReading::of(&self.context.quirks);
+        let in_run_start = u32::from(
+            tab_prefix
+                .take()
+                .is_some_and(|tab| tab.matches(props, run, reading)),
+        );
+        self.measure_pending(pending.take(), pieces);
+        *pending = Some(
+            Pending::new(props, text, (run, index))
+                .at_run_head(first)
+                .with_in_run_start(in_run_start)
+                .reading(reading),
+        );
+    }
+
+    /// Records a per-line display-equation mark before the first non-break content on a line
+    /// segment belonging to a `w:br`-isolated display equation, and clears the segment state on
+    /// breaks.
+    fn step_display_line(
+        &mut self,
+        (content, align): (&Content, Option<crate::props::DisplayLineAlign>),
+        (emitted, pending, pieces): (
+            &mut Option<crate::props::DisplayLineAlign>,
+            &mut Option<Pending>,
+            &mut Vec<Piece>,
+        ),
+    ) {
+        if is_line_segment_break(content) {
+            *emitted = None;
+        } else if let Some(align) = align
+            && *emitted != Some(align)
+        {
+            self.measure_pending(pending.take(), pieces);
+            pieces.push(Piece::DisplayLine(align));
+            *emitted = Some(align);
+        }
+    }
+
+    /// Records the piece boundary when runs enter or leave an inline equation (`m:oMath`).
+    fn step_equation_edge(
+        &mut self,
+        edges: &mut EquationEdges,
+        entering: bool,
+        (pending, tab_prefix, pieces): (
+            &mut Option<Pending>,
+            &mut Option<TabPrefix>,
+            &mut Vec<Piece>,
+        ),
+    ) {
+        if entering == edges.inside {
+            return;
+        }
+        *tab_prefix = None;
+        self.measure_pending(pending.take(), pieces);
+        if entering {
+            if edges.slots.last() == Some(&pieces.len()) {
+                edges.slots.pop();
+            } else if let Some(prev) = pieces.len().checked_sub(1) {
+                edges.slots.push(prev);
+            }
+        } else {
+            edges.slots.push(pieces.len());
+        }
+        edges.inside = entering;
+    }
+
+    /// Flushes pending text and records an anchor mark for a floating drawing that waits for the
+    /// line of its anchor (leaving none when no piece precedes it on the first line).
+    fn measure_floating_anchor(
+        &mut self,
+        drawing: &crate::floating::Floating,
+        drawings: &mut usize,
+        (pending, pieces): (&mut Option<Pending>, &mut Vec<Piece>),
+    ) {
+        self.measure_pending(pending.take(), pieces);
+        if !pieces.is_empty() && self.marks_anchor(drawing) {
+            pieces.push(Piece::Anchor(*drawings));
+        }
+        *drawings += 1;
+    }
+
+    /// Flushes trailing text and applies space balancing, equation-edge marking, character grid
+    /// widening, and paragraph offsets to the measured pieces.
+    fn finish_measured_pieces(
+        &mut self,
+        pending: Option<Pending>,
+        pieces: &mut Vec<Piece>,
+        (named, index): (usize, u32),
+        word_wrap_off_balance: bool,
+        (equation_edges, off_grid, page_fields): (
+            &EquationEdges,
+            &[u32],
+            &[std::ops::Range<usize>],
+        ),
+    ) {
+        self.measure_pending(pending, pieces);
+        name_runs(pieces, named, index);
+        self.balance_spaces(pieces, word_wrap_off_balance, page_fields);
+        if self
+            .shaper
+            .names_east_asian_default(self.styles.default_run())
+        {
+            equation_edges.apply(pieces);
+        }
+        self.char_grid(pieces, off_grid);
+        self.attach_run_borders(pieces);
+        place_in_paragraph(pieces);
+    }
+
+    /// Attaches `(RunBorderIndex, horizontal_pad)` to every glyph whose face carries a character
+    /// border (`Face::border_spec`). Fast-paths out with zero work when no run border is interned.
+    fn attach_run_borders(&self, pieces: &mut [Piece]) {
+        if !self.shaper.has_run_borders() {
+            return;
+        }
+        let faces = self.shaper.faces();
+        for piece in pieces {
+            if let Piece::Glyph(g) = piece
+                && let Some(id) = faces.get(g.face).and_then(|f| f.border_spec)
+                && let Some(border) = self.shaper.run_border(id)
+            {
+                let pad = super::paragraph::box_corners::run_border_pad(&self.device, border);
+                g.run_border = Some((id, pad));
+            }
+        }
     }
 
     /// Flushes any pending text at a `FORMDROPDOWN` entry boundary, recording where its glyphs
@@ -2298,12 +2743,29 @@ impl Layout<'_> {
         &mut self,
         content: &Content,
         props: &RunProps,
-        (pending, pieces): (&mut Option<Pending>, &mut Vec<Piece>),
+        (pending, pieces, page_fields): (
+            &mut Option<Pending>,
+            &mut Vec<Piece>,
+            &mut Vec<std::ops::Range<usize>>,
+        ),
     ) {
         if decisions::ends_text(&self.context.quirks, content) {
             self.measure_pending(pending.take(), pieces);
         }
+        let before = pieces.len();
         self.measure_content(content, props, pieces);
+        let in_header_or_footer = self.story.as_ref().is_some_and(|story| {
+            matches!(
+                story.kind,
+                super::StoryKind::Header { .. } | super::StoryKind::Footer { .. }
+            )
+        });
+        if in_header_or_footer
+            && matches!(content, Content::PageNumber | Content::PageCount)
+            && pieces.len() > before
+        {
+            page_fields.push(before..pieces.len());
+        }
     }
 
     /// Gives the spaces of a paragraph's `pieces` their balanced advance when the document's
@@ -2311,7 +2773,12 @@ impl Layout<'_> {
     /// `w:wordWrap w:val="0"` with `w:balanceSingleByteDoubleByteWidth`), balanced spaces under
     /// `w:balanceSingleByteDoubleByteWidth` with East Asian document defaults, and otherwise
     /// those that [`spaces_beside_east_asian`] finds when `w:useFELayout` is also set.
-    fn balance_spaces(&self, pieces: &mut [Piece], all_spaces: bool) {
+    fn balance_spaces(
+        &self,
+        pieces: &mut [Piece],
+        all_spaces: bool,
+        page_fields: &[std::ops::Range<usize>],
+    ) {
         if all_spaces {
             self.balance_all_plain_spaces(pieces);
             return;
@@ -2327,13 +2794,13 @@ impl Layout<'_> {
         ) {
             decisions::SpaceBalance::None => {}
             decisions::SpaceBalance::ConsecutiveAndLeading { width_share_mode } => {
-                Self::apply_balanced_spaces(pieces, |glyph, between_ea| {
+                Self::apply_balanced_spaces(pieces, page_fields, |glyph, between_ea| {
                     let mark_unwidened = !width_share_mode || between_ea;
                     self.shaper.balance_space_width(glyph, true, mark_unwidened);
                 });
             }
             decisions::SpaceBalance::PreMode15Native => {
-                Self::apply_balanced_spaces(pieces, |glyph, _| {
+                Self::apply_balanced_spaces(pieces, page_fields, |glyph, _| {
                     self.shaper.balance_native_east_asian_space(glyph);
                 });
             }
@@ -2347,12 +2814,13 @@ impl Layout<'_> {
         }
     }
 
-    /// Applies `balance` to every glyph selected by [`balanced_spaces`].
+    /// Applies `balance` to every glyph selected by [`balanced_spaces_with_fields`].
     fn apply_balanced_spaces(
         pieces: &mut [Piece],
+        page_fields: &[std::ops::Range<usize>],
         balance: impl Fn(&mut crate::text::Glyph, bool),
     ) {
-        for entry in balanced_spaces(pieces) {
+        for entry in balanced_spaces_with_fields(pieces, page_fields) {
             if let Some(Piece::Glyph(glyph)) = pieces.get_mut(entry.index) {
                 balance(glyph, entry.between_east_asian);
             }
@@ -2408,7 +2876,7 @@ impl Layout<'_> {
     /// it.
     fn measure_pending(&mut self, pending: Option<Pending>, pieces: &mut Vec<Piece>) {
         let Some(Pending {
-            props,
+            mut props,
             text,
             starts,
             joins,
@@ -2416,6 +2884,7 @@ impl Layout<'_> {
             classes,
             runs,
             starts_at_run_head,
+            in_run_start,
             ..
         }) = pending
         else {
@@ -2445,9 +2914,16 @@ impl Layout<'_> {
             .into_iter()
             .map(|(at, class)| (glyph_at(&mut self.shaper, at), class))
             .collect();
+        let is_fit_text = props.fit_text.is_some_and(|ft| ft.width > Length::ZERO);
+        if is_fit_text {
+            props.spacing = None;
+            props.scale = None;
+        }
         self.measure_content(&Content::Text(text), &props, pieces);
         self.correct_italics_at_joins(pieces, &join_firsts);
-        self.keep_hyphen_run(&props, (start, pieces.len()));
+        if !is_fit_text {
+            self.keep_hyphen_run(&props, (start, pieces.len()));
+        }
         // Each run of the joined text has the class of its own bidi language. A number that
         // Word computes keeps the class that the reader of fields gives it.
         if props.field_rtl.is_none() {
@@ -2468,19 +2944,48 @@ impl Layout<'_> {
             glyph.place.starts_buffer = true;
         });
         // Word counts the pieces of the text from the start of each text object: from a run
-        // whose properties or revision IDs differ from the run before, and from a run that
-        // starts a text buffer. The count goes through a run that continues the text object
-        // of the run before it.
-        let mut in_run = 0;
+        // whose properties or revision IDs differ from the run before, from a run that starts a
+        // text buffer, and from a preceding `w:tab` (offset 1) when text immediately follows it
+        // with matching properties, revision IDs, and run record in the same text buffer. The
+        // count goes through a run that continues the text object of the run before it.
+        self.assign_run_places(
+            pieces,
+            (start, &firsts),
+            in_run_start,
+            props.uses_complex_formatting(),
+        );
+    }
+
+    /// Assigns `in_run` and `in_side` UTF-16 offsets to each measured glyph from `start`.
+    /// `in_run` resets at every run/buffer start in `firsts` (governing 512-char chunks), while
+    /// `in_side` also resets on font-side changes and non-Latin-1 emoji under
+    /// `FontSideChange::StartsObject` (governing mode-15 256-char sub-pieces).
+    fn assign_run_places(
+        &self,
+        pieces: &mut [Piece],
+        (start, firsts): (usize, &[usize]),
+        in_run_start: u32,
+        all_complex: bool,
+    ) {
+        let mut in_run = in_run_start;
+        let mut in_side = in_run_start;
+        let mut side_state = SideSpanState::new(&self.device);
         for (index, piece) in pieces.iter_mut().enumerate().skip(start) {
-            if firsts.contains(&index) {
+            if index > start && firsts.contains(&index) {
                 in_run = 0;
+                in_side = 0;
+                side_state.reset();
             }
             let length = utf16_length(piece);
             if let Piece::Glyph(glyph) = piece {
+                if side_state.step(glyph, all_complex) {
+                    in_side = 0;
+                }
                 glyph.place.in_run = in_run;
+                glyph.place.in_side = in_side;
             }
             in_run += length;
+            in_side += length;
         }
     }
 
@@ -2491,11 +2996,13 @@ impl Layout<'_> {
         if self.hyphen_runs.is_none() || start == end {
             return;
         }
-        let Some(language) = props
-            .lang
-            .as_deref()
-            .and_then(|tag| decisions::hyphenation_language(&self.context.quirks, tag))
-        else {
+        let Some(language) = props.lang.as_deref().and_then(|tag| {
+            decisions::hyphenation_language(
+                &self.context.quirks,
+                self.context.proofing_languages,
+                tag,
+            )
+        }) else {
             return;
         };
         // The hyphen is a hyphen-minus of the run, in the face and on the font side that the run
@@ -2707,6 +3214,7 @@ impl Layout<'_> {
             | Content::MathBar(_)
             | Content::MathSlash(_)
             | Content::MathLimit(_)
+            | Content::MathNary(_)
             | Content::GroupChr(_)
             | Content::MathBox(_)
             | Content::Scripts(_)
@@ -3376,7 +3884,16 @@ mod tests {
         read: impl FnOnce(&Layout<'_>, &[Piece]) -> T,
     ) -> T {
         let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
-        let blocks = read_story(&mut PartReader::new(&doc), doc.root().unwrap());
+        measured_doc(&doc, fonts, change, read)
+    }
+
+    fn measured_doc<T>(
+        doc: &Document,
+        fonts: &dyn crate::Fonts,
+        change: impl FnOnce(&crate::profile::Profile) -> crate::profile::Profile,
+        read: impl FnOnce(&Layout<'_>, &[Piece]) -> T,
+    ) -> T {
+        let blocks = read_story(&mut PartReader::new(doc), doc.root().unwrap());
         let Some(Block::Paragraph(paragraph)) = blocks.first() else {
             panic!("no paragraph");
         };
@@ -3468,12 +3985,9 @@ mod tests {
     #[test]
     fn starts_a_text_object_at_control_edges_and_after_removed_text_as_the_quirks_say() {
         // Three runs alike, the second in a content control; then two runs alike, the second
-        // after deleted runs that the target accepted, as the acceptance notes it.
+        // after a deleted run accepted by the revisions pass.
         let control = "<w:p><w:r><w:t>ab</w:t></w:r><w:sdt><w:sdtContent><w:r><w:t>cd</w:t></w:r></w:sdtContent></w:sdt><w:r><w:t>ef</w:t></w:r></w:p>";
-        let removed = format!(
-            r#"<w:p><w:r><w:t>ab</w:t></w:r><w:r xmlns:n="{}" n:buffered="1" n:removed="1"><w:t>cd</w:t></w:r></w:p>"#,
-            crate::ns::NOTE
-        );
+        let removed = r#"<w:p><w:r><w:t>ab</w:t></w:r><w:del w:id="1" w:author="A"><w:r><w:delText>x</w:delText></w:r></w:del><w:r><w:t>cd</w:t></w:r></w:p>"#;
         let objects = |count: usize, every: usize| -> Vec<(bool, u32)> {
             (0..count)
                 .map(|at| (at % every == 0, u32::try_from(at % every).unwrap()))
@@ -3488,7 +4002,25 @@ mod tests {
             at_controls(crate::quirks::ControlObjects::Joins),
             objects(6, 6)
         );
-        let after_removed = |value| glyph_starts_with(&removed, |p| p.with_variant(value));
+        let after_removed = |value| {
+            let xml = format!(r#"<w:hdr xmlns:w="{W}">{removed}</w:hdr>"#);
+            let mut doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+            crate::revisions::accept(&mut doc, crate::reader::settings::ReaderSettings::base());
+            measured_doc(
+                &doc,
+                &Fake,
+                |p| p.with_variant(value),
+                |_, pieces| {
+                    pieces
+                        .iter()
+                        .filter_map(|piece| match piece {
+                            Piece::Glyph(glyph) => Some((glyph.starts_run, glyph.place.in_run)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+        };
         assert_eq!(
             after_removed(crate::quirks::RemovedTextObjects::StartsObject),
             objects(4, 2)
@@ -3801,9 +4333,12 @@ mod tests {
         fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
             match char::from_u32(glyph) {
                 Some(
-                    '\u{2116}' | '\u{201C}' | '\u{201D}' | '\u{3001}' | '\u{3002}' | '\u{300C}'
-                    | '\u{FF08}' | '\u{FF09}' | '\u{6F22}',
+                    '\u{00A7}' | '\u{00B1}' | '\u{00D7}' | '\u{2116}' | '\u{201C}' | '\u{201D}'
+                    | '\u{3001}' | '\u{3002}' | '\u{300C}' | '\u{FF08}' | '\u{FF09}' | '\u{6F22}',
                 ) => Some(1000),
+                Some('\u{25CB}') => Some(604),
+                Some('\u{25B2}') => Some(990),
+                Some('\u{2014}') => Some(1080),
                 _ => Fake.advance(font, glyph),
             }
         }
@@ -3820,6 +4355,14 @@ mod tests {
         xml: &str,
         pitch: Option<f_office_units::Length>,
     ) -> Vec<crate::text::Glyph> {
+        measure_char_grid_glyphs_with(xml, pitch, crate::quirks::DeviceAdvance::ExactAdvances)
+    }
+
+    fn measure_char_grid_glyphs_with(
+        xml: &str,
+        pitch: Option<f_office_units::Length>,
+        device_advance: crate::quirks::DeviceAdvance,
+    ) -> Vec<crate::text::Glyph> {
         let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
         let blocks = read_story(&mut PartReader::new(&doc), doc.root().unwrap());
         let Block::Paragraph(paragraph) = &blocks[0] else {
@@ -3832,7 +4375,8 @@ mod tests {
             ..Settings::default()
         };
         let (theme, table) = (Theme::default(), FontTable::default());
-        let context = base_context(&styles, &settings);
+        let mut context = base_context(&styles, &settings);
+        context.quirks.device_advance = device_advance;
         let shaper = ShaperSettings::of(&settings, &context.quirks, context.device.dot_size());
         let stories = context.for_stories();
         let section = Section {
@@ -3889,6 +4433,40 @@ mod tests {
     }
 
     #[test]
+    fn char_grid_records_grid_pitch_and_preserves_written_width_when_extras_step_alone() {
+        let pitch = f_office_units::Length::from_points(2).unwrap();
+        let half = pitch.div_toward_zero(2);
+        let xml = format!(
+            concat!(
+                r#"<w:hdr xmlns:w="{W}"><w:p><w:r><w:rPr>"#,
+                r#"<w:rFonts w:ascii="Times New Roman" w:eastAsia="MS Mincho" w:hint="eastAsia"/>"#,
+                r#"<w:sz w:val="24"/>"#,
+                r#"<w:lang w:val="en-US" w:eastAsia="ja-JP"/></w:rPr>"#,
+                r#"<w:t>漢A</w:t></w:r></w:p></w:hdr>"#,
+            ),
+            W = W
+        );
+        // Under the base profile (`DeviceAdvance::ExactAdvances`), `grid_pitch` stays zero and
+        // `written` is left unchanged.
+        let base_glyphs = measure_char_grid_glyphs(&xml, Some(pitch));
+        assert_eq!(base_glyphs[0].grid_pitch, f_office_units::Length::ZERO);
+        assert_eq!(base_glyphs[1].grid_pitch, f_office_units::Length::ZERO);
+        assert_eq!(base_glyphs[0].written, None);
+
+        // Under `DeviceAdvance::ExtrasOnTheirOwn`, `char_grid` records `grid_pitch` (full pitch on
+        // the CJK glyph, half on Latin) and preserves each glyph's unpitched written width.
+        let own_glyphs = measure_char_grid_glyphs_with(
+            &xml,
+            Some(pitch),
+            crate::quirks::DeviceAdvance::ExtrasOnTheirOwn,
+        );
+        assert_eq!(own_glyphs[0].grid_pitch, pitch);
+        assert_eq!(own_glyphs[1].grid_pitch, half);
+        assert_eq!(own_glyphs[0].written, Some(1_000));
+        assert_eq!(own_glyphs[1].written, Some(500));
+    }
+
+    #[test]
     fn curly_quote_punctuation_kerning_requires_east_asian_side_and_full_width() {
         let em = f_office_units::Length::from_points(12).unwrap();
         let half = em.div_toward_zero(2);
@@ -3924,7 +4502,7 @@ mod tests {
             concat!(
                 r#"<w:hdr xmlns:w="{W}"><w:p>"#,
                 r#"<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="MS Mincho" w:hint="eastAsia"/>"#,
-                r#"<w:sz w:val="24"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/></w:rPr><w:t>№ｱ</w:t></w:r>"#,
+                r#"<w:sz w:val="24"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/></w:rPr><w:t>№ｱ○▲—§±×</w:t></w:r>"#,
                 r#"<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="MS Mincho"/>"#,
                 r#"<w:sz w:val="24"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/></w:rPr><w:t>№</w:t></w:r>"#,
                 r#"</w:p></w:hdr>"#,
@@ -3933,9 +4511,13 @@ mod tests {
         );
         let base_c = measure_char_grid_glyphs(&ea_xml, None);
         let grid_c = measure_char_grid_glyphs(&ea_xml, Some(pitch));
-        assert_eq!(grid_c[0].advance - base_c[0].advance, pitch);
-        assert_eq!(grid_c[1].advance - base_c[1].advance, half);
-        assert_eq!(grid_c[2].advance - base_c[2].advance, half);
+        // Only non-Latin-1 East Asian-side glyphs with advance == 1.0 em (`№`) take full pitch;
+        // half-em (`ｱ`), proportional below/above 1.0 em (`○` 0.604 em, `▲` 0.990 em, `—` 1.080 em),
+        // Latin-1 at 1.0 em (`§`, `±`, `×`), and unhinted glyphs take half pitch.
+        let expected = [pitch, half, half, half, half, half, half, half, half];
+        for (i, want) in expected.into_iter().enumerate() {
+            assert_eq!(grid_c[i].advance - base_c[i].advance, want, "glyph {i}");
+        }
     }
 
     #[test]
@@ -4073,5 +4655,138 @@ mod tests {
             (4, true, true)
         );
         assert_eq!(marks, [('N', 1), ('M', 1), ('N', 0)]);
+    }
+
+    fn measure_run_places(
+        runs_xml: &str,
+        starts_buffer: bool,
+        font_side_change: crate::quirks::FontSideChange,
+    ) -> Vec<(u32, u32)> {
+        let xml = format!(r#"<w:hdr xmlns:w="{W}"><w:p>{runs_xml}</w:p></w:hdr>"#);
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let mut blocks = read_story(&mut PartReader::new(&doc), doc.root().unwrap());
+        let count = blocks.len();
+        let Block::Paragraph(paragraph) = &mut blocks[0] else {
+            panic!("no paragraph");
+        };
+        if starts_buffer && let Some(run) = paragraph.runs.last_mut() {
+            run.starts_buffer = true;
+        }
+        let (styles, settings) = (Styles::default(), Settings::default());
+        let (theme, table) = (Theme::default(), FontTable::default());
+        let mut context = base_context(&styles, &settings);
+        context.device =
+            crate::grid::Device::per_inch_with(600, |p| p.with_variant(font_side_change));
+        let shaper = ShaperSettings::of(&settings, &context.quirks, context.device.dot_size());
+        let stories = context.for_stories();
+        let sections = Sections::one(SectionLayout::plain(&Section::default(), count));
+        let mut layout = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&Fake, &theme, &table, &shaper),
+        );
+        layout
+            .measure(
+                paragraph,
+                &RunProps::default(),
+                None,
+                &mut super::RunFeatures::default(),
+            )
+            .into_iter()
+            .filter_map(|p| match p {
+                Piece::Glyph(g) => Some((g.place.in_run, g.place.in_side)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tab_starts_text_piece_count_at_one_for_matching_following_text() {
+        let in_runs = |runs_xml: &str, starts_buffer: bool| -> Vec<u32> {
+            measure_run_places(
+                runs_xml,
+                starts_buffer,
+                crate::quirks::FontSideChange::Joins,
+            )
+            .into_iter()
+            .map(|(in_run, _)| in_run)
+            .collect()
+        };
+        let cases: [(&str, bool, &[u32]); 8] = [
+            ("<w:r><w:tab/><w:t>ab</w:t></w:r>", false, &[1, 2]),
+            ("<w:r><w:tab/><w:tab/><w:t>ab</w:t></w:r>", false, &[1, 2]),
+            (
+                "<w:r><w:tab/></w:r><w:r><w:t>ab</w:t></w:r>",
+                false,
+                &[1, 2],
+            ),
+            (
+                r#"<w:r w:rsidR="00010001"><w:tab/></w:r><w:r w:rsidR="00020002"><w:t>ab</w:t></w:r>"#,
+                false,
+                &[0, 1],
+            ),
+            (
+                "<w:r><w:rPr><w:b/></w:rPr><w:tab/></w:r><w:r><w:t>ab</w:t></w:r>",
+                false,
+                &[0, 1],
+            ),
+            (
+                "<w:r><w:t>xy</w:t><w:tab/><w:t>ab</w:t></w:r>",
+                false,
+                &[0, 1, 1, 2],
+            ),
+            ("<w:r><w:br/><w:t>ab</w:t></w:r>", false, &[0, 1]),
+            ("<w:r><w:tab/><w:t>ab</w:t></w:r>", true, &[0, 1]),
+        ];
+        for (xml, starts_buffer, expected) in cases {
+            assert_eq!(in_runs(xml, starts_buffer), expected, "{xml}");
+        }
+    }
+
+    #[test]
+    fn font_side_and_non_latin1_emoji_reset_in_side_without_resetting_in_run() {
+        use crate::quirks::FontSideChange::{Joins, StartsObject};
+        let places = |xml: &str, mode| measure_run_places(xml, false, mode);
+        // Non-Latin-1 emoji (U+2122 '™') resets in_side at '™' and again at the following space,
+        // while leaving in_run untouched (512-char chunk counter).
+        assert_eq!(
+            places(
+                r#"<w:r><w:t xml:space="preserve">ab™ cd</w:t></w:r>"#,
+                StartsObject,
+            ),
+            vec![(0, 0), (1, 1), (2, 0), (3, 0), (4, 1), (5, 2)]
+        );
+        // Complex-script character ('ا') surrounded by ASCII resets in_side at 'ا' and at ' '.
+        assert_eq!(
+            places(
+                r#"<w:r><w:t xml:space="preserve">abا cd</w:t></w:r>"#,
+                StartsObject,
+            ),
+            vec![(0, 0), (1, 1), (2, 0), (3, 0), (4, 1), (5, 2)]
+        );
+        // Latin-1 symbols like '©' with matching ascii/hAnsi do not reset in_side.
+        assert_eq!(
+            places(
+                r#"<w:r><w:t xml:space="preserve">ab© cd</w:t></w:r>"#,
+                StartsObject,
+            ),
+            vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]
+        );
+        // High-ANSI character when w:ascii != w:hAnsi resets in_side at '’' and at ' '.
+        assert_eq!(
+            places(
+                r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Arial"/></w:rPr><w:t xml:space="preserve">ab’ cd</w:t></w:r>"#,
+                StartsObject,
+            ),
+            vec![(0, 0), (1, 1), (2, 0), (3, 0), (4, 1), (5, 2)]
+        );
+        // Under FontSideChange::Joins, in_side tracks in_run without resetting.
+        assert_eq!(
+            places(
+                r#"<w:r><w:t xml:space="preserve">ab™ cd</w:t></w:r>"#,
+                Joins,
+            ),
+            vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]
+        );
     }
 }

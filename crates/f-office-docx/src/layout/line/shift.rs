@@ -149,15 +149,14 @@ impl CountedShares {
     fn summed_parts(&self, k: i64) -> i128 {
         let (free, per) = self.free;
         let parts = i128::from(params::SHARE_PARTS_PER_POINT);
-        let denominator = per * i128::from(self.spaces) * i128::from(Length::UNITS_PER_POINT);
+        let spaces = i128::from(self.spaces);
+        // The line's free space in whole parts, to the nearest, a half away from zero.
+        let (numerator, whole) = (free * parts, per * i128::from(Length::UNITS_PER_POINT));
+        let total = (2 * numerator + numerator.signum() * whole) / (2 * whole);
         match self.rounding {
             // Division of integers rounds toward zero.
-            ShareRounding::SumTowardZero => i128::from(k) * free * parts / denominator,
+            ShareRounding::SumTowardZero => i128::from(k) * total / spaces,
             ShareRounding::RemainderFirst => {
-                let spaces = i128::from(self.spaces);
-                // The line's free space in whole parts, to the nearest, a half away from zero.
-                let (numerator, whole) = (free * parts, per * i128::from(Length::UNITS_PER_POINT));
-                let total = (2 * numerator + numerator.signum() * whole) / (2 * whole);
                 let (each, left) = (total / spaces, total % spaces);
                 i128::from(k) * each + left.signum() * i128::from(k).min(left.abs())
             }
@@ -221,6 +220,19 @@ pub(in crate::layout) fn aligned_as_last(
 }
 
 impl Layout<'_> {
+    /// Whether `line` at `place` aligns as its paragraph's last line: [`aligned_as_last`] with
+    /// `place.last`, plus a wrapped line immediately before an inline VML horizontal rule
+    /// (`place.before_rule && line.end == LineEnd::Wrap`). A soft line break (`LineEnd::Break`)
+    /// before a horizontal rule still follows `w:doNotExpandShiftReturn`.
+    pub(super) fn line_aligned_as_last(&self, line: &Line, place: LinePlace) -> bool {
+        aligned_as_last(
+            line,
+            place.last || (place.before_rule && line.end == LineEnd::Wrap),
+            self.settings,
+            &self.context.quirks,
+        )
+    }
+
     /// The alignment of `line` at `place` in a paragraph of the properties `props`, and where
     /// the line moves across its column. A line that ends in a soft line break is aligned as
     /// the last line where [`aligned_as_last`] says so. A justified last line whose free space
@@ -244,8 +256,28 @@ impl Layout<'_> {
                 },
             );
         }
-        let last = aligned_as_last(line, place.last, self.settings, &self.context.quirks);
+        if let Some(group) = center_group_shift(line, props, place) {
+            return group;
+        }
         let free = place.width - line.width();
+        if let Some(display) = line.display_align {
+            let alignment = display.alignment(props.flags().bidi);
+            return (alignment, shift(alignment, free, true));
+        }
+        if props.is_distributed()
+            && free > Length::ZERO
+            && line.first_stretched() == 0
+            && line.last_visible() == Some(0)
+        {
+            return (
+                Alignment::Center,
+                Shift {
+                    offset: free.div_toward_zero(2),
+                    spread: Length::ZERO,
+                },
+            );
+        }
+        let last = !props.is_distributed() && self.line_aligned_as_last(line, place);
         let alignment = line_alignment(props, last && free >= Length::ZERO);
         let mut shift = shift(alignment, free, last);
         let spaces_take =
@@ -255,6 +287,43 @@ impl Layout<'_> {
         }
         (alignment, shift)
     }
+}
+
+/// Alignment and shift override for a `centerGroup` display-math line: a hard-break line is
+/// left-aligned, and a line narrower than its group's widest line is left-aligned to the
+/// centered block edge rather than centered independently.
+fn center_group_shift(
+    line: &Line,
+    props: &ParaProps,
+    place: LinePlace,
+) -> Option<(Alignment, Shift)> {
+    let center_group = line.display_align == Some(crate::props::DisplayLineAlign::CenterGroup)
+        || (line.display_align.is_none() && props.internal.center_group());
+    if !center_group {
+        return None;
+    }
+    if matches!(line.end, LineEnd::PageBreak | LineEnd::ColumnBreak) {
+        return Some((
+            Alignment::Start,
+            Shift {
+                offset: Length::ZERO,
+                spread: Length::ZERO,
+            },
+        ));
+    }
+    let group_width = place.center_group_width?;
+    (group_width > line.width()).then(|| {
+        let offset = (place.width - group_width)
+            .max(Length::ZERO)
+            .div_toward_zero(2);
+        (
+            Alignment::Start,
+            Shift {
+                offset,
+                spread: Length::ZERO,
+            },
+        )
+    })
 }
 
 /// The alignment of a line. A right-to-left paragraph starts at the right edge, and so does
@@ -691,6 +760,66 @@ impl MarkSides {
     }
 }
 
+/// Split-mark compression share of the piece at `index` of `line` when `sides` splits it across
+/// both sides of the mark and both `index` and `index + 1` lie inside the line.
+fn split_mark_shrink(
+    line: &Line,
+    index: usize,
+    shrink: MarkShrink,
+    sides: MarkSides,
+) -> Option<Length> {
+    (inner_piece(line, index) && inner_piece(line, index + 1))
+        .then(|| open_glyph_half(line, index))
+        .flatten()
+        .filter(|&(ch, _)| sides.splits(ch))
+        .map(|(_, half)| shrink.for_half(half))
+}
+
+/// Leading punctuation compression (`<= 0`) before the piece at `index` of `line`: the full share
+/// of an opening mark at `index`, or the leading half of a split centered mark at `index`.
+pub(in crate::layout) fn inner_mark_shrink_leading(
+    line: &Line,
+    index: usize,
+    shrink: MarkShrink,
+    sides: MarkSides,
+) -> Length {
+    if shrink.is_zero() || !inner_piece(line, index) {
+        return Length::ZERO;
+    }
+    if let Some(s) = split_mark_shrink(line, index, shrink, sides) {
+        s.div_toward_zero(2)
+    } else if let Some((ch, half)) = open_glyph_half(line, index)
+        && crate::lines::opening_mark(ch)
+    {
+        shrink.for_half(half)
+    } else {
+        Length::ZERO
+    }
+}
+
+/// Trailing punctuation compression (`<= 0`) carried after the piece at `index` of `line` when
+/// `index + 1` lies inside the line: the full share of a closing mark at `index`, or the trailing
+/// half of a split centered mark at `index`.
+pub(in crate::layout) fn inner_mark_shrink_trailing(
+    line: &Line,
+    index: usize,
+    shrink: MarkShrink,
+    sides: MarkSides,
+) -> Length {
+    if shrink.is_zero() || !inner_piece(line, index + 1) {
+        return Length::ZERO;
+    }
+    if let Some(s) = split_mark_shrink(line, index, shrink, sides) {
+        s - s.div_toward_zero(2)
+    } else if let Some((ch, half)) = open_glyph_half(line, index)
+        && sides.has_trailing_half(ch)
+    {
+        shrink.for_half(half)
+    } else {
+        Length::ZERO
+    }
+}
+
 /// What the inner blank halves of punctuation right before the piece at `index` of `line` give
 /// up under `shrink` ([`inner_blank_halves_before`]). With `Japanese` or `Centered` sides, a mark
 /// that stands in the middle of its em for that script between two inner pieces gives up half of
@@ -701,39 +830,10 @@ pub(in crate::layout) fn inner_mark_shrink_before(
     shrink: MarkShrink,
     sides: MarkSides,
 ) -> Length {
-    if shrink.is_zero() || !inner_piece(line, index) {
-        return Length::ZERO;
-    }
-    let split_half = |i: usize| {
-        (inner_piece(line, i) && inner_piece(line, i + 1))
-            .then(|| open_glyph_half(line, i))
-            .flatten()
-            .filter(|&(ch, _)| sides.splits(ch))
-            .map(|(_, half)| shrink.for_half(half))
-    };
-    let own = if let Some(s) = split_half(index) {
-        s.div_toward_zero(2)
-    } else if let Some((ch, half)) = open_glyph_half(line, index)
-        && crate::lines::opening_mark(ch)
-    {
-        shrink.for_half(half)
-    } else {
-        Length::ZERO
-    };
-    let after_mark = match index.checked_sub(1) {
-        Some(previous) => {
-            if let Some(s) = split_half(previous) {
-                s - s.div_toward_zero(2)
-            } else if let Some((ch, half)) = open_glyph_half(line, previous)
-                && sides.has_trailing_half(ch)
-            {
-                shrink.for_half(half)
-            } else {
-                Length::ZERO
-            }
-        }
-        None => Length::ZERO,
-    };
+    let own = inner_mark_shrink_leading(line, index, shrink, sides);
+    let after_mark = index.checked_sub(1).map_or(Length::ZERO, |previous| {
+        inner_mark_shrink_trailing(line, previous, shrink, sides)
+    });
     own + after_mark
 }
 
@@ -811,19 +911,75 @@ fn has_east_asian_spread_piece(line: &Line) -> bool {
     })
 }
 
-/// Extra per-gap width added in Phase 3 of East Asian justified-line expansion.
+/// Which inner gaps of a line receive Phase-3 gap spread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::layout) enum GapSpreadMode {
+    /// Mode 15+ East Asian justified spillover: full-width/balanced gaps excluding stretched spaces.
+    #[default]
+    EastAsian,
+    /// Pre-mode-15 East Asian justified spillover: full-width/balanced gaps plus stretched spaces.
+    EastAsianWithSpaces,
+    /// Distributed alignment (`w:jc="distribute"`): every inner non-label character gap (excluding
+    /// ligature parts and intra-word cursive Arabic letter joins), including both sides of spaces.
+    AllInner,
+}
+
+/// Whether the adjacent pieces `left` and `right` belong to the same `w:fitText` span.
+fn same_fit_text(line: &Line, left: usize, right: usize) -> bool {
+    matches!(
+        (
+            line.placed.get(left).map(|p| p.piece),
+            line.placed.get(right).map(|p| p.piece),
+        ),
+        (Some(Piece::Glyph(a)), Some(Piece::Glyph(b)))
+            if a.fit_text.is_some() && a.fit_text == b.fit_text
+    )
+}
+
+/// Whether the gap before the piece at `index` of `line` takes a share of Phase-3 expansion under
+/// `mode`.
+pub(in crate::layout) fn spread_gap_in(line: &Line, index: usize, mode: GapSpreadMode) -> bool {
+    if !inner_piece(line, index)
+        || labeled_glyph(line, index - 1)
+        || labeled_glyph(line, index)
+        || same_fit_text(line, index - 1, index)
+    {
+        return false;
+    }
+    match mode {
+        GapSpreadMode::AllInner => {
+            let is_part = matches!(
+                line.placed.get(index).map(|p| p.piece),
+                Some(Piece::Glyph(g)) if g.part
+            );
+            let is_arabic = |i: usize| {
+                matches!(
+                    line.placed.get(i).map(|p| p.piece),
+                    Some(Piece::Glyph(g))
+                        if f_office_fonts::ShapedScript::of(g.ch)
+                            == Some(f_office_fonts::ShapedScript::Arabic)
+                )
+            };
+            !is_part && !is_arabic(index - 1) && !is_arabic(index)
+        }
+        GapSpreadMode::EastAsian => spread_gap(line, index, false),
+        GapSpreadMode::EastAsianWithSpaces => spread_gap(line, index, true),
+    }
+}
+
+/// Extra per-gap width added in Phase 3 of East Asian justified-line or distributed expansion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::layout) struct GapExtra {
     /// Width added at each qualifying gap.
     pub(in crate::layout) width: Length,
-    /// Whether gaps adjacent to stretched spaces also qualify (pre-mode-15).
-    pub(in crate::layout) include_spaces: bool,
+    /// Which inner gaps qualify for `width`.
+    pub(in crate::layout) mode: GapSpreadMode,
 }
 
 impl GapExtra {
     /// Extra gap width placed before the piece at `index` of `line`.
     pub(in crate::layout) fn before(self, line: &Line, index: usize) -> Length {
-        self.width * i64::from(spread_gap(line, index, self.include_spaces))
+        self.width * i64::from(spread_gap_in(line, index, self.mode))
     }
 }
 
@@ -831,7 +987,11 @@ impl GapExtra {
 /// the inner piece at `index` of `line`, or zero when neither side carries one or either side is a
 /// list label.
 pub(in crate::layout) fn auto_space_before(line: &Line, index: usize) -> Length {
-    if !inner_piece(line, index) || labeled_glyph(line, index - 1) || labeled_glyph(line, index) {
+    if !inner_piece(line, index)
+        || labeled_glyph(line, index - 1)
+        || labeled_glyph(line, index)
+        || same_fit_text(line, index - 1, index)
+    {
         return Length::ZERO;
     }
     match line.placed.get(index - 1).map(|p| p.piece) {
@@ -850,6 +1010,12 @@ pub(in crate::layout) struct AutoSpaceSpread {
 }
 
 impl AutoSpaceSpread {
+    /// Constructs an automatic-space spread for unit tests.
+    #[cfg(test)]
+    pub(in crate::layout) const fn new(taken: Length, total: Length) -> Self {
+        Self { taken, total }
+    }
+
     /// What the automatic space before the piece at `index` of `line` adds to its place (positive
     /// on expansion, negative on overrun compression), proportional to that gap's own automatic
     /// space width.
@@ -874,23 +1040,21 @@ fn total_auto_space(line: &Line) -> Length {
         .sum()
 }
 
-/// The three-phase East Asian justified-line expansion of `spread` (> 0) when `line` has room left
-/// and East Asian gap spread is active:
+/// Three-phase expansion of `spread` (> 0) for justified East Asian spillover and distributed
+/// (`w:jc="distribute"`) alignment:
 ///
-/// 1. Stretched ASCII spaces take up to their cap (`STRETCH_BY_WIDTH` of their summed width when
-///    `pre_mode15_space_cap` is `None`, i.e., mode 15+, or `Some(cap)` in earlier modes where each
-///    space stretches up to its balance target), only when the line also has East Asian automatic
-///    spaces or full-width/balanced pieces to spill into.
-/// 2. East Asian `w:autoSpaceDE` / `w:autoSpaceDN` gaps expand proportionally to their own width
-///    up to their full natural width (doubling each auto-space gap).
-/// 3. Any remaining room spreads equally across all full-width-touching gaps and stretched spaces
-///    (as `gaps + n_spaces` in mode 15+, or via `spread_gap(..., true)` in earlier modes).
-///
-/// Returns `(auto_space, gap_extra, space_spread)`, where `space_spread` is `Some(s)` when the
-/// stretched spaces take a reduced share `s` instead of the full `spread`.
-pub(in crate::layout) fn east_asian_gap_spread(
+/// 1. Stretched ASCII spaces take up to their Phase-1 cap (`STRETCH_BY_WIDTH` of their summed
+///    width when `pre_mode15_space_cap` is `None`, or `Some(cap)` in earlier modes). For
+///    `EastAsian` / `EastAsianWithSpaces`, spaces spill over only when the line also has East
+///    Asian automatic spaces or full-width/balanced pieces.
+/// 2. East Asian `w:autoSpaceDE` / `w:autoSpaceDN` gaps expand proportionally up to their own
+///    natural width.
+/// 3. Remaining room spreads equally across all qualifying gaps of `mode` (plus stretched spaces
+///    themselves in [`GapSpreadMode::EastAsian`]).
+fn gap_spread(
     line: &Line,
     spread: Length,
+    mode: GapSpreadMode,
     pre_mode15_space_cap: Option<Length>,
     legacy_kerning: impl FnMut(Piece) -> Length,
 ) -> (AutoSpaceSpread, Length, Option<Length>) {
@@ -905,71 +1069,78 @@ pub(in crate::layout) fn east_asian_gap_spread(
         legacy_kerning,
     );
     let n_spaces = i64::try_from(rooms.spaces.len()).unwrap_or(0);
-    let include_spaces = pre_mode15_space_cap.is_some();
-    if n_spaces == 0 {
-        let gaps: i64 = (0..line.placed.len())
-            .map(|index| i64::from(spread_gap(line, index, false)))
-            .sum();
-        if gaps == 0 && auto_total <= Length::ZERO {
-            return (AutoSpaceSpread::default(), Length::ZERO, None);
-        }
-        // No stretched spaces: autoSpace gaps expand up to 1x first, then remaining room spreads
-        // across all full-width-touching gaps (which includes the autoSpace gaps).
-        let auto_taken = spread.min(auto_total);
-        let remaining = spread - auto_taken;
-        let gap_extra = if remaining > Length::ZERO && gaps > 0 {
-            remaining.div_toward_zero(gaps)
-        } else {
-            Length::ZERO
-        };
-        return (
-            AutoSpaceSpread {
-                taken: auto_taken,
-                total: auto_total,
-            },
-            gap_extra,
-            None,
-        );
-    }
-    if auto_total <= Length::ZERO && !has_east_asian_spread_piece(line) {
-        return (AutoSpaceSpread::default(), Length::ZERO, None);
-    }
+    let missing_ea = n_spaces > 0
+        && mode != GapSpreadMode::AllInner
+        && auto_total <= Length::ZERO
+        && !has_east_asian_spread_piece(line);
     let gaps: i64 = (0..line.placed.len())
-        .map(|index| i64::from(spread_gap(line, index, include_spaces)))
+        .map(|index| i64::from(spread_gap_in(line, index, mode)))
         .sum();
-    if gaps == 0 && auto_total <= Length::ZERO {
+    if missing_ea || (gaps == 0 && auto_total <= Length::ZERO) {
         return (AutoSpaceSpread::default(), Length::ZERO, None);
     }
-    let space_cap = pre_mode15_space_cap.unwrap_or_else(|| rooms.cap());
-    if spread <= space_cap {
+    let space_cap = if n_spaces > 0 {
+        pre_mode15_space_cap.unwrap_or_else(|| rooms.cap())
+    } else {
+        Length::ZERO
+    };
+    if n_spaces > 0 && spread <= space_cap {
         return (AutoSpaceSpread::default(), Length::ZERO, None);
     }
     let after_spaces = spread - space_cap;
     let auto_taken = after_spaces.min(auto_total);
     let remaining = after_spaces - auto_taken;
-    let total_phase3 = if include_spaces {
-        gaps
+    let space_shares = if mode == GapSpreadMode::EastAsian {
+        n_spaces
     } else {
-        gaps + n_spaces
+        0
     };
+    let total_phase3 = gaps + space_shares;
     let gap_extra = if remaining > Length::ZERO && total_phase3 > 0 {
         remaining.div_toward_zero(total_phase3)
     } else {
         Length::ZERO
     };
-    let space_spread = if include_spaces {
-        space_cap
-    } else {
-        space_cap + gap_extra * n_spaces
-    };
+    let space_spread = (n_spaces > 0).then_some(space_cap + gap_extra * space_shares);
     (
         AutoSpaceSpread {
             taken: auto_taken,
             total: auto_total,
         },
         gap_extra,
-        Some(space_spread),
+        space_spread,
     )
+}
+
+/// Distributed-alignment (`w:jc="distribute"`) three-phase expansion of `spread` (> 0).
+pub(in crate::layout) fn distribute_gap_spread(
+    line: &Line,
+    spread: Length,
+    pre_mode15_space_cap: Option<Length>,
+    legacy_kerning: impl FnMut(Piece) -> Length,
+) -> (AutoSpaceSpread, Length, Option<Length>) {
+    gap_spread(
+        line,
+        spread,
+        GapSpreadMode::AllInner,
+        pre_mode15_space_cap,
+        legacy_kerning,
+    )
+}
+
+/// East Asian justified-line three-phase expansion of `spread` (> 0).
+pub(in crate::layout) fn east_asian_gap_spread(
+    line: &Line,
+    spread: Length,
+    pre_mode15_space_cap: Option<Length>,
+    legacy_kerning: impl FnMut(Piece) -> Length,
+) -> (AutoSpaceSpread, Length, Option<Length>) {
+    let mode = if pre_mode15_space_cap.is_some() {
+        GapSpreadMode::EastAsianWithSpaces
+    } else {
+        GapSpreadMode::EastAsian
+    };
+    gap_spread(line, spread, mode, pre_mode15_space_cap, legacy_kerning)
 }
 
 /// The total blank-half shrink capacity (half an em per open inner mark half) of `line`.
@@ -1143,6 +1314,28 @@ impl Narrowing {
         Some((taken, narrowing))
     }
 
+    /// Rebuilds the narrowing over the same piece span for `dots` whole device dots.
+    pub(in crate::layout) fn with_dots(self, dots: i64) -> Self {
+        let count = i64::try_from(self.last - self.first + 1).unwrap_or(1);
+        let rem = usize::try_from(dots.rem_euclid(count)).unwrap_or(0);
+        Self {
+            each: self.dot * dots.div_euclid(count),
+            from: self.last + 1 - rem,
+            ..self
+        }
+    }
+
+    /// Cumulative narrowing applied to pieces before `index`, zero or below.
+    pub(in crate::layout) fn before(self, index: usize) -> Length {
+        if index <= self.first {
+            return Length::ZERO;
+        }
+        let end = index.min(self.last + 1);
+        let count = i64::try_from(end - self.first).unwrap_or(0);
+        let extra = i64::try_from(end.saturating_sub(self.from)).unwrap_or(0);
+        -(self.each * count + self.dot * extra)
+    }
+
     /// How much the piece at `index` of `line` narrows beyond what it gives up as a stretched
     /// space, zero or below.
     pub(in crate::layout) fn at(self, index: usize) -> Length {
@@ -1250,15 +1443,16 @@ mod tests {
             excesses(-100, -33, RemainderFirst),
             [excess(-6, -33), excess(-5, -33), excess(-5, -33)]
         );
-        // 105 half-EMUs are 16.93 parts: 17 to the nearest, so that the first two spaces take
-        // the 2 parts left; toward zero, 16 would leave 1. The sums toward zero are 5, 11 and 16.
+        // 105 half-EMUs are 16.93 parts: 17 to the nearest, so both modes start from 17 parts.
+        // RemainderFirst gives [6, 6, 5]; SumTowardZero gives k * 17 / 3 -> sums 5, 11, 17, so
+        // per-space shares [5, 6, 6].
         assert_eq!(
             excesses(105, 35, RemainderFirst),
             [excess(6, 35), excess(6, 35), excess(5, 35)]
         );
         assert_eq!(
             excesses(105, 35, SumTowardZero),
-            [excess(5, 35), excess(6, 35), excess(5, 35)]
+            [excess(5, 35), excess(6, 35), excess(6, 35)]
         );
         // The free space that the exact advances leave, 99.5 half-EMUs, gives 5.348 parts
         // each, and the sums toward zero 5, 10 and 16 parts as before.
@@ -1291,5 +1485,45 @@ mod tests {
         let squeezed_alignment = super::line_alignment(&props, false);
         assert_eq!(squeezed_alignment, Alignment::Both);
         assert_eq!(super::shift(squeezed_alignment, free, true).spread, free);
+    }
+
+    #[test]
+    fn rebuilds_narrowing_in_whole_dots_and_accumulates_before_each_piece() {
+        let dot = Length::from_units(3_048);
+        let base = super::Narrowing {
+            first: 1,
+            last: 5,
+            each: Length::ZERO,
+            from: 6,
+            dot,
+        };
+        // 7 dots across 5 pieces (indices 1..=5): 1 dot each, plus 1 extra dot on indices 4 and 5.
+        let n = base.with_dots(7);
+        let ats: Vec<Length> = (0..=6).map(|i| n.at(i)).collect();
+        assert_eq!(
+            ats,
+            [
+                Length::ZERO,
+                -dot,
+                -dot,
+                -dot,
+                -(dot * 2),
+                -(dot * 2),
+                Length::ZERO,
+            ]
+        );
+        // `before(index)` equals the cumulative sum of `at(0..index)` at every position.
+        let mut sum = Length::ZERO;
+        for (index, &at) in ats.iter().enumerate() {
+            assert_eq!(n.before(index), sum);
+            sum += at;
+        }
+        assert_eq!(n.before(7), sum);
+        // Zero dots clears every piece's narrowing.
+        let zero = n.with_dots(0);
+        for index in 0..=7 {
+            assert_eq!(zero.at(index), Length::ZERO);
+            assert_eq!(zero.before(index), Length::ZERO);
+        }
     }
 }

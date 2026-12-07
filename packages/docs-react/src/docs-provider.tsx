@@ -53,6 +53,11 @@ import { PortalThemeContext } from "./ui/portal-theme.js";
 import { useDocsCommands } from "./use-docs-commands.js";
 import { useDocsExports } from "./use-docs-exports.js";
 import { useDocsPersistence } from "./use-docs-persistence.js";
+import {
+  useDocsReview,
+  type DocsReviewState,
+  type ReviewOptions,
+} from "./use-docs-review.js";
 import { useDocsTheme } from "./use-docs-theme.js";
 
 let defaultKeeper: Keeper | null = null;
@@ -130,6 +135,8 @@ export type DocsProviderProps = {
    * or pass options / a custom `onReport` callback.
    */
   reportFidelity?: ReportFidelityProp;
+  /** Opt-in tracked-changes & comments review toolbar and sidebar (disabled by default). */
+  review?: ReviewOptions;
   className?: string;
 };
 
@@ -149,6 +156,7 @@ export type DocsContextValue = {
   readonly dismissFidelityBanner: () => void;
   readonly reportFidelityEnabled: boolean;
   readonly openReportDialog: () => void;
+  readonly review: DocsReviewState;
 };
 
 /** Internal wiring shared between {@link DocsProvider} and {@link DocsCanvas}. */
@@ -208,6 +216,7 @@ export function DocsProvider({
   initialFile,
   initialUrl,
   reportFidelity: reportFidelityProp,
+  review: reviewProp,
   className,
 }: DocsProviderProps) {
   defineFOfficeDocsElement();
@@ -246,7 +255,7 @@ export function DocsProvider({
     setDialog({ problem });
   }, []);
 
-  const { file, note, setNote, generation, openFile, closeFile } =
+  const { file, note, setNote, generation, openFile, replaceBytes, closeFile } =
     useDocsPersistence({
       keeper,
       readUrlParams,
@@ -254,6 +263,34 @@ export function DocsProvider({
       initialUrl,
       onProblem: showProblem,
     });
+
+  const review = useDocsReview({
+    options: reviewProp,
+    elementRef,
+    file,
+    ...(moduleUrls?.wasm ? { wasmSource: moduleUrls.wasm } : {}),
+    replaceBytes,
+    onError: showProblem,
+  });
+
+  const syncReviewOnOpen = useEffectEvent((el: FOfficeDocsElement) => {
+    if (!review.enabled) {
+      return Promise.resolve();
+    }
+    if (review.markupMode === "no-markup") {
+      return Promise.resolve();
+    }
+    return el.setMarkupMode(review.markupMode).then(
+      () => undefined,
+      () => undefined,
+    );
+  });
+
+  const refreshReviewAfterOpen = useEffectEvent(() => {
+    if (review.enabled) {
+      void review.refresh();
+    }
+  });
 
   const resolvedFontSource = useMemo<FontSource>(() => {
     if (customFontSource) {
@@ -301,6 +338,9 @@ export function DocsProvider({
       layoutComplete: isComplete,
       progress: isComplete ? null : before.progress,
     }));
+    if (review.enabled) {
+      void review.refresh();
+    }
   });
   const onPagesChange = useEffectEvent((event: Event) => {
     const { pageCount, complete } = (
@@ -403,19 +443,27 @@ export function DocsProvider({
     }
     let cancelled = false;
     const { view } = file;
-    void el.open(file.bytes, file.name).then(
-      () => {
-        if (cancelled) {
-          return;
-        }
-        if (view) {
-          el.showView(view);
-        } else if (el.clientWidth < NARROW) {
-          el.setZoom("fit-width");
-        }
-      },
-      () => undefined,
-    );
+    const openDocument = () => {
+      void el.open(file.bytes, file.name).then(
+        () => {
+          if (cancelled) {
+            return;
+          }
+          if (view) {
+            el.showView(view);
+          } else if (el.clientWidth < NARROW) {
+            el.setZoom("fit-width");
+          }
+          refreshReviewAfterOpen();
+        },
+        () => undefined,
+      );
+    };
+    void syncReviewOnOpen(el).then(() => {
+      if (!cancelled) {
+        openDocument();
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -551,6 +599,7 @@ export function DocsProvider({
         dismissFidelityBanner,
         reportFidelityEnabled: resolvedReportFidelity !== null,
         openReportDialog,
+        review,
       },
       internal: {
         file,
@@ -576,6 +625,7 @@ export function DocsProvider({
       dismissFidelityBanner,
       resolvedReportFidelity,
       openReportDialog,
+      review,
       file,
       dragging,
       generation,

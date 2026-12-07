@@ -179,7 +179,8 @@ impl Layout<'_> {
         self.move_to(end);
         self.previous = None;
         self.cell_start = crate::layout::CellStart::after_table(self.column.cell.is_some());
-        let resolved: Vec<_> = paragraphs.iter().map(|p| self.resolve(p)).collect();
+        let mut resolved: Vec<_> = paragraphs.iter().map(|p| self.resolve(p)).collect();
+        self.apply_div_vertical_margins(&mut resolved);
         if resolved.first().is_some_and(starts_page) {
             return false;
         }

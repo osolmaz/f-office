@@ -3,7 +3,7 @@
 //! binary atomically across Unix and Windows.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read as _};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::args::{UpdateArgs, UpdateHiddenArgs};
 use crate::context::Context;
 use crate::failure::{ErrorKind, Failure};
+use crate::files::{self, BoundedReadError};
 use crate::http;
 use crate::output::{Format, Out, escaped};
 use crate::skill;
@@ -19,8 +20,10 @@ use crate::skill;
 pub(crate) mod background;
 pub(crate) mod origin;
 pub(crate) mod swap;
+mod version;
 
 pub(crate) use background::maybe_trigger_background_update;
+use version::Version;
 
 /// Protocol generation of this `foffice` binary. Background auto-updates stay within the same
 /// generation so a future daemon protocol change never ambushes an active session.
@@ -34,6 +37,11 @@ const DEFAULT_MANIFEST_URL: &str = "https://f-office.org/releases/latest.json";
 
 /// Supported manifest schema version.
 const SUPPORTED_SCHEMA: u32 = 1;
+
+/// The most bytes that a release archive may unpack to, and that its `foffice` entry may hold:
+/// 512 MiB, about 7 times the size of `foffice` 0.4 (77 MB), so that a broken or hostile archive
+/// cannot fill the memory.
+const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Hosted JSON manifest returned by `GET /releases/latest.json`.
 #[derive(Debug, Deserialize)]
@@ -56,18 +64,26 @@ struct ManifestTarget {
 /// Resolved release target ready for version/generation checks and download.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedRelease {
-    /// Target version string without leading `v`.
-    pub(crate) version: String,
-    /// Protocol generation advertised by the release.
-    pub(crate) generation: u32,
-    /// Minimum updater version required to self-update automatically.
-    pub(crate) min_updater_version: Option<String>,
+    /// Target version.
+    pub(crate) version: Version,
+    /// What the release manifest says about the binaries that may install the release. `None`
+    /// when only `SHA256SUMS.txt` answered, which says nothing of it.
+    pub(crate) compatibility: Option<Compatibility>,
     /// Archive download URL.
     pub(crate) download_url: String,
     /// Archive filename (used to pick `.tar.gz` vs `.zip` extraction).
     pub(crate) filename: String,
     /// Expected lowercase 64-character hex SHA-256 digest.
     pub(crate) sha256: String,
+}
+
+/// What a release manifest says about the binaries that may install its release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Compatibility {
+    /// Protocol generation advertised by the release.
+    pub(crate) generation: u32,
+    /// Minimum updater version required to self-update automatically.
+    pub(crate) min_updater_version: Option<Version>,
 }
 
 /// Endpoint configuration for fetching release metadata (parameterized for tests).
@@ -90,6 +106,10 @@ pub(crate) struct UpdateReply {
     pub(crate) path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) refreshed_skills: Vec<PathBuf>,
+    /// Whether the target version is newer than the current one, which the human reply says
+    /// when nothing was installed.
+    #[serde(skip)]
+    pub(crate) update_available: bool,
 }
 
 /// Parsed entry from `SHA256SUMS.txt` matching this platform.
@@ -99,8 +119,8 @@ pub(crate) struct ReleaseAsset {
     pub(crate) sha256: String,
     /// Archive filename (e.g. `foffice-v0.4.0-aarch64-unknown-linux-gnu.tar.gz`).
     pub(crate) filename: String,
-    /// Parsed version string without leading `v` (e.g. `0.4.0`).
-    pub(crate) version: String,
+    /// The version of the archive's file name (e.g. `0.4.0`).
+    pub(crate) version: Version,
 }
 
 /// Runs `foffice update` (interactive or silent `--background`).
@@ -173,14 +193,8 @@ fn current_exe_path() -> Result<PathBuf, Failure> {
 }
 
 fn resolve_sources(tag: Option<&str>) -> ReleaseSources {
-    let override_base = std::env::var("FOFFICE_RELEASES_URL")
-        .ok()
-        .map(|s| s.trim_end_matches('/').to_owned())
-        .filter(|s| !s.is_empty());
-    let fallback_override = std::env::var("FOFFICE_FALLBACK_RELEASES_URL")
-        .ok()
-        .map(|s| s.trim_end_matches('/').to_owned())
-        .filter(|s| !s.is_empty());
+    let override_base = url_variable("FOFFICE_RELEASES_URL");
+    let fallback_override = url_variable("FOFFICE_FALLBACK_RELEASES_URL");
 
     if let Some(raw_tag) = tag {
         let normalized = normalize_tag(raw_tag);
@@ -208,6 +222,15 @@ fn resolve_sources(tag: Option<&str>) -> ReleaseSources {
     }
 }
 
+/// The URL in the environment variable `name` without its trailing `/`, when it is set, is
+/// Unicode and is not empty.
+fn url_variable(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|url| url.trim_end_matches('/').to_owned())
+        .filter(|url| !url.is_empty())
+}
+
 fn normalize_tag(raw: &str) -> String {
     if raw.starts_with('v') {
         raw.to_owned()
@@ -226,16 +249,23 @@ pub(crate) fn execute_update(
     dest: &Path,
     user_agent: &str,
 ) -> Result<UpdateReply, Failure> {
+    let current = Version::parse(current_version).map_err(|error| {
+        Failure::new(
+            ErrorKind::Usage,
+            format!("the version of this foffice: {error}"),
+        )
+    })?;
     let agent = http::agent();
     let release = fetch_release(&agent, sources, target, user_agent)?;
-    if let Some(early) = check_update_policy(&release, target, current_version, args, dest)? {
+    if let Some(early) = check_update_policy(&release, target, &current, args, dest)? {
         return Ok(early);
     }
 
     let archive = fetch_bytes(&agent, &release.download_url, user_agent)?;
     verify_sha256(&release.filename, &archive, &release.sha256)?;
     let binary = extract_binary(&release.filename, &archive)?;
-    let outcome = swap::swap_in(dest, &binary, &release.version, !args.hidden.background)?;
+    let target_version = release.version.to_string();
+    let outcome = swap::swap_in(dest, &binary, &target_version, !args.hidden.background)?;
     let updated = outcome == swap::SwapOutcome::Swapped;
 
     let refreshed_skills = if updated && args.refresh_skill {
@@ -245,48 +275,57 @@ pub(crate) fn execute_update(
     };
 
     Ok(UpdateReply {
-        current_version: current_version.to_owned(),
-        target_version: release.version,
+        current_version: current.to_string(),
+        target_version,
         target_triple: target.to_owned(),
         updated,
         path: updated.then(|| dest.to_path_buf()),
         refreshed_skills,
+        update_available: release.version > current,
     })
 }
 
 fn check_update_policy(
     release: &ResolvedRelease,
     target: &str,
-    current_version: &str,
+    current: &Version,
     args: &UpdateArgs,
     dest: &Path,
 ) -> Result<Option<UpdateReply>, Failure> {
     let skip_reply = || UpdateReply {
-        current_version: current_version.to_owned(),
-        target_version: release.version.clone(),
+        current_version: current.to_string(),
+        target_version: release.version.to_string(),
         target_triple: target.to_owned(),
         updated: false,
         path: None,
         refreshed_skills: Vec::new(),
+        update_available: release.version > *current,
     };
 
-    if let Some(min_ver) = &release.min_updater_version
-        && is_newer(min_ver, current_version)
-    {
-        if args.hidden.background {
-            return Ok(Some(skip_reply()));
+    match &release.compatibility {
+        Some(compatibility) => {
+            if let Some(min_ver) = &compatibility.min_updater_version
+                && min_ver > current
+            {
+                if args.hidden.background {
+                    return Ok(Some(skip_reply()));
+                }
+                return Err(min_updater_error(min_ver, current));
+            }
+            if compatibility.generation != CURRENT_GENERATION && !args.force {
+                if args.hidden.background {
+                    return Ok(Some(skip_reply()));
+                }
+                return Err(generation_mismatch_error(release, compatibility.generation));
+            }
         }
-        return Err(min_updater_error(min_ver, current_version));
+        // The background update keeps within the generation, which only the manifest gives.
+        None if args.hidden.background => return Err(unchecked_compatibility_error()),
+        // A person who runs `foffice update` takes the release that `SHA256SUMS.txt` names.
+        None => {}
     }
 
-    if release.generation != CURRENT_GENERATION && !args.force {
-        if args.hidden.background {
-            return Ok(Some(skip_reply()));
-        }
-        return Err(generation_mismatch_error(release));
-    }
-
-    let needs_install = should_install(release, current_version, args)?;
+    let needs_install = should_install(release, current, args)?;
     if args.check || !needs_install {
         return Ok(Some(skip_reply()));
     }
@@ -300,22 +339,22 @@ fn check_update_policy(
 
 fn should_install(
     release: &ResolvedRelease,
-    current_version: &str,
+    current: &Version,
     args: &UpdateArgs,
 ) -> Result<bool, Failure> {
     if args.tag.is_some() {
-        if is_newer(current_version, &release.version) && !args.force {
+        if *current > release.version && !args.force {
             return Err(Failure::new(
                 ErrorKind::Usage,
                 format!(
-                    "foffice {} is older than installed {}: pass --force to downgrade",
-                    release.version, current_version
+                    "foffice {} is older than installed {current}: pass --force to downgrade",
+                    release.version
                 ),
             ));
         }
-        return Ok(release.version != current_version || args.force);
+        return Ok(release.version != *current || args.force);
     }
-    Ok(is_newer(&release.version, current_version))
+    Ok(release.version > *current)
 }
 
 fn check_install_origin(dest: &Path, background: bool) -> Result<(), Failure> {
@@ -334,7 +373,7 @@ fn check_install_origin(dest: &Path, background: bool) -> Result<(), Failure> {
     ))
 }
 
-fn min_updater_error(min_ver: &str, current_version: &str) -> Failure {
+fn min_updater_error(min_ver: &Version, current_version: &Version) -> Failure {
     let reinstall = if cfg!(windows) {
         "irm https://f-office.org/install.ps1 | iex"
     } else {
@@ -348,14 +387,29 @@ fn min_updater_error(min_ver: &str, current_version: &str) -> Failure {
     )
 }
 
-fn generation_mismatch_error(release: &ResolvedRelease) -> Failure {
+fn generation_mismatch_error(release: &ResolvedRelease, generation: u32) -> Failure {
     Failure::new(
         ErrorKind::Usage,
         format!(
-            "foffice {} uses release generation {} (this binary is generation {}): pass --force to install across generations",
-            release.version, release.generation, CURRENT_GENERATION
+            "foffice {} uses release generation {generation} (this binary is generation {}): pass --force to install across generations",
+            release.version, CURRENT_GENERATION
         ),
     )
+}
+
+fn unchecked_compatibility_error() -> Failure {
+    Failure::new(
+        ErrorKind::Network,
+        "the release manifest did not answer, and SHA256SUMS.txt does not give the release \
+         generation or the minimum updater: a background update installs only a release that \
+         it can check",
+    )
+}
+
+/// Reads the version `text` that `source` gives.
+fn release_version(source: &str, text: &str) -> Result<Version, Failure> {
+    Version::parse(text)
+        .map_err(|error| Failure::new(ErrorKind::Network, format!("{source}: {error}")))
 }
 
 fn fetch_release(
@@ -407,10 +461,15 @@ fn fetch_manifest_release(
         .filter(|name| !name.is_empty())
         .unwrap_or("foffice-archive")
         .to_owned();
+    let min_updater_version = (manifest.min_updater_version.as_deref())
+        .map(|text| release_version(manifest_url, text))
+        .transpose()?;
     Ok(ResolvedRelease {
-        version: manifest.version,
-        generation: manifest.generation,
-        min_updater_version: manifest.min_updater_version,
+        version: release_version(manifest_url, &manifest.version)?,
+        compatibility: Some(Compatibility {
+            generation: manifest.generation,
+            min_updater_version,
+        }),
         download_url: entry.url.clone(),
         filename,
         sha256: entry.sha256.to_ascii_lowercase(),
@@ -427,8 +486,7 @@ fn fetch_checksums_release(
     let asset = find_asset(&sums, target)?;
     Ok(ResolvedRelease {
         version: asset.version,
-        generation: CURRENT_GENERATION,
-        min_updater_version: None,
+        compatibility: None,
         download_url: format!("{base_url}/{}", asset.filename),
         filename: asset.filename,
         sha256: asset.sha256,
@@ -473,7 +531,7 @@ pub(crate) fn find_asset(sums: &str, target: &str) -> Result<ReleaseAsset, Failu
             return Ok(ReleaseAsset {
                 sha256: sha.to_ascii_lowercase(),
                 filename: filename.to_owned(),
-                version: stem.to_owned(),
+                version: release_version("SHA256SUMS.txt", stem)?,
             });
         }
     }
@@ -481,35 +539,6 @@ pub(crate) fn find_asset(sums: &str, target: &str) -> Result<ReleaseAsset, Failu
         ErrorKind::Network,
         format!("no release archive for {target} found in SHA256SUMS.txt"),
     ))
-}
-
-/// Semver comparison (`candidate > current`), treating a stable release as newer than a
-/// prerelease of the same `(major, minor, patch)`.
-#[must_use]
-pub(crate) fn is_newer(candidate: &str, current: &str) -> bool {
-    let (ca, pa) = parse_semver(candidate);
-    let (cb, pb) = parse_semver(current);
-    match ca.cmp(&cb) {
-        std::cmp::Ordering::Equal => match (pa, pb) {
-            (None, Some(_)) => true,
-            (Some(a), Some(b)) => a > b,
-            _ => false,
-        },
-        order => order.is_gt(),
-    }
-}
-
-fn parse_semver(version: &str) -> ((u64, u64, u64), Option<&str>) {
-    let trimmed = version.trim_start_matches('v');
-    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
-    let (core, pre) = without_build
-        .split_once('-')
-        .map_or((without_build, None), |(c, p)| (c, Some(p)));
-    let mut parts = core.split('.');
-    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    ((major, minor, patch), pre)
 }
 
 /// Verifies `bytes` against `expected_sha`.
@@ -525,15 +554,26 @@ pub(crate) fn verify_sha256(name: &str, bytes: &[u8], expected_sha: &str) -> Res
     }
 }
 
-/// Extracts `foffice` / `foffice.exe` bytes from a `.tar.gz` or `.zip` release archive.
+/// Extracts `foffice` / `foffice.exe` bytes from a `.tar.gz` or `.zip` release archive, which
+/// may unpack to at most [`MAX_UNPACKED_BYTES`].
 pub(crate) fn extract_binary(filename: &str, archive: &[u8]) -> Result<Vec<u8>, Failure> {
+    extract_binary_with_limit(filename, archive, MAX_UNPACKED_BYTES)
+}
+
+/// Extracts `foffice` / `foffice.exe` bytes from a `.tar.gz` or `.zip` release archive, which
+/// may unpack to at most `max_unpacked_bytes`.
+pub(crate) fn extract_binary_with_limit(
+    filename: &str,
+    archive: &[u8],
+    max_unpacked_bytes: u64,
+) -> Result<Vec<u8>, Failure> {
     if Path::new(filename)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
     {
-        extract_from_zip(archive)
+        extract_from_zip(archive, max_unpacked_bytes)
     } else if filename.to_ascii_lowercase().ends_with(".tar.gz") {
-        extract_from_tar_gz(archive)
+        extract_from_tar_gz(archive, max_unpacked_bytes)
     } else {
         Err(Failure::new(
             ErrorKind::Network,
@@ -542,13 +582,23 @@ pub(crate) fn extract_binary(filename: &str, archive: &[u8]) -> Result<Vec<u8>, 
     }
 }
 
+/// The failure of an archive that unpacks to more than `max_unpacked_bytes`.
+fn unpacked_too_large(what: &str, max_unpacked_bytes: u64) -> Failure {
+    Failure::new(
+        ErrorKind::Network,
+        format!(
+            "{what} unpacks to more than {max_unpacked_bytes} bytes: the release archive is broken"
+        ),
+    )
+}
+
 /// Extracts `foffice.exe` from a Windows release ZIP archive.
-fn extract_from_zip(archive: &[u8]) -> Result<Vec<u8>, Failure> {
+fn extract_from_zip(archive: &[u8], max_unpacked_bytes: u64) -> Result<Vec<u8>, Failure> {
     let mut zip = zip::ZipArchive::new(Cursor::new(archive)).map_err(|error| {
         Failure::new(ErrorKind::Network, format!("invalid zip archive: {error}"))
     })?;
     for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).map_err(|error| {
+        let entry = zip.by_index(index).map_err(|error| {
             Failure::new(ErrorKind::Network, format!("reading zip entry: {error}"))
         })?;
         let raw_name = entry.name().map_err(|error| {
@@ -559,14 +609,15 @@ fn extract_from_zip(archive: &[u8]) -> Result<Vec<u8>, Failure> {
         })?;
         let name = raw_name.trim_start_matches("./");
         if name == "foffice.exe" || name.ends_with("/foffice.exe") {
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes).map_err(|error| {
-                Failure::new(
+            return files::read_bounded(entry, max_unpacked_bytes).map_err(|error| match error {
+                BoundedReadError::TooLarge => {
+                    unpacked_too_large("foffice.exe of the zip archive", max_unpacked_bytes)
+                }
+                BoundedReadError::Read(error) => Failure::new(
                     ErrorKind::Network,
                     format!("extracting foffice.exe: {error}"),
-                )
-            })?;
-            return Ok(bytes);
+                ),
+            });
         }
     }
     Err(Failure::new(
@@ -576,14 +627,14 @@ fn extract_from_zip(archive: &[u8]) -> Result<Vec<u8>, Failure> {
 }
 
 /// Extracts `foffice` from a POSIX ustar `.tar.gz` archive without extra crate dependencies.
-fn extract_from_tar_gz(archive: &[u8]) -> Result<Vec<u8>, Failure> {
-    let mut decoder = GzDecoder::new(Cursor::new(archive));
-    let mut tar = Vec::new();
-    decoder.read_to_end(&mut tar).map_err(|error| {
-        Failure::new(
+fn extract_from_tar_gz(archive: &[u8], max_unpacked_bytes: u64) -> Result<Vec<u8>, Failure> {
+    let decoder = GzDecoder::new(Cursor::new(archive));
+    let tar = files::read_bounded(decoder, max_unpacked_bytes).map_err(|error| match error {
+        BoundedReadError::TooLarge => unpacked_too_large("the tar.gz archive", max_unpacked_bytes),
+        BoundedReadError::Read(error) => Failure::new(
             ErrorKind::Network,
             format!("decompressing tar.gz archive: {error}"),
-        )
+        ),
     })?;
     let mut offset = 0usize;
     while let Some(header) = tar.get(offset..offset + 512) {
@@ -699,7 +750,7 @@ pub(crate) fn write_reply(reply: &UpdateReply, out: &mut Out<'_>) {
                         .as_deref()
                         .map_or_else(|| String::from("foffice"), |p| p.display().to_string())
                 ));
-            } else if is_newer(&reply.target_version, &reply.current_version) {
+            } else if reply.update_available {
                 out.data(format!(
                     "Update available: foffice {} -> {} (run `foffice update` to install)",
                     reply.current_version, reply.target_version

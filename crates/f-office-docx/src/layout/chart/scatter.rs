@@ -116,7 +116,14 @@ impl Layout<'_> {
 /// at [`CHART_SCATTER_ZERO_SPACING`] tenths of the zero each, rounded down, at least one and at
 /// most [`CHART_AXIS_STEPS`].
 pub(super) fn x_units(width: Length, zero: Length) -> i64 {
-    let room = i128::from((width - CHART_SCATTER_FRAME_ROOM).units()) * i128::from(TENTHS);
+    x_units_in_span(width - CHART_SCATTER_FRAME_ROOM, zero)
+}
+
+/// The most units along a horizontal value axis whose plot span is `span` wide and whose labels'
+/// zero advances `zero`: as many as `span` holds at [`CHART_SCATTER_ZERO_SPACING`] tenths of the
+/// zero each, rounded down, at least one and at most [`CHART_AXIS_STEPS`].
+pub(super) fn x_units_in_span(span: Length, zero: Length) -> i64 {
+    let room = i128::from(span.units()) * i128::from(TENTHS);
     let unit = i128::from(zero.units()) * i128::from(CHART_SCATTER_ZERO_SPACING);
     if unit <= 0 {
         return CHART_AXIS_STEPS;

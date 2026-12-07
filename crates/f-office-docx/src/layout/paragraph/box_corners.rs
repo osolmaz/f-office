@@ -9,6 +9,7 @@ use std::cmp::{Ordering, Reverse};
 use f_office_paint::{Item, Rect, Rgb};
 use f_office_units::Length;
 
+use crate::grid::{Device, LineRounding};
 use crate::props::{Border, ParaProps};
 
 use super::super::dashes::Direction;
@@ -549,4 +550,131 @@ impl Layout<'_> {
             }));
         }
     }
+
+    /// Draws a closed 4-sided inline character border (`w:rPr/w:bdr`) inside the outer box
+    /// `(outer_l, outer_t, outer_r, outer_b)`, reusing the nested corner-piece, dash, 3-D relief,
+    /// and shadow geometry of paragraph box borders.
+    pub(in crate::layout) fn draw_run_border_box(
+        &mut self,
+        border: Border,
+        (outer_l, outer_t, outer_r, outer_b): (Length, Length, Length, Length),
+    ) {
+        if border.is_none() || outer_r <= outer_l || outer_b <= outer_t {
+            return;
+        }
+        let parts = drawn_parts_of(&self.device, border);
+        let band_w: Length = parts.into_iter().sum();
+        if band_w <= Length::ZERO {
+            return;
+        }
+        let (box_l, box_t, box_r, box_b) = if border.shadow {
+            (
+                outer_l + band_w,
+                outer_t + band_w,
+                outer_r - band_w,
+                outer_b - band_w,
+            )
+        } else {
+            (outer_l, outer_t, outer_r, outer_b)
+        };
+        if box_r <= box_l || box_b <= box_t {
+            return;
+        }
+        let left = self.band(border, box_l + band_w, true);
+        let right = self.band(border, box_r - band_w, false);
+        let top = self.band(border, box_t + band_w, true);
+        let bottom = self.band(border, box_b - band_w, false);
+
+        self.draw_run_border_across(&top, (&left, &right));
+        if bottom.start > top.end() {
+            self.draw_run_border_side(&left, (top.end(), bottom.start));
+            self.draw_run_border_side(&right, (top.end(), bottom.start));
+        }
+        self.draw_run_border_across(&bottom, (&left, &right));
+        self.items.extend(bottom_shadow_items(
+            &bottom,
+            Some(&right),
+            None,
+            (left.end(), right.start),
+        ));
+    }
+
+    /// Draws the top or bottom horizontal band of an inline character border with its nested corners.
+    fn draw_run_border_across(&mut self, across: &Band, (left, right): (&Band, &Band)) {
+        self.items
+            .extend(depth_pieces(across, left).into_iter().map(Item::Rect));
+        if right.start > left.end() {
+            for line in (0..across.lines.len()).filter_map(|i| across.line(i)) {
+                let rect = Rect {
+                    x: left.end(),
+                    y: line.at,
+                    width: right.start - left.end(),
+                    height: line.thickness,
+                    color: across.color(line.index),
+                };
+                let pieces = self.border_piece(&rect, across.border.dash, Direction::Across);
+                self.items.extend(pieces);
+            }
+        }
+        self.items
+            .extend(depth_pieces(across, right).into_iter().map(Item::Rect));
+    }
+
+    /// Draws the left or right vertical side of an inline character border (plus right shadow).
+    fn draw_run_border_side(&mut self, side: &Band, (from, to): (Length, Length)) {
+        if !side.outer_first && side.border.shadow {
+            self.items.push(Item::Rect(Rect {
+                x: side.end(),
+                y: from,
+                width: side.width,
+                height: to - from,
+                color: Rgb::BLACK,
+            }));
+        }
+        for line in (0..side.lines.len()).filter_map(|d| side.line_at(d)) {
+            let rect = Rect {
+                x: line.at,
+                y: from,
+                width: line.thickness,
+                height: to - from,
+                color: side.color(line.index),
+            };
+            let pieces = self.border_piece(&rect, side.border.dash, Direction::Down);
+            self.items.extend(pieces);
+        }
+    }
+}
+
+/// The lines and gaps of `border` as drawn when stacked: each rounded down to whole device dots,
+/// at least one dot, except zero-width touching gaps of 3-D borders.
+pub(in crate::layout) fn drawn_parts_of(device: &Device, border: Border) -> Vec<Length> {
+    let touches = border.touches();
+    border
+        .parts
+        .sizes()
+        .iter()
+        .enumerate()
+        .map(|(index, size)| {
+            if touches && index % 2 == 1 {
+                Length::ZERO
+            } else {
+                device.line_thickness(*size, LineRounding::Down)
+            }
+        })
+        .collect()
+}
+
+/// Dot-snapped per-side layout padding of an inline character border (`w:rPr/w:bdr`):
+/// `sum(drawn_parts) * (if shadow { 2 } else { 1 }) + floor_dots(space)`, or `floor_dots(space)`
+/// for `val="none"`, or zero for `sz="0"` with zero `space`.
+pub(in crate::layout) fn run_border_pad(device: &Device, border: Border) -> Length {
+    if border.is_none() {
+        return device.floor(border.space);
+    }
+    if border.width == Length::ZERO && border.space == Length::ZERO {
+        return Length::ZERO;
+    }
+    let band: Length = drawn_parts_of(device, border).into_iter().sum();
+    let drawn = if border.shadow { band * 2 } else { band };
+    drawn + device.floor(border.space)
 }

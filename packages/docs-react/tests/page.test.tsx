@@ -223,9 +223,15 @@ describe("DocsApp", () => {
     const root = document.documentElement;
     expect(root.dataset["theme"]).toBeUndefined();
     await user.click(screen.getByRole("button", { name: "Theme: System" }));
+    await user.click(
+      await screen.findByRole("menuitemradio", { name: "Light" }),
+    );
     expect(root.dataset["theme"]).toBe("light");
     expect(window.localStorage.getItem("f-office-viewer:theme")).toBe("light");
     await user.click(screen.getByRole("button", { name: "Theme: Light" }));
+    await user.click(
+      await screen.findByRole("menuitemradio", { name: "Dark" }),
+    );
     expect(root.dataset["theme"]).toBe("dark");
     await user.click(screen.getByRole("menuitem", { name: "View" }));
     await user.click(await screen.findByRole("menuitem", { name: "Theme" }));

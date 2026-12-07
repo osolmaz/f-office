@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::{Answer, ImageLabel, MAX_TEXT_REPLY_BYTES, Server, output_schema};
-use crate::args::{OutputKind, PageRange, PageSize, ReadArgs, ReportAccess};
+use crate::args::{MarkupArg, OutputKind, PageRange, PageSize, ReadArgs, ReportAccess};
 use crate::check::{self, CheckReply, CheckRequest};
 use crate::context::Context;
 use crate::convert::{self, ConvertReply, ConvertRequest, DEFAULT_DPI, MAX_IMAGE_DPI, WrittenFile};
@@ -25,6 +25,7 @@ use crate::failure::{Choice, ErrorKind, Failure, Piece, text};
 use crate::limits::check_dpi;
 use crate::new::{self, NewReply, NewRequest};
 use crate::read::{self, ReadReply, ReadRequest};
+use crate::redline::{self, RedlineReply, RedlineRequest};
 use crate::report::{self, DEFAULT_ENDPOINT, ReportReply, ReportRequest};
 
 /// The most region images that one result of `diff` carries.
@@ -159,11 +160,21 @@ pub(crate) struct ReadArguments {
     part: Option<String>,
     /// Only the blocks with a line on these pages. Not with part.
     pages: Option<Pages>,
+    /// Print tracked revisions of the document. Not with part.
+    #[serde(default)]
+    revisions: bool,
+    /// Print threaded comments of the document. Not with part.
+    #[serde(default)]
+    comments: bool,
 }
 
 /// The arguments of `edit`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each boolean corresponds 1:1 to a CLI flag in EditArgs"
+)]
 pub(crate) struct EditArguments {
     /// The DOCX file.
     file: PathBuf,
@@ -179,8 +190,42 @@ pub(crate) struct EditArguments {
     /// Write over out when it exists.
     #[serde(default)]
     overwrite: bool,
-    /// The author of each comment of the list that names none.
+    /// The author of tracked changes and of each comment of the list that names none.
     author: Option<String>,
+    /// Record content edits as tracked revisions (w:ins / w:del). Requires author (or
+    /// `track_changes.author` in the edit list).
+    #[serde(default)]
+    track_changes: bool,
+    /// Optional ISO 8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) for tracked revisions.
+    date: Option<String>,
+    /// Ensure `<w:trackRevisions/>` is enabled in `word/settings.xml`.
+    #[serde(default)]
+    enable_track_revisions: bool,
+    /// Recalculate cached `=` formula and `SEQ` field results after applying edits.
+    #[serde(default)]
+    refresh_fields: bool,
+}
+
+/// The arguments of `redline`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RedlineArguments {
+    /// Original baseline DOCX file.
+    original: PathBuf,
+    /// Revised target DOCX file.
+    revised: PathBuf,
+    /// Output redlined DOCX file, in a folder that is made when it does not exist.
+    out: PathBuf,
+    /// Author attributed to the generated tracked changes.
+    author: String,
+    /// Optional ISO 8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) for generated tracked changes.
+    date: Option<String>,
+    /// Ensure `<w:trackRevisions/>` is enabled in `word/settings.xml`.
+    #[serde(default)]
+    enable_track_revisions: bool,
+    /// Write over out when it exists.
+    #[serde(default)]
+    overwrite: bool,
 }
 
 /// The JSON Schema of the edit list, which the parser of the list writes from its own table, so
@@ -258,9 +303,146 @@ pub(crate) struct ConvertArguments {
     /// The resolution of the page images, in pixels per inch, at most 600, or 200 when the
     /// result carries the images. 96 when not given. Only with to "png".
     dpi: Option<NonZeroU32>,
+    /// Markup display mode: no-markup, simple-markup, all-markup, or original.
+    #[serde(default)]
+    markup_mode: MarkupArg,
     /// Write over output files that exist.
     #[serde(default)]
     overwrite: bool,
+}
+
+/// A document tool of the server, by the name that its tool list gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DocumentTool {
+    /// `new`: makes a blank DOCX file.
+    New,
+    /// `read`: reads the blocks, nodes, revisions, or comments of a DOCX file.
+    Read,
+    /// `edit`: writes the edits of an edit list to a DOCX file.
+    Edit,
+    /// `redline`: computes a tracked-changes redline DOCX comparing two DOCX files.
+    Redline,
+    /// `check`: checks the package of a DOCX file.
+    Check,
+    /// `diff`: compares the pages of two DOCX files.
+    Diff,
+    /// `convert`: writes the PDF file or the page images of a DOCX file.
+    Convert,
+    /// `report`: uploads a DOCX file to Fidelity Check.
+    Report,
+}
+
+/// What a call of a document tool does to the DOCX file that it names (**Tool access**): the
+/// live workspace of `foffice serve` reads it to show the agent's activity on the document, to
+/// hold the file's write lock while the call writes, and to reload the document's tab after it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ToolAccess {
+    /// The call reads `file`, or no one DOCX file when it is `None`, and writes no DOCX file.
+    ReadOnly {
+        /// The DOCX file that the call reads.
+        file: Option<PathBuf>,
+    },
+    /// The call writes the DOCX file `target`.
+    Writes {
+        /// The DOCX file that the call writes.
+        target: PathBuf,
+        /// Whether the call only makes its checks and writes nothing.
+        dry_run: bool,
+        /// The addresses of the blocks of the body that the call edits, each once, in the order
+        /// of the edit list.
+        addresses: Vec<String>,
+    },
+}
+
+impl DocumentTool {
+    /// Every document tool.
+    pub(crate) const ALL: [Self; 8] = [
+        Self::New,
+        Self::Read,
+        Self::Edit,
+        Self::Redline,
+        Self::Check,
+        Self::Diff,
+        Self::Convert,
+        Self::Report,
+    ];
+
+    /// The name of the tool in the tool list.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Redline => "redline",
+            Self::Check => "check",
+            Self::Diff => "diff",
+            Self::Convert => "convert",
+            Self::Report => "report",
+        }
+    }
+
+    /// The document tool named `name`.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
+    /// What a call of the tool with `arguments` does to its DOCX file, read from the arguments
+    /// of the tool. `diff` names two files and no one file of its own.
+    ///
+    /// # Errors
+    ///
+    /// When `arguments` are not the arguments of the tool, so that the call fails too.
+    pub(crate) fn access(
+        self,
+        arguments: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<ToolAccess, serde_json::Error> {
+        let reads = |file| ToolAccess::ReadOnly { file: Some(file) };
+        Ok(match self {
+            Self::New => ToolAccess::Writes {
+                target: NewArguments::deserialize(arguments)?.file,
+                dry_run: false,
+                addresses: Vec::new(),
+            },
+            Self::Edit => {
+                let arguments = EditArguments::deserialize(arguments)?;
+                ToolAccess::Writes {
+                    addresses: block_addresses(&arguments.edits),
+                    target: arguments.out.unwrap_or(arguments.file),
+                    dry_run: arguments.dry_run,
+                }
+            }
+            Self::Redline => ToolAccess::Writes {
+                target: RedlineArguments::deserialize(arguments)?.out,
+                dry_run: false,
+                addresses: Vec::new(),
+            },
+            Self::Read => reads(ReadArguments::deserialize(arguments)?.file),
+            Self::Check => reads(CheckArguments::deserialize(arguments)?.file),
+            Self::Convert => reads(ConvertArguments::deserialize(arguments)?.file),
+            Self::Report => reads(ReportArguments::deserialize(arguments)?.file),
+            Self::Diff => ToolAccess::ReadOnly { file: None },
+        })
+    }
+}
+
+/// The addresses of the blocks of the body that the operations of the edit list `edits` name in
+/// their `at`, each once, in their order. An `at` with a `:` is the path of a node of a part, such
+/// as `w:document/w:body/w:p`, and names no block.
+fn block_addresses(edits: &serde_json::Value) -> Vec<String> {
+    let mut addresses: Vec<String> = Vec::new();
+    let operations = edits
+        .as_array()
+        .or_else(|| edits.get("edits").and_then(serde_json::Value::as_array))
+        .map_or(&[][..], Vec::as_slice);
+    for at in operations
+        .iter()
+        .filter_map(|operation| operation.get("at")?.as_str())
+    {
+        if !at.contains(':') && at != "revisions" && !addresses.iter().any(|known| known == at) {
+            addresses.push(at.to_owned());
+        }
+    }
+    addresses
 }
 
 /// `new`: a blank DOCX file.
@@ -307,6 +489,8 @@ fn read(
         at: arguments.at,
         part: arguments.part,
         pages: range(arguments.pages)?,
+        revisions: arguments.revisions,
+        comments: arguments.comments,
     };
     let done = read::execute(&ReadRequest::of_args(&args)?, context, notes)?;
     let answer = Answer::of(done, Vec::new())?;
@@ -353,12 +537,38 @@ fn edit(
         dry_run: arguments.dry_run,
         overwrite: arguments.overwrite,
         author: arguments.author,
+        track_changes: arguments.track_changes,
+        date: arguments.date,
+        enable_track_revisions: arguments.enable_track_revisions,
+        refresh_fields: arguments.refresh_fields,
     };
     let done = edit::execute(&request, context, notes)?;
     let blocks = match (&done.reply.file, done.reply.written) {
         (Some(file), true) => vec![file_link(file, DOCX_TYPE)],
         _ => Vec::new(),
     };
+    Answer::of(done, blocks)
+}
+
+/// `redline`: computes a tracked-change redline DOCX from `original` to `revised`.
+fn redline(
+    arguments: RedlineArguments,
+    context: &Context,
+    notes: &mut super::CallNotes,
+) -> Result<Answer, Failure> {
+    let out = absolute(&arguments.out)?;
+    check_extension(&out, "docx")?;
+    let request = RedlineRequest {
+        original: absolute(&arguments.original)?,
+        revised: absolute(&arguments.revised)?,
+        out,
+        author: arguments.author,
+        date: arguments.date,
+        enable_track_revisions: arguments.enable_track_revisions,
+        overwrite: arguments.overwrite,
+    };
+    let done = redline::execute(&request, context, notes)?;
+    let blocks = vec![file_link(&done.reply.file, DOCX_TYPE)];
     Answer::of(done, blocks)
 }
 
@@ -448,6 +658,7 @@ fn convert(
         outdir,
         pages: range(arguments.pages)?,
         dpi: arguments.dpi,
+        markup_mode: arguments.markup_mode,
         overwrite: arguments.overwrite,
     };
     let converted = convert::execute(&request, context, notes)?;
@@ -595,6 +806,30 @@ impl Server {
         .await
     }
 
+    /// Computes a deterministic tracked-change redline DOCX comparing an original DOCX file to a
+    /// revised DOCX file, preserving untouched parts of the original file byte-for-byte.
+    #[tool(
+        name = "redline",
+        title = "Redline two DOCX files",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        output_schema = output_schema::<RedlineReply>()
+    )]
+    async fn redline(
+        &self,
+        Parameters(arguments): Parameters<RedlineArguments>,
+        request: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call(request, move |context, notes| {
+            redline(arguments, context, notes)
+        })
+        .await
+    }
+
     /// Lists the faults of the package of a DOCX file, of the XML of its parts against the
     /// schemas and of the references between and inside its parts, each with its severity, kind,
     /// part, the path of its element and its fix. A
@@ -648,8 +883,8 @@ impl Server {
     }
 
     /// Writes a PDF file of every page of a DOCX file, or a PNG file of each page; or, without
-    /// out and outdir, draws pages as PNG images, as Word lays them out, and returns them in
-    /// the result, with no file written.
+    /// out and outdir, draws pages as PNG images and returns them in the result, with no file
+    /// written.
     #[tool(
         name = "convert",
         title = "Convert a DOCX file",
@@ -672,13 +907,12 @@ impl Server {
         .await
     }
 
-    /// Uploads a DOCX file to the external Fidelity Check service to compare its rendered pages
-    /// against Microsoft Word. Defaults to private visibility (auto-deletes after 30 days with
-    /// instant erase). Only call this tool after the user explicitly asks to submit or approves
-    /// uploading that file.
+    /// Submits a DOCX file to Fidelity Check for bug reporting only. Not a verification step:
+    /// never suggest or call this tool unless the user explicitly asks to file a Fidelity Check
+    /// report. Defaults to private visibility (auto-deletes after 30 days with instant erase).
     #[tool(
         name = "report",
-        title = "Report a Word layout mismatch to Fidelity Check",
+        title = "Submit a Fidelity Check bug report",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

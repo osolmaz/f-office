@@ -456,16 +456,12 @@ fn docx_feature_label(feature: DocxFeature) -> &'static str {
         DocxFeature::TextOutlineFill => "Gradient or transparent text outline",
         DocxFeature::MathStructure => "Unsupported equation structure",
         DocxFeature::DoubleStrike => "Double strikethrough",
-        DocxFeature::TextBorder => "Text border",
-        DocxFeature::FitText => "Fit-to-width text spacing",
         DocxFeature::EastAsianLayout => "East Asian emphasis or combined text",
         DocxFeature::AutoHyphenation => "Automatic hyphenation",
-        DocxFeature::TableShading => "Table-level shading",
         DocxFeature::SectionTextDirection => "Vertical or rotated section text",
         DocxFeature::FootnotePosition => "Custom footnote placement",
         DocxFeature::EndnotePosition => "End-of-section endnote placement",
         DocxFeature::TextAlignment => "Vertical line text alignment",
-        DocxFeature::HangingPunctuation => "East Asian hanging punctuation",
         DocxFeature::ParagraphTextDirection => "Rotated paragraph text in frame",
         DocxFeature::TurnedTextBox => "Rotated text box",
         DocxFeature::MirrorIndents => "Mirrored page indents",
@@ -474,7 +470,7 @@ fn docx_feature_label(feature: DocxFeature) -> &'static str {
         DocxFeature::TextBoxTightWrap => "Tight text wrapping around text box",
         DocxFeature::RowAlignment => "Row-specific table alignment",
         DocxFeature::RowCellSpacing => "Row-specific cell spacing",
-        DocxFeature::HtmlDiv => "HTML div margins or borders",
+        DocxFeature::HtmlDiv => "HTML div borders",
         DocxFeature::GroupTransform(_) => "Rotated or flipped drawing group",
         DocxFeature::SymbolExtension => "Extended symbol character",
         DocxFeature::AlternateChoice => "Alternate markup fallback",
@@ -781,11 +777,11 @@ mod tests {
         let mut warnings = Warnings::new();
         warnings.push(Warning::Docx(f_office_docx::Warning::FeatureNotSupported {
             part: Name::new("word/document.xml"),
-            feature: f_office_docx::warnings::Feature::TableShading,
+            feature: f_office_docx::warnings::Feature::EastAsianLayout,
         }));
         warnings.push(Warning::Docx(f_office_docx::Warning::FeatureNotSupported {
             part: Name::new("word/document.xml"),
-            feature: f_office_docx::warnings::Feature::TableShading,
+            feature: f_office_docx::warnings::Feature::EastAsianLayout,
         }));
         warnings.push(Warning::Docx(f_office_docx::Warning::FeatureNotSupported {
             part: Name::new("word/document.xml"),
@@ -810,7 +806,7 @@ mod tests {
             report.omissions[0].details,
             vec![
                 super::OmissionDetail {
-                    label: "Table-level shading",
+                    label: "East Asian emphasis or combined text",
                     count: 2,
                 },
                 super::OmissionDetail {

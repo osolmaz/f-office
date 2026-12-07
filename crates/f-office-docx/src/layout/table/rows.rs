@@ -214,6 +214,8 @@ impl Layout<'_> {
             }
         }
         self.back_to_row_mark(&mark);
+        self.move_to(top);
+        self.set_twips(rest);
         merges.open = open;
         merges.lines = lines_above;
         // A region of turned text does not stay open over the page break: its text turns over
@@ -488,6 +490,7 @@ impl Layout<'_> {
         }
         self.close_page_part(shape, index, top);
         self.end_turned_regions(shape, merges, top);
+        self.move_to(top);
         self.next_column();
         let at_page_top = self.page_has_no_line();
         let cont_height = self.continuation_floating_height(shape, index, Length::ZERO);
@@ -1099,7 +1102,7 @@ impl Layout<'_> {
             };
         }
         let origin = self.column.origin;
-        self.column = slot.column(&self.context.quirks);
+        let outer_column = std::mem::replace(&mut self.column, slot.column(&self.context.quirks));
         self.column.origin = origin;
         let carried = self
             .table_twips
@@ -1210,6 +1213,7 @@ impl Layout<'_> {
             bottom: align_sets.then(|| self.y_rest + end.map_or(0, |end| end.rest)),
         };
         self.table_twips.carried = outer_carried;
+        self.column = outer_column;
         CellBottom {
             row: row_bottom,
             align: align_bottom,

@@ -13,6 +13,11 @@ use super::{
 use crate::test_fonts::carlito;
 use crate::{Document, Options, Target, TextBlock, TextBlockKind, Warned, Warning};
 
+#[cfg(feature = "json")]
+mod comments;
+#[cfg(feature = "json")]
+mod revisions;
+
 /// [`super::apply`] of a list without addresses, which needs no text blocks: the new file's
 /// bytes.
 fn apply(
@@ -20,8 +25,14 @@ fn apply(
     operations: &[Operation],
     limits: &EditLimits,
 ) -> Result<Warned<Vec<u8>>, EditError> {
-    super::apply(docx, &[], operations, Target::default(), limits)
-        .map(|edited| edited.map(|value| value.docx))
+    super::apply(
+        docx,
+        &[],
+        operations,
+        Target::default(),
+        &super::EditOptions::with_limits(*limits),
+    )
+    .map(|edited| edited.map(|value| value.docx))
 }
 
 /// The body of the test document: three paragraphs, the second of them in a table's cell.
@@ -307,12 +318,10 @@ fn refuses_two_operations_on_one_element_or_on_an_element_and_its_child() {
 #[test]
 fn keeps_to_the_limits_of_a_list() {
     let original = docx();
-    let small = EditLimits {
-        max_edits: 1,
-        max_xml_bytes: 8,
-        max_file_bytes: 2,
-        ..EditLimits::default()
-    };
+    let mut small = EditLimits::default();
+    small.max_edits = 1;
+    small.max_xml_bytes = 8;
+    small.max_file_bytes = 2;
     let operation = body("w:document/w:body/w:p[2]", SECOND, "");
     assert_eq!(
         apply(&original, &[operation.clone(), operation.clone()], &small),
@@ -463,7 +472,8 @@ mod json {
             &EditLimits::default(),
             &ListContext::default(),
         )
-        .unwrap();
+        .unwrap()
+        .operations;
         assert_eq!(
             operations[0],
             body("w:document/w:body/w:p[2]", "<w:p/>", "")
@@ -559,10 +569,8 @@ mod json {
             parse(b"[", &limits, &ListContext::default()),
             Err(ListError::Json(_))
         ));
-        let small = EditLimits {
-            max_list_bytes: 4,
-            ..EditLimits::default()
-        };
+        let mut small = EditLimits::default();
+        small.max_list_bytes = 4;
         assert_eq!(
             parse(b"[{}, {}]", &small, &ListContext::default()),
             Err(ListError::TooLarge { limit: 4 })
@@ -586,7 +594,9 @@ mod json {
             author: Some("Editor"),
             read_file: &read,
         };
-        let operations = parse(list.as_bytes(), &EditLimits::default(), &context).unwrap();
+        let operations = parse(list.as_bytes(), &EditLimits::default(), &context)
+            .unwrap()
+            .operations;
         assert_eq!(
             operations[0].payload,
             Some(Payload::Comment(Comment::new(
@@ -642,10 +652,8 @@ mod json {
             }
         );
         let large = |_: &str| Ok(vec![0; 3]);
-        let small = EditLimits {
-            max_file_bytes: 2,
-            ..EditLimits::default()
-        };
+        let mut small = EditLimits::default();
+        small.max_file_bytes = 2;
         assert_eq!(
             parse(
                 br#"[{"op": "add", "part": "word/media/a.bin", "file": "a.bin"}]"#,
@@ -685,12 +693,13 @@ mod json {
         {"op": "remove", "at": "w:document/w:body/w:p[2]", "expect": "<w:p/>"},
         {"op": "add", "at": "p2", "pos": "after", "inline": {"file": "chart.png", "descr": "A chart", "cx": "8cm", "cy": "4cm"}},
         {"op": "add", "at": "p2", "text": "45 days", "comment": {"author": "Reviewer", "initials": "R", "date": "2026-12-04T10:00:00Z", "value": "Check."}},
+        {"op": "replace", "at": "comment:0", "resolved": true},
         {"op": "add", "part": "word/media/logo.png", "file": "chart.png", "rel": {"from": "word/document.xml", "id": "rIdLogo"}}
     ]"#;
 
     /// The keywords of JSON Schema that the edit list's schema uses, which [`matches_schema`]
     /// reads.
-    const KEYWORDS: [&str; 9] = [
+    const KEYWORDS: [&str; 10] = [
         "$schema",
         "title",
         "description",
@@ -700,6 +709,7 @@ mod json {
         "properties",
         "required",
         "additionalProperties",
+        "oneOf",
     ];
 
     /// Whether `value` matches `schema`, which uses only the keywords of [`KEYWORDS`].
@@ -707,6 +717,15 @@ mod json {
         let schema = schema.as_object().unwrap();
         for keyword in schema.keys() {
             assert!(KEYWORDS.contains(&keyword.as_str()), "{keyword}");
+        }
+        if let Some(one_of) = schema.get("oneOf") {
+            return one_of
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|variant| matches_schema(value, variant))
+                .count()
+                == 1;
         }
         if schema
             .get("enum")
@@ -717,6 +736,7 @@ mod json {
         let typed = match schema.get("type").map(|kind| kind.as_str().unwrap()) {
             None => true,
             Some("string") => value.is_string(),
+            Some("boolean") => value.is_boolean(),
             Some("array") => value.is_array(),
             Some("object") => value.is_object(),
             Some(other) => panic!("the type {other}"),
@@ -785,6 +805,7 @@ mod json {
         assert_eq!(property["description"], field.meaning, "{}", field.name);
         match field.value {
             FieldType::Text => assert_eq!(property["type"], "string", "{}", field.name),
+            FieldType::Bool => assert_eq!(property["type"], "boolean", "{}", field.name),
             FieldType::Word(words) => {
                 assert_eq!(property["enum"], serde_json::json!(words), "{}", field.name);
             }
@@ -806,7 +827,7 @@ mod json {
                 );
                 let inner = match field.value {
                     FieldType::Object(inner) => field_names(inner, Some(field.name)),
-                    FieldType::Text | FieldType::Word(_) => Vec::new(),
+                    FieldType::Text | FieldType::Bool | FieldType::Word(_) => Vec::new(),
                 };
                 std::iter::once(name).chain(inner)
             })
@@ -820,13 +841,16 @@ mod json {
             schema["$schema"],
             "https://json-schema.org/draft/2020-12/schema"
         );
-        assert_eq!(schema["type"], "array");
+        let variants = schema["oneOf"].as_array().unwrap();
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0]["type"], "array");
+        assert_eq!(variants[1]["type"], "object");
         assert!(
             schema["description"]
                 .as_str()
                 .is_some_and(|it| !it.is_empty())
         );
-        check_object(FIELDS, &schema["items"]);
+        check_object(FIELDS, &variants[0]["items"]);
         let mut names = field_names(FIELDS, None);
         let count = names.len();
         names.sort_unstable();
@@ -850,7 +874,8 @@ mod json {
         }
         let operations =
             with_context(|context| parse(EVERY_FIELD.as_bytes(), &EditLimits::default(), context))
-                .unwrap();
+                .unwrap()
+                .operations;
         assert_eq!(operations.len(), entries.len());
         assert!(matches_schema(&list, &list_schema()));
     }
@@ -917,11 +942,11 @@ mod json {
     fn names_the_verbs_in_its_messages() {
         assert_eq!(
             EntryFault::NoOperation.to_string(),
-            "the edit has no \"op\" text: give one of add, replace, remove"
+            "the edit has no \"op\" text: give one of add, replace, remove, accept, reject"
         );
         assert_eq!(
             EntryFault::UnknownOperation("move".to_owned()).to_string(),
-            "move is not a verb: give one of add, replace, remove"
+            "move is not a verb: give one of add, replace, remove, accept, reject"
         );
     }
 }
@@ -983,7 +1008,7 @@ fn changes_ranges_of_text_with_an_operation_on_another_part_and_gives_the_blocks
         &blocks,
         &operations,
         Target::default(),
-        &EditLimits::default(),
+        &super::EditOptions::default(),
     )
     .unwrap();
     let after = blocks_of(&edited.value.docx);
@@ -1009,7 +1034,7 @@ fn an_operation_on_the_main_part_as_xml_leaves_the_blocks_unchecked() {
         &blocks,
         &operations,
         Target::default(),
-        &EditLimits::default(),
+        &super::EditOptions::default(),
     )
     .unwrap();
     assert_eq!(edited.value.expected, None);
@@ -1032,7 +1057,7 @@ fn refuses_a_range_of_text_inside_an_element_that_another_operation_replaces() {
         &blocks,
         &operations,
         Target::default(),
-        &EditLimits::default(),
+        &super::EditOptions::default(),
     )
     .unwrap_err();
     assert_eq!(
@@ -1044,7 +1069,7 @@ fn refuses_a_range_of_text_inside_an_element_that_another_operation_replaces() {
         &[],
         &operations[1..],
         Target::default(),
-        &EditLimits::default(),
+        &super::EditOptions::default(),
     )
     .unwrap_err();
     assert_eq!(edit, Some(0));
@@ -1067,7 +1092,7 @@ fn refuses_an_address_of_a_header_a_note_or_a_text_box() {
             &blocks,
             &[operation],
             Target::default(),
-            &EditLimits::default(),
+            &super::EditOptions::default(),
         )
         .unwrap_err();
         let EditFault::Patch(PatchFault::OutsideBody(refused)) = &fault else {
@@ -1107,7 +1132,7 @@ fn adds_a_comment_and_a_picture_with_the_parts_that_they_change_and_add() {
         &blocks,
         &[comment, picture],
         Target::default(),
-        &EditLimits::default(),
+        &super::EditOptions::default(),
     )
     .unwrap();
     let after = blocks_of(&edited.value.docx);
@@ -1123,6 +1148,7 @@ fn adds_a_comment_and_a_picture_with_the_parts_that_they_change_and_add() {
             "_rels/.rels",
             "word/_rels/document.xml.rels",
             "word/comments.xml",
+            "word/commentsExtended.xml",
             "word/document.xml",
             "word/media/image1.png",
             "word/styles.xml"
@@ -1242,7 +1268,7 @@ fn refuses_a_list_whose_raw_edit_and_new_picture_both_add_a_content_type_of_its_
         &blocks,
         &[default, picture],
         Target::default(),
-        &EditLimits::default(),
+        &super::EditOptions::default(),
     )
     .unwrap_err();
     assert_eq!(edit, None);
@@ -1305,7 +1331,207 @@ fn makes_a_list_in_a_file_with_an_old_error_when_it_adds_no_error_of_its_kind_an
         &blocks_of(&original),
         &[comment],
         Target::default(),
-        &EditLimits::default(),
+        &super::EditOptions::default(),
     );
     assert!(made.is_ok(), "{made:?}");
+}
+
+fn complex_field_xml(instr: &str, cached: &str, rpr: &str, lock: &str) -> String {
+    format!(
+        concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"{lock}/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> {instr} </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r>{rpr}<w:t xml:space="preserve">{cached}</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        ),
+        lock = lock,
+        instr = instr,
+        rpr = rpr,
+        cached = cached,
+    )
+}
+
+fn field_refresh_sample_docx() -> Vec<u8> {
+    let body = format!(
+        concat!(
+            r#"<w:tbl>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>10</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>20</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p>{total}</w:p></w:tc></w:tr>"#,
+            r#"</w:tbl>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Locked: </w:t></w:r>{locked}</w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Fig </w:t></w:r>{fig1}</w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Fig </w:t></w:r>{fig2}</w:p>"#,
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Ch1</w:t></w:r></w:p>"#,
+            r#"<w:p>{sec1}</w:p>"#,
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Ch2</w:t></w:r></w:p>"#,
+            r#"<w:p>{sec2}</w:p>"#,
+        ),
+        total = complex_field_xml(
+            r#"=SUM(ABOVE) \# "$#,##0.00""#,
+            "$999.00",
+            "<w:rPr><w:b/></w:rPr>",
+            "",
+        ),
+        locked = complex_field_xml("=1+1", "STALE", "", r#" w:fldLock="true""#),
+        fig1 = complex_field_xml("SEQ Fig", "9", "", ""),
+        fig2 = complex_field_xml("SEQ Fig", "9", "", ""),
+        sec1 = complex_field_xml(r"SEQ Sec \s 1", "9", "", ""),
+        sec2 = complex_field_xml(r"SEQ Sec \s 1", "9", "", ""),
+    );
+    testing::docx(&body).plain_styles().zip().unwrap()
+}
+
+fn paragraph_texts(docx: &[u8]) -> Vec<String> {
+    Document::open(docx, &carlito(), &Options::default())
+        .unwrap()
+        .value
+        .text_blocks()
+        .iter()
+        .filter_map(|b| match &b.kind {
+            TextBlockKind::Paragraph { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_refreshed_xml(refreshed: &super::RefreshedFields, styles_before: &[u8]) {
+    let r = refreshed.report;
+    assert_eq!(
+        (
+            r.updated_formulas,
+            r.updated_seq,
+            r.updated_tocs,
+            r.formula_cycles,
+            r.formula_errors
+        ),
+        (1, 4, 0, 0, 0)
+    );
+    let pkg_after = Package::open(&refreshed.docx, &Limits::default()).unwrap();
+    assert_eq!(pkg_after.part("word/styles.xml").unwrap(), styles_before);
+    let main_xml = std::str::from_utf8(pkg_after.part("word/document.xml").unwrap()).unwrap();
+    assert!(main_xml.contains(r#"<w:rPr><w:b/></w:rPr><w:t xml:space="preserve">$60.00</w:t>"#));
+    assert!(main_xml.contains("STALE"));
+}
+
+fn assert_refreshed_texts(docx: &[u8]) {
+    let after_texts = paragraph_texts(docx);
+    assert!(after_texts.iter().any(|t| t.contains("$60.00")));
+    assert!(after_texts.iter().any(|t| t == "Fig 1"));
+    assert!(after_texts.iter().any(|t| t == "Fig 2"));
+    assert_eq!(after_texts.iter().filter(|t| t.as_str() == "1").count(), 2);
+}
+
+#[test]
+fn refresh_fields_updates_table_formulas_and_seq_preserving_formatting_and_purity() {
+    let original = field_refresh_sample_docx();
+    let opts = crate::Options::default();
+    let fonts = carlito();
+
+    // Read/render purity: Document::open keeps Word's cached values untouched.
+    let before_texts = paragraph_texts(&original);
+    assert!(before_texts.iter().any(|t| t.contains("$999.00")));
+    assert!(before_texts.iter().any(|t| t.contains("STALE")));
+
+    // Edit row 2 cell from 20 -> 50, then explicitly refresh fields.
+    let edit_cell = body(
+        "w:document/w:body/w:tbl[1]/w:tr[2]/w:tc[1]/w:p[1]/w:r[1]/w:t[1]",
+        "<w:t>20</w:t>",
+        "<w:t>50</w:t>",
+    );
+    let edited = apply(&original, &[edit_cell], &EditLimits::default()).unwrap();
+
+    let pkg_before = Package::open(&edited.value, &Limits::default()).unwrap();
+    let styles_before = pkg_before.part("word/styles.xml").unwrap().to_vec();
+
+    let refreshed = crate::Document::refresh_fields(&edited.value, &fonts, &opts).unwrap();
+    assert_refreshed_xml(&refreshed.value, &styles_before);
+    assert_refreshed_texts(&refreshed.value.docx);
+
+    // Second refresh is an exact no-op.
+    let again = crate::Document::refresh_fields(&refreshed.value.docx, &fonts, &opts).unwrap();
+    assert_eq!(again.value.report.total_updated(), 0);
+    assert_eq!(again.value.docx, refreshed.value.docx);
+}
+
+fn toc_tof_sample_docx() -> Vec<u8> {
+    let body = format!(
+        concat!(
+            // Multi-paragraph stale TOC (\o "1-2" \h \z \u)
+            r#"<w:p>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> TOC \o "1-2" \h \z \u </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>Old Heading</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // Single-paragraph stale TOF (\c "Figure" \h)
+            r#"<w:p>{tof}</w:p>"#,
+            // Page 1 heading + caption
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Introduction</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Figure </w:t></w:r>{fig1}<w:r><w:t xml:space="preserve">: Architecture</w:t></w:r></w:p>"#,
+            // Page break -> Page 2 headings + caption
+            r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Design</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>Details</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:outlineLvl w:val="2"/></w:pPr><w:r><w:t>Excluded Deep</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Figure </w:t></w:r>{fig2}<w:r><w:t xml:space="preserve">: Benchmarks</w:t></w:r></w:p>"#,
+        ),
+        tof = complex_field_xml(r#"TOC \c "Figure" \h"#, "Old Figure", "", ""),
+        fig1 = complex_field_xml("SEQ Figure", "9", "", ""),
+        fig2 = complex_field_xml("SEQ Figure", "9", "", ""),
+    );
+    testing::docx(&body).plain_styles().zip().unwrap()
+}
+
+fn assert_toc_tof_rebuilt(docx: &[u8]) {
+    let pkg = Package::open(docx, &Limits::default()).unwrap();
+    let xml = std::str::from_utf8(pkg.part("word/document.xml").unwrap()).unwrap();
+    for forbidden in ["Old Heading", "Old Figure"] {
+        assert!(!xml.contains(forbidden), "stale text kept: {forbidden}");
+    }
+    for required in [
+        r#"w:pStyle w:val="TOC1""#,
+        r#"w:pStyle w:val="TOC2""#,
+        r#"w:pStyle w:val="TableofFigures""#,
+        "PAGEREF _Toc",
+    ] {
+        assert!(xml.contains(required), "missing XML fragment: {required}");
+    }
+
+    let texts = paragraph_texts(docx);
+    for expected in [
+        "Introduction\t1",
+        "Design\t2",
+        "Details\t2",
+        "Figure 1: Architecture\t1",
+        "Figure 2: Benchmarks\t2",
+    ] {
+        assert!(
+            texts.iter().any(|t| t == expected),
+            "missing entry {expected:?} in {texts:?}"
+        );
+    }
+    assert!(!texts.iter().any(|t| t.starts_with("Excluded Deep\t")));
+}
+
+#[test]
+fn toc_and_tof_two_pass_rebuild_resolves_pages_and_converges() {
+    let original = toc_tof_sample_docx();
+    let opts = crate::Options::default();
+    let fonts = carlito();
+
+    // Default Document::open preserves stale cached TOC untouched.
+    let before_texts = paragraph_texts(&original);
+    assert!(before_texts.iter().any(|t| t == "Old Heading"));
+
+    let refreshed = crate::Document::refresh_fields(&original, &fonts, &opts).unwrap();
+    assert_eq!(refreshed.value.report.updated_seq, 2);
+    assert_eq!(refreshed.value.report.updated_tocs, 2);
+    assert_toc_tof_rebuilt(&refreshed.value.docx);
+
+    // Second pass is an exact fixed-point no-op.
+    let again = crate::Document::refresh_fields(&refreshed.value.docx, &fonts, &opts).unwrap();
+    assert_eq!(again.value.report.total_updated(), 0);
+    assert_eq!(again.value.docx, refreshed.value.docx);
 }

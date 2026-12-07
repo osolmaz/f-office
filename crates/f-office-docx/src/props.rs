@@ -18,10 +18,11 @@ pub(crate) use border::{
     read_table_border,
 };
 pub(crate) use color::{
-    CellShading, parse_color, read_cell_shading, read_page_color, read_shading, shows_shading,
+    CellShading, parse_color, read_cell_shading, read_page_color, read_shading,
 };
 pub use color::{Color, WHITE};
 pub use frame::{FrameMark, FramePr, FrameWrap};
+pub(crate) use paragraph::DisplayLineAlign;
 pub use paragraph::{
     Alignment, HtmlAutoSpacing, Kashidas, LineSpacing, ListLevel, ListRef, MarkChange, ParaProps,
     TabKind, TabStop, TextAlignment,
@@ -30,7 +31,7 @@ pub(crate) use place::{ANCHOR, X_ALIGN, XAlign, Y_ALIGN, YAlign};
 pub use place::{Align, Anchor};
 #[cfg(test)]
 pub(crate) use run::OpenTypeFlags;
-pub(crate) use run::{BidiFallback, ThemeBidiScript};
+pub(crate) use run::{BidiFallback, FitText, ThemeBidiScript};
 pub use run::{
     BidiLanguageClass, CodeFormat, EastAsianLanguage, EastAsianScript, FontRef, Limit, MathScript,
     MathStep, MathStyle, OutlineColor, RunProps, Strike, TextFill, TextGlow, TextOutline,

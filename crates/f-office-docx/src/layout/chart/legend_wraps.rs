@@ -15,8 +15,9 @@ use f_office_units::scale::THOUSANDTHS;
 use f_office_units::{Edges, Length};
 
 use super::labels::ChartText;
-use super::legend::{Keys, centered_key, column_left, legend_entries};
-use super::{LabelLines, legend_props};
+use super::legend::{Keys, ShownLegendEntry, centered_key, column_left, legend_entries};
+use super::wrap::{WrapOutcome, WrapRules, wrap_text};
+use super::{LabelLines, legend_entry_props};
 use crate::chart::{Columns, LegendPlace};
 use crate::layout::Layout;
 use crate::params::{
@@ -72,26 +73,33 @@ impl Layout<'_> {
         let width = edges.right - edges.left;
         let room = width - side.div_toward_zero(2) - CHART_LEGEND_BOX_WRAP_ROOM - lead;
         let entries = legend_entries(chart);
-        let (names, widest) = self.wrapped_names(
-            chart,
-            entries.iter().map(|&(name, _)| name),
-            (room, kept_lines(lines, edges)?, lead),
-        )?;
+        let (names, widest) =
+            self.wrapped_names(chart, &entries, (room, kept_lines(lines, edges)?, lead))?;
         let counts: Vec<usize> = names.iter().map(Vec::len).collect();
         let keys = entry_keys((&counts, &widest), (side, lines), place, edges)?;
-        let down = lines.value_baseline()?;
-        let color = self.label_color(chart.legend_fill.as_ref());
+        let default_down = lines.value_baseline()?;
+        let has_entry_styles = !chart.legend_text.entries.is_empty();
         let mut items = Vec::new();
-        for (index, (((_, fill), name), (left, middle))) in
-            entries.into_iter().zip(names).zip(keys).enumerate()
-        {
+        for ((entry, name), (left, middle)) in entries.into_iter().zip(names).zip(keys) {
             self.push_legend_key(
                 chart,
-                (index, fill),
+                (entry.raw_index, entry.fill),
                 (left, middle),
                 (kind, side, lines.size),
                 &mut items,
             )?;
+            let down = if has_entry_styles {
+                self.lines_of(&legend_entry_props(chart, entry.style))?
+                    .value_baseline()?
+            } else {
+                default_down
+            };
+            let color = self.label_color(
+                entry
+                    .style
+                    .and_then(|s| s.fill.as_ref())
+                    .or(chart.legend_fill.as_ref()),
+            );
             let mut baseline = middle + down;
             for line in name {
                 items.push(line.item(left + lead, baseline, color)?);
@@ -101,23 +109,24 @@ impl Layout<'_> {
         Some(items)
     }
 
-    /// The lines of each name of `names` in the legend's face of `chart`, broken into lines that
-    /// fit in `room` ([`name_lines`]) and cut to the first `most` ([`cut_lines`]), with each
-    /// entry's width: its key's `lead` and its widest line, without the ellipsis of a cut line
-    /// ([`widest_line`]). `None` when a name has no text or is shaped in more than one face.
-    fn wrapped_names<'a>(
+    /// The lines of each entry of `entries` in its legend face (applying any per-entry `<c:txPr>`
+    /// override), broken into lines that fit in `room` ([`name_lines`]) and cut to the first
+    /// `most` ([`cut_lines`]), with each entry's width: its key's `lead` and its widest line,
+    /// without the ellipsis of a cut line ([`widest_line`]). `None` when a name has no text or is
+    /// shaped in more than one face.
+    fn wrapped_names(
         &mut self,
         chart: &Columns,
-        names: impl Iterator<Item = Option<&'a str>>,
+        entries: &[ShownLegendEntry<'_>],
         (room, most, lead): (Length, usize, Length),
     ) -> Option<(Vec<Vec<ChartText>>, Vec<Length>)> {
-        let props = legend_props(chart);
         let mut lines: Vec<Vec<ChartText>> = Vec::new();
         let mut widest: Vec<Length> = Vec::new();
-        for name in names {
+        for entry in entries {
+            let props = legend_entry_props(chart, entry.style);
             let mut measure = |text: &str| Some(self.chart_text(&props, text)?.width());
             let (texts, cut) = cut_lines(
-                name_lines(name?, room, &mut measure)?,
+                name_lines(entry.name?, room, &mut measure)?,
                 most,
                 room,
                 &mut measure,
@@ -213,7 +222,9 @@ fn wrapped_keys(
         return Some(keys);
     }
     let left = match place {
-        LegendPlace::Left | LegendPlace::Right => column_left(place, edges, (1, every, side))?.0,
+        LegendPlace::Left | LegendPlace::Right | LegendPlace::TopRight => {
+            column_left(place, edges, (1, every, side))?.0
+        }
         LegendPlace::Top | LegendPlace::Bottom => {
             edges.left + centered_key(place, width, (every, side))
         }
@@ -310,63 +321,13 @@ fn cut_lines(
 fn name_lines(
     text: &str,
     room: Length,
-    mut measure: impl FnMut(&str) -> Option<Length>,
+    measure: impl FnMut(&str) -> Option<Length>,
 ) -> Option<Vec<String>> {
-    if measure(text)? <= room {
-        return Some(vec![text.to_owned()]);
-    }
-    let mut lines: Vec<String> = Vec::new();
-    for word in text.split(' ').filter(|word| !word.is_empty()) {
-        if !add_word(&mut lines, word, room, &mut measure)? {
-            lines.extend(word_pieces(word, room, &mut measure)?);
-        }
-    }
-    Some(lines)
-}
-
-/// Adds `word` to `lines` when it fits in `room` by `measure`: at the end of the last line,
-/// after a space, when the line with it fits, else as a line of its own. Whether it was added;
-/// `None` when `measure` gives no width.
-fn add_word(
-    lines: &mut Vec<String>,
-    word: &str,
-    room: Length,
-    mut measure: impl FnMut(&str) -> Option<Length>,
-) -> Option<bool> {
-    if let Some(last) = lines.last_mut() {
-        let joined = format!("{last} {word}");
-        if measure(&joined)? <= room {
-            *last = joined;
-            return Some(true);
-        }
-    }
-    if measure(word)? <= room {
-        lines.push(word.to_owned());
-        return Some(true);
-    }
-    Some(false)
-}
-
-/// `word` broken between its characters into pieces of the most characters whose `measure` is at
-/// most `room`, and at least one. `None` when `measure` gives no width.
-fn word_pieces(
-    word: &str,
-    room: Length,
-    mut measure: impl FnMut(&str) -> Option<Length>,
-) -> Option<Vec<String>> {
-    let mut pieces = Vec::new();
-    let mut piece = String::new();
-    for character in word.chars() {
-        let mut longer = piece.clone();
-        longer.push(character);
-        if !piece.is_empty() && measure(&longer)? > room {
-            pieces.push(std::mem::replace(&mut piece, character.to_string()));
-        } else {
-            piece = longer;
-        }
-    }
-    pieces.push(piece);
-    Some(pieces)
+    let WrapOutcome::Lines(wrapped) = wrap_text(text, room, WrapRules::LEGEND_NAME, measure)?
+    else {
+        return None;
+    };
+    Some(wrapped.lines)
 }
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 import wasmInit, {
+  applyEdits as rawApplyEdits,
   Document as RawDocument,
   Drawing,
   PageImage as RawPageImage,
+  redline as rawRedline,
   Renderer as RawRenderer,
   Session,
   type FontNeed as RawFontNeed,
@@ -12,29 +14,47 @@ import wasmInit, {
 
 export { Drawing, Session };
 import type {
+  ApplyEditsOptions,
   ByteSource,
+  CommentInfo,
+  CommentPayload,
+  EditListEnvelope,
+  EditOperation,
+  EditResult,
   FontFetcher,
   FontNeed,
   LimitProfile,
+  MarkupMode,
   OpenOptions,
   OutlineEntry,
   PageRect,
   PageSizePoints,
   PdfChunkCallback,
   PixelRegion,
+  Revision,
+  RevisionBox,
+  RevisionKind,
   SearchMatch,
   SearchOptions,
   SearchRange,
   TargetId,
   TextRun,
+  TrackChangesOptions,
   WasmInitSource,
 } from "./types.js";
 
 export type {
+  ApplyEditsOptions,
   ByteSource,
+  CommentInfo,
+  CommentPayload,
+  EditListEnvelope,
+  EditOperation,
+  EditResult,
   FontFetcher,
   FontNeed,
   LimitProfile,
+  MarkupMode,
   OpenOptions,
   OutlineEntry,
   PageRect,
@@ -42,11 +62,15 @@ export type {
   PdfChunkCallback,
   PixelRegion,
   RenderedPageData,
+  Revision,
+  RevisionBox,
+  RevisionKind,
   SearchMatch,
   SearchOptions,
   SearchRange,
   TargetId,
   TextRun,
+  TrackChangesOptions,
   WasmInitSource,
 } from "./types.js";
 
@@ -294,6 +318,16 @@ export class Document implements Disposable {
     return unwrapOutline(this.#raw.outline());
   }
 
+  /** Tracked revisions collected from the document, with visible page boxes in points. */
+  revisions(): Revision[] {
+    return JSON.parse(this.#raw.revisions()) as Revision[];
+  }
+
+  /** Threaded comments collected from the document, with resolved state and anchor page boxes. */
+  comments(): CommentInfo[] {
+    return JSON.parse(this.#raw.comments()) as CommentInfo[];
+  }
+
   /**
    * Searches all stories of the document over the compact text map without rendering offscreen
    * pages, returning lightweight `{ page, rects, range, snippet }` matches.
@@ -334,6 +368,11 @@ export class Document implements Disposable {
   /** Writes all pages to a PDF file with fonts subset and embedded. */
   writePdf(): Uint8Array {
     return this.#raw.writePdf();
+  }
+
+  /** Exports all laid-out pages to a PDF respecting the active `markupMode`. */
+  exportPdf(): Uint8Array {
+    return this.#raw.exportPdf();
   }
 
   /**
@@ -413,10 +452,11 @@ export class Renderer implements Disposable {
   openDocx(docx: Uint8Array, options?: OpenOptions): Document {
     const target = options?.target ?? DEFAULT_TARGET;
     const now = options?.now;
+    const markupMode = options?.markupMode;
     const raw =
       options?.limits === "mobile"
-        ? this.#raw.openDocxMobile(docx, target, now)
-        : this.#raw.openDocx(docx, target, now);
+        ? this.#raw.openDocxMobile(docx, target, now, markupMode)
+        : this.#raw.openDocx(docx, target, now, markupMode);
     return new Document(raw);
   }
 
@@ -429,12 +469,14 @@ export class Renderer implements Disposable {
     const target = options?.target ?? DEFAULT_TARGET;
     const now = options?.now;
     const mobile = options?.limits === "mobile";
+    const markupMode = options?.markupMode;
     const raw = this.#raw.openDocxSource(
       source.byteLength,
       (offset: number, length: number) => source.readAt(offset, length),
       target,
       now,
       mobile,
+      markupMode,
     );
     return new Document(raw);
   }
@@ -515,4 +557,55 @@ export async function loadFontsFor(
   }
 
   return added;
+}
+
+/**
+ * Applies an atomic list of edit operations (direct, tracked changes, accept/reject, or comment
+ * thread operations) to a DOCX archive and returns the updated DOCX bytes and warnings.
+ */
+export function applyEdits(
+  docx: Uint8Array,
+  edits: EditOperation[] | EditListEnvelope,
+  options?: ApplyEditsOptions,
+): EditResult {
+  const editsJson = JSON.stringify(edits);
+  const trackJson =
+    options?.trackChanges === undefined
+      ? undefined
+      : JSON.stringify(options.trackChanges);
+  const raw = rawApplyEdits(docx, editsJson, options?.author, trackJson);
+  try {
+    return {
+      docx: raw.takeDocx(),
+      warnings: raw.warnings(),
+    };
+  } finally {
+    raw.free();
+  }
+}
+
+/**
+ * Computes a deterministic tracked-change redline DOCX from `originalDocx` to `revisedDocx`,
+ * preserving untouched OPC parts byte-for-byte.
+ */
+export function redline(
+  originalDocx: Uint8Array,
+  revisedDocx: Uint8Array,
+  options: TrackChangesOptions,
+): EditResult {
+  const raw = rawRedline(
+    originalDocx,
+    revisedDocx,
+    options.author,
+    options.date,
+    options.enableInSettings,
+  );
+  try {
+    return {
+      docx: raw.takeDocx(),
+      warnings: raw.warnings(),
+    };
+  } finally {
+    raw.free();
+  }
 }

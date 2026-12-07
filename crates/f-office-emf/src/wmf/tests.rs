@@ -359,3 +359,130 @@ fn wmf_cosmetic_and_sub_hairline_pens_use_scaled_0p14_pt_hairline() {
         25_400
     );
 }
+
+fn wmfc_escape_record(chunk: &[u8], total: u32, count: u32, remaining: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(38 + chunk.len() + 1);
+    payload.extend_from_slice(&0x000F_u16.to_le_bytes()); // MFCOMMENT
+    let byte_count = u16::try_from(34 + chunk.len()).unwrap();
+    payload.extend_from_slice(&byte_count.to_le_bytes());
+    payload.extend_from_slice(b"WMFC");
+    payload.extend_from_slice(&1_u32.to_le_bytes());
+    payload.extend_from_slice(&0x0001_0000_u32.to_le_bytes());
+    payload.extend_from_slice(&0_u16.to_le_bytes()); // Checksum patched below
+    payload.extend_from_slice(&0_u32.to_le_bytes());
+    payload.extend_from_slice(&count.to_le_bytes());
+    let cur = u32::try_from(chunk.len()).unwrap();
+    payload.extend_from_slice(&cur.to_le_bytes());
+    payload.extend_from_slice(&remaining.to_le_bytes());
+    payload.extend_from_slice(&total.to_le_bytes());
+    payload.extend_from_slice(chunk);
+    if payload.len() % 2 == 1 {
+        payload.push(0);
+    }
+    let words = u32::try_from(3 + payload.len() / 2).unwrap();
+    let mut rec = Vec::with_capacity(6 + payload.len());
+    rec.extend_from_slice(&words.to_le_bytes());
+    rec.extend_from_slice(&0x0626_u16.to_le_bytes());
+    rec.extend_from_slice(&payload);
+    rec
+}
+
+fn patch_wmfc_checksum(wmf_bytes: &mut [u8], valid: bool) {
+    let sum = wmf_bytes[22..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .fold(0_u16, |acc, pair| {
+            acc.wrapping_add(u16::from_le_bytes(*pair))
+        });
+    let csum = if valid {
+        0_u16.wrapping_sub(sum)
+    } else {
+        0_u16.wrapping_sub(sum).wrapping_add(1)
+    };
+    wmf_bytes[62..64].copy_from_slice(&csum.to_le_bytes());
+}
+
+fn green_rect_emf() -> Vec<u8> {
+    let brush = crate::tests::record(
+        codes::EMR_CREATEBRUSHINDIRECT,
+        &crate::tests::le(&[1, 0, 0x003C_AA1E, 0]),
+    );
+    let select_brush = crate::tests::record(codes::EMR_SELECTOBJECT, &crate::tests::le(&[1]));
+    let select_null_pen =
+        crate::tests::record(codes::EMR_SELECTOBJECT, &0x8000_0008_u32.to_le_bytes());
+    let rect = crate::tests::record(codes::EMR_RECTANGLE, &crate::tests::le(&[10, 10, 90, 70]));
+    crate::tests::file(&[brush, select_brush, select_null_pen, rect])
+}
+
+fn wmf_with_wmfc(chunks: &[&[u8]], valid_checksum: bool) -> Vec<u8> {
+    let total = u32::try_from(chunks.iter().map(|c| c.len()).sum::<usize>()).unwrap();
+    let count = u32::try_from(chunks.len()).unwrap();
+    let mut remaining = total;
+    let mut recs = Vec::new();
+    for chunk in chunks {
+        remaining -= u32::try_from(chunk.len()).unwrap();
+        recs.push(wmfc_escape_record(chunk, total, count, remaining));
+    }
+    // Red WMF fallback rectangle.
+    recs.push(wmf_record(0x020B, &[0, 0]));
+    recs.push(wmf_record(0x020C, &[80, 100]));
+    recs.push(wmf_record(
+        0x02FC,
+        &[0, 0x28D2_u16.cast_signed(), 0x0028, 0],
+    )); // RGB(210, 40, 40)
+    recs.push(wmf_record(0x012D, &[0]));
+    recs.push(wmf_record(0x02FA, &[5, 0, 0, 0, 0])); // PS_NULL
+    recs.push(wmf_record(0x012D, &[1]));
+    recs.push(wmf_record(0x041B, &[60, 80, 20, 20]));
+    let mut file = placeable_wmf((100, 80), 96, &recs);
+    patch_wmfc_checksum(&mut file, valid_checksum);
+    file
+}
+
+fn first_fill_rgb(drawings: &[crate::Drawing]) -> Rgb {
+    for d in drawings {
+        if let crate::Drawing::Item(Item::Path(path)) = d {
+            return path.color;
+        }
+    }
+    panic!("no filled path found");
+}
+
+#[test]
+fn wmfc_plays_embedded_emf_across_chunks_and_honors_checksum() {
+    let emf = green_rect_emf();
+    let mid = (emf.len() / 2) & !1;
+    let single = wmf_with_wmfc(&[&emf], true);
+    let multi = wmf_with_wmfc(&[&emf[..mid], &emf[mid..]], true);
+    let bad = wmf_with_wmfc(&[&emf], false);
+
+    let green = Rgb {
+        r: 30,
+        g: 170,
+        b: 60,
+    };
+    let red = Rgb {
+        r: 210,
+        g: 40,
+        b: 40,
+    };
+
+    let single_frame = crate::play_wmf_with_span(&single, frame(), crate::FrameSpan::Frame)
+        .unwrap()
+        .value;
+    let single_inc = crate::play_wmf_with_span(&single, frame(), crate::FrameSpan::InclusivePlain)
+        .unwrap()
+        .value;
+    let multi_frame = crate::play_wmf_with_span(&multi, frame(), crate::FrameSpan::Frame)
+        .unwrap()
+        .value;
+    let bad_frame = crate::play_wmf_with_span(&bad, frame(), crate::FrameSpan::Frame)
+        .unwrap()
+        .value;
+
+    assert_eq!(first_fill_rgb(&single_frame), green);
+    assert_eq!(first_fill_rgb(&multi_frame), green);
+    assert_eq!(first_fill_rgb(&bad_frame), red);
+    assert_ne!(single_frame, single_inc);
+}

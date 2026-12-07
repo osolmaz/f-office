@@ -3,7 +3,9 @@
 //! Package-manager installations (Homebrew, Cargo, Mise, Nix, Scoop, Winget) and read-only
 //! directories are never overwritten in place.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use crate::paths::Folders;
 
 /// How the running `foffice` executable was installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,8 +91,9 @@ pub(crate) fn detect(exe_path: &Path) -> InstallOrigin {
 /// Pure path-based package-manager detection (performs no disk writes).
 #[must_use]
 pub(crate) fn detect_package_manager(exe_path: &Path) -> InstallOrigin {
-    let env_cargo = env_path("CARGO_HOME").map(|home| home.join("bin"));
-    let env_mise = env_path("MISE_INSTALLS_DIR");
+    let folders = Folders::of_process();
+    let env_cargo = folders.variable("CARGO_HOME").map(|home| home.join("bin"));
+    let env_mise = folders.variable("MISE_INSTALLS_DIR");
     if let Some(origin) = classify_path(exe_path, env_cargo.as_deref(), env_mise.as_deref()) {
         return origin;
     }
@@ -123,13 +126,6 @@ pub(crate) fn is_dir_writable(dir: &Path) -> bool {
         }
         Err(_) => false,
     }
-}
-
-/// The path in the environment variable `name`, when it is set and not empty.
-pub(super) fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
 }
 
 pub(crate) fn classify_path(

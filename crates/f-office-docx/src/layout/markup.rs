@@ -294,6 +294,64 @@ impl Transform {
     }
 }
 
+/// Paints pale comment anchor highlights and range-edge brackets behind body text runs on pages
+/// that hold commented ranges in [`crate::MarkupMode::AllMarkup`].
+pub(crate) fn paint_comment_highlights(
+    list: f_office_paint::DisplayList,
+    comments: &[crate::comments::CommentInfo],
+) -> f_office_paint::DisplayList {
+    let mut by_page: HashMap<usize, Vec<Item>> = HashMap::new();
+    let bracket = Length::from_units(DOT);
+    for comment in comments {
+        for (idx, page_box) in comment.boxes.iter().enumerate() {
+            let entry = by_page.entry(page_box.page).or_default();
+            entry.push(fill(
+                (page_box.x, page_box.y, page_box.width, page_box.height),
+                BALLOON_FILL,
+            ));
+            if idx == 0 {
+                entry.push(fill(
+                    (page_box.x, page_box.y, bracket, page_box.height),
+                    BALLOON_LINE,
+                ));
+            }
+            if idx + 1 == comment.boxes.len() {
+                entry.push(fill(
+                    (
+                        page_box.x + page_box.width - bracket,
+                        page_box.y,
+                        bracket,
+                        page_box.height,
+                    ),
+                    BALLOON_LINE,
+                ));
+            }
+        }
+    }
+    if by_page.is_empty() {
+        return list;
+    }
+    let pages = list
+        .into_pages()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, page)| {
+            let Some(highlights) = by_page.remove(&idx) else {
+                return page;
+            };
+            page.map_items(|mut items| {
+                let pos = items
+                    .iter()
+                    .position(|item| matches!(item, Item::Glyphs(_)))
+                    .unwrap_or(items.len());
+                items.splice(pos..pos, highlights);
+                items
+            })
+        })
+        .collect();
+    f_office_paint::DisplayList::new(pages)
+}
+
 /// A filled rectangle.
 const fn fill((x, y, width, height): (Length, Length, Length, Length), color: Rgb) -> Item {
     Item::Rect(Rect {
@@ -428,6 +486,7 @@ impl Layout<'_> {
         let mut items = Vec::new();
         let mut bottom = None;
         let left = right + dots(BALLOON_START);
+        let draw_connectors = self.context.markup_mode == crate::revisions::MarkupMode::AllMarkup;
         for (anchor, blocks, color, line) in balloons {
             let top = bottom.map_or(anchor, |bottom| anchor.max(bottom));
             let inside = top + dots(BALLOON_TOP);
@@ -435,6 +494,9 @@ impl Layout<'_> {
             let (text, end) = self.story_in(&column, &blocks, inside, BALLOON);
             let end = end + dots(BALLOON_BOTTOM);
             let balloon = (left, top, dots(BALLOON_WIDTH), end - top);
+            if draw_connectors {
+                items.extend(connector_line(&self.device, right, left, anchor, top, line));
+            }
             items.push(fill(balloon, color));
             items.extend(outline(&self.device, balloon, line));
             items.extend(text);
@@ -471,6 +533,7 @@ impl Layout<'_> {
             record: RunRecord::default(),
             code_format: None,
             links: Vec::new(),
+            display_align: None,
         };
         let mut blocks = blocks;
         let first = blocks.iter_mut().find_map(|b| match b {
@@ -527,6 +590,7 @@ impl Layout<'_> {
                 record: RunRecord::default(),
                 code_format: None,
                 links: Vec::new(),
+                display_align: None,
             }],
             source: crate::source_span::SourceSpan::NONE,
         });
@@ -592,6 +656,40 @@ const BALLOON: super::Story = super::Story {
     kind: super::StoryKind::Balloon,
     numbers: super::StoryNumbers::PAGE_ONE,
 };
+
+/// Connects a comment anchor at the text column's right edge `right` to the balloon's left edge
+/// `left`, stepping vertically at the gray markup area boundary when stacked balloons sit below
+/// their anchor line.
+fn connector_line(
+    device: &Device,
+    right: Length,
+    left: Length,
+    anchor: Length,
+    balloon_top: Length,
+    color: Rgb,
+) -> Vec<Item> {
+    let stroke = device.dots(1);
+    let y_anchor = anchor + dots(BALLOON_TOP);
+    let y_balloon = balloon_top + dots(BALLOON_TOP);
+    let width = left - right;
+    if width <= Length::ZERO {
+        return Vec::new();
+    }
+    if y_balloon <= y_anchor {
+        return vec![fill((right, y_anchor, width, stroke), color)];
+    }
+    let elbow = right + dots(GRAY_START);
+    let left_run = (elbow - right).max(Length::ZERO);
+    let right_run = (left - elbow).max(Length::ZERO);
+    vec![
+        fill((right, y_anchor, left_run, stroke), color),
+        fill(
+            (elbow, y_anchor, stroke, y_balloon - y_anchor + stroke),
+            color,
+        ),
+        fill((elbow, y_balloon, right_run, stroke), color),
+    ]
+}
 
 /// The outline of a balloon: four lines of one device dot.
 fn outline(
@@ -743,6 +841,7 @@ mod tests {
                     record: RunRecord::default(),
                     code_format: None,
                     links: Vec::new(),
+                    display_align: None,
                 }],
                 ..Paragraph::empty()
             })
@@ -789,6 +888,7 @@ mod tests {
                     record: RunRecord::default(),
                     code_format: None,
                     links: Vec::new(),
+                    display_align: None,
                 }],
                 ..Paragraph::empty()
             })
@@ -865,5 +965,25 @@ mod tests {
         markup.cell_anchor(anchor("1", 30));
         let tops: Vec<i64> = markup.cells.iter().map(|a| a.top.units()).collect();
         assert_eq!(tops, [30, 20]);
+    }
+
+    #[test]
+    fn connector_line_draws_straight_and_stepped_elbows() {
+        let device = crate::grid::base_device();
+        let right = Length::from_points(540).unwrap();
+        let left = right + super::dots(super::BALLOON_START);
+        let anchor = Length::from_points(100).unwrap();
+        let straight =
+            super::connector_line(&device, right, left, anchor, anchor, super::BALLOON_LINE);
+        assert_eq!(straight.len(), 1);
+        let stepped = super::connector_line(
+            &device,
+            right,
+            left,
+            anchor,
+            Length::from_points(140).unwrap(),
+            super::BALLOON_LINE,
+        );
+        assert_eq!(stepped.len(), 3);
     }
 }

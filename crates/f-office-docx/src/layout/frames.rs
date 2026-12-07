@@ -343,8 +343,9 @@ impl Layout<'_> {
     }
 
     /// Whether `line`, which a wrap has `narrowed` or not, stands beside a drop cap in the text.
-    /// Word counts the pieces of the paragraph's text again from the first glyph of the first
-    /// line under a drop cap, where the line before stood `beside` it and `line` is not narrowed.
+    /// Word counts the pieces of the paragraph's text again within the current 512-character
+    /// chunk from the first glyph of the first line under a drop cap, where the line before
+    /// stood `beside` it and `line` is not narrowed.
     pub(super) fn lines_under_drop_cap(
         &mut self,
         line: &Line,
@@ -352,8 +353,15 @@ impl Layout<'_> {
         beside: bool,
     ) -> bool {
         if beside && !narrowed {
-            let area = (self.output.pages.len(), self.column_index);
-            self.text_part = (area, super::line::first_text_place(line));
+            let page = self.output.pages.len();
+            let area = (page, self.column_index);
+            let from = super::line::first_text_place(line);
+            let page_from = if self.text_part.0.0 == page {
+                self.text_part.1.0
+            } else {
+                from
+            };
+            self.text_part = (area, (page_from, from));
         }
         narrowed && self.frame_boxes.iter().any(|f| f.drop_cap_beside(self.y))
     }

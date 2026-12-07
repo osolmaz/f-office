@@ -94,17 +94,19 @@ fn comments_on_a_paragraph_and_adds_the_comments_part() {
     );
     let comments = part_text(&bytes, "word/comments.xml");
     assert!(
-        comments.contains(r#"<w:comment w:id="0" w:author="Ann"><w:p><w:r><w:annotationRef/></w:r><w:r><w:t>Check this.</w:t></w:r></w:p></w:comment>"#),
+        comments.contains(r#"<w:comment w:id="0" w:author="Ann"><w:p w14:paraId="00000001"><w:r><w:annotationRef/></w:r><w:r><w:t>Check this.</w:t></w:r></w:p></w:comment>"#),
         "{comments}"
     );
     let relationships = part_text(&bytes, "word/_rels/document.xml.rels");
     assert!(
-        relationships.contains(r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#),
+        relationships.contains(r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#)
+            && relationships.contains(r#"Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/>"#),
         "{relationships}"
     );
     let types = part_text(&bytes, "[Content_Types].xml");
     assert!(
-        types.contains(r#"<Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/></Types>"#),
+        types.contains(r#"<Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>"#)
+            && types.contains(r#"<Override PartName="/word/commentsExtended.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"/>"#),
         "{types}"
     );
     assert_eq!(texts(&blocks), ["Pay now"]);
@@ -160,7 +162,8 @@ fn adds_a_comment_to_the_comments_part_with_the_next_id_and_its_fields() {
         "{comments}"
     );
     let types = part_text(&bytes, "[Content_Types].xml");
-    assert!(!types.contains("comments"), "{types}");
+    assert!(!types.contains("/word/comments.xml"), "{types}");
+    assert!(types.contains("/word/commentsExtended.xml"), "{types}");
 }
 
 #[test]

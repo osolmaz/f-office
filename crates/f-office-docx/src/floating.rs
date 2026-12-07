@@ -1409,13 +1409,15 @@ struct Xfrm {
     child_ext: [i64; 2],
 }
 
-/// Reads the `a:xfrm` of a shape, picture or group.
+/// Reads the `a:xfrm` of a shape, picture, group, or graphic frame (`wpg:xfrm`).
 fn xfrm(reader: &mut PartReader, node: NodeId) -> Xfrm {
     let doc = reader.doc;
     let props = ["grpSpPr", "spPr"]
         .iter()
         .find_map(|name| shape_child(doc, node, name).or_else(|| doc.child(node, PIC, name)))
-        .and_then(|props| doc.child(props, A, "xfrm"));
+        .and_then(|props| doc.child(props, A, "xfrm"))
+        .or_else(|| shape_child(doc, node, "xfrm"))
+        .or_else(|| doc.child(node, A, "xfrm"));
     let mut value = |child: &str, name: &str| {
         props
             .and_then(|x| doc.child(x, A, child))
@@ -1468,8 +1470,7 @@ fn group_parts(
         } else if doc.is(child, PIC, "pic") {
             Drawing::Picture
         } else {
-            // Another drawing in the group is left out with a warning.
-            skip_group_child(reader, child);
+            group_other(reader, child, &t, map, parts);
             continue;
         };
         let Some(([left, top], [width, height])) = map.place(&t) else {
@@ -1503,6 +1504,41 @@ fn group_parts(
             }
         }
     }
+}
+
+/// Handles a non-shape, non-picture child of a drawing group: reads a `<wpg:graphicFrame>` when
+/// it carries a native DrawingML chart (`c:chart`), placing the chart upright inside its
+/// group-mapped box; any other drawing falls through to [`skip_group_child`].
+fn group_other(
+    reader: &mut PartReader,
+    child: NodeId,
+    t: &Xfrm,
+    map: Map,
+    parts: &mut Vec<(Length, Length, Floating)>,
+) {
+    let doc = reader.doc;
+    let chart = is_shape_element(doc, child, "graphicFrame")
+        .then(|| {
+            doc.child(child, A, "graphic")
+                .and_then(|graphic| doc.child(graphic, A, "graphicData"))
+                .and_then(|data| crate::chart::reference(doc, data))
+        })
+        .flatten();
+    let Some(chart) = chart else {
+        skip_group_child(reader, child);
+        return;
+    };
+    let Some(([left, top], [width, height])) = map.place(t) else {
+        reader.drawing_skipped(Drawing::Chart, Reason::OutOfRange);
+        return;
+    };
+    let part = Floating {
+        width,
+        height,
+        chart: Some(chart),
+        ..Floating::in_part(reader.part())
+    };
+    parts.push((left, top, part));
 }
 
 /// Reads the orthogonal group transform (`flipH`, `flipV`, and whole quarter-turn `rot`) of
@@ -2616,5 +2652,63 @@ mod tests {
                 f_office_paint::Opacity::FULL
             ))
         );
+    }
+
+    #[test]
+    fn reads_charts_inside_scaled_and_nested_drawing_groups() {
+        let pt = 12_700_i64;
+        // Group scales 400×200 child coordinates down to 300×150 (75%), with a nested grpSp
+        // holding a wpg:graphicFrame chart at (40, 20) size 320×160 -> mapped (30, 15, 240, 120).
+        let xml = format!(
+            concat!(
+                r#"<w:drawing xmlns:w="{W}" xmlns:wp="{WP}" xmlns:a="{A}" xmlns:wpg="{WPG}" "#,
+                r#"xmlns:wps="{WPS}" xmlns:c="{C}" xmlns:r="{R}">"#,
+                r#"<wp:anchor><wp:extent cx="{gw}" cy="{gh}"/><a:graphic><a:graphicData>"#,
+                r#"<wpg:wgp><wpg:grpSpPr><a:xfrm>"#,
+                r#"<a:off x="0" y="0"/><a:ext cx="{gw}" cy="{gh}"/>"#,
+                r#"<a:chOff x="0" y="0"/><a:chExt cx="{cw}" cy="{ch}"/>"#,
+                r#"</a:xfrm></wpg:grpSpPr><wpg:grpSp><wpg:grpSpPr><a:xfrm>"#,
+                r#"<a:off x="{ix}" y="{iy}"/><a:ext cx="{iw}" cy="{ih}"/>"#,
+                r#"<a:chOff x="0" y="0"/><a:chExt cx="{iw}" cy="{ih}"/>"#,
+                r#"</a:xfrm></wpg:grpSpPr><wpg:graphicFrame><wpg:cNvPr id="5" name="Chart 5"/>"#,
+                r#"<wpg:cNvFrPr/><wpg:xfrm><a:off x="0" y="0"/><a:ext cx="{iw}" cy="{ih}"/></wpg:xfrm>"#,
+                r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+                r#"<c:chart r:id="rId9"/></a:graphicData></a:graphic></wpg:graphicFrame>"#,
+                r#"</wpg:grpSp></wpg:wgp></a:graphicData></a:graphic></wp:anchor></w:drawing>"#,
+            ),
+            W = crate::ns::W,
+            WP = crate::ns::WP,
+            A = A,
+            WPG = WPG,
+            WPS = crate::ns::WPS,
+            C = crate::ns::C,
+            R = crate::ns::R,
+            gw = 300 * pt,
+            gh = 150 * pt,
+            cw = 400 * pt,
+            ch = 200 * pt,
+            ix = 40 * pt,
+            iy = 20 * pt,
+            iw = 320 * pt,
+            ih = 160 * pt,
+        );
+        let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        let mut reader = PartReader::new(&doc);
+        let group = read_anchor(&mut reader, doc.root().unwrap()).unwrap();
+        assert_eq!(group.parts.len(), 1);
+        let (left, top, ref part) = group.parts[0];
+        assert_eq!(
+            (left, top, part.width, part.height),
+            (
+                Length::from_points(30).unwrap(),
+                Length::from_points(15).unwrap(),
+                Length::from_points(240).unwrap(),
+                Length::from_points(120).unwrap(),
+            )
+        );
+        assert!(part.chart.is_some());
+        let mut warnings = crate::Warnings::default();
+        reader.finish(&mut warnings);
+        assert!(warnings.iter().next().is_none());
     }
 }

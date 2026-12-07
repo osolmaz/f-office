@@ -42,6 +42,7 @@ fn plain_face(metrics: crate::FaceMetrics, size: Length, line_height: LineHeight
         color: Rgb::BLACK,
         lines: super::RunLines::default(),
         background: None,
+        background_source: super::BackgroundSource::Shading,
         rise: Length::ZERO,
         raised: Length::ZERO,
         math: crate::text::MathFace::default(),
@@ -59,7 +60,9 @@ fn plain_face(metrics: crate::FaceMetrics, size: Length, line_height: LineHeight
         scale: None,
         border: super::face::RunBorder::None,
         border_room: Length::ZERO,
+        border_spec: None,
         balance_width: crate::text::BalanceWidth::AverageWidth,
+        math_symbol: None,
         standing: super::Standing::default(),
     }
 }
@@ -2512,6 +2515,36 @@ fn parts_of_fractions_take_the_math_font_sizes_and_shifts() {
 }
 
 #[test]
+fn parts_of_nobar_stacks_take_stack_shifts() {
+    use crate::props::MathScript;
+    let pt = |hundredths: i64| Length::from_units(hundredths * Length::UNITS_PER_POINT / 100);
+    let quarter = per_inch(288);
+    let run = RunProps {
+        size: Some(24),
+        ..RunProps::default()
+    };
+    let part = |size, rise| (pt(size), pt(rise), true);
+    let inline = MathScript::default();
+    let display = MathScript::display();
+    assert_eq!(
+        math_size_and_rise(&run, inline.inside(MathStep::StackTop, None), quarter),
+        part(850, 550)
+    );
+    assert_eq!(
+        math_size_and_rise(&run, inline.inside(MathStep::StackBottom, None), quarter),
+        part(850, -450)
+    );
+    assert_eq!(
+        math_size_and_rise(&run, display.inside(MathStep::StackTop, None), quarter),
+        part(1200, 900)
+    );
+    assert_eq!(
+        math_size_and_rise(&run, display.inside(MathStep::StackBottom, None), quarter),
+        part(1200, -800)
+    );
+}
+
+#[test]
 fn structures_shift_their_parts_at_the_size_of_their_control_properties() {
     use crate::props::MathScript;
     let pt = |hundredths: i64| Length::from_units(hundredths * Length::UNITS_PER_POINT / 100);
@@ -2583,10 +2616,10 @@ fn superscripts_in_a_denominator_take_the_cramped_shift() {
         ),
         (pt(250), pt(150))
     );
-    // A superscript beside a subscript keeps the shift of a superscript: -8.03 + 4.39 = -3.64,
-    // so -3.75.
+    // A superscript beside a subscript in a denominator also takes the cramped shift:
+    // -8.03 + 3.60 = -4.43, so -4.50 (keep_apart enforces SubSuperscriptGapMin afterward).
     let beside = denominator.inside(MathStep::SuperscriptBesideSubscript, None);
-    assert_eq!(rise(beside), pt(-375));
+    assert_eq!(rise(beside), pt(-450));
     // The element of a radical is cramped: a superscript in it rises 3.60 pt, so 3.5, where
     // one outside rises 4.39, so 4.5.
     let element = display.cramped();
@@ -3008,6 +3041,31 @@ fn superscripts_rise_no_higher_than_their_font_raises_them() {
 }
 
 #[test]
+fn ignores_vertical_align_on_math_runs_but_keeps_it_on_normal_math_text() {
+    let full = Length::from_half_points(24).unwrap();
+    let lost = ScriptMove::LostSize(None);
+    for vertical in [VerticalAlign::Subscript, VerticalAlign::Superscript] {
+        let math_run = RunProps {
+            size: Some(24),
+            math: Some(true),
+            vertical: Some(vertical),
+            ..RunProps::default()
+        };
+        assert_eq!(
+            size_and_rise(&math_run, lost, ScriptScale::TwoThirds),
+            (full, Length::ZERO)
+        );
+        let normal_math = RunProps {
+            math: Some(false),
+            ..math_run
+        };
+        let (size, rise) = size_and_rise(&normal_math, lost, ScriptScale::TwoThirds);
+        assert!(size < full);
+        assert_ne!(rise, Length::ZERO);
+    }
+}
+
+#[test]
 fn symbol_characters_read_as_word_writes_them() {
     let symbol = Some(SymbolFont::Symbol);
     let cases = [
@@ -3085,22 +3143,59 @@ fn symbol_characters_read_as_the_table_gives_them_where_the_target_says_so() {
 
 #[test]
 fn starts_a_piece_at_each_256th_character_of_a_run_or_of_a_page() {
-    let at = |in_run, in_paragraph| super::TextPlace {
-        in_run,
-        in_paragraph,
-        starts_buffer: false,
-        run: None,
-    };
-    // From the start of the run.
-    assert!(at(256, 300).starts_piece(0, 256));
-    assert!(at(512, 512).starts_piece(0, 256));
-    assert!(!at(0, 256).starts_piece(0, 256));
-    assert!(!at(255, 255).starts_piece(0, 256));
-    // From the paragraph's first character on a new page, at 100.
-    assert!(!at(512, 512).starts_piece(100, 256));
-    assert!(at(356, 356).starts_piece(100, 256));
-    // A run that starts after it counts from its own start.
-    assert!(at(256, 900).starts_piece(100, 256));
+    let cases = [
+        // From the start of the run.
+        ((256, 256, 300), (0, 0), 256, true),
+        ((512, 512, 512), (0, 0), 256, true),
+        ((0, 0, 256), (0, 0), 256, false),
+        ((255, 255, 255), (0, 0), 256, false),
+        // From the paragraph's first character on a new page, at 100.
+        ((512, 512, 512), (100, 100), 256, false),
+        ((356, 356, 356), (100, 100), 256, true),
+        ((612, 612, 612), (100, 100), 256, true),
+        // A run that starts after it counts from its own start.
+        ((256, 256, 900), (100, 100), 256, true),
+        // Same-page column wrap or drop-cap end: 512-char chunks stay on page_from.
+        ((466, 466, 466), (0, 210), 256, true),
+        ((256, 256, 256), (0, 210), 256, false),
+        ((512, 512, 512), (0, 340), 256, true),
+        ((596, 596, 596), (0, 340), 256, false),
+        ((768, 768, 768), (0, 605), 256, false),
+        ((861, 861, 861), (0, 605), 256, true),
+        ((1024, 1024, 1024), (0, 605), 256, true),
+        ((1117, 1117, 1117), (0, 605), 256, false),
+        ((1280, 1280, 1280), (0, 605), 256, true),
+        // Page 2 column wrap: 512-char chunks count from page_from (100), not from 0.
+        ((956, 956, 956), (100, 700), 256, true),
+        ((1024, 1024, 1024), (100, 700), 256, false),
+        ((1124, 1124, 1124), (100, 700), 256, true),
+        ((1212, 1212, 1212), (100, 700), 256, false),
+        // Mode 14 (512-char pieces) across a same-page column wrap keeps 512/1024.
+        ((512, 512, 512), (0, 250), 512, true),
+        ((762, 762, 762), (0, 250), 512, false),
+        ((1024, 1024, 1024), (0, 250), 512, true),
+        // Font-side change resets 256-char count within a chunk without moving 512-char chunks.
+        ((256, 211, 256), (0, 0), 256, false),
+        ((301, 256, 301), (0, 0), 256, true),
+        ((512, 467, 512), (0, 0), 256, true),
+        ((557, 512, 557), (0, 0), 256, false),
+        ((512, 467, 512), (0, 0), 512, true),
+        ((557, 512, 557), (0, 0), 512, false),
+    ];
+    for ((in_run, in_side, in_paragraph), from, length, expected) in cases {
+        let place = super::TextPlace {
+            in_run,
+            in_side,
+            in_paragraph,
+            starts_buffer: false,
+            run: None,
+        };
+        assert_eq!(
+            place.starts_piece(from, length),
+            expected,
+            "{place:?} {from:?} {length}"
+        );
+    }
 }
 
 #[test]
@@ -3227,12 +3322,13 @@ fn takes_the_win_line_of_an_east_asian_font_whose_hhea_line_is_taller_where_the_
 fn cuts_pieces_of_256_characters_from_mode_15_and_of_512_before() {
     let at = |in_run| super::TextPlace {
         in_run,
+        in_side: in_run,
         in_paragraph: in_run,
         starts_buffer: false,
         run: None,
     };
-    assert!(!at(256).starts_piece(0, 512));
-    assert!(at(1024).starts_piece(0, 512));
+    assert!(!at(256).starts_piece((0, 0), 512));
+    assert!(at(1024).starts_piece((0, 0), 512));
 }
 
 /// [`Joining`] fonts whose bi-level advance at 1000 pixels per em is 101 pixels for "a" and
@@ -4122,6 +4218,15 @@ fn gives_a_script_of_an_inline_equation_the_room_of_its_lines_and_its_ink_on_a_t
             leading: hundredths(150)
         }
     );
+    // When the enclosing equation has a different control size (8 pt) than the run (12 pt),
+    // MathLeading scales by the equation's outermost control size (125/1000 * 8 = 1.00 pt).
+    let smaller_equation = inline.inside(MathStep::Numerator, Some(16));
+    assert_eq!(
+        room(&Operators, smaller_equation, ink),
+        MathRoom::Ink {
+            leading: hundredths(100)
+        }
+    );
 }
 
 #[test]
@@ -4732,6 +4837,39 @@ impl crate::Fonts for TwoTables {
     }
 }
 
+/// A minimal glyph for `kerning_units` tests with character `ch`, glyph ID `id`, and font side `side`.
+fn kern_test_glyph(ch: char, id: u32, side: super::FontSide) -> super::Glyph {
+    super::Glyph {
+        face: super::FaceIndex::nth(0),
+        ch,
+        id,
+        advance: Length::ZERO,
+        offset: (Length::ZERO, Length::ZERO),
+        spacing: Length::ZERO,
+        kerning: Length::ZERO,
+        auto_space: Length::ZERO,
+        trailing_auto_space: Length::ZERO,
+        grid_pitch: Length::ZERO,
+        counted: Length::ZERO,
+        written: None,
+        part: false,
+        label: false,
+        space: SpaceKind::Free,
+        starts_run: false,
+        left_out_before: super::LeftOutBefore::Nothing,
+        direction: super::RunDirection::LeftToRight,
+        side,
+        place: super::TextPlace::default(),
+        sizing: super::LineSizing::ByFace,
+        punctuation_half: super::PunctuationHalf::Open,
+        east_asian_language: None,
+        unit_mirror: None,
+        trailing_italic: super::face::TrailingItalic::Pending,
+        run_border: None,
+        fit_text: None,
+    }
+}
+
 #[test]
 fn kerns_by_the_kern_table_before_mode_15_where_the_target_does() {
     use crate::mode::{CompatibilityMode, ModeRules};
@@ -4747,7 +4885,9 @@ fn kerns_by_the_kern_table_before_mode_15_where_the_target_does() {
         let shaper = super::Shaper::new(&TwoTables, &theme, &table, &settings);
         let metrics = crate::FaceMetrics::default();
         let face = plain_face(metrics, Length::from_units(1000), LineHeight::TakesHheaLine);
-        shaper.kerning_units(&face, ('A', 1), ('V', 2))
+        let left = kern_test_glyph('A', 1, super::FontSide::Other);
+        let right = kern_test_glyph('V', 2, super::FontSide::Other);
+        shaper.kerning_units(&face, &left, &right)
     };
     // Before mode 15, the target that reads the `kern` table there takes its value in a
     // document without the OpenType features setting, and the face's kerning source with it;
@@ -4787,7 +4927,9 @@ fn open_type_features_suppress_legacy_kern_fallback_in_open_type_regimes() {
             LineHeight::TakesHheaLine,
         );
         face.ligatures = ligatures;
-        shaper.kerning_units(&face, ('A', 1), ('V', 2))
+        let left = kern_test_glyph('A', 1, super::FontSide::Other);
+        let right = kern_test_glyph('V', 2, super::FontSide::Other);
+        shaper.kerning_units(&face, &left, &right)
     };
     // In Mode 15 or Mode 14 + enableOpenTypeFeatures, active OpenType features suppress legacy
     // `kern`-table fallback under `KernTableBeforeMode`, while Mode 14 without it keeps kerning.
@@ -4797,6 +4939,87 @@ fn open_type_features_suppress_legacy_kern_fallback_in_open_type_regimes() {
     assert_eq!(units(KernTableBeforeMode, Some(14), true, true), 0);
     assert_eq!(units(KernTableBeforeMode, Some(14), false, true), -50);
     assert_eq!(units(FaceSource, Some(15), false, true), -20);
+}
+
+#[test]
+fn east_asian_full_width_and_side_boundary_kerning_rules() {
+    use crate::mode::{CompatibilityMode, ModeRules};
+    use crate::quirks::KerningTableRead::{FaceSource, KernTableBeforeMode};
+
+    /// A GPOS-kerned East Asian font (`upem = 2048`): glyph 10 is full-width (`2048`), glyph 11 is
+    /// proportional (`1600`), and every pair kerns by `-100`.
+    struct EastAsianGpos;
+    impl crate::Fonts for EastAsianGpos {
+        fn face(&self, family: &FamilyName, bold: bool, italic: bool) -> Option<crate::ChosenFace> {
+            Joining.face(family, bold, italic)
+        }
+        fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+            Joining.glyph(font, ch)
+        }
+        fn advance(&self, _font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+            Some(if glyph == 10 { 2048 } else { 1600 })
+        }
+        fn kerning(
+            &self,
+            _font: f_office_fonts::FontId,
+            _left: u32,
+            _right: u32,
+            _table: crate::KerningTable,
+        ) -> i32 {
+            -100
+        }
+        fn kerning_source(&self, _font: f_office_fonts::FontId) -> f_office_fonts::KerningSource {
+            f_office_fonts::KerningSource::Gpos
+        }
+    }
+
+    let units = |read, mode, open_type, ligatures, left, right| {
+        let theme = crate::styles::Theme::default();
+        let table = crate::styles::FontTable::default();
+        let rules = ModeRules::of(CompatibilityMode::read(mode));
+        let settings = super::ShaperSettings {
+            mode_rules: rules.with_open_type_features(open_type),
+            ..super::ShaperSettings::base_with(|p| p.with_variant(read))
+        };
+        let shaper = super::Shaper::new(&EastAsianGpos, &theme, &table, &settings);
+        let metrics = crate::FaceMetrics {
+            units_per_em: 2048,
+            ..crate::FaceMetrics::default()
+        };
+        let mut face = plain_face(metrics, Length::from_units(1000), LineHeight::TakesHheaLine);
+        face.ligatures = ligatures;
+        shaper.kerning_units(&face, &left, &right)
+    };
+
+    let full_ea = kern_test_glyph('す', 10, super::FontSide::EastAsian);
+    let stop_ea = kern_test_glyph('。', 10, super::FontSide::EastAsian);
+    let prop_ea = kern_test_glyph('が', 11, super::FontSide::EastAsian);
+    let lat = kern_test_glyph('A', 11, super::FontSide::Other);
+    let quote_ea = kern_test_glyph('”', 11, super::FontSide::EastAsian);
+    let quote_lat = kern_test_glyph('”', 11, super::FontSide::Other);
+    let space_open = kern_test_glyph(' ', 11, super::FontSide::Open);
+
+    let cases = [
+        // Full-width East Asian skips OpenType pair kerning without ligatures in modes 15 and
+        // 14+OT, but kerns when `w14:ligatures` is enabled or under `FaceSource`.
+        (KernTableBeforeMode, Some(15), false, full_ea, stop_ea, 0),
+        (KernTableBeforeMode, Some(14), false, full_ea, stop_ea, 0),
+        (KernTableBeforeMode, Some(15), true, full_ea, stop_ea, -100),
+        (FaceSource, Some(15), false, full_ea, stop_ea, -100),
+        // Proportional East Asian (like Yu Gothic UI) kerns without ligatures, even before a
+        // full-width right glyph (e.g. `が，`).
+        (KernTableBeforeMode, Some(15), false, prop_ea, stop_ea, -100),
+        (KernTableBeforeMode, Some(15), false, prop_ea, prop_ea, -100),
+        // Crossing the East Asian font-side boundary suppresses OpenType pair kerning, whereas
+        // non-East-Asian pairs (`Other`+`Other`, `Other`+`Open`) continue to kern.
+        (KernTableBeforeMode, Some(15), false, lat, quote_ea, 0),
+        (KernTableBeforeMode, Some(15), false, quote_ea, lat, 0),
+        (KernTableBeforeMode, Some(15), false, lat, quote_lat, -100),
+        (KernTableBeforeMode, Some(15), false, lat, space_open, -100),
+    ];
+    for (read, mode, lig, left, right, expected) in cases {
+        assert_eq!(units(read, mode, true, lig, left, right), expected);
+    }
 }
 
 /// Two families of four faces each, as the fonts of [`Joining`] with an index of their own:
@@ -5574,6 +5797,7 @@ fn east_asian_stand_in_rounds_line_room_whole_line_and_bold_unit_on_target_em_gr
         color: f_office_paint::Rgb::BLACK,
         lines: super::RunLines::default(),
         background: None,
+        background_source: super::BackgroundSource::Shading,
         rise: Length::ZERO,
         raised: Length::ZERO,
         math: super::MathFace::default(),
@@ -5596,7 +5820,9 @@ fn east_asian_stand_in_rounds_line_room_whole_line_and_bold_unit_on_target_em_gr
         scale: None,
         border: super::RunBorder::default(),
         border_room: Length::ZERO,
+        border_spec: None,
         balance_width: crate::text::BalanceWidth::AverageWidth,
+        math_symbol: None,
     };
 
     for (target_em, ascent, descent, scale) in [
@@ -5798,4 +6024,35 @@ fn lacks_punctuation_half_gates_curly_quotes_and_script_brackets() {
             "{ch:?} {side:?} {script:?}"
         );
     }
+}
+
+#[test]
+fn shaped_stretches_groups_hebrew_indic_zwj_and_combining_marks_without_slowing_ascii() {
+    use super::{ShapedScript, shaped_stretches};
+    let stretches_of = |s: &str| {
+        let chars: Vec<char> = s.chars().collect();
+        shaped_stretches(&chars, true, |_| false)
+            .into_iter()
+            .map(|st| (st.range, st.script))
+            .collect::<Vec<_>>()
+    };
+
+    // Plain ASCII and unpointed Hebrew stay on the fast cmap path.
+    assert_eq!(stretches_of("Hello, world! 123"), Vec::new());
+    assert_eq!(stretches_of("שלום עולם"), Vec::new());
+
+    // Pointed Hebrew stays in a single Hebrew stretch across base letters and niqqud.
+    assert_eq!(stretches_of("שָׁלוֹם"), vec![(0..7, ShapedScript::Hebrew)]);
+
+    // Malayalam ZWJ chillu inherits Malayalam instead of splitting into Arabic.
+    assert_eq!(
+        stretches_of("ന\u{0D4D}\u{200D}ക"),
+        vec![(0..4, ShapedScript::Malayalam)]
+    );
+
+    // NFD Latin/Vietnamese combining marks group only the base+mark cluster as Latin.
+    assert_eq!(
+        stretches_of("a e\u{0301} E\u{0302}\u{0323} z"),
+        vec![(2..4, ShapedScript::Latin), (5..8, ShapedScript::Latin),]
+    );
 }

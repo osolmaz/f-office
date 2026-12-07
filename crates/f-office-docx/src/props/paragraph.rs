@@ -49,6 +49,43 @@ impl Alignment {
     }
 }
 
+/// Per-line alignment override for an equation (`m:oMathPara` or `m:oMath`) standing alone on a
+/// `w:br`-delimited line inside a mixed paragraph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayLineAlign {
+    /// Left indent (`m:jc="left"`).
+    Left,
+    /// Centered independently (`m:jc="center"`).
+    Center,
+    /// Centered as a block left-aligned to the widest line in the contiguous group (`m:jc="centerGroup"` or omitted).
+    CenterGroup,
+    /// Right indent (`m:jc="right"`).
+    Right,
+}
+
+impl DisplayLineAlign {
+    /// Converts OMML display justification `(alignment, center_group)` into a per-line display alignment.
+    #[must_use]
+    pub(crate) const fn from_justification((alignment, center_group): (Alignment, bool)) -> Self {
+        match (alignment, center_group) {
+            (Alignment::Start, _) => Self::Left,
+            (Alignment::End, _) => Self::Right,
+            (_, true) => Self::CenterGroup,
+            (_, false) => Self::Center,
+        }
+    }
+
+    /// The line alignment for this display override in a paragraph whose bidi flag is `bidi`.
+    #[must_use]
+    pub(crate) const fn alignment(self, bidi: bool) -> Alignment {
+        match (self, bidi) {
+            (Self::Left, false) | (Self::Right, true) => Alignment::Start,
+            (Self::Right, false) | (Self::Left, true) => Alignment::End,
+            (Self::Center | Self::CenterGroup, _) => Alignment::Center,
+        }
+    }
+}
+
 /// Which of the alignments with kashidas a paragraph has (`w:jc`), or none. A justified line
 /// of such a paragraph can lengthen joints between Arabic letters with kashidas, tatweel
 /// glyphs (U+0640), as well as widen its spaces.
@@ -64,23 +101,30 @@ pub enum Kashidas {
     High,
 }
 
-/// `ST_Jc` in a paragraph's alignment, with its kashidas. `distribute` and the alignments with
-/// kashidas are drawn as justified, and `numTab` counts as not set here, so that the paragraph
-/// takes its style's alignment.
-pub(super) const JC: &Values<Option<(Alignment, Kashidas)>> = &Values::new(&[
-    own("left", Some((Alignment::Start, Kashidas::None))),
-    own("start", Some((Alignment::Start, Kashidas::None))),
-    own("center", Some((Alignment::Center, Kashidas::None))),
-    own("right", Some((Alignment::End, Kashidas::None))),
-    own("end", Some((Alignment::End, Kashidas::None))),
-    own("both", Some((Alignment::Both, Kashidas::None))),
-    another("distribute", Some((Alignment::Both, Kashidas::None))),
-    another("mediumKashida", Some((Alignment::Both, Kashidas::Medium))),
-    another("highKashida", Some((Alignment::Both, Kashidas::High))),
-    another("lowKashida", Some((Alignment::Both, Kashidas::Low))),
+/// `ST_Jc` in a paragraph's alignment, with its kashidas and whether it is `distribute`.
+/// Alignments with kashidas are drawn as justified, `distribute` spans every line across all inner
+/// character gaps (centering a single visible character), and `numTab` counts as not set here, so
+/// that the paragraph takes its style's alignment.
+pub(super) const JC: &Values<Option<(Alignment, Kashidas, bool)>> = &Values::new(&[
+    own("left", Some((Alignment::Start, Kashidas::None, false))),
+    own("start", Some((Alignment::Start, Kashidas::None, false))),
+    own("center", Some((Alignment::Center, Kashidas::None, false))),
+    own("right", Some((Alignment::End, Kashidas::None, false))),
+    own("end", Some((Alignment::End, Kashidas::None, false))),
+    own("both", Some((Alignment::Both, Kashidas::None, false))),
+    own("distribute", Some((Alignment::Both, Kashidas::None, true))),
+    another(
+        "mediumKashida",
+        Some((Alignment::Both, Kashidas::Medium, false)),
+    ),
+    another(
+        "highKashida",
+        Some((Alignment::Both, Kashidas::High, false)),
+    ),
+    another("lowKashida", Some((Alignment::Both, Kashidas::Low, false))),
     own(
         "thaiDistribute",
-        Some((Alignment::ThaiDistribute, Kashidas::None)),
+        Some((Alignment::ThaiDistribute, Kashidas::None, false)),
     ),
     another("numTab", None),
 ]);
@@ -213,32 +257,34 @@ pub struct TabStop {
     pub leader: Option<char>,
 }
 
-/// One tab setting of a style or of direct formatting (`w:tab`): a stop, or a tab clear, which
-/// removes the stop that an earlier level of the style cascade set at its position.
+/// One tab setting of a style or of direct formatting (`w:tab`): a stop, a bar tab, or a tab
+/// clear, which removes the stop that an earlier level of the style cascade set at its position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabMark {
     /// A stop.
     Stop(TabStop),
+    /// A bar tab (`w:val="bar"`): not a stop, but still counts as a tab setting of the paragraph.
+    Bar(Length),
     /// A tab clear (`w:val="clear"`) at this distance from the left edge of the text column.
     Clear(Length),
 }
 
 impl TabMark {
-    /// The distance of the stop or the clear from the left edge of the text column.
+    /// The distance of the stop, bar, or clear from the left edge of the text column.
     #[must_use]
     pub const fn position(&self) -> Length {
         match self {
             Self::Stop(stop) => stop.position,
-            Self::Clear(position) => *position,
+            Self::Bar(position) | Self::Clear(position) => *position,
         }
     }
 
-    /// The stop, or `None` for a tab clear.
+    /// The stop, or `None` for a bar tab or tab clear.
     #[must_use]
     pub const fn stop(&self) -> Option<TabStop> {
         match self {
             Self::Stop(stop) => Some(*stop),
-            Self::Clear(_) => None,
+            Self::Bar(_) | Self::Clear(_) => None,
         }
     }
 }
@@ -321,6 +367,12 @@ impl InternalFlags {
     /// number because it is the only block of its section or follows a table in a mode that keeps
     /// that line.
     const SECTION_END_LINE_NUMBER: u8 = Self::ENDS_SECTION << 1;
+    /// Display math paragraph uses OMML `centerGroup` justification: centers its widest line as a
+    /// block and left-aligns all lines of the group to that left edge.
+    const CENTER_GROUP: u8 = Self::SECTION_END_LINE_NUMBER << 1;
+    /// Paragraph holds only display equations (without a list label); on natural page overflow,
+    /// Word keeps its own space before above the previous paragraph's space after at the page top.
+    const DISPLAY_EQUATION: u8 = Self::CENTER_GROUP << 1;
 
     pub(crate) const fn continuous_break_end(self) -> bool {
         self.0 & Self::CONTINUOUS_BREAK_END != 0
@@ -336,6 +388,14 @@ impl InternalFlags {
 
     pub(crate) const fn section_end_line_number(self) -> bool {
         self.0 & Self::SECTION_END_LINE_NUMBER != 0
+    }
+
+    pub(crate) const fn center_group(self) -> bool {
+        self.0 & Self::CENTER_GROUP != 0
+    }
+
+    pub(crate) const fn display_equation(self) -> bool {
+        self.0 & Self::DISPLAY_EQUATION != 0
     }
 
     pub(crate) const fn set_continuous_break_end(&mut self) {
@@ -354,6 +414,14 @@ impl InternalFlags {
         self.0 |= Self::SECTION_END_LINE_NUMBER;
     }
 
+    pub(crate) const fn set_center_group(&mut self) {
+        self.0 |= Self::CENTER_GROUP;
+    }
+
+    pub(crate) const fn set_display_equation(&mut self) {
+        self.0 |= Self::DISPLAY_EQUATION;
+    }
+
     const fn overlay(&mut self, other: Self) {
         self.0 |= other.0;
     }
@@ -368,6 +436,9 @@ pub struct ParaProps {
     pub alignment: Option<Alignment>,
     /// The kashidas of the alignment, which `w:jc` sets with it.
     pub kashidas: Option<Kashidas>,
+    /// Whether `w:jc` is `distribute`, which spreads every line (including the last) across all
+    /// inner character gaps and centers a single visible character.
+    pub(crate) distribute: Option<bool>,
     /// The text alignment, the vertical alignment of the characters of the lines
     /// (`w:textAlignment`), with the part that sets it.
     pub text_alignment: Option<SetIn<TextAlignment>>,
@@ -596,47 +667,54 @@ impl ParaProps {
         }
     }
 
+    /// Whether this paragraph uses distributed alignment (`w:jc="distribute"`).
+    #[must_use]
+    pub(crate) fn is_distributed(&self) -> bool {
+        self.distribute == Some(true)
+    }
+
     /// Overlays `other` on `self`: every property set in `other` wins. It names each field of
     /// `other`, so that a new field does not compile until it is overlaid here.
     pub fn apply(&mut self, other: &Self) {
         let Self {
             style,
-            alignment,
-            kashidas,
-            text_alignment,
-            text_direction,
-            before,
-            after,
-            before_lines,
-            after_lines,
-            line,
-            indent_left,
-            indent_right,
-            indent_first,
-            contextual_spacing,
-            bidi,
-            snap_to_grid,
-            kinsoku,
-            word_wrap,
-            overflow_punct,
-            widow_control,
-            keep_next,
-            auto_space_latin,
-            auto_space_digits,
-            keep_lines,
-            suppress_line_numbers,
-            suppress_auto_hyphens,
-            page_break_before,
-            section_end,
-            continuous_end,
-            internal,
-            before_auto,
-            after_auto,
-            html_auto_spacing,
-            mirror_indents,
-            adjust_right_indent,
-            suppress_overlap,
-            tight_wrap,
+            alignment: _,
+            kashidas: _,
+            distribute: _,
+            text_alignment: _,
+            text_direction: _,
+            before: _,
+            after: _,
+            before_lines: _,
+            after_lines: _,
+            line: _,
+            indent_left: _,
+            indent_right: _,
+            indent_first: _,
+            contextual_spacing: _,
+            bidi: _,
+            snap_to_grid: _,
+            kinsoku: _,
+            word_wrap: _,
+            overflow_punct: _,
+            widow_control: _,
+            keep_next: _,
+            auto_space_latin: _,
+            auto_space_digits: _,
+            keep_lines: _,
+            suppress_line_numbers: _,
+            suppress_auto_hyphens: _,
+            page_break_before: _,
+            section_end: _,
+            continuous_end: _,
+            internal: _,
+            before_auto: _,
+            after_auto: _,
+            html_auto_spacing: _,
+            mirror_indents: _,
+            adjust_right_indent: _,
+            suppress_overlap: _,
+            tight_wrap: _,
             div,
             outline_level,
             tabs,
@@ -654,41 +732,10 @@ impl ParaProps {
             original: _,
         } = other;
         overlay(&mut self.style, style.as_ref());
-        overlay(&mut self.alignment, alignment.as_ref());
-        overlay(&mut self.kashidas, kashidas.as_ref());
-        overlay(&mut self.text_alignment, text_alignment.as_ref());
-        overlay(&mut self.text_direction, text_direction.as_ref());
+        self.apply_alignment(other);
         self.apply_spacing(other);
-        let _ = (before, after, before_lines, after_lines, line);
         self.apply_indents(other);
-        let _ = (indent_left, indent_right, indent_first);
         self.apply_flag_fields(other);
-        let _ = (
-            contextual_spacing,
-            snap_to_grid,
-            kinsoku,
-            word_wrap,
-            overflow_punct,
-            bidi,
-            widow_control,
-            keep_next,
-            auto_space_latin,
-            auto_space_digits,
-            keep_lines,
-            suppress_line_numbers,
-            suppress_auto_hyphens,
-            page_break_before,
-            section_end,
-            continuous_end,
-            internal,
-            before_auto,
-            after_auto,
-            html_auto_spacing,
-            mirror_indents,
-            adjust_right_indent,
-            suppress_overlap,
-            tight_wrap,
-        );
         overlay(&mut self.div, div.as_ref());
         overlay(&mut self.outline_level, outline_level.as_ref());
         overlay(&mut self.borders, borders.as_ref());
@@ -701,6 +748,15 @@ impl ParaProps {
         self.mark.apply(mark);
         overlay(&mut self.mark_style, mark_style.as_ref());
         overlay(&mut self.mark_change, mark_change.as_ref());
+    }
+
+    /// Overlays alignment, kashida, distribute, text-alignment, and text-direction fields.
+    fn apply_alignment(&mut self, other: &Self) {
+        overlay(&mut self.alignment, other.alignment.as_ref());
+        overlay(&mut self.kashidas, other.kashidas.as_ref());
+        overlay(&mut self.distribute, other.distribute.as_ref());
+        overlay(&mut self.text_alignment, other.text_alignment.as_ref());
+        overlay(&mut self.text_direction, other.text_direction.as_ref());
     }
 
     /// Overlays paragraph and line spacing fields from `other`.
@@ -774,21 +830,49 @@ impl ParaProps {
         overlay(&mut self.tight_wrap, other.tight_wrap.as_ref());
     }
 
-    /// Overlays the tab settings `tabs` on the tab settings: each setting replaces the one at
-    /// its position, and a clear only removes it.
+    /// Overlays the tab settings `tabs` on the tab settings: each stop replaces any stop at its
+    /// position without disturbing a bar tab there, each bar tab keeps any inherited stop at its
+    /// position, and a clear removes every mark at its position.
     fn apply_tabs(&mut self, tabs: &[TabMark]) {
         for mark in tabs {
-            self.tabs.retain(|t| t.position() != mark.position());
-            if let TabMark::Stop(_) = mark {
-                self.tabs.push(*mark);
+            match mark {
+                TabMark::Stop(_) => {
+                    self.tabs.retain(|t| {
+                        t.position() != mark.position() || matches!(t, TabMark::Bar(_))
+                    });
+                    self.tabs.push(*mark);
+                }
+                TabMark::Bar(_) => {
+                    self.tabs.retain(|t| {
+                        t.position() != mark.position() || !matches!(t, TabMark::Bar(_))
+                    });
+                    self.tabs.push(*mark);
+                }
+                TabMark::Clear(_) => {
+                    self.tabs.retain(|t| t.position() != mark.position());
+                }
             }
         }
         self.tabs.sort_by_key(TabMark::position);
     }
 
-    /// The custom tab stops, by position: the settings without their tab clears.
+    /// The custom tab stops, by position: the settings without their bar tabs or tab clears.
     pub fn tab_stops(&self) -> impl Iterator<Item = TabStop> + '_ {
         self.tabs.iter().filter_map(TabMark::stop)
+    }
+
+    /// Whether the paragraph's resolved tab settings consist of a single non-clear tab mark and
+    /// that mark is a decimal stop (`TabKind::Decimal`), counting bar tabs as tab marks.
+    #[must_use]
+    pub(crate) fn has_sole_decimal_tab(&self) -> bool {
+        let mut marks = self
+            .tabs
+            .iter()
+            .filter(|mark| !matches!(mark, TabMark::Clear(_)));
+        matches!(
+            (marks.next(), marks.next()),
+            (Some(TabMark::Stop(stop)), None) if stop.kind == TabKind::Decimal
+        )
     }
 
     /// The space above the paragraph after automatic spacing.
@@ -867,11 +951,12 @@ impl ParaProps {
         }
     }
 
-    /// The alignment of `w:jc` and the kashidas that come with it.
+    /// The alignment of `w:jc`, the kashidas that come with it, and whether it is `distribute`.
     fn read_alignment(&mut self, reader: &mut PartReader, child: NodeId) {
         let jc = reader.enumeration(child, "val", JC).flatten();
-        self.alignment = jc.map(|(alignment, _)| alignment);
-        self.kashidas = jc.map(|(_, kashidas)| kashidas);
+        self.alignment = jc.map(|(alignment, _, _)| alignment);
+        self.kashidas = jc.map(|(_, kashidas, _)| kashidas);
+        self.distribute = jc.map(|(_, _, distribute)| distribute);
     }
 
     fn read_child(&mut self, reader: &mut PartReader, child: NodeId) {
@@ -1115,8 +1200,8 @@ fn read_list_level(reader: &mut PartReader, node: NodeId) -> Option<ListLevel> {
     reader.list_levels().read(reader, node)
 }
 
-/// Reads `w:tabs`, sorted by position. A bar makes no mark: it neither sets a stop nor clears
-/// one.
+/// Reads `w:tabs`, sorted by position. Bar tabs are kept as [`TabMark::Bar`] so callers can see
+/// whether a paragraph holds non-stop tab marks without treating them as tab stops.
 fn read_tabs(reader: &mut PartReader, node: NodeId) -> Vec<TabMark> {
     let doc = reader.doc;
     let mut tabs: Vec<TabMark> = doc
@@ -1135,7 +1220,7 @@ fn read_tabs(reader: &mut PartReader, node: NodeId) -> Vec<TabMark> {
                     leader,
                 })),
                 TabSetting::Clear => Some(TabMark::Clear(position)),
-                TabSetting::Bar => None,
+                TabSetting::Bar => Some(TabMark::Bar(position)),
             }
         })
         .collect();

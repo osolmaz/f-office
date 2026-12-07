@@ -1911,7 +1911,14 @@ fn listed_math(content: &str) -> (Option<crate::props::Alignment>, Vec<bool>) {
 /// The text of the runs of the first paragraph of the body `xml`, whose paragraphs may hold
 /// equations.
 fn math_text(paragraph: &str) -> String {
-    let xml = format!(r#"<w:p xmlns:m="{}">{paragraph}</w:p>"#, crate::ns::M);
+    math_text_with("", paragraph)
+}
+
+fn math_text_with(attrs: &str, paragraph: &str) -> String {
+    let xml = format!(
+        r#"<w:p xmlns:m="{}"{attrs}>{paragraph}</w:p>"#,
+        crate::ns::M
+    );
     let Some(Block::Paragraph(paragraph)) = body(&xml).blocks.into_iter().next() else {
         panic!("not a paragraph");
     };
@@ -1943,6 +1950,138 @@ fn goes_on_from_an_equation_right_before_another() {
 }
 
 #[test]
+fn keeps_trailing_operator_space_only_before_an_adjacent_equation() {
+    let first = "<m:oMath><m:r><m:t>a=</m:t></m:r></m:oMath>";
+    let second = "<m:oMath><m:r><m:t>b</m:t></m:r></m:oMath>";
+    let space = "<w:r><w:t xml:space=\"preserve\"> </w:t></w:r>";
+    let word = "<w:r><w:t>Z</w:t></w:r>";
+    assert_eq!(
+        math_text(&format!("{space}{first}{second}")),
+        " \u{1D44E}\u{a0}\u{200A}=\u{200A}\u{E0A0}\u{1D44F}"
+    );
+    assert_eq!(
+        math_text(&format!("{space}{first}{space}{second}")),
+        " \u{1D44E}\u{a0}\u{200A}= \u{1D44F}"
+    );
+    assert_eq!(
+        math_text(&format!("{first}{word}")),
+        "\u{1D44E}\u{a0}\u{200A}=Z"
+    );
+    let plus = "<m:oMath><m:r><m:t>a+</m:t></m:r></m:oMath>";
+    let eq_b = "<m:oMath><m:r><m:t>=b</m:t></m:r></m:oMath>";
+    let close_b = "<m:oMath><m:r><m:t>)b</m:t></m:r></m:oMath>";
+    assert_eq!(
+        math_text(&format!("{space}{plus}{eq_b}")),
+        " \u{1D44E}+=\u{200A}\u{E0A0}\u{1D44F}"
+    );
+    assert_eq!(
+        math_text(&format!("{space}{plus}{close_b}")),
+        " \u{1D44E}+)\u{1D44F}"
+    );
+}
+
+#[test]
+fn continues_adjacent_equations_across_invisible_elements() {
+    let om = |t: &str| format!("<m:oMath><m:r><m:t>{t}</m:t></m:r></m:oMath>");
+    let space = r#"<w:r><w:t xml:space="preserve"> </w:t></w:r>"#;
+    let joined = " \u{1D44E}\u{a0}+\u{E0A0}\u{1D44F}";
+    for between in [
+        r#"<w:bookmarkStart w:id="1" w:name="bm"/><w:bookmarkEnd w:id="1"/>"#,
+        "<w:r><w:rPr/></w:r>",
+        "<w:r><w:lastRenderedPageBreak/></w:r>",
+        "<w:r><w:t> </w:t></w:r>",
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF bm </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+    ] {
+        assert_eq!(
+            math_text(&format!("{space}{}{between}{}", om("a+"), om("b"))),
+            joined
+        );
+        assert_eq!(
+            math_text(&format!("{space}{}{between}{}", om("a"), om("+b"))),
+            joined
+        );
+    }
+    let vanished = "<w:r><w:rPr><w:vanish/></w:rPr><w:t>x</w:t></w:r>";
+    assert_eq!(
+        math_text(&format!("{space}{}{vanished}{}", om("a+"), om("b"))),
+        " \u{1D44E}\u{a0}+\u{E0A0}x\u{1D44F}"
+    );
+    let bookmark = r#"<w:bookmarkStart w:id="2" w:name="bm2"/><w:bookmarkEnd w:id="2"/>"#;
+    assert_eq!(
+        math_text(&format!("{space}{}{bookmark}{}", om("a+"), om("=b"))),
+        " \u{1D44E}+=\u{200A}\u{E0A0}\u{1D44F}"
+    );
+}
+
+#[test]
+fn continues_adjacent_equations_across_wrappers_not_content_controls() {
+    let om = |t: &str| format!("<m:oMath><m:r><m:t>{t}</m:t></m:r></m:oMath>");
+    let space = r#"<w:r><w:t xml:space="preserve"> </w:t></w:r>"#;
+    let joined = " \u{1D44E}\u{a0}+\u{E0A0}\u{1D44F}";
+    let separated = " \u{1D44E}\u{a0}+\u{1D44F}";
+    for (paragraph, expected) in [
+        (
+            format!(
+                r#"{space}{}<w:ins w:id="3" w:author="A">{}</w:ins>"#,
+                om("a+"),
+                om("b")
+            ),
+            joined,
+        ),
+        (
+            format!(
+                r#"{space}<w:ins w:id="4" w:author="A">{}</w:ins>{}"#,
+                om("a+"),
+                om("b")
+            ),
+            joined,
+        ),
+        (
+            format!(
+                r#"{space}{}<w:ins w:id="5" w:author="A">{}</w:ins>"#,
+                om("a"),
+                om("+b")
+            ),
+            joined,
+        ),
+        (
+            format!(
+                r#"{space}{}<w:hyperlink w:anchor="bm">{}</w:hyperlink>"#,
+                om("a+"),
+                om("b")
+            ),
+            joined,
+        ),
+        (
+            format!(
+                "{space}{}<w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt>",
+                om("a+"),
+                om("b")
+            ),
+            separated,
+        ),
+        (
+            format!(
+                "{space}<w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt>{}",
+                om("a+"),
+                om("b")
+            ),
+            separated,
+        ),
+    ] {
+        assert_eq!(math_text(&paragraph), expected);
+    }
+    // Inherited `xml:space="preserve"` on `<w:p>` preserves `<w:t> </w:t>` as a drawn space.
+    assert_eq!(
+        math_text_with(
+            r#" xml:space="preserve""#,
+            &format!("{space}{}<w:r><w:t> </w:t></w:r>{}", om("a+"), om("b"))
+        ),
+        " \u{1D44E}\u{a0}+ \u{1D44F}"
+    );
+}
+
+#[test]
 fn sets_equations_inline_after_a_list_label_of_the_paragraph_or_its_style() {
     let math = "<m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath>";
     let para = format!("<m:oMathPara>{math}</m:oMathPara>");
@@ -1958,16 +2097,27 @@ fn sets_equations_inline_after_a_list_label_of_the_paragraph_or_its_style() {
         format!("{own}{para}"),
         format!("{removed}{math}"),
         format!("{removed}{para}"),
+        format!("{para}<w:sdt><w:sdtPr/><w:sdtContent/></w:sdt>"),
+        format!("{para}<w:r><w:t>x</w:t></w:r>"),
+        format!("{para}<w:r><w:rPr/></w:r>"),
+        format!("<w:r><w:t>A</w:t></w:r><w:r><w:br/></w:r>{para}"),
+        format!("{para}<w:r><w:br/></w:r><w:r><w:t>B</w:t></w:r>"),
     ];
     let read: Vec<_> = cases.iter().map(|content| listed_math(content)).collect();
+    let display_uncentered = (None, vec![true, true]);
     assert_eq!(
         read,
         [
             inline.clone(),
             inline.clone(),
-            inline,
+            inline.clone(),
             centered.clone(),
-            centered
+            centered.clone(),
+            inline.clone(),
+            inline,
+            centered,
+            display_uncentered.clone(),
+            display_uncentered,
         ]
     );
 }

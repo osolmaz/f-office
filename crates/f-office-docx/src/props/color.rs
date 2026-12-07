@@ -3,7 +3,7 @@
 use f_office_drawingml::color::{LightnessStep, SchemeSlot};
 use f_office_paint::Rgb;
 use f_office_units::scale::PERCENT;
-use f_office_xml::enumeration::{Drawn, Values, another, own};
+use f_office_xml::enumeration::{Values, another, own};
 use f_office_xml::{Document, NodeId};
 
 use crate::ns::W;
@@ -11,7 +11,7 @@ use crate::params::{HIGHLIGHT_COLORS, SHADING_PERCENTS};
 use crate::reader::PartReader;
 
 /// A text color.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Color {
     /// Automatic, which is black on a white page.
     Auto,
@@ -140,18 +140,6 @@ pub(crate) fn read_shading(reader: &mut PartReader, node: NodeId) -> Option<Colo
     shading_fill(reader.doc, node, pattern)
 }
 
-/// Whether a shading element (`w:shd`) gives a fill or a pattern: a fill that [`read_shading`]
-/// reads, or a pattern of stripes or crosses, which it reads as the fill alone. It reads the
-/// element without a warning of its values, for a shading that F-Office does not draw and that
-/// warns of itself in their place.
-pub(crate) fn shows_shading(doc: &Document, node: NodeId) -> bool {
-    let found = doc
-        .attribute(node, Some(W), "val")
-        .and_then(|name| SHADING.find(name));
-    found.is_some_and(|(_, _, drawn)| drawn == Drawn::AsAnother)
-        || shading_fill(doc, node, found.map(|(pattern, ..)| *pattern)).is_some()
-}
-
 /// The fill of a shading element with the pattern `pattern` (`None` for a missing pattern or a
 /// value outside the type, read as `clear`), as [`read_shading`] says.
 fn shading_fill(doc: &Document, node: NodeId, pattern: Option<Pattern>) -> Option<Color> {
@@ -274,8 +262,19 @@ pub(super) const THEME_COLOR: &Values<Option<SchemeSlot>> = &Values::new(&[
 /// color that Word saved for it, which the lightness form misses by one step on some colors,
 /// and it is drawn as it is.
 pub(super) fn read_text_color(reader: &mut PartReader, node: NodeId) -> Option<Color> {
+    read_themed_color(reader, node, "val")
+}
+
+/// The color of a run border (`w:bdr`) or underline (`w:u`) element (`w:color`, `w:themeColor`,
+/// `w:themeTint`, `w:themeShade`), resolved against the document theme in the same way as
+/// [`read_text_color`].
+pub(super) fn read_underline_color(reader: &mut PartReader, node: NodeId) -> Option<Color> {
+    read_themed_color(reader, node, "color")
+}
+
+fn read_themed_color(reader: &mut PartReader, node: NodeId, attr: &str) -> Option<Color> {
     let doc = reader.doc;
-    let value = doc.attribute(node, Some(W), "val").map(parse_color);
+    let value = doc.attribute(node, Some(W), attr).map(parse_color);
     let Some(rgb) = reader
         .enumeration(node, "themeColor", THEME_COLOR)
         .flatten()

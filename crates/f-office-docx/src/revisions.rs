@@ -2,12 +2,484 @@
 //! markup shows (`Markup::PrintsNoMarkup` in `src/quirks.rs`).
 
 use std::collections::HashMap;
+use std::ops::Range;
 
+use f_office_units::Length;
 use f_office_xml::{Document, NodeId};
 
 use crate::ns::{MC, W};
-use crate::params::TEXT_BUFFER_MARK_LENGTH;
+use crate::params::{MAX_COLLECTED_REVISIONS, TEXT_BUFFER_MARK_LENGTH};
 use crate::reader::settings::ReaderSettings;
+use crate::text_blocks::{Address, AddressStep, TextBlock};
+use crate::text_map::TextMap;
+
+/// How tracked changes and comments are displayed during layout (**Markup mode**).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MarkupMode {
+    /// Accepted final text without revision ink, change bars, or comment balloons.
+    #[default]
+    NoMarkup,
+    /// Accepted final text with vertical margin change bars on lines that held tracked changes.
+    SimpleMarkup,
+    /// Inline tracked insertions and deletions with author colors, margin change bars, comment
+    /// anchor highlights, and right-margin markup balloons.
+    AllMarkup,
+    /// Original document text before tracked changes (insertions removed, deletions restored).
+    Original,
+}
+
+/// The kind of a tracked change recorded in a DOCX part (ECMA-376 Part 1, 17.13.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RevisionKind {
+    /// Inserted inline content (`w:ins`).
+    Insert,
+    /// Deleted inline content (`w:del`).
+    Delete,
+    /// Source of moved content (`w:moveFrom`).
+    MoveFrom,
+    /// Destination of moved content (`w:moveTo`).
+    MoveTo,
+    /// Deleted paragraph break (`w:pPr/w:rPr/w:del`).
+    ParagraphDelete,
+    /// Inserted paragraph break (`w:pPr/w:rPr/w:ins`).
+    ParagraphInsert,
+    /// Inserted table row (`w:trPr/w:ins`).
+    RowInsert,
+    /// Deleted table row (`w:trPr/w:del`).
+    RowDelete,
+    /// Recorded formatting or structural property change (`w:*PrChange`, `w:numberingChange`).
+    FormatChange,
+}
+
+impl RevisionKind {
+    /// Canonical kebab-case name of this revision kind (for JSON, CLI, and MCP output).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Delete => "delete",
+            Self::MoveFrom => "move-from",
+            Self::MoveTo => "move-to",
+            Self::ParagraphDelete => "paragraph-delete",
+            Self::ParagraphInsert => "paragraph-insert",
+            Self::RowInsert => "row-insert",
+            Self::RowDelete => "row-delete",
+            Self::FormatChange => "format-change",
+        }
+    }
+}
+
+/// An upright bounding box on one laid-out page, in document lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct PageBox {
+    /// Zero-based index of the page.
+    pub page: usize,
+    /// Left edge of the box on the page.
+    pub x: Length,
+    /// Top edge of the box on the page.
+    pub y: Length,
+    /// Width of the box.
+    pub width: Length,
+    /// Height of the box.
+    pub height: Length,
+}
+
+impl PageBox {
+    /// Creates a page box at `(x, y)` of size `(width, height)` on `page`.
+    #[must_use]
+    pub const fn new(page: usize, x: Length, y: Length, width: Length, height: Length) -> Self {
+        Self {
+            page,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// A tracked revision collected from a DOCX document, resolved to its block address and laid-out
+/// page boxes where visible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Revision {
+    /// Revision identifier (`w:id`).
+    pub id: String,
+    /// What kind of tracked change this revision represents.
+    pub kind: RevisionKind,
+    /// Author recorded on `w:author`.
+    pub author: String,
+    /// Timestamp recorded on `w:date`, if present.
+    pub date: Option<String>,
+    /// Block address in the body, if the revision belongs to a body paragraph or table row.
+    pub address: Option<Address>,
+    /// Plain text inserted, deleted, or affected.
+    pub text: String,
+    /// Bounding boxes on laid-out pages (empty when hidden under the active markup mode).
+    pub boxes: Vec<PageBox>,
+}
+
+/// A revision collected from the XML tree before tracked changes are projected for layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawRevision {
+    pub(crate) id: String,
+    pub(crate) kind: RevisionKind,
+    pub(crate) author: String,
+    pub(crate) date: Option<String>,
+    pub(crate) text: String,
+    /// Source byte span of the enclosing paragraph (`w:p`), when the revision lies inside one.
+    pub(crate) paragraph_span: Option<Range<usize>>,
+    /// Source byte span of the enclosing table row (`w:tr`), for row-level revisions.
+    pub(crate) row_span: Option<Range<usize>>,
+}
+
+/// Property-change elements that represent formatting or structural revision history.
+const FORMAT_CHANGES: [&str; 9] = [
+    "pPrChange",
+    "rPrChange",
+    "sectPrChange",
+    "tblPrChange",
+    "tblPrExChange",
+    "tblGridChange",
+    "trPrChange",
+    "tcPrChange",
+    "numberingChange",
+];
+
+/// Walks `doc` below `root` before revision projection and collects every tracked change in
+/// document order, capped at `MAX_COLLECTED_REVISIONS`.
+pub(crate) fn collect(doc: &Document, root: NodeId) -> Vec<RawRevision> {
+    let mut out = Vec::new();
+    collect_below(doc, root, None, None, &mut out);
+    out
+}
+
+fn collect_below(
+    doc: &Document,
+    node: NodeId,
+    enclosing_p: Option<&Range<usize>>,
+    enclosing_tr: Option<&Range<usize>>,
+    out: &mut Vec<RawRevision>,
+) {
+    for child in doc.child_elements(node) {
+        if out.len() >= MAX_COLLECTED_REVISIONS {
+            return;
+        }
+        let own_p = doc
+            .is(child, W, "p")
+            .then(|| doc.span(child).ok())
+            .flatten();
+        let own_tr = doc
+            .is(child, W, "tr")
+            .then(|| doc.span(child).ok())
+            .flatten();
+        let next_p = own_p.as_ref().or(enclosing_p);
+        let next_tr = own_tr.as_ref().or(enclosing_tr);
+        if let Some(kind) = classify_revision(doc, node, child) {
+            out.push(make_raw_revision(doc, child, kind, next_p, next_tr));
+        }
+        collect_below(doc, child, next_p, next_tr, out);
+    }
+}
+
+/// Returns the [`RevisionKind`] of `child` under `parent` if it is a WordprocessingML revision.
+fn classify_revision(doc: &Document, parent: NodeId, child: NodeId) -> Option<RevisionKind> {
+    let elem = doc.element(child)?;
+    let ns = elem.name.namespace?;
+    if doc.namespace_uri(ns) != W {
+        return None;
+    }
+    let in_row_props = doc.is(parent, W, "trPr");
+    let in_run_props = doc.is(parent, W, "rPr");
+    match (elem.name.local, in_row_props, in_run_props) {
+        ("ins", true, _) => Some(RevisionKind::RowInsert),
+        ("del", true, _) => Some(RevisionKind::RowDelete),
+        ("ins", false, true) => Some(RevisionKind::ParagraphInsert),
+        ("del", false, true) => Some(RevisionKind::ParagraphDelete),
+        ("ins", false, false) => Some(RevisionKind::Insert),
+        ("del", false, false) => Some(RevisionKind::Delete),
+        ("moveFrom", _, _) => Some(RevisionKind::MoveFrom),
+        ("moveTo", _, _) => Some(RevisionKind::MoveTo),
+        (local, _, _) if FORMAT_CHANGES.contains(&local) => Some(RevisionKind::FormatChange),
+        _ => None,
+    }
+}
+
+fn make_raw_revision(
+    doc: &Document,
+    child: NodeId,
+    kind: RevisionKind,
+    enclosing_p: Option<&Range<usize>>,
+    enclosing_tr: Option<&Range<usize>>,
+) -> RawRevision {
+    let id = doc.attribute(child, Some(W), "id").unwrap_or("").to_owned();
+    let author = doc
+        .attribute(child, Some(W), "author")
+        .unwrap_or("")
+        .to_owned();
+    let date = doc.attribute(child, Some(W), "date").map(str::to_owned);
+    let text = match kind {
+        RevisionKind::Insert
+        | RevisionKind::Delete
+        | RevisionKind::MoveFrom
+        | RevisionKind::MoveTo => collect_plain_text(doc, child),
+        RevisionKind::RowInsert
+        | RevisionKind::RowDelete
+        | RevisionKind::ParagraphDelete
+        | RevisionKind::ParagraphInsert
+        | RevisionKind::FormatChange => String::new(),
+    };
+    RawRevision {
+        id,
+        kind,
+        author,
+        date,
+        text,
+        paragraph_span: enclosing_p.cloned(),
+        row_span: matches!(kind, RevisionKind::RowInsert | RevisionKind::RowDelete)
+            .then(|| enclosing_tr.cloned())
+            .flatten(),
+    }
+}
+
+/// Extracts plain text inside a revision element (`w:t`, `w:delText`, `w:tab`, `w:br`, `w:cr`).
+fn collect_plain_text(doc: &Document, root: NodeId) -> String {
+    let mut text = String::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if doc.is(node, W, "t") || doc.is(node, W, "delText") {
+            text.push_str(&doc.text_content(node));
+            continue;
+        }
+        if doc.is(node, W, "tab") || doc.is(node, W, "ptab") {
+            text.push('\t');
+            continue;
+        }
+        if doc.is(node, W, "br") || doc.is(node, W, "cr") {
+            text.push('\n');
+            continue;
+        }
+        if doc.is(node, W, "rPr") || doc.is(node, W, "pPr") {
+            continue;
+        }
+        let children: Vec<NodeId> = doc.child_elements(node).collect();
+        stack.extend(children.into_iter().rev());
+    }
+    text
+}
+
+/// Resolves collected [`RawRevision`] records against laid-out `text_blocks` and `text_map` to
+/// populate block addresses and page bounding boxes according to `markup_mode`.
+pub(crate) fn resolve(
+    raw: Vec<RawRevision>,
+    text_blocks: &[TextBlock],
+    text_map: &TextMap,
+    markup_mode: MarkupMode,
+) -> Vec<Revision> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut by_para_span: HashMap<(usize, usize), Address> = HashMap::new();
+    let mut by_row_span: HashMap<(usize, usize), Address> = HashMap::new();
+    for block in text_blocks {
+        if let Some(span) = &block.source {
+            by_para_span.insert((span.start, span.end), block.address.clone());
+        }
+        for (row_idx, row_span) in block.row_sources.iter().enumerate() {
+            if let Some(span) = row_span
+                && let Some(num) = std::num::NonZeroUsize::new(row_idx + 1)
+            {
+                by_row_span.insert(
+                    (span.start, span.end),
+                    block.address.then(AddressStep::Row(num)),
+                );
+            }
+        }
+    }
+    raw.into_iter()
+        .map(|rev| {
+            let address = rev
+                .row_span
+                .as_ref()
+                .and_then(|s| by_row_span.get(&(s.start, s.end)).cloned())
+                .or_else(|| {
+                    rev.paragraph_span
+                        .as_ref()
+                        .and_then(|s| by_para_span.get(&(s.start, s.end)).cloned())
+                });
+            let visible = revision_visible(rev.kind, markup_mode);
+            let boxes = if visible {
+                address.as_ref().map_or_else(Vec::new, |addr| {
+                    let needle = (!rev.text.is_empty()).then_some(rev.text.as_str());
+                    text_map.address_boxes(addr, needle)
+                })
+            } else {
+                Vec::new()
+            };
+            Revision {
+                id: rev.id,
+                kind: rev.kind,
+                author: rev.author,
+                date: rev.date,
+                address,
+                text: rev.text,
+                boxes,
+            }
+        })
+        .collect()
+}
+
+fn revision_visible(kind: RevisionKind, mode: MarkupMode) -> bool {
+    match mode {
+        MarkupMode::AllMarkup => true,
+        MarkupMode::NoMarkup | MarkupMode::SimpleMarkup => !matches!(
+            kind,
+            RevisionKind::Delete | RevisionKind::MoveFrom | RevisionKind::RowDelete
+        ),
+        MarkupMode::Original => !matches!(
+            kind,
+            RevisionKind::Insert
+                | RevisionKind::MoveTo
+                | RevisionKind::RowInsert
+                | RevisionKind::ParagraphInsert
+        ),
+    }
+}
+
+/// Accepts tracked changes for [`MarkupMode::SimpleMarkup`], leaving a `NOTE:simple_changed`
+/// marker on every surviving paragraph whose subtree held any tracked change so margin change
+/// bars render beside edited lines without inline revision ink.
+pub(crate) fn accept_simple(doc: &mut Document, settings: ReaderSettings) {
+    doc.strip_namespace_attributes(crate::ns::NOTE);
+    let Ok(root) = doc.root() else {
+        return;
+    };
+    let mut changed_paras = Vec::new();
+    collect_changed_paragraphs(doc, root, None, &mut changed_paras);
+    accept(doc, settings);
+    for para in changed_paras {
+        doc.set_attribute(para, Some(crate::ns::NOTE), "simple_changed", "1");
+    }
+}
+
+fn collect_changed_paragraphs(
+    doc: &Document,
+    node: NodeId,
+    enclosing_p: Option<NodeId>,
+    out: &mut Vec<NodeId>,
+) {
+    let current_p = if doc.is(node, W, "p") {
+        Some(node)
+    } else {
+        enclosing_p
+    };
+    for child in doc.child_elements(node) {
+        if classify_revision(doc, node, child).is_some()
+            && let Some(p) = current_p
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+        collect_changed_paragraphs(doc, child, current_p, out);
+    }
+}
+
+/// Rejects every tracked change of a part for [`MarkupMode::Original`]: removes inserted and
+/// moved-in content (including inserted paragraphs and table rows), restores deleted and
+/// moved-away runs and paragraph breaks, and restores saved property-change snapshots.
+pub(crate) fn reject(doc: &mut Document) {
+    doc.strip_namespace_attributes(crate::ns::NOTE);
+    if let Ok(root) = doc.root() {
+        reject_below(doc, root);
+    }
+}
+
+/// Property-change element names paired with their parent property element name.
+const PROP_SNAPSHOTS: [(&str, &str); 8] = [
+    ("pPrChange", "pPr"),
+    ("rPrChange", "rPr"),
+    ("sectPrChange", "sectPr"),
+    ("tblPrChange", "tblPr"),
+    ("tblPrExChange", "tblPrEx"),
+    ("tblGridChange", "tblGrid"),
+    ("trPrChange", "trPr"),
+    ("tcPrChange", "tcPr"),
+];
+
+fn reject_below(doc: &mut Document, node: NodeId) {
+    if let Some(restored) = restore_prop_snapshot(doc, node) {
+        doc.set_children(node, restored);
+    }
+    let parent_is_props = doc.is(node, W, "rPr") || doc.is(node, W, "trPr");
+    let mut kept = Vec::new();
+    collect_rejected_children(doc, node, parent_is_props, &mut kept);
+    for &child in &kept {
+        reject_below(doc, child);
+    }
+    doc.set_children(node, kept);
+}
+
+fn restore_prop_snapshot(doc: &Document, node: NodeId) -> Option<Vec<NodeId>> {
+    let (change_local, prop_local) = PROP_SNAPSHOTS
+        .iter()
+        .find(|(_, prop)| doc.is(node, W, prop))?;
+    let change = doc.child(node, W, change_local)?;
+    let snapshot = doc.child(change, W, prop_local)?;
+    Some(doc.children(snapshot).to_vec())
+}
+
+fn collect_rejected_children(
+    doc: &Document,
+    node: NodeId,
+    parent_is_props: bool,
+    out: &mut Vec<NodeId>,
+) {
+    for &child in doc.children(node) {
+        match reject_role(doc, child, parent_is_props) {
+            Role::Removed => {}
+            Role::Unwrapped => collect_rejected_children(doc, child, false, out),
+            Role::Kept => out.push(child),
+        }
+    }
+}
+
+fn reject_role(doc: &Document, node: NodeId, parent_is_props: bool) -> Role {
+    let Some(element) = doc.element(node) else {
+        return Role::Kept;
+    };
+    let in_w = element
+        .name
+        .namespace
+        .is_some_and(|ns| doc.namespace_uri(ns) == W);
+    if !in_w {
+        return Role::Kept;
+    }
+    let local = element.name.local;
+    match local {
+        _ if is_insertion_element(local) => Role::Removed,
+        "tr" if marked(doc, node, "trPr", &["ins", "moveTo"]) => Role::Removed,
+        "p" if mark_inserted(doc, node) => Role::Removed,
+        _ if REMOVED.contains(&local) => {
+            if parent_is_props {
+                Role::Removed
+            } else {
+                Role::Unwrapped
+            }
+        }
+        _ if RECORDS.contains(&local) => Role::Removed,
+        _ => Role::Kept,
+    }
+}
+
+fn mark_inserted(doc: &Document, paragraph: NodeId) -> bool {
+    doc.is(paragraph, W, "p")
+        && doc
+            .child(paragraph, W, "pPr")
+            .is_some_and(|ppr| marked(doc, ppr, "rPr", &["ins", "moveTo"]))
+}
 
 /// Accepts every tracked change of a part (ECMA-376 Part 1, 17.13.5) as a target that prints
 /// without markup shows it. Deleted and moved-away content goes, inserted and moved-in content
@@ -18,6 +490,7 @@ use crate::reader::settings::ReaderSettings;
 /// the reader's `settings` make one revision keep one number on their runs, and the deleted
 /// runs leave their characters with a comment's reference counted as the settings say.
 pub(crate) fn accept(doc: &mut Document, settings: ReaderSettings) {
+    doc.strip_namespace_attributes(crate::ns::NOTE);
     if let Ok(root) = doc.root() {
         note_inserted_runs(doc, root, settings);
         note_deleted_characters(doc, root, settings);
@@ -214,6 +687,11 @@ fn is_block(doc: &Document, node: NodeId) -> bool {
     BLOCKS.iter().any(|name| doc.is(node, W, name))
 }
 
+/// Whether `local` is a WordprocessingML insertion wrapper (`w:ins` or `w:moveTo`).
+pub(crate) fn is_insertion_element(local: &str) -> bool {
+    matches!(local, "ins" | "moveTo")
+}
+
 fn role(doc: &Document, node: NodeId) -> Role {
     let Some(element) = doc.element(node) else {
         return Role::Kept;
@@ -230,7 +708,7 @@ fn role(doc: &Document, node: NodeId) -> Role {
         // A deleted run or paragraph mark, and the mark of a deleted row.
         _ if REMOVED.contains(&local) => Role::Removed,
         // An inserted run stays as a plain run; an empty mark of an insertion goes.
-        "ins" | "moveTo" => Role::Unwrapped,
+        _ if is_insertion_element(local) => Role::Unwrapped,
         "tr" if marked(doc, node, "trPr", &REMOVED) => Role::Removed,
         _ if RECORDS.contains(&local) => Role::Removed,
         _ => Role::Kept,

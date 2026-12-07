@@ -278,10 +278,13 @@ pub(in crate::layout) fn hyphenation<T>(
 /// or `None` where it hyphenates no word of that language.
 pub(in crate::layout) fn hyphenation_language(
     quirks: &Quirks,
+    proofing_languages: Option<&[f_office_hyphenate::Language]>,
     tag: &str,
 ) -> Option<f_office_hyphenate::Language> {
     // quirk: AutomaticHyphenation::EnglishFrenchSpanish (src/quirks.rs)
-    quirks.automatic_hyphenation.language(tag)
+    quirks
+        .automatic_hyphenation
+        .language_with_proofing(proofing_languages, tag)
 }
 
 /// How the writer reads the revision IDs of runs, when it compares those of a run with those
@@ -469,7 +472,12 @@ pub(in crate::layout) fn shrinks_marks_of_every_line(quirks: &Quirks, rules: Mod
 /// and to its stop in an older mode on every target. A paragraph that starts with page breaks
 /// and holds text after them starts its first line after them (`LeadingPageBreak::AfterBreak`):
 /// after the first of them from the mode of Word 2013, after all of them in an older mode.
-pub(in crate::layout) fn line_breaking(quirks: &Quirks, rules: ModeRules) -> LineBreaking {
+pub(in crate::layout) fn line_breaking(
+    quirks: &Quirks,
+    rules: ModeRules,
+    wrap_trail_spaces: crate::styles::CompatFlag,
+) -> LineBreaking {
+    let past_end_mode = rules.moves_tab_to_left_stop_past_end();
     LineBreaking {
         // quirk: AlignedTabOverrun::EndsAtAreaEnd (src/quirks.rs)
         ends_aligned_text: match quirks.aligned_tab_overrun {
@@ -482,7 +490,7 @@ pub(in crate::layout) fn line_breaking(quirks: &Quirks, rules: ModeRules) -> Lin
             NoteReferenceBreak::AsText => true,
         },
         // quirk: LeftStopPastEnd::ToLineEnd (src/quirks.rs)
-        left_stops_to_line_end: rules.moves_tab_to_left_stop_past_end()
+        left_stops_to_line_end: past_end_mode
             && match quirks.left_stop_past_end {
                 LeftStopPastEnd::ToStop => false,
                 LeftStopPastEnd::ToLineEnd => true,
@@ -497,6 +505,16 @@ pub(in crate::layout) fn line_breaking(quirks: &Quirks, rules: ModeRules) -> Lin
         },
         page_break_mark: crate::lines::PageBreakMark::Dropped,
         dash_break: crate::lines::DashBreak::All,
+        overflow_object_spaces: if past_end_mode {
+            crate::lines::OverflowObjectSpaces::Keep
+        } else {
+            crate::lines::OverflowObjectSpaces::Wrap
+        },
+        trail_spaces: if !past_end_mode && wrap_trail_spaces == crate::styles::CompatFlag::On {
+            crate::lines::TrailSpaces::Wrap
+        } else {
+            crate::lines::TrailSpaces::Hang
+        },
     }
 }
 
@@ -578,7 +596,12 @@ pub(in crate::layout) fn cell_breaks(
                 .get(offset..)
                 .unwrap_or_default()
                 .iter()
-                .find(|piece| !matches!(piece, Piece::Anchor(_) | Piece::Strut(_)))
+                .find(|piece| {
+                    !matches!(
+                        piece,
+                        Piece::Anchor(_) | Piece::DisplayLine(_) | Piece::Strut(_)
+                    )
+                })
                 .is_some_and(|piece| matches!(piece, Piece::PageBreak | Piece::ColumnBreak));
             if leading && let Some(action) = on_leading {
                 pieces.drain(..offset);
@@ -1533,6 +1556,22 @@ pub(in crate::layout) fn picture_line<T>(
     }
 }
 
+/// Resolves the `FrameSpan` used for EMF playback (including an EMF embedded inside a WMF via
+/// `META_ESCAPE_ENHANCED_METAFILE` / `WMFC`).
+fn emf_span(quirks: &Quirks, from_vml: bool) -> f_office_emf::FrameSpan {
+    match quirks.emf_frame_span {
+        EmfFrameSpan::Frame => f_office_emf::FrameSpan::Frame,
+        // quirk: EmfFrameSpan::InclusivePlainDrawingMl (src/quirks.rs)
+        EmfFrameSpan::InclusivePlainDrawingMl => {
+            if from_vml {
+                f_office_emf::FrameSpan::Frame
+            } else {
+                f_office_emf::FrameSpan::InclusivePlain
+            }
+        }
+    }
+}
+
 /// Plays an EMF picture into `frame` using the target's `EmfFrameSpan` rule: under
 /// `EmfFrameSpan::InclusivePlainDrawingMl`, DrawingML EMF pictures holding plain GDI records
 /// without text, palette creation or realization, or an `EMF+` dual comment map `rclFrame`
@@ -1544,18 +1583,18 @@ pub(in crate::layout) fn play_emf(
     bytes: &[u8],
     frame: f_office_emf::Frame,
 ) -> Option<f_office_emf::Warned<Vec<f_office_emf::Drawing>>> {
-    let span = match quirks.emf_frame_span {
-        EmfFrameSpan::Frame => f_office_emf::FrameSpan::Frame,
-        // quirk: EmfFrameSpan::InclusivePlainDrawingMl (src/quirks.rs)
-        EmfFrameSpan::InclusivePlainDrawingMl => {
-            if from_vml {
-                f_office_emf::FrameSpan::Frame
-            } else {
-                f_office_emf::FrameSpan::InclusivePlain
-            }
-        }
-    };
-    f_office_emf::play_with_span(bytes, frame, span)
+    f_office_emf::play_with_span(bytes, frame, emf_span(quirks, from_vml))
+}
+
+/// Plays a WMF picture into `frame`, passing the target's `EmfFrameSpan` rule for any embedded
+/// `WMFC` EMF stream carried in `META_ESCAPE_ENHANCED_METAFILE`.
+pub(in crate::layout) fn play_wmf(
+    quirks: &Quirks,
+    from_vml: bool,
+    bytes: &[u8],
+    frame: f_office_emf::Frame,
+) -> Option<f_office_emf::Warned<Vec<f_office_emf::Drawing>>> {
+    f_office_emf::play_wmf_with_span(bytes, frame, emf_span(quirks, from_vml))
 }
 
 /// The distance from the reference point of a line of metafile text aligned at its top down to
@@ -2039,12 +2078,19 @@ pub(in crate::layout) fn box_last_line_drop(
 }
 
 /// How far inside the left and right edges of a DrawingML text box its text keeps its side
-/// insets, from `half_outline`, the exact half of the outline's width: that half cut to whole
-/// twips under `BoxOutlineLeft::WholeTwipsHalf`.
+/// insets, from `half_outline`, the exact half of the outline's width: that half rounded to the
+/// nearest whole twip (exact half twips rounding down) under `BoxOutlineLeft::WholeTwipsHalf`.
 pub(in crate::layout) fn box_outline_left(quirks: &Quirks, half_outline: Length) -> Length {
     match quirks.box_outline_left {
         // quirk: BoxOutlineLeft::WholeTwipsHalf (src/quirks.rs)
-        BoxOutlineLeft::WholeTwipsHalf => half_outline.down_to_whole(Length::UNITS_PER_TWIP),
+        BoxOutlineLeft::WholeTwipsHalf => {
+            if half_outline <= Length::ZERO {
+                Length::ZERO
+            } else {
+                Length::from_units(half_outline.units() + Length::UNITS_PER_TWIP / 2 - 1)
+                    .down_to_whole(Length::UNITS_PER_TWIP)
+            }
+        }
         BoxOutlineLeft::ExactHalf => half_outline,
     }
 }
@@ -2255,21 +2301,25 @@ pub(in crate::layout) fn space_balance(
             settings.gap_spread == crate::styles::GapSpread::Spread && !width_share_mode;
         if pre_mode15_fe
             && (default_kind == crate::text::EastAsianDefault::ThemeSlot
-                || (default_kind == crate::text::EastAsianDefault::LiteralEastAsian
-                    && has_east_asian_text))
+                || (matches!(
+                    default_kind,
+                    crate::text::EastAsianDefault::LiteralEastAsian
+                        | crate::text::EastAsianDefault::LiteralNonEastAsianCharset
+                ) && has_east_asian_text))
         {
             return SpaceBalance::PreMode15Native;
         }
         return fallback;
     }
     match default_kind {
-        crate::text::EastAsianDefault::ThemeSlot => {
+        crate::text::EastAsianDefault::ThemeSlot
+        | crate::text::EastAsianDefault::LiteralEastAsian => {
             SpaceBalance::ConsecutiveAndLeading { width_share_mode }
         }
-        crate::text::EastAsianDefault::LiteralEastAsian if has_east_asian_text => {
+        crate::text::EastAsianDefault::LiteralNonEastAsianCharset if has_east_asian_text => {
             SpaceBalance::ConsecutiveAndLeading { width_share_mode }
         }
-        crate::text::EastAsianDefault::LiteralEastAsian => SpaceBalance::None,
+        crate::text::EastAsianDefault::LiteralNonEastAsianCharset => SpaceBalance::None,
         crate::text::EastAsianDefault::None if has_default_ea_font => SpaceBalance::None,
         crate::text::EastAsianDefault::None => fallback,
     }

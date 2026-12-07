@@ -17,7 +17,8 @@ use crate::params::{
 };
 use crate::picture::Picture;
 use crate::props::{
-    Color, FontRef, ListRef, MathScript, ParaProps, RunProps, Strike, TabKind, Underline,
+    Color, DisplayLineAlign, FontRef, ListRef, MathScript, ParaProps, RunProps, Strike, TabKind,
+    Underline,
 };
 use crate::reader::PartReader;
 use crate::source_span::SourceSpan;
@@ -40,7 +41,12 @@ fn collect_deleted_paragraphs(reader: &mut PartReader, node: NodeId, out: &mut V
         if doc.is(child, W, "p") {
             if has_autofit_deleted(doc, child) {
                 let mut runs = Vec::new();
-                collect_runs_with_autofit_deleted(reader, child, Equations::AsWritten, &mut runs);
+                collect_runs_with_autofit_deleted(
+                    reader,
+                    child,
+                    Equations::AsWritten { has_list: false },
+                    &mut runs,
+                );
                 if !runs.is_empty() {
                     let mut props = ParaProps::default();
                     for ppr in doc.child_elements(child).filter(|c| doc.is(*c, W, "pPr")) {
@@ -90,12 +96,22 @@ fn collect_runs_with_autofit_deleted(
                 .attribute(child, Some(crate::ns::NOTE), "autofit_del")
                 .is_some()
             {
-                collect_runs_with_autofit_deleted(reader, child, Equations::AsWritten, runs);
+                collect_runs_with_autofit_deleted(
+                    reader,
+                    child,
+                    Equations::AsWritten { has_list: false },
+                    runs,
+                );
                 continue;
             }
             let local = doc.element(child).map_or("", |e| e.name.local);
             if RunWrapper::of(local).is_some() {
-                collect_runs_with_autofit_deleted(reader, child, Equations::AsWritten, runs);
+                collect_runs_with_autofit_deleted(
+                    reader,
+                    child,
+                    Equations::AsWritten { has_list: false },
+                    runs,
+                );
                 continue;
             }
             match local {
@@ -109,15 +125,28 @@ fn collect_runs_with_autofit_deleted(
                         collect_runs_with_autofit_deleted(
                             reader,
                             branch,
-                            Equations::AsWritten,
+                            Equations::AsWritten { has_list: false },
                             runs,
                         );
                     }
                 }
                 "fldSimple" => {
-                    collect_runs_with_autofit_deleted(reader, child, Equations::AsWritten, runs);
+                    collect_runs_with_autofit_deleted(
+                        reader,
+                        child,
+                        Equations::AsWritten { has_list: false },
+                        runs,
+                    );
                 }
-                _ if read_math_child(reader, child, local, equations, false, runs) => {}
+                _ if read_math_child(
+                    reader,
+                    node,
+                    child,
+                    local,
+                    equations,
+                    (false, None),
+                    runs,
+                ) => {}
                 _ => {}
             }
         }
@@ -126,18 +155,178 @@ fn collect_runs_with_autofit_deleted(
 
 fn read_math_child(
     reader: &mut PartReader,
+    parent: NodeId,
     child: NodeId,
     local: &str,
     equations: Equations,
-    after_equation: bool,
+    (after_equation, next_equation): (bool, Option<NodeId>),
     runs: &mut Vec<Run>,
 ) -> bool {
-    if !matches!(local, "oMath" | "oMathPara") || !reader.doc.is(child, crate::ns::M, local) {
+    let Some(eq) = deferred_equation(reader, parent, child, local, equations) else {
+        return false;
+    };
+    crate::math::read(
+        reader,
+        eq.node,
+        (eq.script, after_equation, next_equation),
+        runs,
+    );
+    true
+}
+
+/// An `m:oMath` or `m:oMathPara` element deferred until the paragraph's flat sequence of parsed
+/// runs and equations is collected, so equation adjacency is decided from one visibility predicate
+/// ([`run_draws_content`]) in both directions.
+struct DeferredEquation {
+    node: NodeId,
+    script: MathScript,
+    /// Whether this equation is a single `m:oMath` (participates in adjacent-equation continuation)
+    /// rather than an `m:oMathPara` or a `w:br`-isolated display equation.
+    inline_equation: bool,
+    /// Per-line display alignment when this equation stands alone on a `w:br`-delimited line
+    /// inside a mixed paragraph.
+    display_align: Option<DisplayLineAlign>,
+    /// Enclosing tracked-change wrappers `(author, removed)` in application order (innermost first).
+    changes: Vec<(String, bool)>,
+    /// Nesting depth of enclosing `w:sdt` content controls (for `buffer_only.open` / `held`).
+    control_depth: usize,
+}
+
+/// One item in the flat paragraph stream collected before resolving equations.
+enum ParagraphSlot {
+    Run(usize),
+    Equation(Box<DeferredEquation>),
+}
+
+/// Flat paragraph stream storing parsed runs contiguously alongside deferred equations so
+/// equation adjacency is computed once from [`run_draws_content`] without per-run heap boxing.
+#[derive(Default)]
+struct ParagraphSlots {
+    runs: Vec<Option<Run>>,
+    items: Vec<ParagraphSlot>,
+}
+
+impl ParagraphSlots {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn push_run(&mut self, run: Run) {
+        let index = self.runs.len();
+        self.runs.push(Some(run));
+        self.items.push(ParagraphSlot::Run(index));
+    }
+
+    fn insert_run(&mut self, pos: usize, run: Run) {
+        let index = self.runs.len();
+        self.runs.push(Some(run));
+        self.items.insert(pos, ParagraphSlot::Run(index));
+    }
+
+    fn extend_runs(&mut self, runs: impl IntoIterator<Item = Run>) {
+        for run in runs {
+            self.push_run(run);
+        }
+    }
+
+    fn push_equation(&mut self, eq: DeferredEquation) {
+        self.items.push(ParagraphSlot::Equation(Box::new(eq)));
+    }
+
+    fn draws_run(&self, index: usize) -> bool {
+        self.runs
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(run_draws_content)
+    }
+}
+
+/// Builds a [`DeferredEquation`] when `child` is `m:oMath` or `m:oMathPara`.
+fn deferred_equation(
+    reader: &mut PartReader,
+    parent: NodeId,
+    child: NodeId,
+    local: &str,
+    equations: Equations,
+) -> Option<DeferredEquation> {
+    let doc = reader.doc;
+    if !matches!(local, "oMath" | "oMathPara") || !doc.is(child, crate::ns::M, local) {
+        return None;
+    }
+    let alone = doc.is(parent, W, "p")
+        && matches!(equations, Equations::AsWritten { .. })
+        && crate::math::alone_on_break_segment(doc, parent, child, equations.has_list());
+    let display_align = alone.then(|| {
+        DisplayLineAlign::from_justification(crate::math::math_para_justification(reader, child))
+    });
+    Some(DeferredEquation {
+        node: child,
+        script: equations.script(alone),
+        inline_equation: local == "oMath" && display_align.is_none(),
+        display_align,
+        changes: Vec::new(),
+        control_depth: 0,
+    })
+}
+
+/// Whether `run` draws visible content in a paragraph (as opposed to invisible bookmark,
+/// hyperlink-edge, field-control, comment-anchor, removed-edge, empty, or vanished runs).
+/// Note that [`Content::ControlEdge`] (`w:sdt`) returns `true` so content controls separate
+/// adjacent equations just as Word does.
+fn run_draws_content(run: &Run) -> bool {
+    if run.props.hidden == Some(true) {
         return false;
     }
-    let script = equations.script(local == "oMathPara");
-    crate::math::read(reader, child, (script, after_equation), runs);
-    true
+    run.content.iter().any(|item| match item {
+        Content::Text(text) => !text.is_empty(),
+        Content::Bookmark(_)
+        | Content::HyperlinkEdge
+        | Content::RemovedEdge
+        | Content::CommentAnchor(_)
+        | Content::FieldBegin
+        | Content::FieldLock
+        | Content::FieldCode(_)
+        | Content::FieldSeparate
+        | Content::FieldEnd => false,
+        _ => true,
+    })
+}
+
+/// Computes the slot index of the immediately following adjacent inline `m:oMath` for each slot
+/// in `slots`, using [`run_draws_content`] as the single visibility predicate.
+fn next_inline_equations(slots: &ParagraphSlots) -> Vec<Option<usize>> {
+    let mut next_rev = Vec::with_capacity(slots.len());
+    let mut next_inline = None;
+    for (index, slot) in slots.items.iter().enumerate().rev() {
+        match slot {
+            ParagraphSlot::Equation(eq) => {
+                next_rev.push(eq.inline_equation.then_some(next_inline).flatten());
+                next_inline = eq.inline_equation.then_some(index);
+            }
+            ParagraphSlot::Run(run_index) => {
+                next_rev.push(None);
+                if slots.draws_run(*run_index) {
+                    next_inline = None;
+                }
+            }
+        }
+    }
+    next_rev.reverse();
+    next_rev
+}
+
+/// Marks a paragraph and all of its runs for margin change-bar rendering under
+/// [`crate::MarkupMode::SimpleMarkup`].
+fn apply_simple_changed_flag(doc: &Document, node: NodeId, paragraph: &mut Paragraph) {
+    if doc
+        .attribute(node, Some(crate::ns::NOTE), "simple_changed")
+        .is_some()
+    {
+        paragraph.props.mark.changed = Some(true);
+        for run in &mut paragraph.runs {
+            run.props.changed = Some(true);
+        }
+    }
 }
 
 /// Reads a `w:p` element.
@@ -160,29 +349,35 @@ pub(super) fn read_paragraph(reader: &mut PartReader, node: NodeId) -> Paragraph
             paragraph.props.mark.changed = Some(true);
         }
     }
-    // A paragraph that holds only equations, or a display of them (`m:oMathPara`), is a
-    // display, unless a list label, its own or its style's, stands before them: then its
-    // equations are inline after the label, also those of an `m:oMathPara`.
-    let alone = crate::math::holds_only_equations(doc, node);
-    let display = alone || crate::math::is_display(doc, node);
-    let labeled = display
-        && reader
-            .list_of(&paragraph.props)
-            .and_then(ListRef::id)
-            .is_some();
+    // A paragraph that holds only equations (`m:oMath` or `m:oMathPara`) is a display, unless
+    // a list label, its own or its style's, stands before them: when another sibling (such as
+    // text or a `w:sdt` content control) or a list label is present, every direct equation,
+    // including `m:oMathPara`, is set inline and keeps the paragraph's own alignment and indents.
+    let display = crate::math::holds_only_equations(doc, node);
+    let has_list = reader
+        .list_of(&paragraph.props)
+        .and_then(ListRef::id)
+        .is_some();
+    let labeled = display && has_list;
     let equations = if labeled {
         Equations::Inline
-    } else if alone {
+    } else if display {
         Equations::Display
     } else {
-        Equations::AsWritten
+        Equations::AsWritten { has_list }
     };
     collect_runs(reader, node, equations, &mut paragraph.runs);
+    apply_simple_changed_flag(doc, node, &mut paragraph);
     // Word centers a display of equations, whatever the paragraph's alignment, unless the
     // display's justification puts it at the left or the right indent. A display stands
     // between the left and right indents, without the first-line or hanging indent.
     if display && !labeled {
-        paragraph.props.alignment = Some(crate::math::display_alignment(reader, node));
+        let (alignment, center_group) = crate::math::display_alignment(reader, node);
+        paragraph.props.alignment = Some(alignment);
+        paragraph.props.internal.set_display_equation();
+        if center_group {
+            paragraph.props.internal.set_center_group();
+        }
         paragraph.props.indent_first = Some(Length::ZERO);
     }
     paragraph
@@ -200,9 +395,9 @@ pub(super) fn bookmark_run(doc: &Document, node: NodeId) -> Option<Run> {
 /// How a paragraph sets the equations directly in it.
 #[derive(Clone, Copy)]
 enum Equations {
-    /// An equation (`m:oMath`) inline and a display of equations (`m:oMathPara`) as one, as
-    /// beside text and inside a hyperlink, a content control or another container.
-    AsWritten,
+    /// An equation (`m:oMath`) inline and an equation standing alone on a `w:br`-delimited line
+    /// as a display, as beside text and inside a hyperlink, a content control or another container.
+    AsWritten { has_list: bool },
     /// Every equation as a display: the paragraph holds only equations.
     Display,
     /// Every equation inline, also those of a display: a list label stands before them.
@@ -210,13 +405,18 @@ enum Equations {
 }
 
 impl Equations {
+    /// Whether the enclosing paragraph carries a list label on its first line.
+    fn has_list(self) -> bool {
+        matches!(self, Self::AsWritten { has_list: true })
+    }
+
     /// The script level at which an equation starts, or the equations of a display when
     /// `display`.
     fn script(self, display: bool) -> MathScript {
         match self {
-            Self::AsWritten if display => MathScript::display(),
+            Self::AsWritten { .. } if display => MathScript::display(),
             Self::Display => MathScript::display(),
-            Self::AsWritten | Self::Inline => MathScript::default(),
+            Self::AsWritten { .. } | Self::Inline => MathScript::default(),
         }
     }
 }
@@ -225,111 +425,208 @@ impl Equations {
 /// directly in `node` start as `equations` says, and those further in as written. An equation
 /// right after another one, with nothing drawn between them, goes on from it.
 fn collect_runs(reader: &mut PartReader, node: NodeId, equations: Equations, runs: &mut Vec<Run>) {
-    reader.with_xml_space(node, |reader| {
-        collect_runs_inner(reader, node, equations, runs);
-    });
+    let mut slots = ParagraphSlots::default();
+    collect_slots(reader, node, equations, &mut slots);
+    resolve_slots(reader, slots, runs);
 }
 
-fn collect_runs_inner(
-    reader: &mut PartReader,
-    node: NodeId,
-    equations: Equations,
-    runs: &mut Vec<Run>,
-) {
-    let doc = reader.doc;
-    let nested = |reader: &mut PartReader, child, runs: &mut Vec<Run>| {
-        collect_runs(reader, child, Equations::AsWritten, runs);
-    };
-    let mut after_equation = false;
-    for child in doc
-        .child_elements(node)
-        .filter(|&child| !is_autofit_deleted(doc, child))
-    {
-        let local = doc.element(child).map_or("", |e| e.name.local);
-        if let Some(wrapper) = RunWrapper::of(local) {
-            collect_wrapped(reader, (child, local), wrapper, runs);
-            after_equation = false;
-            continue;
-        }
-        let drawn = runs.len();
-        match local {
-            "r" => runs.extend(read_run(reader, child)),
-            // A break outside a run still breaks the line.
-            "br" => runs.push(Run {
-                content: vec![read_break(reader, child)],
-                ..Run::default()
-            }),
-            "AlternateContent" if doc.is(child, MC, "AlternateContent") => {
-                if let Some(branch) = shown_branch(reader, child) {
-                    nested(reader, branch, runs);
+fn resolve_slots(reader: &mut PartReader, mut slots: ParagraphSlots, runs: &mut Vec<Run>) {
+    let next_inline = next_inline_equations(&slots);
+    let parsed: Vec<Option<crate::math::ParsedEquation>> = slots
+        .items
+        .iter()
+        .map(|slot| match slot {
+            ParagraphSlot::Equation(eq) => Some(crate::math::parse(reader, eq.node, eq.script)),
+            ParagraphSlot::Run(_) => None,
+        })
+        .collect();
+    let mut chain = crate::math::EquationChain::default();
+    for (slot_index, (slot, next_slot)) in slots.items.into_iter().zip(next_inline).enumerate() {
+        match slot {
+            ParagraphSlot::Run(index) => {
+                if let Some(run) = slots.runs.get_mut(index).and_then(Option::take) {
+                    if run_draws_content(&run) {
+                        chain.reset();
+                    }
+                    runs.push(run);
                 }
             }
-            "bookmarkStart" => runs.extend(bookmark_run(doc, child)),
-            _ if read_math_child(reader, child, local, equations, after_equation, runs) => {
-                after_equation = local == "oMath";
-                continue;
+            ParagraphSlot::Equation(eq) => {
+                if let Some(parsed_eq) = parsed.get(slot_index).and_then(Option::as_ref) {
+                    let next_eq = next_slot.and_then(|n| parsed.get(n).and_then(Option::as_ref));
+                    let start = runs.len();
+                    crate::math::emit_equation(parsed_eq, &mut chain, next_eq, runs);
+                    apply_equation_wrappers(&eq, runs.get_mut(start..).unwrap_or_default());
+                }
+                if !eq.inline_equation {
+                    chain.reset();
+                }
             }
-            "fldSimple" => {
-                let code = doc.attribute(child, Some(W), "instr").unwrap_or("");
-                let marker = |content: Vec<Content>| Run {
-                    content,
-                    ..Run::default()
-                };
-                let mut begin = vec![Content::FieldBegin];
-                begin.extend(field_locked(doc, child).then_some(Content::FieldLock));
-                begin.extend([Content::FieldCode(code.to_owned()), Content::FieldSeparate]);
-                runs.push(marker(begin));
-                nested(reader, child, runs);
-                runs.push(marker(vec![Content::FieldEnd]));
-            }
-            // Text in a bidirectional embedding or override is left out with a warning.
-            "dir" | "bdo" if doc.is(child, W, local) => {
-                reader.feature_not_supported(Feature::BidirectionalEmbedding);
-            }
-            // The elements that draw nothing are left out: the properties of a paragraph and of
-            // the containers above (`w:pPr`, `w:sdtPr`, `w:sdtEndPr`, `w:customXmlPr`,
-            // `w:smartTagPr`, `w:fldData`), the marks of proofing (`w:proofErr`) and of
-            // permissions (`w:permStart`, `w:permEnd`), and the starts and ends of ranges
-            // (`w:bookmarkEnd`, `w:commentRangeStart`, `w:commentRangeEnd` and the ranges of
-            // moves and of custom XML). Any other element, such as one of another namespace, is
-            // left out without a warning too.
-            _ => {}
         }
-        after_equation &= runs.len() == drawn;
     }
 }
 
-/// Collects the runs of the run wrapper `node`, of the local name `local`, which is a `wrapper`:
+fn apply_equation_wrappers(eq: &DeferredEquation, runs: &mut [Run]) {
+    for run in runs {
+        for (author, removed) in &eq.changes {
+            mark_change(&mut run.props, author, *removed);
+        }
+        run.buffer_only.open += eq.control_depth;
+        run.buffer_only.held += eq.control_depth;
+        if let Some(align) = eq.display_align {
+            run.display_align = Some(align);
+        }
+    }
+}
+
+fn collect_slots(
+    reader: &mut PartReader,
+    node: NodeId,
+    equations: Equations,
+    slots: &mut ParagraphSlots,
+) {
+    reader.with_xml_space(node, |reader| {
+        let doc = reader.doc;
+        for child in doc.child_elements(node) {
+            if !is_autofit_deleted(doc, child) {
+                collect_slot_child(reader, (node, child), equations, slots);
+            }
+        }
+    });
+}
+
+fn collect_slot_child(
+    reader: &mut PartReader,
+    (parent, child): (NodeId, NodeId),
+    equations: Equations,
+    slots: &mut ParagraphSlots,
+) {
+    let doc = reader.doc;
+    let local = doc.element(child).map_or("", |e| e.name.local);
+    if let Some(wrapper) = RunWrapper::of(local) {
+        collect_wrapped(reader, (child, local), wrapper, slots);
+        return;
+    }
+    if let Some(eq) = deferred_equation(reader, parent, child, local, equations) {
+        slots.push_equation(eq);
+        return;
+    }
+    match local {
+        "r" => slots.extend_runs(read_run(reader, child)),
+        // A break outside a run still breaks the line.
+        "br" => slots.push_run(Run {
+            content: vec![read_break(reader, child)],
+            ..Run::default()
+        }),
+        "AlternateContent" if doc.is(child, MC, "AlternateContent") => {
+            if let Some(branch) = shown_branch(reader, child) {
+                collect_slots(
+                    reader,
+                    branch,
+                    Equations::AsWritten { has_list: false },
+                    slots,
+                );
+            }
+        }
+        "bookmarkStart" => slots.extend_runs(bookmark_run(doc, child)),
+        "fldSimple" => collect_simple_field(reader, child, slots),
+        // Text in a bidirectional embedding or override is left out with a warning.
+        "dir" | "bdo" if doc.is(child, W, local) => {
+            reader.feature_not_supported(Feature::BidirectionalEmbedding);
+        }
+        // The elements that draw nothing are left out: the properties of a paragraph and of
+        // the containers above (`w:pPr`, `w:sdtPr`, `w:sdtEndPr`, `w:customXmlPr`,
+        // `w:smartTagPr`, `w:fldData`), the marks of proofing (`w:proofErr`) and of
+        // permissions (`w:permStart`, `w:permEnd`), and the starts and ends of ranges
+        // (`w:bookmarkEnd`, `w:commentRangeStart`, `w:commentRangeEnd` and the ranges of
+        // moves and of custom XML). Any other element, such as one of another namespace, is
+        // left out without a warning too.
+        _ => {}
+    }
+}
+
+fn collect_simple_field(reader: &mut PartReader, child: NodeId, slots: &mut ParagraphSlots) {
+    let doc = reader.doc;
+    let code = doc.attribute(child, Some(W), "instr").unwrap_or("");
+    let marker = |content: Vec<Content>| Run {
+        content,
+        ..Run::default()
+    };
+    let mut begin = vec![Content::FieldBegin];
+    begin.extend(field_locked(doc, child).then_some(Content::FieldLock));
+    begin.extend([Content::FieldCode(code.to_owned()), Content::FieldSeparate]);
+    slots.push_run(marker(begin));
+    collect_slots(
+        reader,
+        child,
+        Equations::AsWritten { has_list: false },
+        slots,
+    );
+    slots.push_run(marker(vec![Content::FieldEnd]));
+}
+
+/// Collects the slots of the run wrapper `node`, of the local name `local`, which is a `wrapper`:
 /// a hyperlink's edges stand around them, and a content control's start and end marks, which
 /// stay open through its runs.
 fn collect_wrapped(
     reader: &mut PartReader,
     (node, local): (NodeId, &str),
     wrapper: RunWrapper,
-    runs: &mut Vec<Run>,
+    slots: &mut ParagraphSlots,
 ) {
     let doc = reader.doc;
     let control = local == "sdt";
     if control {
-        runs.push(Run {
+        slots.push_run(Run {
             content: vec![Content::ControlEdge],
             ..mark_run(TEXT_BUFFER_MARK_LENGTH, 1)
         });
     }
-    let start = runs.len();
-    read_wrapped(doc, node, wrapper, runs, |runs| {
-        collect_runs(reader, node, Equations::AsWritten, runs);
-    });
-    mark_hyperlink_edges(doc, (node, local), start, runs);
+    let start = slots.len();
+    collect_slots(
+        reader,
+        node,
+        Equations::AsWritten { has_list: false },
+        slots,
+    );
+    if let RunWrapper::Change { removed } = wrapper {
+        let author = doc.attribute(node, Some(W), "author").unwrap_or("");
+        mark_slots_change(slots, start, author, removed);
+    }
+    mark_hyperlink_edges(doc, (node, local), start, slots);
     if control {
-        for run in runs.get_mut(start..).unwrap_or_default() {
-            run.buffer_only.open += 1;
-            run.buffer_only.held += 1;
-        }
-        runs.push(Run {
+        mark_slots_control(slots, start);
+        slots.push_run(Run {
             content: vec![Content::ControlEdge],
             ..mark_run(TEXT_BUFFER_MARK_LENGTH, 0)
         });
+    }
+}
+
+fn mark_slots_change(slots: &mut ParagraphSlots, start: usize, author: &str, removed: bool) {
+    for slot in slots.items.get_mut(start..).unwrap_or_default() {
+        match slot {
+            ParagraphSlot::Run(index) => {
+                if let Some(run) = slots.runs.get_mut(*index).and_then(Option::as_mut) {
+                    mark_change(&mut run.props, author, removed);
+                }
+            }
+            ParagraphSlot::Equation(eq) => eq.changes.push((author.to_owned(), removed)),
+        }
+    }
+}
+
+fn mark_slots_control(slots: &mut ParagraphSlots, start: usize) {
+    for slot in slots.items.get_mut(start..).unwrap_or_default() {
+        match slot {
+            ParagraphSlot::Run(index) => {
+                if let Some(run) = slots.runs.get_mut(*index).and_then(Option::as_mut) {
+                    run.buffer_only.open += 1;
+                    run.buffer_only.held += 1;
+                }
+            }
+            ParagraphSlot::Equation(eq) => eq.control_depth += 1,
+        }
     }
 }
 
@@ -363,7 +660,7 @@ fn mark_hyperlink_edges(
     doc: &Document,
     (node, local): (NodeId, &str),
     start: usize,
-    runs: &mut Vec<Run>,
+    slots: &mut ParagraphSlots,
 ) {
     if local != "hyperlink" {
         return;
@@ -375,8 +672,8 @@ fn mark_hyperlink_edges(
     };
     // The field's start and its one character more stand apart from its code: a buffer can
     // start between them.
-    let start = start.min(runs.len());
-    runs.insert(
+    let start = start.min(slots.len());
+    slots.insert_run(
         start,
         Run {
             buffer_only: hyperlink_field_start(doc, node),
@@ -384,14 +681,14 @@ fn mark_hyperlink_edges(
             ..Run::default()
         },
     );
-    runs.insert(
+    slots.insert_run(
         start,
         edge(BufferOnly {
             characters: TEXT_BUFFER_MARK_LENGTH + HYPERLINK_FIELD_EXTRA_LENGTH,
             ..BufferOnly::default()
         }),
     );
-    runs.push(Run {
+    slots.push_run(Run {
         links: vec![LinkMark::End],
         ..edge(BufferOnly {
             characters: TEXT_BUFFER_MARK_LENGTH,
@@ -460,32 +757,14 @@ impl RunWrapper {
     }
 }
 
-/// Reads the runs of the run wrapper `node`, which is a `wrapper`, with `read`, and marks those
-/// of a tracked change as its author's change.
-pub(crate) fn read_wrapped(
-    doc: &Document,
-    node: NodeId,
-    wrapper: RunWrapper,
-    runs: &mut Vec<Run>,
-    read: impl FnOnce(&mut Vec<Run>),
-) {
-    let start = runs.len();
-    read(runs);
-    if let RunWrapper::Change { removed } = wrapper {
-        let author = doc.attribute(node, Some(W), "author").unwrap_or("");
-        for run in runs.get_mut(start..).unwrap_or_default() {
-            mark_change(&mut run.props, author, removed);
-        }
-    }
-}
-
 use crate::params::{AUTHOR_COLORS, FNV_32};
 
 /// Marks a run of a tracked change in its author's color: removed text with a line through
 /// it, added text with a line under it. Word picks each author's color for its own session,
 /// so F-Office picks one from the author's name.
-fn mark_change(props: &mut RunProps, author: &str, removed: bool) {
+pub(crate) fn mark_change(props: &mut RunProps, author: &str, removed: bool) {
     props.color = Some(Color::Rgb(author_color(author)));
+    props.underline_color = Some(Color::Auto);
     props.changed = Some(true);
     if removed {
         props.strike = Some(Strike::Single);
@@ -554,16 +833,26 @@ fn read_run_inner(reader: &mut PartReader, node: NodeId) -> Vec<Run> {
     runs
 }
 
-/// A run of one symbol character (`w:sym`): the character `w:char`, in hexadecimal, in the
-/// font `w:font`, with the other properties of the run that holds it.
-fn read_symbol(reader: &mut PartReader, node: NodeId, run: &Run) -> Option<Run> {
+/// Reads the character and optional font family of a `w:sym` element.
+pub(crate) fn read_symbol_char(
+    reader: &mut PartReader,
+    node: NodeId,
+) -> Option<(char, Option<String>)> {
     let doc = reader.doc;
     let ch = reader
         .hex(node, "char", numbers::SHORT_HEX)
         .and_then(char::from_u32)?;
+    let font = doc.attribute(node, Some(W), "font").map(str::to_owned);
+    Some((ch, font))
+}
+
+/// A run of one symbol character (`w:sym`): the character `w:char`, in hexadecimal, in the
+/// font `w:font`, with the other properties of the run that holds it.
+fn read_symbol(reader: &mut PartReader, node: NodeId, run: &Run) -> Option<Run> {
+    let (ch, font) = read_symbol_char(reader, node)?;
     let mut props = run.props.clone();
-    if let Some(font) = doc.attribute(node, Some(W), "font") {
-        let font = Some(FontRef::Name(font.to_owned()));
+    if let Some(font) = font {
+        let font = Some(FontRef::Name(font));
         props.font_ascii.clone_from(&font);
         props.font_hansi = font;
     }
@@ -972,7 +1261,7 @@ pub(super) const BREAK_CLEAR: &Values<bool> = &Values::new(&[
     own("all", true),
 ]);
 
-fn read_break(reader: &mut PartReader, node: NodeId) -> Content {
+pub(crate) fn read_break(reader: &mut PartReader, node: NodeId) -> Content {
     match reader.enumeration(node, "type", BREAK_KIND) {
         Some(BreakKind::Page) => Content::PageBreak,
         Some(BreakKind::Column) => Content::ColumnBreak,

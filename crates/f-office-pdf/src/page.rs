@@ -861,15 +861,14 @@ fn emit_turned_groups(
 ) {
     let mut glyph_idx = 0_usize;
     for group in groups {
-        let Some(orig_place) = run.glyphs.get(glyph_idx) else {
+        let Some(orig_slice) = run.glyphs.get(glyph_idx..glyph_idx + group.glyphs.len()) else {
             break;
         };
         glyph_idx += group.glyphs.len();
-        let Some(first_upright) = group.glyphs.first() else {
+        let Some(orig_place) = orig_slice.first() else {
             continue;
         };
         let anchor = Anchor::at(ctx.height, orig_place.x, orig_place.y);
-        let (ux, uy) = upright_start(turn, anchor, orig_place);
         ctx.content.save_state();
         apply_text_paint(&mut ctx.content, paint_mode, invisible_gs);
         ctx.content.transform(anchor.turned_matrix(turn));
@@ -878,13 +877,12 @@ fn emit_turned_groups(
         if group.use_actual_text {
             begin_actual_text(&mut ctx.content, group.text);
         }
-        let mut cursor_x = f64::from(ux);
-        let mut cursor_y = f64::from(uy);
+        let mut cursor_x = 0.0_f64;
+        let mut cursor_y = 0.0_f64;
         let mut has_tm = false;
         let mut items: Vec<TjItem> = Vec::new();
-        for gl in &group.glyphs {
-            let target_x = f64::from(ux) + (gl.x - first_upright.x).points_f64();
-            let target_y = f64::from(uy) + (gl.y - first_upright.y).points_f64();
+        for (gl, orig) in group.glyphs.iter().zip(orig_slice) {
+            let (target_x, target_y) = upright_start(turn, anchor, orig);
             push_glyph_tj(
                 &mut ctx.content,
                 &mut items,

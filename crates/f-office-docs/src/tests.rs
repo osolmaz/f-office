@@ -486,12 +486,7 @@ fn steps_back_around_the_matches_and_has_none_for_an_absent_text() {
 }
 #[test]
 fn keeps_the_outline_that_it_was_given() {
-    let entry = OutlineEntry {
-        level: 0,
-        text: "Title".to_owned(),
-        page: 0,
-        address: "p1".parse().unwrap(),
-    };
+    let entry = OutlineEntry::new(0, "Title".to_owned(), 0, "p1".parse().unwrap());
     let viewer = Viewer::new(vec![LETTER], vec![entry.clone()]);
     assert_eq!(viewer.outline(), [entry]);
 }

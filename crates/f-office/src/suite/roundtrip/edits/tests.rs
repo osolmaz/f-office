@@ -169,7 +169,12 @@ fn counts_a_case_without_a_block_apart_from_a_refused_operation() {
         outcomes(&tracked)[0],
         (
             Case::ReplaceText,
-            EditOutcome::Refused("tracked-changes".to_owned())
+            EditOutcome::Made(Made {
+                lays_out: true,
+                blocks_confirmed: Some(true),
+                other_parts_kept: true,
+                note_kept: false,
+            })
         )
     );
 }
@@ -184,14 +189,19 @@ fn keeps_other_parts_unless_the_case_changes_or_adds_them() {
         .part("word/media/image1.png", "png")
         .zip()
         .unwrap();
-    assert!(other_parts_kept(Case::ReplaceText, &before, &before));
-    assert!(!other_parts_kept(Case::ReplaceText, &before, &more));
-    assert!(other_parts_kept(Case::InlineAfter, &before, &more));
+    assert!(other_parts_kept(Case::ReplaceText, &before, &before, false));
+    assert!(!other_parts_kept(Case::ReplaceText, &before, &more, false));
+    assert!(other_parts_kept(Case::InlineAfter, &before, &more, false));
     let restyled = testing::docx(&paragraph("", "words"))
         .relationship(testing::DOCUMENT, "styles", "styles", "styles.xml")
         .part("word/styles.xml", testing::word("styles", ""))
         .part("[Content_Types].xml", CONTENT_TYPES)
         .zip()
         .unwrap();
-    assert!(!other_parts_kept(Case::InlineAfter, &before, &restyled));
+    assert!(!other_parts_kept(
+        Case::InlineAfter,
+        &before,
+        &restyled,
+        false
+    ));
 }

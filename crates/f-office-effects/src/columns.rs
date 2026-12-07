@@ -46,7 +46,6 @@ impl Projection {
 struct Needs {
     width: f64,
     height: f64,
-    front: (f64, f64),
     sin_turn: f64,
     sin_tilt: f64,
 }
@@ -65,20 +64,26 @@ impl Needs {
         Some(Self {
             width: front.0 + (depth + room) * sin_turn + 2.0 * margin,
             height: front.1 + (depth + room) * sin_tilt + 2.0 * margin,
-            front,
             sin_turn,
             sin_tilt,
         })
     }
 }
 
-/// The share of the front's width and height that the box of `chart`'s figure takes.
-pub(crate) fn box_shares(chart: &ColumnChart) -> Option<(Share, Share)> {
+/// The share of `bounds` that the box of `chart`'s figure takes.
+pub(crate) fn box_shares_in(
+    chart: &ColumnChart,
+    (bound_width, bound_height): (PixelLength, PixelLength),
+) -> Option<(Share, Share)> {
     let needs = Needs::of(chart)?;
-    let scale = (needs.front.0 / needs.width).min(needs.front.1 / needs.height);
+    let (bw, bh) = (pixels(bound_width), pixels(bound_height));
+    if bw <= 0.0 || bh <= 0.0 {
+        return None;
+    }
+    let scale = (bw / needs.width).min(bh / needs.height);
     Some((
-        share_of(scale * needs.width / needs.front.0)?,
-        share_of(scale * needs.height / needs.front.1)?,
+        share_of(scale * needs.width / bw)?,
+        share_of(scale * needs.height / bh)?,
     ))
 }
 
@@ -101,7 +106,12 @@ pub(crate) fn front_point(
 pub(crate) fn triangles(size: (u32, u32), chart: &ColumnChart) -> Option<Vec<Triangle>> {
     let projection = Projection::of(size, chart)?;
     let mut faces = Faces::default();
-    let (width, depth) = (pixels(chart.front_width), pixels(chart.floor_depth));
+    let (width, height, depth) = (
+        pixels(chart.front_width),
+        pixels(chart.front_height),
+        pixels(chart.floor_depth),
+    );
+    push_walls(&projection, &mut faces, chart, (width, height, depth));
     for line in &chart.gridlines {
         let up = pixels(line.height);
         let half = projection.scale.1 * pixels(line.width) / 2.0;
@@ -112,40 +122,102 @@ pub(crate) fn triangles(size: (u32, u32), chart: &ColumnChart) -> Option<Vec<Tri
         faces.line((back_left, back_right), half, line.color);
     }
     for column in &chart.columns {
-        let (left, right) = (pixels(column.left), pixels(column.right));
-        let (front, back) = (pixels(column.front), pixels(column.back));
-        let height = pixels(column.height);
-        let [front_color, top_color, side_color] = column.colors;
-        let at = |across, up, depth| projection.project((across, up, depth));
+        push_column(&projection, &mut faces, column);
+    }
+    Some(faces.triangles)
+}
+
+/// Paints the back wall, left side wall, and floor quads and borders before gridlines and columns.
+fn push_walls(
+    projection: &Projection,
+    faces: &mut Faces,
+    chart: &ColumnChart,
+    (width, height, depth): (f64, f64, f64),
+) {
+    let at = |across, up, z| projection.project((across, up, z));
+    let [floor, side, back] = chart.walls;
+    let surfaces = [
+        (
+            back,
+            [
+                at(0.0, 0.0, depth),
+                at(width, 0.0, depth),
+                at(width, height, depth),
+                at(0.0, height, depth),
+            ],
+        ),
+        (
+            side,
+            [
+                at(0.0, 0.0, 0.0),
+                at(0.0, 0.0, depth),
+                at(0.0, height, depth),
+                at(0.0, height, 0.0),
+            ],
+        ),
+        (
+            floor,
+            [
+                at(0.0, 0.0, 0.0),
+                at(width, 0.0, 0.0),
+                at(width, 0.0, depth),
+                at(0.0, 0.0, depth),
+            ],
+        ),
+    ];
+    for (surface, [c0, c1, c2, c3]) in surfaces {
+        if let Some(fill) = surface.fill {
+            faces.quad([c0, c1, c2, c3], fill);
+        }
+        if let Some((stroke_w, color)) = surface.border {
+            let half = projection.scale.1 * pixels(stroke_w) / 2.0;
+            for edge in [(c0, c1), (c1, c2), (c2, c3), (c3, c0)] {
+                faces.line(edge, half, color);
+            }
+        }
+    }
+}
+
+/// Paints one 3-D column segment from `column.bottom` to `column.bottom + column.height`.
+fn push_column(projection: &Projection, faces: &mut Faces, column: &crate::Column) {
+    let (left, right) = (pixels(column.left), pixels(column.right));
+    let (front, back) = (pixels(column.front), pixels(column.back));
+    let bottom = pixels(column.bottom);
+    let height = pixels(column.height);
+    let top = bottom + height;
+    let [front_color, top_color, side_color] = column.colors;
+    let at = |across, up, depth| projection.project((across, up, depth));
+    if height > 0.0 {
         faces.quad(
             [
-                at(right, 0.0, front),
-                at(right, 0.0, back),
-                at(right, height, back),
-                at(right, height, front),
+                at(right, bottom, front),
+                at(right, bottom, back),
+                at(right, top, back),
+                at(right, top, front),
             ],
             side_color,
         );
+    }
+    faces.quad(
+        [
+            at(left, top, front),
+            at(right, top, front),
+            at(right, top, back),
+            at(left, top, back),
+        ],
+        top_color,
+    );
+    if height > 0.0 {
         faces.quad(
             [
-                at(left, height, front),
-                at(right, height, front),
-                at(right, height, back),
-                at(left, height, back),
-            ],
-            top_color,
-        );
-        faces.quad(
-            [
-                at(left, 0.0, front),
-                at(right, 0.0, front),
-                at(right, height, front),
-                at(left, height, front),
+                at(left, bottom, front),
+                at(right, bottom, front),
+                at(right, top, front),
+                at(left, top, front),
             ],
             front_color,
         );
     }
-    Some(faces.triangles)
 }
 
 /// The triangles of the faces drawn so far, each face nearer than those before it.

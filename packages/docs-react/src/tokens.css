@@ -1,0 +1,281 @@
+@theme inline {
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --radius-sm: calc(var(--f-office-radius) - 4px);
+  --radius-md: calc(var(--f-office-radius) - 2px);
+  --radius-lg: var(--f-office-radius);
+  --radius-xl: calc(var(--f-office-radius) + 4px);
+  --color-background: var(--f-office-background);
+  --color-foreground: var(--f-office-foreground);
+  --color-card: var(--f-office-card);
+  --color-card-foreground: var(--f-office-card-foreground);
+  --color-popover: var(--f-office-popover);
+  --color-popover-foreground: var(--f-office-popover-foreground);
+  --color-primary: var(--f-office-primary);
+  --color-primary-foreground: var(--f-office-primary-foreground);
+  --color-secondary: var(--f-office-secondary);
+  --color-secondary-foreground: var(--f-office-secondary-foreground);
+  --color-muted: var(--f-office-muted);
+  --color-muted-foreground: var(--f-office-muted-foreground);
+  --color-accent: var(--f-office-accent);
+  --color-accent-foreground: var(--f-office-accent-foreground);
+  --color-border: var(--f-office-border);
+  --color-input: var(--f-office-input);
+  --color-ring: var(--f-office-ring);
+  --color-destructive: var(--f-office-fidelity-degraded-fg);
+  --color-agent-soft: var(--f-office-agent-soft);
+  --color-agent-line: var(--f-office-agent-line);
+  --color-page-line: var(--f-office-page-line);
+  --color-fidelity-exact-bg: var(--f-office-fidelity-exact-bg);
+  --color-fidelity-exact-fg: var(--f-office-fidelity-exact-fg);
+  --color-fidelity-exact-border: var(--f-office-fidelity-exact-border);
+  --color-fidelity-approx-bg: var(--f-office-fidelity-approx-bg);
+  --color-fidelity-approx-fg: var(--f-office-fidelity-approx-fg);
+  --color-fidelity-approx-border: var(--f-office-fidelity-approx-border);
+  --color-fidelity-degraded-bg: var(--f-office-fidelity-degraded-bg);
+  --color-fidelity-degraded-fg: var(--f-office-fidelity-degraded-fg);
+  --color-fidelity-degraded-border: var(--f-office-fidelity-degraded-border);
+}
+
+.f-office-docs-root,
+.f-office-docs-portal {
+  color-scheme: light dark;
+  font-family: var(--font-sans);
+  --f-office-radius: 0.75rem;
+  --f-office-background: light-dark(#f7f8fc, #141416);
+  --f-office-foreground: light-dark(#1d1d1f, #ecebe8);
+  --f-office-card: light-dark(#ffffff, #232327);
+  --f-office-card-foreground: var(--f-office-foreground);
+  --f-office-popover: light-dark(#ffffff, #232327);
+  --f-office-popover-foreground: var(--f-office-foreground);
+  --f-office-primary: light-dark(#4137c8, #d697ff);
+  --f-office-primary-foreground: light-dark(#ffffff, #1f0b3a);
+  --f-office-secondary: light-dark(#eceef5, #2a2a2f);
+  --f-office-secondary-foreground: var(--f-office-foreground);
+  --f-office-muted: light-dark(#eceef5, #2a2a2f);
+  --f-office-muted-foreground: light-dark(#5a5d68, #b3b2ab);
+  --f-office-accent: light-dark(rgb(29 29 31 / 0.07), rgb(236 235 232 / 0.09));
+  --f-office-accent-foreground: var(--f-office-foreground);
+  --f-office-border: light-dark(#dcdfe8, #36363c);
+  --f-office-input: light-dark(#dcdfe8, #36363c);
+  --f-office-ring: light-dark(#4137c8, #d697ff);
+  --f-office-drop: light-dark(#f3f1fe, #221c33);
+  --f-office-fidelity-exact-bg: light-dark(#ecfdf3, #0f291c);
+  --f-office-fidelity-exact-fg: light-dark(#166534, #86efac);
+  --f-office-fidelity-exact-border: light-dark(#bbf7d0, #1e4d34);
+  --f-office-fidelity-approx-bg: light-dark(#fffbeb, #2e2108);
+  --f-office-fidelity-approx-fg: light-dark(#92400e, #fcd34d);
+  --f-office-fidelity-approx-border: light-dark(#fde68a, #5c3d0d);
+  --f-office-fidelity-degraded-bg: light-dark(#fef2f2, #311214);
+  --f-office-fidelity-degraded-fg: light-dark(#991b1b, #fca5a5);
+  --f-office-fidelity-degraded-border: light-dark(#fecaca, #5f1d22);
+  --f-office-agent-soft: color-mix(
+    in oklab,
+    var(--f-office-primary) 10%,
+    transparent
+  );
+  --f-office-agent-line: color-mix(
+    in oklab,
+    var(--f-office-primary) 32%,
+    transparent
+  );
+  --f-office-page-line: light-dark(#d9dce5, #3c3c42);
+  --f-office-paper-edit: rgb(65 55 200 / 0.14);
+  --f-office-paper-edit-bar: #4137c8;
+  --f-office-paper-point: rgb(65 55 200 / 0.06);
+  --f-office-paper-match: rgb(253 226 147 / 0.75);
+  --f-office-paper-match-current: rgb(249 171 0 / 0.55);
+  --f-office-paper-split: rgb(29 29 31 / 0.78);
+}
+
+:root[data-theme="light"] .f-office-docs-root:not([data-f-office-theme]),
+:root[data-theme="light"] .f-office-docs-portal:not([data-f-office-theme]),
+.f-office-docs-root[data-f-office-theme="light"],
+.f-office-docs-portal[data-f-office-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] .f-office-docs-root:not([data-f-office-theme]),
+:root[data-theme="dark"] .f-office-docs-portal:not([data-f-office-theme]),
+.f-office-docs-root[data-f-office-theme="dark"],
+.f-office-docs-portal[data-f-office-theme="dark"] {
+  color-scheme: dark;
+}
+
+.f-office-logo-dark {
+  display: none;
+}
+
+:root[data-theme="dark"]
+  :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
+  .f-office-logo-light,
+[data-f-office-theme="dark"] .f-office-logo-light {
+  display: none;
+}
+
+:root[data-theme="dark"]
+  :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
+  .f-office-logo-dark,
+[data-f-office-theme="dark"] .f-office-logo-dark {
+  display: block;
+}
+
+@media (prefers-color-scheme: dark) {
+  [data-f-office-theme="system"] .f-office-logo-light,
+  :root:not([data-theme="light"]):not([data-theme="dark"])
+    :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
+    .f-office-logo-light {
+    display: none;
+  }
+
+  [data-f-office-theme="system"] .f-office-logo-dark,
+  :root:not([data-theme="light"]):not([data-theme="dark"])
+    :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
+    .f-office-logo-dark {
+    display: block;
+  }
+}
+
+@layer base {
+  .f-office-docs-root,
+  .f-office-docs-root *,
+  .f-office-docs-portal,
+  .f-office-docs-portal * {
+    box-sizing: border-box;
+    border-style: solid;
+    border-width: 0;
+    border-color: var(--f-office-border);
+    outline-color: color-mix(in oklab, var(--f-office-ring) 50%, transparent);
+  }
+
+  .f-office-docs-root :is(h1, h2, h3, p),
+  .f-office-docs-portal :is(h1, h2, h3, p) {
+    margin: 0;
+    font-weight: inherit;
+  }
+
+  .f-office-docs-root :is(button, select),
+  .f-office-docs-portal :is(button, select) {
+    font: inherit;
+    color: inherit;
+    background-color: transparent;
+    cursor: pointer;
+  }
+
+  .f-office-docs-root kbd,
+  .f-office-docs-portal kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .f-office-docs-root *,
+  .f-office-docs-root *::before,
+  .f-office-docs-root *::after,
+  .f-office-docs-portal *,
+  .f-office-docs-portal *::before,
+  .f-office-docs-portal *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* At phone width the header holds the outline button, so the element's own stays hidden. */
+@media (max-width: 639px) {
+  f-office-docs::part(outline-open) {
+    display: none;
+  }
+}
+
+/* Browser Print outputs only the document's print sheets without menus, header, or dialogs. */
+@media print {
+  @page {
+    margin: 0;
+  }
+
+  body:has(.f-office-docs-root)
+    > :not(:has(.f-office-docs-root)):not(.f-office-docs-root),
+  .f-office-docs-root > :not(main),
+  .f-office-docs-root main > :not(.f-office-docs-holder) {
+    display: none !important;
+  }
+
+  .f-office-docs-root,
+  .f-office-docs-holder {
+    display: block;
+    height: auto;
+  }
+
+  body:has(.f-office-docs-root),
+  .f-office-docs-root {
+    background: #fff;
+  }
+}
+
+/* Transparent positioned text layer for HTTP page viewer Word-style drag selection. */
+.f-office-text-layer {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.f-office-text-line {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  line-height: 1;
+  transform-origin: 0% 0%;
+  cursor: text;
+}
+
+.f-office-text-line::selection,
+.f-office-text-layer::selection {
+  background: rgb(65 55 200 / 0.24);
+  color: transparent;
+}
+
+@keyframes f-office-edit-pulse {
+  0% {
+    opacity: 0;
+  }
+  5% {
+    opacity: 1;
+  }
+  60% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes f-office-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes f-office-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.animate-edit-pulse {
+  animation: f-office-edit-pulse 2.4s ease-out forwards;
+}
+
+.animate-pop-in {
+  animation: f-office-pop-in 120ms ease-out;
+  transform-origin: top center;
+}
+
+.animate-indeterminate {
+  animation: f-office-indeterminate 1.4s ease-in-out infinite;
+}

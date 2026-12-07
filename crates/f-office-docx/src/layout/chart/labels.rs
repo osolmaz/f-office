@@ -13,14 +13,15 @@ use f_office_paint::{Glyph, GlyphRun, Item, Rgb};
 use f_office_units::{Edges, Length};
 
 use super::bars::{BarSpans, stacked_line_values};
-use super::categories::{Wrapped, wrapped};
 use super::legend::{KeyFill, filled_key_item};
+use super::wrap::{WrapOutcome, WrapRules, wrap_text};
 use super::{
     Across, BarDirection, Clusters, LabelLines, ONE, ValueAxis, chart_props, marker_size, share,
 };
 use crate::chart::{
     Columns, DataLabelPosition, DataLabelText, Decimal, LabelFormat, LabelPiece, LineLook,
-    PointLabelLayout, PointLabelOverride, SecondaryValueAxis, SeriesLabels,
+    PointLabelLayout, PointLabelOverride, RichLabelParagraph, RichLabelPart, SecondaryValueAxis,
+    SeriesLabels,
 };
 use crate::layout::{Layout, decisions};
 use crate::params::{
@@ -163,7 +164,7 @@ impl Layout<'_> {
     /// applies any per-point manual layout, and pushes its painted items into `items`: the
     /// legend key in `key_fill` where the label shows it ([`LabelKey`]), and its text. `None`
     /// when the label shows a key and `key_fill` is `None`.
-    fn push_resolved_label(
+    pub(super) fn push_resolved_label(
         &mut self,
         items: &mut Vec<Item>,
         (labels, point, key_fill): (&DataLabelText, &LabelPoint<'_>, Option<KeyFill<'_>>),
@@ -189,7 +190,7 @@ impl Layout<'_> {
         let lines = self.lines_of(&props)?;
         let color = self.label_color(labels.fill.as_ref());
         let shaped = self.data_label_lines(&props, labels, point, frame_width)?;
-        let max_width = shaped.iter().map(|(t, _)| t.width()).max()?;
+        let max_width = shaped.iter().flatten().map(|(t, _)| t.width()).max()?;
         Some(ShapedLabel {
             line_count: i64::try_from(shaped.len()).ok()?,
             key: LabelKey::shown(labels, key_fill, lines)?,
@@ -324,43 +325,65 @@ impl Layout<'_> {
     }
 
     /// Shapes one point's data label into one or more lines according to `point.rich_lines` or
-    /// `labels.parts`. A label of its parts breaks where its text holds a line break, and each
-    /// of its lines wraps as the target's quirk `ChartLabelWrap` says in a chart frame
-    /// `frame_width` wide ([`Self::label_rows`]).
+    /// `labels.parts`. Both custom rich-text labels (expanding `<a:fld>` fields) and part-built
+    /// labels break at `\n` and wrap each non-empty line as the target's quirk `ChartLabelWrap`
+    /// says in a chart frame `frame_width` wide ([`Self::label_rows`]). Empty rich-text
+    /// paragraphs produce `None` slots so they occupy one line height in vertical centering
+    /// without emitting glyphs.
     pub(super) fn data_label_lines(
         &mut self,
         props: &RunProps,
         labels: &DataLabelText,
         point: &LabelPoint<'_>,
         frame_width: Length,
-    ) -> Option<Vec<(ChartText, Option<Rgb>)>> {
-        if let Some(rich) = point.rich_lines {
-            let mut shaped = Vec::with_capacity(rich.len());
-            for line in rich {
-                shaped.push((self.chart_text(props, line)?, None));
-            }
-            return (!shaped.is_empty()).then_some(shaped);
-        }
-        if labels.parts.is_value_only() {
-            return Some(vec![
-                self.written_text(props, (&labels.format, point.value))?,
-            ]);
-        }
-        let (joined, own_color) = format_label_parts(labels, point)?;
+    ) -> Option<Vec<LabelLine>> {
         let sides = labels.insets.left + labels.insets.right;
         let wrap = decisions::chart_label_wrap(&self.context.quirks, frame_width, sides);
+        if let Some(rich) = point.rich_lines {
+            return self.shape_rich_label_lines(props, (labels, point, rich), wrap);
+        }
+        if labels.parts.is_value_only() {
+            return Some(vec![Some(
+                self.written_text(props, (&labels.format, point.value))?,
+            )]);
+        }
+        let (joined, own_color) = format_label_parts(labels, point)?;
         let mut shaped = Vec::new();
         for raw_line in joined.split('\n') {
             let line = raw_line.trim_end_matches('\r');
             for row in self.label_rows(props, line, wrap)? {
-                shaped.push((self.chart_text(props, &row)?, own_color));
+                shaped.push(Some((self.chart_text(props, &row)?, own_color)));
             }
         }
         (!shaped.is_empty()).then_some(shaped)
     }
 
+    /// Expands, splits, wraps, and shapes the paragraphs of a custom rich-text data label.
+    fn shape_rich_label_lines(
+        &mut self,
+        props: &RunProps,
+        (labels, point, rich): (&DataLabelText, &LabelPoint<'_>, &[RichLabelParagraph]),
+        wrap: Option<Length>,
+    ) -> Option<Vec<LabelLine>> {
+        let mut shaped = Vec::with_capacity(rich.len());
+        for para in rich {
+            let (expanded, own_color) = expand_rich_paragraph(para, labels, point)?;
+            for raw_line in expanded.split('\n') {
+                let line = raw_line.trim_end_matches(['\r', ' ']);
+                if line.is_empty() {
+                    shaped.push(None);
+                } else {
+                    for row in self.label_rows(props, line, wrap)? {
+                        shaped.push(Some((self.chart_text(props, &row)?, own_color)));
+                    }
+                }
+            }
+        }
+        shaped.iter().any(Option::is_some).then_some(shaped)
+    }
+
     /// The rows of one line of a data label's text: the line wrapped at its spaces into rows
-    /// whose width at the label's size is at most `wrap` ([`wrapped`]), or the line itself
+    /// whose width at the label's size is at most `wrap` ([`wrap_text`]), or the line itself
     /// without a width, without a space, or when one of its words alone is wider.
     fn label_rows(
         &mut self,
@@ -371,15 +394,15 @@ impl Layout<'_> {
         let Some(width) = wrap.filter(|_| line.contains(' ')) else {
             return Some(vec![line.to_owned()]);
         };
-        let wrap = wrapped(line, width, |text| {
+        let wrap = wrap_text(line, width, WrapRules::CATEGORY_OR_DATA, |text| {
             if text.is_empty() {
                 return Some(Length::ZERO);
             }
             Some(self.chart_text(props, text)?.width())
         })?;
         Some(match wrap {
-            Wrapped::Lines(rows) => rows,
-            Wrapped::Wider => vec![line.to_owned()],
+            WrapOutcome::Lines(wrapped) => wrapped.lines,
+            WrapOutcome::Wider => vec![line.to_owned()],
         })
     }
 
@@ -508,15 +531,19 @@ pub(super) struct LabelPoint<'a> {
     pub(super) category_index: usize,
     pub(super) value: Decimal,
     pub(super) percent: Option<String>,
-    pub(super) rich_lines: Option<&'a [String]>,
+    pub(super) rich_lines: Option<&'a [RichLabelParagraph]>,
 }
 
-/// Resolves the effective label specification, optional rich-text lines, and manual layout for
-/// point `index`, returning `None` if this point's label is deleted or hidden.
+/// Resolves the effective label specification, optional rich-text paragraphs, and manual layout
+/// for point `index`, returning `None` if this point's label is deleted or hidden.
 pub(super) fn resolve_point_label(
     labels: &DataLabelText,
     index: usize,
-) -> Option<(&DataLabelText, Option<&[String]>, PointLabelLayout)> {
+) -> Option<(
+    &DataLabelText,
+    Option<&[RichLabelParagraph]>,
+    PointLabelLayout,
+)> {
     if let Some((_, over)) = labels.point_overrides.iter().find(|(i, _)| *i == index) {
         return match over {
             PointLabelOverride::Deleted => None,
@@ -608,11 +635,46 @@ fn format_label_parts(
     (!pieces.is_empty()).then(|| (pieces.join(parts_cfg.effective_separator()), own_color))
 }
 
+/// Expands one custom rich-text paragraph `para` for `point`, substituting dynamic `<a:fld>`
+/// parts (`VALUE`, `CATEGORYNAME`, `PERCENTAGE`, `SERIESNAME`) alongside literal text runs.
+fn expand_rich_paragraph(
+    para: &RichLabelParagraph,
+    labels: &DataLabelText,
+    point: &LabelPoint<'_>,
+) -> Option<(String, Option<Rgb>)> {
+    let mut text = String::new();
+    let mut own_color = None;
+    for part in &para.parts {
+        match part {
+            RichLabelPart::Text(literal) => text.push_str(literal),
+            RichLabelPart::Value => {
+                let (val_text, color) = written_plain_text(&labels.format, point.value)?;
+                own_color = color;
+                text.push_str(&val_text);
+            }
+            RichLabelPart::CategoryName => {
+                if let Some(cat) = point.category_name {
+                    text.push_str(cat);
+                } else {
+                    text.push_str(&(point.category_index + 1).to_string());
+                }
+            }
+            RichLabelPart::Percentage => text.push_str(point.percent.as_deref()?),
+            RichLabelPart::SeriesName => text.push_str(point.series_name?),
+        }
+    }
+    Some((text, own_color))
+}
+
+/// One shaped line of a data label (or `None` for an empty paragraph line that occupies vertical
+/// height without emitting glyphs), paired with its optional format-section color.
+pub(super) type LabelLine = Option<(ChartText, Option<Rgb>)>;
+
 /// A data label's text shaped into its lines, with the lines of its face, its color, its widest
 /// line and its legend key ([`Layout::shaped_label`]).
 pub(super) struct ShapedLabel<'a> {
-    /// Each line's text, with its own color where it has one.
-    shaped: Vec<(ChartText, Option<Rgb>)>,
+    /// Each line's text (or `None` for an empty paragraph line), with its own color where it has one.
+    shaped: Vec<LabelLine>,
     /// The lines of the label's face.
     pub(super) lines: LabelLines,
     /// The color of a line without its own.
@@ -650,19 +712,22 @@ impl ShapedLabel<'_> {
 }
 
 /// Emits the label's legend key `key` at the line's start `box_x`, painted against `theme`
-/// ([`LabelKey::push`]), and one glyph run per line in `shaped`, horizontally centered inside
-/// `max_width` from the key's width right of `box_x`, stepping downward by the single line of
-/// `lines` from `top_baseline`.
+/// ([`LabelKey::push`]), and one glyph run per non-empty line in `shaped`, horizontally centered
+/// inside `max_width` from the key's width right of `box_x`, stepping downward by the single line
+/// of `lines` from `top_baseline`.
 fn push_label_lines(
     items: &mut Vec<Item>,
-    shaped: Vec<(ChartText, Option<Rgb>)>,
+    shaped: Vec<LabelLine>,
     (box_x, top_baseline): (Length, Length),
     (max_width, lines): (Length, LabelLines),
     (color, key, theme): (Rgb, LabelKey<'_>, &ShapeTheme),
 ) -> Option<()> {
     key.push(items, (box_x, top_baseline), (lines, theme))?;
     let text_x = box_x + key.width();
-    for (line_idx, (text, own)) in (0_i64..).zip(shaped) {
+    for (line_idx, slot) in (0_i64..).zip(shaped) {
+        let Some((text, own)) = slot else {
+            continue;
+        };
         let x = text_x + (max_width - text.width()).div_toward_zero(2);
         let baseline = top_baseline + lines.single_line.checked_mul(line_idx)?;
         items.push(text.item(x, baseline, own.unwrap_or(color))?);
@@ -769,7 +834,7 @@ fn bar_data_label_place(
 /// Where the text of a stacked bar segment's centered data label (`ctr` or default) starts and
 /// where its baseline lies: the text box of `insets` around `width` and `lines.single_line` is
 /// centered horizontally and vertically on the segment's midpoint.
-fn centered_data_label_place(
+pub(super) fn centered_data_label_place(
     direction: BarDirection,
     (start, half): (Length, Length),
     value_mid: Length,
@@ -804,7 +869,7 @@ fn centered_data_label_place(
 /// the gap and the box's left inset beyond the bar's end; left of a bar below it, the text ends
 /// the gap and the box's right inset before the bar's end. Up and down, the box of the insets
 /// and the face's single line is centered on the bar.
-fn data_label_place(
+pub(super) fn data_label_place(
     direction: BarDirection,
     (start, half): (Length, Length),
     (end, beyond): (Length, bool),

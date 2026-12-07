@@ -445,45 +445,10 @@ impl CellMeasureBounds {
 }
 
 impl Layout<'_> {
-    /// Warns of the features of a table that F-Office does not apply: the table's own (shading
-    /// and fitted cells) once for the table and each part that sets them
-    /// ([`Layout::warn_of_table_shading`]), and the rows' own ([`Layout::warn_of_row_features`])
-    /// once for each row.
+    /// Warns of the features of a table that F-Office does not apply: the rows' own
+    /// ([`Layout::warn_of_row_features`]) once for each row.
     fn warn_of_table_features(&mut self, grid: &TableGrid) {
-        self.warn_of_table_shading(grid);
-        if grid
-            .table
-            .rows
-            .iter()
-            .flat_map(|row| &row.cells)
-            .any(|cell| cell.fit_text)
-        {
-            self.warn_of_feature(crate::Feature::FitText, grid.table.part.as_str());
-        }
         self.warn_of_row_features(grid);
-    }
-
-    /// Warns once for the table and each part that sets it of a shading of the whole table that
-    /// gives a fill or a pattern, of which F-Office draws only the shading of the cells: the
-    /// shading of the table after its style (`w:shd` of `w:tblPr`), or of a row's table
-    /// property exceptions (`w:tblPrEx`), which takes its place in the row.
-    fn warn_of_table_shading(&mut self, grid: &TableGrid) {
-        let mut parts: Vec<&str> = Vec::new();
-        for row in &grid.table.rows {
-            let shading = row
-                .exceptions
-                .shading
-                .as_ref()
-                .or(grid.props.shading.as_ref());
-            if let Some(set) = shading.filter(|set| set.value)
-                && !parts.contains(&set.part.as_str())
-            {
-                parts.push(set.part.as_str());
-            }
-        }
-        for part in parts {
-            self.warn_of_feature(crate::Feature::TableShading, part);
-        }
     }
 
     /// Warns once for each row of a table whose own alignment or cell spacing F-Office does
@@ -636,6 +601,7 @@ impl Layout<'_> {
             device: self.device,
             table_rules: decisions::TableRules::of(&self.context.quirks),
             right_to_left: self.section.right_to_left,
+            align_rows: self.settings.align_tables_row_by_row == crate::styles::CompatFlag::On,
         }
     }
 
@@ -693,30 +659,8 @@ impl Layout<'_> {
         let kept_before = self.previous.as_ref().is_some_and(|previous| previous.kept);
         // The space after the paragraph before the table stays above it, unless contextual
         // spacing removes it before the first paragraph of the first cell.
-        let prev_before_table = self.previous.take();
-        if let Some(previous) = &prev_before_table {
-            let first = table
-                .rows
-                .first()
-                .and_then(|r| r.cells.first())
-                .and_then(|c| c.blocks.first());
-            let drops = match first {
-                Some(crate::body::Block::Paragraph(p)) => {
-                    let props = self.styles.paragraph_properties_without_list_level(
-                        &p.props,
-                        self.column.cell.as_deref(),
-                    );
-                    previous.drops_after_before(props.style.as_deref())
-                }
-                _ => false,
-            };
-            if !drops {
-                self.advance_space(previous.after);
-            }
-        }
+        let table_prev = self.advance_before_table(table);
         self.place_column_top();
-        let table_prev =
-            prev_before_table.map_or_else(|| self.cell_prev_style.clone(), |p| p.style);
         let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
         let outer = self.column.clone();
         let least = self.least_widths_for(table, &style);

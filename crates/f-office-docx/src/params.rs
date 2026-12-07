@@ -357,6 +357,13 @@ pub const CHART_DEPTH_PERCENT: i64 = 100;
 /// - status: specified
 pub const CHART_DEPTH_PERCENTS: (i64, i64) = (20, 2_000);
 
+/// The smallest and the largest height of a 3-D chart (`c:hPercent`, ECMA-376 Part 1, §21.2.2.79,
+/// the bounds of `ST_HPercent`), in percent of its base width.
+///
+/// - unit: percent
+/// - status: specified
+pub const CHART_HEIGHT_PERCENTS: (i64, i64) = (5, 500);
+
 /// The largest gap in depth in front of and behind the columns of a 3-D bar chart
 /// (`c:gapDepth`, ECMA-376 Part 1, the largest `ST_GapAmount`), in percent of a column's depth.
 ///
@@ -484,6 +491,14 @@ pub const CHART_TEXT_SIZE: i64 = 20;
 /// - unit: half-points
 /// - status: measured
 pub const CHART_STYLED_TITLE_SIZE: i64 = 36;
+
+/// The scale of a chart title that writes no size relative to the chart space's text size `S`
+/// (`c:chartSpace/c:txPr/a:p/a:pPr/a:defRPr/@sz`), where the target draws a title's text: `1.2`
+/// (`6 / 5`), with and without a chart style.
+///
+/// - unit: ratio
+/// - status: measured
+pub const CHART_TITLE_TEXT_SCALE: (i64, i64) = (6, 5);
 
 /// The gap between the end of a bar and the text box of its data label: 3.00 pt.
 ///
@@ -894,6 +909,43 @@ pub const CHART_LINES_VALUE_BASELINE_DESCENTS: i64 = 3;
 /// - unit: parts of the labels' win top
 /// - status: measured
 pub const CHART_LINES_CATEGORY_TOP_PARTS: i64 = 2;
+/// The 0.75 pt tier pad (matching a 1 px / 0.75 pt axis divider stroke) added to each tier of
+/// multi-level category labels (`<c:multiLvlStrRef>`).
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_MULTI_LEVEL_PAD: Length = point_parts(75, PERCENT);
+/// The cell size (`0.75 pt` = 1 px at 96 DPI; 8 cells = `6.0 pt` tile period) of an OOXML
+/// `<a:pattFill>` 8x8 preset pattern bitmap on Word for Windows charts.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHART_PATTERN_CELL: Length = point_parts(75, PERCENT);
+/// Top-down 8x8 tile bitmaps (MSB = left column) of the 18 measured OOXML `<a:pattFill>` presets
+/// on Word for Windows, in `PatternPreset` discriminant order.
+///
+/// - unit: 8x8 bit masks
+/// - status: measured
+pub const CHART_PATTERN_BITMAPS: [[u8; 8]; 18] = [
+    [0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88], // ltUpDiag
+    [0x33, 0x66, 0xCC, 0x99, 0x33, 0x66, 0xCC, 0x99], // dkUpDiag
+    [0x88, 0x44, 0x22, 0x11, 0x88, 0x44, 0x22, 0x11], // ltDnDiag
+    [0xCC, 0x66, 0x33, 0x99, 0xCC, 0x66, 0x33, 0x99], // dkDnDiag
+    [0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00], // narHorz
+    [0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55], // narVert
+    [0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // horz
+    [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80], // vert
+    [0x80, 0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00], // pct10
+    [0x88, 0x22, 0x88, 0x22, 0x88, 0x22, 0x88, 0x22], // pct25
+    [0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55], // pct50
+    [0xFF, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80], // lgGrid
+    [0x99, 0x66, 0x66, 0x99, 0x99, 0x66, 0x66, 0x99], // smCheck
+    [0xF0, 0xF0, 0xF0, 0xF0, 0x0F, 0x0F, 0x0F, 0x0F], // lgCheck
+    [0x81, 0x42, 0x24, 0x18, 0x18, 0x24, 0x42, 0x81], // diagCross
+    [0xFF, 0x88, 0x88, 0x88, 0xFF, 0x88, 0x88, 0x88], // smGrid
+    [0xAA, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00], // dotGrid
+    [0x83, 0x07, 0x0E, 0x1C, 0x38, 0x70, 0xE0, 0xC1], // wdUpDiag
+];
 /// The distance from the end of a title's lines to the plot area's top, less half a value
 /// label's line, where that is more than [`CHART_TITLE_TOP`].
 ///
@@ -2432,6 +2484,13 @@ pub const HOURS_PER_HALF_DAY: u8 = 12;
 /// - status: specified
 pub const MINUTES_PER_HOUR: u8 = 60;
 
+/// The largest absolute hour offset permitted in an `xsd:dateTime` timezone (W3C XML Schema
+/// Part 2, section 3.2.7.3: `-14:00` through `+14:00`).
+///
+/// - unit: hours
+/// - status: specified
+pub const MAX_XSD_TZ_OFFSET_HOURS: u8 = 14;
+
 /// The seconds that a minute can have, with room for a leap second.
 ///
 /// - unit: seconds
@@ -3052,6 +3111,14 @@ pub const TURNED_LINE_ROOM: (i64, i64) = (1, 32);
 /// - unit: share of the line height
 /// - status: unknown
 pub const EXACT_BASELINE: (i64, i64) = (4, 5);
+
+/// How far below the baseline an East Asian face anchors its `w:textAlignment="bottom"` edge on
+/// Word for Windows: three quarters of its pixel descent (`round_half_up(3 * descent / 4)`),
+/// whereas a non-East-Asian face anchors at half its pixel descent (`floor(descent / 2)`).
+///
+/// - unit: share of the face's pixel descent
+/// - status: measured
+pub const EAST_ASIAN_BOTTOM_ANCHOR: (i64, i64) = (3, 4);
 
 /// The length of the pieces in which Word lays out a paragraph's text from compatibility mode
 /// [`TEXT_PIECE_MODE`]: at each multiple of it, counted in UTF-16 code units from the start of
@@ -3739,6 +3806,22 @@ pub const MATH_DENOMINATOR_SHIFT_DOWN: (i64, i64) = (1030, 2048);
 /// - status: derived
 pub const MATH_DENOMINATOR_DISPLAY_SHIFT_DOWN: (i64, i64) = (1370, 2048);
 
+/// How far the baseline of a barless fraction's (`m:type="noBar"`) numerator lies above the
+/// fraction's baseline outside display style: the `StackTopShiftUp` of Cambria Math's `MATH`
+/// table, in font units of its em of 2048, at the size of the fraction.
+///
+/// - unit: font units per em
+/// - status: derived
+pub const MATH_STACK_TOP_SHIFT_UP: (i64, i64) = (940, 2048);
+
+/// How far the baseline of a barless fraction's (`m:type="noBar"`) denominator lies below the
+/// fraction's baseline outside display style: the `StackBottomShiftDown` of Cambria Math's
+/// `MATH` table, in font units of its em of 2048, at the size of the fraction.
+///
+/// - unit: font units per em
+/// - status: derived
+pub const MATH_STACK_BOTTOM_SHIFT_DOWN: (i64, i64) = (770, 2048);
+
 /// The smallest gap between the ink of a part of a fraction and the edge of its bar, for a
 /// fraction in any style but display style: the `FractionNumeratorGapMin` and the
 /// `FractionDenominatorGapMin` of Cambria Math's `MATH` table, which are equal, in font units
@@ -3844,6 +3927,13 @@ pub const CELL_WIDOW_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 /// - status: measured
 pub const UNSET_SIDE_MARGIN: Length = twips(10);
 
+/// The built-in left and right cell margin of Word's immutable `Normal Table` style (`sti = 11`,
+/// non-custom table style named `"Normal Table"` or `"Table Normal"`): 108 twips, 5.4 pt.
+///
+/// - unit: half-EMU
+/// - status: measured
+pub const NORMAL_TABLE_SIDE_MARGIN: Length = twips(108);
+
 /// Half the right-edge room that an aligned left-to-right floating table takes from mode 15 (and
 /// in nested tables in all modes) when the first row's last cell has no drawn right border and
 /// the table's right border is not `nil`: 15 twips, 0.75 pt.
@@ -3941,3 +4031,120 @@ pub const ODTTF_XOR_BYTES: usize = 32;
 /// - unit: font parts
 /// - status: limit
 pub const MAX_EMBEDDED_FONT_PARTS: usize = 64;
+
+// Edit limits and revision bounds.
+
+/// Default maximum size of an edit list JSON payload in bytes (`16 MiB`).
+///
+/// - unit: bytes
+/// - status: limit
+pub const DEFAULT_EDIT_MAX_LIST_BYTES: usize = 16 << 20;
+
+/// Default maximum number of operations in one edit list.
+///
+/// - unit: operations
+/// - status: limit
+pub const DEFAULT_EDIT_MAX_EDITS: usize = 10_000;
+
+/// Default maximum size of one XML fragment or replacement value in bytes (`4 MiB`).
+///
+/// - unit: bytes
+/// - status: limit
+pub const DEFAULT_EDIT_MAX_XML_BYTES: usize = 4 << 20;
+
+/// Default maximum size of one binary file payload in bytes (`32 MiB`).
+///
+/// - unit: bytes
+/// - status: limit
+pub const DEFAULT_EDIT_MAX_FILE_BYTES: usize = 32 << 20;
+
+/// Maximum nesting depth walked when wrapping elements with tracked-change markup.
+///
+/// - unit: levels
+/// - status: limit
+pub const MAX_TRACK_CHANGES_DEPTH: usize = 64;
+
+/// Maximum number of tracked revisions collected from one XML part for inspection.
+///
+/// - unit: revisions
+/// - status: limit
+pub const MAX_COLLECTED_REVISIONS: usize = 100_000;
+
+/// Maximum number of comments collected from one document for inspection.
+///
+/// - unit: comments
+/// - status: limit
+pub const MAX_COLLECTED_COMMENTS: usize = 100_000;
+
+/// Maximum valid `w14:paraId` value in WordprocessingML (ECMA-376 / MS-DOCX: `00000001..=7FFFFFFF`).
+///
+/// - unit: id
+/// - status: specified
+pub const MAX_PARA_ID: u32 = 0x7FFF_FFFF;
+
+// Run fit-to-width (`w:rPr/w:fitText`).
+
+/// Quarter-cell weight denominator for `w:fitText` inner gap expansion: one half-cell (or one
+/// character without `balanceSingleByteDoubleByteWidth`) carries 4 quarter-cells, a full-width
+/// cell carries 2x that (8), and an East Asian quarter-em auto-space carries 1 or 2 quarter-cells.
+///
+/// - unit: quarter-cells per character unit
+/// - status: derived
+pub const FIT_TEXT_QUARTER_CELLS: i64 = 4;
+
+/// Minimum post-compression width shortfall (one half-point, 10 twips) above which Word
+/// distributes residual character spacing across inner gaps after `w:fitText` horizontal scaling.
+///
+/// - unit: length
+/// - status: derived
+pub const FIT_TEXT_RESIDUAL_FLOOR: Length = Length::from_units(Length::UNITS_PER_HALF_POINT);
+
+// Field formula evaluation (`fields_eval`).
+
+/// Maximum nesting depth of expressions parsed in one Word `=` field formula.
+///
+/// - unit: levels
+/// - status: limit
+pub const MAX_FORMULA_DEPTH: usize = 32;
+
+/// Maximum number of AST nodes allocated while parsing one Word `=` field formula.
+///
+/// - unit: nodes
+/// - status: limit
+pub const MAX_FORMULA_NODES: usize = 256;
+
+/// Maximum magnitude of an integer exponent evaluated by `^` in a Word `=` field formula.
+///
+/// - unit: exponent
+/// - status: limit
+pub const MAX_FORMULA_EXPONENT: i32 = 1_000;
+
+/// Maximum number of table cells collected from one explicit or directional formula range.
+///
+/// - unit: cells
+/// - status: limit
+pub const MAX_FORMULA_RANGE_CELLS: usize = 10_000;
+
+/// Maximum 1-based column or row index parsed from an A1-style cell reference in a formula.
+///
+/// - unit: index
+/// - status: limit
+pub const MAX_FORMULA_CELL_INDEX: usize = 16_384;
+
+/// Fractional decimal digits retained by fixed-point arithmetic in Word formula evaluation.
+///
+/// - unit: digits
+/// - status: limit
+pub const FORMULA_DECIMAL_PLACES: u32 = 9;
+
+/// Maximum series terms evaluated for deterministic fixed-point `ln` and `exp` in fractional `^`.
+///
+/// - unit: iterations
+/// - status: limit
+pub const FORMULA_SERIES_TERMS: usize = 40;
+
+/// Natural logarithm of 2 scaled by `10^9` (`round(ln(2) * 10^9)`), for fixed-point fractional `^`.
+///
+/// - unit: billionths
+/// - status: derived
+pub const FORMULA_LN2_SCALED: i128 = 693_147_181;

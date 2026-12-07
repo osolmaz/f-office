@@ -1,5 +1,5 @@
-//! Shared HTTP client, `User-Agent`, multipart builder, and SHA-256 helpers for `foffice report`
-//! and `foffice update`.
+//! Shared HTTP client, `User-Agent`, multipart builder, and the SHA-256 and hexadecimal helpers
+//! of `foffice report`, `foffice update` and `foffice serve`.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -36,9 +36,14 @@ pub(crate) fn agent() -> ureq::Agent {
 /// Lowercase 64-character hex SHA-256 digest of `bytes`.
 #[must_use]
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
+    lowercase_hex(&Sha256::digest(bytes))
+}
+
+/// `bytes` as lowercase hexadecimal, two digits for each byte.
+#[must_use]
+pub(crate) fn lowercase_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         let _ = write!(out, "{byte:02x}");
     }
     out

@@ -49,6 +49,8 @@ pub(super) struct NoteNumbers {
     /// The last height of each separator, with the story inputs of its layout, which a use
     /// with equal story inputs takes again.
     separators: HashMap<Separator, (StoryInputs, SeparatorHeight)>,
+    /// Cached full height of the listed footnote `continuationNotice` story, keyed by story inputs.
+    continuation_notice: Option<(StoryInputs, Length)>,
 }
 
 impl NoteNumbers {
@@ -511,7 +513,7 @@ impl<'a> Layout<'a> {
         self.record_places(&numbers, rest);
         let mut y = self.notes_top(self.page_bottom() - height + slack);
         let separator = if rest.is_some() {
-            if self.context.notes.has_continuation_notice {
+            if self.context.notes.has_continuation_notice && !self.has_listed_footnote_notice() {
                 self.output
                     .warnings
                     .push(crate::Warning::FeatureNotSupported {
@@ -542,14 +544,77 @@ impl<'a> Layout<'a> {
                 continue;
             }
             let cut = self.place_note(&section, *number, y, (from, to));
-            let next = numbers.get(index + 1).copied();
-            let size = self.note_size(*number).0 + self.note_after(*number, next);
-            y += size - cut;
+            y += self.placed_note_step(&numbers, index, (part, carried)) - cut;
         }
         if let Some(part) = part {
+            self.place_footnote_continuation_notice(&section, y);
             let carried = carried.to_vec();
             self.carry_note_rest(part, &carried);
         }
+    }
+
+    /// Vertical advance for the footnote placed at `index` in `numbers`: `part.kept` when this
+    /// footnote splits onto the next page, or its full size plus its space after otherwise.
+    fn placed_note_step(
+        &mut self,
+        numbers: &[NoteNumber],
+        index: usize,
+        (part, carried): (Option<Part>, &[NoteNumber]),
+    ) -> Length {
+        let Some(&number) = numbers.get(index) else {
+            return Length::ZERO;
+        };
+        if let Some(split) = part.filter(|p| p.number == number) {
+            return split.kept;
+        }
+        let next = numbers
+            .get(index + 1)
+            .copied()
+            .filter(|n| !carried.contains(n) && part.is_none_or(|p| p.number != *n || p.lines > 0));
+        self.note_size(number).0 + self.note_after(number, next)
+    }
+
+    /// Whether `word/footnotes.xml` defines a `continuationNotice` story whose ID is listed under
+    /// `<w:settings><w:footnotePr>`.
+    pub(super) fn has_listed_footnote_notice(&self) -> bool {
+        self.context.notes.continuation_notice_id.is_some_and(|id| {
+            !self.context.notes.continuation_notice.is_empty()
+                && self.settings.listed_footnotes.contains(id)
+        })
+    }
+
+    /// Full height of the listed footnote `continuationNotice` story (including trailing
+    /// non-automatic space after), or zero when none is active.
+    pub(super) fn footnote_notice_height(&mut self) -> Length {
+        if !self.has_listed_footnote_notice() {
+            return Length::ZERO;
+        }
+        let section = self.note_section();
+        let inputs = self.story_inputs(&section);
+        if let Some((kept, height)) = &self.output.notes.continuation_notice
+            && *kept == inputs
+        {
+            return *height;
+        }
+        let height = self.measure_footnote_notice(&inputs);
+        self.output.notes.continuation_notice = Some((inputs, height));
+        height
+    }
+
+    /// Places the listed footnote `continuationNotice` story at `top` below the last footnote line
+    /// on a continuing page.
+    fn place_footnote_continuation_notice(&mut self, section: &Section, top: Length) {
+        if !self.has_listed_footnote_notice() {
+            return;
+        }
+        let blocks = self.context.notes.continuation_notice.clone();
+        let story = super::Story {
+            kind: super::StoryKind::FootnoteContinuationNotice,
+            numbers: super::StoryNumbers::PAGE_ONE,
+        };
+        let (items, _, lines) = self.placed_story(section, &blocks, top, story);
+        self.items.extend(items);
+        self.output.placed.extend(lines);
     }
 
     /// Lays out the lines of the footnote `number` from the line `from` to the line `to`, or

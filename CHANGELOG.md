@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
+### Added
+
+- **Tracked changes, redlining, threaded comments, and markup rendering**:
+  - Tracked authoring (`EditOptions::track_changes` with `TrackChanges`), multi-round nested `w:ins`/`w:del` revision cursor, `Verb::{Accept, Reject}`, `<w:trackRevisions/>`, `Document::revisions()`, and strict `xsd:dateTime` validation on revision and comment timestamps.
+  - Full threaded comments (`comments.xml` + `commentsExtended.xml` with `w14:paraId`, `w15:paraIdParent`, and `w15:done`), reply/resolve/reopen/cascading delete operations, and `Document::comments()`.
+  - Deterministic DOCX-to-DOCX redline comparison (`f_office::redline`) copying inserted paragraphs, rows, and tables verbatim with their styles, tabs, breaks, fields, and `w:tblGrid`.
+  - Markup view modes (`MarkupMode::{NoMarkup, SimpleMarkup, AllMarkup, Original}`) with inline author-colored underlines/strikethroughs, margin change bars, comment highlights, anchor brackets, connector lines, and margin balloons.
+  - Full end-to-end bindings across `f-office-wasm`, `@f-office/core`, `@f-office/docs`, `foffice` CLI (`redline`, `revisions`, `comments`, `--track-changes`, `--markup`), MCP tools, and opt-in `@f-office/docs-react` `<MarkupModeSwitcher />` and `<ReviewSidebar />` components.
+- **Live field, formula, `SEQ`, and two-pass `TOC`/`TOF` refresh on edit**:
+  - Pure-Rust fixed-point Word table formula evaluator (`fields_eval` with `ABOVE`/`BELOW`/`LEFT`/`RIGHT`, A1 cell ranges, `\#` numeric picture switches, cycle detection, and iterative stack-safe evaluation), `SEQ` sequence renumbering, and two-pass `TOC`/`TOF` page-number rebuild via `Document::refresh_fields()`, `foffice edit --refresh-fields`, and MCP.
+- **Expanded WordprocessingML & international typography**:
+  - Inline character/run borders (`w:rPr/w:bdr`), run and cell fit-to-width text (`w:fitText` and `w:tcFitText`), complete CJK vertical line alignment (`w:textAlignment`), and CJK hanging punctuation (`w:overflowPunct`).
+  - Automatic hyphenation expanded to 17 permissive `hyph-utf8` languages (`en`, `fr`, `es`, `de` core + 13 extended behind default features), `Configuration::proofing_languages`, and lazy runtime `load_hyphenation_language` / `Renderer::loadHyphenationLanguage` for lean WebAssembly builds.
+  - Data-driven OpenType shaping (`f-office-fonts`, `f-office-docx`) expanded to pointed Hebrew (`niqqud`/cantillation), NFD Latin/Cyrillic/Greek combining diacritical marks, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam, Sinhala, and Tibetan.
+- **Major native chart (`c:chart`) expansion**:
+  - 3-D stacked and percent-stacked columns with solid walls and `hPercent`, native charts inside drawing groups (`<wpg:graphicFrame>`), multi-level category labels (`<c:multiLvlStrRef>`), automatic rotated category labels, preset pattern fills (`a:pattFill`), overlaid and mixed-format titles, secondary right-axis titles, `<c:dropLines>` and `<c:hiLowLines>`, unequal series value lengths, and negative/high-precision pie slices.
+
+### Changed
+
+- **Unified search & outline APIs**: Consolidated `Document::search` and `Document::outline` across Rust, CLI, and local server; stripped any forged internal `urn:f-office:note` XML attributes during parsing; removed superseded `Feature::TableShading`, `Feature::FitText`, and `Feature::HangingPunctuation` warning variants.
+- **Broad layout fidelity improvements**: Major advances in East Asian justification/spacing (`CountedShares`, mark compression, NBSP handling), fixed-table grid reconciliation, `alignTablesRowByRow`, `keepNext` chains at leading page breaks, list label tab wrapping, inline drawing origins, and OMML math atom spacing (functions, scripts, n-ary limits, italic corrections, and unary signs).
+
 ## [0.4.2] - 2026-12-05
 
 ### Added
@@ -131,7 +155,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - CLI commands `foffice convert` (PDF and PNG), `foffice read` (paragraph/table addresses and page spans), `foffice edit` (atomic JSON edit lists), and `foffice diff` (cropped changed regions), bundling metric-compatible open fonts from Compatifont (`OFL-1.1`).
 - Prebuilt binaries for macOS (`aarch64`, `x86_64`), Linux (`x86_64`, `aarch64`), and Windows (`x86_64`) with `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/osolmaz/f-office/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/osolmaz/f-office/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/osolmaz/f-office/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/osolmaz/f-office/compare/v0.3.1...v0.4.0

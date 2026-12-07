@@ -8,9 +8,10 @@
 //! BMP format, and text comes back as [`Text`], because which font a face name finds and how
 //! its glyphs are placed belong to the format crate.
 //!
-//! The file's frame (`rclFrame` of its header) fills the frame on the page. A record that this
-//! crate does not draw is skipped, and so are the EMF+ records in comments: the player draws
-//! the GDI records beside them. The clip of an EMF file's records cuts
+//! The file's frame (`rclFrame` of its header) fills the frame on the page. When an EMF file
+//! carries an `EMF+` stream in `EMR_COMMENT` records with at least one vector drawing record and
+//! every EMF+ object and record is supported, the EMF+ player draws it; otherwise, EMF+ comments
+//! are skipped and the GDI player draws the GDI records beside them. The clip of an EMF file's records cuts
 //! what they draw ([`Drawing::Clipped`]): clip rectangles, clip paths and regions that replace
 //! the clip or cut it, the meta region, the clip that a saved state keeps, and the rectangle of
 //! a clipped text record. The other ways to combine a clip and the clips of a WMF file are
@@ -27,6 +28,7 @@ mod codes;
 mod command;
 mod dib;
 mod emf;
+mod emfplus;
 mod geometry;
 mod map;
 mod player;
@@ -40,7 +42,7 @@ use f_office_units::Length;
 
 pub use emf::{FrameSpan, frame_size, play, play_with_span};
 pub use warning::{RecordType, Warned, Warning, Warnings};
-pub use wmf::play_wmf;
+pub use wmf::{play_wmf, play_wmf_with_span};
 
 /// The place of a picture on the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

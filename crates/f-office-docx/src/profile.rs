@@ -578,6 +578,9 @@ pub struct Profile {
     /// The time zone of the machine in minutes east of UTC (`zone_minutes`), or none when no
     /// layer gives one.
     zone_minutes: Option<i32>,
+    /// Configured proofing languages for automatic hyphenation, or none to use the target
+    /// profile's default language set.
+    proofing_languages: Option<Vec<f_office_hyphenate::Language>>,
     merged: Arc<Merged>,
 }
 
@@ -708,6 +711,23 @@ impl Profile {
         if zone_minutes.is_some_and(|minutes| !in_a_day(minutes)) {
             return Err(Error::Value("zone_minutes"));
         }
+        let proofing_languages = match own.configuration.proofing_languages.as_ref() {
+            Some(tags) => {
+                let mut langs = Vec::new();
+                for tag in tags {
+                    if tag.trim().is_empty() {
+                        return Err(Error::Value("proofing_languages"));
+                    }
+                    if let Some(lang) = f_office_hyphenate::Language::of_tag(tag)
+                        && !langs.contains(&lang)
+                    {
+                        langs.push(lang);
+                    }
+                }
+                Some(langs)
+            }
+            None => None,
+        };
         let environment_name = own
             .fonts
             .environment
@@ -735,6 +755,7 @@ impl Profile {
             environment,
             symbol_fonts,
             zone_minutes,
+            proofing_languages,
             target,
             configuration,
             overrides,
@@ -801,6 +822,13 @@ impl Profile {
     #[must_use]
     pub(crate) const fn quirks(&self) -> crate::quirks::Quirks {
         self.quirks
+    }
+
+    /// Configured proofing languages for automatic hyphenation, or `None` to use the target's
+    /// default set.
+    #[must_use]
+    pub(crate) fn proofing_languages(&self) -> Option<&[f_office_hyphenate::Language]> {
+        self.proofing_languages.as_deref()
     }
 
     /// The variant that the profile takes of each quirk, as the quirk's name and the variant's

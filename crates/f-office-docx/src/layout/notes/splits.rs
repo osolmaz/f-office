@@ -234,14 +234,15 @@ impl Layout<'_> {
             - space
             - self.notes_span(Some(number), carried);
         let carried = carried.len();
+        let notice = self.footnote_notice_height();
         let part = self
             .note_breaks(number)
             .into_iter()
             .rev()
             .filter(|at| at.rest <= limit)
             .find(|at| {
-                let fit_height = at.height - self.note_after_slack(at.after);
-                fits(self, before + fit_height)
+                let slack = self.split_after_slack(at.after, notice);
+                fits(self, before + at.height - slack + notice)
             })
             .map(|at| {
                 let part = Part {
@@ -249,18 +250,22 @@ impl Layout<'_> {
                     lines: at.lines,
                     kept: at.height,
                     rest: at.rest,
-                    slack: self.note_after_slack(at.after),
+                    slack: self.split_after_slack(at.after, notice),
                     bound: 0,
                     carried,
                 };
-                (before + at.height, part)
+                (before + at.height + notice, part)
             });
         if part.is_some() || !in_turn || whole.is_empty() {
             return part;
         }
         let rest = self.note_size(number).0;
-        let height = separator + self.notes_span(last, whole);
-        let slack = self.note_trailing_slack(whole);
+        let height = separator + self.notes_span(last, whole) + notice;
+        let slack = if notice > Length::ZERO {
+            Length::ZERO
+        } else {
+            self.note_trailing_slack(whole)
+        };
         (rest <= limit && fits(self, height - slack)).then_some((
             height,
             Part {
@@ -273,6 +278,16 @@ impl Layout<'_> {
                 carried,
             },
         ))
+    }
+
+    /// Trailing `after` slack at a footnote split: zero when a continuation notice follows the
+    /// kept footnote lines at the bottom of the page.
+    fn split_after_slack(&self, after: Length, notice: Length) -> Length {
+        if notice > Length::ZERO {
+            Length::ZERO
+        } else {
+            self.note_after_slack(after)
+        }
     }
 
     /// The index of the first of the footnotes `numbers` of a line that has no room whole

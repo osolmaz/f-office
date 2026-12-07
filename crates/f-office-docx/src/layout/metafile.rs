@@ -355,7 +355,7 @@ impl Layout<'_> {
                 // (`warnings::of_metafile`), so each placement drops its own.
                 let bytes = image.load_bytes()?;
                 let played = if image.format == ImageFormat::Wmf {
-                    f_office_emf::play_wmf(&bytes, frame)
+                    decisions::play_wmf(&self.context.quirks, picture.from_vml, &bytes, frame)
                 } else {
                     decisions::play_emf(&self.context.quirks, picture.from_vml, &bytes, frame)
                 };

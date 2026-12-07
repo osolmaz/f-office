@@ -19,20 +19,8 @@ mod zoom;
 
 use f_office::{Address, StoryLink, StoryParagraph, TextLine, TextStory};
 
-/// A heading of the document's outline.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OutlineEntry {
-    /// The heading's level, from 0 for the top level to 8: the level that the body's table of
-    /// contents gives it when the outline follows that table, else its outline level.
-    pub level: u8,
-    /// The heading's text on one line: each tab and line break as a space, without the spaces
-    /// at its ends.
-    pub text: String,
-    /// The index of the page of its first line, counted from 0.
-    pub page: u32,
-    /// The address of its paragraph in the body, which the story text of the body gives too.
-    pub address: Address,
-}
+/// A heading of the document's outline, as the engine gives it.
+pub use f_office::OutlineEntry;
 
 pub use crate::drawn::{DrawRequest, PIXEL_BUDGET};
 pub use crate::input::{
@@ -376,11 +364,10 @@ impl Viewer {
         let page = places.page_at(edge);
         let mut current = None;
         for (index, entry) in self.outline.iter().enumerate() {
-            let on = usize::try_from(entry.page).unwrap_or(usize::MAX);
-            if on > page {
+            if entry.page > page {
                 break;
             }
-            if on < page
+            if entry.page < page
                 || self
                     .heading_top(&places, index)
                     .is_some_and(|top| top <= edge)
@@ -395,7 +382,7 @@ impl Viewer {
     /// top of its page while the viewer lacks the page's text map.
     fn heading_top(&self, places: &Places, index: usize) -> Option<f64> {
         let entry = self.outline.get(index)?;
-        let page = usize::try_from(entry.page).ok()?;
+        let page = entry.page;
         let place = places.pages.get(page)?;
         let top = self
             .texts

@@ -10,13 +10,18 @@ use f_office_paint::Item;
 use f_office_units::scale::THOUSANDTHS;
 use f_office_units::{Edges, Length};
 
-use super::scatter::x_units;
+use super::categories::UPWARD;
+use super::scatter::{x_units, x_units_in_span};
+use super::wrap::{WrapOutcome, WrapRules, WrappedLines, wrap_text};
 use super::{
     BarDirection, DrawnParts, LabelLines, UnitParts, ValueAxis, ZERO, chart_props,
-    holds_all_data_labels, sum, ten_power,
+    holds_all_data_labels, layout_edges, sum, ten_power,
 };
-use crate::chart::{BarStacking, ChartGroup, Columns, Decimal, LegendPlace, PlotPlace, Series};
+use crate::chart::{
+    BarStacking, CategoryLevels, ChartGroup, Columns, Decimal, LegendPlace, PlotPlace, Series,
+};
 use crate::layout::{Layout, decisions};
+use crate::params::{CHART_LINES_LABEL_START, CHART_MULTI_LEVEL_PAD, CHART_PLOT_RIGHT};
 
 /// The decimal scale (`10^9`) used for 100%-stacked bar shares so each segment endpoint keeps
 /// nine decimal places of precision and normalizes exact `1` and `-1` back to exponent 0.
@@ -223,6 +228,9 @@ fn sum_line_values(lines: &[Series], categories: usize) -> Option<Vec<Vec<Option
         }
         let mut acc = ZERO;
         for (series, row) in lines.iter().zip(&mut out) {
+            if category >= series.values.len() {
+                continue;
+            }
             if let Some(value) = series.values.get(category).copied().flatten() {
                 acc = sum(acc, value)?;
             }
@@ -241,22 +249,38 @@ fn percent_line_values(lines: &[Series], categories: usize) -> Option<Vec<Vec<Op
         let ScaledCategory::Values(scaled, total) = scale_percent_category(lines, category)? else {
             continue;
         };
-        let mut acc = 0_i128;
-        for (value, row) in scaled.into_iter().zip(&mut out) {
-            if let Some(v) = value {
-                acc = acc.checked_add(v)?;
-            }
-            let plotted = if total == 0 {
-                ZERO
-            } else {
-                share_decimal(acc, total)?
-            };
-            if let Some(slot) = row.get_mut(category) {
-                *slot = Some(plotted);
-            }
-        }
+        accumulate_percent_category(lines, &scaled, total, category, &mut out)?;
     }
     Some(out)
+}
+
+/// Writes cumulative percentage-stacked values for one `category` across `lines` into `out`,
+/// stopping each shorter series at its own length.
+fn accumulate_percent_category(
+    lines: &[Series],
+    scaled: &[Option<i128>],
+    total: i128,
+    category: usize,
+    out: &mut [Vec<Option<Decimal>>],
+) -> Option<()> {
+    let mut acc = 0_i128;
+    for ((series, &value), row) in lines.iter().zip(scaled).zip(out) {
+        if category >= series.values.len() {
+            continue;
+        }
+        if let Some(v) = value {
+            acc = acc.checked_add(v)?;
+        }
+        let plotted = if total == 0 {
+            ZERO
+        } else {
+            share_decimal(acc, total)?
+        };
+        if let Some(slot) = row.get_mut(category) {
+            *slot = Some(plotted);
+        }
+    }
+    Some(())
 }
 
 /// `acc / total` as a normalized [`Decimal`] rounded half away from zero to nine decimal places.
@@ -277,53 +301,45 @@ fn share_decimal(acc: i128, total: i128) -> Option<Decimal> {
     )
 }
 
+/// Resolved axis, plot, legend-twin, crossing, left-label anchor, and wrapped category lines for
+/// a horizontal bar chart.
+struct HorizontalGeometry {
+    axis: ValueAxis,
+    plot: Edges<Length>,
+    twin: Edges<Length>,
+    crossing: Length,
+    label_anchor: Length,
+    category_rows: Vec<WrappedLines>,
+}
+
 impl Layout<'_> {
     /// The items of a chart of clustered horizontal bars with the gap and overlap
     /// `(gap, overlap)` in its frame `frame`, and which of its text they hold, as
-    /// [`Self::columns`] gives them for a column chart. The value axis takes at most the units
-    /// of [`x_units`] for the frame's width and the advance of the labels' zero. The plot area
-    /// is the twin's ([`Self::label_plot`]) with the widest category label in the place of the
-    /// widest value label, and it ends half the width of the last value label left of the
-    /// twin's right edge. A deleted value axis ([`crate::chart::AxisForms::value_deleted`])
-    /// draws no value labels: the plot area ends at the twin's right edge, and its bottom is
-    /// that of a plot area without a band of labels below it. `None` when a step gives no place, and for an axis that the category
-    /// axis crosses above its lowest value or a manual layout of the plot area, which these
-    /// rules do not place.
+    /// [`Self::columns`] gives them for a column chart. Under an automatic layout, the value axis
+    /// takes at most the units of [`x_units`] for the frame's width and the advance of the labels'
+    /// zero; the plot area is the twin's ([`Self::label_plot`]) with the widest category label in
+    /// the place of the widest value label, ending half the width of the last value label left of
+    /// the twin's right edge (or at the twin's right edge when the value axis is deleted). Under
+    /// a manual `inner` layout, the plot area is `layout_edges(frame, layout.edges)` verbatim,
+    /// the value axis takes at most [`x_units_in_span`] for that box's width, and a right legend
+    /// stays beside the automatic plot area's right edge. `None` when a step gives no place, for
+    /// an axis that the category axis crosses above its lowest value, or for an `outer`/other
+    /// manual layout.
     pub(super) fn horizontal_bars(
         &mut self,
         chart: &Columns,
         (gap, overlap): (i64, i64),
         frame: Edges<Length>,
     ) -> Option<(Vec<Item>, DrawnParts)> {
-        if chart.plot_place != PlotPlace::Automatic {
-            return None;
-        }
-        let props = chart_props(chart, chart.value_label_size);
-        let zero = self.chart_text(&props, "0")?.width();
-        let most = x_units(frame.right - frame.left, zero);
-        let axis = ValueAxis::for_chart(chart, most)?;
-        if axis.crossing == axis.high
-            && !chart.axis_forms.low_labels
-            && !chart.axis_forms.category_hidden
-        {
-            return None;
-        }
-        let widest = if chart.axis_forms.category_hidden {
-            Length::ZERO
-        } else {
-            self.widest_category(chart)?
-        };
-        let labels_at_left = !chart.axis_forms.category_hidden
-            && (axis.crossing == axis.low || chart.axis_forms.low_labels);
-        let (plot, twin) =
-            self.horizontal_plot(chart, &axis, &props, (widest, labels_at_left), frame)?;
+        let HorizontalGeometry {
+            axis,
+            plot,
+            twin,
+            crossing,
+            label_anchor,
+            category_rows,
+        } = self.horizontal_geometry(chart, frame)?;
         let right = BarDirection::Right;
-        let crossing = self.place(&axis, right.values(plot), axis.crossing)?;
-        let label_anchor = self.horizontal_label_anchor(
-            chart,
-            (plot.left, crossing, widest, labels_at_left),
-            frame.left,
-        )?;
         let mut items = self.gridlines(chart, (&axis, right), plot);
         items.extend(self.bars(chart, (gap, overlap), (&axis, right), (plot, crossing)));
         items.extend(self.value_axis(chart, (&axis, right), plot));
@@ -335,8 +351,13 @@ impl Layout<'_> {
         });
         let all_data_labels = holds_all_data_labels(chart, data_labels.is_some());
         items.extend(data_labels.into_iter().flatten());
-        let axes_and_legend =
-            self.bar_texts(chart, (&axis, plot, twin, label_anchor), frame, &mut items);
+        let axes_and_legend = self.bar_texts(
+            chart,
+            (&axis, plot, twin, label_anchor),
+            &category_rows,
+            frame,
+            &mut items,
+        );
         Some((
             items,
             DrawnParts {
@@ -346,6 +367,178 @@ impl Layout<'_> {
                 units: UnitParts::ALL,
             },
         ))
+    }
+
+    /// Resolves the manual `inner` box (if any) and horizontal value axis for `chart` in `frame`.
+    fn horizontal_axis(
+        &mut self,
+        chart: &Columns,
+        props: &crate::props::RunProps,
+        frame: Edges<Length>,
+    ) -> Option<(Option<Edges<Length>>, ValueAxis)> {
+        let manual_inner = match chart.plot_place {
+            PlotPlace::Automatic => None,
+            PlotPlace::Manual(layout) if layout.inner => Some(layout_edges(frame, layout.edges)?),
+            PlotPlace::Manual(_) | PlotPlace::Other => return None,
+        };
+        let zero = self.chart_text(props, "0")?.width();
+        let most = match manual_inner {
+            Some(plot) => x_units_in_span(plot.right - plot.left, zero),
+            None => x_units(frame.right - frame.left, zero),
+        };
+        let axis = ValueAxis::for_chart(chart, most)?;
+        if axis.crossing == axis.high
+            && !chart.axis_forms.low_labels
+            && !chart.axis_forms.category_hidden
+        {
+            return None;
+        }
+        Some((manual_inner, axis))
+    }
+
+    /// Resolves the value axis, `(plot, twin)`, category-axis crossing, left category-label
+    /// anchor, and wrapped left category lines for a horizontal bar chart (automatic or manual
+    /// `inner`), or `None` when unsupported or without room.
+    fn horizontal_geometry(
+        &mut self,
+        chart: &Columns,
+        frame: Edges<Length>,
+    ) -> Option<HorizontalGeometry> {
+        let props = chart_props(chart, chart.value_label_size);
+        let (manual_inner, axis) = self.horizontal_axis(chart, &props, frame)?;
+        let labels_at_left = !chart.axis_forms.category_hidden
+            && (axis.crossing == axis.low || chart.axis_forms.low_labels);
+        let (widest, category_rows) =
+            self.horizontal_categories(chart, manual_inner, labels_at_left, frame)?;
+        let (plot, twin) = match manual_inner {
+            Some(plot) => self.manual_horizontal_plot(chart, plot, frame)?,
+            None => self.horizontal_plot(chart, &axis, &props, (widest, labels_at_left), frame)?,
+        };
+        let crossing = self.place(&axis, BarDirection::Right.values(plot), axis.crossing)?;
+        let label_anchor = self.horizontal_label_anchor(
+            chart,
+            (plot.left, crossing, widest, labels_at_left),
+            frame.left,
+        )?;
+        Some(HorizontalGeometry {
+            axis,
+            plot,
+            twin,
+            crossing,
+            label_anchor,
+            category_rows,
+        })
+    }
+
+    /// Resolves `(widest_line, wrapped_rows)` for horizontal bar category labels. Left-edge labels
+    /// wrap at spaces and after hyphens to [`Self::horizontal_label_cap`]; interior labels stay
+    /// unwrapped on one line.
+    fn horizontal_categories(
+        &mut self,
+        chart: &Columns,
+        manual_inner: Option<Edges<Length>>,
+        labels_at_left: bool,
+        frame: Edges<Length>,
+    ) -> Option<(Length, Vec<WrappedLines>)> {
+        if chart.axis_forms.category_hidden {
+            return Some((Length::ZERO, Vec::new()));
+        }
+        let names = chart.category_names.as_ref()?;
+        if names.iter().all(String::is_empty) {
+            return None;
+        }
+        let props = chart_props(chart, chart.label_size);
+        if !labels_at_left {
+            let widest = self.widest_category(chart)?;
+            let mut rows = Vec::with_capacity(names.len());
+            for name in names {
+                if name.is_empty() {
+                    rows.push(WrappedLines::default());
+                } else {
+                    let line_w = self.chart_text(&props, name)?.width();
+                    rows.push(WrappedLines {
+                        lines: vec![name.clone()],
+                        widest: line_w,
+                    });
+                }
+            }
+            return Some((widest, rows));
+        }
+        let cap = self.horizontal_label_cap(chart, manual_inner, frame)?;
+        let mut widest = Length::ZERO;
+        let mut rows = Vec::with_capacity(names.len());
+        for name in names {
+            let WrapOutcome::Lines(wrapped) =
+                wrap_text(name, cap, WrapRules::LEFT_CATEGORY, |text| {
+                    self.chart_text(&props, text).map(|shaped| shaped.width())
+                })?
+            else {
+                return None;
+            };
+            widest = widest.max(wrapped.widest);
+            rows.push(wrapped);
+        }
+        Some((widest, rows))
+    }
+
+    /// Maximum line width Word allows for left-edge horizontal bar category labels before
+    /// wrapping: half of the frame width outside any side legend and left axis title less
+    /// [`CHART_LINES_LABEL_START`] and the label gap under an automatic layout, or the room left
+    /// of the plot box less the label gap under a manual `inner` layout.
+    fn horizontal_label_cap(
+        &mut self,
+        chart: &Columns,
+        manual_inner: Option<Edges<Length>>,
+        frame: Edges<Length>,
+    ) -> Option<Length> {
+        let lines = self.label_lines(chart)?;
+        let gap = lines.label_gap()?;
+        let multi_extra = bar_multilevel_left_extra(chart, lines)?;
+        let cap = if let Some(plot) = manual_inner {
+            plot.left - frame.left - gap - multi_extra
+        } else {
+            let side_legend = if chart.legend_overlay {
+                Length::ZERO
+            } else {
+                match chart.legend {
+                    Some(LegendPlace::Left | LegendPlace::Right | LegendPlace::TopRight) => {
+                        let legend = self.legend_lines(chart)?;
+                        self.side_legend(chart, legend)?
+                    }
+                    _ => Length::ZERO,
+                }
+            };
+            let (left_title, _) = self.axis_title_rooms(chart)?;
+            (frame.right - frame.left - side_legend - left_title).div_toward_zero(2)
+                - CHART_LINES_LABEL_START
+                - gap
+                - multi_extra
+        };
+        (cap > Length::ZERO).then_some(cap)
+    }
+
+    /// Validates a manual `inner` horizontal plot box and computes the `twin` box beside which a
+    /// right legend stands (the automatic right edge, not the manual box's right edge).
+    fn manual_horizontal_plot(
+        &mut self,
+        chart: &Columns,
+        plot: Edges<Length>,
+        frame: Edges<Length>,
+    ) -> Option<(Edges<Length>, Edges<Length>)> {
+        if plot.right <= plot.left || plot.bottom <= plot.top {
+            return None;
+        }
+        let mut twin = plot;
+        if !chart.legend_overlay
+            && matches!(
+                chart.legend,
+                Some(LegendPlace::Right | LegendPlace::TopRight)
+            )
+        {
+            let legend = self.legend_lines(chart)?;
+            twin.right = frame.right - CHART_PLOT_RIGHT - self.side_legend(chart, legend)?;
+        }
+        Some((plot, twin))
     }
 
     /// Computes `(plot, twin)` for horizontal bars, adjusting `plot.right` for the last value
@@ -359,9 +552,15 @@ impl Layout<'_> {
         frame: Edges<Length>,
     ) -> Option<(Edges<Length>, Edges<Length>)> {
         let deleted = chart.axis_forms.value_deleted;
+        let multi_extra = if labels_at_left {
+            let lines = self.label_lines(chart)?;
+            bar_multilevel_left_extra(chart, lines)?
+        } else {
+            Length::ZERO
+        };
         let twin = self.label_plot(
             chart,
-            (labels_at_left.then_some(widest), None),
+            (labels_at_left.then_some(widest + multi_extra), None),
             !deleted,
             frame,
         )?;
@@ -391,8 +590,7 @@ impl Layout<'_> {
             return Some(plot_left);
         }
         let gap = self.label_lines(chart)?.label_gap()?;
-        (crossing - gap - widest >= frame_left + crate::params::CHART_LINES_LABEL_START)
-            .then_some(crossing)
+        (crossing - gap - widest >= frame_left + CHART_LINES_LABEL_START).then_some(crossing)
     }
 
     /// The width of the widest category label at the label size, or `None` when no category
@@ -415,6 +613,7 @@ impl Layout<'_> {
         &mut self,
         chart: &Columns,
         (axis, plot, twin, crossing): (&ValueAxis, Edges<Length>, Edges<Length>, Length),
+        category_rows: &[WrappedLines],
         frame: Edges<Length>,
         items: &mut Vec<Item>,
     ) -> bool {
@@ -434,7 +633,7 @@ impl Layout<'_> {
         let categories = if chart.axis_forms.category_hidden {
             Some(Vec::new())
         } else {
-            self.left_category_labels(chart, plot, crossing, lines)
+            self.left_category_labels(chart, (plot, crossing), category_rows, lines)
         };
         let all = values.is_some() && categories.is_some();
         items.extend(values.into_iter().flatten());
@@ -453,55 +652,213 @@ impl Layout<'_> {
         all && title.is_some() && axis_titles.is_some() && legend.is_some()
     }
 
-    /// One label for each category with a name, in its band from the bottom up: it ends its
-    /// width at the label size before the labels' gap before the plot area, and its baseline
-    /// lies [`LabelLines::value_baseline`] below its band's exact middle, as a value label of
-    /// the column chart twin stands at its value; an empty name draws no label. `None` when the
-    /// chart has no category names or a band is lower than the labels' win line, where Word
-    /// leaves labels out, which these rules do not choose.
+    /// One label (or wrapped stack of lines) for each category with a name, in its band from the
+    /// bottom up: its widest line ends at the labels' gap before `crossing`, narrower wrapped
+    /// lines of that category center horizontally inside its widest line, and the lines' baselines
+    /// step by `lines.line` centered vertically on `middle + lines.value_baseline()`. `None` when
+    /// a band is lower than the labels' win line, where Word leaves labels out.
     fn left_category_labels(
         &mut self,
         chart: &Columns,
-        plot: Edges<Length>,
-        crossing: Length,
+        (plot, crossing): (Edges<Length>, Length),
+        category_rows: &[WrappedLines],
         lines: LabelLines,
     ) -> Option<Vec<Item>> {
-        let names = chart.category_names.as_ref()?;
+        if category_rows.is_empty() {
+            return None;
+        }
         let (gap, down) = (lines.label_gap()?, lines.value_baseline()?);
-        let count = i64::try_from(names.len()).ok()?.max(1);
+        let count = i64::try_from(category_rows.len()).ok()?.max(1);
         let span = plot.bottom - plot.top;
         if span.div_toward_zero(count) < lines.line {
             return None;
         }
         let end = crossing - gap;
         let color = self.label_color(chart.category_label_fill.as_ref());
-        let mut items = Vec::with_capacity(names.len());
-        for (index, name) in (0_i64..).zip(names) {
-            if name.is_empty() {
-                continue;
-            }
+        let mut items = Vec::with_capacity(category_rows.len());
+        for (index, rows) in (0_i64..)
+            .zip(category_rows)
+            .filter(|(_, rows)| !rows.lines.is_empty())
+        {
             let rise = span
                 .checked_mul(index.checked_mul(2)?.checked_add(1)?)?
                 .div_toward_zero(count.checked_mul(2)?);
-            let middle = plot.bottom - rise;
-            items.push(self.chart_label(chart, name, color, |width| {
-                Some((end - width, middle + down))
+            let center_baseline = plot.bottom - rise + down;
+            self.push_left_category_stack(
+                chart,
+                rows,
+                (end, center_baseline, lines.line, color),
+                &mut items,
+            )?;
+        }
+        self.paint_bar_outer_category_levels(
+            chart,
+            category_rows,
+            (plot, crossing),
+            (color, lines),
+            &mut items,
+        )?;
+        Some(items)
+    }
+
+    /// Paints outer rotated (`-90°`) category levels and horizontal divider lines to the left of
+    /// a horizontal bar chart's inner category labels.
+    fn paint_bar_outer_category_levels(
+        &mut self,
+        chart: &Columns,
+        category_rows: &[WrappedLines],
+        (plot, crossing): (Edges<Length>, Length),
+        (color, lines): (f_office_paint::Rgb, LabelLines),
+        items: &mut Vec<Item>,
+    ) -> Option<()> {
+        let Some(levels) = &chart.category_levels else {
+            return Some(());
+        };
+        if levels.flattened || levels.levels.len() < 2 {
+            return Some(());
+        }
+        let widest_inner = category_rows
+            .iter()
+            .map(|r| r.widest)
+            .max()
+            .unwrap_or(Length::ZERO);
+        let inner_w = widest_inner + lines.label_gap()? + CHART_MULTI_LEVEL_PAD;
+        let outer_w = bar_multilevel_outer_width(lines)?;
+        self.paint_bar_outer_level_labels(
+            chart,
+            levels,
+            (plot, crossing, inner_w, outer_w),
+            (color, lines),
+            items,
+        )?;
+        self.paint_bar_outer_dividers(chart, levels, (plot, crossing, inner_w, outer_w), items)
+    }
+
+    /// Paints the upward-turned (`-90°`) outer level spans for a horizontal bar chart.
+    fn paint_bar_outer_level_labels(
+        &mut self,
+        chart: &Columns,
+        levels: &CategoryLevels,
+        (plot, crossing, inner_w, outer_w): (Edges<Length>, Length, Length, Length),
+        (color, lines): (f_office_paint::Rgb, LabelLines),
+        items: &mut Vec<Item>,
+    ) -> Option<()> {
+        let count = chart.categories;
+        let count_i64 = i64::try_from(count).ok()?.max(1);
+        let span = plot.bottom - plot.top;
+        let props = chart_props(chart, chart.label_size);
+        for level in 1..levels.levels.len() {
+            let level_i64 = i64::try_from(level).ok()?;
+            let x_left = crossing - inner_w - outer_w.checked_mul(level_i64)?;
+            let baseline_x = x_left + CHART_MULTI_LEVEL_PAD + lines.top;
+            for (start, end, text) in levels.spans(level, count) {
+                let start_i64 = i64::try_from(start).ok()?;
+                let end_i64 = i64::try_from(end).ok()?;
+                let y_mid = plot.bottom
+                    - span
+                        .checked_mul(start_i64 + end_i64)?
+                        .div_toward_zero(count_i64 * 2);
+                let shaped = self.chart_text(&props, text)?;
+                let start_y = y_mid + shaped.width().div_toward_zero(2);
+                items.push(shaped.turned_item(
+                    (baseline_x, start_y),
+                    (UPWARD, color),
+                    |reached| Some((Length::ZERO, -reached)),
+                )?);
+            }
+        }
+        Some(())
+    }
+
+    /// Paints the horizontal divider strokes between outer category groups for a horizontal bar
+    /// chart.
+    fn paint_bar_outer_dividers(
+        &mut self,
+        chart: &Columns,
+        levels: &CategoryLevels,
+        (plot, crossing, inner_w, outer_w): (Edges<Length>, Length, Length, Length),
+        items: &mut Vec<Item>,
+    ) -> Option<()> {
+        let count = chart.categories;
+        let count_i64 = i64::try_from(count).ok()?.max(1);
+        let span = plot.bottom - plot.top;
+        for edge in 0..=count {
+            let Some(depth) = levels.boundary_depth(edge, count) else {
+                continue;
+            };
+            let edge_i64 = i64::try_from(edge).ok()?;
+            let depth_i64 = i64::try_from(depth).ok()?;
+            let y = plot.bottom - span.checked_mul(edge_i64)?.div_toward_zero(count_i64);
+            let x_left = crossing - inner_w - outer_w.checked_mul(depth_i64)?;
+            items.extend(self.chart_rule(&chart.axis, (x_left, crossing), y));
+        }
+        Some(())
+    }
+
+    /// Emits the stacked wrapped lines of one left category label into `items`, with the widest
+    /// line ending at `end`, narrower lines centered inside it, and baselines stepping by `step`
+    /// centered vertically on `center_baseline`.
+    fn push_left_category_stack(
+        &mut self,
+        chart: &Columns,
+        rows: &WrappedLines,
+        (end, center_baseline, step, color): (Length, Length, Length, f_office_paint::Rgb),
+        items: &mut Vec<Item>,
+    ) -> Option<()> {
+        let row_count = i64::try_from(rows.lines.len()).ok()?;
+        let first_baseline = center_baseline - step.checked_mul(row_count - 1)?.div_toward_zero(2);
+        let widest_row = rows.widest;
+        for (row, text) in (0_i64..).zip(&rows.lines) {
+            let baseline = first_baseline + step.checked_mul(row)?;
+            items.push(self.chart_label(chart, text, color, |width| {
+                Some((
+                    end - widest_row + (widest_row - width).div_toward_zero(2),
+                    baseline,
+                ))
             })?);
         }
-        Some(items)
+        Some(())
     }
 }
 
-/// Whether a stacked or 100%-stacked line chart reverses its legend entries to match the top-down
-/// stacking order in a vertical side legend (`LegendPlace::Left` or `Right`).
+/// Width of one outer rotated category tier to the left of a horizontal bar chart:
+/// `win_line + label_gap + CHART_MULTI_LEVEL_PAD` (`0.75 pt`).
+fn bar_multilevel_outer_width(lines: LabelLines) -> Option<Length> {
+    Some(lines.line + lines.label_gap()? + CHART_MULTI_LEVEL_PAD)
+}
+
+/// Extra left room beyond `widest_inner` reserved for outer multi-level category tiers on a
+/// horizontal bar chart (`(L - 1) * outer_w - CHART_MULTI_LEVEL_PAD`, or zero for single-level or
+/// flattened labels).
+fn bar_multilevel_left_extra(chart: &Columns, lines: LabelLines) -> Option<Length> {
+    let Some(levels) = &chart.category_levels else {
+        return Some(Length::ZERO);
+    };
+    if levels.flattened || levels.levels.len() < 2 {
+        return Some(Length::ZERO);
+    }
+    let outer_w = bar_multilevel_outer_width(lines)?;
+    let extra_tiers = i64::try_from(levels.levels.len() - 1).ok()?;
+    Some(outer_w.checked_mul(extra_tiers)? - CHART_MULTI_LEVEL_PAD)
+}
+
+/// Whether a stacked or 100%-stacked line or 3-D column chart reverses its legend entries to
+/// match the top-down stacking order in a vertical side legend (`LegendPlace::Left`, `Right`, or
+/// `TopRight`).
 pub(super) const fn reverses_line_legend(chart: &Columns) -> bool {
     matches!(
         chart.group,
         ChartGroup::Lines {
             stacking: BarStacking::Stacked | BarStacking::PercentStacked,
             ..
+        } | ChartGroup::Columns3D {
+            stacking: BarStacking::Stacked | BarStacking::PercentStacked,
+            ..
         }
-    ) && matches!(chart.legend, Some(LegendPlace::Left | LegendPlace::Right))
+    ) && matches!(
+        chart.legend,
+        Some(LegendPlace::Left | LegendPlace::Right | LegendPlace::TopRight)
+    )
 }
 
 /// The series in the order of the legend's entries: the reverse order for a chart of clustered
